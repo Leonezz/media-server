@@ -4,7 +4,7 @@
 use wire_codec::{FieldQuantity, NodeId, NodeSemantics, NodeStatus, SyntaxNode, SyntaxValue};
 
 use super::InspectView;
-use crate::{AnalysisSession, BoundState, ByteBacking, FrameId, FrameKind, LengthEvidence};
+use crate::{AnalysisSession, BoundState, ByteBacking, FrameId, LengthEvidence};
 
 /// A scalar explicitly identified by its declaring grammar. No unit or
 /// relationship can be inferred from a display name or a coincident value.
@@ -37,7 +37,7 @@ impl InspectView {
         }
         let context = session.framing()?.widths.resolve(id)?;
         let payload = &session.frame(id)?.payload_range;
-        let occurrence = self.media_occurrence(session, node)?;
+        let occurrence = self.media_occurrence(session, id, node)?;
         (node.desc.key == context.binding.field
             && payload.start <= occurrence.start
             && occurrence.end <= payload.end)
@@ -47,23 +47,26 @@ impl InspectView {
     fn media_occurrence(
         &self,
         session: &AnalysisSession,
+        id: FrameId,
         node: &SyntaxNode,
     ) -> Option<std::ops::Range<usize>> {
-        let ByteBacking::StreamSlice { layer_range, .. } = &self.backing else {
-            return None;
-        };
         let range = node.span.byte_range();
-        if !self.belongs_to(session) || range.is_empty() || range.end > layer_range.len() {
+        // A short field can still identify the binding the reader used.
+        // Only the scalar measurement itself requires a complete read.
+        if !self.can_explain_in(session) || range.is_empty() || range.end > self.raw_bytes.len() {
             return None;
         }
-        Some(
-            layer_range.start.checked_add(range.start)?
-                ..layer_range.start.checked_add(range.end)?,
-        )
+        match &self.backing {
+            ByteBacking::StreamSlice { layer_range, .. } if range.end <= layer_range.len() => {
+                Some(layer_range.start + range.start..layer_range.start + range.end)
+            }
+            ByteBacking::Transport { .. } => self.mounted_media_range(session, id, node),
+            _ => None,
+        }
     }
 
-    /// Context belongs to the exact snapshot and byte domain. A decoded
-    /// attachment or an unrelated selection cannot borrow this clock.
+    /// A clock requires the occurrence the reader used in this snapshot or
+    /// its certified stable prefix. Equal offsets in other tracks do not bind.
     pub fn composition_clock(
         &self,
         session: &AnalysisSession,
@@ -77,10 +80,16 @@ impl InspectView {
             return None;
         };
         let frame = session.frame(id)?;
-        let range = self.media_occurrence(session, node)?;
-        if !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
-            || range.start < frame.byte_range.start
-            || range.end > frame.byte_range.end
+        let input = session.queries().container()?.composition_input(id)?;
+        let media = self.media_occurrence(session, id, node)?;
+        if input.record != id
+            || input.track != frame.track_id
+            || node.desc.key != input.field.descriptor().key
+            || node.span.start.bit != 0
+            || node.span.end.bit != 0
+            || media.start < frame.byte_range.start
+            || media.end > frame.byte_range.end
+            || media.end != input.media_end
             || frame.cts_ms != offset_ms
         {
             return None;
@@ -104,27 +113,17 @@ impl InspectView {
         session: &AnalysisSession,
         id: FrameId,
     ) -> Option<(NodeId, LengthEvidence)> {
-        let ByteBacking::StreamSlice { layer_range, .. } = &self.backing else {
-            return None;
-        };
-        if !self.belongs_to(session) {
-            return None;
-        }
         let (prefix, lengths) = session.length_shortfall(id)?;
         let declared = lengths.declared_bytes.value as u64;
-        let start = prefix.start.checked_sub(layer_range.start)?;
-        let end = prefix.end.checked_sub(layer_range.start)?;
-        if end > layer_range.len() {
-            return None;
-        }
         let binding = session.framing().and_then(|index| index.widths.binding(id));
         let node = self.tree.nodes.iter().find(|node| {
-            node.span.byte_range() == (start..end)
+            node.desc.semantics.quantity == Some(FieldQuantity::PayloadBytes)
                 && node.span.start.bit == 0
                 && node.span.end.bit == 0
                 && binding.is_none_or(|b| b.field == node.desc.key)
                 && FieldExplanation::new(node).measurement
                     == Some(FieldMeasurement::PayloadBytes(declared))
+                && self.media_occurrence(session, id, node).as_ref() == Some(&prefix)
         })?;
         Some((node.id, lengths))
     }

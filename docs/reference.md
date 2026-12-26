@@ -388,7 +388,10 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 - 在第一条结果中取 `issue` 编号，用 `inspect --demo --issue 编号 --explain --format json` 查看对应的 `data.evidence`。记录 #11 的两条诊断各有依据。时间戳检查使用同轨的 #9 和 #11，视频 DTS 从 99 ms 回退到 90 ms。长度检查使用记录 #1 的配置、当前记录边界和长度前缀。两者都无法单独证明网络丢包或解码画面受损。
 - `fields` 列出检查直接引用的字段。成功定位时，`occurrence.media_bits` 是媒体源上的半开位区间。无法唯一定位时标明 `unavailable` 或 `ambiguous`，并将检查标记为 `partial`。`input_records` 按记录号列出本次核对的媒体区间及 SHA-256，范围仅限这些记录。进程内的 `source.snapshot` 标识同一来源的一次发布，跨进程核对还需比较内容和位置。
+- 视频合成偏移的 `explanation.clock` 只关联读取器实际采用的字段。增强型 FLV 多轨标签尚未选定具体轨道时，仍可查看各字段的定义和偏移量。
+- FLV 音频的 DTS 回退检查会在 `data.evidence.clock_adjustments` 中列出影响时间的额外输入。若一个标签内有多个音频帧，`sample_offset` 提供前序帧的媒体字节范围、累计采样数、采样率和实际纳秒偏移。例如 22 ms 的标签中，第二帧之前已有 1,152 个 48 kHz 采样，其 DTS 为 46 ms。增强型标签的 `modifier_ns` 保留显式零值，原始修饰字段可在 `fields` 中核对。
 - `framing.binding` 记录读取器实际采用的宽度，`declared` 指向生效记录，`fallback` 表示读取器默认值。相同宽度的重复声明有独立记录。被拒绝的配置保留在 `last_rejection`，不会获得使用者。尚未记录此类决策的输入返回退出码 4。
+- 检查声明本身时，若此前已有生效配置，`previous_declaration` 指向直接前态的字段，`input_records` 同时包含前后两条声明的指纹。中间被拒绝的尝试不会成为前态。检查样本时只追踪该次读取所用的配置及相关拒绝记录。
 - `shortfall` 区分声明量、可用量与计算出的缺口。示例中的 4 字节前缀完整，声明 64 字节，正文只剩 4 字节，缺少 60 字节。前缀本身不完整时没有声明值，见 `failures.terminal`。`prefix.wire_rx` 只列出核验过的接收片段，跨 HTTP 分块时各段独立。离线样本的 `wire_coverage` 为 `unavailable`。
 
 #### 解码、参考关系和像素追踪

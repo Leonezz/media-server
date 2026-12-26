@@ -1,9 +1,12 @@
 //! Mount verified packet spans under a transport payload chosen by the
 //! inspector. Expansion never alters the source coordinates.
-use super::InspectView;
-use crate::{AnalysisSession, ByteBacking, PacketId};
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, collections::HashSet, ops::Range};
+
 use wire_codec::{BitCoding, BitSpan, FieldSpec, NodeId, NodeStatus, SyntaxNode, SyntaxValue};
+
+use crate::{AnalysisSession, ByteBacking, FrameId, PacketId, WireDirection};
+
+use super::InspectView;
 
 #[derive(Clone, Debug)]
 pub struct TransportPayload {
@@ -124,6 +127,57 @@ impl InspectView {
             return None;
         }
         Some((PacketId(packet.index?), packet.coding == BitCoding::Group))
+    }
+
+    /// Resolve a packet row or a descendant by ancestry, never by a coincident offset.
+    pub fn enclosing_transport_packet(&self, mut id: NodeId) -> Option<(NodeId, PacketId)> {
+        let payload = self.transport_payload()?;
+        for _ in 0..=self.tree.get(id)?.depth {
+            let parent = self.tree.get(id)?.parent?;
+            if parent == payload {
+                return self.transport_packet(id).map(|(packet, _)| (id, packet));
+            }
+            id = parent;
+        }
+        None
+    }
+
+    /// Only full rows verified by `append_transport_packets` can be expanded.
+    /// Reuse that verification instead of comparing packet bytes for every field.
+    pub(super) fn mounted_media_range(
+        &self,
+        session: &AnalysisSession,
+        frame: FrameId,
+        field: &SyntaxNode,
+    ) -> Option<Range<usize>> {
+        let ByteBacking::Transport {
+            transport_id, kind, ..
+        } = self.backing
+        else {
+            return None;
+        };
+        let (row, id) = self.enclosing_transport_packet(field.id)?;
+        if !session.supports_wire_mapping()
+            || !self.transport.as_ref()?.expanded.contains(&row)
+            || !session.frame(frame)?.packet_ids.contains(&id)
+        {
+            return None;
+        }
+        let packet = session.packet(id)?;
+        let wire = session.transport_event(transport_id)?.wire.as_ref()?;
+        let local = self.tree.get(row)?.span.byte_range();
+        let range = field.span.byte_range();
+        if kind.direction != WireDirection::Rx
+            || wire.kind != kind
+            || wire.packet_overlap(packet)? != local
+            || local.len() != packet.byte_range.len()
+            || range.start < local.start
+            || range.end > local.end
+        {
+            return None;
+        }
+        let start = wire.media_offset(range.start)?;
+        Some(start..start.checked_add(range.len())?)
     }
 
     /// Only packets whose bytes were verified against the captured payload.

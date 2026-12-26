@@ -12,17 +12,20 @@ use flv_formats::{
     header::FLVHeader,
     tag::{
         FLVTag,
-        enhanced::ex_video::ex_video_header::{VideoFourCC, VideoPacketType},
+        enhanced::ex_video::ex_video_header::{ExVideoTagHeader, VideoFourCC, VideoPacketType},
         flv_tag_body::FLVTagBody,
         flv_tag_header::{FLVTagHeader, FLVTagType},
-        video_tag_header::{AVCPacketType, CodecID, FrameTypeFLV, VideoTagHeader},
+        video_tag_header::{
+            AVCPacketType, CodecID, FrameTypeFLV, LegacyVideoTagHeader, VideoTagHeader,
+        },
     },
 };
 use tokio_util::bytes::Bytes;
-use wire_codec::WireDecode;
+use wire_codec::{FieldSpec, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
+    ClockAdjustment, CompositionInput, SnapshotVec,
     errors::{AnalyzerError, AnalyzerResult},
     ingest::IngestDraft,
     model::{
@@ -67,7 +70,11 @@ impl Default for FlvConfig {
 /// Sparse changes in byte order. Lazy inspection must use the configuration
 /// in effect at this tag, even after more sequence headers have arrived.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct FlvConfigs(crate::SnapshotVec<(usize, FlvConfig)>);
+pub(crate) struct FlvConfigs {
+    states: SnapshotVec<(usize, FlvConfig)>,
+    composition: SnapshotVec<CompositionInput>,
+    adjustments: SnapshotVec<ClockAdjustment>,
+}
 
 pub(crate) trait FlvSession {
     fn flv_config_at(&self, offset: usize) -> FlvConfig;
@@ -83,21 +90,39 @@ impl FlvSession for crate::AnalysisSession {
 
 impl FlvConfigs {
     fn current(&self) -> FlvConfig {
-        self.0.last().map(|(_, config)| *config).unwrap_or_default()
+        self.states
+            .last()
+            .map(|(_, config)| *config)
+            .unwrap_or_default()
     }
 
     pub(crate) fn at(&self, offset: usize) -> FlvConfig {
-        let end = self.0.partition_point(|(start, _)| *start <= offset);
+        let end = self.states.partition_point(|(start, _)| *start <= offset);
         match end.checked_sub(1) {
-            Some(index) => self.0[index].1,
+            Some(index) => self.states[index].1,
             None => FlvConfig::default(),
         }
     }
 
     pub(crate) fn record(&mut self, start: usize, config: FlvConfig) {
         if config != self.current() {
-            self.0.push((start, config));
+            self.states.push((start, config));
         }
+    }
+
+    pub(crate) fn composition_input(&self, id: FrameId) -> Option<CompositionInput> {
+        let index = self.composition.partition_point(|input| input.record < id);
+        self.composition
+            .get(index)
+            .filter(|input| input.record == id)
+            .copied()
+    }
+
+    pub(crate) fn clock_adjustment(&self, id: FrameId) -> Option<&ClockAdjustment> {
+        let index = self.adjustments.partition_point(|clock| clock.record < id);
+        self.adjustments
+            .get(index)
+            .filter(|clock| clock.record == id)
     }
 }
 
@@ -409,8 +434,13 @@ fn process_decoded_flv_tag(
 
     match &tag.body_with_filter.body {
         FLVTagBody::Video { header, body } => {
-            let (codec, mut frame_kind, cts_ms, is_seq_hdr, mut summary) =
-                classify_video_header(header, draft.container_configs.video);
+            let VideoClassification {
+                codec,
+                kind: mut frame_kind,
+                composition,
+                is_seq_hdr,
+                mut summary,
+            } = classify_video_header(header, draft.container_configs.video);
             // Even an empty sequence header declares a codec. Commands and
             // opaque payloads do not establish a new elementary stream.
             let carries_video = (is_seq_hdr || !body.is_empty())
@@ -536,6 +566,23 @@ fn process_decoded_flv_tag(
                     *current_gop_index = current_gop_index.saturating_add(1);
                 }
             }
+            let cts_ms = composition.map_or(0, |(field, value)| {
+                if matches!(frame_kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+                    // Both single-track grammars take the remaining payload
+                    // immediately after this field, including after modifiers.
+                    draft
+                        .container_configs
+                        .flv
+                        .composition
+                        .push(CompositionInput {
+                            record: frame_id,
+                            track: track_id,
+                            field,
+                            media_end: payload_range.start,
+                        });
+                }
+                i64::from(value)
+            });
             let pts_ms = dts_ms + cts_ms;
             draft.packets.push(PacketRecord {
                 id: packet_id,
@@ -670,10 +717,18 @@ fn subslice_file_range(
     }
 }
 
+pub(crate) struct VideoClassification {
+    pub(crate) codec: CodecKind,
+    pub(crate) kind: FrameKind,
+    composition: Option<(FieldSpec, i32)>,
+    pub(crate) is_seq_hdr: bool,
+    summary: String,
+}
+
 pub(crate) fn classify_video_header(
     header: &VideoTagHeader,
     bindings: video::Bindings,
-) -> (CodecKind, FrameKind, i64, bool, String) {
+) -> VideoClassification {
     match header {
         VideoTagHeader::Legacy(leg) => {
             let codec = match leg.codec_id {
@@ -682,16 +737,18 @@ pub(crate) fn classify_video_header(
                 CodecID::AV1 => bindings.identify(VideoCodecCommon::AV1),
                 other => CodecKind::Unknown(format!("{other:?}")),
             };
-            let cts_ms = i64::from(leg.composition_time.unwrap_or(0));
+            let composition = leg
+                .composition_time
+                .map(|value| (LegacyVideoTagHeader::F.composition_time, value));
             // Legacy AVC seek commands can carry a zero packet type too.
             if let Some(command) = leg.video_command {
-                return (
+                return VideoClassification {
                     codec,
-                    FrameKind::Signaling,
-                    cts_ms,
-                    false,
-                    format!("Video Command {command:?}"),
-                );
+                    kind: FrameKind::Signaling,
+                    composition,
+                    is_seq_hdr: false,
+                    summary: format!("Video Command {command:?}"),
+                };
             }
             let is_seq_hdr = matches!(leg.avc_packet_type, Some(AVCPacketType::SequenceHeader));
             let kind = if is_seq_hdr {
@@ -715,7 +772,13 @@ pub(crate) fn classify_video_header(
                 }
                 _ => format!("{} Coded Frame", codec.short_name()),
             };
-            (codec, kind, cts_ms, is_seq_hdr, summary)
+            VideoClassification {
+                codec,
+                kind,
+                composition,
+                is_seq_hdr,
+                summary,
+            }
         }
         VideoTagHeader::Enhanced(ex) => {
             let track_info = (ex.track_type.is_none() && ex.tracks.len() == 1)
@@ -729,7 +792,9 @@ pub(crate) fn classify_video_header(
                 Some(VideoFourCC::VP9) => bindings.identify(VideoCodecCommon::VP9),
                 None => CodecKind::Unknown("Enhanced".to_owned()),
             };
-            let cts_ms = i64::from(track_info.and_then(|t| t.composition_time).unwrap_or(0));
+            let composition = track_info
+                .and_then(|t| t.composition_time)
+                .map(|value| (ExVideoTagHeader::F.composition_time, value));
             // A seek command uses the same low nibble as SequenceStart.
             let is_seq_hdr = ex.frame_type != FrameTypeFLV::CommandFrame
                 && ex.packet_type == VideoPacketType::SequenceStart;
@@ -750,7 +815,13 @@ pub(crate) fn classify_video_header(
                 Some(command) => format!("Enhanced Video Command {command:?}"),
                 None => format!("Enhanced {} {:?}", codec.short_name(), ex.packet_type),
             };
-            (codec, kind, cts_ms, is_seq_hdr, summary)
+            VideoClassification {
+                codec,
+                kind,
+                composition,
+                is_seq_hdr,
+                summary,
+            }
         }
     }
 }
@@ -829,6 +900,10 @@ mod tests {
                 s.queries().container().unwrap().is_video_metadata(frame.id)
             };
             assert_eq!(metadata(&live), metadata(&local));
+            let composition = |s: &crate::AnalysisSession| {
+                s.queries().container().unwrap().composition_input(frame.id)
+            };
+            assert_eq!(composition(&live), composition(&local));
         }
         assert_eq!(
             live.presentation().samples(),
@@ -887,6 +962,26 @@ mod tests {
         assert_eq!(change(3).decision, StateDecision::Repeated);
         assert_eq!(change(6).decision, StateDecision::Rejected);
         assert_eq!(change(8).decision, StateDecision::Replaced);
+        // Inspecting a transition includes its direct predecessor. The failed
+        // attempt at #6 did not replace #3, and #3's own history ends there.
+        for (id, previous) in [(1, None), (3, Some(1)), (6, Some(3)), (8, Some(3))] {
+            let evidence = EvidenceFields::new(&session, EntityAnchor::Frame(FrameId(id))).finish();
+            let source = evidence
+                .fields
+                .iter()
+                .find(|field| field.role == EvidenceRole::PreviousDeclaration);
+            assert_eq!(source.map(|field| field.record.0), previous);
+            assert_eq!(
+                evidence
+                    .input_records
+                    .iter()
+                    .map(|r| r.record.0)
+                    .collect::<Vec<_>>(),
+                previous.into_iter().chain([id]).collect::<Vec<_>>()
+            );
+            assert!(evidence.input_records.iter().all(|r| r.matches(&session)));
+            assert_eq!(evidence.unresolved_fields(), usize::from(id == 6));
+        }
         assert_eq!(
             binding(7).state.origin,
             StateOrigin::Declared { record: FrameId(3) }
@@ -1071,6 +1166,88 @@ mod tests {
         assert_eq!(tail.lengths.declared_bytes.value, 3);
         assert_eq!(tail.lengths.available_bytes.value, 1);
         assert_eq!(tail.lengths.missing_bytes.value, 2);
+    }
+
+    #[test]
+    fn only_the_selected_composition_field_has_a_clock() {
+        use crate::{
+            CompositionClock, EntityAnchor, FieldExplanation, FieldMeasurement,
+            inspect_lineage_node,
+        };
+
+        let payload = b"\0\0\0\x02\x09\xf0";
+        let multi = b"\xa6\x11avc1\x01\0\0\x05\0\0\0\x09\xf0\x02\0\0\x05\0\0";
+        let session = video_file_and_capture(&[
+            tag_bytes(9, &[b"\x27\x01\0\0\0", payload]),
+            tag_bytes(9, &[multi, b"\x21\x09\xf0"]),
+            tag_bytes(9, &[multi, b"\0\x09\xf0"]),
+            tag_bytes(9, &[b"\xa6\x01avc1\x05\0\0\0", payload]),
+            tag_bytes(9, &[b"\xa1avc1\xff\xff\xf4", payload]),
+            tag_bytes(9, &[b"\xa1avc1\0\0\0", payload]),
+            tag_bytes(9, &[b"\x27\x01\0\0\x21", payload]),
+            tag_bytes(9, &[b"\xa7\x02\0\0\0\x01avc1\0\0\x0c", payload]),
+        ]);
+        for (i, (values, bound)) in [
+            (&[0][..], true),
+            (&[0, 33], false),
+            (&[0, 0], false),
+            (&[0], false),
+            (&[-12], true),
+            (&[0], true),
+            (&[33], true),
+            (&[12], true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame = &session.frames[i];
+            let selected = session
+                .queries()
+                .container()
+                .unwrap()
+                .composition_input(frame.id);
+            assert_eq!(selected.is_some(), bound);
+            let lineage = session.resolve_lineage(EntityAnchor::Frame(frame.id));
+            let root = lineage
+                .slots
+                .iter()
+                .flat_map(|slot| &slot.siblings)
+                .find(|node| node.target == crate::targets::FLV_TAG)
+                .unwrap();
+            let view = inspect_lineage_node(&session, root).unwrap();
+            let offsets = view
+                .tree
+                .nodes
+                .iter()
+                .filter_map(|node| {
+                    let FieldMeasurement::CompositionOffsetMs(offset_ms) =
+                        FieldExplanation::new(node).measurement?
+                    else {
+                        return None;
+                    };
+                    let clock = view.composition_clock(&session, frame.id, node.id);
+                    if let Some(input) = selected {
+                        assert_eq!(input.track, frame.track_id);
+                        assert_eq!(input.field.descriptor().key, node.desc.key);
+                        assert_eq!(
+                            input.media_end,
+                            frame.byte_range.start + node.span.byte_range().end
+                        );
+                    }
+                    assert_eq!(
+                        clock,
+                        bound.then_some(CompositionClock {
+                            dts_ms: 22,
+                            offset_ms,
+                            pts_ms: 22 + offset_ms,
+                        }),
+                        "record {i}"
+                    );
+                    Some(offset_ms)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(offsets, values, "record {i}");
+        }
     }
 
     #[test]

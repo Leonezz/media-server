@@ -187,6 +187,15 @@ impl InspectView {
         self.snapshot == session.snapshot_ref()
     }
 
+    /// A pinned tree may read current context while its source records and
+    /// their history form a certified prefix. Keep background results and
+    /// exported evidence bound to the exact snapshot via `belongs_to`.
+    fn can_explain_in(&self, session: &AnalysisSession) -> bool {
+        self.belongs_to(session)
+            || (self.snapshot.source_id == session.source_id
+                && session.extends_revision(self.snapshot.revision))
+    }
+
     /// An attached tree already owns its grammar and coordinates. Do not
     /// invoke a reader again or inherit the semantics of the outer bytes.
     pub fn attachment(&self, node: NodeId, index: usize) -> Option<Self> {

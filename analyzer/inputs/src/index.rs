@@ -248,6 +248,12 @@ impl crate::ContainerProjection for SessionIndex {
     fn sample_binding(&self, id: FrameId) -> Option<analyzer_core::SampleBinding> {
         self.container_configs.metadata(id).binding
     }
+    fn composition_input(&self, id: FrameId) -> Option<crate::CompositionInput> {
+        self.container_configs.flv.composition_input(id)
+    }
+    fn clock_adjustment(&self, id: FrameId) -> Option<&crate::ClockAdjustment> {
+        self.container_configs.flv.clock_adjustment(id)
+    }
     fn presentations(&self) -> usize {
         self.container_configs.mp4.presentation_spans.len()
     }

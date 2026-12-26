@@ -17,6 +17,7 @@ use crate::{
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceRole {
     Declaration,
+    PreviousDeclaration,
     RejectedDeclaration,
     RecordLength,
     PayloadLength,
@@ -91,6 +92,8 @@ impl RecordFingerprint {
 pub struct InspectionEvidence<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<IssueInputs<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clock_adjustments: Vec<&'a crate::ClockAdjustment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub record: Option<FrameId>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,6 +186,17 @@ impl<'a> EvidenceFields<'a> {
                     for field in syntax.decode_clock {
                         self.request(record, role, field.descriptor().key, None);
                     }
+                    if let Some(clock) = self
+                        .session
+                        .queries()
+                        .container()
+                        .and_then(|reader| reader.clock_adjustment(record))
+                    {
+                        if let Some(modifier) = clock.modifier_ns {
+                            self.request(record, role, modifier.field.descriptor().key, None);
+                        }
+                        self.result.clock_adjustments.push(clock);
+                    }
                 }
             }
         }
@@ -193,7 +207,23 @@ impl<'a> EvidenceFields<'a> {
             return;
         };
         match &framing {
-            FramingEvidence::Declaration { change, .. } => self.request_declaration(change),
+            FramingEvidence::Declaration { change, .. } => {
+                // Only this transition depends on its previous value. A sample
+                // depends on the active declaration, not its entire history.
+                if let Some(previous) = self
+                    .session
+                    .framing()
+                    .and_then(|index| index.widths.declaration(change.before.origin))
+                {
+                    self.request(
+                        previous.record,
+                        EvidenceRole::PreviousDeclaration,
+                        previous.field,
+                        None,
+                    );
+                }
+                self.request_declaration(change);
+            }
             FramingEvidence::Sample {
                 declaration,
                 last_rejection,

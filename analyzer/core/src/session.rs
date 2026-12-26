@@ -254,6 +254,47 @@ pub struct SampleBinding {
     pub discontinuity: Option<u64>,
 }
 
+/// The definition and exclusive media-byte end of the composition field
+/// selected by the reader. The wire occurrence supplies its start and width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompositionInput {
+    pub record: FrameId,
+    pub track: TrackId,
+    pub field: wire_codec::FieldSpec,
+    pub media_end: usize,
+}
+
+/// A physical modifier selected by the reader, including an explicit zero.
+/// The corresponding field evidence carries its identity and coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct ClockModifier {
+    #[serde(skip)]
+    pub field: wire_codec::FieldSpec,
+    pub value: u32,
+}
+
+/// Preceding access units within one record and their cumulative sample clock.
+/// The offset is the one used by the demuxer, before conversion to microseconds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SampleOffset {
+    pub media: Range<usize>,
+    pub elapsed_samples: u64,
+    pub sample_rate_hz: u32,
+    pub offset_ns: u64,
+}
+
+/// Additional inputs when the record timestamp alone did not determine DTS.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ClockAdjustment {
+    pub record: FrameId,
+    pub base_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modifier_ns: Option<ClockModifier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_offset: Option<SampleOffset>,
+}
+
 /// Optional per-sample facts. Presence means a reader has evidence for
 /// the value. An unknown duration stays unknown even for a known codec.
 pub trait ContainerProjection {
@@ -267,6 +308,13 @@ pub trait ContainerProjection {
         false
     }
     fn sample_binding(&self, _id: FrameId) -> Option<SampleBinding> {
+        None
+    }
+    /// The exact physical field consumed to compute this frame's presentation time.
+    fn composition_input(&self, _id: FrameId) -> Option<CompositionInput> {
+        None
+    }
+    fn clock_adjustment(&self, _id: FrameId) -> Option<&ClockAdjustment> {
         None
     }
     fn presentations(&self) -> usize {

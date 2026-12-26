@@ -231,12 +231,18 @@ impl<T: Copy + Eq> StateHistory<T> {
         (run.records.get(pos) == Some(&record)).then_some(&run.binding)
     }
 
-    pub fn resolve(&self, record: FrameId) -> Option<BoundState<'_, T>> {
-        let binding = self.binding(record)?;
-        let declaration = match binding.state.origin {
+    /// The declaration that established a value, even if a later attempt
+    /// was rejected. A fallback has no source record.
+    pub(crate) fn declaration(&self, origin: StateOrigin) -> Option<&StateChange<T>> {
+        match origin {
             StateOrigin::Declared { record } => self.change(record),
             StateOrigin::Fallback => None,
-        };
+        }
+    }
+
+    pub fn resolve(&self, record: FrameId) -> Option<BoundState<'_, T>> {
+        let binding = self.binding(record)?;
+        let declaration = self.declaration(binding.state.origin);
         let last_rejection = binding
             .state
             .last_attempt

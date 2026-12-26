@@ -153,13 +153,8 @@ impl SessionState {
             return Some(branch.packet);
         }
         let view = self.inspect_view.as_ref()?;
-        let mut id = self.selection.selected_node_id?;
-        loop {
-            if let Some((packet, _)) = view.transport_packet(id) {
-                return Some(packet);
-            }
-            id = view.tree.get(id)?.parent?;
-        }
+        let (_, packet) = view.enclosing_transport_packet(self.selection.selected_node_id?)?;
+        Some(packet)
     }
 
     /// Resolve the parser's actual length field. Do not assume four-byte
@@ -669,7 +664,7 @@ mod tests {
     use crate::{AnalysisView, ByteDomain, SessionId};
     use analyzer_inputs::{
         FrameId, TransportId, WireDirection,
-        demo::{build_demo_flv_bytes, http_flv_demo},
+        demo::{build_demo_flv_bytes, http_flv_demo, http_flv_demo_unsplit},
     };
 
     fn fixture() -> (SessionState, usize) {
@@ -841,6 +836,58 @@ mod tests {
         );
         tab.navigate_back();
         assert_eq!(tab.current_position(), before);
+    }
+
+    #[test]
+    fn packet_field_context_is_independent_of_http_chunk_boundaries() {
+        let bytes = build_demo_flv_bytes();
+        let frame = FrameId(11);
+        for (split, session) in [
+            (false, http_flv_demo_unsplit(bytes.clone()).unwrap()),
+            (true, http_flv_demo(bytes).unwrap()),
+        ] {
+            let (mut tab, _) =
+                SessionState::new(SessionId(12), "generated".into(), None, false, session);
+            tab.trace_frame(frame, true);
+            assert!(matches!(tab.selection.anchor, EntityAnchor::Transport(_)));
+            assert_eq!(tab.packet_branch.is_some(), split);
+            assert_eq!(tab.inspected_frame(), Some(frame));
+            let view = tab.inspect_view.as_ref().unwrap();
+            let field = tab.selection.selected_node_id.unwrap();
+            let (prefix, lengths) = tab.damaged_length().unwrap();
+            assert_eq!(field, prefix);
+            assert_eq!(lengths.missing_bytes.value, 60);
+            assert_eq!(tab.context_guide().title, "Incomplete payload");
+            let context = view.prefix_context(&tab.session, frame, field).unwrap();
+            assert_eq!(context.binding.state.value, 4);
+            assert_eq!(context.declaration.unwrap().record, FrameId(1));
+            let offset = view.tree.find_by_path("composition_time").unwrap();
+            let clock = view
+                .composition_clock(&tab.session, frame, offset.id)
+                .unwrap();
+            assert_eq!((clock.dts_ms, clock.offset_ms, clock.pts_ms), (90, 0, 90));
+            assert!(
+                view.prefix_context(&tab.session, FrameId(5), field)
+                    .is_none()
+            );
+            assert!(
+                view.composition_clock(&tab.session, FrameId(5), offset.id)
+                    .is_none()
+            );
+            if !split {
+                let unmapped = tab
+                    .session
+                    .as_ref()
+                    .clone()
+                    .with_origin(analyzer_core::SessionOrigin::Recording);
+                assert!(view.damaged_length(&unmapped, frame).is_none());
+                assert!(view.prefix_context(&unmapped, frame, field).is_none());
+                assert!(
+                    view.composition_clock(&unmapped, frame, offset.id)
+                        .is_none()
+                );
+            }
+        }
     }
 
     /// Select only the HTTP row. Expanding the child is a separate action.
