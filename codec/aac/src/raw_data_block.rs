@@ -284,6 +284,14 @@ impl AacCoreConfig {
         matches!(self.profile, CoreProfile::EldSbr { .. })
     }
 
+    /// LD-SBR can replace an ASC grid in-band. In multi-element HE-AAC,
+    /// distinct elements can receive their frequency headers in different
+    /// blocks. Neither case can be primed from one candidate in isolation.
+    #[cfg(feature = "decode")]
+    pub fn needs_ordered_sbr_replay(&self) -> bool {
+        self.has_ld_sbr() || (self.has_sbr() && self.ordered_element(1).is_some())
+    }
+
     pub const fn has_ps(self) -> bool {
         matches!(self.profile, CoreProfile::Lc { ps: Some(true), .. })
     }

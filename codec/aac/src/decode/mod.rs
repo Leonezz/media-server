@@ -328,16 +328,17 @@ impl Decoder {
     }
 
     /// Synthesis warm-up in complete coded blocks, including filterbank
-    /// latency. Older ELD data can still carry persistent grid changes.
+    /// latency. Older blocks can still carry persistent grid changes.
     pub const SBR_WARMUP: usize = 32;
 
     /// Advance a raw block during a seek, with the requested block at
     /// distance zero. A complete block is validated before its history is
-    /// committed. Distant ELD records need no inverse transform or QMF.
+    /// committed. Distant LD-SBR and multi-element HE-AAC records only
+    /// need predictors, not an inverse transform or filterbank synthesis.
     /// Feed consecutive records in order, counting down to one before
     /// decoding the target block. Restart at any discontinuity.
     pub fn preroll(&mut self, bytes: Bytes, distance: usize) -> Result<(), DecodeError> {
-        if !self.config.has_ld_sbr() || distance <= Self::SBR_WARMUP {
+        if !self.config.needs_ordered_sbr_replay() || distance <= Self::SBR_WARMUP {
             return self.decode_pcm(bytes).map(drop);
         }
         let block = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
@@ -346,7 +347,7 @@ impl Decoder {
                 channel.discard_filterbanks();
             }
         }
-        sbr::advance_low_delay(&mut self.sbr, block.sbr, self.config, self.frame_index);
+        sbr::advance_predictors(&mut self.sbr, block.sbr, self.config, self.frame_index);
         self.history.clear();
         self.coupling_history.clear();
         self.frame_index = self.frame_index.wrapping_add(1);

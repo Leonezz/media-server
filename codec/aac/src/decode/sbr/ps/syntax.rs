@@ -165,6 +165,12 @@ fn mode(
     Ok(Some(v))
 }
 
+// An SBR packet without PS is a known reset to the default parameters.
+// Only a cold probe can still discover different values further back.
+fn needs_predictor(r: &Input<'_>) -> bool {
+    r.history.startup() == SbrStartup::RequireInBand && r.history.previous(0).is_none()
+}
+
 pub(in crate::decode::sbr) fn read(
     b: &mut impl BitCursor,
     r: &mut Input<'_>,
@@ -209,11 +215,7 @@ pub(in crate::decode::sbr) fn read(
     };
     // A repeated PS header does not reset the preceding parameters.
     // Zero envelopes explicitly hold the last row on the same grid.
-    if n == 0
-        && (settings.iid.is_some() || settings.icc.is_some())
-        && previous.is_none()
-        && r.history.startup() == SbrStartup::RequireInBand
-    {
+    if n == 0 && (settings.iid.is_some() || settings.icc.is_some()) && needs_predictor(r) {
         return Err(b.field_error(
             f.num_env_idx,
             DecodeError::MissingHeader {
@@ -369,11 +371,7 @@ fn parameter(
         Param::Opd => (f.opd_dt, 8, 0..=7),
     };
     let time = r.flag(b, field)?;
-    if time
-        && prior.is_empty()
-        && r.history.startup() == SbrStartup::RequireInBand
-        && r.history.previous(0).is_none()
-    {
+    if time && prior.is_empty() && needs_predictor(r) {
         return Err(b.field_error(
             field,
             DecodeError::MissingHeader {

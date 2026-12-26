@@ -62,8 +62,7 @@ impl<'a> RawInspector<'a> {
     /// another element. Such streams, and ELD's ASC overrides, need an
     /// ordered pass rather than a search for one independent packet.
     pub fn needs_ordered_replay(&self) -> bool {
-        let core = self.frame.core;
-        core.has_ld_sbr() || (core.has_sbr() && core.ordered_element(1).is_some())
+        self.frame.core.needs_ordered_sbr_replay()
     }
 
     /// Commit the syntax history only after an entire block parsed.
