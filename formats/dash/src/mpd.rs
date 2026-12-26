@@ -182,6 +182,9 @@ impl WireEncode for Mpd {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         self.validate()?;
-        writer.transaction(|out| writer::write_mpd(out, self).map_err(DashFormatError::from))
+        writer.transaction(|out| {
+            writer::write_mpd(out, self)?;
+            Ok(())
+        })
     }
 }

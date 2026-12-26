@@ -1094,11 +1094,14 @@ async fn accept_tcp_passive_peer(
     expected_ip: IpAddr,
     call_id: &str,
 ) -> Option<TcpStream> {
+    let mut unexpected = FailureCount::default();
     loop {
         match tokio::time::timeout_at(deadline, listener.accept()).await {
             Ok(Ok((stream, addr))) if addr.ip() == expected_ip => return Some(stream),
             Ok(Ok((_, addr))) => {
-                tracing::warn!(call_id, %addr, expected = %expected_ip, "rejected TCP media peer IP mismatch");
+                if let Some(count) = unexpected.record_at(Instant::now()) {
+                    tracing::warn!(call_id, %addr, expected = %expected_ip, count, "rejected TCP media peer IP mismatch");
+                }
             }
             Ok(Err(error)) => {
                 log_failure!(
@@ -1190,16 +1193,15 @@ impl<'a> PsIngest<'a> {
 
     fn receive(&mut self, raw: &[u8], expected_ssrc: u32) -> Vec<MediaFrame> {
         let mut frames = Vec::new();
-        let result = RtpTrivialPacket::decode_exact(raw)
-            .map_err(MpegPsAdapterError::from)
-            .and_then(|packet| {
-                if expected_ssrc != 0 && packet.header.ssrc != expected_ssrc {
-                    return Ok(());
-                }
-                self.depacketizer.push_packet(&packet, &mut frames)
-            });
+        let result = (|| -> Result<(), MpegPsAdapterError> {
+            let packet = RtpTrivialPacket::decode_exact(raw)?;
+            if expected_ssrc != 0 && packet.header.ssrc != expected_ssrc {
+                return Ok(());
+            }
+            self.depacketizer.push_packet(&packet, &mut frames)
+        })();
         if let Err(error) = result
-            && let Some(count) = self.failures.record()
+            && let Some(count) = self.failures.record_at(Instant::now())
         {
             log_failure!(
                 DEBUG,

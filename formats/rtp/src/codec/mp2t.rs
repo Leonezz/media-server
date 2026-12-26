@@ -75,9 +75,7 @@ impl WireInspect for Mp2tPayload {
         let count = remaining / TS_PACKET_LEN;
         let mut packets = Vec::with_capacity(count);
         for idx in 0..count {
-            let pkt = c
-                .scope_indexed(Self::F.packet, idx as u32, TsPacket::decode_wire)
-                .map_err(RtpError::from)?;
+            let pkt = c.scope_indexed(Self::F.packet, idx as u32, TsPacket::decode_wire)?;
             packets.push(pkt);
         }
         Ok(Self { packets })
@@ -101,7 +99,7 @@ impl WireEncode for Mp2tPayload {
         }
         w.transaction(|w| -> RtpResult<()> {
             for pkt in &self.packets {
-                pkt.encode(w).map_err(RtpError::from)?;
+                pkt.encode(w)?;
             }
             Ok(())
         })

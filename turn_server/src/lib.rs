@@ -137,7 +137,8 @@ pub async fn app_run(shutdown: CancellationToken) -> Result<(), AppError> {
         optional_path("YAM_TURN_TLS_CERT")?,
         optional_path("YAM_TURN_TLS_KEY")?,
     ))
-    .map_err(ServerTlsError::from)?;
+    .map_err(ServerTlsError::CertificatePair)
+    .diagnose(AppError::Tls)?;
     let tls_enabled = matches!(cert_source, CertificateSource::Pem(_));
 
     let account = Arc::new(LocalAccount {

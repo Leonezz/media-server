@@ -603,7 +603,10 @@ impl TransportEngine {
                     src_addr: route.1,
                     raw_len: data.len(),
                     is_rtcp,
-                    plaintext: plaintext.map_err(WebRtcProtoError::from),
+                    plaintext: match plaintext {
+                        Ok(bytes) => Ok(bytes),
+                        Err(error) => Err(error.into()),
+                    },
                 });
             }
             DemuxKind::Stun | DemuxKind::Unknown => {}
@@ -669,7 +672,7 @@ impl TransportEngine {
             for app in poll.app_data {
                 if self.received_app_data.len() < MAX_PENDING_APP_PACKETS {
                     self.received_app_data.push_back(app);
-                } else if let Some(count) = self.app_data_drops.record() {
+                } else if let Some(count) = self.app_data_drops.record_at(now) {
                     observe(TransportEvent::AppDataDropped {
                         dropped: count,
                         limit: MAX_PENDING_APP_PACKETS,

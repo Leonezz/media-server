@@ -1,6 +1,6 @@
 //! Local VOD file serving with admission control, symlink containment, and RFC 9110 Range support.
 
-use std::io::SeekFrom;
+use std::io::{self, SeekFrom};
 
 use axum::{
     Extension,
@@ -9,8 +9,9 @@ use axum::{
     http::{Method, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, Take};
 use tokio_util::bytes::Bytes;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use server_utils::{
     auth::{AuthProtocol, AuthorizedRequest, PlayIntent},
@@ -168,6 +169,40 @@ fn vod_content_type(file: &str) -> &'static str {
     }
 }
 
+// Only an absent path is a lookup miss. Keep disk failures on the typed
+// HTTP error path, with a reviewed stage and no user-supplied file name.
+#[track_caller]
+fn lookup<T>(result: io::Result<T>, stage: &'static str) -> HttpServerResult<T> {
+    match result {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Err(StatusCode::NOT_FOUND.into())
+        }
+        other => other.ctx(HttpServerError::VodFile, |e| {
+            frame!("vod.lookup", stage).with_reason(e.diagnostic())
+        }),
+    }
+}
+
+async fn read_chunk<R: AsyncRead + Unpin>(reader: &mut Take<R>) -> io::Result<Option<Bytes>> {
+    if reader.limit() == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; reader.limit().min(VOD_CHUNK_BYTES as u64) as usize];
+    let n = reader.read(&mut buf).await?;
+    if n == 0 {
+        // A short file cannot fulfill the representation or byte range
+        // announced in Content-Length, even though the underlying read succeeded.
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    buf.truncate(n);
+    Ok(Some(Bytes::from(buf)))
+}
+
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
     vod_req: VodRequest,
@@ -182,22 +217,16 @@ pub(crate) async fn serve(
         .join(intent.stream.stream_name())
         .join(&vod_req.file);
 
-    let canonical = match tokio::fs::canonicalize(&candidate).await {
-        Ok(p) => p,
-        Err(_) => return Err(StatusCode::NOT_FOUND.into()),
-    };
+    let canonical = lookup(tokio::fs::canonicalize(&candidate).await, "canonicalize")?;
     if !canonical.starts_with(manager.canonical_root()) {
         return Err(StatusCode::NOT_FOUND.into());
     }
 
-    let mut file = match tokio::fs::File::open(&canonical).await {
-        Ok(f) => f,
-        Err(_) => return Err(StatusCode::NOT_FOUND.into()),
-    };
-    let meta = match file.metadata().await {
-        Ok(m) if m.is_file() => m,
-        _ => return Err(StatusCode::NOT_FOUND.into()),
-    };
+    let mut file = lookup(tokio::fs::File::open(&canonical).await, "open")?;
+    let meta = lookup(file.metadata().await, "metadata")?;
+    if !meta.is_file() {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
     let total_len = meta.len();
     let content_type = vod_content_type(&vod_req.file);
 
@@ -247,33 +276,30 @@ pub(crate) async fn serve(
     if start > 0 {
         file.seek(SeekFrom::Start(start))
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .ctx(HttpServerError::VodFile, |e| {
+                frame!("vod.seek").with_reason(e.diagnostic())
+            })?;
     }
     let expires_at = vod_req.request.grant().expires_at;
     let limited = file.take(len);
     let stream =
         futures::stream::try_unfold((limited, expires_at), |(mut reader, deadline)| async move {
-            let mut buf = vec![0u8; VOD_CHUNK_BYTES];
-            let read_res = if let Some(at) = deadline {
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(at) => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "VOD playback authorization expired mid-transfer",
-                        ));
-                    }
-                    res = reader.read(&mut buf) => res,
-                }
-            } else {
-                reader.read(&mut buf).await
-            };
-            let n = read_res?;
-            if n == 0 {
-                return Ok::<_, std::io::Error>(None);
+            if reader.limit() == 0 {
+                return Ok::<_, HttpServerError>(None);
             }
-            buf.truncate(n);
-            Ok(Some((Bytes::from(buf), (reader, deadline))))
+            let read = read_chunk(&mut reader);
+            let result = match deadline {
+                Some(at) => tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(at) => Err(io::ErrorKind::TimedOut.into()),
+                    result = read => result,
+                },
+                None => read.await,
+            };
+            let chunk = result.ctx(HttpServerError::VodFile, |e| {
+                frame!("vod.read", remaining = reader.limit()).with_reason(e.diagnostic())
+            })?;
+            Ok(chunk.map(|chunk| (chunk, (reader, deadline))))
         });
     let lifetime = PlaybackLifetime {
         expires_at,
@@ -286,6 +312,35 @@ pub(crate) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_only_maps_missing_paths_to_not_found() {
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::NotADirectory] {
+            let e = lookup::<()>(Err(kind.into()), "open").unwrap_err();
+            assert_eq!(e.status(), StatusCode::NOT_FOUND);
+        }
+        let e = lookup::<()>(Err(io::Error::other("PRIVATE_VOD_PATH")), "metadata").unwrap_err();
+        assert_eq!(e.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(find_source::<io::Error>(&e).is_some());
+        let report = DiagnosticReport::capture(&e).to_string();
+        assert!(report.contains("vod.lookup"));
+        assert!(report.contains("metadata"));
+        assert!(!report.contains("PRIVATE_VOD_PATH"));
+    }
+
+    #[tokio::test]
+    async fn advertised_range_must_end_exactly_even_when_file_shrinks() {
+        let mut reader = b"abcdef".as_slice().take(3);
+        assert_eq!(read_chunk(&mut reader).await.unwrap().unwrap(), &b"abc"[..]);
+        assert!(read_chunk(&mut reader).await.unwrap().is_none());
+        let mut short = b"ab".as_slice().take(3);
+        assert_eq!(read_chunk(&mut short).await.unwrap().unwrap(), &b"ab"[..]);
+        assert_eq!(
+            read_chunk(&mut short).await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
 
     #[test]
     fn vod_range_ignores_unknown_unit_and_multirange_per_rfc9110() {

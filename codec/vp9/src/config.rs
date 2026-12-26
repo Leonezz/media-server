@@ -208,7 +208,7 @@ where
         if token.len() != 2 {
             return Err(TextFieldError::invalid(field, root, token).into());
         }
-        T::try_from(v).map_err(Vp9CodecError::from)
+        Ok(T::try_from(v)?)
     })
 }
 

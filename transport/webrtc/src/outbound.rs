@@ -197,7 +197,10 @@ impl WriteQueue {
             }
         }
         if is_media {
-            if let Some(count) = self.tcp_dropped.record() {
+            if let Some(count) = self
+                .tcp_dropped
+                .record_at(tokio::time::Instant::now().into_std())
+            {
                 tracing::warn!(
                     operation = "webrtc.tcp.send",
                     code = "queue.full",
@@ -211,7 +214,10 @@ impl WriteQueue {
         }
         let target = Destination::Tcp(id, sender.clone());
         if !target.active(self.selected) && self.pending.len() >= MAX_PENDING / 2 {
-            if let Some(count) = self.probe_dropped.record() {
+            if let Some(count) = self
+                .probe_dropped
+                .record_at(tokio::time::Instant::now().into_std())
+            {
                 tracing::debug!(
                     operation = "webrtc.tcp.check",
                     code = "queue.full",
@@ -261,7 +267,10 @@ impl WriteQueue {
             }
         }
         if is_media && self.pending.len() >= MAX_PENDING / 2 {
-            if let Some(count) = self.udp_dropped.record() {
+            if let Some(count) = self
+                .udp_dropped
+                .record_at(tokio::time::Instant::now().into_std())
+            {
                 tracing::warn!(
                     operation = "webrtc.udp.send",
                     code = "queue.full",
@@ -369,7 +378,10 @@ impl WriteQueue {
             }
             self.pending
                 .retain(|w| !w.destination.same_path(&write.destination));
-            if let Some(count) = self.retired.record() {
+            if let Some(count) = self
+                .retired
+                .record_at(tokio::time::Instant::now().into_std())
+            {
                 log_failure!(
                     DEBUG,
                     "webrtc.retire_path",

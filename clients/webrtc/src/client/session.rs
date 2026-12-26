@@ -30,7 +30,7 @@ use webrtc_proto::{
     peer::CloseReason,
 };
 use webrtc_transport::WriteError;
-use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
 
 use super::{
     WebRtcClient, WebRtcControl, WebRtcSessionReport, WhepSignalingMode, WhipPublishSpec,
@@ -399,6 +399,10 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
             .ok_or(WebRtcClientError::Timeout(WebRtcTimeout::DtlsHandshake))?
             .into_std();
         let mut queue = ControlQueue::default();
+        // These counters belong to the session, not a PATCH exchange. A
+        // closed consumer must still be visible after a burst of queue drops.
+        let mut rx_full = FailureCount::default();
+        let mut rx_closed = FailureCount::default();
         loop {
             // One HTTP request owns the ETag until completion. Re-entering the
             // inner loop must never recreate a pending PATCH or rebind twice.
@@ -431,14 +435,20 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                             if let Some(tx) = &client.config.data_message_tx
                                 && let Err(err) = tx.try_send(msg)
                             {
-                                tracing::warn!(
-                                    operation = "webrtc.datachannel.rx_deliver",
-                                    full = matches!(
-                                        err,
-                                        tokio::sync::mpsc::error::TrySendError::Full(_)
-                                    ),
-                                    "dropped inbound DataChannel message"
-                                );
+                                let (failures, full) = match err {
+                                    mpsc::error::TrySendError::Full(_) => (&mut rx_full, true),
+                                    mpsc::error::TrySendError::Closed(_) => (&mut rx_closed, false),
+                                };
+                                if let Some(count) =
+                                    failures.record_at(time::Instant::now().into_std())
+                                {
+                                    tracing::warn!(
+                                        operation = "webrtc.datachannel.rx_deliver",
+                                        full,
+                                        count,
+                                        "dropped inbound DataChannel message"
+                                    );
+                                }
                             }
                         }
                         WebRtcClientEvent::AppDataDropped { dropped, limit } => {
