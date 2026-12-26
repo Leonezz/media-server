@@ -108,8 +108,8 @@ pub struct MsfAccessibility {
     pub value: String,
 }
 
-/// §7.4.1. These six fields form a fixed-order JSON array. Locations and
-/// their deltas are pairs, not packed identifiers or media timestamps.
+/// The six fields of a timeline template form a fixed-order JSON array.
+/// Locations and their deltas are pairs of group and object values.
 #[derive(Debug, Clone, Copy, PartialEq, WireSchema)]
 #[wire(name = "msf_timeline_template", spec = media_standards::MSF_02, syntax = "7.4.1")]
 pub struct MsfTimelineTemplate {

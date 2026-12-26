@@ -20,6 +20,7 @@ use std::{
     time::Instant,
 };
 use stream_center::{
+    errors::StreamCenterError,
     events::{Publication, PublicationTracks, PublishRequest, SubscribeRequest},
     stream_center::{PublicationListener, StreamCenterHandle},
     stream_source::{PlayProtocol, PublishProtocol},
@@ -687,8 +688,13 @@ impl Admission {
                 })
                 .await
                 .map_err(|error| {
-                    Rejection::new(RequestErrorCode::InternalError, "publication failed")
-                        .center(error, "moq.publish")
+                    // The incumbent may still be draining. Only this conflict
+                    // gets the transient retry interval (§§9.4.1, 12.3).
+                    let code = match error {
+                        StreamCenterError::DuplicateStream(_) => RequestErrorCode::Unavailable,
+                        _ => RequestErrorCode::InternalError,
+                    };
+                    Rejection::new(code, "publication failed").center(error, "moq.publish")
                 })?;
             return Ok(Prepared::Published(Box::new(publication)));
         }
