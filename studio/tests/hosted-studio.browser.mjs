@@ -58,13 +58,15 @@ async function checkMobileLayout(page) {
       const center = box => box.y + box.height / 2;
       return {
         fits: document.documentElement.scrollWidth <= innerWidth,
-        links: links.length === 5 && links.every(box => box.height >= 44),
+        linkCount: links.length,
+        links: links.every(box => box.height >= 44),
         spaced: buttons.length > 0 && buttons.every((box, i) =>
           box.height >= 24 && (i === 0 || box.top >= buttons[i - 1].bottom)),
         aligned: dots.length === buttons.length && buttons.every((box, i) => Math.abs(center(box) - center(dots[i])) < 1),
       };
     });
-    assert.deepEqual(layout, { fits: true, links: true, spaced: true, aligned: true }, `Mobile layout at ${width}px`);
+    assert.deepEqual(layout, { fits: true, linkCount: 6, links: true, spaced: true, aligned: true },
+      `Mobile layout at ${width}px`);
   }
   await page.setViewportSize(original);
 }

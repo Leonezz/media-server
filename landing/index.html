@@ -132,6 +132,7 @@
             <p class="eyebrow">yams-probe · TUI</p>
             <h2 id="probe-heading" data-en="Inspect frames in the terminal">在终端里逐帧检查</h2>
             <p data-en="Run the commands beside the original clip with a build that includes tui and deep-analysis.">使用启用了 tui 和 deep-analysis 的 yams-probe，在原始样片所在目录运行下方命令。</p>
+            <a class="text-link" href="./media/analyzer/tui-tour.gif"><span data-en="Watch the 15-second terminal tour (GIF)">观看 15 秒终端演示（英文 GIF）</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
           </div>
           <a class="text-link" href="./media/analyzer/train-passage.mp4" download><svg aria-hidden="true"><use href="#download-icon"/></svg><span data-en="Get the train clip · 7.1 MiB">下载列车样片 · 7.1 MiB</span></a>
         </div>
@@ -179,7 +180,7 @@
             <h3 data-en="What is the value at the cursor?">光标处的采样值是多少？</h3>
             <p data-en="The left channel has 1,024 samples in this record. The cursor reads +0.1667288 at sample 512.">这条记录的左声道有 1024 个采样点。光标停在采样点 512，读数为 +0.1667288。</p>
             <div class="command"><pre><code><span>./yams-probe tui</span> <span>train-passage.mp4</span> <span>--record 452</span> <span>--view audio</span></code></pre></div>
-            <p class="how" data-en="Press g, type sample:512,0 and press Enter. Press w to switch between the waveform and spectrum.">按 g，输入 sample:512,0 后回车。按 w 在波形和频谱之间切换。</p>
+            <p class="how" data-en="Press g, type sample:512,0 and press Enter. Press w to switch between the waveform and spectrum. Press y to see the CLI command for this sample.">按 g，输入 sample:512,0 后回车。按 w 在波形和频谱之间切换，按 y 查看复现这个采样点的 CLI 命令。</p>
           </figcaption>
         </figure>
       </section>

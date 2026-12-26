@@ -111,6 +111,8 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 运行 `./yams-probe tui --demo` 打开[终端工作区](docs/reference.md#在终端交互分析)。按 `i` 浏览问题，`Enter` 选中，`?` 查看快捷键。
 
+[观看 15 秒终端演示（英文 GIF）](landing/media/analyzer/tui-tour.gif?raw=1) · [查看选中的音频采样点（PNG）](landing/media/analyzer/tui-sample.png?raw=1)
+
 [![yams-probe 终端界面并排显示记录 #453、H.264 语法树中选中的 slice_type = 6 和字节 0x9E 中对应的 5 个比特](landing/media/analyzer/tui-bitstream.webp)](landing/media/analyzer/tui-bitstream.webp?raw=1)
 
 在原始[列车样片](landing/media/analyzer/train-passage.mp4?raw=1)所在目录运行下方命令。按 `g`，输入 `0x2E7BEB.1` 后回车，即可看到图中的高亮位置。这里的 5 个比特 `00111` 表示 `slice_type = 6`。

@@ -89,6 +89,9 @@ test('the TUI guide links the original screenshots and works without JavaScript 
     const nodes = elementsOf(html);
     const links = nodes.filter(n => n.tag === 'a' && n.href).map(n => new URL(n.href, url).href);
     assert.ok(links.includes(url + '#probe-tui'));
+    const tour = 'media/analyzer/tui-tour.gif';
+    assert.ok(links.includes(base + tour));
+    await access(new URL('../../landing/' + tour, import.meta.url));
     const panels = nodes.filter(n => n.tag === 'figure' && n.id.startsWith('probe-'));
     assert.deepEqual(panels.map(n => n.id), ['probe-bitstream', 'probe-video', 'probe-audio']);
     assert.deepEqual(nodes.filter(n => n['aria-controls']?.startsWith('probe-')).map(n => n['aria-controls']),
