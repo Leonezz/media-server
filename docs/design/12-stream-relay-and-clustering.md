@@ -214,6 +214,18 @@ url = "rtmp://127.0.0.1:31935/live/out"
 
 ## 6. 管理、权限与观测
 
+### 进程内的任务事件
+
+嵌入宿主通过 `AppConfig::with_media_events` 为本实例的服务生命周期、StreamCenter 和 Relay 安装同一个 [Reporter](../../media-event-dispatch/src/reporter.rs)。普通独立运行默认关闭。宿主在发现信息提交后报告就绪，撤回后报告排空，在回收结束后按结果报告停止或失败。启动未提交、进程退出或直接丢弃运行任务都不会伪造正常停服事件。
+
+[Relay 状态写入器](../../relay/src/service/status.rs) 在每次状态提交时比较阶段、尝试 ID、本地发布代次和安全错误码。发生变化时，释放 `watch` 写锁后直接投递 `RelayChanged`。样本数、重试期限及实时需求计数保留在查询快照里。绑定改变与进入传输阶段是两个独立事实。
+
+受监督的拉流和转推在向中心提交请求前，把任务版本 `job_revision` 和本次尝试 ID 写入 `relay::Session`。消费者用该版本关联 `RelayChanged.job.revision`，再按发布键和订阅 ID 配对释放事件。即使转推在等待订阅回执时被取消，短暂成立的订阅仍可归属到具体任务。只有开始连接才设置任务的 `session_id` 并增加尝试次数。直接调用 `Pull::run` 或 `Push::run` 时没有受监督任务，`job_revision` 为空。
+
+- 目录登记后、工作任务可运行前报告该版本的 `Pending`。重复创建或启动活动任务不会重报。自动重试保留版本，显式重启生成新版本。
+- 任务退出并由注册表回收后，才报告 `Stopped` 或 `Failed`。删除成功且目录移除后报告 `RelayRemoved`。若释放未确认，保留原任务并维持隔离。
+- 这些事件遵循 [直接投递与缺口契约](06-observability.md#业务事件的交付边界)。消费者自行维护外部协议、缓存与恢复机制，不能将事件当作执行命令的确认。
+
 ### 6.1 查询任务
 
 已接入 `GET /rest/v1/relays`。接口读取本节点已登记任务的最新状态，按配置顺序返回 JSON 数组。没有任务时返回 `[]`。调用方需要节点级 `ManagementAction::ListRelays` 授权。仅有播放或某个实例的权限会被拒绝。接口不接受查询参数，响应带 `Cache-Control: no-store`。关闭运行观测不影响任务查询。

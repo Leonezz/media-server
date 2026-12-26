@@ -107,7 +107,7 @@ while let Some(frame) = subscription.recv().await? {
 
 默认选层与 `describe()` 和自动订阅共用同一规则。`Published`、`TracksChanged` 和 `PublicationTracks` 上的 `primary_rid` 标明视频版本的作用域。只有该 RID 的当前配置已接收关键帧，`video_key` 才有值。比较版本时必须同时核对发布代次和 RID，不能把前一层的就绪状态沿用到新层。该状态不表示某个既有订阅已经完成切层。
 
-同名重推、迟到清理和跨模块绑定均核对完整发布键。Relay 携带类型化的协议和尝试 ID，自定义协议只投影为 `Other`。事件不携带地址、原始会话标签或凭据。
+同名重推、迟到清理和跨模块绑定均核对完整发布键。Relay 携带类型化的协议和尝试 ID，受监督的拉流和转推还携带[任务版本](12-stream-relay-and-clustering.md)，以便关联取消期间才完成的发布或订阅。自定义协议只投影为 `Other`。事件不携带地址、原始会话标签或凭据。
 
 ## 5. 协商条件与提交点
 

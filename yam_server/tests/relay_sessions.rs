@@ -66,7 +66,11 @@ struct Node {
 
 impl Node {
     fn new() -> Self {
-        let center = StreamCenter::new();
+        Self::with_media_events(Default::default())
+    }
+
+    fn with_media_events(events: media_event_dispatch::Reporter) -> Self {
+        let center = StreamCenter::new().with_media_events(events);
         Self {
             playback: Playback::default(),
             center: center.handle(),
@@ -625,7 +629,12 @@ async fn stalled_http_headers_timeout_before_claiming_a_name() {
 
 #[tokio::test]
 async fn cancelled_push_waits_for_an_in_flight_subscription_and_releases_its_only_slot() {
+    use media_events::{Consumer, EventKind, MediaEvent};
     use stream_center::{stream_center::CenterLimits, test_support};
+
+    let mut dispatch = media_event_dispatch::Dispatch::new();
+    let (tx, mut inbox) = tokio::sync::mpsc::channel(4);
+    let loss = dispatch.register([EventKind::Subscription], tx);
     let center = StreamCenter::with_limits(
         observability::ObservabilityHub::noop(),
         CenterLimits {
@@ -633,7 +642,8 @@ async fn cancelled_push_waits_for_an_in_flight_subscription_and_releases_its_onl
             ..Default::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_media_events(dispatch.into_reporter());
     let handle = center.handle();
     let tasks = ServiceTasks::new(center);
     let source = handle
@@ -662,6 +672,16 @@ async fn cancelled_push_waits_for_an_in_flight_subscription_and_releases_its_onl
         timeout(LIMIT, run).await.unwrap().unwrap().end,
         SessionEnd::Stopped
     );
+    let event = inbox.try_recv().unwrap();
+    let MediaEvent::Subscribed {
+        consumer: Consumer::RelayPush(attempt),
+        ..
+    } = &*event
+    else {
+        panic!("expected a standalone push, got {event:?}");
+    };
+    assert_eq!(attempt.job_revision, None);
+    assert_eq!(loss.pending(), 0);
     let next = handle
         .subscribe(SubscribeRequest::current(
             PlayProtocol::RTMP,

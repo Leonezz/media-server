@@ -4,6 +4,7 @@ use http_server::{
     config::{MonitoringEndpointsInfo, MoqEndpointInfo, ProtocolEndpointInfo, ServerProtocolsInfo},
     server::HttpServer,
 };
+use media_events::ServerState;
 use observability::ObservabilityHub;
 use rtsp_server::server::RtspServer;
 use stream_center::stream_center::StreamCenter;
@@ -69,6 +70,7 @@ type Services = JoinSet<AppResult<&'static str>>;
 
 // The center must remain available while the protocol tasks close their sessions.
 struct Application {
+    events: media_event_dispatch::Reporter,
     protocols: Services,
     center: Services,
     stop_protocols: CancellationToken,
@@ -151,6 +153,7 @@ impl Startup {
         self.open.cancel();
         Self::wait_for(app, self.running).await?;
         app.discovery.send_replace(info);
+        app.events.server(ServerState::Ready);
         Ok(())
     }
     async fn wait_for(
@@ -220,7 +223,8 @@ impl Drop for Application {
 
 impl Application {
     async fn start(mut config: AppConfig, obs_hub: ObservabilityHub) -> AppResult<Self> {
-        let mut stream_center = StreamCenter::with_observability(obs_hub.clone());
+        let mut stream_center = StreamCenter::with_observability(obs_hub.clone())
+            .with_media_events(config.media_events.clone());
         let tx = stream_center.handle();
 
         let auth = config.admission()?;
@@ -510,6 +514,7 @@ impl Application {
         };
         let shared_capacity = HttpServer::default_capacity();
         let mut app = Self {
+            events: config.media_events,
             protocols: JoinSet::new(),
             center: JoinSet::new(),
             stop_protocols: CancellationToken::new(),
@@ -540,7 +545,9 @@ impl Application {
         });
 
         let relay_count = config.relays.len();
-        let relay = (relay_count > 0).then(|| RelayService::new(tx.clone(), config.relays));
+        let relay = (relay_count > 0).then(|| {
+            RelayService::with_media_events(tx.clone(), config.relays, app.events.clone())
+        });
         let playback = relay.as_ref().map(relay_playback).unwrap_or_default();
         if let Some(service) = relay {
             let management = std::sync::Arc::new(relay::Management(service.handle()));
@@ -771,6 +778,7 @@ impl Application {
         };
 
         self.discovery.send_modify(withdraw);
+        self.events.server(ServerState::Draining);
         // Reserve the final second for the center even when a protocol
         // cannot drain. Never wait unboundedly for a cancelled task to join.
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
@@ -813,6 +821,11 @@ impl Application {
                 );
             }
         }
+        self.events.server(if result.is_ok() {
+            ServerState::Stopped
+        } else {
+            ServerState::Failed
+        });
         result
     }
 }
@@ -1050,6 +1063,7 @@ mod tests {
         withdraw(&mut initial);
         let (discovery, read) = watch::channel(initial);
         let app = Application {
+            events: Default::default(),
             protocols: JoinSet::new(),
             center: JoinSet::new(),
             stop_protocols: CancellationToken::new(),
@@ -1170,6 +1184,10 @@ mod tests {
     #[tokio::test]
     async fn driver_failure_before_first_wait_never_publishes_discovery() {
         let (mut app, read, info) = starting_app();
+        let mut dispatch = media_event_dispatch::Dispatch::new();
+        let (tx, inbox) = tokio::sync::mpsc::channel(1);
+        let loss = dispatch.register([media_events::EventKind::Server], tx);
+        app.events = dispatch.into_reporter();
         let mut startup = Startup::default();
         startup.spawn(&mut app.protocols, "failed", async {
             Err(io::Error::other("startup failed"))
@@ -1178,6 +1196,9 @@ mod tests {
         assert!(matches!(error, AppError::Service { name: "failed", .. }));
         assert!(yams_diagnostics::find_source::<io::Error>(&error).is_some());
         assert!(!read.borrow().http.enabled);
+        drop(app);
+        assert!(inbox.is_closed() && inbox.is_empty());
+        assert_eq!(loss.pending(), 0);
     }
 
     fn capture_shutdown_logs() -> (
@@ -1527,6 +1548,11 @@ mod tests {
             _ => None,
         })
         .unwrap();
+        use media_events::{EventKind, MediaEvent, relay::JobPhase};
+        let mut dispatch = media_event_dispatch::Dispatch::new();
+        let (tx, mut inbox) = tokio::sync::mpsc::channel(32);
+        let loss = dispatch.register([EventKind::Server, EventKind::Relay], tx);
+        let config = config.with_media_events(dispatch.into_reporter());
         let app = Application::start(config, ObservabilityHub::noop())
             .await
             .unwrap();
@@ -1587,6 +1613,46 @@ mod tests {
         })
         .await
         .unwrap();
+
+        let mut lifecycle = Vec::new();
+        let mut failed = false;
+        let mut stopped = false;
+        while let Ok(event) = inbox.try_recv() {
+            let debug = format!("{event:?}");
+            for secret in ["private", "token=", "127.0.0.1", "http://", "rtmp://"] {
+                assert!(!debug.contains(secret));
+            }
+            match &*event {
+                MediaEvent::Server(state) => lifecycle.push(*state),
+                MediaEvent::RelayChanged { job, state }
+                    if job.id == "camera" && state.phase == JobPhase::Failed =>
+                {
+                    assert_eq!(state.last_error, Some("http.status"));
+                    assert!(state.session_id.is_some());
+                    assert!(!failed);
+                    failed = true;
+                }
+                MediaEvent::RelayChanged { job, state }
+                    if job.id == "distribution" && state.phase == JobPhase::Stopped =>
+                {
+                    assert!(state.session_id.is_none());
+                    assert!(state.publication.is_none());
+                    assert!(!stopped);
+                    stopped = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(stopped && failed);
+        assert_eq!(
+            lifecycle,
+            [
+                ServerState::Ready,
+                ServerState::Draining,
+                ServerState::Stopped
+            ]
+        );
+        assert_eq!(loss.pending(), 0);
     }
 
     #[tokio::test]
@@ -1695,7 +1761,11 @@ mod tests {
 
     #[tokio::test]
     async fn service_exit_stops_other_listeners_and_clears_discovery() {
-        let mut app = Application::start(local_config(), ObservabilityHub::noop())
+        let mut dispatch = media_event_dispatch::Dispatch::new();
+        let (tx, mut inbox) = tokio::sync::mpsc::channel(3);
+        let loss = dispatch.register([media_events::EventKind::Server], tx);
+        let config = local_config().with_media_events(dispatch.into_reporter());
+        let mut app = Application::start(config, ObservabilityHub::noop())
             .await
             .unwrap();
         let state = app.discovery.subscribe();
@@ -1712,6 +1782,17 @@ mod tests {
             Err(AppError::UnexpectedExit("test service"))
         ));
         assert!(!state.borrow().rtmp.enabled);
+        for state in [
+            ServerState::Ready,
+            ServerState::Draining,
+            ServerState::Failed,
+        ] {
+            assert_eq!(
+                *inbox.try_recv().unwrap(),
+                media_events::MediaEvent::Server(state)
+            );
+        }
+        assert_eq!(loss.pending(), 0);
         TcpListener::bind((LOCAL, port)).await.unwrap();
     }
 

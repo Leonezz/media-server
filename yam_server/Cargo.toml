@@ -46,6 +46,8 @@ ice-formats = { workspace = true }
 server-utils = { workspace = true, features = ["playback"] }
 stream-center = { workspace = true }
 stream-relay = { workspace = true }
+media-events = { workspace = true }
+media-event-dispatch = { workspace = true }
 
 stream-types = { workspace = true }
 [dev-dependencies]

@@ -528,7 +528,7 @@ impl Demand {
     ) -> WorkerExit {
         let mut changes = self.subscribe();
         loop {
-            job.status.send_modify(|view| {
+            job.status.update(|view| {
                 *view = JobStatus {
                     phase: JobPhase::Dormant,
                     attempts: view.attempts,

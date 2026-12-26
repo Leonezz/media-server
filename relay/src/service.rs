@@ -42,6 +42,9 @@ pub struct JobStatus {
 mod control;
 mod demand;
 mod registry;
+mod status;
+
+pub(crate) use status::StatusWriter;
 
 pub use control::{ControlError, RelayHandle};
 pub use demand::{DemandCoordinator, DemandError, DemandLease};
@@ -141,12 +144,10 @@ impl Diagnostic for ServiceError {
 }
 
 struct Job {
-    id: String,
-    revision: Uuid,
     template: Option<String>,
     demand: Option<Arc<demand::Demand>>,
     transfer: Arc<Transfer>,
-    status: watch::Sender<JobStatus>,
+    status: Arc<StatusWriter>,
 }
 
 fn status_code(error: &RelayError, fallback: &'static str) -> &'static str {
@@ -155,18 +156,19 @@ fn status_code(error: &RelayError, fallback: &'static str) -> &'static str {
 }
 
 impl Job {
+    fn identity(&self) -> &media_events::relay::Job {
+        &self.status.identity
+    }
+
     fn monitor(&self) -> JobMonitor {
-        let (direction, protocol) = match self.transfer.as_ref() {
-            Transfer::Pull(pull) => (Direction::Pull, pull.protocol()),
-            Transfer::Push(push) => (Direction::Push, push.protocol()),
-        };
+        let identity = self.identity();
         JobMonitor {
-            revision: self.revision,
+            revision: identity.revision,
             template: self.template.clone(),
-            id: self.id.clone(),
-            local: self.transfer.local().clone(),
-            direction,
-            protocol,
+            id: identity.id.clone(),
+            local: identity.local.clone(),
+            direction: identity.direction,
+            protocol: identity.protocol,
             status: self.status.subscribe(),
             usage: self.demand.as_ref().map(|d| d.subscribe()),
         }
@@ -218,8 +220,8 @@ impl Job {
                         &error,
                         error.diagnostic_or("relay.failed"),
                         "relay job stopped",
-                        job_id = self.id.as_str(),
-                        revision = tracing::field::display(self.revision),
+                        job_id = self.identity().id.as_str(),
+                        revision = tracing::field::display(self.identity().revision),
                         session_id = tracing::field::display(attempt.id)
                     );
                     return match error {
@@ -237,15 +239,15 @@ impl Job {
                 // transfer is still observable even when nobody needs a retry.
                 if let Some(error) = error {
                     let code = status_code(&error, "relay.interrupted");
-                    self.status.send_modify(|s| s.last_error = Some(code));
+                    self.status.update(|s| s.last_error = Some(code));
                     log_failure!(
                         WARN,
                         "relay.interrupted",
                         &error,
                         error.diagnostic_or("relay.interrupted"),
                         "relay transfer ended without retry",
-                        job_id = self.id.as_str(),
-                        revision = tracing::field::display(self.revision),
+                        job_id = self.identity().id.as_str(),
+                        revision = tracing::field::display(self.identity().revision),
                         session_id = tracing::field::display(attempt.id)
                     );
                 }
@@ -254,7 +256,7 @@ impl Job {
             let delay = backoff.next();
             let until = Instant::now() + delay;
             let code = error.as_ref().map(|e| status_code(e, "relay.retry"));
-            self.status.send_modify(|s| {
+            self.status.update(|s| {
                 s.phase = JobPhase::Backoff;
                 s.claiming = false;
                 s.retries = s.retries.saturating_add(1);
@@ -270,8 +272,8 @@ impl Job {
                     &error,
                     error.diagnostic_or("relay.retry"),
                     "relay will retry after backoff",
-                    job_id = self.id.as_str(),
-                    revision = tracing::field::display(self.revision),
+                    job_id = self.identity().id.as_str(),
+                    revision = tracing::field::display(self.identity().revision),
                     session_id = tracing::field::display(attempt.id),
                     count = count,
                     delay_ms = delay.as_millis() as u64

@@ -91,6 +91,7 @@ pub struct AppConfig {
     pub(crate) listeners: std::collections::BTreeMap<TcpEndpoint, tokio::net::TcpListener>,
     access: Option<AdmissionService>,
     pub(crate) relays: RelayPlan,
+    pub(crate) media_events: media_event_dispatch::Reporter,
     relay_origin: &'static str,
     logger: LoggerSection,
     pub(crate) rtmp_server: Service<SocketAddr>,
@@ -151,6 +152,14 @@ impl AppConfig {
     /// Embedded deployments supply their own credential verifier and policy.
     pub fn with_admission(mut self, service: AdmissionService) -> Self {
         self.access = Some(service);
+        self
+    }
+
+    /// Share one set of event routes across this server, its center and its
+    /// relay supervisor. The caller retains the inboxes and their loss signals.
+    #[must_use]
+    pub fn with_media_events(mut self, events: media_event_dispatch::Reporter) -> Self {
+        self.media_events = events;
         self
     }
 
@@ -507,6 +516,7 @@ impl TryFrom<RawAppConfig> for AppConfig {
         Ok(Self {
             access,
             relays: raw.relay_plan()?,
+            media_events: Default::default(),
             relay_origin: raw.origin("relay.jobs"),
             listeners: Default::default(),
             logger: LoggerSection {
