@@ -17,6 +17,53 @@ pub const START_CODE_PREFIX: [u8; 3] = [0x00, 0x00, 0x01];
 pub const TIMESTAMP_33_MAX: u64 = (1u64 << 33) - 1;
 pub const MAX_PSM_LENGTH: usize = 1018;
 
+// ISO/IEC 13818-1 §§2.5.3–2.5.4. The PSM includes the flags, two
+// descriptor loop lengths and CRC. System headers contain whole P-STD bounds.
+const MIN_PSM_LENGTH: usize = 2 + 2 + 2 + 4;
+const SYSTEM_HEADER_FIXED_LEN: usize = 6;
+const STREAM_BOUND_LEN: usize = 3;
+const PES_HEADER_LEN: usize = 3;
+
+fn check_map_length(len: usize) -> MpegPsFormatResult<()> {
+    if !(MIN_PSM_LENGTH..=MAX_PSM_LENGTH).contains(&len) {
+        return Err(MpegPsFormatError::InvalidPsmLength { len });
+    }
+    Ok(())
+}
+
+// Use the same checks before buffering a record and when tracing its length
+// field. A bad declaration cannot become valid by supplying more bytes.
+fn checked_record_length(id: u8, raw: u16) -> MpegPsFormatResult<u16> {
+    let len = usize::from(raw);
+    match id {
+        stream_id::SYSTEM_HEADER => {
+            let bounds = len.checked_sub(SYSTEM_HEADER_FIXED_LEN).ok_or(
+                MpegPsFormatError::InvalidLength {
+                    field: "system_header.header_length",
+                    len,
+                },
+            )?;
+            let remaining = bounds % STREAM_BOUND_LEN;
+            if remaining != 0 {
+                return Err(MpegPsFormatError::TrailingBytes {
+                    field: "system_header",
+                    remaining,
+                });
+            }
+        }
+        stream_id::PROGRAM_STREAM_MAP => check_map_length(len)?,
+        stream_id if len == 0 => return Err(MpegPsFormatError::UnboundedPesLength { stream_id }),
+        stream_id if stream_id::has_optional_pes_header(stream_id) && len < PES_HEADER_LEN => {
+            return Err(MpegPsFormatError::InvalidLength {
+                field: "pes_packet_length",
+                len,
+            });
+        }
+        _ => {}
+    }
+    Ok(raw)
+}
+
 pub mod stream_id {
     pub const PROGRAM_END: u8 = 0xB9;
     pub const PACK_HEADER: u8 = 0xBA;
@@ -503,13 +550,9 @@ impl WireInspect for PsSystemHeader {
                 stream_id: sc.get(3).copied().unwrap_or(0),
             });
         }
-        let header_length = c.u16_be(f.header_length)?;
-        if header_length < 6 {
-            return Err(MpegPsFormatError::InvalidLength {
-                field: "system_header.header_length",
-                len: usize::from(header_length),
-            });
-        }
+        let header_length = c.try_map_u16_be(f.header_length, |len| {
+            checked_record_length(stream_id::SYSTEM_HEADER, len)
+        })?;
         c.sub_bytes(f.body, usize::from(header_length), |sub| {
             let rate_bound = sub.msb_fields::<3, _, _, MpegPsFormatError, _>(f.rate_bits, |b| {
                 b.try_map_bits(f.marker_1, 1, |v| {
@@ -561,7 +604,7 @@ impl WireInspect for PsSystemHeader {
                 })?;
             let mut stream_bounds = Vec::new();
             let mut idx = 0u32;
-            while sub.remaining() >= 3 {
+            while sub.remaining() != 0 {
                 let entry = sub.scope_indexed(f.stream_bounds, idx, |ec| {
                     let stream_id = ec.u8(bf.stream_id)?;
                     let (buffer_bound_scale, buffer_size_bound) = ec
@@ -587,12 +630,6 @@ impl WireInspect for PsSystemHeader {
                 })?;
                 stream_bounds.push(entry);
                 idx = idx.saturating_add(1);
-            }
-            if sub.remaining() > 0 {
-                return Err(MpegPsFormatError::TrailingBytes {
-                    field: "system_header",
-                    remaining: sub.remaining(),
-                });
             }
             Ok(Self {
                 header_length,
@@ -622,7 +659,7 @@ impl WireEncode for PsSystemHeader {
     type Error = MpegPsFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> MpegPsFormatResult<()> {
-        let len = 6usize + self.stream_bounds.len() * 3;
+        let len = SYSTEM_HEADER_FIXED_LEN + self.stream_bounds.len() * STREAM_BOUND_LEN;
         let header_length = u16::try_from(len).map_err(|_| MpegPsFormatError::InvalidLength {
             field: "system_header.header_length",
             len,
@@ -721,10 +758,8 @@ impl ProgramStreamMap {
             })
             .collect();
         let es_map_len = elementary_streams.len() * 4;
-        let map_len = 2 + 2 + 2 + es_map_len + 4;
-        if map_len > MAX_PSM_LENGTH {
-            return Err(MpegPsFormatError::InvalidPsmLength { len: map_len });
-        }
+        let map_len = MIN_PSM_LENGTH + es_map_len;
+        check_map_length(map_len)?;
         let mut psm = Self {
             map_length: map_len as u16,
             current_next_indicator: true,
@@ -761,11 +796,10 @@ impl WireInspect for ProgramStreamMap {
                 stream_id: sc.get(3).copied().unwrap_or(0),
             });
         }
-        let map_length = c.u16_be(f.map_length)?;
+        let map_length = c.try_map_u16_be(f.map_length, |len| {
+            checked_record_length(stream_id::PROGRAM_STREAM_MAP, len)
+        })?;
         let len = usize::from(map_length);
-        if !(10..=MAX_PSM_LENGTH).contains(&len) {
-            return Err(MpegPsFormatError::InvalidPsmLength { len });
-        }
         // Snapshot the full section bytes for MPEG-2 CRC-32 validation over header + body + CRC.
         if c.remaining() < len {
             return Err(wire_codec::WireCodecError::UnexpectedEof {
@@ -887,10 +921,8 @@ impl WireEncode for ProgramStreamMap {
             .iter()
             .map(|e| 4 + e.es_info.len())
             .sum();
-        let map_len = 2 + 2 + self.program_stream_info.len() + 2 + es_map_len + 4;
-        if map_len > MAX_PSM_LENGTH {
-            return Err(MpegPsFormatError::InvalidPsmLength { len: map_len });
-        }
+        let map_len = MIN_PSM_LENGTH + self.program_stream_info.len() + es_map_len;
+        check_map_length(map_len)?;
         let mut buf = Vec::with_capacity(6 + map_len);
         buf.extend_from_slice(&[0x00, 0x00, 0x01, stream_id::PROGRAM_STREAM_MAP]);
         buf.extend_from_slice(&(map_len as u16).to_be_bytes());
@@ -968,10 +1000,9 @@ impl WireInspect for PsPesPacket {
             return Err(MpegPsFormatError::InvalidStartCodePrefix);
         }
         let stream_id = c.u8(f.stream_id)?;
-        let pes_packet_length = c.u16_be(f.pes_packet_length)?;
-        if pes_packet_length == 0 {
-            return Err(MpegPsFormatError::UnboundedPesLength { stream_id });
-        }
+        let pes_packet_length = c.try_map_u16_be(f.pes_packet_length, |len| {
+            checked_record_length(stream_id, len)
+        })?;
         let packet_len = usize::from(pes_packet_length);
         if !stream_id::has_optional_pes_header(stream_id) {
             let payload = c.bytes(f.payload, packet_len)?;
@@ -1010,7 +1041,7 @@ impl WireInspect for PsPesPacket {
                     Ok(pts_dts)
                 })?;
             let pes_header_data_length = usize::from(sub.u8(f.pes_header_data_length)?);
-            if 3 + pes_header_data_length > packet_len {
+            if PES_HEADER_LEN + pes_header_data_length > packet_len {
                 return Err(MpegPsFormatError::PesHeaderOverflow {
                     header_len: pes_header_data_length,
                     packet_len,
@@ -1071,6 +1102,7 @@ impl WireEncode for PsPesPacket {
                     len: self.payload.len(),
                 }
             })?;
+            checked_record_length(self.stream_id, len)?;
             writer.transaction::<_, MpegPsFormatError>(|w| {
                 w.write_slice(&START_CODE_PREFIX);
                 w.write_u8(self.stream_id);
@@ -1086,7 +1118,7 @@ impl WireEncode for PsPesPacket {
             (None, None) => (PtsDtsFlags::None, 0usize),
             (None, Some(_)) => return Err(MpegPsFormatError::ForbiddenPtsDtsFlags),
         };
-        let total = 3 + hdr_len + self.payload.len();
+        let total = PES_HEADER_LEN + hdr_len + self.payload.len();
         let pes_packet_length =
             u16::try_from(total).map_err(|_| MpegPsFormatError::InvalidLength {
                 field: "pes_packet_length",
@@ -1200,7 +1232,8 @@ impl WireFrame for PsRecord {
                 let Some(bytes) = buf.get(CODE_LEN..LENGTH_HEADER) else {
                     return Ok(None);
                 };
-                LENGTH_HEADER + usize::from(u16::from_be_bytes([bytes[0], bytes[1]]))
+                let length = checked_record_length(id, u16::from_be_bytes([bytes[0], bytes[1]]))?;
+                LENGTH_HEADER + usize::from(length)
             }
             stream_id => return Err(MpegPsFormatError::UnexpectedStreamId { stream_id }),
         };
@@ -1220,6 +1253,40 @@ impl WireDecode for PsRecord {
 mod tests {
     use super::*;
     use wire_codec::{BitHit, BitPos, NodeStatus};
+
+    #[test]
+    fn reject_known_invalid_lengths_without_waiting_for_the_body() {
+        for (id, len) in [
+            (stream_id::SYSTEM_HEADER, 5_u16),
+            (stream_id::SYSTEM_HEADER, 8),
+            (stream_id::PROGRAM_STREAM_MAP, 9),
+            (stream_id::PROGRAM_STREAM_MAP, u16::MAX),
+            (stream_id::VIDEO_MIN, 0),
+            (stream_id::AUDIO_MIN, 2),
+        ] {
+            let [hi, lo] = len.to_be_bytes();
+            let header = [0, 0, 1, id, hi, lo];
+            assert_eq!(PsRecord::peek_frame_len(&header[..5]).unwrap(), None);
+            let error = PsRecord::peek_frame_len(&header).unwrap_err();
+            let decoded = PsRecord::decode_exact(header.as_slice()).unwrap_err();
+            let inspected = PsRecord::inspect_bytes(Bytes::copy_from_slice(&header));
+            let traced = inspected.parsed.unwrap_err();
+            assert_eq!(error.to_string(), decoded.to_string());
+            assert_eq!(error.to_string(), traced.to_string());
+            assert!(matches!(
+                error,
+                MpegPsFormatError::InvalidLength { .. }
+                    | MpegPsFormatError::TrailingBytes { .. }
+                    | MpegPsFormatError::InvalidPsmLength { .. }
+                    | MpegPsFormatError::UnboundedPesLength { .. }
+            ));
+        }
+        // Padding PES has no optional header, so one byte is enough.
+        assert_eq!(
+            PsRecord::peek_frame_len(&[0, 0, 1, stream_id::PADDING_STREAM, 0, 1]).unwrap(),
+            Some(7)
+        );
+    }
 
     #[test]
     fn record_lengths_are_known_before_the_body_and_independent_of_the_suffix() {

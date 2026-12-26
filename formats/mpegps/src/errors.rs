@@ -15,7 +15,11 @@ pub enum MpegPsFormatError {
     InvalidMarker { field: &'static str, value: u8 },
     #[error("forbidden PTS/DTS flags 0b01")]
     ForbiddenPtsDtsFlags,
-    #[error("invalid PSM length {len} (expected 6..=1018)")]
+    #[error(
+        "invalid PSM length {len} (expected {}..={})",
+        crate::MIN_PSM_LENGTH,
+        crate::MAX_PSM_LENGTH
+    )]
     InvalidPsmLength { len: usize },
     #[error("PSM CRC-32 mismatch: expected {expected:#010x}, actual {actual:#010x}")]
     PsmCrcMismatch { expected: u32, actual: u32 },

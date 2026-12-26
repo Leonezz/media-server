@@ -1249,6 +1249,24 @@ mod tests {
     }
 
     #[test]
+    fn byte_stream_recovers_from_garbage_and_an_impossible_map_at_every_split() {
+        let junk = [0xff, 0, 0, 1, stream_id::PROGRAM_STREAM_MAP, 0xff, 0xff];
+        let valid = pes(stream_id::AUDIO_MIN, ADTS);
+        let bytes = [junk.as_slice(), &valid].concat();
+        for cut in 0..=bytes.len() {
+            let mut demux = MpegPsDemuxer::new();
+            let mut out = Vec::new();
+            demux.push(&bytes[..cut], &mut out).unwrap();
+            demux.push(&bytes[cut..], &mut out).unwrap();
+            assert!(matches!(
+                out.as_slice(),
+                [MediaFrame::AudioConfig { .. }, MediaFrame::Audio { .. }]
+            ));
+            assert!(demux.flush_eof().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn resync_limit_persists_across_multiple_push_calls() {
         let mut demux = MpegPsDemuxer::new();
         let chunk = vec![0xAAu8; 32 * 1024 + 1024];
