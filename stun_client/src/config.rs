@@ -16,12 +16,14 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn validate(&self) -> Result<(), AppError> {
-        if self.server.trim().is_empty() {
-            return Err(AppError::InvalidServer);
-        }
+        self.validated_target().map(drop)
+    }
+
+    pub(super) fn validated_target(&self) -> Result<super::Target, AppError> {
+        let target = super::parse_target(&self.server, self.tls)?;
         if self.ca_cert.is_some() && self.insecure {
             return Err(AppError::ConflictingTlsOptions);
         }
-        Ok(())
+        Ok(target)
     }
 }

@@ -235,13 +235,11 @@ impl TrackSchedule {
     }
 }
 
-const MAX_SUBTITLE_CONSUMED_SEGMENTS: usize = 1024;
-
 struct DashSubtitleState {
     demux: HttpFmp4DemuxEngine,
     committed_init_url: Option<Url>,
-    consumed: HashSet<u64>,
-    consumed_order: VecDeque<u64>,
+    rendition: (Option<u32>, String),
+    completed_through: Option<u64>,
     awaiting_video_keyframe: bool,
     progress: MediaProgress,
     pending: VecDeque<(bool, u64, Url)>,
@@ -402,15 +400,8 @@ impl DashPullEngine {
     }
 
     pub fn note_subtitle_segment_fetched(&mut self, number: u64) {
-        if let Some(sub) = &mut self.subtitle
-            && sub.consumed.insert(number)
-        {
-            sub.consumed_order.push_back(number);
-            while sub.consumed_order.len() > MAX_SUBTITLE_CONSUMED_SEGMENTS {
-                if let Some(old) = sub.consumed_order.pop_front() {
-                    sub.consumed.remove(&old);
-                }
-            }
+        if let Some(sub) = &mut self.subtitle {
+            sub.completed_through = sub.completed_through.max(Some(number));
         }
     }
 
@@ -1004,12 +995,22 @@ impl DashPullEngine {
             segs_to_queue.push((seg.number, seg_url));
         }
         self.mpd_remaining_budget = remaining_budget;
+        // Period changes reset the entire subtitle state. A different selected
+        // rendition in the same Period also has its own numbering and init.
+        let rendition = (sub_sel.aset.id, sub_sel.rep.id.clone());
+        if self
+            .subtitle
+            .as_ref()
+            .is_some_and(|sub| sub.rendition != rendition)
+        {
+            self.subtitle = None;
+        }
         let sub = self.subtitle.get_or_insert_with(|| {
             Box::new(DashSubtitleState {
                 demux: HttpFmp4DemuxEngine::new(sub_demux_cfg),
                 committed_init_url: None,
-                consumed: HashSet::new(),
-                consumed_order: VecDeque::new(),
+                rendition,
+                completed_through: None,
                 awaiting_video_keyframe: false,
                 progress: MediaProgress::default(),
                 pending: VecDeque::new(),
@@ -1024,17 +1025,20 @@ impl DashPullEngine {
         {
             sub.pending.push_back((true, 0, init_url));
         }
-        for (number, seg_url) in segs_to_queue {
-            if sub.consumed.contains(&number)
-                || sub
-                    .pending
-                    .iter()
-                    .any(|(is_init, n, _)| !*is_init && *n == number)
-            {
-                continue;
-            }
-            sub.pending.push_back((false, number, seg_url));
-        }
+        // The driver commits media in order. Init has no media number and
+        // must not hide a valid segment zero. Do not rescan the growing queue.
+        let through = sub
+            .pending
+            .iter()
+            .rev()
+            .find_map(|(init, n, _)| (!init).then_some(*n))
+            .max(sub.completed_through);
+        sub.pending.extend(
+            segs_to_queue
+                .into_iter()
+                .filter(|(number, _)| Some(*number) > through)
+                .map(|(number, url)| (false, number, url)),
+        );
         Ok(())
     }
 

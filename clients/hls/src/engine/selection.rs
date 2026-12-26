@@ -29,17 +29,29 @@ pub(super) fn resolve_master_targets(
     Ok((primary_url, audio_url))
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct SubtitleRendition {
+    pub(super) url: Url,
+    pub(super) language: Option<String>,
+    group_id: String,
+    name: String,
+}
+
 pub(super) fn resolve_subtitle_rendition(
     layer: Option<&str>,
     master_url: &Url,
     master: &MasterPlaylist,
-) -> HlsClientResult<Option<(Url, Option<String>)>> {
+) -> HlsClientResult<Option<SubtitleRendition>> {
     let group = select_variant(master, layer)
         .ok()
         .and_then(|v| v.subtitles.as_deref());
     let rendition = group
         .and_then(|group_id| select_rendition(master, MediaType::Subtitles, group_id))
         .or_else(|| {
+            // Never borrow a group referenced only by a different variant.
+            if master.variants.iter().any(|v| v.subtitles.is_some()) {
+                return None;
+            }
             let mut candidates = master
                 .media
                 .iter()
@@ -66,7 +78,12 @@ pub(super) fn resolve_subtitle_rendition(
         return Ok(None);
     };
     let resolved = resolve_hls_url(master_url, uri)?;
-    Ok(Some((resolved, rendition.language.clone())))
+    Ok(Some(SubtitleRendition {
+        url: resolved,
+        language: rendition.language.clone(),
+        group_id: rendition.group_id.clone(),
+        name: rendition.name.clone(),
+    }))
 }
 
 fn select_variant<'a>(

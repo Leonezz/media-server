@@ -14,6 +14,7 @@ pub(super) struct PendingVariant {
     preference: Option<String>,
     primary: Url,
     audio: Option<Url>,
+    subtitles: Option<super::selection::SubtitleRendition>,
     phase: Phase,
 }
 
@@ -67,15 +68,28 @@ impl HlsPullEngine {
                 return false;
             }
         };
+        let subtitles = if self.pull_subtitles {
+            match super::resolve_subtitle_rendition(layer.as_deref(), master_url, master) {
+                Ok(subtitles) => subtitles,
+                Err(error) => {
+                    self.layer_failures.record("hls.resolve", &error);
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
         if self.primary.media_url.as_ref() == Some(&primary) && !self.changes_audio(audio.as_ref())
         {
             self.preferred_layer = layer;
+            self.commit_subtitles(subtitles);
             return self.pending_variant.take().is_some();
         }
         self.pending_variant = Some(PendingVariant {
             preference: layer,
             primary,
             audio,
+            subtitles,
             phase: Phase::Ready,
         });
         true
@@ -358,6 +372,7 @@ impl HlsPullEngine {
         };
         self.preferred_layer = pending.preference;
         self.commit_variant(primary, change_audio, audio);
+        self.commit_subtitles(pending.subtitles);
         Ok(())
     }
 

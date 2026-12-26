@@ -518,11 +518,21 @@ impl TsbpdReceiver {
     /// Drain all in-order packets whose TSBPD deadline has passed at `now`.
     /// Skips `DROPREQ` tombstones and, when `tlpktdrop` is enabled, missing gaps once due.
     pub fn poll_deliver(&mut self, now: Instant) -> VecDeque<Bytes> {
+        self.drain_ready(Some(now))
+    }
+
+    /// SHUTDOWN ends the playout clock. Release only the contiguous prefix
+    /// already received, never skip a missing packet to manufacture an EOF.
+    pub(crate) fn finish(&mut self) -> VecDeque<Bytes> {
+        self.drain_ready(None)
+    }
+
+    fn drain_ready(&mut self, now: Option<Instant>) -> VecDeque<Bytes> {
         let mut out = VecDeque::new();
         loop {
             self.skip_leading_tombstones();
             if let Some(entry) = self.packets.get(&self.next_deliver_ext) {
-                if now >= entry.delivery_at {
+                if now.is_none_or(|at| at >= entry.delivery_at) {
                     let (_, entry) = self.packets.pop_first().expect("present");
                     self.buffered_bytes = self.buffered_bytes.saturating_sub(entry.payload.len());
                     out.push_back(entry.payload);
@@ -533,7 +543,7 @@ impl TsbpdReceiver {
             }
             if self.tlpktdrop
                 && let Some((&next_ext, next_entry)) = self.packets.first_key_value()
-                && now >= next_entry.delivery_at
+                && now.is_some_and(|at| at >= next_entry.delivery_at)
             {
                 let dropped = self.count_evicted_unacked(self.next_deliver_ext, next_ext);
                 self.dropped_too_late = self.dropped_too_late.saturating_add(dropped);

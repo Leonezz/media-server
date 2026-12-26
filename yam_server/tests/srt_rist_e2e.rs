@@ -1564,7 +1564,7 @@ async fn rist_ingest_conflict_does_not_crash_server_and_egress_handles_multiple_
     // RistPushSession Listener mode enforces connect timeout cleanly.
     let listener_url = RistTargetUrl::parse("rist://@127.0.0.1:0?profile=1").unwrap();
     let cfg = RistClientConfig {
-        read_idle_timeout: Duration::from_millis(150),
+        connect_timeout: Duration::from_millis(150),
         ..Default::default()
     };
     let res = timeout(
