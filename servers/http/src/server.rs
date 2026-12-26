@@ -323,13 +323,22 @@ impl HttpServer {
     }
 
     pub fn with_vod_archive(
-        mut self,
+        self,
         config: crate::sessions::vod::VodArchiveConfig,
     ) -> std::io::Result<Self> {
         let manager = Arc::new(crate::sessions::vod::VodArchiveManager::try_new(config)?);
+        Ok(self.with_shared_vod_archive(manager))
+    }
+
+    /// Inject a host-owned shared [`VodArchiveManager`] so HTTP, HTTPS, and HTTP/3
+    /// listeners share one disk-usage ledger and recording store.
+    pub fn with_shared_vod_archive(
+        mut self,
+        manager: Arc<crate::sessions::vod::VodArchiveManager>,
+    ) -> Self {
         self.context.cmaf_packager.set_vod_archive(manager.clone());
         self.context.vod_archive = Some(manager);
-        Ok(self)
+        self
     }
 
     pub fn with_httpfmp4_config(mut self, config: HttpFmp4SessionConfig) -> Self {
@@ -1515,5 +1524,87 @@ mod tests {
             "expected InterruptedTransfer source"
         );
         assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_vod_archive_is_served_by_both_http_and_https_routers() {
+        use axum::{body::Body, http::Request};
+        use std::num::NonZeroU64;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "yams-shared-vod-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = TempDirGuard(dir.clone());
+        let stream_dir = dir.join("live").join("demo");
+        std::fs::create_dir_all(&stream_dir).unwrap();
+        std::fs::write(
+            stream_dir.join(crate::sessions::vod::VOD_ARCHIVE_FILENAME),
+            b"0123456789abcdef",
+        )
+        .unwrap();
+
+        let center = stream_center::stream_center::StreamCenter::new();
+        let handle = center.handle();
+        let listener_http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_https = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let packager = CmafPackagerManager::default();
+        let vod_cfg = crate::sessions::vod::VodArchiveConfig::try_new(
+            dir.clone(),
+            NonZeroU64::new(1024).unwrap(),
+            NonZeroU64::new(4096).unwrap(),
+            false,
+        )
+        .unwrap();
+        let vod = Arc::new(crate::sessions::vod::VodArchiveManager::try_new(vod_cfg).unwrap());
+        let http = HttpServer::try_new(
+            listener_http,
+            handle.clone(),
+            None,
+            AdmissionService::local_development(),
+        )
+        .unwrap()
+        .with_shared_cmaf_packager(packager.clone())
+        .with_shared_vod_archive(vod.clone());
+        let https = HttpServer::try_new(
+            listener_https,
+            handle,
+            None,
+            AdmissionService::local_development(),
+        )
+        .unwrap()
+        .with_shared_cmaf_packager(packager)
+        .with_shared_vod_archive(vod);
+
+        assert!(Arc::ptr_eq(
+            http.context().vod_archive.as_ref().unwrap(),
+            https.context().vod_archive.as_ref().unwrap()
+        ));
+        for ctx in [http.context().clone(), https.context().clone()] {
+            let router =
+                HttpServer::build_router(ctx).layer(axum::Extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
+                )));
+            let resp = router
+                .oneshot(
+                    Request::get("/vod/v1/live/demo/archive.cmfv")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
     }
 }

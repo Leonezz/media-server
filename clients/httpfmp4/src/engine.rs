@@ -35,6 +35,7 @@ enum DemuxBackend {
         pending: Vec<u8>,
         strict_cc: bool,
         peer_ts_origin: Option<i128>,
+        fallback_constant_iv: Option<[u8; 16]>,
     },
     MpegTs {
         demux: Box<MpegTsStreamDemuxEngine>,
@@ -89,6 +90,7 @@ impl HttpFmp4DemuxEngine {
             pending: Vec::new(),
             strict_cc: false,
             peer_ts_origin: None,
+            fallback_constant_iv: None,
         })
     }
 
@@ -263,7 +265,14 @@ impl HttpFmp4DemuxEngine {
 
     /// Forward an external manifest fallback constant IV (e.g. HLS `#EXT-X-KEY` `IV=`).
     pub fn set_fallback_constant_iv(&mut self, iv: Option<[u8; 16]>) {
-        self.demux.set_fallback_constant_iv(iv);
+        match &mut self.backend {
+            DemuxBackend::Fmp4(d) => d.set_fallback_constant_iv(iv),
+            DemuxBackend::AutoPending {
+                fallback_constant_iv,
+                ..
+            } => *fallback_constant_iv = iv,
+            DemuxBackend::MpegTs { .. } => {}
+        }
     }
 
     #[inline]
@@ -387,6 +396,7 @@ impl HttpFmp4DemuxEngine {
                     pending: Vec::new(),
                     strict_cc: false,
                     peer_ts_origin: None,
+                    fallback_constant_iv: None,
                 },
             );
             let DemuxBackend::AutoPending {
@@ -394,6 +404,7 @@ impl HttpFmp4DemuxEngine {
                 cmaf,
                 strict_cc,
                 peer_ts_origin,
+                fallback_constant_iv,
                 ..
             } = old
             else {
@@ -421,11 +432,12 @@ impl HttpFmp4DemuxEngine {
                     segment_stream_origin: 0,
                 }
             } else {
-                let engine = if cmaf {
+                let mut engine = if cmaf {
                     Fmp4StreamDemuxEngine::new_cmaf(fmp4_cfg)
                 } else {
                     Fmp4StreamDemuxEngine::new(fmp4_cfg)
                 };
+                engine.set_fallback_constant_iv(fallback_constant_iv);
                 DemuxBackend::Fmp4(Box::new(engine))
             };
             // Avoid double-counting `bytes_received` when replaying `first_bytes`.
@@ -755,6 +767,7 @@ impl HttpFmp4DemuxEngine {
                 fmp4_cfg,
                 cmaf,
                 pending,
+                fallback_constant_iv,
                 ..
             } => {
                 if pending.is_empty() {
@@ -774,6 +787,7 @@ impl HttpFmp4DemuxEngine {
                 } else {
                     Fmp4StreamDemuxEngine::new(fmp4_cfg.clone())
                 };
+                tmp.set_fallback_constant_iv(*fallback_constant_iv);
                 tmp.push_bytes(pending, &mut Vec::new())?;
                 tmp.finish_eof()?;
                 Ok(())
@@ -1301,5 +1315,38 @@ mod tests {
                 }
             )
         ));
+    }
+
+    #[test]
+    fn auto_pending_retains_fallback_constant_iv_across_fmp4_transition() {
+        let mut engine = HttpFmp4DemuxEngine::new_hls_auto(Fmp4StreamDemuxConfig::default(), false);
+        let iv = [0x42u8; 16];
+        engine.set_fallback_constant_iv(Some(iv));
+        assert!(matches!(
+            &engine.backend,
+            DemuxBackend::AutoPending {
+                fallback_constant_iv: Some(stored),
+                ..
+            } if *stored == iv
+        ));
+        engine.set_fallback_constant_iv(None);
+        assert!(matches!(
+            &engine.backend,
+            DemuxBackend::AutoPending {
+                fallback_constant_iv: None,
+                ..
+            }
+        ));
+        engine.set_fallback_constant_iv(Some(iv));
+        // Minimal valid ftyp box transitions AutoPending -> DemuxBackend::Fmp4.
+        let mut ftyp = Vec::from(16u32.to_be_bytes());
+        ftyp.extend_from_slice(b"ftypisom");
+        ftyp.extend_from_slice(&0u32.to_be_bytes());
+        let mut tap = CollectTap::default();
+        let mut out = Vec::new();
+        engine
+            .push_bytes(&ftyp, Instant::now(), &mut tap, &mut out)
+            .unwrap();
+        assert!(matches!(engine.backend, DemuxBackend::Fmp4(_)));
     }
 }
