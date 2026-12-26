@@ -67,7 +67,7 @@ impl IvfRecords {
     }
 }
 
-/// Ingest an IVF container (`DKIF` file header + 12-byte frame headers) carrying AV1/VP8/VP9.
+/// Ingest an IVF container (`DKIF` file header + 12-byte frame headers) carrying AV1/AV2/VP8/VP9.
 pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     ingest_ivf_observed(source, &mut ())
 }
@@ -102,8 +102,11 @@ pub(crate) fn read(
             });
         }
     };
+    // SVT-AV2 0.1 writes AV02 and a sequence of Annex B OBUs per IVF record.
+    const AV2_FOURCC: &[u8; 4] = b"AV02";
     let codec = match &header.fourcc {
         b"AV01" => bindings.identify(VideoCodecCommon::AV1),
+        AV2_FOURCC if bindings.get(&crate::codecs::AV2).is_some() => crate::codecs::AV2,
         b"VP80" => bindings.identify(VideoCodecCommon::VP8),
         b"VP90" => bindings.identify(VideoCodecCommon::VP9),
         other => CodecKind::Unknown(String::from_utf8_lossy(other).into_owned()),
@@ -136,6 +139,9 @@ pub(crate) fn read(
     let mut offset = header.header_size();
     draft.container_configs.video = bindings;
     draft.container_configs.ivf.header = Some(header);
+    if codec == crate::codecs::AV2 {
+        draft.container_configs.video_track = Some(super::elementary::syntax_only(&codec));
+    }
     let mut gop_index = 0u32;
     let mut track = video::Track::default();
     let binding = bindings.get(&codec);

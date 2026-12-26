@@ -1264,11 +1264,11 @@ mod tests {
     }
 
     #[test]
-    fn annex_b_framing_reports_both_byte_stream_definitions() {
+    fn annex_b_framing_reports_all_three_byte_stream_definitions() {
         use crate::annexb::AnnexB;
         use wire_codec::WireInspectWith;
 
-        // Annex B framing cites both AVC and HEVC byte-stream clauses.
+        // Each codec cites its own Annex B byte-stream clauses.
         let annexb = AnnexB::inspect_slice_with(&[0, 0, 0, 1, 0x09, 0xf0, 0], 4..6);
         assert!(annexb.parsed.is_ok());
         let sc_refs: Vec<_> = node(&annexb.tree, "start_code")
@@ -1278,6 +1278,7 @@ mod tests {
             .collect();
         assert!(sc_refs.iter().any(|c| c == "ITU-T H.264 Annex B.1.1"));
         assert!(sc_refs.iter().any(|c| c == "ITU-T H.265 Annex B.2.1"));
+        assert!(sc_refs.iter().any(|c| c == "ITU-T H.266 Annex B.2.1"));
         assert!(
             node(&annexb.tree, "trailing_zero_8bits")
                 .semantics()

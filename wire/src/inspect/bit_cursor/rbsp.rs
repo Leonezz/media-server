@@ -4,7 +4,7 @@ use bytes::Bytes;
 use crate::{
     bit_reader::BitRead,
     errors::{WireCodecError, WireCodecResult},
-    inspect::tree::{BitOrder, BitPos, record_escape_sorted},
+    inspect::tree::{BitOrder, BitPos, FieldSpec, record_escape_sorted},
 };
 
 use super::{BitCursor, InspectBitReader, RbspBitCursor, TracedBitSource};
@@ -216,6 +216,28 @@ impl<B: AsRef<[u8]>> RbspBitCursor for OwnedRbspBitReader<B> {
     fn more_rbsp_data(&self) -> bool {
         OwnedRbspBitReader::more_rbsp_data(self)
     }
+
+    fn remaining_rbsp_bits(&self) -> WireCodecResult<u32> {
+        crate::ebsp::remaining_rbsp_bits(
+            &self.ebsp.as_ref()[self.next_idx..],
+            self.zeros_run,
+            self.bits_left,
+        )
+    }
+
+    fn rbsp_remainder(&mut self, _field: FieldSpec) -> WireCodecResult<u32> {
+        let bytes = self.ebsp.as_ref().len();
+        let max = (u32::MAX / 8) as usize;
+        if bytes > max {
+            return Err(WireCodecError::LengthOverflow { value: bytes, max });
+        }
+        let start = self.logical_bits;
+        self.byte_align();
+        while self.pull_next_rbsp_byte().is_some() {
+            self.logical_bits += 8;
+        }
+        Ok(self.logical_bits - start)
+    }
 }
 
 impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
@@ -233,24 +255,9 @@ impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
 
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32) {
         let slice = self.ebsp.as_ref();
-        let mut idx = self.next_idx;
-        let mut z = self.zeros_run;
-        let mut rem_rbsp_bytes = 0u32;
-        while idx < slice.len() {
-            let b = slice[idx];
-            idx += 1;
-            if z == 2 && b == 0x03 {
-                z = 0;
-                continue;
-            }
-            z = if b == 0 {
-                z.saturating_add(1).min(2)
-            } else {
-                0
-            };
-            rem_rbsp_bytes += 1;
-        }
-        let total_logical = self.logical_bits + u32::from(self.bits_left) + rem_rbsp_bytes * 8;
+        let total_logical = self
+            .logical_bits
+            .saturating_add(self.remaining_rbsp_bits().unwrap_or(u32::MAX));
         (
             BitPos::new(base_byte + (slice.len() as u32), 0),
             total_logical,

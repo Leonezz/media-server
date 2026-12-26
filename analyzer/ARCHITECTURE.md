@@ -298,11 +298,18 @@ configuration. A citation alone says nothing about which checks ran.
   to the track analyzer for one record. Configuration order and physical offsets
   are independent. A failed assembly keeps the packet links and blocks decoding
   of the incomplete unit.
-- **Annex B.** Each parameter set has its own entry. An AUD immediately before
+- **AVC and HEVC Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
   selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix
   and the parameter sets needed for decoding. The first resolved picture supplies
   the track's visible dimensions. Trailing zero bytes belong to the packet.
+- **VVC and AV2.** The [elementary readers](inputs/src/ingest/elementary.rs)
+  index a VVC Annex B NAL or a length-prefixed AV2 OBU as one untimed
+  `FrameKind::Unit`. IVF with FourCC `AV02` retains its record timestamps and
+  can hold multiple AV2 temporal units in one record. The [video bindings](inputs/src/video/elementary.rs)
+  expose syntax without a streaming codec ID or a preview provider. Unit counts
+  do not establish pictures, random access points or a presentation timeline.
+  Raw export copies the requested units without adding configuration records.
 - **Clocks.** `FrameTime` retains the source ticks, `ClockDomain` and rational time base.
   `checked_micros()` converts elapsed presentation ticks and reports overflow. Choose presentation time for display
   alignment, DTS for decode order and packet `arrival_us` for transport timing.

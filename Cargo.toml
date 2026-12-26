@@ -202,7 +202,9 @@ codec-prores = { path = "codec/prores" }
 codec-vp8 = { path = "codec/vp8" }
 codec-vp9 = { path = "codec/vp9" }
 codec-hevc = { path = "codec/hevc" }
+codec-vvc = { path = "codec/vvc" }
 codec-av1 = { path = "codec/av1" }
+codec-av2 = { path = "codec/av2" }
 
 amf-formats = { path = "formats/amf" }
 dash-formats = { path = "formats/dash" }

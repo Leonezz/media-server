@@ -25,8 +25,8 @@ pub(super) fn ingest_annexb_observed(
         return Err(AnalyzerError::EmptyInput("Annex-B"));
     }
 
-    let nalu_ranges = find_annexb_nalu_ranges(bytes);
-    if nalu_ranges.is_empty() {
+    let mut nalu_ranges = find_annexb_nalu_ranges(bytes).peekable();
+    if nalu_ranges.peek().is_none() {
         return Err(AnalyzerError::MissingNalUnits { bytes: bytes.len() });
     }
 
@@ -186,7 +186,7 @@ pub(super) fn ingest_annexb_observed(
     }
 
     if is_hevc {
-        draft.container_configs.annex_b = Some(Box::new(crate::TrackCapabilities {
+        draft.container_configs.video_track = Some(Box::new(crate::TrackCapabilities {
             discovered: true,
             demux_supported: true,
             indexed,
@@ -309,7 +309,6 @@ mod tests {
     fn field_pairs_keep_intervening_headers_and_each_slice_in_source_order() {
         let bytes = include_bytes!("../../../../codec/h264/tests/fixtures/paff-fields-cabac.264");
         let mut units: Vec<_> = find_annexb_nalu_ranges(bytes)
-            .into_iter()
             .map(|(_, r)| &bytes[r])
             .collect();
         let first = units.iter().position(|n| n[0] & 31 == 5).unwrap();

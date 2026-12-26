@@ -88,3 +88,64 @@ pub fn unescape_ebsp_to_rbsp(ebsp: &[u8]) -> Cow<'_, [u8]> {
     }
     Cow::Owned(out)
 }
+
+/// Count the unread logical bits without allocating or advancing the source.
+/// A zero run can start before the first unread byte.
+pub(crate) fn remaining_rbsp_bits(
+    unread: &[u8],
+    mut zeros: u8,
+    bits_left: u8,
+) -> crate::WireCodecResult<u32> {
+    let mut bytes = unread.len();
+    for &byte in unread {
+        if zeros == 2 && byte == 0x03 {
+            zeros = 0;
+            bytes -= 1;
+        } else {
+            zeros = if byte == 0 { (zeros + 1).min(2) } else { 0 };
+        }
+    }
+    let max = (u32::MAX / 8) as usize;
+    if bytes > max {
+        return Err(crate::WireCodecError::LengthOverflow { value: bytes, max });
+    }
+    Ok((bytes as u32) * 8 + u32::from(bits_left))
+}
+
+/// First nonconforming payload byte in a bounded NAL EBSP (H.266 §7.4.2.1).
+/// This opt-in check is independent of the tolerant RBSP readers. Exclude
+/// the NAL header and any Annex B framing padding from the input. A terminal
+/// 00 00 03 is permitted to protect the last cabac_zero_word.
+pub fn invalid_nal_ebsp_byte(payload: &[u8]) -> Option<usize> {
+    for (i, triplet) in payload.windows(3).enumerate() {
+        match triplet {
+            [0, 0, 0..=2] => return Some(i + 2),
+            [0, 0, 3] if payload.get(i + 3).is_some_and(|&next| next > 3) => return Some(i + 3),
+            _ => {}
+        }
+    }
+    if payload.last() == Some(&0) {
+        return Some(payload.len() - 1);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_nal_check_reports_the_first_bad_wire_octet_only_when_requested() {
+        assert_eq!(invalid_nal_ebsp_byte(&[]), None);
+        for suffix in 0..=2 {
+            assert_eq!(invalid_nal_ebsp_byte(&[9, 0, 0, suffix, 0x80]), Some(3));
+        }
+        for suffix in 0..=3 {
+            assert_eq!(invalid_nal_ebsp_byte(&[9, 0, 0, 3, suffix, 0x80]), None);
+        }
+        assert_eq!(invalid_nal_ebsp_byte(&[0, 0, 3, 4]), Some(3));
+        assert_eq!(invalid_nal_ebsp_byte(&[0x80, 0]), Some(1));
+        assert_eq!(invalid_nal_ebsp_byte(&[0x80, 0, 0, 3]), None);
+        assert_eq!(&*unescape_ebsp_to_rbsp(&[0, 0, 3, 4]), &[0, 0, 4]);
+    }
+}

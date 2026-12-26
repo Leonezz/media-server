@@ -408,6 +408,14 @@ impl<'a> RbspBitReader<'a> {
         None
     }
 
+    pub(crate) fn remaining_logical_bits(&self) -> WireCodecResult<u32> {
+        crate::ebsp::remaining_rbsp_bits(
+            &self.ebsp[self.next_idx..],
+            self.zeros_run,
+            self.bits_left,
+        )
+    }
+
     /// ITU-T H.264 §7.2 / H.265 §7.2 `more_rbsp_data()`: returns `true` iff any RBSP bit
     /// remains strictly prior to the final `rbsp_stop_one_bit` (`1` followed by zero bits).
     pub fn more_rbsp_data(&self) -> bool {

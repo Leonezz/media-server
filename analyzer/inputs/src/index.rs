@@ -237,7 +237,7 @@ impl crate::ContainerProjection for SessionIndex {
             .or_else(|| self.container_configs.ogg.capabilities(id))
             .or_else(|| {
                 self.container_configs
-                    .annex_b
+                    .video_track
                     .as_deref()
                     .filter(|_| id.0 == 0)
             })

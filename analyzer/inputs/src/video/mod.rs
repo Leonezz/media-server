@@ -7,7 +7,9 @@ pub use color::{av1_signal, h26x_signal, indexed_video_color, prores_signal, vp9
 pub use prores::{indexed_prores_header, prores_framing};
 pub use vp::Vp9Restart;
 mod demuxed;
+mod elementary;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
+pub(crate) use elementary::av2_unit_len;
 mod nal;
 mod prores;
 pub(crate) use nal::NAL_WATCHES;
@@ -153,9 +155,11 @@ impl Default for Bindings {
         static BUILTINS: &[Binding] = &[
             nal::AVC,
             nal::HEVC,
+            elementary::VVC,
             vp::VP8,
             vp::VP9,
             av1::AV1,
+            elementary::AV2,
             prores::PRORES,
         ];
         Self(BUILTINS)

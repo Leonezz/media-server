@@ -27,9 +27,11 @@ pub mod targets {
     pub const H264_PPS: InspectTarget = InspectTarget::named("H264Pps");
     pub const H264_AVCC_CONFIG: InspectTarget = InspectTarget::named("H264AvccConfig");
     pub const HEVC_NALU: InspectTarget = InspectTarget::named("HevcNalu");
+    pub const VVC_NALU: InspectTarget = InspectTarget::named("VvcNalu");
     pub const HEVC_HVCC_CONFIG: InspectTarget = InspectTarget::named("HevcHvccConfig");
     pub const AV1_CONFIG: InspectTarget = InspectTarget::named("Av1Config");
     pub const AV1_OBU: InspectTarget = InspectTarget::named("Av1Obu");
+    pub const AV2_OBU: InspectTarget = InspectTarget::named("Av2Obu");
     pub const AV1_SEQUENCE_HEADER: InspectTarget = InspectTarget::named("Av1SequenceHeader");
     pub const PRORES_FRAME: InspectTarget = InspectTarget::named("ProResFrame");
     pub const PRORES_BODY: InspectTarget = InspectTarget::named("ProResBody");
@@ -98,7 +100,9 @@ pub mod units {
     pub const FLV_TAG: SubUnitKind = SubUnitKind::named("FlvTag");
     pub const H264_NALU: Key = Key::literal("H264Nalu");
     pub const HEVC_NALU: Key = Key::literal("HevcNalu");
+    pub const VVC_NALU: Key = Key::literal("VvcNalu");
     pub const AV1_OBU: Key = Key::literal("Av1Obu");
+    pub const AV2_OBU: Key = Key::literal("Av2Obu");
     pub const AV1_SEQUENCE_HEADER: SubUnitKind = SubUnitKind::named("Av1SequenceHeader");
     pub const PRORES_FRAME: SubUnitKind = SubUnitKind::named("ProResFrame");
     pub const VP8_FRAME: SubUnitKind = SubUnitKind::named("Vp8Frame");

@@ -178,6 +178,20 @@ pub trait BitCursor: BitRead {
 /// Extension subtrait for RBSP bit cursors supporting ITU-T `more_rbsp_data()`.
 pub trait RbspBitCursor: BitCursor {
     fn more_rbsp_data(&self) -> bool;
+
+    /// Count all remaining logical bits including trailing bits, excluding
+    /// emulation prevention bytes. Scans the bounded suffix once without
+    /// consuming it, so a partial grammar can retain it as one `bit_range`.
+    fn remaining_rbsp_bits(&self) -> WireCodecResult<u32>;
+
+    /// Consume the entire suffix as a single range and return its logical
+    /// length. A terminal emulation prevention byte belongs to the wire
+    /// span even though no logical bit follows it.
+    fn rbsp_remainder(&mut self, field: FieldSpec) -> WireCodecResult<u32> {
+        let count = self.remaining_rbsp_bits()?;
+        self.bit_range(field, count)?;
+        Ok(count)
+    }
 }
 
 impl BitCursor for MsbBitReader<'_> {}
@@ -188,6 +202,10 @@ impl RbspBitCursor for RbspBitReader<'_> {
     #[inline]
     fn more_rbsp_data(&self) -> bool {
         RbspBitReader::more_rbsp_data(self)
+    }
+
+    fn remaining_rbsp_bits(&self) -> WireCodecResult<u32> {
+        self.remaining_logical_bits()
     }
 }
 

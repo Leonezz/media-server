@@ -12,6 +12,17 @@ pub(super) fn inspect(
     frame: Option<crate::FrameId>,
     parameters: &super::VideoParameters,
 ) -> (Bytes, SyntaxTree, Option<String>) {
+    if target == crate::targets::ANNEX_B
+        && let Some(record) = frame.and_then(|id| session.frame(id))
+        && record.codec == crate::codecs::VVC
+    {
+        // H.266 Annex B validates zero_byte against the NAL type and
+        // stream position. A selected non-initial NAL is a fragment.
+        return super::from_report(
+            slice,
+            codec_vvc::VvcAnnexB::inspect_fragment(slice.clone(), record.index == 0),
+        );
+    }
     let (raw, mut tree, error) = match target {
         crate::targets::IVF_HEADER => {
             return super::from_report(slice, IvfHeader::inspect_bytes(slice.clone()));
