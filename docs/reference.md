@@ -441,6 +441,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 不带筛选参数时保留原有报告。可用 `--check timing|references|integrity|transport` 选择时间戳、参考关系、数据完整性、传输检查，多个组用逗号分隔。筛选后的报告仅统计所选事件，文件信息和轨道清单仍描述整份输入。`--fail-on` 基于报告内的实际严重程度判断。第一条示例会输出时间戳回退，随后以 3 退出。
 
+对于 FLV 文件，`doctor --check integrity --fail-on error` 会报告回指值错误、回指缺失或截断，以及不完整或非法的 Tag 头。已有的完整 Tag 仍可查看。Tag 头完整但音视频正文无法解析时，保留轨道和时间戳，按损坏的 `Unit` 记录。用 `query issues` 获取编号，再用 `inspect --issue 编号 --explain` 查看原始字节和字段说明。`doctor` 和 `query issues` 返回的 `evidence.kind` 为 `container` 时，`[start, end)` 表示文件中的字节区间。`inspect` 将同一组事实放在 `data.evidence.issue.inputs`。文件末尾整个回指缺失时区间为空。`--record` 筛选不会选中这些没有关联媒体记录的诊断。
+
 `--decode` 额外验证音视频数据，默认按记录顺序检查 32 条，最多 512 条。记录有多幅重建图像时校验解码器给出的图像与索引一致。查看 `coverage.decode` 中的检查数、失败数、不可用数和预算外记录数。可从 `next_record` 开始下一段。解码失败计入已检查和错误数。未覆盖所有请求时，`--require-complete` 使进程以 5 退出，已触发的严重程度门槛优先。新增诊断的 ID 仅在当前报告内有效，用 `--record` 复查。异常中的 `record` 标识请求记录。解码器能定位到具体输入时，`failed_record` 和 `stage` 标识实际失败的记录及阶段，包括预解码依赖和互补场。不可用项的 `reason` 保留能力分类，`cause` 在已知时给出底层原因码。
 
 HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor --decode` 会以 `aac.missing_header` 报告扩展缺失。
@@ -455,6 +457,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 - `--start 428 --end 570` 包含两端，等价于 `--records 428..571`。按时间选择时，先取覆盖命中记录的连续区间，再按默认规则回退到可用的随机访问点。重排序、轨道交织和起点回退会把额外记录纳入切片。`matched_timed_records` 和 `additional_records` 分开计数。`--no-snap-idr` 可关闭回退。
 - `--dry-run` 不打开目标文件。上例的双轨计划从记录 310 开始，包含 102 条视频记录和 159 条音频记录。MP4 重封装时 `source_sample_bytes` 只统计输入样本，实际写出后 `file_bytes` 才包含新容器的开销。
+- FLV 切片保留文件头扩展和所选完整 Tag 的原始字节，按写出的 Tag 长度重新生成回指。原文件中的回指错误可单独用 `doctor --check integrity` 查看。
 - 已知受损样本随计划报告，使用 `--require-complete` 时拒绝写出这样的切片。导出能力与初始化、轨道、起始样本以及源格式有关，无法切片时保留输入。
 
 #### 比较两份文件或两条记录

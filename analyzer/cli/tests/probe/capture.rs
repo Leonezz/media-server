@@ -12,29 +12,31 @@ use super::*;
 
 enum Response {
     Flv,
-    SplitPrefix,
+    Wire(Vec<u8>),
     HoldOpen,
     Split(mpsc::Receiver<()>),
     Rejected,
 }
 
+fn clean_flv() -> Vec<u8> {
+    let input = Inputs::from_bytes("sample.flv", demo::build_demo_flv_bytes(), None).unwrap();
+    export_sample_bytes(
+        &input,
+        ExportRange {
+            start_frame: 0,
+            end_frame: 9,
+            snap_to_gop_idr: false,
+        },
+    )
+    .unwrap()
+    .into()
+}
+
 fn with_stream<T>(response: Response, run: impl FnOnce(&str) -> T) -> T {
-    let source = demo::build_demo_flv_bytes();
-    let input = Inputs::from_bytes("sample.flv", source.clone(), None).unwrap();
-    let split_prefix =
-        matches!(response, Response::SplitPrefix).then(|| input.frames[11].payload_range.start + 2);
-    let bytes = if split_prefix.is_some() {
-        source
-    } else {
-        export_sample_bytes(
-            &input,
-            ExportRange {
-                start_frame: 0,
-                end_frame: 9,
-                snap_to_gop_idr: false,
-            },
-        )
-        .unwrap()
+    // Prepare the fixture before the client's capture deadline starts.
+    let bytes = match &response {
+        Response::Wire(_) | Response::Rejected => Vec::new(),
+        Response::Flv | Response::HoldOpen | Response::Split(_) => clean_flv(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!(
@@ -76,15 +78,8 @@ fn with_stream<T>(response: Response, run: impl FnOnce(&str) -> T) -> T {
                 .unwrap();
             return;
         }
-        if let Some(split) = split_prefix {
-            assert_eq!(&bytes[split - 2..split + 2], &[0, 0, 0, 64]);
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
-            for chunk in [&bytes[..split], &bytes[split..]] {
-                write!(stream, "{:X}\r\n", chunk.len()).unwrap();
-                stream.write_all(chunk).unwrap();
-                stream.write_all(b"\r\n").unwrap();
-            }
-            stream.write_all(b"0\r\n\r\n").unwrap();
+        if let Response::Wire(raw) = response {
+            stream.write_all(&raw).unwrap();
             return;
         }
         let hold = matches!(response, Response::HoldOpen);
@@ -195,17 +190,15 @@ fn follow_flushes_revisions_and_runs_one_plan_on_the_final_prefix() {
     );
 }
 
-#[test]
-fn failed_capture_retains_a_split_prefix_and_its_declaration() {
-    let body = with_stream(Response::SplitPrefix, |url| {
+fn failed_capture(raw: Vec<u8>) -> Value {
+    let body = with_stream(Response::Wire(raw), |url| {
         plan::from_stdin(
             &["capture", url, "--protocol", "httpflv", "--plan", "-"],
             json!({"version":1,"queries":[
                 {"id":"origin","command":"query.framing","record":11,"declared_by":1},
                 {"id":"field","command":"inspect","record":11,"layer":"all","path":"nalu_length","explain":true}
             ]}).to_string(),
-            // The pull client rejects the malformed sample. The tap has
-            // already received the two chunks, so the evidence survives.
+            // The tap retained the bytes before the client rejected the sample.
             1,
         )
     });
@@ -223,24 +216,6 @@ fn failed_capture_retains_a_split_prefix_and_its_declaration() {
     assert_eq!(field["data"]["evidence"]["framing"], *framing);
     assert_eq!(framing["declaration"]["record"], 1);
     assert_eq!(framing["shortfall"]["missing_bytes"]["value"], 60);
-    let prefix = &framing["shortfall"]["prefix"];
-    assert_eq!(prefix["wire_coverage"], "exact");
-    let segments = prefix["wire_rx"].as_array().unwrap();
-    assert_eq!(segments.len(), 2);
-    assert_eq!(segments[0]["media"]["start"], prefix["media"]["start"]);
-    assert_eq!(segments[0]["media"]["end"], segments[1]["media"]["start"]);
-    assert_eq!(segments[1]["media"]["end"], prefix["media"]["end"]);
-    for segment in segments {
-        let wire = &segment["wire"];
-        assert_eq!(
-            wire["end"].as_u64().unwrap() - wire["start"].as_u64().unwrap(),
-            2
-        );
-    }
-    assert!(
-        segments[0]["wire"]["end"].as_u64().unwrap()
-            < segments[1]["wire"]["start"].as_u64().unwrap()
-    );
     assert!(
         field["data"]["rows"]
             .as_array()
@@ -251,6 +226,119 @@ fn failed_capture_retains_a_split_prefix_and_its_declaration() {
                     && row["explanation"]["quantity"] == "PayloadBytes"
             )
     );
+    field["data"]["evidence"].clone()
+}
+
+#[test]
+fn failed_capture_preserves_the_prefix_across_every_http_partition() {
+    let bytes = demo::build_demo_flv_bytes();
+    let start = bytes
+        .windows(8)
+        .position(|w| w == b"\0\0\0\x40\x41\x9a\xee\xff")
+        .unwrap();
+    let mut fingerprints = None;
+    // Each of the three boundaries inside the four-byte length can split
+    // an HTTP chunk. Compute the expected RX positions as the server writes.
+    for mask in 0..8 {
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        let mut expected = Vec::new();
+        let mut from = 0;
+        let cuts = (0..3)
+            .filter(|bit| mask & (1 << bit) != 0)
+            .map(|bit| start + bit + 1);
+        for to in cuts.chain([bytes.len()]) {
+            write!(&mut raw, "{:X}\r\n", to - from).unwrap();
+            let media = from.max(start)..to.min(start + 4);
+            let wire_start = raw.len() + (media.start - from);
+            expected.push((media.clone(), wire_start..wire_start + media.len()));
+            raw.extend_from_slice(&bytes[from..to]);
+            raw.extend_from_slice(b"\r\n");
+            from = to;
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let evidence = failed_capture(raw);
+        let hashes = &evidence["input_records"];
+        assert_eq!(hashes.as_array().unwrap().len(), 2);
+        assert_eq!(fingerprints.get_or_insert_with(|| hashes.clone()), hashes);
+        let prefix = &evidence["framing"]["shortfall"]["prefix"];
+        assert_eq!(prefix["wire_coverage"], "exact");
+        assert_eq!(prefix["media"], json!(start..start + 4));
+        let segments = prefix["wire_rx"].as_array().unwrap();
+        assert_eq!(segments.len(), expected.len());
+        for (segment, (media, wire)) in segments.iter().zip(expected) {
+            assert_eq!(segment["media"], json!(media), "partition {mask:03b}");
+            assert_eq!(segment["wire"], json!(wire), "partition {mask:03b}");
+        }
+    }
+}
+
+#[test]
+fn the_last_tag_distinguishes_exact_budget_rejection_and_truncation() {
+    // With transport stripped, the ten tags and FLV envelope are the
+    // entire budget. The last PreviousTagSize excludes its own four bytes.
+    let bytes = clean_flv();
+    let size = bytes.len();
+    let last = u32::from_be_bytes(bytes[size - 4..].try_into().unwrap()) as usize + 4;
+    let capture = |response, max_bytes: usize, max_records: usize, exit| {
+        with_stream(response, |url| {
+            json_status(
+                &[
+                    "capture",
+                    url,
+                    "--protocol",
+                    "httpflv",
+                    "--strip-transport",
+                    "--max-bytes",
+                    &max_bytes.to_string(),
+                    "--max-records",
+                    &max_records.to_string(),
+                    "--require-complete",
+                ],
+                exit,
+            )
+        })
+    };
+    for (max_bytes, max_records, exceeded) in [
+        (size, 10, None),
+        (size - 1, 10, Some("bytes")),
+        (size, 9, Some("records")),
+        (size - 1, 9, Some("both")),
+    ] {
+        let exit = if exceeded.is_some() { 5 } else { 0 };
+        let result = capture(Response::Flv, max_bytes, max_records, exit);
+        let boundary = &result["capture"]["boundary"];
+        let usage = &boundary["usage"];
+        assert_eq!(boundary["accepted_inputs"], usage["records"]);
+        if let Some(reason) = exceeded {
+            assert_eq!(boundary["end"], "limit");
+            assert_eq!(usage["records"], 9);
+            assert_eq!(usage["bytes"], size - last);
+            assert_eq!(
+                boundary["first_rejected"],
+                json!({"input":"transport","exceeded":reason,"records":1,"bytes":last})
+            );
+        } else {
+            assert_eq!(boundary["end"], "completed");
+            assert_eq!(usage["records"], 10);
+            assert_eq!(usage["bytes"], size);
+            assert!(boundary["first_rejected"].is_null());
+        }
+    }
+
+    // Deliver a complete HTTP body with the last byte of PreviousTagSize
+    // missing. The retained prefix is identical to the limit cases above.
+    let mut raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        size - 1
+    )
+    .into_bytes();
+    raw.extend_from_slice(&bytes[..size - 1]);
+    let result = capture(Response::Wire(raw), size, 10, 1);
+    let boundary = &result["capture"]["boundary"];
+    assert_eq!(boundary["end"], "failed");
+    assert_eq!(boundary["usage"]["records"], 9);
+    assert_eq!(boundary["usage"]["bytes"], size - last);
+    assert!(boundary["first_rejected"].is_null());
 }
 
 #[test]

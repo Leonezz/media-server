@@ -112,8 +112,8 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     fn is_text_event(&self, _event: &SignalingEvent) -> bool {
         false
     }
-    fn has_backlinks(&self) -> bool {
-        false
+    fn backlink_width(&self) -> Option<usize> {
+        None
     }
     fn backlink_packet(&self, _packet: &PacketRecord) -> bool {
         false

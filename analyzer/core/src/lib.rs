@@ -66,7 +66,7 @@ pub use lineage::{
     ByteBacking, EntityAnchor, LayerRole, LineageNode, LineageSlot, LineageStack, PayloadKind,
 };
 pub use model::{
-    AnalysisSession, ClockDomain, CodecKind, DiagnosticEvidence, DiagnosticGroup,
+    AnalysisSession, ClockDomain, CodecKind, ContainerProblem, DiagnosticEvidence, DiagnosticGroup,
     DiagnosticGroupKey, DiagnosticId, DiagnosticIssue, DiagnosticOccurrence, DiagnosticSeverity,
     FrameId, FrameKind, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord,
     SessionSummary, SignalingEvent, SignalingEvidence, SignalingId, SubUnit, SubUnitId,

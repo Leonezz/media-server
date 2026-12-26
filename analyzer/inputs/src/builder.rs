@@ -19,7 +19,7 @@ pub struct SessionBuilder {
     format: InputFormat,
     revision: u64,
     frames_seen: usize,
-    mp4_issues_seen: usize,
+    container_issues_seen: usize,
     packets_seen: usize,
     doctor: StreamDoctor,
     issues: Vec<DiagnosticIssue>,
@@ -43,7 +43,7 @@ impl SessionBuilder {
             format,
             revision: 0,
             frames_seen: 0,
-            mp4_issues_seen: 0,
+            container_issues_seen: 0,
             packets_seen: 0,
             doctor: StreamDoctor::default(),
             issues: Vec::new(),
@@ -122,7 +122,7 @@ impl SessionBuilder {
     ) {
         let previous = if std::mem::take(&mut self.replay_pending) {
             self.frames_seen = 0;
-            self.mp4_issues_seen = 0;
+            self.container_issues_seen = 0;
             self.packets_seen = 0;
             self.doctor = StreamDoctor::default();
             std::mem::take(&mut self.issues)
@@ -176,13 +176,13 @@ impl SessionBuilder {
         for issue in &mut self.issues[before_packets..] {
             issue.frame_id = None;
         }
-        let physical = &draft.container_configs.mp4.issues;
-        for issue in physical.range(self.mp4_issues_seen..) {
+        let physical = &draft.container_configs.issues;
+        for issue in physical.range(self.container_issues_seen..) {
             let mut issue = issue.clone();
             issue.id = DiagnosticId(self.issues.len() as u32);
             self.issues.push(issue);
         }
-        self.mp4_issues_seen = physical.len();
+        self.container_issues_seen = physical.len();
         if !previous.is_empty() {
             // Late damage can replace a missing-reference warning with a
             // corruption error. Reserve surviving anchors before filling gaps
@@ -256,7 +256,7 @@ impl SessionBuilder {
         draft: &mut IngestDraft,
     ) -> crate::AnalyzerResult<Option<AnalysisSession>> {
         if self.replay_pending
-            || self.mp4_issues_seen != draft.container_configs.mp4.issues.len()
+            || self.container_issues_seen != draft.container_configs.issues.len()
             || self.frames_seen != draft.frames.len()
             || self.packets_seen != draft.packets.len()
             || self

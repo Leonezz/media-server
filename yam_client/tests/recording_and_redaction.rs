@@ -608,6 +608,30 @@ async fn local_flv_requires_a_complete_eof_before_looping_or_publishing_outputs(
     .await
     .expect("full source channel must be interruptible");
 
+    // Both the complete prefix and the damaged record fit in one read.
+    // Only the final back-pointer is wrong. Preserve earlier video frames
+    // before returning the original input error.
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&input, damaged).unwrap();
+    let mut source = yam_client::pipeline::sources::flv::spawn_flv_source(
+        args.input.clone(),
+        false,
+        PaceMode::Asap,
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let mut accepted = 0;
+    while let Some(frame) = source.rx.recv().await {
+        accepted += usize::from(matches!(frame, MediaFrame::Video { .. }));
+    }
+    assert_eq!(accepted, 29);
+    let error = source.task.await.unwrap().unwrap_err();
+    assert!(matches!(
+        yams_diagnostics::find_source::<HttpFlvClientError>(&error),
+        Some(HttpFlvClientError::InvalidPreviousTagSize { .. })
+    ));
+
     let tag_offset = bytes.len() as u64;
     bytes.extend_from_slice(&[9, 0, 0]);
     fs::write(&output, b"original movie").unwrap();

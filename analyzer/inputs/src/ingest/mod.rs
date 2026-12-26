@@ -60,6 +60,8 @@ pub fn video_color(session: &crate::AnalysisSession, id: FrameId) -> Option<crat
 /// Each format owns its accessors and the meaning of configuration offsets.
 #[derive(Debug, Clone, Default)]
 pub struct ContainerConfigs {
+    /// Append-only findings produced while reading the physical container.
+    pub(crate) issues: crate::SnapshotVec<crate::DiagnosticIssue>,
     /// Optional reader-owned lookup into its existing record table. A snapshot
     /// retains the table and this stateless projection together.
     project: Option<fn(&ContainerConfigs, FrameId) -> Option<RecordMetadata>>,

@@ -148,7 +148,6 @@ impl References {
         self.spec.is_none() && self.direct.is_empty() && self.additional.is_empty()
     }
 
-    #[cfg(test)]
     pub fn inheritable(&self) -> bool {
         let inherited = |role: &Option<Ident>| {
             role.as_ref()
@@ -196,6 +195,12 @@ pub(super) fn option<T: quote::ToTokens>(x: Option<T>) -> TokenStream {
     }
 }
 
+pub(super) enum FieldSource {
+    Local,
+    Direct,
+    Inherited,
+}
+
 #[derive(Default)]
 pub(super) struct Metadata {
     pub refs: References,
@@ -236,6 +241,18 @@ impl Metadata {
 
     pub fn is_local(&self) -> bool {
         self.policy.as_ref().is_some_and(|p| p == "local")
+    }
+
+    /// A value table describes code points, not the field itself. Only
+    /// syntax and semantics are inherited, as in NodeSemantics::sources.
+    pub fn field_source(&self, owner: &Self) -> Option<FieldSource> {
+        if self.is_local() {
+            Some(FieldSource::Local)
+        } else if !self.refs.is_empty() {
+            Some(FieldSource::Direct)
+        } else {
+            owner.refs.inheritable().then_some(FieldSource::Inherited)
+        }
     }
 
     pub fn validate(&self, doc: Option<&str>, is_root: bool) -> syn::Result<()> {
