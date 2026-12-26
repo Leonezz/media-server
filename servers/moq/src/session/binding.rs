@@ -368,9 +368,6 @@ impl SessionBindings {
         grant: Grant,
         resource: Prepared,
     ) -> RequestResult<()> {
-        if matches!(work.event, MoqtSessionEvent::Discovery(_)) {
-            return self.commit_discovery(moqt, work, grant, resource);
-        }
         let Admission { event, .. } = work;
         let (id, _) = request(&event).unwrap();
         match event {

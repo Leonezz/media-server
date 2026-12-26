@@ -21,7 +21,7 @@ use std::{
 };
 use stream_center::{
     events::{Publication, PublicationTracks, PublishRequest, SubscribeRequest},
-    stream_center::StreamCenterHandle,
+    stream_center::{PublicationListener, StreamCenterHandle},
     stream_source::{PlayProtocol, PublishProtocol},
 };
 use stream_types::{
@@ -222,10 +222,18 @@ struct SharedSource {
     provisional: bool,
 }
 
+// The session owns the name reservation, even while the center read runs.
+// A reset must return its permit immediately, including when an uncollected
+// completion has already won the race with AbortHandle::abort.
+struct InFlight {
+    handle: tokio::task::AbortHandle,
+    listener: Option<PublicationListener>,
+}
+
 #[derive(Default)]
 pub(in crate::session) struct Admissions {
     pub(in crate::session) tasks: tokio::task::JoinSet<Completed>,
-    live: std::collections::HashMap<RequestId, tokio::task::AbortHandle>,
+    live: std::collections::HashMap<RequestId, InFlight>,
     preparing: Option<RequestId>,
     selected: SharedSource,
     order: std::collections::VecDeque<AdmissionSlot>,
@@ -289,7 +297,7 @@ impl Admissions {
                 for slot in &self.order {
                     if slot.id == *request_id || slot.parent == Some(*request_id) {
                         if let Some(task) = self.live.remove(&slot.id) {
-                            task.abort();
+                            task.handle.abort();
                         }
                         self.waiting.retain(|(id, ..)| *id != slot.id);
                         if self.preparing == Some(slot.id) {
@@ -328,7 +336,7 @@ impl Admissions {
             let id = slot.id;
             if !active(moqt, id, slot.parent) {
                 if let Some(task) = self.live.remove(&id) {
-                    task.abort();
+                    task.handle.abort();
                 }
                 self.waiting.retain(|(other, ..)| *other != id);
                 if self.preparing == Some(id) {
@@ -374,7 +382,13 @@ impl Admissions {
                         });
                 (id, work, result, Phase::Authorized)
             });
-            self.live.insert(id, task);
+            self.live.insert(
+                id,
+                InFlight {
+                    handle: task,
+                    listener: None,
+                },
+            );
 
             self.order.push_back(slot);
         }
@@ -420,7 +434,7 @@ impl Admissions {
             self.waiting.push_back((id, work, result, prepared));
             return;
         }
-        self.live.remove(&id);
+        let pending = self.live.remove(&id).expect("active admission");
         let grant = match bindings.validate(&work, result) {
             Ok(grant) => grant,
             Err(error) => {
@@ -439,6 +453,22 @@ impl Admissions {
                     self.preparing = Some(id);
                 }
                 let center = bindings.center.clone();
+                let listener = if let MoqtSessionEvent::Discovery(event) = &work.event {
+                    match bindings.discovery.reserve(&center, event, &work.stream) {
+                        Ok(listener) => listener,
+                        Err(error) => {
+                            bindings.reject(
+                                moqt,
+                                id,
+                                parent,
+                                Rejection::subscription(error, "moq.observe"),
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let playback = bindings.playback.clone();
                 let timelines = bindings.timelines.clone();
                 let current = bindings.bound.as_ref().map(|b| b.publication.clone());
@@ -448,15 +478,19 @@ impl Admissions {
                         .await;
                     (id, work, Ok(grant), step)
                 });
-                self.live.insert(id, handle);
+                self.live.insert(id, InFlight { handle, listener });
                 return;
             }
             Ok(Next::Commit(resource)) => Ok(resource),
             Err(error) => Err(error),
         };
 
-        let result =
-            resource.and_then(|resource| bindings.commit(moqt, now, work, grant, resource));
+        let result = resource.and_then(|resource| match resource {
+            Prepared::Observed(current) => {
+                bindings.commit_discovery(moqt, work, grant, current, pending.listener)
+            }
+            other => bindings.commit(moqt, now, work, grant, other),
+        });
         if bindings.bound.is_some() {
             self.selected.provisional = false;
         }
@@ -489,6 +523,14 @@ impl Admissions {
                 return Ok(Next::Commit(resource));
             }
             Phase::Selected(source) => source,
+            Phase::Authorized if matches!(work.event, MoqtSessionEvent::Discovery(_)) => {
+                if let Some(parent) = update_parent(&work.event)
+                    && let Some(existing) = bindings.discovery.refresh(parent, &work.stream)
+                {
+                    return Ok(Next::Commit(existing));
+                }
+                return Ok(Next::Run(Binding::Register(None)));
+            }
             Phase::Authorized if work.is_live() => {
                 if bindings.is_egress_draining() {
                     None
@@ -629,7 +671,8 @@ impl Admission {
         timelines: &Timelines,
     ) -> RequestResult<Prepared> {
         if matches!(self.event, MoqtSessionEvent::Discovery(_)) {
-            return super::discovery::observe(&center, &self.stream)
+            return center
+                .observe_publication(&self.stream)
                 .await
                 .map(Prepared::Observed)
                 .map_err(|error| Rejection::subscription(error, "moq.observe"));
@@ -859,9 +902,6 @@ impl SessionBindings {
     }
 
     fn needs_binding(&self, work: &Admission) -> bool {
-        if matches!(work.event, MoqtSessionEvent::Discovery(_)) {
-            return true;
-        }
         if matches!(work.event, MoqtSessionEvent::SubscriptionUpdated { .. }) {
             return false;
         }

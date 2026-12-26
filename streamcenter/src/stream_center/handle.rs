@@ -179,7 +179,7 @@ impl StreamCenterEvent {
 pub(crate) enum Dispatch {
     Registry {
         tx: mpsc::Sender<CenterCommand>,
-        arrivals: super::arrivals::Arrivals,
+        arrivals: Arc<super::arrivals::Arrivals>,
         ordinary: Arc<Semaphore>,
         replies: Arc<Semaphore>,
         command_bytes: Arc<Semaphore>,
@@ -275,6 +275,41 @@ pub(crate) fn request<T: Send + 'static, F: FnOnce(Reply<T>) -> StreamCenterEven
     })
 }
 
+/// One local-name listener permit. A notification only signals that the
+/// registry should be checked again. It never pins a source or a generation.
+#[must_use = "dropping the listener releases its name and global quota"]
+pub struct PublicationListener {
+    interest: super::arrivals::Interest,
+    tx: mpsc::Sender<CenterCommand>,
+}
+
+impl PublicationListener {
+    /// Move this registration without reserving another global slot. Failure
+    /// preserves its name. Discard previous waiters before observing the new name.
+    pub fn retarget(&mut self, id: &StreamIdentifier) -> StreamCenterResult<()> {
+        if !StreamCenterHandle::accepts_identifier(id) {
+            return Err(StreamCenterError::RequestTooLarge);
+        }
+        self.interest.retarget(id)
+    }
+
+    /// Arm before reading the registry. A waiter owns no quota and may be
+    /// replaced without a gap in registration. Keep the listener while waiting.
+    pub fn notified(
+        &self,
+    ) -> impl Future<Output = StreamCenterResult<()>> + Send + 'static + use<> {
+        let mut wake = self.interest.wake.clone();
+        wake.mark_unchanged();
+        let tx = self.tx.clone();
+        async move {
+            tokio::select! {
+                _ = tx.closed() => Err(StreamCenterError::Closed),
+                changed = wake.changed() => changed.map_err(|_| StreamCenterError::Closed),
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamCenterHandle(pub(super) Arc<Dispatch>);
 
@@ -366,13 +401,12 @@ impl StreamCenterHandle {
         }
     }
 
-    /// Arm a one-shot, per-name wakeup synchronously, before checking the
-    /// current publication. A wakeup is not a claim: recheck the identity.
-    /// Dropping the future returns the listener slot, even before first poll.
-    pub fn publication_arrival<'a>(
-        &'a self,
-        id: &'a StreamIdentifier,
-    ) -> StreamCenterResult<impl Future<Output = StreamCenterResult<()>> + Send + 'a> {
+    /// Reserve a per-name wakeup across repeated observations and updates.
+    /// Dropping the listener returns the slot even if a waiter is still queued.
+    pub fn publication_listener(
+        &self,
+        id: &StreamIdentifier,
+    ) -> StreamCenterResult<PublicationListener> {
         if !Self::accepts_identifier(id) {
             return Err(StreamCenterError::RequestTooLarge);
         }
@@ -381,12 +415,25 @@ impl StreamCenterHandle {
             #[cfg(feature = "test-support")]
             Dispatch::Proxy(_) => return Err(StreamCenterError::Closed),
         };
-        let mut interest = arrivals.listen(id)?;
+        Ok(PublicationListener {
+            interest: arrivals.listen(id)?,
+            tx: tx.clone(),
+        })
+    }
+
+    /// Arm a one-shot, per-name wakeup synchronously, before checking the
+    /// current publication. A wakeup is not a claim: recheck the identity.
+    /// Dropping the future returns the listener slot, even before first poll.
+    pub fn publication_arrival(
+        &self,
+        id: &StreamIdentifier,
+    ) -> StreamCenterResult<impl Future<Output = StreamCenterResult<()>> + Send + 'static + use<>>
+    {
+        let listener = self.publication_listener(id)?;
+        let arrival = listener.notified();
         Ok(async move {
-            tokio::select! {
-                _ = tx.closed() => Err(StreamCenterError::Closed),
-                changed = interest.wake.changed() => changed.map_err(|_| StreamCenterError::Closed),
-            }
+            let _listener = listener;
+            arrival.await
         })
     }
 

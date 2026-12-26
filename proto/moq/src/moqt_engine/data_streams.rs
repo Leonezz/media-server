@@ -20,7 +20,7 @@ use yams_diagnostics::{ContextFrame, Diagnostic, ResultExt, frame};
 
 use super::{
     ActiveOutboundSubgroup, InboundTrack, InboundUniState, MoqtSessionEngine, MoqtSessionEvent,
-    MoqtTransportAction, OutboundSubgroupKey, OutboundUniContext,
+    MoqtTransportAction, OutboundSubgroupKey, OutboundUniContext, subscriptions::LiveObject,
 };
 
 fn object_failure(
@@ -48,7 +48,7 @@ pub(super) fn alias_can_wait(
     local_request_end: RequestId,
 ) -> bool {
     if let Some(binding) = inbound_alias_to_track.get(&alias) {
-        binding.active().is_none()
+        !binding.active()
             && local.has_pending_subscribe_for_track_before(&binding.track, local_request_end)
     } else {
         role != crate::underlay_engine::MoqEndpointRole::Client
@@ -58,7 +58,7 @@ pub(super) fn alias_can_wait(
 
 // The first bytes of a stream predate every local ID at or above this
 // cutoff. A peer-initiated PUBLISH has its own independent ID sequence.
-fn predates_request(id: RequestId, local_request_end: RequestId) -> bool {
+pub(super) fn predates_request(id: RequestId, local_request_end: RequestId) -> bool {
     id.is_client_initiated() == local_request_end.is_client_initiated() && id >= local_request_end
 }
 
@@ -118,7 +118,7 @@ impl MoqtSessionEngine {
                             request_id,
                             subscription,
                         });
-                        self.end_inbound_fill(subscription, id);
+                        self.end_inbound_stream(subscription, id);
                     } else {
                         self.reject_reset_request(request_id);
                     }
@@ -135,53 +135,43 @@ impl MoqtSessionEngine {
                 // It cannot identify a subscription or a particular fetch.
                 return;
             }
-            let local_request_end = removed.map(|st| st.local_request_end);
-            let (emit, subgroup) = match header {
-                Some(UniStreamHeader::Subgroup(header)) => {
-                    let end = local_request_end.unwrap_or(self.local.next);
-                    match self.inbound_alias_to_track.get(&header.track_alias) {
-                        Some(binding) => match binding.active() {
-                            Some((req_id, track)) => {
-                                if predates_request(req_id, end) {
-                                    (false, None)
-                                } else {
-                                    (
-                                        true,
-                                        Some((
-                                            track.clone(),
-                                            header.track_alias,
-                                            header.group_id,
-                                            req_id,
-                                        )),
-                                    )
-                                }
-                            }
-                            None => {
-                                let waiting = self.role
-                                    == crate::underlay_engine::MoqEndpointRole::Client
-                                    && self.alias_can_wait(header.track_alias, end);
-                                (waiting, None)
-                            }
-                        },
-                        None => {
-                            let waiting = self.role
-                                == crate::underlay_engine::MoqEndpointRole::Client
-                                && self.has_pending_subscribe_before(end);
-                            (waiting, None)
+            let report_unknown = self.role == crate::underlay_engine::MoqEndpointRole::Client;
+            if let (Some(UniStreamHeader::Subgroup(header)), Some(state)) = (header, removed) {
+                if state.recipients.unresolved() {
+                    if report_unknown
+                        && self.alias_can_wait(header.track_alias, state.local_request_end)
+                    {
+                        self.pending_events
+                            .push(MoqtSessionEvent::InboundDataReset {
+                                subgroup: None,
+                                code,
+                            });
+                    }
+                    return;
+                }
+                if let Some(binding) = self.inbound_alias_to_track.get(&header.track_alias) {
+                    for &request_id in state.recipients.affected() {
+                        if self.subscriptions.contains_key(&request_id) {
+                            self.pending_events
+                                .push(MoqtSessionEvent::InboundDataReset {
+                                    subgroup: Some((
+                                        binding.track.clone(),
+                                        header.track_alias,
+                                        header.group_id,
+                                        request_id,
+                                    )),
+                                    code,
+                                });
                         }
                     }
                 }
-                _ => (
-                    self.role == crate::underlay_engine::MoqEndpointRole::Client,
-                    None,
-                ),
-            };
-            if emit {
+                self.end_inbound_subgroup(id, state.recipients);
+            } else if report_unknown {
                 self.pending_events
-                    .push(MoqtSessionEvent::InboundDataReset { subgroup, code });
-            }
-            if let Some(UniStreamHeader::Subgroup(header)) = header {
-                self.end_inbound_stream(header.track_alias, id);
+                    .push(MoqtSessionEvent::InboundDataReset {
+                        subgroup: None,
+                        code,
+                    });
             }
         }
     }
@@ -297,7 +287,7 @@ impl MoqtSessionEngine {
                 previous_object: None,
                 resolved_subgroup: None,
                 subgroup_ended: false,
-                subgroup_noted: false,
+                recipients: Default::default(),
                 fin_seen: false,
             },
         };
@@ -355,8 +345,8 @@ impl MoqtSessionEngine {
                 self.fail_decode(MoqFormatError::TruncatedObject, "moq.uni_stream");
             }
             Ok(Delivery::Reading) => match header {
-                UniStreamHeader::Subgroup(header) => {
-                    self.end_inbound_stream(header.track_alias, stream_id);
+                UniStreamHeader::Subgroup(_) => {
+                    self.end_inbound_subgroup(stream_id, state.recipients);
                 }
                 UniStreamHeader::Fetch(header) => {
                     let subscription = self
@@ -368,7 +358,7 @@ impl MoqtSessionEngine {
                             request_id: header.request_id,
                         });
                     if let Some(subscription) = subscription {
-                        self.end_inbound_fill(subscription, stream_id);
+                        self.end_inbound_stream(subscription, stream_id);
                     }
                 }
             },
@@ -381,33 +371,31 @@ impl MoqtSessionEngine {
         header: SubgroupHeader,
         state: &mut InboundUniState,
     ) -> Result<Delivery, MoqFormatError> {
-        if !state.subgroup_noted
-            && self
+        if state.recipients.unresolved() {
+            if !self
                 .inbound_alias_to_track
                 .get(&header.track_alias)
-                .and_then(InboundTrack::active)
-                .is_some_and(|(id, _)| !predates_request(id, state.local_request_end))
-        {
-            self.note_inbound_stream(header.track_alias, stream_id);
-            state.subgroup_noted = true;
-        }
-        let Some((request_id, track)) = self
-            .inbound_alias_to_track
-            .get(&header.track_alias)
-            .and_then(InboundTrack::active)
-        else {
-            if !self.alias_can_wait(header.track_alias, state.local_request_end) {
+                .is_some_and(InboundTrack::active)
+            {
+                if !self.alias_can_wait(header.track_alias, state.local_request_end) {
+                    return Ok(Delivery::Discard);
+                }
+                if state.buf.len() > super::MAX_UNRESOLVED_ALIAS_STREAM_BYTES {
+                    return Err(MoqFormatError::ProtocolViolation(
+                        "unresolved track alias buffer full".into(),
+                    ));
+                }
+                return Ok(Delivery::WaitingForAlias);
+            }
+            state.recipients = self.begin_inbound_subgroup(
+                stream_id,
+                header.track_alias,
+                header.group_id,
+                state.local_request_end,
+            );
+            if state.recipients.unresolved() {
                 return Ok(Delivery::Discard);
             }
-            if state.buf.len() > super::MAX_UNRESOLVED_ALIAS_STREAM_BYTES {
-                return Err(MoqFormatError::ProtocolViolation(
-                    "unresolved track alias buffer full".into(),
-                ));
-            }
-            return Ok(Delivery::WaitingForAlias);
-        };
-        if predates_request(request_id, state.local_request_end) {
-            return Ok(Delivery::Discard);
         }
         while !state.buf.is_empty() {
             if state.subgroup_ended {
@@ -429,19 +417,21 @@ impl MoqtSessionEngine {
             let subgroup_id = *state
                 .resolved_subgroup
                 .get_or_insert_with(|| header.resolved_subgroup_id(Some(object_id)));
-            self.pending_events.push(MoqtSessionEvent::InboundObject {
-                request_id,
-                track: track.clone(),
-                track_alias: header.track_alias,
-                group_id: header.group_id,
-                subgroup_id,
-                object_id,
-                status: record.status,
-                properties: record.properties,
-                raw_properties,
-                payload: record.payload,
-                from_datagram: false,
-            });
+            self.deliver_live_object(
+                LiveObject {
+                    alias: header.track_alias,
+                    location: Location {
+                        group: header.group_id,
+                        object: object_id,
+                    },
+                    subgroup: Some(subgroup_id),
+                    status: record.status,
+                    properties: record.properties,
+                    raw_properties,
+                    payload: record.payload,
+                },
+                Some((stream_id, &mut state.recipients)),
+            );
         }
         Ok(Delivery::Reading)
     }
@@ -471,7 +461,7 @@ impl MoqtSessionEngine {
             None => {
                 fetch.stream_id = Some(stream_id);
                 if let Some(subscription) = fetch.subscription {
-                    self.note_inbound_fill(subscription, stream_id);
+                    self.note_inbound_stream(subscription, stream_id);
                     let Some(registered) = self.inbound_fetches.get_mut(&request_id) else {
                         return Ok(Delivery::Discard);
                     };
@@ -509,25 +499,21 @@ impl MoqtSessionEngine {
         }
         match ObjectDatagram::decode_with_raw_properties(data) {
             Ok((dgram, raw_properties)) => {
-                if let Some((request_id, track)) = self
-                    .inbound_alias_to_track
-                    .get(&dgram.track_alias)
-                    .and_then(InboundTrack::active)
-                {
-                    self.pending_events.push(MoqtSessionEvent::InboundObject {
-                        request_id,
-                        track: track.clone(),
-                        track_alias: dgram.track_alias,
-                        group_id: dgram.group_id,
-                        subgroup_id: SubgroupId(0),
-                        object_id: dgram.object_id.unwrap_or(ObjectId(0)),
+                self.deliver_live_object(
+                    LiveObject {
+                        alias: dgram.track_alias,
+                        location: Location {
+                            group: dgram.group_id,
+                            object: dgram.object_id.unwrap_or(ObjectId(0)),
+                        },
+                        subgroup: None,
                         status: dgram.status,
                         properties: dgram.properties,
                         raw_properties,
                         payload: dgram.payload,
-                        from_datagram: true,
-                    });
-                }
+                    },
+                    None,
+                );
             }
             Err(
                 MoqFormatError::UnexpectedEof { .. }
@@ -808,7 +794,9 @@ impl MoqtSessionEngine {
             .inbound_uni
             .iter()
             .filter_map(|(&sid, st)| match st.header {
-                Some(UniStreamHeader::Subgroup(sh)) if sh.track_alias == alias => {
+                Some(UniStreamHeader::Subgroup(sh))
+                    if sh.track_alias == alias && st.recipients.unresolved() =>
+                {
                     Some((sid, st.fin_seen))
                 }
                 _ => None,
@@ -827,12 +815,18 @@ impl MoqtSessionEngine {
                 let Some(UniStreamHeader::Subgroup(sh)) = st.header else {
                     return None;
                 };
-                let orphaned = self
-                    .inbound_alias_to_track
-                    .get(&sh.track_alias)
-                    .and_then(InboundTrack::active)
-                    .is_none()
-                    && !self.alias_can_wait(sh.track_alias, st.local_request_end);
+                let orphaned = if st.recipients.unresolved() {
+                    !self
+                        .inbound_alias_to_track
+                        .get(&sh.track_alias)
+                        .is_some_and(InboundTrack::active)
+                        && !self.alias_can_wait(sh.track_alias, st.local_request_end)
+                } else {
+                    !st.recipients
+                        .affected()
+                        .iter()
+                        .any(|id| self.subscriptions.contains_key(id))
+                };
                 (revoked == Some(sh.track_alias) || orphaned).then_some((sid, st.fin_seen))
             })
             .collect();
@@ -893,7 +887,7 @@ impl MoqtSessionEngine {
             if matches!(
                 st.header,
                 Some(UniStreamHeader::Subgroup(sh))
-                    if self.inbound_alias_to_track.get(&sh.track_alias).and_then(InboundTrack::active).is_none()
+                    if !self.inbound_alias_to_track.get(&sh.track_alias).is_some_and(InboundTrack::active)
             ) {
                 streams += 1;
                 bytes = bytes.saturating_add(st.buf.len());

@@ -122,6 +122,30 @@ async fn subscribe_interest(session: &mut Session, request: Message) {
 }
 
 #[tokio::test]
+async fn pause_update_at_listener_limit_applies_to_future_offers() {
+    let mut session = limited_listeners(AdmissionService::local_development(), 1).await;
+    subscribe_interest(&mut session, tracks(0, "a", vec![])).await;
+    assert!(listener_held(&session, "a"));
+    let (ok, actions) = session
+        .exchange(
+            Instant::now(),
+            request_stream(RequestId(0)),
+            change(2, vec![MessageParameter::Paused(true)]),
+            false,
+        )
+        .await;
+    assert!(matches!(ok, Message::RequestOk(_)) && actions.is_empty());
+    let source = source_with_video(&session, "a").await;
+    let requests = offers(&mut session, 2).await;
+    assert!(requests.iter().all(|request| request.paused()));
+    assert!(listener_held(&session, "a"));
+    cancel(&mut session, 0).await;
+    assert!(!listener_held(&session, "a"));
+    session.bindings.close().await;
+    source.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn deferred_video_offer_freezes_fill_and_survives_parent_cancellation() {
     let mut session = Session::new().await;
     subscribe_interest(&mut session, tracks(0, "a", live())).await;
