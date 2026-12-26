@@ -165,7 +165,7 @@ Ok(response)
 ```
 
 - 中心独占发布表、代次、关闭状态与源任务。Publish 在中心登记并直接回复。Describe、Subscribe、SelectLayer、Unsubscribe 经中心校验后，同步转发到对应源。禁止部分句柄直接写源队列，禁止为一次转发另起等待任务。只要源队列无法接收普通请求，立即返回 Busy，继续处理其他流。
-- 同一个命令携带原调用者的回复权。源在读到一致视图、注册订阅、应用选择或完成退订之后直接回复。删除 [现有两段回复和转发任务](../../streamcenter/src/stream_center/requests.rs)。[Describe](../../streamcenter/src/events.rs) 只返回协商视图，全体订阅者详情由 Topic 06 的分页查询提供。
+- 同一个命令携带原调用者的回复权。源在读到一致视图、注册订阅、应用选择或完成退订之后直接回复。[Describe](../../streamcenter/src/events.rs) 只返回协商视图。内部[状态查询](../../streamcenter/src/stream_center/state.rs) 复用这条有界通道。中心直接答复目录、指定代次和容量查询，订阅明细只转发到对应源。变长回复在复制前检查行数与字节上限，许可和结果一同进入一次性通道，取走或取消时释放。超出当前配额返回 `Busy`，不静默截断，也不占用清理名额。
 - 源创建订阅时一并创建唯一的 `Subscription`，沿用 [MediaReceiver](../../streamcenter/src/events.rs) 的自动注销思想。发送失败或未读回复被丢弃都触发清理。Publish 同理，未领取的 `Publication` 释放唯一写入端。资源可以直接交给调用者时，无需 WebRTC 的二阶段交付。
 - FIFO 只约束同一源的命令。媒体和反馈继续独立推进。[源循环](../../streamcenter/src/stream_source.rs) 在处理 Subscribe 时原子检查协商条件、选层和回放起点。早先 Describe 不能冻结后来的媒体。读取某个版本之后再变更必须携带对应条件。
 

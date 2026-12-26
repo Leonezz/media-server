@@ -92,6 +92,7 @@ pub struct AppConfig {
     access: Option<AdmissionService>,
     pub(crate) relays: RelayPlan,
     pub(crate) media_events: media_event_dispatch::Reporter,
+    pub(crate) state_reader: Option<tokio::sync::oneshot::Sender<crate::ServerReader>>,
     relay_origin: &'static str,
     logger: LoggerSection,
     pub(crate) rtmp_server: Service<SocketAddr>,
@@ -160,6 +161,18 @@ impl AppConfig {
     #[must_use]
     pub fn with_media_events(mut self, events: media_event_dispatch::Reporter) -> Self {
         self.media_events = events;
+        self
+    }
+
+    /// Deliver read-only capabilities once startup has committed. Failed or
+    /// cancelled startup closes the sender. A dropped receiver never blocks
+    /// startup or changes the server lifetime.
+    #[must_use]
+    pub fn with_state_reader(
+        mut self,
+        sender: tokio::sync::oneshot::Sender<crate::ServerReader>,
+    ) -> Self {
+        self.state_reader = Some(sender);
         self
     }
 
@@ -517,6 +530,7 @@ impl TryFrom<RawAppConfig> for AppConfig {
             access,
             relays: raw.relay_plan()?,
             media_events: Default::default(),
+            state_reader: None,
             relay_origin: raw.origin("relay.jobs"),
             listeners: Default::default(),
             logger: LoggerSection {

@@ -3,77 +3,7 @@ use crate::{AnalysisSession, InspectTarget};
 use codec_h26x::annexb::AnnexB;
 use ivf_formats::{IvfFrame, IvfHeader};
 use tokio_util::bytes::Bytes;
-use wire_codec::{
-    ByteCursor, StructSchema, SyntaxTree, WireCodecError, WireInspect, WireInspectWith, WireSchema,
-};
-
-/// The format decoder consumes the fixed header. The file's DataOffset
-/// also accounts for any extension, which belongs to this same tree.
-#[derive(WireSchema)]
-#[wire(name = "flv_header")]
-#[wire_transient(extension)]
-pub(super) struct FileHeader;
-
-impl WireInspect for FileHeader {
-    type Error = flv_formats::errors::FLVError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        use flv_formats::header::FLVHeader;
-        let header = FLVHeader::decode_wire(c)?;
-        let extension = (header.data_offset() as usize).saturating_sub(FLVHeader::LEN);
-        if extension > 0 {
-            c.advance(Self::F.extension, extension)?;
-        }
-        Ok(Self)
-    }
-}
-
-#[derive(WireSchema)]
-#[wire(name = "flv")]
-pub(super) struct BackPointer {
-    #[wire(unit = "bytes")]
-    previous_tag_size: u32,
-}
-
-impl WireInspect for BackPointer {
-    type Error = WireCodecError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
-        Ok(Self {
-            previous_tag_size: c.u32_be(Self::F.previous_tag_size)?,
-        })
-    }
-}
-
-pub(super) fn previous_size(
-    session: &AnalysisSession,
-    backing: &crate::ByteBacking,
-    slice: &Bytes,
-) -> (Bytes, SyntaxTree, Option<String>) {
-    let report = BackPointer::inspect_bytes(slice.clone());
-    let error = match report.parsed {
-        Err(e) => Some(e.to_string()),
-        Ok(value) => {
-            let expected = match backing {
-                crate::ByteBacking::StreamSlice { layer_range, .. } => {
-                    session.source_gap(layer_range.start).and_then(|(_, n)| n)
-                }
-                _ => None,
-            };
-            expected
-                .filter(|&n| n != value.previous_tag_size as usize)
-                .map(|n| {
-                    format!(
-                        "PreviousTagSize is {} B, expected {n} B",
-                        value.previous_tag_size
-                    )
-                })
-        }
-    };
-    (slice.clone(), report.tree, error)
-}
+use wire_codec::{SyntaxTree, WireInspect, WireInspectWith};
 
 pub(super) fn inspect(
     session: &AnalysisSession,

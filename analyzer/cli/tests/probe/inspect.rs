@@ -46,6 +46,43 @@ fn explanations_follow_the_declaring_schema_across_mounts_and_pages() {
 }
 
 #[test]
+fn mp4_sample_explanations_keep_media_times_separate_from_session_projections() {
+    let result = report(&[
+        "inspect",
+        "../decode/tests/audio.mp4",
+        "--record",
+        "1",
+        "--layer",
+        "all",
+        "--explain",
+    ]);
+    let rows = result["data"]["rows"].as_array().unwrap();
+    let field = |name: &str| {
+        let key = format!("analyzer-inputs/mp4_sample@1.{name}");
+        &rows
+            .iter()
+            .find(|row| row["explanation"]["key"] == key)
+            .unwrap()["explanation"]
+    };
+    let dts = field("source_dts");
+    assert_eq!(dts["citation_policy"], "DirectOnly");
+    assert!(
+        dts["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| source["document"] == "ISO/IEC 14496-12"
+                && source["edition"] == "2026"
+                && source["clause"] == "8.6.1.2.3")
+    );
+    for name in ["decode_time_ns", "presentation_time_ns", "delivered"] {
+        assert_eq!(field(name)["citation_policy"], "Local");
+        assert_eq!(field(name)["sources"], json!([]));
+        assert!(field(name)["summary"].is_string());
+    }
+}
+
+#[test]
 fn equal_field_names_do_not_transfer_the_sample_width_to_configuration_arrays() {
     let lengths = |record| {
         report(&[
@@ -301,6 +338,82 @@ mod flv_evidence {
     }
 
     #[test]
+    fn identical_prefixes_on_different_pages_bind_only_the_damaged_entry() {
+        // Both entries declare two bytes. Only the second is short. The
+        // first prefix starts after the file, tag and AVC headers (13+11+5).
+        let body = b"\x27\x01\0\0\0\0\0\0\x02\x09\xf0\0\0\0\x02\x09";
+        let page = |cursor| {
+            explain(
+                VIDEO,
+                &[(100, body)],
+                &[
+                    "--record",
+                    "0",
+                    "--layer",
+                    "frame",
+                    "--path",
+                    "nalu_length",
+                    "--limit",
+                    "1",
+                    "--cursor",
+                    cursor,
+                ],
+                5,
+            )
+        };
+        let first = page("0");
+        let last = page("1");
+        assert_eq!(first["next_cursor"], 1);
+        assert!(last["next_cursor"].is_null());
+        for (data, bits) in [(&first, [232, 264]), (&last, [280, 312])] {
+            assert_eq!(data["rows"][0]["value"], 2);
+            assert_eq!(data["rows"][0]["span"]["media_bits"], json!(bits));
+        }
+        let evidence = &first["evidence"];
+        assert_eq!(*evidence, last["evidence"]);
+        let tail = &evidence["framing"]["shortfall"];
+        assert_eq!(tail["prefix"]["media"], json!(35..39));
+        assert_eq!(tail["missing_bytes"]["value"], 1);
+        let prefix = evidence["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["role"] == "payload_length")
+            .unwrap();
+        assert_eq!(prefix["status"], "observed");
+        assert_eq!(
+            prefix["occurrence"]["media_bits"],
+            last["rows"][0]["span"]["media_bits"]
+        );
+    }
+
+    #[test]
+    fn a_later_shortfall_cannot_borrow_the_only_visible_prefix() {
+        // An empty NAL has a known boundary. The framing index can advance
+        // even if inspection of the NAL header stops at that entry.
+        let data = explain(
+            VIDEO,
+            &[(100, b"\x27\x01\0\0\0\0\0\0\0\0\0\0\x02\x09")],
+            &["--record", "0", "--layer", "frame", "--path", "nalu_length"],
+            5,
+        );
+        let evidence = &data["evidence"];
+        let framing = &evidence["framing"];
+        assert_eq!(framing["failures"]["empty_count"], 1);
+        assert_eq!(framing["shortfall"]["prefix"]["media"], json!(33..37));
+        assert_eq!(framing["shortfall"]["missing_bytes"]["value"], 1);
+        let field = evidence["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["role"] == "payload_length")
+            .unwrap();
+        assert_eq!(data["rows"][0]["value"], 0);
+        assert_eq!(field["status"], "unavailable");
+        assert!(field.get("occurrence").is_none());
+    }
+
+    #[test]
     fn declaration_fingerprints_cover_both_sides_of_the_comparison() {
         let config = b"\x17\0\0\0\0\x01\x42\0\x1e\xff\xe1\0\x08\x67\x42\0\x1e\xda\x05\x07\xe4\x01\0\x04\x68\xce\x3c\x80";
         let inspect = |width_byte| {
@@ -402,6 +515,36 @@ mod flv_evidence {
                         && field["occurrence"]["value"] == ns)
             );
         }
+    }
+
+    #[test]
+    fn rollback_combines_the_signed_tag_clock_modifier_and_sample_offset() {
+        // The second frame starts at -2 ms + 500 us + 1152 / 48000 s.
+        // Truncating to milliseconds would hide the rollback to 22 ms.
+        let mp3 = mp3_frame();
+        let pair = [b"\x97\x02\x07\xa1\x20\x01.mp3".as_slice(), &mp3, &mp3].concat();
+        let one = [b"\x20".as_slice(), &mp3].concat();
+        let data = explain(
+            AUDIO,
+            &[(0xffff_fffe, &pair), (22, &one)],
+            &["--issue", "0", "--limit", "1"],
+            0,
+        );
+        let evidence = &data["evidence"];
+        assert_eq!(evidence["issue"]["code"], "DTS_ROLLBACK");
+        assert_eq!(evidence["issue"]["record"], 2);
+        assert_eq!(
+            evidence["issue"]["inputs"],
+            json!({"kind":"decode_order","previous":1,"previous_us":22_500,"current_us":22_000})
+        );
+        assert_eq!(
+            evidence["clock_adjustments"],
+            json!([{
+                "record":1, "base_ms":-2, "modifier_ns":500_000, "sample_offset":{
+                    "media":34..514, "elapsed_samples":1152, "sample_rate_hz":48000, "offset_ns":24_000_000
+                }
+            }])
+        );
     }
 
     #[test]

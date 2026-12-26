@@ -255,11 +255,12 @@ mod tests {
         constraint = "1.2",
         note = "Must be 0xaa."
     )]
-    #[wire_computed(expensive_derived)]
+    #[wire_computed(expensive_derived, doc = "Summary computed from the demo header.")]
     struct DummyPacket {
         /// Kind of demo payload.
         #[wire(values = DummyKind, clause = "2.1", reference(spec = OTHER, role = syntax, clause = "5"))]
         kind: DummyKind,
+        /// Payload size in bytes.
         #[wire(unit = "bytes", spec = OTHER, clause = "7")]
         len: u16,
     }
@@ -455,9 +456,9 @@ mod tests {
     }
 
     #[derive(WireSchema)]
-    #[wire(name = "demo_rbsp")]
-    #[wire_transient(field_a)]
-    #[wire_transient(field_b)]
+    #[wire(spec = DEMO, name = "demo_rbsp")]
+    #[wire_transient(field_a, doc = "First 16 bits of the RBSP.")]
+    #[wire_transient(field_b, doc = "Following 24 bits of the RBSP.")]
     struct DemoRbspSchema;
 
     #[test]
@@ -516,10 +517,13 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire_transient(separator)]
-    #[wire_transient(extra)]
+    #[wire(spec = DEMO)]
+    #[wire_transient(separator, doc = "Middle dot separating the two decimal values.")]
+    #[wire_transient(extra, doc = "Unexpected text after the pair.")]
     struct BytePair {
+        /// First decimal byte.
         first: u8,
+        /// Second decimal byte.
         second: u8,
     }
 
@@ -539,8 +543,9 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "number")]
+    #[wire(spec = DEMO, name = "number")]
     struct Number {
+        /// Unsigned decimal value.
         value: u8,
     }
 
@@ -676,12 +681,14 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "demo_attr")]
-    #[wire_scope(kv_pair)]
-    #[wire_computed(summary)]
+    #[wire(spec = DEMO, name = "demo_attr")]
+    #[wire_scope(kv_pair, doc = "Name and value of the source attribute.")]
+    #[wire_computed(summary, doc = "Source identifier and canonical name.")]
     struct DemoTextAttr {
+        /// Synchronization source identifier.
         #[wire(hex)]
         ssrc: u32,
+        /// Canonical name of the source.
         cname: String,
     }
 
@@ -770,11 +777,12 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "raw_ident_pkt")]
-    #[wire_scope(bit_group)]
-    #[wire_transient(pad)]
-    #[wire_transient(tail)]
+    #[wire(spec = DEMO, name = "raw_ident_pkt")]
+    #[wire_scope(bit_group, doc = "Packed bit fields of the packet.")]
+    #[wire_transient(pad, doc = "Alignment bits before the suffix.")]
+    #[wire_transient(tail, doc = "Trailing bytes of the packet.")]
     struct RawIdentPkt {
+        /// Type code.
         r#type: u8,
     }
 
@@ -819,9 +827,9 @@ mod tests {
     }
 
     #[derive(WireSchema)]
-    #[wire(name = "scoped_text_demo")]
-    #[wire_scope(inner)]
-    #[wire_computed(end_mark)]
+    #[wire(spec = DEMO, name = "scoped_text_demo")]
+    #[wire_scope(inner, doc = "Nested payload of the enclosing record.")]
+    #[wire_computed(end_mark, doc = "Logical end of the text record.")]
     struct ScopedTextDemo;
 
     #[test]
@@ -869,8 +877,11 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "tuple_hex")]
-    struct TupleHex(#[wire(name = "val", hex)] u16, u8);
+    #[wire(spec = DEMO, name = "tuple_hex")]
+    struct TupleHex(
+        #[wire(name = "val", hex, doc = "Unsigned hexadecimal value.")] u16,
+        u8,
+    );
 
     impl WireInspect for TupleHex {
         type Error = WireCodecError;
@@ -898,9 +909,9 @@ mod tests {
 
     /// Demo enum schema.
     #[derive(Debug, PartialEq, Eq, InspectLabel, WireSchema)]
-    #[wire(name = "enum_packet")]
-    #[wire_transient(tag)]
-    #[wire_scope(inner)]
+    #[wire(spec = DEMO, name = "enum_packet")]
+    #[wire_transient(tag, doc = "Numeric variant tag.")]
+    #[wire_scope(inner, doc = "Nested payload of the enclosing record.")]
     enum EnumPacket {
         A(u8),
         B(u16),
@@ -952,15 +963,15 @@ mod tests {
     fn variant_scopes_follow_the_enum_and_allow_wire_names_and_fallbacks() {
         #[allow(dead_code)]
         #[derive(WireSchema)]
-        #[wire(name = "record", variant_scopes)]
-        #[wire_transient(unknown_bytes)]
+        #[wire(spec = DEMO, name = "record", variant_scopes)]
+        #[wire_transient(unknown_bytes, doc = "Payload bytes of an unknown record.")]
         enum Record {
             /// Segment data.
             MediaData(u64),
+            /// Synchronization point.
             #[wire(rename = "sync")]
-            SyncPoint {
-                offset: u32,
-            },
+            SyncPoint { offset: u32 },
+            /// End of the record sequence.
             End,
             #[wire(skip)]
             Unknown,
@@ -977,10 +988,11 @@ mod tests {
     }
 
     #[derive(crate::WireSchema)]
-    #[wire_transient(field)]
-    #[wire_scope(outer)]
-    #[wire_scope(sub)]
-    #[wire_scope(bits)]
+    #[wire(spec = DEMO)]
+    #[wire_transient(field, doc = "Value in the nested scope.")]
+    #[wire_scope(outer, doc = "Outer byte region.")]
+    #[wire_scope(sub, doc = "Bounded subregion.")]
+    #[wire_scope(bits, doc = "Nested bit fields.")]
     struct SubScopeTest;
 
     #[test]
@@ -1185,9 +1197,11 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "demo_table_entry")]
+    #[wire(spec = DEMO, name = "demo_table_entry")]
     struct DemoTableEntry {
+        /// Nonzero entry identifier.
         id: u16,
+        /// Signed offset for this entry.
         offset: i32,
     }
 
@@ -1209,11 +1223,13 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "demo_table")]
-    #[wire_transient(entry_count)]
-    #[wire_transient(tail_tag)]
+    #[wire(spec = DEMO, name = "demo_table")]
+    #[wire_transient(entry_count, doc = "Number of table entries.")]
+    #[wire_transient(tail_tag, doc = "Tag following the last table entry.")]
     struct DemoTable {
+        /// Ordered table entries.
         entries: Vec<DemoTableEntry>,
+        /// Value following the entries.
         tail: u16,
     }
 
