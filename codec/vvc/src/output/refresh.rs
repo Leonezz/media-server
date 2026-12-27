@@ -1,6 +1,7 @@
 //! H.266 V4 §§3, 7.4.2.2, 7.4.3.8 and 8.1. Picture and subpicture
 //! associations can diverge after an IRAP subpicture in a mixed picture.
-use crate::{VvcAccessUnit, VvcCodecError, VvcCodecResult, VvcNaluType, access::VvcSliceHeader};
+use super::sequence::Input;
+use crate::{VvcCodecError, VvcCodecResult, VvcNaluType, access::VvcSliceHeader};
 use VvcNaluType::*;
 
 /// §3.118 is the only leading-picture definition that permits mixed types.
@@ -13,21 +14,21 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    pub fn of<S>(au: &VvcAccessUnit<S>) -> VvcCodecResult<Self> {
-        let first = au
-            .slices()
+    pub fn of(input: &Input<'_>) -> VvcCodecResult<Self> {
+        let first = input
+            .slices
             .first()
             .ok_or_else(|| VvcCodecError::picture("missing coded slice"))?;
         Ok(
-            if !au
-                .config()
+            if !input
+                .config
                 .picture()
                 .prefix
                 .pps_mixed_nalu_types_in_pic_flag
             {
                 Self::Uniform(first.nal_unit_type)
-            } else if au
-                .slices()
+            } else if input
+                .slices
                 .iter()
                 .all(|s| matches!(s.nal_unit_type, RadlNut | RaslNut))
             {
@@ -85,10 +86,19 @@ pub(super) struct Role {
     pub first_field: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Subpicture {
+/// §8.3.2. Across layers even the CTU grid can change. Only the spatial
+/// extent, treatment and ID need to be retained for an active reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Region {
     pub id: u16,
     pub treated_as_picture: bool,
+    pub ctu_log2: u8,
+    pub extent: [u32; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Subpicture {
+    pub region: Region,
     pub role: Role,
 }
 
@@ -103,7 +113,7 @@ enum LeadingWindow {
 /// Common facts for the whole picture and every subpicture of the AU.
 pub(super) struct Position {
     pub poc: i32,
-    pub previous_max: i32,
+    pub previous_max: Option<i32>,
     pub recovery_count: Option<u32>,
     pub clvss: bool,
     pub fields: bool,
@@ -124,7 +134,7 @@ impl RecoveryPoint {
             return Ok(true);
         }
         if self.first_recovered.is_some_and(|first| pos.poc < first)
-            || (self.first_recovered.is_none() && !pos.clvss && pos.previous_max >= pos.poc)
+            || (self.first_recovered.is_none() && pos.previous_max.is_some_and(|p| p >= pos.poc))
         {
             return Err(VvcCodecError::picture("invalid GDR recovery picture order"));
         }
@@ -148,7 +158,20 @@ pub(super) struct Refresh {
 }
 
 impl Refresh {
-    pub fn new(kind: VvcNaluType, pos: &Position) -> Self {
+    pub fn start(kind: VvcNaluType, pos: &Position, prior: Option<&Self>) -> VvcCodecResult<Self> {
+        if kind.is_irap() && pos.previous_max.is_some_and(|p| p >= pos.poc) {
+            return Err(VvcCodecError::picture("IRAP precedes a previous picture"));
+        }
+        let mut refresh = Self::new(kind, pos);
+        refresh.preceding_refresh = prior.map(Self::last_refresh);
+        Ok(refresh)
+    }
+
+    fn last_refresh(&self) -> i32 {
+        self.preceding_refresh.map_or(self.poc, |p| p.max(self.poc))
+    }
+
+    fn new(kind: VvcNaluType, pos: &Position) -> Self {
         let recovery = pos.recovery_count.map(|n| RecoveryPoint {
             target: i64::from(pos.poc) + i64::from(n),
             first_recovered: None,
@@ -159,7 +182,7 @@ impl Refresh {
             clvss: pos.clvss,
             cold_gdr: recovery.filter(|_| pos.clvss),
             later_gdr: recovery.filter(|_| !pos.clvss),
-            preceding_max: (!pos.clvss).then_some(pos.previous_max),
+            preceding_max: pos.previous_max,
             preceding_refresh: None,
             leading: LeadingWindow::Open,
             max_rasl: None,
@@ -171,19 +194,14 @@ impl Refresh {
         if !pos.clvss
             && let Some(refresh) = kind.refresh()
         {
-            if refresh.is_irap() && pos.previous_max >= pos.poc {
-                return Err(VvcCodecError::picture("IRAP precedes a previous picture"));
-            }
-            let prior = self.preceding_refresh.map_or(self.poc, |p| p.max(self.poc));
             // GDR periods can overlap (H.266.1 V3 §6.6.3.13.4, GDR_D).
             // A later GDR has NoOutputBeforeRecoveryFlag == 0. It cannot
             // remove or extend the suppression interval of the first GDR.
             let cold = self.cold_gdr;
-            *self = Self::new(refresh, pos);
+            *self = Self::start(refresh, pos, Some(self))?;
             if refresh == GdrNut {
                 self.cold_gdr = cold;
             }
-            self.preceding_refresh = Some(prior);
         }
         let mut first_field = false;
         if kind.leading() {

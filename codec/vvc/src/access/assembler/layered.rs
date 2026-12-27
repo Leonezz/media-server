@@ -1,0 +1,317 @@
+//! H.266 V4 §§7.4.2.4 and 8.3.1. Assemble a projected OLS in decoding
+//! order. Parameter slots are shared, but CLVS and POC history are per layer.
+use super::{
+    Arc, Picture, Sequence, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcCodecError,
+    VvcCodecResult, VvcConfig, VvcLayerId, VvcNalUnit, VvcNaluType, VvcOperatingPoint,
+    VvcPictureHeader, VvcSliceHeader, VvcSliceType, VvcSyntax, check_aud_slice, same_vps_content,
+};
+use crate::access::{
+    VvcAccessUnitSplitter, VvcDirectReference, VvcDpbParameters, VvcExtractionSource, VvcOlsPlan,
+    VvcPhysicalAccessUnit, layers::bit,
+};
+use std::ops::Range;
+
+const LAYERS: usize = VvcLayerId::MAX_ASSIGNED as usize + 1;
+
+#[derive(Clone, Debug)]
+struct Entry {
+    range: Range<usize>,
+    picture: Picture,
+    poc: i32,
+    clvss: bool,
+    output: bool,
+}
+
+/// One complete projected AU. The original order and tags are stored once,
+/// and each PU has a half-open range within the ordered NAL array.
+#[derive(Clone, Debug)]
+pub struct VvcLayeredAccessUnit<T = ()> {
+    units: Vec<(VvcNalUnit, T)>,
+    entries: Vec<Entry>,
+    point: VvcOperatingPoint,
+    dpb: VvcDpbParameters,
+    starts_cvs: bool,
+    previous: Option<VvcAssemblyPosition>,
+    position: VvcAssemblyPosition,
+}
+
+impl<T> VvcLayeredAccessUnit<T> {
+    pub fn units(&self) -> &[(VvcNalUnit, T)] {
+        &self.units
+    }
+    pub fn into_units(self) -> Vec<(VvcNalUnit, T)> {
+        self.units
+    }
+    pub fn pictures(&self) -> impl ExactSizeIterator<Item = VvcPictureUnit<'_, T>> {
+        self.entries.iter().map(|entry| VvcPictureUnit {
+            units: &self.units[entry.range.clone()],
+            entry,
+        })
+    }
+    pub fn operating_point(&self) -> VvcOperatingPoint {
+        self.point
+    }
+    pub fn dpb_parameters(&self) -> &VvcDpbParameters {
+        &self.dpb
+    }
+    pub fn starts_cvs(&self) -> bool {
+        self.starts_cvs
+    }
+    pub fn position(&self) -> VvcAssemblyPosition {
+        self.position.clone()
+    }
+    pub fn follows(&self, previous: &VvcAssemblyPosition) -> bool {
+        self.previous
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(&p.0, &previous.0))
+    }
+}
+
+/// A picture and its associated NALs within a shared access unit.
+#[derive(Debug)]
+pub struct VvcPictureUnit<'a, T = ()> {
+    units: &'a [(VvcNalUnit, T)],
+    entry: &'a Entry,
+}
+impl<T> Copy for VvcPictureUnit<'_, T> {}
+impl<T> Clone for VvcPictureUnit<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<'a, T> VvcPictureUnit<'a, T> {
+    pub fn units(&self) -> &'a [(VvcNalUnit, T)] {
+        self.units
+    }
+    pub fn unit_range(&self) -> Range<usize> {
+        self.entry.range.clone()
+    }
+    pub fn config(&self) -> &'a VvcConfig {
+        &self.entry.picture.config
+    }
+    pub fn layer_id(&self) -> VvcLayerId {
+        self.entry.picture.header.nuh_layer_id
+    }
+    pub fn temporal_id(&self) -> u8 {
+        self.entry.picture.header.temporal_id()
+    }
+    pub fn picture_header(&self) -> &'a VvcPictureHeader {
+        self.entry.picture.picture_header()
+    }
+    pub fn slices(&self) -> &'a [VvcSliceHeader] {
+        &self.entry.picture.slices
+    }
+    pub fn poc(&self) -> i32 {
+        self.entry.poc
+    }
+    pub fn starts_clvs(&self) -> bool {
+        self.entry.clvss
+    }
+    /// Structural NAL classification. An IDR picture in a dependent layer
+    /// can use inter-layer prediction and need not be decodable by itself.
+    pub fn random_access(&self) -> super::VvcRandomAccess {
+        self.entry.picture.random_access()
+    }
+    pub fn is_output_layer(&self) -> bool {
+        self.entry.output
+    }
+    pub fn is_independent_layer(&self) -> bool {
+        self.config().is_independent_layer()
+    }
+    pub fn direct_reference(&self, index: u8) -> Option<VvcDirectReference> {
+        self.config().direct_reference(index)
+    }
+}
+
+/// Supply only the selected NALs returned by VvcOlsPlan::extract_au, in
+/// order. All committed pictures in an AU share the selected VPS and POC.
+pub struct VvcLayeredAccessUnitAssembler<T = ()> {
+    plan: VvcOlsPlan,
+    splitter: VvcAccessUnitSplitter<T>,
+    reader: VvcAccessUnitAssembler<T>,
+    layers: [Sequence; LAYERS],
+    formats: [Option<(crate::VvcChromaFormat, u8)>; LAYERS],
+    ended: bool,
+}
+
+impl VvcOlsPlan {
+    pub fn assembler<T>(
+        &self,
+    ) -> VvcCodecResult<VvcLayeredAccessUnitAssembler<VvcExtractionSource<T>>> {
+        VvcLayeredAccessUnitAssembler::try_new(self.clone())
+    }
+}
+
+impl<T> VvcLayeredAccessUnitAssembler<T> {
+    pub fn try_new(plan: VvcOlsPlan) -> VvcCodecResult<Self> {
+        Self::try_with_parameter_sets(plan, [])
+    }
+
+    /// Seed the selected global parameter slots without fabricating source
+    /// NALs. A new in-band VPS is allowed to replace a previous CVS's VPS.
+    pub fn try_with_parameter_sets<'a>(
+        plan: VvcOlsPlan,
+        nals: impl IntoIterator<Item = &'a VvcNalUnit>,
+    ) -> VvcCodecResult<Self> {
+        let mut reader = VvcAccessUnitAssembler::default();
+        for nal in nals {
+            plan.check_nal(nal)?;
+            reader.sets.insert(nal)?;
+        }
+        reader.sets.next_picture();
+        reader.sets.insert(&plan.vps)?;
+        reader.sets.next_picture();
+        reader.layered = true;
+        Ok(Self {
+            splitter: VvcAccessUnitSplitter::with_sets(reader.sets.clone()),
+            reader,
+            plan,
+            layers: std::array::from_fn(|_| Sequence::Start),
+            formats: [None; LAYERS],
+            ended: false,
+        })
+    }
+
+    fn reset(&mut self) {
+        *self = Self::try_new(self.plan.clone()).expect("already validated VPS");
+    }
+
+    pub fn push(
+        &mut self,
+        nal: VvcNalUnit,
+        tag: T,
+    ) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
+        self.splitter
+            .push(nal, tag)
+            .and_then(|au| au.map(|au| self.assemble(au)).transpose())
+            .inspect_err(|_| self.reset())
+    }
+
+    /// Flush the final AU at the end of the projected stream.
+    pub fn finish(&mut self) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
+        let result = self
+            .splitter
+            .finish()
+            .and_then(|au| au.map(|au| self.assemble(au)).transpose());
+        self.reset();
+        result
+    }
+
+    fn assemble(
+        &mut self,
+        au: VvcPhysicalAccessUnit<T>,
+    ) -> VvcCodecResult<VvcLayeredAccessUnit<T>> {
+        use VvcNaluType::*;
+        if self.ended || !same_vps_content(au.video.vps.as_ref(), Some(&self.plan.vps)) {
+            return Err(VvcCodecError::picture(
+                "unexpected sequence or VPS in projected AU",
+            ));
+        }
+        let starts_cvs = au.starts_cvs();
+        if starts_cvs {
+            self.formats.fill(None);
+        }
+        let aud = match au.units[0].0.syntax() {
+            VvcSyntax::Aud(a) => Some(*a),
+            _ => None,
+        };
+        let mut prior = None;
+        let mut mask = 0;
+        let mut irap = true;
+        let mut gdr = true;
+        let mut units = Vec::with_capacity(au.units.len());
+        let mut entries = Vec::with_capacity(au.pictures.len());
+        let mut input = au.units.into_iter();
+        for (i, &pu) in au.pictures.iter().enumerate() {
+            if self.ended || !self.plan.keep_picture(pu) {
+                return Err(VvcCodecError::picture("picture outside projected OLS"));
+            }
+            let index = usize::from(pu.layer.get());
+            self.reader.sequence = std::mem::take(&mut self.layers[index]);
+            let count = au
+                .pictures
+                .get(i + 1)
+                .map_or(input.len(), |next| next.start - pu.start);
+            for (nal, tag) in input.by_ref().take(count) {
+                if !nal.must_discard() {
+                    self.plan.check_nal(&nal)?;
+                }
+                if self.reader.push_inner(nal, tag)?.is_some() {
+                    return Err(VvcCodecError::picture("extra picture within projected PU"));
+                }
+            }
+            let picture = self.reader.take_picture()?;
+            let prefix = &picture.config.sequence().prefix;
+            let format = (
+                prefix.sps_chroma_format_idc,
+                prefix.sample_format.expect("bound SPS").sps_bitdepth_minus8,
+            );
+            let mut references = picture.config.reference_layers();
+            while references != 0 {
+                let reference = references.trailing_zeros() as usize;
+                if self.formats[reference].is_some_and(|f| f != format) {
+                    return Err(VvcCodecError::picture(
+                        "sample format differs between dependent layers",
+                    ));
+                }
+                references &= references - 1;
+            }
+            self.formats[index] = Some(format);
+            for slice in &picture.slices {
+                if i == 0 && slice.nal_unit_type.is_irap() && slice.slice_type() != VvcSliceType::I
+                {
+                    return Err(VvcCodecError::picture("inter slice in first IRAP picture"));
+                }
+                if let Some(aud) = &aud {
+                    check_aud_slice(aud, slice)?;
+                }
+                if let Some(flag) = slice.sh_no_output_of_prior_pics_flag
+                    && prior.replace(flag).is_some_and(|v| v != flag)
+                {
+                    return Err(VvcCodecError::picture(
+                        "inconsistent prior picture output flags across layers",
+                    ));
+                }
+            }
+            mask |= bit(pu.layer);
+            irap &= !picture.mixed() && pu.kind.is_irap();
+            gdr &= !picture.mixed() && pu.kind == GdrNut;
+            let start = units.len();
+            units.extend(self.reader.commit_picture(&picture));
+            self.layers[index] = std::mem::take(&mut self.reader.sequence);
+            for (nal, _) in &units[start..] {
+                let header = nal.header();
+                match header.nal_unit_type {
+                    EosNut => {
+                        self.layers[usize::from(header.nuh_layer_id.get())] = Sequence::AfterEos
+                    }
+                    EobNut => self.ended = true,
+                    _ => (),
+                }
+            }
+            entries.push(Entry {
+                range: start..units.len(),
+                picture,
+                poc: pu.poc,
+                clvss: pu.clvss,
+                output: self.plan.is_output_layer(pu.layer),
+            });
+        }
+        let refresh = mask == au.cvs_layers && (irap || gdr);
+        if aud.is_some_and(|a| a.aud_irap_or_gdr_flag != refresh) || (refresh && aud.is_none()) {
+            return Err(VvcCodecError::picture(
+                "missing or inconsistent AUD for projected AU",
+            ));
+        }
+        let position = VvcAssemblyPosition(Arc::new(()));
+        Ok(VvcLayeredAccessUnit {
+            units,
+            entries,
+            starts_cvs,
+            point: self.plan.operating_point(),
+            dpb: self.plan.dpb_parameters().clone(),
+            previous: self.reader.last.replace(position.clone()),
+            position,
+        })
+    }
+}

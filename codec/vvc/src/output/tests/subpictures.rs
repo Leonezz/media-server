@@ -1,6 +1,6 @@
 use super::*;
 use crate::VvcNaluType::*;
-use refresh::{Kind, Recovery, Subpicture};
+use refresh::{Kind, Recovery, Region, Subpicture};
 
 #[path = "../../../tests/support/subpictures.rs"]
 mod fixture;
@@ -100,14 +100,18 @@ fn overlapping_gdr_periods_do_not_change_the_first_recovery_boundary() {
     }
 }
 
-fn regions(poc: i32, kinds: [VvcNaluType; 2]) -> Picture {
+pub(super) fn regions(poc: i32, kinds: [VvcNaluType; 2]) -> Picture {
     let mut current = picture(poc);
     current.subpictures = kinds
         .into_iter()
         .zip([3, 1])
         .map(|(kind, id)| Subpicture {
-            id,
-            treated_as_picture: true,
+            region: Region {
+                id,
+                treated_as_picture: true,
+                ctu_log2: 5,
+                extent: [u32::from(id == 1), 0, 0, 0],
+            },
             role: role(kind),
         })
         .collect();
@@ -123,11 +127,11 @@ fn active_references_match_the_treated_subpicture_id_and_coded_dimensions() {
     store(&mut dpb, regions(0, [TrailNut; 2])).unwrap();
     let target = VvcReferenceTarget::ShortTerm(0);
     let mut current = regions(1, [TrailNut; 2]);
-    current.subpictures[1].id = 2;
+    current.subpictures[1].region.id = 2;
     assert!(dpb.resolve(&current, 0, target, true, false).is_ok());
     assert!(dpb.resolve(&current, 1, target, true, false).is_err());
     assert!(dpb.resolve(&current, 1, target, false, false).is_ok());
-    current.subpictures[1].treated_as_picture = false;
+    current.subpictures[1].region.treated_as_picture = false;
     assert!(dpb.resolve(&current, 1, target, true, false).is_ok());
     current.geometry = cropped_geometry();
     assert!(dpb.resolve(&current, 0, target, true, false).is_err());

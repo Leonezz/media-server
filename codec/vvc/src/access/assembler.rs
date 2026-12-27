@@ -1,5 +1,5 @@
-//! Access-unit boundaries and picture validation for a single independent
-//! layer. H.266 V4 §§7.4.2.2, 7.4.2.4.3–7.4.2.4.5, 7.4.3.8 and 7.4.8.
+//! Picture validation shared by the independent and grouped OLS assemblers.
+//! H.266 V4 §§7.4.2.2, 7.4.2.4.3–7.4.2.4.5, 7.4.3.8 and 7.4.8.
 use super::{
     VvcConfig, VvcOperatingPoint, VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType,
     config::{ParameterSets, allocation, nal_bytes, same_vps_content},
@@ -11,6 +11,8 @@ use crate::{
 };
 use std::sync::Arc;
 use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspectWith};
+mod layered;
+pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +84,18 @@ struct Picture {
 }
 
 impl Picture {
+    fn random_access(&self) -> VvcRandomAccess {
+        if self.mixed() {
+            return VvcRandomAccess::None;
+        }
+        match self.header.nal_unit_type {
+            VvcNaluType::IdrNLp | VvcNaluType::IdrWRadl => VvcRandomAccess::Idr,
+            VvcNaluType::CraNut => VvcRandomAccess::Cra,
+            VvcNaluType::GdrNut => VvcRandomAccess::Gdr,
+            _ => VvcRandomAccess::None,
+        }
+    }
+
     fn picture_header(&self) -> &VvcPictureHeader {
         self.standalone
             .as_deref()
@@ -147,6 +161,17 @@ impl Picture {
         self.slices.push(slice);
         Ok(())
     }
+}
+
+fn check_aud_slice(a: &crate::VvcAud, slice: &VvcSliceHeader) -> VvcCodecResult<()> {
+    if matches!(
+        (a.aud_pic_type, slice.slice_type()),
+        (VvcAudPicType::I, VvcSliceType::P | VvcSliceType::B)
+            | (VvcAudPicType::POrI, VvcSliceType::B)
+    ) {
+        return Err(VvcCodecError::picture("slice type not permitted by AUD"));
+    }
+    Ok(())
 }
 
 /// Identity of a committed picture in a parameter-set history. Keeps no
@@ -297,15 +322,7 @@ impl<T> VvcAccessUnit<T> {
         self.picture.header.temporal_id()
     }
     pub fn random_access(&self) -> VvcRandomAccess {
-        if self.picture.mixed() {
-            return VvcRandomAccess::None;
-        }
-        match self.picture.header.nal_unit_type {
-            VvcNaluType::IdrNLp | VvcNaluType::IdrWRadl => VvcRandomAccess::Idr,
-            VvcNaluType::CraNut => VvcRandomAccess::Cra,
-            VvcNaluType::GdrNut => VvcRandomAccess::Gdr,
-            _ => VvcRandomAccess::None,
-        }
+        self.picture.random_access()
     }
     /// A complete, configuration-bound IDR explicitly signalled by the PH.
     /// This is a structural classification, not proof of a successful pixel decode.
@@ -446,6 +463,8 @@ pub struct VvcAccessUnitAssembler<T = ()> {
     bytes: usize,
     standalone: Option<usize>,
     picture: Option<Picture>,
+    // Only the multi-layer assembler can pass a selected PU for parsing.
+    layered: bool,
 }
 
 impl<T> Default for VvcAccessUnitAssembler<T> {
@@ -459,6 +478,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
             bytes: 0,
             standalone: None,
             picture: None,
+            layered: false,
         }
     }
 }
@@ -564,6 +584,30 @@ impl<T> VvcAccessUnitAssembler<T> {
         if self.units.is_empty() {
             return Ok(None);
         }
+        let picture = self.take_picture()?;
+        let kind = picture.header.nal_unit_type;
+        let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
+            || (!picture.mixed() && kind.is_idr());
+        let refresh = !picture.mixed() && (kind.is_irap() || kind == VvcNaluType::GdrNut);
+        let operating_point = self.operating.select(
+            &picture.config,
+            &self.units,
+            start,
+            refresh,
+            picture.picture_header().ph_recovery_poc_cnt,
+        )?;
+        let units = self.commit_picture(&picture);
+        let position = VvcAssemblyPosition(Arc::new(()));
+        Ok(Some(VvcAccessUnit {
+            units,
+            picture,
+            operating_point,
+            previous: self.last.replace(position.clone()),
+            position,
+        }))
+    }
+
+    fn take_picture(&mut self) -> VvcCodecResult<Picture> {
         let picture = self
             .picture
             .take()
@@ -583,21 +627,16 @@ impl<T> VvcAccessUnitAssembler<T> {
                 "mixed picture contains only one VCL NAL type",
             ));
         }
-        let kind = picture.header.nal_unit_type;
-        let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
-            || (!picture.mixed() && kind.is_idr());
-        let refresh = !picture.mixed() && (kind.is_irap() || kind == VvcNaluType::GdrNut);
-        let operating_point = self.operating.select(
-            &picture.config,
-            &self.units,
-            start,
-            refresh,
-            picture.picture_header().ph_recovery_poc_cnt,
-        )?;
+        Ok(picture)
+    }
+
+    fn commit_picture(&mut self, picture: &Picture) -> Vec<(VvcNalUnit, T)> {
         let units = std::mem::take(&mut self.units);
         self.sequence = match units.last().map(|(n, _)| n.header().nal_unit_type) {
             Some(VvcNaluType::EobNut) => Sequence::AfterEob,
-            Some(VvcNaluType::EosNut) => Sequence::AfterEos,
+            // EOS may target another layer in a multi-layer PU. Its
+            // assembler applies it to the indicated layer separately.
+            Some(VvcNaluType::EosNut) if !self.layered => Sequence::AfterEos,
             _ => Sequence::Active {
                 config: picture.config.clone(),
                 embedded: self.standalone.is_none(),
@@ -606,14 +645,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         self.bytes = 0;
         self.standalone = None;
         self.sets.next_picture();
-        let position = VvcAssemblyPosition(Arc::new(()));
-        Ok(Some(VvcAccessUnit {
-            units,
-            picture,
-            operating_point,
-            previous: self.last.replace(position.clone()),
-            position,
-        }))
+        units
     }
 
     fn push_inner(
@@ -660,7 +692,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             }
             PrefixSeiNut => {
                 if let Some(pic) = &self.picture {
-                    Self::validate_non_vcl(&nal, pic.header, pic.mixed())?;
+                    self.validate_non_vcl(&nal, pic.header, pic.mixed())?;
                 }
             }
             SuffixApsNut | SuffixSeiNut | FdNut | EosNut | EobNut | Unspec30 | Unspec31 => {
@@ -668,7 +700,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                     .picture
                     .as_ref()
                     .ok_or_else(|| VvcCodecError::picture("suffix before first slice"))?;
-                Self::validate_non_vcl(&nal, pic.header, pic.mixed())?;
+                self.validate_non_vcl(&nal, pic.header, pic.mixed())?;
                 if kind == SuffixApsNut && !pic.complete() {
                     return Err(VvcCodecError::picture("suffix APS before last slice"));
                 }
@@ -683,7 +715,12 @@ impl<T> VvcAccessUnitAssembler<T> {
         Ok(ready)
     }
 
-    fn validate_non_vcl(nal: &VvcNalUnit, slice: VvcNaluHeader, mixed: bool) -> VvcCodecResult<()> {
+    fn validate_non_vcl(
+        &self,
+        nal: &VvcNalUnit,
+        slice: VvcNaluHeader,
+        mixed: bool,
+    ) -> VvcCodecResult<()> {
         use VvcNaluType::*;
         let h = nal.header();
         if h.nal_unit_type.is_unspecified() {
@@ -703,12 +740,16 @@ impl<T> VvcAccessUnitAssembler<T> {
                 "non-VCL temporal ID disagrees with AU",
             ));
         }
-        if h.nuh_layer_id != slice.nuh_layer_id && !nal.unconstrained_layer() {
+        if h.nuh_layer_id != slice.nuh_layer_id
+            && !nal.unconstrained_layer()
+            && (!self.layered || matches!(h.nal_unit_type, PhNut | FdNut))
+        {
             return Err(VvcCodecError::unsupported(
                 "multiple layers in an access unit",
             ));
         }
-        if let VvcSyntax::Aud(aud) = nal.syntax()
+        if !self.layered
+            && let VvcSyntax::Aud(aud) = nal.syntax()
             && aud.aud_irap_or_gdr_flag
                 != (!mixed && (slice.nal_unit_type.is_irap() || slice.nal_unit_type == GdrNut))
         {
@@ -744,11 +785,14 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .unwrap_or(nal)
                 .picture_header()
                 .ok_or_else(|| VvcCodecError::picture("first slice has no PH"))?;
-            let config = self.sets.activate(prefix.ph_pic_parameter_set_id)?;
+            let config = self.sets.activate_for(
+                prefix.ph_pic_parameter_set_id,
+                self.layered.then_some(h.nuh_layer_id),
+            )?;
             let mixed = config.picture().prefix.pps_mixed_nalu_types_in_pic_flag;
             config.validate_picture_nal(h)?;
             for (n, _) in &self.units {
-                Self::validate_non_vcl(n, h, mixed)?;
+                self.validate_non_vcl(n, h, mixed)?;
             }
             // §8.1.1: without an external override, CRA and GDR start
             // a CLVS only at the start of the layer or following EOS.
@@ -793,13 +837,8 @@ impl<T> VvcAccessUnitAssembler<T> {
         )?;
         if let Some((aud, _)) = self.units.first()
             && let VvcSyntax::Aud(a) = aud.syntax()
-            && matches!(
-                (a.aud_pic_type, slice.slice_type()),
-                (VvcAudPicType::I, VvcSliceType::P | VvcSliceType::B)
-                    | (VvcAudPicType::POrI, VvcSliceType::B)
-            )
         {
-            return Err(VvcCodecError::picture("slice type not permitted by AUD"));
+            check_aud_slice(a, &slice)?;
         }
         let picture = self.picture.get_or_insert_with(|| Picture {
             config,

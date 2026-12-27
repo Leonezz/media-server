@@ -2,10 +2,13 @@
 use super::{
     VvcOutputBatch, VvcPictureOutput,
     references::{Mark, VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget},
-    refresh::{Kind, Role},
+    refresh::{Kind, Region, Role},
     sequence::Picture,
 };
-use crate::{VvcCodecError, VvcCodecResult, VvcNaluType, access::VvcReferenceGeometry};
+use crate::{
+    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNaluType,
+    access::{VvcDirectReference, VvcReferenceGeometry},
+};
 
 // §8.3.2 limits the POC distance to a long-term reference.
 const LONG_TERM_DISTANCE: u32 = 1 << 24;
@@ -78,6 +81,8 @@ impl Origin {
 struct Entry<T> {
     // Only §8.3.4 can create an entry without a coded picture identity.
     id: Option<T>,
+    layer: VvcLayerId,
+    ilrp_refresh: bool,
     poc: i32,
     tid: u8,
     non_ref: bool,
@@ -86,13 +91,20 @@ struct Entry<T> {
     latency: Option<u64>,
     origin: Origin,
     geometry: VvcReferenceGeometry,
-    subpictures: Vec<(u16, Origin)>,
+    subpictures: Vec<(Region, Origin)>,
 }
 
 impl<T: Copy> Entry<T> {
     fn new(picture: &Picture, id: Option<T>, poc: i32, marking: Marking) -> Self {
         Self {
             id,
+            layer: picture.layer,
+            ilrp_refresh: picture.gdr_recovery_zero
+                || picture
+                    .role
+                    .kind
+                    .refresh()
+                    .is_some_and(VvcNaluType::is_irap),
             poc,
             tid: picture.tid,
             non_ref: id.is_some() && picture.non_ref,
@@ -103,9 +115,34 @@ impl<T: Copy> Entry<T> {
             subpictures: picture
                 .subpictures
                 .iter()
-                .map(|s| (s.id, Origin::new(s.role.kind)))
+                .map(|s| (s.region, Origin::new(s.role.kind)))
                 .collect(),
         }
+    }
+
+    fn bind(
+        &self,
+        picture: &Picture,
+        target: VvcReferenceTarget,
+        active: bool,
+        collocated: bool,
+    ) -> VvcCodecResult<VvcReferenceBinding<T>> {
+        let scale = picture.geometry.reference_scale(self.geometry, active)?;
+        if collocated && !picture.geometry.collocated_compatible(self.geometry) {
+            return Err(VvcCodecError::picture(
+                "incompatible collocated reference geometry",
+            ));
+        }
+        let source = match self.id {
+            Some(id) => VvcReferenceSource::Picture { id, poc: self.poc },
+            None => VvcReferenceSource::Generated { poc: self.poc },
+        };
+        Ok(VvcReferenceBinding {
+            target,
+            source,
+            active,
+            scale: Some(scale),
+        })
     }
 
     fn check(
@@ -130,15 +167,16 @@ impl<T: Copy> Entry<T> {
         self.origin
             .check(picture.role, active, same_tid, self.id.is_none())?;
         if let Some(region) = picture.subpictures.get(index) {
-            let Some((id, origin)) = self.subpictures.get(index) else {
+            let Some((shape, origin)) = self.subpictures.get(index) else {
                 return Err(VvcCodecError::picture("missing reference subpicture"));
             };
             // The assembler fixes the SPS throughout the CLVS. This fixes
             // CTU size, region geometry and treatment. The PPS can still
             // change the coded dimensions and the ID assigned to this index.
             if active
-                && region.treated_as_picture
-                && (self.geometry.coded_size() != picture.geometry.coded_size() || *id != region.id)
+                && region.region.treated_as_picture
+                && (self.geometry.coded_size() != picture.geometry.coded_size()
+                    || shape.id != region.region.id)
             {
                 return Err(VvcCodecError::picture("mismatched reference subpicture"));
             }
@@ -151,7 +189,7 @@ impl<T: Copy> Entry<T> {
 #[derive(Debug, Clone)]
 pub(super) struct Dpb<T> {
     entries: Vec<Entry<T>>,
-    last_output: Option<i32>,
+    last_output: Option<(i32, u8)>,
 }
 
 impl<T> Default for Dpb<T> {
@@ -164,6 +202,14 @@ impl<T> Default for Dpb<T> {
 }
 
 impl<T: Copy> Dpb<T> {
+    /// Pending output still names a PU even after it is unused for reference.
+    pub fn contains_id(&self, id: T) -> bool
+    where
+        T: Eq,
+    {
+        self.entries.iter().any(|e| e.id == Some(id))
+    }
+
     pub fn retained_references(&self) -> impl Iterator<Item = (T, bool)> + '_ {
         self.entries.iter().filter_map(|entry| {
             (entry.marking != Marking::Unused && !entry.non_ref)
@@ -180,7 +226,9 @@ impl<T: Copy> Dpb<T> {
         collocated: bool,
     ) -> VvcCodecResult<VvcReferenceBinding<T>> {
         let mut matches = self.entries.iter().filter(|slot| {
-            slot.marking != Marking::Unused && target.matches(slot.poc, picture.modulus)
+            slot.layer == picture.layer
+                && slot.marking != Marking::Unused
+                && target.matches(slot.poc, picture.modulus)
         });
         let first = matches.next();
         if matches.next().is_some() {
@@ -191,7 +239,17 @@ impl<T: Copy> Dpb<T> {
         } else if picture.clvss {
             // §8.3.4.1. IDR without RPL syntax has no entries to resolve.
             // Generated pictures consume capacity but can never be displayed.
-            if self.entries.len() + 1 >= picture.limits.capacity {
+            // A partial CLVSS may still have prior pictures awaiting
+            // output. Only references must fit alongside this PU now.
+            // C.5.2.2 frees any pending unused pictures before storage.
+            if self
+                .entries
+                .iter()
+                .filter(|e| e.marking != Marking::Unused)
+                .count()
+                + 1
+                >= picture.limits.capacity
+            {
                 return Err(VvcCodecError::picture("unavailable references exceed DPB"));
             }
             let marking = if target.long_term() {
@@ -200,7 +258,7 @@ impl<T: Copy> Dpb<T> {
                 Marking::Short
             };
             self.entries
-                .push(Entry::new(picture, None, target.generated_poc(), marking));
+                .push(Entry::new(picture, None, target.generated_poc()?, marking));
             self.entries.last().expect("just inserted")
         } else if active {
             return Err(VvcCodecError::picture("missing active reference picture"));
@@ -213,26 +271,106 @@ impl<T: Copy> Dpb<T> {
             });
         };
         slot.check(picture, index, active, target.long_term())?;
-        let scale = picture.geometry.reference_scale(slot.geometry, active)?;
-        if collocated && !picture.geometry.collocated_compatible(slot.geometry) {
+        slot.bind(picture, target, active, collocated)
+    }
+
+    /// §8.3.2. The caller resolves the VPS index against the lower layers
+    /// already observed in this AU. A missing ILRP can never be synthesized.
+    pub fn resolve_inter_layer(
+        &self,
+        picture: &Picture,
+        index: usize,
+        layer: VvcDirectReference,
+        active: bool,
+        collocated: bool,
+    ) -> VvcCodecResult<(VvcReferenceBinding<T>, bool)> {
+        if !active || layer.layer_id.get() >= picture.layer.get() {
             return Err(VvcCodecError::picture(
-                "incompatible collocated reference geometry",
+                "invalid inter-layer reference entry",
             ));
         }
-        let source = match slot.id {
-            Some(id) => VvcReferenceSource::Picture { id, poc: slot.poc },
-            None => VvcReferenceSource::Generated { poc: slot.poc },
+        let slot = self
+            .entries
+            .iter()
+            .find(|e| {
+                e.layer == layer.layer_id
+                    && e.poc == picture.poc
+                    && e.marking != Marking::Unused
+                    && e.id.is_some()
+            })
+            .ok_or_else(|| VvcCodecError::picture("missing inter-layer reference picture"))?;
+        if slot.non_ref
+            || slot.tid > picture.tid
+            || (!slot.ilrp_refresh && slot.tid >= layer.max_tid_plus1)
+        {
+            return Err(VvcCodecError::picture(
+                "ineligible inter-layer reference picture",
+            ));
+        }
+        let whole = slot.subpictures.is_empty();
+        let current = picture.subpictures.get(index);
+        // A treated region of the reference layer imposes the reciprocal
+        // layout constraint on every layer using it, including every ID.
+        if !whole
+            && (slot.subpictures.iter().any(|(s, _)| s.treated_as_picture)
+                || current.is_some_and(|s| s.region.treated_as_picture))
+            && (picture.geometry.coded_size() != slot.geometry.coded_size()
+                || !slot
+                    .subpictures
+                    .iter()
+                    .map(|(region, _)| *region)
+                    .eq(picture.subpictures.iter().map(|sub| sub.region)))
+        {
+            return Err(VvcCodecError::picture("mismatched inter-layer subpictures"));
+        }
+        let radl = Kind::Uniform(VvcNaluType::RadlNut);
+        let rasl = Kind::Uniform(VvcNaluType::RaslNut);
+        let radl_region = current.map_or(picture.role.kind, |s| s.role.kind) == radl;
+        if (picture.role.kind == radl && slot.origin.kind == rasl)
+            || (radl_region
+                && (slot
+                    .subpictures
+                    .get(index)
+                    .is_some_and(|(_, o)| o.kind == rasl)
+                    || (whole && slot.origin.kind == rasl)))
+        {
+            return Err(VvcCodecError::picture(
+                "RADL refers to a RASL in another layer",
+            ));
+        }
+        let target = VvcReferenceTarget::InterLayer {
+            layer_id: layer.layer_id,
+            poc: picture.poc,
         };
-        Ok(VvcReferenceBinding {
-            target,
-            source,
-            active,
-            scale: Some(scale),
-        })
+        Ok((slot.bind(picture, target, true, collocated)?, whole))
+    }
+
+    /// A CLVSS alone does not begin a new CVS. Keep pending output and
+    /// every other layer's reference state (§8.3.3).
+    pub fn start_layer(&mut self, layer: VvcLayerId) {
+        for entry in &mut self.entries {
+            if entry.layer == layer {
+                entry.marking = Marking::Unused;
+            }
+        }
+        self.remove_unused();
+    }
+
+    fn remove_unused(&mut self) {
+        self.entries
+            .retain(|e| e.marking != Marking::Unused || e.latency.is_some());
     }
 
     pub fn mark(&mut self, picture: &Picture, selected: &[Mark]) {
+        // An ILRP is marked long-term by §8.3.3 and restored to short-term
+        // by §8.1.2 before the next PU. That transient mark never changes
+        // the committed state of another layer.
         for entry in &mut self.entries {
+            // A prior CLVS can have an unused picture awaiting output at
+            // the POC of a generated LTRP. Never revive the former ID.
+            if entry.layer != picture.layer || entry.marking == Marking::Unused {
+                continue;
+            }
             let retained = selected.binary_search_by_key(&entry.poc, |r| r.poc);
             match retained {
                 Err(_) => entry.marking = Marking::Unused,
@@ -248,8 +386,7 @@ impl<T: Copy> Dpb<T> {
                 }
             }
         }
-        self.entries
-            .retain(|e| e.marking != Marking::Unused || e.latency.is_some());
+        self.remove_unused();
     }
 
     /// C.5.2.2: follow the signalled flag even across a DPB size or format
@@ -268,7 +405,7 @@ impl<T: Copy> Dpb<T> {
             );
         } else {
             while self.pending() != 0 {
-                batch.before.push(self.bump()?.1);
+                self.bump(|_, id| batch.before.push(id))?;
             }
         }
         self.entries.clear();
@@ -282,16 +419,23 @@ impl<T: Copy> Dpb<T> {
         id: T,
         batch: &mut VvcOutputBatch<T>,
     ) -> VvcCodecResult<()> {
-        if self.entries.iter().any(|e| e.poc == picture.poc) {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.layer == picture.layer && e.poc == picture.poc)
+        {
             return Err(VvcCodecError::picture("duplicate DPB picture order count"));
         }
         // C.5.2.2: making room may output multiple still-referenced pictures
         // before an unused buffer is finally freed.
         while self.entries.len() >= picture.limits.capacity {
-            batch.before.push(self.bump()?.1);
+            self.bump(|_, id| batch.before.push(id))?;
         }
         if picture.output {
-            if self.last_output.is_some_and(|p| p >= picture.poc) {
+            if self
+                .last_output
+                .is_some_and(|p| p >= (picture.poc, picture.layer.get()))
+            {
                 return Err(VvcCodecError::picture(
                     "picture precedes a committed output",
                 ));
@@ -315,14 +459,18 @@ impl<T: Copy> Dpb<T> {
                     .any(|e| e.latency.is_some_and(|age| age >= limit))
             })
         {
-            self.release(batch)?;
+            self.release(picture.layer, batch)?;
         }
         Ok(())
     }
 
-    pub fn end_bitstream(&mut self, batch: &mut VvcOutputBatch<T>) -> VvcCodecResult<()> {
+    pub fn end_bitstream(
+        &mut self,
+        layer: VvcLayerId,
+        batch: &mut VvcOutputBatch<T>,
+    ) -> VvcCodecResult<()> {
         while self.pending() != 0 {
-            self.release(batch)?;
+            self.release(layer, batch)?;
         }
         self.entries.clear();
         Ok(())
@@ -335,40 +483,46 @@ impl<T: Copy> Dpb<T> {
             .count()
     }
 
-    fn release(&mut self, batch: &mut VvcOutputBatch<T>) -> VvcCodecResult<()> {
-        let (poc, id) = self.bump()?;
-        if poc == batch.poc {
-            batch.output = VvcPictureOutput::Immediate;
-        } else if batch.output == VvcPictureOutput::Immediate {
-            batch.after.push(id);
-        } else {
-            batch.before.push(id);
-        }
-        Ok(())
+    fn release(&mut self, layer: VvcLayerId, batch: &mut VvcOutputBatch<T>) -> VvcCodecResult<()> {
+        self.bump(|key, id| {
+            if key == (batch.poc, layer.get()) {
+                batch.output = VvcPictureOutput::Immediate;
+            } else if batch.output == VvcPictureOutput::Immediate {
+                batch.after.push(id);
+            } else {
+                batch.before.push(id);
+            }
+        })
     }
 
-    // C.5.2.4. Never substitute the most recently decoded picture when no
-    // candidate exists. A full set of retained references is an error.
-    fn bump(&mut self) -> VvcCodecResult<(i32, T)> {
-        let (index, entry) = self
+    // C.5.2.4. One bump releases *all* pending pictures with the minimum
+    // POC, in layer order, even if the first alone would satisfy a limit.
+    fn bump(&mut self, mut output: impl FnMut((i32, u8), T)) -> VvcCodecResult<()> {
+        let poc = self
+            .entries
+            .iter()
+            .filter(|e| e.latency.is_some())
+            .map(|e| e.poc)
+            .min()
+            .ok_or_else(|| VvcCodecError::picture("no output picture can free DPB capacity"))?;
+        while let Some(entry) = self
             .entries
             .iter_mut()
-            .enumerate()
-            .filter(|(_, e)| e.latency.is_some())
-            .min_by_key(|(_, e)| e.poc)
-            .ok_or_else(|| VvcCodecError::picture("no output picture can free DPB capacity"))?;
-        let id = entry
-            .id
-            .ok_or_else(|| VvcCodecError::picture("unavailable output picture"))?;
-        let poc = entry.poc;
-        if self.last_output.is_some_and(|last| last >= poc) {
-            return Err(VvcCodecError::picture("non-increasing DPB output"));
+            .filter(|e| e.latency.is_some() && e.poc == poc)
+            .min_by_key(|e| e.layer.get())
+        {
+            let key = (poc, entry.layer.get());
+            if self.last_output.is_some_and(|last| last >= key) {
+                return Err(VvcCodecError::picture("non-increasing DPB output"));
+            }
+            let id = entry
+                .id
+                .ok_or_else(|| VvcCodecError::picture("unavailable output picture"))?;
+            self.last_output = Some(key);
+            entry.latency = None;
+            output(key, id);
         }
-        self.last_output = Some(poc);
-        entry.latency = None;
-        if entry.marking == Marking::Unused {
-            self.entries.remove(index);
-        }
-        Ok((poc, id))
+        self.remove_unused();
+        Ok(())
     }
 }

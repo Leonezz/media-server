@@ -1,10 +1,8 @@
-//! Single-layer SPS syntax needed to locate the picture and slice headers.
+//! SPS syntax needed to locate picture and slice headers.
 //! The cursor here starts at the first EBSP byte (after the NAL header).
-use super::{
-    VvcSubpictureLayout, VvcTimingHrd, VvcVuiParameters, disabled, se_range, ue_max, virtual_axis,
-};
+use super::{VvcSubpictureLayout, VvcTimingHrd, VvcVuiParameters, se_range, ue_max, virtual_axis};
 use crate::{
-    VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcSpsPrefix,
+    VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcLayerId, VvcSpsPrefix,
     params::{bounded_ue, ue32},
     profile::zero,
     syntax::trailing_bits,
@@ -134,7 +132,13 @@ pub struct VvcRefPicList {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "reference", spec = media_standards::H266_V4, syntax = "7.3.10", semantics = "7.4.11")]
+#[wire_transient(
+    inter_layer_ref_pic_flag,
+    doc = "A direct reference layer index follows."
+)]
 pub struct VvcReference {
+    /// Index in DirectRefLayerIdx, distinct from the VPS layer index and ID.
+    pub ilrp_idx: Option<u8>,
     /// Select a short-term reference when both reference kinds are allowed.
     pub st_ref_pic_flag: Option<bool>,
     /// Coded magnitude of a short-term picture order count difference.
@@ -152,6 +156,7 @@ impl VvcRefPicList {
         weighted: bool,
         poc_bits: u32,
         in_sps: bool,
+        max_ilrp_idx: Option<u8>,
     ) -> VvcCodecResult<Self> {
         let n = bounded_ue(b, Self::F.num_ref_entries, MAX_RPL_ENTRIES)?;
         let ltrp_in_header_flag = (in_sps && long_term && n > 0)
@@ -162,9 +167,17 @@ impl VvcRefPicList {
         for i in 0..n {
             entries.push(
                 b.scope_indexed(VvcReference::SCHEMA.root, u32::from(i), |b| {
-                    let st_ref_pic_flag =
-                        long_term.then(|| b.bit(f.st_ref_pic_flag)).transpose()?;
-                    let short = st_ref_pic_flag.unwrap_or(true);
+                    let ilrp_idx = if let Some(max) = max_ilrp_idx
+                        && b.bit(f.inter_layer_ref_pic_flag)?
+                    {
+                        Some(bounded_ue(b, f.ilrp_idx, max)?)
+                    } else {
+                        None
+                    };
+                    let st_ref_pic_flag = (ilrp_idx.is_none() && long_term)
+                        .then(|| b.bit(f.st_ref_pic_flag))
+                        .transpose()?;
+                    let short = ilrp_idx.is_none() && st_ref_pic_flag.unwrap_or(true);
                     let abs_delta_poc_st = short
                         .then(|| ue_max(b, f.abs_delta_poc_st, MAX_ABS_DELTA_POC_ST))
                         .transpose()?;
@@ -174,10 +187,13 @@ impl VvcRefPicList {
                     let strp_entry_sign_flag = sign_present
                         .then(|| b.bit(f.strp_entry_sign_flag))
                         .transpose()?;
-                    let rpls_poc_lsb_lt = (in_sps && !short && ltrp_in_header_flag != Some(true))
-                        .then(|| b.u16_bits(f.rpls_poc_lsb_lt, poc_bits))
-                        .transpose()?;
+                    let rpls_poc_lsb_lt = (in_sps
+                        && st_ref_pic_flag == Some(false)
+                        && ltrp_in_header_flag != Some(true))
+                    .then(|| b.u16_bits(f.rpls_poc_lsb_lt, poc_bits))
+                    .transpose()?;
                     Ok::<_, VvcCodecError>(VvcReference {
+                        ilrp_idx,
                         st_ref_pic_flag,
                         abs_delta_poc_st,
                         strp_entry_sign_flag,
@@ -225,7 +241,7 @@ impl VvcSpsRangeExtension {
     }
 }
 
-/// Complete SPS header for the supported single-layer subset. Each field
+/// Complete SPS header. Each field
 /// follows the wire order in §7.3.2.4. Explicitly unsupported tools stop
 /// parsing before any dependent field is consumed.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -511,11 +527,9 @@ impl VvcSequenceHeader {
             .sample_format
             .expect("SPS sample format just decoded");
         let chroma = prefix.sps_chroma_format_idc != VvcChromaFormat::Monochrome;
-        if prefix.profile_tier_level.is_none() {
-            return Err(VvcCodecError::picture(
-                "single-layer SPS requires profile-tier-level",
-            ));
-        }
+        // §§7.3.2.4 and 7.4.3.4. Whether this SPS also applies to a
+        // single-layer OLS can only be established when binding the VPS.
+        let has_ptl = prefix.profile_tier_level.is_some();
         let sps_poc_msb_cycle_len_minus1 = b
             .bit(f.sps_poc_msb_cycle_flag)?
             .then(|| {
@@ -540,14 +554,18 @@ impl VvcSequenceHeader {
             f.sps_extra_sh_bit_present_flag,
             usize::from(extra_sh) * 8,
         )?;
-        let sps_sublayer_dpb_params_flag = (prefix.sps_max_sublayers_minus1 > 0)
+        let sps_sublayer_dpb_params_flag = (has_ptl && prefix.sps_max_sublayers_minus1 > 0)
             .then(|| b.bit(f.sps_sublayer_dpb_params_flag))
             .transpose()?;
-        let dpb_parameters = VvcDpbParameters::decode(
-            b,
-            prefix.sps_max_sublayers_minus1,
-            sps_sublayer_dpb_params_flag == Some(true),
-        )?;
+        let dpb_parameters = if has_ptl {
+            VvcDpbParameters::decode(
+                b,
+                prefix.sps_max_sublayers_minus1,
+                sps_sublayer_dpb_params_flag == Some(true),
+            )?
+        } else {
+            Vec::new()
+        };
         let sps_log2_min_luma_coding_block_size_minus2 = bounded_ue(
             b,
             f.sps_log2_min_luma_coding_block_size_minus2,
@@ -728,7 +746,7 @@ impl VvcSequenceHeader {
         let sps_weighted_bipred_flag = b.bit(f.sps_weighted_bipred_flag)?;
         let sps_long_term_ref_pics_flag = b.bit(f.sps_long_term_ref_pics_flag)?;
         let sps_inter_layer_prediction_enabled_flag = (prefix.sps_video_parameter_set_id != 0)
-            .then(|| disabled(b, f.sps_inter_layer_prediction_enabled_flag))
+            .then(|| b.bit(f.sps_inter_layer_prediction_enabled_flag))
             .transpose()?;
         let sps_idr_rpl_present_flag = b.bit(f.sps_idr_rpl_present_flag)?;
         let sps_rpl1_same_as_rpl0_flag = b.bit(f.sps_rpl1_same_as_rpl0_flag)?;
@@ -746,6 +764,10 @@ impl VvcSequenceHeader {
                                     sps_weighted_pred_flag || sps_weighted_bipred_flag,
                                     u32::from(format.sps_log2_max_pic_order_cnt_lsb_minus4) + 4,
                                     true,
+                                    // The active VCL layer narrows the index when the
+                                    // candidate is selected in a PH or slice header.
+                                    (sps_inter_layer_prediction_enabled_flag == Some(true))
+                                        .then_some(VvcLayerId::MAX_ASSIGNED - 1),
                                 )
                             })
                         })
@@ -925,8 +947,7 @@ impl VvcSequenceHeader {
             (Vec::new(), Vec::new())
         };
 
-        let timing_hrd = b
-            .bit(f.sps_timing_hrd_params_present_flag)?
+        let timing_hrd = (has_ptl && b.bit(f.sps_timing_hrd_params_present_flag)?)
             .then(|| {
                 b.scope(VvcTimingHrd::SCHEMA.root, |b| {
                     VvcTimingHrd::decode(b, prefix.sps_max_sublayers_minus1)

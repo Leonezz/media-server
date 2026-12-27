@@ -146,18 +146,19 @@ impl OperatingPoints {
             };
             choices.push(choice);
         }
-        if !choices
-            .iter()
-            .any(|c| matches!(c, LayerChoice::Independent(_)))
-        {
-            return Err(VvcCodecError::unsupported(
-                "layer has no independent output layer set",
-            ));
-        }
         Ok(Self::Explicit {
             default: video.default_ols_index()?,
             choices: choices.into_boxed_slice(),
         })
+    }
+
+    pub(super) fn has_single_layer_ols(&self) -> bool {
+        match self {
+            Self::Implicit(_) => true,
+            Self::Explicit { choices, .. } => choices
+                .iter()
+                .any(|c| matches!(c, LayerChoice::Independent(_))),
+        }
     }
 
     pub(super) fn retained_bytes(&self) -> usize {

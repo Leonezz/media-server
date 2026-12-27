@@ -1,9 +1,10 @@
-//! H.266 V4 §§7.4.2.4.3–4. Group the physical picture units of independent
-//! layers before §C.6 selection. No inter-layer prediction is attempted.
+//! H.266 V4 §§7.4.2.4.3–4 and 8.3.1. Delimit physical picture units before
+//! OLS projection. A dependent layer can inherit the complete AU POC.
 use super::{
     VvcSequenceHeader, VvcVideoParameters,
     assembler::check_au_size,
     config::{ParameterSets, Slot, same_vps_content},
+    layers::{LayerRules, bit},
     operating_point::OperatingInfo,
     picture::OrderSyntax,
 };
@@ -25,8 +26,21 @@ struct Picture {
     lsb: u16,
     poc: i32,
     non_reference: bool,
+    mixed: bool,
     clvss: bool,
     required_htid_plus1: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PhysicalPu {
+    pub start: usize,
+    pub layer: VvcLayerId,
+    pub temporal_id: u8,
+    pub kind: VvcNaluType,
+    pub immediate: bool,
+    pub clvss: bool,
+    pub poc: i32,
+    pub mixed: bool,
 }
 
 /// A proven physical AU, before layer selection. Its VPS snapshot is the
@@ -35,6 +49,8 @@ struct Picture {
 pub struct VvcPhysicalAccessUnit<T> {
     pub(super) units: Vec<(VvcNalUnit, T)>,
     pub(super) video: PhysicalVideo,
+    pub(super) pictures: Vec<PhysicalPu>,
+    pub(super) cvs_layers: u64,
     starts_cvs: bool,
 }
 
@@ -88,6 +104,7 @@ impl PhysicalVideo {
 struct PhysicalPictures {
     video: PhysicalVideo,
     layers: u64,
+    pictures: Vec<PhysicalPu>,
     starts_cvs: bool,
     required_htid_plus1: u8,
 }
@@ -108,6 +125,7 @@ impl SourceSequence {
         let PhysicalPictures {
             video,
             layers,
+            pictures,
             starts_cvs,
             required_htid_plus1,
         } = pictures;
@@ -129,6 +147,8 @@ impl SourceSequence {
         Ok(VvcPhysicalAccessUnit {
             units,
             video,
+            pictures,
+            cvs_layers: self.layers,
             starts_cvs,
         })
     }
@@ -142,7 +162,7 @@ impl Picture {
     }
 }
 
-/// Bounded physical AU splitter for independent VVC layers. An increasing
+/// Bounded physical AU splitter for VVC layers. An increasing
 /// layer ID can still start an AU when either POC component differs.
 /// Pass each complete group to VvcIndependentSubBitstream::extract_au.
 pub struct VvcAccessUnitSplitter<T> {
@@ -150,6 +170,7 @@ pub struct VvcAccessUnitSplitter<T> {
     sequence: SourceSequence,
     pictures: Option<PhysicalPictures>,
     syntax: [Option<OrderSyntax>; 1 << SPS_VPS_ID_BITS],
+    graph: Option<(VvcNalUnit, Vec<LayerRules>)>,
     order: [LayerOrder; VvcLayerId::MAX_ASSIGNED as usize + 1],
     previous: Option<Picture>,
     // An AUD or OPI proves that the preceding AU ended before the
@@ -170,6 +191,7 @@ impl<T> Default for VvcAccessUnitSplitter<T> {
             sequence: SourceSequence::default(),
             pictures: None,
             syntax: [None; 1 << SPS_VPS_ID_BITS],
+            graph: None,
             order: [LayerOrder::default(); VvcLayerId::MAX_ASSIGNED as usize + 1],
             previous: None,
             delimited_after: None,
@@ -184,6 +206,13 @@ impl<T> Default for VvcAccessUnitSplitter<T> {
 type Group<T> = Vec<(VvcNalUnit, T)>;
 
 impl<T> VvcAccessUnitSplitter<T> {
+    pub(super) fn with_sets(sets: ParameterSets) -> Self {
+        Self {
+            sets,
+            ..Self::default()
+        }
+    }
+
     /// Commit an earlier AU on the first proven boundary, always preserving
     /// the caller's original NAL tags. An error resets all picture history.
     pub fn push(
@@ -283,14 +312,35 @@ impl<T> VvcAccessUnitSplitter<T> {
                         ready = Some(self.complete(previous)?);
                         self.bytes -= bytes;
                     }
-                    let layer = 1u64 << picture.layer.get();
+                    let layer = bit(picture.layer);
+                    let pu = PhysicalPu {
+                        start: if self.pictures.is_some() {
+                            self.candidate
+                                .map_or(self.pending.len(), |(index, _)| index)
+                        } else {
+                            0
+                        },
+                        layer: picture.layer,
+                        temporal_id: header.temporal_id(),
+                        kind,
+                        immediate: picture.required_htid_plus1 == 0,
+                        clvss: picture.clvss,
+                        poc: picture.poc,
+                        mixed: picture.mixed,
+                    };
                     if let Some(state) = &mut self.pictures {
                         if video.vps.is_none()
                             || !same_vps_content(state.video.vps.as_ref(), video.vps.as_ref())
                         {
                             return Err(VvcCodecError::picture("inconsistent VPS in physical AU"));
                         }
+                        if pu.temporal_id != state.pictures[0].temporal_id {
+                            return Err(VvcCodecError::picture(
+                                "different VCL temporal IDs in input AU",
+                            ));
+                        }
                         state.layers |= layer;
+                        state.pictures.push(pu);
                         state.starts_cvs &= picture.clvss;
                         state.required_htid_plus1 =
                             state.required_htid_plus1.max(picture.required_htid_plus1);
@@ -298,6 +348,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                         self.pictures = Some(PhysicalPictures {
                             video,
                             layers: layer,
+                            pictures: vec![pu],
                             starts_cvs: picture.clvss,
                             required_htid_plus1: picture.required_htid_plus1,
                         });
@@ -307,7 +358,13 @@ impl<T> VvcAccessUnitSplitter<T> {
                 }
                 let picture = self
                     .previous
-                    .filter(|p| p.layer == header.nuh_layer_id)
+                    .filter(|p| {
+                        p.layer == header.nuh_layer_id
+                            && self
+                                .pictures
+                                .as_ref()
+                                .is_some_and(|s| s.pictures[0].temporal_id == header.temporal_id())
+                    })
                     .ok_or_else(|| VvcCodecError::picture("missing PH in physical picture unit"))?;
                 if header.temporal_id() == 0
                     && !picture.non_reference
@@ -337,14 +394,13 @@ impl<T> VvcAccessUnitSplitter<T> {
         let header = vcl.header();
         let layer = header.nuh_layer_id;
         let (pps, sps) = self.sets.picture_sets(ph.ph_pic_parameter_set_id)?;
-        if [nal, pps, sps]
-            .iter()
-            .any(|unit| unit.header().nuh_layer_id != layer)
+        if nal.header().nuh_layer_id != layer || nal.header().temporal_id() != header.temporal_id()
         {
-            return Err(VvcCodecError::unsupported(
-                "cross-layer PH or parameter sets",
+            return Err(VvcCodecError::picture(
+                "PH and picture layer or temporal ID differ",
             ));
         }
+        let pps_layer = pps.header().nuh_layer_id;
         let VvcSyntax::Pps(pps) = pps.syntax() else {
             unreachable!()
         };
@@ -359,6 +415,29 @@ impl<T> VvcAccessUnitSplitter<T> {
             layer,
             max_tid: prefix.sps_max_sublayers_minus1,
         };
+        let implicit;
+        let rules = if let Some(vps) = &video.vps {
+            if !same_vps_content(self.graph.as_ref().map(|(nal, _)| nal), Some(vps)) {
+                let params = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
+                    vps.payload().clone(),
+                ))?;
+                let rules = (0..=params.additional_layers.len())
+                    .map(|i| params.layer_rules(params.layer_id(i).expect("known layer")))
+                    .collect::<VvcCodecResult<Vec<_>>>()?;
+                self.graph = Some((vps.clone(), rules));
+            }
+            self.graph
+                .as_ref()
+                .expect("loaded VPS")
+                .1
+                .iter()
+                .find(|r| r.id == layer)
+                .ok_or_else(|| VvcCodecError::picture("VCL layer absent from active VPS"))?
+        } else {
+            implicit = LayerRules::single(layer);
+            &implicit
+        };
+        rules.validate(sps.header().nuh_layer_id, pps_layer, false)?;
         let slot = &mut self.syntax[usize::from(pps.pps_seq_parameter_set_id)];
         let syntax = match *slot {
             Some(s) => s,
@@ -390,13 +469,24 @@ impl<T> VvcAccessUnitSplitter<T> {
             state.active = true;
         }
         let lsb = order.ph_pic_order_cnt_lsb;
-        let poc = derive_poc(
-            lsb,
-            order.ph_poc_msb_cycle_val,
-            syntax.modulus(),
-            clvss,
-            state.previous_tid0,
-        )?;
+        let poc = if let Some(prev) = self.previous
+            && prev.layer.get() < layer.get()
+            && prev.lsb == lsb
+            && self
+                .pictures
+                .as_ref()
+                .is_some_and(|p| p.layers & rules.dependencies != 0)
+        {
+            prev.poc
+        } else {
+            derive_poc(
+                lsb,
+                order.ph_poc_msb_cycle_val,
+                syntax.modulus(),
+                clvss,
+                state.previous_tid0,
+            )?
+        };
         let immediate = !pps.pps_mixed_nalu_types_in_pic_flag
             && (kind.is_irap()
                 || (kind == VvcNaluType::GdrNut && order.ph_recovery_poc_cnt == Some(0)));
@@ -406,6 +496,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 lsb,
                 poc,
                 non_reference: ph.ph_non_ref_pic_flag,
+                mixed: pps.pps_mixed_nalu_types_in_pic_flag,
                 clvss,
                 required_htid_plus1: if immediate {
                     0

@@ -3,11 +3,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{
     references::Mark,
-    refresh::{self, Kind, Position, Refresh, Role, Subpicture},
+    refresh::{self, Kind, Position, Refresh, Region, Role, Subpicture},
 };
 use crate::{
-    VvcAccessUnit, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNaluType,
-    access::{VvcDpbParameters, VvcReferenceGeometry, VvcSequenceHeader},
+    VvcAccessUnit, VvcCodecError, VvcCodecResult, VvcConfig, VvcLayerId, VvcNalUnit, VvcNaluType,
+    access::{
+        VvcDpbParameters, VvcPictureHeader, VvcReferenceGeometry, VvcSequenceHeader, VvcSliceHeader,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +17,60 @@ pub(super) enum Boundary {
     Continue,
     EndOfSequence,
     EndOfBitstream,
+}
+
+impl Boundary {
+    pub fn of<S>(units: &[(VvcNalUnit, S)]) -> Self {
+        match units.last().map(|(n, _)| n.header().nal_unit_type) {
+            Some(VvcNaluType::EosNut) => Self::EndOfSequence,
+            Some(VvcNaluType::EobNut) => Self::EndOfBitstream,
+            _ => Self::Continue,
+        }
+    }
+}
+
+/// A single-layer AU uses the SPS and its own prevTid0Pic. For a selected
+/// multi-layer OLS the assembler has already resolved §8.3.1 while grouping
+/// the retained PUs. Re-deriving POC from the current layer would be wrong
+/// when the current AU contains a picture of a reference layer.
+#[derive(Clone, Copy)]
+pub(super) enum Order {
+    Single {
+        htid_plus1: u8,
+    },
+    Layered {
+        poc: i32,
+        clvss: bool,
+        output_layer: bool,
+        first_in_cvs: bool,
+        limits: Limits,
+    },
+}
+
+pub(super) struct Input<'a> {
+    pub layer: VvcLayerId,
+    pub tid: u8,
+    pub config: &'a VvcConfig,
+    pub ph: &'a VvcPictureHeader,
+    pub slices: &'a [VvcSliceHeader],
+    pub boundary: Boundary,
+    pub order: Order,
+}
+
+impl<'a> Input<'a> {
+    pub fn single<S>(au: &'a VvcAccessUnit<S>) -> Self {
+        Self {
+            layer: au.layer_id(),
+            tid: au.temporal_id(),
+            config: au.config(),
+            ph: au.picture_header(),
+            slices: au.slices(),
+            boundary: Boundary::of(au.units()),
+            order: Order::Single {
+                htid_plus1: au.operating_point().htid_plus1(),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,8 +97,10 @@ impl From<&VvcDpbParameters> for Limits {
 #[derive(Clone, Debug)]
 pub(super) struct Picture {
     pub role: Role,
+    pub layer: VvcLayerId,
     pub tid: u8,
     pub non_ref: bool,
+    pub gdr_recovery_zero: bool,
     pub poc: i32,
     pub modulus: i32,
     pub clvss: bool,
@@ -107,25 +165,20 @@ pub(super) struct Sequence {
 }
 
 impl Sequence {
-    pub fn next<S>(
-        state: &mut Option<Self>,
-        au: &VvcAccessUnit<S>,
-        boundary: Boundary,
-    ) -> VvcCodecResult<Picture> {
-        let kind = Kind::of(au)?;
-        let sps = au.config().sequence();
-        let ph = au.picture_header();
+    pub fn next(state: &mut Option<Self>, input: &Input<'_>) -> VvcCodecResult<Picture> {
+        let kind = Kind::of(input)?;
+        let sps = input.config.sequence();
+        let ph = input.ph;
         let previous = state.as_ref();
-        if sps.sps_inter_layer_prediction_enabled_flag == Some(true)
-            || previous.is_some_and(|s| s.layer != au.layer_id())
+        if (matches!(input.order, Order::Single { .. })
+            && sps.sps_inter_layer_prediction_enabled_flag == Some(true))
+            || previous.is_some_and(|s| s.layer != input.layer)
         {
             return Err(VvcCodecError::unsupported("multi-layer VVC output order"));
         }
         if previous.is_some_and(|s| s.boundary == Boundary::EndOfBitstream) {
             return Err(VvcCodecError::picture("picture after EOB"));
         }
-        let clvss = kind.refresh().is_some_and(VvcNaluType::is_idr)
-            || previous.is_none_or(|s| s.boundary == Boundary::EndOfSequence);
         let modulus = 1i32
             << (sps
                 .prefix
@@ -133,16 +186,33 @@ impl Sequence {
                 .expect("bound SPS")
                 .sps_log2_max_pic_order_cnt_lsb_minus4
                 + 4);
-        let poc = derive_poc(
-            ph.ph_pic_order_cnt_lsb,
-            ph.ph_poc_msb_cycle_val,
-            modulus,
-            clvss,
-            previous.and_then(|s| s.previous_tid0),
-        )?;
+        let (poc, clvss, output_layer, limits) = match input.order {
+            Order::Single { htid_plus1 } => {
+                let clvss = kind.refresh().is_some_and(VvcNaluType::is_idr)
+                    || previous.is_none_or(|s| s.boundary == Boundary::EndOfSequence);
+                let poc = derive_poc(
+                    ph.ph_pic_order_cnt_lsb,
+                    ph.ph_poc_msb_cycle_val,
+                    modulus,
+                    clvss,
+                    previous.and_then(|s| s.previous_tid0),
+                )?;
+                if clvss {
+                    *state = None;
+                }
+                (poc, clvss, true, limits(sps, htid_plus1)?)
+            }
+            Order::Layered {
+                poc,
+                clvss,
+                output_layer,
+                limits,
+                ..
+            } => (poc, clvss, output_layer, limits),
+        };
         let pos = Position {
             poc,
-            previous_max: previous.and_then(|s| s.coded.highest()).unwrap_or(poc),
+            previous_max: state.as_ref().and_then(|s| s.coded.highest()),
             recovery_count: ph.ph_recovery_poc_cnt,
             clvss,
             fields: sps.sps_field_seq_flag,
@@ -152,33 +222,56 @@ impl Sequence {
             let initial = kind
                 .refresh()
                 .ok_or_else(|| VvcCodecError::picture("missing initial IRAP or GDR picture"))?;
-            let refresh = Refresh::new(initial, &pos);
+            let prior = state.take();
+            let refresh = Refresh::start(initial, &pos, prior.as_ref().map(|s| &s.refresh))?;
+            let subpictures = (0..layout.map_or(0, |l| l.regions.len()))
+                .map(|index| {
+                    Refresh::start(
+                        initial,
+                        &pos,
+                        prior.as_ref().and_then(|s| s.subpictures.get(index)),
+                    )
+                })
+                .collect::<VvcCodecResult<_>>()?;
             *state = Some(Self {
-                layer: au.layer_id(),
-                boundary,
-                subpictures: vec![refresh.clone(); layout.map_or(0, |l| l.regions.len())],
+                layer: input.layer,
+                boundary: input.boundary,
+                subpictures,
                 refresh,
-                coded: CodedPocs::default(),
+                // A layer can restart inside one CVS. §8.3.1 uniqueness
+                // still covers its coded pictures before that CLVSS.
+                coded: prior.map_or_else(CodedPocs::default, |s| s.coded),
                 previous_tid0: None,
                 recent: HashMap::new(),
             });
         }
-        let sequence = state.as_mut().expect("CLVSS initialized the sequence");
-        sequence.boundary = boundary;
+        let sequence = state
+            .as_mut()
+            .ok_or_else(|| VvcCodecError::picture("missing VVC layer start"))?;
+        sequence.boundary = input.boundary;
         let role = sequence.refresh.classify(kind, &pos)?;
         let mut subpictures = Vec::with_capacity(sequence.subpictures.len());
         if let Some(layout) = layout {
-            let mut groups = refresh::groups(au.slices());
+            let mut groups = refresh::groups(input.slices);
             for (region, refresh) in layout.regions.iter().zip(&mut sequence.subpictures) {
                 let first = groups
                     .next()
                     .ok_or_else(|| VvcCodecError::picture("missing subpicture"))?;
                 let first = &first[0];
                 subpictures.push(Subpicture {
-                    id: first
-                        .sh_subpic_id
-                        .ok_or_else(|| VvcCodecError::picture("missing subpicture ID"))?,
-                    treated_as_picture: region.sps_subpic_treated_as_pic_flag.unwrap_or(true),
+                    region: Region {
+                        id: first
+                            .sh_subpic_id
+                            .ok_or_else(|| VvcCodecError::picture("missing subpicture ID"))?,
+                        treated_as_picture: region.sps_subpic_treated_as_pic_flag.unwrap_or(true),
+                        ctu_log2: sps.prefix.sps_log2_ctu_size_minus5 + 5,
+                        extent: [
+                            region.sps_subpic_ctu_top_left_x,
+                            region.sps_subpic_ctu_top_left_y,
+                            region.sps_subpic_width_minus1,
+                            region.sps_subpic_height_minus1,
+                        ],
+                    },
                     role: refresh.classify(Kind::Uniform(first.nal_unit_type), &pos)?,
                 });
             }
@@ -188,14 +281,19 @@ impl Sequence {
         }
         Ok(Picture {
             role,
-            tid: au.temporal_id(),
+            layer: input.layer,
+            tid: input.tid,
             non_ref: ph.prefix.ph_non_ref_pic_flag,
+            gdr_recovery_zero: kind == Kind::Uniform(VvcNaluType::GdrNut)
+                && ph.ph_recovery_poc_cnt == Some(0),
             poc,
             modulus,
             clvss,
-            output: ph.ph_pic_output_flag.unwrap_or(true) && !role.recovery.hidden(),
-            limits: limits(sps, au.operating_point().htid_plus1())?,
-            geometry: au.config().reference_geometry(),
+            output: output_layer
+                && ph.ph_pic_output_flag.unwrap_or(true)
+                && !role.recovery.hidden(),
+            limits,
+            geometry: input.config.reference_geometry(),
             subpictures,
         })
     }

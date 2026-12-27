@@ -332,7 +332,7 @@ impl VvcPictureHeader {
         }
         let inter = prefix.ph_inter_slice_allowed_flag;
         let intra = prefix.ph_intra_slice_allowed_flag.unwrap_or(true);
-        if prefix.ph_gdr_or_irap_pic_flag && !gdr && inter {
+        if config.is_independent_layer() && prefix.ph_gdr_or_irap_pic_flag && !gdr && inter {
             return Err(VvcCodecError::picture(
                 "inter slices signalled in independent-layer IRAP",
             ));
@@ -856,7 +856,7 @@ impl VvcSliceHeader {
                 .require_aps(VvcApsType::Scaling, id, ctx.temporal_id, None)?;
         }
         let mut range = 0..p.address_count();
-        let mut permits_inter = !ctx.kind.is_irap();
+        let mut permits_inter = !ctx.kind.is_irap() || !ctx.config.is_independent_layer();
         let sh_subpic_id = if let Some(layout) = &s.subpictures {
             let width = u32::from(layout.sps_subpic_id_len_minus1) + 1;
             Some(b.try_map_bits(f.sh_subpic_id, width, |id| {

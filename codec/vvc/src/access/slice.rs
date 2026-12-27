@@ -139,6 +139,7 @@ impl VvcReferenceSelection {
                         s.sps_weighted_pred_flag || s.sps_weighted_bipred_flag,
                         poc_bits,
                         false,
+                        config.max_ilrp_idx(),
                     )
                 })
             })
@@ -150,6 +151,12 @@ impl VvcReferenceSelection {
         let mut poc_lsb_lt = Vec::new();
         let mut delta_poc_msb_cycle_lt = Vec::new();
         for entry in &selected.entries {
+            if let Some(index) = entry.ilrp_idx {
+                if config.max_ilrp_idx().is_none_or(|limit| index > limit) {
+                    return Err(VvcCodecError::picture("unavailable direct reference layer"));
+                }
+                continue;
+            }
             if entry.st_ref_pic_flag != Some(false) {
                 continue;
             }
@@ -320,6 +327,27 @@ impl VvcSliceControls {
                 .unwrap_or(p.pps_num_ref_idx_default_active_minus1[i])
                 .min(entries[i] - 1)
                 + 1;
+        }
+        // §§7.4.3.8, 8.3.2. An ILRP has to be an active entry, even
+        // when the list itself was signalled earlier in the SPS or PH.
+        if s.sps_inter_layer_prediction_enabled_flag == Some(true) {
+            for (i, selection) in (if in_ph { &ph.lists } else { &lists }).iter().enumerate() {
+                let list = selection
+                    .selected(s, i)
+                    .ok_or_else(|| VvcCodecError::picture("unavailable reference list"))?;
+                for (j, entry) in list.entries.iter().enumerate() {
+                    if entry.ilrp_idx.is_some() {
+                        if j >= usize::from(active[i]) {
+                            return Err(VvcCodecError::picture("inactive inter-layer reference"));
+                        }
+                        if ph.ph_poc_msb_cycle_val.is_some() {
+                            return Err(VvcCodecError::picture(
+                                "explicit POC cycle with inter-layer reference",
+                            ));
+                        }
+                    }
+                }
+            }
         }
         let sh_cabac_init_flag = (inter && p.pps_cabac_init_present_flag)
             .then(|| b.bit(f.sh_cabac_init_flag))

@@ -3,7 +3,7 @@ use std::{fmt, mem::size_of, sync::Arc};
 
 use super::{
     VvcAdaptationParameters, VvcApsData, VvcPictureParameters, VvcSequenceHeader,
-    VvcVideoParameters, operating_point::OperatingPoints,
+    VvcVideoParameters, layers::LayerRules, operating_point::OperatingPoints,
 };
 use crate::{
     VvcApsType, VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit,
@@ -139,11 +139,6 @@ impl ParameterSets {
         let prior = self.slots.iter_mut().find(|(key, _)| *key == slot);
         if let Some((_, existing)) = &prior {
             let vps = matches!(slot, Slot::Vps(_));
-            if !vps && existing.header().nuh_layer_id != nal.header().nuh_layer_id {
-                return Err(VvcCodecError::unsupported(
-                    "parameter sets from different layers",
-                ));
-            }
             if existing == nal {
                 return Ok(());
             }
@@ -185,8 +180,20 @@ impl ParameterSets {
     }
 
     pub(super) fn activate(&mut self, id: u8) -> VvcCodecResult<VvcConfig> {
+        self.activate_for(id, None)
+    }
+
+    pub(super) fn activate_for(
+        &mut self,
+        id: u8,
+        layer: Option<VvcLayerId>,
+    ) -> VvcCodecResult<VvcConfig> {
         if let Some(active) = &self.active
             && active.pps().parameter_set_id() == Some(id)
+            && layer.map_or_else(
+                || active.operating_points().has_single_layer_ols(),
+                |id| active.layer_id() == id,
+            )
         {
             return Ok(active.clone());
         }
@@ -208,7 +215,7 @@ impl ParameterSets {
             VvcSyntax::Aps(a) => (a.aps_params_type, a.aps_adaptation_parameter_set_id),
             _ => unreachable!(),
         });
-        let config = VvcConfig::bind(vps, sps.clone(), pps.clone(), aps)?;
+        let config = VvcConfig::bind(vps, sps.clone(), pps.clone(), aps, layer)?;
         self.active = Some(config.clone());
         Ok(config)
     }
@@ -265,6 +272,7 @@ impl ApsSummary {
 
 #[derive(PartialEq, Eq)]
 struct Snapshot {
+    layer: LayerRules,
     vps: Option<VvcNalUnit>,
     sps: VvcNalUnit,
     pps: VvcNalUnit,
@@ -301,6 +309,7 @@ impl VvcConfig {
     /// Use full equality when choosing which parameter bytes to send.
     pub fn same_base_sets(&self, other: &Self) -> bool {
         same_vps_content(self.vps(), other.vps())
+            && self.layer_id() == other.layer_id()
             && self.sps() == other.sps()
             && self.pps() == other.pps()
     }
@@ -314,6 +323,28 @@ impl VvcConfig {
     pub fn try_from_active_parameter_sets<'a>(
         nals: impl IntoIterator<Item = &'a VvcNalUnit>,
     ) -> VvcCodecResult<Self> {
+        Self::restore(nals, None)
+    }
+
+    /// Restore an exact PU snapshot for inspection. In a multi-layer OLS,
+    /// lower layers may supply parameter sets, so the picture layer is
+    /// determined by its VCL header rather than the SPS or PPS.
+    pub fn try_from_active_parameter_sets_in_layer<'a>(
+        nals: impl IntoIterator<Item = &'a VvcNalUnit>,
+        layer: VvcLayerId,
+    ) -> VvcCodecResult<Self> {
+        if layer.is_reserved() {
+            return Err(VvcCodecError::picture(
+                "reserved layer cannot activate parameter sets",
+            ));
+        }
+        Self::restore(nals, Some(layer))
+    }
+
+    fn restore<'a>(
+        nals: impl IntoIterator<Item = &'a VvcNalUnit>,
+        layer: Option<VvcLayerId>,
+    ) -> VvcCodecResult<Self> {
         let mut sets = ParameterSets::default();
         let mut pps = None;
         for nal in nals {
@@ -326,8 +357,10 @@ impl VvcConfig {
             }
             sets.insert(nal)?;
         }
-        let active =
-            sets.activate(pps.ok_or_else(|| VvcCodecError::picture("active PPS missing"))?)?;
+        let active = sets.activate_for(
+            pps.ok_or_else(|| VvcCodecError::picture("active PPS missing"))?,
+            layer,
+        )?;
         if sets.slots.len() != 2 + usize::from(active.vps().is_some()) + active.aps().len() {
             return Err(VvcCodecError::picture(
                 "unrelated parameter set in active snapshot",
@@ -349,6 +382,7 @@ impl VvcConfig {
             sps.detached(),
             pps.detached(),
             Vec::new(),
+            None,
         )
     }
 
@@ -356,19 +390,15 @@ impl VvcConfig {
         vps: Option<VvcNalUnit>,
         sps: VvcNalUnit,
         pps: VvcNalUnit,
-        aps: Vec<VvcNalUnit>,
+        mut aps: Vec<VvcNalUnit>,
+        target: Option<VvcLayerId>,
     ) -> VvcCodecResult<Self> {
         let (VvcSyntax::Sps(s), VvcSyntax::Pps(p)) = (sps.syntax(), pps.syntax()) else {
             return Err(VvcCodecError::picture(
                 "configuration requires an SPS and a PPS",
             ));
         };
-        let layer = sps.header().nuh_layer_id;
-        if pps.header().nuh_layer_id != layer
-            || aps.iter().any(|a| a.header().nuh_layer_id != layer)
-        {
-            return Err(VvcCodecError::unsupported("cross-layer parameter sets"));
-        }
+        let layer = target.unwrap_or(sps.header().nuh_layer_id);
         if p.pps_seq_parameter_set_id != s.sps_seq_parameter_set_id {
             return Err(VvcCodecError::picture("PPS references a different SPS"));
         }
@@ -387,14 +417,35 @@ impl VvcConfig {
         }
         let sequence =
             VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(sps.payload().clone()))?;
-        let points = if let Some(vps) = &vps {
+        let (points, layer) = if let Some(vps) = &vps {
             let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
                 vps.payload().clone(),
             ))?;
-            OperatingPoints::bind(&video, layer, &sequence)?
+            (
+                OperatingPoints::bind(&video, layer, &sequence)?,
+                video.layer_rules(layer)?,
+            )
         } else {
-            OperatingPoints::Implicit(s.sps_max_sublayers_minus1)
+            (
+                OperatingPoints::Implicit(s.sps_max_sublayers_minus1),
+                LayerRules::single(layer),
+            )
         };
+        layer.validate(
+            sps.header().nuh_layer_id,
+            pps.header().nuh_layer_id,
+            sequence.sps_inter_layer_prediction_enabled_flag == Some(true),
+        )?;
+        if target.is_none() && !points.has_single_layer_ols() {
+            return Err(VvcCodecError::unsupported(
+                "layer has no independent output layer set",
+            ));
+        }
+        if target.is_some() {
+            aps.retain(|a| layer.allows_aps(a.header().nuh_layer_id, a.header().temporal_id()));
+        } else if aps.iter().any(|a| a.header().nuh_layer_id != layer.id) {
+            return Err(VvcCodecError::unsupported("cross-layer parameter sets"));
+        }
         let depth = sequence
             .prefix
             .sample_format
@@ -418,6 +469,7 @@ impl VvcConfig {
         let (x, y) = s.sps_chroma_format_idc.units();
         let (width, height) = (width - x * (l + r), height - y * (t + b));
         Ok(Self(Arc::new(Snapshot {
+            layer,
             vps,
             sps,
             pps,
@@ -454,7 +506,20 @@ impl VvcConfig {
         &self.0.picture
     }
     pub fn layer_id(&self) -> VvcLayerId {
-        self.sps().header().nuh_layer_id
+        self.0.layer.id
+    }
+    pub fn is_independent_layer(&self) -> bool {
+        self.0.layer.independent()
+    }
+    pub(super) fn reference_layers(&self) -> u64 {
+        self.0.layer.dependencies
+    }
+    pub fn direct_reference(&self, index: u8) -> Option<super::VvcDirectReference> {
+        self.0.layer.direct.get(usize::from(index)).copied()
+    }
+    pub(super) fn max_ilrp_idx(&self) -> Option<u8> {
+        (self.sequence().sps_inter_layer_prediction_enabled_flag == Some(true))
+            .then(|| (self.0.layer.direct.len() - 1) as u8)
     }
     /// Visible width in luma samples after conformance cropping.
     pub fn width(&self) -> u32 {
@@ -466,7 +531,7 @@ impl VvcConfig {
     }
 
     /// §§7.4.2.2 and 7.4.3.8. A standalone PH has the temporal ID of its
-    /// picture. The single layer admitted by this configuration is independent.
+    /// picture. Only an independent layer forbids STSA at TemporalId 0.
     pub(super) fn validate_picture_nal(&self, header: VvcNaluHeader) -> VvcCodecResult<()> {
         if header.nuh_layer_id != self.layer_id() {
             return Err(VvcCodecError::unsupported(
@@ -474,7 +539,7 @@ impl VvcConfig {
             ));
         }
         let tid = header.temporal_id();
-        if header.nal_unit_type == VvcNaluType::StsaNut && tid == 0 {
+        if self.is_independent_layer() && header.nal_unit_type == VvcNaluType::StsaNut && tid == 0 {
             return Err(VvcCodecError::picture("STSA in the base temporal sublayer"));
         }
         if tid > self.sequence().prefix.sps_max_sublayers_minus1
@@ -557,6 +622,7 @@ impl VvcConfig {
     pub fn retained_heap_bytes(&self) -> usize {
         let s = self.sequence();
         let mut bytes = size_of::<Snapshot>()
+            + size_of_val(self.0.layer.direct.as_ref())
             + 2 * size_of::<usize>()
             + allocation(&self.0.aps)
             + allocation(&self.0.aps_info)

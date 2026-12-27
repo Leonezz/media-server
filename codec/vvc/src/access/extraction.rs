@@ -1,4 +1,4 @@
-//! H.266 V4 §C.6 for target OLSs containing one independent layer.
+//! H.266 V4 §C.6 sub-bitstream extraction.
 //! The input is externally delimited. The stream-wide layer census needs
 //! only NAL headers and can be obtained from an existing sample index.
 use super::{
@@ -6,11 +6,14 @@ use super::{
     VvcVideoParameters,
     assembler::{aud_nal, check_au_size},
     config::check_budget,
+    layers::bit,
 };
+mod layered;
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcSyntax,
 };
 use bytes::Bytes;
+pub use layered::{VvcOlsPlan, VvcOlsSelection};
 use std::borrow::Cow;
 use wire_codec::{
     BitRead, BitWrite, ByteReader, MsbBitWriter, RbspBitCursor, RbspByteCursor, WireInspect,
@@ -84,6 +87,22 @@ impl VvcLayerSurvey {
         external: Option<VvcOperatingPoint>,
         previous: Option<VvcOperatingPoint>,
     ) -> VvcCodecResult<VvcIndependentSubBitstream> {
+        match self.select_ols(first_au, external, previous)? {
+            VvcOlsSelection::Independent(plan) => Ok(plan),
+            VvcOlsSelection::Layered(_) => {
+                Err(VvcCodecError::unsupported("multi-layer target OLS"))
+            }
+        }
+    }
+
+    /// Resolve the OLS with the same precedence as §8.1.1, including
+    /// independent groups and OLSs with inter-layer dependencies.
+    pub fn select_ols<T>(
+        &self,
+        first_au: &VvcPhysicalAccessUnit<T>,
+        external: Option<VvcOperatingPoint>,
+        previous: Option<VvcOperatingPoint>,
+    ) -> VvcCodecResult<VvcOlsSelection> {
         if !first_au.starts_cvs() {
             return Err(VvcCodecError::picture("OLS selection outside a CVS start"));
         }
@@ -111,6 +130,10 @@ impl VvcLayerSurvey {
                 vps.payload().clone(),
             ))?;
             let target = video.operating_point(index, tid)?;
+            if video.output_layer_sets[usize::from(target.ols_index())].is_multilayer() {
+                return VvcOlsPlan::explicit(vps, target, &video, *self, external.is_some())
+                    .map(VvcOlsSelection::Layered);
+            }
             VvcIndependentSubBitstream::explicit(vps, target, &video, *self)?
         } else {
             let target =
@@ -119,11 +142,11 @@ impl VvcLayerSurvey {
         };
         // Under §8.1.1 the default Htid is an upper bound. A short
         // recording may finish before the highest sublayer appears.
-        if external.is_some() {
-            plan.require_target_sublayer()
+        Ok(VvcOlsSelection::Independent(if external.is_some() {
+            plan.require_target_sublayer()?
         } else {
-            Ok(plan)
-        }
+            plan
+        }))
     }
 }
 
@@ -132,7 +155,7 @@ impl VvcLayerSurvey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VvcNalRewrite {
     target: VvcOperatingPoint,
-    layer: VvcLayerId,
+    layers: u64,
     same_timing: bool,
     removes_layers: bool,
 }
@@ -308,7 +331,7 @@ impl VvcIndependentSubBitstream {
     pub fn rewrite(&self) -> VvcNalRewrite {
         VvcNalRewrite {
             target: self.target,
-            layer: self.layer,
+            layers: bit(self.layer),
             same_timing: self.same_timing,
             removes_layers: self.removes_layers,
         }
@@ -456,20 +479,30 @@ impl VvcNalRewrite {
             VvcSyntax::Aud(aud) if refresh && !aud.aud_irap_or_gdr_flag => {
                 Cow::Owned(aud_nal(header, true, aud.aud_pic_type)?)
             }
-            VvcSyntax::Sei(messages) => match messages.extract_ols(
-                nal.payload(),
-                header.nuh_layer_id.get(),
-                usize::from(self.target.ols_index()),
-                &[self.layer.get()],
-                self.removes_layers,
-                self.same_timing,
-            )? {
-                None => return Ok(None),
-                Some(Cow::Borrowed(_)) => Cow::Borrowed(nal),
-                Some(Cow::Owned(bytes)) => {
-                    Cow::Owned(VvcNalUnit::try_new(header, Bytes::from(bytes))?)
+            VvcSyntax::Sei(messages) => {
+                let mut layers = [0; LAYERS];
+                let mut remaining = self.layers;
+                let mut n = 0;
+                while remaining != 0 {
+                    layers[n] = remaining.trailing_zeros() as u8;
+                    n += 1;
+                    remaining &= remaining - 1;
                 }
-            },
+                match messages.extract_ols(
+                    nal.payload(),
+                    header.nuh_layer_id.get(),
+                    usize::from(self.target.ols_index()),
+                    &layers[..n],
+                    self.removes_layers,
+                    self.same_timing,
+                )? {
+                    None => return Ok(None),
+                    Some(Cow::Borrowed(_)) => Cow::Borrowed(nal),
+                    Some(Cow::Owned(bytes)) => {
+                        Cow::Owned(VvcNalUnit::try_new(header, Bytes::from(bytes))?)
+                    }
+                }
+            }
             _ => Cow::Borrowed(nal),
         };
         Ok(Some(output))

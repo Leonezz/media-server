@@ -1,9 +1,10 @@
-//! H.266 V4 single-layer access units (§7.4.2.4).
+//! H.266 V4 access and picture units, operating points and OLS extraction.
 mod aps;
 pub use aps::{VvcAdaptationParameters, VvcAlfData, VvcApsData, VvcLmcsData, VvcScalingList};
 mod assembler;
 pub use assembler::{
-    VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcRandomAccess, VvcSuffixHistory,
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcLayeredAccessUnit,
+    VvcLayeredAccessUnitAssembler, VvcPictureUnit, VvcRandomAccess, VvcSuffixHistory,
 };
 mod picture;
 pub use picture::{VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType};
@@ -14,9 +15,12 @@ pub use config::VvcConfig;
 mod operating_point;
 pub(crate) use operating_point::MAX_OLS_INDEX;
 pub use operating_point::VvcOperatingPoint;
+mod layers;
+pub use layers::VvcDirectReference;
 mod extraction;
 pub use extraction::{
-    VvcExtractionSource, VvcIndependentSubBitstream, VvcLayerSurvey, VvcNalRewrite,
+    VvcExtractionSource, VvcIndependentSubBitstream, VvcLayerSurvey, VvcNalRewrite, VvcOlsPlan,
+    VvcOlsSelection,
 };
 mod splitter;
 pub use splitter::{VvcAccessUnitSplitter, VvcPhysicalAccessUnit};
@@ -159,16 +163,6 @@ fn virtual_axis(
         positions.push(raw);
     }
     Ok(positions)
-}
-
-fn disabled(b: &mut impl BitCursor, field: FieldSpec) -> VvcCodecResult<bool> {
-    b.try_map_bit(field, |set| {
-        if set {
-            Err(VvcCodecError::unsupported(field.descriptor().name))
-        } else {
-            Ok(false)
-        }
-    })
 }
 
 fn ue_max(b: &mut impl BitCursor, field: FieldSpec, max: u32) -> VvcCodecResult<u32> {

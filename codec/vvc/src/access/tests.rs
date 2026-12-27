@@ -13,6 +13,7 @@ const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
 mod extraction;
 mod headers;
 mod inspection;
+mod layered;
 mod sequence;
 mod video;
 
@@ -575,14 +576,16 @@ fn explicit_single_layer_vps_binds_only_its_own_sps() {
         VvcNaluType::VpsNut,
         &[0x10, 0, 0, 3, 2, 0x33, 0x80, 0, 0x40],
     );
-    assert!(matches!(
+    // This previously unsupported bit enables the ILRP syntax, but the
+    // one-layer VPS cannot provide even one direct reference layer.
+    assert!(
         VvcConfig::try_new(
             Some(vps.clone()),
             linked_sps(&units[1], true),
             units[2].clone()
-        ),
-        Err(VvcCodecError::Unsupported { .. })
-    ));
+        )
+        .is_err()
+    );
     let sps = linked_sps(&units[1], false);
     let different_level = edited(&vps, |v| v[5] ^= 1);
     assert!(matches!(
@@ -648,7 +651,9 @@ fn malformed_or_unsupported_configuration_cannot_activate() {
     let other = VvcNalUnit::try_new(other_layer, pps.payload().clone()).unwrap();
     assert!(matches!(
         VvcConfig::try_new(None, sps.clone(), other),
-        Err(VvcCodecError::Unsupported { .. })
+        Err(VvcCodecError::InvalidPicture {
+            reason: "parameter sets outside referencing layer's OLSs"
+        })
     ));
     for at in 1..=4 {
         let mut units = nals[..7].to_vec();

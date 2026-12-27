@@ -1,23 +1,27 @@
-//! Single-layer picture order and reference binding for committed VVC access
-//! units (H.266 V4 §§8.1, 8.3.1–8.3.4 and C.5.2). This is the output-order
-//! DPB, not the output-timing HRD. It assigns no clock or decoder timestamps.
+//! Picture order and reference binding for committed VVC access units
+//! (H.266 V4 §§8.1, 8.3.1–8.3.4 and C.5.2). The output-order DPB
+//! assigns no clock or decoder timestamps.
 mod dpb;
+mod layered;
 mod references;
 mod refresh;
 mod sequence;
 
-use crate::{VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, VvcNaluType};
+use crate::{
+    VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, access::VvcDirectReference,
+};
 use dpb::Dpb;
+pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
 pub use references::{
     VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences,
 };
 pub(crate) use sequence::derive_poc;
-use sequence::{Boundary, Picture, Sequence};
+use sequence::{Boundary, Input, Order, Picture, Sequence};
 
 /// Effect of the current picture's reconstruction on its own presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VvcPictureOutput {
-    /// Bumped by this AU, possibly between two groups of earlier pictures.
+    /// Bumped by this PU, possibly between two groups of earlier pictures.
     Immediate,
     /// Still waiting for a later trigger. A future CVSS can discard it.
     Implicit,
@@ -114,7 +118,13 @@ impl<T: Copy> VvcOutputOrder<T> {
         if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
             self.reset();
         }
-        match self.advance(au, id) {
+        match advance(
+            &mut self.sequence,
+            &mut self.dpb,
+            &Input::single(au),
+            id,
+            |_| None,
+        ) {
             Ok(batch) => {
                 self.position = Some(au.position());
                 Ok(batch)
@@ -125,68 +135,84 @@ impl<T: Copy> VvcOutputOrder<T> {
             }
         }
     }
+}
 
-    fn advance<S>(&mut self, au: &VvcAccessUnit<S>, id: T) -> VvcCodecResult<VvcOutputBatch<T>> {
-        let boundary = match au.units().last().map(|(n, _)| n.header().nal_unit_type) {
-            Some(VvcNaluType::EosNut) => Boundary::EndOfSequence,
-            Some(VvcNaluType::EobNut) => Boundary::EndOfBitstream,
-            _ => Boundary::Continue,
-        };
-        let picture = Sequence::next(&mut self.sequence, au, boundary)?;
-        let sequence = self
-            .sequence
-            .as_mut()
-            .expect("established by Sequence::next");
-        let mut batch = VvcOutputBatch::new(&picture, au.slices().len());
-        if picture.clvss {
-            let no_prior = au.slices()[0]
-                .sh_no_output_of_prior_pics_flag
-                .ok_or_else(|| VvcCodecError::picture("missing CVSS output flag"))?;
-            self.dpb.start_sequence(no_prior, &mut batch)?;
-        }
-        let mut marking = None;
-        let mut collocated_poc = None;
-        for (index, group) in refresh::groups(au.slices()).enumerate() {
-            for slice in group {
-                let lists = references::resolve(
-                    au.config().sequence(),
-                    slice,
-                    au.picture_header(),
-                    &picture,
-                    index,
-                    &sequence.recent,
-                    &mut self.dpb,
-                )?;
-                // §7.4.8 requires the same picture, even if the list or
-                // index used to select it differs between slices.
-                if let Some(poc) = lists.collocated.and_then(VvcReferenceSource::poc)
-                    && collocated_poc
-                        .replace(poc)
-                        .is_some_and(|previous| previous != poc)
+// One §C.5.2 transition per picture, for both single and multi-layer OLSs.
+// The caller commits all PU results together or resets the entire tracker.
+fn advance<T: Copy>(
+    state: &mut Option<Sequence>,
+    dpb: &mut Dpb<T>,
+    input: &Input<'_>,
+    id: T,
+    direct: impl Fn(u8) -> Option<VvcDirectReference>,
+) -> VvcCodecResult<VvcOutputBatch<T>> {
+    let picture = Sequence::next(state, input)?;
+    let sequence = state.as_mut().expect("established by Sequence::next");
+    let mut batch = VvcOutputBatch::new(&picture, input.slices.len());
+    let first_in_cvs = match input.order {
+        Order::Single { .. } => picture.clvss,
+        Order::Layered { first_in_cvs, .. } => first_in_cvs,
+    };
+    if first_in_cvs {
+        let no_prior = input.slices[0]
+            .sh_no_output_of_prior_pics_flag
+            .ok_or_else(|| VvcCodecError::picture("missing CVSS output flag"))?;
+        dpb.start_sequence(no_prior, &mut batch)?;
+    } else if picture.clvss {
+        dpb.start_layer(picture.layer);
+    }
+    let mut marking = None;
+    let mut collocated = None;
+    for (index, group) in refresh::groups(input.slices).enumerate() {
+        for slice in group {
+            let lists = references::resolve(
+                input,
+                slice,
+                &picture,
+                index,
+                &sequence.recent,
+                dpb,
+                &direct,
+            )?;
+            // §7.4.8 requires the same picture across slices. Different
+            // layers of the current AU have the same POC.
+            if let Some((list, entry)) = slice.collocated_reference(input.ph) {
+                let binding = lists.lists[list][entry]; // Checked by resolve.
+                let layer = match binding.target {
+                    VvcReferenceTarget::InterLayer { layer_id, .. } => layer_id,
+                    _ => picture.layer,
+                };
+                let poc = binding
+                    .source
+                    .poc()
+                    .ok_or_else(|| VvcCodecError::picture("missing collocated reference"))?;
+                if collocated
+                    .replace((layer, poc))
+                    .is_some_and(|old| old != (layer, poc))
                 {
                     return Err(VvcCodecError::picture(
                         "different collocated pictures across slices",
                     ));
                 }
-                let set = lists.marking()?;
-                if marking.as_ref().is_some_and(|previous| previous != &set) {
-                    return Err(VvcCodecError::picture(
-                        "different reference sets across slices",
-                    ));
-                }
-                marking = Some(set);
-                batch.references.push(lists);
             }
+            let set = lists.marking()?;
+            if marking.as_ref().is_some_and(|previous| previous != &set) {
+                return Err(VvcCodecError::picture(
+                    "different reference sets across slices",
+                ));
+            }
+            marking = Some(set);
+            batch.references.push(lists);
         }
-        let marking = marking.ok_or_else(|| VvcCodecError::picture("no coded slices"))?;
-        sequence.commit(&picture, &marking)?;
-        self.dpb.mark(&picture, &marking);
-        self.dpb.store(&picture, id, &mut batch)?;
-        if boundary == Boundary::EndOfBitstream {
-            self.dpb.end_bitstream(&mut batch)?;
-        }
-        Ok(batch)
     }
+    let marking = marking.ok_or_else(|| VvcCodecError::picture("no coded slices"))?;
+    sequence.commit(&picture, &marking)?;
+    dpb.mark(&picture, &marking);
+    dpb.store(&picture, id, &mut batch)?;
+    if input.boundary == Boundary::EndOfBitstream {
+        dpb.end_bitstream(picture.layer, &mut batch)?;
+    }
+    Ok(batch)
 }
 
 #[cfg(test)]

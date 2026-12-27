@@ -1,11 +1,12 @@
 use super::*;
 use crate::{
-    VvcAccessUnitAssembler, VvcAnnexB, VvcNalUnit, VvcNaluHeader,
+    VvcAccessUnitAssembler, VvcAnnexB, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType,
     access::{VvcRefPicList, VvcReference, VvcSliceType},
 };
 use bytes::Bytes;
 use wire_codec::WireDecode;
 
+mod layered;
 mod subpictures;
 
 #[allow(dead_code)]
@@ -311,27 +312,35 @@ fn consecutive_au_wrap_keeps_the_same_real_reference_identity() {
 #[test]
 fn weighted_deltas_do_not_advance_the_long_term_cycle_or_reuse_a_missing_msb() {
     use VvcReferenceTarget::*;
+    use references::Request::{Direct, SameLayer};
     let pictures = assemble(nals(VTM));
     let mut extra = pictures[1].slices()[0].controls.lists[0].clone();
     extra.delta_poc_msb_cycle_lt = vec![Some(1), None, Some(2)];
     extra.poc_lsb_lt = vec![2, 7, 11];
     let short = |delta| VvcReference {
+        ilrp_idx: None,
         st_ref_pic_flag: Some(true),
         abs_delta_poc_st: Some(delta),
         strp_entry_sign_flag: (delta != 0).then_some(true),
         rpls_poc_lsb_lt: None,
     };
     let long = || VvcReference {
+        ilrp_idx: None,
         st_ref_pic_flag: Some(false),
         abs_delta_poc_st: None,
         strp_entry_sign_flag: None,
         rpls_poc_lsb_lt: None,
     };
+    let inter = VvcReference {
+        ilrp_idx: Some(2),
+        st_ref_pic_flag: None,
+        ..long()
+    };
     let list = VvcRefPicList {
         ltrp_in_header_flag: Some(true),
-        entries: vec![short(1), long(), short(0), long(), short(3), long()],
+        entries: vec![short(1), long(), inter, short(0), long(), short(3), long()],
     };
-    let mut input = Sequence::next(&mut None, &pictures[0], Boundary::Continue).unwrap();
+    let mut input = Sequence::next(&mut None, &Input::single(&pictures[0])).unwrap();
     input.poc = 68;
     input.modulus = 16;
     let mut result = Vec::new();
@@ -343,12 +352,13 @@ fn weighted_deltas_do_not_advance_the_long_term_cycle_or_reuse_a_missing_msb() {
     assert_eq!(
         result,
         [
-            ShortTerm(66),
-            LongTerm(50),
-            ShortTerm(66),
-            LongTermLsb(7),
-            ShortTerm(63),
-            LongTerm(27)
+            SameLayer(ShortTerm(66)),
+            SameLayer(LongTerm(50)),
+            Direct(2),
+            SameLayer(ShortTerm(66)),
+            SameLayer(LongTermLsb(7)),
+            SameLayer(ShortTerm(63)),
+            SameLayer(LongTerm(27))
         ]
     );
 }
@@ -364,6 +374,8 @@ fn role(kind: VvcNaluType) -> refresh::Role {
 fn picture(poc: i32) -> Picture {
     Picture {
         role: role(VvcNaluType::TrailNut),
+        layer: VvcLayerId::BASE,
+        gdr_recovery_zero: false,
         tid: 0,
         non_ref: false,
         poc,
@@ -530,7 +542,7 @@ fn generated_references_have_no_source_or_output_and_are_confined_to_recovery() 
         Missing
     );
     let mut batch = store(&mut dpb, recovery).unwrap();
-    dpb.end_bitstream(&mut batch).unwrap();
+    dpb.end_bitstream(VvcLayerId::BASE, &mut batch).unwrap();
     assert_eq!(batch.output, VvcPictureOutput::Hidden);
     assert!(batch.before.is_empty() && batch.after.is_empty());
 }

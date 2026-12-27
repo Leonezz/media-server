@@ -2,12 +2,14 @@
 //! pre-picture DPB. List positions and repeated references must survive.
 use std::collections::HashMap;
 
-use super::{dpb::Dpb, sequence::Picture};
+use super::{
+    dpb::Dpb,
+    sequence::{Input, Picture},
+};
 use crate::{
-    VvcCodecError, VvcCodecResult,
+    VvcCodecError, VvcCodecResult, VvcLayerId,
     access::{
-        VvcPictureHeader, VvcRefPicList, VvcReferenceScale, VvcReferenceSelection,
-        VvcSequenceHeader, VvcSliceHeader,
+        VvcDirectReference, VvcRefPicList, VvcReferenceScale, VvcReferenceSelection, VvcSliceHeader,
     },
 };
 
@@ -17,26 +19,34 @@ pub enum VvcReferenceTarget {
     ShortTerm(i32),
     LongTerm(i32),
     LongTermLsb(u16),
+    /// Exact lower-layer PU in this AU. The VPS direct-reference index
+    /// belongs to the RPL syntax and is not a layer ID.
+    InterLayer {
+        layer_id: VvcLayerId,
+        poc: i32,
+    },
 }
 
 impl VvcReferenceTarget {
     pub(super) fn long_term(self) -> bool {
-        !matches!(self, Self::ShortTerm(_))
+        matches!(self, Self::LongTerm(_) | Self::LongTermLsb(_))
     }
 
     pub(super) fn matches(self, poc: i32, modulus: i32) -> bool {
         match self {
             Self::ShortTerm(p) | Self::LongTerm(p) => p == poc,
             Self::LongTermLsb(lsb) => i32::from(lsb) == poc.rem_euclid(modulus),
+            Self::InterLayer { .. } => false,
         }
     }
 
     // §8.3.4: RefPicLtPocList carries only the low bits when no MSB
     // cycle was signalled. It cannot acquire an earlier picture's identity.
-    pub(super) fn generated_poc(self) -> i32 {
+    pub(super) fn generated_poc(self) -> VvcCodecResult<i32> {
         match self {
-            Self::ShortTerm(p) | Self::LongTerm(p) => p,
-            Self::LongTermLsb(lsb) => i32::from(lsb),
+            Self::ShortTerm(p) | Self::LongTerm(p) => Ok(p),
+            Self::LongTermLsb(lsb) => Ok(i32::from(lsb)),
+            Self::InterLayer { .. } => Err(VvcCodecError::picture("missing inter-layer reference")),
         }
     }
 }
@@ -102,6 +112,11 @@ impl<T: Copy> VvcSliceReferences<T> {
     pub(super) fn marking(&self) -> VvcCodecResult<Vec<Mark>> {
         let mut selected = Vec::new();
         for binding in self.lists.iter().flatten() {
+            // §8.3.2 setOfRefPics contains only same-layer references.
+            // ILRPs may legitimately differ between slices.
+            if matches!(binding.target, VvcReferenceTarget::InterLayer { .. }) {
+                continue;
+            }
             let Some(poc) = binding.source.poc() else {
                 continue;
             };
@@ -119,15 +134,22 @@ impl<T: Copy> VvcSliceReferences<T> {
 }
 
 pub(super) fn resolve<T: Copy>(
-    sps: &VvcSequenceHeader,
+    input: &Input<'_>,
     slice: &VvcSliceHeader,
-    ph: &VvcPictureHeader,
     picture: &Picture,
     index: usize,
     recent: &HashMap<u16, Option<i32>>,
     dpb: &mut Dpb<T>,
+    direct: &impl Fn(u8) -> Option<VvcDirectReference>,
 ) -> VvcCodecResult<VvcSliceReferences<T>> {
+    let ph = input.ph;
+    let sps = input.config.sequence();
     let mut lists = [Vec::new(), Vec::new()];
+    let treated = picture
+        .subpictures
+        .get(index)
+        .is_some_and(|p| p.region.treated_as_picture);
+    let mut whole_layer = None;
     let counts = slice.active_counts();
     let collocated = slice.collocated_reference(ph);
     let selections = slice.reference_lists(ph);
@@ -152,17 +174,38 @@ pub(super) fn resolve<T: Copy>(
         }
         let weighted = sps.sps_weighted_pred_flag || sps.sps_weighted_bipred_flag;
         lists[i].reserve(list.entries.len());
-        targets(list, selection, picture, weighted, |target| {
-            if let VvcReferenceTarget::LongTermLsb(lsb) = target
-                && recent.get(&lsb).is_some_and(Option::is_none)
-            {
-                return Err(VvcCodecError::picture(
-                    "ambiguous long-term POC LSB history",
-                ));
-            }
+        targets(list, selection, picture, weighted, |request| {
             let active = lists[i].len() < active;
             let is_collocated = collocated == Some((i, lists[i].len()));
-            lists[i].push(dpb.resolve(picture, index, target, active, is_collocated)?);
+            let (binding, whole) = match request {
+                Request::SameLayer(target) => {
+                    if let VvcReferenceTarget::LongTermLsb(lsb) = target
+                        && recent.get(&lsb).is_some_and(Option::is_none)
+                    {
+                        return Err(VvcCodecError::picture(
+                            "ambiguous long-term POC LSB history",
+                        ));
+                    }
+                    (
+                        dpb.resolve(picture, index, target, active, is_collocated)?,
+                        false,
+                    )
+                }
+                Request::Direct(layer_index) => {
+                    let layer = direct(layer_index).ok_or_else(|| {
+                        VvcCodecError::picture("missing direct reference layer in this AU")
+                    })?;
+                    dpb.resolve_inter_layer(picture, index, layer, active, is_collocated)?
+                }
+            };
+            // §8.3.2. A treated subpicture can use matching regions or
+            // only whole-picture ILRPs, never a mixture of the two.
+            if active && treated && whole_layer.replace(whole).is_some_and(|old| old != whole) {
+                return Err(VvcCodecError::picture(
+                    "mixed whole-layer and subpicture references",
+                ));
+            }
+            lists[i].push(binding);
             Ok(())
         })?;
     }
@@ -178,6 +221,12 @@ pub(super) fn resolve<T: Copy>(
     Ok(VvcSliceReferences { lists, collocated })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Request {
+    SameLayer(VvcReferenceTarget),
+    Direct(u8),
+}
+
 // Eqs. (147)–(151), (209). The short-term base advances only at STRP
 // entries; the cumulative cycle delta advances only at LTRP entries.
 pub(super) fn targets(
@@ -185,7 +234,7 @@ pub(super) fn targets(
     selection: &VvcReferenceSelection,
     picture: &Picture,
     weighted: bool,
-    mut emit: impl FnMut(VvcReferenceTarget) -> VvcCodecResult<()>,
+    mut emit: impl FnMut(Request) -> VvcCodecResult<()>,
 ) -> VvcCodecResult<()> {
     let mut base = picture.poc;
     let mut cycles = 0i64;
@@ -193,7 +242,9 @@ pub(super) fn targets(
     let modulus = i64::from(picture.modulus);
     let msb = i64::from(picture.poc) - i64::from(picture.poc).rem_euclid(modulus);
     for (i, entry) in list.entries.iter().enumerate() {
-        if entry.st_ref_pic_flag.unwrap_or(true) {
+        if let Some(index) = entry.ilrp_idx {
+            emit(Request::Direct(index))?;
+        } else if entry.st_ref_pic_flag.unwrap_or(true) {
             let coded = entry
                 .abs_delta_poc_st
                 .ok_or_else(|| VvcCodecError::picture("missing short-term POC delta"))?;
@@ -205,7 +256,7 @@ pub(super) fn targets(
             };
             base = i32::try_from(i64::from(base) + delta)
                 .map_err(|_| VvcCodecError::picture("short-term POC overflow"))?;
-            emit(VvcReferenceTarget::ShortTerm(base))?;
+            emit(Request::SameLayer(VvcReferenceTarget::ShortTerm(base)))?;
         } else {
             let lsb = entry
                 .rpls_poc_lsb_lt
@@ -226,7 +277,7 @@ pub(super) fn targets(
             } else {
                 VvcReferenceTarget::LongTermLsb(lsb)
             };
-            emit(target)?;
+            emit(Request::SameLayer(target))?;
         }
     }
     Ok(())
