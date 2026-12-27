@@ -195,11 +195,18 @@ impl SipTransport {
                 }
             }
             Self::Tcp { stream, buf } => loop {
-                if let SipFrameStatus::Frame { len } = extract_sip_frame(buf)? {
-                    let frame = buf.split_to(len);
-                    let text = std::str::from_utf8(&frame)
-                        .map_err(|_| sip_formats::SipFormatError::InvalidUtf8)?;
-                    return Ok(SipMessage::parse_text(text)?);
+                match extract_sip_frame(buf)? {
+                    SipFrameStatus::NeedMoreData => {}
+                    SipFrameStatus::KeepAlive(signal) => {
+                        bytes::Buf::advance(buf, signal.as_bytes().len());
+                        continue;
+                    }
+                    SipFrameStatus::Frame { len } => {
+                        let frame = buf.split_to(len);
+                        let text = std::str::from_utf8(&frame)
+                            .map_err(|_| sip_formats::SipFormatError::InvalidUtf8)?;
+                        return Ok(SipMessage::parse_text(text)?);
+                    }
                 }
                 let n = stream.read(scratch).await?;
                 if n == 0 {
@@ -592,6 +599,24 @@ fn hex_digit(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tcp_sip_skips_leading_crlf_without_consuming_message_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut transport = SipTransport::Tcp {
+            stream,
+            buf: BytesMut::new(),
+        };
+        server.write_all(b"\r\nSIP/2.0 200 OK\r\nContent-Length: 4\r\n\r\n\r\n\r\n\r\n\r\nSIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut scratch = [0; 1];
+        assert_eq!(transport.recv(&mut scratch).await.unwrap().body, "\r\n\r\n");
+        assert!(transport.recv(&mut scratch).await.unwrap().body.is_empty());
+    }
 
     #[test]
     fn target_url_percent_decodes_credentials_and_rejects_malformed_escapes() {
