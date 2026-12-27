@@ -111,7 +111,7 @@ impl<'a> Output<'a> {
             base,
             None,
             focus,
-            node.frame_id.map(|id| (view, id)),
+            Some((view, node.frame_id)),
         );
         Ok(())
     }
@@ -123,7 +123,7 @@ impl<'a> Output<'a> {
         base: Option<usize>,
         attachment: Option<Value>,
         focus: Option<BitPos>,
-        context: Option<(&InspectView, FrameId)>,
+        context: Option<(&InspectView, Option<FrameId>)>,
     ) {
         let id = self.trees.len();
         let coverage = tree.coverage();
@@ -183,6 +183,10 @@ impl<'a> Output<'a> {
             if self.matched >= cursor && self.rows.len() < limit {
                 let mut row = node_row(tree, id, node, base);
                 if self.request.explain {
+                    let context = context.and_then(|(view, anchor)| {
+                        let record = view.enclosing_sample(node.id).or(anchor)?;
+                        Some((view, record))
+                    });
                     row["explanation"] = explanation(FieldExplanation::new(node));
                     if let Some((view, record)) = context {
                         if let Some(clock) = view.composition_clock(self.session, record, node.id) {

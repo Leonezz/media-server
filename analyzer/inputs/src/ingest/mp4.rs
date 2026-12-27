@@ -10,7 +10,7 @@ mod enhanced;
 mod inventory;
 
 pub use description::{Mp4Description, Mp4DescriptionStatus};
-pub use duration::{Mp4Duration, Mp4DurationSource, Mp4Durations};
+pub use duration::{Mp4Duration, Mp4DurationLookup, Mp4DurationSource, Mp4Durations};
 pub use inventory::{MovieInventory, Mp4BoxPosition, Mp4Stream, SampleSync};
 
 use std::{collections::HashMap, num::NonZeroU32, ops::Range, sync::Arc};
@@ -46,6 +46,8 @@ use crate::{
 pub struct Mp4Record {
     pub init: PacketId,
     pub source: SampleSource,
+    /// Set at publication only for a fragment row beyond the evidence budget.
+    pub(crate) duration_omitted: bool,
     /// Original container declaration, independent of parsed random access.
     pub sync: Option<SampleSync>,
     /// Edited timestamps before normalization or client clock alignment.
@@ -285,6 +287,8 @@ pub trait Movie {
     /// Fragment layout decisions in this immutable session, including failed
     /// rows. No index is exposed until a selected row has been observed.
     fn mp4_durations(&self) -> Option<&Mp4Durations>;
+    /// Resolve a published record without inferring provenance from its packets.
+    fn mp4_duration_source(&self, id: FrameId) -> Mp4DurationLookup;
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded>;
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget;
     fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8>;
@@ -328,6 +332,12 @@ impl Movie for AnalysisSession {
     fn mp4_durations(&self) -> Option<&Mp4Durations> {
         let durations = &self.builtin()?.container_configs.mp4.durations;
         (!durations.is_empty()).then_some(durations)
+    }
+
+    fn mp4_duration_source(&self, id: FrameId) -> Mp4DurationLookup {
+        self.builtin().map_or(Mp4DurationLookup::Unavailable, |s| {
+            s.container_configs.mp4.duration_source(id)
+        })
     }
 
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded> {
@@ -729,6 +739,7 @@ impl Mp4Indexer {
         let mut record = Mp4Record {
             init,
             source,
+            duration_omitted: false,
             sync: None,
             edited_ns: None,
             delivered: false,
