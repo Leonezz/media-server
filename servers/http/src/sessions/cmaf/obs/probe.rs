@@ -2,7 +2,8 @@ use std::time::Instant;
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::ObservabilityHub;
-use stream_center::{events::PublicationKey, gop::MediaFrame};
+use stream_center::gop::MediaFrame;
+use stream_types::PublicationKey;
 
 use crate::sessions::SessionGuard;
 

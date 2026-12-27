@@ -35,7 +35,7 @@ impl Publisher {
     fn cache_config(&mut self, frame: MediaFrame) -> WebRtcClientResult<()> {
         let target = frame.video_layer();
         for layer in &mut self.layers {
-            if target.is_none() || layer.rid.as_deref() == target {
+            if target.is_none() || layer.rid.is_none() || layer.rid.as_deref() == target {
                 layer.egress.cache_config(frame.clone())?;
             }
         }
@@ -43,14 +43,11 @@ impl Publisher {
     }
 
     fn select_layer(&mut self, rid: Option<&str>) -> Option<&mut VideoLayer> {
-        let idx = rid
-            .and_then(|rid| {
-                self.layers
-                    .iter()
-                    .position(|layer| layer.rid.as_deref() == Some(rid))
-            })
-            .unwrap_or(0);
-        self.layers.get_mut(idx)
+        // A plain track may have a local label that was never put on the wire.
+        // With negotiated RIDs, never redirect absent or rejected layers.
+        self.layers
+            .iter_mut()
+            .find(|layer| layer.rid.is_none() || layer.rid.as_deref() == rid)
     }
 }
 

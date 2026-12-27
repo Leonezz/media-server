@@ -551,7 +551,7 @@ async fn verified_rejection_failure_preserves_the_live_allocation_and_its_owner(
         .with_ansi(false)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let original = s.auth.clone();
     s.auth = Arc::new(StunAuthenticator::new(Arc::new(Oversized)));
     for _ in 0..3 {

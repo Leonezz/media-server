@@ -9,6 +9,8 @@ use observability::CpuSampler;
 
 #[cfg(target_os = "macos")]
 mod metal;
+#[cfg(target_os = "windows")]
+mod windows;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
@@ -100,9 +102,59 @@ fn gpu_usage() -> Gpu {
     drm_usage(devices)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+use windows::sample as gpu_usage;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn gpu_usage() -> Gpu {
     Gpu::default()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn wddm_instance_for_pid(name: &str, pid: u32) -> Option<&str> {
+    let rest = name.strip_prefix("pid_")?;
+    let (digits, suffix) = rest.split_once('_')?;
+    if suffix.is_empty() || digits.parse::<u32>().ok()? != pid {
+        return None;
+    }
+    Some(suffix)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn wddm_usage<'a>(
+    pid: u32,
+    committed: impl Iterator<Item = (&'a str, u64)>,
+    fallback_memory: impl Iterator<Item = (&'a str, u64)>,
+    engines: impl Iterator<Item = (&'a str, u64)>,
+) -> Gpu {
+    let mut gpu = Gpu::default();
+    let mut seen_committed = std::collections::HashSet::new();
+    let mut has_committed = false;
+    for (name, bytes) in committed {
+        if let Some(instance) = wddm_instance_for_pid(name, pid)
+            && seen_committed.insert(instance)
+        {
+            has_committed = true;
+            gpu.add_bytes(bytes);
+        }
+    }
+    if !has_committed {
+        let mut seen_fallback = std::collections::HashSet::new();
+        for (name, bytes) in fallback_memory {
+            if let Some(instance) = wddm_instance_for_pid(name, pid)
+                && seen_fallback.insert(instance)
+            {
+                gpu.add_bytes(bytes);
+            }
+        }
+    }
+    for (name, ticks_100ns) in engines {
+        if let Some(instance) = wddm_instance_for_pid(name, pid) {
+            gpu.times
+                .insert(instance.to_owned(), ticks_100ns.saturating_mul(100));
+        }
+    }
+    gpu
 }
 
 // See the Linux DRM fdinfo ABI. Multiple file descriptors can refer to the
@@ -200,5 +252,63 @@ mod tests {
             Some(100.0)
         );
         assert_eq!(Gpu::default().percent_since(&b, second), None);
+    }
+
+    #[test]
+    fn wddm_matches_exact_pid_deduplicates_adapters_and_falls_back_when_committed_absent() {
+        let committed = [
+            ("pid_42_luid_0x0_0x1_phys_0", 4096),
+            ("pid_42_luid_0x0_0x1_phys_0", 4096),
+            ("pid_420_luid_0x0_0x1_phys_0", 99999),
+            ("pid_42_luid_0x0_0x2_phys_0", 1024),
+        ];
+        let fallback = [
+            ("pid_42_ded_luid_0x0_0x1_phys_0", 100),
+            ("pid_42_shr_luid_0x0_0x1_phys_0", 200),
+        ];
+        let gpu = wddm_usage(
+            42,
+            committed.into_iter(),
+            fallback.into_iter(),
+            std::iter::empty(),
+        );
+        assert_eq!(gpu.bytes, Some(5120));
+
+        let fallback_only = wddm_usage(
+            42,
+            [("pid_420_luid_0x0_0x1_phys_0", 99999)].into_iter(),
+            fallback.into_iter(),
+            std::iter::empty(),
+        );
+        assert_eq!(fallback_only.bytes, Some(300));
+    }
+
+    #[test]
+    fn wddm_absent_process_does_not_report_idle() {
+        let gpu = wddm_usage(
+            7,
+            [("pid_70_luid_0x0_0x1_phys_0", 1024)].into_iter(),
+            [("pid_70_ded_luid_0x0_0x1_phys_0", 512)].into_iter(),
+            [("pid_70_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 10_000)].into_iter(),
+        );
+        assert_eq!(gpu.bytes, None);
+        assert!(gpu.times.is_empty());
+    }
+
+    #[test]
+    fn wddm_hundred_nanosecond_ticks_convert_to_engine_occupancy_percent() {
+        let a = wddm_usage(
+            42,
+            std::iter::empty(),
+            std::iter::empty(),
+            [("pid_42_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 1_000)].into_iter(),
+        );
+        let b = wddm_usage(
+            42,
+            std::iter::empty(),
+            std::iter::empty(),
+            [("pid_42_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 2_501_000)].into_iter(),
+        );
+        assert_eq!(b.percent_since(&a, Duration::from_secs(1)), Some(25.0));
     }
 }

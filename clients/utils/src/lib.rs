@@ -4,6 +4,7 @@ pub mod dial;
 pub mod dtls;
 pub mod errors;
 pub mod http;
+pub mod resolve;
 #[cfg(feature = "media-sink")]
 pub mod sink;
 pub mod tap;

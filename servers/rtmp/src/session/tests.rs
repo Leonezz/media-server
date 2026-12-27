@@ -190,7 +190,7 @@ fn capture_failures() -> (
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    (logs, tracing::subscriber::set_default(subscriber))
+    (logs, yams_diagnostics::testing::set_default!(subscriber))
 }
 
 fn stage_filtered_aggregate(session: &mut RtmpSession, at: Instant, preceding: u32) {

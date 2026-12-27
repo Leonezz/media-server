@@ -315,6 +315,26 @@ fn length_prefixed_nalus(nalus: &[&[u8]]) -> Bytes {
 /// Only the demo uses generated framing. The split falls inside the actual
 /// damaged AVC length field even if the encoder produces different GOP sizes.
 pub fn http_flv_demo(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSession> {
+    let split = bytes
+        .windows(8)
+        .position(|prefix| prefix == [0, 0, 0, 64, 65, 154, 238, 255])
+        .map(|offset| offset + 2)
+        .unwrap_or(bytes.len() / 2);
+    let chunks = [0..split, split..bytes.len()];
+    http_flv_chunks(bytes, chunks)
+}
+
+/// The same exchange with every packet contained in a single HTTP chunk.
+#[cfg(any(test, feature = "test-support"))]
+pub fn http_flv_demo_unsplit(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSession> {
+    let end = bytes.len();
+    http_flv_chunks(bytes, std::iter::once(0..end))
+}
+
+fn http_flv_chunks(
+    bytes: Bytes,
+    chunks: impl IntoIterator<Item = std::ops::Range<usize>>,
+) -> crate::AnalyzerResult<crate::AnalysisSession> {
     use crate::{
         ByteSource, HttpPartKind, SessionBuilder, SessionOrigin, TransportEvent, TransportId,
         WireRecord, ingest,
@@ -322,11 +342,6 @@ pub fn http_flv_demo(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSessi
 
     let source = ByteSource::from_bytes("demo.flv", bytes.clone());
     let mut draft = ingest::ingest_source(&source, crate::formats::FLV)?;
-    let split = bytes
-        .windows(8)
-        .position(|prefix| prefix == [0, 0, 0, 64, 65, 154, 238, 255])
-        .map(|offset| offset + 2)
-        .unwrap_or(bytes.len() / 2);
     let mut next_chunk = 1;
     let mut push = |kind: HttpPartKind,
                     summary: String,
@@ -376,7 +391,7 @@ pub fn http_flv_demo(bytes: Bytes) -> crate::AnalyzerResult<crate::AnalysisSessi
     );
     push(HttpPartKind::Response, "200 OK".into(), Bytes::from_static(
         b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"), 0..0, None);
-    for (index, range) in [0..split, split..bytes.len()].into_iter().enumerate() {
+    for (index, range) in chunks.into_iter().enumerate() {
         let size = range.len();
         let head = format!("{size:X};sample=demo\r\n");
         let data = head.len()..head.len() + size;

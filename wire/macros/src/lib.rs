@@ -350,8 +350,11 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///     and fields sharing a display name in one definition with explicit `id` values.
 ///   - `#[wire(spec = path::SPEC, syntax = "5.1", semantics = "5.2")]`
 ///   - Fields and roots may declare `clause`, `constraint`, `note` or `values = MyEnum`.
+///     A scalar field may declare a shared measure such as `quantity = PayloadBytes`.
 ///     Use `reference(spec = path::OTHER, clause = "4", role = semantics)`
 ///     for another document. A bare spec cites the complete document.
+///   - Every field requires a nonblank first doc line or `doc = "..."` and
+///     a source. Only syntax and semantics are inherited from the schema.
 ///   - Use `local` with a summary for a project-defined grouping or diagnostic.
 ///     Local definitions have no external references. A field with `direct_only`
 ///     declares its own references and omits unrelated container clauses.
@@ -382,6 +385,40 @@ struct ParsedSchema {
     root_doc: Option<String>,
     root_metadata: Metadata,
     items: Vec<SchemaItem>,
+}
+
+impl ParsedSchema {
+    /// Runs on the actual derive input, including fields emitted by other
+    /// macros. A source-file inventory cannot enumerate those expansions.
+    fn require_definitions(&self, ident: &Ident) -> syn::Result<()> {
+        if self.root_metadata.refs.is_empty() && !self.root_metadata.is_local() {
+            return Err(Error::new_spanned(
+                ident,
+                "wire schema requires a source or an explicit local definition",
+            ));
+        }
+        for item in &self.items {
+            if item.doc.as_deref().is_none_or(|doc| doc.trim().is_empty()) {
+                return Err(Error::new_spanned(
+                    &item.rust_ident,
+                    format!(
+                        "wire field {ident}.{} requires a nonempty summary",
+                        item.key()
+                    ),
+                ));
+            }
+            if item.metadata.field_source(&self.root_metadata).is_none() {
+                return Err(Error::new_spanned(
+                    &item.rust_ident,
+                    format!(
+                        "wire field {ident}.{} requires a direct or inherited source, or an explicit local definition",
+                        item.key()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
@@ -575,13 +612,15 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
 }
 
 fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let schema = parse_schema(input)?;
+    schema.require_definitions(&input.ident)?;
     let ParsedSchema {
         schema_key,
         root_wire_name,
         root_doc,
         root_metadata,
         items,
-    } = parse_schema(input)?;
+    } = schema;
     let struct_ident = &input.ident;
     let vis = &input.vis;
     let companion_ident = format_ident!("__{}WireFields", struct_ident);
@@ -728,7 +767,8 @@ mod tests {
         for (input, message) in [
             (
                 parse_quote!(
-                    #[wire_transient(x, syntax = "1")]
+                    #[wire(local, doc = "Example grouping.")]
+                    #[wire_transient(x, syntax = "1", doc = "Position in the record.")]
                     struct S;
                 ),
                 "requires a field or container spec",
@@ -765,6 +805,70 @@ mod tests {
             let err = expand_wire_schema(&input).unwrap_err();
             assert!(err.to_string().contains(message), "{err}");
         }
+    }
+
+    #[test]
+    fn derived_fields_require_summaries_and_resolvable_sources() {
+        for (input, message) in [
+            (
+                parse_quote!(
+                    struct Unbound;
+                ),
+                "schema requires a source",
+            ),
+            (
+                parse_quote!(
+                    #[wire(spec = A)]
+                    struct Header {
+                        count: u8,
+                    }
+                ),
+                "Header.count requires a nonempty summary",
+            ),
+            (
+                parse_quote!(
+                    #[wire(spec = A)]
+                    #[wire_transient(flag, doc = "  ")]
+                    struct Header;
+                ),
+                "Header.flag requires a nonempty summary",
+            ),
+            (
+                parse_quote!(
+                    #[wire(spec = A, constraint = "3")]
+                    #[wire_scope(payload, doc = "Payload fields.")]
+                    struct Header;
+                ),
+                "Header.payload requires a direct or inherited source",
+            ),
+            (
+                parse_quote!(
+                    #[wire(local, doc = "Example.")]
+                    #[wire_computed(code, values = T, doc = "Code value.")]
+                    struct Header;
+                ),
+                "Header.code requires a direct or inherited source",
+            ),
+            (
+                parse_quote!(
+                    #[wire(spec = A, variant_scopes)]
+                    enum Payload {
+                        Audio,
+                    }
+                ),
+                "Payload.audio requires a nonempty summary",
+            ),
+        ] {
+            let err = expand_wire_schema(&input).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
+        let valid = parse_quote! {
+            #[wire(spec = A, semantics = "3")]
+            #[wire_transient(flag, doc = "Presence of a length prefix.")]
+            #[wire_computed(size, local, doc = "Measured record length.")]
+            struct Packet { #[wire(skip)] cache: usize }
+        };
+        expand_wire_schema(&valid).unwrap();
     }
 
     #[test]
@@ -865,9 +969,9 @@ mod tests {
             assert!(expand_wire_schema(&input).is_err());
         }
         let alias = parse_quote! {
-            #[wire(name = "a/b", id = "header")]
-            #[wire_computed(derived, rename = "raw", id = "normalized")]
-            struct S { raw: u8 }
+            #[wire(name = "a/b", id = "header", spec = A)]
+            #[wire_computed(derived, rename = "raw", id = "normalized", doc = "Normalized value.")]
+            struct S { #[wire(doc = "Encoded value.")] raw: u8 }
         };
         expand_wire_schema(&alias).unwrap();
     }

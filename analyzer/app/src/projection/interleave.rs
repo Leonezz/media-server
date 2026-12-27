@@ -469,8 +469,10 @@ mod tests {
         let tab = engine.active_tab();
         assert_eq!(selected_name(tab), "nalu_length");
         assert_eq!(
-            tab.damaged_length().map(|(_, n, k)| (n, k)),
-            tab.session.truncated_length(frame)
+            tab.damaged_length().map(|(_, lengths)| lengths),
+            tab.session
+                .length_shortfall(frame)
+                .map(|(_, lengths)| lengths)
         );
     }
 
@@ -663,10 +665,10 @@ mod tests {
                 RecordPartKind::Payload
             ]
         );
-        assert_eq!(avc[0].kind, RecordPartKind::NaluLength);
+        assert_eq!(avc[0].kind, RecordPartKind::PayloadLength);
         assert_eq!(avc[0].range.len(), 4);
         assert_eq!(avc[1].range.len(), 4);
-        assert_eq!(avc[1].kind, RecordPartKind::TruncatedNalu);
+        assert_eq!(avc[1].kind, RecordPartKind::TruncatedPayload);
         assert_eq!(http[0].range.end, http[1].range.start);
         assert_eq!(http[0].range.end, avc[0].range.start + 2);
         assert!(http[0].received_at.unwrap() + http[0].range.len() < http[1].received_at.unwrap());

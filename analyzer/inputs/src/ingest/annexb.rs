@@ -186,7 +186,7 @@ pub(super) fn ingest_annexb_observed(
     }
 
     if is_hevc {
-        draft.container_configs.annex_b = Some(Box::new(crate::TrackCapabilities {
+        draft.container_configs.video_track = Some(Box::new(crate::TrackCapabilities {
             discovered: true,
             demux_supported: true,
             indexed,
