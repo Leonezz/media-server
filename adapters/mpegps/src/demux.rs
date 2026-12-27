@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use codec_aac::{
     adts::AdtsHeader, mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
 };
@@ -32,9 +32,10 @@ use codec_hevc::{
 };
 use media_core::MediaFrame;
 use mpegps_formats::{
-    PsPesPacket, PsRecord, START_CODE_PREFIX, Timestamp33, stream_id, stream_type,
+    MpegPsFormatResult, PsPackHeader, PsPesPacket, PsRecord, START_CODE_PREFIX, Timestamp33,
+    stream_id, stream_type,
 };
-use wire_codec::WireDecode;
+use wire_codec::{WireDecode, WireFrame};
 
 use crate::{
     clock::PsClockUnwrapper,
@@ -164,17 +165,29 @@ pub struct MpegPsRecordDemuxer {
     audio: HashMap<u8, AudioState>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AudioState {
     config: Option<AudioParameters>,
     last_ts_ns: u64,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum AudioParameters {
-    Aac(Vec<u8>),
+    Aac(Bytes),
     G711A,
     G711U,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    ByteStream,
+    Packet,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PacketSync {
+    AwaitPack,
+    Aligned,
 }
 
 /// Stateful streaming MPEG-2 Program Stream demuxer emitting [`MediaFrame`]s.
@@ -197,72 +210,116 @@ impl MpegPsDemuxer {
         self.resynced_bytes = 0;
     }
 
-    /// Append bytes and decode all complete PS records currently available.
-    pub fn push(&mut self, data: &[u8]) -> MpegPsAdapterResult<Vec<MediaFrame>> {
-        if self.buf.len().saturating_add(data.len()) > MAX_DEMUX_BUFFER_BYTES {
+    /// Append frames from each complete record. On error the caller still
+    /// owns the committed prefix, including its configuration changes.
+    pub fn push(&mut self, data: &[u8], out: &mut Vec<MediaFrame>) -> MpegPsAdapterResult<()> {
+        self.buffer(data)?;
+        self.read_records(Framing::ByteStream, out)
+    }
+
+    fn buffer(&mut self, data: &[u8]) -> MpegPsAdapterResult<()> {
+        let len = self.buf.len().saturating_add(data.len());
+        if len > MAX_DEMUX_BUFFER_BYTES {
             return Err(MpegPsAdapterError::BufferLimitExceeded {
-                len: self.buf.len().saturating_add(data.len()),
+                len,
                 limit: MAX_DEMUX_BUFFER_BYTES,
             });
         }
         self.buf.extend_from_slice(data);
-        let mut out = Vec::new();
+        Ok(())
+    }
 
-        while self.buf.len() >= 4 {
-            if !self.buf.starts_with(&START_CODE_PREFIX) {
-                let next = find_start_code(&self.buf[1..]).map(|idx| idx + 1);
-                let drop_len = next.unwrap_or_else(|| self.buf.len().saturating_sub(2));
-                self.resynced_bytes = self.resynced_bytes.saturating_add(drop_len);
-                if self.resynced_bytes > MAX_RESYNC_BYTES {
-                    self.buf.clear();
-                    self.resynced_bytes = 0;
-                    return Err(MpegPsAdapterError::ResyncLimitExceeded {
-                        limit: MAX_RESYNC_BYTES,
-                    });
-                }
-                let _ = self.buf.split_to(drop_len);
-                continue;
+    /// RTP loss invalidates the AU, so a PES alone cannot restore alignment.
+    /// Keep only a possible split start code or incomplete pack header.
+    pub(super) fn push_rtp(
+        &mut self,
+        data: &[u8],
+        sync: PacketSync,
+        out: &mut Vec<MediaFrame>,
+    ) -> MpegPsAdapterResult<PacketSync> {
+        self.buffer(data)?;
+        if sync == PacketSync::AwaitPack && !self.seek_pack() {
+            return Ok(PacketSync::AwaitPack);
+        }
+        self.read_records(Framing::Packet, out)?;
+        Ok(PacketSync::Aligned)
+    }
+
+    fn seek_pack(&mut self) -> bool {
+        let code = PsPackHeader::START_CODE;
+        while let Some(offset) = self.buf.windows(code.len()).position(|w| w == code) {
+            self.buf.advance(offset);
+            match PsRecord::peek_frame_len(&self.buf) {
+                Ok(Some(len)) => return self.buf.len() >= len,
+                Ok(None) => return false,
+                Err(_) => self.buf.advance(code.len()),
             }
-            if !can_decode_record(&self.buf) {
-                break;
-            }
-            let record = {
-                let frozen = self.buf.clone().freeze();
-                let mut reader = wire_codec::ByteReader::from_bytes(frozen);
-                match PsRecord::decode(&mut reader) {
-                    Ok(rec) => {
-                        let consumed = self.buf.len() - reader.remaining();
-                        let _ = self.buf.split_to(consumed);
-                        self.resynced_bytes = 0;
-                        rec
+        }
+        self.buf
+            .advance(self.buf.len().saturating_sub(code.len() - 1));
+        false
+    }
+
+    fn next_record(&self) -> MpegPsFormatResult<Option<(PsRecord, usize)>> {
+        let Some(len) = PsRecord::peek_frame_len(&self.buf)? else {
+            return Ok(None);
+        };
+        let Some(record) = self.buf.get(..len) else {
+            return Ok(None);
+        };
+        // Borrow only this record. Cloning the entire remaining BytesMut
+        // on each iteration makes a run of short records quadratic.
+        Ok(Some((PsRecord::decode_exact(record)?, len)))
+    }
+
+    fn read_records(
+        &mut self,
+        framing: Framing,
+        out: &mut Vec<MediaFrame>,
+    ) -> MpegPsAdapterResult<()> {
+        loop {
+            let (record, len) = match self.next_record() {
+                Ok(Some(record)) => record,
+                Ok(None) => return Ok(()),
+                Err(error) if framing == Framing::Packet => return Err(error.into()),
+                Err(_) => {
+                    // A byte stream may begin between records. Scan within
+                    // the existing budget and retain a split start prefix.
+                    let skip = self.buf[1..]
+                        .windows(START_CODE_PREFIX.len())
+                        .position(|w| w == START_CODE_PREFIX)
+                        .map_or(self.buf.len() - (START_CODE_PREFIX.len() - 1), |i| i + 1);
+                    self.resynced_bytes = self.resynced_bytes.saturating_add(skip);
+                    if self.resynced_bytes > MAX_RESYNC_BYTES {
+                        self.reset_partial();
+                        return Err(MpegPsAdapterError::ResyncLimitExceeded {
+                            limit: MAX_RESYNC_BYTES,
+                        });
                     }
-                    Err(err) => {
-                        // Skip the bad start-code prefix so corrupted records do not stall resync.
-                        let _ = self.buf.split_to(3);
-                        self.resynced_bytes = self.resynced_bytes.saturating_add(3);
-                        if self.resynced_bytes > MAX_RESYNC_BYTES {
-                            self.buf.clear();
-                            self.resynced_bytes = 0;
-                            return Err(MpegPsAdapterError::Format(err));
-                        }
-                        continue;
-                    }
+                    self.buf.advance(skip);
+                    continue;
                 }
             };
+            self.buf.advance(len);
+            self.resynced_bytes = 0;
             // GB/T 28181 packetizers also use a new pack to end the
             // previous AU. A general file pack is only a systems boundary.
             if matches!(record, PsRecord::PackHeader(_)) {
-                self.records.finish_access_unit()?.append_to(&mut out);
+                self.records.finish_access_unit()?.append_to(out);
             } else {
-                self.records.push_record(&record)?.append_to(&mut out);
+                self.records.push_record(&record)?.append_to(out);
             }
         }
-        Ok(out)
     }
 
     /// Flush the currently buffered video access unit at an explicit access-unit boundary
     /// (such as RTP marker bit `M=1` or timestamp transition).
     pub fn finish_access_unit(&mut self) -> MpegPsAdapterResult<Vec<MediaFrame>> {
+        if !self.buf.is_empty() {
+            let buffered = self.buf.len();
+            self.reset_partial();
+            return Err(MpegPsAdapterError::TruncatedRecord { buffered });
+        }
         let mut out = Vec::new();
         self.records.finish_access_unit()?.append_to(&mut out);
         Ok(out)
@@ -430,9 +487,12 @@ impl MpegPsRecordDemuxer {
             None if AdtsHeader::has_syncword(payload) => AudioStreamKind::AacAdts,
             _ => return Ok(()),
         };
-        let audio = self.audio.entry(sid).or_default();
+        // The caller stages this PES's frames in PsRecordOutput. Keep the
+        // corresponding configuration and clock private until all blocks pass.
+        let mut audio = self.audio.get(&sid).cloned().unwrap_or_default();
+        let mut clock = self.clock;
         if pts.is_some() || dts.is_some() {
-            (audio.last_ts_ns, _) = self.clock.unwrap_pair_ns(pts, dts)?;
+            (audio.last_ts_ns, _) = clock.unwrap_pair_ns(pts, dts)?;
         }
         let base_ts_ns = audio.last_ts_ns;
         match kind {
@@ -472,6 +532,8 @@ impl MpegPsRecordDemuxer {
                 });
             }
         }
+        self.audio.insert(sid, audio);
+        self.clock = clock;
         Ok(())
     }
 
@@ -562,13 +624,14 @@ impl AudioState {
             }
             let raw = &slice[hdr_len..frame_len];
             let asc_bytes = hdr.audio_specific_config_with_pce(raw)?;
-            let (sample_rate, channels) = if let Some(ref bytes) = asc_bytes {
-                let asc = AudioSpecificConfig::parse(bytes)?;
-                let audio_cfg = AudioConfig::AAC(Box::new(asc.clone()));
+            let (sample_rate, channels) = if let Some(bytes) = asc_bytes {
+                let asc = AudioSpecificConfig::parse(&bytes)?;
+                let audio_cfg = AudioConfig::AAC(Box::new(asc));
                 let fmt = audio_cfg.audio_format()?;
-                if !matches!(&self.config, Some(AudioParameters::Aac(last)) if last == bytes) {
+                if !matches!(&self.config, Some(AudioParameters::Aac(last)) if last.as_ref() == bytes.as_slice())
+                {
                     out.push(MediaFrame::audio_config(base_ts_ns, audio_cfg)?);
-                    self.config = Some(AudioParameters::Aac(bytes.clone()));
+                    self.config = Some(AudioParameters::Aac(bytes.into()));
                 }
                 (fmt.sample_rate, fmt.channels)
             } else {
@@ -778,34 +841,6 @@ impl HevcParameters {
     }
 }
 
-fn find_start_code(data: &[u8]) -> Option<usize> {
-    data.windows(3).position(|w| w == START_CODE_PREFIX)
-}
-
-fn can_decode_record(buf: &[u8]) -> bool {
-    if buf.len() < 4 {
-        return false;
-    }
-    match buf[3] {
-        stream_id::PROGRAM_END => true,
-        stream_id::PACK_HEADER => {
-            if buf.len() < 14 {
-                return false;
-            }
-            let stuffing = usize::from(buf[13] & 0x07);
-            buf.len() >= 14 + stuffing
-        }
-        id if id >= stream_id::SYSTEM_HEADER => {
-            if buf.len() < 6 {
-                return false;
-            }
-            let len = usize::from(u16::from_be_bytes([buf[4], buf[5]]));
-            buf.len() >= 6 + len
-        }
-        _ => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,6 +854,12 @@ mod tests {
         0x88, 0x84, 0x3a,
     ];
     const AVC_DELTA: &[u8] = &[0, 0, 1, 0x41, 0x9a, 0x20, 0x26, 0x9c];
+
+    fn collect(demux: &mut MpegPsDemuxer, data: &[u8]) -> MpegPsAdapterResult<Vec<MediaFrame>> {
+        let mut frames = Vec::new();
+        demux.push(data, &mut frames)?;
+        Ok(frames)
+    }
 
     fn pes(stream_id: u8, data: &[u8]) -> Vec<u8> {
         PsPesPacket {
@@ -863,14 +904,18 @@ mod tests {
                 let mut demux = MpegPsDemuxer::new();
                 let wire = [pes(VIDEO, &sample[..split]), pes(VIDEO, &sample[split..])].concat();
                 for chunk in wire.chunks(7) {
-                    assert!(demux.push(chunk).unwrap().is_empty());
+                    assert!(collect(&mut demux, chunk).unwrap().is_empty());
                 }
                 let frames = demux.finish_access_unit().unwrap();
                 assert!(
                     matches!(frames.as_slice(), [MediaFrame::VideoConfig { .. }, MediaFrame::Video { frame_info, .. }] if frame_info.codec_id == codec)
                 );
-                assert!(demux.push(&pes(VIDEO + 1, delta)).unwrap().is_empty());
-                assert!(demux.push(&pes(VIDEO, delta)).unwrap().is_empty());
+                assert!(
+                    collect(&mut demux, &pes(VIDEO + 1, delta))
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(collect(&mut demux, &pes(VIDEO, delta)).unwrap().is_empty());
                 let frames = demux.flush_eof().unwrap();
                 assert!(
                     matches!(frames.as_slice(), [MediaFrame::Video { frame_info, .. }] if frame_info.codec_id == codec)
@@ -887,28 +932,34 @@ mod tests {
             ProgramStreamMap::with_streams(1, vec![(stream_type::MPEG2_VIDEO, VIDEO)]).unwrap();
         psm.current_next_indicator = false;
         assert!(
-            demux
-                .push(&psm.encode_to_vec().unwrap())
+            collect(&mut demux, &psm.encode_to_vec().unwrap())
                 .unwrap()
                 .is_empty()
         );
-        assert!(demux.push(&pes(VIDEO, AVC)).unwrap().is_empty());
+        assert!(collect(&mut demux, &pes(VIDEO, AVC)).unwrap().is_empty());
         psm.current_next_indicator = true;
-        let previous = demux.push(&psm.encode_to_vec().unwrap()).unwrap();
+        let previous = collect(&mut demux, &psm.encode_to_vec().unwrap()).unwrap();
         assert_eq!(previous.len(), 2);
         // Even a valid AVC SPS cannot override an explicit MPEG-2 declaration.
-        assert!(demux.push(&pes(VIDEO, AVC)).unwrap().is_empty());
+        assert!(collect(&mut demux, &pes(VIDEO, AVC)).unwrap().is_empty());
         assert!(demux.finish_access_unit().unwrap().is_empty());
         let empty = ProgramStreamMap::with_streams(2, vec![]).unwrap();
         assert!(
-            demux
-                .push(&empty.encode_to_vec().unwrap())
+            collect(&mut demux, &empty.encode_to_vec().unwrap())
                 .unwrap()
                 .is_empty()
         );
-        assert!(demux.push(&pes(VIDEO, AVC_DELTA)).unwrap().is_empty());
+        assert!(
+            collect(&mut demux, &pes(VIDEO, AVC_DELTA))
+                .unwrap()
+                .is_empty()
+        );
         assert!(demux.finish_access_unit().unwrap().is_empty());
-        assert!(demux.push(&pes(VIDEO, &hevc())).unwrap().is_empty());
+        assert!(
+            collect(&mut demux, &pes(VIDEO, &hevc()))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
     }
 
@@ -920,7 +971,7 @@ mod tests {
             &[AVC, &hevc()].concat(),
         ] {
             let mut demux = MpegPsDemuxer::new();
-            assert!(demux.push(&pes(VIDEO, sample)).unwrap().is_empty());
+            assert!(collect(&mut demux, &pes(VIDEO, sample)).unwrap().is_empty());
             assert!(demux.flush_eof().unwrap().is_empty());
         }
     }
@@ -930,21 +981,21 @@ mod tests {
         for next in [vec![], vec![(stream_type::HEVC, VIDEO)]] {
             let mut demux = MpegPsDemuxer::new();
             let old = ProgramStreamMap::with_streams(0, vec![(stream_type::H264, VIDEO)]).unwrap();
-            demux.push(&old.encode_to_vec().unwrap()).unwrap();
-            demux.push(&pes(VIDEO, AVC)).unwrap();
+            collect(&mut demux, &old.encode_to_vec().unwrap()).unwrap();
+            collect(&mut demux, &pes(VIDEO, AVC)).unwrap();
             assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
-            demux.push(&pes(VIDEO, &[0, 0, 1, 0xe5, 0x80])).unwrap();
+            collect(&mut demux, &pes(VIDEO, &[0, 0, 1, 0xe5, 0x80])).unwrap();
             let removed = next.is_empty();
             let replacement = ProgramStreamMap::with_streams(1, next).unwrap();
             assert!(matches!(
-                demux.push(&replacement.encode_to_vec().unwrap()),
+                collect(&mut demux, &replacement.encode_to_vec().unwrap()),
                 Err(MpegPsAdapterError::H264(_))
             ));
             if removed {
-                demux.push(&pes(VIDEO, AVC_DELTA)).unwrap();
+                collect(&mut demux, &pes(VIDEO, AVC_DELTA)).unwrap();
                 assert!(demux.finish_access_unit().unwrap().is_empty());
             }
-            demux.push(&pes(VIDEO, &hevc())).unwrap();
+            collect(&mut demux, &pes(VIDEO, &hevc())).unwrap();
             assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
         }
     }
@@ -989,7 +1040,7 @@ mod tests {
     #[test]
     fn conflicting_map_does_not_commit_or_consume_the_pending_au() {
         let mut demux = MpegPsDemuxer::new();
-        assert!(demux.push(&pes(VIDEO, AVC)).unwrap().is_empty());
+        assert!(collect(&mut demux, &pes(VIDEO, AVC)).unwrap().is_empty());
         let map = ProgramStreamMap::with_streams(
             0,
             vec![
@@ -999,7 +1050,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            demux.push(&map.encode_to_vec().unwrap()),
+            collect(&mut demux, &map.encode_to_vec().unwrap()),
             Err(MpegPsAdapterError::ConflictingStreamType { stream_id: VIDEO })
         ));
         assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
@@ -1013,7 +1064,7 @@ mod tests {
         ] {
             let mut demux = MpegPsDemuxer::new();
             for (data, count) in [(sample, 2), (aud, 0), (delta, 1)] {
-                assert!(demux.push(&pes(VIDEO, data)).unwrap().is_empty());
+                assert!(collect(&mut demux, &pes(VIDEO, data)).unwrap().is_empty());
                 assert_eq!(demux.finish_access_unit().unwrap().len(), count);
             }
         }
@@ -1030,15 +1081,15 @@ mod tests {
             ),
         ] {
             let mut demux = MpegPsDemuxer::new();
-            demux.push(&pes(VIDEO, sample)).unwrap();
+            collect(&mut demux, &pes(VIDEO, sample)).unwrap();
             assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
-            demux.push(&pes(VIDEO, &[])).unwrap();
+            collect(&mut demux, &pes(VIDEO, &[])).unwrap();
             assert!(demux.finish_access_unit().unwrap().is_empty());
             for &header in headers {
                 let unit = [0, 0, 1, header, 1, 0x80];
-                demux.push(&pes(VIDEO, &unit)).unwrap();
+                collect(&mut demux, &pes(VIDEO, &unit)).unwrap();
                 assert!(demux.finish_access_unit().unwrap().is_empty());
-                demux.push(&pes(VIDEO, delta)).unwrap();
+                collect(&mut demux, &pes(VIDEO, delta)).unwrap();
                 assert_eq!(demux.finish_access_unit().unwrap().len(), 1);
             }
         }
@@ -1055,7 +1106,7 @@ mod tests {
             pes(VIDEO, &hevc[10..]),
         ]
         .concat();
-        assert!(demux.push(&wire).unwrap().is_empty());
+        assert!(collect(&mut demux, &wire).unwrap().is_empty());
         let frames = demux.flush_eof().unwrap();
         assert_eq!(frames.len(), 4);
         for (pair, codec) in frames
@@ -1076,16 +1127,20 @@ mod tests {
         let fragment = vec![0x80; MAX_DEMUX_BUFFER_BYTES / 128];
         for _ in 0..64 {
             for sid in [VIDEO, VIDEO + 1] {
-                assert!(demux.push(&pes(sid, &fragment)).unwrap().is_empty());
+                assert!(
+                    collect(&mut demux, &pes(sid, &fragment))
+                        .unwrap()
+                        .is_empty()
+                );
             }
         }
         assert!(matches!(
-            demux.push(&pes(VIDEO + 2, &[1])),
+            collect(&mut demux, &pes(VIDEO + 2, &[1])),
             Err(MpegPsAdapterError::BufferLimitExceeded { len, limit: MAX_DEMUX_BUFFER_BYTES })
             if len == MAX_DEMUX_BUFFER_BYTES + 1
         ));
         demux.reset_partial();
-        demux.push(&pes(VIDEO, AVC)).unwrap();
+        collect(&mut demux, &pes(VIDEO, AVC)).unwrap();
         assert_eq!(demux.flush_eof().unwrap().len(), 2);
     }
 
@@ -1093,24 +1148,74 @@ mod tests {
     fn even_a_failed_program_end_clears_declarations_and_previous_configuration() {
         let mut demux = MpegPsDemuxer::new();
         let map = ProgramStreamMap::with_streams(0, vec![(stream_type::H264, VIDEO)]).unwrap();
-        demux.push(&map.encode_to_vec().unwrap()).unwrap();
-        demux.push(&pes(VIDEO, AVC)).unwrap();
+        collect(&mut demux, &map.encode_to_vec().unwrap()).unwrap();
+        collect(&mut demux, &pes(VIDEO, AVC)).unwrap();
         assert_eq!(demux.finish_access_unit().unwrap().len(), 2);
-        demux.push(&pes(VIDEO, &[0, 0, 1, 0xe5, 1])).unwrap();
+        collect(&mut demux, &pes(VIDEO, &[0, 0, 1, 0xe5, 1])).unwrap();
         assert!(matches!(
-            demux.push(&[0, 0, 1, stream_id::PROGRAM_END]),
+            collect(&mut demux, &[0, 0, 1, stream_id::PROGRAM_END]),
             Err(MpegPsAdapterError::H264(_))
         ));
-        demux.push(&pes(VIDEO, AVC_DELTA)).unwrap();
+        collect(&mut demux, &pes(VIDEO, AVC_DELTA)).unwrap();
         assert!(demux.flush_eof().unwrap().is_empty());
+    }
+
+    const ADTS: &[u8] = &[0xff, 0xf1, 0x4c, 0x80, 0x01, 0x1f, 0xfc, 0x21];
+    const EMPTY_ADTS: &[u8] = &[0xff, 0xf1, 0x4c, 0x80, 0x00, 0xff, 0xfc];
+
+    #[test]
+    fn malformed_second_adts_block_cannot_consume_the_config_or_clock() {
+        let mut demux = MpegPsRecordDemuxer::default();
+        let audio = |payload: Bytes, pts| {
+            PsRecord::Pes(PsPesPacket {
+                stream_id: stream_id::AUDIO_MIN,
+                pes_packet_length: 0,
+                pts_dts_flags: PtsDtsFlags::PtsOnly,
+                pts: Some(Timestamp33::new_masked(pts)),
+                dts: None,
+                payload,
+            })
+        };
+        let broken = audio([ADTS, EMPTY_ADTS].concat().into(), 0);
+        assert!(matches!(demux.push_record(&broken),
+            Err(MpegPsAdapterError::CorruptAdts {offset, ..}) if offset == ADTS.len()));
+        let valid = audio(Bytes::from_static(ADTS), 90_000);
+        let frames = demux.push_record(&valid).unwrap().audio;
+        assert!(matches!(frames.as_slice(), [
+            MediaFrame::AudioConfig {..}, MediaFrame::Audio {frame_info, ..}
+        ] if frame_info.timestamp_nano == 0));
+        assert!(matches!(
+            demux.push_record(&valid).unwrap().audio.as_slice(),
+            [MediaFrame::Audio { .. }]
+        ));
+    }
+
+    #[test]
+    fn an_error_preserves_the_complete_pes_prefix_at_every_input_split() {
+        let valid = pes(stream_id::AUDIO_MIN, ADTS);
+        let invalid = pes(stream_id::AUDIO_MIN, EMPTY_ADTS);
+        let chunk = [valid.as_slice(), &invalid].concat();
+        for split in 0..chunk.len() {
+            let mut demux = MpegPsDemuxer::new();
+            let mut out = Vec::new();
+            demux.push(&chunk[..split], &mut out).unwrap();
+            assert!(matches!(
+                demux.push(&chunk[split..], &mut out),
+                Err(MpegPsAdapterError::CorruptAdts { offset: 0, .. })
+            ));
+            assert!(matches!(out.as_slice(), [
+                MediaFrame::AudioConfig { .. }, MediaFrame::Audio { payload, .. }
+            ] if payload.as_ref() == [0x21]));
+            demux.push(&valid, &mut out).unwrap();
+            assert!(matches!(out[2..], [MediaFrame::Audio { .. }]));
+        }
     }
 
     #[test]
     fn adts_with_header_only_is_not_an_audio_sample() {
-        let header = [0xff, 0xf1, 0x4c, 0x80, 0x00, 0xff, 0xfc];
         let mut demux = MpegPsDemuxer::new();
         assert!(matches!(
-            demux.push(&pes(stream_id::AUDIO_MIN, &header)),
+            collect(&mut demux, &pes(stream_id::AUDIO_MIN, EMPTY_ADTS)),
             Err(MpegPsAdapterError::CorruptAdts { offset: 0, .. })
         ));
     }
@@ -1119,7 +1224,7 @@ mod tests {
     fn contradictory_input_invalidates_the_mapless_codec_until_a_new_sps() {
         let mut demux = MpegPsDemuxer::new();
         for (data, count) in [(AVC, 2), (&[0, 0, 1, 0xb3, 1], 0), (AVC_DELTA, 0), (AVC, 2)] {
-            assert!(demux.push(&pes(VIDEO, data)).unwrap().is_empty());
+            assert!(collect(&mut demux, &pes(VIDEO, data)).unwrap().is_empty());
             assert_eq!(demux.finish_access_unit().unwrap().len(), count);
         }
     }
@@ -1132,8 +1237,8 @@ mod tests {
         ] {
             let mut demux = MpegPsDemuxer::new();
             let psm = ProgramStreamMap::with_streams(1, vec![(kind, VIDEO)]).unwrap();
-            demux.push(&psm.encode_to_vec().unwrap()).unwrap();
-            demux.push(&pes(VIDEO, data)).unwrap();
+            collect(&mut demux, &psm.encode_to_vec().unwrap()).unwrap();
+            collect(&mut demux, &pes(VIDEO, data)).unwrap();
             let error = demux.flush_eof().unwrap_err();
             assert!(matches!(
                 (kind, error),
@@ -1144,11 +1249,29 @@ mod tests {
     }
 
     #[test]
+    fn byte_stream_recovers_from_garbage_and_an_impossible_map_at_every_split() {
+        let junk = [0xff, 0, 0, 1, stream_id::PROGRAM_STREAM_MAP, 0xff, 0xff];
+        let valid = pes(stream_id::AUDIO_MIN, ADTS);
+        let bytes = [junk.as_slice(), &valid].concat();
+        for cut in 0..=bytes.len() {
+            let mut demux = MpegPsDemuxer::new();
+            let mut out = Vec::new();
+            demux.push(&bytes[..cut], &mut out).unwrap();
+            demux.push(&bytes[cut..], &mut out).unwrap();
+            assert!(matches!(
+                out.as_slice(),
+                [MediaFrame::AudioConfig { .. }, MediaFrame::Audio { .. }]
+            ));
+            assert!(demux.flush_eof().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn resync_limit_persists_across_multiple_push_calls() {
         let mut demux = MpegPsDemuxer::new();
         let chunk = vec![0xAAu8; 32 * 1024 + 1024];
-        assert!(demux.push(&chunk).unwrap().is_empty());
-        let err = demux.push(&chunk).unwrap_err();
+        assert!(collect(&mut demux, &chunk).unwrap().is_empty());
+        let err = collect(&mut demux, &chunk).unwrap_err();
         assert!(matches!(
             err,
             MpegPsAdapterError::ResyncLimitExceeded { .. }
