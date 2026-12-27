@@ -447,21 +447,24 @@ fn replayed_or_invalid_srtp_packet_is_dropped_without_closing_session() {
 
 #[test]
 fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
-    use client_utils::tap::{TapRtpAdmission, TapRtxSkip};
+    use client_utils::tap::{TapDir, TapRtpAdmission, TapRtxSkip, TapTransportKind};
     use rtp_formats::{
         codec::rtx::wrap_rtx_packet, header::RtpHeaderBuilder, packet::RtpTrivialPacket,
     };
+    use webrtc_proto::peer::ReceivedMedia;
+    use wire_codec::WireEncode;
 
     let tap = MemoryTap::new();
     let WhepPair {
         mut cli_engine,
+        srv_addr,
         now,
         ..
     } = connect_whep(1200, true, tap.clone());
     let video = cli_engine.negotiated().video.as_ref().unwrap();
     let (local, ssrc, pt) = (
         video.ssrc,
-        video.remote_ssrc.unwrap_or(7),
+        video.remote_ssrc.expect("negotiated video source"),
         video.payload_type,
     );
     let rtx = video.rtx.unwrap();
@@ -478,62 +481,82 @@ fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
         wrap_rtx_packet(
             packet,
             rtx.payload_type.try_into().unwrap(),
-            rtx.remote_ssrc.unwrap_or(8),
+            rtx.remote_ssrc.unwrap_or_else(|| ssrc.wrapping_add(1)),
             seq,
         )
+    };
+    // Exercise the actual decrypted ingress, including the remote SSRC's
+    // loss detector, PT-based RTX routing and the session's unit allocator.
+    let feed = |engine: &mut WebRtcClientEngine<MemoryTap>, now, packet: RtpTrivialPacket| {
+        let raw = packet.encode_to_bytes().unwrap();
+        engine
+            .handle_media(
+                now,
+                ReceivedMedia {
+                    transport_id: TransportId::UdpV4,
+                    src_addr: srv_addr,
+                    raw_len: raw.len(),
+                    is_rtcp: false,
+                    plaintext: Ok(raw.to_vec()),
+                },
+            )
+            .unwrap();
     };
     // One valid VP8 keyframe in three fragments. A duplicate of 12 is
     // decapsulated before the true repair of 11, and another 11 arrives late.
     let first = packet(10, 100, false, &[0x10, 0x10, 0, 0, 0x9d, 1, 0x2a]);
     let middle = packet(11, 100, false, &[0, 0x40, 1, 0xf0, 0]);
     let end = packet(12, 100, true, &[0, 0x42, 0x42, 0x42, 0x42]);
-    for (id, is_rtx, pkt) in [
-        (100, false, first),
-        (101, false, end.clone()),
-        (102, true, repair(&end, 50)),
-        (103, true, repair(&middle, 51)),
-        (104, true, repair(&middle, 52)),
+    for pkt in [
+        first,
+        end.clone(),
+        repair(&end, 50),
+        repair(&middle, 51),
+        repair(&middle, 52),
     ] {
-        cli_engine
-            .handle_incoming_whep_rtp(now, pkt, is_rtx, TapUnitId(id))
-            .unwrap();
+        feed(&mut cli_engine, now, pkt);
     }
 
     // Time out 13. The loss detector can still mark its later RTX repaired
     // while the ordered stream has already released 14.
     let single = [0x10, 0x10, 0, 0, 0x9d, 1, 0x2a, 0x40, 1, 0xf0, 0, 0x42];
-    cli_engine
-        .handle_incoming_whep_rtp(now, packet(14, 200, true, &single), false, TapUnitId(105))
-        .unwrap();
+    feed(&mut cli_engine, now, packet(14, 200, true, &single));
     let deadline = cli_engine.media_deadline().expect("gap watchdog");
     cli_engine.poll_watchdogs(deadline).unwrap();
     let late = repair(&packet(13, 200, true, &single), 53);
-    cli_engine
-        .handle_incoming_whep_rtp(deadline, late, true, TapUnitId(106))
-        .unwrap();
+    feed(&mut cli_engine, deadline, late);
     // 15 passes the reorder window, but a VP8 continuation without a start
     // never contributes to 16, even when the timestamp is reused.
     let orphan = repair(&packet(15, 300, true, &[0, 0x42]), 54);
-    cli_engine
-        .handle_incoming_whep_rtp(deadline, orphan, true, TapUnitId(107))
-        .unwrap();
-    cli_engine
-        .handle_incoming_whep_rtp(
-            deadline,
-            packet(16, 300, true, &single),
-            false,
-            TapUnitId(108),
-        )
-        .unwrap();
-    for (id, payload) in [(109, &[][..]), (110, &[0x42][..])] {
-        let mut skipped = repair(&middle, id);
+    feed(&mut cli_engine, deadline, orphan);
+    feed(&mut cli_engine, deadline, packet(16, 300, true, &single));
+    // An OSN without a media body is an RTX probe. One byte cannot hold the OSN.
+    for (seq, payload) in [(55, &[0, 11][..]), (56, &[0x42][..])] {
+        let mut skipped = repair(&middle, seq);
         skipped.payload = Bytes::copy_from_slice(payload);
-        cli_engine
-            .handle_incoming_whep_rtp(deadline, skipped, true, TapUnitId(u64::from(id)))
-            .unwrap();
+        feed(&mut cli_engine, deadline, skipped);
     }
 
     let events = tap.snapshot();
+    let inputs = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::TransportUnit {
+                id,
+                direction: TapDir::Rx,
+                kind: TapTransportKind::Rtp { .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(inputs.len(), 11);
+    let arrival = |unit: &TapUnitId| {
+        inputs
+            .iter()
+            .position(|id| id == unit)
+            .expect("observed datagram")
+    };
     let mut gaps = Vec::new();
     let mut recovered = Vec::new();
     let mut skipped = Vec::new();
@@ -546,7 +569,7 @@ fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
                 expected_seq,
                 actual_seq,
             }) => {
-                gaps.push((source.unit.0, *expected_seq, *actual_seq));
+                gaps.push((arrival(&source.unit), *expected_seq, *actual_seq));
             }
             TapEvent::Qos(TapQosEvent::RtxRecovered {
                 source,
@@ -554,10 +577,10 @@ fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
                 repaired_gap,
                 ..
             }) => {
-                recovered.push((source.unit.0, *recovered_seq, *repaired_gap));
+                recovered.push((arrival(&source.unit), *recovered_seq, *repaired_gap));
             }
             TapEvent::Qos(TapQosEvent::RtxSkipped { source, reason, .. }) => {
-                skipped.push((source.unit.0, *reason));
+                skipped.push((arrival(&source.unit), *reason));
             }
             TapEvent::Qos(TapQosEvent::RtpAdmission {
                 source,
@@ -566,8 +589,8 @@ fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
             }) => {
                 assert_eq!(source.media_ssrc, Some(ssrc));
                 assert_eq!(source.track_key, u64::from(local));
-                assert_eq!(source.generation, Some(TapUnitId(100)));
-                admissions.push((source.unit.0, *seq, *decision));
+                assert_eq!(source.generation, Some(inputs[0]));
+                admissions.push((arrival(&source.unit), *seq, *decision));
             }
             TapEvent::Qos(TapQosEvent::FrameLineage {
                 units,
@@ -576,45 +599,42 @@ fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
                 ..
             }) => {
                 assert_eq!(*missing_fragments, 0);
-                contributors.push(units.iter().map(|id| id.0).collect::<Vec<_>>());
+                contributors.push(units.iter().map(arrival).collect::<Vec<_>>());
             }
             _ => {}
         }
     }
-    assert_eq!(gaps, [(101, 11, 12), (105, 13, 14)]);
+    assert_eq!(gaps, [(1, 11, 12), (5, 13, 14)]);
     assert_eq!(
         recovered,
         [
-            (102, 12, false),
-            (103, 11, true),
-            (104, 11, false),
-            (106, 13, true),
-            (107, 15, false)
+            (2, 12, false),
+            (3, 11, true),
+            (4, 11, false),
+            (6, 13, true),
+            (7, 15, false)
         ]
     );
     assert_eq!(
         skipped,
-        [
-            (109, TapRtxSkip::PaddingProbe),
-            (110, TapRtxSkip::Malformed)
-        ]
+        [(9, TapRtxSkip::PaddingProbe), (10, TapRtxSkip::Malformed)]
     );
     use TapRtpAdmission::{Accepted, AlreadyBuffered, BehindWindow};
     assert_eq!(
         admissions,
         [
-            (100, 10, Accepted),
-            (101, 12, Accepted),
-            (102, 12, AlreadyBuffered),
-            (103, 11, Accepted),
-            (104, 11, BehindWindow),
-            (105, 14, Accepted),
-            (106, 13, BehindWindow),
-            (107, 15, Accepted),
-            (108, 16, Accepted),
+            (0, 10, Accepted),
+            (1, 12, Accepted),
+            (2, 12, AlreadyBuffered),
+            (3, 11, Accepted),
+            (4, 11, BehindWindow),
+            (5, 14, Accepted),
+            (6, 13, BehindWindow),
+            (7, 15, Accepted),
+            (8, 16, Accepted),
         ]
     );
-    assert_eq!(contributors, [vec![100, 103, 101], vec![105], vec![108]]);
+    assert_eq!(contributors, [vec![0, 3, 1], vec![5], vec![8]]);
 }
 
 #[test]
@@ -682,9 +702,13 @@ fn rtp_receive_untagged_repair_and_failed_ingest_do_not_create_false_links() {
         })
         .collect::<Vec<_>>();
     assert_eq!(gaps, [(73, 13, 14)]);
-    assert!(events.iter().any(|(_, event)| matches!(event,
-        TapEvent::Qos(TapQosEvent::RtpAdmission {source, seq:13, decision:TapRtpAdmission::IngestFailed})
-            if source.unit == TapUnitId(72) && source.generation == Some(TapUnitId(70))
+    assert!(events.iter().any(|(_, event)| matches!(
+        event,
+        TapEvent::Qos(TapQosEvent::RtpAdmission {
+            source,
+            seq: 13,
+            decision: TapRtpAdmission::IngestFailed,
+        }) if source.unit == TapUnitId(72) && source.generation == Some(TapUnitId(70))
     )));
 }
 
