@@ -17,10 +17,10 @@ use crate::raw_data_block::RawDataBlockUnit;
 // long sine window, global gain 180, one band, no tools or deltas.
 const SINGLE: &[u8] = &[0x01, 0x68, 0x00, 0x84, 0x21, 0x0e];
 
-fn config(layout: u8, small: bool) -> LcConfig {
+fn config(layout: u8, small: bool) -> AacCoreConfig {
     let asc =
         AudioSpecificConfig::parse(&[0x11, 0x80 | layout << 3 | u8::from(small) << 2]).unwrap();
-    LcConfig::try_from(&asc).unwrap()
+    AacCoreConfig::try_from(&asc).unwrap()
 }
 
 fn put(b: &mut MsbBitWriter, width: u32, value: u64) {
@@ -299,6 +299,484 @@ fn analytic_single_line_matches_both_long_transforms_and_overlap() {
     }
 }
 
+// The same single spectral line as SINGLE in a configured LD SCE.
+// Tag, gain, long-window ICS, one band, no tools, tuple 67 and padding.
+// There is no 3-bit syntactic element ID before the tag or terminator.
+const LD_SINE: [u8; 6] = [0x0b, 0x40, 0x04, 0x21, 0x08, 0];
+const LD_LOW_OVERLAP: [u8; 6] = [0x0b, 0x41, 0x04, 0x21, 0x08, 0];
+
+#[test]
+fn ld_ramps_and_shape_changes_match_the_single_line_transform() {
+    for (frame_byte, n) in [(0x89, 512usize), (0x8d, 480)] {
+        let asc = AudioSpecificConfig::parse(&[0xb9, frame_byte, 0]).unwrap();
+        let config = AacCoreConfig::try_from(&asc).unwrap();
+        assert_eq!(config.samples_per_frame(), n);
+        let mut decoder = Decoder::new(config);
+        let mut previous = vec![0.; n];
+        let mut last_low = false;
+        for low in [false, true, true, false] {
+            let bytes = if low { LD_LOW_OVERLAP } else { LD_SINE };
+            let decoded = decoder
+                .decode_inspected(Bytes::copy_from_slice(&bytes))
+                .unwrap();
+            assert_eq!(decoded.profile, OutputProfile::Ld);
+            assert_eq!(decoded.first_element, "SCE");
+            let tree = decoded.tree.unwrap();
+            check_tree(&tree, bytes.len());
+            let ch = &decoded.channels[0];
+            assert_eq!(ch.header_bits, 0..4);
+            assert_eq!(ch.bands[0].bits, 36..41);
+            assert_eq!(&ch.quantized[..4], &[1, 0, 0, 0]);
+            assert!(tree.find_by_path("id_syn_ele").is_none());
+            let shape = tree.find_by_path("ics_info.window_shape").unwrap();
+            assert_eq!(shape.span.start, BitPos::new(1, 7));
+            assert_eq!(
+                shape.value_info().unwrap().label,
+                if low { "LowOverlap" } else { "Sine" }
+            );
+            let mut tail = Vec::with_capacity(n);
+            for i in 0..2 * n {
+                let angle = (i as f64 + 0.5) * PI / (2 * n) as f64;
+                let sample = (angle + PI * 0.25).cos() * 32. / n as f64;
+                let rising = i.min(2 * n - 1 - i);
+                let phase = (rising as f64 + 0.5) / n as f64;
+                let low_overlap = if i < n { last_low } else { low };
+                let phase = if low_overlap {
+                    (4. * phase - 1.5).clamp(0., 1.)
+                } else {
+                    phase
+                };
+                let windowed = (sample * (PI * 0.5 * phase).sin()) as f32;
+                assert!((ch.windowed[i] - windowed).abs() < 1e-8, "{n} {i}");
+                if i < n {
+                    assert!((decoded.pcm[i] - previous[i] - windowed).abs() < 2e-8);
+                } else {
+                    tail.push(windowed);
+                }
+            }
+            previous = tail;
+            last_low = low;
+        }
+    }
+}
+
+#[test]
+fn ld_authoritative_config_limits_shallow_framing_and_synthesis() {
+    use crate::{
+        mpeg4_configuration::audio_specific_config::{
+            SpecificConfig, sampling_frequency_index::SamplingFrequencyIndex,
+        },
+        raw_data_block::LdFirstElement,
+    };
+    let stereo = AudioSpecificConfig::parse(&[0xb9, 0x91, 0]).unwrap();
+    assert_eq!(
+        LdFirstElement::from_config(&stereo),
+        Some(LdFirstElement::Pair)
+    );
+    let unsupported = |asc: &AudioSpecificConfig, expected| {
+        assert_eq!(AacCoreConfig::try_from(asc), Err(expected));
+        assert_eq!(LdFirstElement::from_config(asc), None);
+    };
+    for layout in [0, 13, 14] {
+        let mut config = stereo.clone();
+        config.channel_configuration = layout;
+        unsupported(&config, AacCoreConfigError::Channels(layout));
+    }
+    for protection in 1..=3 {
+        let mut config = stereo.clone();
+        config.ep_config.as_mut().unwrap().ep_config = protection;
+        unsupported(&config, AacCoreConfigError::ErrorProtection);
+    }
+    for flag in [0x80, 0x40, 0x20] {
+        let config = AudioSpecificConfig::parse(&[0xb9, 0x91, flag]).unwrap();
+        unsupported(&config, AacCoreConfigError::ErrorProtection);
+    }
+    let mut dependent = stereo.clone();
+    let SpecificConfig::Ga(ga) = &mut dependent.specific_config else {
+        unreachable!()
+    };
+    ga.depends_on_core_coder = true;
+    ga.core_coder_delay = Some(512);
+    unsupported(&dependent, AacCoreConfigError::CoreCoder);
+    for ps in [0, 1] {
+        let mut config = stereo.clone();
+        config.sbr_present_flag = 1;
+        config.ps_present_flag = ps;
+        config.extension_sampling_frequency_index = Some(SamplingFrequencyIndex::F96000);
+        unsupported(&config, AacCoreConfigError::Profile);
+    }
+    for hz in [96_000, 16_000, 8_000] {
+        let mut config = stereo.clone();
+        config.sampling_frequency_index =
+            SamplingFrequencyIndex::get_sampling_frequency_index(hz).unwrap();
+        assert_eq!(
+            AacCoreConfig::try_from(&config),
+            Err(AacCoreConfigError::SampleRate)
+        );
+        assert_eq!(
+            LdFirstElement::from_config(&config),
+            Some(LdFirstElement::Pair)
+        );
+    }
+}
+
+#[test]
+fn ld_pair_header_and_tns_payload_use_physical_bit_offsets() {
+    use crate::raw_data_block::{LdBlockPrefix, LdFirstElement};
+    use wire_codec::WireDecodeWith;
+    let first = LdFirstElement::Pair;
+    let bytes = Bytes::from_static(&[0x28, 0x00, 0x19, 0x03, 0x20]);
+    let report = LdBlockPrefix::inspect_bytes_with(bytes.clone(), first);
+    assert_eq!(
+        report.parsed.unwrap(),
+        LdBlockPrefix::decode_with_exact(bytes.clone(), first).unwrap()
+    );
+    check_tree(&report.tree, bytes.len());
+    for (field, from, to) in [
+        ("element_instance_tag", 0, 4),
+        ("common_window", 4, 5),
+        ("element_data_prefix", 5, 8),
+        ("coded_data", 8, 40),
+    ] {
+        let node = report.tree.find_by_path(field).unwrap();
+        assert_eq!(node.span.start, BitPos::new(from / 8, (from % 8) as u8));
+        assert_eq!(node.span.end, BitPos::new(to / 8, (to % 8) as u8));
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+    // One 3-bit TNS coefficient. ER gain_control_data_present is signalled
+    // between tns_data_present and the actual two-bit n_filt.
+    let mut decoder = Decoder::new(
+        AacCoreConfig::try_from(&AudioSpecificConfig::parse(&[0xb9, 0x89, 0]).unwrap()).unwrap(),
+    );
+    let tns = Bytes::from_static(&[0x0b, 0x40, 0x04, 0x21, 0x25, 0x20, 0x43, 0x00]);
+    let frame = decoder.decode_inspected(tns.clone()).unwrap();
+    let tree = frame.tree.unwrap();
+    check_tree(&tree, tns.len());
+    for (name, bit) in [
+        ("tns_data_present", 2),
+        ("gain_control_data_present", 3),
+        ("n_filt", 4),
+    ] {
+        let node = tree.find_by_path(name).unwrap();
+        assert_eq!(node.span.start, BitPos::new(4, bit));
+        assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+    }
+    assert_eq!(frame.channels[0].tns_filters[0].bits, 39..55);
+    assert_eq!(frame.channels[0].bands[0].bits, 55..60);
+
+    // Configuration 6 contains two CPEs. Duplicate pair tag 2 starts at bit 66.
+    let asc = AudioSpecificConfig::parse(&[0xb9, 0xb1, 0]).unwrap();
+    let result =
+        Decoder::new(AacCoreConfig::try_from(&asc).unwrap()).decode_pcm(Bytes::from_static(&[
+            0x36, 0x40, 0x00, 0x0a, 0x00, 0x06, 0x40, 0xc8, 0x0a, 0x00, 0x06, 0x40, 0xc8, 0x0d,
+            0x90, 0x00, 0x00,
+        ]));
+    assert!(
+        matches!(
+            result,
+            Err(DecodeError::Invalid {
+                field: "element_instance_tag",
+                bit: 66,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn ld_extension_payload_precedes_byte_alignment_without_a_fill_header() {
+    // FDK-AAC CBR silence with the repeating 0xA5 run shortened to one
+    // byte. The first extension starts three bits into the fifth byte.
+    let data = Bytes::from_static(&[0x0a, 0x00, 0x14, 0x05, 0x02, 0x14, 0xa0]);
+    let asc = AudioSpecificConfig::parse(&[0xb9, 0x89, 0]).unwrap();
+    let mut decoder = Decoder::try_new(&asc).unwrap();
+    let frame = decoder.decode_inspected(data.clone()).unwrap();
+    assert_eq!(
+        frame.extensions,
+        [ExtensionPayload {
+            extension_type: ExtensionType::FillData,
+            bits: 35..51,
+        }]
+    );
+    assert!(frame.pcm.iter().all(|v| *v == 0.));
+    let tree = frame.tree.unwrap();
+    check_tree(&tree, data.len());
+    assert!(tree.find_by_path("fill_element").is_none());
+    for (path, from, to) in [
+        ("extension_type", 35, 39),
+        ("fill_nibble", 39, 43),
+        ("fill_byte", 43, 51),
+        ("byte_alignment", 51, 56),
+    ] {
+        let position = |i: u32| BitPos::new(i / 8, (i % 8) as u8);
+        let node = tree.find_by_path(path).unwrap();
+        assert_eq!(
+            (node.span.start, node.span.end),
+            (position(from), position(to))
+        );
+        assert_eq!(tree.node_at_bit(position(to - 1)), BitHit::Node(node.id));
+    }
+    // A self-delimiting DRC payload can precede the final fill. Neither
+    // has a FIL count or an ID, and both retain their own type field.
+    let tail = Bytes::from_static(&[0x0b, 0x40, 0x04, 0x21, 0x08, 0x58, 0x00, 0x08, 0x52, 0x80]);
+    let multiple = decoder.decode_inspected(tail.clone()).unwrap();
+    assert_eq!(
+        multiple.extensions,
+        [
+            ExtensionPayload {
+                extension_type: ExtensionType::DynamicRange,
+                bits: 41..57
+            },
+            ExtensionPayload {
+                extension_type: ExtensionType::FillData,
+                bits: 57..73
+            },
+        ]
+    );
+    check_tree(&multiple.tree.unwrap(), tail.len());
+    for (field, bit) in [("fill_nibble", 39usize), ("fill_byte", 43)] {
+        let mut bad = data.to_vec();
+        bad[bit / 8] ^= 0x80 >> (bit % 8);
+        let error = decoder.decode_pcm(bad.clone().into()).unwrap_err();
+        let report = decoder.inspect(bad.into());
+        assert_eq!(error.to_string(), report.parsed.unwrap_err().to_string());
+        assert!(
+            matches!(error, DecodeError::Invalid {field: name, bit: offset,..} if name == field && bit==offset)
+        );
+        assert_eq!(
+            report.tree.find_by_path(field).unwrap().status,
+            NodeStatus::Invalid
+        );
+    }
+}
+
+#[test]
+fn unsupported_core_and_tools_take_precedence_over_a_missing_band_table() {
+    use crate::mpeg4_configuration::audio_specific_config::{
+        SpecificConfig, audio_object_type::AudioObjectType,
+        sampling_frequency_index::SamplingFrequencyIndex,
+    };
+    for header in [&[0xb9, 0x91, 0][..], &[0x11, 0x90]] {
+        let mut asc = AudioSpecificConfig::parse(header).unwrap();
+        asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
+        asc.sampling_frequency = Some(44_000);
+        assert_eq!(
+            AacCoreConfig::try_from(&asc),
+            Err(AacCoreConfigError::SampleRate)
+        );
+        if let Some(ep) = &mut asc.ep_config {
+            ep.ep_config = 1;
+            assert_eq!(
+                AacCoreConfig::try_from(&asc),
+                Err(AacCoreConfigError::ErrorProtection)
+            );
+            asc.ep_config.as_mut().unwrap().ep_config = 0;
+        }
+        let SpecificConfig::Ga(ga) = &mut asc.specific_config else {
+            unreachable!()
+        };
+        ga.depends_on_core_coder = true;
+        ga.core_coder_delay = Some(512);
+        assert_eq!(
+            AacCoreConfig::try_from(&asc),
+            Err(AacCoreConfigError::CoreCoder)
+        );
+        asc.audio_object_type = AudioObjectType::AACMain;
+        assert_eq!(
+            AacCoreConfig::try_from(&asc),
+            Err(AacCoreConfigError::Profile)
+        );
+    }
+}
+
+#[test]
+fn ld_tail_budget_preserves_field_starts_and_reserved_extension_codes() {
+    use wire_codec::ValueStatus;
+    // Pair consumes exactly 40 bits. A complete trailing octet is an
+    // extension, while the seven residual bits after LD_SINE are not.
+    let stereo = AudioSpecificConfig::parse(&[0xb9, 0x91, 0]).unwrap();
+    let mut pair = Decoder::try_new(&stereo).unwrap();
+    let mut data = vec![0x28, 0, 0x19, 3, 0x20];
+    for has_fill in [false, true] {
+        if has_fill {
+            data.push(0x10);
+        }
+        let frame = pair.decode_inspected(data.clone().into()).unwrap();
+        let tree = frame.tree.unwrap();
+        check_tree(&tree, data.len());
+        assert!(tree.find_by_path("byte_alignment").is_none());
+        assert_eq!(frame.extensions.len(), usize::from(has_fill));
+        if has_fill {
+            assert_eq!(frame.extensions[0].extension_type, ExtensionType::FillData);
+            assert_eq!(frame.extensions[0].bits, 40..48);
+        }
+    }
+    let mono = AudioSpecificConfig::parse(&[0xb9, 0x89, 0]).unwrap();
+    let mut decoder = Decoder::try_new(&mono).unwrap();
+    let frame = decoder
+        .decode_inspected(Bytes::from_static(&LD_SINE))
+        .unwrap();
+    assert!(frame.extensions.is_empty());
+    assert_eq!(
+        frame
+            .tree
+            .unwrap()
+            .find_by_path("byte_alignment")
+            .unwrap()
+            .span
+            .wire_bits(),
+        7
+    );
+    let append = |octet: u8| {
+        let mut bytes = LD_SINE.to_vec();
+        bytes[5] |= octet >> 1;
+        bytes.push(octet << 7);
+        Bytes::from(bytes)
+    };
+    for (octet, signal, field, bit) in [
+        (0xb8, "pce_tag_present", "pce_instance_tag", 46),
+        (0xb4, "excluded_chns_present", "exclude_mask", 47),
+        (0xb2, "drc_bands_present", "drc_band_incr", 48),
+        (0xb1, "prog_ref_level_present", "prog_ref_level", 49),
+    ] {
+        let bytes = append(octet);
+        let report = decoder.inspect(bytes.clone());
+        let error = decoder.decode_pcm(bytes).unwrap_err();
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        assert!(matches!(error,DecodeError::Invalid {field:f,bit:b,..} if f==field && b==bit));
+        let node = report.tree.find_by_path(signal).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(
+            node.span.end,
+            BitPos::new((bit / 8) as u32, (bit % 8) as u8)
+        );
+        assert!(!report.tree.diagnostics.is_empty());
+    }
+    for code in [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15] {
+        let bytes = append(code << 4);
+        let report = decoder.inspect(bytes.clone());
+        let error = decoder.decode_pcm(bytes).unwrap_err();
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        let field = report.tree.find_by_path("extension_type").unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        let info = field.value_info().unwrap();
+        let reserved = matches!(code, 5..=8 | 15);
+        assert_eq!(
+            info.status,
+            if reserved {
+                ValueStatus::Reserved
+            } else {
+                ValueStatus::Assigned
+            }
+        );
+        assert!(matches!(error,DecodeError::Unsupported{bit:41,tool} if tool==info.label));
+    }
+}
+
+#[test]
+fn ld_wire_boundaries_disallow_short_windows_and_preserve_overlap_on_failure() {
+    use crate::raw_data_block::{LdBlockPrefix, LdFirstElement};
+    use wire_codec::WireDecodeWith;
+    let asc = AudioSpecificConfig::parse(&[0xb9, 0x89, 0]).unwrap();
+    let config = AacCoreConfig::try_from(&asc).unwrap();
+    let first = LdFirstElement::from_config(&asc).unwrap();
+    let bytes = Bytes::from_static(&LD_LOW_OVERLAP);
+    let shallow = LdBlockPrefix::inspect_bytes_with(bytes.clone(), first);
+    check_tree(&shallow.tree, bytes.len());
+    assert!(shallow.tree.find_by_path("common_window").is_none());
+    assert_eq!(
+        shallow.parsed.unwrap(),
+        LdBlockPrefix::decode_with_exact(bytes.clone(), first).unwrap()
+    );
+    let mut decoder = Decoder::new(config);
+    let initial = decoder.decode_inspected(bytes.clone()).unwrap();
+    let tree = initial.tree.unwrap();
+    for report in [&tree, &shallow.tree] {
+        let tag = report.find_by_path("element_instance_tag").unwrap();
+        assert_eq!(tag.value, SyntaxValue::UInt(0));
+        assert_eq!(tag.span.start, BitPos::new(0, 0));
+        assert_eq!(tag.span.end, BitPos::new(0, 4));
+        assert_eq!(report.node_at_bit(BitPos::new(0, 3)), BitHit::Node(tag.id));
+        assert!(RawDataBlockUnit::is_contextual(
+            report.find_by_path("elements").unwrap()
+        ));
+    }
+    for cut in 0..bytes.len() {
+        let mut split = VecDeque::with_capacity(bytes.len());
+        split.resize(bytes.len() - cut, 0);
+        split.extend(&bytes[..cut]);
+        split.drain(..bytes.len() - cut);
+        split.extend(&bytes[cut..]);
+        let mut reader = ByteReader::new(split);
+        let plain = RawDataBlock::decode_wire_with(&mut reader, config).unwrap();
+        assert_eq!(reader.remaining(), 0);
+        assert_eq!(plain.channels[0].bands[0].bits, 36..41);
+        let short = bytes.slice(..cut);
+        let error = decoder.decode_pcm(short.clone()).unwrap_err();
+        assert!(matches!(
+            error,
+            DecodeError::Wire(WireCodecError::UnexpectedEof { .. })
+        ));
+        let report = decoder.inspect(short);
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        assert!(
+            report
+                .tree
+                .nodes
+                .iter()
+                .any(|n| n.status == NodeStatus::Truncated && n.span.end == BitPos::from_byte(cut))
+        );
+    }
+    for (index, mask, path, bit) in [
+        (1, 4, "window_sequence", 13),
+        (2, 2, "predictor_data_present", 22),
+        (4, 0x10, "gain_control_data_present", 35),
+    ] {
+        let mut bad = bytes.to_vec();
+        bad[index] |= mask;
+        let report = decoder.inspect(bad.clone().into());
+        let error = decoder.decode_pcm(bad.into()).unwrap_err();
+        assert_eq!(error.to_string(), report.parsed.unwrap_err().to_string());
+        if path == "predictor_data_present" {
+            assert!(matches!(error, DecodeError::Unsupported { bit: 22, .. }));
+        } else {
+            assert!(matches!(error,DecodeError::Invalid {bit:at,..} if at==bit));
+        }
+        assert_eq!(
+            report.tree.find_by_path(path).unwrap().status,
+            NodeStatus::Invalid
+        );
+    }
+    // A full extra octet starts at bit 41, before the seven alignment
+    // bits. An all-zero EXT_FILL is legal. A data-element extension is
+    // not implemented and must not be mistaken for end padding.
+    let mut extra = bytes.to_vec();
+    extra.push(0);
+    let mut probe = Decoder::new(config);
+    let extended = probe.decode(extra.clone().into()).unwrap();
+    assert_eq!(
+        extended.extensions,
+        [ExtensionPayload {
+            extension_type: ExtensionType::Fill,
+            bits: 41..49
+        }]
+    );
+    extra[5] |= 0x10;
+    assert!(matches!(
+        decoder.decode_pcm(extra.into()),
+        Err(DecodeError::Unsupported { bit: 41, .. })
+    ));
+    let next = decoder.decode(bytes).unwrap();
+    assert_eq!(
+        next.channels[0].overlap,
+        initial.channels[0].windowed[512..]
+    );
+}
+
 fn common_header(b: &mut MsbBitWriter, mask: u64) {
     put(b, 8, 0b0010_0101); // CPE, tag 2, common_window
     put(b, 11, 2); // one long-window band, no prediction
@@ -569,7 +1047,7 @@ fn an_excerpt_can_select_the_missing_left_window_without_altering_subsequent_blo
     block[2] |= 0x20;
     let bytes = Bytes::from(block);
     let mut standard = Decoder::new(config(1, false));
-    let mut capture = Decoder::new(config(1, false)).with_initial_window_shape(WindowShape::Sine);
+    let mut capture = Decoder::new(config(1, false)).with_initial_sine_window();
     let first = standard.decode_pcm(bytes.clone()).unwrap();
     let other = capture.decode_pcm(bytes.clone()).unwrap();
     assert_ne!(first, other);

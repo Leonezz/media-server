@@ -394,7 +394,7 @@ pub(crate) enum AudioIssue {
     #[context]
     #[error("Invalid Opus sequence header")]
     OpusHeader,
-    #[context(from = codec_aac::raw_data_block::LcConfigError, diagnostic)]
+    #[context(from = codec_aac::raw_data_block::AacCoreConfigError, diagnostic)]
     #[error("Unsupported AAC decoder configuration")]
     AacInit,
     #[context]
@@ -471,6 +471,14 @@ impl AudioIssue {
         )
         .with_reason(self.diagnostic());
         let wrap = match &self {
+            Self::AacBackend(source)
+                if matches!(
+                    find_source::<codec_aac::decode::DecodeError>(source),
+                    Some(codec_aac::decode::DecodeError::Unsupported { .. })
+                ) =>
+            {
+                DecodeError::UnsupportedTrack
+            }
             Self::Ac3(source)
                 if matches!(
                     find_source::<codec_ac3::Ac3Error>(source),

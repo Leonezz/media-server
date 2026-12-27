@@ -214,7 +214,7 @@ pub(super) fn render(
     previous: &[Channel],
     mut packets: Vec<Packet>,
     core: &[f32],
-    config: super::LcConfig,
+    config: super::AacCoreConfig,
     pending_header: bool,
     evidence: bool,
 ) -> Result<Output, DecodeError> {
