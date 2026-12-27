@@ -5,6 +5,169 @@ use analyzer_inputs::ingest::elementary::FrameAssembly;
 const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-spatial.vvc");
+const INDEPENDENT: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ols.vvc");
+
+fn delayed_independent() -> Vec<u8> {
+    let mut data = INDEPENDENT.to_vec();
+    // Both SPSs signal a DPB capacity of three with one reorder slot.
+    for i in [48, 407] {
+        assert_eq!(data[i], 0x5f);
+        data[i] = 0xd7;
+    }
+    data
+}
+
+fn spatial_first_au() -> Vec<u8> {
+    // The same OLS, with OPI Htid reduced from 4 to 0.
+    let mut first = SPATIAL[..782].to_vec();
+    assert_eq!(first[13], 0xd5);
+    first[13] = 0xd1;
+    first
+}
+
+fn targets(s: &AnalysisSession) -> Vec<u32> {
+    s.presentation()
+        .displays()
+        .iter()
+        .map(|d| d.target.unwrap().0)
+        .collect()
+}
+
+#[test]
+fn htid_switch_releases_prior_outputs_before_the_new_cvss() {
+    let first = spatial_first_au();
+    let bytes = [SPATIAL, &first].concat();
+    for eob in [false, true] {
+        let s = raw(if eob { with_eob(&bytes) } else { bytes.clone() });
+        let g = s.presentation();
+        assert_eq!(g.pictures().len(), 9);
+        let expected = [1, 5, 4, 6, 3, 8];
+        assert_eq!(targets(&s), expected[..5 + usize::from(eob)]);
+        let frames = assemblies(&s).unwrap().frames();
+        for event in g.displays().iter().take(5) {
+            assert_eq!(event.trigger, g.pictures()[7].producer);
+            let frame = &frames[event.target.unwrap().0 as usize];
+            assert_eq!(s.display_clock_record(event.id), Some(frame.record));
+            assert!(s.display_time(event.id).is_none());
+        }
+        let base = s.picture_references(frames[7].record).unwrap();
+        assert!(base.dpb.before.is_empty());
+        assert!(base.dpb.marking.is_random_access_reset());
+    }
+}
+
+#[test]
+fn independent_ols_switch_preserves_pending_output() {
+    // The new CVS selects layer 3 with the earlier parameter sets.
+    let b = delayed_independent();
+    let bytes = [
+        b.as_slice(),
+        &b[..13],
+        &[0xd1, 0x40],
+        &b[569..755],
+        &b[848..948],
+        &b[1036..],
+    ]
+    .concat();
+    let s = raw(with_eob(&bytes));
+    let g = s.presentation();
+    assert_eq!(g.pictures().len(), 6);
+    assert_eq!(targets(&s), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(g.displays()[2].trigger, g.pictures()[3].producer);
+}
+
+#[test]
+fn an_eob_is_final_even_if_the_next_opi_changes() {
+    let tail = spatial_first_au();
+    let s = raw([with_eob(SPATIAL), with_eob(&tail)].concat());
+    assert_eq!(s.presentation().pictures().len(), 7);
+    assert_eq!(targets(&s), [1, 5, 4, 6, 3]);
+    let issue = s
+        .diagnostics
+        .iter()
+        .find(|i| i.code == "VVC_ASSEMBLY_INVALID")
+        .unwrap();
+    assert_eq!(issue.frame_id, Some(s.frames[35].id));
+    assert!(s.sub_units[35].label.contains(" (assembly:"));
+    assert!(!s.sub_units[34].label.contains(" (assembly:"));
+}
+
+#[test]
+fn invalid_ols_is_attributed_to_the_original_opi_at_the_next_aud_or_eof() {
+    for end in [748, INDEPENDENT.len()] {
+        let mut bytes = INDEPENDENT[..end].to_vec();
+        bytes[13] = 0xe5; // OLS zero excludes the coded layer 3
+        let s = raw(bytes);
+        let issue = s
+            .diagnostics
+            .iter()
+            .find(|i| i.code == "VVC_ASSEMBLY_INVALID")
+            .unwrap();
+        assert_eq!(issue.frame_id, Some(s.frames[1].id));
+        assert_eq!(issue.packet_id, Some(s.packets[1].id));
+        assert!(issue.detail.contains("bytes 11..14"));
+        assert!(s.sub_units[1].label.contains(" (assembly:"));
+        assert!(!s.sub_units[14].label.contains(" (assembly:"));
+        if end > 748 {
+            assert!(!s.sub_units[15].label.contains(" (assembly:"));
+        }
+    }
+}
+
+#[test]
+fn a_rejected_physical_au_does_not_consume_the_next_cvss_delimiter() {
+    let mut broken = INDEPENDENT[..748].to_vec();
+    broken[13] = 0xe5;
+    let s = raw(with_eob(&[broken.as_slice(), ILRP].concat()));
+    assert_eq!(s.presentation().pictures().len(), 6, "{:?}", s.diagnostics);
+    assert_eq!(targets(&s), [1, 3, 5]);
+    assert_eq!(s.diagnostics.len(), 1);
+    assert_eq!(s.diagnostics[0].frame_id, Some(s.frames[1].id));
+    assert_eq!(assemblies(&s).unwrap().frames()[0].group.start, 15);
+}
+
+#[test]
+fn invalid_upper_layer_does_not_release_prior_output_or_link_it_to_a_later_restart() {
+    let b = delayed_independent();
+    let mut broken = ILRP[..562].to_vec();
+    broken[457] = 0x53; // L0 ilrp_idx = 1, with only direct layer 0 available.
+    let bytes = [b.as_slice(), &broken, ILRP].concat();
+    let s = raw(with_eob(&bytes));
+    let g = s.presentation();
+    assert_eq!(g.pictures().len(), 9, "{:?}", s.diagnostics);
+    assert_eq!(targets(&s), [0, 1, 4, 6, 8]);
+    let issue = s
+        .diagnostics
+        .iter()
+        .find(|i| i.code == "VVC_ASSEMBLY_INVALID")
+        .unwrap();
+    assert_eq!(issue.frame_id, Some(s.frames[25 + 11].id));
+}
+
+#[test]
+fn independent_and_layered_readers_exchange_only_output_obligations() {
+    let b = delayed_independent();
+    let independent = [&b[..13], &[0xe5], &b[14..389], &b[748..848], &b[941..1036]].concat();
+    let forward = [b.as_slice(), ILRP].concat();
+    let reverse = [GROUPED, &independent].concat();
+    for (input, first, expected) in [
+        (forward, 3, &[0, 1, 2, 4, 6, 8][..]),
+        (reverse, 6, &[0, 1, 2, 3, 4, 5, 6, 7, 8][..]),
+    ] {
+        let s = raw(with_eob(&input));
+        let g = s.presentation();
+        assert_eq!(g.pictures().len(), 9, "{:?}", s.diagnostics);
+        assert_eq!(targets(&s), expected);
+        assert_eq!(
+            g.displays()[first - 1].trigger,
+            g.pictures()[first].producer
+        );
+        let frames = assemblies(&s).unwrap().frames();
+        let refs = s.picture_references(frames[first].record).unwrap();
+        assert!(refs.dpb.before.is_empty());
+        assert!(refs.dpb.marking.is_random_access_reset());
+    }
+}
 
 fn key(frame: &FrameAssembly) -> (u8, i32) {
     let FrameSyntax::Vvc { layer, poc, .. } = frame.syntax else {

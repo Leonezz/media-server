@@ -3,7 +3,7 @@
 use super::{
     VvcConfig, VvcOperatingPoint, VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType,
     config::{ParameterSets, allocation, nal_bytes, same_vps_content},
-    operating_point::OperatingState,
+    operating_point::{ExternalSelection, OperatingState},
 };
 use crate::{
     VvcApsType, VvcAudPicType, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit,
@@ -542,8 +542,20 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// Apply an external §8.1.1 selection at the next CVS boundary. This
     /// validates a selected stream. It does not discard unselected pictures.
     pub fn with_operating_point(mut self, point: VvcOperatingPoint) -> Self {
-        self.operating.external = Some(point);
+        self.operating.external = ExternalSelection::Exact(point);
         self
+    }
+
+    /// Bind independently declared stream limits (§8.1.1). Missing fields
+    /// retain the normal OPI / VPS derivation. An OPI may further narrow
+    /// the temporal range, but cannot contradict either declaration.
+    pub fn with_operating_limits(
+        mut self,
+        ols_index: Option<u16>,
+        highest_tid: Option<u8>,
+    ) -> VvcCodecResult<Self> {
+        self.operating.external = ExternalSelection::declared(ols_index, highest_tid)?;
+        Ok(self)
     }
 
     /// Discard the incomplete picture, all cached sets and prior sequence state.
@@ -571,16 +583,48 @@ impl<T> VvcAccessUnitAssembler<T> {
                 kind.is_au_prefix(pic.complete())
                     || (kind.is_vcl() && next.picture_header().is_some())
             });
-        if boundary { self.finish() } else { Ok(None) }
+        if boundary {
+            self.finish_access_unit()
+        } else {
+            Ok(None)
+        }
     }
 
-    /// Flush at EOF or a trusted external AU boundary. Successful calls keep
-    /// the parameter sets available for the next picture.
+    /// Finish the bitstream, including inherited OPI restrictions that
+    /// could still have been replaced by a late OPI in the last CVS.
     pub fn finish(&mut self) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.flush().inspect_err(|_| self.reset())
+        let unit = self.finish_access_unit()?;
+        self.operating.finish_cvs().inspect_err(|_| self.reset())?;
+        Ok(unit)
     }
 
-    fn flush(&mut self) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
+    /// Flush a trusted external AU boundary. A PES, RTP marker or container
+    /// sample does not in itself terminate the current coded video sequence.
+    pub fn finish_access_unit(&mut self) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
+        self.finish_access_unit_tracked(Err)
+    }
+
+    /// A new CVS can confirm an earlier unresolved OPI conflict. A
+    /// transport that can report that error against its original source
+    /// may return Ok(()) to continue validating the new AU independently.
+    /// The inherited OPI itself remains applicable until superseded.
+    pub fn finish_access_unit_tracked(
+        &mut self,
+        previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
+    ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
+        self.flush(previous).inspect_err(|_| self.reset())
+    }
+
+    /// A transport can retain the source of a provisional conflict until
+    /// a late OPI resolves it or the end of the CVS confirms the error.
+    pub fn has_pending_opi_conflict(&self) -> bool {
+        self.operating.finish_cvs().is_err()
+    }
+
+    fn flush(
+        &mut self,
+        previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
+    ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
         if self.units.is_empty() {
             return Ok(None);
         }
@@ -595,7 +639,16 @@ impl<T> VvcAccessUnitAssembler<T> {
             start,
             refresh,
             picture.picture_header().ph_recovery_poc_cnt,
+            previous,
         )?;
+        if self.units.last().is_some_and(|(n, _)| {
+            matches!(
+                n.header().nal_unit_type,
+                VvcNaluType::EosNut | VvcNaluType::EobNut
+            )
+        }) {
+            self.operating.finish_cvs()?;
+        }
         let units = self.commit_picture(&picture);
         let position = VvcAssemblyPosition(Arc::new(()));
         Ok(Some(VvcAccessUnit {

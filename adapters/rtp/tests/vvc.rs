@@ -30,19 +30,56 @@ use wire_codec::{WireDecode, WireDecodeWith, WireEncode};
 use yams_diagnostics::find_source;
 
 const VTM: &[u8] = include_bytes!("../../../analyzer/inputs/tests/vtm.vvc");
+const VTM_OLS: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-ols.vvc");
+const VTM_SPATIAL: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-spatial.vvc");
+const VVENC_B: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc");
 const MTU: usize = 48;
 const GAP: Duration = Duration::from_millis(20);
 
 fn pictures() -> Vec<VvcAccessUnit> {
-    let stream = VvcAnnexB::decode_exact(Bytes::from_static(VTM)).unwrap();
+    let pictures = assemble(VTM);
+    assert_eq!(pictures.len(), 3);
+    pictures
+}
+
+fn assemble(bytes: &'static [u8]) -> Vec<VvcAccessUnit> {
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(bytes)).unwrap();
     let mut assembler = VvcAccessUnitAssembler::default();
     let mut pictures = Vec::new();
     for record in stream.units() {
         pictures.extend(assembler.push(record.nal.clone(), ()).unwrap());
     }
     pictures.extend(assembler.finish().unwrap());
-    assert_eq!(pictures.len(), 3);
     pictures
+}
+
+fn projected(bytes: &'static [u8], ols: u16, tid: u8) -> Vec<VvcAccessUnit> {
+    use codec_vvc::access::{VvcAccessUnitSplitter, VvcLayerSurvey, VvcOperatingPoint};
+
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(bytes)).unwrap();
+    let mut survey = VvcLayerSurvey::default();
+    let mut splitter = VvcAccessUnitSplitter::default();
+    let mut physical = Vec::new();
+    for record in stream.units() {
+        survey.observe(record.nal.header());
+        physical.extend(splitter.push(record.nal.clone(), ()).unwrap());
+    }
+    physical.extend(splitter.finish().unwrap());
+    let point = VvcOperatingPoint::try_new(ols, tid).unwrap();
+    let plan = survey.select_ols(&physical[0], Some(point), None).unwrap();
+    let mut reader = VvcAccessUnitAssembler::default();
+    let mut pictures = Vec::new();
+    for au in physical {
+        for (nal, _) in plan.extract_au(au).unwrap() {
+            pictures.extend(reader.push(nal, ()).unwrap());
+        }
+    }
+    pictures.extend(reader.finish().unwrap());
+    pictures
+}
+
+fn declared_track(params: &RtpVvcFmtp) -> RtpTrackSpec {
+    RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, Some(&params.to_string())).unwrap()
 }
 
 fn receiver(spec: &RtpTrackSpec) -> RtpIngestTrackEngine {
@@ -1344,7 +1381,8 @@ fn interleaved_large_release_resumes_without_new_input_in_live_and_eof_batches()
 
 #[test]
 fn declarative_fmtp_ignores_receiver_limits_but_not_ssrc_specific_parameter_sets() {
-    const DECLARATION: &str = "profile-id=1;level-id=51;max-fps=3000";
+    const DECLARATION: &str = "profile-id=1;level-id=51;sprop-sublayer-id=0;recv-sublayer-id=6;recv-ols-id=256;max-recv-level-id=16;max-lsr=1;max-fps=3000;depack-buf-cap=1";
+    assert!(RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, Some(DECLARATION)).is_err());
     let select = |offers: &str, attrs: &str| {
         let sdp = Sdp::reader()
             .read_from(&format!(
@@ -1397,6 +1435,437 @@ fn declarative_fmtp_ignores_receiver_limits_but_not_ssrc_specific_parameter_sets
         .unwrap();
     assert_eq!(fallback.map.payload_type, 118);
     assert!(fallback.fmtp.is_none());
+}
+
+#[test]
+fn selected_independent_vtm_ols_and_slice_first_share_the_wire_declaration() {
+    for (input, ols, tid, layer, count) in [(VTM_OLS, 1, 0, 3, 3), (VTM_SPATIAL, 0, 4, 0, 5)] {
+        let pictures = projected(input, ols, tid);
+        assert_eq!(pictures.len(), count);
+        let cfg = pictures[0].config();
+        assert_eq!(cfg.layer_id().get(), layer);
+        for order in [
+            VvcSendMode::IN_ORDER,
+            VvcSendMode::slice_first(1 << 16).unwrap(),
+        ] {
+            let mode = order
+                .with_ols_id(ols)
+                .unwrap()
+                .with_sublayer_id(tid)
+                .unwrap();
+            let params = RtpVvcFmtp::from_config(cfg, mode).unwrap();
+            assert_eq!(params.sprop_ols_id, Some(ols));
+            assert_eq!(params.sprop_sublayer_id, Some(tid));
+            assert_eq!(params.sprop_vps.as_slice(), [cfg.vps().unwrap().clone()]);
+            assert_eq!(
+                params.declarative_binding().unwrap().send_mode().unwrap(),
+                mode
+            );
+            let spec = declared_track(&params);
+            let mut sender = spec.packetizer(7, MTU).unwrap();
+            let mut rx = receiver(&spec);
+            let mut frames = Vec::new();
+            let mut timestamps = Vec::new();
+            for (i, au) in pictures.iter().enumerate() {
+                let mut packets = packetize(&mut sender, au, i as u64 * 33_333_333);
+                timestamps.push(packets[0].header.timestamp);
+                assert_eq!(packets.iter().filter(|p| p.header.marker).count(), 1);
+                assert!(packets.last().unwrap().header.marker);
+                if packets.len() > 2 {
+                    packets.swap(1, 2);
+                }
+                for packet in packets {
+                    let wire = packet.encode_to_bytes().unwrap();
+                    assert!(wire.len() <= MTU);
+                    let out = rx
+                        .push_rtp(
+                            Instant::now(),
+                            RtpTrivialPacket::decode_exact(wire).unwrap(),
+                        )
+                        .unwrap();
+                    assert!(
+                        out.rejected_packets.is_empty(),
+                        "{:?}",
+                        out.rejected_packets
+                    );
+                    frames.extend(out.frames);
+                }
+            }
+            let end = rx.finish();
+            assert!(
+                end.rejected_packets.is_empty(),
+                "{:?}",
+                end.rejected_packets
+            );
+            frames.extend(end.frames);
+            let decoded: Vec<_> = frames
+                .iter()
+                .filter_map(|f| match &f.frame {
+                    MediaFrame::Video {
+                        payload: VideoFrameUnit::Vvc { unit },
+                        ..
+                    } => Some((unit, f.rtp_timestamp)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(decoded.len(), count);
+            for (i, (au, ts)) in decoded.iter().enumerate() {
+                assert_eq!(*ts, Some(timestamps[i]));
+                assert_eq!(au.operating_point().ols_index(), ols);
+                assert_eq!(au.operating_point().highest_tid(), tid);
+                assert_eq!(au.layer_id().get(), layer);
+                assert_eq!(au.units(), pictures[i].units());
+            }
+        }
+    }
+}
+
+#[test]
+fn vps_only_selection_survives_bad_opi_wrong_layer_replacement_and_source_switch() {
+    let source = projected(VTM_OLS, 1, 0);
+    let other = projected(VTM_OLS, 0, 0);
+    let spatial = projected(VTM_SPATIAL, 0, 4);
+    let mode = VvcSendMode::IN_ORDER.with_ols_id(1).unwrap();
+    let mut params = RtpVvcFmtp::from_config(source[0].config(), mode).unwrap();
+    assert!(RtpVvcFmtp::from_config(other[0].config(), mode).is_err());
+    assert!(RtpVvcFmtp::from_config(spatial[0].config(), mode).is_err()); // OLS 1 needs both layers
+    for id in [0, 2, 256] {
+        let mut wrong = params.clone();
+        wrong.sprop_ols_id = Some(id);
+        assert!(wrong.declarative_binding().is_err());
+    }
+    params.sprop_sps.clear();
+    params.sprop_pps.clear();
+    let binding = params.declarative_binding().unwrap();
+    assert!(binding.config().is_none());
+    assert_eq!(binding.ols_id(), Some(1));
+    for altered in [
+        RtpVvcFmtp {
+            level_id: Some(16),
+            ..params.clone()
+        },
+        RtpVvcFmtp {
+            profile_id: Some(2),
+            ..params.clone()
+        },
+        RtpVvcFmtp {
+            tier_flag: Some(true),
+            ..params.clone()
+        },
+        RtpVvcFmtp {
+            sub_profile_id: vec![0x01020304],
+            ..params.clone()
+        },
+        RtpVvcFmtp {
+            interop_constraints: "interop-constraints=AA=="
+                .parse::<RtpVvcFmtp>()
+                .unwrap()
+                .interop_constraints,
+            ..params.clone()
+        },
+    ] {
+        assert!(altered.declarative_binding().is_err());
+    }
+    let mut altered = params.clone();
+    altered.sprop_vps = vec![spatial[0].config().vps().unwrap().clone()];
+    assert!(altered.declarative_binding().is_err());
+    let spec = declared_track(&params);
+    let mut tx = spec.packetizer(7, MTU).unwrap();
+    assert!(tx.begin_frame(picture(&other[0], 0)).is_err());
+    assert!(!tx.has_pending());
+    assert!(!packetize(&mut tx, &source[0], 0).is_empty());
+
+    // Supply SPS/PPS in-band. Neither an OPI nor an in-band VPS is
+    // necessary when sprop-ols-id and sprop-vps bind layer 3.
+    let mut valid = source[0].clone().into_nals();
+    valid.retain(|n| {
+        !matches!(
+            n.header().nal_unit_type,
+            VvcNaluType::VpsNut | VvcNaluType::OpiNut
+        )
+    });
+    let mut wrong_opi = valid.clone();
+    wrong_opi.insert(1, other[0].units()[1].0.clone());
+    let mut wrong_vps = valid.clone();
+    wrong_vps.insert(1, spatial[0].config().vps().unwrap().clone());
+    let mut rx = receiver(&spec);
+    for (seq, (ssrc, units, accepted)) in (0u16..).zip([
+        (7, wrong_opi, false),
+        (7, other[0].clone().into_nals(), false),
+        (7, wrong_vps, false),
+        (7, valid.clone(), true),
+        (8, valid, true),
+    ]) {
+        let mut packet = interleaved_packet(
+            seq,
+            u32::from(seq) * 3000,
+            true,
+            None,
+            VvcRtpPayload::Aggregation(units),
+        );
+        packet.header.ssrc = ssrc;
+        let out = rx.push_rtp(Instant::now(), packet).unwrap();
+        if accepted {
+            assert!(
+                out.rejected_packets.is_empty(),
+                "{:?}",
+                out.rejected_packets
+            );
+            assert!(
+                out.frames
+                    .iter()
+                    .any(|f| matches!(&f.frame, MediaFrame::Video {
+                payload: VideoFrameUnit::Vvc { unit }, ..
+            } if unit.operating_point().ols_index() == 1 && unit.layer_id().get() == 3))
+            );
+        } else {
+            assert_eq!(out.rejected_packets.len(), 1);
+            assert!(!out.inband_config_updated && out.frames.is_empty());
+        }
+    }
+}
+
+#[test]
+fn selected_temporal_ceiling_rejects_real_fu_without_consuming_the_next_sequence() {
+    let source = assemble(VVENC_B);
+    for (i, expected) in [0, 3, 4, 5].into_iter().enumerate() {
+        assert_eq!(source[i].temporal_id(), expected);
+    }
+    let params = RtpVvcFmtp::from_config(
+        source[0].config(),
+        VvcSendMode::IN_ORDER.with_sublayer_id(3).unwrap(),
+    )
+    .unwrap();
+    let spec = declared_track(&params);
+    let mut sender = spec.packetizer(7, MTU).unwrap();
+    let mut rx = receiver(&spec);
+    let mut expected_seq = None;
+    for (i, index) in [0, 1, 3, 0].into_iter().enumerate() {
+        let timestamp = i as u64 * 33_333_333;
+        if index == 3 {
+            assert!(
+                sender
+                    .begin_frame(picture(&source[index], timestamp))
+                    .is_err()
+            );
+            assert!(!sender.has_pending());
+            continue;
+        }
+        let packets = packetize(&mut sender, &source[index], timestamp);
+        if let Some(seq) = expected_seq {
+            assert_eq!(packets[0].header.sequence_number, seq);
+        }
+        expected_seq = Some(
+            packets
+                .last()
+                .unwrap()
+                .header
+                .sequence_number
+                .wrapping_add(1),
+        );
+        let mut seen = 0;
+        for packet in packets {
+            let out = rx.push_rtp(Instant::now(), packet).unwrap();
+            assert!(out.rejected_packets.is_empty());
+            for frame in out.frames {
+                if let MediaFrame::Video {
+                    payload: VideoFrameUnit::Vvc { unit },
+                    ..
+                } = frame.frame
+                {
+                    assert_eq!(unit.operating_point().highest_tid(), 3);
+                    assert_eq!(unit.temporal_id(), source[index].temporal_id());
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 1);
+    }
+
+    // A peer ignoring the declaration can still send a valid high-TID FU
+    // train. Only the complete rejected picture must fail, then IDR recovers.
+    let mut unbound = declared_track(&RtpVvcFmtp::default())
+        .packetizer(7, MTU)
+        .unwrap();
+    for with_config in [false, true] {
+        let mut rx = if with_config {
+            receiver(&spec)
+        } else {
+            receiver(&declared_track(&RtpVvcFmtp {
+                sprop_sublayer_id: Some(3),
+                ..Default::default()
+            }))
+        };
+        for (i, index) in [0, 3, 0].into_iter().enumerate() {
+            let packets = packetize(&mut unbound, &source[index], i as u64 * 33_333_333);
+            if index == 3 {
+                assert!(
+                    packets
+                        .iter()
+                        .any(|p| matches!(payload(p), VvcRtpPayload::Fragment(_)))
+                );
+            }
+            let mut rejected = Vec::new();
+            let mut frames = Vec::new();
+            for packet in packets {
+                let out = rx.push_rtp(Instant::now(), packet).unwrap();
+                rejected.extend(out.rejected_packets);
+                frames.extend(out.frames);
+            }
+            if index == 3 {
+                assert!(frames.is_empty());
+                assert!(matches!(
+                    rejected.as_slice(),
+                    [(_, RtpError::VvcConfiguration(_))]
+                ));
+            } else {
+                assert!(rejected.is_empty());
+                assert!(frames.iter().any(|f| f.frame.is_video_key_frame()));
+            }
+        }
+    }
+}
+
+#[test]
+fn opi_zero_applies_to_later_pictures_and_an_unsent_restart_cannot_lift_it() {
+    let source = pictures();
+    let keys = [0x42, 0x4a].map(|opi| {
+        let mut units = source[0].clone().into_nals();
+        units.insert(1, VvcNalUnit::decode_exact(&[0, 0x61, opi][..]).unwrap());
+        VvcAccessUnit::try_new(None, units).unwrap()
+    });
+    let spec = declared_track(
+        &RtpVvcFmtp::from_config(
+            source[0].config(),
+            VvcSendMode::IN_ORDER.with_sublayer_id(0).unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut sender = spec.packetizer(7, MTU).unwrap();
+    let initial = packetize(&mut sender, &keys[0], 0);
+    assert!(sender.begin_frame(picture(&source[1], 10_000_000)).is_err());
+    sender.begin_frame(picture(&keys[1], 20_000_000)).unwrap();
+    sender.cancel_pending();
+    assert!(sender.begin_frame(picture(&source[1], 30_000_000)).is_err());
+    let restart = packetize(&mut sender, &keys[1], 40_000_000);
+    assert_eq!(
+        restart[0].header.sequence_number,
+        initial
+            .last()
+            .unwrap()
+            .header
+            .sequence_number
+            .wrapping_add(1)
+    );
+    assert!(!packetize(&mut sender, &source[1], 50_000_000).is_empty());
+
+    let mut rx = receiver(&spec);
+    for (i, unit) in [&keys[0], &source[1], &keys[1], &source[1]]
+        .into_iter()
+        .enumerate()
+    {
+        let packet = interleaved_packet(
+            i as u16,
+            i as u32 * 3000,
+            true,
+            None,
+            VvcRtpPayload::Aggregation(unit.clone().into_nals()),
+        );
+        let out = rx.push_rtp(Instant::now(), packet).unwrap();
+        if i == 1 {
+            assert!(out.frames.is_empty() && !out.inband_config_updated);
+            assert!(matches!(
+                out.rejected_packets.as_slice(),
+                [(1, RtpError::Vvc(_))]
+            ));
+        } else {
+            assert!(out.rejected_packets.is_empty());
+            assert!(
+                out.frames
+                    .iter()
+                    .any(|f| matches!(&f.frame, MediaFrame::Video {
+                payload: VideoFrameUnit::Vvc { unit }, ..
+            } if unit.operating_point().htid_plus1() == u8::from(i != 0)))
+            );
+        }
+    }
+}
+
+#[test]
+fn late_opi_settles_after_the_last_don_group_or_reports_the_original_sequence() {
+    let d = include_bytes!("../../../codec/vvc/tests/vvenc-cra.vvc");
+    let low = &[0, 0, 0, 1, 0, 0x61, 0x4a][..];
+    let high = &[0, 0, 0, 1, 0, 0x61, 0x6a][..];
+    let idr = &d[..480];
+    let cra = &d[2540..3083];
+    let low_cra = [low, cra].concat();
+    let high_cra = [high, cra].concat();
+    for interleaved in [false, true] {
+        // A late CRA can replace the inherited OPI. A new IDR starts
+        // another CVS and must not be blamed for the preceding RADL.
+        for (last, resolves) in [
+            (None, false),
+            (Some(&high_cra[..]), true),
+            (Some(idr), false),
+        ] {
+            let spec = declared_track(&RtpVvcFmtp {
+                sprop_sublayer_id: Some(4),
+                sprop_max_don_diff: interleaved.then_some(1),
+                sprop_depack_buf_bytes: interleaved.then_some(8192),
+                ..Default::default()
+            });
+            let mut rx = receiver(&spec);
+            let mut groups = vec![idr, &low_cra, idr, &d[480..761]];
+            groups.extend(last);
+            let mut don = 65532u16;
+            let mut pictures = 0;
+            let mut rejected = Vec::new();
+            let expected = groups.len();
+            for (i, bytes) in groups.into_iter().enumerate() {
+                let stream = VvcAnnexB::decode_exact(bytes).unwrap();
+                let units: Vec<_> = stream.units().iter().map(|r| r.nal.clone()).collect();
+                let count = units.len() as u16;
+                let payload = if count == 1 {
+                    VvcRtpPayload::Single(units[0].clone())
+                } else {
+                    VvcRtpPayload::Aggregation(units)
+                };
+                let packet = interleaved_packet(
+                    100 + i as u16,
+                    i as u32 * 3000,
+                    true,
+                    interleaved.then_some(don),
+                    payload,
+                );
+                don = don.wrapping_add(count);
+                let out = rx.push_rtp(Instant::now(), packet).unwrap();
+                rejected.extend(out.rejected_packets);
+                pictures += out
+                    .frames
+                    .iter()
+                    .filter(|f| !f.frame.is_sequence_header())
+                    .count();
+            }
+            let tail = rx.finish();
+            assert!(!tail.more);
+            rejected.extend(tail.rejected_packets);
+            pictures += tail
+                .frames
+                .iter()
+                .filter(|f| !f.frame.is_sequence_header())
+                .count();
+            assert_eq!(pictures, expected);
+            if resolves {
+                assert!(rejected.is_empty(), "{rejected:?}");
+            } else {
+                assert!(
+                    matches!(rejected.as_slice(), [(103, RtpError::Vvc(_))]),
+                    "{rejected:?}"
+                );
+            }
+            assert!(rx.finish().rejected_packets.is_empty());
+        }
+    }
 }
 
 #[test]

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{
     references::Mark,
-    refresh::{self, Kind, Position, Refresh, Region, Role, Subpicture},
+    refresh::{self, Kind, Position, RecoveryPoints, Refresh, Region, Role, Subpicture},
 };
 use crate::{
     VvcAccessUnit, VvcCodecError, VvcCodecResult, VvcConfig, VvcLayerId, VvcNalUnit, VvcNaluType,
@@ -154,6 +154,7 @@ pub(super) struct Sequence {
     layer: VvcLayerId,
     boundary: Boundary,
     refresh: Refresh,
+    recovery_points: RecoveryPoints,
     // Allocated only for an SPS with multiple subpictures. Even uniform
     // pictures can follow a mixed picture with different per-index history.
     subpictures: Vec<Refresh>,
@@ -238,6 +239,7 @@ impl Sequence {
                 boundary: input.boundary,
                 subpictures,
                 refresh,
+                recovery_points: RecoveryPoints::default(),
                 // A layer can restart inside one CVS. §8.3.1 uniqueness
                 // still covers its coded pictures before that CLVSS.
                 coded: prior.map_or_else(CodedPocs::default, |s| s.coded),
@@ -249,6 +251,7 @@ impl Sequence {
             .as_mut()
             .ok_or_else(|| VvcCodecError::picture("missing VVC layer start"))?;
         sequence.boundary = input.boundary;
+        sequence.recovery_points.observe(&pos)?;
         let role = sequence.refresh.classify(kind, &pos)?;
         let mut subpictures = Vec::with_capacity(sequence.subpictures.len());
         if let Some(layout) = layout {

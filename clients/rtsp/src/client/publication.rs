@@ -55,8 +55,8 @@ impl Media for Publication<'_> {
         {
             return Ok(());
         }
-        // A nonzero declaration promises an actual inversion. Exercise the
-        // chosen track and first AU before dialing, retaining all frames for
+        // Validate the declared OLS, sublayer ceiling and any promised
+        // inversion on the first AU before dialing. Retain all frames for
         // RECORD under the original discovery deadline and memory budget.
         let (index, track) = plan
             .tracks
@@ -81,7 +81,7 @@ impl Media for Publication<'_> {
                 let Ok(Some(frame)) = timeout_at(self.probe_deadline, self.input.recv()).await
                 else {
                     return Err(RtpError::VvcConfiguration(
-                        "slice-first publication requires a first access unit",
+                        "explicit VVC publication mode requires a first access unit",
                     )
                     .into());
                 };

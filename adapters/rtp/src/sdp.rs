@@ -24,7 +24,7 @@ use rtp_formats::{
         sample_audio::SampleAudioKind,
         vp8::RtpVp8Fmtp,
         vp9::RtpVp9Fmtp,
-        vvc::{RtpVvcFmtp, VvcInterleaving, VvcSendMode},
+        vvc::{RtpVvcBinding, RtpVvcFmtp, VvcSendMode},
     },
     errors::RtpError,
     payload_types::{
@@ -278,7 +278,7 @@ impl RtpTrackSpec {
             let map = candidate.map;
             let selected = Self::validate(Some(&media.media_line.media_type), map, candidate.fmtp)
                 .and_then(|payload| match payload {
-                    PreparedPayload::Vvc { .. } => Self::check_vvc_sources(media, map.payload_type)
+                    PreparedPayload::Vvc(_) => Self::check_vvc_sources(media, map.payload_type)
                         .ctx(RtpAdapterError::InvalidPayload, |error| {
                             frame!("rtp.validate_vvc_sources", pt = map.payload_type)
                                 .with_reason(error.diagnostic())
@@ -399,7 +399,7 @@ impl RtpTrackSpec {
             fmt: payload_type,
             params: params.to_owned(),
         });
-        Self::validate(None, &map, fmtp.as_ref())?;
+        Self::validate_for(None, &map, fmtp.as_ref(), SdpUse::Negotiated)?;
         Ok(Self { map, fmtp })
     }
 
@@ -536,12 +536,21 @@ impl RtpTrackSpec {
         map: &RtpMap,
         fmtp: Option<&FormatParameters>,
     ) -> RtpAdapterResult<PreparedPayload> {
+        Self::validate_for(kind, map, fmtp, SdpUse::Declarative)
+    }
+
+    fn validate_for(
+        kind: Option<&SDPMediaType>,
+        map: &RtpMap,
+        fmtp: Option<&FormatParameters>,
+        usage: SdpUse,
+    ) -> RtpAdapterResult<PreparedPayload> {
         // AV2 has no RTP binding. Keep a typed rejection for a known codec
         // while allowing a later, usable PT in the same media section.
         let (name, payload) = match map.encoding_name.parse::<RtpCodec>() {
             Ok(codec) => (
                 codec.as_sdp_name(),
-                PreparedPayload::parse(codec, kind, map, fmtp),
+                PreparedPayload::parse(codec, kind, map, fmtp, usage),
             ),
             Err(_)
                 if map
@@ -568,6 +577,12 @@ impl RtpTrackSpec {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SdpUse {
+    Declarative,
+    Negotiated,
+}
+
 /// Validated inputs for a single engine. Consume them without parsing or
 /// re-interpreting fmtp a second time in the packetizer or depacketizer.
 pub(crate) enum PreparedPayload {
@@ -576,10 +591,7 @@ pub(crate) enum PreparedPayload {
         config: Option<Box<VideoConfig>>,
     },
     Hevc(Option<Box<VideoConfig>>),
-    Vvc {
-        config: Option<codec_vvc::VvcConfig>,
-        interleaving: Option<VvcInterleaving>,
-    },
+    Vvc(RtpVvcBinding),
     Vp8,
     Vp9,
     Av1,
@@ -603,6 +615,7 @@ impl PreparedPayload {
         kind: Option<&SDPMediaType>,
         map: &RtpMap,
         fmtp: Option<&FormatParameters>,
+        usage: SdpUse,
     ) -> RtpAdapterResult<Self> {
         let invalid = |field| RtpAdapterError::InvalidMapping {
             field,
@@ -633,7 +646,7 @@ impl PreparedPayload {
                 if map.encoding_params.is_some() {
                     return Err(invalid("encoding_params"));
                 }
-                Self::video(video, fmtp)
+                Self::video(video, fmtp, usage)
             }
             RtpCodec::Audio(audio) => {
                 if kind.is_some_and(|k| !matches!(k, SDPMediaType::Audio)) {
@@ -746,7 +759,11 @@ impl PreparedPayload {
         }
     }
 
-    fn video(codec: RtpVideoCodec, fmtp: Option<&FormatParameters>) -> RtpAdapterResult<Self> {
+    fn video(
+        codec: RtpVideoCodec,
+        fmtp: Option<&FormatParameters>,
+        usage: SdpUse,
+    ) -> RtpAdapterResult<Self> {
         Ok(match codec {
             RtpVideoCodec::H264 => {
                 let params = fmtp
@@ -786,11 +803,10 @@ impl PreparedPayload {
                     .map(|f| f.params.parse::<RtpVvcFmtp>())
                     .transpose()?
                     .unwrap_or_default();
-                let (config, interleaving) = params.declarative_binding()?;
-                Self::Vvc {
-                    config,
-                    interleaving,
-                }
+                Self::Vvc(match usage {
+                    SdpUse::Declarative => params.declarative_binding()?,
+                    SdpUse::Negotiated => params.negotiated_binding()?,
+                })
             }
             RtpVideoCodec::Vp8 => {
                 if let Some(f) = fmtp {

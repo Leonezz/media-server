@@ -23,8 +23,8 @@ use codec_vvc::{
         VvcLayeredAccessUnit, VvcPictureHeader, VvcReferenceScale, VvcSliceHeader, VvcSliceType,
     },
     output::{
-        VvcLayeredOutputOrder, VvcOutputBatch, VvcOutputOrder, VvcPictureOutputBatch,
-        VvcReferenceSource, VvcReferenceTarget,
+        VvcLayeredOutputOrder, VvcOutputBatch, VvcOutputOrder, VvcPendingOutput,
+        VvcPictureOutputBatch, VvcReferenceSource, VvcReferenceTarget,
     },
 };
 use imbl::HashMap;
@@ -276,6 +276,31 @@ pub(crate) struct VvcReferenceTracker {
 }
 
 impl VvcReferenceTracker {
+    pub(crate) fn into_pending_output(self) -> VvcPendingOutput<VvcPictureId> {
+        self.order.into_pending_output()
+    }
+
+    pub(crate) fn after_switch(pending: VvcPendingOutput<VvcPictureId>) -> Self {
+        Self {
+            order: VvcOutputOrder::from_pending_output(pending),
+            ..Self::default()
+        }
+    }
+
+    /// A replacement VPS or temporal limit can keep the same independent
+    /// layer. Preserve a replay anchor only for an identical physical suffix
+    /// APS that survived extraction. The new CVSS starts a fresh RPL.
+    pub(crate) fn continue_layer(self, kept: impl Fn(VvcApsType, u8) -> bool) -> Self {
+        let mut next = Self::after_switch(self.order.into_pending_output());
+        for (&(kind, id), &start) in &self.suffix_starts {
+            if kept(kind, id) {
+                next.suffix_starts.insert((kind, id), start);
+                next.support = self.support;
+            }
+        }
+        next
+    }
+
     /// §7.4.3.6. A suffix must be replayed with its original AU. Its first
     /// use can be on an IDR or on a later picture that reaches across one.
     fn advance_restart<S>(
@@ -389,6 +414,17 @@ pub(crate) struct VvcLayeredReferenceTracker {
 }
 
 impl VvcLayeredReferenceTracker {
+    pub(crate) fn into_pending_output(self) -> VvcPendingOutput<VvcPictureId> {
+        self.order.into_pending_output()
+    }
+
+    pub(crate) fn after_switch(pending: VvcPendingOutput<VvcPictureId>) -> Self {
+        Self {
+            order: VvcLayeredOutputOrder::from_pending_output(pending),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn observe(
         &mut self,
         index: &mut VvcReferenceIndex,

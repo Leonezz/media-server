@@ -672,6 +672,16 @@ impl VvcStream {
             Boundary::Timeline | Boundary::Eof => Drain::End,
         };
         self.drain(mode, &mut out)?;
+        if boundary != Boundary::Segment {
+            // Only after every temporal PID has drained can we decide
+            // whether the last CVS inherited its predecessor's OPI.
+            let pid = self.pid().get();
+            self.assembler
+                .finish()
+                .ctx(Error::DecodeVideoAccessUnit, |e| {
+                    frame!("mpegts.vvc.finish_sequence", pid).with_reason(e.diagnostic())
+                })?;
+        }
         self.check_queue_budget(0, config)
     }
 
@@ -1086,7 +1096,7 @@ impl Elementary {
             }
         }
         assembler
-            .finish()
+            .finish_access_unit()
             .ctx(Error::DecodeVideoAccessUnit, |e| {
                 frame!("mpegts.vvc.finish", pid, packet_seq = seq).with_reason(e.diagnostic())
             })?

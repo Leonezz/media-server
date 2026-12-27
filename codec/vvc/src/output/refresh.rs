@@ -1,5 +1,7 @@
 //! H.266 V4 §§3, 7.4.2.2, 7.4.3.8 and 8.1. Picture and subpicture
 //! associations can diverge after an IRAP subpicture in a mixed picture.
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::sequence::Input;
 use crate::{VvcCodecError, VvcCodecResult, VvcNaluType, access::VvcSliceHeader};
 use VvcNaluType::*;
@@ -119,27 +121,70 @@ pub(super) struct Position {
     pub fields: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RecoveryPoint {
-    target: i64,
-    first_recovered: Option<i32>,
+impl Position {
+    // Eq. (76) can exceed the representable POC of any later picture.
+    fn recovery_target(&self) -> Option<i64> {
+        self.recovery_count
+            .map(|n| i64::from(self.poc) + i64::from(n))
+    }
 }
 
-impl RecoveryPoint {
-    // Eq. (76). If the exact recovery POC is absent, the smallest greater
-    // POC is the recovery point. It must follow every previously decoded
-    // picture in output order, so a later candidate cannot undercut it.
-    fn recovering(&mut self, pos: &Position) -> VvcCodecResult<bool> {
-        if i64::from(pos.poc) < self.target {
-            return Ok(true);
-        }
-        if self.first_recovered.is_some_and(|first| pos.poc < first)
-            || (self.first_recovered.is_none() && pos.previous_max.is_some_and(|p| p >= pos.poc))
+/// §7.4.2.2 forbids GDR in mixed pictures. All subpictures share the
+/// layer's recovery points even when several GDR periods overlap.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RecoveryPoints {
+    pending: BTreeSet<i32>,
+    // Disjoint [target, first greater POC) intervals. A later picture here
+    // would place an already decoded picture after the true recovery point.
+    gaps: BTreeMap<i32, i32>,
+}
+
+impl RecoveryPoints {
+    pub fn observe(&mut self, pos: &Position) -> VvcCodecResult<()> {
+        const MAX_RANGES: usize = 1 << 16;
+        let invalid = || VvcCodecError::picture("invalid GDR recovery picture order");
+        let poc = pos.poc;
+        if self
+            .gaps
+            .range(..=poc)
+            .next_back()
+            .is_some_and(|(_, &end)| poc < end)
         {
-            return Err(VvcCodecError::picture("invalid GDR recovery picture order"));
+            return Err(invalid());
         }
-        self.first_recovered.get_or_insert(pos.poc);
-        Ok(false)
+        if let Some(target) = pos.recovery_target().and_then(|n| i32::try_from(n).ok()) {
+            self.pending.insert(target);
+            if self.pending.len() > MAX_RANGES {
+                return Err(VvcCodecError::unsupported("GDR recovery point budget"));
+            }
+        }
+        let Some(&first) = self.pending.first().filter(|&&t| t <= poc) else {
+            return Ok(());
+        };
+        if pos.previous_max.is_some_and(|p| p >= poc) {
+            return Err(invalid());
+        }
+        // Every crossed target has the same candidate. An exact hit needs
+        // no entry after this call because coded POCs must be unique.
+        while self.pending.first().is_some_and(|&t| t <= poc) {
+            self.pending.pop_first();
+        }
+        if first < poc {
+            // The new upper bound exceeds every previously coded POC.
+            // Coalesce any touching intervals, never evict a constraint.
+            let mut start = first;
+            while let Some((&previous, &end)) = self.gaps.last_key_value()
+                && end >= start
+            {
+                start = start.min(previous);
+                self.gaps.pop_last();
+            }
+            if self.gaps.len() == MAX_RANGES {
+                return Err(VvcCodecError::unsupported("GDR recovery gap budget"));
+            }
+            self.gaps.insert(start, poc);
+        }
+        Ok(())
     }
 }
 
@@ -148,8 +193,7 @@ pub(super) struct Refresh {
     kind: VvcNaluType,
     poc: i32,
     clvss: bool,
-    cold_gdr: Option<RecoveryPoint>,
-    later_gdr: Option<RecoveryPoint>,
+    cold_gdr: Option<i64>,
     preceding_max: Option<i32>,
     preceding_refresh: Option<i32>,
     leading: LeadingWindow,
@@ -172,16 +216,11 @@ impl Refresh {
     }
 
     fn new(kind: VvcNaluType, pos: &Position) -> Self {
-        let recovery = pos.recovery_count.map(|n| RecoveryPoint {
-            target: i64::from(pos.poc) + i64::from(n),
-            first_recovered: None,
-        });
         Self {
             kind,
             poc: pos.poc,
             clvss: pos.clvss,
-            cold_gdr: recovery.filter(|_| pos.clvss),
-            later_gdr: recovery.filter(|_| !pos.clvss),
+            cold_gdr: pos.recovery_target().filter(|_| pos.clvss),
             preceding_max: pos.previous_max,
             preceding_refresh: None,
             leading: LeadingWindow::Open,
@@ -219,13 +258,9 @@ impl Refresh {
                 LeadingWindow::Closed
             };
         }
-        if let Some(later) = &mut self.later_gdr {
-            later.recovering(pos)?;
-        }
-        let recovering = match &mut self.cold_gdr {
-            Some(cold) => cold.recovering(pos)?,
-            None => false,
-        };
+        let recovering = self
+            .cold_gdr
+            .is_some_and(|target| i64::from(pos.poc) < target);
         let recovery = if self.clvss && kind.rasl() {
             Recovery::SkippedRasl
         } else if recovering || (pos.clvss && kind == Kind::Uniform(GdrNut)) {

@@ -693,6 +693,57 @@ fn video_discontinuity_is_consumed_once_without_requesting_a_second_recovery_idr
 }
 
 #[test]
+fn late_opi_is_resolved_after_pes_and_segment_boundaries_at_true_eof() {
+    let d = include_bytes!("../../../../codec/vvc/tests/vvenc-cra.vvc");
+    let idr_aud = &[0, 0, 0, 1, 0, 0xa1, 0x88][..];
+    let radl_aud = &[0, 0, 0, 1, 0, 0xa2, 0x28][..];
+    let low = &[0, 0, 0, 1, 0, 0x61, 0x4a][..];
+    let high = &[0, 0, 0, 1, 0, 0x61, 0x6a][..];
+    let idr = [idr_aud, &d[..480]].concat();
+    let cra = &d[2540..3083];
+    let low_cra = [idr_aud, low, cra].concat();
+    let radl = [radl_aud, &d[480..761]].concat();
+    let mut cc = 0;
+    let mut input = tables();
+    for (i, au) in [&idr, &low_cra, &idr, &radl].into_iter().enumerate() {
+        input.extend(pes(PID, &mut cc, Some(BASE + 3000 * i as u64), None, au));
+    }
+    for late in [Some(high), None] {
+        let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+        let mut frames = Vec::new();
+        demux.push_bytes(&input, &mut frames).unwrap();
+        demux.finish_segment_traced(|_| {}).unwrap();
+        if let Some(opi) = late {
+            let end = [idr_aud, opi, cra].concat();
+            let mut last_cc = cc;
+            demux
+                .push_bytes(
+                    &pes(PID, &mut last_cc, Some(BASE + 12000), None, &end),
+                    &mut frames,
+                )
+                .unwrap();
+        }
+        let result = demux.finish_eof(&mut frames);
+        assert_eq!(result.is_ok(), late.is_some(), "{result:?}");
+        let tids: Vec<_> = frames
+            .iter()
+            .filter_map(|f| match f {
+                MediaFrame::Video {
+                    payload: VideoFrameUnit::Vvc { unit },
+                    ..
+                } => Some(unit.temporal_id()),
+                _ => None,
+            })
+            .collect();
+        if late.is_some() {
+            assert_eq!(tids, [0, 0, 0, 1, 0]);
+        } else {
+            assert!(tids.starts_with(&[0, 0, 0]));
+        }
+    }
+}
+
+#[test]
 fn continuous_hls_parts_wait_for_an_aud_or_true_eof_and_keep_pes_sources() {
     let strict = MpegTsDemuxConfig {
         cc_policy: CcDiscontinuityPolicy::Fail,

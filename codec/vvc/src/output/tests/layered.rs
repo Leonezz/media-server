@@ -158,6 +158,47 @@ fn only_explicit_eob_releases_the_vtm_output_picture_lists() {
 }
 
 #[test]
+fn changed_selection_hands_only_pending_displays_to_the_new_cvss() {
+    let mut layered = VvcLayeredOutputOrder::default();
+    for (i, au) in projected(nals(GROUPED)).iter().enumerate() {
+        layered.observe_au(au, &[2 * i, 2 * i + 1]).unwrap();
+    }
+    assert!(layered.retained_references().next().is_some());
+    for discard in [false, true] {
+        let mut following = nals(&VTM[..306]);
+        if discard {
+            following[5] = edit(&following[5], |idr| idr[2] |= 0x08);
+        }
+        let mut order = VvcOutputOrder::from_pending_output(layered.clone().into_pending_output());
+        assert_eq!(order.retained_references().count(), 0);
+        let batch = order.observe(&assemble(following)[0], 6).unwrap();
+        assert!(batch.reset);
+        assert_eq!(batch.output, VvcPictureOutput::Immediate);
+        if discard {
+            assert_eq!(batch.discarded, [0, 1, 2, 3, 4, 5]);
+            assert!(batch.before.is_empty());
+        } else {
+            assert_eq!(batch.before, [0, 1, 2, 3, 4, 5]);
+            assert!(batch.discarded.is_empty());
+        }
+        assert_eq!(
+            order.retained_references().collect::<Vec<_>>(),
+            [(6, false)]
+        );
+    }
+    // A failed transition cannot surface the previous selection later.
+    let mut next = VvcLayeredOutputOrder::from_pending_output(layered.into_pending_output());
+    let units = projected(nals(ILRP));
+    assert!(next.observe_au(&units[1], &[6, 7]).is_err());
+    let restart = next.observe_au(&units[0], &[8, 9]).unwrap();
+    assert!(
+        restart
+            .iter()
+            .all(|pu| pu.batch.before.is_empty() && pu.batch.discarded.is_empty())
+    );
+}
+
+#[test]
 fn spatial_b_frames_keep_actual_ilrp_scale_and_source_after_temporal_extraction() {
     let mut order = VvcLayeredOutputOrder::default();
     let aus = projected(nals(SPATIAL));

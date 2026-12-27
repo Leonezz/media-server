@@ -9,7 +9,7 @@ use codec_common::{
     FrameType, MediaFrameTimestamp,
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
-use codec_vvc::{VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcConfig};
+use codec_vvc::{VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcConfig, VvcNalUnit};
 use futures::StreamExt;
 use media_core::MediaFrame;
 use rtp_adapter::{
@@ -95,7 +95,13 @@ fn check_wire(
     let fmtp = track.fmtp.unwrap();
     assert_eq!(fmtp.fmt, track.map.payload_type);
     let params = fmtp.params.parse::<RtpVvcFmtp>().unwrap();
-    let interleaved = mode != VvcSendMode::IN_ORDER;
+    let interleaved = mode.depack_buf_bytes().is_some();
+    assert_eq!(params.sprop_sublayer_id, mode.sublayer_id());
+    assert_eq!(params.sprop_ols_id, mode.ols_id());
+    assert_eq!(
+        params.declarative_binding().unwrap().send_mode().unwrap(),
+        mode
+    );
     assert_eq!(params.sprop_max_don_diff, Some(u16::from(interleaved)));
     assert_eq!(
         params.sprop_depack_buf_bytes.map(|n| n as usize),
@@ -166,14 +172,19 @@ fn check_wire(
     assert_eq!(au, 3);
     assert_eq!(packets, expected_packets);
     if interleaved {
-        // Independently derived from VTM's 7, 3 and 3 NAL units. The
-        // first slice crosses just the preceding APS (IDR) or AUD (P).
+        // The first slice crosses just the preceding APS (IDR) or AUD
+        // (P). The selected layer has two extra NALs, an OPI and VPS.
+        let expected: &[u16] = if mode.ols_id().is_some() {
+            &[0, 1, 2, 3, 4, 5, 7, 6, 8, 10, 9, 11, 13, 12, 14]
+        } else {
+            &[0, 1, 2, 3, 5, 4, 6, 8, 7, 9, 11, 10, 12]
+        };
         let origin = dons[0];
         assert_eq!(
             dons.iter()
                 .map(|don| don.wrapping_sub(origin))
                 .collect::<Vec<_>>(),
-            [0, 1, 2, 3, 5, 4, 6, 8, 7, 9, 11, 10, 12]
+            expected
         );
     } else {
         assert_eq!(params.don_mode(), VvcDonMode::InOrder);
@@ -188,12 +199,39 @@ fn check_wire(
     )));
 }
 
-fn vtm_pictures() -> (VvcAnnexB, Vec<VvcAccessUnit>) {
-    let source = VvcAnnexB::decode_exact(Bytes::from_static(VTM)).unwrap();
+fn vtm_pictures(ols: Option<u16>) -> (Vec<Bytes>, Vec<VvcAccessUnit>) {
+    let bytes = if ols.is_some() {
+        &include_bytes!("../../../../codec/vvc/tests/vtm-ols.vvc")[..]
+    } else {
+        VTM
+    };
+    let source = VvcAnnexB::decode_exact(Bytes::from_static(bytes)).unwrap();
+    let original = |i: usize| Bytes::from_static(&bytes[source.units()[i].nal_range.clone()]);
+    let records: Vec<_> = if let Some(ols) = ols {
+        assert_eq!(ols, 1);
+        // VTM 24, independent OLS 1 (layer ID 3). Keep physical NALs
+        // by index and independently signal OLS 1, opi_htid_plus1 = 1.
+        [0, 1, 2, 9, 10, 11, 12, 13, 14, 15, 18, 19, 20, 23, 24]
+            .into_iter()
+            .map(|i| {
+                if i == 1 {
+                    Bytes::from_static(&[0, 0x61, 0xd1, 0x40])
+                } else {
+                    original(i)
+                }
+            })
+            .collect()
+    } else {
+        (0..source.units().len()).map(original).collect()
+    };
     let mut assembler = VvcAccessUnitAssembler::default();
     let mut pictures = Vec::new();
-    for record in source.units() {
-        pictures.extend(assembler.push(record.nal.clone(), ()).unwrap());
+    for record in &records {
+        pictures.extend(
+            assembler
+                .push(VvcNalUnit::decode_exact(record.clone()).unwrap(), ())
+                .unwrap(),
+        );
     }
     pictures.extend(assembler.finish().unwrap());
     assert_eq!(
@@ -201,9 +239,9 @@ fn vtm_pictures() -> (VvcAnnexB, Vec<VvcAccessUnit>) {
             .iter()
             .map(|au| au.units().len())
             .collect::<Vec<_>>(),
-        [7, 3, 3]
+        if ols.is_some() { [9, 3, 3] } else { [7, 3, 3] }
     );
-    (source, pictures)
+    (records, pictures)
 }
 
 async fn vtm_round_trip(
@@ -211,7 +249,7 @@ async fn vtm_round_trip(
     publish: VvcSendMode,
     play: VvcSendMode,
 ) {
-    let (source, pictures) = vtm_pictures();
+    let (source, pictures) = vtm_pictures(publish.ols_id());
     let cfg = pictures[0].config();
     assert_eq!(cfg.aps().len(), 2);
 
@@ -242,7 +280,7 @@ async fn vtm_round_trip(
         .unwrap();
     }
     tx.send(picture(&pictures[0], 0)).await.unwrap();
-    if publish != VvcSendMode::IN_ORDER {
+    if publish.depack_buf_bytes().is_some() {
         // Section 6 keeps the greatest DON until the next NAL or BYE.
         tx.send(picture(&pictures[1], 33_333_333)).await.unwrap();
     }
@@ -268,20 +306,20 @@ async fn vtm_round_trip(
     .with_tap(playing.clone());
     let (mut rx, play_task) = start_player(&format!("{url}?replayGops=1"), player, None);
     env.wait_for("vtm", subscribed).await;
-    if publish == VvcSendMode::IN_ORDER {
+    if publish.depack_buf_bytes().is_none() {
         tx.send(picture(&pictures[1], 33_333_333)).await.unwrap();
     }
     tx.send(picture(&pictures[2], 66_666_667)).await.unwrap();
     let mut tx = Some(tx);
-    let delayed =
-        usize::from(publish != VvcSendMode::IN_ORDER) + usize::from(play != VvcSendMode::IN_ORDER);
+    let delayed = usize::from(publish.depack_buf_bytes().is_some())
+        + usize::from(play.depack_buf_bytes().is_some());
     tokio::time::timeout(Duration::from_secs(4), async {
         let header = rx.next().await.expect("missing VVC configuration").frame;
         let MediaFrame::VideoConfig { config, .. } = header else {
             panic!("expected the complete configuration before the IDR");
         };
         assert!(matches!(config.as_ref(), VideoConfig::Vvc(c) if c.as_ref() == cfg));
-        let mut records = source.units().iter();
+        let mut records = source.iter();
         for (i, expected) in pictures.iter().enumerate() {
             if pictures.len() - i == delayed {
                 // Let the publisher send BYE and the server finish PLAY.
@@ -305,8 +343,7 @@ async fn vtm_round_trip(
             assert_eq!(unit.as_ref(), expected);
             assert_eq!(unit.config(), cfg);
             for (nal, _) in unit.units() {
-                let range = records.next().unwrap().nal_range.clone();
-                assert_eq!(nal.encode_to_bytes().unwrap().as_ref(), &VTM[range]);
+                assert_eq!(&nal.encode_to_bytes().unwrap(), records.next().unwrap());
             }
         }
         assert!(records.next().is_none());
@@ -372,8 +409,86 @@ async fn vtm_announce_and_describe_choose_interleaving_independently() {
 }
 
 #[tokio::test]
+async fn vtm_rtsp_binds_sublayer_and_ols_independently_of_don_order() {
+    let tcp = RtspTransportPreference::TcpInterleaved;
+    let capped = VvcSendMode::IN_ORDER.with_sublayer_id(0).unwrap();
+    vtm_round_trip(tcp, capped, VvcSendMode::IN_ORDER).await;
+    let publish = capped.with_ols_id(1).unwrap();
+    let play = VvcSendMode::slice_first(1024)
+        .unwrap()
+        .with_ols_id(1)
+        .unwrap();
+    vtm_round_trip(tcp, publish, play).await;
+}
+
+#[tokio::test]
+async fn vvc_ols_and_opi_conflicts_fail_before_dial() {
+    let url = "rtsp://127.0.0.1:1/live/point";
+    let (_, base) = vtm_pictures(None);
+    let (_, layer) = vtm_pictures(Some(1));
+    let stream =
+        VvcAnnexB::decode_exact(&include_bytes!("../../../../codec/vvc/tests/vvenc-b.vvc")[..])
+            .unwrap();
+    let mut first = vec![VvcNalUnit::decode_exact(&[0, 0x61, 0x52][..]).unwrap()]; // Htid 1
+    first.extend(stream.units()[..3].iter().map(|r| r.nal.clone()));
+    let wider_opi = VvcAccessUnit::try_new(None, first).unwrap();
+    for (unit, mode, needs_picture) in [
+        (
+            &base[0],
+            VvcSendMode::IN_ORDER.with_ols_id(0).unwrap(),
+            false,
+        ), // missing VPS
+        (
+            &layer[0],
+            VvcSendMode::IN_ORDER.with_ols_id(0).unwrap(),
+            false,
+        ), // wrong layer
+        (
+            &wider_opi,
+            VvcSendMode::IN_ORDER.with_sublayer_id(0).unwrap(),
+            true,
+        ),
+    ] {
+        let tap = MemoryTap::new();
+        let client = RtspClient::new(RtspClientConfig {
+            engine: RtspClientEngineConfig {
+                vvc_send_mode: mode,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .with_tap(tap.clone());
+        let tracks = RtspPublishTracks::new(Some(unit.config().clone().into()), None);
+        let (tx, mut rx) = mpsc::channel(1);
+        if needs_picture {
+            tx.send(picture(unit, 0)).await.unwrap();
+        }
+        drop(tx);
+        let error = client
+            .push_with_tracks(url, tracks, &mut rx, None)
+            .await
+            .unwrap_err();
+        let cause = find_source::<RtpError>(&error);
+        if needs_picture || unit.config().vps().is_some() {
+            assert!(matches!(cause, Some(RtpError::Vvc(_))), "{error:?}");
+        } else {
+            assert!(
+                matches!(
+                    cause,
+                    Some(RtpError::VvcConfiguration(
+                        "sprop-ols-id requires a known VPS"
+                    ))
+                ),
+                "{error:?}"
+            );
+        }
+        assert!(tap.snapshot().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn slice_first_rejects_bad_config_or_first_picture_before_dial() {
-    let (_, pictures) = vtm_pictures();
+    let (_, pictures) = vtm_pictures(None);
     let key = &pictures[0];
     let url = "rtsp://127.0.0.1:1/live/vtm";
     let tracks = RtspPublishTracks::new(Some(key.config().clone().into()), None);

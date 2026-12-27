@@ -246,7 +246,7 @@ impl TemporalMux {
                 }
             }
             let bound = assembler
-                .finish()
+                .finish_access_unit()
                 .ctx(Error::EncodeVideoAccessUnit, |e| {
                     frame!(
                         "mpegts.mux.vvc.temporal_au",

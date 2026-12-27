@@ -192,6 +192,13 @@ impl VvcPacketizer {
         mtu: usize,
         units: &[VvcNalUnit],
     ) -> RtpResult<Vec<RtpTrivialPacket>> {
+        if self.mode.ols_id().is_some() || self.mode.sublayer_id().is_some() {
+            // A raw NAL list has no trusted SDP VPS or persistent OPI
+            // history. Selected streams use RtpVvcPacketizer::with_binding.
+            return Err(RtpError::VvcConfiguration(
+                "operating limits require a track binding",
+            ));
+        }
         self.packetize_with_handoff(header, mtu, units, None)
     }
 

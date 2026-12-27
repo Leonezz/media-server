@@ -191,10 +191,23 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         &mut self,
         nal: VvcNalUnit,
         tag: T,
-        at: impl FnMut(&T),
+        mut at: impl FnMut(&T),
     ) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
         self.splitter
-            .push(nal, tag)
+            .push_tracked(nal, tag, &mut at)
+            .and_then(|au| au.map(|au| self.assemble(au, at)).transpose())
+            .inspect_err(|_| self.reset())
+    }
+
+    /// Validate the preceding AU before consuming a projected delimiter.
+    /// On a delayed error the caller still owns the next CVSS's AUD.
+    pub fn finish_before_tracked(
+        &mut self,
+        next: &VvcNalUnit,
+        mut at: impl FnMut(&T),
+    ) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
+        self.splitter
+            .finish_before_tracked(next, &mut at)
             .and_then(|au| au.map(|au| self.assemble(au, at)).transpose())
             .inspect_err(|_| self.reset())
     }
@@ -207,11 +220,11 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
     /// Flush with the same source tracking as [Self::push_tracked].
     pub fn finish_tracked(
         &mut self,
-        at: impl FnMut(&T),
+        mut at: impl FnMut(&T),
     ) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
         let result = self
             .splitter
-            .finish()
+            .finish_tracked(&mut at)
             .and_then(|au| au.map(|au| self.assemble(au, at)).transpose());
         self.reset();
         result

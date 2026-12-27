@@ -406,7 +406,7 @@ impl Vvc {
             }
         }
         let unit = parser
-            .finish()
+            .finish_access_unit()
             .map_err(vvc::DecodeError::from)?
             .ok_or("Expected a complete VVC picture")?;
         if unit.operating_point() != operating_point {

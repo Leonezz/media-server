@@ -27,7 +27,7 @@ use rtp_formats::{
         },
         vp8::{RtpVp8Packetizer, RtpVp8Sequencer},
         vp9::{RtpVp9Packetizer, RtpVp9Sequencer},
-        vvc::{RtpVvcApsSource, RtpVvcPacketizer, RtpVvcSequencer, VvcSendMode},
+        vvc::{RtpVvcApsSource, RtpVvcPacketizer, RtpVvcSequencer},
     },
     packet::{
         RtpTrivialPacket,
@@ -864,13 +864,13 @@ impl RtpIngestTrackEngine {
                 Box::new(RtpHevcSequencer::new_passthru()),
                 config.map(video),
             )),
-            PreparedPayload::Vvc {
-                config,
-                interleaving,
-            } => Ok((
-                Box::new(RtpVvcSequencer::new(config.clone(), interleaving)),
-                config.map(|cfg| video(Box::new(cfg.into()))),
-            )),
+            PreparedPayload::Vvc(binding) => {
+                let initial = binding
+                    .config()
+                    .cloned()
+                    .map(|cfg| video(Box::new(cfg.into())));
+                Ok((Box::new(RtpVvcSequencer::from_binding(binding)?), initial))
+            }
             PreparedPayload::Vp8 => Ok((Box::new(RtpVp8Sequencer::new_passthru()), None)),
             PreparedPayload::Vp9 => Ok((Box::new(RtpVp9Sequencer::new_passthru()), None)),
             PreparedPayload::Av1 => Ok((Box::new(RtpAv1Sequencer::new_passthru()), None)),
@@ -1015,16 +1015,8 @@ impl RtpEgressTrackEngine {
                 Box::new(p)
             }
             PreparedPayload::Hevc(_) => Box::new(RtpHevcPacketizer::new(mtu, ssrc, payload_type)),
-            PreparedPayload::Vvc {
-                config,
-                interleaving,
-            } => {
-                let mode = VvcSendMode::from_interleaving(interleaving)?;
-                Box::new(
-                    RtpVvcPacketizer::new(mtu, ssrc, payload_type)
-                        .with_negotiated_config(config)
-                        .with_send_mode(mode)?,
-                )
+            PreparedPayload::Vvc(binding) => {
+                Box::new(RtpVvcPacketizer::new(mtu, ssrc, payload_type).with_binding(binding)?)
             }
             PreparedPayload::Vp8 => Box::new(RtpVp8Packetizer::new(mtu, ssrc, payload_type)),
             PreparedPayload::Vp9 => Box::new(RtpVp9Packetizer::new(mtu, ssrc, payload_type)),

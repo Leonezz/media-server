@@ -77,16 +77,55 @@ fn gdr_suppresses_recovering_pictures_until_the_exact_or_next_greater_poc() {
     }
 }
 
-#[test]
-fn overlapping_gdr_periods_do_not_change_the_first_recovery_boundary() {
-    // POCs and overlapping recovery points from H.266.1 V3 GDR_D. These
-    // two-region PH controls have no inter prediction or entropy dependency.
-    let mut stream = vec![sps(false)];
+// POCs and overlapping recovery points from H.266.1 V3 GDR_D. These
+// two-region PH controls have no inter prediction or entropy dependency.
+fn overlapping_gdr(reorder: bool) -> Vec<VvcNalUnit> {
+    let mut stream = vec![sps(reorder)];
     stream.extend(pair(&[0xa8, 0x28, 0x58, 0xc0], [GdrNut; 2])); // 5 -> 26
     stream.extend(pair(&[0xa8, 0x30, 0x70, 0xc0], [GdrNut; 2])); // 6 -> 33
     stream.extend(pair(&[0x11, 0x93], [TrailNut; 2])); // 25
     stream.extend(pair(&[0x11, 0xa3], [TrailNut; 2])); // 26
     stream.extend(pair(&[0xa8, 0xf0, 0x58, 0xc0], [GdrNut; 2])); // 30 -> 51
+    stream
+}
+
+#[test]
+fn a_third_gdr_cannot_erase_an_earlier_recovery_order_constraint() {
+    for (next, last, valid) in [
+        (&[0x12, 0x13], &[0x12, 0x23], true),  // 33, 34
+        (&[0x12, 0x23], &[0x12, 0x33], true),  // 34, 35, no exact 33
+        (&[0x12, 0x23], &[0x12, 0x03], true),  // 34, 32, still below 33
+        (&[0x12, 0x23], &[0x12, 0x13], false), // 34, 33
+        (&[0x12, 0x33], &[0x12, 0x23], false), // 35, 34, no exact 33
+    ] {
+        let mut stream = overlapping_gdr(true);
+        stream.extend(pair(next, [TrailNut; 2]));
+        stream.extend(pair(last, [TrailNut; 2]));
+        stream.extend(pair(&[0x13, 0x33], [TrailNut; 2])); // 51
+        let units = assemble(stream);
+        assert_eq!(units.len(), 8);
+        let mut order = VvcOutputOrder::default();
+        for (i, au) in units.iter().enumerate() {
+            let result = order.observe(au, i);
+            if !valid && i == 6 {
+                assert!(matches!(
+                    result,
+                    Err(VvcCodecError::InvalidPicture {
+                        reason: "invalid GDR recovery picture order"
+                    })
+                ));
+                assert!(order.retained_references().next().is_none());
+                break;
+            }
+            let batch = result.unwrap();
+            assert_eq!(batch.output == VvcPictureOutput::Hidden, batch.poc < 26);
+        }
+    }
+}
+
+#[test]
+fn overlapping_gdr_periods_do_not_change_the_first_recovery_boundary() {
+    let mut stream = overlapping_gdr(false);
     stream.extend(pair(&[0x12, 0x13], [TrailNut; 2])); // 33
     stream.extend(pair(&[0x13, 0x33], [TrailNut; 2])); // 51
     let pictures = assemble(stream);

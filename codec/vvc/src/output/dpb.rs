@@ -1,6 +1,6 @@
 //! Reference marking (§§8.3.2–4), storage and bumping (Annex C.5.2).
 use super::{
-    VvcOutputBatch, VvcPictureOutput,
+    VvcOutputBatch, VvcPendingOutput, VvcPictureOutput,
     references::{Mark, VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget},
     refresh::{Kind, Region, Role},
     sequence::Picture,
@@ -198,6 +198,19 @@ impl<T> Default for Dpb<T> {
             entries: Vec::new(),
             last_output: None,
         }
+    }
+}
+
+impl<T> Dpb<T> {
+    pub fn into_pending_output(mut self) -> VvcPendingOutput<T> {
+        // Keep the existing output ordering and watermark for bump().
+        // Retire all reference-only slots and per-subpicture histories.
+        self.entries.retain_mut(|e| {
+            e.marking = Marking::Unused;
+            e.subpictures = Vec::new();
+            e.latency.is_some()
+        });
+        VvcPendingOutput(self)
     }
 }
 

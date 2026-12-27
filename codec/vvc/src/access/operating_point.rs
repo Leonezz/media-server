@@ -197,9 +197,52 @@ impl OperatingPoints {
     }
 }
 
+impl VvcConfig {
+    /// Resolve a single-layer OLS against this SPS and the already bound
+    /// VPS. An OLS containing this layer alongside others is insufficient.
+    pub fn independent_ols_max_tid(&self, index: u16) -> VvcCodecResult<u8> {
+        let LayerChoice::Independent(limit) = self.operating_points().choice(index)? else {
+            return Err(VvcCodecError::unsupported("multi-layer target OLS"));
+        };
+        Ok(limit)
+    }
+}
+
+/// An exact decoder selection can override the OPI. An external declaration
+/// describes the input itself and must agree with its in-band restrictions.
+#[derive(Clone, Copy, Default)]
+pub(super) enum ExternalSelection {
+    #[default]
+    Automatic,
+    Exact(VvcOperatingPoint),
+    Declared {
+        ols_index: Option<u16>,
+        highest_tid: Option<u8>,
+    },
+}
+
+impl ExternalSelection {
+    pub(super) fn declared(
+        ols_index: Option<u16>,
+        highest_tid: Option<u8>,
+    ) -> VvcCodecResult<Self> {
+        if ols_index.is_none() && highest_tid.is_none() {
+            return Ok(Self::Automatic);
+        }
+        VvcOperatingPoint::try_new(
+            ols_index.unwrap_or_default(),
+            highest_tid.unwrap_or_default(),
+        )?;
+        Ok(Self::Declared {
+            ols_index,
+            highest_tid,
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct OperatingState {
-    pub(super) external: Option<VvcOperatingPoint>,
+    pub(super) external: ExternalSelection,
     selected: Option<VvcOperatingPoint>,
     info: OperatingInfo,
 }
@@ -210,10 +253,18 @@ pub(super) struct OperatingState {
 pub(super) struct OperatingInfo {
     declared_ols: Option<u16>,
     declared_htid_plus1: Option<u8>,
-    cvs_opi: Option<Bytes>,
+    cvs_opi: Option<CvsOpi>,
+    inherited_ols_error: Option<&'static str>,
     // A first OPI at a later CRA also describes the earlier pictures of
     // the same CVS (§7.4.3.2). Zero allows only immediate recovery pictures.
     required_htid_plus1: u8,
+}
+
+#[derive(Clone)]
+struct CvsOpi {
+    payload: Bytes,
+    ols: Option<u16>,
+    htid_plus1: Option<u8>,
 }
 
 impl OperatingInfo {
@@ -223,8 +274,22 @@ impl OperatingInfo {
         cvs_start: bool,
         required_htid_plus1: u8,
     ) -> VvcCodecResult<()> {
+        self.observe_tracked(units, cvs_start, required_htid_plus1, Err)
+    }
+
+    pub(super) fn observe_tracked<T>(
+        &mut self,
+        units: &[(VvcNalUnit, T)],
+        cvs_start: bool,
+        required_htid_plus1: u8,
+        previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
+    ) -> VvcCodecResult<()> {
         if cvs_start {
+            if let Err(error) = self.finish_cvs() {
+                previous(error)?;
+            }
             self.cvs_opi = None;
+            self.inherited_ols_error = None;
             self.required_htid_plus1 = 0;
         }
         let aud = units[0].0.header().nal_unit_type == VvcNaluType::AudNut;
@@ -237,24 +302,52 @@ impl OperatingInfo {
             }) {
                 return Err(VvcCodecError::picture("OPI outside an IRAP or GDR picture"));
             }
-            if let Some(payload) = &self.cvs_opi {
-                if payload != nal.payload() {
+            if let Some(previous) = &self.cvs_opi {
+                if previous.payload != nal.payload() {
                     return Err(VvcCodecError::picture("OPI changes within a CVS"));
                 }
             } else {
-                self.cvs_opi = Some(Bytes::copy_from_slice(nal.payload()));
-            }
-            if let Some(ols) = opi.opi_ols_idx {
-                self.declared_ols = Some(
-                    u16::try_from(ols)
-                        .map_err(|_| VvcCodecError::picture("OLS index out of range"))?,
-                );
-            }
-            if let Some(htid) = opi.opi_htid_plus1 {
-                self.declared_htid_plus1 = Some(htid);
+                let ols = opi
+                    .opi_ols_idx
+                    .map(u16::try_from)
+                    .transpose()
+                    .map_err(|_| VvcCodecError::picture("OLS index out of range"))?;
+                if ols.is_some() && ols != self.declared_ols {
+                    self.inherited_ols_error = None;
+                    self.declared_ols = ols;
+                }
+                self.declared_htid_plus1 = opi.opi_htid_plus1.or(self.declared_htid_plus1);
+                self.cvs_opi = Some(CvsOpi {
+                    payload: Bytes::copy_from_slice(nal.payload()),
+                    ols,
+                    htid_plus1: opi.opi_htid_plus1,
+                });
             }
         }
         self.required_htid_plus1 = self.required_htid_plus1.max(required_htid_plus1);
+        // The first OPI may arrive at a later CRA or GDR. Until then it
+        // can still replace either inherited restriction for this whole
+        // CVS. Once present, all further OPIs must be identical.
+        if self.cvs_opi.is_some() {
+            self.finish_cvs()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_ols(&mut self, result: VvcCodecResult<()>) -> VvcCodecResult<()> {
+        match result {
+            Err(VvcCodecError::InvalidPicture { reason }) if self.cvs_opi.is_none() => {
+                self.inherited_ols_error = Some(reason);
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    pub(super) fn finish_cvs(&self) -> VvcCodecResult<()> {
+        if let Some(reason) = self.inherited_ols_error {
+            return Err(VvcCodecError::picture(reason));
+        }
         if self
             .declared_htid_plus1
             .is_some_and(|htid| self.required_htid_plus1 > htid)
@@ -272,6 +365,10 @@ impl OperatingInfo {
 }
 
 impl OperatingState {
+    pub(super) fn finish_cvs(&self) -> VvcCodecResult<()> {
+        self.info.finish_cvs()
+    }
+
     /// Called once for a complete AU. A new CVS replaces only explicitly
     /// signalled fields. The first AU of the bitstream supplies defaults.
     pub(super) fn select<T>(
@@ -281,6 +378,7 @@ impl OperatingState {
         cvs_start: bool,
         refresh: bool,
         recovery_count: Option<u32>,
+        previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<VvcOperatingPoint> {
         let first = units[0].0.header().nal_unit_type;
         let aud = first == VvcNaluType::AudNut;
@@ -305,26 +403,49 @@ impl OperatingState {
                 .max()
                 .unwrap_or_default()
         };
-        self.info.observe(units, cvs_start, required_htid_plus1)?;
+        self.info
+            .observe_tracked(units, cvs_start, required_htid_plus1, previous)?;
         if let Some(declared) = self.info.declared_ols {
-            points.choice(declared)?;
+            self.info.check_ols(points.choice(declared).map(|_| ()))?;
         }
-        let selected = match (cvs_start, self.external, self.selected) {
+        let (declared_ols, declared_tid) = match self.external {
+            ExternalSelection::Declared {
+                ols_index,
+                highest_tid,
+            } => {
+                if ols_index
+                    .zip(self.info.declared_ols)
+                    .is_some_and(|(a, b)| a != b)
+                    || highest_tid
+                        .zip(self.info.declared_htid_plus1)
+                        .is_some_and(|(tid, opi)| opi > tid + 1)
+                {
+                    return Err(VvcCodecError::picture(
+                        "OPI conflicts with declared operating limits",
+                    ));
+                }
+                (ols_index, highest_tid)
+            }
+            _ => (None, None),
+        };
+        let mut selected = match (cvs_start, self.external, self.selected) {
             (false, _, Some(previous)) => previous,
-            (_, Some(external), _) => external,
-            (_, None, previous) => {
-                let ols_index = self
-                    .info
-                    .declared_ols
+            (_, ExternalSelection::Exact(external), _) => external,
+            (_, _, previous) => {
+                // §8.1.1 only consults the OPI of the first AU for
+                // selection. A late declaration concerns §7.4.3.2 only.
+                let first_opi = self.info.cvs_opi.as_ref();
+                let ols_index = declared_ols
+                    .or_else(|| first_opi.and_then(|opi| opi.ols))
                     .or(previous.map(VvcOperatingPoint::ols_index))
                     .unwrap_or_else(|| points.default_index());
-                let LayerChoice::Independent(limit) = points.choice(ols_index)? else {
-                    return Err(VvcCodecError::unsupported("multi-layer target OLS"));
-                };
-                let htid_plus1 = self
-                    .info
-                    .declared_htid_plus1
-                    .or(previous.map(VvcOperatingPoint::htid_plus1))
+                let limit = config.independent_ols_max_tid(ols_index)?;
+                // A stream-wide ceiling can exceed this CVS's signalled
+                // range. Preserve OPI zero (IRAP / immediate GDR only).
+                let htid_plus1 = first_opi
+                    .and_then(|opi| opi.htid_plus1)
+                    .or_else(|| declared_tid.map(|tid| tid.min(limit) + 1))
+                    .or_else(|| previous.map(VvcOperatingPoint::htid_plus1))
                     .unwrap_or(limit + 1);
                 VvcOperatingPoint {
                     ols_index,
@@ -332,10 +453,7 @@ impl OperatingState {
                 }
             }
         };
-        let LayerChoice::Independent(limit) = points.choice(selected.ols_index)? else {
-            return Err(VvcCodecError::unsupported("multi-layer target OLS"));
-        };
-        selected.checked(limit)?;
+        selected.checked(config.independent_ols_max_tid(selected.ols_index)?)?;
         for (nal, _) in units {
             nal.validate_ols_count(points.count())?;
             let header = nal.header();
@@ -344,6 +462,15 @@ impl OperatingState {
                     "temporal ID exceeds operating point",
                 ));
             }
+        }
+        // An inherited IRAP-only indication and ordinary Htid 0 have the
+        // same §8.1.1 decode target. A later OPI may lift the former for
+        // this CVS. Keep checking the inherited zero at finish_cvs().
+        if selected.htid_plus1 == 0
+            && !matches!(self.external, ExternalSelection::Exact(_))
+            && (self.info.declared_htid_plus1 != Some(0) || self.info.required_htid_plus1 > 0)
+        {
+            selected.htid_plus1 = 1;
         }
         if self.info.required_htid_plus1 > selected.htid_plus1 {
             return Err(VvcCodecError::picture(

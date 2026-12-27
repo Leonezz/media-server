@@ -225,6 +225,168 @@ fn operating_points_use_external_then_opi_then_vps_and_keep_only_valid_history()
 }
 
 #[test]
+fn stream_limits_bind_only_declared_dimensions_and_preserve_opi_zero() {
+    let read = |reader: &mut VvcAccessUnitAssembler, units: &[VvcNalUnit]| {
+        for n in units {
+            assert!(reader.push(n.clone(), ())?.is_none());
+        }
+        reader.finish()
+    };
+    for (ols, tid) in [(Some(257), None), (None, Some(7))] {
+        assert!(
+            VvcAccessUnitAssembler::<()>::default()
+                .with_operating_limits(ols, tid)
+                .is_err()
+        );
+    }
+
+    let first = assemble(1)[0].clone().into_nals();
+    let mut no_opi = first.clone();
+    no_opi.remove(1);
+    let mut reader = VvcAccessUnitAssembler::default()
+        .with_operating_limits(None, Some(6))
+        .unwrap();
+    assert!(read(&mut reader, &no_opi).is_err()); // default OLS 0
+    let point = read(&mut reader, &first)
+        .unwrap()
+        .unwrap()
+        .operating_point();
+    assert_eq!(point, VvcOperatingPoint::try_new(1, 0).unwrap());
+    let mut reader = VvcAccessUnitAssembler::default()
+        .with_operating_limits(Some(1), None)
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            read(&mut reader, &no_opi)
+                .unwrap()
+                .unwrap()
+                .operating_point(),
+            point
+        );
+        reader.reset();
+    }
+
+    let stream =
+        VvcAnnexB::decode_exact(&include_bytes!("../../../tests/vvenc-b.vvc")[..]).unwrap();
+    let mut base: Vec<_> = stream.units()[..3].iter().map(|u| u.nal.clone()).collect();
+    let mut reader = VvcAccessUnitAssembler::default()
+        .with_operating_limits(None, Some(3))
+        .unwrap();
+    assert_eq!(
+        read(&mut reader, &base)
+            .unwrap()
+            .unwrap()
+            .operating_point()
+            .highest_tid(),
+        3
+    );
+    base.insert(0, nal(OpiNut, &[0x6a])); // htid_plus1 = 5 exceeds 3 + 1
+    assert!(read(&mut reader, &base).is_err());
+    base[0] = nal(OpiNut, &[0x52]); // narrower htid_plus1 = 2
+    assert_eq!(
+        read(&mut reader, &base)
+            .unwrap()
+            .unwrap()
+            .operating_point()
+            .highest_tid(),
+        1
+    );
+
+    let mut base = vtm();
+    base.insert(1, nal(OpiNut, &[0x42]));
+    let au = read(&mut reader, &base[..8]).unwrap().unwrap();
+    assert_eq!(au.operating_point().htid_plus1(), 0);
+    assert!(read(&mut reader, &base[8..11]).is_err());
+}
+
+#[test]
+fn late_opi_replaces_an_inherited_limit_for_the_whole_cvs_but_not_the_decode_target() {
+    // VVenC CRA sequence. With external Htid 4, VTM 24 -t 4 decodes
+    // both OPI placements to POCs 15, 31, 7, 15, 31 in display order.
+    let d = include_bytes!("../../../tests/vvenc-cra.vvc");
+    let low = &[0, 0, 0, 1, 0, 0x61, 0x4a][..]; // Htid 0
+    let high = &[0, 0, 0, 1, 0, 0x61, 0x6a][..]; // Htid 4
+    let cra = &d[2540..3083];
+    let eob = &[0, 0, 0, 1, 0, 0xb1][..];
+    let read = |parts: &[&[u8]], external| -> VvcCodecResult<Vec<u8>> {
+        let input = VvcAnnexB::decode_exact(Bytes::from(parts.concat()))?;
+        let mut reader = VvcAccessUnitAssembler::default();
+        if external {
+            reader = reader.with_operating_point(VvcOperatingPoint::try_new(0, 4)?);
+        }
+        let mut points = Vec::new();
+        for (i, u) in input.units().iter().enumerate() {
+            if let Some(au) = reader.push(u.nal.clone(), i)? {
+                points.push(au.operating_point().highest_tid());
+            }
+        }
+        if let Some(au) = reader.finish()? {
+            points.push(au.operating_point().highest_tid());
+        }
+        Ok(points)
+    };
+    let split = |parts: &[&[u8]]| -> VvcCodecResult<usize> {
+        let input = VvcAnnexB::decode_exact(Bytes::from(parts.concat()))?;
+        let mut reader = VvcAccessUnitSplitter::default();
+        let mut count = 0;
+        for (i, u) in input.units().iter().enumerate() {
+            count += usize::from(reader.push(u.nal.clone(), i)?.is_some());
+        }
+        Ok(count + usize::from(reader.finish()?.is_some()))
+    };
+    let first = &d[..480];
+    let second = &d[..761];
+    for end in [eob, &[]] {
+        for parts in [
+            [first, low, cra, second, high, cra, end],
+            [first, low, cra, high, second, cra, end],
+        ] {
+            assert_eq!(read(&parts, true).unwrap(), [4; 5]);
+            assert_eq!(split(&parts).unwrap(), 5);
+        }
+        assert!(read(&[first, low, cra, second, end], true).is_err());
+        assert!(read(&[first, low, cra, second, low, cra, end], true).is_err());
+        assert!(split(&[first, low, cra, second, end]).is_err());
+        assert!(split(&[first, low, cra, second, low, cra, end]).is_err());
+    }
+    assert!(read(&[first, low, cra, second, high, first], true).is_err());
+    assert!(split(&[first, low, cra, second, high, first]).is_err());
+    assert_eq!(read(&[first, low, cra, first], false).unwrap(), [4; 3]);
+}
+
+#[test]
+fn a_late_ols_replaces_only_its_own_inherited_field() {
+    // Both IDRs use POC 0. Descending layer IDs delimit distinct AUs.
+    let first = assemble(1)[0].clone().into_nals();
+    let mut next = assemble(0)[0].clone().into_nals();
+    let mut late = next.clone();
+    next.remove(1); // the layer-0 IDR does not carry an OPI
+    // Keep the PH and use a non-CVSS CRA for the physical splitter.
+    // Only physical AU grouping and OPI membership are under test here.
+    let slice = late
+        .iter_mut()
+        .find(|n| n.header().nal_unit_type.is_vcl())
+        .unwrap();
+    let mut header = slice.header();
+    header.nal_unit_type = CraNut;
+    *slice = VvcNalUnit::try_new(header, slice.payload().clone()).unwrap();
+    let split = |end: &[VvcNalUnit]| -> VvcCodecResult<usize> {
+        let mut reader = VvcAccessUnitSplitter::default();
+        let mut count = 0;
+        for nal in first.iter().chain(&next).chain(end) {
+            count += usize::from(reader.push(nal.clone(), ())?.is_some());
+        }
+        Ok(count + usize::from(reader.finish()?.is_some()))
+    };
+    assert!(split(&[]).is_err());
+    assert_eq!(split(&late).unwrap(), 3);
+    late[1] = nal(OpiNut, &[0x4a]); // TID only; inherited OLS 1 still excludes layer 0
+    assert!(split(&late).is_err());
+    late[1] = first[1].clone(); // an explicit repetition cannot clear the conflict
+    assert!(split(&late).is_err());
+}
+
+#[test]
 fn opi_maximum_index_and_empty_selection_are_checked_at_their_source_bits() {
     let legal = &[0, 0x61, 0xc0, 0x20, 0x25];
     let trace = VvcNalUnit::inspect_slice(legal);

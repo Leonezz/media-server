@@ -739,6 +739,103 @@ fn vvc_cold_seek_keeps_an_early_pps_and_replays_only_logical_ts_nals() {
 }
 
 #[test]
+fn an_excluded_suffix_cannot_borrow_another_layers_replay_anchor() {
+    let b = include_bytes!("../../../codec/vvc/tests/vtm-ols.vvc");
+    // Both layers carry identical suffix LMCS models in slot one. Only
+    // layer zero was submitted to the decoder before switching to layer 3.
+    let mut lower = VTM[144..162].to_vec();
+    lower[5] = 0x91;
+    lower[6] |= 1;
+    let mut upper = lower.clone();
+    upper[4] = 3;
+    let bytes = [
+        &b[..389],
+        &lower,
+        &b[389..748],
+        &upper,
+        &b[..13],
+        &[0xd1, 0x40],
+        &b[569..755],
+        &b[848..948],
+        &b[1036..],
+    ]
+    .concat();
+    let session = open("excluded.vvc", bytes);
+    let frames = assemblies(&session).unwrap().frames();
+    assert_eq!(frames.len(), 4, "{:?}", session.diagnostics);
+    let mut cursor = playback().video();
+    assert_eq!(ready(&mut cursor, &session, 0), sequential(VTM)[0]);
+    for i in 1..4 {
+        let id = frames[i].record;
+        assert_eq!(
+            session
+                .reference_lists(id)
+                .unwrap()
+                .replay_start(&session, id),
+            None
+        );
+        assert!(matches!(
+            select(&mut cursor, &session, i),
+            DecodeState::Undecodable { .. }
+        ));
+    }
+}
+
+#[test]
+fn vvc_projection_keeps_only_delivered_suffix_aps_across_a_vps_change() {
+    use analyzer_inputs::InputOptions;
+
+    let first = include_bytes!("../../../codec/vvc/tests/vtm-ols.vvc");
+    let point = VvcOperatingPoint::try_new(0, 0).unwrap();
+    let expected = sequential(VTM);
+    // The same LMCS model is used immediately, used first by the next P
+    // picture, or replaced by the next IDR's prefix before it can be used.
+    for (delayed, replaced) in [(false, false), (true, false), (false, true)] {
+        let mut suffix = VTM[144..162].to_vec();
+        suffix[5] = 0x91; // SUFFIX_APS_NUT
+        suffix[6] |= u8::from(delayed);
+        let mut next = VTM.to_vec();
+        if delayed {
+            next[378] |= 0x80; // ph_lmcs_aps_id = 1 at POC 1
+        } else if !replaced {
+            next.drain(144..162);
+        }
+        for upper in [false, true] {
+            // Explicit VPS to inferred VPS, both selecting layer zero.
+            // An additional physical layer also exercises auto-selection.
+            let other = if upper { &first[389..748] } else { &[] };
+            let bytes = [&first[..389], &suffix, other, &next].concat();
+            let mut options = InputOptions::default();
+            if !upper {
+                options = options.with_vvc_operating_point(point);
+            }
+            let session = options
+                .open_source(
+                    ByteSource::from_bytes("suffix.vvc", bytes.into()),
+                    formats::VVC_ANNEX_B,
+                )
+                .unwrap();
+            let frames = assemblies(&session).unwrap().frames();
+            assert_eq!(frames.len(), 4, "{:?}", session.diagnostics);
+            let mut cursor = playback().video();
+            for i in [1, 2, 3, 2] {
+                let id = frames[i].record;
+                let anchor = usize::from(replaced || delayed && i == 1);
+                assert_eq!(
+                    session
+                        .reference_lists(id)
+                        .unwrap()
+                        .replay_start(&session, id),
+                    Some(frames[anchor].record)
+                );
+                assert_eq!(ready(&mut cursor, &session, i), expected[i - 1]);
+                assert_eq!(ready(&mut playback().video(), &session, i), expected[i - 1]);
+            }
+        }
+    }
+}
+
+#[test]
 fn vvc_replay_reaches_the_original_suffix_aps_even_when_an_idr_skips_it() {
     let expected = sequential(VTM);
     for delayed in [false, true] {

@@ -4,8 +4,8 @@ use super::{
     AnalyzerResult, AssemblyIndex, ByteSource, FrameAssembly, FrameKind, FrameSyntax,
     IndexObserver, IndexPhase, IngestDraft, PictureLayer, PictureOutput, Range, SnapshotVec,
     SubUnit, SubUnitId, VvcAccessUnitAssembler, VvcAnnexB, VvcConfig, VvcLayeredReferenceTracker,
-    VvcNalUnit, VvcOrigin, VvcOrigins, VvcParameter, VvcRandomAccess, commit_vvc_group, dimensions,
-    find_annexb_nalu_ranges, missing_vvc_zero, unresolved,
+    VvcNalUnit, VvcOrigin, VvcOrigins, VvcParameter, VvcRandomAccess, VvcReferenceTracker,
+    commit_vvc_group, dimensions, find_annexb_nalu_ranges, missing_vvc_zero, unresolved,
 };
 use codec_vvc::{
     VvcCodecError, VvcCodecResult, VvcNaluHeader,
@@ -74,6 +74,12 @@ impl<'a> Projection<'a> {
     }
 
     pub(super) fn record(&mut self, draft: &mut IngestDraft) -> AnalyzerResult<()> {
+        // The first NAL beyond EOB closes the selected reader and owns
+        // the diagnostic. Preserve later physical records without guessing
+        // a new bitstream or producing a cascade of follow-up errors.
+        if self.splitter.has_ended() && self.selected.is_none() {
+            return Ok(());
+        }
         let frame = draft.frames.last().expect("indexed NAL record");
         if frame.is_corrupted || frame.sub_units.is_empty() {
             self.close(draft);
@@ -81,12 +87,32 @@ impl<'a> Projection<'a> {
         }
         let id = frame.sub_units[0];
         let bytes = self.source.slice_bytes(frame.payload_range.clone())?;
-        match VvcNalUnit::decode_exact(bytes).and_then(|nal| self.splitter.push(nal, id)) {
+        let nal = match VvcNalUnit::decode_exact(bytes) {
+            Ok(nal) => nal,
+            Err(error) => {
+                self.close(draft);
+                unresolved(draft, id, &error);
+                return Ok(());
+            }
+        };
+        let mut at = id;
+        match self
+            .splitter
+            .finish_before_tracked(&nal, |&source| at = source)
+        {
             Ok(Some(group)) => self.process(draft, group)?,
             Ok(None) => (),
             Err(error) => {
                 self.close(draft);
-                unresolved(draft, id, &error);
+                unresolved(draft, at, &error);
+            }
+        }
+        match self.splitter.push_tracked(nal, id, |&source| at = source) {
+            Ok(Some(group)) => self.process(draft, group)?,
+            Ok(None) => (),
+            Err(error) => {
+                self.close(draft);
+                unresolved(draft, at, &error);
             }
         }
         Ok(())
@@ -129,24 +155,39 @@ impl<'a> Projection<'a> {
                     Ok(plan) => plan,
                     Err(error) => {
                         self.close_selected(draft);
+                        self.history.clear();
                         unresolved(draft, id, &error);
                         return Ok(());
                     }
                 }
             };
-            if self
-                .selected
-                .as_ref()
-                .is_some_and(|s| !s.plan.same_target(&plan))
+            if let Some(selected) = self.selected.as_mut()
+                && selected.plan.same_target(&plan)
             {
-                // Layer-local POC, DPB and decoder histories never cross an
-                // OLS switch. Parameter slots are restored separately.
-                self.close_selected(draft);
-            }
-            if let Some(selected) = self.selected.as_mut() {
-                selected.plan = plan;
+                // A projected PU may fail only when the next AUD arrives.
+                // Validate it before giving that AUD to the old reader so
+                // a complete, self-contained CVSS can still restart.
+                let mut at = id;
+                if let Err(error) = selected.finish_before(draft, &group[0].0, &mut at) {
+                    unresolved(draft, at, &error);
+                    self.history.clear();
+                    self.selected = Some(self.restore(draft, plan)?);
+                } else {
+                    selected.plan = plan;
+                }
             } else {
-                self.selected = Some(self.restore(draft, plan)?);
+                // §C.5.2.2. A selection change rebuilds the reader and
+                // reference history. Only a complete preceding selection
+                // can pass on pending output and proven suffix origins.
+                let prior = self.selected.take().and_then(|s| s.finish(draft));
+                if prior.is_none() {
+                    self.history.clear();
+                }
+                let mut selected = self.restore(draft, plan)?;
+                if let Some(prior) = prior {
+                    selected.inherit(prior);
+                }
+                self.selected = Some(selected);
             }
         }
         for (nal, tag) in group {
@@ -175,7 +216,9 @@ impl<'a> Projection<'a> {
     fn close(&mut self, draft: &mut IngestDraft) {
         self.close_selected(draft);
         self.history.clear();
-        self.splitter = VvcAccessUnitSplitter::default();
+        if !self.splitter.has_ended() {
+            self.splitter = VvcAccessUnitSplitter::default();
+        }
     }
 
     fn restore(&self, draft: &IngestDraft, plan: VvcOlsSelection) -> AnalyzerResult<Selected> {
@@ -218,17 +261,18 @@ impl<'a> Projection<'a> {
     }
 
     fn close_selected(&mut self, draft: &mut IngestDraft) {
-        if let Some(mut selected) = self.selected.take() {
+        if let Some(selected) = self.selected.take() {
             selected.finish(draft);
         }
     }
 
     pub(super) fn finish(mut self, draft: &mut IngestDraft) -> AnalyzerResult<()> {
-        match self.splitter.finish() {
+        let mut at = None;
+        match self.splitter.finish_tracked(|&source| at = Some(source)) {
             Ok(Some(group)) => self.process(draft, group)?,
             Ok(None) => (),
             Err(error) => {
-                if let Some(id) = draft.sub_units.last().map(|u| u.id) {
+                if let Some(id) = at {
                     unresolved(draft, id, &error);
                 }
             }
@@ -405,6 +449,34 @@ impl AssemblyIndex {
 }
 
 impl Selected {
+    fn inherit(&mut self, previous: Self) {
+        if let (VvcOlsSelection::Independent(before), VvcOlsSelection::Independent(after)) =
+            (&previous.plan, &self.plan)
+            && before.layer_id() == after.layer_id()
+        {
+            let old = &previous.origins.positions;
+            let new = &self.origins.positions;
+            self.origins.references = previous.origins.references.continue_layer(|kind, id| {
+                let slot = VvcParameter::Aps(kind, id);
+                matches!(old.get(&slot), Some(VvcOrigin::Unit(_)))
+                    && old.get(&slot) == new.get(&slot)
+            });
+            return;
+        }
+        let prior = match previous.reader {
+            Reader::Independent { .. } => previous.origins.references.into_pending_output(),
+            Reader::Layered(layered) => layered.tracker.into_pending_output(),
+        };
+        match &mut self.reader {
+            Reader::Independent { .. } => {
+                self.origins.references = VvcReferenceTracker::after_switch(prior);
+            }
+            Reader::Layered(layered) => {
+                layered.tracker = VvcLayeredReferenceTracker::after_switch(prior);
+            }
+        }
+    }
+
     fn new(
         plan: VvcOlsSelection,
         origins: VvcOrigins,
@@ -429,6 +501,35 @@ impl Selected {
             reader,
             origins,
         })
+    }
+
+    fn finish_before(
+        &mut self,
+        draft: &mut IngestDraft,
+        next: &VvcNalUnit,
+        at: &mut SubUnitId,
+    ) -> VvcCodecResult<()> {
+        match &mut self.reader {
+            Reader::Independent { reader, pending } => {
+                if let Some(au) = reader.finish_before(next).inspect_err(|_| {
+                    if let Some(previous) = pending {
+                        *at = SubUnitId((previous.end - 1) as u32);
+                    }
+                })? {
+                    let previous = pending.take().expect("projected AU origin");
+                    commit_vvc_group(draft, au, previous, &mut self.origins);
+                }
+            }
+            Reader::Layered(layered) => {
+                if let Some(au) = layered
+                    .reader
+                    .finish_before_tracked(next, |&source| *at = source)?
+                {
+                    layered.commit(draft, &mut self.origins, au)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn push(
@@ -480,16 +581,10 @@ impl Selected {
                     .vvc_projection
                     .insert(id, VvcProjection::Rewritten(self.plan.rewrite()));
             }
+            self.finish_before(draft, &nal, at)?;
+            *at = id;
             match &mut self.reader {
                 Reader::Independent { reader, pending } => {
-                    if let Some(au) = reader.finish_before(&nal).inspect_err(|_| {
-                        if let Some(previous) = pending {
-                            *at = SubUnitId((previous.end - 1) as u32);
-                        }
-                    })? {
-                        let previous = pending.take().expect("projected AU origin");
-                        commit_vvc_group(draft, au, previous, &mut self.origins);
-                    }
                     // A projected AU may keep its PPS, APS or end markers
                     // even when it loses every coded picture.
                     pending.get_or_insert(start..end).end = end;
@@ -512,40 +607,36 @@ impl Selected {
         Ok(())
     }
 
-    fn finish(&mut self, draft: &mut IngestDraft) {
+    fn finish(mut self, draft: &mut IngestDraft) -> Option<Self> {
         match &mut self.reader {
             Reader::Independent { reader, pending } => {
-                let Some(group) = pending.take() else {
-                    return;
-                };
+                let group = pending.take()?;
                 match reader.finish() {
                     Ok(Some(au)) => commit_vvc_group(draft, au, group, &mut self.origins),
-                    Ok(None) => (),
-                    Err(error) => unresolved(draft, SubUnitId((group.end - 1) as u32), &error),
+                    Ok(None) => return None,
+                    Err(error) => {
+                        unresolved(draft, SubUnitId((group.end - 1) as u32), &error);
+                        return None;
+                    }
                 }
             }
             Reader::Layered(layered) => {
-                let Some(mut at) = layered
+                let mut at = layered
                     .pending
                     .back()
-                    .map(|g| SubUnitId((g.end - 1) as u32))
-                else {
-                    return;
+                    .map(|g| SubUnitId((g.end - 1) as u32))?;
+                let result = match layered.reader.finish_tracked(|&source| at = source) {
+                    Ok(Some(au)) => layered.commit(draft, &mut self.origins, au),
+                    Ok(None) => return None,
+                    Err(error) => Err(error),
                 };
-                let result = layered
-                    .reader
-                    .finish_tracked(|&source| at = source)
-                    .and_then(|au| {
-                        if let Some(au) = au {
-                            layered.commit(draft, &mut self.origins, au)?;
-                        }
-                        Ok(())
-                    });
                 if let Err(error) = result {
                     unresolved(draft, at, &error);
+                    return None;
                 }
             }
         }
+        Some(self)
     }
 }
 

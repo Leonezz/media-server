@@ -790,15 +790,14 @@ fn rtsp_declarations_preserve_receiver_fields_without_negotiating_them() {
     let interleaved = format!("{all};sprop-max-don-diff=1;sprop-depack-buf-bytes=16")
         .parse::<RtpVvcFmtp>()
         .unwrap();
-    let (config, limits) = interleaved.declarative_binding().unwrap();
-    assert_eq!(config, None);
-    let limits = limits.unwrap();
+    let binding = interleaved.declarative_binding().unwrap();
+    assert_eq!(binding.config(), None);
+    let limits = binding.interleaving().unwrap();
     assert_eq!(limits.max_don_diff(), 1);
     assert_eq!(limits.depack_buf_bytes(), 16);
     for declaration in [
         "sprop-max-don-diff=1;sprop-depack-buf-bytes=4294967295",
         "sprop-ols-id=1",
-        "sprop-sublayer-id=1",
         "interop-constraints=wA==",
     ] {
         let parsed = format!("{all};{declaration}")
@@ -1732,16 +1731,84 @@ fn runtime_rejects_ambiguous_au_and_recovers_without_a_partial_configuration() {
 }
 
 #[test]
+fn selected_fmtp_uses_the_inferred_sublayer_level_and_preserves_packet_order() {
+    use codec_vvc::{VvcAnnexB, VvcConfig};
+
+    let stream =
+        VvcAnnexB::decode_exact(&include_bytes!("../../../../../codec/vvc/tests/vvenc-b.vvc")[..])
+            .unwrap();
+    let sps = &stream.units()[0].nal;
+    // Six sublayers. Independently insert level 1 at index 4; entries
+    // 0..3 inherit 1. The top sublayer retains level 2.1.
+    assert_eq!(&sps.payload()[..7], &[0, 0xab, 2, 16, 0x80, 0, 0]);
+    let with_level = |sublayer| {
+        let mut payload = vec![0, 0xab, 2, 35, 0x80, 0x80, sublayer, 0];
+        payload.extend_from_slice(&sps.payload()[7..]);
+        VvcConfig::try_new(
+            None,
+            VvcNalUnit::try_new(sps.header(), payload.into()).unwrap(),
+            stream.units()[1].nal.clone(),
+        )
+        .unwrap()
+    };
+    let config = with_level(16);
+    let raised = with_level(32);
+    for order in [
+        VvcSendMode::IN_ORDER,
+        VvcSendMode::slice_first(1024).unwrap(),
+    ] {
+        for tid in 0..=6 {
+            let mode = order.with_sublayer_id(tid).unwrap();
+            let declared = RtpVvcFmtp::from_config(&config, mode).unwrap();
+            let text = declared.to_string();
+            let report = RtpVvcFmtp::inspect_text(&text);
+            let field = report.tree.find_by_path("sprop-sublayer-id").unwrap();
+            assert_eq!(&text[field.span.byte_range()], tid.to_string());
+            let mut parsed = report.parsed.unwrap();
+            assert_eq!(parsed, text.parse().unwrap());
+            assert_eq!(parsed.level_id, Some(if tid < 5 { 16 } else { 35 }));
+            let binding = parsed.declarative_binding().unwrap();
+            assert_eq!(binding.config(), Some(&config));
+            assert_eq!(binding.send_mode().unwrap(), mode);
+            assert_eq!(binding.sublayer_id(), Some(tid));
+            assert_eq!(binding.ols_id(), None);
+            // Only the sublayer level changes in the in-band replacement.
+            // The selected tier/level must be checked on updates too.
+            assert_eq!(binding.check_config(&raised).is_ok(), tid >= 5);
+            parsed.level_id = Some(if tid < 5 { 35 } else { 16 });
+            assert!(parsed.declarative_binding().is_err());
+        }
+    }
+    let mut manual = RtpVvcFmtp::default();
+    for tid in 0..=6 {
+        manual.sprop_sublayer_id = Some(tid);
+        let binding = manual.negotiated_binding().unwrap();
+        assert_eq!(binding.sublayer_id(), Some(tid));
+        assert!(binding.config().is_none());
+    }
+    manual.sprop_sublayer_id = Some(7);
+    assert!(manual.declarative_binding().is_err());
+    assert!(VvcSendMode::IN_ORDER.with_sublayer_id(7).is_err());
+    assert!(VvcSendMode::IN_ORDER.with_ols_id(257).is_err());
+    for id in [0, 1, 256] {
+        let mode = VvcSendMode::IN_ORDER.with_ols_id(id).unwrap();
+        assert!(RtpVvcFmtp::from_config(&config, mode).is_err());
+        assert!(
+            format!("sprop-ols-id={id}")
+                .parse::<RtpVvcFmtp>()
+                .unwrap()
+                .declarative_binding()
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn runtime_fmtp_rejects_unsupported_modes_and_conflicting_sets() {
     let pictures = vtm_pictures();
     let config = pictures[0].config();
     let mut params = RtpVvcFmtp::try_from(config).unwrap();
-    for extra in [
-        "sprop-ols-id=1",
-        "recv-ols-id=2",
-        "recv-sublayer-id=1",
-        "sprop-sublayer-id=1",
-    ] {
+    for extra in ["sprop-ols-id=1", "recv-ols-id=2", "recv-sublayer-id=1"] {
         let text = format!("{params};{extra}");
         assert!(
             text.parse::<RtpVvcFmtp>()
@@ -1793,7 +1860,6 @@ fn no_out_of_band_sets_can_only_negotiate_the_default_operating_point() {
         "sub-profile-id=AQIDBA",
         "interop-constraints=wA==",
         "interop-constraints=AA==",
-        "sprop-sublayer-id=1",
         "max-recv-level-id=67",
         "max-lsr=4294967296",
         "max-fps=3000",
@@ -1844,8 +1910,15 @@ fn inband_sps_cannot_widen_the_negotiated_operating_point() {
         )))
     };
     for config in [None, Some(key.config().clone())] {
+        let declared = config
+            .as_ref()
+            .map(RtpVvcFmtp::try_from)
+            .transpose()
+            .unwrap()
+            .unwrap_or_default();
         let mut sender = RtpVvcPacketizer::new(1200, 42, 96.try_into().unwrap())
-            .with_negotiated_config(config.clone());
+            .with_binding(declared.declarative_binding().unwrap())
+            .unwrap();
         let seq = sender.rtp_header().sequence_number;
         assert!(matches!(
             sender.packetize(stage()),
@@ -1873,14 +1946,15 @@ fn inband_sps_cannot_widen_the_negotiated_operating_point() {
     }
     let bound = RtpVvcFmtp::try_from(raised.config())
         .unwrap()
-        .to_video_config()
+        .declarative_binding()
         .unwrap();
     let mut sender = RtpVvcPacketizer::new(1200, 42, 96.try_into().unwrap())
-        .with_negotiated_config(bound.clone());
+        .with_binding(bound.clone())
+        .unwrap();
     sender.packetize(stage()).unwrap();
     sender.packetize(frame()).unwrap();
     assert!(!sender.build().unwrap().is_empty());
-    let mut rx = RtpVvcSequencer::new_passthru(bound);
+    let mut rx = RtpVvcSequencer::from_binding(bound).unwrap();
     rx.enqueue(altered).unwrap();
     assert_eq!(rx.try_dump().len(), 1);
 }

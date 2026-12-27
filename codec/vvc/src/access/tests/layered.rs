@@ -5,6 +5,61 @@ const GROUPED: &[u8] = include_bytes!("../../../tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../tests/vtm-ilrp.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../tests/vtm-spatial.vvc");
 
+#[test]
+fn physical_eob_commits_the_complete_au_and_rejects_every_trailing_nal() {
+    let nals = vtm();
+    let mut splitter = VvcAccessUnitSplitter::default();
+    for (i, n) in nals[..7].iter().enumerate() {
+        assert!(splitter.push(n.clone(), i).unwrap().is_none());
+    }
+    let au = splitter
+        .push(nal(VvcNaluType::EobNut, &[]), 7)
+        .unwrap()
+        .unwrap();
+    assert!(au.starts_cvs());
+    assert_eq!(au.units().len(), 8);
+    assert!(splitter.has_ended());
+    for (i, n) in nals[..7].iter().enumerate() {
+        let mut at = None;
+        let error = splitter.push_tracked(n.clone(), i + 8, |&tag| at = Some(tag));
+        assert!(matches!(
+            error,
+            Err(VvcCodecError::InvalidPicture {
+                reason: "NAL after end of bitstream"
+            })
+        ));
+        assert_eq!(at, Some(i + 8));
+    }
+    assert!(splitter.finish().unwrap().is_none());
+}
+
+#[test]
+fn physical_ols_failure_names_the_original_opi_at_aud_or_eof() {
+    let mut bytes = include_bytes!("../../../tests/vtm-ols.vvc").to_vec();
+    bytes[13] = 0xe5; // OLS 0 excludes the layer 3 VCL in this AU.
+    let stream = VvcAnnexB::decode_exact(bytes.as_slice()).unwrap();
+    for eof in [false, true] {
+        let mut splitter = VvcAccessUnitSplitter::default();
+        for (i, unit) in stream.units()[..15].iter().enumerate() {
+            assert!(splitter.push(unit.nal.clone(), i).unwrap().is_none());
+        }
+        let mut at = None;
+        let track = |&tag: &usize| at = Some(tag);
+        let result = if eof {
+            splitter.finish_tracked(track)
+        } else {
+            splitter.push_tracked(stream.units()[15].nal.clone(), 15, track)
+        };
+        assert!(matches!(
+            result,
+            Err(VvcCodecError::InvalidPicture {
+                reason: "CVS layer outside signalled OPI"
+            })
+        ));
+        assert_eq!(at, Some(1));
+    }
+}
+
 fn physical(data: impl Into<Bytes>) -> (VvcLayerSurvey, Vec<VvcPhysicalAccessUnit<usize>>) {
     let stream = VvcAnnexB::decode_exact(data.into()).unwrap();
     let mut splitter = VvcAccessUnitSplitter::default();

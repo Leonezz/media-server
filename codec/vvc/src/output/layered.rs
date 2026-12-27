@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use super::{
     Boundary, Dpb, Input, Order, Sequence, VvcAssemblyPosition, VvcCodecError, VvcCodecResult,
-    VvcOutputBatch, advance, sequence::Limits,
+    VvcOutputBatch, VvcPendingOutput, advance, sequence::Limits,
 };
 use crate::{VvcLayerId, access::VvcLayeredAccessUnit};
 
@@ -43,6 +43,20 @@ impl<T> Default for VvcLayeredOutputOrder<T> {
 }
 
 impl<T> VvcLayeredOutputOrder<T> {
+    /// Retire the old selection after its final complete AU.
+    pub fn into_pending_output(self) -> VvcPendingOutput<T> {
+        self.dpb.into_pending_output()
+    }
+
+    /// The first PU of the next CVSS decides on the previous pictures.
+    /// The decision is published only if the whole AU succeeds.
+    pub fn from_pending_output(pending: VvcPendingOutput<T>) -> Self {
+        Self {
+            dpb: pending.0,
+            ..Self::default()
+        }
+    }
+
     /// Invalidate all layers and pending displays after an input gap.
     pub fn reset(&mut self) {
         *self = Self::default();
