@@ -155,6 +155,11 @@ fn mixed_subpictures_never_promote_a_partial_idr_to_random_access() {
     assert_eq!(au.slices()[1].nal_unit_type, TrailNut);
     assert_eq!(au.random_access(), VvcRandomAccess::None);
     assert!(!au.can_start_stream());
+    assert!(
+        crate::output::VvcOutputOrder::default()
+            .observe(&au, ())
+            .is_err()
+    );
     let aud = au.make_aud().unwrap();
     assert!(matches!(aud.syntax(), VvcSyntax::Aud(a) if !a.aud_irap_or_gdr_flag));
     nals.insert(0, aud);

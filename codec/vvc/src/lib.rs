@@ -11,6 +11,7 @@ pub use access::{
 };
 mod errors;
 pub mod nalu;
+pub mod output;
 
 pub use errors::{VvcCodecError, VvcCodecResult};
 pub use nalu::{VvcLayerId, VvcNaluHeader, VvcNaluType, VvcTemporalIdPlus1};

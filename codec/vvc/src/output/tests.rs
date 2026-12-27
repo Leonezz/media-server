@@ -1,0 +1,648 @@
+use super::*;
+use crate::{
+    VvcAccessUnitAssembler, VvcAnnexB, VvcNalUnit, VvcNaluHeader,
+    access::{VvcRefPicList, VvcReference, VvcSliceType},
+};
+use bytes::Bytes;
+use wire_codec::WireDecode;
+
+mod subpictures;
+
+const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
+const VVENC_B: &[u8] = include_bytes!("../../tests/vvenc-b.vvc");
+
+#[test]
+fn vvenc_real_b_frames_preserve_their_radl_and_trailing_dependencies() {
+    // VVenC 1.14.0 / FFmpeg trace_headers: IDR_W_RADL, seven RADL,
+    // four STSA. Htid=5, DPB capacity=7 and reorder limit=5.
+    let pocs = [7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10];
+    for eob in [false, true] {
+        let mut units = nals(VVENC_B);
+        if eob {
+            units.push(nal(VvcNaluType::EobNut, &[]));
+        }
+        let pictures = assemble(units);
+        assert_eq!(pictures.len(), pocs.len());
+        let mut order = VvcOutputOrder::default();
+        let mut output = Vec::new();
+        for (id, au) in pictures.iter().enumerate() {
+            let batch = order.observe(au, id).unwrap();
+            assert_eq!(batch.poc, pocs[id]);
+            assert_eq!(batch.references.len(), 1);
+            if id > 0 {
+                assert_eq!(au.slices()[0].slice_type(), VvcSliceType::B);
+                for list in &batch.references[0].lists {
+                    assert!(list[0].active);
+                    for r in list.iter().filter(|entry| entry.active) {
+                        let prior = r.source.id().unwrap();
+                        assert!(prior < id);
+                        assert_eq!(r.source.poc(), Some(pocs[prior]));
+                    }
+                }
+            }
+            output.extend(batch.before.into_iter().map(|i| pocs[i]));
+            if batch.output == VvcPictureOutput::Immediate {
+                output.push(batch.poc);
+            }
+            output.extend(batch.after.into_iter().map(|i| pocs[i]));
+        }
+        let count = if eob { 12 } else { 7 };
+        assert_eq!(output, (0..count).collect::<Vec<_>>());
+    }
+}
+
+fn nals(bytes: &[u8]) -> Vec<VvcNalUnit> {
+    VvcAnnexB::decode_exact(Bytes::copy_from_slice(bytes))
+        .unwrap()
+        .units()
+        .iter()
+        .map(|n| n.nal.clone())
+        .collect()
+}
+
+fn assemble(nals: impl IntoIterator<Item = VvcNalUnit>) -> Vec<VvcAccessUnit> {
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let mut result = Vec::new();
+    for n in nals {
+        result.extend(assembler.push(n, ()).unwrap());
+    }
+    result.extend(assembler.finish().unwrap());
+    result
+}
+
+fn nal(kind: VvcNaluType, payload: &'static [u8]) -> VvcNalUnit {
+    VvcNalUnit::try_new(VvcNaluHeader::new(kind), Bytes::from_static(payload)).unwrap()
+}
+
+fn edit(n: &VvcNalUnit, change: impl FnOnce(&mut [u8])) -> VvcNalUnit {
+    let mut payload = n.payload().to_vec();
+    change(&mut payload);
+    VvcNalUnit::try_new(n.header(), payload.into()).unwrap()
+}
+
+#[test]
+fn vtm_low_delay_keeps_active_slots_and_immediate_output() {
+    let pictures = assemble(nals(VTM));
+    let mut order = VvcOutputOrder::default();
+    assert_eq!(pictures.len(), 3);
+    for (i, au) in pictures.iter().enumerate() {
+        let result = order.observe(au, 100 + i).unwrap();
+        assert_eq!(result.poc, i as i32);
+        assert_eq!(result.reset, i == 0);
+        assert_eq!(result.output, VvcPictureOutput::Immediate);
+        assert!(result.before.is_empty() && result.after.is_empty());
+        let active = result.references[0].lists[0]
+            .iter()
+            .filter(|r| r.active)
+            .map(|r| r.source.id().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(active, (100..100 + i).rev().collect::<Vec<_>>());
+        assert!(result.references[0].lists[1].iter().all(|r| !r.active));
+    }
+    assert_eq!(
+        order.retained_references().collect::<Vec<_>>(),
+        [(100, false), (101, false), (102, false)]
+    );
+}
+
+// The SPS initially codes capacity 5 / reorder 0. Replacing 00101 1 by
+// 011 010 gives capacity 3 / reorder 1 without shifting the following bits.
+// The P and B headers below were cross-checked with FFmpeg trace_headers.
+// The last three bytes are synthetic entropy data, used only for framing.
+fn reordered() -> Vec<VvcNalUnit> {
+    let mut units = nals(&VTM[..306]);
+    units[1] = edit(&units[1], |sps| {
+        assert_eq!(sps[12], 0x5f);
+        sps[12] = 0xd7;
+    });
+    units.push(nal(
+        VvcNaluType::TrailNut,
+        &[0x94, 0x0a, 0x51, 0x42, 0x5b, 0xe0, 0xab, 0xcd, 0x80],
+    ));
+    units.push(nal(
+        VvcNaluType::TrailNut,
+        &[0x94, 0x06, 0x51, 0x8b, 0x53, 0xf0, 0xab, 0xcd, 0x80],
+    ));
+    units
+}
+
+#[test]
+fn b_picture_releases_in_poc_order_and_only_eob_proves_a_final_flush() {
+    for end in [None, Some(VvcNaluType::EosNut), Some(VvcNaluType::EobNut)] {
+        let mut nals = reordered();
+        nals.extend(end.map(|kind| nal(kind, &[])));
+        let pictures = assemble(nals);
+        assert_eq!(pictures[2].slices()[0].slice_type(), VvcSliceType::B);
+        let mut order = VvcOutputOrder::default();
+        let i = order.observe(&pictures[0], 'I').unwrap();
+        let p = order.observe(&pictures[1], 'P').unwrap();
+        let b = order.observe(&pictures[2], 'B').unwrap();
+        assert_eq!([i.poc, p.poc, b.poc], [0, 2, 1]);
+        assert_eq!(i.output, VvcPictureOutput::Implicit);
+        assert!(i.before.is_empty() && i.after.is_empty());
+        assert_eq!(p.output, VvcPictureOutput::Implicit);
+        assert_eq!(p.before, ['I']);
+        assert_eq!(b.output, VvcPictureOutput::Immediate);
+        assert_eq!(b.references[0].lists[0][0].source.id(), Some('I'));
+        assert_eq!(b.references[0].lists[1][0].source.id(), Some('P'));
+        if end == Some(VvcNaluType::EobNut) {
+            assert_eq!(b.after, ['P']);
+            assert_eq!(order.retained_references().count(), 0);
+        } else {
+            assert!(b.after.is_empty());
+        }
+    }
+}
+
+#[test]
+fn cvss_uses_its_own_prior_output_flag_even_after_eos_and_a_parameter_change() {
+    for discard in [false, true] {
+        let mut stream = reordered();
+        stream.push(nal(VvcNaluType::EosNut, &[]));
+        let mut following = nals(&VTM[..306]);
+        if discard {
+            following[5] = edit(&following[5], |idr| idr[2] |= 0x08);
+        }
+        stream.extend(following);
+        let pictures = assemble(stream);
+        let mut order = VvcOutputOrder::default();
+        let batches = pictures
+            .iter()
+            .enumerate()
+            .map(|(i, p)| order.observe(p, i).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(batches.len(), 4);
+        let last = &batches[3];
+        assert!(last.reset);
+        assert_eq!(last.poc, 0);
+        assert_eq!(last.output, VvcPictureOutput::Immediate);
+        if discard {
+            assert_eq!(last.discarded, [1]);
+            assert!(last.before.is_empty());
+        } else {
+            assert_eq!(last.before, [1]);
+            assert!(last.discarded.is_empty());
+        }
+        assert_eq!(
+            order.retained_references().collect::<Vec<_>>(),
+            [(3, false)]
+        );
+    }
+}
+
+#[test]
+fn missing_active_reference_does_not_publish_releases_or_revive_old_state() {
+    let mut stream = reordered();
+    let missing = stream.remove(6);
+    stream.push(missing);
+    let pictures = assemble(stream);
+    let mut order = VvcOutputOrder::default();
+    order.observe(&pictures[0], 0).unwrap();
+    assert!(matches!(
+        order.observe(&pictures[1], 1),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "missing active reference picture"
+        })
+    ));
+    assert_eq!(order.retained_references().count(), 0);
+    assert!(order.observe(&pictures[2], 2).is_err());
+    let recovered = order.observe(&pictures[0], 3).unwrap();
+    assert!(recovered.reset && recovered.before.is_empty());
+}
+
+#[test]
+fn a_gap_and_an_identically_configured_fresh_assembler_both_break_continuity() {
+    let a = assemble(reordered());
+    let b = assemble(reordered());
+    let mut order = VvcOutputOrder::default();
+    order.observe(&a[0], 0).unwrap();
+    assert!(order.observe(&b[1], 1).is_err());
+    order.observe(&b[0], 2).unwrap();
+    order.reset();
+    assert!(order.observe(&b[1], 3).is_err());
+    order.observe(&a[0], 4).unwrap();
+    let independent = order.observe(&b[0], 5).unwrap();
+    assert!(independent.before.is_empty() && independent.discarded.is_empty());
+    assert_eq!(order.observe(&b[1], 6).unwrap().before, [5]);
+}
+
+#[test]
+fn poc_uses_signed_wrap_explicit_cycles_and_asymmetric_half_range() {
+    use sequence::derive_poc;
+    assert_eq!(derive_poc(1, None, 16, false, Some(15)).unwrap(), 17);
+    assert_eq!(derive_poc(15, None, 16, false, Some(1)).unwrap(), -1);
+    assert_eq!(derive_poc(0, None, 16, false, Some(-1)).unwrap(), 0);
+    assert_eq!(derive_poc(0, None, 16, false, Some(8)).unwrap(), 16);
+    assert_eq!(derive_poc(8, None, 16, false, Some(0)).unwrap(), 8);
+    assert_eq!(derive_poc(3, Some(2), 16, true, None).unwrap(), 35);
+    assert_eq!(derive_poc(3, None, 16, true, Some(15)).unwrap(), 3);
+    assert!(derive_poc(0, None, 16, false, None).is_err());
+    assert!(derive_poc(0, Some(1 << 27), 16, true, None).is_err());
+    assert!(derive_poc(0, None, 16, false, Some(i32::MAX)).is_err());
+}
+
+#[test]
+fn consecutive_au_wrap_keeps_the_same_real_reference_identity() {
+    let mut stream = nals(VTM);
+    for (i, low) in [(5, 255u8), (8, 0), (11, 1)] {
+        stream[i] = edit(&stream[i], |slice| {
+            slice[0] = (slice[0] & 0xfc) | (low >> 6);
+            slice[1] = (slice[1] & 3) | (low << 2);
+        });
+    }
+    let pictures = assemble(stream);
+    let mut order = VvcOutputOrder::default();
+    for (i, au) in pictures.iter().enumerate() {
+        let batch = order.observe(au, i).unwrap();
+        assert_eq!(batch.poc, 255 + i as i32);
+        if i != 0 {
+            assert_eq!(batch.references[0].lists[0][0].source.id(), Some(i - 1));
+        }
+    }
+}
+
+#[test]
+fn weighted_deltas_do_not_advance_the_long_term_cycle_or_reuse_a_missing_msb() {
+    use VvcReferenceTarget::*;
+    let pictures = assemble(nals(VTM));
+    let mut extra = pictures[1].slices()[0].controls.lists[0].clone();
+    extra.delta_poc_msb_cycle_lt = vec![Some(1), None, Some(2)];
+    extra.poc_lsb_lt = vec![2, 7, 11];
+    let short = |delta| VvcReference {
+        st_ref_pic_flag: Some(true),
+        abs_delta_poc_st: Some(delta),
+        strp_entry_sign_flag: (delta != 0).then_some(true),
+        rpls_poc_lsb_lt: None,
+    };
+    let long = || VvcReference {
+        st_ref_pic_flag: Some(false),
+        abs_delta_poc_st: None,
+        strp_entry_sign_flag: None,
+        rpls_poc_lsb_lt: None,
+    };
+    let list = VvcRefPicList {
+        ltrp_in_header_flag: Some(true),
+        entries: vec![short(1), long(), short(0), long(), short(3), long()],
+    };
+    let mut input = Sequence::next(&mut None, &pictures[0], Boundary::Continue).unwrap();
+    input.poc = 68;
+    input.modulus = 16;
+    let mut result = Vec::new();
+    references::targets(&list, &extra, &input, true, |target| {
+        result.push(target);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        result,
+        [
+            ShortTerm(66),
+            LongTerm(50),
+            ShortTerm(66),
+            LongTermLsb(7),
+            ShortTerm(63),
+            LongTerm(27)
+        ]
+    );
+}
+
+fn role(kind: VvcNaluType) -> refresh::Role {
+    refresh::Role {
+        kind: refresh::Kind::Uniform(kind),
+        recovery: refresh::Recovery::None,
+        first_field: false,
+    }
+}
+
+fn picture(poc: i32) -> Picture {
+    Picture {
+        role: role(VvcNaluType::TrailNut),
+        tid: 0,
+        non_ref: false,
+        poc,
+        modulus: 256,
+        clvss: false,
+        output: true,
+        geometry: {
+            static GEOMETRY: std::sync::OnceLock<crate::access::VvcReferenceGeometry> =
+                std::sync::OnceLock::new();
+            *GEOMETRY.get_or_init(|| assemble(nals(VTM))[0].config().reference_geometry())
+        },
+        subpictures: Vec::new(),
+        limits: sequence::Limits {
+            capacity: 3,
+            reorder: 1,
+            latency: None,
+        },
+    }
+}
+
+fn store(dpb: &mut Dpb<i32>, pic: Picture) -> VvcCodecResult<VvcOutputBatch<i32>> {
+    let mut batch = VvcOutputBatch::new(&pic, 1);
+    dpb.store(&pic, pic.poc, &mut batch)?;
+    Ok(batch)
+}
+
+#[test]
+fn latency_counts_only_output_pictures_reordered_past_a_pending_picture() {
+    let mut dpb = Dpb::default();
+    let limits = sequence::Limits::from(&crate::access::VvcDpbParameters {
+        dpb_max_dec_pic_buffering_minus1: 2,
+        dpb_max_num_reorder_pics: 1,
+        dpb_max_latency_increase_plus1: 1,
+    });
+    let pending = store(
+        &mut dpb,
+        Picture {
+            limits,
+            ..picture(2)
+        },
+    )
+    .unwrap();
+    assert_eq!(pending.output, VvcPictureOutput::Implicit);
+    let hidden = store(
+        &mut dpb,
+        Picture {
+            limits,
+            output: false,
+            ..picture(0)
+        },
+    )
+    .unwrap();
+    assert_eq!(hidden.output, VvcPictureOutput::Hidden);
+    assert!(hidden.before.is_empty() && hidden.after.is_empty());
+    let shown = store(
+        &mut dpb,
+        Picture {
+            limits,
+            ..picture(1)
+        },
+    )
+    .unwrap();
+    assert_eq!(shown.output, VvcPictureOutput::Immediate);
+    assert!(shown.before.is_empty());
+    assert_eq!(shown.after, [2]);
+}
+
+#[test]
+fn capacity_needs_an_unused_slot_even_if_all_references_have_been_displayed() {
+    let mut dpb = Dpb::default();
+    let pic = |poc| {
+        let mut p = picture(poc);
+        p.limits.capacity = 2;
+        p
+    };
+    store(&mut dpb, pic(0)).unwrap();
+    assert_eq!(store(&mut dpb, pic(1)).unwrap().before, [0]);
+    assert!(store(&mut dpb.clone(), pic(2)).is_err());
+    dpb.mark(
+        &pic(2),
+        &[references::Mark {
+            poc: 0,
+            long_term: false,
+        }],
+    );
+    let batch = store(&mut dpb, pic(2)).unwrap();
+    assert_eq!(batch.before, [1]);
+    assert_eq!(batch.output, VvcPictureOutput::Implicit);
+    assert!(dpb.retained_references().eq([(0, false), (2, false)]));
+}
+
+#[test]
+fn long_term_selection_promotes_a_real_slot_and_rejects_conflicting_or_ambiguous_matches() {
+    use VvcReferenceTarget::*;
+    let mut dpb = Dpb::default();
+    store(&mut dpb, picture(0)).unwrap();
+    let target = LongTermLsb(0);
+    let binding = dpb.resolve(&picture(1), 0, target, true, false).unwrap();
+    let source = binding.source;
+    let mut lists = VvcSliceReferences {
+        lists: [vec![binding], Vec::new()],
+        collocated: None,
+    };
+    dpb.mark(&picture(1), &lists.marking().unwrap());
+    assert!(dpb.retained_references().eq([(0, true)]));
+    lists.lists[1].push(VvcReferenceBinding {
+        target: ShortTerm(0),
+        active: false,
+        ..binding
+    });
+    assert!(lists.marking().is_err());
+    store(&mut dpb, picture(256)).unwrap();
+    assert!(dpb.resolve(&picture(257), 0, target, true, false).is_err());
+    assert_eq!(
+        dpb.resolve(&picture(257), 0, LongTerm(0), true, false)
+            .unwrap()
+            .source,
+        source
+    );
+    assert_eq!(
+        dpb.resolve(&picture(257), 0, LongTerm(256), true, false)
+            .unwrap()
+            .source
+            .id(),
+        Some(256)
+    );
+}
+
+#[test]
+fn generated_references_have_no_source_or_output_and_are_confined_to_recovery() {
+    use VvcReferenceSource::*;
+    use VvcReferenceTarget::*;
+    let mut dpb = Dpb::<i32>::default();
+    let mut recovery = picture(4);
+    recovery.role = role(VvcNaluType::GdrNut);
+    recovery.clvss = true;
+    recovery.output = false;
+    recovery.role.recovery = refresh::Recovery::Recovering;
+    assert_eq!(
+        dpb.resolve(&recovery, 0, ShortTerm(3), true, false)
+            .unwrap()
+            .source,
+        Generated { poc: 3 }
+    );
+    assert_eq!(
+        dpb.resolve(&recovery, 0, LongTermLsb(1), false, false)
+            .unwrap()
+            .source,
+        Generated { poc: 1 }
+    );
+    assert!(
+        dpb.resolve(&recovery, 0, ShortTerm(2), true, false)
+            .is_err()
+    );
+    assert_eq!(dpb.retained_references().count(), 0);
+    assert!(
+        dpb.resolve(&picture(5), 0, ShortTerm(3), true, false)
+            .is_err()
+    );
+    assert_eq!(
+        dpb.resolve(&picture(5), 0, ShortTerm(2), false, false)
+            .unwrap()
+            .source,
+        Missing
+    );
+    let mut batch = store(&mut dpb, recovery).unwrap();
+    dpb.end_bitstream(&mut batch).unwrap();
+    assert_eq!(batch.output, VvcPictureOutput::Hidden);
+    assert!(batch.before.is_empty() && batch.after.is_empty());
+}
+
+#[test]
+fn temporal_switching_rejects_active_dependencies_on_earlier_pictures_of_its_sublayer() {
+    let mut dpb = Dpb::default();
+    let mut prior = picture(0);
+    prior.tid = 1;
+    store(&mut dpb, prior).unwrap();
+    let target = VvcReferenceTarget::ShortTerm(0);
+    assert!(dpb.resolve(&picture(1), 0, target, true, false).is_err());
+    let switch = Picture {
+        role: role(VvcNaluType::StsaNut),
+        tid: 1,
+        ..picture(1)
+    };
+    assert!(dpb.resolve(&switch, 0, target, true, false).is_err());
+    assert_eq!(
+        dpb.resolve(&switch, 0, target, false, false)
+            .unwrap()
+            .source
+            .id(),
+        Some(0)
+    );
+    dpb.mark(
+        &switch,
+        &[references::Mark {
+            poc: 0,
+            long_term: false,
+        }],
+    );
+    let later = Picture {
+        tid: 1,
+        ..picture(2)
+    };
+    assert!(dpb.resolve(&later, 0, target, true, false).is_err());
+    let enhancement = Picture {
+        tid: 2,
+        ..picture(3)
+    };
+    assert_eq!(
+        dpb.resolve(&enhancement, 0, target, true, false)
+            .unwrap()
+            .source
+            .id(),
+        Some(0)
+    );
+}
+
+#[test]
+fn non_reference_picture_can_be_displayed_but_not_selected_by_a_later_slice() {
+    let mut stream = nals(VTM);
+    stream[8] = edit(&stream[8], |data| data[0] |= 0x20);
+    let frames = assemble(stream);
+    assert!(frames[1].picture_header().prefix.ph_non_ref_pic_flag);
+    let mut order = VvcOutputOrder::default();
+    order.observe(&frames[0], 0).unwrap();
+    let p = order.observe(&frames[1], 1).unwrap();
+    assert_eq!(p.output, VvcPictureOutput::Immediate);
+    assert!(order.retained_references().eq([(0, false)]));
+    assert!(order.observe(&frames[2], 2).is_err());
+    assert_eq!(order.retained_references().count(), 0);
+}
+
+#[test]
+fn unknown_output_layer_sets_and_non_refresh_pictures_at_an_irap_only_point_are_rejected() {
+    let opi = |payload| {
+        let mut stream = nals(VTM);
+        stream.insert(1, nal(VvcNaluType::OpiNut, payload));
+        assemble(stream)
+    };
+    let unknown = opi(&[0x92]); // opi_ols_idx = 1
+    let mut order = VvcOutputOrder::default();
+    assert!(order.observe(&unknown[0], 0).is_err());
+    let irap = opi(&[0x42]); // opi_htid_plus1 = 0
+    assert_eq!(order.observe(&irap[0], 1).unwrap().poc, 0);
+    assert!(order.observe(&irap[1], 2).is_err());
+    let low_delay = opi(&[0x4a]); // opi_htid_plus1 = 1
+    for (i, au) in low_delay.iter().enumerate() {
+        assert_eq!(order.observe(au, i).unwrap().poc, i as i32);
+    }
+}
+
+fn cropped_geometry() -> crate::access::VvcReferenceGeometry {
+    // Same VTM SPS with in-sequence resolution changes enabled. The PPS
+    // codes 64x64 samples and a 62x62 conformance/scaling window.
+    let sps = edit(&nals(VTM)[1], |payload| payload[6] |= 0x20);
+    let pps = nal(
+        VvcNaluType::PpsNut,
+        &[0, 0, 0x41, 0x02, 0x0e, 0xa8, 0x98, 0x40, 0x80],
+    );
+    crate::VvcConfig::try_new(None, sps, pps)
+        .unwrap()
+        .reference_geometry()
+}
+
+#[test]
+fn a_reference_uses_its_own_geometry_and_tmvp_cannot_select_a_resampled_picture() {
+    let mut dpb = Dpb::default();
+    let mut prior = picture(0);
+    prior.geometry = cropped_geometry();
+    store(&mut dpb, prior).unwrap();
+    let current = picture(1);
+    let target = VvcReferenceTarget::ShortTerm(0);
+    let slot = dpb.resolve(&current, 0, target, true, false).unwrap();
+    let scale = slot.scale.unwrap();
+    assert!(scale.constraints_active);
+    assert_eq!([scale.x, scale.y], [7936, 10581]); // (62 / 128, 62 / 96), Q14
+    assert!(dpb.resolve(&current, 0, target, true, true).is_err());
+    let missing = dpb
+        .resolve(&current, 0, VvcReferenceTarget::ShortTerm(-1), false, false)
+        .unwrap();
+    assert!(missing.scale.is_none());
+}
+
+#[test]
+fn pps_replacement_preserves_the_old_scaling_window_and_validates_the_selected_colpic() {
+    use VvcNaluType::PpsNut;
+    // FFmpeg trace_headers verified the four offsets (+1 in chroma units)
+    // and ph_temporal_mvp_enabled_flag at NAL bit 35. The modified P slices
+    // are used for reference derivation, not entropy decoding.
+    let scaled = nal(
+        PpsNut,
+        &[
+            0, 0, 0x20, 0x40, 0xc2, 0xa4, 0x92, 0x90, 0x80, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88,
+        ],
+    );
+    for tmvp in [false, true] {
+        let mut stream = nals(VTM);
+        if !tmvp {
+            stream[8] = edit(&stream[8], |p| p[2] &= !0x10);
+        }
+        let original = std::mem::replace(&mut stream[2], scaled.clone());
+        stream.insert(8, original);
+        let pictures = assemble(stream);
+        let mut order = VvcOutputOrder::default();
+        order.observe(&pictures[0], 0).unwrap();
+        let p = order.observe(&pictures[1], 1);
+        if tmvp {
+            assert!(matches!(
+                p,
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "incompatible collocated reference geometry"
+                })
+            ));
+            assert_eq!(order.retained_references().count(), 0);
+            assert!(order.observe(&pictures[2], 2).is_err());
+        } else {
+            let first = p.unwrap();
+            assert!(first.references[0].collocated.is_none());
+            let scale = first.references[0].lists[0][0].scale.unwrap();
+            assert_eq!([scale.x, scale.y], [15_872, 15_701]);
+            assert!(scale.constraints_active);
+            let last = order.observe(&pictures[2], 2).unwrap();
+            let refs = &last.references[0];
+            assert_eq!(refs.collocated.unwrap().id(), Some(1));
+            assert!(!refs.lists[0][0].scale.unwrap().constraints_active);
+            assert_eq!(refs.lists[0][1].scale, Some(scale));
+        }
+    }
+}
