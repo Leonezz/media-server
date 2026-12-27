@@ -42,7 +42,7 @@ where
 pub(super) fn object<'a, C: TextCursor<'a>>(
     c: &mut C,
     raw: &'a str,
-    mut visit: impl FnMut(&mut C, &str, &'a str) -> MoqFormatResult<()>,
+    mut visit: impl FnMut(&mut C, u32, &str, &'a str) -> MoqFormatResult<()>,
 ) -> MoqFormatResult<()> {
     let f = MsfCatalogDocument::F;
     let mut seen = HashSet::new();
@@ -51,7 +51,15 @@ pub(super) fn object<'a, C: TextCursor<'a>>(
     let members = Members {
         field_error: &mut field_error,
         apply: |key: &'a str, value: &'a str| {
-            let name = c.try_map_redacted_str(f.member_name, key, |k| {
+            // Key and opaque value share the position in their own object.
+            // A duplicate is diagnosed at the rejected key's position.
+            let index =
+                u32::try_from(seen.len()).map_err(|_| MoqFormatError::FieldLengthExceeded {
+                    field: "catalog object",
+                    length: seen.len() as u64,
+                    max: u64::from(u32::MAX),
+                })?;
+            let name = c.try_map_redacted_str_indexed(f.member_name, index, key, |k| {
                 let name: String = serde_json::from_str(k)?;
                 if seen.contains(&name) {
                     return Err(MoqFormatError::InvalidCatalogJson(
@@ -60,7 +68,7 @@ pub(super) fn object<'a, C: TextCursor<'a>>(
                 }
                 Ok(name)
             })?;
-            visit(c, &name, value)?;
+            visit(c, index, &name, value)?;
             seen.insert(name);
             Ok(())
         },
@@ -94,8 +102,12 @@ pub(super) fn required<T>(value: Option<T>, key: &'static str) -> MoqFormatResul
     value.ok_or_else(|| serde_json::Error::missing_field(key).into())
 }
 
-pub(super) fn extension<'a>(c: &mut impl TextCursor<'a>, raw: &'a str) -> MoqFormatResult<()> {
-    c.try_map_redacted_str(MsfCatalogDocument::F.extension, raw, |_| Ok(()))
+pub(super) fn extension<'a>(
+    c: &mut impl TextCursor<'a>,
+    index: u32,
+    raw: &'a str,
+) -> MoqFormatResult<()> {
+    c.try_map_redacted_str_indexed(MsfCatalogDocument::F.extension, index, raw, |_| Ok(()))
 }
 
 pub(super) fn private<'a, T: Deserialize<'a>>(
@@ -249,11 +261,11 @@ pub(super) fn accessibility<'a, C: TextCursor<'a>>(
     array(c, field, raw, |c, s| {
         let f = MsfAccessibility::F;
         let (mut scheme, mut value) = (None, None);
-        object(c, s, |c, key, raw| {
+        object(c, s, |c, index, key, raw| {
             match key {
                 "scheme" => scheme = Some(private(c, f.scheme, raw)?),
                 "value" => value = Some(private(c, f.value, raw)?),
-                _ => extension(c, raw)?,
+                _ => extension(c, index, raw)?,
             }
             Ok(())
         })?;
@@ -272,12 +284,12 @@ pub(super) fn buffers<'a, C: TextCursor<'a>>(
     c.scope_str(field, raw, |c| {
         let f = MsfBuffers::F;
         let mut buffers = MsfBuffers::default();
-        object(c, raw, |c, key, raw| {
+        object(c, raw, |c, index, key, raw| {
             match key {
                 "min" => buffers.min = Some(uint(c, f.min, raw)?),
                 "max" => buffers.max = Some(uint(c, f.max, raw)?),
                 "target" => buffers.target = Some(uint(c, f.target, raw)?),
-                _ => extension(c, raw)?,
+                _ => extension(c, index, raw)?,
             }
             Ok(())
         })?;
@@ -292,10 +304,15 @@ pub(super) fn auth_info<'a, C: TextCursor<'a>>(
 ) -> MoqFormatResult<BTreeMap<String, serde_json::Value>> {
     c.scope_str(field, raw, |c| {
         let mut schemes = BTreeMap::new();
-        object(c, raw, |c, key, raw| {
+        object(c, raw, |c, index, key, raw| {
             // The value syntax belongs to the authorization scheme. Both
             // the scheme identifier and its opaque configuration are private.
-            let value = private(c, MsfCatalogDocument::F.extension, raw)?;
+            let value = c.try_map_redacted_str_indexed(
+                MsfCatalogDocument::F.extension,
+                index,
+                raw,
+                |text| serde_json::from_str(text).map_err(MoqFormatError::from),
+            )?;
             schemes.insert(key.to_owned(), value);
             Ok(())
         })?;
@@ -344,7 +361,7 @@ impl MsfInitData {
     fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
         let f = Self::F;
         let (mut id, mut kind, mut data) = (None, None, None);
-        object(c, raw, |c, key, v| {
+        object(c, raw, |c, index, key, v| {
             match key {
                 "id" => id = Some(private(c, f.id, v)?),
                 "type" => {
@@ -360,7 +377,7 @@ impl MsfInitData {
                     })?)
                 }
                 "data" => data = Some(private::<String>(c, f.source, v)?),
-                _ => extension(c, v)?,
+                _ => extension(c, index, v)?,
             }
             Ok(())
         })?;
@@ -403,7 +420,7 @@ impl MsfOperation {
         let (mut op, mut entries) = (None, None);
         // The op discriminator may follow the tracks array. Parse all fields
         // in physical order, then commit exactly one legal variant.
-        object(c, raw, |c, key, v| {
+        object(c, raw, |c, index, key, v| {
             match key {
                 "op" => {
                     op = Some(c.try_map_redacted_str(f.op, v, |raw| {
@@ -415,7 +432,7 @@ impl MsfOperation {
                     })?)
                 }
                 "tracks" => entries = Some(array(c, f.tracks, v, MsfTrackPatch::read)?),
-                _ => extension(c, v)?,
+                _ => extension(c, index, v)?,
             }
             Ok(())
         })?;
@@ -454,7 +471,7 @@ impl MsfCatalogDocument {
         let (mut version, mut generated_at, mut is_complete, mut tracks) = (None, None, None, None);
         let (mut publish_tracks, mut init_data_list, mut delta_update) = (None, None, None);
         let mut extra = false;
-        object(c, raw, |c, key, v| {
+        object(c, raw, |c, index, key, v| {
             match key {
                 "version" => {
                     version = Some(c.try_map_redacted_str(s.version, v, |raw| {
@@ -485,7 +502,7 @@ impl MsfCatalogDocument {
                 }
                 _ => {
                     extra = true;
-                    extension(c, v)?;
+                    extension(c, index, v)?;
                 }
             }
             Ok(())

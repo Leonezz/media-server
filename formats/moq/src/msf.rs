@@ -278,9 +278,15 @@ impl MsfCatalogDelta {
 
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(name = "msf_catalog", spec = media_standards::MSF_02, syntax = "5")]
-#[wire_transient(member_name, doc = "JSON member name selecting the following field.")]
+#[wire_transient(
+    member_name,
+    doc = "JSON member name indexed by its position in the containing object."
+)]
 #[wire_scope(item, doc = "Array element in source order.")]
-#[wire_opaque(extension, doc = "Additional member outside the MSF vocabulary.")]
+#[wire_opaque(
+    extension,
+    doc = "Opaque JSON value indexed by the position of its member name in the containing object."
+)]
 #[wire_opaque(invalid_json, doc = "Malformed or incomplete input.")]
 pub enum MsfCatalogDocument {
     Snapshot(MsfCatalog),

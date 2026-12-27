@@ -24,6 +24,23 @@ pub(crate) const TIMESTAMP: u32 = 0xe7;
 pub(crate) const SIMPLE_BLOCK: u32 = 0xa3;
 pub(crate) const BLOCK_GROUP: u32 = 0xa0;
 
+const GROUP_BLOCK: u32 = 0xa1;
+const BLOCK_DURATION: u32 = 0x9b;
+const REFERENCE_BLOCK: u32 = 0xfb;
+const DISCARD_PADDING: u32 = 0x75a2;
+const CODEC_STATE: u32 = 0xa4;
+const BLOCK_ADDITIONS: u32 = 0x75a1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::RFC9559,syntax="5.1.3.1",name="matroska_cluster_timestamp")]
+pub struct ClusterTimestamp {
+    #[wire(
+        rename = "timestamp",
+        doc = "Cluster presentation timestamp in Segment Ticks."
+    )]
+    pub ticks: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Header(Document),
@@ -32,24 +49,54 @@ pub enum Value {
     Tracks,
     Track(Box<Track>),
     Cluster,
-    Timestamp(u64),
+    Timestamp(ClusterTimestamp),
     Frames(Frames),
     Void,
     Crc32(u32),
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::RFC9559, syntax = "5.1.3.5")]
+#[wire(name = "matroska_block_group")]
 pub struct Frames {
+    #[wire(
+        semantics = "5.1.3.5.1",
+        doc = "Frame data and block header associated with this metadata."
+    )]
     pub block: Block,
-    /// Relative to the enclosing SimpleBlock or BlockGroup body.
-    pub block_offset: usize,
+    #[wire(
+        rename = "block_duration",
+        semantics = "5.1.3.5.3",
+        doc = "Duration of the block in Track Ticks."
+    )]
     pub duration_ticks: Option<u64>,
+    #[wire(
+        rename = "reference_block",
+        semantics = "5.1.3.5.5",
+        doc = "Relative timestamp of a required block in Track Ticks. Zero denotes an unspecified dependency."
+    )]
     pub references: Vec<i64>,
+    #[wire(
+        rename = "discard_padding",
+        semantics = "5.1.3.5.7",
+        doc = "Nanoseconds of padding to remove after decoding, positive at the end and negative at the beginning."
+    )]
     pub discard_padding_ns: i64,
-    /// Optional data relative to the same body as block_offset.
+    #[wire(
+        semantics = "5.1.3.5.6",
+        doc = "New codec initialization state effective from this block."
+    )]
     pub codec_state: Option<Range<usize>>,
+    #[wire(
+        rename = "block_additions",
+        semantics = "5.1.3.5.2",
+        doc = "Collection of supplementary data items associated with the block."
+    )]
     pub additions: Vec<crate::Addition>,
+    /// Physical offset in the enclosing SimpleBlock or BlockGroup body.
+    #[wire(skip)]
+    pub block_offset: usize,
 }
 
 impl Frames {
@@ -61,28 +108,26 @@ impl Frames {
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(spec = media_standards::RFC9559, syntax = "5.1")]
 #[wire(name = "matroska_record")]
-#[wire_scope(header, direct_only, spec = media_standards::RFC8794, syntax = "5", syntax = "6", doc = "EBML identifier and size of the Matroska element.")]
-#[wire_scope(body, doc = "Element data following the identifier and size.")]
 #[wire_scope(
     block,
     syntax = "5.1.3.4",
     syntax = "10.2",
     doc = "A SimpleBlock with its track, relative timestamp, flags and frame data."
 )]
-#[wire_transient(
-    timestamp,
-    semantics = "5.1.3.1",
-    doc = "Cluster presentation timestamp in Segment Ticks."
-)]
 #[wire_transient(void, direct_only, spec = media_standards::RFC8794, syntax = "11.3.2", doc = "Padding bytes occupying space that readers can ignore.")]
-#[wire_transient(crc32, direct_only, spec = media_standards::RFC8794, syntax = "11.3.1", doc = "CRC-32 over the parent element data excluding the CRC-32 element itself.")]
 pub struct Record {
-    #[wire(skip)]
+    #[wire(direct_only, spec = media_standards::RFC8794, syntax = "5", syntax = "6", doc = "EBML identifier and size of the Matroska element.")]
     pub header: ElementHeader,
     #[wire(skip)]
     pub header_len: usize,
-    #[wire(skip)]
+    #[wire(
+        rename = "body",
+        doc = "Element data following the identifier and size."
+    )]
     pub value: Value,
+    /// Supplemental children in wire order, with offsets relative to the record body.
+    #[wire(skip)]
+    pub extras: Vec<ExtraElement>,
 }
 
 impl WireInspectWith<SizeLimit> for Record {
@@ -93,16 +138,24 @@ impl WireInspectWith<SizeLimit> for Record {
         let before = c.remaining();
         let header = c.scope(f.header, |c| ElementHeader::read(c, limit.0))?;
         let header_len = before - c.remaining();
+        let mut extras = Vec::new();
+        let mut context = Children::new(
+            if header.id == EBML { 8 } else { limit.0 },
+            header,
+            &mut extras,
+        );
         let value = match header.id {
             SEGMENT => Value::Segment,
             TRACKS => Value::Tracks,
             CLUSTER => Value::Cluster,
-            id => c.sub_bytes(f.body, header.known_length()?, |v| -> Result<Value> {
+            id => c.sub_bytes(f.value, header.known_length()?, |v| -> Result<Value> {
                 let data = match id {
-                    EBML => Value::Header(document::document(v)?),
-                    INFO => Value::Info(document::info(v, limit.0)?),
-                    TRACK => Value::Track(Box::new(track::track(v, limit.0)?)),
-                    TIMESTAMP => Value::Timestamp(unsigned(v, f.timestamp, id)?),
+                    EBML => Value::Header(document::document(v, &mut context)?),
+                    INFO => Value::Info(document::info(v, &mut context)?),
+                    TRACK => Value::Track(Box::new(track::track(v, &mut context)?)),
+                    TIMESTAMP => Value::Timestamp(ClusterTimestamp {
+                        ticks: unsigned(v, ClusterTimestamp::F.ticks, id)?,
+                    }),
                     SIMPLE_BLOCK => Value::Frames(Frames {
                         block: v
                             .scope(f.block, |v| Block::decode_wire_with(v, BlockKind::Simple))?,
@@ -113,12 +166,12 @@ impl WireInspectWith<SizeLimit> for Record {
                         codec_state: None,
                         additions: Vec::new(),
                     }),
-                    BLOCK_GROUP => Value::Frames(group(v, limit.0)?),
-                    0xec => {
+                    BLOCK_GROUP => Value::Frames(group(v, &mut context)?),
+                    VOID_ID => {
                         v.advance(f.void, v.remaining())?;
                         Value::Void
                     }
-                    0xbf => Value::Crc32(v.u32_le(f.crc32)?),
+                    CRC32_ID => Value::Crc32(v.u32_le(ExtraElement::F.crc32)?),
                     _ => {
                         extension(v)?;
                         Value::Other
@@ -132,6 +185,7 @@ impl WireInspectWith<SizeLimit> for Record {
             header,
             header_len,
             value,
+            extras,
         })
     }
 }
@@ -143,70 +197,33 @@ impl WireDecodeWith<SizeLimit> for Record {
     }
 }
 
-#[derive(WireSchema)]
-#[wire(spec = media_standards::RFC9559, syntax = "5.1.3.5")]
-#[wire(name = "matroska_block_group")]
-#[wire_scope(
-    block,
-    semantics = "5.1.3.5.1",
-    doc = "Frame data and block header associated with the metadata in this group."
-)]
-#[wire_transient(
-    block_duration,
-    semantics = "5.1.3.5.3",
-    doc = "Duration of the block in Track Ticks."
-)]
-#[wire_transient(
-    reference_block,
-    semantics = "5.1.3.5.5",
-    doc = "Relative timestamp of a required block in Track Ticks. Zero denotes an unspecified dependency."
-)]
-#[wire_transient(
-    discard_padding,
-    semantics = "5.1.3.5.7",
-    doc = "Nanoseconds of padding to remove after decoding, positive at the end and negative at the beginning."
-)]
-#[wire_transient(
-    codec_state,
-    semantics = "5.1.3.5.6",
-    doc = "New codec initialization state effective from this block."
-)]
-#[wire_scope(
-    block_additions,
-    semantics = "5.1.3.5.2",
-    doc = "Collection of supplementary data items associated with the block."
-)]
-struct Group;
-
-fn group(c: &mut impl ByteCursor, max: u8) -> Result<Frames> {
-    let f = Group::F;
+fn group(c: &mut impl ByteCursor, context: &mut Children) -> Result<Frames> {
+    let f = Frames::F;
     let (mut data, mut duration, mut padding, mut state, mut additions) =
         (None, None, None, None, None);
     let mut references = Vec::new();
-    children(c, max, |id, range, v| {
+    context.read(c, |id, range, v, child| {
         match id {
-            0xa1 => {
+            GROUP_BLOCK => {
                 let block = v.scope(f.block, |b| Block::decode_wire_with(b, BlockKind::Grouped))?;
                 once(&mut data, id, (block, range.start))?;
             }
-            0x9b => once(&mut duration, id, unsigned(v, f.block_duration, id)?)?,
-            0xfb => references.push(signed(v, f.reference_block, id)?),
-            0x75a2 => once(&mut padding, id, signed(v, f.discard_padding, id)?)?,
-            0xa4 => {
+            BLOCK_DURATION => once(&mut duration, id, unsigned(v, f.duration_ticks, id)?)?,
+            REFERENCE_BLOCK => references.push(signed(v, f.references, id)?),
+            DISCARD_PADDING => once(&mut padding, id, signed(v, f.discard_padding_ns, id)?)?,
+            CODEC_STATE => {
                 v.advance(f.codec_state, range.len())?;
                 once(&mut state, id, range)?;
             }
-            0x75a1 => {
-                let items = v.scope(f.block_additions, |v| {
-                    crate::wrappers::additions(v, max, range.start)
-                })?;
+            BLOCK_ADDITIONS => {
+                let items = v.scope(f.additions, |v| crate::wrappers::additions(v, child))?;
                 once(&mut additions, id, items)?;
             }
-            _ => extension(v)?,
+            _ => child.extension(v)?,
         }
         Ok(())
     })?;
-    let (block, block_offset) = required(data, 0xa1)?;
+    let (block, block_offset) = required(data, GROUP_BLOCK)?;
     Ok(Frames {
         block,
         block_offset,

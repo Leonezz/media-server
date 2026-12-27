@@ -9,6 +9,70 @@ fn delta(raw: &str) -> MsfCatalogDelta {
 }
 
 #[test]
+fn msf_member_names_and_extensions_roundtrip_by_object_ordinal() {
+    let raw = r#"{"version":"draft-02", "PRIVATE\u0020一":"重复", "tr\u0061cks":[{"name":"一","vendor":42,"packaging":"loc","isLive":true, "extra":42,
+        "authInfo":{"PRIVATE-Z":{"token":"PRIVATE-1"},"PRIVATE-A":{}}}], "vendor":"重复"}"#;
+    let report = MsfCatalogDocument::inspect_text(raw);
+    let parsed = report.parsed.unwrap();
+    assert_eq!(
+        parsed,
+        MsfCatalogDocument::from_json_slice(raw.as_bytes()).unwrap()
+    );
+    let mut last_end = 0;
+    for (path, expected) in [
+        ("member_name[0]", r#""version""#),
+        ("member_name[1]", r#""PRIVATE\u0020一""#),
+        ("extension[1]", r#""重复""#),
+        ("member_name[2]", r#""tr\u0061cks""#),
+        ("tracks.item[0].member_name[0]", r#""name""#),
+        ("tracks.item[0].member_name[1]", r#""vendor""#),
+        ("tracks.item[0].extension[1]", "42"),
+        ("tracks.item[0].member_name[4]", r#""extra""#),
+        ("tracks.item[0].extension[4]", "42"),
+        ("tracks.item[0].authInfo.member_name[0]", r#""PRIVATE-Z""#),
+        (
+            "tracks.item[0].authInfo.extension[0]",
+            r#"{"token":"PRIVATE-1"}"#,
+        ),
+        ("tracks.item[0].authInfo.member_name[1]", r#""PRIVATE-A""#),
+        ("tracks.item[0].authInfo.extension[1]", "{}"),
+        ("member_name[3]", r#""vendor""#),
+        ("extension[3]", r#""重复""#),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert!(last_end <= node.span.byte_range().start);
+        last_end = node.span.byte_range().end;
+        assert_eq!(&raw[node.span.byte_range()], expected);
+        assert_eq!(report.tree.node_path(node.id), path);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+    for node in &report.tree.nodes {
+        let path = report.tree.node_path(node.id);
+        assert_eq!(
+            report.tree.find_by_path(&path).unwrap().id,
+            node.id,
+            "{path}"
+        );
+    }
+    assert!(!format!("{parsed:?}{:?}", report.tree).contains("PRIVATE"));
+
+    let duplicate = r#"{"version":"draft-02","tracks":[],"ver\u0073ion":"draft-02"}"#;
+    let report = MsfCatalogDocument::inspect_text(duplicate);
+    assert!(report.parsed.is_err());
+    assert!(MsfCatalogDocument::from_json_slice(duplicate.as_bytes()).is_err());
+    let key = report.tree.find_by_path("member_name[2]").unwrap();
+    assert_eq!(key.status, NodeStatus::Invalid);
+    assert_eq!(&duplicate[key.span.byte_range()], r#""ver\u0073ion""#);
+    assert_eq!(report.tree.diagnostics[0].node_id, key.id);
+}
+
+#[test]
 fn independent_catalog_inspects_actual_spelling_and_keeps_sensitive_fields_private() {
     let raw = r#" {
         "tracks": [
@@ -34,6 +98,10 @@ fn independent_catalog_inspects_actual_spelling_and_keeps_sensitive_fields_priva
         snap.tracks[0].namespace.as_deref().unwrap(),
         ["PRIVATE", "cam"]
     );
+    assert!(matches!(
+        snap.tracks[1].depends.as_slice(),
+        [MsfDependency::Track(name)] if name == &snap.tracks[0].name
+    ));
     assert_eq!(snap.tracks[0].framerate, Some(29.97));
     assert_eq!(
         snap.decoded_init_data(&snap.tracks[0])
@@ -88,12 +156,41 @@ fn ordered_updates_reuse_prior_edits_and_reject_all_or_none() {
     let MsfCatalogDocument::Delta(update) = report.parsed.unwrap() else {
         panic!()
     };
-    let node = report
-        .tree
-        .find_by_path("deltaUpdate.item[1].tracks.item[0].width")
-        .unwrap();
-    assert_eq!(&raw[node.span.byte_range()], "320");
+    for (path, expected) in [
+        ("deltaUpdate.item[0].tracks.item[0].isLive", "true"),
+        ("deltaUpdate.item[0].op", r#""add""#),
+        ("deltaUpdate.item[1].tracks.item[0].parentName", r#""main""#),
+        ("deltaUpdate.item[1].tracks.item[0].width", "320"),
+        ("deltaUpdate.item[3].tracks.item[0].name", r#""main""#),
+        ("generatedAt", "3"),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(&raw[node.span.byte_range()], expected);
+    }
     assert_eq!(delta(raw), update);
+    assert_eq!(
+        serde_json::from_str::<MsfCatalogDelta>(raw).unwrap(),
+        update
+    );
+    assert_eq!(
+        MsfCatalogDocument::from_json_slice(raw.as_bytes()).unwrap(),
+        MsfCatalogDocument::Delta(update.clone())
+    );
+    for end in 0..raw.len() {
+        assert!(
+            MsfCatalogDocument::from_json_slice(&raw.as_bytes()[..end]).is_err(),
+            "{end}"
+        );
+        assert!(
+            MsfCatalogDocument::inspect_text(&raw[..end])
+                .parsed
+                .is_err(),
+            "{end}"
+        );
+    }
     catalog.apply_delta(&update).unwrap();
     assert_eq!(catalog.tracks.len(), 1);
     assert_eq!(
@@ -165,6 +262,50 @@ fn scope_and_mapping_are_explicit_and_round_trip() {
 }
 
 #[test]
+fn msf_bad_members_preserve_prefix_and_fail_in_both_entry_points() {
+    for raw in [
+        r#"{"version":"draft-02","ver\u0073ion":"draft-02","tracks":[]}"#,
+        r#"{"version":"draft-02","tracks":[{"name":"a","name":"b","packaging":"loc","isLive":true}]}"#,
+        r#"{"version":"draft-02","tracks":[],"deltaUpdate":"true"}"#,
+        r#"{"version":"draft-02","tracks":[]} {}"#,
+        r#"{"version":"draft-02","tracks":["#,
+    ] {
+        let r = MsfCatalogDocument::inspect_text(raw);
+        assert!(r.parsed.is_err(), "{raw}");
+        assert!(MsfCatalogDocument::from_json_slice(raw.as_bytes()).is_err());
+        assert!(serde_json::from_str::<MsfCatalog>(raw).is_err());
+        assert!(r.tree.find_by_path("version").is_some(), "{raw}");
+    }
+    for (raw, path) in [
+        (r#"{"tracks":[],"version":"PRIVATE"}"#, "version"),
+        (
+            r#"{"version":"draft-02","tracks":[{"name":"a","packaging":"loc","isLive":true,"width":"PRIVATE"}]}"#,
+            "tracks.item[0].width",
+        ),
+        (
+            r#"{"generatedAt":1,"deltaUpdate":[{"tracks":[],"op":"PRIVATE"}]}"#,
+            "deltaUpdate.item[0].op",
+        ),
+    ] {
+        let r = MsfCatalogDocument::inspect_text(raw);
+        let err = r.parsed.unwrap_err();
+        let ordinary = MsfCatalogDocument::from_json_slice(raw.as_bytes()).unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&ordinary),
+            std::mem::discriminant(&err)
+        );
+        let n = r
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(n.status, NodeStatus::Invalid);
+        assert_eq!(&raw[n.span.byte_range()], r#""PRIVATE""#);
+        assert!(!format!("{err:?}{err}{:?}", r.tree).contains("PRIVATE"));
+    }
+    assert!(MsfCatalogDocument::from_json_slice(&[0xff]).is_err());
+}
+
+#[test]
 fn malformed_documents_have_the_same_failure_in_parse_and_inspection() {
     for raw in [
         r#"{"version":1,"tracks":[]}"#,
@@ -192,12 +333,6 @@ fn malformed_documents_have_the_same_failure_in_parse_and_inspection() {
             "{raw}"
         );
     }
-    let invalid = r#"{"tracks":[],"version":"PRIVATE"}"#;
-    let report = MsfCatalogDocument::inspect_text(invalid);
-    let node = report.tree.find_by_path("version").unwrap();
-    assert_eq!(node.status, NodeStatus::Invalid);
-    assert_eq!(&invalid[node.span.byte_range()], "\"PRIVATE\"");
-    assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
     let raw = r#"{"version":"draft-02","tracks":[]}"#;
     for length in 0..raw.len() {
         let prefix = &raw[..length];

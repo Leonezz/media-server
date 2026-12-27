@@ -1531,7 +1531,7 @@ mod tests {
                 }),
             );
         }
-        let catalog = r#"{"version":"draft-02","tracks":[]}"#;
+        let catalog = r#"{"version":"draft-02","tracks":[{"name":"PRIVATE","packaging":"loc","isLive":true}]}"#;
         acc.push_tap_event(
             now,
             TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
@@ -1584,6 +1584,12 @@ mod tests {
             assert_eq!(view.error_message, None);
             assert_eq!(view.payload_kind, kind);
             assert_eq!(view.raw_bytes.as_ref(), expected);
+            if index == 3 {
+                assert_eq!(view.target, analyzer_inputs::targets::MSF_CATALOG);
+                let name = view.tree.find_by_path("tracks.item[0].name").unwrap();
+                assert_eq!(&view.raw_bytes[name.span.byte_range()], br#""PRIVATE""#);
+                assert!(!format!("{:?}", view.tree).contains("PRIVATE"));
+            }
             assert!(
                 view.tree
                     .find_by_path(if index == 3 {

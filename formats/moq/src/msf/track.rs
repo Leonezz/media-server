@@ -323,7 +323,7 @@ macro_rules! track_fields {
                 let mut fields = Self::default();
                 let mut unknown = false;
                 let f = MsfTrack::F;
-                document::object(c, raw, |c, key, value| {
+                document::object(c, raw, |c, index, key, value| {
                     match key {
                         "name" => fields.name = Some(document::name(c, f.name, value)?),
                         "namespace" => fields.namespace = Some(document::namespace(c, f.namespace, value)?),
@@ -339,7 +339,7 @@ macro_rules! track_fields {
                         $($key => fields.$field = Some($reader(c, f.$field, value)?),)+
                         _ => {
                             unknown = true;
-                            document::extension(c, value)?;
+                            document::extension(c, index, value)?;
                         }
                     }
                     Ok(())
