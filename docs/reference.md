@@ -223,19 +223,19 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 - 每条音视频轨道最多缓存 4096 个对象、64 MiB，服务端最多保留 2 组，客户端发布时最多保留 4 组。对象从进入历史缓存起最多保留 30 秒，静默时也会到期。当前目录快照独立保留。到期不会重置轨道最大位置，后续请求会收到 `Gone` 前缀。
 - `SUBSCRIBE_NAMESPACE` 和 `SUBSCRIBE_TRACKS` 可以观察本机已注册的发布。支持空前缀、`yams`、`yams/<app>` 和 `yams/<app>/<stream>`，按完整分量匹配。前缀枚举、具体流和派生轨道分别鉴权，公开播放权限不包含前缀枚举。发现本身不会发起按需回源。更换前缀会重新授权，保留交集中仍获准的发布，同名重推按新发布处理。
 - 每会话最多 32 个发现请求，每个前缀在逐流授权前最多匹配 32 路发布。初次匹配超限返回 `NAMESPACE_TOO_LARGE`，不会截断列表。派生轨道在对端确认 `PUBLISH` 后才开始交付，每会话最多 32 路，待确认最长 5 秒。跨协议 Relay 通过 `MediaFrame` 转换封装。
+- WebTransport 版本与 MOQT 版本分别协商。原生 Rust 客户端使用 [WebTransport-17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html#section-3.1)，要求 `RESET_STREAM_AT`。服务端按 HTTP/3 SETTINGS 选择双方支持的最高版本。声明 17 的客户端缺少可靠流重置时连接失败。无匹配声明时也会拒绝连接。
+- 浏览器可通过 [草案 07](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-07.html#section-3.1) 的 `0xc671706a > 0` 或 [草案 02](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-02.html#section-6) 的 `0x2b603742 = 1` 连接，使用 `:protocol = webtransport` 和获准的 `Origin`。草案 02 还要求 `sec-webtransport-http3-draft02: 1` 和成功响应中的 `sec-webtransport-http3-draft: draft02`。每条连接只接受一个会话。所有版本都要求 QUIC DATAGRAM、HTTP/3 DATAGRAM 和 `moqt-23` 应用协议。未协商可靠重置时，失败的 Fill 要等对端确认流前缀和 FETCH_HEADER 后才重置流。
+- 调试日志 `moq.webtransport_connect` 记录已排队的 CONNECT 响应码。200 表示请求获准，400 表示握手字段或应用协议无效，403 表示来源被拒，405 表示路径不匹配。连接可能在 CONNECT 前失败。查看 `moq.session` 中的 `moq.quic_datagram_required`、`moq.reset_stream_at_required` 或 `moq.webtransport_setting_required`。最后一项的 `setting` 给出设置编号，`advertised=false` 表示对端未发送该项，`true` 表示显式禁用。
 
 <a id="moqt-object-relay"></a>
-#### MOQT 对象中继（实验性）
+**MOQT 对象中继（实验性）**
 
-在 `[moq_server]` 中配置 `object_relay_port = 4444` 即可开启独立的 UDP 监听。省略此项时关闭，填 `0` 时由系统选择空闲端口。`/rest/v1/server-info` 的 `moq.object_relay_port` 仅在启用后出现，返回实际端口。两个端口共用监听地址、TLS 证书、WebTransport 路径、浏览器来源策略和 `max_concurrent_sessions` 总额度。Studio、`yam_client` 的 MSF 推拉流和跨协议中继仍使用媒体端口。
+在 `[moq_server]` 中配置 `object_relay_port = 4444`，或设置环境变量 `YAM_MOQ_OBJECT_RELAY_PORT=4444`，即可开启独立的 UDP 监听。省略此项时关闭，填 `0` 时由系统选择空闲端口。启用后，管理接口 `/rest/v1/server-info` 通过 `moq.object_relay_port` 返回实际端口。公开的 `/rest/v1/moq-endpoint` 只公布媒体端口。两个端口共用监听地址、TLS 证书、WebTransport 路径、浏览器来源策略和 `max_concurrent_sessions` 总额度。Studio、`yam_client` 的 MSF 推拉流和跨协议中继仍使用媒体端口。
 
 - 对象端口按 [MOQT-23 第 7 节](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html#section-7) 路由。它保留命名空间分量和轨道名的原始字节、对象位置、优先级、子组、属性字节和载荷。每跳重新分配请求 ID 和轨道别名。对象不会进入 `StreamCenter`，也不会解包为音视频帧。
 - 直接发布用 `PUBLISH`。注册可用的命名空间前缀用 `PUBLISH_NAMESPACE`。有下游订阅时，中继向匹配的发布端订阅同名轨道，共享已经建立的上游订阅。下游可用 `SUBSCRIBE_NAMESPACE` 观察公告，用 `SUBSCRIBE_TRACKS` 接收匹配的发布请求。自定义策略通过 `Action::MoqObject` 按二进制名称和操作授权。公开播放白名单不授予对象转发权限。
 - 每条轨道的内存缓存最多保留 1024 项、8 MiB。`FETCH` 和 Fill 优先使用仍有效的缓存，缺失时可向发布端请求。中继无法证实的范围用 `Unknown` 或 `TimedOut` 表示，只有上游明确返回 `Gone` 才保留此标记。发布结束后，下一次同名发布使用新缓存。
 - 当前实现面向直接连接本机的发布者和订阅者。它不提供持久历史库、自动多跳寻路或循环检测。
-- WebTransport 版本与 MOQT 版本分别协商。原生 Rust 客户端使用 [WebTransport-17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html#section-3.1)，要求 `RESET_STREAM_AT`。服务端按 HTTP/3 SETTINGS 选择双方支持的最高版本。声明 17 的客户端缺少可靠流重置时连接失败。无匹配声明时也会拒绝连接。
-- 浏览器可通过 [草案 07](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-07.html#section-3.1) 的 `0xc671706a > 0` 或 [草案 02](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-02.html#section-6) 的 `0x2b603742 = 1` 连接，使用 `:protocol = webtransport` 和获准的 `Origin`。草案 02 还要求 `sec-webtransport-http3-draft02: 1` 和成功响应中的 `sec-webtransport-http3-draft: draft02`。每条连接只接受一个会话。所有版本都要求 QUIC DATAGRAM、HTTP/3 DATAGRAM 和 `moqt-23` 应用协议。未协商可靠重置时，失败的 Fill 要等对端确认流前缀和 FETCH_HEADER 后才重置流。
-- 调试日志 `moq.webtransport_connect` 记录已排队的 CONNECT 响应码。200 表示请求获准，400 表示握手字段或应用协议无效，403 表示来源被拒，405 表示路径不匹配。连接可能在 CONNECT 前失败。查看 `moq.session` 中的 `moq.quic_datagram_required`、`moq.reset_stream_at_required` 或 `moq.webtransport_setting_required`。最后一项的 `setting` 给出设置编号，`advertised=false` 表示对端未发送该项，`true` 表示显式禁用。
 
 普通 WHIP 输出根据实际配置和样本探测轨道。元数据只能提供线索。收到首个样本后，伴随轨道的探测窗口最长为 40 毫秒，按实际投递时间计算。同一文件用 `--pace asap` 和 `--pace realtime` 可能得到不同结果。
 
