@@ -71,6 +71,7 @@ codec-common = { workspace = true }
 codec-g711 = { workspace = true }
 codec-g722 = { workspace = true }
 codec-h264 = { workspace = true }
+codec-vvc = { workspace = true }
 dash-client = { workspace = true }
 dash-formats = { workspace = true }
 futures = { workspace = true }
