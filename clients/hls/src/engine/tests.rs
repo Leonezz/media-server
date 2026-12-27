@@ -829,3 +829,29 @@ fn hls_binds_key_kid_and_iv_per_segment_across_rotation_and_rejects_encrypted_su
         }
     }
 }
+
+#[test]
+fn subtitle_reload_keeps_the_ordered_prefix_beyond_the_cue_cache() {
+    let mut engine = HlsPullEngine::new(HlsPullMode::StandardSegments, None, Default::default())
+        .with_pull_subtitles(true);
+    let url = Url::parse("https://example.org/subtitles.m3u8").unwrap();
+    let mut playlist = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n");
+    for i in 0..1025 {
+        playlist.push_str(&format!("#EXTINF:1,\n{i}.vtt\n"));
+    }
+    engine.schedule_subtitle_playlist(&url, &playlist).unwrap();
+    engine.schedule_subtitle_playlist(&url, &playlist).unwrap();
+    for expected in 0..1025 {
+        let (seq, _) = engine.take_pending_subtitle_segment().unwrap();
+        assert_eq!(seq, expected);
+        engine.schedule_subtitle_vtt(seq, "WEBVTT\n\n").unwrap();
+    }
+    for _ in 0..2 {
+        engine.schedule_subtitle_playlist(&url, &playlist).unwrap();
+        assert!(engine.take_pending_subtitle_segment().is_none());
+    }
+    playlist.push_str("#EXTINF:1,\n1025.vtt\n");
+    engine.schedule_subtitle_playlist(&url, &playlist).unwrap();
+    assert_eq!(engine.take_pending_subtitle_segment().unwrap().0, 1025);
+    assert!(engine.take_pending_subtitle_segment().is_none());
+}

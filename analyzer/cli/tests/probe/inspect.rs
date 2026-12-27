@@ -1,6 +1,82 @@
 use super::*;
 
 #[test]
+fn vvc_and_av2_expose_source_fields_without_claiming_preview_or_pictures() {
+    for (file, codec, count, units, record, field, value, bits, document) in [
+        (
+            "../inputs/tests/vtm.vvc",
+            "vvc",
+            13,
+            13,
+            "1",
+            "sps_pic_width_max_in_luma_samples",
+            128,
+            [155, 170],
+            "ITU-T H.266",
+        ),
+        (
+            "../inputs/tests/svt-av2.ivf",
+            "av2",
+            2,
+            7,
+            "0",
+            "max_frame_width_minus_1",
+            127,
+            [418, 425],
+            "AV2",
+        ),
+    ] {
+        let info = report(&["info", file]);
+        let data = &info["data"];
+        assert_eq!(data["counts"]["records"], count);
+        assert_eq!(data["counts"]["units"], units);
+        assert_eq!(data["counts"]["pictures"], 0);
+        assert_eq!(data["counts"]["displays"], 0);
+        assert_eq!(data["tracks"][0]["codec"], codec);
+        assert_eq!(data["tracks"][0]["indexed_samples"], 0);
+        let caps = report(&["capabilities", file, "--codec", codec, "--record", record]);
+        let track = &caps["data"]["tracks"][0];
+        assert_eq!(track["capabilities"]["syntax_inspectable"], true);
+        assert_eq!(track["capabilities"]["preview_compatible"], false);
+        assert_eq!(
+            track["decode"],
+            if cfg!(feature = "deep-analysis") {
+                "not_implemented"
+            } else {
+                "not_built"
+            }
+        );
+        assert_eq!(caps["data"]["record"]["decode"], "not_applicable");
+        let inspect = report(&[
+            "inspect",
+            file,
+            "--record",
+            record,
+            "--layer",
+            "unit",
+            "--path",
+            field,
+            "--explain",
+        ]);
+        let row = &inspect["data"]["rows"][0];
+        assert_eq!(row["value"], value, "{inspect}");
+        assert_eq!(row["span"]["media_bits"], json!(bits));
+        assert!(
+            row["explanation"]["summary"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            row["explanation"]["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["document"] == document)
+        );
+    }
+}
+
+#[test]
 fn explanations_follow_the_declaring_schema_across_mounts_and_pages() {
     let args = [
         "inspect",

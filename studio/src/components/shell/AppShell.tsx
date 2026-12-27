@@ -128,7 +128,7 @@ export function AppShell({ onDisconnect }: { onDisconnect?: () => void }) {
               title={activeTarget.httpBaseUrl}>
               <span className={cn('w-2 h-2 rounded-full', !serverReachable ? 'bg-rose-500' :
                 sseStatus === 'connected' ? 'bg-emerald-400' : 'bg-amber-400')} />
-              <span className="hidden sm:inline mono-num">{endpoints.host}:{endpoints.httpPort}</span>
+              <span className="hidden sm:inline mono-num">{endpoints.httpOrigin}</span>
               <span className="text-zinc-400">{serverReachable ? '断开连接' : '更换地址'}</span>
             </button>
           ) : <Popover>
@@ -146,7 +146,7 @@ export function AppShell({ onDisconnect }: { onDisconnect?: () => void }) {
                 />
                 <Server className="w-3.5 h-3.5 text-zinc-400" />
                 <span className="text-zinc-200 max-w-36 truncate">
-                  {endpoints.host}:{endpoints.httpPort}
+                  {endpoints.httpOrigin}
                 </span>
                 <span className="text-[10px] text-zinc-500 hidden sm:inline">
                   {sseStatus === 'connected' ? 'SSE' : serverReachable ? 'REST' : '离线'}
@@ -164,28 +164,15 @@ export function AppShell({ onDisconnect }: { onDisconnect?: () => void }) {
 
                 {/* Discovered Protocol Ports */}
                 <div className="p-2.5 rounded bg-zinc-950 border border-zinc-800 grid grid-cols-2 gap-1.5 text-[11px] mono-num">
-                  <div className="flex justify-between">
-                    <span className="text-zinc-500">HTTP/FLV:</span>
-                    <span className="text-emerald-400">:{endpoints.httpPort}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-zinc-500">WebRTC UDP:</span>
-                    <span className={endpoints.webrtcEnabled ? 'text-sky-400' : 'text-zinc-600'}>
-                      :{endpoints.webrtcUdpPort}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-zinc-500">RTMP:</span>
-                    <span className={endpoints.rtmpEnabled ? 'text-orange-400' : 'text-zinc-600'}>
-                      :{endpoints.rtmpPort}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-zinc-500">RTSP:</span>
-                    <span className={endpoints.rtspEnabled ? 'text-violet-400' : 'text-zinc-600'}>
-                      :{endpoints.rtspPort}
-                    </span>
-                  </div>
+                  {endpoints.listeners.length === 0 && (
+                    <span className="col-span-2 text-zinc-500">未发现启用的监听端口</span>
+                  )}
+                  {endpoints.listeners.map(({ label, port }) => (
+                    <div key={label} className="flex justify-between gap-1">
+                      <span className="text-zinc-500">{label}</span>
+                      <span className="text-emerald-400">{port}</span>
+                    </div>
+                  ))}
                 </div>
 
                 {/* Target List */}

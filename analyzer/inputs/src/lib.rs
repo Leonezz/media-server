@@ -912,7 +912,6 @@ mod tests {
         // the same sequence header before both the IDR and the CRA.
         let sample = Bytes::from_static(include_bytes!("../../decode/tests/open_gop.h265"));
         let units: Vec<_> = find_annexb_nalu_ranges(&sample)
-            .into_iter()
             .map(|(_, range)| sample.slice(range))
             .collect();
         let sps =

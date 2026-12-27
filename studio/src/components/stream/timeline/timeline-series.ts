@@ -81,6 +81,21 @@ export function summarizeEventTag(ev: EventRecord): { text: string; color: strin
       return { text: 'A首帧', color: '#a78bfa' };
     case 'dtls.connected':
       return { text: 'DTLS✓', color: '#38bdf8' };
+    case 'srt.closed':
+      return { text: 'SRT 关闭', color: '#94a3b8' };
+    case 'rist.closed':
+      return { text: 'RIST 关闭', color: '#94a3b8' };
+    case 'gb28181.device_registered':
+      return { text: '国标设备注册', color: '#34d399' };
+    case 'gb28181.dialog_established':
+      return { text: '国标媒体协商', color: '#38bdf8' };
+    case 'gb28181.device_expired':
+      return { text: '国标注册过期', color: '#f59e0b' };
+    case 'gb28181.device_unregistered':
+      return { text: '国标设备注销', color: '#94a3b8' };
+    case 'gb28181.dialog_closed':
+    case 'gb28181.closed':
+      return { text: '国标会话关闭', color: '#94a3b8' };
     case 'rtmp.handshake_done':
       return { text: 'RTMP握手', color: '#fb923c' };
     case 'stream.published':

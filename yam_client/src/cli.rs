@@ -89,7 +89,8 @@ pub struct GlobalOpts {
     #[arg(long, global = true, default_value = "warn")]
     pub log_level: String,
 
-    /// Write WireTap protocol events as JSONL (push, pull and pipe only)
+    /// Write redacted WireTap summaries as JSONL (push, pull and pipe).
+    /// Only enabled protocol hooks contribute. Raw headers and payloads are excluded.
     #[arg(long, global = true, value_name = "PATH")]
     pub tap_out: Option<PathBuf>,
 
@@ -595,7 +596,7 @@ pub struct PullArgs {
     #[arg(long, value_enum, default_value_t = MoqUnderlayChoice::Auto)]
     pub moq_underlay: MoqUnderlayChoice,
 
-    /// Issue a MoQ FETCH (standalone or in-session relative/absolute joining)
+    /// Issue a MoQ FETCH (standalone, relative from one group back, or absolute from group zero)
     #[arg(long, value_enum)]
     pub moq_fetch: Option<MoqFetchModeChoice>,
 }

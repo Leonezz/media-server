@@ -93,7 +93,9 @@ impl ExportIndex {
                 | crate::formats::EAC3
                 | crate::formats::AVC_ANNEX_B
                 | crate::formats::HEVC_ANNEX_B
+                | crate::formats::VVC_ANNEX_B
                 | crate::formats::AV1_OBU
+                | crate::formats::AV2_OBU
         ) {
             return;
         }
@@ -335,6 +337,9 @@ pub(super) fn prepare(
                 span: start..stop,
             }
         }
+        // Physical units only. No independent picture or active parameter
+        // sets have been inferred, so copy exactly the requested records.
+        crate::formats::VVC_ANNEX_B | crate::formats::AV2_OBU => Layout::Raw,
         crate::formats::AV1_OBU => {
             config_count = a.configs;
             total_bytes += a.config_bytes;

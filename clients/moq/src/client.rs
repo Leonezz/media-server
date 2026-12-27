@@ -30,7 +30,7 @@ use tokio::{sync::mpsc, time};
 
 use self::control::{PendingControls, SetupOutcome, await_setup_with_controls};
 use crate::{
-    engine::{MoqFetchBatch, MoqPublishMode, MoqSessionMode},
+    engine::{JoiningFetch, MoqFetchBatch, MoqPublishMode, MoqSessionMode},
     errors::{MoqClientError, MoqClientResult, TimeoutStage},
     url::MoqTargetUrl,
 };
@@ -163,6 +163,7 @@ pub struct MoqClientConfig {
     pub want_video: bool,
     pub want_audio: bool,
     pub subscription_filter: SubscriptionFilter,
+    pub joining_fetch: Option<JoiningFetch>,
     pub group_order: GroupOrder,
     pub publish_mode: MoqPublishMode,
     pub audio_over_datagram: bool,
@@ -184,6 +185,7 @@ impl Default for MoqClientConfig {
             want_video: true,
             want_audio: true,
             subscription_filter: SubscriptionFilter::LatestObject,
+            joining_fetch: None,
             group_order: GroupOrder::Ascending,
             publish_mode: MoqPublishMode::PublishTracks,
             audio_over_datagram: false,

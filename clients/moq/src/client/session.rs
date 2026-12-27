@@ -118,7 +118,7 @@ impl<T: WireTap> MoqClient<T> {
             .sni_server_name_override
             .clone()
             .unwrap_or_else(|| target.host.clone());
-        let engine = MoqClientEngine::connect(
+        let mut engine = MoqClientEngine::connect(
             clock_now(),
             quic_cfg,
             MoqClientEngineParams {
@@ -140,6 +140,9 @@ impl<T: WireTap> MoqClient<T> {
             self.tap.clone(),
         )?;
 
+        if let Some(start) = self.config.joining_fetch {
+            engine.arm_joining_fetch(start);
+        }
         Ok(Session {
             engine: Box::new(engine),
             udp,

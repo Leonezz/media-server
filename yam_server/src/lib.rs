@@ -211,6 +211,7 @@ fn withdraw(info: &mut ServerProtocolsInfo) {
     info.moq.cert_sha256_hashes.clear();
     info.srt.enabled = false;
     info.rist.enabled = false;
+    info.gb28181.enabled = false;
 }
 
 impl Drop for Application {
@@ -462,6 +463,14 @@ impl Application {
                     .as_ref()
                     .map_or(config.rist_server.config.port, |s| s.bound_port()),
             },
+            gb28181: ProtocolEndpointInfo {
+                enabled: gb28181.is_some(),
+                port: gb28181
+                    .as_ref()
+                    .map_or(config.gb28181_server.config.sip_port, |s| {
+                        s.bound_sip_port()
+                    }),
+            },
             monitoring: Some(MonitoringEndpointsInfo {
                 service_name: config.observability.otlp.service_name,
                 otlp_enable: config.observability.otlp.enabled,
@@ -560,7 +569,7 @@ impl Application {
         let relay = (relay_count > 0).then(|| {
             RelayService::with_media_events(tx.clone(), config.relays, config.media_events)
         });
-        let listeners = state::listeners(&info, gb28181.as_ref().map(|s| s.bound_sip_port()));
+        let listeners = state::listeners(&info);
         let reader = ServerReader {
             streams: tx.reader(),
             relays: relay.as_ref().map(|service| service.handle().reader()),
@@ -633,10 +642,15 @@ impl Application {
                 server.run_until(app.stop_protocols.clone()),
             );
         }
-        if let Some(listener) = rtsp_listener {
-            let mut server = RtspServer::new(listener, tx.clone(), auth.clone())
+        // Both listeners share admission, playback and diagnostics. Only a
+        // plain listener can SETUP an IPv4 multicast group (RTSPS returns 461).
+        let rtsp_service = |listener| {
+            RtspServer::new(listener, tx.clone(), auth.clone())
                 .with_playback(playback.clone())
-                .with_observability(obs_hub.clone());
+                .with_observability(obs_hub.clone())
+        };
+        if let Some(listener) = rtsp_listener {
+            let mut server = rtsp_service(listener);
             if let Some(multicast) = config.rtsp_multicast {
                 server = server.with_multicast(multicast);
             }
@@ -647,10 +661,7 @@ impl Application {
             );
         }
         if let Some((listener, acceptor)) = rtsps_listener.zip(rtsps_tls) {
-            let server = RtspServer::new(listener, tx, auth.clone())
-                .with_playback(playback.clone())
-                .with_tls(acceptor)
-                .with_observability(obs_hub.clone());
+            let server = rtsp_service(listener).with_tls(acceptor);
             startup.spawn(
                 &mut app.protocols,
                 "RTSPS",
@@ -670,14 +681,18 @@ impl Application {
             startup.spawn(
                 &mut app.protocols,
                 "SRT",
-                server.run_until(app.stop_protocols.clone()),
+                server
+                    .with_playback(playback.clone())
+                    .run_until(app.stop_protocols.clone()),
             );
         }
         if let Some(server) = rist {
             startup.spawn(
                 &mut app.protocols,
                 "RIST",
-                server.run_until(app.stop_protocols.clone()),
+                server
+                    .with_playback(playback.clone())
+                    .run_until(app.stop_protocols.clone()),
             );
         }
         if let Some(server) = webrtc {

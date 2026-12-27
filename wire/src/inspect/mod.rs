@@ -462,6 +462,97 @@ mod tests {
     struct DemoRbspSchema;
 
     #[test]
+    fn remaining_rbsp_bits_preserves_partial_byte_and_pending_escape_in_both_paths() {
+        let ebsp = [0, 0, 3, 1, 0, 0, 3, 2, 0x80];
+        let mut plain = crate::RbspBitReader::new(&ebsp);
+        assert_eq!(plain.remaining_rbsp_bits().unwrap(), 56);
+        let f = &DemoRbspSchema::F;
+        plain.bits(f.field_a, 13).unwrap();
+        assert_eq!(plain.remaining_rbsp_bits().unwrap(), 43);
+        assert_eq!(plain.remaining_rbsp_bits().unwrap(), 43);
+        plain.bit_range(f.field_b, 43).unwrap();
+        assert_eq!(plain.remaining_rbsp_bits().unwrap(), 0);
+        let report = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &ebsp, |bits| {
+            bits.bits(f.field_a, 13)?;
+            let rem = bits.remaining_rbsp_bits()?;
+            bits.bit_range(f.field_b, rem)?;
+            Ok::<_, WireCodecError>((rem, bits.remaining_rbsp_bits()?))
+        });
+        assert_eq!(report.parsed.unwrap(), (43, 0));
+        assert_eq!(report.tree.ebsp_escapes, [2, 6]);
+        let tail = report.tree.find_by_path("field_b").unwrap();
+        assert_eq!(tail.span.start, BitPos::new(1, 5));
+        assert_eq!(tail.span.end, BitPos::new(9, 0));
+        assert_eq!(tail.span.effective_bits, 43);
+    }
+
+    #[test]
+    fn rbsp_remainder_keeps_terminal_prevention_byte_in_the_physical_range() {
+        let ebsp = [0x80, 0, 0, 3];
+        let fields = &DemoRbspSchema::F;
+        let parse = |b: &mut InspectBitReader<OwnedRbspBitReader<&[u8]>>| {
+            assert_eq!(b.bits(fields.field_a, 24)?, 0x80_00_00);
+            assert!(!b.has_rbsp_stop_bit());
+            let count = b.rbsp_remainder(fields.field_b)?;
+            Ok::<_, WireCodecError>((count, b.remaining_rbsp_bits()?))
+        };
+        let trace = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &ebsp, parse);
+        assert_eq!(trace.parsed.unwrap(), (0, 0));
+        assert_eq!(decode_rbsp(&ebsp, parse).unwrap(), (0, 0));
+        let tail = trace.tree.find_by_path("field_b").unwrap();
+        assert_eq!(tail.span.start, BitPos::new(3, 0));
+        assert_eq!(tail.span.end, BitPos::new(4, 0));
+        assert_eq!(tail.span.effective_bits, 0);
+        assert_eq!(tail.value, SyntaxValue::BytesRange { start: 3, len: 1 });
+        assert_eq!(trace.tree.ebsp_escapes, [3]);
+        assert_eq!(
+            trace.tree.node_at_bit(BitPos::new(3, 4)),
+            BitHit::EmulationPreventionByte {
+                byte: 3,
+                enclosing_node: Some(tail.id),
+            }
+        );
+    }
+
+    #[test]
+    fn rbsp_stop_bit_and_more_data_distinguish_the_first_unread_bit() {
+        let fields = &DemoRbspSchema::F;
+        for ebsp in [
+            &[0x80, 0, 0, 3][..],
+            &[0, 0, 3, 0x01],
+            &[0, 0, 3, 0, 0, 3],
+            &[0, 0, 3, 0, 0, 3, 1, 0x80],
+            &[0x0a, 0, 0, 3, 3, 0x10],
+        ] {
+            let rbsp = crate::ebsp::unescape_ebsp_to_rbsp(ebsp);
+            let bits = |i: usize| rbsp[i / 8] & (0x80 >> (i % 8)) != 0;
+            for i in 0..=rbsp.len() * 8 {
+                let expected = (
+                    (i..rbsp.len() * 8).any(bits),
+                    (i + 1..rbsp.len() * 8).any(bits),
+                );
+                let mut plain = crate::RbspBitReader::new(ebsp);
+                plain.bit_range(fields.field_a, i as u32).unwrap();
+                assert_eq!(
+                    (plain.has_rbsp_stop_bit(), plain.more_rbsp_data()),
+                    expected
+                );
+                let trace = inspect_rbsp(DemoRbspSchema::SCHEMA.root, ebsp, |b| {
+                    b.bit_range(fields.field_a, i as u32)?;
+                    let flags = (b.has_rbsp_stop_bit(), b.more_rbsp_data());
+                    assert_eq!(
+                        b.rbsp_remainder(fields.field_b)? as usize,
+                        rbsp.len() * 8 - i
+                    );
+                    Ok::<_, WireCodecError>(flags)
+                });
+                assert_eq!(trace.parsed.unwrap(), expected);
+                assert!(trace.tree.diagnostics.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn test_rbsp_boundary_and_mid_field_0x03_escapes_and_subtree_mount() {
         let mut bw = MsbBitWriter::new();
         bw.write_bits(16, 0x0000).unwrap();

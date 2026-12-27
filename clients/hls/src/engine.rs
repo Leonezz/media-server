@@ -660,13 +660,13 @@ impl HlsTrackState {
 
 #[derive(Default)]
 struct HlsSidecarState {
-    subtitle_playlist_url: Option<Url>,
-    subtitle_language: Option<String>,
+    subtitles: Option<selection::SubtitleRendition>,
     subtitle_end_list: bool,
     pending_subtitle_playlist: Option<Url>,
     pending_subtitle_segments: VecDeque<(u64, Url)>,
-    seen_subtitle_segments: HashSet<u64>,
-    seen_subtitle_order: VecDeque<u64>,
+    // Segments are fetched serially in playlist order. Keep the completed
+    // prefix across reloads even when a DVR playlist exceeds the cue cache.
+    subtitle_completed_through: Option<u64>,
     seen_subtitle_cues: HashSet<(u64, u64, Option<String>, String)>,
     seen_subtitle_cue_order: VecDeque<(u64, u64, Option<String>, String)>,
     seen_date_ranges: HashSet<String>,
@@ -782,6 +782,20 @@ impl HlsPullEngine {
         self.sidecars.pending_metadata.pop_front()
     }
 
+    fn commit_subtitles(&mut self, next: Option<selection::SubtitleRendition>) {
+        let sc = &mut self.sidecars;
+        if sc.subtitles == next {
+            return;
+        }
+        sc.subtitle_completed_through = None;
+        sc.subtitle_end_list = false;
+        sc.pending_subtitle_segments.clear();
+        sc.seen_subtitle_cues.clear();
+        sc.seen_subtitle_cue_order.clear();
+        sc.pending_subtitle_playlist = next.as_ref().map(|rendition| rendition.url.clone());
+        sc.subtitles = next;
+    }
+
     pub fn take_pending_subtitle_playlist(&mut self) -> Option<Url> {
         self.sidecars.pending_subtitle_playlist.take()
     }
@@ -814,24 +828,30 @@ impl HlsPullEngine {
             validate_hls_key(key, None)?;
         }
         let sc = &mut *self.sidecars;
+        let through = sc
+            .pending_subtitle_segments
+            .back()
+            .map(|(seq, _)| *seq)
+            .max(sc.subtitle_completed_through);
+        let additions = media
+            .segments
+            .iter()
+            .filter(|seg| Some(seg.sequence) > through)
+            .map(|seg| Ok((seg.sequence, resolve_hls_url(fetched_url, &seg.uri)?)))
+            .collect::<HlsClientResult<Vec<_>>>()?;
         sc.subtitle_end_list = media.end_list;
-        for seg in &media.segments {
-            if sc.seen_subtitle_segments.insert(seg.sequence) {
-                sc.seen_subtitle_order.push_back(seg.sequence);
-                while sc.seen_subtitle_order.len() > MAX_SEEN_EVENT_IDS {
-                    if let Some(old) = sc.seen_subtitle_order.pop_front() {
-                        sc.seen_subtitle_segments.remove(&old);
-                    }
-                }
-                let url = resolve_hls_url(fetched_url, &seg.uri)?;
-                sc.pending_subtitle_segments.push_back((seg.sequence, url));
-            }
-        }
+        sc.pending_subtitle_segments.extend(additions);
         Ok(())
     }
 
+    pub(crate) fn note_subtitle_segment_fetched(&mut self, seq: u64) {
+        let through = &mut self.sidecars.subtitle_completed_through;
+        *through = (*through).max(Some(seq));
+    }
+
     #[inline(never)]
-    pub fn schedule_subtitle_vtt(&mut self, _seq: u64, body: &str) -> HlsClientResult<()> {
+    pub fn schedule_subtitle_vtt(&mut self, seq: u64, body: &str) -> HlsClientResult<()> {
+        self.note_subtitle_segment_fetched(seq);
         let sc = &mut *self.sidecars;
         let doc = match WebVttDocument::parse(body) {
             Ok(doc) => doc,
@@ -876,7 +896,7 @@ impl HlsPullEngine {
                             .saturating_mul(1_000_000),
                         cue_id: cue.id,
                         settings: cue.settings,
-                        language: sc.subtitle_language.clone(),
+                        language: sc.subtitles.as_ref().and_then(|r| r.language.clone()),
                         payload: Bytes::from(cue.payload),
                     }),
                     ..Default::default()
@@ -1152,17 +1172,13 @@ impl HlsPullEngine {
                 }
                 let (primary_url, audio_url) =
                     resolve_master_targets(self.preferred_layer.as_deref(), fetched_url, &master)?;
-                if self.pull_subtitles
-                    && let Some((sub_url, sub_lang)) = resolve_subtitle_rendition(
+                if self.pull_subtitles {
+                    let subtitles = resolve_subtitle_rendition(
                         self.preferred_layer.as_deref(),
                         fetched_url,
                         &master,
-                    )?
-                {
-                    self.sidecars.subtitle_playlist_url = Some(sub_url.clone());
-                    self.sidecars.subtitle_language = sub_lang;
-                    self.sidecars.subtitle_end_list = false;
-                    self.sidecars.pending_subtitle_playlist = Some(sub_url);
+                    )?;
+                    self.commit_subtitles(subtitles);
                 }
                 self.master_url = Some(fetched_url.clone());
                 self.master = Some(master);
@@ -1208,11 +1224,11 @@ impl HlsPullEngine {
                 self.schedule_media_playlist(role, fetched_url, &media)?;
                 if role == HlsTrackRole::Primary {
                     self.record_date_ranges(&media);
-                    if let Some(sub_url) = self.sidecars.subtitle_playlist_url.clone()
+                    if let Some(subtitles) = &self.sidecars.subtitles
                         && !self.sidecars.subtitle_end_list
                         && self.sidecars.pending_subtitle_playlist.is_none()
                     {
-                        self.sidecars.pending_subtitle_playlist = Some(sub_url);
+                        self.sidecars.pending_subtitle_playlist = Some(subtitles.url.clone());
                     }
                     self.promote_audio_reload_if_starved();
                 }
