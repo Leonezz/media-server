@@ -1,0 +1,446 @@
+//! H.266 V4 D.2.1 selects the syntax by both payload type and NAL type.
+//! A malformed optional interpretation is recoverable only at a known
+//! payload boundary. The shared SEI reader still validates the entire EBSP.
+
+mod hash;
+pub(super) mod prefix;
+pub use hash::{VvcComponents, VvcDecodedPictureHash, VvcPictureHash, VvcPictureHashes};
+use prefix::*;
+
+use codec_video_metadata::{ProviderData, RegisteredData, hdr10plus::Application4};
+use wire_codec::{
+    BitCursor, BitRead, ByteCursor, FieldSpec, WireCodecError, WireCodecResult, WireSchema,
+    inspect_rbsp,
+};
+
+use super::{
+    MAX_SEI_MESSAGES, Sei, SeiData, SeiError, SeiMessage, SeiMode, SeiPayload, SeiReader,
+    SeiRemainder, check_ebsp_len, content_light, mastering_display, payload, read_sei, user_data,
+};
+
+/// Detail retention is independent of the grammar and the Wire tree budget.
+/// In addition to at most MAX_SEI_MESSAGES descriptors, bound all allocations
+/// owned by user data, including nested caption and HDR10+ lists.
+const MAX_USER_DATA_HEAP_BYTES: usize = 512 * 1024;
+
+/// One VVC SEI NAL. Only a contiguous prefix of the message details is kept,
+/// so indexes in this list also address the original Wire message scopes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VvcSeiMessages {
+    pub messages: Vec<SeiMessage<VvcSeiPayload>>,
+    /// Complete messages after the retained prefix, still scanned for hashes and errors.
+    pub omitted_messages: u32,
+    hashes: VvcPictureHashes,
+}
+
+impl VvcSeiMessages {
+    /// Non-nested suffix declarations, including those beyond the detail budget.
+    pub fn picture_hashes(&self) -> VvcPictureHashes {
+        self.hashes
+    }
+
+    /// Owned allocations only. The enclosing NAL owns the original EBSP.
+    pub fn retained_heap_bytes(&self) -> usize {
+        buffer_bytes(&self.messages)
+            + self
+                .messages
+                .iter()
+                .map(|m| user_data_bytes(&m.data))
+                .sum::<usize>()
+    }
+
+    fn read_message(
+        &mut self,
+        c: &mut SeiReader<'_>,
+        placement: VvcSei,
+        header: SeiPayload,
+        budget: &mut usize,
+    ) -> WireCodecResult<()> {
+        let syntax = placement.syntax(header.kind);
+        let start = c.logical_bits_read();
+        let mut interpreted_bits = 0;
+        let mut data = SeiData::Opaque;
+        let result = payload(c, header, false, |b, h| {
+            let parsed = syntax.decode(b, h);
+            interpreted_bits = b.logical_bits_read() - start;
+            let (value, remainder) = parsed?;
+            data = value;
+            Ok(remainder)
+        });
+        // Publish a declaration only after checking the whole bounded payload,
+        // including its extension alignment. A framing failure discards this NAL.
+        if let Err(error) = &result {
+            data = SeiData::Codec(VvcSeiPayload::Invalid(match error {
+                WireCodecError::UnexpectedEof { .. } => VvcSeiIssue::Truncated,
+                WireCodecError::InvalidData(reason) => VvcSeiIssue::Invalid(reason),
+                _ => VvcSeiIssue::Invalid("invalid VVC SEI syntax"),
+            }));
+        }
+        let conflict = match &data {
+            SeiData::Codec(VvcSeiPayload::DecodedPictureHash(dph)) => {
+                self.hashes.record(dph.hash())
+            }
+            SeiData::Codec(VvcSeiPayload::Invalid(_))
+                if matches!(syntax, VvcPayloadSyntax::DecodedPictureHash) =>
+            {
+                self.hashes.record(VvcPictureHash::Invalid)
+            }
+            _ => false,
+        };
+        if self.omitted_messages == 0
+            && self.messages.len() < MAX_SEI_MESSAGES
+            && let Some(left) = budget.checked_sub(user_data_bytes(&data))
+        {
+            *budget = left;
+            self.messages.push(SeiMessage {
+                header,
+                rbsp_offset: start / 8,
+                interpreted_bits,
+                data,
+            });
+        } else {
+            self.omitted_messages += 1;
+        }
+        if conflict {
+            return Err(c.field_error(
+                VvcDecodedPictureHash::F.hash,
+                WireCodecError::InvalidData(
+                    "conflicting VVC decoded picture hashes for the same method",
+                ),
+            ));
+        }
+        result
+    }
+}
+
+/// Shared user data, mastering display and content light use the corresponding
+/// SeiData variants. Unknown and context-dependent syntax stays opaque.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcSeiPayload {
+    /// A run of 0xff octets of the length specified in the message header.
+    Filler,
+    FramePacking(VvcFramePacking),
+    ParameterSetsInclusion(VvcParameterSetsInclusion),
+    DependentRapIndication,
+    ConstrainedRaslEncodingIndication,
+    AlternativeTransfer(VvcAlternativeTransfer),
+    AmbientViewing(VvcAmbientViewing),
+    /// None cancels the prior volume.
+    ContentColourVolume(Option<VvcContentColourVolume>),
+    /// None cancels the prior display orientation.
+    DisplayOrientation(Option<VvcDisplayOrientation>),
+    /// None cancels the prior projection.
+    EquirectangularProjection(Option<VvcEquirectangularProjection>),
+    /// None cancels the prior rotation.
+    SphereRotation(Option<VvcSphereRotation>),
+    /// None cancels the previous alpha channel information.
+    AlphaChannel(Option<VvcAlphaChannel>),
+    FrameFieldInfo(VvcFrameFieldInfo),
+    /// None cancels the prior sample aspect ratio.
+    SampleAspectRatio(Option<VvcSampleAspectRatio>),
+    ShutterInterval(VvcShutterInterval),
+    ExtendedDrap(VvcExtendedDrap),
+    PhaseIndication(VvcPhaseIndication),
+    DecodedPictureHash(VvcDecodedPictureHash),
+    Invalid(VvcSeiIssue),
+}
+
+/// Failure within a complete payload. The inspection tree supplies the exact
+/// physical field and attempted range, without storing diagnostic strings per NAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcSeiIssue {
+    Truncated,
+    Invalid(&'static str),
+}
+
+fn buffer_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity() * size_of::<T>()
+}
+
+fn user_data_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
+    match data {
+        SeiData::Registered(value) => size_of::<RegisteredData>() + provider_bytes(value),
+        SeiData::Unregistered(value) => value.encoder_info.as_ref().map_or(0, buffer_bytes),
+        _ => 0,
+    }
+}
+
+fn provider_bytes(value: &RegisteredData) -> usize {
+    match value.provider.as_ref().map(|p| &p.data) {
+        Some(ProviderData::Atsc(atsc)) => atsc
+            .cc_data
+            .as_ref()
+            .map_or(0, |cc| buffer_bytes(&cc.cc_construct)),
+        Some(ProviderData::Cta(cta)) => {
+            let Some(Application4::Known(hdr)) = &cta.hdr10_plus else {
+                return 0;
+            };
+            let mut bytes = buffer_bytes(&hdr.windows);
+            for window in &hdr.windows {
+                bytes += buffer_bytes(&window.statistics.distribution);
+                if let Some(mapping) = &window.mapping.tone_mapping {
+                    bytes += buffer_bytes(&mapping.bezier_curve_anchors);
+                }
+            }
+            for grid in [
+                &hdr.targeted_system_display_actual_peak_luminance,
+                &hdr.mastering_display_actual_peak_luminance,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                bytes += buffer_bytes(&grid.row);
+                for row in &grid.row {
+                    bytes += buffer_bytes(&row.column);
+                }
+            }
+            bytes
+        }
+        Some(ProviderData::Dolby(_) | ProviderData::Unknown) | None => 0,
+    }
+}
+
+/// H.266 V4 D.2.1 assigns different payload syntaxes to the two SEI NAL types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VvcSei {
+    Prefix,
+    Suffix,
+}
+
+impl VvcSei {
+    /// Read one SEI EBSP after the NAL header. Envelope errors are fatal.
+    /// A complete but malformed payload contributes a local diagnostic.
+    pub fn read<C: ByteCursor>(
+        self,
+        c: &mut C,
+        field: FieldSpec,
+    ) -> Result<VvcSeiMessages, SeiError> {
+        check_ebsp_len(c.remaining()).map_err(SeiError::Limit)?;
+        let start = c.current_byte_offset() as u32;
+        let ebsp = c.remaining_bytes(field);
+        let parse = |b: &mut SeiReader<'_>| self.read_rbsp(b, &ebsp);
+        if C::TRACING {
+            let report = inspect_rbsp(Sei::<()>::SCHEMA.root, &ebsp, parse);
+            c.mount_subtree_here(start, report.tree);
+            report.parsed
+        } else {
+            wire_codec::decode_rbsp(&ebsp, parse)
+        }
+    }
+
+    fn read_rbsp(self, b: &mut SeiReader<'_>, ebsp: &[u8]) -> Result<VvcSeiMessages, SeiError> {
+        let mut messages = VvcSeiMessages::default();
+        let mut budget = MAX_USER_DATA_HEAP_BYTES;
+        read_sei(b, ebsp, &[], SeiMode::Vvc(self), |c, header| {
+            messages.read_message(c, self, header, &mut budget)
+        })?;
+        Ok(messages)
+    }
+
+    pub(super) fn label(self, kind: u32) -> &'static str {
+        self.syntax(kind).label()
+    }
+
+    fn syntax(self, kind: u32) -> VvcPayloadSyntax {
+        use VvcSei::{Prefix, Suffix};
+        // H.266 V4 D.2.1. A recognized type in the wrong NAL is reserved_message().
+        if self == Prefix
+            && let Some(prefix) = PrefixSyntax::from_code(kind)
+        {
+            return VvcPayloadSyntax::Prefix(prefix);
+        }
+        VvcPayloadSyntax::Other(match (self, kind) {
+            (Prefix, 0) => "buffering_period",
+            (Prefix, 1) => "pic_timing",
+            (_, 3) => return VvcPayloadSyntax::Filler,
+            (_, 4) => return VvcPayloadSyntax::Registered,
+            (_, 5) => return VvcPayloadSyntax::Unregistered,
+            (Prefix, 19) => "film_grain_characteristics",
+            (Prefix, 56) => "green_metadata",
+            (Prefix, 130) => "decoding_unit_info",
+            (Suffix, 132) => return VvcPayloadSyntax::DecodedPictureHash,
+            (_, 133) => "scalable_nesting",
+            (Prefix, 137) => return VvcPayloadSyntax::MasteringDisplay,
+            (Prefix, 142) => "colour_transform_info",
+            (Prefix, 144) => return VvcPayloadSyntax::ContentLight,
+            (Prefix, 145) => return VvcPayloadSyntax::DependentRap,
+            (Prefix, 153) => "generalized_cubemap_projection",
+            (Prefix, 155) => "regionwise_packing",
+            (Prefix, 156) => "omni_viewport",
+            (Prefix, 177) => "depth_representation_info",
+            (Prefix, 179) => "multiview_acquisition_info",
+            (Prefix, 180) => "multiview_view_position",
+            (Prefix, 200) => "sei_manifest",
+            (Prefix, 201) => "sei_prefix_indication",
+            (Prefix, 202) => "annotated_regions",
+            (Prefix, 203) => "subpic_level_info",
+            (Prefix, 207) => return VvcPayloadSyntax::ConstrainedRasl,
+            (Prefix, 208) => "scalability_dimension_info",
+            (Prefix, 209) => "vdi_sei_envelope",
+            (_, 210) => "nn_post_filter_characteristics",
+            (_, 211) => "nn_post_filter_activation",
+            (Prefix, 213) => "sei_processing_order",
+            (_, 214) => "processing_order_nesting",
+            (_, 215) => "encoder_optimization_info",
+            (Prefix, 216) => "source_picture_timing_info",
+            (_, 217) => "object_mask_info",
+            (Prefix, 218) => "modality_info",
+            (Prefix, 219) => "text_description",
+            (Prefix, 220) => "digitally_signed_content_initialization",
+            (_, 221) => "digitally_signed_content_selection",
+            (Suffix, 222) => "digitally_signed_content_verification",
+            (Suffix, 223) => "generative_face_video",
+            (Suffix, 224) => "generative_enhancement_face_video",
+            (Prefix, 225) => "ai_usage_restrictions_request",
+            (Prefix, 226) => "packed_regions_info",
+            (Prefix, 227) => "image_format_metadata",
+            _ => "reserved_message",
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VvcPayloadSyntax {
+    Prefix(PrefixSyntax),
+    Filler,
+    DependentRap,
+    ConstrainedRasl,
+    Registered,
+    Unregistered,
+    MasteringDisplay,
+    ContentLight,
+    DecodedPictureHash,
+    Other(&'static str),
+}
+
+impl VvcPayloadSyntax {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Prefix(syntax) => syntax.label(),
+            Self::Filler => Filler::SCHEMA.name(),
+            Self::DependentRap => "dependent_rap_indication",
+            Self::ConstrainedRasl => "constrained_rasl_encoding_indication",
+            Self::Registered => "user_data_registered_itu_t_t35",
+            Self::Unregistered => "user_data_unregistered",
+            Self::MasteringDisplay => "mastering_display_colour_volume",
+            Self::ContentLight => "content_light_level_info",
+            Self::DecodedPictureHash => VvcDecodedPictureHash::SCHEMA.name(),
+            Self::Other(name) => name,
+        }
+    }
+
+    fn decode(
+        self,
+        c: &mut SeiReader<'_>,
+        header: SeiPayload,
+    ) -> WireCodecResult<(SeiData<VvcSeiPayload>, SeiRemainder)> {
+        use SeiRemainder::{Extension, Opaque};
+        Ok(match self {
+            Self::Prefix(syntax) => (SeiData::Codec(syntax.decode(c)?), Extension),
+            Self::Filler => {
+                if header.size != 0 {
+                    c.byte_field(
+                        Filler::F.ff_byte,
+                        |source| {
+                            for _ in 0..header.size {
+                                if source.read_u8(8)? != u8::MAX {
+                                    return Err(WireCodecError::InvalidData(
+                                        "invalid SEI filler byte",
+                                    ));
+                                }
+                            }
+                            Ok(())
+                        },
+                        super::byte_range,
+                    )?;
+                }
+                (SeiData::Codec(VvcSeiPayload::Filler), Opaque)
+            }
+            // H.274 §8.11.1 has an empty payload. The association with a TRAIL
+            // picture and its active references is a separate H.266 D.12.4 check.
+            Self::DependentRap => (
+                SeiData::Codec(VvcSeiPayload::DependentRapIndication),
+                Extension,
+            ),
+            // H.266 D.10.1 also conveys information by presence alone.
+            Self::ConstrainedRasl => (
+                SeiData::Codec(VvcSeiPayload::ConstrainedRaslEncodingIndication),
+                Extension,
+            ),
+            Self::Registered => (
+                SeiData::Registered(Box::new(codec_video_metadata::registered(c)?)),
+                Opaque,
+            ),
+            Self::Unregistered => (
+                SeiData::Unregistered(user_data::unregistered(c, header.size)?),
+                Opaque,
+            ),
+            Self::MasteringDisplay => (SeiData::MasteringDisplay(mastering_display(c)?), Extension),
+            Self::ContentLight => (SeiData::ContentLight(content_light(c)?), Extension),
+            Self::DecodedPictureHash => {
+                let value =
+                    c.scope(VvcDecodedPictureHash::F.hash, VvcDecodedPictureHash::decode)?;
+                let tail = if matches!(value.hash(), VvcPictureHash::Reserved { .. }) {
+                    Opaque
+                } else {
+                    Extension
+                };
+                (
+                    SeiData::Codec(VvcSeiPayload::DecodedPictureHash(value)),
+                    tail,
+                )
+            }
+            Self::Other(_) => (SeiData::Opaque, Opaque),
+        })
+    }
+}
+
+#[derive(WireSchema)]
+#[wire(name = "filler_payload", spec = media_standards::H274_V4, syntax = "8.2.1", semantics = "8.2.2")]
+#[wire_transient(ff_byte, hex, doc = "Filler octets, each equal to 0xFF.")]
+struct Filler;
+
+// H.266 D.2.1 prefix-only H.274 syntax. Use the schema name for the type
+// label and the exact same schema for the payload's indexed fields.
+macro_rules! prefix_syntax {
+    ($($kind:ident = $code:literal => $ty:ident;)+) => {
+        #[derive(Clone, Copy)]
+        enum PrefixSyntax { $($kind,)+ }
+
+        impl PrefixSyntax {
+            fn from_code(kind: u32) -> Option<Self> {
+                match kind { $($code => Some(Self::$kind),)+ _ => None }
+            }
+
+            fn label(self) -> &'static str {
+                match self { $(Self::$kind => $ty::SCHEMA.name(),)+ }
+            }
+
+            fn decode(self, b: &mut SeiReader<'_>) -> WireCodecResult<VvcSeiPayload> {
+                match self {
+                    $(Self::$kind => b.scope($ty::SCHEMA.root, $ty::decode).map(VvcSeiPayload::$kind),)+
+                }
+            }
+        }
+    };
+}
+
+prefix_syntax! {
+    FramePacking = 45 => VvcFramePacking;
+    DisplayOrientation = 47 => VvcDisplayOrientation;
+    ParameterSetsInclusion = 129 => VvcParameterSetsInclusion;
+    AlternativeTransfer = 147 => VvcAlternativeTransfer;
+    AmbientViewing = 148 => VvcAmbientViewing;
+    ContentColourVolume = 149 => VvcContentColourVolume;
+    EquirectangularProjection = 150 => VvcEquirectangularProjection;
+    SphereRotation = 154 => VvcSphereRotation;
+    AlphaChannel = 165 => VvcAlphaChannel;
+    FrameFieldInfo = 168 => VvcFrameFieldInfo;
+    SampleAspectRatio = 204 => VvcSampleAspectRatio;
+    ShutterInterval = 205 => VvcShutterInterval;
+    ExtendedDrap = 206 => VvcExtendedDrap;
+    PhaseIndication = 212 => VvcPhaseIndication;
+}
+
+#[cfg(test)]
+mod tests;
