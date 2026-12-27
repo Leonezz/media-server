@@ -23,7 +23,8 @@ impl From<CicpReservedCode> for u8 {
     }
 }
 
-/// Validated future-reserved CICP matrix coefficient code point (`15..=255`, excluding forbidden `3`).
+/// Matrix code reserved by the applicable H.273 edition. The reserved
+/// interval starts at 15 in 2016 and at 18 in the 2024 edition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CicpReservedMatrixCode(u8);
 
@@ -302,7 +303,16 @@ pub enum CicpMatrixCoefficients {
     ChromaticityDerivedCl,
     /// `14`: ITU-R BT.2100 `ICtCp`.
     ICtCp,
-    /// `15..=255`: Future ISO/IEC-reserved code points.
+    /// `15`: IPT-C2, also called IPT-PQ-C2.
+    #[inspect(label = "IPT-C2")]
+    IptC2,
+    /// `16`: Reversible YCgCo, even bit-depth offset.
+    #[inspect(label = "YCgCo-Re")]
+    YCgCoRe,
+    /// `17`: Reversible YCgCo, odd bit-depth offset.
+    #[inspect(label = "YCgCo-Ro")]
+    YCgCoRo,
+    /// Reserved in the selected edition of Table 4.
     FutureReserved(CicpReservedMatrixCode),
 }
 
@@ -324,6 +334,9 @@ impl CicpMatrixCoefficients {
             12 => Some(Self::ChromaticityDerivedNcl),
             13 => Some(Self::ChromaticityDerivedCl),
             14 => Some(Self::ICtCp),
+            15 => Some(Self::IptC2),
+            16 => Some(Self::YCgCoRe),
+            17 => Some(Self::YCgCoRo),
             other => Some(Self::FutureReserved(CicpReservedMatrixCode(other))),
         }
     }
@@ -332,6 +345,18 @@ impl CicpMatrixCoefficients {
         Self::from_u8_opt(val).ok_or_else(|| {
             WireCodecError::Malformed("forbidden ITU-T H.273 MatrixCoefficients code 3".to_owned())
         })
+    }
+
+    /// Interpret the original byte under H.273 (12/2016) Table 4, the
+    /// video code points of ISO/IEC 23001-8:2016. Later assignments are
+    /// preserved as reserved values in syntax bound to that edition.
+    pub const fn for_h273_2016(self) -> Self {
+        match self {
+            Self::IptC2 | Self::YCgCoRe | Self::YCgCoRo => {
+                Self::FutureReserved(CicpReservedMatrixCode(self.as_u8()))
+            }
+            value => value,
+        }
     }
 
     #[inline]
@@ -351,6 +376,9 @@ impl CicpMatrixCoefficients {
             Self::ChromaticityDerivedNcl => 12,
             Self::ChromaticityDerivedCl => 13,
             Self::ICtCp => 14,
+            Self::IptC2 => 15,
+            Self::YCgCoRe => 16,
+            Self::YCgCoRo => 17,
             Self::FutureReserved(c) => c.0,
         }
     }
@@ -375,6 +403,32 @@ impl From<CicpMatrixCoefficients> for u8 {
 #[cfg(test)]
 mod tests {
     use super::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics};
+
+    #[test]
+    fn h273_table_four_preserves_the_edition_of_matrix_assignments() {
+        use crate::InspectLabel;
+        use CicpMatrixCoefficients as M;
+
+        for (code, matrix, label) in [
+            (15, M::IptC2, "IPT-C2"),
+            (16, M::YCgCoRe, "YCgCo-Re"),
+            (17, M::YCgCoRo, "YCgCo-Ro"),
+        ] {
+            assert_eq!(M::try_from(code).unwrap(), matrix);
+            assert_eq!(matrix.inspect_label().as_deref(), Some(label));
+        }
+        for value in 0u8..=255 {
+            let Some(matrix) = M::from_u8_opt(value) else {
+                assert_eq!(value, 3);
+                continue;
+            };
+            let old = matrix.for_h273_2016();
+            assert_eq!(old.as_u8(), value);
+            assert_eq!(old.for_h273_2016(), old);
+            assert_eq!(matches!(old, M::FutureReserved(_)), value >= 15);
+            assert_eq!(matches!(matrix, M::FutureReserved(_)), value >= 18);
+        }
+    }
 
     #[test]
     fn test_cicp_try_from_and_into_u8_all_codes() {

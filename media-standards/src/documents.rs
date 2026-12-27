@@ -29,6 +29,8 @@ documents! {
         Some("https://www.itu.int/rec/T-REC-H.265-202601-I/en")),
     (H266_V4, ItuT, Specification, "ITU-T H.266", "2026-01", "Versatile video coding",
         Some("https://www.itu.int/rec/T-REC-H.266-202601-I/en")),
+    (H273_V1, ItuT, Specification, "ITU-T H.273", "2016-12", "Coding-independent code points for video signal type identification",
+        Some("https://www.itu.int/rec/T-REC-H.273-201612-S/en")),
     (H273_V4, ItuT, Specification, "ITU-T H.273", "2024-07", "Coding-independent code points for video signal type identification",
         Some("https://www.itu.int/rec/T-REC-H.273-202407-I/en")),
     (H274_V4, ItuT, Specification, "ITU-T H.274", "2026-01", "Versatile supplemental enhancement information messages for coded video bitstreams",

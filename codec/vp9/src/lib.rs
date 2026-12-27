@@ -62,6 +62,24 @@ mod tests {
             ("00.31", "bit_depth", 5..5, "wire.invalid_integer"),
             ("00.31.09", "bit_depth", 6..8, "vpcc.bit_depth"),
             (
+                "00.31.08.00.01.01.15.00",
+                "matrix_coefficients",
+                18..20,
+                "vpcc.reserved_matrix",
+            ),
+            (
+                "00.31.08.00.01.01.16.00",
+                "matrix_coefficients",
+                18..20,
+                "vpcc.reserved_matrix",
+            ),
+            (
+                "00.31.08.00.01.01.17.00",
+                "matrix_coefficients",
+                18..20,
+                "vpcc.reserved_matrix",
+            ),
+            (
                 "00.31.08.04",
                 "chroma_subsampling",
                 9..11,

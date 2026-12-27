@@ -337,19 +337,19 @@ pub struct VpCodecConfigurationRecord {
     /// CICP colour primaries code point specifying source chromaticity coordinates.
     #[wire(
         rename = "colourPrimaries",
-        reference(spec = media_standards::H273_V4, clause = "8.1", role = value_table)
+        reference(spec = media_standards::H273_V1, clause = "8.1", role = value_table)
     )]
     pub colour_primaries: CicpColorPrimaries,
     /// CICP opto-electronic transfer characteristics code point.
     #[wire(
         rename = "transferCharacteristics",
-        reference(spec = media_standards::H273_V4, clause = "8.2", role = value_table)
+        reference(spec = media_standards::H273_V1, clause = "8.2", role = value_table)
     )]
     pub transfer_characteristics: CicpTransferCharacteristics,
     /// CICP matrix coefficients code point for luma and chroma derivation.
     #[wire(
         rename = "matrixCoefficients",
-        reference(spec = media_standards::H273_V4, clause = "8.3", role = value_table),
+        reference(spec = media_standards::H273_V1, clause = "8.3", role = value_table),
         note = "Identity matrix (0) requires 4:4:4 chroma subsampling."
     )]
     pub matrix_coefficients: CicpMatrixCoefficients,
@@ -446,17 +446,30 @@ impl VpCodecConfigurationRecord {
         report
     }
 
+    /// The VP binding v1.1 fixes the code points to ISO/IEC 23001-8:2016.
+    /// Check both binary configurations and the optional vp09 text group.
+    pub fn checked_matrix(
+        matrix: CicpMatrixCoefficients,
+    ) -> Vp8CodecResult<CicpMatrixCoefficients> {
+        match matrix.for_h273_2016() {
+            CicpMatrixCoefficients::FutureReserved(code) => {
+                Err(Vp8CodecError::ReservedVpccMatrix(code.get()))
+            }
+            value => Ok(value),
+        }
+    }
+
     /// VP Codec ISO Media File Format Binding, Configuration Box semantics.
     /// Keep the raw grammar inspectable even for inconsistent declarations.
     pub fn validate_for(&self, codec: VpCodec) -> Vp8CodecResult<()> {
         let profile = self.profile.as_u8();
         let depth = self.bit_depth.as_u8();
         let chroma = self.chroma_subsampling.as_u8();
-        let matrix = self.matrix_coefficients.as_u8();
+        let matrix = Self::checked_matrix(self.matrix_coefficients)?;
         if (codec == VpCodec::Vp8 && profile != 0)
             || (profile < 2) != (depth == 8)
             || (profile & 1 == 0) != (chroma < 2)
-            || (matrix == 0 && chroma != 3)
+            || (matrix == CicpMatrixCoefficients::Identity && chroma != 3)
         {
             return Err(Vp8CodecError::IncompatibleVpcc {
                 codec: match codec {
@@ -466,7 +479,7 @@ impl VpCodecConfigurationRecord {
                 profile,
                 depth,
                 chroma,
-                matrix,
+                matrix: matrix.as_u8(),
             });
         }
         Ok(())
@@ -524,7 +537,7 @@ impl WireInspect for VpCodecConfigurationRecord {
             }
         })?;
         let matrix_coefficients = c.try_map_u8(f.matrix_coefficients, |v| {
-            CicpMatrixCoefficients::try_from_u8(v)
+            CicpMatrixCoefficients::try_from_u8(v).map(CicpMatrixCoefficients::for_h273_2016)
         })?;
         let _init_data_size = c.try_map_u16_be(f.codec_initialization_data_size, |sz| {
             if sz != 0 {
@@ -558,6 +571,13 @@ impl WireEncode for VpCodecConfigurationRecord {
     type Error = Vp8CodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        // Preserve a raw legacy reservation, but never relabel a typed
+        // newer matrix as a reservation when writing the old syntax.
+        if self.matrix_coefficients.for_h273_2016() != self.matrix_coefficients {
+            return Err(Vp8CodecError::ReservedVpccMatrix(
+                self.matrix_coefficients.as_u8(),
+            ));
+        }
         writer.write_u8(self.profile.as_u8());
         writer.write_u8(self.level.as_u8());
         let b2 = (self.bit_depth.as_u8() << 4)
@@ -695,9 +715,11 @@ impl WireEncode for VpcCFullBox {
     type Error = Vp8CodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_u8(VPCC_FULLBOX_VERSION_1);
-        writer.write_u24_be(self.flags.get())?;
-        self.record.encode(writer)
+        writer.transaction(|writer| {
+            writer.write_u8(VPCC_FULLBOX_VERSION_1);
+            writer.write_u24_be(self.flags.get())?;
+            self.record.encode(writer)
+        })
     }
 
     fn encoded_size_hint(&self) -> usize {

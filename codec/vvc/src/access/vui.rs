@@ -9,9 +9,6 @@ use crate::{VvcChromaFormat, VvcCodecError, VvcCodecResult, params::bounded_ue, 
 
 // H.274 §7.3 also permits code 6 (unspecified) for 4:2:0 chroma siting.
 const MAX_CHROMA_LOCATION: u8 = 6;
-// H.274 §7.3 restricts these two additional H.273 matrix codes to 4:4:4.
-const YCGCO_RE: u8 = 16;
-const YCGCO_RO: u8 = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "vui_parameters", spec = media_standards::H274_V4, syntax = "7.2", semantics = "7.3")]
@@ -168,10 +165,14 @@ impl VvcVuiParameters {
                 let matrix = b.try_map_bits(f.vui_matrix_coeffs, 8, |v| {
                     let code = CicpMatrixCoefficients::from_u8_opt(v as u8)
                         .ok_or_else(|| VvcCodecError::invalid(f.vui_matrix_coeffs, v))?;
-                    // H.266 has equal luma and chroma bit depths.
+                    // H.274 §7.3. H.266 has equal luma and chroma bit depths.
                     if chroma != VvcChromaFormat::Yuv444
-                        && (code == CicpMatrixCoefficients::Identity
-                            || matches!(v as u8, YCGCO_RE | YCGCO_RO))
+                        && matches!(
+                            code,
+                            CicpMatrixCoefficients::Identity
+                                | CicpMatrixCoefficients::YCgCoRe
+                                | CicpMatrixCoefficients::YCgCoRo
+                        )
                     {
                         return Err(VvcCodecError::invalid(f.vui_matrix_coeffs, v));
                     }

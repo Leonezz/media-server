@@ -4,6 +4,7 @@
 use super::*;
 use codec_av2::content::{Av2ChromaPosition, Av2Color, Av2MatrixCoefficients};
 use mp4_formats::boxes::{PixelAspectRatioBox, PixelChannelId};
+use wire_codec::cicp::CicpMatrixCoefficients;
 
 pub(super) fn interpreted(payload: &'static [u8]) -> Av2TemporalUnit {
     let ci = Av2Obu::try_new(
@@ -176,7 +177,10 @@ fn equivalent_presets_share_an_entry_but_colour_changes_require_a_new_one() {
         .collect();
     assert_eq!(colors.len(), 2);
     assert_eq!(colors[0], preset.config().unwrap().color().unwrap());
-    assert_eq!(colors[1].matrix, Av2MatrixCoefficients::YCgCoRo);
+    assert_eq!(
+        colors[1].matrix,
+        Av2MatrixCoefficients::Cicp(CicpMatrixCoefficients::YCgCoRo)
+    );
     assert!(colors[1].full_range);
 }
 

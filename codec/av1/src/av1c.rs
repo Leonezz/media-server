@@ -15,8 +15,8 @@ use crate::{
     errors::{Av1CodecError, Av1CodecResult},
     obu::{Av1Obu, Av1ObuStream, Av1ObuType, encode_av1_obus},
     seq::{
-        Av1BitDepth, Av1ChromaSamplePosition, Av1InitialDisplayDelay, Av1Level, Av1Profile,
-        Av1SequenceHeader, Av1Tier,
+        Av1BitDepth, Av1ChromaSamplePosition, Av1ColorConfig, Av1InitialDisplayDelay, Av1Level,
+        Av1Profile, Av1SequenceHeader, Av1Tier,
     },
 };
 
@@ -701,8 +701,11 @@ impl TextInspect for Av01CodecStringParams {
                     c.decimal_byte::<_, Self::Error>(f.transfer_characteristics, token)?;
             }
             if let Some(token) = parts.next(c) {
-                out.matrix_coefficients =
-                    c.decimal_byte::<_, Self::Error>(f.matrix_coefficients, token)?;
+                out.matrix_coefficients = c.map_decimal_byte(
+                    f.matrix_coefficients,
+                    token,
+                    Av1ColorConfig::matrix_from_code,
+                )?;
             }
             if let Some(token) = parts.next(c) {
                 out.full_range = flag(c, f.full_range, token)?;

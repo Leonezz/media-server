@@ -13,6 +13,7 @@ use codec_av2::{
 };
 use wire_codec::{
     BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireDecode, WireEncode, WireInspect,
+    cicp::CicpMatrixCoefficients as CicpMatrix,
 };
 
 const IVF: &[u8] = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
@@ -247,12 +248,20 @@ fn presets_explicit_codes_and_unassigned_selectors_remain_distinct() {
             Transfer::Reserved3,
             Matrix::Reserved3,
         ),
-        ([1, 0x21, 0xe1, 0xf4], Transfer::Reserved15, Matrix::IptC2),
-        ([1, 0x20, 0x02, 0x14], Transfer::Reserved0, Matrix::YCgCoRe),
+        (
+            [1, 0x21, 0xe1, 0xf4],
+            Transfer::Reserved15,
+            Matrix::Cicp(CicpMatrix::IptC2),
+        ),
+        (
+            [1, 0x20, 0x02, 0x14],
+            Transfer::Reserved0,
+            Matrix::Cicp(CicpMatrix::YCgCoRe),
+        ),
         (
             [1, 0x22, 0x02, 0x34],
             Transfer::try_from(16).unwrap(),
-            Matrix::YCgCoRo,
+            Matrix::Cicp(CicpMatrix::YCgCoRo),
         ),
     ] {
         let raw = [&[6, 0x60, 0x60][..], &bytes].concat();

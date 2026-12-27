@@ -303,6 +303,54 @@ mod tests {
     }
 
     #[test]
+    fn vpcc_keeps_2016_matrix_reservations_out_of_checked_playback() {
+        use wire_codec::{BitHit, ByteWriter, SyntaxValue, WireInspect};
+
+        for code in [15, 16, 17, 18, 255] {
+            let raw = [0, 31, 0x82, 1, 1, code, 0, 0];
+            let parsed = VpCodecConfigurationRecord::decode_exact(&raw[..]).unwrap();
+            assert!(matches!(parsed.matrix_coefficients,
+                CicpMatrixCoefficients::FutureReserved(v) if v.get() == code));
+            assert_eq!(parsed.encode_to_vec().unwrap(), raw);
+            let report = VpCodecConfigurationRecord::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap(), parsed);
+            let matrix = report.tree.find_by_path("matrixCoefficients").unwrap();
+            assert_eq!(matrix.span.byte_range(), 5..6);
+            assert_eq!(matrix.value, SyntaxValue::UInt(u64::from(code)));
+            assert_eq!(
+                report.tree.node_at_bit(matrix.span.start),
+                BitHit::Node(matrix.id)
+            );
+            let full = parsed.into_full_box().encode_to_bytes().unwrap();
+            for codec in [VpCodec::Vp8, VpCodec::Vp9] {
+                for data in [full.clone(), full.slice(4..)] {
+                    for result in [
+                        VpCodecConfigurationRecord::decode_vpcc_flexible(&data, codec),
+                        VpCodecConfigurationRecord::inspect_vpcc_flexible(data, codec).parsed,
+                    ] {
+                        assert!(
+                            matches!(result, Err(Vp8CodecError::ReservedVpccMatrix(v)) if v == code)
+                        );
+                    }
+                }
+            }
+        }
+        let newer = VpCodecConfigurationRecord {
+            matrix_coefficients: CicpMatrixCoefficients::IptC2,
+            ..VpCodecConfigurationRecord::vp8_default()
+        };
+        assert!(newer.validate_for(VpCodec::Vp8).is_err());
+        let mut out = bytes::BytesMut::from(&b"prefix"[..]);
+        assert!(
+            newer
+                .into_full_box()
+                .encode(&mut ByteWriter::new(&mut out))
+                .is_err()
+        );
+        assert_eq!(out.as_ref(), b"prefix");
+    }
+
+    #[test]
     fn vp_config_profiles_require_matching_depth_chroma_and_framing() {
         for (profile, pixel, valid_vp9) in [
             (0, 0x80, true),

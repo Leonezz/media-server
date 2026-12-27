@@ -119,14 +119,11 @@ impl InspectLabel for Av2TransferCharacteristics {
     }
 }
 
-/// Table 6.15 assigns three matrices beyond the shared CICP registry.
+/// Table 6.15 follows H.273 v4, retaining code 3 as an AV2 reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Av2MatrixCoefficients {
     Cicp(CicpMatrixCoefficients),
     Reserved3,
-    IptC2,
-    YCgCoRe,
-    YCgCoRo,
 }
 
 impl TryFrom<u8> for Av2MatrixCoefficients {
@@ -134,9 +131,6 @@ impl TryFrom<u8> for Av2MatrixCoefficients {
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         Ok(match value {
             3 => Self::Reserved3,
-            15 => Self::IptC2,
-            16 => Self::YCgCoRe,
-            17 => Self::YCgCoRo,
             _ => Self::Cicp(value.try_into()?),
         })
     }
@@ -147,9 +141,6 @@ impl Av2MatrixCoefficients {
         match self {
             Self::Cicp(v) => v.as_u8(),
             Self::Reserved3 => 3,
-            Self::IptC2 => 15,
-            Self::YCgCoRe => 16,
-            Self::YCgCoRo => 17,
         }
     }
 }
@@ -162,13 +153,10 @@ impl From<Av2MatrixCoefficients> for u8 {
 
 impl InspectLabel for Av2MatrixCoefficients {
     fn inspect_label(&self) -> Option<Cow<'static, str>> {
-        Some(Cow::Borrowed(match self {
-            Self::Cicp(v) => return v.inspect_label(),
-            Self::Reserved3 => "Reserved by AOMedia",
-            Self::IptC2 => "IPT-C2",
-            Self::YCgCoRe => "YCgCo-Re",
-            Self::YCgCoRo => "YCgCo-Ro",
-        }))
+        match self {
+            Self::Cicp(v) => v.inspect_label(),
+            Self::Reserved3 => Some(Cow::Borrowed("Reserved by AOMedia")),
+        }
     }
 }
 

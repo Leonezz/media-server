@@ -302,6 +302,33 @@ mod tests {
     }
 
     #[test]
+    fn av1_retains_codes_beyond_the_matrix_table_in_obu_and_codec_string() {
+        use wire_codec::TextInspect;
+
+        let raw = [0x02, 0, 0, 5, 0x5d, 0xff, 0xe3, 0xc6, 0xaf, 0x98, 4];
+        let mut sequence = Av1SequenceHeader::parse_payload(&raw).unwrap();
+        sequence.color_config.color_description_present = true;
+        for code in [15, 16, 17, 18] {
+            let token = format!("av01.0.04M.10.0.112.09.16.{code}.0");
+            let declaration = token.parse::<Av01CodecStringParams>().unwrap();
+            let report = Av01CodecStringParams::inspect_text(&token);
+            assert_eq!(report.parsed.unwrap(), declaration);
+            let node = report.tree.find_by_path("matrix_coefficients").unwrap();
+            assert_eq!(node.span.byte_range(), 26..28);
+            let matrix = declaration.matrix_coefficients;
+            assert!(matches!(matrix, CicpMatrixCoefficients::FutureReserved(v) if v.get() == code));
+            assert_eq!(declaration.to_string(), &token[5..]);
+            sequence.color_config.matrix_coefficients = matrix;
+            let obu = sequence.to_obu().unwrap();
+            let read = Av1SequenceHeader::from_obu(&obu).unwrap();
+            assert_eq!(read.color_config.matrix_coefficients, matrix);
+            assert_eq!(read.to_obu().unwrap(), obu);
+        }
+        sequence.color_config.matrix_coefficients = CicpMatrixCoefficients::IptC2;
+        assert!(sequence.to_obu().is_err());
+    }
+
+    #[test]
     fn sequence_and_checked_config_match_at_every_cut_and_split() {
         use std::collections::VecDeque;
         use yams_diagnostics::Diagnostic;

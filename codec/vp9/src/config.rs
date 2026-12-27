@@ -120,14 +120,14 @@ pub struct Vp09CodecStringParams {
     #[wire(values = VpChromaSubsampling)]
     pub chroma_subsampling: VpChromaSubsampling,
     /// Two-digit decimal CICP colour primaries code point (defaults to 01 = BT.709 when omitted).
-    #[wire(reference(spec = media_standards::H273_V4, clause = "8.1", role = value_table))]
+    #[wire(reference(spec = media_standards::H273_V1, clause = "8.1", role = value_table))]
     pub colour_primaries: CicpColorPrimaries,
     /// Two-digit decimal CICP transfer characteristics code point (defaults to 01 = BT.709 when omitted).
-    #[wire(reference(spec = media_standards::H273_V4, clause = "8.2", role = value_table))]
+    #[wire(reference(spec = media_standards::H273_V1, clause = "8.2", role = value_table))]
     pub transfer_characteristics: CicpTransferCharacteristics,
     /// Two-digit decimal CICP matrix coefficients code point (defaults to 01 = BT.709 when omitted).
     #[wire(
-        reference(spec = media_standards::H273_V4, clause = "8.3", role = value_table),
+        reference(spec = media_standards::H273_V1, clause = "8.3", role = value_table),
         note = "Identity matrix (00) requires 4:4:4 chroma subsampling (03)."
     )]
     pub matrix_coefficients: CicpMatrixCoefficients,
@@ -243,7 +243,15 @@ impl TextInspect for Vp09CodecStringParams {
             let token = parts.required(c);
             out.transfer_characteristics = decimal_pair(c, f.transfer_characteristics, token)?;
             let token = parts.required(c);
-            out.matrix_coefficients = decimal_pair(c, f.matrix_coefficients, token)?;
+            let field = f.matrix_coefficients;
+            out.matrix_coefficients = c.map_decimal_byte(field, token, |v| {
+                if token.len() != 2 {
+                    return Err(Vp9CodecError::from(TextFieldError::invalid(
+                        field, root, token,
+                    )));
+                }
+                Ok(VpCodecConfigurationRecord::checked_matrix(v.try_into()?)?)
+            })?;
             let token = parts.required(c);
             let field = f.video_full_range_flag;
             out.video_full_range_flag =

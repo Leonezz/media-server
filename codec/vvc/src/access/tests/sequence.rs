@@ -53,6 +53,54 @@ fn rejected_sps(bytes: Bytes, field: &str, status: NodeStatus) {
 }
 
 #[test]
+fn vui_applies_h274_chroma_constraints_to_the_h273_matrix_assignments() {
+    use crate::VvcChromaFormat;
+    use wire_codec::{cicp::CicpMatrixCoefficients as Matrix, decode_rbsp, inspect_rbsp};
+
+    // Progressive, no aspect/overscan, BT.2020, PQ. The eight-bit matrix
+    // starts at bit 23. Range and chroma location flags are both zero.
+    for (payload, matrix) in [
+        ([0x82, 0x12, 0x20, 0x1e, 0x40], Matrix::IptC2),
+        ([0x82, 0x12, 0x20, 0x20, 0x40], Matrix::YCgCoRe),
+        ([0x82, 0x12, 0x20, 0x22, 0x40], Matrix::YCgCoRo),
+    ] {
+        let parsed = decode_rbsp(&payload, |b| {
+            VvcVuiParameters::decode(b, VvcChromaFormat::Yuv444, 5)
+        })
+        .unwrap();
+        assert_eq!(parsed.vui_matrix_coeffs, Some(matrix));
+        let report = inspect_rbsp(VvcVuiParameters::SCHEMA.root, &payload, |b| {
+            VvcVuiParameters::decode(b, VvcChromaFormat::Yuv444, 5)
+        });
+        assert_eq!(report.parsed.unwrap(), parsed);
+        let node = report
+            .tree
+            .find_by_path("vui_parameters.vui_matrix_coeffs")
+            .unwrap();
+        assert_eq!(node.span.start, BitPos::new(2, 7));
+        assert_eq!(node.span.end, BitPos::new(3, 7));
+        assert_eq!(node.value, SyntaxValue::UInt(u64::from(matrix.as_u8())));
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        // The VTM sequence is 4:2:0.
+        if matrix == Matrix::IptC2 {
+            assert_eq!(
+                checked_sps(vui(&payload)).vui.unwrap().vui_matrix_coeffs,
+                Some(matrix)
+            );
+        } else {
+            rejected_sps(
+                vui(&payload),
+                "rbsp.vui_payload.vui_parameters.vui_matrix_coeffs",
+                NodeStatus::Invalid,
+            );
+        }
+    }
+}
+
+#[test]
 fn vui_preserves_cicp_chroma_locations_and_the_escaped_sar_coordinates() {
     let bytes = vui(&[0xbf, 0xfc, 0, 0, 0, 3, 0x84, 0x88, 4, 0xe7]);
     let v = checked_sps(bytes.clone()).vui.unwrap();
