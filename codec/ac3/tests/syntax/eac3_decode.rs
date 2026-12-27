@@ -225,49 +225,94 @@ fn spectral_frame(attenuation: Option<u8>, blend: u64, joined: bool) -> Vec<u8> 
     })
 }
 
-#[test]
-fn stereo_extension_starts_at_the_implicit_coupling_end_after_rematrix() {
-    let frame = super::sized_frame(320, 0, 0, 0, 2, |b| {
+// Independent stereo writer for the low SPX subbands. An optional second
+// block reuses the coupling strategy and all exponent sets.
+fn stereo_spectral_frame(begin: u64, coupling: Option<u64>, change: Option<u64>) -> Vec<u8> {
+    let two = change.is_some();
+    super::sized_frame(320, 0, 0, u8::from(two), 2, |b| {
         b.write_bits(6, 0b001000).unwrap(); // no metadata, frame SNR
         b.write_bits(8, 0x7e).unwrap();
-        b.write_bits(7, 0x7f).unwrap(); // coupling, D45 on all three spectra
+        b.write_bit(coupling.is_some());
+        if two {
+            b.write_bit(false); // cplstre[1]
+        }
+        let spectra = if coupling.is_some() { 3 } else { 2 };
+        for _ in 0..spectra {
+            b.write_bits(2, 3).unwrap(); // D45
+        }
+        if two {
+            b.write_bits(2 * spectra, 0).unwrap();
+        }
         b.write_bit(false); // no converter exponents
         b.write_bits(10, 1023).unwrap();
-        b.write_bits(5, 0).unwrap(); // long blocks, no dither or DRC
-        b.write_bits(12, 0b111_00_010_010_0).unwrap(); // both extend 73..109
-        for ch in 0..2 {
-            b.write_bits(7, 0b11111_00).unwrap();
-            for band in 0..3 {
+        if two {
+            b.write_bit(false); // no block start table
+        }
+        for (index, start) in std::iter::once(begin).chain(change).enumerate() {
+            b.write_bits(5, 0).unwrap(); // long blocks, no dither or DRC
+            if index > 0 {
+                b.write_bit(true); // new SPX strategy
+            }
+            b.write_bits(5, 0b111_00).unwrap(); // both channels, copy from bin 25
+            b.write_bits(3, start).unwrap();
+            b.write_bits(4, 0b010_0).unwrap(); // ends at bin 109
+            for ch in 0..2 {
+                if index > 0 {
+                    b.write_bit(true); // new coordinates
+                }
+                b.write_bits(7, 0b11111_00).unwrap();
+                for band in 0..5 - start {
+                    b.write_bits(4, 4).unwrap();
+                    b.write_bits(2, (ch + band) % 4).unwrap();
+                }
+            }
+            if index > 0 {
+                b.write_bit(false); // retain rematrix flags when uncoupled
+                break; // the new seam is incompatible with the reused strategy
+            }
+            if let Some(low) = coupling {
+                // SPX supplies the upper boundary. No cplendf precedes
+                // the band structure flag, even for a single subband.
+                b.write_bits(2, 0).unwrap();
+                b.write_bits(4, low).unwrap();
+                b.write_bit(false);
+                for _ in 0..2 {
+                    b.write_bits(2, 0).unwrap();
+                    for _ in 0..=begin {
+                        b.write_bits(8, 0x20).unwrap();
+                    }
+                }
+                b.write_bits(2, 0b10).unwrap();
+                b.write_bits(4, 2).unwrap();
+                for _ in 0..=begin {
+                    b.write_bits(7, 62).unwrap();
+                }
+            } else {
+                b.write_bits(3, 0b101).unwrap();
+            }
+            let seam = 49 + 12 * begin;
+            let base = if coupling.is_some() { 37 } else { seam };
+            for _ in 0..2 {
                 b.write_bits(4, 4).unwrap();
-                b.write_bits(2, ch + band).unwrap();
+                for _ in 0..(base - 1) / 12 {
+                    b.write_bits(7, 62).unwrap();
+                }
+                b.write_bits(2, 0).unwrap();
+            }
+            b.write_bits(12, 0b1_10_01_01_10_111).unwrap();
+            b.write_bits(if coupling.is_some() { 10 } else { 4 }, 0)
+                .unwrap();
+            for k in 0..base + seam {
+                let value = (k * 91 % 1201) as i32 - 600;
+                b.write_bits(16, u64::from(value as u16)).unwrap();
             }
         }
-        // Standard stereo coupling starts at 37. SPX supplies the other
-        // boundary, so no cplendf precedes the band structure flag.
-        b.write_bits(7, 0).unwrap();
-        for _ in 0..2 {
-            b.write_bits(2, 0).unwrap();
-            for _ in 0..3 {
-                b.write_bits(8, 0x20).unwrap();
-            }
-        }
-        b.write_bits(2, 0b10).unwrap(); // only the first two rematrix bands exist
-        for absolute in [2, 4, 4] {
-            b.write_bits(4, absolute).unwrap();
-            for _ in 0..3 {
-                b.write_bits(7, 62).unwrap();
-            }
-            if absolute == 4 {
-                b.write_bits(2, 0).unwrap(); // gain range on the full-band slots
-            }
-        }
-        b.write_bits(12, 0b1_10_01_01_10_111).unwrap();
-        b.write_bits(10, 0).unwrap(); // gains, coupling leaks, delta, skip
-        for k in 0..110 {
-            let value = (k * 91 % 1201) - 600;
-            b.write_bits(16, u64::from(value as u16)).unwrap();
-        }
-    });
+    })
+}
+
+#[test]
+fn stereo_extension_starts_at_the_implicit_coupling_end_after_rematrix() {
+    let frame = stereo_spectral_frame(2, Some(0), None);
     let decoded = Decoder::new().decode_eac3(&frame).unwrap();
     let report = Decoder::new().inspect_eac3(Bytes::copy_from_slice(&frame));
     assert_eq!(report.parsed.unwrap(), decoded);
@@ -291,6 +336,163 @@ fn stereo_extension_starts_at_the_implicit_coupling_end_after_rematrix() {
         (509, 0.0006474223),
     ] {
         assert!((f64::from(decoded.samples[i]) - expected).abs() < 0.0000001);
+    }
+}
+
+#[test]
+fn the_lowest_extension_restricts_coupling_and_stereo_rematrix_flags() {
+    for low in [None, Some(0)] {
+        let frame = stereo_spectral_frame(0, low, None);
+        let decoded = Decoder::new().decode_eac3(&frame).unwrap();
+        let report = Decoder::new().inspect_eac3(Bytes::copy_from_slice(&frame));
+        assert_eq!(report.parsed.unwrap(), decoded);
+        coverage(&report.tree, frame.len());
+        let block = &decoded.blocks[0];
+        if let Some(shared) = &block.coupling {
+            assert_eq!(low, Some(0));
+            assert_eq!(shared.band_ends, [49]);
+            assert_eq!(shared.spectrum.start_bin, 37);
+            assert!((f64::from(decoded.samples[365]) - 0.0010752575).abs() < 0.0000001);
+        } else {
+            assert_eq!(low, None);
+            assert_eq!(block.rematrix, [true, false, true, false]);
+            assert!(block.channels.iter().all(|ch| ch.spectrum.end_bin == 49));
+        }
+    }
+}
+
+#[test]
+fn extension_conflicts_are_rejected_at_the_signalled_boundary() {
+    use wire_codec::NodeStatus;
+    let valid = stereo_spectral_frame(2, Some(0), None);
+    let mut decoder = Decoder::new();
+    let mut uninterrupted = Decoder::new();
+    assert_eq!(
+        decoder.decode_eac3(&valid).unwrap(),
+        uninterrupted.decode_eac3(&valid).unwrap()
+    );
+    for (frame, block, field, path, value, width) in [
+        (
+            stereo_spectral_frame(0, Some(1), None),
+            0,
+            "cplbegf",
+            "coupling.cplbegf",
+            1,
+            4,
+        ),
+        (
+            stereo_spectral_frame(2, Some(0), Some(0)),
+            1,
+            "spxbegf",
+            "spxbegf",
+            0,
+            3,
+        ),
+    ] {
+        Eac3Frame::decode_exact(&frame[..])
+            .unwrap()
+            .validate_crc()
+            .unwrap();
+        let error = decoder.decode_eac3(&frame).unwrap_err();
+        let report = decoder.inspect_eac3(frame.into());
+        for err in [error, report.parsed.unwrap_err()] {
+            assert!(
+                matches!(err, Ac3Error::Block { block:b, field:f, value:v } if b==block && f==field && v==value),
+                "{err:?}"
+            );
+        }
+        let node = report
+            .tree
+            .find_by_path(&format!("body.bits.audblk[{block}].{path}"))
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.wire_bits(), width);
+        assert!(report.tree.diagnostics.iter().any(|d| d.span == node.span));
+    }
+    assert_eq!(
+        decoder.decode_eac3(&valid).unwrap(),
+        uninterrupted.decode_eac3(&valid).unwrap()
+    );
+}
+
+#[test]
+fn extension_cannot_reuse_exponents_across_an_independent_bandwidth_change() {
+    let frame = stereo_spectral_frame(0, None, Some(1));
+    let error = Decoder::new().decode_eac3(&frame).unwrap_err();
+    let report = Decoder::new().inspect_eac3(frame.into());
+    for err in [error, report.parsed.unwrap_err()] {
+        assert!(
+            matches!(
+                err,
+                Ac3Error::Block {
+                    block: 1,
+                    field: "chexpstr",
+                    value: 0
+                }
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn spectral_extension_moves_between_stereo_slots_and_restarts_coordinates() {
+    let frame = super::sized_frame(128, 0, 0, 1, 2, |b| {
+        b.write_bits(6, 0b001000).unwrap(); // independent stereo, no metadata
+        b.write_bits(8, 0x7e).unwrap();
+        b.write_bits(2, 0).unwrap(); // no coupling in either block
+        b.write_bits(8, 0xff).unwrap(); // both channels transmit new D45 sets
+        b.write_bits(12, 0).unwrap(); // no converter exponents, minimum SNR, no block offsets
+        for active in 0..2 {
+            b.write_bits(5, 0).unwrap();
+            if active != 0 {
+                b.write_bit(true); // replace SPX strategy
+            }
+            b.write_bit(true);
+            b.write_bits(2, if active == 0 { 0b10 } else { 0b01 })
+                .unwrap();
+            b.write_bits(9, 0).unwrap(); // 49..85, default bands
+            // First participation implies new coordinates, without spxcoe.
+            b.write_bits(7, 0b11111_00).unwrap();
+            for mantissa in 0..3 {
+                b.write_bits(4, 15).unwrap();
+                b.write_bits(2, mantissa).unwrap();
+            }
+            if active == 0 {
+                b.write_bits(3, 0).unwrap(); // rematrix flags
+            } else {
+                b.write_bit(false);
+            }
+            b.write_bits(6, 0).unwrap(); // only the ordinary channel has chbwcod
+            for ch in 0..2 {
+                b.write_bits(4, 12).unwrap();
+                for _ in 0..if active == ch { 4 } else { 6 } {
+                    b.write_bits(7, 62).unwrap();
+                }
+                b.write_bits(2, 0).unwrap();
+            }
+            b.write_bit(active == 0);
+            if active == 0 {
+                b.write_bits(11, 0b10_01_01_10_111).unwrap();
+            }
+            b.write_bits(4, 0).unwrap(); // default fast gains, no converter SNR, delta or skip
+        }
+    });
+    let decoded = Decoder::new().decode_eac3(&frame).unwrap();
+    let report = Decoder::new().inspect_eac3(Bytes::copy_from_slice(&frame));
+    assert_eq!(report.parsed.unwrap(), decoded);
+    coverage(&report.tree, frame.len());
+    for (active, block) in decoded.blocks.iter().enumerate() {
+        let extended = &block.channels[active];
+        assert_eq!(extended.spectrum.end_bin, 49);
+        let info = extended.spectral_extension.as_ref().unwrap();
+        assert_eq!(
+            info.bands.iter().map(|b| b.gain).collect::<Vec<_>>(),
+            [0., 1. / 4096., 2. / 4096.]
+        );
+        let direct = &block.channels[1 - active];
+        assert_eq!(direct.spectrum.end_bin, 73);
+        assert!(direct.spectral_extension.is_none());
     }
 }
 
@@ -368,7 +570,16 @@ fn spectral_extension_matches_independent_pcm_and_traces_reused_coordinates() {
             assert_eq!(channel.spectrum.mantissa_bits, 49 * 16);
             assert_eq!(channel.spectral_extension.as_ref(), Some(extension));
         }
-        if attenuation.is_none() && !joined {
+        if let Some(code) = attenuation {
+            assert_eq!(extension.sources, [93..99, 104..113, 113..138]);
+            field(
+                &report.tree,
+                "body.bits.audfrm.attenuation[0].spxattencod",
+                94,
+                5,
+                SyntaxValue::UInt(code.into()),
+            );
+        } else if !joined {
             assert_eq!(extension.sources, [98..107, 107..132]);
             field(
                 &report.tree,

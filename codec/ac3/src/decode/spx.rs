@@ -242,11 +242,12 @@ impl Extension {
         b: &mut impl BitCursor,
         block: u8,
         full: usize,
+        retained_coupling_end: Option<usize>,
     ) -> Result<(), Ac3Error> {
         let f = Strategy::F;
         if block == 0 || b.bit(f.spxstre)? {
             self.strategy = if b.bit(f.spxinu)? {
-                Some(self.read_strategy(b, block, full)?)
+                Some(self.read_strategy(b, block, full, retained_coupling_end)?)
             } else {
                 None
             };
@@ -279,6 +280,7 @@ impl Extension {
         b: &mut impl BitCursor,
         block: u8,
         full: usize,
+        retained_coupling_end: Option<usize>,
     ) -> Result<Strategy, Ac3Error> {
         let before = remaining(b);
         let f = Strategy::F;
@@ -292,7 +294,10 @@ impl Extension {
         }
         let spxstrtf = b.u8_bits(f.spxstrtf, 2)?;
         let spxbegf = b.try_map_bits(f.spxbegf, 3, |v| {
-            if begin(v as u8) <= usize::from(spxstrtf) {
+            let first = begin(v as u8);
+            if first <= usize::from(spxstrtf)
+                || retained_coupling_end.is_some_and(|end| bin(first) != end)
+            {
                 return Err(invalid(block, f.spxbegf, v as i32));
             }
             Ok(v as u8)

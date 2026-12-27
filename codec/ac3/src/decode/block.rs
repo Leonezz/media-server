@@ -199,8 +199,13 @@ impl Blocks {
         if self.config.acmod == 0 && b.bit(f.dynrng2e)? {
             self.dynamic_range[1] = Some(b.u8_bits(f.dynrng2, 8)?);
         }
-        if plan.is_some() {
-            self.extension.read(b, block, self.full_band)?;
+        if let Some(strategy) = strategy {
+            // cplstre is in the already parsed frame plan. A new SPX
+            // strategy must meet the retained coupling band exactly.
+            let retained_end =
+                (self.coupling.active && !strategy.update_coupling).then_some(self.coupling.end);
+            self.extension
+                .read(b, block, self.full_band, retained_end)?;
         }
         let stereo = self.config.acmod == 2;
         b.scope(f.coupling, |b| {

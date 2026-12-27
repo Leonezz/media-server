@@ -197,10 +197,6 @@ impl Coupling {
                 }
                 self.read_bands(b, block, full_band, stereo, plan.is_some(), extension_start)?;
             }
-        } else if self.active && extension_start.is_some_and(|end| self.end != end) {
-            // Reusing the old coupling strategy would leave a hole or
-            // overlap the new high-frequency synthesis region.
-            return Err(b.field_error(f.cplstre, invalid(block, f.cplstre, 0)));
         }
         self.newly_active = self.active && !was_active;
         if !self.active {
