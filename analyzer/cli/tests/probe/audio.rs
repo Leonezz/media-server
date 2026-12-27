@@ -98,10 +98,9 @@ fn flac_integer_and_wave_exports_follow_the_same_coded_sample() {
     ]);
     assert_eq!(response["data"]["samples_per_channel"], 96);
     let bytes = std::fs::read(path).unwrap();
-    let values: Vec<f32> = bytes[58..]
-        .chunks_exact(4)
-        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
-        .collect();
+    let (words, trailing) = bytes[58..].as_chunks::<4>();
+    assert!(trailing.is_empty());
+    let values: Vec<_> = words.iter().copied().map(f32::from_le_bytes).collect();
     let expected: Vec<_> = (48..144)
         .flat_map(|i| [i * 100_003 - 8_000_000, 7_500_001 - i * 97_003])
         .map(|v| v as f32 / 8_388_608.)
