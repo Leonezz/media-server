@@ -1,15 +1,16 @@
 //! Field-level MSF JSON. RawValue borrows *both* the quoted key and its value,
 //! including escapes. No positions are reconstructed from decoded strings.
-use super::{
-    MSF_CATALOG_VERSION, MoqFormatError, MoqFormatResult, MsfCatalog, MsfCatalogDelta,
-    MsfCatalogDocument, MsfSFrameConfig, MsfTrack, MsfTrackClone, MsfTrackRemoveRef,
-};
+use super::*;
+use crate::primitives::{GroupId, Location, ObjectId};
 use serde::{
     Deserialize, Deserializer,
-    de::{Error as _, MapAccess, Visitor},
+    de::{Error as _, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::value::RawValue;
-use std::{collections::HashSet, fmt};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+};
 use wire_codec::{FieldSpec, InspectLabel, StructSchema, TextCursor, TextInspect};
 
 struct Members<'e, F> {
@@ -38,15 +39,7 @@ where
     }
 }
 
-fn ordinal(field: &'static str, index: usize) -> MoqFormatResult<u32> {
-    u32::try_from(index).map_err(|_| MoqFormatError::FieldLengthExceeded {
-        field,
-        length: index as u64,
-        max: u64::from(u32::MAX),
-    })
-}
-
-fn object<'a, C: TextCursor<'a>>(
+pub(super) fn object<'a, C: TextCursor<'a>>(
     c: &mut C,
     raw: &'a str,
     mut visit: impl FnMut(&mut C, u32, &str, &'a str) -> MoqFormatResult<()>,
@@ -58,9 +51,14 @@ fn object<'a, C: TextCursor<'a>>(
     let members = Members {
         field_error: &mut field_error,
         apply: |key: &'a str, value: &'a str| {
-            // Use the member's position in this object for both its raw
-            // key and any opaque value. Duplicate keys fail at their own index.
-            let index = ordinal("catalog object", seen.len())?;
+            // Key and opaque value share the position in their own object.
+            // A duplicate is diagnosed at the rejected key's position.
+            let index =
+                u32::try_from(seen.len()).map_err(|_| MoqFormatError::FieldLengthExceeded {
+                    field: "catalog object",
+                    length: seen.len() as u64,
+                    max: u64::from(u32::MAX),
+                })?;
             let name = c.try_map_redacted_str_indexed(f.member_name, index, key, |k| {
                 let name: String = serde_json::from_str(k)?;
                 if seen.contains(&name) {
@@ -100,15 +98,19 @@ fn object<'a, C: TextCursor<'a>>(
     Ok(())
 }
 
-fn required<T>(value: Option<T>, key: &'static str) -> MoqFormatResult<T> {
+pub(super) fn required<T>(value: Option<T>, key: &'static str) -> MoqFormatResult<T> {
     value.ok_or_else(|| serde_json::Error::missing_field(key).into())
 }
 
-fn extension<'a>(c: &mut impl TextCursor<'a>, index: u32, raw: &'a str) -> MoqFormatResult<()> {
+pub(super) fn extension<'a>(
+    c: &mut impl TextCursor<'a>,
+    index: u32,
+    raw: &'a str,
+) -> MoqFormatResult<()> {
     c.try_map_redacted_str_indexed(MsfCatalogDocument::F.extension, index, raw, |_| Ok(()))
 }
 
-fn private<'a, T: Deserialize<'a>>(
+pub(super) fn private<'a, T: Deserialize<'a>>(
     c: &mut impl TextCursor<'a>,
     field: FieldSpec,
     raw: &'a str,
@@ -131,7 +133,7 @@ fn scalar<'a, T: Deserialize<'a>>(
     }
 }
 
-fn token<'a, T: Deserialize<'a> + InspectLabel>(
+pub(super) fn token<'a, T: Deserialize<'a> + InspectLabel>(
     c: &mut impl TextCursor<'a>,
     field: FieldSpec,
     raw: &'a str,
@@ -140,7 +142,7 @@ fn token<'a, T: Deserialize<'a> + InspectLabel>(
     c.try_map_str(field, raw, |_| Ok(value))
 }
 
-fn uint<'a, T: Deserialize<'a> + InspectLabel + Into<u64> + Copy>(
+pub(super) fn uint<'a, T: Deserialize<'a> + InspectLabel + Into<u64> + Copy>(
     c: &mut impl TextCursor<'a>,
     field: FieldSpec,
     raw: &'a str,
@@ -149,52 +151,317 @@ fn uint<'a, T: Deserialize<'a> + InspectLabel + Into<u64> + Copy>(
     c.try_map_uint_str(field, raw, |_| Ok((value.into(), value)))
 }
 
-fn rate<'a>(c: &mut impl TextCursor<'a>, field: FieldSpec, raw: &'a str) -> MoqFormatResult<f64> {
+pub(super) fn number<'a>(
+    c: &mut impl TextCursor<'a>,
+    field: FieldSpec,
+    raw: &'a str,
+) -> MoqFormatResult<f64> {
     let value = scalar(c, field, raw)?;
     c.try_map_float_str(field, raw, |_| Ok((value, value)))
 }
 
-fn optional<'a, C: TextCursor<'a>, T>(
-    c: &mut C,
+pub(super) fn name<'a>(
+    c: &mut impl TextCursor<'a>,
     field: FieldSpec,
     raw: &'a str,
-    read: impl FnOnce(&mut C, FieldSpec, &'a str) -> MoqFormatResult<T>,
-) -> MoqFormatResult<Option<T>> {
-    if raw == "null" {
-        c.record_str(field, raw);
-        Ok(None)
-    } else {
-        read(c, field, raw).map(Some)
+) -> MoqFormatResult<String> {
+    c.try_map_redacted_str(field, raw, |raw| {
+        let name = serde_json::from_str::<String>(raw)?;
+        track::valid_name(&name)?;
+        Ok(name)
+    })
+}
+
+pub(super) fn namespace<'a>(
+    c: &mut impl TextCursor<'a>,
+    field: FieldSpec,
+    raw: &'a str,
+) -> MoqFormatResult<Vec<String>> {
+    c.try_map_redacted_str(field, raw, |raw| {
+        track::parse_namespace(&serde_json::from_str::<String>(raw)?)
+    })
+}
+
+// Stream items from the original JSON. Limit the count before allocating
+// or descending into the next object, including unknown vendor extensions.
+struct Elements<'e, F> {
+    apply: F,
+    field_error: &'e mut Option<MoqFormatError>,
+}
+
+impl<'de, F, T> Visitor<'de> for Elements<'_, F>
+where
+    F: FnMut(u32, &'de str) -> MoqFormatResult<T>,
+{
+    type Value = Vec<T>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an MSF array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Vec<T>, A::Error> {
+        let mut result = Vec::new();
+        while let Some(value) = seq.next_element::<&'de RawValue>()? {
+            if result.len() >= MAX_TRACKS {
+                *self.field_error = Some(invalid("catalog array budget exceeded"));
+                return Err(A::Error::custom("catalog array budget exceeded"));
+            }
+            match (self.apply)(result.len() as u32, value.get()) {
+                Ok(value) => result.push(value),
+                Err(error) => {
+                    *self.field_error = Some(error);
+                    return Err(A::Error::custom("invalid array element"));
+                }
+            }
+        }
+        Ok(result)
     }
 }
 
 fn array<'a, C: TextCursor<'a>, T>(
     c: &mut C,
-    field: FieldSpec,
+    field: impl wire_codec::ScopeTarget,
     raw: &'a str,
-    read: impl Fn(&mut C, &'a str) -> MoqFormatResult<T>,
+    mut read: impl FnMut(&mut C, &'a str) -> MoqFormatResult<T>,
 ) -> MoqFormatResult<Vec<T>> {
     c.scope_str(field, raw, |c| {
-        let items: Vec<&RawValue> = serde_json::from_str(raw)?;
-        items
-            .into_iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let index = ordinal("catalog array", index)?;
-                c.scope_str_indexed(MsfCatalogDocument::F.item, index, item.get(), |c| {
-                    read(c, item.get())
-                })
-            })
-            .collect()
+        let mut field_error = None;
+        let mut de = serde_json::Deserializer::from_str(raw);
+        let value = de.deserialize_seq(Elements {
+            field_error: &mut field_error,
+            apply: |index, raw| {
+                c.scope_str_indexed(MsfCatalogDocument::F.item, index, raw, |c| read(c, raw))
+            },
+        });
+        if let Some(cause) = field_error {
+            return Err(cause);
+        }
+        Ok(value?)
     })
 }
 
-fn strings<'a, C: TextCursor<'a>>(
+pub(super) fn dependencies<'a, C: TextCursor<'a>>(
     c: &mut C,
     field: FieldSpec,
     raw: &'a str,
-) -> MoqFormatResult<Vec<String>> {
-    array(c, field, raw, |_, s| Ok(serde_json::from_str(s)?))
+) -> MoqFormatResult<Vec<MsfDependency>> {
+    array(c, field, raw, |_, s| {
+        let value = serde_json::from_str(s)?;
+        if let MsfDependency::Track(name) = &value {
+            track::valid_name(name)?;
+        }
+        Ok(value)
+    })
+}
+
+pub(super) fn accessibility<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+) -> MoqFormatResult<Vec<MsfAccessibility>> {
+    array(c, field, raw, |c, s| {
+        let f = MsfAccessibility::F;
+        let (mut scheme, mut value) = (None, None);
+        object(c, s, |c, index, key, raw| {
+            match key {
+                "scheme" => scheme = Some(private(c, f.scheme, raw)?),
+                "value" => value = Some(private(c, f.value, raw)?),
+                _ => extension(c, index, raw)?,
+            }
+            Ok(())
+        })?;
+        Ok(MsfAccessibility {
+            scheme: required(scheme, "scheme")?,
+            value: required(value, "value")?,
+        })
+    })
+}
+
+pub(super) fn buffers<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+) -> MoqFormatResult<MsfBuffers> {
+    c.scope_str(field, raw, |c| {
+        let f = MsfBuffers::F;
+        let mut buffers = MsfBuffers::default();
+        object(c, raw, |c, index, key, raw| {
+            match key {
+                "min" => buffers.min = Some(uint(c, f.min, raw)?),
+                "max" => buffers.max = Some(uint(c, f.max, raw)?),
+                "target" => buffers.target = Some(uint(c, f.target, raw)?),
+                _ => extension(c, index, raw)?,
+            }
+            Ok(())
+        })?;
+        Ok(buffers)
+    })
+}
+
+pub(super) fn auth_info<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+) -> MoqFormatResult<BTreeMap<String, serde_json::Value>> {
+    c.scope_str(field, raw, |c| {
+        let mut schemes = BTreeMap::new();
+        object(c, raw, |c, index, key, raw| {
+            // The value syntax belongs to the authorization scheme. Both
+            // the scheme identifier and its opaque configuration are private.
+            let value = c.try_map_redacted_str_indexed(
+                MsfCatalogDocument::F.extension,
+                index,
+                raw,
+                |text| serde_json::from_str(text).map_err(MoqFormatError::from),
+            )?;
+            schemes.insert(key.to_owned(), value);
+            Ok(())
+        })?;
+        Ok(schemes)
+    })
+}
+
+pub(super) fn template<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+) -> MoqFormatResult<MsfTimelineTemplate> {
+    c.scope_str(field, raw, |c| MsfTimelineTemplate::read(c, raw))
+}
+
+impl MsfTimelineTemplate {
+    fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
+        fn location<'a, C: TextCursor<'a>>(
+            c: &mut C,
+            field: FieldSpec,
+            raw: &'a str,
+        ) -> MoqFormatResult<Location> {
+            c.scope_str(field, raw, |c| {
+                let [group, object]: [&RawValue; 2] = serde_json::from_str(raw)?;
+                Ok(Location {
+                    group: GroupId(uint(c, Location::F.group, group.get())?),
+                    object: ObjectId(uint(c, Location::F.object, object.get())?),
+                })
+            })
+        }
+        let [media, delta_media, start, delta, wall, delta_wall]: [&RawValue; 6] =
+            serde_json::from_str(raw)?;
+        let f = Self::F;
+        Ok(Self {
+            start_media_time: number(c, f.start_media_time, media.get())?,
+            delta_media_time: number(c, f.delta_media_time, delta_media.get())?,
+            start_location: location(c, f.start_location, start.get())?,
+            delta_location: location(c, f.delta_location, delta.get())?,
+            start_wallclock: number(c, f.start_wallclock, wall.get())?,
+            delta_wallclock: number(c, f.delta_wallclock, delta_wall.get())?,
+        })
+    }
+}
+
+impl MsfInitData {
+    fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
+        let f = Self::F;
+        let (mut id, mut kind, mut data) = (None, None, None);
+        object(c, raw, |c, index, key, v| {
+            match key {
+                "id" => id = Some(private(c, f.id, v)?),
+                "type" => {
+                    kind = Some(c.try_map_redacted_str(MsfInitSource::F.kind, v, |raw| {
+                        let kind = serde_json::from_str::<String>(raw)?;
+                        if !matches!(
+                            kind.as_str(),
+                            "inline" | "track-property" | "object-property"
+                        ) {
+                            return Err(invalid("unknown initialization source"));
+                        }
+                        Ok(kind)
+                    })?)
+                }
+                "data" => data = Some(private::<String>(c, f.source, v)?),
+                _ => extension(c, index, v)?,
+            }
+            Ok(())
+        })?;
+        let data = required(data, "data")?;
+        let source = match required(kind, "type")?.as_str() {
+            "inline" => MsfInitSource::Inline(Bytes::from(BASE64.decode(data)?)),
+            kind => {
+                let hex = data
+                    .strip_prefix("0x")
+                    .or_else(|| data.strip_prefix("0X"))
+                    .unwrap_or(&data);
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(invalid("invalid hexadecimal initialization property"));
+                }
+                let id = u64::from_str_radix(hex, 16)
+                    .map_err(|_| invalid("initialization property exceeds vi64"))?;
+                if kind == "track-property" {
+                    MsfInitSource::TrackProperty(id)
+                } else {
+                    MsfInitSource::ObjectProperty(id)
+                }
+            }
+        };
+        Ok(Self {
+            id: required(id, "id")?,
+            source,
+        })
+    }
+}
+
+impl MsfTrack {
+    fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
+        MsfTrackPatch::read(c, raw)?.0.into_track()
+    }
+}
+
+impl MsfOperation {
+    fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
+        let f = Self::F;
+        let (mut op, mut entries) = (None, None);
+        // The op discriminator may follow the tracks array. Parse all fields
+        // in physical order, then commit exactly one legal variant.
+        object(c, raw, |c, index, key, v| {
+            match key {
+                "op" => {
+                    op = Some(c.try_map_redacted_str(f.op, v, |raw| {
+                        let op = serde_json::from_str::<String>(raw)?;
+                        if !matches!(op.as_str(), "add" | "remove" | "clone" | "update") {
+                            return Err(invalid("unknown delta operation"));
+                        }
+                        Ok(op)
+                    })?)
+                }
+                "tracks" => entries = Some(array(c, f.tracks, v, MsfTrackPatch::read)?),
+                _ => extension(c, index, v)?,
+            }
+            Ok(())
+        })?;
+        let entries = required(entries, "tracks")?;
+        Ok(match required(op, "op")?.as_str() {
+            "add" => Self::Add(
+                entries
+                    .into_iter()
+                    .map(|(patch, _)| patch.into_track())
+                    .collect::<MoqFormatResult<_>>()?,
+            ),
+            "remove" => Self::Remove(
+                entries
+                    .into_iter()
+                    .map(|(mut patch, unknown)| {
+                        let name = required(patch.name.take(), "name")?;
+                        let namespace = patch.namespace.take();
+                        if unknown || patch != MsfTrackPatch::default() {
+                            return Err(invalid("remove permits only name and namespace"));
+                        }
+                        Ok(MsfTrackRemoveRef { name, namespace })
+                    })
+                    .collect::<MoqFormatResult<_>>()?,
+            ),
+            "clone" => Self::Clone(entries.into_iter().map(|(patch, _)| patch).collect()),
+            "update" => Self::Update(entries.into_iter().map(|(patch, _)| patch).collect()),
+            _ => unreachable!("operation was checked while reading its discriminator"),
+        })
+    }
 }
 
 impl MsfCatalogDocument {
@@ -202,208 +469,72 @@ impl MsfCatalogDocument {
         let s = MsfCatalog::F;
         let d = MsfCatalogDelta::F;
         let (mut version, mut generated_at, mut is_complete, mut tracks) = (None, None, None, None);
-        let mut delta_update = false;
-        let (mut add_tracks, mut remove_tracks, mut clone_tracks) =
-            (Vec::new(), Vec::new(), Vec::new());
-        // The discriminator need not be the first JSON member.
+        let (mut publish_tracks, mut init_data_list, mut delta_update) = (None, None, None);
+        let mut extra = false;
         object(c, raw, |c, index, key, v| {
             match key {
-                "deltaUpdate" => delta_update = token(c, d.delta_update, v)?,
                 "version" => {
-                    let n = scalar::<u32>(c, s.version, v)?;
-                    version = Some(c.try_map_uint_str(s.version, v, |_| {
-                        if n != MSF_CATALOG_VERSION {
-                            return Err(MoqFormatError::CatalogVersion(n));
+                    version = Some(c.try_map_redacted_str(s.version, v, |raw| {
+                        if serde_json::from_str::<String>(raw)? != "draft-02" {
+                            return Err(MoqFormatError::CatalogVersion);
                         }
-                        Ok((u64::from(n), n))
+                        Ok(MSF_CATALOG_VERSION)
                     })?)
                 }
-                "generatedAt" => generated_at = optional(c, s.generated_at, v, uint)?,
-                "isComplete" => is_complete = optional(c, s.is_complete, v, token)?,
-                "tracks" => tracks = Some(array(c, s.tracks, v, MsfTrack::read)?),
-                "addTracks" => add_tracks = array(c, d.add_tracks, v, MsfTrack::read)?,
-                "removeTracks" => {
-                    remove_tracks = array(c, d.remove_tracks, v, MsfTrackRemoveRef::read)?
+                "generatedAt" => generated_at = Some(uint(c, s.generated_at, v)?),
+                "isComplete" => {
+                    is_complete = Some(c.try_map_redacted_str(s.is_complete, v, |raw| {
+                        if !serde_json::from_str::<bool>(raw)? {
+                            return Err(invalid("isComplete may only be true"));
+                        }
+                        Ok(true)
+                    })?)
                 }
-                "cloneTracks" => clone_tracks = array(c, d.clone_tracks, v, MsfTrackClone::read)?,
-                _ => extension(c, index, v)?,
+                "tracks" => tracks = Some(array(c, s.tracks, v, MsfTrack::read)?),
+                "publishTracks" => {
+                    publish_tracks = Some(array(c, s.publish_tracks, v, MsfTrack::read)?)
+                }
+                "initDataList" => {
+                    init_data_list = Some(array(c, s.init_data_list, v, MsfInitData::read)?)
+                }
+                "deltaUpdate" => {
+                    delta_update = Some(array(c, d.delta_update, v, MsfOperation::read)?)
+                }
+                _ => {
+                    extra = true;
+                    extension(c, index, v)?;
+                }
             }
             Ok(())
         })?;
-        if delta_update {
-            Ok(Self::Delta(MsfCatalogDelta {
+        if let Some(delta_update) = delta_update {
+            if extra
+                || version.is_some()
+                || is_complete.is_some()
+                || tracks.is_some()
+                || publish_tracks.is_some()
+                || init_data_list.is_some()
+            {
+                return Err(invalid("delta permits only generatedAt and deltaUpdate"));
+            }
+            let delta = MsfCatalogDelta {
+                generated_at: required(generated_at, "generatedAt")?,
                 delta_update,
-                generated_at,
-                add_tracks,
-                remove_tracks,
-                clone_tracks,
-            }))
+            };
+            delta.validate()?;
+            Ok(Self::Delta(delta))
         } else {
-            Ok(Self::Snapshot(MsfCatalog {
+            let snapshot = MsfCatalog {
                 version: required(version, "version")?,
                 generated_at,
                 is_complete,
                 tracks: required(tracks, "tracks")?,
-            }))
+                publish_tracks: publish_tracks.unwrap_or_default(),
+                init_data_list: init_data_list.unwrap_or_default(),
+            };
+            snapshot.validate()?;
+            Ok(Self::Snapshot(snapshot))
         }
-    }
-}
-
-impl MsfSFrameConfig {
-    fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
-        let f = Self::F;
-        let (mut cipher_suite, mut key_id) = (None, None);
-        object(c, raw, |c, index, key, v| {
-            match key {
-                "cipherSuite" => {
-                    let suite = scalar(c, f.cipher_suite, v)?;
-                    cipher_suite = Some(c.try_map_uint_str(f.cipher_suite, v, |_| {
-                        let suite = Self::validate_suite(suite)?;
-                        Ok::<_, MoqFormatError>((u64::from(suite), suite))
-                    })?)
-                }
-                "keyId" => key_id = Some(uint(c, f.key_id, v)?),
-                _ => extension(c, index, v)?,
-            }
-            Ok(())
-        })?;
-        Ok(Self {
-            cipher_suite: required(cipher_suite, "cipherSuite")?,
-            key_id: required(key_id, "keyId")?,
-        })
-    }
-}
-
-impl MsfTrack {
-    fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
-        let f = Self::F;
-        let mut namespace = None;
-        let mut name = None;
-        let mut packaging = None;
-        let mut role = None;
-        let mut is_live = None;
-        let mut stream_mapping = None;
-        let mut codec = None;
-        let mut width = None;
-        let mut height = None;
-        let mut framerate = None;
-        let mut bitrate = None;
-        let mut timescale = None;
-        let mut samplerate = None;
-        let mut channel_config = None;
-        let mut init_data = None;
-        let mut sframe = None;
-        let mut render_group = None;
-        let mut alt_group = None;
-        let mut depends = Vec::new();
-        object(c, raw, |c, index, key, v| {
-            match key {
-                "namespace" => namespace = optional(c, f.namespace, v, strings)?,
-                "name" => name = Some(private(c, f.name, v)?),
-                "packaging" => packaging = Some(private(c, f.packaging, v)?),
-                "role" => role = optional(c, f.role, v, private)?,
-                "isLive" => is_live = Some(token(c, f.is_live, v)?),
-                "streamMapping" => stream_mapping = optional(c, f.stream_mapping, v, private)?,
-                "codec" => codec = optional(c, f.codec, v, private)?,
-                "width" => width = optional(c, f.width, v, uint)?,
-                "height" => height = optional(c, f.height, v, uint)?,
-                "framerate" => framerate = optional(c, f.framerate, v, rate)?,
-                "bitrate" => bitrate = optional(c, f.bitrate, v, uint)?,
-                "timescale" => timescale = optional(c, f.timescale, v, uint)?,
-                "samplerate" => samplerate = optional(c, f.samplerate, v, uint)?,
-                "channelConfig" => channel_config = optional(c, f.channel_config, v, private)?,
-                "initData" => init_data = optional(c, f.init_data, v, private)?,
-                "sframe" => {
-                    sframe = optional(c, f.sframe, v, |c, f, v| {
-                        c.scope_str(f, v, |c| MsfSFrameConfig::read(c, v))
-                    })?
-                }
-                "renderGroup" => render_group = optional(c, f.render_group, v, uint)?,
-                "altGroup" => alt_group = optional(c, f.alt_group, v, uint)?,
-                "depends" => depends = strings(c, f.depends, v)?,
-                _ => extension(c, index, v)?,
-            }
-            Ok(())
-        })?;
-        Ok(Self {
-            namespace,
-            name: required(name, "name")?,
-            packaging: required(packaging, "packaging")?,
-            role,
-            is_live: required(is_live, "isLive")?,
-            stream_mapping,
-            codec,
-            width,
-            height,
-            framerate,
-            bitrate,
-            timescale,
-            samplerate,
-            channel_config,
-            init_data,
-            sframe,
-            render_group,
-            alt_group,
-            depends,
-        })
-    }
-}
-
-impl MsfTrackRemoveRef {
-    fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
-        let f = Self::F;
-        let mut namespace = None;
-        let mut name = None;
-        object(c, raw, |c, index, key, v| {
-            match key {
-                "namespace" => namespace = optional(c, f.namespace, v, strings)?,
-                "name" => name = Some(private(c, f.name, v)?),
-                _ => extension(c, index, v)?,
-            }
-            Ok(())
-        })?;
-        Ok(Self {
-            namespace,
-            name: required(name, "name")?,
-        })
-    }
-}
-
-impl MsfTrackClone {
-    fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
-        let f = Self::F;
-        let mut parent_name = None;
-        let mut name = None;
-        let mut codec = None;
-        let mut width = None;
-        let mut height = None;
-        let mut framerate = None;
-        let mut bitrate = None;
-        let mut init_data = None;
-        object(c, raw, |c, index, key, v| {
-            match key {
-                "parentName" => parent_name = Some(private(c, f.parent_name, v)?),
-                "name" => name = Some(private(c, f.name, v)?),
-                "codec" => codec = optional(c, f.codec, v, private)?,
-                "width" => width = optional(c, f.width, v, uint)?,
-                "height" => height = optional(c, f.height, v, uint)?,
-                "framerate" => framerate = optional(c, f.framerate, v, rate)?,
-                "bitrate" => bitrate = optional(c, f.bitrate, v, uint)?,
-                "initData" => init_data = optional(c, f.init_data, v, private)?,
-                _ => extension(c, index, v)?,
-            }
-            Ok(())
-        })?;
-        Ok(Self {
-            parent_name: required(parent_name, "parentName")?,
-            name: required(name, "name")?,
-            codec,
-            width,
-            height,
-            framerate,
-            bitrate,
-            init_data,
-        })
     }
 }
 
@@ -411,49 +542,49 @@ impl MsfCatalog {
     fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
         match MsfCatalogDocument::read(c, raw)? {
             MsfCatalogDocument::Snapshot(value) => Ok(value),
-            MsfCatalogDocument::Delta(_) => {
-                Err(serde_json::Error::custom("expected a catalog snapshot").into())
-            }
-        }
-    }
-}
-impl MsfCatalogDelta {
-    fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
-        match MsfCatalogDocument::read(c, raw)? {
-            MsfCatalogDocument::Delta(value) => Ok(value),
-            MsfCatalogDocument::Snapshot(_) => Err(MoqFormatError::NotDelta),
+            MsfCatalogDocument::Delta(_) => Err(invalid("expected independent catalog")),
         }
     }
 }
 
-// Direct serde_json callers and the byte-oriented transport use the same
-// checked grammar. In particular, neither can skip SFrame or version checks.
+impl MsfCatalogDelta {
+    fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
+        match MsfCatalogDocument::read(c, raw)? {
+            MsfCatalogDocument::Delta(value) => Ok(value),
+            MsfCatalogDocument::Snapshot(_) => Err(invalid("expected catalog delta")),
+        }
+    }
+}
+
 macro_rules! catalog_text {
     ($($ty:ty),* $(,)?) => {$(
         impl TextInspect for $ty {
-            type Error=MoqFormatError;
-            const SCHEMA:&'static StructSchema=&Self::SCHEMA;
-            fn decode_text<'a,C:TextCursor<'a>>(c:&mut C)->MoqFormatResult<Self>{
-                let raw=c.remaining_str();
-                let value=Self::read(c,raw)?;
+            type Error = MoqFormatError;
+
+            const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+            fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> MoqFormatResult<Self> {
+                let raw = c.remaining_str();
+                check_size(raw.len())?;
+                let value = Self::read(c, raw)?;
                 c.take_bytes(raw.len())?;
                 Ok(value)
             }
         }
+
         impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D:Deserializer<'de>>(deserializer:D)->Result<Self,D::Error>{
-                let raw=Box::<RawValue>::deserialize(deserializer)?;
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw = Box::<RawValue>::deserialize(deserializer)?;
                 Self::parse_text(raw.get()).map_err(D::Error::custom)
             }
         }
     )*};
 }
+
 catalog_text!(
     MsfCatalogDocument,
     MsfCatalog,
     MsfCatalogDelta,
     MsfTrack,
-    MsfTrackRemoveRef,
-    MsfTrackClone,
-    MsfSFrameConfig
+    MsfTimelineTemplate
 );

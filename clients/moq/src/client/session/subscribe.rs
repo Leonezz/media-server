@@ -30,7 +30,11 @@ fn handle_rejected_object(
     error: Arc<ObjectFailure>,
     dropped: &mut FailureCount,
 ) -> MoqClientResult<()> {
-    if !matches!(policy, DeliveryPolicy::Live { .. }) || matches!(*error, ObjectFailure::Catalog(_))
+    if !matches!(policy, DeliveryPolicy::Live { .. })
+        || matches!(
+            *error,
+            ObjectFailure::Catalog(_) | ObjectFailure::TrackProperties(_)
+        )
     {
         return Err(error.into());
     }
@@ -135,27 +139,39 @@ impl<T: WireTap> Session<'_, T> {
                         }
                         continue;
                     }
-                    MoqClientEngineEvent::RequestRejected { code, .. } => {
-                        MoqClientError::RequestRejected { code }
-                    }
+                    MoqClientEngineEvent::RequestRejected {
+                        code, retry_after, ..
+                    } => MoqClientError::RequestRejected { code, retry_after },
                     MoqClientEngineEvent::ProtocolError(error) => MoqClientError::Proto(error),
                     MoqClientEngineEvent::Closed(reason) => {
                         if reason == ConnectionClose::UpstreamEnded
                             && self.engine.can_accept_clean_upstream_eof()
-                            && !controls.has_fetches()
+                            && !controls.has_fills()
                         {
                             return Ok(PullEnd::Eof);
                         }
                         MoqClientError::ConnectionClosed(reason)
                     }
                     MoqClientEngineEvent::PublishFailed(error) => error.into(),
-                    MoqClientEngineEvent::SetupCompleted { .. }
+                    MoqClientEngineEvent::PublishDone { status_code, .. }
+                        if status_code
+                            != moq_formats::transport::error_codes::PublishDoneCode::TrackEnded =>
+                    {
+                        return Err(MoqClientError::PublishDone { status_code });
+                    }
+                    MoqClientEngineEvent::PublishDone { .. }
+                    | MoqClientEngineEvent::FillAborted { .. }
+                    | MoqClientEngineEvent::SetupCompleted { .. }
                     | MoqClientEngineEvent::FetchCompleted(_)
                     | MoqClientEngineEvent::PublishReady
                     | MoqClientEngineEvent::KeyframeRequested
                     | MoqClientEngineEvent::Goaway { .. } => continue,
                 };
                 return Err(failure);
+            }
+
+            if self.engine.subscriptions_finished() && !controls.has_fills() {
+                return Ok(PullEnd::Eof);
             }
 
             let now = clock_now();
@@ -194,7 +210,7 @@ impl<T: WireTap> Session<'_, T> {
     }
 }
 
-/// A single QUIC poll may release an entire joining prefix. Give a ready
+/// A single QUIC poll may release an entire fill and queued live objects. Give a ready
 /// sink its start/flush steps between frames. Only wait when Ordered has run
 /// out of capacity, keeping Stop, cancellation and the sink deadlines live.
 async fn offer_frame<S: FrameSink, C: Into<MoqControl> + Send>(
@@ -310,7 +326,7 @@ fn only_live_media_recovery_logs_sampled_rejections() {
 }
 
 #[tokio::test]
-async fn large_joining_burst_gives_a_writable_ordered_sink_capacity_between_frames() {
+async fn large_fill_burst_gives_a_writable_ordered_sink_capacity_between_frames() {
     use client_utils::sink::frame_channel;
     use media_core::MediaFrame;
 

@@ -250,6 +250,7 @@ pub enum ListenerProtocol {
     Rtsps,
     WebRtcUdp,
     MoqUdp,
+    MoqObjectRelayUdp,
     SrtUdp,
     RistUdp,
     Gb28181Sip,

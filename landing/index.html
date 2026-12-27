@@ -536,7 +536,9 @@
           </details>
           <details id="moq" name="protocol">
             <summary><strong>MoQ</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
-            <p data-en="Connect over native QUIC or WebTransport. Studio connects to the WebTransport endpoint below and selects the namespace [‘yams’, ‘live’, ‘demo’].">支持原生 QUIC 和 WebTransport。Studio 连接下方 WebTransport 地址后，通过命名空间 [“yams”, “live”, “demo”] 选择媒体流。</p>
+            <p data-en="YAMS uses MOQT-23 with MSF-02 catalogs and LOC-05 media objects. Native QUIC accepts only the moqt-23 ALPN. WebTransport must select moqt-23. The Rust client uses draft 17 with reliable resets. The server also accepts draft 02 or 07 from browsers with an allowed origin.">YAMS 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC 只接受 ALPN moqt-23。WebTransport 必须选定 moqt-23 作为应用协议。Rust 客户端使用要求可靠重置的草案 17。服务端也接受来源获准、明确声明草案 02 或 07 的浏览器。</p>
+            <p data-en="Studio connects to the WebTransport endpoint below and selects the namespace [‘yams’, ‘live’, ‘demo’]. Your browser must also support the stream’s codecs through WebCodecs.">Studio 连接下方 WebTransport 地址，通过命名空间 [“yams”, “live”, “demo”] 选择媒体流。浏览器还需通过 WebCodecs 支持该流使用的编解码器。</p>
+            <p data-en="An optional experimental relay forwards binary MOQT objects on a separate UDP port. Studio continues to use the media port.">实验性的对象中继可在独立 UDP 端口转发二进制 MOQT 对象。Studio 继续使用媒体端口。</p>
             <div class="endpoint"><code>https://127.0.0.1:4443/moq</code></div>
           </details>
         </div>

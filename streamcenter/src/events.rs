@@ -109,6 +109,47 @@ impl From<&SubscribeHandler> for SubscriberInfo {
     }
 }
 
+/// Session ownership is fixed when the center registers this generation,
+/// before its publisher receives the successful admission reply.
+#[derive(Clone)]
+pub(crate) struct PublisherSession(pub(crate) std::sync::Arc<str>);
+
+impl std::fmt::Debug for PublisherSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublisherSession(..)")
+    }
+}
+
+/// A read-only view of one publication generation. Clones observe that
+/// generation through shutdown and never follow a replacement of the name.
+/// Neither handle holds the source, its media queues or a cleanup permit.
+#[derive(Clone)]
+pub struct PublicationObservation {
+    pub key: PublicationKey,
+    pub tracks: PublicationTracks,
+    pub lifetime: ResourceLifetime,
+    pub(crate) publisher: Option<PublisherSession>,
+}
+
+impl PublicationObservation {
+    /// Suppress reflection to the publishing session without opening an
+    /// additional description request that could observe a replacement.
+    pub fn is_published_by(&self, session_id: &str) -> bool {
+        self.publisher
+            .as_ref()
+            .is_some_and(|id| id.0.as_ref() == session_id)
+    }
+}
+
+impl std::fmt::Debug for PublicationObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicationObservation")
+            .field("publication_id", &self.key.id)
+            .field("active", &self.lifetime.is_active())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub struct StreamDescription {
     pub snapshot: TrackSnapshot,

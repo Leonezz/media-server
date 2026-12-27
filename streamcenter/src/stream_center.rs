@@ -18,10 +18,12 @@ pub(crate) mod handle;
 mod requests;
 mod state;
 
+use arrivals::MembershipChange;
+pub use arrivals::PublicationSelector;
 pub use state::StreamCenterReader;
 
-pub use handle::StreamCenterHandle;
 pub(crate) use handle::{Dispatch, StreamCenterEvent, request};
+pub use handle::{PublicationListener, StreamCenterHandle};
 pub use requests::CenterLimits;
 use requests::{CenterCommand, CommandQuota, acquire};
 pub(crate) use requests::{
@@ -30,7 +32,7 @@ pub(crate) use requests::{
 
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::{IngressSender, Publication, PublishRequest},
+    events::{IngressSender, Publication, PublicationTracks, PublishRequest, PublisherSession},
     obs::StreamCenterObs,
     stream_source::StreamSource,
 };
@@ -46,9 +48,11 @@ struct StreamSourceHandles {
     task_id: Id,
     phase: PublicationPhase,
     publisher: Publisher,
+    publisher_session: Option<PublisherSession>,
     started_at: std::time::SystemTime,
     state: StateReader<SourceState>,
     publication_id: PublicationId,
+    tracks: PublicationTracks,
     ticket: Arc<CleanupTicket>,
     obs: StreamCenterObs,
 }
@@ -108,7 +112,7 @@ impl StreamCenter {
             event_receiver,
             event_sender: Arc::new(Dispatch::Registry {
                 tx,
-                arrivals: arrivals::Arrivals::new(limits),
+                arrivals: Arc::new(arrivals::Arrivals::new(limits)),
                 ordinary: Arc::new(Semaphore::new(limits.center_requests)),
                 replies: Arc::new(Semaphore::new(limits.outstanding_replies)),
                 command_bytes: Arc::new(Semaphore::new(limits.command_bytes)),
@@ -274,6 +278,12 @@ impl StreamCenter {
             PublicationEnd::SourceEnded => "source_ended",
         });
         handles.ticket.lifetime.finish(outcome.is_ok());
+        // Explicit Stop already withdrew this generation before draining.
+        // EOF and abnormal exits can finish directly from Active.
+        if handles.phase == PublicationPhase::Active {
+            self.event_sender
+                .publication_changed(&key.stream_id, MembershipChange::Withdrawn);
+        }
         outcome
     }
 
@@ -292,7 +302,9 @@ impl StreamCenter {
                 };
                 match cleanup {
                     Cleanup::Stop(key, writer) => {
-                        stream.stop(Some(writer), &self.events, &mut self.catalog_revision, &key)
+                        stream.stop(Some(writer), &self.events, &mut self.catalog_revision, &key);
+                        self.event_sender
+                            .publication_changed(&key.stream_id, MembershipChange::Withdrawn);
                     }
                     Cleanup::Unsubscribe(_, id) => stream.cleanup(SourceCommand::Unsubscribe {
                         id,
@@ -328,6 +340,25 @@ impl StreamCenter {
             }
             StreamCenterEvent::Capacity { result_sender } => {
                 let _ = result_sender.send(Ok(self.capacity()));
+                return;
+            }
+            StreamCenterEvent::ObservePublication {
+                stream_id,
+                result_sender,
+            } => {
+                if !result_sender.is_closed() {
+                    let _ = result_sender.send(Ok(self.current_publication(stream_id)));
+                }
+                return;
+            }
+            StreamCenterEvent::ObservePublications {
+                selector,
+                limit,
+                result_sender,
+            } => {
+                if !result_sender.is_closed() {
+                    let _ = result_sender.send(self.current_publications(&selector, limit));
+                }
                 return;
             }
             StreamCenterEvent::Describe { ref stream_id, .. } => (stream_id, None),
@@ -427,6 +458,8 @@ impl StreamCenter {
             StreamCenterEvent::Publish { .. }
             | StreamCenterEvent::Publications { .. }
             | StreamCenterEvent::Publication { .. }
+            | StreamCenterEvent::ObservePublication { .. }
+            | StreamCenterEvent::ObservePublications { .. }
             | StreamCenterEvent::Capacity { .. } => unreachable!(),
         };
         slot.send(command);
@@ -471,6 +504,11 @@ impl StreamCenter {
         );
         source_obs.publication_trace = trace;
         let publisher = (&request.protocol).into();
+        let publisher_session = request
+            .endpoint
+            .session_id
+            .as_deref()
+            .map(|id| PublisherSession(id.into()));
         let mut source = StreamSource::new(
             request,
             declared,
@@ -501,9 +539,11 @@ impl StreamCenter {
                 task_id,
                 phase: PublicationPhase::Active,
                 publisher,
+                publisher_session,
                 started_at,
                 state,
                 publication_id: key.id,
+                tracks: tracks.clone(),
                 ticket: ticket.clone(),
                 obs,
             },
@@ -515,7 +555,8 @@ impl StreamCenter {
             &initial.value,
         );
         self.streams[&key.stream_id].obs.on_published(key.id);
-        self.event_sender.published(&key.stream_id);
+        self.event_sender
+            .publication_changed(&key.stream_id, MembershipChange::Published);
         let _ = result_sender.send(Ok(Publication {
             key,
             tracks,
