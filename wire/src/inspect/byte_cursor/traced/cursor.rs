@@ -550,6 +550,16 @@ impl ByteCursor for InspectByteReader {
         error
     }
 
+    fn field_error_at<E: fmt::Display>(&mut self, field: FieldSpec, start: BitPos, error: E) -> E {
+        if !self.silent && !self.builder.output_omitted() {
+            self.builder
+                .invalidate_field_at(field, start, &error, |coding| {
+                    !matches!(coding, BitCoding::Group | BitCoding::Computed)
+                });
+        }
+        error
+    }
+
     fn try_map_bytes<T, E, F>(&mut self, field: FieldSpec, len: usize, map: F) -> Result<T, E>
     where
         T: InspectLabel,

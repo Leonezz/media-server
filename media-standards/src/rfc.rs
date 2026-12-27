@@ -200,6 +200,7 @@ rfcs! {
     (RFC9260, 9260, "2022-06", "Stream Control Transmission Protocol"),
     (RFC9293, 9293, "2022-08", "Transmission Control Protocol (TCP)"),
     (RFC9297, 9297, "2022-08", "HTTP Datagrams and the Capsule Protocol"),
+    (RFC9328, 9328, "2022-12", "RTP Payload Format for Versatile Video Coding (VVC)"),
     (RFC9330, 9330, "2023-01", "Low Latency, Low Loss, and Scalable Throughput (L4S) Internet Service: Architecture"),
     (RFC9347, 9347, "2023-01", "Aggregation and Fragmentation Mode for Encapsulating Security Payload (ESP) and Its Use for IP Traffic Flow Security (IP-TFS)"),
     (RFC9491, 9491, "2023-11", "Integration of the Network Service Header (NSH) and Segment Routing for Service Function Chaining (SFC)"),

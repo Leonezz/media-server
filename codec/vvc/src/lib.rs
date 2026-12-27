@@ -1,8 +1,11 @@
 //! ITU-T H.266 (01/2026) Annex B and bounded VVC NAL units.
 //!
-//! Syntax prefixes stop at their documented boundary. They do not establish a
-//! valid decoding configuration, picture dependency graph or random access point.
+//! A single NAL exposes only its context-free syntax. The bounded
+//! [`VvcAccessUnitAssembler`] resolves parameter-set dependencies and validates
+//! complete single-layer pictures. It does not decode CABAC or reconstruct pixels.
 
+pub mod access;
+pub use access::{VvcAccessUnit, VvcAccessUnitAssembler, VvcConfig, VvcRandomAccess};
 mod errors;
 pub mod nalu;
 
