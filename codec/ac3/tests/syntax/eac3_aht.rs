@@ -279,6 +279,15 @@ fn gain_words_and_both_escape_sizes_match_continuous_float_pcm() {
             .find_by_path("body.bits.audblk[0].mantissas[0].gaqmod")
             .unwrap();
         assert_eq!(node.value, SyntaxValue::UInt(mode));
+        let semantics = node.semantics();
+        assert_eq!(
+            semantics.field.semantics.values.map(|table| table.name),
+            Some("eac3.gaqmod")
+        );
+        assert_eq!(
+            node.value_info().map(|value| value.label),
+            node.meaning.as_deref()
+        );
         assert_eq!(
             node.meaning.as_deref(),
             Some(

@@ -155,7 +155,7 @@ impl GainWord {
 )]
 struct Header {
     /// Gain adaptive quantization mode for this spectrum.
-    #[wire(table = "Table E.2.3")]
+    #[wire(values = GaqMode)]
     gaqmod: GaqMode,
     #[wire(skip)]
     gains: Vec<Option<GaqGain>>,
