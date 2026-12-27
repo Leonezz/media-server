@@ -12,7 +12,7 @@ use std::{
 };
 
 use client_utils::tap::WireTap;
-use moq_formats::primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23};
+use moq_formats::primitives::{ALPN_H3, ALPN_MOQT};
 use moq_proto::{
     moqt_engine::MoqtEngineConfig, tls::build_quic_client_config, underlay_engine::MoqUnderlayKind,
 };
@@ -50,18 +50,18 @@ impl<T: WireTap> MoqClient<T> {
         &self,
         target: MoqTargetUrl,
         mode: MoqSessionMode,
-        cert_verification: moq_proto::tls::MoqCertVerification,
         setup_deadline: Instant,
     ) -> MoqClientResult<Session<'_, T>> {
+        mode.validate(&target.namespace, self.config.auth.as_ref())?;
         let resolved_underlay = self.config.underlay.resolve(target.default_underlay);
         let alpns = match resolved_underlay {
-            MoqUnderlayKind::RawQuic => vec![ALPN_MOQT.to_vec(), ALPN_MOQT_DRAFT23.to_vec()],
+            MoqUnderlayKind::RawQuic => vec![ALPN_MOQT.to_vec()],
             MoqUnderlayKind::WebTransport => vec![ALPN_H3.to_vec()],
         };
 
         let quic_cfg = build_quic_client_config(
             &alpns,
-            cert_verification,
+            self.config.cert_verification.resolve()?,
             if matches!(mode, MoqSessionMode::Push { .. }) {
                 // QUIC transport parameters cover the handshake too. The
                 // publication drain below owns the shorter media idle limit.
@@ -118,7 +118,7 @@ impl<T: WireTap> MoqClient<T> {
             .sni_server_name_override
             .clone()
             .unwrap_or_else(|| target.host.clone());
-        let mut engine = MoqClientEngine::connect(
+        let engine = MoqClientEngine::connect(
             clock_now(),
             quic_cfg,
             MoqClientEngineParams {
@@ -140,9 +140,6 @@ impl<T: WireTap> MoqClient<T> {
             self.tap.clone(),
         )?;
 
-        if let Some(start) = self.config.joining_fetch {
-            engine.arm_joining_fetch(start);
-        }
         Ok(Session {
             engine: Box::new(engine),
             udp,

@@ -1,4 +1,8 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use codec_common::{
     FrameType, MediaFrameTimestamp,
@@ -11,20 +15,21 @@ use moq_formats::{
         TrackNamespace,
     },
     transport::{
-        data_streams::{FetchHeader, FetchObjectRecord, UniStreamHeader},
-        error_codes::RequestErrorCode,
+        data_streams::{FetchHeader, FetchObjectRecord, FetchStreamState, UniStreamHeader},
+        error_codes::{PublishDoneCode, RequestErrorCode, SessionErrorCode, StreamResetErrorCode},
         messages::{
-            ControlStreamMessage, FetchMode, FetchRequest, PublishNamespaceRequest, PublishRequest,
-            RequestStreamMessage as Message, SetupMessage, SubscribeRequest,
+            ControlStreamMessage, FetchRequest, PublishNamespaceRequest, PublishRequest,
+            RequestStreamMessage as Message, RequestUpdateMessage, SetupMessage, SubscribeRequest,
+            TrackStatusRequest,
         },
-        params::{AuthToken, GroupOrder, MessageParameter, SetupOption},
+        params::{AuthToken, GroupOrder, LocationFilter, MessageParameter, SetupOption},
     },
 };
 use moq_proto::moqt_engine::{
     MoqtEngineConfig, MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction as Action,
     OutboundUniContext,
 };
-use quinn_proto::{Dir, Side, StreamId};
+use moq_quinn_proto::{Dir, Side, StreamId};
 use server_utils::auth::{
     AccessPolicy, Action as AuthAction, AdmissionService, Approval, AuthCredential, AuthError,
     AuthFuture, AuthProtocol, AuthRequest, Authenticator, Decision, Identity, PolicyInput,
@@ -39,7 +44,47 @@ use stream_types::StreamIdentifier;
 use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode, WireEncode};
 
-use super::binding::SessionBindings;
+use super::{Timelines, binding::SessionBindings};
+use moq_proto::underlay_engine::MoqUnderlayKind;
+use tokio_util::bytes::BytesMut;
+
+#[test]
+fn negotiation_log_distinguishes_quic_requirements_without_exposing_failure_text() {
+    use moq_formats::webtransport::error_code::WT_REQUIREMENTS_NOT_MET;
+    use moq_proto::errors::{MoqProtoError, QuicExtension};
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
+    let close = super::ConnectionClose::WebTransport(WT_REQUIREMENTS_NOT_MET);
+    for extension in [QuicExtension::Datagram, QuicExtension::ResetStreamAt] {
+        super::report_close(
+            "test-peer",
+            close,
+            Some(&MoqProtoError::MissingQuicExtension(extension)),
+        );
+    }
+    super::report_close(
+        "test-peer",
+        super::ConnectionClose::Local(1),
+        Some(&MoqProtoError::Protocol("PRIVATE")),
+    );
+    let output = logs.contents();
+    for code in ["moq.quic_datagram_required", "moq.reset_stream_at_required"] {
+        let mut matching = output.lines().filter(|line| line.contains(code));
+        let record = matching.next().unwrap();
+        assert!(record.contains("test-peer") && record.contains("moq.webtransport_close"));
+        assert!(record.contains(&format!("status={WT_REQUIREMENTS_NOT_MET}")));
+        assert!(matching.next().is_none());
+    }
+    assert!(output.contains("moq.protocol"));
+    assert!(!output.contains("PRIVATE"));
+}
 
 struct Session {
     center: StreamCenterHandle,
@@ -68,24 +113,48 @@ impl Session {
         let mut center = StreamCenter::new();
         let handle = center.handle();
         tokio::spawn(async move { center.run().await.unwrap() });
+        Self::on_center(
+            handle,
+            Timelines::new(NonZeroUsize::new(16).unwrap()),
+            auth,
+            options,
+            playback,
+        )
+        .await
+    }
+
+    async fn on_center(
+        handle: StreamCenterHandle,
+        timelines: Timelines,
+        auth: AdmissionService,
+        mut options: Vec<SetupOption>,
+        playback: server_utils::playback::Playback,
+    ) -> Self {
         let mut bindings = SessionBindings::new(
             "127.0.0.1:55000".parse().unwrap(),
             handle.clone(),
             auth,
             playback,
+            timelines,
         );
         let mut engine = MoqtSessionEngine::try_new(
             Instant::now(),
-            MoqtVersion::V1,
+            MoqUnderlayKind::RawQuic,
+            MoqtVersion::Draft23,
             MoqtEngineConfig {
                 max_auth_token_cache_size: 1024,
                 ..Default::default()
             },
         )
         .unwrap();
+        crate::tests::open_control(&mut engine);
+        if !options.iter().any(|p| matches!(p, SetupOption::Path(_))) {
+            options.push(SetupOption::Path("/moq".into()));
+        }
+        options.push(SetupOption::Authority("camera.test".into()));
         let setup = ControlStreamMessage::Setup(SetupMessage { options });
-        engine.handle_bi_stream_data(
-            StreamId::new(Side::Client, Dir::Bi, 0),
+        engine.handle_uni_stream_data(
+            StreamId::new(Side::Client, Dir::Uni, 0),
             &setup.encode_to_bytes().unwrap(),
             false,
         );
@@ -107,41 +176,128 @@ impl Session {
     }
 
     async fn request_at(&mut self, now: Instant, request: Message) -> (Message, Vec<Action>) {
-        let request_id = request.request_id();
-        let sid = StreamId::new(Side::Client, Dir::Bi, request_id.0 / 2 + 1);
+        let sid = request_stream(request.request_id().unwrap());
+        self.exchange(now, sid, request, false).await
+    }
+
+    async fn exchange(
+        &mut self,
+        now: Instant,
+        sid: StreamId,
+        request: Message,
+        fin: bool,
+    ) -> (Message, Vec<Action>) {
         self.engine
-            .handle_bi_stream_data(sid, &request.encode_to_bytes().unwrap(), false);
-        for event in self.engine.poll().events {
+            .handle_bi_stream_data(sid, &request.encode_to_bytes().unwrap(), fin);
+        let poll = self.engine.poll();
+        for event in poll.events {
             self.bindings
                 .handle_event(&mut self.engine, now, event)
                 .await;
         }
-        let mut actions = self.engine.poll().actions;
+        let mut actions = poll.actions;
+        actions.extend(self.engine.poll().actions);
         let pos = actions
             .iter()
             .position(|a| matches!(a, Action::WriteStream { stream_id, .. } if *stream_id == sid))
-            .expect("reply on request stream");
+            .unwrap_or_else(|| panic!("missing reply on {sid:?}: {actions:?}"));
         let Action::WriteStream { bytes, fin, .. } = actions.remove(pos) else {
             unreachable!()
         };
         let reply = Message::decode_exact(bytes).unwrap();
-        assert_eq!(reply.request_id(), request_id);
-        if matches!(reply, Message::SubscribeOk(_)) {
-            // The priority change belongs to the reply. Return only the
-            // remaining actions so callers can still assert no media was sent.
-            let before = pos
-                .checked_sub(1)
-                .expect("prioritize before writing SUBSCRIBE_OK");
-            assert!(matches!(
-                actions.remove(before),
-                Action::SetStreamPriority { stream_id, .. } if stream_id == sid
-            ));
-        }
-        if matches!(reply, Message::RequestError(_)) {
+        assert_eq!(
+            reply.request_id(),
+            None,
+            "responses are correlated by stream"
+        );
+        actions.retain(|action| !matches!(action, Action::SetStreamPriority { stream_id, .. } if *stream_id == sid));
+        if matches!(reply, Message::RequestError(_))
+            && !matches!(request, Message::RequestUpdate(_))
+        {
             assert!(fin);
         }
         (reply, actions)
     }
+
+    fn inject(&mut self, frame: MediaFrame) {
+        self.bindings.egress().unwrap().timeline.inject(frame);
+        self.bindings.dispatch_pending(&mut self.engine);
+    }
+
+    async fn drain_source(&mut self) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !self.bindings.is_egress_draining() {
+                self.bindings.receivers().1.unwrap().timeline.ready().await;
+                self.bindings.dispatch_pending(&mut self.engine);
+            }
+        })
+        .await
+        .expect("publication did not drain");
+    }
+}
+
+fn request_stream(id: RequestId) -> StreamId {
+    StreamId::new(Side::Client, Dir::Bi, id.0 / 2)
+}
+
+fn fetch_records(actions: &[Action], id: RequestId) -> Vec<FetchObjectRecord> {
+    ordered_fetch_records(actions, id, GroupOrder::Ascending)
+}
+
+fn ordered_fetch_records(
+    actions: &[Action],
+    id: RequestId,
+    order: GroupOrder,
+) -> Vec<FetchObjectRecord> {
+    let bytes = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::OpenUniDataStream {
+                context: OutboundUniContext::Fetch { request_id, .. },
+                initial_bytes,
+                fin: true,
+            } if *request_id == id => Some(initial_bytes.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing FETCH stream for {id:?}: {actions:?}"));
+    let mut reader = ByteReader::new(bytes);
+    assert_eq!(
+        UniStreamHeader::decode(&mut reader).unwrap(),
+        UniStreamHeader::Fetch(FetchHeader { request_id: id })
+    );
+    let mut buf = BytesMut::from(reader.read_remaining_bytes().as_ref());
+    let mut state = FetchStreamState::new(order);
+    let mut records = Vec::new();
+    while !buf.is_empty() {
+        records.push(
+            state
+                .try_decode(&mut buf)
+                .unwrap()
+                .expect("complete FETCH record"),
+        );
+    }
+    records
+}
+
+fn fetched(actions: &[Action], id: RequestId) -> Vec<(Location, Bytes)> {
+    fetch_records(actions, id)
+        .into_iter()
+        .filter_map(|record| match record {
+            FetchObjectRecord::Object {
+                group_id,
+                object_id,
+                payload,
+                ..
+            } => Some((
+                Location {
+                    group: group_id,
+                    object: object_id,
+                },
+                payload,
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 fn track(stream: &str, name: &str) -> FullTrackName {
@@ -170,7 +326,12 @@ fn subscribe(id: u64, stream: &str, name: &str) -> Message {
     Message::Subscribe(SubscribeRequest {
         request_id: RequestId(id),
         track: track(stream, name),
-        parameters: vec![],
+        parameters: vec![
+            MessageParameter::LocationFilter(LocationFilter::NextObject),
+            MessageParameter::FillParameters(vec![MessageParameter::LocationFilter(
+                LocationFilter::RelativeStart { groups: 1 },
+            )]),
+        ],
     })
 }
 
@@ -181,16 +342,15 @@ fn fetch(id: u64, stream: &str) -> Message {
 fn fetch_track(id: u64, stream: &str, name: &str) -> Message {
     Message::Fetch(FetchRequest {
         request_id: RequestId(id),
-        subscriber_priority: Default::default(),
-        group_order: GroupOrder::Ascending,
-        mode: FetchMode::Standalone {
-            track: track(stream, name),
-            start: Location::ZERO,
-            end: Location {
-                group: GroupId(3),
-                object: ObjectId(0),
-            },
-        },
+        track: track(stream, name),
+        parameters: vec![],
+    })
+}
+
+fn status(id: u64, stream: &str, name: &str) -> Message {
+    Message::TrackStatus(TrackStatusRequest {
+        request_id: RequestId(id),
+        track: track(stream, name),
         parameters: vec![],
     })
 }
@@ -208,64 +368,40 @@ fn publish(id: u64, stream: &str) -> Message {
         request_id: RequestId(id),
         track: track(stream, "video"),
         track_alias: TrackAlias(7),
-        group_order: GroupOrder::Ascending,
-        largest_location: None,
-        forward: true,
+        track_properties: vec![],
         parameters: vec![],
     })
 }
 
 #[tokio::test]
-async fn unavailable_catalog_credit_is_reported_without_pinning_the_failed_subscription() {
-    let logs = yams_diagnostics::testing::LogBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(logs.writer())
-        .finish();
-    let _guard = yams_diagnostics::testing::set_default!(subscriber);
-    let mut session = Session::with_auth(
-        AdmissionService::local_development(),
-        vec![SetupOption::MaxRequestId(RequestId(0))],
-    )
-    .await;
-    let (reply, actions) = session.request(announce(0, "PRIVATE_STREAM")).await;
+async fn namespace_ack_opens_one_catalog_subscription_with_an_independent_fill() {
+    let mut session = Session::new().await;
+    let (reply, actions) = session.request(announce(0, "camera")).await;
     assert!(matches!(reply, Message::RequestOk(_)));
-    assert!(actions.is_empty());
-
-    let ingest = session.bindings.receivers().0.unwrap();
-    for _ in 1..7 {
-        ingest.subscribe_catalog(&mut session.engine);
-    }
-    assert_eq!(session.engine.requests_tx(), 0);
-    let output = logs.contents();
+    let [
+        Action::OpenBiRequestStream {
+            request_id,
+            initial_bytes,
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("missing catalog request {actions:?}");
+    };
+    let Message::Subscribe(catalog) = Message::decode_exact(initial_bytes.clone()).unwrap() else {
+        panic!("expected catalog subscription")
+    };
+    assert_eq!(*request_id, RequestId::SERVER_INITIAL);
+    assert_eq!(catalog.track, track("camera", "catalog"));
+    assert_eq!(catalog.filter(), LocationFilter::NextObject);
     assert_eq!(
-        output
-            .lines()
-            .filter(|line| line.contains("moq.ingest.subscribe"))
-            .count(),
-        3
+        catalog.fill_parameters().unwrap(),
+        &[MessageParameter::LocationFilter(
+            LocationFilter::RelativeStart { groups: 1 }
+        )]
     );
-    assert!(output.contains("moq.request_unavailable"));
-    assert!(output.contains("failures=4"));
-    assert!(!output.contains("PRIVATE_STREAM"));
-
-    let credit = ControlStreamMessage::MaxRequestId(RequestId(3));
-    session.engine.handle_bi_stream_data(
-        StreamId::new(Side::Client, Dir::Bi, 0),
-        &credit.encode_to_bytes().unwrap(),
-        false,
-    );
+    let ingest = session.bindings.receivers().0.unwrap();
     ingest.subscribe_catalog(&mut session.engine);
-    ingest.subscribe_catalog(&mut session.engine);
-    assert!(matches!(
-        session.engine.poll().actions.as_slice(),
-        [Action::OpenBiRequestStream {
-            request_id: RequestId::SERVER_INITIAL,
-            ..
-        }]
-    ));
+    assert!(session.engine.poll().actions.is_empty());
     session.bindings.close().await;
 }
 
@@ -304,7 +440,7 @@ async fn first_success_pins_the_connection_for_both_directions() {
     // The rejected PUBLISH did not consume the alias.
     assert!(matches!(
         session.request(publish(14, "a")).await.0,
-        Message::PublishOk(_)
+        Message::RequestOk(_)
     ));
     session.bindings.close().await;
     let id = StreamIdentifier::new("live".into(), "a".into()).unwrap();
@@ -328,19 +464,20 @@ async fn second_track_and_fetch_dispatch_queued_video_and_finish_groups() {
         for ms in [10, 20] {
             publisher.send(vp8(ms, b"test")).await.unwrap();
         }
-        // Force all accepted frames into the receiver before handling the next request.
         publisher.close().await.unwrap();
+        session.drain_source().await;
         let (reply, actions) = session.request(follow_up).await;
         assert!(matches!(
             reply,
-            Message::SubscribeOk(_) | Message::FetchOk(_)
+            Message::SubscribeOk(_) | Message::RequestOk(_)
         ));
         let mut groups = Vec::new();
         for action in actions {
             if let Action::OpenUniDataStream { context, .. } = action
                 && let OutboundUniContext::Subgroup {
                     key,
-                    track_kind: MoqStandardTrackKind::Video,
+                    source:
+                        moq_proto::moqt_engine::SubgroupSource::Media(MoqStandardTrackKind::Video),
                     ..
                 } = &context
             {
@@ -348,12 +485,13 @@ async fn second_track_and_fetch_dispatch_queued_video_and_finish_groups() {
                 groups.push(key.group_id);
                 session.engine.register_opened_uni_stream(
                     &context,
-                    StreamId::new(Side::Server, Dir::Uni, key.group_id.0),
+                    StreamId::new(Side::Server, Dir::Uni, groups.len() as u64),
                 );
             }
         }
-        assert_eq!(groups, [GroupId(0), GroupId(1)]);
-        let first = StreamId::new(Side::Server, Dir::Uni, 0);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1].0, groups[0].0 + 1);
+        let first = StreamId::new(Side::Server, Dir::Uni, 1);
         assert!(session.engine.poll().actions.iter().any(
             |a| matches!(a, Action::WriteStream { stream_id, fin: true, .. } if *stream_id == first)
         ));
@@ -362,7 +500,7 @@ async fn second_track_and_fetch_dispatch_queued_video_and_finish_groups() {
 }
 
 #[tokio::test]
-async fn group_end_reaches_the_alias_after_its_last_subscriber_cancels() {
+async fn reset_cancels_the_alias_and_later_group_end_is_not_repeated() {
     let mut session = Session::new().await;
     assert!(matches!(
         session.request(announce(0, "a")).await.0,
@@ -372,20 +510,24 @@ async fn group_end_reaches_the_alias_after_its_last_subscriber_cancels() {
         session.request(subscribe(2, "a", "video")).await.0,
         Message::SubscribeOk(_)
     ));
-    session
-        .bindings
-        .dispatch_batch(&mut session.engine, vp8(10, b"first"))
-        .unwrap();
+    session.inject(vp8(10, b"first"));
     let Action::OpenUniDataStream { context, .. } = session.engine.poll().actions.pop().unwrap()
     else {
         panic!("expected video subgroup");
     };
-    let sid = StreamId::new(Side::Server, Dir::Uni, 0);
+    let sid = StreamId::new(Side::Server, Dir::Uni, 1);
     session.engine.register_opened_uni_stream(&context, sid);
-    session
-        .engine
-        .handle_bi_stream_data(StreamId::new(Side::Client, Dir::Bi, 2), &[], true);
-    for event in session.engine.poll().events {
+    session.engine.handle_stream_reset(
+        request_stream(RequestId(2)),
+        StreamResetErrorCode::Cancelled,
+    );
+    let poll = session.engine.poll();
+    assert!(
+        poll.actions
+            .iter()
+            .any(|a| matches!(a, Action::ResetStream {stream_id, ..} if *stream_id == sid))
+    );
+    for event in poll.events {
         session
             .bindings
             .handle_event(&mut session.engine, Instant::now(), event)
@@ -398,14 +540,8 @@ async fn group_end_reaches_the_alias_after_its_last_subscriber_cancels() {
             .unwrap()
             .is_subscribed(RequestId(2))
     );
-    session
-        .bindings
-        .dispatch_batch(&mut session.engine, vp8(20, b"next"))
-        .unwrap();
-    assert!(matches!(
-        session.engine.poll().actions.as_slice(),
-        [Action::WriteStream {stream_id, fin: true, ..}] if *stream_id == sid
-    ));
+    session.inject(vp8(20, b"next"));
+    assert!(session.engine.poll().actions.is_empty());
     session.bindings.close().await;
 }
 
@@ -437,39 +573,12 @@ async fn retired_subscriber_cannot_publish_into_its_own_cached_generation() {
     assert_ne!(*replacement.key(), first);
     replacement.send(vp8(10, b"replacement")).await.unwrap();
     let (reply, actions) = session.request(fetch(4, "a")).await;
-    assert!(matches!(reply, Message::FetchOk(_)));
-    let fetch_bytes = actions
-        .into_iter()
-        .find_map(|action| match action {
-            Action::OpenUniDataStream {
-                context:
-                    OutboundUniContext::Fetch {
-                        request_id: RequestId(4),
-                        ..
-                    },
-                initial_bytes,
-                fin: true,
-            } => Some(initial_bytes),
-            _ => None,
-        })
-        .expect("fetch stream for the original subscription");
-    let mut reader = ByteReader::new(fetch_bytes);
+    assert!(matches!(reply, Message::RequestOk(_)));
+    let objects = fetched(&actions, RequestId(4));
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].1, vp8_sample(b"original"));
     assert_eq!(
-        UniStreamHeader::decode(&mut reader).unwrap(),
-        UniStreamHeader::Fetch(FetchHeader {
-            request_id: RequestId(4)
-        })
-    );
-    let record = FetchObjectRecord::decode(&mut reader).unwrap();
-    assert_eq!(record.payload, vp8_sample(b"original"));
-    assert_eq!(reader.remaining(), 0);
-    assert_eq!(
-        session
-            .bindings
-            .egress()
-            .unwrap()
-            .subscription
-            .publication(),
+        session.bindings.egress().unwrap().timeline.publication(),
         &first
     );
     assert!(
@@ -509,7 +618,9 @@ async fn aliases_and_fetch_share_the_original_publication_after_one_alias_is_can
             Message::SubscribeOk(_)
         ));
     }
-    let first = session.bindings.egress().unwrap().subscription.id();
+    let first = session.bindings.egress().unwrap().timeline.id();
+    session.inject(vp8(10, b"test"));
+    session.engine.poll();
     session
         .bindings
         .handle_event(
@@ -522,13 +633,13 @@ async fn aliases_and_fetch_share_the_original_publication_after_one_alias_is_can
         .await;
     assert!(matches!(
         session.request(fetch(6, "a")).await.0,
-        Message::FetchOk(_)
+        Message::RequestOk(_)
     ));
     let egress = session.bindings.egress().unwrap();
     assert!(!egress.is_subscribed(RequestId(2)));
     assert!(egress.is_subscribed(RequestId(4)));
-    assert_eq!(egress.subscription.publication(), &key);
-    assert_eq!(egress.subscription.id(), first);
+    assert_eq!(egress.timeline.publication(), &key);
+    assert_eq!(egress.timeline.id(), first);
     let desc = session.center.describe(&key.stream_id).await.unwrap();
     assert_eq!(desc.subscribers.len(), 1);
     assert!(desc.subscribers.contains_key(&first));
@@ -541,9 +652,7 @@ fn publish_named(id: u64, stream: &str, name: &str, alias: u64) -> Message {
         request_id: RequestId(id),
         track: track(stream, name),
         track_alias: TrackAlias(alias),
-        group_order: GroupOrder::Ascending,
-        largest_location: None,
-        forward: true,
+        track_properties: vec![],
         parameters: vec![],
     })
 }
@@ -575,6 +684,7 @@ async fn push_inbound_object(
                 object_id: ObjectId(object),
                 status: moq_formats::transport::data_streams::ObjectStatus::Normal,
                 properties,
+                raw_properties: Bytes::new(),
                 payload,
                 from_datagram: false,
             },
@@ -603,7 +713,7 @@ async fn ingest_incremental_catalog_preserves_early_audio_and_ignores_stale_cata
                 .request_at(t0, publish_named(req_id, "inc", name, alias))
                 .await
                 .0,
-            Message::PublishOk(_)
+            Message::RequestOk(_)
         ));
     }
 
@@ -771,14 +881,14 @@ async fn ingest_idle_expiry_cancel_and_drop_warn_with_publication_id_and_code() 
             .request_at(t0, publish_named(0, stream_name, "catalog", 1))
             .await
             .0,
-        Message::PublishOk(_)
+        Message::RequestOk(_)
     ));
     assert!(matches!(
         session
             .request_at(t0, publish_named(2, stream_name, "audio", 2))
             .await
             .0,
-        Message::PublishOk(_)
+        Message::RequestOk(_)
     ));
     let pub_id = session
         .bindings
@@ -810,13 +920,13 @@ async fn ingest_idle_expiry_cancel_and_drop_warn_with_publication_id_and_code() 
     assert_eq!(
         session
             .bindings
-            .expire_pending_ingest(t0 + Duration::from_secs(4)),
+            .expire_pending_ingest(&mut session.engine, t0 + Duration::from_secs(4)),
         0
     );
     assert_eq!(
         session
             .bindings
-            .expire_pending_ingest(t0 + DEFAULT_PENDING_TRACK_EXPIRY),
+            .expire_pending_ingest(&mut session.engine, t0 + DEFAULT_PENDING_TRACK_EXPIRY),
         1
     );
     assert_eq!(session.bindings.ingest().unwrap().pending_objects(), 0);
@@ -828,7 +938,7 @@ async fn ingest_idle_expiry_cancel_and_drop_warn_with_publication_id_and_code() 
             .request_at(t0, publish_named(4, stream_name, "aux_a", 3))
             .await
             .0,
-        Message::PublishOk(_)
+        Message::RequestOk(_)
     ));
     push_inbound_object(
         &mut session,
@@ -876,7 +986,7 @@ async fn ingest_idle_expiry_cancel_and_drop_warn_with_publication_id_and_code() 
             .request_at(t0, publish_named(6, stream_name, "aux_b", 4))
             .await
             .0,
-        Message::PublishOk(_)
+        Message::RequestOk(_)
     ));
     push_inbound_object(
         &mut session,
@@ -930,7 +1040,7 @@ async fn ingest_rejects_excess_published_tracks() {
                 .request_at(t0, publish_named(req_id, "cap", &name, alias))
                 .await
                 .0,
-            Message::PublishOk(_)
+            Message::RequestOk(_)
         ));
     }
 
@@ -944,7 +1054,7 @@ async fn ingest_rejects_excess_published_tracks() {
     let Message::RequestError(err) = reply else {
         panic!("expected RequestError, got {reply:?}");
     };
-    assert_eq!(err.error_code, RequestErrorCode::NotSupported);
+    assert_eq!(err.error_code, RequestErrorCode::ExcessiveLoad);
 
     // Cancelling one published track frees capacity for another.
     session
@@ -965,7 +1075,7 @@ async fn ingest_rejects_excess_published_tracks() {
             )
             .await
             .0,
-        Message::PublishOk(_)
+        Message::RequestOk(_)
     ));
     session.bindings.close().await;
 }
@@ -973,7 +1083,10 @@ async fn ingest_rejects_excess_published_tracks() {
 mod admission;
 mod audio;
 mod demand;
+mod discovery;
 mod drain;
+mod ingest;
+mod timeline;
 
 #[tokio::test]
 async fn publish_cancel_cycles_leave_no_per_track_state_and_catalog_expiry_is_attributed() {
@@ -1002,7 +1115,7 @@ async fn publish_cancel_cycles_leave_no_per_track_state_and_catalog_expiry_is_at
             .request_at(t0, publish_named(0, "cycle", "catalog", 1))
             .await
             .0,
-        Message::PublishOk(_)
+        Message::RequestOk(_)
     ));
 
     // More undeclared PUBLISH/cancel cycles than the published-track cap.
@@ -1015,7 +1128,7 @@ async fn publish_cancel_cycles_leave_no_per_track_state_and_catalog_expiry_is_at
                 .request_at(t0, publish_named(request_id, "cycle", &name, alias))
                 .await
                 .0,
-            Message::PublishOk(_)
+            Message::RequestOk(_)
         ));
         push_inbound_object(
             &mut session,
@@ -1057,7 +1170,7 @@ async fn publish_cancel_cycles_leave_no_per_track_state_and_catalog_expiry_is_at
             .request_at(t0, publish_named(aux_request, "cycle", "aux", 100))
             .await
             .0,
-        Message::PublishOk(_)
+        Message::RequestOk(_)
     ));
     push_inbound_object(
         &mut session,
@@ -1111,5 +1224,29 @@ async fn publish_cancel_cycles_leave_no_per_track_state_and_catalog_expiry_is_at
     assert!(
         !output.contains("tmp_") && !output.contains("aux"),
         "{output}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn grant_expiry_preempts_a_simultaneous_protocol_timeout() {
+    use std::ops::ControlFlow::{Break, Continue};
+    use tokio::time;
+
+    let expiry = time::Instant::now() + Duration::from_secs(1);
+    let ready = std::future::ready(Continue(()));
+    assert_eq!(
+        super::before_grant_expiry(Some(expiry), ready).await,
+        Continue(())
+    );
+
+    // Both timers wake the same task. The protocol branch must not start
+    // another catalog repair once the publication grant has expired.
+    let protocol_timeout = async {
+        time::sleep_until(expiry).await;
+        Continue(())
+    };
+    assert_eq!(
+        super::before_grant_expiry(Some(expiry), protocol_timeout).await,
+        Break("grant_expired")
     );
 }

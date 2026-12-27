@@ -61,6 +61,7 @@ fn refresh_moq_pins(ctx: &HttpServerContext, endpoint: &mut crate::config::MoqEn
 pub(crate) async fn serve_moq_endpoint(State(ctx): State<HttpServerContext>) -> Response {
     let mut endpoint = ctx.protocols_info.borrow().moq.clone();
     refresh_moq_pins(&ctx, &mut endpoint);
+    endpoint.object_relay_port = None;
     let mut response = json_response(StatusCode::OK, endpoint);
     response
         .headers_mut()
