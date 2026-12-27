@@ -258,17 +258,117 @@ async fn rist_simple_and_main_vvc_temporal_subsets_remux_to_different_pids() {
     rist_vvc_loopback(vvc::Fixture::vvenc()).await;
 }
 
+#[tokio::test]
+async fn rist_vvc_first_pes_survives_split_datagrams_while_admission_holds_the_only_slot() {
+    use wire_codec::WireDecode;
+
+    let mut fixture = vvc::Fixture::vvenc();
+    fixture.publisher = mpegts_adapter::MpegTsMuxPlan::try_new(
+        MpegTsMuxConfig {
+            base_timestamp_ticks: (1 << 33) - 2000,
+            pcr_interval_ns: 24_000_000,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    fixture.playback = Default::default();
+    // Both datagrams carry bytes of the first IDR. Dropping its tail
+    // would let an apparently identical GOP reappear one cycle later.
+    let mut sender = fixture.publisher.muxer();
+    let mut idr = BytesMut::new();
+    for frame in fixture.frames().take(2) {
+        sender.push_frame(&frame, &mut idr).unwrap();
+    }
+    const TS_PER_DATAGRAM: usize = 7;
+    let (packets, trailing) = idr.as_chunks::<TS_PACKET_LEN>();
+    assert!(trailing.is_empty());
+    let (first, tail) = packets.split_at(TS_PER_DATAGRAM);
+    for (part, starts_pes) in [(first, true), (tail, false)] {
+        assert!(part.iter().any(|bytes| {
+            let packet = mpegts_formats::TsPacket::decode_exact(bytes.as_slice()).unwrap();
+            packet.pid == sender.config().video_pid
+                && packet.payload_unit_start_indicator == starts_pes
+                && !packet.payload.is_empty()
+        }));
+    }
+    rist_vvc_loopback(fixture).await;
+}
+
+#[derive(Debug, Default)]
+struct RistAdmissionGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Authenticator for RistAdmissionGate {
+    fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+        Box::pin(async {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(Identity::authenticated("test", "publisher"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn rist_stop_cancels_pending_ingest_and_egress_authorization() {
+    use wire_codec::WireEncode;
+
+    let center = StreamCenter::new();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let probe = rist_formats::GrePacket::keepalive(Bytes::from_static(
+        rist_formats::DEFAULT_KEEPALIVE_BODY,
+    ))
+    .encode_to_bytes()
+    .unwrap();
+    for mode in [RistServerMode::Ingest, RistServerMode::Egress] {
+        let auth = Arc::new(RistAdmissionGate::default());
+        let server = PreparedRistServer::bind(
+            RistServerConfig {
+                port: 0,
+                profile: RistProfile::Main,
+                mode,
+                max_sessions: 1,
+                ..Default::default()
+            },
+            center.handle(),
+            AdmissionService::new(auth.clone(), Arc::new(AllowAllAuth)),
+            None,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let stop = CancellationToken::new();
+        let client = async {
+            peer.send_to(&probe, addr).await.unwrap();
+            auth.entered.notified().await;
+            peer.send_to(&probe, addr).await.unwrap();
+            // Deliberately never release the authenticator.
+            stop.cancel();
+        };
+        let (result, ()) = timeout(Duration::from_secs(1), async {
+            tokio::join!(server.run_until(stop.clone()), client)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode:?}: shutdown blocked on pending authorization"));
+        result.unwrap();
+    }
+}
+
 async fn rist_vvc_loopback(fixture: vvc::Fixture) {
     for (profile, name) in [(RistProfile::Simple, "simple"), (RistProfile::Main, "main")] {
         let mut center = StreamCenter::new();
         let handle = center.handle();
         let stop = CancellationToken::new();
+        let auth = Arc::new(RistAdmissionGate::default());
         let bind = |mode| {
             PreparedRistServer::bind(
                 RistServerConfig {
                     port: 0,
                     profile,
                     mode,
+                    max_sessions: 1,
                     egress_mux: (mode == RistServerMode::Egress
                         && fixture.playback.vvc_temporal_plan().is_some())
                     .then(|| fixture.playback.clone()),
@@ -276,7 +376,11 @@ async fn rist_vvc_loopback(fixture: vvc::Fixture) {
                     ..Default::default()
                 },
                 handle.clone(),
-                AdmissionService::local_development(),
+                if mode == RistServerMode::Ingest {
+                    AdmissionService::new(auth.clone(), Arc::new(AllowAllAuth))
+                } else {
+                    AdmissionService::local_development()
+                },
                 None,
             )
         };
@@ -314,6 +418,13 @@ async fn rist_vvc_loopback(fixture: vvc::Fixture) {
             for frame in frames.by_ref().take(2) {
                 push.send_frame(&frame).await.unwrap();
             }
+            auth.entered.notified().await;
+            let stream = StreamIdentifier::new("live".into(), "vvc".into()).unwrap();
+            assert!(matches!(
+                handle.describe(&stream).await,
+                Err(stream_center::errors::StreamCenterError::StreamNotFound(_))
+            ));
+            auth.release.notify_one();
             wait_for_players(&handle, "vvc", 0).await;
             let (tx, mut rx) = mpsc::channel(64);
             let (stop_tx, mut stop_rx) = mpsc::channel(1);

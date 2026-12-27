@@ -96,7 +96,8 @@ impl Fixture {
             layer_id: None,
         };
         // Two additional GOPs delimit the pending ingress and playback PES and AU
-        // without EOF. Each GOP has distinct times so skipping one cannot pass.
+        // without EOF. Also vary the composition offset per GOP: rebasing
+        // DTS after a lost initial GOP must not disguise a later IDR as it.
         let n = self.pictures.len();
         let video = self
             .pictures
@@ -117,7 +118,7 @@ impl Fixture {
                             FrameType::CodedFrames
                         },
                         MediaFrameTimestamp::new(
-                            ns((i / n * n) as u64 + self.poc[i % n]),
+                            ns((i / n * (n + 1)) as u64 + self.poc[i % n]),
                             ns(i as u64),
                         ),
                     ),
@@ -310,7 +311,11 @@ impl Fixture {
                         route(plan, &self.pictures[starts]),
                         "{direction:?} picture {starts}"
                     );
-                    assert_eq!((pts, dts), (ticks(self.poc[starts]), ticks(starts as u64)));
+                    assert_eq!(
+                        (pts, dts),
+                        (ticks(self.poc[starts]), ticks(starts as u64)),
+                        "{direction:?} picture {starts}"
+                    );
                     assert_eq!(
                         packet
                             .adaptation_field

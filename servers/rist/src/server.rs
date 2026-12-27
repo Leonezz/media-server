@@ -3,7 +3,7 @@
 //! IP/port peer binding, unverified egress bounds, and per-session error containment.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -92,41 +92,30 @@ fn validate_first_packet(
     is_rtcp: bool,
     bytes: &Bytes,
 ) -> bool {
-    match (profile, is_rtcp) {
-        (RistProfile::Main, true) => false,
-        (RistProfile::Main, false) => {
+    let payload = match (profile, mode, is_rtcp) {
+        (RistProfile::Simple, RistServerMode::Ingest, false)
+        | (RistProfile::Simple, RistServerMode::Egress, true) => bytes.clone(),
+        (RistProfile::Main, _, false) => {
             let Ok(gre) = GrePacket::decode_exact(bytes.clone()) else {
                 return false;
             };
             if gre.is_keepalive() {
+                // Main senders such as librist wait for a GRE handshake
+                // before sending media. RTCP alone cannot open a publisher.
                 return true;
             }
             let Some((_src, _dst, inner)) = gre.split_reduced_overhead() else {
                 return false;
             };
-            if inner.len() >= 2 && matches!(inner[1], 200..=207) {
-                RtcpCompoundPacket::decode_exact_with_mode(inner, RtcpValidationMode::Compound)
-                    .is_ok()
-            } else {
-                if mode == RistServerMode::Egress {
-                    return false;
-                }
-                RtpTrivialPacket::decode_exact(inner)
-                    .is_ok_and(|pkt| pkt.header.payload_type() == MP2T_PAYLOAD_TYPE)
-            }
+            inner
         }
-        (RistProfile::Simple, false) => {
-            if mode == RistServerMode::Egress {
-                return false;
-            }
-            RtpTrivialPacket::decode_exact(bytes.clone())
-                .is_ok_and(|pkt| pkt.header.payload_type() == MP2T_PAYLOAD_TYPE)
-        }
-        (RistProfile::Simple, true) => {
-            if mode == RistServerMode::Ingest {
-                return false;
-            }
-            RtcpCompoundPacket::decode_exact_with_mode(bytes.clone(), RtcpValidationMode::Compound)
+        _ => return false,
+    };
+    match mode {
+        RistServerMode::Ingest => RtpTrivialPacket::decode_exact(payload)
+            .is_ok_and(|pkt| pkt.header.payload_type() == MP2T_PAYLOAD_TYPE),
+        RistServerMode::Egress => {
+            RtcpCompoundPacket::decode_exact_with_mode(payload, RtcpValidationMode::Compound)
                 .is_ok()
         }
     }
@@ -138,17 +127,39 @@ enum InboundDatagram {
     Rtcp { now: Instant, bytes: Bytes },
 }
 
-struct PeerSessionEntry {
-    tx: mpsc::Sender<InboundDatagram>,
-    locked_rtcp: Option<SocketAddr>,
-    expected_rtcp_port: u16,
+/// Simple binds the control endpoint to the same IP and RTP port + 1
+/// from the outset. Neither a later RTCP nor a new route can rebind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeerAddress {
+    rtp: SocketAddr,
+    rtcp: Option<SocketAddr>,
+}
+
+impl PeerAddress {
+    fn from_datagram(profile: RistProfile, from: SocketAddr, is_rtcp: bool) -> Option<Self> {
+        if profile == RistProfile::Main {
+            return (!is_rtcp).then_some(Self {
+                rtp: from,
+                rtcp: None,
+            });
+        }
+        let mut rtp = from;
+        let mut rtcp = from;
+        if is_rtcp {
+            rtp.set_port(from.port().checked_sub(1)?);
+        } else {
+            rtcp.set_port(from.port().checked_add(1)?);
+        }
+        (rtp.port() != 0).then_some(Self {
+            rtp,
+            rtcp: Some(rtcp),
+        })
+    }
 }
 
 #[derive(Default)]
 struct RistRegistry {
-    sessions: HashMap<SocketAddr, PeerSessionEntry>,
-    rtcp_to_rtp: HashMap<SocketAddr, SocketAddr>,
-    pending: HashSet<SocketAddr>,
+    routes: HashMap<SocketAddr, mpsc::Sender<InboundDatagram>>,
     cooldown_until: HashMap<SocketAddr, Instant>,
 }
 
@@ -171,36 +182,6 @@ impl RistRegistry {
             self.cooldown_until.insert(peer, now + PEER_COOLDOWN);
         }
     }
-
-    fn route_simple_rtcp(&mut self, from: SocketAddr) -> Option<mpsc::Sender<InboundDatagram>> {
-        if let Some(&peer_rtp) = self.rtcp_to_rtp.get(&from) {
-            return self.sessions.get(&peer_rtp).map(|e| e.tx.clone());
-        }
-        // Only bind unlocked RTCP strictly to same IP and expected RTP+1 port.
-        let matched = self
-            .sessions
-            .iter()
-            .find(|(peer_rtp, entry)| {
-                entry.locked_rtcp.is_none()
-                    && peer_rtp.ip() == from.ip()
-                    && from.port() == entry.expected_rtcp_port
-            })
-            .map(|(&peer_rtp, _)| peer_rtp)?;
-        if let Some(entry) = self.sessions.get_mut(&matched) {
-            entry.locked_rtcp = Some(from);
-            self.rtcp_to_rtp.insert(from, matched);
-            return Some(entry.tx.clone());
-        }
-        None
-    }
-
-    fn remove_session(&mut self, peer_rtp: SocketAddr) {
-        if let Some(entry) = self.sessions.remove(&peer_rtp)
-            && let Some(rtcp) = entry.locked_rtcp
-        {
-            self.rtcp_to_rtp.remove(&rtcp);
-        }
-    }
 }
 
 type SharedRegistry = Arc<Mutex<RistRegistry>>;
@@ -209,35 +190,71 @@ fn lock_registry(reg: &SharedRegistry) -> std::sync::MutexGuard<'_, RistRegistry
     reg.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct PendingGuard {
+/// One route, queue and permit from validation through admission, handshake
+/// and streaming. Registration only enables enqueueing, never delivery.
+struct PeerRegistration {
     registry: SharedRegistry,
-    peer_rtp: SocketAddr,
-    active: bool,
+    peer: PeerAddress,
+    generation: mpsc::WeakSender<InboundDatagram>,
+    rx: mpsc::Receiver<InboundDatagram>,
+    _permit: OwnedSemaphorePermit,
 }
 
-impl Drop for PendingGuard {
-    fn drop(&mut self) {
-        if self.active {
-            lock_registry(&self.registry).pending.remove(&self.peer_rtp);
+impl PeerRegistration {
+    fn reserve(
+        registry: &SharedRegistry,
+        peer: PeerAddress,
+        permit: OwnedSemaphorePermit,
+        now: Instant,
+    ) -> Option<Self> {
+        let mut reg = lock_registry(registry);
+        if reg.routes.contains_key(&peer.rtp) || reg.in_cooldown(peer.rtp, now) {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+        let generation = tx.downgrade();
+        reg.routes.insert(peer.rtp, tx);
+        Some(Self {
+            registry: registry.clone(),
+            peer,
+            generation,
+            rx,
+            _permit: permit,
+        })
+    }
+
+    fn is_current(&self, reg: &RistRegistry) -> bool {
+        self.generation.upgrade().is_some_and(|tx| {
+            reg.routes
+                .get(&self.peer.rtp)
+                .is_some_and(|current| current.same_channel(&tx))
+        })
+    }
+
+    fn cooldown(&self) {
+        let mut reg = lock_registry(&self.registry);
+        if self.is_current(&reg) {
+            reg.set_cooldown(self.peer.rtp, Instant::now());
         }
     }
 }
 
-struct SessionDropGuard {
-    registry: SharedRegistry,
-    peer_rtp: SocketAddr,
-}
-
-impl Drop for SessionDropGuard {
+impl Drop for PeerRegistration {
     fn drop(&mut self) {
-        lock_registry(&self.registry).remove_session(self.peer_rtp);
+        let mut reg = lock_registry(&self.registry);
+        if self.is_current(&reg) {
+            reg.routes.remove(&self.peer.rtp);
+        }
     }
 }
 
 async fn bind_simple_pair(ip: IpAddr, port: u16) -> std::io::Result<(UdpSocket, UdpSocket)> {
     if port != 0 {
+        let control = port.checked_add(1).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "no adjacent RTCP port")
+        })?;
         let rtp = UdpSocket::bind(SocketAddr::new(ip, port)).await?;
-        let rtcp = UdpSocket::bind(SocketAddr::new(ip, port.saturating_add(1))).await?;
+        let rtcp = UdpSocket::bind(SocketAddr::new(ip, control)).await?;
         return Ok((rtp, rtcp));
     }
     let mut last_err = None;
@@ -376,22 +393,20 @@ impl PreparedRistServer {
             };
             let now = Instant::now();
 
-            // Route to an existing bound session first.
-            let existing = {
-                let mut reg = lock_registry(&registry);
-                if is_rtcp {
-                    reg.route_simple_rtcp(from_addr)
-                } else {
-                    reg.sessions.get(&from_addr).map(|e| e.tx.clone())
-                }
+            let Some(peer) = PeerAddress::from_datagram(self.config.profile, from_addr, is_rtcp)
+            else {
+                continue;
             };
+            // A pending publisher already owns its slot. Route its next
+            // datagram before asking for another permit, even at capacity.
+            let existing = lock_registry(&registry).routes.get(&peer.rtp).cloned();
             if let Some(tx) = existing {
                 let msg = if is_rtcp {
                     InboundDatagram::Rtcp { now, bytes: raw }
                 } else {
                     InboundDatagram::RtpOrGre { now, bytes: raw }
                 };
-                if tx.try_send(msg).is_err()
+                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg)
                     && let Some(count) = drop_failures.record_at(Instant::now())
                 {
                     tracing::debug!(
@@ -408,18 +423,6 @@ impl PreparedRistServer {
                 continue;
             }
 
-            let peer_rtp = if is_rtcp {
-                SocketAddr::new(from_addr.ip(), from_addr.port().saturating_sub(1))
-            } else {
-                from_addr
-            };
-            let peer_rtcp = if is_rtcp {
-                Some(from_addr)
-            } else {
-                (self.config.profile == RistProfile::Simple)
-                    .then(|| SocketAddr::new(from_addr.ip(), from_addr.port().saturating_add(1)))
-            };
-
             let Ok(permit) = session_sem.clone().try_acquire_owned() else {
                 if let Some(count) = drop_failures.record_at(Instant::now()) {
                     tracing::debug!(
@@ -432,27 +435,8 @@ impl PreparedRistServer {
                 continue;
             };
 
-            let accepted = {
-                let mut reg = lock_registry(&registry);
-                if reg.sessions.contains_key(&peer_rtp)
-                    || reg.pending.contains(&peer_rtp)
-                    || reg.in_cooldown(peer_rtp, now)
-                {
-                    false
-                } else {
-                    reg.pending.insert(peer_rtp);
-                    true
-                }
-            };
-            if !accepted {
-                drop(permit);
+            let Some(route) = PeerRegistration::reserve(&registry, peer, permit, now) else {
                 continue;
-            }
-
-            let pending_guard = PendingGuard {
-                registry: registry.clone(),
-                peer_rtp,
-                active: true,
             };
             let rtp_or_gre = self.rtp_or_gre.clone();
             let rtcp = self.rtcp.clone();
@@ -462,49 +446,21 @@ impl PreparedRistServer {
             let playback = self.playback.clone();
             let admission = self.admission.clone();
             let obs_hub = self.obs_hub.clone();
-            let registry = registry.clone();
             let cancel = cancel.clone();
 
             join_set.spawn(async move {
                 match config.mode {
                     RistServerMode::Ingest => {
                         run_ingest_session(
-                            rtp_or_gre,
-                            rtcp,
-                            config,
-                            stream_id,
-                            center,
-                            admission,
-                            obs_hub,
-                            registry,
-                            pending_guard,
-                            permit,
-                            peer_rtp,
-                            peer_rtcp,
-                            raw,
-                            now,
-                            cancel,
+                            rtp_or_gre, rtcp, config, stream_id, center, admission, obs_hub, route,
+                            raw, now, cancel,
                         )
                         .await;
                     }
                     RistServerMode::Egress => {
                         run_egress_session(
-                            rtp_or_gre,
-                            rtcp,
-                            config,
-                            stream_id,
-                            center,
-                            playback,
-                            admission,
-                            obs_hub,
-                            registry,
-                            pending_guard,
-                            permit,
-                            peer_rtp,
-                            peer_rtcp,
-                            is_rtcp,
-                            now,
-                            cancel,
+                            rtp_or_gre, rtcp, config, stream_id, center, playback, admission,
+                            obs_hub, route, now, cancel,
                         )
                         .await;
                     }
@@ -583,28 +539,28 @@ async fn run_ingest_session(
     center: StreamCenterHandle,
     admission: AdmissionService,
     obs_hub: Option<ObservabilityHub>,
-    registry: SharedRegistry,
-    mut pending_guard: PendingGuard,
-    _permit: OwnedSemaphorePermit,
-    peer_rtp: SocketAddr,
-    peer_rtcp: Option<SocketAddr>,
+    mut route: PeerRegistration,
     first_bytes: Bytes,
     now: Instant,
     cancel: CancellationToken,
 ) {
+    let peer_rtp = route.peer.rtp;
     let session_id = Uuid::now_v7().to_string();
     let meta = RequestMeta::new(AuthProtocol::Rist, Some(peer_rtp), Some(session_id.clone()));
-    let auth = match authorize(
-        &admission,
-        meta,
-        PublishIntent { stream: stream_id },
-        &AuthCredential::None,
-    )
-    .await
-    {
+    let authorized = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        result = authorize(
+            &admission,
+            meta,
+            PublishIntent { stream: stream_id },
+            &AuthCredential::None,
+        ) => result,
+    };
+    let auth = match authorized {
         Ok(a) => a,
         Err(err) => {
-            lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
+            route.cooldown();
             if tracing::enabled!(tracing::Level::WARN) {
                 let report = DiagnosticReport::capture(&err);
                 tracing::warn!(
@@ -631,7 +587,7 @@ async fn run_ingest_session(
     let publication = match published {
         Ok(p) => p,
         Err(err) => {
-            lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
+            route.cooldown();
             if tracing::enabled!(tracing::Level::WARN) {
                 let report = DiagnosticReport::capture(&err);
                 tracing::warn!(
@@ -645,25 +601,6 @@ async fn run_ingest_session(
             }
             return;
         }
-    };
-
-    let (tx, mut rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
-    {
-        let mut reg = lock_registry(&registry);
-        reg.pending.remove(&peer_rtp);
-        pending_guard.active = false;
-        reg.sessions.insert(
-            peer_rtp,
-            PeerSessionEntry {
-                tx,
-                locked_rtcp: None,
-                expected_rtcp_port: peer_rtp.port().saturating_add(1),
-            },
-        );
-    }
-    let _drop_guard = SessionDropGuard {
-        registry: registry.clone(),
-        peer_rtp,
     };
 
     let obs = RistSessionObs::register(
@@ -695,7 +632,7 @@ async fn run_ingest_session(
         rtp_or_gre: &rtp_or_gre,
         rtcp: rtcp.as_deref(),
         peer_rtp_or_gre: peer_rtp,
-        peer_rtcp,
+        peer_rtcp: route.peer.rtcp,
     };
     let mut closed = match first_acts {
         Ok(acts) => exec_actions(peers, acts, &obs, &mut ts_out, &mut send_failures).await,
@@ -747,7 +684,7 @@ async fn run_ingest_session(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = grant.expired() => break,
-            msg = rx.recv() => {
+            msg = route.rx.recv() => {
                 let Some(dgram) = msg else { break; };
                 obs.record_rx();
                 let res = match dgram {
@@ -828,31 +765,30 @@ async fn run_egress_session(
     playback: Playback,
     admission: AdmissionService,
     obs_hub: Option<ObservabilityHub>,
-    registry: SharedRegistry,
-    mut pending_guard: PendingGuard,
-    _permit: OwnedSemaphorePermit,
-    peer_rtp: SocketAddr,
-    peer_rtcp: Option<SocketAddr>,
-    from_rtcp: bool,
+    mut route: PeerRegistration,
     now: Instant,
     cancel: CancellationToken,
 ) {
+    let peer_rtp = route.peer.rtp;
     let session_id = Uuid::now_v7().to_string();
     let meta = RequestMeta::new(AuthProtocol::Rist, Some(peer_rtp), Some(session_id.clone()));
-    let auth = match authorize(
-        &admission,
-        meta,
-        PlayIntent {
-            stream: stream_id,
-            options: PlaybackOptions::default(),
-        },
-        &AuthCredential::None,
-    )
-    .await
-    {
+    let authorized = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        result = authorize(
+            &admission,
+            meta,
+            PlayIntent {
+                stream: stream_id,
+                options: PlaybackOptions::default(),
+            },
+            &AuthCredential::None,
+        ) => result,
+    };
+    let auth = match authorized {
         Ok(a) => a,
         Err(err) => {
-            lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
+            route.cooldown();
             if tracing::enabled!(tracing::Level::WARN) {
                 let report = DiagnosticReport::capture(&err);
                 tracing::warn!(
@@ -867,29 +803,6 @@ async fn run_egress_session(
         }
     };
     let (_, intent, grant) = auth.into_parts();
-
-    let (tx, mut rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
-    {
-        let mut reg = lock_registry(&registry);
-        reg.pending.remove(&peer_rtp);
-        pending_guard.active = false;
-        let locked_rtcp = from_rtcp.then_some(peer_rtcp).flatten();
-        if let Some(rtcp_addr) = locked_rtcp {
-            reg.rtcp_to_rtp.insert(rtcp_addr, peer_rtp);
-        }
-        reg.sessions.insert(
-            peer_rtp,
-            PeerSessionEntry {
-                tx,
-                locked_rtcp,
-                expected_rtcp_port: peer_rtp.port().saturating_add(1),
-            },
-        );
-    }
-    let _drop_guard = SessionDropGuard {
-        registry: registry.clone(),
-        peer_rtp,
-    };
 
     let obs = RistSessionObs::register(
         obs_hub.as_ref(),
@@ -909,7 +822,7 @@ async fn run_egress_session(
             (ssrc, u16::from_be_bytes(seq), u32::from_be_bytes(ts), nonce)
         }
         (Err(err), _, _, _) | (_, Err(err), _, _) | (_, _, Err(err), _) | (_, _, _, Err(err)) => {
-            lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
+            route.cooldown();
             if tracing::enabled!(tracing::Level::ERROR) {
                 let report = DiagnosticReport::capture(&err);
                 tracing::error!(
@@ -940,7 +853,7 @@ async fn run_egress_session(
         rtp_or_gre: &rtp_or_gre,
         rtcp: rtcp.as_deref(),
         peer_rtp_or_gre: peer_rtp,
-        peer_rtcp,
+        peer_rtcp: route.peer.rtcp,
     };
 
     // Confirm peer reachability with a single RTCP APP("RIST") ECHO_REQUEST carrying a
@@ -950,7 +863,7 @@ async fn run_egress_session(
     let challenge = match engine.build_echo_challenge(echo_nonce) {
         Ok(c) => c,
         Err(err) => {
-            lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
+            route.cooldown();
             if tracing::enabled!(tracing::Level::WARN) {
                 let report = DiagnosticReport::capture(&err);
                 tracing::warn!(
@@ -985,7 +898,7 @@ async fn run_egress_session(
             _ = cancel.cancelled() => { obs.close("cancelled"); return; }
             _ = grant.expired() => { obs.close("expired"); return; }
             _ = tokio::time::sleep_until(confirm_deadline) => {
-                lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
+                route.cooldown();
                 tracing::debug!(
                     operation = "rist.egress_unconfirmed",
                     session_id,
@@ -993,7 +906,7 @@ async fn run_egress_session(
                 );
                 obs.close("unconfirmed"); return;
             }
-            msg = rx.recv() => {
+            msg = route.rx.recv() => {
                 let Some(dgram) = msg else { obs.close("disconnected"); return; };
                 obs.record_rx();
                 let verified = match dgram {
@@ -1035,7 +948,7 @@ async fn run_egress_session(
     let mut sub = match subscribed {
         Ok(s) => s,
         Err(err) => {
-            lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
+            route.cooldown();
             if tracing::enabled!(tracing::Level::WARN) {
                 let report = DiagnosticReport::capture(&err);
                 tracing::warn!(
@@ -1139,7 +1052,7 @@ async fn run_egress_session(
                     }
                 }
             }
-            msg = rx.recv() => {
+            msg = route.rx.recv() => {
                 let Some(dgram) = msg else { break; };
                 obs.record_rx();
                 let res = match dgram {
@@ -1201,5 +1114,178 @@ async fn run_egress_session(
     {
         let report = DiagnosticReport::capture(&err);
         tracing::debug!(operation = "rist.subscription_close", session_id, code = report.code(), error = %report);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv6Addr, SocketAddrV6};
+
+    fn simple(port: u16, control: bool) -> Option<PeerAddress> {
+        PeerAddress::from_datagram(RistProfile::Simple, ([127, 0, 0, 1], port).into(), control)
+    }
+
+    #[test]
+    fn simple_rtcp_only_reaches_its_same_ip_adjacent_route() {
+        let registry = SharedRegistry::default();
+        let slots = Arc::new(Semaphore::new(1));
+        let peer = simple(5000, false).unwrap();
+        let _owner = PeerRegistration::reserve(
+            &registry,
+            peer,
+            slots.try_acquire_owned().unwrap(),
+            Instant::now(),
+        )
+        .unwrap();
+        let reg = lock_registry(&registry);
+        let control = simple(5001, true).unwrap();
+        assert_eq!(control, peer);
+        assert!(reg.routes.contains_key(&control.rtp));
+        for wrong in [
+            simple(5000, true).unwrap(),
+            simple(5002, true).unwrap(),
+            PeerAddress::from_datagram(RistProfile::Simple, ([127, 0, 0, 2], 5001).into(), true)
+                .unwrap(),
+        ] {
+            assert!(!reg.routes.contains_key(&wrong.rtp));
+        }
+        assert!(simple(0, true).is_none());
+        assert!(simple(1, true).is_none());
+        assert!(simple(u16::MAX, false).is_none());
+        assert_eq!(simple(u16::MAX, true), simple(u16::MAX - 1, false));
+        let scoped =
+            |port, scope| SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 7, scope));
+        let address = |port, scope, control| {
+            PeerAddress::from_datagram(RistProfile::Simple, scoped(port, scope), control).unwrap()
+        };
+        assert_eq!(address(5001, 3, true).rtp, scoped(5000, 3));
+        assert_eq!(address(5000, 3, false).rtcp, Some(scoped(5001, 3)));
+        assert_ne!(address(5001, 3, true), address(5000, 4, false));
+    }
+
+    #[tokio::test]
+    async fn simple_bind_rejects_an_unrepresentable_control_port_before_opening_rtp() {
+        let err = bind_simple_pair([127, 0, 0, 1].into(), u16::MAX)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn neither_bare_nor_tunnelled_rtcp_can_open_a_publisher() {
+        use wire_codec::WireEncode;
+
+        // Compound RR + SDES with a single CNAME.
+        let control = Bytes::from_static(&[
+            0x80, 201, 0, 1, 1, 2, 3, 4, 0x81, 202, 0, 3, 1, 2, 3, 4, 1, 4, b't', b'e', b's', b't',
+            0, 0,
+        ]);
+        let valid = |profile, mode, rtcp| validate_first_packet(profile, mode, rtcp, &control);
+        assert!(valid(RistProfile::Simple, RistServerMode::Egress, true));
+        for rtcp in [true, false] {
+            assert!(!valid(RistProfile::Simple, RistServerMode::Ingest, rtcp));
+            assert!(!valid(RistProfile::Main, RistServerMode::Ingest, rtcp));
+        }
+        assert!(!valid(RistProfile::Simple, RistServerMode::Egress, false));
+        let gre = GrePacket::reduced_overhead(5001, 1969, &control)
+            .encode_to_bytes()
+            .unwrap();
+        let valid_gre = |mode| validate_first_packet(RistProfile::Main, mode, false, &gre);
+        assert!(valid_gre(RistServerMode::Egress));
+        assert!(!valid_gre(RistServerMode::Ingest));
+    }
+
+    #[test]
+    fn admission_and_streaming_share_one_bounded_fifo_at_capacity() {
+        let registry = SharedRegistry::default();
+        let slots = Arc::new(Semaphore::new(1));
+        let peer = simple(5000, false).unwrap();
+        let now = Instant::now();
+        let mut owner = PeerRegistration::reserve(
+            &registry,
+            peer,
+            slots.clone().try_acquire_owned().unwrap(),
+            now,
+        )
+        .unwrap();
+        assert!(slots.clone().try_acquire_owned().is_err());
+        let tx = lock_registry(&registry).routes[&peer.rtp].clone();
+        let packet = |i: usize| InboundDatagram::RtpOrGre {
+            now: now + Duration::from_micros(i as u64),
+            bytes: Bytes::copy_from_slice(&i.to_be_bytes()),
+        };
+        for i in 0..SESSION_CHANNEL_CAPACITY {
+            tx.try_send(packet(i)).unwrap();
+        }
+        assert!(matches!(
+            tx.try_send(packet(0)),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        for i in 0..=SESSION_CHANNEL_CAPACITY {
+            let InboundDatagram::RtpOrGre {
+                now: arrival,
+                bytes,
+            } = owner.rx.try_recv().unwrap()
+            else {
+                panic!("wrong datagram type");
+            };
+            assert_eq!(arrival, now + Duration::from_micros(i as u64));
+            assert_eq!(&bytes[..], i.to_be_bytes());
+            if i == 0 {
+                tx.try_send(packet(SESSION_CHANNEL_CAPACITY)).unwrap();
+            }
+        }
+        assert!(owner.rx.is_empty());
+        drop(owner);
+        assert!(tx.is_closed());
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_stale_cleanup_only_release_their_own_registration() {
+        let registry = SharedRegistry::default();
+        let slots = Arc::new(Semaphore::new(2));
+        let peer = simple(5000, false).unwrap();
+        let reserve = |now| {
+            PeerRegistration::reserve(
+                &registry,
+                peer,
+                slots.clone().try_acquire_owned().unwrap(),
+                now,
+            )
+        };
+        let now = Instant::now();
+        let pending = reserve(now).unwrap();
+        assert!(reserve(now).is_none());
+        assert_eq!(slots.available_permits(), 1);
+        let task = tokio::spawn(async move {
+            let _pending = pending;
+            std::future::pending::<()>().await
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(lock_registry(&registry).routes.is_empty());
+        assert_eq!(slots.available_permits(), 2);
+
+        // Retire the old route while its task still holds a cleanup guard.
+        let stale = reserve(now).unwrap();
+        let retired = lock_registry(&registry).routes.remove(&peer.rtp).unwrap();
+        let current = reserve(now).unwrap();
+        let active = lock_registry(&registry).routes[&peer.rtp].clone();
+        assert!(!retired.same_channel(&active));
+        stale.cooldown();
+        drop(stale);
+        assert!(retired.is_closed());
+        assert_eq!(slots.available_permits(), 1);
+        assert!(active.same_channel(&lock_registry(&registry).routes[&peer.rtp]));
+        assert!(lock_registry(&registry).cooldown_until.is_empty());
+        current.cooldown();
+        drop(current);
+        assert!(active.is_closed());
+        let until = lock_registry(&registry).cooldown_until[&peer.rtp];
+        assert!(reserve(until - Duration::from_nanos(1)).is_none());
+        drop(reserve(until).unwrap());
+        assert_eq!(slots.available_permits(), 2);
     }
 }
