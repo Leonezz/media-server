@@ -2,7 +2,7 @@
 //! back-pointer. File readers can keep a complete tag even if its pointer
 //! is damaged, while streaming readers can wait for the entire record.
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     ByteCursor, ByteReader, StructSchema, WireDecode, WireDecodeWith, WireInspect, WireInspectWith,
     WireSchema,

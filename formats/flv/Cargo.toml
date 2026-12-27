@@ -17,5 +17,6 @@ thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["full"] }
 
 amf-formats = { workspace = true }
+bytes = { workspace = true }
 codec-common = { workspace = true }
 wire-codec = { workspace = true, features = ["framed"] }

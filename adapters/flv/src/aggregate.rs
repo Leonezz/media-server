@@ -1,12 +1,12 @@
 //! The FLV sub-tags in one RTMP Aggregate share a timestamp origin.
 
+use bytes::Bytes;
 use flv_formats::{
     errors::FLVResult,
     file::PreviousTagSize,
     tag::flv_tag_header::{FLVTagHeader, FLVTagType},
 };
-use tokio_util::bytes::Bytes;
-use wire_codec::{ByteReader, WireDecode, WireDecodeWith};
+use wire_codec::{ByteReader, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::errors::{FlvAdapterError, FlvAdapterResult};
@@ -96,6 +96,8 @@ pub(super) fn aggregate_tags(
 }
 
 fn read_tag(reader: &mut ByteReader) -> FLVResult<(FLVTagHeader, Bytes)> {
+    use wire_codec::WireDecodeWith;
+
     let header = FLVTagHeader::decode(reader)?;
     let body = reader.read_bytes(header.data_size as usize)?;
     // RTMP §7.1.6 uses the same back-pointer as an FLV file, without a preamble.
@@ -105,7 +107,7 @@ fn read_tag(reader: &mut ByteReader) -> FLVResult<(FLVTagHeader, Bytes)> {
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
     use wire_codec::{ByteWriter, WireEncode};
 
     use super::*;
