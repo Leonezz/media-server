@@ -22,7 +22,7 @@ fn vvc_and_av2_expose_source_fields_and_picture_boundaries_without_claiming_prev
             2,
             7,
             2,
-            2,
+            3,
             "0",
             "max_frame_width_minus_1",
             127,
@@ -100,15 +100,25 @@ fn av2_ivf_record_clock_is_not_a_frame_or_display_clock() {
     assert_eq!(pictures[1]["unit_ids"], json!([6]));
     assert_eq!(pictures[0]["output"], "implicit");
     assert_eq!(pictures[1]["output"], "immediate");
-    assert!(pictures[0]["display"].is_null());
+    assert_eq!(pictures[0]["display"], 2);
     assert_eq!(pictures[1]["display"], 1);
     let displays = rows("displays");
-    assert_eq!(displays.as_array().unwrap().len(), 1);
-    assert_eq!(displays[0]["picture"], 2);
-    assert!(displays[0]["pts_us"].is_null());
+    assert_eq!(displays.as_array().unwrap().len(), 2);
+    for (index, picture) in [2, 1].into_iter().enumerate() {
+        let event = &displays[index];
+        assert_eq!(event["display"], index + 1);
+        assert_eq!(event["picture"], picture);
+        assert_eq!(event["action"], pictures[1]["action"]);
+        assert_eq!(event["record"], 1);
+        assert_eq!(event["origin_record"], 1);
+        assert!(event["pts_us"].is_null());
+    }
+    assert_ne!(pictures[0]["action"], pictures[1]["action"]);
     let timing = rows("timing");
     assert_eq!(timing[0]["clock"]["ticks"], 1);
     assert!(timing[0]["dts_us"].is_null());
+    let timed = report(&["query", "displays", file, "--from", "0s"]);
+    assert_eq!(timed["data"]["rows"], json!([]));
     let vvc = report(&[
         "query",
         "pictures",
@@ -118,28 +128,38 @@ fn av2_ivf_record_clock_is_not_a_frame_or_display_clock() {
     ]);
     assert_eq!(vvc["data"]["rows"][0]["output"], "unknown");
     let text = probe(&["inspect", file, "--record", "1"], 0);
-    assert!(
-        text.contains("Implicit output pending for picture #1"),
-        "{text}"
-    );
+    let immediate = "Display #1 · trigger record #1 · picture #2";
+    let implicit = "Display #2 · trigger record #1 · picture #1";
+    assert_eq!(text.matches(immediate).count(), 1, "{text}");
+    assert_eq!(text.matches(implicit).count(), 1, "{text}");
+    assert!(text.find(immediate) < text.find(implicit));
+    assert!(!text.contains("Implicit output pending"), "{text}");
     assert!(!text.contains("Hidden picture"), "{text}");
-    let pending = probe(&["inspect", file, "--picture", "1"], 0);
-    assert!(pending.contains("Implicit output pending for picture #1"));
-    assert!(!pending.contains("Display #1"));
-    let shown = probe(&["inspect", file, "--display", "1"], 0);
-    assert!(shown.contains("Display #1 · trigger record #1 · picture #2"));
-    assert!(!shown.contains("Implicit output pending"));
+    for (selector, id, expected, other) in [
+        ("--picture", "1", implicit, immediate),
+        ("--picture", "2", immediate, implicit),
+        ("--display", "1", immediate, implicit),
+        ("--display", "2", implicit, immediate),
+    ] {
+        let text = probe(&["inspect", file, selector, id], 0);
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains(other), "{text}");
+        assert!(!text.contains("Implicit output pending"), "{text}");
+    }
+    probe(&["video", "frame", file, "--picture", "1"], 4);
+    probe(&["video", "frame", file, "--display", "2"], 4);
     let text = probe(&["inspect", "../inputs/tests/vtm.vvc", "--record", "5"], 0);
     assert!(
         text.contains("Display unconfirmed for picture #0"),
         "{text}"
     );
-    // The implicit picture and the immediate picture share a physical
-    // record. Only the latter is the source of the second display event.
+    // Inspecting a picture selects its own OBU. Both display events
+    // select the OBU that triggered output, while keeping distinct IDs.
     for (selector, id, unit) in [
         ("--picture", "1", 4),
         ("--picture", "2", 6),
         ("--display", "1", 6),
+        ("--display", "2", 6),
     ] {
         let selected = report(&[
             "inspect", file, selector, id, "--layer", "unit", "--limit", "1",
@@ -147,6 +167,74 @@ fn av2_ivf_record_clock_is_not_a_frame_or_display_clock() {
         let layers = selected["data"]["layers"].as_array().unwrap();
         assert_eq!(layers.len(), 1);
         assert_eq!(layers[0]["unit_id"], unit);
+        assert_eq!(
+            selected["selection"][&selector[2..]],
+            id.parse::<u32>().unwrap()
+        );
+    }
+}
+
+#[test]
+fn av2_implicit_output_needs_a_trigger_and_keeps_its_original_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("source.av2");
+    let path = raw.to_str().unwrap();
+    let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+    // First two complete temporal units, with order hints 0 and 2.
+    std::fs::write(&raw, [&ivf[44..286], &ivf[298..530]].concat()).unwrap();
+    let pictures = report(&["query", "pictures", path, "--record", "4"]);
+    assert_eq!(pictures["data"]["rows"][0]["output"], "implicit");
+    assert!(pictures["data"]["rows"][0]["display"].is_null());
+    let pending = probe(&["inspect", path, "--picture", "1"], 0);
+    assert!(
+        pending.contains("Implicit output pending for picture #1"),
+        "{pending}"
+    );
+    // The order-hint-1 picture triggers itself and then the waiting picture.
+    std::fs::write(&raw, [&ivf[44..286], &ivf[298..]].concat()).unwrap();
+    let pictures = report(&["query", "pictures", path, "--record", "4"]);
+    assert_eq!(pictures["data"]["rows"][0]["display"], 2);
+    let at_origin = report(&["query", "displays", path, "--record", "4"]);
+    assert_eq!(at_origin["data"]["rows"], json!([]));
+    let displays = report(&["query", "displays", path, "--record", "6"]);
+    let events = displays["data"]["rows"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["display"], 2);
+    assert_eq!(events[1]["picture"], 1);
+    assert_eq!(events[1]["record"], 6);
+    assert_eq!(events[1]["origin_record"], 4);
+    assert_eq!(events[1]["action"], events[0]["action"]);
+    assert!(events[1]["pts_us"].is_null());
+    let text = probe(&["inspect", path, "--display", "2"], 0);
+    assert!(
+        text.contains("Display #2 · trigger record #6 · picture #1 from record #4"),
+        "{text}"
+    );
+}
+
+#[test]
+fn av2_pending_picture_can_trigger_earlier_displays() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("overwritten.av2");
+    let path = raw.to_str().unwrap();
+    let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+    let mut bytes = ivf[44..286].to_vec();
+    // Regular intra-only TUs with implicit output. Order hint / refresh
+    // slot pairs 2/4, 3/5, 6/4 cause both earlier pictures to be released.
+    for prefix in [0xe40b07cb_u32, 0xe40f47cb, 0xe41b07cb] {
+        bytes.extend_from_slice(&[1, 8, 5, 0x1c]);
+        bytes.extend_from_slice(&prefix.to_be_bytes());
+    }
+    std::fs::write(&raw, bytes).unwrap();
+    let pending = "Implicit output pending for picture #3 from record #8";
+    let picture = probe(&["inspect", path, "--picture", "3"], 0);
+    assert!(picture.contains(pending), "{picture}");
+    assert!(!picture.contains("Display #"), "{picture}");
+    let record = probe(&["inspect", path, "--record", "8"], 0);
+    assert!(record.contains(pending), "{record}");
+    for id in [1, 2] {
+        let display = format!("Display #{id} · trigger record #8 · picture #{id}");
+        assert_eq!(record.matches(&display).count(), 1, "{record}");
     }
 }
 
