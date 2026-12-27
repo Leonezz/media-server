@@ -224,7 +224,7 @@ async fn unavailable_catalog_credit_is_reported_without_pinning_the_failed_subsc
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut session = Session::with_auth(
         AdmissionService::local_development(),
         vec![SetupOption::MaxRequestId(RequestId(0))],
@@ -761,7 +761,7 @@ async fn ingest_idle_expiry_cancel_and_drop_warn_with_publication_id_and_code() 
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
 
     let mut session = Session::new().await;
     let t0 = Instant::now();
@@ -992,7 +992,7 @@ async fn publish_cancel_cycles_leave_no_per_track_state_and_catalog_expiry_is_at
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
 
     let mut session = Session::new().await;
     let t0 = Instant::now();

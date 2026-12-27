@@ -300,7 +300,7 @@ fn a_live_candidate_is_rechecked_against_the_reloaded_manifest() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let invalid = mpd.replace("high-$Number$", "http://[/PRIVATE/$Number$");
     // There is no fallback to report if the retained queue cannot be rebuilt.
     let mut broken = DashPullEngine::new(

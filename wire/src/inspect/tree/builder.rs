@@ -478,7 +478,27 @@ impl SyntaxTreeBuilder {
         let Some(parent) = self.current_parent() else {
             return 0;
         };
-        self.mount_at_node(parent, base_byte_offset, before_byte, subtree)
+        let first = self.tree.nodes.len();
+        let inserted = self.mount_at_node(parent, base_byte_offset, before_byte, subtree);
+        // A byte cursor can record the raw field before interpreting its
+        // entire EBSP. The field is already closed when we learn its escapes.
+        if inserted != 0 {
+            let mounted = self.tree.nodes[first].span;
+            let raw = &mut self.tree.nodes[first - 1];
+            if raw.parent == Some(parent)
+                && raw.coding == BitCoding::Blob
+                && matches!(raw.value, SyntaxValue::BytesRange { .. })
+                && raw.span.start == mounted.start
+                && raw.span.end == mounted.end
+            {
+                crate::inspect::arithmetic::account_escapes(
+                    &mut raw.span,
+                    &self.tree.ebsp_escapes,
+                    false,
+                );
+            }
+        }
+        inserted
     }
 
     pub(in crate::inspect) fn mount_at_node(

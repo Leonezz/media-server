@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -28,7 +28,7 @@ use sip_proto::{
 use stream_center::{
     events::PublishRequest, stream_center::StreamCenterHandle, stream_source::PublishProtocol,
 };
-use stream_types::{EndpointInfo, StreamIdentifier};
+use stream_types::{EndpointInfo, PublicationId, StreamIdentifier};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -264,7 +264,114 @@ struct MediaEstablished {
     expected_ssrc: u32,
 }
 
+// A node lives exactly as long as the corresponding media receiver. Its
+// key is the publication endpoint's Call-ID, not a mutable device route.
+struct MediaNode {
+    stream_id: String,
+    publication_id: String,
+    peer_addr: SocketAddr,
+    transport: GbMediaTransport,
+    // Inspection must never count as a receiver of the negotiated media route.
+    established_ssrc: OnceLock<u32>,
+}
+
+#[derive(serde::Serialize)]
+struct MediaSnapshot {
+    stream_id: String,
+    publication_id: String,
+    peer_addr: SocketAddr,
+    role: &'static str,
+    transport: &'static str,
+    established: bool,
+    ssrc: Option<u32>,
+}
+
+impl observability::Introspectable for MediaNode {
+    const KIND: &'static str = "gb28181_session";
+    type Snapshot = MediaSnapshot;
+    fn inspect(&self, _now: Instant) -> MediaSnapshot {
+        let expected_ssrc = self.established_ssrc.get().copied();
+        MediaSnapshot {
+            stream_id: self.stream_id.clone(),
+            publication_id: self.publication_id.clone(),
+            peer_addr: self.peer_addr,
+            role: "publish",
+            transport: match self.transport {
+                GbMediaTransport::Udp => "udp",
+                GbMediaTransport::TcpActive => "tcp-active",
+                GbMediaTransport::TcpPassive => "tcp-passive",
+            },
+            established: expected_ssrc.is_some(),
+            ssrc: expected_ssrc.filter(|&s| s != 0),
+        }
+    }
+}
+
+type MediaSession = observability::NodeGuard<MediaNode>;
+
+impl MediaNode {
+    fn register(
+        obs: &ObservabilityHub,
+        call_id: &str,
+        stream_id: &StreamIdentifier,
+        publication_id: PublicationId,
+        peer_addr: SocketAddr,
+        transport: GbMediaTransport,
+    ) -> Option<MediaSession> {
+        obs.is_active().then(|| {
+            obs.register_simple(
+                call_id,
+                MediaNode {
+                    stream_id: stream_id.to_string(),
+                    publication_id: publication_id.to_string(),
+                    peer_addr,
+                    transport,
+                    established_ssrc: OnceLock::new(),
+                },
+            )
+        })
+    }
+}
+
+/// The worker must still be listening when the SIP driver commits the route.
+fn establish_media(
+    established_tx: &watch::Sender<Option<MediaEstablished>>,
+    session: Option<&MediaSession>,
+    media: MediaEstablished,
+) {
+    // Retransmitted answers must not reactivate or replace a committed route.
+    let ssrc = media.expected_ssrc;
+    if established_tx.borrow().is_some() || established_tx.send(Some(media)).is_err() {
+        return;
+    }
+    if let Some(guard) = session {
+        let _ = guard.established_ssrc.set(ssrc);
+        guard.activate(
+            "gb28181",
+            "publish",
+            "gb28181.closed",
+            Some(&guard.stream_id),
+        );
+        observability::obs_event!(
+            guard.events(),
+            Info,
+            "gb28181",
+            "gb28181.dialog_established"
+        );
+    }
+}
+
+fn close_media_session(guard: MediaSession) {
+    let reason = if guard.established_ssrc.get().is_some() {
+        "media_ended"
+    } else {
+        "negotiation_failed"
+    };
+    guard.close_with(reason);
+}
+
 struct MediaTaskEntry {
+    session: Option<MediaSession>,
     generation: u64,
     stream_id: StreamIdentifier,
     stop: CancellationToken,
@@ -646,29 +753,28 @@ impl PreparedGb28181Server {
                     remote_sdp,
                     ..
                 } => {
-                    if events_sink.enabled() {
-                        observability::obs_event!(
-                            events_sink,
-                            Info,
-                            "gb28181",
-                            "gb28181.dialog_established"
-                        );
-                    }
                     if let Ok(remote_ip) = remote_sdp.connection_ip.parse::<IpAddr>()
-                        && let Some(entry) = media_tasks.get_mut(&call_id)
+                        && let Ok(expected_ssrc) = ssrc.parse::<u32>()
+                        && let Some(entry) = media_tasks.get(&call_id)
                     {
-                        let expected_ssrc = ssrc.parse::<u32>().unwrap_or(0);
-                        let _ = entry.established_tx.send(Some(MediaEstablished {
-                            remote_ip,
-                            remote_port: remote_sdp.media_port,
-                            expected_ssrc,
-                        }));
+                        establish_media(
+                            &entry.established_tx,
+                            entry.session.as_ref(),
+                            MediaEstablished {
+                                remote_ip,
+                                remote_port: remote_sdp.media_port,
+                                expected_ssrc,
+                            },
+                        );
                     }
                 }
                 Gb28181ServerEvent::MediaDialogClosed { call_id, .. } => {
-                    if events_sink.enabled() {
+                    if let Some(guard) = media_tasks
+                        .get(&call_id)
+                        .and_then(|entry| entry.session.as_ref())
+                    {
                         observability::obs_event!(
-                            events_sink,
+                            guard.events(),
                             Info,
                             "gb28181",
                             "gb28181.dialog_closed"
@@ -847,7 +953,6 @@ impl PreparedGb28181Server {
 
         // Bind media socket on the server's configured interface IP before sending INVITE.
         let bind_ip = self.bound_addr.ip();
-        let (established_tx, established_rx) = watch::channel(None);
         let (media_port, receiver) = match media_transport {
             GbMediaTransport::Udp => {
                 let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
@@ -886,6 +991,15 @@ impl PreparedGb28181Server {
         let call_id_log = dialog.call_id.clone();
         let exit_tx = media_exit_tx.clone();
         let peer_ip = dev.contact_addr.ip();
+        let (established_tx, established_rx) = watch::channel(None);
+        let session = MediaNode::register(
+            &self.obs,
+            &dialog.call_id,
+            &stream_id,
+            publication.id(),
+            dev.contact_addr,
+            media_transport,
+        );
         let handle = tokio::spawn(async move {
             run_media_receiver(
                 receiver,
@@ -904,6 +1018,7 @@ impl PreparedGb28181Server {
         media_tasks.insert(
             dialog.call_id.clone(),
             MediaTaskEntry {
+                session,
                 generation,
                 stream_id: stream_id.clone(),
                 stop,
@@ -1308,12 +1423,17 @@ async fn stop_media_task(
     media_tasks: &mut HashMap<String, MediaTaskEntry>,
     stream_calls: &mut HashMap<StreamIdentifier, String>,
 ) {
+    let mut session = None;
     if let Some(entry) = media_tasks.remove(call_id) {
+        session = entry.session;
         if stream_calls.get(&entry.stream_id).map(String::as_str) == Some(call_id) {
             stream_calls.remove(&entry.stream_id);
         }
         entry.stop.cancel();
         let _ = entry.handle.await;
+    }
+    if let Some(guard) = session {
+        close_media_session(guard);
     }
 }
 
@@ -1511,5 +1631,92 @@ mod tests {
         assert_eq!(expected_ssrc, 222);
         drop(stream);
         let _ = connector.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod media_observation_tests {
+    use super::*;
+
+    fn offer(hub: &ObservabilityHub) -> Option<MediaSession> {
+        MediaNode::register(
+            hub,
+            "invite",
+            &StreamIdentifier::new("gb".to_owned(), "camera".to_owned()).unwrap(),
+            PublicationId::default(),
+            "127.0.0.1:5060".parse().unwrap(),
+            GbMediaTransport::Udp,
+        )
+    }
+
+    fn answer(expected_ssrc: u32) -> MediaEstablished {
+        MediaEstablished {
+            remote_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            remote_port: 6000,
+            expected_ssrc,
+        }
+    }
+
+    #[test]
+    fn rejected_or_abandoned_invite_never_counts_as_an_active_session() {
+        for receiver_exited in [false, true] {
+            let hub = ObservabilityHub::with_defaults();
+            let session = offer(&hub);
+            let (tx, rx) = watch::channel(None);
+            let pending = hub
+                .get_node(Some("gb28181_session"), "invite", false)
+                .unwrap();
+            assert_eq!(pending.snapshot["established"], false);
+            assert!(pending.recent_events.is_empty());
+            if receiver_exited {
+                drop(rx);
+                establish_media(&tx, session.as_ref(), answer(123));
+            }
+            if let Some(guard) = session {
+                close_media_session(guard);
+            }
+            let archived = hub.get_instance(&pending.meta.instance_id).unwrap();
+            assert_eq!(archived.snapshot["established"], false);
+            assert!(matches!(
+                archived.lifecycle,
+                observability::NodeLifecycle::Closed { reason, .. } if reason == "negotiation_failed"
+            ));
+            // A session terminal event is armed only by NodeGuard::activate.
+            assert!(archived.recent_events.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_the_first_delivered_answer_commits_the_media_route_and_activation() {
+        for hub in [ObservabilityHub::with_defaults(), ObservabilityHub::noop()] {
+            let session = offer(&hub);
+            let (tx, rx) = watch::channel(None);
+            establish_media(&tx, session.as_ref(), answer(123));
+            establish_media(&tx, session.as_ref(), answer(456));
+            assert_eq!(rx.borrow().as_ref().unwrap().expected_ssrc, 123);
+            drop(rx);
+            if let Some(guard) = session {
+                close_media_session(guard);
+            }
+            if hub.is_active() {
+                let archived = hub
+                    .get_node(Some("gb28181_session"), "invite", true)
+                    .unwrap();
+                assert_eq!(archived.snapshot["established"], true);
+                assert_eq!(archived.snapshot["ssrc"], 123);
+                assert!(matches!(
+                    archived.lifecycle,
+                    observability::NodeLifecycle::Closed { reason, .. } if reason == "media_ended"
+                ));
+                assert_eq!(
+                    archived
+                        .recent_events
+                        .iter()
+                        .map(|e| e.kind.as_str())
+                        .collect::<Vec<_>>(),
+                    ["gb28181.dialog_established", "gb28181.closed"]
+                );
+            }
+        }
     }
 }

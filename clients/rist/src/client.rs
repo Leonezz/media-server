@@ -31,10 +31,7 @@ use rtp_formats::{
         sdes::RtcpSourceDescriptionPacket,
     },
 };
-use tokio::{
-    net::{UdpSocket, lookup_host},
-    sync::mpsc,
-};
+use tokio::{net::UdpSocket, sync::mpsc};
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
 use yams_diagnostics::{DiagnosticReport, FailureCount};
 
@@ -93,12 +90,8 @@ pub struct RistPullReport {
 }
 
 async fn resolve_target(host: &str, port: u16) -> RistClientResult<SocketAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    lookup_host((host, port))
+    client_utils::resolve::datagram_peer(host, port)
         .await?
-        .next()
         .ok_or(RistClientError::InvalidTarget(
             "hostname resolved to no addresses",
         ))

@@ -145,11 +145,13 @@ mod tests {
         control.try_send(StreamControl::RequestKeyFrame).unwrap();
         let mut source = StreamSource::new(
             request,
+            Vec::new(),
             IngressSender::channel().1,
             crate::events::DataChannelHub::new(),
             mpsc::channel(1).1,
             control,
             obs,
+            media_event_dispatch::Reporter::default(),
             crate::delivery::MediaPools::new(1024),
             Arc::new(Semaphore::new(1024)),
         );

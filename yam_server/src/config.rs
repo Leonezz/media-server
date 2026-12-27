@@ -91,6 +91,8 @@ pub struct AppConfig {
     pub(crate) listeners: std::collections::BTreeMap<TcpEndpoint, tokio::net::TcpListener>,
     access: Option<AdmissionService>,
     pub(crate) relays: RelayPlan,
+    pub(crate) media_events: media_event_dispatch::Reporter,
+    pub(crate) state_reader: Option<tokio::sync::oneshot::Sender<crate::ServerReader>>,
     relay_origin: &'static str,
     logger: LoggerSection,
     pub(crate) rtmp_server: Service<SocketAddr>,
@@ -151,6 +153,26 @@ impl AppConfig {
     /// Embedded deployments supply their own credential verifier and policy.
     pub fn with_admission(mut self, service: AdmissionService) -> Self {
         self.access = Some(service);
+        self
+    }
+
+    /// Share one set of event routes across this server, its center and its
+    /// relay supervisor. The caller retains the inboxes and their loss signals.
+    #[must_use]
+    pub fn with_media_events(mut self, events: media_event_dispatch::Reporter) -> Self {
+        self.media_events = events;
+        self
+    }
+
+    /// Deliver read-only capabilities once startup has committed. Failed or
+    /// cancelled startup closes the sender. A dropped receiver never blocks
+    /// startup or changes the server lifetime.
+    #[must_use]
+    pub fn with_state_reader(
+        mut self,
+        sender: tokio::sync::oneshot::Sender<crate::ServerReader>,
+    ) -> Self {
+        self.state_reader = Some(sender);
         self
     }
 
@@ -238,13 +260,19 @@ impl AppConfig {
             ));
         };
         let service = access.clone();
-        if self.rtsp_server.enable
+        if (self.rtsp_server.enable || self.rtsps_server.enable)
             && self.rtsp_multicast.is_some()
             && service.is_local_development()
         {
             return Err(invalid(
                 "rtsp_server.multicast.enable",
                 "local-development mode forbids RTSP multicast output",
+            ));
+        }
+        if !self.rtsp_server.enable && self.rtsps_server.enable && self.rtsp_multicast.is_some() {
+            return Err(invalid(
+                "rtsp_server.multicast.enable",
+                "multicast requires a plain RTSP listener, RTSPS rejects multicast SETUP",
             ));
         }
         let tcp = [
@@ -507,6 +535,8 @@ impl TryFrom<RawAppConfig> for AppConfig {
         Ok(Self {
             access,
             relays: raw.relay_plan()?,
+            media_events: Default::default(),
+            state_reader: None,
             relay_origin: raw.origin("relay.jobs"),
             listeners: Default::default(),
             logger: LoggerSection {
