@@ -3,11 +3,10 @@ use std::path::Path;
 use codec_aac::adts::AdtsHeader;
 use codec_av1::obu::{Av1ObuHeader, Av1ObuType};
 use codec_av2::obu::{Av2Obu, Av2ObuType};
-use codec_h26x::annexb::{AnnexB, find_annexb_nalu_ranges, start_code_len};
-use codec_h264::sps::Sps;
-use codec_hevc::{nalu::HevcNaluType, params::HevcSps};
+use codec_common::video::reader::AnnexBCodec;
+use codec_h26x::annexb::{AnnexB, find_annexb_nalu_ranges};
 use codec_vvc::{VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcSyntax};
-use wire_codec::{ByteReader, WireDecode, WireInspect};
+use wire_codec::{ByteReader, WireDecode};
 
 use crate::{AnalyzerResult, ByteSource, IndexObserver, formats::*, ingest::*};
 pub use analyzer_core::detect::*;
@@ -19,43 +18,30 @@ pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> InputFormat {
 const PROBE_BYTES: usize = 64 * 1024;
 const PROBE_UNITS: usize = 32;
 
-// An AVC SEI can also parse as a VVC SPS prefix. Check the rest of the
-// bounded probe for a competing parameter set before changing readers.
-fn legacy_sps(nal: &[u8]) -> bool {
-    let Some((&first, body)) = nal.split_first() else {
-        return false;
-    };
-    if HevcNaluType::from_header_byte(first) == HevcNaluType::SpsNut {
-        return HevcSps::decode_wire(&mut ByteReader::from_slice(nal)).is_ok();
-    }
-    NaluHeader::try_from(first)
-        .is_ok_and(|h| h.nal_unit_type == NALUType::SPS && h.nal_ref_idc != 0)
-        && Sps::decode_wire(&mut ByteReader::from_slice(body)).is_ok()
-}
-
 fn vvc_annex_b(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(PROBE_BYTES)];
     if !AnnexB::has_prefix(head) {
         return false;
     }
-    let mut found_sps = false;
-    for (_, range) in find_annexb_nalu_ranges(head).take(PROBE_UNITS) {
+    for (packet, range) in find_annexb_nalu_ranges(head).take(PROBE_UNITS) {
+        if packet.end == head.len() && head.len() < bytes.len() {
+            break;
+        }
         let nal = &head[range];
-        if legacy_sps(nal) {
-            return false;
-        }
-        if found_sps {
-            continue;
-        }
         let Ok(header) = VvcNaluHeader::from_prefix(nal) else {
             return false;
         };
-        if !header.must_discard() && header.nal_unit_type == VvcNaluType::SpsNut {
-            found_sps = VvcNalUnit::decode_exact(nal)
-                .is_ok_and(|n| matches!(n.syntax(), VvcSyntax::Sps(_)));
+        if !header.must_discard()
+            && header.nal_unit_type == VvcNaluType::SpsNut
+            && VvcNalUnit::decode_exact(nal).is_ok_and(|n| matches!(n.syntax(), VvcSyntax::Sps(_)))
+        {
+            // An AVC SEI can look like a VVC SPS. Resolve it with the same
+            // complete, bounded sequence-header checks as the other readers.
+            return !AnnexBCodec::Avc.has_sequence_header(bytes)
+                && !AnnexBCodec::Hevc.has_sequence_header(bytes);
         }
     }
-    found_sps
+    false
 }
 
 // Both AV1 and AV2 encoders write .obu files. Require a complete AV2
@@ -90,14 +76,6 @@ fn av2_obu(bytes: &[u8]) -> bool {
     false
 }
 
-fn annex_b(bytes: &[u8], hevc: bool) -> bool {
-    let prefix = start_code_len(bytes);
-    prefix != 0
-        && bytes
-            .get(prefix)
-            .is_some_and(|b| HevcNaluType::is_parameter_set_header(*b) == hevc)
-        && !vvc_annex_b(bytes)
-}
 fn av1_obu(bytes: &[u8]) -> bool {
     // The EBML header ID begins with a valid sized FrameHeader OBU prefix.
     // Disambiguate only the heuristic. Explicit OBU inputs still reach the parser.
@@ -199,14 +177,14 @@ pub fn readers() -> Readers<'static, IngestDraft> {
             ..FormatReader::new(WEBVTT, |s, _| signaling::ingest_webvtt(s))
         },
         FormatReader {
-            heuristic: |b| annex_b(b, false),
+            heuristic: |b| AnnexBCodec::Avc.has_sequence_header(b),
             extension: |e| matches!(e, "h264" | "264" | "avc"),
             ..FormatReader::new(AVC_ANNEX_B, |s, o| {
                 annexb::ingest_annexb_observed(s, false, o)
             })
         },
         FormatReader {
-            heuristic: |b| annex_b(b, true),
+            heuristic: |b| AnnexBCodec::Hevc.has_sequence_header(b),
             extension: |e| matches!(e, "h265" | "265" | "hevc"),
             ..FormatReader::new(HEVC_ANNEX_B, |s, o| {
                 annexb::ingest_annexb_observed(s, true, o)

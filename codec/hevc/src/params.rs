@@ -680,6 +680,18 @@ pub struct HevcSps {
 }
 
 impl HevcSps {
+    /// Parse the complete base-layer SPS body, excluding the NAL header.
+    /// A prefix sufficient for hvcC is insufficient to identify a raw stream.
+    pub fn from_complete_ebsp(body: &[u8]) -> HevcCodecResult<Self> {
+        if let Some(offset) = wire_codec::ebsp::invalid_escape(body) {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "sps_rbsp",
+                reason: format!("invalid EBSP escape at byte {offset}"),
+            });
+        }
+        SliceSps::decode_rbsp(&mut RbspBitReader::new(body)).map(|set| set.sps)
+    }
+
     /// Sample formats accepted by native reconstruction. This checks only
     /// the grid and precision, not coding tools or reference availability.
     pub fn supports_reconstruction_format(&self) -> bool {

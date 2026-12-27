@@ -1,3 +1,9 @@
+use codec_h26x::annexb::{AnnexB, find_annexb_nalu_ranges};
+use codec_h264::{nalu_header::NaluHeader, nalu_type::NALUType, sps::Sps};
+use codec_hevc::{
+    nalu::{HevcNaluHeader, HevcNaluType},
+    params::HevcSps,
+};
 use tokio_util::bytes::Bytes;
 use wire_codec::{
     ByteReader, NaluPackaging, WireDecode,
@@ -9,6 +15,59 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 use crate::errors::{CodecCommonError, CodecCommonResult};
 
 use super::{VideoCodecCommon, VideoFrameUnit};
+
+/// Candidates for unlabelled Annex B video. A start code alone is shared
+/// with other elementary streams, including MPEG-2 Video, AVS and VVC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnexBCodec {
+    Avc,
+    Hevc,
+}
+
+impl AnnexBCodec {
+    const PROBE_BYTES: usize = 64 * 1024;
+    const PROBE_UNITS: usize = 32;
+
+    /// Look past delimiters and SEI for positive evidence from the codec's
+    /// SPS parser. This is a bounded format hint, not a decodability check.
+    pub fn has_sequence_header(self, bytes: &[u8]) -> bool {
+        let head = &bytes[..bytes.len().min(Self::PROBE_BYTES)];
+        if !AnnexB::has_prefix(head) {
+            return false;
+        }
+        for (packet, range) in find_annexb_nalu_ranges(head).take(Self::PROBE_UNITS) {
+            // A cut at the budget is not a known NAL boundary.
+            if packet.end == head.len() && head.len() < bytes.len() {
+                break;
+            }
+            let nal = &head[range];
+            let Some((&first, body)) = nal.split_first() else {
+                continue;
+            };
+            // A PES or MPEG sequence header can precede an embedded SPS.
+            // Its start code belongs to the outer format, not this reader.
+            if codec_h26x::forbidden_zero_bit(first) {
+                return false;
+            }
+            let complete = match self {
+                Self::Avc => {
+                    NaluHeader::try_from(first).is_ok_and(|header| {
+                        header.nal_unit_type == NALUType::SPS && header.nal_ref_idc != 0
+                    }) && Sps::from_complete_ebsp(body).is_ok()
+                }
+                Self::Hevc => {
+                    HevcNaluHeader::from_prefix(nal)
+                        .is_ok_and(|header| header == HevcNaluHeader::new(HevcNaluType::SpsNut))
+                        && HevcSps::from_complete_ebsp(&nal[HevcNaluHeader::LEN..]).is_ok()
+                }
+            };
+            if complete {
+                return true;
+            }
+        }
+        false
+    }
+}
 
 pub fn parse_to_avc_nal_units(
     bytes: Vec<Bytes>,
@@ -131,4 +190,32 @@ pub fn parse_to_nal_units(
         },
     };
     parse_nal_units_zero_copy(Bytes::copy_from_slice(bytes), codec_id, packaging)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+    use wire_codec::WireEncode;
+
+    #[test]
+    fn annex_b_probe_requires_framing_and_respects_both_limits() {
+        let dim = NonZeroU32::new(64).unwrap();
+        let sps = HevcSps::minimal_main(dim, dim, Default::default())
+            .to_nalu()
+            .encode_to_bytes()
+            .unwrap();
+        let probe = |mut prefix: Vec<u8>| {
+            prefix.extend_from_slice(&[0, 0, 1]);
+            prefix.extend_from_slice(&sps);
+            AnnexBCodec::Hevc.has_sequence_header(&prefix)
+        };
+        assert!(probe(Vec::new()));
+        assert!(!probe(vec![0xff]));
+        let aud = [0, 0, 1, 0x46, 1, 0x10];
+        assert!(probe(aud.repeat(AnnexBCodec::PROBE_UNITS - 1)));
+        assert!(!probe(aud.repeat(AnnexBCodec::PROBE_UNITS)));
+        assert!(!probe(vec![0; AnnexBCodec::PROBE_BYTES]));
+    }
 }

@@ -11,6 +11,11 @@ use wire_codec::{
     WireCodecResult, WireSchema, inspect::OwnedRbspBitReader, inspect_rbsp,
 };
 
+/// ITU-T H.264 §7.3.1 and H.265 §7.3.1.1 share the first NAL header bit.
+pub const fn forbidden_zero_bit(first: u8) -> bool {
+    first & 0x80 != 0
+}
+
 /// The active H.264 or H.265 SPS can signal the sample range without
 /// supplying a colour description. Absence of the signal is distinct from
 /// explicit limited range.

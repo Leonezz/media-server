@@ -6,10 +6,9 @@ use std::{collections::BTreeMap, sync::Arc};
 use tokio_util::bytes::Bytes;
 use wire_codec::{
     BitEncode, BitRead, BitWrite, InspectReport, MsbBitWriter, WireDecode, WireInspectWith,
-    inspect::OwnedRbspBitReader,
+    ebsp::invalid_escape, inspect::OwnedRbspBitReader,
 };
 
-use super::invalid_escape;
 use crate::{
     avc_decoder_configuration_record::{
         AvcDecoderConfigurationRecord, ParameterSetInAvcDecoderConfigurationRecord as Entry,
@@ -96,6 +95,27 @@ fn check_trailing_bits(c: &mut impl BitRead) -> H264CodecResult<()> {
         }
     }
     Ok(())
+}
+
+fn parameter_reader(body: &[u8]) -> H264CodecResult<OwnedRbspBitReader<&[u8]>> {
+    if let Some(offset) = invalid_escape(body) {
+        return Err(H264CodecError::ParameterEscape { offset });
+    }
+    Ok(OwnedRbspBitReader::new(body))
+}
+
+impl Sps {
+    /// Read a complete sequence parameter set body without the NAL header.
+    /// Apply the same checks used before committing an in-band update.
+    pub fn from_complete_ebsp(body: &[u8]) -> H264CodecResult<Self> {
+        let mut c = parameter_reader(body)?;
+        let sps = Self::decode_bits_cursor(&mut c)?;
+        check_trailing_bits(&mut c)?;
+        if !valid_sps(&sps) {
+            return Err(H264CodecError::ParameterField { field: "sps" });
+        }
+        Ok(sps)
+    }
 }
 
 impl AvcParameterSets {
@@ -307,18 +327,11 @@ impl AvcParameterSets {
                 field: "parameter_set_length",
             });
         }
-        if let Some(offset) = invalid_escape(&n.body) {
-            return Err(H264CodecError::ParameterEscape { offset });
-        }
-        let mut c = OwnedRbspBitReader::new(n.body.as_ref());
         if n.header.nal_unit_type == NALUType::SPS {
-            let s = Sps::decode_bits_cursor(&mut c)?;
-            check_trailing_bits(&mut c)?;
-            if !valid_sps(&s) {
-                return Err(H264CodecError::ParameterField { field: "sps" });
-            }
+            let s = Sps::from_complete_ebsp(&n.body)?;
             return Ok(self.store_sps(s, &n.body));
         }
+        let mut c = parameter_reader(&n.body)?;
         let sps_id = pps_sps_id(&n.body)?;
         let (_, sps) = self
             .sequences
