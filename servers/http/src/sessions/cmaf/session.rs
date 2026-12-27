@@ -124,7 +124,9 @@ impl CmafIngestSession {
                                     "CMAF initialization header exceeded 1 MiB limit",
                                 ));
                             }
-                            if let Err(err) = demux.push_bytes(&chunk, &mut pending_frames).ctx(CmafIngestSessionError::Mp4AdapterError, |error| {
+                            let result = demux.push_bytes(&chunk, &mut pending_frames);
+                            yams_diagnostics::log_samples!(demux.take_diagnostics());
+                            if let Err(err) = result.ctx(CmafIngestSessionError::Mp4AdapterError, |error| {
                     frame!("cmaf.demux", stage = "init", pre_init_bytes).with_reason(error.diagnostic())
                 }) {
                                 obs.close("invalid_init");
@@ -219,7 +221,9 @@ impl CmafIngestSession {
                                 obs.on_bytes_received(chunk.len() as u64);
                                 bytes_since_last_frame =
                                     bytes_since_last_frame.saturating_add(chunk.len());
-                                if let Err(err) = demux.push_bytes(&chunk, &mut pending_frames).ctx(CmafIngestSessionError::Mp4AdapterError, |error| {
+                                let result = demux.push_bytes(&chunk, &mut pending_frames);
+                                yams_diagnostics::log_samples!(demux.take_diagnostics());
+                                if let Err(err) = result.ctx(CmafIngestSessionError::Mp4AdapterError, |error| {
                     frame!("cmaf.demux", stage = "media", bytes_since_last_frame).with_reason(error.diagnostic())
                 }) {
                                     obs.close("demux_error");

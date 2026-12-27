@@ -11,7 +11,8 @@ use wire_codec::{WireCodecError, WireDecode};
 
 use crate::{
     demux::{
-        DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment, SampleTrace, validate_cmaf_audio,
+        DemuxDiagnostics, DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment, SampleTrace,
+        validate_cmaf_audio,
     },
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::decode_moof,
@@ -53,6 +54,7 @@ pub struct Fmp4StreamDemuxEngine {
     bytes_consumed: u64,
     ftyp_brand: Option<String>,
     file_info: Option<Mp4FileInfo>,
+    diagnostics: DemuxDiagnostics,
     tracks: DemuxTracks,
     pending_moof: Option<PendingFragment>,
     allow_optional_empty_mdat: bool,
@@ -69,6 +71,7 @@ impl Fmp4StreamDemuxEngine {
             bytes_consumed: 0,
             ftyp_brand: None,
             file_info: None,
+            diagnostics: DemuxDiagnostics::default(),
             tracks: DemuxTracks::default(),
             pending_moof: None,
             allow_optional_empty_mdat: false,
@@ -98,6 +101,11 @@ impl Fmp4StreamDemuxEngine {
     #[inline]
     pub fn file_info(&self) -> Option<&Mp4FileInfo> {
         self.file_info.as_ref()
+    }
+
+    /// Drain warnings from committed boxes, including a prefix before a later failure.
+    pub fn take_diagnostics(&mut self) -> yams_diagnostics::DiagnosticSamples {
+        self.diagnostics.take()
     }
 
     fn active_tracks(&self) -> &DemuxTracks {
@@ -373,6 +381,7 @@ impl Fmp4StreamDemuxEngine {
             self.allow_optional_empty_mdat = false;
             self.segment_base_ns = None;
             self.pending_v0_emsgs.clear();
+            self.diagnostics.init(&file_info);
             self.file_info = Some(file_info);
             self.tracks = tracks;
             out.extend(startup_frames);
@@ -396,7 +405,9 @@ impl Fmp4StreamDemuxEngine {
                 self.tracks.trex(),
                 self.config.max_samples_per_fragment,
             )?;
-            let pending = self.tracks.prepare_fragment(&moof, box_start, info)?;
+            let pending =
+                self.tracks
+                    .prepare_fragment(&moof, box_start, info, &mut self.diagnostics)?;
             if let Some(tfdt_ns) = pending.tracks.first_tfdt_ns(&moof) {
                 self.segment_base_ns.get_or_insert(tfdt_ns);
                 if !self.pending_v0_emsgs.is_empty() {
@@ -428,7 +439,14 @@ impl Fmp4StreamDemuxEngine {
                 .as_mut()
                 .expect("a pending fragment has initialization");
             let trace = sources.map(|sources| SampleTrace { box_start, sources });
-            self.tracks = pending.decode_mdat(payload_start, payload, out, info, trace)?;
+            self.tracks = pending.decode_mdat(
+                payload_start,
+                payload,
+                out,
+                info,
+                &mut self.diagnostics,
+                trace,
+            )?;
             return Ok(());
         }
 
