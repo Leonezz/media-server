@@ -1195,6 +1195,13 @@ Keep the priming packet for synthesis and apply edits when selecting audible
 samples. Unsupported resilience tools and long-term prediction are reported
 separately from malformed channel syntax.
 
+AAC-ELD uses the same channel ordering but omits the element tag and window
+flags. A single channel starts with its gain. A pair starts with shared band
+information and the mid/side mask. The asymmetric synthesis window contributes
+to three future periods. Retain that history in the decoder and reconstruct it
+on seek. Container edits determine the audible interval. Check LD-SBR, ELD
+extensions and error resilience before interpreting a core-only element.
+
 Use a sample count and sample rate for each duration. Map presentation edits,
 clipped windows and loss intervals back to the original sample indices.
 Decode in source order within the same track, source generation, configuration

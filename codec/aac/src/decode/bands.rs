@@ -12,7 +12,7 @@ pub(super) struct Bands {
 
 impl Bands {
     pub(super) fn new(config: AacCoreConfig, short: bool) -> Self {
-        if config.is_low_delay() {
+        if config.low_delay().is_some() {
             debug_assert!(!short);
             let lines = config.samples_per_frame();
             let (starts, tns_limit) = match (lines, config.sample_rate()) {

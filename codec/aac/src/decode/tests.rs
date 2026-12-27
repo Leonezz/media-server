@@ -366,16 +366,16 @@ fn ld_authoritative_config_limits_shallow_framing_and_synthesis() {
         mpeg4_configuration::audio_specific_config::{
             SpecificConfig, sampling_frequency_index::SamplingFrequencyIndex,
         },
-        raw_data_block::LdFirstElement,
+        raw_data_block::low_delay::FirstElement,
     };
     let stereo = AudioSpecificConfig::parse(&[0xb9, 0x91, 0]).unwrap();
     assert_eq!(
-        LdFirstElement::from_config(&stereo),
-        Some(LdFirstElement::Pair)
+        FirstElement::from_config(&stereo),
+        Some(FirstElement::LdPair)
     );
     let unsupported = |asc: &AudioSpecificConfig, expected| {
         assert_eq!(AacCoreConfig::try_from(asc), Err(expected));
-        assert_eq!(LdFirstElement::from_config(asc), None);
+        assert_eq!(FirstElement::from_config(asc), None);
     };
     for layout in [0, 13, 14] {
         let mut config = stereo.clone();
@@ -414,22 +414,22 @@ fn ld_authoritative_config_limits_shallow_framing_and_synthesis() {
             Err(AacCoreConfigError::SampleRate)
         );
         assert_eq!(
-            LdFirstElement::from_config(&config),
-            Some(LdFirstElement::Pair)
+            FirstElement::from_config(&config),
+            Some(FirstElement::LdPair)
         );
     }
 }
 
 #[test]
 fn ld_pair_header_and_tns_payload_use_physical_bit_offsets() {
-    use crate::raw_data_block::{LdBlockPrefix, LdFirstElement};
+    use crate::raw_data_block::low_delay::{BlockPrefix, FirstElement};
     use wire_codec::WireDecodeWith;
-    let first = LdFirstElement::Pair;
+    let first = FirstElement::LdPair;
     let bytes = Bytes::from_static(&[0x28, 0x00, 0x19, 0x03, 0x20]);
-    let report = LdBlockPrefix::inspect_bytes_with(bytes.clone(), first);
+    let report = BlockPrefix::inspect_bytes_with(bytes.clone(), first);
     assert_eq!(
         report.parsed.unwrap(),
-        LdBlockPrefix::decode_with_exact(bytes.clone(), first).unwrap()
+        BlockPrefix::decode_with_exact(bytes.clone(), first).unwrap()
     );
     check_tree(&report.tree, bytes.len());
     for (field, from, to) in [
@@ -679,18 +679,18 @@ fn ld_tail_budget_preserves_field_starts_and_reserved_extension_codes() {
 
 #[test]
 fn ld_wire_boundaries_disallow_short_windows_and_preserve_overlap_on_failure() {
-    use crate::raw_data_block::{LdBlockPrefix, LdFirstElement};
+    use crate::raw_data_block::low_delay::{BlockPrefix, FirstElement};
     use wire_codec::WireDecodeWith;
     let asc = AudioSpecificConfig::parse(&[0xb9, 0x89, 0]).unwrap();
     let config = AacCoreConfig::try_from(&asc).unwrap();
-    let first = LdFirstElement::from_config(&asc).unwrap();
+    let first = FirstElement::from_config(&asc).unwrap();
     let bytes = Bytes::from_static(&LD_LOW_OVERLAP);
-    let shallow = LdBlockPrefix::inspect_bytes_with(bytes.clone(), first);
+    let shallow = BlockPrefix::inspect_bytes_with(bytes.clone(), first);
     check_tree(&shallow.tree, bytes.len());
     assert!(shallow.tree.find_by_path("common_window").is_none());
     assert_eq!(
         shallow.parsed.unwrap(),
-        LdBlockPrefix::decode_with_exact(bytes.clone(), first).unwrap()
+        BlockPrefix::decode_with_exact(bytes.clone(), first).unwrap()
     );
     let mut decoder = Decoder::new(config);
     let initial = decoder.decode_inspected(bytes.clone()).unwrap();
@@ -824,7 +824,7 @@ fn same_stereo_mask_drives_three_distinct_reconstruction_tools() {
         assert_eq!(ms_used.span.start.to_wire_bits(), 21);
         assert_eq!(ms_used.value, SyntaxValue::Bool(true));
         for (i, ch) in out.channels.iter().enumerate() {
-            assert_eq!(ch.tag, 2);
+            assert_eq!(ch.tag, Some(2));
             assert!(ch.common_window);
             assert_eq!(ch.header_bits, 0..22);
             assert!(ch.bands[0].ms_used);
@@ -1057,4 +1057,172 @@ fn an_excerpt_can_select_the_missing_left_window_without_altering_subsequent_blo
     );
     capture.reset();
     assert_eq!(capture.decode_pcm(bytes).unwrap(), other);
+}
+
+// One ELD single-channel element. The first octet is the global gain,
+// then max_sfb, codebook 1, one band, scale delta 0, no TNS and tuple 67.
+const ELD_LINE: &[u8] = &[0xb4, 0x04, 0x42, 0x40];
+const ELD_SILENCE: &[u8] = &[0x64, 0x00];
+
+#[test]
+fn eld_asymmetric_filter_carries_three_periods_only_on_success() {
+    use crate::raw_data_block::low_delay::{BlockPrefix, FirstElement, Header, Single};
+    use wire_codec::WireDecodeWith;
+    let line = Bytes::from_static(ELD_LINE);
+    let silence = Bytes::from_static(ELD_SILENCE);
+    for (third, n) in [(0x20, 512usize), (0x30, 480)] {
+        let asc = AudioSpecificConfig::parse(&[0xf8, 0xe6, third, 0]).unwrap();
+        let config = AacCoreConfig::try_from(&asc).unwrap();
+        assert_eq!(config.samples_per_frame(), n);
+        assert_eq!(config.core_preroll(), 3);
+        let first = FirstElement::from_config(&asc).unwrap();
+        assert_eq!(first, FirstElement::EldSingle);
+        let shallow = BlockPrefix::inspect_bytes_with(line.clone(), first);
+        check_tree(&shallow.tree, line.len());
+        let plain = BlockPrefix::decode_with_exact(line.clone(), first).unwrap();
+        assert_eq!(shallow.parsed.unwrap(), plain);
+        assert_eq!(plain.header, Header::EldSingle(Single { global_gain: 180 }));
+        let mut decoder = Decoder::new(config);
+        let frame = decoder.decode_inspected(line.clone()).unwrap();
+        assert_eq!(frame.profile, OutputProfile::Eld);
+        let tree = frame.tree.unwrap();
+        check_tree(&tree, line.len());
+        for report in [&shallow.tree, &tree] {
+            for field in [
+                "id_syn_ele",
+                "element_instance_tag",
+                "common_window",
+                "window_sequence",
+                "window_shape",
+            ] {
+                assert!(report.find_by_path(field).is_none(), "{field}");
+            }
+            let gain = report.find_by_path("global_gain").unwrap();
+            assert_eq!(gain.value, SyntaxValue::UInt(180));
+            assert_eq!(gain.span.start, BitPos::new(0, 0));
+            assert_eq!(gain.span.end, BitPos::new(1, 0));
+            assert_eq!(report.node_at_bit(BitPos::new(0, 7)), BitHit::Node(gain.id));
+        }
+        let ch = &frame.channels[0];
+        assert_eq!(ch.tag, None);
+        assert_eq!(ch.header_bits, 0..0);
+        assert_eq!(ch.bits, 0..30);
+        assert_eq!(ch.bands[0].bits, 25..30);
+        assert_eq!(&ch.quantized[..4], &[1, 0, 0, 0]);
+        assert_eq!(ch.imdct.len(), 15 * n / 4);
+        assert_eq!(ch.windowed.len(), 15 * n / 4);
+        for (i, &sample) in ch.imdct.iter().enumerate() {
+            let phase = (i as f64 + 0.5 - n as f64 / 4.) * PI / (2 * n) as f64;
+            let expected = -phase.cos() * 32. / n as f64;
+            assert!((sample as f64 - expected).abs() < 1e-8, "{n} {i}");
+        }
+        assert_eq!(frame.pcm, ch.windowed[..n]);
+        for cut in 0..line.len() {
+            let partial = line.slice(..cut);
+            let error = decoder.decode_pcm(partial.clone()).unwrap_err();
+            assert!(matches!(
+                error,
+                DecodeError::Wire(WireCodecError::UnexpectedEof { .. })
+            ));
+            let report = decoder.inspect(partial);
+            assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            assert!(!report.tree.diagnostics.is_empty());
+        }
+        for period in 1..=3 {
+            let frame = decoder.decode(silence.clone()).unwrap();
+            let mut expected = ch.windowed[period * n..]
+                .iter()
+                .copied()
+                .take(n)
+                .collect::<Vec<_>>();
+            assert!(expected.iter().any(|x| x.abs() > 1e-6));
+            expected.resize(n, 0.);
+            assert_eq!(frame.channels[0].overlap, expected);
+            assert_eq!(frame.pcm, expected);
+        }
+        assert_eq!(decoder.decode_pcm(silence.clone()).unwrap(), vec![0.; n]);
+        assert_eq!(decoder.decode_pcm(line.clone()).unwrap(), frame.pcm);
+        decoder.reset();
+        assert_eq!(decoder.decode_pcm(silence.clone()).unwrap(), vec![0.; n]);
+    }
+}
+
+#[test]
+fn eld_pair_header_and_extension_limits_agree_across_entry_points() {
+    use crate::raw_data_block::{
+        MsMask,
+        low_delay::{BlockPrefix, FirstElement, Header, Pair},
+    };
+    use wire_codec::WireDecodeWith;
+    let asc = AudioSpecificConfig::parse(&[0xf8, 0xe6, 0x40, 0]).unwrap();
+    let config = AacCoreConfig::try_from(&asc).unwrap();
+    let first = FirstElement::from_config(&asc).unwrap();
+    assert_eq!(first, FirstElement::EldPair);
+    // max_sfb=0, all MS, two silent channels, no common_window bit.
+    let data = Bytes::from_static(&[0x02, 0x64, 0x32, 0]);
+    let prefix = BlockPrefix::inspect_bytes_with(data.clone(), first);
+    let plain = BlockPrefix::decode_with_exact(data.clone(), first).unwrap();
+    assert_eq!(prefix.parsed.unwrap(), plain);
+    assert_eq!(
+        plain.header,
+        Header::EldPair(Pair {
+            max_sfb: 0,
+            ms_mask_present: MsMask::All
+        })
+    );
+    let mut decoder = Decoder::new(config);
+    let decoded = decoder.decode_inspected(data.clone()).unwrap();
+    assert_eq!(decoded.pcm, vec![0.; 1024]);
+    for ch in &decoded.channels {
+        assert_eq!(ch.header_bits, 0..8);
+        assert_eq!(ch.tag, None);
+        assert_eq!(ch.ms_mask_present, MsMask::All);
+    }
+    let tree = decoded.tree.unwrap();
+    for report in [&prefix.tree, &tree] {
+        check_tree(report, data.len());
+        let mask = report.find_by_path("ms_mask_present").unwrap();
+        assert_eq!(mask.meaning.as_deref(), Some("All"));
+        assert_eq!(mask.value_info().unwrap().label, "All");
+        assert_eq!(mask.span.start, BitPos::new(0, 6));
+        assert_eq!(mask.span.end, BitPos::new(1, 0));
+        assert_eq!(report.node_at_bit(BitPos::new(0, 6)), BitHit::Node(mask.id));
+        assert!(report.find_by_path("common_window").is_none());
+        assert!(report.find_by_path("element_instance_tag").is_none());
+    }
+    let bad = Bytes::from_static(&[0x03, 0x64, 0x32, 0]);
+    let prefix = BlockPrefix::inspect_bytes_with(bad.clone(), first);
+    assert_eq!(
+        prefix.parsed.unwrap_err().to_string(),
+        BlockPrefix::decode_with_exact(bad.clone(), first)
+            .unwrap_err()
+            .to_string()
+    );
+    let report = decoder.inspect(bad.clone());
+    assert!(matches!(
+        decoder.decode_pcm(bad),
+        Err(DecodeError::Invalid { bit: 6, .. })
+    ));
+    assert!(matches!(
+        report.parsed,
+        Err(DecodeError::Invalid { bit: 6, .. })
+    ));
+    for tree in [&prefix.tree, &report.tree] {
+        let mask = tree.find_by_path("ms_mask_present").unwrap();
+        assert_eq!(mask.status, NodeStatus::Invalid);
+        assert_eq!(mask.span.start, BitPos::new(0, 6));
+    }
+    for bytes in [
+        &[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0x00][..],
+        &[
+            0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0x00, 0x00,
+        ],
+    ] {
+        let extended = AudioSpecificConfig::parse(bytes).unwrap();
+        assert_eq!(FirstElement::from_config(&extended), None);
+        assert_eq!(
+            AacCoreConfig::try_from(&extended),
+            Err(AacCoreConfigError::EldExtension)
+        );
+    }
 }

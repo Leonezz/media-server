@@ -18,7 +18,7 @@ use super::{ChannelEvidence, DecodeError, Decoder, checksum::Checksum, sbr};
 use crate::{
     errors::AACCodecError,
     mpeg4_configuration::program_config_element::ProgramConfigElement,
-    raw_data_block::{AacCoreConfig, ElementKind as Kind, RawDataBlockUnit},
+    raw_data_block::{AacCoreConfig, ElementKind as Kind, LowDelayProfile, RawDataBlockUnit},
 };
 use channel::WindowInfo;
 
@@ -133,7 +133,7 @@ use Kind::{LowFrequency, Pair, Single};
 
 struct Element {
     kind: Kind,
-    tag: u8,
+    tag: Option<u8>,
     header: Range<usize>,
     shared: Option<WindowInfo>,
 }
@@ -324,7 +324,7 @@ impl RawDataBlock {
             // An ER raw data block has neither id_syn_ele nor ID_END.
             // Its validated configuration supplies exactly one ordered
             // element for each channel group (ISO/IEC 14496-3 §4.4.2).
-            let implied = if config.is_low_delay() {
+            let implied = if config.low_delay().is_some() {
                 let Some(kind) = config.ordered_element(index as usize) else {
                     break;
                 };
@@ -443,7 +443,7 @@ impl RawDataBlock {
                 break;
             }
         }
-        if config.is_low_delay() {
+        if config.low_delay().is_some() {
             extensions::ordered_tail(b, &mut input, bytes * 8, &mut block)?;
         }
         input.align(b)?;
@@ -475,9 +475,14 @@ impl RawDataBlock {
         let f = &Self::F;
         let config = input.config;
         let tag_start = input.pos;
-        let tag = input.read(b, f.element_instance_tag, 4)?;
+        let eld = config.low_delay() == Some(LowDelayProfile::Eld);
+        let tag = if eld {
+            None
+        } else {
+            Some(input.read(b, f.element_instance_tag, 4)?)
+        };
         let Some(first) = config.channel(audio_index, kind, tag) else {
-            let field = if config.layout() == 0 || config.is_low_delay() {
+            let field = if config.layout() == 0 || config.low_delay().is_some() {
                 f.element_instance_tag
             } else {
                 f.id_syn_ele
@@ -490,14 +495,16 @@ impl RawDataBlock {
                 },
             ));
         };
-        if self
-            .channels
-            .iter()
-            .any(|ch| ch.element == kind.name() && ch.tag == tag)
+        if let Some(tag) = tag
+            && self
+                .channels
+                .iter()
+                .any(|ch| ch.element == kind.name() && ch.tag == Some(tag))
         {
             return Err(input.invalid(b, f.element_instance_tag, tag_start, tag));
         }
-        let shared = if kind == Pair && input.flag(b, f.common_window)? {
+        // The ELD pair always starts with shared ICS information.
+        let shared = if kind == Pair && (eld || input.flag(b, f.common_window)?) {
             Some(WindowInfo::read_shared(b, input, config)?)
         } else {
             None

@@ -165,7 +165,8 @@ fn inverse_quantize(channel: &mut ChannelEvidence, noise: &mut Noise) {
             }
             14 | 15 => {
                 band.stereo = StereoBand::Intensity;
-                let invert = band.ms_used && channel.ms_mask_present == 1;
+                let invert = band.ms_used
+                    && channel.ms_mask_present == crate::raw_data_block::MsMask::PerBand;
                 let out_of_phase = (band.codebook == 14) ^ invert;
                 band.gain = if out_of_phase { -1. } else { 1. } * (-scale).exp2();
             }

@@ -9,7 +9,7 @@ use codec_aac::{
         AdtsBlock, BandEvidence, ChannelEvidence, CouplingPoint, DecodedFrame, OutputProfile,
         StereoBand, WindowSequence,
     },
-    raw_data_block::{AacCoreConfig, RawDataBlockPrefix},
+    raw_data_block::{AacCoreConfig, MsMask, RawDataBlockPrefix},
 };
 
 use crate::{audio::Access, errors::AudioIssue};
@@ -91,7 +91,7 @@ fn spectra(ch: &ChannelEvidence) -> Vec<AudioSeries> {
     if ch.window_sequence == WindowSequence::EightShort {
         series.push(band("Short window", "index", |b| b.window.into()));
     }
-    if ch.ms_mask_present != 0 {
+    if ch.ms_mask_present != MsMask::None {
         series.push(band("Mid/side stereo", "flag", |b| {
             u8::from(b.stereo == StereoBand::MidSide).into()
         }));
@@ -166,6 +166,13 @@ pub(super) fn adts(
     Ok((samples, probe.ok_or(AudioIssue::InvalidUnit)?))
 }
 
+fn element_name(kind: &str, tag: Option<u8>) -> String {
+    match tag {
+        Some(tag) => format!("{kind} {tag}"),
+        None => kind.to_owned(),
+    }
+}
+
 pub(super) fn build(
     access: &Access<'_>,
     decoded: DecodedFrame,
@@ -184,15 +191,19 @@ pub(super) fn build(
     let n = decoded.pcm.len() / layout.len();
     let core = self::layout(config, config.channels())?;
     let has_sbr = matches!(decoded.profile, OutputProfile::He | OutputProfile::HeV2);
-    let leading = if config.is_low_delay() {
-        // The channel layout supplies the kind. No id_syn_ele is coded.
-        decoded
+    let leading = if config.low_delay().is_some() {
+        // The channel layout supplies the kind. The ELD single-channel
+        // element has no header. Its first real field is global_gain.
+        let first = decoded
             .channels
             .iter()
-            .min_by_key(|ch| ch.header_bits.start)
-            .ok_or(AudioIssue::InvalidUnit)?
-            .header_bits
-            .clone()
+            .min_by_key(|ch| ch.bits.start)
+            .ok_or(AudioIssue::InvalidUnit)?;
+        if first.header_bits.is_empty() {
+            first.bits.start..first.bits.start + 8
+        } else {
+            first.header_bits.clone()
+        }
     } else {
         0..RawDataBlockPrefix::ID_BITS as usize
     };
@@ -248,7 +259,11 @@ pub(super) fn build(
                     [usize::from(left.channel), usize::from(right.channel)],
                     reason,
                 ),
-                label: format!("{} {} · {}", left.element, left.tag, reason.label()),
+                label: format!(
+                    "{} · {}",
+                    element_name(left.element, left.tag),
+                    reason.label()
+                ),
                 samples: 0..n,
                 sources,
                 fields: vec![("Contribution", contribution.into())],
@@ -295,7 +310,7 @@ pub(super) fn build(
         let speaker = core.label(channel);
         regions.push(AudioRegion {
             channels: output(channel),
-            label: format!("{} {} · {speaker}", ch.element, ch.tag),
+            label: format!("{} · {speaker}", element_name(ch.element, ch.tag)),
             samples: 0..n,
             sources,
             fields: vec![
@@ -305,7 +320,7 @@ pub(super) fn build(
                 ("global_gain", ch.global_gain.to_string()),
                 ("max_sfb", ch.max_sfb.to_string()),
                 ("common_window", ch.common_window.to_string()),
-                ("ms_mask_present", ch.ms_mask_present.to_string()),
+                ("ms_mask_present", (ch.ms_mask_present as u8).to_string()),
                 (
                     "PNS bands",
                     ch.bands.iter().filter(|b| b.noise).count().to_string(),
@@ -357,7 +372,7 @@ pub(super) fn build(
     // flags and gain lists separate from the post-coupling output.
     for coupling in decoded.coupling {
         let source = coupling.source;
-        let tag = source.tag;
+        let tag = source.tag.ok_or(AudioIssue::InvalidUnit)?;
         let point = match coupling.point {
             CouplingPoint::BeforeTns => "Before TNS",
             CouplingPoint::AfterTns => "After TNS",
@@ -681,6 +696,7 @@ pub(super) fn build(
     let profile = match decoded.profile {
         OutputProfile::Lc => "AAC-LC",
         OutputProfile::Ld => "AAC-LD",
+        OutputProfile::Eld => "AAC-ELD",
         OutputProfile::He => "HE-AAC",
         OutputProfile::HeV2 => "HE-AACv2",
     };
@@ -688,12 +704,16 @@ pub(super) fn build(
         title: "AAC",
         truncated: false,
         synthesis: Some(AudioSynthesis {
-            transform: if has_sbr {
+            transform: if decoded.profile == OutputProfile::Eld {
+                "Inverse low-delay MDCT, asymmetric window and overlap-add"
+            } else if has_sbr {
                 "Inverse MDCT, window, overlap-add and QMF synthesis"
             } else {
                 "Inverse MDCT, window and overlap-add"
             },
-            history: if has_sbr {
+            history: if decoded.profile == OutputProfile::Eld {
+                "The prior overlap curve sums contributions from the preceding three blocks."
+            } else if has_sbr {
                 "Prior core overlap and extension filter state can span earlier blocks."
             } else {
                 "The prior overlap curve is the preceding block tail added to the windowed core."

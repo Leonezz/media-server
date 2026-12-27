@@ -292,10 +292,10 @@ impl Routing {
     }
 
     #[cfg(feature = "decode")]
-    pub(super) fn channel(&self, index: usize, id: ElementKind, tag: u8) -> Option<u8> {
+    pub(super) fn channel(&self, index: usize, id: ElementKind, tag: Option<u8>) -> Option<u8> {
         let groups = &self.groups[..self.len as usize];
         let (group, _) = groups.iter().enumerate().find_map(|(i, (g, t))| {
-            (g.id() == id && t.map_or(index == i, |t| t == tag)).then_some((g, t))
+            (g.id() == id && t.map_or(index == i, |t| Some(t) == tag)).then_some((g, t))
         })?;
         self.speakers()
             .iter()

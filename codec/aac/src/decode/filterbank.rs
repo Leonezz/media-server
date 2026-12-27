@@ -1,6 +1,8 @@
 //! ISO/IEC 14496-3 §4.6.11. The synthesis transform and both symmetric
 //! half-windows depend on the coefficient count, never on a particular stream.
 
+mod eld;
+
 use std::{f64::consts::PI, sync::OnceLock};
 
 use num::complex::Complex64;
@@ -8,7 +10,7 @@ use num::complex::Complex64;
 use super::{ChannelEvidence, WindowSequence, WindowShape};
 
 pub(super) struct Overlap {
-    pub tag: u8,
+    pub tag: Option<u8>,
     pub samples: Vec<f32>,
     shape: WindowShape,
 }
@@ -86,14 +88,32 @@ impl Transform {
         match shape {
             WindowShape::Sine => &self.sine,
             WindowShape::KaiserBessel | WindowShape::LowOverlap => &self.alternate,
+            WindowShape::Eld => unreachable!("ELD uses the asymmetric filterbank"),
         }
+    }
+
+    fn inverse(&self, spectrum: &[f32], out: &mut [f32], scratch: &mut [Complex64]) {
+        let h = spectrum.len() / 2;
+        self.dct_iv(spectrum, scratch, |k, v| {
+            out[3 * h - 1 - k] = -v;
+            if k < h {
+                out[3 * h + k] = -v;
+            } else {
+                out[k - h] = v;
+            }
+        });
     }
 
     /// Fold the cosine transform into n/2 complex bins. Pairing input
     /// coefficient 2j with n-1-2j turns the second cosine into a sine.
     /// The same rotations then yield DCT-IV outputs 2k and n-1-2k as
-    /// the real and imaginary components. Unfold with the IMDCT shift.
-    fn inverse(&self, spectrum: &[f32], out: &mut [f32], scratch: &mut [Complex64]) {
+    /// the real and imaginary components. Each filterbank unfolds its own shift.
+    fn dct_iv(
+        &self,
+        spectrum: &[f32],
+        scratch: &mut [Complex64],
+        mut emit: impl FnMut(usize, f32),
+    ) {
         let n = spectrum.len();
         let h = n / 2;
         let (input, bins) = scratch.split_at_mut(h);
@@ -108,14 +128,8 @@ impl Transform {
         let scale = 1. / (n as f64 * 32768.);
         for (j, &bin) in bins.iter().enumerate() {
             let pair = bin * self.rotations[j] * scale;
-            for (k, v) in [(2 * j, pair.re as f32), (n - 1 - 2 * j, pair.im as f32)] {
-                out[3 * h - 1 - k] = -v;
-                if k < h {
-                    out[3 * h + k] = -v;
-                } else {
-                    out[k - h] = v;
-                }
-            }
+            emit(2 * j, pair.re as f32);
+            emit(n - 1 - 2 * j, pair.im as f32);
         }
     }
 }
@@ -199,6 +213,41 @@ pub(super) fn synthesize(
     evidence: bool,
 ) -> Overlap {
     let n = ch.spectrum.len();
+    let (imdct, mut windowed) = if ch.window_shape == WindowShape::Eld {
+        eld::synthesize(&ch.spectrum, evidence)
+    } else {
+        symmetric(ch, previous, initial)
+    };
+    if evidence {
+        ch.imdct = imdct;
+        ch.overlap = previous.map_or_else(|| vec![0.; n], |s| s.samples[..n].to_vec());
+    }
+    let mut samples = if evidence {
+        windowed[n..].to_vec()
+    } else {
+        windowed.split_off(n)
+    };
+    // ELD has more than one future period. Carry the prior contributions
+    // forward without altering either the current evidence or the old state.
+    if let Some(previous) = previous {
+        for (next, older) in samples.iter_mut().zip(&previous.samples[n..]) {
+            *next += older;
+        }
+    }
+    ch.windowed = windowed;
+    Overlap {
+        tag: ch.tag,
+        samples,
+        shape: ch.window_shape,
+    }
+}
+
+fn symmetric(
+    ch: &ChannelEvidence,
+    previous: Option<&Overlap>,
+    initial: Option<WindowShape>,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = ch.spectrum.len();
     let short = n / 8;
     let inset = (n - short) / 2;
     let previous_shape = previous
@@ -259,19 +308,5 @@ pub(super) fn synthesize(
                 );
         }
     }
-    if evidence {
-        ch.imdct = imdct;
-        ch.overlap = previous.map_or_else(|| vec![0.; n], |s| s.samples.clone());
-    }
-    let samples = if evidence {
-        windowed[n..].to_vec()
-    } else {
-        windowed.split_off(n)
-    };
-    ch.windowed = windowed;
-    Overlap {
-        tag: ch.tag,
-        samples,
-        shape: ch.window_shape,
-    }
+    (imdct, windowed)
 }

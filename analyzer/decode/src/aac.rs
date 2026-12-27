@@ -254,7 +254,7 @@ fn feed(
     })
 }
 
-/// Two predecessors restore the window shape and overlap for LC. SBR/PS
+/// The core defines how many preceding blocks contribute to synthesis. SBR/PS
 /// headers and envelope deltas can depend on a more distant access unit.
 /// Only replay within the same track, configuration and uninterrupted run.
 fn prime(
@@ -283,7 +283,7 @@ fn prime(
             break;
         }
         depth = distance;
-        if depth < 2 || (extension && depth < EXTENSION_HISTORY) {
+        if depth < decoder.config().core_preroll() || (extension && depth < EXTENSION_HISTORY) {
             continue;
         }
         let sample = Sample::read(&prior).map_err(|e| e.preroll(prior.frame, "aac.preroll"))?;
@@ -445,23 +445,25 @@ mod tests {
     #[test]
     fn inventory_agrees_with_the_aac_preview_backend() {
         for (bytes, supported) in [
-            (&[0x11, 0x88][..], true),            // mono
-            (&[0x11, 0x90, 0x56, 0xe5, 0], true), // stereo
-            (&[0x11, 0xb0, 0x56, 0xe5, 0], true), // 5.1
-            (&[0x11, 0x94], true),                // 960 samples
-            (&[0x11, 0xb8], true),                // 7.1 wide
-            (&[0x2b, 0x11, 0x88, 0], true),       // explicit HE-AAC
-            (&[0xeb, 0x09, 0x88, 0], true),       // explicit HE-AACv2
-            (&[0x11, 0xd8], true),                // 6.1
-            (&[0x11, 0xe0], true),                // 7.1
-            (&[0x11, 0xe8], true),                // 22.2
-            (&[0x11, 0xf0], true),                // 5.1.2
-            (&[0xb9, 0x91, 0x00], true),          // AAC-LD 512
-            (&[0xb9, 0x95, 0x00], true),          // AAC-LD 480
-            (&[0xb9, 0x91, 0x80], false),         // section data resilience
-            (&[0xb9, 0x91, 0x04], false),         // epConfig 1
-            (&[0xf8, 0xe6, 0x40, 0x00], false),   // ELD
-            (&[0x09, 0x90], false),               // AAC Main
+            (&[0x11, 0x88][..], true),                      // mono
+            (&[0x11, 0x90, 0x56, 0xe5, 0], true),           // stereo
+            (&[0x11, 0xb0, 0x56, 0xe5, 0], true),           // 5.1
+            (&[0x11, 0x94], true),                          // 960 samples
+            (&[0x11, 0xb8], true),                          // 7.1 wide
+            (&[0x2b, 0x11, 0x88, 0], true),                 // explicit HE-AAC
+            (&[0xeb, 0x09, 0x88, 0], true),                 // explicit HE-AACv2
+            (&[0x11, 0xd8], true),                          // 6.1
+            (&[0x11, 0xe0], true),                          // 7.1
+            (&[0x11, 0xe8], true),                          // 22.2
+            (&[0x11, 0xf0], true),                          // 5.1.2
+            (&[0xb9, 0x91, 0x00], true),                    // AAC-LD 512
+            (&[0xb9, 0x95, 0x00], true),                    // AAC-LD 480
+            (&[0xb9, 0x91, 0x80], false),                   // section data resilience
+            (&[0xb9, 0x91, 0x04], false),                   // epConfig 1
+            (&[0xf8, 0xe6, 0x40, 0x00], true),              // ELD 512
+            (&[0xf8, 0xe6, 0x50, 0x00], true),              // ELD 480
+            (&[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0x00], false), // ELD with LD-SBR
+            (&[0x09, 0x90], false),                         // AAC Main
         ] {
             let asc = AudioSpecificConfig::parse(bytes).unwrap();
             assert_eq!(
@@ -472,37 +474,82 @@ mod tests {
         }
     }
 
-    // The same 48 kHz synthetic stereo bursts and isolated impulses,
-    // AudioToolbox -f mp4f -d aacl@48000#<length> -b 96000.
-    fn ld_streams() -> impl Iterator<Item = (&'static str, usize, usize, AnalysisSession)> {
+    use codec_aac::raw_data_block::LowDelayProfile::{self, Eld, Ld};
+
+    struct LowDelayStream {
+        profile: LowDelayProfile,
+        name: &'static str,
+        n: usize,
+        count: usize,
+        priming: usize,
+        session: AnalysisSession,
+    }
+
+    // The same 48 kHz synthetic stereo bursts and isolated impulses. AudioToolbox
+    // -f mp4f -d aacl@48000#<length> -b 96000 or aace@48000#<length> -b 64000.
+    // These ELD streams have an edit of N/2 + 33 samples. Use the actual edit,
+    // never a hard-coded nominal codec delay.
+    fn low_delay_streams() -> impl Iterator<Item = LowDelayStream> {
         [
             (
+                Ld,
                 "aac-ld.mp4",
                 512,
                 48,
+                512,
                 include_bytes!("../tests/aac-ld.mp4").as_slice(),
             ),
             (
+                Ld,
                 "aac-ld-480.mp4",
                 480,
                 51,
+                480,
                 include_bytes!("../tests/aac-ld-480.mp4").as_slice(),
+            ),
+            (
+                Eld,
+                "aac-eld-512.mp4",
+                512,
+                48,
+                289,
+                include_bytes!("../tests/aac-eld-512.mp4").as_slice(),
+            ),
+            (
+                Eld,
+                "aac-eld-480.mp4",
+                480,
+                51,
+                273,
+                include_bytes!("../tests/aac-eld-480.mp4").as_slice(),
             ),
         ]
         .into_iter()
-        .map(|(name, n, count, bytes)| {
-            let session =
-                analyzer_inputs::Inputs::from_bytes(name, Bytes::from_static(bytes), None).unwrap();
-            (name, n, count, session)
+        .map(|(profile, name, n, count, priming, bytes)| LowDelayStream {
+            profile,
+            name,
+            n,
+            count,
+            priming,
+            session: analyzer_inputs::Inputs::from_bytes(name, Bytes::from_static(bytes), None)
+                .unwrap(),
         })
     }
 
     #[test]
-    fn aac_ld_audio_edit_windows_match_pcm_seeks_and_field_offsets() {
+    fn aac_low_delay_audio_edit_windows_match_pcm_seeks_and_field_offsets() {
         use wire_codec::{BitHit, BitPos};
         let mut playback = AacDecoder::default();
         let mut seeking = AacDecoder::default();
-        for (name, n, count, session) in ld_streams() {
+        for LowDelayStream {
+            profile,
+            name,
+            n,
+            count,
+            priming,
+            session,
+        } in low_delay_streams()
+        {
             let mut decoded = Vec::new();
             let mut audible = Vec::new();
             for frame in session.frames.iter().filter(|f| f.kind == FrameKind::Audio) {
@@ -519,10 +566,14 @@ mod tests {
                     .audible_samples(frame.id, chunk.sample_rate)
                     .unwrap();
                 if decoded.is_empty() {
-                    assert!(range.is_empty(), "{name}: {range:?}");
+                    if priming == n {
+                        assert!(range.is_empty(), "{name}: {range:?}");
+                    } else {
+                        assert_eq!(range, priming..n, "{name}");
+                    }
                 }
                 if decoded.len() + 1 == count {
-                    assert_eq!(range, 0..24_000 - (count - 2) * n);
+                    assert_eq!(range, 0..24_000 + priming - (count - 1) * n, "{name}");
                 }
                 audible.extend_from_slice(&chunk.samples[range.start * 2..range.end * 2]);
                 assert_eq!(frame.sub_units.len(), 1);
@@ -533,14 +584,24 @@ mod tests {
             assert_eq!(decoded.len(), count);
             assert_eq!(audible.len(), 2 * 24_000);
             // Independent AudioToolbox LEF32 output after applying the MP4 edit.
-            for (sample, long, short) in [
-                (870, [-0.0107268, -0.0035053], [-0.0056259, 0.0029869]),
-                (2391, [-0.041421, 0.0404179], [-0.0611405, 0.0475281]),
-                (7654, [0.1884375, -0.0839693], [0.182301, -0.0861495]),
-                (13177, [0.2333107, -0.0831186], [0.239372, -0.0926147]),
-                (21346, [0.3008845, -0.0992205], [0.2965943, -0.1052229]),
-                (22782, [0.0174485, 0.0020555], [-0.00147, -0.0012771]),
-            ] {
+            for (sample, long, short) in match profile {
+                Ld => [
+                    (870, [-0.0107268, -0.0035053], [-0.0056259, 0.0029869]),
+                    (2391, [-0.041421, 0.0404179], [-0.0611405, 0.0475281]),
+                    (7654, [0.1884375, -0.0839693], [0.182301, -0.0861495]),
+                    (13177, [0.2333107, -0.0831186], [0.239372, -0.0926147]),
+                    (21346, [0.3008845, -0.0992205], [0.2965943, -0.1052229]),
+                    (22782, [0.0174485, 0.0020555], [-0.00147, -0.0012771]),
+                ],
+                Eld => [
+                    (870, [0.0053751, 0.0032538], [-0.004536, -0.0006512]),
+                    (2391, [-0.0453168, 0.0431499], [-0.0453928, 0.0478106]),
+                    (7654, [0.1842661, -0.0859987], [0.1920358, -0.0745722]),
+                    (13177, [0.2141915, -0.0912065], [0.200169, -0.0760491]),
+                    (21346, [0.2979024, -0.0713102], [0.296731, -0.0905663]),
+                    (22782, [0.0108536, -0.029318], [-0.0149752, -0.0108315]),
+                ],
+            } {
                 let expected = if n == 512 { long } else { short };
                 for (channel, value) in expected.into_iter().enumerate() {
                     assert!(
@@ -559,10 +620,39 @@ mod tests {
                         .unwrap()
                         .fields
                         .iter()
-                        .any(|(name, value)| *name == "Object type" && value == "AAC-LD")
+                        .any(|(name, value)| *name == "Object type"
+                            && value
+                                == match profile {
+                                    Ld => "AAC-LD",
+                                    Eld => "AAC-ELD",
+                                })
                 );
                 let view = audio::expanded_unit(&session, *id);
                 assert!(view.tree.find_by_path("id_syn_ele").is_none());
+                if profile == Eld {
+                    for absent in [
+                        "element_instance_tag",
+                        "common_window",
+                        "window_shape",
+                        "window_sequence",
+                        "predictor_data_present",
+                        "pulse_data_present",
+                        "gain_control_data_present",
+                    ] {
+                        assert!(view.tree.find_by_path(absent).is_none(), "{absent}");
+                    }
+                    let max = view.tree.find_by_path("ics_info.max_sfb").unwrap();
+                    assert_eq!(
+                        (max.span.start, max.span.end),
+                        (BitPos::new(0, 0), BitPos::new(0, 6))
+                    );
+                    let mask = view.tree.find_by_path("ms_mask_present").unwrap();
+                    assert_eq!(
+                        view.tree.node_at_bit(BitPos::new(0, 6)),
+                        BitHit::Node(mask.id)
+                    );
+                    continue;
+                }
                 let tag = view
                     .tree
                     .find_by_path("channel_pair_element.element_instance_tag")
@@ -591,11 +681,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an independent FFmpeg AAC-LD decoder"]
-    fn aac_ld_pcm_matches_ffmpeg_including_priming_and_padding() {
+    #[ignore = "requires independent FFmpeg AAC-LD and AAC-ELD decoders"]
+    fn aac_low_delay_pcm_matches_ffmpeg_including_priming_and_padding() {
         // FFmpeg's LD filterbank uses a 512-line transform even for a
         // 480-line stream. Use the AudioToolbox references above for 480.
-        for (name, n, count, session) in ld_streams().filter(|(_, n, _, _)| *n == 512) {
+        for LowDelayStream {
+            name,
+            n,
+            count,
+            session,
+            ..
+        } in low_delay_streams().filter(|s| s.profile == Eld || s.n == 512)
+        {
             let reference = std::process::Command::new("ffmpeg")
                 .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"))
                 .args([
@@ -803,6 +900,36 @@ mod tests {
                 DiagnosticReport::capture(&error).code(),
                 "aac.unsupported_tool"
             );
+        }
+    }
+
+    #[test]
+    fn eld_follows_the_initial_gain_and_the_unaligned_common_header() {
+        use analyzer_playback::AudioChannels;
+        // Centre gain and empty ICS, then the implicit common-window pair.
+        let data = [0x64, 0x00, 0x00, 0xc8, 0x64, 0x00];
+        let session = configured_flv(&[0xf8, 0xe6, 0x60, 0], [data.as_slice()]);
+        let probe = decode(&session, FrameId(1)).probe.unwrap();
+        let origin = session.sample_ranges(&session.frames[1])[0].start as u64 * 8;
+        assert_eq!(probe.sources.len(), 1);
+        assert_eq!(probe.sources[0].bits, origin..origin + 8);
+        assert!(
+            probe
+                .fields
+                .iter()
+                .any(|(field, value)| *field == "First element" && value == "SCE")
+        );
+        for (channel, bits) in [(0, 15..23), (1, 15..23), (2, 0..15)] {
+            let region = probe
+                .regions
+                .iter()
+                .find(|r| r.channels == AudioChannels::Output(channel))
+                .unwrap();
+            assert_eq!(
+                region.sources[0].bits,
+                origin + bits.start..origin + bits.end
+            );
+            assert!(region.sources.iter().all(|source| !source.bits.is_empty()));
         }
     }
 

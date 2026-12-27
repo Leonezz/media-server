@@ -10,6 +10,7 @@ use super::{AacCoreConfig, DecodeError, Element, Input};
 use crate::decode::{
     BandEvidence, ChannelEvidence, StereoBand, WindowSequence, WindowShape, bands::Bands, huffman,
 };
+use crate::raw_data_block::{LowDelayProfile, MsMask};
 
 #[derive(Clone, Copy, wire_codec::InspectLabel)]
 #[inspect(table = "aac.window_shape", spec = media_standards::ISO_14496_3_2019, clause = "4.5.2")]
@@ -85,6 +86,7 @@ struct LowDelayWindow {
 )]
 #[wire_transient(
     ms_mask_present,
+    values = MsMask,
     clause = "4.6.8",
     constraint = "4.6.8",
     note = "0=none, 1=per-band mask follows, 2=all bands use M/S, 3=reserved.",
@@ -249,7 +251,7 @@ pub(super) struct WindowInfo {
     bands: Bands,
     max_sfb: usize,
     groups: Vec<u8>,
-    ms_mode: u8,
+    ms_mode: MsMask,
     mask: Vec<bool>,
 }
 
@@ -262,42 +264,47 @@ impl WindowInfo {
         use WindowSequence::{EightShort, LongStart, LongStop, OnlyLong};
         let f = &Fields::F;
         b.scope(f.ics_info, |b| {
-            let start = input.pos;
-            if input.flag(b, f.ics_reserved_bit)? {
-                return Err(input.invalid(b, f.ics_reserved_bit, start, 1));
-            }
-            let sequence = input.labeled(
-                b,
-                f.window_sequence,
-                2,
-                &[OnlyLong, LongStart, EightShort, LongStop],
-            )?;
-            let shape = if config.is_low_delay() {
-                if sequence != OnlyLong {
-                    return Err(input.invalid(b, f.window_sequence, start + 1, sequence as u8));
-                }
-                let window = LowDelayWindow {
-                    window_shape: input.labeled(
-                        b,
-                        LowDelayWindow::F.window_shape,
-                        1,
-                        &[LdShape::Sine, LdShape::LowOverlap],
-                    )?,
-                };
-                match window.window_shape {
-                    LdShape::Sine => WindowShape::Sine,
-                    LdShape::LowOverlap => WindowShape::LowOverlap,
-                }
+            let (sequence, shape) = if config.low_delay() == Some(LowDelayProfile::Eld) {
+                (OnlyLong, WindowShape::Eld)
             } else {
-                match input.labeled(
-                    b,
-                    f.window_shape,
-                    1,
-                    &[LcShape::Sine, LcShape::KaiserBessel],
-                )? {
-                    LcShape::Sine => WindowShape::Sine,
-                    LcShape::KaiserBessel => WindowShape::KaiserBessel,
+                let start = input.pos;
+                if input.flag(b, f.ics_reserved_bit)? {
+                    return Err(input.invalid(b, f.ics_reserved_bit, start, 1));
                 }
+                let sequence = input.labeled(
+                    b,
+                    f.window_sequence,
+                    2,
+                    &[OnlyLong, LongStart, EightShort, LongStop],
+                )?;
+                let shape = if config.low_delay() == Some(LowDelayProfile::Ld) {
+                    if sequence != OnlyLong {
+                        return Err(input.invalid(b, f.window_sequence, start + 1, sequence as u8));
+                    }
+                    let window = LowDelayWindow {
+                        window_shape: input.labeled(
+                            b,
+                            LowDelayWindow::F.window_shape,
+                            1,
+                            &[LdShape::Sine, LdShape::LowOverlap],
+                        )?,
+                    };
+                    match window.window_shape {
+                        LdShape::Sine => WindowShape::Sine,
+                        LdShape::LowOverlap => WindowShape::LowOverlap,
+                    }
+                } else {
+                    match input.labeled(
+                        b,
+                        f.window_shape,
+                        1,
+                        &[LcShape::Sine, LcShape::KaiserBessel],
+                    )? {
+                        LcShape::Sine => WindowShape::Sine,
+                        LcShape::KaiserBessel => WindowShape::KaiserBessel,
+                    }
+                };
+                (sequence, shape)
             };
             let short = sequence == EightShort;
             let bands = Bands::new(config, short);
@@ -316,8 +323,10 @@ impl WindowInfo {
                         *groups.last_mut().expect("first group") += 1;
                     }
                 }
-            } else if input.flag(b, f.predictor_data_present)? {
-                if config.is_low_delay() {
+            } else if config.low_delay() != Some(LowDelayProfile::Eld)
+                && input.flag(b, f.predictor_data_present)?
+            {
+                if config.low_delay() == Some(LowDelayProfile::Ld) {
                     return Err(b.field_error(
                         f.predictor_data_present,
                         DecodeError::Unsupported {
@@ -334,7 +343,7 @@ impl WindowInfo {
                 bands,
                 max_sfb: usize::from(max_sfb),
                 groups,
-                ms_mode: 0,
+                ms_mode: MsMask::None,
                 mask: Vec::new(),
             })
         })
@@ -347,23 +356,26 @@ impl WindowInfo {
     ) -> Result<Self, DecodeError> {
         let mut info = Self::read(b, input, config)?;
         let f = &Fields::F;
-        info.ms_mode = input.read(b, f.ms_mask_present, 2)?;
-        match info.ms_mode {
-            0 | 2 => {}
-            1 => {
-                for i in 0..info.groups.len() * info.max_sfb {
-                    let flag =
-                        b.scope_indexed(f.ms_mask, i as u32, |b| input.flag(b, f.ms_used))?;
-                    info.mask.push(flag);
-                }
+        input.reserve(b, f.ms_mask_present, 2)?;
+        info.ms_mode = b.try_map_bits(f.ms_mask_present, 2, |value| {
+            MsMask::try_from(value as u8).map_err(|_| DecodeError::Invalid {
+                field: f.ms_mask_present.descriptor().name,
+                bit: input.pos,
+                value: value as i64,
+            })
+        })?;
+        input.pos += 2;
+        if info.ms_mode == MsMask::PerBand {
+            for i in 0..info.groups.len() * info.max_sfb {
+                let flag = b.scope_indexed(f.ms_mask, i as u32, |b| input.flag(b, f.ms_used))?;
+                info.mask.push(flag);
             }
-            value => return Err(input.invalid(b, f.ms_mask_present, input.pos - 2, value)),
         }
         Ok(info)
     }
 
     fn ms_used(&self, index: usize) -> bool {
-        self.ms_mode == 2 || (self.ms_mode == 1 && self.mask[index])
+        self.ms_mode == MsMask::All || (self.ms_mode == MsMask::PerBand && self.mask[index])
     }
 
     fn sections(
@@ -573,7 +585,9 @@ pub(super) fn decode(
     b.scope(f.scale_factor_data, |b| {
         scalefactors(b, input, global_gain, &mut scales, info.max_sfb)
     })?;
-    let pulses = if input.flag(b, f.pulse_data_present)? {
+    let pulses = if config.low_delay() != Some(LowDelayProfile::Eld)
+        && input.flag(b, f.pulse_data_present)?
+    {
         if info.sequence == WindowSequence::EightShort {
             return Err(input.invalid(b, f.pulse_data_present, input.pos - 1, 1));
         }
@@ -584,7 +598,9 @@ pub(super) fn decode(
     let tns_present = input.flag(b, f.tns_data_present)?;
     // In an error-resilient stream the presence flags are grouped
     // together before the TNS payload (individual_channel_stream()).
-    if config.is_low_delay() && input.flag(b, f.gain_control_data_present)? {
+    if config.low_delay() == Some(LowDelayProfile::Ld)
+        && input.flag(b, f.gain_control_data_present)?
+    {
         return Err(input.invalid(b, f.gain_control_data_present, input.pos - 1, 1));
     }
     let tns_filters = if tns_present {
@@ -592,7 +608,7 @@ pub(super) fn decode(
     } else {
         Vec::new()
     };
-    if !config.is_low_delay() && input.flag(b, f.gain_control_data_present)? {
+    if config.low_delay().is_none() && input.flag(b, f.gain_control_data_present)? {
         return Err(input.invalid(b, f.gain_control_data_present, input.pos - 1, 1));
     }
     let mut quantized = vec![0; config.samples_per_frame()];
