@@ -6,7 +6,7 @@ use analyzer_core::{
 };
 use analyzer_playback::{
     AudioAnalysis, AudioChannels, AudioContext, AudioCursor, AudioDecoder, AudioOrigin,
-    AudioProgram, AudioRegion, DecodedAudioChunk, frame::measured_ranges,
+    AudioProgram, AudioRegion, AudioTerm, DecodedAudioChunk, frame::measured_ranges,
 };
 use analyzer_runtime::context::{analyze_audio_context, bin_samples, decode_audio_interval};
 use serde_json::{Value, json};
@@ -114,6 +114,10 @@ fn sources(origins: &[AudioOrigin]) -> Vec<Value> {
         .collect()
 }
 
+fn contribution(term: &AudioTerm<f64>) -> Value {
+    json!({"value":term.value, "sources":sources(&term.sources)})
+}
+
 fn region(index: usize, region: &AudioRegion, series: bool) -> Value {
     let channels = match &region.channels {
         AudioChannels::Output(i) => json!({"kind":"output","outputs":[i]}),
@@ -190,6 +194,13 @@ fn measure(q: &Request, a: &AudioAnalysis, report: &mut Report) -> Result<(), Pr
                 "sources":sources(&probe.sources),"region_count":probe.regions.len(),
                 "truncated":probe.truncated,
                 "synthesis":synthesis.map(|s| json!({"transform":s.transform,"history":s.history}))});
+            if let Some(window) = page.window {
+                report.data["probe"]["synthesis"]["overlap"] = json!({
+                    "channel":window.channel, "first_sample":window.first_sample,
+                    "current":contribution(&window.current),
+                    "previous":window.previous.as_ref().map(contribution),
+                });
+            }
         } else {
             report.partial(json!({"code":"not_captured","operation":"audio_regions"}));
         }

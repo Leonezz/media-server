@@ -14,8 +14,8 @@ use ratatui::{
 use analyzer_app::{AppCommand, AudioPlot, SessionState, StageDataKind};
 use analyzer_core::{EntityAnchor, SourceId, TrackKind};
 use analyzer_playback::{
-    AudioAnalysis, AudioOrigin, AudioRegion, AudioSynthesis, ChannelAnalysis, DecodeError,
-    frame::measured_ranges,
+    AudioAnalysis, AudioOrigin, AudioRegion, AudioSynthesis, AudioWindow, ChannelAnalysis,
+    DecodeError, frame::measured_ranges,
 };
 use analyzer_runtime::{
     context::bin_samples,
@@ -545,6 +545,17 @@ impl Audio {
                 rows.push(label(synthesis.transform).into());
                 rows.push(label(synthesis.history).into());
             }
+            if let Some(window) = &evidence.window {
+                rows.push(
+                    format!("Current block {}", pcm_level(window.current.value as f32)).into(),
+                );
+                rows.push(match &window.previous {
+                    Some(term) => {
+                        format!("Synthesis history {}", pcm_level(term.value as f32)).into()
+                    }
+                    None => Line::styled("No previous window", DIM),
+                });
+            }
             if evidence.regions.is_empty() && view.sample.is_some() {
                 rows.push(Line::styled("No region for sample", DIM));
             }
@@ -584,17 +595,18 @@ impl Audio {
     }
 }
 
-struct Origin<'a> {
-    origin: &'a AudioOrigin,
+struct Origin {
+    origin: AudioOrigin,
     kind: &'static str,
 }
 
 #[derive(Default)]
 struct Evidence<'a> {
-    origins: Vec<Origin<'a>>,
+    origins: Vec<Origin>,
     regions: Vec<&'a AudioRegion>,
     partial: bool,
     synthesis: Option<AudioSynthesis>,
+    window: Option<AudioWindow<f64>>,
     limited: bool,
 }
 
@@ -610,6 +622,13 @@ impl<'a> Evidence<'a> {
             .region_page(Some(view.channel), view.sample, 0, MAX_REGIONS);
         evidence.partial = page.partial;
         evidence.synthesis = page.synthesis;
+        if let Some(window) = page.window {
+            evidence.push(&window.current.sources, "Current block");
+            if let Some(term) = &window.previous {
+                evidence.push(&term.sources, "Synthesis history");
+            }
+            evidence.window = Some(window);
+        }
         if view.sample.is_some() {
             evidence.limited |= page.next_cursor.is_some();
             for index in page.indices {
@@ -617,14 +636,21 @@ impl<'a> Evidence<'a> {
                 evidence.limited |=
                     region.fields.len() > MAX_FIELDS || region.series.len() > MAX_SERIES;
                 evidence.regions.push(region);
-                evidence.push(&region.sources, "Region");
+                if !evidence.window.as_ref().is_some_and(|w| {
+                    region
+                        .sources
+                        .iter()
+                        .all(|src| w.current.sources.iter().any(|part| part.covers(src)))
+                }) {
+                    evidence.push(&region.sources, "Region");
+                }
             }
         }
         evidence.push(&probe.sources, "Frame");
         evidence
     }
 
-    fn push(&mut self, sources: &'a [AudioOrigin], kind: &'static str) {
+    fn push(&mut self, sources: &[AudioOrigin], kind: &'static str) {
         let remaining = MAX_ORIGINS - self.origins.len();
         self.limited |= sources.len() > remaining;
         self.origins.extend(
@@ -632,6 +658,7 @@ impl<'a> Evidence<'a> {
                 .iter()
                 .take(remaining)
                 .filter(|source| !source.bits.is_empty())
+                .cloned()
                 .map(|origin| Origin { origin, kind }),
         );
     }

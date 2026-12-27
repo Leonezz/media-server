@@ -207,7 +207,9 @@ fn changing_maps_or_removing_a_dependent_does_not_reuse_stale_tails() {
     let mut decoder = complete(0);
     decoder.decode_pcm(&unit, None).unwrap();
     for next in [&changed[..], &unit] {
-        let pcm = decoder.decode_pcm(next, None).unwrap();
+        let pcm = decoder.decode(next, None).unwrap();
+        assert!(pcm.frames[0].blocks[0].previous.is_some());
+        assert!(pcm.frames[1].blocks[0].previous.is_none());
         let cold = complete(0).decode_pcm(next, None).unwrap();
         assert!(
             pcm.samples
@@ -234,7 +236,18 @@ fn simultaneous_short_frames_replace_channels_without_double_counting() {
     let out = decoder.decode(&packet, None).unwrap();
     assert_eq!(out.channels, [Channel::FrontCenter, Channel::TopCenter]);
     assert_eq!(out.samples, vec![0.; 1536 * 2]);
+    // Even a measured zero has an origin. Simultaneous streams advance
+    // independently across the 1, 2 and 3 block groups of this packet.
+    let warm = complete(0).decode(ENHANCED, None).unwrap();
+    let last = warm.frames[0].blocks.last().unwrap();
+    let mut origins = [Some(last.start_bit..last.end_bit), None, None];
     for group in out.frames.as_chunks::<3>().0 {
+        for (slot, frame) in group.iter().enumerate() {
+            for block in &frame.blocks {
+                assert_eq!(block.previous, origins[slot]);
+                origins[slot] = Some(block.start_bit..block.end_bit);
+            }
+        }
         assert_eq!(group[0].output_channels, [None]);
         assert_eq!(group[1].output_channels, [Some(0)]);
         assert_eq!(group[2].output_channels, [Some(1)]);

@@ -861,6 +861,7 @@ pub(super) fn build(
     let probe = AudioProbe {
         title: "AAC",
         truncated: false,
+        windows: Vec::new(),
         synthesis: Some(AudioSynthesis {
             transform: if matches!(decoded.profile, OutputProfile::EldMps(_)) {
                 "Inverse low-delay MDCT, asymmetric overlap-add, spatial mixing and stereo QMF synthesis"

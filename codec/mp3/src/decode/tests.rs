@@ -139,6 +139,33 @@ fn unaligned_channel_boundaries_and_cross_frame_huffman_codes() {
 }
 
 #[test]
+fn measured_overlap_stops_after_fifteen_old_filter_slots() {
+    use super::GranuleWindow;
+    let input = stereo(0, 4, 1);
+    let mut decoder = Decoder::new();
+    let (out, terms) = decoder.decode_measured(&input).unwrap();
+    assert_eq!(terms.len(), 4);
+    for (info, part) in out.channels.iter().zip(&terms) {
+        for n in 0..GranuleWindow::SAMPLES {
+            let i = (usize::from(info.granule) * GranuleWindow::SAMPLES + n) * 2
+                + usize::from(info.channel);
+            assert_eq!((part.current[n] + part.history[n]) as f32, out.pcm[i]);
+        }
+    }
+    // Granule 1 of this fixture has no coded spectrum, so only the
+    // granule 0 tail can still occupy the filter at the next frame.
+    assert!(terms[2].current.iter().all(|&v| v == 0.));
+    let (_, next) = decoder.decode_measured(&input).unwrap();
+    assert_eq!(terms[0].current, next[0].current);
+    assert!(next[0].history[..480].iter().any(|&v| v != 0.));
+    assert!(next[0].history[480..].iter().all(|&v| v == 0.));
+    decoder.reset();
+    decoder.prime(&input).unwrap();
+    let (_, primed) = decoder.decode_measured(&input).unwrap();
+    assert_eq!(primed, terms);
+}
+
+#[test]
 fn corruption_does_not_advance_reservoir_or_overlap() {
     let mut decoder = Decoder::new();
     decoder.decode(&stereo(0, 4, 1)).unwrap();
@@ -320,6 +347,7 @@ fn low_rate_window_switching_matches_reference_and_independent_seek() {
         .map(|s| Mp3Frame::decode_exact(s.as_slice()).unwrap())
         .collect();
     let mut sequential = Decoder::new();
+    let mut measured = Decoder::new();
     let mut last = vec![];
     let offsets = [0, 65, 172, 235, 318, 446, 514, 575];
     #[rustfmt::skip]
@@ -331,7 +359,18 @@ fn low_rate_window_switching_matches_reference_and_independent_seek() {
     ];
     for (i, frame) in frames.iter().enumerate() {
         let decoded = sequential.decode_inspected(frame).unwrap();
+        let (observed, terms) = measured.decode_measured(frame).unwrap();
+        assert_eq!(observed.pcm, decoded.pcm);
+        assert_eq!(terms.len(), 1);
         assert_eq!(decoded.pcm.len(), 576);
+        for (n, &pcm) in decoded.pcm.iter().enumerate() {
+            assert_eq!(
+                (terms[0].current[n] + terms[0].history[n]) as f32,
+                pcm,
+                "frame {i}, sample {n}"
+            );
+        }
+        assert_eq!(terms[0].history.iter().all(|&v| v == 0.), i == 0);
         assert_eq!(decoded.channels.len(), 1);
         let e = &decoded.channels[0];
         assert_eq!(

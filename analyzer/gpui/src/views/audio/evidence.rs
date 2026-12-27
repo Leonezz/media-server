@@ -5,9 +5,9 @@ use std::{ops::Range, sync::Arc};
 
 use analyzer_app::{AnalysisView, AppCommand, AudioScope, StageDataKind};
 use analyzer_core::{FrameId, SourceId};
-use analyzer_playback::{AudioAnalysis, AudioOrigin, AudioProbe, AudioSynthesis};
+use analyzer_playback::{AudioAnalysis, AudioOrigin, AudioProbe, AudioSynthesis, AudioWindow};
 use gpui::{
-    App, Div, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    App, Div, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -38,6 +38,7 @@ struct Evidence {
     selected: Vec<usize>,
     partial: bool,
     synthesis: Option<AudioSynthesis>,
+    window: Option<AudioWindow<f64>>,
     sample: Option<usize>,
     ranges: Vec<Range<usize>>,
     samples: usize,
@@ -77,16 +78,21 @@ impl Evidence {
         }
         ranges.sort_unstable_by_key(|r| (r.start, r.end));
         ranges.dedup();
-        let (selected, partial, synthesis) = if sample.is_some() {
+        let (selected, partial, synthesis, window) = if sample.is_some() {
             let page = analysis.region_page(Some(channel), sample, 0, limit);
-            (page.indices, page.partial, page.synthesis)
+            (page.indices, page.partial, page.synthesis, page.window)
         } else {
             let first = visible
                 .iter()
                 .copied()
                 .filter(|&i| ranges.first() == Some(&probe.regions[i].samples))
                 .collect();
-            (first, frame_page.partial, frame_page.synthesis)
+            (
+                first,
+                frame_page.partial,
+                frame_page.synthesis,
+                frame_page.window,
+            )
         };
         Some(Self {
             channel,
@@ -94,6 +100,7 @@ impl Evidence {
             selected,
             partial,
             synthesis,
+            window,
             source,
             frame,
             probe,
@@ -245,13 +252,12 @@ impl Evidence {
         })
     }
 
-    fn sources(self: &Arc<Self>, services: &AppServices, sources: &[AudioOrigin]) -> Div {
+    fn source_actions(self: &Arc<Self>, services: &AppServices, sources: &[AudioOrigin]) -> Div {
         let mut list = div().flex_none().flex().flex_col().w_full();
         // Fragment order is meaningful. Adjacent physical addresses can also
         // have different owners, so keep each source as an independent action.
-        let parts: Vec<_> = physical_sources(sources).collect();
-        let count = parts.len();
-        for (index, src) in parts.into_iter().enumerate() {
+        let count = physical_sources(sources).count();
+        for (index, src) in physical_sources(sources).enumerate() {
             let mut caption = t!(
                 "audio_origin",
                 frame = src.frame_id.0,
@@ -284,6 +290,23 @@ impl Evidence {
             );
         }
         list
+    }
+
+    fn sources(self: &Arc<Self>, services: &AppServices, group: SourceGroup) -> Div {
+        let rows = SourceRows {
+            evidence: self.clone(),
+            services: services.clone(),
+            group,
+        };
+        match rows.group.folded_count(&self.probe) {
+            Some(count) => stack().child(disclosure(
+                rows.group.id(),
+                t!("audio_source_ranges"),
+                count.to_string(),
+                rows,
+            )),
+            None => stack().child(rows),
+        }
     }
 
     fn details(self: &Arc<Self>, services: &AppServices, layout: InspectorLayout) -> Div {
@@ -332,6 +355,39 @@ impl Evidence {
                 .child(note(synthesis.transform))
                 .child(note(synthesis.history));
         }
+        if let Some(window) = &self.window {
+            use super::waveform::pcm_level;
+            summary = summary.child(
+                stack()
+                    .id("audio-window-current")
+                    .child(note(
+                        t!(
+                            "audio_window_current",
+                            value = pcm_level(window.current.value as f32)
+                        )
+                        .into_owned(),
+                    ))
+                    .child(self.sources(
+                        services,
+                        SourceGroup::Current(window.current.sources.clone()),
+                    )),
+            );
+            summary = match &window.previous {
+                Some(term) => summary.child(
+                    stack()
+                        .id("audio-window-previous")
+                        .child(note(
+                            t!(
+                                "audio_window_previous",
+                                value = pcm_level(term.value as f32)
+                            )
+                            .into_owned(),
+                        ))
+                        .child(self.sources(services, SourceGroup::Previous(term.sources.clone()))),
+                ),
+                None => summary.child(note(t!("audio_window_reset"))),
+            };
+        }
         panel = panel.child(summary);
         let (summaries, measured) = self.regions();
         let has_region = !summaries.is_empty() || !measured.is_empty();
@@ -353,7 +409,7 @@ impl Evidence {
                 .when(!self.probe.fields.is_empty(), |el| {
                     el.child(facts(layout, self.probe.fields.iter().cloned()))
                 })
-                .child(self.sources(services, &self.probe.sources));
+                .child(self.sources(services, SourceGroup::Frame));
             if has_region {
                 panel = panel.child(disclosure(
                     "audio-frame-fields",
@@ -414,7 +470,55 @@ impl Evidence {
         if !region.fields.is_empty() {
             section = section.child(facts(layout, region.fields.iter().cloned()));
         }
-        section.child(self.sources(services, &region.sources))
+        section.child(self.sources(services, SourceGroup::Region(i)))
+    }
+}
+
+/// Retain window slices or an index into the immutable probe. A collapsed
+/// section never copies a reservoir or builds a navigation action per fragment.
+enum SourceGroup {
+    Current(Arc<[AudioOrigin]>),
+    Previous(Arc<[AudioOrigin]>),
+    Region(usize),
+    Frame,
+}
+
+impl SourceGroup {
+    fn id(&self) -> ElementId {
+        match self {
+            Self::Current(_) => "audio-current-sources".into(),
+            Self::Previous(_) => "audio-history-sources".into(),
+            Self::Region(i) => ("audio-region-sources", *i).into(),
+            Self::Frame => "audio-frame-sources".into(),
+        }
+    }
+
+    fn origins<'a>(&'a self, probe: &'a AudioProbe) -> &'a [AudioOrigin] {
+        match self {
+            Self::Current(origins) | Self::Previous(origins) => origins,
+            Self::Region(i) => &probe.regions[*i].sources,
+            Self::Frame => &probe.sources,
+        }
+    }
+
+    fn folded_count(&self, probe: &AudioProbe) -> Option<usize> {
+        const MAX_INLINE: usize = 8;
+        let count = physical_sources(self.origins(probe)).count();
+        (count > MAX_INLINE).then_some(count)
+    }
+}
+
+#[derive(IntoElement)]
+struct SourceRows {
+    evidence: Arc<Evidence>,
+    services: AppServices,
+    group: SourceGroup,
+}
+
+impl RenderOnce for SourceRows {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.evidence
+            .source_actions(&self.services, self.group.origins(&self.evidence.probe))
     }
 }
 
@@ -572,6 +676,7 @@ mod tests {
                 title: "Time measurements",
                 truncated: false,
                 synthesis: None,
+                windows: Vec::new(),
                 fields: Vec::new(),
                 regions: vec![
                     region("second", 576..1152),
@@ -810,7 +915,15 @@ mod tests {
         assert!(evidence.probe.sources.len() >= 2);
         assert!(evidence.probe.sources.iter().any(|p| p.frame_id < frame));
         store.engine.reduce(AppCommand::SetAudioSample(Some(503)));
-        for part in physical_sources(&evidence.probe.sources) {
+        let window = evidence.window.as_ref().unwrap();
+        let history = &window.previous.as_ref().unwrap().sources;
+        assert_eq!(window.first_sample, 480);
+        assert_eq!(window.current.sources[0].frame_id, frame);
+        assert!(history[0].frame_id < frame);
+        for part in physical_sources(&evidence.probe.sources)
+            .chain(physical_sources(&window.current.sources))
+            .chain(physical_sources(history))
+        {
             let byte = (part.bits.start / 8) as usize;
             let owner = part.frame_id;
             store.engine.reduce(AppCommand::RevealAudioSource(part));
@@ -935,6 +1048,17 @@ mod tests {
             assert_eq!(summary.len(), 1);
             let origin = evidence.probe.regions[summary[0]].sources[0].clone();
             assert_eq!(origin.frame_id, frame);
+            let window = evidence.window.as_ref().unwrap();
+            assert_eq!(
+                window.current.sources.as_ref(),
+                std::slice::from_ref(&origin)
+            );
+            assert_eq!(window.first_sample, block * 256);
+            if block > 0 {
+                let previous = window.previous.as_ref().unwrap();
+                assert_eq!(previous.sources[0].bits.end, origin.bits.start);
+                assert_eq!(previous.sources[0].frame_id, frame);
+            }
             let byte = (origin.bits.start / 8) as usize;
             store
                 .engine
@@ -967,6 +1091,13 @@ mod tests {
                     Some(block * 256),
                 )
                 .unwrap();
+                let window = channel_view.window.as_ref().unwrap();
+                assert_eq!(window.channel, i);
+                assert_eq!(
+                    (window.current.value + window.previous.as_ref().map_or(0., |p| p.value))
+                        as f32,
+                    analysis.sample(i, block * 256).unwrap()
+                );
                 let (_, measured) = channel_view.regions();
                 assert_eq!(
                     measured
@@ -1056,6 +1187,37 @@ mod tests {
             frame_id: FrameId(frame),
             bits,
         };
+        let mut long: Vec<_> = (0..8).map(|n| part(n, 0..8)).collect();
+        long.push(part(8, 20..20));
+        let mut audio = frame();
+        let probe = Arc::make_mut(audio.probe.as_mut().unwrap());
+        probe.sources = long.clone();
+        assert_eq!(SourceGroup::Frame.folded_count(probe), None);
+        long.extend((9..130).map(|n| part(n, 24..32)));
+        probe.sources = long.clone();
+        probe.regions[0].sources = long.clone();
+        probe.regions[1].sources = long.iter().rev().cloned().collect();
+        let groups = [
+            SourceGroup::Current(long.clone().into()),
+            SourceGroup::Previous(long.clone().into()),
+            SourceGroup::Region(0),
+            SourceGroup::Region(1),
+            SourceGroup::Frame,
+        ];
+        for (i, group) in groups.iter().enumerate() {
+            assert!(groups[..i].iter().all(|other| group.id() != other.id()));
+            assert_eq!(group.folded_count(probe), Some(129));
+            let mut expected = long.clone();
+            expected.remove(8);
+            if matches!(group, SourceGroup::Region(1)) {
+                expected.reverse();
+            }
+            assert_eq!(
+                physical_sources(group.origins(probe)).collect::<Vec<_>>(),
+                expected
+            );
+        }
+
         let fragments = [
             part(4, 157..173),
             part(4, 192..193),

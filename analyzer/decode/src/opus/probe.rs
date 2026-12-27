@@ -601,6 +601,7 @@ pub(super) fn build(
     Ok(AudioProbe {
         title: "Opus",
         truncated: packet.omitted_frames > 0 || packet.missing.len() > super::MAX_FRAME_DETAILS,
+        windows: Vec::new(),
         synthesis: Some(AudioSynthesis {
             transform: "SILK prediction and/or CELT inverse MDCT according to the frame mode",
             history: "Predictor, overlap and transition state can depend on earlier frames of this stream. Lost frames reset its history.",

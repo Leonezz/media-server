@@ -263,6 +263,63 @@ fn long_pcm_is_windowed_and_a_page_can_follow_the_pinned_sample() {
 }
 
 #[test]
+fn overlap_terms_open_different_records_and_return_to_the_pinned_sample() {
+    let bytes = include_bytes!("../../../decode/tests/programs.eac3").as_slice();
+    let session = Inputs::from_bytes("programs.eac3", bytes.into(), None).unwrap();
+    let frame = FrameId(1);
+    let analysis = analyzer_decode::playback()
+        .audio()
+        .decode_audio(&session, frame)
+        .unwrap()
+        .analysis();
+    let window = analysis
+        .region_page(Some(0), Some(16), 0, 1)
+        .window
+        .unwrap();
+    let previous = window.previous.unwrap();
+    let (mut engine, result) = engine(session, frame, analysis);
+    engine.reduce(AppCommand::SetAudioSample(Some(16)));
+    let tab = engine.active_tab();
+    let mut ui = Audio::default();
+    let detail = screen(&mut ui, tab, Some(&result), true, 100, 64);
+    assert!(
+        detail.contains(&format!(
+            "Current block {}",
+            pcm_level(window.current.value as f32)
+        )),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(&format!(
+            "Synthesis history {}",
+            pcm_level(previous.value as f32)
+        )),
+        "{detail}"
+    );
+    assert_eq!(
+        ui.key(Enter, tab, Some(&result), true),
+        Some(AppCommand::RevealAudioSource(
+            window.current.sources[0].clone()
+        ))
+    );
+    assert_eq!(ui.key(Right, tab, Some(&result), true), None);
+    let jump = ui.key(Enter, tab, Some(&result), true).unwrap();
+    assert_eq!(
+        jump,
+        AppCommand::RevealAudioSource(previous.sources[0].clone())
+    );
+    engine.reduce(jump);
+    assert_eq!(
+        engine.active_tab().selection.selected_frame,
+        Some(FrameId(0))
+    );
+    assert_eq!(engine.active_tab().analysis_view, AnalysisView::Bitstream);
+    engine.reduce(AppCommand::NavigateBack);
+    assert_eq!(engine.active_tab().selection.selected_frame, Some(frame));
+    assert_eq!(engine.active_tab().audio_focus.sample, Some(16));
+}
+
+#[test]
 fn mp3_reservoir_sources_reveal_the_actual_earlier_record_and_back_restores_the_sample() {
     let bytes = include_bytes!("../../../decode/tests/audio.mp4").as_slice();
     let session = Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
@@ -293,6 +350,20 @@ fn mp3_reservoir_sources_reveal_the_actual_earlier_record_and_back_restores_the_
         panic!("decoded MP3")
     };
     let evidence = Evidence::new(&view);
+    let window = evidence.window.as_ref().unwrap();
+    assert_eq!(window.first_sample, 480);
+    assert!(!evidence.origins.iter().any(|part| part.kind == "Region"));
+    assert_eq!(window.current.sources[0].frame_id, frame_id);
+    let history = &window.previous.as_ref().unwrap().sources;
+    assert!(history[0].frame_id < frame_id);
+    assert!(
+        evidence
+            .origins
+            .iter()
+            .filter(|part| part.kind == "Synthesis history")
+            .map(|part| &part.origin)
+            .eq(history.iter())
+    );
     let (index, part) = evidence
         .origins
         .iter()
