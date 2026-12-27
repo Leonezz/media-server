@@ -15,6 +15,7 @@ pub mod inspect;
 pub mod nalu;
 pub mod rfc4571;
 pub mod traits;
+pub mod vorbis;
 #[cfg(feature = "xml")]
 pub mod xml;
 

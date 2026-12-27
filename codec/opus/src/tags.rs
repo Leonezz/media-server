@@ -6,12 +6,13 @@ use std::{fmt, str::FromStr};
 use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect,
-    WireCodecError, WireDecode, WireEncode, WireInspect, WireSchema,
+    WireDecode, WireEncode, WireInspect, WireSchema,
+    vorbis::{self, CommentFields, CommentIssue, CommentLocation, NameAlphabet},
 };
-use yams_diagnostics::{Diagnostic, ResultExt, frame};
+use yams_diagnostics::{ContextError, Diagnostic, ResultExt, frame};
 
 use crate::{
-    errors::{CommentIssue, OpusCodecError, OpusCodecResult},
+    errors::{OpusCodecError, OpusCodecResult},
     head::Q7_8Db,
 };
 
@@ -23,14 +24,11 @@ pub const TAG_R128_TRACK_GAIN: &str = "R128_TRACK_GAIN";
 /// Normative RFC 7845 §5.2.1 album replay-gain tag key.
 pub const TAG_R128_ALBUM_GAIN: &str = "R128_ALBUM_GAIN";
 
-/// Maximum comment count accepted to prevent excessive allocation on malformed untrusted inputs.
-const MAX_COMMENT_COUNT: usize = 4_096;
-
 /// Validated Vorbis/Opus `FIELD=VALUE` user comment tag.
 ///
 /// Field names consist of printable ASCII `0x20..=0x7D` excluding `'='` (`0x3D`) and are
 /// compared case-insensitively per Vorbis Comment / RFC 7845 §5.2 rules.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
+#[derive(Clone, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "comment", spec = media_standards::RFC7845, syntax = "5.2")]
 #[wire_transient(
     delimiter,
@@ -43,10 +41,21 @@ pub struct OpusCommentTag {
     pub value: String,
 }
 
+impl fmt::Debug for OpusCommentTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpusCommentTag")
+            .field("field_bytes", &self.field.len())
+            .field("value_bytes", &self.value.len())
+            .finish()
+    }
+}
+
 impl OpusCommentTag {
     pub fn new(field: impl Into<String>, value: impl Into<String>) -> OpusCodecResult<Self> {
         let field = field.into();
-        validate_comment_field_name(&field)?;
+        NameAlphabet::Vorbis
+            .validate(&field)
+            .map_err(|issue| invalid_comment(field.len(), issue))?;
         Ok(Self {
             field,
             value: value.into(),
@@ -59,23 +68,8 @@ impl OpusCommentTag {
     }
 }
 
-fn validate_comment_field_name(field: &str) -> OpusCodecResult<()> {
-    if field.is_empty() {
-        return Err(OpusCodecError::InvalidCommentTag {
-            bytes: field.len(),
-            issue: CommentIssue::EmptyField,
-        });
-    }
-    if !field
-        .bytes()
-        .all(|b| (0x20..=0x7D).contains(&b) && b != b'=')
-    {
-        return Err(OpusCodecError::InvalidCommentTag {
-            bytes: field.len(),
-            issue: CommentIssue::InvalidField,
-        });
-    }
-    Ok(())
+fn invalid_comment(bytes: usize, issue: CommentIssue) -> OpusCodecError {
+    OpusCodecError::InvalidCommentTag { bytes, issue }
 }
 
 impl FromStr for OpusCommentTag {
@@ -92,21 +86,8 @@ impl TextInspect for OpusCommentTag {
 
     fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> OpusCodecResult<Self> {
         let f = &Self::F;
-        let input = c.remaining_str();
-        let (field, value) = input
-            .split_once('=')
-            .unwrap_or((input, &input[input.len()..]));
-        c.try_map_str(f.field, field, validate_comment_field_name)?;
-        let delimiter = &input[field.len()..input.len() - value.len()];
-        c.try_map_str(f.delimiter, delimiter, |d| {
-            if d.is_empty() {
-                return Err(OpusCodecError::InvalidCommentTag {
-                    bytes: input.len(),
-                    issue: CommentIssue::MissingDelimiter,
-                });
-            }
-            Ok(())
-        })?;
+        let (field, value) =
+            NameAlphabet::Vorbis.read_name(c, f.field, f.delimiter, invalid_comment)?;
         c.record_str(f.value, value);
         Ok(Self {
             field: field.to_owned(),
@@ -122,7 +103,7 @@ impl fmt::Display for OpusCommentTag {
 }
 
 /// Comment Header (`OpusTags`).
-#[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
+#[derive(Default, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "opus_tags", spec = media_standards::RFC7845, syntax = "5.2")]
 #[wire_transient(magic_signature, doc = "MUST be b\"OpusTags\"")]
 #[wire_transient(
@@ -139,15 +120,26 @@ impl fmt::Display for OpusCommentTag {
     unit = "bytes",
     doc = "Unsigned 32-bit little-endian byte length of the following UTF-8 FIELD=VALUE comment string."
 )]
-#[wire_transient(
-    comment_data,
-    doc = "Length-bounded UTF-8 FIELD=VALUE text decoded into an individual OpusCommentTag."
+#[wire_scope(
+    entries,
+    rename = "comments",
+    doc = "One length-prefixed user comment."
 )]
 pub struct OpusTags {
     /// UTF-8 encoder or muxer vendor string whose byte length is given by vendor_length.
     pub vendor: String,
-    /// User comment list entries indexed by position (0..user_comment_list_length), each scoping a comment_length and UTF-8 comment_data tag.
+    /// Length-bounded UTF-8 tag with the original spelling of the field and value.
+    #[wire(rename = "comment_data")]
     pub comments: Vec<OpusCommentTag>,
+}
+
+impl fmt::Debug for OpusTags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpusTags")
+            .field("vendor_bytes", &self.vendor.len())
+            .field("count", &self.comments.len())
+            .finish()
+    }
 }
 
 impl OpusTags {
@@ -246,24 +238,13 @@ impl OpusTags {
     }
 }
 
-fn checked_count(count: usize) -> OpusCodecResult<usize> {
-    if count > MAX_COMMENT_COUNT {
-        return Err(WireCodecError::LengthOverflow {
-            value: count,
-            max: MAX_COMMENT_COUNT,
-        }
-        .into());
-    }
-    Ok(count)
-}
-
 impl WireInspect for OpusTags {
     type Error = OpusCodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let record_len = c.remaining();
+
         let _magic =
             c.try_map_array::<8, [u8; 8], OpusCodecError, _>(f.magic_signature, |arr| {
                 if &arr != OPUS_TAGS_MAGIC {
@@ -273,31 +254,35 @@ impl WireInspect for OpusTags {
                 }
                 Ok(arr)
             })?;
-        let vendor_len = c.u32_le(f.vendor_length)? as usize;
-        let vendor = c
-            .try_map_bytes(f.vendor, vendor_len, |raw| {
-                std::str::from_utf8(&raw)
-                    .map(str::to_owned)
-                    .map_err(WireCodecError::InvalidUtf8)
-            })
-            .ctx(OpusCodecError::ReadVendor, |e| {
-                frame!("opus.read_vendor", bytes = vendor_len).with_reason(e.diagnostic())
-            })?;
-        let count = c.try_map_u32_le(f.user_comment_list_length, |n| checked_count(n as usize))?;
-        let mut comments = Vec::with_capacity(count);
-        for idx in 0..count {
-            let length_offset = record_len - c.remaining();
-            let comment = c
-                .scope_indexed(f.comments, idx as u32, |cc| {
-                    let len = cc.u32_le(f.comment_length)? as usize;
-                    cc.text::<OpusCommentTag>(f.comment_data, len)
-                })
-                .ctx(OpusCodecError::ReadComment, |e| {
-                    frame!("opus.read_comment", index = idx, length_offset)
-                        .with_reason(e.diagnostic())
-                })?;
-            comments.push(comment);
-        }
+        let layout = CommentFields {
+            vendor_length: f.vendor_length,
+            vendor: f.vendor,
+            count: f.user_comment_list_length,
+            entries: f.entries,
+            length: f.comment_length,
+            data: f.comments,
+        };
+        let (vendor, comments) = layout.read::<OpusCommentTag>(c, |location, source| {
+            let reason = source.diagnostic();
+            match location {
+                CommentLocation::Vendor { bytes } => ContextError::with_frame(
+                    source,
+                    frame!("opus.read_vendor", bytes).with_reason(reason),
+                )
+                .into_variant(OpusCodecError::ReadVendor),
+                CommentLocation::Entry {
+                    index,
+                    length_offset,
+                } => {
+                    let length_offset = OPUS_TAGS_MAGIC.len() + length_offset;
+                    ContextError::with_frame(
+                        source,
+                        frame!("opus.read_comment", index, length_offset).with_reason(reason),
+                    )
+                    .into_variant(OpusCodecError::ReadComment)
+                }
+            }
+        })?;
         Ok(Self { vendor, comments })
     }
 }
@@ -313,7 +298,7 @@ impl WireDecode for OpusTags {
 
 /// An Opus comment packet contains a self-delimiting tag list followed
 /// by optional extension data extending to the packet boundary.
-#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::RFC7845, syntax = "5.2")]
 #[wire(name = "opus_tags_packet")]
 #[wire_scope(
@@ -343,6 +328,16 @@ pub struct OpusTagsPacket {
     pub suffix: Bytes,
     /// A set low bit asks editors to preserve the trailing data when updating the comments.
     pub preserve_suffix: bool,
+}
+
+impl fmt::Debug for OpusTagsPacket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpusTagsPacket")
+            .field("tags", &self.tags)
+            .field("suffix_bytes", &self.suffix.len())
+            .field("preserve_suffix", &self.preserve_suffix)
+            .finish()
+    }
 }
 
 impl WireInspect for OpusTagsPacket {
@@ -385,37 +380,15 @@ impl WireEncode for OpusTags {
     type Error = OpusCodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        let count = checked_count(self.comments.len())?;
         writer.transaction(|writer| {
             writer.write_slice(OPUS_TAGS_MAGIC);
-            let vendor_len =
-                u32::try_from(self.vendor.len()).map_err(|_| WireCodecError::LengthOverflow {
-                    value: self.vendor.len(),
-                    max: u32::MAX as usize,
-                })?;
-            writer.write_u32_le(vendor_len);
-            writer.write_slice(self.vendor.as_bytes());
-
-            writer.write_u32_le(count as u32);
+            vorbis::write_header(writer, &self.vendor, self.comments.len())?;
             for (index, c) in self.comments.iter().enumerate() {
-                let total_len = c.encoded_str_len();
-                let c_len = validate_comment_field_name(&c.field)
-                    .and_then(|()| {
-                        u32::try_from(total_len).map_err(|_| {
-                            WireCodecError::LengthOverflow {
-                                value: total_len,
-                                max: u32::MAX as usize,
-                            }
-                            .into()
-                        })
-                    })
+                NameAlphabet::Vorbis
+                    .write_field(writer, &c.field, &c.value, invalid_comment)
                     .ctx(OpusCodecError::WriteComment, |e| {
                         frame!("opus.write_comment", index).with_reason(e.diagnostic())
                     })?;
-                writer.write_u32_le(c_len);
-                writer.write_slice(c.field.as_bytes());
-                writer.write_u8(b'=');
-                writer.write_slice(c.value.as_bytes());
             }
             Ok(())
         })
@@ -430,6 +403,26 @@ impl WireEncode for OpusTags {
 mod packet_tests {
     use super::*;
     use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue};
+
+    #[test]
+    fn tag_profiles_do_not_share_alphabets_or_log_packet_text() {
+        let tags = OpusTags::new("PRIVATE")
+            .try_with_comment("PRIVATE", "PRIVATE")
+            .unwrap();
+        assert!(tags.clone().try_with_comment("~", "ok").is_err());
+        let raw = Bytes::from([tags.encode_to_bytes().unwrap().as_ref(), b"PRIVATE"].concat());
+        let packet = OpusTagsPacket::decode_exact(raw).unwrap();
+        assert_eq!(packet.tags, tags);
+        assert!(!format!("{packet:?} {:?}", tags.comments).contains("PRIVATE"));
+        let report = OpusTags::inspect_slice(b"OpusTags\0\0\0\0\x01\0\0\0\x03\0\0\0~=x");
+        assert!(report.parsed.is_err());
+        let field = report
+            .tree
+            .find_by_path("comments[0].comment_data.comment.field")
+            .unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(field.span.byte_range(), 20..21);
+    }
 
     #[test]
     fn bounded_packet_preserves_the_header_boundary_and_extension_flag() {
