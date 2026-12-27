@@ -1,3 +1,5 @@
+mod frames;
+
 use crate::{ChannelAssignment, CodedNumber, FlacError, FrameBoundary, FrameHeader, StreamInfo};
 use bytes::{Buf, Bytes, BytesMut};
 use std::{collections::VecDeque, fmt::Debug};
