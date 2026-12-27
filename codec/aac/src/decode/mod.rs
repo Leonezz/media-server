@@ -29,7 +29,10 @@ use crate::{
 };
 pub use adts::AdtsBlock;
 use filterbank::Overlap;
-pub use sbr::{Envelope, PendingSbr, PsEnvelope, PsEvidence, SbrEvidence, SbrStartup};
+pub use sbr::{
+    Envelope, LowDelayGrid, PendingSbr, PsEnvelope, PsEvidence, SbrEvidence, SbrHeaderSource,
+    SbrStartup,
+};
 pub use syntax::{
     CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType, RawDataBlock,
 };
@@ -205,6 +208,7 @@ pub enum OutputProfile {
     Lc,
     Ld,
     Eld,
+    EldSbr,
     He,
     HeV2,
 }
@@ -275,7 +279,8 @@ impl Decoder {
     }
 
     /// Select the next coded block's position in the elementary stream. A
-    /// stable ordinal keeps PNS reproducible on a seek with bounded pre-roll.
+    /// stable ordinal keeps PNS and fixed-grid LD-SBR phase reproducible
+    /// on a seek with bounded pre-roll.
     /// Successful decodes advance automatically.
     pub fn set_frame_index(&mut self, index: u64) {
         self.frame_index = index;
@@ -310,6 +315,32 @@ impl Decoder {
     pub fn decode(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
         let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
         self.reconstruct(raw, None, true)
+    }
+
+    /// Synthesis warm-up in complete coded blocks, including filterbank
+    /// latency. Older ELD data can still carry persistent grid changes.
+    pub const SBR_WARMUP: usize = 32;
+
+    /// Advance a raw block during a seek, with the requested block at
+    /// distance zero. A complete block is validated before its history is
+    /// committed. Distant ELD records need no inverse transform or QMF.
+    /// Feed consecutive records in order, counting down to one before
+    /// decoding the target block. Restart at any discontinuity.
+    pub fn preroll(&mut self, bytes: Bytes, distance: usize) -> Result<(), DecodeError> {
+        if !self.config.has_ld_sbr() || distance <= Self::SBR_WARMUP {
+            return self.decode_pcm(bytes).map(drop);
+        }
+        let block = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
+        if !self.history.is_empty() {
+            for channel in &mut self.sbr {
+                channel.discard_filterbanks();
+            }
+        }
+        sbr::advance_low_delay(&mut self.sbr, block.sbr, self.config, self.frame_index);
+        self.history.clear();
+        self.coupling_history.clear();
+        self.frame_index = self.frame_index.wrapping_add(1);
+        Ok(())
     }
 
     /// Playback and pre-roll need no history snapshots or analysis series.
@@ -416,6 +447,7 @@ impl Decoder {
                 packets,
                 &pcm,
                 self.config,
+                self.frame_index,
                 !raw.pending_sbr.is_empty(),
                 evidence,
             )?;
@@ -435,6 +467,7 @@ impl Decoder {
         let profile = if let Some(low_delay) = state.config.low_delay() {
             match low_delay {
                 LowDelayProfile::Ld => OutputProfile::Ld,
+                LowDelayProfile::Eld if state.config.has_sbr() => OutputProfile::EldSbr,
                 LowDelayProfile::Eld => OutputProfile::Eld,
             }
         } else if state.sbr.first().is_some_and(sbr::Channel::has_ps) {

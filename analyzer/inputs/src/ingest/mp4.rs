@@ -20,7 +20,7 @@ fn preview_limit(
     crate::codecs::preview_limit(video::Bindings::default(), codec, config)
 }
 use codec_common::{
-    audio::{AudioCodecCommon, AudioPresentation},
+    audio::{AudioCodecCommon, AudioConfig, AudioPresentation},
     video::VideoCodecCommon,
 };
 use media_core::{
@@ -185,7 +185,7 @@ pub(crate) fn cenc_sample(
 impl Mp4Records {
     // Use the configuration bound to this sample, including when replaying
     // a realigned capture. The current track may have changed descriptions.
-    fn audio_clock(&self, sample: &Mp4Record) -> Option<(AudioCodecCommon, u32)> {
+    fn audio_clock(&self, sample: &Mp4Record) -> Option<(&AudioConfig, u32)> {
         let Encoded::AudioConfig {
             audio_format,
             config,
@@ -194,7 +194,7 @@ impl Mp4Records {
         else {
             return None;
         };
-        Some((config.as_ref().into(), audio_format.sample_rate.as_hz()))
+        Some((config.as_ref(), audio_format.sample_rate.as_hz()))
     }
 
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
@@ -207,7 +207,7 @@ impl Mp4Records {
             let scale = |n: usize| usize::try_from(scale_ticks(n as u128, rate, output_rate)).ok();
             return Some(scale(indexed.start)?..scale(indexed.end)?);
         }
-        let Some((codec, rate)) = self.audio_clock(sample) else {
+        let Some((config, rate)) = self.audio_clock(sample) else {
             return Some(indexed.clone());
         };
         if rate == output_rate || rate == 0 {
@@ -216,18 +216,24 @@ impl Mp4Records {
         if let Some(edit) = self
             .edits
             .get(&(sample.init, sample.source.track_id))
-            .and_then(|e| e.for_audio(codec))
+            .and_then(|e| e.for_audio(config.into()))
         {
-            return clip_samples(
-                sample.clock()?,
-                output_rate,
-                edit.audio_interval(output_rate),
-            );
+            // The index already resolved whether this is an effective trim.
+            // A full-length identity elst still has an interval, but must
+            // not acquire a synthesis delay when the caller changes clocks.
+            let interval = edit.audio_interval(output_rate);
+            let window = if sample.presentation.is_some() {
+                decoded_window(interval, config, output_rate)
+            } else {
+                interval
+            };
+            return clip_samples(sample.clock()?, output_rate, window);
         }
         audible_samples(
             sample.clock()?,
             output_rate,
             sample.presentation.map(|edit| (edit, rate)),
+            Some(config),
         )
     }
 
@@ -768,8 +774,16 @@ impl Mp4Indexer {
                 } else {
                     state.presentation
                 };
-                record.audible_samples =
-                    audible_samples(clock, rate, record.presentation.map(|edit| (edit, rate)));
+                record.audible_samples = audible_samples(
+                    clock,
+                    rate,
+                    record.presentation.map(|edit| (edit, rate)),
+                    draft
+                        .container_configs
+                        .mp4
+                        .audio_clock(&record)
+                        .map(|(config, _)| config),
+                );
             }
             _ => {}
         }
@@ -937,6 +951,7 @@ fn audible_samples(
     clock: SampleClock,
     rate: u32,
     presentation: Option<(AudioPresentation, u32)>,
+    config: Option<&AudioConfig>,
 ) -> Option<Range<usize>> {
     let (skip, stop) = if let Some((edit, edit_rate)) = presentation {
         let edit_rate = NonZeroU32::new(edit_rate)?;
@@ -948,7 +963,30 @@ fn audible_samples(
     } else {
         (0, u128::MAX)
     };
-    clip_samples(clock, rate, skip..stop)
+    let window = match (config, presentation) {
+        (Some(config), Some(_)) => decoded_window(skip..stop, config, rate),
+        _ => skip..stop,
+    };
+    clip_samples(clock, rate, window)
+}
+
+// Translate an actual edit to the raw decoder's sample coordinates. Keep the
+// authored edit intact for compressed export. Unedited access units retain all
+// PCM, including any filter startup samples.
+fn decoded_window(window: Range<u128>, config: &AudioConfig, output_rate: u32) -> Range<u128> {
+    let AudioConfig::AAC(asc) = config else {
+        return window;
+    };
+    let Some(delay) = asc.ld_sbr_synthesis_delay() else {
+        return window;
+    };
+    // The QMF delay is expressed at the decoder's native output rate.
+    // The edit and sample table can each have their own clock.
+    let Some(rate) = asc.output_sample_rate().and_then(NonZeroU32::new) else {
+        return window;
+    };
+    let offset = scale_ticks(u128::from(delay), rate, output_rate);
+    window.start + offset..window.end.saturating_add(offset)
 }
 
 fn clip_samples(clock: SampleClock, rate: u32, window: Range<u128>) -> Option<Range<usize>> {
@@ -1288,6 +1326,37 @@ mod tests {
     }
 
     #[test]
+    fn ld_sbr_delay_uses_its_own_output_clock_independently_of_the_edit_clock() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        let config: AudioConfig = AudioSpecificConfig::parse(&[0xf8, 0xec, 0x31, 0xa7, 0, 0])
+            .unwrap()
+            .into();
+        let edit = AudioPresentation {
+            skip_samples: 64,
+            play_samples: 64_u64.try_into().ok(),
+        };
+        let clock = SampleClock {
+            timescale: 24000_u32.try_into().unwrap(),
+            dts: 0,
+            duration: 480,
+            composition_offset: 0,
+        };
+        // Sixty-four samples at the 48 kHz SBR output rate are one slot.
+        assert_eq!(
+            audible_samples(clock, 48000, Some((edit, 24000)), Some(&config)),
+            Some(192..320)
+        );
+        assert_eq!(
+            audible_samples(clock, 24000, Some((edit, 24000)), Some(&config)),
+            Some(96..160)
+        );
+        assert_eq!(
+            audible_samples(clock, 48000, None, Some(&config)),
+            Some(0..960)
+        );
+    }
+
+    #[test]
     fn audible_samples_clip_leading_priming_and_trailing_padding_in_source_ticks() {
         let edit = AudioPresentation {
             skip_samples: 1024,
@@ -1300,25 +1369,28 @@ mod tests {
             composition_offset: 0,
         };
         assert_eq!(
-            audible_samples(clock(0), 48000, Some((edit, 48000))),
+            audible_samples(clock(0), 48000, Some((edit, 48000)), None),
             Some(0..0)
         );
         assert_eq!(
-            audible_samples(clock(2048), 48000, Some((edit, 48000))),
+            audible_samples(clock(2048), 48000, Some((edit, 48000)), None),
             Some(0..640)
         );
         assert_eq!(
-            audible_samples(clock(4096), 48000, Some((edit, 48000))),
+            audible_samples(clock(4096), 48000, Some((edit, 48000)), None),
             Some(0..0)
         );
-        assert_eq!(audible_samples(clock(2048), 48000, None), Some(0..1024));
+        assert_eq!(
+            audible_samples(clock(2048), 48000, None, None),
+            Some(0..1024)
+        );
         // An edit specified at 24 kHz covers twice as many output samples.
         assert_eq!(
-            audible_samples(clock(4096), 48000, Some((edit, 24000))),
+            audible_samples(clock(4096), 48000, Some((edit, 24000)), None),
             Some(0..1024)
         );
         assert_eq!(
-            audible_samples(clock(6144), 48000, Some((edit, 24000))),
+            audible_samples(clock(6144), 48000, Some((edit, 24000)), None),
             Some(0..256)
         );
     }

@@ -111,7 +111,7 @@ impl ELDSpecificConfig {
         })
     }
 
-    pub(super) fn validate_layout(&self, layout: u8) -> AACCodecResult<()> {
+    pub(crate) fn validate_layout(&self, layout: u8) -> AACCodecResult<()> {
         if let Some(sbr) = &self.ld_sbr
             && sbr.ld_sbr_header.len() != LdSbr::header_count(layout)?
         {

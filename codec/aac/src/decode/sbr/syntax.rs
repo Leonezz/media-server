@@ -1,10 +1,10 @@
-//! Tables 4.62–4.74. The enclosing FIL and every nested extension own a
+//! Tables 4.62–4.74. The enclosing FIL or ELD block and its extensions own a
 //! bit budget. Entropy decoding never borrows a bit from a later element.
 
 use wire_codec::{BitCursor, FieldSpec, SyntaxValue, WireSchema};
 
 use super::{
-    Bands, DecodeError, Grid, Input, Packet, Payload, PendingSbr, SbrHeader, SbrStartup,
+    DecodeError, Grid, Input, Packet, Payload, PendingSbr, SbrHeader, SbrHeaderSource, SbrStartup,
     tables::DELTAS,
 };
 
@@ -19,7 +19,7 @@ use super::{
 #[wire_transient(
     bs_sbr_crc_bits,
     hex,
-    note = "10-bit CRC covering bs_header_flag through bs_fill_bits when extension_type is EXT_SBR_DATA_CRC (14).",
+    note = "Covers bs_header_flag through the SBR payload, including FIL fill bits but excluding any subsequent ELD data.",
     doc = "10-bit SBR payload CRC checksum."
 )]
 #[wire_transient(
@@ -195,8 +195,47 @@ pub(in crate::decode) fn read(
     pair: bool,
     crc: bool,
 ) -> Result<Payload, DecodeError> {
+    read_payload(b, r, channel, pair, crc, Framing::Fill)
+}
+
+pub(in crate::decode) fn read_low_delay(
+    b: &mut impl BitCursor,
+    r: &mut Input<'_>,
+    element: &crate::raw_data_block::low_delay::SbrElement,
+) -> Result<Vec<Packet>, DecodeError> {
+    match read_payload(
+        b,
+        r,
+        element.channel,
+        element.pair,
+        element.crc,
+        Framing::Eld(element.header),
+    )? {
+        Payload::Decoded(packets) => Ok(packets),
+        Payload::Pending(_) => unreachable!("ELD entries have an ASC header"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Framing {
+    Fill,
+    Eld(SbrHeader),
+}
+
+fn read_payload(
+    b: &mut impl BitCursor,
+    r: &mut Input<'_>,
+    channel: u8,
+    pair: bool,
+    crc: bool,
+    framing: Framing,
+) -> Result<Payload, DecodeError> {
     let f = &Fields::F;
-    let start = r.pos - 4;
+    let checksum_at = r.pos;
+    let start = match framing {
+        Framing::Fill => checksum_at - 4,
+        Framing::Eld(_) => checksum_at,
+    };
     let history = r.history;
     let previous = |n: usize| history.previous(channel as usize + n);
     let checksum = if crc {
@@ -206,6 +245,7 @@ pub(in crate::decode) fn read(
     };
     let header = r.flag(b, f.bs_header_flag)?;
     if !header
+        && matches!(framing, Framing::Fill)
         && previous(0).is_none()
         && r.config.has_sbr()
         && history.startup() == SbrStartup::UseCore
@@ -218,21 +258,20 @@ pub(in crate::decode) fn read(
             }
             Ok::<_, DecodeError>(())
         })?;
-        verify_crc(b, r, start, checksum)?;
+        verify_crc(b, r, checksum_at, checksum)?;
         return Ok(Payload::Pending(PendingSbr {
             channels: channel..channel + 1 + u8::from(pair),
             bits: start..r.pos,
         }));
     }
-    let (h, bands) = if header {
+    let (h, bands, header) = if header {
         b.scope(f.sbr_header, |b| {
             let extras = (r.lookahead() >> 16) & 3;
             let width = 16 + (extras >> 1) * 5 + (extras & 1) * 6;
             r.reserve(b, SbrHeader::F.bs_amp_res, width as usize)?;
             let h = SbrHeader::decode_bits_cursor(b)?;
             r.pos += width as usize;
-            let rate = r.config.sample_rate() * 2;
-            let Some(bands) = Bands::new(&h, rate) else {
+            let Some(bands) = h.frequency_bands(r.config.sample_rate()) else {
                 return Err(r.invalid(
                     b,
                     SbrHeader::F.bs_start_freq,
@@ -240,16 +279,26 @@ pub(in crate::decode) fn read(
                     h.bs_start_freq,
                 ));
             };
-            Ok((h, bands))
+            Ok((h, bands, SbrHeaderSource::InBand))
         })?
-    } else {
-        let Some(prev) = previous(0) else {
-            return Err(b.field_error(
-                f.bs_header_flag,
-                DecodeError::MissingHeader { bit: r.pos - 1 },
-            ));
+    } else if let Some(prev) = previous(0) {
+        let source = match prev.header {
+            SbrHeaderSource::Configuration => SbrHeaderSource::Configuration,
+            _ => SbrHeaderSource::PreviousFrame,
         };
-        (prev.settings, prev.bands.clone())
+        (prev.settings, prev.bands.clone(), source)
+    } else if let Framing::Eld(h) = framing
+        && history.startup() != SbrStartup::RequireInBand
+    {
+        let bands = h
+            .frequency_bands(r.config.sample_rate())
+            .ok_or(crate::raw_data_block::AacCoreConfigError::LowDelaySbr)?;
+        (h, bands, SbrHeaderSource::Configuration)
+    } else {
+        return Err(b.field_error(
+            f.bs_header_flag,
+            DecodeError::MissingHeader { bit: r.pos - 1 },
+        ));
     };
     let count = 1 + usize::from(pair);
     if r.flag(b, f.bs_data_extra)? {
@@ -301,7 +350,7 @@ pub(in crate::decode) fn read(
             channels[0].invf.clone()
         } else {
             b.scope_indexed(f.sbr_invf, i as u32, |b| {
-                (0..bands.noise.len() - 1)
+                (0..bands.noise_borders().len() - 1)
                     .map(|j| b.scope_indexed(f.band, j as u32, |b| r.read(b, f.bs_invf_mode, 2)))
                     .collect::<Result<Vec<_>, _>>()
             })?
@@ -334,7 +383,7 @@ pub(in crate::decode) fn read(
     for (i, ch) in channels.iter_mut().enumerate() {
         b.scope_indexed(f.sbr_sinusoidal_coding, i as u32, |b| {
             let present = r.flag(b, f.bs_add_harmonic_flag)?;
-            for k in 0..bands.high.len() - 1 {
+            for k in 0..bands.grid(true).len() - 1 {
                 ch.harmonics.push(
                     present
                         && b.scope_indexed(f.band, k as u32, |b| r.flag(b, f.bs_add_harmonic))?,
@@ -346,11 +395,13 @@ pub(in crate::decode) fn read(
     if r.flag(b, f.bs_extended_data)? {
         channels[0].ps = extension(b, r, previous(0).and_then(|p| p.ps.as_ref()))?;
     }
-    let fill = (r.limit - r.pos) % 8;
-    if fill != 0 {
-        r.bits(b, f.bs_fill_bits, fill as u32)?;
+    if matches!(framing, Framing::Fill) {
+        let fill = (r.limit - r.pos) % 8;
+        if fill != 0 {
+            r.bits(b, f.bs_fill_bits, fill as u32)?;
+        }
     }
-    verify_crc(b, r, start, checksum)?;
+    verify_crc(b, r, checksum_at, checksum)?;
     for ch in &mut channels {
         ch.bits.end = r.pos;
     }
@@ -373,11 +424,11 @@ fn verify_crc(
     checksum: Option<u16>,
 ) -> Result<(), DecodeError> {
     if let Some(actual) = checksum {
-        // Figure 4.21 includes bs_header_flag and bs_fill_bits.
+        // Include bs_header_flag and any FIL alignment. ELD has no fill here.
         let mut sum = crate::decode::checksum::Checksum::SBR;
-        let body = start + 4 + 10..r.pos;
+        let body = start + 10..r.pos;
         sum.feed(r.data, body.clone(), body.len());
-        sum.check(start + 4, actual)
+        sum.check(start, actual)
             .map_err(|error| b.field_error(Fields::F.bs_sbr_crc_bits, error))?;
     }
     Ok(())
@@ -389,11 +440,17 @@ fn extension(
     previous: Option<&super::ps::Data>,
 ) -> Result<Option<super::ps::Data>, DecodeError> {
     let f = &Fields::F;
+    let size_bit = r.pos;
     let mut size = r.read(b, f.bs_extension_size, 4)? as usize;
     if size == 15 {
         size += r.read(b, f.bs_esc_count, 8)? as usize;
     }
-    r.reserve(b, f.bs_extension_size, size * 8)?;
+    // FIL has a nested bound, while an unwrapped ELD payload can only
+    // borrow from the physical block. Blame a complete impossible size on
+    // its field and leave an incomplete size itself as a truncated read.
+    if size * 8 > r.limit - r.pos || !b.has_bits(size * 8) {
+        return Err(r.invalid(b, f.bs_extension_size, size_bit, size as i64));
+    }
     let outer = r.limit;
     r.limit = r.pos + size * 8;
     let mut index = 0;
@@ -481,7 +538,7 @@ impl Coding {
         let scope = if self.noise { f.noise } else { f.envelope };
         for (i, &time) in flags.iter().enumerate() {
             let grid = if self.noise {
-                &current.bands.noise
+                current.bands.noise_borders()
             } else {
                 current.bands.grid(current.grid.high[i])
             };
@@ -511,7 +568,7 @@ impl Coding {
                                     (packet, &prior[prior.len() - 1], prior.len() - 1)
                                 };
                                 let borders = if self.noise {
-                                    &prior.bands.noise
+                                    prior.bands.noise_borders()
                                 } else {
                                     prior.bands.grid(prior.grid.high[j])
                                 };

@@ -291,7 +291,24 @@ impl Routing {
             .map(|(g, _)| g.id())
     }
 
-    #[cfg(feature = "decode")]
+    /// Ordered SCEs and CPEs in transmission order. Each one owns a
+    /// separate LD-SBR header and may map to a different PCM index.
+    pub(super) fn full_range_elements(&self) -> impl Iterator<Item = (u8, bool)> + '_ {
+        self.groups[..self.len as usize]
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (group, _))| {
+                let kind = group.id();
+                if kind == ElementKind::LowFrequency {
+                    return None;
+                }
+                let first = self
+                    .channel(index, kind, None)
+                    .expect("validated indexed group");
+                Some((first, kind == ElementKind::Pair))
+            })
+    }
+
     pub(super) fn channel(&self, index: usize, id: ElementKind, tag: Option<u8>) -> Option<u8> {
         let groups = &self.groups[..self.len as usize];
         let (group, _) = groups.iter().enumerate().find_map(|(i, (g, t))| {

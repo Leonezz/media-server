@@ -1199,16 +1199,35 @@ AAC-ELD uses the same channel ordering but omits the element tag and window
 flags. A single channel starts with its gain. A pair starts with shared band
 information and the mid/side mask. The asymmetric synthesis window contributes
 to three future periods. Retain that history in the decoder and reconstruct it
-on seek. Container edits determine the audible interval. Check LD-SBR, ELD
-extensions and error resilience before interpreting a core-only element.
+on seek. Check ELD extensions and error resilience before interpreting a
+core-only element.
+
+For LD-SBR the ordered full-range elements own one header each. Read their
+payloads after the core and before the ER tail, including a separate CRC
+when signalled. A payload can replace its configuration header. Keep the
+updated grid, predictors and complex low-delay filterbank state in the same
+decoder transaction. For a seek, first recover any in-band changes to the
+ASC frequency tables within the last 512 continuous records. A fresh header
+can still depend on earlier envelope deltas. Replay older records in order
+for predictors, grid resets and phase. Warm the synthesis banks on the last
+32 blocks. At the history limit start with the ASC and the block ordinal
+for the initial grid. A prior override outside this window cannot be recovered
+until it is signalled again. A frame has 15 or 16 analysis slots at the core
+clock and emits 32 or 64 samples per slot. The LFE passes through the banks
+without a replication payload. Report source bits per coded element.
+
+For a trimmed MP4 track, shift the audible interval into raw PCM coordinates
+by one LD-SBR synthesis slot at the ASC output rate. Keep the original edit
+for compressed export.
+An unedited track retains every decoded sample.
 
 The ASC owns the LD-SBR header count, output clock and spatial channel
 mapping. Each LD-MPS record is bounded by its own extension length and
 aligned relative to its first bit. Decode the stereo tree parameters there
 and retain any further spatial-layer octets. Preserve independently known
 track properties if one is indeterminate. A mono downmix does not imply
-mono output. Report unsupported spatial rendering before LD-SBR synthesis
-when the same configuration requires both.
+mono output. Reject unsupported spatial rendering before exposing the
+downmix as playable audio.
 
 Use a sample count and sample rate for each duration. Map presentation edits,
 clipped windows and loss intervals back to the original sample indices.
