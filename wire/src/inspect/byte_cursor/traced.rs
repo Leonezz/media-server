@@ -221,7 +221,7 @@ impl InspectByteReader {
         let start = self.pos;
         let mut reader = ByteReader::from_slice(&self.root[start..self.limit]);
         let raw = read(&mut reader);
-        // The plain reader owns progress. ULEB128 consumes each group whereas
+        // ULEB128 and extended UTF-8 integers consume each group, whereas
         // VI64 and QUIC commit only after the complete integer is available.
         self.pos = self.limit - reader.remaining();
         self.logical_bits += ((self.pos - start) * 8) as u32;

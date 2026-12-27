@@ -398,6 +398,113 @@ mod tests {
         assert_eq!(&split[1][..], &[0x65, 0x11, 0x22]);
     }
 
+    #[derive(Debug, PartialEq, Eq, WireSchema)]
+    #[wire(local, doc = "Test extended UTF-8 number.")]
+    struct CodedNumber {
+        #[wire(local, doc = "Numerical extended UTF-8 code.")]
+        value: u64,
+    }
+    impl WireInspect for CodedNumber {
+        type Error = WireCodecError;
+        const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+        fn decode_wire<C: ByteCursor>(c: &mut C) -> WireCodecResult<Self> {
+            Ok(Self {
+                value: c.utf8_uint(Self::F.value)?,
+            })
+        }
+    }
+
+    #[test]
+    fn numerical_utf8_keeps_its_extended_width_and_scalar_position() {
+        // RFC 9639 §9.1.5 gives 51 billion as the seven-octet example.
+        for (bytes, value) in [
+            (&[0x7f][..], 127),
+            (&[0xc2, 0x80], 128),
+            (&[0xdf, 0xbf], 2047),
+            (&[0xe0, 0xa0, 0x80], 2048),
+            (&[0xed, 0xa0, 0x80], 0xd800),
+            (&[0xf0, 0x90, 0x80, 0x80], 1 << 16),
+            (&[0xf8, 0x88, 0x80, 0x80, 0x80], 1 << 21),
+            (&[0xfc, 0x84, 0x80, 0x80, 0x80, 0x80], 1 << 26),
+            (&[0xfe, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80], 1 << 31),
+            (&[0xfe, 0xaf, 0x9f, 0xb5, 0xa3, 0xb8, 0x80], 51_000_000_000),
+            (&[0xfe, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf], (1 << 36) - 1),
+        ] {
+            let mut encoded = BytesMut::new();
+            ByteWriter::new(&mut encoded)
+                .write_utf8_uint(value)
+                .unwrap();
+            assert_eq!(&encoded[..], bytes);
+            for split in 0..bytes.len() {
+                let a = &bytes[..split];
+                let mut r = ByteReader::new(split_buffer(&[bytes, &[0xa5]].concat(), split));
+                assert_eq!(CodedNumber::decode_wire(&mut r).unwrap().value, value);
+                assert_eq!(r.read_u8().unwrap(), 0xa5);
+                let mut prefix = ByteReader::from_slice(a);
+                let (report, rest) = CodedNumber::inspect_prefix(Bytes::copy_from_slice(a));
+                assert!(matches!(
+                    prefix.read_utf8_uint(),
+                    Err(WireCodecError::UnexpectedEof { .. })
+                ));
+                assert!(matches!(
+                    report.parsed,
+                    Err(WireCodecError::UnexpectedEof { .. })
+                ));
+                assert_eq!(prefix.remaining(), rest.len());
+                let field = report.tree.find_by_path("value").unwrap();
+                assert_eq!(field.status, NodeStatus::Truncated);
+                assert_eq!(field.span.byte_range(), 0..split);
+            }
+            let report = CodedNumber::inspect_bytes(encoded.freeze());
+            assert_eq!(report.parsed.unwrap().value, value);
+            let field = report.tree.find_by_path("value").unwrap();
+            assert_eq!(field.coding, BitCoding::Utf8Uint);
+            assert_eq!(field.span.byte_range(), 0..bytes.len());
+            assert_eq!(field.value, SyntaxValue::UInt(value));
+            assert_eq!(
+                report.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+        }
+    }
+
+    #[test]
+    fn numerical_utf8_rejects_the_first_impossible_octet() {
+        for bad in [
+            &[0x80][..],
+            &[0xff],
+            &[0xc0],
+            &[0xc1],
+            &[0xc2, 0x41],
+            &[0xe0, 0x9f],
+            &[0xf0, 0x8f],
+            &[0xf8, 0x87],
+            &[0xfc, 0x83],
+            &[0xfe, 0x81],
+            &[0xfe, 0x82, 0x80, 0x80, 0x80, 0x80, 0xc0],
+        ] {
+            let mut r = ByteReader::new(split_buffer(&[bad, &[0x80]].concat(), bad.len()));
+            assert!(matches!(
+                r.read_utf8_uint(),
+                Err(WireCodecError::InvalidData(_))
+            ));
+            assert_eq!(r.remaining(), 1);
+            let (report, suffix) = CodedNumber::inspect_prefix([bad, &[0x80]].concat().into());
+            assert_eq!(&suffix[..], &[0x80]);
+            assert!(matches!(report.parsed, Err(WireCodecError::InvalidData(_))));
+            let field = report.tree.find_by_path("value").unwrap();
+            assert_eq!(field.status, NodeStatus::Invalid);
+            assert_eq!(field.span.byte_range(), 0..bad.len());
+            assert_eq!(report.tree.diagnostics[0].span, field.span);
+        }
+        let mut prefix = BytesMut::from(&[1, 2][..]);
+        assert!(matches!(
+            ByteWriter::new(&mut prefix).write_utf8_uint(1 << 36),
+            Err(WireCodecError::VarIntOverflow(_))
+        ));
+        assert_eq!(&prefix[..], &[1, 2]);
+    }
+
     #[test]
     fn vi64_examples_boundaries_and_segmented_inputs() {
         // MOQT draft-23 Table 4 includes a non-minimal encoding of 37.

@@ -84,6 +84,19 @@ pub fn crc32c(chunks: &[&[u8]]) -> u32 {
     !crc
 }
 
+/// MSB-first x^8 + x^2 + x + 1, including the frame header in RFC 9639 §9.1.8.
+/// Supply the previous register for the next fragment. There is no final XOR.
+pub fn crc8_07(mut crc: u8, data: &[u8]) -> u8 {
+    const POLYNOMIAL: u8 = 0x07;
+    for &octet in data {
+        crc ^= octet;
+        for _ in 0..8 {
+            crc = (crc << 1) ^ if crc & 0x80 != 0 { POLYNOMIAL } else { 0 };
+        }
+    }
+    crc
+}
+
 /// MSB-first polynomial x^16 + x^15 + x^2 + 1.
 pub fn crc16_8005(mut crc: u16, data: &[u8]) -> u16 {
     const TABLE: [u16; 256] = {
@@ -123,6 +136,7 @@ mod tests {
             ogg.update(second);
             assert_eq!(ogg.finish(), 0x89a1_897f);
             assert_eq!(crc32c(&[first, second]), 0xe306_9283);
+            assert_eq!(crc8_07(crc8_07(0, first), second), 0xf4);
             assert_eq!(crc16_8005(crc16_8005(0, first), second), 0xfee8);
             assert_eq!(crc16_8005(crc16_8005(u16::MAX, first), second), 0xaee7);
         }
