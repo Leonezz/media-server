@@ -29,7 +29,9 @@ pub use geometry::{VvcReferenceGeometry, VvcReferenceScale};
 mod pps;
 pub use pps::{VvcPictureParameters, VvcPpsWindow, VvcRectangularSlice, VvcTileGrid};
 mod timing;
-pub use timing::{VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdSublayer, VvcTimingHrd};
+pub use timing::{
+    VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdSublayer, VvcNalHrdLimits, VvcTimingHrd,
+};
 mod slice;
 pub use slice::{VvcReferenceSelection, VvcSliceControls};
 mod sequence;

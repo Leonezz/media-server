@@ -1,6 +1,6 @@
 //! H.266 V4 §7.3.3.1. Shared PTL syntax for SPS, VPS and DCI.
 
-use crate::{VvcCodecError, VvcCodecResult};
+use crate::{VvcCodecError, VvcCodecResult, access::VvcNalHrdLimits, params::MAX_TEMPORAL_ID};
 use wire_codec::{BitCursor, BitWrite, FieldSpec, MsbBitWriter, WireSchema};
 
 const GCI_EXTRA_FLAGS: u8 = 6;
@@ -248,6 +248,81 @@ pub struct VvcProfileTierLevel {
 }
 
 impl VvcProfileTierLevel {
+    /// H.266 V4 §7.4.4.1. An omitted level is inferred from the next
+    /// higher sublayer, ultimately from general_level_idc.
+    pub fn level_for_sublayer(&self, tid: u8) -> u8 {
+        self.sublayer_level_idc
+            .iter()
+            .skip(usize::from(tid))
+            .flatten()
+            .next()
+            .copied()
+            .unwrap_or(self.general_level_idc)
+    }
+
+    /// H.266 V4 Annex A, Tables A.2–A.4. NAL HRD bounds for this PTL
+    /// without an explicit CPB schedule. Level 15.5 has no finite limits.
+    pub fn nal_hrd_limits(&self, tid: u8) -> VvcCodecResult<VvcNalHrdLimits> {
+        if tid > MAX_TEMPORAL_ID {
+            return Err(VvcCodecError::picture("HRD sublayer out of range"));
+        }
+        // general_level_idc -> (MaxBR, MaxCPB), in profile-specific units.
+        let (max_br, max_cpb) = match (self.level_for_sublayer(tid), self.general_tier_flag) {
+            (16, false) => (128, 350),
+            (32, false) => (1_500, 1_500),
+            (35, false) => (3_000, 3_000),
+            (48, false) => (6_000, 6_000),
+            (51, false) => (10_000, 10_000),
+            (64, false) => (12_000, 12_000),
+            (67, false) => (20_000, 20_000),
+            (80, false) => (25_000, 25_000),
+            (83, false) => (40_000, 40_000),
+            (86, false) => (60_000, 60_000),
+            (96, false) => (60_000, 80_000),
+            (99, false) => (120_000, 120_000),
+            (102, false) => (240_000, 180_000),
+            (105, false) => (320_000, 240_000),
+            (64, true) => (30_000, 30_000),
+            (67, true) => (50_000, 50_000),
+            (80, true) => (100_000, 100_000),
+            (83, true) => (160_000, 160_000),
+            (86 | 96, true) => (240_000, 240_000),
+            (99, true) => (480_000, 480_000),
+            (102, true) => (800_000, 800_000),
+            (105, true) => (1_600_000, 1_600_000),
+            _ => {
+                return Err(VvcCodecError::unsupported(
+                    "unbounded or unknown VVC tier/level",
+                ));
+            }
+        };
+        // §§A.3, A.4.2. High tier doubles the bit rate factor only for
+        // range extension profiles. Table A.2 and §A.4.1 g) still bound
+        // the CPB by CpbNalFactor. Still-picture profiles have no
+        // BrNalFactor in §A.4.2, so cannot supply a transport rate.
+        let high_rate = if self.general_tier_flag { 2 } else { 1 };
+        let (cpb_factor, hbr_factor): (u64, u64) = match self.general_profile_idc {
+            1 | 17 => (1_100, 1),
+            33 | 49 => (2_750, 1),
+            2 => (1_320, high_rate),
+            10 => (2_640, high_rate),
+            34 => (3_300, high_rate),
+            42 => (6_600, high_rate),
+            35 => (4_400, high_rate),
+            43 => (8_800, high_rate),
+            65 | 66 | 97 | 98 | 99 => {
+                return Err(VvcCodecError::unsupported(
+                    "no bit rate factor for VVC still profile",
+                ));
+            }
+            _ => return Err(VvcCodecError::unsupported("unknown VVC HRD profile")),
+        };
+        Ok(VvcNalHrdLimits::from_profile(
+            hbr_factor * cpb_factor * max_br,
+            cpb_factor * max_cpb,
+        ))
+    }
+
     /// Encode the raw byte-aligned constraint block used by interop-constraints,
     /// without NAL emulation prevention or transport-specific Base64 encoding.
     pub fn encode_constraints(&self) -> VvcCodecResult<bytes::Bytes> {
