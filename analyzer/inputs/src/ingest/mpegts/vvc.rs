@@ -2,13 +2,13 @@
 //! packets. In particular a PES can straddle the boundary between two AUs.
 use std::ops::Range;
 
-use codec_common::video::{VideoCodecCommon, VideoFrameUnit};
+use codec_common::video::{VideoCodecCommon, VideoConfig, VideoFrameUnit};
 use media_core::MediaFrame as StreamMediaFrame;
 use mpegts_adapter::{
     PacketSliceRef, VvcAccessUnitSource, VvcNalSource, VvcPesSource, sub_slices_in_payload,
 };
 use mpegts_formats::{
-    M2TS_PACKET_LEN, PesHeader, TS_204_PACKET_LEN, TS_PACKET_LEN, TsPacketStride,
+    M2TS_PACKET_LEN, PesHeader, TS_204_PACKET_LEN, TS_PACKET_LEN, TsPacket, TsPacketStride,
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
@@ -26,14 +26,34 @@ use crate::{
     targets, units, video,
 };
 
+/// An announcement and its picture share the same identity. Following
+/// pictures can use that configuration from another temporal subset PID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VvcIdentity {
+    /// Logical base PID of the program's selected VVC stream.
+    pub pid: u16,
+    /// PID carrying this AU, including for its synthesized announcement.
+    pub physical_pid: u16,
+    pub config_generation: u64,
+    pub discontinuity_sequence: Option<u64>,
+    pub after_discontinuity: bool,
+}
+
+impl VvcIdentity {
+    fn matches_track(self, draft: &IngestDraft, track: TrackId) -> bool {
+        draft
+            .tracks
+            .get(track.0 as usize)
+            .is_some_and(|t| t.codec == codecs::VVC && t.source_track_id == Some(self.pid.into()))
+    }
+}
+
 /// All facts for one delivered sample. Packet IDs correspond to the demux
 /// sequence numbers in order, even if other PIDs or HLS renditions interleave.
 pub struct VvcTransport<'a> {
     pub media: &'a StreamMediaFrame,
     pub packet_ids: Vec<PacketId>,
-    pub discontinuity_sequence: Option<u64>,
-    pub after_discontinuity: bool,
-    pub pid: u16,
+    pub identity: VvcIdentity,
     pub pts_ticks_rel: u64,
     pub dts_ticks_rel: u64,
     pub packet_seqs: &'a [u64],
@@ -56,7 +76,11 @@ pub struct VvcPesRecord {
 /// packet and bare NAL ranges are relative to their concatenation.
 #[derive(Debug, Clone)]
 pub struct VvcRecord {
+    /// Logical base PID, also stored in the track's source_track_id.
     pub pid: u16,
+    /// Actual PID for every PES and packet contributing to this AU.
+    pub physical_pid: u16,
+    pub config_generation: u64,
     /// Original manifest value, independent of PID recovery within a segment.
     pub discontinuity_sequence: Option<u64>,
     pub pts_ticks_rel: u64,
@@ -70,11 +94,21 @@ pub fn vvc_source(session: &AnalysisSession, frame: FrameId) -> Option<&VvcRecor
     session.builtin()?.container_configs.mpegts.vvc.get(&frame)
 }
 
+/// Synthesized configurations have a transport identity but no PES of their own.
+pub fn vvc_config_source(session: &AnalysisSession, frame: FrameId) -> Option<&VvcIdentity> {
+    session
+        .builtin()?
+        .container_configs
+        .mpegts
+        .vvc_configs
+        .get(&frame)
+}
+
 pub(super) fn invalid_source() -> AnalyzerError {
     AnalyzerError::InvalidRange("Incomplete or inconsistent MPEG-TS VVC source".into())
 }
 
-pub(super) fn register_track(draft: &mut IngestDraft, track: TrackId) {
+fn register_track(draft: &mut IngestDraft, track: TrackId) {
     draft.tracks[track.0 as usize].timescale = mpegts_formats::TIMESCALE as u32;
     draft
         .container_configs
@@ -83,18 +117,20 @@ pub(super) fn register_track(draft: &mut IngestDraft, track: TrackId) {
         .or_insert_with(|| *elementary::capabilities());
 }
 
-/// Only the currently selected video PID has live parameter-set state.
+/// Temporal subsets of the selected logical video share parameter-set state.
 /// A published session needs just the resulting physical sub-unit IDs.
 #[derive(Default)]
 pub struct VvcIndex {
     scope: Option<(TrackId, u16, Option<u64>)>,
     epoch: u64,
+    configuration: Option<FrameId>,
     origins: VvcOrigins,
 }
 
 struct PacketMap<'a> {
     seqs: &'a [u64],
     ids: &'a [PacketId],
+    physical_pid: u16,
 }
 
 impl PacketMap<'_> {
@@ -107,6 +143,19 @@ impl PacketMap<'_> {
             .ok_or_else(invalid_source)
     }
 
+    fn ts_start(draft: &IngestDraft, id: PacketId) -> AnalyzerResult<usize> {
+        let packet = draft
+            .packets
+            .get(id.0 as usize)
+            .ok_or_else(invalid_source)?;
+        let shift = match packet.byte_range.len() {
+            TS_PACKET_LEN | TS_204_PACKET_LEN => 0,
+            M2TS_PACKET_LEN => TsPacketStride::M2ts192.ts_offset(),
+            _ => return Err(invalid_source()),
+        };
+        Ok(packet.byte_range.start + shift)
+    }
+
     fn ranges(
         &self,
         draft: &IngestDraft,
@@ -115,20 +164,10 @@ impl PacketMap<'_> {
         let mut ranges = Vec::with_capacity(slices.len());
         let mut end = 0;
         for slice in slices {
-            let id = self.packet(slice)?;
-            let packet = draft
-                .packets
-                .get(id.0 as usize)
-                .ok_or_else(invalid_source)?;
-            let shift = match packet.byte_range.len() {
-                TS_PACKET_LEN | TS_204_PACKET_LEN => 0,
-                M2TS_PACKET_LEN => TsPacketStride::M2ts192.ts_offset(),
-                _ => return Err(invalid_source()),
-            };
             if slice.byte_range.is_empty() || slice.byte_range.end > TS_PACKET_LEN {
                 return Err(invalid_source());
             }
-            let base = packet.byte_range.start + shift;
+            let base = Self::ts_start(draft, self.packet(slice)?)?;
             let range = base + slice.byte_range.start..base + slice.byte_range.end;
             if range.start < end {
                 return Err(invalid_source());
@@ -149,8 +188,15 @@ impl PacketMap<'_> {
         let mut pes = Vec::with_capacity(parts.len());
         let mut cursor = 0;
         for part in parts {
+            // Check each PES against its original TS header. A stale tap
+            // must not assign a valid high-TID picture to the base PID.
+            let first = self.packet(part.header_slices.first().ok_or_else(invalid_source)?)?;
+            let start = Self::ts_start(draft, first)?;
+            let packet = TsPacket::decode_exact(read(start..start + TS_PACKET_LEN)?)
+                .map_err(|_| invalid_source())?;
             let ranges = self.ranges(draft, &part.header_slices)?;
-            if part.au_range.start != cursor
+            if packet.pid.get() != self.physical_pid
+                || part.au_range.start != cursor
                 || part.au_range.is_empty()
                 || part.au_range.len() != part.pes_range.len()
                 || part
@@ -169,9 +215,7 @@ impl PacketMap<'_> {
             pes.push(VvcPesRecord {
                 header: MpegUnitSpec {
                     unit: SubUnitId((draft.sub_units.len() + pes.len()) as u32),
-                    packet: Some(
-                        self.packet(part.header_slices.first().ok_or_else(invalid_source)?)?,
-                    ),
+                    packet: Some(first),
                     target: targets::MPEGTS_PES_HEADER,
                     span: span_of(&ranges),
                     ranges,
@@ -194,7 +238,7 @@ impl VvcIndex {
     /// A recovery concerns the selected video PID, not a CC gap on PMT,
     /// audio, or another HLS rendition. The configuration and its picture
     /// share this epoch. Only the picture commits the transition.
-    pub fn epoch_for(
+    fn epoch_for(
         &self,
         track: TrackId,
         pid: u16,
@@ -236,13 +280,64 @@ impl VvcIndex {
         self.origins = VvcOrigins::default();
     }
 
+    /// A demuxed configuration is a declaration attached to the announcing
+    /// AU's packets. It has neither a standalone byte range nor a wire clock.
+    pub fn index_configuration(
+        &mut self,
+        draft: &mut IngestDraft,
+        track: TrackId,
+        media: &StreamMediaFrame,
+        packets: Vec<PacketId>,
+        identity: VvcIdentity,
+    ) -> AnalyzerResult<FrameKind> {
+        let StreamMediaFrame::VideoConfig {
+            config,
+            timestamp_nano,
+            ..
+        } = media
+        else {
+            return Err(invalid_source());
+        };
+        if !matches!(config.as_ref(), VideoConfig::Vvc(_)) || !identity.matches_track(draft, track)
+        {
+            return Err(invalid_source());
+        }
+        register_track(draft, track);
+        let frame_id = FrameId(draft.frames.len() as u32);
+        let epoch = self.epoch_for(
+            track,
+            identity.pid,
+            identity.discontinuity_sequence,
+            identity.after_discontinuity,
+        );
+        super::push_video_config(
+            draft,
+            frame_id,
+            track,
+            config,
+            *timestamp_nano,
+            epoch,
+            format!(
+                "VVC Sequence Config #{} (PID 0x{:04x})",
+                identity.config_generation, identity.physical_pid
+            ),
+        );
+        draft
+            .container_configs
+            .mpegts
+            .vvc_configs
+            .insert(frame_id, identity);
+        self.configuration = Some(frame_id);
+        link_packets(draft, frame_id, packets);
+        Ok(FrameKind::Config)
+    }
+
     /// File and live ingestion use the same physical mapping. Never infer a
     /// boundary, parameter origin or time from the delivered sample bytes.
     pub fn index(
         &mut self,
         draft: &mut IngestDraft,
         track: TrackId,
-        config: Option<FrameId>,
         origin: VvcTransport<'_>,
         read: &impl Fn(Range<usize>) -> AnalyzerResult<Bytes>,
     ) -> AnalyzerResult<FrameKind> {
@@ -256,9 +351,7 @@ impl VvcIndex {
         let VvcTransport {
             media,
             packet_ids: packets,
-            discontinuity_sequence,
-            after_discontinuity,
-            pid,
+            identity,
             pts_ticks_rel,
             dts_ticks_rel,
             packet_seqs,
@@ -268,16 +361,21 @@ impl VvcIndex {
         if frame_info.codec_id != VideoCodecCommon::VVC
             || packet_seqs.len() != packets.len()
             || !packet_seqs.windows(2).all(|s| s[0] < s[1])
-            || draft
-                .tracks
-                .get(track.0 as usize)
-                .is_none_or(|t| t.codec != codecs::VVC)
+            || !identity.matches_track(draft, track)
         {
             return Err(invalid_source());
         }
+        let VvcIdentity {
+            pid,
+            physical_pid,
+            config_generation,
+            discontinuity_sequence,
+            after_discontinuity,
+        } = identity;
         let map = PacketMap {
             seqs: packet_seqs,
             ids: &packets,
+            physical_pid,
         };
         let frame_id = FrameId(draft.frames.len() as u32);
         let payload = map.ranges(draft, framed_slices)?;
@@ -389,6 +487,17 @@ impl VvcIndex {
             return Err(error);
         }
         let epoch = self.commit_epoch(track, pid, discontinuity_sequence, after_discontinuity);
+        // A missing announcement during live replay must not select the last
+        // known configuration by arrival order or by matching physical PID.
+        let records = &draft.container_configs.mpegts;
+        let config = self.configuration.filter(|id| {
+            records.vvc_configs.get(id).is_some_and(|cfg| {
+                cfg.pid == pid
+                    && cfg.discontinuity_sequence == discontinuity_sequence
+                    && cfg.config_generation == config_generation
+            }) && records.frames.get(id).is_some_and(|rec| rec.epoch == epoch)
+                && draft.frames[id.0 as usize].track_id == track
+        });
         draft
             .container_configs
             .video_assembly
@@ -411,7 +520,6 @@ impl VvcIndex {
             caps.reason = None;
         }
         let info = &mut draft.tracks[track.0 as usize];
-        info.source_track_id = Some(pid.into());
         info.width = Some(unit.config().width());
         info.height = Some(unit.config().height());
 
@@ -450,12 +558,13 @@ impl VvcIndex {
             is_corrupted: false,
             is_error_propagated: false,
             summary: format!(
-                "VVC {} (PID 0x{pid:04x})",
+                "VVC {} (PID 0x{physical_pid:04x}, TID {})",
                 if unit.can_start_stream() {
                     "Keyframe"
                 } else {
                     "Frame"
-                }
+                },
+                unit.temporal_id()
             ),
         });
         draft.container_configs.mpegts.frames.insert(
@@ -474,6 +583,8 @@ impl VvcIndex {
             frame_id,
             VvcRecord {
                 pid,
+                physical_pid,
+                config_generation,
                 discontinuity_sequence,
                 pts_ticks_rel,
                 dts_ticks_rel,

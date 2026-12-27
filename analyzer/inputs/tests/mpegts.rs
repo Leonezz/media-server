@@ -3,6 +3,8 @@
 
 #[path = "mpegts/vvc_fixture.rs"]
 mod vvc_fixture;
+#[path = "mpegts/vvc_temporal.rs"]
+mod vvc_temporal;
 
 use std::num::NonZeroU32;
 
@@ -808,6 +810,105 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
     );
 }
 
+fn packet_strides(raw: &[u8]) -> impl Iterator<Item = Bytes> {
+    use mpegts_formats::{TS_204_PACKET_LEN, Ts204Packet};
+    [TS_PACKET_LEN, M2TS_PACKET_LEN, TS_204_PACKET_LEN]
+        .into_iter()
+        .map(move |stride| {
+            let mut wire = BytesMut::new();
+            for (i, bytes) in raw.as_chunks::<TS_PACKET_LEN>().0.iter().enumerate() {
+                let packet = TsPacket::decode_exact(Bytes::copy_from_slice(bytes)).unwrap();
+                match stride {
+                    M2TS_PACKET_LEN => M2tsPacket {
+                        copy_permission_indicator: 0,
+                        arrival_time_stamp: i as u32 * 1000,
+                        packet,
+                    }
+                    .encode(&mut ByteWriter::new(&mut wire))
+                    .unwrap(),
+                    TS_204_PACKET_LEN => Ts204Packet { packet }
+                        .encode(&mut ByteWriter::new(&mut wire))
+                        .unwrap(),
+                    _ => wire.extend_from_slice(bytes),
+                }
+            }
+            wire.freeze()
+        })
+}
+
+#[test]
+fn vvc_temporal_pmt_inspection_marks_an_orphan_subset_at_its_stream_type() {
+    use analyzer_inputs::inspect::inspect_target_bytes;
+    use mpegts_formats::{PmtSection, stream_type};
+    use wire_codec::{BitHit, NodeStatus};
+
+    let (raw, _) = vvc_temporal::transport();
+    let session = Inputs::from_bytes("temporal.ts", raw.into(), None).unwrap();
+    let sig = session
+        .signaling
+        .iter()
+        .find(|event| event.inspect_target == targets::MPEGTS_PMT)
+        .unwrap();
+    let stack = session.resolve_lineage(EntityAnchor::Signaling(sig.id));
+    let legal = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+    assert!(legal.error_message.is_none());
+    let path = "body.stream[0].stream_type";
+    let field = legal.tree.find_by_path(path).unwrap();
+    assert_eq!(
+        &legal.raw_bytes[field.span.byte_range()],
+        &[stream_type::VVC_TEMPORAL_SUBSET]
+    );
+    let mut pmt = PmtSection::decode_exact(legal.raw_bytes).unwrap();
+    // A raw PMT can still describe the orphan. Only complete-program
+    // inspection can flag the missing dependency at its actual wire position.
+    pmt.streams.truncate(1);
+    let inspect = |pmt: &PmtSection| {
+        let bytes = pmt.encode_to_bytes().unwrap();
+        inspect_target_bytes(
+            &session,
+            targets::MPEGTS_PMT,
+            "PMT",
+            ByteBacking::Decoded { bytes },
+            None,
+        )
+        .unwrap()
+    };
+    let orphan = inspect(&pmt);
+    assert!(orphan.error_message.is_some());
+    let invalid = orphan.tree.find_by_path(path).unwrap();
+    assert_eq!(invalid.status, NodeStatus::Invalid);
+    assert_eq!(invalid.span, field.span);
+    assert_eq!(orphan.tree.diagnostics[0].node_id, invalid.id);
+    assert_eq!(orphan.tree.diagnostics[0].span, invalid.span);
+    assert_eq!(
+        orphan.tree.node_at_bit(invalid.span.start),
+        BitHit::Node(invalid.id)
+    );
+    assert!(orphan.tree.find_by_path("crc32").is_some());
+
+    pmt.streams[0].stream_type = stream_type::AVC;
+    let ordinary = inspect(&pmt);
+    assert!(ordinary.error_message.is_none());
+    assert_eq!(ordinary.tree.find_by_path(path).unwrap().span, field.span);
+}
+
+#[test]
+fn vvc_temporal_subsets_use_one_logical_track_and_the_original_pid_for_every_stride() {
+    let (raw, _) = vvc_temporal::transport();
+    for wire in packet_strides(&raw) {
+        let s = Inputs::from_bytes("temporal.ts", wire, None).unwrap();
+        vvc_temporal::check(&s, None);
+        assert_eq!(s.packets.len(), raw.len() / TS_PACKET_LEN);
+    }
+}
+
+#[test]
+fn vvc_temporal_subset_loss_discards_both_queues_and_rebinds_the_recovered_idr() {
+    let raw = vvc_temporal::after_subset_loss();
+    let session = Inputs::from_bytes("subset-loss.ts", raw.into(), None).unwrap();
+    vvc_temporal::check_recovery(&session, None);
+}
+
 #[test]
 fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
     use analyzer_inputs::{
@@ -815,29 +916,12 @@ fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
         ingest::{elementary::assemblies, mpegts::vvc_source},
         record_preview_compatible,
     };
-    use mpegts_formats::{PesHeader, TS_204_PACKET_LEN, Ts204Packet};
+    use mpegts_formats::PesHeader;
     use vvc_fixture::*;
 
     let raw = crossing();
-    for stride in [TS_PACKET_LEN, M2TS_PACKET_LEN, TS_204_PACKET_LEN] {
-        let mut wire = BytesMut::new();
-        for (i, bytes) in raw.as_chunks::<TS_PACKET_LEN>().0.iter().enumerate() {
-            let packet = TsPacket::decode_exact(Bytes::copy_from_slice(bytes)).unwrap();
-            match stride {
-                M2TS_PACKET_LEN => M2tsPacket {
-                    copy_permission_indicator: 0,
-                    arrival_time_stamp: i as u32 * 1000,
-                    packet,
-                }
-                .encode(&mut ByteWriter::new(&mut wire))
-                .unwrap(),
-                TS_204_PACKET_LEN => Ts204Packet { packet }
-                    .encode(&mut ByteWriter::new(&mut wire))
-                    .unwrap(),
-                _ => wire.extend_from_slice(bytes),
-            }
-        }
-        let s = Inputs::from_bytes("crossing.ts", wire.freeze(), None).unwrap();
+    for wire in packet_strides(&raw) {
+        let s = Inputs::from_bytes("crossing.ts", wire, None).unwrap();
         let track = &s.tracks[0];
         assert_eq!(track.codec, codecs::VVC);
         assert_eq!(track.width.zip(track.height), Some((128, 96)));

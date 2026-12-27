@@ -14,6 +14,7 @@ use analyzer_inputs::{
         flv::FlvTagIndexer,
         moq::{self, MoqSignaling},
         mp4::{self, LocatedFrame, Mp4BoxPosition, Mp4Delivery, Mp4Stream},
+        mpegts::{VvcIdentity, VvcTransport},
         signaling::redacted_rtsp_message,
     },
     source::ByteSourceBuilder,
@@ -747,7 +748,8 @@ impl LiveSessionAccumulator {
             StreamMediaFrame::Metadata { .. } => return,
         };
         let frame_id = FrameId(self.draft.frames.len() as u32);
-        let is_video_cfg = matches!(media, StreamMediaFrame::VideoConfig { .. });
+        let is_video_cfg =
+            matches!(media, StreamMediaFrame::VideoConfig { .. }) && source_pid.is_none();
         let is_audio_cfg = matches!(media, StreamMediaFrame::AudioConfig { .. });
         let vcfg = self.ts_video_cfg.get(&track_id).copied();
         let acfg = self.ts_audio_cfg.get(&track_id).copied();
@@ -756,39 +758,50 @@ impl LiveSessionAccumulator {
         let links_published_packets = packets
             .iter()
             .any(|id| (id.0 as usize) < self.published_packets);
-        let result = if let Some(TapFrameSource::MpegTsVvc(origin)) = origin {
-            let origin = *origin;
-            let transport = analyzer_inputs::ingest::mpegts::VvcTransport {
-                media: &media,
-                packet_ids: packets,
-                discontinuity_sequence: origin.discontinuity_sequence,
-                after_discontinuity: origin.after_discontinuity,
-                pid: origin.pid,
-                pts_ticks_rel: origin.pts_ticks_rel,
-                dts_ticks_rel: origin.dts_ticks_rel,
-                packet_seqs: &origin.packet_seqs,
-                framed_slices: &origin.framed_slices,
-                source: origin.source,
-            };
-            self.ts_vvc
-                .index(&mut self.draft, track_id, vcfg, transport, &|r| {
-                    source.slice_bytes(r)
-                })
-        } else {
-            let epoch = match origin {
-                Some(TapFrameSource::MpegTsVvcConfig {
+        let result = match origin {
+            Some(TapFrameSource::MpegTsVvc(origin)) => {
+                let origin = *origin;
+                let transport = VvcTransport {
+                    media: &media,
+                    packet_ids: packets,
+                    identity: VvcIdentity {
+                        pid: origin.pid,
+                        physical_pid: origin.physical_pid,
+                        config_generation: origin.config_generation,
+                        discontinuity_sequence: origin.discontinuity_sequence,
+                        after_discontinuity: origin.after_discontinuity,
+                    },
+                    pts_ticks_rel: origin.pts_ticks_rel,
+                    dts_ticks_rel: origin.dts_ticks_rel,
+                    packet_seqs: &origin.packet_seqs,
+                    framed_slices: &origin.framed_slices,
+                    source: origin.source,
+                };
+                self.ts_vvc
+                    .index(&mut self.draft, track_id, transport, &|r| {
+                        source.slice_bytes(r)
+                    })
+            }
+            Some(TapFrameSource::MpegTsVvcConfig {
+                pid,
+                physical_pid,
+                config_generation,
+                discontinuity_sequence,
+                after_discontinuity,
+            }) => self.ts_vvc.index_configuration(
+                &mut self.draft,
+                track_id,
+                &media,
+                packets,
+                VvcIdentity {
                     pid,
+                    physical_pid,
+                    config_generation,
                     discontinuity_sequence,
                     after_discontinuity,
-                }) => self.ts_vvc.epoch_for(
-                    track_id,
-                    pid,
-                    discontinuity_sequence,
-                    after_discontinuity,
-                ),
-                _ => self.ts_epoch,
-            };
-            analyzer_inputs::ingest::mpegts::index_delivered_ts_frame(
+                },
+            ),
+            _ => analyzer_inputs::ingest::mpegts::index_delivered_ts_frame(
                 &mut self.draft,
                 frame_id,
                 media,
@@ -796,12 +809,12 @@ impl LiveSessionAccumulator {
                 |r| source.slice_bytes(r),
                 &mut self.audio,
                 track_id,
-                epoch,
+                self.ts_epoch,
                 missing_fragments,
                 vcfg,
                 acfg,
                 audio_cursor,
-            )
+            ),
         };
         if result.is_err()
             && self.draft.tracks[track_id.0 as usize].codec == analyzer_inputs::codecs::VVC

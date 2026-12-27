@@ -382,7 +382,10 @@ fn inspect_builtin(
             from_report(&slice, Ts204Packet::inspect_bytes(slice.clone()))
         }
         crate::targets::MPEGTS_PAT => from_report(&slice, PatSection::inspect_bytes(slice.clone())),
-        crate::targets::MPEGTS_PMT => from_report(&slice, PmtSection::inspect_bytes(slice.clone())),
+        crate::targets::MPEGTS_PMT => from_report(
+            &slice,
+            PmtSection::inspect_bytes_with(slice.clone(), mpegts_formats::VvcProgramCheck),
+        ),
         crate::targets::MPEGTS_PES_HEADER => {
             from_report(&slice, PesHeader::inspect_bytes(slice.clone()))
         }

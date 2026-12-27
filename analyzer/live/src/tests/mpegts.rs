@@ -3,6 +3,8 @@
 
 #[path = "../../../inputs/tests/mpegts/vvc_fixture.rs"]
 mod vvc_fixture;
+#[path = "../../../inputs/tests/mpegts/vvc_temporal.rs"]
+mod vvc_temporal;
 
 use std::time::Duration;
 
@@ -687,6 +689,135 @@ fn vvc_http_ts_and_hls_recording_share_the_exact_pes_and_nal_sources() {
 }
 
 #[test]
+fn vvc_temporal_http_and_split_hls_retain_the_same_packets_and_base_parameter_sets() {
+    use analyzer_inputs::ingest::elementary::assemblies;
+
+    let (raw, split) = vvc_temporal::transport();
+    let (head, tail) = raw.split_at(split);
+    let manifest = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-DISCONTINUITY-SEQUENCE:17\n#EXTINF:0.05,\nhead.ts\n#EXTINF:0.35,\ntail.ts\n#EXT-X-ENDLIST\n";
+    let base = spawn_http_server(vec![
+        ("/video.ts".into(), "video/mp2t", raw.clone(), true),
+        ("/head.ts".into(), "video/mp2t", head.to_vec(), true),
+        ("/tail.ts".into(), "video/mp2t", tail.to_vec(), true),
+        (
+            "/index.m3u8".into(),
+            "application/vnd.apple.mpegurl",
+            manifest.as_bytes().to_vec(),
+            false,
+        ),
+    ]);
+    for (name, protocol, sequence) in [
+        ("video.ts", protocols::HTTP_TS, None),
+        ("index.m3u8", protocols::HLS, Some(17)),
+    ] {
+        let handle = LiveCaptureHandle::start_with_options(
+            format!("{base}/{name}"),
+            CaptureOptions {
+                protocol: Some(protocol),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        wait_until_terminal(&handle);
+        let session = handle.snapshot().unwrap();
+        vvc_temporal::check(&session, sequence);
+        assert_eq!(session.packets.len(), raw.len() / TS_PACKET_LEN);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let playlist = dir.path().join("index.m3u8");
+    std::fs::write(&playlist, manifest).unwrap();
+    std::fs::write(dir.path().join("head.ts"), head).unwrap();
+    std::fs::write(dir.path().join("tail.ts"), tail).unwrap();
+    let session = open_recording(&playlist).unwrap();
+    vvc_temporal::check(&session, Some(17));
+    let first_upper = &assemblies(&session).unwrap().frames()[2];
+    let slice = &session.sub_units[first_upper.coded.start];
+    let files = session
+        .unit_ranges(slice)
+        .iter()
+        .map(|r| {
+            let (path, offset) = session.source.file_position(r.start).unwrap();
+            let original = std::fs::read(path).unwrap();
+            let start = offset as usize;
+            assert_eq!(
+                &original[start..start + r.len()],
+                &session.source.as_slice()[r.clone()]
+            );
+            path.file_name().unwrap().to_str().unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(files, ["head.ts", "tail.ts"]);
+}
+
+#[test]
+fn vvc_temporal_hls_recovery_cannot_reuse_the_previous_parameter_generation() {
+    use vvc_fixture::*;
+    // Close the old single-PID presentation with EOS and EOB, then reuse
+    // its base PID for an independent presentation with temporal subsets.
+    let closed = [&VTM[..FIRST_END], &[0, 0, 1, 0, 0xa9, 0, 0, 1, 0, 0xb1]].concat();
+    let old = transport(
+        mpegts_formats::stream_type::VVC,
+        &[(&closed, Some(BASE), None)],
+    );
+    let (new, _) = vvc_temporal::transport();
+    let dir = tempfile::tempdir().unwrap();
+    let playlist = dir.path().join("index.m3u8");
+    std::fs::write(&playlist, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-DISCONTINUITY-SEQUENCE:17\n#EXTINF:0.1,\nold.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:0.4,\nnew.ts\n#EXT-X-ENDLIST\n").unwrap();
+    std::fs::write(dir.path().join("old.ts"), old).unwrap();
+    std::fs::write(dir.path().join("new.ts"), new).unwrap();
+    let session = open_recording(&playlist).unwrap();
+    vvc_temporal::check_recovery(&session, Some(17));
+}
+
+#[test]
+fn vvc_temporal_replay_does_not_bind_a_stale_configuration_on_the_same_pid() {
+    use analyzer_inputs::ingest::mpegts::{vvc_config_source, vvc_source};
+    use client_utils::tap::{MemoryTap, TapEvent, TapFrameSource, TapQosEvent};
+
+    let raw = vvc_temporal::after_subset_loss();
+    let now = std::time::Instant::now();
+    let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
+    let mut tap = MemoryTap::new();
+    let mut frames = vec![];
+    engine.push_bytes(&raw, now, &mut tap, &mut frames).unwrap();
+    engine.finish_eof(now, &mut tap, &mut frames).unwrap();
+    let mut acc = crate::accumulator::LiveSessionAccumulator::new("replay.ts", formats::MPEG_TS);
+    for (at, mut event) in tap.snapshot() {
+        if let TapEvent::Qos(TapQosEvent::FrameLineage {
+            source:
+                Some(TapFrameSource::MpegTsVvcConfig {
+                    config_generation, ..
+                }),
+            ..
+        }) = &mut event
+            && *config_generation == 2
+        {
+            // A stale declaration with otherwise correct packet links,
+            // timestamp, logical PID and recovery epoch.
+            *config_generation = 1;
+        }
+        acc.push_tap_event(at, event);
+    }
+    for frame in frames {
+        acc.push_media_frame(frame);
+    }
+    let session = acc.snapshot_final().unwrap();
+    assert_eq!(session.frames.len(), 15);
+    assert_eq!(
+        session.sample_binding(&session.frames[1]).configuration,
+        Some(session.frames[0].id)
+    );
+    let stale = vvc_config_source(&session, session.frames[2].id).unwrap();
+    assert_eq!(stale.config_generation, 1);
+    for frame in session.frames.iter().skip(3) {
+        let au = vvc_source(&session, frame.id).unwrap();
+        assert_eq!((au.pid, au.config_generation), (stale.pid, 2));
+        assert_eq!(session.sample_binding(frame).configuration, None);
+    }
+}
+
+#[test]
 fn vvc_ts_wire_recovery_is_pid_local_and_never_claims_missing_bytes_in_an_intact_picture() {
     use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
     use client_utils::tap::{MemoryTap, TapEvent, TapFrameSource, TapQosEvent, TapSequencer};
@@ -813,7 +944,8 @@ fn vvc_ts_late_source_replay_updates_packet_links_without_changing_earlier_snaps
 #[test]
 fn vvc_ts_large_inflight_au_keeps_early_transport_ids_and_charges_lineage_memory() {
     use client_utils::tap::{
-        BoundedTap, MemoryTap, TapEvent, TapFrameSource, TapQosEvent, TapSequencer, WireTap,
+        BoundedTap, MemoryTap, TapEvent, TapFrameSource, TapQosEvent, TapSequencer, TapUnitId,
+        WireTap,
     };
     use vvc_fixture::*;
     let mut payload = VTM[..FIRST_END].to_vec();
@@ -860,10 +992,16 @@ fn vvc_ts_large_inflight_au_keeps_early_transport_ids_and_charges_lineage_memory
         panic!()
     };
     assert_eq!(*id, units[0]);
-    let (mut bounded, receiver) =
-        BoundedTap::capture(std::num::NonZeroUsize::MIN, vvc.retained_bytes() - 1);
-    bounded.on_event(*at, event.clone());
-    assert!(receiver.truncated());
+    let summary = format!("{vvc:?}");
+    assert!(!summary.contains("PesHeader") && !summary.contains("PacketSliceRef"));
+    let bytes = size_of::<(std::time::Instant, TapEvent)>()
+        + units.capacity() * size_of::<TapUnitId>()
+        + vvc.retained_bytes();
+    for (limit, truncated) in [(bytes - 1, true), (bytes, false)] {
+        let (mut bounded, receiver) = BoundedTap::capture(std::num::NonZeroUsize::MIN, limit);
+        bounded.on_event(*at, event.clone());
+        assert_eq!(receiver.truncated(), truncated);
+    }
 }
 
 #[test]
@@ -882,17 +1020,24 @@ fn vvc_ts_bad_or_missing_source_never_commits_a_partial_au_or_uses_avc_framing()
     engine.push_bytes(&raw, now, &mut tap, &mut frames).unwrap();
     engine.finish_eof(now, &mut tap, &mut frames).unwrap();
     assert_eq!(frames.len(), 2);
-    for omit in [true, false] {
+    enum Defect {
+        Missing,
+        WrongPid,
+        InvalidNal,
+    }
+    for defect in [Defect::Missing, Defect::WrongPid, Defect::InvalidNal] {
         let mut acc = LiveSessionAccumulator::new("bad.ts", formats::MPEG_TS);
         for (at, mut event) in tap.snapshot() {
             if let TapEvent::Qos(TapQosEvent::FrameLineage { source, .. }) = &mut event
                 && let Some(TapFrameSource::MpegTsVvc(vvc)) = source
             {
-                if omit {
-                    *source = None;
-                } else {
-                    // Fail on the last NAL, after indexing both PES and earlier NALs.
-                    vvc.source.nals.last_mut().unwrap().unit_index = Some(usize::MAX);
+                match defect {
+                    Defect::Missing => *source = None,
+                    Defect::WrongPid => vvc.physical_pid = vvc_temporal::SUBSET,
+                    Defect::InvalidNal => {
+                        // Fail on the last NAL, after indexing both PES and earlier NALs.
+                        vvc.source.nals.last_mut().unwrap().unit_index = Some(usize::MAX);
+                    }
                 }
             }
             acc.push_tap_event(at, event);

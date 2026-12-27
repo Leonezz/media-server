@@ -347,7 +347,10 @@ pub enum TapFrameSource {
     /// It shares the track identity and epoch, but owns no physical bytes.
     #[cfg(feature = "mpegts-lineage")]
     MpegTsVvcConfig {
+        /// Logical base PID and the PID carrying the announcing AU.
         pid: u16,
+        physical_pid: u16,
+        config_generation: u64,
         discontinuity_sequence: Option<u64>,
         after_discontinuity: bool,
     },
@@ -358,7 +361,12 @@ pub enum TapFrameSource {
 #[cfg(feature = "mpegts-lineage")]
 #[derive(Clone, PartialEq, Eq)]
 pub struct TapVvcSource {
+    /// Logical base PID shared by all temporal subsets.
     pub pid: u16,
+    /// Actual PID of the PES packets contributing to this picture.
+    pub physical_pid: u16,
+    /// The adapter's selected configuration, independent of the manifest clock.
+    pub config_generation: u64,
     /// Manifest clock epoch for HLS, absent for a raw TS stream.
     pub discontinuity_sequence: Option<u64>,
     /// A complete recovery picture, after discarding earlier damaged data.
@@ -375,6 +383,8 @@ impl std::fmt::Debug for TapVvcSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TapVvcSource")
             .field("pid", &self.pid)
+            .field("physical_pid", &self.physical_pid)
+            .field("config_generation", &self.config_generation)
             .field("packets", &self.packet_seqs.len())
             .field("pes", &self.source.pes.len())
             .field("nals", &self.source.nals.len())
@@ -802,6 +812,8 @@ fn bounded_capture_charges_spilled_lineage_even_for_synthesized_configs() {
                 #[cfg(feature = "mpegts-lineage")]
                 source: Some(TapFrameSource::MpegTsVvcConfig {
                     pid: 0x100,
+                    physical_pid: 0x102,
+                    config_generation: 3,
                     discontinuity_sequence: Some(1),
                     after_discontinuity: false,
                 }),
