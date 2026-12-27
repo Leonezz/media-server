@@ -5,9 +5,10 @@ use std::{
 };
 
 use analyzer_core::{
-    AnalysisSession, EntityAnchor, FrameId, FrameKind, InspectTarget, InspectView, LayerRole,
-    PacketId, SignalingId, TransportId,
+    AnalysisEntity, AnalysisSession, EntityAnchor, FrameId, FrameKind, InspectTarget, InspectView,
+    LayerRole, PacketId, SignalingId, TransportId, presentation::ActionKind,
 };
+use analyzer_playback::VideoSelection;
 
 use crate::{
     AnalysisView, AppEffect, DecodeGen, DecodeSummary, InspectorDataMode, InspectorTab,
@@ -124,7 +125,7 @@ pub struct SessionState {
     watch_overrides: HashMap<InspectTarget, Vec<(String, bool)>>,
     pub prev_watch_values: HashMap<String, String>,
 
-    pub decode_action: Option<analyzer_core::presentation::DecodeActionId>,
+    pub decode_selection: VideoSelection,
     pub decode_gen: DecodeGen,
     pub pending_decode_frame: Option<FrameId>,
     pub decode_summary: Option<DecodeSummary>,
@@ -218,7 +219,7 @@ impl SessionState {
             source_path,
             coverage: None,
             requested_time: None,
-            stage_data: project_stage_data(Default::default(), &session, anchor),
+            stage_data: Self::selected_stage(Default::default(), &session, &selection),
             session,
             live: LiveState::new(is_live),
             transport_view: TransportView::Full,
@@ -251,7 +252,7 @@ impl SessionState {
             watched_fields: Vec::new(),
             watch_overrides: HashMap::new(),
             prev_watch_values: HashMap::new(),
-            decode_action: None,
+            decode_selection: VideoSelection::Default,
             decode_gen: DecodeGen(0),
             pending_decode_frame: None,
             decode_summary: None,
@@ -278,8 +279,27 @@ impl SessionState {
     /// Rebuild localized presentation for the existing anchor. In particular a
     /// language change must not move the selection or invalidate pending decode.
     pub fn refresh_stage_data(&mut self) {
-        self.stage_data =
-            project_stage_data(self.playback, &self.session, self.selection.stage_anchor());
+        self.stage_data = Self::selected_stage(self.playback, &self.session, &self.selection);
+    }
+
+    fn selected_stage(
+        playback: analyzer_playback::Playback,
+        session: &AnalysisSession,
+        selection: &SelectionState,
+    ) -> StageDataKind {
+        let mut stage = project_stage_data(playback, session, selection.stage_anchor());
+        // The trigger owns navigation and decode requests. The displayed
+        // picture may have been reconstructed in a different GOP.
+        if let StageDataKind::Video { frame_id, meta } = &mut stage
+            && let Some(source) =
+                Self::video_selection(session, selection, *frame_id).producer(session, *frame_id)
+            && source.record != *frame_id
+            && let Some(frame) = session.frame(source.record)
+        {
+            meta.kind_badge = crate::frame_badge(session, frame);
+            meta.gop_index = frame.gop_index;
+        }
+        stage
     }
 
     /// A single generation covers the selected medium. Switching away invalidates
@@ -295,30 +315,16 @@ impl SessionState {
             .pending_decode_frame
             .or(self.decoded_audio_frame)
             .or_else(|| self.decode_summary.as_ref().map(|s| s.frame_id));
-        // Picture, action and display links resolve to the producer or
-        // trigger unit. An implicit first syntax unit in a record selection
-        // must never override that record's default display.
-        let action = match (self.selection.anchor, &self.stage_data) {
-            (EntityAnchor::SubUnit(unit), StageDataKind::Video { frame_id, .. }) => {
-                use analyzer_core::presentation::ActionKind;
-                let graph = self.session.presentation();
-                graph
-                    .action_for_unit(unit)
-                    .filter(|owner| {
-                        owner.record == *frame_id
-                            && !matches!(owner.kind, ActionKind::Configure(_))
-                            && graph.actions_for_record(*frame_id).any(|a| {
-                                a.id != owner.id && !matches!(a.kind, ActionKind::Configure(_))
-                            })
-                    })
-                    .map(|a| a.id)
+        let selection = match self.stage_data {
+            StageDataKind::Video { frame_id, .. } => {
+                Self::video_selection(&self.session, &self.selection, frame_id)
             }
-            _ => None,
+            _ => VideoSelection::Default,
         };
-        if target == requested && action == self.decode_action {
+        if target == requested && selection == self.decode_selection {
             return Vec::new();
         }
-        self.decode_action = action;
+        self.decode_selection = selection;
         self.decode_gen = self.decode_gen.next();
         self.decode_summary = None;
         self.decoded_audio_frame = None;
@@ -327,11 +333,48 @@ impl SessionState {
             return Vec::new();
         };
         vec![AppEffect::DecodeFrame {
-            action,
+            selection,
             session_id: self.id,
             frame_id,
             decode_gen: self.decode_gen,
         }]
+    }
+
+    fn video_selection(
+        session: &AnalysisSession,
+        selection: &SelectionState,
+        frame: FrameId,
+    ) -> VideoSelection {
+        let graph = session.presentation();
+        // The byte anchor of several display events can be the same unit.
+        // Only a deliberate unit selection may use its owning action.
+        let action = match selection.analysis.map(|key| key.entity) {
+            Some(AnalysisEntity::Picture(id)) => return VideoSelection::Picture(id),
+            Some(AnalysisEntity::Display(id)) => return VideoSelection::Display(id),
+            Some(AnalysisEntity::Action(id)) => graph.action(id),
+            _ => match selection.anchor {
+                EntityAnchor::SubUnit(id) => graph.action_for_unit(id).filter(|owner| {
+                    owner.record == frame
+                        && !matches!(owner.kind, ActionKind::Configure(_))
+                        && ((matches!(owner.kind, ActionKind::Reconstruct(_))
+                            && owner.display.is_none())
+                            || graph.actions_for_record(frame).any(|a| {
+                                a.id != owner.id && !matches!(a.kind, ActionKind::Configure(_))
+                            })
+                            || graph.displays_for_action(owner.id).nth(1).is_some())
+                }),
+                _ => None,
+            },
+        };
+        match action {
+            Some(action) => match action.kind {
+                ActionKind::Reconstruct(id) if action.display.is_none() => {
+                    VideoSelection::Picture(id)
+                }
+                _ => VideoSelection::Action(action.id),
+            },
+            None => VideoSelection::for_record(session, frame),
+        }
     }
 
     pub fn apply_decode_summary(&mut self, summary: DecodeSummary) -> bool {

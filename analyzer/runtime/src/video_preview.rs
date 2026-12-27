@@ -12,7 +12,8 @@ use std::{
 use analyzer_app::VideoStep;
 use analyzer_core::{AnalysisSession, FrameId};
 use analyzer_playback::{
-    ChannelView, DecodeState, FrameError, Playback, VideoCursor, display::DisplayCursor,
+    ChannelView, DecodeState, FrameError, Playback, VideoCursor, VideoSelection,
+    display::DisplayCursor,
 };
 use image::RgbaImage;
 use yams_diagnostics::{Diagnostic, Reason, reason};
@@ -45,7 +46,7 @@ pub struct PreviewCursor {
     session: Arc<AnalysisSession>,
     decoder: VideoCursor,
     display: DisplayCursor,
-    pending: BTreeMap<FrameId, Result<RgbaImage, PreviewError>>,
+    pending: BTreeMap<(FrameId, VideoSelection), Result<RgbaImage, PreviewError>>,
 }
 
 impl PreviewCursor {
@@ -58,8 +59,8 @@ impl PreviewCursor {
         }
     }
 
-    /// Earlier source records that display *after* the requested one need
-    /// to be retained before crossing them. Never decode through an entire
+    /// Earlier producers that display *after* the requested one need to be
+    /// retained before crossing them. Never decode through an entire
     /// track in advance. A future error is reported at its own display time.
     pub fn picture(
         &mut self,
@@ -72,46 +73,67 @@ impl PreviewCursor {
             return Err(PreviewError::Cancelled);
         }
         let following = &following[..following.len().min(WINDOW - 1)];
-        let ready = self.pending.remove(&current.id);
+        let key = |step: &VideoStep| (step.id, step.selection);
+        let ready = self.pending.remove(&key(&current));
         self.pending
-            .retain(|id, _| following.iter().any(|p| p.id == *id));
+            .retain(|id, _| following.iter().any(|p| key(p) == *id));
         if let Some(picture) = ready {
             return picture;
         }
+        // A later trigger can release an earlier reconstruction. In a
+        // bundled sample the two producers can even have the same record.
+        let order = |step: &VideoStep| {
+            step.selection
+                .producer(&self.session, step.id)
+                .map_or((step.id, None), |action| (action.record, Some(action.id)))
+        };
+        let current_order = order(&current);
         let mut prior: Vec<_> = following
             .iter()
-            .map(|p| p.id)
-            .filter(|&id| id < current.id && !self.pending.contains_key(&id))
+            .copied()
+            .filter(|p| order(p) < current_order && !self.pending.contains_key(&key(p)))
             .collect();
-        prior.sort_unstable();
-        for id in prior {
-            let picture = self.decode(id, stopped);
+        prior.sort_unstable_by_key(order);
+        for step in prior {
+            let picture = self.decode(step, stopped);
             if stopped() {
                 return Err(PreviewError::Cancelled);
             }
-            self.pending.insert(id, picture);
+            self.pending.insert(key(&step), picture);
         }
-        self.decode(current.id, stopped)
+        self.decode(current, stopped)
     }
 
     fn decode(
         &mut self,
-        id: FrameId,
+        step: VideoStep,
         stopped: impl Fn() -> bool,
     ) -> Result<RgbaImage, PreviewError> {
-        if let Some(image) = crate::display::render(
-            &mut self.display,
-            &self.session,
-            id,
-            crate::display::PREVIEW,
-            &stopped,
-        ) {
+        let id = step.id;
+        // Both the platform backend and the cheap native thumbnail API
+        // accept only a record. Use them only when that uniquely identifies
+        // the requested output, never for a deferred sibling or a producer.
+        let by_record = step.selection.is_record_preview(&self.session, id);
+        if by_record
+            && let Some(image) = crate::display::render(
+                &mut self.display,
+                &self.session,
+                id,
+                crate::display::PREVIEW,
+                &stopped,
+            )
+        {
             return Ok(image);
         }
         if stopped() {
             return Err(PreviewError::Cancelled);
         }
-        let state = self.decoder.decode_thumbnail(&self.session, id, &stopped);
+        let state = if by_record {
+            self.decoder.decode_thumbnail(&self.session, id, &stopped)
+        } else {
+            self.decoder
+                .decode_selection(&self.session, id, step.selection, &stopped)
+        };
         if stopped() {
             return Err(PreviewError::Cancelled);
         }
@@ -197,6 +219,56 @@ mod tests {
         assert!(matches!(
             preview.picture(step(2), &[], &stop),
             Err(PreviewError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn av2_continuous_playback_does_not_coalesce_outputs_of_the_same_action() {
+        let session = Inputs::from_bytes(
+            "svt.ivf",
+            include_bytes!("../../inputs/tests/svt-av2.ivf")
+                .as_slice()
+                .into(),
+            None,
+        )
+        .unwrap();
+        let track = session.frames[0].track_id;
+        let tab = SessionState::new(SessionId(7), "svt".into(), None, false, session).0;
+        let steps: Vec<_> = tab.video_steps(track, None).collect();
+        assert_eq!(steps.len(), 3);
+        assert!(!VideoSelection::Default.is_record_preview(&tab.session, FrameId(1)));
+        let software = analyzer_decode::playback();
+        // The mock platform renders any record after #0 as its ID. Neither
+        // sibling can be served by a renderer which only knows record #1.
+        let mut preview = PreviewCursor::new(
+            crate::display::tests::display(software),
+            tab.session.clone(),
+        );
+        let mut reference = software.video();
+        let stop = AtomicBool::new(false);
+        for (index, (step, expected)) in steps.iter().zip([16, 44, 72]).enumerate() {
+            let image = preview.picture(*step, &steps[index + 1..], &stop).unwrap();
+            if index == 1 {
+                assert!(
+                    preview
+                        .pending
+                        .contains_key(&(steps[2].id, steps[2].selection))
+                );
+            } else {
+                assert!(preview.pending.is_empty());
+            }
+            let state = reference.decode_selection(&tab.session, step.id, step.selection, || false);
+            let frame = state.frame().unwrap();
+            assert_eq!(frame.probe_pixel(0, 0).unwrap().luma_y, expected);
+            assert_eq!(image.as_raw(), &frame.to_bgra(ChannelView::Rgb));
+        }
+        let foreign = VideoStep {
+            selection: steps[0].selection,
+            ..steps[1]
+        };
+        assert!(matches!(
+            preview.picture(foreign, &[], &stop),
+            Err(PreviewError::Decode(_))
         ));
     }
 

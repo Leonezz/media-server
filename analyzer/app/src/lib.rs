@@ -24,7 +24,7 @@ pub use types::{
     FilterPreset, InspectLayer, InspectorDataMode, InspectorTab, ListViewTab, NavEntry, NavHistory,
     OverlayState, ReferenceScope, ScrollRequest, ScrollTarget, SessionId, SessionSlot, SyncLink,
     SyncMode, TaskId, TimelineAxisMode, TimelineCurveOverlay, TimelineDimension,
-    TimelineTypeFilter, TransportView, VideoComparison, VideoFocus,
+    TimelineTypeFilter, TransportView, VideoComparison, VideoFocus, VideoPin,
 };
 
 #[cfg(test)]
@@ -1455,7 +1455,7 @@ mod tests {
         let effects = engine.reduce(select(audio));
         let decode_gen = engine.active_tab().decode_gen;
         assert!(effects.contains(&AppEffect::DecodeFrame {
-            action: None,
+            selection: Default::default(),
             session_id,
             frame_id: audio,
             decode_gen
@@ -1824,7 +1824,15 @@ mod tests {
             anchor: EntityAnchor::Frame(FrameId(id)),
         };
         engine.reduce(select(3));
-        let pin = Some(VideoComparison::Pinned(FrameId(3)));
+        let record = |id| VideoPin {
+            frame: FrameId(id),
+            selection: Default::default(),
+        };
+        let pin = Some(VideoComparison::Pinned(record(3)));
+        assert_eq!(
+            Some(serde_json::from_str::<VideoComparison>(r#"{"Pinned":3}"#).unwrap()),
+            pin
+        );
         engine.reduce(AppCommand::SetVideoComparison(pin));
         engine.reduce(select(5));
         let before = engine.active_tab().current_position();
@@ -1840,13 +1848,13 @@ mod tests {
             sample: None,
         });
         engine.reduce(AppCommand::SwapPinnedFrame {
-            from: FrameId(4),
-            pinned: FrameId(3),
+            from: record(4),
+            pinned: record(3),
         });
         assert_eq!(engine.active_tab().current_position(), before);
         engine.reduce(AppCommand::SwapPinnedFrame {
-            from: FrameId(5),
-            pinned: FrameId(3),
+            from: record(5),
+            pinned: record(3),
         });
         assert_eq!(
             engine.active_tab().selection.selected_frame,
@@ -1854,7 +1862,7 @@ mod tests {
         );
         assert_eq!(
             engine.active_tab().video_focus.comparison,
-            Some(VideoComparison::Pinned(FrameId(5)))
+            Some(VideoComparison::Pinned(record(5)))
         );
         engine.reduce(AppCommand::NavigateBack);
         assert_eq!(engine.active_tab().current_position(), before);

@@ -17,7 +17,6 @@ use crate::{
     widgets::guide::GuideStrip,
 };
 use analyzer_app::{AnalysisView, AppCommand, SessionState};
-use analyzer_core::EntityAnchor;
 use gpui::{
     App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
@@ -436,10 +435,7 @@ impl AnalyzerWorkbench {
                         };
                         menu = menu.item(
                             PopupMenuItem::new(label)
-                                .disabled(
-                                    kind.is_some()
-                                        && tab.session.nearest_presentation(id, i64::MIN).is_none(),
-                                )
+                                .disabled(kind.is_some() && !tab.media_track_available(id))
                                 .checked(current == Some(id))
                                 .on_click(send(command)),
                         );
@@ -951,22 +947,22 @@ impl AnalyzerWorkbench {
                     .children(
                         [t!("workbench_previous"), t!("workbench_next")]
                             .into_iter()
-                            .zip(tab.gap_neighbors())
-                            .filter_map(|(label, id)| {
-                                let id = id?;
-                                let time = analyzer_app::format_micros(
-                                    tab.session.frame_time(id)?.micros(),
-                                );
+                            .zip(tab.gap_points())
+                            .filter_map(|(label, point)| {
+                                let point = point?;
+                                let step = point.video_step(&tab.session)?;
+                                let command = step.command(&tab.session)?;
+                                let pin = analyzer_app::VideoPin {
+                                    frame: step.id,
+                                    selection: step.selection,
+                                };
+                                let time = analyzer_app::format_micros(point.at);
                                 Some(
-                                    action(("gap-neighbor", id.0 as usize))
+                                    action(("gap-neighbor", point.id.0 as usize))
                                         .outline()
-                                        .label(format!("{label} #{} · {time}", id.0))
+                                        .label(format!("{label} #{} · {time}", pin.label()))
                                         .on_click(cx.listener(move |this, _, w, cx| {
-                                            this.services.dispatch(
-                                                AppCommand::SelectAnchor(EntityAnchor::Frame(id)),
-                                                Some(w),
-                                                cx,
-                                            );
+                                            this.services.dispatch(command.clone(), Some(w), cx);
                                             w.focus(&this.focus_handle, cx);
                                         })),
                                 )

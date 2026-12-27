@@ -289,7 +289,7 @@ fn matched(engine: &WorkspaceEngine) -> Option<(&SessionState, ComparisonMatch)>
     engine.try_active_tab()?;
     let b = engine.secondary_tab()?;
     let pair = engine.comparison_match()?;
-    if pair.anchor != b.selection.anchor {
+    if !pair.is_selected(b) {
         return None;
     }
     // A nested sample can override the current frame without replacing its
@@ -311,12 +311,16 @@ fn source(slot: &str, tab: &SessionState, frame: &MediaFrame) -> Line<'static> {
         (false, true) => " · propagated error",
         _ => "",
     };
+    let pin = tab.current_video_pin().filter(|p| p.frame == frame.id);
+    let record = pin.map_or_else(|| frame.id.0.to_string(), analyzer_app::VideoPin::label);
+    let badge = match (&tab.stage_data, pin) {
+        (analyzer_app::StageDataKind::Video { meta, .. }, Some(_)) => meta.kind_badge,
+        _ => frame_badge(&tab.session, frame),
+    };
     Line::styled(
         format!(
-            "{slot}  #{} · T{} · {} · {}{damage} · {}",
-            frame.id.0,
+            "{slot}  #{record} · T{} · {badge} · {}{damage} · {}",
             frame.track_id.0,
-            frame_badge(&tab.session, frame),
             clean(frame.codec.short_name()),
             clean(&tab.title)
         ),
@@ -345,9 +349,12 @@ fn metrics(
     rb: &MediaFrame,
 ) {
     let (Some(pa), Some(pb)) = (
-        TimingPoint::new(&a.session, ra.id),
-        TimingPoint::new(&b.session, rb.id),
+        TimingPoint::for_preview(a, ra.id),
+        TimingPoint::for_preview(b, rb.id),
     ) else {
+        return;
+    };
+    let (Some(ra), Some(rb)) = (a.session.frame(pa.id), b.session.frame(pb.id)) else {
         return;
     };
     let local = |tab: &SessionState, frame: &MediaFrame| {

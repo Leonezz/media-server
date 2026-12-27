@@ -297,10 +297,16 @@ impl SessionState {
     /// Configs alone do not make a track playable.
     pub fn view_available(&self, view: AnalysisView) -> bool {
         view.track_kind().is_none_or(|kind| {
-            self.session.tracks.iter().any(|track| {
-                track.kind == kind && self.session.nearest_presentation(track.id, 0).is_some()
-            })
+            self.session
+                .tracks
+                .iter()
+                .any(|track| track.kind == kind && self.media_track_available(track.id))
         })
+    }
+
+    pub fn media_track_available(&self, id: TrackId) -> bool {
+        self.session.nearest_presentation(id, i64::MIN).is_some()
+            || self.timeline_model.first_untimed_picture(id).is_some()
     }
 
     /// An explicit media selection survives visits to other views. A clock
@@ -319,8 +325,7 @@ impl SessionState {
                 .map(|f| f.track_id),
         };
         let eligible = |id: TrackId| {
-            self.session.track(id).is_some_and(|t| t.kind == kind)
-                && self.session.nearest_presentation(id, i64::MIN).is_some()
+            self.session.track(id).is_some_and(|t| t.kind == kind) && self.media_track_available(id)
         };
         current
             .filter(|&id| eligible(id))
@@ -366,23 +371,42 @@ impl SessionState {
 
     /// Resolve at the same instant only when both tracks share a clock.
     /// Explicitly choosing an unrelated clock opens its first presentation.
-    pub fn media_track_anchor(&self, track: TrackId) -> Option<EntityAnchor> {
+    pub(crate) fn media_track_target(
+        &self,
+        track: TrackId,
+    ) -> Option<(EntityAnchor, Option<analyzer_core::AnalysisKey>)> {
         let lanes = &self.timeline_model.presentation;
         if let Some((origin, at)) = self.presentation_position()
             && let Some(lane) = lanes.track(track)
             && (origin == track
                 || (!lane.local_clock && !lanes.track(origin).is_some_and(|t| t.local_clock)))
         {
-            return Some(
-                lane.covering(at)
-                    .map_or(EntityAnchor::TrackTime { track, pts_us: at }, |p| {
-                        EntityAnchor::Frame(p.id)
-                    }),
-            );
+            let Some(point) = lane.covering(at) else {
+                return Some((EntityAnchor::TrackTime { track, pts_us: at }, None));
+            };
+            let (id, key) = point
+                .video_step(&self.session)?
+                .destination(&self.session)?;
+            return Some((EntityAnchor::Frame(id), key));
         }
-        self.session
+        let (id, key) = self.first_media_target(track)?;
+        Some((EntityAnchor::Frame(id), key))
+    }
+
+    fn first_media_target(
+        &self,
+        track: TrackId,
+    ) -> Option<(FrameId, Option<analyzer_core::AnalysisKey>)> {
+        if self.session.track(track)?.kind == TrackKind::Video
+            && let Some(step) = self.video_steps(track, None).next()
+        {
+            return step.destination(&self.session);
+        }
+        let id = self
+            .session
             .nearest_presentation(track, i64::MIN)
-            .map(EntityAnchor::Frame)
+            .or_else(|| self.timeline_model.first_untimed_picture(track))?;
+        Some((id, None))
     }
 
     pub(super) fn tail_for(&self, view: AnalysisView) -> Option<FrameId> {
@@ -394,10 +418,13 @@ impl SessionState {
         }
     }
 
-    fn view_frame(&self, view: AnalysisView) -> Option<FrameId> {
+    fn view_frame(
+        &self,
+        view: AnalysisView,
+    ) -> Option<(FrameId, Option<analyzer_core::AnalysisKey>)> {
         let kind = view.track_kind()?;
         if self.live.following {
-            return self.tail_for(view);
+            return Some((self.tail_for(view)?, None));
         }
         let chosen = self.media_track(kind)?;
         let origin = self
@@ -411,23 +438,18 @@ impl SessionState {
             )
             && frame.track_id == chosen
         {
-            return Some(frame.id);
+            return Some((frame.id, None));
         }
-        let clock = if let Some(frame) = origin {
-            self.session
-                .frame_time(frame.id)
-                .map(|t| (frame.track_id, t.micros()))
-        } else {
-            self.presentation_position()
-        };
-        if let Some((track, pts)) = clock {
-            return self
-                .comparable_tracks(track, kind)
-                .find_map(|lane| lane.covering(pts).map(|point| point.id));
+        if let Some((track, pts)) = self.presentation_position() {
+            return self.comparable_tracks(track, kind).find_map(|lane| {
+                lane.covering(pts)?
+                    .video_step(&self.session)?
+                    .destination(&self.session)
+            });
         }
         // No time is available for matching. An explicit view choice may
         // open the first record without claiming cross-track synchronization.
-        self.session.nearest_presentation(chosen, i64::MIN)
+        self.first_media_target(chosen)
     }
 
     fn comparable_tracks(
@@ -454,6 +476,10 @@ impl SessionState {
 
     /// Neighbors are offered as explicit destinations, never selected on a gap.
     pub fn gap_neighbors(&self) -> [Option<FrameId>; 2] {
+        self.gap_points().map(|point| point.map(|p| p.id))
+    }
+
+    pub fn gap_points(&self) -> [Option<crate::PresentationPoint>; 2] {
         let (Some(kind), Some((track, pts))) = (
             self.analysis_view.track_kind(),
             self.presentation_position(),
@@ -467,7 +493,6 @@ impl SessionState {
                 .filter(|t| !track_only || t.id == track)
                 .filter_map(|lane| lane.neighbors(pts)[side])
                 .min_by_key(|p| p.at.abs_diff(pts))
-                .map(|p| p.id)
         })
     }
 
@@ -486,7 +511,9 @@ impl SessionState {
         if !self.media_gap() {
             return Vec::new();
         }
-        let Some(id) = target else { return Vec::new() };
+        let Some((id, analysis)) = target else {
+            return Vec::new();
+        };
         if self.aligned_from == Some(id)
             && let Some(mut position) = self.navigation.history.previous_frame(id).cloned()
         {
@@ -495,14 +522,14 @@ impl SessionState {
             position.video_track = self.navigation.video_track;
             return self.restore_position(&position);
         }
-        let from = self
-            .selection
-            .selected_frame
-            .filter(|old| *old != id && !self.live.following);
-        let effects = self.select_anchor(EntityAnchor::Frame(id), false);
-        self.aligned_from = from.filter(|&origin| {
-            self.session.frame_time(origin).is_some() && self.session.frame_time(id).is_some()
+        let from = self.selection.selected_frame.filter(|old| {
+            *old != id && !self.live.following && self.presentation_position().is_some()
         });
+        let effects = match analysis {
+            Some(key) => self.select_analysis(key, false),
+            None => self.select_anchor(EntityAnchor::Frame(id), false),
+        };
+        self.aligned_from = from.filter(|_| self.presentation_position().is_some());
         effects
     }
 
@@ -642,7 +669,7 @@ impl SessionState {
         {
             return None;
         }
-        if let Some(EntityAnchor::Frame(id)) = self.media_track_anchor(track)
+        if let Some((EntityAnchor::Frame(id), _)) = self.media_track_target(track)
             && self.frame_visible(id)
         {
             return Some(id);
@@ -693,12 +720,28 @@ impl SessionState {
         self.recompute_visible_frames();
     }
 
+    fn select_step(&mut self, step: Option<crate::VideoStep>) -> Vec<AppEffect> {
+        match step.and_then(|s| s.destination(&self.session)) {
+            Some((_, Some(key))) => self.select_analysis(key, true),
+            Some((id, None)) => self.select_anchor(EntityAnchor::Frame(id), true),
+            None => Vec::new(),
+        }
+    }
+
     pub fn step_frame(&mut self, delta: isize) -> Vec<AppEffect> {
         if self.media_gap() && delta.unsigned_abs() == 1 && self.presentation_position().is_some() {
-            return match self.gap_neighbors()[usize::from(delta > 0)] {
-                Some(id) => self.select_anchor(EntityAnchor::Frame(id), true),
-                None => vec![],
-            };
+            let step = self.gap_points()[usize::from(delta > 0)]
+                .and_then(|point| point.video_step(&self.session));
+            return self.select_step(step);
+        }
+        if self.analysis_view == AnalysisView::Video
+            && let StageDataKind::Video { frame_id, .. } = self.stage_data
+            && let Some(frame) = self.session.frame(frame_id)
+        {
+            let current =
+                crate::VideoStep::at_selection(&self.session, frame_id, self.decode_selection);
+            let step = self.relative_video_step(frame.track_id, current, delta);
+            return self.select_step(step);
         }
         let selected = self.inspected_frame();
         let target = if let Some(id) = selected

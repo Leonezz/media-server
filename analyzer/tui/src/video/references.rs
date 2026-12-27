@@ -39,7 +39,7 @@ impl Link {
         let anchor = match self {
             Self::Pair(slot, target) => {
                 let comparison = VideoComparison::Reference(slot);
-                if target == id || tab.comparison_target(comparison)? != target {
+                if target == id || tab.comparison_target(comparison)?.frame != target {
                     return None;
                 }
                 return Some(if tab.video_focus.comparison == Some(comparison) {

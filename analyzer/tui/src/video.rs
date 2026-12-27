@@ -74,7 +74,9 @@ impl Video {
     }
 
     pub(crate) fn can_replay(picture: Option<&DecodedPicture>) -> bool {
-        picture.is_some_and(|p| matches!(&*p.state, DecodeState::Ready(_)))
+        picture.is_some_and(
+            |p| matches!(&*p.state, DecodeState::Ready(frame) if frame.blocks.is_some()),
+        )
     }
 
     pub(crate) fn locate(
@@ -141,8 +143,9 @@ impl Video {
         self.replay.reconcile(Some(tab), self.point, self.component);
         let changed = self.probe.read(picture, self.point, self.component);
         if changed || self.references.slice.is_none() {
-            let graph =
-                project_reference_graph(&tab.session, frame_id, &tab.selection.lineage_stack);
+            let graph = tab.video_producer().and_then(|producer| {
+                project_reference_graph(&tab.session, producer, &tab.selection.lineage_stack)
+            });
             let pinned = tab
                 .video_focus
                 .comparison
@@ -165,7 +168,7 @@ impl Video {
             self.replay.cycle_depth(tab, picture?);
             return None;
         }
-        if key == Char('r') {
+        if key == Char('r') && Self::can_replay(picture) {
             self.replay
                 .toggle(tab, picture?, id, self.point?, self.component);
             return None;
@@ -190,7 +193,9 @@ impl Video {
             if self.replay.visible() {
                 return self.replay.key(key, tab, id);
             }
-            return self.references.key(key, tab, id, &self.probe);
+            return self
+                .references
+                .key(key, tab, tab.video_producer()?, &self.probe);
         }
         let frame = picture?.state.frame()?;
         let (x, y) = self.point?;
@@ -241,10 +246,19 @@ impl Video {
             );
             return;
         };
-        let title = format!(
+        let mut title = format!(
             "Video #{} · {} · {}",
             frame_id.0, meta.codec, meta.kind_badge
         );
+        match tab.decode_selection {
+            analyzer_playback::VideoSelection::Display(id) => {
+                title.push_str(&format!(" · Display #{}", id.0))
+            }
+            analyzer_playback::VideoSelection::Picture(id) => {
+                title.push_str(&format!(" · Picture #{}", id.0))
+            }
+            _ => {}
+        }
         let mut area = panel(frame, area, &title, focused);
         if area.is_empty() {
             return;
@@ -384,14 +398,16 @@ impl Video {
             ""
         };
         lines.push(Line::styled(format!("{source}{replay}"), DIM));
-        self.references.append(
-            &mut lines,
-            area.height as usize,
-            tab,
-            id,
-            &self.probe,
-            picture,
-        );
+        if let Some(producer) = tab.video_producer() {
+            self.references.append(
+                &mut lines,
+                area.height as usize,
+                tab,
+                producer,
+                &self.probe,
+                picture,
+            );
+        }
         frame.render_widget(Paragraph::new(lines), area);
     }
 }

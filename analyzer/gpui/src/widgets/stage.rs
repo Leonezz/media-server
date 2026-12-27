@@ -187,7 +187,7 @@ fn comparison(
     };
     let matched = engine
         .comparison_match()
-        .filter(|m| secondary.selection.anchor == m.anchor);
+        .filter(|m| m.is_selected(secondary));
     let unmatched = mode != SyncMode::Off && matched.is_none();
     let status = match (mode, matched) {
         (SyncMode::Off, _) => t!("compare_swap_hint").into_owned(),

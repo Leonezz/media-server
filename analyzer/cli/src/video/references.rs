@@ -10,10 +10,22 @@ pub(super) fn run(s: &AnalysisSession, target: Target, q: &Request) -> Result<Re
     let mut report = target.report(s, "video.refs");
     report.selection["mode"] = json!(mode);
     report.selection["direction"] = json!(direction);
-    let id = target.record;
+    // Candidate lists and measured references belong to the reconstruction.
+    // A display may have been triggered by a different coded picture.
+    let graph = s.presentation();
+    let id = if let Some(picture) = target.picture {
+        graph
+            .picture(picture)
+            .and_then(|p| graph.action(p.producer))
+            .map(|a| a.record)
+            .ok_or(ProbeError::Unavailable("no producer for this picture"))?
+    } else {
+        target.record
+    };
     if mode == Mode::Candidates {
-        let refs=s.picture_references(id).ok_or(ProbeError::Unavailable(
-            "no indexed candidate lists for this record, use --mode used for picture-based decoders"))?;
+        let refs = s.picture_references(id).ok_or(ProbeError::Unavailable(
+            "no indexed candidate lists for this picture",
+        ))?;
         report.data=match direction {
             Direction::Inputs=>q.page.collect(refs.slices.iter().enumerate().flat_map(|(slice_index,slice)| {
                 slice.lists.iter().enumerate().flat_map(move |(list,slots)| {
@@ -33,7 +45,7 @@ pub(super) fn run(s: &AnalysisSession, target: Target, q: &Request) -> Result<Re
     }
     #[cfg(feature = "deep-analysis")]
     {
-        used(s, target, q, direction, &mut report)?;
+        used(s, id, target.picture, q, direction, &mut report)?;
         Ok(report)
     }
     #[cfg(not(feature = "deep-analysis"))]
@@ -45,7 +57,8 @@ pub(super) fn run(s: &AnalysisSession, target: Target, q: &Request) -> Result<Re
 #[cfg(feature = "deep-analysis")]
 fn used(
     s: &AnalysisSession,
-    target: Target,
+    id: analyzer_core::FrameId,
+    picture: Option<analyzer_core::presentation::PictureId>,
     q: &Request,
     direction: Direction,
     report: &mut Report,
@@ -53,16 +66,6 @@ fn used(
     use analyzer_runtime::reference_scan::scan_references;
 
     let graph = s.presentation();
-    let picture = target.picture;
-    let id = if let Some(p) = picture {
-        graph
-            .picture(p)
-            .and_then(|p| graph.action(p.producer))
-            .map(|a| a.record)
-            .ok_or(ProbeError::Unavailable("no producer for this picture"))?
-    } else {
-        target.record
-    };
     let scan = scan_references(analyzer_decode::playback(), s, id, None, || false);
     let selected = scan
         .frame(id)

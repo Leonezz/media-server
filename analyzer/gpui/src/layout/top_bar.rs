@@ -6,9 +6,7 @@ use crate::{
     design::{colors, layout::Workspace},
     stores::AppServices,
 };
-use analyzer_app::{
-    AnalysisView, AppCommand, SessionId, StageDataKind, SyncLink, SyncMode, VideoComparison,
-};
+use analyzer_app::{AnalysisView, AppCommand, SessionId, SyncLink, SyncMode, VideoComparison};
 use analyzer_core::InputFormat;
 use gpui::{
     Anchor, Context, EventEmitter, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
@@ -188,7 +186,7 @@ fn position_list(services: AppServices, count: usize) -> impl IntoElement {
         }
         for mark in tab.position_marks() {
             let view = mark.view.label();
-            let label = super::status_bar::anchor_label(mark.anchor);
+            let label = super::status_bar::anchor_label(mark.anchor, mark.frame, mark.analysis);
             let location = mark
                 .field
                 .as_ref()
@@ -244,11 +242,11 @@ fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> i
             let pin = services.clone();
             let (label, comparison, enabled) =
                 if let Some(VideoComparison::Pinned(id)) = tab.video_focus.comparison {
-                    (t!("top_unpin", frame = id.0).into_owned(), None, true)
-                } else if let StageDataKind::Video { frame_id, .. } = tab.stage_data {
+                    (t!("top_unpin", frame = id.label()).into_owned(), None, true)
+                } else if let Some(current) = tab.current_video_pin() {
                     (
-                        t!("top_pin", frame = frame_id.0).into_owned(),
-                        Some(VideoComparison::Pinned(frame_id)),
+                        t!("top_pin", frame = current.label()).into_owned(),
+                        Some(VideoComparison::Pinned(current)),
                         true,
                     )
                 } else {

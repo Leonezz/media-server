@@ -34,7 +34,7 @@ impl Request {
         };
         Some(Self {
             key: DecodeKey {
-                action: tab.decode_action,
+                selection: tab.decode_selection,
                 session_id: tab.id,
                 frame_id,
                 decode_gen: tab.decode_gen,

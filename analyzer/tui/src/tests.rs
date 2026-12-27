@@ -140,12 +140,54 @@ fn a_position_mark_keeps_its_channel_and_sample_across_source_navigation() {
 }
 
 #[test]
+fn selected_vvc_layer_is_scoped_to_the_launch_file() {
+    use analyzer_inputs::InputOptions;
+    let file = std::path::Path::new("../../codec/vvc/tests/vtm-ols.vvc");
+    let options = InputOptions::default()
+        .with_vvc_operating_point(InputOptions::parse_vvc_operating_point("1:0").unwrap());
+    let mut app = Workspace::new(
+        Source::File {
+            path: file.into(),
+            init: None,
+            options,
+        },
+        Some(13),
+        Some(AnalysisView::Video),
+        Default::default(),
+    )
+    .unwrap();
+    settle(&mut app);
+    let tab = app.engine.active_tab();
+    assert_eq!(tab.selection.selected_frame, Some(FrameId(13)));
+    assert_eq!(tab.analysis_view, AnalysisView::Video);
+    assert!(tab.presentation_position().is_none());
+    assert_eq!(
+        tab.session.presentation().pictures()[0]
+            .layer
+            .unwrap()
+            .spatial,
+        3
+    );
+    assert!(screen(&mut app, 150, 32).contains("OLS 1 / HTID 0"));
+    press(&mut app, &[Char('o')]);
+    assert!(app.paste("../inputs/tests/svt-av2.ivf"));
+    press(&mut app, &[Enter]);
+    settle(&mut app);
+    assert_eq!(app.engine.tabs.len(), 2);
+    assert!(!screen(&mut app, 150, 32).contains("OLS 1 / HTID 0"));
+}
+
+#[test]
 fn video_only_recording_preserves_pixel_and_anchor_on_invalid_input_or_missing_track() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("clip.ivf");
     std::fs::write(&path, include_bytes!("../../decode/tests/vp8.ivf")).unwrap();
     let mut app = Workspace::new(
-        Source::File { path, init: None },
+        Source::File {
+            path,
+            init: None,
+            options: Default::default(),
+        },
         Some(0),
         Some(AnalysisView::Video),
         analyzer_decode::playback(),

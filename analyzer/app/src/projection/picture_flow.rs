@@ -6,6 +6,60 @@ use analyzer_core::{
 };
 use rust_i18n::t;
 
+impl crate::VideoPin {
+    /// A reference-list slot names the reconstruction in a coded record.
+    /// The same record can release an entirely different picture for display.
+    pub fn for_reference(session: &AnalysisSession, frame: FrameId) -> Option<Self> {
+        use analyzer_playback::VideoSelection;
+        session.frame(frame)?;
+        let graph = session.presentation();
+        let mut pictures = graph
+            .actions_for_record(frame)
+            .filter_map(|a| match a.kind {
+                ActionKind::Reconstruct(id) => Some(id),
+                _ => None,
+            });
+        let selection = match pictures.next() {
+            Some(_) if pictures.next().is_some() => return None,
+            Some(id)
+                if graph.picture(id)?.output != PictureOutput::Immediate
+                    || !VideoSelection::Default.is_record_preview(session, frame) =>
+            {
+                VideoSelection::Picture(id)
+            }
+            _ => VideoSelection::Default,
+        };
+        Some(Self { frame, selection })
+    }
+
+    pub fn analysis_key(self, session: &AnalysisSession) -> Option<AnalysisKey> {
+        crate::VideoStep {
+            id: self.frame,
+            selection: self.selection,
+            at: None,
+        }
+        .analysis_key(session)
+    }
+
+    /// Fits labels that already supply the record's "#" prefix.
+    pub fn label(self) -> String {
+        use analyzer_playback::VideoSelection;
+        let record = self.frame.0;
+        match self.selection {
+            VideoSelection::Default => record.to_string(),
+            VideoSelection::Action(id) => {
+                t!("video_id_action", record = record, id = id.0).into_owned()
+            }
+            VideoSelection::Picture(id) => {
+                t!("video_id_picture", record = record, id = id.0).into_owned()
+            }
+            VideoSelection::Display(id) => {
+                t!("video_id_display", record = record, id = id.0).into_owned()
+            }
+        }
+    }
+}
+
 pub struct PresentationLink {
     pub key: AnalysisKey,
     pub label: String,
@@ -114,8 +168,16 @@ pub fn project_presentation(
         let (target, occurrence, note) = match action.kind {
             ActionKind::Reconstruct(id) => {
                 let id = event.and_then(|e| e.target.ok()).unwrap_or(id);
-                let occurrence = event.or_else(|| graph.first_display_for_picture(id));
-                let note = match graph.picture(id)?.output {
+                let output = graph.picture(id)?.output;
+                let occurrence = event.or_else(|| match output {
+                    // Leave a request in this record on its own row. A request
+                    // in another record can still be reached from the producer.
+                    PictureOutput::Hidden => graph
+                        .first_display_for_picture(id)
+                        .filter(|e| graph.action(e.trigger).is_some_and(|a| a.record != record)),
+                    _ => graph.reconstruction_display(id),
+                });
+                let note = match output {
                     PictureOutput::Immediate => t!("presentation_visible"),
                     PictureOutput::Hidden => t!("presentation_hidden"),
                     PictureOutput::Implicit if occurrence.is_some() => {
@@ -128,9 +190,12 @@ pub fn project_presentation(
             }
             ActionKind::ShowExisting { slot } => {
                 let target = event.and_then(|e| e.target.ok());
-                let note = match event.map(|e| e.target) {
-                    Some(Err(error)) => error.to_string(),
-                    Some(Ok(_)) => t!("presentation_repeat", slot = slot).into_owned(),
+                let note = match event.map(|e| (e.id, e.target)) {
+                    Some((_, Err(error))) => error.to_string(),
+                    Some((id, _)) if graph.is_explicit_redisplay(id) => {
+                        t!("presentation_repeat", slot = slot).into_owned()
+                    }
+                    Some(_) => t!("presentation_implicit_confirmed").into_owned(),
                     None => t!("presentation_slot_unconfirmed", slot = slot).into_owned(),
                 };
                 (target.and_then(picture), event, note)
@@ -179,7 +244,11 @@ pub fn project_presentation(
 mod tests {
     use super::*;
     use crate::{AppCommand, WorkspaceEngine};
-    use analyzer_core::{AnalysisEntity, FrameId};
+    use analyzer_core::{
+        AnalysisEntity, FrameId,
+        presentation::{DisplayEventId, PictureId},
+    };
+    use analyzer_playback::VideoSelection;
 
     fn vp9() -> AnalysisSession {
         with_first_record(&[0x84, 0, 0x80])
@@ -238,6 +307,36 @@ mod tests {
                 ))
             );
         }
+        let (mut engine, _) = WorkspaceEngine::new(vec![("sample.ivf".into(), None, av2)]);
+        let mut previous = engine.active_tab().decode_gen;
+        for (row, event) in [(shown, 1), (deferred, 2)] {
+            let effects = engine.reduce(AppCommand::SelectAnalysis(
+                row.display.as_ref().unwrap().key,
+            ));
+            assert_eq!(
+                engine.active_tab().decode_selection,
+                VideoSelection::Display(DisplayEventId(event))
+            );
+            assert_ne!(previous, engine.active_tab().decode_gen);
+            assert_eq!(
+                effects
+                    .iter()
+                    .filter(|e| matches!(e, crate::AppEffect::DecodeFrame { .. }))
+                    .count(),
+                1
+            );
+            previous = engine.active_tab().decode_gen;
+        }
+        for (command, event) in [
+            (AppCommand::NavigateBack, 1),
+            (AppCommand::NavigateForward, 2),
+        ] {
+            engine.reduce(command);
+            assert_eq!(
+                engine.active_tab().decode_selection,
+                VideoSelection::Display(DisplayEventId(event))
+            );
+        }
         let vvc = analyzer_inputs::Inputs::from_bytes(
             "sample.vvc",
             include_bytes!("../../../inputs/tests/vtm.vvc")
@@ -247,8 +346,19 @@ mod tests {
         )
         .unwrap();
         let panel = project_presentation(&vvc, FrameId(5)).unwrap();
-        assert_eq!(panel.rows[0].note, t!("presentation_unconfirmed"));
-        assert!(panel.rows[0].display.is_none());
+        assert_eq!(panel.rows[0].note, t!("presentation_visible"));
+        assert_eq!(
+            panel.rows[0].display.as_ref().unwrap().key.entity,
+            AnalysisEntity::Display(DisplayEventId(0))
+        );
+        let (mut engine, _) = WorkspaceEngine::new(vec![("sample.vvc".into(), None, vvc)]);
+        engine.reduce(AppCommand::SelectAnalysis(
+            panel.rows[0].picture.as_ref().unwrap().key,
+        ));
+        assert_eq!(
+            engine.active_tab().decode_selection,
+            VideoSelection::Picture(PictureId(0))
+        );
     }
 
     #[test]
@@ -288,6 +398,90 @@ mod tests {
     }
 
     #[test]
+    fn av2_implicit_output_and_redisplay_at_one_trigger_keep_distinct_links() {
+        use analyzer_inputs::{Inputs, demo::build_av2_repeat_ivf};
+
+        for (hint, explicit, implicit) in [(1, 1, 2), (3, 2, 1)] {
+            let s = Inputs::from_bytes("repeat.ivf", build_av2_repeat_ivf(hint), None).unwrap();
+            let producer = project_presentation(&s, FrameId(1)).unwrap();
+            let trigger = project_presentation(&s, FrameId(2)).unwrap();
+            let origin = &producer.rows[0];
+            let display = origin.display.as_ref().unwrap().key;
+            assert_eq!(
+                display.entity,
+                AnalysisEntity::Display(DisplayEventId(implicit))
+            );
+            assert_eq!(trigger.rows.len(), 2);
+            let (mut engine, _) = WorkspaceEngine::new(vec![("repeat".into(), None, s)]);
+            engine.reduce(AppCommand::SetAnalysisView(crate::AnalysisView::Video));
+            let tab = engine.active_tab();
+            let track = tab.session.frame(FrameId(1)).unwrap().track_id;
+            let steps: Vec<_> = tab.video_steps(track, None).collect();
+            assert_eq!(steps.len(), 3);
+            assert_eq!(
+                crate::VideoStep::at_selection(
+                    &tab.session,
+                    FrameId(1),
+                    VideoSelection::Picture(PictureId(1)),
+                ),
+                steps[implicit as usize]
+            );
+            for (index, row) in trigger.rows.iter().enumerate() {
+                let event = DisplayEventId(index as u32 + 1);
+                assert_eq!(row.action.key, trigger.rows[0].action.key);
+                assert_eq!(
+                    row.picture.as_ref().unwrap().key,
+                    origin.picture.as_ref().unwrap().key
+                );
+                assert_eq!(
+                    row.display.as_ref().unwrap().key.entity,
+                    AnalysisEntity::Display(event)
+                );
+                if event.0 == explicit {
+                    assert_eq!(row.note, t!("presentation_repeat", slot = 1));
+                } else {
+                    assert_eq!(row.note, t!("presentation_implicit_confirmed"));
+                }
+                engine.reduce(AppCommand::SelectAnalysis(
+                    row.display.as_ref().unwrap().key,
+                ));
+                let tab = engine.active_tab();
+                assert_eq!(tab.decode_selection, VideoSelection::Display(event));
+                assert_eq!(tab.selection.selected_frame, Some(FrameId(2)));
+                assert_eq!(tab.video_producer(), Some(FrameId(1)));
+                assert_eq!(tab.presentation_position(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn vvc_lost_reference_exposes_only_the_unconfirmed_reconstruction() {
+        let vtm = include_bytes!("../../../inputs/tests/vtm.vvc");
+        // Remove the second AU so POC 2 has no confirmed reference chain.
+        let bytes = [&vtm[..364], &vtm[462..]].concat();
+        let session = analyzer_inputs::Inputs::from_bytes("lost.vvc", bytes.into(), None).unwrap();
+        let graph = session.presentation();
+        let picture = graph.picture(PictureId(1)).unwrap();
+        assert_eq!(picture.output, PictureOutput::Unknown);
+        let frame = graph.action(picture.producer).unwrap().record;
+        assert!(graph.first_display_for_picture(picture.id).is_none());
+        let panel = project_presentation(&session, frame).unwrap();
+        assert_eq!(panel.rows[0].note, t!("presentation_unconfirmed"));
+        assert!(panel.rows[0].display.is_none());
+        let (mut engine, _) = WorkspaceEngine::new(vec![("lost".into(), None, session)]);
+        engine.reduce(AppCommand::OpenInView {
+            view: crate::AnalysisView::Video,
+            anchor: analyzer_core::EntityAnchor::Frame(frame),
+        });
+        let tab = engine.active_tab();
+        assert_eq!(tab.decode_selection, VideoSelection::Picture(PictureId(1)));
+        assert_eq!(tab.video_producer(), Some(frame));
+        assert!(tab.presentation_position().is_none());
+        assert!(tab.video_location("display:1").is_none());
+        assert!(!tab.decode_selection.is_record_preview(&tab.session, frame));
+    }
+
+    #[test]
     fn picture_and_display_commands_have_independent_selection_and_reject_stale_views() {
         let s = vp9();
         let hidden = project_presentation(&s, FrameId(0)).unwrap();
@@ -314,9 +508,37 @@ mod tests {
     }
 
     #[test]
+    fn an_avc_configuration_unit_cannot_select_the_picture_beside_it() {
+        use analyzer_core::EntityAnchor;
+
+        let bytes = include_bytes!("../../../decode/tests/paff-pps.mp4");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("pps.mp4", bytes.as_slice().into(), None).unwrap();
+        let second = session.frame(FrameId(3)).unwrap();
+        let (update, field) = (second.sub_units[0], second.sub_units[1]);
+        let (mut engine, _) = WorkspaceEngine::new(vec![("pps.mp4".into(), None, session)]);
+        let effects = engine.reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(update)));
+        let tab = engine.active_tab();
+        assert!(matches!(
+            tab.stage_data,
+            crate::StageDataKind::Config { .. }
+        ));
+        assert!(tab.pending_decode_frame.is_none());
+        assert!(tab.current_video_pin().is_none());
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, crate::AppEffect::DecodeFrame { .. }))
+        );
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::SubUnit(field)));
+        let tab = engine.active_tab();
+        assert_eq!(tab.current_video_pin().unwrap().frame, FrameId(1));
+    }
+
+    #[test]
     fn selecting_another_action_of_the_same_record_invalidates_pending_pixels() {
         use crate::{AppEffect, AppEvent, DecodeSummary};
-        use analyzer_core::{EntityAnchor, presentation::DecodeActionId};
+        use analyzer_core::EntityAnchor;
         let s = with_first_record(&[0x84, 0, 0x80, 0x8a, 0xc1, 3, 1, 0xc1]);
         let panel = project_presentation(&s, FrameId(0)).unwrap();
         assert_eq!(panel.rows.len(), 2);
@@ -334,14 +556,23 @@ mod tests {
         }
         let picture = panel.rows[0].picture.as_ref().unwrap().key;
         let display = panel.rows[1].display.as_ref().unwrap().key;
+        assert!(panel.rows[0].display.is_none());
+        assert_eq!(
+            panel.row_for(display).unwrap().action.key,
+            panel.rows[1].action.key
+        );
         let (mut engine, _) = WorkspaceEngine::new(vec![("sample".into(), None, s)]);
-        let select = |engine: &mut WorkspaceEngine, key, id| {
+        let select = |engine: &mut WorkspaceEngine, key, expected| {
             let effects = engine.reduce(AppCommand::SelectAnalysis(key));
-            assert!(effects.iter().any(|e|matches!(e,AppEffect::DecodeFrame{frame_id:FrameId(0),action:Some(a),..} if *a == DecodeActionId(id))));
+            assert!(effects.iter().any(|e|matches!(e,AppEffect::DecodeFrame{frame_id:FrameId(0),selection,..} if *selection == expected)));
             engine.active_tab().decode_gen
         };
-        let old = select(&mut engine, picture, 0);
-        let new = select(&mut engine, display, 1);
+        let old = select(&mut engine, picture, VideoSelection::Picture(PictureId(0)));
+        let new = select(
+            &mut engine,
+            display,
+            VideoSelection::Display(DisplayEventId(0)),
+        );
         assert_ne!(old, new);
         engine.apply_event(AppEvent::FrameDecoded(DecodeSummary {
             session_id: engine.active_tab().id,
@@ -355,6 +586,9 @@ mod tests {
         assert!(engine.active_tab().decode_summary.is_none());
         assert_eq!(engine.active_tab().pending_decode_frame, Some(FrameId(0)));
         engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(0))));
-        assert_eq!(engine.active_tab().decode_action, None);
+        assert_eq!(
+            engine.active_tab().decode_selection,
+            VideoSelection::Default
+        );
     }
 }

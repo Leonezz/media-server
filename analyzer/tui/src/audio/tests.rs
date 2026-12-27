@@ -26,7 +26,7 @@ fn engine(
         decode_gen: tab.decode_gen,
         frame_id,
         mode: DecodeMode::Audio,
-        action: tab.decode_action,
+        selection: tab.decode_selection,
     };
     (
         engine,

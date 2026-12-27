@@ -101,6 +101,14 @@ struct Inputs {
     left_init: Option<PathBuf>,
     #[arg(long, requires = "right")]
     right_init: Option<PathBuf>,
+    /// VVC Annex B output layer set and highest TemporalId for LEFT.
+    #[arg(long, value_name = "OLS:HTID", conflicts_with = "left_init",
+        value_parser = analyzer_inputs::InputOptions::parse_vvc_operating_point)]
+    left_vvc_operating_point: Option<analyzer_inputs::VvcOperatingPoint>,
+    /// VVC Annex B output layer set and highest TemporalId for RIGHT.
+    #[arg(long, value_name = "OLS:HTID", requires = "right", conflicts_with = "right_init",
+        value_parser = analyzer_inputs::InputOptions::parse_vvc_operating_point)]
+    right_vvc_operating_point: Option<analyzer_inputs::VvcOperatingPoint>,
     #[arg(long, visible_alias = "track")]
     left_track: Option<u32>,
     #[arg(long)]
@@ -195,18 +203,23 @@ impl Compare {
                 "supply RIGHT or select both records or both tracks",
             ));
         }
-        let open = |path: &PathBuf, init: &Option<PathBuf>| {
+        let open = |path: &PathBuf, init: &Option<PathBuf>, vvc_operating_point| {
             load_session(&InputArgs {
                 file: Some(path.clone()),
                 init: init.clone(),
+                vvc_operating_point,
                 demo: false,
             })
         };
-        let left = open(&inputs.left, &inputs.left_init)?;
+        let left = open(
+            &inputs.left,
+            &inputs.left_init,
+            inputs.left_vvc_operating_point,
+        )?;
         let other = inputs
             .right
             .as_ref()
-            .map(|p| open(p, &inputs.right_init))
+            .map(|p| open(p, &inputs.right_init, inputs.right_vvc_operating_point))
             .transpose()?;
         let right = other.as_ref().unwrap_or(&left);
         selection::require_track(&left, inputs.left_track)?;

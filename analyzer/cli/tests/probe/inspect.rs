@@ -1,7 +1,135 @@
 use super::*;
 
 #[test]
-fn vvc_and_av2_expose_source_fields_and_picture_boundaries_without_claiming_preview() {
+fn vvc_operating_point_selects_pictures_without_renumbering_source_records() {
+    let file = "../../codec/vvc/tests/vtm-ols.vvc";
+    assert!(
+        report(&["info", file])["source"]
+            .get("vvc_operating_point")
+            .is_none()
+    );
+    let defaults = report(&["query", "pictures", file]);
+    let first = &defaults["data"]["rows"][0];
+    assert_eq!(first["vvc_operating_point"]["ols_index"], 0);
+    assert_eq!(first["poc_lsb"], 0);
+    let units = report(&["query", "units", file]);
+    let rows = &units["data"]["rows"];
+    assert_eq!(rows[1]["vvc_projection"], "rewritten");
+    assert_eq!(rows[7]["vvc_projection"], "original");
+    assert_eq!(rows[13]["vvc_projection"], "excluded");
+    let alt = report(&["query", "units", file, "--vvc-operating-point", "1:0"]);
+    let other = &alt["data"]["rows"];
+    assert_eq!(other[7]["vvc_projection"], "excluded");
+    assert_eq!(other[13]["vvc_projection"], "original");
+    for id in [1, 7, 13] {
+        assert_eq!(rows[id]["range"], other[id]["range"]);
+    }
+    for (point, index, layer, records) in [("0:0", 0, 0, [7, 16, 21]), ("1:0", 1, 3, [13, 18, 23])]
+    {
+        let selected = report(&["query", "pictures", file, "--vvc-operating-point", point]);
+        assert_eq!(
+            selected["source"]["vvc_operating_point"],
+            json!({"ols_index":index, "highest_tid":0})
+        );
+        let rows = selected["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), records.len());
+        for (row, id) in rows.iter().zip(records) {
+            assert_eq!(row["record"], id);
+            assert_eq!(row["spatial"], layer);
+            assert_eq!(row["vvc_htid_plus1"], 1);
+            assert_eq!(
+                row["vvc_operating_point"],
+                selected["source"]["vvc_operating_point"]
+            );
+        }
+    }
+    let temporal = report(&[
+        "query",
+        "pictures",
+        "../../codec/vvc/tests/vvenc-b.vvc",
+        "--vvc-operating-point=0:3",
+    ]);
+    let rows = temporal["data"]["rows"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|p| p["temporal"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [0, 3, 3]
+    );
+    let comparison = report(&[
+        "compare",
+        "streams",
+        file,
+        file,
+        "--left-vvc-operating-point",
+        "0:0",
+        "--right-vvc-operating-point",
+        "1:0",
+    ]);
+    for (side, index) in [("left", 0), ("right", 1)] {
+        assert_eq!(
+            comparison["source"][side]["vvc_operating_point"]["ols_index"],
+            index
+        );
+    }
+    let text = probe(&["info", file, "--vvc-operating-point", "1:0"], 0);
+    assert!(text.contains("[OLS 1 / HTID 0]"), "{text}");
+}
+
+#[test]
+fn vvc_operating_point_rejects_bad_syntax_unavailable_layers_and_unrelated_inputs() {
+    let file = "../../codec/vvc/tests/vtm-ols.vvc";
+    for value in ["", "1", "+1:0", "257:0", "0:7", "0:1:2"] {
+        probe(&["info", file, "--vvc-operating-point", value], 2);
+    }
+    for args in [
+        &["info", "--demo", "--vvc-operating-point", "1:0"][..],
+        &["info", file, "--init", file, "--vvc-operating-point", "1:0"],
+        &[
+            "info",
+            file,
+            "--vvc-operating-point",
+            "1:0",
+            "--vvc-operating-point",
+            "0:0",
+        ],
+        &["capabilities", "--vvc-operating-point", "0:0"],
+        &[
+            "compare",
+            "streams",
+            file,
+            "--right-vvc-operating-point",
+            "1:0",
+        ],
+    ] {
+        probe(args, 2);
+    }
+    probe(&["info", file, "--vvc-operating-point", "2:0"], 1);
+    probe(
+        &[
+            "info",
+            "../../codec/vvc/tests/vvenc-b.vvc",
+            "--vvc-operating-point",
+            "0:1",
+        ],
+        1,
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_yams-probe"))
+        .args([
+            "info",
+            "../inputs/tests/svt-av2.ivf",
+            "--vvc-operating-point",
+            "0:0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Annex B VVC"));
+}
+
+#[test]
+fn vvc_and_av2_expose_source_fields_picture_boundaries_and_linked_preview_status() {
     for (file, codec, count, units, samples, displays, record, field, value, bits, document) in [
         (
             "../inputs/tests/vtm.vvc",
@@ -9,7 +137,7 @@ fn vvc_and_av2_expose_source_fields_and_picture_boundaries_without_claiming_prev
             13,
             13,
             3,
-            0,
+            3,
             "1",
             "sps_pic_width_max_in_luma_samples",
             128,
@@ -46,11 +174,11 @@ fn vvc_and_av2_expose_source_fields_and_picture_boundaries_without_claiming_prev
         let caps = report(&["capabilities", file, "--codec", codec, "--record", record]);
         let track = &caps["data"]["tracks"][0];
         assert_eq!(track["capabilities"]["syntax_inspectable"], true);
-        assert_eq!(track["capabilities"]["preview_compatible"], false);
+        assert_eq!(track["capabilities"]["preview_compatible"], true);
         assert_eq!(
             track["decode"],
             if cfg!(feature = "deep-analysis") {
-                "not_implemented"
+                "available"
             } else {
                 "not_built"
             }
@@ -126,7 +254,8 @@ fn av2_ivf_record_clock_is_not_a_frame_or_display_clock() {
         "--record",
         "5",
     ]);
-    assert_eq!(vvc["data"]["rows"][0]["output"], "unknown");
+    assert_eq!(vvc["data"]["rows"][0]["output"], "immediate");
+    assert_eq!(vvc["data"]["rows"][0]["display"], 0);
     let text = probe(&["inspect", file, "--record", "1"], 0);
     let immediate = "Display #1 · trigger record #1 · picture #2";
     let implicit = "Display #2 · trigger record #1 · picture #1";
@@ -146,11 +275,14 @@ fn av2_ivf_record_clock_is_not_a_frame_or_display_clock() {
         assert!(!text.contains(other), "{text}");
         assert!(!text.contains("Implicit output pending"), "{text}");
     }
-    probe(&["video", "frame", file, "--picture", "1"], 4);
-    probe(&["video", "frame", file, "--display", "2"], 4);
+    #[cfg(not(feature = "deep-analysis"))]
+    {
+        probe(&["video", "frame", file, "--picture", "1"], 4);
+        probe(&["video", "frame", file, "--display", "2"], 4);
+    }
     let text = probe(&["inspect", "../inputs/tests/vtm.vvc", "--record", "5"], 0);
     assert!(
-        text.contains("Display unconfirmed for picture #0"),
+        text.contains("Display #0 · trigger record #5 · picture #0"),
         "{text}"
     );
     // Inspecting a picture selects its own OBU. Both display events
@@ -171,6 +303,55 @@ fn av2_ivf_record_clock_is_not_a_frame_or_display_clock() {
             selected["selection"][&selector[2..]],
             id.parse::<u32>().unwrap()
         );
+    }
+}
+
+#[test]
+fn av2_redisplay_does_not_steal_the_implicit_output_link_of_the_same_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repeat.ivf");
+    let file = path.to_str().unwrap();
+    for (hint, explicit, implicit) in [(1, 1, 2), (3, 2, 1)] {
+        std::fs::write(&path, analyzer_inputs::demo::build_av2_repeat_ivf(hint)).unwrap();
+        let pictures = report(&["query", "pictures", file]);
+        assert_eq!(pictures["data"]["rows"][1]["display"], implicit);
+        let events = report(&["query", "displays", file, "--record", "2"]);
+        let rows = events["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (i, event) in rows.iter().enumerate() {
+            assert_eq!(event["display"], i + 1);
+            assert_eq!(event["explicit_redisplay"], i + 1 == explicit);
+            assert_eq!(event["action"], rows[0]["action"]);
+            assert_eq!(event["picture"], 1);
+            assert_eq!(event["origin_record"], 1);
+            assert!(event["pts_us"].is_null());
+        }
+        let producer = probe(&["inspect", file, "--picture", "1"], 0);
+        assert!(
+            producer.contains(&format!("Display #{implicit} · trigger record #2")),
+            "{producer}"
+        );
+        assert!(
+            !producer.contains(&format!("Display #{explicit} · trigger record #2")),
+            "{producer}"
+        );
+        let trigger = probe(&["inspect", file, "--record", "2"], 0);
+        for id in 1..=2 {
+            assert_eq!(
+                trigger
+                    .matches(&format!("Display #{id} · trigger record #2"))
+                    .count(),
+                1,
+                "{trigger}"
+            );
+        }
+        #[cfg(feature = "deep-analysis")]
+        for id in ["1", "2"] {
+            let frame = report(&["video", "pixel", file, "--display", id, "--xy", "0,0"]);
+            assert_eq!(frame["selection"]["display"], id.parse::<u32>().unwrap());
+            assert_eq!(frame["data"]["samples"]["y"], 72);
+            assert!(frame["data"]["frame"]["pts_us"].is_null());
+        }
     }
 }
 
@@ -221,9 +402,9 @@ fn av2_pending_picture_can_trigger_earlier_displays() {
     let mut bytes = ivf[44..286].to_vec();
     // Regular intra-only TUs with implicit output. Order hint / refresh
     // slot pairs 2/4, 3/5, 6/4 cause both earlier pictures to be released.
-    for prefix in [0xe40b07cb_u32, 0xe40f47cb, 0xe41b07cb] {
-        bytes.extend_from_slice(&[1, 8, 5, 0x1c]);
-        bytes.extend_from_slice(&prefix.to_be_bytes());
+    // Include the complete intra header (base_q_idx 124) and a short tile.
+    for [hint, refresh] in [[0x0b, 0x03], [0x0f, 0x43], [0x1b, 0x03]] {
+        bytes.extend_from_slice(&[1, 8, 8, 0x1c, 0xe4, hint, refresh, 0xe0, 0, 0, 0xb0]);
     }
     std::fs::write(&raw, bytes).unwrap();
     let pending = "Implicit output pending for picture #3 from record #8";

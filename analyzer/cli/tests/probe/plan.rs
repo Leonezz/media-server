@@ -74,6 +74,7 @@ fn plan_is_read_only_and_validates_all_parameters_before_opening_media() {
         json!({"command":"capture","url":"PRIVATE"}),
         json!({"command":"run","plan":"PRIVATE"}),
         json!({"command":"query.records","init":"PRIVATE"}),
+        json!({"command":"query.pictures","vvc_operating_point":"1:0"}),
         json!({"command":"info","demo":true}),
         json!({"command":"inspect","path":"a","file":"PRIVATE"}),
         json!({"command":"query.records","select":["PRIVATE"]}),

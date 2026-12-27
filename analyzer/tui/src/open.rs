@@ -25,7 +25,11 @@ pub(crate) struct Opening {
 }
 
 impl Opening {
-    pub(crate) fn start(task_id: TaskId, paths: Vec<PathBuf>) -> io::Result<Self> {
+    pub(crate) fn start(
+        task_id: TaskId,
+        paths: Vec<PathBuf>,
+        options: analyzer_inputs::InputOptions,
+    ) -> io::Result<Self> {
         if !matches!(paths.len(), 1 | 2) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -37,11 +41,12 @@ impl Opening {
         let worker = thread::Builder::new()
             .name("analyzer-open".into())
             .spawn(move || {
+                let reader = Recordings::with_options(&options);
                 if let [init, media] = paths.as_slice() {
                     // Explicit --init gives the paths roles. A reversed pair must fail
                     // even though a desktop multi-selection accepts either order.
                     return job
-                        .run_pair(&Recordings, init, media)?
+                        .run_pair(reader, init, media)?
                         .filter(|(_, path, _)| path.as_ref() == Some(media))
                         .ok_or_else(|| {
                             AnalyzerError::InvalidRange(
@@ -50,7 +55,7 @@ impl Opening {
                             )
                         });
                 }
-                let mut batch = job.run(&Recordings, paths);
+                let mut batch = job.run(reader, paths);
                 if let Some((_, error)) = batch.errors.pop() {
                     return Err(error);
                 }
@@ -161,7 +166,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("PRIVATE.flv");
         std::fs::write(&path, analyzer_inputs::demo::build_demo_flv_bytes()).unwrap();
-        let mut opening = Opening::start(TaskId(7), vec![path.clone()]).unwrap();
+        let mut opening =
+            Opening::start(TaskId(7), vec![path.clone()], Default::default()).unwrap();
         assert_eq!(opening.task_id(), TaskId(7));
         assert!(!opening.progress().contains("PRIVATE"));
         let AppEvent::FilesOpened {
@@ -196,7 +202,8 @@ mod tests {
             bytes.extend_from_slice(&((1_u32 << 20) + 11).to_be_bytes());
         }
         std::fs::write(&path, &bytes).unwrap();
-        let mut opening = Opening::start(TaskId(12), vec![path.clone()]).unwrap();
+        let mut opening =
+            Opening::start(TaskId(12), vec![path.clone()], Default::default()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !opening.worker.as_ref().unwrap().is_finished() {
             assert!(Instant::now() < deadline, "worker did not finish");
@@ -225,7 +232,8 @@ mod tests {
         let bytes = analyzer_inputs::demo::build_demo_flv_bytes();
         std::fs::write(&first, &bytes).unwrap();
         std::fs::write(&second, &bytes).unwrap();
-        let mut opening = Opening::start(TaskId(8), vec![first, second]).unwrap();
+        let mut opening =
+            Opening::start(TaskId(8), vec![first, second], Default::default()).unwrap();
         assert!(matches!(
             next_event(&mut opening),
             Err(Error::Analyze(AnalyzerError::InvalidRange(_)))
@@ -239,7 +247,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("demo.flv");
         std::fs::write(&path, analyzer_inputs::demo::build_demo_flv_bytes()).unwrap();
-        let mut opening = Opening::start(TaskId(9), vec![path]).unwrap();
+        let mut opening = Opening::start(TaskId(9), vec![path], Default::default()).unwrap();
         opening.close().unwrap();
         assert!(opening.request.cancelled());
         assert!(opening.worker.is_none());

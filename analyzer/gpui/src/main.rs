@@ -14,6 +14,7 @@ mod views;
 mod widgets;
 
 use std::{
+    ffi::OsString,
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
@@ -38,14 +39,70 @@ fn playback() -> analyzer_playback::Playback {
     playback
 }
 
+#[derive(Default)]
+struct Launch {
+    paths: Vec<PathBuf>,
+    options: analyzer_inputs::InputOptions,
+}
+
+impl Launch {
+    fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
+        let mut launch = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                launch.paths.extend(args.map(PathBuf::from));
+                break;
+            }
+            let value = if arg == "--vvc-operating-point" {
+                args.next()
+                    .ok_or("expected --vvc-operating-point OLS:HTID")?
+            } else if let Some(value) = arg
+                .to_str()
+                .and_then(|v| v.strip_prefix("--vvc-operating-point="))
+            {
+                OsString::from(value)
+            } else {
+                if arg.as_encoded_bytes().starts_with(b"--") {
+                    return Err("Unknown option. Use -- before a file name starting with --".into());
+                }
+                launch.paths.push(arg.into());
+                continue;
+            };
+            if launch.options.vvc_operating_point().is_some() {
+                return Err("--vvc-operating-point may only be specified once".into());
+            }
+            let point = analyzer_inputs::InputOptions::parse_vvc_operating_point(
+                value
+                    .to_str()
+                    .ok_or("expected --vvc-operating-point OLS:HTID")?,
+            )
+            .map_err(|error| error.public_message())?;
+            launch.options = launch.options.with_vvc_operating_point(point);
+        }
+        if launch.options.vvc_operating_point().is_some() && launch.paths.is_empty() {
+            return Err("--vvc-operating-point requires an Annex B VVC file".into());
+        }
+        Ok(launch)
+    }
+}
+
 fn main() -> ExitCode {
     let option = std::env::args_os().nth(1);
-    if option.as_deref().and_then(|s| s.to_str()) == Some("--version") {
-        let result = writeln!(
-            io::stdout().lock(),
-            "YAMS Analyzer {}",
-            platform::update::VERSION
-        );
+    let option = option.as_deref().and_then(|s| s.to_str());
+    if matches!(option, Some("--version" | "--help" | "-h")) {
+        let result = if option == Some("--version") {
+            writeln!(
+                io::stdout().lock(),
+                "YAMS Analyzer {}",
+                platform::update::VERSION
+            )
+        } else {
+            writeln!(
+                io::stdout().lock(),
+                "Usage: yams-analyzer [--vvc-operating-point OLS:HTID] [--] [FILE ...]\n\nSelect the output layer set and highest TemporalId for Annex B VVC files."
+            )
+        };
         if let Err(error) = result {
             let report = DiagnosticReport::capture(&error)
                 .with_fallback(error.diagnostic_or("analyzer.output"));
@@ -77,7 +134,13 @@ fn main() -> ExitCode {
         );
     }
 
-    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let launch = match Launch::parse(std::env::args_os().skip(1)) {
+        Ok(launch) => launch,
+        Err(message) => {
+            let _ = writeln!(io::stderr().lock(), "{message}");
+            return ExitCode::from(2);
+        }
+    };
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -103,7 +166,7 @@ fn main() -> ExitCode {
                 },
                 cx,
                 move |window, cx| {
-                    let view = cx.new(|cx| AnalyzerWindow::new(paths, window, cx));
+                    let view = cx.new(|cx| AnalyzerWindow::new(launch, window, cx));
                     window.focus(&view.read(cx).focus_handle(cx), cx);
                     view
                 },

@@ -13,7 +13,7 @@ mod selection;
 mod tui;
 mod video;
 
-use analyzer_inputs::Movie;
+use analyzer_inputs::{InputOptions, Movie, VvcOperatingPoint};
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -163,6 +163,15 @@ struct InputArgs {
         requires = "file"
     )]
     init: Option<PathBuf>,
+    /// Select a VVC Annex B output layer set and highest TemporalId (e.g. 0:3).
+    #[arg(
+        long,
+        value_name = "OLS:HTID",
+        requires = "file",
+        conflicts_with_all = ["demo", "init"],
+        value_parser = InputOptions::parse_vvc_operating_point
+    )]
+    vvc_operating_point: Option<VvcOperatingPoint>,
     /// Load built-in self-contained demo FLV stream with intentional anomalies.
     #[arg(long, default_value_t = false)]
     demo: bool,
@@ -176,6 +185,12 @@ enum ReportFormat {
 }
 
 impl InputArgs {
+    fn options(&self) -> InputOptions {
+        let options = InputOptions::default();
+        self.vvc_operating_point
+            .map_or(options, |point| options.with_vvc_operating_point(point))
+    }
+
     fn paths(&self) -> Vec<PathBuf> {
         self.file.iter().chain(&self.init).cloned().collect()
     }
@@ -394,7 +409,7 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
                 )
             });
     }
-    analyzer_live::open_recording(path)
+    analyzer_live::Recordings::with_options(&input.options()).open(path, &mut ())
 }
 
 fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
@@ -866,11 +881,7 @@ fn append_presentation(
     let describe_picture = |out: &mut String, id, listing: Option<FrameId>| {
         let picture = graph.picture(id).expect("indexed picture");
         let producer = graph.action(picture.producer).expect("indexed producer");
-        if matches!(
-            picture.output,
-            PictureOutput::Immediate | PictureOutput::Implicit
-        ) && let Some(event) = graph.first_display_for_picture(id)
-        {
+        if let Some(event) = graph.reconstruction_display(id) {
             // A record lists its trigger's events once, in output order.
             if listing != graph.action(event.trigger).map(|a| a.record) {
                 describe_event(out, event);
@@ -1125,6 +1136,27 @@ mod tests {
             assert_eq!(matched[0]["picture"], picture);
             assert_eq!(matched[0]["pts_us"], pts);
             assert_eq!(matched[0]["record"], 6);
+            let selected = video::Target::resolve(
+                &session,
+                None,
+                None,
+                None,
+                Some(0),
+                Some(selection::Time(pts)),
+                selection::Clock::Pts,
+            )
+            .unwrap();
+            assert_eq!(selected.record, FrameId(6));
+            assert_eq!(selected.picture.unwrap().0, picture);
+            let event = selected.display.unwrap();
+            assert_eq!(
+                session.display_time(event).unwrap().checked_micros(),
+                Some(pts)
+            );
+            assert_eq!(
+                session.display_clock_record(event),
+                Some(FrameId(if picture == 2 { 6 } else { 4 }))
+            );
         }
         assert!(rows("4", "80ms", "81ms").as_array().unwrap().is_empty());
     }

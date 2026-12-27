@@ -33,8 +33,13 @@ impl Request {
         if let Some(path) = &self.input.file
             && let Some(url) = path.to_str().filter(|s| s.contains("://"))
         {
-            if self.input.init.is_some() || self.record.is_some() {
-                return Err(ProbeError::Usage("--init and --record require a recording"));
+            if self.input.init.is_some()
+                || self.record.is_some()
+                || self.input.vvc_operating_point.is_some()
+            {
+                return Err(ProbeError::Usage(
+                    "--init, --record and --vvc-operating-point require a recording",
+                ));
             }
             let mut options = self.connection.options();
             let (protocol, _) = analyzer_live::resolve_protocol(url, options.protocol)?;
@@ -51,6 +56,7 @@ impl Request {
             return Ok(Source::Demo);
         }
         Ok(Source::File {
+            options: self.input.options(),
             path: self
                 .input
                 .file
@@ -123,6 +129,7 @@ mod tests {
             &["clip.mp4", "--strip-transport"],
             &[url, "--record", "1"],
             &[url, "--init", "init.mp4"],
+            &[url, "--vvc-operating-point", "0:0"],
             &["clip.mp4", "--protocol", "httpflv"],
         ] {
             assert_eq!(request(invalid).run(false).unwrap_err().status(), 2);

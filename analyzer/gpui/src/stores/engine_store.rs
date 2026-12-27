@@ -9,6 +9,7 @@ mod unit_syntax;
 use comparison::FramePair;
 pub(crate) use comparison::ReferenceWindow;
 pub(crate) use prediction::{PredictionView, TracePage};
+pub(crate) use scan::can_scan_references;
 
 use std::{cell::OnceCell, collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
@@ -172,6 +173,8 @@ pub(crate) fn render_image(bgra: RgbaImage) -> Arc<RenderImage> {
 pub struct EngineStore {
     pub engine: WorkspaceEngine,
     pub(crate) files: std::collections::BTreeMap<TaskId, files::Opening>,
+    // The foreground job owns retry options. Each worker gets an immutable copy.
+    file_options: analyzer_inputs::InputOptions,
     initial_effects: Vec<AppEffect>,
     decode: DecodeQueue,
     pair_decode: DecodeQueue,
@@ -206,6 +209,7 @@ impl EngineStore {
         Self {
             engine: engine.with_playback(crate::playback()),
             files: Default::default(),
+            file_options: Default::default(),
             initial_effects,
             decode: DecodeQueue::new(crate::playback()),
             pair_decode: DecodeQueue::new(crate::playback()),
@@ -228,9 +232,18 @@ impl EngineStore {
         self.active_exports == 0
     }
 
-    pub fn start_background_tasks(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_background_tasks(
+        &mut self,
+        launch: crate::Launch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let effects = std::mem::take(&mut self.initial_effects);
         self.run_effects(effects, None, cx);
+        if !launch.paths.is_empty() {
+            self.file_options = launch.options;
+            self.dispatch_inner(AppCommand::OpenPaths(launch.paths), Some(window), cx);
+        }
     }
 
     pub fn active_tab(&self) -> &SessionState {
@@ -353,6 +366,20 @@ impl EngineStore {
     pub fn dispatch(
         &mut self,
         cmd: AppCommand,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let AppCommand::OpenPaths(paths) = &cmd
+            && paths.as_slice() != self.engine.retry_paths()
+        {
+            self.file_options = Default::default();
+        }
+        self.dispatch_inner(cmd, window, cx);
+    }
+
+    fn dispatch_inner(
+        &mut self,
+        cmd: AppCommand,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -448,7 +475,7 @@ impl EngineStore {
         cache.channel = channel;
         if let StageDataKind::Video { frame_id, .. } = tab.stage_data {
             let key = DecodeKey {
-                action: tab.decode_action,
+                selection: tab.decode_selection,
                 session_id: tab.id,
                 frame_id,
                 decode_gen: tab.decode_gen,
@@ -520,7 +547,7 @@ impl EngineStore {
         for effect in effects {
             match effect {
                 AppEffect::DecodeFrame {
-                    action,
+                    selection,
                     session_id,
                     frame_id,
                     decode_gen,
@@ -535,7 +562,7 @@ impl EngineStore {
                         _ => continue,
                     };
                     let key = DecodeKey {
-                        action,
+                        selection,
                         session_id,
                         frame_id,
                         decode_gen,
@@ -910,7 +937,7 @@ impl EngineStore {
 fn matches_target(tab: &SessionState, key: DecodeKey) -> bool {
     tab.id == key.session_id
         && tab.decode_gen == key.decode_gen
-        && tab.decode_action == key.action
+        && tab.decode_selection == key.selection
         && match (&tab.stage_data, key.mode) {
             (StageDataKind::Video { frame_id, .. }, DecodeMode::Video(_))
             | (StageDataKind::Audio { frame_id, .. }, DecodeMode::Audio) => {
@@ -989,7 +1016,7 @@ mod tests {
             .engine
             .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(1))));
         let key = DecodeKey {
-            action: None,
+            selection: Default::default(),
             session_id: store.engine.active_tab,
             frame_id: FrameId(1),
             decode_gen: store.active_tab().decode_gen,
@@ -1054,7 +1081,7 @@ mod tests {
             .unwrap()
             .id;
         let key = DecodeKey {
-            action: None,
+            selection: Default::default(),
             session_id: store.engine.active_tab,
             frame_id,
             decode_gen: store.active_tab().decode_gen,
@@ -1099,7 +1126,7 @@ mod tests {
             .engine
             .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(frame_id)));
         let key = DecodeKey {
-            action: None,
+            selection: Default::default(),
             session_id: store.engine.active_tab,
             frame_id,
             decode_gen: store.active_tab().decode_gen,
@@ -1202,7 +1229,7 @@ mod tests {
         let select = |id| AppCommand::SelectAnchor(EntityAnchor::Frame(id));
         store.engine.reduce(select(audio));
         let key = DecodeKey {
-            action: None,
+            selection: Default::default(),
             session_id: store.engine.active_tab,
             frame_id: audio,
             decode_gen: store.active_tab().decode_gen,

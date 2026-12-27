@@ -277,11 +277,34 @@ pub enum ReferenceScope {
     Gop,
 }
 
+/// A record-only pin from existing settings selects that record's default output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VideoPin {
+    pub frame: FrameId,
+    pub selection: analyzer_playback::VideoSelection,
+}
+
+fn read_pin<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<VideoPin, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Record(FrameId),
+        Selected(VideoPin),
+    }
+    Ok(match Saved::deserialize(deserializer)? {
+        Saved::Record(frame) => VideoPin {
+            frame,
+            selection: Default::default(),
+        },
+        Saved::Selected(pin) => pin,
+    })
+}
+
 /// A pin is relative to a session and survives stepping through pictures.
 /// A prediction slot only has meaning in its owning picture and slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoComparison {
-    Pinned(FrameId),
+    Pinned(#[serde(deserialize_with = "read_pin")] VideoPin),
     Reference(ReferenceSlot),
 }
 
@@ -401,6 +424,9 @@ pub struct FieldPosition {
 /// Preserve the original anchor even after stepping between slices of a picture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavEntry {
+    /// Snapshot-local analytical identities cannot be restored in a different input.
+    #[serde(skip)]
+    pub analysis: Option<analyzer_core::AnalysisKey>,
     #[serde(default)]
     pub audio_track: Option<TrackId>,
     #[serde(default)]

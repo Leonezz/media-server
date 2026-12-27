@@ -3,9 +3,10 @@
 use analyzer_core::{
     AnalysisSession, FieldRegistry, FieldValue, FilterExpr, FrameId, FrameKind, MediaFrame,
     TrackKind,
-    presentation::{ActionKind, PictureOutput},
+    presentation::ActionKind,
     schema::{SyntaxLookup, lookup_syntax},
 };
+use analyzer_inputs::ingest::elementary::{FrameSyntax, VvcProjection, assemblies};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -280,6 +281,17 @@ impl Plan<'_> {
                 let mut row = json!({"record":f.id,"track":f.track_id,"sub_unit":i,"unit_id":id,
                     "kind":unit.kind,"target":unit.inspect_target,
                     "action":graph.action_for_unit(*id).map(|a| a.id.0)});
+                // The physical range always refers to the original NAL. The
+                // operating point can exclude or rewrite it for playback.
+                if s.format == analyzer_inputs::formats::VVC_ANNEX_B
+                    && let Some(index) = assemblies(s)
+                {
+                    row["vvc_projection"] = match index.vvc_projection(*id) {
+                        VvcProjection::Original => "original",
+                        VvcProjection::Excluded => "excluded",
+                        VvcProjection::Rewritten(_) => "rewritten",
+                    }.into();
+                }
                 if let [range] = ranges {
                     row["range"] = json!(range);
                 } else {
@@ -301,17 +313,30 @@ impl Plan<'_> {
             })),
             Entity::Pictures => page.collect(graph.pictures().iter().filter_map(|p| {
                 let a = graph.action(p.producer)?;
-                // A deferred first presentation belongs to this picture. A
-                // later show-existing request does not change a hidden action.
-                let display = if p.output == PictureOutput::Implicit {
-                    graph.first_display_for_picture(p.id).map(|event| event.id)
-                } else {
-                    a.display
-                };
-                accept(a.record).then(|| json!({"picture":p.id.0,"action":a.id.0,"record":a.record,
+                let display = graph.reconstruction_display(p.id).map(|event| event.id);
+                if !accept(a.record) {
+                    return None;
+                }
+                let mut row = json!({"picture":p.id.0,"action":a.id.0,"record":a.record,
                     "track":a.track,"config":a.configuration.map(|c|c.0),"unit_ids":a.units,
                     "display":display.map(|v| v.0),"output":p.output,"temporal":p.layer.map(|l|l.temporal),
-                    "spatial":p.layer.map(|l|l.spatial)}))
+                    "spatial":p.layer.map(|l|l.spatial)});
+                // The actual point may change at a CVS boundary even when
+                // the reader wasn't given an explicit override.
+                if s.frame(a.record)?.codec == analyzer_inputs::codecs::VVC
+                    && let Some(index) = assemblies(s)
+                    && let Some(unit) = a.units.first()
+                    && let Some(frame) = index.for_record(a.record).find(|f| f.coded.contains(&(unit.0 as usize)))
+                    && let FrameSyntax::Vvc { operating_point, poc, poc_lsb, .. } = frame.syntax
+                {
+                    row["vvc_operating_point"] = crate::output::vvc_operating_point(operating_point);
+                    // An OPI with htid_plus1 == 0 has additional restrictions
+                    // even though its highest retained TemporalId is also zero.
+                    row["vvc_htid_plus1"] = json!(operating_point.htid_plus1());
+                    row["poc"] = json!(poc);
+                    row["poc_lsb"] = json!(poc_lsb);
+                }
+                Some(row)
             })),
             Entity::Displays => page.collect(graph.displays().iter().filter_map(|d| {
                 let a = graph.action(d.trigger)?;
@@ -328,7 +353,7 @@ impl Plan<'_> {
                 let producer = target.and_then(|id|graph.picture(id)).and_then(|p|graph.action(p.producer));
                 Some(json!({"display":d.id.0,"action":a.id.0,"record":a.record,
                     "track":a.track,"picture":target.map(|v|v.0),"origin_record":producer.map(|p|p.record),
-                    "pts_us":pts_us,
+                    "pts_us":pts_us,"explicit_redisplay":graph.is_explicit_redisplay(d.id),
                     "missing":d.target.err().map(|e|e.to_string())}))
             })),
             Entity::Gops => page.collect(gops(s,filter)),

@@ -1,4 +1,4 @@
-use analyzer_core::{EntityAnchor, FrameId, FrameKind, PacketId};
+use analyzer_core::{AnalysisKey, EntityAnchor, FrameId, FrameKind, PacketId};
 
 use super::WorkspaceEngine;
 use crate::{AnalysisView, AppEffect, SessionId, SessionState, StageDataKind, SyncMode};
@@ -8,7 +8,14 @@ use crate::{AnalysisView, AppEffect, SessionId, SessionState, StageDataKind, Syn
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComparisonMatch {
     pub anchor: EntityAnchor,
+    pub analysis: Option<AnalysisKey>,
     pub delta: i128,
+}
+
+impl ComparisonMatch {
+    pub fn is_selected(self, tab: &SessionState) -> bool {
+        self.anchor == tab.selection.anchor && self.analysis == tab.selection.analysis
+    }
 }
 
 /// The same HTTP chunk can supply more than one inspected packet.
@@ -16,6 +23,7 @@ pub struct ComparisonMatch {
 pub(super) struct Endpoint {
     id: SessionId,
     anchor: EntityAnchor,
+    analysis: Option<AnalysisKey>,
     packet: Option<PacketId>,
     frame: Option<FrameId>,
 }
@@ -26,6 +34,7 @@ impl From<&SessionState> for Endpoint {
         Self {
             id: tab.id,
             anchor: tab.selection.anchor,
+            analysis: tab.selection.analysis,
             packet,
             frame,
         }
@@ -62,7 +71,7 @@ impl WorkspaceEngine {
     pub(super) fn swapped_pair(&self, id: SessionId) -> Option<SwappedPair> {
         let secondary = self.secondary_tab().filter(|tab| tab.id == id)?;
         let matched = self.comparison_match()?;
-        (matched.anchor == secondary.selection.anchor).then(|| SwappedPair {
+        matched.is_selected(secondary).then(|| SwappedPair {
             a: secondary.into(),
             b: self.active_tab().into(),
             mode: self.sync_link.mode,
@@ -122,6 +131,7 @@ impl WorkspaceEngine {
         if let Some(pair) = self.current_swap() {
             return Some(ComparisonMatch {
                 anchor: pair.b.anchor,
+                analysis: pair.b.analysis,
                 delta: pair.delta,
             });
         }
@@ -137,6 +147,7 @@ impl WorkspaceEngine {
         {
             return None;
         }
+        let mut analysis = None;
         let (anchor, delta) = match self.sync_link.mode {
             SyncMode::Off => return None,
             SyncMode::FrameIndex => {
@@ -154,7 +165,7 @@ impl WorkspaceEngine {
                 if origin.local_clock {
                     return None;
                 }
-                let at = primary.session.frame_time(frame.id)?.micros();
+                let (_, at) = primary.presentation_position()?;
                 let target = secondary
                     .timeline_model
                     .presentation
@@ -162,10 +173,13 @@ impl WorkspaceEngine {
                     .filter(|track| track.kind == origin.kind && !track.local_clock)
                     .filter_map(|track| track.nearest(at))
                     .min_by_key(|p| (p.at.abs_diff(at), p.id))?;
-                (
-                    EntityAnchor::Frame(target.id),
-                    i128::from(target.at) - i128::from(at),
-                )
+                let (id, key) = target.video_step(other)?.destination(other)?;
+                analysis = key;
+                let anchor = match key {
+                    Some(key) => other.resolve_analysis(key)?,
+                    None => EntityAnchor::Frame(id),
+                };
+                (anchor, i128::from(target.at) - i128::from(at))
             }
             SyncMode::Dts => {
                 let at = primary.session.decode_time_us(frame.id)?;
@@ -191,7 +205,11 @@ impl WorkspaceEngine {
                 (anchor, i128::from(target.arrival_us) - i128::from(arrival))
             }
         };
-        Some(ComparisonMatch { anchor, delta })
+        Some(ComparisonMatch {
+            anchor,
+            analysis,
+            delta,
+        })
     }
 
     /// Syntax navigation can change the packet or frame within one HTTP
@@ -236,9 +254,12 @@ impl WorkspaceEngine {
         if let Some(target) = self.comparison_match()
             && let Some(sid) = self.secondary_tab
             && let Some(tab) = self.tab_by_id_mut(sid)
-            && tab.selection.anchor != target.anchor
+            && !target.is_selected(tab)
         {
-            effects.extend(tab.select_anchor(target.anchor, false));
+            effects.extend(match target.analysis {
+                Some(key) => tab.select_analysis(key, false),
+                None => tab.select_anchor(target.anchor, false),
+            });
         }
     }
 }

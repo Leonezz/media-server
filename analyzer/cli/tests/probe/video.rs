@@ -1,6 +1,296 @@
 use super::*;
 
 #[test]
+fn delayed_vvc_display_queries_the_producers_candidate_lists() {
+    let file = "../../codec/vvc/tests/vvenc-b.vvc";
+    for (display, picture) in [3, 2, 4, 1, 6, 5, 7].into_iter().enumerate() {
+        let from_origin = report(&["video", "refs", file, "--picture", &picture.to_string()]);
+        let from_output = report(&["video", "refs", file, "--display", &display.to_string()]);
+        assert_eq!(from_output["selection"]["picture"], picture);
+        assert_eq!(from_output["data"]["poc"], display);
+        assert_eq!(from_output["data"], from_origin["data"]);
+        if display == 0 {
+            assert_ne!(
+                from_output["selection"]["record"],
+                from_origin["selection"]["record"]
+            );
+        }
+    }
+    probe(&["video", "refs", file, "--display", "7"], 2);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av2_mp4_time_selects_the_occurrence_and_keeps_its_composition_time() {
+    use analyzer_inputs::demo::{Av2SampleEntryKind, build_av2_mp4};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("timed.mp4");
+    let file = path.to_str().unwrap();
+    for (entry, fragmented, key_record) in [
+        (Av2SampleEntryKind::Av02, false, 1),
+        (Av2SampleEntryKind::Au02, true, 2),
+    ] {
+        std::fs::write(&path, build_av2_mp4(entry, fragmented)).unwrap();
+        let pixel = |selector: &str, id: &str| {
+            report(&["video", "pixel", file, selector, id, "--xy", "0,0"])
+        };
+        let key = pixel("--time", "0ms");
+        assert_eq!(key["selection"]["record"], key_record);
+        assert_eq!(key["selection"]["display"], 0);
+        assert_eq!(key["data"]["samples"]["y"], 16);
+        for record in 0..key_record {
+            probe(
+                &["video", "frame", file, "--record", &record.to_string()],
+                4,
+            );
+        }
+        let first = pixel("--time", "40ms");
+        let second = pixel("--time", "80ms");
+        assert_eq!(first["selection"]["record"], second["selection"]["record"]);
+        for (timed, event, picture, y, pts) in
+            [(&first, 1, 2, 44, 40_000), (&second, 2, 1, 72, 80_000)]
+        {
+            assert_eq!(timed["selection"]["display"], event);
+            assert_eq!(timed["selection"]["picture"], picture);
+            assert_eq!(timed["data"]["samples"]["y"], y);
+            assert_eq!(timed["data"]["frame"]["pts_us"], pts);
+            let shown = pixel("--display", &event.to_string());
+            assert_eq!(shown["selection"], timed["selection"]);
+            assert_eq!(shown["data"], timed["data"]);
+        }
+        let reconstructed = pixel("--picture", "1");
+        assert_ne!(
+            reconstructed["selection"]["record"],
+            second["selection"]["record"]
+        );
+        assert!(reconstructed["selection"]["display"].is_null());
+        assert_eq!(reconstructed["data"]["frame"]["pts_us"], 80_000);
+        assert_eq!(reconstructed["data"]["samples"], second["data"]["samples"]);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av2_show_existing_displays_the_same_picture_twice_at_distinct_records() {
+    let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+    let bytes = [&ivf[44..286], &[1, 8, 3, 0x30, 0xc0, 0x0c]].concat();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("repeat.av2");
+    std::fs::write(&path, bytes).unwrap();
+    let file = path.to_str().unwrap();
+    let pixel = |id| report(&["video", "pixel", file, "--display", id, "--xy", "0,0"]);
+    let first = pixel("0");
+    let second = pixel("1");
+    assert_ne!(first["selection"]["record"], second["selection"]["record"]);
+    assert_ne!(first["selection"]["action"], second["selection"]["action"]);
+    for (event, result) in [first, second].iter().enumerate() {
+        assert_eq!(result["selection"]["display"], event);
+        assert_eq!(result["selection"]["picture"], 0);
+        assert_eq!(result["data"]["samples"]["y"], 16);
+        assert!(result["data"]["frame"]["pts_us"].is_null());
+    }
+    probe(&["video", "frame", file, "--display", "2"], 2);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn an_av2_reconstruction_is_inspectable_before_its_display_and_keeps_the_producer() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("svt.av2");
+    let file = path.to_str().unwrap();
+    let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+    for end in [530, ivf.len()] {
+        std::fs::write(&path, [&ivf[44..286], &ivf[298..end]].concat()).unwrap();
+        let origin = report(&["video", "pixel", file, "--picture", "1", "--xy", "0,0"]);
+        assert_eq!(origin["selection"]["record"], 4);
+        assert!(origin["selection"]["display"].is_null());
+        assert_eq!(origin["data"]["frame"]["picture_output"], "implicit");
+        assert_eq!(origin["data"]["samples"]["y"], 72);
+        let record = report(&["video", "pixel", file, "--record", "4", "--xy", "0,0"]);
+        assert_eq!(record["selection"]["picture"], 1);
+        assert!(record["selection"]["display"].is_null());
+        assert_eq!(record["data"]["samples"], origin["data"]["samples"]);
+        if end == 530 {
+            probe(&["video", "frame", file, "--display", "2"], 2);
+            continue;
+        }
+        let shown = report(&["video", "pixel", file, "--display", "2", "--xy", "0,0"]);
+        assert_eq!(shown["selection"]["record"], 6);
+        assert_eq!(shown["data"]["samples"], origin["data"]["samples"]);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av2_pixel_selection_retains_each_occurrence_and_does_not_invent_ivf_pts() {
+    let file = "../inputs/tests/svt-av2.ivf";
+    for (selector, id, picture, display, y) in [
+        ("--display", "0", 0, Some(0), 16),
+        ("--display", "1", 2, Some(1), 44),
+        ("--display", "2", 1, Some(2), 72),
+        ("--picture", "1", 1, None, 72),
+        ("--picture", "2", 2, None, 44),
+        ("--record", "1", 1, Some(2), 72),
+    ] {
+        let result = report(&[
+            "video",
+            "pixel",
+            file,
+            selector,
+            id,
+            "--xy",
+            "0,0",
+            "--require-complete",
+        ]);
+        assert_eq!(result["selection"]["picture"], picture);
+        assert_eq!(result["selection"]["display"], json!(display));
+        assert_eq!(result["data"]["samples"]["y"], y);
+        assert!(result["data"]["frame"]["pts_us"].is_null());
+        assert!(result["data"]["frame"]["geometry"].is_null());
+    }
+    probe(&["video", "frame", file, "--time", "0ms"], 4);
+    probe(&["video", "frame", file, "--display", "3"], 2);
+    let histogram =
+        |id| report(&["video", "histogram", file, "--display", id])["data"]["y"].clone();
+    let first = histogram("1");
+    let second = histogram("2");
+    assert_ne!(first, second);
+    for bins in [first, second] {
+        assert_eq!(
+            bins.as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_u64().unwrap())
+                .sum::<u64>(),
+            128 * 96
+        );
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_layer_selection_decodes_only_its_own_physical_picture() {
+    let file = "../../codec/vvc/tests/vtm-ols.vvc";
+    for (point, selected, excluded) in [("0:0", 7, "13"), ("1:0", 13, "7")] {
+        let result = report(&[
+            "video",
+            "pixel",
+            file,
+            "--vvc-operating-point",
+            point,
+            "--picture",
+            "0",
+            "--xy",
+            "8,8",
+            "--require-complete",
+        ]);
+        assert_eq!(result["selection"]["record"], selected);
+        assert!(result["data"]["frame"]["pts_us"].is_null());
+        assert_eq!(
+            result["data"]["frame"]["picture_hash"]["status"],
+            "verified"
+        );
+        let samples = &result["data"]["samples"];
+        assert_eq!(samples["bit_depth"], 10);
+        for (name, code) in [("y", 64), ("cb", 196), ("cr", 437)] {
+            assert_eq!(samples[name], code);
+        }
+        probe(
+            &[
+                "video",
+                "frame",
+                file,
+                "--vvc-operating-point",
+                point,
+                "--record",
+                excluded,
+            ],
+            4,
+        );
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_native_samples_belong_to_the_selected_producer() {
+    let file = "../inputs/tests/vtm.vvc";
+    for (picture, record, codes) in [
+        ("0", 5, [64, 196, 437]),
+        ("1", 8, [174, 271, 512]),
+        ("2", 11, [288, 346, 587]),
+    ] {
+        let result = report(&[
+            "video",
+            "pixel",
+            file,
+            "--picture",
+            picture,
+            "--xy",
+            "8,8",
+            "--require-complete",
+        ]);
+        assert_eq!(result["selection"]["record"], record);
+        assert!(result["selection"]["display"].is_null());
+        assert!(result["data"]["frame"]["pts_us"].is_null());
+        assert_eq!(
+            result["data"]["frame"]["picture_hash"]["status"],
+            "verified"
+        );
+        let samples = &result["data"]["samples"];
+        assert_eq!(samples["bit_depth"], 10);
+        for (selector, id) in [
+            ("--record", &record.to_string()[..]),
+            ("--display", picture),
+        ] {
+            let selected = report(&["video", "pixel", file, selector, id, "--xy", "8,8"]);
+            assert_eq!(&selected["data"]["samples"], samples);
+            assert_eq!(
+                selected["data"]["frame"]["picture_hash"],
+                result["data"]["frame"]["picture_hash"]
+            );
+            assert_eq!(
+                selected["selection"]["display"],
+                picture.parse::<u32>().unwrap()
+            );
+        }
+        for (name, code) in ["y", "cb", "cr"].into_iter().zip(codes) {
+            assert_eq!(samples[name], code);
+        }
+        let histogram = report(&["video", "histogram", file, "--picture", picture]);
+        assert_eq!(histogram["data"]["native_bin_width"], 16);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn sample_only_providers_do_not_advertise_or_return_block_evidence() {
+    for (codec, file) in [
+        ("vvc", "../inputs/tests/vtm.vvc"),
+        ("av2", "../inputs/tests/svt-av2.ivf"),
+    ] {
+        let report = report(&["capabilities", "--codec", codec]);
+        let video = &report["data"]["codecs"][0]["video"];
+        for operation in ["frame", "pixel", "histogram"] {
+            assert_eq!(video[operation], "available");
+        }
+        for operation in ["blocks", "motion", "trace", "verified_references"] {
+            assert_eq!(video[operation], "not_implemented");
+        }
+        for operation in ["blocks", "motion", "trace"] {
+            probe(
+                &["video", operation, file, "--picture", "0", "--xy", "8,8"],
+                4,
+            );
+        }
+        probe(
+            &["video", "refs", file, "--picture", "0", "--mode", "used"],
+            4,
+        );
+    }
+}
+
+#[test]
 fn candidate_slots_are_queryable_without_decoding() {
     let capabilities = report(&["capabilities", "--codec", "hevc"]);
     let video = &capabilities["data"]["codecs"][0]["video"];

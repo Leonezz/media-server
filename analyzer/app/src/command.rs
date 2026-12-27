@@ -78,8 +78,8 @@ pub enum AppCommand {
     RevealUnitSource(analyzer_playback::prediction::UnitOrigin),
     SetVideoComparison(Option<crate::VideoComparison>),
     SwapPinnedFrame {
-        from: FrameId,
-        pinned: FrameId,
+        from: crate::VideoPin,
+        pinned: crate::VideoPin,
     },
     SetReferenceScope(Option<crate::ReferenceScope>),
     FollowReference {
@@ -197,7 +197,7 @@ pub enum AppCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEffect {
     DecodeFrame {
-        action: Option<analyzer_core::presentation::DecodeActionId>,
+        selection: analyzer_playback::VideoSelection,
         session_id: SessionId,
         frame_id: FrameId,
         decode_gen: DecodeGen,

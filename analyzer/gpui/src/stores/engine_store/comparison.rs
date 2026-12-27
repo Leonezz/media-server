@@ -1,12 +1,13 @@
 use super::super::viewport::ReferenceViewport;
 use super::*;
-use analyzer_app::{ReferenceGraph, ReferenceScope, project_reference_graph};
+use analyzer_app::{ReferenceGraph, ReferenceScope, VideoPin, project_reference_graph};
 use analyzer_core::SubUnitId;
 
 /// These are the exact endpoints shown on the stage. Page selection,
 /// preview decoding and the arrows all consume the same snapshot.
 pub(crate) struct ReferenceWindow<'a> {
     pub graph: ReferenceGraph<'a>,
+    pub can_scan: bool,
     pub view: ReferenceViewport,
     pub users: Option<&'a [FrameId]>,
 }
@@ -77,12 +78,12 @@ impl EngineStore {
         viewport: Option<ReferenceViewport>,
     ) -> Option<ReferenceWindow<'_>> {
         let tab = self.engine.try_active_tab()?;
-        let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
-            return None;
-        };
+        let frame_id = tab.video_producer()?;
+        let can_scan = can_scan_references(&tab.session, frame_id);
         let mut graph =
             project_reference_graph(&tab.session, frame_id, &tab.selection.lineage_stack)?;
-        if let Some((x, y)) = tab.video_focus.probe
+        if can_scan
+            && let Some((x, y)) = tab.video_focus.probe
             && tab.video_focus.graph == Some(ReferenceScope::Block)
             && let Some(DecodeState::Ready(frame)) = self.active_decode_state()
             && let Some(cell) = frame.blocks.as_ref().and_then(|b| {
@@ -100,14 +101,19 @@ impl EngineStore {
             .filter(|v| v.source == tab.session.source_id)
             .unwrap_or_else(|| ReferenceViewport::new(tab.session.source_id, frame_id, slice))
             .follow(frame_id, slice);
-        let users = if view.show_all_candidates {
+        let users = if !can_scan || view.show_all_candidates {
             None
         } else if let Some(scan) = self.active_reference_scan() {
             Some(scan.users(frame_id))
         } else {
             self.scan_running().then_some(&[][..])
         };
-        Some(ReferenceWindow { graph, view, users })
+        Some(ReferenceWindow {
+            graph,
+            can_scan,
+            view,
+            users,
+        })
     }
 }
 
@@ -118,7 +124,7 @@ pub(super) struct FramePair {
     source: SourceId,
     revision: u64,
     pub(super) comparison: VideoComparison,
-    target: FrameId,
+    target: VideoPin,
     frame: Option<DisplayFrame>,
 }
 
@@ -127,11 +133,9 @@ impl FramePair {
         self.primary.mode == DecodeMode::Video(channel)
             && match self.comparison {
                 VideoComparison::Reference(_) => matches_target(tab, self.primary),
-                VideoComparison::Pinned(_) => {
-                    self.primary.session_id == tab.id
-                        && tab.comparison_target(self.comparison) == Some(self.target)
-                }
+                VideoComparison::Pinned(_) => self.primary.session_id == tab.id,
             }
+            && tab.comparison_target(self.comparison) == Some(self.target)
             && self.source == tab.session.source_id
             && (self.revision == tab.session.revision
                 || tab.session.extends_revision(self.revision))
@@ -139,8 +143,8 @@ impl FramePair {
 
     fn key(&self) -> DecodeKey {
         DecodeKey {
-            action: None,
-            frame_id: self.target,
+            selection: self.target.selection,
+            frame_id: self.target.frame,
             ..self.primary
         }
     }
@@ -164,14 +168,14 @@ impl EngineStore {
         {
             return None;
         }
-        if matches!(pair.comparison, VideoComparison::Pinned(id) if Some(id) == self.active_tab().selection.selected_frame)
+        if matches!(pair.comparison, VideoComparison::Pinned(pin) if Some(pin) == self.active_tab().current_video_pin())
         {
             return None;
         }
         let frame = pair.frame.as_ref();
         Some(PairView {
             comparison: pair.comparison,
-            target: pair.target,
+            target: pair.target.frame,
             state: frame.map(|f| &*f.picture.state),
             image: frame.and_then(|f| f.image.as_ref()),
         })
@@ -222,7 +226,7 @@ impl EngineStore {
             return;
         };
         if !matches!(&*primary.picture.state, DecodeState::Ready(_))
-            || matches!(mode, VideoComparison::Pinned(id) if primary.key.frame_id == id)
+            || matches!(mode, VideoComparison::Pinned(pin) if Some(pin) == self.active_tab().current_video_pin())
             || self.active_tab().comparison_target(mode).is_none()
         {
             self.release_pair(cx);

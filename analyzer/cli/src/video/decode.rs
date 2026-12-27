@@ -1,10 +1,11 @@
 use analyzer_core::{
     AnalysisSession,
     model::{BlockRect, MotionVector, SampleRows},
-    presentation::{ActionKind, PictureOutput},
+    presentation::PictureOutput,
 };
 use analyzer_playback::{
-    BlockMap, ChannelView, DecodeState, DecodedVideoFrame, PictureHashCheck, regions::Displacement,
+    BlockMap, ChannelView, DecodeState, DecodedVideoFrame, PictureHashCheck, VideoSelection,
+    regions::Displacement,
 };
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde_json::{Value, json};
@@ -17,35 +18,28 @@ pub(crate) fn decode(
     s: &AnalysisSession,
     target: Target,
 ) -> Result<(DecodedVideoFrame, Option<analyzer_playback::FrameError>), ProbeError> {
-    if let Some(id) = target.action {
-        let graph = s.presentation();
-        let action = graph
-            .action(id)
-            .ok_or(ProbeError::Unavailable("unknown decode action"))?;
-        // The preview API can only select one display per action.
-        // Do not fall through to a different picture from the same trigger.
-        if let Some(picture) = target.picture
-            && graph
+    let selection = match (target.action, target.display, target.picture) {
+        (None, _, _) => VideoSelection::for_record(s, target.record),
+        (_, Some(display), _) => VideoSelection::Display(display),
+        (_, _, Some(picture)) => {
+            if s.presentation()
                 .picture(picture)
-                .is_some_and(|p| p.output == PictureOutput::Implicit)
-            && graph.first_display_for_picture(picture).is_some()
-        {
+                .is_some_and(|p| p.output == PictureOutput::Hidden)
+            {
+                return Err(ProbeError::Unavailable(
+                    "hidden picture has no preview, use video refs or select a --display",
+                ));
+            }
+            VideoSelection::Picture(picture)
+        }
+        _ => {
             return Err(ProbeError::Unavailable(
-                "implicit display is indexed without preview support, use query displays",
+                "no resolved picture for this selection",
             ));
         }
-        if action.display.is_none() {
-            let hidden = matches!(action.kind, ActionKind::Reconstruct(id)
-                if graph.picture(id).is_some_and(|p| p.output == PictureOutput::Hidden));
-            return Err(ProbeError::Unavailable(if hidden {
-                "hidden picture has no preview, use video refs or select a --display"
-            } else {
-                "no confirmed display for this picture, use query pictures to inspect the index"
-            }));
-        }
-    }
+    };
     let mut cursor = analyzer_decode::playback().video();
-    match cursor.decode_selection(s, target.record, target.action, || false) {
+    match cursor.decode_selection(s, target.record, selection, || false) {
         DecodeState::Ready(frame) => Ok((frame, None)),
         DecodeState::CorruptedBestEffort { frame, reason } => Ok((frame, Some(reason))),
         DecodeState::Undecodable { missing_prereq, .. } => Err(missing_prereq.into()),
@@ -105,7 +99,8 @@ pub(super) fn run(
         "preview_bit_depth":8,"layout":frame.layout(),"matrix":format!("{:?}",frame.matrix()),
         "color":{"coded":frame.color.coded(),"container":frame.color.container(),
             "effective":frame.color.effective(),"conflict":frame.color.conflicting(),"mapping":frame.color.mapping()},
-        "pts_us":s.frame(target.record).and_then(|f|crate::selection::Clock::Pts.read(s,f)),
+        "pts_us":target.pts_us(s),
+        "picture_output":target.picture.and_then(|id|s.presentation().picture(id)).map(|p|p.output),
         "geometry":frame.blocks.as_ref().map(|b|b.picture_geometry())});
     if let Some(check) = &frame.picture_hash {
         info["picture_hash"] = picture_hash(check);

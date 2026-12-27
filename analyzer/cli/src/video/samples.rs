@@ -54,6 +54,11 @@ pub(super) fn probe(
         if q.operation == Operation::Trace {
             return Err(ProbeError::Unavailable("no captured prediction evidence"));
         }
+        if analyzer_decode::playback().video_probes(s, target.record)
+            == Some(analyzer_playback::VideoProbes::PreviewOnly)
+        {
+            return Ok(());
+        }
         report.partial(
             json!({"code":"not_captured","stage":frame.block_error.as_ref().map(|e|e.stage())}),
         );

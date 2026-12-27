@@ -89,7 +89,16 @@ impl Workspace {
                 let session = Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None)?;
                 vec![("demo.flv".to_owned(), None, session)]
             }
-            Source::File { path, init } => {
+            Source::File {
+                path,
+                init,
+                options,
+            } => {
+                if init.is_some() && options.vvc_operating_point().is_some() {
+                    return Err(Error::Invalid(
+                        "--vvc-operating-point cannot be used with --init",
+                    ));
+                }
                 paths.extend(init);
                 paths.push(path);
                 Vec::new()
@@ -142,7 +151,7 @@ impl Workspace {
         if let Some(view) = view
             && !self.engine.active_tab().view_available(view)
         {
-            return Err(Error::Invalid("no timed media track for this --view"));
+            return Err(Error::Invalid("no selectable media track for this --view"));
         }
         if matches!(
             view,
@@ -316,8 +325,10 @@ impl Workspace {
         for effect in effects {
             match effect {
                 AppEffect::OpenFiles { task_id, paths } => {
+                    // Launch flags belong to this file, never a later tab.
+                    let options = std::mem::take(&mut self.launch.options);
                     self.opening =
-                        Some(Opening::start(task_id, paths).map_err(Error::StartWorker)?);
+                        Some(Opening::start(task_id, paths, options).map_err(Error::StartWorker)?);
                 }
                 AppEffect::CancelOpen(id)
                     if self.opening.as_ref().is_some_and(|o| o.task_id() == id) =>

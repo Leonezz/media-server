@@ -427,13 +427,16 @@ impl WorkspaceEngine {
                 let view = tab.analysis_view;
                 if let Some(kind) = view.track_kind()
                     && tab.session.track(id).is_some_and(|t| t.kind == kind)
-                    && let Some(anchor) = tab.media_track_anchor(id)
+                    && let Some((anchor, analysis)) = tab.media_track_target(id)
                 {
                     if tab.filter.hidden_tracks.remove(&id) {
                         tab.recompute_visible_frames();
                     }
                     if tab.media_track(kind) != Some(id) || tab.media_gap() {
-                        effects.extend(tab.open_in_view(view, anchor));
+                        effects.extend(match analysis {
+                            Some(key) => tab.locate(crate::Location::Video(key)),
+                            None => tab.open_in_view(view, anchor),
+                        });
                     }
                 }
             }
@@ -534,8 +537,10 @@ impl WorkspaceEngine {
                 if self.secondary_tab.is_none() {
                     let tab = self.active_tab_mut();
                     if comparison.is_none_or(|mode| match mode {
-                        crate::VideoComparison::Pinned(id) => matches!(tab.stage_data, crate::StageDataKind::Video { frame_id, .. } if frame_id == id),
-                        crate::VideoComparison::Reference(_) => tab.comparison_target(mode).is_some(),
+                        crate::VideoComparison::Pinned(pin) => tab.current_video_pin() == Some(pin),
+                        crate::VideoComparison::Reference(_) => {
+                            tab.comparison_target(mode).is_some()
+                        }
                     }) {
                         tab.video_focus.comparison = comparison;
                     }
@@ -547,16 +552,24 @@ impl WorkspaceEngine {
                 let tab = self.active_tab_mut();
                 if unpaired
                     && from != pinned
-                    && tab.selection.selected_frame == Some(from)
+                    && tab.current_video_pin() == Some(from)
                     && tab.video_focus.comparison == Some(mode)
                     && tab.comparison_target(mode) == Some(pinned)
                 {
-                    effects.extend(tab.open_in_view(
-                        crate::AnalysisView::Video,
-                        analyzer_core::EntityAnchor::Frame(pinned),
-                    ));
-                    tab.video_focus.comparison = Some(crate::VideoComparison::Pinned(from));
-                    self.scroll_to_selection(&mut effects);
+                    if pinned.selection == analyzer_playback::VideoSelection::Default {
+                        effects.extend(
+                            tab.select_anchor(
+                                analyzer_core::EntityAnchor::Frame(pinned.frame),
+                                true,
+                            ),
+                        );
+                    } else if let Some(key) = pinned.analysis_key(&tab.session) {
+                        effects.extend(tab.select_analysis(key, true));
+                    }
+                    if tab.current_video_pin() == Some(pinned) {
+                        tab.video_focus.comparison = Some(crate::VideoComparison::Pinned(from));
+                        self.scroll_to_selection(&mut effects);
+                    }
                 }
             }
             AppCommand::SetReferenceScope(scope) => {
@@ -564,22 +577,25 @@ impl WorkspaceEngine {
             }
             AppCommand::FollowReference { from, slot, sample } => {
                 let tab = self.active_tab_mut();
-                if tab.selection.selected_frame == Some(from)
+                if tab.video_producer() == Some(from)
                     && tab.video_focus.comparison == Some(crate::VideoComparison::Reference(slot))
-                    && let Some(target) = tab
-                        .session
-                        .picture_references(from)
-                        .and_then(|picture| slot.target(picture))
-                    && target != from
-                    && tab.session.frame(target).is_some()
+                    && let Some(target) =
+                        tab.comparison_target(crate::VideoComparison::Reference(slot))
+                    && target.frame != from
                 {
-                    effects.extend(tab.open_in_view(
-                        crate::AnalysisView::Video,
-                        analyzer_core::EntityAnchor::Frame(target),
-                    ));
-                    tab.video_focus.probe = sample;
-                    tab.video_focus.comparison = None;
-                    self.scroll_to_selection(&mut effects);
+                    if let Some(key) = target.analysis_key(&tab.session) {
+                        effects.extend(tab.locate(crate::Location::Video(key)));
+                    } else if target.selection == analyzer_playback::VideoSelection::Default {
+                        effects.extend(tab.open_in_view(
+                            crate::AnalysisView::Video,
+                            analyzer_core::EntityAnchor::Frame(target.frame),
+                        ));
+                    }
+                    if tab.video_producer() == Some(target.frame) {
+                        tab.video_focus.probe = sample;
+                        tab.video_focus.comparison = None;
+                        self.scroll_to_selection(&mut effects);
+                    }
                 }
             }
             AppCommand::SelectTimingField { frame, field } => {
@@ -643,12 +659,8 @@ impl WorkspaceEngine {
                 }
             }
             AppCommand::SelectAnalysis(key) => {
-                if let Some(anchor) = self.active_tab().session.resolve_analysis(key) {
-                    let tab = self.active_tab_mut();
-                    effects.extend(tab.select_anchor(anchor, true));
-                    if tab.selection.anchor == anchor {
-                        tab.selection.analysis = Some(key);
-                    }
+                if self.active_tab().session.resolve_analysis(key).is_some() {
+                    effects.extend(self.active_tab_mut().select_analysis(key, true));
                     self.scroll_to_selection(&mut effects);
                 }
             }

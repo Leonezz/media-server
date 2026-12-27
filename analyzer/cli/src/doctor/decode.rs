@@ -2,11 +2,12 @@
 //! support, replay limits and failed decode attempts have distinct outcomes.
 use analyzer_core::{
     AnalysisSession, DiagnosticId, DiagnosticIssue, DiagnosticSeverity, FrameId, FrameKind,
-    MediaFrame, SnapshotVec, presentation::ActionKind,
+    MediaFrame, SnapshotVec,
+    presentation::{ActionKind, DecodeActionId, PictureId, PictureOutput},
 };
 use analyzer_playback::{
     AudioDecoder, AudioPurpose, DecodeError, DecodeState, FrameError, PictureHashCheck,
-    VideoCursor, VideoProbes,
+    VideoCursor, VideoProbes, VideoSelection,
 };
 use serde_json::json;
 use yams_diagnostics::Diagnostic;
@@ -46,10 +47,18 @@ impl Failure {
     }
 }
 
-fn verification(check: PictureHashCheck, f: &MediaFrame, out: &mut DecodeCoverage) -> Outcome {
+fn verification(
+    check: PictureHashCheck,
+    f: &MediaFrame,
+    picture: Option<PictureId>,
+    out: &mut DecodeCoverage,
+) -> Outcome {
     let mut event = crate::video::decode::picture_hash(&check);
     event["record"] = json!(f.id);
     event["track"] = json!(f.track_id);
+    if let Some(id) = picture {
+        event["picture"] = json!(id);
+    }
     out.picture_hashes.push(event);
     match check {
         PictureHashCheck::Compared { .. } if check.is_verified() => Outcome::Ready,
@@ -109,25 +118,75 @@ fn video(
     f: &MediaFrame,
     probes: Option<VideoProbes>,
     out: &mut DecodeCoverage,
-) -> Outcome {
+) -> (Outcome, Option<DecodeActionId>) {
     let graph = s.presentation();
-    let has_picture = graph
-        .actions_for_record(f.id)
-        .any(|a| matches!(a.kind, ActionKind::Reconstruct(_)));
+    if probes == Some(VideoProbes::PreviewOnly) {
+        // A trigger can release another record's reconstruction. Verify all
+        // producers and explicit redisplays, counting each record only once.
+        let mut result = (Outcome::Ready, None);
+        for action in graph.actions_for_record(f.id) {
+            let outcome = match action.kind {
+                ActionKind::Configure(_) => continue,
+                ActionKind::Reconstruct(id)
+                    if graph
+                        .picture(id)
+                        .is_some_and(|p| p.output == PictureOutput::Hidden) =>
+                {
+                    Outcome::Unavailable(Availability::UnverifiedReconstruction, None)
+                }
+                ActionKind::Reconstruct(id) => video_outcome(
+                    cursor.decode_selection(s, f.id, VideoSelection::Picture(id), || false),
+                    f,
+                    Some(id),
+                    out,
+                ),
+                ActionKind::ShowExisting { .. } => match action.display {
+                    Some(id) => video_outcome(
+                        cursor.decode_selection(s, f.id, VideoSelection::Display(id), || false),
+                        f,
+                        None,
+                        out,
+                    ),
+                    None => Outcome::Unavailable(Availability::MissingPrerequisite, None),
+                },
+                ActionKind::Unresolved(_) => {
+                    Outcome::Unavailable(Availability::MissingPrerequisite, None)
+                }
+            };
+            if matches!(result.0, Outcome::Ready)
+                || matches!(
+                    (&result.0, &outcome),
+                    (Outcome::Unavailable(..), Outcome::Failed { .. })
+                )
+            {
+                result = (outcome, Some(action.id));
+            }
+        }
+        if result.1.is_some() {
+            return result;
+        }
+    }
     // Only region decoders expose slot usage for hidden reconstructions.
     // An intra-only picture has no references to verify.
-    if has_picture && probes == Some(VideoProbes::Regions) {
+    if probes == Some(VideoProbes::Regions)
+        && graph
+            .actions_for_record(f.id)
+            .any(|a| matches!(a.kind, ActionKind::Reconstruct(_)))
+    {
         match cursor.scan_pictures(s, f.id, || false) {
             Some(Ok(uses))
                 if analyzer_runtime::reference_scan::verified_picture_uses(s, f.id, &uses) =>
             {
                 if f.is_corrupted || f.is_error_propagated {
-                    return Outcome::Failed {
-                        kind: Failure::Damaged,
-                        stage: "picture",
-                        at: f.id,
-                        reason: "corrupted",
-                    };
+                    return (
+                        Outcome::Failed {
+                            kind: Failure::Damaged,
+                            stage: "picture",
+                            at: f.id,
+                            reason: "corrupted",
+                        },
+                        None,
+                    );
                 }
                 if !graph.actions_for_record(f.id).any(|a| {
                     matches!(
@@ -135,19 +194,39 @@ fn video(
                         ActionKind::ShowExisting { .. } | ActionKind::Unresolved(_)
                     )
                 }) {
-                    return Outcome::Ready;
+                    return (Outcome::Ready, None);
                 }
             }
-            Some(Err(error)) => return failure(error),
+            Some(Err(error)) => return (failure(error), None),
             Some(Ok(_)) => {
-                return Outcome::Unavailable(Availability::UnverifiedReconstruction, None);
+                return (
+                    Outcome::Unavailable(Availability::UnverifiedReconstruction, None),
+                    None,
+                );
             }
-            None => return Outcome::Unavailable(Availability::NotImplemented, None),
+            None => {
+                return (
+                    Outcome::Unavailable(Availability::NotImplemented, None),
+                    None,
+                );
+            }
         }
     }
-    match cursor.decode_cancellable(s, f.id, || false) {
+    (
+        video_outcome(cursor.decode_cancellable(s, f.id, || false), f, None, out),
+        None,
+    )
+}
+
+fn video_outcome(
+    state: DecodeState,
+    f: &MediaFrame,
+    picture: Option<PictureId>,
+    out: &mut DecodeCoverage,
+) -> Outcome {
+    match state {
         DecodeState::Ready(frame) => match frame.picture_hash {
-            Some(check) => verification(check, f, out),
+            Some(check) => verification(check, f, picture, out),
             None => Outcome::Ready,
         },
         DecodeState::CorruptedBestEffort { reason, .. } => Outcome::Failed {
@@ -205,10 +284,10 @@ pub(super) fn check(
             continue;
         }
         let support = decode_status(s, f);
-        let outcome = if support != Availability::Available {
-            Outcome::Unavailable(support, None)
+        let (outcome, action) = if support != Availability::Available {
+            (Outcome::Unavailable(support, None), None)
         } else if f.kind == FrameKind::Audio {
-            audio(&mut audio_cursor, s, f.id)
+            (audio(&mut audio_cursor, s, f.id), None)
         } else {
             video(
                 &mut video_cursor,
@@ -218,11 +297,32 @@ pub(super) fn check(
                 &mut out,
             )
         };
+        let action = action.and_then(|id| s.presentation().action(id));
+        let identify = |event: &mut serde_json::Value| {
+            let Some(action) = action else {
+                return Clock::Pts.read(s, f);
+            };
+            let display = match action.kind {
+                ActionKind::Reconstruct(id) => {
+                    event["picture"] = json!(id);
+                    s.presentation().reconstruction_display(id)?.id
+                }
+                ActionKind::ShowExisting { .. } => {
+                    event["action"] = json!(action.id);
+                    let id = action.display?;
+                    event["display"] = json!(id);
+                    id
+                }
+                _ => return None,
+            };
+            s.display_time(display)?.checked_micros()
+        };
         match outcome {
             Outcome::Ready => out.checked += 1,
             Outcome::Unavailable(reason, source) => {
                 out.unavailable += 1;
                 let mut event = json!({"record":f.id,"track":f.track_id,"status":"unavailable","reason":reason});
+                let _ = identify(&mut event);
                 if let Some(error) = source {
                     event["failed_record"] = json!(error.frame_id());
                     event["stage"] = json!(error.stage());
@@ -243,10 +343,10 @@ pub(super) fn check(
                         .map_err(|_| ProbeError::Unavailable("issue ID space exhausted"))?,
                 );
                 local += 1;
-                out.exceptions.push(
-                    json!({"record":f.id,"track":f.track_id,"status":"failed","issue":id,
-                    "failed_record":at,"stage":stage,"reason":reason}),
-                );
+                let mut event = json!({"record":f.id,"track":f.track_id,"status":"failed","issue":id,
+                    "failed_record":at,"stage":stage,"reason":reason});
+                let pts = identify(&mut event);
+                out.exceptions.push(event);
                 diagnostics.push(DiagnosticIssue {
                     evidence: None,
                     id,
@@ -256,7 +356,7 @@ pub(super) fn check(
                     detail: format!("Record #{} at {stage} ({reason})", at.0),
                     frame_id: Some(f.id),
                     packet_id: f.packet_ids.first().copied(),
-                    timestamp_ms: Clock::Pts.read(s, f).map(|us| us / 1000),
+                    timestamp_ms: pts.map(|us| us / 1000),
                     measured_ms: None,
                     threshold_ms: None,
                 });

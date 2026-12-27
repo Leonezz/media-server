@@ -118,6 +118,7 @@ impl Spec {
                 key.as_str(),
                 "demo"
                     | "init"
+                    | "vvc-operating-point"
                     | "output"
                     | "format"
                     | "require-complete"

@@ -46,7 +46,7 @@ fn decode(engine: &WorkspaceEngine, providers: Playback) -> DecodedPicture {
     let tab = engine.active_tab();
     let mut queue = DecodeQueue::new(providers);
     let key = DecodeKey {
-        action: tab.decode_action,
+        selection: tab.decode_selection,
         session_id: tab.id,
         decode_gen: tab.decode_gen,
         frame_id: tab.selection.selected_frame.unwrap(),
@@ -87,6 +87,86 @@ fn draw(
         .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn vvc_delayed_display_follows_the_producers_reference_without_a_decode() {
+    let bytes = include_bytes!("../../../../codec/vvc/tests/vvenc-b.vvc");
+    let session = Inputs::from_bytes("vvenc-b.vvc", bytes.as_slice().into(), None).unwrap();
+    let (mut engine, _) = WorkspaceEngine::new(vec![("vvenc".into(), None, session)]);
+    let (location, trigger) = engine.active_tab().video_location("display:3").unwrap();
+    let (_, producer) = engine.active_tab().video_location("picture:1").unwrap();
+    let (_, reference) = engine.active_tab().video_location("picture:0").unwrap();
+    engine.reduce(AppCommand::Locate(location));
+    assert_ne!(trigger.frame, producer.frame);
+    let mut video = Video::default();
+    let detail = draw(&mut video, &engine, None, true, 80, 22);
+    assert!(detail.contains("Candidates · slice 1/1"), "{detail}");
+    let select = video
+        .key(KeyCode::Enter, engine.active_tab(), None, true)
+        .unwrap();
+    assert!(matches!(select, AppCommand::SetVideoComparison(Some(_))));
+    engine.reduce(select);
+    let follow = video
+        .key(KeyCode::Enter, engine.active_tab(), None, true)
+        .unwrap();
+    assert!(
+        matches!(follow, AppCommand::FollowReference { from, sample: None, .. } if from == producer.frame)
+    );
+    engine.reduce(follow);
+    assert_eq!(engine.active_tab().current_video_pin(), Some(reference));
+}
+
+#[test]
+fn av2_sibling_displays_and_vvc_planes_are_inspectable_without_block_probes() {
+    let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+    let mut engine = selected(
+        Inputs::from_bytes("svt.ivf", ivf.as_slice().into(), None).unwrap(),
+        FrameId(0),
+    );
+    let mut video = Video::default();
+    for (event, y) in [(0, 16), (1, 44), (2, 72)] {
+        if event > 0 {
+            engine.reduce(AppCommand::StepFrame(1));
+        }
+        let picture = decode(&engine, analyzer_decode::playback());
+        let tab = engine.active_tab();
+        assert!(!Video::can_replay(Some(&picture)));
+        video.locate(tab, Some(&picture), 0, 0).unwrap();
+        let detail = draw(&mut video, &engine, Some(&picture), true, 70, 25);
+        assert!(detail.contains(&format!("Y {y}  Cb ")), "{detail}");
+        if event > 0 {
+            let main = draw(&mut video, &engine, Some(&picture), false, 70, 25);
+            assert!(main.contains(&format!("Display #{event}")), "{main}");
+        }
+        assert!(
+            video
+                .key(KeyCode::Char('r'), tab, Some(&picture), false)
+                .is_none()
+        );
+        assert!(!video.busy());
+    }
+
+    let vvc = include_bytes!("../../../inputs/tests/vtm.vvc");
+    let mut engine = selected(
+        Inputs::from_bytes("vtm.vvc", vvc.as_slice().into(), None).unwrap(),
+        FrameId(5),
+    );
+    for (record, y, cb, cr) in [(5, 64, 196, 437), (8, 174, 271, 512), (11, 288, 346, 587)] {
+        if record != 5 {
+            engine.reduce(AppCommand::StepFrame(1));
+        }
+        let tab = engine.active_tab();
+        assert_eq!(tab.selection.selected_frame, Some(FrameId(record)));
+        let picture = decode(&engine, analyzer_decode::playback());
+        assert!(!Video::can_replay(Some(&picture)));
+        video.locate(tab, Some(&picture), 8, 8).unwrap();
+        let detail = draw(&mut video, &engine, Some(&picture), true, 70, 25);
+        assert!(
+            detail.contains(&format!("10b  Y {y}  Cb {cb}  Cr {cr}")),
+            "{detail}"
+        );
+    }
 }
 
 #[test]
@@ -138,6 +218,40 @@ fn preview_is_responsive_and_pending_decode_keeps_a_saved_probe() {
         draw(&mut video, &engine, Some(&picture), false, w, h);
         draw(&mut video, &engine, Some(&picture), true, w, h);
     }
+}
+
+#[test]
+fn vvc_picture_hash_warns_about_cb_without_hiding_the_pixels() {
+    let mut data = include_bytes!("../../../inputs/tests/vtm.vvc").to_vec();
+    let header = [0, 0xc1, 0x84, 0x32, 0, 0];
+    let hash = data
+        .windows(header.len())
+        .position(|n| n == header)
+        .unwrap();
+    data[hash + header.len() + 16] ^= 1;
+    let engine = selected(
+        Inputs::from_bytes("hash.vvc", data.into(), None).unwrap(),
+        FrameId(5),
+    );
+    let picture = decode(&engine, analyzer_decode::playback());
+    let mut video = Video::default();
+    let text = draw(&mut video, &engine, Some(&picture), false, 80, 20);
+    assert!(
+        text.lines()
+            .any(|l| l.contains("MD5") && l.contains("Cb") && !l.contains("Cr")),
+        "{text}"
+    );
+    assert!(text.contains("128×96"), "{text}");
+    assert_eq!(
+        picture
+            .state
+            .frame()
+            .unwrap()
+            .probe_pixel(8, 8)
+            .unwrap()
+            .luma_y,
+        64
+    );
 }
 
 #[test]

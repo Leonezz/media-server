@@ -11,9 +11,9 @@ use std::{
 };
 
 use analyzer_app::{
-    AnalysisView, AppCommand, DecodeGen, SessionId, StageDataKind, VideoStep, messages::Notice,
+    AnalysisView, DecodeGen, SessionId, StageDataKind, VideoStep, messages::Notice,
 };
-use analyzer_core::{EntityAnchor, FrameId, SourceId, TrackId};
+use analyzer_core::{FrameId, SourceId, TrackId};
 use analyzer_playback::DecodeState;
 use analyzer_runtime::video_preview::{PreviewCursor, PreviewError, WINDOW};
 use gpui::{App, Context, Entity, RenderImage};
@@ -29,7 +29,7 @@ struct Target {
     revision: u64,
     generation: DecodeGen,
     track: TrackId,
-    anchor: FrameId,
+    anchor: VideoStep,
 }
 
 impl Target {
@@ -52,7 +52,7 @@ impl Target {
             revision: tab.session.revision,
             generation: tab.decode_gen,
             track: tab.session.frame(frame_id)?.track_id,
-            anchor: frame_id,
+            anchor: VideoStep::at_selection(&tab.session, frame_id, tab.decode_selection),
         })
     }
 }
@@ -146,12 +146,10 @@ impl VideoPreview {
         run.clear(cx);
         if Target::current(self.engine.read(cx)) == Some(target) {
             self.engine.update(cx, |store, cx| {
-                if shown.id != target.anchor {
-                    store.dispatch(
-                        AppCommand::SelectAnchor(EntityAnchor::Frame(shown.id)),
-                        None,
-                        cx,
-                    );
+                if shown != target.anchor
+                    && let Some(command) = shown.command(&store.active_tab().session)
+                {
+                    store.dispatch(command, None, cx);
                 }
                 if let Some((id, error)) = error {
                     log_failure!(
@@ -195,7 +193,7 @@ impl VideoPreview {
         };
         let tab = store.active_tab();
         let session = tab.session.clone();
-        let start = VideoStep::at_record(&session, target.anchor);
+        let start = target.anchor;
         // Play from the start if the last display is selected.
         let mut after = tab
             .video_steps(target.track, Some(start))
@@ -303,8 +301,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn av2_preview_pause_commits_the_exact_display_in_a_shared_trigger() {
+        use analyzer_app::{AppCommand, PreparedSession};
+        use analyzer_core::presentation::DisplayEventId;
+
+        let bytes = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("svt.ivf", bytes.as_slice().into(), None).unwrap();
+        let mut store = EngineStore::new(vec![(
+            "svt.ivf".into(),
+            None,
+            PreparedSession::new(session),
+        )]);
+        let (location, _) = store.active_tab().video_location("display:1").unwrap();
+        store.engine.reduce(AppCommand::Locate(location));
+        let start = Target::current(&store).unwrap();
+        assert_eq!(start.anchor.display(), Some(DisplayEventId(1)));
+        let tab = store.active_tab();
+        let shown = tab
+            .video_steps(start.track, Some(start.anchor))
+            .next()
+            .unwrap();
+        assert_eq!(shown.display(), Some(DisplayEventId(2)));
+        assert_eq!(shown.id, start.anchor.id);
+        let commit = shown.command(&tab.session).unwrap();
+        store.engine.reduce(commit);
+        let paused = Target::current(&store).unwrap();
+        assert_eq!(paused.anchor, shown);
+        assert_ne!(paused.generation, start.generation);
+        store.engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(Target::current(&store).unwrap().anchor, start.anchor);
+    }
+
+    #[test]
     fn preview_pacing_respects_vfr_ties_and_absent_timestamps() {
-        let step = |at| VideoStep { id: FrameId(7), at };
+        let step = |at| VideoStep {
+            id: FrameId(7),
+            selection: Default::default(),
+            at,
+        };
         let start = step(Some(-500));
         assert_eq!(
             interval(start, step(Some(42_789))),

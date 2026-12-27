@@ -36,8 +36,29 @@ pub struct Report {
     pub diagnostics: Vec<Value>,
 }
 
+pub(super) fn vvc_operating_point(point: analyzer_inputs::VvcOperatingPoint) -> Value {
+    json!({"ols_index":point.ols_index(), "highest_tid":point.highest_tid()})
+}
+
 pub fn source(s: &AnalysisSession) -> Value {
-    json!({"name":s.name,"revision":s.revision,"format":s.format})
+    let mut value = json!({"name":s.name,"revision":s.revision,"format":s.format});
+    if let Some(point) = analyzer_inputs::ingest::elementary::assemblies(s)
+        .and_then(|index| index.requested_vvc_operating_point())
+    {
+        value["vvc_operating_point"] = vvc_operating_point(point);
+    }
+    value
+}
+
+fn source_label(value: &Value) -> Option<String> {
+    let name = value["name"].as_str()?.escape_default();
+    let point = &value["vvc_operating_point"];
+    Some(
+        match (point["ols_index"].as_u64(), point["highest_tid"].as_u64()) {
+            (Some(ols), Some(tid)) => format!("{name} [OLS {ols} / HTID {tid}]"),
+            _ => name.to_string(),
+        },
+    )
 }
 
 impl Report {
@@ -114,25 +135,16 @@ impl Report {
             }
             Format::Text => {
                 if let (Some(left), Some(right)) = (
-                    self.source["left"]["name"].as_str(),
-                    self.source["right"]["name"].as_str(),
+                    source_label(&self.source["left"]),
+                    source_label(&self.source["right"]),
                 ) {
                     writeln!(
                         out,
                         "{}  {} ↔ {}  {}",
-                        self.schema,
-                        left.escape_default(),
-                        right.escape_default(),
-                        self.status
+                        self.schema, left, right, self.status
                     )?;
-                } else if let Some(source) = self.source["name"].as_str() {
-                    writeln!(
-                        out,
-                        "{}  {}  {}",
-                        self.schema,
-                        source.escape_default(),
-                        self.status
-                    )?;
+                } else if let Some(source) = source_label(&self.source) {
+                    writeln!(out, "{}  {}  {}", self.schema, source, self.status)?;
                 }
                 print_fields(out, &self.data, 0, self.text_layout)?;
                 for diagnostic in &self.diagnostics {

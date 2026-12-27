@@ -18,7 +18,11 @@ pub(in crate::views::video) fn controls(
     let handler = services.clone();
     let view = window.view;
     let button = toggle(tool("reference-graph").label(t!("ref_graph")), graph_open)
-        .tooltip(t!("ref_graph_hint"))
+        .tooltip(if window.can_scan {
+            t!("ref_graph_hint")
+        } else {
+            t!("ref_candidates_only")
+        })
         .on_click(move |_, w, cx| {
             viewport.update(cx, |vp, cx| {
                 vp.video.reference_graph = (!graph_open).then_some(view);
@@ -129,7 +133,7 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
             el.child(jump(
                 services,
                 tool("graph-first-slice").label(t!("ref_first")),
-                EntityAnchor::SubUnit(first.sub_unit_id),
+                AppCommand::SelectAnchor(EntityAnchor::SubUnit(first.sub_unit_id)),
             ))
         });
     };
@@ -156,7 +160,11 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
             },
         );
         match target {
-            Some(s) => jump(services, btn, EntityAnchor::SubUnit(s.sub_unit_id)),
+            Some(s) => jump(
+                services,
+                btn,
+                AppCommand::SelectAnchor(EntityAnchor::SubUnit(s.sub_unit_id)),
+            ),
             None => btn.disabled(true),
         }
     };
@@ -227,7 +235,7 @@ pub(super) fn header(
         .whitespace_nowrap()
         .overflow_x_scroll()
         .gap_2()
-        .child(picker)
+        .when(window.can_scan, |el| el.child(picker))
         .child(paging)
         .when(order_tab != OrderTab::Hidden, |el| {
             let mode = |order: bool, label: Cow<'static, str>| {
@@ -256,5 +264,7 @@ pub(super) fn header(
                     .child(mode(true, t!("ref_order"))),
             )
         })
-        .child(reverse::controls(services, window.view, cx))
+        .when(window.can_scan, |el| {
+            el.child(reverse::controls(services, window.view, cx))
+        })
 }

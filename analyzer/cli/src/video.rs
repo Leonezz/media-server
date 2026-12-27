@@ -9,7 +9,7 @@ mod samples;
 use std::path::PathBuf;
 
 use analyzer_core::{
-    AnalysisSession, FrameId, FrameKind, TrackKind,
+    AnalysisSession, FrameId, FrameKind, TrackId, TrackKind,
     presentation::{DecodeActionId, DisplayEventId, PictureId},
 };
 use clap::{Args, ValueEnum};
@@ -125,6 +125,48 @@ pub struct Target {
 }
 
 impl Target {
+    /// A timed occurrence is selected before resolving the trigger record.
+    /// The record clock may belong to a group, or to a different picture.
+    fn at_pts(
+        s: &AnalysisSession,
+        track: TrackId,
+        time: Time,
+    ) -> Result<(FrameId, Option<DisplayEventId>), ProbeError> {
+        let graph = s.presentation();
+        s.track_frames(track)
+            .iter()
+            .filter_map(|&id| {
+                let frame = s.frame(id)?;
+                if !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                    || graph.has_display(id) == Some(false)
+                {
+                    return None;
+                }
+                let mut events = graph.displays_for_record(id).peekable();
+                if events.peek().is_some() {
+                    return events
+                        .filter_map(|event| {
+                            Some((
+                                s.display_time(event.id)?.checked_micros()?.abs_diff(time.0),
+                                s.display_clock_record(event.id)?,
+                                id,
+                                Some(event.id),
+                            ))
+                        })
+                        .min();
+                }
+                if !graph.uses_record_presentation(id) {
+                    return None;
+                }
+                Some((Clock::Pts.read(s, frame)?.abs_diff(time.0), id, id, None))
+            })
+            .min()
+            .map(|(_, _, record, display)| (record, display))
+            .ok_or(ProbeError::Unavailable(
+                "no matching timed video presentation on this track",
+            ))
+    }
+
     pub fn resolve(
         s: &AnalysisSession,
         record: Option<u32>,
@@ -136,6 +178,20 @@ impl Target {
     ) -> Result<Self, ProbeError> {
         let graph = s.presentation();
         let missing = || ProbeError::Usage("no such picture or display in this input");
+        let (record, display) = if let Some(time) = time {
+            let track = selection::media_track(s, track, TrackKind::Video)?;
+            if clock == Clock::Pts {
+                let (id, event) = Self::at_pts(s, track, time)?;
+                (Some(id.0), event.map(|d| d.0))
+            } else {
+                (
+                    Some(selection::at_time(s, Some(track.0), time, clock)?.id.0),
+                    None,
+                )
+            }
+        } else {
+            (record, display)
+        };
         let (id, action, target) = if let Some(p) = picture {
             let picture = graph.picture(PictureId(p)).ok_or_else(missing)?;
             let a = graph.action(picture.producer).ok_or_else(missing)?;
@@ -148,18 +204,13 @@ impl Target {
                 .map_err(|_| ProbeError::Unavailable("display has no resolved picture"))?;
             (a.record, Some(a.id), Some(picture))
         } else {
-            let id = if let Some(time) = time {
-                let track = selection::media_track(s, track, TrackKind::Video)?;
-                selection::at_time(s, Some(track.0), time, clock)?.id
-            } else {
-                FrameId(record.ok_or(ProbeError::Usage(
-                    "select --record, --picture, --display or --time",
-                ))?)
+            let id = FrameId(record.ok_or(ProbeError::Usage(
+                "select --record, --picture, --display or --time",
+            ))?);
+            let picture = match graph.displays_for_record(id).last() {
+                Some(event) => event.target.ok(),
+                None => graph.sole_reconstruction(id),
             };
-            let picture = graph
-                .displays_for_record(id)
-                .last()
-                .and_then(|d| d.target.ok());
             (id, None, picture)
         };
         let f = selection::record(s, id.0, track)?;
@@ -180,8 +231,26 @@ impl Target {
             record: id,
             action,
             picture: target,
-            display: display.map(DisplayEventId),
+            display: display.map(DisplayEventId).or_else(|| {
+                action
+                    .is_none()
+                    .then(|| graph.displays_for_record(id).last().map(|e| e.id))
+                    .flatten()
+            }),
         })
+    }
+
+    #[cfg(feature = "deep-analysis")]
+    fn pts_us(self, s: &AnalysisSession) -> Option<i64> {
+        let event = match (self.display, self.picture) {
+            (Some(event), _) => event,
+            (None, Some(picture)) => s.presentation().reconstruction_display(picture)?.id,
+            (None, None) if s.presentation().uses_record_presentation(self.record) => {
+                return Clock::Pts.read(s, s.frame(self.record)?);
+            }
+            (None, None) => return None,
+        };
+        s.display_time(event)?.checked_micros()
     }
 
     pub fn report(self, s: &AnalysisSession, command: &str) -> Report {
@@ -264,13 +333,25 @@ impl Request {
             self.clock.unwrap_or_default(),
         )?;
         #[cfg(feature = "deep-analysis")]
-        if matches!(self.operation, Operation::Motion | Operation::Refs)
-            && analyzer_decode::playback().video_probes(s, target.record)
-                == Some(analyzer_playback::VideoProbes::Intra)
-        {
-            return Err(ProbeError::Unavailable(
-                "independently coded pictures have no motion or reference pictures",
-            ));
+        match analyzer_decode::playback().video_probes(s, target.record) {
+            Some(analyzer_playback::VideoProbes::Intra)
+                if matches!(self.operation, Operation::Motion | Operation::Refs) =>
+            {
+                return Err(ProbeError::Unavailable(
+                    "independently coded pictures have no motion or reference pictures",
+                ));
+            }
+            Some(analyzer_playback::VideoProbes::PreviewOnly)
+                if matches!(
+                    self.operation,
+                    Operation::Blocks | Operation::Motion | Operation::Trace
+                ) || (self.operation == Operation::Refs && self.mode == Some(Mode::Used)) =>
+            {
+                return Err(ProbeError::Unavailable(
+                    "this decoder supplies pixels and histograms without block or reference probes",
+                ));
+            }
+            _ => {}
         }
         if self.operation == Operation::Refs {
             return references::run(s, target, self);

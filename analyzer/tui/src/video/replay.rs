@@ -18,7 +18,7 @@ use ratatui::{
 };
 
 use analyzer_app::{AnalysisView, AppCommand, DecodeGen, SessionId, SessionState, StageDataKind};
-use analyzer_core::{AnalysisSession, FrameId, SourceId, presentation::DecodeActionId};
+use analyzer_core::{AnalysisSession, FrameId, SourceId};
 use analyzer_playback::{
     DecodeState, PredictionError, prediction::UnitOrigin, reconstruction::Component,
 };
@@ -40,7 +40,7 @@ struct Target {
     revision: u64,
     generation: DecodeGen,
     frame: FrameId,
-    action: Option<DecodeActionId>,
+    selection: analyzer_playback::VideoSelection,
     point: Point,
     component: Component,
     depth: u8,
@@ -54,7 +54,7 @@ impl Target {
             && (tab.session.revision == self.revision
                 || tab.session.extends_revision(self.revision))
             && tab.decode_gen == self.generation
-            && tab.decode_action == self.action
+            && tab.decode_selection == self.selection
             && matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == self.frame)
             && point == Some(self.point)
             && self.component == component
@@ -146,7 +146,7 @@ impl Replay {
             revision: tab.session.revision,
             generation: tab.decode_gen,
             frame,
-            action: tab.decode_action,
+            selection: tab.decode_selection,
             point,
             component,
             depth: 0,

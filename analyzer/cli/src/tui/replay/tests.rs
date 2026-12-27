@@ -1,6 +1,8 @@
 use std::io::Write;
 
 use analyzer_app::{AppCommand, ByteDomain, FileCoverage, WorkspaceEngine};
+#[cfg(feature = "deep-analysis")]
+use analyzer_core::AnalysisEntity;
 use analyzer_core::DiagnosticId;
 use analyzer_inputs::{Inputs, demo};
 
@@ -92,7 +94,30 @@ fn check(input: Replay<'_>) -> (Recipe, Value) {
 }
 
 #[test]
-fn an_av2_implicit_picture_and_a_display_in_the_same_record_replay_separate_index_entries() {
+fn vvc_operating_point_survives_direct_and_plan_replay() {
+    use analyzer_inputs::InputOptions;
+
+    let file = Path::new("../../codec/vvc/tests/vtm-ols.vvc").to_owned();
+    let session = InputOptions::default()
+        .with_vvc_operating_point(InputOptions::parse_vvc_operating_point("1:0").unwrap())
+        .open_file(&file)
+        .unwrap();
+    let mut engine = WorkspaceEngine::new(vec![("both".into(), Some(file), session)]).0;
+    engine.reduce(AppCommand::OpenInView {
+        view: AnalysisView::Timing,
+        anchor: analyzer_core::EntityAnchor::Frame(FrameId(13)),
+    });
+    let (recipe, direct) = check(replay(engine.active_tab()));
+    assert!(recipe.command.contains("--vvc-operating-point 1:0"));
+    assert!(recipe.run.unwrap().contains("--vvc-operating-point 1:0"));
+    assert_eq!(
+        direct["source"]["vvc_operating_point"],
+        json!({"ols_index":1, "highest_tid":0})
+    );
+}
+
+#[test]
+fn an_av2_implicit_picture_and_a_display_in_the_same_record_replay_the_exact_selection() {
     let file = Path::new("../inputs/tests/svt-av2.ivf").to_owned();
     let session = Inputs::open_file(&file).unwrap();
     let mut engine = WorkspaceEngine::new(vec![("sample.ivf".into(), Some(file), session)]).0;
@@ -102,30 +127,56 @@ fn an_av2_implicit_picture_and_a_display_in_the_same_record_replay_separate_inde
     engine.reduce(AppCommand::SelectAnalysis(
         panel.rows[0].picture.as_ref().unwrap().key,
     ));
-    let (recipe, deferred) = check(replay(engine.active_tab()));
-    assert!(recipe.note.unwrap().contains("Implicit"));
-    assert_eq!(deferred["data"]["rows"][0]["picture"], 1);
-    assert_eq!(deferred["data"]["rows"][0]["output"], "implicit");
-    assert_eq!(deferred["data"]["rows"][0]["display"], 2);
+    let (recipe, deferred) = check(Replay {
+        pixel: Some((0, 0)),
+        ..replay(engine.active_tab())
+    });
+    if cfg!(feature = "deep-analysis") {
+        assert!(recipe.command.contains("--picture 1"));
+        assert_eq!(deferred["selection"]["picture"], 1);
+        assert!(deferred["selection"]["display"].is_null());
+        assert_eq!(deferred["data"]["samples"]["y"], 72);
+    } else {
+        assert!(recipe.note.unwrap().contains("No preview decoder"));
+        assert_eq!(deferred["data"]["rows"][0]["picture"], 1);
+        assert_eq!(deferred["data"]["rows"][0]["output"], "implicit");
+        assert_eq!(deferred["data"]["rows"][0]["display"], 2);
+    }
     for (row, event, picture) in [(1, 1, 2), (0, 2, 1)] {
         let key = panel.rows[row].display.as_ref().unwrap().key;
         engine.reduce(AppCommand::SelectAnalysis(key));
         assert_eq!(engine.active_tab().selection.analysis, Some(key));
-        let (recipe, shown) = check(replay(engine.active_tab()));
-        assert!(recipe.note.unwrap().contains("No preview decoder"));
-        assert_eq!(shown["data"]["rows"][0]["display"], event);
-        assert_eq!(shown["data"]["rows"][0]["picture"], picture);
+        let (recipe, shown) = check(Replay {
+            pixel: Some((0, 0)),
+            ..replay(engine.active_tab())
+        });
+        if cfg!(feature = "deep-analysis") {
+            assert!(recipe.command.contains(&format!("--display {event}")));
+            assert_eq!(shown["selection"]["display"], event);
+            assert_eq!(shown["selection"]["picture"], picture);
+            assert_eq!(
+                shown["data"]["samples"]["y"],
+                if event == 1 { 44 } else { 72 }
+            );
+        } else {
+            assert!(recipe.note.unwrap().contains("No preview decoder"));
+            assert_eq!(shown["data"]["rows"][0]["display"], event);
+            assert_eq!(shown["data"]["rows"][0]["picture"], picture);
+        }
     }
 }
 
 #[test]
 fn an_av2_unconfirmed_display_request_replays_its_own_obu() {
-    let mut ivf = include_bytes!("../../../../inputs/tests/svt-av2.ivf")[..300].to_vec();
-    // Keep the second record's delimiter. Replace the remaining OBUs with
-    // a hidden reconstruction and a show-existing request for slot 2.
-    ivf.extend_from_slice(&[0x06, 0x1c, 0xe0, 0x12, 0xac, 0xaa, 0x80, 0x02, 0x30, 0xd6]);
-    let size = (ivf.len() - 298) as u32;
-    ivf[286..290].copy_from_slice(&size.to_le_bytes());
+    // Join after the key. Keep only the delimiter and sequence header.
+    // This hidden intra refreshes slot 2, while the SEF asks for unknown slot 3.
+    let mut ivf = include_bytes!("../../../../inputs/tests/svt-av2.ivf")[..68].to_vec();
+    ivf.extend_from_slice(&[
+        0x08, 0x1c, 0xe0, 0x12, 0x83, 0xe0, 0, 0, 0xb0, 0x02, 0x30, 0xde,
+    ]);
+    let size = (ivf.len() - 44) as u32;
+    ivf[24..28].copy_from_slice(&1_u32.to_le_bytes());
+    ivf[32..36].copy_from_slice(&size.to_le_bytes());
     let mut file = tempfile::Builder::new().suffix(".ivf").tempfile().unwrap();
     file.write_all(&ivf).unwrap();
     let path = file.path().to_owned();
@@ -133,7 +184,7 @@ fn an_av2_unconfirmed_display_request_replays_its_own_obu() {
     let mut engine = WorkspaceEngine::new(vec![("hidden.ivf".into(), Some(path), session)]).0;
     engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Video));
     let panel =
-        analyzer_app::project_presentation(&engine.active_tab().session, FrameId(1)).unwrap();
+        analyzer_app::project_presentation(&engine.active_tab().session, FrameId(0)).unwrap();
     let hidden = &panel.rows[0];
     let request = &panel.rows[1];
     assert!(hidden.picture.is_some() && hidden.display.is_none());
@@ -143,7 +194,7 @@ fn an_av2_unconfirmed_display_request_replays_its_own_obu() {
     let (recipe, query) = check(replay(engine.active_tab()));
     assert!(recipe.note.unwrap().contains("unconfirmed"));
     assert_eq!(query["data"]["rows"].as_array().unwrap().len(), 1);
-    assert_eq!(query["data"]["rows"][0]["unit_id"], 5);
+    assert_eq!(query["data"]["rows"][0]["unit_id"], 3);
 }
 
 #[test]

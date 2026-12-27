@@ -116,9 +116,11 @@ impl StagePresenter for VideoStagePresenter {
         let StageDataKind::Video { meta, .. } = ctx.stage else {
             return div().into_any_element();
         };
-        let lane = if ctx.services.engine.read(cx).active_tab().video_focus.graph
-            == Some(analyzer_app::ReferenceScope::Gop)
-        {
+        let tab = ctx.services.engine.read(cx).active_tab();
+        let lane = if tab.video_focus.graph == Some(analyzer_app::ReferenceScope::Gop)
+            && tab.video_producer().is_some_and(|id| {
+                crate::stores::engine_store::can_scan_references(&tab.session, id)
+            }) {
             let lane = window.use_keyed_state("reference-scan-lane", cx, |_, _| {
                 scan_lane::ReferenceLane::default()
             });
@@ -249,9 +251,13 @@ fn picture_header(
         _ => None,
     });
     let can_pin = matches!(store.active_decode_state(), Some(DecodeState::Ready(_)));
+    let current = tab.current_video_pin();
     let title = format!(
         "#{} · {} · {} · GOP #{}",
-        id.0, meta.kind_badge, meta.codec, meta.gop_index
+        current.map_or_else(|| id.0.to_string(), analyzer_app::VideoPin::label),
+        meta.kind_badge,
+        meta.codec,
+        meta.gop_index
     );
     let svc = services.clone();
     let table = services.clone();
@@ -361,11 +367,11 @@ fn picture_header(
             let comparison = if pinned.is_some() {
                 None
             } else {
-                Some(analyzer_app::VideoComparison::Pinned(id))
+                current.map(analyzer_app::VideoComparison::Pinned)
             };
             let label = pinned.map_or_else(
                 || t!("canvas_pin").into(),
-                |id| t!("top_unpin", frame = id.0).into_owned(),
+                |id| t!("top_unpin", frame = id.label()).into_owned(),
             );
             el.child(
                 toggle(tool("pin-picture").label(label), pinned.is_some())
@@ -429,14 +435,19 @@ pub(crate) fn playing(
                 preview.update(cx, crate::stores::VideoPreview::toggle);
             }
         });
+    let label = analyzer_app::VideoPin {
+        frame: step.id,
+        selection: step.selection,
+    }
+    .label();
     let caption = if let Some(at) = step.at {
         t!(
             "video_play_at",
-            frame = step.id.0,
+            frame = label,
             time = analyzer_app::format_micros(at)
         )
     } else {
-        t!("video_play_untimed", frame = step.id.0)
+        t!("video_play_untimed", frame = label)
     };
     StageShell::new(body)
         .header_left(transport(services, cx))
@@ -492,7 +503,10 @@ fn render_video_stage(
     let mut stage = StageShell::new(body).header_left(transport(services, cx));
     if let Some(scene) = &scene {
         stage = stage.header_left(references::controls(services, tab, scene, cx));
-    } else if let Some(reason) = tab.session.reference_error(frame_id) {
+    } else if let Some(reason) = tab
+        .video_producer()
+        .and_then(|id| tab.session.reference_error(id))
+    {
         let text = t!("canvas_ref_error", reason = reason).into_owned();
         stage = stage.header_left(
             crate::components::readout("video-reference-error", text.clone())

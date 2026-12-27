@@ -43,13 +43,19 @@ pub(super) fn scan_status(
     }
 }
 
-fn detail(graph: &ReferenceGraph<'_>) -> String {
+fn detail(window: &ReferenceWindow<'_>) -> String {
+    let graph = &window.graph;
     let mut text = graph.summary();
     if let Some(rps) = graph.picture.rps_summary() {
         text.push('\n');
         text.push_str(&rps);
     }
-    text.push_str(&t!("ref_lists_help"));
+    if window.can_scan {
+        text.push_str(&t!("ref_lists_help"));
+    } else {
+        text.push('\n');
+        text.push_str(&t!("ref_candidates_only"));
+    }
     text
 }
 
@@ -173,10 +179,10 @@ fn location(tab: &SessionState, id: FrameId) -> String {
     text
 }
 
-fn jump(services: &AppServices, button: Button, target: EntityAnchor) -> Button {
+fn jump(services: &AppServices, button: Button, command: AppCommand) -> Button {
     let services = services.clone();
     button.on_click(move |_, window, cx| {
-        services.dispatch(AppCommand::SelectAnchor(target), Some(window), cx);
+        services.dispatch(command.clone(), Some(window), cx);
     })
 }
 
@@ -258,7 +264,13 @@ fn reference_buffer(
             .label(change.to_string())
             .text_color(color)
             .tooltip(format!("{action} · {}", location(tab, id)));
-        jump(services, button, EntityAnchor::Frame(id))
+        let target = analyzer_app::VideoPin::for_reference(&tab.session, id)
+            .and_then(|pin| pin.analysis_key(&tab.session))
+            .map_or(
+                AppCommand::SelectAnchor(EntityAnchor::Frame(id)),
+                AppCommand::SelectAnalysis,
+            );
+        jump(services, button, target)
     });
     let caption = t!(
         "ref_dpb_count",
@@ -319,7 +331,9 @@ fn source_node(
         };
     };
     let row = slot_readout(tab, usage, slot, id, can_pair);
-    let (evidence, proof) = if tab.video_focus.graph == Some(ReferenceScope::Block) {
+    let (evidence, proof) = if tab.video_focus.graph == Some(ReferenceScope::Block)
+        && crate::stores::engine_store::can_scan_references(&tab.session, id)
+    {
         match slot.observed(cell) {
             Some(true) => {
                 let mv = cell
@@ -367,6 +381,9 @@ fn evidence_note(
     let tab = store.active_tab();
     if window.graph.picture.skipped_rasl() {
         return t!("ref_rasl").into_owned();
+    }
+    if !window.can_scan {
+        return t!("ref_candidates_only").into_owned();
     }
     if store.scan_running() {
         return t!("ref_scanning").into_owned();
@@ -486,7 +503,11 @@ pub(super) fn render_graph(
 ) -> AnyElement {
     use diagram::{Action, Node};
     let store = services.engine.read(cx);
-    let scope = tab.video_focus.graph.unwrap_or(ReferenceScope::Picture);
+    let scope = tab
+        .video_focus
+        .graph
+        .filter(|_| window.can_scan)
+        .unwrap_or(ReferenceScope::Picture);
     let graph = &window.graph;
     let cell = super::paired::locked_cell(services, cx);
     let scan = store.active_reference_scan();
@@ -508,7 +529,7 @@ pub(super) fn render_graph(
         frame: Some(graph.frame),
         title: t!("ref_current").into(),
         proof: format!("POC {}", graph.picture.poc),
-        hint: detail(graph),
+        hint: detail(window),
         action: Action::Current,
         evidence: None,
         selected: true,
@@ -538,7 +559,11 @@ pub(super) fn render_graph(
     let order_tab = deck.order_tab(scope, lane.is_some(), window.view.show_order);
     let order_only = order_tab == OrderTab::Selected;
     let note = evidence_note(store, scope, window);
-    let explanation = t!("ref_arrows", intro = note).into_owned();
+    let explanation = if window.can_scan {
+        t!("ref_arrows", intro = note).into_owned()
+    } else {
+        note.clone()
+    };
     let figure = div()
         .h(deck.body)
         .w_full()
@@ -565,11 +590,13 @@ pub(super) fn render_graph(
         .gap_2()
         .whitespace_nowrap()
         .text_color(colors::text_secondary())
-        .child(
-            div()
-                .text_color(colors::accent())
-                .child(t!("ref_used_arrow")),
-        )
+        .when(window.can_scan, |el| {
+            el.child(
+                div()
+                    .text_color(colors::accent())
+                    .child(t!("ref_used_arrow")),
+            )
+        })
         .child(div().child(t!("ref_listed_arrow")))
         .tooltip(move |w, cx| Tooltip::new(explanation.clone()).build(w, cx));
     let status = div()

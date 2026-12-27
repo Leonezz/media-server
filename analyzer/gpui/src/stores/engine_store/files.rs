@@ -28,6 +28,7 @@ fn open_failure(
     task_id: TaskId,
     target: OpenTarget,
     error: analyzer_core::AnalyzerError,
+    options: analyzer_inputs::InputOptions,
 ) -> Notice {
     let (kind, file) = match target {
         OpenTarget::File(index) => ("file", Some(index + 1)),
@@ -44,18 +45,58 @@ fn open_failure(
         input = kind,
         file = file
     );
-    file_failure(&error, |language| match target {
+    let subject = |language: &str| match target {
         OpenTarget::File(index) => {
-            t!("file_number", locale = language, number = index + 1).into_owned()
+            let file = t!("file_number", locale = language, number = index + 1);
+            if let Some(point) = options.vvc_operating_point() {
+                format!(
+                    "{file} · OLS {} / HTID {}",
+                    point.ols_index(),
+                    point.highest_tid()
+                )
+            } else {
+                file.into_owned()
+            }
         }
         OpenTarget::Pair => t!("mp4_pair_failed", locale = language).into_owned(),
         OpenTarget::Example => t!("example_file", locale = language).into_owned(),
-    })
+    };
+    if options.vvc_operating_point().is_some()
+        && matches!(error, analyzer_core::AnalyzerError::UnsupportedFormat(_))
+    {
+        let report = DiagnosticReport::capture(&error);
+        return Notice::new(|language| {
+            format!(
+                "{} · {} ({report})",
+                subject(language),
+                t!("failure_vvc_operating_point_format", locale = language)
+            )
+        });
+    }
+    file_failure(&error, subject)
 }
 
 pub(crate) struct Opening {
     pub(crate) request: Arc<FileRequest>,
     pub(crate) progress: FileProgress,
+}
+
+fn load_recordings(
+    request: &FileRequest,
+    paths: Vec<PathBuf>,
+    options: analyzer_inputs::InputOptions,
+) -> analyzer_runtime::FileBatch {
+    let mut batch = request.run(analyzer_live::Recordings::with_options(&options), paths);
+    if let Some(point) = options.vvc_operating_point() {
+        for (title, _, _) in &mut batch.sessions {
+            *title = format!(
+                "{title} · OLS {} / HTID {}",
+                point.ols_index(),
+                point.highest_tid()
+            );
+        }
+    }
+    batch
 }
 
 impl EngineStore {
@@ -74,11 +115,12 @@ impl EngineStore {
             },
         );
         // Start I/O while GPUI is preparing the first window frame.
+        let options = self.file_options;
         let worker = cx.background_executor().spawn(async move {
             if paths.is_empty() {
                 analyzer_runtime::open_example(analyzer_decode::demo::example())
             } else {
-                request.run(&analyzer_live::Recordings, paths)
+                load_recordings(&request, paths, options)
             }
         });
         cx.spawn(async move |this, cx| {
@@ -93,7 +135,7 @@ impl EngineStore {
                     errors: batch
                         .errors
                         .into_iter()
-                        .map(|(target, error)| open_failure(task_id, target, error))
+                        .map(|(target, error)| open_failure(task_id, target, error, options))
                         .collect(),
                 });
                 store.run_effects(effects, None, cx);
@@ -142,6 +184,62 @@ impl EngineStore {
 }
 
 #[test]
+fn vvc_launch_files_apply_the_requested_point_and_keep_failures_explicit() {
+    let parse = |args: &[&str]| crate::Launch::parse(args.iter().map(std::ffi::OsString::from));
+    let file = "../../codec/vvc/tests/vtm-ols.vvc";
+    let other = "../inputs/tests/svt-av2.ivf";
+    for argv in [
+        &["--vvc-operating-point", "1:0", file, other][..],
+        &[file, "--vvc-operating-point=1:0", "--", other],
+    ] {
+        let launch = parse(argv).unwrap();
+        let mut batch = load_recordings(&FileRequest::default(), launch.paths, launch.options);
+        assert_eq!(batch.sessions.len(), 1);
+        assert_eq!(batch.errors.len(), 1);
+        let (target, error) = batch.errors.pop().unwrap();
+        assert!(matches!(target, OpenTarget::File(1)));
+        assert!(matches!(
+            error,
+            analyzer_core::AnalyzerError::UnsupportedFormat(_)
+        ));
+        let message = open_failure(TaskId(9), target, error, launch.options);
+        for locale in ["en", "zh-CN"] {
+            let text = message.text(locale);
+            assert!(
+                text.contains("OLS 1 / HTID 0") && text.contains("Annex B VVC"),
+                "{text}"
+            );
+            assert!(!text.contains(other));
+        }
+        let store = EngineStore::new(batch.sessions);
+        let tab = store.active_tab();
+        assert!(tab.title.contains("OLS 1 / HTID 0"));
+        assert_eq!(
+            tab.session.presentation().pictures()[0]
+                .layer
+                .unwrap()
+                .spatial,
+            3
+        );
+    }
+    for argv in [
+        &["--vvc-operating-point"][..],
+        &["--vvc-operating-point", "0:0"],
+        &["--vvc-operating-point", "0:7", file],
+        &[
+            "--vvc-operating-point=0:0",
+            "--vvc-operating-point=1:0",
+            file,
+        ],
+    ] {
+        assert!(parse(argv).is_err());
+    }
+    let escaped = parse(&["--", "--vvc-operating-point"]).unwrap();
+    assert_eq!(escaped.paths, [PathBuf::from("--vvc-operating-point")]);
+    assert_eq!(escaped.options, Default::default());
+}
+
+#[test]
 fn failed_file_opens_report_the_selection_once_without_paths() {
     let logs = yams_diagnostics::testing::LogBuffer::default();
     let subscriber = tracing_subscriber::fmt()
@@ -157,7 +255,7 @@ fn failed_file_opens_report_the_selection_once_without_paths() {
         vec![dir.path().join("PRIVATE.flv")],
     );
     let (target, error) = batch.errors.into_iter().next().unwrap();
-    let message = open_failure(TaskId(23), target, error);
+    let message = open_failure(TaskId(23), target, error, Default::default());
     for (language, prefix) in [("en", "File 1"), ("zh-CN", "第 1 个文件")] {
         let text = message.text(language);
         assert!(text.starts_with(prefix) && text.contains("io.not_found"));
