@@ -56,6 +56,8 @@ pub enum MoqAdapterError {
     Wire(#[from] wire_codec::WireCodecError),
     #[error("unsupported or missing codec configuration: {0}")]
     UnsupportedCodec(&'static str),
+    #[error("the video codec cannot be represented by this MSF/LOC implementation")]
+    UnsupportedVideoCodec,
     #[error("the audio codec cannot be represented by this MSF/LOC implementation")]
     UnsupportedAudioCodec,
     #[error("unknown ingest track at {group}/{object}")]
@@ -123,6 +125,7 @@ impl MoqAdapterError {
                 reason!("moq.invalid_track", index = *index, issue = *issue)
             }
             Self::UnsupportedCodec(issue) => reason!("moq.unsupported_codec", issue = *issue),
+            Self::UnsupportedVideoCodec => reason!("moq.unsupported_video_codec"),
             Self::UnsupportedAudioCodec => reason!("moq.unsupported_audio_codec"),
             Self::Wire(e) => e.diagnostic_or("moq.wire"),
             Self::CodecCommon(e) => e.diagnostic_or("moq.codec"),

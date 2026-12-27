@@ -1,5 +1,7 @@
 //! ISO/IEC 13818-1 PES headers, 33-bit PTS/DTS timestamps, and SMPTE RDD 47 Opus control headers.
 
+use std::ops::Range;
+
 use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
@@ -529,6 +531,46 @@ impl WireEncode for PesHeader {
     fn encoded_size_hint(&self) -> usize {
         self.encoded_len()
     }
+}
+
+/// A single byte span referencing bytes inside a previously emitted TS packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacketSliceRef {
+    pub packet_seq: u64,
+    /// Half-open byte range within the 188-byte TS packet (`0..188`).
+    pub byte_range: Range<usize>,
+}
+
+/// Complete physical evidence for a VVC video frame, before removing redundant prefixes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VvcAccessUnitSource {
+    /// In elementary byte order. An individual PES may also contain part of an adjacent AU.
+    pub pes: Vec<VvcPesSource>,
+    /// Every physical NAL, including delimiters or parameter sets omitted from the logical AU.
+    pub nals: Vec<VvcNalSource>,
+}
+
+/// A contiguous part of an AU carried by a single PES packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VvcPesSource {
+    pub header: PesHeader,
+    /// Includes header bytes in continuation TS packets.
+    pub header_slices: Vec<PacketSliceRef>,
+    /// Coordinates in the concatenated access unit, including Annex B framing.
+    pub au_range: Range<usize>,
+    /// Corresponding coordinates in the original PES payload (excluding its header).
+    pub pes_range: Range<usize>,
+}
+
+/// Both byte ranges address the same access unit as the PES segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VvcNalSource {
+    /// Annex B start code, NAL and trailing zero bytes.
+    pub packet: Range<usize>,
+    /// Header and EBSP without Annex B framing.
+    pub nal_range: Range<usize>,
+    /// Index in the logical access unit, absent for a verified redundant transport prefix.
+    pub unit_index: Option<usize>,
 }
 
 /// Complete PES packet (header + elementary stream payload).

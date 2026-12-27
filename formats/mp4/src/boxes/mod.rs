@@ -71,7 +71,13 @@ pub use streaming::{
 pub use stsd::{
     AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, HevcSampleEntryKind,
     PixelAspectRatioBox, ProResSampleEntryKind, QuickTimeImageDescription, SampleDescriptionBox,
-    SampleEntry, VisualSampleEntryHeader,
+    SampleEntry, VisualSampleEntryHeader, VvcSampleEntryKind,
+};
+#[cfg(feature = "av2")]
+pub use stsd::{
+    Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
+    CmafAv2Sequence, InBandAv2CodecConfigurationBox, OutOfBandAv2CodecConfigurationBox,
+    PixelChannelId, PixelSubsampling,
 };
 pub use subtitle::{WebVttCueBox, WebVttSample};
 pub use tkhd::{TrackHeaderBox, TrackHeaderFlags};

@@ -69,7 +69,9 @@ pub enum Mp4TrackCodec {
     ProRes,
     H264,
     Hevc,
+    Vvc,
     Av1,
+    Av2,
     Vp8,
     Vp9,
     Aac,
@@ -460,7 +462,9 @@ fn inventory_single_track(
         capabilities: Mp4TrackCapabilities {
             discovered: true,
             indexed: false,
-            syntax_inspectable: true,
+            // A registered VVC entry identifies the track, but the opaque
+            // configuration does not establish length-prefixed NAL boundaries.
+            syntax_inspectable: !matches!(primary, Some(SampleEntry::Vvc { .. })),
             demux_supported,
             reason,
         },
@@ -516,7 +520,9 @@ fn classify_sample_entry_codec(
         SampleEntry::Eac3 { .. } => Mp4TrackCodec::Eac3,
         SampleEntry::Avc { .. } => Mp4TrackCodec::H264,
         SampleEntry::Hevc { .. } => Mp4TrackCodec::Hevc,
+        SampleEntry::Vvc { .. } => Mp4TrackCodec::Vvc,
         SampleEntry::Av1 { .. } => Mp4TrackCodec::Av1,
+        SampleEntry::Av2 { .. } => Mp4TrackCodec::Av2,
         SampleEntry::Vp8 { .. } => Mp4TrackCodec::Vp8,
         SampleEntry::Vp9 { .. } => Mp4TrackCodec::Vp9,
         SampleEntry::Opus { .. } => Mp4TrackCodec::Opus,
@@ -600,6 +606,8 @@ fn visual_header(entry: &SampleEntry) -> Option<&VisualSampleEntryHeader> {
         SampleEntry::ProRes { visual, .. }
         | SampleEntry::Avc { visual, .. }
         | SampleEntry::Hevc { visual, .. }
+        | SampleEntry::Vvc { visual, .. }
+        | SampleEntry::Av2 { visual, .. }
         | SampleEntry::Av1 { visual, .. }
         | SampleEntry::Vp8 { visual, .. }
         | SampleEntry::Vp9 { visual, .. } => Some(visual),
@@ -702,11 +710,13 @@ fn reason_for_entry_error(
                 fourcc: entry.format(),
             }
         }
-        SampleEntry::ProRes { .. } | SampleEntry::Eac3 { .. } | SampleEntry::Unknown { .. } => {
-            Mp4TrackCapabilityReason::UnsupportedSampleEntry {
-                fourcc: entry.format(),
-            }
-        }
+        SampleEntry::ProRes { .. }
+        | SampleEntry::Eac3 { .. }
+        | SampleEntry::Vvc { .. }
+        | SampleEntry::Av2 { .. }
+        | SampleEntry::Unknown { .. } => Mp4TrackCapabilityReason::UnsupportedSampleEntry {
+            fourcc: entry.format(),
+        },
         _ => {
             let code = DiagnosticReport::capture(err)
                 .with_fallback(err.diagnostic_or("mp4.decode_description"))

@@ -9,7 +9,7 @@ use std::{
 };
 
 use moq_adapter::{
-    codec_bridge::supports_audio_codec,
+    codec_bridge::{supports_audio_codec, supports_video_codec},
     egress::{
         FetchWindow, MAX_CACHED_MEDIA_AGE, MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind,
         SubscriptionRange,
@@ -219,7 +219,10 @@ pub(super) struct Snapshot {
 
 pub(super) enum Delivery {
     Media(MoqEgressEvent),
-    AudioWithdrawn { has_video: bool },
+    Withdrawn {
+        kind: MoqStandardTrackKind,
+        withdraw_catalog: bool,
+    },
 }
 
 pub(super) struct Event {
@@ -444,7 +447,7 @@ impl Tracks {
             }
         }
         Self {
-            video: classify(&snapshot.video, |_| true),
+            video: classify(&snapshot.video, supports_video_codec),
             audio: classify(&snapshot.audio, supports_audio_codec),
         }
     }
@@ -456,8 +459,8 @@ impl Tracks {
             MoqStandardTrackKind::Audio => self.audio,
             MoqStandardTrackKind::Catalog => match (self.video, self.audio) {
                 (Absent, Absent) => Absent,
-                (Available, _) => Available,
-                (_, Unsupported) => Unsupported,
+                (Available, _) | (_, Available) => Available,
+                (Unsupported, _) | (_, Unsupported) => Unsupported,
                 _ => Unknown,
             },
         };
@@ -545,27 +548,43 @@ impl Window {
                 }
                 events
             }
-            Err(MoqAdapterError::UnsupportedAudioCodec) => {
-                if self.tracks.audio == Availability::Unsupported {
+            Err(
+                error @ (MoqAdapterError::UnsupportedAudioCodec
+                | MoqAdapterError::UnsupportedVideoCodec),
+            ) => {
+                let video = matches!(error, MoqAdapterError::UnsupportedVideoCodec);
+                let (kind, state) = if video {
+                    (MoqStandardTrackKind::Video, &mut self.tracks.video)
+                } else {
+                    (MoqStandardTrackKind::Audio, &mut self.tracks.audio)
+                };
+                if *state == Availability::Unsupported {
                     return;
                 }
-                self.tracks.audio = Availability::Unsupported;
+                *state = Availability::Unsupported;
                 self.append(
                     now,
-                    Delivery::AudioWithdrawn {
-                        has_video: self.tracks.video == Availability::Available,
+                    Delivery::Withdrawn {
+                        kind,
+                        withdraw_catalog: self.tracks.check(MoqStandardTrackKind::Catalog).is_err(),
                     },
                     &frame,
                 );
-                match self.packager.withdraw_audio(now) {
+                let withdrawal = if video {
+                    self.packager.withdraw_video(now)
+                } else {
+                    self.packager.withdraw_audio(now)
+                };
+                match withdrawal {
                     Ok(events) => events,
                     Err(error) => {
                         log_failure!(
                             WARN,
-                            "moq.withdraw_audio",
+                            "moq.withdraw_track",
                             &error,
                             error.reason(),
-                            "MoQ catalog update failed after retiring audio"
+                            "MoQ catalog update failed after retiring a track",
+                            track = kind.track_name()
                         );
                         self.end = Some(PublishDoneCode::InternalError);
                         return;

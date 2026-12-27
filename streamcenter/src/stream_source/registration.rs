@@ -91,21 +91,16 @@ impl StreamSource {
         if let Some(plan) = &negotiation {
             plan.validate(&snapshot, view.rid)?;
         }
+        let policy = request
+            .delivery
+            .unwrap_or_else(|| delivery::default_policy(&request.protocol));
         let mut replay = ReplayCursor::new(self.sequence);
-        view.replay(&options, &mut replay)?;
+        view.replay(&options, policy, &mut replay)?;
         let started = replay.has_keyframe();
         let video = options.tracks().video() && snapshot.video != TrackState::Absent;
         let announced_video = video && (rid.is_some() || snapshot.video.codec().is_some());
-        let (data_sender, frames) = delivery::channel(
-            request
-                .delivery
-                .unwrap_or_else(|| delivery::default_policy(&request.protocol)),
-            video,
-            announced_video,
-            replay,
-            &self.media,
-            now,
-        )?;
+        let (data_sender, frames) =
+            delivery::channel(policy, video, announced_video, replay, &self.media, now)?;
         let id = SubscriptionId::from(uuid::Uuid::now_v7());
         let registration = Registration {
             key,

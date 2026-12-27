@@ -127,6 +127,17 @@ pub enum VvcAudPicType {
     Reserved(u8),
 }
 
+impl VvcAudPicType {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::I => 0,
+            Self::POrI => 1,
+            Self::BOrPOrI => 2,
+            Self::Reserved(value) => value,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "access_unit_delimiter_rbsp", spec = media_standards::H266_V4, syntax = "7.3.2.10", semantics = "7.4.3.10")]
 pub struct VvcAud {

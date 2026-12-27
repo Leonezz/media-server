@@ -44,6 +44,8 @@ mod fixtures;
 mod tls;
 #[path = "rtsp_server_e2e/transports.rs"]
 mod transports;
+#[path = "rtsp_server_e2e/vvc.rs"]
+mod vvc;
 
 type SessionTask = JoinHandle<RtspClientResult<RtspSessionReport>>;
 

@@ -318,6 +318,8 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
             })
         }
         SampleEntry::ProRes { .. }
+        | SampleEntry::Vvc { .. }
+        | SampleEntry::Av2 { .. }
         | SampleEntry::Eac3 { .. }
         | SampleEntry::Wvtt { .. }
         | SampleEntry::Stpp { .. }
@@ -413,6 +415,13 @@ pub const fn supports_cmaf_audio_codec(codec: AudioCodecCommon) -> bool {
 pub fn encode_video_sample_entry(
     config: &VideoConfig,
 ) -> Mp4AdapterResult<(SampleEntry, u32, u32, Option<u8>)> {
+    let codec = VideoCodecCommon::from(config);
+    if !supports_video_codec(codec) {
+        return Err(Mp4AdapterError::UnsupportedCodec(format!(
+            "{} MP4 sample output",
+            codec.get_codec_name()
+        )));
+    }
     config.validate_parameter_sets()?;
 
     let fallback_dims = match config {
@@ -518,6 +527,9 @@ pub fn encode_video_sample_entry(
                 height,
                 None,
             ))
+        }
+        VideoConfig::Vvc(_) | VideoConfig::Av2(_) => {
+            unreachable!("checked before building the entry")
         }
         VideoConfig::Vp8(cfg) => Ok((
             SampleEntry::Vp8 {

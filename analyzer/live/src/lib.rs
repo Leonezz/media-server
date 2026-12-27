@@ -540,23 +540,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rtsp_interleaved_video_tracks_keep_their_own_parameter_sets_and_gops() {
+    fn capture_interleaved(
+        sdp: &'static str,
+        tracks: u8,
+        send: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> AnalysisSession {
         use std::io::{BufRead, BufReader, Write};
 
-        use analyzer_core::FrameKind;
-        use wire_codec::SyntaxValue;
-
-        // The audio m-line shifts both video SETUP indices. Each H.264 track
-        // uses SPS/PPS 0, PT 96 and the same RTP timestamps and sequence numbers,
-        // but frame_num widths are 4/8 bits and initial QPs are 26/29.
-        const PPS_1: &[u8] = &[0x68, 0x53, 0x8f, 0x20];
-        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=tracks\r\nt=0 0\r\na=control:*\r\n\
-                   m=audio 0 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=control:audio\r\n\
-                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
-                   a=fmtp:96 profile-level-id=42001e;packetization-mode=1;sprop-parameter-sets=Z0IAHtoFB+Q=,aM48gA==\r\na=control:a\r\n\
-                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
-                   a=fmtp:96 profile-level-id=42001e;sprop-parameter-sets=Z0IAHpWgUH5A,aM4NyA==\r\na=control:b\r\n";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("rtsp://{}/tracks", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -566,7 +556,7 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             let mut rtsp = BufReader::new(socket);
-            for seq in 1..=6 {
+            for seq in 1..=3 + tracks {
                 let mut line = String::new();
                 loop {
                     line.clear();
@@ -584,7 +574,7 @@ mod tests {
                         "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
                         sdp.len()
                     ),
-                    3..=5 => {
+                    seq if seq <= tracks + 2 => {
                         let ch = (seq - 3) * 2;
                         write!(
                             socket,
@@ -596,6 +586,174 @@ mod tests {
                 }
                 .unwrap();
             }
+            send(rtsp.get_mut());
+        });
+        let handle = LiveCaptureHandle::start(url).unwrap();
+        wait_for_eof(&handle);
+        server.join().unwrap();
+        let session = handle.snapshot().unwrap();
+        assert!(!session.tracks.is_empty(), "{:?}", handle.status());
+        session
+    }
+
+    #[test]
+    fn rtsp_vvc_links_coded_pictures_to_complete_interleaved_packet_groups() {
+        use analyzer_core::{
+            FrameKind,
+            presentation::{ConfigurationCause, PictureId},
+        };
+        use analyzer_inputs::{
+            codecs,
+            ingest::elementary::{FrameSyntax, assemblies},
+        };
+        use std::io::Write;
+
+        const VTM: &[u8] = include_bytes!("../../inputs/tests/vtm.vvc");
+        // Independent VTM Annex B payload boundaries. One NAL per RTP packet,
+        // one marker per AU, including the trailing decoded-picture hash SEI.
+        const NALS: [(usize, usize); 13] = [
+            (4, 7),
+            (11, 124),
+            (128, 144),
+            (148, 162),
+            (166, 187),
+            (190, 306),
+            (309, 364),
+            (368, 371),
+            (374, 404),
+            (407, 462),
+            (466, 469),
+            (472, 497),
+            (500, VTM.len()),
+        ];
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=vtm\r\nt=0 0\r\na=control:*\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H266/90000\r\na=control:video\r\n";
+        // Follow the original stream with a new IDR and a same-ID PPS
+        // update. Neither the SPS nor the two APS are retransmitted.
+        let mut replacement = VTM[128..144].to_vec();
+        replacement[7] ^= 0x08;
+        let packets = NALS.map(|(start, end)| &VTM[start..end]);
+        let session = capture_interleaved(sdp, 1, move |socket| {
+            for (seq, nal) in packets
+                .into_iter()
+                .chain([replacement.as_slice(), &VTM[190..306]])
+                .enumerate()
+            {
+                let marked = matches!(seq, 6 | 9 | 12 | 14);
+                let timestamp: u32 = match seq {
+                    0..=6 => 90_000,
+                    7..=9 => 93_000,
+                    10..=12 => 96_000,
+                    _ => 99_000,
+                };
+                let len = u16::try_from(12 + nal.len()).unwrap();
+                socket.write_all(&[b'$', 0]).unwrap();
+                socket.write_all(&len.to_be_bytes()).unwrap();
+                socket
+                    .write_all(&[0x80, if marked { 0xe0 } else { 0x60 }, 0, seq as u8 + 1])
+                    .unwrap();
+                socket.write_all(&timestamp.to_be_bytes()).unwrap();
+                socket.write_all(&1_u32.to_be_bytes()).unwrap();
+                socket.write_all(nal).unwrap();
+            }
+        });
+        assert_eq!(session.tracks.len(), 1);
+        let track = &session.tracks[0];
+        assert_eq!(track.codec, codecs::VVC);
+        assert_eq!(track.width.zip(track.height), Some((128, 96)));
+        assert_eq!(session.sub_units.len(), NALS.len() + 2);
+        for (unit, (start, end)) in session.sub_units.iter().zip(NALS) {
+            assert_eq!(
+                session
+                    .source
+                    .slice_bytes(unit.byte_range.clone())
+                    .unwrap()
+                    .as_ref(),
+                &VTM[start..end]
+            );
+        }
+        let index = assemblies(&session).unwrap();
+        let graph = session.presentation();
+        assert_eq!(index.frames().len(), 4);
+        assert_eq!(graph.pictures().len(), 4);
+        // The adapter first announces a typed config without media bytes.
+        // Only the in-band generation has physical parameter-set origins.
+        assert_eq!(graph.configurations().len(), 4);
+        let announced = &graph.configurations()[0];
+        assert_eq!(announced.cause, ConfigurationCause::SequenceHeader);
+        assert!(announced.units.is_empty());
+        assert!(
+            session
+                .frame(announced.record)
+                .unwrap()
+                .byte_range
+                .is_empty()
+        );
+        let config = &graph.configurations()[1];
+        assert_eq!(config.cause, ConfigurationCause::InBand);
+        assert_eq!(config.record, index.frames()[0].record);
+        assert!(config.units.iter().map(|u| u.0).eq([1, 2, 4, 3]));
+        let update = &graph.configurations()[3];
+        assert!(graph.configurations()[2].units.is_empty());
+        assert_eq!(update.cause, ConfigurationCause::InBand);
+        assert!(update.units.iter().map(|u| u.0).eq([1, 13, 4, 3]));
+        let stack = session.resolve_lineage(EntityAnchor::TrackConfig(track.id));
+        let selected = stack.active_node().expect("active in-band SPS");
+        assert_eq!(selected.sub_unit_id, Some(config.units[0]));
+        let sps = inspect_lineage_node(&session, selected).unwrap();
+        assert_eq!(sps.raw_bytes.as_ref(), &VTM[11..124]);
+        assert!(sps.error_message.is_none(), "{:?}", sps.error_message);
+        for (i, group) in [0..7, 7..10, 10..13, 13..15].into_iter().enumerate() {
+            let frame = &index.frames()[i];
+            assert_eq!(frame.group, group);
+            let FrameSyntax::Vvc { poc_lsb, .. } = frame.syntax else {
+                panic!()
+            };
+            assert_eq!(usize::from(poc_lsb), [0, 1, 2, 0][i]);
+            let picture = graph.picture(PictureId(i as u32)).unwrap();
+            let action = graph.action(picture.producer).unwrap();
+            assert_eq!(
+                action.configuration,
+                Some(if i == 3 { update.id } else { config.id })
+            );
+            assert_eq!(action.record, frame.record);
+            let record = session.frame(frame.record).unwrap();
+            assert!(!record.is_corrupted);
+            assert_eq!(record.kind == FrameKind::VideoKey, i == 0 || i == 3);
+            let lineage = session.resolve_lineage(EntityAnchor::Frame(frame.record));
+            let selected = lineage.active_node().expect("coded NAL, skipping AUD");
+            assert_eq!(
+                selected.sub_unit_id,
+                Some(session.sub_units[[5, 8, 11, 14][i]].id)
+            );
+            assert_eq!(
+                session.frame_time(frame.record).unwrap().ticks,
+                [0, 33_333_333, 66_666_666, 100_000_000][i]
+            );
+            let packets = session.packets_of(frame.record);
+            assert_eq!(packets.len(), frame.group.len());
+            assert!(packets.iter().all(|p| p.protocol == "RTP(00000001)"));
+        }
+    }
+
+    #[test]
+    fn rtsp_interleaved_video_tracks_keep_their_own_parameter_sets_and_gops() {
+        use std::io::Write;
+
+        use analyzer_core::FrameKind;
+        use wire_codec::SyntaxValue;
+
+        // The audio m-line shifts both video SETUP indices. Each H.264 track
+        // uses SPS/PPS 0, PT 96 and the same RTP timestamps and sequence numbers,
+        // but frame_num widths are 4/8 bits and initial QPs are 26/29.
+        const PPS_1: &[u8] = &[0x68, 0x53, 0x8f, 0x20];
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=tracks\r\nt=0 0\r\na=control:*\r\n\
+                   m=audio 0 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=control:audio\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
+                   a=fmtp:96 profile-level-id=42001e;packetization-mode=1;sprop-parameter-sets=Z0IAHtoFB+Q=,aM48gA==\r\na=control:a\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
+                   a=fmtp:96 profile-level-id=42001e;sprop-parameter-sets=Z0IAHpWgUH5A,aM4NyA==\r\na=control:b\r\n";
+        let session = capture_interleaved(sdp, 3, |socket| {
             // B arrives first. A starts another GOP while B sends a P slice.
             // A later timestamp lets the depacketizer release the last slices.
             let a: &[u8] = &[0x65, 0xb8, 0x4a, 0x80];
@@ -609,7 +767,6 @@ mod tests {
                 .enumerate()
             {
                 for (track, nal) in [2u8, 1].into_iter().zip(pair) {
-                    let socket = rtsp.get_mut();
                     let size = (12 + nal.len()) as u8;
                     socket
                         .write_all(&[b'$', track * 2, 0, size, 0x80, 0xe0, 0, seq as u8 + 1])
@@ -622,11 +779,7 @@ mod tests {
                 }
             }
         });
-        let handle = LiveCaptureHandle::start(url).unwrap();
-        wait_for_eof(&handle);
-        server.join().unwrap();
-        let session = handle.snapshot().unwrap();
-        assert_eq!(session.tracks.len(), 2, "{:?}", handle.status());
+        assert_eq!(session.tracks.len(), 2);
         let mut gops = Vec::new();
         let mut updated = None;
         for frame in &session.frames {

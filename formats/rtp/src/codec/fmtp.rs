@@ -77,6 +77,7 @@ impl sdp_formats::attributes::extension::SdpExtensionInspector for RtpFmtpSdpIns
         match codec {
             RtpCodec::Video(RtpVideoCodec::H264) => expand::<RtpH264Fmtp>(c, params),
             RtpCodec::Video(RtpVideoCodec::H265) => expand::<RtpHevcFmtp>(c, params),
+            RtpCodec::Video(RtpVideoCodec::H266) => expand::<super::vvc::RtpVvcFmtp>(c, params),
             RtpCodec::Video(RtpVideoCodec::Vp8) => expand::<RtpVp8Fmtp>(c, params),
             RtpCodec::Video(RtpVideoCodec::Vp9) => expand::<RtpVp9Fmtp>(c, params),
             RtpCodec::Video(RtpVideoCodec::Av1) => expand::<RtpAv1Fmtp>(c, params),
@@ -298,6 +299,7 @@ mod tests {
         let cases = [
             ("video", "H264/90000", "max-fs", "rtp_h264_fmtp.max_fs"),
             ("video", "HEVC/90000", "profile-id", "hevc_fmtp.profile-id"),
+            ("video", "h266/90000", "profile-id", "vvc_fmtp.profile-id"),
             ("video", "VP8/90000", "max-fr", "rtp_vp8_fmtp.max_fr"),
             ("video", "rTx/90000", "apt", "rtx_fmtp.apt"),
             (
