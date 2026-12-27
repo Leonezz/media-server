@@ -53,17 +53,25 @@ def objects(log):
         requests[int(request)] = name
         aliases[int(alias)] = name
     entries = []
+    for fields, props, payload in payloads(log):
+        if fields["delivery"] == "FETCH_HEADER":
+            track = requests[int(fields["reqid"])]
+        else:
+            assert fields["delivery"] == "STREAM_HEADER_SUBGROUP"
+            track = aliases[int(fields["alias"])]
+        entries.append(
+            Object(track, int(fields["group"]), int(fields["id"]), props, payload, fields["delivery"])
+        )
+    return entries
+
+
+def payloads(log):
     for block in log.split("Incoming object: ")[1:]:
         header = block.splitlines()[0]
         fields = dict(re.findall(r"(?:^|, )(\w+)=([^, ]+)", header))
         size = int(fields["payload"])
         if not size:  # Stream FIN and status callbacks do not carry samples.
             continue
-        if fields["delivery"] == "FETCH_HEADER":
-            track = requests[int(fields["reqid"])]
-        else:
-            assert fields["delivery"] == "STREAM_HEADER_SUBGROUP"
-            track = aliases[int(fields["alias"])]
         assert fields["status"] == "NORMAL_OBJECT", header
         match = PAYLOAD_LINE.search(block)
         assert match, f"Missing complete hex payload for {header}"
@@ -75,10 +83,44 @@ def objects(log):
             )
         }
         assert len(payload) == size and len(props) == int(fields["properties"]), header
-        entries.append(
-            Object(track, int(fields["group"]), int(fields["id"]), props, payload, fields["delivery"])
-        )
-    return entries
+        yield fields, props, payload
+
+
+def verify_object_relay(mode, publisher, subscriber, log):
+    announced, upstream, events = publisher
+    requested, downstream, _ = subscriber
+    assert [m["type"] for m in announced] == ["publish_namespace", "subscribe_ok", "publish_done"]
+    assert [m["type"] for m in upstream] == ["setup", "request_ok", "subscribe"]
+    assert [m["type"] for m in requested] == ["subscribe"]
+    assert [m["type"] for m in downstream] == ["setup", "subscribe_ok", "publish_done"]
+    namespace = announced[0]["track_namespace"]
+    assert namespace == [{"value": "telemetry"}, {"value": mode}]
+    for request in (upstream[2], requested[0]):
+        assert request["track_namespace"] == namespace and request["track_name"]["value"] == "clock"
+    dynamic_groups = [{"type": 0x30, "value": 1}]
+    assert downstream[1]["track_properties"] == announced[1]["track_properties"] == dynamic_groups
+    assert (downstream[2]["streams_count"] > 0) == (mode == "subgroup")
+
+    # The clock sends the date through the minute, then the seconds. Match
+    # by location because datagrams can arrive in either order.
+    event, delivery = {
+        "subgroup": ("moqt:subgroup_object_created", "STREAM_HEADER_SUBGROUP"),
+        "datagram": ("moqt:object_datagram_created", "OBJECT_DATAGRAM"),
+    }[mode]
+    sent = [e["data"] for e in events if e.get("name") == event][:2]
+    expected = {(o["group_id"], o["object_id"]): bytes.fromhex(o["object_payload"]["data"]) for o in sent}
+    assert {key: len(value) for key, value in expected.items()} == {(7, 0): 17, (7, 1): 2}
+    received = {}
+    for fields, props, payload in payloads(log):
+        key = int(fields["group"]), int(fields["id"])
+        if key in expected:
+            assert key not in received
+            assert fields["delivery"] == delivery and int(fields["priority"]) == 37
+            assert int(fields["alias"]) == downstream[1]["track_alias"]
+            # imquic -x adds a length and an opaque string, -f adds Prior Group ID Gap.
+            assert props == {0x38: len(payload), 0x39: b"lminiero", 0x3C: 7}
+            received[key] = payload
+    assert received == expected, received
 
 
 def verify_discovery(requests, received):

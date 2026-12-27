@@ -43,6 +43,7 @@ from verify import (
     verify,
     verify_client,
     verify_discovery,
+    verify_object_relay,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -160,6 +161,7 @@ enable = false
 enable = true
 address = 127.0.0.1
 port = 0
+object_relay_port = 0
 webtransport_path = /moq
 [observability]
 otlp_enable = false
@@ -186,17 +188,18 @@ otlp_enable = false
     def log(tag):
         return (tmp / (tag + ".log")).read_text(errors="replace")
 
-    def demo(tag, linked, kind, options, stream="stream"):
+    def demo(tag, linked, kind, options, stream="stream", *, relay_port=None):
         qlog = tmp / tag
         qlog.mkdir()
         exe = linked / "examples/.libs" / ("imquic-moq-" + kind)
+        namespace = f"-n telemetry -n {stream}" if relay_port else f"-n yams -n live -n {stream}"
         args = (
-            f"-M 23 -q -b 127.0.0.1 -d 5 -r 127.0.0.1 -R {port} -S localhost -H /moq "
-            f"-n yams -n live -n {stream} -l moq -J {options}"
+            f"-M 23 -q -b 127.0.0.1 -d 5 -r 127.0.0.1 -R {relay_port or port} -S localhost -H /moq "
+            f"{namespace} -l moq -J {options}"
         )
         return start(tag, [exe, *args.split(), "-Q", qlog], linked)
 
-    def controls(tag, authority, role=None):
+    def peer_trace(tag, authority):
         # The demo's debug logger labels stream type 0x05 as REQUEST_ERROR
         # before classifying FETCH_HEADER. Inspect the parsed QLOG events.
         path = next((tmp / tag).glob("*.sqlog"), None)
@@ -207,12 +210,16 @@ otlp_enable = false
         assert sent[0]["type"] == "setup" and "ALPN=moqt-23" in log(tag)
         setup = {o["name"]: o["value"] for o in sent[0]["setup_options"]}
         assert setup.get("path") == "/moq" and setup.get("authority") == authority
-        # This revision logs the end location in place of the start location.
-        # Check the filter types here and the returned object IDs in verify.py.
         # The unmodified peer may send optimistic requests before the close
         # arrives. Only the absence of successful replies matters on rejection.
         requests = sent[1:] if authority else []
         received = [e["data"]["message"] for e in events if e.get("name") == "moqt:control_message_parsed"]
+        return requests, received, events
+
+    def controls(tag, authority, role=None):
+        # This revision logs the end location in place of the start location.
+        # Check the filter types here and the returned object IDs in verify.py.
+        requests, received, _ = peer_trace(tag, authority)
         counts = Counter(m["type"] for m in received)
         if role == "discovery":
             verify_discovery(requests, received)
@@ -228,6 +235,33 @@ otlp_enable = false
             else:
                 assert params["location_filter"]["type"] == 4  # Absolute Range
         return counts
+
+    def exercise_object_relay():
+        with urllib.request.urlopen(f"{http}/rest/v1/server-info", timeout=3) as response:
+            relay_port = json.load(response)["moq"]["object_relay_port"]
+        assert relay_port > 0 and relay_port != port
+        relay = f"127.0.0.1:{relay_port}"
+        # Both unmodified example applications use a clock track outside
+        # the media namespace. Capture raw QLOG payloads only for this fixture.
+        pairs = {}
+        for mode in ("subgroup", "datagram"):
+            options = f"-N clock -D {mode} -f 7 -i 37 -x -Y"
+            pub = demo(mode + "-pub", build, "pub", options, mode, relay_port=relay_port)
+            wait_for(
+                f"{mode} PUBLISH_NAMESPACE", pub,
+                lambda: re.search(r"Publish Namespace '\d+' accepted", log(mode + "-pub")),
+            )
+            sub = demo(mode + "-sub", build, "sub", "-N clock -t hex", mode, relay_port=relay_port)
+            pairs[mode] = pub, sub
+        for mode, (pub, sub) in pairs.items():
+            tag = mode + "-sub"
+            wait_for(f"{mode} clock objects", sub, lambda: len(PAYLOAD_LINE.findall(log(tag))) >= 2)
+            stop(pub)
+            wait_for(f"{mode} PUBLISH_DONE", sub, lambda: ">> PUBLISH_DONE" in log(tag))
+            stop(sub)
+            assert pub.returncode == sub.returncode == 0
+            verify_object_relay(mode, peer_trace(mode + "-pub", relay), peer_trace(tag, relay), log(tag))
+            print(f"imquic {mode} clock payloads, locations and properties verified", flush=True)
 
     def snapshot(stream):
         try:
@@ -394,6 +428,7 @@ otlp_enable = false
         verify_client(tmp, "reader", received)
         wait_for("imquic publication release", server, lambda: not snapshot("stream"))
         publish_from_rust()
+        exercise_object_relay()
         stop(server)
         assert server.returncode == 0
     finally:
