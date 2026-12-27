@@ -1473,6 +1473,200 @@ mod tests {
     }
 
     #[test]
+    fn bit_table_windows_keep_absolute_indices_and_unaligned_ranges() {
+        fn read(c: &mut impl ByteCursor) -> crate::WireCodecResult<Vec<u8>> {
+            c.msb_prefix::<4, _, _, WireCodecError, _>(SubScopeTest::F.bits, |b| {
+                let mut values = vec![b.u8_bits(DemoTable::F.tail_tag, 3)?];
+                b.extend_table(DemoTable::F.entries, 5..14, &mut values, |b, _| {
+                    b.try_map_bits(DemoTableEntry::F.id, 3, |v| {
+                        if v == 7 {
+                            Err(WireCodecError::InvalidData("reserved row"))
+                        } else {
+                            Ok(v as u8)
+                        }
+                    })
+                })?;
+                values.push(b.u8_bits(DemoTableEntry::F.offset, 2)?);
+                Ok(values)
+            })
+        }
+        let data = Bytes::from_static(&[0xa0, 0xa7, 0x2e, 0x06, 0xca, 0xfe]);
+        let run = |raw: Bytes, options: InspectOptions| {
+            let mut plain = ByteReader::new(raw.clone());
+            let expected = read(&mut plain);
+            let mut c =
+                InspectByteReader::new_root_with_options(DemoTable::SCHEMA.root, raw, options);
+            let parsed = read(&mut c);
+            let (report, tail) = c.finish_prefix(parsed);
+            assert_eq!(tail, plain.into_inner());
+            assert_eq!(
+                report.parsed.as_ref().map_err(ToString::to_string),
+                expected.as_ref().map_err(ToString::to_string)
+            );
+            report
+        };
+        let small = InspectOptions::default().with_table_inline_limit(2);
+        let default = run(data.clone(), small.clone());
+        assert_eq!(default.parsed.unwrap(), [5, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2]);
+        assert_eq!(default.tree.omitted_entry_count(), 7);
+        let rest = default.tree.omitted_ranges()[0];
+        assert_eq!(
+            (rest.span.start, rest.span.end),
+            (BitPos::new(1, 1), BitPos::new(3, 6))
+        );
+        assert_eq!(rest.span.effective_bits, 21);
+        for selection in [
+            TableSelection::window_at_bit(BitPos::new(0, 3), TableWindow::new(8, 10)),
+            TableSelection::containing_byte(2, 2),
+        ] {
+            let report = run(data.clone(), small.clone().with_table_selection(selection));
+            let t = report.tree;
+            assert_eq!(t.omitted_entry_count(), 7);
+            assert_eq!(t.omitted_ranges().len(), 2);
+            let node = t.find_by_path("bits.entries[9].id").unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(4));
+            assert_eq!(node.span.start, BitPos::new(1, 7));
+            assert_eq!(node.span.end, BitPos::new(2, 2));
+            assert_eq!(t.node_at_bit(BitPos::new(2, 1)), BitHit::Node(node.id));
+            assert!(t.find_by_path("bits.entries[7].id").is_none());
+        }
+        let mut bad = data.to_vec();
+        bad[2] |= 1;
+        let invalid = run(bad.into(), small.clone());
+        let node = invalid.tree.find_by_path("bits.entries[11].id").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(invalid.tree.diagnostics[0].node_id, node.id);
+        assert_eq!(invalid.tree.omitted_entry_count(), 4);
+        let cut = run(data.slice(..2), small);
+        let node = cut.tree.find_by_path("bits.entries[9].id").unwrap();
+        assert_eq!(node.status, NodeStatus::Truncated);
+        assert_eq!(node.span.end, BitPos::from_byte(2));
+        assert_eq!(cut.tree.omitted_entry_count(), 2);
+    }
+
+    #[test]
+    fn bit_table_does_not_duplicate_rbsp_escapes_or_leak_a_failed_probe() {
+        let raw = Bytes::from_static(&[0, 0, 3, 1, 0, 0, 3, 2, 0x80]);
+        let read = |reject: bool, options: InspectOptions| {
+            let mut c = InspectByteReader::new_root_with_options(
+                DemoTable::SCHEMA.root,
+                raw.clone(),
+                options,
+            );
+            let parsed = c.rbsp_bits(SubScopeTest::F.bits, raw.len(), |b| {
+                let mut out = Vec::new();
+                b.extend_table(DemoTable::F.entries, 0..6, &mut out, |b, _| {
+                    let n = b.u8_bits(DemoTableEntry::F.id, 8)?;
+                    if reject && n == 2 {
+                        return Err(b.field_error(
+                            DemoTableEntry::F.id,
+                            WireCodecError::InvalidData("row"),
+                        ));
+                    }
+                    Ok(n)
+                })?;
+                out.push(b.u8_bits(DemoTable::F.tail_tag, 8)?);
+                Ok::<_, WireCodecError>(out)
+            });
+            c.finish_prefix(parsed).0
+        };
+        let small = InspectOptions::default().with_table_inline_limit(2);
+        let report = read(false, small.clone());
+        assert_eq!(report.parsed.unwrap(), [0, 0, 1, 0, 0, 2, 0x80]);
+        assert_eq!(report.tree.ebsp_escapes, [2, 6]);
+        let rest = report.tree.omitted_ranges()[0];
+        assert_eq!(rest.span.byte_range(), 3..8);
+        assert_eq!(rest.span.effective_bits, 32);
+        let focused = read(
+            false,
+            small
+                .clone()
+                .with_table_selection(TableSelection::containing_byte(7, 1)),
+        );
+        assert_eq!(focused.tree.ebsp_escapes, [2, 6]);
+        assert_eq!(
+            focused
+                .tree
+                .find_by_path("bits.entries[5].id")
+                .unwrap()
+                .span
+                .byte_range(),
+            7..8
+        );
+        let failed = read(true, small);
+        assert!(failed.parsed.is_err());
+        assert_eq!(failed.tree.ebsp_escapes, [2, 6]);
+        assert_eq!(failed.tree.omitted_entry_count(), 3);
+        let n = failed.tree.find_by_path("bits.entries[5].id").unwrap();
+        assert_eq!(n.status, NodeStatus::Invalid);
+        assert_eq!(n.span.byte_range(), 7..8);
+        assert_eq!(failed.tree.diagnostics[0].node_id, n.id);
+    }
+
+    #[test]
+    fn bit_table_lsb_windows_distinguish_two_starts_in_one_byte() {
+        let raw = Bytes::from_static(&[0b11_10_01_00]);
+        let byte = TableSelection::window_at(0, TableWindow::new(0, 1));
+        let bit = TableSelection::window_at_bit(BitPos::new(0, 4), TableWindow::new(2, 3));
+        for (options, visible) in [
+            (
+                InspectOptions::default()
+                    .with_table_inline_limit(0)
+                    .with_table_selection(bit),
+                [false, false, true, false],
+            ),
+            (
+                InspectOptions::default().with_table_selection(byte),
+                [true, false, true, true],
+            ),
+            (
+                InspectOptions::default()
+                    .with_table_selection(byte)
+                    .with_table_selection(bit),
+                [true, false, true, false],
+            ),
+        ] {
+            let mut c = InspectByteReader::new_root_with_options(
+                DemoTable::SCHEMA.root,
+                raw.clone(),
+                options,
+            );
+            let result = c.lsb_fields::<1, _, _, WireCodecError, _>(SubScopeTest::F.bits, |b| {
+                let mut values = Vec::new();
+                for range in [0..2, 2..4] {
+                    b.extend_table(DemoTable::F.entries, range, &mut values, |b, _| {
+                        b.u8_bits(DemoTableEntry::F.id, 2)
+                    })?;
+                }
+                Ok(values)
+            });
+            let (report, tail) = c.finish_prefix(result);
+            assert!(tail.is_empty());
+            assert_eq!(report.parsed.unwrap(), [0, 1, 2, 3]);
+            assert_eq!(
+                report.tree.omitted_entry_count(),
+                visible.iter().filter(|&&v| !v).count() as u64
+            );
+            for (i, expected) in visible.into_iter().enumerate() {
+                assert_eq!(
+                    report
+                        .tree
+                        .find_by_path(&format!("bits.entries[{i}].id"))
+                        .is_some(),
+                    expected
+                );
+            }
+            let n = report.tree.find_by_path("bits.entries[2].id").unwrap();
+            assert_eq!(n.span.bit_order, BitOrder::Lsb0);
+            assert_eq!((n.span.start.bit, n.span.end.bit), (4, 6));
+            assert_eq!(
+                report.tree.omitted_ranges().len(),
+                if visible[3] { 1 } else { 2 }
+            );
+        }
+    }
+
+    #[test]
     fn paged_bit_prefixes_commit_only_the_bytes_touched_and_replay_failures() {
         const COUNT: usize = DEFAULT_TABLE_INLINE_LIMIT + 2;
         fn read<C: ByteCursor>(c: &mut C) -> Result<(Vec<u64>, u16), WireCodecError> {

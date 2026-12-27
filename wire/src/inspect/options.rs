@@ -37,9 +37,15 @@ impl TableWindow {
 /// Targeted window selection for a repeated table inside an inspected buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TableSelection {
-    /// Materialize `window` for the table whose first entry begins at `table_start_byte`.
+    /// Materialize `window` for the table whose first entry begins on the boundary of `table_start_byte`.
     WindowAt {
         table_start_byte: usize,
+        window: TableWindow,
+    },
+    /// Materialize an exact bit-addressed table. Its indices can start
+    /// above zero when the table is one partition of a larger sequence.
+    WindowAtBit {
+        table_start: super::BitPos,
         window: TableWindow,
     },
     /// Materialize the `page_size`-aligned page containing `byte_offset` in whichever table owns it.
@@ -58,6 +64,13 @@ impl TableSelection {
         }
     }
 
+    #[inline]
+    pub const fn window_at_bit(table_start: super::BitPos, window: TableWindow) -> Self {
+        Self::WindowAtBit {
+            table_start,
+            window,
+        }
+    }
     #[inline]
     pub const fn containing_byte(byte_offset: usize, page_size: usize) -> Self {
         Self::ContainingByte {
@@ -105,6 +118,55 @@ impl Default for InspectOptions {
 }
 
 impl InspectOptions {
+    /// Share the same window precedence across byte, packed and bit tables.
+    /// The range uses the indices displayed in the syntax tree.
+    pub(super) fn table_window(
+        &self,
+        start: super::BitPos,
+        limit: usize,
+        entries: std::ops::Range<usize>,
+        mut locate: impl FnMut(usize) -> Option<usize>,
+    ) -> Option<TableWindow> {
+        let clip = |window: TableWindow| {
+            let window = window.clamped(entries.end);
+            TableWindow::new(
+                window.start.max(entries.start),
+                window.end.max(entries.start),
+            )
+        };
+        for &selection in &self.table_selections {
+            match selection {
+                TableSelection::WindowAt {
+                    table_start_byte,
+                    window,
+                } if start.bit == 0 && table_start_byte == start.byte as usize => {
+                    return Some(clip(window));
+                }
+                TableSelection::WindowAtBit {
+                    table_start,
+                    window,
+                } if table_start == start => return Some(clip(window)),
+                _ => {}
+            }
+        }
+        for &selection in &self.table_selections {
+            if let TableSelection::ContainingByte {
+                byte_offset,
+                page_size,
+            } = selection
+                && start.byte as usize <= byte_offset
+                && byte_offset < limit
+                && let Some(hit) = locate(byte_offset)
+            {
+                let page = page_size.max(1);
+                let first = hit / page * page;
+                return Some(clip(TableWindow::new(first, first.saturating_add(page))));
+            }
+        }
+        (entries.len() > self.table_inline_limit)
+            .then(|| TableWindow::new(entries.start, entries.start + self.table_inline_limit))
+    }
+
     #[inline]
     pub fn new() -> Self {
         Self::default()

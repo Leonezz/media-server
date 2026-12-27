@@ -1,5 +1,6 @@
 //! Record fields, scopes and diagnostics for any traced bit source.
-use std::{borrow::Cow, fmt};
+use crate::inspect::InspectOptions;
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use crate::{
     bit_reader::BitRead,
@@ -19,16 +20,22 @@ pub struct InspectBitReader<S> {
     pub(super) source: S,
     base_byte: u32,
     builder: SyntaxTreeBuilder,
-    silent: bool,
+    // None while probing or decoding a folded range.
+    options: Option<Arc<InspectOptions>>,
 }
 
 impl<S: TracedBitSource> InspectBitReader<S> {
-    pub(crate) fn new(source: S, base_byte: u32, builder: SyntaxTreeBuilder) -> Self {
+    pub(crate) fn new(
+        source: S,
+        base_byte: u32,
+        builder: SyntaxTreeBuilder,
+        options: Arc<InspectOptions>,
+    ) -> Self {
         Self {
             source,
             base_byte,
             builder,
-            silent: false,
+            options: Some(options),
         }
     }
 
@@ -37,12 +44,12 @@ impl<S: TracedBitSource> InspectBitReader<S> {
             source,
             base_byte,
             builder: SyntaxTreeBuilder::default(),
-            silent: true,
+            options: None,
         }
     }
 
     pub(crate) fn into_parts(mut self) -> (S, SyntaxTreeBuilder) {
-        if !self.silent {
+        if self.options.is_some() {
             self.source
                 .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
         }
@@ -74,7 +81,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         coding: BitCoding,
         read_fn: impl FnOnce(&mut S) -> WireCodecResult<T>,
     ) -> WireCodecResult<(T, BitSpan)> {
-        if self.silent {
+        if self.options.is_none() {
             return read_fn(&mut self.source).map(|val| (val, BitSpan::default()));
         }
         self.source
@@ -142,7 +149,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
             }
             Ok(value)
         })?;
-        if !self.silent {
+        if self.options.is_some() {
             let (raw, meaning) = render(&value, span);
             self.builder.push_node(
                 field.descriptor(),
@@ -163,7 +170,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         read: impl FnOnce(&mut S) -> WireCodecResult<T>,
     ) -> WireCodecResult<T> {
         let (result, span) = self.read_spanned(field, BitCoding::Blob, read)?;
-        if !self.silent {
+        if self.options.is_some() {
             self.builder.push_node(
                 field.descriptor(),
                 None,
@@ -192,7 +199,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         F: FnOnce(&mut S) -> WireCodecResult<T>,
     {
         let (value, span) = self.read_spanned(field, coding, read_fn)?;
-        if !self.silent {
+        if self.options.is_some() {
             self.builder.push_node(
                 field.descriptor(),
                 None,
@@ -222,7 +229,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         MapFn: FnOnce(Raw) -> Result<T, E>,
     {
         let (raw, span) = self.read_spanned(field, coding, read_fn)?;
-        if self.silent {
+        if self.options.is_none() {
             return map_fn(raw);
         }
         self.builder
@@ -239,7 +246,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         E: fmt::Display,
         F: FnOnce(&mut Self) -> Result<T, E>,
     {
-        if self.silent {
+        if self.options.is_none() {
             return f(self);
         }
         self.source
@@ -283,7 +290,7 @@ impl<S: TracedBitSource> BitRead for InspectBitReader<S> {
     #[inline]
     fn read_bit(&mut self) -> WireCodecResult<bool> {
         let b = self.source.read_bit()?;
-        if !self.silent {
+        if self.options.is_some() {
             self.source
                 .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
         }
@@ -293,7 +300,7 @@ impl<S: TracedBitSource> BitRead for InspectBitReader<S> {
     #[inline]
     fn read_bits(&mut self, count: u32) -> WireCodecResult<u64> {
         let v = self.source.read_bits(count)?;
-        if !self.silent {
+        if self.options.is_some() {
             self.source
                 .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
         }
@@ -320,7 +327,77 @@ impl<S: TracedBitSource> BitRead for InspectBitReader<S> {
     }
 }
 
-impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
+impl<S: TracedBitSource + Clone> InspectBitReader<S> {
+    fn fold_entries<T, E, F>(
+        &mut self,
+        desc: &'static FieldDescriptor,
+        indices: std::ops::Range<u32>,
+        total: u32,
+        out: &mut Vec<T>,
+        read: &F,
+    ) -> Result<(), E>
+    where
+        E: fmt::Display,
+        F: Fn(&mut Self, u32) -> Result<T, E>,
+    {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        self.source
+            .prepare_field_start(self.base_byte, self.builder.ebsp_escapes_mut());
+        let start = self.current_pos();
+        let logical = self.logical_bits_read();
+        let emit = |cursor: &mut Self, end: u32| {
+            if indices.start < end {
+                let span = BitSpan {
+                    start,
+                    end: cursor.current_pos(),
+                    effective_bits: cursor.logical_bits_read().saturating_sub(logical),
+                    bit_order: S::BIT_ORDER,
+                };
+                cursor.builder.push_omitted_range(
+                    desc,
+                    indices.start as usize,
+                    end as usize,
+                    total,
+                    span,
+                );
+            }
+        };
+        // One source checkpoint per folded range, including for fixed-size
+        // array readers. The usual success path visits each entry once.
+        let mut probe = Self::new_silent(self.source.clone(), self.base_byte);
+        let failure = indices
+            .clone()
+            .find_map(|index| match read(&mut probe, index) {
+                Ok(value) => {
+                    out.push(value);
+                    None
+                }
+                Err(error) => Some((index, error)),
+            });
+        if let Some((failed, _)) = &failure {
+            // Recover the precise position before the failing row, without
+            // committing its speculative data or duplicate escape offsets.
+            probe.source = self.source.clone();
+            for index in indices.start..*failed {
+                read(&mut probe, index)?;
+            }
+        }
+        self.source = probe.source;
+        self.source
+            .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
+        if let Some((failed, error)) = failure {
+            emit(self, failed);
+            let _ = self.run_scope(desc, Some(failed), |c| read(c, failed));
+            return Err(error);
+        }
+        emit(self, indices.end);
+        Ok(())
+    }
+}
+
+impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
     const TRACING: bool = true;
 
     fn bit(&mut self, field: FieldSpec) -> WireCodecResult<bool> {
@@ -436,7 +513,7 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
     }
 
     fn align_byte(&mut self, field: FieldSpec) {
-        if self.silent {
+        if self.options.is_none() {
             self.source.byte_align();
             return;
         }
@@ -527,7 +604,7 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
     }
 
     fn field_error<E: fmt::Display>(&mut self, field: FieldSpec, error: E) -> E {
-        if !self.silent {
+        if self.options.is_some() {
             self.builder.invalidate_field(field, error.to_string());
         }
         error
@@ -551,11 +628,75 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
         self.run_scope(scope.scope_descriptor(), Some(index), f)
     }
 
+    fn extend_table<Sc, T, E, F>(
+        &mut self,
+        scope: Sc,
+        indices: std::ops::Range<u32>,
+        out: &mut Vec<T>,
+        read: F,
+    ) -> Result<(), E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: Fn(&mut Self, u32) -> Result<T, E>,
+    {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let Some(options) = &self.options else {
+            for index in indices {
+                out.push(read(self, index)?);
+            }
+            return Ok(());
+        };
+        self.source
+            .prepare_field_start(self.base_byte, self.builder.ebsp_escapes_mut());
+        let entries = indices.start as usize..indices.end as usize;
+        let limit = self.source.physical_byte_limit(self.base_byte);
+        let window = options.table_window(self.current_pos(), limit, entries, |byte| {
+            let mut probe = Self::new_silent(self.source.clone(), self.base_byte);
+            let mut escapes = Vec::new();
+            for index in indices.clone() {
+                probe
+                    .source
+                    .prepare_field_start(probe.base_byte, &mut escapes);
+                let start = probe.current_pos();
+                if start.byte as usize > byte {
+                    break;
+                }
+                read(&mut probe, index).ok()?;
+                let end = probe.current_pos();
+                if start < end && BitPos::from_byte(byte) < end {
+                    return Some(index as usize);
+                }
+            }
+            None
+        });
+        let desc = scope.scope_descriptor();
+        let end = indices.end;
+        let Some(w) = window else {
+            for index in indices {
+                out.push(self.run_scope(desc, Some(index), |c| read(c, index))?);
+            }
+            return Ok(());
+        };
+        if w.is_empty() {
+            return self.fold_entries(desc, indices, end, out, &read);
+        }
+        let visible = w.start as u32..w.end as u32;
+        self.fold_entries(desc, indices.start..visible.start, end, out, &read)?;
+        let tail = visible.end..end;
+        for index in visible {
+            out.push(self.run_scope(desc, Some(index), |c| read(c, index))?);
+        }
+        self.fold_entries(desc, tail, end, out, &read)
+    }
+
     fn computed<F>(&mut self, spec: ComputedSpec, f: F)
     where
         F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
     {
-        if self.silent {
+        if self.options.is_none() {
             return;
         }
         let pos = self.source.wire_pos(self.base_byte);
@@ -572,7 +713,7 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
     }
 }
 
-impl<B: AsRef<[u8]>> RbspBitCursor for InspectBitReader<OwnedRbspBitReader<B>> {
+impl<B: AsRef<[u8]> + Clone> RbspBitCursor for InspectBitReader<OwnedRbspBitReader<B>> {
     #[inline]
     fn more_rbsp_data(&self) -> bool {
         self.source.more_rbsp_data()
@@ -625,7 +766,12 @@ where
     F: FnOnce(&mut InspectBitReader<OwnedRbspBitReader<&'a [u8]>>) -> Result<T, E>,
 {
     let builder = SyntaxTreeBuilder::with_root(root_scope, BitOrder::Msb0);
-    let mut reader = InspectBitReader::new(OwnedRbspBitReader::new_traced(ebsp), 0, builder);
+    let mut reader = InspectBitReader::new(
+        OwnedRbspBitReader::new_traced(ebsp),
+        0,
+        builder,
+        Arc::default(),
+    );
     let parsed = f(&mut reader);
     let (source, builder) = reader.into_parts();
     let report = builder.finish(source.wire_pos(0), source.logical_bits_read(), parsed);
