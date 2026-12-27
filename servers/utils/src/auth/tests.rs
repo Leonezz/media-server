@@ -130,6 +130,281 @@ fn moq_play_target(operation: MoqOperation) -> RequestMeta {
     meta
 }
 
+#[test]
+fn moq_object_names_preserve_opaque_fields_and_share_one_full_name_budget() {
+    use MoqObjectOperation as Op;
+    let namespace = |ns| MoqObjectIntent::try_new(ns, Op::PublishNamespace);
+    let publish = |ns, track| MoqObjectIntent::try_new(ns, Op::Publish { track });
+    let fields = vec![vec![0xff; 128]; 32];
+    assert_eq!(namespace(fields.clone()).unwrap().namespace(), fields);
+    assert!(publish(fields, vec![0]).is_err());
+    assert!(publish(vec![], vec![0; 4096]).is_ok());
+    assert!(publish(vec![vec![0]], vec![0; 4095]).is_ok());
+    assert!(publish(vec![], vec![]).is_err());
+    assert!(namespace(vec![]).is_ok());
+    for invalid in [
+        vec![vec![0]; 33],
+        vec![vec![0; 4097]],
+        vec![vec![1], vec![]],
+        vec![b".".to_vec()],
+        vec![b".session".to_vec(), vec![0]],
+    ] {
+        assert!(namespace(invalid).is_err());
+    }
+    let ns = vec![b".future".to_vec(), b"/\xff\0".to_vec(), b".".to_vec()];
+    assert_eq!(namespace(ns.clone()).unwrap().namespace(), ns);
+    for filter in [
+        MoqLocationFilter::NextObject,
+        MoqLocationFilter::RelativeStart { groups: 1 },
+        MoqLocationFilter::AbsoluteGroupRange {
+            start: (2, 0),
+            end_group: 1,
+        },
+        MoqLocationFilter::AbsoluteRange {
+            start: (2, 1),
+            end: (2, 0),
+        },
+    ] {
+        assert!(
+            MoqObjectIntent::try_new(
+                vec![],
+                Op::Fetch {
+                    track: vec![0],
+                    filter
+                }
+            )
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn moq_object_admission_is_disjoint_from_public_and_local_media_grants() {
+    use MoqObjectOperation as Op;
+    let play = PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "allowed".into()).unwrap(),
+        options: Default::default(),
+    };
+    let local = AdmissionService::local_development();
+    let public = AdmissionService::public_playback(vec![play.clone()]).unwrap();
+    let peer = Some("[::ffff:127.0.0.1]:99".parse().unwrap());
+    let meta = RequestMeta::new(AuthProtocol::MoqObjectRelay, peer, None);
+    let mut media = moq_play_target(MoqOperation::Subscribe {
+        track: "video".into(),
+        filter: MoqLocationFilter::NextObject,
+    });
+    media.peer_addr = peer;
+    let none = &AuthCredential::None;
+    let media_request = authorize(&local, media.clone(), play.clone(), none)
+        .await
+        .unwrap();
+    assert!(
+        authorize(&local, meta.clone(), play.clone(), none)
+            .await
+            .is_err()
+    );
+    let track = || b"video".to_vec();
+    for operation in [
+        Op::PublishNamespace,
+        Op::SubscribeNamespace,
+        Op::SubscribeTracks,
+        Op::Publish { track: track() },
+        Op::Subscribe {
+            track: track(),
+            filter: MoqLocationFilter::NextObject,
+        },
+        Op::Fetch {
+            track: track(),
+            filter: MoqLocationFilter::None,
+        },
+        Op::Fill {
+            track: track(),
+            filter: MoqLocationFilter::RelativeStart { groups: 1 },
+        },
+        Op::TrackStatus { track: track() },
+    ] {
+        let intent = MoqObjectIntent::try_new(
+            vec![b"yams".to_vec(), b"live".to_vec(), b"allowed".to_vec()],
+            operation,
+        )
+        .unwrap();
+        let request = authorize(&local, meta.clone(), intent.clone(), none)
+            .await
+            .unwrap();
+        let grant = request.grant();
+        local.reauthorize_moq_object(&meta, &intent, grant).unwrap();
+        assert!(
+            authorize(&public, meta.clone(), intent.clone(), none)
+                .await
+                .is_err()
+        );
+        assert!(
+            local
+                .reauthorize_moq_object(&meta, &intent, media_request.grant())
+                .is_err()
+        );
+        assert!(local.reauthorize_moq_play(&media, &play, grant).is_err());
+        let mut ambiguous = meta.clone();
+        ambiguous.moq = media.moq.clone();
+        let mut remote = meta.clone();
+        remote.peer_addr = Some("192.0.2.2:99".parse().unwrap());
+        for invalid in [media.clone(), ambiguous, remote] {
+            assert!(
+                authorize(&local, invalid.clone(), intent.clone(), none)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                local
+                    .reauthorize_moq_object(&invalid, &intent, grant)
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn moq_object_policy_rechecks_binary_targets_ranges_attributes_and_expiry() {
+    use MoqObjectOperation as Op;
+    use std::time::Duration;
+
+    const FIELD: &[u8] = b"\xff\0/private";
+    const TRACK: &[u8] = b"\xfe\0/track";
+    const TOKEN: &[u8] = b"\xfd\0/token";
+    let namespace = || vec![FIELD.to_vec(), vec![0]];
+    let target = |operation| MoqObjectIntent::try_new(namespace(), operation).unwrap();
+    let meta = RequestMeta::new(AuthProtocol::MoqObjectRelay, None, None);
+    let credential = AuthCredential::Moq {
+        token_type: 17,
+        value: TOKEN.to_vec(),
+    };
+    #[derive(Debug)]
+    struct Relay;
+    impl Authenticator for Relay {
+        fn authenticate<'a>(&'a self, req: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(req.meta.protocol, AuthProtocol::MoqObjectRelay);
+                assert!(req.meta.moq.is_none());
+                let intent = req.moq_object.unwrap();
+                assert_eq!(intent.namespace(), [FIELD, &[0]]);
+                assert_eq!(intent.operation(), &Op::SubscribeTracks);
+                let subject = match req.credential {
+                    AuthCredential::Moq {
+                        token_type: 17,
+                        value,
+                    } if value == TOKEN => Identity::authenticated("issuer", "viewer").subject,
+                    _ => Subject::Anonymous,
+                };
+                Ok(Identity {
+                    subject,
+                    expires_at: Some(Instant::now() + Duration::from_secs(10)),
+                })
+            })
+        }
+    }
+    impl AccessPolicy for Relay {
+        fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            let Action::MoqObject(intent) = input.action else {
+                panic!("wrong action")
+            };
+            assert_eq!(
+                input.subject,
+                &Identity::authenticated("issuer", "viewer").subject
+            );
+            if intent.namespace() != [FIELD, &[0]] {
+                return Ok(Decision::Deny);
+            }
+            let (lifetime, label) = match intent.operation() {
+                Op::SubscribeTracks => (20, "viewer"),
+                Op::Subscribe {
+                    track,
+                    filter: MoqLocationFilter::NextObject,
+                } if track == TRACK => (15, "viewer"),
+                Op::Fill {
+                    track,
+                    filter: MoqLocationFilter::RelativeStart { groups: 1 },
+                } if track == TRACK => (2, "viewer"),
+                Op::Fill { track, .. } if track == TRACK => (2, "different"),
+                _ => return Ok(Decision::Deny),
+            };
+            Ok(Decision::Allow(Approval {
+                attributes: PublicAttributes::new(label.into()).unwrap(),
+                expires_at: Some(Instant::now() + Duration::from_secs(lifetime)),
+                ..Default::default()
+            }))
+        }
+    }
+    let auth = AdmissionService::new(Arc::new(Relay), Arc::new(Relay));
+    let prefix = target(Op::SubscribeTracks);
+    let invalid = AuthCredential::Moq {
+        token_type: 18,
+        value: TOKEN.to_vec(),
+    };
+    assert!(matches!(
+        authorize(&auth, meta.clone(), prefix.clone(), &invalid).await,
+        Err(AuthError::Unauthorized { .. })
+    ));
+    let request = authorize(&auth, meta.clone(), prefix, &credential)
+        .await
+        .unwrap();
+    let parent = request.grant();
+    let subscribe = |track, filter| Op::Subscribe { track, filter };
+    let track = || TRACK.to_vec();
+    let op = subscribe(track(), MoqLocationFilter::NextObject);
+    let live = target(op.clone());
+    let subscribed = auth.reauthorize_moq_object(&meta, &live, parent).unwrap();
+    assert_eq!(subscribed, *parent);
+    assert_eq!(
+        subscribed.expires_at,
+        Some(Instant::now() + Duration::from_secs(10))
+    );
+    let fill = |groups| {
+        target(Op::Fill {
+            track: track(),
+            filter: MoqLocationFilter::RelativeStart { groups },
+        })
+    };
+    for denied in [
+        MoqObjectIntent::try_new(vec![namespace().concat()], op).unwrap(),
+        target(subscribe(vec![0xfe], MoqLocationFilter::NextObject)),
+        target(subscribe(track(), MoqLocationFilter::None)),
+        target(Op::Fetch {
+            track: track(),
+            filter: MoqLocationFilter::None,
+        }),
+        target(Op::Publish { track: track() }),
+        fill(2),
+    ] {
+        assert!(matches!(
+            auth.reauthorize_moq_object(&meta, &denied, &subscribed),
+            Err(AuthError::Forbidden { .. })
+        ));
+    }
+    let filled = auth
+        .reauthorize_moq_object(&meta, &fill(1), &subscribed)
+        .unwrap();
+    assert_eq!(filled.attributes, parent.attributes);
+    assert_eq!(filled.subject, parent.subject);
+    assert_eq!(
+        filled.expires_at,
+        Some(Instant::now() + Duration::from_secs(2))
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(matches!(
+        auth.reauthorize_moq_object(&meta, &live, &filled),
+        Err(AuthError::Unauthorized { .. })
+    ));
+    let debug = format!(
+        "{request:?} {:?} {:?} {credential:?}",
+        live.action(),
+        live.operation()
+    );
+    for secret in [FIELD, TRACK, TOKEN] {
+        assert!(!debug.contains(&format!("{secret:?}")));
+        assert!(!debug.contains(&secret.escape_ascii().to_string()));
+    }
+}
+
 #[tokio::test]
 async fn public_moq_playback_checks_history_separately_from_live_delivery() {
     let play = PlayIntent {

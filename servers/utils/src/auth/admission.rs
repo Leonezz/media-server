@@ -12,9 +12,10 @@ use utils::net::BrowserOrigins;
 use super::{
     AccessPolicy, Action, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
     AuthRequest, AuthUnavailable, Authenticator, AuthorizedRequest, Decision, DescribeIntent,
-    Grant, Identity, Intent, MOQ_YAMS_PREFIX, ManagementAction, MoqDiscoveryIntent, MoqOperation,
-    MoqTarget, PlayIntent, PlayMulticastIntent, PolicyInput, PublicPlayback, PublishIntent,
-    RequestMeta, ResourceAction, ResourceIntent, RtspRequestLine, Subject, policy::earliest,
+    Grant, Identity, Intent, MOQ_YAMS_PREFIX, ManagementAction, MoqDiscoveryIntent,
+    MoqObjectIntent, MoqOperation, MoqTarget, PlayIntent, PlayMulticastIntent, PolicyInput,
+    PublicPlayback, PublishIntent, RequestMeta, ResourceAction, ResourceIntent, RtspRequestLine,
+    Subject, policy::earliest,
 };
 
 #[derive(Debug)]
@@ -241,6 +242,18 @@ impl AdmissionService {
         self.reauthorize_moq(meta, Action::MoqDiscovery(intent), parent)
     }
 
+    /// Evaluate a new object selection (including a fill) for the same
+    /// subject without retaining its credential. The session binds the parent
+    /// request and generation. Each selection needs its own policy decision.
+    pub fn reauthorize_moq_object(
+        &self,
+        meta: &RequestMeta,
+        intent: &MoqObjectIntent,
+        parent: &Grant,
+    ) -> Result<Grant, AuthError> {
+        self.reauthorize_moq(meta, Action::MoqObject(intent), parent)
+    }
+
     /// Before exposing a candidate, check its exact name with the parent's
     /// discovery operation. Subscribe and Fill still need individual decisions.
     pub fn authorize_moq_candidate(
@@ -279,10 +292,10 @@ impl AdmissionService {
         action: Action<'_>,
         parent: &Grant,
     ) -> Result<Grant, AuthError> {
-        if meta.protocol != AuthProtocol::Moq {
-            return Err(AuthError::forbidden("MoQ target outside MoQ session"));
+        if parent.protocol != meta.protocol {
+            return Err(AuthError::forbidden("MoQ parent protocol changed"));
         }
-        validate_moq_target(meta.moq.as_ref(), action)?;
+        validate_moq_target(meta, action)?;
         if self.is_local_development() {
             LocalDevelopment::check_peer(meta)?;
         }
@@ -342,6 +355,7 @@ impl AdmissionService {
             }
         }
         let grant = Grant {
+            protocol: meta.protocol,
             instance_id: approval.instance_id,
             subject,
             expires_at: earliest(expires_at, approval.expires_at),
@@ -612,8 +626,19 @@ impl AdmissionService {
         meta: &RequestMeta,
         credential: &AuthCredential,
         rtsp: Option<RtspRequestLine<'_>>,
-        close: bool,
+        action: Option<Action<'_>>,
     ) -> Result<Identity, AuthError> {
+        let close = matches!(
+            action,
+            Some(
+                Action::Management(
+                    ManagementAction::StopRelay(_) | ManagementAction::DeleteRelay(_)
+                ) | Action::Resource(ResourceIntent {
+                    action: ResourceAction::Delete,
+                    ..
+                })
+            )
+        );
         let lane = if close { &self.close } else { &self.requests };
         let _lease = lane.try_acquire().map_err(|source| {
             AuthError::outage(AuthUnavailable::Capacity {
@@ -625,6 +650,10 @@ impl AdmissionService {
             meta,
             credential,
             rtsp,
+            moq_object: match action {
+                Some(Action::MoqObject(intent)) => Some(intent),
+                _ => None,
+            },
         };
         const TIMEOUT_MS: u64 = 3000;
         let identity = tokio::time::timeout(
@@ -653,7 +682,7 @@ impl AdmissionService {
         if meta.protocol != AuthProtocol::Rtmp || meta.moq.is_some() {
             return Err(AuthError::forbidden("not an RTMP connection"));
         }
-        let identity = self.identify(&meta, credential, None, false).await?;
+        let identity = self.identify(&meta, credential, None, None).await?;
         Ok(VerifiedConnection {
             service: self.clone(),
             meta,
@@ -684,9 +713,11 @@ fn exact_moq_namespace(stream: &StreamIdentifier) -> [&str; 3] {
     [MOQ_YAMS_PREFIX, stream.app(), stream.stream_name()]
 }
 
-fn validate_moq_target(target: Option<&MoqTarget>, action: Action<'_>) -> Result<(), AuthError> {
-    let valid_target = match (action, target) {
+fn validate_moq_target(meta: &RequestMeta, action: Action<'_>) -> Result<(), AuthError> {
+    let valid_target = match (meta.protocol, action, meta.moq.as_ref()) {
+        (AuthProtocol::MoqObjectRelay, Action::MoqObject(_), None) => true,
         (
+            AuthProtocol::Moq,
             Action::MoqDiscovery(intent),
             Some(MoqTarget {
                 namespace,
@@ -694,6 +725,7 @@ fn validate_moq_target(target: Option<&MoqTarget>, action: Action<'_>) -> Result
             }),
         ) => namespace.as_slice() == intent.namespace(),
         (
+            AuthProtocol::Moq,
             Action::Publish(intent),
             Some(MoqTarget {
                 namespace,
@@ -701,6 +733,7 @@ fn validate_moq_target(target: Option<&MoqTarget>, action: Action<'_>) -> Result
             }),
         ) => namespace.as_slice() == exact_moq_namespace(&intent.stream),
         (
+            AuthProtocol::Moq,
             Action::Play(intent),
             Some(MoqTarget {
                 namespace,
@@ -734,8 +767,11 @@ async fn authorize_request<T: Intent>(
         ));
     }
     let action = payload.action();
-    if meta.protocol == AuthProtocol::Moq {
-        validate_moq_target(meta.moq.as_ref(), action)?;
+    if matches!(
+        meta.protocol,
+        AuthProtocol::Moq | AuthProtocol::MoqObjectRelay
+    ) {
+        validate_moq_target(&meta, action)?;
     } else if meta.moq.is_some() {
         return Err(AuthError::forbidden("MoQ target outside MoQ session"));
     }
@@ -765,6 +801,7 @@ async fn authorize_request<T: Intent>(
                 | AuthProtocol::Rist
         ),
         Action::MoqDiscovery(_) => meta.protocol == AuthProtocol::Moq,
+        Action::MoqObject(_) => meta.protocol == AuthProtocol::MoqObjectRelay,
         Action::PlayMulticast(_) | Action::Describe(_) => meta.protocol == AuthProtocol::Rtsp,
         Action::Management(_) => meta.protocol == AuthProtocol::Management,
         Action::DiscoverIce(_) => matches!(meta.protocol, AuthProtocol::Whip | AuthProtocol::Whep),
@@ -774,15 +811,7 @@ async fn authorize_request<T: Intent>(
         return Err(AuthError::forbidden("action outside protocol scope"));
     }
 
-    let close = matches!(
-        action,
-        Action::Management(ManagementAction::StopRelay(_) | ManagementAction::DeleteRelay(_))
-            | Action::Resource(ResourceIntent {
-                action: ResourceAction::Delete,
-                ..
-            })
-    );
-    let identity = auth.identify(&meta, credential, rtsp, close).await?;
+    let identity = auth.identify(&meta, credential, rtsp, Some(action)).await?;
     let grant = AdmissionService::evaluate(auth.policy.as_ref(), &meta, action, identity)?;
     Ok(AuthorizedRequest {
         meta,

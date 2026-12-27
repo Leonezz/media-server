@@ -45,6 +45,8 @@ pub enum AuthProtocol {
     Whep,
     WebRtcResource,
     Moq,
+    /// Opaque MOQT object forwarding, independent of YAMS media playback.
+    MoqObjectRelay,
     Srt,
     Rist,
     Stun,
@@ -68,31 +70,132 @@ pub enum MoqLocationFilter {
 
 /// A live grant does not by itself authorize historical retrieval. Fill has
 /// its own location selection and is evaluated in addition to Subscribe.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MoqOperation {
+#[derive(Clone, PartialEq, Eq)]
+pub enum MoqOperation<Track = String> {
     PublishNamespace,
-    /// Observe authorized YAMS namespaces without starting a source.
+    /// Observe authorized namespaces without starting a source.
     SubscribeNamespace,
     /// Request per-track publication offers. Every child needs its own grant.
     SubscribeTracks,
     Publish {
-        track: String,
+        track: Track,
     },
     Subscribe {
-        track: String,
+        track: Track,
         filter: MoqLocationFilter,
     },
     Fetch {
-        track: String,
+        track: Track,
         filter: MoqLocationFilter,
     },
     Fill {
-        track: String,
+        track: Track,
         filter: MoqLocationFilter,
     },
     TrackStatus {
-        track: String,
+        track: Track,
     },
+}
+
+impl<Track> fmt::Debug for MoqOperation<Track> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, filter) = match self {
+            Self::PublishNamespace => return f.write_str("PublishNamespace"),
+            Self::SubscribeNamespace => return f.write_str("SubscribeNamespace"),
+            Self::SubscribeTracks => return f.write_str("SubscribeTracks"),
+            Self::Publish { .. } => return f.write_str("Publish(..)"),
+            Self::TrackStatus { .. } => return f.write_str("TrackStatus(..)"),
+            Self::Subscribe { filter, .. } => ("Subscribe", filter),
+            Self::Fetch { filter, .. } => ("Fetch", filter),
+            Self::Fill { filter, .. } => ("Fill", filter),
+        };
+        f.debug_struct(name)
+            .field("filter", filter)
+            .finish_non_exhaustive()
+    }
+}
+
+pub type MoqObjectOperation = MoqOperation<Vec<u8>>;
+
+/// An exact binary track or a namespace prefix, as selected by the operation.
+/// The tuple boundaries and bytes are significant (MOQT-23 §§2.4, 7.7, 8.7).
+/// This payload is the only source of the relay target for both admission stages.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MoqObjectIntent {
+    namespace: Vec<Vec<u8>>,
+    operation: MoqObjectOperation,
+}
+
+impl MoqObjectIntent {
+    pub fn try_new(
+        namespace: Vec<Vec<u8>>,
+        operation: MoqObjectOperation,
+    ) -> Result<Self, AuthError> {
+        const MAX_NAMESPACE_FIELDS: usize = 32;
+        const MAX_NAME_BYTES: usize = 4096;
+        // §§2.4.3 and 6.5 exclude the bare dot and session-level resources
+        // from forwarding. Other reserved namespaces reach application policy.
+        if namespace.len() > MAX_NAMESPACE_FIELDS
+            || matches!(
+                namespace.first().map(Vec::as_slice),
+                Some(b"." | b".session")
+            )
+        {
+            return Err(AuthError::forbidden("invalid MoQ relay namespace"));
+        }
+        let track = match &operation {
+            MoqOperation::PublishNamespace
+            | MoqOperation::SubscribeNamespace
+            | MoqOperation::SubscribeTracks => None,
+            MoqOperation::Publish { track } | MoqOperation::TrackStatus { track } => Some(track),
+            MoqOperation::Subscribe { track, filter }
+            | MoqOperation::Fetch { track, filter }
+            | MoqOperation::Fill { track, filter } => {
+                let valid = match filter {
+                    MoqLocationFilter::AbsoluteGroupRange { start, end_group } => {
+                        start.0 <= *end_group
+                    }
+                    MoqLocationFilter::AbsoluteRange { start, end } => start <= end,
+                    MoqLocationFilter::NextObject | MoqLocationFilter::RelativeStart { .. } => {
+                        !matches!(operation, MoqOperation::Fetch { .. })
+                    }
+                    MoqLocationFilter::None | MoqLocationFilter::AbsoluteStart { .. } => true,
+                };
+                if !valid {
+                    return Err(AuthError::forbidden("invalid MoQ relay range"));
+                }
+                Some(track)
+            }
+        };
+        let mut remaining = MAX_NAME_BYTES;
+        for field in namespace.iter().chain(track) {
+            if field.is_empty() || field.len() > remaining {
+                return Err(AuthError::forbidden("invalid MoQ relay name"));
+            }
+            remaining -= field.len();
+        }
+        Ok(Self {
+            namespace,
+            operation,
+        })
+    }
+
+    pub fn namespace(&self) -> &[Vec<u8>] {
+        &self.namespace
+    }
+
+    pub fn operation(&self) -> &MoqObjectOperation {
+        &self.operation
+    }
+}
+
+impl fmt::Debug for MoqObjectIntent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MoqObjectIntent")
+            .field("namespace_fields", &self.namespace.len())
+            .field("operation", &self.operation)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +337,7 @@ pub enum Action<'a> {
     Publish(&'a PublishIntent),
     Play(&'a PlayIntent),
     MoqDiscovery(&'a MoqDiscoveryIntent),
+    MoqObject(&'a MoqObjectIntent),
     PlayMulticast(&'a PlayMulticastIntent),
     Describe(&'a DescribeIntent),
     Resource(&'a ResourceIntent),
@@ -259,6 +363,7 @@ macro_rules! intent {
 intent!(PublishIntent, Publish);
 intent!(PlayIntent, Play);
 intent!(MoqDiscoveryIntent, MoqDiscovery);
+intent!(MoqObjectIntent, MoqObject);
 intent!(PlayMulticastIntent, PlayMulticast);
 intent!(DescribeIntent, Describe);
 intent!(ResourceIntent, Resource);
@@ -314,6 +419,8 @@ pub struct Grant {
     pub subject: Subject,
     pub expires_at: Option<Instant>,
     pub attributes: PublicAttributes,
+    // A grant retained by a MoQ session cannot cross the media/relay boundary.
+    protocol: AuthProtocol,
     instance_id: Option<String>,
 }
 impl Grant {
@@ -350,6 +457,9 @@ pub struct AuthRequest<'a> {
     pub meta: &'a RequestMeta,
     pub credential: &'a AuthCredential,
     pub rtsp: Option<RtspRequestLine<'a>>,
+    /// Borrowed from the relay action so token verification sees the same
+    /// binary name, operation and location filter as the policy.
+    pub moq_object: Option<&'a MoqObjectIntent>,
 }
 #[derive(Clone)]
 pub struct AuthorizedRequest<T> {
