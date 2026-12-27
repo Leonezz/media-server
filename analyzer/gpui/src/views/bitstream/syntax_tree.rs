@@ -436,8 +436,15 @@ impl BitstreamView {
             })
             .or_else(|| tab.inspect_error.clone())
             .or_else(|| view.error_message.clone())
-            .or_else(|| child_error(&view.tree, coverage?.coverage.failed_child?))
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
+        // Damage may already be displayed on the record map. Only an
+        // otherwise valid parent should fall back to its nested failure.
+        let err_msg = match (damage, err_msg) {
+            (None, None) => coverage
+                .and_then(|summary| summary.coverage.failed_child)
+                .and_then(|failure| child_error(&view.tree, failure)),
+            (_, reported) => reported,
+        };
         // The error banner already reports a failed nested parse.
         let ranges = coverage.filter(|s| s.coverage.has_unexpanded_data());
         let partial_msg = ranges.map(|summary| {

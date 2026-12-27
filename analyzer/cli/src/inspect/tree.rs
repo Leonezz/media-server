@@ -223,6 +223,29 @@ fn report_coverage(
     }
 }
 
+#[test]
+fn budget_and_recovered_damage_are_independent_report_facts() {
+    use wire_codec::{ChildFailure, Coverage};
+
+    for (failed_child, has_diagnostics) in [(None, true), (Some(ChildFailure::Omitted), false)] {
+        let mut report = Report::new("inspect", None, Value::Null, Value::Null);
+        let coverage = Coverage {
+            root_ok: true,
+            budget_exhausted: true,
+            failed_child,
+            ..Default::default()
+        };
+        report_coverage(&mut report, 7, coverage, has_diagnostics);
+        let mut expected = vec![json!({"code":"budget_exceeded","tree":7})];
+        if failed_child.is_some() {
+            expected.push(json!({"code":"syntax_diagnostic","tree":7}));
+        }
+        assert_eq!(report.diagnostics, expected);
+        assert_eq!(report.status, "partial");
+        assert_eq!(report.coverage["complete"], false);
+    }
+}
+
 pub(super) fn path_match(full: &str, requested: &str) -> bool {
     full == requested
         || full
@@ -263,32 +286,4 @@ fn span(bits: BitSpan, base: Option<usize>) -> Value {
         .and_then(|v| Some([v.checked_add(start)?, v.checked_add(end)?]));
     json!({"bits":[start,end],"media_bits":media, "effective_bits":bits.effective_bits,
         "order":format!("{:?}",bits.bit_order)})
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use wire_codec::{ChildFailure, Coverage};
-
-    #[test]
-    fn budget_and_recovered_damage_are_independent_report_facts() {
-        for (failed_child, has_diagnostics) in [(None, true), (Some(ChildFailure::Omitted), false)]
-        {
-            let mut report = Report::new("inspect", None, Value::Null, Value::Null);
-            let coverage = Coverage {
-                root_ok: true,
-                budget_exhausted: true,
-                failed_child,
-                ..Default::default()
-            };
-            report_coverage(&mut report, 7, coverage, has_diagnostics);
-            let mut expected = vec![json!({"code":"budget_exceeded","tree":7})];
-            if failed_child.is_some() {
-                expected.push(json!({"code":"syntax_diagnostic","tree":7}));
-            }
-            assert_eq!(report.diagnostics, expected);
-            assert_eq!(report.status, "partial");
-            assert_eq!(report.coverage["complete"], false);
-        }
-    }
 }
