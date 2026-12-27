@@ -17,9 +17,13 @@ use oxideav_h266::{
 use wire_codec::WireEncode;
 
 #[cfg(feature = "decode")]
+mod blocks;
+#[cfg(feature = "decode")]
 mod hash;
 #[cfg(feature = "decode")]
 mod recovery;
+#[cfg(feature = "decode")]
+pub use blocks::{BlockMap, BlockMapError, CodingUnit, InterMotion, Mode, Rect, Translation};
 #[cfg(feature = "decode")]
 pub use hash::{HashCheck, HashError, HashMethod};
 
@@ -155,6 +159,7 @@ struct Reconstruction {
     chroma_format_idc: u8,
     crop: (usize, usize, usize, usize),
     frame: Arc<PictureBuffer>,
+    blocks: Result<BlockMap, BlockMapError>,
 }
 
 #[cfg(feature = "decode")]
@@ -166,6 +171,7 @@ impl From<DecodedPicture> for Reconstruction {
             chroma_format_idc: pic.chroma_format_idc,
             crop: pic.crop,
             frame: Arc::new(pic.frame),
+            blocks: Err(BlockMapError::Disabled),
         }
     }
 }
@@ -237,6 +243,12 @@ impl Picture {
         self.decoded.poc
     }
 
+    /// Luma coding units from this reconstruction, in coded picture coordinates.
+    /// Failure to retain a map never discards the reconstructed samples.
+    pub fn block_map(&self) -> Result<&BlockMap, BlockMapError> {
+        self.decoded.blocks.as_ref().map_err(|&err| err)
+    }
+
     pub fn size(&self) -> (u32, u32) {
         (self.decoded.crop.2 as u32, self.decoded.crop.3 as u32)
     }
@@ -289,12 +301,25 @@ pub struct Decoder {
     last: Option<VvcAssemblyPosition>,
     suffix: VvcSuffixHistory,
     order: VvcOutputOrder<()>,
+    block_budget: Option<usize>,
 }
 
 #[cfg(feature = "decode")]
 impl Decoder {
+    /// Collect luma CU evidence while reconstructing, with a separate retained
+    /// byte limit for each picture. The DPB never retains these maps.
+    pub fn with_block_maps(max_bytes: usize) -> Self {
+        Self {
+            block_budget: Some(max_bytes),
+            ..Self::default()
+        }
+    }
+
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            block_budget: self.block_budget,
+            ..Self::default()
+        };
     }
 
     /// Decode one committed AU in coding order. Only an associated RASL
@@ -302,10 +327,27 @@ impl Decoder {
     /// have samples even when PictureOutputFlag is zero. An error drops the
     /// entire DPB so that the next call must start independently.
     pub fn decode<T>(&mut self, au: &VvcAccessUnit<T>) -> Result<Option<Picture>, DecodeError> {
+        self.decode_one(au, self.block_budget)
+    }
+
+    /// Replay a prerequisite picture without collecting its CU map.
+    /// Later calls to `decode` still use the configured per-picture budget.
+    pub fn decode_without_block_map<T>(
+        &mut self,
+        au: &VvcAccessUnit<T>,
+    ) -> Result<Option<Picture>, DecodeError> {
+        self.decode_one(au, None)
+    }
+
+    fn decode_one<T>(
+        &mut self,
+        au: &VvcAccessUnit<T>,
+        budget: Option<usize>,
+    ) -> Result<Option<Picture>, DecodeError> {
         if self.last.as_ref().is_some_and(|last| !au.follows(last)) {
             self.reset();
         }
-        let result = catch_unwind(AssertUnwindSafe(|| self.reconstruct(au)))
+        let result = catch_unwind(AssertUnwindSafe(|| self.reconstruct(au, budget)))
             .unwrap_or(Err(DecodeError::BackendFailure));
         match result {
             Ok(picture) => {
@@ -319,7 +361,11 @@ impl Decoder {
         }
     }
 
-    fn reconstruct<T>(&mut self, au: &VvcAccessUnit<T>) -> Result<Option<Picture>, DecodeError> {
+    fn reconstruct<T>(
+        &mut self,
+        au: &VvcAccessUnit<T>,
+        budget: Option<usize>,
+    ) -> Result<Option<Picture>, DecodeError> {
         if (self.active.is_none() && !au.is_decoding_refresh()) || !self.suffix.advance(au) {
             return Err(DecodeError::MissingReference);
         }
@@ -345,7 +391,9 @@ impl Decoder {
                     .iter()
                     .any(|n| n.header().nal_unit_type == VvcNaluType::SuffixApsNut)
             };
-            if generated || (recovering && suffix()) {
+            let observe = self.block_budget.is_some_and(|budget| budget != 0)
+                && blocks::supports_sequence(config).is_ok();
+            if generated || observe || (recovering && suffix()) {
                 self.active = Some(Backend::Recovery(recovery::Recovery::default()));
             } else if recovering {
                 self.active = None;
@@ -362,7 +410,7 @@ impl Decoder {
                 if batch.skipped_rasl {
                     return Ok(None);
                 }
-                let picture = recovery.decode(au, &batch)?;
+                let picture = recovery.decode(au, &batch, budget)?;
                 return Picture::checked(picture, au, batch.poc).map(Some);
             }
         };
@@ -398,7 +446,17 @@ impl Decoder {
         match result {
             None if batch.skipped_rasl => Ok(None),
             Some(picture) if !batch.skipped_rasl => {
-                Picture::checked(picture.into(), au, batch.poc).map(Some)
+                let mut picture = Reconstruction::from(picture);
+                if let Some(budget) = budget {
+                    picture.blocks = Err(if budget == 0 {
+                        BlockMapError::BudgetExceeded
+                    } else {
+                        blocks::supports_sequence(config).err().unwrap_or(
+                            BlockMapError::Unsupported("stream backend selected at refresh"),
+                        )
+                    });
+                }
+                Picture::checked(picture, au, batch.poc).map(Some)
             }
             _ => Err(DecodeError::InconsistentPicture),
         }

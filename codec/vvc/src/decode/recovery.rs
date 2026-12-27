@@ -1,4 +1,4 @@
-//! Pixel references for a cold GDR (H.266 V4 §§8.3.2–4).
+//! Pixel references for a cold GDR (H.266 V4 §§8.3.2–4) and CU observation.
 //! The stream decoder cannot accept unavailable references. Drive the same
 //! CTU walker with the active lists and POCs already resolved by the codec.
 use std::sync::Arc;
@@ -21,7 +21,9 @@ use oxideav_h266::{
 };
 use wire_codec::ebsp::unescape_ebsp_to_rbsp;
 
-use super::{DecodeError, Reconstruction, backend, check_recovery_reference};
+use super::{
+    DecodeError, Reconstruction, Rect, backend, blocks::Capture, check_recovery_reference,
+};
 use crate::{
     VvcAccessUnit, VvcConfig, VvcNaluType,
     access::VvcSliceType,
@@ -80,6 +82,7 @@ impl Recovery {
         &mut self,
         au: &VvcAccessUnit<T>,
         batch: &VvcOutputBatch<()>,
+        budget: Option<usize>,
     ) -> Result<Reconstruction> {
         // §8.3.3. All slices have the same retained set. Evict unused
         // samples before allocating the new picture. Inactive entries
@@ -147,6 +150,7 @@ impl Recovery {
                 .transpose()?,
         };
         let mut frame = surface.allocate(0);
+        let mut capture = Capture::new(&walker, au, surface.crop, budget);
         for (i, sh) in slices.iter().enumerate() {
             if i != 0 {
                 walker
@@ -164,7 +168,7 @@ impl Recovery {
                 col.is_none_or(|(list, _)| list == 0),
                 col.map_or(0, |(_, index)| index as u32),
             );
-            walker.decode_picture_into(&mut frame).map_err(backend)?;
+            capture.decode_slice(&mut walker, &mut frame, &batch.references[i])?;
             walker.finish_slice().map_err(backend)?;
         }
         walker
@@ -184,7 +188,13 @@ impl Recovery {
             chroma_format_idc: surface.chroma,
             bit_depth: surface.depth,
             frame,
-            crop: surface.crop,
+            crop: (
+                surface.crop.x as usize,
+                surface.crop.y as usize,
+                surface.crop.width as usize,
+                surface.crop.height as usize,
+            ),
+            blocks: capture.finish(),
         })
     }
 }
@@ -194,7 +204,7 @@ struct Surface {
     height: u32,
     depth: u32,
     chroma: u8,
-    crop: (usize, usize, usize, usize),
+    crop: Rect,
 }
 
 impl Surface {
@@ -208,12 +218,12 @@ impl Surface {
             height,
             chroma: sps.sps_chroma_format_idc as u8,
             depth: 8 + u32::from(sps.sample_format.expect("bound SPS").sps_bitdepth_minus8),
-            crop: (
-                (x * left) as usize,
-                (y * top) as usize,
-                config.width() as usize,
-                config.height() as usize,
-            ),
+            crop: Rect {
+                x: x * left,
+                y: y * top,
+                width: config.width(),
+                height: config.height(),
+            },
         }
     }
     fn allocate(&self, seed: u16) -> PictureBuffer {

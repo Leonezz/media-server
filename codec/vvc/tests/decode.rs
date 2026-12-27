@@ -9,6 +9,8 @@ use codec_vvc::{
 use sha2::{Digest, Sha256};
 use wire_codec::WireDecode;
 
+#[path = "decode/blocks.rs"]
+mod blocks;
 #[path = "support/refresh.rs"]
 mod refresh;
 
