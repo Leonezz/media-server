@@ -74,6 +74,8 @@ fn audible_start(offset: i64, trim: usize) -> usize {
 // A trim can move the audible start backwards without rewinding the codec.
 #[derive(Default)]
 struct Clock {
+    // Cadence uses the packet's natural audible end. A window limit
+    // or a later measured overlap can clip output, never the clock.
     end: usize,
     prior_length: usize,
     // An out-of-order packet advances the cadence but cannot make a
@@ -311,8 +313,9 @@ impl PlayoutPlan {
             // the preceding one. A genuine overlap has no such clock edge.
             // The measured start may also be clipped by written PCM.
             // Only the container's actual trim can cancel a prior tail.
-            if placement.offset == clock.end as i64
-                && let Some(range) = audible
+            if clock.prior_length != 0
+                && placement.offset == clock.end as i64
+                && let Some(range) = &audible
                 && range.start != 0
             {
                 let trim_end =
@@ -327,9 +330,10 @@ impl PlayoutPlan {
                     &[],
                 )?;
             }
+            let packet_end = audible.map_or(length, |range| range.end.min(length));
             clock = Clock {
                 latest_start: clock.latest_start.max(placement.samples.start),
-                end: placement.samples.end,
+                end: audible_start(placement.offset, packet_end),
                 prior_length: length,
             };
             let kind = match (&packet, slot) {
