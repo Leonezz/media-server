@@ -6,14 +6,18 @@ use moq_formats::transport::{
 };
 use wire_codec::WireEncode;
 
+fn opaque_track() -> FullTrackName {
+    FullTrackName::new(
+        TrackNamespace::new(vec![Bytes::from_static(b"\x00\xff")]).unwrap(),
+        b"\x80\x00t",
+    )
+}
+
 fn opaque_pair() -> (MoqtSessionEngine, MoqtSessionEngine, RequestId, TrackAlias) {
     let (mut receiver, mut sender) = pair();
     receiver.cfg.object_mode = ObjectMode::Opaque;
     sender.cfg.object_mode = ObjectMode::Opaque;
-    let name = FullTrackName::new(
-        TrackNamespace::new(vec![Bytes::from_static(b"\x00\xff")]).unwrap(),
-        b"\x80\x00t",
-    );
+    let name = opaque_track();
     let id = receiver
         .send_subscribe(
             name.clone(),
@@ -592,6 +596,59 @@ fn replacing_a_credit_blocked_subgroup_counts_only_the_stream_that_opens() {
         panic!("{actions:?}");
     };
     assert_eq!(cancelled, key);
+    finish_replacement(&mut tx, id, stream, old, new);
+}
+
+#[test]
+fn cancelling_an_old_open_cannot_release_a_new_subscription_reusing_its_alias() {
+    let (mut rx, mut tx, id, alias) = opaque_pair();
+    let object = opaque(source(1, true), 0);
+    assert!(send(&mut tx, alias, &object));
+    let first = tx.drain_actions();
+    let [MoqtTransportAction::OpenUniDataStream { context: old, .. }] = first.as_slice() else {
+        panic!("{first:?}");
+    };
+    rx.cancel_request(id);
+    tx.handle_stream_reset(
+        tx.request_stream(id).unwrap(),
+        StreamResetErrorCode::Cancelled,
+    );
+    let name = opaque_track();
+    let replacement = rx
+        .send_subscribe(
+            name.clone(),
+            Default::default(),
+            None,
+            LocationFilter::None,
+            vec![],
+        )
+        .unwrap();
+    let stream = deliver_request(&mut rx, &mut tx, replacement, false);
+    assert_eq!(
+        tx.accept_subscribe(replacement, &name, None, vec![]),
+        Some(alias)
+    );
+    assert!(send(&mut tx, alias, &object));
+    tx.finish_subscription(replacement, PublishDoneCode::TrackEnded);
+    let actions = tx.drain_actions();
+    let [
+        MoqtTransportAction::CancelPendingSubgroup { .. },
+        ..,
+        MoqtTransportAction::OpenUniDataStream { context: new, .. },
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}");
+    };
+    finish_replacement(&mut tx, replacement, stream, old, new);
+}
+
+fn finish_replacement(
+    tx: &mut MoqtSessionEngine,
+    id: RequestId,
+    stream: StreamId,
+    old: &OutboundUniContext,
+    new: &OutboundUniContext,
+) {
     assert_eq!(new, old);
     tx.abandon_pending_stream(old);
     assert!(tx.drain_actions().is_empty());
@@ -603,7 +660,7 @@ fn replacing_a_credit_blocked_subgroup_counts_only_the_stream_that_opens() {
     ] if *stream_id == sid));
     tx.notify_uni_stream_flushed(sid);
     tx.end_outbound_stream(sid);
-    assert_done(&mut tx, id, stream, 1);
+    assert_done(tx, id, stream, 1);
 }
 
 #[test]
