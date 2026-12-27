@@ -19,6 +19,18 @@ pub const fn quic_varint_len(val: u64) -> usize {
     }
 }
 
+/// Upper bounds (exclusive) of the one through seven octet numerical
+/// encodings in RFC 9639 §9.1.5, Table 18. They do not describe Unicode.
+const UTF8_UINT_LIMITS: [u64; 7] = [1 << 7, 1 << 11, 1 << 16, 1 << 21, 1 << 26, 1 << 31, 1 << 36];
+
+pub(crate) fn utf8_uint_len(value: u64) -> WireCodecResult<usize> {
+    UTF8_UINT_LIMITS
+        .iter()
+        .position(|&bound| value < bound)
+        .map(|index| index + 1)
+        .ok_or(WireCodecError::VarIntOverflow("UTF-8 coded number"))
+}
+
 /// Minimal width of a leading-ones variable-length integer (MOQT draft-23 §8.1).
 pub const fn vi64_len(value: u64) -> usize {
     let bits = u64::BITS - value.leading_zeros();
@@ -294,6 +306,33 @@ impl<B: Buf + Clone> ByteReader<B> {
             }
         }
         Err(WireCodecError::VarIntOverflow("uleb128"))
+    }
+
+    /// Extended UTF-8 integer (RFC 9639 §9.1.5). Consume each octet once,
+    /// rejecting invalid prefixes as soon as they become unambiguous.
+    pub fn read_utf8_uint(&mut self) -> WireCodecResult<u64> {
+        let first = self.read_u8()?;
+        let width = first.leading_ones() as usize;
+        match width {
+            0 => return Ok(first.into()),
+            2..=7 => {}
+            _ => return Err(WireCodecError::InvalidData("invalid coded number prefix")),
+        }
+        let minimum = UTF8_UINT_LIMITS[width - 2];
+        let mut value = u64::from(first & (u8::MAX >> width));
+        for remaining in (1..width).rev() {
+            if value < minimum >> (6 * remaining) {
+                return Err(WireCodecError::InvalidData("overlong coded number"));
+            }
+            let next = self.read_u8()?;
+            if next & 0xc0 != 0x80 {
+                return Err(WireCodecError::InvalidData(
+                    "invalid coded number continuation",
+                ));
+            }
+            value = (value << 6) | u64::from(next & 0x3f);
+        }
+        Ok(value)
     }
 
     /// A leading run of ones gives the number of additional big-endian octets.
