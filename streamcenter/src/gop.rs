@@ -250,6 +250,18 @@ impl GopQueue {
             if !self.changes_decoder(&frame) {
                 return CacheUpdate::Cached;
             }
+            // Keep the latest declaration for new subscribers, but preserve
+            // the GOP: each coded picture already owns its actual snapshot.
+            if let MediaFrame::VideoConfig { config, .. } = &frame
+                && self
+                    .video_config
+                    .as_ref()
+                    .is_some_and(|old| old.is_inband_update(config))
+            {
+                self.header_bytes[2] = frame.retained_bytes();
+                self.video_config = Some((**config).clone());
+                return CacheUpdate::Cached;
+            }
             // Sequence headers are barriers. Retain metadata on the very first header.
             let video = frame.is_video();
             if (video && (self.video_config.is_some() || self.get_video_frame_cnt() > 0))

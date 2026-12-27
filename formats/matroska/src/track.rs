@@ -6,6 +6,10 @@ use wire_codec::{ByteCursor, WireSchema};
 
 use crate::{Result, fields::*};
 
+/// draft-ietf-cellar-codec-22 §3.3.10. The ID alone does not determine
+/// the NAL length field in a stored frame.
+pub const VVC_CODEC_ID: &str = "V_MPEGI/ISO/VVC";
+
 const TRACK_NUMBER: u32 = 0xd7;
 const TRACK_UID: u32 = 0x73c5;
 const TRACK_TYPE: u32 = 0x83;

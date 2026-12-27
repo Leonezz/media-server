@@ -1402,6 +1402,43 @@ async fn child_aliases_share_one_exact_source_retention_only_after_acceptance() 
 }
 
 #[tokio::test]
+async fn discovery_offers_only_supported_tracks_and_withdraws_pending_video_on_change() {
+    use codec_common::audio::AudioCodecCommon;
+
+    for codec in [
+        VideoCodecCommon::VVC,
+        VideoCodecCommon::AV2,
+        VideoCodecCommon::VP8,
+    ] {
+        let mut session = Session::new().await;
+        let id = StreamIdentifier::new("live".into(), "a".into()).unwrap();
+        let mut request = CenterPublish::new(PublishProtocol::RTMP, id);
+        request.track_ids.announced_video_codec = Some(codec);
+        request.track_ids.announced_audio_codec = Some(AudioCodecCommon::OPUS);
+        request.track_ids.complete = true;
+        let publisher = session.center.publish(request).await.unwrap();
+        subscribe_interest(&mut session, tracks(0, "a", vec![])).await;
+        let supported = codec == VideoCodecCommon::VP8;
+        let pending = offers(&mut session, if supported { 3 } else { 2 }).await;
+        if supported {
+            let video = child(&pending, "a", "video");
+            publisher.send(av2_config()).await.unwrap();
+            let withdrawn = notifications(&mut session, 2).await;
+            assert!(withdrawn.iter().all(|a| matches!(a,
+                Action::ResetStream { stream_id, .. } | Action::StopSending { stream_id, .. }
+                if *stream_id == offered_stream(video))));
+            assert!(respond(&mut session, video, true).await.is_empty());
+        }
+        for name in ["catalog", "audio"] {
+            respond(&mut session, child(&pending, "a", name), true).await;
+        }
+        assert_eq!(session.bindings.derived_readers().count(), 2);
+        session.bindings.close().await;
+        publisher.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn an_existing_publication_announces_only_newly_available_tracks() {
     use codec_common::audio::AudioCodecCommon;
     let mut session = Session::new().await;

@@ -40,11 +40,11 @@ fn write_ts(
         if !buf.is_empty() {
             stage.writer()?.write_all(&buf)?;
             bytes_written += buf.len() as u64;
+            if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
+                frames_consumed += 1;
+                keyframes += u64::from(frame.is_video_key_frame());
+            }
         }
-        if frame.is_video_key_frame() {
-            keyframes += 1;
-        }
-        frames_consumed += 1;
     }
 
     if bytes_written == 0 && !stop.is_cancelled() {
@@ -66,6 +66,39 @@ fn write_ts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn av2_cannot_replace_a_ts_recording() {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{VideoCodecCommon, VideoFrameInfo, reader::parse_to_nal_units},
+        };
+        use mpegts_adapter::MpegTsAdapterError;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.ts");
+        std::fs::write(&path, b"existing").unwrap();
+        let sink = spawn_ts_file_sink(path.clone(), CancellationToken::new());
+        let ivf = include_bytes!("../../../../analyzer/inputs/tests/svt-av2.ivf");
+        let frame = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AV2,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(0),
+            ),
+            payload: parse_to_nal_units(&ivf[44..286], VideoCodecCommon::AV2, None).unwrap(),
+        };
+        sink.tx.send(frame).await.unwrap();
+        drop(sink.tx);
+        assert!(matches!(
+            sink.task.await.unwrap(),
+            Err(ClientError::MpegTsAdapter(
+                MpegTsAdapterError::UnsupportedVideoCodec(VideoCodecCommon::AV2)
+            ))
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[tokio::test]
     async fn empty_ts_waits_for_muxed_data_and_preserves_the_destination() {

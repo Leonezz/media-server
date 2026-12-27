@@ -5,9 +5,10 @@ use super::{
     config::{ParameterSets, allocation, nal_bytes},
 };
 use crate::{
-    VvcAudPicType, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader,
-    VvcNaluType, VvcSyntax, annexb::MAX_ANNEX_B_UNITS,
+    VvcApsType, VvcAudPicType, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit,
+    VvcNaluHeader, VvcNaluType, VvcSyntax, annexb::MAX_ANNEX_B_UNITS,
 };
+use std::sync::Arc;
 use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspectWith};
 
 const MAX_AU_BYTES: usize = 64 * 1024 * 1024;
@@ -19,6 +20,57 @@ pub enum VvcRandomAccess {
     Idr,
     Cra,
     Gdr,
+}
+
+/// Exact suffix APS values received on one continuous delivery path.
+/// A configuration snapshot may contain other slots inherited before a seek.
+/// Keep only delivered, still-active values, detached from the encoded AU.
+#[derive(Clone, Debug, Default)]
+pub struct VvcSuffixHistory {
+    sets: Option<std::sync::Arc<[VvcNalUnit]>>,
+}
+
+impl VvcSuffixHistory {
+    pub fn retained_heap_bytes(&self) -> usize {
+        self.sets.as_deref().map_or(0, |sets| {
+            2 * size_of::<usize>() + size_of_val(sets) + sets.iter().map(nal_bytes).sum::<usize>()
+        })
+    }
+
+    /// Advance only if every referenced suffix was delivered previously.
+    /// A replacement on this picture is available to the next one.
+    pub fn advance<T>(&mut self, unit: &VvcAccessUnit<T>) -> bool {
+        use super::config::Slot;
+        let previous = self.sets.as_deref().unwrap_or_default();
+        if unit
+            .required_suffix_aps()
+            .any(|set| !previous.contains(set))
+        {
+            return false;
+        }
+        let mut suffixes = unit
+            .units()
+            .iter()
+            .map(|(nal, _)| nal)
+            .filter(|nal| nal.header().nal_unit_type == VvcNaluType::SuffixApsNut)
+            .peekable();
+        let current = unit.config().aps();
+        if suffixes.peek().is_none() && previous.iter().all(|set| current.contains(set)) {
+            return true;
+        }
+        let mut next: Vec<_> = previous
+            .iter()
+            .filter(|set| current.contains(set))
+            .cloned()
+            .collect();
+        for nal in suffixes {
+            let Ok(slot) = Slot::of(nal) else { continue };
+            next.retain(|old| Slot::of(old).ok() != Some(slot));
+            next.push(nal.detached());
+        }
+        self.sets = (!next.is_empty()).then(|| next.into());
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,13 +106,29 @@ impl Picture {
     }
 }
 
+/// Identity of a committed picture in a parameter-set history. Keeps no
+/// media, configuration or chain of earlier pictures alive.
+#[derive(Clone, Debug)]
+pub struct VvcAssemblyPosition(Arc<()>);
+
 /// A whole single-layer picture, ordered non-VCL NALs and caller-owned
 /// source tags. Only the assembler can construct an access unit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct VvcAccessUnit<T = ()> {
     units: Vec<(VvcNalUnit, T)>,
     picture: Picture,
+    previous: Option<VvcAssemblyPosition>,
+    position: VvcAssemblyPosition,
 }
+
+// Assembly provenance is local to a reader. Identical bitstreams and tags
+// compare equally even when assembled by independent readers.
+impl<T: PartialEq> PartialEq for VvcAccessUnit<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.units == other.units && self.picture == other.picture
+    }
+}
+impl<T: Eq> Eq for VvcAccessUnit<T> {}
 
 impl VvcAccessUnit<()> {
     /// Validate one externally delimited picture. An embedded second picture
@@ -96,10 +164,52 @@ impl<T> VvcAccessUnit<T> {
         VvcAccessUnit {
             units: self.units.into_iter().map(|(n, _)| (n, ())).collect(),
             picture: self.picture,
+            previous: self.previous,
+            position: self.position,
         }
+    }
+    pub fn position(&self) -> VvcAssemblyPosition {
+        self.position.clone()
+    }
+    /// True only for adjacent commits of the same assembler, including
+    /// transactional clones. Seeding a fresh assembler from an identical
+    /// configuration cannot restore physical parameter-set origins.
+    pub fn follows(&self, previous: &VvcAssemblyPosition) -> bool {
+        self.previous
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(&p.0, &previous.0))
     }
     pub fn config(&self) -> &VvcConfig {
         &self.picture.config
+    }
+    /// Does the current picture reference this APS slot (§7.4.3.6)?
+    /// The stored configuration can also contain slots for later pictures.
+    pub fn references_aps(&self, nal: &VvcNalUnit) -> bool {
+        let VvcSyntax::Aps(aps) = nal.syntax() else {
+            return false;
+        };
+        if nal.header().nuh_layer_id != self.layer_id() {
+            return false;
+        }
+        let id = aps.aps_adaptation_parameter_set_id;
+        match aps.aps_params_type {
+            VvcApsType::Lmcs => self.picture_header().ph_lmcs_aps_id == Some(id),
+            VvcApsType::Scaling => self.picture_header().ph_scaling_list_aps_id == Some(id),
+            VvcApsType::Alf => self.slices().iter().any(|slice| {
+                slice.sh_alf_aps_id_luma.contains(&id)
+                    || slice.sh_alf_aps_id_chroma == Some(id)
+                    || slice.sh_alf_cc_cb_aps_id == Some(id)
+                    || slice.sh_alf_cc_cr_aps_id == Some(id)
+            }),
+            VvcApsType::Reserved(_) => false,
+        }
+    }
+    /// Suffix APS dependencies which a receiver must already have obtained
+    /// from earlier pictures. The current picture's own suffixes come later.
+    pub fn required_suffix_aps(&self) -> impl Iterator<Item = &VvcNalUnit> {
+        self.config().aps().iter().filter(|set| {
+            set.header().nal_unit_type == VvcNaluType::SuffixApsNut && self.references_aps(set)
+        })
     }
     /// The same active VPS/SPS/PPS with any suffix APS updates applied for
     /// subsequent pictures (§7.4.3.6). This picture still uses [Self::config].
@@ -148,6 +258,12 @@ impl<T> VvcAccessUnit<T> {
                 .all(|s| s.slice_type() == VvcSliceType::I)
     }
 
+    /// Whether a new receiver can start here with the active prefix sets.
+    /// A structural IDR may still rely on a suffix APS carried by an earlier AU.
+    pub fn can_start_stream(&self) -> bool {
+        self.is_random_access() && self.required_suffix_aps().next().is_none()
+    }
+
     /// Synthesize a delimiter for a transport that requires one. H.266
     /// Table 7 specifies the narrowest superset of the AU's slice types.
     pub fn make_aud(&self) -> VvcCodecResult<VvcNalUnit> {
@@ -180,7 +296,10 @@ impl<T> VvcAccessUnit<T> {
     /// Includes the backing arrays, payloads and configuration. Generic
     /// source tags count inline within the array, excluding external owners.
     pub fn retained_heap_bytes(&self) -> usize {
-        allocation(&self.units)
+        // Two reference counts per live identity. Charge shared allocations
+        // in full, as for the immutable configuration snapshot.
+        (1 + usize::from(self.previous.is_some())) * 2 * size_of::<usize>()
+            + allocation(&self.units)
             + self
                 .units
                 .iter()
@@ -216,6 +335,7 @@ enum Sequence {
 #[derive(Clone)]
 pub struct VvcAccessUnitAssembler<T = ()> {
     sets: ParameterSets,
+    last: Option<VvcAssemblyPosition>,
     sequence: Sequence,
     units: Vec<(VvcNalUnit, T)>,
     bytes: usize,
@@ -227,6 +347,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
     fn default() -> Self {
         Self {
             sets: ParameterSets::default(),
+            last: None,
             sequence: Sequence::Start,
             units: Vec::new(),
             bytes: 0,
@@ -304,7 +425,13 @@ impl<T> VvcAccessUnitAssembler<T> {
         self.bytes = 0;
         self.standalone = None;
         self.sets.next_picture();
-        Ok(Some(VvcAccessUnit { units, picture }))
+        let position = VvcAssemblyPosition(Arc::new(()));
+        Ok(Some(VvcAccessUnit {
+            units,
+            picture,
+            previous: self.last.replace(position.clone()),
+            position,
+        }))
     }
 
     fn push_inner(

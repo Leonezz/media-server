@@ -110,6 +110,28 @@ test('audio eligibility separates server packaging, Studio demuxing and explicit
   }
 });
 
+test('known unsupported video blocks only requests selecting that video', () => {
+  for (const protocol of Object.keys(PLAYBACK)) {
+    for (const player of ['studio', 'ffplay']) {
+      for (const [codec, issue] of [['VVC', 'playbackVvc'], ['AV2', 'playbackAv2']]) {
+        const media = playbackMedia({ video_config: { codec }, audio_config: { codec: 'AAC' } });
+        assert.match(messages[issue], new RegExp(codec));
+        assert.equal(playbackIssue(protocol, media, {}, player), issue);
+        assert.equal(playbackIssue(protocol, media, { tracks: 'video' }, player), issue);
+        assert.equal(playbackIssue(protocol, media, { tracks: 'audio' }, player), undefined);
+        const fallback = playbackMedia({ metadata: { video_codec: codec.toLowerCase() } });
+        assert.equal(playbackIssue(protocol, fallback, { tracks: 'auto' }, player), issue);
+      }
+      for (const videoCodec of [undefined, 'PRIVATE', 'H264', 'HEVC', 'AV1']) {
+        assert.equal(playbackIssue(protocol, { videoCodec }, {}, player), undefined);
+      }
+    }
+  }
+  assert.equal(playbackIssue('moq', { videoCodec: 'VVC', audioCodec: 'MP3' }, { tracks: 'audio' }), 'realtimeMp3');
+  const active = playbackMedia({ video_config: { codec: 'H264' }, metadata: { video_codec: 'AV2' } });
+  assert.equal(playbackIssue('httpflv', active), undefined);
+});
+
 test('FLV negotiation preserves selected tracks in Studio and ffplay', () => {
   for (const videoCodec of ['HEVC', 'AV1', 'VP8', 'VP9']) {
     const media = playbackMedia({ audio_config: { codec: 'MP3', sample_rate: 48000 }, metadata: { video_codec: videoCodec } });

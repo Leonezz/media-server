@@ -488,6 +488,49 @@ const LAYERED: &[u8] = &[
 ];
 
 #[test]
+fn a_single_picture_key_flushes_previous_pictures_without_an_order_hint() {
+    use codec_av2::assembly::{Av2Output, Av2OutputOrder, Av2TemporalAssembler};
+
+    let ivf = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+    let mut assembler = Av2TemporalAssembler::default();
+    let mut order = Av2OutputOrder::default();
+    // Retain the key and delayed picture, without the usual third TU.
+    for (id, start, end) in [(0, 44, 286), (1, 298, 530)] {
+        let mut offset = start;
+        for obu in Av2ObuStream::decode_exact(&ivf[start..end]).unwrap().obus {
+            let size = obu.encoded_len();
+            assert!(assembler.push(offset, obu).unwrap().is_none());
+            offset += size;
+        }
+        let unit = assembler.finish().unwrap().unwrap();
+        let releases = order.observe(&unit, id).unwrap();
+        assert!(releases.before.is_empty() && releases.after.is_empty());
+    }
+    // Single-picture CLK prefix with cur_mfh_id = 0 and seq_header_id = 15.
+    let clk = Av2Obu::try_new(
+        Av2ObuHeader::new(Av2ObuType::ClosedLoopKey),
+        Bytes::from_static(&[0xc2, 0, 0, 0, 0, 0, 0x80]),
+    )
+    .unwrap();
+    let mut offset = 530;
+    for obu in [
+        Av2Obu::decode_exact(&ivf[530..532]).unwrap(),
+        Av2Obu::decode_exact(SINGLE).unwrap(),
+        clk,
+    ] {
+        let size = obu.encoded_len();
+        assert!(assembler.push(offset, obu).unwrap().is_none());
+        offset += size;
+    }
+    let key = assembler.finish().unwrap().unwrap();
+    assert_eq!(key.frames()[0].info().order_hint, None);
+    assert_eq!(key.frames()[0].output(), Av2Output::Immediate);
+    let result = order.observe(&key, 2).unwrap();
+    assert_eq!(result.before, [1]);
+    assert!(result.after.is_empty());
+}
+
+#[test]
 fn single_picture_maximum_dimensions_and_signed_segment_feature() {
     use codec_av2::seq::Av2TileLayout;
     let report = Av2Obu::inspect_slice(SINGLE);

@@ -766,11 +766,12 @@ impl ByteCursor for InspectByteReader {
         Ok(out)
     }
 
-    fn length_prefixed<Sc, T, E, F>(
+    fn try_length_prefixed<Sc, T, E, F>(
         &mut self,
         field: FieldSpec,
         prefix: LengthPrefix,
         scope: Sc,
+        validate: impl FnOnce(usize) -> Result<(), E>,
         f: F,
     ) -> Result<T, E>
     where
@@ -779,7 +780,7 @@ impl ByteCursor for InspectByteReader {
         F: FnOnce(&mut Self::Sub) -> Result<T, E>,
     {
         let prefix_id = self.builder.next_node_id();
-        let len = prefix.read(self, field)?;
+        let len = prefix.read(self, field, validate)?;
         let payload = self.builder.next_node_id();
         let available = self.remaining();
         let mut progress = None;

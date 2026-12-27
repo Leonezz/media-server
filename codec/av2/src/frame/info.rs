@@ -12,8 +12,6 @@ use crate::{
     seq::Av2SequenceHeader,
 };
 
-const DEFAULT_REFERENCE_SLOTS: u8 = 8;
-
 /// Immutable source records for a single frame-header inspection. The sequence
 /// is the one selected directly or through the referenced multi-frame header.
 #[derive(Debug, Clone, Copy)]
@@ -172,9 +170,7 @@ impl Av2FrameInfo {
                 kind.as_u8(),
             ));
         }
-        let slots = inter
-            .num_ref_frames_minus_1
-            .map_or(DEFAULT_REFERENCE_SLOTS, |n| n + 1);
+        let slots = seq.reference_slots();
         let mut info = Self {
             prefix,
             bridge_frame_ref_idx: None,

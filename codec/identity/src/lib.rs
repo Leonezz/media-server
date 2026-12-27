@@ -59,6 +59,8 @@ pub enum VideoCodecCommon {
     VP8,
     VP9,
     AV1,
+    VVC,
+    AV2,
 }
 
 impl VideoCodecCommon {
@@ -74,6 +76,8 @@ impl VideoCodecCommon {
             Self::VP8 => "VP8",
             Self::VP9 => "VP9",
             Self::AV1 => "AV1",
+            Self::VVC => "VVC",
+            Self::AV2 => "AV2",
         }
     }
 }

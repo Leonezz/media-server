@@ -6,7 +6,7 @@ import { InteractiveSeriesChart, Sparkline } from '@/components/shared/Telemetry
 import { ringSeriesStore } from '@/core/ring-series';
 import { parseStreamKey, streamHref } from '@/core/media/media-request';
 import { useStudioStore } from '@/core/store';
-import { summarizeSessions } from '@/domains/telemetry';
+import { summarizeSessions, videoFormat, videoSize } from '@/domains/telemetry';
 import { subscriptionCounts } from '@/domains/association';
 import { DeliveryTable } from '@/domains/cmaf-inspector';
 import {
@@ -379,7 +379,7 @@ export function OverviewPage() {
                       </div>
 
                       <div className="text-[11px] text-zinc-400 mono-num truncate">
-                        {vc ? `${vc.codec} ${vc.profile_name} · ${vc.width}×${vc.height}` : '等待视频头'}
+                        {vc ? videoFormat(vc).summary : '等待视频头'}
                         {' ｜ '}
                         {ac ? `${ac.codec} ${ac.sample_rate / 1000}kHz` : '无音频'}
                       </div>
@@ -461,7 +461,7 @@ export function OverviewPage() {
                         </td>
                         <td className="px-3.5 py-2.5 text-zinc-400">
                           {s.video_config
-                            ? `${s.video_config.codec} ${s.video_config.width}×${s.video_config.height}`
+                            ? `${s.video_config.codec} ${videoSize(s.video_config)}`
                             : '-'}
                         </td>
                         <td className="px-3.5 py-2.5">{s.video_fps.toFixed(1)} fps</td>

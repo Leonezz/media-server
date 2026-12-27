@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use codec_av2::{
     assembly::{
-        Av2AssemblyError as Problem, Av2Output, Av2RandomAccess, Av2TemporalAssembler,
-        Av2TemporalUnit,
+        Av2AssemblyError as Problem, Av2Output, Av2OutputOrder, Av2RandomAccess,
+        Av2TemporalAssembler, Av2TemporalUnit,
     },
     errors::{Av2CodecError, Av2CodecResult},
     frame::{Av2Continuation, Av2FrameContext, Av2FrameInfo},
@@ -104,6 +104,17 @@ fn obu(kind: Kind, bits: MsbBitWriter) -> Av2Obu {
 // Independent §5.18.2 prefixes for the SVT sequence. These short vectors test
 // structural decisions, not entropy decoding. The unparsed suffix includes a stop.
 fn picture(kind: Kind, mfh: u32, output: Av2Output, size: Option<(u16, u16)>) -> Av2Obu {
+    picture_at(kind, mfh, output, size, 4, 2)
+}
+
+fn picture_at(
+    kind: Kind,
+    mfh: u32,
+    output: Av2Output,
+    size: Option<(u16, u16)>,
+    hint: u8,
+    slot: u8,
+) -> Av2Obu {
     let mut bits = MsbBitWriter::new();
     bits.write_bit(true); // is_first_tile_group
     bits.write_uvlc(mfh).unwrap();
@@ -120,10 +131,10 @@ fn picture(kind: Kind, mfh: u32, output: Av2Output, size: Option<(u16, u16)>) ->
         bits.write_bit(output == Av2Output::Implicit);
     }
     bits.write_bit(size.is_some());
-    bits.write_bits(7, 4).unwrap(); // order_hint
+    bits.write_bits(7, hint.into()).unwrap(); // order_hint
     if kind != Kind::ClosedLoopKey {
         bits.write_bit(true); // has_refresh_frame_flags
-        bits.write_bits(3, 2).unwrap(); // frame_to_refresh
+        bits.write_bits(3, slot.into()).unwrap(); // frame_to_refresh
     }
     if let Some((width, height)) = size {
         bits.write_bits(7, u64::from(width - 1)).unwrap();
@@ -181,6 +192,120 @@ fn rejected(records: Vec<Av2Obu>, expected: Problem) {
         matches!(error, Av2CodecError::Assembly { problem, .. } if problem == expected),
         "{error:?}"
     );
+}
+
+#[test]
+fn svt_delayed_picture_needs_a_trigger_and_unbroken_history() {
+    let units = assemble_fixture();
+    let mut order = Av2OutputOrder::default();
+    let empty = |out: codec_av2::assembly::Av2ImplicitOutputs<usize>| {
+        assert!(out.before.is_empty() && out.after.is_empty());
+    };
+    empty(order.observe(&units[0], 0).unwrap());
+    empty(order.observe(&units[1], 1).unwrap());
+    let release = order.observe(&units[2], 2).unwrap();
+    assert!(release.before.is_empty());
+    assert_eq!(release.after, [1]);
+    empty(order.observe(&units[0], 3).unwrap());
+    empty(order.observe(&units[1], 4).unwrap());
+    order.reset();
+    assert!(order.observe(&units[2], 5).is_none());
+    empty(order.observe(&units[0], 6).unwrap());
+    empty(order.observe(&units[1], 7).unwrap());
+    let restart = order.observe(&units[0], 8).unwrap();
+    assert_eq!(restart.before, [7]);
+    assert!(restart.after.is_empty());
+}
+
+fn ordered_picture(kind: Kind, output: Av2Output, hint: u8, slot: u8) -> Av2TemporalUnit {
+    let body = picture_at(kind, 0, output, None, hint, slot);
+    assemble(
+        &mut Av2TemporalAssembler::default(),
+        vec![td(), seq(), body],
+    )
+    .unwrap()
+}
+
+#[test]
+fn implicit_output_stops_at_holes_and_releases_each_slot_once() {
+    use Av2Output::{Immediate, Implicit};
+    use Kind::{ClosedLoopKey, RegularTileGroup};
+    let mut order = Av2OutputOrder::default();
+    let mut step = |kind, output, hint, slot| {
+        order
+            .observe(&ordered_picture(kind, output, hint, slot), hint)
+            .unwrap()
+    };
+    step(ClosedLoopKey, Immediate, 0, 0);
+    step(RegularTileGroup, Implicit, 3, 3);
+    step(RegularTileGroup, Implicit, 5, 4);
+    let release = step(RegularTileGroup, Immediate, 2, 2);
+    assert!(release.before.is_empty());
+    assert_eq!(release.after, [3]);
+    assert_eq!(step(RegularTileGroup, Immediate, 4, 2).after, [5]);
+    assert!(step(ClosedLoopKey, Immediate, 0, 0).before.is_empty());
+    step(RegularTileGroup, Implicit, 4, 4);
+    step(RegularTileGroup, Implicit, 2, 2);
+    let release = step(RegularTileGroup, Immediate, 5, 5);
+    assert_eq!(release.before, [2, 4]);
+    assert!(release.after.is_empty());
+}
+
+#[test]
+fn implicit_output_survives_mfh_selection_but_not_lost_order_history() {
+    let units = assemble_fixture();
+    let mut order = Av2OutputOrder::default();
+    order.observe(&units[0], 0).unwrap();
+    let pending = ordered_picture(Kind::RegularTileGroup, Av2Output::Implicit, 2, 2);
+    order.observe(&pending, 1).unwrap();
+    let next = picture_at(Kind::RegularTileGroup, 1, Av2Output::Immediate, None, 1, 1);
+    let changed = assemble(
+        &mut Av2TemporalAssembler::default(),
+        vec![td(), seq(), mfh(64, 48), next],
+    )
+    .unwrap();
+    assert!(
+        !units[0]
+            .config()
+            .unwrap()
+            .same_decoder_config(changed.config().unwrap())
+    );
+    assert_eq!(order.observe(&changed, 2).unwrap().after, [1]);
+
+    // Duplicate hints in the same output layer cannot prove two displays.
+    order.observe(&units[0], 3).unwrap();
+    order.observe(&pending, 4).unwrap();
+    let duplicate = ordered_picture(Kind::RegularTileGroup, Av2Output::Implicit, 2, 5);
+    assert!(order.observe(&duplicate, 5).is_none());
+    assert!(order.observe(&units[2], 6).is_none());
+    order.observe(&units[0], 7).unwrap();
+    order.observe(&units[1], 8).unwrap();
+    order.observe(&units[2], 9).unwrap();
+    assert!(order.observe(&units[2], 10).is_none());
+}
+
+#[test]
+fn implicit_output_expands_wrapped_hints_and_flushes_before_overwrite() {
+    use Av2Output::{Immediate, Implicit};
+    use Kind::{ClosedLoopKey, RegularTileGroup};
+    let mut order = Av2OutputOrder::default();
+    let mut step = |kind, output, hint, slot| {
+        order
+            .observe(&ordered_picture(kind, output, hint, slot), hint)
+            .unwrap()
+    };
+    step(ClosedLoopKey, Immediate, 126, 0);
+    step(RegularTileGroup, Implicit, 0, 3);
+    let release = step(RegularTileGroup, Immediate, 127, 2);
+    assert!(release.before.is_empty());
+    assert_eq!(release.after, [0]);
+    step(ClosedLoopKey, Immediate, 0, 0);
+    step(RegularTileGroup, Implicit, 2, 4);
+    step(RegularTileGroup, Implicit, 3, 5);
+    let release = step(RegularTileGroup, Implicit, 6, 4);
+    assert_eq!(release.before, [2, 3]);
+    assert!(release.after.is_empty());
+    assert_eq!(step(ClosedLoopKey, Immediate, 0, 0).before, [6]);
 }
 
 #[test]

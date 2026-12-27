@@ -30,6 +30,34 @@ fn nal(kind: VvcNaluType, payload: &'static [u8]) -> VvcNalUnit {
 }
 
 #[test]
+fn parameter_history_follows_only_the_committed_assembler_branch() {
+    let nals = vtm();
+    let read = |assembler: &mut VvcAccessUnitAssembler<usize>, range: std::ops::Range<usize>| {
+        for i in range {
+            assert!(assembler.push(nals[i].clone(), i).unwrap().is_none());
+        }
+        assembler.finish().unwrap().unwrap()
+    };
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let first = read(&mut assembler, 0..7);
+    let fork = read(&mut assembler.clone(), 7..10);
+    let second = read(&mut assembler, 7..10);
+    let third = read(&mut assembler, 10..13).without_sources();
+    assert_eq!(second, fork);
+    assert!(fork.follows(&first.position()));
+    assert!(second.follows(&first.position()));
+    assert!(third.follows(&second.position()));
+    assert!(!third.follows(&fork.position()));
+    assert!(!third.follows(&first.position()));
+    let mut fresh = VvcAccessUnitAssembler::with_config(first.config().clone());
+    let independent = read(&mut fresh, 7..10);
+    assert_eq!(independent, second);
+    assert!(!independent.follows(&first.position()));
+    assembler.reset();
+    assert!(!read(&mut assembler, 0..7).follows(&third.position()));
+}
+
+#[test]
 fn vtm_access_units_keep_original_nal_ranges_and_commit_only_complete_pictures() {
     let stream = VvcAnnexB::decode_exact(Bytes::from_static(VTM)).unwrap();
     let mut assembler = VvcAccessUnitAssembler::default();
@@ -999,6 +1027,42 @@ fn suffix_aps_is_available_only_to_later_pictures() {
     assert!(!first.config().aps().contains(&suffix));
     let after = first.config_after_picture().unwrap();
     assert!(after.aps().contains(&suffix));
+    assert!(first.required_suffix_aps().next().is_none());
+    assert!(first.config().same_base_sets(&after));
+    assert_ne!(first.config(), &after);
+    let mut idr = nals[..7].to_vec();
+    idr.remove(3);
+    let dependent = VvcAccessUnit::try_new(Some(after.clone()), idr).unwrap();
+    assert!(dependent.is_random_access());
+    assert!(dependent.required_suffix_aps().eq([&suffix]));
+    let fresh = VvcAccessUnit::try_new(Some(after.clone()), nals[..7].to_vec()).unwrap();
+    assert!(fresh.required_suffix_aps().next().is_none());
+    assert!(fresh.can_start_stream());
+    assert!(!dependent.can_start_stream());
+    let mut history = VvcSuffixHistory::default();
+    assert!(!history.advance(&dependent));
+    assert!(history.advance(&first));
+    assert!(history.retained_heap_bytes() >= suffix.payload().len());
+    // A different LMCS value in the same slot cannot be borrowed from a
+    // new snapshot. Failure must preserve the actually delivered value.
+    let mut changed = nals[..7].to_vec();
+    changed.push(nal(
+        VvcNaluType::SuffixApsNut,
+        &[0x20, 0x42, 0x06, 0xe2, 0x80],
+    ));
+    let replacement = VvcAccessUnit::try_new(None, changed).unwrap();
+    let changed = VvcAccessUnit::try_new(
+        Some(replacement.config_after_picture().unwrap()),
+        dependent.clone().into_nals(),
+    )
+    .unwrap();
+    assert!(!history.advance(&changed));
+    assert!(history.advance(&dependent));
+    assert!(history.advance(&replacement));
+    assert!(!history.advance(&dependent));
+    assert!(history.advance(&changed));
+    assert!(history.advance(&fresh));
+    assert_eq!(history.retained_heap_bytes(), 0);
     assert!(!after.aps().contains(&nals[3]));
     assert_eq!(after.aps().len(), first.config().aps().len());
     let mut attempt = state.clone();

@@ -210,6 +210,12 @@ jobs:
             check_deps rtp-formats "$pure|media-core" --no-default-features --features "$feature"
             cargo check --target-dir "$MIN_TARGET" -p rtp-formats --no-default-features --features "$feature"
           done
+          # Minimal MP4 readers preserve AV2 sample slots without linking an OBU parser.
+          cargo test --target-dir "$MIN_TARGET" -p mp4-formats --no-default-features --test av2_vvc --test format_tests
+          check_deps mp4-formats "$pure|media-core" --no-default-features --features av2
+          # Capture data may name TS spans. Demux state belongs to the client.
+          check_deps yams-net "$hosts|$center|$analyzers|$endpoints|[a-z0-9-]+-adapter" --no-default-features --features mpegts-lineage
+          cargo test --target-dir "$MIN_TARGET" -p client-utils --no-default-features --features mpegts-tap --lib
           check_deps webrtc-proto 'tracing|observability|[a-z0-9-]+-adapter'
           check_deps rtp-session 'codec-[a-z0-9-]+|tracing|observability|sdp-formats'
           check_deps rist-proto 'codec-[a-z0-9-]+|tracing|observability|sdp-formats'

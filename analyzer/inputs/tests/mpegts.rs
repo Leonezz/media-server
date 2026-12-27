@@ -1,6 +1,9 @@
 //! Integration tests for MPEG-TS (188B) and M2TS (192B) ingestion, WireInspect,
 //! multi-packet AVC/HEVC/Opus/AAC/MP3/AC-3 indexing, RTP MP2T grafting, and lineage.
 
+#[path = "mpegts/vvc_fixture.rs"]
+mod vvc_fixture;
+
 use std::num::NonZeroU32;
 
 use analyzer_inputs::{
@@ -803,4 +806,312 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
         vec![0, 1, 2],
         "consecutive non-packet discontinuities must increment epoch monotonically (0 -> 1 -> 2)"
     );
+}
+
+#[test]
+fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
+    use analyzer_inputs::{
+        TrackCapabilityReason, codecs,
+        ingest::{elementary::assemblies, mpegts::vvc_source},
+        record_preview_compatible,
+    };
+    use mpegts_formats::{PesHeader, TS_204_PACKET_LEN, Ts204Packet};
+    use vvc_fixture::*;
+
+    let raw = crossing();
+    for stride in [TS_PACKET_LEN, M2TS_PACKET_LEN, TS_204_PACKET_LEN] {
+        let mut wire = BytesMut::new();
+        for (i, bytes) in raw.as_chunks::<TS_PACKET_LEN>().0.iter().enumerate() {
+            let packet = TsPacket::decode_exact(Bytes::copy_from_slice(bytes)).unwrap();
+            match stride {
+                M2TS_PACKET_LEN => M2tsPacket {
+                    copy_permission_indicator: 0,
+                    arrival_time_stamp: i as u32 * 1000,
+                    packet,
+                }
+                .encode(&mut ByteWriter::new(&mut wire))
+                .unwrap(),
+                TS_204_PACKET_LEN => Ts204Packet { packet }
+                    .encode(&mut ByteWriter::new(&mut wire))
+                    .unwrap(),
+                _ => wire.extend_from_slice(bytes),
+            }
+        }
+        let s = Inputs::from_bytes("crossing.ts", wire.freeze(), None).unwrap();
+        let track = &s.tracks[0];
+        assert_eq!(track.codec, codecs::VVC);
+        assert_eq!(track.width.zip(track.height), Some((128, 96)));
+        assert_eq!(
+            track.source_track_id,
+            Some(mpegts_adapter::DEFAULT_VIDEO_PID.into())
+        );
+        assert_eq!(s.indexed_samples(track.id), 3);
+        assert_eq!(s.packets.len(), raw.len() / TS_PACKET_LEN);
+        assert_eq!(s.frames.len(), 4);
+        let caps = s.track_capabilities(track.id).unwrap();
+        assert!(caps.discovered && caps.demux_supported && caps.indexed && caps.syntax_inspectable);
+        assert!(!caps.preview_compatible);
+        assert_eq!(
+            caps.reason,
+            Some(TrackCapabilityReason::NoPreviewDecoder { codec: codecs::VVC })
+        );
+        let cfg = &s.frames[0];
+        assert!(cfg.payload_range.is_empty());
+        assert_eq!(cfg.kind, FrameKind::Config);
+        let first = &s.frames[1];
+        let second = &s.frames[2];
+        let third = &s.frames[3];
+        let au = vvc_source(&s, first.id).unwrap();
+        let b = vvc_source(&s, second.id).unwrap();
+        assert_eq!(first.kind, FrameKind::VideoKey);
+        assert_eq!(second.kind, FrameKind::VideoDelta);
+        assert_eq!(first.cts_ms, 10);
+        assert_eq!(second.cts_ms, -5);
+        assert_eq!((au.pts_ticks_rel, au.dts_ticks_rel), (900, 0));
+        assert_eq!((b.pts_ticks_rel, b.dts_ticks_rel), (3900, 4350));
+        assert_eq!(s.decode_time_us(first.id), Some(0));
+        assert_eq!(s.frame_time(first.id).unwrap().ticks, BASE);
+        assert_eq!(s.frame_time(second.id).unwrap().elapsed_ticks, 3900);
+        assert_eq!(au.pes[0].header.ranges.len(), 2);
+        assert_eq!(au.pes[0].au_range, 0..CUT);
+        assert_eq!(au.pes[1].au_range, CUT..FIRST_END);
+        assert_eq!(au.pes[1].pes_range, 0..FIRST_END - CUT);
+        assert_eq!(b.pes[0].pes_range, FIRST_END - CUT..SECOND_END - CUT);
+        assert_eq!(au.pes[1].header.ranges, b.pes[0].header.ranges);
+        assert_eq!(vvc_source(&s, third.id).unwrap().pes[0].dts, None);
+        assert_eq!(s.packets[2].frame_id, Some(first.id));
+        assert!(s.packets[3].all_frame_ids().next().is_none());
+        let shared = s.packet(au.pes[1].header.packet.unwrap()).unwrap();
+        assert!(shared.all_frame_ids().any(|id| id == first.id));
+        assert!(shared.all_frame_ids().any(|id| id == second.id));
+        let hinted = s.resolve_lineage_for(EntityAnchor::Packet(shared.id), Some(first.id));
+        assert_eq!(hinted.slots[1].active_idx, 1);
+        let hinted = s.resolve_lineage_for(EntityAnchor::Packet(shared.id), Some(second.id));
+        assert_eq!(hinted.slots[1].active_idx, 0);
+
+        for (f, raw_au) in [
+            (first, &VTM[..FIRST_END]),
+            (second, &VTM[FIRST_END..SECOND_END]),
+            (third, &VTM[SECOND_END..]),
+        ] {
+            let source = vvc_source(&s, f.id).unwrap();
+            assert!(!record_preview_compatible(&s, f));
+            assert_eq!(s.sample_binding(f).configuration, Some(cfg.id));
+            assert_eq!(s.sample_bytes(f, raw_au.len()).unwrap().as_ref(), raw_au);
+            assert!(s.sample_bytes(f, raw_au.len() - 1).is_err());
+            assert!(
+                s.frame_spans(f.id)
+                    .map(|span| span.range)
+                    .eq(s.sample_ranges(f).iter().cloned())
+            );
+            let stack = s.resolve_lineage(EntityAnchor::Frame(f.id));
+            assert!(stack.slots.iter().map(|slot| slot.role).eq([
+                LayerRole::Transport,
+                LayerRole::Container,
+                LayerRole::Frame,
+                LayerRole::CodecUnit,
+            ]));
+            let view = inspect_lineage_node(&s, stack.slots[2].active_node().unwrap()).unwrap();
+            assert_eq!(view.target, targets::ANNEX_B);
+            assert!(view.error_message.is_none(), "{:?}", view.error_message);
+            assert_eq!(view.raw_bytes.as_ref(), raw_au);
+            assert_eq!(stack.slots[1].siblings.len(), source.pes.len());
+            for (part, node) in source.pes.iter().zip(&stack.slots[1].siblings) {
+                let view = inspect_lineage_node(&s, node).unwrap();
+                assert!(view.error_message.is_none(), "{:?}", view.error_message);
+                assert_eq!(view.target, targets::MPEGTS_PES_HEADER);
+                assert_eq!(
+                    view.tree.find_by_path("pts").unwrap().span.byte_range(),
+                    9..14
+                );
+                let header = PesHeader::decode_exact(view.raw_bytes).unwrap();
+                assert_eq!(header.pts.map(|v| v.get()), part.pts);
+                assert_eq!(header.dts.map(|v| v.get()), part.dts);
+                let sub = s.sub_unit(node.sub_unit_id.unwrap()).unwrap();
+                assert_eq!(s.unit_ranges(sub), part.header.ranges);
+                let nested = s.resolve_lineage(EntityAnchor::SubUnit(sub.id));
+                assert_eq!(
+                    nested.active_node().unwrap().target,
+                    targets::MPEGTS_PES_HEADER
+                );
+                if part.dts.is_some() {
+                    assert_eq!(
+                        view.tree.find_by_path("dts").unwrap().span.byte_range(),
+                        14..19
+                    );
+                }
+            }
+            assert_eq!(stack.slots[3].siblings.len(), source.nals.len());
+            for (nal, node) in source.nals.iter().zip(&stack.slots[3].siblings) {
+                let sub = s.sub_unit(node.sub_unit_id.unwrap()).unwrap();
+                let nested = s.resolve_lineage(EntityAnchor::SubUnit(sub.id));
+                let view = inspect_lineage_node(&s, nested.active_node().unwrap()).unwrap();
+                assert_eq!(view.target, targets::VVC_NALU);
+                assert!(view.error_message.is_none(), "{:?}", view.error_message);
+                assert_eq!(view.raw_bytes.as_ref(), &raw_au[nal.nal_range.clone()]);
+                assert_eq!(
+                    view.tree
+                        .find_by_path("nal_unit_type")
+                        .unwrap()
+                        .span
+                        .byte_range(),
+                    1..2
+                );
+                assert_eq!(
+                    s.source
+                        .gather_bytes(s.unit_ranges(sub), raw_au.len())
+                        .unwrap(),
+                    view.raw_bytes
+                );
+            }
+        }
+        let index = assemblies(&s).unwrap();
+        assert_eq!(index.frames().len(), 3);
+        let idr = &s.sub_units[index.frames()[0].coded.start];
+        let parts = s.unit_ranges(idr);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            s.source.gather_bytes(parts, 116).unwrap().as_ref(),
+            &VTM[190..306]
+        );
+        let action = s.presentation().action_for_unit(idr.id).unwrap();
+        assert!(
+            s.action_spans(action.id)
+                .map(|span| span.range)
+                .eq(parts.iter().cloned())
+        );
+    }
+}
+
+#[test]
+fn vvc_ts_redundant_aud_and_sets_stay_physical_but_bind_only_the_selected_sets() {
+    use analyzer_inputs::ingest::{elementary::assemblies, mpegts::vvc_source};
+    use vvc_fixture::*;
+    let mut outer = VTM[..144].to_vec();
+    outer[6] = 0xa8;
+    let raw = [&[0, 0][..], &outer, &VTM[..FIRST_END], &[0, 0, 0]].concat();
+    let ts = transport(
+        mpegts_formats::stream_type::VVC,
+        &[(&raw[..60], Some(BASE), None), (&raw[60..], None, None)],
+    );
+    let s = Inputs::from_bytes("redundant.ts", ts.into(), None).unwrap();
+    let picture = &assemblies(&s).unwrap().frames()[0];
+    let frame = s.frame(picture.record).unwrap();
+    let au = vvc_source(&s, frame.id).unwrap();
+    assert_eq!(s.sample_bytes(frame, raw.len()).unwrap().as_ref(), &raw);
+    assert_eq!(picture.group.len(), 10);
+    assert!(au.nals[..3].iter().all(|nal| nal.unit_index.is_none()));
+    assert!(
+        au.nals[3..]
+            .iter()
+            .map(|n| n.unit_index)
+            .eq((0..7).map(Some))
+    );
+    assert_eq!(au.nals[0].packet.start, 2);
+    assert_eq!(au.nals[9].packet.end, raw.len());
+    assert_eq!(au.nals[9].nal_range.end, raw.len() - 3);
+    let duplicate = &s.sub_units[picture.group.start + 1];
+    let active = &s.sub_units[picture.group.start + 4];
+    assert_ne!(s.unit_ranges(duplicate), s.unit_ranges(active));
+    assert_eq!(s.unit_ranges(duplicate).len(), 2);
+    // The synthetic track configuration has no wire bytes. Follow the
+    // picture's actual binding to its in-band parameter declarations.
+    let graph = s.presentation();
+    let action = graph
+        .action_for_unit(s.sub_units[picture.coded.start].id)
+        .unwrap();
+    let config = graph.configuration(action.configuration.unwrap()).unwrap();
+    assert_eq!(config.units[0], active.id);
+    assert!(!config.units.contains(&duplicate.id));
+    let config_stack = s.resolve_lineage(EntityAnchor::TrackConfig(frame.track_id));
+    assert_eq!(
+        config_stack.active_node().unwrap().sub_unit_id,
+        Some(active.id)
+    );
+}
+
+#[test]
+fn vvc_temporal_subset_and_missing_au_time_are_never_delivered_as_standalone_video() {
+    use mpegts_formats::stream_type;
+    use vvc_fixture::*;
+    for (kind, data, pts) in [
+        (
+            stream_type::VVC_TEMPORAL_SUBSET,
+            &VTM[..FIRST_END],
+            Some(BASE),
+        ),
+        (stream_type::VVC, &VTM[..SECOND_END], Some(BASE)),
+        (stream_type::VVC, &VTM[..FIRST_END], None),
+    ] {
+        let raw = transport(kind, &[(data, pts, None)]);
+        let error = Inputs::from_bytes("unsupported.ts", raw.into(), None).unwrap_err();
+        assert!(
+            matches!(error, analyzer_inputs::AnalyzerError::Container(_)),
+            "{error:?}"
+        );
+        assert!(std::error::Error::source(&error).is_some());
+    }
+}
+
+#[test]
+fn vvc_ts_keeps_wrapped_wire_ticks_distinct_from_elapsed_pts() {
+    use mpegts_formats::{TIMESTAMP_33_MAX, stream_type};
+    use vvc_fixture::*;
+    let first = TIMESTAMP_33_MAX - 1_999;
+    let raw = transport(
+        stream_type::VVC,
+        &[
+            (&VTM[..FIRST_END], Some(first), None),
+            (&VTM[FIRST_END..SECOND_END], Some(1_000), None),
+        ],
+    );
+    let s = Inputs::from_bytes("wrap.ts", raw.into(), None).unwrap();
+    let pts: Vec<_> = s
+        .frames
+        .iter()
+        .filter(|frame| frame.kind != FrameKind::Config)
+        .map(|f| {
+            let time = s.frame_time(f.id).unwrap();
+            (time.ticks, time.elapsed_ticks, time.denominator)
+        })
+        .collect();
+    assert_eq!(pts, [(first, 0, 90_000), (1_000, 3_000, 90_000)]);
+}
+
+#[test]
+fn vvc_epoch_tracks_video_recovery_without_losing_parameter_sources_or_marking_the_idr_damaged() {
+    use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
+    use vvc_fixture::*;
+    for (raw, epoch) in [
+        (unrelated_pmt_gap(), 0),
+        (unrelated_audio_gap(), 0),
+        (recovered(), 1),
+    ] {
+        let session = Inputs::from_bytes("cc.ts", raw.into(), None).unwrap();
+        let pictures = assemblies(&session).unwrap().frames();
+        assert_eq!(pictures.len(), 3);
+        let params = |picture: &analyzer_inputs::ingest::elementary::FrameAssembly| {
+            let FrameSyntax::Vvc { parameters, .. } = &picture.syntax else {
+                panic!()
+            };
+            parameters.clone().unwrap()
+        };
+        let active = params(&pictures[0]);
+        for picture in pictures {
+            let frame = session.frame(picture.record).unwrap();
+            assert_eq!(params(picture), active);
+            assert_eq!(session.sample_binding(frame).discontinuity, Some(epoch));
+            assert!(!frame.is_corrupted && !frame.is_error_propagated);
+        }
+        let key = session.frame(pictures[0].record).unwrap();
+        assert_eq!(key.kind, FrameKind::VideoKey);
+        assert_eq!(
+            session.sample_bytes(key, FIRST_END).unwrap().as_ref(),
+            &VTM[..FIRST_END]
+        );
+        assert_eq!(
+            session.frame_time(key.id).unwrap().ticks,
+            BASE + epoch * 3_000
+        );
+    }
 }

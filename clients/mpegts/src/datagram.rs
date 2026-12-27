@@ -101,7 +101,7 @@ impl DatagramTsDelivery {
             }
             delivery.offer(item)?;
         }
-        if self.video_track != Some(false) && self.demux.has_pending_discontinuity() {
+        if self.video_track != Some(false) && self.demux.take_video_discontinuity() {
             delivery.require_video_keyframe();
         }
         Ok(true)
