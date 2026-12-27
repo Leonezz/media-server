@@ -69,6 +69,158 @@ fn a_one_byte_coded_frame_keeps_time_without_inventing_symbols() {
     }
 }
 
+fn player() -> PlayoutDecoder {
+    PlayoutDecoder::new(&OpusHead::mono_48k(0)).unwrap()
+}
+
+#[test]
+fn playout_requires_a_trusted_duration_and_never_substitutes_malformed_input() {
+    for n in [0, 1, 119, 121, 5761, 5880, u32::MAX] {
+        assert!(LostDuration::try_from(n).is_err());
+    }
+    let mut decoder = player();
+    for n in [120, 360, 5760] {
+        let lost = decoder.lost(n.try_into().unwrap(), &mut || false).unwrap();
+        assert_eq!(lost.samples, vec![0.; n as usize]);
+        assert_eq!(
+            lost.gaps,
+            [PlayoutGap {
+                stream: 0,
+                samples: 0..n as usize,
+                source: GapSource::LostPacket,
+                concealment: None
+            }]
+        );
+    }
+    let input = Bytes::from_static(NARROW);
+    let first = decoder.decode(input.clone(), &mut || false).unwrap();
+    assert_eq!(
+        first.samples,
+        mono().decode_pcm(input.clone()).unwrap().samples
+    );
+    assert!(first.gaps.is_empty());
+    for invalid in [Bytes::new(), Bytes::from_static(&[0x03])] {
+        assert!(matches!(
+            decoder.decode(invalid, &mut || false),
+            Err(DecodeError::Packet(_))
+        ));
+    }
+    let gap = decoder
+        .lost(480.try_into().unwrap(), &mut || false)
+        .unwrap();
+    assert!(gap.gaps[0].concealment.is_some());
+    assert!(gap.samples.iter().any(|&v| v != 0.));
+    let reset = decoder.decode(input, &mut || false).unwrap();
+    assert_eq!(reset.samples, first.samples);
+    let short = decoder
+        .decode(Bytes::from_static(&[0, 1]), &mut || false)
+        .unwrap();
+    assert_eq!(
+        short.gaps,
+        [PlayoutGap {
+            stream: 0,
+            samples: 0..480,
+            source: GapSource::ShortFrame {
+                toc_offset: 0,
+                index: 0,
+                byte_offset: 1
+            },
+            concealment: None,
+        }]
+    );
+    assert_eq!(short.samples, [0.; 480]);
+    let empty = decoder
+        .decode(Bytes::from_static(&[0]), &mut || false)
+        .unwrap();
+    assert!(empty.gaps[0].concealment.is_none());
+}
+
+#[test]
+fn an_empty_middle_frame_keeps_both_real_neighbors_and_the_inspection_unchanged() {
+    // Three 10 ms frames, VBR, with no coded payload for the middle one.
+    let mut bytes = vec![0x03, 0x83, (NARROW.len() - 1) as u8, 0];
+    bytes.extend_from_slice(&NARROW[1..]);
+    bytes.extend_from_slice(&NARROW[1..]);
+    let bytes = Bytes::from(bytes);
+    let mut regular = mono();
+    let measured = regular.decode_pcm(bytes.clone()).unwrap();
+    let mut decoder = player();
+    let report = decoder
+        .decoder()
+        .inspect(bytes.clone(), InspectOptions::default());
+    let output = decoder.decode(bytes.clone(), &mut || false).unwrap();
+    assert_eq!(measured.samples, report.parsed.unwrap().samples);
+    assert_eq!(measured.gaps(), std::slice::from_ref(&(480..960)));
+    assert!(measured.samples[480..960].iter().all(|&v| v == 0.));
+    assert_eq!(output.gaps.len(), 1);
+    let gap = &output.gaps[0];
+    assert_eq!(
+        gap.source,
+        GapSource::EmptyFrame {
+            toc_offset: 0,
+            index: 1
+        }
+    );
+    assert_eq!(gap.samples, 480..960);
+    assert_eq!(gap.concealment.as_ref().unwrap().samples.start, 480);
+    assert_eq!(output.samples.len(), 1440);
+    assert_eq!(output.samples[..480], measured.samples[..480]);
+    assert_eq!(output.samples[960..], measured.samples[960..]);
+    assert_ne!(output.samples[480..960], measured.samples[480..960]);
+    assert_eq!(
+        decoder
+            .decoder()
+            .inspect(bytes.clone(), InspectOptions::default())
+            .parsed
+            .unwrap(),
+        regular.decode(bytes).unwrap()
+    );
+}
+
+#[test]
+fn late_cancellation_rolls_back_predictors_and_the_remaining_concealment_budget() {
+    let input = Bytes::from_static(NARROW);
+    let start = || {
+        let mut d = player();
+        d.decode(input.clone(), &mut || false).unwrap();
+        d
+    };
+    let lost = LostDuration::try_from(120).unwrap();
+    for erased in [false, true] {
+        let step = |d: &mut PlayoutDecoder, stop: &mut dyn FnMut() -> bool| {
+            if erased {
+                d.lost(lost, stop)
+            } else {
+                d.decode(input.clone(), stop)
+            }
+        };
+        let mut calls = 0;
+        step(&mut start(), &mut || {
+            calls += 1;
+            false
+        })
+        .unwrap();
+        let mut actual = start();
+        let mut reference = start();
+        let result = step(&mut actual, &mut || {
+            calls -= 1;
+            calls == 0
+        });
+        assert!(matches!(result, Err(DecodeError::Cancelled)));
+        let next = |d: &mut PlayoutDecoder| {
+            d.decoder()
+                .inspect(input.clone(), InspectOptions::default())
+                .parsed
+                .unwrap()
+        };
+        assert_eq!(next(&mut actual), next(&mut reference));
+        let a = actual.lost(lost, &mut || false).unwrap();
+        let b = reference.lost(lost, &mut || false).unwrap();
+        assert_eq!(a.samples, b.samples);
+        assert_eq!(a.gaps, b.gaps);
+    }
+}
+
 #[test]
 fn trailing_redundancy_keeps_the_celt_overlap_on_a_switch_to_hybrid() {
     // Two-byte trailing redundancy. Anchors are measured with libopus float.
@@ -176,6 +328,123 @@ fn acn_projection_and_explicit_channel_maps_use_the_declared_gain_and_order() {
             }
         }
     }
+}
+
+#[test]
+fn concealed_components_are_projected_once_and_healthy_channels_do_not_change() {
+    use ChannelMapEntry::{DecodedChannel as Index, Silence};
+    let streams = NonZeroU8::new(2).unwrap();
+    let maps = [
+        OpusChannelMapping::Family255Discrete {
+            stream_count: streams,
+            coupled_count: 0,
+            mapping: vec![Index(1), Silence, Index(0), Index(1)],
+        },
+        OpusChannelMapping::Family3ProjectionAmbisonics {
+            layout: AmbisonicsLayout {
+                order: 1,
+                non_diegetic_stereo: false,
+            },
+            stream_count: streams,
+            coupled_count: 0,
+            demixing_matrix_q15: vec![16384, 0, -16384, 8192, 0, 16384, 16384, 8192],
+        },
+        OpusChannelMapping::Family255Discrete {
+            stream_count: streams,
+            coupled_count: 0,
+            mapping: vec![Index(0); 4],
+        },
+    ];
+    for mapping in maps {
+        let head = mapped(mapping);
+        let mut mixed = PlayoutDecoder::new(&head).unwrap();
+        let mut control = Decoder::new(&head).unwrap();
+        let mut a = mono();
+        let mut b = player();
+        let routed = mixed.decoder().stream_outputs(1, None).next().is_some();
+        for second in [HYBRID, &[HYBRID[0]][..], HYBRID] {
+            let packet = pair(second);
+            let full = mixed.decode(packet.clone(), &mut || false).unwrap();
+            let measured = control.decode_pcm(packet).unwrap();
+            let first = a.decode_pcm(Bytes::from_static(NARROW)).unwrap().samples;
+            let second = b
+                .decode(Bytes::copy_from_slice(second), &mut || false)
+                .unwrap();
+            if second.gaps.is_empty() || !routed {
+                assert!(full.gaps.is_empty());
+                assert_eq!(full.samples, measured.samples);
+                continue;
+            }
+            assert_eq!(full.gaps.len(), 1);
+            let gap = &full.gaps[0];
+            assert_eq!(gap.stream, 1);
+            assert_eq!(
+                gap.source,
+                GapSource::EmptyFrame {
+                    toc_offset: NARROW.len() + 1,
+                    index: 0
+                }
+            );
+            assert_eq!(gap.concealment, second.gaps[0].concealment);
+            assert_ne!(full.samples, measured.samples);
+            for (i, row) in full.samples.as_chunks::<4>().0.iter().enumerate() {
+                let a = first[i];
+                let b = second.samples[i];
+                let expected = if head.channel_mapping.family() == 3 {
+                    [a * 0.5, b * 0.5, (b - a) * 0.5, (a + b) * 0.25]
+                } else {
+                    [b, 0., a, b]
+                };
+                for (ch, &sample) in row.iter().enumerate() {
+                    if !mixed.decoder().stream_outputs(1, None).any(|o| o == ch) {
+                        assert_eq!(sample, measured.samples[i * 4 + ch]);
+                    }
+                    assert!((sample - expected[ch] * 10_f32.powf(-6. / 20.)).abs() < 1e-7);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rejected_second_stream_cannot_seed_concealment_and_a_new_layout_starts_cold() {
+    let head = mapped(OpusChannelMapping::Family255Discrete {
+        stream_count: NonZeroU8::new(2).unwrap(),
+        coupled_count: 0,
+        mapping: vec![ChannelMapEntry::DecodedChannel(0); 4],
+    });
+    let mut decoder = PlayoutDecoder::new(&head).unwrap();
+    assert!(
+        decoder
+            .decode(pair(&[0xf8, 0xff, 0xfe]), &mut || false)
+            .is_err()
+    );
+    let duration = LostDuration::try_from(480).unwrap();
+    let absent = decoder.lost(duration, &mut || false).unwrap();
+    assert_eq!(absent.gaps.len(), 1);
+    assert!(absent.gaps[0].concealment.is_none());
+    decoder.decode(pair(NARROW), &mut || false).unwrap();
+    let warm = decoder.lost(duration, &mut || false).unwrap();
+    assert_eq!(warm.gaps.len(), 1);
+    assert!(warm.gaps[0].concealment.is_some());
+    let mut stereo = PlayoutDecoder::new(&OpusHead::stereo_48k(0)).unwrap();
+    let empty = stereo.lost(duration, &mut || false).unwrap();
+    assert_eq!(empty.samples, [0.; 960]);
+    assert!(empty.gaps[0].concealment.is_none());
+    stereo
+        .decode(Bytes::from_static(NARROW), &mut || false)
+        .unwrap();
+    let mono_toc = stereo.lost(duration, &mut || false).unwrap();
+    assert_eq!(mono_toc.samples.len(), 960);
+    assert!(mono_toc.samples.iter().any(|&v| v != 0.));
+    assert!(
+        mono_toc
+            .samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|row| row[0] == row[1])
+    );
 }
 
 #[test]
