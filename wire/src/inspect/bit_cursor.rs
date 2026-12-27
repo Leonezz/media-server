@@ -60,6 +60,16 @@ pub trait BitCursor: BitRead {
         self.read_signed(count)
     }
 
+    #[inline]
+    fn unary(&mut self, _field: FieldSpec, max: u32) -> WireCodecResult<u32> {
+        self.read_unary(max)
+    }
+
+    #[inline]
+    fn signed_rice(&mut self, _field: FieldSpec, parameter: u8) -> WireCodecResult<i32> {
+        self.read_signed_rice(parameter)
+    }
+
     #[inline(always)]
     fn ue(&mut self, _field: FieldSpec) -> WireCodecResult<u64> {
         self.read_ue()

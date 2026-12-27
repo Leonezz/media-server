@@ -103,6 +103,36 @@ pub trait BitRead {
         Ok(())
     }
 
+    /// Count zero bits up to the terminating one. If the limit is crossed,
+    /// stop at the first impossible zero without reading a following field.
+    fn read_unary(&mut self, max: u32) -> WireCodecResult<u32> {
+        let mut count = 0;
+        while !self.read_bit()? {
+            if count == max {
+                return Err(unary_overflow(max));
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Signed 32-bit Rice code with an unsigned unary quotient and a
+    /// fixed-width remainder, folded as 0, -1, 1, -2, 2, ... (RFC 9639 §9.2.7.2).
+    /// A format may further restrict the range of the decoded integer.
+    fn read_signed_rice(&mut self, parameter: u8) -> WireCodecResult<i32> {
+        let k = u32::from(parameter);
+        if k >= u32::BITS {
+            return Err(WireCodecError::InvalidBitCount {
+                count: k,
+                max: u32::BITS - 1,
+            });
+        }
+        let quotient = self.read_unary(u32::MAX >> k)?;
+        let remainder = self.read_u32(k)?;
+        let folded = (quotient << k) | remainder;
+        Ok(((folded >> 1) as i32) ^ -((folded & 1) as i32))
+    }
+
     /// ITU-T H.264 / H.265 unsigned Exp-Golomb `ue(v)` (`0..=u64::MAX - 1`).
     fn read_ue(&mut self) -> WireCodecResult<u64> {
         let mut leading_zeros = 0u32;
@@ -195,6 +225,36 @@ pub trait BitRead {
     }
 }
 
+fn unary_overflow(max: u32) -> WireCodecError {
+    WireCodecError::ValueOutOfRange {
+        value: u64::from(max) + 1,
+        min: 0,
+        max: max.into(),
+    }
+}
+
+/// The owned and borrowed MSB readers can skip a whole zero byte at
+/// once. Keep the same failure position as the bit-at-a-time fallback.
+pub(crate) fn read_msb_unary(data: &[u8], pos: &mut usize, max: u32) -> WireCodecResult<u32> {
+    let mut count = 0;
+    while let Some(&byte) = data.get(*pos >> 3) {
+        let offset = (*pos & 7) as u32;
+        let left = u8::BITS - offset;
+        let zeros = (byte << offset).leading_zeros().min(left);
+        if zeros > max - count {
+            *pos += (max - count) as usize + 1;
+            return Err(unary_overflow(max));
+        }
+        *pos += zeros as usize;
+        count += zeros;
+        if zeros < left {
+            *pos += 1;
+            return Ok(count);
+        }
+    }
+    Err(WireCodecError::eof_bits(1, 0))
+}
+
 /// MSB-first (big-endian bit order) reader over `&[u8]` — used by H.264, HEVC, VP9, AV1, AAC.
 #[derive(Debug, Clone)]
 pub struct MsbBitReader<'a> {
@@ -231,6 +291,11 @@ impl<'a> MsbBitReader<'a> {
 }
 
 impl<'a> BitRead for MsbBitReader<'a> {
+    #[inline]
+    fn read_unary(&mut self, max: u32) -> WireCodecResult<u32> {
+        read_msb_unary(self.data, &mut self.bit_pos, max)
+    }
+
     #[inline]
     fn read_bit(&mut self) -> WireCodecResult<bool> {
         let rem = self.remaining_bits();

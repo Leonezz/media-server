@@ -33,6 +33,11 @@ impl<B: AsRef<[u8]>> OwnedMsbBitReader<B> {
 
 impl<B: AsRef<[u8]>> BitRead for OwnedMsbBitReader<B> {
     #[inline]
+    fn read_unary(&mut self, max: u32) -> WireCodecResult<u32> {
+        crate::bit_reader::read_msb_unary(self.buf.as_ref(), &mut self.bit_pos, max)
+    }
+
+    #[inline]
     fn read_bit(&mut self) -> WireCodecResult<bool> {
         let slice = self.buf.as_ref();
         let total = slice.len().saturating_mul(8);
