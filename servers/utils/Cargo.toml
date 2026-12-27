@@ -12,11 +12,10 @@ crate-type = ["lib"]
 [features]
 default = ["tcp-server", "tls-server"]
 playback = ["dep:stream-center"]
-tcp-server = ["tokio/net", "tokio/rt", "tokio/macros", "dep:tokio-util", "dep:tracing", "dep:libc"]
+tcp-server = ["tokio/io-util", "tokio/net", "tokio/rt", "tokio/macros", "dep:tokio-util", "dep:tracing", "dep:libc"]
 tls-server = [
     "tcp-server",
     "tokio/fs",
-    "tokio/io-util",
     "dep:arc-swap",
     "dep:dimpl",
     "dep:p256",

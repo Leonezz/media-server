@@ -20,7 +20,7 @@ use stream_center::{
     test_support::{self, StreamCenterEvent},
 };
 use stream_types::StreamIdentifier;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio_util::{bytes::Bytes, codec::Framed};
 use wire_codec::{WireDecode, WireEncode};
 

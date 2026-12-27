@@ -5,6 +5,7 @@ use rtp_session::clock::ClockAnchor;
 use server_utils::auth::AdmissionService;
 use server_utils::auth::{AuthorizedRequest, DescribeIntent, PublishIntent};
 use server_utils::playback::{LiveSubscription, Playback, SourceLease};
+use server_utils::tcp::OutboundWriter;
 use stream_center::{
     control::StreamControl,
     errors::StreamCenterResult,
@@ -13,7 +14,7 @@ use stream_center::{
     stream_center::StreamCenterHandle,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf},
     net::TcpStream,
 };
 use utils::random::uniform_random_f64;
@@ -101,7 +102,7 @@ pub struct RtspSession<IO = TcpStream> {
     center: StreamCenterHandle,
     playback: Playback,
     reader: ReadHalf<IO>,
-    writer: WriteHalf<IO>,
+    writer: OutboundWriter<WriteHalf<IO>>,
     peer_addr: SocketAddr,
     engine: RtspServerEngine,
     role: ActiveRtspRole,
@@ -134,7 +135,7 @@ where
             center,
             playback: Playback::default(),
             reader,
-            writer,
+            writer: OutboundWriter::new(writer),
             peer_addr,
             engine,
             role: ActiveRtspRole::Idle,
@@ -292,7 +293,7 @@ where
                     }
                     Err(err) => return Err(err.into()),
                 },
-                res = self.writer.write(self.engine.out_buf()), if has_tcp_outbound => {
+                res = self.writer.commit_prefix(self.engine.out_buf()), if has_tcp_outbound => {
                     advance_tcp_write(&mut self.engine, res?)?;
                     write_deadline=None;
                 }
@@ -454,7 +455,7 @@ where
 
     async fn flush_tcp(&mut self) -> io::Result<()> {
         while self.engine.has_pending_outbound() {
-            let n = self.writer.write(self.engine.out_buf()).await?;
+            let n = self.writer.commit_prefix(self.engine.out_buf()).await?;
             advance_tcp_write(&mut self.engine, n)?;
         }
         self.writer.flush().await
