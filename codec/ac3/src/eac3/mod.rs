@@ -6,15 +6,18 @@ mod config;
 mod frame;
 mod mixing;
 mod packet;
-
-pub use packet::Eac3Packet;
+mod program;
 
 pub use bsi::EnhancedBitStreamInfo;
-pub use frame::{Eac3Frame, Eac3StreamType};
-
 pub use config::{Eac3Config, IndependentSubstream};
+pub use frame::{Eac3Frame, Eac3StreamType};
+pub use packet::Eac3Packet;
+pub use program::{Eac3Program, Eac3ProgramId, Eac3Route};
 
 use crate::Ac3Error;
+
+/// Both independent and per-programme dependent IDs occupy three bits.
+const SUBSTREAM_COUNT: u8 = 1 << 3;
 
 fn bitstream_id(value: u64) -> Result<u8, Ac3Error> {
     match value {

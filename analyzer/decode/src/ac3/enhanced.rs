@@ -81,6 +81,28 @@ fn probe(
         fields.push(("Declared data rate", format!("{} kb/s", c.data_rate_kbps())));
     }
     if p.frames().iter().any(|f| !f.is_primary()) {
+        for program in p.programs() {
+            // A mapping conflict in an unselected programme is useful evidence.
+            // It must not make primary-only monitoring fail.
+            let positions = match program.routes() {
+                Ok(routes) => routes
+                    .iter()
+                    .map(|r| r.channel.symbol())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Err(error) => error.to_string(),
+            };
+            fields.push((
+                "Programme layout",
+                format!(
+                    "ID {} · independent channels {} · dependent substreams {} · {}",
+                    program.id().get(),
+                    program.independent().channels(),
+                    program.dependents().len(),
+                    positions
+                ),
+            ));
+        }
         fields.push(("Other substreams", "Indexed, excluded from PCM".to_owned()));
     }
     if let Some(index) = bsi

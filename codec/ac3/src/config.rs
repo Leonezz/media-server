@@ -8,7 +8,6 @@ use crate::{Ac3Error, SAMPLES_PER_FRAME};
 
 // ETSI TS 102 366, tables 4.1, 4.3 and F.4.1, ordered by syntax index.
 pub(crate) const SAMPLE_RATES: [u32; 3] = [48_000, 44_100, 32_000];
-pub(crate) const FULL_BAND_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
 pub(crate) const KBPS: [u16; 19] = [
     32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
 ];
@@ -24,7 +23,7 @@ pub(crate) struct DecoderConfig {
 }
 impl DecoderConfig {
     pub const fn channels(self) -> u8 {
-        FULL_BAND_CHANNELS[self.acmod as usize] + self.lfeon as u8
+        crate::channel::channel_count(self.acmod, self.lfeon)
     }
 }
 

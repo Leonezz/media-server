@@ -203,10 +203,10 @@ fn stereo_matrix(layout: &ChannelLayout) -> Vec<[f32; 2]> {
             FrontLeft => [1., 0.],
             FrontRight => [0., 1.],
             FrontCenter => [SIDE; 2],
-            SideLeft | BackLeft | FrontLeftOfCenter | TopFrontLeft | TopBackLeft | TopSideLeft
-            | BottomFrontLeft => [SIDE, 0.],
-            SideRight | BackRight | FrontRightOfCenter | TopFrontRight | TopBackRight
-            | TopSideRight | BottomFrontRight => [0., SIDE],
+            WideLeft | SurroundDirectLeft | SideLeft | BackLeft | FrontLeftOfCenter
+            | TopFrontLeft | TopBackLeft | TopSideLeft | BottomFrontLeft => [SIDE, 0.],
+            WideRight | SurroundDirectRight | SideRight | BackRight | FrontRightOfCenter
+            | TopFrontRight | TopBackRight | TopSideRight | BottomFrontRight => [0., SIDE],
             BackCenter | TopCenter | TopFrontCenter | TopBackCenter | BottomFrontCenter => [0.5; 2],
             Lfe | Lfe2 | DualMonoLeft | DualMonoRight | Discrete(_) => [0.; 2],
         })
@@ -787,6 +787,19 @@ mod tests {
         assert_eq!((gains[0][1], gains[1][0]), (0., 0.));
         assert!((gains[0][0] - 0.5).abs() < 1e-6);
         assert!((gains[1][1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wide_and_direct_channels_retain_their_side_in_the_monitor() {
+        use Speaker::*;
+        let layout =
+            ChannelLayout::new([WideLeft, WideRight, SurroundDirectLeft, SurroundDirectRight]);
+        let gains = stereo_matrix(&layout);
+        for (i, label) in ["WL", "WR", "SDL", "SDR"].iter().enumerate() {
+            assert_eq!(layout.label(i), *label);
+            assert!((gains[i][i % 2] - 0.5).abs() < 1e-6);
+            assert_eq!(gains[i][1 - i % 2], 0.);
+        }
     }
 
     #[test]

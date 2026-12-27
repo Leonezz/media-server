@@ -1201,9 +1201,11 @@ AC-3 and E-AC-3 block and spectrum snapshots. Sample-clock continuity uses
 the source tick and caps rounding tolerance below half a packet.
 
 [E-AC-3](inputs/src/audio/eac3.rs) keeps an access unit's physical syncframes
-together. Count blocks in the primary independent service once. Additional
-services and dependent substreams are addressable for inspection but do not
-extend the clock or add channels to the primary PCM. The MP4 reader checks
+together. Count blocks in the primary independent service once. The
+[programme view](../codec/ac3/src/eac3/program.rs) scopes dependent IDs to
+their independent service. Inspection reports the speaker layout after
+channel replacement for each multiplexed programme. Extra substreams do
+not extend the clock or add channels to the primary PCM. The MP4 reader checks
 the signalled configuration and flags partial six-block samples. The raw
 reader can change block count without resetting decoder overlap.
 

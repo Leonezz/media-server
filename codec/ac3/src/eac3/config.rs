@@ -8,8 +8,8 @@ use wire_codec::{
 
 use super::bitstream_id;
 use crate::{
-    Ac3Error,
-    config::{FULL_BAND_CHANNELS, SAMPLE_RATES, checked},
+    Ac3Error, Eac3ChannelLocations,
+    config::{SAMPLE_RATES, checked},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -29,22 +29,6 @@ use crate::{
     semantics = "Annex F.6.2.14",
     doc = "Reserved zero bit in place of the channel location mask when there are no dependent substreams."
 )]
-#[wire_transient(
-    asvc,
-    semantics = "Annex F.6.2.7",
-    doc = "Distinguishes an associated service intended for mixing from a standalone main service."
-)]
-#[wire_transient(
-    num_dep_sub,
-    semantics = "Annex F.6.2.12",
-    doc = "Number of dependent substreams associated with the independent substream."
-)]
-#[wire_transient(
-    chan_loc,
-    semantics = "Annex F.6.2.13",
-    table = "Table F.6.1",
-    doc = "Mask of additional speaker positions beyond the standard 5.1 arrangement carried by dependent substreams."
-)]
 pub struct IndependentSubstream {
     /// Sampling frequency code of the independent substream.
     #[wire(semantics = "Annex F.6.2.4")]
@@ -52,7 +36,8 @@ pub struct IndependentSubstream {
     /// Bitstream identification value of the independent substream.
     #[wire(semantics = "Annex F.6.2.5")]
     pub bsid: u8,
-    #[wire(skip)]
+    /// Whether this service is associated with a main service.
+    #[wire(name = "asvc", semantics = "Annex F.6.2.7")]
     pub associated_service: bool,
     /// Audio service mode of the independent substream.
     #[wire(semantics = "Annex F.6.2.8")]
@@ -63,10 +48,12 @@ pub struct IndependentSubstream {
     /// Indicates a low-frequency effects channel in the independent substream.
     #[wire(semantics = "Annex F.6.2.10")]
     pub lfeon: bool,
-    #[wire(skip)]
+    /// Number of dependent substreams associated with the independent substream.
+    #[wire(name = "num_dep_sub", semantics = "Annex F.6.2.12")]
     pub dependent_substreams: u8,
-    #[wire(skip)]
-    pub channel_locations: Option<u16>,
+    /// Additional speaker positions beyond the standard 5.1 arrangement.
+    #[wire(name = "chan_loc", semantics = "Annex F.6.2.13", table = "Table F.6.1")]
+    pub channel_locations: Option<Eac3ChannelLocations>,
 }
 
 impl IndependentSubstream {
@@ -76,7 +63,7 @@ impl IndependentSubstream {
 
     /// Channels in this independent stream, before any dependent streams.
     pub const fn channels(&self) -> u8 {
-        FULL_BAND_CHANNELS[self.acmod as usize] + self.lfeon as u8
+        crate::channel::channel_count(self.acmod, self.lfeon)
     }
 
     pub const fn acmod(&self) -> u8 {
@@ -100,15 +87,16 @@ impl IndependentSubstream {
         let bsid = b.try_map_bits(f.bsid, 5, bitstream_id)?;
         let zero = |v: u64| checked("reserved", v as u8, 0);
         b.try_map_bits(f.reserved, 1, zero)?;
-        let associated_service = b.bit(f.asvc)?;
+        let associated_service = b.bit(f.associated_service)?;
         let bsmod = b.u8_bits(f.bsmod, 3)?;
         let acmod = b.u8_bits(f.acmod, 3)?;
         let lfeon = b.bit(f.lfeon)?;
         b.try_map_bits(f.reserved_2, 3, zero)?;
-        let dependent_substreams =
-            b.try_map_bits(f.num_dep_sub, 4, |v| checked("num_dep_sub", v as u8, 8))?;
+        let dependent_substreams = b.try_map_bits(f.dependent_substreams, 4, |v| {
+            checked("num_dep_sub", v as u8, super::SUBSTREAM_COUNT)
+        })?;
         let channel_locations = if dependent_substreams > 0 {
-            Some(b.u16_bits(f.chan_loc, 9)?)
+            Some(Eac3ChannelLocations::read(b, f.channel_locations)?)
         } else {
             b.try_map_bits(f.reserved_3, 1, zero)?;
             None
@@ -136,7 +124,7 @@ impl IndependentSubstream {
         b.write_bits(3, 0)?;
         b.write_bits(4, self.dependent_substreams.into())?;
         if let Some(loc) = self.channel_locations {
-            b.write_bits(9, loc.into())?;
+            b.write_bits(Eac3ChannelLocations::WIDTH, loc.bits().into())?;
         } else {
             b.write_bit(false);
         }

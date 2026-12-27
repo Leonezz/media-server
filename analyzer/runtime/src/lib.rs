@@ -147,6 +147,10 @@ fn wave_mask(layout: &ChannelLayout) -> u32 {
             Speaker::TopBackCenter => 0x10000,
             Speaker::TopBackRight => 0x20000,
             Speaker::Lfe2
+            | Speaker::WideLeft
+            | Speaker::WideRight
+            | Speaker::SurroundDirectLeft
+            | Speaker::SurroundDirectRight
             | Speaker::TopSideLeft
             | Speaker::TopSideRight
             | Speaker::BottomFrontCenter
@@ -370,11 +374,28 @@ mod tests {
         );
         for layout in [
             ChannelLayout::discrete(6),
+            ChannelLayout::new([
+                Speaker::FrontLeft,
+                Speaker::FrontRight,
+                Speaker::WideLeft,
+                Speaker::WideRight,
+                Speaker::SurroundDirectLeft,
+                Speaker::SurroundDirectRight,
+            ]),
             ChannelLayout::new([Speaker::DualMonoLeft, Speaker::DualMonoRight]),
             ChannelLayout::new([Speaker::FrontRight, Speaker::FrontLeft]),
         ] {
             pcm.layout = layout;
-            assert_eq!(&wave_bytes(&pcm, 1..3).unwrap()[40..44], &[0; 4]);
+            let discrete = wave_bytes(&pcm, 1..3).unwrap();
+            assert_eq!(&discrete[40..44], &[0; 4]);
+            let stride = pcm.layout.len();
+            assert_eq!(
+                &discrete[80..],
+                pcm.samples[stride..3 * stride]
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>()
+            );
         }
         pcm.samples.pop();
         assert!(wave_bytes(&pcm, 0..1).is_err());
