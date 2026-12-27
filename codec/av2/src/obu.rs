@@ -6,13 +6,14 @@ use std::fmt;
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     BitCursor, BitRead, ByteCursor, ByteReader, ByteWriter, ScopeSpec, StructSchema,
-    WireCodecError, WireDecode, WireEncode, WireFrame, WireInspect, WireSchema,
+    WireCodecError, WireDecode, WireEncode, WireFrame, WireInspect, WireInspectWith, WireSchema,
 };
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
+    content::Av2ContentInterpretation,
     errors::{Av2CodecError, Av2CodecResult},
-    frame::{Av2FrameHeaderPrefix, Av2MultiFrameHeader},
+    frame::{Av2FrameHeaderPrefix, Av2MultiFrameHeader, Av2ObuContexts},
     metadata::{Av2Metadata, MetadataBudget},
     msdo::Av2Msdo,
     seq::{Av2SequenceHeader, Av2SequenceHeaderPrefix},
@@ -139,6 +140,9 @@ enum PayloadInfo {
     /// Configuration, layer dependencies and coding tools.
     #[wire(rename = "sequence_header_obu")]
     Sequence(Box<Av2SequenceHeader>),
+    /// Presentation, colour, sampling and display clock for one embedded layer.
+    #[wire(rename = "content_interpretation_obu")]
+    Content(Av2ContentInterpretation),
     /// Frame boundary and association with parameter headers.
     FrameHeaderPrefix(Av2FrameHeaderPrefix),
     /// Short or grouped metadata including each unit's header and extent.
@@ -209,6 +213,14 @@ impl Av2Obu {
     pub const fn frame_header(&self) -> Option<&Av2FrameHeaderPrefix> {
         if let PayloadInfo::FrameHeaderPrefix(prefix) = &self.syntax {
             Some(prefix)
+        } else {
+            None
+        }
+    }
+    /// Signalled parameters only. Use the frame configuration for inheritance.
+    pub const fn content_interpretation(&self) -> Option<&Av2ContentInterpretation> {
+        if let PayloadInfo::Content(content) = &self.syntax {
+            Some(content)
         } else {
             None
         }
@@ -315,6 +327,10 @@ impl Av2Obu {
             Av2ObuType::SequenceHeader => {
                 Self::complete_payload(c, syntax.sequence, kind, Av2SequenceHeader::parse)
                     .map(|header| PayloadInfo::Sequence(Box::new(header)))
+            }
+            Av2ObuType::ContentInterpretation => {
+                Self::complete_payload(c, syntax.content, kind, Av2ContentInterpretation::parse)
+                    .map(PayloadInfo::Content)
             }
             Av2ObuType::MultiFrameHeader => {
                 Self::complete_payload(c, syntax.multi_frame, kind, Av2MultiFrameHeader::parse)
@@ -464,25 +480,51 @@ impl Av2Obu {
     }
 }
 
+impl Av2Obu {
+    // A contextual frame parser replaces the short prefix parser inside the
+    // same physical length boundary, so no bits appear in the tree twice.
+    pub(crate) fn decode_frame_with<C: ByteCursor, T>(
+        c: &mut C,
+        parse: impl FnOnce(&mut C::Sub, Av2ObuHeader) -> Av2CodecResult<(Av2FrameHeaderPrefix, T)>,
+    ) -> Av2CodecResult<(Self, T)> {
+        Self::decode_with(c, |payload, header, _| {
+            let (prefix, frame) = parse(payload, header)?;
+            Ok((PayloadInfo::FrameHeaderPrefix(prefix), frame))
+        })
+    }
+
+    fn decode_with<C: ByteCursor, T>(
+        c: &mut C,
+        parse: impl FnOnce(&mut C::Sub, Av2ObuHeader, usize) -> Av2CodecResult<(PayloadInfo, T)>,
+    ) -> Av2CodecResult<(Self, T)> {
+        let (length, size) = LengthEncoding::parse(c)?;
+        let f = Self::F;
+        let (raw, (header, (syntax, detail))) =
+            c.sub_bytes_with_raw(f.open_bitstream_unit, size, |obu| {
+                let header = obu.scope(f.header, Av2ObuHeader::decode_wire)?;
+                let info = parse(obu, header, size + length.as_slice().len())?;
+                Ok::<_, Av2CodecError>((header, info))
+            })?;
+        let payload = raw.slice(header.encoded_len()..);
+        let obu = Self {
+            length,
+            header,
+            payload,
+            syntax,
+        };
+        Ok((obu, detail))
+    }
+}
+
 impl WireInspect for Av2Obu {
     type Error = Av2CodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Av2CodecResult<Self> {
-        let (length, size) = LengthEncoding::parse(c)?;
-        let f = Self::F;
-        let (raw, (header, syntax)) = c.sub_bytes_with_raw(f.open_bitstream_unit, size, |obu| {
-            let header = obu.scope(f.header, Av2ObuHeader::decode_wire)?;
-            let info = Self::parse_payload(obu, header)?;
-            Ok::<_, Av2CodecError>((header, info))
+        let (obu, ()) = Self::decode_with(c, |payload, header, _| {
+            Ok((Self::parse_payload(payload, header)?, ()))
         })?;
-        let payload = raw.slice(header.encoded_len()..);
-        Ok(Self {
-            length,
-            header,
-            payload,
-            syntax,
-        })
+        Ok(obu)
     }
 }
 
@@ -539,11 +581,11 @@ impl Av2ObuStream {
     pub const MAX_METADATA_UNITS: usize = 16_384;
 }
 
-impl WireInspect for Av2ObuStream {
-    type Error = Av2CodecError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> Av2CodecResult<Self> {
+impl Av2ObuStream {
+    fn decode_records<C: ByteCursor>(
+        c: &mut C,
+        mut decode: impl FnMut(&mut C, usize, usize) -> Av2CodecResult<Av2Obu>,
+    ) -> Av2CodecResult<Self> {
         let mut obus = Vec::new();
         let mut metadata = MetadataBudget::default();
         let total = c.remaining();
@@ -556,7 +598,7 @@ impl WireInspect for Av2ObuStream {
                         max: Self::MAX_OBUS,
                     });
                 }
-                let obu = Av2Obu::decode_wire(record)?;
+                let obu = decode(record, index as usize, offset)?;
                 metadata.charge(&obu)?;
                 Ok(obu)
             });
@@ -565,6 +607,39 @@ impl WireInspect for Av2ObuStream {
             })?);
         }
         Ok(Self { obus })
+    }
+}
+
+impl WireInspect for Av2ObuStream {
+    type Error = Av2CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Av2CodecResult<Self> {
+        Self::decode_records(c, |record, _, _| Av2Obu::decode_wire(record))
+    }
+}
+
+impl<P: Av2ObuContexts> WireInspectWith<&mut P> for Av2ObuStream {
+    type Error = Av2CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, contexts: &mut P) -> Av2CodecResult<Self> {
+        Self::decode_records(c, |record, index, start| {
+            let (obu, missing) = Av2Obu::decode_with(record, |payload, header, len| {
+                if header.obu_type.is_frame()
+                    && let Some(ctx) = contexts.context(index, start..start + len)
+                {
+                    let (prefix, missing) = ctx.decode_payload(payload, header)?;
+                    Ok((PayloadInfo::FrameHeaderPrefix(prefix), missing))
+                } else {
+                    Ok((Av2Obu::parse_payload(payload, header)?, false))
+                }
+            })?;
+            if missing {
+                contexts.missing_history(index, start..start + obu.encoded_len());
+            }
+            Ok(obu)
+        })
     }
 }
 

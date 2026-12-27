@@ -1781,18 +1781,18 @@ fn conflicting_external_sequences_cannot_be_selected_by_an_optional_copy() {
 }
 
 #[test]
-fn unresolved_parameter_obus_cannot_certify_a_random_access_point() {
-    for kind in [
-        Kind::OperatingPointSet,
-        Kind::BufferRemovalTiming,
-        Kind::ContentInterpretation,
-    ] {
-        let parameter = if kind == Kind::ContentInterpretation {
-            Av2Obu::decode_exact(&[0x03, 0x60, 0x60, 0x34][..]).unwrap()
-        } else {
-            Av2Obu::try_new(Av2ObuHeader::new(kind), Bytes::from_static(&[0x80])).unwrap()
-        };
-        assert_eq!(parameter.header().obu_type, kind);
+fn only_resolved_parameter_obus_can_certify_a_random_access_point() {
+    let content = Av2Obu::decode_exact(&[0x03, 0x60, 0x60, 0x34][..]).unwrap();
+    assert!(content.content_interpretation().is_some());
+    let unit = assemble(
+        &mut Av2TemporalAssembler::default(),
+        vec![td(), seq(), content, clk()],
+    )
+    .unwrap();
+    assert!(unit.is_closed_random_access());
+    for kind in [Kind::OperatingPointSet, Kind::BufferRemovalTiming] {
+        let parameter =
+            Av2Obu::try_new(Av2ObuHeader::new(kind), Bytes::from_static(&[0x80])).unwrap();
         let mut records = vec![td(), seq(), clk()];
         records.insert(
             if kind == Kind::OperatingPointSet {

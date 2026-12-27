@@ -1,0 +1,305 @@
+#![cfg(feature = "decode")]
+
+use codec_av2::{
+    assembly::{Av2TemporalAssembler, Av2TemporalUnit},
+    decode::{DecodeError, Decoder, Picture},
+    obu::{Av2Obu, Av2ObuStream},
+    seq::Av2ChromaFormat,
+};
+use sha2::{Digest, Sha256};
+use wire_codec::WireDecode;
+
+const IVF: &[u8] = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+
+fn assemble(bytes: &[u8], ranges: &[(usize, usize)]) -> Vec<Av2TemporalUnit> {
+    let mut parser = Av2TemporalAssembler::default();
+    let mut units = Vec::new();
+    for &(mut offset, end) in ranges {
+        let stream = Av2ObuStream::decode_exact(&bytes[offset..end]).unwrap();
+        for obu in stream.obus {
+            let n = obu.encoded_len();
+            units.extend(parser.push(offset, obu).unwrap());
+            offset += n;
+        }
+        assert_eq!(offset, end);
+    }
+    units.extend(parser.finish().unwrap());
+    units
+}
+
+fn pixel_hash(pictures: &[Picture]) -> String {
+    let mut hash = Sha256::new();
+    for pic in pictures {
+        assert_eq!(pic.chroma_format(), Av2ChromaFormat::Yuv420);
+        let (width, height) = pic.size();
+        for pl in 0..3 {
+            let scale = if pl == 0 { 1 } else { 2 };
+            let mut lines = 0;
+            if pic.bit_depth() == 8 {
+                assert_eq!(pic.rows_u16(pl).count(), 0);
+                for row in pic.rows_u8(pl) {
+                    assert_eq!(row.len(), width as usize / scale);
+                    hash.update(row);
+                    lines += 1;
+                }
+            } else {
+                assert_eq!(pic.bit_depth(), 10);
+                assert_eq!(pic.rows_u8(pl).count(), 0);
+                for row in pic.rows_u16(pl) {
+                    assert_eq!(row.len(), width as usize / scale);
+                    for sample in row {
+                        hash.update(sample.to_le_bytes());
+                    }
+                    lines += 1;
+                }
+            }
+            assert_eq!(lines, height as usize / scale);
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn decode(units: &[Av2TemporalUnit]) -> Vec<Picture> {
+    let mut decoder = Decoder::default();
+    units
+        .iter()
+        .filter_map(|u| decoder.decode(u).unwrap())
+        .collect()
+}
+
+#[test]
+fn declarations_are_applied_at_activation_not_in_transmission_order() {
+    // Another sequence declared but never selected. Independently decoded
+    // by AVM with the same three pictures as the unmodified source.
+    let other = [
+        0x16, 0x04, 0x40, 0x02, 0x80, 0x06, 0x6f, 0xf7, 0xd5, 0x10, 0x78, 0xbb, 0x9a, 0x4c, 0x62,
+        0xca, 0xc5, 0xfb, 0xd3, 0x73, 0x45, 0x68, 0x40,
+    ];
+    let expected = pixel_hash(&decode(&assemble(IVF, &[(44, 286), (298, 551)])));
+    for bytes in [
+        [&IVF[44..68], &other, &IVF[68..286], &IVF[298..]].concat(),
+        [
+            &IVF[44..286],
+            &IVF[298..300],
+            &other,
+            &IVF[46..68],
+            &IVF[300..],
+        ]
+        .concat(),
+        [
+            &IVF[44..68],
+            &[3, 0x60, 0x60, 0x34],
+            &IVF[68..286],
+            &IVF[298..],
+        ]
+        .concat(),
+    ] {
+        let stream = assemble(&bytes, &[(0, bytes.len())]);
+        assert_eq!(pixel_hash(&decode(&stream)), expected);
+    }
+}
+
+#[test]
+fn external_multi_frame_header_can_first_be_used_on_a_later_delta() {
+    let mut parser = Av2TemporalAssembler::default();
+    parser
+        .install_external_parameters(
+            600,
+            &[
+                Av2Obu::decode_exact(&IVF[46..68]).unwrap(),
+                Av2Obu::decode_exact(&[2, 0x0c, 0xc2][..]).unwrap(),
+            ],
+        )
+        .unwrap();
+    let last = [
+        0x12, 0x1c, 0xac, 0x04, 0xc7, 0x19, 0xe0, 0x78, 0x28, 0x82, 0x00, 0xc0, 0x66, 0x03, 0xbb,
+        0x12, 0x87, 0x27, 0x80,
+    ];
+    let units = [(68, &IVF[68..286]), (300, &IVF[300..530]), (532, &last)].map(|(offset, data)| {
+        parser
+            .assemble_external_unit(offset, vec![Av2Obu::decode_exact(data).unwrap()])
+            .unwrap()
+    });
+    assert!(units[0].config().unwrap().multi_frame().is_none());
+    assert!(units[2].config().unwrap().multi_frame_is_external());
+    assert_eq!(
+        pixel_hash(&decode(&units)),
+        "f1c32be1ef086c85001cc88ed2bf78a50948c8ec89a625cfb2dd8947f52f0219"
+    );
+}
+
+#[test]
+fn show_existing_with_a_new_order_hint_does_not_reconstruct_twice() {
+    let bytes = [&IVF[44..286], &[1, 8, 3, 0x30, 0xc0, 0x0c]].concat();
+    let stream = assemble(&bytes, &[(0, bytes.len())]);
+    assert_eq!(stream.len(), 2);
+    assert_eq!(stream[1].frames()[0].info().sef_order_hint, Some(1));
+    let mut decoder = Decoder::default();
+    assert!(decoder.decode(&stream[0]).unwrap().is_some());
+    assert!(decoder.decode(&stream[1]).unwrap().is_none());
+}
+
+#[test]
+fn raw_and_external_configuration_reconstruct_the_same_producers() {
+    let raw = assemble(IVF, &[(44, 286), (298, 551)]);
+    let mut parser = Av2TemporalAssembler::default();
+    parser
+        .install_external_parameters(600, &[Av2Obu::decode_exact(&IVF[46..68]).unwrap()])
+        .unwrap();
+    let external: Vec<_> = [(68, 286), (300, 530), (532, 551)]
+        .into_iter()
+        .map(|(i, end)| {
+            parser
+                .assemble_external_unit(i, vec![Av2Obu::decode_exact(&IVF[i..end]).unwrap()])
+                .unwrap()
+        })
+        .collect();
+    for stream in [raw, external] {
+        let mut pictures = decode(&stream);
+        assert_eq!(
+            pictures.iter().map(|p| p.order_hint()).collect::<Vec<_>>(),
+            [Some(0), Some(2), Some(1)]
+        );
+        assert_eq!(
+            pixel_hash(&pictures),
+            "f1c32be1ef086c85001cc88ed2bf78a50948c8ec89a625cfb2dd8947f52f0219"
+        );
+        pictures.sort_by_key(Picture::order_hint);
+        assert_eq!(
+            pixel_hash(&pictures),
+            "690eb0e77a4fa7811711cec21bac9980a44bec70eb4724a131598876d8055ba0"
+        );
+    }
+}
+
+#[test]
+fn skipped_or_independently_reassembled_units_cannot_reuse_decoder_state() {
+    let a = assemble(IVF, &[(44, 286), (298, 551)]);
+    let b = assemble(IVF, &[(44, 286), (298, 551)]);
+    let mut d = Decoder::default();
+    d.decode(&a[0]).unwrap();
+    assert!(matches!(
+        d.decode(&a[2]),
+        Err(DecodeError::MissingReference)
+    ));
+    assert!(matches!(
+        d.decode(&a[1]),
+        Err(DecodeError::MissingReference)
+    ));
+    d.decode(&a[0]).unwrap();
+    assert!(matches!(
+        d.decode(&b[1]),
+        Err(DecodeError::MissingReference)
+    ));
+    for unit in &b {
+        d.decode(unit).unwrap();
+    }
+    d.reset();
+    assert!(matches!(
+        d.decode(&b[1]),
+        Err(DecodeError::MissingReference)
+    ));
+}
+
+// Independent AVM v1.0.0 rawvideo output, byte-for-byte equal to the SVT-AV2
+// v0.1 reconstructions. Source planes use synthetic moving 16x16 (Y) and
+// 8x8 (Cb,Cr) squares, 30 Hz, preset 5, CRF 120, single worker. The region
+// boundaries below exclude IVF headers, never used to split a temporal unit.
+fn reconstructed(bytes: &'static [u8], records: &[(usize, usize)], count: usize, digest: &str) {
+    let mut pictures = decode(&assemble(bytes, records));
+    assert_eq!(pictures.len(), count);
+    pictures.sort_by_key(Picture::order_hint);
+    assert_eq!(pixel_hash(&pictures), digest);
+}
+
+#[test]
+fn single_ten_bit_key() {
+    reconstructed(
+        include_bytes!("data/ten-bit.ivf"),
+        &[(44, 324)],
+        1,
+        "4418ef3ea51389016c24bfd87a06d47430c485b610784779d799677a95d94f4a",
+    );
+}
+
+#[test]
+fn reordered_twelve_frames_in_seven_records() {
+    reconstructed(
+        include_bytes!("data/reordered.ivf"),
+        &[
+            (44, 452),
+            (464, 3315),
+            (3327, 4345),
+            (4357, 6268),
+            (6280, 7206),
+            (7218, 9292),
+            (9304, 10434),
+        ],
+        12,
+        "e76dab7215723360db7591ee6b70d8887ac66bd92b5eeb574add90e49db6d3a1",
+    );
+}
+
+#[test]
+fn reordered_ten_bit_frames() {
+    reconstructed(
+        include_bytes!("data/reordered-ten-bit.ivf"),
+        &[(44, 969), (981, 4780), (4792, 6118)],
+        5,
+        "9c6122fbd3d37d26205bee648136b9601e0e1a87122da54d98f1b1daf9216457",
+    );
+}
+
+#[test]
+fn wide_frames() {
+    reconstructed(
+        include_bytes!("data/wide.ivf"),
+        &[(44, 2921), (2933, 14020)],
+        3,
+        "fc099d166acce0d15560c46f68a655ed49bc9a329dcd16c6483665c5bb5c7533",
+    );
+}
+
+#[test]
+fn two_separate_tile_groups_match_the_same_avm_frame_in_one_obu() {
+    // Same AVM source and settings as avm-tiles, with --num-tile-groups=2.
+    let units = assemble(
+        include_bytes!("data/avm-tile-groups.ivf"),
+        &[(44, 2422), (2434, 2962), (2974, 3174)],
+    );
+    assert_eq!(units.len(), 3);
+    for unit in &units {
+        let frame = &unit.frames()[0];
+        assert_eq!(frame.info().tile_groups.len(), 2);
+        assert_eq!(frame.continuations().len(), 1);
+        assert!(frame.info().has_all_tiles());
+    }
+    assert_eq!(
+        pixel_hash(&decode(&units)),
+        "95639e0b8e97e1d5fcb31706907b806ed980acd0a429aa0e67662f444d0c78e9"
+    );
+}
+
+#[test]
+fn avm_two_tile_columns_reconstruct_both_sides_of_the_boundary() {
+    // AVM 1.0.0, 512x256 moving squares, 30 Hz, --lag-in-frames=0
+    // --cpu-used=9 --tile-columns=1 --end-usage=q --qp=120.
+    let units = assemble(
+        include_bytes!("data/avm-tiles.ivf"),
+        &[(44, 2419), (2431, 2957), (2969, 3168)],
+    );
+    assert_eq!(units.len(), 3);
+    for unit in &units {
+        let [frame] = unit.frames() else {
+            panic!("expected one coded picture per temporal unit")
+        };
+        let info = frame.info();
+        assert!(info.has_all_tiles());
+        assert_eq!(info.tile_info.as_ref().unwrap().grid().tile_count(), 2);
+    }
+    let pictures = decode(&units);
+    assert_eq!(
+        pixel_hash(&pictures),
+        "95639e0b8e97e1d5fcb31706907b806ed980acd0a429aa0e67662f444d0c78e9"
+    );
+}

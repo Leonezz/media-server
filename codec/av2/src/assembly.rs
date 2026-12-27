@@ -60,6 +60,20 @@ pub enum Av2AssemblyError {
         "conflicting copies of an active sequence header or a sequence change without a closed-loop key frame"
     )]
     SequenceChange,
+    #[error("content interpretation for embedded layer {0} was not established at random access")]
+    MissingContent(u8),
+    #[error(
+        "conflicting content interpretation for embedded layer {0} in one coded video sequence"
+    )]
+    ContentChange(u8),
+    #[error("AV2 display timing differs between embedded layers in one coded video sequence")]
+    ContentTiming,
+    #[error("external AV2 presentation properties require a single layer")]
+    ExternalContentLayers,
+    #[error(
+        "external AV2 presentation properties cannot replace an existing content interpretation"
+    )]
+    ExternalContentConflict,
     #[error("multi-frame dimensions exceed the sequence limits")]
     MultiFrameSize,
     #[error("layer index or dependency conflicts with the sequence")]
@@ -202,7 +216,7 @@ impl Av2TemporalUnit {
     pub const fn is_closed_random_access(&self) -> bool {
         matches!(self.random_access, Av2RandomAccess::Closed)
     }
-    /// Available only when every frame used the same sequence and MFH.
+    /// Available only when every frame used the same sequence, MFH and content interpretation.
     pub fn config(&self) -> Option<&Av2FrameConfig> {
         let first = self.frames.first()?.config();
         self.frames
@@ -234,11 +248,7 @@ impl Av2TemporalUnit {
                 frame
                     .config
                     .retained_heap_bytes()
-                    .saturating_add(frame.info.retained_heap_bytes())
-                    .saturating_add(
-                        frame.continuations.capacity()
-                            * size_of::<(usize, Option<Av2Continuation>)>(),
-                    )
+                    .saturating_add(frame.syntax_heap_bytes())
             }));
         let identities = (1 + usize::from(self.previous.is_some())) * 2 * size_of::<usize>();
         identities.saturating_add(bytes.fold(records.saturating_add(frames), usize::saturating_add))
@@ -273,7 +283,8 @@ impl Av2TemporalAssembler {
         self.parameters.offsets()
     }
 
-    /// Replace externally supplied sequence and multi-frame headers (§7.3.8).
+    /// Replace externally supplied sequence, multi-frame and content interpretation OBUs (§7.3.8).
+    /// Formats must enforce their own restrictions, e.g. CI is forbidden in av2C.
     /// Global metadata cancellations may precede them. Other external OBUs
     /// with unresolved dependencies are rejected at their original offsets.
     /// The offset is the physical start of the first OBU's length prefix.
@@ -354,7 +365,9 @@ impl Av2TemporalAssembler {
         }
         if matches!(
             obu.header().obu_type,
-            Av2ObuType::SequenceHeader | Av2ObuType::MultiFrameHeader
+            Av2ObuType::SequenceHeader
+                | Av2ObuType::MultiFrameHeader
+                | Av2ObuType::ContentInterpretation
         ) && len > Self::MAX_PARAMETER_BYTES
         {
             return Err(Av2AssemblyError::ParameterLimit.at(offset));

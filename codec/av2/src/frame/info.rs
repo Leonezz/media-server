@@ -138,6 +138,10 @@ pub struct Av2FrameInfo {
     pub tile_groups: Vec<Av2TileGroup>,
     #[wire(skip)]
     header_bits: Option<u32>,
+    // Distance from the end of tile_info() to the end of frame_header().
+    // The tile length width is the last field of a multi-tile tile_info().
+    #[wire(skip)]
+    post_tile_info_bits: Option<u32>,
     #[wire(skip)]
     display_hint: Option<i32>,
     #[wire(skip)]
@@ -311,6 +315,7 @@ impl Av2FrameInfo {
             missing_history: false,
             tile_groups: Vec::new(),
             header_bits: None,
+            post_tile_info_bits: None,
             fgm_id: None,
             grain_seed: None,
         };
@@ -602,6 +607,7 @@ impl Av2FrameInfo {
         let tiles = b.scope(f.tile_info, |b| {
             Av2TileInfo::parse(b, seq, size, kind, intra)
         })?;
+        let after_tiles = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
         let q = b.scope(f.quantization, |b| Av2Quantization::parse(b, seq, false))?;
         let switch = matches!(kind, Av2ObuType::Switch | Av2ObuType::RasFrame);
         if let Some(refs) = refs
@@ -635,7 +641,10 @@ impl Av2FrameInfo {
                 Av2GlobalMotion::parse(b, &refs.pictures, refs.order_hint, switch)
             })?);
         }
-        self.grain(b, seq)
+        self.grain(b, seq)?;
+        self.post_tile_info_bits =
+            Some((after_tiles - b.available_bits_up_to(MAX_HEADER_BYTES * 8)) as u32);
+        Ok(())
     }
 
     // §§5.18.4.1 and 5.18.4.4. Only an explicit override decision allows
@@ -701,6 +710,12 @@ impl Av2FrameInfo {
     /// Number of frame_header() bits, excluding tile-group flags and alignment.
     pub const fn header_bits(&self) -> Option<u32> {
         self.header_bits
+    }
+
+    /// Offset of tile_size_bytes_minus_1 from the start of frame_header().
+    pub fn tile_size_field_bit(&self) -> Option<u32> {
+        self.tile_info.as_ref()?.tile_size_bytes_minus_1?;
+        self.header_bits?.checked_sub(self.post_tile_info_bits? + 2)
     }
 
     pub(super) fn uses_bru(&self) -> bool {

@@ -6,9 +6,17 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+decode = ["dep:rav2d"]
+
 [dependencies]
+rav2d = { workspace = true, optional = true }
 bytes = { workspace = true }
 media-standards = { workspace = true }
 thiserror = { workspace = true }
 wire-codec = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+sha2.workspace = true

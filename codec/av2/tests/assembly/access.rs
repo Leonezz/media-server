@@ -2,6 +2,150 @@
 
 use super::*;
 
+use codec_av2::frame::{
+    Av2FrameSources::{References, ShowExisting},
+    Av2ReferenceSources,
+};
+
+#[test]
+fn reference_sources_keep_real_slot_order_and_report_gaps() {
+    let units = assemble_fixture();
+    let mut sources = Av2ReferenceSources::default();
+    let first = &units[0].frames()[0];
+    let second = &units[1].frames()[0];
+    let third = &units[2].frames()[0];
+    assert_eq!(sources.observe(first, true, 30), Some(References(vec![])));
+    assert_eq!(
+        sources.observe(second, true, 5),
+        Some(References(vec![Some(30)]))
+    );
+    assert_eq!(
+        sources.observe(third, true, 9),
+        Some(References(vec![Some(30), Some(5)]))
+    );
+
+    sources.reset();
+    assert_eq!(
+        sources.observe(third, true, 9),
+        Some(References(vec![None, None]))
+    );
+    sources.reset();
+    assert_eq!(
+        sources.observe(second, true, 5),
+        Some(References(vec![None]))
+    );
+    assert_eq!(
+        sources.observe(third, true, 9),
+        Some(References(vec![None, Some(5)]))
+    );
+
+    let mut a = Av2TemporalAssembler::default();
+    let implicit = assemble(&mut a, vec![td(), seq(), regular()]).unwrap();
+    assert!(implicit.frames()[0].info().missing_reference_history());
+    sources.reset();
+    assert_eq!(sources.observe(&implicit.frames()[0], true, 1), None);
+    let explicit = finish_inter(explicit_inter_header(0, 2, None));
+    let joined = assemble(
+        &mut Av2TemporalAssembler::default(),
+        vec![td(), seq(), explicit],
+    )
+    .unwrap();
+    assert!(joined.frames()[0].info().missing_reference_history());
+    assert_eq!(
+        sources.observe(&joined.frames()[0], true, 2),
+        Some(References(vec![None]))
+    );
+}
+
+fn show_slot(slot: u8, hint: u8) -> Av2Obu {
+    let mut bits = MsbBitWriter::new();
+    bits.write_bits(2, 0b11).unwrap(); // MFH and sequence zero
+    bits.write_bits(3, slot.into()).unwrap();
+    bits.write_bit(false);
+    bits.write_bits(7, hint.into()).unwrap();
+    bits.write_bit(true);
+    obu(Kind::RegularSef, bits)
+}
+
+#[test]
+fn show_existing_resolves_before_overwrite_and_never_becomes_a_producer() {
+    let mut a = Av2TemporalAssembler::default();
+    let key = picture(Kind::ClosedLoopKey, 0, Av2Output::NotOutput, None);
+    let show = group(Kind::RegularSef, 0xc6);
+    let first = assemble(&mut a, vec![td(), seq(), key, show]).unwrap();
+    let mut sources = Av2ReferenceSources::default();
+    let mut state = Av2ReferenceState::default();
+    let snapshot = sources.snapshot();
+    assert_eq!(snapshot.restore(), state);
+    assert_eq!(
+        sources.observe(&first.frames()[0], true, String::from("key")),
+        Some(References(vec![]))
+    );
+    state.observe(&first.frames()[0], true);
+    assert_eq!(sources.snapshot().restore(), state);
+    assert_eq!(
+        sources.observe(&first.frames()[1], false, String::from("SEF")),
+        Some(ShowExisting(String::from("key")))
+    );
+    state.observe(&first.frames()[1], false);
+    assert_eq!(sources.snapshot().restore(), state);
+    let replace = finish_inter(explicit_inter_header(0, 0, None));
+    let next = assemble(&mut a, vec![td(), replace]).unwrap();
+    assert_eq!(
+        sources.observe(&next.frames()[0], true, String::from("inter")),
+        Some(References(vec![Some(String::from("key"))]))
+    );
+    let again = assemble(&mut a, vec![td(), show_slot(0, 5)]).unwrap();
+    assert_eq!(
+        sources.observe(&again.frames()[0], true, String::from("repeat")),
+        Some(ShowExisting(String::from("inter")))
+    );
+    sources.reset();
+    assert_eq!(
+        sources.observe(&again.frames()[0], true, String::new()),
+        None
+    );
+    assert_eq!(snapshot.restore(), Av2ReferenceState::default());
+}
+
+#[test]
+fn indexed_snapshots_are_immutable_across_checkpoints_and_restart() {
+    let mut sources = Av2ReferenceSources::default();
+    let mut state = Av2ReferenceState::default();
+    let mut a = Av2TemporalAssembler::default();
+    let key = assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
+    let mut saved = Vec::new();
+    let snapshot = sources.snapshot();
+    let full_bytes = snapshot.heap_bytes();
+    sources.observe(&key.frames()[0], true, 0);
+    state.observe(&key.frames()[0], true);
+    let mut full = 0;
+    for i in 1..=79 {
+        let picture = picture_at(
+            Kind::RegularTileGroup,
+            0,
+            Av2Output::Immediate,
+            None,
+            i,
+            i % 8,
+        );
+        let next = assemble(&mut a, vec![td(), picture]).unwrap();
+        let snapshot = sources.snapshot();
+        if snapshot.heap_bytes() == full_bytes {
+            full += 1;
+        }
+        saved.push((snapshot, state.clone()));
+        sources.observe(&next.frames()[0], true, i);
+        state.observe(&next.frames()[0], true);
+    }
+    assert_eq!(full, 2);
+    sources.reset();
+    assert_eq!(sources.snapshot().restore(), Av2ReferenceState::default());
+    for (snapshot, expected) in saved.into_iter().rev() {
+        assert_eq!(snapshot.restore(), expected);
+    }
+}
+
 fn open_key() -> Av2Obu {
     let mut bits = MsbBitWriter::new();
     bits.write_bits(3, 0b111).unwrap(); // first group, MFH 0, sequence 0
@@ -34,12 +178,27 @@ fn first_regular_after_open_access_discards_unknown_and_leading_slots() {
             slot,
         )
     };
-    assemble(&mut a, vec![td(), leading(2)]).unwrap();
+    let before = assemble(&mut a, vec![td(), leading(2)]).unwrap();
     let next = assemble(&mut a, vec![td(), regular()]).unwrap();
     let info = next.frames()[0].info();
     assert_eq!(info.reference_slots(), Some(&[0][..]));
     assert!(info.has_all_tiles());
     assert!(!info.missing_reference_history());
+    let mut sources = Av2ReferenceSources::<u32>::default();
+    let mut expected = Av2ReferenceState::default();
+    for (unit, id, refs) in [
+        (&open, 44, vec![]),
+        (&before, 12, vec![]),
+        (&next, 60, vec![Some(44)]),
+    ] {
+        assert_eq!(sources.snapshot().restore(), expected);
+        assert_eq!(
+            sources.observe(&unit.frames()[0], true, id),
+            Some(References(refs))
+        );
+        expected.observe(&unit.frames()[0], true);
+    }
+    assert_eq!(sources.snapshot().restore(), expected);
     assert!(
         assemble(
             &mut a,
@@ -103,6 +262,27 @@ fn ras_retains_only_listed_long_term_slots_and_one_new_picture() {
     assert_eq!(info.refresh_mask(), Some(0xfe));
     assert_eq!(info.reference_slots(), Some(&[0][..]));
     assert!(info.has_all_tiles());
+
+    let mut sources = Av2ReferenceSources::<u8>::default();
+    let mut expected = Av2ReferenceState::default();
+    sources.observe(&key.frames()[0], true, 74);
+    expected.observe(&key.frames()[0], true);
+    let before_ras = sources.snapshot();
+    assert_eq!(before_ras.restore(), expected);
+    assert_eq!(
+        sources.observe(&res.frames()[0], true, 3),
+        Some(References(vec![Some(74)]))
+    );
+    expected.observe(&res.frames()[0], true);
+    assert_eq!(sources.snapshot().restore(), expected);
+    for (slot, producer) in [(0, 74), (1, 3)] {
+        let show = assemble(&mut a.clone(), vec![td(), show_slot(slot, 2)]).unwrap();
+        assert_eq!(
+            sources.clone().observe(&show.frames()[0], true, 4),
+            Some(ShowExisting(producer))
+        );
+    }
+    assert!(assemble(&mut a.clone(), vec![td(), show_slot(2, 2)]).is_err());
 
     let next = finish_inter(explicit_inter_header(1, 3, Some(0)));
     assert!(

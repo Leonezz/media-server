@@ -8,7 +8,7 @@ use crate::{
     seq::Av2SequenceHeader,
 };
 
-use super::{Av2FrameInfo, Av2ReferenceState, ReferencePicture};
+use super::{Av2FrameInfo, Av2ReferenceSnapshot, Av2ReferenceState, ReferencePicture};
 
 pub(super) const RESTRICTED_OH: i32 = -1;
 pub(super) const NUM_REF_FRAMES: usize = 16;
@@ -34,6 +34,7 @@ pub enum Av2FrameSources<T> {
 pub struct Av2ReferenceSources<T> {
     state: Av2ReferenceState,
     producers: [Option<T>; NUM_REF_FRAMES],
+    snapshot: Option<Av2ReferenceSnapshot>,
 }
 
 impl<T> Default for Av2ReferenceSources<T> {
@@ -41,6 +42,7 @@ impl<T> Default for Av2ReferenceSources<T> {
         Self {
             state: Av2ReferenceState::default(),
             producers: [const { None }; NUM_REF_FRAMES],
+            snapshot: None,
         }
     }
 }
@@ -48,6 +50,14 @@ impl<T> Default for Av2ReferenceSources<T> {
 impl<T> Av2ReferenceSources<T> {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Capture the syntax state just before the next call to `observe`.
+    /// Tracking history costs no heap storage until the first snapshot.
+    pub fn snapshot(&mut self) -> Av2ReferenceSnapshot {
+        self.snapshot
+            .get_or_insert_with(|| Av2ReferenceSnapshot::new(&self.state))
+            .clone()
     }
 }
 
@@ -62,6 +72,7 @@ impl<T: Clone> Av2ReferenceSources<T> {
         first_picture_in_tu: bool,
         producer: T,
     ) -> Option<Av2FrameSources<T>> {
+        let before = self.snapshot.as_ref().map(|_| self.state.clone());
         self.state.prepare_frame(frame, first_picture_in_tu);
         let resolve = |slot: u8| {
             let i = usize::from(slot);
@@ -79,6 +90,9 @@ impl<T: Clone> Av2ReferenceSources<T> {
             })
         };
         let stored = self.state.commit_frame(frame, first_picture_in_tu);
+        if let (Some(snapshot), Some(before)) = (&mut self.snapshot, before) {
+            snapshot.advance(&before, &self.state);
+        }
         for (i, source) in self.producers.iter_mut().enumerate() {
             if self.state.slots[i].is_none() {
                 *source = None;

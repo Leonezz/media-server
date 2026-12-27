@@ -27,6 +27,138 @@ fn assert_partition(tree: &SyntaxTree, len: usize) {
 }
 
 #[test]
+fn contextual_obu_preserves_nonminimal_lengths_and_physical_failure_positions() {
+    use codec_av2::frame::Av2FrameObu;
+    type Header = Av2FrameObu<Av2FrameInfo>;
+    let sequence = seq();
+    let ctx = Av2FrameContext {
+        header: clk().header(),
+        sequence: &sequence,
+        multi_frame: None,
+        references: None,
+        first_picture_in_tu: true,
+    };
+    assert_eq!(&IVF[68..70], &[0xd8, 0x01]);
+    let raw = Bytes::from([&[0xd8, 0x81, 0x00][..], &IVF[70..286]].concat());
+    let trace = Header::inspect_bytes_with(raw.clone(), ctx);
+    let decoded = trace.parsed.unwrap();
+    assert_eq!(decoded.obu.encode_to_vec().unwrap(), &raw[..]);
+    assert_eq!(decoded.obu, Av2Obu::decode_exact(raw.clone()).unwrap());
+    assert_eq!(decoded.obu.length_field_len(), 3);
+    assert_eq!(&decoded.syntax, assemble_fixture()[0].frames()[0].info());
+    assert_partition(&trace.tree, raw.len());
+    let q = trace
+        .tree
+        .find_by_path("frame_header_info.quantization.base_q_idx")
+        .unwrap();
+    assert_eq!(q.span.start, BitPos::from_total_bits(0, 50));
+    assert_eq!(trace.tree.node_at_bit(q.span.start), BitHit::Node(q.id));
+    let all = Bytes::from([&raw[..], &IVF[44..46]].concat());
+    for n in 0..=all.len() {
+        let input = all.slice(..n);
+        let mut plain = ByteReader::new(input.clone());
+        let parsed = Header::decode_wire_with(&mut plain, ctx);
+        let (traced, rest) = Header::inspect_prefix_with(input, ctx);
+        assert_eq!(plain.remaining(), rest.len());
+        assert_eq!(
+            parsed.map_err(|e| e.to_string()),
+            traced.parsed.map_err(|e| e.to_string())
+        );
+        if n < raw.len() {
+            assert!(!traced.tree.diagnostics.is_empty());
+        } else {
+            assert_eq!(rest, all.slice(raw.len()..n));
+        }
+    }
+    assert!(Header::inspect_bytes_with(all, ctx).parsed.is_err());
+    let mismatch = Av2FrameContext {
+        header: regular().header(),
+        ..ctx
+    };
+    let rejected = Header::inspect_bytes_with(raw, mismatch);
+    assert!(rejected.parsed.is_err());
+    assert!(rejected.tree.find_by_path("base_q_idx").is_none());
+    assert_eq!(
+        rejected.tree.find_by_path("obu_header").unwrap().status,
+        NodeStatus::Invalid
+    );
+}
+
+#[test]
+fn contextual_stream_resolves_complete_records_without_crossing_their_bounds() {
+    use codec_av2::frame::{Av2ObuContext, Av2ObuContexts};
+    use std::ops::Range;
+    struct Contexts<'a> {
+        frame: Av2FrameContext<'a>,
+        next: Av2ContinuationContext<'a>,
+        seen: Vec<(usize, Range<usize>)>,
+    }
+    impl Av2ObuContexts for Contexts<'_> {
+        fn context(&mut self, i: usize, range: Range<usize>) -> Option<Av2ObuContext<'_>> {
+            self.seen.push((i, range));
+            match i {
+                2 => Some(Av2ObuContext::Frame(self.frame)),
+                4 => Some(Av2ObuContext::Continuation(self.next)),
+                _ => None,
+            }
+        }
+    }
+    let records = vec![
+        td(),
+        new_layout(0xb1),
+        tiled_key(2, 0, 0, None),
+        Av2Obu::try_new(Av2ObuHeader::new(Kind::Padding), Bytes::new()).unwrap(),
+        tiled_key(2, 1, 1, Some(0)),
+    ];
+    let assembled = assemble(&mut Av2TemporalAssembler::default(), records.clone()).unwrap();
+    let stream = Av2ObuStream { obus: records };
+    let raw = Bytes::from(stream.encode_to_vec().unwrap());
+    let ctx = || Contexts {
+        frame: Av2FrameContext {
+            header: stream.obus[2].header(),
+            sequence: &stream.obus[1],
+            multi_frame: None,
+            references: None,
+            first_picture_in_tu: true,
+        },
+        next: Av2ContinuationContext {
+            first: &stream.obus[2],
+            info: assembled.frames()[0].info(),
+            group_index: 1,
+            offset: 35,
+        },
+        seen: Vec::new(),
+    };
+    let mut provider = ctx();
+    let report = Av2ObuStream::inspect_bytes_with(raw.clone(), &mut provider);
+    assert_eq!(report.parsed.unwrap(), stream);
+    assert_eq!(provider.seen, [(2, 24..33), (4, 35..44)]);
+    assert_partition(&report.tree, raw.len());
+    let data = report
+        .tree
+        .find_by_path("obu[4].open_bitstream_unit.tiles[1].data")
+        .unwrap();
+    assert_eq!(data.span.byte_range(), 43..44);
+    let copy = report.tree.find_by_path("frame_header_copy").unwrap();
+    assert_eq!(copy.span.start, BitPos::from_total_bits(37, 2));
+    let mut broken = raw.to_vec();
+    broken[37] ^= 0x20;
+    let mut plain = ByteReader::new(Bytes::from(broken.clone()));
+    let err = Av2ObuStream::decode_wire_with(&mut plain, &mut ctx()).unwrap_err();
+    let (trace, rest) = Av2ObuStream::inspect_prefix_with(broken.into(), &mut ctx());
+    assert_eq!(plain.remaining(), rest.len());
+    assert_eq!(err.to_string(), trace.parsed.unwrap_err().to_string());
+    let bad = trace
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "header_bit" && n.status == NodeStatus::Invalid)
+        .unwrap();
+    assert_eq!(bad.span.start, BitPos::from_total_bits(37, 2));
+    assert_eq!(bad.span.end, BitPos::from_total_bits(37, 3));
+}
+
+#[test]
 fn svt_inter_headers_replay_the_reference_map_and_partition_every_bit() {
     let units = assemble_fixture();
     let mut state = Av2ReferenceState::default();

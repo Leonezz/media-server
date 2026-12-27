@@ -61,6 +61,8 @@ macro_rules! byte_codes {
     };
 }
 
+pub(crate) use byte_codes;
+
 byte_codes! {
     Av2Profile, "seq_profile_idc", "av2.profile", "Annex A.2", {
         0 => Main420Ip0, "Main_420_10_IP0";

@@ -90,6 +90,19 @@ impl Diagnostic for Av2CodecError {
                     Problem::HeaderCopyMismatch => reason!("av2.header_copy_mismatch", offset),
                     Problem::TileRange => reason!("av2.tile_range", offset),
                     Problem::SequenceChange => reason!("av2.sequence_change", offset),
+                    Problem::MissingContent(mlayer) => {
+                        reason!("av2.missing_content_interpretation", offset, mlayer)
+                    }
+                    Problem::ContentChange(mlayer) => {
+                        reason!("av2.content_interpretation_change", offset, mlayer)
+                    }
+                    Problem::ContentTiming => reason!("av2.content_timing", offset),
+                    Problem::ExternalContentLayers => {
+                        reason!("av2.external_content_layers", offset)
+                    }
+                    Problem::ExternalContentConflict => {
+                        reason!("av2.external_content_conflict", offset)
+                    }
                     Problem::MultiFrameSize => reason!("av2.mfh_size", offset),
                     Problem::LayerDependency => reason!("av2.layer_dependency", offset),
                     Problem::InvalidCrop => reason!("av2.invalid_crop", offset),

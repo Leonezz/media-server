@@ -8,10 +8,12 @@ mod info;
 mod intra;
 mod key;
 mod motion;
+mod obu;
 mod parameters;
 mod quantization;
 mod references;
 mod restoration;
+mod snapshot;
 
 pub use codes::Av2Subexp;
 pub use continuation::{Av2Continuation, Av2ContinuationContext};
@@ -24,6 +26,8 @@ pub use motion::{
     Av2GlobalModel, Av2GlobalMotion, Av2InterpolationFilter, Av2Motion, Av2Prediction,
     Av2TipFilter, Av2TipMotion,
 };
+pub(crate) use obu::same_layer;
+pub use obu::{Av2FrameObu, Av2ObuContext, Av2ObuContexts};
 pub use parameters::Av2FrameParameters;
 pub use quantization::{
     Av2DeltaQ, Av2MatrixLevels, Av2Quantization, Av2SegmentQuantization, Av2SegmentSource,
@@ -33,6 +37,7 @@ pub use references::{Av2FrameSources, Av2ReferenceSources};
 pub use restoration::{
     Av2Restoration, Av2RestorationPlane, Av2RestorationType, Av2WienerClass, Av2WienerMatch,
 };
+pub use snapshot::Av2ReferenceSnapshot;
 
 use crate::{
     errors::Av2CodecResult,

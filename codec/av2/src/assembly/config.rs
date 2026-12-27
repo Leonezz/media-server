@@ -1,11 +1,12 @@
-//! Sequence and multi-frame header lifetimes (§§6.17.2, 7.3.6, 7.3.8).
+//! Sequence, multi-frame and content lifetimes (§§6.14, 6.17.2, 7.3.6, 7.3.8).
 
 use std::{collections::BTreeMap, sync::Arc};
 
 use super::{Av2AssemblyError as Problem, Av2LocatedObu};
 use crate::{
+    content::{Av2Color, Av2ContentInterpretation},
     errors::Av2CodecResult,
-    obu::{Av2Obu, Av2ObuHeader, GLOBAL_XLAYER_ID},
+    obu::{Av2Obu, Av2ObuHeader, Av2ObuType, GLOBAL_XLAYER_ID},
     seq::Av2SequenceHeader,
 };
 
@@ -26,6 +27,43 @@ struct Definition {
 
 type Parameter = Arc<Definition>;
 
+#[derive(Debug, Clone)]
+enum FrameContent {
+    Obu(Parameter),
+    Properties(Arc<Av2ContentInterpretation>),
+}
+
+impl super::Av2TemporalUnit {
+    /// Apply a single layer's external presentation properties to this unit.
+    /// There is no synthetic OBU, offset or change to the assembler's history.
+    /// Existing declarations, including inherited CI, cannot be overwritten.
+    pub fn with_external_content(
+        mut self,
+        value: Av2ContentInterpretation,
+    ) -> Av2CodecResult<Self> {
+        value.validate_external()?;
+        let first = self.frames[0].header;
+        for frame in &self.frames {
+            let h = frame.header;
+            let offset = self.obus[frame.indices.start].offset;
+            if h.xlayer_id() != first.xlayer_id()
+                || h.mlayer_id() != first.mlayer_id()
+                || frame.config.syntax().prefix.max_mlayer_id != 0
+            {
+                return Err(Problem::ExternalContentLayers.at(offset));
+            }
+            if frame.config.content.is_some() {
+                return Err(Problem::ExternalContentConflict.at(offset));
+            }
+        }
+        let value = Arc::new(value);
+        for frame in &mut self.frames {
+            frame.config.content = Some(FrameContent::Properties(value.clone()));
+        }
+        Ok(self)
+    }
+}
+
 fn same_parameter(a: &Parameter, b: &Parameter) -> bool {
     Arc::ptr_eq(a, b) || (a.obu.header() == b.obu.header() && a.obu.payload() == b.obu.payload())
 }
@@ -36,6 +74,7 @@ fn same_parameter(a: &Parameter, b: &Parameter) -> bool {
 pub struct Av2FrameConfig {
     sequence: Parameter,
     multi_frame: Option<Parameter>,
+    content: Option<FrameContent>,
 }
 
 impl Av2FrameConfig {
@@ -60,14 +99,51 @@ impl Av2FrameConfig {
             .as_ref()
             .is_some_and(|p| p.origin == Origin::External)
     }
+    fn content_parameter(&self) -> Option<&Parameter> {
+        match self.content.as_ref()? {
+            FrameContent::Obu(p) => Some(p),
+            FrameContent::Properties(_) => None,
+        }
+    }
+    /// A direct or inherited physical CI, never a container property.
+    pub fn content_obu(&self) -> Option<&Av2Obu> {
+        Some(&self.content_parameter()?.obu)
+    }
+    pub fn content_offset(&self) -> Option<usize> {
+        Some(self.content_parameter()?.offset)
+    }
+    pub fn content_is_external(&self) -> bool {
+        match &self.content {
+            Some(FrameContent::Obu(p)) => p.origin == Origin::External,
+            Some(FrameContent::Properties(_)) => true,
+            None => false,
+        }
+    }
+    /// None means no CI was selected. The §7.3.8.11 defaults have no wire origin.
+    pub fn content_interpretation(&self) -> Option<&Av2ContentInterpretation> {
+        match self.content.as_ref()? {
+            FrameContent::Obu(p) => p.obu.content_interpretation(),
+            FrameContent::Properties(value) => Some(value),
+        }
+    }
+    pub fn color(&self) -> Option<Av2Color> {
+        self.content_interpretation()?.color()
+    }
 
-    pub(super) fn same_sequence(&self, other: &Self) -> bool {
+    pub(crate) fn same_sequence(&self, other: &Self) -> bool {
         same_parameter(&self.sequence, &other.sequence)
     }
 
-    /// Compare OBU headers and payloads. The Annex B length is framing and
-    /// can have multiple equivalent LEB128 encodings (§4.11.6).
+    /// Changes to the signalled interpretation also change the media
+    /// configuration. Repetition in another TU or extra zero padding does not.
     pub fn same_decoder_config(&self, other: &Self) -> bool {
+        self.same_coding_parameters(other)
+            && self.content_interpretation() == other.content_interpretation()
+    }
+
+    /// Compare only the sequence and MFH. Container bindings that map CI to
+    /// separate properties must check those properties independently.
+    pub fn same_coding_parameters(&self, other: &Self) -> bool {
         self.same_sequence(other)
             && match (&self.multi_frame, &other.multi_frame) {
                 (Some(a), Some(b)) => same_parameter(a, b),
@@ -81,7 +157,15 @@ impl Av2FrameConfig {
         fn charge(p: &Parameter) -> usize {
             2 * size_of::<usize>() + size_of::<Definition>() + p.obu.retained_heap_bytes()
         }
-        charge(&self.sequence) + self.multi_frame.as_ref().map_or(0, charge)
+        charge(&self.sequence)
+            + self.multi_frame.as_ref().map_or(0, charge)
+            + match &self.content {
+                Some(FrameContent::Obu(p)) => charge(p),
+                Some(FrameContent::Properties(_)) => {
+                    2 * size_of::<usize>() + size_of::<Av2ContentInterpretation>()
+                }
+                None => 0,
+            }
     }
 
     pub(super) fn display_size(
@@ -151,8 +235,97 @@ pub(super) struct Layer {
     // conflict until activation, including conflicts in external parameters.
     conflicts: BTreeMap<u8, usize>,
     multi: BTreeMap<u8, Parameter>,
+    content: Content,
     active: Option<Parameter>,
     seen_layers: u8,
+}
+
+/// One extended layer. Only direct declarations are stored. A higher layer
+/// resolves the highest eligible lower declaration through MLayerPresenceMap.
+#[derive(Debug, Clone, Default)]
+struct Content {
+    direct: BTreeMap<u8, Parameter>,
+    // An OLK resets the available values, but does not start a new CVS in
+    // sequential decoding. Keep only the original syntax for consistency checks.
+    before_open: Option<BTreeMap<u8, Av2ContentInterpretation>>,
+}
+
+impl Content {
+    fn begin_open(&mut self, previous: &mut Self) {
+        self.before_open = Some(previous.before_open.take().unwrap_or_else(|| {
+            previous
+                .direct
+                .iter()
+                .map(|(&m, p)| (m, *p.obu.content_interpretation().expect("CI OBU")))
+                .collect()
+        }));
+    }
+
+    fn define(&mut self, record: &Av2LocatedObu, origin: Origin) -> Av2CodecResult<()> {
+        let m = record.obu.header().mlayer_id();
+        let value = record.obu.content_interpretation().expect("CI OBU");
+        let original = match &self.before_open {
+            Some(first) => Some(
+                first
+                    .get(&m)
+                    .ok_or_else(|| Problem::MissingContent(m).at(record.offset))?,
+            ),
+            None => self
+                .direct
+                .get(&m)
+                .and_then(|p| p.obu.content_interpretation()),
+        };
+        if original.is_some_and(|v| v != value) {
+            return Err(Problem::ContentChange(m).at(record.offset));
+        }
+        // §6.4.12 constrains the clock values when present. Absence in
+        // another layer does not by itself signal a conflicting clock.
+        if let Some(clock) = value.timing_info
+            && self.direct.values().any(|p| {
+                p.obu
+                    .content_interpretation()
+                    .and_then(|ci| ci.timing_info)
+                    .is_some_and(|v| v != clock)
+            })
+        {
+            return Err(Problem::ContentTiming.at(record.offset));
+        }
+        self.direct.insert(m, snapshot(record, origin));
+        Ok(())
+    }
+
+    fn resolve(&self, seq: &Av2SequenceHeader, m: u8) -> Option<&Parameter> {
+        self.direct
+            .range(..=m)
+            .rev()
+            .find(|&(&k, _)| seq.layer_present(m, k))
+            .map(|(_, p)| p)
+    }
+
+    // §7.3.8.10 requires an original declaration in this layer. After
+    // an OLK, §7.3.8.11 also requires equality with the current inherited
+    // parameters or reset defaults, even if this layer omitted its CI there.
+    fn repeat(&self, seq: &Av2SequenceHeader, record: &Av2LocatedObu) -> Av2CodecResult<()> {
+        let m = record.obu.header().mlayer_id();
+        if self.direct.contains_key(&m) {
+            // The original is still active. define() checks its contents.
+            return Ok(());
+        }
+        let original = self
+            .before_open
+            .as_ref()
+            .and_then(|first| first.get(&m))
+            .ok_or_else(|| Problem::MissingContent(m).at(record.offset))?;
+        let active = self
+            .resolve(seq, m)
+            .and_then(|p| p.obu.content_interpretation())
+            .copied()
+            .unwrap_or_default();
+        if *original != active {
+            return Err(Problem::ContentChange(m).at(record.offset));
+        }
+        Ok(())
+    }
 }
 
 impl Parameters {
@@ -165,13 +338,13 @@ impl Parameters {
                     .sequences
                     .values()
                     .chain(layer.multi.values())
+                    .chain(layer.content.direct.values())
                     .chain(layer.active.iter())
                     .map(|header| header.offset)
             })
     }
 
     pub(super) fn from_external(records: &[Av2LocatedObu]) -> Av2CodecResult<Self> {
-        use crate::obu::Av2ObuType;
         let mut result = Self::default();
         for record in records {
             let h = record.obu.header();
@@ -192,6 +365,9 @@ impl Parameters {
             match h.obu_type {
                 Av2ObuType::SequenceHeader => layer.define_sequence(record, Origin::External)?,
                 Av2ObuType::MultiFrameHeader => layer.define_multi(record, Origin::External)?,
+                Av2ObuType::ContentInterpretation => {
+                    layer.content.define(record, Origin::External)?;
+                }
                 other => return Err(Problem::UnsupportedExternalParameter(other).at(record.offset)),
             }
         }
@@ -209,12 +385,23 @@ impl Parameters {
 
     /// §7.3.8.1 requires independently available HLS at every random access
     /// point. Only a CLK unlocks the active sequence in its extended layer.
-    pub(super) fn random_access(&mut self, x: u8, closed: bool) {
+    pub(super) fn random_access(&mut self, x: u8, kind: Av2ObuType) {
         let mut available = self.external.get(&x).cloned().unwrap_or_default();
-        if !closed && let Some(layer) = self.layers.get_mut(&x) {
+        if kind != Av2ObuType::ClosedLoopKey
+            && let Some(layer) = self.layers.get_mut(&x)
+        {
             available.references = std::mem::take(&mut layer.references);
             available.active = layer.active.take();
             available.seen_layers |= layer.seen_layers;
+            // §7.3.8.11 resets CI on CLK and OLK, not a switch frame.
+            if kind == Av2ObuType::RasFrame {
+                // A matching in-band repetition cannot make a declaration
+                // installed externally unavailable to a cold start.
+                layer.content.direct.append(&mut available.content.direct);
+                available.content = std::mem::take(&mut layer.content);
+            } else if available.active.is_some() {
+                available.content.begin_open(&mut layer.content);
+            }
             // An earlier in-band update can have superseded an external
             // header. Never resurrect a stale external version at OLK/RAS.
             available.sequences.retain(|id, p| {
@@ -299,7 +486,12 @@ impl Layer {
         Ok(())
     }
 
-    pub(super) fn activate(&mut self, record: &Av2LocatedObu) -> Av2CodecResult<Av2FrameConfig> {
+    pub(super) fn activate(
+        &mut self,
+        record: &Av2LocatedObu,
+        content: Option<&Av2LocatedObu>,
+        key_layers: u8,
+    ) -> Av2CodecResult<Av2FrameConfig> {
         let frame = record.obu.frame_header().expect("frame OBU");
         let (id, multi_frame) = if let Some(id) = frame.seq_header_id_in_frame_header {
             (id, None)
@@ -333,26 +525,44 @@ impl Layer {
         {
             return Err(Problem::SequenceChange.at(record.offset));
         }
-        let config = Av2FrameConfig {
-            sequence: sequence.clone(),
-            multi_frame,
-        };
-        let seq = config.syntax();
+        let seq = sequence.obu.sequence_syntax().expect("sequence OBU");
         let header = record.obu.header();
         if seq.prefix.seq_lcr_id != 0 {
             return Err(Problem::UnresolvedLayerConfig(seq.prefix.seq_lcr_id).at(record.offset));
         }
+        // External CI need not follow the sequence in the supplied bank.
+        // Check against the actual activated header, preserving its CI offset.
+        if self.active.is_none()
+            && let Some(ci) = self.content.direct.values().find(|ci| {
+                let h = ci.obu.header();
+                h.mlayer_id() > seq.prefix.max_mlayer_id || h.tlayer_id() > seq.prefix.max_tlayer_id
+            })
+        {
+            return Err(Problem::LayerDependency.at(ci.offset));
+        }
         if header.mlayer_id() > seq.prefix.max_mlayer_id
             || header.tlayer_id() > seq.prefix.max_tlayer_id
             || self.seen_layers.count_ones() > u32::from(seq.prefix.seq_max_mlayer_cnt_minus_1) + 1
-            || config
-                .multi_frame()
-                .is_some_and(|m| !seq.allows_reference(header, m.header()))
+            || multi_frame
+                .as_ref()
+                .is_some_and(|m| !seq.allows_reference(header, m.obu.header()))
         {
             return Err(Problem::LayerDependency.at(record.offset));
         }
+        let m = header.mlayer_id();
+        if let Some(ci) = content {
+            let at_key = (0..=m).any(|k| key_layers & (1 << k) != 0 && seq.layer_present(m, k));
+            if !at_key {
+                self.content.repeat(seq, ci)?;
+            }
+            self.content.define(ci, Origin::InBand)?;
+        }
         self.active = Some(sequence.clone());
-        Ok(config)
+        Ok(Av2FrameConfig {
+            sequence: sequence.clone(),
+            multi_frame,
+            content: self.content.resolve(seq, m).cloned().map(FrameContent::Obu),
+        })
     }
 
     pub(super) fn observe(&mut self, header: Av2ObuHeader) {
