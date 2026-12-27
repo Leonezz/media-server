@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { useStudioStore } from '../src/core/store.ts';
 import { isLocalServerInfo, localServerOrigin } from '../src/core/hosted.ts';
-import { PLAYBACK, availablePlayback, mediaUrl, moqNamespace, moqTransportUrl, resolveMoqEndpoint, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
+import { PLAYBACK, availablePlayback, availablePublish, mediaUrl, moqNamespace, moqTransportUrl, resolveMoqEndpoint, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
 import { openWebRtcResource } from '../src/core/media/webrtc-utils.ts';
 import { MediaFailure } from '../src/core/media/media-error.ts';
 import { flvMode, frameAudioCodec, playbackIssue, playbackMedia } from '../src/core/media/audio-codec.ts';
@@ -366,4 +366,27 @@ test('anonymous WHEP binds the proof to the validated layer and cleanup requests
     ['/resource/one/layer', 'PATCH', 'Bearer ' + proof],
     ['/resource/one', 'DELETE', 'Bearer ' + proof],
   ]);
+});
+
+test('HTTPS and HTTP/3 discovery preserves the proxy origin and honors explicit media capabilities', () => {
+  const off = { enabled: false, port: 8000 };
+  const on = { enabled: true, port: 8443 };
+  const info = { version: '1', http: off, https: on, http3: on, rtsp: off, rtmp: off, webrtc_udp: on, gb28181: on };
+  assert.equal(isLocalServerInfo(info), true);
+  assert.equal(isLocalServerInfo({ ...info, https: off }), true);
+  assert.equal(isLocalServerInfo({ ...info, https: off, http3: off }), false);
+  assert.equal(isLocalServerInfo({ ...info, http3: { enabled: true, port: 0 } }), false);
+  assert.equal(availablePlayback('dash', info), true);
+  assert.equal(availablePublish('whip', info), true);
+  const restricted = { ...info, http_media: { playback: ['hls'], publish: [] } };
+  assert.equal(availablePlayback('whep', restricted), false);
+  assert.equal(availablePublish('whip', restricted), false);
+  assert.equal(availablePublish('cmaf', restricted), false);
+  assert.equal(availablePublish('cmaf', null), true);
+  const resolved = resolveEndpoints({ httpBaseUrl: 'https://[::1]/proxy/', hostOverride: 'media.example' }, info);
+  assert.equal(resolved.httpPort, 443);
+  assert.equal(resolved.httpOrigin, 'https://[::1]');
+  assert.equal(resolved.httpBaseUrl, 'https://[::1]/proxy');
+  assert.deepEqual(resolved.listeners.map(item => item.label), ['HTTPS', 'HTTP/3', 'WebRTC UDP', 'GB28181 SIP']);
+  assert.equal(resolveEndpoints({ httpBaseUrl: 'https://localhost:9443/' }, info).httpPort, 9443);
 });

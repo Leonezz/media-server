@@ -27,10 +27,7 @@ use srt_proto::{
     SrtSessionEngine, SrtState, SrtTargetUrl, SynCookieGenerator, csprng_initial_seq,
     csprng_socket_id,
 };
-use tokio::{
-    net::{UdpSocket, lookup_host},
-    sync::mpsc,
-};
+use tokio::{net::UdpSocket, sync::mpsc};
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
 use yams_diagnostics::{DiagnosticReport, FailureCount};
 
@@ -90,12 +87,8 @@ fn is_recoverable_packet_error(err: &SrtProtoError) -> bool {
 }
 
 async fn resolve_target(host: &str, port: u16) -> SrtClientResult<SocketAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    lookup_host((host, port))
+    client_utils::resolve::datagram_peer(host, port)
         .await?
-        .next()
         .ok_or(SrtClientError::InvalidTarget(
             "hostname resolved to no addresses",
         ))

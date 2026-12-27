@@ -92,6 +92,7 @@ mod tests {
             moq: Default::default(),
             srt: Default::default(),
             rist: Default::default(),
+            gb28181: Default::default(),
             monitoring: None,
         };
         let server = HttpServer::try_new(

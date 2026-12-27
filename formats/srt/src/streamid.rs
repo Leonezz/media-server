@@ -216,14 +216,17 @@ impl SrtStreamId {
         Ok((app, stream))
     }
 
-    /// Format into canonical `#!::r=...,m=...` syntax.
+    /// Prefer canonical `#!::r=...,m=...` syntax. Omit the default request
+    /// mode when it would exceed the handshake limit. A plain path that
+    /// cannot fit or be represented in the key/value syntax stays plain.
     pub fn format_access_control(&self) -> String {
         let mode = match self.mode {
-            SrtStreamMode::Publish => "publish",
-            SrtStreamMode::Request => "request",
-            SrtStreamMode::Bidirectional => "bidirectional",
+            SrtStreamMode::Publish => ",m=publish",
+            SrtStreamMode::Request => ",m=request",
+            SrtStreamMode::Bidirectional => ",m=bidirectional",
         };
-        let mut out = format!("{STREAM_ID_PREFIX}r={},m={mode}", self.resource);
+        let mut out = format!("{STREAM_ID_PREFIX}r={}", self.resource);
+        let resource_end = out.len();
         if let Some(u) = &self.username {
             out.push_str(",u=");
             out.push_str(u);
@@ -242,6 +245,24 @@ impl SrtStreamId {
             out.push('=');
             out.push_str(extension.value());
         }
+        if self.mode == SrtStreamMode::Request {
+            if out.len() == resource_end
+                && (out.len() > MAX_STREAM_ID_BYTES || self.resource.contains(','))
+            {
+                // Parsing strips leading slashes. Restore a separator if
+                // the path itself would be mistaken for a prefix or padding.
+                if self.resource.starts_with(STREAM_ID_PREFIX)
+                    || self.resource.starts_with(char::is_whitespace)
+                {
+                    return format!("/{}", self.resource);
+                }
+                return self.resource.clone();
+            }
+            if out.len() + mode.len() > MAX_STREAM_ID_BYTES {
+                return out;
+            }
+        }
+        out.insert_str(resource_end, mode);
         out
     }
 }

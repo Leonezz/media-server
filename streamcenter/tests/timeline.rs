@@ -10,15 +10,20 @@ use codec_common::{
 use media_core::MediaFrame;
 use std::time::{Duration, Instant};
 use stream_center::{
-    events::{PublishRequest, SubscribeRequest, Subscription, TrackRevision, TrackState},
+    events::{PublishRequest, SubscribeRequest, Subscription},
     mix_queue::MixQueue,
     stream_center::{StreamCenter, StreamCenterHandle},
     stream_source::{PlayProtocol, PublishProtocol},
 };
-use stream_types::{EndpointInfo, StreamIdentifier};
-use stream_types::{LayerId, LayerSelection, PlaybackOptions};
+use stream_types::{
+    EndpointInfo, LayerId, LayerSelection, PlaybackOptions, StreamIdentifier, TrackRevision,
+    TrackState,
+};
 use tokio::time::timeout;
 use tokio_util::bytes::Bytes;
+
+#[path = "timeline/media_events.rs"]
+mod media_event_tests;
 
 fn video(ms: u64, width: u16, key: bool) -> MediaFrame {
     MediaFrame::Video {

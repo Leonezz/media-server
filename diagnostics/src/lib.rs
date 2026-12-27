@@ -75,6 +75,20 @@ pub use report::{
     DiagnosticReport, FailureCount, FailureSink, MAX_CHAIN_DEPTH, causes, find_source, typed_causes,
 };
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __set_test_subscriber {
+    ($subscriber:expr) => {{
+        static ANCHOR: ::std::sync::OnceLock<::tracing::Dispatch> = ::std::sync::OnceLock::new();
+        let _ = ANCHOR.get_or_init(|| {
+            ::tracing::Dispatch::new(::tracing::subscriber::NoSubscriber::default())
+        });
+        let dispatch = ::tracing::Dispatch::new($subscriber);
+        ::tracing::dispatcher::set_default(&dispatch)
+    }};
+}
+
 /// Test-only writer for asserting what a real subscriber emitted. The
 /// subscriber is chosen and installed by the test, never by this crate.
 #[cfg(feature = "test-support")]
@@ -83,6 +97,8 @@ pub mod testing {
         io,
         sync::{Arc, Mutex},
     };
+
+    pub use crate::__set_test_subscriber as set_default;
 
     #[derive(Clone, Default)]
     pub struct LogBuffer(Arc<Mutex<Vec<u8>>>);

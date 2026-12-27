@@ -244,6 +244,72 @@ mod tests {
     }
 
     #[test]
+    fn streamid_formatter_omits_the_default_mode_only_when_it_would_overflow() {
+        let prefix = "#!::r=live/cam,u=viewer,s=token,h=edge,x=直播,trace=";
+        let explicit_limit = MAX_STREAM_ID_BYTES - ",m=request".len();
+        for len in [explicit_limit, explicit_limit + 1, MAX_STREAM_ID_BYTES] {
+            let raw = format!("{prefix}{}", "a".repeat(len - prefix.len()));
+            let sid = SrtStreamId::parse(&raw).unwrap();
+            assert_eq!(sid.mode, SrtStreamMode::Request);
+            let formatted = sid.format_access_control();
+            assert!(formatted.len() <= MAX_STREAM_ID_BYTES);
+            assert_eq!(formatted.contains(",m=request"), len == explicit_limit);
+            assert_eq!(SrtStreamId::parse(&formatted).unwrap(), sid);
+            assert_eq!(SrtStreamId::inspect_text(&formatted).parsed.unwrap(), sid);
+
+            let extension = HsExtension::StreamId(RedactedStreamId(formatted));
+            let mut bytes = BytesMut::new();
+            extension.encode(&mut ByteWriter::new(&mut bytes)).unwrap();
+            let mut reader = wire_codec::ByteReader::new(bytes.freeze());
+            assert_eq!(HsExtension::decode_wire(&mut reader).unwrap(), extension);
+        }
+    }
+
+    #[test]
+    fn streamid_explicit_modes_and_plain_paths_obey_the_same_byte_limit() {
+        for mode in ["request", "publish", "bidirectional"] {
+            let prefix = format!("#!::r=live/cam,m={mode},x=");
+            let raw = format!("{prefix}{}", "x".repeat(MAX_STREAM_ID_BYTES - prefix.len()));
+            assert_eq!(
+                SrtStreamId::parse(&raw).unwrap().format_access_control(),
+                raw
+            );
+            let long = format!("{raw}x");
+            for result in [
+                SrtStreamId::parse(&long),
+                SrtStreamId::inspect_text(&long).parsed,
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(SrtFormatError::StreamIdTooLong { len, limit })
+                        if len == long.len() && limit == MAX_STREAM_ID_BYTES
+                ));
+            }
+            let mut bytes = BytesMut::new();
+            let extension = HsExtension::StreamId(RedactedStreamId(long));
+            assert!(matches!(
+                extension.encode(&mut ByteWriter::new(&mut bytes)),
+                Err(SrtFormatError::StreamIdTooLong { .. })
+            ));
+            assert!(bytes.is_empty());
+        }
+
+        for plain in [
+            "a".repeat(MAX_STREAM_ID_BYTES),
+            "live/cam,x=private".to_owned(),
+            "/#!::live/cam,x=private".to_owned(),
+            "/ live/cam,x=private".to_owned(),
+        ] {
+            let sid = SrtStreamId::parse(&plain).unwrap();
+            assert_eq!(sid.format_access_control(), plain);
+            assert_eq!(
+                SrtStreamId::parse(&sid.format_access_control()).unwrap(),
+                sid
+            );
+        }
+    }
+
+    #[test]
     fn streamid_parses_access_control_rejects_duplicates_and_redacts_secrets() {
         let sid =
             SrtStreamId::parse("#!::r=live/cam,m=publish,u=alice,s=SECRET_TOK,t=stream").unwrap();

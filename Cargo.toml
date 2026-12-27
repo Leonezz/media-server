@@ -47,6 +47,8 @@ members = [
     "streamcenter",
     "stream-types",
     "media-core",
+    "media-events",
+    "media-event-dispatch",
     "media-standards",
     "debug_tools",
     "yam_server",
@@ -71,13 +73,13 @@ either = "1"
 zeroize = "1.9"
 tracing = { version = "0.1.44", features = ["log"] }
 async-trait = "0.1"
-opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest-blocking"] }
+opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest"] }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace"] }
 prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-client", "reqwest-rustls"] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "local-time", "registry", "std", "time"] }
 tracing-appender = "0.2.5"
@@ -107,7 +109,7 @@ serde = { version = "1.0.229", features = ["alloc", "derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["alloc", "preserve_order", "raw_value"] }
 config = "0.15.27"
 num = "0.4.3"
-uuid = { version = "1.29.3", features = ["v4", "v7", "fast-rng", "macro-diagnostics", "serde"] }
+uuid = "1.29.3"
 hmac = "0.12.1"
 md-5 = "0.10.6"
 sha1 = "0.10.7"
@@ -125,7 +127,7 @@ axum = "0.8.9"
 rand = "0.9.5"
 rand_core = "0.9.5"
 socket2 = "0.6.1"
-pnet = "0.35.0"
+pnet = { version = "0.35.0", default-features = false }
 dimpl = { version = "0.9.0", default-features = false, features = ["rust-crypto"] }
 rcgen = { version = "0.14.10", default-features = false }
 p256 = { version = "0.14", features = ["ecdh", "ecdsa", "pkcs8"] }
@@ -193,6 +195,7 @@ codec-g711 = { path = "codec/g711", default-features = false }
 codec-g722 = { path = "codec/g722", default-features = false }
 codec-mp3 = { path = "codec/mp3" }
 codec-common = { path = "codec/common" }
+codec-identity = { path = "codec/identity" }
 codec-h264 = { path = "codec/h264" }
 codec-h26x = { path = "codec/h26x" }
 codec-video-metadata = { path = "codec/video-metadata" }
@@ -201,7 +204,9 @@ codec-prores = { path = "codec/prores" }
 codec-vp8 = { path = "codec/vp8" }
 codec-vp9 = { path = "codec/vp9" }
 codec-hevc = { path = "codec/hevc" }
+codec-vvc = { path = "codec/vvc" }
 codec-av1 = { path = "codec/av1" }
+codec-av2 = { path = "codec/av2" }
 
 amf-formats = { path = "formats/amf" }
 dash-formats = { path = "formats/dash" }
@@ -279,6 +284,8 @@ media-standards = { path = "media-standards" }
 wire-macros = { path = "wire/macros" }
 
 media-core = { path = "media-core" }
+media-events = { path = "media-events" }
+media-event-dispatch = { path = "media-event-dispatch" }
 stream-center = { path = "streamcenter" }
 stream-relay = { path = "relay" }
 stream-types = { path = "stream-types" }

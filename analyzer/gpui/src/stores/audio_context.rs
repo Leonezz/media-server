@@ -699,7 +699,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(logs.writer())
             .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
+        (logs, yams_diagnostics::testing::set_default!(subscriber))
     }
 
     #[test]

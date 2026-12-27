@@ -4,7 +4,7 @@ import { Dices, Square } from 'lucide-react';
 import { Button, Sheet, SheetContent } from '@/components/ui/primitives';
 import { resolveEndpoints } from '@/core/api-client';
 import {
-  availablePlayback, MAX_REPLAY_GOPS, PLAY_PROTOCOLS, PLAYBACK, mediaUrl, streamHref, validLayer, validSegment,
+  availablePlayback, availablePublish, MAX_REPLAY_GOPS, PLAY_PROTOCOLS, PLAYBACK, mediaUrl, streamHref, validLayer, validSegment,
   type FlvMode, type PlaybackOptions, type PlayProto, type TrackSelection,
 } from '@/core/media/media-request';
 import { useStudioStore, type DrawerContext } from '@/core/store';
@@ -199,6 +199,7 @@ export function StreamLaunchPanel({
       )}
       {validTarget && mode === 'whip' && (
         <WhipPublishTab
+          enabled={availablePublish('whip', serverInfo)}
           app={app}
           stream={stream}
           httpBaseUrl={endpoints.httpBaseUrl}
@@ -218,7 +219,7 @@ export function StreamLaunchPanel({
       )}
 
       {validTarget && mode === 'cmaf' && (
-        <CmafPublishTab target={target} enabled={serverInfo?.http_media?.publish.includes('cmaf') ?? true}
+        <CmafPublishTab target={target} enabled={availablePublish('cmaf', serverInfo)}
           onOpenStream={handleNavigateStream} />
       )}
 
