@@ -1,0 +1,500 @@
+//! VVenC 1.14.0, ffmpeg trace_headers in decoding order. An ordinary
+//! capture end and a coded end-of-bitstream have different evidence.
+use analyzer_inputs::{
+    AnalysisSession, FrameKind, Inputs, PictureDetails, ReferenceTarget, SliceKind, SubUnitId,
+    ViewKind,
+    ingest::{
+        elementary::{FrameSyntax, assemblies},
+        mpegts::vvc_source,
+    },
+    presentation::{PictureId, PictureOutput, Restart},
+    record_preview_compatible,
+};
+use codec_vvc::{
+    VvcAccessUnitAssembler, VvcAnnexB, VvcCodecError, VvcNalUnit, VvcNaluHeader, VvcNaluType,
+};
+use std::path::Path;
+use tokio_util::bytes::Bytes;
+use wire_codec::{WireDecode, WireEncode};
+
+#[path = "mpegts/vvc_fixture.rs"]
+mod vvc_fixture;
+
+#[path = "../../../codec/vvc/tests/support/refresh.rs"]
+mod refresh;
+
+#[path = "../../../codec/vvc/tests/support/subpictures.rs"]
+mod subpictures;
+
+const VVENC: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc");
+const POC: [i32; 12] = [7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10];
+
+fn raw(bytes: Vec<u8>) -> AnalysisSession {
+    Inputs::from_bytes("test.vvc", bytes.into(), Some(Path::new("test.vvc"))).unwrap()
+}
+
+fn append(bytes: &mut Vec<u8>, nal: &VvcNalUnit) {
+    bytes.extend_from_slice(&[0, 0, 0, 1]);
+    bytes.extend(nal.encode_to_vec().unwrap());
+}
+
+fn with_eob(data: &[u8]) -> Vec<u8> {
+    let mut bytes = data.to_vec();
+    let eob = VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::EobNut), Bytes::new()).unwrap();
+    append(&mut bytes, &eob);
+    bytes
+}
+
+fn check_b_pictures(s: &AnalysisSession, count: usize) {
+    assert!(
+        s.analysis_views(s.tracks[0].id)
+            .iter()
+            .map(|v| v.kind)
+            .eq([ViewKind::Presentation, ViewKind::References])
+    );
+    let graph = s.presentation();
+    let frames = assemblies(s).unwrap().frames();
+    assert_eq!(frames.len(), POC.len());
+    assert_eq!(graph.pictures().len(), POC.len());
+    assert_eq!(graph.displays().len(), count);
+    for (i, (&poc, frame)) in POC.iter().zip(frames.iter()).enumerate() {
+        let refs = s.picture_references(frame.record).unwrap();
+        assert_eq!(refs.poc, i64::from(poc));
+        assert_eq!(refs.slices.len(), 1);
+        let slice = &refs.slices[0];
+        assert!(
+            assemblies(s)
+                .unwrap()
+                .vvc_resampled_references(slice.sub_unit_id)
+                .is_empty()
+        );
+        assert_eq!(slice.sub_unit_id, SubUnitId(frame.coded.start as u32));
+        assert_eq!(
+            slice.slice_type,
+            if i == 0 { SliceKind::I } else { SliceKind::B }
+        );
+        assert_eq!(refs.missing_slot_count(), 0);
+        if i > 0 {
+            assert!(slice.lists.iter().all(|list| !list.is_empty()));
+            for &prior in refs.slots().flatten() {
+                assert!(prior < frame.record);
+                assert!(refs.dpb.before.iter().any(|entry| entry.frame == prior));
+                assert_eq!(
+                    s.reference_dependents(prior)
+                        .iter()
+                        .filter(|&&id| id == frame.record)
+                        .count(),
+                    1
+                );
+            }
+        }
+        let picture = &graph.pictures()[i];
+        let action = graph.action(picture.producer).unwrap();
+        assert_eq!(action.record, frame.record);
+        assert_eq!(action.units, [slice.sub_unit_id]);
+        let display = graph.first_display_for_picture(picture.id);
+        assert_eq!(display.is_some(), (poc as usize) < count);
+        if let Some(event) = display {
+            assert_eq!(event.id.0 as i32, poc);
+            assert_eq!(event.target, Ok(PictureId(i as u32)));
+            assert_eq!(s.display_clock_record(event.id), Some(frame.record));
+            assert_eq!(s.display_time(event.id), s.frame_time(frame.record));
+            assert!(
+                graph
+                    .displays_for_action(event.trigger)
+                    .any(|d| d.id == event.id)
+            );
+        }
+    }
+    let first = graph.displays().first().unwrap();
+    assert_eq!(first.target, Ok(PictureId(3)));
+    assert_ne!(first.trigger, graph.pictures()[3].producer);
+    // The first B uses the IDR in both lists. Only one reverse edge is stored.
+    let b = s.picture_references(frames[1].record).unwrap();
+    let idr = Some(frames[0].record);
+    assert_eq!(b.slices[0].lists, [vec![idr], vec![idr]]);
+}
+
+#[test]
+fn raw_b_pictures_have_an_order_without_a_clock_or_an_assumed_eob() {
+    for (bytes, count) in [(VVENC.to_vec(), 7), (with_eob(VVENC), 12)] {
+        let s = raw(bytes);
+        check_b_pictures(&s, count);
+        for event in s.presentation().displays() {
+            assert!(s.display_time(event.id).is_none());
+        }
+    }
+}
+
+fn transport_pictures(source: &[u8]) -> Vec<Vec<u8>> {
+    // Transport an independently encoded AU per PES. The TS grammar requires
+    // a leading AUD even though VVenC omitted it in the raw byte stream.
+    let annex_b = VvcAnnexB::decode_exact(Bytes::from(with_eob(source))).unwrap();
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let mut pictures = Vec::new();
+    for input in annex_b.units() {
+        pictures.extend(assembler.push(input.nal.clone(), ()).unwrap());
+    }
+    pictures.extend(assembler.finish().unwrap());
+    pictures
+        .into_iter()
+        .map(|au| {
+            let mut bytes = Vec::new();
+            append(&mut bytes, &au.make_aud().unwrap());
+            for (nal, ()) in au.units() {
+                append(&mut bytes, nal);
+            }
+            bytes
+        })
+        .collect()
+}
+
+#[test]
+fn ts_bumps_retain_the_original_pes_clock_and_nal_sources() {
+    use vvc_fixture::{BASE, transport};
+    let packets = transport_pictures(VVENC);
+    // Use non-integral-millisecond PTS and a different DTS progression.
+    let pts = |poc| BASE + 24_123 + 3_003 * poc;
+    let parts: Vec<_> = packets
+        .iter()
+        .zip(POC)
+        .enumerate()
+        .map(|(i, (packet, poc))| {
+            (
+                packet.as_slice(),
+                Some(pts(poc as u64)),
+                Some(BASE + 3_000 * i as u64),
+            )
+        })
+        .collect();
+    let bytes = transport(mpegts_formats::stream_type::VVC, &parts);
+    let s = Inputs::from_bytes("b.ts", bytes.into(), None).unwrap();
+    check_b_pictures(&s, 12);
+    for (i, frame) in assemblies(&s).unwrap().frames().iter().enumerate() {
+        let record = s.frame(frame.record).unwrap();
+        let source = vvc_source(&s, frame.record).unwrap();
+        assert_eq!(source.pes[0].pts, Some(pts(POC[i] as u64)));
+        assert_eq!(source.pes[0].dts, Some(BASE + 3_000 * i as u64));
+        assert_eq!(
+            s.sample_bytes(record, packets[i].len()).unwrap().as_ref(),
+            packets[i]
+        );
+    }
+    for event in s.presentation().displays() {
+        assert_eq!(
+            s.display_time(event.id).unwrap().ticks,
+            pts(u64::from(event.id.0))
+        );
+    }
+}
+
+#[test]
+fn cold_cra_starts_replay_without_seeking_into_skipped_pictures_or_claiming_an_idr() {
+    use vvc_fixture::{BASE, transport};
+    let source = &refresh::VVENC[refresh::CRA_START..];
+    let packets = transport_pictures(source);
+    let pocs = [
+        31, 23, 19, 17, 16, 18, 21, 20, 22, 27, 25, 24, 26, 29, 28, 30, 35, 33, 32, 34, 36,
+    ];
+    let parts: Vec<_> = packets
+        .iter()
+        .zip(pocs)
+        .enumerate()
+        .map(|(i, (packet, poc))| {
+            (
+                packet.as_slice(),
+                Some(BASE + 3_003 * poc),
+                Some(BASE + 3_000 * i as u64),
+            )
+        })
+        .collect();
+    let ts = transport(mpegts_formats::stream_type::VVC, &parts);
+    let ts = Inputs::from_bytes("cra.ts", ts.into(), None).unwrap();
+    for s in [raw(with_eob(source)), ts] {
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), pocs.len());
+        let graph = s.presentation();
+        let first = frames[0].record;
+        assert_eq!(graph.restart(first), Restart::Candidate);
+        assert_eq!(graph.displays().len(), 6);
+        for (i, f) in frames.iter().enumerate() {
+            let row = s.frame(f.record).unwrap();
+            let skipped = (1..=15).contains(&i);
+            let r = s.picture_references(f.record).unwrap();
+            assert_eq!(r.poc, pocs[i] as i64);
+            assert_eq!(r.skipped_rasl(), skipped);
+            assert_eq!(row.kind, FrameKind::VideoDelta);
+            assert!(!row.is_error_propagated);
+            assert_eq!(s.nearest_keyframe_before(f.record), None);
+            assert_eq!(s.nearest_restart_before(f.record), Some(first));
+            assert_eq!(f.reconstruction_supported, !skipped);
+            assert_eq!(record_preview_compatible(&s, row), !skipped);
+            let p = &graph.pictures()[i];
+            assert_eq!(p.output == PictureOutput::Hidden, skipped);
+            if skipped {
+                assert!(graph.first_display_for_picture(p.id).is_none());
+                assert!(s.reference_dependents(f.record).is_empty());
+            } else {
+                let display = graph.first_display_for_picture(p.id).unwrap();
+                assert_eq!(u64::from(display.id.0), pocs[i] - 31);
+                assert_eq!(s.display_clock_record(display.id), Some(f.record));
+                assert_eq!(s.display_time(display.id), s.frame_time(f.record));
+            }
+        }
+    }
+    // With prior history the very same CRA keeps the earlier replay
+    // anchor. Its leading pictures have real references and real output.
+    let s = raw(with_eob(refresh::VVENC));
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(s.presentation().displays().len(), 37);
+    assert_eq!(
+        s.presentation().restart(frames[16].record),
+        Restart::Dependent
+    );
+    for f in frames.range(16..32) {
+        assert_eq!(s.nearest_restart_before(f.record), Some(frames[0].record));
+        assert!(!s.picture_references(f.record).unwrap().skipped_rasl());
+        assert!(record_preview_compatible(&s, s.frame(f.record).unwrap()));
+    }
+}
+
+#[test]
+fn cold_gdr_separates_a_replay_anchor_from_display_and_generated_references() {
+    for count in [0, 1, 2] {
+        let s = raw(refresh::intra_gdr(count));
+        let graph = s.presentation();
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(graph.restart(frames[0].record), Restart::Candidate);
+        // H.266 V4 §8.1.1 step 4 suppresses the CLVSS GDR itself, even
+        // when it is also the recovery point (ph_recovery_poc_cnt == 0).
+        let first_displayed = count.max(1) as usize;
+        assert_eq!(graph.displays().len(), 3 - first_displayed);
+        for (i, f) in frames.iter().enumerate() {
+            let row = s.frame(f.record).unwrap();
+            assert_eq!(row.kind, FrameKind::VideoDelta);
+            assert_eq!(s.nearest_restart_before(f.record), Some(frames[0].record));
+            assert_eq!(record_preview_compatible(&s, row), i >= first_displayed);
+            assert_eq!(
+                graph.pictures()[i].output == PictureOutput::Hidden,
+                i < first_displayed
+            );
+            assert!(!s.picture_references(f.record).unwrap().skipped_rasl());
+        }
+    }
+    let s = raw(refresh::inter_gdr());
+    let f = &assemblies(&s).unwrap().frames()[0];
+    let r = s.picture_references(f.record).unwrap();
+    assert_eq!(r.poc, 1);
+    assert!(r.missing_slot_count() > 0);
+    let PictureDetails::ReferenceSet {
+        decode_start, rps, ..
+    } = &r.details
+    else {
+        panic!("missing GDR reference set")
+    };
+    assert_eq!(*decode_start, None);
+    assert!(rps.iter().any(|entry| entry.used
+        && entry.target == ReferenceTarget::ShortTerm(0)
+        && entry.frame_id.is_none()));
+    assert_eq!(s.nearest_restart_before(f.record), None);
+    assert!(!record_preview_compatible(&s, s.frame(f.record).unwrap()));
+    assert!(s.presentation().displays().is_empty());
+}
+
+#[test]
+fn a_structural_idr_over_the_decoder_limit_is_not_a_seek_candidate() {
+    use vvc_fixture::{FIRST_END, VTM};
+    use wire_codec::{BitRead, BitWrite, MsbBitWriter, RbspBitReader};
+
+    // Enable resolution changes and enlarge only the SPS maximum width.
+    // The VTM PPS still codes 128x96. The decoder budgets the full SPS.
+    let annex = VvcAnnexB::decode_exact(&VTM[..FIRST_END]).unwrap();
+    let sps = &annex.units()[1].nal;
+    let mut reader = RbspBitReader::new(sps.payload().as_ref());
+    let mut writer = MsbBitWriter::new();
+    // FFmpeg trace_headers places sps_res_change_in_clvs_allowed_flag at bit 66.
+    let prefix = 66 - 16;
+    writer
+        .write_bits(prefix, reader.read_bits(prefix).unwrap())
+        .unwrap();
+    assert!(!reader.read_bit().unwrap());
+    writer.write_bit(true);
+    assert_eq!(reader.read_ue().unwrap(), 128);
+    writer.write_ue(17_408).unwrap();
+    while reader.more_rbsp_data() {
+        writer.write_bit(reader.read_bit().unwrap());
+    }
+    writer.write_rbsp_trailing_bits();
+    let oversized = VvcNalUnit::try_new(sps.header(), writer.into_ebsp_bytes()).unwrap();
+    let mut bytes = Vec::new();
+    for (i, unit) in annex.units().iter().enumerate() {
+        append(&mut bytes, if i == 1 { &oversized } else { &unit.nal });
+    }
+    bytes.extend_from_slice(&VTM[..FIRST_END]);
+    let s = raw(bytes);
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 2);
+    let id = frames[0].record;
+    assert_eq!(s.frame(id).unwrap().kind, FrameKind::VideoKey);
+    assert_eq!(s.picture_references(id).unwrap().poc, 0);
+    assert_eq!(s.presentation().restart(id), Restart::Unknown);
+    assert_eq!(s.nearest_restart_before(id), None);
+    assert!(!record_preview_compatible(&s, s.frame(id).unwrap()));
+    let next = frames[1].record;
+    assert_eq!(s.presentation().restart(next), Restart::Candidate);
+    assert_eq!(s.nearest_restart_before(next), Some(next));
+}
+
+#[test]
+fn an_unsupported_mixed_picture_breaks_replay_but_preserves_syntax_until_the_next_idr() {
+    use VvcNaluType::{IdrNLp, TrailNut};
+    use subpictures::{pair, sps};
+
+    let mut bytes = Vec::new();
+    append(&mut bytes, &sps(false));
+    for picture in [
+        pair(&[0x88, 0x01, 0x80], [IdrNLp; 2]),
+        pair(&[0x10, 0x13], [IdrNLp, TrailNut]),
+        pair(&[0x10, 0x23], [TrailNut; 2]),
+    ] {
+        for nal in &picture {
+            append(&mut bytes, nal);
+        }
+    }
+    bytes.extend_from_slice(&vvc_fixture::VTM[..vvc_fixture::FIRST_END]);
+    let s = raw(bytes);
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(s.presentation().displays().len(), frames.len());
+    for (i, f) in frames.iter().enumerate() {
+        let picture = s.picture_references(f.record).unwrap();
+        assert_eq!(picture.poc, [0, 1, 2, 0][i]);
+        let anchor = matches!(i, 0 | 3).then_some(f.record);
+        let lists = s.reference_lists(f.record).unwrap();
+        assert_eq!(lists.replay_start(&s, f.record), anchor);
+        assert_eq!(f.reconstruction_supported, anchor.is_some());
+        assert_eq!(
+            record_preview_compatible(&s, s.frame(f.record).unwrap()),
+            anchor.is_some()
+        );
+    }
+}
+
+#[test]
+fn a_missing_reference_preserves_syntax_and_breaks_dpb_links_until_the_next_idr() {
+    use vvc_fixture::{FIRST_END, SECOND_END, VTM};
+    let bytes = [
+        &VTM[..FIRST_END],
+        &VTM[SECOND_END..],          // POC 2 needs the absent POC 1.
+        &VTM[FIRST_END..SECOND_END], // Cannot revive the old POC 0.
+        VTM,
+    ]
+    .concat();
+    let s = raw(bytes);
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 6);
+    assert_eq!(s.presentation().displays().len(), 4);
+    for (i, low) in [(1, 2), (2, 1)] {
+        let f = &frames[i];
+        let FrameSyntax::Vvc {
+            poc_lsb,
+            poc,
+            output,
+            ..
+        } = f.syntax
+        else {
+            panic!()
+        };
+        assert_eq!(poc_lsb, low);
+        assert_eq!(poc, None);
+        assert_eq!(output, PictureOutput::Unknown);
+        assert!(s.picture_references(f.record).is_none());
+        let error = s.reference_error(f.record).unwrap();
+        assert!(yams_diagnostics::find_source::<VvcCodecError>(error).is_some());
+    }
+    assert!(s.reference_dependents(frames[0].record).is_empty());
+    let restart = s.picture_references(frames[3].record).unwrap();
+    assert!(restart.dpb.before.is_empty());
+    assert!(restart.dpb.marking.is_random_access_reset());
+    assert_eq!(s.reference_dependents(frames[3].record).len(), 2);
+}
+
+#[test]
+fn ts_packet_splits_and_unrelated_loss_preserve_only_the_video_reference_chain() {
+    use vvc_fixture::{crossing, recovered, unrelated_audio_gap, unrelated_pmt_gap};
+    for bytes in [
+        crossing(),
+        recovered(),
+        unrelated_audio_gap(),
+        unrelated_pmt_gap(),
+    ] {
+        let s = Inputs::from_bytes("split.ts", bytes.into(), None).unwrap();
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), 3);
+        for (i, frame) in frames.iter().enumerate() {
+            let refs = s.picture_references(frame.record).unwrap();
+            assert_eq!(refs.poc, i as i64);
+            assert!(
+                refs.slots()
+                    .copied()
+                    .eq((0..i).rev().map(|j| Some(frames[j].record)))
+            );
+            let picture = &s.presentation().pictures()[i];
+            let display = s
+                .presentation()
+                .first_display_for_picture(picture.id)
+                .unwrap();
+            assert_eq!(s.display_time(display.id), s.frame_time(frame.record));
+        }
+    }
+}
+
+#[test]
+fn vvc_rpr_keeps_each_scaled_reference_on_its_real_slice_and_rejects_incompatible_tmvp() {
+    use vvc_fixture::VTM;
+    // Independent FFmpeg trace_headers vectors for PPS scaling offsets
+    // [1,1,1,1] and [1,-1,0,0]. The latter translates a window without
+    // changing the ratio. These edits exercise headers, not pixel decoding.
+    let scaled: &[u8] = &[
+        0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0xa4, 0x92, 0x90, 0x80, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88,
+    ];
+    let shifted: &[u8] = &[
+        0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0xa7, 0xa9, 0x08, 0, 0x81, 0xec, 0x85, 0x96, 0x58, 0x80,
+    ];
+    for (pps, expected) in [(scaled, [15_872, 15_701]), (shifted, [16_384, 16_384])] {
+        for tmvp in [false, true] {
+            let mut tail = VTM[371..].to_vec();
+            if !tmvp {
+                tail[378 - 371] &= !0x10; // ph_temporal_mvp_enabled_flag of POC 1
+            }
+            let bytes = [&VTM[..128], pps, &VTM[144..371], &VTM[124..144], &tail].concat();
+            let s = raw(bytes);
+            let index = assemblies(&s).unwrap();
+            assert_eq!(index.frames().len(), 3);
+            let key = index.frames()[0].record;
+            assert!(index.vvc_resampled_references(SubUnitId(2)).is_empty());
+            for i in 1..=2 {
+                let f = &index.frames()[i];
+                let unit = SubUnitId(f.coded.start as u32);
+                let scales = index.vvc_resampled_references(unit);
+                if tmvp {
+                    assert!(s.reference_error(f.record).is_some());
+                    assert!(s.picture_references(f.record).is_none());
+                    assert!(scales.is_empty());
+                    continue;
+                }
+                let active = scales.iter().filter(|r| r.active).collect::<Vec<_>>();
+                assert_eq!(active.len(), 1);
+                let entry = active[0];
+                assert_eq!((entry.list, entry.index), (0, i - 1));
+                assert_eq!((entry.poc, entry.frame), (0, Some(key)));
+                assert!(entry.scale.constraints_active);
+                assert_eq!([entry.scale.x, entry.scale.y], expected);
+                let refs = s.picture_references(f.record).unwrap();
+                assert_eq!(refs.slices[0].sub_unit_id, unit);
+                assert_eq!(refs.slices[0].lists[entry.list][entry.index], entry.frame);
+            }
+        }
+    }
+}

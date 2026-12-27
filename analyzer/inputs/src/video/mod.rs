@@ -3,13 +3,15 @@
 //! is no process-wide registration or decoder dependency.
 mod av1;
 mod color;
-pub use color::{av1_signal, h26x_signal, indexed_video_color, prores_signal, vp9_signal};
+pub use color::{
+    av1_signal, av2_signal, h26x_signal, indexed_video_color, prores_signal, vp9_signal,
+};
 pub use prores::{indexed_prores_header, prores_framing};
 pub use vp::Vp9Restart;
 mod demuxed;
 mod elementary;
 pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
-pub(crate) use elementary::av2_unit_len;
+pub(crate) use elementary::{av2_unit_len, trace_av2_ivf, trace_vvc_annex_b};
 mod nal;
 mod prores;
 pub(crate) use nal::NAL_WATCHES;
@@ -32,6 +34,34 @@ use tokio_util::bytes::Bytes;
 use wire_codec::{SyntaxNode, SyntaxTree};
 
 type Trace = (SyntaxTree, Option<String>);
+/// A codec may consult a committed assembly only for the exact unit being
+/// inspected. A caller-selected frame alone is not proof of byte ownership.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexedUnit<'a> {
+    pub session: &'a crate::AnalysisSession,
+    pub frame: &'a crate::MediaFrame,
+    pub unit: &'a SubUnit,
+}
+
+impl<'a> IndexedUnit<'a> {
+    pub(crate) fn new(
+        session: &'a crate::AnalysisSession,
+        frame: &'a crate::MediaFrame,
+        target: InspectTarget,
+        id: SubUnitId,
+    ) -> Option<Self> {
+        let unit = session.sub_unit(id)?;
+        (unit.frame_id == frame.id
+            && unit.inspect_target == target
+            && frame.sub_units.contains(&id))
+        .then_some(Self {
+            session,
+            frame,
+            unit,
+        })
+    }
+}
+
 type Mount = fn(
     &crate::AnalysisSession,
     &crate::MediaFrame,
@@ -61,6 +91,7 @@ pub(crate) struct Syntax {
     watches: &'static [&'static str],
     pub prefix: usize,
     pub trace: fn(Bytes, &VideoParameters) -> Trace,
+    pub indexed: Option<fn(Bytes, IndexedUnit<'_>) -> Trace>,
     // A shared configuration may be inspected without any track context.
     pub standalone: Option<fn(Bytes) -> Trace>,
 }
@@ -81,6 +112,7 @@ impl Syntax {
             watches: &[],
             prefix: 0,
             trace,
+            indexed: None,
             standalone: None,
         }
     }

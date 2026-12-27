@@ -28,11 +28,14 @@ pub struct InterpretedSample {
 impl SampleInterpreter {
     /// Keep the original one-based stsd numbering. Each unavailable slot
     /// has its own error and never substitutes a neighboring entry.
+    /// `box_start` and the offsets passed in `IndexedSample` name the
+    /// same byte source, even for captures interleaving several streams.
     pub fn new(
         movie: &MovieBox,
         track: &TrackBox,
         payload: &[u8],
         header_size: u64,
+        box_start: u64,
     ) -> (Self, Vec<Option<Mp4AdapterError>>) {
         let (frag, index) = track_defaults(movie, track, true);
         let empty_keys = crate::cenc::CencKeyRing::default();
@@ -82,7 +85,17 @@ impl SampleInterpreter {
         );
         state.needs_configuration |= initial.is_none();
         state.records = record_spans(track, payload, header_size);
+        state.record_base = box_start;
         (Self { track: state }, errors)
+    }
+
+    /// Only parameters still addressable by a subsequent sample need
+    /// physical origins in the caller's rolling index.
+    pub fn av2_parameter_offsets(&self) -> impl Iterator<Item = usize> + '_ {
+        self.track
+            .av2
+            .iter()
+            .flat_map(|av2| av2.parameter_offsets())
     }
 
     /// Keep the edit in source ticks for decoders that refine the PCM clock.

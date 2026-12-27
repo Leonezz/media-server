@@ -315,8 +315,13 @@ impl Mp4Stream {
             let trak = item.movie_index.map(|i| &movie.tracks[i]);
             let (reader, failures) = match trak {
                 Some(track) => {
-                    let (reader, errors) =
-                        SampleInterpreter::new(&movie, track, &payload, header_size);
+                    let (reader, errors) = SampleInterpreter::new(
+                        &movie,
+                        track,
+                        &payload,
+                        header_size,
+                        packet_range.start as u64,
+                    );
                     (Some(reader), errors)
                 }
                 None => (None, Vec::new()),
@@ -988,6 +993,18 @@ impl Mp4Stream {
             explicit: item.flags_explicit,
         };
         let local = desc.and_then(|d| d.local.clone());
+        let mut av2 = None;
+        if matches!(local, Some(description::Local::Av2(_)))
+            && reader
+                .description(sample.sample_description_index)
+                .is_some()
+        {
+            // The demux stream's logical file offsets can differ from the
+            // capture. Keep SampleSource box-relative and the OBU spans physical.
+            let mut physical = sample;
+            physical.file_offset = range.start as u64;
+            av2 = Some(reader.interpret(raw.clone(), physical, span, shift));
+        }
         let mut failure = None;
         if status == Mp4DescriptionStatus::Supported && local.is_none() {
             match reader.interpret(raw.clone(), sample, span, shift) {
@@ -1034,7 +1051,9 @@ impl Mp4Stream {
             .map(|d| d.codec.clone())
             .unwrap_or_else(|| CodecKind::Unknown("Unknown".into()));
         let missing = desc.is_none();
-        reader.invalidate();
+        if av2.is_none() {
+            reader.invalidate();
+        }
         let state = self
             .indexer
             .tracks
@@ -1105,6 +1124,7 @@ impl Mp4Stream {
                         },
                         location,
                         &desc,
+                        av2.map(|result| (result, &*reader)),
                     )?;
                     check_sample(draft, reader, packet, frame_id, item);
                 }

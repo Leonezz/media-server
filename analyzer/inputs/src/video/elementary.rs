@@ -1,6 +1,7 @@
 //! Physical header inspection. The elementary readers project only completed
 //! codec assemblies into the presentation index.
 //! Raw and enveloped AV2 share the same length-delimited OBU grammar.
+mod av2;
 use super::*;
 use crate::{
     codecs,
@@ -8,19 +9,36 @@ use crate::{
     targets as t, units as u,
 };
 use analyzer_core::{AnalyzerResult, Key, RecordContext, ViewDescriptor, ViewKind};
+use av2::trace_av2_indexed;
+pub(crate) use av2::trace_av2_ivf;
 use codec_av2::obu::{Av2Obu, Av2ObuStream};
 use codec_vvc::{VvcNalUnit, VvcSyntax};
-use wire_codec::{WireDecode, WireInspect};
+mod vvc;
+pub(crate) use vvc::trace_vvc_annex_b;
+use wire_codec::WireDecode;
+
+const PICTURES: ViewDescriptor = ViewDescriptor {
+    key: Key::literal("assembled-pictures"),
+    title: "Picture assembly and output",
+    kind: ViewKind::Presentation,
+};
 
 #[derive(Debug, Clone, Default)]
-struct Assembled;
+struct Assembled<const REFERENCES: bool>;
 
-impl Algorithm for Assembled {
-    const VIEWS: &'static [ViewDescriptor] = &[ViewDescriptor {
-        key: Key::literal("assembled-pictures"),
-        title: "Picture assembly and output",
-        kind: ViewKind::Presentation,
-    }];
+impl<const REFERENCES: bool> Algorithm for Assembled<REFERENCES> {
+    const VIEWS: &'static [ViewDescriptor] = if REFERENCES {
+        &[
+            PICTURES,
+            ViewDescriptor {
+                key: Key::literal("reference-lists"),
+                title: "Reference lists",
+                kind: ViewKind::References,
+            },
+        ]
+    } else {
+        &[PICTURES]
+    };
 
     fn process(_: &mut RecordProducer<'_, Self>, _: RecordContext<'_>) -> AnalyzerResult<()> {
         // AssemblyIndex projects the reader's committed groups immediately
@@ -32,12 +50,13 @@ impl Algorithm for Assembled {
 pub(super) const VVC: Binding = Binding {
     codec: codecs::VVC,
     common: Some(VideoCodecCommon::VVC),
-    install: install::<Producers<Assembled>>,
+    install: install::<Producers<Assembled<true>>>,
     create: create::<Vvc>,
-    limit: None,
+    limit: Some(|_| None),
     configuration: None,
     syntax: &[Syntax {
         payload: PayloadKind::EbspNal,
+        indexed: Some(vvc::trace_indexed),
         embeds_units: true,
         watches: &[
             "nal_unit_type",
@@ -46,7 +65,7 @@ pub(super) const VVC: Binding = Binding {
             "ph_pic_parameter_set_id",
         ],
         ..Syntax::new(t::VVC_NALU, "VVC", RecordRole::Video, |raw, _| {
-            trace(VvcNalUnit::inspect_bytes(raw))
+            vvc::trace_unresolved(raw)
         })
     }],
     unit: |kind| match kind {
@@ -60,7 +79,7 @@ pub(super) const VVC: Binding = Binding {
         _ => None,
     },
     roots: &["vvc_nalu"],
-    sample: |raw, _, _| trace(VvcNalUnit::inspect_bytes(raw)),
+    sample: |raw, _, _| vvc::trace_unresolved(raw),
     contextual: |_, _, _| None,
     mount: None,
 };
@@ -68,20 +87,25 @@ pub(super) const VVC: Binding = Binding {
 pub(super) const AV2: Binding = Binding {
     codec: codecs::AV2,
     common: Some(VideoCodecCommon::AV2),
-    install: install::<Producers<Assembled>>,
+    install: install::<Producers<Assembled<false>>>,
     create: create::<Av2>,
-    limit: None,
+    limit: Some(|_| None),
     configuration: None,
     syntax: &[Syntax {
+        indexed: Some(trace_av2_indexed),
         embeds_units: true,
         watches: &[
             "num_bytes_in_obu",
             "obu_type",
             "obu_tlayer_id",
             "seq_header_id",
+            "order_hint",
+            "base_q_idx",
+            "tg_start",
+            "tg_end",
         ],
         ..Syntax::new(t::AV2_OBU, "AV2", RecordRole::Video, |raw, _| {
-            trace(Av2Obu::inspect_bytes(raw))
+            av2::trace_unresolved(raw)
         })
     }],
     unit: |kind| match kind {
@@ -95,8 +119,8 @@ pub(super) const AV2: Binding = Binding {
     },
     roots: &["av2_obu_stream", "av2_obu", "obu"],
     sample: |raw, framing, _| match framing {
-        Framing::Unit => trace(Av2Obu::inspect_bytes(raw)),
-        Framing::Sample(_) => trace(Av2ObuStream::inspect_bytes(raw)),
+        Framing::Unit => av2::trace_unresolved(raw),
+        Framing::Sample(_) => av2::trace_stream_unresolved(raw),
     },
     contextual: |_, _, _| None,
     mount: None,

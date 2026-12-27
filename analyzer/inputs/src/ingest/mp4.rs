@@ -147,6 +147,8 @@ pub(crate) struct Mp4Records {
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
     configs: imbl::HashMap<FrameId, Configuration>,
+    // In-band activation and the stored declaration have distinct origins.
+    av2_declarations: imbl::HashMap<FrameId, FrameId>,
     // Track IDs are local to an initialization segment. Edits remain in
     // source ticks across changes of sample description and PCM clock.
     edits: imbl::HashMap<(PacketId, u32), mp4_adapter::timeline::PresentationEdit>,
@@ -271,6 +273,8 @@ pub trait Movie {
     fn mp4_box_type(&self, id: PacketId) -> Option<[u8; 4]>;
     fn mp4_sample_box(&self, frame: &MediaFrame) -> Option<(PacketId, &'static str)>;
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record>;
+    /// The stored av2C/au2C record for this sample's active generation.
+    fn mp4_av2_declaration(&self, id: FrameId) -> Option<FrameId>;
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded>;
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget;
     fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8>;
@@ -309,6 +313,16 @@ impl Movie for AnalysisSession {
 
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record> {
         self.builtin()?.container_configs.mp4.frames.get(&id)
+    }
+
+    fn mp4_av2_declaration(&self, id: FrameId) -> Option<FrameId> {
+        let config = self.mp4_record(id)?.config?;
+        let mp4 = &self.builtin()?.container_configs.mp4;
+        mp4.av2_declarations.get(&config).copied().or_else(|| {
+            self.frame(config)
+                .filter(|f| f.codec == crate::codecs::AV2)
+                .map(|f| f.id)
+        })
     }
 
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded> {
@@ -905,9 +919,13 @@ impl Track {
                     ),
                 };
             }
+            // A valid sample entry does not establish any usable reference
+            // slots. Only a supported closed sequence can start AV2 replay.
+            let has_restart = indexed.codec != crate::codecs::AV2
+                || (capabilities.indexed && capabilities.preview_compatible);
             capabilities.indexed = true;
             capabilities.preview_compatible =
-                capabilities.demux_supported && capabilities.reason.is_none();
+                has_restart && capabilities.demux_supported && capabilities.reason.is_none();
         } else if indexed.kind == FrameKind::Unit
             && indexed.codec == crate::codecs::HEVC
             && let Some(info) = &mut track.container_info
@@ -1074,6 +1092,8 @@ mod tests {
             crate::codecs::VP8,
             crate::codecs::VP9,
             crate::codecs::AV1,
+            crate::codecs::AV2,
+            crate::codecs::VVC,
         ] {
             assert_eq!(preview_limit(&codec, None), None);
         }

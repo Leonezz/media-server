@@ -6,7 +6,7 @@ pub use analyzer_core::inspect::*;
 use http::inspect as inspect_http;
 mod mp4;
 
-use crate::video::{Bindings, Framing};
+use crate::video::{Bindings, Framing, IndexedUnit};
 use dash_formats::mpd::Mpd;
 use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
@@ -146,6 +146,42 @@ impl Inspector for crate::index::SessionIndex {
         inspect_builtin(session, target, label, backing, frame)
     }
 }
+/// Reassembled bytes are supplied by the caller. Match each fragment in
+/// order against the immutable source without flattening the entire capture.
+fn matches_source(
+    session: &AnalysisSession,
+    backing: &ByteBacking,
+    ranges: &[std::ops::Range<usize>],
+) -> bool {
+    match backing {
+        ByteBacking::StreamSlice {
+            outer_range,
+            layer_range,
+        } => {
+            ranges == std::slice::from_ref(layer_range)
+                && outer_range.start <= layer_range.start
+                && layer_range.end <= outer_range.end
+        }
+        ByteBacking::Reassembled {
+            bytes,
+            source_ranges,
+        } if !ranges.is_empty() && ranges == source_ranges => {
+            let mut remaining = bytes.as_ref();
+            for range in ranges {
+                let Some((part, rest)) = remaining.split_at_checked(range.len()) else {
+                    return false;
+                };
+                if !session.source.matches_at(range.start, part) {
+                    return false;
+                }
+                remaining = rest;
+            }
+            remaining.is_empty()
+        }
+        _ => false,
+    }
+}
+
 fn inspect_builtin(
     session: &AnalysisSession,
     target: InspectTarget,
@@ -160,15 +196,41 @@ fn inspect_builtin(
     let projection = syntax
         .and(media)
         .and_then(|frame| crate::ingest::projected_units(session, frame));
-    let parameters = match projection {
-        // A projection's ordering key belongs to the verified unit. A forged
-        // fragment list or a failed source cannot borrow another unit's sets.
-        Some(Ok(units)) => units
+    // A projection's ordering key belongs to the verified unit. A forged
+    // fragment list or a failed source cannot borrow another unit's sets.
+    let projected = projection.as_ref().and_then(|result| {
+        let mut matches = result
+            .as_ref()
+            .ok()?
             .iter()
-            .find(|unit| unit.target == target && unit.backing == backing)
-            .map_or(&VideoParameters::Missing, |unit| {
-                session.video_parameters(frame, unit.before)
-            }),
+            .filter(|unit| unit.target == target && unit.backing == backing);
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    });
+    let indexed = syntax.and_then(|syntax| {
+        let trace = syntax.indexed?;
+        let frame = media?;
+        let id = if projection.is_some() {
+            projected?.unit?
+        } else {
+            let mut matches = frame.sub_units.iter().copied().filter(|&id| {
+                session.sub_unit(id).is_some_and(|unit| {
+                    unit.inspect_target == target
+                        && matches_source(session, &backing, session.unit_ranges(unit))
+                })
+            });
+            let id = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            id
+        };
+        Some((trace, IndexedUnit::new(session, frame, target, id)?))
+    });
+    let parameters = match projection {
+        Some(_) => projected.map_or(&VideoParameters::Missing, |unit| {
+            session.video_parameters(frame, unit.before)
+        }),
         None if let ByteBacking::StreamSlice { layer_range, .. } = &backing => {
             session.video_parameters(frame, layer_range.start)
         }
@@ -218,7 +280,7 @@ fn inspect_builtin(
             inspect_flv_tag_tree(bindings, &slice, context, parameters)
         }
         crate::targets::ANNEX_B | crate::targets::IVF_HEADER | crate::targets::IVF_FRAME => {
-            framing::inspect(session, target, &slice, frame, parameters)
+            framing::inspect(session, target, &slice, &backing, frame, parameters)
         }
         _ if let Some(syntax) = syntax => {
             let skip = syntax.prefix.min(slice.len());
@@ -226,7 +288,9 @@ fn inspect_builtin(
                 layer_range.start += skip;
             }
             let bytes = slice.slice(skip..);
-            let (tree, error) = if media.is_none()
+            let (tree, error) = if let Some((trace, context)) = indexed {
+                trace(bytes.clone(), context)
+            } else if media.is_none()
                 && let Some(trace) = syntax.standalone
             {
                 trace(bytes.clone())

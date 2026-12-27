@@ -811,7 +811,7 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
 #[test]
 fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
     use analyzer_inputs::{
-        TrackCapabilityReason, codecs,
+        codecs,
         ingest::{elementary::assemblies, mpegts::vvc_source},
         record_preview_compatible,
     };
@@ -850,11 +850,8 @@ fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
         assert_eq!(s.frames.len(), 4);
         let caps = s.track_capabilities(track.id).unwrap();
         assert!(caps.discovered && caps.demux_supported && caps.indexed && caps.syntax_inspectable);
-        assert!(!caps.preview_compatible);
-        assert_eq!(
-            caps.reason,
-            Some(TrackCapabilityReason::NoPreviewDecoder { codec: codecs::VVC })
-        );
+        assert!(caps.preview_compatible);
+        assert_eq!(caps.reason, None);
         let cfg = &s.frames[0];
         assert!(cfg.payload_range.is_empty());
         assert_eq!(cfg.kind, FrameKind::Config);
@@ -895,7 +892,7 @@ fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
             (third, &VTM[SECOND_END..]),
         ] {
             let source = vvc_source(&s, f.id).unwrap();
-            assert!(!record_preview_compatible(&s, f));
+            assert!(record_preview_compatible(&s, f));
             assert_eq!(s.sample_binding(f).configuration, Some(cfg.id));
             assert_eq!(s.sample_bytes(f, raw_au.len()).unwrap().as_ref(), raw_au);
             assert!(s.sample_bytes(f, raw_au.len() - 1).is_err());
@@ -915,6 +912,12 @@ fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
             assert_eq!(view.target, targets::ANNEX_B);
             assert!(view.error_message.is_none(), "{:?}", view.error_message);
             assert_eq!(view.raw_bytes.as_ref(), raw_au);
+            let assembled_poc = view.tree.find_by_path("ph_pic_order_cnt_lsb").unwrap();
+            assert_eq!(
+                assembled_poc.value,
+                wire_codec::SyntaxValue::UInt(u64::from(f.id.0 - 1))
+            );
+            assert!(view.tree.find_by_path("missing_context").is_none());
             assert_eq!(stack.slots[1].siblings.len(), source.pes.len());
             for (part, node) in source.pes.iter().zip(&stack.slots[1].siblings) {
                 let view = inspect_lineage_node(&s, node).unwrap();
@@ -949,6 +952,17 @@ fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
                 assert_eq!(view.target, targets::VVC_NALU);
                 assert!(view.error_message.is_none(), "{:?}", view.error_message);
                 assert_eq!(view.raw_bytes.as_ref(), &raw_au[nal.nal_range.clone()]);
+                if nal
+                    .nal_range
+                    .contains(&assembled_poc.span.byte_range().start)
+                {
+                    let bare_poc = view.tree.find_by_path("ph_pic_order_cnt_lsb").unwrap();
+                    assert_eq!(bare_poc.value, assembled_poc.value);
+                    assert_eq!(
+                        bare_poc.span.shifted_bytes(nal.nal_range.start as u32),
+                        assembled_poc.span
+                    );
+                }
                 assert_eq!(
                     view.tree
                         .find_by_path("nal_unit_type")
@@ -1028,6 +1042,52 @@ fn vvc_ts_redundant_aud_and_sets_stay_physical_but_bind_only_the_selected_sets()
         config_stack.active_node().unwrap().sub_unit_id,
         Some(active.id)
     );
+}
+
+#[test]
+fn vvc_ts_preserves_discarded_nal_sources_and_only_binds_live_vcl_units() {
+    use analyzer_inputs::ingest::{elementary::assemblies, mpegts::vvc_source};
+    use vvc_fixture::*;
+    let raw = [
+        &VTM[..187],
+        &[0, 0, 0, 1, 0, 0xe9, 0x80],
+        &[0, 0, 0, 1, 0x40, 0x41, 0x80],
+        &VTM[187..306],
+        &[0, 0, 0, 1, 0x40, 0xa1, 0x80],
+        &[0, 0, 0, 1, 0, 0xf9, 0x80],
+        &VTM[306..FIRST_END],
+    ]
+    .concat();
+    let ts = transport(
+        mpegts_formats::stream_type::VVC,
+        &[(&raw[..199], Some(BASE), None), (&raw[199..], None, None)],
+    );
+    let s = Inputs::from_bytes("ignored.ts", ts.into(), None).unwrap();
+    let picture = &assemblies(&s).unwrap().frames()[0];
+    let frame = s.frame(picture.record).unwrap();
+    let au = vvc_source(&s, frame.id).unwrap();
+    assert_eq!(s.sample_bytes(frame, raw.len()).unwrap().as_ref(), &raw);
+    assert_eq!(picture.group.len(), 11);
+    let group = picture.group.start;
+    assert_eq!(picture.coded, group + 7..group + 8);
+    let slice = s.sub_units[group + 7].id;
+    let action = s.presentation().action_for_unit(slice).unwrap();
+    assert_eq!(action.units, [slice]);
+    assert_eq!(
+        s.picture_references(frame.id).unwrap().slices[0].sub_unit_id,
+        slice
+    );
+    assert_eq!(au.nals[7].unit_index, Some(6));
+    for i in [6, 8] {
+        let discarded = &s.sub_units[group + i];
+        assert_eq!(au.nals[i].unit_index, None);
+        assert!(s.presentation().action_for_unit(discarded.id).is_none());
+        let stack = s.resolve_lineage(EntityAnchor::SubUnit(discarded.id));
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.raw_bytes.as_ref(), &raw[au.nals[i].nal_range.clone()]);
+        assert!(view.tree.find_by_path("discarded_payload").is_some());
+    }
+    assert_eq!(s.unit_ranges(&s.sub_units[group + 6]).len(), 2);
 }
 
 #[test]

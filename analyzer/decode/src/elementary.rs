@@ -1,0 +1,716 @@
+//! Replay committed NAL/OBU groups, independently of container record count.
+//! A later display selects the original producer. Decoding just the trigger
+//! record would use the wrong picture for a reordered stream.
+
+use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, SubUnitId};
+use analyzer_inputs::Movie;
+use analyzer_inputs::ingest::elementary::{AssemblyIndex, FrameAssembly, FrameSyntax, assemblies};
+use analyzer_playback::{
+    ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PictureHashCheck,
+    PictureHashMethod, PlaneLayout, VideoPlanes,
+};
+use codec_av2::{
+    assembly::{Av2TemporalAssembler, Av2TemporalUnit},
+    decode as av2,
+    obu::Av2Obu,
+};
+use codec_vvc::{
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcChromaFormat, VvcNalUnit, decode as vvc,
+};
+use tokio_util::bytes::Bytes;
+use wire_codec::WireDecode;
+
+use crate::{
+    errors::VideoIssue,
+    replay::{Configuration, PictureTarget, Replay, ReplayGoal, ReplayPlan, Seek},
+    video::{DecodePurpose, PictureDecoder, h26x_color},
+};
+
+#[derive(Default)]
+pub(super) struct VvcDecoder(Option<Box<Replay<Vvc>>>);
+
+#[derive(Default)]
+pub(super) struct Av2Decoder(Option<Box<Replay<Av2>>>);
+
+struct Record<'a> {
+    session: &'a AnalysisSession,
+    index: &'a AssemblyIndex,
+    assembly: &'a FrameAssembly,
+}
+
+impl Record<'_> {
+    fn bytes(&self, id: SubUnitId, budget: &mut usize) -> Result<Bytes, VideoIssue> {
+        let unit = self.session.sub_unit(id).ok_or("Missing picture input")?;
+        let bytes = self
+            .session
+            .source
+            .gather_bytes(self.session.unit_ranges(unit), *budget)?;
+        *budget = budget
+            .checked_sub(bytes.len())
+            .ok_or("Picture input exceeds byte limit")?;
+        Ok(bytes)
+    }
+}
+
+struct Image {
+    planes: VideoPlanes,
+    color: ColorConversion,
+    label: String,
+    hash: Option<PictureHashCheck>,
+}
+
+/// The replay owner commits a checkpoint only after all pictures in the
+/// record are consumed. For an early selection the remaining bytes belong
+/// to a different picture and are never needed to decode this one.
+fn replay<D: Default>(
+    session: &AnalysisSession,
+    record: &MediaFrame,
+    purpose: DecodePurpose,
+    cursor: &mut Option<Box<Replay<D>>>,
+    cancelled: impl FnMut() -> bool,
+    blocked: &mut Option<FrameId>,
+    mut push: impl FnMut(
+        &mut D,
+        Record<'_>,
+        Option<PictureTarget>,
+        &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Image>, VideoIssue>,
+) -> Result<DecodedVideoFrame, FrameError> {
+    let invalid = |summary| VideoIssue::Invalid(summary).at(record.id, "picture.select");
+    let selection = PictureTarget::display(session, record.id, purpose)
+        .map_err(|e| e.at(record.id, "picture.select"))?;
+    let target = session
+        .frame(selection.record)
+        .filter(|f| f.track_id == record.track_id && f.codec == record.codec)
+        .ok_or_else(|| invalid("Missing picture producer on the selected track"))?;
+    let first = session
+        .presentation()
+        .action(selection.producer)
+        .and_then(|a| a.units.first())
+        .ok_or_else(|| invalid("Producer has no physical input"))?;
+    let index = assemblies(session).ok_or_else(|| invalid("Missing picture assembly index"))?;
+    // A VVC suffix APS belongs to an earlier picture even when a later IDR
+    // itself has no need for it. Seek from the original delivery in that case.
+    let anchor = if target.codec == analyzer_inputs::codecs::VVC {
+        session
+            .reference_lists(target.id)
+            .and_then(|lists| lists.replay_start(session, target.id))
+            .filter(|&start| {
+                session
+                    .nearest_restart_before(target.id)
+                    .is_some_and(|key| start < key)
+            })
+    } else {
+        None
+    };
+    let goal = ReplayGoal::Picture(purpose);
+    let seek = Seek {
+        session,
+        target,
+        observe_from: target.id,
+        goal,
+    };
+    let mut selected = None;
+    seek.run_from(
+        ReplayPlan {
+            configuration: Configuration::PerUnit,
+            anchor,
+            fork: None,
+        },
+        cursor,
+        cancelled,
+        blocked,
+        |decoder, frame, stop| {
+            let mut frames = index.for_record(frame.id).peekable();
+            if frames.peek().is_none() {
+                if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+                    return Err("Unresolved picture on the replay path".into());
+                }
+                return Ok(true);
+            }
+            while let Some(assembly) = frames.next() {
+                if stop() {
+                    return Err(VideoIssue::Cancelled);
+                }
+                let chosen = frame.id == target.id && assembly.coded.contains(&(first.0 as usize));
+                let input = Record {
+                    session,
+                    index,
+                    assembly,
+                };
+                let image = push(decoder, input, chosen.then_some(selection), stop)?;
+                if chosen {
+                    selected = image;
+                    return Ok(frames.peek().is_none());
+                }
+            }
+            Ok(true)
+        },
+    )?;
+    let image =
+        selected.ok_or_else(|| invalid("Missing reconstruction for the selected picture"))?;
+    let clock = selection
+        .event
+        .and_then(|e| session.display_clock_record(e))
+        .and_then(|id| session.frame(id))
+        .unwrap_or(target);
+    Ok(DecodedVideoFrame {
+        planes: image.planes,
+        color: image.color,
+        blocks: None,
+        block_error: None,
+        picture_hash: image.hash,
+        pts_ms: clock.pts_ms,
+        label: image.label,
+    })
+}
+
+fn supports_thumbnail(s: &AnalysisSession, id: FrameId) -> bool {
+    PictureTarget::display(s, id, DecodePurpose::Thumbnail).is_ok_and(|p| {
+        s.nearest_restart_before(p.record).is_some()
+            && s.frame(p.record)
+                .is_some_and(|f| !f.is_corrupted && !f.is_error_propagated)
+            && s.presentation()
+                .action(p.producer)
+                .and_then(|a| a.units.first())
+                .zip(assemblies(s))
+                .is_some_and(|(&first, index)| {
+                    index.for_record(p.record).any(|f| {
+                        f.coded.contains(&(first.0 as usize)) && f.reconstruction_supported
+                    })
+                })
+    })
+}
+
+#[derive(Default)]
+struct Vvc {
+    assembler: Option<(FrameId, VvcAccessUnitAssembler)>,
+    decoder: vvc::Decoder,
+}
+
+/// The playback surface shows one verdict. Check all methods before choosing
+/// a representative one, so a valid checksum cannot mask a failing digest.
+fn vvc_hash(
+    picture: &vvc::Picture,
+    record: FrameId,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<Option<PictureHashCheck>, VideoIssue> {
+    let mut result = None;
+    let mut priority = 0;
+    let mut checks = picture.hash_checks();
+    loop {
+        if stop() {
+            return Err(VideoIssue::Cancelled);
+        }
+        let Some(check) = checks.next() else { break };
+        let (rank, check) = match check {
+            vvc::HashCheck::Invalid(error) => (
+                4,
+                PictureHashCheck::Invalid(Box::new(
+                    VideoIssue::from(error).at(record, "vvc.picture_hash"),
+                )),
+            ),
+            vvc::HashCheck::Unsupported { hash_type } => {
+                (1, PictureHashCheck::Unsupported { hash_type })
+            }
+            vvc::HashCheck::Compared { method, y, chroma } => {
+                let method = match method {
+                    vvc::HashMethod::Md5 => PictureHashMethod::Md5,
+                    vvc::HashMethod::Crc => PictureHashMethod::Crc,
+                    vvc::HashMethod::Checksum => PictureHashMethod::Checksum,
+                };
+                let check = PictureHashCheck::Compared { method, y, chroma };
+                (if check.is_verified() { 2 } else { 3 }, check)
+            }
+        };
+        if rank > priority {
+            priority = rank;
+            result = Some(check);
+        }
+    }
+    Ok(result)
+}
+
+impl Vvc {
+    fn assemble(
+        &mut self,
+        record: &Record<'_>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<VvcAccessUnit, VideoIssue> {
+        use analyzer_inputs::ingest::{
+            elementary::{VvcProjection, VvcRestartParameter},
+            mpegts::vvc_source,
+        };
+
+        let frame = record.assembly;
+        let FrameSyntax::Vvc {
+            operating_point,
+            declaration,
+            ..
+        } = frame.syntax
+        else {
+            return Err("Expected a VVC access unit".into());
+        };
+        let parser = if let Some((previous, mut parser)) = self.assembler.take() {
+            // A newly selected PPS can have been declared between these
+            // two AUs, for example when capture began after its original
+            // transmission. Older slots are already in the live assembler.
+            if let Some(id) = declaration
+                && id > previous
+            {
+                let updates = record
+                    .index
+                    .vvc_active_parameters(frame)
+                    .filter_map(|p| match p {
+                        VvcRestartParameter::Declared { record, nal } if record == id => Some(nal),
+                        _ => None,
+                    });
+                parser
+                    .supply_missing_parameters(updates)
+                    .map_err(vvc::DecodeError::from)?;
+            }
+            parser
+        } else {
+            // Restore earlier slots, including those an IDR does not itself
+            // activate. These parameters do not precede the AUD on the wire.
+            let mut sets = Vec::new();
+            let mut remaining = codec_vvc::VvcConfig::MAX_PARAMETER_BYTES;
+            for parameter in record.index.vvc_restart_parameters(frame) {
+                if stop() {
+                    return Err(VideoIssue::Cancelled);
+                }
+                sets.push(match parameter {
+                    VvcRestartParameter::Unit(id) => {
+                        let bytes = record.bytes(id, &mut remaining)?;
+                        VvcNalUnit::decode_exact(bytes).map_err(vvc::DecodeError::from)?
+                    }
+                    VvcRestartParameter::Declared { nal, .. } => {
+                        remaining = remaining
+                            .checked_sub(nal.encoded_len())
+                            .ok_or("VVC restart parameter sets exceed byte limit")?;
+                        nal.clone()
+                    }
+                });
+            }
+            VvcAccessUnitAssembler::try_with_parameter_sets(&sets)
+                .map_err(vvc::DecodeError::from)?
+        };
+        // A seek can start after the original OPI. Use each AU's actual
+        // selection so a later CVS may supersede the initial choice.
+        let mut parser = parser.with_operating_point(operating_point);
+        let mut remaining = VvcAccessUnitAssembler::<()>::MAX_UNIT_BYTES;
+        let transport = vvc_source(record.session, frame.record);
+        for (index, i) in frame.group.clone().enumerate() {
+            if stop() {
+                return Err(VideoIssue::Cancelled);
+            }
+            // MPEG-TS can repeat an AUD and its parameter sets. Keep those
+            // bytes inspectable, but replay exactly the demuxer's logical AU.
+            if let Some(ts) = transport
+                && ts
+                    .nals
+                    .get(index)
+                    .ok_or("Missing VVC NAL source")?
+                    .unit_index
+                    .is_none()
+            {
+                continue;
+            }
+            let id = SubUnitId(i as u32);
+            let projection = record.index.vvc_projection(id);
+            if projection == VvcProjection::Excluded {
+                continue;
+            }
+            let bytes = record.bytes(id, &mut remaining)?;
+            let mut nal = VvcNalUnit::decode_exact(bytes).map_err(vvc::DecodeError::from)?;
+            if let VvcProjection::Rewritten(rewrite) = projection {
+                nal = rewrite.apply(&nal).map_err(vvc::DecodeError::from)?;
+            }
+            if parser
+                .push(nal, ())
+                .map_err(vvc::DecodeError::from)?
+                .is_some()
+            {
+                return Err("Multiple pictures in one indexed VVC access unit".into());
+            }
+        }
+        let unit = parser
+            .finish()
+            .map_err(vvc::DecodeError::from)?
+            .ok_or("Expected a complete VVC picture")?;
+        if unit.operating_point() != operating_point {
+            return Err("Replayed VVC operating point changed".into());
+        }
+        self.assembler = Some((frame.record, parser));
+        Ok(unit)
+    }
+
+    fn push(
+        &mut self,
+        input: Record<'_>,
+        chosen: bool,
+        verify: bool,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Image>, VideoIssue> {
+        // Reassembling only committed pictures creates fresh, contiguous
+        // positions even across a damaged NAL. Require the original DPB
+        // transition and its proven restart before touching the decoder.
+        let id = input.assembly.record;
+        let lists = input
+            .session
+            .reference_lists(id)
+            .ok_or("Missing VVC reference index")?;
+        if let Some(error) = lists.failure(id) {
+            return Err(error.clone().into());
+        }
+        let FrameSyntax::Vvc {
+            poc: Some(expected),
+            ..
+        } = input.assembly.syntax
+        else {
+            return Err("Unresolved VVC picture order count".into());
+        };
+        let start = lists
+            .replay_start(input.session, id)
+            .ok_or("No verified VVC restart point")?;
+        if self.assembler.is_none() && start != id {
+            return Err("Incomplete VVC replay history".into());
+        }
+        let au = self.assemble(&input, stop)?;
+        let picture = self.decoder.decode(&au)?;
+        if lists.picture(id).is_some_and(|p| p.skipped_rasl()) {
+            if picture.is_some() || chosen {
+                return Err("Skipped VVC RASL has no reconstruction".into());
+            }
+            return Ok(None);
+        }
+        let pic = picture.ok_or("Unexpectedly skipped VVC picture")?;
+        if pic.poc() != expected {
+            return Err("Reconstructed VVC picture has a different POC".into());
+        }
+        if !chosen {
+            return Ok(None);
+        }
+        let layout = match pic.chroma_format() {
+            VvcChromaFormat::Monochrome => PlaneLayout::Monochrome,
+            VvcChromaFormat::Yuv420 => PlaneLayout::Yuv420,
+            VvcChromaFormat::Yuv422 => PlaneLayout::Yuv422,
+            VvcChromaFormat::Yuv444 => PlaneLayout::Yuv444,
+        };
+        let planes = VideoPlanes::try_from_rows(
+            pic.size(),
+            layout,
+            pic.bit_depth(),
+            |c| pic.rows(c as usize),
+            &mut *stop,
+        )?;
+        let signal = au.config().sequence().vui.as_ref().and_then(|v| v.signal());
+        Ok(Some(Image {
+            planes,
+            hash: if verify {
+                vvc_hash(&pic, input.assembly.record, stop)?
+            } else {
+                None
+            },
+            color: h26x_color(signal),
+            label: format!(
+                "VVC · {} · {}b · POC {}",
+                layout.label(),
+                pic.bit_depth(),
+                pic.poc()
+            ),
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Av2 {
+    assembler: Option<Av2TemporalAssembler>,
+    decoder: av2::Decoder,
+    last: Option<SubUnitId>,
+    pending: Option<PendingAv2>,
+}
+
+struct PendingAv2 {
+    start: usize,
+    unit: Av2TemporalUnit,
+    next: usize,
+}
+
+impl Av2 {
+    fn assemble(
+        &mut self,
+        record: &Record<'_>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Av2TemporalUnit, VideoIssue> {
+        let frame = record.assembly;
+        let FrameSyntax::Av2 {
+            previous, access, ..
+        } = frame.syntax
+        else {
+            return Err("Expected an AV2 temporal unit".into());
+        };
+        // Re-parsing the available OBUs creates a new, apparently continuous
+        // assembler. Only the original index knows if a failed TU intervened.
+        if access == codec_av2::assembly::Av2RandomAccess::Closed {
+            *self = Self::default();
+        } else if previous.is_none() || previous != self.last {
+            return Err(av2::DecodeError::MissingReference.into());
+        }
+        if self.assembler.is_none() {
+            let mut assembler = Av2TemporalAssembler::default();
+            // Replay the declaration as a whole. A parameter unselected at
+            // the key can be activated by a later producer. Its provenance
+            // belongs to the sample description, even in a moov after mdat.
+            if let Some(config) = record.session.mp4_av2_declaration(frame.record) {
+                let declaration = record
+                    .session
+                    .frame(config)
+                    .ok_or("Missing AV2 declaration")?;
+                // Individual declarations have distinct limits checked by
+                // the assembler (including the larger limit for QM OBUs).
+                let mut remaining = Av2TemporalAssembler::MAX_UNIT_BYTES;
+                let mut external = Vec::new();
+                let mut start = None;
+                let mut end = None;
+                for &id in &declaration.sub_units {
+                    if stop() {
+                        return Err(VideoIssue::Cancelled);
+                    }
+                    let unit = record.session.sub_unit(id).ok_or("Missing AV2 parameter")?;
+                    let begin = unit.byte_range.start;
+                    if unit.frame_id != config || end.is_some_and(|prev| prev != begin) {
+                        return Err("Disjoint external AV2 parameter sources".into());
+                    }
+                    start.get_or_insert(begin);
+                    end = Some(unit.byte_range.end);
+                    external.push(
+                        Av2Obu::decode_exact(record.bytes(id, &mut remaining)?)
+                            .map_err(av2::DecodeError::from)?,
+                    );
+                }
+                if let Some(offset) = start {
+                    assembler
+                        .install_external_parameters(offset, &external)
+                        .map_err(av2::DecodeError::from)?;
+                }
+            }
+            self.assembler = Some(assembler);
+        }
+        let assembler = self.assembler.as_mut().ok_or("AV2 assembler unavailable")?;
+        let mut remaining = Av2TemporalAssembler::MAX_UNIT_BYTES;
+        let mut obus = Vec::new();
+        let mut sample = None;
+        for i in frame.group.clone() {
+            if stop() {
+                return Err(VideoIssue::Cancelled);
+            }
+            let id = SubUnitId(i as u32);
+            let bytes = record.bytes(id, &mut remaining)?;
+            let obu = Av2Obu::decode_exact(bytes).map_err(av2::DecodeError::from)?;
+            let offset = record
+                .session
+                .sub_unit(id)
+                .ok_or("Missing AV2 OBU")?
+                .byte_range
+                .start;
+            if i == frame.group.start
+                && obu.header().obu_type != codec_av2::obu::Av2ObuType::TemporalDelimiter
+            {
+                sample = Some(offset);
+            }
+            if sample.is_some() {
+                obus.push(obu);
+            } else if assembler
+                .push(offset, obu)
+                .map_err(av2::DecodeError::from)?
+                .is_some()
+            {
+                return Err("Multiple temporal units in an AV2 group".into());
+            }
+        }
+        if let Some(offset) = sample {
+            Ok(assembler
+                .assemble_external_unit(offset, obus)
+                .map_err(av2::DecodeError::from)?)
+        } else {
+            assembler
+                .finish()
+                .map_err(av2::DecodeError::from)?
+                .ok_or_else(|| "Missing complete AV2 temporal unit".into())
+        }
+    }
+
+    fn push(
+        &mut self,
+        input: Record<'_>,
+        selected: Option<PictureTarget>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Image>, VideoIssue> {
+        // Multiple producers may share an IVF/MP4 record or occupy separate
+        // raw OBU records. Commit the assembler exactly once, and advance
+        // the pixel decoder once for each physical instruction in that TU.
+        let start = input.assembly.group.start;
+        let mut pending = match self.pending.take() {
+            Some(pending) => pending,
+            None => PendingAv2 {
+                start,
+                unit: self.assemble(&input, stop)?,
+                next: 0,
+            },
+        };
+        let tu = &pending.unit;
+        let index = pending.next;
+        let frame = tu.frames().get(index).ok_or("Missing AV2 instruction")?;
+        let coded = frame.obu_range();
+        if start != pending.start
+            || input.assembly.group.len() != tu.obus().len()
+            || input.assembly.coded != (start + coded.start..start + coded.end)
+        {
+            return Err(av2::DecodeError::MissingReference.into());
+        }
+        let pic = self.decoder.decode_frame(tu, index)?;
+        if index + 1 == tu.frames().len() {
+            self.last = Some(SubUnitId((start + tu.frames()[0].obu_range().start) as u32));
+        } else {
+            pending.next += 1;
+            self.pending = Some(pending);
+        }
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        let pic = pic.ok_or("An AV2 show-existing action has no new reconstruction")?;
+        // An explicit show-existing instruction can change or disable grain.
+        // An implicit output released by that same instruction still uses its
+        // own producer's model. Reference storage always stays ungrained.
+        let graph = input.session.presentation();
+        let output = if selected
+            .event
+            .is_some_and(|id| graph.is_explicit_redisplay(id))
+        {
+            let action = selected
+                .trigger
+                .and_then(|id| graph.action(id))
+                .ok_or("Missing AV2 show-existing action")?;
+            let unit = action
+                .units
+                .first()
+                .ok_or("Missing AV2 show-existing input")?;
+            input
+                .index
+                .for_record(action.record)
+                .find(|frame| frame.coded.contains(&(unit.0 as usize)))
+                .ok_or("Missing AV2 show-existing syntax")?
+        } else {
+            input.assembly
+        };
+        let FrameSyntax::Av2 {
+            color, film_grain, ..
+        } = output.syntax
+        else {
+            return Err("Expected an AV2 temporal unit".into());
+        };
+        let pic = match (selected.event, film_grain) {
+            (None, _) => pic,
+            (Some(_), None) => pic.into_display(None)?,
+            (Some(_), Some(source)) => {
+                let mut remaining = Av2TemporalAssembler::MAX_PARAMETER_BYTES;
+                let obu = Av2Obu::decode_exact(input.bytes(source.obu, &mut remaining)?)
+                    .map_err(av2::DecodeError::from)?;
+                let grain = obu.film_grain().ok_or("Missing AV2 film grain model")?;
+                pic.into_display(Some((grain, source.slot, source.seed)))?
+            }
+        };
+        let layout = match pic.chroma_format() {
+            codec_av2::seq::Av2ChromaFormat::Monochrome => PlaneLayout::Monochrome,
+            codec_av2::seq::Av2ChromaFormat::Yuv420 => PlaneLayout::Yuv420,
+            codec_av2::seq::Av2ChromaFormat::Yuv422 => PlaneLayout::Yuv422,
+            codec_av2::seq::Av2ChromaFormat::Yuv444 => PlaneLayout::Yuv444,
+        };
+        let planes = if pic.bit_depth() == 8 {
+            VideoPlanes::try_from_rows(
+                pic.size(),
+                layout,
+                pic.bit_depth(),
+                |c| pic.rows_u8(c as usize),
+                stop,
+            )?
+        } else {
+            VideoPlanes::try_from_rows(
+                pic.size(),
+                layout,
+                pic.bit_depth(),
+                |c| pic.rows_u16(c as usize),
+                stop,
+            )?
+        };
+        Ok(Some(Image {
+            planes,
+            hash: None,
+            color: ColorConversion::new(
+                color.map(analyzer_inputs::av2_signal).unwrap_or_default(),
+                DefaultMatrix::Bt709,
+            ),
+            label: format!("AV2 · {} · {}b", layout.label(), pic.bit_depth()),
+        }))
+    }
+}
+
+impl PictureDecoder for VvcDecoder {
+    fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
+        supports_thumbnail(s, id)
+    }
+
+    fn decode(
+        &mut self,
+        s: &AnalysisSession,
+        frame: &MediaFrame,
+        purpose: DecodePurpose,
+        _capture: Option<&mut crate::prediction::Capture>,
+        cancelled: impl FnMut() -> bool,
+        blocked: &mut Option<FrameId>,
+    ) -> Result<DecodedVideoFrame, FrameError> {
+        replay(
+            s,
+            frame,
+            purpose,
+            &mut self.0,
+            cancelled,
+            blocked,
+            |decoder, input, chosen, stop| {
+                decoder.push(
+                    input,
+                    chosen.is_some(),
+                    !matches!(purpose, DecodePurpose::Thumbnail),
+                    stop,
+                )
+            },
+        )
+    }
+}
+
+impl PictureDecoder for Av2Decoder {
+    fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
+        supports_thumbnail(s, id)
+    }
+
+    fn decode(
+        &mut self,
+        s: &AnalysisSession,
+        frame: &MediaFrame,
+        purpose: DecodePurpose,
+        _capture: Option<&mut crate::prediction::Capture>,
+        cancelled: impl FnMut() -> bool,
+        blocked: &mut Option<FrameId>,
+    ) -> Result<DecodedVideoFrame, FrameError> {
+        replay(
+            s,
+            frame,
+            purpose,
+            &mut self.0,
+            cancelled,
+            blocked,
+            Av2::push,
+        )
+    }
+}

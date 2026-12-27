@@ -542,6 +542,11 @@ fn av2_unknown_access_does_not_contradict_an_implicit_sync_declaration() {
     ));
     assert!(!s.diagnostics.iter().any(|d| d.code == "MP4_SYNC_CONFLICT"));
     assert!(!s.frames.iter().any(|f| f.kind == FrameKind::VideoKey));
+    assert!(
+        !s.track_capabilities(s.tracks[0].id)
+            .unwrap()
+            .preview_compatible
+    );
 
     // stss is present and identifies only the second of two proven CLK samples.
     let s = video_file(
@@ -560,7 +565,12 @@ fn av2_unknown_access_does_not_contradict_an_implicit_sync_declaration() {
         .filter(|d| d.code == "MP4_SYNC_CONFLICT")
         .collect();
     assert_eq!(conflicts.len(), 1);
-    assert_eq!(conflicts[0].frame_id, Some(s.frames[1].id));
+    let first = s
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap();
+    assert_eq!(conflicts[0].frame_id, Some(first.id));
 }
 
 #[test]
@@ -584,30 +594,38 @@ fn av2_samples_use_the_selected_description_and_keep_real_obu_spans() {
             caps.indexed
                 && caps.demux_supported
                 && caps.syntax_inspectable
-                && !caps.preview_compatible,
+                && caps.preview_compatible,
             "{caps:?}"
         );
         assert_eq!(
             s.mp4_descriptions(track.id)[0].status,
             Mp4DescriptionStatus::Supported
         );
-        assert_eq!(
-            caps.reason,
-            Some(TrackCapabilityReason::NoPreviewDecoder {
-                codec: analyzer_inputs::codecs::AV2,
-            })
-        );
-        assert_eq!(s.frames.len(), 5);
-        assert_eq!(s.frames[2].kind, FrameKind::Unit);
-        assert!(s.frames[2].is_corrupted);
+        assert_eq!(caps.reason, None);
+        // au02 declares a format in stsd and activates it in mdat.
+        let stride = if kind == Au02 { 3 } else { 2 };
+        assert_eq!(s.frames.len(), 2 * stride + 1);
+        assert_eq!(s.frames[stride].kind, FrameKind::Unit);
+        assert!(s.frames[stride].is_corrupted);
         let index = assemblies(&s).unwrap();
         assert_eq!(index.frames().len(), 2);
-        for i in [1, 4] {
+        for i in [stride - 1, 2 * stride] {
             let f = &s.frames[i];
             assert_eq!(f.kind, FrameKind::VideoKey);
             assert!(!f.is_corrupted);
             assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), media);
-            let config = &s.frames[i - 1];
+            let active = &s.frames[i - 1];
+            let config = s.frame(s.mp4_av2_declaration(f.id).unwrap()).unwrap();
+            assert_eq!(s.mp4_record(f.id).unwrap().config, Some(active.id));
+            assert_eq!(active.kind, FrameKind::Config);
+            if kind == Au02 {
+                assert_ne!(config.id, active.id);
+                assert!(active.payload_range.is_empty());
+                assert!(active.sub_units.is_empty());
+                assert_eq!(active.packet_ids, f.packet_ids);
+            } else {
+                assert_eq!(config.id, active.id);
+            }
             assert_eq!(config.kind, FrameKind::Config);
             let node = s.resolve_lineage(EntityAnchor::Frame(config.id));
             let view = inspect_lineage_node(&s, node.active_node().unwrap()).unwrap();
@@ -623,7 +641,6 @@ fn av2_samples_use_the_selected_description_and_keep_real_obu_spans() {
                 s.source.slice(config.payload_range.clone()).unwrap(),
                 record
             );
-            assert_eq!(s.mp4_record(f.id).unwrap().config, Some(config.id));
             let frame = index.for_record(f.id).next().unwrap();
             let FrameSyntax::Av2 { sequence, .. } = frame.syntax else {
                 panic!()

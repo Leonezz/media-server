@@ -442,6 +442,96 @@ pub(crate) const HEVC_MISSING_REFERENCE: &[&[u8]] = &[
     ],
 ];
 
+#[cfg(any(test, feature = "test-support"))]
+pub use mp4_formats::boxes::Av2SampleEntryKind;
+
+/// A deferred picture in slot 1 and a show-existing instruction that also
+/// releases its normal output. The two IVF ticks deliberately differ.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_av2_repeat_ivf(hint: u8) -> Bytes {
+    let suffix = match hint {
+        1 => 0x0c,
+        3 => 0x1c,
+        _ => panic!("expected an explicit hint before or after order hint 2"),
+    };
+    let mut bytes = include_bytes!("../tests/svt-av2.ivf")[..530].to_vec();
+    bytes[24..28].copy_from_slice(&3u32.to_le_bytes());
+    bytes[286..290].copy_from_slice(&232u32.to_le_bytes());
+    bytes[290..298].copy_from_slice(&2u64.to_le_bytes());
+    bytes.extend_from_slice(&6u32.to_le_bytes());
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.extend_from_slice(&[1, 8, 3, 0x30, 0xc8, suffix]);
+    bytes.into()
+}
+
+/// Reordered SVT-AV2 pictures with 0, 80 and 40 ms composition timestamps.
+/// Both MP4 layouts use one complete temporal unit per sample.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_av2_mp4(entry: Av2SampleEntryKind, fragmented: bool) -> Bytes {
+    use codec_av2::{assembly::Av2TemporalAssembler, obu::Av2ObuStream};
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+    };
+    use media_core::MediaFrame;
+    use mp4_adapter::mux::{Fmp4MuxConfig, Fmp4Muxer, Mp4Muxer};
+    use std::io::Cursor;
+
+    const IVF: &[u8] = include_bytes!("../tests/svt-av2.ivf");
+    const STEP: u64 = 40_000_000;
+    let mut source = Av2TemporalAssembler::default();
+    let mut frames = vec![];
+    // Preserve the encoder's order (0, 2, 1), one temporal unit per sample.
+    for (start, end, dts, pts) in [(44, 286, 0, 0), (298, 530, 1, 2), (530, 551, 2, 1)] {
+        let mut off = start;
+        for obu in Av2ObuStream::decode_exact(&IVF[start..end]).unwrap().obus {
+            let len = obu.encoded_len();
+            assert!(source.push(off, obu).unwrap().is_none());
+            off += len;
+        }
+        let unit = source.finish().unwrap().unwrap();
+        let kind = if unit.is_closed_random_access() {
+            frames.push(MediaFrame::VideoConfig {
+                timestamp_nano: dts * STEP,
+                config: Box::new(unit.config().unwrap().clone().into()),
+                layer_id: None,
+            });
+            FrameType::KeyFrame
+        } else {
+            FrameType::CodedFrames
+        };
+        frames.push(MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AV2,
+                kind,
+                MediaFrameTimestamp::new(pts * STEP, dts * STEP),
+            ),
+            payload: VideoFrameUnit::Av2 {
+                unit: Box::new(unit),
+            },
+        });
+    }
+    let mut data = Cursor::new(Vec::new());
+    if fragmented {
+        let config = Fmp4MuxConfig {
+            max_fragment_duration_ns: STEP,
+            ..Default::default()
+        };
+        let mut mux = Fmp4Muxer::new_with_av2_entry(&mut data, config, entry);
+        for frame in frames {
+            mux.write_frame(&frame).unwrap();
+        }
+        mux.finish().unwrap();
+    } else {
+        let mut mux = Mp4Muxer::new_with_av2_entry(&mut data, entry);
+        for frame in frames {
+            mux.write_frame(&frame).unwrap();
+        }
+        mux.finish().unwrap();
+    }
+    data.into_inner().into()
+}
+
 /// Three-track MP4 fixture and the byte offset of the last video composition
 /// offset within moov. Requires more entries than the inline page.
 #[cfg(any(test, feature = "test-support"))]

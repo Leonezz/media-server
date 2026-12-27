@@ -239,9 +239,10 @@ pub(super) fn preview(
     let image = decoded.image;
     let picture_hash = match purpose {
         DecodePurpose::Thumbnail => None,
-        DecodePurpose::Analysis | DecodePurpose::Preview(_) => {
-            super::hash::check(session, frame, &image, cancelled)?
-        }
+        DecodePurpose::Analysis
+        | DecodePurpose::Preview(_)
+        | DecodePurpose::Display(_)
+        | DecodePurpose::Picture(_) => super::hash::check(session, frame, &image, cancelled)?,
     };
     let depth = image.bit_depth;
     let (sub_w, sub_h) = image.chroma_format.sub_width_height_c(false);

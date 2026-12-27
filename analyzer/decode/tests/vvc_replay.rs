@@ -1,0 +1,766 @@
+//! Replay must respect the original assembler's loss boundaries and restore
+//! parameter sets received before a seek, including inactive PPS slots.
+
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use analyzer_core::{
+    AnalysisSession, ByteSource, FrameId, MediaFrame, SessionOrigin, SubUnitId, TrackId,
+};
+use analyzer_decode::playback;
+use analyzer_inputs::{
+    DemuxedVideo, Inputs, SessionBuilder, VideoInput, formats,
+    ingest::IngestDraft,
+    ingest::elementary::{FrameSyntax, VvcRestartParameter, assemblies},
+};
+use analyzer_playback::{DecodeState, PlaneLayout, VideoCursor, VideoPlanes, VideoSelection};
+use codec_common::{
+    FrameType, MediaFrameTimestamp,
+    video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+};
+use codec_vvc::{
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcCodecResult, VvcConfig, VvcNalUnit,
+    VvcNaluHeader, VvcNaluType, access::VvcOperatingPoint, decode::Decoder,
+};
+use media_core::MediaFrame as Received;
+use rtp_adapter::{RtpIngestTrackEngine, sdp::RtpTrackSpec};
+use rtp_formats::{
+    codec::vvc::{RtpVvcFmtp, VvcRtpPacket, VvcRtpPayload},
+    header::RtpHeaderBuilder,
+    packet::RtpTrivialPacket,
+};
+use sdp_formats::session::{SDPMediaType, Sdp};
+use sha2::{Digest, Sha256};
+use wire_codec::{WireDecode, WireEncode};
+
+#[allow(dead_code)]
+#[path = "../../inputs/tests/mpegts/vvc_fixture.rs"]
+mod vvc_fixture;
+
+#[path = "../../../codec/vvc/tests/support/refresh.rs"]
+mod refresh;
+
+use vvc_fixture::{BASE, FIRST_END, SECOND_END, VTM, transport};
+
+fn open(name: &str, data: Vec<u8>) -> AnalysisSession {
+    Inputs::from_bytes(name, data.into(), Some(Path::new(name))).unwrap()
+}
+
+fn select(cursor: &mut VideoCursor, s: &AnalysisSession, index: usize) -> DecodeState {
+    // Unresolved pictures have no display. Select the producer explicitly
+    // so even the negative case exercises the replay path.
+    let picture = &s.presentation().pictures()[index];
+    let record = assemblies(s).unwrap().frames()[index].record;
+    cursor.decode_selection(s, record, VideoSelection::Picture(picture.id), || false)
+}
+
+fn ready(cursor: &mut VideoCursor, s: &AnalysisSession, index: usize) -> VideoPlanes {
+    match select(cursor, s, index) {
+        DecodeState::Ready(frame) => frame.planes,
+        state => panic!("picture {index} failed to decode: {state:?}"),
+    }
+}
+
+// Controls for recordings that begin after the upstream assembler has
+// seen some parameters. The caller supplies the declarations actually kept.
+fn demuxed(units: &[VvcAccessUnit], declarations: &[(usize, &VvcConfig)]) -> AnalysisSession {
+    let info = VideoFrameInfo::new(
+        VideoCodecCommon::VVC,
+        FrameType::CodedFrames,
+        MediaFrameTimestamp::new(0, 0),
+    );
+    let mut events = Vec::new();
+    for (i, unit) in units.iter().enumerate() {
+        if let Some(&(_, config)) = declarations.iter().find(|(index, _)| *index == i) {
+            events.push(Received::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(config.clone().into()),
+                layer_id: None,
+            });
+        }
+        events.push(Received::Video {
+            frame_info: info.clone(),
+            payload: VideoFrameUnit::Vvc {
+                unit: Box::new(unit.clone()),
+            },
+        });
+    }
+    record_video(&events)
+}
+
+// Follow the RTSP recorder's event order, input mapping and sample clocks.
+fn record_video(events: &[Received]) -> AnalysisSession {
+    let mut draft = IngestDraft::default();
+    draft
+        .tracks
+        .push(open("control.vvc", VTM.to_vec()).tracks[0].clone());
+    let mut reader = DemuxedVideo::default();
+    let mut source = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        let input = VideoInput::from_frame(event).unwrap();
+        let dts_ms = event.get_decode_timestamp_ms() as i64;
+        let pts_ms = event.get_presentation_timestamp_ms() as i64;
+        let id = FrameId(index as u32);
+        let record = reader.index(&mut draft, id, input, |bytes| {
+            let start = source.len();
+            source.extend_from_slice(bytes);
+            start..source.len()
+        });
+        assert!(!record.damaged);
+        draft.frames.push(MediaFrame {
+            id,
+            track_id: TrackId(0),
+            index,
+            kind: record.kind,
+            codec: analyzer_inputs::codecs::VVC,
+            dts_ms,
+            pts_ms,
+            cts_ms: pts_ms - dts_ms,
+            duration_ms: None,
+            byte_range: record.range.clone(),
+            payload_range: record.range,
+            gop_index: record.gop_index,
+            sub_units: record.units,
+            packet_ids: Vec::new(),
+            is_corrupted: false,
+            is_error_propagated: false,
+            summary: String::new(),
+        });
+    }
+    SessionBuilder::new(formats::RTSP, SessionOrigin::LiveTransport)
+        .finish(ByteSource::from_bytes("rtsp", source.into()), draft)
+        .unwrap()
+}
+
+fn assemble(
+    mut parser: VvcAccessUnitAssembler,
+    nals: impl IntoIterator<Item = VvcNalUnit>,
+) -> VvcCodecResult<Vec<VvcAccessUnit>> {
+    let mut units = Vec::new();
+    for nal in nals {
+        units.extend(parser.push(nal, ())?);
+    }
+    units.extend(parser.finish()?);
+    Ok(units)
+}
+
+#[test]
+fn rtp_loss_restores_sdp_and_current_aps_for_both_restart_and_dependent_replay() {
+    let annex = VvcAnnexB::decode_exact(VTM).unwrap();
+    let pictures = assemble(
+        VvcAccessUnitAssembler::default(),
+        annex.units().iter().map(|n| n.nal.clone()),
+    )
+    .unwrap();
+    let config = pictures[0].config();
+    let mut params = RtpVvcFmtp::try_from(config).unwrap();
+    params.sprop_max_don_diff = Some(1);
+    params.sprop_depack_buf_bytes = Some(1024);
+    assert!(params.to_video_config().unwrap().unwrap().aps().is_empty());
+    let sdp = Sdp::reader()
+        .read_from(&format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+             m=video 9 RTP/AVP 117\r\na=rtpmap:117 H266/90000\r\na=fmtp:117 {params}\r\n"
+        ))
+        .unwrap();
+    let spec = RtpTrackSpec::select(&sdp.media_description[0])
+        .unwrap()
+        .unwrap();
+    let mut rx = RtpIngestTrackEngine::from_sdp(
+        SDPMediaType::Video,
+        &spec.map,
+        spec.fmtp.as_ref(),
+        64,
+        Duration::from_millis(20),
+    )
+    .unwrap();
+    let mut idr = pictures[0].clone().into_nals();
+    idr.retain(|n| n != config.sps() && n != config.pps());
+    let delta = pictures[1].clone().into_nals();
+    // Sequence 3 was lost while the first P was still buffered for DON
+    // reordering. Both IDRs have their own two APS and no SPS/PPS.
+    let mut events = Vec::new();
+    let now = Instant::now();
+    for (seq, ts, don, nals) in [
+        (1, 100, 0, &idr),
+        (2, 200, 5, &delta),
+        (4, 400, 15, &idr),
+        (5, 500, 20, &delta),
+    ] {
+        let header = RtpHeaderBuilder::new(117.try_into().unwrap())
+            .ssrc(7)
+            .sequence_number(seq)
+            .timestamp(ts)
+            .marker(true)
+            .build();
+        let payload = VvcRtpPacket {
+            donl: Some(don),
+            payload: VvcRtpPayload::Aggregation(nals.clone()),
+        }
+        .encode_to_bytes()
+        .unwrap();
+        let packet = RtpTrivialPacket::new(header, payload);
+        events.extend(rx.push_rtp(now, packet).unwrap().into_media_frames());
+    }
+    events.extend(rx.mark_abandoned(now, &[3]).unwrap().into_media_frames());
+    let tail = rx.finish();
+    assert!(!tail.more);
+    events.extend(tail.into_media_frames());
+
+    let units: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Received::Video {
+                payload: VideoFrameUnit::Vvc { unit },
+                ..
+            } => Some(unit),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(units.len(), 3);
+    assert!(!units[1].follows(&units[0].position()));
+    assert!(units[2].follows(&units[1].position()));
+    let expected = sequential(VTM);
+    let session = record_video(&events);
+    let index = assemblies(&session).unwrap();
+    let mut cursor = playback().video();
+    for i in [0usize, 1, 2, 0, 2] {
+        let original = &expected[i.saturating_sub(1)];
+        assert_eq!(&ready(&mut cursor, &session, i), original);
+        assert_eq!(&ready(&mut playback().video(), &session, i), original);
+    }
+    let restart = &index.frames()[1];
+    assert_eq!(restart.record, FrameId(3));
+    for frame in index.frames() {
+        assert_eq!(index.external_vvc_config(frame), Some(config));
+    }
+    let mut physical = Vec::new();
+    let mut declared = Vec::new();
+    for slot in index.vvc_active_parameters(restart) {
+        match slot {
+            VvcRestartParameter::Declared { record, nal } => declared.push((record, nal)),
+            VvcRestartParameter::Unit(id) => physical.push(id),
+        }
+    }
+    assert_eq!(
+        declared,
+        [(FrameId(2), config.sps()), (FrameId(2), config.pps())]
+    );
+    assert_eq!(physical.len(), 2);
+    assert!(
+        physical
+            .iter()
+            .all(|id| restart.group.contains(&(id.0 as usize)))
+    );
+
+    // If the renewed declaration was not captured, even a byte-identical
+    // configuration from before the loss cannot be reused.
+    assert!(matches!(events.remove(2), Received::VideoConfig { .. }));
+    let lost = record_video(&events);
+    let frames = assemblies(&lost).unwrap().frames();
+    assert_eq!(
+        lost.presentation().restart(frames[1].record),
+        analyzer_core::presentation::Restart::MissingConfiguration
+    );
+    assert_eq!(ready(&mut cursor, &lost, 0), expected[0]);
+    for i in [1, 2] {
+        assert!(matches!(
+            select(&mut cursor, &lost, i),
+            DecodeState::Undecodable { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_newly_declared_pps_is_loaded_once_before_its_first_use_in_a_continuous_replay() {
+    // The upstream assembler already had PPS 1 when the recording began.
+    // Only POC 1 selects it. No sample in this recording contains its NAL.
+    let mut raw = VTM.to_vec();
+    raw[376..382].copy_from_slice(&[0x92, 0x01, 0x94, 0x52, 0x81, 0xbc]);
+    let annex = VvcAnnexB::decode_exact(raw.as_slice()).unwrap();
+    let original = &annex.units()[2].nal;
+    let mut payload = original.payload().to_vec();
+    payload[0] = 4;
+    let pps = VvcNalUnit::try_new(original.header(), payload.into()).unwrap();
+    let parser = VvcAccessUnitAssembler::try_with_parameter_sets([&pps]).unwrap();
+    let units = assemble(parser, annex.units().iter().map(|n| n.nal.clone())).unwrap();
+    assert_eq!(units.len(), 3);
+    let expected = sequential(VTM);
+    let s = demuxed(&units, &[(1, units[1].config()), (2, units[2].config())]);
+    let index = assemblies(&s).unwrap();
+    let record = s.frame(FrameId(1)).unwrap();
+    assert!(record.sub_units.is_empty() && record.payload_range.is_empty());
+    let declared: Vec<_> = index
+        .vvc_active_parameters(&index.frames()[1])
+        .filter_map(|p| match p {
+            VvcRestartParameter::Declared { record, nal } => Some((record, nal)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(declared, [(FrameId(1), &pps)]);
+    let graph = s.presentation();
+    let action = graph
+        .actions_for_record(index.frames()[1].record)
+        .next()
+        .unwrap();
+    let config = graph.configuration(action.configuration.unwrap()).unwrap();
+    assert_eq!(config.record, record.id);
+    assert!(config.units.is_empty());
+    let mut cursor = playback().video();
+    for i in [0, 1, 2, 1] {
+        assert_eq!(&ready(&mut cursor, &s, i), &expected[i]);
+        assert_eq!(&ready(&mut playback().video(), &s, i), &expected[i]);
+    }
+    // The later PPS 0 announcement cannot stand in for the lost PPS 1.
+    let missing = demuxed(&units, &[(2, units[2].config())]);
+    assert_eq!(ready(&mut cursor, &missing, 0), expected[0]);
+    for i in [1, 2] {
+        assert!(matches!(
+            select(&mut cursor, &missing, i),
+            DecodeState::Undecodable { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_cold_idr_combines_its_sdp_base_with_only_previously_delivered_aps() {
+    let annex = VvcAnnexB::decode_exact(VTM).unwrap();
+    let nals: Vec<_> = annex.units().iter().map(|n| n.nal.clone()).collect();
+    let sdp = VvcConfig::try_new(None, nals[1].clone(), nals[2].clone()).unwrap();
+    assert!(sdp.aps().is_empty());
+    // The first AU has only AUD, two APS, IDR and SEI. The next IDR has
+    // neither the SDP parameter sets nor the original physical APS.
+    let stream = [&nals[..1], &nals[3..7], &nals[..1], &nals[5..]].concat();
+    let units = assemble(VvcAccessUnitAssembler::with_config(sdp.clone()), stream).unwrap();
+    assert_eq!(units.len(), 4);
+    let session = demuxed(&units, &[(0, &sdp)]);
+    let index = assemblies(&session).unwrap();
+    let expected = sequential(VTM);
+    for (i, frame) in index.frames().iter().enumerate() {
+        assert_eq!(index.external_vvc_config(frame), Some(&sdp));
+        let config = session
+            .presentation()
+            .actions_for_record(frame.record)
+            .next()
+            .unwrap()
+            .configuration
+            .unwrap();
+        assert_eq!(
+            session.presentation().configuration(config).unwrap().record,
+            FrameId(0)
+        );
+        assert_eq!(
+            ready(&mut playback().video(), &session, i),
+            expected[i.saturating_sub(1)]
+        );
+    }
+    // Starting capture at the second IDR cannot manufacture either APS
+    // from the upstream assembler's already-complete configuration.
+    let missing = demuxed(&units[1..], &[(0, &sdp)]);
+    assert_eq!(
+        missing.presentation().restart(FrameId(1)),
+        analyzer_core::presentation::Restart::MissingConfiguration
+    );
+    assert_eq!(missing.nearest_restart_before(FrameId(1)), None);
+    for (i, f) in assemblies(&missing).unwrap().frames().iter().enumerate() {
+        assert!(!f.reconstruction_supported);
+        assert!(matches!(
+            select(&mut playback().video(), &missing, i),
+            DecodeState::Undecodable { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_cold_seek_restores_the_selected_ols_even_if_no_opi_was_recorded() {
+    // The upstream receiver selected independent OLS 1 (layer ID 3).
+    // Its recording includes the VPS and layer's NALs, without an OPI.
+    let input = include_bytes!("../../../codec/vvc/tests/vtm-ols.vvc");
+    let nals: Vec<_> = VvcAnnexB::decode_exact(&input[..])
+        .unwrap()
+        .units()
+        .iter()
+        .filter(|n| {
+            let h = n.nal.header();
+            h.nuh_layer_id.get() == 3
+                || matches!(h.nal_unit_type, VvcNaluType::AudNut | VvcNaluType::VpsNut)
+        })
+        .map(|n| n.nal.clone())
+        .collect();
+    assert!(assemble(VvcAccessUnitAssembler::default(), nals.clone()).is_err());
+    let point = VvcOperatingPoint::try_new(1, 0).unwrap();
+    let parser = VvcAccessUnitAssembler::default().with_operating_point(point);
+    let units = assemble(parser, nals).unwrap();
+    let session = demuxed(&units, &[]);
+    let frames = assemblies(&session).unwrap().frames();
+    assert_eq!(frames.len(), 3);
+    let expected = sequential(VTM);
+    for (i, frame) in frames.iter().enumerate() {
+        assert!(
+            matches!(frame.syntax, FrameSyntax::Vvc { operating_point, .. } if operating_point == point)
+        );
+        assert_eq!(ready(&mut playback().video(), &session, i), expected[i]);
+    }
+}
+
+#[test]
+fn vvc_projection_replays_original_noncontiguous_nals_and_only_the_selected_picture() {
+    use analyzer_inputs::{InputOptions, ingest::elementary::VvcProjection};
+    let input = include_bytes!("../../../codec/vvc/tests/vtm-ols.vvc");
+    let expected = sequential(VTM);
+    let upper = VvcOperatingPoint::try_new(1, 0).unwrap();
+    let options = InputOptions::default().with_vvc_operating_point(upper);
+    for (session, excluded) in [
+        (open("two_layers.vvc", input.to_vec()), 13),
+        (
+            options
+                .open_source(
+                    ByteSource::from_bytes("upper.vvc", input.as_slice().into()),
+                    formats::VVC_ANNEX_B,
+                )
+                .unwrap(),
+            7,
+        ),
+    ] {
+        let index = assemblies(&session).unwrap();
+        assert_eq!(index.frames().len(), expected.len());
+        assert!(matches!(
+            index.vvc_projection(SubUnitId(1)),
+            VvcProjection::Rewritten(_)
+        ));
+        assert_eq!(
+            index.vvc_projection(SubUnitId(excluded)),
+            VvcProjection::Excluded
+        );
+        let mut cursor = playback().video();
+        for i in [2, 0, 1, 2, 1] {
+            assert_eq!(ready(&mut cursor, &session, i), expected[i]);
+        }
+    }
+}
+
+#[test]
+fn vvc_projection_switches_at_opi_and_restores_previously_excluded_parameter_sets() {
+    // The first CVS carries both independent layers. The second CVS
+    // signals OLS 1 and carries only layer 3 with no new parameter sets.
+    let both = include_bytes!("../../../codec/vvc/tests/vtm-ols.vvc");
+    let bytes = [
+        both.as_slice(),
+        &both[..13],
+        &[0xd1, 0x40],
+        &both[569..748],
+        &both[748..755],
+        &both[848..941],
+        &both[941..948],
+        &both[1036..],
+    ]
+    .concat();
+    let session = open("new-ols.vvc", bytes);
+    let index = assemblies(&session).unwrap();
+    assert_eq!(index.requested_vvc_operating_point(), None);
+    assert_eq!(index.frames().len(), 6);
+    for (i, frame) in index.frames().iter().enumerate() {
+        let expected = if i < 3 { (0, 0) } else { (1, 3) };
+        assert!(
+            matches!(frame.syntax, FrameSyntax::Vvc { operating_point, layer, .. }
+            if (operating_point.ols_index(), layer.spatial) == expected)
+        );
+    }
+    let mut restart = index
+        .vvc_restart_parameters(&index.frames()[3])
+        .map(|p| match p {
+            VvcRestartParameter::Unit(id) => id.0,
+            VvcRestartParameter::Declared { .. } => panic!("no declared parameters"),
+        })
+        .collect::<Vec<_>>();
+    restart.sort_unstable();
+    assert_eq!(restart, [2, 9, 10, 11, 12]);
+    let expected = sequential(VTM);
+    let mut cursor = playback().video();
+    for i in [0, 1, 2, 3, 4, 5, 1, 5, 3] {
+        assert_eq!(ready(&mut cursor, &session, i), expected[i % 3]);
+    }
+}
+
+#[test]
+fn vvc_replay_cannot_join_the_two_sides_of_an_unresolved_nal() {
+    // The new embedded PH selects absent PPS 1. The next AU repeats all
+    // active sets, but its POC 0 reference belongs to the lost timeline.
+    let mut invalid = VTM[187..306].to_vec();
+    invalid[5] = (invalid[5] & 0xf8) | 2;
+    let bytes = [
+        &VTM[..FIRST_END],
+        &[0], // First NAL of a new AU requires zero_byte, even without AUD.
+        &invalid,
+        &VTM[7..187],
+        &VTM[371..SECOND_END],
+        &VTM[SECOND_END..],
+        VTM,
+    ]
+    .concat();
+    let session = open("gap.vvc", bytes);
+    let frames = assemblies(&session).unwrap().frames();
+    assert_eq!(frames.len(), 6);
+    assert_eq!(session.presentation().pictures().len(), 6);
+    let rejected = |cursor: &mut VideoCursor, i| {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(cursor, &session, i) else {
+            panic!("decoded picture {i} across the lost history")
+        };
+        assert_eq!(missing_prereq.stage(), "picture.decode");
+        assert_eq!(missing_prereq.frame_id(), frames[1].record);
+        assert_eq!(
+            missing_prereq.summary(),
+            session
+                .reference_error(frames[1].record)
+                .unwrap()
+                .to_string()
+        );
+    };
+    for i in [1, 2] {
+        let frame = &frames[i];
+        assert!(matches!(
+            frame.syntax,
+            FrameSyntax::Vvc {
+                poc: None,
+                parameters: Some(_),
+                ..
+            }
+        ));
+        assert!(session.reference_error(frame.record).is_some());
+        rejected(&mut playback().video(), i);
+    }
+
+    let mut cursor = playback().video();
+    let first = ready(&mut cursor, &session, 0);
+    rejected(&mut cursor, 1); // from an existing checkpoint
+    assert_eq!(ready(&mut cursor, &session, 0), first);
+    rejected(&mut cursor, 2); // skip over the first dependent picture
+    assert_eq!(ready(&mut cursor, &session, 3), first);
+    ready(&mut cursor, &session, 4);
+    rejected(&mut cursor, 1); // backwards across the new IDR
+    ready(&mut cursor, &session, 5);
+}
+
+fn sequential(data: &[u8]) -> Vec<VideoPlanes> {
+    // Decode straight through the second IDR with one original assembler.
+    // A playback cursor can independently seek even during a forward scan.
+    let annex = VvcAnnexB::decode_exact(data).unwrap();
+    let pictures = assemble(
+        VvcAccessUnitAssembler::default(),
+        annex.units().iter().map(|n| n.nal.clone()),
+    )
+    .unwrap();
+    let mut decoder = Decoder::default();
+    pictures
+        .iter()
+        .map(|unit| {
+            let picture = decoder.decode(unit).unwrap().expect("coded picture");
+            VideoPlanes::try_from_rows(
+                picture.size(),
+                PlaneLayout::Yuv420,
+                picture.bit_depth(),
+                |c| picture.rows(c as usize),
+                || false,
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn cold_cra_replay_advances_through_skipped_rasl_without_returning_their_pixels() {
+    let session = open("cra.vvc", refresh::VVENC[refresh::CRA_START..].to_vec());
+    let frames = assemblies(&session).unwrap().frames();
+    assert_eq!(frames.len(), 21);
+    let mut cursor = playback().video();
+    let first = ready(&mut cursor, &session, 0);
+    let last = ready(&mut cursor, &session, 20);
+    for i in [1, 8, 15] {
+        assert!(matches!(
+            select(&mut cursor, &session, i),
+            DecodeState::Undecodable { .. }
+        ));
+        assert!(!cursor.supports_thumbnail(&session, frames[i].record));
+    }
+    assert_eq!(ready(&mut playback().video(), &session, 20), last);
+    assert_eq!(ready(&mut cursor, &session, 0), first);
+    // FFmpeg, yuv420p10le. Include every plane and visible sample in POC
+    // order, forcing forward and backward seeks across the skipped prefix.
+    let mut hash = Sha256::new();
+    for i in [0, 18, 17, 19, 16, 20] {
+        for plane in ready(&mut cursor, &session, i).as_u16().unwrap() {
+            for sample in plane {
+                hash.update(sample.to_le_bytes());
+            }
+        }
+    }
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "e5778593f153e0629c4f5d8b9ef998da12a010009bbed32906671c5fc9a6e9ec"
+    );
+}
+
+#[test]
+fn gdr_replays_hidden_but_reconstructed_dependencies_before_the_first_output() {
+    let expected = sequential(VTM);
+    for count in [0, 1, 2] {
+        let session = open("gdr.vvc", refresh::intra_gdr(count));
+        let mut cursor = playback().video();
+        for (i, plane) in expected.iter().enumerate() {
+            if i < count.max(1) as usize {
+                assert!(matches!(
+                    select(&mut cursor, &session, i),
+                    DecodeState::Undecodable { .. }
+                ));
+            } else {
+                assert_eq!(&ready(&mut cursor, &session, i), plane);
+                assert_eq!(&ready(&mut playback().video(), &session, i), plane);
+            }
+        }
+    }
+    let session = open("missing-gdr.vvc", refresh::inter_gdr());
+    assert!(matches!(
+        select(&mut playback().video(), &session, 0),
+        DecodeState::Undecodable { .. }
+    ));
+}
+
+#[test]
+fn vvc_cold_seek_keeps_an_early_pps_and_replays_only_logical_ts_nals() {
+    // H.266 §7.4.3.5. Announce PPS 1 in the first IDR, leave it inactive
+    // through a second IDR (PPS 0), then select it on the next P picture.
+    let mut pps = VTM[124..144].to_vec();
+    pps[6] = 4;
+    let first = [&VTM[..144], &pps, &VTM[144..FIRST_END]].concat();
+    let mut next = VTM.to_vec();
+    next[376..382].copy_from_slice(&[0x92, 0x01, 0x94, 0x52, 0x81, 0xbc]);
+    let raw = [first.as_slice(), &next].concat();
+    let expected = sequential(&raw);
+    assert_eq!(expected.len(), 4);
+    let mut hash = Sha256::new();
+    for picture in &expected {
+        for plane in picture.as_u16().unwrap() {
+            for sample in plane {
+                hash.update(sample.to_le_bytes());
+            }
+        }
+    }
+    // FFmpeg yuv420p10le agrees with the four-picture PPS 0 control.
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "1203be2837b63c85d3bbaa16ddcc25a655b601c1c5b9f7b46f702ea25c9c091b"
+    );
+
+    let mut outer = VTM[..144].to_vec();
+    outer[6] = 0xa8; // A redundant TS AUD followed by copies of SPS/PPS.
+    let second = [outer.as_slice(), &next[..FIRST_END]].concat();
+    let ts = transport(
+        mpegts_formats::stream_type::VVC,
+        &[
+            (&first, Some(BASE), None),
+            (&second[..60], Some(BASE + 3_000), None),
+            (&second[60..], None, None),
+            (&next[FIRST_END..SECOND_END], Some(BASE + 6_000), None),
+            (&next[SECOND_END..], Some(BASE + 9_000), None),
+        ],
+    );
+    for session in [open("pps.vvc", raw), open("pps.ts", ts)] {
+        let index = assemblies(&session).unwrap();
+        let frames = index.frames();
+        assert_eq!(frames.len(), 4);
+        let early = SubUnitId((frames[0].group.start + 3) as u32);
+        assert_eq!(
+            session.nearest_restart_before(frames[2].record),
+            Some(frames[1].record)
+        );
+        let inherited: Vec<_> = index.vvc_restart_parameters(&frames[1]).collect();
+        assert!(matches!(&inherited[..], [VvcRestartParameter::Unit(id)] if *id == early));
+        for (i, active) in [(1, false), (2, true), (3, false)] {
+            let FrameSyntax::Vvc {
+                parameters: Some(sets),
+                ..
+            } = &frames[i].syntax
+            else {
+                panic!("missing physical parameter origins")
+            };
+            assert_eq!(sets.contains(&early), active);
+        }
+        let mut cursor = playback().video();
+        for (i, picture) in expected.iter().enumerate() {
+            assert_eq!(&ready(&mut cursor, &session, i), picture);
+            assert_eq!(&ready(&mut playback().video(), &session, i), picture);
+        }
+        assert_eq!(ready(&mut cursor, &session, 2), expected[2]);
+    }
+}
+
+#[test]
+fn vvc_replay_reaches_the_original_suffix_aps_even_when_an_idr_skips_it() {
+    let expected = sequential(VTM);
+    for delayed in [false, true] {
+        // Keep the same LMCS model. Use slot 0 on the second IDR, or slot 1
+        // only on its next P picture. Both streams match the FFmpeg control.
+        let mut payload = VTM[150..162].to_vec();
+        payload[0] |= u8::from(delayed);
+        let suffix = VvcNalUnit::try_new(
+            VvcNaluHeader::new(VvcNaluType::SuffixApsNut),
+            payload.into(),
+        )
+        .unwrap()
+        .encode_to_vec()
+        .unwrap();
+        let mut next = VTM.to_vec();
+        if delayed {
+            next[378] |= 0x80; // ph_lmcs_aps_id = 1 at POC 1
+        } else {
+            next.drain(144..162); // use the earlier suffix for POC 0
+        }
+        // The suffix forces replay across a CVS boundary. The first CVS
+        // declares IRAP-only, the second permits ordinary TemporalId 0
+        // pictures, and the third inherits that choice without an OPI.
+        let bytes = [
+            &VTM[..7],
+            &[0, 0, 0, 1, 0, 0x61, 0x42],
+            &VTM[7..FIRST_END],
+            &[0, 0, 0, 1],
+            &suffix,
+            &next[..7],
+            &[0, 0, 0, 1, 0, 0x61, 0x4a],
+            &next[7..],
+            VTM,
+        ]
+        .concat();
+        let session = open("suffix.vvc", bytes);
+        let frames = assemblies(&session).unwrap().frames();
+        assert_eq!(frames.len(), 7);
+        for (i, frame) in frames.iter().enumerate() {
+            let FrameSyntax::Vvc {
+                operating_point, ..
+            } = frame.syntax
+            else {
+                panic!("missing operating point")
+            };
+            assert_eq!(operating_point.htid_plus1(), u8::from(i > 0));
+        }
+        let start = |i: usize| {
+            let id = frames[i].record;
+            session
+                .reference_lists(id)
+                .unwrap()
+                .replay_start(&session, id)
+        };
+        assert_eq!(start(1), Some(frames[usize::from(delayed)].record));
+        assert_eq!(session.nearest_restart_before(frames[2].record), start(1));
+        assert_eq!(start(2), Some(frames[0].record));
+        assert_eq!(start(3), start(2));
+        assert_eq!(start(4), Some(frames[4].record));
+        let mut cursor = playback().video();
+        for i in [1, 2, 3, 4, 5, 6, 2] {
+            let picture = &expected[(i - 1) % 3];
+            assert_eq!(&ready(&mut cursor, &session, i), picture);
+            assert_eq!(&ready(&mut playback().video(), &session, i), picture);
+        }
+    }
+}

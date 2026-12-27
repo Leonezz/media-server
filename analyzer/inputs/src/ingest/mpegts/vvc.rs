@@ -80,7 +80,7 @@ pub(super) fn register_track(draft: &mut IngestDraft, track: TrackId) {
         .container_configs
         .mpeg_tracks
         .entry(track)
-        .or_insert_with(|| *elementary::capabilities(&codecs::VVC));
+        .or_insert_with(|| *elementary::capabilities());
 }
 
 /// Only the currently selected video PID has live parameter-set state.
@@ -381,7 +381,7 @@ impl VvcIndex {
             draft
                 .container_configs
                 .video_assembly
-                .attach_vvc(&draft.sub_units, group, unit)
+                .attach_vvc(&draft.sub_units, group, unit, |i| logical[i])
                 .ok_or_else(invalid_source)
         })();
         if let Err(error) = result {
@@ -394,12 +394,22 @@ impl VvcIndex {
             .video_assembly
             .bind_vvc_origins(&mut self.origins, unit, |i| logical[i]);
         register_track(draft, track);
-        draft
+        let caps = draft
             .container_configs
             .mpeg_tracks
             .get_mut(&track)
-            .expect("registered")
-            .indexed = true;
+            .expect("registered");
+        caps.indexed = true;
+        if draft
+            .container_configs
+            .video_assembly
+            .frames()
+            .last()
+            .is_some_and(|f| f.record == frame_id && f.reconstruction_supported)
+        {
+            caps.preview_compatible = true;
+            caps.reason = None;
+        }
         let info = &mut draft.tracks[track.0 as usize];
         info.source_track_id = Some(pid.into());
         info.width = Some(unit.config().width());

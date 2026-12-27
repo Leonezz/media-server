@@ -132,6 +132,16 @@ impl crate::SessionQueries for SessionIndex {
     fn analyzers(&self) -> Option<&crate::TrackAnalyzers> {
         Some(&self.analyzers)
     }
+    fn references(&self, codec: crate::CodecId) -> Option<&dyn crate::ReferenceLists> {
+        if let Some(lists) = self.analyzers.video(codec).and_then(|v| v.references()) {
+            return Some(lists);
+        }
+        // VVC assembly can span physical records. Only the committed AU
+        // knows which slices, parameter sets and reference state belong together.
+        let lists = &self.container_configs.video_assembly.vvc_references.lists;
+        (codec == crate::codecs::VVC_ID && !lists.is_empty())
+            .then_some(lists as &dyn crate::ReferenceLists)
+    }
     fn audio_duration_us(&self, session: &AnalysisSession, id: FrameId) -> Option<u64> {
         self.audio_duration_us(
             &session.source,

@@ -18,6 +18,29 @@ pub fn record_preview_compatible(
     frame: &crate::MediaFrame,
 ) -> bool {
     use crate::{DecoderParameters, index::BuiltinSession};
+    if frame.codec == crate::codecs::VVC || frame.codec == crate::codecs::AV2 {
+        return matches!(
+            frame.kind,
+            crate::FrameKind::VideoKey | crate::FrameKind::VideoDelta
+        ) && !frame.is_corrupted
+            && !frame.is_error_propagated
+            && session
+                .track_capabilities(frame.track_id)
+                .is_none_or(|c| c.demux_supported && c.indexed && c.preview_compatible)
+            && (if frame.codec == crate::codecs::VVC {
+                session
+                    .reference_lists(frame.id)
+                    .and_then(|lists| lists.replay_start(session, frame.id))
+                    .is_some()
+            } else {
+                session.nearest_restart_before(frame.id).is_some()
+            })
+            && crate::ingest::elementary::assemblies(session).is_some_and(|index| {
+                index
+                    .for_record(frame.id)
+                    .any(|f| f.reconstruction_supported)
+            });
+    }
     let Some(caps) = session.track_capabilities(frame.track_id) else {
         return true;
     };

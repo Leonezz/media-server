@@ -71,6 +71,21 @@ fn check(
     assert_eq!(frame.yuv_at(width - 1, height - 1), Some(last));
 }
 #[test]
+fn explicit_picture_and_its_immediate_display_both_render() {
+    use analyzer_playback::VideoSelection;
+    let s = open(VIDEO);
+    let event = &s.presentation().displays()[0];
+    let mut cursor = playback().video();
+    for selection in [
+        VideoSelection::Picture(event.target.unwrap()),
+        VideoSelection::Display(event.id),
+    ] {
+        let image = ready(cursor.decode_selection(&s, FrameId(0), selection, || false));
+        check(&image, 0, PLANES, 66, 50, 8);
+    }
+}
+
+#[test]
 fn previews_and_thumbnails_match_all_displays_after_random_access() {
     let mut c = playback().video();
     for (data, bytes, w, h, depth, count) in [

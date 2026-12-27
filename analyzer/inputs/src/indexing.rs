@@ -6,7 +6,7 @@ use crate::{
     ingest,
 };
 
-use crate::{IndexObserver, IndexPhase, Inputs};
+use crate::{IndexObserver, IndexPhase, InputOptions, Inputs};
 impl Inputs {
     /// Pair a media-only fragment with exactly one explicitly selected
     /// initialization. Two complete movies retain their ordinary tab behavior.
@@ -74,48 +74,100 @@ impl Inputs {
         path: &Path,
         observer: &mut dyn IndexObserver,
     ) -> AnalyzerResult<AnalysisSession> {
+        InputOptions::default().open_observed(path, observer)
+    }
+}
+
+impl InputOptions {
+    pub fn open_observed(
+        self,
+        path: &Path,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<AnalysisSession> {
         observer.checkpoint(IndexPhase::Opening)?;
         let source = ByteSource::from_file(path)?;
         let format = detect_format(source.as_slice(), Some(path));
+        self.open_source_observed(source, format, observer)
+    }
+
+    pub fn open_source_observed(
+        self,
+        source: ByteSource,
+        format: crate::InputFormat,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<AnalysisSession> {
         let bytes = source.len();
         observer.checkpoint(IndexPhase::Reading { offset: 0, bytes })?;
         let mut builder = SessionBuilder::new(format, SessionOrigin::Recording);
-        let draft = crate::detect::readers().read(
-            format,
-            &source,
-            observer,
-            &mut |end, draft, observer| {
-                if draft.frames.len().is_multiple_of(128) {
-                    observer.checkpoint(IndexPhase::Reading { offset: end, bytes })?;
-                }
-                let last = draft
-                    .frames
-                    .last()
-                    .filter(|f| {
-                        matches!(
-                            f.kind,
-                            crate::FrameKind::VideoKey
-                                | crate::FrameKind::VideoDelta
-                                | crate::FrameKind::Audio
-                        )
-                    })
-                    .map(|f| (f.track_id, f.pts_ms));
-                if end < bytes
-                    && !draft.frames.is_empty()
-                    && observer.wants_prefix(end, bytes, draft.frames.len(), last)
-                {
-                    let prefix =
-                        ByteSource::from_bytes(source.display_name(), source.slice_bytes(0..end)?);
-                    let session = builder.snapshot_observed(prefix, draft, observer)?;
-                    observer.publish(session)?;
-                    observer.checkpoint(IndexPhase::Reading { offset: end, bytes })?;
-                }
-                Ok(())
-            },
-        )?;
+        let draft = if let Some(point) = self.vvc_operating_point() {
+            if format != crate::formats::VVC_ANNEX_B {
+                return Err(crate::AnalyzerError::UnsupportedFormat(
+                    "VVC operating point requires an Annex B VVC recording".into(),
+                ));
+            }
+            ingest::elementary::vvc_at(&source, observer, Some(point))?
+        } else {
+            crate::detect::readers().read(
+                format,
+                &source,
+                observer,
+                &mut |end, draft, observer| {
+                    if draft.frames.len().is_multiple_of(128) {
+                        observer.checkpoint(IndexPhase::Reading { offset: end, bytes })?;
+                    }
+                    let last = draft
+                        .frames
+                        .last()
+                        .filter(|f| {
+                            matches!(
+                                f.kind,
+                                crate::FrameKind::VideoKey
+                                    | crate::FrameKind::VideoDelta
+                                    | crate::FrameKind::Audio
+                            )
+                        })
+                        .map(|f| (f.track_id, f.pts_ms));
+                    if end < bytes
+                        && !draft.frames.is_empty()
+                        && observer.wants_prefix(end, bytes, draft.frames.len(), last)
+                    {
+                        let prefix = ByteSource::from_bytes(
+                            source.display_name(),
+                            source.slice_bytes(0..end)?,
+                        );
+                        let session = builder.snapshot_observed(prefix, draft, observer)?;
+                        observer.publish(session)?;
+                        observer.checkpoint(IndexPhase::Reading { offset: end, bytes })?;
+                    }
+                    Ok(())
+                },
+            )?
+        };
         let session = builder.finish_observed(source, draft, observer)?;
         observer.checkpoint(IndexPhase::Preparing)?;
         Ok(session)
+    }
+}
+
+impl analyzer_core::RecordingReader for InputOptions {
+    fn open(
+        &self,
+        path: &Path,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<AnalysisSession> {
+        self.open_observed(path, observer)
+    }
+
+    fn pair<'a>(
+        &self,
+        first: &'a Path,
+        second: &'a Path,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<Option<(&'a Path, AnalysisSession)>> {
+        if self.vvc_operating_point().is_some() {
+            return Ok(None);
+        }
+        Inputs::try_open_mp4_pair(first, second, observer)
     }
 }
 

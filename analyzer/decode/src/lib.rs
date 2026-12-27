@@ -8,6 +8,7 @@ pub mod demo;
 mod dependencies;
 #[cfg(test)]
 mod diagnostic;
+mod elementary;
 pub mod errors;
 mod filters;
 mod g711;
@@ -54,8 +55,8 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
     use analyzer_inputs::codecs::{
-        AAC_ID, AC3_ID, AV1_ID, AVC_ID, EAC3_ID, G711_PCMA_ID, G711_PCMU_ID, G722_ID, HEVC_ID,
-        MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
+        AAC_ID, AC3_ID, AV1_ID, AV2_ID, AVC_ID, EAC3_ID, G711_PCMA_ID, G711_PCMU_ID, G722_ID,
+        HEVC_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID, VVC_ID,
     };
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
@@ -72,6 +73,20 @@ pub fn playback() -> analyzer_playback::Playback {
             accepts_configuration: None,
             codec: HEVC_ID,
             create: || Box::<video::Decoder<hevc::HevcDecoder>>::default(),
+        },
+        VideoProvider {
+            probes: analyzer_playback::VideoProbes::PreviewOnly,
+            inspect_unit: None,
+            accepts_configuration: None,
+            codec: VVC_ID,
+            create: || Box::<video::Decoder<elementary::VvcDecoder>>::default(),
+        },
+        VideoProvider {
+            probes: analyzer_playback::VideoProbes::PreviewOnly,
+            inspect_unit: None,
+            accepts_configuration: None,
+            codec: AV2_ID,
+            create: || Box::<video::Decoder<elementary::Av2Decoder>>::default(),
         },
         VideoProvider {
             probes: analyzer_playback::VideoProbes::Regions,

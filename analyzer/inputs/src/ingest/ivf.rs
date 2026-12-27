@@ -144,7 +144,7 @@ pub(crate) fn read(
     draft.container_configs.video = bindings;
     draft.container_configs.ivf.header = Some(header);
     let mut av2 = (codec == crate::codecs::AV2).then(|| {
-        draft.container_configs.video_track = Some(super::elementary::capabilities(&codec));
+        draft.container_configs.video_track = Some(super::elementary::capabilities());
         // The container declaration is available through ivf_header(). Use
         // only the selected and cropped codec dimensions for the track.
         draft.tracks[0].width = None;

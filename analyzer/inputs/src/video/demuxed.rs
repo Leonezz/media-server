@@ -9,7 +9,7 @@ use codec_common::{
     errors::CodecCommonResult,
     video::{VideoFrameInfo, VideoFrameUnit},
 };
-use codec_vvc::{VvcAccessUnit, VvcAssemblyPosition, VvcConfig};
+use codec_vvc::{VvcAccessUnit, VvcConfig};
 use wire_codec::{ByteReader, WireDecode, WireEncode};
 
 use super::*;
@@ -25,7 +25,6 @@ pub struct DemuxedVideo {
 
 #[derive(Debug)]
 struct VvcHistory {
-    position: VvcAssemblyPosition,
     origins: VvcOrigins,
     binding: VvcBinding,
 }
@@ -33,32 +32,32 @@ struct VvcHistory {
 #[derive(Debug)]
 enum VvcBinding {
     Active(VvcConfig),
-    Announced(VvcConfig),
+    Announced(FrameId, VvcConfig),
 }
 
 impl VvcHistory {
     // The RTP adapter announces a changed snapshot immediately before its
     // picture. A repeated declaration or a second update without that picture
     // starts a new binding. No declaration supplies physical NAL positions.
-    fn announce(self, next: &VvcConfig) -> Option<Self> {
-        match &self.binding {
-            VvcBinding::Active(old) if old != next => Some(Self {
-                binding: VvcBinding::Announced(next.clone()),
-                ..self
-            }),
-            _ => None,
+    fn announce(previous: Option<Self>, id: FrameId, next: &VvcConfig) -> Self {
+        let origins = match previous {
+            Some(Self {
+                binding: VvcBinding::Active(old),
+                origins,
+            }) if &old != next => origins,
+            _ => VvcOrigins::default(),
+        };
+        Self {
+            binding: VvcBinding::Announced(id, next.clone()),
+            origins,
         }
     }
 
-    fn into_origins(self, unit: &VvcAccessUnit) -> Option<VvcOrigins> {
-        // Equal bytes can be supplied again by SDP after a transport gap.
-        // Only the assembler knows whether its parameter history continued.
-        if !unit.follows(&self.position)
-            || matches!(self.binding, VvcBinding::Announced(ref cfg) if cfg != unit.config())
-        {
-            return None;
+    fn into_origins(mut self, unit: &VvcAccessUnit) -> VvcOrigins {
+        if let VvcBinding::Announced(id, config) = self.binding {
+            self.origins.declare(unit, id, config);
         }
-        Some(self.origins)
+        self.origins
     }
 }
 
@@ -123,7 +122,11 @@ impl<'a> VideoInput<'a> {
                     (av1.av1c.encoded_len(), 2 + obu_count(&av1.av1c.config_obus))
                 }
                 VideoConfig::Vp8(_) | VideoConfig::Vp9(_) => (8, 2),
-                VideoConfig::Vvc(_) | VideoConfig::Av2(_) => (0, 1),
+                // A demuxed VVC declaration can be the only copy of the
+                // negotiated sets. Charge its immutable snapshot once here,
+                // without adding any synthetic bytes to the recording.
+                VideoConfig::Vvc(c) => (size_of_val(c.as_ref()) + c.retained_heap_bytes(), 1),
+                VideoConfig::Av2(_) => (0, 1),
             },
             Self::Sample(_, payload) => {
                 let count = match payload {
@@ -334,7 +337,7 @@ impl DemuxedVideo {
         if let VideoInput::Configuration(VideoConfig::Vvc(next)) = input
             && !result.damaged
         {
-            self.vvc = previous.and_then(|history| history.announce(next));
+            self.vvc = Some(VvcHistory::announce(previous, id, next));
         } else if let VideoInput::Sample(_, VideoFrameUnit::Vvc { unit }) = input
             && codec == crate::codecs::VVC
             && !result.damaged
@@ -344,17 +347,18 @@ impl DemuxedVideo {
             let assembly = &mut draft.container_configs.video_assembly;
             if units.len() != unit.units().len()
                 || units.len() != group.len()
-                || assembly.attach_vvc(&draft.sub_units, group, unit).is_none()
+                || assembly
+                    .attach_vvc(&draft.sub_units, group, unit, |i| units[i])
+                    .is_none()
             {
                 result.damaged = true;
                 self.reader.invalidate();
             } else {
                 let mut origins = previous
-                    .and_then(|history| history.into_origins(unit))
+                    .map(|history| history.into_origins(unit))
                     .unwrap_or_default();
                 assembly.bind_vvc_origins(&mut origins, unit, |i| units[i]);
                 self.vvc = Some(VvcHistory {
-                    position: unit.position(),
                     origins,
                     binding: VvcBinding::Active(unit.config().clone()),
                 });

@@ -1,0 +1,524 @@
+//! Whole-picture comparisons through the installed preview providers. The
+//! reference decodes use AVM 1.0.0 and FFmpeg at native depth. These tests
+//! additionally exercise container offsets, restart points and display identity.
+use std::path::Path;
+
+use analyzer_core::AnalysisSession;
+use analyzer_decode::playback;
+use analyzer_inputs::{
+    Inputs,
+    demo::{Av2SampleEntryKind, build_av2_mp4, build_av2_repeat_ivf},
+};
+use analyzer_playback::{DecodeState, DecodedVideoFrame, PlaneLayout, VideoSelection};
+use codec_vvc::{VvcNalUnit, VvcNaluHeader, VvcNaluType};
+use sha2::{Digest, Sha256};
+use tokio_util::bytes::Bytes;
+use wire_codec::WireEncode;
+
+#[allow(dead_code)]
+#[path = "../../inputs/tests/mpegts/vvc_fixture.rs"]
+mod vvc_fixture;
+
+const VVENC: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc");
+const IVF: &[u8] = include_bytes!("../../inputs/tests/svt-av2.ivf");
+const AV2_HASH: &str = "690eb0e77a4fa7811711cec21bac9980a44bec70eb4724a131598876d8055ba0";
+
+fn open(name: &str, data: impl Into<Bytes>) -> AnalysisSession {
+    Inputs::from_bytes(name, data.into(), Some(Path::new(name))).unwrap()
+}
+
+fn ready(state: DecodeState) -> DecodedVideoFrame {
+    let DecodeState::Ready(frame) = state else {
+        panic!("Expected an exact picture, got {state:?}");
+    };
+    frame
+}
+
+fn digest(hash: &mut Sha256, frame: &DecodedVideoFrame, depth: u8) {
+    assert_eq!((frame.width(), frame.height()), (128, 96));
+    assert_eq!(frame.source_bit_depth(), depth);
+    assert_eq!(frame.layout(), PlaneLayout::Yuv420);
+    if depth == 8 {
+        for plane in frame.planes.as_u8().unwrap() {
+            hash.update(plane);
+        }
+    } else {
+        for plane in frame.planes.as_u16().unwrap() {
+            for sample in plane {
+                hash.update(sample.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn verify(s: &AnalysisSession, count: usize, depth: u8, expected: &str) {
+    let graph = s.presentation();
+    assert_eq!(graph.displays().len(), count);
+    let mut cursor = playback().video();
+    let mut hash = Sha256::new();
+    let mut cold = Sha256::new();
+    for event in graph.displays().iter() {
+        let trigger = graph.action(event.trigger).unwrap().record;
+        let target = graph.picture(event.target.unwrap()).unwrap();
+        let producer = graph.action(target.producer).unwrap().record;
+        let display = VideoSelection::Display(event.id);
+        let frame = ready(cursor.decode_selection(s, trigger, display, || false));
+        assert_eq!(frame.pts_ms, s.frame(producer).unwrap().pts_ms);
+        digest(&mut hash, &frame, depth);
+
+        // An independent cursor seeks directly to the producer, even if a
+        // subsequent record is responsible for the display.
+        let picture = VideoSelection::Picture(target.id);
+        let fresh = ready(
+            playback()
+                .video()
+                .decode_selection(s, producer, picture, || false),
+        );
+        digest(&mut cold, &fresh, depth);
+        if producer != trigger {
+            assert!(
+                cursor
+                    .decode_selection(s, producer, display, || false)
+                    .frame()
+                    .is_none()
+            );
+            assert!(
+                cursor
+                    .decode_selection(s, trigger, picture, || false)
+                    .frame()
+                    .is_none()
+            );
+        }
+    }
+    assert_eq!(format!("{:x}", hash.finalize()), expected);
+    assert_eq!(format!("{:x}", cold.finalize()), expected);
+
+    // A cancelled backwards seek must not reuse or commit a partial replay.
+    let first = &graph.displays()[0];
+    let record = graph.action(first.trigger).unwrap().record;
+    let selection = VideoSelection::Display(first.id);
+    assert!(
+        cursor
+            .decode_selection(s, record, selection, || true)
+            .frame()
+            .is_none()
+    );
+    ready(cursor.decode_selection(s, record, selection, || false));
+}
+
+#[test]
+fn vtm_annex_b_and_discontiguous_ts_nals_have_identical_native_samples() {
+    for session in [
+        open("input.vvc", vvc_fixture::VTM),
+        open("input.ts", vvc_fixture::crossing()),
+    ] {
+        verify(
+            &session,
+            3,
+            10,
+            "4c6b867b466d668946f6f3d57544be145afb9ea1c8596eed7d3e12b33b262c4a",
+        );
+        for p in session.presentation().pictures().iter() {
+            let record = session.presentation().action(p.producer).unwrap().record;
+            let got = ready(playback().video().decode_selection(
+                &session,
+                record,
+                VideoSelection::Picture(p.id),
+                || false,
+            ));
+            assert!(
+                got.picture_hash
+                    .as_ref()
+                    .is_some_and(|hash| hash.is_verified())
+            );
+        }
+    }
+}
+
+#[test]
+fn a_vvc_hash_mismatch_is_exposed_separately_from_the_picture() {
+    let mut input = vvc_fixture::VTM.to_vec();
+    input[315] ^= 1;
+    let s = open("input.vvc", input);
+    let event = &s.presentation().displays()[0];
+    let record = s.presentation().action(event.trigger).unwrap().record;
+    let frame = ready(playback().video().decode_cancellable(&s, record, || false));
+    assert!(matches!(
+        frame.picture_hash,
+        Some(analyzer_playback::PictureHashCheck::Compared {
+            y: false,
+            chroma: Some([true, true]),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn reordered_vvenc_emits_delayed_b_pictures_only_at_observed_output_points() {
+    let open_stream = open("input.vvc", VVENC);
+    assert_eq!(open_stream.presentation().displays().len(), 7);
+    let mut bytes = VVENC.to_vec();
+    let eob = VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::EobNut), Bytes::new()).unwrap();
+    bytes.extend_from_slice(&[0, 0, 0, 1]);
+    bytes.extend(eob.encode_to_vec().unwrap());
+    verify(
+        &open("complete.vvc", bytes),
+        12,
+        10,
+        "46caa97a9ed943e4864d0bed516c34bb06b663575883802a6d84466d9c5cc570",
+    );
+}
+
+#[test]
+fn av2_ivf_and_obu_select_two_distinct_displays_from_one_record() {
+    for session in [
+        open("video.ivf", IVF),
+        open("video.obu", [&IVF[44..286], &IVF[298..]].concat()),
+    ] {
+        let graph = session.presentation();
+        let last = graph.action(graph.displays()[2].trigger).unwrap().record;
+        assert_eq!(graph.displays_for_record(last).count(), 2);
+        verify(&session, 3, 8, AV2_HASH);
+    }
+}
+
+#[test]
+fn hidden_key_and_overlay_in_the_same_temporal_unit_replay_in_both_framings() {
+    let ivf = include_bytes!("../../../codec/av2/tests/data/avm-overlay.ivf");
+    let raw = [
+        (44, 343),
+        (355, 604),
+        (616, 631),
+        (643, 689),
+        (701, 765),
+        (777, 806),
+        (818, 860),
+        (872, 905),
+    ]
+    .into_iter()
+    .flat_map(|(start, end)| ivf[start..end].iter().copied())
+    .collect::<Vec<_>>();
+    for session in [open("overlay.ivf", &ivf[..]), open("overlay.obu", raw)] {
+        let graph = session.presentation();
+        assert_eq!(graph.pictures().len(), 13);
+        assert!(
+            graph
+                .first_display_for_picture(graph.pictures()[0].id)
+                .is_none()
+        );
+        assert_eq!(graph.displays()[0].target, Ok(graph.pictures()[1].id));
+        verify(
+            &session,
+            12,
+            8,
+            "056c227d3ed206aee6650bb809bfbe5600db822d62e24e34247b9411a54226d0",
+        );
+    }
+}
+
+#[test]
+fn an_ivf_record_can_contain_a_delimiter_and_the_previous_units_padding() {
+    for middle in [&IVF[298..300], &[1, 0x64, 1, 8]] {
+        let mut bytes = IVF[..32].to_vec();
+        bytes[24..28].copy_from_slice(&3u32.to_le_bytes());
+        for (time, payload) in [(0u64, &IVF[44..286]), (1, middle), (2, &IVF[300..])] {
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&time.to_le_bytes());
+            bytes.extend_from_slice(payload);
+        }
+        let s = open("split.ivf", bytes);
+        assert_eq!(s.frames.len(), 3);
+        assert_eq!(s.presentation().pictures().len(), 3);
+        verify(&s, 3, 8, AV2_HASH);
+    }
+}
+
+#[test]
+fn dropped_tu_breaks_both_checkpoint_and_cold_replay_until_a_key() {
+    let input = [
+        &IVF[44..286],
+        &IVF[298..530],
+        &IVF[44..46],
+        &IVF[44..68],
+        &IVF[532..],
+        &IVF[44..286],
+    ]
+    .concat();
+    let s = open("interrupted.obu", input);
+    let graph = s.presentation();
+    let pictures = graph.pictures();
+    assert_eq!(pictures.len(), 4);
+    let record = |i: usize| graph.action(pictures[i].producer).unwrap().record;
+    let request = |i: usize| VideoSelection::Picture(pictures[i].id);
+    for warm in [false, true] {
+        let mut cursor = playback().video();
+        if warm {
+            for i in 0..2 {
+                ready(cursor.decode_selection(&s, record(i), request(i), || false));
+            }
+        }
+        assert!(
+            cursor
+                .decode_selection(&s, record(2), request(2), || false)
+                .frame()
+                .is_none()
+        );
+        ready(cursor.decode_selection(&s, record(3), request(3), || false));
+        assert!(
+            cursor
+                .decode_selection(&s, record(2), request(2), || false)
+                .frame()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn av2_show_existing_and_pending_output_keep_their_own_clocks_in_either_order() {
+    // Both explicit hints select slot 1. Hint 1 displays it before its
+    // normal implicit output, hint 3 after it. AVM shows the same pixels twice.
+    for (hint, explicit_index) in [(1, 1), (3, 2)] {
+        let s = open("repeat.ivf", build_av2_repeat_ivf(hint));
+        let graph = s.presentation();
+        assert_eq!(graph.pictures().len(), 2);
+        assert_eq!(graph.displays().len(), 3);
+        let mut cursor = playback().video();
+        for i in [1, 2] {
+            let event = &graph.displays()[i];
+            let trigger = graph.action(event.trigger).unwrap();
+            assert_eq!(trigger.record, s.frames[2].id);
+            assert_eq!(trigger.display == Some(event.id), i == explicit_index);
+            assert_eq!(event.target, Ok(graph.pictures()[1].id));
+            let clock = &s.frames[if i == explicit_index { 2 } else { 1 }];
+            assert_eq!(s.display_clock_record(event.id), Some(clock.id));
+            let frame = ready(cursor.decode_selection(
+                &s,
+                trigger.record,
+                VideoSelection::Display(event.id),
+                || false,
+            ));
+            assert_eq!(frame.pts_ms, clock.pts_ms);
+            assert_eq!(frame.probe_pixel(0, 0).unwrap().luma_y, 72);
+        }
+    }
+}
+
+#[test]
+fn show_existing_maps_a_second_display_to_the_original_pixels() {
+    let bytes = [&IVF[44..286], &[1, 8, 3, 0x30, 0xc0, 0x0c]].concat();
+    let s = open("show.obu", bytes);
+    let graph = s.presentation();
+    assert_eq!(graph.pictures().len(), 1);
+    assert_eq!(graph.displays().len(), 2);
+    let mut cursor = playback().video();
+    for event in graph.displays().iter() {
+        assert_eq!(event.target, Ok(graph.pictures()[0].id));
+        let record = graph.action(event.trigger).unwrap().record;
+        let frame =
+            ready(cursor.decode_selection(&s, record, VideoSelection::Display(event.id), || false));
+        assert_eq!(frame.probe_pixel(0, 0).unwrap().luma_y, 16);
+    }
+}
+
+fn av2_digest(frame: DecodedVideoFrame) -> String {
+    let mut hash = Sha256::new();
+    digest(&mut hash, &frame, 8);
+    format!("{:x}", hash.finalize())
+}
+
+#[test]
+fn av2_redisplay_uses_its_own_grain_and_keeps_the_reconstruction_pristine() {
+    // AVM 1.0.0, --i420 --rawvideo. These are two different real models for
+    // the same tile. Neither repeat produces a new reference picture.
+    const PLAIN: &str = "ef802620d335dc8c6489702ca64d08c7b3b95821a0633a36806ed0b59c30e835";
+    const KEY: &str = "bcd9b0c2058f5956ed4e413cc6b83694bff7c03fc08bb16e41e5665fc46f5805";
+    const REPEAT: &str = "8b44154bdb37b00957525bc0300cf97d8df30106f671ffb815dd79442f2b3891";
+    const SLOT5: &[u8] = &[
+        0x0b, 0x5c, 0x20, 0xcb, 0xa0, 0x14, 0x7f, 0xd0, 1, 2, 1, 0x60,
+    ];
+    const SLOTS17: &[u8] = &[
+        0x24, 0x5c, 0x82, 0x80, 0, 0, 0x0d, 0x56, 0x1a, 0x82, 0x7f, 0x93, 1, 0x2e, 0xa1, 0x0d,
+        0xcd, 1, 0xf8, 0x39, 3, 0xf8, 1, 0x7b, 0, 0xff, 0x80, 2, 0x7f, 0xec, 0x6b, 0xbf, 0xf8,
+        0x48, 0x54, 7, 0xe0,
+    ];
+    for (key, repeat) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut data = IVF[44..68].to_vec();
+        data[23] |= 4; // film_grain_params_present
+        data.extend_from_slice(SLOT5);
+        data.extend_from_slice(SLOTS17);
+        if key {
+            data.extend_from_slice(&[0xda, 1, 0x10, 0xe6, 0, 0x10, 0x88, 0, 0x1a, 0x24, 0x68]);
+            data.extend_from_slice(&IVF[77..286]);
+        } else {
+            data.extend_from_slice(&IVF[68..286]);
+        }
+        data.extend_from_slice(&[1, 8]);
+        data.extend_from_slice(if repeat {
+            &[6, 0x30, 0xc0, 0x0f, 0xab, 0x3c, 0x40]
+        } else {
+            &[3, 0x30, 0xc0, 0x0a]
+        });
+        let s = open("grain.obu", data);
+        let graph = s.presentation();
+        assert_eq!(graph.pictures().len(), 1);
+        assert_eq!(graph.displays().len(), 2);
+        let picture = graph.pictures()[0].id;
+        let mut cursor = playback().video();
+        for i in [1, 0, 1] {
+            let event = &graph.displays()[i];
+            assert_eq!(event.target, Ok(picture));
+            assert_eq!(graph.is_explicit_redisplay(event.id), i == 1);
+            let action = graph.action(event.trigger).unwrap();
+            let expected = if i == 0 && key {
+                KEY
+            } else if i == 1 && repeat {
+                REPEAT
+            } else {
+                PLAIN
+            };
+            let sources = s
+                .configuration_spans(action.configuration.unwrap())
+                .map(|s| s.range)
+                .collect::<Vec<_>>();
+            assert_eq!(sources.contains(&(24..36)), i == 0 && key);
+            assert_eq!(sources.contains(&(36..73)), i == 1 && repeat);
+            let selected = VideoSelection::Display(event.id);
+            let frame = ready(cursor.decode_selection(&s, action.record, selected, || false));
+            assert_eq!(av2_digest(frame), expected);
+            let first = graph.action(graph.displays()[0].trigger).unwrap().record;
+            let frame =
+                ready(
+                    cursor.decode_selection(&s, first, VideoSelection::Picture(picture), || false),
+                );
+            assert_eq!(av2_digest(frame), PLAIN);
+        }
+    }
+}
+
+#[test]
+fn av2_custom_quantizers_are_bound_only_when_their_level_is_selected() {
+    const CUSTOM: &[u8] = &[
+        0x12, 0x58, 0x80, 5, 0xa8, 0x8c, 0x80, 0x45, 0x80, 0x43, 0x46, 0x20, 0x80, 0x29, 0x98,
+        0x3f, 0xc1, 0x20, 0xe7,
+    ];
+    for (level14, matrix) in [
+        (true, CUSTOM),
+        (false, CUSTOM),
+        (true, &[4, 0x58, 0x80, 1, 0xc0][..]),
+        (true, &[4, 0x58, 0, 1, 0x80][..]),
+    ] {
+        let mut data = IVF[44..286].to_vec();
+        if level14 {
+            data[27..33].copy_from_slice(&[0xe6, 0, 0x10, 0x9e, 0xc0, 0]);
+        }
+        data.splice(24..24, matrix.iter().copied());
+        let s = open("quantizer.obu", data);
+        let graph = s.presentation();
+        assert_eq!(graph.displays().len(), 1);
+        let event = &graph.displays()[0];
+        let action = graph.action(event.trigger).unwrap();
+        let id = action.record;
+        let mut cursor = playback().video();
+        let state = cursor.decode_selection(&s, id, VideoSelection::Display(event.id), || false);
+        if matrix == CUSTOM && level14 {
+            assert!(
+                s.configuration_spans(action.configuration.unwrap())
+                    .any(|span| span.range == (24..24 + matrix.len()))
+            );
+            assert!(!cursor.supports_thumbnail(&s, id));
+            assert!(state.frame().is_none());
+        } else {
+            assert!(cursor.supports_thumbnail(&s, id));
+            let expected = if level14 {
+                "073cacdc17fcf0659c2e49e139fd412ecb9722101808edb0b375816e4bd140f3"
+            } else {
+                "ef802620d335dc8c6489702ca64d08c7b3b95821a0633a36806ed0b59c30e835"
+            };
+            assert_eq!(av2_digest(ready(state)), expected);
+        }
+    }
+}
+
+#[test]
+fn color_interpretation_drives_conversion_but_preserves_coded_samples() {
+    let bytes = [
+        &IVF[44..286],
+        &IVF[44..68],
+        &[3, 0x60, 0x60, 0x34],
+        &IVF[68..286],
+    ]
+    .concat();
+    let s = open("color.obu", bytes);
+    let mut cursor = playback().video();
+    let mut pixels = Vec::new();
+    let mut hash = Sha256::new();
+    for event in s.presentation().displays().iter() {
+        let record = s.presentation().action(event.trigger).unwrap().record;
+        let frame = ready(cursor.decode_cancellable(&s, record, || false));
+        digest(&mut hash, &frame, 8);
+        if !pixels.is_empty() {
+            let signal = analyzer_core::analysis::VideoColor::new(1, 1, 1, true);
+            assert_eq!(frame.color.coded(), signal);
+            assert_eq!(frame.color.effective(), signal);
+        }
+        let p = frame.probe_pixel(0, 0).unwrap();
+        pixels.push((p.luma_y, p.r, p.g, p.b));
+    }
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "103481ebdb4da63274a94b7d76df92a93138fba854167a77ec0311e4145d9a88"
+    );
+    assert_eq!(pixels[0].0, 16);
+    assert_eq!(pixels[1].0, 16);
+    assert_ne!(pixels[0], pixels[1]);
+}
+
+#[test]
+fn scan_budget_charges_the_entire_tu_including_padding_after_the_picture() {
+    for padding in [
+        analyzer_playback::MAX_ANALYSIS_RECORDS - 1,
+        analyzer_playback::MAX_ANALYSIS_RECORDS,
+    ] {
+        let bytes = [&IVF[44..286], &[1, 0x64].repeat(padding), &IVF[298..]].concat();
+        let s = open("padded.obu", bytes);
+        let first = s.presentation().pictures()[0].producer;
+        let key = s.presentation().action(first).unwrap().record;
+        let (scan, _) = playback().video().decode_for_scan(&s, key, || false);
+        if padding < analyzer_playback::MAX_ANALYSIS_RECORDS {
+            ready(scan);
+        } else {
+            let DecodeState::Undecodable { missing_prereq, .. } = scan else {
+                panic!("over-budget replay was accepted");
+            };
+            assert_eq!(missing_prereq.stage(), "picture.seek");
+        }
+        ready(playback().video().decode_cancellable(&s, key, || false));
+    }
+}
+
+#[test]
+fn av2_replays_in_band_and_out_of_band_mp4_with_composition_offsets() {
+    for entry in [Av2SampleEntryKind::Av02, Av2SampleEntryKind::Au02] {
+        for fragmented in [false, true] {
+            let session = open("video.mp4", build_av2_mp4(entry, fragmented));
+            let times: Vec<_> = session
+                .presentation()
+                .displays()
+                .iter()
+                .map(|d| {
+                    session
+                        .display_time(d.id)
+                        .unwrap()
+                        .checked_micros()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                times,
+                [0, 40_000, 80_000],
+                "{entry:?}, fragmented={fragmented}"
+            );
+            verify(&session, 3, 8, AV2_HASH);
+        }
+    }
+}

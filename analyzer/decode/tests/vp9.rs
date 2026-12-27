@@ -368,6 +368,24 @@ fn superframe_hidden_update_and_display_triggers_preserve_offsets_and_timing() {
     }
     let display = ready(cursor.decode_selection(&s, id, Some(actions[1].id), || false));
     check(&display, 1, PLANES, 128, 98, 8);
+    for selection in [
+        analyzer_playback::VideoSelection::Picture(PictureId(2)),
+        analyzer_playback::VideoSelection::Display(actions[1].display.unwrap()),
+    ] {
+        let image = ready(cursor.decode_selection(&s, id, selection, || false));
+        check(&image, 1, PLANES, 128, 98, 8);
+    }
+    assert!(
+        cursor
+            .decode_selection(
+                &s,
+                id,
+                analyzer_playback::VideoSelection::Picture(PictureId(1)),
+                || false
+            )
+            .frame()
+            .is_none()
+    );
     let uses = cursor.scan_pictures(&s, id, || false).unwrap().unwrap();
     assert_eq!(uses.len(), 2);
     assert_eq!(uses[0].picture, PictureId(1));

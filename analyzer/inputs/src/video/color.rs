@@ -43,6 +43,24 @@ pub fn av1_signal(color: Av1ColorConfig) -> VideoColor {
     )
 }
 
+/// AV2 Table 6.13 is resolved once by the codec. The MP4 sample entry's
+/// nclx declaration belongs to the independent container colour path.
+pub fn av2_signal(color: codec_av2::content::Av2Color) -> VideoColor {
+    use codec_av2::content::{Av2MatrixCoefficients, Av2TransferCharacteristics};
+    // AV2 §6.10.6 reserves transfer 15, even though H.273 assigns it to
+    // BT.2020. The raw AV2 values remain available on the typed frame.
+    VideoColor {
+        primaries: Some(color.primaries.as_u8().into()),
+        transfer: match color.transfer {
+            Av2TransferCharacteristics::Cicp(code) => Some(code.as_u8().into()),
+            _ => None,
+        },
+        matrix: (color.matrix != Av2MatrixCoefficients::Reserved3)
+            .then_some(color.matrix.as_u8().into()),
+        full_range: Some(color.full_range),
+    }
+}
+
 pub fn vp9_signal(
     color: Vp9ColorConfig,
     config: Option<&VpCodecConfigurationRecord>,
@@ -81,7 +99,7 @@ pub fn vp9_signal(
 /// as proof of what was signalled in the compressed sample.
 pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<VideoColor> {
     match session.frame(id)?.codec.id()? {
-        codecs::AVC_ID | codecs::HEVC_ID => session.picture_references(id)?.color,
+        codecs::AVC_ID | codecs::HEVC_ID | codecs::VVC_ID => session.picture_references(id)?.color,
         codecs::PRORES_ID => {
             let (_, header) = super::indexed_prores_header(session, id)?;
             Some(prores_signal(&header))
@@ -97,6 +115,27 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
             Some(av1_signal(
                 crate::ingest::av1::sequence(session, config)?.color_config,
             ))
+        }
+        codecs::AV2_ID => {
+            use crate::ingest::elementary::{FrameSyntax, assemblies};
+            // A trigger can release an earlier implicit picture. Follow its
+            // actual producer, including when one IVF record holds several TUs.
+            let graph = session.presentation();
+            let mut displays = graph.displays_for_record(id);
+            let target = match displays.next() {
+                Some(event) if displays.next().is_none() => event.target.ok()?,
+                Some(_) => return None,
+                None => graph.sole_reconstruction(id)?,
+            };
+            let producer = graph.action(graph.picture(target)?.producer)?;
+            let first = *producer.units.first()?;
+            let frame = assemblies(session)?
+                .for_unit(first)
+                .find(|f| f.coded.start == first.0 as usize)?;
+            let FrameSyntax::Av2 { color, .. } = frame.syntax else {
+                return None;
+            };
+            color.map(av2_signal)
         }
         codecs::VP9_ID => {
             use crate::{

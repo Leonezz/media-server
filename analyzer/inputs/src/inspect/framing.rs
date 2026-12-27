@@ -9,6 +9,7 @@ pub(super) fn inspect(
     session: &AnalysisSession,
     target: InspectTarget,
     slice: &Bytes,
+    backing: &crate::ByteBacking,
     frame: Option<crate::FrameId>,
     parameters: &super::VideoParameters,
 ) -> (Bytes, SyntaxTree, Option<String>) {
@@ -18,10 +19,14 @@ pub(super) fn inspect(
     {
         // H.266 Annex B validates zero_byte against the NAL type and
         // stream position. A selected non-initial NAL is a fragment.
-        return super::from_report(
-            slice,
-            codec_vvc::VvcAnnexB::inspect_fragment(slice.clone(), record.index == 0),
+        let ranges = crate::ingest::mpegts::vvc_source(session, record.id).map_or_else(
+            || std::slice::from_ref(&record.byte_range),
+            |au| au.payload.as_slice(),
         );
+        let verified = super::matches_source(session, backing, ranges);
+        let (tree, error) =
+            crate::video::trace_vvc_annex_b(session, record, slice.clone(), verified);
+        return (slice.clone(), tree, error);
     }
     let (raw, mut tree, error) = match target {
         crate::targets::IVF_HEADER => {
@@ -72,7 +77,15 @@ pub(super) fn inspect(
         );
         tree.output_budget_exhausted = true;
     }
-    let (subtree, codec_error) = (binding.sample)(body, framing, parameters);
+    let (subtree, codec_error) = if target == crate::targets::IVF_FRAME
+        && record.codec == crate::codecs::AV2
+        && record.byte_range.start.checked_add(offset as usize) == Some(record.payload_range.start)
+        && super::matches_source(session, backing, std::slice::from_ref(&record.byte_range))
+    {
+        crate::video::trace_av2_ivf(session, record, body)
+    } else {
+        (binding.sample)(body, framing, parameters)
+    };
     tree.mount_subtree(payload_id, offset, subtree);
     (raw, tree, error.or(codec_error))
 }

@@ -559,7 +559,7 @@ fn assert_vvc_capture(session: &analyzer_inputs::AnalysisSession) {
     );
     assert_eq!(track.timescale, 90_000);
     let caps = session.track_capabilities(track.id).unwrap();
-    assert!(caps.indexed && caps.syntax_inspectable && !caps.preview_compatible);
+    assert!(caps.indexed && caps.syntax_inspectable && caps.preview_compatible);
     assert_eq!(assemblies(session).unwrap().frames().len(), 3);
     let mut videos = session
         .frames

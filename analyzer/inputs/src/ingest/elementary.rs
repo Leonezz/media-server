@@ -4,15 +4,16 @@ use std::{ops::Range, sync::Arc};
 
 use codec_av2::{
     assembly::{
-        Av2ImplicitOutputs, Av2Output, Av2OutputOrder, Av2RandomAccess, Av2TemporalAssembler,
+        Av2AssemblyPosition, Av2Output, Av2OutputOrder, Av2RandomAccess, Av2TemporalAssembler,
         Av2TemporalUnit,
     },
     errors::Av2CodecError,
+    frame::{Av2FrameSources, Av2ReferenceSnapshot, Av2ReferenceSources},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
 };
 use codec_vvc::{
-    VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcApsType, VvcNalUnit, VvcNaluType,
-    VvcRandomAccess, VvcSyntax,
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcApsType, VvcAssemblyPosition, VvcConfig,
+    VvcNalUnit, VvcNaluType, VvcRandomAccess, VvcSyntax, output::VvcPictureOutput,
 };
 use wire_codec::{
     WireDecode,
@@ -20,13 +21,20 @@ use wire_codec::{
 };
 use yams_diagnostics::Diagnostic;
 
+mod vvc_projection;
+pub use vvc_projection::VvcProjection;
+
 use super::IngestDraft;
+pub use crate::index::references::VvcResampledReference;
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind,
     IndexObserver, IndexPhase, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord,
     RecordContext, SnapshotVec, SubUnit, SubUnitId, SubUnitKind, TrackCapabilities,
     TrackCapabilityReason, TrackId, TrackKind, codecs,
-    index::BuiltinSession,
+    index::{
+        BuiltinSession,
+        references::{VvcPictureId, VvcReferenceIndex, VvcReferenceTracker},
+    },
     presentation::{
         ActionKind, Configuration, ConfigurationCause, ConfigurationId, MissingDependency,
         PictureLayer, PictureOutput, PresentationIndex,
@@ -34,26 +42,50 @@ use crate::{
     targets, video,
 };
 
+/// The slot and seed belong to a specific output instruction, even if
+/// the instruction shows a reconstruction produced by an earlier frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Av2GrainSource {
+    pub obu: SubUnitId,
+    pub slot: u8,
+    pub seed: u16,
+}
+
 /// Syntax decisions in decoding order. Neither POC nor an order hint is a clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameSyntax {
     Vvc {
         access: VvcRandomAccess,
+        /// Effective §8.1.1 selection, even when the OPI was in an earlier AU
+        /// or the transport supplied the selection externally.
+        operating_point: codec_vvc::access::VvcOperatingPoint,
         layer: PictureLayer,
         poc_lsb: u16,
+        /// Resolved only when the codec can commit the full DPB transition.
+        poc: Option<i32>,
         output_flag: Option<bool>,
+        output: PictureOutput,
         /// Active VPS (if any), SPS, PPS and the available APS snapshot.
         /// A container may not expose the parameter set origins.
         parameters: Option<Arc<[SubUnitId]>>,
+        /// Earlier typed declaration used when the sets are not all in-band.
+        declaration: Option<FrameId>,
     },
     Av2 {
         access: Av2RandomAccess,
+        /// First coded OBU of the preceding TU on this uninterrupted assembly branch.
+        previous: Option<SubUnitId>,
         header: Av2ObuHeader,
         output: Av2Output,
         order_hint: Option<u16>,
         existing_slot: Option<u8>,
+        film_grain: Option<Av2GrainSource>,
         sequence: SubUnitId,
         multi_frame: Option<SubUnitId>,
+        /// Physical declaration selected directly or through embedded-layer inheritance.
+        content: Option<SubUnitId>,
+        /// Resolved from the same CI, independent of container colour properties.
+        color: Option<codec_av2::content::Av2Color>,
     },
 }
 
@@ -69,16 +101,72 @@ pub struct FrameAssembly {
     /// From the picture header or first slice through the final coded unit.
     pub coded: Range<usize>,
     pub display_size: Option<(u32, u32)>,
+    /// The reconstruction backend can accept this configuration and shape.
+    /// Pixel validity is only known after decoding the actual picture.
+    pub reconstruction_supported: bool,
     pub syntax: FrameSyntax,
 }
 
-/// Only identifiers and syntax decisions survive ingestion. Payloads, codec
-/// state and parser allocations stay with their respective owners.
+/// Only identifiers and syntax decisions survive ingestion, except for
+/// negotiated parameter sets which have no physical NAL in the recording.
 #[derive(Debug, Clone, Default)]
 pub struct AssemblyIndex {
     frames: SnapshotVec<FrameAssembly>,
-    // First coded OBU of the trigger -> first coded OBUs of earlier pictures.
-    implicit: imbl::HashMap<SubUnitId, Av2ImplicitOutputs<SubUnitId>>,
+    // First coded unit of the trigger -> first coded units of earlier pictures.
+    implicit: imbl::HashMap<SubUnitId, ImplicitOutputs>,
+    av2_snapshots: imbl::HashMap<SubUnitId, Av2ReferenceSnapshot>,
+    av2_sources: imbl::HashMap<SubUnitId, Av2FrameSources<SubUnitId>>,
+    // Actual additional parameter OBUs selected by each frame. One OBU
+    // may supply several tables or operating points.
+    av2_parameters: imbl::HashMap<SubUnitId, Box<[SubUnitId]>>,
+    pub(crate) vvc_references: VvcReferenceIndex,
+    // Physical VCL/PH-shaped NALs discarded by §7.4.2.2 are still inspectable.
+    vvc_discarded: imbl::HashSet<SubUnitId>,
+    // Only changed or excluded physical units need a selection decision.
+    // Rewrites keep the recipe, never a second copy of the media.
+    vvc_projection: imbl::HashMap<SubUnitId, VvcProjection>,
+    requested_vvc_operating_point: Option<crate::VvcOperatingPoint>,
+    // A malformed AU start has no committed FrameAssembly to recover later.
+    vvc_missing_zero: imbl::HashSet<FrameId>,
+    external_vvc: imbl::HashMap<FrameId, VvcConfig>,
+    // A declaration can be complemented by in-band APS, even across AUs.
+    // All-physical snapshots already live in FrameSyntax::Vvc::parameters.
+    declared_vvc_slots: imbl::HashMap<SubUnitId, VvcSlots>,
+    // Only restart points with earlier parameter origins need an entry.
+    vvc_restarts: imbl::HashMap<FrameId, VvcSlots>,
+}
+
+/// One track owns the display scheduler and the reference slots for each
+/// extended layer. A broken assembler chain invalidates both together.
+#[derive(Default)]
+pub(super) struct Av2History {
+    order: Av2OutputOrder<SubUnitId>,
+    reconstructible: bool,
+    last: Option<(Av2AssemblyPosition, SubUnitId)>,
+    sources: std::collections::BTreeMap<u8, Av2ReferenceSources<SubUnitId>>,
+}
+
+impl Av2History {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// One selected or inherited parameter slot. External declarations
+/// have no physical NAL in the recording.
+#[derive(Debug, Clone, Copy)]
+pub enum VvcRestartParameter<'a> {
+    Unit(SubUnitId),
+    Declared {
+        record: FrameId,
+        nal: &'a VvcNalUnit,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ImplicitOutputs {
+    before: Vec<SubUnitId>,
+    after: Vec<SubUnitId>,
 }
 
 pub fn assemblies(session: &AnalysisSession) -> Option<&AssemblyIndex> {
@@ -86,8 +174,122 @@ pub fn assemblies(session: &AnalysisSession) -> Option<&AssemblyIndex> {
 }
 
 impl AssemblyIndex {
+    /// Only an explicit recording-reader override is retained here. The
+    /// effective selection, including defaults, belongs to each VVC frame.
+    pub fn requested_vvc_operating_point(&self) -> Option<crate::VvcOperatingPoint> {
+        self.requested_vvc_operating_point
+    }
+
+    /// §C.6 playback decision for the original NAL. Raw export and Wire
+    /// inspection always use the original recording.
+    pub fn vvc_projection(&self, unit: SubUnitId) -> VvcProjection {
+        self.vvc_projection.get(&unit).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn vvc_discarded(&self, unit: SubUnitId) -> bool {
+        self.vvc_discarded.contains(&unit) || self.vvc_projection(unit) == VvcProjection::Excluded
+    }
+
+    pub(crate) fn vvc_missing_zero(&self, frame: FrameId) -> bool {
+        self.vvc_missing_zero.contains(&frame)
+    }
+
+    /// State immediately before parsing the frame at this physical OBU.
+    pub fn av2_snapshot(&self, first_coded: SubUnitId) -> Option<&Av2ReferenceSnapshot> {
+        self.av2_snapshots.get(&first_coded)
+    }
+
+    /// Source OBUs selected by the actual reference slot transition.
+    pub fn av2_sources(&self, first_coded: SubUnitId) -> Option<&Av2FrameSources<SubUnitId>> {
+        self.av2_sources.get(&first_coded)
+    }
+
     pub fn frames(&self) -> &SnapshotVec<FrameAssembly> {
         &self.frames
+    }
+
+    /// Entries with RprConstraintsActiveFlag in the two RPLs of this VCL
+    /// NAL. A PH or a slice with only ordinary references has no entries.
+    pub fn vvc_resampled_references(&self, slice: SubUnitId) -> &[VvcResampledReference] {
+        self.vvc_references
+            .resampling
+            .get(&slice)
+            .map_or(&[], AsRef::as_ref)
+    }
+
+    /// The configuration supplied before this picture, when the physical
+    /// units alone cannot recover it. Never look ahead to a later declaration.
+    pub fn external_vvc_config(&self, frame: &FrameAssembly) -> Option<&VvcConfig> {
+        let FrameSyntax::Vvc {
+            declaration: Some(id),
+            parameters: None,
+            ..
+        } = frame.syntax
+        else {
+            return None;
+        };
+        self.external_vvc.get(&id)
+    }
+
+    /// Parameter slots selected at the first VCL of this picture, in the
+    /// same order as a VvcConfig. No future suffix or inactive PPS is used.
+    pub fn vvc_active_parameters<'a>(
+        &'a self,
+        frame: &'a FrameAssembly,
+    ) -> impl Iterator<Item = VvcRestartParameter<'a>> {
+        let (physical, mixed) = match &frame.syntax {
+            FrameSyntax::Vvc {
+                parameters: Some(ids),
+                ..
+            } => (ids.as_ref(), None),
+            FrameSyntax::Vvc {
+                declaration: Some(_),
+                ..
+            } => (
+                &[][..],
+                self.declared_vvc_slots
+                    .get(&SubUnitId(frame.coded.start as u32)),
+            ),
+            _ => (&[][..], None),
+        };
+        physical
+            .iter()
+            .copied()
+            .map(VvcRestartParameter::Unit)
+            .chain(self.vvc_parameters_from_slots(mixed))
+    }
+
+    fn vvc_parameters_from_slots<'a>(
+        &'a self,
+        slots: Option<&'a VvcSlots>,
+    ) -> impl Iterator<Item = VvcRestartParameter<'a>> {
+        slots
+            .into_iter()
+            .flat_map(|slots| slots.iter())
+            .map(move |(key, source)| match *source {
+                VvcOrigin::Unit(id) => VvcRestartParameter::Unit(id),
+                VvcOrigin::Declared(record) => {
+                    let nal = vvc_sets(&self.external_vvc[&record])
+                        .find(|nal| VvcParameter::key(nal).as_ref() == Some(key))
+                        .expect("slot from the indexed declaration");
+                    VvcRestartParameter::Declared { record, nal }
+                }
+            })
+    }
+
+    /// H.266 §§7.4.3.3–6. A CLVSS can be followed by a picture that activates
+    /// a previously unused PPS. Restore the surviving slots once, leaving
+    /// the first AU's own in-band prefix and suffix in their original positions.
+    pub fn vvc_restart_parameters(
+        &self,
+        frame: &FrameAssembly,
+    ) -> impl Iterator<Item = VvcRestartParameter<'_>> {
+        let first = frame.group.start;
+        self.vvc_parameters_from_slots(self.vvc_restarts.get(&frame.record))
+            .filter(move |slot| match slot {
+                VvcRestartParameter::Unit(id) => (id.0 as usize) < first,
+                VvcRestartParameter::Declared { .. } => true,
+            })
     }
 
     /// Every frame in the AU/TU containing this physical NAL or OBU.
@@ -114,6 +316,7 @@ impl AssemblyIndex {
         units: &SnapshotVec<SubUnit>,
         group: Range<usize>,
         au: &VvcAccessUnit<T>,
+        origin: impl Fn(usize) -> SubUnitId,
     ) -> Option<()> {
         if group.is_empty()
             || group.end > units.len()
@@ -127,8 +330,10 @@ impl AssemblyIndex {
         let mut expected = au
             .units()
             .iter()
-            .map(|(nal, _)| nal.header().nal_unit_type)
-            .filter(|ty| ty.is_vcl() || *ty == VvcNaluType::PhNut);
+            .enumerate()
+            .map(|(i, (nal, _))| (origin(i), nal.header().nal_unit_type))
+            .peekable();
+        let mut discarded = Vec::new();
         let mut record = None;
         let mut header = None;
         let mut end = None;
@@ -141,10 +346,20 @@ impl AssemblyIndex {
                 return None;
             };
             let ty = VvcNaluType::try_from(code).ok()?;
-            if ty.is_vcl() || ty == VvcNaluType::PhNut {
-                if expected.next() != Some(ty) {
-                    return None;
+            // Only the assembler's source tags can disambiguate a discarded
+            // NAL whose type code alone looks like a real PH or slice.
+            let Some((_, actual)) = expected.next_if(|(id, _)| *id == unit.id) else {
+                if (ty.is_vcl() || ty == VvcNaluType::PhNut)
+                    && self.vvc_projection(unit.id) != VvcProjection::Excluded
+                {
+                    discarded.push(unit.id);
                 }
+                continue;
+            };
+            if actual != ty {
+                return None;
+            }
+            if ty.is_vcl() || ty == VvcNaluType::PhNut {
                 header.get_or_insert(index);
                 if ty.is_vcl() {
                     record.get_or_insert(unit.frame_id);
@@ -156,21 +371,32 @@ impl AssemblyIndex {
         if expected.next().is_some() || self.frames.last().is_some_and(|f| f.record > record) {
             return None;
         }
+        self.vvc_discarded.extend(discarded);
         let ph = au.picture_header();
         self.frames.push(FrameAssembly {
             record,
             group,
             coded: header?..end?,
             display_size: Some((au.config().width(), au.config().height())),
+            // Resolved together with the picture's reference history below.
+            reconstruction_supported: false,
             syntax: FrameSyntax::Vvc {
                 access: au.random_access(),
+                operating_point: au.operating_point(),
                 layer: PictureLayer {
                     temporal: au.temporal_id(),
                     spatial: au.layer_id().get(),
                 },
                 poc_lsb: ph.ph_pic_order_cnt_lsb,
+                poc: None,
                 output_flag: ph.ph_pic_output_flag,
+                output: if ph.ph_pic_output_flag == Some(false) {
+                    PictureOutput::Hidden
+                } else {
+                    PictureOutput::Unknown
+                },
                 parameters: None,
+                declaration: None,
             },
         });
         Some(())
@@ -185,12 +411,101 @@ impl AssemblyIndex {
         au: &VvcAccessUnit<T>,
         origin: impl Fn(usize) -> SubUnitId,
     ) {
-        if let Some(FrameAssembly {
-            syntax: FrameSyntax::Vvc { parameters, .. },
+        let Some(FrameAssembly {
+            record,
+            group,
+            coded,
+            reconstruction_supported,
+            syntax:
+                FrameSyntax::Vvc {
+                    parameters,
+                    declaration,
+                    poc,
+                    output,
+                    ..
+                },
             ..
         }) = self.frames.last_mut()
+        else {
+            return;
+        };
+        origins.check_continuity(au);
+        origins.position = Some(au.position());
+        let slice = au
+            .units()
+            .iter()
+            .position(|(n, _)| n.header().nal_unit_type.is_vcl())
+            .expect("assembled picture has a slice");
+        let (prefix, rest) = au.units().split_at(slice);
+        origins.observe(prefix, &origin);
+        *parameters = origins.selected(au.config());
+        if parameters.is_none()
+            && let Some((id, config)) = &origins.declared
+            && *id < *record
         {
-            *parameters = origins.bind(au, origin);
+            *declaration = Some(*id);
+            self.external_vvc.entry(*id).or_insert_with(|| {
+                // Retain the original declaration for each missing slot.
+                // Re-announcing an active snapshot must not overwrite a
+                // physical origin or an earlier SDP declaration.
+                // §7.4.3.6. A suffix is available only after its original
+                // AU. A negotiated snapshot cannot replace that delivery.
+                for key in vvc_sets(config)
+                    .filter(|nal| nal.header().nal_unit_type != VvcNaluType::SuffixApsNut)
+                    .filter_map(VvcParameter::key)
+                {
+                    origins
+                        .positions
+                        .entry(key)
+                        .or_insert(VvcOrigin::Declared(*id));
+                }
+                config.clone()
+            });
+            if let Some(active) = origins.selected_slots(au.config()) {
+                self.declared_vvc_slots
+                    .insert(SubUnitId(coded.start as u32), active);
+            }
+        }
+        let id = VvcPictureId {
+            frame: *record,
+            unit: SubUnitId(coded.start as u32),
+        };
+        // A valid SDP base alone cannot recover an APS delivered outside
+        // the recording. Require a complete binding at the first VCL.
+        let has_parameters = parameters.is_some() || self.declared_vvc_slots.contains_key(&id.unit);
+        let batch =
+            origins
+                .references
+                .observe(&mut self.vvc_references, au, id, has_parameters, &origin);
+        let start = self.vvc_references.replay_start(*record);
+        if start == Some(*record)
+            && origins.positions.values().any(|origin| match origin {
+                VvcOrigin::Unit(id) => (id.0 as usize) < group.start,
+                VvcOrigin::Declared(_) => true,
+            })
+        {
+            self.vvc_restarts.insert(*record, origins.positions.clone());
+        }
+        // A suffix APS can only supply a later picture.
+        origins.observe(rest, |index| origin(slice + index));
+        let Some(batch) = batch else {
+            return;
+        };
+        *reconstruction_supported = start.is_some() && batch.output != VvcPictureOutput::Hidden;
+        *poc = Some(batch.poc);
+        *output = match batch.output {
+            VvcPictureOutput::Immediate => PictureOutput::Immediate,
+            VvcPictureOutput::Implicit => PictureOutput::Implicit,
+            VvcPictureOutput::Hidden => PictureOutput::Hidden,
+        };
+        if !batch.before.is_empty() || !batch.after.is_empty() {
+            self.implicit.insert(
+                id.unit,
+                ImplicitOutputs {
+                    before: batch.before.into_iter().map(|p| p.unit).collect(),
+                    after: batch.after.into_iter().map(|p| p.unit).collect(),
+                },
+            );
         }
     }
 
@@ -198,12 +513,12 @@ impl AssemblyIndex {
     /// supply externally delimited samples and configuration OBUs in a
     /// different part of the file. No synthetic delimiter or clock is added.
     /// Missing or inconsistent physical origins reject the entire attachment.
-    pub(crate) fn attach_av2(
+    pub(super) fn attach_av2(
         &mut self,
         units: &SnapshotVec<SubUnit>,
         first: SubUnitId,
         tu: &Av2TemporalUnit,
-        order: &mut Av2OutputOrder<SubUnitId>,
+        history: &mut Av2History,
         origin: impl Fn(usize) -> Option<SubUnitId>,
     ) -> Option<Range<usize>> {
         let start = first.0 as usize;
@@ -227,7 +542,15 @@ impl AssemblyIndex {
                 && source.kind == av2_kind(obu.header().obu_type))
             .then_some(id)
         };
+        let previous = history
+            .last
+            .as_ref()
+            .and_then(|(position, id)| tu.follows(position).then_some(*id));
+        let reconstructible = (tu.is_closed_random_access()
+            || (previous.is_some() && history.reconstructible))
+            && codec_av2::decode::check_unit(tu).is_ok();
         let begin = self.frames.len();
+        let mut bindings = Vec::new();
         for frame in tu.frames() {
             let range = frame.obu_range();
             let coded = start + range.start..start + range.end;
@@ -241,38 +564,132 @@ impl AssemblyIndex {
                 .multi_frame_offset()
                 .zip(config.multi_frame())
                 .and_then(|(offset, obu)| parameter(offset, obu));
+            let content = config
+                .content_offset()
+                .zip(config.content_obu())
+                .and_then(|(offset, obu)| parameter(offset, obu));
+            let film_grain = frame
+                .film_grain_offset()
+                .zip(frame.film_grain_obu())
+                .and_then(|(offset, obu)| {
+                    Some(Av2GrainSource {
+                        obu: parameter(offset, obu)?,
+                        slot: frame.info().fgm_id?,
+                        seed: frame.info().grain_seed?,
+                    })
+                });
+            let mut selected = Vec::new();
+            let resolved = (|| {
+                let mut bind = |offset: usize, obu: &Av2Obu| {
+                    selected.push(parameter(offset, obu)?);
+                    Some(())
+                };
+                for level in frame.quantization_matrix_levels() {
+                    if let Some(qm) = frame.quantization_matrix_obu(level) {
+                        bind(frame.quantization_matrix_offset(level)?, qm)?;
+                    }
+                }
+                if let Some(layers) = frame.layer_selection() {
+                    for source in [
+                        layers.msdo(),
+                        layers.global(),
+                        layers.global_atlas(),
+                        layers.local(),
+                        layers.local_atlas(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        bind(source.offset(), source.obu())?;
+                    }
+                }
+                for timing in frame.removal_timings() {
+                    if let Some(set) = timing.operating_points {
+                        let id = origin(set.offset)?;
+                        let unit = units.get(id.0 as usize)?;
+                        if unit.byte_range.start != set.offset
+                            || unit.kind != av2_kind(Av2ObuType::OperatingPointSet)
+                        {
+                            return None;
+                        }
+                        selected.push(id);
+                    }
+                }
+                Some(())
+            })();
             if multi_frame.is_some() != config.multi_frame().is_some()
+                || content.is_some() != config.content_obu().is_some()
+                || film_grain.is_some() != frame.info().fgm_id.is_some()
+                || resolved.is_none()
                 || self.frames.last().is_some_and(|f| f.record > record)
             {
                 self.frames.split_off(begin);
                 return None;
+            }
+            if !selected.is_empty() {
+                selected.sort_unstable_by_key(|id| id.0);
+                selected.dedup();
+                bindings.push((units[coded.start].id, selected.into_boxed_slice()));
             }
             self.frames.push(FrameAssembly {
                 record,
                 group: group.clone(),
                 coded,
                 display_size: frame.display_size(),
+                reconstruction_supported: reconstructible,
                 syntax: FrameSyntax::Av2 {
                     access: tu.random_access(),
+                    previous,
                     header: frame.header(),
                     output: frame.output(),
                     order_hint: frame.info().order_hint.or(frame.info().sef_order_hint),
                     existing_slot: frame.info().frame_to_show_map_idx,
+                    film_grain,
                     sequence,
                     multi_frame,
+                    content,
+                    // Container properties have their own evidence domain.
+                    color: content.and_then(|_| config.color()),
                 },
             });
         }
-        // Commit output state only after the entire TU has physical origins.
-        if self.frames.len() == begin + 1 {
-            let trigger = units[self.frames[begin].coded.start].id;
-            if let Some(outputs) = order.observe(tu, trigger)
-                && (!outputs.before.is_empty() || !outputs.after.is_empty())
-            {
-                self.implicit.insert(trigger, outputs);
+        // Commit references and output only after the entire TU has physical origins.
+        self.av2_parameters.extend(bindings);
+        if previous.is_none() {
+            history.reset();
+        } else if tu.ends_previous_multistream() {
+            // Output order still needs the pending pictures from the old CMVS.
+            history.sources.clear();
+        }
+        history.reconstructible = reconstructible;
+        let mut layers = 0u32;
+        for (i, frame) in tu.frames().iter().enumerate() {
+            let producer = units[self.frames[begin + i].coded.start].id;
+            if i == 0 {
+                history.last = Some((tu.position(), producer));
             }
-        } else {
-            order.reset();
+            let layer = frame.header().xlayer_id();
+            let state = history.sources.entry(layer).or_default();
+            self.av2_snapshots.insert(producer, state.snapshot());
+            let mask = 1u32 << layer;
+            if let Some(sources) = state.observe(frame, layers & mask == 0, producer) {
+                self.av2_sources.insert(producer, sources);
+            }
+            layers |= mask;
+        }
+        let producer = |i: usize| units[self.frames[begin + i].coded.start].id;
+        if let Some(releases) = history.order.observe_unit(tu, producer) {
+            for (i, outputs) in releases.into_iter().enumerate() {
+                if !outputs.before.is_empty() || !outputs.after.is_empty() {
+                    self.implicit.insert(
+                        producer(i),
+                        ImplicitOutputs {
+                            before: outputs.before,
+                            after: outputs.after,
+                        },
+                    );
+                }
+            }
         }
         Some(begin..self.frames.len())
     }
@@ -288,21 +705,47 @@ impl AssemblyIndex {
         }
         let mut all_hidden = None;
         for assembled in self.for_record(frame.id) {
+            let trigger = record.units[assembled.coded.start].id;
             let (layer, config, output, slot) = match assembled.syntax {
                 FrameSyntax::Vvc {
                     layer,
-                    output_flag,
+                    output,
                     ref parameters,
+                    declaration,
                     ..
                 } => {
-                    // Output intention alone does not identify a DPB output event.
-                    let config = parameters
-                        .as_ref()
-                        .map(|origins| configuration(graph, record, origins.iter().copied()));
-                    let output = if output_flag == Some(false) {
-                        PictureOutput::Hidden
+                    use crate::presentation::Restart;
+                    let declared =
+                        declaration.filter(|_| self.declared_vvc_slots.contains_key(&trigger));
+                    // H.266 §8.1.1. A cold CRA or GDR can begin a replay
+                    // without being an independently deliverable IDR. A
+                    // structural IDR alone cannot prove a replay anchor.
+                    if self.vvc_references.replay_start(frame.id) == Some(frame.id) {
+                        graph.set_restart(frame.id, Restart::Candidate);
+                    } else if frame.kind == FrameKind::VideoKey {
+                        let restart = if parameters.is_none() && declared.is_none() {
+                            Restart::MissingConfiguration
+                        } else {
+                            Restart::Unknown
+                        };
+                        graph.set_restart(frame.id, restart);
+                    }
+                    let config = if let Some(origins) = parameters {
+                        Some(configuration(graph, record, origins.iter().copied()))
+                    } else if let Some(source) = declared {
+                        // The sample's actual declaration remains the base of
+                        // a mixed SDP/in-band binding. Physical APS origins
+                        // stay in vvc_active_parameters, never on the SDP row.
+                        graph
+                            .sample_for_record(frame.id)
+                            .and_then(|sample| sample.configuration)
+                            .filter(|&id| {
+                                graph.configuration(id).is_some_and(|c| {
+                                    c.record == source && c.track == frame.track_id
+                                })
+                            })
                     } else {
-                        PictureOutput::Unknown
+                        None
                     };
                     (layer, config, output, None)
                 }
@@ -310,6 +753,8 @@ impl AssemblyIndex {
                     header,
                     sequence,
                     multi_frame,
+                    content,
+                    film_grain,
                     output,
                     existing_slot,
                     ..
@@ -319,7 +764,16 @@ impl AssemblyIndex {
                     if record.format == crate::formats::IVF {
                         graph.unbind_display_time(frame.id);
                     }
-                    let origins = std::iter::once(sequence).chain(multi_frame);
+                    let origins = std::iter::once(sequence)
+                        .chain(content)
+                        .chain(multi_frame)
+                        .chain(film_grain.map(|grain| grain.obu))
+                        .chain(
+                            self.av2_parameters
+                                .get(&trigger)
+                                .into_iter()
+                                .flat_map(|ids| ids.iter().copied()),
+                        );
                     let config = configuration(graph, record, origins);
                     let layer = PictureLayer {
                         temporal: header.tlayer_id(),
@@ -338,19 +792,33 @@ impl AssemblyIndex {
             let units = record
                 .units
                 .range(assembled.coded.clone())
-                .filter(|u| picture_input(u.kind))
+                .filter(|u| picture_input(u.kind) && !self.vvc_discarded(u.id))
                 .map(|u| u.id)
                 .collect();
+            let (before, after) = self
+                .implicit
+                .get(&trigger)
+                .map(|batch| (batch.before.as_slice(), batch.after.as_slice()))
+                .unwrap_or_default();
             if let Some(slot) = slot {
-                // The slot selector is known. No reference buffer was executed
-                // to prove its contents or even that the slot is empty.
-                graph.push(
+                let action = graph.push(
                     frame.id,
                     frame.track_id,
                     config,
                     ActionKind::ShowExisting { slot },
                     units,
                 );
+                let target = if let Some(Av2FrameSources::ShowExisting(source)) =
+                    self.av2_sources(trigger)
+                    && let Some(prior) = graph.action_for_unit(*source)
+                    && prior.track == frame.track_id
+                    && let ActionKind::Reconstruct(picture) = prior.kind
+                {
+                    Some(picture)
+                } else {
+                    None
+                };
+                graph.present_with_implicit_outputs(action, target, before, after);
                 continue;
             }
             let action = graph.push(
@@ -360,33 +828,7 @@ impl AssemblyIndex {
                 ActionKind::Unresolved(MissingDependency::MissingPayload),
                 units,
             );
-            if let Some(batch) = self.implicit.get(&record.units[assembled.coded.start].id) {
-                let resolve = |ids: &[SubUnitId]| {
-                    ids.iter()
-                        .map(|&id| {
-                            let prior = graph.action_for_unit(id)?;
-                            let ActionKind::Reconstruct(picture) = prior.kind else {
-                                return None;
-                            };
-                            (prior.track == frame.track_id
-                                && graph.picture(picture)?.output == PictureOutput::Implicit)
-                                .then_some(picture)
-                        })
-                        .collect::<Option<Vec<_>>>()
-                };
-                if let (Some(before), Some(after)) = (resolve(&batch.before), resolve(&batch.after))
-                {
-                    graph.complete_with_implicit_outputs(
-                        action,
-                        Some(layer),
-                        output,
-                        &before,
-                        &after,
-                    );
-                    continue;
-                }
-            }
-            graph.complete_with_output(action, Some(layer), output);
+            graph.complete_with_implicit_outputs(action, Some(layer), output, before, after);
         }
         // A tile or slice tail can be in a different physical record. Only
         // suppress that record if the entire record belongs to a known group
@@ -489,7 +931,7 @@ fn configuration(
     id
 }
 
-pub(super) fn capabilities(codec: &CodecKind) -> Box<TrackCapabilities> {
+pub(super) fn capabilities() -> Box<TrackCapabilities> {
     Box::new(TrackCapabilities {
         discovered: true,
         demux_supported: true,
@@ -497,15 +939,26 @@ pub(super) fn capabilities(codec: &CodecKind) -> Box<TrackCapabilities> {
         indexed: false,
         syntax_inspectable: true,
         preview_compatible: false,
-        reason: Some(TrackCapabilityReason::NoPreviewDecoder {
-            codec: codec.clone(),
-        }),
+        reason: Some(TrackCapabilityReason::PreviewLimit(
+            analyzer_core::model::PreviewLimit::new(
+                analyzer_core::Key::literal("missing_random_access"),
+                "No complete random access picture with its active configuration",
+            ),
+        )),
     })
 }
 
 pub(super) fn vvc(
     source: &ByteSource,
     observer: &mut dyn IndexObserver,
+) -> AnalyzerResult<IngestDraft> {
+    vvc_at(source, observer, None)
+}
+
+pub(crate) fn vvc_at(
+    source: &ByteSource,
+    observer: &mut dyn IndexObserver,
+    requested: Option<crate::VvcOperatingPoint>,
 ) -> AnalyzerResult<IngestDraft> {
     let data = source.as_slice();
     if data.is_empty() {
@@ -515,6 +968,12 @@ pub(super) fn vvc(
         return Err(AnalyzerError::MissingNalUnits { bytes: data.len() });
     }
     let mut stream = Stream::new(source, codecs::VVC, "VVC Annex-B", targets::ANNEX_B);
+    stream
+        .draft
+        .container_configs
+        .video_assembly
+        .requested_vvc_operating_point = requested;
+    let mut projection = vvc_projection::Projection::probe(source, observer, requested)?;
     let mut assembler = VvcAccessUnitAssembler::default();
     let mut origins = VvcOrigins::default();
     for (mut packet, payload) in find_annexb_nalu_ranges(data) {
@@ -525,6 +984,10 @@ pub(super) fn vvc(
         }
         stream.record(packet, payload, observer)?;
         let draft = &mut stream.draft;
+        if let Some(projection) = &mut projection {
+            projection.record(draft)?;
+            continue;
+        }
         let frame = draft.frames.last().expect("indexed NAL record");
         if frame.is_corrupted || frame.sub_units.is_empty() {
             assembler.reset();
@@ -532,13 +995,19 @@ pub(super) fn vvc(
             continue;
         }
         let id = frame.sub_units[0];
+        let first = frame.index == 0;
+        let short = frame.payload_range.start - frame.byte_range.start
+            < VvcAnnexB::START_CODE_WITH_ZERO_BYTE_LEN;
         let bytes = source.slice_bytes(frame.payload_range.clone())?;
         let result = VvcNalUnit::decode_exact(bytes).and_then(|nal| {
             // A new PH can delimit a valid picture and then fail to select
             // its own PPS. Commit the prefix before resolving the new NAL.
-            match assembler.finish_before(&nal) {
-                Ok(Some(au)) => commit_vvc(draft, au, &mut origins),
-                Ok(None) => {}
+            let boundary = match assembler.finish_before(&nal) {
+                Ok(Some(au)) => {
+                    commit_vvc(draft, au, &mut origins);
+                    true
+                }
+                Ok(None) => false,
                 Err(error) => {
                     // The failed flush reset the assembler without consuming
                     // this NAL, which can still start an independent AU.
@@ -546,7 +1015,14 @@ pub(super) fn vvc(
                     if let Some(previous) = id.0.checked_sub(1) {
                         unresolved(draft, SubUnitId(previous), &error);
                     }
+                    false
                 }
+            };
+            if short && nal.header().requires_zero_byte(first || boundary) {
+                missing_vvc_zero(draft, id);
+                assembler.reset();
+                origins = VvcOrigins::default();
+                return Ok(None);
             }
             assembler.push(nal, id)
         });
@@ -559,6 +1035,9 @@ pub(super) fn vvc(
                 unresolved(draft, id, &error);
             }
         }
+    }
+    if let Some(projection) = projection {
+        projection.finish(&mut stream.draft)?;
     }
     match assembler.finish() {
         Ok(Some(au)) => commit_vvc(&mut stream.draft, au, &mut origins),
@@ -616,11 +1095,21 @@ fn dimensions(draft: &mut IngestDraft, size: Option<(u32, u32)>) {
     }
 }
 
-// The codec chooses the active parameter sets. Keep only one physical
-// coordinate per parameter-set identity, never a second parser or PS payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// The persistent map shares unchanged slots across restart points, including
+// sets declared in an earlier CLVS that have yet to be activated.
+type VvcSlots = imbl::OrdMap<VvcParameter, VvcOrigin>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VvcOrigin {
+    Unit(SubUnitId),
+    Declared(FrameId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum VvcParameter {
-    Set(VvcNaluType, u8),
+    Vps(u8),
+    Sps(u8),
+    Pps(u8),
     Aps(VvcApsType, u8),
 }
 
@@ -628,76 +1117,140 @@ impl VvcParameter {
     fn key(nal: &VvcNalUnit) -> Option<Self> {
         let id = nal.parameter_set_id()?;
         Some(match nal.syntax() {
+            VvcSyntax::Vps(_) => Self::Vps(id),
+            VvcSyntax::Sps(_) => Self::Sps(id),
+            VvcSyntax::Pps(_) => Self::Pps(id),
             VvcSyntax::Aps(aps) => Self::Aps(aps.aps_params_type, id),
-            _ => Self::Set(nal.header().nal_unit_type, id),
+            _ => return None,
         })
     }
 }
 
+fn vvc_sets(cfg: &VvcConfig) -> impl Iterator<Item = &VvcNalUnit> {
+    cfg.vps()
+        .into_iter()
+        .chain([cfg.sps(), cfg.pps()])
+        .chain(cfg.aps())
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VvcOrigins {
-    positions: Vec<(VvcParameter, SubUnitId)>,
+    position: Option<VvcAssemblyPosition>,
+    references: VvcReferenceTracker,
+    declared: Option<(FrameId, VvcConfig)>,
+    positions: VvcSlots,
     active: Arc<[SubUnitId]>,
+    selected_slots: VvcSlots,
 }
 
 impl VvcOrigins {
+    // RFC 9328 SDP carries no APS. An SPS/PPS-only declaration can
+    // therefore be completed by APS physically present in the first AU.
+    fn matches(config: &VvcConfig, active: &VvcConfig) -> bool {
+        config.same_base_sets(active) && (config.aps().is_empty() || config.aps() == active.aps())
+    }
+
+    // Equal parameter bytes do not establish continuity across an assembler
+    // reset. A fresh announcement, if present, belongs to the new timeline.
+    fn check_continuity<T>(&mut self, au: &VvcAccessUnit<T>) {
+        if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
+            *self = Self::default();
+        }
+        if self
+            .declared
+            .as_ref()
+            .is_some_and(|(_, config)| !Self::matches(config, au.config()))
+        {
+            self.declared = None;
+        }
+    }
+
+    pub(crate) fn declare(&mut self, au: &VvcAccessUnit, id: FrameId, config: VvcConfig) {
+        self.check_continuity(au);
+        if Self::matches(&config, au.config()) {
+            self.declared = Some((id, config));
+        } else {
+            *self = Self::default();
+        }
+    }
+
     fn observe<T>(&mut self, units: &[(VvcNalUnit, T)], origin: impl Fn(usize) -> SubUnitId) {
         for (index, (nal, _)) in units.iter().enumerate() {
             let Some(key) = VvcParameter::key(nal) else {
                 continue;
             };
-            let id = origin(index);
-            if let Some((_, position)) = self.positions.iter_mut().find(|(k, _)| *k == key) {
-                *position = id;
-            } else {
-                self.positions.push((key, id));
-            }
+            self.positions.insert(key, VvcOrigin::Unit(origin(index)));
         }
     }
 
-    fn bind<T>(
-        &mut self,
-        au: &VvcAccessUnit<T>,
-        origin: impl Fn(usize) -> SubUnitId,
-    ) -> Option<Arc<[SubUnitId]>> {
-        let slice = au
-            .units()
-            .iter()
-            .position(|(n, _)| n.header().nal_unit_type.is_vcl())?;
-        let (prefix, rest) = au.units().split_at(slice);
-        self.observe(prefix, &origin);
-        let selected = self.selected(au.config());
-        // A suffix APS cannot supply the picture that preceded it.
-        self.observe(rest, |index| origin(slice + index));
-        selected
-    }
-
-    fn selected(&mut self, cfg: &codec_vvc::VvcConfig) -> Option<Arc<[SubUnitId]>> {
+    fn selected(&mut self, cfg: &VvcConfig) -> Option<Arc<[SubUnitId]>> {
         let sources = || {
-            cfg.vps()
-                .into_iter()
-                .chain([cfg.sps(), cfg.pps()])
-                .chain(cfg.aps())
-                .map(|nal| {
-                    let key = VvcParameter::key(nal)?;
-                    self.positions
-                        .iter()
-                        .find(|(k, _)| *k == key)
-                        .map(|(_, id)| *id)
-                })
+            vvc_sets(cfg).map(|nal| match self.positions.get(&VvcParameter::key(nal)?)? {
+                VvcOrigin::Unit(id) => Some(*id),
+                VvcOrigin::Declared(_) => None,
+            })
         };
         if !sources().eq(self.active.iter().copied().map(Some)) {
             self.active = sources().collect::<Option<Arc<_>>>()?;
         }
         Some(self.active.clone())
     }
+
+    // Compare only the selected slots in VvcConfig order. Updating an
+    // unrelated PPS must not copy a shared active map on every picture.
+    fn selected_slots(&mut self, cfg: &VvcConfig) -> Option<VvcSlots> {
+        let sources = || {
+            vvc_sets(cfg).map(|nal| {
+                let key = VvcParameter::key(nal)?;
+                let source = *self.positions.get(&key)?;
+                Some((key, source))
+            })
+        };
+        let previous = self
+            .selected_slots
+            .iter()
+            .map(|(k, v)| Some((k.clone(), *v)));
+        if !sources().eq(previous) {
+            self.selected_slots = sources().collect::<Option<VvcSlots>>()?;
+        }
+        Some(self.selected_slots.clone())
+    }
+}
+
+fn missing_vvc_zero(draft: &mut IngestDraft, id: SubUnitId) {
+    let record = draft.sub_units[id.0 as usize].frame_id;
+    let frame = &mut draft.frames[record.0 as usize];
+    frame.is_corrupted = true;
+    frame.summary.push_str(" (missing required zero_byte)");
+    draft.packets[frame.index]
+        .summary
+        .clone_from(&frame.summary);
+    draft
+        .container_configs
+        .video_assembly
+        .vvc_missing_zero
+        .insert(record);
 }
 
 fn commit_vvc(draft: &mut IngestDraft, au: VvcAccessUnit<SubUnitId>, origins: &mut VvcOrigins) {
     let units = au.units();
     let group = units[0].1.0 as usize..units[units.len() - 1].1.0 as usize + 1;
+    commit_vvc_group(draft, au, group, origins);
+}
+
+fn commit_vvc_group(
+    draft: &mut IngestDraft,
+    au: VvcAccessUnit<SubUnitId>,
+    group: Range<usize>,
+    origins: &mut VvcOrigins,
+) {
+    let units = au.units();
     let assembly = &mut draft.container_configs.video_assembly;
-    if assembly.attach_vvc(&draft.sub_units, group, &au).is_none() {
+    if assembly
+        .attach_vvc(&draft.sub_units, group, &au, |i| units[i].1)
+        .is_none()
+    {
+        *origins = VvcOrigins::default();
         return;
     }
     assembly.bind_vvc_origins(origins, &au, |i| units[i].1);
@@ -725,7 +1278,7 @@ fn unit_at(units: &SnapshotVec<SubUnit>, offset: usize) -> Option<SubUnitId> {
 #[derive(Default)]
 pub(super) struct Av2Index {
     assembler: Av2TemporalAssembler,
-    order: Av2OutputOrder<SubUnitId>,
+    order: Av2History,
 }
 
 impl Av2Index {
@@ -807,7 +1360,7 @@ impl Av2Index {
     }
 }
 
-fn commit_av2(draft: &mut IngestDraft, tu: Av2TemporalUnit, order: &mut Av2OutputOrder<SubUnitId>) {
+fn commit_av2(draft: &mut IngestDraft, tu: Av2TemporalUnit, order: &mut Av2History) {
     let units = &draft.sub_units;
     let first = unit_at(units, tu.obus()[0].offset).expect("indexed delimiter");
     let last = units[first.0 as usize + tu.obus().len() - 1].frame_id;
@@ -828,7 +1381,15 @@ fn commit_av2(draft: &mut IngestDraft, tu: Av2TemporalUnit, order: &mut Av2Outpu
     for (i, (frame, index)) in tu.frames().iter().zip(added).enumerate() {
         let assembled = &draft.container_configs.video_assembly.frames[index];
         let row = &mut draft.frames[assembled.record.0 as usize];
-        if row.kind == FrameKind::Unit && frame.output() != Av2Output::ShowExisting {
+        let resolved = frame.output() != Av2Output::ShowExisting
+            || matches!(
+                draft
+                    .container_configs
+                    .video_assembly
+                    .av2_sources(SubUnitId(assembled.coded.start as u32)),
+                Some(Av2FrameSources::ShowExisting(_))
+            );
+        if row.kind == FrameKind::Unit && resolved {
             // An access point later in an IVF record cannot make the whole
             // record independently restartable, nor can a fragmented prefix.
             let aligned = draft.container_configs.ivf.header.is_none()
@@ -854,6 +1415,20 @@ fn finalize(draft: &mut IngestDraft) {
     }
     if let Some(caps) = draft.container_configs.video_track.as_deref_mut() {
         caps.indexed = indexed;
+        if draft
+            .container_configs
+            .video_assembly
+            .frames()
+            .iter()
+            .any(|f| {
+                f.reconstruction_supported
+                    && (matches!(f.syntax, FrameSyntax::Vvc { .. })
+                        || draft.frames[f.record.0 as usize].kind == FrameKind::VideoKey)
+            })
+        {
+            caps.preview_compatible = true;
+            caps.reason = None;
+        }
     }
 }
 
@@ -873,7 +1448,7 @@ impl<'a> Stream<'a> {
         target: InspectTarget,
     ) -> Self {
         let mut draft = IngestDraft::default();
-        draft.container_configs.video_track = Some(capabilities(&codec));
+        draft.container_configs.video_track = Some(capabilities());
         draft.tracks.push(MediaTrack {
             id: TrackId(0),
             kind: TrackKind::Video,
@@ -930,13 +1505,7 @@ impl<'a> Stream<'a> {
         let unit = sub_units
             .first()
             .and_then(|id| draft.sub_units.get(id.0 as usize));
-        let missing_zero = payload.start - packet.start < VvcAnnexB::START_CODE_WITH_ZERO_BYTE_LEN
-            && matches!(unit.map(|u| u.kind), Some(crate::SubUnitKind::Tagged {
-                schema: crate::units::VVC_NALU, code
-            }) if VvcNaluType::try_from(code).is_ok_and(|ty| ty.requires_zero_byte(index == 0)));
-        let damaged = result.damaged || missing_zero;
         let summary = match unit {
-            Some(u) if missing_zero => format!("{} (missing required zero_byte)", u.label),
             Some(u) => u.label.clone(),
             None => format!("Damaged {} ({}B)", self.label, payload.len()),
         };
@@ -967,7 +1536,7 @@ impl<'a> Stream<'a> {
             gop_index: 0,
             sub_units,
             packet_ids: vec![packet_id],
-            is_corrupted: damaged,
+            is_corrupted: result.damaged,
             is_error_propagated: false,
             summary,
         });
@@ -978,6 +1547,46 @@ impl<'a> Stream<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vvc_selected_slots_share_only_unchanged_active_origins() {
+        let bytes = include_bytes!("../../tests/vtm.vvc");
+        let stream = VvcAnnexB::decode_exact(&bytes[..]).unwrap();
+        let sets = stream.units()[1..5].iter().map(|n| &n.nal);
+        let cfg = VvcConfig::try_from_active_parameter_sets(sets).unwrap();
+        let mut origins = VvcOrigins::default();
+        for (i, nal) in vvc_sets(&cfg).enumerate() {
+            let source = if i < 2 {
+                VvcOrigin::Declared(FrameId(0))
+            } else {
+                VvcOrigin::Unit(SubUnitId(i as u32))
+            };
+            origins
+                .positions
+                .insert(VvcParameter::key(nal).unwrap(), source);
+        }
+        let inactive = VvcParameter::Pps(1);
+        origins
+            .positions
+            .insert(inactive.clone(), VvcOrigin::Unit(SubUnitId(4)));
+        let first = origins.selected_slots(&cfg).unwrap();
+        assert_eq!(first.len(), 4);
+        assert!(!first.contains_key(&inactive));
+        origins
+            .positions
+            .insert(inactive, VvcOrigin::Unit(SubUnitId(5)));
+        assert!(first.ptr_eq(&origins.selected_slots(&cfg).unwrap()));
+        let alf = VvcParameter::key(&cfg.aps()[0]).unwrap();
+        origins
+            .positions
+            .insert(alf.clone(), VvcOrigin::Unit(SubUnitId(6)));
+        let changed = origins.selected_slots(&cfg).unwrap();
+        assert!(!changed.ptr_eq(&first));
+        assert_eq!(first[&alf], VvcOrigin::Unit(SubUnitId(2)));
+        assert_eq!(changed[&alf], VvcOrigin::Unit(SubUnitId(6)));
+        origins.positions.remove(&alf);
+        assert!(origins.selected_slots(&cfg).is_none());
+    }
 
     #[test]
     fn external_tu_uses_only_the_real_sample_and_the_selected_parameter_origin() {
@@ -1006,7 +1615,7 @@ mod tests {
             });
         }
         let mut index = AssemblyIndex::default();
-        let mut order = Av2OutputOrder::default();
+        let mut order = Av2History::default();
         let first = SubUnitId(1);
         assert!(
             index

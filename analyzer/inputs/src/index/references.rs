@@ -16,6 +16,11 @@ use codec_hevc::{
     nalu::{HevcLayerId, HevcNaluHeader, HevcNaluType},
     picture as hevc,
 };
+use codec_vvc::{
+    VvcAccessUnit, VvcApsType, VvcNaluType, VvcSyntax,
+    access::{VvcReferenceScale, VvcSliceType},
+    output::{VvcOutputBatch, VvcOutputOrder, VvcReferenceTarget},
+};
 use imbl::HashMap;
 use std::sync::Arc;
 use yams_diagnostics::Diagnostic;
@@ -180,30 +185,292 @@ impl ReferenceIndex {
             if result.is_err() {
                 self.tracks.remove(&track);
             }
-            if let Ok(picture) = &result
-                && !picture.skipped_rasl()
-            {
-                // Each frame is indexed once in decoding order. Multiple slots
-                // and slices can name the same picture, so only append it once.
-                for &candidate in picture.slots().flatten() {
-                    // A second field can read its already reconstructed first
-                    // field. Keep that list slot, without a frame-level cycle.
-                    if candidate == frame.id {
-                        continue;
-                    }
-                    let dependents = self.dependents.entry(candidate).or_default();
-                    if dependents.last() != Some(&frame.id) {
-                        dependents.push(frame.id);
-                    }
-                }
-            }
-            self.pictures
-                .insert(frame.id, result.map(Arc::new).map_err(Arc::new));
+            self.insert(frame.id, result);
         }
         if sequence_end {
             self.tracks.remove(&track);
         }
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pictures.is_empty()
+    }
+
+    fn insert(&mut self, id: FrameId, result: Result<PictureReferences, ReferenceError>) {
+        if let Ok(picture) = &result
+            && !picture.skipped_rasl()
+        {
+            // Each frame is indexed once in decoding order. Multiple slots
+            // and slices can name the same picture, so only append it once.
+            for &candidate in picture.slots().flatten() {
+                // A second field can read its already reconstructed first
+                // field. Keep that list slot, without a frame-level cycle.
+                if candidate == id {
+                    continue;
+                }
+                let dependents = self.dependents.entry(candidate).or_default();
+                if dependents.last() != Some(&id) {
+                    dependents.push(id);
+                }
+            }
+        }
+        self.pictures
+            .insert(id, result.map(Arc::new).map_err(Arc::new));
+    }
+}
+
+/// A separate picture header can precede the record containing the first
+/// VCL. Presentation uses that first coded unit, reference queries the record.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VvcPictureId {
+    pub frame: FrameId,
+    pub unit: SubUnitId,
+}
+
+/// A resolved reference with RPR restrictions (§8.3.2), including a
+/// translated window whose Q14 scaling ratios are both one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VvcResampledReference {
+    /// Zero-based list and entry as signalled in the slice.
+    pub list: usize,
+    pub index: usize,
+    pub active: bool,
+    pub scale: VvcReferenceScale,
+    /// Actual POC, including the derived MSBs of an LSB-only LTRP.
+    pub poc: i32,
+    /// Generated recovery pictures have a POC but no coded record.
+    pub frame: Option<FrameId>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct VvcReferenceIndex {
+    pub lists: ReferenceIndex,
+    pub resampling: HashMap<SubUnitId, Arc<[VvcResampledReference]>>,
+}
+
+impl VvcReferenceIndex {
+    pub fn replay_start(&self, frame: FrameId) -> Option<FrameId> {
+        match self.lists.picture(frame)?.details {
+            PictureDetails::ReferenceSet { decode_start, .. } => decode_start,
+            PictureDetails::FrameNumber { .. } => None,
+        }
+    }
+}
+
+/// Lives with the input's parameter origins, including their loss boundaries.
+/// The session keeps only the resolved picture and reference identities.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VvcReferenceTracker {
+    order: VvcOutputOrder<VvcPictureId>,
+    previous: Arc<[DpbEntry]>,
+    decode_start: Option<FrameId>,
+    // Only suffix APS values actually delivered during a proven replay.
+    suffix_starts: imbl::OrdMap<(VvcApsType, u8), FrameId>,
+}
+
+impl VvcReferenceTracker {
+    /// §7.4.3.6. A suffix must be replayed with its original AU. Its first
+    /// use can be on an IDR or on a later picture that reaches across one.
+    fn advance_restart<S>(
+        &mut self,
+        au: &VvcAccessUnit<S>,
+        frame: FrameId,
+        batch: &VvcOutputBatch<VvcPictureId>,
+        has_parameters: bool,
+    ) {
+        // A missing parameter, unsupported picture or unavailable reference
+        // breaks the whole replay path. Keep indexing syntax and outputs.
+        if !has_parameters
+            || codec_vvc::decode::check_limits(au.config()).is_err()
+            || codec_vvc::decode::check_references(batch).is_err()
+        {
+            self.decode_start = None;
+        } else if batch.reset {
+            // A live CRA keeps its earlier RASL dependencies. Only a CLVSS
+            // can introduce a new anchor.
+            self.decode_start = au.is_decoding_refresh().then_some(frame);
+        }
+        for nal in au.required_suffix_aps() {
+            let VvcSyntax::Aps(aps) = nal.syntax() else {
+                unreachable!("required suffix APS")
+            };
+            let slot = (aps.aps_params_type, aps.aps_adaptation_parameter_set_id);
+            self.decode_start = self
+                .decode_start
+                .zip(self.suffix_starts.get(&slot))
+                .map(|(start, &origin)| start.min(origin));
+        }
+        let Some(start) = self.decode_start else {
+            self.suffix_starts.clear();
+            return;
+        };
+        for (nal, _) in au.units() {
+            let VvcSyntax::Aps(aps) = nal.syntax() else {
+                continue;
+            };
+            let slot = (aps.aps_params_type, aps.aps_adaptation_parameter_set_id);
+            if nal.header().nal_unit_type == VvcNaluType::SuffixApsNut {
+                self.suffix_starts.insert(slot, start);
+            } else {
+                self.suffix_starts.remove(&slot);
+            }
+        }
+    }
+
+    pub(crate) fn observe<S>(
+        &mut self,
+        index: &mut VvcReferenceIndex,
+        au: &VvcAccessUnit<S>,
+        id: VvcPictureId,
+        has_parameters: bool,
+        origin: impl Fn(usize) -> SubUnitId,
+    ) -> Option<VvcOutputBatch<VvcPictureId>> {
+        let batch = match self.order.observe(au, id) {
+            Ok(batch) => batch,
+            Err(error) => {
+                *self = Self::default();
+                let context = yams_diagnostics::frame!(
+                    "references.vvc_picture",
+                    frame_id = id.frame.0,
+                    unit_id = id.unit.0
+                )
+                .with_reason(error.diagnostic_or("analyzer.references"));
+                index.lists.insert(
+                    id.frame,
+                    Err(ReferenceError::Failed {
+                        summary: "Missing or inconsistent VVC picture references",
+                        source: Arc::new(yams_diagnostics::ContextError::with_frame(
+                            error, context,
+                        )),
+                    }),
+                );
+                return None;
+            }
+        };
+        self.advance_restart(au, id.frame, &batch, has_parameters);
+        let marking = if batch.reset {
+            DpbMarking::RandomAccessReset
+        } else {
+            DpbMarking::ReferenceSet
+        };
+        let dpb = DpbTransition::capture(
+            &mut self.previous,
+            marking,
+            self.order.retained_references().map(|(id, long)| DpbEntry {
+                frame: id.frame,
+                slot: if long {
+                    DpbSlot::LongTerm
+                } else {
+                    DpbSlot::ShortTerm
+                },
+            }),
+        );
+        let (rps, slices) = vvc_slices(au, &batch, origin, index);
+        let ph = &au.picture_header().prefix;
+        let picture = PictureReferences {
+            color: au
+                .config()
+                .sequence()
+                .vui
+                .as_ref()
+                .and_then(|vui| vui.signal())
+                .map(crate::h26x_signal),
+            poc: i64::from(batch.poc),
+            details: PictureDetails::ReferenceSet {
+                pps_id: ph.ph_pic_parameter_set_id,
+                decode_start: self.decode_start,
+                temporal_id: au.temporal_id(),
+                skipped_rasl: batch.skipped_rasl,
+                rps,
+            },
+            is_reference: !ph.ph_non_ref_pic_flag,
+            dpb,
+            slices,
+        };
+        index.lists.insert(id.frame, Ok(picture));
+        Some(batch)
+    }
+}
+
+fn vvc_slices<S>(
+    au: &VvcAccessUnit<S>,
+    batch: &VvcOutputBatch<VvcPictureId>,
+    origin: impl Fn(usize) -> SubUnitId,
+    index: &mut VvcReferenceIndex,
+) -> (Vec<ReferenceSetEntry>, Vec<SliceReferences>) {
+    let mut targets = std::collections::HashMap::new();
+    let mut rps = Vec::<ReferenceSetEntry>::new();
+    let coded = au
+        .units()
+        .iter()
+        .enumerate()
+        .filter(|(_, (nal, _))| nal.header().nal_unit_type.is_vcl())
+        .map(|(i, _)| origin(i));
+    let mut slices = Vec::with_capacity(au.slices().len());
+    for ((slice, refs), sub_unit_id) in au.slices().iter().zip(&batch.references).zip(coded) {
+        let mut lists = [Vec::new(), Vec::new()];
+        let mut resampling = Vec::new();
+        for (list_id, (list, bindings)) in lists.iter_mut().zip(&refs.lists).enumerate() {
+            for (slot, binding) in bindings.iter().enumerate() {
+                let frame_id = binding.source.id().map(|id| id.frame);
+                if binding.active {
+                    list.push(frame_id);
+                }
+                if let (Some(scale), Some(poc)) = (binding.scale, binding.source.poc())
+                    && scale.constraints_active
+                {
+                    resampling.push(VvcResampledReference {
+                        list: list_id,
+                        index: slot,
+                        active: binding.active,
+                        scale,
+                        poc,
+                        frame: frame_id,
+                    });
+                }
+                // RPS is a set. The active lists above retain repetitions
+                // and holes at exactly their signalled slice/list indices.
+                // A signalled LSB and an explicit cycle can resolve to
+                // the same slot. Preserve the original target for display.
+                let key = match (binding.target, binding.source.poc()) {
+                    (VvcReferenceTarget::LongTermLsb(_), Some(poc)) => {
+                        VvcReferenceTarget::LongTerm(poc)
+                    }
+                    (target, _) => target,
+                };
+                let entry = targets.entry(key).or_insert_with(|| {
+                    let target = match binding.target {
+                        VvcReferenceTarget::ShortTerm(p) => ReferenceTarget::ShortTerm(p.into()),
+                        VvcReferenceTarget::LongTerm(p) => ReferenceTarget::LongTerm(p.into()),
+                        VvcReferenceTarget::LongTermLsb(p) => ReferenceTarget::LongTermLsb(p),
+                    };
+                    rps.push(ReferenceSetEntry {
+                        target,
+                        frame_id,
+                        used: false,
+                    });
+                    rps.len() - 1
+                });
+                rps[*entry].used |= binding.active;
+            }
+        }
+        if !resampling.is_empty() {
+            index.resampling.insert(sub_unit_id, resampling.into());
+        }
+        slices.push(SliceReferences {
+            colour_plane_id: None,
+            field: None,
+            sub_unit_id,
+            slice_type: match slice.slice_type() {
+                VvcSliceType::I => SliceKind::I,
+                VvcSliceType::P => SliceKind::P,
+                VvcSliceType::B => SliceKind::B,
+            },
+            dependent: false,
+            lists,
+        });
+    }
+    (rps, slices)
 }
 
 #[track_caller]
