@@ -742,6 +742,60 @@ fn contextual_reads_follow_all_registered_backends_and_reuse_the_page() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn ld_mps_keeps_original_bit_coordinates_and_reports_unparsed_spatial_parameters() {
+    let file = "../decode/tests/aac-eld-ld-mps.mp4";
+    let read = |record: &str| {
+        json_status(
+            &[
+                "inspect",
+                file,
+                "--record",
+                record,
+                "--layer",
+                "unit",
+                "--deep",
+                "--require-complete",
+            ],
+            5,
+        )
+    };
+    let first = read("1");
+    assert_eq!(first["diagnostics"][0]["code"], "opaque_payload");
+    let tree = &first["data"]["trees"][0];
+    assert_eq!(tree["opaque_ranges"], 1);
+    assert_eq!(tree["omitted_ranges"], 0);
+    let rows = first["data"]["rows"].as_array().unwrap();
+    let segment = rows.iter().find(|r| r["name"] == "anc_start_stop").unwrap();
+    assert_eq!(segment["value"], 3);
+    assert_eq!(segment["span"]["bits"], json!([85, 87]));
+    assert_eq!(segment["span"]["media_bits"], json!([32853, 32855]));
+    let raw = rows.iter().find(|r| r["opaque"] == true).unwrap();
+    assert_eq!(raw["name"], "spatial_payload");
+    assert_eq!(raw["span"]["bits"], json!([90, 103]));
+    let variable = json_status(
+        &[
+            "inspect",
+            file,
+            "--record",
+            "2",
+            "--layer",
+            "unit",
+            "--deep",
+            "--path",
+            "bs_param_slot",
+            "--require-complete",
+        ],
+        5,
+    );
+    let slots = variable["data"]["rows"].as_array().unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0]["value"], 1);
+    assert_eq!(slots[1]["value"], 15);
+    assert_eq!(slots[1]["span"]["media_bits"], json!([36638, 36642]));
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn mp3_reservoir_attachment_keeps_a_local_coordinate_system() {
     let file = "../decode/tests/audio.mp4";
     let result = report(&[

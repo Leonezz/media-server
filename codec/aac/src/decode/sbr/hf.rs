@@ -103,21 +103,22 @@ impl Adjustment {
         }
     }
 
-    /// Only predictors, harmonic activity and phase survive a distant
-    /// ELD seek. Its grid spans every slot, so the number of noise cells
-    /// consumed does not depend on the decoded spectrum.
-    pub(super) fn advance_low_delay(
+    /// Noise and sinusoid phase advance for each assembled QMF row,
+    /// including any look-ahead rows past the trailing frame boundary.
+    /// A variable grid can start after row zero or finish after `slots`.
+    pub(super) fn advance_predictors(
         &mut self,
         slots: usize,
         packet: &Packet,
         previous: Option<&Packet>,
         frame_index: u64,
     ) {
-        debug_assert!(packet.grid.ld.is_some());
         self.prepare(slots, packet, previous, frame_index);
-        self.previous_tones = self.tones(packet, packet.grid.high.len() - 1);
-        self.noise_index = (self.noise_index + slots * packet.bands.range().len()) % NOISE.len();
-        self.phase = (self.phase + slots) & 3;
+        let envelopes = packet.grid.high.len();
+        self.previous_tones = self.tones(packet, envelopes - 1);
+        let rows = packet.grid.borders[envelopes] - packet.grid.borders[0];
+        self.noise_index = (self.noise_index + rows * packet.bands.range().len()) % NOISE.len();
+        self.phase = (self.phase + rows) & 3;
         self.curves.clear();
         self.tail.clear();
     }

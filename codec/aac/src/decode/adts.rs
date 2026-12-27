@@ -45,7 +45,7 @@ impl AccessUnit {
         crc: Option<&mut Checksum>,
     ) -> Result<(), DecodeError> {
         let raw = c.sub_bytes(AdtsFrame::F.raw_data_block, len, |c| {
-            RawDataBlock::parse(c, decoder.config, self.history(decoder), crc)
+            RawDataBlock::parse(c, decoder.config.into(), self.history(decoder), crc)
         })?;
         self.blocks.push((offset..offset + len, raw));
         Ok(())

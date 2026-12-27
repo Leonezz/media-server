@@ -194,6 +194,9 @@ pub struct StereoConfig {
 }
 
 impl LdSpatialConfig {
+    const FRAME_LENGTH_BITS: u32 = 5;
+    pub(crate) const MAX_TIME_SLOTS: u32 = 1 << Self::FRAME_LENGTH_BITS;
+
     pub fn tree(&self) -> SpatialTree {
         self.bs_tree_config
     }
@@ -227,7 +230,7 @@ impl LdSpatialConfig {
         } else {
             None
         };
-        let bs_frame_length = b.u8_bits(f.bs_frame_length, 5)?;
+        let bs_frame_length = b.u8_bits(f.bs_frame_length, Self::FRAME_LENGTH_BITS)?;
         let bs_freq_res =
             b.try_map_bits(f.bs_freq_res, 3, |v| SpatialResolution::try_from(v as u8))?;
         let bs_tree_config =
@@ -268,7 +271,7 @@ impl LdSpatialConfig {
             self.bs_sampling_frequency_index,
             self.bs_sampling_frequency,
         )?;
-        w.write_bits(5, self.bs_frame_length.into())?;
+        w.write_bits(Self::FRAME_LENGTH_BITS, self.bs_frame_length.into())?;
         w.write_bits(3, self.bs_freq_res as u64)?;
         w.write_bits(4, u8::from(self.bs_tree_config).into())?;
         if let Some(stereo) = &self.stereo {

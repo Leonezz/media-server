@@ -7,6 +7,7 @@ use super::{
     DecodeError, Grid, Input, Packet, Payload, PendingSbr, SbrHeader, SbrHeaderSource, SbrStartup,
     tables::DELTAS,
 };
+use crate::decode::SbrReference;
 
 /// Syntax elements of sbr_extension_data() and nested SBR channel, envelope, noise, sinusoidal, and extension blocks.
 #[derive(WireSchema)]
@@ -297,7 +298,10 @@ fn read_payload(
     } else {
         return Err(b.field_error(
             f.bs_header_flag,
-            DecodeError::MissingHeader { bit: r.pos - 1 },
+            DecodeError::MissingHeader {
+                bit: r.pos - 1,
+                reference: SbrReference::FrequencyTables,
+            },
         ));
     };
     let count = 1 + usize::from(pair);
@@ -557,7 +561,10 @@ impl Coding {
                                     let Some(packet) = previous else {
                                         return Err(b.field_error(
                                             f.bs_codeword,
-                                            DecodeError::MissingHeader { bit: start },
+                                            DecodeError::MissingHeader {
+                                                bit: start,
+                                                reference: SbrReference::Envelope,
+                                            },
                                         ));
                                     };
                                     let prior = if self.noise {

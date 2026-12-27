@@ -81,11 +81,33 @@ fn fixed_grids_use_the_asc_without_a_fill_header_or_a_doubled_transform() {
 
 #[test]
 fn aacf_in_band_header_then_coupled_grid_reuse_the_same_physical_bits() {
-    let mut stream = decoder(&[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0]);
+    let asc = AudioSpecificConfig::parse(&[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0]).unwrap();
+    let mut stream = Decoder::try_new(&asc).unwrap();
     let first: &[u8] = &[
         0, 0x68, 0x34, 0x3a, 0x70, 0x08, 0xc0, 0, 0, 0x38, 0x60, 1, 0x80,
     ];
     let second: &[u8] = &[0, 0x68, 0x34, 8, 0xc0, 0, 0, 0x34, 0x60, 1, 0x80];
+    let mut reader = RawInspector::try_new(&asc)
+        .unwrap()
+        .with_sbr_startup(SbrStartup::RequireInBand);
+    let dependent = Bytes::from_static(second);
+    assert!(reader.inspect(Bytes::from_static(first)).parsed.is_ok());
+    assert!(matches!(
+        reader.inspect(dependent.clone()).parsed,
+        Err(DecodeError::MissingHeader { .. })
+    ));
+    reader.advance(Bytes::from_static(first)).unwrap();
+    assert!(
+        reader
+            .advance(dependent.slice(..dependent.len() - 1))
+            .is_err()
+    );
+    assert!(reader.inspect(dependent.clone()).parsed.is_ok());
+    reader.reset();
+    assert!(matches!(
+        reader.inspect(dependent).parsed,
+        Err(DecodeError::MissingHeader { .. })
+    ));
     for (bytes, header, end) in [
         (first, SbrHeaderSource::InBand, 102),
         (second, SbrHeaderSource::PreviousFrame, 86),

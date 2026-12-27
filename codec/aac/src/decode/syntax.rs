@@ -4,9 +4,13 @@
 mod channel;
 mod coupling;
 mod extensions;
+mod inspection;
+
+use inspection::BlockConfig;
+pub use inspection::RawInspector;
 
 pub use coupling::{CouplingEvidence, CouplingPoint, CouplingTarget};
-pub use extensions::{ExtensionPayload, ExtensionType};
+pub use extensions::{ExtensionPayload, ExtensionType, spatial};
 
 use std::ops::Range;
 
@@ -238,7 +242,7 @@ impl WireInspectWith<AacCoreConfig> for RawDataBlock {
     ) -> Result<Self, DecodeError> {
         Self::parse(
             c,
-            config,
+            config.into(),
             sbr::History::Rendered(&[], sbr::SbrStartup::UseCore),
             None,
         )
@@ -252,7 +256,7 @@ impl WireInspectWith<&Decoder> for RawDataBlock {
     fn decode_wire_with<C: ByteCursor>(c: &mut C, decoder: &Decoder) -> Result<Self, DecodeError> {
         Self::parse(
             c,
-            decoder.config,
+            decoder.config.into(),
             sbr::History::Rendered(&decoder.sbr, decoder.sbr_startup),
             None,
         )
@@ -262,11 +266,12 @@ impl WireInspectWith<&Decoder> for RawDataBlock {
 impl RawDataBlock {
     pub(super) fn parse(
         c: &mut impl ByteCursor,
-        config: AacCoreConfig,
+        frame: BlockConfig<'_>,
         history: sbr::History<'_>,
         crc: Option<&mut Checksum>,
     ) -> Result<Self, DecodeError> {
         let bytes = c.remaining();
+        let config = frame.core;
         // ISO/IEC 14496-3 §4.5.3. A decoder buffer can hold 6144 bits
         // per channel. Bound the lookahead copy and all element loops.
         let limit = 768 * config.channels();
@@ -276,7 +281,7 @@ impl RawDataBlock {
         let mut probe = vec![0u8; bytes + 4];
         c.peek_up_to(&mut probe[..bytes]);
         c.msb_bits(RawDataBlockUnit::F.elements, bytes, |b| {
-            Self::parse_bits(b, config, history, &probe, true, crc)
+            Self::parse_bits(b, frame, history, &probe, true, crc)
         })
     }
 
@@ -293,18 +298,19 @@ impl RawDataBlock {
         let mut probe = vec![0u8; bytes + 4];
         c.peek_up_to(&mut probe[..bytes]);
         c.msb_prefix::<MAX, _, _, _, _>(RawDataBlockUnit::F.elements, |b| {
-            Self::parse_bits(b, config, history, &probe, false, None)
+            Self::parse_bits(b, config.into(), history, &probe, false, None)
         })
     }
 
     fn parse_bits(
         b: &mut impl BitCursor,
-        config: AacCoreConfig,
+        frame: BlockConfig<'_>,
         history: sbr::History<'_>,
         probe: &[u8],
         exact: bool,
         mut crc: Option<&mut Checksum>,
     ) -> Result<Self, DecodeError> {
+        let config = frame.core;
         let bytes = probe.len() - 4;
         let mut input = Input {
             pos: 0,
@@ -456,7 +462,7 @@ impl RawDataBlock {
                 })?;
                 block.sbr.extend(packets);
             }
-            extensions::ordered_tail(b, &mut input, bytes * 8, &mut block)?;
+            extensions::ordered_tail(b, &mut input, bytes * 8, frame.spatial, &mut block)?;
         }
         input.align(b)?;
         let limit = 768 * config.channels();

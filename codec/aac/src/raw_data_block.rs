@@ -94,34 +94,11 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
 
     fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
         if asc.audio_object_type != AudioObjectType::AACLC {
-            let (profile, layout) = low_delay::layout(asc)?;
-            let sample_rate = asc
-                .core_sample_rate()
-                .filter(|hz| matches!(hz, 48000 | 44100 | 32000 | 24000 | 22050))
-                .ok_or(AacCoreConfigError::SampleRate)?;
-            let routing = Routing::indexed(layout)?;
-            let profile = if let SpecificConfig::ELD(eld) = &asc.specific_config
-                && let Some(sbr) = &eld.ld_sbr
-            {
-                CoreProfile::EldSbr {
-                    output_rate: asc
-                        .output_sample_rate()
-                        .ok_or(AacCoreConfigError::SampleRate)?,
-                    elements: low_delay::sbr_elements(sbr, &routing, sample_rate)?,
-                }
-            } else {
-                CoreProfile::LowDelay(profile)
-            };
-            return Ok(Self {
-                sample_rate,
-                layout,
-                routing,
-                samples_per_frame: asc
-                    .core_samples_per_frame()
-                    .ok_or(AacCoreConfigError::SampleRate)?
-                    as usize,
-                profile,
-            });
+            let framing = low_delay::layout(asc)?;
+            if framing.spatial.is_some() {
+                return Err(AacCoreConfigError::LowDelaySurround);
+            }
+            return Self::ordered(framing);
         }
         let SpecificConfig::Ga(ga) = &asc.specific_config else {
             return Err(AacCoreConfigError::Profile);
@@ -173,6 +150,40 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
 }
 
 impl AacCoreConfig {
+    /// The ordered core is shared by synthesis and syntax inspection. A
+    /// downmix stays private to the bitstream reader until spatial rendering
+    /// is available. Public construction rejects that combination above.
+    pub(crate) fn ordered(framing: low_delay::Layout<'_>) -> Result<Self, AacCoreConfigError> {
+        let low_delay::Layout { profile, asc, .. } = framing;
+        let layout = asc.channel_configuration;
+        let sample_rate = asc
+            .core_sample_rate()
+            .filter(|hz| matches!(hz, 48000 | 44100 | 32000 | 24000 | 22050))
+            .ok_or(AacCoreConfigError::SampleRate)?;
+        let routing = Routing::indexed(layout)?;
+        let profile = if let SpecificConfig::ELD(eld) = &asc.specific_config
+            && let Some(sbr) = &eld.ld_sbr
+        {
+            CoreProfile::EldSbr {
+                output_rate: asc
+                    .output_sample_rate()
+                    .ok_or(AacCoreConfigError::SampleRate)?,
+                elements: low_delay::sbr_elements(sbr, &routing, sample_rate)?,
+            }
+        } else {
+            CoreProfile::LowDelay(profile)
+        };
+        Ok(Self {
+            sample_rate,
+            layout,
+            routing,
+            samples_per_frame: asc
+                .core_samples_per_frame()
+                .ok_or(AacCoreConfigError::SampleRate)? as usize,
+            profile,
+        })
+    }
+
     pub const fn low_delay(self) -> Option<LowDelayProfile> {
         match self.profile {
             CoreProfile::LowDelay(profile) => Some(profile),
@@ -271,6 +282,14 @@ impl AacCoreConfig {
     /// An in-band replacement remains active across later headerless blocks.
     pub const fn has_ld_sbr(self) -> bool {
         matches!(self.profile, CoreProfile::EldSbr { .. })
+    }
+
+    /// LD-SBR can replace an ASC grid in-band. In multi-element HE-AAC,
+    /// distinct elements can receive their frequency headers in different
+    /// blocks. Neither case can be primed from one candidate in isolation.
+    #[cfg(feature = "decode")]
+    pub fn needs_ordered_sbr_replay(&self) -> bool {
+        self.has_ld_sbr() || (self.has_sbr() && self.ordered_element(1).is_some())
     }
 
     pub const fn has_ps(self) -> bool {

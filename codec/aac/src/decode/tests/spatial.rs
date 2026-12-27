@@ -1,0 +1,285 @@
+//! The AudioToolbox aacg downmix and LD-SBR payload occupy exactly 79 bits.
+//! Independent octets below start at that offset, before ER byte alignment.
+use super::*;
+use crate::decode::spatial::{AncillaryType, Framing, Segment};
+
+const ASC: &[u8] = &[
+    0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0, 0,
+];
+const FIRST: &[u8] = &[
+    0x68, 1, 0xf6, 2, 0x78, 0x60, 0, 0, 1, 0xc1, 0x26, 0x5c, 0xc0,
+];
+
+fn packet(tail: &[u8]) -> Bytes {
+    let mut bytes = FIRST[..10].to_vec();
+    bytes[9] &= 0xfe;
+    for &octet in tail {
+        *bytes.last_mut().unwrap() |= octet >> 7;
+        bytes.push(octet << 1);
+    }
+    bytes.into()
+}
+
+fn spatial_coverage(tree: &SyntaxTree, len: usize) {
+    check_physical_coverage(tree, len);
+    assert!(tree.is_partial());
+    assert_eq!(tree.nodes.iter().filter(|node| node.is_opaque()).count(), 1);
+    assert!(tree.find_by_path("spatial_payload").unwrap().is_opaque());
+}
+
+fn pos(bit: u32) -> BitPos {
+    BitPos::new(bit / 8, (bit % 8) as u8)
+}
+
+#[test]
+fn spatial_payload_keeps_its_unaligned_ancillary_header_and_er_padding_separate() {
+    let asc = AudioSpecificConfig::parse(ASC).unwrap();
+    let reader = RawInspector::try_new(&asc).unwrap();
+    assert_eq!(packet(&[0x93, 0x2e, 0x60]), FIRST);
+    let bytes = Bytes::from_static(FIRST);
+    let report = reader.inspect(bytes.clone());
+    let block = report.parsed.unwrap();
+    assert_eq!(
+        report.tree.find_by_path("ld_sbr_data[0]").unwrap().span.end,
+        pos(79)
+    );
+    let [extension] = block.extensions.as_slice() else {
+        panic!()
+    };
+    assert_eq!(extension.extension_type, ExtensionType::LowDelaySac);
+    assert_eq!(extension.bits, 79..103);
+    let data = extension.ld_spatial.as_ref().unwrap();
+    assert_eq!(data.anc_type, AncillaryType::Frame);
+    assert_eq!(data.anc_start_stop, Segment::Complete);
+    let frame = data.spatial_frame.as_ref().unwrap();
+    assert_eq!(frame.bs_framing_type, Framing::Fixed);
+    assert_eq!(frame.bs_param_slot, [15]);
+    assert!(frame.bs_independency_flag);
+    assert_eq!(data.spatial_payload, 90..103);
+    spatial_coverage(&report.tree, FIRST.len());
+    for (field, start, end) in [
+        ("extension_type", 79, 83),
+        ("anc_type", 83, 85),
+        ("anc_start_stop", 85, 87),
+        ("bs_framing_type", 87, 88),
+        ("bs_num_param_sets", 88, 89),
+        ("bs_independency_flag", 89, 90),
+        ("spatial_payload", 90, 103),
+        ("byte_alignment", 103, 104),
+    ] {
+        let node = report.tree.find_by_path(field).unwrap();
+        assert_eq!(
+            (node.span.start, node.span.end),
+            (pos(start), pos(end)),
+            "{field}"
+        );
+        assert_eq!(report.tree.node_at_bit(pos(end - 1)), BitHit::Node(node.id));
+    }
+    for i in 0..=FIRST.len() {
+        let mut split = VecDeque::with_capacity(FIRST.len());
+        split.resize(FIRST.len() - i, 0);
+        split.extend(&FIRST[..i]);
+        split.drain(..FIRST.len() - i);
+        split.extend(&FIRST[i..]);
+        let mut cursor = ByteReader::new(split);
+        let plain = RawDataBlock::decode_wire_with(&mut cursor, &reader).unwrap();
+        assert_eq!(cursor.remaining(), 0);
+        assert_eq!(plain.extensions, block.extensions);
+    }
+    // Without an explicit ancillary length, removing whole octets can
+    // yield a different complete ER block. Only assert agreement there.
+    for cut in 0..FIRST.len() {
+        let raw = bytes.slice(..cut);
+        let inspected = reader.inspect(raw.clone());
+        let plain = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(raw), &reader);
+        match (plain, inspected.parsed) {
+            (Ok(a), Ok(b)) => assert_eq!(a.extensions, b.extensions),
+            (Err(a), Err(b)) => {
+                assert_eq!(a.to_string(), b.to_string());
+                assert!(!inspected.tree.diagnostics.is_empty())
+            }
+            _ => panic!("paths disagree at {cut}"),
+        }
+    }
+}
+
+#[test]
+fn parameter_slots_are_absolute_ordered_and_bounded_by_the_spatial_config() {
+    let asc = AudioSpecificConfig::parse(ASC).unwrap();
+    let mut reader = RawInspector::try_new(&asc).unwrap();
+    for (header, positions) in [([0x40, 0], [7, 15]), ([0xc7, 0xdf], [1, 15])] {
+        let bytes = packet(&[0x93, header[0], header[1]]);
+        let report = reader.inspect(bytes.clone());
+        spatial_coverage(&report.tree, bytes.len());
+        let data = report
+            .parsed
+            .unwrap()
+            .extensions
+            .pop()
+            .unwrap()
+            .ld_spatial
+            .unwrap();
+        let frame = data.spatial_frame.unwrap();
+        assert_eq!(frame.bs_param_slot, positions);
+        assert!(!frame.bs_independency_flag);
+        if frame.bs_framing_type == Framing::Variable {
+            let slot = report
+                .tree
+                .find_by_path("parameter_set[1].bs_param_slot")
+                .unwrap();
+            assert_eq!(slot.value, SyntaxValue::UInt(15));
+            assert_eq!((slot.span.start, slot.span.end), (pos(93), pos(97)));
+        }
+    }
+    for tail in [
+        &[0x93][..],
+        &[0x93, 0xc7],
+        &[0x93, 0xc4, 0x40],
+        &[0x93, 0xc4, 0],
+    ] {
+        let raw = packet(tail);
+        let report = reader.inspect(raw.clone());
+        let plain = reader.advance(raw).unwrap_err();
+        assert_eq!(report.parsed.unwrap_err().to_string(), plain.to_string());
+        assert!(!report.tree.diagnostics.is_empty());
+        assert!(report.tree.find_by_path("anc_start_stop").is_some());
+        if tail.len() == 3 {
+            let bad = report
+                .tree
+                .find_by_path("parameter_set[1].bs_param_slot")
+                .unwrap();
+            assert_eq!(bad.status, NodeStatus::Invalid);
+            assert_eq!(bad.span.start, pos(93));
+        }
+    }
+}
+
+#[test]
+fn non_power_of_two_slot_count_checks_the_declared_extent_not_just_the_bit_width() {
+    use crate::mpeg4_configuration::{
+        audio_specific_config::SpecificConfig, eld_specific_config::EldExtData,
+    };
+    let mut asc = AudioSpecificConfig::parse(ASC).unwrap();
+    fn frame_length(asc: &mut AudioSpecificConfig, value: u8) {
+        let SpecificConfig::ELD(eld) = &mut asc.specific_config else {
+            unreachable!()
+        };
+        let EldExtData::Surround(config) = &mut eld.eld_ext_data[0] else {
+            unreachable!()
+        };
+        config.bs_frame_length = value;
+    }
+    frame_length(&mut asc, 31);
+    let mut reader = RawInspector::try_new(&asc).unwrap();
+    let empty = packet(&[0x93, 0x80]);
+    let report = reader.inspect(empty.clone());
+    assert!(report.tree.find_by_path("bs_independency_flag").is_some());
+    assert_eq!(
+        report.parsed.unwrap_err().to_string(),
+        reader.advance(empty).unwrap_err().to_string()
+    );
+    assert!(!report.tree.diagnostics.is_empty());
+    frame_length(&mut asc, 14);
+    let reader = RawInspector::try_new(&asc).unwrap();
+    let frame = reader
+        .inspect(packet(&[0x93, 0x40, 0]))
+        .parsed
+        .unwrap()
+        .extensions
+        .remove(0)
+        .ld_spatial
+        .unwrap()
+        .spatial_frame
+        .unwrap();
+    assert_eq!(frame.bs_param_slot, [6, 14]);
+    let report = reader.inspect(packet(&[0x93, 0xc7, 0xdf]));
+    assert!(matches!(
+        report.parsed,
+        Err(DecodeError::Invalid {
+            field: "bs_param_slot",
+            bit: 93,
+            value: 15
+        })
+    ));
+    let node = report
+        .tree
+        .find_by_path("parameter_set[1].bs_param_slot")
+        .unwrap();
+    assert_eq!(node.status, NodeStatus::Invalid);
+    frame_length(&mut asc, 0);
+    let reader = RawInspector::try_new(&asc).unwrap();
+    let report = reader.inspect(packet(&[0x93, 0x80]));
+    assert_eq!(
+        report.parsed.unwrap().extensions[0]
+            .ld_spatial
+            .as_ref()
+            .unwrap()
+            .spatial_frame
+            .as_ref()
+            .unwrap()
+            .bs_param_slot,
+        [0]
+    );
+    assert!(report.tree.find_by_path("bs_param_slot").is_none());
+    let report = reader.inspect(packet(&[0x93, 0x40]));
+    assert!(matches!(
+        report.parsed,
+        Err(DecodeError::Invalid {
+            field: "bs_num_param_sets",
+            bit: 88,
+            ..
+        })
+    ));
+    frame_length(&mut asc, 32);
+    assert!(matches!(
+        RawInspector::try_new(&asc),
+        Err(AacCoreConfigError::LowDelaySurround)
+    ));
+}
+
+#[test]
+fn empty_spatial_segments_cannot_claim_complete_coverage() {
+    let asc = AudioSpecificConfig::parse(ASC).unwrap();
+    let mut reader = RawInspector::try_new(&asc).unwrap();
+    for octet in [0x97, 0x90, 0x91, 0x92, 0x9b, 0x9f] {
+        let bytes = packet(&[octet]);
+        let report = reader.inspect(bytes.clone());
+        let error = report.parsed.unwrap_err();
+        assert!(matches!(
+            error,
+            DecodeError::Invalid {
+                field: "spatial_payload",
+                bit: 87,
+                ..
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            reader.advance(bytes).unwrap_err().to_string()
+        );
+        assert!(!report.tree.diagnostics.is_empty());
+        assert!(report.tree.find_by_path("anc_start_stop").is_some());
+    }
+}
+
+#[test]
+fn fragments_new_configuration_and_reserved_types_cannot_inherit_the_asc_frame_layout() {
+    let asc = AudioSpecificConfig::parse(ASC).unwrap();
+    let reader = RawInspector::try_new(&asc).unwrap();
+    for prefix in [0x90, 0x91, 0x92, 0x97, 0x9b, 0x9f] {
+        let raw = packet(&[prefix, 0xff, 0xff]);
+        let report = reader.inspect(raw.clone());
+        spatial_coverage(&report.tree, raw.len());
+        let data = report
+            .parsed
+            .unwrap()
+            .extensions
+            .pop()
+            .unwrap()
+            .ld_spatial
+            .unwrap();
+        assert!(data.spatial_frame.is_none());
+        assert_eq!(data.spatial_payload, 87..103);
+        assert!(report.tree.find_by_path("bs_framing_type").is_none());
+    }
+}

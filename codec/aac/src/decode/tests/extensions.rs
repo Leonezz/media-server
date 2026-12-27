@@ -66,7 +66,10 @@ fn sbr_uses_the_same_header_and_predictors_for_inspection_and_pcm() {
     }
     assert!(matches!(
         plain.decode_pcm(Bytes::from_static(HE[1])),
-        Err(DecodeError::MissingHeader { bit: 2314 })
+        Err(DecodeError::MissingHeader {
+            bit: 2314,
+            reference: SbrReference::FrequencyTables
+        })
     ));
     assert_eq!(plain.sample_rate(), 22050);
     for (n, &bytes) in HE.iter().enumerate() {
@@ -246,11 +249,17 @@ fn declared_sbr_can_start_with_core_audio_until_a_header_arrives() {
             .with_sbr_startup(SbrStartup::RequireHeader);
         assert!(matches!(
             seek.decode_pcm(packet.clone()),
-            Err(DecodeError::MissingHeader { bit: 2314 })
+            Err(DecodeError::MissingHeader {
+                bit: 2314,
+                reference: SbrReference::FrequencyTables
+            })
         ));
         assert!(matches!(
             seek.inspect(packet.clone()).parsed,
-            Err(DecodeError::MissingHeader { bit: 2314 })
+            Err(DecodeError::MissingHeader {
+                bit: 2314,
+                reference: SbrReference::FrequencyTables
+            })
         ));
         for _ in 0..2 {
             let frame = decoder.decode_inspected(packet.clone()).unwrap();
@@ -331,7 +340,10 @@ fn declared_sbr_still_requires_differential_history_and_complete_input() {
     differential[9] |= 2; // bs_df_env[0] at bit 78 needs a previous envelope.
     assert!(matches!(
         decoder.decode_pcm(differential.into()),
-        Err(DecodeError::MissingHeader { bit: 86 })
+        Err(DecodeError::MissingHeader {
+            bit: 86,
+            reference: SbrReference::Envelope
+        })
     ));
     let packet = Bytes::from_static(HE[1]);
     for len in 0..packet.len() {

@@ -229,29 +229,53 @@ pub(super) struct Output {
     pub pcm: Vec<f32>,
 }
 
-/// The ordered ELD reader has already supplied one packet per full-range
-/// channel. LFE has no high-band predictor. Leave both QMF banks cold.
-pub(super) fn advance_low_delay(
+/// Match the transmitted packets to PCM channels. LFE, an absent FIL and
+/// a channel waiting for its first header have no valid predictor here.
+fn channel_packets(
+    mut packets: Vec<Packet>,
+    channels: usize,
+) -> impl Iterator<Item = Option<Packet>> {
+    packets.sort_unstable_by_key(|p| std::cmp::Reverse(p.channel));
+    (0..channels).map(move |i| {
+        if packets.last().is_some_and(|p| p.channel as usize == i) {
+            packets.pop()
+        } else {
+            None
+        }
+    })
+}
+
+/// Advance the state that can survive beyond the filter warm-up. Only
+/// ordered ELD and multi-element HE-AAC can enter this path. Neither
+/// profile admits a mono PS decorrelator.
+pub(super) fn advance_predictors(
     channels: &mut Vec<Channel>,
     packets: Vec<Packet>,
     config: super::AacCoreConfig,
     frame_index: u64,
 ) {
-    debug_assert!(config.has_ld_sbr());
+    debug_assert!(config.needs_ordered_sbr_replay());
     let slots = config.samples_per_frame() / 32;
     channels.resize_with(config.channels(), Channel::default);
-    for packet in packets {
-        let channel = &mut channels[usize::from(packet.channel)];
-        channel
-            .adjustment
-            .advance_low_delay(slots, &packet, channel.last.as_ref(), frame_index);
-        channel.last = Some(packet);
+    for (channel, packet) in channels
+        .iter_mut()
+        .zip(channel_packets(packets, config.channels()))
+    {
+        if let Some(current) = &packet {
+            channel.adjustment.advance_predictors(
+                slots,
+                current,
+                channel.last.as_ref(),
+                frame_index,
+            );
+        }
+        channel.last = packet;
     }
 }
 
 pub(super) fn render(
     previous: &[Channel],
-    mut packets: Vec<Packet>,
+    packets: Vec<Packet>,
     core: &[f32],
     config: super::AacCoreConfig,
     frame_index: u64,
@@ -278,13 +302,7 @@ pub(super) fn render(
         evidence: Vec::new(),
         pcm: vec![0.; slots * width * if double { 64 } else { 32 }],
     };
-    packets.sort_unstable_by_key(|p| std::cmp::Reverse(p.channel));
-    for i in 0..channels {
-        let packet = if packets.last().is_some_and(|p| p.channel as usize == i) {
-            packets.pop()
-        } else {
-            None
-        };
+    for (i, packet) in channel_packets(packets, channels).enumerate() {
         let mut next = if let Some(old) = previous.get(i) {
             Channel {
                 last: packet,
