@@ -143,7 +143,9 @@ async fn live_vvc_delivery_gates_only_the_disrupted_video_pid() {
             DeliveryDriver::new(sink, SessionOptions::default().delivery, false).unwrap();
         let mut seq = TapSequencer::new();
         let mut tap = MemoryTap::new();
-        for packet in stream.chunks_exact(TS_PACKET_LEN) {
+        let (packets, tail) = stream.as_chunks::<TS_PACKET_LEN>();
+        assert!(tail.is_empty());
+        for packet in packets {
             input.push(Bytes::copy_from_slice(packet));
         }
         input
