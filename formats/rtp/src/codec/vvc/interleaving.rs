@@ -6,7 +6,7 @@ use std::{
     ops::Bound::{Excluded, Unbounded},
 };
 
-use codec_vvc::VvcNalUnit;
+use codec_vvc::{VvcApsType, VvcNalUnit, VvcNaluType, VvcSyntax};
 
 use super::{
     MAX_NALUS, VvcDonMode, VvcInterleaving,
@@ -23,6 +23,71 @@ use crate::{
 struct Nal {
     unit: VvcNalUnit,
     picture_end: bool,
+    first_sequence: u16,
+    last_sequence: u16,
+}
+
+/// Physical packets of a suffix APS. A single NAL or AP occupies one
+/// sequence number. A fragment train is contiguous even across the wrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpVvcApsSource {
+    slot: (VvcApsType, u8),
+    pub timestamp: u32,
+    pub first_sequence: u16,
+    pub last_sequence: u16,
+}
+
+impl RtpVvcApsSource {
+    pub fn same_slot(&self, other: &Self) -> bool {
+        self.slot == other.slot
+    }
+
+    pub fn sequences(&self) -> impl Iterator<Item = u16> + '_ {
+        (0..=self.last_sequence.wrapping_sub(self.first_sequence))
+            .map(|offset| self.first_sequence.wrapping_add(offset))
+    }
+
+    pub(super) fn selected_by(&self, unit: &VvcNalUnit) -> bool {
+        Self::slot(unit) == Some(self.slot)
+    }
+
+    fn slot(unit: &VvcNalUnit) -> Option<(VvcApsType, u8)> {
+        if unit.header().nal_unit_type == VvcNaluType::SuffixApsNut
+            && let VvcSyntax::Aps(aps) = unit.syntax()
+        {
+            return Some((aps.aps_params_type, unit.parameter_set_id()?));
+        }
+        None
+    }
+}
+
+/// Local retention includes RTP headers, incomplete FUs and AUs waiting
+/// for a marker. It is independent of the negotiated §6 NAL byte count.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct WindowUsage {
+    pub packets: usize,
+    pub wire_bytes: usize,
+    pub nalus: usize,
+}
+
+impl WindowUsage {
+    pub(super) fn check(self) -> RtpResult<()> {
+        if self.packets > ReassemblyBudget::MAX_PACKETS
+            || self.wire_bytes > ReassemblyBudget::MAX_BYTES
+            || self.nalus > MAX_NALUS
+        {
+            return Err(RtpError::ReorderCapacity);
+        }
+        Ok(())
+    }
+
+    pub(super) fn plus(self, other: Self) -> Self {
+        Self {
+            packets: self.packets.saturating_add(other.packets),
+            wire_bytes: self.wire_bytes.saturating_add(other.wire_bytes),
+            nalus: self.nalus.saturating_add(other.nalus),
+        }
+    }
 }
 
 /// The marker closes a transmission group, not necessarily the last
@@ -31,10 +96,9 @@ struct Group {
     first: RtpHeader,
     last_sequence: u16,
     sources: Option<Vec<u16>>,
-    packets: usize,
-    wire_bytes: usize,
+    usage: WindowUsage,
     marked: bool,
-    count: usize,
+    unfinished_don: Option<i64>,
     ordered: Vec<Nal>,
     released: Option<(i64, i64)>,
 }
@@ -45,19 +109,31 @@ impl Group {
             last_sequence: first.sequence_number,
             first,
             sources: capture.then(Vec::new),
-            packets: 0,
-            wire_bytes: 0,
+            usage: WindowUsage::default(),
             marked: false,
-            count: 0,
+            unfinished_don: None,
             ordered: Vec::new(),
             released: None,
         }
+    }
+
+    fn index_don(&mut self, index: &mut BTreeSet<(i64, i64, u64)>, id: u64, absolute: i64) {
+        let (first, last) = match self.released {
+            Some((first, last)) => {
+                index.remove(&(first, last, id));
+                (first.min(absolute), last.max(absolute))
+            }
+            None => (absolute, absolute),
+        };
+        self.released = Some((first, last));
+        index.insert((first, last, id));
     }
 }
 
 pub(super) struct DecodedGroup {
     pub first: RtpHeader,
     pub sources: Option<Vec<u16>>,
+    pub suffixes: Vec<RtpVvcApsSource>,
     pub units: RtpResult<Vec<VvcNalUnit>>,
 }
 
@@ -73,11 +149,7 @@ struct Window {
     // Sort equal starts by end DON before falling back to transmission
     // order. E.g. an AU at DON 3 may precede an AU spanning 3..=6.
     decode_order: BTreeSet<(i64, i64, u64)>,
-    // Independent local limits also cover incomplete FUs, released NALs
-    // awaiting a marker, and packet headers retained for source attribution.
-    packets: usize,
-    wire_bytes: usize,
-    nalus: usize,
+    usage: WindowUsage,
     eof: bool,
 }
 
@@ -88,12 +160,13 @@ impl Window {
                 "RTP packet during end-of-stream drain",
             ));
         }
-        let bytes = packet.encoded_len();
-        if self.packets >= ReassemblyBudget::MAX_PACKETS
-            || self.wire_bytes.saturating_add(bytes) > ReassemblyBudget::MAX_BYTES
-        {
-            return Err(RtpError::ReorderCapacity);
-        }
+        let cost = WindowUsage {
+            packets: 1,
+            wire_bytes: packet.encoded_len(),
+            nalus: 0,
+        };
+        let usage = self.usage.plus(cost);
+        usage.check()?;
         let h = &packet.header;
         let id = match self.open.get(&h.timestamp) {
             Some(&id) => id,
@@ -116,10 +189,8 @@ impl Window {
         if let Some(sources) = &mut group.sources {
             sources.push(h.sequence_number);
         }
-        group.packets += 1;
-        group.wire_bytes += bytes;
-        self.packets += 1;
-        self.wire_bytes += bytes;
+        group.usage = group.usage.plus(cost);
+        self.usage = usage;
         if h.marker {
             self.open.remove(&h.timestamp);
             group.marked = true;
@@ -127,13 +198,15 @@ impl Window {
         Ok(id)
     }
 
+    fn absolute_don(&self, don: u16) -> Option<i64> {
+        match self.previous {
+            None => Some(i64::from(don)),
+            Some(last) => last.checked_add(don_diff(last as u16, don)),
+        }
+    }
+
     fn insert(&mut self, limits: VvcInterleaving, id: u64, don: u16, nal: Nal) -> RtpResult<()> {
-        let absolute = match self.previous {
-            None => i64::from(don),
-            Some(last) => last
-                .checked_add(don_diff(last as u16, don))
-                .ok_or(RtpError::ReorderCapacity)?,
-        };
+        let absolute = self.absolute_don(don).ok_or(RtpError::ReorderCapacity)?;
         let distance = i64::from(limits.max_don_diff());
         // Only backward displacement is constrained. Forward skips and
         // equal DONs are allowed. Compare with the greatest earlier DON,
@@ -151,16 +224,16 @@ impl Window {
         // Section 6 stores and removes NALs individually, even inside an
         // AP. Count the restored two-byte NAL header but no RTP overhead.
         let bytes = self.early_bytes.saturating_add(nal.unit.encoded_len());
-        if bytes > limits.depack_buf_bytes() || self.nalus >= MAX_NALUS {
+        if bytes > limits.depack_buf_bytes() || self.usage.nalus >= MAX_NALUS {
             return Err(RtpError::ReorderCapacity);
         }
         let group = self
             .groups
             .get_mut(&id)
             .expect("admitted transmission group");
-        self.early.insert((absolute, id, group.count), nal);
-        group.count += 1;
-        self.nalus += 1;
+        self.early.insert((absolute, id, group.usage.nalus), nal);
+        group.usage.nalus += 1;
+        self.usage.nalus += 1;
         self.early_bytes = bytes;
         self.previous = Some(absolute);
         self.release(distance);
@@ -182,14 +255,7 @@ impl Window {
                 .groups
                 .get_mut(&id)
                 .expect("buffered transmission group");
-            let first = if let Some((first, last)) = group.released {
-                self.decode_order.remove(&(first, last, id));
-                first
-            } else {
-                absolute
-            };
-            group.released = Some((first, absolute));
-            self.decode_order.insert((first, absolute, id));
+            group.index_don(&mut self.decode_order, id, absolute);
             group.ordered.push(nal);
         }
     }
@@ -202,11 +268,16 @@ impl Window {
             return false;
         };
         let group = &self.groups[&id];
-        if group.ordered.len() != group.count {
+        if group.ordered.len() != group.usage.nalus {
             return false;
         }
         if group.marked {
             return true;
+        }
+        if let Some(don) = group.unfinished_don {
+            return self.early.last_key_value().is_some_and(|(&(high, ..), _)| {
+                high.saturating_sub(don) >= i64::from(limits.max_don_diff())
+            });
         }
         // A marker may be on a later transmitted packet. Only give up
         // when even the lowest legal future DON would overlap the next
@@ -220,30 +291,43 @@ impl Window {
             .is_some_and(|(&(high, ..), _)| high - next > i64::from(limits.max_don_diff()))
     }
 
-    fn pop_ready(&mut self, fragment: Option<u32>) -> Option<DecodedGroup> {
-        // A final unfinished FU can be an AU's only packet. It has no
-        // complete NAL and is rejected after all ordered units at EOF.
-        let id = self
-            .decode_order
-            .pop_first()
-            .map(|(_, _, id)| id)
-            .or_else(|| self.groups.first_key_value().map(|(&id, _)| id))?;
+    fn interrupt_fragment(&mut self, ts: u32, don: u16) -> ReassemblyError {
+        // A start FU establishes a DON even if the rest never arrives.
+        // No intervening NAL is legal (§4.3.3). Keep its absolute DON
+        // as the next anchor across a wrap, without inserting a fictitious
+        // complete NAL or charging it a second time.
+        let id = self.open.remove(&ts).expect("admitted fragment");
+        let absolute = self.absolute_don(don).unwrap_or(i64::MIN);
+        self.previous = Some(absolute);
+        let group = self.groups.get_mut(&id).expect("open fragment group");
+        group.index_don(&mut self.decode_order, id, absolute);
+        group.unfinished_don = Some(absolute);
+        ReassemblyError::UnfinishedFragment {
+            codec: RTP_ENCODING_H266,
+            sequence: group.last_sequence,
+        }
+    }
+
+    fn pop_ready(&mut self) -> Option<DecodedGroup> {
+        let (_, _, id) = self.decode_order.pop_first()?;
         let group = self.groups.remove(&id).expect("indexed group");
-        self.wire_bytes -= group.wire_bytes;
-        self.packets -= group.packets;
-        self.nalus -= group.count;
+        self.usage.wire_bytes -= group.usage.wire_bytes;
+        self.usage.packets -= group.usage.packets;
+        self.usage.nalus -= group.usage.nalus;
+        let mut suffixes = Vec::new();
         let units = if !group.marked {
-            self.open.remove(&group.first.timestamp);
             let sequence = group.last_sequence;
             let codec = RTP_ENCODING_H266;
-            let error = if fragment == Some(group.first.timestamp) {
+            let error = if group.unfinished_don.is_some() {
                 ReassemblyError::UnfinishedFragment { codec, sequence }
             } else {
+                self.open.remove(&group.first.timestamp);
                 ReassemblyError::MissingMarker { codec, sequence }
             };
             Err(error.into())
         } else if let Some((_, last)) = group.released
-            && let Some(&(first, _, _)) = self.decode_order.first()
+            && let Some(&(first, _, next)) = self.decode_order.first()
+            && !self.groups[&next].ordered.is_empty()
             && last > first
         {
             Err(RtpError::VvcConfiguration(
@@ -260,6 +344,16 @@ impl Window {
                     if header.nal_unit_type.is_vcl() {
                         picture.accept(header, nal.picture_end)?;
                     }
+                    if group.sources.is_some()
+                        && let Some(slot) = RtpVvcApsSource::slot(&nal.unit)
+                    {
+                        suffixes.push(RtpVvcApsSource {
+                            slot,
+                            timestamp: group.first.timestamp,
+                            first_sequence: nal.first_sequence,
+                            last_sequence: nal.last_sequence,
+                        });
+                    }
                     Ok(nal.unit)
                 })
                 .collect()
@@ -267,6 +361,7 @@ impl Window {
         Some(DecodedGroup {
             first: group.first,
             sources: group.sources,
+            suffixes,
             units,
         })
     }
@@ -354,6 +449,16 @@ impl Interleaved {
             }
             return Ok(Reception::DiscardedSuffix(reason));
         }
+        if let Some((ts, don)) = self.fragments.pending_order()
+            && ts != h.timestamp
+        {
+            // A new timestamp can start a valid refresh after a sender
+            // cancelled an FU train. Reject the unfinished AU at its DON,
+            // then parse this packet as a potential independent start.
+            let reason = self.window.interrupt_fragment(ts, don);
+            self.rejected.insert(ts, (self.ordinal, reason));
+            self.fragments = Fragments::default();
+        }
         self.accept(packet).inspect_err(|_| {
             let reason = ReassemblyError::RejectedPrefix {
                 sequence: h.sequence_number,
@@ -371,14 +476,25 @@ impl Interleaved {
     fn accept(&mut self, packet: &RtpTrivialPacket) -> RtpResult<()> {
         let id = self.window.admit(packet, self.capture)?;
         let available = self.limits.depack_buf_bytes() - self.window.early_bytes;
+        let last_sequence = packet.header.sequence_number;
+        let first_sequence = self.fragments.pending_sequence().unwrap_or(last_sequence);
         self.fragments.receive(
             packet,
             VvcDonMode::Donl,
             available,
             |unit, don, picture_end| {
                 let don = don.ok_or(RtpError::MissingDecodeOrderNumber)?;
-                self.window
-                    .insert(self.limits, id, don, Nal { unit, picture_end })
+                self.window.insert(
+                    self.limits,
+                    id,
+                    don,
+                    Nal {
+                        unit,
+                        picture_end,
+                        first_sequence,
+                        last_sequence,
+                    },
+                )
             },
         )
     }
@@ -398,15 +514,18 @@ impl Interleaved {
             return Some(DecodedGroup {
                 first,
                 sources: None,
+                suffixes: Vec::new(),
                 units: Err(reason.into()),
             });
         }
         if !self.window.ready(self.limits) {
             return None;
         }
-        let group = self.window.pop_ready(self.fragments.pending_timestamp())?;
+        let group = self.window.pop_ready()?;
         if !self.window.eof
-            && let Err(RtpError::IncompleteAccessUnit(reason)) = &group.units
+            && let Err(RtpError::IncompleteAccessUnit(
+                reason @ ReassemblyError::MissingMarker { .. },
+            )) = &group.units
         {
             let ts = group.first.timestamp;
             self.rejected.insert(ts, (self.ordinal, *reason));
@@ -418,10 +537,13 @@ impl Interleaved {
     }
 
     pub(super) fn finish(&mut self) {
-        let w = &mut self.window;
-        if !w.eof {
-            w.release(0);
-            w.eof = true;
+        if !self.window.eof {
+            if let Some((ts, don)) = self.fragments.pending_order() {
+                self.window.interrupt_fragment(ts, don);
+                self.fragments = Fragments::default();
+            }
+            self.window.release(0);
+            self.window.eof = true;
         }
     }
 }

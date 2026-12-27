@@ -467,6 +467,93 @@ fn slice_first_rejects_unrealizable_declarations_and_keeps_the_don_on_error() {
 }
 
 #[test]
+fn slice_first_reserves_the_full_first_fu_train_or_ap_before_the_previous_au_can_leave() {
+    let mode = VvcSendMode::slice_first(64 * 1024).unwrap();
+    let mut h = header();
+    let mut tx = VvcPacketizer::new(mode, 0);
+    let mtu = h.encoded_len() + 36;
+    let mut large = vec![nal(AUD), nal(IDR)];
+    large.resize(ReassemblyBudget::MAX_PACKETS - 1, filler(25));
+    let packets = tx.packetize(&h, mtu, &large).unwrap();
+    assert_eq!(packets.len(), ReassemblyBudget::MAX_PACKETS - 1);
+    h.timestamp += 3000;
+    h.sequence_number = h.sequence_number.wrapping_add(packets.len() as u16);
+    // One packet remains available, but this first NAL needs a whole FU train.
+    assert!(matches!(
+        tx.packetize(&h, mtu, &[filler(90), nal(AUD), nal(IDR)]),
+        Err(RtpError::ReorderCapacity)
+    ));
+    let next = tx.packetize(&h, mtu, &[nal(AUD), nal(IDR)]).unwrap();
+    let mut rx = interleaving::Interleaved::new(limits(1, 64 * 1024));
+    for packet in &packets {
+        rx.receive(packet).unwrap();
+        assert!(!rx.ready());
+    }
+    rx.receive(&next[0]).unwrap();
+    assert_eq!(rx.pop().unwrap().units.unwrap(), large);
+    rx.receive(&next[1]).unwrap();
+    rx.finish();
+    assert_eq!(rx.pop().unwrap().units.unwrap(), [nal(AUD), nal(IDR)]);
+
+    // The packet cap is now distant, but an AP can consume more than
+    // one of the remaining NAL descriptors before the receiver can pop.
+    let mut tx = VvcPacketizer::new(mode, 0);
+    let mut many = vec![nal(AUD), nal(IDR)];
+    many.resize(MAX_NALUS - 1, filler(1));
+    tx.packetize(&h, 1200, &many).unwrap();
+    assert!(matches!(
+        tx.packetize(&h, 1200, &[nal(AUD), filler(1), filler(1), nal(IDR)]),
+        Err(RtpError::ReorderCapacity)
+    ));
+    assert!(tx.packetize(&h, 1200, &[nal(AUD), nal(IDR)]).is_ok());
+}
+
+#[test]
+fn a_marked_single_nal_behind_a_cancelled_au_cannot_leave_early() {
+    let mode = VvcSendMode::slice_first(64 * 1024).unwrap();
+    let mut tx = VvcPacketizer::new(mode, 0);
+    let mut h = header();
+    let mtu = h.encoded_len() + 36;
+    let mut large = vec![nal(AUD), nal(IDR)];
+    large.resize(ReassemblyBudget::MAX_PACKETS - 1, filler(25));
+    let mut batch = Vec::new();
+    let mut packets = tx
+        .packetize_with_handoff(&h, mtu, &large, Some(&mut batch))
+        .unwrap();
+    assert!(packets.pop().unwrap().header.marker);
+    tx.discard_built(batch, packets.len().try_into().unwrap());
+    h.timestamp += 3000;
+    h.sequence_number = h.sequence_number.wrapping_add(packets.len() as u16);
+    packets.extend(tx.packetize(&h, mtu, &[nal(IDR)]).unwrap());
+    assert_eq!(packets.len(), ReassemblyBudget::MAX_PACKETS - 1);
+    h.timestamp += 3000;
+    h.sequence_number = h.sequence_number.wrapping_add(1);
+    // One packet remains. Two single NALs would overflow before the
+    // third new NAL arrives, but two members of one AP still fit.
+    assert!(matches!(
+        tx.packetize(&h, mtu, &[nal(IDR), filler(25)]),
+        Err(RtpError::ReorderCapacity)
+    ));
+    let next = tx.packetize(&h, mtu, &[nal(IDR), nal(EOS)]).unwrap();
+    assert_eq!(next.len(), 1);
+    let mut rx = interleaving::Interleaved::new(limits(1, 64 * 1024));
+    for packet in &packets {
+        rx.receive(packet).unwrap();
+        assert!(!rx.ready());
+    }
+    rx.receive(&next[0]).unwrap();
+    assert!(matches!(
+        rx.pop().unwrap().units,
+        Err(RtpError::IncompleteAccessUnit(
+            ReassemblyError::MissingMarker { .. }
+        ))
+    ));
+    assert_eq!(rx.pop().unwrap().units.unwrap(), [nal(IDR)]);
+    rx.finish();
+    assert_eq!(rx.pop().unwrap().units.unwrap(), [nal(IDR), nal(EOS)]);
+}
+
+#[test]
 fn slice_first_mode_round_trips_only_supported_sender_declarations() {
     for bytes in [0, 1, 3, ReassemblyBudget::MAX_BYTES as u32 + 1, u32::MAX] {
         assert!(VvcSendMode::slice_first(bytes).is_err());
@@ -867,6 +954,32 @@ fn a_tie_at_an_ap_boundary_does_not_interleave_decoded_pictures() {
         assert_eq!(group.first.timestamp, expected);
         assert_eq!(group.units.unwrap(), [nal(AUD), nal(EOS)]);
     }
+    assert!(rx.pop().is_none());
+}
+
+#[test]
+fn interrupted_fu_before_the_first_complete_nal_anchors_don_wrap() {
+    let mut rx = interleaving::Interleaved::new(limits(9, 64));
+    // The incomplete IDR is the only source of the pre-wrap DON.
+    rx.receive(&ordered_packet(
+        42,
+        100,
+        false,
+        &[0, 0xe9, 0x87, 0xff, 0xff, 0xc1],
+    ))
+    .unwrap();
+    rx.receive(&ordered_packet(43, 200, true, &[0, 0xa1, 0, 0, 0x98]))
+        .unwrap();
+    rx.finish();
+    let broken = rx.pop().unwrap();
+    assert_eq!(broken.first.timestamp, 100);
+    assert!(matches!(
+        broken.units,
+        Err(RtpError::IncompleteAccessUnit(
+            ReassemblyError::UnfinishedFragment { sequence: 42, .. }
+        ))
+    ));
+    assert_eq!(rx.pop().unwrap().units.unwrap(), [nal(AUD)]);
     assert!(rx.pop().is_none());
 }
 
@@ -1410,7 +1523,7 @@ fn cancelled_built_sample_does_not_establish_a_new_suffix_aps() {
     assert!(!tx.build().unwrap().is_empty());
     tx.packetize(frame(update.clone())).unwrap();
     assert!(tx.build().unwrap().len() > 1);
-    tx.discard_built();
+    tx.discard_built(1);
     let seq = tx.rtp_header().sequence_number;
     assert!(matches!(
         tx.packetize(frame(dependent.clone())),

@@ -9,8 +9,11 @@ use client_utils::{
     tap::{RtpWireTransport, TapDir, TapEvent, TapQosEvent, TapTransportKind, TapUnitId, WireTap},
 };
 use media_core::MediaFrame;
-use rtp_adapter::engine::{RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine};
+use rtp_adapter::engine::{
+    RtpEgressTrackEngine, RtpIngestFrame, RtpIngestOutput, RtpIngestTrackEngine,
+};
 use rtp_formats::{
+    codec::vvc::RtpVvcApsSource,
     packet::RtpTrivialPacket,
     rtcp::{RtcpPacket, feedback::RtcpFeedbackPacket},
 };
@@ -46,6 +49,7 @@ enum ClientTrackPipeline {
 }
 
 type LineagePackets = SmallVec<[(u16, TapUnitId); 4]>;
+type ResolvedPackets = (SmallVec<[TapUnitId; 4]>, u16);
 
 /// Keep recent packet groups for frame assembly, plus the sources of units
 /// still held by the transport or codec. Only consulted with WireTap enabled.
@@ -55,6 +59,9 @@ struct TrackLineageRing {
     entries: BTreeMap<u32, LineagePackets>,
     recent: VecDeque<u32>,
     prune_at: usize,
+    // Freeze IDs while the supplying AU is still available. An APS can
+    // outlive the timestamp ring and even a complete sequence-number wrap.
+    suffixes: Vec<(RtpVvcApsSource, ResolvedPackets)>,
 }
 
 impl TrackLineageRing {
@@ -85,7 +92,11 @@ impl TrackLineageRing {
 
     fn record(&mut self, rtp_ts: u32, seq: u16, unit_id: TapUnitId) {
         if let Some(list) = self.entries.get_mut(&rtp_ts) {
-            if !list.iter().any(|(s, _)| *s == seq) {
+            // Only transport-admitted packets reach this point. Reuse
+            // after a sequence wrap is a new observation, not a duplicate.
+            if let Some((_, id)) = list.iter_mut().find(|(s, _)| *s == seq) {
+                *id = unit_id;
+            } else {
                 list.push((seq, unit_id));
             }
             return;
@@ -98,7 +109,54 @@ impl TrackLineageRing {
             .insert(rtp_ts, smallvec::smallvec![(seq, unit_id)]);
     }
 
-    fn resolve(&self, rtp_ts: u32, sequences: Option<&[u16]>) -> (SmallVec<[TapUnitId; 4]>, u16) {
+    fn resolve_frame(&mut self, item: &RtpIngestFrame) -> ResolvedPackets {
+        let Some(ts) = item.packet_timestamp else {
+            return (SmallVec::new(), 0);
+        };
+        let Some(sequences) = item.packet_sequences.as_deref() else {
+            return self.resolve(ts, None);
+        };
+        let (mut units, mut missing) = self.resolve(ts, Some(sequences));
+        let suffixes = item.vvc_aps_sources.as_deref().unwrap_or_default();
+        if item.frame.is_sequence_header() {
+            if !suffixes.is_empty() {
+                let mut previous = SmallVec::<[TapUnitId; 4]>::new();
+                let mut seen = HashSet::new();
+                for source in suffixes {
+                    if let Some((_, (ids, lost))) =
+                        self.suffixes.iter().find(|(old, _)| old == source)
+                    {
+                        previous.extend(ids.iter().copied().filter(|id| seen.insert(*id)));
+                        missing = missing.saturating_add(*lost);
+                    } else {
+                        missing = missing.saturating_add(source.sequences().count() as u16);
+                    }
+                }
+                previous.append(&mut units);
+                units = previous;
+            }
+        } else {
+            for source in suffixes {
+                let seqs: SmallVec<[_; 4]> = source.sequences().collect();
+                let resolved = self.resolve(source.timestamp, Some(&seqs));
+                self.suffixes.retain(|(old, _)| !old.same_slot(source));
+                self.suffixes.push((*source, resolved));
+            }
+            // A configuration precedes its AU. Once the AU is delivered
+            // retire exactly its members, including when two groups share TS.
+            if let Some(raw) = self.entries.get_mut(&ts) {
+                if raw.len() == units.len() {
+                    self.entries.remove(&ts);
+                } else {
+                    let done: HashSet<_> = sequences.iter().copied().collect();
+                    raw.retain(|(seq, _)| !done.contains(seq));
+                }
+            }
+        }
+        (units, missing)
+    }
+
+    fn resolve(&self, rtp_ts: u32, sequences: Option<&[u16]>) -> ResolvedPackets {
         let Some(raw_list) = self.entries.get(&rtp_ts) else {
             return (
                 SmallVec::new(),
@@ -157,6 +215,7 @@ pub(super) struct ClientTrackState {
     pipeline: ClientTrackPipeline,
     remote_ssrc: Option<u32>,
     lineage: TrackLineageRing,
+    draining_lineage: Option<Box<TrackLineageRing>>,
 }
 
 impl ClientTrackState {
@@ -693,6 +752,7 @@ impl RtspClientEngine {
             pipeline,
             remote_ssrc,
             lineage: TrackLineageRing::default(),
+            draining_lineage: None,
         });
         Ok(())
     }
@@ -866,8 +926,10 @@ impl RtspClientEngine {
         let out = ingest.push_rtp(now, pkt)?;
         if let Some(ssrc) = out.accepted_ssrc {
             if track.remote_ssrc != Some(ssrc) {
+                let previous = std::mem::take(&mut track.lineage);
+                track.draining_lineage =
+                    (T::ENABLED && out.draining_ssrc.is_some()).then(|| Box::new(previous));
                 track.remote_ssrc = Some(ssrc);
-                track.lineage = TrackLineageRing::default();
             }
             if let Some(unit_id) = unit_id {
                 if let Some(expected) = track.lineage.observe_sequence(seq) {
@@ -896,17 +958,19 @@ impl RtspClientEngine {
         tap: &mut T,
     ) {
         yams_diagnostics::log_samples!(out.diagnostics);
+        let track = &mut self.tracks[track_index];
+        if out.draining_ssrc.is_none() && !out.frames.is_empty() {
+            track.draining_lineage = None;
+        }
         for item in out.frames {
-            let frame = item.frame;
             let frame_seq = self.tap_seq.next_frame_seq();
-            let is_keyframe = frame.is_video_key_frame();
             if T::ENABLED {
-                let (units, missing_fragments) = match item.packet_timestamp {
-                    Some(rtp_ts) => self.tracks[track_index]
-                        .lineage
-                        .resolve(rtp_ts, item.packet_sequences.as_deref()),
-                    None => (SmallVec::new(), 0),
-                };
+                let is_keyframe = item.frame.is_video_key_frame();
+                let (units, missing_fragments) = track
+                    .draining_lineage
+                    .as_deref_mut()
+                    .unwrap_or(&mut track.lineage)
+                    .resolve_frame(&item);
                 tap.on_event(
                     now,
                     TapEvent::Qos(TapQosEvent::FrameLineage {
@@ -923,7 +987,7 @@ impl RtspClientEngine {
                 .push_back(RtspClientEvent::MediaFrame(SequencedMediaFrame {
                     frame_seq,
                     received_at: now,
-                    frame,
+                    frame: item.frame,
                 }));
         }
         for ev in out.dtmf_events {

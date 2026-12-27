@@ -1,7 +1,7 @@
 //! Single-layer VVC binding. Packetization and reception follow the
 //! negotiated decoding-order policy. RTP repair stays upstream.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, num::NonZeroUsize, sync::Arc};
 
 use bytes::BytesMut;
 use codec_common::video::VideoConfig;
@@ -12,10 +12,11 @@ use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteWriter, WireEncode};
 
 use super::{
-    VvcDepacketizer, VvcInterleaving, VvcPacketizer, VvcSendMode,
+    RtpVvcApsSource, VvcDepacketizer, VvcInterleaving, VvcPacketizer, VvcSendMode,
     interleaving::{Interleaved, Reception},
     packet::{DONL_BYTES, FU_OVERHEAD},
     parameters::{parameter_sets, prefix_sets},
+    transport::BuiltAu,
 };
 use crate::{
     errors::{ReassemblyError, RtpError, RtpResult},
@@ -46,6 +47,17 @@ struct SentSets {
     suffixes: VvcSuffixHistory,
 }
 
+// The adapter may cancel a built batch before handing out a single
+// packet. Save the state at its start, not the last AU in the batch.
+struct BeforeHandoff {
+    packetizer: VvcPacketizer,
+    aus: Vec<BuiltAu>,
+    sent: Option<SentSets>,
+    pending: Option<VvcConfig>,
+    sequence: u16,
+    origin_ns: Option<u64>,
+}
+
 pub struct RtpVvcPacketizer {
     header: RtpHeader,
     mtu: usize,
@@ -54,6 +66,7 @@ pub struct RtpVvcPacketizer {
     negotiated: Option<VvcConfig>,
     pending: Option<VvcConfig>,
     sent: Option<SentSets>,
+    before_handoff: Option<BeforeHandoff>,
 }
 
 impl fmt::Debug for RtpVvcPacketizer {
@@ -84,6 +97,7 @@ impl RtpVvcPacketizer {
             negotiated: None,
             pending: None,
             sent: None,
+            before_handoff: None,
         }
     }
 
@@ -177,7 +191,28 @@ impl RtpVvcPacketizer {
         }
         let mut h = self.header.clone();
         h.timestamp = self.packets.timestamp(&h, self.get_rtp_clockrate());
-        let packets = self.packetizer.packetize(&h, self.mtu, &units)?;
+        let checkpoint = (self.packetizer.mode() != VvcSendMode::IN_ORDER
+            && self.packets.is_empty())
+        .then(|| self.packetizer.clone());
+        let mut aus = Vec::new();
+        let handoff = if checkpoint.is_some() {
+            Some(&mut aus)
+        } else {
+            self.before_handoff.as_mut().map(|before| &mut before.aus)
+        };
+        let packets = self
+            .packetizer
+            .packetize_with_handoff(&h, self.mtu, &units, handoff)?;
+        if let Some(packetizer) = checkpoint {
+            self.before_handoff = Some(BeforeHandoff {
+                packetizer,
+                aus,
+                sent: self.sent.take(),
+                pending: self.pending.take(),
+                sequence: self.header.sequence_number,
+                origin_ns: self.packets.origin_ns,
+            });
+        }
         self.packets.commit(&mut self.header, packets);
         self.sent = Some(SentSets {
             config: after_picture,
@@ -192,6 +227,7 @@ impl RtpTrivialPacketPacketizer for RtpVvcPacketizer {
     fn set_rtp_header(&mut self, header: RtpHeader) {
         if (self.header.ssrc, self.header.payload_type()) != (header.ssrc, header.payload_type()) {
             self.sent = None;
+            self.before_handoff = None;
         }
         self.header = header;
     }
@@ -227,11 +263,22 @@ impl RtpTrivialPacketPacketizer for RtpVvcPacketizer {
         Ok(self.packets.build())
     }
 
-    fn discard_built(&mut self) {
+    fn discard_built(&mut self, handed_off: usize) {
+        if let Some(before) = self.before_handoff.take() {
+            let Some(count) = NonZeroUsize::new(handed_off) else {
+                self.packetizer = before.packetizer;
+                self.sent = before.sent;
+                self.pending = before.pending;
+                self.header.sequence_number = before.sequence;
+                self.packets.origin_ns = before.origin_ns;
+                return;
+            };
+            self.header.sequence_number = before.sequence.wrapping_add(handed_off as u16);
+            self.packetizer.discard_built(before.aus, count);
+        }
         // A partial handoff cannot establish which parameter sets reached
         // the receiver. Re-establish them before sending another picture.
         self.sent = None;
-        self.packetizer.discard_built();
     }
 }
 
@@ -243,6 +290,13 @@ pub struct RtpVvcBufferItem {
     pub unit: Box<VvcAccessUnit<()>>,
     /// Contributors in transmission order, when interleaved lineage was enabled.
     pub packet_sequences: Option<Arc<[u16]>>,
+    /// Packet ranges carried by this picture for subsequent configurations.
+    pub supplied_suffixes: Option<Arc<[RtpVvcApsSource]>>,
+    /// Earlier packet ranges selected by this picture's active configuration.
+    pub inherited_suffixes: Option<Arc<[RtpVvcApsSource]>>,
+    /// The assembler restarted with the trusted SDP sets. A downstream
+    /// reader needs a fresh declaration even if the active bytes match.
+    pub sdp_restart: bool,
     config: Option<Snapshot>,
 }
 
@@ -278,6 +332,7 @@ pub struct RtpVvcSequencer {
     initial: Option<VvcConfig>,
     assembler: VvcAccessUnitAssembler<()>,
     snapshot: Option<Snapshot>,
+    suffix_sources: Vec<RtpVvcApsSource>,
     ready: Vec<RtpBufferItem>,
     rejected: Vec<(RtpHeader, RtpError)>,
 }
@@ -304,6 +359,7 @@ impl RtpVvcSequencer {
                 .unwrap_or_default(),
             initial: config,
             snapshot: None,
+            suffix_sources: Vec::new(),
             ready: Vec::new(),
             rejected: Vec::new(),
         }
@@ -316,19 +372,20 @@ impl RtpVvcSequencer {
     ) -> RtpResult<RtpVvcBufferItem> {
         // Only commit complete, profile-checked pictures. A picture's active
         // config omits inactive slots, suffix updates and sequence boundaries.
+        let mut sdp_restart = false;
         let mut assembler = if let Some(gap) = self.gap {
             if !units.iter().any(|n| n.header().nal_unit_type.is_idr()) {
                 return Err(gap.into());
             }
             // Keep the trusted SDP baseline unless it is known to have been
             // superseded. Never inherit an in-band APS across packet loss.
-            self.initial
-                .as_ref()
-                .filter(|initial| {
-                    self.snapshot.as_ref().is_none_or(|previous| {
+            let baseline = self.initial.as_ref().filter(|initial| {
+                self.snapshot.as_ref().is_none_or(|previous| {
                         matches!(&previous.1, VideoConfig::Vvc(v) if v.same_base_sets(initial))
                     })
-                })
+            });
+            sdp_restart = baseline.is_some();
+            baseline
                 .cloned()
                 .map(VvcAccessUnitAssembler::with_config)
                 .unwrap_or_default()
@@ -351,23 +408,51 @@ impl RtpVvcSequencer {
             return Err(gap.into());
         }
         super::parameters::check_inband_profile(self.initial.as_ref(), unit.config())?;
-        let config = self.snapshot(unit.config())?;
+        let config = self.snapshot(unit.config(), sdp_restart)?;
+        if self.gap.is_some() {
+            self.suffix_sources.clear();
+        }
         self.assembler = assembler;
         self.gap = None;
         Ok(RtpVvcBufferItem {
             rtp_header,
             unit: Box::new(unit),
             packet_sequences: None,
+            supplied_suffixes: None,
+            inherited_suffixes: None,
+            sdp_restart,
             config,
         })
     }
 
-    fn snapshot(&mut self, config: &VvcConfig) -> RtpResult<Option<Snapshot>> {
+    fn trace_suffixes(&mut self, item: &mut RtpVvcBufferItem, supplied: Vec<RtpVvcApsSource>) {
+        // At most one origin per APS slot. A picture activates previous
+        // suffixes before replacing them with its own, never the reverse.
+        self.suffix_sources.retain(|source| {
+            item.unit
+                .config()
+                .aps()
+                .iter()
+                .any(|set| source.selected_by(set))
+        });
+        if !self.suffix_sources.is_empty() {
+            item.inherited_suffixes = Some(Arc::from(self.suffix_sources.as_slice()));
+        }
+        if !supplied.is_empty() {
+            for source in &supplied {
+                self.suffix_sources.retain(|old| !old.same_slot(source));
+                self.suffix_sources.push(*source);
+            }
+            item.supplied_suffixes = Some(Arc::from(supplied));
+        }
+    }
+
+    fn snapshot(&mut self, config: &VvcConfig, sdp_restart: bool) -> RtpResult<Option<Snapshot>> {
         if let Some(previous) = &self.snapshot {
             if matches!(&previous.1, VideoConfig::Vvc(v) if v.as_ref() == config) {
                 return Ok(Some(previous.clone()));
             }
-        } else if self.initial.as_ref() == Some(config) {
+        } else if !sdp_restart && self.initial.as_ref() == Some(config) {
             // The adapter already emits the SDP configuration before the first AU.
             return Ok(None);
         }
@@ -389,6 +474,7 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
                     .map(VvcAccessUnitAssembler::with_config)
                     .unwrap_or_default();
                 self.snapshot = None;
+                self.suffix_sources.clear();
                 self.gap = None;
                 if let Receiver::Interleaved(order) = &mut self.receiver {
                     order.reset();
@@ -441,6 +527,9 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
             {
                 Ok(mut item) => {
                     item.packet_sequences = group.sources.map(Arc::from);
+                    if item.packet_sequences.is_some() {
+                        self.trace_suffixes(&mut item, group.suffixes);
+                    }
                     self.ready
                         .push(RtpBufferItem::Video(RtpBufferVideoItem::Vvc(item)));
                 }

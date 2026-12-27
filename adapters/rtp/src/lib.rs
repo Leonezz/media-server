@@ -500,7 +500,12 @@ pub fn extract_inband_video_config(
     let Some(snapshot) = snapshot else {
         return Ok(None);
     };
-    if previous == Some(snapshot.0.as_slice()) {
+    // An assembler reset breaks the old declaration's lifetime. A trusted
+    // SDP restart supplies its own active snapshot, including only the APS
+    // re-established by this access unit.
+    if previous == Some(snapshot.0.as_slice())
+        && !matches!(item, RtpBufferItem::Video(RtpBufferVideoItem::Vvc(vvc)) if vvc.sdp_restart)
+    {
         return Ok(None);
     }
     let (sig, config) = snapshot.into_owned();

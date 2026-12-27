@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{num::NonZeroUsize, ops::Range};
 
 use bytes::BytesMut;
 use codec_vvc::{VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcTemporalIdPlus1};
@@ -6,6 +6,7 @@ use wire_codec::{WireDecodeWith, WireEncode};
 
 use super::{
     VvcDonMode, VvcFragment, VvcRtpPacket, VvcRtpPayload, VvcSendMode, check_count, check_header,
+    interleaving::WindowUsage,
     packet::{DONL_BYTES, FU_OVERHEAD, MIN_AP_UNITS, SIZE_BYTES},
 };
 use crate::{
@@ -15,18 +16,66 @@ use crate::{
     payload_types::RTP_ENCODING_H266,
 };
 
+// With unique DONs and max-don-diff=1, one subsequent complete NAL
+// releases a marked AU. An unmarked AU can still acquire a suffix until
+// high - next > 1 in Window::ready. Three later complete NALs suffice
+// even when they span several short or partially handed-off AUs.
+const UNMARKED_LOOKAHEAD: usize = 3;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SendWindow([WindowUsage; UNMARKED_LOOKAHEAD]);
+
+impl SendWindow {
+    fn held_after(&self, completed: usize) -> WindowUsage {
+        self.0
+            .iter()
+            .skip(completed)
+            .copied()
+            .fold(WindowUsage::default(), WindowUsage::plus)
+    }
+
+    fn record(&mut self, usage: WindowUsage, marked: bool) {
+        let advance = usage.nalus.min(UNMARKED_LOOKAHEAD);
+        self.0.copy_within(advance.., 0);
+        self.0[UNMARKED_LOOKAHEAD - advance..].fill(WindowUsage::default());
+        // A ready marked group cannot pass an older unmarked one.
+        let slot = if marked {
+            self.0
+                .iter()
+                .rposition(|entry| entry.packets != 0)
+                .unwrap_or(0)
+        } else {
+            UNMARKED_LOOKAHEAD - 1
+        };
+        self.0[slot] = self.0[slot].plus(usage);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SendCursor {
     source: (u32, u8),
     next_don: u16,
     retained_bytes: usize,
+    window: SendWindow,
     // A partial transport handoff can leave any NAL from the AU buffered.
     cancel_bytes: usize,
 }
 
+// Both fields have already passed the local 8 MiB and 16384-NAL
+// limits. Do not keep a second copy of the built RTP payloads.
+struct PacketPrefix {
+    wire_bytes: u32,
+    nalus: u16,
+}
+
+pub(super) struct BuiltAu {
+    cursor: SendCursor,
+    prefixes: Vec<PacketPrefix>,
+}
+
 /// A mode-checked packetizer for AUs supplied in decoding order. Keep one
 /// instance per source to maintain the DON and de-packetization budget.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct VvcPacketizer {
     mode: VvcSendMode,
     initial_don: u16,
@@ -53,9 +102,30 @@ impl VvcPacketizer {
         self.mode
     }
 
-    pub(super) fn discard_built(&mut self) {
-        if let Some(cursor) = &mut self.cursor {
-            cursor.retained_bytes = cursor.cancel_bytes;
+    pub(super) fn discard_built(&mut self, aus: Vec<BuiltAu>, handed_off: NonZeroUsize) {
+        let mut last = handed_off.get() - 1;
+        for au in aus {
+            if last >= au.prefixes.len() {
+                last -= au.prefixes.len();
+                continue;
+            }
+            let prefix = &au.prefixes[last];
+            let handed_off = last + 1;
+            let mut cursor = au.cursor;
+            let marked = handed_off == au.prefixes.len();
+            cursor.window.record(
+                WindowUsage {
+                    packets: handed_off,
+                    wire_bytes: prefix.wire_bytes as usize,
+                    nalus: usize::from(prefix.nalus),
+                },
+                marked,
+            );
+            if !marked {
+                cursor.retained_bytes = cursor.cancel_bytes;
+            }
+            self.cursor = Some(cursor);
+            return;
         }
     }
 
@@ -88,6 +158,7 @@ impl VvcPacketizer {
             source,
             next_don: self.initial_don,
             retained_bytes: 0,
+            window: SendWindow::default(),
             cancel_bytes: 0,
         });
         cursor.cancel_bytes = cursor.retained_bytes;
@@ -121,6 +192,16 @@ impl VvcPacketizer {
         mtu: usize,
         units: &[VvcNalUnit],
     ) -> RtpResult<Vec<RtpTrivialPacket>> {
+        self.packetize_with_handoff(header, mtu, units, None)
+    }
+
+    pub(super) fn packetize_with_handoff(
+        &mut self,
+        header: &RtpHeader,
+        mtu: usize,
+        units: &[VvcNalUnit],
+        handoff: Option<&mut Vec<BuiltAu>>,
+    ) -> RtpResult<Vec<RtpTrivialPacket>> {
         if units.is_empty() {
             return Err(RtpError::EmptyPayload);
         }
@@ -147,13 +228,37 @@ impl VvcPacketizer {
         let overhead = if first_don.is_some() { DONL_BYTES } else { 0 };
         let mut packets = Vec::new();
         let mut budget = ReassemblyBudget::default();
+        let mut usage = WindowUsage::default();
+        let mut prefixes = Vec::new();
         let mut emit = |donl, payload| -> RtpResult<()> {
+            let completed = match &payload {
+                VvcRtpPayload::Aggregation(units) => units.len(),
+                VvcRtpPayload::Single(_) => 1,
+                VvcRtpPayload::Fragment(fu) => usize::from(fu.end),
+            };
             let payload = VvcRtpPacket { donl, payload }.encode_to_bytes()?;
             let mut h = header.clone();
             h.sequence_number = h.sequence_number.wrapping_add(packets.len() as u16);
             h.marker = false;
             let packet = RtpTrivialPacket::new(h, payload).with_padding(0);
             budget.admit(&packet)?;
+            if let Some(cursor) = &cursor {
+                // An AP (all members) or the last packet of an FU train
+                // must itself be admitted before it releases any group.
+                let held = cursor.window.held_after(usage.nalus);
+                usage = usage.plus(WindowUsage {
+                    packets: 1,
+                    wire_bytes: packet.encoded_len(),
+                    nalus: completed,
+                });
+                held.plus(usage).check()?;
+                if handoff.is_some() {
+                    prefixes.push(PacketPrefix {
+                        wire_bytes: usage.wire_bytes as u32,
+                        nalus: usage.nalus as u16,
+                    });
+                }
+            }
             packets.push(packet);
             Ok(())
         };
@@ -218,7 +323,26 @@ impl VvcPacketizer {
             last.header.marker = true;
         }
         if let Some(cursor) = &mut cursor {
+            // Always leave space for a following full-size single-NAL
+            // packet. A larger first AP or FU train is checked above.
+            let mut window = cursor.window;
+            window.record(usage, true);
+            window
+                .held_after(0)
+                .plus(WindowUsage {
+                    packets: 1,
+                    wire_bytes: mtu.min(u16::MAX as usize),
+                    nalus: 1,
+                })
+                .check()?;
             cursor.next_don = cursor.next_don.wrapping_add(units.len() as u16);
+            if let Some(handoff) = handoff {
+                handoff.push(BuiltAu {
+                    cursor: *cursor,
+                    prefixes,
+                });
+            }
+            cursor.window = window;
         }
         self.cursor = cursor;
         Ok(packets)
@@ -280,6 +404,7 @@ impl AccessUnit {
 
 struct PartialNal {
     header: VvcNaluHeader,
+    first_sequence: u16,
     timestamp: u32,
     donl: Option<u16>,
     data: BytesMut,
@@ -293,6 +418,15 @@ pub(super) struct Fragments(Option<PartialNal>);
 impl Fragments {
     pub(super) fn pending_timestamp(&self) -> Option<u32> {
         self.0.as_ref().map(|nal| nal.timestamp)
+    }
+
+    pub(super) fn pending_order(&self) -> Option<(u32, u16)> {
+        let nal = self.0.as_ref()?;
+        Some((nal.timestamp, nal.donl?))
+    }
+
+    pub(super) fn pending_sequence(&self) -> Option<u16> {
+        self.0.as_ref().map(|nal| nal.first_sequence)
     }
 
     pub(super) fn receive(
@@ -332,6 +466,7 @@ impl Fragments {
                     }
                     self.0 = Some(PartialNal {
                         header,
+                        first_sequence: h.sequence_number,
                         timestamp: h.timestamp,
                         donl,
                         data: BytesMut::from(fu.data.as_ref()),

@@ -8,6 +8,7 @@ mod parameters;
 mod transport;
 
 pub use binding::{RtpVvcBufferItem, RtpVvcPacketizer, RtpVvcSequencer};
+pub use interleaving::RtpVvcApsSource;
 pub use packet::{VvcDonMode, VvcFragment, VvcRtpPacket, VvcRtpPayload};
 pub use parameters::{RtpVvcFmtp, VvcInterleaving, VvcInteropConstraints, VvcSendMode};
 pub use transport::{VvcDepacketizer, VvcPacketizer};

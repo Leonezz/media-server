@@ -641,6 +641,250 @@ fn check_interleaved_vvc_end(bye: bool) {
     assert_eq!(pts, [0, 33_333_333, 66_666_666]);
 }
 
+fn vvc_trace_engine(now: Instant, diff: u16) -> RtspClientEngine {
+    play_engine_with_sdp(
+        now,
+        &format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=video\r\nt=0 0\r\n\
+         m=video 0 RTP/AVP 108\r\na=rtpmap:108 H266/90000\r\n\
+         a=fmtp:108 sprop-max-don-diff={diff};sprop-depack-buf-bytes=65536\r\n\
+         a=control:track1\r\n"
+        ),
+    )
+}
+
+fn vtm_nals() -> Vec<codec_vvc::VvcNalUnit> {
+    use wire_codec::WireDecode;
+    codec_vvc::VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
+        "../../../../analyzer/inputs/tests/vtm.vvc"
+    )))
+    .unwrap()
+    .units()
+    .iter()
+    .map(|r| r.nal.clone())
+    .collect()
+}
+
+fn vvc_trace_packet(
+    ssrc: u32,
+    seq: u16,
+    ts: u32,
+    marker: bool,
+    donl: Option<u16>,
+    payload: rtp_formats::codec::vvc::VvcRtpPayload,
+) -> Bytes {
+    use rtp_formats::{
+        codec::vvc::VvcRtpPacket, header::RtpHeaderBuilder, packet::RtpTrivialPacket,
+    };
+    let header = RtpHeaderBuilder::new(108.try_into().unwrap())
+        .ssrc(ssrc)
+        .sequence_number(seq)
+        .timestamp(ts)
+        .marker(marker)
+        .build();
+    let payload = VvcRtpPacket { donl, payload }.encode_to_bytes().unwrap();
+    RtpTrivialPacket::new(header, payload)
+        .encode_to_bytes()
+        .unwrap()
+}
+
+#[test]
+fn vvc_bye_batches_keep_lineage_when_a_new_ssrc_reuses_a_packet_key() {
+    use client_utils::tap::TapTransportKind;
+    use rtp_formats::codec::vvc::VvcRtpPayload;
+    let now = Instant::now();
+    let mut engine = vvc_trace_engine(now, 1024);
+    let key = VvcRtpPayload::Aggregation(vtm_nals()[..7].to_vec());
+    let packet = |ssrc, seq: u16| {
+        vvc_trace_packet(
+            ssrc,
+            seq,
+            u32::from(seq) * 3000,
+            true,
+            Some(seq * 7),
+            key.clone(),
+        )
+    };
+    let mut tap = MemoryTap::new();
+    for seq in 0..70 {
+        engine
+            .process_inbound_track_packet(now, 0, false, packet(123, seq), &mut tap)
+            .unwrap();
+    }
+    let bye = Bytes::from_static(&[
+        0x80, 201, 0, 1, 0, 0, 0, 123, 0x81, 202, 0, 2, 0, 0, 0, 123, 1, 1, b'x', 0, 0x81, 203, 0,
+        1, 0, 0, 0, 123,
+    ]);
+    engine
+        .process_inbound_track_packet(now, 0, true, bye, &mut tap)
+        .unwrap();
+    assert_eq!(engine.frames_received, 33);
+    engine
+        .process_inbound_track_packet(now, 0, false, packet(124, 65), &mut tap)
+        .unwrap();
+    assert!(!engine.finish_ingest(now, &mut tap));
+    assert!(engine.finish_ingest(now, &mut tap));
+    let mut packets = Vec::new();
+    let mut lineage = Vec::new();
+    for (_, event) in tap.snapshot() {
+        match event {
+            TapEvent::TransportUnit {
+                id,
+                kind: TapTransportKind::Rtp { .. },
+                ..
+            } => packets.push(id),
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                units,
+                missing_fragments,
+                ..
+            }) => {
+                assert_eq!(missing_fragments, 0);
+                assert_eq!(units.len(), 1);
+                lineage.push(units[0]);
+            }
+            TapEvent::Qos(TapQosEvent::SequenceGap { .. }) => {
+                panic!("gap across the SSRC boundary")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(packets.len(), 71);
+    // The out-of-band state resets at the handoff. The two configurations
+    // and their respective IDRs each point to their own source packet.
+    assert_eq!(lineage.len(), 73);
+    assert_eq!(lineage[0], packets[0]);
+    assert_eq!(lineage[1..71], packets[..70]);
+    assert_eq!(lineage[71..], [packets[70], packets[70]]);
+}
+
+#[test]
+fn vvc_reused_timestamp_and_wrapped_sequence_resolve_to_the_new_accepted_packet() {
+    use rtp_formats::codec::vvc::VvcRtpPayload;
+    let now = Instant::now();
+    let mut engine = vvc_trace_engine(now, 1);
+    let mut tap = MemoryTap::new();
+    let key = VvcRtpPayload::Aggregation(vtm_nals()[..7].to_vec());
+    for (i, (seq, ts)) in [
+        (0, 9000),
+        (1, 12000),
+        (22000, 15000),
+        (44000, 18000),
+        (0, 9000),
+        (1, 21000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let packet = vvc_trace_packet(123, seq, ts, true, Some(i as u16 * 7), key.clone());
+        engine
+            .process_inbound_track_packet(now, 0, false, packet.clone(), &mut tap)
+            .unwrap();
+        if i == 4 {
+            // This actual duplicate must not replace the newly accepted packet.
+            engine
+                .process_inbound_track_packet(now, 0, false, packet, &mut tap)
+                .unwrap();
+        }
+    }
+    assert!(engine.finish_ingest(now, &mut tap));
+    let mut packets = Vec::new();
+    let mut pictures = Vec::new();
+    for (_, event) in tap.snapshot() {
+        match event {
+            TapEvent::TransportUnit { id, .. } => packets.push(id),
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                units,
+                missing_fragments,
+                is_keyframe: true,
+                ..
+            }) => {
+                assert_eq!(missing_fragments, 0);
+                assert_eq!(units.len(), 1);
+                pictures.push(units[0]);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(packets.len(), 7);
+    assert_eq!(pictures, [packets[0], packets[4], packets[6]]);
+}
+
+#[test]
+fn vvc_configuration_includes_the_exact_previous_suffix_fu_train() {
+    use codec_vvc::VvcNaluType;
+    use rtp_formats::codec::vvc::{VvcFragment, VvcRtpPayload};
+    let now = Instant::now();
+    let mut engine = vvc_trace_engine(now, 64);
+    let mut tap = MemoryTap::new();
+    let nals = vtm_nals();
+    let suffix = |start| {
+        let nal = &nals[3];
+        let data = nal.payload();
+        let mid = data.len() / 2;
+        VvcRtpPayload::Fragment(VvcFragment {
+            start,
+            end: !start,
+            picture_end: false,
+            fu_type: VvcNaluType::SuffixApsNut,
+            layer_id: nal.header().nuh_layer_id,
+            tid: nal.header().nuh_temporal_id_plus1,
+            data: if start {
+                data.slice(..mid)
+            } else {
+                data.slice(mid..)
+            },
+        })
+    };
+    // The prefix AP and both FU fragments contribute to the IDR, but only
+    // the two fragments carry the suffix selected for the next picture.
+    for packet in [
+        vvc_trace_packet(
+            123,
+            65534,
+            100,
+            false,
+            Some(0),
+            VvcRtpPayload::Aggregation(nals[..7].to_vec()),
+        ),
+        vvc_trace_packet(123, 65535, 100, false, Some(7), suffix(true)),
+        vvc_trace_packet(123, 0, 100, true, None, suffix(false)),
+        vvc_trace_packet(
+            123,
+            1,
+            200,
+            true,
+            Some(8),
+            VvcRtpPayload::Aggregation(nals[7..10].to_vec()),
+        ),
+    ] {
+        engine
+            .process_inbound_track_packet(now, 0, false, packet, &mut tap)
+            .unwrap();
+    }
+    assert!(engine.finish_ingest(now, &mut tap));
+    let mut packets = Vec::new();
+    let mut lineage = Vec::new();
+    for (_, event) in tap.snapshot() {
+        match event {
+            TapEvent::TransportUnit { id, .. } => packets.push(id),
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                units,
+                missing_fragments,
+                ..
+            }) => {
+                assert_eq!(missing_fragments, 0);
+                lineage.push(units);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(packets.len(), 4);
+    assert_eq!(lineage.len(), 4);
+    assert_eq!(lineage[1].as_slice(), &packets[..3]);
+    assert_eq!(lineage[2].as_slice(), &packets[1..]);
+    assert_eq!(lineage[3].as_slice(), &packets[3..]);
+}
+
 #[test]
 fn interleaved_aac_retains_aggregate_lineage_until_release_or_eof() {
     use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};

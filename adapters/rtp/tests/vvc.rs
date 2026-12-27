@@ -323,6 +323,200 @@ fn slice_first_instances_round_trip_vtm_at_exact_peak_with_reordered_rtp() {
 }
 
 #[test]
+fn slice_first_rejects_aus_that_cannot_fit_the_local_receive_window() {
+    const MAX_PACKETS: usize = 8192;
+    let key = &pictures()[0];
+    let config = VideoConfig::from(key.config().clone());
+    let mode = VvcSendMode::slice_first(8 * 1024 * 1024).unwrap();
+    let params = RtpMediaParameters::from_video_config_with_vvc_mode(&config, mode).unwrap();
+    for (mtu, size) in [(MTU, 25), (1200, 8_320_000)] {
+        let sender = || {
+            RtpEgressTrackEngine::from_sdp(7, &params.rtpmap, params.fmtp.as_ref(), mtu).unwrap()
+        };
+        let mut reference = sender();
+        reference.begin_frame(picture(key, 0)).unwrap();
+        let plain = reference.take_batch(usize::MAX, usize::MAX).unwrap();
+        let count = if mtu == MTU {
+            MAX_PACKETS - plain.len()
+        } else {
+            1
+        };
+        // At MTU 48 each 25-byte FD_NUT needs its own packet. The larger
+        // case fits the payload budget but not the full RTP wire budget.
+        let mut data = vec![0xff; size];
+        *data.last_mut().unwrap() = 0x80;
+        let filler =
+            VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::FdNut), data.into()).unwrap();
+        let mut units = key.clone().into_nals();
+        units.extend(std::iter::repeat_n(filler, count));
+        let oversized = VvcAccessUnit::try_new(None, units).unwrap();
+        let mut tx = sender();
+        let err = tx.begin_frame(picture(&oversized, 0)).unwrap_err();
+        assert!(matches!(
+            find_source::<RtpError>(&err),
+            Some(RtpError::ReorderCapacity)
+        ));
+        assert!(!tx.has_pending());
+        tx.begin_frame(picture(key, 0)).unwrap();
+        let retried = tx.take_batch(usize::MAX, usize::MAX).unwrap();
+        assert_eq!(retried.len(), plain.len());
+        let first = &retried[0];
+        assert_eq!(
+            VvcRtpPacket::decode_with_exact(first.payload.clone(), VvcDonMode::Donl)
+                .unwrap()
+                .donl,
+            Some(first.header.sequence_number)
+        );
+    }
+}
+
+#[test]
+fn cancelled_unmarked_au_stays_charged_until_three_new_nals_complete() {
+    let key = &pictures()[0];
+    let spec = RtpTrackSpec::negotiated(
+        RtpVideoCodec::H266,
+        117,
+        90_000,
+        Some("sprop-max-don-diff=1;sprop-depack-buf-bytes=512"),
+    )
+    .unwrap();
+    let mut data = vec![0xff; 25];
+    *data.last_mut().unwrap() = 0x80;
+    let filler = VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::FdNut), data.into()).unwrap();
+    let mut units = key.clone().into_nals();
+    units.extend(std::iter::repeat_n(filler, 8177));
+    let large = VvcAccessUnit::try_new(None, units).unwrap();
+    let now = Instant::now();
+    // At MTU 48 the first three NALs of the retry occupy six packets
+    // (AUD, four SPS fragments, PPS). Until then the unmarked AU may
+    // still get its suffix. The admission limit is 8192 packets.
+    for cut in [8186, 8187, 8188, 8190] {
+        let mut tx = spec.packetizer(7, MTU).unwrap();
+        let mut rx = receiver(&spec);
+        tx.begin_frame(picture(&large, 0)).unwrap();
+        for count in [7, cut - 7] {
+            let batch = tx.take_batch(count, usize::MAX).unwrap();
+            assert_eq!(batch.len(), count);
+            for packet in batch {
+                assert!(!packet.header.marker);
+                let out = rx.push_rtp(now, packet).unwrap();
+                assert!(out.frames.is_empty() && out.rejected_packets.is_empty());
+            }
+        }
+        assert!(tx.has_pending());
+        tx.cancel_pending();
+        let retry = tx.begin_frame(picture(key, 1_000_000_000));
+        if cut > 8186 {
+            assert!(
+                matches!(
+                    find_source::<RtpError>(&retry.unwrap_err()),
+                    Some(RtpError::ReorderCapacity)
+                ),
+                "cut {cut}"
+            );
+            assert!(!tx.has_pending());
+            continue;
+        }
+        retry.unwrap();
+        let packets = tx.take_batch(usize::MAX, usize::MAX).unwrap();
+        assert_eq!(packets.len(), 14);
+        for (i, packet) in packets.into_iter().enumerate() {
+            let out = rx.push_rtp(now, packet).unwrap();
+            assert!(out.frames.is_empty());
+            if i == 5 {
+                assert!(matches!(
+                    out.rejected_packets.as_slice(),
+                    [(
+                        _,
+                        RtpError::IncompleteAccessUnit(ReassemblyError::MissingMarker { .. })
+                    )]
+                ));
+            } else {
+                assert!(out.rejected_packets.is_empty());
+            }
+        }
+        let tail = rx.finish();
+        assert!(tail.rejected_packets.is_empty() && !tail.more);
+        assert_eq!(tail.frames.len(), 2);
+        assert!(tail.frames[1].frame.is_video_key_frame());
+    }
+}
+
+#[test]
+fn cancelling_unsent_aus_preserves_committed_don_across_the_half_range() {
+    let key = &pictures()[0];
+    let spec = RtpTrackSpec::negotiated(
+        RtpVideoCodec::H266,
+        117,
+        90_000,
+        Some("sprop-max-don-diff=1;sprop-depack-buf-bytes=1048576"),
+    )
+    .unwrap();
+    let mut sender = spec.packetizer(7, 1200).unwrap();
+    let mut rx = receiver(&spec);
+    let now = Instant::now();
+    let filler = VvcNalUnit::try_new(
+        VvcNaluHeader::new(VvcNaluType::FdNut),
+        Bytes::from_static(&[0x80]),
+    )
+    .unwrap();
+    let mut last = None;
+    let mut videos = 0;
+    for (round, cancelled) in [0, 32767, 32768, 33000].into_iter().enumerate() {
+        // Each cancelled AU is well below the NAL limit. Together they
+        // cross the maximum unambiguous DON delta in both directions.
+        for i in 0..3 {
+            if cancelled == 0 {
+                break;
+            }
+            let count = cancelled / 3 + usize::from(i < cancelled % 3);
+            let mut nals = key.clone().into_nals();
+            nals.extend(std::iter::repeat_n(filler.clone(), count - nals.len()));
+            let unsent = VvcAccessUnit::try_new(None, nals).unwrap();
+            sender.begin_frame(picture(&unsent, 1_000_000_000)).unwrap();
+            assert!(matches!(
+                sender.take_batch(1, 1),
+                Err(RtpAdapterError::BatchTooSmall(_))
+            ));
+            sender.cancel_pending();
+        }
+        sender
+            .begin_frame(picture(key, round as u64 * 33_333_333))
+            .unwrap();
+        let packets = sender.take_batch(usize::MAX, usize::MAX).unwrap();
+        let seq = packets[0].header.sequence_number;
+        let don = VvcRtpPacket::decode_with_exact(packets[0].payload.clone(), VvcDonMode::Donl)
+            .unwrap()
+            .donl
+            .unwrap();
+        if let Some(expected) = last {
+            assert_eq!((seq, don), expected);
+        }
+        last = Some((
+            seq.wrapping_add(packets.len() as u16),
+            don.wrapping_add(key.units().len() as u16),
+        ));
+        for packet in packets {
+            let out = rx.push_rtp(now, packet).unwrap();
+            assert!(out.rejected_packets.is_empty());
+            videos += out
+                .frames
+                .iter()
+                .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+                .count();
+        }
+    }
+    let out = rx.finish();
+    assert!(out.rejected_packets.is_empty());
+    videos += out
+        .frames
+        .iter()
+        .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+        .count();
+    assert_eq!(videos, 4);
+}
+
+#[test]
 fn slice_first_partial_handoff_keeps_sequence_progress_and_refreshes_the_prefix() {
     let source = pictures();
     let spec = RtpTrackSpec::negotiated(
@@ -332,37 +526,57 @@ fn slice_first_partial_handoff_keeps_sequence_progress_and_refreshes_the_prefix(
         Some("sprop-max-don-diff=1;sprop-depack-buf-bytes=512"),
     )
     .unwrap();
-    let mut sender = spec.packetizer(7, MTU).unwrap();
-    sender.begin_frame(picture(&source[0], 0)).unwrap();
-    let first = sender.take_batch(1, MTU).unwrap().pop().unwrap();
-    assert!(!first.header.marker);
-    let first_don = VvcRtpPacket::decode_with_exact(first.payload, VvcDonMode::Donl)
-        .unwrap()
-        .donl
-        .unwrap();
-    sender.cancel_pending();
-    let retry = packetize(&mut sender, &source[0], 1_000_000_000);
-    let next = &retry[0];
-    assert_eq!(
-        next.header.sequence_number,
-        first.header.sequence_number.wrapping_add(1)
-    );
-    let next_don = VvcRtpPacket::decode_with_exact(next.payload.clone(), VvcDonMode::Donl)
-        .unwrap()
-        .donl
-        .unwrap();
-    assert_eq!(
-        next_don.wrapping_sub(first_don),
-        source[0].units().len() as u16
-    );
-    let mut rx = receiver(&spec);
-    for packet in retry {
-        let out = rx.push_rtp(Instant::now(), packet).unwrap();
-        assert!(out.rejected_packets.is_empty());
+    let now = Instant::now();
+    let don = |p: &RtpTrivialPacket| {
+        VvcRtpPacket::decode_with_exact(p.payload.clone(), VvcDonMode::Donl)
+            .unwrap()
+            .donl
+            .unwrap()
+    };
+    // Try every boundary, including a cancelled SPS, slice or suffix FU.
+    let total = packetize(&mut spec.packetizer(7, MTU).unwrap(), &source[0], 0).len();
+    assert_eq!(total, 14);
+    for cut in 1..total {
+        let mut sender = spec.packetizer(7, MTU).unwrap();
+        let mut rx = receiver(&spec);
+        sender.begin_frame(picture(&source[0], 0)).unwrap();
+        let prefix = sender.take_batch(cut, usize::MAX).unwrap();
+        assert!(prefix.iter().all(|p| !p.header.marker));
+        let first = prefix[0].header.sequence_number;
+        let first_don = don(&prefix[0]);
+        for packet in prefix {
+            let out = rx.push_rtp(now, packet).unwrap();
+            assert!(out.frames.is_empty() && out.rejected_packets.is_empty());
+        }
+        sender.cancel_pending();
+        let retry = packetize(&mut sender, &source[0], 1_000_000_000);
+        assert_eq!(
+            retry[0].header.sequence_number,
+            first.wrapping_add(cut as u16)
+        );
+        assert_eq!(
+            don(&retry[0]).wrapping_sub(first_don),
+            source[0].units().len() as u16
+        );
+        let ts = retry[0].header.timestamp;
+        let mut rejected = Vec::new();
+        for packet in retry {
+            let out = rx.push_rtp(now, packet).unwrap();
+            assert!(out.frames.is_empty());
+            rejected.extend(out.rejected_packets);
+        }
+        let tail = rx.finish();
+        rejected.extend(tail.rejected_packets);
+        assert!(
+            matches!(rejected.as_slice(), [(seq, RtpError::IncompleteAccessUnit(
+            ReassemblyError::MissingMarker { .. } | ReassemblyError::UnfinishedFragment { .. }
+        ))] if *seq == first),
+            "cut {cut}: {rejected:?}"
+        );
+        assert_eq!(tail.frames.len(), 2, "cut {cut}");
+        assert_eq!(tail.frames[1].rtp_timestamp, Some(ts));
+        assert!(tail.frames[1].frame.is_video_key_frame());
     }
-    let tail = rx.finish();
-    assert_eq!(tail.frames.len(), 2);
-    assert!(tail.frames[1].frame.is_video_key_frame());
 }
 
 #[test]
@@ -461,6 +675,68 @@ fn interleaved_sdp_bootstrap_preserves_nonmonotonic_presentation_times() {
         } else {
             assert_eq!(unit.as_ref(), &source[i]);
         }
+    }
+}
+
+#[test]
+fn sdp_restart_after_a_gap_redeclares_only_the_reassembled_picture_configuration() {
+    let source = pictures();
+    let cfg = source[0].config();
+    let mut params = RtpVvcFmtp::try_from(cfg).unwrap();
+    params.sprop_max_don_diff = Some(1);
+    params.sprop_depack_buf_bytes = Some(1024);
+    let spec =
+        RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, Some(&params.to_string()))
+            .unwrap();
+    let mut key = source[0].clone().into_nals();
+    key.retain(|n| n != cfg.sps() && n != cfg.pps());
+    let idr = |seq, ts, don, include_aps| {
+        let mut units = key.clone();
+        if !include_aps {
+            units.retain(|n| n.header().nal_unit_type != VvcNaluType::PrefixApsNut);
+        }
+        interleaved_packet(seq, ts, true, Some(don), VvcRtpPayload::Aggregation(units))
+    };
+    let now = Instant::now();
+    for include_aps in [true, false] {
+        let mut rx = receiver(&spec);
+        rx.enable_packet_lineage();
+        assert!(
+            rx.push_rtp(now, idr(1, 100, 0, true))
+                .unwrap()
+                .frames
+                .is_empty()
+        );
+        let first = rx.push_rtp(now, aggregate(2, 200, 5, &source[1])).unwrap();
+        assert_eq!(first.frames.len(), 2);
+        assert!(first.frames[0].frame.is_sequence_header());
+        for packet in [
+            idr(4, 400, 15, include_aps),
+            aggregate(5, 500, 20, &source[1]),
+        ] {
+            assert!(rx.push_rtp(now, packet).unwrap().frames.is_empty());
+        }
+        let restarted = rx.mark_abandoned(now, &[3]).unwrap();
+        let tail = rx.finish();
+        if !include_aps {
+            assert!(restarted.frames.is_empty() && tail.frames.is_empty());
+            assert!(!restarted.inband_config_updated);
+            assert!(!restarted.rejected_packets.is_empty());
+            continue;
+        }
+        assert_eq!(restarted.frames.len(), 2);
+        assert!(restarted.inband_config_updated);
+        assert!(
+            matches!(&restarted.frames[0].frame, MediaFrame::VideoConfig { config, .. }
+            if matches!(config.as_ref(), VideoConfig::Vvc(v) if v.as_ref() == cfg))
+        );
+        for item in &restarted.frames {
+            assert_eq!(item.packet_timestamp, Some(400));
+            assert_eq!(item.packet_sequences.as_deref(), Some([4].as_slice()));
+        }
+        assert_eq!(tail.frames.len(), 1);
+        assert!(!tail.inband_config_updated);
+        assert_eq!(tail.frames[0].rtp_timestamp, Some(500));
     }
 }
 
@@ -818,6 +1094,61 @@ fn interleaved_eof_rejects_unmarked_or_fragmented_tails_with_their_source_sequen
 }
 
 #[test]
+fn unfinished_interleaved_fu_blocks_later_dependencies_at_its_own_don() {
+    let source = pictures();
+    let now = Instant::now();
+    let trail = &source[1]
+        .units()
+        .iter()
+        .find(|(n, _)| n.header().nal_unit_type.is_vcl())
+        .unwrap()
+        .0;
+    for recover in [false, true] {
+        let mut rx = interleaved_receiver(100, 65536);
+        let mut packets = vec![
+            aggregate(40, 100, 0, &source[0]),
+            aggregate(41, 300, 10, &source[2]),
+        ];
+        if recover {
+            packets.push(aggregate(42, 400, 13, &source[0]));
+        }
+        let seq = if recover { 43 } else { 42 };
+        packets.push(interleaved_packet(
+            seq,
+            200,
+            false,
+            Some(7),
+            VvcRtpPayload::Fragment(VvcFragment {
+                start: true,
+                end: false,
+                picture_end: false,
+                fu_type: trail.header().nal_unit_type,
+                layer_id: trail.header().nuh_layer_id,
+                tid: trail.header().nuh_temporal_id_plus1,
+                data: trail.payload().slice(..10),
+            }),
+        ));
+        for packet in packets {
+            let out = rx.push_rtp(now, packet).unwrap();
+            assert!(out.frames.is_empty() && out.rejected_packets.is_empty());
+        }
+        let out = rx.finish();
+        let timestamps: Vec<_> = out
+            .frames
+            .iter()
+            .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+            .map(|f| f.rtp_timestamp.unwrap())
+            .collect();
+        assert_eq!(timestamps, if recover { vec![100, 400] } else { vec![100] });
+        assert!(matches!(out.rejected_packets.as_slice(), [
+            (s, RtpError::IncompleteAccessUnit(ReassemblyError::UnfinishedFragment { sequence, .. })),
+            (41, RtpError::IncompleteAccessUnit(ReassemblyError::RejectedPrefix { sequence: rejected }))
+        ] if *s == seq && *sequence == seq && *rejected == seq));
+        assert!(!out.more && rx.finish().frames.is_empty());
+    }
+}
+
+#[test]
 fn interleaved_eos_takes_effect_in_decoding_order_before_a_new_sequence() {
     let source = pictures();
     let mut rx = interleaved_receiver(20, 2048);
@@ -859,21 +1190,22 @@ fn interleaved_eos_takes_effect_in_decoding_order_before_a_new_sequence() {
     assert_eq!(pictures[1], (6000, &source[0]));
 }
 
+fn bye(ssrc: u32) -> rtp_formats::rtcp::compound_packet::RtcpCompoundPacket {
+    use rtp_formats::rtcp::{RtcpPacket, bye::RtcpByePacket, compound_packet::RtcpCompoundPacket};
+    RtcpCompoundPacket::builder()
+        .packet(RtcpPacket::Bye(
+            RtcpByePacket::builder()
+                .ssrc(99)
+                .ssrc(ssrc)
+                .build()
+                .unwrap(),
+        ))
+        .build_reduced()
+        .unwrap()
+}
+
 #[test]
 fn matching_bye_drains_once_in_batches_without_closing_the_track() {
-    use rtp_formats::rtcp::{RtcpPacket, bye::RtcpByePacket, compound_packet::RtcpCompoundPacket};
-    let bye = |ssrc| {
-        RtcpCompoundPacket::builder()
-            .packet(RtcpPacket::Bye(
-                RtcpByePacket::builder()
-                    .ssrc(99)
-                    .ssrc(ssrc)
-                    .build()
-                    .unwrap(),
-            ))
-            .build_reduced()
-            .unwrap()
-    };
     let key = &pictures()[0];
     let now = Instant::now();
     let mut rx = interleaved_receiver(1024, 64 * 1024);
@@ -908,6 +1240,62 @@ fn matching_bye_drains_once_in_batches_without_closing_the_track() {
     assert!(rx.on_rtcp_bye(now, &bye(7)).is_none());
     assert_eq!(rx.on_rtcp_bye(now, &bye(8)).unwrap().frames.len(), 2);
     assert!(rx.finish().frames.is_empty());
+}
+
+#[test]
+fn matching_bye_finishes_before_a_replacement_source_can_publish() {
+    let key = &pictures()[0];
+    let now = Instant::now();
+    for live in [false, true] {
+        let mut rx = interleaved_receiver(1024, 64 * 1024);
+        rx.enable_packet_lineage();
+        for seq in 0..70 {
+            let out = rx
+                .push_rtp(now, aggregate(seq, u32::from(seq) * 3000, seq * 7, key))
+                .unwrap();
+            assert!(out.frames.is_empty() && out.rejected_packets.is_empty());
+        }
+        let first = rx.on_rtcp_bye(now, &bye(7)).unwrap();
+        assert!(first.more);
+        assert_eq!(first.frames.len(), 33);
+        let mut frames = first.frames;
+        // Deliberately reuse both the sequence and timestamp of an old AU.
+        let mut replacement = aggregate(65, 65 * 3000, 0, key);
+        replacement.header.ssrc = 8;
+        let mut out = rx.push_rtp(now, replacement).unwrap();
+        assert_eq!(out.accepted_ssrc, Some(8));
+        loop {
+            assert!(out.frames.len() <= 33 && out.rejected_packets.is_empty());
+            frames.extend(out.frames);
+            if !out.more {
+                break;
+            }
+            out = if live {
+                assert_eq!(rx.poll_timeout(), Some(now));
+                rx.poll_watchdog(now).unwrap()
+            } else {
+                rx.finish()
+            };
+        }
+        if live {
+            frames.extend(rx.on_rtcp_bye(now, &bye(8)).unwrap().frames);
+        }
+        let video: Vec<_> = frames
+            .iter()
+            .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+            .collect();
+        assert_eq!(video.len(), 71);
+        for (i, f) in video[..70].iter().enumerate() {
+            assert_eq!(f.rtp_timestamp, Some(i as u32 * 3000));
+            assert_eq!(f.packet_sequences.as_deref(), Some([i as u16].as_slice()));
+        }
+        assert_eq!(video[70].rtp_timestamp, Some(65 * 3000));
+        assert_eq!(
+            video[70].frame.get_presentation_timestamp_ns(),
+            video[69].frame.get_presentation_timestamp_ns()
+        );
+        assert!(rx.finish().frames.is_empty());
+    }
 }
 
 #[test]
@@ -1502,10 +1890,11 @@ fn sdp_parameter_sets_can_bootstrap_an_idr_with_in_band_aps() {
         } else {
             rx.poll_watchdog(now + GAP).unwrap()
         };
-        assert!(out.rejected_packets.is_empty() && !out.inband_config_updated);
+        assert!(out.rejected_packets.is_empty() && out.inband_config_updated);
         assert!(rx.poll_timeout().is_none());
         let recovered = out.into_media_frames();
         let [
+            MediaFrame::VideoConfig { config, .. },
             MediaFrame::Video {
                 payload: VideoFrameUnit::Vvc { unit: refreshed },
                 ..
@@ -1514,9 +1903,11 @@ fn sdp_parameter_sets_can_bootstrap_an_idr_with_in_band_aps() {
         else {
             panic!()
         };
+        assert!(matches!(config.as_ref(), VideoConfig::Vvc(c) if c.as_ref() == cfg));
         assert_eq!(refreshed.config(), unit.config());
         assert!(refreshed.units().iter().map(|(nal, _)| nal).eq(&nals));
         assert!(!refreshed.follows(&unit.position()));
         assert_eq!(recovered[0].get_presentation_timestamp_ns(), 66_666_666);
+        assert_eq!(recovered[1].get_presentation_timestamp_ns(), 66_666_666);
     }
 }
