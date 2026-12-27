@@ -183,11 +183,11 @@ impl TryFrom<u8> for AudioChannel {
             return Ok(AUDIO_CHANNEL_INDEXES[value as usize]);
         }
 
-        if value == AudioChannel::Unused.into() {
+        if value == u8::from(AudioChannel::Unused) {
             return Ok(AudioChannel::Unused);
         }
 
-        if value == AudioChannel::Unknown.into() {
+        if value == u8::from(AudioChannel::Unknown) {
             return Ok(AudioChannel::Unknown);
         }
 
