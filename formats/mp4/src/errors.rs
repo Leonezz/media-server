@@ -2,6 +2,7 @@ use std::io;
 
 use thiserror::Error;
 
+#[cfg(feature = "av2")]
 use codec_av2::errors::Av2CodecError;
 use wire_codec::WireCodecError;
 use yams_diagnostics::{Diagnostic, Reason, reason};
@@ -16,9 +17,11 @@ pub enum Mp4FormatError {
     #[error("wire codec error: {0}")]
     Wire(#[from] WireCodecError),
 
+    #[cfg(feature = "av2")]
     #[error("invalid au2C capability: {0}")]
     Av2Capability(#[source] Av2CodecError),
 
+    #[cfg(feature = "av2")]
     #[error("AV2 OBU {index} at byte {offset} in {box_type}: {source}")]
     Av2Obu {
         box_type: FourCC,
@@ -84,7 +87,9 @@ impl Diagnostic for Mp4FormatError {
         Some(match *self {
             Self::Io(ref error) => return error.diagnostic(),
             Self::Wire(ref error) => return error.diagnostic(),
+            #[cfg(feature = "av2")]
             Self::Av2Capability(_) => reason!("mp4.av2_capability"),
+            #[cfg(feature = "av2")]
             Self::Av2Obu {
                 box_type,
                 index,

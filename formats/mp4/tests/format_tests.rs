@@ -863,9 +863,18 @@ fn check_damaged_av2_vvc_slots(mut movie: MovieBox) {
         original.clone(),
     ]);
     let bytes = movie.encode_to_bytes().unwrap();
+    // A minimal build skips the opaque AV2 entries, but still diagnoses
+    // the following VVC entry with the wrong child box.
+    let error = MovieBox::decode_exact(bytes.clone()).unwrap_err();
+    #[cfg(feature = "av2")]
+    assert!(matches!(error, Mp4FormatError::Av2Obu { .. }));
+    #[cfg(not(feature = "av2"))]
     assert!(matches!(
-        MovieBox::decode_exact(bytes.clone()),
-        Err(Mp4FormatError::Av2Obu { .. })
+        error,
+        Mp4FormatError::MissingRequiredBox {
+            child: FourCC::VVCC,
+            ..
+        }
     ));
     let plain = MovieInventory::read(bytes.clone()).unwrap();
     let traced = MovieInventory::inspect(bytes.clone()).parsed.unwrap();
@@ -875,6 +884,7 @@ fn check_damaged_av2_vvc_slots(mut movie: MovieBox) {
         let descriptions = &inventory.movie.tracks[0].mdia.minf.stbl.stsd.entries;
         assert_eq!(extents.len(), 5);
         assert_eq!(descriptions.len(), extents.len());
+        #[cfg(feature = "av2")]
         assert!(matches!(
             extents[1].error,
             Some(Mp4FormatError::Av2Obu { offset: 2, .. })
@@ -886,6 +896,7 @@ fn check_damaged_av2_vvc_slots(mut movie: MovieBox) {
                 ..
             })
         ));
+        #[cfg(feature = "av2")]
         assert!(matches!(
             extents[3].error,
             Some(Mp4FormatError::UnsupportedVersion {
@@ -893,6 +904,8 @@ fn check_damaged_av2_vvc_slots(mut movie: MovieBox) {
                 version: 1
             })
         ));
+        #[cfg(not(feature = "av2"))]
+        assert!(extents[1].error.is_none() && extents[3].error.is_none());
         for index in 1..=3 {
             let SampleEntry::Unknown {
                 payload, format, ..

@@ -9,8 +9,12 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+default = ["av2"]
+av2 = ["dep:codec-av2"]
+
 [dependencies]
-codec-av2 = { workspace = true }
+codec-av2 = { workspace = true, optional = true }
 media-standards = { workspace = true }
 yams-diagnostics = { workspace = true }
 bytes = { workspace = true }

@@ -1,9 +1,11 @@
 use std::borrow::Cow;
 
+#[cfg(feature = "av2")]
 mod av2;
 mod prores;
 mod wave;
 
+#[cfg(feature = "av2")]
 pub use av2::{
     Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
     CmafAv2Sequence, InBandAv2CodecConfigurationBox, OutOfBandAv2CodecConfigurationBox,
@@ -914,13 +916,13 @@ impl VvcSampleEntryKind {
     reference(spec = media_standards::MP4RA_CODECS_20261227, role = informative),
     doc = "VVC configuration box payload in its entirety. No decoder record layout is inferred."
 )]
-#[wire_scope(
+#[cfg_attr(feature = "av2", wire_scope(
     pixi,
     direct_only,
     spec = media_standards::AV2_ISOBMFF_20261221,
     semantics = "3.2.3.2",
     doc = "Pixel information for the first embedded layer of the first extended layer."
-)]
+))]
 #[wire_scope(
     pasp,
     direct_only,
@@ -1073,6 +1075,7 @@ pub enum SampleEntry {
         btrt: Option<BitRateBox>,
         visual_ext: VisualSampleExtensions,
     },
+    #[cfg(feature = "av2")]
     Av2 {
         visual: VisualSampleEntryHeader,
         /// Determines both the sample entry and its required direct child.
@@ -1243,6 +1246,7 @@ impl SampleEntry {
                 visual_ext,
             });
         }
+        #[cfg(feature = "av2")]
         if let Some(kind) = Av2SampleEntryKind::from_fourcc(format) {
             let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
             let mut children = VisualChildren::default();
@@ -1585,13 +1589,14 @@ impl SampleEntry {
             | Self::Hevc { visual, .. }
             | Self::Vvc { visual, .. }
             | Self::Av1 { visual, .. }
-            | Self::Av2 { visual, .. }
             | Self::Vp8 { visual, .. }
             | Self::Vp9 { visual, .. }
             | Self::Encrypted {
                 visual: Some(visual),
                 ..
             } => visual.data_reference_index,
+            #[cfg(feature = "av2")]
+            Self::Av2 { visual, .. } => visual.data_reference_index,
             Self::Mp4a { audio, .. }
             | Self::Opus { audio, .. }
             | Self::Ac3 { audio, .. }
@@ -1622,6 +1627,7 @@ impl SampleEntry {
             Self::Hevc { hvcc, .. } => Some(hvcc),
             Self::Vvc { vvcc, .. } => Some(vvcc),
             Self::Av1 { av1c, .. } => Some(av1c),
+            #[cfg(feature = "av2")]
             Self::Av2 { config, .. } => Some(config.as_bytes()),
             Self::Vp8 { vpcc, .. } | Self::Vp9 { vpcc, .. } => Some(vpcc),
             Self::Mp4a { esds, .. } => esds
@@ -1645,6 +1651,7 @@ impl SampleEntry {
             Self::Hevc { kind, .. } => kind.fourcc(),
             Self::Vvc { kind, .. } => kind.fourcc(),
             Self::Av1 { .. } => FourCC::AV01,
+            #[cfg(feature = "av2")]
             Self::Av2 { config, .. } => config.kind().fourcc(),
             Self::Vp8 { .. } => FourCC::VP08,
             Self::Vp9 { .. } => FourCC::VP09,
@@ -1748,6 +1755,7 @@ impl SampleEntry {
                 btrt,
                 visual_ext,
             )?,
+            #[cfg(feature = "av2")]
             Self::Av2 {
                 visual,
                 config,
@@ -2286,6 +2294,7 @@ fn extract_visual_children<C: ByteCursor>(
 
 enum VisualEntry<'a> {
     Record(FourCC),
+    #[cfg(feature = "av2")]
     Av2(Av2SampleEntryKind),
     QuickTime(&'a mut QuickTimeImageDescription),
 }
@@ -2293,7 +2302,9 @@ enum VisualEntry<'a> {
 #[derive(Default)]
 struct VisualChildren {
     record: Option<Bytes>,
+    #[cfg(feature = "av2")]
     av2: Option<Av2CodecConfiguration>,
+    #[cfg(feature = "av2")]
     pixi: Option<Av2PixelInformationBox>,
     additional_colr: Vec<ColourInformationBox>,
     pasp: Option<PixelAspectRatioBox>,
@@ -2348,10 +2359,11 @@ impl VisualChildren {
             matches!(entry, VisualEntry::QuickTime(_)).then_some((parent, f.terminator));
         // Check the original type field while the header is still in scope,
         // including for a large-size box whose size follows the FourCC.
-        let required = match entry {
-            VisualEntry::Av2(kind) => Some(kind.config_fourcc()),
-            VisualEntry::Record(FourCC::VVCC) => Some(FourCC::VVCC),
-            _ => None,
+        let (required, is_av2) = match entry {
+            #[cfg(feature = "av2")]
+            VisualEntry::Av2(kind) => (Some(kind.config_fourcc()), true),
+            VisualEntry::Record(FourCC::VVCC) => (Some(FourCC::VVCC), false),
+            _ => (None, false),
         };
         let mut seen_config = false;
         let mut seen_pixi = false;
@@ -2372,7 +2384,7 @@ impl VisualChildren {
                 }
                 let duplicate = if t == expected {
                     std::mem::replace(&mut seen_config, true)
-                } else if expected != FourCC::VVCC && t == FourCC::PIXI {
+                } else if is_av2 && t == FourCC::PIXI {
                     std::mem::replace(&mut seen_pixi, true)
                 } else {
                     false
@@ -2388,14 +2400,18 @@ impl VisualChildren {
             },
             |hdr, sub, _| {
                 let t = hdr.box_type;
-                if let VisualEntry::Av2(kind) = &entry
-                    && t == kind.config_fourcc()
-                {
-                    self.av2 = Some(Av2CodecConfiguration::decode_wire_with(sub, *kind)?);
-                } else if t == FourCC::PIXI && matches!(entry, VisualEntry::Av2(_)) {
-                    self.pixi = Some(sub.scope(f.pixi, Av2PixelInformationBox::decode_wire)?);
-                    finish_exact_sub(sub)?;
-                } else if let VisualEntry::Record(kind) = &entry
+                #[cfg(feature = "av2")]
+                if let VisualEntry::Av2(kind) = &entry {
+                    if t == kind.config_fourcc() {
+                        self.av2 = Some(Av2CodecConfiguration::decode_wire_with(sub, *kind)?);
+                        return Ok(());
+                    }
+                    if t == FourCC::PIXI {
+                        self.pixi = Some(sub.scope(f.pixi, Av2PixelInformationBox::decode_wire)?);
+                        return finish_exact_sub(sub);
+                    }
+                }
+                if let VisualEntry::Record(kind) = &entry
                     && t == *kind
                     && self.record.is_none()
                 {
@@ -2413,9 +2429,7 @@ impl VisualChildren {
                     let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
                     finish_exact_sub(sub)?;
                     self.btrt = Some(parsed);
-                } else if t == FourCC::COLR
-                    && (self.visual_ext.colr.is_none() || matches!(entry, VisualEntry::Av2(_)))
-                {
+                } else if t == FourCC::COLR && (self.visual_ext.colr.is_none() || is_av2) {
                     self.read_colr(sub, parent)?;
                 } else if t == FourCC::CLAP && self.visual_ext.clap.is_none() {
                     let parsed = sub.scope(f.clap, CleanApertureBox::decode_wire)?;

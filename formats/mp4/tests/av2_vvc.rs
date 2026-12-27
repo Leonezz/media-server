@@ -1,35 +1,46 @@
 //! Independent ISO box layouts and an SVT-AV2 v0.1 IVF frame body. The
 //! encoder fixture consists of a delimiter, a sequence and one 64x64 CLK.
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+#[cfg(feature = "av2")]
+use bytes::BytesMut;
+#[cfg(feature = "av2")]
 use codec_av2::{
     assembly::Av2TemporalAssembler,
     obu::{Av2ObuStream, Av2ObuType},
     seq::{Av2BitDepth, Av2ChromaFormat, Av2Level, Av2Profile},
 };
+#[cfg(feature = "av2")]
+use mp4_formats::boxes::{
+    Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample,
+    Av2SampleEntryKind::{self, Au02, Av02},
+    CmafAv2Sequence, ColourType, InBandAv2CodecConfigurationBox, OutOfBandAv2CodecConfigurationBox,
+    PixelChannelId,
+};
 use mp4_formats::{
     box_type::BoxType,
-    boxes::{
-        Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample,
-        Av2SampleEntryKind::{self, Au02, Av02},
-        CmafAv2Sequence, ColourType, InBandAv2CodecConfigurationBox,
-        OutOfBandAv2CodecConfigurationBox, PixelChannelId, SampleDescriptionBox, SampleEntry,
-        VvcSampleEntryKind,
-    },
+    boxes::{SampleDescriptionBox, SampleEntry, VvcSampleEntryKind},
     errors::Mp4FormatError,
     fourcc::FourCC,
 };
 use wire_codec::{
-    BitHit, BitPos, ByteReader, ByteWriter, NodeStatus, SyntaxTree, SyntaxValue, WireCodecError,
-    WireDecode, WireDecodeWith, WireEncode, WireInspect, WireInspectWith,
+    BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireDecode, WireEncode, WireInspect,
 };
+#[cfg(feature = "av2")]
+use wire_codec::{ByteReader, ByteWriter, WireCodecError, WireDecodeWith, WireInspectWith};
 
+#[cfg(feature = "av2")]
 const GRAY: &[u8] = include_bytes!("../../../codec/av2/tests/data/gray.obu");
+#[cfg(feature = "av2")]
 const PIXI: &[u8] = &[0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x62, 0x20, 0x82, 0x20];
+#[cfg(feature = "av2")]
 const NCLX: &[u8] = b"nclx\0\x02\0\x02\0\x02\0";
+#[cfg(feature = "av2")]
 const LCR: &[u8] = &[2, 0x40, 0x80];
+#[cfg(feature = "av2")]
 const MSDO: &[u8] = &[8, 0x50, 4, 0x24, 0x40, 0, 2, 0x42, 0x70];
 
+#[cfg(feature = "av2")]
 fn av2c() -> Bytes {
     Bytes::from([&[0, 0][..], &GRAY[2..24]].concat())
 }
@@ -208,6 +219,40 @@ fn registered_vvc_entries_bound_the_opaque_record_even_with_an_extended_size() {
     }
 }
 
+#[cfg(not(feature = "av2"))]
+#[test]
+fn av2_entries_round_trip_as_opaque_descriptions_without_codec_support() {
+    for (code, child) in [(b"av02", b"av2C"), (b"au02", b"au2C")] {
+        let input = description(code, &[(child, &[0, 0]), (b"pixi", &[1, 2, 3])]);
+        let report = SampleDescriptionBox::inspect_bytes(input.clone());
+        let parsed = report.parsed.unwrap();
+        assert_eq!(
+            parsed,
+            SampleDescriptionBox::decode_exact(input.clone()).unwrap()
+        );
+        let [entry @ SampleEntry::Unknown { payload, .. }] = parsed.entries.as_slice() else {
+            panic!("AV2 must stay opaque without the av2 feature");
+        };
+        assert_eq!(entry.format(), FourCC::new(*code));
+        assert_eq!(entry.data_reference_index(), 1);
+        assert!(entry.decoder_record().is_none());
+        assert_eq!(payload, &input[16..]);
+        assert_eq!(parsed.encode_to_bytes().unwrap(), input);
+        coverage(&report.tree, input.len());
+        field(
+            &report.tree,
+            "entries[0].box_payload.unknown_payload",
+            24 * 8,
+            (input.len() - 24) * 8,
+            SyntaxValue::BytesRange {
+                start: 24,
+                len: (input.len() - 24) as u32,
+            },
+        );
+    }
+}
+
+#[cfg(feature = "av2")]
 #[test]
 fn av02_inspects_nested_annex_b_and_both_pixel_arrays_at_physical_offsets() {
     let record = av2c();
@@ -322,6 +367,7 @@ fn av02_inspects_nested_annex_b_and_both_pixel_arrays_at_physical_offsets() {
     assert_ne!(CmafAv2Sequence::from(seq), CmafAv2Sequence::from(&other));
 }
 
+#[cfg(feature = "av2")]
 #[test]
 fn au02_packed_limits_preserve_ignored_input_bits_but_clear_them_on_write() {
     // Version 0, unused 1, Main 4:4:4 IP1, level 5.1, High.
@@ -383,9 +429,12 @@ fn au02_packed_limits_preserve_ignored_input_bits_but_clear_them_on_write() {
 
 #[test]
 fn paired_direct_children_are_mandatory_and_cannot_borrow_a_sibling() {
+    #[cfg(feature = "av2")]
     let record = av2c();
     for (entry, config, data, wrong) in [
+        #[cfg(feature = "av2")]
         (b"av02", b"av2C", &record[..], b"au2C"),
+        #[cfg(feature = "av2")]
         (b"au02", b"au2C", &[0, 0][..], b"av2C"),
         (b"vvc1", b"vvcC", &[0xfe][..], b"av2C"),
         (b"vvi1", b"vvcC", &[0xef][..], b"au2C"),
@@ -421,6 +470,12 @@ fn paired_direct_children_are_mandatory_and_cannot_borrow_a_sibling() {
             matches!(rejected(too_big.into()), Mp4FormatError::BoxTruncated { box_type, .. } if box_type == expected)
         );
     }
+}
+
+#[cfg(feature = "av2")]
+#[test]
+fn av2_configuration_stays_within_its_box() {
+    let record = av2c();
     // The OBU cannot continue into the following pixi header.
     let short = description(b"av02", &[(b"av2C", &record[..23]), (b"pixi", PIXI)]);
     assert!(matches!(
@@ -471,6 +526,7 @@ fn paired_direct_children_are_mandatory_and_cannot_borrow_a_sibling() {
     }
 }
 
+#[cfg(feature = "av2")]
 #[test]
 fn av2c_count_is_minus_one_and_metadata_eligibility_depends_on_layer_and_suffix() {
     let mut max = vec![0, 255];
@@ -558,6 +614,7 @@ fn av2c_count_is_minus_one_and_metadata_eligibility_depends_on_layer_and_suffix(
     }
 }
 
+#[cfg(feature = "av2")]
 fn config(kind: Av2SampleEntryKind) -> Av2CodecConfiguration {
     let payload = match kind {
         Av02 => av2c(),
@@ -566,6 +623,7 @@ fn config(kind: Av2SampleEntryKind) -> Av2CodecConfiguration {
     Av2CodecConfiguration::decode_with_exact(payload, kind).unwrap()
 }
 
+#[cfg(feature = "av2")]
 #[test]
 fn external_assembly_uses_physical_configuration_and_sample_domains() {
     for (kind, data, seq_start) in [(Av02, &GRAY[24..], 104), (Au02, &GRAY[2..], 900)] {
@@ -589,6 +647,7 @@ fn external_assembly_uses_physical_configuration_and_sample_domains() {
     }
 }
 
+#[cfg(feature = "av2")]
 #[test]
 fn sample_boundaries_are_implicit_and_sample_copies_use_obu_identity() {
     for (kind, input) in [(Av02, &GRAY[24..]), (Av02, &GRAY[2..]), (Au02, &GRAY[2..])] {
@@ -669,6 +728,7 @@ fn sample_boundaries_are_implicit_and_sample_copies_use_obu_identity() {
     ));
 }
 
+#[cfg(feature = "av2")]
 #[test]
 fn au2c_checks_profile_features_level_and_tier_independently() {
     let data = [MSDO, &GRAY[2..]].concat();
@@ -686,6 +746,7 @@ fn au2c_checks_profile_features_level_and_tier_independently() {
     }
 }
 
+#[cfg(feature = "av2")]
 #[test]
 fn av2_first_colour_uses_the_full_resolution_grid_in_yuv420() {
     let config = config(Av02);
@@ -746,6 +807,7 @@ fn av2_first_colour_uses_the_full_resolution_grid_in_yuv420() {
     }
 }
 
+#[cfg(feature = "av2")]
 #[test]
 fn extended_pixi_flags_labels_matching_and_atomic_write() {
     let labelled = [0, 0, 0, 1, 1, 10, 0x23, 0x12, b'Y', 0];
@@ -833,6 +895,7 @@ fn extended_pixi_flags_labels_matching_and_atomic_write() {
     assert_eq!(&buf[..], b"prefix");
 }
 
+#[cfg(feature = "av2")]
 #[test]
 fn av2_preserves_icc_alongside_the_direct_nclx_description() {
     let icc = b"prof\x19\x80";
@@ -878,6 +941,7 @@ fn av2_preserves_icc_alongside_the_direct_nclx_description() {
     );
 }
 
+#[cfg(feature = "av2")]
 #[test]
 fn av2_inspection_budget_does_not_change_acceptance_or_hide_a_late_error() {
     let config = config(Au02);
