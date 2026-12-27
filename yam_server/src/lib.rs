@@ -208,6 +208,7 @@ fn withdraw(info: &mut ServerProtocolsInfo) {
     info.rtsps.enabled = false;
     info.webrtc_udp.enabled = false;
     info.moq.enabled = false;
+    info.moq.object_relay_port = None;
     info.moq.cert_sha256_hashes.clear();
     info.srt.enabled = false;
     info.rist.enabled = false;
@@ -354,10 +355,11 @@ impl Application {
                 .prepare(&startup)
                 .await
                 .map_err(|error| AppError::service("MoQ", "prepare", error))?;
-            config.check_relay_listener(RelayListener::Moq(SocketAddr::new(
+            config.check_moq_listeners(
                 cfg.address,
                 server.bound_port(),
-            )))?;
+                server.object_relay_port(),
+            )?;
             Some(server)
         } else {
             None
@@ -446,6 +448,7 @@ impl Application {
                 port: moq
                     .as_ref()
                     .map_or(config.moq_server.config.port, |s| s.bound_port()),
+                object_relay_port: moq.as_ref().and_then(|s| s.object_relay_port()),
                 webtransport_path: config.moq_server.config.webtransport_path,
                 cert_sha256_hashes: hashes
                     .as_ref()
@@ -977,6 +980,7 @@ mod tests {
             "YAM_ACCESS_MODE" => Some("local-development".into()),
             "YAM_MOQ_ENABLE" | "YAM_WEBRTC_ENABLE" => Some("true".into()),
             "YAM_WEBRTC_CANDIDATE_IPS" => Some(LOCAL.into()),
+            "YAM_MOQ_OBJECT_RELAY_PORT" => None,
             _ if key.ends_with("_ADDRESS") => Some(LOCAL.into()),
             _ if key.ends_with("_PORT") => Some("0".into()),
             _ => None,
@@ -1076,6 +1080,7 @@ mod tests {
         let reader = state.await.unwrap();
         assert_eq!(reader.server().unwrap().state.value, ServerState::Ready);
         assert!(info.borrow().http.enabled);
+        assert_eq!(info.borrow().moq.object_relay_port, None);
         drop(app);
         assert!(reader.server().is_none());
         assert!(!info.borrow().http.enabled);
@@ -1797,7 +1802,13 @@ mod tests {
     #[tokio::test]
     async fn ephemeral_endpoints_are_ready_and_shutdown_releases_sessions_and_listeners() {
         let hub = ObservabilityHub::with_defaults();
-        let app = Application::start(local_config(), hub).await.unwrap();
+        let mut config = local_config();
+        config.moq_server.config.object_relay_port = Some(0);
+        let (sender, reader) = tokio::sync::oneshot::channel();
+        let app = Application::start(config.with_state_reader(sender), hub)
+            .await
+            .unwrap();
+        let reader = reader.await.unwrap();
         let state = app.discovery.subscribe();
         let actual = state.borrow().clone();
         let port = actual.http.port;
@@ -1813,12 +1824,34 @@ mod tests {
             assert!(endpoint.enabled && endpoint.port > 0);
         }
         assert!(info.moq.enabled && info.moq.port > 0);
+        let relay_port = info.moq.object_relay_port.unwrap();
+        assert_ne!(relay_port, 0);
+        assert_ne!(relay_port, info.moq.port);
+        assert_eq!(actual.moq.object_relay_port, Some(relay_port));
+        assert!(
+            reader
+                .server()
+                .unwrap()
+                .listeners
+                .iter()
+                .any(
+                    |entry| entry.protocol == media_events::ListenerProtocol::MoqObjectRelayUdp
+                        && entry.port.get() == relay_port
+                )
+        );
+        node_http::assert_moq_listeners(port, info.moq.port, relay_port).await;
+        let response = request(port, "GET /rest/v1/moq-endpoint").await;
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let public: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(public["port"], info.moq.port);
+        assert!(public.get("object_relay_port").is_none());
         assert!(
             UdpSocket::bind((LOCAL, info.webrtc_udp.port))
                 .await
                 .is_err()
         );
         assert!(UdpSocket::bind((LOCAL, info.moq.port)).await.is_err());
+        assert!(UdpSocket::bind((LOCAL, relay_port)).await.is_err());
 
         let mut rtmp = TcpStream::connect((LOCAL, info.rtmp.port)).await.unwrap();
         let mut rtsp = TcpStream::connect((LOCAL, info.rtsp.port)).await.unwrap();
@@ -1838,6 +1871,8 @@ mod tests {
             .unwrap();
         assert!(!state.borrow().webrtc_udp.enabled);
         assert!(!state.borrow().http.enabled);
+        assert_eq!(state.borrow().moq.object_relay_port, None);
+        assert!(reader.server().unwrap().listeners.is_empty());
 
         for conn in [&mut rtmp, &mut rtsp, &mut sse] {
             let result = timeout(Duration::from_secs(1), conn.read_to_end(&mut Vec::new()))
@@ -1848,7 +1883,7 @@ mod tests {
         for port in [port, info.rtmp.port, info.rtsp.port] {
             TcpListener::bind((LOCAL, port)).await.unwrap();
         }
-        for port in [info.webrtc_udp.port, info.moq.port] {
+        for port in [info.webrtc_udp.port, info.moq.port, relay_port] {
             UdpSocket::bind((LOCAL, port)).await.unwrap();
         }
     }
@@ -1881,20 +1916,24 @@ mod tests {
     async fn failed_webrtc_preparation_releases_moq_and_tcp_endpoints() {
         let occupied = UdpSocket::bind((LOCAL, 0)).await.unwrap();
         let moq = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        let relay = UdpSocket::bind((LOCAL, 0)).await.unwrap();
         let http = TcpListener::bind((LOCAL, 0)).await.unwrap();
         let moq_addr = moq.local_addr().unwrap();
+        let relay_addr = relay.local_addr().unwrap();
         let http_addr = http.local_addr().unwrap();
         let mut config = local_config();
         config.webrtc_server.config.port = occupied.local_addr().unwrap().port();
         config.moq_server.config.port = moq_addr.port();
+        config.moq_server.config.object_relay_port = Some(relay_addr.port());
         config.http_server.config = http_addr;
-        drop((moq, http));
+        drop((moq, relay, http));
 
         assert!(matches!(
             Application::start(config, ObservabilityHub::noop()).await,
             Err(AppError::Service { name: "WebRTC", .. })
         ));
         UdpSocket::bind(moq_addr).await.unwrap();
+        UdpSocket::bind(relay_addr).await.unwrap();
         TcpListener::bind(http_addr).await.unwrap();
     }
 

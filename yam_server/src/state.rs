@@ -107,6 +107,7 @@ pub(super) fn listeners(info: &ServerProtocolsInfo) -> Arc<[Listener]> {
             info.webrtc_udp.enabled.then_some(info.webrtc_udp.port),
         ),
         (MoqUdp, info.moq.enabled.then_some(info.moq.port)),
+        (MoqObjectRelayUdp, info.moq.object_relay_port),
         (SrtUdp, info.srt.enabled.then_some(info.srt.port)),
         (RistUdp, info.rist.enabled.then_some(info.rist.port)),
         (
@@ -136,6 +137,7 @@ pub(super) fn announcement(listener: &Listener) -> String {
         Rtsps => "RTSPS",
         WebRtcUdp => "WebRTC UDP",
         MoqUdp => "MoQ UDP",
+        MoqObjectRelayUdp => "MoQ Object Relay UDP",
         SrtUdp => "SRT UDP",
         RistUdp => "RIST UDP",
         Gb28181Sip => "GB28181 SIP",

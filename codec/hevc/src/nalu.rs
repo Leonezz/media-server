@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, num::NonZeroU8};
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError,
     WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema, ebsp::unescape_ebsp_to_rbsp,
@@ -126,11 +126,6 @@ impl HevcNaluType {
     /// Extract the type even when a truncated NAL lacks its second header byte.
     pub const fn from_header_byte(first: u8) -> Self {
         Self::from_6bits(first >> 1)
-    }
-
-    /// Match a parameter-set prefix before a second NAL header byte is available.
-    pub const fn is_parameter_set_header(first: u8) -> bool {
-        first & 0x80 == 0 && Self::from_header_byte(first).is_parameter_set()
     }
 
     pub const fn from_6bits(val: u8) -> Self {
@@ -423,7 +418,7 @@ impl HevcNaluHeader {
 
     pub fn from_bytes(bytes: [u8; 2]) -> HevcCodecResult<Self> {
         let word = u16::from_be_bytes(bytes);
-        if (word & 0x8000) != 0 {
+        if codec_h26x::forbidden_zero_bit(bytes[0]) {
             return Err(HevcCodecError::NonZeroForbiddenBit);
         }
         let nal_unit_type = HevcNaluType::from_header_byte(bytes[0]);
@@ -645,11 +640,11 @@ impl WireInspectWith<&HevcParameterSets> for HevcNalUnit {
                     inspect_rbsp(HevcPps::F.pps_rbsp, &payload, |b| SlicePps::decode_rbsp(b)).tree
                 }
                 HevcNaluType::PrefixSeiNut if header.layer_id == HevcLayerId::BASE => {
-                    crate::sei::inspect(&payload, sets)
+                    crate::sei::inspect(&payload, sets).tree
                 }
                 HevcNaluType::PrefixSeiNut => codec_h26x::inspect_sei(&payload),
                 HevcNaluType::SuffixSeiNut => crate::picture_hash::inspect_suffix(&payload),
-                HevcNaluType::AudNut => codec_h26x::inspect_aud(&payload, true),
+                HevcNaluType::AudNut => codec_h26x::inspect_aud(&payload, true).tree,
                 _ if dolby => codec_video_metadata::dovi::inspect_nalu(&payload).tree,
                 _ if is_base_slice(header) => inspect_slice(&payload, header, sets),
                 _ => return Ok(Self { header, payload }),

@@ -168,7 +168,7 @@ Studio 通过 `GET /rest/v1/moq-endpoint` 获取启用状态、端口、WebTrans
 | --- | --- |
 | RTMP | [Session 绑定](../../servers/rtmp/src/session/binding.rs) 保存 PendingPublish / PendingPlay、事务与回复信息。Engine 不再仅凭同名确认发布。仅当主体、完整目标、范围、发布代次与有效期一致时才确认同一操作。显式目标凭据先验证。等待时暂停依赖该结果的命令，继续推进有界网络输出、时钟与停止 |
 | RTSP | DESCRIBE 和 ANNOUNCE 必须先得到有效聚合目标，固定轨道控制地址与方向。[SETUP](../../servers/rtsp/src/engine/setup.rs) 校验实际轨道属于该目标，RECORD 复核发布许可，PLAY 按当前请求授权。Digest 使用真实请求输入。外部操作遵循会话所有权，TEARDOWN 和断开共用幂等释放 |
-| MoQ | 原生令牌保留类型和字节，授权别名与轨道别名分开管理。按请求种类、命名空间、轨道及范围授权，不回退到传输路径。Joining FETCH 必须依附有效的父授权并限制范围。[请求取消](../../proto/moq/src/moqt_engine/peer_requests.rs) 或 FIN 先使请求失效，晚到结果不得安装别名、接受请求或绑定订阅 |
+| MoQ | 原生令牌保留类型和字节，授权别名与轨道别名分开管理。按请求种类、命名空间、轨道及范围授权，不回退到传输路径。独立 FETCH、TRACK_STATUS 和订阅中的 Fill 分别鉴权。[REQUEST_UPDATE](../../servers/moq/src/session/binding/admission.rs) 复核原轨道、代次和最早的授权到期时间。正常 FIN 表示该方向不再发送消息。收到[请求重置](../../proto/moq/src/moqt_engine/data_streams.rs) 后撤销待处理请求，晚到结果不得安装别名或绑定订阅 |
 
 移除 [RTSP 通用回调链](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/rtsp/src/middleware/mod.rs)。把 [响应头生成](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/rtsp/src/middleware/response_header_appender.rs) 放在最终响应构造处，[探针](../../servers/rtsp/src/obs/probes.rs) 只读取已提交状态及实际响应。业务拒绝统一进入准入流程。
 

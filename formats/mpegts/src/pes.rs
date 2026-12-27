@@ -2,162 +2,15 @@
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
+    WireInspect, WireSchema,
 };
 
 use crate::errors::{MpegTsFormatError, MpegTsFormatResult};
 
-pub const PES_START_CODE_PREFIX: [u8; 3] = [0x00, 0x00, 0x01];
-pub const TIMESTAMP_33_MAX: u64 = (1u64 << 33) - 1;
+use mpeg2_formats::{PES_START_CODE_PREFIX, PtsDtsFlags, Timestamp33, TimestampKind, stream_id};
 pub const OPUS_CONTROL_SYNCWORD: u16 = 0x3FF;
 const MAX_OPUS_AU_SIZE_BYTES: usize = 64 * 1024;
-
-pub mod stream_id {
-    pub const PROGRAM_STREAM_MAP: u8 = 0xBC;
-    pub const PRIVATE_STREAM_1: u8 = 0xBD;
-    pub const PADDING_STREAM: u8 = 0xBE;
-    pub const PRIVATE_STREAM_2: u8 = 0xBF;
-    pub const AUDIO_MIN: u8 = 0xC0;
-    pub const AUDIO_MAX: u8 = 0xDF;
-    pub const VIDEO_MIN: u8 = 0xE0;
-    pub const VIDEO_MAX: u8 = 0xEF;
-    pub const ECM_STREAM: u8 = 0xF0;
-    pub const EMM_STREAM: u8 = 0xF1;
-    pub const DSMCC_STREAM: u8 = 0xF2;
-    pub const H222_TYPE_E: u8 = 0xF8;
-    pub const PROGRAM_STREAM_DIRECTORY: u8 = 0xFF;
-}
-
-#[inline]
-pub const fn stream_id_is_video(stream_id: u8) -> bool {
-    stream_id >= stream_id::VIDEO_MIN && stream_id <= stream_id::VIDEO_MAX
-}
-
-/// ISO/IEC 13818-1 Table 2-21: whether `stream_id` carries the optional PES header fields.
-#[inline]
-pub const fn stream_id_has_optional_pes_header(stream_id: u8) -> bool {
-    !matches!(
-        stream_id,
-        stream_id::PROGRAM_STREAM_MAP
-            | stream_id::PADDING_STREAM
-            | stream_id::PRIVATE_STREAM_2
-            | stream_id::ECM_STREAM
-            | stream_id::EMM_STREAM
-            | stream_id::PROGRAM_STREAM_DIRECTORY
-            | stream_id::DSMCC_STREAM
-            | stream_id::H222_TYPE_E
-    )
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
-#[repr(u8)]
-pub enum PtsDtsFlags {
-    #[default]
-    None = 0b00,
-    PtsOnly = 0b10,
-    PtsAndDts = 0b11,
-}
-
-impl PtsDtsFlags {
-    pub fn try_from_bits(bits: u8) -> MpegTsFormatResult<Self> {
-        match bits {
-            0b00 => Ok(Self::None),
-            0b10 => Ok(Self::PtsOnly),
-            0b11 => Ok(Self::PtsAndDts),
-            _ => Err(MpegTsFormatError::ForbiddenPtsDtsFlags),
-        }
-    }
-}
-
-/// 33-bit 90 kHz presentation or decode timestamp.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, WireSchema)]
-#[wire(
-    name = "timestamp_33",
-    spec = media_standards::ISO_13818_1_2022,
-    syntax = "2.4.3.6",
-    semantics = "2.4.3.7"
-)]
-#[wire_transient(
-    guard,
-    doc = "4-bit prefix distinguishing PTS-only (0010), PTS-with-DTS (0011), and DTS (0001)."
-)]
-#[wire_transient(marker_1, doc = "Single marker bit fixed to 1 after bits 32..30.")]
-#[wire_transient(marker_2, doc = "Single marker bit fixed to 1 after bits 29..15.")]
-#[wire_transient(marker_3, doc = "Single marker bit fixed to 1 after bits 14..0.")]
-#[wire_transient(
-    ts_32_30,
-    doc = "Most significant 3 bits (32..30) of the 33-bit timestamp."
-)]
-#[wire_transient(ts_29_15, doc = "Middle 15 bits (29..15) of the 33-bit timestamp.")]
-#[wire_transient(
-    ts_14_0,
-    doc = "Least significant 15 bits (14..0) of the 33-bit timestamp."
-)]
-pub struct Timestamp33(u64);
-
-impl Timestamp33 {
-    pub const LEN: usize = 5;
-
-    #[inline]
-    pub const fn new_masked(value: u64) -> Self {
-        Self(value & TIMESTAMP_33_MAX)
-    }
-
-    #[inline]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    fn decode_field<C: ByteCursor>(
-        c: &mut C,
-        field: wire_codec::FieldSpec,
-        expected_guard: u8,
-    ) -> MpegTsFormatResult<Self> {
-        let f = Self::F;
-        c.msb_fields::<5, _, _, _, _>(field, |b| {
-            let _guard = b.try_map_bits(f.guard, 4, |raw| {
-                if raw as u8 == expected_guard {
-                    Ok(raw as u8)
-                } else {
-                    Err(MpegTsFormatError::PesMarkerBits)
-                }
-            })?;
-            let hi = b.bits(f.ts_32_30, 3)?;
-            let _m1 = b.try_map_bit(f.marker_1, |bit| {
-                if bit {
-                    Ok(bit)
-                } else {
-                    Err(MpegTsFormatError::PesMarkerBits)
-                }
-            })?;
-            let mid = b.bits(f.ts_29_15, 15)?;
-            let _m2 = b.try_map_bit(f.marker_2, |bit| {
-                if bit {
-                    Ok(bit)
-                } else {
-                    Err(MpegTsFormatError::PesMarkerBits)
-                }
-            })?;
-            let lo = b.bits(f.ts_14_0, 15)?;
-            let _m3 = b.try_map_bit(f.marker_3, |bit| {
-                if bit {
-                    Ok(bit)
-                } else {
-                    Err(MpegTsFormatError::PesMarkerBits)
-                }
-            })?;
-            Ok(Self((hi << 30) | (mid << 15) | lo))
-        })
-    }
-
-    fn write_bytes(self, w: &mut ByteWriter<'_>, guard: u8) {
-        let v = self.0 & TIMESTAMP_33_MAX;
-        w.write_u8(((guard & 0x0F) << 4) | (((v >> 30) as u8) << 1) | 0x01);
-        w.write_u16_be((((v >> 15) & 0x7FFF) as u16) << 1 | 0x0001);
-        w.write_u16_be(((v & 0x7FFF) as u16) << 1 | 0x0001);
-    }
-}
 
 /// Decoded PES packet header (prefix + optional PES flags + PTS/DTS/extensions).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -195,6 +48,10 @@ impl Timestamp33 {
     unit = "bytes",
     doc = "Trailing 0xFF stuffing bytes inside the optional PES header."
 )]
+#[wire_transient(
+    pts_dts_flags,
+    doc = "Indicates the timestamp fields present in this PES header."
+)]
 pub struct PesHeader {
     /// Fixed 24-bit start code prefix 0x000001 beginning every PES packet.
     #[wire(hex)]
@@ -215,8 +72,6 @@ pub struct PesHeader {
     pub copyright: bool,
     /// Indicates whether the payload represents original content (1) or a copy (0).
     pub original_or_copy: bool,
-    /// 2-bit flag indicating whether PTS only, PTS and DTS, or neither are present.
-    pub pts_dts_flags: PtsDtsFlags,
     /// Signals presence of the 48-bit elementary stream clock reference field.
     pub escr_flag: bool,
     /// Signals presence of the 22-bit elementary stream rate field.
@@ -247,14 +102,15 @@ impl PesHeader {
         dts: Option<Timestamp33>,
         data_alignment_indicator: bool,
     ) -> MpegTsFormatResult<Self> {
-        let (pts_dts_flags, ts_len) = match (pts, dts) {
-            (Some(_), Some(_)) => (PtsDtsFlags::PtsAndDts, 10u8),
-            (Some(_), None) => (PtsDtsFlags::PtsOnly, 5u8),
-            (None, _) => (PtsDtsFlags::None, 0u8),
-        };
-        let pes_packet_length = if !stream_id_has_optional_pes_header(stream_id) {
+        let flags = PtsDtsFlags::for_timestamps(pts, dts)
+            .map_err(|_| MpegTsFormatError::ForbiddenPtsDtsFlags)?;
+        if !stream_id::has_optional_pes_header(stream_id) && flags != PtsDtsFlags::None {
+            return Err(MpegTsFormatError::ForbiddenPtsDtsFlags);
+        }
+        let ts_len = flags.timestamp_bytes() as u8;
+        let pes_packet_length = if !stream_id::has_optional_pes_header(stream_id) {
             match u16::try_from(pes_payload_len) {
-                Ok(len) if len > 0 || stream_id_is_video(stream_id) => len,
+                Ok(len) if len > 0 || stream_id::is_video(stream_id) => len,
                 Ok(_) => return Err(MpegTsFormatError::UnboundedNonVideoPes { stream_id }),
                 Err(_) => {
                     return Err(MpegTsFormatError::PayloadOverflow {
@@ -264,10 +120,10 @@ impl PesHeader {
                 }
             }
         } else {
-            let total = 3usize + usize::from(ts_len) + pes_payload_len;
+            let total = (3usize + usize::from(ts_len)).saturating_add(pes_payload_len);
             match u16::try_from(total) {
                 Ok(len) => len,
-                Err(_) if stream_id_is_video(stream_id) => 0,
+                Err(_) if stream_id::is_video(stream_id) => 0,
                 Err(_) => {
                     return Err(MpegTsFormatError::PayloadOverflow {
                         actual: total,
@@ -285,7 +141,6 @@ impl PesHeader {
             data_alignment_indicator,
             copyright: false,
             original_or_copy: false,
-            pts_dts_flags,
             escr_flag: false,
             es_rate_flag: false,
             dsm_trick_mode_flag: false,
@@ -293,14 +148,14 @@ impl PesHeader {
             pes_crc_flag: false,
             pes_extension_flag: false,
             pts,
-            dts: if pts.is_some() { dts } else { None },
-            optional_header_len: stream_id_has_optional_pes_header(stream_id).then_some(ts_len),
+            dts,
+            optional_header_len: stream_id::has_optional_pes_header(stream_id).then_some(ts_len),
             extra_optional_fields: Bytes::new(),
         })
     }
 
     pub fn encoded_len(&self) -> usize {
-        if !stream_id_has_optional_pes_header(self.stream_id) {
+        if !stream_id::has_optional_pes_header(self.stream_id) {
             6
         } else {
             9 + self.header_data_len_usize()
@@ -308,11 +163,8 @@ impl PesHeader {
     }
 
     fn header_data_len_usize(&self) -> usize {
-        let ts_len = match self.pts_dts_flags {
-            PtsDtsFlags::None => 0usize,
-            PtsDtsFlags::PtsOnly => 5,
-            PtsDtsFlags::PtsAndDts => 10,
-        };
+        let ts_len =
+            (usize::from(self.pts.is_some()) + usize::from(self.dts.is_some())) * Timestamp33::LEN;
         self.optional_header_len
             .map(usize::from)
             .unwrap_or(ts_len + self.extra_optional_fields.len())
@@ -323,7 +175,7 @@ impl PesHeader {
         if self.pes_packet_length == 0 {
             return None;
         }
-        if !stream_id_has_optional_pes_header(self.stream_id) {
+        if !stream_id::has_optional_pes_header(self.stream_id) {
             return Some(usize::from(self.pes_packet_length));
         }
         let header_extra = 3 + self.header_data_len_usize();
@@ -346,14 +198,14 @@ impl WireInspect for PesHeader {
         })?;
         let stream_id = c.u8(f.stream_id)?;
         let pes_packet_length = c.try_map_u16_be(f.pes_packet_length, |declared| {
-            if declared == 0 && !stream_id_is_video(stream_id) {
+            if declared == 0 && !stream_id::is_video(stream_id) {
                 Err(MpegTsFormatError::UnboundedNonVideoPes { stream_id })
             } else {
                 Ok(declared)
             }
         })?;
 
-        if !stream_id_has_optional_pes_header(stream_id) {
+        if !stream_id::has_optional_pes_header(stream_id) {
             return Ok(Self {
                 packet_start_code_prefix: prefix,
                 stream_id,
@@ -363,7 +215,6 @@ impl WireInspect for PesHeader {
                 data_alignment_indicator: false,
                 copyright: false,
                 original_or_copy: false,
-                pts_dts_flags: PtsDtsFlags::None,
                 escr_flag: false,
                 es_rate_flag: false,
                 dsm_trick_mode_flag: false,
@@ -410,7 +261,8 @@ impl WireInspect for PesHeader {
             pes_extension_flag,
         ) = c.msb_fields::<1, _, _, _, _>(f.flags_byte_2, |b| {
             let pts_dts = b.try_map_bits(f.pts_dts_flags, 2, |raw| {
-                PtsDtsFlags::try_from_bits(raw as u8)
+                PtsDtsFlags::try_from(raw as u8)
+                    .map_err(|_| MpegTsFormatError::ForbiddenPtsDtsFlags)
             })?;
             Ok::<_, MpegTsFormatError>((
                 pts_dts,
@@ -441,11 +293,7 @@ impl WireInspect for PesHeader {
             + usize::from(additional_copy_info_flag)
             + usize::from(pes_crc_flag) * 2
             + usize::from(pes_extension_flag);
-        let required_ts = match pts_dts_flags {
-            PtsDtsFlags::None => 0usize,
-            PtsDtsFlags::PtsOnly => Timestamp33::LEN,
-            PtsDtsFlags::PtsAndDts => Timestamp33::LEN * 2,
-        };
+        let required_ts = pts_dts_flags.timestamp_bytes();
         let min_required_header = required_ts + required_extra;
 
         let (pts, dts, extra_optional_fields) = if header_data_len > 0 {
@@ -462,12 +310,14 @@ impl WireInspect for PesHeader {
                     let (pts, dts) = match pts_dts_flags {
                         PtsDtsFlags::None => (None, None),
                         PtsDtsFlags::PtsOnly => {
-                            let pts = Timestamp33::decode_field(sub, f.pts, 0b0010)?;
+                            let pts =
+                                Timestamp33::decode_field(sub, f.pts, TimestampKind::PtsOnly)?;
                             (Some(pts), None)
                         }
                         PtsDtsFlags::PtsAndDts => {
-                            let pts = Timestamp33::decode_field(sub, f.pts, 0b0011)?;
-                            let dts = Timestamp33::decode_field(sub, f.dts, 0b0001)?;
+                            let pts =
+                                Timestamp33::decode_field(sub, f.pts, TimestampKind::PtsWithDts)?;
+                            let dts = Timestamp33::decode_field(sub, f.dts, TimestampKind::Dts)?;
                             (Some(pts), Some(dts))
                         }
                     };
@@ -555,7 +405,6 @@ impl WireInspect for PesHeader {
             data_alignment_indicator,
             copyright,
             original_or_copy,
-            pts_dts_flags,
             escr_flag,
             es_rate_flag,
             dsm_trick_mode_flag,
@@ -587,12 +436,15 @@ impl WireEncode for PesHeader {
                 actual: self.packet_start_code_prefix,
             });
         }
-        if self.pes_packet_length == 0 && !stream_id_is_video(self.stream_id) {
+        if self.pes_packet_length == 0 && !stream_id::is_video(self.stream_id) {
             return Err(MpegTsFormatError::UnboundedNonVideoPes {
                 stream_id: self.stream_id,
             });
         }
-        if !stream_id_has_optional_pes_header(self.stream_id) {
+        if !stream_id::has_optional_pes_header(self.stream_id) {
+            if self.pts.is_some() || self.dts.is_some() {
+                return Err(MpegTsFormatError::ForbiddenPtsDtsFlags);
+            }
             w.transaction(|w| -> MpegTsFormatResult<()> {
                 w.write_slice(&PES_START_CODE_PREFIX);
                 w.write_u8(self.stream_id);
@@ -606,21 +458,9 @@ impl WireEncode for PesHeader {
                 "pes_scrambling_control exceeds 2 bits",
             ));
         }
-        let ts_len = match self.pts_dts_flags {
-            PtsDtsFlags::None => 0usize,
-            PtsDtsFlags::PtsOnly => {
-                if self.pts.is_none() {
-                    return Err(MpegTsFormatError::FieldOutOfRange("missing PTS"));
-                }
-                5
-            }
-            PtsDtsFlags::PtsAndDts => {
-                if self.pts.is_none() || self.dts.is_none() {
-                    return Err(MpegTsFormatError::FieldOutOfRange("missing PTS or DTS"));
-                }
-                10
-            }
-        };
+        let flags = PtsDtsFlags::for_timestamps(self.pts, self.dts)
+            .map_err(|_| MpegTsFormatError::ForbiddenPtsDtsFlags)?;
+        let ts_len = flags.timestamp_bytes();
         let min_header_len = ts_len + self.extra_optional_fields.len();
         let header_data_len = self.header_data_len_usize();
         let header_data_len_u8 = u8::try_from(header_data_len).map_err(|_| {
@@ -652,7 +492,7 @@ impl WireEncode for PesHeader {
                 | (u8::from(self.data_alignment_indicator) << 2)
                 | (u8::from(self.copyright) << 1)
                 | u8::from(self.original_or_copy);
-            let b2 = ((self.pts_dts_flags as u8) << 6)
+            let b2 = ((flags as u8) << 6)
                 | (u8::from(self.escr_flag) << 5)
                 | (u8::from(self.es_rate_flag) << 4)
                 | (u8::from(self.dsm_trick_mode_flag) << 3)
@@ -662,14 +502,20 @@ impl WireEncode for PesHeader {
             w.write_u8(b1);
             w.write_u8(b2);
             w.write_u8(header_data_len_u8);
-            match self.pts_dts_flags {
+            match flags {
                 PtsDtsFlags::None => {}
                 PtsDtsFlags::PtsOnly => {
-                    self.pts.expect("checked").write_bytes(w, 0b0010);
+                    self.pts
+                        .expect("checked")
+                        .write_field(w, TimestampKind::PtsOnly);
                 }
                 PtsDtsFlags::PtsAndDts => {
-                    self.pts.expect("checked").write_bytes(w, 0b0011);
-                    self.dts.expect("checked").write_bytes(w, 0b0001);
+                    self.pts
+                        .expect("checked")
+                        .write_field(w, TimestampKind::PtsWithDts);
+                    self.dts
+                        .expect("checked")
+                        .write_field(w, TimestampKind::Dts);
                 }
             }
             w.write_slice(&self.extra_optional_fields);

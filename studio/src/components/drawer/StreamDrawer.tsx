@@ -119,7 +119,7 @@ export function StreamLaunchPanel({
           <div className="mono-num text-sky-200 truncate">
             ● 浏览器推流  <b>{pubState.app}/{pubState.stream}</b> ({pubState.stateLabel})
           </div>
-          <Button size="xs" variant="danger" onClick={() => void pubState.stopCurrent()}>
+          <Button size="xs" variant="danger" onClick={() => void pubState.finishCurrent()}>
             <Square className="w-3 h-3" />
             <span>停止推流</span>
           </Button>

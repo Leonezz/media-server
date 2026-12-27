@@ -12,6 +12,8 @@ pub enum StreamCenterError {
     InvalidLimits,
     #[error("request exceeds the command payload budget")]
     RequestTooLarge,
+    #[error("matching publications exceed the observation limit")]
+    ObservationLimitExceeded,
     #[error("delivery budget exhausted: {0}")]
     Delivery(#[from] DeliveryError),
     #[error("requested replay exceeds its budget")]
@@ -73,6 +75,7 @@ impl StreamCenterError {
         match self {
             Self::InvalidLimits => reason!("stream.invalid_limits"),
             Self::RequestTooLarge => reason!("stream.request_too_large"),
+            Self::ObservationLimitExceeded => reason!("stream.observation_limit_exceeded"),
             Self::Delivery(DeliveryError::FrameTooLarge) => reason!("stream.frame_too_large"),
             Self::Delivery(DeliveryError::RecoveryTimeout) => reason!("stream.recovery_timeout"),
             Self::Delivery(DeliveryError::Overloaded) => reason!("stream.overloaded"),

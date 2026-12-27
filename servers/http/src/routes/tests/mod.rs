@@ -1351,6 +1351,7 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
     info.moq = crate::config::MoqEndpointInfo {
         enabled: true,
         port: 4443,
+        object_relay_port: Some(4444),
         webtransport_path: "/moq".into(),
         cert_sha256_hashes: vec!["old".into()],
     };

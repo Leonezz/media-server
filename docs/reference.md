@@ -36,7 +36,7 @@
 │  ┌──────────────┐  ┌──────────────┐  ┌────────────────────┐  ┌─────────────────────────┐  │
 │  │ RTMP Server  │  │ RTSP Server  │  │    HTTP Server     │  │      MoQ Server         │  │
 │  │  TCP :1935   │  │  TCP :8554   │  │     TCP :8000      │  │       UDP :4443         │  │
-│  │ RTMP / eRTMP │  │ RTSP 1.0/2.0 │  │ • HTTP-FLV / fMP4  │  │ • Native QUIC (moqt)    │  │
+│  │ RTMP / eRTMP │  │ RTSP 1.0/2.0 │  │ • HTTP-FLV / fMP4  │  │ • Native QUIC (moqt-23) │  │
 │  └──────┬───────┘  └──────┬───────┘  │ • WHIP / WHEP / ICE│  │ • WebTransport / HTTP/3 │  │
 │         │                 │          │ • CMAF / HLS / DASH│  │                         │  │
 │         │                 │          │ • REST / SSE / Prom│  └────────────┬────────────┘  │
@@ -93,7 +93,22 @@
 | **HLS / LL-HLS 与 MPEG-DASH** | `hls-formats`、`dash-formats`、`http-server` | 复用 CMAF 分片窗口，按协议生成播放列表、MPD、初始化段和媒体分片。分别观测清单和媒体请求 | HLS、MPEG-DASH、CMAF |
 | **RTSP 1.0 / 2.0 推流与拉流** | `rtsp-formats`<br>`rtsp-server`<br>`TCP :8554` | • 推流：`OPTIONS` → `ANNOUNCE`（SDP 解析）→ `SETUP` → `RECORD` → `TEARDOWN`<br>• 拉流：`OPTIONS` → `DESCRIBE`（SDP 生成）→ `SETUP` → `PLAY` → `TEARDOWN`<br>• 全编码 SDP `a=rtpmap` / `a=fmtp` 协商与 RTP 收发：覆盖 `H264`、`H265`、`VP8`、`VP9`、`AV1`、`mpeg4-generic`（`AAC-hbr`）与 `opus`<br>• 同时支持 **TCP Interleaved（`$` 通道交织）** 与 **UDP 单播** 双模式承载 RTP/RTCP，支持 `Range`（`NPT` / `SMPTE` / `UTC`）与 `RTP-Info` 头解析 | • **IETF RFC 2326** (*Real Time Streaming Protocol — RTSP 1.0*)<br>• **IETF RFC 7826** (*Real-Time Streaming Protocol Version 2.0*)<br>• **IETF RFC 3986** (*URI Generic Syntax*) |
 | **WebRTC HTTP 信令接入（WHIP）与拉流（WHEP）** | `http-server`<br>`webrtc-server`<br>`TCP :8000`（信令）<br>`UDP/TCP :8080`（媒体） | • 标准 HTTP `POST` SDP Offer/Answer 协商，返回 `201 Created`、会话资源 `Location`、`ETag` 与 `Link: <turn/stun>; rel="ice-server"` 头<br>• 支持 `H264`、`H265`、`VP8`、`VP9`、`AV1` 全视频编码与 `opus` 音频动态 Payload Type、`fmtp` 参数匹配及带内序列参数集实时提取<br>• 通过路径定位流（`/webrtc/v1/whip/{app}/{stream}`、`/webrtc/v1/whep/{app}/{stream}`）<br>• 支持 `PATCH`（`application/trickle-ice-sdpfrag`）增量候选注入、零中断 **ICE Restart** 及 `DELETE` 会话销毁 | • **IETF RFC 9725** (*WebRTC-HTTP Ingestion Protocol — WHIP*)<br>• **IETF `draft-ietf-wish-whep`** (*WebRTC HTTP Egress Protocol — WHEP*)<br>• **IETF RFC 8829** (*JSEP: JavaScript Session Establishment Protocol*)<br>• **IETF RFC 8840** (*Trickle ICE SDP Fragmentation*) |
-| **IETF Media over QUIC（MoQ）原生 QUIC 与 WebTransport 推拉流** | `moq-formats`<br>`moq-adapter`<br>`moq-server`<br>`UDP :4443` | • 单 UDP 端口双栈复用 **Native QUIC**（ALPN `moqt` / `moqt-23`）与浏览器 **HTTP/3 WebTransport**（ALPN `h3`，默认连接路径 `/moq`，流由 Track Namespace 指定）<br>• 完整实现 MOQT 控制流（`CLIENT_SETUP` / `SERVER_SETUP` / `GOAWAY` / `MAX_REQUEST_ID` / `REQUESTS_BLOCKED`）与每请求独立双向流（`SUBSCRIBE` / `PUBLISH` / `PUBLISH_NAMESPACE` / `SUBSCRIBE_NAMESPACE` / `FETCH` / `TRACK_STATUS` / `REQUEST_UPDATE`）<br>• MSF Catalog 与 LOC 媒体桥接全面支持 `avc1.*`/`avc3.*`、`hvc1.*`/`hev1.*`、`vp8`、`vp09.*`、`av01.*`、`opus`（含 Base64 `OpusHead` `initData`）与 `mp4a.40.*`<br>• 数据面支持单向流 `SUBGROUP_HEADER`（Video GOP-per-Group / Audio Frame-per-Group）与 `OBJECT_DATAGRAM`，支持 Standalone 及 Relative/Absolute Joining `FETCH` 追帧<br>• 自动生成并热轮换 `<= 14` 天有效期 ECDSA P-256 自签证书，通过 `/rest/v1/server-info` 下发 SHA-256 指纹供浏览器 `WebTransport` `serverCertificateHashes` 免 CA 直连 | • **IETF `draft-ietf-moq-transport`** (*Media over QUIC Transport — MOQT draft-23*)<br>• **IETF `draft-ietf-moq-msf`** (*MOQ Streaming Format — MSF Catalog*)<br>• **IETF `draft-ietf-moq-loc`** (*Low Overhead Media Container — LOC*)<br>• **IETF RFC 9000** (*QUIC: A UDP-Based Multiplexed and Secure Transport*)<br>• **IETF RFC 9114** (*HTTP/3*)<br>• **IETF RFC 9204** (*QPACK: Field Compression for HTTP/3*)<br>• **IETF RFC 9297** (*HTTP Datagrams and the Capsule Protocol*)<br>• **IETF `draft-ietf-webtrans-http3`** (*WebTransport over HTTP/3*)<br>• **W3C WebTransport API** |
+| **IETF Media over QUIC（MoQ）推拉流** | `moq-formats`<br>`moq-proto`<br>`moq-adapter`<br>`moq-server`<br>`UDP :4443` | • 同一 UDP 端口接入原生 QUIC（仅 ALPN `moqt-23`）和 WebTransport（ALPN `h3`，默认路径 `/moq`，应用协议 `moqt-23`）。WebTransport 要求协商 DATAGRAM 和扩展 CONNECT。草案 17 要求可靠流重置，服务端也识别浏览器明确声明的草案 02 和 07<br>• 双端各用一条单向控制流发送 `SETUP`。每个请求使用独立双向流，更新与响应复用原请求流。支持订阅、逐轨和命名空间发布、按前缀发现命名空间和轨道、轨道状态查询<br>• 媒体采用 MSF-02 Catalog 和 LOC-05 对象。实时交付使用子组流或数据报，Fill 和独立 FETCH 使用带请求 ID 的 FETCH 流<br>• `/rest/v1/server-info` 提供当前证书指纹，供可信本地连接固定证书 | [MOQT-23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html)<br>[MSF-02](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html)<br>[LOC-05](https://www.ietf.org/archive/id/draft-ietf-moq-loc-05.html)<br>[WebTransport-17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html) |
+
+<a id="media-capabilities"></a>
+
+**按入口选择协议。** 下表区分服务端路由、客户端会话、Analyzer 直播抓取和离线语法检查。服务端跨协议分发保留源编码，接收能力与目标容器、播放器支持范围需要分别核对。
+
+| 场景 | 服务端与客户端 | 分析边界 |
+| --- | --- | --- |
+| WebRTC | WHIP 推流，WHEP 拉流。Rust 客户端用 `enable_datachannel` 协商 SCTP/DCEP，接收方可配置有界消息通道 | Analyzer 可用 `--protocol whep` 抓取 WHEP 会话，WHIP 是推流入口 |
+| SRT / RIST | SRT 使用 Stream ID 路由。RIST 的 Simple / Main 监听一次选择一个方向和一个流。Client 可推可拉 | 可用 `srt://`、`rist://` 抓取，媒体载荷是 MPEG-TS |
+| MPEG-TS | Client 从 HTTP(S)、UDP、RTP 接收，协议名为 `httpts`、`udpts`、`rtpts` | Analyzer 的 HTTP-TS 直播输入用 `--protocol httpts`，也可直接打开 TS 文件 |
+| GB/T 28181 / ONVIF | 平台接收 SIP 注册并邀请设备发送 PS over RTP。Client 可模拟设备推流，或通过 ONVIF 获取摄像机媒体地址后拉 RTSP | 抓取可播放的 RTSP 地址，或离线打开 MPEG-PS 录制文件 |
+| TLS 和 HTTP/3（H3） | RTMPS、RTSPS 与 HTTPS 分别监听。HTTP/3 通过 QUIC 进入共享 HTTP 路由。WS / WSS 支持 FLV 与分片 MP4 播放 | HTTP(S) 抓取必须明确选择协议。RTMPS 与 RTSPS 可从地址识别 |
+| 文件与编码 | Matroska（MKV/WebM）、Ogg、MPEG-TS 与 MPEG-PS 分别有容器读取器。G.711 A 律 / μ 律、G.722、ProRes 由各自的 codec 库处理 | 文件结构、轨道、样本语法与实际解码分层提供。按具体轨道核对解码支持 |
+| SFrame / CENC | `sframe-formats` 的 `crypto` 特性提供帧保护原语。CMAF 封装可启用 CENC。Client 的 `--cenc-key` 接收本次会话的密钥配置 | Analyzer 能检查 SFrame 包头。包头可见不代表加密载荷已解码 |
+| Relay / VOD | Relay 可持续拉流、按需回源或主动转推。VOD 从归档目录提供 GET、HEAD 和单字节范围请求 | 归档内容可作为本地文件分析，直播抓取沿用实际分发协议 |
 
 ---
 
@@ -105,7 +120,7 @@
 | **RTP 头部扩展体系** | `rtp-formats`<br>`webrtc-formats` | • 同时支持 One-Byte（`0xBEDE`）与 Two-Byte（`0x1000`）RTP 头部扩展读写与动态 `a=extmap` URI 映射<br>• 已内置 `sdes:mid`、`sdes:rtp-stream-id`（RID）、`sdes:repaired-rtp-stream-id`（RTX 修复流关联）、`transport-wide-cc` 包级传输序号及 `abs-send-time`（6.18 固定点绝对发送时间） | • **IETF RFC 8285** (*A General Mechanism for RTP Header Extensions*)<br>• **IETF RFC 8843** (*BUNDLE — `sdes:mid`*)<br>• **IETF RFC 8852** (*RTP Stream Identifier Source Description — `rtp-stream-id`*)<br>• **IETF `draft-holmer-rmcat-transport-wide-cc-extensions-01`** |
 | **RTP 视音频净荷封装与解封装** | `rtp-formats`<br>`rtp-adapter` | • **H.264**：完整支持 Single NALU、聚合包（`STAP-A`、`STAP-B`、`MTAP16`、`MTAP24`）与分片单元（`FU-A`、`FU-B`），支持 `profile-level-id`、`packetization-mode` 与 `sprop-parameter-sets` 解析生成<br>• **H.265 / HEVC**：完整支持 Single NALU（`0..=47`）、聚合包（`AP`, Type `48`）、分片单元（`FU`, Type `49`）与 `PACI`（Type `50`），支持 `profile-space` / `profile-id` / `tier-flag` / `level-id` / `sprop-vps` / `sprop-sps` / `sprop-pps` SDP `fmtp` 编解码<br>• **VP8**：完整支持 1–6 字节扩展载荷描述符（`X` / `N` / `S` / `PID`、7/15-bit `PictureID`、`TL0PICIDX`、`TID`/`Y`/`KEYIDX`）、分片重组与丢包帧边界保护，支持 `max-fr` / `max-fs` `fmtp` 参数<br>• **VP9**：完整支持 Non-Flexible（`F=0`）与 Flexible（`F=1`，`1..=3` 项 `P_DIFF`）双模式描述符、时空层头（`TID`/`U`/`SID`/`D`）与 Scalability Structure（`SS`）编解码，支持 `profile-id` / `max-fr` / `max-fs` `fmtp` 参数<br>• **AV1**：完整支持 1 字节 `Aggregation Header`（`Z | Y | W | N`）、显式计数（`W=1..=3`）与 `leb128()` 动态长度（`W=0`）多 OBU 聚合及跨 RTP 包 OBU 分片重组，支持 `profile` / `level-idx` / `tier` `fmtp` 参数<br>• **AAC**：支持 `mpeg4-generic`（`AAC-hbr` 高码率模式）AU-headers-length / AU-header 多帧聚合与分片解封装<br>• **Opus**：支持 Opus RTP 载荷打包检视及全量 RFC 7587 `fmtp` 强类型双向协商（`maxplaybackrate`、`sprop-maxcapturerate`、`maxaveragebitrate`、`ptime`/`minptime`/`maxptime`、`stereo`/`sprop-stereo`、`cbr`、`useinbandfec`、`usedtx`） | • **IETF RFC 6184** (*RTP Payload Format for H.264 Video*)<br>• **IETF RFC 7798** (*RTP Payload Format for High Efficiency Video Coding — HEVC*)<br>• **IETF RFC 7741** (*RTP Payload Format for VP8 Video*)<br>• **IETF RFC 9628** (*RTP Payload Format for VP9 Video*)<br>• **AOMedia RTP Payload Format for AV1 v1.0**<br>• **IETF RFC 3640** (*RTP Payload Format for Transport of MPEG-4 Elementary Streams*)<br>• **IETF RFC 7587** (*RTP Payload Format for the Opus Speech and Audio Codec*) |
 | **丢包检测、乱序重排与重传恢复（NACK / RTX / PLI / FIR）** | `rtp-formats`<br>`webrtc-server` | • **上行入站（WHIP）**：基于 `RtpTrivialSequencer` 乱序重排缓冲与 `LossDetector` 间隙追踪生成周期性 RTCP Generic `NACK` 位图；支持 `video/rtx` 关联流（`a=fmtp:... apt=<pt>` + `a=ssrc-group:FID` 或 `repaired-rtp-stream-id`）OSN 原包恢复；遇关键帧丢失或首帧缺失主动发送 `PLI` / `FIR`<br>• **下行出站（WHEP）**：维护每轨道 RTP 历史发送环形缓存，收到客户端 `NACK` 后优先通过协商的 `RTX` SSRC/PT 重传，未协商 RTX 时自动回退原流重传 | • **IETF RFC 4585** (*Extended RTP Profile for RTCP-Based Feedback — RTP/AVPF: Generic NACK & PLI*)<br>• **IETF RFC 4588** (*RTP Retransmission Payload Format — RTX*)<br>• **IETF RFC 5104** (*Codec Control Messages in RTP/AVPF — FIR*) |
-| **带宽评估反馈（TWCC / REMB）与 MoQ 慢消费者防堆积控制** | `rtp-formats`<br>`webrtc-server`<br>`moq-server` | • **WebRTC 上行**：记录每个入站 RTP 包的传输层序号与微秒级到达时刻，周期构造 **TWCC**（Run Length Chunk / 1-bit & 2-bit Status Vector Chunk + Recv Delta）及 **REMB** 反馈包驱动推流端拥塞控制器<br>• **WebRTC 下行**：解析拉流端发回的 TWCC / REMB 反馈实时提取对端带宽估计并暴露至监控面板<br>• **MoQ 下行**：严格按 QUIC 流优先级调度（Control `0` > Audio `16` > Video `64+`），结合底层 `quinn-proto` 流发送缓冲排空回调追踪真实未确认视频 Group 数，超阈值时主动对陈旧 GOP 发出 `RESET_STREAM` 实现跳帧追赶零堆积 | • **IETF `draft-holmer-rmcat-transport-wide-cc-extensions-01`** (*Transport-Wide Congestion Control*)<br>• **IETF `draft-alvestrand-rmcat-remb-03`** (*RTCP Message for Receiver Estimated Maximum Bitrate*)<br>• **IETF RFC 9000** (*QUIC Stream Prioritization & `RESET_STREAM`*, §2.3, §4.5, §19.4) |
+| **带宽评估反馈（TWCC / REMB）与 MoQ 慢消费者防堆积控制** | `rtp-formats`<br>`webrtc-server`<br>`moq-server` | • **WebRTC 上行**：记录每个入站 RTP 包的传输层序号与微秒级到达时刻，周期构造 **TWCC**（Run Length Chunk / 1-bit & 2-bit Status Vector Chunk + Recv Delta）及 **REMB** 反馈包驱动推流端拥塞控制器<br>• **WebRTC 下行**：解析拉流端发回的 TWCC / REMB 反馈实时提取对端带宽估计并暴露至监控面板<br>• **MoQ 下行** 优先发送控制消息和目录，音频优先于视频。按发送方向的 Track Alias 分别限制待完成的视频组数，超过 `max_pending_video_groups` 时重置该别名下的陈旧组。正常结束时等待在途子组、FETCH 和终止消息排空 | • **IETF `draft-holmer-rmcat-transport-wide-cc-extensions-01`** (*Transport-Wide Congestion Control*)<br>• **IETF `draft-alvestrand-rmcat-remb-03`** (*RTCP Message for Receiver Estimated Maximum Bitrate*)<br>• **IETF RFC 9000** (*QUIC Stream Prioritization & `RESET_STREAM`*, §2.3, §4.5, §19.4) |
 | **WebRTC 多层联播（Simulcast）与媒体轨道语义（MSID）** | `webrtc-formats`<br>`webrtc-server`<br>`stream-center`<br>`http-server` | • 支持 WHIP 推流端 `a=rid` + `a=simulcast:recv ...` 多空间层协商，基于 RTP `sdes:rtp-stream-id`（及 `repaired-rtp-stream-id`）独立维护每层解包器、GOP 缓存与 PLI 目标路由<br>• WHEP 拉流端可通过 HTTP API（`PATCH/DELETE /webrtc/v1/resource/{session_id}/layer`）动态选择目标层：中枢自动向目标层请求关键帧、在新层 IDR 到达前平滑保持当前层输出，并在切换瞬间重写 RTP Sequence Number、Timestamp 与 Marker 位保持解码器连续无花屏<br>• 支持会话级 `a=msid-semantic` 与媒体级 `a=msid` 协商、入站提取与跨中枢至 WHEP Answer 透传 | • **IETF RFC 8851** (*RTP Payload Format Restrictions — `a=rid`*)<br>• **IETF RFC 8853** (*Using Simulcast in SDP and RTP Sessions — `a=simulcast`*)<br>• **IETF RFC 8852** (*RTP Stream Identifier Source Description*)<br>• **IETF RFC 8830** (*WebRTC MediaStream Identification in SDP — `msid`*) |
 | **传输层安全与媒体加解密（TLS 1.3 / DTLS-SRTP / SRTP）** | `webrtc-server`<br>`moq-server` | • **连接首字节分流**：单端口零歧义分流 STUN（`0..=3`）、DTLS（`20..=63`）与 RTP/RTCP（`128..=191`）报文<br>• **DTLS-SRTP 密钥导出**：基于纯 Rust Sans-I/O `dimpl` 实现 DTLS 1.2 握手、ECDSA P-256 证书指纹（`a=fingerprint:sha-256`）校验、`a=setup` 角色协商与 SRTP 主密钥/盐值导出<br>• **高性能纯 Rust SRTP / SRTCP**：完整支持 `SRTP_AEAD_AES_256_GCM`、`SRTP_AEAD_AES_128_GCM` 与 `SRTP_AES128_CM_HMAC_SHA1_80` 三套加密套件，内置轮密钥预扩展缓存、64-bit 滑动防重放窗口与 ROC 翻转管理<br>• **QUIC TLS 1.3**：基于 `rustls` + `ring` 提供 TLS 1.3 加密握手与 ALPN 协商 | • **IETF RFC 7983** (*Multiplexing Scheme Updates for Secure Real-time Transport Protocol*)<br>• **IETF RFC 6347** (*Datagram Transport Layer Security Version 1.2*)<br>• **IETF RFC 5764** (*DTLS Extension to Establish Keys for SRTP*)<br>• **IETF RFC 8122** (*Connection-Oriented Media Transport over TLS in SDP*)<br>• **IETF RFC 3711** (*The Secure Real-time Transport Protocol — SRTP*)<br>• **IETF RFC 7714** (*AES-GCM Authenticated Encryption in SRTP*)<br>• **IETF RFC 8446** (*The Transport Layer Security Protocol Version 1.3*) |
 
@@ -157,7 +172,7 @@
 | RTMP / Enhanced RTMP | 推拉 | `V_ALL` | AAC / Opus / MP3 / AC-3 | Opus 和 AC-3 需要增强封装，按客户端能力协商 |
 | RTSP | 推拉 | `V_ALL` | AAC / Opus / MP3 / AC-3 | MP3 走 MPA 载荷，不支持 MPEG-2.5。客户端需支持协商的 RTP 载荷 |
 | WebRTC | WHIP 推流、WHEP 拉流 | `V_ALL` | Opus | 按 SDP 协商，支持 Simulcast 选层 |
-| MoQ | 推拉 | `V_ALL` | AAC / Opus | 浏览器需支持 WebTransport 及对应编解码器 |
+| MoQ | 推拉 | `V_ALL` | AAC / Opus | 浏览器需通过 WebTransport 协商 `moqt-23` 并支持对应的 WebCodecs 编解码器 |
 | CMAF | 推流 | `V_ALL` | AAC / Opus / AC-3 | 上传包含初始化段的分片 MP4 |
 | HTTP-FLV | 拉流 | `V_ALL` | AAC / Opus / MP3 / AC-3 | `standard` 模式仅输出传统 FLV 支持的轨道 |
 | HTTP-fMP4 | 拉流 | `V_ALL` | AAC / Opus / MP3 / AC-3 | MP4 适配器支持的样本类型见 [track.rs](../adapters/mp4/src/track.rs) |
@@ -202,12 +217,47 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 | 目标 | 命令 | 如何解读 |
 | --- | --- | --- |
 | 在没有直播源的电脑上检查媒体管线 | `./yam_client --format json pipe -i synthetic -o stats --max-frames 60` | `frames_forwarded` 和第一个接收端的 `frames_consumed` 均为 60。包含音频和视频，不能据此推断解码质量或网络延迟 |
-| 检测已知视频流 | `./yam_client --format json pull "$STREAM_URL" --protocol httpflv --duration 10s --min-video-frames 1 --max-ttff-ms 3000` | 先将 `STREAM_URL` 设为可访问的播放地址；`http://` 与 `https://` 地址必须显式传 `--protocol`（按实际协议改为 `httpflv`、`httpfmp4`、`hls`、`dash`、`whep` 或 `moq-wt`）。首个媒体帧到达时间和视频帧总数是两个独立条件，纯音频源应改用 `--min-audio-frames` |
+| 检测已知视频流 | `./yam_client --format json pull "$STREAM_URL" --protocol httpflv --duration 10s --min-video-frames 1 --max-ttff-ms 3000` | 先将 `STREAM_URL` 设为可访问的播放地址；`http://` 与 `https://` 地址必须显式传 `--protocol`（可选 `httpflv`、`httpfmp4`、`httpts`、`hls`、`dash`、`whep`、`onvif`，HTTPS 还可选 `moq-wt`）。首个媒体帧到达时间和视频帧总数是两个独立条件，纯音频源应改用 `--min-audio-frames` |
 | 生成本地测试文件 | `./yam_client pipe -i synthetic -o sample.mp4 -o sample.m4s --duration 3s` | 一次写出 MP4 和分片 MP4。请在空目录运行，避免与已有文件冲突 |
 | 检查本机 YAMS Server 跨协议分发 | `./yam_client --format json matrix --ingest rtmp --egress httpflv,rtsp` | 先用示例配置启动 Server。自动发现端口、推流、拉流和清理，核对 `passed` 为 2 且 `failed` 为 0。任意用例失败，命令以非零状态退出 |
 | 从直播录制分析样本 | `./yam_client pull "$STREAM_URL" --protocol httpflv --duration 10s -o capture.flv` | 确认源编码可封装为 FLV，结束后用桌面 Analyzer 打开或运行 `./yams-probe doctor capture.flv` |
 
-推流可选 RTMP、RTSP、WHIP、CMAF 和 MoQ。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。`http://` 与 `https://` 地址不做路径或扩展名猜测，必须显式传 `--protocol`（`pipe` 中分别使用 `--in-protocol`、`--out-protocol`）；`rtmp(s)://`、`rtsp(s)://`、`moqt://`、`moq://`、`quic://`、`wt://` 直接由 URL scheme 确定。具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
+推流可选 RTMP、RTSP、WHIP、CMAF、MoQ、SRT、RIST 和 GB/T 28181 设备模拟。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HTTP-TS、UDP-TS、RTP-TS、HLS、DASH、MoQ、SRT、RIST 和 ONVIF。WebSocket 可承载 FLV 或 fMP4 拉流。`http://` 与 `https://` 地址不做路径或扩展名猜测，必须显式传 `--protocol`（`pipe` 中分别使用 `--in-protocol`、`--out-protocol`）；`rtmp(s)://`、`rtsp(s)://`、`udp://`、`rtp://`、`srt://`、`rist://`、`sip://`、`onvif://`、`moqt://`、`moq://`、`quic://`、`wt://` 直接由 URL scheme 确定。具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
+
+**MoQ 实时订阅与独立读取。** 以下示例从自己启动的本机服务获取证书指纹。远端的证书指纹应通过可信渠道取得。使用启用 MoQ 的示例配置启动服务后，先向 `live/demo` 持续推流。
+
+```sh
+./yam_client --moq-server-info http://127.0.0.1:8000 pull moqt://127.0.0.1:4443/moq/live/demo --moq-fill relative:1 --duration 10s
+./yam_client --moq-server-info http://127.0.0.1:8000 pull wt://127.0.0.1:4443/moq/live/demo --moq-fetch standalone --moq-track video
+```
+
+- 实时订阅默认请求 `--moq-fill relative:1`。以订阅确认时的最大对象位置为界，Fill 读取该组已发布的部分，实时数据从边界之后开始。可选 `off`、`relative:N` 或 `absolute:GROUP:OBJECT`。取消 Fill 后可继续接收直播。
+- 独立 FETCH 默认选择 `video`。省略两个边界时，客户端用目录订阅固定当前时间线，查询目标轨道的 `TRACK_STATUS`，再从最大位置所在组的对象 0 读取至该位置。无最大位置时报告 `moq.fetch_no_largest_object`。目录订阅、状态查询与历史读取各自鉴权。
+- `--moq-start GROUP:OBJECT` 与 `--moq-end GROUP:OBJECT` 均包含端点。只给终点时从 `0:0` 开始，只给起点时读取至最新位置。显式请求 `0:0` 可能覆盖更早的发布代次。已驱逐的前缀用 `Gone` 表示，独立读取会保留可用记录并报告 `moq.fetch_incomplete`。可用 `--moq-group-order ascending|descending` 选择组顺序，组内对象始终升序。
+- 在推流或拉流命令后加 `--tap-out moq.jsonl` 可核对交付路径。对象记录的 `moq.delivery` 为 `subgroup`、`datagram`、`fill` 或 `fetch`。Fill 的 `request_id` 指向请求补取的订阅或更新，`subscription_id` 始终指向原始订阅或发布。诊断文件保留位置与长度，省略控制帧原文、目录和媒体载荷。
+- 接收 [MSF-02 目录](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html#section-5) 时，每组对象 0 是完整快照。缺少中间增量会暂停依赖该目录的交付，并在原订阅上补取一次当前组。修复仍不完整时报告失败。单独读取目录的 FETCH 保持指定范围。
+- [LOC 对象流](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html#section-4.1.1) 支持每组一条流和每个对象一条流。独立对象乱序时，每个接收会话最多暂存 64 个对象、8 MiB，等待前序对象最长 5 秒。只补取后面的位置不会消除前面的缺口。Rust 接收端按轨道或对象声明解压 GZIP，同一对象重复声明压缩会被拒绝，单个媒体对象解压前后各不得超过 32 MiB。
+- 每条音视频轨道最多缓存 4096 个对象、64 MiB，服务端最多保留 2 组，客户端发布时最多保留 4 组。对象从进入历史缓存起最多保留 30 秒，静默时也会到期。当前目录快照独立保留。到期不会重置轨道最大位置，后续请求会收到 `Gone` 前缀。
+- Rust 发布端在同一会话内为每次订阅分配新轨道别名。收到 `PUBLISH_DONE` 后，接收端会等已打开的数据流结束，对计数中尚未到达的流最多额外等到该消息抵达后 5 秒。对象和子组的发送时限不会缩短这段等待。
+- `SUBSCRIBE_NAMESPACE` 和 `SUBSCRIBE_TRACKS` 可以观察本机已注册的发布。支持空前缀、`yams`、`yams/<app>` 和 `yams/<app>/<stream>`，按完整分量匹配。前缀枚举、具体流和派生轨道分别鉴权，公开播放权限不包含前缀枚举。发现本身不会发起按需回源。更换前缀会重新授权，保留交集中仍获准的发布，同名重推按新发布处理。
+- 每会话最多 32 个发现请求，每个前缀在逐流授权前最多匹配 32 路发布。初次匹配超限返回 `NAMESPACE_TOO_LARGE`，不会截断列表。每个 `SUBSCRIBE_TRACKS` 另可记住当前前缀之外最多 32 个仍活跃的发布代次，避免切回旧前缀时重复提议或跳过同一轨道。切换前缀若会超出这项额度，服务端会在确认前返回 `EXCESSIVE_LOAD`。
+- 派生轨道在对端确认 `PUBLISH` 后才开始交付，每会话最多 32 路，待确认最长 5 秒。共享同一发布源的轨道分别检查授权期限，目录授权过期不会缩短视频轨的授权。跨协议 Relay 通过 `MediaFrame` 转换封装。
+- WebTransport 版本与 MOQT 版本分别协商。原生 Rust 客户端使用 [WebTransport-17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html#section-3.1)，要求 `RESET_STREAM_AT`。服务端按 HTTP/3 SETTINGS 选择双方支持的最高版本。声明 17 的客户端缺少可靠流重置时连接失败。无匹配声明时也会拒绝连接。
+- 浏览器可通过 [草案 07](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-07.html#section-3.1) 的 `0xc671706a > 0` 或 [草案 02](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-02.html#section-6) 的 `0x2b603742 = 1` 连接，使用 `:protocol = webtransport` 和获准的 `Origin`。草案 02 还要求 `sec-webtransport-http3-draft02: 1` 和成功响应中的 `sec-webtransport-http3-draft: draft02`。每条连接只接受一个会话。所有版本都要求 QUIC DATAGRAM、HTTP/3 DATAGRAM 和 `moqt-23` 应用协议。未协商可靠重置时，失败的 Fill 要等对端确认流前缀和 FETCH_HEADER 后才重置流。
+- 调试日志 `moq.webtransport_connect` 记录已排队的 CONNECT 响应码。200 表示请求获准，400 表示握手字段或应用协议无效，403 表示来源被拒，405 表示路径不匹配。连接可能在 CONNECT 前失败。查看 `moq.session` 中的 `moq.quic_datagram_required`、`moq.reset_stream_at_required` 或 `moq.webtransport_setting_required`。最后一项的 `setting` 给出设置编号，`advertised=false` 表示对端未发送该项，`true` 表示显式禁用。
+
+<a id="moqt-object-relay"></a>
+**MOQT 对象中继（实验性）**
+
+在 `[moq_server]` 中配置 `object_relay_port = 4444`，或设置环境变量 `YAM_MOQ_OBJECT_RELAY_PORT=4444`，即可开启独立的 UDP 监听。省略此项时关闭，填 `0` 时由系统选择空闲端口。启用后，管理接口 `/rest/v1/server-info` 通过 `moq.object_relay_port` 返回实际端口。公开的 `/rest/v1/moq-endpoint` 只公布媒体端口。两个端口共用监听地址、TLS 证书、WebTransport 路径、浏览器来源策略和 `max_concurrent_sessions` 总额度。Studio、`yam_client` 的 MSF 推拉流和跨协议中继仍使用媒体端口。
+
+- 对象端口按 [MOQT-23 第 7 节](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html#section-7) 路由。它保留命名空间分量和轨道名的原始字节、对象位置、优先级、子组、属性字节和载荷。每跳重新分配请求 ID 和轨道别名。对象不会进入 `StreamCenter`，也不会解包为音视频帧。
+- 直接发布用 `PUBLISH`。注册可用的命名空间前缀用 `PUBLISH_NAMESPACE`。有下游订阅时，中继向匹配的发布端订阅同名轨道，共享已经建立的上游订阅。下游可用 `SUBSCRIBE_NAMESPACE` 观察公告，用 `SUBSCRIBE_TRACKS` 接收匹配的发布请求。自定义策略通过 `Action::MoqObject` 按二进制名称和操作授权。公开播放白名单不授予对象转发权限。
+- 获得订阅授权后，发布者可在同一连接上显式 `SUBSCRIBE` 自己直接发布的轨道。自动发现和命名空间回源不会把请求发回原连接。只有本连接供源时，Fill 从缓存读取，缺口用 `Unknown` 标记。
+- 中继通过 `SUBSCRIBE_TRACKS` 发送派生 `PUBLISH` 时，按当时声明的最大位置确定直播和 Fill 范围。等待 `PUBLISH_OK` 期间会暂存选中的对象及子组结束信号，保留原始交付时限。每个连接的所有待确认轨道共用 64 项、8 MiB 的独立额度，等待确认最长 5 秒。额度不足或无法将完整前缀移入发送队列时，结束受影响的请求。
+- 数据报超过下一跳的实际大小上限时，中继仅丢弃该次转发的对象。其他订阅和后续数据继续交付。本地主动推流仍报告超限错误。
+- 每条轨道的内存缓存最多保留 1024 项、8 MiB。`FETCH` 和 Fill 优先使用仍有效的缓存，缺失时可向发布端请求。中继无法证实的范围用 `Unknown` 或 `TimedOut` 表示，只有上游明确返回 `Gone` 才保留此标记。发布结束后，下一次同名发布使用新缓存。
+- 当前实现面向直接连接本机的发布者和订阅者。它不提供持久历史库、自动多跳寻路或循环检测。
 
 普通 WHIP 输出根据实际配置和样本探测轨道。元数据只能提供线索。收到首个样本后，伴随轨道的探测窗口最长为 40 毫秒，按实际投递时间计算。同一文件用 `--pace asap` 和 `--pace realtime` 可能得到不同结果。
 
@@ -256,7 +306,7 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 命令行打包流程同时开启 `tui` 和 `deep-analysis`，旧版本可用 `yams-probe --help` 检查是否有 `tui`。从源码构建时可单独开启 `tui`。标准输入和标准输出都需要连接到支持光标移动的终端。设置 `NO_COLOR=1` 可用粗边框和反显区分焦点、选中项。
 
 ```bash
-cargo build -p analyzer-cli --features tui
+cargo build -p analyzer-cli --features tui,deep-analysis
 ./target/debug/yams-probe tui --demo
 ./target/debug/yams-probe tui landing/media/analyzer/train-passage.mp4 --record 453 --view timing
 ./target/debug/yams-probe tui media.m4s --init init.mp4
@@ -526,12 +576,17 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 | 输入 | 范围 |
 | --- | --- |
-| [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、含 ProRes 的 MOV、fMP4、CMAF、FLV、H.264 / HEVC / VVC Annex B、AV1 / AV2 OBU、IVF、Matroska / WebM、Ogg Opus、AAC ADTS、MP3、AC-3、E-AC-3、PCAP / PCAPNG、RTSP、SDP |
+| [本地文件](../analyzer/inputs/src/ingest/mod.rs) | MP4、含 ProRes 的 MOV、fMP4、CMAF、FLV、MPEG-PS、H.264 / HEVC / VVC Annex B、AV1 / AV2 OBU、IVF、Matroska / WebM、Ogg Opus、AAC ADTS、MP3、AC-3、E-AC-3、PCAP / PCAPNG、RTSP、SDP |
 | [分片录制](https://github.com/Leonezz/media-server/pull/157) | 可直接打开本地 HLS 或 DASH 点播清单（`.m3u8` / `.mpd`），引用的文件须在清单所在目录或其子目录内。检查不含初始化信息的媒体分片时，同时打开对应的初始化文件，例如 `./yams-probe doctor segment.m4s --init init.mp4` |
-| [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP、MoQ。直播抓取与本地文件解析的输入范围不同 |
+| [本地 MPEG-TS](../analyzer/inputs/src/ingest/mpegts.rs) | 按传输包检查节目和轨道，沿 PES 分片追溯媒体帧的来源 |
+| [直播地址](../analyzer/live/src/capture.rs) | HTTP-FLV、HTTP-fMP4、HTTP-TS、HLS、DASH、RTMP、RTSP、MoQ、SRT、RIST、WHEP。直播抓取与本地文件解析的输入范围不同 |
 | [命令行](../analyzer/cli/src/main.rs) | `info` 查看输入，`capabilities` 检查可用能力，`query` 查询索引，`inspect` 追踪语法，`video` 和 `audio` 查看解码数据，`compare` 比较两侧数据，`run` 批量分析，`doctor` 诊断，`capture` 抓取，`extract` 检查并写出片段。使用 `--help` 查看参数 |
 
+没有明确格式提示时，H.264 / HEVC Annex B 裸流探测只在开头 64 KiB、最多 32 个 NAL 单元内查找可解析的序列参数集（SPS）。两种编码都匹配或都缺少依据时保留未知格式。截取的片段如果只有切片，可以用 `.h264` 或 `.h265` 扩展名指定解析器，画面重建仍需要有效参数集。
+
 从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳的输入按记录顺序每秒预览 10 张画面。在音频视图按空格则可试听选区。
+
+[MPEG-PS](../analyzer/inputs/src/ingest/mpegps.rs) 优先采用当前节目流映射表（PSM）的编码声明。没有声明时，在重组视频访问单元后按流 ID 确认 AVC 或 HEVC。声明的编码不受支持或缺少可靠依据时，保留视频轨道和原始包，不生成视频样本。`yams-probe info recording.ps --verbose --format json` 可查看流 ID 和限制原因。
 
 [Matroska / WebM](../analyzer/inputs/src/ingest/matroska.rs) 按轨道和块建立索引，支持 AVC、HEVC、VP8、VP9、AV1、ProRes、AAC、Opus、MP3、AC-3 和 E-AC-3 的原始样本。实际预览还取决于配置、样本和解码器能力。用 `yams-probe info recording.mkv --verbose --format json` 可查看轨道号、CodecID、配置状态和预览限制。字幕、未知编码和带内容变换的轨道保留声明及字节范围，可继续检查其他轨道。隐藏帧和负时间视频帧保留在记录中，按时间播放时跳过。
 
@@ -581,7 +636,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 ./yams-probe capture "$STREAM_URL" --protocol httpflv --duration 10 --format markdown
 ```
 
-前两条命令完全离线。[命令行样本](../analyzer/inputs/src/demo.rs) 故意让视频 DTS 从 99 毫秒回退到 90 毫秒，报告包含 `DTS_ROLLBACK`。第二条展开 AVC 配置，可找到 `AVCProfileIndication`。第三条需要设置可用的直播地址，`http://` 与 `https://` 地址必须显式传 `--protocol`（可选 `httpflv`、`httpfmp4`、`hls`、`dash`，或 `https://` 下的 `moq`）；桌面端 `yams-analyzer` 在直播栏下拉框中显式选择协议。`capture --duration` 接受整数秒以及带 `s`、`ms` 或 `us` 的正时长。
+前两条命令完全离线。[命令行样本](../analyzer/inputs/src/demo.rs) 故意让视频 DTS 从 99 毫秒回退到 90 毫秒，报告包含 `DTS_ROLLBACK`。第二条展开 AVC 配置，可找到 `AVCProfileIndication`。第三条需要设置可用的直播地址，`http://` 与 `https://` 地址必须显式传 `--protocol`（可选 `httpflv`、`httpfmp4`、`httpts`、`hls`、`dash`、`whep`，或 `https://` 下的 `moq`）；桌面端 `yams-analyzer` 在直播栏下拉框中显式选择协议。`capture --duration` 接受整数秒以及带 `s`、`ms` 或 `us` 的正时长。
 
 ---
 
@@ -623,7 +678,7 @@ curl -fsSN http://127.0.0.1:8000/rest/v1/node/watch
 
 普通查询和 watch 的首条 `snapshot` 共用 32 MiB 编码缓冲预算，按实际申请的缓冲容量计费。持有响应数据的最后一份引用释放后归还额度。编码中额度不足时，在发送响应头前返回 503，不会返回截断快照，也不影响已经同步的 watch。
 
-快照中的 `instance_id` 标识本次运行，服务重启后会改变。`state`、`server_revision`、`started_at` 和 `listeners[]` 给出宿主状态、版本、UTC 启动时间和实际协议端口。其余字段如下。
+快照中的 `instance_id` 标识本次运行，服务重启后会改变。`state`、`server_revision`、`started_at` 和 `listeners[]` 给出宿主状态、版本、UTC 启动时间和实际协议端口。MoQ 媒体监听标为 `moq_udp`，启用[对象中继](#moqt-object-relay)时另列 `moq_object_relay_udp`。公开的 `/rest/v1/moq-endpoint` 只公布媒体端口。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -718,14 +773,14 @@ media-server/
 │   ├── webrtc/                #   webrtc-formats: WebRTC SDP 扩展（ICE / DTLS / BUNDLE / MSID / RID / Simulcast）与 RFC 4571
 │   ├── stun/                  #   stun-formats: RFC 8489 / RFC 5780 / RFC 8445 STUN 报文与完整性校验
 │   ├── turn/                  #   turn-formats: RFC 8656 / RFC 8016 TURN 属性与 ChannelData 报文
-│   ├── moq/                   #   moq-formats: QUIC VarInt / MOQT 控制与数据流 / MSF / LOC / HTTP/3 / QPACK / WebTransport
+│   ├── moq/                   #   moq-formats: MOQT-23 vi64、控制与数据流 / MSF-02 / LOC-05 / HTTP/3、QPACK 与 WebTransport（QUIC VarInt）
 │   └── iana/                  #   iana-formats: IANA 地址族与传输协议号定义
 ├── servers/                   # 异步网络协议服务与 Sans-I/O 会话驱动层
 │   ├── rtmp/                  #   rtmp-server: RTMP 推拉流服务
 │   ├── rtsp/                  #   rtsp-server: RTSP 推拉流服务（TCP Interleaved & UDP）
 │   ├── http/                  #   http-server: Axum HTTP 服务（FLV / fMP4 / CMAF / HLS / DASH / WHIP / WHEP / REST / Metrics）
 │   ├── webrtc/                #   webrtc-server: ICE (Lite/Full) + ICE-TCP + DTLS-SRTP + RTX + Simulcast
-│   ├── moq/                   #   moq-server: quinn-proto QUIC + WebTransport H3 + MOQT 会话引擎
+│   ├── moq/                   #   moq-server: QUIC 端点、准入、发布代次和交付，双端共享 moq-proto 会话引擎
 │   ├── rtp/                   #   rtp-session: Sans-I/O RTP/RTCP 单轨与复用状态机、NACK/RTX 与单调时钟锚点
 │   ├── stun/                  #   stun-server: Sans-I/O STUN 客户端/服务端引擎与网络服务
 │   ├── turn/                  #   turn-server: Sans-I/O TURN 分配/中继引擎与网络服务
@@ -808,7 +863,7 @@ macOS 稳定版和 Alpha 都先给 App 做 Developer ID 签名、公证并附加
 
 ```bash
 cargo run --release --bin yam_client -- --format json pipe -i synthetic -o stats --max-frames 60
-cargo run --release -p analyzer-cli --bin yams-probe -- doctor --demo --format json
+cargo run --release -p analyzer-cli --features tui,deep-analysis --bin yams-probe -- doctor --demo --format json
 cargo run --release -p analyzer-cli --features deep-analysis -- video pixel landing/media/analyzer/train-passage.mp4 --record 453 --xy 326,325 --format json
 # macOS
 cargo run --release -p analyzer-gpui --bin yams-analyzer
@@ -863,6 +918,27 @@ npm run dev
 ```
 
 在 `studio/` 运行 `npm run build:pages` 会将落地页和静态 Studio 打包到 `dist/pages/`。本地预览用 `npm run preview -- --outDir dist/pages`，打开 `http://127.0.0.1:4173/`。本地和 PR 预览默认提供源码启动指引。[Pages 工作流](../.github/workflows/pages.yml) 在首个正式 Release 前提供与站点同时构建的预览包，后续读取最近正式版的校验清单并固定下载版本。自托管时请将自己的页面来源精确加入 `local_browser_origins`，并在同一来源保留 `studio/`。
+
+在仓库根目录用 `cargo build -p yams --bin yam_server` 构建调试服务端，安装 Studio 依赖和对应的 Playwright 浏览器后，可单独检查原生握手。每次检查都会启动临时本机服务，只有浏览器实际选定 `moqt-23` 才会通过。
+
+```sh
+npm --prefix studio run test:browser -- --moq-handshake=chromium
+npm --prefix studio run test:browser -- --moq-handshake=firefox
+npm --prefix studio run test:browser -- --moq-handshake=webkit
+```
+
+Chromium 检查可加环境变量 `STUDIO_CHROME_CHANNEL=chrome` 使用已安装的 Chrome。以下命令会分别启动两个页面，验证来源与应用协议拒绝、错误证书指纹、成功重连、实际音视频解码和会话回收。Chromium 走本机托管的 HTTPS Pages 测试页面，Firefox 和 WebKit 走回环地址。Chromium 和 WebKit 验证 H.264，Firefox 验证 VP8，音频均为 Opus。CI 的 `--pages` 检查包含 Chrome 推拉，协商失败即报错。
+
+```sh
+npm --prefix studio run build:pages
+npm --prefix studio run test:browser -- --moq
+npm --prefix studio run test:browser -- --moq=firefox
+npm --prefix studio run test:browser -- --moq=webkit
+```
+
+Studio 按所选分辨率、帧率和码率探测视频编码器。H.264 会试编码一帧合成画面。明确失败时，界面默认选择首个可用的视频编码，已经手选的编码不会自动更换。探测等候 3 秒后仍未得到结果时，H.264 仍可选择。启动 H.264 推流时，编码器必须在 12 秒建会总时限内、连接前成功输出测试关键帧。
+
+推流前，Studio 用实际音轨选择采集方式。如果浏览器的 `MediaStreamTrackProcessor` 只支持视频，或音轨需要转换采样率和声道数，Studio 从同源静态资源加载 AudioWorklet，以 48 kHz 双声道采集音频。采集缓冲最多容纳 1 秒音频（384 kB），编码队列最多容纳 50 块。超限或音轨意外结束时会停止推流并报告原因。
 
 ### 常用推拉流命令示例
 
@@ -922,15 +998,36 @@ cargo run --release --bin turn_server
 
 未指定文件时，`yam_server` 默认开启 RTMP、RTSP 和 HTTP，关闭 WebRTC 与 MoQ。通过 `--config` 或 `YAM_CONFIG` 指定的 `.ini` 或 `.toml` 文件必须可读。未知配置项和非法值会阻止启动。
 
-显式命令行参数优先于环境变量，环境变量优先于文件，缺省字段采用内置默认值。协议环境变量使用 `YAM_<协议>_<字段>`，例如 `YAM_RTMP_PORT=0` 让系统分配端口。MoQ 的会话数和待发送视频组数必须大于零。下方[示例配置](../config/config.example.ini)启用了所有协议。
+显式命令行参数优先于环境变量，环境变量优先于文件，缺省字段采用内置默认值。协议环境变量使用 `YAM_<协议>_<字段>`，例如 `YAM_RTMP_PORT=0` 让系统分配端口。MoQ 的会话数和待发送视频组数必须大于零。[示例配置](../config/config.example.ini)默认开启 RTMP、HTTP、RTSP、WebRTC 和 MoQ。其他监听器需要单独启用。
+
+### 6.1 可选监听与存档
+
+[完整示例](../config/config.example.ini)把新增监听绑定在回环地址并默认关闭。下面的端口是示例值。先选择需要的入口，再把对应段的 `enable` 改为 `true`。配置文件中不要保存实际口令或内容密钥。
+
+| 配置段 | 示例值与使用条件 |
+| --- | --- |
+| `[rtmps_server]`、`[rtsps_server]` | 分别使用 TCP 1936、322。配置自己的证书时，`cert_path` 与 `key_path` 必须同时提供 |
+| `[https_server]` | HTTPS 使用 TCP 8443。打开 `http3_enable` 后还需开放同端口 UDP。TLS 文件沿用同一对路径 |
+| `[rtsp_server]` | 明文 RTSP 可配置 `multicast.enable`、`multicast.base_group`、`multicast.group_count`、`multicast.base_port`、`multicast.interface`、`multicast.ttl` 和 `multicast.loopback`。本机开发模式禁用组播 |
+| `[srt_server]` | UDP 9000。`default_app` 与可选的 `default_stream` 补全路由。可调 `latency_ms`、`tlpktdrop`、`max_sessions` 和 `idle_timeout_ms`。启用 `require_encryption` 前通过 `YAM_SRT_PASSPHRASE` 提供口令，`pbkeylen` 的单位为字节 |
+| `[rist_server]` | 默认 `profile = main` 只占用一个 UDP 端口（1968）。`profile = simple` 用 `port` 收发 RTP，用 `port + 1` 收发 RTCP。沿用示例端口时需同时预留并放行 UDP 1968、1969。`mode` 取 `ingest` 或 `egress`，用 `app` 与 `stream` 指定目标。另有 `buffer_ms`、`virt_dst_port`、`max_sessions` 和 `idle_timeout_ms` |
+| `[gb28181_server]` | SIP 5060。设置 `server_id`、`domain`、`realm` 与 `auto_invite_channels`，通过 `YAM_GB28181_PASSWORD` 注入口令。`media_transport` 可选 `udp` 或 `tcp-passive`。设备端默认使用 SIP 服务器的 IP 作为媒体地址。若服务端用 `announced_media_ip` 在 SDP 中公布了另一个 IP，在设备推流 URL 中用 `mediaIp` 指定该单播 IP，地址族须与 SIP 服务器相同，例如 `sip://192.0.2.1:5060?mediaIp=192.0.2.2` |
+| `[relay]` | `jobs` 是 JSON 数组，`YAM_RELAY_JOBS` 替换整份列表。`activation` 可选 `always`、`manual` 或仅拉流支持的 `on-demand`。`idle_timeout_ms` 控制最后一位消费者离开后的保留时间 |
+| `[http_server]` 的 VOD 字段 | 先配置已有目录 `vod_root_dir`，再设置 `vod_record_live_cmaf`、`vod_max_recording_bytes` 和 `vod_max_total_bytes`。归档通过 `/vod/v1/{app}/{stream}/{file}` 读取 |
+| `[http_server]` 的 CMAF 保护字段 | `cmaf_cenc_scheme` 取 `cenc` 或 `cbcs`。设置 `cmaf_cenc_kid` 和 `YAM_HTTP_CMAF_CENC_KEY_HEX`，按需提供 `cmaf_cenc_key_uri`。`cbcs` 还需要 `cmaf_cenc_constant_iv_hex`，`cenc` 禁止该字段 |
+
+ONVIF 由客户端发起，DataChannel 与 SFrame 属于库接口。它们在服务端没有单独的 INI 段。
+
+### 6.2 本机示例
 
 ```ini
 [access]
-# Local development allows loopback listeners only.
-# For anonymous playback use mode = public-playback and list the allowed app/stream pairs.
 mode = local-development
+local_relay_control = false
 local_browser_origins = https://yams.zhuwenq.cc
-# streams = live/demo,live/camera
+
+[relay]
+jobs = []
 
 [logger]
 level = info
@@ -944,6 +1041,11 @@ chunk_size = 60000
 write_timeout_ms = 10000
 read_timeout_ms = 10000
 
+[rtmps_server]
+enable = false
+address = 127.0.0.1
+port = 1936
+
 [http_server]
 enable = true
 address = 127.0.0.1
@@ -956,10 +1058,47 @@ cmaf_part_target_duration_ms = 250
 cmaf_idle_timeout_ms = 30000
 cmaf_eos_grace_ms = 15000
 
+[https_server]
+enable = false
+address = 127.0.0.1
+port = 8443
+http3_enable = false
+
 [rtsp_server]
 enable = true
 address = 127.0.0.1
 port = 8554
+
+[rtsps_server]
+enable = false
+address = 127.0.0.1
+port = 322
+
+[srt_server]
+enable = false
+address = 127.0.0.1
+port = 9000
+default_app = live
+pbkeylen = 16
+tlpktdrop = true
+
+[rist_server]
+enable = false
+address = 127.0.0.1
+port = 1968
+profile = main
+mode = ingest
+app = live
+stream = rist
+
+[gb28181_server]
+enable = false
+address = 127.0.0.1
+port = 5060
+server_id = 34020000002000000001
+domain = 3402000000
+media_transport = udp
+auto_invite_channels = true
 
 [webrtc_server]
 enable = true
@@ -985,11 +1124,9 @@ setup_timeout_ms = 5000
 idle_timeout_ms = 30000
 
 [observability]
-# OTLP trace export is active when compiled with `--features otlp` or `--features full-observability`
 otlp_enable = true
 otlp_endpoint = http://127.0.0.1:4318/v1/traces
 service_name = yam_server
-# External monitoring URLs shown in the Studio console for YAMS Server (`GET /rest/v1/server-info`)
 prometheus_url = http://127.0.0.1:9090
 grafana_url = http://127.0.0.1:3000
 grafana_embed_url = http://127.0.0.1:3000/d/yams-overview/yams-media-server?orgId=1&kiosk
@@ -1072,10 +1209,13 @@ jaeger_url = http://127.0.0.1:16686
 | 草案标识 | 草案名称 | 对应模块 |
 | :--- | :--- | :--- |
 | [`draft-ietf-wish-whep`](https://datatracker.ietf.org/doc/draft-ietf-wish-whep/) | WebRTC HTTP Egress Protocol (WHEP) | `http-server`, `webrtc-server`, `studio` |
-| [`draft-ietf-moq-transport`](https://datatracker.ietf.org/doc/draft-ietf-moq-transport/) | Media over QUIC Transport (MOQT `draft-23`) | `moq-formats`, `moq-adapter`, `moq-server`, `studio` |
-| [`draft-ietf-moq-msf`](https://datatracker.ietf.org/doc/draft-ietf-moq-msf/) | Media over QUIC Streaming Format (MSF) | `moq-formats`, `moq-adapter`, `studio` |
-| [`draft-ietf-moq-loc`](https://datatracker.ietf.org/doc/draft-ietf-moq-loc/) | Low Overhead Media Container (LOC) | `moq-formats`, `moq-adapter`, `studio` |
-| [`draft-ietf-webtrans-http3`](https://datatracker.ietf.org/doc/draft-ietf-webtrans-http3/) | WebTransport over HTTP/3 | `moq-formats`, `moq-server`, `studio` |
+| [`draft-ietf-moq-transport-23`](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html) | Media over QUIC Transport (MOQT `draft-23`) | `moq-formats`, `moq-adapter`, `moq-server`, `studio` |
+| [`draft-ietf-moq-msf-02`](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html) | Media over QUIC Streaming Format (MSF) | `moq-formats`, `moq-adapter`, `studio` |
+| [`draft-ietf-moq-loc-05`](https://www.ietf.org/archive/id/draft-ietf-moq-loc-05.html) | Low Overhead Media Container (LOC) | `moq-formats`, `moq-adapter`, `studio` |
+| [`draft-ietf-webtrans-http3-02`](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-02.html) | 浏览器 SETTINGS 与 CONNECT 协商 | `moq-formats`, `moq-proto` |
+| [`draft-ietf-webtrans-http3-07`](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-07.html) | 浏览器 SETTINGS 与 CONNECT 协商 | `moq-formats`, `moq-proto` |
+| [`draft-ietf-webtrans-http3-17`](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html) | WebTransport over HTTP/3 | `moq-formats`, `moq-proto`, `studio` |
+| [`draft-ietf-quic-reliable-stream-reset-11`](https://www.ietf.org/archive/id/draft-ietf-quic-reliable-stream-reset-11.html) | Reliable QUIC Stream Resets | `moq-proto` |
 | [`draft-holmer-rmcat-transport-wide-cc-extensions-01`](https://datatracker.ietf.org/doc/html/draft-holmer-rmcat-transport-wide-cc-extensions-01) | RTP Extensions for Transport-Wide Congestion Control (TWCC) | `rtp-formats`, `webrtc-server` |
 | [`draft-alvestrand-rmcat-remb-03`](https://datatracker.ietf.org/doc/html/draft-alvestrand-rmcat-remb-03) | RTCP Message for Receiver Estimated Maximum Bitrate (REMB) | `rtp-formats`, `webrtc-server` |
 

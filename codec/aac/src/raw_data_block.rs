@@ -5,7 +5,7 @@ mod routing;
 use routing::Routing;
 pub use routing::Speaker;
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, StructSchema, SyntaxNode, WireDecode, WireInspect,
     WireSchema,
@@ -375,7 +375,7 @@ impl WireDecode for RawDataBlockPrefix {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use wire_codec::{BitHit, BitPos, SyntaxValue};
 
     #[test]

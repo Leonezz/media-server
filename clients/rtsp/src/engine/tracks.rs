@@ -222,10 +222,8 @@ impl RtspClientEngine {
                 }
                 _ => None,
             };
-            if let Some(out) = flushed
-                && (!out.frames.is_empty() || !out.dtmf_events.is_empty())
-            {
-                self.emit_ingested_frames(now, idx, out, tap);
+            if let Some(out) = flushed {
+                self.handle_ingest_output(now, idx, out, tap);
             }
         }
 
@@ -240,7 +238,7 @@ impl RtspClientEngine {
             if let ClientTrackPipeline::Ingest(ingest) = &mut self.tracks[idx].pipeline {
                 let out = ingest.finish();
                 finished &= !out.more;
-                self.emit_ingested_frames(now, idx, out, tap);
+                self.handle_ingest_output(now, idx, out, tap);
             }
         }
         finished
@@ -848,19 +846,19 @@ impl RtspClientEngine {
                 track.lineage.record(timestamp, seq, unit_id);
             }
         }
-        if !out.frames.is_empty() || !out.dtmf_events.is_empty() {
-            self.emit_ingested_frames(now, track_index, out, tap);
-        }
+        self.handle_ingest_output(now, track_index, out, tap);
         Ok(())
     }
 
-    fn emit_ingested_frames<T: WireTap>(
+    // A rejected packet can produce a diagnostic without any media or DTMF.
+    fn handle_ingest_output<T: WireTap>(
         &mut self,
         now: Instant,
         track_index: usize,
         out: RtpIngestOutput,
         tap: &mut T,
     ) {
+        yams_diagnostics::log_samples!(out.diagnostics);
         for item in out.frames {
             let frame = item.frame;
             let frame_seq = self.tap_seq.next_frame_seq();

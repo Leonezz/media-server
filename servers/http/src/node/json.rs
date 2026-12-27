@@ -98,6 +98,7 @@ pub(super) fn snapshot(source: &NodeSnapshot) -> impl Serialize + '_ {
                 ListenerProtocol::Rtsps => "rtsps",
                 ListenerProtocol::WebRtcUdp => "webrtc_udp",
                 ListenerProtocol::MoqUdp => "moq_udp",
+                ListenerProtocol::MoqObjectRelayUdp => "moq_object_relay_udp",
                 ListenerProtocol::SrtUdp => "srt_udp",
                 ListenerProtocol::RistUdp => "rist_udp",
                 ListenerProtocol::Gb28181Sip => "gb28181_sip",

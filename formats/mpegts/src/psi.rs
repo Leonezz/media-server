@@ -7,10 +7,10 @@ use wire_codec::{
 };
 
 use crate::{
-    crc::crc32_mpeg2,
     errors::{MpegTsFormatError, MpegTsFormatResult},
     packet::Pid,
 };
+use wire_codec::crc::crc32_mpeg2;
 
 pub mod table_id {
     pub const PAT: u8 = 0x00;

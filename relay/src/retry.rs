@@ -83,14 +83,20 @@ fn retry_moq(error: &MoqClientError) -> bool {
         Moq::ClientUtils(error) => transport(error),
         Moq::Proto(error) => matches!(error.as_ref(),
             MoqProtoError::ConnectRejected(status) if retry_status(*status)),
-        Moq::RequestRejected { code } => matches!(
-            code,
-            Request::TrackDoesNotExist
-                | Request::GoingAway
-                | Request::TooFarBehind
-                | Request::Timeout
-                | Request::InternalError
-        ),
+        // §9.4.1. Wire zero is a no-retry signal. Even an explicit
+        // interval never makes a permanent denial or redirect retryable.
+        Moq::RequestRejected { code, retry_after } => {
+            retry_after.is_some()
+                && matches!(
+                    code,
+                    Request::DoesNotExist
+                        | Request::GoingAway
+                        | Request::Unavailable
+                        | Request::ExcessiveLoad
+                        | Request::Timeout
+                        | Request::InternalError
+                )
+        }
         // No generic retry on transport codes. They include rejected
         // certificates and pin mismatches, as well as protocol violations.
         Moq::ConnectionClosed(close) => matches!(
@@ -188,6 +194,16 @@ fn retry_rist_proto(error: &rist_proto::RistProtoError) -> bool {
 }
 
 impl RelayError {
+    pub(super) fn minimum_backoff(&self) -> Duration {
+        match self {
+            Self::Moq(MoqClientError::RequestRejected {
+                retry_after: Some(minimum),
+                ..
+            }) => *minimum,
+            _ => Duration::ZERO,
+        }
+    }
+
     pub(super) fn retryable(&self) -> bool {
         use HttpFlvClientError as Flv;
         use RtmpClientError as Rtmp;
@@ -523,9 +539,28 @@ mod tests {
 
     #[test]
     fn moq_retries_availability_but_never_credentials_or_tls_failures() {
-        let rejected =
-            |code| RelayError::from(MoqClientError::RequestRejected { code }).retryable();
-        assert!(rejected(RequestErrorCode::TrackDoesNotExist));
+        let rejected = |code| {
+            RelayError::from(MoqClientError::RequestRejected {
+                code,
+                retry_after: Some(Duration::ZERO),
+            })
+            .retryable()
+        };
+        assert!(rejected(RequestErrorCode::DoesNotExist));
+        assert!(rejected(RequestErrorCode::Unavailable));
+        assert!(rejected(RequestErrorCode::ExcessiveLoad));
+        assert!(!rejected(RequestErrorCode::InvalidRange));
+        assert!(!rejected(RequestErrorCode::Redirect));
+        let unavailable = |retry_after| {
+            RelayError::from(MoqClientError::RequestRejected {
+                code: RequestErrorCode::Unavailable,
+                retry_after,
+            })
+        };
+        assert!(!unavailable(None).retryable());
+        let delayed = unavailable(Some(Duration::from_secs(90)));
+        assert!(delayed.retryable());
+        assert_eq!(delayed.minimum_backoff(), Duration::from_secs(90));
         assert!(!rejected(RequestErrorCode::Unauthorized));
         assert!(!rejected(RequestErrorCode::ExpiredAuthToken));
         let closed =

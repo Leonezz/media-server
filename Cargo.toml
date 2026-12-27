@@ -68,7 +68,9 @@ repository = "https://github.com/leonezz/media-server"
 [workspace.dependencies]
 bytes = "1"
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
-tokio-util = { version = "0.7.20", features = ["full"] }
+tokio-util = { version = "0.7.20", default-features = false }
+either = "1"
+zeroize = "1.9"
 tracing = { version = "0.1.44", features = ["log"] }
 async-trait = "0.1"
 opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest"] }
@@ -114,6 +116,7 @@ sha1 = "0.10.7"
 sha2 = "0.10.9"
 crc32fast = "1.5.6"
 itertools = "0.14.0"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures = "0.3.34"
 base64 = "0.22.1"
 url = "2.5.9"
@@ -145,6 +148,7 @@ libc = "0.2"
 pprof = { version = "0.14", default-features = false, features = ["flamegraph"] }
 fxprof-processed-profile = "0.8"
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring", "log"] }
+moq-quinn-proto = { package = "quinn-proto", git = "https://github.com/quinn-rs/quinn.git", rev = "01b1d12898276327c00cefb8945856bbc3a0df25", default-features = false, features = ["rustls-ring", "tracing-log"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
@@ -218,6 +222,7 @@ matroska-formats = { path = "formats/matroska" }
 ogg-formats = { path = "formats/ogg" }
 moq-formats = { path = "formats/moq" }
 mp4-formats = { path = "formats/mp4" }
+mpeg2-formats = { path = "formats/mpeg2" }
 mpegps-formats = { path = "formats/mpegps" }
 mpegts-formats = { path = "formats/mpegts" }
 onvif-formats = { path = "formats/onvif" }

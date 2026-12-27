@@ -20,6 +20,10 @@ pub enum Gb28181ServerError {
     StreamCenter(#[from] stream_center::errors::StreamCenterError),
     #[error("invalid stream identifier: {0}")]
     InvalidStream(#[from] stream_types::InvalidStreamValue),
+    #[error("GB28181 registration expired during catalog query")]
+    DeviceExpired,
+    #[error("GB28181 device unregistered during catalog query")]
+    DeviceUnregistered,
     #[error("GB28181 control channel closed")]
     ControlClosed,
     #[error("GB28181 command timed out")]
@@ -38,6 +42,8 @@ impl Diagnostic for Gb28181ServerError {
             Self::Auth(ref e) => return e.diagnostic(),
             Self::StreamCenter(ref e) => return e.diagnostic(),
             Self::InvalidStream(_) => reason!("gb28181.invalid_stream"),
+            Self::DeviceExpired => reason!("gb28181.device_expired"),
+            Self::DeviceUnregistered => reason!("gb28181.device_unregistered"),
             Self::ControlClosed => reason!("gb28181.control_closed"),
             Self::Timeout => reason!("gb28181.timeout"),
             Self::InvalidConfig(detail) => reason!("gb28181.config", detail),

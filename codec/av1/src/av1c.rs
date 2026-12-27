@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, fmt, str::FromStr};
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, DelimitedFields, InspectReport, StructSchema,
     SyntaxValue, TextCursor, TextFieldError, TextInspect, WireDecode, WireEncode, WireInspect,

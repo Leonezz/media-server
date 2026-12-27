@@ -71,6 +71,67 @@ fn rejected(result: AppResult<AppConfig>) -> AppError {
 }
 
 #[test]
+fn example_has_one_opt_in_gb28181_listener() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/config.example.ini");
+    let ini = std::fs::read_to_string(example).unwrap();
+    assert_eq!(ini.matches("[gb28181_server]").count(), 1);
+    let args = ["--config", example];
+    assert!(!load(&args, &[]).unwrap().gb28181_server.enable);
+    let cfg = load(
+        &args,
+        &[
+            ("YAM_GB28181_ENABLE", "true"),
+            ("YAM_GB28181_PASSWORD", "example-test-only"),
+        ],
+    )
+    .unwrap();
+    assert!(cfg.gb28181_server.enable);
+    let gb = cfg.gb28181_server.config;
+    assert_eq!(gb.sip_port, 5060);
+    assert_eq!(gb.server_id.to_string(), "34020000002000000001");
+    assert_eq!(gb.domain, "3402000000");
+    assert_eq!(gb.announced_media_ip, None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("custom.ini");
+    std::fs::write(
+        &path,
+        ini.replacen("domain = 3402000000", "domain = 3101000000", 1),
+    )
+    .unwrap();
+    let cfg = load(&["--config", path.to_str().unwrap()], &[]).unwrap();
+    assert_eq!(cfg.gb28181_server.config.domain, "3101000000");
+}
+
+#[test]
+fn gb28181_announced_media_ip_resolves_file_and_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gb28181.ini");
+    std::fs::write(
+        &config,
+        "[gb28181_server]\nenable=true\naddress=0.0.0.0\nannounced_media_ip=192.0.2.7\n",
+    )
+    .unwrap();
+    let args = ["--config", config.to_str().unwrap()];
+    let cfg = load(&args, &[]).unwrap();
+    let gb = &cfg.gb28181_server.config;
+    assert!(gb.address.is_unspecified());
+    assert_eq!(gb.announced_media_ip, Some("192.0.2.7".parse().unwrap()));
+    let cfg = load(&args, &[("YAM_GB28181_ANNOUNCED_MEDIA_IP", "192.0.2.8")]).unwrap();
+    assert_eq!(
+        cfg.gb28181_server.config.announced_media_ip,
+        Some("192.0.2.8".parse().unwrap())
+    );
+    let error = rejected(load(
+        &args,
+        &[("YAM_GB28181_ANNOUNCED_MEDIA_IP", "invalid")],
+    ));
+    assert!(
+        matches!(error, AppError::InvalidConfig {field, origin: "environment", ..} if field == "gb28181_server.announced_media_ip")
+    );
+}
+
+#[test]
 fn chunk_size_errors_keep_the_rtmp_cause_and_configuration_source() {
     for value in [1, 0xff_ffff, 0x100_0000, 0x7fff_ffff] {
         let cfg = load(&[], &[("YAM_RTMP_CHUNK_SIZE", &value.to_string())]).unwrap();
@@ -92,6 +153,7 @@ fn no_file_uses_defaults_but_an_explicit_missing_path_fails() {
     assert!(cfg.webrtc().is_none());
     assert_eq!(cfg.rtmp_server.config.port(), 1935);
     assert_eq!(cfg.moq_server.config.max_pending_video_groups.get(), 2);
+    assert_eq!(cfg.moq_server.config.object_relay_port, None);
     for (args, env, origin) in [
         (vec!["--config", "missing-yams-config.ini"], vec![], "CLI"),
         (
@@ -108,6 +170,59 @@ fn no_file_uses_defaults_but_an_explicit_missing_path_fails() {
         assert!(message.contains(origin) && message.contains("io.not_found"));
         assert!(!message.contains("missing-yams-config"));
     }
+}
+
+#[test]
+fn example_keeps_optional_listeners_off_and_supports_explicit_opt_in() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/config.example.ini");
+    let from_file = |vars: &[(&str, &str)]| load(&["--config", example], vars).unwrap();
+    let local = from_file(&[]);
+    assert!(local.srt().is_none() && local.rist().is_none());
+    assert!(!local.https_server.enable && !local.https_server.config.http3_enable);
+    assert!(!local.rtsps_server.enable && !local.rtmps_server.enable);
+    assert!(local.vod_archive.is_none());
+    assert!(local.cmaf_packager.cenc().is_none());
+
+    let live = from_file(&[("YAM_SRT_ENABLE", "true"), ("YAM_RIST_ENABLE", "true")]);
+    assert_eq!(live.srt().unwrap().port, 9000);
+    let rist = live.rist().unwrap();
+    assert_eq!(rist.port, 1968);
+    assert_eq!(rist.app, "live");
+    assert_eq!(rist.stream, "rist");
+}
+
+#[test]
+fn moq_object_relay_port_is_optional_checked_and_preserves_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.ini");
+    std::fs::write(
+        &path,
+        "[moq_server]\nenable=true\nport=4443\nobject_relay_port=4444\n",
+    )
+    .unwrap();
+    let args = ["--config", path.to_str().unwrap()];
+    let cfg = load(&args, &[]).unwrap();
+    assert_eq!(cfg.moq().unwrap().port, 4443);
+    assert_eq!(cfg.moq().unwrap().object_relay_port, Some(4444));
+    let cfg = load(
+        &args,
+        &[("YAM_MOQ_PORT", "0"), ("YAM_MOQ_OBJECT_RELAY_PORT", "0")],
+    )
+    .unwrap();
+    assert_eq!(cfg.moq().unwrap().port, 0);
+    assert_eq!(cfg.moq().unwrap().object_relay_port, Some(0));
+    for value in ["4443", "65536", "invalid", ""] {
+        let err = rejected(load(&args, &[("YAM_MOQ_OBJECT_RELAY_PORT", value)]));
+        assert!(
+            matches!(err, AppError::InvalidConfig { field, origin: "environment", .. }
+            if field == "moq_server.object_relay_port")
+        );
+    }
+    let err = rejected(load(&args, &[("YAM_MOQ_PORT", "4444")]));
+    assert!(
+        matches!(err, AppError::InvalidConfig { field, origin: "file", .. }
+        if field == "moq_server.object_relay_port")
+    );
 }
 
 #[test]
@@ -998,6 +1113,7 @@ fn moq_relay_options_and_udp_listener_are_checked_before_dialing() {
                 ("YAM_ACCESS_MODE", "local-development"),
                 ("YAM_MOQ_ENABLE", moq),
                 ("YAM_MOQ_PORT", "4443"),
+                ("YAM_MOQ_OBJECT_RELAY_PORT", "4444"),
                 ("YAM_HTTP_PORT", "4443"),
                 ("YAM_RELAY_JOBS", &raw),
             ],
@@ -1022,6 +1138,21 @@ fn moq_relay_options_and_udp_listener_are_checked_before_dialing() {
     raw["protocol"] = "moq-quic".into();
     raw["moq_publish_mode"] = "publish".into();
     cfg(&raw, "false").unwrap().validate().unwrap();
+    for (mut candidate, scheme) in [(raw, "moqt"), (job.clone(), "https")] {
+        candidate["url"] = format!("{scheme}://127.0.0.1:4444/moq/live/cam").into();
+        cfg(&candidate, "false").unwrap().validate().unwrap();
+        let mut config = cfg(&candidate, "true").unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(err.public_message().contains("relay.local_listener"));
+        // Recheck the OS-assigned port after a dynamic bind.
+        config.moq_server.config.object_relay_port = Some(0);
+        config.validate().unwrap();
+        let moq = config.moq().unwrap();
+        let err = config
+            .check_moq_listeners(moq.address, moq.port, Some(4444))
+            .unwrap_err();
+        assert!(err.public_message().contains("relay.local_listener"));
+    }
     for (key, value) in [
         ("direction", serde_json::json!("pull")),
         ("protocol", serde_json::json!("moq-quic")),
@@ -1591,4 +1722,31 @@ bogus = 1
         "{}",
         err.public_message()
     );
+}
+
+#[test]
+fn monitoring_urls_reject_unsafe_schemes_and_embedded_credentials() {
+    for (flag, env_key) in [
+        ("--prometheus-url", "YAM_PROMETHEUS_URL"),
+        ("--grafana-url", "YAM_GRAFANA_URL"),
+        ("--grafana-embed-url", "YAM_GRAFANA_EMBED_URL"),
+        ("--jaeger-url", "YAM_JAEGER_URL"),
+    ] {
+        for bad in [
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "http://admin:secret@127.0.0.1:3000",
+        ] {
+            let err = rejected(load(&[flag, bad], &[]));
+            assert!(
+                !err.public_message().contains("secret"),
+                "{env_key} leaked credential: {}",
+                err.public_message()
+            );
+        }
+        let ok = load(&[flag, "https://obs.example.com/panel?kiosk=1"], &[]);
+        assert!(ok.is_ok(), "{env_key} rejected valid https URL");
+        let empty = load(&[flag, ""], &[]);
+        assert!(empty.is_ok(), "{env_key} rejected empty value");
+    }
 }

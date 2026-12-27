@@ -34,7 +34,7 @@ sdp-formats = { workspace = true }
 media-core = { workspace = true }
 webrtc-formats = { workspace = true }
 webrtc-proto = { workspace = true }
-wire-codec = { workspace = true }
+wire-codec = { workspace = true, features = ["framed"] }
 
 [dev-dependencies]
 yams-diagnostics = { workspace = true, features = ["test-support"] }

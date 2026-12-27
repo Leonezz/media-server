@@ -9,7 +9,7 @@ use std::{
     num::{NonZeroU8, NonZeroU32},
 };
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     BitCursor, BitWrite, ByteCursor, InspectLabel, MsbBitReader, MsbBitWriter, StructSchema,
     SyntaxValue, WireDecode, WireInspect, WireSchema,

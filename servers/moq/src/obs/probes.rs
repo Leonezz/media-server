@@ -4,8 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use moq_quinn_proto::ConnectionStats;
 use observability::{NodeGuard, ObservabilityHub, VideoProgress};
-use quinn_proto::ConnectionStats;
 use stream_center::gop::CodedVideoTiming;
 
 use crate::engine::underlay_engine::MoqUnderlayKind;

@@ -58,6 +58,10 @@ pub mod targets {
     pub const RTP_ULPFEC_PACKET: InspectTarget = InspectTarget::named("RtpUlpFecPacket");
     pub const RTP_FLEXFEC_PACKET: InspectTarget = InspectTarget::named("RtpFlexFecPacket");
     pub const RTCP_COMPOUND: InspectTarget = InspectTarget::named("RtcpCompound");
+    pub const MOQT_CONTROL: InspectTarget = InspectTarget::named("MoqtControl");
+    pub const MOQT_REQUEST: InspectTarget = InspectTarget::named("MoqtRequest");
+    pub const MSF_CATALOG: InspectTarget = InspectTarget::named("MsfCatalog");
+    pub const LOC_PROPERTIES: InspectTarget = InspectTarget::named("LocObjectProperties");
     pub const SCTP_PACKET: InspectTarget = InspectTarget::named("SctpPacket");
     pub const SFRAME_PACKET: InspectTarget = InspectTarget::named("SFramePacket");
     pub const WS_FRAME: InspectTarget = InspectTarget::named("WsFrame");
@@ -161,6 +165,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::RTP_ULPFEC_PACKET
         | crate::targets::RTP_FLEXFEC_PACKET
         | crate::targets::RTCP_COMPOUND
+        | crate::targets::MOQT_CONTROL
+        | crate::targets::MOQT_REQUEST
+        | crate::targets::LOC_PROPERTIES
         | crate::targets::SCTP_PACKET
         | crate::targets::SFRAME_PACKET
         | crate::targets::WS_FRAME
@@ -174,6 +181,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::ISOBMFF_BOX
         | crate::targets::OGG_PAGE
         | crate::targets::MATROSKA_RECORD
+        | crate::targets::MSF_CATALOG
         | crate::targets::MATROSKA_SAMPLE
         | crate::targets::MP4_SAMPLE
         | crate::targets::MPEGTS_PACKET
@@ -218,6 +226,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::ONVIF_SOAP
         | crate::targets::HLS_PLAYLIST
         | crate::targets::DASH_MPD
+        | crate::targets::MOQT_CONTROL
+        | crate::targets::MOQT_REQUEST
+        | crate::targets::MSF_CATALOG
         | crate::targets::STUN_MESSAGE
         | crate::targets::TURN_CHANNEL_DATA
         | crate::targets::RTCP_COMPOUND
@@ -248,6 +259,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         }
         crate::targets::SRT_PACKET => &["seq_number", "control_type"],
         crate::targets::RIST_GRE => &["protocol_type"],
+        crate::targets::MOQT_CONTROL | crate::targets::MOQT_REQUEST => {
+            &["message_type", "message_length"]
+        }
         _ => &[],
     };
     let payload = match target {
@@ -261,6 +275,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::ONVIF_SOAP
         | crate::targets::HLS_PLAYLIST
         | crate::targets::DASH_MPD
+        | crate::targets::MSF_CATALOG
         | crate::targets::WEBVTT_DOCUMENT => PayloadKind::TextUtf8,
         targets::HTTP_REQUEST | targets::HTTP_RESPONSE => PayloadKind::TextUtf8,
         _ => PayloadKind::Binary,
@@ -286,6 +301,9 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::RTP_ULPFEC_PACKET => "ULPFEC",
         crate::targets::RTP_FLEXFEC_PACKET => "FLEXFEC",
         crate::targets::RTCP_COMPOUND => "RTCP",
+        crate::targets::MOQT_CONTROL | crate::targets::MOQT_REQUEST => "MOQT",
+        crate::targets::MSF_CATALOG => "MSF",
+        crate::targets::LOC_PROPERTIES => "LOC",
         crate::targets::SCTP_PACKET => "SCTP",
         crate::targets::SFRAME_PACKET => "SFrame",
         crate::targets::WS_FRAME => "WS",

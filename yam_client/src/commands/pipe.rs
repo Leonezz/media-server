@@ -95,7 +95,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             ice_restart_after: None,
             ice_restart_rebind: false,
             moq_underlay: args.moq_underlay,
-            moq_fetch: None,
+            moq: Default::default(),
             ordered: outputs.iter().any(|o| matches!(o, Output::Recording(_))),
         };
         spawn_protocol_pull_source(cfg, tap.producer(), cancel.clone())?

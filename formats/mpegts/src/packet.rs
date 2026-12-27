@@ -243,6 +243,20 @@ impl Pcr {
     unit = "bytes",
     doc = "Trailing 0xFF stuffing bytes filling the remainder of the adaptation field."
 )]
+#[wire_transient(pcr_flag, doc = "Signals presence of the 48-bit PCR field.")]
+#[wire_transient(opcr_flag, doc = "Signals presence of the 48-bit OPCR field.")]
+#[wire_transient(
+    splicing_point_flag,
+    doc = "Signals presence of the 8-bit splice_countdown field."
+)]
+#[wire_transient(
+    transport_private_data_flag,
+    doc = "Signals presence of length-prefixed transport private data bytes."
+)]
+#[wire_transient(
+    adaptation_field_extension_flag,
+    doc = "Signals presence of a length-prefixed adaptation field extension."
+)]
 pub struct AdaptationField {
     /// Indicates a discontinuity state for the transport stream packet.
     pub discontinuity_indicator: bool,
@@ -250,16 +264,6 @@ pub struct AdaptationField {
     pub random_access_indicator: bool,
     /// Prioritizes the elementary stream data carried in this packet.
     pub elementary_stream_priority_indicator: bool,
-    /// Signals presence of the 48-bit PCR field.
-    pub pcr_flag: bool,
-    /// Signals presence of the 48-bit OPCR field.
-    pub opcr_flag: bool,
-    /// Signals presence of the 8-bit splice_countdown field.
-    pub splicing_point_flag: bool,
-    /// Signals presence of length-prefixed transport private data bytes.
-    pub transport_private_data_flag: bool,
-    /// Signals presence of a length-prefixed adaptation field extension.
-    pub adaptation_field_extension_flag: bool,
     /// Program clock reference value derived from the 27 MHz system clock.
     pub pcr: Option<Pcr>,
     /// Original program clock reference value copied during re-multiplexing.
@@ -366,20 +370,26 @@ impl AdaptationField {
                     force_flags_byte: af_len_usize == 1,
                     ..AdaptationField::default()
                 };
-                sub.msb_fields::<1, _, _, _, _>(f.flags, |b| {
+                let (
+                    pcr_flag,
+                    opcr_flag,
+                    splicing_point_flag,
+                    transport_private_data_flag,
+                    adaptation_field_extension_flag,
+                ) = sub.msb_fields::<1, _, _, _, _>(f.flags, |b| {
                     af.discontinuity_indicator = b.bit(f.discontinuity_indicator)?;
                     af.random_access_indicator = b.bit(f.random_access_indicator)?;
                     af.elementary_stream_priority_indicator =
                         b.bit(f.elementary_stream_priority_indicator)?;
-                    af.pcr_flag = b.bit(f.pcr_flag)?;
-                    af.opcr_flag = b.bit(f.opcr_flag)?;
-                    af.splicing_point_flag = b.bit(f.splicing_point_flag)?;
-                    af.transport_private_data_flag = b.bit(f.transport_private_data_flag)?;
-                    af.adaptation_field_extension_flag =
-                        b.bit(f.adaptation_field_extension_flag)?;
-                    Ok::<_, MpegTsFormatError>(())
+                    Ok::<_, MpegTsFormatError>((
+                        b.bit(f.pcr_flag)?,
+                        b.bit(f.opcr_flag)?,
+                        b.bit(f.splicing_point_flag)?,
+                        b.bit(f.transport_private_data_flag)?,
+                        b.bit(f.adaptation_field_extension_flag)?,
+                    ))
                 })?;
-                if af.pcr_flag {
+                if pcr_flag {
                     if sub.remaining() < Pcr::LEN {
                         return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
                             flag: "pcr",
@@ -389,7 +399,7 @@ impl AdaptationField {
                     }
                     af.pcr = Some(Pcr::decode_field(sub, f.pcr)?);
                 }
-                if af.opcr_flag {
+                if opcr_flag {
                     if sub.remaining() < Pcr::LEN {
                         return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
                             flag: "opcr",
@@ -399,7 +409,7 @@ impl AdaptationField {
                     }
                     af.opcr = Some(Pcr::decode_field(sub, f.opcr)?);
                 }
-                if af.splicing_point_flag {
+                if splicing_point_flag {
                     if sub.remaining() < 1 {
                         return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
                             flag: "splice_countdown",
@@ -409,7 +419,7 @@ impl AdaptationField {
                     }
                     af.splice_countdown = Some(sub.i8(f.splice_countdown)?);
                 }
-                if af.transport_private_data_flag {
+                if transport_private_data_flag {
                     if sub.remaining() < 1 {
                         return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
                             flag: "transport_private_data_length",
@@ -431,7 +441,7 @@ impl AdaptationField {
                     af.transport_private_data =
                         Some(sub.bytes(f.transport_private_data, usize::from(priv_len))?);
                 }
-                if af.adaptation_field_extension_flag {
+                if adaptation_field_extension_flag {
                     if sub.remaining() < 1 {
                         return Err(MpegTsFormatError::AdaptationFieldBodyTooShort {
                             flag: "adaptation_field_extension_length",

@@ -1,9 +1,7 @@
 use super::au_header::AuHeader;
+use bytes::{Bytes, BytesMut};
+use either::Either;
 use std::fmt;
-use tokio_util::{
-    bytes::{Bytes, BytesMut},
-    either::Either,
-};
 use wire_codec::WireSchema;
 pub mod packet_size;
 pub mod reader;

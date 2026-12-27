@@ -291,14 +291,29 @@ fn weak_or_conflicting_evidence_does_not_hijack_legacy_formats() {
         detect_format(b"\x12\0", Some(Path::new("av1.obu"))),
         formats::AV1_OBU
     );
-    assert_eq!(
-        detect_format(b"\0\0\x01\x67\x64", None),
-        formats::AVC_ANNEX_B
-    );
-    assert_eq!(
-        detect_format(b"\0\0\x01\x42\x01", None),
-        formats::HEVC_ANNEX_B
-    );
+    // A start code and a partial SPS cannot distinguish an unlabelled
+    // capture. An explicit extension still selects the intended reader.
+    for (prefix, name, complete, format) in [
+        (
+            b"\0\0\x01\x67\x64",
+            "capture.h264",
+            &include_bytes!("../../decode/tests/avc_cavlc.h264")[..],
+            formats::AVC_ANNEX_B,
+        ),
+        (
+            b"\0\0\x01\x42\x01",
+            "capture.h265",
+            &include_bytes!("../../decode/tests/pq-hevc.h265")[..],
+            formats::HEVC_ANNEX_B,
+        ),
+    ] {
+        assert_eq!(
+            detect_format(prefix, None),
+            analyzer_inputs::InputFormat::UNKNOWN
+        );
+        assert_eq!(detect_format(prefix, Some(Path::new(name))), format);
+        assert_eq!(detect_format(complete, None), format);
+    }
 }
 
 #[test]

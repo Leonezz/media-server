@@ -191,6 +191,9 @@ impl crate::SessionQueries for SessionIndex {
         })
     }
     fn sample_fragments(&self, id: FrameId) -> Option<&[std::ops::Range<usize>]> {
+        if let Some(record) = self.container_configs.mpegps.get(&id) {
+            return Some(&record.payload);
+        }
         if let Some(parts) = self.container_configs.ogg.fragments(id) {
             return Some(parts);
         }
@@ -203,7 +206,18 @@ impl crate::SessionQueries for SessionIndex {
         }
     }
     fn frame_fragments(&self, id: FrameId) -> Option<&[std::ops::Range<usize>]> {
-        self.container_configs.ogg.fragments(id)
+        self.container_configs
+            .mpegps
+            .get(&id)
+            .map(|r| r.payload.as_slice())
+            .or_else(|| self.container_configs.ogg.fragments(id))
+    }
+    fn unit_fragments(&self, unit: &crate::SubUnit) -> Option<&[std::ops::Range<usize>]> {
+        self.container_configs
+            .mpegps
+            .get(&unit.frame_id)?
+            .unit(unit.id)
+            .map(|spec| spec.ranges.as_slice())
     }
     fn fragmented(&self, frame: &crate::MediaFrame) -> bool {
         fragmented(self.format, frame)
@@ -218,8 +232,8 @@ impl crate::SessionQueries for SessionIndex {
                 )
         )
     }
-    fn is_text_event(&self, event: &crate::SignalingEvent) -> bool {
-        event.protocol == "MSF"
+    fn related_packet(&self, record: crate::TransportId) -> Option<crate::PacketId> {
+        self.container_configs.loc_packets.get(&record).copied()
     }
     fn backlink_width(&self) -> Option<usize> {
         (self.format == crate::formats::FLV).then_some(flv_formats::file::PreviousTagSize::LEN)
@@ -235,6 +249,7 @@ impl crate::ContainerProjection for SessionIndex {
             .matroska
             .capabilities(id)
             .or_else(|| self.container_configs.ogg.capabilities(id))
+            .or_else(|| self.container_configs.mpeg_tracks.get(&id))
             .or_else(|| {
                 self.container_configs
                     .video_track

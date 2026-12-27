@@ -26,6 +26,7 @@ impl RecvTrack {
         tap_seq: &mut TapSequencer,
         events: &mut VecDeque<WebRtcClientEvent>,
     ) {
+        yams_diagnostics::log_samples!(out.diagnostics);
         for item in out.frames {
             let frame = item.frame;
             let frame_seq = tap_seq.next_frame_seq();

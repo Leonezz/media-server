@@ -33,6 +33,7 @@ matroska-formats.workspace = true
 ogg-formats.workspace = true
 mp4-formats.workspace = true
 mp4-adapter.workspace = true
+moq-formats.workspace = true
 mpegts-formats.workspace = true
 mpegts-adapter.workspace = true
 mpegps-formats.workspace = true

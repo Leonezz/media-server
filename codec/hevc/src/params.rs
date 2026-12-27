@@ -10,7 +10,7 @@ use wire_codec::{
 use crate::{
     errors::{HevcCodecError, HevcCodecResult},
     nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
-    ptl::{HevcProfileTierLevel, HevcSubLayerCountMinus1},
+    ptl::{HevcProfileTierLevel, HevcRbspProfileTierLevel, HevcSubLayerCountMinus1},
     slice::{SlicePps, SliceSps},
 };
 
@@ -427,7 +427,7 @@ pub struct HevcConformanceWindow {
 }
 
 /// HEVC Video Parameter Set (`VPS_NUT`, type `32`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "hevc_vps_nalu", spec = media_standards::H265_V10, syntax = "7.3.2.1")]
 #[wire_scope(
     vps_rbsp,
@@ -437,6 +437,10 @@ pub struct HevcConformanceWindow {
     vps_reserved_0xffff_16bits,
     hex,
     doc = "Reserved 16-bit marker preceding profile_tier_level, written as 0xFFFF."
+)]
+#[wire_transient(
+    vps_max_sub_layers_minus1,
+    doc = "Number of temporal layer slots in profile_tier_level (0..=6)."
 )]
 pub struct HevcVps {
     /// 4-bit VPS identifier (0..=15) referenced by SPSs and SEI messages.
@@ -451,14 +455,11 @@ pub struct HevcVps {
     /// 6-bit maximum number of layers in the coded video sequence minus 1 (0..=63, total layers = value + 1).
     #[wire(rename = "vps_max_layers_minus1")]
     pub max_layers_minus1: HevcMaxLayersMinus1,
-    /// 3-bit maximum number of temporal sub-layers minus 1 (0..=6, 7 is forbidden), sizing sub-layer entries in profile_tier_level.
-    #[wire(rename = "vps_max_sub_layers_minus1")]
-    pub max_sub_layers_minus1: HevcSubLayerCountMinus1,
     /// 1-bit flag indicating whether temporal sub-layer inter prediction is strictly nested for unrestricted upswitching.
     #[wire(rename = "vps_temporal_id_nesting_flag")]
     pub temporal_id_nesting_flag: bool,
     /// General and optional per-sub-layer profile, tier, and level syntax for the coded video sequence.
-    pub profile_tier_level: HevcProfileTierLevel,
+    pub profile_tier_level: HevcRbspProfileTierLevel,
 }
 
 impl Default for HevcVps {
@@ -468,14 +469,17 @@ impl Default for HevcVps {
             base_layer_internal_flag: true,
             base_layer_available_flag: true,
             max_layers_minus1: HevcMaxLayersMinus1::ZERO,
-            max_sub_layers_minus1: HevcSubLayerCountMinus1::ZERO,
             temporal_id_nesting_flag: true,
-            profile_tier_level: HevcProfileTierLevel::default(),
+            profile_tier_level: HevcRbspProfileTierLevel::default(),
         }
     }
 }
 
 impl HevcVps {
+    pub fn max_sub_layers_minus1(&self) -> HevcSubLayerCountMinus1 {
+        self.profile_tier_level.max_sub_layers_minus1()
+    }
+
     pub fn from_nalu(nalu: &HevcNalUnit) -> HevcCodecResult<Self> {
         if nalu.header.nal_unit_type != HevcNaluType::VpsNut {
             return Err(HevcCodecError::UnexpectedNaluType {
@@ -497,20 +501,28 @@ impl HevcVps {
         let max_layers_minus1 = b.try_map_bits(f.max_layers_minus1, 6, |v| {
             Ok::<_, HevcCodecError>(HevcMaxLayersMinus1::from_6bits(v as u8))
         })?;
-        let max_sub_layers_minus1 = b.try_map_bits(f.max_sub_layers_minus1, 3, |v| {
+        let max_sub_layers_minus1 = b.try_map_bits(f.vps_max_sub_layers_minus1, 3, |v| {
             HevcSubLayerCountMinus1::try_new(v as u8)
         })?;
         let temporal_id_nesting_flag = b.bit(f.temporal_id_nesting_flag)?;
-        let _reserved_ffff = b.u16_bits(f.vps_reserved_0xffff_16bits, 16)?;
+        b.try_map_bits(f.vps_reserved_0xffff_16bits, 16, |value| {
+            if value == u64::from(u16::MAX) {
+                Ok(())
+            } else {
+                Err(HevcCodecError::InvalidParameterSet {
+                    context: "vps_reserved_0xffff_16bits",
+                    reason: "expected all one bits".into(),
+                })
+            }
+        })?;
         let profile_tier_level = b.scope(f.profile_tier_level, |pb| {
-            HevcProfileTierLevel::decode_rbsp(pb, max_sub_layers_minus1)
+            HevcRbspProfileTierLevel::decode_rbsp(pb, max_sub_layers_minus1)
         })?;
         Ok(Self {
             vps_id,
             base_layer_internal_flag,
             base_layer_available_flag,
             max_layers_minus1,
-            max_sub_layers_minus1,
             temporal_id_nesting_flag,
             profile_tier_level,
         })
@@ -525,12 +537,11 @@ impl HevcVps {
         bw.write_bit(self.base_layer_available_flag);
         bw.write_bits(6, u64::from(self.max_layers_minus1.get()))
             .expect("6-bit max_layers_minus1");
-        bw.write_bits(3, u64::from(self.max_sub_layers_minus1.get()))
+        bw.write_bits(3, u64::from(self.max_sub_layers_minus1().get()))
             .expect("3-bit max_sub_layers_minus1");
         bw.write_bit(self.temporal_id_nesting_flag);
         bw.write_bits(16, 0xFFFF).expect("16-bit reserved_ffff");
-        self.profile_tier_level
-            .encode_rbsp(&mut bw, self.max_sub_layers_minus1);
+        self.profile_tier_level.write_rbsp(&mut bw);
         bw.write_bit(false);
         bw.write_ue(1).expect("ue(1)");
         bw.write_ue(0).expect("ue(0)");
@@ -597,7 +608,7 @@ impl From<HevcVps> for HevcNalUnit {
 }
 
 /// HEVC Sequence Parameter Set (`SPS_NUT`, type `33`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "hevc_sps_nalu", spec = media_standards::H265_V10, syntax = "7.3.2.2.1")]
 #[wire_scope(
     sps_rbsp,
@@ -644,18 +655,19 @@ impl From<HevcVps> for HevcNalUnit {
     doc = "Display resolution after SubWidthC/SubHeightC crop"
 )]
 #[wire_computed(rfc6381_codec, doc = "HEVC codec string derived from profile, tier, level and compatibility flags.", spec = media_standards::ISO_14496_15_2022, semantics = "Annex E.3")]
+#[wire_transient(
+    sps_max_sub_layers_minus1,
+    doc = "Number of temporal layer slots in profile_tier_level (0..=6)."
+)]
 pub struct HevcSps {
     /// 4-bit identifier (0..=15) of the VPS referenced by this SPS.
     #[wire(rename = "sps_video_parameter_set_id")]
     pub vps_id: HevcVpsId,
-    /// 3-bit maximum number of temporal sub-layers minus 1 (0..=6, 7 is forbidden), sizing sub-layer loops in PTL, ordering, and HRD.
-    #[wire(rename = "sps_max_sub_layers_minus1")]
-    pub max_sub_layers_minus1: HevcSubLayerCountMinus1,
     /// 1-bit flag indicating whether temporal sub-layer inter prediction is strictly nested for unrestricted upswitching.
     #[wire(rename = "sps_temporal_id_nesting_flag")]
     pub temporal_id_nesting_flag: bool,
     /// General and optional per-sub-layer profile, tier, and level syntax for this sequence.
-    pub profile_tier_level: HevcProfileTierLevel,
+    pub profile_tier_level: HevcRbspProfileTierLevel,
     /// Sequence parameter set identifier (ue(v), 0..=15) referenced by PPSs and SEI messages.
     #[wire(rename = "sps_seq_parameter_set_id")]
     pub sps_id: HevcSpsId,
@@ -680,6 +692,22 @@ pub struct HevcSps {
 }
 
 impl HevcSps {
+    pub fn max_sub_layers_minus1(&self) -> HevcSubLayerCountMinus1 {
+        self.profile_tier_level.max_sub_layers_minus1()
+    }
+
+    /// Parse the complete base-layer SPS body, excluding the NAL header.
+    /// A prefix sufficient for hvcC is insufficient to identify a raw stream.
+    pub fn from_complete_ebsp(body: &[u8]) -> HevcCodecResult<Self> {
+        if let Some(offset) = wire_codec::ebsp::invalid_escape(body) {
+            return Err(HevcCodecError::InvalidParameterSet {
+                context: "sps_rbsp",
+                reason: format!("invalid EBSP escape at byte {offset}"),
+            });
+        }
+        SliceSps::decode_rbsp(&mut RbspBitReader::new(body)).map(|set| set.sps)
+    }
+
     /// Sample formats accepted by native reconstruction. This checks only
     /// the grid and precision, not coding tools or reference availability.
     pub fn supports_reconstruction_format(&self) -> bool {
@@ -688,16 +716,15 @@ impl HevcSps {
                 || self.bit_depth_chroma == self.bit_depth_luma)
     }
 
-    pub const fn minimal_main(
+    pub fn minimal_main(
         pic_width_in_luma_samples: NonZeroU32,
         pic_height_in_luma_samples: NonZeroU32,
         profile_tier_level: HevcProfileTierLevel,
     ) -> Self {
         Self {
             vps_id: HevcVpsId::ZERO,
-            max_sub_layers_minus1: HevcSubLayerCountMinus1::ZERO,
             temporal_id_nesting_flag: true,
-            profile_tier_level,
+            profile_tier_level: profile_tier_level.into(),
             sps_id: HevcSpsId::ZERO,
             chroma_format_idc: HevcChromaFormatIdc::Chroma420,
             separate_colour_plane_flag: false,
@@ -709,18 +736,18 @@ impl HevcSps {
         }
     }
 
-    /// Unified zero-allocation RBSP parser serving both production `RbspBitReader` and traced `InspectBitReader`.
+    /// Shared RBSP parser serving both production `RbspBitReader` and traced `InspectBitReader`.
     pub fn decode_rbsp<C: BitCursor>(br: &mut C) -> HevcCodecResult<Self> {
         let f = &Self::F;
         let cwf = &HevcConformanceWindow::F;
 
         let vps_id = br.try_map_bits(f.vps_id, 4, HevcVpsId::try_from_u64)?;
-        let max_sub_layers_minus1 = br.try_map_bits(f.max_sub_layers_minus1, 3, |v| {
+        let max_sub_layers_minus1 = br.try_map_bits(f.sps_max_sub_layers_minus1, 3, |v| {
             HevcSubLayerCountMinus1::try_new(v as u8)
         })?;
         let temporal_id_nesting_flag = br.bit(f.temporal_id_nesting_flag)?;
         let profile_tier_level = br.scope(f.profile_tier_level, |r| {
-            HevcProfileTierLevel::decode_rbsp(r, max_sub_layers_minus1)
+            HevcRbspProfileTierLevel::decode_rbsp(r, max_sub_layers_minus1)
         })?;
         let sps_id = br.try_map_ue(f.sps_id, HevcSpsId::try_from_u64)?;
         let chroma_format_idc =
@@ -769,7 +796,6 @@ impl HevcSps {
 
         let sps = Self {
             vps_id,
-            max_sub_layers_minus1,
             temporal_id_nesting_flag,
             profile_tier_level,
             sps_id,
@@ -787,7 +813,7 @@ impl HevcSps {
             (SyntaxValue::Text(Cow::Owned(text)), None)
         });
         br.computed(f.rfc6381_codec, || {
-            let codec = format!("hvc1.{}", sps.profile_tier_level.rfc6381_suffix());
+            let codec = format!("hvc1.{}", sps.profile_tier_level.general.rfc6381_suffix());
             (SyntaxValue::Text(Cow::Owned(codec)), None)
         });
 
@@ -834,11 +860,10 @@ impl HevcSps {
         let mut bw = MsbBitWriter::with_capacity(32);
         bw.write_bits(4, u64::from(self.vps_id.get()))
             .expect("4-bit vps_id");
-        bw.write_bits(3, u64::from(self.max_sub_layers_minus1.get()))
+        bw.write_bits(3, u64::from(self.max_sub_layers_minus1().get()))
             .expect("3-bit max_sub_layers_minus1");
         bw.write_bit(self.temporal_id_nesting_flag);
-        self.profile_tier_level
-            .encode_rbsp(&mut bw, self.max_sub_layers_minus1);
+        self.profile_tier_level.write_rbsp(&mut bw);
         bw.write_ue(u64::from(self.sps_id.get())).expect("sps_id");
         bw.write_ue(u64::from(self.chroma_format_idc.as_u8()))
             .expect("chroma_format_idc");

@@ -23,6 +23,18 @@ async fn snapshot(port: u16) -> Value {
     serde_json::from_str(body).unwrap()
 }
 
+pub(super) async fn assert_moq_listeners(port: u16, media: u16, relay: u16) {
+    let node = snapshot(port).await;
+    let listeners = node["listeners"].as_array().unwrap();
+    assert!(listeners.contains(&json!({"protocol": "moq_udp", "port": media})));
+    assert!(listeners.contains(&json!({"protocol": "moq_object_relay_udp", "port": relay})));
+    let mut live = watch(port, vec![]).await;
+    let initial = timeout(Duration::from_secs(3), live.expect("snapshot"))
+        .await
+        .unwrap();
+    assert_eq!(initial["listeners"], node["listeners"]);
+}
+
 // HTTP chunks, TCP reads and SSE records need not share boundaries.
 pub(super) struct Watch<R>(Lines<R>);
 

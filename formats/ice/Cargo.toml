@@ -7,6 +7,8 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+media-standards.workspace = true
+wire-codec.workspace = true
 thiserror = { workspace = true }
 yams-diagnostics = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

@@ -1,6 +1,7 @@
 //! NetConnection setup, RPC calls and stream target resolution.
 use std::{collections::HashMap, time::Instant};
 
+use either::Either;
 use rtmp_formats::{
     chunk::ChunkMessageCommonHeader,
     commands::{
@@ -15,7 +16,6 @@ use server_utils::{
     params::{ParamError, decode_segment, parse_rtmp},
 };
 use stream_types::{PlaybackOptions, StreamIdentifier};
-use tokio_util::either::Either;
 
 use crate::{
     consts::{DEFAULT_WINDOW_ACK_SIZE, FMS_CAPABILITIES, FMSVER},

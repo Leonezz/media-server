@@ -18,7 +18,7 @@ mod transform;
 
 use std::sync::Arc;
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     ByteCursor, ByteReader, StructSchema, WireCodecError, WireDecodeWith, WireInspectWith,
 };
