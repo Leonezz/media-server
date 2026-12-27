@@ -1,6 +1,6 @@
 [package]
 name = "codec-vvc"
-description = "ITU-T H.266 / VVC Annex B, NAL unit and context-free RBSP inspection"
+description = "ITU-T H.266 / VVC Annex B, NAL inspection and single-layer access units"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

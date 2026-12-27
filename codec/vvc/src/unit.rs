@@ -60,9 +60,24 @@ impl fmt::Debug for VvcNalUnit {
 
 impl VvcNalUnit {
     pub fn try_new(header: VvcNaluHeader, payload: Bytes) -> VvcCodecResult<Self> {
-        header.to_bytes()?;
-        Self::read_payload(&mut ByteReader::from_bytes(payload), header)
+        Self::decode_payload(&mut ByteReader::from_bytes(payload), header)
     }
+
+    /// Decode the entire bounded EBSP when a transport has separated the
+    /// NAL header from the payload (for example, RFC 9328 §4.3.1 with DONL).
+    /// Only the EBSP consumes bytes in this cursor and its inspection tree.
+    pub fn decode_payload<C: ByteCursor>(c: &mut C, header: VvcNaluHeader) -> VvcCodecResult<Self> {
+        header.to_bytes()?;
+        Self::read_payload(c, header)
+    }
+    /// Avoid retaining an entire source buffer for a long-lived parameter set.
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            payload: Bytes::copy_from_slice(&self.payload),
+            ..self.clone()
+        }
+    }
+
     pub const fn header(&self) -> VvcNaluHeader {
         self.header
     }
