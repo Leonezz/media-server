@@ -898,10 +898,18 @@ fn append_presentation(
             }
             return;
         }
-        use analyzer_inputs::Mp4VideoEdit;
-        let status = match (picture.output, session.mp4_video_edit(producer.record)) {
-            (_, Some(Mp4VideoEdit::Excluded)) => "Movie edit excludes picture",
-            (_, Some(Mp4VideoEdit::Unsupported(_))) => "Unsupported movie edit for picture",
+        use analyzer_inputs::{
+            Mp4VideoEdit::{Excluded, Unsupported},
+            Mp4VideoProjection::{Default, EditList},
+        };
+        let status = match (
+            picture.output,
+            session.mp4_video_projection(producer.record),
+        ) {
+            (_, Some(EditList(Excluded))) => "Movie edit excludes picture",
+            (_, Some(EditList(Unsupported(_)))) => "Unsupported movie edit for picture",
+            (_, Some(Default(Excluded))) => "Composition timeline excludes picture",
+            (_, Some(Default(Unsupported(_)))) => "Unsupported composition timeline for picture",
             (PictureOutput::Hidden, _) => "Hidden picture",
             (PictureOutput::Implicit, _) => "Implicit output pending for picture",
             _ => "Display unconfirmed for picture",
@@ -1040,9 +1048,13 @@ fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: F
                 clock.duration,
                 clock.composition_offset
             );
-            use analyzer_inputs::Mp4VideoEdit;
-            let edit = session.mp4_video_edit(frame_id);
-            let label = if edit.is_some() {
+            use analyzer_inputs::{Mp4VideoEdit, Mp4VideoProjection};
+            let projection = session.mp4_video_projection(frame_id);
+            let packet_pts = session
+                .frame_time(frame_id)
+                .map(|t| t.elapsed_ticks)
+                .filter(|&pts| projection.is_none() && pts != i128::from(rec.pts_ns));
+            let label = if projection.is_some() || packet_pts.is_some() {
                 "Decoder transport"
             } else {
                 "Timeline"
@@ -1052,26 +1064,34 @@ fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: F
                 "{label} · DTS {} ns · PTS {} ns",
                 rec.dts_ns, rec.pts_ns
             );
-            match edit {
-                Some(Mp4VideoEdit::Visible {
-                    start_ns,
-                    end_ns,
-                    trimmed,
-                }) => {
-                    let status = if trimmed { "trimmed" } else { "visible" };
-                    let _ = write!(out, "Movie edit · {status} · PTS {start_ns} ns");
-                    if let Some(end) = end_ns {
-                        let _ = write!(out, " · end {end} ns (exclusive)");
+            if let Some(pts) = packet_pts {
+                let _ = writeln!(out, "Movie timeline · packet PTS {pts} ns");
+            }
+            if let Some(projection) = projection {
+                let origin = match projection {
+                    Mp4VideoProjection::EditList(_) => "Movie edit",
+                    Mp4VideoProjection::Default(_) => "Composition timeline",
+                };
+                match projection.sample() {
+                    Mp4VideoEdit::Visible {
+                        start_ns,
+                        end_ns,
+                        trimmed,
+                    } => {
+                        let status = if trimmed { "trimmed" } else { "visible" };
+                        let _ = write!(out, "{origin} · {status} · PTS {start_ns} ns");
+                        if let Some(end) = end_ns {
+                            let _ = write!(out, " · end {end} ns (exclusive)");
+                        }
+                        out.push('\n');
                     }
-                    out.push('\n');
+                    Mp4VideoEdit::Excluded => {
+                        let _ = writeln!(out, "{origin} · excluded from presentation");
+                    }
+                    Mp4VideoEdit::Unsupported(reason) => {
+                        let _ = writeln!(out, "{origin} · unsupported · {reason}");
+                    }
                 }
-                Some(Mp4VideoEdit::Excluded) => {
-                    out.push_str("Movie edit · excluded from presentation\n")
-                }
-                Some(Mp4VideoEdit::Unsupported(reason)) => {
-                    let _ = writeln!(out, "Movie edit · unsupported · {reason}");
-                }
-                None => {}
             }
         }
     }

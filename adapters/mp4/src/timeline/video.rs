@@ -59,14 +59,42 @@ pub struct VideoEdit {
 }
 
 impl VideoEdit {
+    /// §8.6.1.1. A signed CTTS marks non-output samples with this offset.
+    pub const NON_OUTPUT_OFFSET: i64 = i32::MIN as i64;
+
+    /// The known composition end in media ticks, after binding flat samples.
+    /// An indefinite media header (§8.4.2.3) supplies no finite end.
+    pub fn media_end(&self) -> Option<u64> {
+        self.media_end
+    }
+
     pub fn from_track(movie: &MovieBox, track: &TrackBox) -> Result<Option<Self>, MediaEditError> {
-        let Some(list) = track.edts.as_ref().and_then(|e| e.elst.as_ref()) else {
-            return Ok(None);
-        };
         let mdhd = &track.mdia.mdhd;
-        let duration_known = mdhd.duration != 0
+        // Zero can denote an empty initialization before movie fragments.
+        // It cannot establish the final end of a populated flat track.
+        let duration_known = (mdhd.duration != 0 || movie.mvex.is_none())
             && mdhd.duration != u64::MAX
             && !(mdhd.full_header.version == 0 && mdhd.duration == u64::from(u32::MAX));
+        let media_end = duration_known.then_some(mdhd.duration);
+        let Some(list) = track.edts.as_ref().and_then(|e| e.elst.as_ref()) else {
+            // §§7.4, 8.3.2.3 and 8.6.1.4. The default presentation runs
+            // from media zero. With CTTS, use the original media clock and
+            // the sample's composition end, without rounding through tkhd.
+            // The flat STBL does not describe later movie fragments.
+            let stbl = &track.mdia.minf.stbl;
+            return Ok((movie.mvex.is_none()
+                && stbl.ctts.is_some()
+                && stbl.stsz.sample_count() != 0)
+                .then(|| Self {
+                    movie_scale: mdhd.timescale,
+                    media_scale: mdhd.timescale,
+                    delay: 0,
+                    start: 0,
+                    duration: None,
+                    media_end,
+                    composition: Arc::default(),
+                }));
+        };
         let timeline = match &movie.mvex {
             None => MovieTimeline::Flat,
             Some(extends) => match extends.mehd {
@@ -78,7 +106,7 @@ impl VideoEdit {
             list,
             movie.mvhd.timescale,
             mdhd.timescale,
-            duration_known.then_some(mdhd.duration),
+            media_end,
             timeline,
         )
         .map(Some)
@@ -137,14 +165,12 @@ impl VideoEdit {
         }
         let mut times: Vec<_> = samples
             .iter()
-            .filter(|s| s.clock.composition_offset != i64::from(i32::MIN))
+            .filter(|s| s.clock.composition_offset != Self::NON_OUTPUT_OFFSET)
             .map(|s| s.clock.pts())
             .collect();
         times.sort_unstable();
         if times.windows(2).any(|w| w[0] == w[1]) {
-            return Err(MediaEditError(
-                "duplicate composition timestamps in edited video",
-            ));
+            return Err(MediaEditError("duplicate video composition timestamps"));
         }
         // Some encoders put the sum of STTS deltas in mdhd even when
         // CTTS delays every picture. Recover the final interval only if
@@ -215,7 +241,9 @@ impl VideoEdit {
     /// Exclusive end on the original media clock, before applying the edit.
     /// A reordered sample needs a bound composition table or a known media end.
     pub fn composition_end(&self, clock: SampleClock) -> Option<i128> {
-        if clock.timescale != self.media_scale || clock.composition_offset == i64::from(i32::MIN) {
+        if clock.timescale != self.media_scale
+            || clock.composition_offset == Self::NON_OUTPUT_OFFSET
+        {
             return None;
         }
         let cts = clock.pts();
@@ -239,8 +267,7 @@ impl VideoEdit {
                 "video edit and sample use different media clocks",
             );
         }
-        // §8.6.1.1 reserves the most negative ctts offset for non-output samples.
-        if clock.composition_offset == i64::from(i32::MIN) {
+        if clock.composition_offset == Self::NON_OUTPUT_OFFSET {
             return VideoSampleEdit::Excluded;
         }
         let cts = clock.pts();

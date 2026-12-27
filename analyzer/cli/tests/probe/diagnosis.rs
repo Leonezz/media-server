@@ -305,7 +305,13 @@ fn extract_time_bounds_and_damaged_record_policy_are_explicit() {
     let timed = report(&["extract", TRAIN, "--from", "5s", "--to", "6s", "--dry-run"]);
     assert_eq!(timed["selection"]["clock"], "pts");
     assert_eq!(timed["data"]["matched_timed_records"], 77);
-    assert_eq!(timed["data"]["additional_records"], 76);
+    // AAC starts with one priming packet. Movie PTS selects through
+    // sample #465 (5.994708 s), independently of the transport shift.
+    assert_eq!(timed["data"]["additional_records"], 79);
+    assert_eq!(timed["data"]["output"]["records"], 156);
+    assert_eq!(timed["data"]["output"]["end_inclusive"], 465);
+    let last = report(&["query", "timing", TRAIN, "--record", "465"]);
+    assert_eq!(last["data"]["rows"][0]["pts_us"], 5_994_708);
     let audio = report(&[
         "extract",
         TRAIN,

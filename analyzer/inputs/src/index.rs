@@ -178,8 +178,10 @@ impl crate::SessionQueries for SessionIndex {
                 domain: ClockDomain::MediaPts {
                     timescale: 1_000_000_000,
                 },
-                ticks: pts,
-                elapsed_ticks: pts.into(),
+                // Keep the transport counter as source evidence when a
+                // priming packet starts before the movie's time origin.
+                ticks: u64::try_from(pts).unwrap_or(record.pts_ns),
+                elapsed_ticks: pts,
                 numerator: 1,
                 denominator: 1_000_000_000,
             });

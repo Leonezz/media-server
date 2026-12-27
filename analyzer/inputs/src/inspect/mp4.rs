@@ -141,13 +141,13 @@ struct Samples;
 )]
 struct Sample;
 
-impl WireInspectWith<(&Mp4Record, Option<u64>)> for Sample {
+impl WireInspectWith<(&Mp4Record, Option<i128>)> for Sample {
     type Error = WireCodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         c: &mut C,
-        (r, pts): (&Mp4Record, Option<u64>),
+        (r, pts): (&Mp4Record, Option<i128>),
     ) -> Result<Self, Self::Error> {
         let clock = r
             .clock()
@@ -186,7 +186,14 @@ impl WireInspectWith<(&Mp4Record, Option<u64>)> for Sample {
         });
         c.computed(f.decode_time_ns, || (SyntaxValue::UInt(r.dts_ns), None));
         if let Some(pts) = pts {
-            c.computed(f.presentation_time_ns, || (SyntaxValue::UInt(pts), None));
+            c.computed(f.presentation_time_ns, || {
+                let value = match (u64::try_from(pts), i64::try_from(pts)) {
+                    (Ok(value), _) => SyntaxValue::UInt(value),
+                    (_, Ok(value)) => SyntaxValue::Int(value),
+                    _ => SyntaxValue::Text(Cow::Owned(pts.to_string())),
+                };
+                (value, None)
+            });
         }
         c.remaining_bytes(f.sample_data);
         Ok(Self)
@@ -305,7 +312,7 @@ pub(super) fn inspect_sample(
     else {
         return super::from_report(slice, super::Raw::inspect_bytes(slice.clone()));
     };
-    let pts = session.frame_time(frame.id).map(|time| time.ticks);
+    let pts = session.frame_time(frame.id).map(|time| time.elapsed_ticks);
     let (raw, mut tree, error) = super::from_report(
         slice,
         Sample::inspect_bytes_with(slice.clone(), (record, pts)),

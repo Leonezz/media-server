@@ -7,16 +7,54 @@ use super::{
     FrameId, IngestDraft, MediaFrame, Mp4Record, Mp4Records, Mp4VideoEdit, PacketId, inventory,
 };
 
-pub(super) type VideoEdits = imbl::HashMap<(PacketId, u32), Result<VideoEdit, MediaEditError>>;
+/// The visible interval is independent of whether the file has an elst box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mp4VideoProjection {
+    EditList(Mp4VideoEdit),
+    Default(Mp4VideoEdit),
+}
 
-fn issue(draft: &mut IngestDraft, init: PacketId, track: u32, error: MediaEditError) {
-    inventory::issue(
-        draft,
-        init,
-        None,
-        "MP4_UNSUPPORTED_VIDEO_EDIT",
-        format!("Track {track}. {error}"),
-    );
+impl Mp4VideoProjection {
+    pub fn sample(self) -> Mp4VideoEdit {
+        match self {
+            Self::EditList(sample) | Self::Default(sample) => sample,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct VideoTimeline {
+    pub(super) plan: Result<VideoEdit, MediaEditError>,
+    explicit: bool,
+}
+
+impl VideoTimeline {
+    fn code(&self) -> &'static str {
+        if self.explicit {
+            "MP4_UNSUPPORTED_VIDEO_EDIT"
+        } else {
+            "MP4_INVALID_VIDEO_COMPOSITION"
+        }
+    }
+
+    fn sample(&self, clock: media_core::sample::SampleClock) -> Mp4VideoEdit {
+        match &self.plan {
+            Ok(edit) => edit.sample(clock),
+            Err(error) => Mp4VideoEdit::Unsupported(error.reason()),
+        }
+    }
+}
+
+pub(super) type VideoEdits = imbl::HashMap<(PacketId, u32), VideoTimeline>;
+
+fn issue(
+    draft: &mut IngestDraft,
+    init: PacketId,
+    track: u32,
+    code: &'static str,
+    error: MediaEditError,
+) {
+    inventory::issue(draft, init, None, code, format!("Track {track}. {error}"));
 }
 
 pub(super) fn register_video_edit(
@@ -35,14 +73,18 @@ pub(super) fn register_video_edit(
     let Some(edit) = VideoEdit::from_track(movie, track).transpose() else {
         return;
     };
-    if let Err(error) = edit {
-        issue(draft, init, id, error);
+    let timeline = VideoTimeline {
+        explicit: track.edts.as_ref().is_some_and(|e| e.elst.is_some()),
+        plan: edit,
+    };
+    if let Err(error) = timeline.plan {
+        issue(draft, init, id, timeline.code(), error);
     }
     draft
         .container_configs
         .mp4
         .video_edits
-        .insert((init, id), edit);
+        .insert((init, id), timeline);
 }
 
 pub(super) fn bind_samples(
@@ -54,29 +96,25 @@ pub(super) fn bind_samples(
     let Some(entry) = draft.container_configs.mp4.video_edits.get_mut(&(init, id)) else {
         return;
     };
-    if let Ok(edit) = entry
+    if let Ok(edit) = &mut entry.plan
         && let Err(error) = edit.bind_samples(samples)
     {
-        *entry = Err(error);
-        issue(draft, init, id, error);
+        entry.plan = Err(error);
+        let code = entry.code();
+        issue(draft, init, id, code, error);
     }
 }
 
 /// Report a per-sample limitation only when the edit itself was valid. A
 /// malformed list already has a single diagnostic anchored to its moov.
-pub(super) fn index_video(draft: &mut IngestDraft, record: &Mp4Record, frame: &mut MediaFrame) {
+pub(super) fn index_timing(draft: &mut IngestDraft, record: &Mp4Record, frame: &mut MediaFrame) {
     let mp4 = &draft.container_configs.mp4;
-    if let Some(reason) = mp4.project_video(record, frame)
-        && matches!(
-            mp4.video_edits.get(&(record.init, record.source.track_id)),
-            Some(Ok(_))
-        )
-    {
+    if let Some((code, reason)) = mp4.project_timing(record, frame) {
         inventory::issue(
             draft,
             record.init,
             Some(frame.id),
-            "MP4_UNSUPPORTED_VIDEO_EDIT",
+            code,
             format!(
                 "Track {} sample #{}. {reason}",
                 record.source.track_id, frame.id.0
@@ -117,22 +155,25 @@ impl Mp4Records {
         };
         self.video_edits
             .get(&(record.init, record.source.track_id))
-            .and_then(|entry| entry.as_ref().ok())
-            .and_then(|edit| edit.composition_end(clock))
-            .is_some_and(|end| end - clock.pts() != i128::from(clock.duration))
+            .is_some_and(|entry| {
+                entry
+                    .plan
+                    .as_ref()
+                    .is_ok_and(|edit| match edit.composition_end(clock) {
+                        Some(end) => end - clock.pts() != i128::from(clock.duration),
+                        // An unknown end cannot be replaced by a decode delta on copy.
+                        None => !entry.explicit,
+                    })
+            })
     }
 
     /// The source edit precedes any alignment by a segmented client.
     pub(crate) fn video_edit(&self, record: &Mp4Record) -> Option<Mp4VideoEdit> {
         let clock = record.clock()?;
         Some(
-            match self
-                .video_edits
+            self.video_edits
                 .get(&(record.init, record.source.track_id))?
-            {
-                Ok(edit) => edit.sample(clock),
-                Err(error) => Mp4VideoEdit::Unsupported(error.reason()),
-            },
+                .sample(clock),
         )
     }
 
@@ -141,18 +182,43 @@ impl Mp4Records {
         id: FrameId,
         record: &Mp4Record,
     ) -> Option<Mp4VideoEdit> {
-        let edit = self.video_edit(record)?;
-        Some(match self.video_alignment.get(&id) {
-            Some(&shift) => align(edit, shift),
-            None => edit,
+        self.video_projection(id, record)
+            .map(Mp4VideoProjection::sample)
+    }
+
+    pub(super) fn video_projection(
+        &self,
+        id: FrameId,
+        record: &Mp4Record,
+    ) -> Option<Mp4VideoProjection> {
+        let clock = record.clock()?;
+        let entry = self
+            .video_edits
+            .get(&(record.init, record.source.track_id))?;
+        let mut sample = entry.sample(clock);
+        if let Some(&shift) = self.clock_alignment.get(&id) {
+            sample = align(sample, shift);
+        }
+        Some(if entry.explicit {
+            Mp4VideoProjection::EditList(sample)
+        } else {
+            Mp4VideoProjection::Default(sample)
         })
     }
 
-    /// Transport timestamps are normalized to accommodate negative decoder
-    /// pre-roll. Never use that artificial shift as the movie's time origin.
-    pub(crate) fn presentation_ns(&self, id: FrameId, record: &Mp4Record) -> Option<u64> {
+    /// The decoder transport clock has a common non-negative origin. A
+    /// negative video CTS must not move audio, and an audio packet can start
+    /// before movie zero even when its first audible sample is at zero.
+    fn packet_ns(&self, id: FrameId, record: &Mp4Record) -> i128 {
+        match record.edited_ns {
+            Some((_, pts)) => pts + self.clock_alignment.get(&id).copied().unwrap_or_default(),
+            None => i128::from(record.pts_ns),
+        }
+    }
+
+    pub(crate) fn presentation_ns(&self, id: FrameId, record: &Mp4Record) -> Option<i128> {
         match self.aligned_video_edit(id, record) {
-            Some(Mp4VideoEdit::Visible { start_ns, .. }) => Some(start_ns),
+            Some(Mp4VideoEdit::Visible { start_ns, .. }) => Some(start_ns.into()),
             Some(_) => None,
             None if record.clock().is_none()
                 && self
@@ -161,7 +227,7 @@ impl Mp4Records {
             {
                 None
             }
-            None => Some(record.pts_ns),
+            None => Some(self.packet_ns(id, record)),
         }
     }
 
@@ -186,26 +252,66 @@ impl Mp4Records {
                 start_ns, end_ns, ..
             }) => Some(start_ns..end_ns.unwrap_or(start_ns)),
             Some(_) => None,
-            None => record.presentation_span(rate),
+            None => record.presentation_span(self.packet_ns(id, record), rate),
         }
     }
 
-    pub(super) fn project_video(
+    pub(super) fn project_timing(
         &self,
         record: &Mp4Record,
         frame: &mut MediaFrame,
-    ) -> Option<&'static str> {
-        match self.aligned_video_edit(frame.id, record)? {
+    ) -> Option<(&'static str, &'static str)> {
+        // The query fields describe session clocks. The source CTTS remains
+        // in SampleClock. Subtract before converting either clock to ms.
+        let project = |frame: &mut MediaFrame, pts_ns: i128| {
+            let ms = |ns: i128| (ns / 1_000_000).clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+            frame.pts_ms = ms(pts_ns);
+            frame.cts_ms = ms(pts_ns - i128::from(record.dts_ns));
+        };
+        let Some(projection) = self.video_projection(frame.id, record) else {
+            project(frame, self.packet_ns(frame.id, record));
+            return None;
+        };
+        match projection.sample() {
             Mp4VideoEdit::Visible {
                 start_ns, end_ns, ..
             } => {
-                frame.pts_ms = (start_ns / 1_000_000) as i64;
+                project(frame, start_ns.into());
                 frame.duration_ms = end_ns.map(|end| ((end - start_ns) / 1_000_000) as i64);
+                if end_ns.is_none()
+                    && matches!(projection, Mp4VideoProjection::Default(_))
+                    && self
+                        .video_edits
+                        .get(&(record.init, record.source.track_id))?
+                        .plan
+                        .as_ref()
+                        .ok()?
+                        .media_end()
+                        .is_some()
+                {
+                    return Some((
+                        "MP4_UNKNOWN_COMPOSITION_END",
+                        "the media header does not establish a final composition end",
+                    ));
+                }
             }
-            Mp4VideoEdit::Excluded => frame.duration_ms = None,
+            Mp4VideoEdit::Excluded => {
+                frame.duration_ms = None;
+                if matches!(projection, Mp4VideoProjection::Default(_))
+                    && record.clock()?.composition_offset == VideoEdit::NON_OUTPUT_OFFSET
+                {
+                    return Some((
+                        "MP4_MISSING_NON_OUTPUT_EDIT",
+                        "a non-output sample requires an edit list to exclude its composition time",
+                    ));
+                }
+            }
             Mp4VideoEdit::Unsupported(reason) => {
                 frame.duration_ms = None;
-                return Some(reason);
+                let entry = self
+                    .video_edits
+                    .get(&(record.init, record.source.track_id))?;
+                return entry.plan.is_ok().then_some((entry.code(), reason));
             }
         }
         None
@@ -216,6 +322,36 @@ impl Mp4Records {
 mod tests {
     use super::*;
     use Mp4VideoEdit::{Excluded, Unsupported, Visible};
+
+    #[test]
+    fn client_alignment_moves_the_signed_audio_packet_and_its_audible_window_once() {
+        use crate::{FrameKind, Inputs, demo::build_vfr_av2_mp4_with_aac, index::BuiltinSession};
+
+        let bytes = build_vfr_av2_mp4_with_aac(&[], -20, 0, 10);
+        let session = Inputs::from_bytes("aligned.mp4", bytes, None).unwrap();
+        let mut records = session.builtin().unwrap().container_configs.mp4.clone();
+        let mut frame = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap()
+            .clone();
+        let id = frame.id;
+        let record = records.frames.get_mut(&id).unwrap();
+        assert_eq!(record.pts_ns, 10_000_000);
+        assert_eq!(record.edited_ns, Some((-10_000_000, -10_000_000)));
+        // Simulate a client moving the same delivered packet forward by 15 ms.
+        record.pts_ns += 15_000_000;
+        records.clock_alignment.insert(id, 15_000_000);
+        let record = &records.frames[&id];
+        assert_eq!(records.presentation_ns(id, record), Some(5_000_000));
+        assert_eq!(
+            records.presentation_span(id, record, Some(48_000)),
+            Some(15_000_000..26_333_334)
+        );
+        assert_eq!(records.project_timing(record, &mut frame), None);
+        assert_eq!((frame.pts_ms, frame.cts_ms), (5, -5));
+    }
 
     #[test]
     fn late_client_alignment_moves_both_boundaries_without_restoring_video_preroll() {

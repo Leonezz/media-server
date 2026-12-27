@@ -12,6 +12,7 @@ mod inventory;
 
 pub use alpha::Mp4Av2Alpha;
 pub use description::{Mp4Description, Mp4DescriptionStatus};
+pub use edits::Mp4VideoProjection;
 pub use inventory::{MovieInventory, Mp4BoxPosition, Mp4Stream, SampleSync};
 pub use mp4_adapter::timeline::VideoSampleEdit as Mp4VideoEdit;
 
@@ -32,6 +33,7 @@ use media_core::{
     MediaFrame as Encoded,
     sample::{SampleClock, SamplePayload, SampleSource, SourceSpan},
 };
+use mp4_adapter::fragment::TrackSample;
 use mp4_formats::fourcc::FourCC;
 use tokio_util::bytes::Bytes;
 
@@ -45,7 +47,7 @@ use crate::{
 
 /// A captured configuration or sample. The unsigned timestamps are the decoder
 /// transport clock, including normalization and any segmented client's alignment.
-/// Movie::mp4_video_edit describes presentation without changing the source ticks.
+/// Movie::mp4_video_projection preserves the source ticks and reports presentation independently.
 #[derive(Clone, Debug)]
 pub struct Mp4Record {
     pub init: PacketId,
@@ -106,24 +108,38 @@ impl Mp4Record {
 
     /// Presentation extent of captured media, without priming or encoder
     /// padding. A configuration record has no duration on the media clock.
-    fn presentation_span(&self, rate: Option<u32>) -> Option<Range<u64>> {
+    fn presentation_span(&self, pts_ns: i128, rate: Option<u32>) -> Option<Range<u64>> {
         let clock = self.clock()?;
-        let (start, end) = match (&self.audible_samples, rate) {
-            (Some(r), Some(rate)) if rate > 0 && r.end != usize::MAX => {
-                if r.is_empty() {
-                    return None;
-                }
-                let ns = |n: usize| {
-                    u64::try_from(n as u128 * 1_000_000_000 / u128::from(rate)).unwrap_or(u64::MAX)
-                };
-                (ns(r.start), ns(r.end))
+        if let (Some(r), Some(rate)) = (&self.audible_samples, rate)
+            && rate > 0
+        {
+            if r.is_empty() {
+                return None;
             }
-            _ => (
-                0,
-                u64::from(clock.duration) * 1_000_000_000 / u64::from(clock.timescale.get()),
-            ),
-        };
-        Some(self.pts_ns.saturating_add(start)..self.pts_ns.saturating_add(end))
+            // Add the PCM offset to the absolute media timestamp before
+            // converting to ns. The two fractional parts can make a whole
+            // tick. Restore the edit and client shift, then clip at zero.
+            let scale = i128::from(clock.timescale.get());
+            let rate = i128::from(rate);
+            let denominator = scale * rate;
+            let origin = pts_ns - mp4_adapter::timeline::ticks_to_ns(clock.pts(), clock.timescale);
+            let boundary = |n: usize, upper: bool| {
+                let ticks = clock.pts() * rate + n as i128 * scale;
+                let raw = ticks.checked_mul(1_000_000_000)?;
+                let floor = raw.div_euclid(denominator);
+                let extra = i128::from(upper && raw.rem_euclid(denominator) != 0);
+                u64::try_from((origin + floor + extra).max(0)).ok()
+            };
+            let begin = boundary(r.start, false)?;
+            let end = if r.end == usize::MAX {
+                begin
+            } else {
+                boundary(r.end, true)?
+            };
+            return Some(begin..end);
+        }
+        let duration = mp4_adapter::timeline::ticks_to_ns(clock.duration.into(), clock.timescale);
+        Some(u64::try_from(pts_ns.max(0)).ok()?..u64::try_from((pts_ns + duration).max(0)).ok()?)
     }
 
     pub(crate) fn sample_offset(&self, rate: u32) -> Option<u64> {
@@ -173,7 +189,7 @@ pub(crate) struct Mp4Records {
     edits: imbl::HashMap<(PacketId, u32), mp4_adapter::timeline::PresentationEdit>,
     video_edits: edits::VideoEdits,
     // Sparse, only for delivery callbacks carrying a client clock adjustment.
-    video_alignment: imbl::HashMap<FrameId, i128>,
+    clock_alignment: imbl::HashMap<FrameId, i128>,
     pub(crate) presentation_spans: imbl::HashMap<Option<u64>, Range<u64>>,
     pub(crate) duration_ns: Option<u128>,
     declared_duration_ns: Option<u128>,
@@ -193,6 +209,7 @@ pub(crate) fn video_edit_plan(
     record.clock()?;
     mp4.video_edits
         .get(&(record.init, record.source.track_id))?
+        .plan
         .as_ref()
         .ok()
 }
@@ -235,6 +252,13 @@ impl Mp4Records {
             return None;
         };
         Some((config.as_ref().into(), audio_format.sample_rate.as_hz()))
+    }
+
+    fn audio_rate(&self, record: &Mp4Record) -> Option<u32> {
+        match record.config.and_then(|id| self.configs.get(&id)) {
+            Some(Configuration::Eac3(config)) => Some(config.streams()[0].sample_rate()),
+            _ => self.audio_clock(record).map(|(_, rate)| rate),
+        }
     }
 
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
@@ -310,8 +334,12 @@ pub trait Movie {
     fn mp4_box_type(&self, id: PacketId) -> Option<[u8; 4]>;
     fn mp4_sample_box(&self, frame: &MediaFrame) -> Option<(PacketId, &'static str)>;
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record>;
-    /// Physical samples are retained even outside an edited movie's visible interval.
-    fn mp4_video_edit(&self, id: FrameId) -> Option<Mp4VideoEdit>;
+    /// Explicit edits and default CTTS projections retain the physical
+    /// samples even when the corresponding picture is outside the movie.
+    fn mp4_video_projection(&self, id: FrameId) -> Option<Mp4VideoProjection>;
+    /// Physical decoder start and first audible instant in movie nanoseconds.
+    /// A packet consisting entirely of priming or padding has no audible start.
+    fn mp4_audio_start(&self, id: FrameId) -> Option<(FrameId, u64)>;
     /// The stored av2C/au2C record for this sample's active generation.
     fn mp4_av2_declaration(&self, id: FrameId) -> Option<FrameId>;
     /// First unsupported visual sample grouping in the inclusive record range.
@@ -361,9 +389,51 @@ impl Movie for AnalysisSession {
         self.builtin()?.container_configs.mp4.frames.get(&id)
     }
 
-    fn mp4_video_edit(&self, id: FrameId) -> Option<Mp4VideoEdit> {
+    fn mp4_video_projection(&self, id: FrameId) -> Option<Mp4VideoProjection> {
         let mp4 = &self.builtin()?.container_configs.mp4;
-        mp4.aligned_video_edit(id, mp4.frames.get(&id)?)
+        mp4.video_projection(id, mp4.frames.get(&id)?)
+    }
+
+    fn mp4_audio_start(&self, id: FrameId) -> Option<(FrameId, u64)> {
+        let mp4 = &self.builtin()?.container_configs.mp4;
+        let record = mp4.frames.get(&id)?;
+        let track = self.frame(id)?.track_id;
+        let rate = mp4
+            .audio_rate(record)
+            .or_else(|| self.track(track)?.sample_rate)?;
+        let audible = record.audible_samples.as_ref()?;
+        if audible.is_empty() {
+            return None;
+        }
+        let start = mp4.presentation_span(id, record, Some(rate))?.start;
+        let mut first = id;
+        // An edit can consume whole packets before the one containing the
+        // first audible sample. Keep that decoder history in a physical cut.
+        if let Some(edit) = record.presentation
+            && edit.skip_samples > 0
+            && record.sample_offset(rate)? <= edit.skip_samples
+        {
+            let ids = self.track_frames(track);
+            let end = ids.partition_point(|&other| other < id);
+            for &other in ids.range(..end).rev() {
+                let Some(previous) = mp4.frames.get(&other) else {
+                    break;
+                };
+                if mp4.frames[&first].gap_before
+                    || previous.init != record.init
+                    || previous.config != record.config
+                    || previous.discontinuity_sequence != record.discontinuity_sequence
+                    || previous
+                        .audible_samples
+                        .as_ref()
+                        .is_none_or(|r| !r.is_empty())
+                {
+                    break;
+                }
+                first = other;
+            }
+        }
+        Some((first, start))
     }
 
     fn mp4_av2_declaration(&self, id: FrameId) -> Option<FrameId> {
@@ -736,18 +806,15 @@ impl Mp4Delivery {
             frame.get_presentation_timestamp_ns(),
         );
         if (record.dts_ns, record.pts_ns) != time {
-            if record.pts_ns != time.1
-                && record.clock().is_some()
-                && mp4.video_edits.contains_key(&(init, source.track_id))
-            {
-                mp4.video_alignment
+            if record.pts_ns != time.1 && record.clock().is_some() {
+                mp4.clock_alignment
                     .insert(id, i128::from(time.1) - i128::from(record.pts_ns));
             }
             (record.dts_ns, record.pts_ns) = time;
             raw.dts_ms = (time.0 / 1_000_000) as i64;
             raw.pts_ms = (time.1 / 1_000_000) as i64;
             raw.cts_ms = ((i128::from(time.1) - i128::from(time.0)) / 1_000_000) as i64;
-            let _ = mp4.project_video(&mp4.frames[&id], raw);
+            let _ = mp4.project_timing(&mp4.frames[&id], raw);
             self.realigned = true;
         }
         Ok(id)
@@ -762,11 +829,7 @@ impl Mp4Delivery {
         mp4.presentation_spans.clear();
         let records = mp4.frames.clone();
         for (id, record) in &records {
-            let rate = match record.config.and_then(|c| mp4.configs.get(&c)) {
-                Some(Configuration::Eac3(config)) => Some(config.streams()[0].sample_rate()),
-                _ => mp4.audio_clock(record).map(|(_, rate)| rate),
-            }
-            .or_else(|| {
+            let rate = mp4.audio_rate(record).or_else(|| {
                 let track = draft.frames[id.0 as usize].track_id;
                 draft.tracks[track.0 as usize].sample_rate
             });
@@ -781,6 +844,7 @@ impl Mp4Indexer {
         draft: &mut IngestDraft,
         bytes: &ByteSource,
         located: LocatedFrame,
+        sample: Option<&TrackSample>,
     ) -> AnalyzerResult<FrameId> {
         let LocatedFrame {
             init,
@@ -817,8 +881,10 @@ impl Mp4Indexer {
         let mut record = Mp4Record {
             init,
             source,
-            sync: None,
-            edited_ns: None,
+            sync: sample.map(SampleSync::from),
+            // Bind the original signed clock before publishing the frame and
+            // accounting for its audible or visible presentation interval.
+            edited_ns: sample.map(|s| (s.sample.dts_ns, s.sample.pts_ns)),
             delivered: false,
             gap_before: false,
             status: Mp4DescriptionStatus::Supported,
@@ -1057,7 +1123,7 @@ impl Track {
         }
         draft.container_configs.project = Some(metadata);
         let rate = track.sample_rate;
-        edits::index_video(draft, &record, &mut indexed);
+        edits::index_timing(draft, &record, &mut indexed);
         draft.container_configs.mp4.insert(id, record, rate);
         draft.frames.push(indexed);
         id

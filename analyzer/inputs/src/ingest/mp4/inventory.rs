@@ -53,6 +53,15 @@ pub struct SampleSync {
     pub explicit: bool,
 }
 
+impl From<&TrackSample> for SampleSync {
+    fn from(sample: &TrackSample) -> Self {
+        Self {
+            is_sync: sample.sample.is_sync,
+            explicit: sample.flags_explicit,
+        }
+    }
+}
+
 pub trait MovieInventory {
     /// Includes mixed-description tracks. The clip planner verifies the
     /// selected sample range and its actual description at each switch.
@@ -637,6 +646,7 @@ impl Mp4Stream {
                         packets: vec![init],
                         frame,
                     },
+                    None,
                 )?;
             }
             let table = &trak.mdia.minf.stbl;
@@ -1141,10 +1151,7 @@ impl Mp4Stream {
             .checked_sub(1)
             .and_then(|slot| draft.container_configs.mp4.descriptions[&id].get(slot as usize));
         let status = desc.map_or(Mp4DescriptionStatus::Invalid, |d| d.status);
-        let sync = SampleSync {
-            is_sync: sample.is_sync,
-            explicit: item.flags_explicit,
-        };
+        let sync = SampleSync::from(&item);
         let local = desc.and_then(|d| d.local.clone());
         let mut av2 = None;
         if matches!(local, Some(description::Local::Av2(_)))
@@ -1173,6 +1180,7 @@ impl Mp4Stream {
                                 frame,
                                 packets: packets.clone(),
                             },
+                            None,
                         )?;
                     }
                     let frame_id = self.indexer.push(
@@ -1185,15 +1193,8 @@ impl Mp4Stream {
                             frame: parsed.frame,
                             packets,
                         },
+                        Some(&item),
                     )?;
-                    let record = draft
-                        .container_configs
-                        .mp4
-                        .frames
-                        .get_mut(&frame_id)
-                        .expect("just inserted");
-                    record.sync = Some(sync);
-                    record.edited_ns = Some(edit);
                     check_sample(draft, reader, packet, frame_id, item);
                     return Ok(());
                 }
@@ -1391,7 +1392,7 @@ impl Mp4Stream {
                 .cenc_samples
                 .insert(frame_id, entry);
         }
-        super::edits::index_video(draft, &record, &mut frame);
+        super::edits::index_timing(draft, &record, &mut frame);
         draft.container_configs.mp4.insert(frame_id, record, None);
         draft.frames.push(frame);
         if let Some(error) = failure {

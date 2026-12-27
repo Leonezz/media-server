@@ -559,17 +559,12 @@ pub fn build_edited_av2_mp4(edits: &[(u64, i64)], reordered: bool) -> Bytes {
 /// audio head. The audible interval in movie time is [0, 54 ms).
 #[cfg(any(test, feature = "test-support"))]
 pub fn build_edited_av2_mp4_with_aac(edits: &[(u64, i64)], reordered: bool) -> Bytes {
-    let mut next = demo_aac_payloads();
-    edited_av2_mp4(
-        edits,
-        reordered,
-        None,
-        Some(std::array::from_fn(|_| next())),
-    )
+    edited_av2_mp4(edits, reordered, None, Some((0, 10)))
 }
 
 /// Keep a 40 ms decoding cadence and specify the three composition times
 /// in decoding order. The final presentation instant comes from mdhd.
+/// An empty edit slice omits the edit list entirely.
 #[cfg(any(test, feature = "test-support"))]
 pub fn build_vfr_av2_mp4(
     edits: &[(u64, i64)],
@@ -580,12 +575,29 @@ pub fn build_vfr_av2_mp4(
     edited_av2_mp4(edits, reordered, Some((cts_ms, media_end_ms)), None)
 }
 
+/// Reordered SVT video and three AAC packets with independent clock origins.
+/// The AAC edit delays the audible interval and trims the 64 ms source at its head.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_vfr_av2_mp4_with_aac(
+    edits: &[(u64, i64)],
+    first_cts_ms: i32,
+    delay_ms: u32,
+    trim_ms: u32,
+) -> Bytes {
+    edited_av2_mp4(
+        edits,
+        true,
+        Some(([first_cts_ms, 80, 40], 120)),
+        Some((delay_ms, trim_ms)),
+    )
+}
+
 #[cfg(any(test, feature = "test-support"))]
 fn edited_av2_mp4(
     edits: &[(u64, i64)],
     reordered: bool,
     timing: Option<([i32; 3], u64)>,
-    audio: Option<[Bytes; 3]>,
+    audio_edit_ms: Option<(u32, u32)>,
 ) -> Bytes {
     use mp4_formats::{
         boxes::{
@@ -620,37 +632,43 @@ fn edited_av2_mp4(
     };
     let mut payload = samples.concat();
     let audio_start = payload.len();
-    if let Some(packets) = &audio {
+    let audio = audio_edit_ms.map(|ms| {
+        let mut next = demo_aac_payloads();
+        (ms, std::array::from_fn::<_, 3, _>(|_| next()))
+    });
+    if let Some((_, packets)) = &audio {
         for packet in packets {
             payload.extend_from_slice(packet);
         }
     }
     let mdat = encode_raw_box(FourCC::MDAT, &payload).unwrap();
     movie.mvhd.timescale = NonZeroU32::new(1000).unwrap();
-    movie.mvhd.duration = edits.iter().map(|e| e.0).sum();
+    let (cts, media_end) =
+        timing.unwrap_or((if reordered { [0, 80, 40] } else { [0, 40, 80] }, 120));
+    movie.mvhd.duration = if edits.is_empty() {
+        media_end
+    } else {
+        edits.iter().map(|e| e.0).sum()
+    };
     let track = &mut movie.tracks[0];
     track.tkhd.duration = movie.mvhd.duration;
     track.mdia.mdhd.timescale = movie.mvhd.timescale;
-    let (cts, media_end) =
-        timing.unwrap_or((if reordered { [0, 80, 40] } else { [0, 40, 80] }, 120));
     track.mdia.mdhd.duration = media_end;
-    let edit_box = |edits: &[(u64, i64)]| {
-        Some(EditBox {
-            elst: Some(EditListBox {
-                full_header: FullBoxHeader::new(0, 0),
-                entries: edits
-                    .iter()
-                    .map(|&(segment_duration, media_time)| EditListEntry {
-                        segment_duration,
-                        media_time,
-                        media_rate_integer: 1,
-                        media_rate_fraction: 0,
-                    })
-                    .collect(),
-            }),
-        })
+    let edit_box = |edits: &[(u64, i64)]| EditBox {
+        elst: Some(EditListBox {
+            full_header: FullBoxHeader::new(0, 0),
+            entries: edits
+                .iter()
+                .map(|&(segment_duration, media_time)| EditListEntry {
+                    segment_duration,
+                    media_time,
+                    media_rate_integer: 1,
+                    media_rate_fraction: 0,
+                })
+                .collect(),
+        }),
     };
-    track.edts = edit_box(edits);
+    track.edts = (!edits.is_empty()).then(|| edit_box(edits));
     let table = &mut track.mdia.minf.stbl;
     table.stts.entries = vec![SttsEntry {
         sample_count: 3,
@@ -677,11 +695,19 @@ fn edited_av2_mp4(
     table.stsz.mode = SampleSizeMode::Variable(samples.iter().map(|s| s.len() as u32).collect());
     let offset = ftyp.len() + mdat.len() - payload.len();
     table.stco.offsets = vec![offset as u64];
-    if let Some(packets) = audio {
+    if let Some(((delay_ms, trim_ms), packets)) = audio {
+        assert!(trim_ms < 64);
         let sizes = SampleSizeMode::Variable(packets.iter().map(|p| p.len() as u32).collect());
-        let mut audio = demo_aac_track(2, 54, sizes);
+        let play = u64::from(64 - trim_ms);
+        let delay = u64::from(delay_ms);
+        let mut audio = demo_aac_track(2, play + delay, sizes);
         audio.mdia.minf.stbl.stco.offsets = vec![(offset + audio_start) as u64];
-        audio.edts = edit_box(&[(audio.tkhd.duration, 480)]);
+        let selected = (play, i64::from(trim_ms) * 48);
+        audio.edts = if delay > 0 {
+            Some(edit_box(&[(delay, -1), selected]))
+        } else {
+            (trim_ms > 0).then(|| edit_box(&[selected]))
+        };
         movie.mvhd.duration = movie.mvhd.duration.max(audio.tkhd.duration);
         movie.mvhd.next_track_id = 3;
         movie.tracks.push(audio);

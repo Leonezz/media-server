@@ -2,8 +2,11 @@
 //! decoder pre-roll or trailing samples outside the edit.
 use super::*;
 use analyzer_inputs::{
-    FrameId, FrameKind, Inputs, Movie, Mp4VideoEdit,
-    demo::{build_edited_av2_mp4, build_edited_av2_mp4_with_aac, build_vfr_av2_mp4},
+    FrameId, FrameKind, Inputs, Movie, Mp4VideoEdit, Mp4VideoProjection,
+    demo::{
+        build_edited_av2_mp4, build_edited_av2_mp4_with_aac, build_vfr_av2_mp4,
+        build_vfr_av2_mp4_with_aac,
+    },
 };
 
 fn source(dir: &tempfile::TempDir, edits: &[(u64, i64)]) -> String {
@@ -35,7 +38,13 @@ fn samples(path: &str) -> Vec<(FrameId, u64, Option<Mp4VideoEdit>)> {
         .filter(|f| f.kind != FrameKind::Audio)
         .filter_map(|f| {
             let record = session.mp4_record(f.id)?;
-            Some((f.id, record.clock()?.dts, session.mp4_video_edit(f.id)))
+            Some((
+                f.id,
+                record.clock()?.dts,
+                session
+                    .mp4_video_projection(f.id)
+                    .map(Mp4VideoProjection::sample),
+            ))
         })
         .collect()
 }
@@ -120,6 +129,10 @@ fn mp4_edit_selects_the_second_physical_key_at_movie_zero() {
         "Movie edit · excluded from presentation",
     );
     let start = records[1].0;
+    assert!(matches!(
+        s.mp4_video_projection(start),
+        Some(Mp4VideoProjection::EditList(_))
+    ));
     inspect_edit(
         &path,
         start,
@@ -127,8 +140,9 @@ fn mp4_edit_selects_the_second_physical_key_at_movie_zero() {
     );
     assert_eq!(s.frame_time(start).unwrap().checked_micros(), Some(0));
     assert_eq!(
-        s.mp4_video_edit(start)
+        s.mp4_video_projection(start)
             .unwrap()
+            .sample()
             .offset_ns(s.mp4_record(start).unwrap().pts_ns),
         Some(-40_000_000)
     );
@@ -505,7 +519,9 @@ fn check_vfr_clip(
         let producer = FrameId(rows[0]["origin_record"].as_u64().unwrap() as u32);
         let recording = Inputs::open_file(input).unwrap();
         let cut = edit.1 > i64::from(cts[usize::from(reordered)]);
-        let projected = recording.mp4_video_edit(producer);
+        let projected = recording
+            .mp4_video_projection(producer)
+            .map(Mp4VideoProjection::sample);
         // An intact, rebased key can also be represented directly in STTS.
         if input == path || cut || projected.is_some() {
             let Some(Mp4VideoEdit::Visible {
@@ -585,4 +601,529 @@ fn mp4_edit_retains_a_full_key_when_every_sample_has_the_same_positive_ctts() {
     // the interval before the first sample's composition timestamp.
     check_vfr_clip([5, 45, 85], 125, (120, 5), 40, false);
     check_vfr_clip([40, 80, 120], 160, (120, 40), 40, false);
+}
+
+fn default_timeline(dir: &tempfile::TempDir, cts: [i32; 3], end: u64, reordered: bool) -> String {
+    let file = dir.path().join("composition.mp4");
+    std::fs::write(&file, build_vfr_av2_mp4(&[], reordered, cts, end)).unwrap();
+    file.to_str().unwrap().to_owned()
+}
+
+fn video_durations(path: &str) -> Vec<Option<u64>> {
+    let rows = report(&["query", "timing", path]);
+    let rows = rows["data"]["rows"].as_array().unwrap();
+    samples(path)
+        .iter()
+        .map(|(id, ..)| {
+            let row = rows.iter().find(|r| r["record"] == id.0).unwrap();
+            row["duration_ms"].as_u64()
+        })
+        .collect()
+}
+
+#[test]
+fn mp4_default_composition_uses_actual_vfr_boundaries_without_an_elst() {
+    for (cts, end, first, duration) in [
+        ([0, 20, 80], 120, 0, 20),
+        ([0, 60, 80], 120, 0, 60),
+        ([40, 60, 120], 160, 40, 20),
+        ([40, 100, 120], 160, 40, 60),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_timeline(&dir, cts, end, false);
+        let records = samples(&path);
+        let id = records[0].0;
+        let input = Inputs::open_file(&path).unwrap();
+        let clock = input.mp4_record(id).unwrap().clock().unwrap();
+        assert_eq!((clock.pts(), clock.duration), (i128::from(first), 40));
+        assert_eq!(
+            input.mp4_video_projection(id),
+            Some(Mp4VideoProjection::Default(Mp4VideoEdit::Visible {
+                start_ns: first * 1_000_000,
+                end_ns: Some((first + duration) * 1_000_000),
+                trimmed: false,
+            }))
+        );
+        assert_eq!(video_durations(&path)[0], Some(duration));
+        let info = probe(&["inspect", &path, "--record", &id.0.to_string()], 0);
+        assert!(info.contains("Composition timeline · visible"), "{info}");
+        assert!(!info.contains("Movie edit"), "{info}");
+        let out = copy_movie(
+            &dir,
+            "key.mp4",
+            &path,
+            &[
+                "--clock",
+                "pts",
+                "--from",
+                &format!("{first}ms"),
+                "--to",
+                &format!("{}ms", first + duration),
+            ],
+        );
+        assert_eq!(video_durations(&out), [Some(duration)]);
+        assert_eq!(displays(&out)[0].1, 0);
+    }
+}
+
+#[test]
+fn mp4_default_composition_keeps_the_decode_order_and_the_last_display_duration() {
+    for (cts, end, durations) in [
+        ([0, 80, 40], 120, [40, 40, 40]),
+        ([0, 90, 40], 160, [40, 70, 50]),
+        ([40, 130, 80], 200, [40, 70, 50]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_timeline(&dir, cts, end, true);
+        let records = samples(&path);
+        assert_eq!(video_durations(&path), durations.map(Some));
+        let trigger = records[2].0.0;
+        assert_eq!(
+            displays(&path),
+            [
+                (records[0].0.0, i64::from(cts[0]) * 1000),
+                (trigger, i64::from(cts[2]) * 1000),
+                (trigger, i64::from(cts[1]) * 1000),
+            ]
+        );
+        let out = copy_movie(
+            &dir,
+            "reordered.mp4",
+            &path,
+            &[
+                "--clock",
+                "pts",
+                "--from",
+                &format!("{}ms", cts[1]),
+                "--to",
+                &format!("{end}ms"),
+            ],
+        );
+        assert_eq!(video_durations(&out), durations.map(Some));
+        assert_eq!(
+            displays(&out).last().unwrap().1,
+            i64::from(cts[1] - cts[0]) * 1000
+        );
+    }
+    // Without either CTTS or an edit, a linear track uses its native clock.
+    let dir = tempfile::tempdir().unwrap();
+    let path = default_timeline(&dir, [0, 40, 80], 120, false);
+    assert!(
+        samples(&path)
+            .iter()
+            .all(|(_, _, projection)| projection.is_none())
+    );
+    assert_eq!(video_durations(&path), [Some(40); 3]);
+}
+
+#[test]
+fn mp4_default_composition_clips_at_zero_and_keeps_non_output_samples_inspectable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = default_timeline(&dir, [-20, 20, 60], 100, false);
+    let records = samples(&path);
+    let first = records[0].0;
+    let input = Inputs::open_file(&path).unwrap();
+    assert_eq!(
+        input.mp4_record(first).unwrap().edited_ns,
+        Some((0, -20_000_000))
+    );
+    assert_eq!(
+        input.mp4_video_projection(first),
+        Some(Mp4VideoProjection::Default(Mp4VideoEdit::Visible {
+            start_ns: 0,
+            end_ns: Some(20_000_000),
+            trimmed: true
+        }))
+    );
+    assert_eq!(video_durations(&path), [Some(20), Some(40), Some(40)]);
+    assert_eq!(
+        displays(&path)
+            .into_iter()
+            .map(|(_, pts)| pts)
+            .collect::<Vec<_>>(),
+        [0, 20_000, 60_000]
+    );
+    let out = copy_movie(
+        &dir,
+        "zero.mp4",
+        &path,
+        &["--clock", "pts", "--from", "0ms", "--to", "20ms"],
+    );
+    assert_eq!(video_durations(&out), [Some(20)]);
+    refuses_target(
+        &dir,
+        &path,
+        &["--clock", "pts", "--from", "0ms", "--to", "20ms"],
+        first,
+        "trims the sample",
+        &["--av2-annex-b"],
+    );
+    for first_cts in [-40, i32::MIN] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_timeline(&dir, [first_cts, 0, 40], 80, false);
+        let records = samples(&path);
+        let input = Inputs::open_file(&path).unwrap();
+        let first = records[0].0;
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            input.mp4_record(first).unwrap().clock().unwrap().pts(),
+            i128::from(first_cts)
+        );
+        assert_eq!(
+            input.mp4_video_projection(first),
+            Some(Mp4VideoProjection::Default(Mp4VideoEdit::Excluded))
+        );
+        assert!(input.frame_time(first).is_none());
+        let issues = report(&["query", "issues", &path]);
+        assert_eq!(
+            issues["data"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["code"] == "MP4_MISSING_NON_OUTPUT_EDIT"),
+            first_cts == i32::MIN
+        );
+        assert_eq!(
+            displays(&path),
+            [(records[1].0.0, 0), (records[2].0.0, 40_000)]
+        );
+        let info = probe(&["inspect", &path, "--record", &first.0.to_string()], 0);
+        assert!(
+            info.contains("Composition timeline · excluded from presentation"),
+            "{info}"
+        );
+        assert!(!info.contains("Movie edit"), "{info}");
+    }
+}
+
+#[test]
+fn mp4_default_composition_diagnoses_duplicate_cts_once_and_keeps_raw_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = default_timeline(&dir, [0, 40, 40], 120, false);
+    let records = samples(&path);
+    assert_eq!(records.len(), 3);
+    assert!(
+        records
+            .iter()
+            .all(|r| matches!(r.2, Some(Mp4VideoEdit::Unsupported(_))))
+    );
+    assert!(displays(&path).is_empty());
+    inspect_edit(
+        &path,
+        records[0].0,
+        "Composition timeline · unsupported · duplicate video composition timestamps",
+    );
+    let issues = report(&["query", "issues", &path]);
+    assert_eq!(
+        issues["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["code"] == "MP4_INVALID_VIDEO_COMPOSITION")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn mp4_default_composition_keeps_indefinite_media_duration_distinct_from_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = default_timeline(&dir, [0, 20, 80], u64::from(u32::MAX), false);
+    assert_eq!(video_durations(&path), [Some(20), Some(60), None]);
+    assert_eq!(displays(&path).last().unwrap().1, 80_000);
+    let issues = report(&["query", "issues", &path]);
+    assert!(
+        !issues["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "MP4_UNKNOWN_COMPOSITION_END")
+    );
+}
+
+#[test]
+fn mp4_default_composition_does_not_repair_a_broken_media_end_with_stts() {
+    for end in [0, 50] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_timeline(&dir, [0, 20, 80], end, false);
+        let records = samples(&path);
+        assert_eq!(video_durations(&path), [Some(20), Some(60), None]);
+        assert_eq!(
+            records[2].2,
+            Some(Mp4VideoEdit::Visible {
+                start_ns: 80_000_000,
+                end_ns: None,
+                trimmed: false
+            })
+        );
+        let issues = report(&["query", "issues", &path]);
+        assert!(
+            issues["data"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["code"] == "MP4_UNKNOWN_COMPOSITION_END")
+        );
+        let out = dir.path().join("broken.mp4");
+        probe(
+            &[
+                "extract",
+                &path,
+                "--clock",
+                "pts",
+                "--from",
+                "80ms",
+                "--to",
+                "120ms",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+            1,
+        );
+        assert!(!out.exists());
+    }
+}
+
+fn check_aac_clock(path: &str, trim_ms: u32) -> [FrameId; 3] {
+    let session = Inputs::open_file(path).unwrap();
+    let audio = session
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::Audio)
+        .collect::<Vec<_>>();
+    assert_eq!(audio.len(), 3);
+    let timing = report(&["query", "timing", path]);
+    let rows = timing["data"]["rows"].as_array().unwrap();
+    for (i, frame) in audio.iter().enumerate() {
+        let packet = session.mp4_record(frame.id).unwrap();
+        let clock = packet.clock().unwrap();
+        assert_eq!(
+            (clock.timescale.get(), clock.dts, clock.duration),
+            (48_000, i as u64 * 1024, 1024)
+        );
+        let pts = i as i128 * 1024 * 1_000_000_000 / 48_000 - i128::from(trim_ms) * 1_000_000;
+        assert_eq!(packet.edited_ns, Some((pts, pts)));
+        assert_eq!(session.frame_time(frame.id).unwrap().elapsed_ticks, pts);
+        assert_eq!(frame.pts_ms, (pts / 1_000_000) as i64);
+        assert_eq!(
+            session.nearest_presentation(frame.track_id, frame.pts_ms),
+            Some(frame.id)
+        );
+        let row = rows.iter().find(|v| v["record"] == frame.id.0).unwrap();
+        assert_eq!(row["pts_us"], (pts / 1000) as i64);
+        assert_eq!(row["dts_us"], packet.dts_ns / 1000);
+        assert_eq!(row["clock"]["elapsed_ticks"], pts.to_string());
+    }
+    std::array::from_fn(|i| audio[i].id)
+}
+
+#[test]
+fn mp4_negative_video_cts_does_not_move_audio_or_apply_priming_twice() {
+    for edits in [&[][..], &[(120, 0)]] {
+        for trim in [0, 10, 30] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("negative.mp4");
+            std::fs::write(&path, build_vfr_av2_mp4_with_aac(edits, -20, 0, trim)).unwrap();
+            let path = path.to_str().unwrap();
+            let ids = check_aac_clock(path, trim);
+            let session = Inputs::open_file(path).unwrap();
+            let first = session.mp4_record(ids[0]).unwrap();
+            assert_eq!(
+                first.pts_ns,
+                u64::from(20_u32.saturating_sub(trim)) * 1_000_000
+            );
+            let lead = usize::from(trim == 30);
+            assert_eq!(session.mp4_audio_start(ids[lead]), Some((ids[0], 0)));
+            let record = ids[0].0.to_string();
+            let inspection = report(&[
+                "inspect",
+                path,
+                "--record",
+                &record,
+                "--layer",
+                "all",
+                "--path",
+                "presentation_time_ns",
+            ]);
+            assert_eq!(
+                inspection["data"]["rows"][0]["value"],
+                -i64::from(trim) * 1_000_000
+            );
+            let text = probe(&["inspect", path, "--record", &record], 0);
+            assert!(
+                text.contains(&format!(
+                    "Movie timeline · packet PTS {} ns",
+                    -i64::from(trim) * 1_000_000
+                )),
+                "{text}"
+            );
+            let out = copy_movie(
+                &dir,
+                "both.mp4",
+                path,
+                &["--clock", "pts", "--from", "0ms", "--to", "120ms"],
+            );
+            check_aac_clock(&out, trim);
+            assert_eq!(
+                displays(&out)
+                    .into_iter()
+                    .map(|(_, t)| t)
+                    .collect::<Vec<_>>(),
+                [0, 40_000, 80_000]
+            );
+        }
+    }
+}
+
+#[test]
+fn mp4_query_subtracts_projected_pts_and_decode_ns_before_rounding_once() {
+    // #4 has 100.100 - 33.366... ms, and #8 has 42.666... - 76.033... ms.
+    // Subtracting the individually truncated fields would give 67 and -34.
+    let session = Inputs::open_file(TRAIN).unwrap();
+    for (id, pts, dts, cts, source) in [
+        (3, -21, 12, -33, 0),
+        (4, 100, 33, 66, 3003),
+        (8, 42, 76, -33, 0),
+    ] {
+        let name = id.to_string();
+        let row = report(&[
+            "query",
+            "records",
+            TRAIN,
+            "--record",
+            &name,
+            "--select",
+            "frame.pts,frame.dts,frame.cts",
+        ]);
+        let row = &row["data"]["rows"][0];
+        assert_eq!(row["frame.pts"], pts);
+        assert_eq!(row["frame.dts"], dts);
+        assert_eq!(row["frame.cts"], cts);
+        let physical = session.mp4_record(FrameId(id)).unwrap().clock().unwrap();
+        assert_eq!(physical.composition_offset, source);
+        let inspection = report(&[
+            "inspect",
+            TRAIN,
+            "--record",
+            &name,
+            "--layer",
+            "all",
+            "--path",
+            "composition_offset",
+        ]);
+        assert_eq!(inspection["data"]["rows"][0]["value"], source);
+    }
+}
+
+#[test]
+fn mp4_decode_clock_still_selects_the_physical_priming_packet() {
+    let audio = |clock, end| {
+        report(&[
+            "extract",
+            TRAIN,
+            "--audio-track",
+            "1",
+            "--clock",
+            clock,
+            "--from",
+            "0ms",
+            "--to",
+            end,
+            "--dry-run",
+        ])
+    };
+    let dts = audio("dts", "21ms");
+    let pts = audio("pts", "1ms");
+    for plan in [&pts, &dts] {
+        assert_eq!(plan["selection"]["start"], 3);
+        assert_eq!(plan["data"]["matched_timed_records"], 1);
+    }
+    assert_eq!(dts["selection"]["end_inclusive"], 3);
+    assert_eq!(dts["data"]["output"]["records"], 1);
+    assert_eq!(pts["selection"]["end_inclusive"], 5);
+    assert_eq!(pts["data"]["output"]["records"], 2);
+}
+
+#[test]
+fn mp4_delayed_audio_edit_does_not_lose_a_nanosecond_between_packets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("delayed-audio.mp4");
+    std::fs::write(&path, build_vfr_av2_mp4_with_aac(&[], 0, 15, 30)).unwrap();
+    let path = path.to_str().unwrap();
+    let session = Inputs::open_file(path).unwrap();
+    let mut audio = session.frames.iter().filter(|f| f.kind == FrameKind::Audio);
+    let priming = audio.next().unwrap().id;
+    let packet = audio.next().unwrap().id;
+    assert_eq!(session.frame_time(packet).unwrap().elapsed_ticks, 6_333_333);
+    // 1024 decoded samples + 416 skipped samples is exactly 30 ms.
+    assert_eq!(session.mp4_audio_start(packet), Some((priming, 15_000_000)));
+    let select = |start, end| {
+        [
+            "extract",
+            path,
+            "--audio-track",
+            "1",
+            "--clock",
+            "pts",
+            "--from",
+            start,
+            "--to",
+            end,
+            "--dry-run",
+        ]
+    };
+    probe(&select("14999us", "15ms"), 4);
+    let clip = report(&select("15ms", "15001us"));
+    assert_eq!(clip["data"]["matched_timed_records"], 1);
+    assert_eq!(clip["data"]["output"]["records"], 2);
+}
+
+#[test]
+fn mp4_audio_selection_counts_only_the_audible_packet_and_includes_whole_priming_packets() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("primed.mp4");
+    std::fs::write(&path, build_vfr_av2_mp4_with_aac(&[], i32::MIN, 0, 30)).unwrap();
+    let path = path.to_str().unwrap();
+    let ids = check_aac_clock(path, 30);
+    let session = Inputs::open_file(path).unwrap();
+    assert_eq!(session.mp4_audio_start(ids[0]), None);
+    assert_eq!(session.mp4_audio_start(ids[1]), Some((ids[0], 0)));
+    let output = dir.path().join("audio.mp4");
+    let out = output.to_str().unwrap();
+    let clip = report(&[
+        "extract",
+        path,
+        "--audio-track",
+        "1",
+        "--clock",
+        "pts",
+        "--from",
+        "0ms",
+        "--to",
+        "1ms",
+        "-o",
+        out,
+    ]);
+    assert_eq!(clip["data"]["matched_timed_records"], 1);
+    assert_eq!(clip["data"]["output"]["records"], 2);
+    let copied = Inputs::open_file(out).unwrap();
+    let packets = copied
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::Audio)
+        .map(|f| f.id)
+        .collect::<Vec<_>>();
+    assert_eq!(packets.len(), 2);
+    assert_eq!(copied.mp4_audio_start(packets[0]), None);
+    assert_eq!(copied.mp4_audio_start(packets[1]), Some((packets[0], 0)));
+    for (&original, &copy) in ids.iter().zip(packets.iter()) {
+        assert_eq!(
+            session.frame_time(original).unwrap().elapsed_ticks,
+            copied.frame_time(copy).unwrap().elapsed_ticks
+        );
+        assert_eq!(
+            session.mp4_record(original).unwrap().audible_samples,
+            copied.mp4_record(copy).unwrap().audible_samples
+        );
+    }
 }

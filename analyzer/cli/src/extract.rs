@@ -7,7 +7,7 @@ use analyzer_core::{
     TrackId, TrackKind,
     export::{ExistingFile, ExportTarget},
 };
-use analyzer_inputs::MovieInventory;
+use analyzer_inputs::{Movie, MovieInventory};
 use clap::Args;
 use serde_json::json;
 
@@ -141,38 +141,55 @@ impl Request {
             .ok_or(ProbeError::Usage("expected --from and --to"))?;
         let clock = self.clock.unwrap_or_default();
         clock.check(s)?;
-        // Keep the enclosing source range on reordered video. Dropping
-        // intermediate records can destroy references needed by the clip.
-        let mut matched = s.frames.iter().filter(|f| {
-            tracks.is_none_or(|t| t.contains(f.track_id))
-                && matches!(
-                    f.kind,
+        // The time filter sees audible samples and actual displays. Keep the
+        // enclosing source range, including priming and delayed video output.
+        let mut start = usize::MAX;
+        let mut end = 0;
+        let mut matched = 0;
+        for frame in &s.frames {
+            if tracks.is_some_and(|t| !t.contains(frame.track_id))
+                || !matches!(
+                    frame.kind,
                     FrameKind::VideoKey
                         | FrameKind::VideoDelta
                         | FrameKind::Audio
                         | FrameKind::Unit
                 )
-                && (clock != Clock::Pts || s.presentation().has_display(f.id) != Some(false))
-                && clock
-                    .read(s, f)
-                    .is_some_and(|us| (from.0..to.0).contains(&us))
-        });
-        let first = matched
-            .next()
-            .ok_or(ProbeError::Unavailable("no matching timed media records"))?;
-        // A display may end on a later sample without its own PTS occurrence.
-        // Account for interleaved tracks, but count only the original matches.
-        let physical_end = |f: &analyzer_core::MediaFrame| {
-            if clock == Clock::Pts {
-                s.presentation_end_record(f.id)
-            } else {
-                f.id
+                || (clock == Clock::Pts && s.presentation().has_display(frame.id) == Some(false))
+            {
+                continue;
             }
-        };
-        let (last, count) = matched.fold((physical_end(first), 1), |(end, count), f| {
-            (end.max(physical_end(f)), count + 1)
-        });
-        Ok((first.id.0 as usize, last.0 as usize, Some(count)))
+            let (first, time) = if clock == Clock::Pts
+                && frame.kind == FrameKind::Audio
+                && s.mp4_record(frame.id)
+                    .is_some_and(|r| r.audible_samples.is_some())
+            {
+                let Some((first, audible_ns)) = s.mp4_audio_start(frame.id) else {
+                    continue;
+                };
+                (first, (audible_ns / 1000) as i64)
+            } else {
+                let Some(time) = clock.read(s, frame) else {
+                    continue;
+                };
+                (frame.id, time)
+            };
+            if !(from.0..to.0).contains(&time) {
+                continue;
+            }
+            let last = if clock == Clock::Pts {
+                s.presentation_end_record(frame.id)
+            } else {
+                frame.id
+            };
+            start = start.min(first.0 as usize);
+            end = end.max(last.0 as usize);
+            matched += 1;
+        }
+        if matched == 0 {
+            return Err(ProbeError::Unavailable("no matching timed media records"));
+        }
+        Ok((start, end, Some(matched)))
     }
 
     pub fn run(
