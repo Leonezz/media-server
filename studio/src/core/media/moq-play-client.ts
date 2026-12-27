@@ -5,9 +5,11 @@ import {
   TRACK_DOES_NOT_EXIST, LOC_PROP_VIDEO_FRAME_MARKING, base64ToBytes, bytesToBase64,
   type Properties, type MoqObject,
 } from './moq-wire.ts';
-import { pending, startMoqSession, type MoqSession } from './moq-session.ts';
+import { pending, startMoqSession, type MoqSession, type Subscription } from './moq-session.ts';
 import { initProperty, MsfCatalog, msfPayload, type CatalogTrack } from './moq-catalog.ts';
 import { LocClock, PlaybackRouter, type TrackDelivery } from './moq-delivery.ts';
+
+const CATALOG_REPAIR_TIMEOUT_MS = 5000;
 
 export interface MoqPlayerHandle {
   stream: MediaStream;
@@ -226,7 +228,6 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
   interface Binding {
     track: CatalogTrack;
     delivery: TrackDelivery;
-    configure: (selected: CatalogTrack) => void;
   }
   const bindings = new Map<MediaRole, Binding>();
   const retire = (role: MediaRole) => {
@@ -237,17 +238,18 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
     releaseDecoder(role);
   };
 
-  const subscribeMedia = async (role: MediaRole, selected: CatalogTrack, optional: boolean) => {
-    const previous = bindings.get(role);
-    if (previous?.track.key === selected.key && previous.track.mapping === selected.mapping) {
-      previous.configure(selected);
-      previous.track = selected;
-      return true;
-    }
+  const subscribeMedia = async (role: MediaRole, track: CatalogTrack, optional: boolean) => {
+    const previous = bindings.get(role)?.track;
+    // Keep bitrate-only changes on the existing alias. A different decoder
+    // contract needs a fresh subscription, including its properties and Fill.
+    if (previous?.key === track.key && previous.mapping === track.mapping &&
+      previous.init?.type === track.init?.type && previous.init?.data === track.init?.data &&
+      previous.descriptor.codec === track.descriptor.codec &&
+      previous.descriptor.samplerate === track.descriptor.samplerate &&
+      previous.descriptor.channelConfig === track.descriptor.channelConfig) return true;
     retire(role);
     const clock = new LocClock();
-    let track = selected;
-    let trackProps: Properties;
+    let source: Subscription;
     let initialised = false;
     const configureDecoder = (data?: string) => {
       const desc = track.descriptor;
@@ -263,31 +265,18 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       try { return initProperty(track, scope, properties); }
       catch (cause) { throw new MediaFailure(role === 'video' ? 'moqVideoConfig' : 'moqAudioConfig', { cause }); }
     };
-    const configure = (next: CatalogTrack) => {
-      const changed = next.init?.data !== track.init?.data || next.init?.type !== track.init?.type ||
-        next.descriptor.codec !== track.descriptor.codec ||
-        next.descriptor.samplerate !== track.descriptor.samplerate ||
-        next.descriptor.channelConfig !== track.descriptor.channelConfig;
-      track = next;
-      const data = readInit('track-property', trackProps);
-      if (changed) {
-        clock.reset();
-        initialised = false;
-        if (track.init?.type === 'object-property') releaseDecoder(role);
-      }
-      if (track.init?.type !== 'object-property') configureDecoder(data ? bytesToBase64(data) : track.init?.data);
-    };
     const gap = () => {
       clock.reset();
       if (role === 'video') waitingForVideoKey = true;
     };
     const sample = async (object: MoqObject) => {
-      const payload = await msfPayload(object, trackProps, false);
-      if (signal.aborted || bindings.get(role)?.configure !== configure) return;
+      if (!object.payload.length) return;
+      const payload = await msfPayload(object, source.properties, false);
+      if (signal.aborted || bindings.get(role)?.delivery.subscription !== source) return;
       const bytes = readInit('object-property', object.properties);
       if (bytes) configureDecoder(bytesToBase64(bytes));
       if (!initialised) return;
-      const timestamp = clock.timestamp(object, trackProps, track.descriptor.codec!, payload);
+      const timestamp = clock.timestamp(object, source.properties, track.descriptor.codec!, payload);
       if (timestamp === null) { gap(); return; }
       if (role === 'video' && receiveVideo && decoders.video?.state === 'configured') {
         const marking = object.properties.get(BigInt(LOC_PROP_VIDEO_FRAME_MARKING));
@@ -302,22 +291,28 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
         decoders.audio.decode(new EncodedAudioChunk({ type: 'key', timestamp, data: payload as BufferSource }));
       }
     };
-    const delivery = await router.subscribe(wt, role, selected, role === 'video' ? 64 : 32, sub => {
-      trackProps = sub.properties;
-      configure(selected);
+    const delivery = await router.subscribe(wt, role, track, role === 'video' ? 64 : 32, sub => {
+      source = sub;
+      const data = readInit('track-property', sub.properties);
+      if (track.init?.type !== 'object-property') configureDecoder(data ? bytesToBase64(data) : track.init?.data);
       const ended = () => {
-        if (bindings.get(role)?.configure !== configure) return;
+        if (bindings.get(role)?.delivery.subscription !== sub) return;
         retire(role);
         if (!bindings.size) session.fail('moqClosed');
         else if (role === 'video') selectVideo(false);
       };
-      return { object: sample, gap, mapping: selected.mapping, ended };
+      return { object: sample, gap, mapping: track.mapping, ended };
     });
     if ('error' in delivery) {
       if (optional && delivery.error === TRACK_DOES_NOT_EXIST) return false;
       throw MediaFailure.track('SUBSCRIBE', role, 'trackRefused', delivery.error);
     }
-    bindings.set(role, { track, delivery, configure });
+    // An empty PUBLISH_DONE may have followed SUBSCRIBE_OK in the same read.
+    if (delivery.retired) {
+      releaseDecoder(role);
+      return false;
+    }
+    bindings.set(role, { track, delivery });
     return true;
   };
 
@@ -353,16 +348,20 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
   // before opening any media request for its final set of tracks.
   const catalogReady = pending<TrackDelivery>();
   let needsSnapshot = false;
-  let refreshing = false;
+  let repairTimer: ReturnType<typeof setTimeout> | undefined;
+  signal.addEventListener('abort', () => clearTimeout(repairTimer), { once: true });
   let changed = false;
   const commitCatalog = async () => {
     if (needsSnapshot) {
-      if (refreshing) throw new MediaFailure('moqCatalog');
+      if (repairTimer !== undefined) throw new MediaFailure('moqCatalog');
       needsSnapshot = false;
-      refreshing = true;
+      // One deadline covers the UPDATE reply and the entire repair Fill.
+      // Other media may still be progressing while this catalog is stalled.
+      repairTimer = setTimeout(() => session.fail('moqCatalog'), CATALOG_REPAIR_TIMEOUT_MS);
       await router.refill(await catalogReady.promise);
     } else {
-      refreshing = false;
+      clearTimeout(repairTimer);
+      repairTimer = undefined;
       if (!changed) return;
       changed = false;
       await applySelection();
@@ -372,7 +371,10 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
     gap() { needsSnapshot = true; },
     filled: commitCatalog,
     interrupted: commitCatalog,
-    ended() { if (!subscriptionsSettled) session.fail('moqClosed'); },
+    ended() {
+      if (needsSnapshot || repairTimer !== undefined) session.fail('moqCatalog');
+      else if (!subscriptionsSettled) session.fail('moqClosed');
+    },
     async object(object, fromFill) {
       try {
         if (object.subgroupId !== 0n) throw new MediaFailure('moqCatalog');

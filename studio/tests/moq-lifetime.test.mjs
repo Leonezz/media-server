@@ -408,8 +408,13 @@ function fixture(t, {
       c.close();
     } }));
   }
-  function group(alias, groupId, objectId, payload, props = []) {
-    uni([0x79, alias, groupId, objectId, ...encodeVi64(props.length), ...props, ...encodeVi64(payload.length)], payload);
+  function group(alias, groupId, objectId, payload, props = [], flags = 0x79) {
+    uni([flags, alias, groupId, objectId, ...encodeVi64(props.length), ...props, ...encodeVi64(payload.length)], payload);
+  }
+  // Subgroup ID equals the first Object ID. FIN closes this object's
+  // stream without asserting end-of-group on every independent stream.
+  function object(alias, groupId, objectId, payload, props) {
+    group(alias, groupId, objectId, payload, props, 0x73);
   }
   function fill(requestId, groupId, records) {
     const parts = [[5, requestId]];
@@ -516,7 +521,7 @@ function fixture(t, {
   install('EncodedVideoChunk', class { constructor(options) { Object.assign(this, options); } });
   install('EncodedAudioChunk', class { constructor(options) { Object.assign(this, options); } });
   return { calls, profile, entered, remote, catalog, audioReady, videoReady, replies, requests, unis,
-    uni, group, fill, snapshot, control: () => control, datagrams: () => datagrams };
+    uni, group, object, fill, snapshot, control: () => control, datagrams: () => datagrams };
 }
 
 for (const protocol of ['', 'moqt', undefined]) {
@@ -637,6 +642,7 @@ test('roleless LOC tracks subscribe by codec and full name even when video frame
 });
 
 test('missing catalog delta triggers one REQUEST_UPDATE fill and replaces the old alias after its reply', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { calls, profile, requests, replies, group, fill, snapshot, videoReady } = fixture(t);
   const player = await startMoqPlay(profile);
   t.after(player.stop);
@@ -655,12 +661,70 @@ test('missing catalog delta triggers one REQUEST_UPDATE fill and replaces the ol
   assert.equal(original.state, 'closed');
   group(2, 2, 0, [123], [16, 14]);
   await setImmediate();
+  t.mock.timers.tick(5000);
   assert.deepEqual(original.decoded, []);
   assert.deepEqual(calls.errors, []);
 });
 
+test('a contiguous replay of the same catalog group closes the hole without changing the media alias', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { calls, profile, requests, replies, group, fill, snapshot, videoReady } = fixture(t);
+  const player = await startMoqPlay(profile);
+  t.after(player.stop);
+  const delta = n => encodeUtf8(JSON.stringify({
+    generatedAt: n, deltaUpdate: [{ op: 'update', tracks: [{ parentName: 'video', bitrate: 100000 + n }] }],
+  }));
+  group(1, 0, 2, delta(2));
+  await setImmediate();
+  replies.get(1).enqueue(Uint8Array.of(7, 4, 1, 9, 0, 2));
+  fill(4, 0, [snapshot(['video', 'audio']), delta(1), delta(2)].map(payload => ({ payload })));
+  await setImmediate();
+  group(1, 0, 2, delta(2));
+  group(1, 0, 3, delta(3));
+  group(2, 1, 0, [7], [16, 7]);
+  await setImmediate();
+  t.mock.timers.tick(5000);
+  assert.equal(requests.get(1).length, 2);
+  assert.equal(calls.requests, 3);
+  assert.deepEqual((await videoReady.promise).decoded.map(chunk => chunk.timestamp), [7]);
+  assert.deepEqual(calls.errors, []);
+});
+
+for (const [label, reply] of [
+  ['no Largest', [7, 1, 0]],
+  ['a boundary before the gap', [7, 4, 1, 9, 0, 1]],
+  ['no response', null],
+  ['no Fill', [7, 4, 1, 9, 1, 0]],
+  ['short Fill', [7, 4, 1, 9, 1, 1]],
+  ['empty catalog object', [7, 4, 1, 9, 1, 0]],
+  ['PUBLISH_DONE', [11, 3, 2, 2, 0]],
+]) {
+  test('one catalog repair terminates on ' + label, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { calls, profile, requests, replies, group, fill, snapshot } = fixture(t);
+    const player = await startMoqPlay(profile);
+    t.after(player.stop);
+    group(1, 0, 2, encodeUtf8('{"generatedAt":2,"deltaUpdate":[]}'));
+    await setImmediate();
+    assert.deepEqual(requests.get(1)[1], encodeFillUpdate(4));
+    if (reply) replies.get(1).enqueue(Uint8Array.from(reply));
+    if (label === 'short Fill') fill(4, 1, [{ payload: snapshot([{ role: 'video', name: 'alt' }]) }]);
+    if (label === 'empty catalog object') fill(4, 1, [{ payload: [] }]);
+    await setImmediate();
+    if (label === 'no response' || label === 'no Fill') {
+      assert.deepEqual(calls.errors, []);
+      t.mock.timers.tick(5000);
+      await setImmediate();
+    }
+    assert.equal(requests.get(1).length, 2);
+    assert.equal(calls.requests, 3);
+    assert.deepEqual(calls.errors.map(error => error.code), ['moqCatalog']);
+    assert.equal(calls.closes, 1);
+  });
+}
+
 test('LOC object-property configuration follows each new group and object-mapped data is reordered', async t => {
-  const { calls, profile, videoReady, group, snapshot } = fixture(t, { initial: null });
+  const { calls, profile, videoReady, group, object, snapshot } = fixture(t, { initial: null });
   const opening = startMoqPlay(profile);
   await setImmediate();
   const data = JSON.parse(new TextDecoder().decode(snapshot([
@@ -670,16 +734,123 @@ test('LOC object-property configuration follows each new group and object-mapped
   group(1, 0, 0, encodeUtf8(JSON.stringify(data)));
   const player = await opening;
   t.after(player.stop);
-  group(2, 1, 1, [42], [16, 2]);
-  group(2, 1, 0, [43], [13, 3, 1, 2, 3, 3, 1]);
+  object(2, 1, 1, [42], [16, 2]);
+  object(2, 1, 0, [43], [13, 3, 1, 2, 3, 3, 1]);
   const decoder = await videoReady.promise;
   await setImmediate();
   assert.deepEqual([...decoder.config.description], [1, 2, 3]);
   assert.deepEqual(decoder.decoded.map(c => c.timestamp), [1, 2]);
-  group(2, 2, 0, [44], [13, 2, 5, 6, 3, 3]);
+  object(2, 2, 0, [44], [13, 2, 5, 6, 3, 3]);
   await setImmediate();
   assert.deepEqual([...decoder.config.description], [5, 6]);
   assert.deepEqual(decoder.decoded.map(c => c.timestamp), [1, 2, 3]);
+  assert.deepEqual(calls.errors, []);
+});
+
+test('one stranded object expires its group even without further network activity', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { calls, profile, object, videoReady } = fixture(t, {
+    initial: [{ role: 'video', packagingMetadata: 'streamMapping=object' }],
+  });
+  const player = await startMoqPlay(profile);
+  t.after(player.stop);
+  const video = await videoReady.promise;
+  object(2, 1, 1, [2], [16, 2]);
+  await setImmediate();
+  t.mock.timers.tick(4999);
+  object(2, 1, 0, [1], [16, 1]);
+  await setImmediate();
+  object(2, 2, 1, [4], [16, 4]);
+  await setImmediate();
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  object(2, 2, 0, [3], [16, 3]);
+  await setImmediate();
+  object(2, 3, 0, [5], [16, 5]);
+  await setImmediate();
+  assert.deepEqual(video.decoded.map(chunk => chunk.timestamp), [1, 2, 5]);
+  assert.deepEqual(calls.errors, []);
+});
+
+test('PUBLISH_DONE reports an unresolved object gap before retiring and clears its deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const events = [];
+  const delivery = new TrackDelivery({ cancel() { events.push('cancel'); } }, {
+    mapping: 'object', gap() { events.push('gap'); }, ended() { events.push('ended'); },
+    async object() { events.push('sample'); },
+  });
+  await delivery.read({}, () => delivery.receive({
+    groupId: 1n, objectId: 1n, properties: new Map(), status: 0n, payload: Uint8Array.of(1),
+  }));
+  delivery.published(1n);
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  assert.deepEqual(events, ['gap', 'cancel', 'ended']);
+});
+
+test('object order is shared and bounded across tracks, with duplicate locations charged once', async t => {
+  const { calls, profile, object } = fixture(t, {
+    initial: ['video', 'audio'].map(role => ({ role, packagingMetadata: 'streamMapping=object' })),
+  });
+  const player = await startMoqPlay({ ...profile, tracks: 'auto' });
+  t.after(player.stop);
+  for (const alias of [2, 3]) {
+    for (let i = 1; i <= 32; i++) object(alias, 1, i, [i], [16, i]);
+    object(alias, 1, 1, [1], [16, 1]);
+    await setImmediate();
+  }
+  assert.deepEqual(calls.errors, []);
+  object(2, 1, 33, [33], [16, 33]);
+  await setImmediate();
+  assert.deepEqual(calls.errors.map(error => error.code), ['moqReceiveBacklog']);
+});
+
+test('an object waiting on its predecessor charges both properties and payload', async () => {
+  const delivery = new TrackDelivery({ cancel() {} }, { mapping: 'object' });
+  const object = {
+    groupId: 1n, objectId: 1n, status: 0n, payload: new Uint8Array(8 * 1024 * 1024),
+    properties: new Map([[13n, Uint8Array.of(1)]]),
+  };
+  await assert.rejects(delivery.receive(object), { code: 'moqReceiveBacklog' });
+  delivery.retire();
+});
+
+test('object mapping drains the Fill prefix once, then waits for any hole in the live suffix', async t => {
+  const { calls, profile, object, fill, videoReady } = fixture(t, {
+    initial: [{ role: 'video', packagingMetadata: 'streamMapping=object' }], limits: { 2: [42, 1] },
+  });
+  const player = await startMoqPlay(profile);
+  t.after(player.stop);
+  const video = await videoReady.promise;
+  object(2, 42, 3, [4], [16, 4]);
+  object(2, 42, 1, [9], [16, 9]);
+  await setImmediate();
+  fill(2, 42, [{ payload: [1], props: [16, 1] }, { payload: [2], props: [16, 2] }]);
+  await setImmediate();
+  assert.deepEqual(video.decoded.map(chunk => chunk.timestamp), [1, 2]);
+  object(2, 42, 2, [3], [16, 3]);
+  await setImmediate();
+  assert.deepEqual(video.decoded.map(chunk => chunk.timestamp), [1, 2, 3, 4]);
+  assert.deepEqual(calls.errors, []);
+});
+
+test('a mapping change retires the old Fill and the live objects buffered behind it', async t => {
+  const { calls, profile, group, object, fill, catalog, videoReady } = fixture(t, {
+    initial: [{ role: 'video', packagingMetadata: 'streamMapping=object' }], limits: { 2: [42, 0] },
+  });
+  const decode = t.mock.method(globalThis.VideoDecoder.prototype, 'decode');
+  const player = await startMoqPlay(profile);
+  t.after(player.stop);
+  const old = await videoReady.promise;
+  object(2, 42, 1, [2], [16, 2]);
+  await setImmediate();
+  catalog(['video']);
+  await setImmediate();
+  assert.equal(old.state, 'closed');
+  fill(2, 42, [{ payload: [1], props: [16, 1] }]);
+  group(3, 43, 0, [3], [16, 3]);
+  await setImmediate();
+  assert.deepEqual(decode.mock.calls.map(call => call.arguments[0].timestamp), [3]);
   assert.deepEqual(calls.errors, []);
 });
 
@@ -764,25 +935,31 @@ test('failed optional audio reconfiguration discards the old decoder until a val
 });
 
 test('object initialization survives a bitrate update but not a change of audio format', async t => {
-  const track = { role: 'audio', codec: 'mp4a.40.2', initData: { type: 'object-property', data: '0x0F' } };
-  const { calls, profile, catalog, group, audioReady } = fixture(t, { initial: [track] });
+  const track = { role: 'audio', codec: 'mp4a.40.2', packagingMetadata: 'streamMapping=object',
+    initData: { type: 'object-property', data: '0x0F' } };
+  const { calls, profile, catalog, object, audioReady } = fixture(t, { initial: [track] });
   const decode = t.mock.method(globalThis.AudioDecoder.prototype, 'decode');
   const player = await startMoqPlay({ ...profile, tracks: 'audio' });
   t.after(player.stop);
-  group(2, 1, 0, [1], [15, 2, 0x11, 0x90, 1, 1]);
+  object(2, 1, 0, [1], [15, 2, 0x11, 0x90, 1, 1]);
   const old = await audioReady.promise;
   catalog([{ ...track, bitrate: 96000 }]);
   await setImmediate();
-  group(2, 1, 1, [2], [16, 2]);
+  object(2, 1, 1, [2], [16, 2]);
   await setImmediate();
   assert.deepEqual(old.decoded.map(chunk => chunk.timestamp), [1, 2]);
 
+  assert.equal(calls.requests, 3);
+  object(2, 2, 1, [9], [16, 9]);
+  await setImmediate();
   catalog([{ ...track, samplerate: 44100 }]);
   await setImmediate();
   assert.equal(old.state, 'closed');
-  group(2, 2, 0, [3], [16, 3]);
+  assert.equal(calls.requests, 4);
+  object(2, 2, 0, [8], [15, 2, 0x11, 0x90, 1, 8]);
+  object(3, 2, 0, [3], [16, 3]);
   await setImmediate();
-  group(2, 3, 0, [4], [15, 2, 0x12, 0x10, 1, 4]);
+  object(3, 3, 0, [4], [15, 2, 0x12, 0x10, 1, 4]);
   await setImmediate();
   assert.deepEqual(decode.mock.calls.map(call => call.arguments[0].timestamp), [1, 2, 4]);
   assert.equal(decode.mock.calls[2].this.config.sampleRate, 44100);

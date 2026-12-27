@@ -1,7 +1,7 @@
 import { MediaFailure, type MoqTrackRole } from './media-error.ts';
 import { pending, type IncomingMedia, type MoqConnection, type Subscription } from './moq-session.ts';
 import {
-  Close, MoqWireError, MAX_OBJECT_BYTES, OBJECT_TIMEOUT, SUBGROUP_TIMEOUT, mediaTimestampUs,
+  Close, MoqWireError, MAX_OBJECT_BYTES, MAX_U64, OBJECT_TIMEOUT, SUBGROUP_TIMEOUT, mediaTimestampUs,
   type DataHeader, type Location, type MoqObject, type MoqStreamReader, type Properties, type TrackName,
 } from './moq-wire.ts';
 
@@ -24,6 +24,12 @@ function weight(object: MoqObject) {
   for (const value of object.properties.values()) if (value instanceof Uint8Array) size += value.byteLength;
   return size;
 }
+
+// Bound the additional MSF-02 §4.1.1 object-stream reordering window
+// across all tracks. The live queue held behind a Fill is separate.
+const MAX_PENDING_OBJECTS = 64;
+const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+const OBJECT_WAIT_MS = 5000;
 
 class Backlog {
   private readonly objects: MoqObject[] = [];
@@ -50,7 +56,8 @@ export class TrackDelivery {
   readonly subscription: Subscription;
   readonly consumer: Consumer;
   private readonly live = new Backlog();
-  private readonly outOfOrder = new Backlog();
+  private readonly waiting = new Map<MoqObject, ReturnType<typeof setTimeout>>();
+  private readonly budget: { count: number; bytes: number };
   private last?: Location;
   private tail = Promise.resolve();
   private boundary?: Location;
@@ -61,12 +68,15 @@ export class TrackDelivery {
   private timer?: ReturnType<typeof setTimeout>;
   private readonly release: () => void;
 
-  constructor(subscription: Subscription, consumer: Consumer, release: () => void = () => {}) {
+  constructor(subscription: Subscription, consumer: Consumer, release = () => {}, budget = { count: 0, bytes: 0 }) {
+    this.budget = budget;
     this.release = release;
     this.subscription = subscription;
     this.consumer = consumer;
     this.boundary = subscription.largest;
   }
+
+  get retired() { return this.closed; }
 
   private enqueue(fn: () => Promise<void>) {
     this.tail = this.tail.then(() => this.closed ? undefined : fn());
@@ -91,6 +101,8 @@ export class TrackDelivery {
 
   private end() {
     if (this.closed) return;
+    const missing = this.expected !== undefined && this.expected !== MAX_U64 && this.processed < this.expected;
+    if (this.waiting.size || this.boundary || missing) this.consumer.gap();
     this.retire();
     this.consumer.ended?.();
   }
@@ -117,13 +129,48 @@ export class TrackDelivery {
     this.release();
     this.subscription.cancel();
     this.live.take();
-    this.outOfOrder.take();
+    for (const object of this.waiting.keys()) this.releaseObject(object);
+  }
+
+  private releaseObject(object: MoqObject) {
+    clearTimeout(this.waiting.get(object));
+    this.waiting.delete(object);
+    this.budget.count--;
+    this.budget.bytes -= weight(object);
+  }
+
+  private waitForPredecessor(object: MoqObject) {
+    for (const other of this.waiting.keys()) if (compare(other, object) === 0) return;
+    const bytes = weight(object);
+    if (this.budget.count >= MAX_PENDING_OBJECTS || this.budget.bytes + bytes > MAX_PENDING_BYTES) {
+      throw new MediaFailure('moqReceiveBacklog');
+    }
+    this.budget.count++;
+    this.budget.bytes += bytes;
+    // Each object keeps its original deadline. A later arrival cannot extend
+    // the wait, and a late key cannot resurrect an expired group.
+    const timer = setTimeout(() => {
+      void this.tail.then(() => {
+        if (!this.waiting.has(object)) return;
+        for (const pending of this.waiting.keys()) {
+          if (pending.groupId <= object.groupId) this.releaseObject(pending);
+        }
+        this.last = { groupId: object.groupId, objectId: MAX_U64 };
+        this.consumer.gap();
+      }, () => {}); // The failing stream already reports its error to the session.
+    }, OBJECT_WAIT_MS);
+    this.waiting.set(object, timer);
   }
 
   async startFill() {
     // The caller invokes this inside a serialized catalog action. Concurrent
     // stream reads will wait until the response freezes the new boundary.
     const response = await this.subscription.refill();
+    // A catalog repair must reach the missing delta, or supersede it with
+    // a newer snapshot. An older replay must not re-arm the same repair.
+    if (!response.largest || (this.last && compare(response.largest, this.last) < 0)) {
+      throw new MediaFailure('moqCatalog');
+    }
     this.boundary = response.largest;
     this.last = undefined;
     return response;
@@ -145,21 +192,23 @@ export class TrackDelivery {
     if (object.objectId > next && this.consumer.mapping === 'object' && !fromFill) {
       // MSF object mapping has one WT stream per object. A later stream can
       // be accepted first; a new key group may supersede the missing prefix.
-      this.outOfOrder.push(object);
+      this.waitForPredecessor(object);
       return;
+    }
+    if (!sameGroup) {
+      for (const pending of this.waiting.keys()) {
+        if (pending.groupId < object.groupId) this.releaseObject(pending);
+      }
     }
     if (object.objectId !== next) this.consumer.gap();
     this.last = { groupId: object.groupId, objectId: object.objectId };
-    if (object.status === 0n && object.payload.length) await this.consumer.object(object, fromFill);
-    if (this.consumer.mapping !== 'object') return;
-    for (const pending of this.outOfOrder.take()) {
-      if (compare(pending, this.last) <= 0) continue;
-      if (pending.groupId !== this.last.groupId || pending.objectId !== this.last.objectId + 1n) {
-        this.outOfOrder.push(pending);
-        continue;
-      }
+    if (object.status === 0n) await this.consumer.object(object, fromFill);
+    if (!this.waiting.size) return;
+    for (const pending of [...this.waiting.keys()].sort(compare)) {
+      if (this.closed || pending.groupId !== this.last.groupId || pending.objectId !== this.last.objectId + 1n) break;
+      this.releaseObject(pending);
       this.last = { groupId: pending.groupId, objectId: pending.objectId };
-      if (!pending.status && pending.payload.length) await this.consumer.object(pending, false);
+      if (!pending.status) await this.consumer.object(pending, false);
     }
   }
 
@@ -172,7 +221,10 @@ export class TrackDelivery {
 
   finishFill(reset: boolean) {
     return this.enqueue(async () => {
-      if (reset || !this.last || !this.boundary || compare(this.last, this.boundary) < 0) this.consumer.gap();
+      if (reset || !this.last || !this.boundary || compare(this.last, this.boundary) < 0) {
+        this.consumer.gap();
+        this.last = this.boundary;
+      }
       this.boundary = undefined;
       await this.consumer.filled?.();
       // Catalog repair can have installed a newer fill in the callback.
@@ -196,6 +248,7 @@ function reset(cause: unknown) {
 export class PlaybackRouter implements IncomingMedia {
   private readonly byAlias = new Map<bigint, TrackDelivery>();
   private readonly fills = new Map<bigint, TrackDelivery>();
+  private readonly budget = { count: 0, bytes: 0 };
   private readonly signal: AbortSignal;
   private opening = 0;
   private changed = pending<void>();
@@ -232,7 +285,7 @@ export class PlaybackRouter implements IncomingMedia {
       const delivery = new TrackDelivery(sub, prepare(sub), () => {
         this.byAlias.delete(sub.alias);
         for (const [id, pending] of this.fills) if (pending === delivery) this.fills.delete(id);
-      });
+      }, this.budget);
       this.byAlias.set(sub.alias, delivery);
       if (sub.largest) this.fills.set(BigInt(sub.requestId), delivery);
       void sub.done.then(({ streams }) => delivery.published(streams));
