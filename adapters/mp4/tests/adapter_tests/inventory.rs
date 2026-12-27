@@ -416,6 +416,76 @@ fn inventory_uses_audio_object_evidence_and_demuxes_only_supported_descriptions(
 }
 
 #[test]
+fn flac_remains_discoverable_without_a_transport_decoder() {
+    use mp4_formats::boxes::{FlacSpecificBox, moov::MovieInventory};
+    let mut metadata = vec![
+        0x80, 0, 0, 34, 0, 65, 0, 65, 0, 0, 15, 0, 0, 15, 0x0b, 0xb8, 2, 0xf0, 0, 0, 0, 65,
+    ];
+    metadata.extend([0; 16]);
+    let entry = SampleEntry::Flac {
+        audio: AudioSampleEntryHeader::new(2, 48_000),
+        dfla: FlacSpecificBox::try_new(metadata.into()).unwrap(),
+        btrt: None,
+        chnl: None,
+    };
+    assert_eq!(
+        mp4_adapter::track::rfc6381_codec_string(&entry).as_deref(),
+        Some("fLaC")
+    );
+    let audio = |id, entry| {
+        make_track(
+            TrackHeaderBox::default_audio(id, 0),
+            HandlerType::Audio,
+            "Audio",
+            *b"und",
+            48_000,
+            0,
+            empty_stbl(entry),
+        )
+    };
+    let movie = MovieBox {
+        mvhd: MovieHeaderBox::default(),
+        tracks: vec![audio(1, entry), audio(2, aac_entry(2, &[0x11, 0x90]))],
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: Vec::new(),
+    };
+    let content = encode_box(FourCC::MOOV, &movie).unwrap();
+    let inventory = Mp4MoovTrackInventory::from_moov_box(0, 0, content.clone()).unwrap();
+    let track = &inventory.tracks[0];
+    assert_eq!(track.codec, Mp4TrackCodec::Flac);
+    assert_eq!(
+        track.capabilities.reason,
+        Some(Mp4TrackCapabilityReason::UnsupportedSampleEntry {
+            fourcc: FourCC::FLAC
+        })
+    );
+    assert_eq!(inventory.demux_config().audio_track_id, Some(2));
+
+    // Corrupt only dfLa.version. Strict decoding rejects it, while the
+    // analysis inventory retains both descriptions in their original slots.
+    let mut bad = content.to_vec();
+    let version = bad.windows(4).position(|w| w == b"dfLa").unwrap() + 4;
+    bad[version] = 1;
+    let bad = Bytes::from(bad);
+    assert!(Mp4MoovTrackInventory::from_moov_box(0, 0, bad.clone()).is_err());
+    let kept = MovieInventory::read(bad.slice(8..)).unwrap();
+    assert_eq!(kept.tracks.len(), 2);
+    assert!(matches!(
+        kept.tracks[0].entries[0].error,
+        Some(mp4_formats::errors::Mp4FormatError::UnsupportedVersion {
+            box_type: FourCC::DFLA,
+            version: 1
+        })
+    ));
+    assert!(kept.tracks[1].entries[0].error.is_none());
+    let tracks = inventory_moov_tracks(&kept.movie);
+    assert_eq!(tracks[0].codec, Mp4TrackCodec::Flac);
+    assert_eq!(tracks[1].codec, Mp4TrackCodec::Aac);
+}
+
+#[test]
 fn inventory_handles_encrypted_disabled_alternate_and_unknown_handlers() {
     let mut disabled_tkhd = TrackHeaderBox::default_video(1, 320, 240, 0);
     disabled_tkhd.full_header.flags = TrackHeaderFlags::IN_PREVIEW;

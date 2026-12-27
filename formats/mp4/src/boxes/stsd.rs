@@ -308,6 +308,90 @@ impl WireEncode for VisualSampleEntryHeader {
     }
 }
 
+/// FLACSpecificBox. The container delegates the native metadata
+/// sequence (without a stream marker) to the codec.
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "dfLa", spec = media_standards::FLAC_ISOBMFF, syntax = "3.3.2")]
+pub struct FlacSpecificBox {
+    /// Version zero with all flags cleared.
+    full_header: FullBoxHeader,
+    /// Contiguous FLAC metadata blocks, starting with the STREAMINFO block header.
+    codec_config: Bytes,
+}
+
+impl std::fmt::Debug for FlacSpecificBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlacSpecificBox")
+            .field("metadata_bytes", &self.codec_config.len())
+            .finish()
+    }
+}
+
+impl FlacSpecificBox {
+    /// Wrap a nonempty metadata sequence. Only the codec interprets its blocks.
+    pub fn try_new(metadata: Bytes) -> Mp4FormatResult<Self> {
+        if metadata.is_empty() {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::DFLA,
+                field: "codec_config",
+                reason: "missing FLAC metadata".into(),
+            });
+        }
+        Ok(Self {
+            full_header: FullBoxHeader::default(),
+            codec_config: metadata,
+        })
+    }
+
+    pub fn metadata(&self) -> &Bytes {
+        &self.codec_config
+    }
+}
+
+impl WireInspect for FlacSpecificBox {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<Self> {
+        c.scope(Self::F.full_header, |c| {
+            let header = FullBoxHeader::decode_v0(c, FourCC::DFLA)?;
+            if header.flags != 0 {
+                return Err(c.field_error(
+                    FullBoxHeader::F.flags,
+                    Mp4FormatError::InvalidField {
+                        box_type: FourCC::DFLA,
+                        field: "flags",
+                        reason: "FLACSpecificBox flags must be zero".into(),
+                    },
+                ));
+            }
+            Ok(())
+        })?;
+        let metadata = c.bytes(Self::F.codec_config, c.remaining())?;
+        Self::try_new(metadata).map_err(|e| c.field_error(Self::F.codec_config, e))
+    }
+}
+
+impl WireDecode for FlacSpecificBox {
+    type Error = Mp4FormatError;
+
+    fn decode<B: Buf + Clone>(c: &mut ByteReader<B>) -> Mp4FormatResult<Self> {
+        Self::decode_wire(c)
+    }
+}
+
+impl WireEncode for FlacSpecificBox {
+    type Error = Mp4FormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Mp4FormatResult<()> {
+        writer.transaction(|writer| {
+            self.full_header.encode_v0(writer, FourCC::DFLA)?;
+            writer.write_slice(&self.codec_config);
+            Ok(())
+        })
+    }
+}
+
 /// Actual sampling frequency for an ISO audio sample entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "srat", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.3.2")]
@@ -903,6 +987,7 @@ impl VvcSampleEntryKind {
     syntax = "4.2.2",
     doc = "Payload of an individual child box bounded by its declared size."
 )]
+#[wire_scope(dfla, direct_only, spec = media_standards::FLAC_ISOBMFF, syntax = "3.3.2", constraint = "3.3.1", doc = "FLACSpecificBox carrying the native metadata sequence.")]
 #[wire_transient(
     codec_config,
     direct_only,
@@ -1111,6 +1196,12 @@ pub enum SampleEntry {
     Opus {
         audio: AudioSampleEntryHeader,
         dops: Bytes,
+        btrt: Option<BitRateBox>,
+        chnl: Option<ChannelLayoutBox>,
+    },
+    Flac {
+        audio: AudioSampleEntryHeader,
+        dfla: FlacSpecificBox,
         btrt: Option<BitRateBox>,
         chnl: Option<ChannelLayoutBox>,
     },
@@ -1350,6 +1441,12 @@ impl SampleEntry {
             });
         }
         if let Some(record_type) = audio_record_type(format) {
+            enum Record {
+                Flac(FlacSpecificBox),
+                Opus(Bytes),
+                Ac3(Bytes),
+                Eac3(Bytes),
+            }
             let mut audio = c.scope(f.audio, |c| {
                 AudioSampleEntryHeader::decode_header(c, stsd_version, entry_header_size)
             })?;
@@ -1365,12 +1462,21 @@ impl SampleEntry {
                             reason: format!("duplicate {record_type} box"),
                         });
                     }
-                    let len = if record_type == FourCC::DAC3 {
-                        3
-                    } else {
-                        sub.remaining()
-                    };
-                    record = Some(sub.bytes(f.codec_config, len)?);
+                    record = Some(match record_type {
+                        FourCC::DFLA => {
+                            Record::Flac(sub.scope(f.dfla, FlacSpecificBox::decode_wire)?)
+                        }
+                        FourCC::DAC3 => Record::Ac3(sub.bytes(f.codec_config, 3)?),
+                        FourCC::DEC3 => Record::Eac3(sub.bytes(f.codec_config, sub.remaining())?),
+                        FourCC::DOPS => Record::Opus(sub.bytes(f.codec_config, sub.remaining())?),
+                        _ => {
+                            return Err(Mp4FormatError::InvalidField {
+                                box_type: format,
+                                field: "codec_config",
+                                reason: format!("unsupported audio configuration {record_type}"),
+                            });
+                        }
+                    });
                     finish_exact_sub(sub)?;
                 } else if hdr.box_type == FourCC::BTRT && btrt.is_none() {
                     let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
@@ -1393,27 +1499,31 @@ impl SampleEntry {
                 parent: format,
                 child: record_type,
             })?;
-            return Ok(if format == FourCC::EC_3 {
-                Self::Eac3 {
+            return Ok(match record {
+                Record::Flac(dfla) => Self::Flac {
                     audio,
-                    dec3: record,
+                    dfla,
                     btrt,
                     chnl,
-                }
-            } else if format == FourCC::AC_3 {
-                Self::Ac3 {
+                },
+                Record::Ac3(dac3) => Self::Ac3 {
                     audio,
-                    dac3: record,
+                    dac3,
                     btrt,
                     chnl,
-                }
-            } else {
-                Self::Opus {
+                },
+                Record::Eac3(dec3) => Self::Eac3 {
                     audio,
-                    dops: record,
+                    dec3,
                     btrt,
                     chnl,
-                }
+                },
+                Record::Opus(dops) => Self::Opus {
+                    audio,
+                    dops,
+                    btrt,
+                    chnl,
+                },
             });
         }
         if format == FourCC::ENCV || format == FourCC::ENCA {
@@ -1599,6 +1709,7 @@ impl SampleEntry {
             Self::Av2 { visual, .. } => visual.data_reference_index,
             Self::Mp4a { audio, .. }
             | Self::Opus { audio, .. }
+            | Self::Flac { audio, .. }
             | Self::Ac3 { audio, .. }
             | Self::Eac3 { audio, .. }
             | Self::Encrypted {
@@ -1637,6 +1748,7 @@ impl SampleEntry {
                 .decoder_specific_info
                 .as_ref(),
             Self::Opus { dops, .. } => Some(dops),
+            Self::Flac { dfla, .. } => Some(dfla.metadata()),
             Self::Ac3 { dac3, .. } => Some(dac3),
             Self::Eac3 { dec3, .. } => Some(dec3),
             _ => None,
@@ -1657,6 +1769,7 @@ impl SampleEntry {
             Self::Vp9 { .. } => FourCC::VP09,
             Self::Mp4a { .. } => FourCC::MP4A,
             Self::Opus { .. } => FourCC::OPUS,
+            Self::Flac { .. } => FourCC::FLAC,
             Self::Ac3 { .. } => FourCC::AC_3,
             Self::Encrypted { format, .. } | Self::Unknown { format, .. } => *format,
             Self::Wvtt { .. } => FourCC::WVTT,
@@ -1669,6 +1782,7 @@ impl SampleEntry {
             Self::Mp4a { audio, .. }
             | Self::Ac3 { audio, .. }
             | Self::Eac3 { audio, .. }
+            | Self::Flac { audio, .. }
             | Self::Opus { audio, .. } => Some(audio),
             Self::Encrypted { audio, .. } => audio.as_ref(),
             _ => None,
@@ -1835,6 +1949,17 @@ impl SampleEntry {
                 audio.encode(&mut w)?;
                 let esds_box = encode_box(FourCC::ESDS, esds)?;
                 w.write_slice(&esds_box);
+                audio.encode_extensions(&mut w, btrt, chnl)?;
+            }
+            Self::Flac {
+                audio,
+                dfla,
+                btrt,
+                chnl,
+            } => {
+                let mut w = ByteWriter::new(&mut body);
+                audio.encode(&mut w)?;
+                w.write_slice(&encode_box(FourCC::DFLA, dfla)?);
                 audio.encode_extensions(&mut w, btrt, chnl)?;
             }
             Self::Opus {
@@ -2238,6 +2363,7 @@ fn audio_record_type(format: FourCC) -> Option<FourCC> {
         FourCC::AC_3 => Some(FourCC::DAC3),
         FourCC::EC_3 => Some(FourCC::DEC3),
         FourCC::OPUS => Some(FourCC::DOPS),
+        FourCC::FLAC => Some(FourCC::DFLA),
         _ => None,
     }
 }
@@ -2717,6 +2843,12 @@ mod tests {
             ),
             (FourCC::AC_3, b"\0\0\0\x0bdac3\x10\x3d\xa0"),
             (FourCC::EC_3, b"\0\0\0\x0ddec3\x02\0\x20\x02\0"),
+            (
+                FourCC::FLAC,
+                b"\0\0\0\x32dfLa\0\0\0\0\x80\0\0\x22\
+              \0\x41\0\x41\0\0\x0f\0\0\x0f\x0b\xb8\x02\xf0\0\0\0\x41\
+              \xbf\xd4\xf3\xf5\x18\xd7\x71\xed\x1e\x16\x3a\x74\x36\x0c\x87\x82",
+            ),
             (FourCC::ENCA, b"\0\0\0\x14sinf\0\0\0\x0cfrmamp4a"),
         ] {
             let entry = audio_entry(format.as_bytes(), 1, child);
@@ -2769,6 +2901,7 @@ mod tests {
                 | SampleEntry::Opus { audio, .. }
                 | SampleEntry::Ac3 { audio, .. }
                 | SampleEntry::Eac3 { audio, .. }
+                | SampleEntry::Flac { audio, .. }
                 | SampleEntry::Encrypted {
                     audio: Some(audio), ..
                 } => audio,
