@@ -1,6 +1,6 @@
 use super::{GDR_P, VTM, VVENC, assemble, assert_motion, native_sha256, refresh, rpr};
 use codec_vvc::{
-    VvcAccessUnit, VvcNalUnit,
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcNalUnit, VvcNaluType,
     decode::{
         BlockMap, BlockMapError, DecodeError, Decoder, HashCheck, HashMethod, InterMotion, Mode,
         Picture, Rect, Translation,
@@ -223,6 +223,60 @@ fn multi_row_qp_and_prediction_state_match_vtm() {
         &pictures,
         "91faff799b2d508a14e769e3eee2b179e849926af720f4df33613df1d86d8fc6",
     );
+}
+
+#[test]
+fn chroma_bdpcm_keeps_both_sides_of_a_single_tree_edge_unfiltered() {
+    // Same source and settings as vvenc-cu-rows, keeping LMChroma on.
+    // VTM 24.0 shows BDPCMChroma=2 on the 8x8 CU at (104,80). Its
+    // upper and right neighbours are local dual-tree chroma blocks.
+    const STREAM: &[u8] = include_bytes!("../vvenc-bdpcm.vvc");
+    let pictures = alongside(STREAM, BUDGET);
+    compare_stats(
+        &pictures,
+        "243712bba1c09bc33ece674b9c8aef3ebc26dbe0cec7373e851b816962a64557",
+    );
+    let first = &pictures[0];
+    let cu = first.block_map().unwrap().at(104, 80).unwrap();
+    assert_eq!(
+        (cu.rect.width, cu.rect.height, cu.qp_y, cu.intra_mode),
+        (8, 8, 31, Some(50))
+    );
+    // Independent yuv420p10le reconstruction, Cb vertical / Cr horizontal.
+    assert_eq!(&first.rows(1).nth(43).unwrap()[55..57], &[704, 614]);
+    for y in [39, 40] {
+        assert_eq!(&first.rows(2).nth(y).unwrap()[53..55], &[645, 379]);
+    }
+
+    // Strip every DPH. The same pixels must reach both the caller
+    // and the following B pictures even with no collection budget.
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let mut stripped = Vec::new();
+    for au in assemble(STREAM) {
+        for (nal, _) in au.units() {
+            if nal.header().nal_unit_type != VvcNaluType::SuffixSeiNut {
+                stripped.extend(assembler.push(nal.clone(), ()).unwrap());
+            }
+        }
+    }
+    stripped.extend(assembler.finish().unwrap());
+    assert_eq!(stripped.len(), 6);
+    for mut decoder in [Decoder::default(), Decoder::with_block_maps(0)] {
+        let mut hash = Sha256::new();
+        for au in &stripped {
+            let pic = decoder.decode(au).unwrap().unwrap();
+            assert!(pic.hash_checks().next().is_none());
+            for c in 0..3 {
+                for &v in pic.rows(c).flatten() {
+                    hash.update(v.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            "db48516e96e10e9357b715cd44a0887648f54b6fb58acf3d70bd906a0b24062d"
+        );
+    }
 }
 
 #[test]

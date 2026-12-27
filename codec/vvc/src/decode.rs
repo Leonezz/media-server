@@ -206,6 +206,12 @@ fn needs_row_history<S>(au: &VvcAccessUnit<S>) -> bool {
         || au.config().sequence().sps_ibc_enabled_flag
 }
 
+fn chroma_bdpcm(config: &VvcConfig) -> bool {
+    let seq = config.sequence();
+    seq.sps_bdpcm_enabled_flag == Some(true)
+        && seq.prefix.sps_chroma_format_idc != VvcChromaFormat::Monochrome
+}
+
 fn check_rows<S>(au: &VvcAccessUnit<S>, sao: bool) -> Result<(), DecodeError> {
     let config = au.config();
     let (width, height) = config.reference_geometry().coded_size();
@@ -268,7 +274,8 @@ impl DecodePath {
                 .sequence()
                 .prefix
                 .sps_ref_pic_resampling_enabled_flag;
-            if generated || suffix || ((rpr || observe) && walker_sequence(au.config()).is_ok()) {
+            let leaves = rpr || observe || chroma_bdpcm(au.config());
+            if generated || suffix || (leaves && walker_sequence(au.config()).is_ok()) {
                 Self::Walker
             } else {
                 Self::Stream

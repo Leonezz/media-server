@@ -2,7 +2,7 @@ use oxideav_h266::{
     coding_tree::TreeType,
     ctu::{CtuCu, CtuIter, CtuWalker},
     inter::{MotionField, MotionVector, MvField, set_chroma_subsampling, set_ref_subpic_clip},
-    leaf_cu::{CuPredMode, LeafCuInfo},
+    leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
     reconstruct::{PictureBuffer, chroma_subsampling},
     slice_header::SliceType,
 };
@@ -14,23 +14,15 @@ use super::{
 use crate::{
     VvcAccessUnit,
     decode::{
-        DecodeError, Sampling, backend, check_rows, recovery::Rows, rpr::Sampler, walker_sequence,
+        DecodeError, MAX_LUMA_SAMPLES, Sampling, backend, check_rows, chroma_bdpcm, recovery::Rows,
+        rpr::Sampler, walker_sequence,
     },
     output::VvcSliceReferences,
 };
 
 /// The backend's tile, ALF and global dual-tree dispatchers are private.
 /// Never skip syntax or decode a slice a second time to recover it.
-fn prepare<T>(
-    walker: &CtuWalker<'_, '_>,
-    au: &VvcAccessUnit<T>,
-    crop: Rect,
-    budget: Option<usize>,
-) -> Result<Builder> {
-    let budget = budget.ok_or(BlockMapError::Disabled)?;
-    if budget == 0 {
-        return Err(BlockMapError::BudgetExceeded);
-    }
+fn check_traversal<T>(walker: &CtuWalker<'_, '_>, au: &VvcAccessUnit<T>) -> Result<()> {
     let config = au.config();
     walker_sequence(config).map_err(BlockMapError::Unsupported)?;
     let layout = walker.layout();
@@ -75,18 +67,68 @@ fn prepare<T>(
     {
         return Err(BlockMapError::Inconsistent);
     }
-    Builder::new(
-        layout.pic_width_luma,
-        layout.pic_height_luma,
-        layout.ctb_size_y,
-        crop,
-        budget,
-    )
+    Ok(())
+}
+
+/// OxideAV 0.0.14 matches luma rectangles against separate chroma
+/// records with a linear search. Bound the extra work from component
+/// dispatch to four probes per sample of a maximum-size picture.
+#[derive(Default)]
+struct ChromaDeblocking {
+    luma: u64,
+    separate: u64,
+}
+
+impl ChromaDeblocking {
+    const MAX_PROBES: u64 = 4 * MAX_LUMA_SAMPLES;
+
+    fn record(&mut self, tree: TreeType, bdpcm: bool) -> std::result::Result<bool, DecodeError> {
+        let split = bdpcm && tree == TreeType::SingleTree;
+        self.luma += u64::from(tree != TreeType::DualTreeChroma);
+        self.separate += u64::from(split);
+        if self.luma.saturating_mul(self.separate) > Self::MAX_PROBES {
+            return Err(DecodeError::Limit);
+        }
+        Ok(split)
+    }
+
+    fn reconstruct(
+        &mut self,
+        walker: &mut CtuWalker<'_, '_>,
+        cu: &CtuCu,
+        info: &LeafCuInfo,
+        residual: &LeafCuResidual,
+        frame: &mut PictureBuffer,
+    ) -> std::result::Result<(), DecodeError> {
+        if !self.record(info.tree, info.intra_bdpcm_chroma)? {
+            return walker
+                .reconstruct_leaf_cu(cu, info, residual, frame)
+                .map_err(backend);
+        }
+        // §§8.8.3.1 and 8.8.3.5 exclude edges with chroma BDPCM on
+        // both sides. The combined reconstruction path drops this flag
+        // from its deblocking record. Dispatch the planes separately
+        // with the original QP and residual. Each plane is reconstructed
+        // once. The sole syntax record remains a single-tree CU.
+        if info.pred_mode != CuPredMode::Intra {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        for tree in [TreeType::DualTreeLuma, TreeType::DualTreeChroma] {
+            let component = LeafCuInfo { tree, ..*info };
+            walker
+                .reconstruct_leaf_cu(cu, &component, residual, frame)
+                .map_err(backend)?;
+        }
+        Ok(())
+    }
 }
 
 /// One pass only. Any collection failure drops the complete observation
 /// while the walker still finishes every CU, slice and loop filter.
-pub(in crate::decode) struct Capture(Result<Builder>);
+pub(in crate::decode) struct Capture {
+    map: Result<Builder>,
+    deblocking: Option<ChromaDeblocking>,
+}
 
 impl Capture {
     pub(in crate::decode) fn new<T>(
@@ -95,11 +137,31 @@ impl Capture {
         crop: Rect,
         budget: Option<usize>,
     ) -> Self {
-        Self(prepare(walker, au, crop, budget))
+        let traversal = check_traversal(walker, au);
+        let deblocking = (traversal.is_ok()
+            && chroma_bdpcm(au.config())
+            && !walker.pps().pps_deblocking_filter_disabled_flag
+            && !walker.slice_header().sh_deblocking_filter_disabled_flag)
+            .then(ChromaDeblocking::default);
+        let layout = walker.layout();
+        let map = match budget {
+            None => Err(BlockMapError::Disabled),
+            Some(0) => Err(BlockMapError::BudgetExceeded),
+            Some(budget) => traversal.and_then(|()| {
+                Builder::new(
+                    layout.pic_width_luma,
+                    layout.pic_height_luma,
+                    layout.ctb_size_y,
+                    crop,
+                    budget,
+                )
+            }),
+        };
+        Self { map, deblocking }
     }
 
     pub(in crate::decode) fn walks_cus(&self, sampling: &Sampling) -> bool {
-        self.0.is_ok() || matches!(sampling, Sampling::PerSample)
+        self.deblocking.is_some() || self.map.is_ok() || matches!(sampling, Sampling::PerSample)
     }
 
     pub(in crate::decode) fn decode_slice<'a>(
@@ -110,7 +172,7 @@ impl Capture {
         references: &VvcSliceReferences<()>,
         mut sampler: Option<&mut Sampler<'_>>,
     ) -> std::result::Result<(), DecodeError> {
-        if self.0.is_err() && sampler.is_none() {
+        if self.deblocking.is_none() && self.map.is_err() && sampler.is_none() {
             walker.decode_picture_into(frame).map_err(backend)?;
             return walker.finish_slice().map_err(backend);
         }
@@ -139,14 +201,18 @@ impl Capture {
                 return Err(DecodeError::InconsistentPicture);
             }
             for ((cu, info), residual) in cus.iter().zip(&infos).zip(&residuals) {
-                walker
-                    .reconstruct_leaf_cu(cu, info, residual, frame)
-                    .map_err(backend)?;
+                if let Some(deblocking) = &mut self.deblocking {
+                    deblocking.reconstruct(walker, cu, info, residual, frame)?;
+                } else {
+                    walker
+                        .reconstruct_leaf_cu(cu, info, residual, frame)
+                        .map_err(backend)?;
+                }
                 if let Some(sampler) = sampler.as_deref_mut() {
                     sampler.reconstruct(walker, info, residual, frame, references)?;
                 }
                 if info.tree != TreeType::DualTreeChroma
-                    && let Ok(builder) = &mut self.0
+                    && let Ok(builder) = &mut self.map
                 {
                     let recorded = leaf(walker, cu, info, references).and_then(|unit| {
                         if unit.ctu_address != ctu.ctu_addr_rs {
@@ -155,7 +221,7 @@ impl Capture {
                         builder.push(unit)
                     });
                     if let Err(error) = recorded {
-                        self.0 = Err(error);
+                        self.map = Err(error);
                     }
                 }
             }
@@ -170,7 +236,7 @@ impl Capture {
     }
 
     pub(in crate::decode) fn finish(self) -> Result<BlockMap> {
-        self.0.and_then(Builder::finish)
+        self.map.and_then(Builder::finish)
     }
 
     // Read after reconstruction so merge and AMVP indices have been resolved.
@@ -287,4 +353,23 @@ fn motion(
         select(0, first.pred_flag_l0, first.ref_idx_l0, first.mv_l0)?,
         select(1, first.pred_flag_l1, first.ref_idx_l1, first.mv_l1)?,
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bound_the_extra_chroma_rectangle_search_before_filtering() {
+        let mut work = ChromaDeblocking {
+            luma: ChromaDeblocking::MAX_PROBES / 4096 - 1,
+            separate: 4095,
+        };
+        assert!(work.record(TreeType::SingleTree, true).unwrap());
+        assert!(!work.record(TreeType::DualTreeChroma, true).unwrap());
+        assert!(matches!(
+            work.record(TreeType::DualTreeLuma, false),
+            Err(DecodeError::Limit)
+        ));
+    }
 }
