@@ -5,7 +5,8 @@ use bytes::Bytes;
 
 use super::{
     BitCoding, BitOrder, BitPos, BitSpan, FieldDescriptor, FieldSpec, InspectLabel, InspectReport,
-    NodeId, NodeStatus, ScopeSpec, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
+    LengthBound, NodeId, NodeStatus, ScopeSpec, SyntaxDiagnostic, SyntaxNode, SyntaxTree,
+    SyntaxValue,
 };
 
 // Diagnostic output is best effort. Hitting its budget must not change the
@@ -301,6 +302,21 @@ impl SyntaxTreeBuilder {
         self.usage.nodes
     }
 
+    /// Capture a local arena position before an operation. Usage also counts
+    /// attachments, whose nodes live in separate arenas.
+    pub(in crate::inspect) fn next_node_id(&self) -> NodeId {
+        NodeId(self.tree.nodes.len() as u32)
+    }
+
+    pub(in crate::inspect) fn record_length_bound(&mut self, bound: LengthBound) {
+        // An omitted field or scope may not claim an unrelated existing node.
+        if bound.prefix.index() < bound.payload.index()
+            && bound.payload.index() < self.tree.nodes.len()
+        {
+            self.tree.length_bounds.push(bound);
+        }
+    }
+
     pub(in crate::inspect) fn omit_output(&mut self) {
         self.omitted = true;
     }
@@ -460,6 +476,8 @@ impl SyntaxTreeBuilder {
         let clipped = tree.nodes.len() > free;
         if clipped {
             tree.nodes.truncate(free);
+            tree.length_bounds
+                .retain(|b| b.prefix.index() < free && b.payload.index() < free);
             tree.diagnostics.retain(|d| d.node_id.index() < free);
         }
         if !tree.ebsp_escapes.is_empty() {
