@@ -113,7 +113,7 @@ async fn live_header_replay_keeps_frame_identity_and_starts_a_new_submission() {
                         ChannelLayout::Stereo,
                         seq,
                     ),
-                    payload: bytes::Bytes::from_static(b"audio"),
+                    payload: tokio_util::bytes::Bytes::from_static(b"audio"),
                 },
             ))
             .unwrap();
