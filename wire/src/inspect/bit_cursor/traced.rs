@@ -22,6 +22,9 @@ pub struct InspectBitReader<S> {
     builder: SyntaxTreeBuilder,
     // None while probing or decoding a folded range.
     options: Option<Arc<InspectOptions>>,
+    // A short atomic read can diagnose the available tail without
+    // advancing the source. Only a silent page probe needs this extent.
+    truncated_end: Option<BitPos>,
 }
 
 impl<S: TracedBitSource> InspectBitReader<S> {
@@ -36,6 +39,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
             base_byte,
             builder,
             options: Some(options),
+            truncated_end: None,
         }
     }
 
@@ -45,6 +49,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
             base_byte,
             builder: SyntaxTreeBuilder::default(),
             options: None,
+            truncated_end: None,
         }
     }
 
@@ -82,7 +87,11 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         read_fn: impl FnOnce(&mut S) -> WireCodecResult<T>,
     ) -> WireCodecResult<(T, BitSpan)> {
         if self.options.is_none() {
-            return read_fn(&mut self.source).map(|val| (val, BitSpan::default()));
+            let result = read_fn(&mut self.source);
+            if !S::CONSUMES_ON_EOF && matches!(result, Err(WireCodecError::UnexpectedEof { .. })) {
+                self.truncated_end = Some(self.source.eof_pos(self.base_byte).0);
+            }
+            return result.map(|val| (val, BitSpan::default()));
         }
         self.source
             .prepare_field_start(self.base_byte, self.builder.ebsp_escapes_mut());
@@ -665,8 +674,12 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
                 // A row can fail after reading the requested byte, including
                 // inside a nested table. Keep its page and let the real parse
                 // report the failure with the preceding rows in context.
+                probe.truncated_end = None;
                 let row = read(&mut probe, index, &mut scratch);
-                let end = probe.current_pos();
+                let end = match (&row, probe.truncated_end) {
+                    (Err(_), Some(end)) => end,
+                    _ => probe.current_pos(),
+                };
                 if start < end && BitPos::from_byte(byte) < end {
                     return Some(index as usize);
                 }

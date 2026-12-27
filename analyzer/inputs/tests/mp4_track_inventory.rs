@@ -1464,6 +1464,45 @@ mod flac {
     }
 
     #[test]
+    fn errors_after_a_short_block_do_not_start_a_new_numbering_epoch() {
+        let short = packet(SHORT, |p| p[4] = 1);
+        let mut broken = FRAME.to_vec();
+        *broken.last_mut().unwrap() ^= 1;
+        for total in [0, 79] {
+            for first in [FRAME, broken.as_slice()] {
+                let mut bytes = file(stream_info(total), &[(FRAME, 65), (&short, 14)], |m| {
+                    fragmented(m);
+                    m.tracks[0]
+                        .mdia
+                        .minf
+                        .stbl
+                        .stsd
+                        .entries
+                        .push(entry(stream_info(65).into()));
+                })
+                .to_vec();
+                append_fragment(&mut bytes, 1, 79, first, 65);
+                append_fragment(&mut bytes, 1, 144, FRAME, 65);
+                // Only an actual configuration change can start this new run.
+                append_fragment(&mut bytes, 2, 209, FRAME, 65);
+                let s = open(bytes.into());
+                let ids = s.track_frames(TRACK);
+                assert_eq!(ids.len(), 7, "{:?}", s.diagnostics);
+                assert_eq!(s.mp4_flac_sample(ids[2]).is_some(), total != 0);
+                for id in [ids[3], ids[4]] {
+                    assert!(
+                        s.frame(id).unwrap().is_corrupted,
+                        "frame {id:?}, total {total}"
+                    );
+                    assert!(s.mp4_flac_sample(id).is_none());
+                    assert_eq!(s.mp4_record(id).unwrap().audible_samples, Some(0..0));
+                }
+                assert_eq!(s.mp4_flac_sample(ids[6]).unwrap().samples(), 0..65);
+            }
+        }
+    }
+
+    #[test]
     fn variable_block_numbers_cannot_extend_a_short_tail_even_when_contiguous() {
         let mut metadata = stream_info(0);
         metadata[5] = 64; // variable block sizes 64..=65
@@ -1475,7 +1514,15 @@ mod flac {
             p[1] = 0xf9;
             p[4] = 14;
         });
-        let s = open(file(metadata, &[(&short, 14), (&next, 65)], fragmented));
+        let later = packet(FRAME, |p| {
+            p[1] = 0xf9;
+            p[4] = 79;
+        });
+        let s = open(file(
+            metadata,
+            &[(&short, 14), (&next, 65), (&later, 65)],
+            fragmented,
+        ));
         let ids = s.track_frames(TRACK);
         assert!(!s.frame(ids[1]).unwrap().is_corrupted);
         assert!(
@@ -1483,8 +1530,10 @@ mod flac {
                 .iter()
                 .any(|d| d.code == "MP4_FLAC_BOUNDARY_UNKNOWN" && d.frame_id == Some(ids[1]))
         );
-        assert!(s.frame(ids[2]).unwrap().is_corrupted);
-        assert!(s.mp4_flac_sample(ids[2]).is_none());
+        for id in [ids[2], ids[3]] {
+            assert!(s.frame(id).unwrap().is_corrupted);
+            assert!(s.mp4_flac_sample(id).is_none());
+        }
     }
 
     #[test]
