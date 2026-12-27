@@ -1,5 +1,8 @@
 use std::num::NonZeroU64;
 
+use codec_aac::mpeg4_configuration::audio_specific_config::sampling_frequency_index::{
+    KnownFrequencyIndex, SamplingFrequencyIndex as AACSamplingFrequencyIndex,
+};
 pub use codec_ac3::Ac3Config;
 pub use codec_g711::{G711Config, G711Law};
 pub use codec_g722::{G722Config, G722Mode};
@@ -86,31 +89,12 @@ impl From<SampleRate> for u32 {
     }
 }
 
-type AACSamplingFrequencyIndex = codec_aac::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex;
 impl TryFrom<AACSamplingFrequencyIndex> for SampleRate {
     type Error = CodecCommonError;
     fn try_from(value: AACSamplingFrequencyIndex) -> Result<Self, Self::Error> {
-        match value {
-            AACSamplingFrequencyIndex::F96000 => Ok(Self::Hz96000),
-            AACSamplingFrequencyIndex::F88200 => Ok(Self::Hz88200),
-            AACSamplingFrequencyIndex::F64000 => Ok(Self::Hz64000),
-            AACSamplingFrequencyIndex::F48000 => Ok(Self::Hz48000),
-            AACSamplingFrequencyIndex::F44100 => Ok(Self::Hz44100),
-            AACSamplingFrequencyIndex::F32000 => Ok(Self::Hz32000),
-            AACSamplingFrequencyIndex::F24000 => Ok(Self::Hz24000),
-            AACSamplingFrequencyIndex::F22050 => Ok(Self::Hz22050),
-            AACSamplingFrequencyIndex::F16000 => Ok(Self::Hz16000),
-            AACSamplingFrequencyIndex::F12000 => Ok(Self::Hz12000),
-            AACSamplingFrequencyIndex::F11025 => Ok(Self::Hz11025),
-            AACSamplingFrequencyIndex::F8000 => Ok(Self::Hz8000),
-            AACSamplingFrequencyIndex::F7350 => Ok(Self::Hz7350),
-            AACSamplingFrequencyIndex::Reserved(v) => {
-                Err(CodecCommonError::InvalidSamplingFrequencyIndex(v))
-            }
-            AACSamplingFrequencyIndex::Escape => {
-                Err(CodecCommonError::InvalidSamplingFrequencyIndex(0xF))
-            }
-        }
+        KnownFrequencyIndex::try_from(value)
+            .map(|known| Self::from_hz(known.hz()))
+            .map_err(|_| CodecCommonError::InvalidSamplingFrequencyIndex(value.into()))
     }
 }
 
@@ -242,20 +226,16 @@ impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecif
     fn try_from(
         value: &codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
     ) -> Result<Self, Self::Error> {
-        let hz =
-            value
-                .output_sample_rate()
-                .ok_or_else(|| match value.sampling_frequency_index {
-                    AACSamplingFrequencyIndex::Reserved(index) => {
-                        CodecCommonError::InvalidSamplingFrequencyIndex(index)
-                    }
-                    AACSamplingFrequencyIndex::Escape if value.sampling_frequency.is_none() => {
-                        CodecCommonError::InvalidSamplingFrequencyIndex(0xf)
-                    }
-                    index => CodecCommonError::InvalidAacClock {
-                        core_index: index.into(),
-                    },
-                })?;
+        let hz = value.output_sample_rate().ok_or_else(|| {
+            let index = value.sampling_frequency.index();
+            if matches!(index, AACSamplingFrequencyIndex::Reserved(_)) {
+                CodecCommonError::InvalidSamplingFrequencyIndex(index.into())
+            } else {
+                CodecCommonError::InvalidAacClock {
+                    core_index: index.into(),
+                }
+            }
+        })?;
         let sample_rate = SampleRate::from_hz(hz);
         let count = value
             .output_channels()
@@ -580,19 +560,21 @@ mod tests {
 
     #[test]
     fn invalid_sbr_clocks_do_not_fall_back_to_the_core() {
-        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        use codec_aac::mpeg4_configuration::audio_specific_config::{
+            AudioSpecificConfig, HierarchicalExtension, sampling_frequency_index::SamplingFrequency,
+        };
         use yams_diagnostics::Diagnostic;
 
         let mut asc = AudioSpecificConfig::parse(&[0x2b, 0x11, 0x88, 0]).unwrap();
-        for (index, frequency) in [
-            (None, None),
-            (Some(AACSamplingFrequencyIndex::Escape), None),
-            (Some(AACSamplingFrequencyIndex::Escape), Some(0)),
-            (Some(AACSamplingFrequencyIndex::Reserved(13)), None),
-            (Some(AACSamplingFrequencyIndex::F44100), None),
+        let reserved = AudioSpecificConfig::parse(&[0x16, 0x90])
+            .unwrap()
+            .sampling_frequency;
+        for frequency in [
+            SamplingFrequency::explicit(0).unwrap(),
+            reserved,
+            SamplingFrequency::Indexed(KnownFrequencyIndex::F44100),
         ] {
-            asc.extension_sampling_frequency_index = index;
-            asc.extension_sampling_frequency = frequency;
+            asc.hierarchical_extension = Some(HierarchicalExtension::Sbr(frequency));
             assert_eq!(asc.output_samples_per_frame(), None);
             let error = AudioFormat::try_from(&asc).unwrap_err();
             assert!(matches!(

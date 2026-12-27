@@ -31,8 +31,10 @@ impl MpdType {
         }
     }
 
+    /// PresentationType restricts xs:string, preserving whitespace after
+    /// XML attribute normalization (DASH-MPD.xsd, sixth edition).
     pub fn parse(raw: &str) -> DashFormatResult<Self> {
-        match raw.trim() {
+        match raw {
             "static" => Ok(Self::Static),
             "dynamic" => Ok(Self::Dynamic),
             _ => Err(DashFormatError::InvalidAttribute {

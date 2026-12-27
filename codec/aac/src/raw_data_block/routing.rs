@@ -7,7 +7,7 @@ use crate::mpeg4_configuration::program_config_element::{
     ChannelElement, ObjectType, ProgramConfigElement,
 };
 
-use super::{AacCoreConfigError, ElementKind};
+use super::{AacCoreConfigError, ElementKind, KnownFrequencyIndex};
 
 /// Ordered as they appear in interleaved PCM. Only speakers present in
 /// the current program are included. A sole FrontCenter denotes mono.
@@ -149,7 +149,9 @@ impl Routing {
         if !matches!(pce.object_type, ObjectType::AACLC) {
             return Err(AacCoreConfigError::Profile);
         }
-        if pce.sampling_frequency_index.get_sampling_frequency() != Some(sample_rate) {
+        if KnownFrequencyIndex::from_hz(sample_rate).map(KnownFrequencyIndex::index)
+            != Some(pce.sampling_frequency_index)
+        {
             return Err(AacCoreConfigError::SampleRate);
         }
         let mut output = Self::empty();

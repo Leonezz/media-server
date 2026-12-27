@@ -313,11 +313,10 @@ fn pending_mono_sbr_reserves_stereo_without_claiming_ps_data() {
     assert!(first.pcm.as_chunks::<2>().0.iter().all(|p| p[0] == p[1]));
     assert_eq!(first.pending_sbr[0].channels, 0..1);
     assert!(first.sbr.is_empty());
-    let mut mono = asc;
-    mono.sync_extension_audio_object_type5
-        .as_mut()
-        .unwrap()
-        .ps_present_flag = Some(false);
+    // The same PCE and SBR rate, followed by syncExtensionType 0x548 and psPresentFlag=0.
+    let mono =
+        AudioSpecificConfig::parse(&[0x14, 0, 0x06, 0x04, 0, 0, 0, 0, 0x56, 0xe5, 0xad, 0x48, 0])
+            .unwrap();
     let mut mono = Decoder::try_new(&mono).unwrap();
     assert_eq!(mono.decode_pcm(packet.clone().into()).unwrap().len(), 2048);
     assert_eq!(mono.channels(), 1);

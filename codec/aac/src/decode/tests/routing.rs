@@ -1,5 +1,9 @@
 use super::*;
-use crate::{adts::AdtsHeader, raw_data_block::Speaker::*};
+use crate::{
+    adts::AdtsHeader,
+    mpeg4_configuration::audio_specific_config::sampling_frequency_index::KnownFrequencyIndex,
+    raw_data_block::Speaker::*,
+};
 
 fn element(b: &mut MsbBitWriter, id: u64, tag: u64, output: u64) {
     put(b, 3, id);
@@ -189,8 +193,7 @@ const HEADER: AdtsHeader = AdtsHeader {
     id: false,
     protection_absent: true,
     profile: 1,
-    sampling_frequency_index: 3,
-    sample_rate: 48000,
+    sampling_frequency_index: KnownFrequencyIndex::F48000,
     private_bit: false,
     channel_configuration: 0,
     original_copy: false,

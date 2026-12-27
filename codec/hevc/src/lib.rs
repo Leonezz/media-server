@@ -23,7 +23,9 @@ pub mod vui;
 mod tests {
     use std::num::NonZeroU32;
 
-    use wire_codec::{BitPos, NodeStatus, WireDecode, WireEncode, WireInspect, WireInspectWith};
+    use wire_codec::{
+        BitPos, NodeStatus, PayloadProgress, WireDecode, WireEncode, WireInspect, WireInspectWith,
+    };
 
     use crate::{
         errors::HevcCodecError,
@@ -492,6 +494,20 @@ mod tests {
             }
             let report = HvccNaluStream::inspect_slice_with(&bytes, width as u8);
             assert_eq!(report.parsed.unwrap().nalus.len(), 2);
+            assert_eq!(report.tree.length_bounds.len(), 2);
+            for (idx, expected) in [(0, 3), (1, pps.len())] {
+                let prefix = report
+                    .tree
+                    .find_by_path(&format!("entry[{idx}].nalu_length"))
+                    .unwrap();
+                let nalu = report
+                    .tree
+                    .find_by_path(&format!("entry[{idx}].nalu"))
+                    .unwrap();
+                let bound = report.tree.length_bound(nalu.id).unwrap();
+                assert_eq!(bound.prefix, prefix.id);
+                assert_eq!(bound.progress, PayloadProgress::Consumed(expected as u32));
+            }
             let first = report
                 .tree
                 .find_by_path("entry[0].nalu.ebsp_payload")
@@ -506,12 +522,18 @@ mod tests {
                 assert!(broken.parsed.is_err());
                 let length = broken.tree.find_by_path("entry[2].nalu_length").unwrap();
                 assert_eq!(length.status, NodeStatus::Truncated);
+                assert!(broken.tree.length_bound(length.id).is_none());
                 assert_eq!(length.span.byte_range(), bytes.len()..bytes.len() + extra);
                 assert_eq!(broken.tree.diagnostics[0].node_id, length.id);
             }
             bytes.pop();
             let broken = HvccNaluStream::inspect_bytes_with(bytes.into(), width as u8);
             assert!(broken.parsed.is_err());
+            let prefix = broken.tree.find_by_path("entry[1].nalu_length").unwrap();
+            assert_eq!(
+                broken.tree.length_bound(prefix.id).unwrap().progress,
+                PayloadProgress::ShortBy(1)
+            );
             assert_eq!(
                 broken.tree.find_by_path("entry[1].nalu").unwrap().status,
                 NodeStatus::Truncated

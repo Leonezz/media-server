@@ -301,6 +301,58 @@ fn downscale_rates_have_exact_durations_and_reject_inconsistent_lengths() {
 }
 
 #[test]
+fn eld_frequency_preserves_the_wire_form_but_requires_a_clock() {
+    use crate::mpeg4_configuration::audio_specific_config::sampling_frequency_index::KnownFrequencyIndex;
+    let bytes = [0xf8, 0xe6, 0x50, 0x34, 0xf0, 0x05, 0xdc, 0, 0];
+    let mut asc = AudioSpecificConfig::parse(&bytes).unwrap();
+    let rate = |asc: &mut AudioSpecificConfig, value| {
+        let EldExtData::Downscale(info) = &mut eld_mut(asc).eld_ext_data[0] else {
+            panic!()
+        };
+        info.downscaled_sampling_frequency = value;
+    };
+    let EldExtData::Downscale(info) = &eld(&asc).eld_ext_data[0] else {
+        panic!()
+    };
+    assert_eq!(
+        info.downscaled_sampling_frequency,
+        SamplingFrequency::explicit(24_000).unwrap()
+    );
+    rate(
+        &mut asc,
+        SamplingFrequency::Indexed(KnownFrequencyIndex::F24000),
+    );
+    assert_eq!(
+        asc.to_bytes().unwrap().as_ref(),
+        &[0xf8, 0xe6, 0x50, 0x31, 0x60, 0]
+    );
+    assert_eq!(asc.output_samples_per_frame(), Some(240));
+
+    let mut zero = bytes;
+    zero[5..7].fill(0);
+    invalid_field(&zero, "downscaled_sampling_frequency", 36, 24);
+    rate(&mut asc, SamplingFrequency::explicit(0).unwrap());
+    assert_eq!(asc.output_sample_rate(), None);
+    assert!(asc.to_bytes().is_err());
+    for index in [0xd0, 0xe0] {
+        invalid_field(
+            &[0xf8, 0xe6, 0x40, 0x31, index, 0],
+            "downscaled_sampling_frequency_index",
+            32,
+            4,
+        );
+        let SamplingFrequencyIndex::Reserved(code) =
+            SamplingFrequencyIndex::try_from(index >> 4).unwrap()
+        else {
+            panic!()
+        };
+        rate(&mut asc, SamplingFrequency::Reserved(code));
+        assert_eq!(asc.output_samples_per_frame(), None);
+        assert!(asc.to_bytes().is_err());
+    }
+}
+
+#[test]
 fn mismatched_downmix_or_clock_never_substitutes_the_core_layout() {
     for (index, byte) in [(2, 0x41), (7, 0x8f)] {
         let mut data = SURROUND.to_vec();
@@ -430,6 +482,13 @@ fn spatial_tree_payload_and_escaped_frequency_remain_bounded() {
     let asc = report.parsed.unwrap();
     let spatial = eld(&asc).spatial().unwrap();
     assert_eq!(spatial.sample_rate(), Some(48_000));
+    assert_eq!(
+        spatial.bs_sampling_frequency,
+        SamplingFrequency::explicit(48_000).unwrap()
+    );
+    let mut zero = bytes;
+    zero[5..7].fill(0);
+    invalid_field(&zero, "bs_sampling_frequency", 36, 24);
     assert_eq!(spatial.stereo().unwrap().bs_env_quant_mode, Some(true));
     assert_eq!(spatial.additional.other_byte, [0xa5]);
     assert_eq!(asc.retained_heap_bytes(), size_of::<EldExtData>() + 1);

@@ -2,8 +2,8 @@
 //! Each extension is aligned relative to its own start, which may be in
 //! the middle of an ASC octet. Never read through its declared boundary.
 use super::{
-    ExtensionBytes, SamplingFrequencyIndex,
-    reader::{explicit_frequency, frequency_index},
+    ExtensionBytes, SamplingFrequency, SamplingFrequencyIndex,
+    reader::{frequency_index, frequency_payload},
     writer::write_frequency,
 };
 use crate::errors::{AACCodecError, AACCodecResult};
@@ -164,13 +164,11 @@ pub enum Decorrelation {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_23003_2_2018, syntax = "Annex B", semantics = "Annex B")]
+#[wire_transient(bs_sampling_frequency_index, values = SamplingFrequencyIndex, doc = "Downmix frequency index after LD-SBR, or an escape followed by an explicit rate.")]
 pub struct LdSpatialConfig {
-    /// Sampling rate of the downmix after LD-SBR.
-    #[wire(values = SamplingFrequencyIndex)]
-    pub bs_sampling_frequency_index: SamplingFrequencyIndex,
-    /// Explicit sampling rate when the index is the escape.
+    /// Sampling rate of the downmix. Only an escape carries a 24-bit field.
     #[wire(unit = "Hz")]
-    pub bs_sampling_frequency: Option<u32>,
+    pub bs_sampling_frequency: SamplingFrequency,
     /// Number of spatial time slots minus one.
     pub bs_frame_length: u8,
     /// Resolution of the spatial parameter bands.
@@ -219,8 +217,7 @@ impl LdSpatialConfig {
         self.stereo.as_ref()
     }
     pub fn sample_rate(&self) -> Option<u32> {
-        self.bs_sampling_frequency_index
-            .resolve(self.bs_sampling_frequency)
+        self.bs_sampling_frequency.clock_hz()
     }
     pub fn time_slots(&self) -> u32 {
         1 + u32::from(self.bs_frame_length)
@@ -233,18 +230,16 @@ impl LdSpatialConfig {
         let bs_sampling_frequency_index =
             b.try_map_bits(f.bs_sampling_frequency_index, 4, frequency_index)?;
         let mut rest = length - 2;
-        let bs_sampling_frequency = if bs_sampling_frequency_index == SamplingFrequencyIndex::Escape
-        {
+        if bs_sampling_frequency_index == SamplingFrequencyIndex::Escape {
             rest = rest.checked_sub(3).ok_or_else(|| {
                 b.field_error(
                     f.bs_sampling_frequency_index,
                     AACCodecError::InvalidSyntax("LD-MPS frequency exceeds extension length"),
                 )
             })?;
-            Some(b.try_map_bits(f.bs_sampling_frequency, 24, explicit_frequency)?)
-        } else {
-            None
-        };
+        }
+        let bs_sampling_frequency =
+            frequency_payload(b, bs_sampling_frequency_index, f.bs_sampling_frequency)?;
         let bs_frame_length = b.u8_bits(f.bs_frame_length, Self::FRAME_LENGTH_BITS)?;
         let bs_freq_res =
             b.try_map_bits(f.bs_freq_res, 3, |v| SpatialResolution::try_from(v as u8))?;
@@ -261,7 +256,6 @@ impl LdSpatialConfig {
         };
         let additional = b.scope(f.additional, |b| ExtensionBytes::read(b, rest))?;
         Ok(Self {
-            bs_sampling_frequency_index,
             bs_sampling_frequency,
             bs_frame_length,
             bs_freq_res,
@@ -276,16 +270,15 @@ impl LdSpatialConfig {
     }
 
     pub(super) fn byte_len(&self) -> usize {
-        2 + 3 * usize::from(self.bs_sampling_frequency.is_some()) + self.tail_len()
+        2 + 3 * usize::from(matches!(
+            self.bs_sampling_frequency,
+            SamplingFrequency::Explicit(_)
+        )) + self.tail_len()
     }
 
     pub(super) fn write(&self, w: &mut (impl BitWrite + ?Sized)) -> AACCodecResult<()> {
         self.bs_tree_config.check_tail(self.tail_len())?;
-        write_frequency(
-            w,
-            self.bs_sampling_frequency_index,
-            self.bs_sampling_frequency,
-        )?;
+        write_frequency(w, self.bs_sampling_frequency)?;
         w.write_bits(Self::FRAME_LENGTH_BITS, self.bs_frame_length.into())?;
         w.write_bits(3, self.bs_freq_res as u64)?;
         w.write_bits(4, u8::from(self.bs_tree_config).into())?;

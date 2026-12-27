@@ -332,7 +332,7 @@ impl MpegPsMuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codec_aac::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex;
+    use codec_aac::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequency;
     use codec_common::audio::{
         AudioFrameInfo, ChannelLayout, G711Config, SampleFormat, SampleRate,
     };
@@ -341,8 +341,7 @@ mod tests {
     fn adts_boundaries_and_config_changes_do_not_silently_rewrite_audio() {
         let mut muxer = MpegPsMuxer::new();
         let mut asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
-        asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
-        asc.sampling_frequency = Some(48000);
+        asc.sampling_frequency = SamplingFrequency::explicit(48_000).unwrap();
         muxer
             .cache_audio_config(&AudioConfig::AAC(Box::new(asc.clone())))
             .unwrap();
@@ -361,7 +360,7 @@ mod tests {
             muxer.mux_frame(&audio(8185)),
             Err(MpegPsAdapterError::Aac(_))
         ));
-        asc.sampling_frequency = Some(47999);
+        asc.sampling_frequency = SamplingFrequency::explicit(47_999).unwrap();
         assert!(matches!(
             muxer.cache_audio_config(&AudioConfig::AAC(Box::new(asc))),
             Err(MpegPsAdapterError::Aac(_))

@@ -1,6 +1,7 @@
 use super::{
     ADDITIONAL_ESCAPE, DownscaleInfo, ELDSpecificConfig, EldExtData, ExtensionBudget,
-    ExtensionBytes, ExtensionType, LENGTH_ESCAPE, LdSbr, LdSpatialConfig, SamplingFrequencyIndex,
+    ExtensionBytes, ExtensionType, LENGTH_ESCAPE, LdSbr, LdSpatialConfig, SamplingFrequency,
+    SamplingFrequencyIndex,
 };
 use crate::{
     errors::{AACCodecError, AACCodecResult},
@@ -136,11 +137,19 @@ pub(super) fn frequency_index(value: u64) -> AACCodecResult<SamplingFrequencyInd
     }
 }
 
-pub(super) fn explicit_frequency(value: u64) -> AACCodecResult<u32> {
-    if value == 0 {
-        return Err(AACCodecError::InvalidSyntax("zero ELD sampling frequency"));
+pub(super) fn frequency_payload(
+    b: &mut impl BitCursor,
+    index: SamplingFrequencyIndex,
+    explicit: wire_codec::FieldSpec,
+) -> AACCodecResult<SamplingFrequency> {
+    let rate = SamplingFrequency::read_payload(b, index, explicit)?;
+    if rate.clock_hz().is_none() {
+        return Err(b.field_error(
+            explicit,
+            AACCodecError::InvalidSyntax("zero ELD sampling frequency"),
+        ));
     }
-    Ok(value as u32)
+    Ok(rate)
 }
 
 impl DownscaleInfo {
@@ -153,9 +162,8 @@ impl DownscaleInfo {
                 AACCodecError::InvalidSyntax("downscale frequency does not fit extension"),
             ));
         }
-        let explicit = (index == SamplingFrequencyIndex::Escape)
-            .then(|| b.try_map_bits(f.downscaled_sampling_frequency, 24, explicit_frequency))
-            .transpose()?;
+        let downscaled_sampling_frequency =
+            frequency_payload(b, index, f.downscaled_sampling_frequency)?;
         b.try_map_bits(f.fill_nibble, 4, |v| match v {
             0 => Ok(()),
             _ => Err(AACCodecError::InvalidSyntax(
@@ -163,8 +171,7 @@ impl DownscaleInfo {
             )),
         })?;
         Ok(Self {
-            downscaled_sampling_frequency_index: index,
-            downscaled_sampling_frequency: explicit,
+            downscaled_sampling_frequency,
         })
     }
 }

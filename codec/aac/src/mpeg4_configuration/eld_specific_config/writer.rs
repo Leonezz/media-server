@@ -1,6 +1,6 @@
 use super::{
     ADDITIONAL_ESCAPE, DownscaleInfo, ELDSpecificConfig, EldExtData, ExtensionBudget,
-    ExtensionType, LENGTH_ESCAPE, LdSbr, SamplingFrequencyIndex,
+    ExtensionType, LENGTH_ESCAPE, LdSbr, SamplingFrequency,
 };
 use crate::errors::{AACCodecError, AACCodecResult};
 use wire_codec::{BitEncode, BitWrite};
@@ -76,26 +76,22 @@ impl BitEncode for LdSbr {
 
 pub(super) fn write_frequency(
     w: &mut (impl BitWrite + ?Sized),
-    index: SamplingFrequencyIndex,
-    explicit: Option<u32>,
+    frequency: SamplingFrequency,
 ) -> AACCodecResult<()> {
-    if (index == SamplingFrequencyIndex::Escape) != explicit.is_some()
-        || index.resolve(explicit).is_none()
-    {
+    if frequency.clock_hz().is_none() {
         return Err(AACCodecError::InvalidSyntax(
-            "inconsistent ELD sampling frequency",
+            "invalid ELD sampling frequency",
         ));
     }
-    w.write_bits(4, u8::from(index).into())?;
-    if let Some(hz) = explicit {
-        w.write_bits(24, hz.into())?;
-    }
-    Ok(())
+    frequency.encode_bits(w)
 }
 
 impl DownscaleInfo {
     fn byte_len(&self) -> usize {
-        if self.downscaled_sampling_frequency.is_some() {
+        if matches!(
+            self.downscaled_sampling_frequency,
+            SamplingFrequency::Explicit(_)
+        ) {
             4
         } else {
             1
@@ -103,11 +99,7 @@ impl DownscaleInfo {
     }
 
     fn write(&self, w: &mut (impl BitWrite + ?Sized)) -> AACCodecResult<()> {
-        write_frequency(
-            w,
-            self.downscaled_sampling_frequency_index,
-            self.downscaled_sampling_frequency,
-        )?;
+        write_frequency(w, self.downscaled_sampling_frequency)?;
         w.write_bits(4, 0)?;
         Ok(())
     }

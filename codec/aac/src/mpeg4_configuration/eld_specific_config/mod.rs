@@ -2,7 +2,8 @@
 use wire_codec::{InspectLabel, WireSchema};
 
 use super::{
-    audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex, sbr_header::SbrHeader,
+    audio_specific_config::sampling_frequency_index::{SamplingFrequency, SamplingFrequencyIndex},
+    sbr_header::SbrHeader,
 };
 use crate::errors::{AACCodecError, AACCodecResult};
 
@@ -94,9 +95,7 @@ impl ELDSpecificConfig {
             EldExtData::Downscale(info) => Some(info),
             _ => None,
         }) {
-            rate = info
-                .downscaled_sampling_frequency_index
-                .resolve(info.downscaled_sampling_frequency)?;
+            rate = info.downscaled_sampling_frequency.clock_hz()?;
             if !core.is_multiple_of(rate) {
                 return None;
             }
@@ -247,13 +246,11 @@ pub struct ExtensionBytes {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_14496_3_2019, syntax = "Table 4.180", semantics = "4.5.2")]
 #[wire_transient(fill_nibble, doc = "Four zero bits after downscaledSamplingFrequency.")]
+#[wire_transient(downscaled_sampling_frequency_index, values = SamplingFrequencyIndex, doc = "Reduced-delay sampling frequency index, or an escape followed by an explicit rate.")]
 pub struct DownscaleInfo {
-    /// Sampling frequency at the reduced delay.
-    #[wire(values = SamplingFrequencyIndex)]
-    pub downscaled_sampling_frequency_index: SamplingFrequencyIndex,
-    /// Explicit frequency after the escape code.
+    /// Sampling rate at the reduced delay. Only an escape carries a 24-bit field.
     #[wire(unit = "Hz")]
-    pub downscaled_sampling_frequency: Option<u32>,
+    pub downscaled_sampling_frequency: SamplingFrequency,
 }
 
 /// One budget for the variable-length configuration list on both paths.

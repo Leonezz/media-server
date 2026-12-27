@@ -3,7 +3,7 @@ use wire_codec::{BitEncode, BitWrite};
 use crate::errors::AACCodecError;
 
 use super::{
-    AudioSpecificConfig, EpConfig, SpecificConfig, SyncExtensionAudioObjectType5,
+    AudioSpecificConfig, EpConfig, SYNC_MARKER_BITS, SpecificConfig, SyncExtensionAudioObjectType5,
     SyncExtensionAudioObjectType22, audio_object_type::AudioObjectType,
 };
 
@@ -49,30 +49,15 @@ impl BitEncode for AudioSpecificConfig {
         if let Some(ep) = &self.ep_config {
             ep.validate()?;
         }
-        if self.extension_audio_object_type == AudioObjectType::SBR {
-            let outer_aot = if self.ps_present_flag == 1 {
-                AudioObjectType::PS
-            } else {
-                AudioObjectType::SBR
-            };
-            outer_aot.encode_bits(writer)?;
-        } else {
-            self.audio_object_type.encode_bits(writer)?;
-        }
-        let sfi: u8 = self.sampling_frequency_index.into();
-        writer.write_bits(4, sfi as u64)?;
-        if let Some(frequency) = self.sampling_frequency {
-            writer.write_bits(24, frequency as u64)?;
-        }
+        self.sbr_frequency()?;
+        let outer = self
+            .hierarchical_extension
+            .map_or(self.audio_object_type, |ext| ext.object_type());
+        outer.encode_bits(writer)?;
+        self.sampling_frequency.encode_bits(writer)?;
         writer.write_bits(4, self.channel_configuration as u64)?;
-        if let Some(index) = self.extension_sampling_frequency_index {
-            let ext_sfi: u8 = index.into();
-            writer.write_bits(4, ext_sfi as u64)?;
-        }
-        if let Some(frequency) = self.extension_sampling_frequency {
-            writer.write_bits(24, frequency as u64)?;
-        }
-        if self.extension_audio_object_type == AudioObjectType::SBR {
+        if let Some(extension) = self.hierarchical_extension {
+            extension.frequency().encode_bits(writer)?;
             self.audio_object_type.encode_bits(writer)?;
         }
         if let Some(configuration) = self.extension_channel_configuration {
@@ -83,7 +68,7 @@ impl BitEncode for AudioSpecificConfig {
             ep_config.write_validated(writer)?;
         }
         if let Some(sync_extension_type) = self.sync_extension_type {
-            writer.write_bits(11, sync_extension_type as u64)?;
+            writer.write_bits(SYNC_MARKER_BITS, sync_extension_type as u64)?;
         }
         if let Some(sync_extension_audio_object_type) = self.sync_extension_audio_object_type {
             sync_extension_audio_object_type.encode_bits(writer)?;
@@ -124,16 +109,13 @@ impl BitEncode for SyncExtensionAudioObjectType5 {
     type Error = AACCodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_bit(self.sbr_present_flag);
-        if let Some(index) = self.extension_sampling_frequency_index {
-            let sfi: u8 = index.into();
-            writer.write_bits(4, sfi as u64)?;
-        }
-        if let Some(freq) = self.extension_sampling_frequency {
-            writer.write_bits(24, freq as u64)?;
+        self.validate()?;
+        writer.write_bit(self.extension_sampling_frequency.is_some());
+        if let Some(rate) = self.extension_sampling_frequency {
+            rate.encode_bits(writer)?;
         }
         if let Some(sync_ext_type) = self.sync_extension_type {
-            writer.write_bits(11, sync_ext_type as u64)?;
+            writer.write_bits(SYNC_MARKER_BITS, sync_ext_type as u64)?;
         }
         if let Some(ps) = self.ps_present_flag {
             writer.write_bit(ps);
@@ -146,13 +128,10 @@ impl BitEncode for SyncExtensionAudioObjectType22 {
     type Error = AACCodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
-        writer.write_bit(self.sbr_present_flag);
-        if let Some(index) = self.extension_sampling_frequency_index {
-            let sfi: u8 = index.into();
-            writer.write_bits(4, sfi as u64)?;
-        }
-        if let Some(freq) = self.extension_sampling_frequency {
-            writer.write_bits(24, freq as u64)?;
+        self.validate()?;
+        writer.write_bit(self.extension_sampling_frequency.is_some());
+        if let Some(rate) = self.extension_sampling_frequency {
+            rate.encode_bits(writer)?;
         }
         writer.write_bits(4, self.extension_channel_configuration as u64)?;
         Ok(())

@@ -505,6 +505,39 @@ mod tests {
     struct Header;
 
     #[test]
+    fn normalized_text_lookup_uses_the_token_even_when_two_spellings_map_to_one_variant() {
+        use crate::{InspectTextReader, PlainTextReader, TextCursor};
+
+        let parse = |token: &str| match token {
+            "video" | "alias" => Ok(Tag::Video),
+            _ => Err("bad token"),
+        };
+        for (source, token, expected) in [
+            ("v&#105;deo", "video", Tag::Video.value_info()),
+            ("ali&#97;s", "alias", None),
+        ] {
+            let input = format!("片段{source}");
+            let raw = &input["片段".len()..];
+            let mut plain = PlainTextReader::new(&input);
+            let mut trace = InspectTextReader::new_root(Header::SCHEMA.root, &input);
+            let result = {
+                let decoded = token.to_owned();
+                assert!(matches!(
+                    plain.try_map_token(Header::F.tag, raw, &decoded, parse),
+                    Ok(Tag::Video)
+                ));
+                trace.try_map_token(Header::F.tag, raw, &decoded, parse)
+            };
+            let report = trace.finish(result);
+            assert!(matches!(report.parsed, Ok(Tag::Video)));
+            let node = report.tree.find_by_path("tag").unwrap();
+            assert_eq!(&input[node.span.byte_range()], source);
+            assert_eq!(node.value, SyntaxValue::Text(token.into()));
+            assert_eq!(node.value_info(), expected);
+        }
+    }
+
+    #[test]
     fn text_codes_are_literal_and_independent_of_enum_order() {
         let field = Header::F.tag.descriptor();
         let table = field.semantics.values.unwrap();

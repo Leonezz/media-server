@@ -13,14 +13,16 @@ fn decoder(bytes: &[u8]) -> Decoder {
 #[test]
 fn low_delay_core_clocks_do_not_bypass_the_sbr_grid() {
     use crate::{
-        mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex,
+        mpeg4_configuration::audio_specific_config::sampling_frequency_index::{
+            KnownFrequencyIndex, SamplingFrequency,
+        },
         raw_data_block::AacCoreConfigError,
     };
     for (bytes, multiplier) in [(MONO, 1), (&[0xf8, 0xec, 0x31, 0xa7, 0, 0][..], 2)] {
         let mut asc = AudioSpecificConfig::parse(bytes).unwrap();
         for hz in [7_350, 64_000, 88_200, 96_000] {
-            asc.sampling_frequency_index =
-                SamplingFrequencyIndex::get_sampling_frequency_index(hz).unwrap();
+            asc.sampling_frequency =
+                SamplingFrequency::Indexed(KnownFrequencyIndex::from_hz(hz).unwrap());
             assert_eq!(
                 AacCoreConfig::try_from(&asc),
                 Err(AacCoreConfigError::LowDelaySbr)
@@ -31,8 +33,8 @@ fn low_delay_core_clocks_do_not_bypass_the_sbr_grid() {
             ));
         }
         for hz in [8_000, 11_025, 12_000, 16_000] {
-            asc.sampling_frequency_index =
-                SamplingFrequencyIndex::get_sampling_frequency_index(hz).unwrap();
+            asc.sampling_frequency =
+                SamplingFrequency::Indexed(KnownFrequencyIndex::from_hz(hz).unwrap());
             let parsed = AudioSpecificConfig::parse(&asc.to_bytes().unwrap()).unwrap();
             let core = AacCoreConfig::try_from(&parsed).unwrap();
             assert_eq!(

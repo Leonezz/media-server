@@ -375,7 +375,8 @@ fn ld_ramps_and_shape_changes_match_the_single_line_transform() {
 fn ld_authoritative_config_limits_shallow_framing_and_synthesis() {
     use crate::{
         mpeg4_configuration::audio_specific_config::{
-            SpecificConfig, sampling_frequency_index::SamplingFrequencyIndex,
+            HierarchicalExtension, SpecificConfig,
+            sampling_frequency_index::{KnownFrequencyIndex, SamplingFrequency},
         },
         raw_data_block::low_delay::FirstElement,
     };
@@ -409,17 +410,18 @@ fn ld_authoritative_config_limits_shallow_framing_and_synthesis() {
     ga.depends_on_core_coder = true;
     ga.core_coder_delay = Some(512);
     unsupported(&dependent, AacCoreConfigError::CoreCoder);
-    for ps in [0, 1] {
+    let rate = SamplingFrequency::Indexed(KnownFrequencyIndex::F96000);
+    for extension in [
+        HierarchicalExtension::Sbr(rate),
+        HierarchicalExtension::Ps(rate),
+    ] {
         let mut config = stereo.clone();
-        config.sbr_present_flag = 1;
-        config.ps_present_flag = ps;
-        config.extension_sampling_frequency_index = Some(SamplingFrequencyIndex::F96000);
+        config.hierarchical_extension = Some(extension);
         unsupported(&config, AacCoreConfigError::Profile);
     }
     for hz in [0, 7_349, 16_001, 96_001] {
         let mut config = stereo.clone();
-        config.sampling_frequency_index = SamplingFrequencyIndex::Escape;
-        config.sampling_frequency = Some(hz);
+        config.sampling_frequency = SamplingFrequency::explicit(hz).unwrap();
         assert_eq!(
             AacCoreConfig::try_from(&config),
             Err(AacCoreConfigError::SampleRate)
@@ -433,7 +435,9 @@ fn ld_authoritative_config_limits_shallow_framing_and_synthesis() {
 
 #[test]
 fn every_indexed_low_delay_clock_selects_the_right_bands_and_tns_ceiling() {
-    use crate::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex;
+    use crate::mpeg4_configuration::audio_specific_config::sampling_frequency_index::{
+        KnownFrequencyIndex, SamplingFrequency,
+    };
     for (header, raw, n) in [
         (&[0xb9, 0x89, 0][..], &LD_SINE[..], 512),
         (&[0xb9, 0x8d, 0], &LD_SINE, 480),
@@ -445,9 +449,8 @@ fn every_indexed_low_delay_clock_selects_the_right_bands_and_tns_ceiling() {
             7_350, 8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 64_000,
             88_200, 96_000,
         ] {
-            asc.sampling_frequency_index =
-                SamplingFrequencyIndex::get_sampling_frequency_index(hz).unwrap();
-            asc.sampling_frequency = None;
+            asc.sampling_frequency =
+                SamplingFrequency::Indexed(KnownFrequencyIndex::from_hz(hz).unwrap());
             let parsed = AudioSpecificConfig::parse(&asc.to_bytes().unwrap()).unwrap();
             let config = AacCoreConfig::try_from(&parsed).unwrap();
             assert_eq!(
@@ -474,8 +477,7 @@ fn every_indexed_low_delay_clock_selects_the_right_bands_and_tns_ceiling() {
             check_tree(&frame.tree.unwrap(), raw.len());
             assert_eq!(frame.pcm.len(), n);
             assert!(frame.pcm.iter().any(|v| *v != 0.0));
-            asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
-            asc.sampling_frequency = Some(hz);
+            asc.sampling_frequency = SamplingFrequency::explicit(hz).unwrap();
             let explicit = AudioSpecificConfig::parse(&asc.to_bytes().unwrap()).unwrap();
             assert_eq!(AacCoreConfig::try_from(&explicit), Ok(config));
         }
@@ -623,12 +625,11 @@ fn ld_extension_payload_precedes_byte_alignment_without_a_fill_header() {
 fn unsupported_core_and_tools_take_precedence_over_a_missing_band_table() {
     use crate::mpeg4_configuration::audio_specific_config::{
         SpecificConfig, audio_object_type::AudioObjectType,
-        sampling_frequency_index::SamplingFrequencyIndex,
+        sampling_frequency_index::SamplingFrequency,
     };
     for header in [&[0xb9, 0x91, 0][..], &[0x11, 0x90]] {
         let mut asc = AudioSpecificConfig::parse(header).unwrap();
-        asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
-        asc.sampling_frequency = Some(44_000);
+        asc.sampling_frequency = SamplingFrequency::explicit(44_000).unwrap();
         assert_eq!(
             AacCoreConfig::try_from(&asc),
             Err(AacCoreConfigError::SampleRate)
