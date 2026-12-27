@@ -52,8 +52,8 @@ pub(super) fn preroll(
                 .validate_config(config)
                 .map_err(|e| failed(e.into()))?;
         }
-        match packet.program(decoder.selection().id()) {
-            Ok(_) => blocks += usize::from(packet.blocks()),
+        match decoder.selection().validate_program(&packet) {
+            Ok(()) => blocks += usize::from(packet.blocks()),
             Err(Ac3Error::MissingProgram { .. }) => break,
             Err(e) => return Err(failed(e.into())),
         }
