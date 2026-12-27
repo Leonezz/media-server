@@ -694,7 +694,7 @@ impl StreamDoctor {
             if let Some(ctx) = context
                 && let Some(picture) = ctx.index.picture(frame)
             {
-                Self::check_references(frame, picture, ctx.format, issues);
+                Self::check_references(frame, picture, ctx.format, ctx.containers, issues);
             }
 
             if let Some(ctx) = context
@@ -1014,6 +1014,7 @@ impl StreamDoctor {
         frame: &MediaFrame,
         picture: &PictureReferences,
         format: InputFormat,
+        containers: &ContainerConfigs,
         issues: &mut Vec<DiagnosticIssue>,
     ) {
         if picture.skipped_rasl() {
@@ -1031,14 +1032,22 @@ impl StreamDoctor {
                 let Some(slot) = slots.iter().position(Option::is_none) else {
                     continue;
                 };
-                let packet_id = if format.uses_start_codes() {
+                // Only raw Annex B has one packet per unit. A PES can carry
+                // several NALs, or just a fragment of one.
+                let packet_id = if format.uses_start_codes()
+                    && format.profile.boundary == crate::RecordBoundary::Unit
+                {
                     frame
                         .sub_units
                         .iter()
                         .position(|id| *id == slice.sub_unit_id)
                         .and_then(|idx| frame.packet_ids.get(idx).copied())
                 } else {
-                    None
+                    containers
+                        .mpegps
+                        .get(&frame.id)
+                        .and_then(|record| record.unit(slice.sub_unit_id))
+                        .and_then(|spec| spec.packet)
                 };
                 let noun = if missing == 1 { "slot" } else { "slots" };
                 issues.push(DiagnosticIssue {
@@ -1149,25 +1158,8 @@ mod tests {
             ByteSource, EntityAnchor, SessionBuilder, SessionOrigin, ingest::annexb::ingest_annexb,
         };
 
-        // x265 B picture at POC 2 with its L1 candidate (POC 4) removed.
-        // The AUD shares the picture but has no list.
-        let units: &[&[u8]] = &[
-            &[
-                0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x1e, 0xa0, 0x30, 0x81,
-                5, 0x96, 0x56, 0x59, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0, 0, 3, 0, 0x80, 0, 0,
-                0xc, 0x84,
-            ],
-            &[0x44, 1, 0xc1, 0x72, 0xb4, 0x22, 0x40],
-            &[
-                0x28, 1, 0xaf, 0x1d, 0x80, 0x62, 0x78, 0x4b, 0x99, 0x55, 0xcb, 0xb6, 0xce, 0xdb,
-            ],
-            &[0x46, 1, 0x50],
-            &[
-                2, 1, 0xe0, 0x44, 0x95, 0x78, 0x61, 0x24, 0xfe, 0x89, 1, 0x5f, 0x4c, 0xb,
-            ],
-        ];
         let mut raw = Vec::new();
-        for unit in units {
+        for unit in demo::HEVC_MISSING_REFERENCE {
             raw.extend_from_slice(&[0, 0, 1]);
             raw.extend_from_slice(unit);
         }
@@ -1278,7 +1270,13 @@ mod tests {
                 .into(),
         };
         let mut issues = Vec::new();
-        StreamDoctor::check_references(frame, &picture, crate::formats::FLV, &mut issues);
+        StreamDoctor::check_references(
+            frame,
+            &picture,
+            crate::formats::FLV,
+            &ContainerConfigs::default(),
+            &mut issues,
+        );
         assert_eq!(issues.len(), 1);
         assert!(issues[0].detail.contains("Slice 1 L0[1]"));
         assert!(issues[0].detail.contains("4 unresolved active slots"));

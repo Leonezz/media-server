@@ -4,8 +4,8 @@ use codec_aac::adts::AdtsHeader;
 use codec_av1::obu::{Av1ObuHeader, Av1ObuType};
 use codec_av2::obu::{Av2Obu, Av2ObuType};
 use codec_common::video::reader::AnnexBCodec;
-use codec_h26x::annexb::{AnnexB, find_annexb_nalu_ranges};
 use codec_vvc::{VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcSyntax};
+use wire_codec::nalu::{find_annexb_nalu_ranges, has_annexb_prefix};
 use wire_codec::{ByteReader, WireDecode};
 
 use crate::{AnalyzerResult, ByteSource, IndexObserver, formats::*, ingest::*};
@@ -20,7 +20,7 @@ const PROBE_UNITS: usize = 32;
 
 fn vvc_annex_b(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(PROBE_BYTES)];
-    if !AnnexB::has_prefix(head) {
+    if !has_annexb_prefix(head) {
         return false;
     }
     for (packet, range) in find_annexb_nalu_ranges(head).take(PROBE_UNITS) {

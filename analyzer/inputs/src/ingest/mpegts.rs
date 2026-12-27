@@ -12,7 +12,6 @@ use codec_common::{
     audio::AudioConfig,
     video::{VideoCodecCommon, VideoFrameUnit},
 };
-use codec_h26x::annexb::find_annexb_nalu_ranges;
 use media_core::MediaFrame as StreamMediaFrame;
 use mpegts_adapter::{
     DemuxTraceEvent, MpegTsDemuxConfig, MpegTsStreamDemuxEngine, PacketSliceRef, PsiEvent,
@@ -27,24 +26,16 @@ use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
-    ByteBacking, ClockDomain, CodecKind, FrameId, FrameKind, FrameTime, IndexObserver, IndexPhase,
-    InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, SignalingEvent, SignalingId,
-    SourceUnit, SubUnit, SubUnitId, TrackId, TrackKind,
+    ClockDomain, CodecKind, FrameId, FrameKind, FrameTime, IndexObserver, IndexPhase, MediaFrame,
+    MediaTrack, PacketId, PacketRecord, SignalingEvent, SignalingId, SubUnit, SubUnitId, TrackId,
+    TrackKind,
     audio::DemuxedAudio,
     errors::{AnalyzerError, AnalyzerResult},
-    ingest::{ContainerConfigs, IngestDraft, NaluSample, RecordMetadata},
+    ingest::{ContainerConfigs, IngestDraft, RecordMetadata},
     source::ByteSource,
 };
 
-/// Lightweight unit provenance stored inside `ContainerConfigs` and projected on demand.
-#[derive(Debug, Clone)]
-pub struct MpegTsUnitSpec {
-    pub unit: SubUnitId,
-    pub packet: Option<PacketId>,
-    pub target: InspectTarget,
-    pub ranges: Vec<Range<usize>>,
-    pub span: Range<usize>,
-}
+use super::mpeg::{self, MpegUnitSpec, read_ranges, span_of};
 
 /// Per-frame MPEG-TS metadata retained for clocks, discontinuity epochs, and multi-packet reads.
 #[derive(Debug, Clone)]
@@ -54,7 +45,7 @@ pub struct MpegTsFrameRecord {
     pub epoch: u64,
     pub config: Option<FrameId>,
     pub is_config: bool,
-    pub projected_units: Vec<MpegTsUnitSpec>,
+    pub projected_units: Vec<MpegUnitSpec>,
     pub audio_fragments: Option<Vec<Range<usize>>>,
 }
 
@@ -69,26 +60,7 @@ impl MpegTsRecords {
         draft.container_configs.project = Some(project_metadata);
         draft.container_configs.packet_units = Some(|configs, input| {
             let rec = configs.mpegts.frames.get(&input.frame.id)?;
-            if rec.projected_units.is_empty() {
-                return None;
-            }
-            let read = |r: Range<usize>| input.source.slice_bytes(r);
-            let mut out = Vec::with_capacity(rec.projected_units.len());
-            for spec in &rec.projected_units {
-                let backing = match backing_for_ranges(spec.ranges.clone(), &read) {
-                    Ok((backing, _)) => backing,
-                    Err(err) => return Some(Err(err)),
-                };
-                out.push(SourceUnit {
-                    unit: Some(spec.unit),
-                    packet: spec.packet,
-                    target: spec.target,
-                    backing,
-                    before: spec.span.start,
-                    after: spec.span.end,
-                });
-            }
-            Some(Ok(out))
+            mpeg::project(&rec.projected_units, input)
         });
     }
 
@@ -137,50 +109,6 @@ fn abs_ranges(
         let &(start, shift) = pkt_origins.get(&s.packet_seq)?;
         Some((start + shift + s.byte_range.start)..(start + shift + s.byte_range.end))
     }))
-}
-
-fn read_ranges<F>(ranges: &[Range<usize>], read: &F) -> AnalyzerResult<Bytes>
-where
-    F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
-{
-    if let [single] = ranges {
-        return read(single.clone());
-    }
-    let total: usize = ranges.iter().map(Range::len).sum();
-    let mut buf = BytesMut::with_capacity(total);
-    for r in ranges {
-        buf.extend_from_slice(&read(r.clone())?);
-    }
-    Ok(buf.freeze())
-}
-
-fn backing_for_ranges<F>(
-    ranges: Vec<Range<usize>>,
-    read: &F,
-) -> AnalyzerResult<(ByteBacking, Bytes)>
-where
-    F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
-{
-    let bytes = read_ranges(&ranges, read)?;
-    let backing = if let [single] = ranges.as_slice() {
-        ByteBacking::StreamSlice {
-            outer_range: single.clone(),
-            layer_range: single.clone(),
-        }
-    } else {
-        ByteBacking::Reassembled {
-            bytes: bytes.clone(),
-            source_ranges: ranges,
-        }
-    };
-    Ok((backing, bytes))
-}
-
-fn span_of(ranges: &[Range<usize>]) -> Range<usize> {
-    match (ranges.first(), ranges.last()) {
-        (Some(first), Some(last)) => first.start..last.end,
-        _ => 0..0,
-    }
 }
 
 fn frame_time_90k(pts_ticks: u64) -> FrameTime {
@@ -352,7 +280,7 @@ fn index_video_units<F>(
     pkt_map: &HashMap<u64, PacketId>,
     read: &F,
     sub_ids: &mut Vec<SubUnitId>,
-    projected: &mut Vec<MpegTsUnitSpec>,
+    projected: &mut Vec<MpegUnitSpec>,
 ) -> AnalyzerResult<()>
 where
     F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
@@ -362,37 +290,21 @@ where
         return Ok(());
     }
     let full_payload = read_ranges(&all_ranges, read)?;
-    let mut sample = NaluSample::default();
-    for (_, nal_range) in find_annexb_nalu_ranges(&full_payload) {
-        if nal_range.is_empty() {
-            continue;
-        }
-        let nal_slices = sub_slices_in_payload(payload_slices, nal_range);
-        let nal_ranges = abs_ranges(pkt_origins, &nal_slices);
-        if nal_ranges.is_empty() {
-            continue;
-        }
-        let nal_bytes = read_ranges(&nal_ranges, read)?;
-        let span = span_of(&nal_ranges);
-        let sub_id = SubUnitId(draft.sub_units.len() as u32);
-        let (mut sub, _) = sample.index(sub_id, frame_id, span.start, &nal_bytes, is_hevc);
-        sub.byte_range = span.clone();
-        let target = sub.inspect_target;
-        draft.sub_units.push(sub);
-        sub_ids.push(sub_id);
-
-        let first_pkt = nal_slices
-            .first()
-            .and_then(|s| pkt_map.get(&s.packet_seq).copied());
-        projected.push(MpegTsUnitSpec {
-            unit: sub_id,
-            packet: first_pkt,
-            target,
-            ranges: nal_ranges,
-            span,
-        });
-    }
-    Ok(())
+    mpeg::index_annex_b(
+        draft,
+        frame_id,
+        is_hevc,
+        &full_payload,
+        |range| {
+            let slices = sub_slices_in_payload(payload_slices, range);
+            let first = slices
+                .first()
+                .and_then(|s| pkt_map.get(&s.packet_seq).copied());
+            (first, abs_ranges(pkt_origins, &slices))
+        },
+        sub_ids,
+        projected,
+    )
 }
 
 /// Index a complete local MPEG-TS (188 B) or M2TS (192 B) recording.

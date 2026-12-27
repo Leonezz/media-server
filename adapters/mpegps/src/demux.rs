@@ -17,7 +17,6 @@ use codec_common::{
         VideoFrameUnit, reader::AnnexBCodec,
     },
 };
-use codec_h26x::annexb::find_annexb_nalu_ranges;
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
     nalu::NalUnit,
@@ -35,6 +34,7 @@ use mpegps_formats::{
     MpegPsFormatResult, PsPackHeader, PsPesPacket, PsRecord, START_CODE_PREFIX, Timestamp33,
     stream_id, stream_type,
 };
+use wire_codec::nalu::find_annexb_nalu_ranges;
 use wire_codec::{WireDecode, WireFrame};
 
 use crate::{
@@ -1315,5 +1315,21 @@ mod tests {
             .expect("G.711 audio frame");
         assert_eq!(audio.format.sample_format, SampleFormat::S16);
         assert_eq!(audio.format.channels, ChannelLayout::Mono);
+    }
+
+    #[test]
+    fn many_small_pes_records_retain_only_the_partial_tail() {
+        let mut stream = Vec::with_capacity(40_008);
+        for _ in 0..2_000 {
+            stream.extend_from_slice(&[0, 0, 1, 0xBE, 0, 14]);
+            stream.extend_from_slice(&[0xff; 14]);
+        }
+        let tail = [0, 0, 1, 0xE0, 0, 16, 0x80, 0];
+        stream.extend_from_slice(&tail);
+        let mut demux = MpegPsDemuxer::new();
+        let mut out = Vec::new();
+        demux.push(&stream, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(&demux.buf[..], &tail);
     }
 }

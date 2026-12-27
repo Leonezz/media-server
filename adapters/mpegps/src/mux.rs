@@ -135,8 +135,10 @@ impl MpegPsMuxer {
                             .aac_asc
                             .as_ref()
                             .ok_or(MpegPsAdapterError::MissingConfig { codec: "AAC" })?;
-                        let mut framed = Vec::with_capacity(7 + payload.len());
-                        write_adts_header(&mut framed, asc, payload.len());
+                        let header = codec_aac::adts::AdtsHeader::from_asc(asc, payload.len())?
+                            .to_bytes()?;
+                        let mut framed = Vec::with_capacity(header.len() + payload.len());
+                        framed.extend_from_slice(&header);
                         framed.extend_from_slice(payload);
                         (stream_type::AAC_ADTS, framed)
                     }
@@ -226,6 +228,7 @@ impl MpegPsMuxer {
     fn cache_audio_config(&mut self, config: &AudioConfig) -> MpegPsAdapterResult<()> {
         match config {
             AudioConfig::AAC(asc) => {
+                codec_aac::adts::AdtsHeader::from_asc(asc, 0)?;
                 self.aac_asc = Some(asc.as_ref().clone());
                 if self.audio_stream_type != Some(stream_type::AAC_ADTS) {
                     self.audio_stream_type = Some(stream_type::AAC_ADTS);
@@ -233,6 +236,7 @@ impl MpegPsMuxer {
                 }
             }
             AudioConfig::G711(cfg) => {
+                self.aac_asc = None;
                 let stype = match cfg.law() {
                     G711Law::ALaw => stream_type::G711A,
                     G711Law::MuLaw => stream_type::G711U,
@@ -257,11 +261,7 @@ impl MpegPsMuxer {
         payload: &[u8],
     ) -> MpegPsAdapterResult<Bytes> {
         let mut out = Vec::with_capacity(64 + payload.len());
-        let pack = PsPackHeader {
-            scr: ScrClock::new(scr_base, 0),
-            program_mux_rate: DEFAULT_MUX_RATE,
-            pack_stuffing_length: 0,
-        };
+        let pack = PsPackHeader::try_new(ScrClock::try_new(scr_base, 0)?, DEFAULT_MUX_RATE, 0)?;
         out.extend_from_slice(&pack.encode_to_vec()?);
 
         if include_tables {
@@ -334,17 +334,56 @@ impl MpegPsMuxer {
     }
 }
 
-fn write_adts_header(out: &mut Vec<u8>, asc: &AudioSpecificConfig, raw_len: usize) {
-    let aot: u8 = asc.audio_object_type.into();
-    let profile = aot.saturating_sub(1).min(3);
-    let sf_index = u8::from(asc.sampling_frequency_index).min(12);
-    let ch_cfg = asc.channel_configuration.min(7);
-    let frame_len = (7 + raw_len) as u16;
-    out.push(0xFF);
-    out.push(0xF1); // MPEG-4, Layer 0, no CRC
-    out.push((profile << 6) | (sf_index << 2) | (ch_cfg >> 2));
-    out.push(((ch_cfg & 0x03) << 6) | ((frame_len >> 11) as u8 & 0x03));
-    out.push(((frame_len >> 3) & 0xFF) as u8);
-    out.push((((frame_len & 0x07) as u8) << 5) | 0x1F);
-    out.push(0xFC);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codec_aac::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex;
+    use codec_common::audio::{
+        AudioFrameInfo, ChannelLayout, G711Config, SampleFormat, SampleRate,
+    };
+
+    #[test]
+    fn adts_boundaries_and_config_changes_do_not_silently_rewrite_audio() {
+        let mut muxer = MpegPsMuxer::new();
+        let mut asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
+        asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
+        asc.sampling_frequency = Some(48000);
+        muxer
+            .cache_audio_config(&AudioConfig::AAC(Box::new(asc.clone())))
+            .unwrap();
+        let audio = |len| MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::AAC,
+                FrameType::KeyFrame,
+                SampleRate::Hz48000,
+                SampleFormat::F32,
+                ChannelLayout::Stereo,
+                0,
+            ),
+            payload: Bytes::from(vec![0x55; len]),
+        };
+        assert!(matches!(
+            muxer.mux_frame(&audio(8185)),
+            Err(MpegPsAdapterError::Aac(_))
+        ));
+        asc.sampling_frequency = Some(47999);
+        assert!(matches!(
+            muxer.cache_audio_config(&AudioConfig::AAC(Box::new(asc))),
+            Err(MpegPsAdapterError::Aac(_))
+        ));
+        // A rejected config must leave the previous, representable ASC in force.
+        let packet = muxer.mux_frame(&audio(8184)).unwrap();
+        assert!(
+            packet
+                .windows(7)
+                .any(|h| h == [0xff, 0xf1, 0x4c, 0x83, 0xff, 0xff, 0xfc])
+        );
+        muxer
+            .cache_audio_config(&AudioConfig::G711(G711Config::pcma()))
+            .unwrap();
+        assert!(matches!(
+            muxer.mux_frame(&audio(4)),
+            Err(MpegPsAdapterError::MissingConfig { .. })
+        ));
+    }
 }

@@ -3,8 +3,8 @@
 
 use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType};
 use bytes::{Buf, Bytes};
-use codec_h26x::annexb::{AnnexB, find_annexb_nalu_ranges};
 use std::ops::Range;
+use wire_codec::nalu::{find_annexb_nalu_ranges, has_annexb_prefix};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, InspectOptions, InspectReport, StructSchema,
     WireCodecError, WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
@@ -136,7 +136,7 @@ impl WireInspectWith<Boundaries<'_>> for VvcAnnexB {
             }
             .into());
         }
-        if !AnnexB::has_prefix(data) {
+        if !has_annexb_prefix(data) {
             // A run of zeros may still be followed by the terminating 0x01.
             // Keep its last two zeros for the prefix and the preceding one
             // for zero_byte, just as for a complete four-byte start code.

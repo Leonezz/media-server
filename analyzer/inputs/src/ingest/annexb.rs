@@ -1,4 +1,5 @@
-use codec_h26x::annexb::{NalPlacement, find_annexb_nalu_ranges};
+use codec_h26x::annexb::NalPlacement;
+use wire_codec::nalu::find_annexb_nalu_ranges;
 
 use crate::{
     errors::{AnalyzerError, AnalyzerResult},

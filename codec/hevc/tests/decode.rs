@@ -4,7 +4,6 @@ use std::{fs, path::PathBuf};
 
 use tokio_util::bytes::Bytes;
 
-use codec_h26x::annexb::find_annexb_nalu_ranges;
 use codec_hevc::{
     decode::{
         AccessUnit, Capture, DecodeError, DecodedPicture, Decoder, Image, Inspection, Segment,
@@ -14,6 +13,7 @@ use codec_hevc::{
     params::HevcChromaFormatIdc,
     slice::HevcParameterSets,
 };
+use wire_codec::nalu::find_annexb_nalu_ranges;
 use wire_codec::{
     BitCoding, BitHit, BitPos, InspectFocus, NodeStatus, SyntaxTree, SyntaxValue, WireInspectWith,
 };

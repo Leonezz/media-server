@@ -2,8 +2,8 @@
 //! contributes neither a decode/presentation timestamp nor a random access point.
 use std::ops::Range;
 
-use codec_h26x::annexb::{AnnexB, find_annexb_nalu_ranges};
 use codec_vvc::{VvcAnnexB, VvcNaluType};
+use wire_codec::nalu::{find_annexb_nalu_ranges, has_annexb_prefix};
 
 use super::IngestDraft;
 use crate::{
@@ -34,7 +34,7 @@ pub(super) fn vvc(
     if data.is_empty() {
         return Err(AnalyzerError::EmptyInput("VVC"));
     }
-    if !AnnexB::has_prefix(data) {
+    if !has_annexb_prefix(data) {
         return Err(AnalyzerError::MissingNalUnits { bytes: data.len() });
     }
     let mut stream = Stream::new(source, codecs::VVC, "VVC Annex-B", targets::ANNEX_B);

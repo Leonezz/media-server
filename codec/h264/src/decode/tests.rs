@@ -5,8 +5,8 @@ mod planes;
 
 use std::{collections::BTreeMap, env, fs, path::Path};
 
-use codec_h26x::annexb::find_annexb_nalu_ranges;
 use tokio_util::bytes::Bytes;
+use wire_codec::nalu::find_annexb_nalu_ranges;
 
 use super::*;
 use crate::{
