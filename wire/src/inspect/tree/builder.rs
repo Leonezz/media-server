@@ -32,17 +32,29 @@ impl Usage {
             && extra.display <= MAX_DISPLAY_BYTES.saturating_sub(self.display)
     }
 
-    pub(super) fn include_tree(&mut self, tree: &SyntaxTree) {
+    /// A mounted subtree shares the destination's one root notice.
+    pub(super) fn include_mounted(&mut self, tree: &SyntaxTree) {
+        self.include(tree, false);
+    }
+
+    /// An attachment retains its own byte domain and its own notice.
+    pub(super) fn include_attachment(&mut self, tree: &SyntaxTree, bytes: usize) {
+        self.display += size_of::<super::SyntaxAttachment>() + bytes;
+        self.include(tree, true);
+    }
+
+    fn include(&mut self, tree: &SyntaxTree, retain_notice: bool) {
         self.nodes += tree.nodes.len();
         for node in &tree.nodes {
             self.display += display_bytes(&node.value, node.meaning.as_deref());
         }
         for diag in &tree.diagnostics {
-            self.diagnostics += size_of::<SyntaxDiagnostic>() + diag.message.len();
+            if retain_notice || !diag.is_budget_notice() {
+                self.diagnostics += size_of::<SyntaxDiagnostic>() + diag.message.len();
+            }
         }
         for attachment in &tree.attachments {
-            self.display += size_of::<super::SyntaxAttachment>() + attachment.bytes.len();
-            self.include_tree(&attachment.tree);
+            self.include_attachment(&attachment.tree, attachment.bytes.len());
         }
     }
 }
@@ -502,6 +514,7 @@ impl SyntaxTreeBuilder {
             tree.nodes.truncate(free);
             tree.length_bounds
                 .retain(|b| b.prefix.index() < free && b.payload.index() < free);
+            tree.attachments.retain(|a| a.parent_node.index() < free);
             tree.diagnostics.retain(|d| {
                 let keep = d.node_id.index() < free;
                 self.tree.omitted_child_failure |= !keep && !d.is_budget_notice();
@@ -584,7 +597,7 @@ impl SyntaxTreeBuilder {
             return 0;
         }
         let mut usage = Usage::default();
-        usage.include_tree(&subtree);
+        usage.include_mounted(&subtree);
         if self.reserve(usage) {
             self.tree
                 .mount_subtree_counting_escapes_before(
@@ -606,11 +619,8 @@ impl SyntaxTreeBuilder {
         bytes: Bytes,
         tree: SyntaxTree,
     ) {
-        let mut usage = Usage {
-            display: size_of::<super::SyntaxAttachment>() + bytes.len(),
-            ..Default::default()
-        };
-        usage.include_tree(&tree);
+        let mut usage = Usage::default();
+        usage.include_attachment(&tree, bytes.len());
         if !self.reserve(usage) {
             self.omit_subtree(&tree);
             return;
@@ -660,11 +670,8 @@ impl SyntaxTreeBuilder {
         }
 
         // A mounted subtree may already have reported its own exhaustion.
-        self.tree.output_budget_exhausted |= self.omitted;
-        if self.omitted && !self.tree.has_budget_diagnostic() {
-            self.tree
-                .diagnostics
-                .push(SyntaxDiagnostic::budget_notice(end));
+        if self.omitted || self.tree.output_budget_exhausted {
+            self.tree.note_budget_exhaustion();
         }
         InspectReport {
             parsed,
@@ -892,6 +899,17 @@ mod tests {
         );
 
         let mut parent = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        parent.usage.diagnostics = MAX_DIAGNOSTIC_BYTES;
+        // Attachments keep their own notices in a different byte domain.
+        // Unlike a mount, this copy must fit the enclosing diagnostic limit.
+        let mut attached = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        attached.usage.diagnostics = MAX_DIAGNOSTIC_BYTES;
+        attached.attach_to_last_node("extra", Bytes::new(), sub.clone());
+        assert!(attached.output_omitted());
+        assert!(attached.tree.attachments.is_empty());
+        assert!(!attached.tree.omitted_child_failure);
+
+        parent.mount_at_node(NodeId(0), 0, 4, sub.clone());
         parent.mount_at_node(NodeId(0), 0, 4, sub);
         assert!(
             !parent.output_omitted(),
@@ -909,6 +927,30 @@ mod tests {
             .filter(|d| d.is_budget_notice())
             .count();
         assert_eq!(budget_diags, 1);
+        assert_eq!(report.tree.diagnostics[0].node_id, NodeId(0));
+        assert_eq!(report.tree.diagnostics[0].span.start, pos);
+    }
+
+    #[test]
+    fn clipping_a_partition_cannot_leave_a_dangling_attachment() {
+        let root = ScopeSpec::from_static(&ROOT);
+        let mut partition = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        let start = BitPos::from_byte(0);
+        let end = BitPos::from_byte(4);
+        let last = partition.enter_scope(&ROOT, None, start, BitOrder::Msb0);
+        partition.exit_scope(last, end, 32, None);
+        partition.attach_to_last_node("extra", Bytes::new(), SyntaxTree::default());
+        let sub = partition.finish(end, 32, Ok::<_, WireCodecError>(())).tree;
+        assert_eq!(sub.attachments[0].parent_node, last);
+        let mut parent = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        parent.tree.nodes[0].span = BitSpan::from_byte_range(0, 4);
+        parent.usage.nodes = MAX_NODES - 1;
+        parent.mount_partition(NodeId(0), 0, sub);
+        let mounted = parent.finish(end, 32, Ok::<_, WireCodecError>(())).tree;
+        assert_eq!(mounted.nodes.len(), 2);
+        assert!(mounted.attachments.is_empty());
+        assert!(mounted.output_budget_exhausted);
+        assert_eq!(mounted.coverage().failed_child, None);
     }
 
     #[test]

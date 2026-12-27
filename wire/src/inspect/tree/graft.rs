@@ -200,8 +200,7 @@ impl SyntaxTree {
                     extra.diagnostics += size_of::<SyntaxDiagnostic>() + d.message.len();
                 }
                 for a in plan.attachments(tree) {
-                    extra.display += size_of::<SyntaxAttachment>() + a.bytes.len();
-                    extra.include_tree(&a.tree);
+                    extra.include_attachment(&a.tree, a.bytes.len());
                 }
                 self.check_fits(max_depth, &extra)?;
                 self.commit_selection(parent, tree, &plan, byte_shift);
@@ -220,7 +219,7 @@ impl SyntaxTree {
             return Err(GraftError::Depth);
         }
         let mut current = Usage::default();
-        current.include_tree(self);
+        current.include_mounted(self);
         if current.fits(extra) {
             Ok(())
         } else {
@@ -281,11 +280,7 @@ impl SyntaxTree {
             }
         }
         if src.output_budget_exhausted {
-            self.output_budget_exhausted = true;
-            if !self.has_budget_diagnostic() {
-                let end = self.root().map_or(BitPos::from_byte(0), |r| r.span.end);
-                self.diagnostics.push(SyntaxDiagnostic::budget_notice(end));
-            }
+            self.note_budget_exhaustion();
         }
     }
 }
@@ -382,7 +377,7 @@ impl SelectionPlan {
         let selected = &self.selected;
         src.diagnostics.iter().filter(move |d| {
             selected.get(d.node_id.index()).is_some_and(|&chosen| {
-                chosen || self.wrapper == Some(d.node_id) && !d.is_budget_notice()
+                (chosen || self.wrapper == Some(d.node_id)) && !d.is_budget_notice()
             })
         })
     }
@@ -637,6 +632,55 @@ mod tests {
             assert_eq!(tree.nodes[1].parent, Some(NodeId(0)));
             assert_eq!(tree.nodes[2].parent, Some(NodeId(1)));
             assert_eq!(tree.nodes[3].parent, Some(NodeId(2)));
+        }
+    }
+
+    #[test]
+    fn a_mounted_root_never_owns_or_charges_the_output_notice() {
+        use super::super::builder::MAX_DIAGNOSTIC_BYTES;
+        let mut src = SyntaxTree {
+            nodes: vec![node(0, None, 0)],
+            output_budget_exhausted: true,
+            ..Default::default()
+        };
+        src.diagnostics
+            .push(SyntaxDiagnostic::budget_notice(src.nodes[0].span.end));
+        let mut tree = SyntaxTree {
+            nodes: vec![node(0, None, 0), node(1, Some(0), 1)],
+            ..Default::default()
+        };
+        tree.nodes[0].span = BitSpan::from_byte_range(0, 9);
+        // Exactly enough space for one genuine error. Notices are a
+        // single out-of-band fact about the destination coordinate space.
+        tree.diagnostics.push(SyntaxDiagnostic::error(
+            NodeId(0),
+            tree.nodes[0].span,
+            "x".repeat(MAX_DIAGNOSTIC_BYTES - size_of::<SyntaxDiagnostic>()),
+        ));
+        for shift in [1, 2] {
+            tree.try_graft(
+                NodeId(1),
+                Graft::Selected {
+                    tree: &src,
+                    roots: &[NodeId(0)],
+                    byte_shift: shift,
+                },
+            )
+            .unwrap();
+            tree.mount_subtree(NodeId(1), shift + 2, src.clone())
+                .unwrap();
+        }
+        for clear in [false, true] {
+            if clear {
+                tree.clear_children(NodeId(1)).unwrap();
+            }
+            assert!(tree.output_budget_exhausted);
+            assert_eq!(tree.diagnostics.len(), 2);
+            let d = &tree.diagnostics[1];
+            assert!(d.is_budget_notice());
+            assert_eq!(d.node_id, NodeId(0));
+            assert_eq!(d.span.start, tree.nodes[0].span.end);
+            assert_eq!(d.span.end, d.span.start);
         }
     }
 

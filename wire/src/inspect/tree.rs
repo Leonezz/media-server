@@ -457,6 +457,19 @@ impl SyntaxTree {
         self.diagnostics.iter().any(|d| !d.is_budget_notice())
     }
 
+    // One notice per coordinate space. A builder may mount a subtree
+    // before its own root closes, so refresh the position on finish.
+    fn note_budget_exhaustion(&mut self) {
+        self.output_budget_exhausted = true;
+        let end = self.root().map_or(BitPos::from_byte(0), |r| r.span.end);
+        if let Some(notice) = self.diagnostics.iter_mut().find(|d| d.is_budget_notice()) {
+            notice.span = BitSpan::empty(end, BitOrder::Msb0);
+        } else {
+            self.diagnostics.push(SyntaxDiagnostic::budget_notice(end));
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_budget_diagnostic(&self) -> bool {
         self.diagnostics
             .iter()
@@ -695,7 +708,11 @@ impl SyntaxTree {
                 newly_inserted_before += 1;
             }
         }
-        for mut diag in subtree.diagnostics {
+        for mut diag in subtree
+            .diagnostics
+            .into_iter()
+            .filter(|d| !d.is_budget_notice())
+        {
             diag.node_id = NodeId(diag.node_id.0 + id_shift);
             diag.span = diag.span.shifted_bytes(base_byte_offset);
             self.diagnostics.push(diag);
@@ -704,7 +721,9 @@ impl SyntaxTree {
             att.parent_node = NodeId(att.parent_node.0 + id_shift);
             self.attachments.push(att);
         }
-        self.output_budget_exhausted |= subtree.output_budget_exhausted;
+        if subtree.output_budget_exhausted {
+            self.note_budget_exhaustion();
+        }
         self.omitted_child_failure |= subtree.omitted_child_failure;
         (Some(NodeId(id_shift)), newly_inserted_before)
     }
