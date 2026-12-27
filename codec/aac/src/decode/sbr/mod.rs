@@ -5,7 +5,6 @@
 mod grid;
 mod hf;
 mod ps;
-mod qmf;
 mod syntax;
 mod tables;
 
@@ -13,7 +12,7 @@ use std::ops::Range;
 
 use crate::mpeg4_configuration::sbr_header::{SbrBands, SbrHeader};
 
-use super::{DecodeError, syntax::Input};
+use super::{DecodeError, qmf, syntax::Input};
 use grid::Grid;
 pub use grid::LowDelayGrid;
 pub use ps::{PsEnvelope, PsEvidence};
@@ -102,7 +101,7 @@ pub(super) struct Packet {
 }
 
 impl Packet {
-    fn evidence(&self) -> SbrEvidence {
+    pub(super) fn evidence(&self) -> SbrEvidence {
         SbrEvidence {
             channel: self.channel,
             bits: self.bits.clone(),
@@ -209,6 +208,66 @@ impl<'a> History<'a> {
 }
 
 impl Channel {
+    fn stage(previous: Option<&Self>, packet: Option<Packet>, ps_active: bool) -> Self {
+        if let Some(old) = previous {
+            Channel {
+                last: packet,
+                analysis: old.analysis.clone(),
+                synthesis: old.synthesis.clone(),
+                adjustment: old.adjustment.clone(),
+                stereo: old.stereo.clone(),
+                ps_active,
+            }
+        } else {
+            Channel {
+                last: packet,
+                ps_active,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// A completed grid can feed ordinary synthesis, PS or the external
+    /// LD-MPS renderer. All three consume the same replicated bands.
+    fn subbands(
+        &mut self,
+        previous: Option<&Self>,
+        core: &[f32],
+        channels: usize,
+        i: usize,
+        bank: qmf::Bank,
+        frame_index: u64,
+    ) -> Vec<qmf::Row> {
+        let slots = core.len() / channels / 32;
+        let kx = self.last.as_ref().map_or(32, |p| p.bands.range().start);
+        let low = self.analysis.split(core, channels, i, kx, bank);
+        if let Some(p) = &self.last {
+            self.adjustment.process(
+                &low,
+                slots,
+                p,
+                previous.and_then(|c| c.last.as_ref()),
+                frame_index,
+            )
+        } else {
+            // LFE and channels awaiting a header use the low bands only.
+            // Advance the filterbanks at the same cadence as normal SBR.
+            low[2..].to_vec()
+        }
+    }
+
+    pub(super) fn downmix(
+        previous: Option<&Self>,
+        packet: Packet,
+        core: &[f32],
+        frame_index: u64,
+    ) -> (Self, Vec<qmf::Row>) {
+        let mut next = Self::stage(previous, Some(packet), false);
+        let mut rows = next.subbands(previous, core, 1, 0, qmf::Bank::Spatial, frame_index);
+        rows.truncate(core.len() / 32);
+        (next, rows)
+    }
+
     pub(super) fn discard_filterbanks(&mut self) {
         self.analysis = qmf::Analysis::default();
         self.synthesis = qmf::Synthesis::default();
@@ -254,7 +313,7 @@ pub(super) fn advance_predictors(
     config: super::AacCoreConfig,
     frame_index: u64,
 ) {
-    debug_assert!(config.needs_ordered_sbr_replay());
+    debug_assert!(config.needs_ordered_replay());
     let slots = config.samples_per_frame() / 32;
     channels.resize_with(config.channels(), Channel::default);
     for (channel, packet) in channels
@@ -303,40 +362,12 @@ pub(super) fn render(
         pcm: vec![0.; slots * width * if double { 64 } else { 32 }],
     };
     for (i, packet) in channel_packets(packets, channels).enumerate() {
-        let mut next = if let Some(old) = previous.get(i) {
-            Channel {
-                last: packet,
-                analysis: old.analysis.clone(),
-                synthesis: old.synthesis.clone(),
-                adjustment: old.adjustment.clone(),
-                stereo: old.stereo.clone(),
-                ps_active,
-            }
-        } else {
-            Channel {
-                last: packet,
-                ps_active,
-                ..Default::default()
-            }
-        };
-        let kx = next.last.as_ref().map_or(32, |p| p.bands.range().start);
-        let low = next.analysis.split(core, channels, i, kx, bank);
-        let rows = if let Some(p) = &next.last {
-            if evidence {
-                output.evidence.push(p.evidence());
-            }
-            next.adjustment.process(
-                &low,
-                slots,
-                p,
-                previous.get(i).and_then(|c| c.last.as_ref()),
-                frame_index,
-            )
-        } else {
-            // LFE and channels awaiting a header use the low bands only.
-            // Advance the filterbanks at the same cadence as normal SBR.
-            low[2..].to_vec()
-        };
+        let old = previous.get(i);
+        let mut next = Channel::stage(old, packet, ps_active);
+        if evidence && let Some(p) = &next.last {
+            output.evidence.push(p.evidence());
+        }
+        let rows = next.subbands(old, core, channels, i, bank, frame_index);
         let mut write = |index: usize, samples: Vec<f32>| {
             for (j, sample) in samples.into_iter().enumerate() {
                 if !sample.is_finite() {

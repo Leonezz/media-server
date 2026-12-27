@@ -265,7 +265,10 @@ impl WireInspectWith<&Decoder> for RawDataBlock {
     fn decode_wire_with<C: ByteCursor>(c: &mut C, decoder: &Decoder) -> Result<Self, DecodeError> {
         Self::parse(
             c,
-            decoder.config.into(),
+            BlockConfig {
+                core: decoder.config,
+                spatial: decoder.spatial.as_ref().map(|state| &state.history),
+            },
             sbr::History::Rendered(&decoder.sbr, decoder.sbr_startup),
             None,
         )
@@ -480,7 +483,11 @@ impl RawDataBlock {
                 })?;
                 block.sbr.extend(packets);
             }
-            extensions::ordered_tail(b, &mut input, bytes * 8, frame.spatial, &mut block)?;
+            let spatial = config.spatial().map(|config| spatial::Context {
+                config,
+                history: frame.spatial,
+            });
+            extensions::ordered_tail(b, &mut input, bytes * 8, spatial, &mut block)?;
         }
         input.align(b)?;
         let limit = 768 * config.channels();

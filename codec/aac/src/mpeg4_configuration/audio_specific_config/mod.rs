@@ -202,20 +202,6 @@ impl AudioSpecificConfig {
         Some(core)
     }
 
-    /// The low-delay QMF synthesis bank produces one slot of latency after
-    /// the coded ELD signal. This is a decoder offset in output samples,
-    /// separate from encoder priming. A spatial renderer has its own delay.
-    pub fn ld_sbr_synthesis_delay(&self) -> Option<u32> {
-        let SpecificConfig::ELD(eld) = &self.specific_config else {
-            return None;
-        };
-        if self.signals_outer_extension() || !eld.eld_ext_data.is_empty() {
-            return None;
-        }
-        let sbr = eld.ld_sbr.as_ref()?;
-        Some(if sbr.ld_sbr_sampling_rate { 64 } else { 32 })
-    }
-
     /// Transform length at the core clock, before replication or downscaling.
     pub(crate) fn core_samples_per_frame(&self) -> Option<u32> {
         let low_delay = |short| if short { 480 } else { 512 };

@@ -9,7 +9,7 @@ const START: &[u8] = &[0x93, 0x39, 0x45, 0x6f, 0x13, 0x19, 0xd8];
 const DELTA: &[u8] = &[0x93, 0x1b, 0x2b, 0x19, 0x77, 0x58, 0];
 const HOLD: &[u8] = &[0x93, 0x0a, 0];
 
-fn inspect(reader: &RawInspector<'_>, bytes: Bytes) -> SpatialFrame {
+fn inspect(reader: &RawInspector, bytes: Bytes) -> SpatialFrame {
     let report = reader.inspect(bytes.clone());
     check_tree(&report.tree, bytes.len());
     let block = report.parsed.unwrap();
@@ -306,4 +306,135 @@ fn quantized_overflow_is_rejected_before_expanding_the_band_ranges() {
         assert_eq!(group.status, NodeStatus::Invalid);
         assert_eq!(report.tree.diagnostics[0].span, group.span);
     }
+}
+
+#[test]
+fn stereo_render_rejects_unusable_payloads_without_advancing_predictors() {
+    let asc = AudioSpecificConfig::parse(ASC).unwrap();
+    let mut decoder = Decoder::try_new(&asc).unwrap();
+    let mut reference = Decoder::try_new(&asc).unwrap();
+    assert!(matches!(
+        decoder.decode_pcm(packet(HOLD)),
+        Err(DecodeError::Spatial(SpatialError::MissingReference {
+            bit: 79,
+            set: 0
+        }))
+    ));
+    let start = decoder.decode_inspected(packet(START)).unwrap();
+    assert_eq!(
+        start.profile,
+        OutputProfile::EldMps(SpatialReconstruction::Complete)
+    );
+    assert_eq!(start.pcm.len(), 2048);
+    assert_eq!(
+        start.pcm,
+        reference.decode_complete_pcm(packet(START)).unwrap()
+    );
+    for (bytes, reason) in [
+        (packet(&[]), SpatialError::MissingFrame),
+        (
+            packet(&[START, DELTA].concat()),
+            SpatialError::MultipleFrames { bit: 135 },
+        ),
+        (
+            packet(&[0x92, 0, 0]),
+            SpatialError::UnsupportedPayload { bit: 79 },
+        ),
+        (
+            packet(&[0x97, 0, 0]),
+            SpatialError::UnsupportedPayload { bit: 79 },
+        ),
+        (
+            packet(&[0x93, 0x2a, 0]),
+            SpatialError::MissingReference { bit: 79, set: 0 },
+        ),
+    ] {
+        assert!(decoder.inspect(bytes.clone()).parsed.is_ok());
+        let err = decoder.decode_pcm(bytes).unwrap_err();
+        assert!(
+            matches!(err,DecodeError::Spatial(failure) if failure==reason),
+            "{err}"
+        );
+        assert_eq!(decoder.frame_index, 1);
+    }
+    let first = Bytes::from_static(FIRST);
+    assert!(matches!(
+        decoder.decode_complete_pcm(first.clone()),
+        Err(DecodeError::Spatial(SpatialError::IncompleteSmoothing {
+            bit: 102
+        }))
+    ));
+    assert_eq!(decoder.frame_index, 1);
+    let delta = decoder.decode(packet(DELTA)).unwrap();
+    assert_eq!(
+        delta.extensions,
+        reference.decode(packet(DELTA)).unwrap().extensions
+    );
+    let partial = decoder.decode_inspected(first).unwrap();
+    assert_eq!(
+        partial.profile,
+        OutputProfile::EldMps(SpatialReconstruction::InitialBalance)
+    );
+    assert_eq!(partial.tree.unwrap().diagnostics[0].span.start, pos(102));
+    // The balanced rendering is never installed as a received CLD vector.
+    assert!(matches!(
+        decoder.decode_pcm(packet(HOLD)),
+        Err(DecodeError::Spatial(SpatialError::MissingReference { .. }))
+    ));
+    decoder.decode_pcm(packet(START)).unwrap();
+    decoder.reset();
+    assert!(matches!(
+        decoder.decode_pcm(packet(HOLD)),
+        Err(DecodeError::Spatial(SpatialError::MissingReference { .. }))
+    ));
+}
+
+#[test]
+fn nonzero_spatial_downmix_without_sbr_is_replayed_through_both_synthesis_banks() {
+    // 48 kHz, 512 samples, eight 64-band slots and 23 parameter bands.
+    let asc = AudioSpecificConfig::parse(&[0xf8, 0xe6, 0x20, 0x24, 0x33, 0x97, 8, 0, 0]).unwrap();
+    let mut playback = Decoder::try_new(&asc).unwrap();
+    assert_eq!(playback.config().ld_synthesis_delay(), Some(256));
+    let mut seeking = Decoder::try_new(&asc).unwrap();
+    let make_block = |tail: &[u8]| {
+        // The independent ELD single-line vector ends two bits before
+        // byte alignment. Insert the spatial extension at that boundary.
+        let mut bytes = ELD_LINE.to_vec();
+        for &octet in tail {
+            *bytes.last_mut().unwrap() |= octet >> 6;
+            bytes.push(octet << 2);
+        }
+        Bytes::from(bytes)
+    };
+    let first = make_block(START);
+    let mut expected = playback.decode_inspected(first.clone()).unwrap();
+    assert_eq!(expected.extensions[0].bits, 30..86);
+    assert_eq!(
+        expected.profile,
+        OutputProfile::EldMps(SpatialReconstruction::Complete)
+    );
+    assert_eq!(expected.pcm.len(), 1024);
+    check_tree(&expected.tree.take().unwrap(), first.len());
+    let n = Decoder::SBR_WARMUP + 3;
+    seeking.preroll(first, n).unwrap();
+    for distance in (1..n).rev() {
+        let bytes = make_block(if distance == n - 1 { DELTA } else { HOLD });
+        expected = playback.decode(bytes.clone()).unwrap();
+        seeking.preroll(bytes, distance).unwrap();
+    }
+    assert!(
+        expected
+            .pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|lr| (lr[0] - lr[1]).abs() > 1e-4)
+    );
+    let index = seeking.frame_index;
+    assert!(seeking.decode_pcm(make_block(&[0x92, 0xff])).is_err());
+    assert_eq!(seeking.frame_index, index);
+    assert_eq!(
+        playback.decode_complete_pcm(make_block(HOLD)).unwrap(),
+        seeking.decode_pcm(make_block(HOLD)).unwrap()
+    );
 }

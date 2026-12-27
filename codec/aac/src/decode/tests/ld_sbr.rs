@@ -62,7 +62,9 @@ fn fixed_grids_use_the_asc_without_a_fill_header_or_a_doubled_transform() {
     ] {
         let config = AudioSpecificConfig::parse(asc).unwrap();
         assert_eq!(
-            config.ld_sbr_synthesis_delay(),
+            AacCoreConfig::try_from(&config)
+                .unwrap()
+                .ld_synthesis_delay(),
             Some(if output == 480 { 32 } else { 64 })
         );
         assert_eq!(config.output_samples_per_frame(), Some(output as u32));

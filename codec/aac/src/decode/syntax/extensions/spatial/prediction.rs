@@ -66,7 +66,7 @@ impl BandIndices {
 }
 
 #[derive(Default)]
-pub(super) struct History {
+pub(in crate::decode) struct History {
     pub cld: BandIndices,
     pub icc: BandIndices,
     pub gain: BandIndices,
@@ -75,7 +75,7 @@ pub(super) struct History {
 impl History {
     /// A fragment or replacement header breaks prediction. A missing tail
     /// invalidates only the downmix gain, after both OTT vectors have ended.
-    pub(super) fn last(extensions: &[ExtensionPayload]) -> Option<Self> {
+    pub(in crate::decode) fn last(extensions: &[ExtensionPayload]) -> Option<Self> {
         let spatial = extensions
             .iter()
             .rev()
@@ -133,7 +133,7 @@ impl Stride {
     /// Prediction instead removes one band from each leading group and
     /// leaves the residual adjustment to the last. At seven bands with
     /// stride five this gives 3+4 for display but 4+3 for prediction.
-    fn ranges(
+    pub(in crate::decode) fn ranges(
         self,
         bands: usize,
     ) -> impl Iterator<Item = (std::ops::Range<usize>, std::ops::Range<usize>)> {

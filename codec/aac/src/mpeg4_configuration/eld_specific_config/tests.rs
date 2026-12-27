@@ -477,7 +477,6 @@ fn unsupported_framing_precedes_inner_eld_synthesis_limits() {
     // Outer PS, 24-kHz mono ELD, 48-kHz extension, one internal SBR header.
     let asc = AudioSpecificConfig::parse(&[0xeb, 0x09, 0xfc, 0x70, 0x80, 0, 0, 0]).unwrap();
     assert!(eld(&asc).ld_sbr.is_some());
-    assert_eq!(asc.ld_sbr_synthesis_delay(), None);
     assert_eq!(
         AacCoreConfig::try_from(&asc),
         Err(AacCoreConfigError::Profile)
@@ -502,7 +501,6 @@ fn other_extensions_block_synthesis_even_with_an_sbr_header() {
         .eld_ext_data
         .clone_from(&eld(&downscale).eld_ext_data);
     for asc in [downscale, with_sbr] {
-        assert_eq!(asc.ld_sbr_synthesis_delay(), None);
         assert_eq!(
             AacCoreConfig::try_from(&asc),
             Err(AacCoreConfigError::EldExtension)
