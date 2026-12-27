@@ -1,3 +1,5 @@
+mod offers;
+
 use super::*;
 use moq_formats::{
     primitives::{ObjectId, PublisherPriority},
@@ -147,14 +149,14 @@ fn end_on(stream: u64, index: u64, reset: Option<Reset>) -> ObjectEvent {
 
 fn expect_object(reader: &mut Session, index: u64) {
     assert!(
-        matches!(next(reader), Action::Object(_, object, ..) if object.location == location(index))
+        matches!(next(reader), Action::Live(_, Live::Object(object, ..)) if object.location == location(index))
     );
 }
 
 fn expect_boundary(reader: &mut Session, reset: Option<Reset>) {
     assert!(matches!(
         next(reader),
-        Action::Boundary(_, (GroupId(7), SubgroupId(17)), _, actual) if actual == reset
+        Action::Live(_, Live::Boundary((GroupId(7), SubgroupId(17)), _, actual)) if actual == reset
     ));
 }
 
@@ -232,7 +234,7 @@ async fn namespace_sources_aggregate_until_last_reader_and_keep_independent_gran
     quiet(&mut first);
     quiet(&mut second);
     router.receive(key(&first, 1), object(5, 12));
-    assert!(matches!(next(&mut b), Action::Object(..)));
+    assert!(matches!(next(&mut b), Action::Live(_, Live::Object(..))));
     quiet(&mut a);
     router.retire(reader_b, Done::GoingAway);
     for publisher in [&mut first, &mut second] {
@@ -320,7 +322,9 @@ async fn a_confirming_publisher_reserves_capacity_but_does_not_pin_a_retired_gen
     ));
     router.receive(first, object(0, 99));
     router.receive(second, object(0, 2));
-    assert!(matches!(next(&mut viewer), Action::Object(_, obj, ..) if obj.payload.as_ref() == [2]));
+    assert!(
+        matches!(next(&mut viewer), Action::Live(_, Live::Object(obj, ..)) if obj.payload.as_ref() == [2])
+    );
     quiet(&mut b);
     quiet(&mut viewer);
 }
@@ -356,7 +360,7 @@ async fn a_publishers_own_reader_never_keeps_its_derived_upstream_alive() {
         assert!(router.sources.contains_key(&direct));
         assert!(router.readers.contains_key(&own_reader));
         router.receive(direct, object(0, 42));
-        assert!(matches!(next(&mut a), Action::Object(..)));
+        assert!(matches!(next(&mut a), Action::Live(_, Live::Object(..))));
         quiet(&mut a);
         quiet(&mut b);
     }
@@ -373,7 +377,10 @@ async fn conflicted_object_terminates_every_route_and_republish_has_a_new_cache(
     assert!(matches!(next(&mut viewer), Action::Subscribe(..)));
     router.receive(first, object(0, 1));
     router.receive(second, object(0, 1));
-    assert!(matches!(next(&mut viewer), Action::Object(..)));
+    assert!(matches!(
+        next(&mut viewer),
+        Action::Live(_, Live::Object(..))
+    ));
     quiet(&mut viewer);
     router.receive(second, object(0, 2));
     for publisher in [&mut a, &mut b] {
@@ -407,8 +414,10 @@ async fn explicit_self_subscription_waits_for_confirmation_and_cancels_independe
     router.source_state(source, None, &[Param::Paused(false)]);
     assert!(matches!(next(&mut publisher), Action::Subscribe(id, _, None, _) if id == reader.id));
     router.receive(source, object(0, 5));
-    assert!(matches!(next(&mut publisher), Action::Object(id, obj, ..)
-        if id == reader.id && obj.location == location(0)));
+    assert!(
+        matches!(next(&mut publisher), Action::Live(id, Live::Object(obj, ..))
+        if id == reader.id && obj.location == location(0))
+    );
     router.receive(source, end(0, Some(Reset::Cancelled)));
     expect_boundary(&mut publisher, Some(Reset::Cancelled));
     change(
@@ -453,63 +462,6 @@ async fn a_namespace_alone_cannot_open_a_self_subscription_or_relay_loop() {
     );
     assert!(router.opening.is_empty() && router.sources.is_empty() && router.readers.is_empty());
     quiet(&mut publisher);
-}
-
-#[tokio::test]
-async fn detached_discovery_offer_does_not_become_an_explicit_self_subscription() {
-    use moq_formats::transport::messages::SubscribeTracksRequest;
-
-    let mut router = router();
-    let (mut local, mut remote) = (peer(&mut router), peer(&mut router));
-    let external = publish(&mut router, &mut remote, vec![]).await;
-    let watch = key(&local, 0);
-    router.discovery(
-        watch,
-        DiscoveryEvent::SubscribeTracksRequested {
-            stream_id: StreamId::new(Side::Client, Dir::Bi, 0),
-            request: SubscribeTracksRequest {
-                request_id: watch.id,
-                namespace_prefix: name().namespace,
-                parameters: vec![],
-            },
-        },
-        grant(&router, &local).await,
-    );
-    assert!(matches!(next(&mut local), Action::Discovery(..)));
-    let Action::Start(ticket, Start::Offer(..)) = next(&mut local) else {
-        panic!("expected an offer from the remote publication");
-    };
-    let offered = key(&local, 1);
-    router.started(local.id, ticket, Some(offered.id));
-    router.offer_accepted(offered);
-    router.remove_watch(watch);
-    assert_eq!(router.readers[&offered].watch, None);
-
-    let own = key(&local, 2);
-    router.publish(
-        own,
-        PublishRequest {
-            request_id: own.id,
-            track: name(),
-            track_alias: TrackAlias(8),
-            parameters: vec![],
-            track_properties: vec![],
-        },
-        grant(&router, &local).await,
-    );
-    assert!(matches!(next(&mut local), Action::Publish(..)));
-    router.confirmed(own);
-    let explicit = subscribe(&mut router, &local, 4, vec![]).await;
-    assert!(matches!(next(&mut local), Action::Subscribe(id, ..) if id == explicit.id));
-    router.receive(own, object(0, 1));
-    router.receive(own, end(0, None));
-    assert!(matches!(next(&mut local), Action::Object(id, ..) if id == explicit.id));
-    assert!(matches!(next(&mut local), Action::Boundary(id, ..) if id == explicit.id));
-    quiet(&mut local);
-    router.retire(external, Done::GoingAway);
-    assert!(matches!(next(&mut local), Action::Done(id, Done::GoingAway) if id == offered.id));
-    assert!(router.readers.contains_key(&explicit));
-    quiet(&mut local);
 }
 
 #[tokio::test]
@@ -777,7 +729,10 @@ async fn updates_freeze_relative_location_and_paused_sources_are_resumed_before_
     router.receive(source, object(3, 3));
     quiet(&mut viewer);
     router.receive(source, object(5, 5));
-    assert!(matches!(next(&mut viewer), Action::Object(..)));
+    assert!(matches!(
+        next(&mut viewer),
+        Action::Live(_, Live::Object(..))
+    ));
     let update = RequestUpdateMessage {
         request_id: RequestId(2),
         parameters: vec![Param::SubscriberPriority(SubscriberPriority(8))],
@@ -791,7 +746,7 @@ async fn updates_freeze_relative_location_and_paused_sources_are_resumed_before_
     router.receive(source, object(6, 6));
     assert!(matches!(
         next(&mut viewer),
-        Action::Object(_, _, SubscriberPriority(8), ..)
+        Action::Live(_, Live::Object(_, SubscriberPriority(8), ..))
     ));
 }
 
@@ -833,7 +788,7 @@ async fn slow_consumer_cannot_stall_another_outbox() {
     assert!(matches!(next(&mut fast), Action::Subscribe(..)));
     for index in 0..OUTBOX as u64 + 2 {
         router.receive(source, object(index, 9));
-        assert!(matches!(next(&mut fast), Action::Object(..)));
+        assert!(matches!(next(&mut fast), Action::Live(_, Live::Object(..))));
     }
     assert!(slow.stop.is_cancelled());
     assert!(!fast.stop.is_cancelled());
@@ -892,7 +847,7 @@ async fn first_object_timeouts_apply_even_when_the_reader_filters_out_that_objec
     later.raw_properties = Bytes::from_static(&[2, 1, 4, 2]);
     router.receive(owner, second);
     assert!(
-        matches!(next(&mut viewer), Action::Object(_, _, _, _, _, Some(at)) if at == header + ms(15))
+        matches!(next(&mut viewer), Action::Live(_, Live::Object(_, _, _, _, Some(at))) if at == header + ms(15))
     );
     change(
         &mut router,
@@ -914,7 +869,7 @@ async fn first_object_timeouts_apply_even_when_the_reader_filters_out_that_objec
     };
     router.receive(owner, third);
     assert!(
-        matches!(next(&mut viewer), Action::Object(_, _, _, _, _, Some(at)) if at == header_received_at + ms(3))
+        matches!(next(&mut viewer), Action::Live(_, Live::Object(_, _, _, _, Some(at))) if at == header_received_at + ms(3))
     );
     let fin = end(2, None);
     let ObjectEvent::SubgroupEnded { received_at, .. } = fin else {
@@ -922,7 +877,7 @@ async fn first_object_timeouts_apply_even_when_the_reader_filters_out_that_objec
     };
     router.receive(owner, fin);
     assert!(
-        matches!(next(&mut viewer), Action::Boundary(_, _, Some(at), None) if at == received_at + ms(30))
+        matches!(next(&mut viewer), Action::Live(_, Live::Boundary(_, Some(at), None)) if at == received_at + ms(30))
     );
     assert!(router.tracks[&name()].delivery.is_empty());
 }

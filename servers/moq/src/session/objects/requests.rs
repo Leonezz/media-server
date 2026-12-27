@@ -232,6 +232,18 @@ impl Router {
                     );
                 }
             }
+            Purpose::Withdrawn {
+                watch,
+                track,
+                expires_at,
+                reason,
+            } => {
+                if let Some(key) = key {
+                    self.send(peer, Action::Cancel(key.id, reason));
+                } else if self.watches.contains_key(&watch) {
+                    self.send_until(peer, Action::Skipped(watch.id, track), expires_at);
+                }
+            }
             Purpose::Fetch(caller) | Purpose::Status(caller) => self.history_started(caller, key),
         }
     }

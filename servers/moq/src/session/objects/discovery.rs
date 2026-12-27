@@ -245,7 +245,10 @@ impl Router {
         let mut total = self.readers.len();
         let mut local = self.readers.keys().filter(|k| k.peer == peer).count();
         for open in self.opening.values() {
-            if matches!(open.purpose, Purpose::Offer { .. }) {
+            if matches!(
+                open.purpose,
+                Purpose::Offer { .. } | Purpose::Withdrawn { .. }
+            ) {
                 total += 1;
                 local += usize::from(open.peer == peer);
             }
@@ -273,7 +276,7 @@ impl Router {
         active.retain(|track, _| {
             track.namespace.starts_with_prefix(&watch.namespace) && !own.contains(track)
         });
-        self.withdraw_offers(key, |reader| active.contains_key(&reader.track));
+        self.withdraw_offers(key, |track| active.contains_key(track));
         let settings = SubscriptionSettings::from_parameters(&watch.parameters);
         let fill = watch.parameters.iter().find_map(|p| match p {
             Param::FillParameters(inner) => Some(inner.as_slice()),
@@ -351,11 +354,12 @@ impl Router {
         self.withdraw_offers(key, |_| false);
     }
 
-    fn withdraw_offers(&mut self, key: Key, keep: impl Fn(&Reader) -> bool) {
+    fn withdraw_offers(&mut self, key: Key, keep: impl Fn(&FullTrackName) -> bool) {
         // A delayed Started for an erased ticket is cancelled by the router.
-        self.opening.retain(|_, open| {
-            !matches!(&open.purpose,
-            Purpose::Offer { watch, reader } if *watch == key && !keep(reader))
+        self.opening.retain(|_, open| match &open.purpose {
+            Purpose::Offer { watch, reader } if *watch == key => keep(&reader.track),
+            Purpose::Withdrawn { watch, track, .. } if *watch == key => keep(track),
+            _ => true,
         });
         let mut cancelled = Vec::new();
         for (&id, reader) in &mut self.readers {
@@ -365,7 +369,7 @@ impl Router {
             if reader.established() {
                 // §§3.6, 9.5.2: an accepted PUBLISH owns its own subscription.
                 reader.watch = None;
-            } else if !keep(reader) {
+            } else if !keep(&reader.track) {
                 cancelled.push(id);
             }
         }

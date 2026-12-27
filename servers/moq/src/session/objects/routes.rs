@@ -1,17 +1,21 @@
 //! Live routes are keyed by the binary Full Track Name and a per-session
 //! request ID. A newly published generation never inherits a retired cache.
+mod handoff;
 mod lifecycle;
 mod streams;
 #[cfg(test)]
 mod tests;
 mod upstream;
 
+use super::delivery::Live;
 use super::*;
+use handoff::Handoff;
+pub(super) use handoff::OfferBudget;
 use moq_formats::{
     primitives::{GroupId, ObjectId, SubgroupId},
     transport::messages::{PublishRequest, RequestUpdateMessage, SubscribeRequest},
 };
-use moq_proto::moqt_engine::{DeliveryTimeouts, ForwardedObject, ObjectDelivery};
+use moq_proto::moqt_engine::{DeliveryTimeouts, ObjectDelivery};
 use streams::{Close, Forward, Inputs, Origin, Outputs, Subgroup};
 
 pub(super) struct Publication {
@@ -126,6 +130,7 @@ enum ReaderPhase {
     Offered {
         deadline: Deadline,
         largest: Option<Location>,
+        handoff: Handoff,
     },
     Active(SubscriptionRange),
 }
@@ -196,6 +201,7 @@ impl Reader {
             ReaderPhase::Offered {
                 deadline: Deadline::now() + TIMEOUT,
                 largest,
+                handoff: Handoff::default(),
             },
         );
         reader.watch = Some(watch);
@@ -373,13 +379,32 @@ impl Router {
         let Some(reader) = self.readers.get_mut(&key) else {
             return;
         };
-        let ReaderPhase::Offered { largest, .. } = reader.phase else {
+        let ReaderPhase::Offered {
+            largest,
+            deadline,
+            ref mut handoff,
+        } = reader.phase
+        else {
             return;
         };
+        if reader.grant.is_expired() {
+            return self.remove_reader(key, Done::ExpiredAuthToken);
+        }
+        if Deadline::now() >= deadline {
+            return self.remove_reader(key, Done::Expired);
+        }
+        let pending = std::mem::take(handoff);
         reader.phase = ReaderPhase::Active(SubscriptionRange::new(reader.settings.filter, largest));
         let fill = reader.fill.take();
         let name = reader.track.clone();
         self.start_fill(key, key, fill, largest);
+        if !self
+            .peers
+            .get(&key.peer)
+            .is_some_and(|peer| pending.deliver(peer, key.id))
+        {
+            return self.remove_reader(key, Done::ExcessiveLoad);
+        }
         self.connect(&name);
     }
 
@@ -503,31 +528,35 @@ impl Router {
                 if !forward {
                     return;
                 }
-                let mut deliveries = Vec::new();
-                for (&reader_key, reader) in &mut self.readers {
-                    let ReaderPhase::Active(range) = &reader.phase else {
-                        continue;
-                    };
-                    if reader.track != name || !SourceScope::Subscriber(reader_key).includes(key) {
-                        continue;
-                    }
+                self.distribute(&name, Some(key), |reader, range| {
                     let plan = match segment {
                         Some(segment) => {
-                            reader
-                                .streams
-                                .route(segment, *range, reader.settings.paused)
+                            reader.streams.route(segment, range, reader.settings.paused)
                         }
                         None => (!reader.settings.paused
                             && range.permits(object.location, object.location))
                         .then_some(Forward::Send),
                     };
-                    if let Some(plan) = plan {
-                        deliveries.push((reader_key, plan));
+                    let send = || {
+                        Live::Object(
+                            object.clone(),
+                            reader.priority,
+                            reader.settings.order,
+                            reader.grant.expires_at,
+                            publisher.limited_by(reader.delivery).object_deadline(
+                                header_received_at,
+                                matches!(object.delivery, ObjectDelivery::Datagram { .. }),
+                            ),
+                        )
+                    };
+                    let reset = |group| Live::Boundary(group, None, Some(Reset::Cancelled));
+                    match plan {
+                        Some(Forward::Send) => [Some(send()), None],
+                        Some(Forward::Restart(group)) => [Some(reset(group)), Some(send())],
+                        Some(Forward::Interrupt(group)) => [Some(reset(group)), None],
+                        None => [None, None],
                     }
-                }
-                for (reader_key, plan) in deliveries {
-                    self.forward(reader_key, plan, &object, header_received_at, publisher);
-                }
+                });
                 self.limit_cache(&name);
             }
             ObjectEvent::SubgroupEnded {
@@ -539,37 +568,6 @@ impl Router {
             } => self.end_stream(&name, (key, stream_id), Some(last), reset, received_at),
             ObjectEvent::Fetched { .. } | ObjectEvent::MalformedTrack => {}
         }
-    }
-
-    fn forward(
-        &self,
-        key: Key,
-        plan: Forward,
-        object: &ForwardedObject,
-        header_received_at: Instant,
-        publisher: DeliveryTimeouts,
-    ) {
-        if let Forward::Restart(group) | Forward::Interrupt(group) = plan {
-            self.boundary(key, group, Some(Reset::Cancelled), header_received_at);
-            if matches!(plan, Forward::Interrupt(_)) {
-                return;
-            }
-        }
-        let reader = &self.readers[&key];
-        self.send(
-            key.peer,
-            Action::Object(
-                key.id,
-                object.clone(),
-                reader.priority,
-                reader.settings.order,
-                reader.grant.expires_at,
-                publisher.limited_by(reader.delivery).object_deadline(
-                    header_received_at,
-                    matches!(object.delivery, ObjectDelivery::Datagram { .. }),
-                ),
-            ),
-        );
     }
 
     fn end_stream(
@@ -590,44 +588,35 @@ impl Router {
         // A source-side filter can exclude the final object before it ever
         // reaches the router. Only the wire boundary knows the actual tail.
         let last = reported_last.unwrap_or(last);
-        let mut boundaries = Vec::new();
-        for (&key, reader) in &mut self.readers {
-            if reader.track == *name
-                && let Some(close) = reader.streams.end(origin, group, last, reset, final_input)
-            {
-                boundaries.push((key, close));
+        let publisher = self.tracks.get_mut(name).and_then(|track| {
+            if final_input {
+                track.delivery.remove(&group)
+            } else {
+                track.delivery.get(&group).copied()
             }
-        }
-        for (key, close) in boundaries {
+        });
+        self.distribute(name, None, |reader, _| {
+            let close = reader.streams.end(origin, group, last, reset, final_input);
+            let finish = || {
+                let deadline = publisher.and_then(|timeouts| {
+                    timeouts
+                        .limited_by(reader.delivery)
+                        .subgroup_deadline(received_at)
+                });
+                Live::Boundary(group, deadline, None)
+            };
             match close {
-                Close::Finish => self.boundary(key, group, None, received_at),
-                Close::Reset(code) => self.boundary(key, group, Some(code), received_at),
-                Close::ResetThenRelease => {
-                    self.boundary(key, group, Some(Reset::Cancelled), received_at);
-                    // RESET has retired the stream. Finish can only release
-                    // a STOP_SENDING marker at the actual upstream FIN.
-                    self.boundary(key, group, None, received_at);
-                }
+                Some(Close::Finish) => [Some(finish()), None],
+                Some(Close::Reset(code)) => [Some(Live::Boundary(group, None, Some(code))), None],
+                // RESET retires the stream. The actual upstream FIN also
+                // releases the STOP_SENDING marker for this group.
+                Some(Close::ResetThenRelease) => [
+                    Some(Live::Boundary(group, None, Some(Reset::Cancelled))),
+                    Some(finish()),
+                ],
+                None => [None, None],
             }
-        }
-        if final_input && let Some(track) = self.tracks.get_mut(name) {
-            track.delivery.remove(&group);
-        }
-    }
-
-    fn boundary(&self, key: Key, group: Subgroup, reset: Option<Reset>, received_at: Instant) {
-        let reader = &self.readers[&key];
-        let deadline = self
-            .tracks
-            .get(&reader.track)
-            .and_then(|track| track.delivery.get(&group))
-            .filter(|_| reset.is_none())
-            .and_then(|publisher| {
-                publisher
-                    .limited_by(reader.delivery)
-                    .subgroup_deadline(received_at)
-            });
-        self.send(key.peer, Action::Boundary(key.id, group, deadline, reset));
+        });
     }
 
     pub(super) fn limit_cache(&mut self, current: &FullTrackName) {

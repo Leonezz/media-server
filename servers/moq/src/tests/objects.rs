@@ -11,7 +11,8 @@ use moq_formats::{
     },
 };
 use moq_proto::moqt_engine::{
-    ForwardedObject, MoqtSessionEvent as Event, ObjectDelivery, ObjectEvent, ObjectMode,
+    DiscoveryEvent, ForwardedObject, MoqtSessionEvent as Event, ObjectDelivery, ObjectEvent,
+    ObjectMode,
 };
 use server_utils::auth::AdmissionService;
 use stream_center::stream_center::StreamCenter;
@@ -60,6 +61,8 @@ fn sample(index: u64) -> ForwardedObject {
 enum Command {
     Publish,
     Subscribe(Option<Location>),
+    SubscribeTracks,
+    AcceptOffer(RequestId, TrackAlias),
     Fetch(Location, Vec<MessageParameter>),
     Reply(RequestId, ForwardedObject),
     Forward(TrackAlias, ForwardedObject),
@@ -91,6 +94,21 @@ impl Command {
                 engine
                     .send_subscribe(track(), SubscriberPriority::default(), None, filter, extra)
                     .unwrap();
+            }
+            Self::SubscribeTracks => {
+                engine
+                    .send_subscribe_tracks(
+                        track().namespace,
+                        vec![MessageParameter::LocationFilter(LocationFilter::NextObject)],
+                    )
+                    .unwrap();
+            }
+            Self::AcceptOffer(id, alias) => {
+                assert!(
+                    !engine.has_unsettled_pull_streams(),
+                    "media arrived before PUBLISH_OK"
+                );
+                engine.accept_publish(id, track(), alias);
             }
             Self::Fetch(at, params) => {
                 engine
@@ -611,6 +629,76 @@ async fn exercise_self_subscription(alpn: &'static [u8]) {
     peer.send(Command::Finish(publication));
     peer.expect_done(filled, last.location, 2).await;
     peer.close().await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn discovery_preserves_live_objects_while_publish_ok_is_pending() {
+    for alpn in [ALPN_MOQT, ALPN_H3] {
+        time::timeout(Duration::from_secs(15), exercise_pending_offer(alpn))
+            .await
+            .expect("loopback discovery handoff stalled");
+    }
+}
+
+async fn exercise_pending_offer(alpn: &'static [u8]) {
+    let relay = Relay::start().await;
+    let (publisher, publication, alias) = relay.publish(ALPN_MOQT).await;
+    let (mut live, mut viewer) = tokio::join!(relay.peer(ALPN_MOQT), relay.peer(alpn));
+    let live_id = live.subscribe().await;
+    let first = sample(0);
+    publisher.send(Command::Forward(alias, first.clone()));
+    live.expect_live(live_id, &first).await;
+
+    viewer.send(Command::SubscribeTracks);
+    // The parent response and the derived PUBLISH use different QUIC streams.
+    let (mut parent, mut offer) = (None, None);
+    for _ in 0..2 {
+        match viewer.next().await {
+            Event::Discovery(DiscoveryEvent::DiscoveryAccepted { request_id }) => {
+                parent = Some(request_id)
+            }
+            Event::PublishRequested { request, .. } => offer = Some(request),
+            event => panic!("unexpected discovery event: {event:?}"),
+        }
+    }
+    let offer = offer.expect("missing derived PUBLISH");
+    assert_eq!(offer.track, track());
+    assert_eq!(offer.largest_object(), Some(first.location));
+    assert!(
+        offer
+            .parameters
+            .contains(&MessageParameter::SubscribeTracksId(parent.unwrap()))
+    );
+
+    // Observe the new object on the existing reader, then round-trip STATUS
+    // on the offered connection before allowing its PUBLISH_OK.
+    let middle = sample(1);
+    publisher.send(Command::Forward(alias, middle.clone()));
+    live.expect_live(live_id, &middle).await;
+    viewer.send(Command::Status);
+    let status = viewer.next().await;
+    assert!(
+        matches!(&status, Event::TrackStatusReceived { largest_object, .. }
+        if *largest_object == Some(middle.location)),
+        "premature delivery or stale status: {status:?}"
+    );
+    let id = offer.request_id;
+    viewer.send(Command::AcceptOffer(id, offer.track_alias));
+    viewer.expect_live(id, &middle).await;
+
+    let last = sample(2);
+    publisher.send(Command::Forward(alias, last.clone()));
+    tokio::join!(
+        live.expect_live(live_id, &last),
+        viewer.expect_live(id, &last)
+    );
+    publisher.send(Command::Finish(publication));
+    tokio::join!(
+        live.expect_done(live_id, last.location, 1),
+        viewer.expect_done(id, last.location, 1),
+    );
+    tokio::join!(publisher.close(), live.close(), viewer.close());
     relay.shutdown().await;
 }
 

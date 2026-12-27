@@ -52,7 +52,7 @@ use self::{
     delivery::{Action, Start},
     discovery::Watch,
     fetch::{History, Lookup},
-    routes::{Publication, Reader, Source, Track},
+    routes::{OfferBudget, Publication, Reader, Source, Track},
 };
 use super::binding::{Rejection, RequestResult, request};
 use crate::obs::MoqSessionObs;
@@ -82,7 +82,34 @@ struct Peer {
     session_id: String,
     out: mpsc::Sender<Envelope<Action>>,
     budget: Arc<Semaphore>,
+    offers: OfferBudget,
     stop: CancellationToken,
+}
+
+impl Peer {
+    fn send_until(&self, action: Action, expiry: Option<Deadline>) -> bool {
+        if self.stop.is_cancelled() {
+            return false;
+        }
+        let bytes = action.bytes();
+        if let Ok(bytes) = u32::try_from(bytes)
+            && let Ok(permit) = self.budget.clone().try_acquire_many_owned(bytes)
+            && self
+                .out
+                .try_send(Envelope {
+                    value: action,
+                    expiry,
+                    _bytes: permit,
+                })
+                .is_ok()
+        {
+            return true;
+        }
+        // A missing stream fragment cannot be hidden behind a successful FIN.
+        // Isolate the saturated peer and let its prepaid leave release routes.
+        self.stop.cancel();
+        false
+    }
 }
 
 struct Envelope<T> {
@@ -112,6 +139,27 @@ struct Opening {
     purpose: Purpose,
 }
 
+impl Opening {
+    fn expires_at(&self) -> Option<Deadline> {
+        (!matches!(self.purpose, Purpose::Withdrawn { .. })).then_some(self.deadline)
+    }
+
+    /// Until the session consumes Start, only it knows whether a PUBLISH
+    /// was issued. Retain its bounded ticket but release all queued media.
+    fn withdraw_offer(&mut self, reason: Reset) -> bool {
+        let Purpose::Offer { watch, reader } = &self.purpose else {
+            return false;
+        };
+        self.purpose = Purpose::Withdrawn {
+            watch: *watch,
+            track: reader.track.clone(),
+            expires_at: reader.grant.expires_at,
+            reason,
+        };
+        true
+    }
+}
+
 enum Purpose {
     Subscribe {
         owner: Key,
@@ -121,6 +169,12 @@ enum Purpose {
     Offer {
         watch: Key,
         reader: Box<Reader>,
+    },
+    Withdrawn {
+        watch: Key,
+        track: FullTrackName,
+        expires_at: Option<Deadline>,
+        reason: Reset,
     },
     Fetch(Key),
     Status(Key),
@@ -204,6 +258,7 @@ impl Router {
                 out,
                 stop: stop.clone(),
                 budget: Arc::new(Semaphore::new(OUTBOX_BYTES)),
+                offers: OfferBudget::new(),
             },
         );
         Session {
@@ -230,27 +285,7 @@ impl Router {
         let Some(peer) = self.peers.get(&to) else {
             return false;
         };
-        if peer.stop.is_cancelled() {
-            return false;
-        }
-        let bytes = action.bytes();
-        if let Ok(bytes) = u32::try_from(bytes)
-            && let Ok(permit) = peer.budget.clone().try_acquire_many_owned(bytes)
-            && peer
-                .out
-                .try_send(Envelope {
-                    value: action,
-                    expiry,
-                    _bytes: permit,
-                })
-                .is_ok()
-        {
-            return true;
-        }
-        // A missing stream fragment cannot be hidden behind a successful FIN.
-        // Isolate the saturated peer and let its prepaid leave release routes.
-        peer.stop.cancel();
-        false
+        peer.send_until(action, expiry)
     }
 
     fn start(&mut self, peer: PeerId, purpose: Purpose, start: Start) -> bool {

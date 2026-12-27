@@ -30,7 +30,7 @@ impl Router {
     pub(in crate::session::objects) fn next_deadline(&self) -> Deadline {
         self.opening
             .values()
-            .map(|o| o.deadline)
+            .filter_map(Opening::expires_at)
             .chain(self.sources.values().filter_map(Source::deadline))
             .chain(self.readers.values().filter_map(Reader::deadline))
             .chain(
@@ -49,8 +49,11 @@ impl Router {
         let due = |d: Option<Deadline>| d.is_some_and(|d| d <= now);
         let openings: Vec<_> = self
             .opening
-            .iter()
-            .filter_map(|(&ticket, open)| (open.deadline <= now).then_some((ticket, open.peer)))
+            .iter_mut()
+            .filter_map(|(&ticket, open)| {
+                (due(open.expires_at()) && !open.withdraw_offer(Reset::DeliveryTimeout))
+                    .then_some((ticket, open.peer))
+            })
             .collect();
         for (ticket, peer) in openings {
             self.started(peer, ticket, None);
@@ -250,7 +253,13 @@ impl Router {
                 self.reject(key, None, error, "upstream unavailable");
             }
             ReaderPhase::Offered { .. } => {
-                self.send(key.peer, Action::Cancel(key.id, Reset::Cancelled));
+                let reason = match code {
+                    Done::ExcessiveLoad => Reset::ExcessiveLoad,
+                    Done::Expired => Reset::DeliveryTimeout,
+                    Done::ExpiredAuthToken => Reset::ExpiredAuthToken,
+                    _ => Reset::Cancelled,
+                };
+                self.send(key.peer, Action::Cancel(key.id, reason));
             }
             ReaderPhase::Active(_) => {
                 self.send(key.peer, Action::Done(key.id, code));
@@ -312,6 +321,7 @@ impl Router {
         self.malformed_history(track);
         self.opening.retain(|_, open| !match &open.purpose {
             Purpose::Offer { reader, .. } => reader.track == *track,
+            Purpose::Withdrawn { track: name, .. } => name == track,
             Purpose::Subscribe { track: name, .. } => name == track,
             _ => false,
         });

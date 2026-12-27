@@ -54,6 +54,35 @@ impl Start {
     }
 }
 
+/// A publication offer fixes the live selection before the transport
+/// assigns its Request ID. Attach that ID only when dispatching to the peer.
+pub(super) enum Live {
+    Object(
+        ForwardedObject,
+        SubscriberPriority,
+        GroupOrder,
+        Option<Deadline>,
+        Option<Instant>,
+    ),
+    Boundary(
+        (
+            moq_formats::primitives::GroupId,
+            moq_formats::primitives::SubgroupId,
+        ),
+        Option<Instant>,
+        Option<Reset>,
+    ),
+}
+
+impl Live {
+    pub(super) fn bytes(&self) -> usize {
+        match self {
+            Self::Object(object, ..) => object.payload.len() + object.raw_properties.len(),
+            Self::Boundary(..) => size_of::<Action>(),
+        }
+    }
+}
+
 pub(super) enum Action {
     Start(Ticket, Start),
     Reject(RequestId, Option<RequestId>, Code, &'static str),
@@ -67,23 +96,7 @@ pub(super) enum Action {
     Announce(RequestId, TrackNamespace, bool),
     Skipped(RequestId, FullTrackName),
     EndDiscovery(RequestId),
-    Object(
-        RequestId,
-        ForwardedObject,
-        SubscriberPriority,
-        GroupOrder,
-        Option<Deadline>,
-        Option<Instant>,
-    ),
-    Boundary(
-        RequestId,
-        (
-            moq_formats::primitives::GroupId,
-            moq_formats::primitives::SubgroupId,
-        ),
-        Option<Instant>,
-        Option<Reset>,
-    ),
+    Live(RequestId, Live),
     History(Box<fetch::Reply>),
     AbortFill(RequestId),
     Done(RequestId, Done),
@@ -93,7 +106,7 @@ pub(super) enum Action {
 impl Action {
     pub(super) fn bytes(&self) -> usize {
         match self {
-            Self::Object(_, object, ..) => object.payload.len() + object.raw_properties.len(),
+            Self::Live(_, delivery) => delivery.bytes(),
             Self::History(reply) => reply.bytes(),
             // Every control message has a 16-bit payload length. Bound the
             // queue even for large properties, names and nested parameters.
@@ -315,7 +328,7 @@ impl Session {
                 engine.send_publish_skipped(id, &track);
             }
             Action::EndDiscovery(id) => engine.finish_discovery(id),
-            Action::Object(id, object, priority, order, expiry, deadline) => {
+            Action::Live(id, Live::Object(object, priority, order, expiry, deadline)) => {
                 let Some(&alias) = self.readers.get(&id) else {
                     return;
                 };
@@ -332,7 +345,7 @@ impl Session {
                     self.retired(id);
                 }
             }
-            Action::Boundary(id, (group_id, subgroup_id), deadline, reset) => {
+            Action::Live(id, Live::Boundary((group_id, subgroup_id), deadline, reset)) => {
                 let Some(&track_alias) = self.readers.get(&id) else {
                     return;
                 };
