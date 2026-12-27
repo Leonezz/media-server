@@ -32,11 +32,11 @@ use tokio_util::sync::ReusableBoxFuture;
 use yams_diagnostics::log_task_exit;
 
 use super::{
-    AuthorizedInterest, Discovery, InterestKind, Observation, SessionBindings, play_intent,
-    restrict_expiry,
+    AuthorizedInterest, Candidate, Candidates, Discovery, Interest, InterestKind,
+    MAX_DISCOVERY_CANDIDATES, SessionBindings, play_intent, restrict_expiry,
 };
 use crate::session::{
-    MAX_DERIVED_SUBSCRIPTIONS, MAX_NAMESPACE_REQUESTS,
+    MAX_DERIVED_SUBSCRIPTIONS,
     binding::{
         admission::{register_reader, subscription_target},
         close_reader,
@@ -53,11 +53,58 @@ pub(super) struct TrackInterest {
     // Retain only parameters the PUBLISH grammar permits. In particular,
     // never send the subscriber's credential back on the child request.
     request: SubscribeTracksRequest,
-    pub(super) current: Observation,
-    preparing: Option<AbortHandle>,
     // §9.5.2: A prefix can change away and back while this source is alive.
     // Retain sent and skipped names until the corresponding generation closes.
-    seen: HashMap<PublicationKey, (ResourceLifetime, HashSet<Kind>)>,
+    generations: HashMap<PublicationKey, Generation>,
+}
+
+struct Generation {
+    lifetime: ResourceLifetime,
+    seen: HashSet<Kind>,
+    preparing: Option<Preparation>,
+}
+
+struct Preparation {
+    task: AbortHandle,
+    children: Vec<(Kind, Grant)>,
+}
+
+impl Generation {
+    fn known(&self, kind: Kind) -> bool {
+        self.seen.contains(&kind)
+            || self
+                .preparing
+                .as_ref()
+                .is_some_and(|pending| pending.children.iter().any(|(track, _)| *track == kind))
+    }
+
+    fn stop_preparing(&mut self) {
+        if let Some(preparing) = self.preparing.take() {
+            preparing.task.abort();
+        }
+    }
+}
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.stop_preparing();
+    }
+}
+
+impl Candidate {
+    fn name(&self, kind: Kind) -> FullTrackName {
+        FullTrackName::new(self.namespace.clone(), kind.track_name())
+    }
+
+    fn offer_codecs(&self, session: &str) -> Option<PrimaryCodecs> {
+        if self.grant.is_expired()
+            || !self.source.lifetime.is_active()
+            || self.source.is_published_by(session)
+        {
+            return None;
+        }
+        Some(self.source.tracks.current()?.codecs)
+    }
 }
 
 impl TrackInterest {
@@ -78,9 +125,7 @@ impl TrackInterest {
         });
         Self {
             request,
-            current: None,
-            preparing: None,
-            seen: HashMap::new(),
+            generations: HashMap::new(),
         }
     }
 
@@ -96,14 +141,16 @@ impl TrackInterest {
         }
     }
 
-    fn stop_preparing(&mut self) {
-        if let Some(task) = self.preparing.take() {
-            task.abort();
-        }
-    }
-
-    fn name(&self, kind: Kind) -> FullTrackName {
-        FullTrackName::new(self.request.namespace_prefix.clone(), kind.track_name())
+    pub(super) fn retain_preparing(&mut self, candidates: &Candidates) {
+        self.generations.retain(|key, generation| {
+            if !generation.lifetime.is_active() {
+                return false;
+            }
+            if !candidates.contains_key(key) {
+                generation.stop_preparing();
+            }
+            generation.preparing.is_some() || !generation.seen.is_empty()
+        });
     }
 
     // Neither the parent's namespace grant nor a track's live grant implies
@@ -111,25 +158,29 @@ impl TrackInterest {
     fn authorize(
         &self,
         auth: &AdmissionService,
-        scope: &AuthorizedInterest,
+        candidate: &Candidate,
         kind: Kind,
     ) -> Option<Grant> {
         let settings = SubscriptionSettings::from_parameters(&self.request.parameters);
-        self.authorize_settings(auth, scope, kind, settings)
+        self.authorize_settings(auth, candidate, kind, settings)
     }
 
     fn authorize_settings(
         &self,
         auth: &AdmissionService,
-        scope: &AuthorizedInterest,
+        candidate: &Candidate,
         kind: Kind,
         settings: SubscriptionSettings,
     ) -> Option<Grant> {
-        let (_, operation, fill) =
-            subscription_target(&self.name(kind), settings, self.request.fill_parameters()).ok()?;
-        let mut grant = scope.grant.clone();
-        let play = play_intent(scope.stream.clone());
-        let mut meta = scope.meta.clone();
+        let (_, operation, fill) = subscription_target(
+            &candidate.name(kind),
+            settings,
+            self.request.fill_parameters(),
+        )
+        .ok()?;
+        let mut grant = candidate.grant.clone();
+        let play = play_intent(candidate.source.key.stream_id.clone());
+        let mut meta = candidate.meta.clone();
         for action in [Some(operation), fill].into_iter().flatten() {
             meta.moq.as_mut()?.operation = action;
             let fresh = auth.reauthorize_moq_play(&meta, &play, &grant).ok()?;
@@ -144,23 +195,14 @@ impl TrackInterest {
         (!grant.is_expired()).then_some(grant)
     }
 
-    fn mark(&mut self, kind: Kind) {
-        let current = self.current.as_ref().expect("authorized publication");
-        self.seen
-            .entry(current.key.clone())
-            .or_insert_with(|| (current.lifetime.clone(), HashSet::new()))
-            .1
-            .insert(kind);
-    }
-
     fn issue(
         &self,
         moqt: &mut MoqtSessionEngine,
+        name: FullTrackName,
         kind: Kind,
         timeline: &Timeline,
     ) -> Option<TrackStart> {
         let snapshot = timeline.snapshot(kind, Selection::Status).ok()?;
-        let name = self.name(kind);
         let mut parameters = self.request.parameters.clone();
         parameters.retain(|p| !matches!(p, MessageParameter::IncludeProperties(_)));
         parameters.push(MessageParameter::SubscribeTracksId(self.request.request_id));
@@ -185,12 +227,6 @@ impl TrackInterest {
     }
 }
 
-impl Drop for TrackInterest {
-    fn drop(&mut self) {
-        self.stop_preparing();
-    }
-}
-
 fn available(codecs: PrimaryCodecs, kind: Kind) -> bool {
     let video = codecs.video.is_some();
     let audio = codecs.audio.is_some_and(supports_audio_codec);
@@ -204,7 +240,6 @@ fn available(codecs: PrimaryCodecs, kind: Kind) -> bool {
 pub(in crate::session) struct PreparedOffers {
     parent: RequestId,
     publication: PublicationKey,
-    children: Vec<(Kind, Grant)>,
     timeline: Option<Timeline>,
 }
 
@@ -275,10 +310,22 @@ impl Offers {
         &mut self,
         moqt: &mut MoqtSessionEngine,
         parent: RequestId,
-        keep: Option<&PublicationKey>,
+        keep: Option<&Candidates>,
     ) {
         self.pending.retain(|id, offer| {
-            if offer.parent != parent || Some(offer.reader.timeline.publication()) == keep {
+            if offer.parent != parent
+                || keep
+                    .and_then(|candidates| candidates.get(offer.reader.timeline.publication()))
+                    .is_some_and(|candidate| {
+                        !candidate.grant.is_expired()
+                            && candidate.source.lifetime.is_active()
+                            && candidate
+                                .source
+                                .tracks
+                                .current()
+                                .is_some_and(|s| available(s.codecs, offer.start.kind))
+                    })
+            {
                 return true;
             }
             moqt.cancel_request(*id);
@@ -369,87 +416,114 @@ impl Discovery {
     }
 }
 
+impl Interest {
+    fn revoke_offers(
+        &mut self,
+        moqt: &mut MoqtSessionEngine,
+        offers: &mut Offers,
+        publication: &PublicationKey,
+    ) {
+        let InterestKind::Tracks(tracks) = &mut self.kind else {
+            unreachable!("track offer without a track interest")
+        };
+        self.candidates.remove(publication);
+        self.revoked.insert(publication.clone());
+        tracks.retain_preparing(&self.candidates);
+        offers.withdraw(moqt, tracks.request.request_id, Some(&self.candidates));
+    }
+}
+
 impl SessionBindings {
     // Re-check the exact publication before registration and again at commit.
     // No source acquisition is allowed. A missing publication stays passive.
     pub(super) fn watch_tracks(
         &mut self,
         moqt: &mut MoqtSessionEngine,
-        scope: &AuthorizedInterest,
         tracks: &mut TrackInterest,
-        current: Observation,
+        candidates: &Candidates,
     ) -> bool {
         let parent = tracks.request.request_id;
-        tracks.stop_preparing();
-        tracks.seen.retain(|_, (lifetime, _)| lifetime.is_active());
-        tracks.current =
-            current.filter(|p| p.lifetime.is_active() && !p.is_published_by(&self.session_id));
-        self.discovery
-            .offers
-            .withdraw(moqt, parent, tracks.current.as_ref().map(|s| &s.key));
-        let Some(source) = &tracks.current else {
-            return true;
-        };
-        let Some(state) = source.tracks.current() else {
-            return true;
-        };
-        let previous = tracks.seen.get(&source.key);
-        if previous.is_none() && tracks.seen.len() >= MAX_NAMESPACE_REQUESTS {
-            return false; // Never forget a still-live generation and re-offer it.
-        }
-        let children: Vec<_> = [Kind::Catalog, Kind::Video, Kind::Audio]
-            .into_iter()
-            .filter(|kind| {
-                available(state.codecs, *kind)
-                    && previous.is_none_or(|(_, seen)| !seen.contains(kind))
-            })
-            .filter_map(|kind| Some((kind, tracks.authorize(&self.auth, scope, kind)?)))
-            .collect();
-        if children.is_empty() {
-            return true;
-        }
+        tracks.retain_preparing(candidates);
         let offers = &mut self.discovery.offers;
-        if offers.full() || offers.preparing.len() >= MAX_DERIVED_SUBSCRIPTIONS {
-            for (kind, _) in children {
-                if !moqt.send_publish_skipped(parent, &tracks.name(kind)) {
-                    return false;
+        offers.withdraw(moqt, parent, Some(candidates));
+        for (key, candidate) in candidates {
+            let Some(codecs) = candidate.offer_codecs(&self.session_id) else {
+                continue;
+            };
+            let previous = tracks.generations.get(key);
+            let children: Vec<_> = [Kind::Catalog, Kind::Video, Kind::Audio]
+                .into_iter()
+                .filter(|kind| available(codecs, *kind) && previous.is_none_or(|g| !g.known(*kind)))
+                .filter_map(|kind| Some((kind, tracks.authorize(&self.auth, candidate, kind)?)))
+                .collect();
+            if children.is_empty() {
+                continue;
+            }
+            // Reserve space before registration. A later prefix change must
+            // not evict a live generation and cause a repeat offer or skip.
+            if previous.is_none() && tracks.generations.len() >= MAX_DISCOVERY_CANDIDATES {
+                return false;
+            }
+            let generation = tracks
+                .generations
+                .entry(key.clone())
+                .or_insert_with(|| Generation {
+                    lifetime: candidate.source.lifetime.clone(),
+                    seen: HashSet::new(),
+                    preparing: None,
+                });
+            if let Some(preparing) = &mut generation.preparing {
+                // Newly available tracks can share this generation's in-flight
+                // registration. Other generations keep their own task and cursor.
+                preparing.children.extend(children);
+                continue;
+            }
+            if offers.full() || offers.preparing.len() >= MAX_DERIVED_SUBSCRIPTIONS {
+                for (kind, grant) in children {
+                    if grant.is_expired() || !generation.lifetime.is_active() {
+                        continue;
+                    }
+                    if !moqt.send_publish_skipped(parent, &candidate.name(kind)) {
+                        return false;
+                    }
+                    generation.seen.insert(kind);
                 }
-                tracks.mark(kind);
+                continue;
             }
-            return true;
-        }
 
-        let publication = source.key.clone();
-        let namespace = scope.namespace.clone();
-        let mut request = SubscribeRequest::same_publication(
-            PlayProtocol::MoQ,
-            publication.clone(),
-            play_intent(scope.stream.clone()).options,
-        );
-        request.endpoint = EndpointInfo::new(scope.meta.session_id.clone(), scope.meta.peer_addr);
-        request.attributes = scope.grant.attributes.clone();
-        let center = self.center.clone();
-        let playback = self.playback.clone();
-        let timelines = self.timelines.clone();
-        let deadline = children
-            .iter()
-            .filter_map(|(_, g)| g.expires_at)
-            .fold(Instant::now() + OFFER_TIMEOUT, Instant::min);
-        tracks.preparing = Some(offers.preparing.spawn(async move {
-            let timeline = tokio::time::timeout_at(
-                deadline,
-                register_reader(&playback, &center, request, &timelines, &namespace),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok);
-            PreparedOffers {
-                parent,
-                publication,
-                children,
-                timeline,
-            }
-        }));
+            let publication = key.clone();
+            let namespace = candidate.namespace.clone();
+            let mut request = SubscribeRequest::same_publication(
+                PlayProtocol::MoQ,
+                publication.clone(),
+                play_intent(publication.stream_id.clone()).options,
+            );
+            request.endpoint =
+                EndpointInfo::new(candidate.meta.session_id.clone(), candidate.meta.peer_addr);
+            request.attributes = candidate.grant.attributes.clone();
+            let center = self.center.clone();
+            let playback = self.playback.clone();
+            let timelines = self.timelines.clone();
+            let deadline = children
+                .iter()
+                .filter_map(|(_, g)| g.expires_at)
+                .fold(Instant::now() + OFFER_TIMEOUT, Instant::min);
+            let task = offers.preparing.spawn(async move {
+                let timeline = tokio::time::timeout_at(
+                    deadline,
+                    register_reader(&playback, &center, request, &timelines, &namespace),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                PreparedOffers {
+                    parent,
+                    publication,
+                    timeline,
+                }
+            });
+            generation.preparing = Some(Preparation { task, children });
+        }
         true
     }
 
@@ -473,7 +547,6 @@ impl SessionBindings {
         let PreparedOffers {
             parent,
             publication,
-            children,
             timeline,
         } = prepared;
         let Some(interest) = self.discovery.interests.get_mut(&parent) else {
@@ -482,43 +555,56 @@ impl SessionBindings {
         let InterestKind::Tracks(tracks) = &mut interest.kind else {
             return;
         };
-        if !tracks.preparing.as_ref().is_some_and(|p| p.id() == task) {
+        let Some(Preparation { children, .. }) = tracks
+            .generations
+            .get_mut(&publication)
+            .and_then(|g| g.preparing.take_if(|p| p.task.id() == task))
+        else {
             return; // The active prefix, policy or generation has changed.
-        }
-        tracks.preparing = None;
+        };
         let scope = &mut interest.scope;
         if !moqt.peer_request_active(parent) || !scope.renew(&self.auth) {
             self.discovery.finish(moqt, parent);
             return;
         }
-        let Some(source) = tracks.current.as_ref().filter(|p| {
-            p.key == publication && p.lifetime.is_active() && !p.is_published_by(&self.session_id)
-        }) else {
-            return;
-        };
-        let Some(state) = source.tracks.current() else {
+        let Some(candidate) = interest.candidates.get_mut(&publication) else {
             return;
         };
         let offers = &mut self.discovery.offers;
+        if !candidate.renew(scope, &self.auth) {
+            interest.revoke_offers(moqt, offers, &publication);
+            return;
+        }
+        let Some(codecs) = candidate.offer_codecs(&self.session_id) else {
+            return;
+        };
         for (kind, mut grant) in children {
-            if !available(state.codecs, kind) || grant.is_expired() {
+            if !available(codecs, kind) || grant.is_expired() {
                 continue;
             }
-            let Some(fresh) = tracks.authorize(&self.auth, scope, kind) else {
+            let Some(fresh) = tracks.authorize(&self.auth, candidate, kind) else {
                 continue;
             };
             restrict_expiry(&mut grant, &fresh);
-            tracks.mark(kind);
+            if grant.is_expired() || !candidate.source.lifetime.is_active() {
+                continue;
+            }
+            tracks
+                .generations
+                .get_mut(&publication)
+                .expect("preparation owner")
+                .seen
+                .insert(kind);
             let published = timeline
                 .as_ref()
                 .filter(|t| t.publication() == &publication && !offers.full())
                 .and_then(|timeline| {
                     tracks
-                        .issue(moqt, kind, timeline)
+                        .issue(moqt, candidate.name(kind), kind, timeline)
                         .map(|start| (timeline, start))
                 });
             let Some((timeline, start)) = published else {
-                if !moqt.send_publish_skipped(parent, &tracks.name(kind)) {
+                if !moqt.send_publish_skipped(parent, &candidate.name(kind)) {
                     self.discovery.finish(moqt, parent);
                     return;
                 }
@@ -574,13 +660,15 @@ impl SessionBindings {
         let InterestKind::Tracks(tracks) = &interest.kind else {
             unreachable!()
         };
-        if !tracks.current.as_ref().is_some_and(|s| {
-            s.key == *reader.timeline.publication()
-                && s.lifetime.is_active()
-                && s.tracks
-                    .current()
-                    .is_some_and(|state| available(state.codecs, start.kind))
-        }) {
+        let publication = reader.timeline.publication();
+        let Some(candidate) = interest.candidates.get_mut(publication) else {
+            finish(moqt, PublishDoneCode::TrackEnded);
+            return;
+        };
+        if !candidate
+            .offer_codecs(&self.session_id)
+            .is_some_and(|codecs| available(codecs, start.kind))
+        {
             finish(moqt, PublishDoneCode::TrackEnded);
             return;
         }
@@ -589,10 +677,15 @@ impl SessionBindings {
             self.discovery.finish(moqt, parent);
             return;
         }
+        if !candidate.renew(&interest.scope, &self.auth) {
+            finish(moqt, PublishDoneCode::Unauthorized);
+            interest.revoke_offers(moqt, &mut self.discovery.offers, publication);
+            return;
+        }
         // A parent PAUSED update affects only future PUBLISHes. The
         // acknowledgment still commits the original live and Fill selections.
         let Some(grant) =
-            tracks.authorize_settings(&self.auth, &interest.scope, start.kind, start.settings)
+            tracks.authorize_settings(&self.auth, candidate, start.kind, start.settings)
         else {
             finish(moqt, PublishDoneCode::Unauthorized);
             return;

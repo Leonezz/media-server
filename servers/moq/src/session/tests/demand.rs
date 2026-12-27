@@ -149,20 +149,46 @@ async fn denied_unknown_and_historical_requests_do_not_start_a_source() {
 }
 
 #[tokio::test]
-async fn exact_namespace_discovery_never_acquires_or_retains_a_demand_source() {
-    use moq_formats::transport::messages::SubscribeNamespaceRequest;
+async fn discovery_never_starts_or_retains_a_demand_source_for_an_absent_stream() {
+    use moq_formats::transport::messages::{SubscribeNamespaceRequest, SubscribeTracksRequest};
 
     let (source, mut session) = Source::session(AdmissionService::local_development()).await;
-    let (reply, actions) = session
-        .request(Message::SubscribeNamespace(SubscribeNamespaceRequest {
-            request_id: RequestId(0),
-            namespace_prefix: TrackNamespace::from_yams_stream("live", "a"),
-            parameters: vec![],
-        }))
-        .await;
-    assert!(matches!(reply, Message::RequestOk(_)) && actions.is_empty());
-    source.check(0, 0, false);
+    for (index, parts) in [
+        &[][..],
+        &[TrackNamespace::YAMS_PREFIX],
+        &[TrackNamespace::YAMS_PREFIX, "live"],
+        &[TrackNamespace::YAMS_PREFIX, "live", "a"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let namespace_prefix = TrackNamespace::new(
+            parts
+                .iter()
+                .map(|part| Bytes::copy_from_slice(part.as_bytes()))
+                .collect(),
+        )
+        .unwrap();
+        let id = index as u64 * 4;
+        for request in [
+            Message::SubscribeNamespace(SubscribeNamespaceRequest {
+                request_id: RequestId(id),
+                namespace_prefix: namespace_prefix.clone(),
+                parameters: vec![],
+            }),
+            Message::SubscribeTracks(SubscribeTracksRequest {
+                request_id: RequestId(id + 2),
+                namespace_prefix,
+                parameters: vec![],
+            }),
+        ] {
+            let (reply, actions) = session.request(request).await;
+            assert!(matches!(reply, Message::RequestOk(_)) && actions.is_empty());
+            source.check(0, 0, false);
+        }
+    }
     session.bindings.close().await;
+    source.check(0, 0, false);
 }
 
 #[tokio::test(start_paused = true)]

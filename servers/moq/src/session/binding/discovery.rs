@@ -1,8 +1,8 @@
-//! Exact, independently authorized namespace interests. A center notification
+//! Independently authorized namespace prefix interests. A center notification
 //! is only a wakeup. The session always commits a fresh generation snapshot.
 mod offers;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use offers::{Offers, Progress, TrackInterest};
 
@@ -14,36 +14,36 @@ use moq_proto::moqt_engine::{DiscoveryEvent, MoqtSessionEngine, MoqtSessionEvent
 use server_utils::auth::{AdmissionService, Grant, MoqOperation, RequestMeta};
 use stream_center::{
     errors::StreamCenterResult,
-    events::{PrimaryCodecs, PublicationObservation},
-    stream_center::{PublicationListener, StreamCenterHandle},
+    events::{PrimaryCodecs, PublicationObservation, PublicationTracks},
+    stream_center::{PublicationListener, PublicationSelector, StreamCenterHandle},
 };
 use stream_types::{PublicationKey, StreamIdentifier};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use yams_diagnostics::log_task_exit;
 
 use super::{
-    Admission, Prepared, Rejection, RequestResult, SessionBindings, admission::play_intent,
+    Admission, Rejection, RequestResult, SessionBindings,
+    admission::{Target, play_intent},
     restrict_expiry,
 };
 use crate::session::MAX_NAMESPACE_REQUESTS;
 
-type Observation = Option<PublicationObservation>;
-type Watched = (RequestId, StreamCenterResult<Observation>);
+// The wire engine caps outstanding announcements at 1024 per session. Limit
+// both namespace and track discovery before copying or authorizing candidates.
+pub(super) const MAX_DISCOVERY_CANDIDATES: usize = 32;
+type Snapshot = Vec<PublicationObservation>;
+type Watched = (RequestId, StreamCenterResult<Snapshot>);
+type Candidates = HashMap<PublicationKey, Candidate>;
 
 enum InterestKind {
-    Namespaces(Observation),
+    Namespaces,
     Tracks(Box<TrackInterest>),
-}
-
-enum Watch {
-    Namespace,
-    Tracks(Option<PrimaryCodecs>),
 }
 
 pub(super) struct AuthorizedInterest {
     pub(super) namespace: TrackNamespace,
     pub(super) grant: Grant,
-    stream: StreamIdentifier,
+    target: Target,
     meta: RequestMeta,
 }
 
@@ -61,29 +61,115 @@ impl AuthorizedInterest {
         if self.grant.is_expired() {
             return false;
         }
-        let Ok(fresh) =
-            auth.reauthorize_moq_play(&self.meta, &play_intent(self.stream.clone()), &self.grant)
-        else {
-            return false;
+        let fresh = match &self.target {
+            Target::Stream(id) => {
+                auth.reauthorize_moq_play(&self.meta, &play_intent(id.clone()), &self.grant)
+            }
+            Target::Prefix(prefix) => {
+                auth.reauthorize_moq_discovery(&self.meta, prefix, &self.grant)
+            }
         };
-        if fresh.subject != self.grant.subject
-            || fresh.attributes != self.grant.attributes
-            || fresh.is_expired()
-        {
+        let Ok(fresh) = fresh else { return false };
+        restrict_expiry(&mut self.grant, &fresh);
+        !self.grant.is_expired()
+    }
+
+    fn candidate_grant(&self, auth: &AdmissionService, id: &StreamIdentifier) -> Option<Grant> {
+        let grant = match &self.target {
+            Target::Stream(stream) if stream == id => self.grant.clone(),
+            Target::Stream(_) => return None,
+            Target::Prefix(_) => auth
+                .authorize_moq_candidate(&self.meta, &play_intent(id.clone()), &self.grant)
+                .ok()?,
+        };
+        (!grant.is_expired()).then_some(grant)
+    }
+}
+
+// Never use a parent's prefix as an exact PUBLISH target, or its grant to
+// authorize a child. This is also the only set of names visible to the peer.
+struct Candidate {
+    source: PublicationObservation,
+    namespace: TrackNamespace,
+    meta: RequestMeta,
+    grant: Grant,
+}
+
+impl Candidate {
+    fn new(
+        source: PublicationObservation,
+        scope: &AuthorizedInterest,
+        auth: &AdmissionService,
+    ) -> Option<Self> {
+        let id = &source.key.stream_id;
+        let grant = scope.candidate_grant(auth, id)?;
+        let namespace = TrackNamespace::from_yams_stream(id.app(), id.stream_name());
+        let mut meta = scope.meta.clone();
+        meta.moq.as_mut()?.namespace = Target::Stream(id.clone()).namespace();
+        Some(Self {
+            source,
+            namespace,
+            meta,
+            grant,
+        })
+    }
+
+    fn renew(&mut self, scope: &AuthorizedInterest, auth: &AdmissionService) -> bool {
+        if self.grant.is_expired() || !self.source.lifetime.is_active() {
             return false;
         }
+        let Some(fresh) = scope.candidate_grant(auth, &self.source.key.stream_id) else {
+            return false;
+        };
         restrict_expiry(&mut self.grant, &fresh);
-        true
+        !self.grant.is_expired()
     }
 }
 
 struct Interest {
     scope: AuthorizedInterest,
     kind: InterestKind,
+    candidates: Candidates,
+    // A sibling's arrival must not renew an expired grant for the same source.
+    revoked: HashSet<PublicationKey>,
     listener: PublicationListener,
-    // No waiter during an authorized move to a new name. A result from the
-    // old task may already be queued when the application handles the update.
+    // No waiter during an authorized move. A result from the previous
+    // task may already be queued when an update is accepted.
     waiter: Option<AbortHandle>,
+}
+
+impl Interest {
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.candidates
+            .values()
+            .filter_map(|s| s.grant.expires_at)
+            .chain(self.scope.grant.expires_at)
+            .min()
+    }
+
+    fn expire_candidates(
+        &mut self,
+        id: RequestId,
+        moqt: &mut MoqtSessionEngine,
+        offers: &mut Offers,
+    ) -> bool {
+        let mut ok = true;
+        self.candidates.retain(|key, c| {
+            if !c.grant.is_expired() {
+                return true;
+            }
+            self.revoked.insert(key.clone());
+            if matches!(self.kind, InterestKind::Namespaces) {
+                ok &= moqt.send_namespace_done(id, &c.namespace);
+            }
+            false
+        });
+        if let InterestKind::Tracks(tracks) = &mut self.kind {
+            tracks.retain_preparing(&self.candidates);
+            offers.withdraw(moqt, id, Some(&self.candidates));
+        }
+        ok
+    }
 }
 
 #[derive(Default)]
@@ -99,44 +185,56 @@ pub(in crate::session) enum Change {
     Expired,
 }
 
-// The owner has armed the listener before this future is scheduled. Recheck
-// the registry to cover an arrival between admission and this handoff.
-async fn changed(
-    center: StreamCenterHandle,
-    stream: StreamIdentifier,
-    previous: Option<PublicationKey>,
-    watch: Watch,
-    arrival: impl Future<Output = StreamCenterResult<()>>,
-) -> StreamCenterResult<Observation> {
-    let current = center
-        .observe_publication(&stream)
-        .await?
-        .filter(|p| p.lifetime.is_active());
-    if current.as_ref().map(|p| &p.key) != previous.as_ref() {
-        return Ok(current);
-    }
-    if let Some(source) = current {
-        // PublicationTracks::wait_for takes a fresh snapshot before it
-        // sleeps. A closed channel cannot subscribe to the replacement.
-        let changed_tracks = async {
-            if let Watch::Tracks(Some(codecs)) = &watch {
-                source
-                    .tracks
-                    .wait_for(|state| state.codecs != *codecs)
-                    .await;
+// One supervised task per parent. Watch the whole selected set for membership
+// changes, but never observe codec changes on streams the policy hid.
+#[derive(Default)]
+struct Watch {
+    keys: HashSet<PublicationKey>,
+    codecs: Vec<(PublicationTracks, PrimaryCodecs)>,
+}
+
+impl Watch {
+    async fn tracks_changed(&self) {
+        let mut changes: Vec<_> = self
+            .codecs
+            .iter()
+            .map(|(tracks, codecs)| Box::pin(tracks.wait_for(|state| state.codecs != *codecs)))
+            .collect();
+        std::future::poll_fn(|cx| {
+            if changes
+                .iter_mut()
+                .any(|change| change.as_mut().poll(cx).is_ready())
+            {
+                std::task::Poll::Ready(())
             } else {
-                std::future::pending::<()>().await;
+                std::task::Poll::Pending
             }
-        };
-        tokio::select! {
-            _ = source.lifetime.released() => {}
-            result = arrival => result?,
-            () = changed_tracks => return Ok(Some(source)),
-        }
-    } else {
-        arrival.await?;
+        })
+        .await
     }
-    center.observe_publication(&stream).await
+
+    async fn changed(
+        self,
+        center: StreamCenterHandle,
+        selector: PublicationSelector,
+        membership: impl Future<Output = StreamCenterResult<()>>,
+    ) -> StreamCenterResult<Snapshot> {
+        // Arm before reading the registry. Equality uses generation keys,
+        // not the iteration order of the center's map.
+        let current = center
+            .observe_publications(&selector, MAX_DISCOVERY_CANDIDATES)
+            .await?;
+        if current.len() != self.keys.len() || current.iter().any(|p| !self.keys.contains(&p.key)) {
+            return Ok(current);
+        }
+        tokio::select! {
+            result = membership => result?,
+            () = self.tracks_changed() => return Ok(current),
+        }
+        center
+            .observe_publications(&selector, MAX_DISCOVERY_CANDIDATES)
+            .await
+    }
 }
 
 impl Discovery {
@@ -154,10 +252,10 @@ impl Discovery {
         &mut self,
         center: &StreamCenterHandle,
         event: &DiscoveryEvent,
-        stream: &StreamIdentifier,
+        selector: &PublicationSelector,
     ) -> StreamCenterResult<Option<PublicationListener>> {
         let DiscoveryEvent::DiscoveryUpdated { request_id, .. } = event else {
-            return center.publication_listener(stream).map(Some);
+            return center.publication_changes(selector).map(Some);
         };
         let interest = self
             .interests
@@ -165,24 +263,11 @@ impl Discovery {
             .expect("validated update");
         // A failed update ends this request. After retargeting, nothing may
         // commit an old wakeup while the replacement snapshot is pending.
-        interest.listener.retarget(stream)?;
+        interest.listener.retarget_selector(selector)?;
         if let Some(waiter) = interest.waiter.take() {
             waiter.abort();
         }
         Ok(None)
-    }
-
-    // Policy-only changes reuse the committed state. A second asynchronous
-    // lookup could otherwise overwrite a more recent observation.
-    pub(super) fn refresh(&self, id: RequestId, stream: &StreamIdentifier) -> Option<Prepared> {
-        let interest = self.interests.get(&id)?;
-        if &interest.scope.stream != stream {
-            return None;
-        }
-        Some(Prepared::Observed(match &interest.kind {
-            InterestKind::Namespaces(announced) => announced.clone(),
-            InterestKind::Tracks(tracks) => tracks.current.clone(),
-        }))
     }
 
     pub(super) fn validate(
@@ -240,7 +325,7 @@ impl Discovery {
         let expiry = self
             .interests
             .values()
-            .filter_map(|i| i.scope.grant.expires_at)
+            .filter_map(Interest::deadline)
             .chain(self.offers.deadline())
             .min();
         tokio::select! {
@@ -271,16 +356,13 @@ impl SessionBindings {
         moqt: &mut MoqtSessionEngine,
         work: Admission,
         grant: Grant,
-        current: Observation,
-        mut listener: Option<PublicationListener>,
+        current: Snapshot,
+        listener: Option<PublicationListener>,
     ) -> RequestResult<()> {
         let (MoqtSessionEvent::Discovery(event), TokenScope::Play(_)) = (work.event, work.scope)
         else {
             unreachable!("authorized observation")
         };
-        // Decoded fields may share storage with a token-bearing frame.
-        let namespace =
-            TrackNamespace::from_yams_stream(work.stream.app(), work.stream.stream_name());
         let id = event.request_id();
         let accepted = match &event {
             DiscoveryEvent::SubscribeNamespaceRequested { .. }
@@ -294,50 +376,57 @@ impl SessionBindings {
             self.discovery.cancel(moqt, id);
             return Ok(());
         }
+        // Rebuild the canonical prefix. The input fields can share storage
+        // with credentials on the original request stream.
+        let namespace = TrackNamespace(
+            work.target
+                .namespace()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        );
         let scope = AuthorizedInterest {
             namespace,
-            stream: work.stream,
+            target: work.target,
             meta: work.meta,
             grant,
         };
-        let kind = match event {
-            DiscoveryEvent::SubscribeNamespaceRequested { .. } => InterestKind::Namespaces(None),
-            DiscoveryEvent::SubscribeTracksRequested { request, .. } => {
-                InterestKind::Tracks(Box::new(TrackInterest::new(request, &scope)))
-            }
+        let state = match event {
             DiscoveryEvent::DiscoveryUpdated { update, .. } => {
-                let old = self
+                let mut old = self
                     .discovery
                     .interests
                     .remove(&id)
                     .expect("validated discovery update");
-                if let Some(waiter) = old.waiter {
-                    waiter.abort();
+                // §9.5.2: the OK itself withdrew only those names that no
+                // longer match. The intersection still uses its earlier grant.
+                old.candidates
+                    .retain(|_, c| c.namespace.starts_with_prefix(&scope.namespace));
+                if let InterestKind::Tracks(tracks) = &mut old.kind {
+                    tracks.update(&scope, &update);
                 }
-                listener = Some(old.listener);
-                match old.kind {
-                    // §9.5.2: OK implicitly withdraws names outside the new prefix.
-                    InterestKind::Namespaces(announced) => InterestKind::Namespaces(
-                        (old.scope.namespace == scope.namespace)
-                            .then_some(announced)
-                            .flatten(),
-                    ),
-                    InterestKind::Tracks(mut tracks) => {
-                        tracks.update(&scope, &update);
-                        InterestKind::Tracks(tracks)
+                old.scope = scope;
+                old
+            }
+            initial => {
+                let kind = match initial {
+                    DiscoveryEvent::SubscribeNamespaceRequested { .. } => InterestKind::Namespaces,
+                    DiscoveryEvent::SubscribeTracksRequested { request, .. } => {
+                        InterestKind::Tracks(Box::new(TrackInterest::new(request, &scope)))
                     }
+                    _ => unreachable!("not an inbound discovery request"),
+                };
+                Interest {
+                    scope,
+                    kind,
+                    candidates: Candidates::new(),
+                    revoked: HashSet::new(),
+                    listener: listener.expect("reserved before registry lookup"),
+                    waiter: None,
                 }
             }
-            _ => unreachable!(),
         };
-        self.watch_interest(
-            moqt,
-            id,
-            scope,
-            kind,
-            current,
-            listener.expect("reserved before registry lookup"),
-        );
+        self.watch_interest(moqt, id, state, current);
         Ok(())
     }
 
@@ -349,12 +438,14 @@ impl SessionBindings {
         let (task, (id, result)) = match change {
             Change::Offers(progress) => return self.on_progress(moqt, progress),
             Change::Expired => {
-                let expired: Vec<_> = self
-                    .discovery
-                    .interests
-                    .iter()
-                    .filter_map(|(id, state)| state.scope.grant.is_expired().then_some(*id))
-                    .collect();
+                let mut expired = Vec::new();
+                for (&id, state) in &mut self.discovery.interests {
+                    if state.scope.grant.is_expired()
+                        || !state.expire_candidates(id, moqt, &mut self.discovery.offers)
+                    {
+                        expired.push(id);
+                    }
+                }
                 for id in expired {
                     self.discovery.finish(moqt, id);
                 }
@@ -386,69 +477,82 @@ impl SessionBindings {
         };
         if !moqt.peer_request_active(id)
             || state.scope.grant.is_expired()
-            || (current.is_some() && !state.scope.renew(&self.auth))
+            || (!current.is_empty() && !state.scope.renew(&self.auth))
         {
             self.discovery.finish(moqt, id);
             return;
         }
-        self.watch_interest(moqt, id, state.scope, state.kind, current, state.listener);
+        self.watch_interest(moqt, id, state, current);
     }
 
     fn watch_interest(
         &mut self,
         moqt: &mut MoqtSessionEngine,
         id: RequestId,
-        scope: AuthorizedInterest,
-        mut kind: InterestKind,
-        current: Observation,
-        listener: PublicationListener,
+        mut state: Interest,
+        current: Snapshot,
     ) {
-        let current = current.filter(|p| p.lifetime.is_active());
-        let key = current.as_ref().map(|p| p.key.clone());
-        let watch = match &mut kind {
-            InterestKind::Namespaces(previous) => {
-                if previous.as_ref().map(|p| &p.key) != key.as_ref() {
-                    if (previous.is_some() && !moqt.send_namespace_done(id, &scope.namespace))
-                        || (key.is_some() && !moqt.send_namespace(id, &scope.namespace, vec![]))
-                    {
-                        self.discovery.finish(moqt, id);
-                        return;
-                    }
-                    *previous = current;
-                }
-                Watch::Namespace
+        let mut watch = Watch::default();
+        let mut candidates = Candidates::new();
+        for source in current
+            .into_iter()
+            .filter(|source| source.lifetime.is_active())
+        {
+            let key = &source.key;
+            watch.keys.insert(key.clone());
+            if state.revoked.contains(key) {
+                continue;
             }
-            InterestKind::Tracks(tracks) => {
-                let codecs = current
-                    .as_ref()
-                    .and_then(|p| p.tracks.current())
-                    .map(|s| s.codecs);
-                if !self.watch_tracks(moqt, &scope, tracks, current) {
-                    self.discovery.finish(moqt, id);
-                    return;
+            let Some(mut member) = Candidate::new(source, &state.scope, &self.auth) else {
+                continue;
+            };
+            let key = &member.source.key;
+            if let Some(old) = state.candidates.get(key) {
+                restrict_expiry(&mut member.grant, &old.grant);
+                if member.grant.is_expired() {
+                    state.revoked.insert(key.clone());
+                    continue;
                 }
-                Watch::Tracks(codecs)
             }
+            if matches!(state.kind, InterestKind::Tracks(_))
+                && !member.source.is_published_by(&self.session_id)
+                && let Some(info) = member.source.tracks.current()
+            {
+                watch
+                    .codecs
+                    .push((member.source.tracks.clone(), info.codecs));
+            }
+            candidates.insert(key.clone(), member);
+        }
+        state.revoked.retain(|key| watch.keys.contains(key));
+        let committed = match &mut state.kind {
+            InterestKind::Namespaces => {
+                let old = &state.candidates;
+                // On a same-name restart, always withdraw the old generation
+                // before announcing the replacement on this request stream.
+                old.iter().all(|(key, item)| {
+                    candidates.contains_key(key) || moqt.send_namespace_done(id, &item.namespace)
+                }) && candidates.iter().all(|(key, item)| {
+                    old.contains_key(key) || moqt.send_namespace(id, &item.namespace, vec![])
+                })
+            }
+            InterestKind::Tracks(tracks) => self.watch_tracks(moqt, tracks, &candidates),
         };
-        let next = changed(
+        if !committed {
+            self.discovery.finish(moqt, id);
+            return;
+        }
+        state.candidates = candidates;
+        let next = watch.changed(
             self.center.clone(),
-            scope.stream.clone(),
-            key,
-            watch,
-            listener.notified(),
+            state.scope.target.selector(),
+            state.listener.notified(),
         );
-        let waiter = self
-            .discovery
-            .waiters
-            .spawn(async move { (id, next.await) });
-        self.discovery.interests.insert(
-            id,
-            Interest {
-                scope,
-                kind,
-                listener,
-                waiter: Some(waiter),
-            },
+        state.waiter = Some(
+            self.discovery
+                .waiters
+                .spawn(async move { (id, next.await) }),
         );
+        self.discovery.interests.insert(id, state);
     }
 }

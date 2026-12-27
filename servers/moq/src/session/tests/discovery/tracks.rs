@@ -4,9 +4,25 @@ use moq_formats::transport::messages::{
 };
 
 fn tracks(id: u64, name: &str, parameters: Vec<MessageParameter>) -> Message {
+    tracks_under(
+        id,
+        TrackNamespace::from_yams_stream("live", name),
+        parameters,
+    )
+}
+
+fn app_prefix() -> TrackNamespace {
+    tuple(&[TrackNamespace::YAMS_PREFIX, "live"])
+}
+
+fn tracks_under(
+    id: u64,
+    namespace_prefix: TrackNamespace,
+    parameters: Vec<MessageParameter>,
+) -> Message {
     Message::SubscribeTracks(SubscribeTracksRequest {
         request_id: RequestId(id),
-        namespace_prefix: TrackNamespace::from_yams_stream("live", name),
+        namespace_prefix,
         parameters,
     })
 }
@@ -20,6 +36,11 @@ fn live() -> Vec<MessageParameter> {
 
 async fn source_with_video(session: &Session, name: &str) -> Publication {
     let publisher = publish_source(session, name).await;
+    seed_video(&publisher).await;
+    publisher
+}
+
+async fn seed_video(publisher: &Publication) {
     publisher.send(vp8(10, b"before")).await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(2),
@@ -30,7 +51,6 @@ async fn source_with_video(session: &Session, name: &str) -> Publication {
     .await
     .unwrap()
     .unwrap();
-    publisher
 }
 
 fn offered_stream(id: RequestId) -> StreamId {
@@ -42,34 +62,61 @@ async fn offers(session: &mut Session, count: usize) -> Vec<PublishRequest> {
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut requests = Vec::new();
         while requests.len() < count {
-            for action in notifications(session, 1).await {
-                match action {
-                    Action::OpenBiRequestStream {
-                        request_id,
-                        initial_bytes,
-                    } => {
-                        let Message::Publish(offer) = Message::decode_exact(initial_bytes).unwrap()
-                        else {
-                            panic!("expected PUBLISH")
-                        };
-                        assert_eq!(request_id, offer.request_id);
-                        session
-                            .engine
-                            .register_opened_bi_stream(request_id, offered_stream(request_id));
-                        requests.push(offer);
-                    }
-                    Action::ResetStream { .. }
-                    | Action::StopSending { .. }
-                    | Action::SetStreamPriority { .. } => {}
-                    other => panic!("unexpected offer action {other:?}"),
-                }
-            }
+            let actions = notifications(session, 1).await;
+            requests.extend(open_offers(session, actions));
         }
         assert_eq!(requests.len(), count);
         requests
     })
     .await
     .expect("missing derived PUBLISH")
+}
+
+fn open_offers(session: &mut Session, actions: Vec<Action>) -> Vec<PublishRequest> {
+    let mut requests = Vec::new();
+    for action in actions {
+        match action {
+            Action::OpenBiRequestStream {
+                request_id,
+                initial_bytes,
+            } => {
+                let Message::Publish(offer) = Message::decode_exact(initial_bytes).unwrap() else {
+                    panic!("expected PUBLISH")
+                };
+                assert_eq!(request_id, offer.request_id);
+                session
+                    .engine
+                    .register_opened_bi_stream(request_id, offered_stream(request_id));
+                requests.push(offer);
+            }
+            Action::ResetStream { .. }
+            | Action::StopSending { .. }
+            | Action::SetStreamPriority { .. } => {}
+            other => panic!("unexpected offer action {other:?}"),
+        }
+    }
+    requests
+}
+
+fn child(requests: &[PublishRequest], stream: &str, name: &str) -> RequestId {
+    requests
+        .iter()
+        .find(|r| r.track == track(stream, name))
+        .unwrap()
+        .request_id
+}
+
+async fn update_prefix(session: &mut Session, id: u64, namespace: TrackNamespace) -> Vec<Action> {
+    let (reply, actions) = session
+        .exchange(
+            Instant::now(),
+            request_stream(RequestId(0)),
+            change(id, vec![MessageParameter::TrackNamespacePrefix(namespace)]),
+            false,
+        )
+        .await;
+    assert!(matches!(reply, Message::RequestOk(_)), "{reply:?}");
+    actions
 }
 
 fn parent(request: &PublishRequest) -> RequestId {
@@ -119,6 +166,155 @@ async fn subscribe_interest(session: &mut Session, request: Message) {
     let (reply, actions) = session.request(request).await;
     assert!(matches!(reply, Message::RequestOk(_)), "{reply:?}");
     assert!(actions.is_empty(), "{actions:?}");
+}
+
+#[tokio::test]
+async fn prefix_updates_preserve_only_intersecting_preparations_and_pending_offers() {
+    let mut session = Session::new().await;
+    let a = source_with_video(&session, "a").await;
+    let b = source_with_video(&session, "b").await;
+    subscribe_interest(&mut session, tracks_under(0, app_prefix(), vec![])).await;
+
+    // Both registrations have finished, but neither completion has committed.
+    // Going away and back must preserve B and replace only A's task.
+    let mut ready = Vec::new();
+    for _ in 0..2 {
+        ready.push(
+            tokio::time::timeout(Duration::from_secs(2), session.bindings.drivers().2.next())
+                .await
+                .unwrap(),
+        );
+    }
+    let exact_b = TrackNamespace::from_yams_stream("live", "b");
+    assert!(
+        update_prefix(&mut session, 2, exact_b.clone())
+            .await
+            .is_empty()
+    );
+    assert!(
+        update_prefix(&mut session, 4, app_prefix())
+            .await
+            .is_empty()
+    );
+    for change in ready {
+        session.bindings.on_discovery(&mut session.engine, change);
+    }
+    let actions = session.engine.poll().actions;
+    let kept = open_offers(&mut session, actions);
+    assert_eq!(kept.len(), 2);
+    let b_video = child(&kept, "b", "video");
+    let b_catalog = child(&kept, "b", FullTrackName::CATALOG_TRACK_NAME);
+    let added = offers(&mut session, 2).await;
+    let a_video = child(&added, "a", "video");
+    let a_catalog = child(&added, "a", FullTrackName::CATALOG_TRACK_NAME);
+    assert!(kept.iter().chain(&added).all(|r| parent(r) == RequestId(0)));
+
+    respond(&mut session, a_video, true).await;
+    let withdrawn = update_prefix(&mut session, 6, exact_b).await;
+    assert_eq!(withdrawn.len(), 2);
+    assert!(withdrawn.iter().all(|a| matches!(a,
+        Action::ResetStream { stream_id, .. } | Action::StopSending { stream_id, .. }
+        if *stream_id == offered_stream(a_catalog))));
+    assert!(respond(&mut session, a_catalog, true).await.is_empty());
+    respond(&mut session, b_video, true).await;
+    assert_eq!(session.bindings.derived_readers().count(), 2);
+
+    // A's already sent names stay suppressed on re-entry. A later audio
+    // announcement is a new name and must not cause B to be re-offered.
+    assert!(
+        update_prefix(&mut session, 8, app_prefix())
+            .await
+            .is_empty()
+    );
+    a.send(audio::audio(codec_common::audio::AudioCodecCommon::OPUS))
+        .await
+        .unwrap();
+    let audio = offers(&mut session, 1).await.pop().unwrap();
+    assert_eq!(audio.track, track("a", "audio"));
+    cancel(&mut session, 0).await;
+    let cancelled = session.engine.poll().actions;
+    for id in [b_catalog, audio.request_id] {
+        assert!(
+            cancelled
+                .iter()
+                .any(|a| matches!(a, Action::ResetStream { stream_id, .. }
+            if *stream_id == offered_stream(id)))
+        );
+        assert!(respond(&mut session, id, true).await.is_empty());
+    }
+    assert_eq!(session.bindings.derived_readers().count(), 2);
+    session.bindings.close().await;
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn prefix_withdraws_one_generation_and_ignores_its_queued_ok_after_republish() {
+    let mut session = Session::new().await;
+    let first = source_with_video(&session, "a").await;
+    let other = publish_in(&session, "archive", "a").await;
+    seed_video(&other).await;
+    subscribe_interest(&mut session, tracks_under(0, tuple(&[]), vec![])).await;
+    let requests = offers(&mut session, 4).await;
+    let stale = child(&requests, "a", "video");
+    let catalog = child(&requests, "a", FullTrackName::CATALOG_TRACK_NAME);
+    let sibling = requests
+        .iter()
+        .find(|r| r.track == FullTrackName::new(tuple(&["yams", "archive", "a"]), "video"))
+        .unwrap()
+        .request_id;
+    session.engine.handle_bi_stream_data(
+        offered_stream(stale),
+        &Message::RequestOk(RequestOkMessage::default())
+            .encode_to_bytes()
+            .unwrap(),
+        false,
+    );
+    let mut late = session.engine.poll().events;
+    assert!(
+        matches!(late.as_slice(), [MoqtSessionEvent::PublishAccepted { request_id, .. }] if *request_id == stale)
+    );
+    first.close().await.unwrap();
+    let replacement = source_with_video(&session, "a").await;
+    let withdrawn = notifications(&mut session, 4).await;
+    assert_eq!(withdrawn.len(), 4);
+    for id in [stale, catalog] {
+        assert!(
+            withdrawn
+                .iter()
+                .any(|a| matches!(a, Action::ResetStream {stream_id, ..}
+            if *stream_id == offered_stream(id)))
+        );
+    }
+    let fresh = offers(&mut session, 2).await;
+    let current = child(&fresh, "a", "video");
+    assert_ne!(current, stale);
+    // The engine may reuse a retired alias for that same full track name.
+    // The old request id must never bind it to the replacement generation.
+    assert!(fresh.iter().all(|r| requests.iter().all(|old| {
+        old.request_id != r.request_id && (old.track_alias != r.track_alias || old.track == r.track)
+    })));
+    session
+        .bindings
+        .handle_event(&mut session.engine, Instant::now(), late.pop().unwrap())
+        .await;
+    assert!(session.engine.poll().actions.is_empty());
+    assert_eq!(session.bindings.derived_readers().count(), 0);
+    respond(&mut session, current, true).await;
+    respond(&mut session, sibling, true).await;
+    for publication in [&other, &replacement] {
+        assert_eq!(
+            session
+                .bindings
+                .derived_readers()
+                .filter(|r| r.timeline.publication() == publication.key())
+                .count(),
+            1
+        );
+    }
+    session.bindings.close().await;
+    replacement.close().await.unwrap();
+    other.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -353,6 +549,301 @@ async fn same_session_publisher_is_excluded_even_before_binding_commit() {
     assert_eq!(session.bindings.derived_readers().count(), 2);
     session.bindings.close().await;
     external.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn prefix_adds_new_tracks_to_the_same_registration_without_reflection_or_acquisition() {
+    let (demand, mut session) =
+        demand::Source::session(AdmissionService::local_development()).await;
+    let mut request = CenterPublish::new(
+        PublishProtocol::MoQ,
+        StreamIdentifier::new("live".into(), "self".into()).unwrap(),
+    );
+    request.endpoint.session_id = Some(session.bindings.session_id.clone());
+    let own = session.center.publish(request).await.unwrap();
+    let publisher = demand.publish(&session).await;
+    seed_video(&own).await;
+    seed_video(&publisher).await;
+    subscribe_interest(&mut session, tracks_under(0, app_prefix(), vec![])).await;
+    let ready = tokio::time::timeout(Duration::from_secs(2), session.bindings.drivers().2.next())
+        .await
+        .unwrap();
+    publisher
+        .send(audio::audio(codec_common::audio::AudioCodecCommon::OPUS))
+        .await
+        .unwrap();
+    let changed = tokio::time::timeout(Duration::from_secs(2), session.bindings.drivers().2.next())
+        .await
+        .unwrap();
+    session.bindings.on_discovery(&mut session.engine, changed);
+    assert!(session.engine.poll().actions.is_empty());
+    session.bindings.on_discovery(&mut session.engine, ready);
+    let actions = session.engine.poll().actions;
+    let requests = open_offers(&mut session, actions);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        session
+            .center
+            .describe(&own.key().stream_id)
+            .await
+            .unwrap()
+            .subscriber_count,
+        0
+    );
+    demand.check(0, 0, false);
+    for name in ["audio", "video", FullTrackName::CATALOG_TRACK_NAME] {
+        respond(&mut session, child(&requests, "a", name), true).await;
+        demand.check(0, 1, true);
+    }
+    session.bindings.close().await;
+    demand.check(0, 1, false);
+    publisher.close().await.unwrap();
+    own.close().await.unwrap();
+}
+
+#[derive(Debug, Default)]
+struct PrefixVideo {
+    revoke_a: AtomicBool,
+    a_lifetime: Option<Duration>,
+}
+
+impl AccessPolicy for PrefixVideo {
+    fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+        use server_utils::auth::MoqLocationFilter;
+        let target = input.meta.moq.as_ref().unwrap();
+        let mut approval = Approval::default();
+        let allowed = match input.action {
+            AuthAction::MoqDiscovery(prefix) => {
+                assert_eq!(prefix.namespace(), target.namespace);
+                target.namespace == ["yams", "live"]
+                    && target.operation == MoqOperation::SubscribeTracks
+            }
+            AuthAction::Play(play) => {
+                let name = play.stream.stream_name();
+                assert_eq!(target.namespace, ["yams", "live", name]);
+                match &target.operation {
+                    MoqOperation::SubscribeTracks => {
+                        if name == "a" {
+                            approval.expires_at =
+                                self.a_lifetime.map(|d| tokio::time::Instant::now() + d);
+                        }
+                        name != "hidden" && !(name == "a" && self.revoke_a.load(Ordering::SeqCst))
+                    }
+                    MoqOperation::Subscribe {
+                        track,
+                        filter: MoqLocationFilter::NextObject,
+                    } => {
+                        assert_ne!(name, "hidden");
+                        name != "no-track" && track == "video"
+                    }
+                    MoqOperation::Fill {
+                        track,
+                        filter: MoqLocationFilter::RelativeStart { groups: 1 },
+                    } => {
+                        assert_eq!(track, "video");
+                        assert_ne!(name, "no-track");
+                        name != "no-fill"
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        Ok(if allowed {
+            Decision::Allow(approval)
+        } else {
+            Decision::Deny
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefix_expiry_withdraws_only_one_candidate_and_never_extends_on_update() {
+    let policy = PrefixVideo {
+        a_lifetime: Some(Duration::from_secs(3)),
+        ..Default::default()
+    };
+    let mut session = Session::with_auth(
+        AdmissionService::new(Arc::new(admission::RequireNativeToken), Arc::new(policy)),
+        vec![],
+    )
+    .await;
+    let a = source_with_video(&session, "a").await;
+    let b = source_with_video(&session, "b").await;
+    subscribe_interest(&mut session, private_prefix()).await;
+    let requests = offers(&mut session, 2).await;
+    let expired = child(&requests, "a", "video");
+    let kept = child(&requests, "b", "video");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(
+        update_prefix(&mut session, 2, app_prefix())
+            .await
+            .is_empty()
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let changes = notifications(&mut session, 2).await;
+    assert_eq!(changes.len(), 2);
+    assert!(changes.iter().all(|a| matches!(a,
+        Action::ResetStream { stream_id, .. } | Action::StopSending { stream_id, .. }
+        if *stream_id == offered_stream(expired))));
+    assert!(respond(&mut session, expired, true).await.is_empty());
+    let actions = respond(&mut session, kept, true).await;
+    assert_eq!(fetched(&actions, kept).len(), 1);
+    let sibling = source_with_video(&session, "c").await;
+    let fresh = offers(&mut session, 1).await.pop().unwrap();
+    assert_eq!(fresh.track, track("c", "video"));
+    assert!(session.engine.peer_request_active(RequestId(0)));
+    assert_eq!(
+        session
+            .center
+            .describe(&a.key().stream_id)
+            .await
+            .unwrap()
+            .subscriber_count,
+        0
+    );
+    session.bindings.close().await;
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    sibling.close().await.unwrap();
+}
+
+fn private_prefix() -> Message {
+    let mut params = live();
+    params.push(token(b"\xffPRIVATE"));
+    tracks_under(0, app_prefix(), params)
+}
+
+#[tokio::test]
+async fn prefix_rechecks_the_exact_candidate_before_ok_without_revoking_siblings() {
+    let policy = Arc::new(PrefixVideo::default());
+    let mut session = Session::with_auth(
+        AdmissionService::new(Arc::new(admission::RequireNativeToken), policy.clone()),
+        vec![],
+    )
+    .await;
+    let a = source_with_video(&session, "a").await;
+    let b = source_with_video(&session, "b").await;
+    subscribe_interest(&mut session, private_prefix()).await;
+    let requests = offers(&mut session, 2).await;
+    let denied = child(&requests, "a", "video");
+    let allowed = child(&requests, "b", "video");
+    policy.revoke_a.store(true, Ordering::SeqCst);
+    let actions = respond(&mut session, denied, true).await;
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::OpenUniDataStream { fin: true, .. }))
+    );
+    assert_eq!(session.bindings.derived_readers().count(), 0);
+    let actions = respond(&mut session, allowed, true).await;
+    assert_eq!(fetched(&actions, allowed).len(), 1);
+    assert!(session.engine.peer_request_active(RequestId(0)));
+    assert_eq!(
+        session
+            .bindings
+            .derived_readers()
+            .next()
+            .unwrap()
+            .timeline
+            .publication(),
+        b.key()
+    );
+    session.bindings.close().await;
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefix_skips_only_authorized_tracks_and_encodes_the_relative_namespace() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    tokio::spawn(async move { center.run().await.unwrap() });
+    let timelines = Timelines::new(NonZeroUsize::MIN);
+    let mut session = Session::on_center(
+        handle,
+        timelines.clone(),
+        AdmissionService::new(
+            Arc::new(admission::RequireNativeToken),
+            Arc::new(PrefixVideo::default()),
+        ),
+        vec![],
+        Default::default(),
+    )
+    .await;
+    let first = source_with_video(&session, "a").await;
+    subscribe_interest(&mut session, private_prefix()).await;
+    let retained = offers(&mut session, 1).await.pop().unwrap();
+    assert_eq!(retained.track, track("a", "video"));
+    let mut other = Vec::new();
+    for name in ["hidden", "no-track", "no-fill", "b"] {
+        other.push(source_with_video(&session, name).await);
+    }
+    let actions = notifications(&mut session, 1).await;
+    let [
+        Action::WriteStream {
+            stream_id,
+            bytes,
+            fin: false,
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("unexpected skip {actions:?}");
+    };
+    assert_eq!(*stream_id, request_stream(RequestId(0)));
+    let Message::PublishSkipped(skipped) = Message::decode_exact(bytes.clone()).unwrap() else {
+        panic!("expected PUBLISH_SKIPPED");
+    };
+    assert_eq!(
+        skipped.track_suffix,
+        FullTrackName::new(tuple(&["b"]), "video")
+    );
+    for source in &other {
+        assert_eq!(
+            session
+                .center
+                .describe(&source.key().stream_id)
+                .await
+                .unwrap()
+                .subscriber_count,
+            0
+        );
+    }
+    respond(&mut session, retained.request_id, false).await;
+    // Free capacity and change away and back. Only a new generation can
+    // replace the old skip, even if the subscriber changes the prefix.
+    assert!(
+        update_prefix(
+            &mut session,
+            2,
+            TrackNamespace::from_yams_stream("live", "a")
+        )
+        .await
+        .is_empty()
+    );
+    assert!(
+        update_prefix(&mut session, 4, app_prefix())
+            .await
+            .is_empty()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), notifications(&mut session, 1))
+            .await
+            .is_err(),
+        "an already skipped track was offered again after capacity returned"
+    );
+    first.close().await.unwrap();
+    let old = other.pop().unwrap();
+    old.close().await.unwrap();
+    let replacement = source_with_video(&session, "b").await;
+    let fresh = offers(&mut session, 1).await.pop().unwrap();
+    assert_eq!(fresh.track, track("b", "video"));
+    session.bindings.close().await;
+    for source in other {
+        source.close().await.unwrap();
+    }
+    replacement.close().await.unwrap();
+    timelines.shutdown().await;
 }
 
 #[derive(Debug)]

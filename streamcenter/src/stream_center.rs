@@ -18,6 +18,8 @@ pub(crate) mod handle;
 mod requests;
 mod state;
 
+use arrivals::MembershipChange;
+pub use arrivals::PublicationSelector;
 pub use state::StreamCenterReader;
 
 pub(crate) use handle::{Dispatch, StreamCenterEvent, request};
@@ -276,6 +278,12 @@ impl StreamCenter {
             PublicationEnd::SourceEnded => "source_ended",
         });
         handles.ticket.lifetime.finish(outcome.is_ok());
+        // Explicit Stop already withdrew this generation before draining.
+        // EOF and abnormal exits can finish directly from Active.
+        if handles.phase == PublicationPhase::Active {
+            self.event_sender
+                .publication_changed(&key.stream_id, MembershipChange::Withdrawn);
+        }
         outcome
     }
 
@@ -294,7 +302,9 @@ impl StreamCenter {
                 };
                 match cleanup {
                     Cleanup::Stop(key, writer) => {
-                        stream.stop(Some(writer), &self.events, &mut self.catalog_revision, &key)
+                        stream.stop(Some(writer), &self.events, &mut self.catalog_revision, &key);
+                        self.event_sender
+                            .publication_changed(&key.stream_id, MembershipChange::Withdrawn);
                     }
                     Cleanup::Unsubscribe(_, id) => stream.cleanup(SourceCommand::Unsubscribe {
                         id,
@@ -338,6 +348,16 @@ impl StreamCenter {
             } => {
                 if !result_sender.is_closed() {
                     let _ = result_sender.send(Ok(self.current_publication(stream_id)));
+                }
+                return;
+            }
+            StreamCenterEvent::ObservePublications {
+                selector,
+                limit,
+                result_sender,
+            } => {
+                if !result_sender.is_closed() {
+                    let _ = result_sender.send(self.current_publications(&selector, limit));
                 }
                 return;
             }
@@ -439,6 +459,7 @@ impl StreamCenter {
             | StreamCenterEvent::Publications { .. }
             | StreamCenterEvent::Publication { .. }
             | StreamCenterEvent::ObservePublication { .. }
+            | StreamCenterEvent::ObservePublications { .. }
             | StreamCenterEvent::Capacity { .. } => unreachable!(),
         };
         slot.send(command);
@@ -534,7 +555,8 @@ impl StreamCenter {
             &initial.value,
         );
         self.streams[&key.stream_id].obs.on_published(key.id);
-        self.event_sender.published(&key.stream_id);
+        self.event_sender
+            .publication_changed(&key.stream_id, MembershipChange::Published);
         let _ = result_sender.send(Ok(Publication {
             key,
             tracks,

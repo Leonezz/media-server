@@ -1,5 +1,7 @@
 //! Bound authentication and center preparation independently of transport I/O.
-use super::{Rejection, RequestResult, SessionBindings, restrict_expiry};
+use super::{
+    Rejection, RequestResult, SessionBindings, discovery::MAX_DISCOVERY_CANDIDATES, restrict_expiry,
+};
 use crate::session::{Timelines, egress::needs_source, timeline::Timeline};
 use moq_adapter::egress::{MoqStandardTrackKind, SubscriptionSettings};
 use moq_formats::{
@@ -11,8 +13,8 @@ use moq_formats::{
 };
 use moq_proto::moqt_engine::{DiscoveryEvent, MoqtSessionEngine, MoqtSessionEvent, TokenScope};
 use server_utils::auth::{
-    AdmissionService, AuthCredential, AuthError, AuthProtocol, Grant, MoqLocationFilter,
-    MoqOperation, MoqTarget, PlayIntent, PublishIntent, RequestMeta, authorize,
+    AdmissionService, AuthCredential, AuthError, AuthProtocol, Grant, MoqDiscoveryIntent,
+    MoqLocationFilter, MoqOperation, MoqTarget, PlayIntent, PublishIntent, RequestMeta, authorize,
 };
 use server_utils::playback::{Playback, SourceLease};
 use std::{
@@ -22,7 +24,7 @@ use std::{
 use stream_center::{
     errors::StreamCenterError,
     events::{Publication, PublicationTracks, PublishRequest, SubscribeRequest},
-    stream_center::{PublicationListener, StreamCenterHandle},
+    stream_center::{PublicationListener, PublicationSelector, StreamCenterHandle},
     stream_source::{PlayProtocol, PublishProtocol},
 };
 use stream_types::{
@@ -33,13 +35,52 @@ const MAX_ADMISSIONS: usize = 32;
 
 pub(in crate::session) struct Admission {
     pub(super) event: MoqtSessionEvent,
-    pub(super) stream: StreamIdentifier,
+    pub(super) target: Target,
     pub(super) meta: RequestMeta,
     pub(super) credential: AuthCredential,
     pub(super) scope: TokenScope,
     // The update is tied to a full name and generation, even while policy runs.
     previous: Option<UpdateParent>,
     fill: Option<MoqOperation>,
+}
+
+// A prefix may observe the registry only. It cannot be passed to publication,
+// source acquisition, description or a media subscription.
+pub(super) enum Target {
+    Stream(StreamIdentifier),
+    Prefix(MoqDiscoveryIntent),
+}
+
+impl Target {
+    fn stream(&self) -> RequestResult<&StreamIdentifier> {
+        match self {
+            Self::Stream(id) => Ok(id),
+            Self::Prefix(_) => Err(Rejection::new(
+                RequestErrorCode::NotSupported,
+                "expected an exact stream",
+            )),
+        }
+    }
+
+    pub(super) fn selector(&self) -> PublicationSelector {
+        match self {
+            Self::Stream(id) => PublicationSelector::Exact(id.clone()),
+            Self::Prefix(prefix) => prefix.app().map_or(PublicationSelector::All, |app| {
+                PublicationSelector::App(app.to_owned())
+            }),
+        }
+    }
+
+    pub(super) fn namespace(&self) -> Vec<String> {
+        match self {
+            Self::Stream(id) => vec![
+                TrackNamespace::YAMS_PREFIX.to_owned(),
+                id.app().to_owned(),
+                id.stream_name().to_owned(),
+            ],
+            Self::Prefix(prefix) => prefix.namespace().to_vec(),
+        }
+    }
 }
 
 enum UpdateParent {
@@ -66,7 +107,24 @@ impl Admission {
             Rejection::new(RequestErrorCode::Unauthorized, "unauthorized")
                 .caused_by(error, frame!("moq.authorize").with_reason(reason))
         };
-        let stream = self.stream.clone();
+        let previous = self.previous.as_ref().filter(|_| {
+            let (_, params) = request(&self.event).expect("admitted request");
+            !params
+                .iter()
+                .any(|p| matches!(p, MessageParameter::AuthorizationToken(_)))
+        });
+        if let Target::Prefix(prefix) = &self.target {
+            return match previous {
+                Some(parent) => auth
+                    .reauthorize_moq_discovery(&self.meta, prefix, parent.grant())
+                    .map_err(denied),
+                None => authorize(auth, self.meta.clone(), prefix.clone(), &self.credential)
+                    .await
+                    .map(|request| request.into_parts().2)
+                    .map_err(denied),
+            };
+        }
+        let stream = self.target.stream()?.clone();
         match self.scope {
             TokenScope::Publish(_) => Ok(authorize(
                 auth,
@@ -80,12 +138,7 @@ impl Admission {
             .2),
             TokenScope::Play(_) => {
                 let play = play_intent(stream);
-                let (_, params) = request(&self.event).unwrap();
-                let mut grant = if let Some(parent) = &self.previous
-                    && !params
-                        .iter()
-                        .any(|p| matches!(p, MessageParameter::AuthorizationToken(_)))
-                {
+                let mut grant = if let Some(parent) = previous {
                     auth.reauthorize_moq_play(&self.meta, &play, parent.grant())
                         .map_err(denied)?
                 } else {
@@ -152,7 +205,7 @@ pub(in crate::session) enum Prepared {
     Existing(Option<Arc<SourceLease>>),
     Published(Box<Publication>),
     Status(Box<stream_center::events::StreamDescription>),
-    Observed(Option<stream_center::events::PublicationObservation>),
+    Observed(Vec<stream_center::events::PublicationObservation>),
     Subscribed(Timeline, Option<Arc<SourceLease>>),
 }
 
@@ -265,7 +318,8 @@ impl Admissions {
         }
         if self.selected.provisional
             && let Some(source) = self.selected.lease.upgrade()
-            && (work.stream != source.key().stream_id || !work.is_live())
+            && (!matches!(&work.target, Target::Stream(id) if id == &source.key().stream_id)
+                || !work.is_live())
         {
             return false;
         }
@@ -455,7 +509,10 @@ impl Admissions {
                 }
                 let center = bindings.center.clone();
                 let listener = if let MoqtSessionEvent::Discovery(event) = &work.event {
-                    match bindings.discovery.reserve(&center, event, &work.stream) {
+                    match bindings
+                        .discovery
+                        .reserve(&center, event, &work.target.selector())
+                    {
                         Ok(listener) => listener,
                         Err(error) => {
                             bindings.reject(
@@ -525,11 +582,8 @@ impl Admissions {
             }
             Phase::Selected(source) => source,
             Phase::Authorized if matches!(work.event, MoqtSessionEvent::Discovery(_)) => {
-                if let Some(parent) = update_parent(&work.event)
-                    && let Some(existing) = bindings.discovery.refresh(parent, &work.stream)
-                {
-                    return Ok(Next::Commit(existing));
-                }
+                // An update can change the visible set without changing its prefix.
+                // Retarget before querying and invalidate the old waiter.
                 return Ok(Next::Run(Binding::Register(None)));
             }
             Phase::Authorized if work.is_live() => {
@@ -547,7 +601,9 @@ impl Admissions {
                     egress
                         .live_source(&bindings.playback)
                         .map_err(|err| Rejection::subscription(err, "moq.retain_source"))?
-                } else if bindings.bound.is_none() && bindings.playback.is_mapped(&work.stream) {
+                } else if bindings.bound.is_none()
+                    && bindings.playback.is_mapped(work.target.stream()?)
+                {
                     return Ok(Next::Run(Binding::Select));
                 } else {
                     None
@@ -626,7 +682,7 @@ impl Admission {
             match binding {
                 Binding::Select => {
                     let source = playback
-                        .acquire(&self.stream, TrackSelection::Auto)
+                        .acquire(self.target.stream()?, TrackSelection::Auto)
                         .await
                         .map_err(|err| Rejection::subscription(err, "moq.acquire_source"))?;
                     Ok(Phase::Selected(source.map(Arc::new)))
@@ -673,18 +729,32 @@ impl Admission {
     ) -> RequestResult<Prepared> {
         if matches!(self.event, MoqtSessionEvent::Discovery(_)) {
             return center
-                .observe_publication(&self.stream)
+                .observe_publications(&self.target.selector(), MAX_DISCOVERY_CANDIDATES)
                 .await
                 .map(Prepared::Observed)
-                .map_err(|error| Rejection::subscription(error, "moq.observe"));
+                .map_err(|error| {
+                    if matches!(error, StreamCenterError::ObservationLimitExceeded) {
+                        let code = if self.previous.is_some() {
+                            // NAMESPACE_TOO_LARGE is illegal on REQUEST_UPDATE.
+                            RequestErrorCode::ExcessiveLoad
+                        } else {
+                            RequestErrorCode::NamespaceTooLarge
+                        };
+                        Rejection::new(code, "too many discovery candidates")
+                            .center(error, "moq.observe")
+                    } else {
+                        Rejection::subscription(error, "moq.observe")
+                    }
+                });
         }
+        let stream = self.target.stream()?;
         let endpoint = EndpointInfo::new(self.meta.session_id.clone(), self.meta.peer_addr);
         if matches!(self.scope, TokenScope::Publish(_)) {
             let publication = center
                 .publish(PublishRequest {
                     endpoint,
                     attributes: grant.attributes.clone(),
-                    ..PublishRequest::new(PublishProtocol::MoQ, self.stream.clone())
+                    ..PublishRequest::new(PublishProtocol::MoQ, stream.clone())
                 })
                 .await
                 .map_err(|error| {
@@ -700,7 +770,7 @@ impl Admission {
         }
         if matches!(self.event, MoqtSessionEvent::TrackStatusRequested { .. }) {
             let description = center
-                .describe(&self.stream)
+                .describe(stream)
                 .await
                 .map_err(|error| Rejection::subscription(error, "moq.describe"))?;
             if current.is_some_and(|key| key != description.key()) {
@@ -708,7 +778,7 @@ impl Admission {
             }
             return Ok(Prepared::Status(Box::new(description)));
         }
-        let intent = play_intent(self.stream.clone());
+        let intent = play_intent(stream.clone());
         let pinned = current.or_else(|| source.as_ref().map(|lease| lease.key().clone()));
         let mut request = match pinned {
             Some(key) => SubscribeRequest::same_publication(PlayProtocol::MoQ, key, intent.options),
@@ -867,13 +937,33 @@ impl SessionBindings {
             TokenScope::Play(ns) => (ns, RequestErrorCode::DoesNotExist),
             TokenScope::Publish(ns) => (ns, RequestErrorCode::NotSupported),
         };
-        let stream = if matches!(
+        let target = if matches!(event, MoqtSessionEvent::Discovery(_)) && namespace.0.len() < 3 {
+            let invalid = || {
+                Rejection::new(
+                    RequestErrorCode::NotSupported,
+                    "unsupported discovery prefix",
+                )
+            };
+            let parts = namespace
+                .0
+                .iter()
+                .map(|s| {
+                    std::str::from_utf8(s)
+                        .map(str::to_owned)
+                        .map_err(|_| invalid())
+                })
+                .collect::<RequestResult<Vec<_>>>()?;
+            Target::Prefix(MoqDiscoveryIntent::try_new(parts).map_err(|_| invalid())?)
+        } else if matches!(
             event,
             MoqtSessionEvent::Discovery(_) | MoqtSessionEvent::SubscriptionUpdated { .. }
         ) {
-            Self::exact_stream(namespace, RequestErrorCode::NotSupported)?
+            Target::Stream(Self::exact_stream(
+                namespace,
+                RequestErrorCode::NotSupported,
+            )?)
         } else {
-            self.resolve_stream(namespace, code)?
+            Target::Stream(self.resolve_stream(namespace, code)?)
         };
         if self.is_egress_draining() && matches!(scope, TokenScope::Publish(_)) {
             return Err(Rejection::new(
@@ -889,16 +979,12 @@ impl SessionBindings {
             Some(self.session_id.clone()),
         );
         meta.moq = Some(MoqTarget {
-            namespace: vec![
-                TrackNamespace::YAMS_PREFIX.to_owned(),
-                stream.app().to_owned(),
-                stream.stream_name().to_owned(),
-            ],
+            namespace: target.namespace(),
             operation,
         });
         Ok(Admission {
             event,
-            stream,
+            target,
             meta,
             credential,
             scope,

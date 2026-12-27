@@ -9,9 +9,23 @@ use super::*;
 mod tracks;
 
 fn discovery(id: u64, name: &str, parameters: Vec<MessageParameter>) -> Message {
+    discover_prefix(id, &[TrackNamespace::YAMS_PREFIX, "live", name], parameters)
+}
+
+fn tuple(parts: &[&str]) -> TrackNamespace {
+    TrackNamespace::new(
+        parts
+            .iter()
+            .map(|s| Bytes::copy_from_slice(s.as_bytes()))
+            .collect(),
+    )
+    .unwrap()
+}
+
+fn discover_prefix(id: u64, parts: &[&str], parameters: Vec<MessageParameter>) -> Message {
     Message::SubscribeNamespace(SubscribeNamespaceRequest {
         request_id: RequestId(id),
-        namespace_prefix: TrackNamespace::from_yams_stream("live", name),
+        namespace_prefix: tuple(parts),
         parameters,
     })
 }
@@ -27,6 +41,13 @@ fn prefix(name: &str) -> MessageParameter {
     MessageParameter::TrackNamespacePrefix(TrackNamespace::from_yams_stream("live", name))
 }
 
+fn change_prefix(id: u64, parts: &[&str]) -> Message {
+    change(
+        id,
+        vec![MessageParameter::TrackNamespacePrefix(tuple(parts))],
+    )
+}
+
 fn token(value: &'static [u8]) -> MessageParameter {
     MessageParameter::AuthorizationToken(AuthToken::UseValue {
         token_type: 7,
@@ -35,11 +56,15 @@ fn token(value: &'static [u8]) -> MessageParameter {
 }
 
 async fn publish_source(session: &Session, name: &str) -> Publication {
+    publish_in(session, "live", name).await
+}
+
+async fn publish_in(session: &Session, app: &str, name: &str) -> Publication {
     session
         .center
         .publish(CenterPublish::new(
             PublishProtocol::RTMP,
-            StreamIdentifier::new("live".into(), name.into()).unwrap(),
+            StreamIdentifier::new(app.into(), name.into()).unwrap(),
         ))
         .await
         .unwrap()
@@ -59,30 +84,48 @@ async fn notifications(session: &mut Session, count: usize) -> Vec<Action> {
     .expect("missing discovery notification")
 }
 
+fn notice(action: &Action) -> ((StreamId, TrackNamespace), bool) {
+    let Action::WriteStream {
+        stream_id,
+        bytes,
+        fin: false,
+    } = action
+    else {
+        panic!("unexpected discovery action {action:?}");
+    };
+    match Message::decode_exact(bytes.clone()).unwrap() {
+        Message::Namespace(m) if m.parameters.is_empty() => {
+            ((*stream_id, m.namespace_suffix), true)
+        }
+        Message::NamespaceDone(m) => ((*stream_id, m.namespace_suffix), false),
+        message => panic!("unexpected discovery response {message:?}"),
+    }
+}
+
 fn announced(actions: &[Action], id: RequestId) -> Vec<bool> {
     actions
         .iter()
-        .map(|a| {
-            let Action::WriteStream {
-                stream_id,
-                bytes,
-                fin: false,
-            } = a
-            else {
-                panic!("unexpected discovery action {a:?}");
-            };
-            assert_eq!(*stream_id, request_stream(id));
-            match Message::decode_exact(bytes.clone()).unwrap() {
-                Message::Namespace(m)
-                    if m.parameters.is_empty() && m.namespace_suffix.0.is_empty() =>
-                {
-                    true
-                }
-                Message::NamespaceDone(m) if m.namespace_suffix.0.is_empty() => false,
-                message => panic!("unexpected discovery response {message:?}"),
-            }
+        .map(notice)
+        .map(|((stream, suffix), present)| {
+            assert_eq!(stream, request_stream(id));
+            assert!(suffix.0.is_empty());
+            present
         })
         .collect()
+}
+
+fn assert_notices(actions: &[Action], expected: &[(u64, bool, &[&str])]) {
+    let mut actual: Vec<_> = actions.iter().map(notice).collect();
+    let mut expected: Vec<_> = expected
+        .iter()
+        .map(|&(id, present, parts)| ((request_stream(RequestId(id)), tuple(parts)), present))
+        .collect();
+    // Registry order and scheduling across parents are unspecified. Keep
+    // wire order for each (request, suffix), especially on republication.
+    for notices in [&mut actual, &mut expected] {
+        notices.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    assert_eq!(actual, expected);
 }
 
 async fn cancel(session: &mut Session, id: u64) {
@@ -126,6 +169,135 @@ fn listener_held(session: &Session, name: &str) -> bool {
         Err(stream_center::errors::StreamCenterError::Busy) => true,
         Ok(_) => false,
         Err(error) => panic!("unexpected registration failure: {error:?}"),
+    }
+}
+
+#[tokio::test]
+async fn overlapping_prefixes_match_whole_tuples_and_follow_each_generation() {
+    let mut session = Session::new().await;
+    let camera = publish_source(&session, "cam").await;
+    let sibling = publish_source(&session, "camera").await;
+    let other = publish_in(&session, "lives", "cam").await;
+    let names = [
+        ["yams", "live", "cam"],
+        ["yams", "live", "camera"],
+        ["yams", "lives", "cam"],
+    ];
+    for length in 0..=3 {
+        let id = 2 * length as u64;
+        let prefix = &names[0][..length];
+        // Session::request decodes the first write on this request stream.
+        let (ok, actions) = session.request(discover_prefix(id, prefix, vec![])).await;
+        assert!(matches!(ok, Message::RequestOk(_)), "{ok:?}");
+        let expected: Vec<_> = names
+            .iter()
+            .filter_map(|name| name.strip_prefix(prefix).map(|suffix| (id, true, suffix)))
+            .collect();
+        assert_notices(&actions, &expected);
+    }
+    camera.close().await.unwrap();
+    let replacement = publish_source(&session, "cam").await;
+    assert_notices(
+        &notifications(&mut session, 8).await,
+        &[
+            (0, false, &["yams", "live", "cam"]),
+            (0, true, &["yams", "live", "cam"]),
+            (2, false, &["live", "cam"]),
+            (2, true, &["live", "cam"]),
+            (4, false, &["cam"]),
+            (4, true, &["cam"]),
+            (6, false, &[]),
+            (6, true, &[]),
+        ],
+    );
+    cancel(&mut session, 2).await;
+    other.close().await.unwrap();
+    assert_notices(
+        &notifications(&mut session, 1).await,
+        &[(0, false, &["yams", "lives", "cam"])],
+    );
+    session.bindings.close().await;
+    sibling.close().await.unwrap();
+    replacement.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn prefix_updates_keep_the_intersection_and_rebase_future_suffixes() {
+    let mut session = limited_listeners(AdmissionService::local_development(), 1).await;
+    let first = publish_source(&session, "a").await;
+    let second = publish_source(&session, "b").await;
+    let other = publish_in(&session, "other", "a").await;
+    let (ok, actions) = session.request(discovery(0, "a", vec![])).await;
+    assert!(matches!(ok, Message::RequestOk(_)));
+    assert_notices(&actions, &[(0, true, &[])]);
+    let sid = request_stream(RequestId(0));
+    let widen = change_prefix(2, &[]);
+    let (ok, actions) = session.exchange(Instant::now(), sid, widen, false).await;
+    assert!(matches!(ok, Message::RequestOk(_)));
+    assert_notices(
+        &actions,
+        &[
+            (0, true, &["yams", "live", "b"]),
+            (0, true, &["yams", "other", "a"]),
+        ],
+    );
+    let narrow = change_prefix(4, &["yams", "live"]);
+    let (ok, actions) = session.exchange(Instant::now(), sid, narrow, false).await;
+    // OK withdraws other/a implicitly. Neither surviving name is repeated.
+    assert!(matches!(ok, Message::RequestOk(_)) && actions.is_empty());
+    first.close().await.unwrap();
+    assert_notices(&notifications(&mut session, 1).await, &[(0, false, &["a"])]);
+    let third = publish_source(&session, "c").await;
+    assert_notices(&notifications(&mut session, 1).await, &[(0, true, &["c"])]);
+    session.bindings.close().await;
+    for source in [second, other, third] {
+        source.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn oversized_initial_and_updated_prefixes_fail_without_partial_results_or_listener_leaks() {
+    let mut session = limited_listeners(AdmissionService::local_development(), 1).await;
+    let mut sources = Vec::new();
+    for i in 0..32 {
+        sources.push(publish_source(&session, &format!("camera-{i}")).await);
+    }
+    let extra = publish_in(&session, "other", "camera").await;
+    admission::rejected(
+        &mut session,
+        discover_prefix(0, &[], vec![]),
+        RequestErrorCode::NamespaceTooLarge,
+    )
+    .await;
+    assert!(!session.engine.peer_request_active(RequestId(0)));
+    assert!(!listener_held(&session, "probe"));
+
+    // The app still fits exactly, despite 33 active sources in the center.
+    let (ok, actions) = session
+        .request(discover_prefix(2, &["yams", "live"], vec![]))
+        .await;
+    assert!(matches!(ok, Message::RequestOk(_)));
+    let suffixes: Vec<_> = sources
+        .iter()
+        .map(|p| [p.key().stream_id.stream_name()])
+        .collect();
+    let expected: Vec<_> = suffixes.iter().map(|s| (2, true, s.as_slice())).collect();
+    assert_notices(&actions, &expected);
+    let id = RequestId(2);
+    let update = change_prefix(4, &["yams"]);
+    let (reply, actions) = session
+        .exchange(Instant::now(), request_stream(id), update, false)
+        .await;
+    assert!(
+        matches!(reply, Message::RequestError(e) if e.error_code == RequestErrorCode::ExcessiveLoad)
+    );
+    assert!(actions.is_empty());
+    assert!(!session.engine.peer_request_active(id) && !session.engine.is_closed());
+    assert!(!listener_held(&session, "probe"));
+    session.bindings.close().await;
+    extra.close().await.unwrap();
+    for source in sources {
+        source.close().await.unwrap();
     }
 }
 
@@ -409,17 +581,42 @@ struct NamespacePolicy {
 impl AccessPolicy for NamespacePolicy {
     fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
         let target = input.meta.moq.as_ref().unwrap();
-        assert!(matches!(input.action, AuthAction::Play(_)));
         if !self.available.load(Ordering::SeqCst)
             || target.operation != MoqOperation::SubscribeNamespace
-            || target.namespace[2] == "private"
         {
             return Ok(Decision::Deny);
         }
+        let expires_at = match input.action {
+            AuthAction::MoqDiscovery(intent) => {
+                assert_eq!(target.namespace, intent.namespace());
+                if intent.app() != Some("live") {
+                    return Ok(Decision::Deny);
+                }
+                None
+            }
+            AuthAction::Play(play) => {
+                let stream = &play.stream;
+                assert_eq!(
+                    target.namespace,
+                    [
+                        TrackNamespace::YAMS_PREFIX,
+                        stream.app(),
+                        stream.stream_name()
+                    ]
+                );
+                match stream.stream_name() {
+                    "private" => return Ok(Decision::Deny),
+                    // A fresh decision after this deadline would allow the name again.
+                    "a" => self
+                        .deadline
+                        .filter(|end| *end > tokio::time::Instant::now()),
+                    _ => None,
+                }
+            }
+            _ => panic!("unexpected namespace authorization"),
+        };
         Ok(Decision::Allow(Approval {
-            expires_at: (target.namespace[2] == "a")
-                .then_some(self.deadline)
-                .flatten(),
+            expires_at,
             ..Default::default()
         }))
     }
@@ -436,6 +633,55 @@ async fn authenticated(deadline: Option<tokio::time::Instant>) -> (Session, Arc<
     )
     .await;
     (session, policy)
+}
+
+#[tokio::test(start_paused = true)]
+async fn app_permission_hides_denied_and_expired_candidates_across_sibling_changes() {
+    let lifetime = Duration::from_secs(10);
+    let (mut session, _) = authenticated(Some(tokio::time::Instant::now() + lifetime)).await;
+    let secret = publish_source(&session, "private").await;
+    let first = publish_source(&session, "a").await;
+    let second = publish_source(&session, "b").await;
+    for (id, root) in [(0, &[][..]), (2, &["yams"][..])] {
+        admission::rejected(
+            &mut session,
+            discover_prefix(id, root, vec![token(b"\xffPRIVATE")]),
+            RequestErrorCode::Unauthorized,
+        )
+        .await;
+    }
+    let request = discover_prefix(4, &["yams", "live"], vec![token(b"\xffPRIVATE")]);
+    let (ok, actions) = session.request(request).await;
+    assert!(matches!(ok, Message::RequestOk(_)));
+    assert_notices(&actions, &[(4, true, &["a"]), (4, true, &["b"])]);
+
+    tokio::time::advance(lifetime).await;
+    assert_notices(&notifications(&mut session, 1).await, &[(4, false, &["a"])]);
+    assert!(session.engine.peer_request_active(RequestId(4)));
+    let third = publish_source(&session, "c").await;
+    assert_notices(&notifications(&mut session, 1).await, &[(4, true, &["c"])]);
+    // Only a different generation can acquire a new grant for this name.
+    first.close().await.unwrap();
+    let replacement = publish_source(&session, "a").await;
+    assert_notices(&notifications(&mut session, 1).await, &[(4, true, &["a"])]);
+    // An update without a new token still needs permission for the wider prefix.
+    let id = RequestId(4);
+    let (reply, actions) = session
+        .exchange(
+            Instant::now(),
+            request_stream(id),
+            change_prefix(6, &[]),
+            false,
+        )
+        .await;
+    assert!(
+        matches!(reply, Message::RequestError(e) if e.error_code == RequestErrorCode::Unauthorized)
+    );
+    assert!(actions.is_empty() && !session.engine.peer_request_active(id));
+    session.bindings.close().await;
+    for source in [secret, second, third, replacement] {
+        source.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

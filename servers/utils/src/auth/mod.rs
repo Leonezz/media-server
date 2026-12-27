@@ -4,7 +4,9 @@ use std::{fmt, future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use stream_types::{PlaybackOptions, PublicAttributes, StreamIdentifier};
+use stream_types::{
+    MAX_STREAM_SEGMENT_BYTES, PlaybackOptions, PublicAttributes, StreamIdentifier, validate_segment,
+};
 mod admission;
 mod credential;
 mod policy;
@@ -69,7 +71,7 @@ pub enum MoqLocationFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoqOperation {
     PublishNamespace,
-    /// Observe the exact authorized YAMS namespace without starting a source.
+    /// Observe authorized YAMS namespaces without starting a source.
     SubscribeNamespace,
     /// Request per-track publication offers. Every child needs its own grant.
     SubscribeTracks,
@@ -97,6 +99,43 @@ pub enum MoqOperation {
 pub struct MoqTarget {
     pub namespace: Vec<String>,
     pub operation: MoqOperation,
+}
+
+const MOQ_YAMS_PREFIX: &str = "yams";
+
+/// A non-exact namespace interest. The empty tuple and the YAMS root
+/// remain distinct policy targets even though both match every YAMS app.
+/// Exact stream interests always use `PlayIntent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoqDiscoveryIntent {
+    namespace: Vec<String>,
+}
+
+impl MoqDiscoveryIntent {
+    pub fn try_new(namespace: Vec<String>) -> Result<Self, AuthError> {
+        let valid = match namespace.as_slice() {
+            [] => true,
+            [root] => root == MOQ_YAMS_PREFIX,
+            [root, app] => {
+                root == MOQ_YAMS_PREFIX
+                    && app.len() <= MAX_STREAM_SEGMENT_BYTES
+                    && validate_segment(app).is_ok()
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(AuthError::forbidden("invalid MoQ discovery prefix"));
+        }
+        Ok(Self { namespace })
+    }
+
+    pub fn namespace(&self) -> &[String] {
+        &self.namespace
+    }
+
+    pub fn app(&self) -> Option<&str> {
+        self.namespace.get(1).map(String::as_str)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +233,7 @@ pub struct DiscoverIce {
 pub enum Action<'a> {
     Publish(&'a PublishIntent),
     Play(&'a PlayIntent),
+    MoqDiscovery(&'a MoqDiscoveryIntent),
     PlayMulticast(&'a PlayMulticastIntent),
     Describe(&'a DescribeIntent),
     Resource(&'a ResourceIntent),
@@ -218,6 +258,7 @@ macro_rules! intent {
 }
 intent!(PublishIntent, Publish);
 intent!(PlayIntent, Play);
+intent!(MoqDiscoveryIntent, MoqDiscovery);
 intent!(PlayMulticastIntent, PlayMulticast);
 intent!(DescribeIntent, Describe);
 intent!(ResourceIntent, Resource);

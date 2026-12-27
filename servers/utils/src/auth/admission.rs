@@ -6,15 +6,15 @@ use sha2::{Digest, Sha256};
 use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
 
-use stream_types::{LayerSelection, PlaybackOptions};
+use stream_types::{LayerSelection, MAX_STREAM_SEGMENT_BYTES, PlaybackOptions, StreamIdentifier};
 use utils::net::BrowserOrigins;
 
 use super::{
     AccessPolicy, Action, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
     AuthRequest, AuthUnavailable, Authenticator, AuthorizedRequest, Decision, DescribeIntent,
-    Grant, Identity, Intent, ManagementAction, MoqOperation, MoqTarget, PlayIntent,
-    PlayMulticastIntent, PolicyInput, PublicPlayback, PublishIntent, RequestMeta, ResourceAction,
-    ResourceIntent, RtspRequestLine, Subject, policy::earliest,
+    Grant, Identity, Intent, MOQ_YAMS_PREFIX, ManagementAction, MoqDiscoveryIntent, MoqOperation,
+    MoqTarget, PlayIntent, PlayMulticastIntent, PolicyInput, PublicPlayback, PublishIntent,
+    RequestMeta, ResourceAction, ResourceIntent, RtspRequestLine, Subject, policy::earliest,
 };
 
 #[derive(Debug)]
@@ -48,16 +48,21 @@ impl Authenticator for PublicViewer {
 pub(super) struct LocalDevelopment {
     relay_control: bool,
 }
+impl LocalDevelopment {
+    fn check_peer(meta: &RequestMeta) -> Result<(), AuthError> {
+        if meta
+            .peer_addr
+            .is_none_or(|addr| !addr.ip().to_canonical().is_loopback())
+        {
+            return Err(AuthError::forbidden("loopback required"));
+        }
+        Ok(())
+    }
+}
 impl Authenticator for LocalDevelopment {
     fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async move {
-            if request
-                .meta
-                .peer_addr
-                .is_none_or(|addr| !addr.ip().to_canonical().is_loopback())
-            {
-                return Err(AuthError::forbidden("loopback required"));
-            }
+            Self::check_peer(request.meta)?;
             if request.credential != &AuthCredential::None {
                 return Err(AuthError::unauthorized("unexpected credential"));
             }
@@ -211,29 +216,89 @@ impl AdmissionService {
         play: &PlayIntent,
         parent: &Grant,
     ) -> Result<Grant, AuthError> {
-        if meta.protocol != AuthProtocol::Moq
-            || !matches!(
-                meta.moq.as_ref().map(|m| &m.operation),
-                Some(
-                    MoqOperation::Subscribe { .. }
-                        | MoqOperation::Fill { .. }
-                        | MoqOperation::SubscribeNamespace
-                        | MoqOperation::SubscribeTracks
-                )
+        if !matches!(
+            meta.moq.as_ref().map(|m| &m.operation),
+            Some(
+                MoqOperation::Subscribe { .. }
+                    | MoqOperation::Fill { .. }
+                    | MoqOperation::SubscribeNamespace
+                    | MoqOperation::SubscribeTracks
             )
-        {
+        ) {
             return Err(AuthError::forbidden("invalid MoQ update target"));
         }
-        validate_moq_target(meta.moq.as_ref(), Action::Play(play))?;
-        Self::evaluate(
+        self.reauthorize_moq(meta, Action::Play(play), parent)
+    }
+
+    /// Recheck a prefix or authorize a REQUEST_UPDATE without keeping the token.
+    /// A new prefix needs a fresh decision even if the subject is unchanged.
+    pub fn reauthorize_moq_discovery(
+        &self,
+        meta: &RequestMeta,
+        intent: &MoqDiscoveryIntent,
+        parent: &Grant,
+    ) -> Result<Grant, AuthError> {
+        self.reauthorize_moq(meta, Action::MoqDiscovery(intent), parent)
+    }
+
+    /// Before exposing a candidate, check its exact name with the parent's
+    /// discovery operation. Subscribe and Fill still need individual decisions.
+    pub fn authorize_moq_candidate(
+        &self,
+        prefix_meta: &RequestMeta,
+        play: &PlayIntent,
+        parent: &Grant,
+    ) -> Result<Grant, AuthError> {
+        let denied = || AuthError::forbidden("invalid MoQ discovery candidate");
+        let mut meta = prefix_meta.clone();
+        let Some(MoqTarget {
+            namespace,
+            operation: MoqOperation::SubscribeNamespace | MoqOperation::SubscribeTracks,
+        }) = meta.moq.as_mut()
+        else {
+            return Err(denied());
+        };
+        let exact = exact_moq_namespace(&play.stream);
+        if exact
+            .iter()
+            .any(|segment| segment.len() > MAX_STREAM_SEGMENT_BYTES)
+        {
+            return Err(denied());
+        }
+        let exact = exact.map(str::to_owned);
+        if namespace.len() >= exact.len() || !exact.starts_with(namespace) {
+            return Err(denied());
+        }
+        *namespace = exact.into();
+        self.reauthorize_moq_play(&meta, play, parent)
+    }
+
+    fn reauthorize_moq(
+        &self,
+        meta: &RequestMeta,
+        action: Action<'_>,
+        parent: &Grant,
+    ) -> Result<Grant, AuthError> {
+        if meta.protocol != AuthProtocol::Moq {
+            return Err(AuthError::forbidden("MoQ target outside MoQ session"));
+        }
+        validate_moq_target(meta.moq.as_ref(), action)?;
+        if self.is_local_development() {
+            LocalDevelopment::check_peer(meta)?;
+        }
+        let grant = Self::evaluate(
             &*self.policy,
             meta,
-            Action::Play(play),
+            action,
             Identity {
                 subject: parent.subject.clone(),
                 expires_at: parent.expires_at,
             },
-        )
+        )?;
+        if grant.attributes != parent.attributes {
+            return Err(AuthError::forbidden("MoQ grant attributes changed"));
+        }
+        Ok(grant)
     }
 
     fn evaluate(
@@ -615,15 +680,26 @@ pub async fn authorize_rtsp<T: Intent>(
     authorize_request(auth, meta, payload, credential, Some(line)).await
 }
 
+fn exact_moq_namespace(stream: &StreamIdentifier) -> [&str; 3] {
+    [MOQ_YAMS_PREFIX, stream.app(), stream.stream_name()]
+}
+
 fn validate_moq_target(target: Option<&MoqTarget>, action: Action<'_>) -> Result<(), AuthError> {
     let valid_target = match (action, target) {
+        (
+            Action::MoqDiscovery(intent),
+            Some(MoqTarget {
+                namespace,
+                operation: MoqOperation::SubscribeNamespace | MoqOperation::SubscribeTracks,
+            }),
+        ) => namespace.as_slice() == intent.namespace(),
         (
             Action::Publish(intent),
             Some(MoqTarget {
                 namespace,
                 operation: MoqOperation::PublishNamespace | MoqOperation::Publish { .. },
             }),
-        ) => namespace.as_slice() == ["yams", intent.stream.app(), intent.stream.stream_name()],
+        ) => namespace.as_slice() == exact_moq_namespace(&intent.stream),
         (
             Action::Play(intent),
             Some(MoqTarget {
@@ -636,7 +712,7 @@ fn validate_moq_target(target: Option<&MoqTarget>, action: Action<'_>) -> Result
                     | MoqOperation::Fill { .. }
                     | MoqOperation::TrackStatus { .. },
             }),
-        ) => namespace.as_slice() == ["yams", intent.stream.app(), intent.stream.stream_name()],
+        ) => namespace.as_slice() == exact_moq_namespace(&intent.stream),
         _ => false,
     };
     if !valid_target {
@@ -688,6 +764,7 @@ async fn authorize_request<T: Intent>(
                 | AuthProtocol::Srt
                 | AuthProtocol::Rist
         ),
+        Action::MoqDiscovery(_) => meta.protocol == AuthProtocol::Moq,
         Action::PlayMulticast(_) | Action::Describe(_) => meta.protocol == AuthProtocol::Rtsp,
         Action::Management(_) => meta.protocol == AuthProtocol::Management,
         Action::DiscoverIce(_) => matches!(meta.protocol, AuthProtocol::Whip | AuthProtocol::Whep),

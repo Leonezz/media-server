@@ -226,6 +226,231 @@ async fn moq_discovery_requires_an_explicit_decision_for_the_exact_stream() {
     }
 }
 
+#[test]
+fn moq_discovery_prefix_checks_segment_syntax_and_the_center_byte_budget() {
+    let at_limit = "é".repeat(MAX_STREAM_SEGMENT_BYTES / 2);
+    let app = |name: &str| MoqDiscoveryIntent::try_new(vec!["yams".into(), name.into()]);
+    assert_eq!(app(&at_limit).unwrap().app(), Some(at_limit.as_str()));
+    assert!(app(&format!("{at_limit}x")).is_err());
+    for invalid in ["", ".", "..", "a/b", "a\\b", "a?b", "a#b", "a\0b"] {
+        assert!(app(invalid).is_err());
+    }
+    for ns in [
+        vec!["other"],
+        vec!["other", "live"],
+        vec!["yams", "live", "allowed"],
+    ] {
+        assert!(MoqDiscoveryIntent::try_new(ns.into_iter().map(String::from).collect()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn moq_prefix_is_local_only_by_default_and_never_a_play_or_publish_target() {
+    let local = AdmissionService::local_development();
+    let play = PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "allowed".into()).unwrap(),
+        options: Default::default(),
+    };
+    let public = AdmissionService::public_playback(vec![play.clone()]).unwrap();
+    let publish = PublishIntent {
+        stream: play.stream.clone(),
+    };
+    let none = &AuthCredential::None;
+    for operation in [
+        MoqOperation::SubscribeNamespace,
+        MoqOperation::SubscribeTracks,
+    ] {
+        for depth in 0..=2 {
+            let mut meta = moq_play_target(operation.clone());
+            meta.peer_addr = Some("[::ffff:127.0.0.1]:99".parse().unwrap());
+            let target = meta.moq.as_mut().unwrap();
+            target.namespace.truncate(depth);
+            let prefix = MoqDiscoveryIntent::try_new(target.namespace.clone()).unwrap();
+            assert_eq!(prefix.app(), (depth == 2).then_some("live"));
+            let request = authorize(&local, meta.clone(), prefix.clone(), none)
+                .await
+                .unwrap();
+            let grant = request.grant();
+            local
+                .reauthorize_moq_discovery(&meta, &prefix, grant)
+                .unwrap();
+            local.authorize_moq_candidate(&meta, &play, grant).unwrap();
+            assert!(
+                authorize(&public, meta.clone(), prefix.clone(), none)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                authorize(&local, meta.clone(), play.clone(), none)
+                    .await
+                    .is_err()
+            );
+            assert!(local.reauthorize_moq_play(&meta, &play, grant).is_err());
+            let mut publishing = meta.clone();
+            publishing.moq.as_mut().unwrap().operation = MoqOperation::PublishNamespace;
+            assert!(
+                authorize(&local, publishing.clone(), publish.clone(), none)
+                    .await
+                    .is_err()
+            );
+            let mut mismatch = meta.clone();
+            mismatch
+                .moq
+                .as_mut()
+                .unwrap()
+                .namespace
+                .push("other".into());
+            let mut other_protocol = meta.clone();
+            other_protocol.protocol = AuthProtocol::Whep;
+            let mut no_target = other_protocol.clone();
+            no_target.moq = None;
+            meta.peer_addr = Some("192.0.2.2:99".parse().unwrap());
+            for wrong in [publishing, mismatch, other_protocol, no_target, meta] {
+                assert!(
+                    authorize(&local, wrong.clone(), prefix.clone(), none)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    local
+                        .reauthorize_moq_discovery(&wrong, &prefix, grant)
+                        .is_err()
+                );
+                assert!(local.authorize_moq_candidate(&wrong, &play, grant).is_err());
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn moq_prefix_candidate_subscribe_and_fill_have_independent_decisions() {
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct Tracks;
+    impl AccessPolicy for Tracks {
+        fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            let target = input.meta.moq.as_ref().unwrap();
+            assert_eq!(
+                input.subject,
+                &Identity::authenticated("issuer", "viewer").subject
+            );
+            let seconds = match (input.action, &target.operation) {
+                (Action::MoqDiscovery(prefix), MoqOperation::SubscribeTracks)
+                    if prefix.app() == Some("live") =>
+                {
+                    assert_eq!(target.namespace, prefix.namespace());
+                    30
+                }
+                (Action::Play(play), MoqOperation::SubscribeTracks) => {
+                    assert_eq!(
+                        target.namespace,
+                        ["yams", "live", play.stream.stream_name()]
+                    );
+                    match play.stream.stream_name() {
+                        "allowed" => 10,
+                        "changed" => return Ok(Decision::Allow(Approval::default())),
+                        _ => return Ok(Decision::Deny),
+                    }
+                }
+                (Action::Play(_), MoqOperation::Subscribe { track, .. }) if track == "video" => 20,
+                (Action::Play(_), MoqOperation::Fill { track, .. }) if track == "video" => 2,
+                _ => return Ok(Decision::Deny),
+            };
+            Ok(Decision::Allow(Approval {
+                attributes: PublicAttributes::new("premium".into()).unwrap(),
+                expires_at: Some(Instant::now() + Duration::from_secs(seconds)),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let auth = AdmissionService::new(Arc::new(Policy), Arc::new(Tracks));
+    let mut meta = moq_play_target(MoqOperation::SubscribeTracks);
+    let target = meta.moq.as_mut().unwrap();
+    target.namespace.pop();
+    let prefix = MoqDiscoveryIntent::try_new(target.namespace.clone()).unwrap();
+    let credential = AuthCredential::Bearer("NEVER_LOG".into());
+    let authorized = authorize(&auth, meta.clone(), prefix.clone(), &credential)
+        .await
+        .unwrap();
+    let parent = authorized.grant();
+    let mut other = meta.clone();
+    other.moq.as_mut().unwrap().operation = MoqOperation::SubscribeNamespace;
+    assert!(
+        auth.reauthorize_moq_discovery(&other, &prefix, parent)
+            .is_err()
+    );
+    let root = MoqDiscoveryIntent::try_new(Vec::new()).unwrap();
+    other = meta.clone();
+    other.moq.as_mut().unwrap().namespace.clear();
+    assert!(
+        auth.reauthorize_moq_discovery(&other, &root, parent)
+            .is_err()
+    );
+    let play = |app: &str, name: &str| PlayIntent {
+        stream: StreamIdentifier::new(app.into(), name.into()).unwrap(),
+        options: Default::default(),
+    };
+    for denied in [
+        play("other", "allowed"),
+        play("live", "SECRET"),
+        play("live", "changed"),
+    ] {
+        let error = auth
+            .authorize_moq_candidate(&meta, &denied, parent)
+            .unwrap_err();
+        assert!(!format!("{error:?} {error}").contains("SECRET"));
+    }
+    let play = play("live", "allowed");
+    let candidate = auth.authorize_moq_candidate(&meta, &play, parent).unwrap();
+    let live = |track: &str| {
+        moq_play_target(MoqOperation::Subscribe {
+            track: track.into(),
+            filter: MoqLocationFilter::NextObject,
+        })
+    };
+    assert!(
+        auth.reauthorize_moq_play(&live("audio"), &play, &candidate)
+            .is_err()
+    );
+    let subscribed = auth
+        .reauthorize_moq_play(&live("video"), &play, &candidate)
+        .unwrap();
+    let fill = moq_play_target(MoqOperation::Fill {
+        track: "video".into(),
+        filter: MoqLocationFilter::RelativeStart { groups: 1 },
+    });
+    let filled = auth
+        .reauthorize_moq_play(&fill, &play, &subscribed)
+        .unwrap();
+    for (grant, seconds) in [
+        (parent, 30),
+        (&candidate, 10),
+        (&subscribed, 10),
+        (&filled, 2),
+    ] {
+        assert_eq!(grant.subject, parent.subject);
+        assert_eq!(grant.attributes.label(), Some("premium"));
+        assert_eq!(
+            grant.expires_at,
+            Some(Instant::now() + Duration::from_secs(seconds))
+        );
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(auth.reauthorize_moq_play(&fill, &play, &filled).is_err());
+    let renewed = auth
+        .reauthorize_moq_discovery(&meta, &prefix, parent)
+        .unwrap();
+    assert_eq!(&renewed, parent);
+    tokio::time::advance(Duration::from_secs(28)).await;
+    assert!(
+        auth.reauthorize_moq_discovery(&meta, &prefix, parent)
+            .is_err()
+    );
+    assert!(auth.authorize_moq_candidate(&meta, &play, parent).is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn moq_update_keeps_subject_and_deadline_and_rechecks_target() {
     let auth = AdmissionService::new(Arc::new(Policy), Arc::new(Policy));

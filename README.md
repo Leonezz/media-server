@@ -169,7 +169,7 @@ The [36-second film](landing/media/analyzer/en/promo.mp4?raw=1) shows [v0.1.0-al
 | HTTP-FLV / HTTP-fMP4 | Serve | Pull | Yes |
 | HLS / MPEG-DASH | Serve | Pull | Yes |
 
-MoQ uses MOQT-23 with MSF-02 catalogs and LOC-05 media objects. Native QUIC accepts only `moqt-23` as the TLS ALPN. Over HTTP/3 (`h3`), WebTransport must select `moqt-23`. The Rust client uses WebTransport draft 17 with reliable stream resets (`RESET_STREAM_AT`). The server also accepts browsers that explicitly advertise draft 02 or 07 and send a trusted Origin.
+MoQ uses MOQT-23 with MSF-02 catalogs and LOC-05 media objects. Native QUIC accepts only `moqt-23` as the TLS ALPN. Over HTTP/3 (`h3`), WebTransport must select `moqt-23`. The Rust client uses WebTransport draft 17 with reliable stream resets (`RESET_STREAM_AT`). The server also accepts browsers that explicitly advertise draft 02 or 07 and send a trusted Origin. Authorized subscribers can discover local namespaces and tracks by application or by full stream name. Enumerating a prefix requires a separate grant.
 
 In the [server’s Studio console](#yams-studio), you can inspect RTMP and RTSP sessions, generate client commands, publish over WHIP and upload fragmented MP4 for CMAF. To publish or play MoQ, the browser must support the WebTransport features above and the relevant WebCodecs encoders or decoders. The players support WHEP layer switching, HTTP-FLV, HTTP-fMP4, HLS and DASH.
 

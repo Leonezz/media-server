@@ -229,12 +229,12 @@ async fn setup_does_not_grant_media_or_supply_a_fallback_target() {
 }
 
 #[tokio::test]
-async fn short_discovery_prefixes_are_rejected_without_pinning_the_session() {
+async fn foreign_discovery_prefixes_are_rejected_without_pinning_the_session() {
     use moq_formats::transport::messages::{SubscribeNamespaceRequest, SubscribeTracksRequest};
 
     let mut session = Session::new().await;
     let prefix = TrackNamespace(vec![
-        Bytes::from_static(b"yams"),
+        Bytes::from_static(b"other"),
         Bytes::from_static(b"live"),
     ]);
     for request in [
