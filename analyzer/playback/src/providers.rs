@@ -158,6 +158,11 @@ pub type AudioBackend = Box<dyn AudioDecoder + Send>;
 /// can never be silently ignored by a fixed decoder.
 pub enum AudioFactory {
     Fixed(fn() -> AudioBackend),
+    /// A fixed decoder with an independent, opt-in listening backend.
+    Concealable {
+        create: fn() -> AudioBackend,
+        playout: fn() -> Box<dyn crate::AudioPlayout>,
+    },
     Programs {
         default: AudioProgram,
         create: fn(AudioProgram, &MediaFrame) -> DecodeResult<AudioBackend>,
@@ -173,7 +178,7 @@ pub struct AudioProvider {
 impl AudioProvider {
     pub fn default_program(&self) -> Option<AudioProgram> {
         match self.factory {
-            AudioFactory::Fixed(_) => None,
+            AudioFactory::Fixed(_) | AudioFactory::Concealable { .. } => None,
             AudioFactory::Programs { default, .. } => Some(default),
         }
     }
@@ -184,8 +189,10 @@ impl AudioProvider {
         frame: &MediaFrame,
     ) -> DecodeResult<AudioBackend> {
         match (&self.factory, program) {
-            (AudioFactory::Fixed(create), None) => Ok(create()),
-            (AudioFactory::Fixed(_), Some(program)) => {
+            (AudioFactory::Fixed(create) | AudioFactory::Concealable { create, .. }, None) => {
+                Ok(create())
+            }
+            (AudioFactory::Fixed(_) | AudioFactory::Concealable { .. }, Some(program)) => {
                 Err(MissingBackend::Program(program.id()).audio_error(frame))
             }
             (AudioFactory::Programs { create, default }, requested) => {
@@ -552,6 +559,15 @@ impl AudioCursor {
             playback: self.playback,
             program: self.program,
             backend: None,
+        }
+    }
+
+    /// The factory and the measurement cursor never share mutable state.
+    /// An explicit programme cannot be played by a fixed provider.
+    pub fn playout_factory(&self, codec: CodecId) -> Option<fn() -> Box<dyn crate::AudioPlayout>> {
+        match (&self.provider(codec)?.factory, self.program) {
+            (AudioFactory::Concealable { playout, .. }, None) => Some(*playout),
+            _ => None,
         }
     }
 

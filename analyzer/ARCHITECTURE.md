@@ -1450,6 +1450,16 @@ sample counts and codec configuration. A loss interval stays distinct from
 decoded silence. Playback operates on a bounded sample window with channel and
 loop controls. Leaving the audio task or changing source stops the output.
 
+For Opus, the desktop can opt into [gap concealment](runtime/src/context/playout.rs)
+for one measured window. The default preview and WAV use silence in gaps.
+Only a requested listening pass opens a separate codec instance and replays
+the bounded packet list. Timed empty frames may use recent decoded sound.
+Clock holes, malformed packets and short payloads do not authorize synthesis.
+Each affected signal keeps its source frame, coded offset, output mapping
+and synthesized prefix. Only the device mixer can substitute these rows.
+Measurements, plots, evidence, verified intervals and exports still use the
+original spans. The plot owns cancellation and discards late completions.
+
 ### Export
 
 The [range form](gpui/src/layout/export_dialog.rs) shows the requested inclusive
