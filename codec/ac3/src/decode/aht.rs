@@ -33,12 +33,42 @@ pub struct AdaptiveHybridInfo {
 }
 
 /// Gain word coding and active HEBAP range, Table E.2.3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(table = "eac3.gaqmod", spec = media_standards::ETSI_TS_102_366_V141, clause = "Table E.2.3")]
 pub enum GaqMode {
-    Off,
-    OneOrTwo,
-    OneOrFour,
-    Grouped,
+    #[inspect(label = "GAQ disabled")]
+    Off = 0,
+    #[inspect(label = "GAQ gains 1 or 2")]
+    OneOrTwo = 1,
+    #[inspect(label = "GAQ gains 1 or 4")]
+    OneOrFour = 2,
+    #[inspect(label = "Grouped GAQ gains 1, 2 or 4")]
+    Grouped = 3,
+}
+
+impl TryFrom<u8> for GaqMode {
+    type Error = Ac3Error;
+
+    fn try_from(value: u8) -> Result<Self, Ac3Error> {
+        match value {
+            0 => Ok(Self::Off),
+            1 => Ok(Self::OneOrTwo),
+            2 => Ok(Self::OneOrFour),
+            3 => Ok(Self::Grouped),
+            _ => Err(Ac3Error::InvalidField {
+                field: Header::F.gaqmod.descriptor().name,
+                value,
+                max: Self::Grouped.into(),
+            }),
+        }
+    }
+}
+
+impl From<GaqMode> for u8 {
+    fn from(mode: GaqMode) -> Self {
+        mode as u8
+    }
 }
 
 impl GaqMode {
@@ -77,7 +107,11 @@ impl GaqGain {
 #[wire(id = "aht_gain", spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.4", semantics = "Annex E.2.4.4.2")]
 struct GainWord {
     /// One gain bit or a five-bit triplet in ascending frequency order.
-    #[wire(table = "Table E.2.4")]
+    #[wire(
+        table = "Table E.2.4",
+        constraint = "Annex E.2.4.4.2",
+        note = "Grouped words encode three base-3 digits. Codes 27 through 31 are reserved."
+    )]
     gaqgain: u8,
 }
 
@@ -129,13 +163,7 @@ struct Header {
 
 impl Header {
     fn read(b: &mut impl BitCursor, allocation: &[u8]) -> Result<Self, Ac3Error> {
-        let gaqmod = match b.u8_bits(Self::F.gaqmod, 2)? {
-            0 => GaqMode::Off,
-            1 => GaqMode::OneOrTwo,
-            2 => GaqMode::OneOrFour,
-            3 => GaqMode::Grouped,
-            _ => unreachable!("two-bit gaqmod"),
-        };
+        let gaqmod = b.try_map_bits(Self::F.gaqmod, 2, |v| GaqMode::try_from(v as u8))?;
         // Triplets span only active bins. A short final group still takes
         // one complete word. Inactive bins never consume a gain element.
         let mut gains = vec![None; allocation.len()];
@@ -291,5 +319,39 @@ impl Hybrid {
             mode: data.header.gaqmod,
             gains: data.header.gains.clone(),
         }
+    }
+}
+
+#[test]
+fn gain_triplets_skip_inactive_bins_and_consume_the_two_digit_tail() {
+    use GaqGain::{Four, One, Two};
+    use wire_codec::MsbBitReader;
+    let pointers = [7, 8, 11, 12, 0, 16, 17, 8, 18, 19];
+    for (bytes, consumed, active) in [
+        ([0b0110_1000, 0], 5, vec![(1, Two), (2, One), (7, Two)]),
+        (
+            [0b1010_1010, 0],
+            7,
+            vec![(1, Four), (2, One), (3, Four), (5, One), (7, Four)],
+        ),
+        // 00 01 10 in base three is 5. The final group (2,0,pad) is 18.
+        (
+            [0b1100_1011, 0b0010_0000],
+            12,
+            vec![(1, One), (2, Two), (3, Four), (5, Four), (7, One)],
+        ),
+    ] {
+        let mut bits = MsbBitReader::new(&bytes);
+        let header = Header::read(&mut bits, &pointers).unwrap();
+        assert_eq!(remaining(&bits), 16 - consumed);
+        assert_eq!(
+            header
+                .gains
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, g)| g.map(|v| (i, v)))
+                .collect::<Vec<_>>(),
+            active
+        );
     }
 }

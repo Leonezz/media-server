@@ -15,7 +15,9 @@ use crate::{Ac3Error, Eac3Feature, Eac3StreamType, EnhancedBitStreamInfo, config
 #[wire_transient(
     ahte,
     semantics = "Annex E.1.3.2.2",
-    doc = "Enables signalling of adaptive hybrid transform use in the frame."
+    doc = "Enables signalling of adaptive hybrid transform use in the frame.",
+    constraint = "Annex E.2.4.1",
+    note = "When set, at least one eligible spectrum must select AHT."
 )]
 #[wire_transient(
     snroffststr,

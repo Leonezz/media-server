@@ -6,7 +6,21 @@ use codec_ac3::decode::{GaqGain, GaqMode};
 use wire_codec::{BitPos, BitWrite, MsbBitWriter, NodeStatus, SyntaxValue};
 
 fn mono(snr: u64, lfe: bool, updated: bool, codewords: impl FnOnce(&mut MsbBitWriter)) -> Vec<u8> {
-    sized_frame_with_layout(256, 0, 0, 3, (1, lfe), |b| {
+    mono_stream(snr, lfe, updated, None, codewords)
+}
+
+fn mono_stream(
+    snr: u64,
+    lfe: bool,
+    updated: bool,
+    map: Option<u16>,
+    codewords: impl FnOnce(&mut MsbBitWriter),
+) -> Vec<u8> {
+    sized_frame_with_layout(256, u8::from(map.is_some()), 0, 3, (1, lfe), |b| {
+        if let Some(bits) = map {
+            b.write_bit(true);
+            b.write_bits(16, bits.into()).unwrap();
+        }
         b.write_bits(3, 0).unwrap(); // mix, info, additional BSI
         b.write_bits(2, 1).unwrap(); // frame exponent table, AHT
         b.write_bits(2, u64::from(updated)).unwrap();
@@ -15,7 +29,9 @@ fn mono(snr: u64, lfe: bool, updated: bool, codewords: impl FnOnce(&mut MsbBitWr
         if lfe {
             b.write_bits(6, 0b100000).unwrap();
         }
-        b.write_bits(5, 0).unwrap(); // converter
+        if map.is_none() {
+            b.write_bits(5, 0).unwrap();
+        } // converter
         b.write_bit(true);
         if lfe {
             b.write_bit(true);
@@ -39,7 +55,9 @@ fn mono(snr: u64, lfe: bool, updated: bool, codewords: impl FnOnce(&mut MsbBitWr
         if updated {
             b.write_bits(10, snr).unwrap();
         }
-        b.write_bit(false); // conversion SNR
+        if map.is_none() {
+            b.write_bit(false);
+        } // conversion SNR
         codewords(b);
         for i in 1..6 {
             b.write_bits(3, 0).unwrap();
@@ -49,7 +67,9 @@ fn mono(snr: u64, lfe: bool, updated: bool, codewords: impl FnOnce(&mut MsbBitWr
                     b.write_bits(10, 700).unwrap();
                 }
             }
-            b.write_bit(false);
+            if map.is_none() {
+                b.write_bit(false);
+            }
         }
     })
 }
@@ -253,6 +273,23 @@ fn gain_words_and_both_escape_sizes_match_continuous_float_pcm() {
         let spectrum = &frame.blocks[0].channels[0].spectrum;
         let aht = spectrum.adaptive_hybrid.as_ref().unwrap();
         assert_eq!(aht.mode, expected_mode);
+        assert_eq!(u8::from(aht.mode), mode as u8);
+        let node = report
+            .tree
+            .find_by_path("body.bits.audblk[0].mantissas[0].gaqmod")
+            .unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(mode));
+        assert_eq!(
+            node.meaning.as_deref(),
+            Some(
+                [
+                    "GAQ disabled",
+                    "GAQ gains 1 or 2",
+                    "GAQ gains 1 or 4",
+                    "Grouped GAQ gains 1, 2 or 4"
+                ][mode as usize]
+            )
+        );
         assert_eq!(aht.payload, 272..end);
         assert_eq!(spectrum.bit_allocation, [8; 73]);
         field(
@@ -438,6 +475,7 @@ fn reserved_triplets_stop_on_the_gain_word_and_do_not_commit_overlap() {
 #[derive(Clone, Copy)]
 enum Stereo {
     Coded(u8),
+    LeftWithoutRematrix,
     RefreshCoupling,
     EnableDitherAfterFirst,
 }
@@ -445,6 +483,7 @@ enum Stereo {
 fn stereo(case: Stereo) -> Vec<u8> {
     let (mask, spx, refresh, signal) = match case {
         Stereo::Coded(mask) => (mask, true, false, true),
+        Stereo::LeftWithoutRematrix => (2, true, false, true),
         Stereo::RefreshCoupling => (1, true, true, true),
         Stereo::EnableDitherAfterFirst => (4, false, false, false),
     };
@@ -489,7 +528,15 @@ fn stereo(case: Stereo) -> Vec<u8> {
                 for _ in 0..2 {
                     b.write_bits(26, 0x20_20_20).unwrap();
                 }
-                b.write_bits(2, if signal { 2 } else { 0 }).unwrap(); // rematrix
+                b.write_bits(
+                    2,
+                    if matches!(case, Stereo::Coded(_)) {
+                        2
+                    } else {
+                        0
+                    },
+                )
+                .unwrap(); // rematrix
                 for i in 0..3 {
                     b.write_bits(4, if i == 0 { 2 } else { 4 }).unwrap();
                     for _ in 0..3 {
@@ -629,4 +676,229 @@ fn uncoded_hybrid_bins_honor_each_blocks_dither_and_keep_channels_independent() 
         decoded,
         Decoder::new().inspect_eac3(data.into()).parsed.unwrap()
     );
+}
+
+#[test]
+fn selection_is_required_even_when_no_spectrum_is_eligible() {
+    let bad = sized_frame(64, 0, 0, 3, 1, |b| {
+        b.write_bits(5, 1).unwrap(); // ahte
+        b.write_bits(10, 0).unwrap();
+        b.write_bits(5, 31).unwrap(); // D45 in all six blocks
+        b.write_bits(5, 0).unwrap();
+    });
+    let report = Decoder::new().inspect_eac3(bad.into());
+    assert!(matches!(
+        report.parsed,
+        Err(Ac3Error::InvalidField { field: "ahte", .. })
+    ));
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("body.bits.audfrm.ahte")
+            .unwrap()
+            .status,
+        NodeStatus::Invalid
+    );
+    assert!(
+        report
+            .tree
+            .find_by_path("body.bits.audfrm.aht[0].chahtinu")
+            .is_none()
+    );
+}
+
+#[test]
+fn rematrix_alone_propagates_the_opposite_hybrid_sources() {
+    for (case, shared) in [
+        (Stereo::Coded(2), true),
+        (Stereo::LeftWithoutRematrix, false),
+    ] {
+        let decoded = Decoder::new().decode_eac3(&stereo(case)).unwrap();
+        let channels = &decoded.blocks[5].channels;
+        let left = &channels[0].window.current_dependencies;
+        let right = &channels[1].window.current_dependencies;
+        assert_eq!(left.len(), 2);
+        if shared {
+            assert_eq!(right, left);
+        } else {
+            assert!(right.is_empty());
+        }
+    }
+}
+
+// Frame exponent index 0 selects D15 once for each spectrum. Write a
+// nonzero final group in the left channel. Its remaining digits supply
+// the first right-channel bins after the AHT coupling channel.
+#[test]
+fn ordinary_groups_cross_the_six_block_coupling_payload() {
+    for (snr, offset, width, word, left, right, coupled, expected) in [
+        (
+            108,
+            60,
+            5,
+            5,
+            65,
+            60,
+            26,
+            [
+                -0.056708112,
+                -0.093247131,
+                0.126306459,
+                0.005000840,
+                -0.117614441,
+            ],
+        ),
+        (
+            124,
+            63,
+            7,
+            19,
+            85,
+            78,
+            98,
+            [
+                0.039790988,
+                -0.229470551,
+                0.166869968,
+                0.077946544,
+                -0.095701054,
+            ],
+        ),
+        (
+            188,
+            140,
+            7,
+            10,
+            147,
+            140,
+            650,
+            [
+                0.168141767,
+                0.137372851,
+                -0.155887693,
+                -0.073066376,
+                0.051892158,
+            ],
+        ),
+    ] {
+        let data = sized_frame(384, 0, 0, 3, 2, |b| {
+            b.write_bits(7, 0b000_01_00).unwrap();
+            b.write_bits(8, 0x7e).unwrap();
+            b.write_bits(6, 0b10_0000).unwrap();
+            b.write_bits(25, 0).unwrap(); // three D15 entries, two converter entries
+            b.write_bits(3, 4).unwrap(); // cplahtinu only
+            b.write_bits(10, snr).unwrap();
+            b.write_bit(false);
+            for t in 0..6 {
+                b.write_bits(6, 0).unwrap();
+                if t == 0 {
+                    b.write_bits(11, 0).unwrap();
+                    for _ in 0..2 {
+                        b.write_bits(26, 0x20_20_20).unwrap();
+                    }
+                    b.write_bits(2, 0).unwrap();
+                    for i in 0..3 {
+                        b.write_bits(4, if i == 0 { 2 } else { 4 }).unwrap();
+                        for _ in 0..12 {
+                            b.write_bits(7, 62).unwrap();
+                        }
+                        if i > 0 {
+                            b.write_bits(2, 0).unwrap();
+                        }
+                    }
+                } else {
+                    b.write_bits(3, 0).unwrap();
+                }
+                b.write_bit(t == 0);
+                if t == 0 {
+                    b.write_bits(11, 0b10_01_01_10_111).unwrap();
+                }
+                b.write_bits(if t == 0 { 10 } else { 5 }, 0).unwrap();
+                for _ in 0..offset {
+                    b.write_bit(false);
+                }
+                b.write_bits(width, word).unwrap();
+                let total = left + right + if t == 0 { coupled } else { 0 };
+                for _ in offset + width as usize..total {
+                    b.write_bit(false);
+                }
+            }
+        });
+        let frame = Decoder::new().decode_eac3(&data).unwrap();
+        let report = Decoder::new().inspect_eac3(data.into());
+        assert_eq!(report.parsed.unwrap(), frame);
+        for (i, block) in frame.blocks.iter().enumerate() {
+            assert_eq!(block.channels[0].spectrum.mantissa_bits, left);
+            assert_eq!(block.channels[1].spectrum.mantissa_bits, right);
+            let shared = &block.coupling.as_ref().unwrap().spectrum;
+            assert!(shared.adaptive_hybrid.is_some());
+            assert_eq!(shared.mantissa_bits, if i == 0 { coupled } else { 0 });
+        }
+        // Right-channel PCM from FFmpeg's native floating-point decoder.
+        for (index, pcm) in [415, 995, 1115, 1621, 3071].into_iter().zip(expected) {
+            assert!(
+                (f64::from(frame.samples[index]) - pcm).abs() < 1e-6,
+                "{snr} {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dependent_lfe_replaces_the_primary_and_keeps_packet_relative_history() {
+    use codec_ac3::{
+        Eac3Packet, Eac3ProgramId,
+        decode::{Eac3BlockScan, Eac3Decoder, Eac3Selection},
+    };
+    use wire_codec::WireInspectWith;
+    let primary = mono(0, true, false, |b| b.write_bits(4, 0).unwrap());
+    let dependent = mono_stream(192, true, false, Some(0x0101), |b| {
+        scalar(b, 3, 73, 0);
+        scalar(b, 3, 7, 1);
+    });
+    let packet = Bytes::from([primary, dependent].concat());
+    let scan = Eac3Packet::inspect_bytes_with(
+        packet.clone(),
+        Eac3BlockScan {
+            cancelled: &mut || false,
+        },
+    );
+    scan.parsed.unwrap();
+    coverage(&scan.tree, packet.len());
+    let prefix = "substreams.frame[1].syncframe.body.bits";
+    let mut selected = Eac3Decoder::new(Eac3Selection::Complete(Eac3ProgramId::PRIMARY));
+    selected.decode_pcm(&packet, None).unwrap();
+    let frame = selected.decode(&packet, None).unwrap();
+    assert_eq!(
+        frame.channels,
+        [
+            Channel::FrontCenter,
+            Channel::LowFrequency,
+            Channel::BackCenter
+        ]
+    );
+    assert_eq!(frame.frames[0].output_channels, [Some(0), None]);
+    assert_eq!(frame.frames[1].output_channels, [Some(1), Some(2)]);
+    let blocks = &frame.frames[1].blocks;
+    for (slot, name) in [(0, "lfe_mantissas"), (1, "mantissas[0]")] {
+        let source = scan
+            .tree
+            .find_by_path(&format!("{prefix}.audblk[0].{name}"))
+            .unwrap();
+        let first = &blocks[0].channels[slot];
+        let aht = first.spectrum.adaptive_hybrid.as_ref().unwrap();
+        assert_eq!(
+            aht.payload,
+            source.span.start.to_wire_bits() as usize..source.span.end.to_wire_bits() as usize
+        );
+        assert!(aht.selection.start >= 256 * 8);
+        assert_eq!(
+            first.window.previous_dependencies,
+            [aht.selection.clone(), aht.payload.clone()]
+        );
+        assert_eq!(
+            first.window.previous_dependencies,
+            blocks[5].channels[slot].window.current_dependencies
+        );
+    }
 }
