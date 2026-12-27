@@ -435,14 +435,18 @@ enum SamplingFrequency {
 
 **无状态选择。** 纯计算由领域函数一次完成。成功时可用 `Resolved<T, S>` 表示值 `T` 与实际来源 `S`。如结果可能未知、冲突或不适用，另用带原因的结果表达，禁止填入默认成功值。无需把领域判断写成通用表达式语言。
 
-例如 [MP4 Fragment](../../adapters/mp4/src/fragment.rs) 中的样本时长可由以下操作返回。这里演示接口形状，实际实现保留该模块的严格播放和容错索引两种策略。
+例如 [MP4 Fragment](../../adapters/mp4/src/fragment.rs) 在计算样本布局时直接选出 `SampleDuration`。每个 `traf` 先确定继承值，每个样本再按自身声明覆盖。用 `ticks()` 取本轨时基下的时长。
 
 ```text
-SampleDuration.resolve(sample.duration, tfhd.default_duration, trex.default_duration)
-  → Known(ticks, Sample | Fragment | Track) 或 Unknown(reason)
+trun 样本显式声明      → Sample(ticks)
+否则 tfhd 有默认值     → Fragment(ticks)
+否则有同轨 trex       → Track { trex, ticks }
+其余                  → Missing
 ```
 
-- 样本显式为 `0` 时，选择阶段仍认定来自样本，合法性由相应校验判断。样本缺席、片段和轨道都为 `1024` 时，来源为片段。全部缺席则不能推算下一 DTS。真实使用时将来源角色绑定到对应的样本、片段或轨道声明实例。
+- 样本显式为 `0` 时，选择阶段仍认定来自样本，合法性由相应校验判断。样本时长缺席、片段和轨道都为 `1024` 时，来源为片段。全部缺席则不能推算下一 DTS。
+- 需要留证时，严格播放用 `resolve_moof_samples_with_durations`，容错索引用 `index_fragment_with_durations`。回调按语法顺序收到参与布局的选中样本的 `DurationBinding` 和借用的 `FragmentRowResult`。用 `moof_offset` 和筛选、DTS 排序前的零基 `traf/run/sample` 定位原行，`trex` 是传入的 `all_trex` 切片下标。跨调用保存时由调用者同时绑定输入身份与初始化版本，按预算保留所需行。
+- 严格路径报告首个失败行后停止，整次成功才提交解码时钟。容错路径可继续报告后续失败行。行成功只证明局部布局成功，若在解码或布局前置校验中止则没有对应行。
 - 下一个样本的字节起点和解码时钟分别推进。缺时长不抹掉可定位的字节，缺偏移也不抹掉已知时间。出现独立锚点后各自恢复，不能跨缺口猜测。
 
 **有状态选择。** 持有配置的模块维护以下三个对象。可用变化点和连续使用区间压缩存储，不必给每帧复制一份配置。
