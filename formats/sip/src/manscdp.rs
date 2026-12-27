@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use wire_codec::{
     StructSchema, TextCursor, TextInspect, WireInspect, WireSchema,
-    xml::{XmlReader, write_escaped},
+    xml::{StartTag, XmlReader, write_escaped},
 };
 
 use crate::{
@@ -14,14 +14,22 @@ use crate::{
 
 pub const MANSCDP_MAX_DEPTH: usize = 8;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name="catalog_item", spec=media_standards::GB_T_28181_2022, syntax="Annex A.2")]
 pub struct CatalogItem {
+    /// Identifier of this catalog device or channel.
     pub device_id: String,
+    /// Device or channel name.
     pub name: String,
+    /// Manufacturer of the listed device.
     pub manufacturer: String,
+    /// Device model designation.
     pub model: String,
+    /// Online or offline status of this entry.
     pub status: String,
+    /// Whether the entry can have child devices.
     pub parental: Option<String>,
+    /// Identifier of the parent in the catalog hierarchy.
     pub parent_id: Option<String>,
 }
 
@@ -32,74 +40,53 @@ pub struct CatalogItem {
 #[wire_transient(comment, doc = "XML comment node.")]
 #[wire_transient(token, doc = "XML markup or character data token.")]
 #[wire_scope(root, doc = "Top-level MANSCDP command element.")]
+#[wire_opaque(extension, doc = "Uninterpreted extension element.")]
+#[wire_transient(
+    num,
+    doc = "Number of items in this DeviceList, independent of the catalog total."
+)]
 #[wire_scope(item, doc = "Repeated catalog DeviceList Item element.")]
 pub enum ManscdpMessage {
     KeepaliveNotify {
-        #[wire(skip)]
         sn: u32,
-        #[wire(skip)]
         device_id: String,
-        #[wire(skip)]
         status: String,
     },
     CatalogQuery {
-        #[wire(skip)]
         sn: u32,
-        #[wire(skip)]
         device_id: String,
     },
     CatalogResponse {
-        #[wire(skip)]
         sn: u32,
-        #[wire(skip)]
         device_id: String,
-        #[wire(skip)]
         sum_num: usize,
-        #[wire(skip)]
         items: Vec<CatalogItem>,
     },
     DeviceInfoQuery {
-        #[wire(skip)]
         sn: u32,
-        #[wire(skip)]
         device_id: String,
     },
     DeviceInfoResponse {
-        #[wire(skip)]
         sn: u32,
-        #[wire(skip)]
         device_id: String,
-        #[wire(skip)]
         manufacturer: String,
-        #[wire(skip)]
         model: String,
-        #[wire(skip)]
         firmware: String,
-        #[wire(skip)]
         result: String,
     },
     DeviceControlPtz {
-        #[wire(skip)]
         sn: u32,
-        #[wire(skip)]
         device_id: String,
-        #[wire(skip)]
         ptz_cmd: GbPtzCommand,
     },
     BroadcastNotify {
-        #[wire(skip)]
         sn: u32,
-        #[wire(skip)]
         source_id: String,
-        #[wire(skip)]
         target_id: String,
     },
     BroadcastResponse {
-        #[wire(skip)]
         sn: u32,
-        #[wire(skip)]
         device_id: String,
-        #[wire(skip)]
         result: String,
     },
 }
@@ -260,6 +247,7 @@ struct ManscdpScratch {
     /// Total number of matching catalog entries across all pages.
     sum_num: usize,
     /// Catalog entries carried by this response.
+    #[wire(rename = "device_list")]
     items: Vec<CatalogItem>,
     /// Device manufacturer.
     manufacturer: String,
@@ -293,109 +281,91 @@ impl TextInspect for ManscdpMessage {
         let root_name = root.local_name().to_owned();
         let mut scratch = ManscdpScratch::default();
 
-        xml.element(c, f.root, None, root, |rc, reader, _| {
-            while let Some(child) = reader.next_child(rc, f.token)? {
-                match child.local_name() {
-                    "CmdType" => {
-                        let (_, v) = reader.text(rc, f.token)?;
-                        scratch.cmd_type = v;
-                    }
-                    "SN" => {
-                        let (_, v) = reader.text(rc, f.token)?;
-                        scratch.sn =
-                            Some(
-                                v.parse::<u32>()
-                                    .map_err(|_| SipFormatError::InvalidManscdp {
-                                        reason: "invalid SN integer",
-                                    })?,
-                            );
-                    }
-                    "DeviceID" => {
-                        scratch.device_id = reader.text(rc, f.token)?.1;
-                    }
-                    "Status" => {
-                        scratch.status = reader.text(rc, f.token)?.1;
-                    }
-                    "SumNum" => {
-                        let (_, v) = reader.text(rc, f.token)?;
-                        scratch.sum_num =
-                            v.parse::<usize>()
-                                .map_err(|_| SipFormatError::InvalidManscdp {
-                                    reason: "invalid SumNum",
-                                })?;
-                    }
-                    "Manufacturer" => scratch.manufacturer = reader.text(rc, f.token)?.1,
-                    "Model" => scratch.model = reader.text(rc, f.token)?.1,
-                    "Firmware" => scratch.firmware = reader.text(rc, f.token)?.1,
-                    "Result" => scratch.result = reader.text(rc, f.token)?.1,
-                    "PTZCmd" => {
-                        let (raw, text) = reader.text(rc, f.token)?;
-                        scratch.ptz_cmd = Some(
-                            rc.try_map_str(ManscdpScratch::F.ptz_cmd, raw, |_| {
-                                GbPtzCommand::hex_bytes(&text)
-                            })
-                            .and_then(|bytes| {
-                                if C::TRACING {
-                                    let decoded = bytes::Bytes::copy_from_slice(&bytes);
-                                    let report = GbPtzCommand::inspect_bytes(decoded.clone());
-                                    rc.attach_decoded_to_last("ptz_command", decoded, report.tree);
-                                    report.parsed
-                                } else {
-                                    GbPtzCommand::from_bytes(&bytes)
-                                }
-                            }),
-                        );
-                    }
-                    "SourceID" => scratch.source_id = reader.text(rc, f.token)?.1,
-                    "TargetID" => scratch.target_id = reader.text(rc, f.token)?.1,
-                    "DeviceList" => {
-                        while let Some(item_tag) = reader.next_child(rc, f.token)? {
-                            if item_tag.local_name() == "Item" {
-                                let idx = scratch.items.len() as u32;
-                                let mut item = CatalogItem {
-                                    device_id: String::new(),
-                                    name: String::new(),
-                                    manufacturer: String::new(),
-                                    model: String::new(),
-                                    status: "ON".to_owned(),
-                                    parental: None,
-                                    parent_id: None,
-                                };
-                                reader.element(rc, f.item, Some(idx), item_tag, |ic, ir, _| {
-                                    while let Some(field) = ir.next_child(ic, f.token)? {
-                                        match field.local_name() {
-                                            "DeviceID" => item.device_id = ir.text(ic, f.token)?.1,
-                                            "Name" => item.name = ir.text(ic, f.token)?.1,
-                                            "Manufacturer" => {
-                                                item.manufacturer = ir.text(ic, f.token)?.1
-                                            }
-                                            "Model" => item.model = ir.text(ic, f.token)?.1,
-                                            "Status" => item.status = ir.text(ic, f.token)?.1,
-                                            "Parental" => {
-                                                item.parental = Some(ir.text(ic, f.token)?.1)
-                                            }
-                                            "ParentID" => {
-                                                item.parent_id = Some(ir.text(ic, f.token)?.1)
-                                            }
-                                            _ => {
-                                                let _ = ir.skip(ic, &field, f.token)?;
-                                            }
-                                        }
-                                    }
-                                    Ok::<_, SipFormatError>(())
-                                })?;
-                                scratch.items.push(item);
-                            } else {
-                                let _ = reader.skip(rc, &item_tag, f.token)?;
-                            }
+        let fields = ManscdpScratch::F;
+        xml.element(c, f.root, None, root, |rc, reader, root| {
+            reader.children(
+                rc,
+                &root,
+                f.token,
+                |rc, reader, child| -> SipFormatResult<()> {
+                    match child.local_name() {
+                        "CmdType" => {
+                            scratch.cmd_type = reader.text_field(rc, &child, fields.cmd_type)?
                         }
+                        "SN" => {
+                            let (raw, value) = reader.scalar(rc, &child, fields.sn)?;
+                            scratch.sn = Some(rc.try_map_uint_str(fields.sn, raw, |_| {
+                                let sn = value.parse::<u32>().map_err(|_| {
+                                    SipFormatError::InvalidManscdp {
+                                        reason: "invalid SN integer",
+                                    }
+                                })?;
+                                Ok::<_, SipFormatError>((u64::from(sn), sn))
+                            })?);
+                        }
+                        "DeviceID" => {
+                            scratch.device_id =
+                                reader.redacted_field(rc, &child, fields.device_id)?
+                        }
+                        "Status" => {
+                            scratch.status = reader.text_field(rc, &child, fields.status)?
+                        }
+                        "SumNum" => {
+                            let (raw, value) = reader.scalar(rc, &child, fields.sum_num)?;
+                            scratch.sum_num = rc
+                                .try_map_uint_str(fields.sum_num, raw, |_| catalog_count(&value))?;
+                        }
+                        "Manufacturer" => {
+                            scratch.manufacturer =
+                                reader.text_field(rc, &child, fields.manufacturer)?
+                        }
+                        "Model" => scratch.model = reader.text_field(rc, &child, fields.model)?,
+                        "Firmware" => {
+                            scratch.firmware = reader.text_field(rc, &child, fields.firmware)?
+                        }
+                        "Result" => {
+                            scratch.result = reader.text_field(rc, &child, fields.result)?
+                        }
+                        "PTZCmd" => {
+                            let (raw, text) = reader.scalar(rc, &child, fields.ptz_cmd)?;
+                            scratch.ptz_cmd = Some(
+                                rc.try_map_str(fields.ptz_cmd, raw, |_| {
+                                    GbPtzCommand::hex_bytes(&text)
+                                })
+                                .and_then(|bytes| {
+                                    if C::TRACING {
+                                        let decoded = bytes::Bytes::copy_from_slice(&bytes);
+                                        let report = GbPtzCommand::inspect_bytes(decoded.clone());
+                                        rc.attach_decoded_to_last(
+                                            "ptz_command",
+                                            decoded,
+                                            report.tree,
+                                        );
+                                        report.parsed
+                                    } else {
+                                        GbPtzCommand::from_bytes(&bytes)
+                                    }
+                                }),
+                            );
+                        }
+                        "SourceID" => {
+                            scratch.source_id =
+                                reader.redacted_field(rc, &child, fields.source_id)?
+                        }
+                        "TargetID" => {
+                            scratch.target_id =
+                                reader.redacted_field(rc, &child, fields.target_id)?
+                        }
+                        "DeviceList" => {
+                            reader.element(rc, fields.items, None, child, |c, r, list| {
+                                scratch.read_device_list(c, r, list)
+                            })?
+                        }
+                        _ => reader.extension(rc, child, f.extension)?,
                     }
-                    _ => {
-                        let _ = reader.skip(rc, &child, f.token)?;
-                    }
-                }
-            }
-            Ok::<_, SipFormatError>(())
+                    Ok(())
+                },
+            )
         })?;
         xml.finish(c, f.token)?;
 
@@ -458,5 +428,183 @@ impl TextInspect for ManscdpMessage {
                 reason: "unsupported root/CmdType combination",
             }),
         }
+    }
+}
+
+fn catalog_count(value: &str) -> SipFormatResult<(u64, usize)> {
+    let n = value
+        .parse::<usize>()
+        .map_err(|_| SipFormatError::InvalidManscdp {
+            reason: "invalid catalog count",
+        })?;
+    Ok((n as u64, n))
+}
+
+impl ManscdpScratch {
+    fn read_device_list<'a, C: TextCursor<'a>>(
+        &mut self,
+        c: &mut C,
+        r: &mut XmlReader<'a>,
+        list: StartTag<'a>,
+    ) -> SipFormatResult<()> {
+        let f = ManscdpMessage::F;
+        // SumNum is the total across pages. Never reserve storage from either advertised count.
+        let declared = list
+            .attrs
+            .iter()
+            .find(|a| a.name == "Num")
+            .map(|a| c.try_map_uint_str(f.num, a.raw, |_| catalog_count(&a.value)))
+            .transpose()?;
+        let start = self.items.len();
+        r.children(c, &list, f.token, |c, r, tag| -> SipFormatResult<()> {
+            if tag.local_name() == "Item" {
+                let idx = u32::try_from(self.items.len()).map_err(|_| {
+                    SipFormatError::InvalidManscdp {
+                        reason: "too many catalog entries",
+                    }
+                })?;
+                self.items
+                    .push(r.element(c, f.item, Some(idx), tag, CatalogItem::read)?);
+            } else {
+                r.extension(c, tag, f.extension)?;
+            }
+            Ok(())
+        })?;
+        if declared.is_some_and(|n| n != self.items.len() - start) {
+            return Err(SipFormatError::InvalidManscdp {
+                reason: "DeviceList Num does not match item count",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl CatalogItem {
+    fn read<'a, C: TextCursor<'a>>(
+        c: &mut C,
+        r: &mut XmlReader<'a>,
+        tag: StartTag<'a>,
+    ) -> SipFormatResult<Self> {
+        let doc = ManscdpMessage::F;
+        let f = Self::F;
+        let mut item = Self {
+            device_id: String::new(),
+            name: String::new(),
+            manufacturer: String::new(),
+            model: String::new(),
+            status: "ON".to_owned(),
+            parental: None,
+            parent_id: None,
+        };
+        r.children(c, &tag, doc.token, |c, r, field| -> SipFormatResult<()> {
+            match field.local_name() {
+                "DeviceID" => item.device_id = r.redacted_field(c, &field, f.device_id)?,
+                "Name" => item.name = r.text_field(c, &field, f.name)?,
+                "Manufacturer" => item.manufacturer = r.text_field(c, &field, f.manufacturer)?,
+                "Model" => item.model = r.text_field(c, &field, f.model)?,
+                "Status" => item.status = r.text_field(c, &field, f.status)?,
+                "Parental" => item.parental = Some(r.text_field(c, &field, f.parental)?),
+                "ParentID" => item.parent_id = Some(r.redacted_field(c, &field, f.parent_id)?),
+                _ => r.extension(c, field, doc.extension)?,
+            }
+            Ok(())
+        })?;
+        Ok(item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::{BitHit, NodeStatus};
+
+    const PAGE: &str = concat!(
+        "<Response><CmdType>Catalog</CmdType><SN>42</SN><DeviceID>PRIVATE</DeviceID>",
+        "<SumNum>30</SumNum><DeviceList Num=\"2\"><Item><DeviceID>a</DeviceID>",
+        "<Name>门&amp;廊</Name><Model/><Status>OFF</Status><Unknown><Item/></Unknown></Item>",
+        "<Item><DeviceID>b</DeviceID><Name>摄像机</Name><ParentID>a</ParentID></Item>",
+        "</DeviceList></Response>"
+    );
+
+    #[test]
+    fn catalog_page_counts_and_raw_spans() {
+        let report = ManscdpMessage::inspect_text(PAGE);
+        let decoded = ManscdpMessage::parse(PAGE).unwrap();
+        assert_eq!(report.parsed.unwrap(), decoded);
+        let ManscdpMessage::CatalogResponse {
+            sn, sum_num, items, ..
+        } = decoded
+        else {
+            panic!()
+        };
+        assert_eq!((sn, sum_num, items.len()), (42, 30, 2));
+        assert_eq!(items[0].name, "门&廊");
+        assert!(items[0].model.is_empty());
+        assert_eq!(items[0].status, "OFF");
+        assert_eq!(items[1].parent_id.as_deref(), Some("a"));
+        for (field, expected) in [
+            ("cmd_type", "Catalog"),
+            ("sn", "42"),
+            ("device_id", "PRIVATE"),
+            ("sum_num", "30"),
+            ("device_list.num", "2"),
+            ("device_list.item[0].name", "门&amp;廊"),
+            ("device_list.item[0].status", "OFF"),
+            ("device_list.item[1].name", "摄像机"),
+            ("device_list.item[1].parent_id", "a"),
+        ] {
+            let node = report
+                .tree
+                .find_by_path(&format!("manscdp_message.root.{field}"))
+                .unwrap_or_else(|| panic!("{field}"));
+            assert_eq!(&PAGE[node.span.byte_range()], expected);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+        assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+        for (n, _) in PAGE.char_indices() {
+            assert!(ManscdpMessage::parse(&PAGE[..n]).is_err(), "{n}");
+            assert!(
+                ManscdpMessage::inspect_text(&PAGE[..n]).parsed.is_err(),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_counts_point_to_their_own_text_and_empty_lists_stop_at_their_end() {
+        for (field, original) in [
+            ("sn", "42"),
+            ("sum_num", "30"),
+            ("device_list.num", "\"2\""),
+        ] {
+            let xml = PAGE.replacen(
+                original,
+                if original.starts_with('"') {
+                    "\"bad\""
+                } else {
+                    "bad"
+                },
+                1,
+            );
+            let report = ManscdpMessage::inspect_text(&xml);
+            assert!(report.parsed.is_err());
+            assert!(ManscdpMessage::parse(&xml).is_err());
+            let field = report
+                .tree
+                .find_by_path(&format!("manscdp_message.root.{field}"))
+                .unwrap();
+            assert_eq!(field.status, NodeStatus::Invalid);
+            assert_eq!(&xml[field.span.byte_range()], "bad");
+        }
+        let wrong = PAGE.replace("Num=\"2\"", "Num=\"3\"");
+        assert!(ManscdpMessage::parse(&wrong).is_err());
+        assert!(ManscdpMessage::inspect_text(&wrong).parsed.is_err());
+        let empty = "<Response><CmdType>Catalog</CmdType><DeviceList Num=\"0\"/><SN>3</SN><SumNum>0</SumNum></Response>";
+        assert!(
+            matches!(ManscdpMessage::parse(empty).unwrap(),ManscdpMessage::CatalogResponse{sn:3,sum_num:0,items,..} if items.is_empty())
+        );
     }
 }
