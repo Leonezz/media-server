@@ -24,7 +24,7 @@ use rtp_formats::{
         sample_audio::SampleAudioKind,
         vp8::RtpVp8Fmtp,
         vp9::RtpVp9Fmtp,
-        vvc::RtpVvcFmtp,
+        vvc::{RtpVvcFmtp, VvcInterleaving},
     },
     errors::RtpError,
     payload_types::{
@@ -269,7 +269,7 @@ impl RtpTrackSpec {
             let map = candidate.map;
             let selected = Self::validate(Some(&media.media_line.media_type), map, candidate.fmtp)
                 .and_then(|payload| match payload {
-                    PreparedPayload::Vvc(_) => Self::check_vvc_sources(media, map.payload_type)
+                    PreparedPayload::Vvc { .. } => Self::check_vvc_sources(media, map.payload_type)
                         .ctx(RtpAdapterError::InvalidPayload, |error| {
                             frame!("rtp.validate_vvc_sources", pt = map.payload_type)
                                 .with_reason(error.diagnostic())
@@ -567,7 +567,10 @@ pub(crate) enum PreparedPayload {
         config: Option<Box<VideoConfig>>,
     },
     Hevc(Option<Box<VideoConfig>>),
-    Vvc(Option<codec_vvc::VvcConfig>),
+    Vvc {
+        config: Option<codec_vvc::VvcConfig>,
+        interleaving: Option<VvcInterleaving>,
+    },
     Vp8,
     Vp9,
     Av1,
@@ -774,7 +777,11 @@ impl PreparedPayload {
                     .map(|f| f.params.parse::<RtpVvcFmtp>())
                     .transpose()?
                     .unwrap_or_default();
-                Self::Vvc(params.to_declarative_video_config()?)
+                let (config, interleaving) = params.declarative_binding()?;
+                Self::Vvc {
+                    config,
+                    interleaving,
+                }
             }
             RtpVideoCodec::Vp8 => {
                 if let Some(f) = fmtp {

@@ -71,7 +71,7 @@ impl TrackLineageRing {
     }
 
     /// Snapshot before a packet can release a whole batch of pending AUs.
-    /// Geometric pruning amortizes scans of large AAC reorder windows.
+    /// Geometric pruning amortizes scans of large codec reorder windows.
     fn prune(&mut self, ingest: &RtpIngestTrackEngine) {
         if self.entries.len() > self.prune_at.max(LINEAGE_TIMESTAMP_RING_CAP) {
             let mut keep: HashSet<_> = self.recent.iter().copied().collect();
@@ -98,10 +98,27 @@ impl TrackLineageRing {
             .insert(rtp_ts, smallvec::smallvec![(seq, unit_id)]);
     }
 
-    fn resolve(&self, rtp_ts: u32) -> (SmallVec<[TapUnitId; 4]>, u16) {
+    fn resolve(&self, rtp_ts: u32, sequences: Option<&[u16]>) -> (SmallVec<[TapUnitId; 4]>, u16) {
         let Some(raw_list) = self.entries.get(&rtp_ts) else {
-            return (SmallVec::new(), 0);
+            return (
+                SmallVec::new(),
+                sequences.map_or(0, |seqs| seqs.len() as u16),
+            );
         };
+        if let Some(sequences) = sequences {
+            // Other pictures may legitimately occupy the sequence numbers
+            // between this AU's packets. Use the actual ordered contributors.
+            if raw_list.iter().map(|(s, _)| s).eq(sequences) {
+                return (raw_list.iter().map(|(_, id)| *id).collect(), 0);
+            }
+            let by_seq: BTreeMap<_, _> = raw_list.iter().copied().collect();
+            let units: SmallVec<[_; 4]> = sequences
+                .iter()
+                .filter_map(|seq| by_seq.get(seq).copied())
+                .collect();
+            let missing = sequences.len() - units.len();
+            return (units, missing as u16);
+        }
         if raw_list.len() <= 1 {
             let units = raw_list.iter().map(|(_, id)| *id).collect();
             return (units, 0);
@@ -729,13 +746,19 @@ impl RtspClientEngine {
                 );
             }
 
-            let (_, feedback_events) = match track.rtp_engine.on_inbound_rtcp_bytes(now, &payload) {
-                Ok(packet) => packet,
-                Err(error) => {
-                    track.malformed(track_index, is_rtcp, payload.len(), &error);
-                    return Ok(());
-                }
-            };
+            let (compound, feedback_events) =
+                match track.rtp_engine.on_inbound_rtcp_bytes(now, &payload) {
+                    Ok(packet) => packet,
+                    Err(error) => {
+                        track.malformed(track_index, is_rtcp, payload.len(), &error);
+                        return Ok(());
+                    }
+                };
+            if let ClientTrackPipeline::Ingest(ingest) = &mut track.pipeline
+                && let Some(out) = ingest.on_rtcp_bye(now, &compound)
+            {
+                self.handle_ingest_output(now, track_index, out, tap);
+            }
             let mut retransmit: Vec<RtpTrivialPacket> = Vec::new();
             let mut keyframe_requested = false;
             for fb in feedback_events {
@@ -840,6 +863,7 @@ impl RtspClientEngine {
             return Ok(());
         };
         if T::ENABLED {
+            ingest.enable_packet_lineage();
             track.lineage.prune(ingest);
         }
         let out = ingest.push_rtp(now, pkt)?;
@@ -881,7 +905,9 @@ impl RtspClientEngine {
             let is_keyframe = frame.is_video_key_frame();
             if T::ENABLED {
                 let (units, missing_fragments) = match item.packet_timestamp {
-                    Some(rtp_ts) => self.tracks[track_index].lineage.resolve(rtp_ts),
+                    Some(rtp_ts) => self.tracks[track_index]
+                        .lineage
+                        .resolve(rtp_ts, item.packet_sequences.as_deref()),
                     None => (SmallVec::new(), 0),
                 };
                 tap.on_event(

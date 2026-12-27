@@ -256,6 +256,28 @@ mod media {
         fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError>;
         fn try_dump(&mut self) -> Vec<RtpBufferItem>;
 
+        /// A delayed AU can fail during a drain long after its source
+        /// packet was accepted. Take these errors before the next drain.
+        fn take_rejections(&mut self) -> Vec<(crate::header::RtpHeader, RtpError)> {
+            Vec::new()
+        }
+
+        /// Some codecs can release more than one bounded batch without
+        /// another input packet. Call try_dump again before feeding more.
+        fn has_pending_output(&self) -> bool {
+            false
+        }
+
+        /// Whether a source departure must release the decode-order window
+        /// even when the enclosing transport session remains open.
+        fn drain_on_bye(&self) -> bool {
+            false
+        }
+
+        /// Retain exact packet membership where a timestamp alone is
+        /// ambiguous. Disabled unless a caller collects packet lineage.
+        fn enable_packet_lineage(&mut self) {}
+
         /// A codec with large aggregates can request a drain after each
         /// packet and a yield at the first packet boundary past this many
         /// units. Other codecs own their per-drain budget.

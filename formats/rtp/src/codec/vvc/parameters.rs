@@ -1,7 +1,11 @@
 //! RFC 9328 §§7.2–7.3 media parameters. Parsing a declaration does not
 //! imply that its operating point, level, or interleaving can be negotiated.
 
-use std::{fmt, num::NonZeroU32, str::FromStr};
+use std::{
+    fmt,
+    num::{NonZeroU16, NonZeroU32},
+    str::FromStr,
+};
 
 use base64::{
     Engine as _,
@@ -19,6 +23,7 @@ use super::{VvcDonMode, check_count, check_header};
 use crate::{
     codec::fmtp,
     errors::{RtpError, RtpResult},
+    packet::sequencer::ReassemblyBudget,
 };
 
 const DEFAULT_LEVEL: u8 = 51;
@@ -29,6 +34,24 @@ const MAX_OLS: u16 = 256;
 const MAX_DON_DIFF: u16 = 32_767;
 // Bound decoded parameter data before allocating Base64 output or NAL tables.
 const MAX_FMTP_BYTES: usize = 1 << 20;
+
+/// Checked receiver limits for RFC 9328 §§6–7. The mode bit alone cannot
+/// configure a de-packetizer. The sender must also specify both limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VvcInterleaving {
+    max_don_diff: NonZeroU16,
+    depack_buf_bytes: NonZeroU32,
+}
+
+impl VvcInterleaving {
+    pub fn max_don_diff(self) -> u16 {
+        self.max_don_diff.get()
+    }
+
+    pub fn depack_buf_bytes(self) -> usize {
+        self.depack_buf_bytes.get() as usize
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "vvc_interop_constraints", spec = media_standards::RFC9328, syntax = "7.2")]
@@ -169,6 +192,42 @@ pub struct RtpVvcFmtp {
 }
 
 impl RtpVvcFmtp {
+    fn check_max_don_diff(value: u16) -> RtpResult<u16> {
+        if value > MAX_DON_DIFF {
+            return Err(RtpError::payload_field(
+                Self::F.sprop_max_don_diff.descriptor().name,
+                value,
+                0,
+                MAX_DON_DIFF.into(),
+            ));
+        }
+        Ok(value)
+    }
+
+    /// An RTSP declaration describes the remote sender. Its depack-buf-cap
+    /// describes the opposite direction and is ignored (§7.3.4).
+    pub fn interleaving(&self) -> RtpResult<Option<VvcInterleaving>> {
+        if self.sprop_depack_buf_bytes.unwrap_or_default() as usize > ReassemblyBudget::MAX_BYTES {
+            return Err(RtpError::VvcConfiguration(
+                "de-packetization buffer exceeds receiver capacity",
+            ));
+        }
+        let Some(max_don_diff) = self.sprop_max_don_diff.and_then(NonZeroU16::new) else {
+            return Ok(None);
+        };
+        Self::check_max_don_diff(max_don_diff.get())?;
+        let depack_buf_bytes = self
+            .sprop_depack_buf_bytes
+            .and_then(NonZeroU32::new)
+            .ok_or(RtpError::VvcConfiguration(
+                "missing de-packetization buffer",
+            ))?;
+        Ok(Some(VvcInterleaving {
+            max_don_diff,
+            depack_buf_bytes,
+        }))
+    }
+
     pub fn don_mode(&self) -> VvcDonMode {
         if self.sprop_max_don_diff.unwrap_or_default() == 0 {
             VvcDonMode::InOrder
@@ -319,18 +378,7 @@ impl TextInspect for RtpVvcFmtp {
             );
             optional!(sprop_max_don_diff, {
                 don_diff = Some(p.value());
-                p.number(c, f.sprop_max_don_diff, |n: u16| {
-                    if n > MAX_DON_DIFF {
-                        Err(RtpError::payload_field(
-                            "sprop-max-don-diff",
-                            n,
-                            0,
-                            MAX_DON_DIFF.into(),
-                        ))
-                    } else {
-                        Ok(n)
-                    }
-                })?
+                p.number(c, f.sprop_max_don_diff, Self::check_max_don_diff)?
             });
             optional!(
                 sprop_depack_buf_bytes,
@@ -530,6 +578,8 @@ impl TryFrom<&codec_vvc::VvcConfig> for RtpVvcFmtp {
             sprop_vps: config.vps().cloned().into_iter().collect(),
             sprop_sps: vec![config.sps().clone()],
             sprop_pps: vec![config.pps().clone()],
+            // Our packetizer always transmits NAL units in decoding order.
+            sprop_max_don_diff: Some(0),
             ..Self::default()
         };
         // APS are not SDP parameters in RFC 9328. The packetizer places
@@ -564,7 +614,17 @@ impl RtpVvcFmtp {
     /// Retain all six receiver parameters for inspection and re-encoding,
     /// but never apply them to a declarative track.
     pub fn to_declarative_video_config(&self) -> RtpResult<Option<codec_vvc::VvcConfig>> {
-        self.don_mode().require_in_order()?;
+        self.declarative_binding().map(|(config, _)| config)
+    }
+
+    /// Bind the operating point and the receive window from the same fmtp.
+    pub fn declarative_binding(
+        &self,
+    ) -> RtpResult<(Option<codec_vvc::VvcConfig>, Option<VvcInterleaving>)> {
+        Ok((self.declared_config()?, self.interleaving()?))
+    }
+
+    fn declared_config(&self) -> RtpResult<Option<codec_vvc::VvcConfig>> {
         if self.sprop_ols_id.is_some()
             || self.sprop_sublayer_id.is_some_and(|id| id != MAX_SUBLAYER)
         {

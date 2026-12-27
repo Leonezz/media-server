@@ -1,5 +1,7 @@
 #[cfg(feature = "codecs")]
 pub mod av1;
+#[cfg(feature = "codecs")]
+mod don;
 pub mod flexfec;
 #[cfg(feature = "codecs")]
 mod fmtp;

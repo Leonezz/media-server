@@ -17,8 +17,10 @@ pub enum ReassemblyError {
     ByteLimit { limit: usize, bytes: usize },
     #[error("RTP access unit exceeds {limit} packets ({packets} received)")]
     PacketLimit { limit: usize, packets: usize },
-    #[error("{codec} fragment unfinished at RTP marker {sequence}")]
+    #[error("{codec} fragment unfinished at RTP sequence {sequence}")]
     UnfinishedFragment { codec: &'static str, sequence: u16 },
+    #[error("{codec} access unit missing RTP marker after sequence {sequence}")]
+    MissingMarker { codec: &'static str, sequence: u16 },
     #[error("unexpected {codec} fragment at RTP sequence {sequence}")]
     FragmentMismatch { codec: &'static str, sequence: u16 },
     #[error("discarding suffix of access unit rejected at RTP sequence {sequence}")]
@@ -221,7 +223,7 @@ pub enum RtpError {
     #[error("invalid VVC NAL unit: {0}")]
     Vvc(#[from] codec_vvc::VvcCodecError),
     #[cfg(feature = "codecs")]
-    #[error("VVC RTP interleaving requires a depacketization buffer")]
+    #[error("VVC RTP interleaving is unsupported by the in-order binding")]
     VvcInterleavingUnsupported,
     #[cfg(feature = "codecs")]
     #[error("unsupported VVC RTP configuration: {0}")]
@@ -329,6 +331,9 @@ impl Diagnostic for RtpError {
                 }
                 ReassemblyError::UnfinishedFragment { codec, sequence } => {
                     reason!("rtp.unfinished_fragment", codec, sequence)
+                }
+                ReassemblyError::MissingMarker { codec, sequence } => {
+                    reason!("rtp.missing_marker", codec, sequence)
                 }
                 ReassemblyError::FragmentMismatch { codec, sequence } => {
                     reason!("rtp.fragment_mismatch", codec, sequence)

@@ -90,6 +90,8 @@ fn check_wire(tap: &MemoryTap, dir: TapDir, cfg: &VvcConfig, expected_packets: u
     assert_eq!(fmtp.fmt, track.map.payload_type);
     let params = fmtp.params.parse::<RtpVvcFmtp>().unwrap();
     assert_eq!(params.don_mode(), VvcDonMode::InOrder);
+    assert_eq!(params.sprop_max_don_diff, Some(0));
+    assert_eq!(params.sprop_depack_buf_bytes.unwrap_or_default(), 0);
     let signalled = params.to_video_config().unwrap().unwrap();
     assert_eq!(signalled.vps(), cfg.vps());
     assert_eq!(signalled.sps(), cfg.sps());

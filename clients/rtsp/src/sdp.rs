@@ -472,8 +472,8 @@ mod tests {
         for (binding, code) in [
             ("AV2/90000", "rtp.unsupported_video"),
             (
-                "H266/90000\r\na=fmtp:96 sprop-max-don-diff=1;sprop-depack-buf-bytes=512",
-                "rtp.vvc_interleaving_unsupported",
+                "H266/90000\r\na=fmtp:96 sprop-max-don-diff=1;sprop-depack-buf-bytes=4294967295",
+                "rtp.vvc_configuration",
             ),
             (
                 "H266/90000\r\na=ssrc:7 fmtp:96 sprop-sps=PRIVATE_SET;sprop-pps=PRIVATE_PPS",

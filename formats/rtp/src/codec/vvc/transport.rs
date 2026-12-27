@@ -124,14 +124,14 @@ impl VvcPacketizer {
 }
 
 #[derive(Default)]
-struct Picture {
+pub(super) struct Picture {
     layer: Option<VvcLayerId>,
     tid: Option<VvcTemporalIdPlus1>,
     ended: bool,
 }
 
 impl Picture {
-    fn accept(&mut self, header: VvcNaluHeader, picture_end: bool) -> RtpResult<()> {
+    pub(super) fn accept(&mut self, header: VvcNaluHeader, picture_end: bool) -> RtpResult<()> {
         super::check_vcl_tid(&mut self.tid, header)?;
         if *self.layer.get_or_insert(header.nuh_layer_id) != header.nuh_layer_id {
             return Err(RtpError::VvcConfiguration("multiple VCL layers"));
@@ -149,18 +149,18 @@ impl Picture {
     }
 }
 
-/// Consumes already ordered primary packets from a single RTP binding.
-/// Reordering and retransmission recovery belong to the upstream sequencer.
+/// Consumes non-interleaved primary packets in transmission order. Use
+/// [`super::RtpVvcSequencer::new`] for negotiated decoding-order recovery.
 #[derive(Default)]
 pub struct VvcDepacketizer {
     budget: ReassemblyBudget,
     current: Option<AccessUnit>,
+    fragments: Fragments,
 }
 
 struct AccessUnit {
     first: RtpHeader,
     units: Vec<VvcNalUnit>,
-    fragment: Option<(VvcNaluHeader, BytesMut)>,
     picture: Picture,
 }
 
@@ -174,8 +174,36 @@ impl AccessUnit {
         self.units.push(unit);
         Ok(())
     }
+}
 
-    fn receive(&mut self, payload: VvcRtpPayload, sequence: u16) -> RtpResult<()> {
+struct PartialNal {
+    header: VvcNaluHeader,
+    timestamp: u32,
+    donl: Option<u16>,
+    data: BytesMut,
+}
+
+/// FUs are contiguous in transmission order even when complete NALs
+/// are interleaved. Only the first FU can supply the DON (§4.3.3).
+#[derive(Default)]
+pub(super) struct Fragments(Option<PartialNal>);
+
+impl Fragments {
+    pub(super) fn pending_timestamp(&self) -> Option<u32> {
+        self.0.as_ref().map(|nal| nal.timestamp)
+    }
+
+    pub(super) fn receive(
+        &mut self,
+        packet: &RtpTrivialPacket,
+        mode: VvcDonMode,
+        available: usize,
+        mut emit: impl FnMut(VvcNalUnit, Option<u16>, bool) -> RtpResult<()>,
+    ) -> RtpResult<()> {
+        let VvcRtpPacket { donl, payload } =
+            VvcRtpPacket::decode_with_exact(packet.payload.clone(), mode)?;
+        let h = &packet.header;
+        let sequence = h.sequence_number;
         let mismatch = ReassemblyError::FragmentMismatch {
             codec: RTP_ENCODING_H266,
             sequence,
@@ -183,30 +211,50 @@ impl AccessUnit {
         match payload {
             VvcRtpPayload::Fragment(fu) => {
                 let header = fu.header();
+                if h.marker && !fu.end {
+                    return Err(ReassemblyError::UnfinishedFragment {
+                        codec: RTP_ENCODING_H266,
+                        sequence,
+                    }
+                    .into());
+                }
+                // No other NAL may interrupt a fragmented one. The final
+                // NAL already needs this much space, including its header.
+                let held = self.0.as_ref().map_or(0, |nal| nal.data.len());
+                if VvcNaluHeader::LEN + held + fu.data.len() > available {
+                    return Err(RtpError::ReorderCapacity);
+                }
                 if fu.start {
-                    if self.fragment.is_some() {
+                    if self.0.is_some() {
                         return Err(mismatch.into());
                     }
-                    check_count(self.units.len() + 1)?;
-                    self.fragment = Some((header, BytesMut::from(fu.data.as_ref())));
+                    self.0 = Some(PartialNal {
+                        header,
+                        timestamp: h.timestamp,
+                        donl,
+                        data: BytesMut::from(fu.data.as_ref()),
+                    });
                 } else {
-                    let (original, data) = self.fragment.as_mut().ok_or(mismatch)?;
-                    if header != *original {
+                    let partial = self.0.as_mut().ok_or(mismatch)?;
+                    if header != partial.header || h.timestamp != partial.timestamp {
                         return Err(mismatch.into());
                     }
-                    data.extend_from_slice(&fu.data);
+                    partial.data.extend_from_slice(&fu.data);
                     if fu.end {
-                        let (_, data) = self.fragment.take().ok_or(mismatch)?;
-                        self.push(VvcNalUnit::try_new(header, data.freeze())?, fu.picture_end)?;
+                        let complete = self.0.take().ok_or(mismatch)?;
+                        emit(
+                            VvcNalUnit::try_new(header, complete.data.freeze())?,
+                            complete.donl,
+                            fu.picture_end,
+                        )?;
                     }
                 }
             }
-            _ if self.fragment.is_some() => return Err(mismatch.into()),
-            VvcRtpPayload::Single(unit) => self.push(unit, false)?,
+            _ if self.0.is_some() => return Err(mismatch.into()),
+            VvcRtpPayload::Single(unit) => emit(unit, donl, false)?,
             VvcRtpPayload::Aggregation(units) => {
-                check_count(self.units.len() + units.len())?;
-                for unit in units {
-                    self.push(unit, false)?;
+                for (index, unit) in units.into_iter().enumerate() {
+                    emit(unit, VvcRtpPacket::don_at(donl, index), false)?;
                 }
             }
         }
@@ -217,10 +265,7 @@ impl AccessUnit {
 impl VvcDepacketizer {
     pub fn try_new(mode: VvcDonMode) -> RtpResult<Self> {
         mode.require_in_order()?;
-        Ok(Self {
-            budget: ReassemblyBudget::default(),
-            current: None,
-        })
+        Ok(Self::default())
     }
 
     /// An invalid packet rejects the whole AU, including its suffix. A new
@@ -237,6 +282,7 @@ impl VvcDepacketizer {
         self.receive(packet).inspect_err(|_| {
             self.budget.reject(packet.header.sequence_number);
             self.current = None;
+            self.fragments = Fragments::default();
         })
     }
 
@@ -252,11 +298,11 @@ impl VvcDepacketizer {
             .is_some_and(|au| (au.first.ssrc, au.first.timestamp) != (h.ssrc, h.timestamp))
         {
             self.current = None;
+            self.fragments = Fragments::default();
         }
         let au = self.current.get_or_insert_with(|| AccessUnit {
             first: h.clone(),
             units: Vec::new(),
-            fragment: None,
             picture: Picture::default(),
         });
         if au.first.payload_type() != h.payload_type() {
@@ -265,17 +311,14 @@ impl VvcDepacketizer {
                 received: h.payload_type(),
             });
         }
-        let payload = VvcRtpPacket::decode_with_exact(packet.payload.clone(), VvcDonMode::InOrder)?;
-        au.receive(payload.payload, h.sequence_number)?;
+        self.fragments.receive(
+            packet,
+            VvcDonMode::InOrder,
+            ReassemblyBudget::MAX_BYTES,
+            |unit, _, picture_end| au.push(unit, picture_end),
+        )?;
         if !h.marker {
             return Ok(None);
-        }
-        if au.fragment.is_some() {
-            return Err(ReassemblyError::UnfinishedFragment {
-                codec: RTP_ENCODING_H266,
-                sequence: h.sequence_number,
-            }
-            .into());
         }
         Ok(self.current.take().map(|au| (au.first, au.units)))
     }

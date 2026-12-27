@@ -1,5 +1,5 @@
-//! The runtime RTP binding accepts single-layer VVC access units in decoding
-//! order. No second jitter buffer is created after the transport sequencer.
+//! Single-layer VVC binding. Send in decoding order, and restore that order
+//! on reception when SDP signals interleaving. RTP repair stays upstream.
 
 use std::{fmt, sync::Arc};
 
@@ -11,7 +11,10 @@ use codec_vvc::{
 use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteWriter, WireEncode};
 
-use super::{VvcDepacketizer, VvcPacketizer};
+use super::{
+    VvcDepacketizer, VvcInterleaving, VvcPacketizer,
+    interleaving::{Interleaved, Reception},
+};
 use crate::{
     errors::{ReassemblyError, RtpError, RtpResult},
     header::{PayloadType, RtpHeader, RtpHeaderBuilder},
@@ -227,6 +230,8 @@ type Snapshot = Arc<(Vec<u8>, VideoConfig)>;
 pub struct RtpVvcBufferItem {
     pub rtp_header: RtpHeader,
     pub unit: Box<VvcAccessUnit<()>>,
+    /// Contributors in transmission order, when interleaved lineage was enabled.
+    pub packet_sequences: Option<Arc<[u16]>>,
     config: Option<Snapshot>,
 }
 
@@ -247,9 +252,14 @@ impl RtpVvcBufferItem {
     }
 }
 
-/// The enclosing adapter owns ordering, gap deadlines and RTX recovery.
+enum Receiver {
+    InOrder(VvcDepacketizer),
+    Interleaved(Box<Interleaved>),
+}
+
+/// The enclosing adapter owns RTP ordering, gap deadlines and RTX recovery.
 pub struct RtpVvcSequencer {
-    receiver: VvcDepacketizer,
+    receiver: Receiver,
     // AU reassembly ends at M, but a lost prefix of the next AU may have
     // replaced a parameter set. Track ordered continuity across markers.
     next_packet: Option<(u32, u16)>,
@@ -258,12 +268,23 @@ pub struct RtpVvcSequencer {
     assembler: VvcAccessUnitAssembler<()>,
     snapshot: Option<Snapshot>,
     ready: Vec<RtpBufferItem>,
+    rejected: Vec<(RtpHeader, RtpError)>,
 }
 
 impl RtpVvcSequencer {
+    // One forward DON jump or EOF may make a whole window decodable.
+    const INTERLEAVED_BATCH: usize = 32;
+
     pub fn new_passthru(config: Option<VvcConfig>) -> Self {
+        Self::new(config, None)
+    }
+
+    pub fn new(config: Option<VvcConfig>, interleaving: Option<VvcInterleaving>) -> Self {
         Self {
-            receiver: VvcDepacketizer::default(),
+            receiver: match interleaving {
+                None => Receiver::InOrder(VvcDepacketizer::default()),
+                Some(limits) => Receiver::Interleaved(Box::new(Interleaved::new(limits))),
+            },
             next_packet: None,
             gap: None,
             assembler: config
@@ -273,6 +294,7 @@ impl RtpVvcSequencer {
             initial: config,
             snapshot: None,
             ready: Vec::new(),
+            rejected: Vec::new(),
         }
     }
 
@@ -324,6 +346,7 @@ impl RtpVvcSequencer {
         Ok(RtpVvcBufferItem {
             rtp_header,
             unit: Box::new(unit),
+            packet_sequences: None,
             config,
         })
     }
@@ -356,15 +379,36 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
                     .unwrap_or_default();
                 self.snapshot = None;
                 self.gap = None;
+                if let Receiver::Interleaved(order) = &mut self.receiver {
+                    order.reset();
+                }
             }
             Some((_, expected)) if expected != received => {
-                self.gap
-                    .get_or_insert(ReassemblyError::SequenceGap { expected, received });
+                let gap = ReassemblyError::SequenceGap { expected, received };
+                self.gap.get_or_insert(gap);
+                if let Receiver::Interleaved(order) = &mut self.receiver {
+                    order.packet_gap(gap);
+                }
             }
             _ => {}
         }
-        let Some((rtp_header, units)) = self.receiver.push_with_header(&packet)? else {
-            return Ok(());
+        let (rtp_header, units) = match &mut self.receiver {
+            Receiver::InOrder(receiver) => {
+                let Some(complete) = receiver.push_with_header(&packet)? else {
+                    return Ok(());
+                };
+                complete
+            }
+            Receiver::Interleaved(order) => {
+                let reception = order.receive(&packet).inspect_err(|_| {
+                    self.gap
+                        .get_or_insert(ReassemblyError::RejectedPrefix { sequence: received });
+                })?;
+                return match reception {
+                    Reception::Accepted => Ok(()),
+                    Reception::DiscardedSuffix(reason) => Err(reason.into()),
+                };
+            }
         };
         let item = self.assemble(rtp_header, units)?;
         self.ready
@@ -373,6 +417,72 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
     }
 
     fn try_dump(&mut self) -> Vec<RtpBufferItem> {
+        self.rejected.clear();
+        for _ in 0..Self::INTERLEAVED_BATCH {
+            let Receiver::Interleaved(order) = &mut self.receiver else {
+                break;
+            };
+            let Some(group) = order.pop() else { break };
+            let header = group.first;
+            match group
+                .units
+                .and_then(|units| self.assemble(header.clone(), units))
+            {
+                Ok(mut item) => {
+                    item.packet_sequences = group.sources.map(Arc::from);
+                    self.ready
+                        .push(RtpBufferItem::Video(RtpBufferVideoItem::Vvc(item)));
+                }
+                Err(error) => {
+                    self.gap.get_or_insert(ReassemblyError::RejectedPrefix {
+                        sequence: header.sequence_number,
+                    });
+                    self.rejected.push((header, error));
+                }
+            }
+        }
         std::mem::take(&mut self.ready)
+    }
+
+    fn take_rejections(&mut self) -> Vec<(RtpHeader, RtpError)> {
+        std::mem::take(&mut self.rejected)
+    }
+
+    fn output_batch_limit(&self) -> Option<usize> {
+        matches!(self.receiver, Receiver::Interleaved(_)).then_some(Self::INTERLEAVED_BATCH)
+    }
+
+    fn has_pending_output(&self) -> bool {
+        matches!(&self.receiver, Receiver::Interleaved(order) if order.ready())
+    }
+
+    fn drain_on_bye(&self) -> bool {
+        matches!(self.receiver, Receiver::Interleaved(_))
+    }
+
+    fn enable_packet_lineage(&mut self) {
+        if let Receiver::Interleaved(order) = &mut self.receiver {
+            order.enable_lineage();
+        }
+    }
+
+    fn visit_pending_packet_timestamps(&self, visit: &mut dyn FnMut(u32)) {
+        if let Receiver::Interleaved(order) = &self.receiver {
+            order.visit_pending(visit);
+        }
+    }
+
+    fn finish(&mut self) -> Vec<RtpBufferItem> {
+        match &mut self.receiver {
+            Receiver::InOrder(receiver) => *receiver = VvcDepacketizer::default(),
+            Receiver::Interleaved(order) => order.finish(),
+        }
+        let units = self.try_dump();
+        if let Receiver::Interleaved(order) = &mut self.receiver
+            && !order.ready()
+        {
+            order.reset();
+        }
+        units
     }
 }

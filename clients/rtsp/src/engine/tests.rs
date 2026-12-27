@@ -293,12 +293,16 @@ fn aggregated_audio_config_and_samples_share_the_source_packet() {
 }
 
 fn aac_play_engine(now: Instant) -> RtspClientEngine {
-    let target = RtspTargetUrl::parse("rtsp://127.0.0.1/live/audio").unwrap();
     let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=audio\r\nt=0 0\r\n\
            m=audio 0 RTP/AVP 98\r\na=rtpmap:98 MPEG4-GENERIC/48000/2\r\n\
            a=fmtp:98 streamtype=5;profile-level-id=1;mode=AAC-hbr;config=1194;\
            sizeLength=13;indexLength=3;indexDeltaLength=3;constantDuration=960;\
            maxDisplacement=76800;de-interleaveBufferSize=80\r\na=control:track1\r\n";
+    play_engine_with_sdp(now, sdp)
+}
+
+fn play_engine_with_sdp(now: Instant, sdp: &str) -> RtspClientEngine {
+    let target = RtspTargetUrl::parse("rtsp://127.0.0.1/live/sample").unwrap();
     let plan = crate::sdp::parse_describe_presentation(sdp, &target.request_uri).unwrap();
     let mut engine = RtspClientEngine::new_play(
         target,
@@ -511,6 +515,130 @@ fn aac_lineage_follows_the_accepted_source_even_when_old_packets_arrive_late() {
         .unwrap();
     assert_eq!(units.as_slice(), &[sources[34], sources[37]]);
     assert_eq!(missing, 0);
+}
+
+#[test]
+fn interleaved_vvc_keeps_actual_contributors_through_bye_and_eof() {
+    for bye in [false, true] {
+        check_interleaved_vvc_end(bye);
+    }
+}
+
+fn check_interleaved_vvc_end(bye: bool) {
+    use client_utils::tap::TapTransportKind;
+    use codec_vvc::VvcAnnexB;
+    use rtp_formats::{
+        codec::vvc::{VvcRtpPacket, VvcRtpPayload},
+        header::RtpHeaderBuilder,
+        packet::RtpTrivialPacket,
+    };
+    use wire_codec::WireDecode;
+
+    let now = Instant::now();
+    let mut engine = play_engine_with_sdp(
+        now,
+        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=video\r\nt=0 0\r\n\
+         m=video 0 RTP/AVP 108\r\na=rtpmap:108 H266/90000\r\n\
+         a=fmtp:108 sprop-max-don-diff=9;sprop-depack-buf-bytes=1024;depack-buf-cap=1\r\n\
+         a=control:track1\r\n",
+    );
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
+        "../../../../analyzer/inputs/tests/vtm.vvc"
+    )))
+    .unwrap();
+    let nals = stream.units();
+    let aggregate = |range: std::ops::Range<usize>| {
+        VvcRtpPayload::Aggregation(nals[range].iter().map(|r| r.nal.clone()).collect())
+    };
+    let mut tap = MemoryTap::new();
+    // The IDR spans the wrap. A P picture occupies the intervening
+    // sequence number and must not appear as a lost IDR fragment.
+    for (seq, timestamp, marker, donl, payload) in [
+        (
+            65534,
+            9000,
+            false,
+            6,
+            VvcRtpPayload::Single(nals[6].nal.clone()),
+        ),
+        (65535, 12000, true, 7, aggregate(7..10)),
+        (0, 9000, true, 0, aggregate(0..6)),
+        (1, 15000, true, 13, aggregate(10..13)),
+    ] {
+        let header = RtpHeaderBuilder::new(108.try_into().unwrap())
+            .ssrc(123)
+            .sequence_number(seq)
+            .timestamp(timestamp)
+            .marker(marker)
+            .build();
+        let payload = VvcRtpPacket {
+            donl: Some(donl),
+            payload,
+        }
+        .encode_to_bytes()
+        .unwrap();
+        let bytes = RtpTrivialPacket::new(header, payload)
+            .encode_to_bytes()
+            .unwrap();
+        engine
+            .process_inbound_track_packet(now, 0, false, bytes, &mut tap)
+            .unwrap();
+    }
+    assert_eq!(engine.frames_received, 2);
+    if bye {
+        // RR, CNAME and BYE for the primary SSRC. The control channel
+        // remains open. Neither the RTCP packet nor a repeat contributes.
+        let compound = Bytes::from_static(&[
+            0x80, 201, 0, 1, 0, 0, 0, 123, 0x81, 202, 0, 2, 0, 0, 0, 123, 1, 1, b'x', 0, 0x81, 203,
+            0, 1, 0, 0, 0, 123,
+        ]);
+        for _ in 0..2 {
+            engine
+                .process_inbound_track_packet(now, 0, true, compound.clone(), &mut tap)
+                .unwrap();
+            assert_eq!(engine.frames_received, 4);
+        }
+    }
+    assert!(engine.finish_ingest(now, &mut tap));
+    assert_eq!(engine.frames_received, 4);
+    let events = tap.snapshot();
+    let mut sources = Vec::new();
+    let mut lineage = Vec::new();
+    for (_, event) in &events {
+        match event {
+            TapEvent::TransportUnit {
+                id,
+                kind: TapTransportKind::Rtp { .. },
+                ..
+            } => sources.push(*id),
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                units,
+                missing_fragments,
+                ..
+            }) => {
+                assert_eq!(*missing_fragments, 0);
+                lineage.push(units.as_slice());
+            }
+            TapEvent::Qos(TapQosEvent::SequenceGap { .. }) => panic!("gap at sequence wrap"),
+            _ => {}
+        }
+    }
+    assert_eq!(sources.len(), 4);
+    assert_eq!(lineage.len(), 4);
+    let idr = [sources[0], sources[2]];
+    assert_eq!(lineage[0], idr);
+    assert_eq!(lineage[1], idr);
+    assert_eq!(lineage[2], [sources[1]]);
+    assert_eq!(lineage[3], [sources[3]]);
+    let mut pts = Vec::new();
+    while let Some(event) = engine.step(now, &mut tap).unwrap() {
+        if let RtspClientEvent::MediaFrame(item) = event
+            && matches!(item.frame, MediaFrame::Video { .. })
+        {
+            pts.push(item.frame.get_presentation_timestamp_ns());
+        }
+    }
+    assert_eq!(pts, [0, 33_333_333, 66_666_666]);
 }
 
 #[test]

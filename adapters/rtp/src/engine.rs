@@ -3,6 +3,7 @@
 
 use std::{
     collections::VecDeque,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -36,6 +37,7 @@ use rtp_formats::{
             RtpTrivialSequencer, SequencerGapWatchdog,
         },
     },
+    rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket},
 };
 use sdp_formats::{
     attributes::{fmtp::FormatParameters, rtpmap::RtpMap},
@@ -64,6 +66,8 @@ pub struct RtpIngestFrame {
     pub rtp_timestamp: Option<u32>,
     /// Source packet timestamp for lineage. None for out-of-band SDP configuration.
     pub packet_timestamp: Option<u32>,
+    /// Exact contributors in transmission order for a traced interleaved AU.
+    pub packet_sequences: Option<Arc<[u16]>>,
 }
 
 /// Deduplicated RFC 4733 DTMF event mapped onto the audio track's presentation timeline.
@@ -107,12 +111,20 @@ struct IngestSourceConfig {
     fmtp: Option<FormatParameters>,
     reorder_capacity: usize,
     max_gap_wait: Duration,
+    packet_lineage: bool,
 }
 
 struct DtmfIngestState {
     payload_type: u8,
     sequencer: RtpDtmfSequencer,
     fallback_clock: Option<crate::RtpMediaClock>,
+}
+
+#[derive(Clone, Copy)]
+enum IngestSource {
+    Unbound,
+    Active(u32),
+    Departed(u32),
 }
 
 /// Reorder one RTP track, recover from gaps, and deliver each effective
@@ -122,7 +134,7 @@ pub struct RtpIngestTrackEngine {
     rejected: FailureCount,
     rejected_config: FailureCount,
     invalid_time: FailureCount,
-    ssrc: Option<u32>,
+    source: IngestSource,
     retired_source: Option<(u32, Instant)>,
     latest_pts_ns: u64,
     pkt_sequencer: RtpTrivialSequencer,
@@ -175,8 +187,9 @@ impl RtpIngestTrackEngine {
                 fmtp: fmtp.cloned(),
                 reorder_capacity,
                 max_gap_wait,
+                packet_lineage: false,
             }),
-            ssrc: None,
+            source: IngestSource::Unbound,
             rejected: FailureCount::default(),
             rejected_config: FailureCount::default(),
             invalid_time: FailureCount::default(),
@@ -265,7 +278,16 @@ impl RtpIngestTrackEngine {
     /// A driver waiting for its sink can defer this batch while continuing
     /// to run protocol timers on the same track.
     pub fn has_pending_batch(&self) -> bool {
-        !self.ordered.is_empty()
+        !self.ordered.is_empty() || self.depacketizer.has_pending_output()
+    }
+
+    /// Call before the first packet when a WireTap needs exact membership
+    /// across interleaved timestamps. Preserve the choice on SSRC changes.
+    pub fn enable_packet_lineage(&mut self) {
+        if !self.source_config.packet_lineage {
+            self.source_config.packet_lineage = true;
+            self.depacketizer.enable_packet_lineage();
+        }
     }
 
     /// Visit the original RTP timestamps still needed by either reorder
@@ -314,7 +336,10 @@ impl RtpIngestTrackEngine {
             return Ok(out);
         }
         let ssrc = packet.header.ssrc;
-        if let Some(previous) = self.ssrc
+        if matches!(self.source, IngestSource::Departed(id) if id == ssrc) {
+            return Ok(RtpIngestOutput::default());
+        }
+        if let IngestSource::Active(previous) | IngestSource::Departed(previous) = self.source
             && previous != ssrc
         {
             // Late packets from the old source cannot switch the reorder window
@@ -334,6 +359,9 @@ impl RtpIngestTrackEngine {
                 cfg.max_gap_wait,
             )?
             .with_layer_id(self.layer_id.clone());
+            if cfg.packet_lineage {
+                next.enable_packet_lineage();
+            }
             next.retired_source = now
                 .checked_add(cfg.max_gap_wait)
                 .map(|until| (previous, until));
@@ -349,7 +377,7 @@ impl RtpIngestTrackEngine {
             next.invalid_time = std::mem::take(&mut self.invalid_time);
             *self = next;
         }
-        self.ssrc = Some(ssrc);
+        self.source = IngestSource::Active(ssrc);
         let accepted = self
             .pkt_sequencer
             .enqueue_with_reserved_bytes(packet, self.ordered_bytes)?;
@@ -363,12 +391,44 @@ impl RtpIngestTrackEngine {
         Ok(out)
     }
 
+    /// A validated RTCP BYE ends only the matching primary source. Its
+    /// last AUs may still be waiting for higher DONs that will never arrive.
+    /// Ignore repeats, foreign SSRCs, and codecs without such a window.
+    pub fn on_rtcp_bye(
+        &mut self,
+        now: Instant,
+        compound: &RtcpCompoundPacket,
+    ) -> Option<RtpIngestOutput> {
+        let IngestSource::Active(ssrc) = self.source else {
+            return None;
+        };
+        if !self.depacketizer.drain_on_bye()
+            || !compound
+                .packets()
+                .iter()
+                .any(|p| matches!(p, RtcpPacket::Bye(bye) if bye.ssrc_list.contains(&ssrc)))
+        {
+            return None;
+        }
+        self.source = IngestSource::Departed(ssrc);
+        Some(self.drain_departed(now))
+    }
+
+    fn drain_departed(&mut self, now: Instant) -> RtpIngestOutput {
+        let out = self.finish();
+        self.resume_at = out.more.then_some(now);
+        out
+    }
+
     /// Advance the gap watchdog at `now`, flushing any buffered packets held behind an expired gap.
     pub fn poll_watchdog(&mut self, now: Instant) -> RtpAdapterResult<RtpIngestOutput> {
+        if matches!(self.source, IngestSource::Departed(_)) && self.has_pending_batch() {
+            return Ok(self.drain_departed(now));
+        }
         let ordered = self
             .gap_watchdog
             .observe_and_poll(now, &mut self.pkt_sequencer);
-        if ordered.is_empty() && self.ordered.is_empty() {
+        if ordered.is_empty() && !self.has_pending_batch() {
             return Ok(RtpIngestOutput::default());
         }
         Ok(self.feed_live(now, ordered))
@@ -380,7 +440,7 @@ impl RtpIngestTrackEngine {
         now: Instant,
         abandoned_seqs: &[u16],
     ) -> RtpAdapterResult<RtpIngestOutput> {
-        if abandoned_seqs.is_empty() {
+        if abandoned_seqs.is_empty() || matches!(self.source, IngestSource::Departed(_)) {
             return Ok(RtpIngestOutput::default());
         }
         let mut ordered = self.pkt_sequencer.mark_abandoned(abandoned_seqs);
@@ -388,7 +448,7 @@ impl RtpIngestTrackEngine {
             self.gap_watchdog
                 .observe_and_poll(now, &mut self.pkt_sequencer),
         );
-        if ordered.is_empty() && self.ordered.is_empty() {
+        if ordered.is_empty() && !self.has_pending_batch() {
             return Ok(RtpIngestOutput::default());
         }
         Ok(self.feed_live(now, ordered))
@@ -404,13 +464,21 @@ impl RtpIngestTrackEngine {
         let mut out = RtpIngestOutput::default();
         let mut packets = packets.into_iter();
         let mut remaining = self.depacketizer.output_batch_limit();
-        while let Some(pkt) = self
-            .ordered
-            .pop_front()
-            .inspect(|packet| {
-                self.ordered_bytes -= packet.encoded_len();
-            })
-            .or_else(|| packets.next())
+        if self.depacketizer.has_pending_output() {
+            let count = self.drain_codec(false, &mut out);
+            if let Some(left) = &mut remaining {
+                *left = left.saturating_sub(count);
+            }
+        }
+        while remaining != Some(0)
+            && !self.depacketizer.has_pending_output()
+            && let Some(pkt) = self
+                .ordered
+                .pop_front()
+                .inspect(|packet| {
+                    self.ordered_bytes -= packet.encoded_len();
+                })
+                .or_else(|| packets.next())
         {
             let sequence = pkt.header.sequence_number;
             let timestamp = pkt.header.timestamp;
@@ -499,38 +567,21 @@ impl RtpIngestTrackEngine {
                 continue;
             }
             if let Err(error) = self.depacketizer.enqueue(pkt) {
-                if let Some(count) = self.rejected.record() {
-                    out.diagnostics.record(
-                        SampleLevel::Detail,
-                        frame!(
-                            "rtp.depacketize",
-                            ssrc,
-                            pt,
-                            rtp_timestamp = timestamp,
-                            sequence
-                        ),
-                        DiagnosticReport::capture(&error)
-                            .with_fallback(error.diagnostic_or("rtp.rejected")),
-                        count,
-                    );
-                }
-                out.rejected_packets.push((sequence, error));
+                self.reject_packet(&mut out, ssrc, pt, timestamp, sequence, error);
             }
             // Keep a packet and the early AUs it unlocks atomic. Defer the
             // unexpanded tail so a large repair cannot amplify the entire
             // transport window into frames in a single turn.
             if let Some(left) = &mut remaining {
-                let units = self.depacketizer.try_dump();
-                *left = left.saturating_sub(units.len().max(1));
-                self.emit_units(units, &mut out);
+                let count = self.drain_codec(false, &mut out);
+                *left = left.saturating_sub(count.max(1));
                 if *left == 0 {
                     break;
                 }
             }
         }
         if remaining.is_none() {
-            let units = self.depacketizer.try_dump();
-            self.emit_units(units, &mut out);
+            self.drain_codec(false, &mut out);
         }
         for packet in packets {
             self.ordered_bytes += packet.encoded_len();
@@ -538,6 +589,55 @@ impl RtpIngestTrackEngine {
         }
         out.more = self.has_pending_batch();
         out
+    }
+
+    fn reject_packet(
+        &mut self,
+        out: &mut RtpIngestOutput,
+        ssrc: u32,
+        pt: u8,
+        timestamp: u32,
+        sequence: u16,
+        error: rtp_formats::errors::RtpError,
+    ) {
+        if let Some(count) = self.rejected.record() {
+            out.diagnostics.record(
+                SampleLevel::Detail,
+                frame!(
+                    "rtp.depacketize",
+                    ssrc,
+                    pt,
+                    rtp_timestamp = timestamp,
+                    sequence
+                ),
+                DiagnosticReport::capture(&error)
+                    .with_fallback(error.diagnostic_or("rtp.rejected")),
+                count,
+            );
+        }
+        out.rejected_packets.push((sequence, error));
+    }
+
+    fn drain_codec(&mut self, eof: bool, out: &mut RtpIngestOutput) -> usize {
+        let units = if eof {
+            self.depacketizer.finish()
+        } else {
+            self.depacketizer.try_dump()
+        };
+        let rejected = self.depacketizer.take_rejections();
+        let count = units.len() + rejected.len();
+        for (h, error) in rejected {
+            self.reject_packet(
+                out,
+                h.ssrc,
+                h.payload_type(),
+                h.timestamp,
+                h.sequence_number,
+                error,
+            );
+        }
+        self.emit_units(units, out);
+        count
     }
 
     /// At a clean end of input both the transport window and the codec's
@@ -553,8 +653,8 @@ impl RtpIngestTrackEngine {
         self.resume_at = None;
         let mut out = self.feed_ordered_packets(ordered);
         if !out.more {
-            let units = self.depacketizer.finish();
-            self.emit_units(units, &mut out);
+            self.drain_codec(true, &mut out);
+            out.more = self.depacketizer.has_pending_output();
         }
         out
     }
@@ -599,10 +699,15 @@ impl RtpIngestTrackEngine {
             };
             self.latest_pts_ns = self.latest_pts_ns.max(pts_ns);
             let packet_timestamp = item.packet_timestamp();
+            let packet_sequences = match &item {
+                RtpBufferItem::Video(RtpBufferVideoItem::Vvc(vvc)) => vvc.packet_sequences.clone(),
+                _ => None,
+            };
             let from_packet = |frame| RtpIngestFrame {
                 frame,
                 rtp_timestamp: Some(item_rtp_ts),
                 packet_timestamp: Some(packet_timestamp),
+                packet_sequences: packet_sequences.clone(),
             };
             if let RtpBufferItem::Audio(RtpBufferAudioItem::Inband { config, format, .. }) = &item
                 && !self
@@ -628,6 +733,7 @@ impl RtpIngestTrackEngine {
                     frame: initial_cfg,
                     rtp_timestamp: None,
                     packet_timestamp: None,
+                    packet_sequences: None,
                 });
             }
             if let Some((sig, mut config_frame)) = inband {
@@ -689,8 +795,11 @@ impl RtpIngestTrackEngine {
                 Box::new(RtpHevcSequencer::new_passthru()),
                 config.map(video),
             )),
-            PreparedPayload::Vvc(config) => Ok((
-                Box::new(RtpVvcSequencer::new_passthru(config.clone())),
+            PreparedPayload::Vvc {
+                config,
+                interleaving,
+            } => Ok((
+                Box::new(RtpVvcSequencer::new(config.clone(), interleaving)),
                 config.map(|cfg| video(Box::new(cfg.into()))),
             )),
             PreparedPayload::Vp8 => Ok((Box::new(RtpVp8Sequencer::new_passthru()), None)),
@@ -836,9 +945,17 @@ impl RtpEgressTrackEngine {
                 Box::new(p)
             }
             PreparedPayload::Hevc(_) => Box::new(RtpHevcPacketizer::new(mtu, ssrc, payload_type)),
-            PreparedPayload::Vvc(config) => Box::new(
-                RtpVvcPacketizer::new(mtu, ssrc, payload_type).with_negotiated_config(config),
-            ),
+            PreparedPayload::Vvc {
+                config,
+                interleaving,
+            } => {
+                if interleaving.is_some() {
+                    return Err(rtp_formats::errors::RtpError::VvcInterleavingUnsupported.into());
+                }
+                Box::new(
+                    RtpVvcPacketizer::new(mtu, ssrc, payload_type).with_negotiated_config(config),
+                )
+            }
             PreparedPayload::Vp8 => Box::new(RtpVp8Packetizer::new(mtu, ssrc, payload_type)),
             PreparedPayload::Vp9 => Box::new(RtpVp9Packetizer::new(mtu, ssrc, payload_type)),
             PreparedPayload::Av1 => Box::new(RtpAv1Packetizer::new(mtu, ssrc, payload_type)),

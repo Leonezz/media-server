@@ -137,6 +137,10 @@ fn single_and_ap_use_one_donl_and_keep_physical_nal_positions() {
     for end in 0..raw.len() {
         assert_invalid(&raw[..end], DONL);
     }
+    // RFC 9328 Figure 8 has no DOND octet before the second length.
+    let mut extra_difference = raw.to_vec();
+    extra_difference.insert(9, 0);
+    assert_invalid(&extra_difference, DONL);
 }
 
 #[test]
@@ -447,6 +451,9 @@ fn fmtp_rejects_duplicates_invalid_nals_missing_buffer_and_overflow() {
         "tier-flag=2",
         "level-id=256",
         "sprop-max-don-diff=32768",
+        "sprop-max-don-diff=1;sprop-depack-buf-bytes=16;SPROP-MAX-DON-DIFF=0",
+        "sprop-depack-buf-bytes=1;sprop-depack-buf-bytes=2",
+        "sprop-max-don-diff=-1;sprop-depack-buf-bytes=16",
         "sprop-max-don-diff=1",
         "sprop-depack-buf-bytes=0;sprop-max-don-diff=1",
         "sprop-depack-buf-bytes=4294967296",
@@ -525,6 +532,8 @@ fn rtsp_declarations_preserve_receiver_fields_without_negotiating_them() {
         );
     }
     let params = RtpVvcFmtp::try_from(vtm_pictures()[0].config()).unwrap();
+    assert_eq!(params.sprop_max_don_diff, Some(0));
+    assert!(params.interleaving().unwrap().is_none());
     let with_sets = format!("{params};{receiver}")
         .parse::<RtpVvcFmtp>()
         .unwrap();
@@ -532,8 +541,16 @@ fn rtsp_declarations_preserve_receiver_fields_without_negotiating_them() {
         with_sets.to_declarative_video_config().unwrap(),
         params.to_video_config().unwrap()
     );
+    let interleaved = format!("{all};sprop-max-don-diff=1;sprop-depack-buf-bytes=16")
+        .parse::<RtpVvcFmtp>()
+        .unwrap();
+    let (config, limits) = interleaved.declarative_binding().unwrap();
+    assert_eq!(config, None);
+    let limits = limits.unwrap();
+    assert_eq!(limits.max_don_diff(), 1);
+    assert_eq!(limits.depack_buf_bytes(), 16);
     for declaration in [
-        "sprop-max-don-diff=1;sprop-depack-buf-bytes=16",
+        "sprop-max-don-diff=1;sprop-depack-buf-bytes=4294967295",
         "sprop-ols-id=1",
         "sprop-sublayer-id=1",
         "interop-constraints=wA==",
@@ -547,6 +564,259 @@ fn rtsp_declarations_preserve_receiver_fields_without_negotiating_them() {
 
 fn vvc_item(item: RtpTrivialPacketizerVvcItem) -> RtpPacketizerItem {
     RtpPacketizerItem::Video(RtpPacketizerVideoItem::Vvc(item))
+}
+
+fn limits(diff: u16, bytes: u32) -> VvcInterleaving {
+    RtpVvcFmtp {
+        sprop_max_don_diff: Some(diff),
+        sprop_depack_buf_bytes: Some(bytes),
+        ..Default::default()
+    }
+    .interleaving()
+    .unwrap()
+    .unwrap()
+}
+
+fn ordered_packet(sequence: u16, timestamp: u32, marker: bool, bytes: &[u8]) -> RtpTrivialPacket {
+    let mut h = header();
+    h.sequence_number = sequence;
+    h.timestamp = timestamp;
+    h.marker = marker;
+    RtpTrivialPacket::new(h, Bytes::copy_from_slice(bytes))
+}
+
+#[test]
+fn interleaving_limits_cover_raw_construction_and_local_capacity() {
+    for (diff, bytes) in [
+        (1, None),
+        (1, Some(0)),
+        (32768, Some(16)),
+        (0, Some(ReassemblyBudget::MAX_BYTES as u32 + 1)),
+        (1, Some(ReassemblyBudget::MAX_BYTES as u32 + 1)),
+    ] {
+        let params = RtpVvcFmtp {
+            sprop_max_don_diff: Some(diff),
+            sprop_depack_buf_bytes: bytes,
+            ..Default::default()
+        };
+        assert!(params.interleaving().is_err());
+        assert!(params.to_declarative_video_config().is_err());
+    }
+    let accepted = limits(32767, ReassemblyBudget::MAX_BYTES as u32);
+    assert_eq!(accepted.max_don_diff(), 32767);
+    assert_eq!(accepted.depack_buf_bytes(), ReassemblyBudget::MAX_BYTES);
+    for text in [
+        "sprop-depack-buf-bytes=0",
+        "sprop-max-don-diff=0;sprop-depack-buf-bytes=512",
+    ] {
+        assert!(
+            text.parse::<RtpVvcFmtp>()
+                .unwrap()
+                .interleaving()
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn interleaved_fu_keeps_start_don_and_marker_closes_transmission_only() {
+    let mut rx = interleaving::Interleaved::new(limits(3, 64));
+    rx.enable_lineage();
+    // The suffix (DON 1) travels first, then a different picture, then
+    // an IDR in fragments (DON 0). M is on the final FU in transmission.
+    for packet in [
+        ordered_packet(65534, 10, false, &[0, 0xa9, 0, 1]),
+        ordered_packet(65535, 20, true, &[0, 0xa1, 0, 3, 0x98]),
+        ordered_packet(0, 10, false, &[0, 0xe9, 0x87, 0, 0, 0xc1]),
+        ordered_packet(1, 10, true, &[0, 0xe9, 0x67, 0xa6, 0x60]),
+    ] {
+        rx.receive(&packet).unwrap();
+        assert!(!rx.ready());
+    }
+    rx.receive(&ordered_packet(
+        2,
+        30,
+        true,
+        &[0, 0xe1, 0, 4, 0, 3, 0, 0xa1, 0x98, 0, 2, 0, 0xa9],
+    ))
+    .unwrap();
+    let item = rx.pop().unwrap();
+    assert_eq!(item.first.sequence_number, 65534);
+    assert_eq!(item.first.timestamp, 10);
+    assert_eq!(item.sources.unwrap(), [65534, 0, 1]);
+    assert_eq!(item.units.unwrap(), [nal(IDR), nal(EOS)]);
+    assert!(!rx.ready());
+    rx.finish();
+    assert_eq!(rx.pop().unwrap().first.timestamp, 20);
+    assert_eq!(rx.pop().unwrap().units.unwrap(), [nal(AUD), nal(EOS)]);
+    assert!(rx.pop().is_none());
+}
+
+#[test]
+fn repeated_dons_wrap_and_forward_skips_do_not_imply_missing_packets() {
+    let mut rx = interleaving::Interleaved::new(limits(3, 64));
+    let packet = |seq, ts, don: u16| {
+        let [a, b] = don.to_be_bytes();
+        ordered_packet(seq, ts, true, &[0, 0xa1, a, b, 0x98])
+    };
+    // Absolute DONs 0, -2, -2, 5. Equal values retain transmission order.
+    for (seq, ts, don) in [(10, 30, 0), (11, 10, 65534), (12, 20, 65534)] {
+        rx.receive(&packet(seq, ts, don)).unwrap();
+        assert!(!rx.ready());
+    }
+    rx.receive(&packet(13, 40, 5)).unwrap();
+    for expected in [10, 20, 30] {
+        assert_eq!(rx.pop().unwrap().first.timestamp, expected);
+    }
+    assert!(!rx.ready());
+    rx.finish();
+    assert_eq!(rx.pop().unwrap().first.timestamp, 40);
+    let mut rx = interleaving::Interleaved::new(limits(3, 64));
+    rx.receive(&packet(1, 1, 10)).unwrap();
+    rx.receive(&packet(2, 2, 8)).unwrap();
+    assert!(matches!(
+        rx.receive(&packet(3, 3, 6)),
+        Err(RtpError::PayloadField {
+            field: "vvc.don_diff",
+            value: 4,
+            max: 3,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_tie_at_an_ap_boundary_does_not_interleave_decoded_pictures() {
+    let mut rx = interleaving::Interleaved::new(limits(5, 64));
+    // The AP spans 3..=4. Two equal-DON NALs of another picture
+    // follow in transmission order but can both precede that AP.
+    rx.receive(&ordered_packet(
+        1,
+        20,
+        true,
+        &[0, 0xe1, 0, 3, 0, 3, 0, 0xa1, 0x98, 0, 2, 0, 0xa9],
+    ))
+    .unwrap();
+    rx.receive(&ordered_packet(2, 10, false, &[0, 0xa1, 0, 3, 0x98]))
+        .unwrap();
+    rx.receive(&ordered_packet(3, 10, true, &[0, 0xa9, 0, 3]))
+        .unwrap();
+    rx.finish();
+    for expected in [10, 20] {
+        let group = rx.pop().unwrap();
+        assert_eq!(group.first.timestamp, expected);
+        assert_eq!(group.units.unwrap(), [nal(AUD), nal(EOS)]);
+    }
+    assert!(rx.pop().is_none());
+}
+
+#[test]
+fn a_fragment_cannot_grow_past_the_remaining_depacketization_budget() {
+    // An early AUD accounts for 3 bytes. The restored IDR needs 5 more.
+    let aud = ordered_packet(1, 20, true, &[0, 0xa1, 0, 1, 0x98]);
+    let begin = ordered_packet(2, 10, false, &[0, 0xe9, 0x87, 0, 0, 0xc1]);
+    let middle = ordered_packet(3, 10, false, &[0, 0xe9, 7, 0xa6]);
+    let end = ordered_packet(4, 10, true, &[0, 0xe9, 0x67, 0x60]);
+    for (bytes, limit_at) in [(5, 2), (6, 3), (7, 4), (8, 5)] {
+        let mut rx = interleaving::Interleaved::new(limits(4, bytes));
+        for packet in [&aud, &begin, &middle, &end] {
+            let result = rx.receive(packet);
+            if packet.header.sequence_number == limit_at {
+                assert!(matches!(result, Err(RtpError::ReorderCapacity)));
+                break;
+            }
+            result.unwrap();
+        }
+        rx.finish();
+        if bytes == 8 {
+            assert_eq!(rx.pop().unwrap().units.unwrap(), [nal(IDR)]);
+            assert_eq!(rx.pop().unwrap().units.unwrap(), [nal(AUD)]);
+        }
+        assert!(rx.pop().is_none());
+    }
+}
+
+#[test]
+fn equal_dons_and_missing_markers_cannot_grow_the_window_without_bound() {
+    let mut rx = interleaving::Interleaved::new(limits(1, 64 * 1024));
+    for seq in 0..ReassemblyBudget::MAX_PACKETS as u16 {
+        rx.receive(&ordered_packet(
+            seq,
+            u32::from(seq),
+            false,
+            &[0, 0xa1, 0, 0, 0x98],
+        ))
+        .unwrap();
+        assert!(!rx.ready());
+    }
+    let seq = ReassemblyBudget::MAX_PACKETS as u16;
+    let packet = ordered_packet(seq, u32::from(seq), true, &[0, 0xa1, 0, 0, 0x98]);
+    assert!(matches!(
+        rx.receive(&packet),
+        Err(RtpError::ReorderCapacity)
+    ));
+    rx.visit_pending(&mut |_| panic!("over-capacity prefix was retained"));
+    rx.receive(&ordered_packet(
+        seq + 1,
+        u32::from(seq),
+        true,
+        &[0, 0xa1, 0, 1, 0x98],
+    ))
+    .unwrap();
+    rx.finish();
+    assert_eq!(rx.pop().unwrap().units.unwrap(), [nal(AUD)]);
+    assert!(rx.pop().is_none());
+}
+
+#[test]
+fn don_half_cycle_depends_on_the_direction_of_the_raw_numbers() {
+    let low = ordered_packet(1, 1, true, &[0, 0xa1, 0, 0, 0x98]);
+    let high = ordered_packet(2, 2, true, &[0, 0xa1, 0x80, 0, 0x98]);
+    let mut rx = interleaving::Interleaved::new(limits(32767, 6));
+    rx.receive(&low).unwrap();
+    assert!(matches!(
+        rx.receive(&high),
+        Err(RtpError::PayloadField {
+            field: "vvc.don_diff",
+            value: 32768,
+            max: 32767,
+            ..
+        })
+    ));
+    let mut rx = interleaving::Interleaved::new(limits(32767, 6));
+    rx.receive(&high).unwrap();
+    rx.receive(&low).unwrap();
+    assert_eq!(rx.pop().unwrap().first.timestamp, 2);
+    rx.finish();
+    assert_eq!(rx.pop().unwrap().first.timestamp, 1);
+}
+
+#[test]
+fn ap_occupancy_is_derived_from_restored_nals_individually() {
+    // DONL 65535, then 0 and 1. Occupancy peaks at 3+5 bytes, then 5+2.
+    let ap = ordered_packet(
+        1,
+        10,
+        true,
+        &[
+            0, 0xe1, 0xff, 0xff, 0, 3, 0, 0xa1, 0x98, 0, 5, 0, 0x39, 0xc1, 0xa6, 0x60, 0, 2, 0,
+            0xa9,
+        ],
+    );
+    let mut rx = interleaving::Interleaved::new(limits(1, 8));
+    rx.receive(&ap).unwrap();
+    assert!(!rx.ready());
+    rx.finish();
+    assert_eq!(
+        rx.pop().unwrap().units.unwrap(),
+        [nal(AUD), nal(IDR), nal(EOS)]
+    );
+    let mut rx = RtpVvcSequencer::new(None, Some(limits(1, 7)));
+    assert!(matches!(rx.enqueue(ap), Err(RtpError::ReorderCapacity)));
+    assert!(rx.try_dump().is_empty());
+    assert!(rx.finish().is_empty());
+    assert!(rx.take_rejections().is_empty());
 }
 
 fn vtm_pictures() -> Vec<codec_vvc::VvcAccessUnit<()>> {
@@ -563,6 +833,78 @@ fn vtm_pictures() -> Vec<codec_vvc::VvcAccessUnit<()>> {
     pictures.extend(assembler.finish().unwrap());
     assert_eq!(pictures.len(), 3);
     pictures
+}
+
+#[test]
+fn every_interleaving_of_three_vtm_picture_prefixes_and_suffixes_restores_decode_order() {
+    use itertools::Itertools;
+
+    let pictures = vtm_pictures();
+    let mut packets = Vec::new();
+    let mut don = 0u16;
+    for au in &pictures {
+        let mut units = au.clone().into_nals();
+        let suffix = units.pop().unwrap();
+        let end = don + units.len() as u16;
+        for (first, last, payload) in [
+            (don, end - 1, VvcRtpPayload::Aggregation(units)),
+            (end, end, VvcRtpPayload::Single(suffix)),
+        ] {
+            let raw = VvcRtpPacket {
+                donl: Some(first.wrapping_sub(4)),
+                payload,
+            }
+            .encode_to_bytes()
+            .unwrap();
+            packets.push((first, last, raw));
+        }
+        don = end + 1;
+    }
+    // Compute the true minimum sprop-max-don-diff independently from
+    // the original unwrapped positions, then put the wrap inside the IDR.
+    let mut cases = 0;
+    for input in (0..packets.len()).permutations(packets.len()) {
+        let mut high = 0u16;
+        let mut diff = 0;
+        for &i in &input {
+            let (first, last, _) = packets[i];
+            diff = diff.max(high.saturating_sub(first));
+            high = high.max(last);
+        }
+        if diff == 0 {
+            continue; // This single permutation uses the in-order format.
+        }
+        cases += 1;
+        let mut rx = RtpVvcSequencer::new(None, Some(limits(diff, 1024)));
+        rx.enable_packet_lineage();
+        let mut sources = [Vec::new(), Vec::new(), Vec::new()];
+        let mut decoded = Vec::new();
+        for (index, &i) in input.iter().enumerate() {
+            let seq = (index as u16).wrapping_sub(3);
+            let au = i / 2;
+            sources[au].push(seq);
+            let marker = sources[au].len() == 2;
+            let packet = ordered_packet(seq, au as u32 * 3000, marker, &packets[i].2);
+            rx.enqueue(packet).unwrap();
+            decoded.extend(rx.try_dump());
+            assert!(rx.take_rejections().is_empty(), "{input:?}");
+        }
+        decoded.extend(rx.finish());
+        assert!(rx.take_rejections().is_empty(), "{input:?}");
+        assert_eq!(decoded.len(), pictures.len(), "{input:?}");
+        for (i, item) in decoded.into_iter().enumerate() {
+            let RtpBufferItem::Video(RtpBufferVideoItem::Vvc(item)) = item else {
+                panic!()
+            };
+            assert_eq!(item.rtp_header.timestamp, i as u32 * 3000, "{input:?}");
+            assert_eq!(
+                item.packet_sequences.as_deref(),
+                Some(sources[i].as_slice())
+            );
+            assert_eq!(item.unit.as_ref(), &pictures[i], "{input:?}");
+        }
+    }
+    assert_eq!(cases, 719);
 }
 
 #[test]
@@ -1073,7 +1415,6 @@ fn runtime_fmtp_rejects_unsupported_modes_and_conflicting_sets() {
     let config = pictures[0].config();
     let mut params = RtpVvcFmtp::try_from(config).unwrap();
     for extra in [
-        "sprop-max-don-diff=1;sprop-depack-buf-bytes=1",
         "sprop-ols-id=1",
         "recv-ols-id=2",
         "recv-sublayer-id=1",

@@ -152,7 +152,14 @@ impl VvcRtpPacket {
             VvcRtpPayload::Aggregation(units) => units.len(),
             _ => 1,
         };
-        (index < count).then_some(self.donl?.wrapping_add(index as u16))
+        if index >= count {
+            return None;
+        }
+        Self::don_at(self.donl, index)
+    }
+
+    pub(super) fn don_at(first: Option<u16>, index: usize) -> Option<u16> {
+        first.map(|don| don.wrapping_add(index as u16))
     }
 
     // Validate the accumulated RTP payload length before copying any NAL data.
