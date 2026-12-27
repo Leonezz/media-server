@@ -150,7 +150,7 @@ impl Av2FrameParameters {
         if !intra {
             if !switch && seq.prefix.max_tlayer_id > 0 {
                 let remaining = b.available_bits_up_to(super::group::MAX_HEADER_BYTES * 8);
-                result.reference_map_bit = Some((initial - remaining) as u16);
+                result.reference_map_bit = Some(Av2FrameInfo::header_distance(initial, remaining)?);
             }
             if !switch && inter.explicit_ref_frame_map {
                 result.frame_explicit_ref_frame_map = Some(b.bit(f.frame_explicit_ref_frame_map)?);

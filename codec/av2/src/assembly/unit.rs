@@ -215,6 +215,7 @@ struct Unit {
     xlayer: Option<u8>,
     phase: HeaderOrder,
     first_kind: Option<Kind>,
+    awaiting_access_frame: bool,
     key_layers: u8,
     output_hint: Option<i32>,
     prefix: Prefix,
@@ -247,6 +248,7 @@ impl Unit {
         self.xlayer = Some(x);
         self.phase = HeaderOrder::Start;
         self.first_kind = None;
+        self.awaiting_access_frame = false;
         self.key_layers = 0;
         self.output_hint = None;
         self.suffix = false;
@@ -259,6 +261,59 @@ impl Unit {
         }
         self.phase = order;
         Ok(())
+    }
+
+    /// The ordinary §7.3.6 rules can be relaxed only for a prefix of
+    /// non-output long-term keys supplied at random access (§7.3.9.1).
+    /// Walk backwards so a later refresh cannot hide a displaced picture.
+    /// Each key needs a distinct surviving slot, bounding the walk by the DPB.
+    fn access_prefix(&self, h: Av2ObuHeader) -> Result<Option<u128>, Problem> {
+        let Some(first) = self.first_kind else {
+            return Ok(None);
+        };
+        let kind = h.obu_type;
+        let prev = self.frames.last().expect("first frame in extended layer");
+        let prev_m = prev.header.mlayer_id();
+        let m = h.mlayer_id();
+        let first_in_layer = prev_m < m;
+        if !self.awaiting_access_frame
+            && prev_m <= m
+            && first_in_layer != (prev.output() == Av2Output::NotOutput)
+            && leading(first) == leading(kind)
+            && (!matches!(kind, Kind::ClosedLoopKey | Kind::OpenLoopKey)
+                || (first_in_layer && first == kind))
+        {
+            return Ok(None);
+        }
+        if !random_access_kind(kind) {
+            return Err(Problem::FrameOrder);
+        }
+        let mut closed = kind == Kind::ClosedLoopKey;
+        let mut overwritten = 0u16;
+        let mut required = 0u128;
+        for frame in self
+            .frames
+            .iter()
+            .rev()
+            .take_while(|f| f.header.xlayer_id() == h.xlayer_id())
+        {
+            match frame.header.obu_type {
+                Kind::ClosedLoopKey => closed = true,
+                Kind::OpenLoopKey if !closed => {}
+                _ => return Err(Problem::FrameOrder),
+            }
+            if frame.output() != Av2Output::NotOutput
+                || frame
+                    .output_transition
+                    .is_none_or(|t| t.stored & !overwritten == 0)
+            {
+                return Err(Problem::FrameOrder);
+            }
+            let id = frame.info.long_term_id().ok_or(Problem::FrameOrder)?;
+            required |= 1 << id;
+            overwritten |= frame.info.refresh_mask().ok_or(Problem::FrameOrder)?;
+        }
+        Ok(Some(required))
     }
 
     fn continue_frame(
@@ -333,7 +388,10 @@ impl Unit {
             .routing
             .observe_frame(frame, obus[frame.indices.start].offset)?;
         let layer = parameters.layer(x);
-        frame.output_transition = layer.references.output_transition(frame, first);
+        frame.output_transition = layer
+            .references
+            .output_transition(frame, first)
+            .map_err(|e| e.at_frame(obus[frame.indices.start].offset))?;
         super::output::validate(&mut layer.output, frame, first)
             .map_err(|problem| problem.at(obus[frame.indices.start].offset))
     }
@@ -351,32 +409,42 @@ impl Unit {
         if self.prefix.layer.is_some_and(|prev| !same_layer(prev, h)) {
             return Err(err(Problem::ObuOrder));
         }
-        if let Some(first) = self.first_kind {
-            let prev = self.frames.last().expect("first frame in extended layer");
-            let prev_m = prev.header.mlayer_id();
-            let m = h.mlayer_id();
-            let first_in_layer = prev_m < m;
-            if prev_m > m
-                || first_in_layer == (prev.output() == Av2Output::NotOutput)
-                || leading(first) != leading(kind)
-                || (matches!(kind, Kind::ClosedLoopKey | Kind::OpenLoopKey)
-                    && (!first_in_layer || first != kind))
-            {
-                return Err(err(Problem::FrameOrder));
-            }
-        }
+        let imports = self.access_prefix(h).map_err(err)?;
         if matches!(kind, Kind::ClosedLoopKey | Kind::OpenLoopKey) {
             self.key_layers |= 1 << h.mlayer_id();
         }
         let layer = parameters.layer(h.xlayer_id());
         let content = self.prefix.content.map(|i| &obus[i]);
         let config = layer.activate(record, content, self.key_layers)?;
+        // §6.4.1 limits a still CVS to one coded frame, even if a second
+        // embedded layer could otherwise carry another immediate CLK.
+        if self.first_kind.is_some() && config.syntax().prefix.still_picture {
+            return Err(err(Problem::FrameOrder));
+        }
+        if self.first_kind.is_none() && !leading(kind) && kind != Kind::ClosedLoopKey {
+            layer
+                .references
+                .check_open_references(config.syntax())
+                .map_err(|e| e.at_frame(record.offset))?;
+        }
         let info = read_info(
             record,
             &config,
             &layer.references,
             self.first_kind.is_none(),
         )?;
+        if let Some(required) = imports {
+            self.awaiting_access_frame = required & !info.declared_long_term_ids() != 0;
+            if self.awaiting_access_frame {
+                // A further hidden key can itself belong to the prefix.
+                // It must be followed by a RAP naming every supplied ID.
+                if info.output() != Av2Output::NotOutput || info.long_term_id().is_none() {
+                    return Err(err(Problem::FrameOrder));
+                }
+            } else {
+                self.first_kind = Some(kind);
+            }
+        }
         // §§7.3.3–4: multiple BRTs are permitted only for output frames.
         // Their prefix cannot be judged until the frame header is available.
         if info.output() == Av2Output::NotOutput
@@ -417,6 +485,7 @@ impl Unit {
             indices: index..index + 1,
             config,
             info,
+            after_long_term_prefix: imports.is_some() && !self.awaiting_access_frame,
             output_transition: None,
             quantization_matrices,
             film_grain,
@@ -444,7 +513,7 @@ impl Unit {
         let err = |problem: Problem| problem.at(record.offset);
         let global = x == GLOBAL_XLAYER_ID;
         if !global {
-            parameters.check_active_layer(h).map_err(err)?;
+            parameters.layer(x).observe(h).map_err(err)?;
         }
         if matches!(kind, Kind::Reserved(_)) || (global && kind == Kind::Padding) {
             return Ok(());
@@ -454,7 +523,6 @@ impl Unit {
                 return Err(err(Problem::LayerDependency));
             }
             self.enter(x).map_err(err)?;
-            parameters.layer(x).observe(h);
             // §§7.3.6–7: non-global padding must belong to a coded extended
             // layer in ascending order, with at least one output. It has no
             // effect on the relative order of that layer's other OBUs.

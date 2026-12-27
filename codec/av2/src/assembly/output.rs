@@ -237,6 +237,9 @@ impl<T> LayerOutput<T> {
 
         // A hidden OLK can be followed by the actual output, including SEF.
         // All embedded output layers in the TU share one hint (§7.3.6).
+        if frame.after_long_term_prefix {
+            self.open_limit = None;
+        }
         if kind == Kind::OpenLoopKey
             || (!first
                 && !leading(kind)

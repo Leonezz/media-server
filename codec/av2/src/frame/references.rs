@@ -11,8 +11,8 @@ use crate::{
 use super::{Av2FrameInfo, Av2ReferenceSnapshot, Av2ReferenceState, ReferencePicture};
 
 pub(super) const RESTRICTED_OH: i32 = -1;
-pub(super) const NUM_REF_FRAMES: usize = 16;
-pub(super) const REFS_PER_FRAME: u8 = 7;
+pub(crate) const NUM_REF_FRAMES: usize = 16;
+pub(crate) const REFS_PER_FRAME: u8 = 7;
 const PRIMARY_REF_NONE: u8 = 7;
 const DISPLAY_ORDER_HINT_BITS: u32 = 30;
 const DIST_WEIGHT_BITS: u32 = 6;
@@ -108,6 +108,24 @@ fn slot_mask(seq: &Av2SequenceHeader) -> u16 {
     ((1u32 << seq.reference_slots()) - 1) as u16
 }
 
+impl Av2FrameInfo {
+    pub(crate) fn long_term_id(&self) -> Option<u8> {
+        self.long_term_id_plus_1?.checked_sub(1)
+    }
+
+    pub(crate) fn declared_long_term_ids(&self) -> u128 {
+        self.ref_long_term_id
+            .iter()
+            .fold(0, |ids, &id| ids | (1 << id))
+    }
+}
+
+impl super::OpenRefresh {
+    fn long_term_ids(&self) -> u128 {
+        self.declared.iter().fold(0, |all, &ids| all | ids)
+    }
+}
+
 pub(crate) fn leading(kind: Kind) -> bool {
     matches!(
         kind,
@@ -123,7 +141,7 @@ fn area_log2((w, h): (u32, u32)) -> i32 {
     (u64::from(w) * u64::from(h)).ilog2() as i32
 }
 
-fn distance(a: i32, b: i32) -> i32 {
+pub(crate) fn distance(a: i32, b: i32) -> i32 {
     match (a == RESTRICTED_OH, b == RESTRICTED_OH) {
         (true, true) => 0,
         (true, false) => 127,
@@ -156,6 +174,44 @@ pub(crate) struct OutputTransition {
 }
 
 impl Av2ReferenceState {
+    /// §7.4.4 checks which pictures survive until the first regular frame
+    /// in a *later* TU, before prepare() invalidates the old reference map.
+    pub(crate) fn check_open_references(&self, seq: &Av2SequenceHeader) -> Av2CodecResult<()> {
+        let Some(keep) = &self.open_refresh else {
+            return Ok(());
+        };
+        for m in 0..=seq.prefix.max_mlayer_id {
+            let declared = keep.declared[usize::from(m)];
+            let surviving = keep.surviving[usize::from(m)];
+            if declared == 0 && surviving == 0 {
+                continue;
+            }
+            let mut observed = 0u128;
+            for (i, slot) in self.slots.iter().enumerate() {
+                if surviving & (1 << i) != 0
+                    && let Some(p) = slot
+                    && let Some(id) = p.long_term_id
+                    && seq.layer_present(p.header.mlayer_id(), m)
+                {
+                    observed |= 1 << id;
+                }
+            }
+            // At a cold join, unobserved slots may have been supplied
+            // externally. Duplicates in ref_long_term_id count only once.
+            let missing = observed & !declared;
+            let extra = declared & !observed;
+            let unknown = surviving & !self.known;
+            if missing != 0 || extra.count_ones() > unknown.count_ones() {
+                let mismatch = if missing != 0 { missing } else { extra };
+                return Err(Av2CodecError::invalid(
+                    "ref_long_term_id",
+                    mismatch.trailing_zeros(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn prepare(
         &mut self,
         seq: &Av2SequenceHeader,
@@ -177,19 +233,18 @@ impl Av2ReferenceState {
             // §§5.18.2, 7.4.4. The first regular frame cannot see a leading
             // frame's updates or any unlisted pre-OLK references. With no
             // long-term dependencies this also resolves unknown join history.
+            let long_term = keep.long_term_ids();
             for (i, picture) in self.slots.iter_mut().enumerate() {
                 if keep.refreshed & (1 << i) != 0 {
                     continue;
                 }
                 if let Some(p) = picture
-                    && !p
-                        .long_term_id
-                        .is_some_and(|id| keep.long_term & (1 << id) != 0)
+                    && !p.long_term_id.is_some_and(|id| long_term & (1 << id) != 0)
                 {
                     *picture = None;
                 }
             }
-            if keep.long_term == 0 {
+            if long_term == 0 {
                 self.known |= slot_mask(seq) & !keep.refreshed;
             }
         }
@@ -221,7 +276,7 @@ impl Av2ReferenceState {
         &mut self,
         frame: &Av2CodedFrame,
         first_picture_in_tu: bool,
-    ) -> Option<OutputTransition> {
+    ) -> Av2CodecResult<Option<OutputTransition>> {
         let restricted = self.prepare_frame(frame, first_picture_in_tu);
         let mut available = restricted;
         for (i, slot) in self.slots.iter().enumerate() {
@@ -230,6 +285,20 @@ impl Av2ReferenceState {
             }
         }
         let info = frame.info();
+        // §6.17.2 constrains ref_frame_idx, including derived and bridge
+        // indices. A SEF selects an output picture, not a prediction source.
+        // The active sequence already fixes profile, bit depth and sampling.
+        if info.frame_to_show_map_idx.is_none()
+            && let (Some(color), Some(slots)) = (frame.config().color(), info.reference_slots())
+        {
+            for &slot in slots {
+                if let Some(reference) = self.slots[usize::from(slot)].and_then(|p| p.color)
+                    && color.conflicts_with(reference)
+                {
+                    return Err(Av2CodecError::invalid("ref_frame_idx", slot));
+                }
+            }
+        }
         let output_mlayer = match (info.frame_to_show_map_idx, info.sef_order_hint) {
             (Some(slot), None) => self.slots[usize::from(slot)].map(|p| p.header.mlayer_id()),
             _ => Some(frame.header().mlayer_id()),
@@ -238,14 +307,14 @@ impl Av2ReferenceState {
         // reference map. It does not establish an output-order constraint.
         let stored = self.commit_frame(frame, first_picture_in_tu);
         if info.missing_reference_history() {
-            return None;
+            return Ok(None);
         }
-        Some(OutputTransition {
+        Ok(output_mlayer.map(|output_mlayer| OutputTransition {
             available,
             restricted,
             stored,
-            output_mlayer: output_mlayer?,
-        })
+            output_mlayer,
+        }))
     }
 
     fn prepare_frame(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) -> u16 {
@@ -282,15 +351,23 @@ impl Av2ReferenceState {
             *self = Self::default();
             return 0;
         };
-        if kind == Kind::OpenLoopKey
-            || (!first_picture_in_tu && !leading(kind) && self.open_refresh.is_some())
-        {
+        if frame.after_long_term_prefix {
+            self.open_refresh = None;
+        }
+        if kind == Kind::OpenLoopKey {
+            let m = usize::from(h.mlayer_id());
             let keep = self.open_refresh.get_or_insert_default();
-            keep.refreshed |= mask;
-            if kind == Kind::OpenLoopKey {
-                for &id in &info.ref_long_term_id {
-                    keep.long_term |= 1 << id;
-                }
+            keep.declared[m] = info.declared_long_term_ids();
+            if seq.sequence_inter_config.long_term_frame_id_bits != 0 {
+                keep.surviving[m] = slot_mask(seq);
+            }
+        }
+        if let Some(keep) = &mut self.open_refresh {
+            if kind == Kind::OpenLoopKey || (!first_picture_in_tu && !leading(kind)) {
+                keep.refreshed |= mask;
+            }
+            for surviving in &mut keep.surviving {
+                *surviving &= !mask;
             }
         }
         if mask == 0 {
@@ -330,6 +407,7 @@ impl Av2ReferenceState {
             Some(ReferencePicture {
                 identity: used.trailing_ones() as u8,
                 header: h,
+                color: frame.config().color(),
                 size: info.coded_size(
                     seq,
                     frame
@@ -338,7 +416,7 @@ impl Av2ReferenceState {
                         .and_then(|m| m.multi_frame_header()),
                 )?,
                 order_hint: info.display_order_hint()?,
-                long_term_id: info.long_term_id_plus_1.and_then(|id| id.checked_sub(1)),
+                long_term_id: info.long_term_id(),
                 showable: info.immediate_output_frame || info.implicit_output_frame,
                 shown: info.immediate_output_frame,
                 inter: info.frame_is_inter == Some(true)
@@ -432,7 +510,22 @@ impl<'a> ReferenceView<'a> {
         let i = usize::from(index);
         let bit = 1 << i;
         let invalid = || Av2CodecError::invalid("ref_frame_idx", index);
-        if self.allowed & bit == 0 {
+        // AllowedFrames masks the implicit ranking in §7.7. Explicit
+        // references may also address listed long-term pictures (§7.4.4),
+        // including a CLK supplied before an imported OLK at a RAS.
+        let listed = if self.header.obu_type == Kind::RasFrame {
+            Some(info.declared_long_term_ids())
+        } else if self.allowed & bit == 0 {
+            Some(
+                self.state
+                    .open_refresh
+                    .as_ref()
+                    .map_or(0, super::OpenRefresh::long_term_ids),
+            )
+        } else {
+            None
+        };
+        if listed == Some(0) {
             return Err(invalid());
         }
         let Some(p) = self.state.slots[i] else {
@@ -442,11 +535,8 @@ impl<'a> ReferenceView<'a> {
                 Err(invalid())
             };
         };
-        if !self.eligible(i, &p)
-            || (self.header.obu_type == Kind::RasFrame
-                && !p
-                    .long_term_id
-                    .is_some_and(|id| info.ref_long_term_id.contains(&id)))
+        if !self.seq.allows_reference(self.header, p.header)
+            || listed.is_some_and(|ids| !p.long_term_id.is_some_and(|id| ids & (1 << id) != 0))
         {
             return Err(invalid());
         }

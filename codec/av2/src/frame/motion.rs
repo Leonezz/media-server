@@ -332,9 +332,17 @@ pub struct Av2GlobalModel {
 }
 
 impl Av2GlobalModel {
-    fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
+    pub(crate) const fn parameter_max(index: usize) -> u32 {
         const GM_ALPHA_MAX: u32 = (1 << 9) - 1;
         const GM_TRANS_MAX: u32 = (1 << 14) - 1;
+        if index < 2 {
+            GM_TRANS_MAX
+        } else {
+            GM_ALPHA_MAX
+        }
+    }
+
+    fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
         let f = Self::F;
         let is_rot_zoom = b.bit(f.is_rot_zoom)?;
         let mut parameters = [None; 6];
@@ -342,7 +350,7 @@ impl Av2GlobalModel {
             if is_rot_zoom && i >= 4 {
                 continue;
             }
-            let max = if i < 2 { GM_TRANS_MAX } else { GM_ALPHA_MAX };
+            let max = Self::parameter_max(i);
             parameters[i] = Some(b.scope_indexed(f.parameters, i as u32, |b| {
                 Av2Subexp::parse(b, 2 * max + 1, 3)
             })?);
@@ -374,6 +382,7 @@ impl Av2GlobalMotion {
         refs: &[ReferencePicture],
         order_hint: i32,
         switch: bool,
+        mut before_model: impl FnMut(usize, &B),
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let our_ref = if switch || refs.is_empty() {
@@ -402,6 +411,7 @@ impl Av2GlobalMotion {
         }
         let mut models = vec![None; refs.len()];
         for (i, reference) in refs.iter().enumerate() {
+            before_model(i, b);
             if reference.order_hint != order_hint && reference.order_hint != RESTRICTED_OH {
                 models[i] = b.scope_indexed(f.reference, i as u32, |b| {
                     b.bit(f.is_global)?

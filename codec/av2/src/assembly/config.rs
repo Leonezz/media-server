@@ -9,7 +9,7 @@ use crate::{
     film_grain::{Av2FilmGrainModel, MAX_FILM_GRAIN},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType, GLOBAL_XLAYER_ID},
     quantizer::{Av2QuantizerMatrix, Bindings, MatrixState},
-    seq::Av2SequenceHeader,
+    seq::{Av2SequenceHeader, Av2SequenceHeaderPrefix},
 };
 
 /// A sample may have the same numeric offsets and bytes as its configuration
@@ -567,7 +567,7 @@ impl Parameters {
                 continue;
             }
             let layer = result.external.entry(h.xlayer_id()).or_default();
-            layer.observe(h);
+            layer.observe(h).map_err(|e| e.at(record.offset))?;
             match h.obu_type {
                 Av2ObuType::SequenceHeader => layer.define_sequence(record, Origin::External)?,
                 Av2ObuType::MultiFrameHeader => layer.define_multi(record, Origin::External)?,
@@ -595,20 +595,6 @@ impl Parameters {
 
     pub(super) fn layer(&mut self, x: u8) -> &mut Layer {
         self.layers.entry(x).or_default()
-    }
-
-    /// Once activated, the layer bounds apply to every OBU in that
-    /// extended layer, including padding after the final coded frame.
-    pub(super) fn check_active_layer(&self, h: Av2ObuHeader) -> Result<(), Problem> {
-        let sequence = self
-            .layers
-            .get(&h.xlayer_id())
-            .and_then(|layer| layer.active.as_ref())
-            .and_then(|active| active.obu.sequence_header());
-        if sequence.is_some_and(|seq| !seq.contains_layer(h)) {
-            return Err(Problem::LayerDependency);
-        }
-        Ok(())
     }
 
     // Only a successful TU may retire external sources. Ordinary pictures
@@ -958,8 +944,7 @@ impl Layer {
         {
             return Err(Problem::LayerDependency.at(ci.offset));
         }
-        if !seq.prefix.contains_layer(header)
-            || self.seen_layers.count_ones() > u32::from(seq.prefix.seq_max_mlayer_cnt_minus_1) + 1
+        if !Self::layers_allowed(&seq.prefix, header, self.seen_layers)
             || multi_frame
                 .as_ref()
                 .is_some_and(|m| !seq.allows_reference(header, m.obu.header()))
@@ -990,7 +975,22 @@ impl Layer {
         })
     }
 
-    pub(super) fn observe(&mut self, header: Av2ObuHeader) {
-        self.seen_layers |= 1 << header.mlayer_id();
+    fn layers_allowed(seq: &Av2SequenceHeaderPrefix, header: Av2ObuHeader, seen: u8) -> bool {
+        seq.contains_layer(header)
+            && seen.count_ones() <= u32::from(seq.seq_max_mlayer_cnt_minus_1) + 1
+    }
+
+    /// §6.4.1 counts every OBU, including trailing padding. Before activation
+    /// the first frame will check this set against the sequence it selects.
+    pub(super) fn observe(&mut self, header: Av2ObuHeader) -> Result<(), Problem> {
+        let seen = self.seen_layers | (1 << header.mlayer_id());
+        if let Some(active) = &self.active {
+            let seq = active.obu.sequence_header().expect("active sequence");
+            if !Self::layers_allowed(seq, header, seen) {
+                return Err(Problem::LayerDependency);
+            }
+        }
+        self.seen_layers = seen;
+        Ok(())
     }
 }

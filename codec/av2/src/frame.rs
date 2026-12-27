@@ -34,6 +34,8 @@ pub use quantization::{
     Av2Segmentation,
 };
 pub use references::{Av2FrameSources, Av2ReferenceSources};
+#[cfg(feature = "decode")]
+pub(crate) use references::{NUM_REF_FRAMES, REFS_PER_FRAME, distance as relative_distance};
 pub(crate) use references::{OutputTransition, leading};
 pub use restoration::{
     Av2Restoration, Av2RestorationPlane, Av2RestorationType, Av2WienerClass, Av2WienerMatch,
@@ -64,12 +66,17 @@ pub struct Av2ReferenceState {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct OpenRefresh {
     refreshed: u16,
-    long_term: u128,
+    // §7.4.4 tests each OLK independently. A slot overwritten after that
+    // OLK can never represent the same reconstruction again, even if the
+    // replacement is assigned the very same long-term identifier.
+    declared: [u128; crate::seq::MAX_NUM_MLAYERS as usize],
+    surviving: [u16; crate::seq::MAX_NUM_MLAYERS as usize],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReferencePicture {
     size: (u32, u32),
+    color: Option<crate::content::Av2Color>,
     order_hint: i32,
     long_term_id: Option<u8>,
     identity: u8,

@@ -62,7 +62,7 @@ impl Av2Subexp {
     }
 
     /// §§5.18.9.3–6 use a predictor only after the complete symbol is read.
-    pub(super) fn recenter(self, symbols: i32, predictor: i32) -> i32 {
+    pub(crate) fn recenter(self, symbols: i32, predictor: i32) -> i32 {
         let v = i32::from(self.symbol);
         let inverse = |r: i32| {
             if v > 2 * r {

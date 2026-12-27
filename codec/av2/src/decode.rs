@@ -112,15 +112,6 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
                     "unresolved temporal reference list",
                 ));
             }
-            if info
-                .global_motion
-                .as_ref()
-                .is_some_and(|g| g.models.iter().any(Option::is_some))
-            {
-                return Err(DecodeError::Unsupported(
-                    "non-identity temporal global motion",
-                ));
-            }
         }
     }
     if info
@@ -170,6 +161,8 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     Ok(())
 }
 
+#[cfg(feature = "decode")]
+mod global_motion;
 #[cfg(feature = "decode")]
 mod projection;
 
@@ -389,6 +382,7 @@ pub struct Decoder {
     sequence: Option<Av2FrameConfig>,
     cursor: Option<Cursor>,
     output_mode: OutputMode,
+    motion: Option<Box<global_motion::History>>,
 }
 
 #[cfg(feature = "decode")]
@@ -491,6 +485,10 @@ impl Decoder {
             };
             self.active = Some(Box::new(rav2d::Decoder::open(&settings)?));
             self.sequence = Some(frame.config().clone());
+            let seq = frame.config().syntax();
+            if seq.prefix.max_tlayer_id > 0 && seq.sequence_inter_config.enable_global_motion {
+                self.motion = Some(Box::default());
+            }
         } else if !self
             .sequence
             .as_ref()
@@ -505,12 +503,23 @@ impl Decoder {
             // does not reconstruct or refresh reference samples.
             return Ok(None);
         }
-        let data = annex_b(unit, index, frame)?;
+        let motion = self
+            .motion
+            .as_deref_mut()
+            .map(|history| history.prepare(frame))
+            .transpose()?;
+        let adjustments = motion.as_ref().map(|m| m.adjustments).unwrap_or_default();
+        let data = annex_b(unit, index, frame, adjustments)?;
         let decoder = self.active.as_mut().ok_or(DecodeError::MissingReference)?;
         decoder.send_data(Some(Data::wrap(data)))?;
         let picture = decoder.get_picture()?;
         match decoder.get_picture() {
-            Err(Rav2dError::Again) => Picture::checked(picture, frame, self.output_mode).map(Some),
+            Err(Rav2dError::Again) => {
+                if let Some(prepared) = motion {
+                    prepared.verify(&picture)?;
+                }
+                Picture::checked(picture, frame, self.output_mode).map(Some)
+            }
             Err(error) => Err(error.into()),
             Ok(_) => Err(DecodeError::InconsistentPicture),
         }

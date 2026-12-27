@@ -142,6 +142,9 @@ pub struct Av2CodedFrame {
     header: Av2ObuHeader,
     indices: Range<usize>,
     info: Av2FrameInfo,
+    /// §7.3.9.1 supplied keys precede this random access frame. Their
+    /// pictures survive, but they do not define its OLK boundary.
+    pub(crate) after_long_term_prefix: bool,
     output_transition: Option<crate::frame::OutputTransition>,
     config: Av2FrameConfig,
     quantization_matrices: crate::quantizer::Bindings,

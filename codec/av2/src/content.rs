@@ -180,6 +180,35 @@ pub struct Av2Color {
 }
 
 impl Av2Color {
+    /// §6.17.2 compares the assigned colour space of the two reconstructions.
+    /// Studio/full swing is a separate sample representation (§6.10.6).
+    /// Reserved or unspecified components cannot prove a mismatch.
+    pub(crate) fn conflicts_with(self, other: Self) -> bool {
+        use CicpColorPrimaries as P;
+        use CicpMatrixCoefficients as M;
+        use CicpTransferCharacteristics as T;
+
+        let primaries = |p| !matches!(p, P::Unspecified | P::FutureReserved(_));
+        let transfer = |t| {
+            matches!(t, Av2TransferCharacteristics::Cicp(v)
+                if !matches!(v, T::Unspecified | T::FutureReserved(_)))
+        };
+        let matrix = |m| {
+            !matches!(
+                m,
+                Av2MatrixCoefficients::Reserved3
+                    | Av2MatrixCoefficients::Cicp(M::Unspecified | M::FutureReserved(_))
+            )
+        };
+        (self.primaries != other.primaries
+            && primaries(self.primaries)
+            && primaries(other.primaries))
+            || (self.transfer != other.transfer
+                && transfer(self.transfer)
+                && transfer(other.transfer))
+            || (self.matrix != other.matrix && matrix(self.matrix) && matrix(other.matrix))
+    }
+
     /// Project external CICP properties into AV2 without narrowing a 16-bit
     /// code or reinterpreting an AV2 reservation as an assigned H.273 value.
     pub fn try_new(

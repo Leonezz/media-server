@@ -2,8 +2,8 @@
 //! The input to this inspection is the payload of one frame-bearing OBU.
 
 use wire_codec::{
-    BitCursor, BitRead, ByteCursor, FieldSpec, StructSchema, SyntaxValue, WireInspectWith,
-    WireSchema,
+    BitCursor, BitRead, ByteCursor, FieldSpec, StructSchema, SyntaxValue, WireCodecError,
+    WireInspectWith, WireSchema,
 };
 
 use super::{
@@ -142,6 +142,10 @@ pub struct Av2FrameInfo {
     // The tile length width is the last field of a multi-tile tile_info().
     #[wire(skip)]
     post_tile_info_bits: Option<u32>,
+    // Distances from the end of frame_header() to our_ref and each
+    // is_global decision, including inferred identities (§5.18.9.1).
+    #[wire(skip)]
+    pub(crate) global_motion_bits: [u16; 1 + super::references::REFS_PER_FRAME as usize],
     #[wire(skip)]
     display_hint: Option<i32>,
     #[wire(skip)]
@@ -165,6 +169,22 @@ pub struct Av2FrameInfo {
 }
 
 impl Av2FrameInfo {
+    pub(super) fn header_distance(before: usize, after: usize) -> Av2CodecResult<u16> {
+        let bits = before
+            .checked_sub(after)
+            .ok_or(WireCodecError::LengthOverflow {
+                value: after,
+                max: before,
+            })?;
+        u16::try_from(bits).map_err(|_| {
+            WireCodecError::LengthOverflow {
+                value: bits,
+                max: usize::from(u16::MAX),
+            }
+            .into()
+        })
+    }
+
     pub const fn output(&self) -> Av2Output {
         if self.frame_to_show_map_idx.is_some() {
             Av2Output::ShowExisting
@@ -317,6 +337,7 @@ impl Av2FrameInfo {
             tile_groups: Vec::new(),
             header_bits: None,
             post_tile_info_bits: None,
+            global_motion_bits: [0; 1 + super::references::REFS_PER_FRAME as usize],
             fgm_id: None,
             grain_seed: None,
         };
@@ -636,17 +657,26 @@ impl Av2FrameInfo {
         ));
         self.quantization = Some(q);
         self.tile_info = Some(tiles);
+        let mut positions = [0; 1 + super::references::REFS_PER_FRAME as usize];
         if let Some(refs) = refs
             && seq.sequence_inter_config.enable_global_motion
             && b.bit(f.use_global_motion)?
         {
+            positions[0] = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
             self.global_motion = Some(b.scope(f.global_motion, |b| {
-                Av2GlobalMotion::parse(b, &refs.pictures, refs.order_hint, switch)
+                Av2GlobalMotion::parse(b, &refs.pictures, refs.order_hint, switch, |i, b| {
+                    positions[i + 1] = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+                })
             })?);
         }
         self.grain(b, seq)?;
-        self.post_tile_info_bits =
-            Some((after_tiles - b.available_bits_up_to(MAX_HEADER_BYTES * 8)) as u32);
+        let end = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+        self.post_tile_info_bits = Some((after_tiles - end) as u32);
+        if let Some(gm) = &self.global_motion {
+            for (i, &position) in positions[..=gm.models.len()].iter().enumerate() {
+                self.global_motion_bits[i] = Self::header_distance(position, end)?;
+            }
+        }
         Ok(())
     }
 
@@ -833,4 +863,13 @@ impl WireInspectWith<Av2FrameContext<'_>> for Av2FrameInfo {
         }
         Ok(info)
     }
+}
+
+#[test]
+fn frame_header_coordinates_reject_reversed_or_overwide_distances() {
+    let max = usize::from(u16::MAX);
+    assert_eq!(Av2FrameInfo::header_distance(8, 8).unwrap(), 0);
+    assert_eq!(Av2FrameInfo::header_distance(max + 1, 1).unwrap(), u16::MAX);
+    assert!(Av2FrameInfo::header_distance(max + 1, 0).is_err());
+    assert!(Av2FrameInfo::header_distance(7, 8).is_err());
 }

@@ -213,18 +213,34 @@ const ODD_10_SEQ: &[u8] = &[
     0x65, 0x62, 0xfd, 0xe9, 0xb9, 0xc5, 0x6a, 0x80,
 ];
 
+// §5.18.10.2 field vectors for odd crops. Both use overlapping 16x16
+// blocks and a non-constant curve (0,9), (75,251), (181,1), (255,221).
+// The first omits Y entirely and mixes Y and chroma for the scaling index.
+// The second uses the maximum AR lag of three with luma-derived chroma.
+const CHROMA_ONLY: &[u8] = &[
+    0x21, 0x5c, 0x20, 0x81, 0x3e, 0x00, 0x12, 0x97, 0xf6, 0xd4, 0x02, 0x95, 0xba, 0x7f, 0x00, 0xbc,
+    0xc9, 0x05, 0x36, 0xcf, 0x11, 0x13, 0xf2, 0x47, 0xe8, 0xb0, 0x46, 0x7b, 0x98, 0x9d, 0x8b, 0x8c,
+    0x82, 0x40,
+];
+const MAX_LAG: &[u8] = &[
+    0x3c, 0x5c, 0x20, 0xd3, 0xe0, 0x01, 0x29, 0x7f, 0x6d, 0x40, 0x29, 0x5b, 0xa6, 0x05, 0x97, 0x13,
+    0x70, 0x37, 0x64, 0x8f, 0xd1, 0x61, 0xb3, 0x47, 0x87, 0x97, 0x51, 0x3f, 0x08, 0x9f, 0x93, 0x4f,
+    0xaa, 0xa0, 0x5d, 0x82, 0xcb, 0x89, 0xb8, 0x1b, 0xb2, 0x47, 0xe8, 0xb0, 0x1f, 0xa2, 0xc3, 0x66,
+    0x8f, 0x0f, 0x2e, 0xa2, 0x7e, 0x4d, 0x3e, 0xaa, 0x81, 0x76, 0x0b, 0x2e, 0x92,
+];
+
 fn single(seq: &[u8], grain: &[u8], key: Av2Obu) -> Vec<Av2TemporalUnit> {
     let data = [&IVF[44..46], seq, grain, &key.encode_to_vec().unwrap()].concat();
     assemble(&data, &[(0, data.len())])
 }
 
-fn cropped(seq: &[u8], depth: u8) -> Vec<Av2TemporalUnit> {
+fn cropped(seq: &[u8], grain: &[u8], depth: u8) -> Vec<Av2TemporalUnit> {
     let (key, bits) = if depth == 8 {
         (&IVF[68..286], 42)
     } else {
         (&TEN[68..969], 58)
     };
-    single(seq, SHARED, producer(key, bits, Some((5, 0x1234))))
+    single(seq, grain, producer(key, bits, Some((5, 0x1234))))
 }
 
 fn visible_bytes(pic: &Picture) -> Vec<u8> {
@@ -292,7 +308,7 @@ fn verify_key(
 #[test]
 fn crop_precedes_grain_synthesis() {
     verify_key(
-        &cropped(CROP_SEQ, 8),
+        &cropped(CROP_SEQ, SHARED, 8),
         8,
         (126, 94),
         Av2ChromaFormat::Yuv420,
@@ -304,20 +320,20 @@ fn crop_precedes_grain_synthesis() {
 #[test]
 fn odd_visible_crops_keep_the_final_chroma_column_and_row() {
     verify_key(
-        &cropped(ODD_8_SEQ, 8),
+        &cropped(ODD_8_SEQ, CHROMA_ONLY, 8),
         8,
         (125, 93),
         Av2ChromaFormat::Yuv420,
         "aeb160584d79a3b450eb2c2acf030856c736737b45c94c280cdfa0744df80f9f",
-        "d1f0cdcf3c5054c4e8234565c9f05e50404ecec1e235c68e8164b912e5fdee17",
+        "55531f8e45ab857fb50432b50ae6177a9fa65b456cf89a6bcdddd0a1653b647e",
     );
     verify_key(
-        &cropped(ODD_10_SEQ, 10),
+        &cropped(ODD_10_SEQ, MAX_LAG, 10),
         10,
         (253, 125),
         Av2ChromaFormat::Yuv420,
         "8cd0231c9d2a6b0ee6b575912b128209e930d9e554b37348470613c70cfbc9e8",
-        "64a668827e7b45df4bdd7c4f68f8eadbe79c68bc0c5089566d73dc482f428d62",
+        "ac16bc56351683e8ba3478e7779583185bf9460f11ef0bcfb02e769e84cdf70a",
     );
 }
 
@@ -463,7 +479,7 @@ fn display_accepts_grained_repeats_without_losing_its_mode_on_reset() {
 
 #[test]
 fn invalid_grain_bindings_and_second_applications_are_rejected() {
-    let units = cropped(CROP_SEQ, 8);
+    let units = cropped(CROP_SEQ, SHARED, 8);
     let shared = obu(SHARED);
     let mono = obu(MONO_GRAIN);
     let selected = Some((shared.film_grain().unwrap(), 5, 0x1234));
@@ -559,11 +575,11 @@ fn every_visible_sample_matches_avm_in_both_modes() {
     for units in [
         reordered(8, false),
         reordered(10, false),
-        cropped(CROP_SEQ, 8),
+        cropped(CROP_SEQ, SHARED, 8),
         zero_scale_chroma(true),
         zero_scale_chroma(false),
-        cropped(ODD_8_SEQ, 8),
-        cropped(ODD_10_SEQ, 10),
+        cropped(ODD_8_SEQ, CHROMA_ONLY, 8),
+        cropped(ODD_10_SEQ, MAX_LAG, 10),
         single(MONO_8_SEQ, MONO_GRAIN, obu(MONO_8_KEY)),
         single(MONO_10_SEQ, MONO_GRAIN, obu(MONO_10_KEY)),
     ] {

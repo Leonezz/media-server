@@ -1,7 +1,7 @@
 //! Private projection into rav2d 0.4.4's supported framing and syntax.
 //! Original OBUs, inspected positions and assembly decisions stay intact.
 
-use super::DecodeError;
+use super::{DecodeError, global_motion::Adjustments};
 use crate::{
     assembly::{Av2CodedFrame, Av2FrameConfig, Av2TemporalAssembler, Av2TemporalUnit},
     errors::Av2CodecError,
@@ -156,11 +156,56 @@ fn write_reference_map(
     Ok(())
 }
 
+/// rav2d unconditionally reads is_global and scales the chosen predictor.
+/// A coincident reference implies an identity model without a source bit.
+/// A coincident predictor instead implies the default base warp. In both
+/// cases the coded residuals, following grain controls and tiles stay intact.
+fn write_motion_adjustments(
+    frame: &Av2CodedFrame,
+    adjustments: Adjustments,
+    end: usize,
+    input: &mut MsbBitReader<'_>,
+    output: &mut MsbBitWriter,
+) -> Result<(), DecodeError> {
+    let info = frame.info();
+    let gm = info
+        .global_motion
+        .as_ref()
+        .ok_or(DecodeError::InconsistentPicture)?;
+    let position = |index: usize| {
+        end.checked_sub(usize::from(info.global_motion_bits[index]))
+            .ok_or(DecodeError::InconsistentPicture)
+    };
+    if adjustments.default_predictor {
+        let start = position(0)?;
+        copy_to(input, output, start)?;
+        let width = position(1)?
+            .checked_sub(start)
+            .ok_or(DecodeError::InconsistentPicture)?;
+        input.skip_bits(width as u32).map_err(Av2CodecError::from)?;
+        let count = gm.models.len() as u32;
+        output
+            .write_ns(count + 1, count)
+            .map_err(Av2CodecError::from)?;
+    }
+    for i in 0..gm.models.len() {
+        if adjustments.inferred_identity & (1 << i) != 0 {
+            copy_to(input, output, position(i + 1)?)?;
+            output.write_bit(false);
+        }
+    }
+    Ok(())
+}
+
 /// The reconstruction library accepts a single group. Reframe the validated
 /// tile ranges (§§5.19–5.20) without changing coded symbols or the original
 /// OBUs. A former last tile now needs a length, possibly wider than the
 /// lengths signalled for non-final tiles within the source groups.
-fn reframed_tiles(unit: &Av2TemporalUnit, frame: &Av2CodedFrame) -> Result<Av2Obu, DecodeError> {
+fn reframed_tiles(
+    unit: &Av2TemporalUnit,
+    frame: &Av2CodedFrame,
+    adjustments: Adjustments,
+) -> Result<Av2Obu, DecodeError> {
     let info = frame.info();
     let invalid = || DecodeError::InconsistentPicture;
     let first = frame.obu_range().start;
@@ -212,7 +257,11 @@ fn reframed_tiles(unit: &Av2TemporalUnit, frame: &Av2CodedFrame) -> Result<Av2Ob
             .write_bits(2, (width - 1) as u64)
             .map_err(Av2CodecError::from)?;
     }
-    copy_to(&mut input, &mut output, 1 + header_bits as usize)?;
+    let end = 1 + header_bits as usize;
+    if adjustments != Adjustments::default() {
+        write_motion_adjustments(frame, adjustments, end, &mut input, &mut output)?;
+    }
+    copy_to(&mut input, &mut output, end)?;
     if count > 1 {
         output.write_bit(false); // tile_start_and_end_present_flag
     }
@@ -241,6 +290,7 @@ pub(super) fn annex_b(
     unit: &Av2TemporalUnit,
     index: usize,
     frame: &Av2CodedFrame,
+    adjustments: Adjustments,
 ) -> Result<Vec<u8>, DecodeError> {
     let config = frame.config();
     // Only the first coded frame begins a new TU. Subsequent producers
@@ -279,9 +329,11 @@ pub(super) fn annex_b(
         None
     };
     let sequence = restart.then(|| projected.as_ref().unwrap_or_else(|| config.sequence()));
-    let joined = (frame.info().tile_groups.len() > 1 || needs_reference_map(frame))
-        .then(|| reframed_tiles(unit, frame))
-        .transpose()?;
+    let joined = (frame.info().tile_groups.len() > 1
+        || needs_reference_map(frame)
+        || adjustments != Adjustments::default())
+    .then(|| reframed_tiles(unit, frame, adjustments))
+    .transpose()?;
     let obus = obus.filter_map(|o| {
         if let Some(ref complete) = joined
             && o.header().obu_type.is_tile_group()
@@ -357,12 +409,10 @@ pub(super) fn check_backend_references(
         || (hdr.primary_ref_signaled != 0) != signaled
         || (hdr.no_cross_frame_context != 0) != no_cross
         || (hdr.use_ref_frame_mvs != 0) != use_mvs
-        || hdr.gmv.m[..n]
-            .iter()
-            .any(|m| m.wm_type != Default::default())
-        || info.global_motion.as_ref().is_some_and(|g| {
-            g.our_ref != hdr.gmv.r#ref || g.their_ref.is_some_and(|r| r != hdr.gmv.refref)
-        })
+        || (info.global_motion.is_none()
+            && hdr.gmv.m[..n]
+                .iter()
+                .any(|m| m.wm_type != Default::default()))
         || info.coded_size(seq, None) != Some((raw.p.w as u32, raw.p.h as u32))
     {
         return Err(DecodeError::InconsistentPicture);

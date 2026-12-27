@@ -497,7 +497,7 @@ fn a_new_embedded_layer_sequence_does_not_hide_the_proven_cmvs_flush() {
 }
 
 // Three embedded layers. M2 depends on M1. M1 optionally depends on M0.
-fn embedded_sequence(transitive: bool) -> Av2Obu {
+pub(super) fn embedded_sequence(transitive: bool) -> Av2Obu {
     Av2Obu::decode_exact(
         &[
             0x16,
@@ -528,7 +528,7 @@ fn embedded_sequence(transitive: bool) -> Av2Obu {
     .unwrap()
 }
 
-fn in_embedded_layer(obu: Av2Obu, m: u8) -> Av2Obu {
+pub(super) fn in_embedded_layer(obu: Av2Obu, m: u8) -> Av2Obu {
     let header = Av2ObuHeader::try_new(obu.header().obu_type, 0, Some((m, 0))).unwrap();
     Av2Obu::try_new(header, obu.payload().clone()).unwrap()
 }
@@ -796,29 +796,38 @@ fn the_same_reference_can_be_shown_at_a_different_explicit_hint() {
     );
 }
 
+pub(super) fn svt_embedded_sequence(still: bool, count: u8) -> Av2Obu {
+    let mut raw = embedded_sequence(true).encode_to_vec().unwrap();
+    assert!((1..=3).contains(&count));
+    assert_eq!(&raw[4..6], &[1, 0x46]);
+    raw[4] |= u8::from(still) << 4;
+    raw[5] = ((count - 1) << 5) | 6;
+    assert_eq!(raw[9], 0x7c);
+    raw[9] = 0x7e; // M2 can also depend directly on M0.
+    Av2Obu::decode_exact(&raw[..]).unwrap()
+}
+
+pub(super) fn svt_embedded_key(m: u8) -> Av2Obu {
+    // Insert the 3-bit explicit frame_to_refresh (slots 0, 5 and 6)
+    // at bit 15, consuming three of the SVT key's five alignment bits.
+    let mut payload = clk().payload().to_vec();
+    let prefix = [
+        [0xe6, 0x00, 0x02, 0x11, 0, 0],
+        [0xe6, 0x01, 0x42, 0x11, 0, 0],
+        [0xe6, 0x01, 0x82, 0x11, 0, 0],
+    ];
+    payload[..6].copy_from_slice(&prefix[usize::from(m)]);
+    let header = Av2ObuHeader::try_new(Kind::ClosedLoopKey, 0, (m != 0).then_some((m, 0))).unwrap();
+    Av2Obu::try_new(header, payload.into()).unwrap()
+}
+
 #[test]
 fn svt_tiles_across_three_embedded_layers_use_the_last_m_as_the_successor_boundary() {
     // AVM v1.0.0 --all-layers presents six pictures for each vector. Its
     // first three hashes match the original SVT stream and the three keys
     // after the restart all match the original key. Tile bytes are unchanged.
-    let mut raw = embedded_sequence(true).encode_to_vec().unwrap();
-    assert_eq!(raw[9], 0x7c);
-    raw[9] = 0x7e; // M2 can also depend directly on M0.
-    let sequence = Av2Obu::decode_exact(&raw[..]).unwrap();
-    let key = |m: u8| {
-        // Insert the 3-bit explicit frame_to_refresh (slots 0, 5 and 6)
-        // at bit 15, consuming three of the SVT key's five alignment bits.
-        let mut payload = clk().payload().to_vec();
-        let prefix = [
-            [0xe6, 0x00, 0x02, 0x11, 0, 0],
-            [0xe6, 0x01, 0x42, 0x11, 0, 0],
-            [0xe6, 0x01, 0x82, 0x11, 0, 0],
-        ];
-        payload[..6].copy_from_slice(&prefix[usize::from(m)]);
-        let header =
-            Av2ObuHeader::try_new(Kind::ClosedLoopKey, 0, (m != 0).then_some((m, 0))).unwrap();
-        Av2Obu::try_new(header, payload.into()).unwrap()
-    };
+    let sequence = svt_embedded_sequence(false, 3);
+    let key = svt_embedded_key;
     for m in 0..=2 {
         let mut a = Av2TemporalAssembler::default();
         let mut order = Av2OutputOrder::default();
@@ -846,6 +855,110 @@ fn svt_tiles_across_three_embedded_layers_use_the_last_m_as_the_successor_bounda
                 .all(|b| b.before.is_empty() && b.after.is_empty())
         );
     }
+}
+
+#[test]
+fn every_obu_counts_toward_the_active_embedded_layer_limit() {
+    let mut a = Av2TemporalAssembler::default();
+    let one = svt_embedded_sequence(false, 1);
+    let key = svt_embedded_key(0);
+    let pad = |m| {
+        in_embedded_layer(
+            Av2Obu::try_new(Av2ObuHeader::new(Kind::Padding), Bytes::new()).unwrap(),
+            m,
+        )
+    };
+    let error = assemble(&mut a, vec![td(), one.clone(), key.clone(), pad(1)]).unwrap_err();
+    assert_eq!(error.assembly_offset(), Some(243));
+    assert!(matches!(
+        error,
+        Av2CodecError::Assembly {
+            problem: Problem::LayerDependency,
+            ..
+        }
+    ));
+    // A frame's sequence selection validates the earlier OBUs as well.
+    rejected(
+        vec![td(), one.clone(), pad(1), key.clone()],
+        Problem::LayerDependency,
+    );
+    assemble(&mut a, vec![td(), one.clone(), key.clone(), pad(0), pad(0)]).unwrap();
+    let two = svt_embedded_sequence(false, 2);
+    // An unselected sequence has no effect on the current CVS.
+    assemble(
+        &mut a,
+        vec![td(), two, remap_sequence_id(one, 1), key, pad(1)],
+    )
+    .unwrap();
+    let next = embedded_picture(1, Av2Output::Immediate, 1, 2);
+    assemble(&mut a, vec![td(), next.clone(), pad(1)]).unwrap();
+    let error = assemble(&mut a, vec![td(), pad(2), next]).unwrap_err();
+    assert_eq!(error.assembly_offset(), Some(2));
+}
+
+#[test]
+fn still_picture_allows_one_frame_per_cvs_in_each_stream() {
+    let mut a = Av2TemporalAssembler::default();
+    let still = svt_embedded_sequence(true, 3);
+    let key = svt_embedded_key;
+    let error = assemble(&mut a, vec![td(), still.clone(), key(0), key(1)]).unwrap_err();
+    assert_eq!(error.assembly_offset(), Some(243));
+    assert!(matches!(
+        error,
+        Av2CodecError::Assembly {
+            problem: Problem::FrameOrder,
+            ..
+        }
+    ));
+    for _ in 0..2 {
+        let unit = assemble(
+            &mut a,
+            vec![
+                td(),
+                still.clone(),
+                key(0),
+                in_extended_layer(still.clone(), 1),
+                in_extended_layer(key(0), 1),
+            ],
+        )
+        .unwrap();
+        assert_eq!(unit.frames().len(), 2);
+    }
+    let unit = assemble(
+        &mut a,
+        vec![
+            td(),
+            svt_embedded_sequence(false, 3),
+            remap_sequence_id(still, 1),
+            key(0),
+            key(1),
+        ],
+    )
+    .unwrap();
+    assert_eq!(unit.frames().len(), 2);
+}
+
+#[test]
+fn a_dormant_still_sequence_does_not_constrain_the_avm_overlay() {
+    let avm = include_bytes!("../data/avm-overlay.ivf");
+    let mut records = Av2ObuStream::decode_exact(&avm[44..343]).unwrap().obus;
+    let still = svt_embedded_sequence(true, 1);
+    let unused = remap_sequence_id(still, 1);
+    let first = records.iter().position(Av2Obu::starts_frame).unwrap();
+    records.insert(first, unused);
+    let ci = Av2Obu::decode_exact(&[3, 0x60, 0x60, 0x34][..]).unwrap();
+    records.insert(first + 1, ci);
+    let mut a = Av2TemporalAssembler::default();
+    let unit = assemble(&mut a, records).unwrap();
+    let [hidden, overlay] = unit.frames() else {
+        panic!("AVM overlay pair")
+    };
+    assert_eq!(hidden.output(), Av2Output::NotOutput);
+    assert_eq!(overlay.output(), Av2Output::Immediate);
+    assert!(hidden.config().color().is_some());
+    assert_eq!(hidden.config().color(), overlay.config().color());
+    assert_eq!(overlay.info().reference_slots(), Some(&[0][..]));
+    assert!(hidden.info().has_all_tiles() && overlay.info().has_all_tiles());
 }
 
 #[test]
