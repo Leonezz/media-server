@@ -2382,6 +2382,19 @@ fn dovi_mdat_expansion_uses_each_sample_and_its_own_offset() {
 
     // Carry the same mdat inside a chunk. Its framing is outside the media
     // source, so local offsets start after the chunk-size line.
+    let media = session.packet(packet).unwrap().byte_range.clone();
+    let (mut chunk, start) = expanded_chunk(&mut session, packet);
+    let local = start + (session.frames[3].byte_range.start - media.start);
+    assert!(chunk.expand(&session, Expansion::Byte(local)).unwrap());
+    let deps = chunk.field_dependencies(&session);
+    assert_eq!(deps.len(), 1);
+    assert!(deps.values().any(|d| matches!(d, FieldDependency::Resolved { origin } if origin.frame == session.frames[2].id)), "{deps:?}");
+}
+
+fn expanded_chunk(
+    session: &mut analyzer_inputs::AnalysisSession,
+    packet: analyzer_inputs::PacketId,
+) -> (analyzer_inputs::InspectView, usize) {
     use analyzer_inputs::{
         HttpPartKind, TransportEvent, TransportId, WireMediaMapping, WireRecord,
     };
@@ -2417,16 +2430,106 @@ fn dovi_mdat_expansion_uses_each_sample_and_its_own_offset() {
         }),
     });
     let stack = session.resolve_lineage(EntityAnchor::Transport(id));
-    let mut chunk = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+    let mut chunk = inspect_lineage_node(session, stack.active_node().unwrap()).unwrap();
     let row = chunk
         .transport_packet_nodes()
         .find(|(_, id)| *id == packet)
         .unwrap()
         .0;
-    assert!(chunk.expand_transport_packet(&session, row));
-    let local = start + (session.frames[3].byte_range.start - media.start);
-    assert!(chunk.expand(&session, Expansion::Byte(local)).unwrap());
-    let deps = chunk.field_dependencies(&session);
-    assert_eq!(deps.len(), 1);
-    assert!(deps.values().any(|d| matches!(d, FieldDependency::Resolved { origin } if origin.frame == session.frames[2].id)), "{deps:?}");
+    assert!(chunk.expand_transport_packet(session, row));
+    (chunk, start)
+}
+
+#[test]
+fn dovi_references_in_sample_descriptions_use_the_configuration_record() {
+    use analyzer_inputs::FieldDependency;
+    use codec_av1::{av1c::Av1CodecConfigurationRecord, seq::Av1SequenceHeader};
+    let sequence = &include_bytes!("../../decode/tests/av1-10.ivf")[46..58];
+    let header = Av1SequenceHeader::parse_payload(&sequence[2..]).unwrap();
+    let mapping: &[u8] = &[
+        0x2a, 0x60, 0x04, 0xb5, 0x00, 0x3b, 0x00, 0x00, 0x08, 0x00, 0x37, 0xcd, 0x08, 0x2a, 0x00,
+        0x80, 0x90, 0x84, 0x0e, 0x4d, 0x94, 0x20, 0x21, 0xa0, 0x01, 0x55, 0xaa, 0xa0, 0x07, 0xff,
+        0x00, 0x3f, 0xf0, 0x00, 0x7f, 0xed, 0x51, 0x40, 0x06, 0x80, 0x05, 0x00, 0x3e, 0x80, 0x01,
+        0x80, 0x15, 0x07, 0x00, 0x69, 0xc0, 0x0e, 0x50, 0x04, 0x30, 0x04, 0xc0, 0x14, 0x80, 0x16,
+        0x40, 0x06, 0x18, 0x01, 0xba, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x16, 0x00, 0x68, 0x01,
+        0xc7, 0xf6, 0x00, 0x64, 0x00, 0x78, 0x02, 0x0f, 0xe2, 0x00, 0x1e, 0x00, 0x88, 0x02, 0x4c,
+        0xd3, 0xcd, 0xea, 0x78, 0x00, 0x20, 0x07, 0x80,
+    ];
+    let reference: &[u8] = &[
+        0x2a, 0x1e, 0x04, 0xb5, 0x00, 0x3b, 0x00, 0x00, 0x08, 0x00, 0x37, 0xcd, 0x08, 0x21, 0xc0,
+        0x80, 0x90, 0x84, 0x0e, 0x4d, 0x94, 0x14, 0x20, 0x03, 0x3e, 0xa7, 0xf9, 0x18, 0x00, 0x20,
+        0x07, 0x80,
+    ];
+    let entry = SampleEntry::Av1 {
+        visual: VisualSampleEntryHeader::new(80, 64),
+        av1c: Av1CodecConfigurationRecord::from_sequence_header(
+            &header,
+            [sequence, mapping, reference].concat().into(),
+        )
+        .encode_to_bytes()
+        .unwrap(),
+        pasp: None,
+        btrt: None,
+        visual_ext: Default::default(),
+    };
+    // The two tracks use identical configuration bytes. Each reference
+    // must point to its own occurrence, including inside an HTTP chunk.
+    let movie = |base: u64| MovieBox {
+        mvhd: MovieHeaderBox {
+            next_track_id: 3,
+            ..Default::default()
+        },
+        tracks: (1..=2)
+            .map(|id| {
+                make_track(
+                    TrackHeaderBox::default_video(id, 80, 64, 40),
+                    HandlerType::Video,
+                    "Video",
+                    *b"und",
+                    1000,
+                    40,
+                    single_stbl(entry.clone(), vec![2], 40, base + 2 * u64::from(id - 1)),
+                )
+            })
+            .collect(),
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: Vec::new(),
+    };
+    let payload = [0x12, 0, 0x12, 0];
+    let base = build_mp4(&movie(0), &payload).len() - payload.len();
+    let mut session = analyzer_inputs::Inputs::from_bytes(
+        "two.mp4",
+        build_mp4(&movie(base as u64), &payload),
+        None,
+    )
+    .unwrap()
+    .with_origin(analyzer_inputs::SessionOrigin::LiveTransport);
+    let packet = session.tracks[0].init_packet.unwrap();
+    assert_eq!(session.mp4_box_type(packet), Some(*b"moov"));
+    let stack = session.resolve_lineage(EntityAnchor::Packet(packet));
+    let direct = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+    let (chunk, _) = expanded_chunk(&mut session, packet);
+    let configs: Vec<_> = session
+        .frames_in_bytes(session.packet(packet).unwrap().byte_range.clone())
+        .filter(|frame| frame.kind == FrameKind::Config)
+        .collect();
+    assert_eq!(configs.len(), 2);
+    for view in [direct, chunk] {
+        let fields: Vec<_> = view
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.name() == "prev_vdr_rpu_id")
+            .collect();
+        assert_eq!(fields.len(), 2);
+        let dependencies = view.field_dependencies(&session);
+        for (field, config) in fields.iter().zip(&configs) {
+            assert!(
+                matches!(dependencies.get(&field.id), Some(FieldDependency::Resolved { origin }) if origin.frame == config.id),
+                "{dependencies:?}"
+            );
+        }
+    }
 }

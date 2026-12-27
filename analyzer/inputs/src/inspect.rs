@@ -62,9 +62,8 @@ impl Inspector for crate::index::SessionIndex {
         &self,
         session: &AnalysisSession,
         view: &InspectView,
-        frame: Option<crate::FrameId>,
     ) -> FieldDependencies {
-        dovi::dependencies(self, session, view, frame)
+        dovi::dependencies(self, session, view)
     }
 
     fn transport_payload(

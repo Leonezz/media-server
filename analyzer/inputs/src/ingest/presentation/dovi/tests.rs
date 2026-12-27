@@ -277,6 +277,72 @@ fn unsupported_profile_does_not_require_a_format_18_sequence() {
         1
     );
     assert_eq!(field(&s, &v, "vdr_seq_info_present_flag"), None);
+    let supported = stream(&[NO_SEQUENCE]);
+    let flag = "vdr_seq_info_present_flag";
+    for (session, expected) in [(&s, None), (&supported, MISSING)] {
+        let mut cut = view(session, 0);
+        let last = cut
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.name() == flag)
+            .unwrap();
+        cut.tree.nodes.truncate(last + 1);
+        cut.tree.output_budget_exhausted = true;
+        assert_eq!(
+            crate::inspect::dolby_vision_metadata(&cut)
+                .unwrap()
+                .budget_limited,
+            1
+        );
+        assert_eq!(field(session, &cut, flag), expected);
+    }
+}
+
+#[test]
+fn http_flv_expansion_uses_the_corresponding_tag_for_dovi() {
+    use crate::tests::push_video_tag;
+    let movie = Inputs::from_bytes(
+        "source.mp4",
+        include_bytes!("../../../../../decode/tests/nclx-hevc.mp4")
+            .as_slice()
+            .into(),
+        None,
+    )
+    .unwrap();
+    let hvcc = movie
+        .source
+        .slice(movie.frames[0].payload_range.clone())
+        .unwrap();
+    let mut flv = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+    push_video_tag(&mut flv, 0, b"\x90hvc1", hvcc);
+    for (time, data) in [(1, MAPPING), (2, REFERENCE)] {
+        let nalu = [&(data.len() as u32).to_be_bytes()[..], data].concat();
+        push_video_tag(&mut flv, time, b"\x93hvc1", &nalu);
+    }
+    let s = crate::demo::http_flv_demo_unsplit(flv.into()).unwrap();
+    let expected = from(s.sub_unit(s.frames[1].sub_units[0]).unwrap());
+    let packet = s.frames[2].packet_ids[0];
+    let stack = s.resolve_lineage(EntityAnchor::Packet(packet));
+    let tag = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+    assert_eq!(field(&s, &tag, PREV), expected);
+    let event = s
+        .transport
+        .iter()
+        .find(|e| {
+            s.transport_packet_range(e.id)
+                .contains(&s.packet(packet).unwrap().index)
+        })
+        .unwrap();
+    let stack = s.resolve_lineage(EntityAnchor::Transport(event.id));
+    let mut chunk = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+    let row = chunk
+        .transport_packet_nodes()
+        .find(|(_, id)| *id == packet)
+        .unwrap()
+        .0;
+    assert!(chunk.expand_transport_packet(&s, row));
+    assert_eq!(field(&s, &chunk, PREV), expected);
 }
 
 #[test]

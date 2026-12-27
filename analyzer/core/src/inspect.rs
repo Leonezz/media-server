@@ -79,7 +79,6 @@ pub trait Inspector {
         &self,
         _session: &AnalysisSession,
         _view: &InspectView,
-        _frame: Option<crate::FrameId>,
     ) -> FieldDependencies {
         FieldDependencies::new()
     }
@@ -233,7 +232,7 @@ impl InspectView {
         session
             .queries()
             .inspector()
-            .map(|i| i.field_dependencies(session, self, self.source_frame))
+            .map(|i| i.field_dependencies(session, self))
             .unwrap_or_default()
     }
 

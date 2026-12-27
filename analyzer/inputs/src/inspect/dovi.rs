@@ -111,7 +111,6 @@ pub(super) fn dependencies(
     index: &SessionIndex,
     session: &AnalysisSession,
     view: &InspectView,
-    frame: Option<FrameId>,
 ) -> FieldDependencies {
     let mut out = FieldDependencies::new();
     // A single mdat or transport tree can contain many expanded samples.
@@ -121,8 +120,7 @@ pub(super) fn dependencies(
         if matches!(group.status, Status::Damaged) {
             continue;
         }
-        let sample = view.enclosing_sample(group.root.id);
-        let key = sample.map(|(_, id)| id).or(frame);
+        let key = view.field_frame(session, group.root.id);
         if cached.as_ref().is_none_or(|(id, _)| *id != key) {
             let inputs = key
                 .and_then(|id| session.frame(id))
@@ -145,21 +143,32 @@ fn dependency(origin: Option<FieldOrigin>) -> FieldDependency {
     })
 }
 
+// The tree may end immediately after the presence flag. Only use
+// fields that precede it, never the absence of a later opaque branch.
+fn processing_header(fields: &[SyntaxNode]) -> Option<bool> {
+    let value = |field: wire_codec::FieldSpec| {
+        let node = fields.iter().find(|n| n.desc == field.descriptor())?;
+        let SyntaxValue::UInt(value) = node.value else {
+            return None;
+        };
+        Some(value)
+    };
+    let f = VdrHeader::F;
+    Some(VdrHeader::supports_processing(
+        value(f.rpu_format)?.try_into().ok()?,
+        value(f.vdr_rpu_profile)?.try_into().ok()?,
+        value(f.vdr_rpu_level)?.try_into().ok()?,
+    ))
+}
+
 fn resolve(out: &mut FieldDependencies, fields: &[SyntaxNode], sources: Sources) {
-    // An unhandled profile preserves the presence flag as raw syntax.
-    // Only an actual format-18 processing branch can need this sequence.
-    if fields
-        .iter()
-        .any(|n| n.desc == VdrHeader::F.unsupported_vdr_data.descriptor())
-    {
-        return;
-    }
     let mut dynamic = false;
     let mut affected = None;
     for node in fields {
         let descriptor = node.desc;
         if descriptor == VdrHeader::F.vdr_seq_info_present_flag.descriptor()
             && node.value == SyntaxValue::Bool(false)
+            && processing_header(fields) == Some(true)
         {
             out.insert(node.id, FieldDependency::Missing);
         }
