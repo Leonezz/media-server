@@ -388,10 +388,14 @@ mod tests {
             (&[0x11, 0xf0], true),                         // 5.1.2
             (&[0xb9, 0x91, 0x00], true),                   // AAC-LD 512
             (&[0xb9, 0x95, 0x00], true),                   // AAC-LD 480
+            (&[0xbe, 0x15, 0], true),                      // AAC-LD at 7350 Hz
+            (&[0xb8, 0x11, 0], true),                      // AAC-LD at 96 kHz
             (&[0xb9, 0x91, 0x80], false),                  // section data resilience
             (&[0xb9, 0x91, 0x04], false),                  // epConfig 1
             (&[0xf8, 0xe6, 0x40, 0x00], true),             // ELD 512
             (&[0xf8, 0xe6, 0x50, 0x00], true),             // ELD 480
+            (&[0xf8, 0xf0, 0x50, 0], true),                // ELD at 16 kHz
+            (&[0xf8, 0xf0, 0x41, 0x34, 0, 0], true),       // LD-SBR at 16 kHz
             (&[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0x00], true), // ELD with LD-SBR
             (
                 &[

@@ -106,10 +106,7 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
         if ga.depends_on_core_coder {
             return Err(AacCoreConfigError::CoreCoder);
         }
-        let sample_rate = asc
-            .core_sample_rate()
-            .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some())
-            .ok_or(AacCoreConfigError::SampleRate)?;
+        let sample_rate = Self::indexed_core_rate(asc)?;
         let layout = asc.channel_configuration;
         let routing = if layout == 0 {
             let pce = ga
@@ -150,16 +147,21 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
 }
 
 impl AacCoreConfig {
+    // Both LC and low-delay cores have a band table at every indexed
+    // rate. An explicit clock must match a table exactly.
+    fn indexed_core_rate(asc: &AudioSpecificConfig) -> Result<u32, AacCoreConfigError> {
+        asc.core_sample_rate()
+            .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some())
+            .ok_or(AacCoreConfigError::SampleRate)
+    }
+
     /// The ordered core is shared by synthesis and syntax inspection. A
     /// downmix stays private to the bitstream reader until spatial rendering
     /// is available. Public construction rejects that combination above.
     pub(crate) fn ordered(framing: low_delay::Layout<'_>) -> Result<Self, AacCoreConfigError> {
         let low_delay::Layout { profile, asc, .. } = framing;
         let layout = asc.channel_configuration;
-        let sample_rate = asc
-            .core_sample_rate()
-            .filter(|hz| matches!(hz, 48000 | 44100 | 32000 | 24000 | 22050))
-            .ok_or(AacCoreConfigError::SampleRate)?;
+        let sample_rate = Self::indexed_core_rate(asc)?;
         let routing = Routing::indexed(layout)?;
         let profile = if let SpecificConfig::ELD(eld) = &asc.specific_config
             && let Some(sbr) = &eld.ld_sbr

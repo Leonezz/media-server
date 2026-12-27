@@ -1141,6 +1141,9 @@ For ER AAC-LD, the channel configuration supplies the order of elements. The
 shallow inspection reads the first tag and the optional pair window flag at
 their actual bit positions. The decoder shares the checked core configuration
 with ingestion and owns the overlap history for 480- or 512-sample windows.
+Both low-delay cores select scale factor bands and TNS ceilings at all
+13 indexed rates. An explicit rate must match an indexed rate. Validate
+any SBR grid independently at the core clock.
 Keep the priming packet for synthesis and apply edits when selecting audible
 samples. Unsupported resilience tools and long-term prediction are reported
 separately from malformed channel syntax.

@@ -412,10 +412,10 @@ fn ld_authoritative_config_limits_shallow_framing_and_synthesis() {
         config.extension_sampling_frequency_index = Some(SamplingFrequencyIndex::F96000);
         unsupported(&config, AacCoreConfigError::Profile);
     }
-    for hz in [96_000, 16_000, 8_000] {
+    for hz in [0, 7_349, 16_001, 96_001] {
         let mut config = stereo.clone();
-        config.sampling_frequency_index =
-            SamplingFrequencyIndex::get_sampling_frequency_index(hz).unwrap();
+        config.sampling_frequency_index = SamplingFrequencyIndex::Escape;
+        config.sampling_frequency = Some(hz);
         assert_eq!(
             AacCoreConfig::try_from(&config),
             Err(AacCoreConfigError::SampleRate)
@@ -424,6 +424,57 @@ fn ld_authoritative_config_limits_shallow_framing_and_synthesis() {
             FirstElement::from_config(&config),
             Some(FirstElement::LdPair)
         );
+    }
+}
+
+#[test]
+fn every_indexed_low_delay_clock_selects_the_right_bands_and_tns_ceiling() {
+    use crate::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex;
+    for (header, raw, n) in [
+        (&[0xb9, 0x89, 0][..], &LD_SINE[..], 512),
+        (&[0xb9, 0x8d, 0], &LD_SINE, 480),
+        (&[0xf8, 0xe6, 0x20, 0], ELD_LINE, 512),
+        (&[0xf8, 0xe6, 0x30, 0], ELD_LINE, 480),
+    ] {
+        let mut asc = AudioSpecificConfig::parse(header).unwrap();
+        for hz in [
+            7_350, 8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 64_000,
+            88_200, 96_000,
+        ] {
+            asc.sampling_frequency_index =
+                SamplingFrequencyIndex::get_sampling_frequency_index(hz).unwrap();
+            asc.sampling_frequency = None;
+            let parsed = AudioSpecificConfig::parse(&asc.to_bytes().unwrap()).unwrap();
+            let config = AacCoreConfig::try_from(&parsed).unwrap();
+            assert_eq!(
+                (config.sample_rate(), config.output_sample_rate()),
+                (hz, hz)
+            );
+            let table = bands::Bands::new(config, false);
+            let (count, last, tns) = match (n, hz) {
+                (480, ..=24_000) => (30, 448, 30),
+                (512, ..=24_000) => (31, 480, 31),
+                (_, 32_000) => (37, n - 32, 37),
+                (480, _) => (35, 432, if hz == 44_100 { 32 } else { 31 }),
+                (512, _) => (36, 460, if hz == 44_100 { 32 } else { 31 }),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                (table.count(), table.offset(count - 1), table.tns_limit),
+                (count, last, tns)
+            );
+            assert_eq!(table.offset(count), n);
+            let frame = Decoder::new(config)
+                .decode_inspected(Bytes::copy_from_slice(raw))
+                .unwrap();
+            check_tree(&frame.tree.unwrap(), raw.len());
+            assert_eq!(frame.pcm.len(), n);
+            assert!(frame.pcm.iter().any(|v| *v != 0.0));
+            asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
+            asc.sampling_frequency = Some(hz);
+            let explicit = AudioSpecificConfig::parse(&asc.to_bytes().unwrap()).unwrap();
+            assert_eq!(AacCoreConfig::try_from(&explicit), Ok(config));
+        }
     }
 }
 
