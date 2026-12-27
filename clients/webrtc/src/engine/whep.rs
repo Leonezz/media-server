@@ -138,46 +138,52 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 &rtp_pkt,
                 now,
             );
-            if T::ENABLED {
-                let source = video.lineage.source(unit_id, video.remote_ssrc);
-                let rtx_ssrc = rtp_pkt.header.ssrc;
-                let rtx_seq = rtp_pkt.header.sequence_number;
-                let event = match &result {
-                    InboundRtxResult::Recovered {
-                        original_seq,
-                        repaired_gap,
-                        ..
-                    } => TapQosEvent::RtxRecovered {
-                        source,
-                        rtx_ssrc,
-                        rtx_seq,
-                        recovered_seq: *original_seq,
-                        repaired_gap: *repaired_gap,
-                    },
-                    InboundRtxResult::PaddingProbe | InboundRtxResult::Malformed => {
-                        TapQosEvent::RtxSkipped {
-                            source,
-                            rtx_ssrc,
-                            rtx_seq,
-                            reason: if matches!(result, InboundRtxResult::PaddingProbe) {
-                                TapRtxSkip::PaddingProbe
-                            } else {
-                                TapRtxSkip::Malformed
-                            },
-                        }
-                    }
-                };
-                self.tap.on_event(now, TapEvent::Qos(event));
-            }
-            if let InboundRtxResult::Recovered { packet, .. } = result {
-                let out = video.lineage.push_rtp(
-                    now,
-                    Some(unit_id),
+            let rtx_ssrc = rtp_pkt.header.ssrc;
+            let rtx_seq = rtp_pkt.header.sequence_number;
+            match result {
+                InboundRtxResult::Recovered {
+                    original_seq,
+                    repaired_gap,
                     packet,
-                    &mut video.ingest,
-                    &mut self.tap,
-                )?;
-                video.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
+                } => {
+                    let out = video.lineage.push_rtp_with(
+                        now,
+                        Some(unit_id),
+                        packet,
+                        &mut video.ingest,
+                        &mut self.tap,
+                        |tap, source| {
+                            tap.on_event(
+                                now,
+                                TapEvent::Qos(TapQosEvent::RtxRecovered {
+                                    source,
+                                    rtx_ssrc,
+                                    rtx_seq,
+                                    recovered_seq: original_seq,
+                                    repaired_gap,
+                                }),
+                            );
+                        },
+                    )?;
+                    video.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
+                }
+                InboundRtxResult::PaddingProbe | InboundRtxResult::Malformed => {
+                    if T::ENABLED {
+                        self.tap.on_event(
+                            now,
+                            TapEvent::Qos(TapQosEvent::RtxSkipped {
+                                source: video.lineage.source(unit_id, video.remote_ssrc),
+                                rtx_ssrc,
+                                rtx_seq,
+                                reason: if matches!(result, InboundRtxResult::PaddingProbe) {
+                                    TapRtxSkip::PaddingProbe
+                                } else {
+                                    TapRtxSkip::Malformed
+                                },
+                            }),
+                        );
+                    }
+                }
             }
             return Ok(());
         }
@@ -323,10 +329,15 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     .record_fec_repaired(a.ssrc, recovered.len() as u64);
             }
             for rec in recovered {
-                let out =
-                    audio
-                        .lineage
-                        .push_rtp(now, None, rec, &mut audio.ingest, &mut self.tap)?;
+                // This audio-only RED receiver has no parity input. Each
+                // redundant block is carried verbatim by this datagram.
+                let out = audio.lineage.push_rtp(
+                    now,
+                    Some(unit_id),
+                    rec,
+                    &mut audio.ingest,
+                    &mut self.tap,
+                )?;
                 audio.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
             }
             if let Some(prim) = primary {

@@ -56,9 +56,25 @@ impl RtpReceiveTap {
         &mut self,
         now: Instant,
         unit: Option<TapUnitId>,
+        packet: RtpTrivialPacket,
+        ingest: &mut RtpIngestTrackEngine,
+        tap: &mut T,
+    ) -> RtpAdapterResult<RtpIngestOutput> {
+        self.push_rtp_with(now, unit, packet, ingest, tap, |_, _| {})
+    }
+
+    /// Ingest determines the window identity. Publish an earlier action
+    /// (e.g. RTX decapsulation) with that identity immediately before its
+    /// admission event. Even a failed ingest can report an observed input.
+    #[inline]
+    pub fn push_rtp_with<T: WireTap>(
+        &mut self,
+        now: Instant,
+        unit: Option<TapUnitId>,
         mut packet: RtpTrivialPacket,
         ingest: &mut RtpIngestTrackEngine,
         tap: &mut T,
+        before_admission_event: impl FnOnce(&mut T, TapRtpSource),
     ) -> RtpAdapterResult<RtpIngestOutput> {
         if !T::ENABLED {
             return ingest.push_rtp(now, packet);
@@ -110,6 +126,7 @@ impl RtpReceiveTap {
             None => TapRtpAdmission::IngestFailed,
         };
         let source = self.source(unit, Some(ssrc));
+        before_admission_event(tap, source);
         tap.on_event(
             now,
             TapEvent::Qos(TapQosEvent::RtpAdmission {
