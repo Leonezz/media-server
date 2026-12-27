@@ -22,7 +22,7 @@ pub const OPUS_SAMPLE_RATE_HZ: u32 = 48_000;
 mod tests {
     use std::num::NonZeroU8;
 
-    use tokio_util::bytes::{Bytes, BytesMut};
+    use bytes::{Bytes, BytesMut};
     use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode, WireInspect};
 
     use crate::{

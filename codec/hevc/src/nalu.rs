@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, num::NonZeroU8};
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError,
     WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema, ebsp::unescape_ebsp_to_rbsp,
@@ -640,11 +640,11 @@ impl WireInspectWith<&HevcParameterSets> for HevcNalUnit {
                     inspect_rbsp(HevcPps::F.pps_rbsp, &payload, |b| SlicePps::decode_rbsp(b)).tree
                 }
                 HevcNaluType::PrefixSeiNut if header.layer_id == HevcLayerId::BASE => {
-                    crate::sei::inspect(&payload, sets)
+                    crate::sei::inspect(&payload, sets).tree
                 }
                 HevcNaluType::PrefixSeiNut => codec_h26x::inspect_sei(&payload),
                 HevcNaluType::SuffixSeiNut => crate::picture_hash::inspect_suffix(&payload),
-                HevcNaluType::AudNut => codec_h26x::inspect_aud(&payload, true),
+                HevcNaluType::AudNut => codec_h26x::inspect_aud(&payload, true).tree,
                 _ if dolby => codec_video_metadata::dovi::inspect_nalu(&payload).tree,
                 _ if is_base_slice(header) => inspect_slice(&payload, header, sets),
                 _ => return Ok(Self { header, payload }),

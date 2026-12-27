@@ -160,14 +160,14 @@ mod media {
             sequence_number: u16,
             config: codec_common::audio::AudioConfig,
             format: codec_common::audio::AudioFormat,
-            payload: tokio_util::bytes::Bytes,
+            payload: bytes::Bytes,
         },
         /// Sample-based audio (`PCMU`, `PCMA`, `G722`).
         SampleAudio {
             kind: SampleAudioKind,
             timestamp: u32,
             sequence_number: u16,
-            payload: tokio_util::bytes::Bytes,
+            payload: bytes::Bytes,
         },
     }
 
@@ -621,7 +621,7 @@ impl RtpTrivialSequencer {
 mod tests {
     use super::*;
     use crate::header::RtpHeaderBuilder;
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
 
     fn pkt(seq: u16) -> RtpTrivialPacket {
         let hdr = RtpHeaderBuilder::new(Default::default())

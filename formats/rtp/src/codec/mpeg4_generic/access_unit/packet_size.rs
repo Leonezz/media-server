@@ -1,4 +1,4 @@
-use tokio_util::either::Either;
+use either::Either;
 
 use super::{AccessUnit, AccessUnitFragment, AccessUnitSection};
 

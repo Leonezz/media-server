@@ -1,6 +1,6 @@
 use std::fmt;
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
     WireSchema,
@@ -65,7 +65,7 @@ impl ChannelData {
         Self::decode_exact(raw)
     }
 
-    pub fn encode(&self) -> TurnMessageResult<tokio_util::bytes::Bytes> {
+    pub fn encode(&self) -> TurnMessageResult<bytes::Bytes> {
         self.encode_to_bytes()
     }
 }

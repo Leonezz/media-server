@@ -10,7 +10,7 @@ use tokio::{
     time,
 };
 use tokio_util::{bytes::Bytes, codec::Framed};
-use webrtc_formats::rfc4571::Rfc4571Framed;
+use wire_codec::rfc4571::Rfc4571Framed;
 use yams_diagnostics::{Diagnostic, log_failure, reason};
 
 use crate::{session::IncomingPacket, transport::TransportId};
@@ -49,7 +49,10 @@ async fn drive_connection(
     mux_tx: mpsc::Sender<TcpMuxEvent>,
     write_timeout: Duration,
 ) {
-    let mut framed = Framed::new(stream, Rfc4571Framed::default());
+    let mut framed = Framed::new(
+        stream,
+        Rfc4571Framed::new(webrtc_formats::ICE_TCP_MAX_FRAME_LEN),
+    );
     let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(TCP_OUTBOUND_QUEUE_CAP);
 
     // Enforce 5-second initial frame deadline to prevent unauthenticated slowloris sockets.

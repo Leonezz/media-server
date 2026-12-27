@@ -51,8 +51,8 @@ mod tests {
     use client_utils::{
         sink::SequencedMediaFrame,
         tap::{
-            HttpBodyKind, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
-            TapTransportKind, TapUnitId,
+            HttpBodyKind, TapDir, TapEvent, TapHandshakeEvent, TapMoqDelivery, TapQosEvent,
+            TapSignalingEvent, TapTransportKind, TapUnitId,
         },
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1513,6 +1513,109 @@ mod tests {
     }
 
     #[test]
+    fn moqt_control_and_catalog_have_only_local_inspection_bytes() {
+        let mut acc = accumulator::LiveSessionAccumulator::new("live", InputFormat::UNKNOWN);
+        let now = Instant::now();
+        for (stream_id, direction, raw) in [
+            (2, TapDir::Tx, &b"\xaf\x00\x0a\x01\x08/PRIVATE"[..]),
+            (0, TapDir::Rx, &b"\x04\x02\x02\x00"[..]),
+            (0, TapDir::Tx, &b"\x1e\x07PRIVATE"[..]),
+        ] {
+            acc.push_tap_event(
+                now,
+                TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                    stream_id,
+                    direction,
+                    msg_kind: "PRIVATE",
+                    raw_bytes: Bytes::from_static(raw),
+                }),
+            );
+        }
+        let catalog = r#"{"version":"draft-02","tracks":[{"name":"PRIVATE","packaging":"loc","isLive":true}]}"#;
+        acc.push_tap_event(
+            now,
+            TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                direction: TapDir::Tx,
+                namespace: "PRIVATE".into(),
+                raw_json: Bytes::from_static(catalog.as_bytes()),
+            }),
+        );
+        let session = acc.snapshot().unwrap();
+        assert_eq!(session.source.len(), 0);
+        assert_eq!(session.signaling.len(), 4);
+        assert_eq!(session.signaling[3].direction, "Tx");
+        assert!(!format!("{:?}", session.signaling).contains("PRIVATE"));
+        assert!(matches!(
+            analyzer_app::project_stage_data(
+                Default::default(),
+                &session,
+                EntityAnchor::Signaling(session.signaling[0].id)
+            ),
+            analyzer_app::StageDataKind::Signaling {
+                direction: analyzer_app::SignalingDirection::ClientToServer,
+                preview: None,
+                ..
+            }
+        ));
+        for (index, name, expected, kind) in [
+            (
+                0,
+                "SETUP",
+                &b"\xaf\x00\x0a\x01\x08/xxxxxxx"[..],
+                PayloadKind::Binary,
+            ),
+            (
+                1,
+                "SUBSCRIBE_OK",
+                &b"\x04\x02\x02\x00"[..],
+                PayloadKind::Binary,
+            ),
+            (3, "MSF", catalog.as_bytes(), PayloadKind::TextUtf8),
+        ] {
+            let event = &session.signaling[index];
+            assert!(event.summary.contains(name), "{}", event.summary);
+            assert!(event.byte_range.is_empty());
+            assert!(event.no_bytes_reason().is_none());
+            let stack = session.resolve_lineage(EntityAnchor::Signaling(event.id));
+            let node = stack.active_node().unwrap();
+            assert_eq!(node.byte_range, 0..expected.len());
+            let view = inspect_lineage_node(&session, node).unwrap();
+            assert!(matches!(view.backing, ByteBacking::Redacted { .. }));
+            assert_eq!(view.error_message, None);
+            assert_eq!(view.payload_kind, kind);
+            assert_eq!(view.raw_bytes.as_ref(), expected);
+            if index == 3 {
+                assert_eq!(view.target, analyzer_inputs::targets::MSF_CATALOG);
+                let name = view.tree.find_by_path("tracks.item[0].name").unwrap();
+                assert_eq!(&view.raw_bytes[name.span.byte_range()], br#""PRIVATE""#);
+                assert!(!format!("{:?}", view.tree).contains("PRIVATE"));
+            }
+            assert!(
+                view.tree
+                    .find_by_path(if index == 3 {
+                        "version"
+                    } else {
+                        "message_length"
+                    })
+                    .is_some()
+            );
+        }
+        let withheld = &session.signaling[2];
+        assert!(withheld.no_bytes_reason().is_some());
+        assert!(
+            session
+                .resolve_lineage(EntityAnchor::Signaling(withheld.id))
+                .active_node()
+                .is_none()
+        );
+        assert_eq!(session.signaling_text(session.signaling[0].id), None);
+        assert_eq!(
+            session.signaling_text(session.signaling[3].id),
+            Some(catalog)
+        );
+    }
+
+    #[test]
     fn signaling_metadata_omits_sdp_catalog_and_unrecognized_command_text() {
         let mut acc = accumulator::LiveSessionAccumulator::new("capture", InputFormat::UNKNOWN);
         let sdp = "v=0\r\ns=PRIVATE\r\n";
@@ -1524,6 +1627,7 @@ mod tests {
                 sdp_text: sdp.into(),
             },
             TapSignalingEvent::MsfCatalog {
+                direction: TapDir::Rx,
                 namespace: "PRIVATE".into(),
                 raw_json: Bytes::from_static(catalog.as_bytes()),
             },
@@ -1541,10 +1645,9 @@ mod tests {
         }
         let session = acc.snapshot().unwrap();
         assert_eq!(session.signaling_text(session.signaling[0].id), Some(sdp));
-        assert_eq!(
-            session.signaling_text(session.signaling[1].id),
-            Some(catalog)
-        );
+        // Invalid input cannot be mistaken for an inspected MSF-02 snapshot.
+        assert_eq!(session.signaling_text(session.signaling[1].id), None);
+        assert!(session.signaling[1].no_bytes_reason().is_some());
         assert_eq!(session.signaling_text(session.signaling[2].id), None);
         assert!(!format!("{:?}", session.signaling).contains("PRIVATE"));
     }
@@ -1793,6 +1896,155 @@ mod tests {
             missing_fragments: missing,
             is_keyframe: true,
         })
+    }
+
+    #[test]
+    fn moq_object_preserves_delivery_identity_and_exact_loc_bytes() {
+        let mut acc = accumulator::LiveSessionAccumulator::new("live", InputFormat::UNKNOWN);
+        let now = Instant::now();
+        let loc = Bytes::from_static(&[8, 0xcf, 0x42, 0x40, 8, 0x80, 1]);
+        for (id, delivery, object_id, loc_header) in [
+            (
+                10,
+                TapMoqDelivery::Fetch {
+                    subgroup_id: Some(0),
+                },
+                u64::MAX,
+                loc.clone(),
+            ),
+            (
+                11,
+                TapMoqDelivery::Datagram {
+                    track_alias: u64::MAX,
+                },
+                5,
+                Bytes::new(),
+            ),
+            (
+                12,
+                TapMoqDelivery::Fetch { subgroup_id: None },
+                6,
+                Bytes::new(),
+            ),
+            (
+                13,
+                TapMoqDelivery::Fill {
+                    subscription_id: 2,
+                    subgroup_id: None,
+                },
+                7,
+                Bytes::new(),
+            ),
+            (
+                14,
+                TapMoqDelivery::Fill {
+                    subscription_id: 2,
+                    subgroup_id: Some(1),
+                },
+                8,
+                Bytes::new(),
+            ),
+            (
+                15,
+                TapMoqDelivery::Subgroup {
+                    track_alias: 4,
+                    subgroup_id: 2,
+                },
+                9,
+                Bytes::new(),
+            ),
+        ] {
+            acc.push_tap_event(
+                now,
+                TapEvent::TransportUnit {
+                    id: TapUnitId(id),
+                    direction: TapDir::Rx,
+                    kind: TapTransportKind::MoqObject {
+                        request_id: u64::MAX - 1,
+                        delivery,
+                        group_id: 6,
+                        object_id,
+                        status: 0,
+                        loc_header,
+                    },
+                    payload: Bytes::from_static(&[1, 2, 3]),
+                },
+            );
+        }
+        acc.push_media_frame(media(11));
+        acc.push_tap_event(now, lineage(11, &[10], 0));
+        let session = acc.snapshot().unwrap();
+        assert_eq!(session.packets.len(), 6);
+        assert_eq!(session.packets[0].frame_id, Some(FrameId(0)));
+        assert_eq!(session.frames[0].packet_ids, [PacketId(0)]);
+        assert_eq!(session.packets[0].seq, None);
+        assert_eq!(session.packets[1].seq, Some(5));
+        assert_eq!(session.packets[0].byte_range, 0..3);
+        assert_eq!(session.packets[1].byte_range, 3..6);
+        assert!(session.packets[0].summary.contains(
+            "request=18446744073709551614 FETCH group=6 subgroup=0 object=18446744073709551615"
+        ));
+        assert!(
+            session.packets[1]
+                .summary
+                .contains("alias=18446744073709551615 group=6 datagram object=5")
+        );
+        for (packet, expected) in session.packets.iter().skip(2).zip([
+            "FETCH group=6 subgroup=none object=6",
+            "request=18446744073709551614 Fill subscription=2 group=6 subgroup=none object=7",
+            "Fill subscription=2 group=6 subgroup=1 object=8",
+            "alias=4 group=6 subgroup=2 object=9",
+        ]) {
+            assert!(packet.summary.contains(expected), "{}", packet.summary);
+            assert!(!packet.summary.contains("datagram"));
+        }
+        assert_eq!(session.transport.len(), 1);
+        let event = &session.transport[0];
+        assert!(event.byte_range.is_empty());
+        assert_eq!(event.wire.as_ref().unwrap().media_range(), None);
+        assert_eq!(session.transport_packet_range(event.id), 0..1);
+        assert!(session.transport_packet_at(event.id, 0).is_none());
+        let stack = session.resolve_lineage(EntityAnchor::Transport(event.id));
+        assert_eq!(stack.active_node().unwrap().packet_id, Some(PacketId(0)));
+        assert_eq!(stack.active_node().unwrap().frame_id, Some(FrameId(0)));
+        let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert!(matches!(view.backing, ByteBacking::Transport { .. }));
+        assert_eq!(view.raw_bytes, loc);
+        assert_eq!(view.payload_kind, PayloadKind::Binary);
+        assert_eq!(view.error_message, None);
+        assert_eq!(
+            view.tree
+                .find_by_path("properties.entry[1].value")
+                .unwrap()
+                .span
+                .byte_range(),
+            5..7,
+        );
+        // The byte cursor remains in LOC coordinates even when the packet
+        // and the reconstructed media frame are both selected.
+        let anchor = EntityAnchor::Transport(event.id);
+        let (mut tab, _) = analyzer_app::SessionState::new(
+            analyzer_app::SessionId(1),
+            "live".into(),
+            None,
+            true,
+            session,
+        );
+        tab.select_anchor(anchor, true);
+        tab.select_byte_offset(5);
+        assert_eq!(tab.selection.anchor, anchor);
+        assert_eq!(tab.selection.selected_packet, Some(PacketId(0)));
+        assert_eq!(tab.selection.selected_frame, Some(FrameId(0)));
+        assert_eq!(tab.selection.selected_byte_offset, Some(5));
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(view.raw_bytes, loc);
+        assert_eq!(
+            view.tree
+                .get(tab.selection.selected_node_id.unwrap())
+                .unwrap()
+                .name(),
+            "value",
+        );
     }
 
     #[test]

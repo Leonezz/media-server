@@ -1,50 +1,112 @@
 use std::{num::NonZeroU64, str::FromStr, time::Duration};
 
-use tokio_util::bytes::{Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use wire_codec::{
-    ByteReader, ByteWriter, NodeStatus, RefRole, WireDecode, WireEncode, WireEncodeWith,
-    WireInspect, WireInspectWith,
+    ByteReader, ByteWriter, NodeStatus, RefRole, WireDecode, WireDecodeWith, WireEncode,
+    WireEncodeWith, WireInspect, WireInspectWith,
 };
 
 use crate::{
     codec_id::WebCodecsCodec,
     errors::MoqFormatError,
     loc::{AudioLevel, LocHeaderView, LocProperty, VideoFrameMarking},
-    msf::{
-        MsfCatalog, MsfCatalogDelta, MsfCatalogDocument, MsfPackaging, MsfSFrameConfig,
-        MsfStreamMapping, MsfTrack, MsfTrackClone, MsfTrackRemoveRef, MsfTrackRole,
-    },
+    msf::{MsfCatalog, MsfCatalogDelta, MsfCatalogDocument, MsfOperation, MsfTrackRemoveRef},
     primitives::{
         FullTrackName, GroupId, Location, ObjectId, PublisherPriority, RequestId, SubgroupId,
         SubscriberPriority, TrackAlias, TrackNamespace,
     },
     transport::{
         data_streams::{
-            FetchHeader, FetchObjectRecord, ObjectDatagram, ObjectStatus, SubgroupHeader,
-            SubgroupIdMode, SubgroupObjectRecord, UniStreamHeader,
+            FetchHeader, FetchObjectRecord, FetchRangeKind, FetchStreamState, ObjectDatagram,
+            ObjectStatus, SubgroupHeader, SubgroupIdMode, SubgroupObjectRecord, UniStreamHeader,
         },
         error_codes::{RequestErrorCode, SessionErrorCode},
-        kvp::{RawKeyValuePair, decode_counted_kvps, encode_counted_kvps},
+        kvp::{RawKeyValuePair, decode_single_stream_kvps, encode_single_stream_kvps},
         messages::{
-            ControlStreamMessage, FetchMode, FetchRequest, GoawayMessage, PublishNamespaceRequest,
+            ControlStreamMessage, FetchRequest, GoawayMessage, PublishNamespaceRequest,
             PublishRequest, RequestErrorMessage, RequestOkMessage, RequestStreamMessage,
             RequestUpdateMessage, SetupMessage, SubscribeOkMessage, SubscribeRequest,
         },
-        params::{AuthToken, GroupOrder, MessageParameter, SetupOption, SubscriptionFilter},
+        params::{
+            AuthToken, GroupOrder, LocationFilter, MessageParameter, SetupOption,
+            TrackPropertySummary,
+        },
     },
     varint::{QUIC_VARINT_MAX, QuicVarInt},
     webtransport::{
-        H3Frame, WebTransportConnectRequest, decode_wt_datagram, encode_wt_datagram,
+        H3Frame, MAX_FIELD_SECTION_SIZE, WebTransportConnectRequest, WebTransportConnectResponse,
+        WebTransportVersion, decode_wt_datagram, encode_wt_datagram,
         qpack::{HeaderField, decode_qpack_headers},
     },
 };
+
+// Hand-written draft-23 wire inputs shared with Studio. Decimal strings keep
+// the full unsigned domain exact in both serde_json and JavaScript.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InteropVectors {
+    vi64: Vec<(String, Vec<u8>)>,
+    non_minimal_vi64: Vec<(String, Vec<u8>)>,
+    pub(crate) setup: Vec<u8>,
+    pub(crate) studio_setup: Vec<u8>,
+    pub(crate) setup_max: Vec<u8>,
+    pub(crate) setup_size_trailing: Vec<u8>,
+    pub(crate) truncated_setup: Vec<Vec<u8>>,
+    pub(crate) goaway: Vec<u8>,
+    missing_goaway_timeout: Vec<u8>,
+    pub(crate) subscribe: Vec<u8>,
+    pub(crate) publish: Vec<u8>,
+    pub(crate) fill_update: Vec<u8>,
+    pub(crate) subscribe_ok: Vec<u8>,
+    pub(crate) non_minimal_subscribe_ok: Vec<u8>,
+    pub(crate) request_ok: Vec<u8>,
+    pub(crate) request_error: Vec<u8>,
+    pub(crate) publish_done: Vec<u8>,
+    pub(crate) invalid_subscribe_ok: Vec<u8>,
+    pub(crate) oversized_request: Vec<u8>,
+    pub(crate) truncated_request: Vec<u8>,
+    subgroup_header: Vec<u8>,
+    subgroup_object: Vec<u8>,
+    status_with_properties: Vec<u8>,
+    invalid_subgroups: Vec<Vec<u8>>,
+    fetch_object: Vec<u8>,
+    pub(crate) fetch_header: Vec<u8>,
+    pub(crate) fetch_records: [Vec<u8>; 7],
+    immutable_datagram: Vec<u8>,
+    invalid_datagram_status: Vec<u8>,
+}
+
+pub(crate) static INTEROP: std::sync::LazyLock<InteropVectors> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../studio/tests/fixtures/moqt-23.json")).unwrap()
+});
+
+#[test]
+fn shared_vi64_boundaries_include_all_nine_widths_and_non_minimal_inputs() {
+    for (number, raw) in &INTEROP.vi64 {
+        let mut output = BytesMut::new();
+        ByteWriter::new(&mut output).write_vi64(number.parse().unwrap());
+        assert_eq!(output.as_ref(), raw, "{number}");
+    }
+    for (number, raw) in INTEROP.vi64.iter().chain(&INTEROP.non_minimal_vi64) {
+        let value = number.parse::<u64>().unwrap();
+        for cut in 0..raw.len() {
+            let (prefix, suffix) = raw.split_at(cut);
+            let mut truncated = ByteReader::from_slice(prefix);
+            assert_eq!(truncated.try_read_vi64(), None);
+            assert_eq!(truncated.remaining(), cut);
+            let mut input = ByteReader::new(crate::transport::SplitBytes(prefix, suffix));
+            assert_eq!(input.peek_vi64().unwrap(), (value, raw.len()));
+            assert_eq!(input.read_vi64().unwrap(), value);
+            assert_eq!(input.remaining(), 0);
+        }
+    }
+}
 
 #[test]
 fn field_errors_keep_the_wire_location_and_drop_untrusted_text() {
     use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
 
-    let mut reader = ByteReader::new(Bytes::from_static(&[3, b'x']));
-    let err = crate::varint::read_varint_string(&mut reader, "track.name").unwrap_err();
+    let err = FullTrackName::decode_exact(Bytes::from_static(&[0, 3, b'x'])).unwrap_err();
     assert!(matches!(
         find_source::<wire_codec::WireCodecError>(&err),
         Some(wire_codec::WireCodecError::UnexpectedEof {
@@ -56,10 +118,11 @@ fn field_errors_keep_the_wire_location_and_drop_untrusted_text() {
     let reason = err.diagnostic().unwrap();
     assert!(reason.origin().is_some());
     let report = DiagnosticReport::capture(&err).with_fallback(reason);
-    assert!(report.to_string().contains("field=track.name"));
+    assert!(report.to_string().contains("field=full_track_name.name"));
 
-    let mut reader = ByteReader::new(Bytes::from_static(b"\x08PRIVATE\xff"));
-    let err = crate::varint::read_varint_string(&mut reader, "track.name").unwrap_err();
+    let err =
+        RequestStreamMessage::decode_exact(Bytes::from_static(b"\x05\x0b\x00\x00\x08PRIVATE\xff"))
+            .unwrap_err();
     assert_eq!(
         find_source::<std::str::Utf8Error>(&err)
             .unwrap()
@@ -69,20 +132,18 @@ fn field_errors_keep_the_wire_location_and_drop_untrusted_text() {
     assert!(!format!("{err:?} {err}").contains("PRIVATE"));
 
     let error =
-        MsfCatalogDocument::from_json_slice(br#"{"version":"PRIVATE","tracks":[]}"#).unwrap_err();
+        MsfCatalogDocument::from_json_slice(br#"{"version":{"PRIVATE":"wrong type"},"tracks":[]}"#)
+            .unwrap_err();
     assert!(find_source::<serde_json::Error>(&error).is_some());
     assert!(!format!("{error:?} {error}").contains("PRIVATE"));
     let mut snapshot = MsfCatalog::default();
     let failure = snapshot
         .apply_delta(&MsfCatalogDelta {
-            delta_update: true,
-            generated_at: None,
-            add_tracks: vec![],
-            remove_tracks: vec![MsfTrackRemoveRef {
+            generated_at: 1,
+            delta_update: vec![MsfOperation::Remove(vec![MsfTrackRemoveRef {
                 namespace: None,
                 name: "PRIVATE".into(),
-            }],
-            clone_tracks: vec![],
+            }])],
         })
         .unwrap_err();
     assert!(matches!(
@@ -139,10 +200,12 @@ fn test_delta_kvp_odd_even_enforcement_and_sorting() {
         RawKeyValuePair::odd(0x01, Bytes::from_static(b"/moq")).unwrap(),
     ];
     let mut buf = BytesMut::new();
-    encode_counted_kvps(&pairs, &mut ByteWriter::new(&mut buf)).unwrap();
+    encode_single_stream_kvps(&pairs, &mut ByteWriter::new(&mut buf)).unwrap();
+    // Independent vector. There is no count and 64 is one vi64 byte.
+    assert_eq!(&buf[..], b"\x01\x04/moq\x01\x40\x05\x04yams");
 
     let mut reader = ByteReader::from_bytes(buf.freeze());
-    let decoded = decode_counted_kvps(&mut reader, "test").unwrap();
+    let decoded = decode_single_stream_kvps(&mut reader, "test").unwrap();
     assert_eq!(decoded.len(), 3);
     assert_eq!(decoded[0].key, 0x01);
     assert_eq!(decoded[1].key, 0x02);
@@ -154,12 +217,12 @@ fn test_control_and_request_messages_streaming_roundtrip() {
     let setup = ControlStreamMessage::Setup(SetupMessage {
         options: vec![
             SetupOption::Path("/moq".to_owned()),
-            SetupOption::MaxRequestId(RequestId(100)),
             SetupOption::AuthorizationToken(AuthToken::UseValue {
                 token_type: 1,
                 token_value: Bytes::from_static(b"secret-cat"),
             }),
-            SetupOption::MoqtImplementation("yams/0.1.0".to_owned()),
+            SetupOption::MoqtImplementation("yams/0.1.0".into()),
+            SetupOption::MaxRequestUpdates(100),
         ],
     });
     let goaway = ControlStreamMessage::Goaway(GoawayMessage {
@@ -195,7 +258,7 @@ fn test_control_and_request_messages_streaming_roundtrip() {
             track: FullTrackName::new(ns.clone(), "video"),
             parameters: vec![
                 MessageParameter::SubscriberPriority(SubscriberPriority(32)),
-                MessageParameter::SubscriptionFilter(SubscriptionFilter::AbsoluteStart {
+                MessageParameter::LocationFilter(LocationFilter::AbsoluteStart {
                     start: Location {
                         group: GroupId(10),
                         object: ObjectId(0),
@@ -205,9 +268,12 @@ fn test_control_and_request_messages_streaming_roundtrip() {
             ],
         }),
         RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
-            request_id: RequestId(0),
             track_alias: TrackAlias(1),
-            parameters: vec![MessageParameter::PublisherPriority(PublisherPriority(64))],
+            parameters: vec![],
+            track_properties: vec![
+                RawKeyValuePair::even(TrackPropertySummary::DEFAULT_PUBLISHER_PRIORITY, 64)
+                    .unwrap(),
+            ],
         }),
         RequestStreamMessage::PublishNamespace(PublishNamespaceRequest {
             request_id: RequestId(2),
@@ -218,44 +284,43 @@ fn test_control_and_request_messages_streaming_roundtrip() {
             request_id: RequestId(4),
             track: FullTrackName::new(ns.clone(), "audio"),
             track_alias: TrackAlias(2),
-            group_order: GroupOrder::Ascending,
-            largest_location: Some(Location {
-                group: GroupId(5),
-                object: ObjectId(12),
-            }),
-            forward: true,
-            parameters: vec![],
+            parameters: vec![
+                MessageParameter::LargestObject(Location {
+                    group: GroupId(5),
+                    object: ObjectId(12),
+                }),
+                MessageParameter::GroupOrder(GroupOrder::Ascending),
+            ],
+            track_properties: vec![],
         }),
         RequestStreamMessage::Fetch(FetchRequest {
             request_id: RequestId(6),
-            subscriber_priority: SubscriberPriority(16),
-            group_order: GroupOrder::Ascending,
-            mode: FetchMode::Standalone {
-                track: FullTrackName::new(ns, "video"),
-                start: Location {
-                    group: GroupId(8),
-                    object: ObjectId(0),
-                },
-                end: Location {
-                    group: GroupId(9),
-                    object: ObjectId(30),
-                },
-            },
-            parameters: vec![],
+            track: FullTrackName::new(ns, "video"),
+            parameters: vec![
+                MessageParameter::SubscriberPriority(SubscriberPriority(16)),
+                MessageParameter::LocationFilter(LocationFilter::AbsoluteRange {
+                    start: Location {
+                        group: GroupId(8),
+                        object: ObjectId(0),
+                    },
+                    end: Location {
+                        group: GroupId(9),
+                        object: ObjectId(30),
+                    },
+                }),
+                MessageParameter::GroupOrder(GroupOrder::Ascending),
+            ],
         }),
         RequestStreamMessage::RequestUpdate(RequestUpdateMessage {
-            request_id: RequestId(0),
-            parameters: vec![MessageParameter::Forward(true)],
+            request_id: RequestId(8),
+            parameters: vec![MessageParameter::Paused(true)],
         }),
-        RequestStreamMessage::RequestOk(RequestOkMessage {
-            request_id: RequestId(2),
-            parameters: vec![],
-        }),
+        RequestStreamMessage::RequestOk(RequestOkMessage::default()),
         RequestStreamMessage::RequestError(RequestErrorMessage {
-            request_id: RequestId(6),
-            error_code: RequestErrorCode::TrackDoesNotExist,
+            error_code: RequestErrorCode::DoesNotExist,
             retry_interval_ms: Some(1500),
             reason_phrase: "stream offline".to_owned(),
+            details: vec![],
         }),
     ];
 
@@ -337,19 +402,18 @@ fn test_subgroup_stream_loc_properties_and_datagram_roundtrip() {
     assert_eq!(parsed_header, Some(header));
     assert_eq!(parsed_objs, vec![obj0, obj_eog]);
 
-    let view = LocHeaderView::from_properties(&parsed_objs[0].properties);
+    let view = LocHeaderView::from_object_properties(&parsed_objs[0].properties).unwrap();
     assert_eq!(view.timestamp_ns(None), Some(33_333_000));
     assert!(view.video_frame_marking.unwrap().independent);
 
     // Fetch stream roundtrip
     let mut fetch_buf = BytesMut::new();
-    let fobj = FetchObjectRecord {
+    let fobj = FetchObjectRecord::Object {
         group_id: GroupId(1),
-        subgroup_id: SubgroupId(0),
+        subgroup_id: Some(SubgroupId(0)),
         object_id: ObjectId(2),
         publisher_priority: PublisherPriority(64),
         properties: vec![LocProperty::AudioLevel(AudioLevel::new(true, 18).unwrap())],
-        status: ObjectStatus::Normal,
         payload: Bytes::from_static(b"opus-frame"),
     };
     {
@@ -359,7 +423,9 @@ fn test_subgroup_stream_loc_properties_and_datagram_roundtrip() {
         }
         .encode(&mut w)
         .unwrap();
-        fobj.encode(&mut w).unwrap();
+        FetchStreamState::new(GroupOrder::Ascending)
+            .encode(&fobj, &mut w)
+            .unwrap();
     }
     assert_eq!(
         UniStreamHeader::try_decode(&mut fetch_buf).unwrap(),
@@ -368,7 +434,9 @@ fn test_subgroup_stream_loc_properties_and_datagram_roundtrip() {
         }))
     );
     assert_eq!(
-        FetchObjectRecord::try_decode(&mut fetch_buf).unwrap(),
+        FetchStreamState::new(GroupOrder::Ascending)
+            .try_decode(&mut fetch_buf)
+            .unwrap(),
         Some(fobj)
     );
 
@@ -389,130 +457,31 @@ fn test_subgroup_stream_loc_properties_and_datagram_roundtrip() {
 
 #[test]
 fn test_msf_catalog_snapshot_and_delta_evolution() {
-    let snap = MsfCatalog {
-        version: 1,
-        generated_at: Some(1_700_000_000_000),
-        is_complete: Some(true),
-        tracks: vec![
-            MsfTrack {
-                namespace: None,
-                name: "video-1080".to_owned(),
-                packaging: MsfPackaging::Loc,
-                role: Some(MsfTrackRole::Video),
-                is_live: true,
-                stream_mapping: Some(MsfStreamMapping::Group),
-                codec: Some(WebCodecsCodec::Avc1 {
-                    profile_idc: 0x64,
-                    constraint_flags: 0x00,
-                    level_idc: 0x28,
-                }),
-                width: Some(1920),
-                height: Some(1080),
-                framerate: Some(30.0),
-                bitrate: Some(4_000_000),
-                timescale: Some(1_000_000),
-                samplerate: None,
-                channel_config: None,
-                init_data: None,
-                sframe: Some(MsfSFrameConfig {
-                    cipher_suite: 0x0001,
-                    key_id: 7,
-                }),
-                render_group: Some(1),
-                alt_group: Some(1),
-                depends: vec![],
-            }
-            .with_init_data_bytes(&[1, 2, 3, 4]),
-        ],
-    };
-
-    let json = MsfCatalogDocument::Snapshot(snap.clone())
-        .to_json_vec()
-        .unwrap();
-    let MsfCatalogDocument::Snapshot(mut parsed) =
-        MsfCatalogDocument::from_json_slice(&json).unwrap()
+    let raw = br#"{"version":"draft-02","tracks":[
+        {"name":"main","packaging":"loc","isLive":true,"codec":"vp8","bitrate":500000}
+    ]}"#;
+    let MsfCatalogDocument::Snapshot(mut catalog) =
+        MsfCatalogDocument::from_json_slice(raw).unwrap()
     else {
-        panic!("expected snapshot");
+        panic!("expected independent catalog");
     };
-    assert_eq!(parsed, snap);
+    let raw = br#"{"generatedAt":123,"deltaUpdate":[
+        {"op":"clone","tracks":[{"parentName":"main","name":"low","bitrate":250000}]},
+        {"op":"remove","tracks":[{"name":"main"}]}
+    ]}"#;
+    let document = MsfCatalogDocument::from_json_slice(raw).unwrap();
     assert_eq!(
-        parsed.tracks[0].decoded_init_data().unwrap().unwrap(),
-        vec![1, 2, 3, 4]
+        MsfCatalogDocument::from_json_slice(&document.to_json_vec().unwrap()).unwrap(),
+        document
     );
-
-    let delta = MsfCatalogDelta {
-        delta_update: true,
-        generated_at: Some(1_700_000_001_000),
-        add_tracks: vec![MsfTrack {
-            namespace: None,
-            name: "audio".to_owned(),
-            packaging: MsfPackaging::Loc,
-            role: Some(MsfTrackRole::Audio),
-            is_live: true,
-            stream_mapping: Some(MsfStreamMapping::Group),
-            codec: Some(WebCodecsCodec::Opus),
-            width: None,
-            height: None,
-            framerate: None,
-            bitrate: Some(128_000),
-            timescale: Some(1_000_000),
-            samplerate: Some(48_000),
-            channel_config: Some("2".to_owned()),
-            init_data: None,
-            sframe: None,
-            render_group: Some(1),
-            alt_group: None,
-            depends: vec![],
-        }],
-        remove_tracks: vec![],
-        clone_tracks: vec![MsfTrackClone {
-            parent_name: "video-1080".to_owned(),
-            name: "video-720".to_owned(),
-            codec: None,
-            width: Some(1280),
-            height: Some(720),
-            framerate: None,
-            bitrate: Some(1_800_000),
-            init_data: None,
-        }],
+    let MsfCatalogDocument::Delta(delta) = document else {
+        panic!("expected ordered catalog update");
     };
-    let delta_json = MsfCatalogDocument::Delta(delta).to_json_vec().unwrap();
-    let MsfCatalogDocument::Delta(parsed_delta) =
-        MsfCatalogDocument::from_json_slice(&delta_json).unwrap()
-    else {
-        panic!("expected delta");
-    };
-    parsed.apply_delta(&parsed_delta).unwrap();
-    assert_eq!(parsed.tracks.len(), 3);
-    assert_eq!(parsed.tracks[2].name, "video-720");
-    assert_eq!(parsed.tracks[2].width, Some(1280));
-
-    // Remove video-1080
-    parsed
-        .apply_delta(&MsfCatalogDelta {
-            delta_update: true,
-            generated_at: None,
-            add_tracks: vec![],
-            remove_tracks: vec![MsfTrackRemoveRef {
-                namespace: None,
-                name: "video-1080".to_owned(),
-            }],
-            clone_tracks: vec![],
-        })
-        .unwrap();
-    assert_eq!(parsed.tracks.len(), 2);
-
-    // Reject unsupported SFrame cipher suite IDs on catalog parse.
-    let mut bad = snap;
-    bad.tracks[0].sframe = Some(MsfSFrameConfig {
-        cipher_suite: 0x0099,
-        key_id: 1,
-    });
-    let bad_json = MsfCatalogDocument::Snapshot(bad).to_json_vec().unwrap();
-    assert!(matches!(
-        MsfCatalogDocument::from_json_slice(&bad_json),
-        Err(MoqFormatError::UnsupportedSFrameCipherSuite(0x0099))
-    ));
+    catalog.apply_delta(&delta).unwrap();
+    assert_eq!(catalog.generated_at, Some(123));
+    assert_eq!(catalog.tracks.len(), 1);
+    assert_eq!(catalog.tracks[0].name, "low");
+    assert_eq!(catalog.tracks[0].bitrate, Some(250_000));
 }
 
 #[test]
@@ -537,11 +506,11 @@ fn test_h3_webtransport_qpack_and_huffman() {
     // Full Extended CONNECT request frame roundtrip
     let connect_headers = vec![
         HeaderField::new(":method", "CONNECT"),
-        HeaderField::new(":protocol", "webtransport"),
+        HeaderField::new(":protocol", "webtransport-h3"),
         HeaderField::new(":scheme", "https"),
         HeaderField::new(":authority", "localhost:4443"),
         HeaderField::new(":path", "/moq"),
-        HeaderField::new("wt-available-protocols", "\"moqt\", \"moqt-23\""),
+        HeaderField::new("wt-available-protocols", "\"moqt-23\""),
     ];
     let mut frame_buf = BytesMut::from(
         H3Frame::Headers(connect_headers)
@@ -552,14 +521,20 @@ fn test_h3_webtransport_qpack_and_huffman() {
     let Some(H3Frame::Headers(decoded_hdrs)) = H3Frame::try_decode(&mut frame_buf).unwrap() else {
         panic!("expected H3 HEADERS frame");
     };
-    let req = WebTransportConnectRequest::from_headers(&decoded_hdrs).unwrap();
+    let req = WebTransportConnectRequest::from_headers(&decoded_hdrs, WebTransportVersion::Draft17)
+        .unwrap();
     assert_eq!(req.path, "/moq");
-    assert_eq!(req.available_protocols, vec!["moqt", "moqt-23"]);
+    assert_eq!(req.available_protocols, vec!["moqt-23"]);
 
     let mut resp_buf = BytesMut::from(
-        WebTransportConnectRequest::encode_accept_response(Some("moqt"))
-            .unwrap()
-            .as_ref(),
+        WebTransportConnectResponse::encode(
+            200,
+            Some("moqt-23"),
+            MAX_FIELD_SECTION_SIZE,
+            WebTransportVersion::Draft17,
+        )
+        .unwrap()
+        .as_ref(),
     );
     let Some(H3Frame::Headers(resp_hdrs)) = H3Frame::try_decode(&mut resp_buf).unwrap() else {
         panic!("expected response headers");
@@ -619,20 +594,17 @@ fn object_lengths_are_bounded_before_waiting_or_reserving() {
     for fetch in [false, true] {
         let encode_len = |value| {
             let mut buf = BytesMut::new();
-            let mut writer = ByteWriter::new(&mut buf);
-            if fetch {
-                writer.write_quic_varint(value).unwrap();
-            } else {
-                writer.write_vi64(value);
-            }
+            ByteWriter::new(&mut buf).write_vi64(value);
             buf.freeze()
         };
-        let huge = encode_len(if fetch { QUIC_VARINT_MAX } else { u64::MAX });
+        let huge = encode_len(u64::MAX);
         let limit = encode_len(wire_codec::DEFAULT_MAX_WIRE_FRAME_LEN as u64);
-        let header: &[u8] = if fetch { &[0, 0, 0, 0] } else { &[0] };
+        let header: &[u8] = if fetch { &[0x3c, 0, 0, 0] } else { &[0] };
         let decode = |buf: &mut BytesMut| {
             if fetch {
-                FetchObjectRecord::try_decode(buf).map(|r| r.is_some())
+                FetchStreamState::new(GroupOrder::Ascending)
+                    .try_decode(buf)
+                    .map(|r| r.is_some())
             } else {
                 SubgroupObjectRecord::try_decode(true, buf).map(|r| r.is_some())
             }
@@ -659,7 +631,7 @@ fn object_lengths_are_bounded_before_waiting_or_reserving() {
 }
 
 #[test]
-fn control_framing_and_goaway_timeout_cite_different_drafts() {
+fn control_framing_and_goaway_timeout_cite_the_same_draft() {
     let goaway_bytes = ControlStreamMessage::Goaway(GoawayMessage {
         new_session_uri: "moqt://backup.example.com:4443/moq".to_owned(),
         timeout: Some(Duration::from_millis(5000)),
@@ -670,7 +642,7 @@ fn control_framing_and_goaway_timeout_cite_different_drafts() {
     assert!(goaway_report.parsed.is_ok());
     let msg_len = goaway_report.tree.find_by_path("message_length").unwrap();
     assert_eq!(msg_len.desc.unit, Some("bytes"));
-    let framing = media_standards::MOQT_16.reference(RefRole::Syntax, Some("9"));
+    let framing = media_standards::MOQT_23.reference(RefRole::Syntax, Some("9"));
     assert!(msg_len.semantics().refs().eq([&framing]));
     let timeout = goaway_report
         .tree
@@ -682,24 +654,25 @@ fn control_framing_and_goaway_timeout_cite_different_drafts() {
         media_standards::MOQT_23.reference(RefRole::Syntax, Some("9.2"))
     );
 
-    let max_req_bytes = ControlStreamMessage::MaxRequestId(RequestId(42))
-        .encode_to_bytes()
-        .unwrap();
-    let max_req_report = ControlStreamMessage::inspect_slice(&max_req_bytes);
-    assert!(max_req_report.parsed.is_ok());
-    let req_id = max_req_report
+    // A SETUP containing only MAX_CONTROL_MESSAGE_SIZE. The odd key
+    // length-delimits the encoded vi64 in the option value.
+    let report = ControlStreamMessage::inspect_slice(&INTEROP.setup_max);
+    assert!(report.parsed.is_ok());
+    let limit = report
         .tree
-        .find_by_path("message_payload.request_id")
+        .find_by_path("message_payload.options.entry[0].value.max_control_message_size")
         .unwrap();
-    assert!(req_id.semantics().refs().copied().eq([
-        media_standards::MOQT_16.reference(RefRole::Syntax, Some("9.5")),
-        media_standards::MOQT_16.reference(RefRole::Syntax, Some("9.6")),
-    ]));
+    assert_eq!(limit.span, wire_codec::BitSpan::from_byte_range(5, 8));
+    assert_eq!(limit.desc.unit, Some("bytes"));
+    assert_eq!(
+        *limit.semantics().refs().next().unwrap(),
+        media_standards::MOQT_23.reference(RefRole::Syntax, Some("9.1.8"))
+    );
 }
 
 #[test]
 fn subscribe_separates_framing_from_track_naming() {
-    let framing = media_standards::MOQT_16.reference(RefRole::Syntax, Some("9"));
+    let framing = media_standards::MOQT_23.reference(RefRole::Syntax, Some("9"));
     let ns = TrackNamespace::from_yams_stream("live", "cam01");
     let sub_bytes = RequestStreamMessage::Subscribe(SubscribeRequest {
         request_id: RequestId(0),
@@ -747,61 +720,31 @@ fn subscribe_separates_framing_from_track_naming() {
 }
 
 #[test]
-fn publish_ok_distinguishes_inline_layout_from_filter_syntax() {
-    use crate::transport::messages::PublishOkMessage;
-
-    let pub_ok_bytes = RequestStreamMessage::PublishOk(PublishOkMessage {
-        request_id: RequestId(4),
-        forward: true,
-        subscriber_priority: SubscriberPriority(16),
-        group_order: GroupOrder::Ascending,
-        filter: SubscriptionFilter::AbsoluteRange {
-            start: Location {
-                group: GroupId(2),
-                object: ObjectId(1),
-            },
-            end_group: GroupId(5),
-        },
-        parameters: vec![],
-    })
-    .encode_to_bytes()
-    .unwrap();
-    let pub_ok_report = RequestStreamMessage::inspect_slice(&pub_ok_bytes);
-    assert!(pub_ok_report.parsed.is_ok());
-    let filter = pub_ok_report
-        .tree
-        .find_by_path("message_payload.filter")
-        .unwrap();
-    assert!(
-        filter
-            .semantics()
-            .refs()
-            .copied()
-            .eq([media_standards::MOQT_14.reference(RefRole::Syntax, Some("9.14"))])
-    );
-    let filter_start = pub_ok_report
-        .tree
-        .find_by_path("message_payload.filter.start")
-        .unwrap();
-    assert_eq!(
-        *filter_start.semantics().refs().next().unwrap(),
-        media_standards::MOQT_16.reference(RefRole::Syntax, Some("1.4.1"))
-    );
-    let filter_type = pub_ok_report
-        .tree
-        .find_by_path("message_payload.filter.filter_type")
-        .unwrap();
-    assert_eq!(
-        *filter_type.semantics().refs().next().unwrap(),
-        media_standards::MOQT_16.reference(RefRole::Syntax, Some("5.1.2"))
-    );
+fn publish_parameters_and_location_filter_cite_their_definitions() {
+    let bytes = [0x1d, 11, 4, 0, 1, b'a', 7, 1, 0x21, 3, 2, 1, 3];
+    let report = RequestStreamMessage::inspect_slice(&bytes);
+    assert!(report.parsed.is_ok(), "{:?}", report.parsed);
+    for (path, clause) in [
+        ("message_payload.parameters", "9.19"),
+        (
+            "message_payload.parameters.parameter[0].value.filter_type",
+            "9.19.9",
+        ),
+        ("message_payload.parameters.parameter[0].value.start", "8.2"),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(
+            *node.semantics().refs().next().unwrap(),
+            media_standards::MOQT_23.reference(RefRole::Syntax, Some(clause)),
+        );
+    }
 }
 
 #[test]
 fn request_error_exposes_retry_units_and_reason_phrase_source() {
     let err_bytes = RequestStreamMessage::RequestError(RequestErrorMessage {
-        request_id: RequestId(6),
-        error_code: RequestErrorCode::TrackDoesNotExist,
+        error_code: RequestErrorCode::DoesNotExist,
+        details: vec![],
         retry_interval_ms: Some(1500),
         reason_phrase: "offline".to_owned(),
     })
@@ -871,7 +814,10 @@ fn unidirectional_headers_inherit_only_the_selected_layout() {
             .refs()
             .map(|r| r.citation())
             .collect::<Vec<_>>(),
-        ["draft-ietf-moq-transport §11.4.1"]
+        [
+            "draft-ietf-moq-transport §11.4.1",
+            "draft-ietf-moq-transport §3.4",
+        ]
     );
 }
 
@@ -892,20 +838,20 @@ fn status_codes_follow_the_object_layout() {
         let object = ObjectDatagram::decode_exact(&datagram[..]).unwrap();
         assert_eq!(object.status, expected);
         assert_eq!(object.encode_to_bytes().unwrap()[..], datagram);
-        let fetch = [1, 0, 2, 64, 0, 0, code];
-        assert_eq!(
-            FetchObjectRecord::decode_exact(&fetch[..]).unwrap().status,
-            expected
-        );
     }
-    let missing = [1, 0, 2, 64, 0, 0, 1];
-    let mut fetch = FetchObjectRecord::decode_exact(&missing[..]).unwrap();
-    assert_eq!(fetch.status, ObjectStatus::ObjectDoesNotExist);
-    fetch.properties.push(LocProperty::Timestamp(0));
-    assert!(fetch.encode_to_bytes().is_err());
-    fetch.properties.clear();
-    fetch.payload = Bytes::from_static(b"x");
-    assert!(fetch.encode_to_bytes().is_err());
+    // An explicit FETCH gap is a complete indicator with an inclusive endpoint.
+    let state = FetchStreamState::new(GroupOrder::Ascending);
+    let gap = FetchObjectRecord::inspect_slice_with(&[0x80, 0x8c, 1, 2], &state);
+    assert_eq!(
+        gap.parsed.unwrap(),
+        FetchObjectRecord::EndOfRange {
+            kind: FetchRangeKind::NonExistent,
+            end: Location {
+                group: GroupId(1),
+                object: ObjectId(2),
+            },
+        }
+    );
     for code in [1, 2, 5, 6] {
         assert!(
             SubgroupObjectRecord::inspect_slice_with(&[0, 0, code], false)
@@ -917,13 +863,12 @@ fn status_codes_follow_the_object_layout() {
                 .parsed
                 .is_err()
         );
-        if code != 1 {
-            assert!(
-                FetchObjectRecord::inspect_slice(&[1, 0, 2, 64, 0, 0, code])
-                    .parsed
-                    .is_err()
-            );
-        }
+        // No trailing status is consumed after a zero-length FETCH payload.
+        assert!(
+            FetchObjectRecord::inspect_slice_with(&[0x1c, 1, 2, 64, 0, code], &state)
+                .parsed
+                .is_err()
+        );
     }
 }
 
@@ -991,15 +936,15 @@ fn goaway_always_carries_a_timeout() {
         new_session_uri: String::new(),
         timeout: None,
     });
-    let bytes = [0x10, 0, 2, 0, 0];
-    assert_eq!(msg.encode_to_bytes().unwrap()[..], bytes);
-    assert_eq!(ControlStreamMessage::decode_exact(&bytes[..]).unwrap(), msg);
+    let bytes = INTEROP.goaway.as_slice();
+    assert_eq!(msg.encode_to_bytes().unwrap().as_ref(), bytes);
+    assert_eq!(ControlStreamMessage::decode_exact(bytes).unwrap(), msg);
     assert!(
-        ControlStreamMessage::inspect_slice(&[0x10, 0, 1, 0])
+        ControlStreamMessage::inspect_slice(&INTEROP.missing_goaway_timeout)
             .parsed
             .is_err()
     );
-    let raw = [0x10, 0, 2, 0, 127];
+    let raw = [0x10, 2, 0, 127];
     let msg = ControlStreamMessage::decode_exact(&raw[..]).unwrap();
     assert!(
         matches!(&msg, ControlStreamMessage::Goaway(g) if g.timeout == Some(Duration::from_millis(127)))
@@ -1011,7 +956,7 @@ fn goaway_always_carries_a_timeout() {
     });
     assert_eq!(
         &sub_millisecond.encode_to_bytes().unwrap()[..],
-        &[0x10, 0, 2, 0, 1]
+        &[0x10, 2, 0, 1]
     );
     for (len, timeout) in [(8193, None), (0, Some(Duration::MAX))] {
         let msg = ControlStreamMessage::Goaway(GoawayMessage {
@@ -1039,13 +984,13 @@ fn namespace_and_track_elements_are_bounded_opaque_bytes() {
 #[test]
 fn subgroup_first_object_and_vi64_keep_their_wire_boundaries() {
     // First Object | Default Priority | SUBGROUP. Alias 64 fits in one octet.
-    let bytes = [0x70, 0x40, 0x80, 0x80];
-    let report = UniStreamHeader::inspect_slice(&bytes);
+    let bytes = INTEROP.subgroup_header.as_slice();
+    let report = UniStreamHeader::inspect_slice(bytes);
     let header = report.parsed.unwrap();
     assert!(
         matches!(header, UniStreamHeader::Subgroup(h) if h.first_object && h.track_alias == TrackAlias(64) && h.group_id == GroupId(128))
     );
-    assert_eq!(header.encode_to_bytes().unwrap()[..], bytes);
+    assert_eq!(header.encode_to_bytes().unwrap().as_ref(), bytes);
     for cut in 0..bytes.len() {
         let mut buf = BytesMut::from(&bytes[..cut]);
         assert!(UniStreamHeader::try_decode(&mut buf).unwrap().is_none());
@@ -1074,14 +1019,14 @@ fn subgroup_first_object_and_vi64_keep_their_wire_boundaries() {
 }
 
 #[test]
-fn properties_and_fetch_extensions_have_distinct_type_and_integer_encodings() {
+fn subgroup_and_fetch_share_property_deltas_and_vi64() {
     let properties = vec![
         LocProperty::Timescale(NonZeroU64::new(64).unwrap()),
         LocProperty::Timestamp(128),
     ];
-    // Properties use type deltas and vi64. FETCH extensions carry absolute types and QUIC integers.
-    let subgroup = [0, 5, 8, 64, 8, 0x80, 0x80, 1, b'x'];
-    let record = SubgroupObjectRecord::inspect_slice_with(&subgroup, true)
+    // Both layouts encode keys 8 then 16 as 8 followed by a delta of 8.
+    let subgroup = INTEROP.subgroup_object.as_slice();
+    let record = SubgroupObjectRecord::inspect_slice_with(subgroup, true)
         .parsed
         .unwrap();
     assert_eq!(record.properties, properties);
@@ -1089,11 +1034,21 @@ fn properties_and_fetch_extensions_have_distinct_type_and_integer_encodings() {
     record
         .encode_with(&mut ByteWriter::new(&mut buf), true)
         .unwrap();
-    assert_eq!(&buf[..], &subgroup);
-    let fetch = [1, 0, 2, 64, 6, 8, 0x40, 64, 16, 0x40, 128, 1, b'x'];
-    let record = FetchObjectRecord::decode_exact(&fetch[..]).unwrap();
-    assert_eq!(record.properties, properties);
-    assert_eq!(&record.encode_to_bytes().unwrap()[..], &fetch);
+    assert_eq!(&buf[..], subgroup);
+    assert_eq!(record.payload.as_ref(), b"x");
+    let fetch = INTEROP.fetch_object.as_slice();
+    let mut state = FetchStreamState::new(GroupOrder::Ascending);
+    let record = FetchObjectRecord::inspect_slice_with(fetch, &state)
+        .parsed
+        .unwrap();
+    assert!(matches!(&record, FetchObjectRecord::Object {
+            group_id: GroupId(1), object_id: ObjectId(2), properties: actual, payload, ..
+        } if *actual == properties && payload.as_ref() == b"x"));
+    let mut buf = BytesMut::new();
+    state
+        .encode(&record, &mut ByteWriter::new(&mut buf))
+        .unwrap();
+    assert_eq!(&buf[..], fetch);
 
     let mut raw = vec![16, 0xff];
     raw.extend_from_slice(&u64::MAX.to_be_bytes());
@@ -1114,8 +1069,35 @@ fn properties_and_fetch_extensions_have_distinct_type_and_integer_encodings() {
 }
 
 #[test]
+fn shared_datagram_preserves_immutable_bytes_and_resolves_the_nested_timestamp() {
+    let raw = INTEROP.immutable_datagram.as_slice();
+    let packet = ObjectDatagram::decode_exact(raw).unwrap();
+    assert_eq!(ObjectDatagram::inspect_slice(raw).parsed.unwrap(), packet);
+    assert_eq!(packet.track_alias, TrackAlias(u64::MAX));
+    assert_eq!(packet.group_id, GroupId(1));
+    assert_eq!(packet.object_id, Some(ObjectId(0)));
+    assert_eq!(packet.payload.as_ref(), b"c");
+    let view = LocHeaderView::from_object_properties(&packet.properties).unwrap();
+    assert_eq!(view.timestamp, Some(5));
+    assert_eq!(packet.encode_to_bytes().unwrap().as_ref(), raw);
+}
+
+#[test]
+fn shared_invalid_and_truncated_subgroups_fail_at_the_record_boundary() {
+    for raw in &INTEROP.invalid_subgroups {
+        let plain = SubgroupObjectRecord::decode_with_exact(raw.as_slice(), true).unwrap_err();
+        let report = SubgroupObjectRecord::inspect_slice_with(raw, true);
+        assert_eq!(
+            plain.session_error_code(),
+            report.parsed.unwrap_err().session_error_code(),
+            "{raw:02x?}"
+        );
+    }
+}
+
+#[test]
 fn object_status_errors_point_to_the_field_and_keep_the_session_code() {
-    let report = ObjectDatagram::inspect_slice(&[0x2c, 1, 2, 1]);
+    let report = ObjectDatagram::inspect_slice(&INTEROP.invalid_datagram_status);
     assert_eq!(
         report.parsed.unwrap_err().session_error_code().to_code(),
         0x202
@@ -1124,10 +1106,15 @@ fn object_status_errors_point_to_the_field_and_keep_the_session_code() {
     assert_eq!(status.status, NodeStatus::Invalid);
     assert_eq!(status.span, wire_codec::BitSpan::from_byte_range(3, 4));
     assert!(status.value_info().is_none());
-    let report = FetchObjectRecord::inspect_slice(&[1, 0, 2, 64, 0, 0, 1]);
-    let status = report.tree.find_by_path("status").unwrap();
-    assert_eq!(status.value_info().unwrap().label, "Object Does Not Exist");
-    assert_eq!(status.status, NodeStatus::Ok);
+    let state = FetchStreamState::new(GroupOrder::Ascending);
+    let report = FetchObjectRecord::inspect_slice_with(&[0x80, 0x82], &state);
+    assert_eq!(
+        report.parsed.unwrap_err().session_error_code().to_code(),
+        0x201
+    );
+    let flags = report.tree.find_by_path("serialization_flags").unwrap();
+    assert_eq!(flags.status, NodeStatus::Invalid);
+    assert_eq!(flags.span, wire_codec::BitSpan::from_byte_range(0, 2));
     let report = ObjectDatagram::inspect_slice(&[0x2e, 1, 2, 3]);
     assert_eq!(
         report.parsed.unwrap_err().session_error_code().to_code(),
@@ -1138,12 +1125,14 @@ fn object_status_errors_point_to_the_field_and_keep_the_session_code() {
         NodeStatus::Invalid
     );
     // End markers cannot carry properties, even on a stream that supports them.
-    let report = SubgroupObjectRecord::inspect_slice_with(&[0, 2, 16, 1, 0, 3], true);
+    let report = SubgroupObjectRecord::inspect_slice_with(&INTEROP.status_with_properties, true);
     assert_eq!(
         report.parsed.unwrap_err().session_error_code().to_code(),
         0x202
     );
-    assert!(FetchObjectRecord::decode_exact(&[1, 0, 2, 64, 2, 16, 1, 0, 3][..]).is_ok());
+    let report = FetchObjectRecord::inspect_slice_with(&[0x3c, 1, 2, 64, 2, 16, 1, 0], &state);
+    assert!(report.parsed.is_ok());
+    assert!(report.tree.find_by_path("status").is_none());
 }
 
 #[test]
@@ -1181,28 +1170,38 @@ fn full_track_length_excludes_prefixes_and_is_bounded_before_reading() {
 }
 
 #[test]
-fn group_order_is_a_single_octet_and_responses_must_be_explicit() {
-    for invalid in [
-        &[0x18, 0, 7, 1, 0x40, 1, 0, 0, 0, 0][..],
-        &[0x18, 0, 6, 1, 0, 0, 0, 0, 0],
-    ] {
-        let report = RequestStreamMessage::inspect_slice(invalid);
-        assert!(report.parsed.is_err());
+fn group_order_is_a_single_octet_with_request_specific_defaults() {
+    for invalid in [0, 3, 0x80, 0xff] {
+        let bytes = [0x16, 7, 1, 0, 1, b't', 1, 0x22, invalid];
+        let report = RequestStreamMessage::inspect_slice(&bytes);
+        assert!(matches!(
+            report.parsed,
+            Err(MoqFormatError::InvalidParameter(0x22))
+        ));
         let order = report
             .tree
-            .find_by_path("message_payload.group_order")
+            .find_by_path("message_payload.parameters.parameter[0].value")
             .unwrap();
         assert_eq!(order.status, NodeStatus::Invalid);
-        assert_eq!(order.span, wire_codec::BitSpan::from_byte_range(4, 5));
+        assert_eq!(order.span, wire_codec::BitSpan::from_byte_range(8, 9));
     }
-    let raw = [0x18, 0, 6, 1, 2, 0, 0, 0, 0];
-    let mut response = RequestStreamMessage::decode_exact(&raw[..]).unwrap();
+    let fetch = [0x16, 5, 1, 0, 1, b't', 0];
+    let subscribe = [3, 5, 1, 0, 1, b't', 0];
+    assert!(matches!(
+        RequestStreamMessage::decode_exact(&fetch[..]).unwrap(),
+        RequestStreamMessage::Fetch(m) if m.group_order() == GroupOrder::Ascending
+    ));
+    assert!(matches!(
+        RequestStreamMessage::decode_exact(&subscribe[..]).unwrap(),
+        RequestStreamMessage::Subscribe(m) if m.group_order().is_none()
+    ));
+    let raw = [0x16, 7, 1, 0, 1, b't', 1, 0x22, 2];
+    let response = RequestStreamMessage::decode_exact(&raw[..]).unwrap();
     assert_eq!(response.encode_to_bytes().unwrap()[..], raw);
-    let RequestStreamMessage::FetchOk(ok) = &mut response else {
-        panic!()
-    };
-    ok.group_order = GroupOrder::Default;
-    assert!(response.encode_to_bytes().is_err());
+    assert!(matches!(
+        response,
+        RequestStreamMessage::Fetch(m) if m.group_order() == GroupOrder::Descending
+    ));
 }
 
 #[test]
@@ -1224,44 +1223,50 @@ fn object_properties_and_status_distinguish_fetch_and_subgroup_layouts() {
         sg_prop_cites,
         [
             "draft-ietf-moq-transport §11.1.2",
-            "draft-ietf-moq-loc",
+            "draft-ietf-moq-loc §2.3",
             "draft-ietf-moq-transport §11.3.1",
         ]
     );
     let sg_status = sg_obj_report.tree.find_by_path("status").unwrap();
     assert_eq!(
-        *sg_status.semantics().refs().next().unwrap(),
-        media_standards::MOQT_23.reference(RefRole::Semantics, Some("11.1.1"))
+        sg_status.semantics().refs().copied().collect::<Vec<_>>(),
+        [
+            media_standards::MOQT_23.reference(RefRole::ValueTable, Some("11.1.1")),
+            media_standards::MOQT_23.reference(RefRole::Semantics, Some("11.1.1")),
+            media_standards::MOQT_23.reference(RefRole::Syntax, Some("11.3.1")),
+        ]
     );
     assert_eq!(sg_status.value_info().unwrap().label, "Normal");
 
-    let fetch_obj_bytes = FetchObjectRecord {
+    let fetch_obj = FetchObjectRecord::Object {
         group_id: GroupId(1),
-        subgroup_id: SubgroupId(0),
+        subgroup_id: Some(SubgroupId(0)),
         object_id: ObjectId(2),
         publisher_priority: PublisherPriority(64),
         properties: vec![LocProperty::Timestamp(10_000)],
-        status: ObjectStatus::Normal,
         payload: Bytes::from_static(b"opus"),
-    }
-    .encode_to_bytes()
-    .unwrap();
-    let fetch_obj_report = FetchObjectRecord::inspect_slice(&fetch_obj_bytes);
-    assert!(fetch_obj_report.parsed.is_ok());
+    };
+    let state = FetchStreamState::new(GroupOrder::Ascending);
+    let mut fetch_obj_bytes = BytesMut::new();
+    state
+        .clone()
+        .encode(&fetch_obj, &mut ByteWriter::new(&mut fetch_obj_bytes))
+        .unwrap();
+    let fetch_obj_report = FetchObjectRecord::inspect_slice_with(&fetch_obj_bytes, &state);
+    assert_eq!(fetch_obj_report.parsed.unwrap(), fetch_obj);
     let group = fetch_obj_report.tree.find_by_path("group_id").unwrap();
-    assert!(
-        group
-            .semantics()
-            .refs()
-            .copied()
-            .eq([media_standards::MOQT_14.reference(RefRole::Syntax, Some("10.4.4"))])
-    );
+    assert!(group.semantics().refs().copied().eq([
+        media_standards::MOQT_23.reference(RefRole::Semantics, Some("11.4.1.1")),
+        media_standards::MOQT_23.reference(RefRole::Semantics, Some("11.4.2.1")),
+        media_standards::MOQT_23.reference(RefRole::Syntax, Some("11.4.1")),
+    ]));
     let props = fetch_obj_report.tree.find_by_path("properties").unwrap();
     assert!(props.semantics().refs().copied().eq([
-        media_standards::MOQT_14.reference(RefRole::Syntax, Some("1.4.2")),
-        media_standards::MOQT_14.reference(RefRole::Semantics, Some("10.2.1.2")),
-        media_standards::LOC_05.reference(RefRole::Semantics, None),
+        media_standards::MOQT_23.reference(RefRole::Syntax, Some("11.1.2")),
+        media_standards::LOC_05.reference(RefRole::Semantics, Some("2.3")),
+        media_standards::MOQT_23.reference(RefRole::Syntax, Some("11.4.1")),
     ]));
+    assert!(fetch_obj_report.tree.find_by_path("status").is_none());
 }
 
 #[test]
@@ -1324,7 +1329,7 @@ fn marking_flags_retain_both_rfc_and_loc_roles() {
 
 #[test]
 fn http3_settings_and_goaway_retain_webtransport_context() {
-    let control_init = H3Frame::encode_control_stream_init();
+    let control_init = H3Frame::encode_server_control_stream_init(true);
     let settings_report = H3Frame::inspect_slice(&control_init[1..]);
     assert!(settings_report.parsed.is_ok());
     let setting_id = settings_report
@@ -1334,18 +1339,20 @@ fn http3_settings_and_goaway_retain_webtransport_context() {
     let setting_cites: Vec<_> = setting_id
         .semantics()
         .refs()
-        .map(|r| (r.citation(), r.role))
+        .map(|r| (r.spec, r.clause, r.role))
         .collect();
+    use media_standards::{
+        RFC9114, WEBTRANSPORT_HTTP3_02, WEBTRANSPORT_HTTP3_07, WEBTRANSPORT_HTTP3_17,
+    };
     assert_eq!(
         setting_cites,
         [
-            ("RFC 9114 §7.2.4".to_owned(), RefRole::Syntax),
-            ("RFC 9114 §7.2.4.1".to_owned(), RefRole::Constraint),
-            (
-                "draft-ietf-webtrans-http3 §3.1".to_owned(),
-                RefRole::Semantics
-            ),
-            ("RFC 9114 §7.1".to_owned(), RefRole::Syntax),
+            (&RFC9114, Some("7.2.4"), RefRole::Syntax),
+            (&RFC9114, Some("7.2.4.1"), RefRole::Constraint),
+            (&WEBTRANSPORT_HTTP3_17, Some("3.1"), RefRole::Semantics),
+            (&WEBTRANSPORT_HTTP3_07, Some("8.2"), RefRole::ValueTable),
+            (&WEBTRANSPORT_HTTP3_02, Some("8.2"), RefRole::ValueTable),
+            (&RFC9114, Some("7.1"), RefRole::Syntax),
         ]
     );
 

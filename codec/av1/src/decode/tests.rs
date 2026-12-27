@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::Arc};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     BitHit, BitPos, ByteReader, NodeStatus, SyntaxValue, WireCodecError, WireDecodeWith,
     WireInspectWith,

@@ -3,7 +3,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use moq_formats::transport::params::SubscriptionFilter;
 use server_utils::playback::{Playback, SourceLease, SourceProvider, SourceReply};
 use stream_center::{
     errors::StreamCenterResult,
@@ -18,7 +17,7 @@ use super::{
 };
 
 #[derive(Clone)]
-struct Source {
+pub(super) struct Source {
     key: Arc<OnceLock<PublicationKey>>,
     owner: Arc<Semaphore>,
     acquired: Arc<OnceLock<TrackSelection>>,
@@ -27,7 +26,7 @@ struct Source {
 }
 
 impl Source {
-    async fn session(auth: AdmissionService) -> (Self, Session) {
+    pub(super) async fn session(auth: AdmissionService) -> (Self, Session) {
         let source = Self {
             key: Arc::default(),
             owner: Arc::new(Semaphore::new(1)),
@@ -39,7 +38,7 @@ impl Source {
         (source, session)
     }
 
-    async fn publish(&self, session: &Session) -> Publication {
+    pub(super) async fn publish(&self, session: &Session) -> Publication {
         let stream = StreamIdentifier::new("live".into(), "a".into()).unwrap();
         let publisher = session
             .center
@@ -50,7 +49,7 @@ impl Source {
         publisher
     }
 
-    fn check(&self, starts: usize, retained: usize, active: bool) {
+    pub(super) fn check(&self, starts: usize, retained: usize, active: bool) {
         assert_eq!(usize::from(self.acquired.get().is_some()), starts);
         assert_eq!(self.retentions.load(Ordering::SeqCst), retained);
         assert_eq!(self.owner.available_permits(), usize::from(!active));
@@ -98,20 +97,20 @@ fn bounded(id: u64) -> Message {
     let Message::Subscribe(mut request) = subscribe(id, "a", "video") else {
         unreachable!()
     };
-    request
-        .parameters
-        .push(MessageParameter::SubscriptionFilter(
-            SubscriptionFilter::AbsoluteRange {
-                start: Location::ZERO,
-                end_group: GroupId(3),
-            },
-        ));
+    request.parameters = vec![MessageParameter::LocationFilter(
+        LocationFilter::AbsoluteGroupRange {
+            start: Location::ZERO,
+            end_group: GroupId(3),
+        },
+    )];
     Message::Subscribe(request)
 }
 
 async fn cancel(session: &mut Session, id: u64) {
-    let sid = StreamId::new(Side::Client, Dir::Bi, id / 2 + 1);
-    session.engine.handle_bi_stream_data(sid, &[], true);
+    let sid = request_stream(RequestId(id));
+    session
+        .engine
+        .handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
     for event in session.engine.poll().events {
         session
             .bindings
@@ -142,11 +141,54 @@ async fn denied_unknown_and_historical_requests_do_not_start_a_source() {
 
     let (source, mut session) = Source::session(AdmissionService::local_development()).await;
     for request in [subscribe(0, "a", "unknown"), fetch(2, "a"), bounded(4)] {
-        rejected(&mut session, request, RequestErrorCode::TrackDoesNotExist).await;
+        rejected(&mut session, request, RequestErrorCode::DoesNotExist).await;
     }
     assert!(session.bindings.egress().is_none());
     source.check(0, 0, false);
     session.bindings.close().await;
+}
+
+#[tokio::test]
+async fn discovery_never_starts_or_retains_a_demand_source_for_an_absent_stream() {
+    use moq_formats::transport::messages::{SubscribeNamespaceRequest, SubscribeTracksRequest};
+
+    let (source, mut session) = Source::session(AdmissionService::local_development()).await;
+    for (index, parts) in [
+        &[][..],
+        &[TrackNamespace::YAMS_PREFIX],
+        &[TrackNamespace::YAMS_PREFIX, "live"],
+        &[TrackNamespace::YAMS_PREFIX, "live", "a"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let namespace_prefix = TrackNamespace::new(
+            parts
+                .iter()
+                .map(|part| Bytes::copy_from_slice(part.as_bytes()))
+                .collect(),
+        )
+        .unwrap();
+        let id = index as u64 * 4;
+        for request in [
+            Message::SubscribeNamespace(SubscribeNamespaceRequest {
+                request_id: RequestId(id),
+                namespace_prefix: namespace_prefix.clone(),
+                parameters: vec![],
+            }),
+            Message::SubscribeTracks(SubscribeTracksRequest {
+                request_id: RequestId(id + 2),
+                namespace_prefix,
+                parameters: vec![],
+            }),
+        ] {
+            let (reply, actions) = session.request(request).await;
+            assert!(matches!(reply, Message::RequestOk(_)) && actions.is_empty());
+            source.check(0, 0, false);
+        }
+    }
+    session.bindings.close().await;
+    source.check(0, 0, false);
 }
 
 #[tokio::test(start_paused = true)]
@@ -184,13 +226,14 @@ async fn first_live_alias_waits_for_its_own_track_without_narrowing_the_shared_s
             assert!(session.bindings.egress().is_none());
             publisher.send(second).await.unwrap();
         }
-        let reply = timeout(
+        let (response_id, reply) = timeout(
             Duration::from_secs(2),
             next_reply(&mut session, &mut pending),
         )
         .await
         .unwrap();
         assert!(matches!(reply, Message::SubscribeOk(_)));
+        assert_eq!(response_id, RequestId(0));
         assert_eq!(source.acquired.get(), Some(&TrackSelection::Auto));
         let desc = session
             .center
@@ -214,12 +257,14 @@ fn dispatch_alias(
     id: u64,
     name: Option<&str>,
 ) {
-    let sid = StreamId::new(Side::Client, Dir::Bi, id / 2 + 1);
+    let sid = request_stream(RequestId(id));
     if let Some(kind) = name {
         let bytes = subscribe(id, "a", kind).encode_to_bytes().unwrap();
         session.engine.handle_bi_stream_data(sid, &bytes, false);
     } else {
-        session.engine.handle_bi_stream_data(sid, &[], true);
+        session
+            .engine
+            .handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
     }
     for event in session.engine.poll().events {
         pending.dispatch(
@@ -234,7 +279,7 @@ fn dispatch_alias(
 async fn next_reply(
     session: &mut Session,
     pending: &mut super::super::binding::Admissions,
-) -> Message {
+) -> (RequestId, Message) {
     loop {
         let result = pending.next().await;
         pending.complete(
@@ -247,9 +292,13 @@ async fn next_reply(
             if let Action::WriteStream {
                 bytes, stream_id, ..
             } = action
-                && stream_id.index() != 0
+                && stream_id.dir() == Dir::Bi
+                && !bytes.is_empty()
             {
-                return Message::decode_exact(bytes).unwrap();
+                return (
+                    RequestId(stream_id.index() * 2),
+                    Message::decode_exact(bytes).unwrap(),
+                );
             }
         }
     }
@@ -283,14 +332,14 @@ async fn missing_track_never_blocks_a_ready_alias_or_claims_a_second_source() {
         );
         tokio::task::yield_now().await;
         dispatch_alias(&mut session, &mut pending, 2, Some(ready));
-        let reply = timeout(
+        let (response_id, reply) = timeout(
             Duration::from_secs(2),
             next_reply(&mut session, &mut pending),
         )
         .await
         .unwrap();
         assert!(matches!(reply, Message::SubscribeOk(_)));
-        assert_eq!(reply.request_id(), RequestId(2));
+        assert_eq!(response_id, RequestId(2));
         assert!(
             !session
                 .bindings
@@ -322,14 +371,14 @@ async fn missing_track_never_blocks_a_ready_alias_or_claims_a_second_source() {
             assert!(session.engine.poll().actions.is_empty());
         } else {
             publisher.send(frame(missing)).await.unwrap();
-            let reply = timeout(
+            let (response_id, reply) = timeout(
                 Duration::from_secs(2),
                 next_reply(&mut session, &mut pending),
             )
             .await
             .unwrap();
             assert!(matches!(reply, Message::SubscribeOk(_)));
-            assert_eq!(reply.request_id(), RequestId(0));
+            assert_eq!(response_id, RequestId(0));
             assert_eq!(
                 session
                     .center
@@ -361,7 +410,7 @@ async fn live_waiter_keeps_the_same_lease_after_the_last_active_alias_exits() {
     dispatch_alias(&mut session, &mut pending, 0, Some("video"));
     assert!(matches!(
         next_reply(&mut session, &mut pending).await,
-        Message::SubscribeOk(_)
+        (RequestId(0), Message::SubscribeOk(_))
     ));
     let start = Clock::now();
     dispatch_alias(&mut session, &mut pending, 2, Some("audio"));
@@ -377,15 +426,16 @@ async fn live_waiter_keeps_the_same_lease_after_the_last_active_alias_exits() {
     source.check(1, 0, true);
 
     dispatch_alias(&mut session, &mut pending, 4, Some("video"));
-    let ready = next_reply(&mut session, &mut pending).await;
+    let (response_id, ready) = next_reply(&mut session, &mut pending).await;
     assert!(matches!(ready, Message::SubscribeOk(_)));
-    assert_eq!(ready.request_id(), RequestId(4));
+    assert_eq!(response_id, RequestId(4));
     source.check(1, 0, true);
-    let Message::RequestError(error) = next_reply(&mut session, &mut pending).await else {
+    let (response_id, Message::RequestError(error)) = next_reply(&mut session, &mut pending).await
+    else {
         panic!("silent audio must time out");
     };
-    assert_eq!(error.request_id, RequestId(2));
-    assert_eq!(error.error_code, RequestErrorCode::InternalError);
+    assert_eq!(response_id, RequestId(2));
+    assert_eq!(error.error_code, RequestErrorCode::Timeout);
     assert_eq!(Clock::now() - start, Duration::from_secs(5));
     assert!(
         session
@@ -432,7 +482,7 @@ async fn a_pending_alias_cannot_claim_a_republished_track() {
         ))
         .await
         .unwrap();
-    let Message::RequestError(error) = timeout(
+    let (RequestId(0), Message::RequestError(error)) = timeout(
         Duration::from_secs(1),
         next_reply(&mut session, &mut pending),
     )
@@ -440,7 +490,7 @@ async fn a_pending_alias_cannot_claim_a_republished_track() {
     .unwrap() else {
         panic!("the original publication ended");
     };
-    assert_eq!(error.error_code, RequestErrorCode::TrackDoesNotExist);
+    assert_eq!(error.error_code, RequestErrorCode::DoesNotExist);
     assert_eq!(
         session
             .center
@@ -456,7 +506,7 @@ async fn a_pending_alias_cannot_claim_a_republished_track() {
 }
 
 #[tokio::test]
-async fn live_aliases_share_one_lease_until_the_last_fin_even_with_a_bounded_reader() {
+async fn live_aliases_share_one_lease_until_the_last_cancellation_even_with_a_bounded_reader() {
     let (source, mut session) = Source::session(AdmissionService::local_development()).await;
     let publisher = source.publish(&session).await;
     for request in [
@@ -474,9 +524,11 @@ async fn live_aliases_share_one_lease_until_the_last_fin_even_with_a_bounded_rea
     source.check(1, 0, true);
     cancel(&mut session, 2).await;
     source.check(1, 0, false);
+    session.inject(vp8(0, b"bounded"));
+    session.engine.poll();
     assert!(matches!(
         session.request(fetch(6, "a")).await.0,
-        Message::FetchOk(_)
+        Message::RequestOk(_)
     ));
     source.check(1, 0, false);
     assert!(matches!(
@@ -484,7 +536,9 @@ async fn live_aliases_share_one_lease_until_the_last_fin_even_with_a_bounded_rea
         Message::SubscribeOk(_)
     ));
     source.check(1, 1, true);
-    session.bindings.mark_egress_ended(&mut session.engine);
+    session
+        .bindings
+        .finish_egress(&mut session.engine, PublishDoneCode::TrackEnded);
     source.check(1, 1, false);
     assert!(matches!(
         session.request(subscribe(10, "a", "video")).await.0,
@@ -499,9 +553,15 @@ async fn live_aliases_share_one_lease_until_the_last_fin_even_with_a_bounded_rea
 async fn fetch_then_subscribe_retains_only_the_original_generation() {
     let (source, mut session) = Source::session(AdmissionService::local_development()).await;
     let publisher = source.publish(&session).await;
+    publisher.send(vp8(0, b"initial")).await.unwrap();
+    publisher
+        .observe_tracks()
+        .wait_for(|state| state.ready_for(TrackSelection::VideoOnly))
+        .await
+        .unwrap();
     assert!(matches!(
         session.request(fetch(0, "a")).await.0,
-        Message::FetchOk(_)
+        Message::RequestOk(_)
     ));
     source.check(0, 0, false);
     assert!(matches!(
@@ -510,12 +570,7 @@ async fn fetch_then_subscribe_retains_only_the_original_generation() {
     ));
     source.check(0, 1, true);
     assert_eq!(
-        session
-            .bindings
-            .egress()
-            .unwrap()
-            .subscription
-            .publication(),
+        session.bindings.egress().unwrap().timeline.publication(),
         publisher.key()
     );
     session.bindings.close().await;
@@ -541,7 +596,7 @@ async fn replacement_while_acquiring_does_not_silently_rebind() {
     rejected(
         &mut session,
         subscribe(0, "a", "video"),
-        RequestErrorCode::TrackDoesNotExist,
+        RequestErrorCode::DoesNotExist,
     )
     .await;
     source.check(1, 0, false);
@@ -560,11 +615,11 @@ async fn replacement_while_acquiring_does_not_silently_rebind() {
 }
 
 #[tokio::test]
-async fn fin_before_claim_releases_both_the_subscription_and_its_source() {
+async fn reset_before_claim_releases_both_the_subscription_and_its_source() {
     let (source, mut session) = Source::session(AdmissionService::local_development()).await;
     let publisher = source.publish(&session).await;
     let mut pending = super::super::binding::Admissions::default();
-    let sid = StreamId::new(Side::Client, Dir::Bi, 1);
+    let sid = request_stream(RequestId(0));
     let bytes = subscribe(0, "a", "video").encode_to_bytes().unwrap();
     session.engine.handle_bi_stream_data(sid, &bytes, false);
     for event in session.engine.poll().events {
@@ -600,7 +655,9 @@ async fn fin_before_claim_releases_both_the_subscription_and_its_source() {
         1
     );
     source.check(1, 0, true);
-    session.engine.handle_bi_stream_data(sid, &[], true);
+    session
+        .engine
+        .handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
     for event in session.engine.poll().events {
         pending.dispatch(
             &mut session.bindings,

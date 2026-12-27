@@ -5,7 +5,7 @@
 //! The preload owns the first nine bits. Thereafter, each decoded bin or
 //! bypass suffix owns exactly the physical bits consumed to refill its range.
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     ArithmeticTrace, BitCoding, BitCursor, BitPos, BitRead, FieldSpec, ScopeSpec, SyntaxValue,
     WireCodecError, WireSchema,
@@ -109,11 +109,17 @@ impl Probability {
 // Give each syntax element its own fixed-sized model array, initialized and
 // addressed by its name. Shared contexts use explicit aliases below.
 macro_rules! contexts {
-    ($(#[wire($($metadata:tt)*)] $name:ident : $n:literal => $values:expr;)*) => {
+    ($(#[wire(semantics = $clause:literal, doc = $summary:literal $(, $option:meta)* $(,)?)]
+        $name:ident : $n:literal => $values:expr;)*) => {
         #[derive(WireSchema)]
         #[wire(id = "hevc_cabac_decision", spec = media_standards::H265_V11, semantics = "9.3")]
-        $(#[wire_transient($name, $($metadata)*)])*
+        $(#[wire_transient($name, semantics = $clause, doc = $summary $(, $option)*)])*
         struct Decision;
+
+        #[cfg(test)]
+        const DECISION_FIELDS: &[(&str, FieldSpec, &str, &str)] = &[
+            $((stringify!($name), Decision::F.$name, $clause, $summary),)*
+        ];
 
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub(in crate::decode) struct Models {

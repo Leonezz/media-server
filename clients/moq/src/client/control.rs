@@ -1,13 +1,16 @@
-//! Preserve distinct FETCH requests during setup. Stop remains immediately actionable.
+//! Preserve distinct fill requests during setup. Stop remains immediately actionable.
 use std::{collections::VecDeque, future::pending, ops::ControlFlow, time::Instant};
 
 use client_utils::{sink::ClientControl, tap::WireTap};
-use moq_formats::transport::{messages::FetchMode, params::GroupOrder};
+use moq_formats::{
+    primitives::FullTrackName,
+    transport::params::{GroupOrder, LocationFilter},
+};
 use tokio::{sync::mpsc, time};
 
 use super::MoqControl;
 use crate::{
-    engine::{MAX_PENDING_FETCHES, MoqClientEngine},
+    engine::{MAX_PENDING_FILLS, MoqClientEngine},
     errors::{MoqClientError, MoqClientResult, TimeoutStage},
 };
 
@@ -19,12 +22,12 @@ pub(super) async fn receive<C>(rx: &mut Option<mpsc::Receiver<C>>) -> Option<C> 
 }
 
 /// During DNS, SETUP and catalog negotiation only Stop is immediately
-/// actionable. Layer choice is a preference; FETCH commands are distinct.
+/// actionable. Layer choice is a preference; fill requests are distinct.
 #[derive(Default)]
 pub(super) struct PendingControls {
     layer: Option<String>,
     keyframe: bool,
-    fetches: VecDeque<(FetchMode, GroupOrder)>,
+    fills: VecDeque<(FullTrackName, LocationFilter, Option<GroupOrder>)>,
 }
 
 impl PendingControls {
@@ -33,18 +36,22 @@ impl PendingControls {
             MoqControl::Client(ClientControl::Stop) => return Ok(ControlFlow::Break(())),
             MoqControl::Client(ClientControl::SelectLayer(name)) => self.layer = Some(name),
             MoqControl::Client(ClientControl::RequestKeyFrame) => self.keyframe = true,
-            MoqControl::Fetch { mode, group_order } => {
-                if self.fetches.len() >= MAX_PENDING_FETCHES {
+            MoqControl::Fill {
+                track,
+                filter,
+                group_order,
+            } => {
+                if self.fills.len() >= MAX_PENDING_FILLS {
                     return Err(MoqClientError::ControlQueueFull);
                 }
-                self.fetches.push_back((mode, group_order));
+                self.fills.push_back((track, filter, group_order));
             }
         }
         Ok(ControlFlow::Continue(()))
     }
 
-    pub(super) fn has_fetches(&self) -> bool {
-        !self.fetches.is_empty()
+    pub(super) fn has_fills(&self) -> bool {
+        !self.fills.is_empty()
     }
 
     pub(super) fn dispatch<T: WireTap>(&mut self, now: Instant, engine: &mut MoqClientEngine<T>) {
@@ -57,9 +64,13 @@ impl PendingControls {
         if std::mem::take(&mut self.keyframe) {
             let _ = engine.request_keyframe(now);
         }
-        while let Some((mode, order)) = self.fetches.pop_front() {
-            if engine.send_fetch(now, mode, order).is_none() {
-                // A ProtocolError is queued; no more side effects after failure.
+        while let Some((track, filter, order)) = self.fills.pop_front() {
+            if engine.request_fill(now, &track, filter, order).is_none() {
+                // A peer may limit outstanding updates per request stream.
+                // Retry only an update that was never committed.
+                if engine.protocol_failure().is_none() {
+                    self.fills.push_front((track, filter, order));
+                }
                 break;
             }
         }
@@ -115,25 +126,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn early_fetches_are_distinct_and_bounded_while_stop_is_always_available() {
-        use moq_formats::primitives::RequestId;
+    fn early_fills_are_distinct_and_bounded_while_stop_is_always_available() {
+        use moq_formats::primitives::TrackNamespace;
 
         let mut pending = PendingControls::default();
-        let fetch = |offset| MoqControl::Fetch {
-            mode: FetchMode::RelativeJoining {
-                joining_request_id: RequestId(2),
-                joining_start_offset: offset,
-            },
-            group_order: GroupOrder::Ascending,
+        let fill = |groups| MoqControl::Fill {
+            track: FullTrackName::new(TrackNamespace::from_yams_stream("live", "demo"), "video"),
+            filter: LocationFilter::RelativeStart { groups },
+            group_order: None,
         };
-        for n in 0..MAX_PENDING_FETCHES {
-            assert!(pending.queue(fetch(n as u64)).unwrap().is_continue());
+        for n in 0..MAX_PENDING_FILLS {
+            assert!(pending.queue(fill(n as u64)).unwrap().is_continue());
         }
         assert!(matches!(
-            pending.queue(fetch(99)),
+            pending.queue(fill(99)),
             Err(MoqClientError::ControlQueueFull)
         ));
-        assert_eq!(pending.fetches.len(), MAX_PENDING_FETCHES);
+        assert_eq!(pending.fills.len(), MAX_PENDING_FILLS);
         assert!(
             pending
                 .queue(ClientControl::Stop.into())

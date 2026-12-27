@@ -3,7 +3,7 @@
 
 use std::{num::NonZeroU8, time::Duration};
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, BitRead, ByteCursor, ByteReader, ByteWriter, MsbBitReader, StructSchema, WireDecode,
     WireEncode, WireInspect, WireSchema,
@@ -843,7 +843,7 @@ impl WireEncode for OpusPacket {
 mod tests {
     use super::*;
 
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
     use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, WireCodecError};
 
     #[test]

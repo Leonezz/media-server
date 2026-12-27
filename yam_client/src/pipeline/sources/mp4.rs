@@ -57,7 +57,7 @@ struct ReadSummary {
 }
 
 fn info_to_detail(info: &Mp4FileInfo) -> serde_json::Value {
-    serde_json::json!({
+    let detail = serde_json::json!({
             "major_brand": info.major_brand,
             "duration_ms": info.duration_ns / 1_000_000,
             "is_fragmented": info.is_fragmented,
@@ -72,7 +72,38 @@ fn info_to_detail(info: &Mp4FileInfo) -> serde_json::Value {
             "has_b_frames": info.has_b_frames,
             "total_video_samples": info.total_video_samples,
             "total_audio_samples": info.total_audio_samples,
-    })
+    });
+    with_demux_diagnostics(detail, Some(info))
+}
+
+/// Add bounded, payload-free evidence only for recoverable demux failures.
+pub(super) fn with_demux_diagnostics(
+    mut detail: serde_json::Value,
+    info: Option<&Mp4FileInfo>,
+) -> serde_json::Value {
+    let Some(info) = info else { return detail };
+    if let Some(skipped) = &info.skipped_tracks {
+        detail["skipped_tracks"] = serde_json::json!({
+            "count": skipped.count,
+            "first_failure": skipped.first_failure.code(),
+            "truncated": skipped.first_failure.truncated(),
+        });
+    }
+    if let Some((track_id, group)) = info.skipped_essential_groups.first() {
+        detail["skipped_essential_groups"] = serde_json::json!({
+            "count": info.skipped_essential_groups.len(),
+            "first_track_id": track_id,
+            "first_grouping_type": group.to_be_u32(),
+        });
+    }
+    if let Some(correction) = info.last_ac3_correction {
+        detail["last_ac3_correction"] = serde_json::json!({
+            "track_id": correction.track_id,
+            "declared_bps": correction.declared_bps,
+            "actual_bps": correction.actual_bps,
+        });
+    }
+    detail
 }
 
 pub fn spawn_mp4_source(
@@ -144,9 +175,15 @@ fn read_file(
         info: demux.file_info().clone(),
         bytes_received: demux.file_len(),
     };
+    yams_diagnostics::log_samples!(demux.take_diagnostics());
     loop {
         while !stop.is_cancelled() {
-            let Some(frame) = demux.next_frame().ctx(ClientError::Mp4Input, |err| {
+            let next = demux.next_frame();
+            let diagnostics = demux.take_diagnostics();
+            if pass == 0 {
+                yams_diagnostics::log_samples!(diagnostics);
+            }
+            let Some(frame) = next.ctx(ClientError::Mp4Input, |err| {
                 frame!("mp4.read_frame", stdin = false, pass).with_reason(err.diagnostic())
             })?
             else {
@@ -155,15 +192,15 @@ fn read_file(
             if frames.blocking_send((pass, frame)).is_err() {
                 // The first fragment may have resolved the MPEG audio layer
                 // even if the consumer stopped during this sample.
-                if pass == 0 && summary.info.is_fragmented {
+                if pass == 0 {
                     summary.info = demux.file_info().clone();
                 }
                 return Ok(summary);
             }
         }
-        // A fragmented recording learns the final track statistics while
-        // reading. Do not replace a complete first pass with a partial replay.
-        if pass == 0 && summary.info.is_fragmented {
+        // Track statistics and bitrate corrections can arrive during reads.
+        // Do not replace a complete first pass with a partial replay.
+        if pass == 0 {
             summary.info = demux.file_info().clone();
         }
         if !loop_input || stop.is_cancelled() {
@@ -185,8 +222,11 @@ fn read_stream(
     let mut stream = Fmp4StreamDemuxer::open(reader, config).ctx(ClientError::Mp4Input, |err| {
         frame!("mp4.open_demux", stdin = true).with_reason(err.diagnostic())
     })?;
+    yams_diagnostics::log_samples!(stream.take_diagnostics());
     while !stop.is_cancelled() {
-        let Some(frame) = stream.next_frame().ctx(ClientError::Mp4Input, |err| {
+        let next = stream.next_frame();
+        yams_diagnostics::log_samples!(stream.take_diagnostics());
+        let Some(frame) = next.ctx(ClientError::Mp4Input, |err| {
             frame!(
                 "mp4.read_frame",
                 stdin = true,
@@ -263,6 +303,89 @@ mod tests {
     use super::*;
     use mp4_adapter::errors::Mp4AdapterError;
     use yams_diagnostics::find_source;
+
+    fn stale_ac3_bitrate(fragmented: bool) -> Vec<u8> {
+        use codec_common::{
+            FrameType,
+            audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
+        };
+        use mp4_adapter::mux::{Fmp4Muxer, Mp4Muxer};
+        let payload =
+            bytes::Bytes::from_static(include_bytes!("../../../../codec/ac3/tests/surround.ac3"));
+        let codec = AudioCodecCommon::AC3;
+        let config = AudioConfig::from_inband_frame(codec, payload.clone()).unwrap();
+        let format = config.audio_format().unwrap();
+        let frames = [
+            MediaFrame::audio_config(0, config).unwrap(),
+            MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    codec,
+                    FrameType::CodedFrames,
+                    format.sample_rate,
+                    format.sample_format,
+                    format.channels,
+                    0,
+                ),
+                payload,
+            },
+        ];
+        let mut output = std::io::Cursor::new(Vec::new());
+        if fragmented {
+            let mut mux = Fmp4Muxer::new(&mut output, Default::default());
+            for frame in &frames {
+                mux.write_frame(frame).unwrap();
+            }
+            mux.finish().unwrap();
+        } else {
+            let mut mux = Mp4Muxer::new(&mut output);
+            for frame in &frames {
+                mux.write_frame(frame).unwrap();
+            }
+            mux.finish().unwrap();
+        }
+        let mut wire = output.into_inner();
+        let dac3 = wire.windows(4).position(|w| w == b"dac3").unwrap() + 4;
+        wire[dac3 + 2] = 0;
+        wire
+    }
+
+    #[test]
+    fn file_and_stdin_report_committed_ac3_correction_once() {
+        use std::io::{Seek, Write};
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for fragmented in [false, true] {
+            let wire = stale_ac3_bitrate(fragmented);
+            let (tx, _rx) = mpsc::channel(8);
+            let stop = CancellationToken::new();
+            let summary = if fragmented {
+                read_stream(wire.as_slice(), Default::default(), tx, stop).unwrap()
+            } else {
+                let mut file = tempfile::tempfile().unwrap();
+                file.write_all(&wire).unwrap();
+                file.rewind().unwrap();
+                let demux = Mp4Demuxer::open(BufReader::new(file), Default::default()).unwrap();
+                read_file(demux, false, tx, stop).unwrap()
+            };
+            let detail = info_to_detail(&summary.info);
+            assert_eq!(detail["last_ac3_correction"]["actual_bps"], 96_000);
+            assert_eq!(
+                detail["last_ac3_correction"]["track_id"],
+                detail["audio_track_id"]
+            );
+        }
+        assert_eq!(
+            logs.contents()
+                .matches("operation=\"mp4.confirm_audio\"")
+                .count(),
+            2
+        );
+    }
 
     #[tokio::test]
     async fn mp4_reader_closing_the_channel_does_not_hide_a_worker_panic() {

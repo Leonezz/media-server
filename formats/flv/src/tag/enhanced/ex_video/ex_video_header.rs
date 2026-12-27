@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{InspectLabel, WireSchema};
 
 use crate::{

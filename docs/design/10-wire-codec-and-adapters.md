@@ -331,7 +331,8 @@ pub enum FLVTagType {
 
 **解释阶段**区分 `Raw` 原始编码或拼写、`Canonical` 按适用语法解码或规范化后的值、`Effective` 本次实际采用的值。相同阶段可以共用存储。不同阶段可有不同类型、合法性和来源，不能强制三者同时存在。
 
-- 文本解析用 `scope_str`、`record_str`、`try_map_str` 绑定真实 UTF-8 子切片。DASH 的 XML 实体先由文本语法解码，按字段允许的规则处理空白，再用所得词元查表。保留原文，禁止从转换后的文本搜索第一个同名片段。兼容别名或容错改写属于实现选择，不能冒充规范化规则。
+- 文本解析用 `scope_str`、`record_str`、`try_map_str` 绑定真实 UTF-8 子切片。若语法先转换文本，用 [`try_map_token(field, source, token, parse)`](../../wire/src/inspect/text_cursor.rs)。`source` 决定原文范围，`token` 同时交给解析函数和成功节点的值表查询。失败节点保留原文和诊断。禁止从转换后的文本搜索第一个同名片段，也不能用展示标签或兼容别名反推标准码。
+- 例如 [DASH 读取器](../../formats/dash/src/parser.rs) 将 `type="st&#97;tic"` 解码为 `static`，范围仍覆盖完整的 `st&#97;tic`。按 [PresentationType 定义](https://github.com/MPEGGroup/DASHSchema/blob/cc941bd4e2e4fb3ea6c7b1c37d3d5edf2ef3fbfe/DASH-MPD.xsd#L147-L155) 和 [xs:string 空白规则](https://www.w3.org/TR/2004/REC-xmlschema-2-20041028/#rf-whiteSpace)，XML 属性处理后不再裁剪 `MPD@type` 的空白。显式写错应定位到该属性，省略时沿用规范缺省值且不产生物理节点。
 - [Enhanced FLV](../../formats/flv/src/tag/enhanced/ex_video/reader.rs) 可以从 `ModEx` 进入 `Multitrack`，再得到实际包类型。每一层都是不同的判别实例。标注具体位段，后一个选择不能覆盖前一个判别码。
 - 未知码按策略被接受或归并时，原始码仍为未知，实际采用的行为另记。协议要求禁止的码在共享解析路径拒绝。允许保留的码必须通过受检类型无损往返。
 
@@ -386,22 +387,24 @@ Effect     (kind, subject, before?, after?, position)
 - `outputs` 只列本次实际产生的值或实体，可为空。`outcome` 写明这个操作成功、仍需输入、拒绝、失败、取消或结果未知，并附安全原因与适用范围。局部成功与外层失败可以并存。`effects` 只列已发生的改变，详见 8.7。
 - `Relation` 是从操作或已有结构投影的可导航关系。定义端点类型、方向、基数和限定条件，例如“此前缀限定这段载荷”“此样本使用该版本”。反查同一份引用即可，不再维护第二份选择规则。只要求用来证明结论的依赖无环，状态演进引用先前版本。
 
-**在解析代码中接入。** 先看 [AVCC 的读取代码](../../codec/h264/src/avcc.rs)。下段在已验证 `length_size` 只能取 1、2、4 的前提下执行，循环外的校验即使样本为空也不能省略。
+**在解析代码中接入。** [AVC](../../codec/h264/src/avcc.rs) 与 [HEVC](../../codec/hevc/src/hvcc.rs) 样本解析在进入循环前先验证宽度，再将允许的 1、2、4 字节映射为 `LengthPrefix`。即使样本为空也必须做这项检查。每条 NAL 只调用一次 [`ByteCursor::length_prefixed`](../../wire/src/inspect/byte_cursor.rs)。
 
 ```rust
 let nalu = c.scope_indexed(f.entry, idx, |ec| {
-    let len = match length_size {
-        1 => usize::from(ec.u8(f.nalu_length)?),
-        2 => usize::from(ec.u16_be(f.nalu_length)?),
-        _ => ec.u32_be(f.nalu_length)? as usize,
-    };
-    ec.sub_bytes(f.nalu, len, |nc| {
+    ec.length_prefixed(f.nalu_length, prefix, f.nalu, |nc| {
         NalUnit::read_nalu(nc, local.as_ref().or(sets))
     })
 })?;
 ```
 
-此处已经明确了条目序号、真实前缀和受限子游标。若把这种写法提取为 `length_prefixed` 或 `counted`，新操作应完成以下工作。
+此操作用于无符号大端前缀直接声明后续载荷字节数的语法，长度不含前缀。子解析器负责空载荷和尾随数据策略。检查时从任一端的节点 ID 调用 [`tree.length_bound(id)`](../../wire/src/inspect/tree.rs) 可找到同一次读取的前缀与载荷。批量查询遍历 `tree.length_bounds`。前缀节点的编码和值分别给出宽度和声明量，载荷节点的状态给出局部结果。
+
+- 前缀不完整时只有截断字段，未取得声明量，也没有载荷关系。
+- `PayloadProgress::ShortBy(n)` 表示载荷短缺 `n` 字节。载荷诊断范围只覆盖实际可见部分，父游标只提交了前缀。
+- `PayloadProgress::Consumed(n)` 表示子游标实际消费了 `n` 字节。即使子解析失败，父游标也已划出整段载荷。消费零字节与未进入子解析可明确区分。
+- 两个端点都被保留时才能查询关系。折叠项、预算耗尽和只选取一个端点的子树都可能缺少关系。节点 ID 限于所属树，参数给出的宽度不能证明来自某份配置。
+
+其他操作（例如按元素个数定界的 `counted`）也应遵守以下约束。
 
 1. 接收字段句柄、受检宽度或计数规则、目标作用域与子解析函数。由实际读取返回值及可选的本次实例引用。上层知道宽度来自哪份配置时，在调用边界提供绑定。
 2. 读取并校验前缀，按原有的长度、元素数和深度预算执行子解析。保留错误位置、分段行为和余量检查。前缀失败时不执行子解析，子解析失败时保留完整的前缀。
@@ -415,7 +418,7 @@ let nalu = c.scope_indexed(f.entry, idx, |ec| {
 | 多字段构造与校验 | 同时拥有各约束的领域类型 | 组合成功后外层仍可能失败。保留已完成的分量和失败所在分量。互斥或条件必需的字段优先用枚举、私有字段和受检构造表示 |
 | 编码与回填 | 写出类型与事务写入器 | 计数和长度从实际内容派生。写出失败回滚本次缓冲及候选关系，保留失败依据。生成范围归输出域，不能当成独立收到的字节 |
 
-**让约束直接体现在类型上。** 例如 [AAC 读取](../../codec/aac/src/mpeg4_configuration/audio_specific_config/reader.rs)与[写出](../../codec/aac/src/mpeg4_configuration/audio_specific_config/writer.rs)需要共同约束采样率索引和显式频率。可采用如下领域类型，名称为设计示意。
+**让约束直接体现在类型上。** [AAC 读取](../../codec/aac/src/mpeg4_configuration/audio_specific_config/reader.rs)与[写出](../../codec/aac/src/mpeg4_configuration/audio_specific_config/writer.rs)共用[采样频率声明](../../codec/aac/src/mpeg4_configuration/audio_specific_config/sampling_frequency_index.rs)。四位 `SamplingFrequencyIndex` 表示索引本身，完整的 ASC 声明用以下类型表示。
 
 ```rust
 enum SamplingFrequency {
@@ -425,7 +428,9 @@ enum SamplingFrequency {
 }
 ```
 
-`Indexed` 只接收已有频率映射的索引。`Explicit` 在读取转义索引后要求完整的 24 位值，写回时由变体派生转义码。`Reserved` 只容纳该语法允许保留的原始码，不能直接当成有效 Hz。类型的构造器负责位宽和相应规范约束。主配置、扩展配置和写入器复用同一套转换。两种表示即使得到同一 Hz 也要保留所选编码形式。外层控制整个频率是否存在，避免出现“索引要求跟随值，但跟随值为空”的对象。
+- `Indexed` 只接收已有频率映射的索引。`Explicit` 在转义索引后要求完整的 24 位值，写回时由变体派生转义码。即使频率相等，`SamplingFrequency::explicit(48_000)?` 与 `Indexed(KnownFrequencyIndex::F48000)` 仍能按各自形式回写。`Reserved` 只能保留该语法允许的原始码。
+- 主配置用 `sampling_frequency`，分层扩展由 `HierarchicalExtension` 携带频率，同步扩展用 `Option<SamplingFrequency>` 表达是否声明。查看声明用 `declared_hz()`，显式零得到 `Some(0)`，保留码得到 `None`。取得输出时钟用 `AudioSpecificConfig::output_sample_rate()`，缺乏有效扩展频率时不能拿核心频率顶替已声明的扩展。
+- [ADTS](../../codec/aac/src/adts.rs) 的头部只接受 `KnownFrequencyIndex`。从 ASC 转换时用 `as_indexed()` 精确匹配已有频率，不取最近值。目标无法表示的声明在写出前拒绝。
 
 **怎样选抽象。** 固定码点优先用现有枚举与值表。若要引入 `WireCode`，应由一份定义同时约束正反转换、未知码策略和表项。成组语法可用局部 `FieldGroup` 绑定不同职责的强类型句柄。普通读取直接返回值，跨操作确需保留来源时才考虑 `ReadValue<T, M>`，其中 `T` 为业务值，`M` 为可省略的来源标记。上述名称均为可选设计。先在不同语法上验证共同的失败语义与成本，禁止要求协议作者手写一份与解析流程平行的关系描述程序。
 
@@ -435,14 +440,18 @@ enum SamplingFrequency {
 
 **无状态选择。** 纯计算由领域函数一次完成。成功时可用 `Resolved<T, S>` 表示值 `T` 与实际来源 `S`。如结果可能未知、冲突或不适用，另用带原因的结果表达，禁止填入默认成功值。无需把领域判断写成通用表达式语言。
 
-例如 [MP4 Fragment](../../adapters/mp4/src/fragment.rs) 中的样本时长可由以下操作返回。这里演示接口形状，实际实现保留该模块的严格播放和容错索引两种策略。
+例如 [MP4 Fragment](../../adapters/mp4/src/fragment.rs) 在计算样本布局时直接选出 `SampleDuration`。每个 `traf` 先确定继承值，每个样本再按自身声明覆盖。用 `ticks()` 取本轨时基下的时长。
 
 ```text
-SampleDuration.resolve(sample.duration, tfhd.default_duration, trex.default_duration)
-  → Known(ticks, Sample | Fragment | Track) 或 Unknown(reason)
+trun 样本显式声明      → Sample(ticks)
+否则 tfhd 有默认值     → Fragment(ticks)
+否则有同轨 trex       → Track { trex, ticks }
+其余                  → Missing
 ```
 
-- 样本显式为 `0` 时，选择阶段仍认定来自样本，合法性由相应校验判断。样本缺席、片段和轨道都为 `1024` 时，来源为片段。全部缺席则不能推算下一 DTS。真实使用时将来源角色绑定到对应的样本、片段或轨道声明实例。
+- 样本显式为 `0` 时，选择阶段仍认定来自样本，合法性由相应校验判断。样本时长缺席、片段和轨道都为 `1024` 时，来源为片段。全部缺席则不能推算下一 DTS。
+- 需要留证时，严格播放用 `resolve_moof_samples_with_durations`，容错索引用 `index_fragment_with_durations`。回调按语法顺序收到参与布局的选中样本的 `DurationBinding` 和借用的 `FragmentRowResult`。用 `moof_offset` 和筛选、DTS 排序前的零基 `traf/run/sample` 定位原行，`trex` 是传入的 `all_trex` 切片下标。跨调用保存时由调用者同时绑定输入身份与初始化版本，按预算保留所需行。
+- 严格路径报告首个失败行后停止，整次成功才提交解码时钟。容错路径可继续报告后续失败行。行成功只证明局部布局成功，若在解码或布局前置校验中止则没有对应行。
 - 下一个样本的字节起点和解码时钟分别推进。缺时长不抹掉可定位的字节，缺偏移也不抹掉已知时间。出现独立锚点后各自恢复，不能跨缺口猜测。
 
 **有状态选择。** 持有配置的模块维护以下三个对象。可用变化点和连续使用区间压缩存储，不必给每帧复制一份配置。
@@ -542,7 +551,9 @@ SampleDuration.resolve(sample.duration, tfhd.default_duration, trex.default_dura
 
 **如何处理没有同名节点的定义。** 首先查看声明和执行点。已有语法承载时，指出对应的子结构、实例或组合操作，用测试从结果反查它。纯缓存、内部索引等没有线上语法的成员应能说明不适用的原因。若声明承诺保留某个子元素，实际却直接跳过、只留父范围或拒绝该输入，必须核对适用标准，修复实现或更正声明。暂未支持时明确受限的对象和行为，不能把未解释的内容计为已覆盖。核对依据优先放在原类型、操作和测试里，不要求另建手工字段清单。
 
-**审计方式。** [主线源码扫描](https://github.com/Leonezz/media-server/blob/50c3f0c744081556e987e36c67d883dd79f29398/wire/macros/src/coverage.rs)可以看到未启用的显式声明，却无法穷尽外层宏生成项。派生校验能核对参加编译的产物，却不证明运行时可达。结合适用的默认、最小和可选特性构建，检查宏展开所得定义与调用点，再用成功、拒绝、截断和裁剪输入检查实例。新增生成器时为生成项直接断言键、出处和含义。测试中未见节点的项要核对分支、委托、合成或缺失原因，不以“每个字段键都必须生成同名节点”作为门禁。
+**审计方式。** [源码审计](../../wire/macros/src/coverage.rs)与[派生宏](../../wire/macros/src/lib.rs)共用定义键、摘要和来源校验。源码统计和包内跨结构查重只覆盖显式声明，包括未启用的可选模块。派生宏逐个检查参与编译的结构，包括外层宏生成项。新增生成器时逐项核对稳定键、出处和含义。批量声明可同时为测试提供原始字段名和说明，与实际字段句柄及 `SCHEMA` 对照。
+
+结合适用的默认、最小和可选特性构建，检查宏展开所得定义与调用点，再用成功、拒绝、截断和裁剪输入检查实例。测试中未见节点的项要核对分支、委托、合成或缺失原因，不以“每个字段键都必须生成同名节点”作为门禁。
 
 以下为带主线语义扩展时的核查入口，按改动范围选用。检查输出中实际运行的测试名和数量，过滤后运行零项不算通过。新增语法仍需在所属 crate 中添加针对自己的用例。
 
@@ -551,7 +562,8 @@ cargo test -p wire-macros --lib schema_ids_are_unique -- --nocapture
 cargo test -p wire-codec --lib
 cargo test -p codec-h264 --lib avcc::tests
 cargo test -p flv-formats --lib
-cargo test -p codec-hevc --features decode --lib decision_fields_retain
+cargo test -p codec-hevc --features decode --lib decision_fields_retain -- --nocapture
+cargo test -p codec-vvc --lib constraint_fields_retain -- --nocapture
 ```
 
 **评审结论**应说明定义和决策归哪个模块、哪一步产生了可核对的事实、关掉采集后行为是否一致、哪些问题仍无法回答。局部功能优先使用局部类型。只有不同场景共享输入、约束、失败语义和状态寿命时才下沉公共原语，并由不同调用方的测试证明。接入相同种类的新协议时，通用查询和展示层应能沿已有关系回答问题，无需新增一套协议解释分支。

@@ -26,16 +26,17 @@ pub use bit_cursor::{
     OwnedRbspBitReader, RbspBitCursor, TracedBitSource, decode_rbsp, inspect_rbsp,
     inspect_rbsp_prefix,
 };
-pub use byte_cursor::{ByteCursor, InspectByteReader};
+pub use byte_cursor::{ByteCursor, InspectByteReader, LengthPrefix};
 pub use options::{
     DEFAULT_TABLE_INLINE_LIMIT, InspectFocus, InspectOptions, TableSelection, TableWindow,
 };
 pub use text_cursor::{DelimitedFields, InspectTextReader, PlainTextReader, TextCursor};
 pub use tree::{
     BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, Coverage, DisplayHint,
-    FieldDescriptor, FieldRole, FieldSpec, Graft, GraftError, InspectLabel, InspectReport, NodeId,
-    NodeStatus, PendingNode, ScopeSpec, ScopeTarget, StructSchema, SyntaxAttachment,
-    SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, subslice_byte_range,
+    FieldDescriptor, FieldRole, FieldSpec, Graft, GraftError, InspectLabel, InspectReport,
+    LengthBound, NodeId, NodeStatus, PayloadProgress, PendingNode, ScopeSpec, ScopeTarget,
+    StructSchema, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
+    subslice_byte_range,
 };
 
 /// Unified byte-framed decode & on-demand syntax-tree inspection contract.

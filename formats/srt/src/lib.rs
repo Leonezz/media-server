@@ -27,14 +27,14 @@ pub use km::{
 };
 pub use packet::{SrtControlPacket, SrtDataPacket, SrtPacket};
 pub use seq::{MSG_MASK, MsgNumber, SEQ_HALF, SEQ_MASK, SeqNumber, seq_cmp, seq_diff};
-pub use streamid::{STREAM_ID_PREFIX, SrtStreamId, SrtStreamMode};
+pub use streamid::{STREAM_ID_PREFIX, SrtStreamExtension, SrtStreamId, SrtStreamMode};
 
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use bytes::{Bytes, BytesMut};
-    use wire_codec::{ByteWriter, WireDecode, WireEncode, WireInspect};
+    use wire_codec::{ByteWriter, TextInspect, WireDecode, WireEncode, WireInspect};
 
     use super::*;
 
@@ -147,6 +147,22 @@ mod tests {
 
         let report = SrtPacket::inspect_bytes(bytes.clone());
         assert_eq!(report.parsed.unwrap(), hs);
+        let attachment = report
+            .tree
+            .attachments
+            .iter()
+            .find(|a| a.label == "redacted_stream_id")
+            .unwrap();
+        let token = attachment
+            .tree
+            .find_by_path("srt_stream_id.parameter[2].session_id")
+            .unwrap();
+        assert_eq!(&sid_text[token.span.byte_range()], "PRIVATE_TOKEN");
+        assert!(
+            attachment.bytes[token.span.byte_range()]
+                .iter()
+                .all(|b| *b == b'*')
+        );
         let debug_tree = format!("{:?}", report.tree);
         assert!(!debug_tree.contains("PRIVATE_TOKEN"));
         assert!(!debug_tree.contains("aabb"));
@@ -183,6 +199,114 @@ mod tests {
         assert!(matches!(err, SrtFormatError::IncompleteNakRange));
         let report = SrtPacket::inspect_bytes(truncated);
         assert!(report.parsed.is_err());
+    }
+
+    #[test]
+    fn streamid_tree_pins_duplicate_keys_and_redacts_sensitive_tokens() {
+        let text = "  #!::r=/live/cam,m=publish,s=PRIVATE,x=OPAQUE  ";
+        let report = SrtStreamId::inspect_text(text);
+        let sid = report.parsed.unwrap();
+        assert_eq!(sid, SrtStreamId::parse(text).unwrap());
+        assert_eq!(sid.extensions[0].value(), "OPAQUE");
+        assert_eq!(
+            SrtStreamId::parse(&sid.format_access_control()).unwrap(),
+            sid
+        );
+        let token = report
+            .tree
+            .find_by_path("srt_stream_id.parameter[2].session_id")
+            .unwrap();
+        assert_eq!(&text[token.span.byte_range()], "PRIVATE");
+        assert_eq!(
+            report.tree.node_at_bit(token.span.start),
+            wire_codec::BitHit::Node(token.id)
+        );
+        let debug = format!("{:?}", report.tree);
+        assert!(!debug.contains("PRIVATE") && !debug.contains("OPAQUE"));
+        let text = "#!::r=a/b,r=c/d";
+        let duplicate = SrtStreamId::inspect_text(text);
+        assert!(matches!(
+            duplicate.parsed,
+            Err(SrtFormatError::DuplicateStreamIdKey)
+        ));
+        let key = duplicate
+            .tree
+            .find_by_path("srt_stream_id.parameter[1].key")
+            .unwrap();
+        assert_eq!(key.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(key.span.byte_range(), 10..11);
+        for end in 0..=text.len() {
+            assert_eq!(
+                SrtStreamId::parse(&text[..end]).ok(),
+                SrtStreamId::inspect_text(&text[..end]).parsed.ok()
+            );
+        }
+    }
+
+    #[test]
+    fn streamid_formatter_omits_the_default_mode_only_when_it_would_overflow() {
+        let prefix = "#!::r=live/cam,u=viewer,s=token,h=edge,x=直播,trace=";
+        let explicit_limit = MAX_STREAM_ID_BYTES - ",m=request".len();
+        for len in [explicit_limit, explicit_limit + 1, MAX_STREAM_ID_BYTES] {
+            let raw = format!("{prefix}{}", "a".repeat(len - prefix.len()));
+            let sid = SrtStreamId::parse(&raw).unwrap();
+            assert_eq!(sid.mode, SrtStreamMode::Request);
+            let formatted = sid.format_access_control();
+            assert!(formatted.len() <= MAX_STREAM_ID_BYTES);
+            assert_eq!(formatted.contains(",m=request"), len == explicit_limit);
+            assert_eq!(SrtStreamId::parse(&formatted).unwrap(), sid);
+            assert_eq!(SrtStreamId::inspect_text(&formatted).parsed.unwrap(), sid);
+
+            let extension = HsExtension::StreamId(RedactedStreamId(formatted));
+            let mut bytes = BytesMut::new();
+            extension.encode(&mut ByteWriter::new(&mut bytes)).unwrap();
+            let mut reader = wire_codec::ByteReader::new(bytes.freeze());
+            assert_eq!(HsExtension::decode_wire(&mut reader).unwrap(), extension);
+        }
+    }
+
+    #[test]
+    fn streamid_explicit_modes_and_plain_paths_obey_the_same_byte_limit() {
+        for mode in ["request", "publish", "bidirectional"] {
+            let prefix = format!("#!::r=live/cam,m={mode},x=");
+            let raw = format!("{prefix}{}", "x".repeat(MAX_STREAM_ID_BYTES - prefix.len()));
+            assert_eq!(
+                SrtStreamId::parse(&raw).unwrap().format_access_control(),
+                raw
+            );
+            let long = format!("{raw}x");
+            for result in [
+                SrtStreamId::parse(&long),
+                SrtStreamId::inspect_text(&long).parsed,
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(SrtFormatError::StreamIdTooLong { len, limit })
+                        if len == long.len() && limit == MAX_STREAM_ID_BYTES
+                ));
+            }
+            let mut bytes = BytesMut::new();
+            let extension = HsExtension::StreamId(RedactedStreamId(long));
+            assert!(matches!(
+                extension.encode(&mut ByteWriter::new(&mut bytes)),
+                Err(SrtFormatError::StreamIdTooLong { .. })
+            ));
+            assert!(bytes.is_empty());
+        }
+
+        for plain in [
+            "a".repeat(MAX_STREAM_ID_BYTES),
+            "live/cam,x=private".to_owned(),
+            "/#!::live/cam,x=private".to_owned(),
+            "/ live/cam,x=private".to_owned(),
+        ] {
+            let sid = SrtStreamId::parse(&plain).unwrap();
+            assert_eq!(sid.format_access_control(), plain);
+            assert_eq!(
+                SrtStreamId::parse(&sid.format_access_control()).unwrap(),
+                sid
+            );
+        }
     }
 
     #[test]

@@ -2,10 +2,10 @@ use proc_macro2::{Ident, TokenStream};
 use quote::quote;
 use syn::{Error, Expr, LitStr, Meta, Path, Token, punctuated::Punctuated};
 
-use super::extract_str_lit;
+use super::{extract_str_lit, ungroup};
 
 fn path(expr: &Expr) -> syn::Result<Path> {
-    match expr {
+    match ungroup(expr) {
         Expr::Path(p) if p.qself.is_none() => Ok(p.path.clone()),
         _ => Err(Error::new_spanned(expr, "expected a Rust path")),
     }
@@ -158,6 +158,13 @@ impl References {
             || self.additional.iter().any(|(_, role, _)| inherited(role))
     }
 
+    fn clause_spec<'a>(&'a self, parent: Option<&'a Path>, loc: &LitStr) -> syn::Result<&'a Path> {
+        self.spec
+            .as_ref()
+            .or(parent)
+            .ok_or_else(|| Error::new_spanned(loc, "clause requires a field or container spec"))
+    }
+
     pub fn tokens(&self, parent: Option<&Path>, default_role: &str) -> syn::Result<TokenStream> {
         let default = Ident::new(default_role, proc_macro2::Span::call_site());
         let mut items = Vec::new();
@@ -176,9 +183,7 @@ impl References {
             push(spec, None, None);
         }
         for (kind, loc) in &self.direct {
-            let spec = self.spec.as_ref().or(parent).ok_or_else(|| {
-                Error::new_spanned(loc, "clause requires a field or container spec")
-            })?;
+            let spec = self.clause_spec(parent, loc)?;
             push(spec, kind.as_ref(), Some(loc));
         }
         for (spec, kind, loc) in &self.additional {
@@ -234,11 +239,6 @@ impl Metadata {
         Ok(true)
     }
 
-    #[cfg(test)]
-    pub(super) fn note(&self) -> Option<&str> {
-        self.note.as_deref()
-    }
-
     pub fn is_local(&self) -> bool {
         self.policy.as_ref().is_some_and(|p| p == "local")
     }
@@ -255,7 +255,72 @@ impl Metadata {
         }
     }
 
-    pub fn validate(&self, doc: Option<&str>, is_root: bool) -> syn::Result<()> {
+    /// Check the actual derive input, including declarations emitted by other
+    /// macros. Source inventory uses the same rules for disabled modules.
+    pub fn definition_problems(
+        &self,
+        doc: Option<&str>,
+        owner: Option<&Self>,
+    ) -> impl Iterator<Item = &'static str> {
+        // Keep the check narrow. Normative text may discuss receiver behaviour.
+        fn implementation_detail(text: &str) -> bool {
+            let lower = text.to_ascii_lowercase();
+            [
+                "yams",
+                "this parser",
+                "this reader",
+                "this decoder",
+                "this implementation",
+                "parser accepts",
+                "parser stores",
+                "implementation grouping",
+            ]
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+        }
+
+        let standard = !self.is_local();
+        let source = match owner {
+            Some(owner) => (
+                self.field_source(owner).is_none(),
+                "requires a direct or inherited source, or an explicit local definition",
+            ),
+            None => (
+                standard && self.refs.is_empty(),
+                "requires a source or an explicit local definition",
+            ),
+        };
+        [
+            (
+                doc.map_or(owner.is_some(), |s| s.trim().is_empty()),
+                "requires a nonempty summary",
+            ),
+            (
+                doc.is_some_and(|s| s.contains('§')),
+                "embeds its citation in its summary",
+            ),
+            (
+                standard && doc.is_some_and(implementation_detail),
+                "describes implementation behavior in its summary",
+            ),
+            (
+                standard && self.note.as_deref().is_some_and(implementation_detail),
+                "describes implementation behavior in its note",
+            ),
+            source,
+        ]
+        .into_iter()
+        .filter_map(|(invalid, message)| invalid.then_some(message))
+    }
+
+    pub fn validate(&self, doc: Option<&str>, owner: Option<&Self>) -> syn::Result<()> {
+        // Every direct clause uses the same default document. The source
+        // inventory does not emit tokens, so resolve it here as well.
+        if let Some((_, loc)) = self.refs.direct.first() {
+            self.refs
+                .clause_spec(owner.and_then(|m| m.refs.spec.as_ref()), loc)?;
+        }
+        let is_root = owner.is_none();
         if is_root && let Some(quantity) = &self.quantity {
             return Err(Error::new_spanned(
                 quantity,
