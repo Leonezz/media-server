@@ -30,6 +30,8 @@ use mp4_formats::{
 use tokio_util::bytes::Bytes;
 use wire_codec::{SyntaxValue, WireDecode, WireEncode};
 
+#[path = "mp4_track_inventory/av2_description.rs"]
+mod av2_description;
 #[path = "mp4_track_inventory/av2_export.rs"]
 mod av2_export;
 #[path = "mp4_track_inventory/av2_groups.rs"]

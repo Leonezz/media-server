@@ -250,6 +250,8 @@ pub(super) fn classify(
                 Local::Av2(Arc::new(super::av2::Description {
                     config: config.clone(),
                     pixi: pixi.clone(),
+                    width: visual.width,
+                    height: visual.height,
                 }))
             });
             return (codec, Admission::File(result));

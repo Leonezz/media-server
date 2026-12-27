@@ -108,6 +108,7 @@ pub(super) fn issue(
                 | "MP4_UNSUPPORTED_TRACKS"
                 | "MP4_MISSING_INIT"
                 | "MP4_EAC3_PARTIAL_SAMPLE"
+                | "MP4_FTYP_BUDGET"
                 | "MP4_AV2_UNRESOLVED"
         ) {
             DiagnosticSeverity::Warning
@@ -277,6 +278,9 @@ struct PendingSample {
 pub struct Mp4Stream {
     indexer: Mp4Indexer,
     stream: Option<PacketId>,
+    // Only the latest explicit ftyp scopes the following initialization.
+    // Check it once, when an AV2 entry actually needs its brand.
+    pending_ftyp: Option<(PacketId, Range<usize>)>,
     init: Option<PacketId>,
     epoch: Option<u64>,
     defaults: HashMap<u32, TrackFragmentDefaults>,
@@ -308,6 +312,7 @@ impl Mp4Stream {
         *self = Self {
             epoch,
             stream: self.stream,
+            pending_ftyp: self.pending_ftyp.take(),
             ..Self::default()
         };
         let inventory = match Moov::read(payload.clone()) {
@@ -356,6 +361,11 @@ impl Mp4Stream {
             for (slot, extent) in item.entries.into_iter().enumerate() {
                 let index = slot as u32 + 1;
                 let entry = trak.and_then(|t| t.mdia.minf.stbl.stsd.entries.get(slot));
+                if entry.is_some_and(super::av2::uses_av2)
+                    && let Some((packet, payload)) = self.pending_ftyp.take()
+                {
+                    super::av2::check_brand(draft, bytes, packet, payload)?;
+                }
                 let (codec, admission) = description::classify(
                     &extent,
                     entry,
@@ -898,6 +908,10 @@ impl Mp4Stream {
         }
         let payload = || bytes.slice_bytes(range.start + header.header_size as usize..range.end);
         match header.box_type {
+            FourCC::FTYP => {
+                self.pending_ftyp =
+                    Some((packet, range.start + header.header_size as usize..range.end));
+            }
             FourCC::MOOV => {
                 self.finish(draft, bytes, observer)?;
                 self.open(draft, bytes, packet, payload()?, epoch)?;
@@ -1422,6 +1436,16 @@ pub(super) fn index_file(
         ..Default::default()
     };
     if let Some(init) = first_init {
+        if let Some(i) = boxes[..init.0 as usize]
+            .iter()
+            .rposition(|b| b.box_type == FourCC::FTYP)
+        {
+            let loc = &boxes[i];
+            input.pending_ftyp = Some((
+                PacketId(i as u32),
+                loc.payload_start as usize..loc.end as usize,
+            ));
+        }
         input.index_box(draft, bytes, init, None, observer)?;
     }
     let first_orphan = first_init.and_then(|init| {
@@ -1447,8 +1471,10 @@ pub(super) fn index_file(
         if first_init.is_some_and(|id| {
             packet > id
                 || (loc.box_type == FourCC::MDAT && first_orphan.is_none_or(|orphan| i < orphan))
-        }) && matches!(loc.box_type, FourCC::MOOV | FourCC::MOOF | FourCC::MDAT)
-        {
+        }) && matches!(
+            loc.box_type,
+            FourCC::FTYP | FourCC::MOOV | FourCC::MOOF | FourCC::MDAT
+        ) {
             input.index_box(draft, bytes, packet, None, observer)?;
         } else {
             // The scan already established the extent. Do not give a

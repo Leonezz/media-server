@@ -1,6 +1,6 @@
-//! AV2-ISOBMFF §§3.2–3.3. One sample provides a TU boundary. The stored
+//! AV2-ISOBMFF §§3.1–3.3. One sample provides a TU boundary. The stored
 //! bytes have no temporal delimiter, and any external OBUs live in stsd.
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 use codec_av2::{
     assembly::{Av2LocatedObu, Av2TemporalAssembler},
@@ -10,15 +10,64 @@ use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{InterpretedSample, SampleInterpreter},
     errors::Mp4AdapterError,
+    track::validate_av2_sample_dimensions,
 };
-use mp4_formats::boxes::{Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample};
-use wire_codec::WireDecodeWith;
+use mp4_formats::{
+    boxes::{
+        Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind, FileTypeBox,
+        SampleEntry,
+    },
+    fourcc::FourCC,
+};
+use wire_codec::{WireDecode, WireDecodeWith};
 
 use super::{Captured, Mp4Record, Track, inventory, span_in};
 use crate::{
-    AnalyzerError, AnalyzerResult, FrameId, FrameKind, MediaFrame, SnapshotVec, SubUnit, SubUnitId,
-    SubUnitKind, codecs, ingest::IngestDraft, targets, units,
+    AnalyzerError, AnalyzerResult, ByteSource, FrameId, FrameKind, MediaFrame, PacketId,
+    SnapshotVec, SubUnit, SubUnitId, SubUnitKind, codecs, ingest::IngestDraft, targets, units,
 };
+
+pub(super) fn uses_av2(entry: &SampleEntry) -> bool {
+    // A damaged sample entry can still have an unambiguous stsd FourCC.
+    let format = match entry {
+        SampleEntry::Encrypted { sinf, .. } => sinf.frma.data_format,
+        _ => entry.format(),
+    };
+    Av2SampleEntryKind::from_fourcc(format).is_some()
+}
+
+/// AV2-ISOBMFF §3.1 covers both entry flavours, including protected
+/// tracks. A file-level conformance issue leaves every record inspectable.
+pub(super) fn check_brand(
+    draft: &mut IngestDraft,
+    bytes: &ByteSource,
+    packet: PacketId,
+    payload: Range<usize>,
+) -> AnalyzerResult<()> {
+    // Bound enumeration and any cross-chunk copy. Exceeding the inspection
+    // budget gives no evidence that the file omits a particular brand.
+    const MAX_FTYP_BYTES: usize = 1024 * 1024;
+    let (code, detail) = if payload.len() > MAX_FTYP_BYTES {
+        (
+            "MP4_FTYP_BUDGET",
+            format!(
+                "ftyp payload of {} bytes exceeds the {MAX_FTYP_BYTES}-byte AV2 inspection budget",
+                payload.len()
+            ),
+        )
+    } else {
+        match FileTypeBox::decode_exact(bytes.slice_bytes(payload)?) {
+            Ok(brands) if brands.has_compatible_brand(FourCC::AV02) => return Ok(()),
+            Ok(_) => (
+                "MP4_AV2_BRAND",
+                Mp4AdapterError::MissingAv2Brand.to_string(),
+            ),
+            Err(error) => ("MP4_INVALID_FTYP", inventory::reason(&error)),
+        }
+    };
+    inventory::issue(draft, packet, None, code, detail);
+    Ok(())
+}
 
 /// A conservative playback decision does not prove a container sync flag wrong.
 pub(super) fn known_access(draft: &IngestDraft, id: FrameId) -> bool {
@@ -46,6 +95,8 @@ pub(super) fn known_access(draft: &IngestDraft, id: FrameId) -> bool {
 pub(super) struct Description {
     pub config: Av2CodecConfiguration,
     pub pixi: Option<Av2PixelInformationBox>,
+    pub width: u16,
+    pub height: u16,
 }
 
 enum Resolver {
@@ -350,6 +401,13 @@ impl Track {
                     sample.damaged = true;
                     failure = Some(error.to_string());
                     tu = None;
+                }
+                if let Some(unit) = &tu {
+                    // A file-only colour description cannot suppress the
+                    // same cropped-picture check used by SampleInterpreter.
+                    visual_error = validate_av2_sample_dimensions(unit, desc.width, desc.height)
+                        .err()
+                        .map(Box::new);
                 }
                 tu
             }
