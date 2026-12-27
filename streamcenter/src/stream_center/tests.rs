@@ -395,7 +395,7 @@ async fn stream_errors_and_start_event_only_expose_the_publication_id() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut center = StreamCenter::new();
     let id = source_id("PRIVATE");
     let publisher = local_publish(&mut center, &id);
@@ -507,7 +507,7 @@ async fn only_full_cleanup_queues_report_the_aborted_generation() {
         .with_max_level(tracing::Level::ERROR)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let id = source_id("PRIVATE");
 
     for queue in ["registry", "source"] {
@@ -770,6 +770,42 @@ async fn publication_cancellation_before_delivery_and_after_reply_releases_the_n
 }
 
 #[tokio::test]
+async fn shutdown_reports_one_terminal_event_even_with_an_overflowing_consumer() {
+    use media_event_dispatch::Dispatch;
+    use media_events::{EventKind, MediaEvent};
+    let mut events = Dispatch::new();
+    let (slow, _blocked) = mpsc::channel(1);
+    let (fast, mut inbox) = mpsc::channel(4);
+    let loss = events.register([EventKind::Publication], slow);
+    let healthy = events.register([EventKind::Publication], fast);
+    let mut center = StreamCenter::new().with_media_events(events.into_reporter());
+    let publication = local_publish(&mut center, &source_id("draining"));
+    let key = publication.key().clone();
+    center.shutdown().await.unwrap();
+    assert!(
+        matches!(&*inbox.try_recv().unwrap(), MediaEvent::Published { key: k, .. } if *k == key)
+    );
+    assert_eq!(
+        *inbox.try_recv().unwrap(),
+        MediaEvent::Closing {
+            catalog_revision: StateRevision(2),
+            key: key.clone()
+        }
+    );
+    assert_eq!(
+        *inbox.try_recv().unwrap(),
+        MediaEvent::Unpublished {
+            catalog_revision: StateRevision(3),
+            key,
+            reason: PublicationEnd::Shutdown
+        }
+    );
+    assert!(inbox.is_empty());
+    assert_eq!(loss.pending(), 2);
+    assert_eq!(healthy.pending(), 0);
+}
+
+#[tokio::test]
 async fn registry_drop_does_not_confirm_publication_release() {
     let mut center = StreamCenter::new();
     let publisher = local_publish(&mut center, &source_id("disconnected"));
@@ -783,8 +819,14 @@ async fn registry_drop_does_not_confirm_publication_release() {
 #[tokio::test]
 async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name() {
     let id = source_id("aborted");
-    let mut center = StreamCenter::new();
+    let mut dispatch = media_event_dispatch::Dispatch::new();
+    let (tx, mut events) = mpsc::channel(8);
+    let loss = dispatch.register([media_events::EventKind::Publication], tx);
+    let mut center = StreamCenter::new().with_media_events(dispatch.into_reporter());
     let publisher = local_publish(&mut center, &id);
+    assert!(
+        matches!(&*events.try_recv().unwrap(), media_events::MediaEvent::Published { key, .. } if key == publisher.key())
+    );
     let rx = local_subscribe(&mut center, &id);
     let mut sub = rx.await.unwrap().unwrap();
     let mut polling = local_subscribe(&mut center, &id).await.unwrap().unwrap();
@@ -793,6 +835,16 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     assert!(joined.is_err());
     let err = center.finish_source(joined, false).unwrap_err();
     assert!(matches!(err, StreamCenterError::SourceTask(_)));
+    assert_eq!(
+        *events.try_recv().unwrap(),
+        media_events::MediaEvent::Unpublished {
+            catalog_revision: StateRevision(2),
+            key: publisher.key().clone(),
+            reason: PublicationEnd::SourceFailed,
+        }
+    );
+    assert!(events.is_empty());
+    assert_eq!(loss.pending(), 0);
     assert_eq!(err.reason().code(), "task.cancelled");
     assert!(
         yams_diagnostics::find_source::<JoinError>(&err)
@@ -951,7 +1003,7 @@ async fn shutdown_preserves_the_first_source_failure_and_logs_only_the_secondary
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut center = StreamCenter::new();
     center
         .sources
@@ -1144,7 +1196,7 @@ async fn slow_subscriber_eviction_and_normal_disconnect_emit_distinct_events() {
         .await
         .unwrap();
 
-    let events_for = |kind: &str, sub_id: crate::events::SubscriptionId| {
+    let events_for = |kind: &str, sub_id: stream_types::SubscriptionId| {
         let id = sub_id.to_string();
         hub.read_events(&EventQuery::default())
             .events
@@ -1421,11 +1473,19 @@ async fn a_late_cleanup_command_holds_the_last_quota_until_close_is_confirmed() 
     let late_stop = center.event_receiver.try_recv().unwrap();
 
     // The source retires before either queued cleanup reaches it.
-    center.streams.get_mut(&id).unwrap().stop(None);
+    let source = center.streams.get_mut(&id).unwrap();
+    source.stop(
+        None,
+        &center.events,
+        &mut center.catalog_revision,
+        &center.source_keys[&source.task_id],
+    );
     let joined = center.sources.join_next_with_id().await.unwrap();
     center.finish_source(joined, false).unwrap();
-    assert_eq!(center.publications.available_permits(), 0);
-    assert_eq!(center.subscriptions.available_permits(), 0);
+    assert!(center.publications().unwrap().0.value.is_empty());
+    let capacity = center.capacity();
+    assert_eq!(capacity.publications.available, 0);
+    assert_eq!(capacity.subscriptions.available, 0);
     assert!(futures::poll!(&mut stop).is_pending());
     assert!(futures::poll!(&mut unsubscribe).is_pending());
 
@@ -1438,4 +1498,151 @@ async fn a_late_cleanup_command_holds_the_last_quota_until_close_is_confirmed() 
     let viewer = local_subscribe(&mut center, &id).await.unwrap().unwrap();
     assert_eq!(viewer.publication(), replacement.key());
     center.shutdown().await.unwrap();
+}
+
+/// Drive exactly one already-admitted read through the real registry FIFO.
+async fn process_read<T>(center: &mut StreamCenter, request: impl Future<Output = T>) -> T {
+    let mut request = std::pin::pin!(request);
+    assert!(futures::poll!(&mut request).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    request.await
+}
+
+#[tokio::test]
+async fn directory_is_independent_of_source_admission_and_drain_does_not_reopen_it() {
+    let mut center = StreamCenter::new();
+    let reader = center.handle().reader();
+    let id = source_id("draining");
+    let publisher = local_publish(&mut center, &id);
+    let key = publisher.key();
+    let frame = make_vframe(17, true, "low").with_video_layer(None);
+    let pending = publisher.reserve(&frame).await.unwrap();
+    let stream = center.streams.get_mut(&id).unwrap();
+    let saturated = stream
+        .ordinary
+        .clone()
+        .try_acquire_many_owned(center.limits.source_requests as u32)
+        .unwrap();
+
+    let live = process_read(&mut center, reader.publications())
+        .await
+        .unwrap();
+    assert_eq!(live.revision, StateRevision(1));
+    assert_eq!(live.value[0].phase, PublicationPhase::Active);
+    assert_eq!(live.value[0].source.revision, StateRevision(0));
+    assert!(matches!(
+        process_read(&mut center, reader.subscriptions(key)).await,
+        Err(StreamCenterError::Busy)
+    ));
+    drop(saturated);
+    let source = center.streams.get_mut(&id).unwrap();
+    source.stop(None, &center.events, &mut center.catalog_revision, key);
+    let closing = process_read(&mut center, reader.publication(key))
+        .await
+        .unwrap();
+    assert_eq!(closing.revision, StateRevision(2));
+    assert_eq!(closing.value.phase, PublicationPhase::Closing);
+    assert!(matches!(
+        process_read(&mut center, reader.subscriptions(key)).await,
+        Err(StreamCenterError::StreamNotFound(_))
+    ));
+
+    pending.send(frame).unwrap();
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    let tail = process_read(&mut center, reader.publication(key))
+        .await
+        .unwrap();
+    assert_eq!(tail.revision, closing.revision);
+    assert_eq!(tail.value.phase, PublicationPhase::Closing);
+    assert_eq!(tail.value.source.revision, StateRevision(1));
+    assert!(tail.value.source.value.tracks.video_key.is_some());
+    center.finish_source(joined, false).unwrap();
+    let ended = process_read(&mut center, reader.publications())
+        .await
+        .unwrap();
+    assert_eq!(ended.revision, StateRevision(3));
+    assert!(ended.value.is_empty());
+    assert!(matches!(
+        process_read(&mut center, reader.publication(key)).await,
+        Err(StreamCenterError::StreamNotFound(_))
+    ));
+    center.shutdown().await.unwrap();
+    assert!(matches!(
+        reader.capacity().await,
+        Err(StreamCenterError::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn unread_snapshots_hold_reply_bytes_and_cancellation_returns_all_charges() {
+    let limits = CenterLimits {
+        reply_bytes: 32 * 1024,
+        ..Default::default()
+    };
+    let mut center = StreamCenter::with_limits(ObservabilityHub::noop(), limits).unwrap();
+    let reader = center.handle().reader();
+    let id = source_id("snapshot-budget");
+    let publisher = local_publish(&mut center, &id);
+    let sub = local_subscribe(&mut center, &id).await.unwrap().unwrap();
+    let mut unread = Box::pin(reader.publications());
+    assert!(futures::poll!(&mut unread).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert_eq!(center.reply_bytes.available_permits(), 4 * 1024);
+    assert!(matches!(
+        process_read(&mut center, reader.publication(publisher.key())).await,
+        Err(StreamCenterError::Busy)
+    ));
+    assert!(matches!(
+        process_read(&mut center, reader.subscriptions(publisher.key())).await,
+        Err(StreamCenterError::Busy)
+    ));
+    drop(unread);
+    assert_eq!(center.reply_bytes.available_permits(), limits.reply_bytes);
+    let mut cancelled = Box::pin(reader.publications());
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert_eq!(center.reply_bytes.available_permits(), limits.reply_bytes);
+    let subs = process_read(&mut center, reader.subscriptions(publisher.key()))
+        .await
+        .unwrap();
+    assert_eq!(subs.value[0].id, sub.id());
+    assert_eq!(center.reply_bytes.available_permits(), limits.reply_bytes);
+    assert_eq!(
+        process_read(&mut center, reader.publication(publisher.key()))
+            .await
+            .unwrap()
+            .value
+            .source
+            .revision,
+        subs.revision
+    );
+    center.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_rejects_queued_reads_and_releases_their_resources() {
+    let mut center = StreamCenter::new();
+    let reader = center.handle().reader();
+    let publisher = local_publish(&mut center, &source_id("shutdown"));
+    let mut all = Box::pin(reader.publications());
+    let mut one = Box::pin(reader.publication(publisher.key()));
+    let mut subs = Box::pin(reader.subscriptions(publisher.key()));
+    let mut capacity = Box::pin(reader.capacity());
+    assert!(futures::poll!(&mut all).is_pending());
+    assert!(futures::poll!(&mut one).is_pending());
+    assert!(futures::poll!(&mut subs).is_pending());
+    assert!(futures::poll!(&mut capacity).is_pending());
+    center.shutdown().await.unwrap();
+    assert!(matches!(all.await, Err(StreamCenterError::Closed)));
+    assert!(matches!(one.await, Err(StreamCenterError::Closed)));
+    assert!(matches!(subs.await, Err(StreamCenterError::Closed)));
+    assert!(matches!(capacity.await, Err(StreamCenterError::Closed)));
+    assert_eq!(
+        center.reply_bytes.available_permits(),
+        center.limits.reply_bytes
+    );
 }

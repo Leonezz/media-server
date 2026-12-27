@@ -362,11 +362,14 @@ fn field_lines(
     } else if let Some(problem) = tab.unit_problem(node.id) {
         lines.push(Line::styled(clean(problem), WARNING));
     }
-    if let Some((id, declared, left)) = tab.damaged_length()
+    if let Some((id, lengths)) = tab.damaged_length()
         && id == node.id
     {
         lines.push(Line::styled(
-            format!("Length {declared} B · {left} available"),
+            format!(
+                "Length {} B · {} available",
+                lengths.declared_bytes.value, lengths.available_bytes.value
+            ),
             WARNING,
         ));
     }

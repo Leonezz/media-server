@@ -24,9 +24,11 @@ use client_utils::{
         TapQosEvent, TapSampleSource, TapSignalingEvent, TapTransportKind, TapUnitId,
     },
 };
+use flv_formats::{file, header::FLVHeader, tag::flv_tag_header::FLVTagType};
 use httpflv_client::engine::FlvStreamDemuxConfig;
 use media_core::MediaFrame as StreamMediaFrame;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
+use wire_codec::{ByteWriter, WireEncode};
 use yams_diagnostics::{ContextError, Diagnostic, FailureCount, frame, log_failure};
 
 fn summarize_rtcp(direction: TapDir, payload: &[u8]) -> String {
@@ -90,14 +92,16 @@ struct Lineage {
 /// Only the small reconstructed FLV preamble changes as new tracks appear.
 #[derive(Default)]
 struct CaptureBytes {
-    flv_header: Option<[u8; 13]>,
+    flv_header: Option<FLVHeader>,
     frozen: ByteSourceBuilder,
     pending: BytesMut,
 }
 
 impl CaptureBytes {
     fn len(&self) -> usize {
-        self.flv_header.as_ref().map_or(0, |h| h.len()) + self.frozen.len() + self.pending.len()
+        self.flv_header.map_or(0, |_| file::MIN_PREAMBLE_LEN)
+            + self.frozen.len()
+            + self.pending.len()
     }
 
     fn append(&mut self, data: &[u8]) -> Range<usize> {
@@ -119,10 +123,13 @@ impl CaptureBytes {
         if !self.pending.is_empty() {
             self.frozen.push(self.pending.split().freeze());
         }
-        let header = self
-            .flv_header
-            .as_ref()
-            .map_or_else(Bytes::new, |h| Bytes::copy_from_slice(h));
+        let header = self.flv_header.map_or_else(Bytes::new, |h| {
+            let mut bytes = BytesMut::with_capacity(file::MIN_PREAMBLE_LEN);
+            let mut writer = ByteWriter::new(&mut bytes);
+            h.encode(&mut writer).expect("fixed-width FLV header");
+            writer.write_u32_be(0);
+            bytes.freeze()
+        });
         self.frozen.snapshot(name, header)
     }
 }
@@ -305,7 +312,7 @@ struct HttpProgress {
     body_offset: usize,
     /// Only a successful HTTP-FLV response is demuxed. Its header can straddle
     /// several HTTP records and carry an extended data_offset.
-    flv_header: Option<[u8; 9]>,
+    flv_header: Option<[u8; FLVHeader::LEN]>,
     media: Option<MediaResponse>,
 }
 
@@ -340,20 +347,21 @@ impl HttpProgress {
             let n = data.len().min(header.len() - start);
             header[start..start + n].copy_from_slice(&data[..n]);
         }
-        if self.body_offset < header.len() || &header[..3] != b"FLV" {
+        if self.body_offset < header.len() {
             return None;
         }
-        let data_offset = u32::from_be_bytes(header[5..9].try_into().ok()?);
-        if !(9..=FlvStreamDemuxConfig::default().max_header_data_offset).contains(&data_offset) {
+        let record = file::preamble(header).ok()??;
+        if record.prefix.data_offset() > FlvStreamDemuxConfig::default().max_header_data_offset {
             return None;
         }
-        // The demuxer drops data_offset bytes plus PreviousTagSize0. The
-        // reconstructed source always starts with 9 + 4 bytes. Map the suffix
-        // only, preserving offsets for packets completed in a later snapshot.
-        let preamble = data_offset as usize + 4;
+        // Only the suffix after the original preamble maps to the reconstructed
+        // source. Its synthetic header has no extension.
+        let preamble = record.wire_len();
+        let reconstructed = file::MIN_PREAMBLE_LEN;
         (self.body_offset > preamble).then(|| WireMediaMapping {
             wire_start: data_range.start + preamble.saturating_sub(start),
-            source: 13 + start.saturating_sub(preamble)..13 + (self.body_offset - preamble),
+            source: reconstructed + start.saturating_sub(preamble)
+                ..reconstructed + (self.body_offset - preamble),
         })
     }
 }
@@ -432,8 +440,8 @@ impl LiveSessionAccumulator {
         let origin = if format == analyzer_inputs::formats::FLV {
             // The HTTP client consumes the preamble. Reconstruct the standard nine-byte
             // header and PreviousTagSize0, updating the audio/video bits as tags arrive.
-            wire_buf.flv_header = Some(*b"FLV\x01\x00\x00\x00\x00\x09\x00\x00\x00\x00");
-            draft.container_header_range = Some(0..9);
+            wire_buf.flv_header = Some(FLVHeader::new(false, false));
+            draft.container_header_range = Some(0..FLVHeader::LEN);
             SessionOrigin::Reconstructed
         } else {
             SessionOrigin::LiveTransport
@@ -821,32 +829,34 @@ impl LiveSessionAccumulator {
 
     fn push_flv_tag(&mut self, ts_us: i64, tag: &Bytes) {
         let offset = self.wire_buf.len();
-        if let Err(err) = self.flv.push_tag(&mut self.draft, tag, offset) {
-            // Only successfully parsed whole tags belong to the reconstructed file.
-            if let Some(count) = self.flv_failures.record() {
-                log_failure!(
-                    WARN,
-                    "analyzer.index_flv",
-                    &err,
-                    err.diagnostic_or("flv.tag"),
-                    "Skipped unindexable FLV tag",
-                    count = count,
-                    offset = offset,
-                    bytes = tag.len()
-                );
+        let kind = match self.flv.push_tag(&mut self.draft, tag, offset) {
+            Ok(kind) => kind,
+            Err(err) => {
+                // Only successfully parsed whole tags belong to the reconstructed file.
+                if let Some(count) = self.flv_failures.record() {
+                    log_failure!(
+                        WARN,
+                        "analyzer.index_flv",
+                        &err,
+                        err.diagnostic_or("flv.tag"),
+                        "Skipped unindexable FLV tag",
+                        count = count,
+                        offset = offset,
+                        bytes = tag.len()
+                    );
+                }
+                return;
             }
-            return;
-        }
+        };
         let header = self
             .wire_buf
             .flv_header
             .as_mut()
             .expect("initialized FLV header");
-        header[4] |= match tag[0] & 0x1f {
-            8 => 4,
-            9 => 1,
-            _ => 0,
-        };
+        *header = FLVHeader::new(
+            header.has_audio() || kind == FLVTagType::Audio,
+            header.has_video() || kind == FLVTagType::Video,
+        );
         self.wire_buf.append(tag);
         self.wire_buf.pending.put_u32(tag.len() as u32);
         if let Some(packet) = self.draft.packets.last_mut() {
@@ -1804,7 +1814,7 @@ impl LiveSessionAccumulator {
                     flv_header: (self.format == analyzer_inputs::formats::FLV
                         && direction == TapDir::Rx
                         && status_code == Some(200))
-                    .then_some([0; 9]),
+                    .then_some([0; FLVHeader::LEN]),
                     ..HttpProgress::default()
                 };
                 let (kind, summary) = if direction == TapDir::Tx {
@@ -2155,10 +2165,17 @@ impl LiveSessionAccumulator {
         self.builder.snapshot_final(source, &mut self.draft)
     }
 
-    pub fn finish_if_changed(&mut self) -> analyzer_core::AnalyzerResult<Option<AnalysisSession>> {
-        let source = self.prepare_snapshot();
-        self.builder
-            .finish_diagnostics_if_changed(source, &mut self.draft)
+    pub(crate) fn snapshot_capture(
+        &mut self,
+        boundary: analyzer_core::CaptureBoundary,
+    ) -> analyzer_core::AnalyzerResult<AnalysisSession> {
+        self.draft.capture = Some(boundary);
+        if boundary.end.is_some() {
+            self.finish_http();
+            self.snapshot_final()
+        } else {
+            self.snapshot()
+        }
     }
 }
 
@@ -2175,6 +2192,29 @@ mod tests {
     };
 
     #[test]
+    fn reconstructed_flv_preamble_follows_accepted_tags_and_keeps_earlier_snapshots() {
+        let mut live = LiveSessionAccumulator::new("capture", analyzer_inputs::formats::FLV);
+        let snapshot = |live: &mut LiveSessionAccumulator| live.wire_buf.snapshot("capture");
+        let start = snapshot(&mut live);
+        // Legacy AAC raw packet and AVC sequence end, each without its file back-pointer.
+        let audio = Bytes::from_static(b"\x08\0\0\x03\0\0\x01\0\0\0\0\xaf\x01X");
+        let video = Bytes::from_static(b"\x09\0\0\x05\0\0\x02\0\0\0\0\x17\x02\0\0\0");
+        live.push_flv_tag(1, &audio);
+        let first = snapshot(&mut live);
+        live.push_flv_tag(2, &video);
+        let both = snapshot(&mut live);
+        for (source, flags, count) in [(start, 0, 0), (first, 4, 1), (both, 5, 2)] {
+            let mut expected = b"FLV\x01\0\0\0\0\x09\0\0\0\0".to_vec();
+            expected[4] = flags;
+            for tag in [&audio, &video].into_iter().take(count) {
+                expected.extend_from_slice(tag);
+                expected.extend_from_slice(&(tag.len() as u32).to_be_bytes());
+            }
+            assert_eq!(source.as_slice(), expected);
+        }
+    }
+
+    #[test]
     fn failed_indexes_are_sampled_per_capture_or_returned_to_the_recording_owner() {
         use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
         use yams_diagnostics::typed_causes;
@@ -2186,7 +2226,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let mut flv = LiveSessionAccumulator::new("PRIVATE", analyzer_inputs::formats::FLV);
         let original = flv.stats();
         for ts in 0..9 {

@@ -93,11 +93,15 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 ### YAMS Analyzer
 
-打开 `capture.flv`，检查实际收到的音视频。要跟着短片操作，请打开[原始列车样片](landing/media/analyzer/train-passage.mp4?raw=1)。录制或重新封装会改变记录号和字节偏移。
+打开 `capture.flv`，检查实际收到的音视频。想看 Analyzer 如何定位时序异常？我们改了测试用 FLV 文件中时间戳的一个字节。macOS、Windows 11 和 Ubuntu 都在记录 #464 检出了 50 毫秒的解码时间回退。片中的 Windows 版为测试构建。
 
-[![对照当前帧和参考帧中的列车挡风玻璃，点击观看 36 秒 Analyzer 短片](landing/media/analyzer/zh/preview.webp)](https://yams.zhuwenq.cc/#analyzer)
+| [三端实测，追查一个字节的改动 · 0:48](https://yams.zhuwenq.cc/#analyzer-three-platforms) | [从一个像素找到参考帧 · 0:36](https://yams.zhuwenq.cc/#analyzer-film) |
+| --- | --- |
+| [![观看三个系统定位到同一处时间回退](landing/media/analyzer/three-platforms.jpg)](https://yams.zhuwenq.cc/#analyzer-three-platforms) | [![对照当前帧和参考帧中的列车挡风玻璃](landing/media/analyzer/zh/preview.webp)](https://yams.zhuwenq.cc/#analyzer-film) |
 
-**[看 36 秒短片](https://yams.zhuwenq.cc/#analyzer)** · [查看五个分析视图](https://yams.zhuwenq.cc/#analyzer-reference) · [下载 Analyzer](https://yams.zhuwenq.cc/#download-analyzer) · [媒体素材](https://yams.zhuwenq.cc/#analyzer-press)
+[三端实测 MP4](landing/media/analyzer/three-platforms.mp4?raw=1) · [查看五个分析视图](https://yams.zhuwenq.cc/#analyzer-reference) · [下载 Analyzer](https://yams.zhuwenq.cc/#download-analyzer) · [媒体素材](https://yams.zhuwenq.cc/#analyzer-press)
+
+要跟着 **36 秒短片** 操作，请打开[原始列车样片](landing/media/analyzer/train-passage.mp4?raw=1)。录制或重新封装会改变记录号和字节偏移。
 
 1. 按 **G**，输入 **453** 并回车。按 **4** 进入视频视图，在引用图里选中 **#451**，对照两帧中挡风玻璃的位置。
 2. 按 **2** 查看时序。#451 先解码，显示时间却比 #453 晚约 67 毫秒。这是正常的 B 帧重排。
@@ -131,6 +135,8 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 原始样片包含 927 条记录和 6 个关键帧，诊断结果为零错误、零警告。导出片段从关键帧 #310 开始。想看看时间戳异常如何呈现，可以运行 `./yams-probe doctor --demo --format json`。内置测试样本故意让时间戳回退，报告中会出现 `DTS_ROLLBACK`。
 
+内置样本的记录 #11 还有一处独立的长度异常。运行 `./yams-probe inspect --demo --record 11 --layer frame --path nalu_length --explain --format json`，可以看到字段声明了 64 字节，样本正文只剩 4 字节。运行 `./yams-probe query framing --demo --declared-by 1`，可反查哪些样本使用了记录 #1 声明的长度字段宽度。
+
 可按记录检查[可用的分析能力](docs/reference.md#从命令行查询索引)。打包流程与下方的源码构建命令同时启用 `tui` 和 `deep-analysis`。旧版二进制请先用 `./yams-probe --help` 检查可用命令。源码构建时两个特性可以独立选择，只启用 `tui` 仍能浏览记录、检查语法和导出报告。
 
 ```sh
@@ -142,7 +148,7 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 在这份样片中，坐标 (326, 325) 的原始 Y 值为 80。音频命令读取记录 #452 第一个声道中序号为 512 的采样。
 
-[短片](landing/media/analyzer/zh/promo.mp4?raw=1)录自 macOS 上的 [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2)。12.012 秒的 H.264/AAC 样片及现场声节选自 [Benoît Prieur 拍摄的列车视频](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm)，采用 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)。
+[36 秒短片](landing/media/analyzer/zh/promo.mp4?raw=1)录自 macOS 上的 [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2)。12.012 秒的 H.264/AAC 样片及现场声节选自 [Benoît Prieur 拍摄的列车视频](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm)，采用 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)。
 
 ## 协议支持矩阵
 
@@ -161,7 +167,7 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 **Server 重新封装已编码的媒体帧，不做转码。** HLS 和 DASH 复用同一组 CMAF 分片。能否播放取决于目标协议、容器和播放器是否都支持源编码。以列车样片为例，HTTP-fMP4 可以保留 H.264 和 AAC 两轨。WHEP 音频使用 Opus，因此播放同一来源时只有视频。
 
-项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3 和 AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。[查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵)
+项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3 和 AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。VVC Annex B、AV2 OBU 和 AV2 IVF 文件支持逐单元检查，暂不支持画面预览和直播推拉。[查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵)
 
 ## 模块如何协作
 

@@ -1,5 +1,7 @@
 //! Stream and track identity from MSID, SSRC groups and simulcast declarations.
 
+use std::collections::HashMap;
+
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use sdp_formats::{
     attributes::extension::SdpAttributeExtension,
@@ -12,7 +14,11 @@ use webrtc_formats::sdp_extension::{
     rfc8853::Simulcast,
 };
 
-use super::{NegotiatedSimulcastLayer, NegotiatedTrack};
+use super::{
+    MAX_SIMULCAST_LAYERS, NegotiatedExtMap, NegotiatedSimulcastLayer, NegotiatedTrack,
+    NegotiatedVideoFec,
+};
+use crate::errors::{WebRtcProtoError, WebRtcProtoResult};
 
 pub(super) fn remote_msid_semantic(
     sdp: &Sdp,
@@ -100,16 +106,120 @@ pub(super) fn collect_tracks_msid_semantic(
     MsidSemantic::wms_from_msids(iter)
 }
 
+/// RFC 8853 §5.3.3: only the RIDs retained in the answer may transmit. A local
+/// WHIP offer has exactly one encoded source per slot, so collapsing several
+/// sources into one unlabelled stream or choosing between alternatives is unsafe.
+pub(super) fn apply_whip_simulcast_answer(
+    media: &SDPMediaDescription,
+    track: &mut NegotiatedTrack<RtpVideoCodec>,
+    fec: &mut Option<NegotiatedVideoFec>,
+    extensions: &NegotiatedExtMap,
+) -> WebRtcProtoResult<()> {
+    let mut recv = HashMap::new();
+    let mut simulcast = None;
+    for attr in &media.attributes {
+        if Rid::match_attribute(attr) {
+            let rid = Rid::try_from_attr(attr)?;
+            if rid.direction != RidDirection::Recv
+                || recv.len() >= track.rids.len()
+                || recv.insert(rid.id, rid.params).is_some()
+            {
+                return Err(WebRtcProtoError::Negotiation(
+                    "unexpected or duplicate WHIP answer RID".into(),
+                ));
+            }
+        } else if Simulcast::match_attribute(attr)
+            && simulcast.replace(Simulcast::try_from_attr(attr)?).is_some()
+        {
+            return Err(WebRtcProtoError::Negotiation(
+                "duplicate WHIP answer simulcast attribute".into(),
+            ));
+        }
+    }
+    if track.simulcast.is_none() && simulcast.is_none() {
+        return Ok(());
+    }
+    let Some(answer) = simulcast
+        .filter(|sc| sc.send.is_empty() && !sc.recv.is_empty() && sc.recv.len() == recv.len())
+    else {
+        return Err(WebRtcProtoError::Negotiation(
+            "WHIP simulcast requires matching receive slots and RIDs".into(),
+        ));
+    };
+    if extensions.rtp_stream_id.is_none() {
+        return Err(WebRtcProtoError::Negotiation(
+            "WHIP simulcast requires the RTP stream ID extension".into(),
+        ));
+    }
+
+    // The offer builder pairs each RID with its own SSRC and repair sources.
+    // Keep that identity even when the answer removes or reorders slots.
+    let mut offered = HashMap::new();
+    for (rid, layer) in track.rids.drain(..).zip(track.simulcast_layers.drain(..)) {
+        if rid.id != layer.rid || offered.insert(rid.id.clone(), (rid, layer)).is_some() {
+            return Err(WebRtcProtoError::Negotiation(
+                "ambiguous WHIP offer RID binding".into(),
+            ));
+        }
+    }
+    for slot in &answer.recv {
+        let [alt] = slot.alternatives.as_slice() else {
+            return Err(WebRtcProtoError::Negotiation(
+                "WHIP answer cannot combine offered streams as alternatives".into(),
+            ));
+        };
+        let (Some((rid, mut layer)), Some(params)) =
+            (offered.remove(&alt.rid), recv.remove(&alt.rid))
+        else {
+            return Err(WebRtcProtoError::Negotiation(
+                "WHIP answer slot must reference a unique offered and accepted RID".into(),
+            ));
+        };
+        if params.is_some() && params != rid.params {
+            return Err(WebRtcProtoError::Negotiation(
+                "WHIP cannot change restrictions on an encoded layer".into(),
+            ));
+        }
+        layer.paused = alt.paused;
+        if track.rtx.is_none() {
+            layer.rtx_ssrc = None;
+        }
+        if !matches!(fec, Some(NegotiatedVideoFec::FlexFec { .. })) {
+            layer.fec_ssrc = None;
+        }
+        track.rids.push(rid);
+        track.simulcast_layers.push(layer);
+    }
+    let mut active = track.simulcast_layers.iter().filter(|layer| !layer.paused);
+    let primary = active.clone().next().ok_or_else(|| {
+        WebRtcProtoError::Negotiation("WHIP cannot resume an entirely paused simulcast".into())
+    })?;
+    track.ssrc = primary.ssrc.ok_or_else(|| {
+        WebRtcProtoError::Negotiation("missing WHIP simulcast source SSRC".into())
+    })?;
+    track.rtx = track.rtx.and_then(|mut rtx| {
+        rtx.ssrc = active.find_map(|layer| layer.rtx_ssrc)?;
+        Some(rtx)
+    });
+    if let Some(NegotiatedVideoFec::FlexFec { ssrc, .. }) = fec {
+        *ssrc = primary.fec_ssrc.ok_or_else(|| {
+            WebRtcProtoError::Negotiation("missing WHIP simulcast repair SSRC".into())
+        })?;
+    }
+    track.simulcast = Some(answer.flipped());
+    Ok(())
+}
+
 pub(super) fn extract_simulcast_info(
     media: &SDPMediaDescription,
 ) -> (Vec<Rid>, Option<Simulcast>, Vec<NegotiatedSimulcastLayer>) {
-    let rids: Vec<Rid> = media
+    let mut rids: Vec<Rid> = media
         .attributes
         .iter()
         .filter_map(|a| Rid::try_from_attr(a).ok())
         .filter(|r| r.direction == RidDirection::Send)
         .collect();
-    let simulcast = media
+    let mut simulcast = media
         .attributes
         .iter()
         .find_map(|a| Simulcast::try_from_attr(a).ok());
@@ -138,9 +248,25 @@ pub(super) fn extract_simulcast_info(
         .unwrap_or_default();
 
     let mut layers = Vec::new();
-    if let Some(ref sc) = simulcast {
-        for (idx, alt) in sc.primary_send_layers().into_iter().enumerate() {
-            let rid_meta = rids.iter().find(|r| r.id == alt.rid);
+    if let Some(ref mut sc) = simulcast {
+        // Advertise exactly the slots we registered. Preserve the original slot
+        // index for SIM/FID bindings even when an undeclared RID is skipped.
+        let offered = std::mem::take(&mut sc.send);
+        sc.recv.clear();
+        for (idx, mut slot) in offered.into_iter().take(MAX_SIMULCAST_LAYERS).enumerate() {
+            slot.alternatives.truncate(1);
+            let Some(alt) = slot.alternatives.first() else {
+                continue;
+            };
+            let Some(rid_meta) = rids.iter().find(|r| r.id == alt.rid) else {
+                continue;
+            };
+            if layers
+                .iter()
+                .any(|layer: &NegotiatedSimulcastLayer| layer.rid == alt.rid)
+            {
+                continue;
+            }
             let ssrc = sim_ssrcs.get(idx).copied();
             let rtx_ssrc = ssrc.and_then(|s| {
                 fid_pairs
@@ -155,17 +281,22 @@ pub(super) fn extract_simulcast_info(
             layers.push(NegotiatedSimulcastLayer {
                 rid: alt.rid.clone(),
                 paused: alt.paused,
-                max_width: rid_meta.and_then(Rid::max_width),
-                max_height: rid_meta.and_then(Rid::max_height),
-                max_br: rid_meta.and_then(Rid::max_br),
+                max_width: rid_meta.max_width(),
+                max_height: rid_meta.max_height(),
+                max_br: rid_meta.max_br(),
                 ssrc,
                 rtx_ssrc,
                 fec_ssrc,
             });
+            sc.send.push(slot);
+        }
+        rids.retain(|rid| layers.iter().any(|layer| layer.rid == rid.id));
+        if sc.send.is_empty() {
+            simulcast = None;
         }
     } else if sim_ssrcs.len() >= 2 {
         const DEFAULT_NAMES: [&str; 3] = ["h", "m", "l"];
-        for (idx, &ssrc) in sim_ssrcs.iter().enumerate() {
+        for (idx, &ssrc) in sim_ssrcs.iter().take(MAX_SIMULCAST_LAYERS).enumerate() {
             let rid = DEFAULT_NAMES
                 .get(idx)
                 .map(|s| (*s).to_owned())
@@ -189,6 +320,9 @@ pub(super) fn extract_simulcast_info(
         }
     }
 
+    if simulcast.is_none() {
+        rids.clear();
+    }
     (rids, simulcast, layers)
 }
 

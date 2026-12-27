@@ -206,6 +206,53 @@ mod tests {
     }
 
     #[test]
+    fn progressive_flv_only_reports_back_pointers_in_each_published_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("damaged.flv");
+        let mut bytes = demo::build_demo_flv_bytes().to_vec();
+        let clean = Inputs::from_bytes("original.flv", bytes.clone().into(), None).unwrap();
+        let middle = clean.packets[6].byte_range.end;
+        for start in [9, middle] {
+            bytes[start..start + 4].copy_from_slice(&1u32.to_be_bytes());
+        }
+        bytes.pop();
+        std::fs::write(&path, bytes).unwrap();
+        let mut monitor = Inspect::default();
+        let final_view = Inputs::open_observed(&path, &mut monitor).unwrap();
+        assert_eq!(final_view.frames, clean.frames);
+        assert_eq!(final_view.packets, clean.packets);
+        assert!(!monitor.snapshots.is_empty());
+        let mut previous = Vec::new();
+        for view in monitor.snapshots.iter().chain([&final_view]) {
+            let entries: Vec<_> = view
+                .diagnostics
+                .iter()
+                .filter_map(|d| match d.evidence {
+                    Some(crate::DiagnosticEvidence::Container { start, end, .. }) => {
+                        assert!(end <= view.source.len());
+                        Some((d.id, start))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(entries.starts_with(&previous));
+            assert_eq!(
+                entries.len(),
+                1 + usize::from(view.source.len() > middle)
+                    + usize::from(view.source.len() == final_view.source.len())
+            );
+            previous = entries;
+        }
+        assert_eq!(
+            previous
+                .into_iter()
+                .map(|(_, start)| start)
+                .collect::<Vec<_>>(),
+            [9, middle, final_view.source.len() - 3]
+        );
+    }
+
+    #[test]
     fn cancellation_before_linking_never_publishes_incomplete_records() {
         let dir = tempfile::tempdir().unwrap();
         let mut observer = Inspect {

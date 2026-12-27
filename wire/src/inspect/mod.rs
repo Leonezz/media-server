@@ -255,11 +255,12 @@ mod tests {
         constraint = "1.2",
         note = "Must be 0xaa."
     )]
-    #[wire_computed(expensive_derived)]
+    #[wire_computed(expensive_derived, doc = "Summary computed from the demo header.")]
     struct DummyPacket {
         /// Kind of demo payload.
         #[wire(values = DummyKind, clause = "2.1", reference(spec = OTHER, role = syntax, clause = "5"))]
         kind: DummyKind,
+        /// Payload size in bytes.
         #[wire(unit = "bytes", spec = OTHER, clause = "7")]
         len: u16,
     }
@@ -455,10 +456,101 @@ mod tests {
     }
 
     #[derive(WireSchema)]
-    #[wire(name = "demo_rbsp")]
-    #[wire_transient(field_a)]
-    #[wire_transient(field_b)]
+    #[wire(spec = DEMO, name = "demo_rbsp")]
+    #[wire_transient(field_a, doc = "First 16 bits of the RBSP.")]
+    #[wire_transient(field_b, doc = "Following 24 bits of the RBSP.")]
     struct DemoRbspSchema;
+
+    #[test]
+    fn remaining_rbsp_bits_preserves_partial_byte_and_pending_escape_in_both_paths() {
+        let ebsp = [0, 0, 3, 1, 0, 0, 3, 2, 0x80];
+        let mut plain = crate::RbspBitReader::new(&ebsp);
+        assert_eq!(plain.remaining_rbsp_bits().unwrap(), 56);
+        let f = &DemoRbspSchema::F;
+        plain.bits(f.field_a, 13).unwrap();
+        assert_eq!(plain.remaining_rbsp_bits().unwrap(), 43);
+        assert_eq!(plain.remaining_rbsp_bits().unwrap(), 43);
+        plain.bit_range(f.field_b, 43).unwrap();
+        assert_eq!(plain.remaining_rbsp_bits().unwrap(), 0);
+        let report = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &ebsp, |bits| {
+            bits.bits(f.field_a, 13)?;
+            let rem = bits.remaining_rbsp_bits()?;
+            bits.bit_range(f.field_b, rem)?;
+            Ok::<_, WireCodecError>((rem, bits.remaining_rbsp_bits()?))
+        });
+        assert_eq!(report.parsed.unwrap(), (43, 0));
+        assert_eq!(report.tree.ebsp_escapes, [2, 6]);
+        let tail = report.tree.find_by_path("field_b").unwrap();
+        assert_eq!(tail.span.start, BitPos::new(1, 5));
+        assert_eq!(tail.span.end, BitPos::new(9, 0));
+        assert_eq!(tail.span.effective_bits, 43);
+    }
+
+    #[test]
+    fn rbsp_remainder_keeps_terminal_prevention_byte_in_the_physical_range() {
+        let ebsp = [0x80, 0, 0, 3];
+        let fields = &DemoRbspSchema::F;
+        let parse = |b: &mut InspectBitReader<OwnedRbspBitReader<&[u8]>>| {
+            assert_eq!(b.bits(fields.field_a, 24)?, 0x80_00_00);
+            assert!(!b.has_rbsp_stop_bit());
+            let count = b.rbsp_remainder(fields.field_b)?;
+            Ok::<_, WireCodecError>((count, b.remaining_rbsp_bits()?))
+        };
+        let trace = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &ebsp, parse);
+        assert_eq!(trace.parsed.unwrap(), (0, 0));
+        assert_eq!(decode_rbsp(&ebsp, parse).unwrap(), (0, 0));
+        let tail = trace.tree.find_by_path("field_b").unwrap();
+        assert_eq!(tail.span.start, BitPos::new(3, 0));
+        assert_eq!(tail.span.end, BitPos::new(4, 0));
+        assert_eq!(tail.span.effective_bits, 0);
+        assert_eq!(tail.value, SyntaxValue::BytesRange { start: 3, len: 1 });
+        assert_eq!(trace.tree.ebsp_escapes, [3]);
+        assert_eq!(
+            trace.tree.node_at_bit(BitPos::new(3, 4)),
+            BitHit::EmulationPreventionByte {
+                byte: 3,
+                enclosing_node: Some(tail.id),
+            }
+        );
+    }
+
+    #[test]
+    fn rbsp_stop_bit_and_more_data_distinguish_the_first_unread_bit() {
+        let fields = &DemoRbspSchema::F;
+        for ebsp in [
+            &[0x80, 0, 0, 3][..],
+            &[0, 0, 3, 0x01],
+            &[0, 0, 3, 0, 0, 3],
+            &[0, 0, 3, 0, 0, 3, 1, 0x80],
+            &[0x0a, 0, 0, 3, 3, 0x10],
+        ] {
+            let rbsp = crate::ebsp::unescape_ebsp_to_rbsp(ebsp);
+            let bits = |i: usize| rbsp[i / 8] & (0x80 >> (i % 8)) != 0;
+            for i in 0..=rbsp.len() * 8 {
+                let expected = (
+                    (i..rbsp.len() * 8).any(bits),
+                    (i + 1..rbsp.len() * 8).any(bits),
+                );
+                let mut plain = crate::RbspBitReader::new(ebsp);
+                plain.bit_range(fields.field_a, i as u32).unwrap();
+                assert_eq!(
+                    (plain.has_rbsp_stop_bit(), plain.more_rbsp_data()),
+                    expected
+                );
+                let trace = inspect_rbsp(DemoRbspSchema::SCHEMA.root, ebsp, |b| {
+                    b.bit_range(fields.field_a, i as u32)?;
+                    let flags = (b.has_rbsp_stop_bit(), b.more_rbsp_data());
+                    assert_eq!(
+                        b.rbsp_remainder(fields.field_b)? as usize,
+                        rbsp.len() * 8 - i
+                    );
+                    Ok::<_, WireCodecError>(flags)
+                });
+                assert_eq!(trace.parsed.unwrap(), expected);
+                assert!(trace.tree.diagnostics.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn test_rbsp_boundary_and_mid_field_0x03_escapes_and_subtree_mount() {
@@ -516,10 +608,13 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire_transient(separator)]
-    #[wire_transient(extra)]
+    #[wire(spec = DEMO)]
+    #[wire_transient(separator, doc = "Middle dot separating the two decimal values.")]
+    #[wire_transient(extra, doc = "Unexpected text after the pair.")]
     struct BytePair {
+        /// First decimal byte.
         first: u8,
+        /// Second decimal byte.
         second: u8,
     }
 
@@ -539,8 +634,9 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "number")]
+    #[wire(spec = DEMO, name = "number")]
     struct Number {
+        /// Unsigned decimal value.
         value: u8,
     }
 
@@ -676,12 +772,14 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "demo_attr")]
-    #[wire_scope(kv_pair)]
-    #[wire_computed(summary)]
+    #[wire(spec = DEMO, name = "demo_attr")]
+    #[wire_scope(kv_pair, doc = "Name and value of the source attribute.")]
+    #[wire_computed(summary, doc = "Source identifier and canonical name.")]
     struct DemoTextAttr {
+        /// Synchronization source identifier.
         #[wire(hex)]
         ssrc: u32,
+        /// Canonical name of the source.
         cname: String,
     }
 
@@ -770,11 +868,12 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "raw_ident_pkt")]
-    #[wire_scope(bit_group)]
-    #[wire_transient(pad)]
-    #[wire_transient(tail)]
+    #[wire(spec = DEMO, name = "raw_ident_pkt")]
+    #[wire_scope(bit_group, doc = "Packed bit fields of the packet.")]
+    #[wire_transient(pad, doc = "Alignment bits before the suffix.")]
+    #[wire_transient(tail, doc = "Trailing bytes of the packet.")]
     struct RawIdentPkt {
+        /// Type code.
         r#type: u8,
     }
 
@@ -819,9 +918,9 @@ mod tests {
     }
 
     #[derive(WireSchema)]
-    #[wire(name = "scoped_text_demo")]
-    #[wire_scope(inner)]
-    #[wire_computed(end_mark)]
+    #[wire(spec = DEMO, name = "scoped_text_demo")]
+    #[wire_scope(inner, doc = "Nested payload of the enclosing record.")]
+    #[wire_computed(end_mark, doc = "Logical end of the text record.")]
     struct ScopedTextDemo;
 
     #[test]
@@ -869,8 +968,11 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "tuple_hex")]
-    struct TupleHex(#[wire(name = "val", hex)] u16, u8);
+    #[wire(spec = DEMO, name = "tuple_hex")]
+    struct TupleHex(
+        #[wire(name = "val", hex, doc = "Unsigned hexadecimal value.")] u16,
+        u8,
+    );
 
     impl WireInspect for TupleHex {
         type Error = WireCodecError;
@@ -898,9 +1000,9 @@ mod tests {
 
     /// Demo enum schema.
     #[derive(Debug, PartialEq, Eq, InspectLabel, WireSchema)]
-    #[wire(name = "enum_packet")]
-    #[wire_transient(tag)]
-    #[wire_scope(inner)]
+    #[wire(spec = DEMO, name = "enum_packet")]
+    #[wire_transient(tag, doc = "Numeric variant tag.")]
+    #[wire_scope(inner, doc = "Nested payload of the enclosing record.")]
     enum EnumPacket {
         A(u8),
         B(u16),
@@ -952,15 +1054,15 @@ mod tests {
     fn variant_scopes_follow_the_enum_and_allow_wire_names_and_fallbacks() {
         #[allow(dead_code)]
         #[derive(WireSchema)]
-        #[wire(name = "record", variant_scopes)]
-        #[wire_transient(unknown_bytes)]
+        #[wire(spec = DEMO, name = "record", variant_scopes)]
+        #[wire_transient(unknown_bytes, doc = "Payload bytes of an unknown record.")]
         enum Record {
             /// Segment data.
             MediaData(u64),
+            /// Synchronization point.
             #[wire(rename = "sync")]
-            SyncPoint {
-                offset: u32,
-            },
+            SyncPoint { offset: u32 },
+            /// End of the record sequence.
             End,
             #[wire(skip)]
             Unknown,
@@ -977,10 +1079,11 @@ mod tests {
     }
 
     #[derive(crate::WireSchema)]
-    #[wire_transient(field)]
-    #[wire_scope(outer)]
-    #[wire_scope(sub)]
-    #[wire_scope(bits)]
+    #[wire(spec = DEMO)]
+    #[wire_transient(field, doc = "Value in the nested scope.")]
+    #[wire_scope(outer, doc = "Outer byte region.")]
+    #[wire_scope(sub, doc = "Bounded subregion.")]
+    #[wire_scope(bits, doc = "Nested bit fields.")]
     struct SubScopeTest;
 
     #[test]
@@ -1185,9 +1288,11 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "demo_table_entry")]
+    #[wire(spec = DEMO, name = "demo_table_entry")]
     struct DemoTableEntry {
+        /// Nonzero entry identifier.
         id: u16,
+        /// Signed offset for this entry.
         offset: i32,
     }
 
@@ -1209,11 +1314,13 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
-    #[wire(name = "demo_table")]
-    #[wire_transient(entry_count)]
-    #[wire_transient(tail_tag)]
+    #[wire(spec = DEMO, name = "demo_table")]
+    #[wire_transient(entry_count, doc = "Number of table entries.")]
+    #[wire_transient(tail_tag, doc = "Tag following the last table entry.")]
     struct DemoTable {
+        /// Ordered table entries.
         entries: Vec<DemoTableEntry>,
+        /// Value following the entries.
         tail: u16,
     }
 
