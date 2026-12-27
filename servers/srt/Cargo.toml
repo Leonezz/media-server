@@ -13,7 +13,7 @@ media-core = { workspace = true }
 mpegts-adapter = { workspace = true }
 observability = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-server-utils = { workspace = true }
+server-utils = { workspace = true, features = ["playback", "live-ingress"] }
 srt-formats = { workspace = true }
 srt-proto = { workspace = true }
 stream-center = { workspace = true }

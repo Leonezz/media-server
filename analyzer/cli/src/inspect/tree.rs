@@ -1,14 +1,21 @@
 //! Only paths, typed scalars and coordinates cross the report boundary.
 //! Free text, diagnostic messages and media buffers stay in the session.
-use analyzer_core::{AnalysisSession, ByteBacking, EntityAnchor, InspectView, LineageNode};
+use analyzer_core::{
+    AnalysisSession, ByteBacking, EntityAnchor, EvidenceFields, FieldExplanation, FrameId,
+    InspectView, LineageNode,
+};
 use serde_json::{Value, json};
-use wire_codec::{BitHit, BitPos, BitSpan, SyntaxNode, SyntaxTree, SyntaxValue};
+use wire_codec::{
+    BitHit, BitPos, BitSpan, Publisher, SyntaxNode, SyntaxTree, SyntaxValue, ValueKey,
+};
 
 use super::Request;
 use crate::{ProbeError, output::Report};
 
 pub(super) struct Output<'a> {
     pub(super) request: &'a Request,
+    session: &'a AnalysisSession,
+    evidence: Option<EvidenceFields<'a>>,
     pub report: Report,
     rows: Vec<Value>,
     trees: Vec<Value>,
@@ -18,14 +25,19 @@ pub(super) struct Output<'a> {
 }
 
 impl<'a> Output<'a> {
-    pub fn new(request: &'a Request, s: &AnalysisSession, anchor: EntityAnchor) -> Self {
-        let selection = json!({"anchor":anchor,"sub_unit":request.sub_unit,"deep":request.deep,
+    pub fn new(request: &'a Request, s: &'a AnalysisSession, anchor: EntityAnchor) -> Self {
+        let mut selection = json!({"anchor":anchor,"sub_unit":request.sub_unit,"deep":request.deep,
             "offset":request.offset,"byte":request.byte,"bit":request.bit,
             "domain":request.offset.map(|_|format!("{:?}", request.domain.unwrap_or_default()).to_ascii_lowercase()),
             "path":request.path,"depth":request.depth,"limit":request.limit.unwrap_or(1000),
             "cursor":request.cursor.unwrap_or(0)});
+        if request.explain {
+            selection["explain"] = true.into();
+        }
         Self {
             request,
+            session: s,
+            evidence: request.explain.then(|| EvidenceFields::new(s, anchor)),
             report: Report::new("inspect", Some(s), selection, Value::Null),
             rows: Vec::new(),
             trees: Vec::new(),
@@ -43,6 +55,9 @@ impl<'a> Output<'a> {
         view: &InspectView,
         focus: Option<BitPos>,
     ) -> Result<(), ProbeError> {
+        if let (Some(fields), Some(record)) = (&mut self.evidence, node.frame_id) {
+            fields.observe(record, view);
+        }
         let layer = self.layers.len();
         let (backing, base) = match &view.backing {
             ByteBacking::StreamSlice {
@@ -84,7 +99,14 @@ impl<'a> Output<'a> {
                 .partial(json!({"code":"parse_error","layer":layer}));
         }
         self.layers.push(meta);
-        self.tree(&view.tree, layer, base, None, focus);
+        self.tree(
+            &view.tree,
+            layer,
+            base,
+            None,
+            focus,
+            node.frame_id.map(|id| (view, id)),
+        );
         Ok(())
     }
 
@@ -95,6 +117,7 @@ impl<'a> Output<'a> {
         base: Option<usize>,
         attachment: Option<Value>,
         focus: Option<BitPos>,
+        context: Option<(&InspectView, FrameId)>,
     ) {
         let id = self.trees.len();
         let coverage = tree.coverage();
@@ -152,7 +175,19 @@ impl<'a> Output<'a> {
                 continue;
             }
             if self.matched >= cursor && self.rows.len() < limit {
-                self.rows.push(node_row(tree, id, node, base));
+                let mut row = node_row(tree, id, node, base);
+                if self.request.explain {
+                    row["explanation"] = explanation(FieldExplanation::new(node));
+                    if let Some((view, record)) = context {
+                        if let Some(clock) = view.composition_clock(self.session, record, node.id) {
+                            row["explanation"]["clock"] = json!(clock);
+                        }
+                        if let Some(width) = view.prefix_context(self.session, record, node.id) {
+                            row["explanation"]["prefix_width"] = json!(width.binding.state);
+                        }
+                    }
+                }
+                self.rows.push(row);
             }
             self.matched += 1;
         }
@@ -171,7 +206,7 @@ impl<'a> Output<'a> {
                 "parent_path":tree.logical_node_path(att.parent_node),
                 "index":tree.attachments[..index].iter().filter(|a|a.parent_node==att.parent_node).count(),
                 "length":att.bytes.len(),"domain":"decoded","label":att.label});
-            self.tree(&att.tree, layer, None, Some(link), None);
+            self.tree(&att.tree, layer, None, Some(link), None, None);
         }
     }
 
@@ -200,6 +235,16 @@ impl<'a> Output<'a> {
         self.report.coverage["unit_reads"] = self.attempted.into();
         self.report.data = json!({"layers":self.layers,"trees":self.trees,
             "rows":self.rows,"next_cursor":next});
+        if let Some(fields) = self.evidence {
+            self.report.include_evidence_context(self.session);
+            let evidence = fields.finish();
+            let unresolved = evidence.unresolved_fields();
+            if unresolved > 0 {
+                self.report
+                    .partial(json!({"code":"unresolved_evidence_fields","count":unresolved}));
+            }
+            self.report.data["evidence"] = json!(evidence);
+        }
         Ok(self.report)
     }
 }
@@ -244,4 +289,41 @@ fn span(bits: BitSpan, base: Option<usize>) -> Value {
         .and_then(|v| Some([v.checked_add(start)?, v.checked_add(end)?]));
     json!({"bits":[start,end],"media_bits":media, "effective_bits":bits.effective_bits,
         "order":format!("{:?}",bits.bit_order)})
+}
+
+/// Preserve each association, including references shared by the value table
+/// and the field. A citation makes no assertion about validation coverage.
+fn explanation(reading: FieldExplanation) -> Value {
+    let definition = reading.definition;
+    let field = definition.field;
+    let semantics = field.semantics;
+    let value = definition.value.and_then(|entry| {
+        let key = match entry.key {
+            ValueKey::Exact(code) => json!({"exact":code}),
+            ValueKey::Range(first, last) => json!({"first":first,"last":last}),
+            ValueKey::Text(_) => return None,
+        };
+        Some(
+            json!({"key":key,"label":entry.label,"status":format!("{:?}", entry.status),
+            "summary":entry.summary}),
+        )
+    });
+    let sources = definition
+        .sources()
+        .map(|(origin, reference)| {
+            let spec = reference.spec;
+            let publisher = match spec.publisher {
+                Publisher::Other(name) => name.to_owned(),
+                publisher => format!("{publisher:?}"),
+            };
+            json!({"origin":format!("{origin:?}"),"role":format!("{:?}",reference.role),
+            "publisher":publisher,"document":spec.id,"edition":spec.edition,"title":spec.title,
+            "kind":format!("{:?}",spec.kind),"clause":reference.clause,"url":reference.url()})
+        })
+        .collect::<Vec<_>>();
+    json!({"key":field.key,"owner":field.owner.map(|o|o.key),"role":format!("{:?}",field.role),
+        "summary":semantics.summary,"note":semantics.note,
+        "quantity":semantics.quantity.map(|q|format!("{q:?}")),
+        "citation_policy":format!("{:?}",semantics.citation_policy),
+        "table":semantics.values.map(|t|t.name),"value":value,"sources":sources})
 }

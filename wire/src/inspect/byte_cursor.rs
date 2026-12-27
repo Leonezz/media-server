@@ -411,9 +411,10 @@ mod tests {
     use crate::ByteReader;
 
     #[derive(crate::WireSchema)]
-    #[wire_transient(byte)]
-    #[wire_transient(other)]
-    #[wire_scope(group)]
+    #[wire(local, doc = "Byte cursor test packet.")]
+    #[wire_transient(byte, local, doc = "First byte of the packet.")]
+    #[wire_transient(other, local, doc = "Second field of the packet.")]
+    #[wire_scope(group, local, doc = "Byte fields in one group.")]
     struct Packet;
 
     #[test]
@@ -675,12 +676,13 @@ mod tests {
     }
 
     #[derive(crate::WireSchema)]
-    #[wire_transient(u16_idx)]
-    #[wire_transient(i32_val)]
-    #[wire_transient(i32_idx)]
-    #[wire_transient(u64_idx)]
-    #[wire_transient(i64_val)]
-    #[wire_transient(f64_val)]
+    #[wire(local, doc = "Big-endian numeric test record.")]
+    #[wire_transient(u16_idx, local, doc = "Indexed unsigned 16-bit value.")]
+    #[wire_transient(i32_val, local, doc = "Signed 32-bit value.")]
+    #[wire_transient(i32_idx, local, doc = "Indexed signed 32-bit value.")]
+    #[wire_transient(u64_idx, local, doc = "Indexed unsigned 64-bit value.")]
+    #[wire_transient(i64_val, local, doc = "Signed 64-bit value.")]
+    #[wire_transient(f64_val, local, doc = "Double-precision value.")]
     struct BigEndianPrimitives;
 
     #[test]

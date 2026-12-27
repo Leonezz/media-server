@@ -20,6 +20,7 @@ import {
 } from './browser-publish-store';
 
 export function WhipPublishTab({
+  enabled,
   app,
   stream,
   httpBaseUrl,
@@ -28,6 +29,7 @@ export function WhipPublishTab({
   app: string;
   stream: string;
   httpBaseUrl: string;
+  enabled: boolean;
   onOpenStream: () => void;
 }) {
   const pubState = useBrowserPublishStore();
@@ -56,6 +58,7 @@ export function WhipPublishTab({
   }, [pubState.previewStream]);
 
   const handleStartWhip = async () => {
+    if (!enabled) return;
     setWhipError(null);
     setWhipBusy(true);
     const { generation, discoveryRevision } = useStudioStore.getState();
@@ -289,7 +292,8 @@ export function WhipPublishTab({
             className="w-full"
             size="md"
             variant="primary"
-            disabled={whipBusy || !stream}
+            title={enabled ? undefined : "服务端未启用 WHIP 推流"}
+            disabled={!enabled || whipBusy || !stream}
             onClick={() => void handleStartWhip()}
           >
             {whipBusy ? '正在协商 WHIP SDP…' : '开始推流'}

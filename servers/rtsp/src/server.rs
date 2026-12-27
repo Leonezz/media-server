@@ -91,6 +91,11 @@ impl RtspServer {
                 "local-development mode forbids RTSP multicast output",
             ));
         }
+        if self.tls.is_some() && self.multicast.is_some() {
+            return Err(RtspServerError::MulticastPolicyDenied(
+                "RTSPS does not support multicast transport",
+            ));
+        }
         let multicast_registry = self.multicast.map(|cfg| {
             MulticastRegistry::new(cfg, self.center.clone(), shutdown.clone())
                 .with_observability(self.obs_hub.clone())

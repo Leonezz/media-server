@@ -410,7 +410,10 @@ impl State {
                 },
             );
             if kind == FrameKind::Config {
-                self.length_size = outcome.length_size;
+                self.length_size = match outcome.prefix {
+                    Some(video::PrefixRead::Declaration { width, .. }) => width,
+                    _ => None,
+                };
             }
             unit.kind = outcome.kind;
             unit.limit = outcome.preview_limit;

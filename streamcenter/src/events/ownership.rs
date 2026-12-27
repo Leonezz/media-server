@@ -2,7 +2,10 @@ use std::{
     sync::Weak,
     task::{Context, Poll},
 };
-use stream_types::{EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier};
+use stream_types::{
+    EndpointInfo, PlaybackOptions, PublicAttributes, PublicationId, PublicationKey,
+    StreamIdentifier, SubscriptionId, TrackState,
+};
 
 use super::{
     DataChannelHub, IngressSender, NegotiationSnapshot, PublishDataError, ResourceLifetime,
@@ -24,8 +27,8 @@ use crate::{
 };
 
 use super::{
-    AppliedTracks, LayerSelectionResult, PrimaryCodecs, PublicationId, PublicationKey,
-    StreamTrackIds, SubscribeCondition, SubscriptionId, TrackSnapshot, TrackState,
+    AppliedTracks, LayerSelectionResult, PrimaryCodecs, StreamTrackIds, SubscribeCondition,
+    TrackSnapshot,
 };
 
 type Center = Weak<Dispatch>;
@@ -143,20 +146,20 @@ impl PublicationTracks {
     pub fn current(&self) -> Option<AppliedTracks> {
         // A closed timeline must not satisfy a late waiter with its last value.
         self.0.has_changed().ok()?;
-        Some(*self.0.borrow())
+        Some(self.0.borrow().clone())
     }
 
     pub async fn wait_for(
         &self,
-        mut accept: impl FnMut(AppliedTracks) -> bool,
+        mut accept: impl FnMut(&AppliedTracks) -> bool,
     ) -> Option<AppliedTracks> {
         let mut updates = self.0.clone();
         loop {
-            let current = *updates.borrow_and_update();
+            let current = updates.borrow_and_update().clone();
             if updates.has_changed().is_err() {
                 return None;
             }
-            if accept(current) {
+            if accept(&current) {
                 return Some(current);
             }
             if updates.changed().await.is_err() {
@@ -625,7 +628,7 @@ mod tests {
         // Simulate data_rx closure (as happens under SlowDataSubscriberPolicy::CloseSubscription).
         let hub = DataChannelHub::new();
         let closed_rx = hub.subscribe(
-            SubscriptionId::new(),
+            SubscriptionId::from(uuid::Uuid::now_v7()),
             SlowDataSubscriberPolicy::CloseSubscription,
         );
         hub.close();

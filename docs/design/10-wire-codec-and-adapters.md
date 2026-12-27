@@ -88,7 +88,7 @@
 | [RTCP Compound](../../formats/rtp/src/rtcp/compound_packet.rs) | 当前扫描到缓冲末尾，追加另一条合法报文会改变结果。删除这种 `WireFrame` 实现。[UDP 入口](../../servers/rtp/src/track_engine/inbound.rs) 交付单个数据报，TCP 由外层给出精确范围，内部按各 RTCP 包长度遍历 |
 | [ICE-TCP](../../formats/webrtc/src/rfc4571.rs) 与 [RTSP 交错帧](../../formats/rtsp/src/interleaved/reader.rs) | 各自保留头部规则。前者按 [RFC 4571 第 2 节](https://www.rfc-editor.org/rfc/rfc4571.html#section-2) 允许空包，读掉两字节长度，计入预算，不交付媒体。当前读端会拒绝该值 |
 | [TURN ChannelData](../../formats/turn/src/message.rs) | 长度字段只计应用数据。按 [RFC 8656 第 12.5 节](https://www.rfc-editor.org/rfc/rfc8656.html#section-12.5) 在 TCP 上消费对齐填充，UDP 按单报文检查允许的填充。不能一律向上取整再等待 |
-| [FLV Tag](../../formats/flv/src/tag/reader.rs) | Tag 占 11 字节头加 `DataSize`。文件和 HTTP-FLV 层处理 `PreviousTagSize`，RTMP 已有消息边界，只交给 Adapter 相应的媒体体 |
+| [FLV Tag](../../formats/flv/src/tag/reader.rs) | Tag 占 11 字节头加 `DataSize`。[文件语法](../../formats/flv/src/file.rs) 统一给出 `DataOffset`、Tag 边界和 `PreviousTagSize` 的完整性。文件头后的回指为零，Tag 后的回指为 Tag 的字节数。RTMP 普通消息已有消息边界，聚合消息中的每个子消息另有回指 |
 | [RTSP 文本](../../formats/rtsp/src/lib.rs) | 先定位一次头部结束位置，按 [RTSP 1.0 第 12.14 节](https://www.rfc-editor.org/rfc/rfc2326.html#section-12.14) 取 `Content-Length` 个字节。正文原样保留，按内容类型决定是否解释成文本 |
 
 RTSP 是值得单独处理的例子。[读行工具](../../formats/rtsp/src/util.rs) 可以跨过连续 CR/LF，[请求读取](../../formats/rtsp/src/request/reader.rs) 又有检查路径。改为请求和[响应](../../formats/rtsp/src/response/reader.rs) 共用一次增量头扫描，缓存扫描位置、正文起点和经检查的长度。禁止在正文起点继续跳空行。头未闭合时就限制行数、单行和总字节。冲突长度直接拒绝。缓存只在当前缓冲的这一条消息内有效，消费完毕再判断下一字节是否为 `$`。避免每追加一个字节都重建一次请求。
@@ -96,6 +96,10 @@ RTSP 是值得单独处理的例子。[读行工具](../../formats/rtsp/src/util
 ### 3.3 普通读取和诊断共享语法
 
 沿用 [WireInspect、BitInspect、TextInspect](../../wire/src/inspect/mod.rs) 以泛型游标执行同一份解析函数。普通游标只产生值，追踪游标附加字段位置和错误树。[WireSchema](../../wire/macros/src/lib.rs) 提供字段元数据。以 [FLV Reader](../../formats/flv/src/tag/reader.rs) 的委托方式为模板，删除另写的检查版语法。
+
+派生 `WireSchema` 时，每个实际生成的字段都要有非空说明（首行文档或 `doc`），并直接引用规范或继承所属结构的语法、语义引用。值表和容器约束不能代替字段来源。与所属结构采用不同规范的字段用 `direct_only` 单独列出出处。项目自定义的分组、索引和诊断显式标记 `local` 并说明含义，标准定义中不写实现行为。字段说明随生成字段的宏参数传入，见 [HEVC CABAC](../../codec/hevc/src/decode/cabac/tables.rs)。
+
+[工作区审计](../../wire/macros/src/coverage.rs) 按 Cargo 包统计源码中显式声明的定义，在包内检查稳定标识冲突，覆盖未启用的可选模块。运行 `cargo test -p wire-macros schema_ids_are_unique -- --nocapture` 查看统计。源码扫描不展开其他宏。派生校验覆盖参与编译的宏产物，生成的字段用启用对应功能的测试核对，例如 `cargo test -p codec-hevc --features decode decision_fields_retain`。
 
 - 同一输入、上下文和限制下，两种入口的值、错误类别、失败字段位置和已提交的输入长度一致。诊断树可记录尝试读取的范围，不能因此改变提交位置。对截断的 QUIC 整数 `40`，[普通游标](../../wire/src/inspect/byte_cursor/plain.rs) 与[追踪游标](../../wire/src/inspect/byte_cursor/traced.rs) 目前对剩余字节处理不同。
 - [AV1 OBU](../../codec/av1/src/obu.rs) 可在 `C::TRACING` 下追加更深层的解释。额外解释失败只贡献诊断。若某字段决定生产路径能否接受样本，其校验必须进入共同语法。诊断自身有节点与字节预算，截断显示不得改变解析结果。
