@@ -999,6 +999,42 @@ fn suffix_aps_is_available_only_to_later_pictures() {
     assert!(!first.config().aps().contains(&suffix));
     let after = first.config_after_picture().unwrap();
     assert!(after.aps().contains(&suffix));
+    assert!(first.required_suffix_aps().next().is_none());
+    assert!(first.config().same_base_sets(&after));
+    assert_ne!(first.config(), &after);
+    let mut idr = nals[..7].to_vec();
+    idr.remove(3);
+    let dependent = VvcAccessUnit::try_new(Some(after.clone()), idr).unwrap();
+    assert!(dependent.is_random_access());
+    assert!(dependent.required_suffix_aps().eq([&suffix]));
+    let fresh = VvcAccessUnit::try_new(Some(after.clone()), nals[..7].to_vec()).unwrap();
+    assert!(fresh.required_suffix_aps().next().is_none());
+    assert!(fresh.can_start_stream());
+    assert!(!dependent.can_start_stream());
+    let mut history = VvcSuffixHistory::default();
+    assert!(!history.advance(&dependent));
+    assert!(history.advance(&first));
+    assert!(history.retained_heap_bytes() >= suffix.payload().len());
+    // A different LMCS value in the same slot cannot be borrowed from a
+    // new snapshot. Failure must preserve the actually delivered value.
+    let mut changed = nals[..7].to_vec();
+    changed.push(nal(
+        VvcNaluType::SuffixApsNut,
+        &[0x20, 0x42, 0x06, 0xe2, 0x80],
+    ));
+    let replacement = VvcAccessUnit::try_new(None, changed).unwrap();
+    let changed = VvcAccessUnit::try_new(
+        Some(replacement.config_after_picture().unwrap()),
+        dependent.clone().into_nals(),
+    )
+    .unwrap();
+    assert!(!history.advance(&changed));
+    assert!(history.advance(&dependent));
+    assert!(history.advance(&replacement));
+    assert!(!history.advance(&dependent));
+    assert!(history.advance(&changed));
+    assert!(history.advance(&fresh));
+    assert_eq!(history.retained_heap_bytes(), 0);
     assert!(!after.aps().contains(&nals[3]));
     assert_eq!(after.aps().len(), first.config().aps().len());
     let mut attempt = state.clone();

@@ -5,8 +5,8 @@ use super::{
     config::{ParameterSets, allocation, nal_bytes},
 };
 use crate::{
-    VvcAudPicType, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader,
-    VvcNaluType, VvcSyntax, annexb::MAX_ANNEX_B_UNITS,
+    VvcApsType, VvcAudPicType, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit,
+    VvcNaluHeader, VvcNaluType, VvcSyntax, annexb::MAX_ANNEX_B_UNITS,
 };
 use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspectWith};
 
@@ -19,6 +19,57 @@ pub enum VvcRandomAccess {
     Idr,
     Cra,
     Gdr,
+}
+
+/// Exact suffix APS values received on one continuous delivery path.
+/// A configuration snapshot may contain other slots inherited before a seek.
+/// Keep only delivered, still-active values, detached from the encoded AU.
+#[derive(Clone, Debug, Default)]
+pub struct VvcSuffixHistory {
+    sets: Option<std::sync::Arc<[VvcNalUnit]>>,
+}
+
+impl VvcSuffixHistory {
+    pub fn retained_heap_bytes(&self) -> usize {
+        self.sets.as_deref().map_or(0, |sets| {
+            2 * size_of::<usize>() + size_of_val(sets) + sets.iter().map(nal_bytes).sum::<usize>()
+        })
+    }
+
+    /// Advance only if every referenced suffix was delivered previously.
+    /// A replacement on this picture is available to the next one.
+    pub fn advance<T>(&mut self, unit: &VvcAccessUnit<T>) -> bool {
+        use super::config::Slot;
+        let previous = self.sets.as_deref().unwrap_or_default();
+        if unit
+            .required_suffix_aps()
+            .any(|set| !previous.contains(set))
+        {
+            return false;
+        }
+        let mut suffixes = unit
+            .units()
+            .iter()
+            .map(|(nal, _)| nal)
+            .filter(|nal| nal.header().nal_unit_type == VvcNaluType::SuffixApsNut)
+            .peekable();
+        let current = unit.config().aps();
+        if suffixes.peek().is_none() && previous.iter().all(|set| current.contains(set)) {
+            return true;
+        }
+        let mut next: Vec<_> = previous
+            .iter()
+            .filter(|set| current.contains(set))
+            .cloned()
+            .collect();
+        for nal in suffixes {
+            let Ok(slot) = Slot::of(nal) else { continue };
+            next.retain(|old| Slot::of(old).ok() != Some(slot));
+            next.push(nal.detached());
+        }
+        self.sets = (!next.is_empty()).then(|| next.into());
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +152,35 @@ impl<T> VvcAccessUnit<T> {
     pub fn config(&self) -> &VvcConfig {
         &self.picture.config
     }
+    /// Does the current picture reference this APS slot (§7.4.3.6)?
+    /// The stored configuration can also contain slots for later pictures.
+    pub fn references_aps(&self, nal: &VvcNalUnit) -> bool {
+        let VvcSyntax::Aps(aps) = nal.syntax() else {
+            return false;
+        };
+        if nal.header().nuh_layer_id != self.layer_id() {
+            return false;
+        }
+        let id = aps.aps_adaptation_parameter_set_id;
+        match aps.aps_params_type {
+            VvcApsType::Lmcs => self.picture_header().ph_lmcs_aps_id == Some(id),
+            VvcApsType::Scaling => self.picture_header().ph_scaling_list_aps_id == Some(id),
+            VvcApsType::Alf => self.slices().iter().any(|slice| {
+                slice.sh_alf_aps_id_luma.contains(&id)
+                    || slice.sh_alf_aps_id_chroma == Some(id)
+                    || slice.sh_alf_cc_cb_aps_id == Some(id)
+                    || slice.sh_alf_cc_cr_aps_id == Some(id)
+            }),
+            VvcApsType::Reserved(_) => false,
+        }
+    }
+    /// Suffix APS dependencies which a receiver must already have obtained
+    /// from earlier pictures. The current picture's own suffixes come later.
+    pub fn required_suffix_aps(&self) -> impl Iterator<Item = &VvcNalUnit> {
+        self.config().aps().iter().filter(|set| {
+            set.header().nal_unit_type == VvcNaluType::SuffixApsNut && self.references_aps(set)
+        })
+    }
     /// The same active VPS/SPS/PPS with any suffix APS updates applied for
     /// subsequent pictures (§7.4.3.6). This picture still uses [Self::config].
     pub fn config_after_picture(&self) -> VvcCodecResult<VvcConfig> {
@@ -146,6 +226,12 @@ impl<T> VvcAccessUnit<T> {
                 .slices()
                 .iter()
                 .all(|s| s.slice_type() == VvcSliceType::I)
+    }
+
+    /// Whether a new receiver can start here with the active prefix sets.
+    /// A structural IDR may still rely on a suffix APS carried by an earlier AU.
+    pub fn can_start_stream(&self) -> bool {
+        self.is_random_access() && self.required_suffix_aps().next().is_none()
     }
 
     /// Synthesize a delimiter for a transport that requires one. H.266

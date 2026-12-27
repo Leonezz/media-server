@@ -255,6 +255,26 @@ pub enum VideoConfig {
 }
 
 impl VideoConfig {
+    /// A VVC picture can update adaptation parameters without changing the
+    /// VPS/SPS/PPS on which earlier pictures in the same GOP depend.
+    /// This does not imply that the two configuration snapshots are equal.
+    pub fn is_inband_update(&self, next: &Self) -> bool {
+        matches!((self, next), (Self::Vvc(old), Self::Vvc(new)) if old.same_base_sets(new) && old != new)
+    }
+
+    /// Restore a picture's in-band state when replaying a GOP. Each access
+    /// unit retains its original parameter snapshot, including APS timing.
+    pub fn update_for_sample(&self, sample: &VideoFrameUnit) -> Option<Self> {
+        match (self, sample) {
+            (Self::Vvc(prior), VideoFrameUnit::Vvc { unit })
+                if prior.as_ref() != unit.config() && prior.same_base_sets(unit.config()) =>
+            {
+                Some(Self::from(unit.config().clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// Decoder equivalence is stricter than matching dimensions and codec names.
     pub fn same_decoder_config(&self, other: &Self) -> bool {
         match (self, other) {
@@ -519,7 +539,7 @@ impl VideoFrameUnit {
             Self::Hevc { nal_units } => {
                 HevcAccessUnitHeaders::from_nalus(nal_units).is_random_access(declared_sync)
             }
-            Self::Vvc { unit } => unit.is_random_access(),
+            Self::Vvc { unit } => unit.can_start_stream(),
             Self::Av2 { unit } => unit.is_closed_random_access(),
             _ if declared_sync => true,
             Self::H264 { nal_units } => nal_units
@@ -548,8 +568,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vvc_idr_requiring_an_earlier_suffix_aps_is_not_a_replay_boundary() {
+        use codec_vvc::{VvcAccessUnit, VvcAnnexB, VvcNalUnit, VvcNaluHeader, VvcNaluType};
+        let stream = VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
+            "../../../../analyzer/inputs/tests/vtm.vvc"
+        )))
+        .unwrap();
+        let mut idr: Vec<_> = stream.units()[..7]
+            .iter()
+            .map(|entry| entry.nal.clone())
+            .collect();
+        let suffix = VvcNalUnit::try_new(
+            VvcNaluHeader::new(VvcNaluType::SuffixApsNut),
+            idr[3].payload().clone(),
+        )
+        .unwrap();
+        let mut first = idr.clone();
+        first.push(suffix);
+        let prior = VvcAccessUnit::try_new(None, first)
+            .unwrap()
+            .config_after_picture()
+            .unwrap();
+        idr.remove(3);
+        let unit = VvcAccessUnit::try_new(Some(prior), idr).unwrap();
+        assert!(unit.is_random_access());
+        let sample = VideoFrameUnit::Vvc {
+            unit: Box::new(unit),
+        };
+        assert!(!sample.is_random_access_with_hint(true));
+    }
+
+    #[test]
     fn vvc_sample_round_trips_only_one_assembled_picture() {
-        use tokio_util::bytes::BytesMut;
+        use bytes::BytesMut;
         use wire_codec::{ByteWriter, NaluPackaging, WireEncodeWith};
         let source =
             Bytes::from_static(include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc"));
