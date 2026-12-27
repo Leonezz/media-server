@@ -200,6 +200,20 @@ mod tests {
                 assert_eq!(crc.span.end, BitPos::from_byte(data.len() - 1));
                 assert_eq!(crc.value, SyntaxValue::UInt(0xa6206a4a));
                 assert_eq!(tree.node_at_bit(crc.span.start), BitHit::Node(crc.id));
+
+                let padded = [&data[..], &[0, 0, 3]].concat();
+                let report = HevcNalUnit::inspect_slice(&padded);
+                assert_eq!(
+                    report.parsed.unwrap(),
+                    HevcNalUnit::decode_exact(&padded[..]).unwrap()
+                );
+                let outer = report.tree.find_by_path("ebsp_payload").unwrap();
+                assert_eq!(outer.span.end, BitPos::from_byte(padded.len()));
+                assert_eq!(outer.span.effective_bits, 352);
+                assert_eq!(report.tree.ebsp_escapes, [35, 39, 48]);
+                assert!(
+                    matches!(report.tree.node_at_bit(BitPos::from_byte(48)), BitHit::EmulationPreventionByte { byte: found,.. } if found == 48)
+                );
             }
         }
     }

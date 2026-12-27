@@ -10,7 +10,7 @@ pub use sequence::{
 };
 
 use wire_codec::{
-    BitCursor, BitInspectWith, DEFAULT_MAX_WIRE_FRAME_LEN, FieldSpec, InspectReport,
+    BitCursor, BitInspectWith, DEFAULT_MAX_WIRE_FRAME_LEN, FieldSpec, InspectReport, MsbBitReader,
     WireCodecError, WireCodecResult, WireSchema,
     crc::Crc32Msb,
     inspect::{OwnedRbspBitReader, RbspBitCursor},
@@ -142,7 +142,7 @@ pub struct Emdf {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::DOVI_RPU_3_5)]
-#[wire_transient(rpu_terminator, doc = "Fixed 0x80 byte terminating the RPU.")]
+#[wire_transient(rpu_terminator, hex, doc = "Fixed 0x80 byte terminating the RPU.")]
 pub struct Vdr {
     #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5, doc = "VDR processing parameters and their bounded payload.")]
     pub header: VdrHeader,
@@ -179,31 +179,19 @@ fn fixed(
     })
 }
 
-#[derive(Clone, Copy)]
-struct PayloadBits {
-    total: u32,
-    // Only VDR has a recognized terminator. For other types this suffix
-    // remains data, even if it happens to follow a literal 0x80 byte.
-    padding: u32,
+fn rpu_type(c: &mut impl BitCursor) -> WireCodecResult<u8> {
+    c.u8_bits(Emdf::F.rpu_type, TYPE_BITS)
 }
 
-impl PayloadBits {
-    fn protected(self) -> u32 {
-        (self.total - self.padding).saturating_sub(TRAILER_BITS)
-    }
-}
+struct Payload;
 
-impl BitInspectWith<PayloadBits> for Rpu {
+impl BitInspectWith<Payload> for Rpu {
     type Error = WireCodecError;
 
-    fn decode_traced_bits_with<C: BitCursor>(
-        c: &mut C,
-        bits: PayloadBits,
-    ) -> WireCodecResult<Self> {
-        let rpu_type = c.u8_bits(Emdf::F.rpu_type, TYPE_BITS)?;
+    fn decode_traced_bits_with<C: BitCursor>(c: &mut C, _: Payload) -> WireCodecResult<Self> {
+        let rpu_type = rpu_type(c)?;
         if rpu_type != VDR_TYPE {
-            let payload_bits = bits.total - TYPE_BITS;
-            c.bit_range(Emdf::F.other_rpu_data, payload_bits)?;
+            let payload_bits = sequence::remainder(c, Emdf::F.other_rpu_data)?;
             return Ok(Self::Other {
                 rpu_type,
                 payload_bits,
@@ -211,15 +199,12 @@ impl BitInspectWith<PayloadBits> for Rpu {
         }
         // The VDR body cannot borrow even a single bit of the integrity
         // trailer. A short unit fails at the first unavailable field.
-        let body_bits = bits.protected().saturating_sub(TYPE_BITS);
+        let body_bits = sequence::remaining(c)?.saturating_sub(TRAILER_BITS);
         let header = c.scope(Vdr::F.header, |c| {
             c.msb_section::<VdrHeader, _>(body_bits, sequence::Body, |_| {})
         })?;
         let rpu_data_crc32 = c.u32_bits(Vdr::F.rpu_data_crc32, u32::BITS)?;
         fixed(c, Vdr::F.rpu_terminator, u8::BITS, TERMINATOR.into())?;
-        if bits.padding != 0 {
-            c.bit_range(Emdf::F.trailing_zero_bytes, bits.padding)?;
-        }
         Ok(Self::Vdr(Vdr {
             header,
             rpu_data_crc32,
@@ -227,10 +212,10 @@ impl BitInspectWith<PayloadBits> for Rpu {
     }
 }
 
-fn rpu(c: &mut impl BitCursor, bits: PayloadBits) -> WireCodecResult<Rpu> {
+fn rpu(c: &mut impl BitCursor, bits: u32) -> WireCodecResult<Rpu> {
     let mut crc = Crc32Msb::mpeg2();
-    let mut protected = bits.protected() / u8::BITS;
-    let rpu = c.msb_section::<Rpu, _>(bits.total, bits, |byte| {
+    let mut protected = bits.saturating_sub(TRAILER_BITS) / u8::BITS;
+    let rpu = c.msb_section::<Rpu, _>(bits, Payload, |byte| {
         if protected != 0 {
             crc.update(&[byte]);
             protected -= 1;
@@ -257,17 +242,32 @@ fn nalu(c: &mut impl RbspBitCursor, ebsp: &[u8]) -> WireCodecResult<Rpu> {
         });
     }
     fixed(c, Emdf::F.rpu_nal_prefix, 8, NAL_PREFIX.into())?;
-    // A terminator resets the zero run. Count the logical padding from
-    // that point: a long zero suffix can contain physical 0x03 escapes.
-    let total = c.remaining_rbsp_bits()?;
-    let mut padding = 0;
-    if let Some(i) = ebsp.iter().rposition(|&byte| byte == TERMINATOR) {
-        let suffix = OwnedRbspBitReader::new(&ebsp[i + 1..]);
-        if !suffix.has_rbsp_stop_bit() {
-            padding = suffix.remaining_rbsp_bits()?;
+    c.scope(Emdf::F.rpu, |c| {
+        // Look ahead only to choose the framing. The prefix resets the
+        // zero run, so the first logical octet is contiguous in the EBSP.
+        // An unknown type has no VDR trailer or padding convention.
+        let body = &ebsp[1..];
+        if !body.is_empty() && rpu_type(&mut MsbBitReader::new(body))? != VDR_TYPE {
+            return Ok(Rpu::Other {
+                rpu_type: rpu_type(c)?,
+                payload_bits: c.rbsp_remainder(Emdf::F.other_rpu_data)?,
+            });
         }
-    }
-    c.scope(Emdf::F.rpu, |c| rpu(c, PayloadBits { total, padding }))
+        // A terminator resets the zero run. Trailing *logical* zeros
+        // may include escapes, even a final 00 00 03 with no next octet.
+        let content = body
+            .iter()
+            .rposition(|&byte| byte == TERMINATOR)
+            .map(|i| i + 1)
+            .filter(|&i| !OwnedRbspBitReader::new(&body[i..]).has_rbsp_stop_bit())
+            .unwrap_or(body.len());
+        let bits = OwnedRbspBitReader::new(&body[..content]).remaining_rbsp_bits()?;
+        let parsed = rpu(c, bits)?;
+        if content < body.len() {
+            c.rbsp_remainder(Emdf::F.trailing_zero_bytes)?;
+        }
+        Ok(parsed)
+    })
 }
 
 /// EBSP after the HEVC NAL unit header, including the RPU prefix.
@@ -337,15 +337,7 @@ pub(super) fn emdf(c: &mut impl BitCursor) -> WireCodecResult<Emdf> {
     fixed(c, f.codecdatae, 1, 0)?;
     fixed(c, f.discard_unknown_payload, 1, 1)?;
     let bytes = variable(c, f.emdf_payload_size, 8, 6, 512)?;
-    let header = c.scope(f.rpu, |c| {
-        rpu(
-            c,
-            PayloadBits {
-                total: bytes * u8::BITS,
-                padding: 0,
-            },
-        )
-    })?;
+    let header = c.scope(f.rpu, |c| rpu(c, bytes * u8::BITS))?;
     fixed(c, f.next_payload_id, 5, 0)?;
     fixed(c, f.protection_length_primary, 2, 1)?;
     fixed(c, f.protection_length_secondary, 2, 0)?;

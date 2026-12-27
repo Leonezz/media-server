@@ -388,6 +388,55 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
 }
 
 #[test]
+fn an_emdf_body_truncated_within_the_remaining_data_marks_that_field() {
+    let mut unknown = EMDF;
+    // Alter the format code, leaving the declared payload length unchanged.
+    unknown[13] ^= 8;
+    for (payload, name, byte, bit) in [
+        (&EMDF, "mapping_and_display_data", 19, 0),
+        (&unknown, "unsupported_vdr_data", 14, 6),
+    ] {
+        for end in 19..=27 {
+            let tree = inspect(&payload[..end]);
+            let tail = tree
+                .find_by_path(name)
+                .unwrap_or_else(|| panic!("missing {name} at {end}"));
+            assert_eq!(tail.status, NodeStatus::Truncated, "{name} at {end}");
+            assert_eq!(tail.span.start, BitPos::new(byte, bit));
+            assert_eq!(tail.span.end, BitPos::from_byte(end));
+            assert_eq!(tree.diagnostics.len(), 1);
+            assert_eq!(tree.diagnostics[0].span, tail.span);
+            assert!(tree.find_by_path("rpu_data_crc32").is_none());
+        }
+    }
+}
+
+#[test]
+fn the_final_hevc_escape_is_part_of_the_physical_tail() {
+    let padded = [&NAL[..], &[0, 0, 3]].concat();
+    let unknown = [0x19, 0x04, 0, 0, 3];
+    for (bytes, field, escapes, bits) in [
+        (&padded[..], "trailing_zero_bytes", &[33, 37, 46][..], 16),
+        (&unknown[..], "other_rpu_data", &[4][..], 18),
+    ] {
+        let report = dovi::inspect_nalu(bytes);
+        let parsed = dovi::decode_nalu(bytes).unwrap();
+        assert_eq!(report.parsed.unwrap(), parsed);
+        assert_eq!(report.tree.ebsp_escapes, escapes);
+        let end = BitPos::from_byte(bytes.len());
+        let tail = report.tree.find_by_path(field).unwrap();
+        assert_eq!(tail.span.end, end);
+        assert_eq!(tail.span.effective_bits, bits);
+        assert_eq!(report.tree.root().unwrap().span.end, end);
+        let byte = bytes.len() as u32 - 1;
+        assert!(
+            matches!(report.tree.node_at_bit(BitPos::new(byte, 0)), BitHit::EmulationPreventionByte { byte: found,.. } if found == byte)
+        );
+        continuous(&report.tree);
+    }
+}
+
+#[test]
 fn vdr_checksum_and_terminator_are_owned_by_the_damaged_field() {
     for (index, field) in [(39, "rpu_data_crc32"), (43, "rpu_terminator")] {
         let mut bad = NAL;

@@ -10,8 +10,26 @@ const LEVEL: u8 = 0;
 const MAX_DENOM: u64 = 23;
 const MAX_VDR_DEPTH_MINUS8: u64 = 6;
 const MAX_MAPPING_ID: u64 = 15;
-const COEFF_FIXED: u64 = 0;
-const COEFF_FLOAT: u64 = 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
+#[repr(u8)]
+enum Representation {
+    Fixed = 0,
+    Floating = 1,
+}
+
+impl TryFrom<u64> for Representation {
+    type Error = WireCodecError;
+
+    fn try_from(raw: u64) -> WireCodecResult<Self> {
+        Ok(
+            if bounded(raw, Self::Floating as u64)? == Self::Fixed as u64 {
+                Self::Fixed
+            } else {
+                Self::Floating
+            },
+        )
+    }
+}
 
 /// A reference in the VDR mapping namespace, distinct from DM metadata IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -176,13 +194,11 @@ const MAX_DEPTH_MINUS8: u64 = 8;
 fn sequence(c: &mut impl BitCursor) -> WireCodecResult<Sequence> {
     let f = Sequence::F;
     let chroma_resampling_explicit_filter_flag = c.bit(f.chroma_resampling_explicit_filter_flag)?;
-    let kind = c.try_map_bits(f.coefficients, 2, |code| bounded(code, COEFF_FLOAT))?;
-    let coefficients = if kind == COEFF_FIXED {
-        Coefficients::Fixed(FixedPoint {
+    let coefficients = match c.try_map_bits(f.coefficients, 2, Representation::try_from)? {
+        Representation::Fixed => Coefficients::Fixed(FixedPoint {
             coefficient_log2_denom: increment(c, FixedPoint::F.coefficient_log2_denom, MAX_DENOM)?,
-        })
-    } else {
-        Coefficients::Floating
+        }),
+        Representation::Floating => Coefficients::Floating,
     };
     Ok(Sequence {
         chroma_resampling_explicit_filter_flag,
@@ -199,8 +215,15 @@ fn sequence(c: &mut impl BitCursor) -> WireCodecResult<Sequence> {
     })
 }
 
-fn remainder(c: &mut impl BitCursor, field: FieldSpec) -> WireCodecResult<u32> {
-    let bits = c.available_bits_up_to(u32::MAX as usize) as u32;
+// Use the declared end, not the available prefix. For a short EMDF
+// input, the final field must own the failed read and its diagnostic.
+pub(super) fn remaining(c: &impl BitCursor) -> WireCodecResult<u32> {
+    c.section_remaining_bits()
+        .ok_or(WireCodecError::InvalidData("unbounded Dolby Vision syntax"))
+}
+
+pub(super) fn remainder(c: &mut impl BitCursor, field: FieldSpec) -> WireCodecResult<u32> {
+    let bits = remaining(c)?;
     if bits != 0 {
         c.bit_range(field, bits)?;
     }
