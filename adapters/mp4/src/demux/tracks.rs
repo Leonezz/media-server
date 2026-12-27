@@ -1213,6 +1213,7 @@ impl DemuxTracks {
                 .chain(&mut tracks.audio.alternates)
                 .map(|t| &mut t.frag),
             &tracks.all_trex,
+            |_, _| {},
         )?;
         let mut traf_senc: Vec<Vec<Option<SampleEncryptionEntry>>> =
             vec![Vec::new(); moof.trafs.len()];
