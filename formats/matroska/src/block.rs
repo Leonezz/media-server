@@ -27,10 +27,6 @@ pub enum Lacing {
 #[wire(spec = media_standards::RFC9559, syntax = "10.1", syntax = "10.2")]
 #[wire(name = "matroska_block")]
 #[wire_scope(
-    track,
-    doc = "Variable-size integer selecting the TrackNumber of the enclosed frames."
-)]
-#[wire_scope(
     flags,
     doc = "Block control octet, with additional keyframe and discardable flags for SimpleBlock."
 )]
@@ -49,7 +45,6 @@ pub enum Lacing {
     syntax = "10.3.3",
     doc = "Signed difference in bytes between successive frame sizes in an EBML lace."
 )]
-#[wire_scope(frame, doc = "One frame within the block, in stored order.")]
 #[wire_transient(
     reserved,
     doc = "Unused high flag bits reserved as zero, excluding the keyframe bit in a SimpleBlock."
@@ -68,12 +63,15 @@ pub enum Lacing {
     syntax = "10.3.2",
     doc = "One term of a Xiph frame length, with 255 indicating another term follows."
 )]
-#[wire_transient(
+#[wire_opaque(
     coded_frame,
     doc = "Encoded frame bytes delimited by the lace or by the end of the block."
 )]
 pub struct Block {
-    #[wire(skip)]
+    #[wire(
+        rename = "track",
+        doc = "Variable-size integer selecting the TrackNumber of the enclosed frames."
+    )]
     pub track_number: u64,
     /// Signed offset of the first frame from the Cluster timestamp in Track Ticks.
     #[wire(semantics = "11.2")]
@@ -89,7 +87,7 @@ pub struct Block {
     #[wire(semantics = "10.2")]
     pub discardable: Option<bool>,
     /// Half-open ranges within the block payload, including its header.
-    #[wire(skip)]
+    #[wire(rename = "frame", doc = "One frame within the block, in stored order.")]
     pub frames: Vec<Range<usize>>,
 }
 
@@ -107,7 +105,8 @@ impl WireInspectWith<BlockKind> for Block {
     fn decode_wire_with<C: ByteCursor>(c: &mut C, kind: BlockKind) -> Result<Self> {
         let f = Self::F;
         let total = c.remaining();
-        let track_number = vint::read(c, f.track, 8, |v, _| {
+        let track_number = vint::read(c, f.track_number, 8, |integer| {
+            let v = integer.data;
             if v == 0 {
                 Err(MatroskaError::TrackZero)
             } else {
@@ -144,7 +143,7 @@ impl WireInspectWith<BlockKind> for Block {
         let mut frames = Vec::with_capacity(lengths.len());
         for (index, len) in lengths.into_iter().enumerate() {
             let start = total - c.remaining();
-            c.scope_indexed(f.frame, index as u32, |frame| {
+            c.scope_indexed(f.frames, index as u32, |frame| {
                 frame.advance(f.coded_frame, len)
             })?;
             frames.push(start..total - c.remaining());
@@ -221,15 +220,15 @@ fn frame_lengths<C: ByteCursor>(c: &mut C, lacing: Lacing) -> Result<Vec<usize>>
                 }
                 checked(len, remaining - c.remaining())?
             } else if index == 0 {
-                vint::read(c, f.length, 8, |v, bits| checked(v, (bits / 7) as usize))?
+                vint::read(c, f.length, 8, |v| checked(v.data, v.octets()))?
             } else {
-                vint::read(c, f.delta, 8, |v, bits| {
+                vint::read(c, f.delta, 8, |v| {
                     // Signed VINT bias is determined by the encoded width.
-                    let delta = v as i64 - ((1i64 << (bits - 1)) - 1);
+                    let delta = v.data as i64 - ((1i64 << (v.data_bits() - 1)) - 1);
                     let next = (previous as u64)
                         .checked_add_signed(delta)
                         .ok_or(MatroskaError::LaceSize { index })?;
-                    checked(next, (bits / 7) as usize)
+                    checked(next, v.octets())
                 })?
             };
             Ok(len as usize)

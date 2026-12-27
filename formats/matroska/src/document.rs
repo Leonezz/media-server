@@ -4,6 +4,21 @@ use wire_codec::{ByteCursor, WireSchema};
 
 use crate::{MatroskaError as Error, Result, fields::*};
 
+const EBML_VERSION: u32 = 0x4286;
+const EBML_READ_VERSION: u32 = 0x42f7;
+const MAX_ID_LENGTH: u32 = 0x42f2;
+const MAX_SIZE_LENGTH: u32 = 0x42f3;
+const DOC_TYPE: u32 = 0x4282;
+const DOC_TYPE_VERSION: u32 = 0x4287;
+const DOC_TYPE_READ_VERSION: u32 = 0x4285;
+const TIMESTAMP_SCALE: u32 = 0x2ad7b1;
+const DURATION: u32 = 0x4489;
+const TITLE: u32 = 0x7ba9;
+const MUXING_APP: u32 = 0x4d80;
+const WRITING_APP: u32 = 0x5741;
+const DATE_UTC: u32 = 0x4461;
+const SEGMENT_UUID: u32 = 0x73a4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocType {
     Matroska,
@@ -21,99 +36,96 @@ impl Default for SizeLimit {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::RFC8794, syntax = "11.2", reference(spec = media_standards::RFC9559, role = constraint, clause = "4.3"))]
+#[wire(name = "matroska_document")]
 pub struct Document {
+    #[wire(
+        semantics = "11.2.2",
+        doc = "Version of the EBML specification used to encode the document."
+    )]
+    pub ebml_version: u64,
+    #[wire(
+        semantics = "11.2.3",
+        doc = "Minimum EBML reader version required to interpret the document."
+    )]
+    pub ebml_read_version: u64,
+    #[wire(
+        semantics = "11.2.4",
+        doc = "Maximum encoded width of an Element ID in bytes."
+    )]
+    pub ebml_max_id_length: u8,
+    #[wire(
+        rename = "doc_type",
+        semantics = "11.2.6",
+        doc = "ASCII identifier of the document type that supplies the EBML body schema."
+    )]
     pub kind: DocType,
+    #[wire(
+        rename = "doc_type_version",
+        semantics = "11.2.7",
+        doc = "Version of the document type used by the writer."
+    )]
     pub version: u64,
+    #[wire(
+        rename = "doc_type_read_version",
+        semantics = "11.2.8",
+        doc = "Minimum document type version that a reader must support to read the document."
+    )]
     pub read_version: u64,
+    #[wire(
+        rename = "ebml_max_size_length",
+        semantics = "11.2.5",
+        doc = "Maximum encoded width of an Element Data Size in bytes."
+    )]
     pub size_limit: SizeLimit,
 }
 
-#[derive(WireSchema)]
-#[wire(spec = media_standards::RFC8794, syntax = "11.2", reference(spec = media_standards::RFC9559, role = constraint, clause = "4.3"))]
-#[wire(name = "matroska_document")]
-#[wire_transient(
-    ebml_version,
-    semantics = "11.2.2",
-    doc = "Version of the EBML specification used to encode the document."
-)]
-#[wire_transient(
-    ebml_read_version,
-    semantics = "11.2.3",
-    doc = "Minimum EBML reader version required to interpret the document."
-)]
-#[wire_transient(
-    ebml_max_id_length,
-    semantics = "11.2.4",
-    doc = "Maximum encoded width of an Element ID in bytes."
-)]
-#[wire_transient(
-    ebml_max_size_length,
-    semantics = "11.2.5",
-    doc = "Maximum encoded width of an Element Data Size in bytes."
-)]
-#[wire_transient(
-    doc_type,
-    semantics = "11.2.6",
-    doc = "ASCII identifier of the document type that supplies the EBML body schema."
-)]
-#[wire_transient(
-    doc_type_version,
-    semantics = "11.2.7",
-    doc = "Version of the document type used by the writer."
-)]
-#[wire_transient(
-    doc_type_read_version,
-    semantics = "11.2.8",
-    doc = "Minimum document type version that a reader must support to read the document."
-)]
-struct Header;
-
-pub(super) fn document(c: &mut impl ByteCursor) -> Result<Document> {
-    let f = Header::F;
+pub(super) fn document(c: &mut impl ByteCursor, context: &mut Children) -> Result<Document> {
+    let f = Document::F;
     let (mut ebml, mut read, mut id_len, mut size_len) = (None, None, None, None);
     let (mut kind, mut version, mut read_version) = (None, None, None);
-    children(c, 8, |id, _, v| match id {
-        0x4286 => once(
+    context.read(c, |id, _, v, child| match id {
+        EBML_VERSION => once(
             &mut ebml,
             id,
             default_uint(v, f.ebml_version, id, 1, |n| n != 0)?,
         ),
-        0x42f7 => once(
+        EBML_READ_VERSION => once(
             &mut read,
             id,
             default_uint(v, f.ebml_read_version, id, 1, |n| n != 0)?,
         ),
-        0x42f2 => once(
+        MAX_ID_LENGTH => once(
             &mut id_len,
             id,
             default_uint(v, f.ebml_max_id_length, id, 4, |n| n == 4)?,
         ),
-        0x42f3 => once(
+        MAX_SIZE_LENGTH => once(
             &mut size_len,
             id,
-            default_uint(v, f.ebml_max_size_length, id, 8, |n| (1..=8).contains(&n))?,
+            default_uint(v, f.size_limit, id, 8, |n| (1..=8).contains(&n))?,
         ),
-        0x4282 => once(
+        DOC_TYPE => once(
             &mut kind,
             id,
-            map_string(v, f.doc_type, id, true, |s| match s {
+            map_string(v, f.kind, id, true, |s| match s {
                 "matroska" => Ok(DocType::Matroska),
                 "webm" => Ok(DocType::WebM),
                 _ => Err(Error::DocType),
             })?,
         ),
-        0x4287 => once(
+        DOC_TYPE_VERSION => once(
             &mut version,
             id,
-            default_uint(v, f.doc_type_version, id, 1, |n| n != 0)?,
+            default_uint(v, f.version, id, 1, |n| n != 0)?,
         ),
-        0x4285 => once(
+        DOC_TYPE_READ_VERSION => once(
             &mut read_version,
             id,
-            default_uint(v, f.doc_type_read_version, id, 1, |n| n != 0)?,
+            default_uint(v, f.read_version, id, 1, |n| n != 0)?,
         ),
-        _ => extension(v),
+        _ => child.extension(v),
     })?;
     let version = version.unwrap_or(1);
     let read_version = read_version.unwrap_or(1);
@@ -121,94 +133,91 @@ pub(super) fn document(c: &mut impl ByteCursor) -> Result<Document> {
         return Err(Error::Version);
     }
     Ok(Document {
-        kind: required(kind, 0x4282)?,
+        ebml_version: ebml.unwrap_or(1),
+        ebml_read_version: read.unwrap_or(1),
+        ebml_max_id_length: id_len.unwrap_or(4) as u8,
+        kind: required(kind, DOC_TYPE)?,
         version,
         read_version,
         size_limit: SizeLimit(size_len.unwrap_or(8) as u8),
     })
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Info {
-    /// Nanoseconds per segment tick.
-    pub timestamp_scale: u64,
-    /// Segment ticks, independent of any track's scaling factor.
-    pub duration: Option<f64>,
-}
-
-#[derive(WireSchema)]
+#[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(spec = media_standards::RFC9559, syntax = "5.1.2")]
 #[wire(name = "matroska_info")]
-#[wire_transient(
-    timestamp_scale,
-    semantics = "5.1.2.9",
-    doc = "Number of nanoseconds per Segment Tick."
-)]
-#[wire_transient(
-    duration,
-    semantics = "5.1.2.10",
-    doc = "Presentation duration of the Segment in Segment Ticks."
-)]
-#[wire_transient(
-    title,
-    semantics = "5.1.2.12",
-    doc = "Human-readable name of the Segment."
-)]
-#[wire_transient(
-    muxing_app,
-    semantics = "5.1.2.13",
-    doc = "Name and version of the muxing library or application."
-)]
-#[wire_transient(
-    writing_app,
-    semantics = "5.1.2.14",
-    doc = "Name and version of the application that created the file."
-)]
-#[wire_transient(
-    date_utc,
-    semantics = "5.1.2.11",
-    doc = "Creation time of the Segment as a signed nanosecond offset from 2001-01-01 00:00:00 UTC."
-)]
-#[wire_transient(
-    segment_uuid,
-    semantics = "5.1.2.1",
-    doc = "Binary 128-bit identifier that distinguishes this Segment from other Segments."
-)]
-struct SegmentFields;
+pub struct Info {
+    #[wire(semantics = "5.1.2.9", doc = "Number of nanoseconds per Segment Tick.")]
+    pub timestamp_scale: u64,
+    #[wire(
+        semantics = "5.1.2.10",
+        doc = "Presentation duration of the Segment in Segment Ticks."
+    )]
+    pub duration: Option<f64>,
+    #[wire(semantics = "5.1.2.12", doc = "Human-readable name of the Segment.")]
+    pub title: Option<String>,
+    #[wire(
+        semantics = "5.1.2.13",
+        doc = "Name and version of the muxing library or application."
+    )]
+    pub muxing_app: Option<String>,
+    #[wire(
+        semantics = "5.1.2.14",
+        doc = "Name and version of the application that created the file."
+    )]
+    pub writing_app: Option<String>,
+    #[wire(
+        semantics = "5.1.2.11",
+        doc = "Creation time of the Segment as a signed nanosecond offset from 2001-01-01 00:00:00 UTC."
+    )]
+    pub date_utc: Option<i64>,
+    #[wire(
+        semantics = "5.1.2.1",
+        doc = "Binary 128-bit identifier that distinguishes this Segment from other Segments."
+    )]
+    pub segment_uuid: Option<[u8; 16]>,
+}
 
-pub(super) fn info(c: &mut impl ByteCursor, max: u8) -> Result<Info> {
-    let f = SegmentFields::F;
+pub(super) fn info(c: &mut impl ByteCursor, context: &mut Children) -> Result<Info> {
+    let f = Info::F;
+    let (mut title, mut muxing_app, mut writing_app, mut date_utc, mut segment_uuid) =
+        (None, None, None, None, None);
     let (mut scale, mut duration) = (None, None);
-    children(c, max, |id, _, v| {
+    context.read(c, |id, _, v, child| {
         match id {
-            0x2ad7b1 => once(
+            TIMESTAMP_SCALE => once(
                 &mut scale,
                 id,
                 default_uint(v, f.timestamp_scale, id, 1_000_000, |n| n > 0)?,
             )?,
-            0x4489 => once(&mut duration, id, positive_float(v, f.duration, id)?)?,
-            0x7ba9 => {
-                string(v, f.title, id, false)?;
+            DURATION => once(&mut duration, id, positive_float(v, f.duration, id)?)?,
+            TITLE => {
+                once(&mut title, id, string(v, f.title, id, false)?)?;
             }
-            0x4d80 => {
-                string(v, f.muxing_app, id, false)?;
+            MUXING_APP => {
+                once(&mut muxing_app, id, string(v, f.muxing_app, id, false)?)?;
             }
-            0x5741 => {
-                string(v, f.writing_app, id, false)?;
+            WRITING_APP => {
+                once(&mut writing_app, id, string(v, f.writing_app, id, false)?)?;
             }
-            0x4461 => {
+            DATE_UTC => {
                 if !matches!(v.remaining(), 0 | 8) {
                     return Err(Error::Invalid { id });
                 }
-                signed(v, f.date_utc, id)?;
+                once(&mut date_utc, id, signed(v, f.date_utc, id)?)?;
             }
-            0x73a4 => v.advance(f.segment_uuid, 16)?,
-            _ => extension(v)?,
+            SEGMENT_UUID => once(&mut segment_uuid, id, v.array(f.segment_uuid)?)?,
+            _ => child.extension(v)?,
         }
         Ok(())
     })?;
     Ok(Info {
         timestamp_scale: scale.unwrap_or(1_000_000),
         duration,
+        title,
+        muxing_app,
+        writing_app,
+        date_utc,
+        segment_uuid,
     })
 }
