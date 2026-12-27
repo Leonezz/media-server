@@ -130,6 +130,7 @@ pub fn validate_vp8_sample(bytes: &Bytes) -> Mp4AdapterResult<()> {
 /// Convert an ISO BMFF `SampleEntry` into YAMS strongly-typed `VideoConfig` / `AudioConfig`.
 pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrackConfig> {
     match entry {
+        SampleEntry::PreservedAv2(source) => decode_sample_entry(source.entry()),
         SampleEntry::Av2 {
             config,
             visual,
@@ -784,6 +785,7 @@ pub(crate) fn encode_audio_entry_with_layout(
 /// `hvc1.1.6.L93.B0`, `av01.0.08M.08`, `av02.0000M`, `vp09.00.31.08`, `mp4a.40.2`, `Opus`).
 pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
     match entry {
+        SampleEntry::PreservedAv2(source) => rfc6381_codec_string(source.entry()),
         SampleEntry::Avc { kind, avcc, .. } => {
             if avcc.len() < 4 {
                 return None;

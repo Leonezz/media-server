@@ -4,6 +4,8 @@
 mod content;
 #[path = "av2/parameters.rs"]
 mod parameters;
+#[path = "av2/remux.rs"]
+mod remux;
 
 use super::*;
 use codec_av2::{

@@ -7,7 +7,7 @@ use std::{
 use super::{
     DEFAULT_MAX_FRAGMENT_BYTES, MOVIE_TIMESCALE, Mp4MuxStats, MuxAudioConfig, MuxVideoConfig,
     VIDEO_TIMESCALE,
-    av2::{Av2Track, Prepared},
+    av2::{Av2RemuxEntry, Av2Track, Prepared},
     build_mux_audio_config, encode_video_sample_payload, require_codec,
     timing::{
         AudioEdit, Cadence, SampleTimings, compute_sample_timings, edit_box, presentation_delay,
@@ -482,8 +482,28 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         Ok(())
     }
 
+    /// Select the original AV2 sample entry and its active configuration
+    /// before copying samples with [Self::write_sample]. A description
+    /// change takes effect only at a validated closed random access point.
+    pub fn write_av2_remux_config(
+        &mut self,
+        entry: &Av2RemuxEntry,
+        header: &MediaFrame,
+    ) -> Mp4AdapterResult<()> {
+        let (config, layer) = entry.checked(header)?;
+        self.check_pending_video(VideoCodecCommon::AV2, layer)?;
+        if self.av2.other_layer(layer) {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+        if let Some(current) = &self.video_cfg {
+            require_codec(current.codec, VideoCodecCommon::AV2)?;
+        }
+        self.av2.configure_source(entry, config, layer)
+    }
+
     /// Remux an access unit with its original sample description. Supply
-    /// each effective configuration through write_frame before its samples.
+    /// each effective configuration through [Self::write_frame] or
+    /// [Self::write_av2_remux_config] before its samples.
     /// Preserve bytes verbatim unless NAL lengths require normalization.
     pub fn write_sample(
         &mut self,

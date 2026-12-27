@@ -522,7 +522,7 @@ fn classify_sample_entry_codec(
         SampleEntry::Hevc { .. } => Mp4TrackCodec::Hevc,
         SampleEntry::Vvc { .. } => Mp4TrackCodec::Vvc,
         SampleEntry::Av1 { .. } => Mp4TrackCodec::Av1,
-        SampleEntry::Av2 { .. } => Mp4TrackCodec::Av2,
+        SampleEntry::Av2 { .. } | SampleEntry::PreservedAv2(_) => Mp4TrackCodec::Av2,
         SampleEntry::Vp8 { .. } => Mp4TrackCodec::Vp8,
         SampleEntry::Vp9 { .. } => Mp4TrackCodec::Vp9,
         SampleEntry::Opus { .. } => Mp4TrackCodec::Opus,
@@ -603,6 +603,7 @@ fn declared_track_duration_ticks(trak: &TrackBox, sample_count: u32) -> Option<u
 
 fn visual_header(entry: &SampleEntry) -> Option<&VisualSampleEntryHeader> {
     match entry {
+        SampleEntry::PreservedAv2(source) => visual_header(source.entry()),
         SampleEntry::ProRes { visual, .. }
         | SampleEntry::Avc { visual, .. }
         | SampleEntry::Hevc { visual, .. }
@@ -714,6 +715,7 @@ fn reason_for_entry_error(
         | SampleEntry::Eac3 { .. }
         | SampleEntry::Vvc { .. }
         | SampleEntry::Av2 { .. }
+        | SampleEntry::PreservedAv2(_)
         | SampleEntry::Unknown { .. } => Mp4TrackCapabilityReason::UnsupportedSampleEntry {
             fourcc: entry.format(),
         },

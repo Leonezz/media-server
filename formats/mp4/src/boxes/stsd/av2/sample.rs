@@ -169,7 +169,9 @@ impl ObuOrder {
 }
 
 impl InBandAv2CodecConfigurationBox {
-    fn check_obu(&self, obu: &Av2Obu, index: usize) -> Mp4FormatResult<()> {
+    /// Check an active sequence or multistream declaration against au2C.
+    /// Other OBU types carry no profile, level or tier for this check.
+    pub fn check_obu(&self, obu: &Av2Obu, index: usize) -> Mp4FormatResult<()> {
         let (profile, level, tier) = if let Some(s) = obu.sequence_header() {
             (s.seq_profile_idc, s.seq_level_idx, s.seq_tier)
         } else if let Some(m) = obu.msdo() {

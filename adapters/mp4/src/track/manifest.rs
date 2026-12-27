@@ -107,6 +107,10 @@ impl ManifestCodecs {
         // A later tfhd may select a different description. Check every slot
         // on this track, without borrowing an entry from an unselected track.
         for entry in &track.mdia.minf.stbl.stsd.entries {
+            let entry = match entry {
+                SampleEntry::PreservedAv2(source) => source.entry(),
+                entry => entry,
+            };
             let SampleEntry::Av2 { config, .. } = entry else {
                 return Err(mismatch());
             };

@@ -5,6 +5,7 @@ mod fragment;
 mod timing;
 mod tracks;
 
+pub use av2::Av2RemuxEntry;
 pub use boxes::encode_styp_box;
 pub use file::{Mp4Muxer, RemuxSample};
 pub(crate) use fragment::{Boundary, FragmentMux, InitKind, PreparedInit};

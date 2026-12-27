@@ -1651,7 +1651,12 @@ fn decode_description(
         (None, None, None)
     };
     let target = effective_entry.as_ref().unwrap_or(entry);
-    if cenc_info.is_some() && matches!(target, SampleEntry::Av2 { .. }) {
+    if cenc_info.is_some()
+        && matches!(
+            target,
+            SampleEntry::Av2 { .. } | SampleEntry::PreservedAv2(_)
+        )
+    {
         return Err(Mp4AdapterError::UnsupportedCodec(
             "encrypted AV2 track".into(),
         ));

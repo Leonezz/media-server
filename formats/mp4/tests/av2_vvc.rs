@@ -14,8 +14,8 @@ use codec_av2::{
 use mp4_formats::boxes::{
     Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample,
     Av2SampleEntryKind::{self, Au02, Av02},
-    CmafAv2Sequence, ColourType, InBandAv2CodecConfigurationBox, OutOfBandAv2CodecConfigurationBox,
-    PixelChannelId,
+    Av2SourceEntry, CmafAv2Sequence, ColourType, InBandAv2CodecConfigurationBox,
+    OutOfBandAv2CodecConfigurationBox, PixelChannelId,
 };
 use mp4_formats::{
     box_type::BoxType,
@@ -1000,6 +1000,76 @@ fn extended_pixi_flags_labels_matching_and_atomic_write() {
     let mut buf = BytesMut::from(&b"prefix"[..]);
     assert!(stsd.encode(&mut ByteWriter::new(&mut buf)).is_err());
     assert_eq!(&buf[..], b"prefix");
+}
+
+#[cfg(feature = "av2")]
+#[test]
+fn preserved_av2_entries_use_bounded_wire_syntax_and_keep_extended_headers() {
+    let source = description(b"au02", &[(b"colr", NCLX), (b"au2C", &[1, 15])]);
+    let mut large = vec![0, 0, 0, 1, b'a', b'u', b'0', b'2'];
+    large.extend_from_slice(&(source.len() as u64).to_be_bytes());
+    large.extend_from_slice(&source[16..]);
+    for (raw, header) in [(source.slice(8..), 8), (Bytes::from(large), 16)] {
+        let report = Av2SourceEntry::inspect_bytes(raw.clone());
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed, Av2SourceEntry::decode_exact(raw.clone()).unwrap());
+        coverage(&report.tree, raw.len());
+        field(
+            &report.tree,
+            "entry.visual.width",
+            (header + 24) * 8,
+            16,
+            SyntaxValue::UInt(64),
+        );
+        field(
+            &report.tree,
+            "entry.child_box[1].box_payload.au2C.fields.unused",
+            (raw.len() - 2) * 8 + 4,
+            1,
+            SyntaxValue::Bool(false),
+        );
+        let mut nonzero = raw.to_vec();
+        nonzero[raw.len() - 2] = 9;
+        let bad = Av2SourceEntry::inspect_bytes(nonzero.into());
+        assert!(matches!(
+            bad.parsed,
+            Err(Mp4FormatError::InvalidField {
+                field: "unused",
+                ..
+            })
+        ));
+        let unused = bad
+            .tree
+            .find_by_path("entry.child_box[1].box_payload.au2C.fields.unused")
+            .unwrap();
+        assert_eq!(unused.status, NodeStatus::Invalid);
+        assert_eq!(unused.span.start, BitPos::new((raw.len() - 2) as u32, 4));
+        assert_eq!(parsed.encode_to_bytes().unwrap(), raw);
+        let original = SampleEntry::PreservedAv2(std::sync::Arc::new(parsed));
+        assert_eq!(original.format(), FourCC::AU02);
+        assert_eq!(original.data_reference_index(), 1);
+        assert_eq!(&original.decoder_record().unwrap()[..], &[1, 15]);
+        let table = SampleDescriptionBox {
+            full_header: Default::default(),
+            entries: vec![original],
+        };
+        assert_eq!(&table.encode_to_bytes().unwrap()[8..], raw);
+        for len in 0..raw.len() {
+            let truncated = raw.slice(..len);
+            let plain = Av2SourceEntry::decode_exact(truncated.clone()).unwrap_err();
+            let traced = Av2SourceEntry::inspect_bytes(truncated);
+            assert_eq!(traced.parsed.unwrap_err().to_string(), plain.to_string());
+            assert!(!traced.tree.diagnostics.is_empty());
+        }
+    }
+    for child in [b"sinf", b"zzzz", b"au2C"] {
+        let unhandled = description(b"au02", &[(b"au2C", &[1, 15]), (child, &[])]);
+        let input = unhandled.slice(8..);
+        let err = Av2SourceEntry::decode_exact(input.clone()).unwrap_err();
+        let report = Av2SourceEntry::inspect_bytes(input);
+        assert_eq!(report.parsed.unwrap_err().to_string(), err.to_string());
+        assert!(!report.tree.diagnostics.is_empty());
+    }
 }
 
 #[cfg(feature = "av2")]

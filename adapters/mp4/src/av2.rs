@@ -549,6 +549,14 @@ pub(crate) fn assemble(
     }
     let unit = assembler.assemble_external_unit(offset, sample.into_obus())?;
     let selected = active(&unit)?;
+    validate_pixels(pixi, selected)?;
+    Ok(unit)
+}
+
+pub(crate) fn validate_pixels(
+    pixi: Option<&Av2PixelInformationBox>,
+    selected: &Av2FrameConfig,
+) -> Mp4AdapterResult<()> {
     if let Some(pixi) = pixi {
         pixi.validate_sequence(&selected.syntax().prefix)?;
         if pixi
@@ -561,5 +569,5 @@ pub(crate) fn assemble(
             ));
         }
     }
-    Ok(unit)
+    Ok(())
 }

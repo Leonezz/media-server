@@ -18,7 +18,7 @@ use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
 };
 
-fn same(a: &Av2Obu, b: &Av2Obu) -> bool {
+pub(super) fn same(a: &Av2Obu, b: &Av2Obu) -> bool {
     a.header() == b.header() && a.payload() == b.payload()
 }
 
