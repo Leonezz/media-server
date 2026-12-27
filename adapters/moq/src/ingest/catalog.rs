@@ -54,6 +54,7 @@ fn prepare_binding(
     name: &FullTrackName,
     source: Option<&MsfInitSource>,
     props: Option<&LocHeaderView>,
+    object_streams_since: Option<Location>,
 ) -> MoqAdapterResult<IngestTrackBinding> {
     let invalid = |issue| MoqAdapterError::InvalidTrack { index, issue };
     let context = |role: &'static str| {
@@ -87,6 +88,7 @@ fn prepare_binding(
     }
     let mut binding = IngestTrackBinding {
         role: role.clone(),
+        object_streams_since,
         codec,
         name: name.clone(),
         catalog_index: Some(index),
@@ -225,6 +227,7 @@ impl MoqIngestEngine {
                     track,
                     current.init.as_ref(),
                     Some(view),
+                    current.object_streams_since,
                 )?;
                 if let Some(item) = binding.configuration_item() {
                     out.push(item);
@@ -340,6 +343,7 @@ impl MoqIngestEngine {
         candidate.expected_tracks = self.expected_tracks.clone();
         candidate.unreported_expired = self.unreported_expired;
         candidate.catalog_namespace = self.catalog_namespace.clone();
+        candidate.selection = self.selection.clone();
         candidate.catalog_compression = self.catalog_compression;
         let declared: HashSet<_> = snap
             .tracks
@@ -353,7 +357,11 @@ impl MoqIngestEngine {
                 continue;
             };
             let name = track.full_track_name(&self.catalog_namespace);
+            if !self.selection.wants(&name, &role) {
+                continue;
+            }
             let source = snap.init_source(track)?;
+            let object_mapping = track.stream_mapping()? == MsfStreamMapping::Object;
             let previous = self.tracks.get(&name);
             let previous_track = previous
                 .and_then(|binding| self.catalog.as_ref()?.tracks.get(binding.catalog_index?));
@@ -370,6 +378,8 @@ impl MoqIngestEngine {
             {
                 let mut reused = binding.clone();
                 reused.catalog_index = Some(index);
+                reused.object_streams_since =
+                    object_mapping.then_some(binding.object_streams_since.unwrap_or(location));
                 candidate.tracks.insert(name, reused);
                 continue;
             }
@@ -380,6 +390,7 @@ impl MoqIngestEngine {
                 &name,
                 source,
                 self.track_properties.get(&name).map(|h| &h.loc),
+                object_mapping.then_some(location),
             )?;
             if let Some(item) = binding.configuration_item() {
                 out.push(item);

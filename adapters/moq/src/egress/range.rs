@@ -140,6 +140,21 @@ impl SubscriptionRange {
         (start <= end).then_some((start, end))
     }
 
+    /// First permitted Object ID within a group. Never rewind a Next Object
+    /// subscription to zero when its frozen boundary is inside this group.
+    pub(crate) fn first_object(self, group: GroupId) -> Option<ObjectId> {
+        use std::ops::Bound;
+        let object = match self.start {
+            Bound::Included(start) if start.group == group => start.object,
+            Bound::Excluded(start) if start.group == group => {
+                ObjectId(start.object.0.checked_add(1)?)
+            }
+            _ => ObjectId(0),
+        };
+        let first = Location { group, object };
+        self.permits(first, first).then_some(object)
+    }
+
     /// A subgroup header identifies a group before any object IDs are known.
     pub fn intersects_group(&self, group: GroupId) -> bool {
         use std::ops::Bound;

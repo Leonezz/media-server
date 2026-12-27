@@ -1,4 +1,7 @@
 mod catalog;
+mod order;
+
+pub use order::{ObjectStreamOrder, OrderedObjects};
 #[cfg(test)]
 mod tests;
 
@@ -28,8 +31,8 @@ use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::{LocHeaderView, LocProperty},
     msf::{
-        MsfCatalog, MsfCatalogDocument, MsfCompression, MsfInitSource, MsfOperation, MsfTrack,
-        MsfTrackRole,
+        MsfCatalog, MsfCatalogDocument, MsfCompression, MsfInitSource, MsfOperation,
+        MsfStreamMapping, MsfTrack, MsfTrackRole,
     },
     primitives::{FullTrackName, GroupId, Location, ObjectId, TrackNamespace},
 };
@@ -133,6 +136,8 @@ struct PendingPreCatalogObject {
 #[derive(Debug, Clone)]
 struct IngestTrackBinding {
     role: MsfTrackRole,
+    // The catalog that installed the current independent-stream decoder.
+    object_streams_since: Option<Location>,
     codec: WebCodecsCodec,
     timescale: Option<NonZeroU64>,
     name: FullTrackName,
@@ -163,9 +168,31 @@ impl TrackProgress {
     }
 }
 
+/// The entire directory is validated, but only selected media needs a decoder
+/// configuration. A historical read binds one exact full track name.
+#[derive(Clone)]
+pub enum MediaSelection {
+    Roles { video: bool, audio: bool },
+    Track(FullTrackName),
+}
+
+impl MediaSelection {
+    fn wants(&self, name: &FullTrackName, role: &MsfTrackRole) -> bool {
+        match self {
+            Self::Track(target) => name == target,
+            Self::Roles { video, audio } => match role {
+                MsfTrackRole::Video => *video,
+                MsfTrackRole::Audio => *audio,
+                _ => false,
+            },
+        }
+    }
+}
+
 /// Per-publication MSF and LOC depackager.
 pub struct MoqIngestEngine {
     catalog: Option<MsfCatalog>,
+    selection: MediaSelection,
     catalog_namespace: TrackNamespace,
     catalog_compression: Option<MsfCompression>,
     track_properties: HashMap<FullTrackName, TrackProperties>,
@@ -218,6 +245,10 @@ impl MoqIngestEngine {
     ) -> Self {
         Self {
             catalog: None,
+            selection: MediaSelection::Roles {
+                video: true,
+                audio: true,
+            },
             catalog_namespace: TrackNamespace(Vec::new()),
             catalog_compression: None,
             track_properties: HashMap::new(),
@@ -234,6 +265,11 @@ impl MoqIngestEngine {
             retired_tracks: VecDeque::new(),
             unreported_expired: 0,
         }
+    }
+
+    pub fn with_media_selection(mut self, selection: MediaSelection) -> Self {
+        self.selection = selection;
+        self
     }
 
     pub fn with_catalog_namespace(mut self, namespace: TrackNamespace) -> Self {
@@ -416,6 +452,22 @@ impl MoqIngestEngine {
         self.tracks.keys().cloned().collect()
     }
 
+    /// Only this mapping permits independent subgroup streams for each LOC object.
+    pub fn uses_object_streams(&self, name: &FullTrackName) -> bool {
+        self.tracks
+            .get(name)
+            .is_some_and(|b| b.object_streams_since.is_some())
+    }
+
+    /// On a newly committed catalog, only preserve waiting objects for a
+    /// reused decoder and an uninterrupted independent-stream mapping.
+    pub fn continues_object_streams(&self, name: &FullTrackName) -> bool {
+        self.tracks
+            .get(name)
+            .and_then(|b| b.object_streams_since)
+            .is_some_and(|since| Some(since) < self.last_catalog_location)
+    }
+
     pub fn track_config(&self, name: &FullTrackName) -> Option<&Arc<MediaFrame>> {
         self.tracks.get(name)?.config.as_ref()
     }
@@ -489,6 +541,7 @@ impl MoqIngestEngine {
             {
                 provisional = Some(IngestTrackBinding {
                     role: MsfTrackRole::Video,
+                    object_streams_since: None,
                     codec: codec.clone(),
                     name: track_name.clone(),
                     catalog_index: None,

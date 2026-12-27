@@ -367,6 +367,44 @@ fn namespaced_track_properties_and_object_initialization_use_separate_clocks() {
 }
 
 #[test]
+fn unselected_codecs_remain_in_the_catalog_without_requiring_a_decoder() {
+    let catalog = br#"{"version":"draft-02","tracks":[
+        {"name":"sound","packaging":"loc","isLive":true,"role":"audio",
+         "codec":"mp4a.40.34","bitrate":96000,"samplerate":48000,"channelConfig":"2"},
+        {"name":"video","packaging":"loc","isLive":true,"role":"video",
+         "codec":"vp8","bitrate":96000,"framerate":30,"width":320,"height":240}
+    ]}"#;
+    let video = FullTrackName::new(TrackNamespace(vec![]), "video");
+    let audio = FullTrackName::new(TrackNamespace(vec![]), "sound");
+    for selection in [
+        MediaSelection::Roles {
+            video: true,
+            audio: false,
+        },
+        MediaSelection::Track(video.clone()),
+    ] {
+        let mut engine = MoqIngestEngine::new().with_media_selection(selection);
+        receive(&mut engine, 0, 0, &[], catalog).unwrap();
+        assert_eq!(engine.catalog().unwrap().tracks.len(), 2);
+        assert_eq!(engine.declared_media_track_names(), vec![video.clone()]);
+        let delta = br#"{"generatedAt":2,"deltaUpdate":[
+            {"op":"update","tracks":[{"parentName":"sound","bitrate":128000}]}
+        ]}"#;
+        receive(&mut engine, 0, 1, &[], delta).unwrap();
+        assert_eq!(engine.catalog().unwrap().tracks[0].bitrate, Some(128000));
+        assert!(engine.track_config(&audio).is_none());
+        assert!(engine.track_config(&video).is_some());
+    }
+    let mut engine = MoqIngestEngine::new().with_media_selection(MediaSelection::Track(audio));
+    let error = receive(&mut engine, 0, 0, &[], catalog).unwrap_err();
+    assert!(
+        yams_diagnostics::typed_causes::<MoqAdapterError>(&error)
+            .any(|cause| matches!(cause, MoqAdapterError::UnsupportedAudioCodec))
+    );
+    assert!(engine.catalog().is_none());
+}
+
+#[test]
 fn deferred_initialization_rejects_invalid_declarations_before_subscribing() {
     let mut engine = MoqIngestEngine::new();
     let unsupported = br#"{"version":"draft-02","tracks":[

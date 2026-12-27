@@ -64,6 +64,8 @@ pub enum MoqAdapterError {
     Timestamp { group: u64, object: u64 },
     #[error("pre-catalog queue exceeded its object or byte budget")]
     PreCatalogLimit,
+    #[error("out-of-order MSF subgroups exceeded the object, byte or time budget")]
+    ObjectOrderLimit,
     #[error("catalog update at {group}/{object} requires a preceding object")]
     CatalogGap { group: u64, object: u64 },
     #[error("invalid catalog group: {0}")]
@@ -106,6 +108,7 @@ impl MoqAdapterError {
                 reason!("moq.timestamp", group = *group, object = *object)
             }
             Self::PreCatalogLimit => reason!("moq.pre_catalog_limit"),
+            Self::ObjectOrderLimit => reason!("moq.object_order_limit"),
             Self::CatalogGap { group, object } => {
                 reason!("moq.catalog_gap", group = *group, object = *object)
             }
