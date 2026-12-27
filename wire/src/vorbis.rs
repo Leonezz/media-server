@@ -146,6 +146,19 @@ impl CommentFields {
     }
 }
 
+// The equals sign is part of the length on the wire. Use the same
+// length diagnostic for an oversized component and an oversized pair.
+fn field_length(name: usize, value: usize) -> WireCodecResult<u32> {
+    let bytes = name
+        .checked_add(1)
+        .and_then(|n| n.checked_add(value))
+        .ok_or(WireCodecError::LengthOverflow {
+            value: usize::MAX,
+            max: u32::MAX as usize,
+        })?;
+    length(bytes)
+}
+
 fn length(n: usize) -> WireCodecResult<u32> {
     u32::try_from(n).map_err(|_| WireCodecError::LengthOverflow {
         value: n,
@@ -173,12 +186,7 @@ impl NameAlphabet {
         error: impl FnOnce(usize, CommentIssue) -> E,
     ) -> Result<(), E> {
         self.validate(name).map_err(|e| error(name.len(), e))?;
-        let bytes = u64::from(length(name.len())?) + 1 + u64::from(length(value.len())?);
-        let len = u32::try_from(bytes).map_err(|_| WireCodecError::ValueOutOfRange {
-            value: bytes,
-            min: 0,
-            max: u64::from(u32::MAX),
-        })?;
+        let len = field_length(name.len(), value.len())?;
         w.write_u32_le(len);
         w.write_slice(name.as_bytes());
         w.write_u8(b'=');
@@ -191,6 +199,17 @@ impl NameAlphabet {
 mod tests {
     use super::*;
     use bytes::BytesMut;
+
+    #[test]
+    fn field_length_counts_the_delimiter_and_preserves_overflow_diagnostics() {
+        let half = (u32::MAX / 2) as usize;
+        assert_eq!(field_length(half, half).unwrap(), u32::MAX);
+        for (name, value) in [(half, half + 1), (1, u32::MAX as usize), (usize::MAX, 1)] {
+            assert!(
+                matches!(field_length(name,value), Err(WireCodecError::LengthOverflow{value:actual,max}) if max==u32::MAX as usize && actual==name.saturating_add(1).saturating_add(value))
+            );
+        }
+    }
 
     #[test]
     fn names_follow_the_container_alphabet_and_checked_writes_are_atomic() {
