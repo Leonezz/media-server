@@ -288,6 +288,31 @@ fn read_indices<C: ByteCursor>(
     })
 }
 
+// Wire failures belong to AV1 even when the visitor has a different error type.
+fn read_tile_data(
+    c: &mut impl ByteCursor,
+    grid: &TileInfo,
+    last: bool,
+) -> Av1CodecResult<(Bytes, ArithmeticTrace)> {
+    let f = &Group::F;
+    let size = if last {
+        // A tile must include at least a termination bit. Request
+        // a byte even at EOF to produce the precise Truncated node.
+        c.remaining().max(1)
+    } else {
+        let raw = match grid.tile_size_bytes {
+            1 => c.u8(f.tile_size_minus_1).map(u32::from),
+            2 => c.u16_le(f.tile_size_minus_1).map(u32::from),
+            3 => c.u24_le(f.tile_size_minus_1),
+            _ => c.u32_le(f.tile_size_minus_1),
+        }?;
+        (raw as usize)
+            .checked_add(1)
+            .ok_or_else(|| group_error("tile_size_minus_1", "tile size overflow"))?
+    };
+    Ok(c.take_partition(f.tile_data, None, size)?)
+}
+
 /// Read one bounded tile group, returning the expected index of the next
 /// group. The visitor sees each partition once. Its arithmetic trace is
 /// attached to the original bytes on both success and failure.
@@ -307,26 +332,8 @@ where
     let (start, end) = read_indices(c, grid, expected_start, in_frame)?;
     for index in start..=end {
         c.scope_indexed(f.tile, index as u32, |c| {
-            let size = if index == end {
-                // A tile must include at least a termination bit. Request
-                // a byte even at EOF to produce the precise Truncated node.
-                c.remaining().max(1)
-            } else {
-                let raw = match grid.tile_size_bytes {
-                    1 => c.u8(f.tile_size_minus_1).map(u32::from),
-                    2 => c.u16_le(f.tile_size_minus_1).map(u32::from),
-                    3 => c.u24_le(f.tile_size_minus_1),
-                    _ => c.u32_le(f.tile_size_minus_1),
-                }
-                .map_err(Av1CodecError::from)?;
-                (raw as usize)
-                    .checked_add(1)
-                    .ok_or_else(|| group_error("tile_size_minus_1", "tile size overflow"))?
-            };
-            let offset = total - c.remaining();
-            let (bytes, mut trace) = c
-                .take_partition(f.tile_data, None, size)
-                .map_err(Av1CodecError::from)?;
+            let (bytes, mut trace) = read_tile_data(c, grid, index == end)?;
+            let data_end = total - c.remaining();
             let row = index / grid.cols();
             let col = index % grid.cols();
             let tile = Tile {
@@ -337,7 +344,7 @@ where
                 mi_row_end: grid.mi_row_starts[row + 1],
                 mi_col_start: grid.mi_col_starts[col],
                 mi_col_end: grid.mi_col_starts[col + 1],
-                range: offset..offset + size,
+                range: data_end - bytes.len()..data_end,
             };
             let result = visit(tile, bytes, &mut trace);
             c.finish_partition(trace);

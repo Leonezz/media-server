@@ -134,7 +134,7 @@ where
                 )
                 .await?
                 .handle;
-            prepare(handle, authorized).await
+            Ok::<_, HttpServerError>(prepare(handle, authorized).await?)
         }
     };
 
@@ -157,7 +157,7 @@ where
             }
             Err(err) => return Err(err.into()),
         };
-        match load(authorized).await.map_err(HttpServerError::from) {
+        match load(authorized).await {
             Ok(item) => prepared.push(item),
             // A missing layer must not hide a more specific failure from another layer.
             Err(error) if error.status() == StatusCode::NOT_FOUND && failure.is_some() => {}

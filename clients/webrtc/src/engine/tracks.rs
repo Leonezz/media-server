@@ -8,7 +8,7 @@ use rtp_adapter::{
     engine::{RtpEgressTrackEngine, RtpIngestTrackEngine},
     sdp::RtpTrackSpec,
 };
-use rtp_formats::{header::PayloadType, payload_types::RtpCodec};
+use rtp_formats::payload_types::RtpCodec;
 use rtp_session::{
     fec::{AudioRedSender, FecReceiver, VideoFecMode, VideoFecSender},
     mux::RtpMuxedEngine,
@@ -195,8 +195,7 @@ impl TrackSetup<'_> {
                         Some(NegotiatedVideoFec::FlexFec {
                             payload_type, ssrc, ..
                         }) => {
-                            let pt = PayloadType::try_from(payload_type)
-                                .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                            let pt = webrtc_proto::negotiate::fec_payload_type(payload_type)?;
                             let mut fec_ssrc = preferred_fec_ssrc
                                 .unwrap_or_else(|| ssrc.wrapping_add(layer_idx as u32));
                             while fec_ssrc == 0 || used_ssrcs.contains(&fec_ssrc) {
@@ -215,10 +214,8 @@ impl TrackSetup<'_> {
                             ))
                         }
                         Some(NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt }) => {
-                            let red_pt = PayloadType::try_from(red_pt)
-                                .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
-                            let ulpfec_pt = PayloadType::try_from(ulpfec_pt)
-                                .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                            let red_pt = webrtc_proto::negotiate::fec_payload_type(red_pt)?;
+                            let ulpfec_pt = webrtc_proto::negotiate::fec_payload_type(ulpfec_pt)?;
                             Ok((
                                 Some(VideoFecSender::new(
                                     VideoFecMode::RedUlpFec { red_pt, ulpfec_pt },
@@ -357,8 +354,7 @@ impl TrackSetup<'_> {
         };
         let audio_red_tx =
             if let (Some(af), Some(track)) = (negotiated.audio_fec, &negotiated.audio) {
-                let pt = PayloadType::try_from(af.red_pt)
-                    .map_err(webrtc_proto::errors::WebRtcProtoError::from)?;
+                let pt = webrtc_proto::negotiate::fec_payload_type(af.red_pt)?;
                 let red_mtu = negotiated
                     .extmap
                     .packetizer_mtu(mtu, &track.mid, None, false)?;

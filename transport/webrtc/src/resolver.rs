@@ -119,7 +119,7 @@ async fn resolve_with(
         let addresses = match result {
             Ok(addresses) => addresses,
             Err(error) => {
-                if let Some(count) = failures.record() {
+                if let Some(count) = failures.record_at(tokio::time::Instant::now().into_std()) {
                     log_failure!(
                         DEBUG,
                         "ice.resolve",

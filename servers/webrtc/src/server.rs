@@ -276,7 +276,7 @@ impl WebRtcServer {
                             );
                         }
                         Err(err) => {
-                            if let Some(count) = read_failures_v4.record() {
+                            if let Some(count) = read_failures_v4.record_at(std::time::Instant::now()) {
                                 log_failure!(WARN, "webrtc.udp.receive", &err, err.diagnostic_or("webrtc.udp"),
                                     "UDP receive failed", ipv6 = false, count = count);
                             }
@@ -298,7 +298,7 @@ impl WebRtcServer {
                             );
                         }
                         Err(err) => {
-                            if let Some(count) = read_failures_v6.record() {
+                            if let Some(count) = read_failures_v6.record_at(std::time::Instant::now()) {
                                 log_failure!(WARN, "webrtc.udp.receive", &err, err.diagnostic_or("webrtc.udp"),
                                     "UDP receive failed", ipv6 = true, count = count);
                             }

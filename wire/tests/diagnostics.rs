@@ -41,18 +41,20 @@ enum ClientError {
 
 fn decode(bytes: &[u8], width: u8, track_id: u8, dts_ms: u64) -> Result<(), ClientError> {
     let mut reader = ByteReader::from_slice(bytes);
-    split_length_prefixed_nalus(&mut reader, width)
-        .map_err(CodecError::from)
-        .ctx(AdapterError::DecodeVideo, |err| {
-            frame!(
-                "flv.decode_video",
-                track_id,
-                dts_ms,
-                len_bytes = width,
-                codec = "avc"
-            )
-            .with_reason(err.diagnostic())
-        })?;
+    let mut decode_sample = || -> Result<(), CodecError> {
+        split_length_prefixed_nalus(&mut reader, width)?;
+        Ok(())
+    };
+    decode_sample().ctx(AdapterError::DecodeVideo, |err| {
+        frame!(
+            "flv.decode_video",
+            track_id,
+            dts_ms,
+            len_bytes = width,
+            codec = "avc"
+        )
+        .with_reason(err.diagnostic())
+    })?;
     Ok(())
 }
 

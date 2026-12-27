@@ -115,7 +115,8 @@ pub struct WebRtcClientEngine<T: WireTap = NoopTap> {
     invalid_srtp: FailureCount,
     invalid_rtp: FailureCount,
     invalid_rtcp: FailureCount,
-    sctp_failures: FailureCount,
+    sctp_rx_failures: FailureCount,
+    sctp_timeout_failures: FailureCount,
 }
 
 impl<T: WireTap> WebRtcClientEngine<T> {
@@ -178,7 +179,8 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             invalid_srtp: FailureCount::default(),
             invalid_rtp: FailureCount::default(),
             invalid_rtcp: FailureCount::default(),
-            sctp_failures: FailureCount::default(),
+            sctp_rx_failures: FailureCount::default(),
+            sctp_timeout_failures: FailureCount::default(),
         };
 
         let candidates = engine.negotiated.remote_candidates.clone();
@@ -360,7 +362,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         self.poll_watchdogs(now)?;
         if let Some(sctp) = self.sctp.as_mut()
             && let Err(err) = sctp.handle_timeout(now)
-            && let Some(count) = self.sctp_failures.record()
+            && let Some(count) = self.sctp_timeout_failures.record_at(now)
         {
             log_failure!(
                 WARN,
@@ -432,7 +434,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             }
             if let Some(sctp) = self.sctp.as_mut()
                 && let Err(err) = sctp.handle_packet(now, &app_data)
-                && let Some(count) = self.sctp_failures.record()
+                && let Some(count) = self.sctp_rx_failures.record_at(now)
             {
                 log_failure!(
                     WARN,
@@ -678,7 +680,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         let plaintext = match plaintext {
             Ok(pt) => pt,
             Err(e) => {
-                if let Some(count) = self.invalid_srtp.record() {
+                if let Some(count) = self.invalid_srtp.record_at(now) {
                     log_failure!(
                         DEBUG,
                         "webrtc.unprotect",
@@ -712,7 +714,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             let (_, feedback_events) = match self.mux_engine.on_incoming_rtcp(&plaintext, now) {
                 Ok(out) => out,
                 Err(e) => {
-                    if let Some(count) = self.invalid_rtcp.record() {
+                    if let Some(count) = self.invalid_rtcp.record_at(now) {
                         log_failure!(
                             DEBUG,
                             "webrtc.demux",
@@ -735,7 +737,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 Ok(Some(pkt)) => pkt,
                 Ok(None) => return Ok(()),
                 Err(e) => {
-                    if let Some(count) = self.invalid_rtp.record() {
+                    if let Some(count) = self.invalid_rtp.record_at(now) {
                         log_failure!(
                             DEBUG,
                             "webrtc.demux",
