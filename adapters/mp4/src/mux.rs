@@ -54,16 +54,24 @@ fn require_codec<C: PartialEq + std::fmt::Debug>(expected: C, actual: C) -> Mp4A
     Ok(())
 }
 
-fn encode_video_sample_payload(
+fn validate_video_sample_codec(
     codec: VideoCodecCommon,
     payload: &VideoFrameUnit,
-) -> Mp4AdapterResult<Bytes> {
+) -> Mp4AdapterResult<()> {
     require_codec(codec, payload.codec_id())?;
     if !crate::track::supports_video_codec(codec) {
         return Err(Mp4AdapterError::UnsupportedCodec(
             codec.get_codec_name().into(),
         ));
     }
+    Ok(())
+}
+
+fn encode_video_sample_payload(
+    codec: VideoCodecCommon,
+    payload: &VideoFrameUnit,
+) -> Mp4AdapterResult<Bytes> {
+    validate_video_sample_codec(codec, payload)?;
     if let VideoFrameUnit::Vp8 { frame } = payload {
         crate::track::validate_vp8_sample(frame)?;
         return Ok(frame.clone());
