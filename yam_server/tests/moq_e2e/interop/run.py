@@ -35,7 +35,15 @@ from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
-from verify import objects, source_packets, verify, verify_client, verify_discovery
+from verify import (
+    PAYLOAD_LINE,
+    complete_loc_samples,
+    objects,
+    source_packets,
+    verify,
+    verify_client,
+    verify_discovery,
+)
 
 HERE = Path(__file__).resolve().parent
 # src/moq.c from meetecho/imquic@134ccba28182456d3a2ee999b3b73733da76f2cb.
@@ -242,9 +250,9 @@ otlp_enable = false
         return fetched
 
     def finish_subscription(subscriber, tag, role):
-        # Control and media cross independently on QUIC streams. Do not stop
-        # the demo on PUBLISH_DONE while the final LOC objects are in flight.
-        wait_for("all LOC samples", subscriber, lambda: log(tag).count("Property '16'") >= len(packets))
+        # PUBLISH_DONE can precede the last media callback. SIGINT also prints
+        # to stdout, so wait for the payload newline before stopping the demo.
+        wait_for("all LOC payloads", subscriber, lambda: complete_loc_samples(log(tag)) >= len(packets))
         wait_for("three PUBLISH_DONE messages", subscriber, lambda: log(tag).count(">> PUBLISH_DONE") >= 3)
         if role == "discovery":
             wait_for("NAMESPACE_DONE", subscriber, lambda: ">> NAMESPACE_DONE" in log(tag))
@@ -355,7 +363,7 @@ otlp_enable = false
         wait_for(
             "initial catalog and history",
             subscriber,
-            lambda: len(re.findall(r"^  -- [0-9a-f]+\n", log("sub"), re.M)) >= history + 1,
+            lambda: len(PAYLOAD_LINE.findall(log("sub"))) >= history + 1,
         )
         received = objects(log("sub"))
         group = min(o.group for o in received if o.track == "video")
@@ -372,7 +380,7 @@ otlp_enable = false
             resume()
             stage, total = barrier()
             assert stage in ("LIVE", "MEDIA")
-            wait_for(f"{total} LOC objects", subscriber, lambda: log("sub").count("Property '16'") >= total)
+            wait_for(f"{total} LOC payloads", subscriber, lambda: complete_loc_samples(log("sub")) >= total)
             if stage == "MEDIA":
                 break
         resume()

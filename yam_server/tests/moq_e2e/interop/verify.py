@@ -9,6 +9,21 @@ from collections import Counter
 from typing import NamedTuple
 
 
+# imquic prints a hex payload one byte at a time. An EOF match can be
+# halfway through an object while the subscriber is still running.
+PAYLOAD_LINE = re.compile(r"^  -- ([a-f0-9]+)\n", re.M)
+
+
+def complete_loc_samples(log):
+    # Count the timestamp and the completed hex line in the same callback.
+    # A catalog payload or a stream FIN must not stand in for a LOC sample.
+    return sum(
+        PAYLOAD_LINE.search(block) is not None
+        for block in log.split("Incoming object: ")[1:]
+        if "Property '16'" in block
+    )
+
+
 class Object(NamedTuple):
     track: str
     group: int
@@ -49,8 +64,9 @@ def objects(log):
         else:
             assert fields["delivery"] == "STREAM_HEADER_SUBGROUP"
             track = aliases[int(fields["alias"])]
-        match = re.search(r"^  -- ([a-f0-9]+)$", block, re.M)
-        assert match and fields["status"] == "NORMAL_OBJECT", header
+        assert fields["status"] == "NORMAL_OBJECT", header
+        match = PAYLOAD_LINE.search(block)
+        assert match, f"Missing complete hex payload for {header}"
         payload = bytes.fromhex(match[1])
         props = {
             int(k): int(v) if int(k) % 2 == 0 else bytes.fromhex(v)
