@@ -63,6 +63,17 @@ impl<'a> RawInspector<'a> {
         self.spatial.is_some() || self.core.needs_ordered_sbr_replay()
     }
 
+    /// Whether an earlier block can change a cold inspection. A later
+    /// error can hide a missing spatial predictor or its range check.
+    /// Never rely on the (potentially clipped) tree to decide this.
+    pub fn needs_replay(&self, report: &InspectReport<RawDataBlock, DecodeError>) -> bool {
+        match &report.parsed {
+            Ok(block) => block.needs_spatial_history(),
+            Err(DecodeError::MissingHeader { .. }) => true,
+            Err(_) => self.spatial.is_some(),
+        }
+    }
+
     /// Commit the syntax history only after an entire block parsed.
     pub fn advance(&mut self, bytes: Bytes) -> Result<(), DecodeError> {
         let block = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;

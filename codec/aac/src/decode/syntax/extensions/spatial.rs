@@ -174,11 +174,10 @@ impl<'a> State<'a> {
 
 impl SpatialFrame {
     pub(in crate::decode::syntax) fn needs_history(&self) -> bool {
-        if self.bs_independency_flag {
-            return false;
-        }
-        let unresolved =
-            |data: &ParameterData| data.indices.contains(&BandIndices::MissingReference);
+        let unresolved = |data: &ParameterData| {
+            (!self.bs_independency_flag || data.bs_data_mode.first() == Some(&DataMode::New))
+                && data.indices.contains(&BandIndices::MissingReference)
+        };
         unresolved(&self.ott_cld)
             || unresolved(&self.ott_icc)
             || self

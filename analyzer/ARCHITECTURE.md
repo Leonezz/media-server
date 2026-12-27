@@ -1199,8 +1199,11 @@ parameter bands. Only the final set of an accepted raw block can update
 the next block. Inspection is read-only. A missing smoothing suffix keeps
 both OTT vectors. A fragment, replacement header, missing payload or
 discontinuity clears the predictors. Replay can recover held and differential
-values even without SBR. Report missing references explicitly at a run
-boundary. Reconstructed indices occupy no input bits and do not enable
+values even without SBR. An LD Time/Frequency pair predicts its first
+vector backwards even when the independence flag suppresses the second
+direction bit. An independent initial Keep has no predictor. Resolve
+dependencies before reporting a later syntax error in a damaged block.
+Report missing references explicitly at a run boundary. Reconstructed indices occupy no input bits and do not enable
 stereo playback.
 
 Use a sample count and sample rate for each duration. Map presentation edits,

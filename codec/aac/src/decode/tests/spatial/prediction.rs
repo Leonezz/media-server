@@ -188,4 +188,122 @@ fn gain_prediction_is_independent_of_the_ott_level_difference() {
         row(next.tail.unwrap().arbitrary_downmix.as_ref().unwrap(), 0),
         [-4; 23]
     );
+    // A complete pair of OTT vectors without a smoothing suffix has no
+    // gain payload. The next Keep must not resurrect the previous gain.
+    reader.advance(packet(&[0x93, 0x0e, 0x60])).unwrap();
+    let held = inspect(&reader, packet(&[0x93, 0x0a, 0x20]));
+    assert_eq!(row(&held.ott_cld, 0), [2; 23]);
+    assert_eq!(row(&held.ott_icc, 0), [3; 23]);
+    assert_eq!(
+        held.tail.unwrap().arbitrary_downmix.unwrap().indices,
+        [BandIndices::MissingReference]
+    );
+}
+
+#[test]
+fn low_delay_time_frequency_pairs_predict_backwards_even_with_an_independent_flag() {
+    // FDK-AAC 2.0.3 MODE_212. The LD variant omits the second direction
+    // bit in an independent Time/Frequency pair. It still adds the first
+    // delta to the preceding slot, never subtracts it from the second.
+    let asc = AudioSpecificConfig::parse(ASC).unwrap();
+    let a = &[0x93, 0x39, 0xe7, 0x9d, 0][..];
+    let b = &[0x93, 0x39, 0xd7, 0x9e, 0][..];
+    for (data, first, second, absolute) in [
+        (
+            &[0x93, 0x7f, 0x6a, 0x0f, 0xda, 0x98, 0][..],
+            [5, 3],
+            [-3, 5],
+            [5, 2],
+        ),
+        (
+            &[0x93, 0x5f, 0x69, 0x07, 0xed, 0x26, 0],
+            [5, 3],
+            [-3, 5],
+            [5, 2],
+        ),
+        (
+            &[0x93, 0x7f, 0xea, 0x07, 0xfa, 0x9c, 0],
+            [6, 4],
+            [-2, 6],
+            [15, 2],
+        ),
+        (
+            &[0x93, 0x5f, 0xe9, 0x03, 0xfd, 0x27, 0],
+            [6, 4],
+            [-2, 6],
+            [15, 2],
+        ),
+    ] {
+        let mut reader = RawInspector::try_new(&asc).unwrap();
+        let cold = reader.inspect(packet(data)).parsed.unwrap();
+        assert!(cold.needs_spatial_history());
+        for (anchor, expected) in [(a, first), (b, second)] {
+            reader.advance(packet(anchor)).unwrap();
+            let pair = inspect(&reader, packet(data));
+            for (set, [cld, icc]) in [expected, absolute].into_iter().enumerate() {
+                assert_eq!(row(&pair.ott_cld, set), [cld; 23]);
+                assert_eq!(row(&pair.ott_icc, set), [icc; 23]);
+            }
+        }
+    }
+}
+
+#[test]
+fn spatial_extensions_chain_within_the_block_before_commit() {
+    let asc = AudioSpecificConfig::parse(ASC).unwrap();
+    let reader = RawInspector::try_new(&asc).unwrap();
+    let both = packet(&[START, DELTA].concat());
+    let expected = reader.inspect(both.clone());
+    check_tree(&expected.tree, both.len());
+    let block = expected.parsed.unwrap();
+    let [_, second] = block.extensions.as_slice() else {
+        panic!()
+    };
+    let next = second
+        .ld_spatial
+        .as_ref()
+        .unwrap()
+        .spatial_frame
+        .as_ref()
+        .unwrap();
+    assert_eq!(row(&next.ott_cld, 0)[0], -15);
+    assert_eq!(row(&next.ott_icc, 0)[0], 6);
+    assert!(
+        reader
+            .inspect(packet(HOLD))
+            .parsed
+            .unwrap()
+            .needs_spatial_history()
+    );
+}
+
+#[test]
+fn quantized_overflow_is_rejected_before_expanding_the_band_ranges() {
+    let asc = AudioSpecificConfig::parse(ASC).unwrap();
+    let mut reader = RawInspector::try_new(&asc).unwrap();
+    // Zero the predictors, then send one out-of-range coarse delta.
+    reader.advance(packet(&[0x93, 0x20, 0])).unwrap();
+    for (tail, value, field) in [
+        (&[0x93, 0x1b, 0xaf, 0xe0, 0][..], 8, "ott_cld"),
+        (&[0x93, 0x1b, 0xaf, 0xe4, 0], -8, "ott_cld"),
+        (&[0x93, 0x06, 0xea, 0x80], -1, "ott_icc"),
+        (&[0x93, 0x06, 0xeb, 0xc0], 4, "ott_icc"),
+        // Absolute fine +15 followed by a frequency delta of +1.
+        (&[0x93, 0x39, 0x1f, 0xc0, 0], 16, "ott_cld"),
+    ] {
+        let bytes = packet(tail);
+        let report = reader.inspect(bytes.clone());
+        let plain = reader.advance(bytes).unwrap_err();
+        assert_eq!(plain.to_string(), report.parsed.unwrap_err().to_string());
+        assert!(
+            matches!(plain,DecodeError::Invalid{field:"groups",value:v,..} if v==value),
+            "{plain}"
+        );
+        let group = report
+            .tree
+            .find_by_path(&format!("{field}.groups[0]"))
+            .unwrap();
+        assert_eq!(group.status, NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics[0].span, group.span);
+    }
 }

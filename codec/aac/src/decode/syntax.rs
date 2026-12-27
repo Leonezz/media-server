@@ -275,7 +275,7 @@ impl WireInspectWith<&Decoder> for RawDataBlock {
 impl RawDataBlock {
     /// Whether earlier packets could supply missing LD-MPS indices.
     /// The transmitted syntax remains inspectable even at a run boundary.
-    pub fn needs_spatial_history(&self) -> bool {
+    pub(in crate::decode) fn needs_spatial_history(&self) -> bool {
         self.extensions
             .iter()
             .filter_map(|e| e.ld_spatial.as_ref()?.spatial_frame.as_ref())

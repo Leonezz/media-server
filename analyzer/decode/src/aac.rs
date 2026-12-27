@@ -344,13 +344,7 @@ pub(super) fn inspect_unit(
                 let reader =
                     RawInspector::try_new(&config)?.with_sbr_startup(SbrStartup::RequireInBand);
                 let mut report = reader.inspect(bytes.clone());
-                let replay = match &report.parsed {
-                    Ok(block) => block.needs_spatial_history(),
-                    Err(error) => {
-                        matches!(error, codec_aac::decode::DecodeError::MissingHeader { .. })
-                    }
-                };
-                if replay {
+                if reader.needs_replay(&report) {
                     let coded = Access::new(session, access.frame, AAC_ID)?.in_coded_order();
                     report = prime_syntax(&coded, &asc, reader, stop)?.inspect(bytes);
                 }
@@ -985,6 +979,35 @@ mod tests {
                 !known
             );
         }
+    }
+
+    #[test]
+    fn a_damaged_spatial_suffix_still_uses_the_available_predictors() {
+        use wire_codec::{NodeStatus, SyntaxValue};
+        let config = &[0xf8, 0xe6, 0x20, 0x24, 0x33, 0xd7, 8, 0, 0];
+        let start = &[0xa0, 0x14, 0x0a, 0x93, 0x39, 0x66, 0xdc, 0xec][..];
+        // A valid Keep and then an invalid EXT_FILL_DATA nibble.
+        let held = &[0xa0, 0x14, 0x0a, 0x93, 0x0a, 0, 0x11][..];
+        // Time differential +15 after +4. The invalid group comes first.
+        let overflow = &[0xa0, 0x14, 0x0a, 0x93, 0x19, 0xaf, 0xff, 0, 0x11][..];
+        let session = configured_flv(config, [start, held, start, overflow]);
+        let inspect = |id| {
+            let unit = session
+                .sub_unit(session.frame(FrameId(id)).unwrap().sub_units[0])
+                .unwrap();
+            let page = inspect_unit(&session, unit, None, &mut || false).unwrap();
+            assert!(page.error_message.is_some());
+            page.tree
+        };
+        let tree = inspect(2);
+        let field = tree
+            .find_by_path("ott_cld.resolved_set[0].band[0].index")
+            .unwrap();
+        assert_eq!(field.value, SyntaxValue::Int(4));
+        let tree = inspect(4);
+        let group = tree.find_by_path("ott_cld.groups[0]").unwrap();
+        assert_eq!(group.status, NodeStatus::Invalid);
+        assert_eq!(tree.diagnostics[0].span, group.span);
     }
 
     #[test]

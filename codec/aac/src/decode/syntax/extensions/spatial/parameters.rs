@@ -175,9 +175,10 @@ impl ParameterData {
             })?;
             modes.push(mode);
         }
-        // An independent frame starts a fresh prediction chain, even if a
-        // legacy encoder requests a held value for its first set.
-        let initial = if independent {
+        // Independent Keep/Interpolate cannot borrow an earlier slot. In
+        // the LD syntax a paired Time/Frequency group still predicts its
+        // first vector backwards, even when the second direction is implicit.
+        let initial = if independent && modes.first() != Some(&New) {
             &BandIndices::MissingReference
         } else {
             previous
