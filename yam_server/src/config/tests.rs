@@ -172,6 +172,25 @@ fn no_file_uses_defaults_but_an_explicit_missing_path_fails() {
 }
 
 #[test]
+fn example_keeps_optional_listeners_off_and_supports_explicit_opt_in() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/config.example.ini");
+    let from_file = |vars: &[(&str, &str)]| load(&["--config", example], vars).unwrap();
+    let local = from_file(&[]);
+    assert!(local.srt().is_none() && local.rist().is_none());
+    assert!(!local.https_server.enable && !local.https_server.config.http3_enable);
+    assert!(!local.rtsps_server.enable && !local.rtmps_server.enable);
+    assert!(local.vod_archive.is_none());
+    assert!(local.cmaf_packager.cenc().is_none());
+
+    let live = from_file(&[("YAM_SRT_ENABLE", "true"), ("YAM_RIST_ENABLE", "true")]);
+    assert_eq!(live.srt().unwrap().port, 9000);
+    let rist = live.rist().unwrap();
+    assert_eq!(rist.port, 1968);
+    assert_eq!(rist.app, "live");
+    assert_eq!(rist.stream, "rist");
+}
+
+#[test]
 fn explicit_zero_and_false_win_over_environment_and_file() {
     let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/config.example.ini");
     let cfg = load(

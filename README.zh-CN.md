@@ -154,14 +154,26 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 | 协议 | Server | Client | Analyzer 直播抓取 |
 | --- | --- | --- | --- |
-| RTMP / Enhanced RTMP | 接收、分发 | 推流、拉流 | 支持 |
-| RTSP | 接收、分发 | 推流、拉流 | 支持 |
+| RTMP / Enhanced RTMP / RTMPS | 接收、分发 | 推流、拉流 | 支持 |
+| RTSP / RTSPS | 接收、分发 | 推流、拉流 | 支持 |
 | WebRTC · WHIP | 接收 | 推流 | — |
-| WebRTC · WHEP | 分发 | 拉流 | — |
+| WebRTC · WHEP | 分发 | 拉流 | 支持 |
 | Media over QUIC | 接收、分发 | 推流、拉流 | 支持 |
 | CMAF | 接收 | 推流 | — |
 | HTTP-FLV / HTTP-fMP4 | 分发 | 拉流 | 支持 |
 | HLS / MPEG-DASH | 分发 | 拉流 | 支持 |
+| SRT | 接收、分发 | 推流、拉流 | 支持 |
+| RIST Simple / Main | 每个监听端选择接收或分发 | 推流、拉流 | 支持 |
+| MPEG-TS over HTTP(S) | — | 拉流 | 支持 |
+| MPEG-TS over UDP / RTP | — | 接收 | — |
+| GB/T 28181 | 设备注册、邀请 PS over RTP | 以 SIP 设备身份推流 | — |
+| ONVIF | — | 解析摄像机配置并通过 RTSP 拉流 | — |
+
+抓取 HTTP(S) 直播时需显式指定协议，例如 `--protocol whep` 或 `--protocol httpts`。[示例配置](config/config.example.ini)默认关闭可选监听。一起启用 HTTPS 和 HTTP/3（H3）后，同一端口可通过 TCP 和 QUIC 提供 HTTP 路由。WebSocket 播放可通过 WS 或 WSS 传送 FLV 和分片 MP4。
+
+- **分发与存档**。Relay 支持拉流回源和转推，拉流任务可以按需启动。VOD 支持按字节范围读取 CMAF 归档。CMAF 的 CENC 保护支持 `cenc` 和 `cbcs` 两种方案。
+- **文件分析**。Analyzer 可读 MPEG-TS、MPEG-PS、Matroska（MKV/WebM）和 Ogg 录制文件。编解码库覆盖 G.711 A 律和 μ 律、G.722 与 ProRes。容器解析与样本解码各有支持范围。
+- **应用接口**。WebRTC 客户端提供 DataChannel 消息接口。SFrame 库可解析受保护帧，并提供可选的 `crypto` 特性。各工具的能力边界见[技术参考](docs/reference.md#media-capabilities)。
 
 在[服务端的 Studio 控制台](#yams-studio)中，可以查看 RTMP 和 RTSP 会话、生成客户端命令，通过 WHIP 推流，上传 CMAF 分片 MP4，或经 WebTransport 推拉 MoQ 流。播放器支持 WHEP 选层，以及 HTTP-FLV、HTTP-fMP4、HLS 和 DASH 播放。
 
