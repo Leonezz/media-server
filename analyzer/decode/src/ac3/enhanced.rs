@@ -99,6 +99,11 @@ fn probe(
         }
     }
     Ok(AudioProbe {
+        truncated: false,
+        synthesis: Some(AudioSynthesis {
+            transform: "Inverse MDCT and overlap-add in 256-sample blocks",
+            history: "The first block can use the preceding syncframe tail. Later blocks overlap the preceding block.",
+        }),
         title: "E-AC-3",
         fields,
         sources,

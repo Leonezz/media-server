@@ -331,26 +331,63 @@ impl Blocks {
             start_bit,
             end_bit,
             dynamic_range: self.dynamic_range,
-            rematrix: self.rematrix,
+            rematrix: self.rematrix_ranges().map(|bins| !bins.is_empty()),
             coupling: self.coupling.info(),
             channels,
         }
     }
 
+    // Reused flags survive a change in the coupling boundary. Only bands
+    // with independent bins on both sides participate in this block.
+    fn rematrix_ranges(&self) -> [std::ops::Range<usize>; 4] {
+        let limit = match &self.channels[..] {
+            [left, right, ..] => left.end.min(right.end),
+            _ => 0,
+        };
+        std::array::from_fn(|band| {
+            if self.rematrix[band] {
+                REMATRIX[band].min(limit)..limit.min(REMATRIX[band + 1])
+            } else {
+                0..0
+            }
+        })
+    }
+
     fn undo_rematrix(&mut self) {
+        let bands = self.rematrix_ranges();
         let [left, right, ..] = &mut self.channels[..] else {
             unreachable!()
         };
-        let limit = left.end.min(right.end);
-        for (band, &enabled) in self.rematrix.iter().enumerate() {
-            if enabled {
-                for k in REMATRIX[band]..limit.min(REMATRIX[band + 1]) {
-                    let (mid, side) = (left.coefficients[k], right.coefficients[k]);
-                    left.coefficients[k] = mid + side;
-                    right.coefficients[k] = mid - side;
-                }
-            }
+        for k in bands.into_iter().flatten() {
+            let (mid, side) = (left.coefficients[k], right.coefficients[k]);
+            left.coefficients[k] = mid + side;
+            right.coefficients[k] = mid - side;
         }
+    }
+}
+
+#[test]
+fn reused_rematrix_flags_exclude_bands_above_the_current_coupling_boundary() {
+    let config = DecoderConfig {
+        fscod: 0,
+        bsid: 8,
+        acmod: 2,
+        lfeon: false,
+    };
+    let mut blocks = Blocks::new(config, 1, None);
+    let first = REMATRIX[3];
+    blocks.rematrix[3] = true;
+    blocks.channels[0].end = first + 1;
+    blocks.channels[0].coefficients[first] = 2.;
+    blocks.channels[1].coefficients[first] = 1.;
+    for (end, active) in [(first, false), (first + 1, true)] {
+        blocks.channels[1].end = end;
+        blocks.undo_rematrix();
+        assert_eq!(blocks.info(0, 1).rematrix[3], active);
+        assert_eq!(
+            blocks.channels[0].coefficients[first],
+            if active { 3. } else { 2. }
+        );
     }
 }
 
