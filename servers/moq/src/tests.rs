@@ -58,6 +58,45 @@ pub(crate) fn open_control(engine: &mut MoqtSessionEngine) {
     engine.register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, 0));
 }
 
+fn complete_setup(engine: &mut MoqtSessionEngine) {
+    open_control(engine);
+    let ctrl_sid = StreamId::new(Side::Client, Dir::Uni, 0);
+    let setup_bytes = ControlStreamMessage::Setup(SetupMessage {
+        options: vec![
+            SetupOption::Path("/moq/live/cam".into()),
+            SetupOption::Authority("localhost".into()),
+        ],
+    })
+    .encode_to_bytes()
+    .unwrap();
+    engine.handle_uni_stream_data(ctrl_sid, &setup_bytes, false);
+    let p_setup = engine.poll();
+    assert!(
+        p_setup
+            .events
+            .iter()
+            .any(|e| matches!(e, MoqtSessionEvent::SetupCompleted { .. }))
+    );
+}
+
+fn subscribe_track(engine: &mut MoqtSessionEngine, index: u64, name: &str) -> TrackAlias {
+    let request_id = RequestId(2 * index);
+    let track = FullTrackName::new(TrackNamespace::from_yams_stream("live", "cam"), name);
+    let request = RequestStreamMessage::Subscribe(SubscribeRequest {
+        request_id,
+        track: track.clone(),
+        parameters: vec![],
+    })
+    .encode_to_bytes()
+    .unwrap();
+    engine.handle_bi_stream_data(StreamId::new(Side::Client, Dir::Bi, index), &request, false);
+    let alias = engine
+        .accept_subscribe(request_id, &track, None, vec![])
+        .unwrap();
+    engine.poll();
+    alias
+}
+
 #[test]
 fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     let t0 = Instant::now();
@@ -96,24 +135,7 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
         Default::default(),
     )
     .unwrap();
-    open_control(&mut engine2);
-    let ctrl_sid = StreamId::new(Side::Client, Dir::Uni, 0);
-    let setup_bytes = ControlStreamMessage::Setup(SetupMessage {
-        options: vec![
-            SetupOption::Path("/moq/live/cam".into()),
-            SetupOption::Authority("localhost".into()),
-        ],
-    })
-    .encode_to_bytes()
-    .unwrap();
-    engine2.handle_uni_stream_data(ctrl_sid, &setup_bytes, false);
-    let p_setup = engine2.poll();
-    assert!(
-        p_setup
-            .events
-            .iter()
-            .any(|e| matches!(e, MoqtSessionEvent::SetupCompleted { .. }))
-    );
+    complete_setup(&mut engine2);
 
     let bad_req_sid = StreamId::new(Side::Client, Dir::Bi, 1);
     let bad_sub = RequestStreamMessage::Subscribe(SubscribeRequest {
@@ -141,9 +163,7 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
         Default::default(),
     )
     .unwrap();
-    open_control(&mut engine3);
-    engine3.handle_uni_stream_data(ctrl_sid, &setup_bytes, false);
-    let _ = engine3.poll();
+    complete_setup(&mut engine3);
 
     let ns = TrackNamespace::from_yams_stream("live", "cam");
     let mut publish = |stream_index, request_id, name: &str| {
@@ -194,7 +214,8 @@ fn single_pending_video_group_evicts_on_the_next_group() {
         config,
     )
     .unwrap();
-    open_control(&mut engine);
+    complete_setup(&mut engine);
+    let video_alias = subscribe_track(&mut engine, 0, "video");
     for id in 0..=1 {
         let object = PackagedMoqObject {
             track: MoqStandardTrackKind::Video,
@@ -206,7 +227,7 @@ fn single_pending_video_group_evicts_on_the_next_group() {
             is_keyframe: true,
         };
         engine
-            .send_subgroup_object(TrackAlias(1), &object, GroupOrder::Descending)
+            .send_subgroup_object(video_alias, &object, GroupOrder::Descending)
             .unwrap();
         assert_eq!(engine.groups_reset_dropped(), id);
     }
@@ -312,9 +333,9 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
     )
     .unwrap();
 
-    open_control(&mut engine);
-    let video_alias = TrackAlias(1);
-    let audio_alias = TrackAlias(2);
+    complete_setup(&mut engine);
+    let video_alias = subscribe_track(&mut engine, 0, "video");
+    let audio_alias = subscribe_track(&mut engine, 1, "audio");
 
     // Push Audio Group 0 -> never evicted by video backpressure
     let audio_obj = PackagedMoqObject {

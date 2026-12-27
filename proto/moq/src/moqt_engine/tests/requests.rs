@@ -309,7 +309,9 @@ fn cancelling_publish_closes_once_and_ignores_late_acceptance() {
     client.handle_bi_stream_data(sid, &reply, true);
     let late = client.poll();
     assert!(late.actions.is_empty() && late.events.is_empty());
-    assert!(!client.egress_track_aliases.contains_key(&track()));
+    assert_eq!(client.egress_owner(alias), None);
+    let (_, fresh) = client.send_publish(track(), vec![], vec![]).unwrap();
+    assert_ne!(alias, fresh);
     assert!(client.send_request_update(id, vec![]).unwrap().is_none());
 }
 

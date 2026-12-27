@@ -1,82 +1,49 @@
-//! Both kinds of outgoing subscription draw from the same alias space.
-//! Selection is read-only. Encoding must succeed before the alias is reserved.
-use std::collections::HashSet;
+//! Both publisher roles draw from a single connection-local alias space.
+//! QUIC accepting a FIN does not mean that a peer has seen the stream.
+//! Never assign a previously announced alias to another subscription.
+use moq_formats::primitives::{FullTrackName, GroupId, PublisherPriority, RequestId, TrackAlias};
 
-use moq_formats::primitives::{FullTrackName, PublisherPriority, RequestId, TrackAlias};
-
-use super::{MAX_PENDING_STREAMS, MoqProtoError, MoqProtoResult, MoqtSessionEngine};
+use super::{MoqProtoError, MoqProtoResult, MoqtSessionEngine, Phase, Role};
 
 impl MoqtSessionEngine {
-    pub(in crate::moqt_engine) fn plan_egress_alias(
-        &self,
-        id: RequestId,
-        track: &FullTrackName,
-    ) -> MoqProtoResult<TrackAlias> {
-        // Reuse only for the same track and direction, after cancellation
-        // and any in-flight subgroup or STOP_SENDING marker have retired.
-        if let Some(&(_, alias)) = self.egress_track_aliases.get(track).and_then(|aliases| {
-            aliases.iter().find(|&&(owner, alias)| {
-                owner.is_client_initiated() == id.is_client_initiated()
-                    && !self.subscriptions.contains_key(&owner)
-                    && !self
-                        .outbound_subgroups
-                        .keys()
-                        .any(|key| key.track_alias == alias)
-                    && !self
-                        .stopped_subgroups
-                        .iter()
-                        .any(|key| key.track_alias == alias)
-            })
-        }) {
-            return Ok(alias);
-        }
+    pub(in crate::moqt_engine) fn plan_egress_alias(&self) -> MoqProtoResult<TrackAlias> {
         if self.next_egress_alias == u64::MAX {
             return Err(MoqProtoError::RequestUnavailable);
         }
         Ok(TrackAlias(self.next_egress_alias))
     }
 
-    pub(in crate::moqt_engine) fn bind_egress_alias(
-        &mut self,
-        id: RequestId,
-        track: &FullTrackName,
-        alias: TrackAlias,
-    ) {
-        if alias.0 == self.next_egress_alias {
-            self.next_egress_alias += 1;
-            // Amortize the sweep over a full window of new aliases.
-            if alias.0.is_multiple_of(MAX_PENDING_STREAMS as u64) {
-                self.compact_egress_aliases();
-            }
-        }
-        let aliases = self.egress_track_aliases.entry(track.clone()).or_default();
-        if let Some((owner, _)) = aliases.iter_mut().find(|(_, a)| *a == alias) {
-            *owner = id;
-        } else {
-            aliases.push((id, alias));
-        }
+    /// Commit only after the PUBLISH or SUBSCRIBE_OK was encoded and queued.
+    pub(in crate::moqt_engine) fn commit_egress_alias(&mut self, alias: TrackAlias) {
+        debug_assert_eq!(alias.0, self.next_egress_alias);
+        self.next_egress_alias += 1;
     }
 
-    /// A retired reader may have no cursor left to report the end of a
-    /// stopped group. Forget its markers only together with the alias, so
-    /// a new subscription can never reopen that group under the old number.
-    pub(in crate::moqt_engine) fn compact_egress_aliases(&mut self) {
-        let mut retained: HashSet<_> = self
-            .outbound_subgroups
-            .keys()
-            .map(|key| key.track_alias)
-            .collect();
-        self.egress_track_aliases.retain(|_, aliases| {
-            aliases.retain(|&(owner, alias)| {
-                if self.subscriptions.contains_key(&owner) {
-                    retained.insert(alias);
+    pub(in crate::moqt_engine) fn pending_egress_track(
+        &self,
+        id: RequestId,
+        track: &FullTrackName,
+    ) -> bool {
+        self.subscriptions.get(&id).is_some_and(|sub| {
+            sub.role == Role::Publisher && sub.phase == Phase::Pending && sub.track == *track
+        })
+    }
+
+    /// Only active readers can still open a new stream for this group.
+    pub fn finish_track_group(&mut self, track: &FullTrackName, group_id: GroupId) {
+        let aliases: Vec<_> = self
+            .subscriptions
+            .values()
+            .filter_map(|sub| match sub.phase {
+                Phase::Active(alias) if sub.role == Role::Publisher && sub.track == *track => {
+                    Some(alias)
                 }
-                retained.contains(&alias)
-            });
-            !aliases.is_empty()
-        });
-        self.stopped_subgroups
-            .retain(|key| retained.contains(&key.track_alias));
+                _ => None,
+            })
+            .collect();
+        for alias in aliases {
+            self.finish_subgroup(alias, group_id);
+        }
     }
 
     pub(in crate::moqt_engine) fn active_egress_priority(
@@ -84,23 +51,14 @@ impl MoqtSessionEngine {
         alias: TrackAlias,
     ) -> Option<PublisherPriority> {
         self.subscriptions.values().find_map(|sub| {
-            (sub.role == super::Role::Publisher && sub.phase == super::Phase::Active(alias))
+            (sub.role == Role::Publisher && sub.phase == Phase::Active(alias))
                 .then_some(sub.default_priority)
         })
     }
 
     pub(in crate::moqt_engine) fn egress_owner(&self, alias: TrackAlias) -> Option<RequestId> {
         self.subscriptions.iter().find_map(|(&id, sub)| {
-            (sub.role == super::Role::Publisher && sub.phase.alias() == Some(alias)).then_some(id)
+            (sub.role == Role::Publisher && sub.phase.alias() == Some(alias)).then_some(id)
         })
-    }
-
-    pub(super) fn forget_pending_alias(&mut self, id: RequestId, track: &FullTrackName) {
-        if let Some(aliases) = self.egress_track_aliases.get_mut(track) {
-            aliases.retain(|(owner, _)| *owner != id);
-            if aliases.is_empty() {
-                self.egress_track_aliases.remove(track);
-            }
-        }
     }
 }

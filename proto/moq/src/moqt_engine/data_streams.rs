@@ -7,7 +7,7 @@ use crate::errors::{MoqProtoError, MoqProtoResult};
 use moq_adapter::egress::{MoqStandardTrackKind, PackagedMoqObject};
 use moq_formats::errors::MoqFormatError;
 use moq_formats::{
-    primitives::{FullTrackName, GroupId, Location, ObjectId, RequestId, SubgroupId, TrackAlias},
+    primitives::{GroupId, Location, ObjectId, RequestId, SubgroupId, TrackAlias},
     transport::{
         data_streams::{
             DATAGRAM_TYPE_PADDING, ObjectDatagram, ObjectStatus, STREAM_TYPE_FETCH_HEADER,
@@ -278,9 +278,6 @@ impl MoqtSessionEngine {
     }
 
     pub(super) fn suppress_subgroup(&mut self, key: OutboundSubgroupKey) {
-        if self.stopped_subgroups.len() >= super::MAX_PENDING_STREAMS {
-            self.compact_egress_aliases();
-        }
         if self.stopped_subgroups.len() >= super::MAX_PENDING_STREAMS {
             self.fail_session(
                 SessionErrorCode::InternalError,
@@ -733,7 +730,7 @@ impl MoqtSessionEngine {
         track_alias: TrackAlias,
         obj: &PackagedMoqObject,
     ) -> MoqProtoResult<bool> {
-        if self.closed {
+        if self.closed || self.active_egress_priority(track_alias).is_none() {
             return Ok(false);
         }
         let dgram = ObjectDatagram {
@@ -787,9 +784,9 @@ impl MoqtSessionEngine {
         }
 
         if !self.outbound_subgroups.contains_key(&key) {
-            // Reclaimed aliases stay retired even after their individual
-            // STOP_SENDING markers have been compacted.
-            if track_alias.0 < self.next_egress_alias && self.egress_owner(track_alias).is_none() {
+            // A finishing alias still accounts for existing streams, but is
+            // no longer eligible to open a new one.
+            if self.active_egress_priority(track_alias).is_none() {
                 return Ok(false);
             }
             let prio = compute_quic_stream_priority(obj.track, obj.group_id, group_order);
@@ -953,16 +950,6 @@ impl MoqtSessionEngine {
         }
         sub.previous_object = object_id;
         Ok(true)
-    }
-
-    /// A SUBSCRIBE alias outlives individual requests. Finish its group even
-    /// when the last subscriber cancelled after STOP_SENDING.
-    pub fn finish_track_group(&mut self, track: &FullTrackName, group_id: GroupId) {
-        if let Some(aliases) = self.egress_track_aliases.get(track).cloned() {
-            for (_, alias) in aliases {
-                self.finish_subgroup(alias, group_id);
-            }
-        }
     }
 
     /// Gracefully finish an open subgroup stream (`FIN` with `END_OF_GROUP` flag set).
@@ -1137,9 +1124,10 @@ impl MoqtSessionEngine {
         (streams, bytes)
     }
 
-    /// Stop only the cancelled subscription's in-flight data. STOP_SENDING
-    /// tombstones stay until the group ends, preventing premature alias reuse.
+    /// Suppress a stopped subgroup until group end or terminal retirement
+    /// of its unique alias, whichever happens first.
     pub(super) fn cancel_outbound_subgroups(&mut self, alias: TrackAlias) {
+        self.stopped_subgroups.retain(|k| k.track_alias != alias);
         let keys: Vec<_> = self
             .outbound_subgroups
             .keys()
@@ -1234,7 +1222,7 @@ fn compute_quic_stream_priority(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::moqt_engine::tests::{pair, track};
+    use crate::moqt_engine::tests::{pair, subscribed_publisher, track};
     use moq_formats::transport::{
         data_streams::FetchObjectRecord,
         messages::{RequestStreamMessage, SubscribeOkMessage},
@@ -1575,9 +1563,8 @@ mod tests {
 
     #[test]
     fn reset_during_relay_handoff_preserves_peer_stop_until_subgroup_end() {
-        let (_, mut server) = pair();
+        let (mut server, [alias]) = subscribed_publisher();
         let obj = packaged(MoqStandardTrackKind::Audio);
-        let alias = TrackAlias(8);
         assert!(
             server
                 .send_subgroup_object(alias, &obj, GroupOrder::Ascending)
@@ -1615,8 +1602,7 @@ mod tests {
             MoqStandardTrackKind::Catalog,
         ] {
             for flushed in [false, true] {
-                let (_, mut server) = pair();
-                let alias = TrackAlias(8);
+                let (mut server, [alias]) = subscribed_publisher();
                 let obj = packaged(kind);
                 assert!(
                     server
@@ -1666,10 +1652,8 @@ mod tests {
 
     #[test]
     fn cancellation_removes_only_the_matching_open_and_pending_datagrams() {
-        let (_, mut server) = pair();
+        let (mut server, [alias, sibling]) = subscribed_publisher();
         let obj = packaged(MoqStandardTrackKind::Audio);
-        let alias = TrackAlias(7);
-        let sibling = TrackAlias(9);
         for id in [alias, sibling] {
             assert!(
                 server

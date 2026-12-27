@@ -237,8 +237,8 @@ impl MoqtSessionEngine {
         self.replay_pending_uni_streams_for_alias(alias);
     }
 
-    /// Allocate a distinct alias for concurrent readers. Reuse only after the
-    /// last stream of the prior owner has been retired.
+    /// The admission response must still match the pending track. Every
+    /// accepted subscription gets a fresh alias, even on the same track.
     pub fn accept_subscribe(
         &mut self,
         id: RequestId,
@@ -247,7 +247,10 @@ impl MoqtSessionEngine {
         track_properties: Vec<RawKeyValuePair>,
     ) -> Option<TrackAlias> {
         let sid = self.pending_peer_stream(id, MSG_SUBSCRIBE)?;
-        let Ok(alias) = self.plan_egress_alias(id, track) else {
+        if !self.pending_egress_track(id, track) {
+            return None;
+        }
+        let Ok(alias) = self.plan_egress_alias() else {
             self.reject_request(
                 id,
                 RequestErrorCode::Unavailable,
@@ -283,7 +286,7 @@ impl MoqtSessionEngine {
         if !self.accept_peer_stream(sid, msg) {
             return None;
         }
-        self.bind_egress_alias(id, track, alias);
+        self.commit_egress_alias(alias);
         self.establish_subscription(id, alias, largest, &summary);
         Some(alias)
     }

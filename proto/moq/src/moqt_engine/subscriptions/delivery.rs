@@ -1,6 +1,9 @@
 //! PUBLISH_DONE crosses independent QUIC streams. Count opens, not objects
 //! or enqueued writes. Inbound state survives the response stream's FIN.
-use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::{
+    collections::{HashMap, VecDeque, hash_map::Entry},
+    time::Duration,
+};
 
 use moq_formats::{
     primitives::RequestId,
@@ -15,6 +18,10 @@ use super::{MAX_PENDING_STREAMS, MoqtSessionEngine, Phase, Role};
 use crate::moqt_engine::{
     MoqtSessionEvent, MoqtTransportAction, OutboundSubgroupKey, OutboundUniContext,
 };
+
+// §9.9 bounds how long we retain a completed request for unobserved streams.
+// §5.2 object/subgroup delivery limits govern the sender, never this wait.
+const MISSING_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum StreamKey {
@@ -135,6 +142,7 @@ impl MoqtSessionEngine {
             return;
         }
         sub.phase = Phase::Finishing(alias, code);
+        self.stopped_subgroups.retain(|k| k.track_alias != alias);
         // An asynchronous upstream FETCH can still be outstanding when
         // the publisher ends. Account for its abort before PUBLISH_DONE.
         self.abort_pending_fills(id);
@@ -225,8 +233,7 @@ impl MoqtSessionEngine {
         };
         let deadline = self
             .now
-            .checked_add(sub.drain_timeout)
-            .or_else(|| self.now.checked_add(self.cfg.setup_timeout))
+            .checked_add(MISSING_STREAM_TIMEOUT)
             .unwrap_or(self.now);
         sub.phase = Phase::Draining(
             alias,

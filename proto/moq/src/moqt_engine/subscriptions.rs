@@ -8,7 +8,7 @@ mod updates;
 
 use std::{
     collections::{HashSet, VecDeque},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use moq_adapter::egress::{SubscriptionRange, SubscriptionSettings};
@@ -74,7 +74,6 @@ pub(super) struct Subscription {
     // Stream IDs are retained only while their owner is still processing them.
     seen: u64,
     open: HashSet<StreamId>,
-    drain_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -115,15 +114,6 @@ impl MoqtSessionEngine {
         {
             self.register_fetch(id, track.clone(), Some(id), fill.order)?;
         }
-        let drain_timeout = params
-            .iter()
-            .filter_map(|p| match p {
-                MessageParameter::ObjectDeliveryTimeout(d)
-                | MessageParameter::SubgroupDeliveryTimeout(d) => Some(*d),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(self.cfg.setup_timeout);
         self.subscriptions.insert(
             id,
             Subscription {
@@ -140,7 +130,6 @@ impl MoqtSessionEngine {
                 received: VecDeque::new(),
                 seen: 0,
                 open: HashSet::new(),
-                drain_timeout,
             },
         );
         Ok(())
@@ -161,10 +150,6 @@ impl MoqtSessionEngine {
         sub.live = SubscriptionRange::new(sub.settings.filter, largest);
         sub.dynamic_groups = properties.dynamic_groups;
         sub.default_priority = properties.default_publisher_priority;
-        sub.drain_timeout = sub
-            .drain_timeout
-            .max(properties.subgroup_delivery_timeout.unwrap_or_default())
-            .max(properties.object_delivery_timeout.unwrap_or_default());
         if let Some(filter) = sub.initial_fill.take() {
             if SubscriptionRange::fill(filter, largest).is_none() {
                 self.cancel_fill(id);
@@ -217,10 +202,6 @@ impl MoqtSessionEngine {
             sub.largest = largest;
             sub.dynamic_groups = properties.dynamic_groups;
             sub.default_priority = properties.default_publisher_priority;
-            sub.drain_timeout = sub
-                .drain_timeout
-                .max(properties.subgroup_delivery_timeout.unwrap_or_default())
-                .max(properties.object_delivery_timeout.unwrap_or_default());
         }
     }
 
@@ -253,9 +234,7 @@ impl MoqtSessionEngine {
             match (sub.role, sub.phase.alias()) {
                 (Role::Subscriber, Some(alias)) => self.retire_inbound_alias(id, alias),
                 (Role::Publisher, Some(alias)) => self.cancel_outbound_subgroups(alias),
-                // A queued PUBLISH reserved its alias before the peer replied.
-                (Role::Publisher, None) => self.forget_pending_alias(id, &sub.track),
-                (Role::Subscriber, None) => {}
+                (_, None) => {}
             }
         }
         let fetches: Vec<_> = self

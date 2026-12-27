@@ -596,11 +596,92 @@ fn replacing_a_credit_blocked_subgroup_counts_only_the_stream_that_opens() {
         panic!("{actions:?}");
     };
     assert_eq!(cancelled, key);
+    assert_eq!(old, new);
     finish_replacement(&mut tx, id, stream, old, new);
 }
 
 #[test]
-fn cancelling_an_old_open_cannot_release_a_new_subscription_reusing_its_alias() {
+fn late_flushed_stream_cannot_count_towards_a_replacement_subscription() {
+    let (mut rx, mut tx, old, alias) = opaque_pair();
+    // Hand the subgroup and its FIN to QUIC without delivering either to the peer.
+    let flush = |tx: &mut MoqtSessionEngine, alias, index| {
+        assert!(send(tx, alias, &opaque(source(1, true), index)));
+        let [
+            MoqtTransportAction::OpenUniDataStream {
+                context,
+                initial_bytes,
+                ..
+            },
+        ]: [_; 1] = tx.drain_actions().try_into().unwrap()
+        else {
+            panic!()
+        };
+        let OutboundUniContext::Subgroup { key, .. } = &context else {
+            panic!()
+        };
+        let sid = data_stream(Side::Server, index);
+        tx.note_outbound_stream(&context, sid);
+        tx.register_opened_uni_stream(&context, sid);
+        tx.finish_subgroup_stream(*key, None);
+        assert!(matches!(tx.drain_actions().as_slice(), [
+            MoqtTransportAction::WriteStream {stream_id, fin: true, ..}
+        ] if *stream_id == sid));
+        tx.accepted_subgroup_bytes(sid, initial_bytes.len());
+        tx.notify_uni_stream_flushed(sid);
+        tx.end_outbound_stream(sid);
+        (sid, initial_bytes)
+    };
+    let (stale, first) = flush(&mut tx, alias, 0);
+    rx.cancel_request(old);
+    tx.handle_stream_reset(
+        tx.request_stream(old).unwrap(),
+        StreamResetErrorCode::Cancelled,
+    );
+    let name = opaque_track();
+    let id = rx
+        .send_subscribe(
+            name.clone(),
+            Default::default(),
+            None,
+            LocationFilter::None,
+            vec![],
+        )
+        .unwrap();
+    let stream = deliver_request(&mut rx, &mut tx, id, false);
+    let current = tx.accept_subscribe(id, &name, None, vec![]).unwrap();
+    let transfer = |tx: &mut MoqtSessionEngine, rx: &mut MoqtSessionEngine| {
+        for action in tx.drain_actions() {
+            if let MoqtTransportAction::WriteStream {
+                stream_id,
+                bytes,
+                fin,
+            } = action
+            {
+                assert_eq!(stream_id, stream);
+                rx.handle_bi_stream_data(stream, &bytes, fin);
+            }
+        }
+    };
+    transfer(&mut tx, &mut rx);
+    assert!(matches!(rx.drain_events().as_slice(), [
+        MoqtSessionEvent::ServerSubscribeAccepted {request_id, ..}
+    ] if *request_id == id));
+    let (fresh, second) = flush(&mut tx, current, 1);
+    tx.finish_subscription(id, PublishDoneCode::TrackEnded);
+    rx.handle_uni_stream_data(stale, &first, true);
+    transfer(&mut tx, &mut rx);
+    let early = rx.drain_events();
+    assert!(early.is_empty(), "{early:?}");
+    rx.handle_uni_stream_data(fresh, &second, true);
+    assert!(matches!(rx.drain_events().as_slice(), [
+        MoqtSessionEvent::Object { request_id, event: ObjectEvent::Live {object, ..} },
+        MoqtSessionEvent::Object { event: ObjectEvent::SubgroupEnded {stream_id, ..}, .. },
+        MoqtSessionEvent::PublishDone {request_id: done, stream_count: 1, ..}
+    ] if *request_id == id && *done == id && *stream_id == fresh && object.location.object == ObjectId(1)));
+}
+
+#[test]
+fn cancelling_an_old_open_cannot_release_a_new_same_track_subscription() {
     let (mut rx, mut tx, id, alias) = opaque_pair();
     let object = opaque(source(1, true), 0);
     assert!(send(&mut tx, alias, &object));
@@ -624,11 +705,12 @@ fn cancelling_an_old_open_cannot_release_a_new_subscription_reusing_its_alias() 
         )
         .unwrap();
     let stream = deliver_request(&mut rx, &mut tx, replacement, false);
-    assert_eq!(
-        tx.accept_subscribe(replacement, &name, None, vec![]),
-        Some(alias)
-    );
-    assert!(send(&mut tx, alias, &object));
+    let fresh = tx
+        .accept_subscribe(replacement, &name, None, vec![])
+        .unwrap();
+    assert_ne!(fresh, alias);
+    assert!(!send(&mut tx, alias, &object));
+    assert!(send(&mut tx, fresh, &object));
     tx.finish_subscription(replacement, PublishDoneCode::TrackEnded);
     let actions = tx.drain_actions();
     let [
@@ -649,7 +731,6 @@ fn finish_replacement(
     old: &OutboundUniContext,
     new: &OutboundUniContext,
 ) {
-    assert_eq!(new, old);
     tx.abandon_pending_stream(old);
     assert!(tx.drain_actions().is_empty());
     let sid = data_stream(Side::Server, 0);

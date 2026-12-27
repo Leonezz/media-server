@@ -235,7 +235,7 @@ impl MoqtSessionEngine {
                 let summary = TrackPropertySummary::parse(&req.track_properties)?;
                 self.begin_subscription(id, req.track.clone(), &req.parameters, Role::Publisher)?;
                 self.set_publish_properties(id, req.largest_object(), &summary);
-                self.bind_egress_alias(id, &req.track, req.track_alias);
+                self.commit_egress_alias(req.track_alias);
                 RequestState::Publishing {
                     parent: super::discovery::publish_parent(&req),
                     track: req.track,
@@ -476,7 +476,7 @@ impl MoqtSessionEngine {
         track_properties: Vec<RawKeyValuePair>,
     ) -> MoqProtoResult<(RequestId, TrackAlias)> {
         let request_id = self.local.next_id()?;
-        let track_alias = self.plan_egress_alias(request_id, &track)?;
+        let track_alias = self.plan_egress_alias()?;
         let req = RequestStreamMessage::Publish(PublishRequest {
             request_id,
             track,
@@ -654,21 +654,8 @@ impl MoqtSessionEngine {
             if let RequestState::CancelledSubscribe { track } = &req.state {
                 // Bytes already sent before cancellation may still arrive.
                 if let RequestStreamMessage::SubscribeOk(ok) = msg {
-                    let alias = ok.track_alias;
-                    if self
-                        .inbound_alias_to_track
-                        .get(&alias)
-                        .is_none_or(|prev| !prev.active())
-                    {
-                        self.inbound_alias_to_track.insert(
-                            alias,
-                            super::InboundTrack {
-                                track: track.clone(),
-                                requests: Vec::new(),
-                            },
-                        );
-                        self.evict_subgroups(Some(alias));
-                    }
+                    let track = track.clone();
+                    self.cancelled_subscribe_ok(ok.track_alias, track);
                 }
                 continue;
             }

@@ -8,6 +8,18 @@ fn subscribed() -> (
     StreamId,
     TrackAlias,
 ) {
+    subscribed_with(vec![])
+}
+
+fn subscribed_with(
+    parameters: Vec<MessageParameter>,
+) -> (
+    MoqtSessionEngine,
+    MoqtSessionEngine,
+    RequestId,
+    StreamId,
+    TrackAlias,
+) {
     let (mut client, mut server) = pair();
     let id = client
         .send_subscribe(
@@ -15,7 +27,7 @@ fn subscribed() -> (
             Default::default(),
             None,
             LocationFilter::NextObject,
-            vec![],
+            parameters,
         )
         .unwrap();
     let stream = open(&mut client, &mut server, id);
@@ -34,6 +46,39 @@ fn subscribed() -> (
         MoqtSessionEvent::ServerSubscribeAccepted { request_id, track_alias, ..}
     ] if *request_id==id && *track_alias==alias));
     (client, server, id, stream, alias)
+}
+
+#[test]
+fn missing_stream_wait_is_independent_of_delivery_limits() {
+    for params in [
+        vec![],
+        vec![MessageParameter::ObjectDeliveryTimeout(Duration::ZERO)],
+        vec![MessageParameter::SubgroupDeliveryTimeout(Duration::ZERO)],
+        vec![MessageParameter::ObjectDeliveryTimeout(
+            Duration::from_millis(1),
+        )],
+        vec![MessageParameter::SubgroupDeliveryTimeout(
+            Duration::from_secs(3600),
+        )],
+    ] {
+        let (mut client, _, id, stream, alias) = subscribed_with(params);
+        let now = client.now;
+        client.handle_bi_stream_data(stream, &[0x0b, 3, 2, 1, 0], true);
+        let poll = client.poll();
+        assert!(poll.events.is_empty(), "{poll:?}");
+        assert_eq!(poll.next_timeout, Some(now + Duration::from_secs(5)));
+        client.handle_timeout(now + Duration::from_millis(20));
+        client.handle_uni_stream_data(
+            data_stream(Side::Server, 0),
+            &encode_subgroup_wire(alias, 8),
+            true,
+        );
+        assert!(matches!(client.poll().events.as_slice(), [
+            MoqtSessionEvent::InboundObject { request_id: data, .. },
+            MoqtSessionEvent::PublishDone { request_id: done, stream_count: 1, .. }
+        ] if *data == id && *done == id));
+        assert!(client.next_timeout().is_none());
+    }
 }
 
 #[test]
@@ -173,6 +218,18 @@ fn terminal_stream_count_is_committed_when_quic_opens_each_stream() {
         };
         // The driver owns the pending open but QUIC has not accepted it yet.
         server.finish_subscription(id, PublishDoneCode::TrackEnded);
+        // The alias is still needed for stream accounting, but it must not
+        // accept any more media while the driver resolves the existing open.
+        assert!(!server.send_datagram_object(alias, &obj).unwrap());
+        let next = PackagedMoqObject {
+            group_id: GroupId(2),
+            ..obj
+        };
+        assert!(
+            !server
+                .send_subgroup_object(alias, &next, GroupOrder::Ascending)
+                .unwrap()
+        );
         assert!(server.drain_actions().is_empty());
         if grant_credit {
             let data = data_stream(Side::Server, 0);

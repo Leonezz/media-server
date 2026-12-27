@@ -392,10 +392,10 @@ pub struct MoqtSessionEngine {
 
     // Track alias registries
     next_egress_alias: u64,
-    // A track can have concurrent SUBSCRIBEs with independent replay cursors.
-    // Retain each alias until the request and its outbound streams have retired.
-    egress_track_aliases: HashMap<FullTrackName, Vec<(RequestId, TrackAlias)>>,
     inbound_alias_to_track: HashMap<TrackAlias, InboundTrack>,
+    // Only inactive aliases are evictable. Never evict a live request to
+    // make room for late-stream suppression.
+    retired_inbound_aliases: VecDeque<TrackAlias>,
 
     // Data plane streams
     inbound_uni: HashMap<StreamId, InboundUniState>,
@@ -495,8 +495,8 @@ impl MoqtSessionEngine {
             delivery: OutboundDelivery::default(),
             now,
             next_egress_alias: 1,
-            egress_track_aliases: HashMap::new(),
             inbound_alias_to_track: HashMap::new(),
+            retired_inbound_aliases: VecDeque::new(),
             inbound_uni: HashMap::new(),
             ignored_inbound_uni: HashSet::new(),
             outbound_subgroups: HashMap::new(),

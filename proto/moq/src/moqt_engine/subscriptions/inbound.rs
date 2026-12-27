@@ -12,7 +12,7 @@ use moq_quinn_proto::StreamId;
 use std::time::Instant;
 use tokio_util::bytes::Bytes;
 
-use super::MoqtSessionEngine;
+use super::{MAX_PENDING_STREAMS, MoqtSessionEngine};
 use crate::moqt_engine::{
     ForwardedObject, InboundTrack, MoqtSessionEvent, ObjectDelivery, ObjectEvent, ObjectMode,
 };
@@ -80,28 +80,72 @@ impl MoqtSessionEngine {
         alias: TrackAlias,
         track: &FullTrackName,
     ) {
-        let binding = self
-            .inbound_alias_to_track
-            .entry(alias)
-            .or_insert_with(|| InboundTrack {
-                track: track.clone(),
-                requests: Vec::new(),
-            });
-        if binding.track != *track {
-            // The request decoder has already rejected cross-track collisions
-            // with established subscriptions.
-            debug_assert!(!binding.active());
-            binding.track = track.clone();
+        if let Some(binding) = self.inbound_alias_to_track.get_mut(&alias) {
+            if binding.active() {
+                // The request decoder has already rejected cross-track collisions.
+                debug_assert_eq!(binding.track, *track);
+                binding.requests.push(id);
+                return;
+            }
+            self.retired_inbound_aliases.retain(|&old| old != alias);
         }
-        binding.requests.push(id);
+        self.inbound_alias_to_track.insert(
+            alias,
+            InboundTrack {
+                track: track.clone(),
+                requests: vec![id],
+            },
+        );
+    }
+
+    /// The peer can allocate a fresh alias for every short-lived request.
+    /// Retain only a bounded history of late streams. An older alias follows
+    /// the normal unknown-alias budgets and request cutoff.
+    fn remember_retired_alias(&mut self, alias: TrackAlias) {
+        if self.retired_inbound_aliases.len() == MAX_PENDING_STREAMS {
+            let oldest = self.retired_inbound_aliases.pop_front().unwrap();
+            let retired = self.inbound_alias_to_track.remove(&oldest);
+            debug_assert!(retired.is_some_and(|binding| !binding.active()));
+        }
+        self.retired_inbound_aliases.push_back(alias);
+    }
+
+    pub(in crate::moqt_engine) fn cancelled_subscribe_ok(
+        &mut self,
+        alias: TrackAlias,
+        track: FullTrackName,
+    ) {
+        if let Some(binding) = self.inbound_alias_to_track.get_mut(&alias) {
+            if binding.active() {
+                return;
+            }
+            binding.track = track;
+        } else {
+            self.inbound_alias_to_track.insert(
+                alias,
+                InboundTrack {
+                    track,
+                    requests: Vec::new(),
+                },
+            );
+            self.remember_retired_alias(alias);
+        }
+        self.evict_subgroups(Some(alias));
     }
 
     pub(super) fn retire_inbound_alias(&mut self, id: RequestId, alias: TrackAlias) {
         let Some(binding) = self.inbound_alias_to_track.get_mut(&alias) else {
             return;
         };
+        if !binding.active() {
+            return;
+        }
         binding.requests.retain(|&owner| owner != id);
         let retired = !binding.active();
+        if retired {
+            binding.requests = Vec::new();
+            self.remember_retired_alias(alias);
+        }
         // Streams snapshot their membership. A later subscription cannot
         // inherit any stream whose last original reader has gone away.
         self.evict_subgroups(retired.then_some(alias));

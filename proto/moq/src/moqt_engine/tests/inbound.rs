@@ -12,6 +12,15 @@ fn subscribe(
     filter: LocationFilter,
     largest: Option<Location>,
 ) -> (RequestId, StreamId) {
+    subscribe_on(client, filter, largest, ALIAS)
+}
+
+fn subscribe_on(
+    client: &mut MoqtSessionEngine,
+    filter: LocationFilter,
+    largest: Option<Location>,
+    track_alias: TrackAlias,
+) -> (RequestId, StreamId) {
     let id = client
         .send_subscribe(track(), Default::default(), None, filter, vec![])
         .unwrap();
@@ -19,7 +28,7 @@ fn subscribe(
     client.drain_actions();
     client.register_opened_bi_stream(id, sid);
     let ok = RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
-        track_alias: ALIAS,
+        track_alias,
         parameters: largest
             .into_iter()
             .map(MessageParameter::LargestObject)
@@ -39,6 +48,22 @@ fn location(group: u64, object: u64) -> Location {
         group: GroupId(group),
         object: ObjectId(object),
     }
+}
+
+#[test]
+fn retired_alias_history_is_bounded_and_never_evicts_reactivated_tracks() {
+    let (mut client, _) = pair();
+    let restored = TrackAlias(1);
+    let (first, _) = subscribe_on(&mut client, LocationFilter::None, None, restored);
+    client.cancel_request(first);
+    let (active, _) = subscribe_on(&mut client, LocationFilter::None, None, restored);
+    for n in 2..=2 * MAX_PENDING_STREAMS as u64 {
+        let (id, _) = subscribe_on(&mut client, LocationFilter::None, None, TrackAlias(n));
+        client.cancel_request(id);
+    }
+    assert_eq!(client.inbound_alias_to_track[&restored].requests, [active]);
+    assert!(!client.inbound_alias_to_track.contains_key(&TrackAlias(2)));
+    assert_eq!(client.inbound_alias_to_track.len(), MAX_PENDING_STREAMS + 1);
 }
 
 fn delivered(client: &mut MoqtSessionEngine) -> Vec<RequestId> {

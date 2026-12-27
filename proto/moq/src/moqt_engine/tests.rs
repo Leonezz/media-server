@@ -123,11 +123,26 @@ fn open(client: &mut MoqtSessionEngine, server: &mut MoqtSessionEngine, id: Requ
     sid
 }
 
+pub(super) fn subscribed_publisher<const N: usize>() -> (MoqtSessionEngine, [TrackAlias; N]) {
+    let (mut client, mut publisher) = pair();
+    let aliases = std::array::from_fn(|_| {
+        let id = client
+            .send_server_subscribe(track(), Default::default())
+            .unwrap();
+        open(&mut client, &mut publisher, id);
+        let alias = publisher
+            .accept_subscribe(id, &track(), None, vec![])
+            .unwrap();
+        publisher.poll();
+        alias
+    });
+    (publisher, aliases)
+}
+
 #[test]
 fn video_window_eviction_and_backpressure_are_scoped_to_one_alias() {
-    let (_, mut publisher) = pair();
+    let (mut publisher, [first, second]) = subscribed_publisher();
     publisher.cfg.max_pending_video_groups = std::num::NonZeroUsize::new(2).unwrap();
-    let (first, second) = (TrackAlias(1), TrackAlias(2));
     let mut obj = PackagedMoqObject {
         track: MoqStandardTrackKind::Video,
         group_id: GroupId(0),
@@ -172,9 +187,8 @@ fn video_window_eviction_and_backpressure_are_scoped_to_one_alias() {
 
 #[test]
 fn invalid_subgroup_and_datagram_encodings_do_not_commit_bytes_or_evict_groups() {
-    let (_, mut server) = pair();
+    let (mut server, [alias]) = subscribed_publisher();
     server.cfg.max_pending_video_groups = std::num::NonZeroUsize::MIN;
-    let alias = TrackAlias(7);
     let order = GroupOrder::Ascending;
     let mut obj = PackagedMoqObject {
         track: MoqStandardTrackKind::Video,
@@ -247,7 +261,7 @@ fn invalid_subgroup_and_datagram_encodings_do_not_commit_bytes_or_evict_groups()
 
 #[test]
 fn stop_drops_queued_and_future_objects_until_the_next_group() {
-    let (_, mut server) = pair();
+    let (mut server, [alias]) = subscribed_publisher();
     let mut obj = PackagedMoqObject {
         track: MoqStandardTrackKind::Video,
         group_id: GroupId(1),
@@ -258,7 +272,7 @@ fn stop_drops_queued_and_future_objects_until_the_next_group() {
         is_keyframe: true,
     };
     server
-        .send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending)
+        .send_subgroup_object(alias, &obj, GroupOrder::Ascending)
         .unwrap();
     let MoqtTransportAction::OpenUniDataStream { context, .. } =
         server.poll().actions.pop().unwrap()
@@ -271,7 +285,7 @@ fn stop_drops_queued_and_future_objects_until_the_next_group() {
     obj.is_keyframe = false;
     assert!(
         server
-            .send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending)
+            .send_subgroup_object(alias, &obj, GroupOrder::Ascending)
             .unwrap()
     );
     server.notify_stream_stopped(sid);
@@ -282,18 +296,18 @@ fn stop_drops_queued_and_future_objects_until_the_next_group() {
     obj.object_id = ObjectId(2);
     assert!(
         !server
-            .send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending)
+            .send_subgroup_object(alias, &obj, GroupOrder::Ascending)
             .unwrap()
     );
     assert!(server.poll().actions.is_empty());
-    server.finish_subgroup(TrackAlias(7), obj.group_id);
+    server.finish_subgroup(alias, obj.group_id);
     assert!(server.stopped_subgroups.is_empty());
     obj.group_id = GroupId(2);
     obj.object_id = ObjectId(0);
     obj.is_keyframe = true;
     assert!(
         server
-            .send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending)
+            .send_subgroup_object(alias, &obj, GroupOrder::Ascending)
             .unwrap()
     );
     assert!(matches!(
@@ -303,7 +317,7 @@ fn stop_drops_queued_and_future_objects_until_the_next_group() {
 }
 
 #[test]
-fn compacting_retired_stops_does_not_reopen_an_alias_or_drop_an_active_stop() {
+fn retiring_a_stopped_alias_does_not_reopen_it_or_drop_an_active_stop() {
     let (mut client, mut server) = pair();
     let mut subscribe = |server: &mut MoqtSessionEngine| {
         let id = client
@@ -342,7 +356,6 @@ fn compacting_retired_stops_does_not_reopen_an_alias_or_drop_an_active_stop() {
     }
     server.handle_stream_reset(old, StreamResetErrorCode::Cancelled);
     server.poll();
-    server.compact_egress_aliases();
     assert_eq!(server.stopped_subgroups.len(), 1);
     for alias in [retired, active] {
         assert!(
@@ -362,7 +375,7 @@ fn compacting_retired_stops_does_not_reopen_an_alias_or_drop_an_active_stop() {
 }
 
 #[test]
-fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
+fn only_the_exact_track_group_or_subscription_retirement_releases_a_stop() {
     let (mut client, mut server) = pair();
     let mut subscribe = |server: &mut MoqtSessionEngine, name: &FullTrackName| {
         let id = client
@@ -401,8 +414,10 @@ fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
     let sid = data_stream(Side::Server, 0);
     server.register_opened_uni_stream(&context, sid);
     server.notify_stream_stopped(sid);
+    assert_eq!(server.stopped_subgroups.len(), 1);
     server.handle_stream_reset(request, StreamResetErrorCode::Cancelled);
     server.poll();
+    assert!(server.stopped_subgroups.is_empty());
 
     let (retry, fresh) = subscribe(&mut server, &video);
     assert_ne!(fresh, alias);
@@ -420,6 +435,13 @@ fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
     );
     server.finish_track_group(&video, obj.group_id);
     obj.group_id = GroupId(4);
+    let MoqtTransportAction::OpenUniDataStream { context, .. } = server.poll().actions.remove(0)
+    else {
+        panic!()
+    };
+    let sid = data_stream(Side::Server, 1);
+    server.register_opened_uni_stream(&context, sid);
+    server.notify_stream_stopped(sid);
     server.finish_track_group(&audio, obj.group_id);
     server.finish_track_group(&other, obj.group_id);
     assert!(
@@ -427,16 +449,17 @@ fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
             .send_subgroup_object(alias, &obj, GroupOrder::Ascending)
             .unwrap()
     );
-    server.handle_stream_reset(retry, StreamResetErrorCode::Cancelled);
     assert_eq!(server.stopped_subgroups.len(), 1);
     server.finish_track_group(&video, obj.group_id);
     assert!(server.stopped_subgroups.is_empty());
+    server.handle_stream_reset(retry, StreamResetErrorCode::Cancelled);
     assert!(matches!(
         server.poll().events.as_slice(),
         [MoqtSessionEvent::RequestCancelled { .. }]
     ));
-    let (_, recycled) = subscribe(&mut server, &video);
-    assert_eq!(recycled, alias);
+    let (_, next) = subscribe(&mut server, &video);
+    assert_ne!(next, alias);
+    assert_ne!(next, fresh);
 }
 
 #[test]
@@ -644,13 +667,14 @@ fn split_header_cannot_migrate_to_a_new_subscription_reusing_the_alias() {
     let wire = encode_subgroup_wire(alias, 4);
     client.handle_uni_stream_data(old, &wire[..1], false);
     client.cancel_request(first);
-    // The alias becomes reusable only after the publisher observes the cancellation.
+    // An external publisher is allowed to reuse an alias for this track.
+    // Replay its original OK on the new stream to exercise the receiving side.
     server.handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
     assert!(matches!(server.poll().events.as_slice(), [
         MoqtSessionEvent::RequestCancelled { request_id }
     ] if *request_id == first));
-    let (second, sid, same_alias, ok) = subscribe(&mut client, &mut server);
-    assert_eq!(same_alias, alias);
+    let (second, sid, fresh_alias, _) = subscribe(&mut client, &mut server);
+    assert_ne!(fresh_alias, alias);
     // A new stream racing ahead of the new SUBSCRIBE_OK remains deliverable.
     let new = data_stream(Side::Server, 1);
     client.handle_uni_stream_data(new, &wire, true);
