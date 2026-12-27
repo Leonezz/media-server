@@ -72,6 +72,11 @@ impl Timeline {
         cx: &mut Context<Self>,
     ) {
         let tab = self.services.engine.read(cx).active_tab();
+        let program = tab.audio_focus.program;
+        if self.waveform_program != program {
+            self.waveform_program = program;
+            self.waveforms.invalidate();
+        }
         let audio = self.waveforms.missing(tab, audio, drop);
         let session = tab.session.clone();
         let mut evicted = Vec::new();
@@ -87,9 +92,9 @@ impl Timeline {
             cx.spawn(async move |this, cx| {
                 let results = cx
                     .background_executor()
-                    .spawn(
-                        async move { waveforms::measure(crate::playback(), &session, &ids, &stop) },
-                    )
+                    .spawn(async move {
+                        waveforms::measure(crate::playback(), &session, program, &ids, &stop)
+                    })
                     .await;
                 let _ = this.update(cx, |timeline, cx| {
                     timeline.waveforms.finish(results);
@@ -160,6 +165,13 @@ mod tests {
         partial[0] = None;
         audio.cache.insert(ids[1], Some(partial));
         assert!(audio.hint(ids[1]).contains("Partial"));
+        let stale = audio.start(&ids);
+        audio.invalidate();
+        assert!(stale.load(Ordering::Relaxed));
+        assert!(audio.missing(&a, &ids, drop).is_none());
+        audio.finish([(ids[0], Some([Some(1.); waveforms::BINS]))]);
+        assert!(audio.cache.is_empty());
+        assert_eq!(audio.missing(&a, &ids, drop).unwrap(), ids);
         let stop = audio.start(&ids);
         let b = fresh();
         assert!(audio.missing(&b, &ids, drop).is_none());

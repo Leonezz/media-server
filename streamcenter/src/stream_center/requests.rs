@@ -1,5 +1,6 @@
 //! One FIFO per owner. Ordinary permits are held only while that owner has
 //! work. A cleanup's quota outlives both the resource and its last queued command.
+use media_events::{PublicationPhase, StateRevision, SubscriptionInfo};
 use std::{
     sync::{Arc, Weak},
     time::Duration,
@@ -10,7 +11,10 @@ use tokio::{
     task::AbortHandle,
 };
 
-use super::{StreamCenterEvent, handle::Dispatch};
+use super::{
+    StreamCenterEvent,
+    handle::{Dispatch, StateReply},
+};
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
     events::{
@@ -18,6 +22,35 @@ use crate::{
         Subscription,
     },
 };
+
+// A negotiated subscription or directory row can retain two 1 KiB
+// name segments, 32 RIDs of up to 256 bytes and their track state.
+pub(super) const TRACK_SNAPSHOT_BYTES: u32 = 24 * 1024;
+
+pub(crate) type Charged<T> = (T, OwnedSemaphorePermit);
+
+/// Charge variable replies before allocation. The permit travels inside the
+/// oneshot, so an unread reply and a cancelled request release it identically.
+pub(crate) fn charge_rows(
+    pool: &Arc<Semaphore>,
+    count: usize,
+    width: usize,
+) -> StreamCenterResult<OwnedSemaphorePermit> {
+    let bytes = count
+        .checked_mul(width)
+        .ok_or(StreamCenterError::RequestTooLarge)?;
+    charge_reply(pool, bytes)
+}
+
+pub(crate) fn charge_reply(
+    pool: &Arc<Semaphore>,
+    bytes: usize,
+) -> StreamCenterResult<OwnedSemaphorePermit> {
+    let bytes = u32::try_from(bytes).map_err(|_| StreamCenterError::RequestTooLarge)?;
+    pool.clone()
+        .try_acquire_many_owned(bytes)
+        .map_err(|_| StreamCenterError::Busy)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct CenterLimits {
@@ -29,7 +62,8 @@ pub struct CenterLimits {
     pub outstanding_replies: usize,
     /// Variable payloads retained by commands across both FIFO levels.
     pub command_bytes: usize,
-    /// Descriptions include the complete selected decoder configuration.
+    /// Outstanding replies, including decoder configurations in descriptions
+    /// and variable-length publication or subscription lists.
     pub reply_bytes: usize,
     pub shutdown_timeout: Duration,
 }
@@ -168,9 +202,13 @@ pub(crate) enum SourceCommand {
         id: SubscriptionId,
         _ticket: Arc<CleanupTicket>,
     },
+    Subscriptions {
+        responder: StateReply<Vec<SubscriptionInfo>>,
+        _permit: CommandQuota,
+    },
     Describe {
         preferred_layer: Option<String>,
-        responder: oneshot::Sender<StreamCenterResult<(StreamDescription, OwnedSemaphorePermit)>>,
+        responder: oneshot::Sender<StreamCenterResult<Charged<StreamDescription>>>,
         _permit: CommandQuota,
     },
     Subscribe {
@@ -203,7 +241,7 @@ impl super::StreamSourceHandles {
         &self,
         id: &StreamIdentifier,
     ) -> StreamCenterResult<(mpsc::Permit<'_, SourceCommand>, OwnedSemaphorePermit)> {
-        if self.closing {
+        if self.phase == PublicationPhase::Closing {
             return Err(StreamCenterError::StreamNotFound(id.clone()));
         }
         let quota = acquire(&self.ordinary)?;
@@ -225,12 +263,19 @@ impl super::StreamSourceHandles {
                 .invariant_failed("source", self.publication_id, subscribe_id);
         }
     }
-    pub(super) fn stop(&mut self, writer: Option<IngressSender>) {
-        if self.closing {
+    pub(super) fn stop(
+        &mut self,
+        writer: Option<IngressSender>,
+        events: &media_event_dispatch::Reporter,
+        catalog_revision: &mut StateRevision,
+        key: &PublicationKey,
+    ) {
+        if self.phase == PublicationPhase::Closing {
             return;
         }
-        self.closing = true;
+        self.phase = PublicationPhase::Closing;
         self.ticket.lifetime.begin_close();
+        events.commit(catalog_revision).closing(key);
         self.cleanup(SourceCommand::Stop {
             writer,
             _ticket: self.ticket.clone(),

@@ -20,6 +20,7 @@ analyzer-core.workspace = true
 client-utils.workspace = true
 dash-client.workspace = true
 hls-client.workspace = true
+flv-formats.workspace = true
 httpflv-client.workspace = true
 httpfmp4-client.workspace = true
 mpegts-client.workspace = true

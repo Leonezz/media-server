@@ -428,12 +428,12 @@ impl BitstreamView {
         let damage = tab.damaged_length();
         let coverage = view.coverage_summary();
         let err_msg = damage
-            .map(|(_, declared, available)| {
+            .map(|(_, lengths)| {
                 t!(
-                    "bitstream_nal_short",
-                    declared = declared,
-                    available = available,
-                    missing = declared - available as u64
+                    "bitstream_payload_short",
+                    declared = lengths.declared_bytes.value,
+                    available = lengths.available_bytes.value,
+                    missing = lengths.missing_bytes.value
                 )
                 .into_owned()
             })

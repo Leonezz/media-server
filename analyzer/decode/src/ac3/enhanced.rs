@@ -1,46 +1,69 @@
 //! EC-3 access units contain a variable number of blocks and may also
-//! carry dependent channels or other programmes. Only independent
-//! substream 0 contributes samples to this preview.
+//! carry dependent channels or other programmes. Keep the programme
+//! choice stable through preroll, playback and analysis.
 use std::sync::Arc;
 
 use analyzer_inputs::{MovieInventory, codecs::EAC3_ID};
-use codec_ac3::{Eac3Config, Eac3Packet};
-use wire_codec::InspectOptions;
+use codec_ac3::{Ac3Error, Eac3Config, Eac3Packet, decode::Eac3BlockScan};
+use wire_codec::{InspectOptions, WireInspectWith};
 
 use super::*;
 
+fn declaration<'a>(access: &Access<'a>) -> Result<Option<&'a Eac3Config>, AudioIssue> {
+    access
+        .session
+        .mp4_description(access.frame.id)
+        .map(|description| description.eac3_config().ok_or(AudioIssue::Configuration))
+        .transpose()
+}
+
+/// The previous validated time group can predate the selected programme.
+/// Its absence is a history boundary only during preroll. The requested
+/// packet must still contain the selected ID, and damage always propagates.
+pub(super) fn preroll(decoder: &mut Eac3Decoder, access: &Access<'_>) -> Result<(), AudioIssue> {
+    let bytes = access.bounded_bytes(Eac3Packet::MAX_BYTES)?;
+    match decoder.decode_pcm(&bytes, declaration(access)?) {
+        Ok(_) | Err(Ac3Error::MissingProgram { .. }) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn decode(
-    decoder: &mut Decoder,
+    decoder: &mut Eac3Decoder,
     access: &Access<'_>,
     purpose: AudioPurpose,
 ) -> Result<DecodedAudioChunk, AudioIssue> {
     let bytes = access.bounded_bytes(Eac3Packet::MAX_BYTES)?;
+    let config = declaration(access)?;
     let (packet, channels, samples, blocks) = match purpose {
         AudioPurpose::Pcm | AudioPurpose::Verify => {
-            let pcm = decoder.decode_eac3_primary_pcm(&bytes)?;
+            let pcm = decoder.decode_pcm(&bytes, config)?;
             (pcm.header, pcm.channels, pcm.samples, None)
         }
         AudioPurpose::Analysis => {
-            let output = decoder.decode_eac3_primary(&bytes)?;
+            let output = decoder.decode(&bytes, config)?;
             (
                 output.packet,
                 output.channels,
                 output.samples,
-                Some(output.blocks),
+                Some(output.frames),
             )
         }
-    };
-    let config = if let Some(description) = access.session.mp4_description(access.frame.id) {
-        let config = description.eac3_config().ok_or(AudioIssue::Configuration)?;
-        packet.validate_config(config)?;
-        Some(config)
-    } else {
-        None
     };
     let layout = speakers(&channels);
     let probe = blocks
         .as_deref()
-        .map(|blocks| probe(access, &packet, blocks, config, &layout).map(Arc::new))
+        .map(|blocks| {
+            probe(
+                access,
+                &packet,
+                blocks,
+                config,
+                &layout,
+                decoder.selection(),
+            )
+            .map(Arc::new)
+        })
         .transpose()?;
     Ok(DecodedAudioChunk {
         layout,
@@ -54,15 +77,27 @@ pub(super) fn decode(
 fn probe(
     access: &Access<'_>,
     p: &Eac3Packet,
-    blocks: &[BlockInfo],
+    frames: &[Eac3FrameBlocks],
     config: Option<&Eac3Config>,
     layout: &ChannelLayout,
+    selection: Eac3Selection,
 ) -> Result<AudioProbe, AudioIssue> {
-    let bsi = p.primary().bsi();
+    let selected = p.program(selection.id())?;
+    let bsi = selected.independent().bsi();
     let mut fields = vec![
         (
             "Output",
-            "Independent substream 0 (primary programme)".to_owned(),
+            match selection {
+                Eac3Selection::Independent(id) if id == codec_ac3::Eac3ProgramId::PRIMARY => {
+                    "Independent substream 0 (primary programme)".to_owned()
+                }
+                Eac3Selection::Independent(id) => format!("Independent substream {}", id.get()),
+                Eac3Selection::Complete(id) => format!(
+                    "Programme {} with {} dependent substreams",
+                    id.get(),
+                    selected.dependents().len()
+                ),
+            },
         ),
         (
             "Independent programmes",
@@ -81,7 +116,31 @@ fn probe(
         fields.push(("Declared data rate", format!("{} kb/s", c.data_rate_kbps())));
     }
     if p.frames().iter().any(|f| !f.is_primary()) {
-        fields.push(("Other substreams", "Indexed, excluded from PCM".to_owned()));
+        for program in p.programs() {
+            // A mapping conflict in an unselected programme is useful evidence.
+            // It must not make primary-only monitoring fail.
+            let positions = match program.routes() {
+                Ok(routes) => routes
+                    .iter()
+                    .map(|r| r.channel.symbol())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Err(error) => error.to_string(),
+            };
+            fields.push((
+                "Programme layout",
+                format!(
+                    "ID {} · independent channels {} · dependent substreams {} · {}",
+                    program.id().get(),
+                    program.independent().channels(),
+                    program.dependents().len(),
+                    positions
+                ),
+            ));
+        }
+        if frames.len() != p.frames().len() {
+            fields.push(("Other substreams", "Indexed, excluded from PCM".to_owned()));
+        }
     }
     if let Some(index) = bsi
         .complexity_index_type_a
@@ -92,11 +151,21 @@ fn probe(
             format!("Complexity {index} · no object rendering"),
         ));
     }
+    let ranges = p.frame_ranges().collect::<Vec<_>>();
+    let mut regions = Vec::new();
     let mut sources = Vec::new();
-    for (frame, bytes) in p.frames().iter().zip(p.frame_ranges()) {
-        if frame.is_primary() {
-            sources.extend(access.origins(bytes.start * 8..bytes.end * 8)?);
+    for source in frames {
+        if source.output_channels.iter().all(Option::is_none) {
+            continue;
         }
+        let bytes = &ranges[source.frame];
+        sources.extend(access.origins(bytes.start * 8..bytes.end * 8)?);
+        regions.extend(block_regions(
+            access,
+            BlockSource::Enhanced(source),
+            p.frames()[source.frame].bsi().acmod(),
+            layout,
+        )?);
     }
     Ok(AudioProbe {
         truncated: false,
@@ -107,7 +176,7 @@ fn probe(
         title: "E-AC-3",
         fields,
         sources,
-        regions: block_regions(access, blocks, bsi.acmod(), layout)?,
+        regions,
     })
 }
 
@@ -124,7 +193,7 @@ pub(crate) fn inspect_unit(
         Eac3Packet::MAX_BYTES,
         focus,
         cancelled,
-        |_, bytes, _| {
+        |_, bytes, cancelled| {
             if unit.kind != units::EAC3_PACKET {
                 return Err(AudioIssue::InvalidUnit);
             }
@@ -132,7 +201,11 @@ pub(crate) fn inspect_unit(
                 arithmetic_focus: focus,
                 ..InspectOptions::default()
             };
-            let report = decoder().inspect_eac3_primary_with_options(bytes, options);
+            let report =
+                Eac3Packet::inspect_bytes_with_options(bytes, Eac3BlockScan { cancelled }, options);
+            if matches!(report.parsed, Err(Ac3Error::Cancelled)) {
+                return Err(AudioIssue::Cancelled);
+            }
             Ok((
                 report.tree,
                 report.parsed.err().map(|error| error.to_string()),

@@ -63,6 +63,8 @@ pub enum AppCommand {
         frame: FrameId,
         field: crate::TimingField,
     },
+    /// Select a service in the current audio record. None restores the default.
+    SetAudioProgram(Option<analyzer_playback::AudioProgram>),
     SetAudioScope(crate::AudioScope),
     SetAudioPlot(crate::AudioPlot),
     SetAudioWindow(u32),

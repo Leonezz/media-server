@@ -6,12 +6,13 @@
 //!
 //! ```
 //! use media_event_dispatch::Dispatch;
-//! use media_events::{EventKind, ServerState};
+//! use media_events::{EventKind, ServerState, StateRevision};
 //! let (tx, mut inbox) = tokio::sync::mpsc::channel(8);
 //! let mut dispatch = Dispatch::new();
 //! let loss = dispatch.register([EventKind::Server], tx);
 //! let events = dispatch.into_reporter();
-//! events.server(ServerState::Ready);
+//! let mut revision = StateRevision::default();
+//! events.commit(&mut revision).server(ServerState::Ready);
 //! assert_eq!(inbox.try_recv().unwrap().kind(), EventKind::Server);
 //! assert_eq!(loss.pending(), 0);
 //! ```
@@ -30,6 +31,10 @@ use media_events::{EventKind, MediaEvent};
 use tokio::sync::{Notify, mpsc};
 
 mod reporter;
+mod state;
+
+pub use reporter::Commit;
+pub use state::{StateReader, StateWriter};
 
 type Inbox = mpsc::Sender<Arc<MediaEvent>>;
 

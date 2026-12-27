@@ -1,7 +1,7 @@
 use std::{collections::HashMap, time::SystemTime};
 use stream_types::{
-    EndpointInfo, PublicAttributes, PublicationId, PublicationKey, StreamIdentifier, TrackRevision,
-    TrackState,
+    EndpointInfo, LayerId, PublicAttributes, PublicationId, PublicationKey, StreamIdentifier,
+    TrackRevision, TrackState,
 };
 #[cfg(any(test, feature = "test-support"))]
 use stream_types::{PlaybackOptions, SubscriptionId};
@@ -155,8 +155,10 @@ pub struct PrimaryCodecs {
 
 /// Timeline facts for one publication. Signaling and sequence headers can
 /// establish a codec before a usable sample reaches its decoder revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedTracks {
+    /// Scope of the primary video codec and keyframe revision.
+    pub primary_rid: Option<LayerId>,
     pub codecs: PrimaryCodecs,
     /// First usable sample on this timeline, independent of later track changes.
     pub first_sample_at: Option<std::time::Instant>,
@@ -165,7 +167,7 @@ pub struct AppliedTracks {
 }
 
 impl AppliedTracks {
-    pub fn ready_for(self, tracks: stream_types::TrackSelection) -> bool {
+    pub fn ready_for(&self, tracks: stream_types::TrackSelection) -> bool {
         (tracks.audio() && self.audio_sample.is_some())
             || (tracks.video() && self.video_key.is_some())
     }

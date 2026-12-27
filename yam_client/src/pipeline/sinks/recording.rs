@@ -197,48 +197,48 @@ impl StagedRecording {
 /// without copying its media or taking the old name offline during preparation.
 struct Replacement {
     target: PathBuf,
-    new_file: Handle,
-    original: Option<TempDir>,
+    staging: TempDir,
+    had_original: bool,
 }
 
 impl Replacement {
     fn prepare(file: &PreparedRecording) -> io::Result<Self> {
-        let original = if file.target.try_exists()? {
-            let dir = tempfile::Builder::new()
-                .prefix(".yams-tmp-")
-                .tempdir_in(parent(&file.target))?;
-            fs::hard_link(&file.target, dir.path().join("original"))?;
-            Some(dir)
-        } else {
-            None
-        };
+        let staging = tempfile::Builder::new()
+            .prefix(".yams-tmp-")
+            .tempdir_in(parent(&file.target))?;
+        fs::hard_link(&file.temporary, staging.path().join("staged"))?;
+        let had_original = file.target.try_exists()?;
+        if had_original {
+            fs::hard_link(&file.target, staging.path().join("original"))?;
+        }
         Ok(Self {
             target: file.target.clone(),
-            new_file: Handle::from_path(&file.temporary)?,
-            original,
+            staging,
+            had_original,
         })
     }
 
     fn restore(self) -> Result<(), RollbackFailure> {
         // Never undo a replacement made by a different writer. A failed
         // identity check must also preserve the original backup.
-        let ours = Handle::from_path(&self.target).and_then(|current| {
-            if current == self.new_file {
+        let staged = self.staging.path().join("staged");
+        let ours = same_file::is_same_file(&self.target, &staged).and_then(|same| {
+            if same {
                 Ok(())
             } else {
                 Err(io::Error::other("output changed during rollback"))
             }
         });
-        match self.original {
-            Some(dir) => ours
-                .and_then(|()| fs::rename(dir.path().join("original"), &self.target))
+        let _ = fs::remove_file(&staged);
+        if self.had_original {
+            ours.and_then(|()| fs::rename(self.staging.path().join("original"), &self.target))
                 .map_err(|source| RollbackFailure::Retained {
-                    backup: dir.keep().join("original"),
+                    backup: self.staging.keep().join("original"),
                     source,
-                }),
-            None => ours
-                .and_then(|()| fs::remove_file(&self.target))
-                .map_err(RollbackFailure::Remove),
+                })
+        } else {
+            ours.and_then(|()| fs::remove_file(&self.target))
+                .map_err(RollbackFailure::Remove)
         }
     }
 }
@@ -268,7 +268,7 @@ fn install(files: Vec<PreparedRecording>, mut undo: Vec<Replacement>) -> ClientR
     for (index, file) in files.into_iter().enumerate() {
         // Two different spellings may alias on this filesystem even if neither
         // destination existed during preflight. Only replace a known predecessor.
-        let result = if undo.get(index).is_some_and(|r| r.original.is_none()) {
+        let result = if undo.get(index).is_some_and(|r| !r.had_original) {
             file.temporary.persist_noclobber(&file.target)
         } else {
             file.temporary.persist(&file.target)

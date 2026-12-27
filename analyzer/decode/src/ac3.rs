@@ -1,4 +1,4 @@
-//! Keep native speakers and the primary time-domain blocks. Monitoring and
+//! Keep native speakers and the selected time-domain blocks. Monitoring and
 //! optional dynamic range processing must not change the measured spectrum.
 mod enhanced;
 
@@ -11,13 +11,13 @@ use analyzer_inputs::{
     effective_audio_config, units,
 };
 use analyzer_playback::{
-    AudioChannels, AudioDecoder, AudioProbe, AudioPurpose, AudioRegion, AudioSeries, AudioSharing,
-    AudioSynthesis, ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk, FrameError,
-    Speaker,
+    AudioBackend, AudioChannels, AudioDecoder, AudioProbe, AudioProgram, AudioPurpose, AudioRegion,
+    AudioSeries, AudioSharing, AudioSynthesis, ChannelLayout, DecodeError, DecodeResult,
+    DecodedAudioChunk, FrameError, Speaker,
 };
 use codec_ac3::{
-    Ac3Config,
-    decode::{BlockInfo, Channel, Decoder, SpectrumInfo},
+    Ac3Config, Channel,
+    decode::{BlockInfo, Decoder, Eac3Decoder, Eac3FrameBlocks, Eac3Selection, SpectrumInfo},
 };
 use codec_common::audio::AudioConfig;
 use wire_codec::{InspectFocus, WireDecode};
@@ -27,38 +27,58 @@ use crate::{
     errors::AudioIssue,
 };
 
-#[derive(Default)]
 pub struct Ac3Decoder {
-    kind: Format,
-    active: Option<(Position, Decoder)>,
+    stream: Stream,
+    position: Option<Position>,
 }
 
-#[derive(Default, Clone, Copy)]
-enum Format {
-    #[default]
-    Standard,
-    Enhanced,
+enum Stream {
+    Standard(Decoder),
+    Enhanced(Eac3Decoder),
 }
 
-impl Ac3Decoder {
-    pub(super) fn enhanced() -> Self {
+impl Default for Ac3Decoder {
+    fn default() -> Self {
         Self {
-            kind: Format::Enhanced,
-            active: None,
+            stream: Stream::Standard(decoder()),
+            position: None,
         }
     }
 }
 
-impl Format {
+impl Ac3Decoder {
+    pub(super) fn enhanced(
+        program: AudioProgram,
+        frame: &analyzer_core::MediaFrame,
+    ) -> DecodeResult<AudioBackend> {
+        let id = codec_ac3::Eac3ProgramId::try_from(program.id())
+            .map_err(|error| AudioIssue::from(error).at(frame, "eac3.select"))?;
+        let selection = match program {
+            AudioProgram::Independent(_) => Eac3Selection::Independent(id),
+            AudioProgram::Complete(_) => Eac3Selection::Complete(id),
+        };
+        Ok(Box::new(Self {
+            stream: Stream::Enhanced(decoder().into_program(selection)),
+            position: None,
+        }))
+    }
+}
+
+impl Stream {
+    fn reset(&mut self) {
+        match self {
+            Self::Standard(d) => d.reset(),
+            Self::Enhanced(d) => d.reset(),
+        }
+    }
     fn decode(
-        self,
-        decoder: &mut Decoder,
+        &mut self,
         access: &Access<'_>,
         purpose: AudioPurpose,
     ) -> Result<DecodedAudioChunk, AudioIssue> {
         match self {
-            Self::Enhanced => enhanced::decode(decoder, access, purpose),
-            Self::Standard => {
+            Self::Enhanced(decoder) => enhanced::decode(decoder, access, purpose),
+            Self::Standard(decoder) => {
                 let bytes = access.bytes()?;
                 let (frame, channels, samples, blocks) = match purpose {
                     AudioPurpose::Pcm | AudioPurpose::Verify => {
@@ -113,6 +133,21 @@ fn speakers(channels: &[Channel]) -> ChannelLayout {
                 Channel::SideLeft => Speaker::SideLeft,
                 Channel::SideRight => Speaker::SideRight,
                 Channel::BackCenter => Speaker::BackCenter,
+                Channel::BackLeft => Speaker::BackLeft,
+                Channel::BackRight => Speaker::BackRight,
+                Channel::FrontLeftOfCenter => Speaker::FrontLeftOfCenter,
+                Channel::FrontRightOfCenter => Speaker::FrontRightOfCenter,
+                Channel::TopCenter => Speaker::TopCenter,
+                Channel::TopFrontLeft => Speaker::TopFrontLeft,
+                Channel::TopFrontCenter => Speaker::TopFrontCenter,
+                Channel::TopFrontRight => Speaker::TopFrontRight,
+                Channel::TopSideLeft => Speaker::TopSideLeft,
+                Channel::TopSideRight => Speaker::TopSideRight,
+                Channel::WideLeft => Speaker::WideLeft,
+                Channel::WideRight => Speaker::WideRight,
+                Channel::SurroundDirectLeft => Speaker::SurroundDirectLeft,
+                Channel::SurroundDirectRight => Speaker::SurroundDirectRight,
+                Channel::LowFrequency2 => Speaker::Lfe2,
                 Channel::DualMono1 => Speaker::DualMonoLeft,
                 Channel::DualMono2 => Speaker::DualMonoRight,
             })
@@ -242,18 +277,55 @@ fn probe(
         title: "AC-3",
         fields,
         sources: access.origins(0..frame.frame_size() * 8)?,
-        regions: block_regions(access, blocks, cfg.acmod(), layout)?,
+        regions: block_regions(access, BlockSource::Standard(blocks), cfg.acmod(), layout)?,
     })
+}
+
+#[derive(Clone, Copy)]
+enum BlockSource<'a> {
+    Standard(&'a [BlockInfo]),
+    Enhanced(&'a Eac3FrameBlocks),
+}
+
+impl BlockSource<'_> {
+    /// A coded ordinal belongs to its own syncframe. All evidence uses
+    /// the same final speaker assignments as the PCM interleaver.
+    fn output(self, index: usize) -> Option<usize> {
+        match self {
+            Self::Standard(_) => Some(index),
+            Self::Enhanced(frame) => frame.output_channels[index],
+        }
+    }
+
+    fn header(self, layout: &ChannelLayout) -> AudioChannels {
+        match self {
+            Self::Enhanced(frame)
+                if frame.output_channels.iter().flatten().count() != layout.len() =>
+            {
+                AudioChannels::routed(
+                    frame.output_channels.iter().flatten().copied(),
+                    AudioSharing::BlockHeader,
+                )
+            }
+            _ => AudioChannels::Global,
+        }
+    }
 }
 
 fn block_regions(
     access: &Access<'_>,
-    blocks: &[BlockInfo],
+    source: BlockSource<'_>,
     acmod: u8,
     layout: &ChannelLayout,
 ) -> Result<Vec<AudioRegion>, AudioIssue> {
     let mut regions = Vec::new();
-    for (idx, block) in blocks.iter().enumerate() {
+    let (blocks, first_block) = match source {
+        BlockSource::Standard(blocks) => (blocks, 0),
+        BlockSource::Enhanced(frame) => (frame.blocks.as_slice(), frame.first_block),
+    };
+    for (local, block) in blocks.iter().enumerate() {
+        let start = regions.len();
+        let idx = first_block + local;
         let samples = idx * 256..(idx + 1) * 256;
         let mut block_fields = vec![
             (
@@ -279,7 +351,7 @@ fn block_regions(
             }
         }
         regions.push(AudioRegion {
-            channels: AudioChannels::Global,
+            channels: source.header(layout),
             label: format!("Block {idx}"),
             samples: samples.clone(),
             fields: block_fields,
@@ -289,7 +361,10 @@ fn block_regions(
         if acmod == 2 && block.rematrix.iter().any(|&enabled| enabled) {
             // The LFE (if present) is never part of the stereo pair.
             regions.push(AudioRegion {
-                channels: AudioChannels::routed([0, 1], AudioSharing::Rematrix),
+                channels: AudioChannels::routed(
+                    (0..2).filter_map(|index| source.output(index)),
+                    AudioSharing::Rematrix,
+                ),
                 label: format!("Block {idx} · Rematrix"),
                 samples: samples.clone(),
                 fields: vec![("Rematrix bands", flags(&block.rematrix))],
@@ -304,7 +379,8 @@ fn block_regions(
                         .channels
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, ch)| ch.coupled.then_some(i)),
+                        .filter(|(_, ch)| ch.coupled)
+                        .filter_map(|(i, _)| source.output(i)),
                     AudioSharing::Coupling,
                 ),
                 format!("Block {idx} · Coupling"),
@@ -326,13 +402,19 @@ fn block_regions(
             regions.push(region);
         }
         for (index, channel) in block.channels.iter().enumerate() {
+            let Some(output) = source.output(index) else {
+                continue;
+            };
             let mut region = spectrum(
-                AudioChannels::Output(index),
-                format!("Block {idx} · {}", layout.label(index)),
+                AudioChannels::Output(output),
+                format!("Block {idx} · {}", layout.label(output)),
                 samples.clone(),
                 &channel.spectrum,
             );
-            if channel.channel != Channel::LowFrequency {
+            if !matches!(
+                channel.channel,
+                Channel::LowFrequency | Channel::LowFrequency2
+            ) {
                 region.fields.extend([
                     (
                         "Transform",
@@ -350,6 +432,16 @@ fn block_regions(
             }
             regions.push(region);
         }
+        if let BlockSource::Enhanced(frame) = source {
+            // The coded block is the evidence boundary, including any
+            // rematrix and coupling shared by its output channels.
+            let (head, spectra) = regions[start..].split_at_mut(1);
+            head[0].fields.push(("Sync frame", frame.frame.to_string()));
+            for region in spectra {
+                region.fields.push(("Sync frame", frame.frame.to_string()));
+                region.sources.clone_from(&head[0].sources);
+            }
+        }
     }
     Ok(regions)
 }
@@ -362,35 +454,32 @@ impl AudioDecoder for Ac3Decoder {
         purpose: AudioPurpose,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> DecodeResult<DecodedAudioChunk> {
-        let (codec, stage, preroll) = match self.kind {
-            Format::Standard => (AC3_ID, "ac3.decode", "ac3.preroll"),
-            Format::Enhanced => (EAC3_ID, "eac3.decode", "eac3.preroll"),
+        let (codec, stage, preroll) = match self.stream {
+            Stream::Standard(_) => (AC3_ID, "ac3.decode", "ac3.preroll"),
+            Stream::Enhanced(_) => (EAC3_ID, "eac3.decode", "eac3.preroll"),
         };
-        let previous = self.active.take();
+        let previous = self.position.take();
         let record = session.frame(id).ok_or(DecodeError::FrameNotFound(id.0))?;
         let failed = |issue: AudioIssue| issue.at(record, stage);
         check(cancelled).map_err(failed)?;
         let access = Access::new(session, record, codec).map_err(failed)?;
-        let mut decoder = match previous {
-            Some((position, decoder)) if access.follows(position) => decoder,
-            _ => {
-                let mut fresh = decoder();
-                // Only the previous overlap tail crosses a syncframe boundary.
-                if let Some(prior) = access.prior(1).map_err(failed)? {
-                    self.kind
-                        .decode(&mut fresh, &prior, AudioPurpose::Pcm)
-                        .map_err(|issue| issue.at(prior.frame, preroll))?;
+        if !previous.is_some_and(|position| access.follows(position)) {
+            self.stream.reset();
+            // Only the previous overlap tail crosses a syncframe boundary.
+            if let Some(prior) = access.prior(1).map_err(failed)? {
+                match &mut self.stream {
+                    stream @ Stream::Standard(_) => {
+                        stream.decode(&prior, AudioPurpose::Pcm).map(drop)
+                    }
+                    Stream::Enhanced(decoder) => enhanced::preroll(decoder, &prior),
                 }
-                fresh
+                .map_err(|issue| issue.at(prior.frame, preroll))?;
             }
-        };
+        }
         check(cancelled).map_err(failed)?;
-        let output = self
-            .kind
-            .decode(&mut decoder, &access, purpose)
-            .map_err(failed)?;
+        let output = self.stream.decode(&access, purpose).map_err(failed)?;
         check(cancelled).map_err(failed)?;
-        self.active = Some((access.position, decoder));
+        self.position = Some(access.position);
         Ok(output)
     }
 }

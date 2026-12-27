@@ -77,6 +77,18 @@ enum Comparison {
     Audio {
         #[command(flatten)]
         inputs: Inputs,
+        /// Independent E-AC-3 programme on the left track.
+        #[arg(long)]
+        left_program: Option<u8>,
+        /// Include the left programme's dependent speakers.
+        #[arg(long, requires = "left_program")]
+        left_with_dependents: bool,
+        /// Independent E-AC-3 programme on the right track.
+        #[arg(long)]
+        right_program: Option<u8>,
+        /// Include the right programme's dependent speakers.
+        #[arg(long, requires = "right_program")]
+        right_with_dependents: bool,
         /// Left audio packet containing --from when presentation times repeat.
         #[arg(long)]
         left_record: Option<u32>,
@@ -94,7 +106,7 @@ enum Comparison {
 struct Inputs {
     #[arg(value_name = "LEFT")]
     left: PathBuf,
-    /// Omit for two explicit records or tracks in one input.
+    /// Omit for two explicit records, tracks or audio programmes in one input.
     #[arg(value_name = "RIGHT")]
     right: Option<PathBuf>,
     #[arg(long)]
@@ -178,21 +190,25 @@ impl Compare {
                 "decoded comparisons require the deep-analysis feature",
             ));
         }
-        let two_records = matches!(&self.command,Fields{pair,..}|Frames{pair,..} if pair.right_record.is_some())
+        let paired_selection = matches!(&self.command,Fields{pair,..}|Frames{pair,..} if pair.right_record.is_some())
             || matches!(
                 &self.command,
                 Audio {
                     left_record: Some(_),
                     right_record: Some(_),
                     ..
+                } | Audio {
+                    left_program: Some(_),
+                    right_program: Some(_),
+                    ..
                 }
             );
         if inputs.right.is_none()
-            && !two_records
+            && !paired_selection
             && (inputs.left_track.is_none() || inputs.right_track.is_none())
         {
             return Err(ProbeError::Usage(
-                "supply RIGHT or select both records or both tracks",
+                "supply RIGHT or select both records, tracks or audio programmes",
             ));
         }
         let open = |path: &PathBuf, init: &Option<PathBuf>| {
@@ -253,8 +269,19 @@ impl Compare {
                 to,
                 left_record,
                 right_record,
+                left_program,
+                right_program,
+                left_with_dependents,
+                right_with_dependents,
                 ..
-            } => media::audio(&sources, from.0..to.0, *left_record, *right_record)?,
+            } => media::audio(
+                &sources,
+                from.0..to.0,
+                *left_record,
+                *right_record,
+                crate::audio::decode::program(*left_program, *left_with_dependents),
+                crate::audio::decode::program(*right_program, *right_with_dependents),
+            )?,
             #[cfg(not(feature = "deep-analysis"))]
             Audio { .. } | Frames { .. } => {
                 unreachable!("decoder support checked before opening inputs")

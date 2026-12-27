@@ -22,8 +22,8 @@ pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len, vi64_len};
 pub use byte_writer::ByteWriter;
 pub use errors::{TextFieldError, WireCodecError, WireCodecResult};
 pub use inspect::semantics::{
-    CitationPolicy, DocumentKind, InspectValues, NodeSemantics, Publisher, RefOrigin, RefRole,
-    Semantics, Spec, SpecRef, ValueInfo, ValueKey, ValueStatus, ValueTable,
+    CitationPolicy, DocumentKind, FieldQuantity, InspectValues, NodeSemantics, Publisher,
+    RefOrigin, RefRole, Semantics, Spec, SpecRef, ValueInfo, ValueKey, ValueStatus, ValueTable,
 };
 pub use inspect::{
     ArithmeticTrace, BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos,

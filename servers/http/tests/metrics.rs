@@ -49,7 +49,7 @@ async fn disabled_metrics_and_a_conflicting_recorder_have_distinct_http_outcomes
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     tokio::time::timeout(Duration::from_secs(5), async {
         serve(ObservabilityHub::noop(), 404).await;
         // Neither the inactive hub nor the GET handler installed a recorder.

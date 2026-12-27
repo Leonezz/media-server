@@ -233,6 +233,40 @@ flowchart TD
    lineage. An unqualified path must identify a unique field. Use
    `syntax.unit[1].nal_unit_type` to select a particular unit when a record contains several.
 
+### Field definitions and decision evidence
+
+The CLI, TUI and desktop ask [`FieldExplanation`](core/src/inspect/explanation.rs)
+for the declaring schema, applicable value entry and versioned citations. A
+quantity is explicit grammar metadata. The same name, unit or numeric value
+does not establish a relationship. Only the reader can bind a record to a
+configuration. A citation alone says nothing about which checks ran.
+
+- [`StateHistory`](core/src/context.rs) records accepted, repeated, replaced
+  and rejected declarations. A binding is appended only when a consumer
+  reads the value. The FLV reader tracks AVC and HEVC sample prefix widths
+  independently of decoder readiness. A fallback has no declaration record.
+  Reverse lookups use immutable lists of actual consumers. Inspecting a
+  declaration follows its `before.origin` once to fingerprint the previous
+  effective input, even across rejected attempts. Inspecting a sample follows
+  only the binding and the last rejection relevant to that read.
+- The collector freezes [admission costs and the first rejection](core/src/capture.rs)
+  under the same lock as the accepted batch. Publication and indexing happen
+  after that lock is released. A terminal update can advance the revision even
+  when no new bytes were accepted. The boundary carries no raw event data.
+- [`EvidenceFields`](core/src/evidence/fields.rs) follows typed diagnostic
+  inputs and the reader's `RecordSyntax` handles. It reuses matching views,
+  inspecting only missing direct dependencies on demand. It retains evidence
+  for missing or ambiguous fields and hashes only inspected media records.
+  Record fingerprints do not identify an entire input or transport session.
+  A length shortfall needs a complete prefix and a bounded payload. Wire
+  coverage is independent and uses verified intersections in receive order.
+  Decode order uses the two records compared by the rule, even with audio
+  or configuration changes interleaved. The FLV reader also records any
+  nanosecond modifier and the preceding access units that advance a sample's
+  clock inside a tag. A composition offset receives a presentation clock
+  only when the reader identified the exact input field for that record.
+  Neither check diagnoses network loss.
+
 ### Identity, byte ranges and time
 
 - **Identity.** Each builder assigns one `SourceId` to all its snapshots. A revision
@@ -292,14 +326,29 @@ zero is a valid first instant. A recording with no arrival clock leaves that
 instant unknown. Signaling holds protocol control messages. The shared [byte projection](app/src/projection/bytes.rs)
 maps a local syntax offset to display coordinates and back. A four-byte length
 split across chunks highlights two disjoint wire spans, leaving the framing intact.
+For a complete packet mounted in a chunk, the inspector follows the field's
+verified packet ancestor back to the selected record and maps its local span
+to media bytes. A split packet already opens in media coordinates. Both paths
+use the same field bindings. Decoded attachments keep their own byte domains.
 
 [PacketBranch](app/src/session_state/inspection.rs) keeps the enclosing tree
 while opening the complete packet under its payload fragment. The child has
 its own syntax node IDs and local offsets. Use `inspected_frame()` and
 `inspected_packet()` when an action concerns this child. A switch to media
 bytes hides transport framing without deleting captured records. Unmapped bytes
-remain selectable via `SourceBytes`. The [framing inspector](inputs/src/inspect/framing.rs)
-recognizes the FLV file header and previous-tag sizes independently of media tags.
+remain selectable via `SourceBytes`. The [FLV file grammar](../formats/flv/src/file.rs)
+supplies the header extent, tag boundaries and back-pointer checks for both
+offline indexing and HTTP-FLV. The default streaming reader commits a tag
+only after validating its pointer. The file index retains a complete tag
+even if the pointer is wrong or missing. It follows the declared tag length
+and never uses the pointer to resynchronize.
+
+Container findings carry a source range and inspection target without a
+frame or packet ID. The [lineage resolver](inputs/src/lineage.rs) can reopen
+even an empty range at EOF. A partial tag header stops indexing at the last
+known boundary. An unreadable audio or video body remains a damaged
+`Unit` on its identified track. It supplies no picture dependency to the
+doctor. File indexing publishes these findings once across progressive snapshots.
 
 [Selection](app/src/session_state/selection.rs) keeps the transport row distinct
 from its expanded tag. Going back to the row selects the row itself. Going
@@ -930,6 +979,7 @@ already on screen. Each layer checks what it can reuse.
 | [Core publication](inputs/src/builder.rs) | The producer calls `mark_prefix_changed()` for late links and `reset_diagnostics()` to replay rules after late loss. A new issue linked to an old row also invalidates the projection prefix. Replacing or evicting history requires a new builder. |
 | [Tab preparation](app/src/session_state/live.rs) | `LiveSnapshotBase` uses the last **applied** snapshot and current query. An inline append requires the same source, `append_base_revision() == Some(12)` and at most 1,024 new records across frames, packets, sub-units, signaling and issues. Otherwise the worker prepares a full projection for the new revision. |
 | [Tab application](app/src/session_state/live.rs) | The adapter checks the capture handle. The tab rejects foreign sources, stale revisions and mismatched append bases. On append, [`TimelineModel`](app/src/projection/timeline.rs) finalizes provisional durations and `FilterState` evaluates the new frames. If the query changed during a full rebuild, the current query wins. `LiveEnded` can finalize the tab even with no new bytes. |
+| [Pinned inspection](core/src/inspect.rs) | A tree can read field context from a later revision of the same source when the producer certifies the intervening prefix as stable. A replay rebuilds the tree and restores the selected field by position. Background results and evidence exports still require an exact snapshot match. |
 | [View caches](gpui/src/stores/mod.rs) | `PanelCache<T>` retains entries by tab and prunes closed tabs. `ViewRevision` checks source, snapshot and filter history. A panel can reuse rows across several updates if the prefix stayed stable. Timeline reuse also requires the same dimension and categories. |
 
 ## GPUI composition
@@ -1244,11 +1294,43 @@ AC-3 and E-AC-3 block and spectrum snapshots. Sample-clock continuity uses
 the source tick and caps rounding tolerance below half a packet.
 
 [E-AC-3](inputs/src/audio/eac3.rs) keeps an access unit's physical syncframes
-together. Count blocks in the primary independent service once. Additional
-services and dependent substreams are addressable for inspection but do not
-extend the clock or add channels to the primary PCM. The MP4 reader checks
-the signalled configuration and flags partial six-block samples. The raw
-reader can change block count without resetting decoder overlap.
+together. Count blocks in the primary independent service once. The
+[programme view](../codec/ac3/src/eac3/program.rs) scopes dependent IDs to
+their independent service. Inspection reports the speaker layout after
+channel replacement for each multiplexed programme. Extra substreams do
+not extend the clock. The MP4 reader checks the signalled configuration and
+flags partial six-block samples. The raw reader can change block count without
+resetting decoder overlap.
+
+Deep packet inspection expands all programmes and their dependent
+syncframes on the same byte cursor. [Eac3BlockScan](../codec/ac3/src/decode/enhanced.rs)
+uses the decoder's frame plan and audio block syntax without synthesizing PCM.
+An unsupported tool leaves its diagnostic on the signalling bit. The scan
+keeps the unparsed part of that syncframe distinct from verified fill,
+checks the trailer and CRC, and can continue into the next syncframe.
+Cancellation is checked between syncframes.
+
+The [audio cursor](playback/src/providers.rs) owns the programme selection
+and drops its decoder on a change. A fresh cursor for a window or a duration
+probe carries the same selection and no history. A fixed decoder rejects
+programme requests. The [E-AC-3 adapter](decode/src/ac3/enhanced.rs) defaults
+to independent substream 0 and can select another independent programme or
+include its dependent speakers. Each output channel links to its syncframe
+and coded block, including any shared coupling. These ranges describe the
+block, not an individual sample's complete transform history. An absent
+programme in a validated preroll packet starts a new history. Its absence
+at the selected record fails an explicit request. Other missing packets
+stay visible as gaps, which prevent continuous export.
+
+The [input analyser](inputs/src/audio/eac3.rs) projects programme IDs,
+independent channel counts and dependent counts from the selected packet.
+[Audio focus](app/src/types.rs) stores a track-scoped choice in navigation
+history. Selecting a different programme on the same frame advances the
+decode generation. The [runtime](runtime/src/decode.rs) passes the choice
+to the worker cursor. A programme change also invalidates context playback,
+channel readings and filmstrip measurements, even for identical layouts.
+The desktop menu and terminal cycle share the same ordered choices.
+Terminal replay requests preserve the programme and dependent mode.
 
 A field that needs decoder history expands in place. The worker restores
 prerequisites on a private cursor and returns a page for the requested unit.

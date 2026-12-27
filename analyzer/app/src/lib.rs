@@ -20,11 +20,11 @@ pub use session_state::{
     TimeTarget,
 };
 pub use types::{
-    AnalysisView, AudioFocus, AudioPlot, AudioScope, DecodeGen, DecodeSummary, FieldPosition,
-    FilterPreset, InspectLayer, InspectorDataMode, InspectorTab, ListViewTab, NavEntry, NavHistory,
-    OverlayState, ReferenceScope, ScrollRequest, ScrollTarget, SessionId, SessionSlot, SyncLink,
-    SyncMode, TaskId, TimelineAxisMode, TimelineCurveOverlay, TimelineDimension,
-    TimelineTypeFilter, TransportView, VideoComparison, VideoFocus,
+    AnalysisView, AudioFocus, AudioPlot, AudioScope, AudioTrackProgram, DecodeGen, DecodeSummary,
+    FieldPosition, FilterPreset, InspectLayer, InspectorDataMode, InspectorTab, ListViewTab,
+    NavEntry, NavHistory, OverlayState, ReferenceScope, ScrollRequest, ScrollTarget, SessionId,
+    SessionSlot, SyncLink, SyncMode, TaskId, TimelineAxisMode, TimelineCurveOverlay,
+    TimelineDimension, TimelineTypeFilter, TransportView, VideoComparison, VideoFocus,
 };
 
 #[cfg(test)]
@@ -542,6 +542,7 @@ mod tests {
             .enumerate()
         {
             diagnostics.push(DiagnosticIssue {
+                evidence: None,
                 id: DiagnosticId(index as u32),
                 code: format!("test-{index}"),
                 severity: DiagnosticSeverity::Warning,
@@ -1438,6 +1439,80 @@ mod tests {
     }
 
     #[test]
+    fn audio_programme_changes_invalidate_same_frame_decodes_and_survive_history() {
+        use analyzer_core::FrameId;
+        use analyzer_playback::AudioProgram::{Complete, Independent};
+        let bytes: &[u8] = include_bytes!("../../decode/tests/programs.eac3");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("programs.eac3", bytes.into(), None).unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("programmes".into(), None, session)]);
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Audio,
+            anchor: EntityAnchor::Frame(FrameId(0)),
+        });
+        let tab = engine.active_tab();
+        let StageDataKind::Audio { ref params, .. } = tab.stage_data else {
+            panic!("expected an audio stage");
+        };
+        assert_eq!(
+            params.program_choices().collect::<Vec<_>>(),
+            [Independent(0), Complete(0), Independent(1), Complete(1)]
+        );
+        assert_eq!(params.declared_channels(Some(Independent(1))), Some(1));
+        assert_eq!(params.declared_channels(Some(Complete(1))), None);
+        assert_eq!(params.declared_channels(Some(Independent(7))), None);
+
+        let session_id = tab.id;
+        let primary = tab.decode_gen;
+        let choose = |p| AppCommand::SetAudioProgram(Some(p));
+        engine.reduce(choose(Independent(0)));
+        engine.reduce(choose(Complete(7)));
+        assert_eq!(engine.active_tab().decode_gen, primary);
+        let effects = engine.reduce(choose(Complete(1)));
+        let selected = engine.active_tab().decode_gen;
+        assert_ne!(selected, primary);
+        assert!(effects.iter().any(|e| matches!(e, AppEffect::DecodeFrame {
+            frame_id: FrameId(0), decode_gen, ..
+        } if *decode_gen == selected)));
+        let ready = |decode_gen| AppEvent::AudioDecoded {
+            session_id,
+            frame_id: FrameId(0),
+            decode_gen,
+        };
+        engine.apply_event(ready(primary));
+        assert_eq!(engine.active_tab().pending_decode_frame, Some(FrameId(0)));
+        engine.apply_event(ready(selected));
+        assert_eq!(engine.active_tab().pending_decode_frame, None);
+
+        engine.reduce(AppCommand::SetAudioCursor {
+            channel: 2,
+            sample: Some(398),
+        });
+        engine.reduce(AppCommand::SetSpectrumBin(Some(8)));
+        engine.reduce(AppCommand::TogglePositionMark);
+        engine.reduce(choose(Complete(1)));
+        assert_eq!(engine.active_tab().decode_gen, selected);
+        engine.reduce(choose(Independent(1)));
+        let tab = engine.active_tab();
+        assert_eq!(tab.audio_focus.channel, 0);
+        assert_eq!((tab.audio_focus.sample, tab.audio_focus.bin), (None, None));
+        let other = tab.decode_gen;
+        engine.reduce(AppCommand::NextPositionMark);
+        let tab = engine.active_tab();
+        assert_ne!(tab.decode_gen, other);
+        assert_eq!(tab.decode_program, Some(Complete(1)));
+        assert_eq!(tab.audio_focus.channel, 2);
+        assert_eq!(
+            (tab.audio_focus.sample, tab.audio_focus.bin),
+            (Some(398), Some(8))
+        );
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(1))));
+        assert_eq!(engine.active_tab().decode_program, Some(Complete(1)));
+        engine.reduce(AppCommand::SetAudioProgram(None));
+        assert_eq!(engine.active_tab().decode_program, None);
+    }
+
+    #[test]
     fn audio_and_video_share_one_selection_generation_but_not_results() {
         let mut engine = make_demo_engine();
         let tab = engine.active_tab();
@@ -1627,8 +1702,27 @@ mod tests {
             }
         ));
         let view = tab.inspect_view.clone().unwrap();
-        let node = view.tree.nodes.last().unwrap().id;
-        engine.reduce(AppCommand::SelectSyntaxNode(node));
+        let field = tab
+            .session
+            .framing()
+            .unwrap()
+            .widths
+            .binding(fid)
+            .unwrap()
+            .field;
+        let prefix = view
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.desc.key == field)
+            .unwrap();
+        engine.reduce(AppCommand::SelectBit(wire_codec::BitPos::new(
+            prefix.span.start.byte,
+            3,
+        )));
+        let pin = engine.active_tab().current_position().field.unwrap();
+        assert_eq!(pin.bit, Some(3));
+        assert!(engine.active_tab().prefix_context(prefix.id).is_none());
 
         draft.packets[pid.0 as usize].frame_id = Some(fid);
         draft.frames[fid.0 as usize].packet_ids.push(pid);
@@ -1644,11 +1738,14 @@ mod tests {
             Some(fid)
         );
         assert!(matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == fid));
-        assert_eq!(tab.selection.selected_node_id, Some(node));
-        assert!(std::sync::Arc::ptr_eq(
-            tab.inspect_view.as_ref().unwrap(),
-            &view
-        ));
+        let refreshed = tab.inspect_view.as_ref().unwrap();
+        assert!(refreshed.belongs_to(&tab.session));
+        assert!(view.prefix_context(&tab.session, fid, prefix.id).is_none());
+        assert_eq!(tab.current_position().field.as_ref(), Some(&pin));
+        assert!(
+            tab.prefix_context(tab.selection.selected_node_id.unwrap())
+                .is_some()
+        );
         assert!(effects.iter().any(|e| matches!(e,
             AppEffect::Scroll(ScrollRequest {target: ScrollTarget::TimelineFrame(target), ..}) if *target == fid)));
         let old = DecodeSummary {
@@ -1677,7 +1774,7 @@ mod tests {
         let tab = engine.active_tab();
         assert!(tab.decode_summary.is_none());
         assert_eq!(tab.pending_decode_frame, Some(fid));
-        assert_eq!(tab.selection.selected_node_id, Some(node));
+        assert_eq!(tab.current_position().field.as_ref(), Some(&pin));
         assert!(!tab.live.following);
     }
 

@@ -34,7 +34,7 @@ const HELP: &[&str] = &[
     "                   s source syntax   r trace / close trace",
     "References         ←→ slice   ↑↓ reference   Enter select / follow",
     "Audio              g sample:912,0   ←→ sample / bin   ↑↓ channel",
-    "                   w waveform / FFT   +/- zoom   PgUp PgDn pan",
+    "                   w waveform / FFT   p programme   +/- zoom   PgUp PgDn pan",
     "Audio detail       ←→ source   Enter reveal   ↑↓ scroll",
     ":                  Filter records (empty clears the filter)",
     "h    n N           Filter / highlight, next / previous match",

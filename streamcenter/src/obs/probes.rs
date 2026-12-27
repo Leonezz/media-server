@@ -51,7 +51,7 @@ impl StreamCenterObs {
         endpoint: &EndpointInfo,
     ) -> (Self, StreamSourceObs) {
         let stream_key = stream_id.to_string();
-        let proto_label = publish_protocol_label(protocol).to_owned();
+        let proto_label = publish_protocol_label(protocol).into_owned();
         let initial_topology = StreamTopologySnapshot::build(protocol, endpoint, &HashMap::new());
         let mut labels = BTreeMap::new();
         labels.insert("app".to_owned(), stream_id.app().to_owned());
@@ -86,7 +86,7 @@ impl StreamCenterObs {
             return;
         };
         guard.publication_id.set(id.to_string());
-        let protocol = publish_protocol_label(&self.publish_protocol).to_owned();
+        let protocol = publish_protocol_label(&self.publish_protocol).into_owned();
         observability::obs_on_close!(
             guard,
             "streamcenter",
@@ -119,7 +119,7 @@ impl StreamCenterObs {
         if guard.publication_id.get_cloned().is_none() {
             return;
         };
-        let proto_label = publish_protocol_label(&self.publish_protocol).to_owned();
+        let proto_label = publish_protocol_label(&self.publish_protocol).into_owned();
         observability::gauge!("yams_streams_active", "protocol" => proto_label.clone())
             .decrement(1.0);
         if reason != "center_dropped" {
@@ -181,7 +181,7 @@ impl StreamSourceObs {
             node = (self.stream_key).to_string(),
             stream = (self.stream_key).to_string(),
             subscribe_id = (uuid).to_string(),
-            protocol = (sub_proto_label).to_string(),
+            protocol = (sub_proto_label).into_owned(),
             session_id = endpoint.session_id,
         );
     }

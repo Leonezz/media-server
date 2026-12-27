@@ -143,12 +143,18 @@ impl Eac3Frame {
     /// Bound per-frame lookahead (in particular the CRC dither seed) to one
     /// syncframe. An incomplete or invalid envelope is re-read in its own
     /// scope so the original field and physical position carry the error.
-    pub(super) fn window(c: &impl ByteCursor) -> (usize, bool) {
+    pub(super) fn window(
+        c: &impl ByteCursor,
+        independent_count: u8,
+    ) -> (usize, Option<super::FrameAddress>) {
         let mut prefix = [0; 4];
         let count = c.peek_up_to(&mut prefix);
         match Header::read(&mut ByteReader::from_slice(&prefix[..count])) {
-            Ok(h) => (h.frame_size().min(c.remaining()), h.is_primary()),
-            Err(_) => (count, false),
+            Ok(h) => (
+                h.frame_size().min(c.remaining()),
+                super::FrameAddress::resolve(h.stream_type(), h.substreamid, independent_count),
+            ),
+            Err(_) => (count, None),
         }
     }
 
@@ -200,14 +206,13 @@ impl Eac3Frame {
 
     pub(crate) fn read_with<C: ByteCursor, T>(
         c: &mut C,
-        before_aux: ScopeSpec,
         read_audio: impl FnOnce(
             &mut <C::Sub as ByteCursor>::MsbSlice,
             Eac3StreamType,
             u8,
             &EnhancedBitStreamInfo,
             usize,
-        ) -> Result<T, Ac3Error>,
+        ) -> Result<(ScopeSpec, T), Ac3Error>,
     ) -> Result<(Self, T), Ac3Error> {
         let f = Self::F;
         let header = c.scope(f.header, Header::read)?;
@@ -219,7 +224,9 @@ impl Eac3Frame {
             body.msb_bits(f.bits, available, |b| {
                 let kind = header.stream_type();
                 let bsi = b.scope(f.bsi, |b| EnhancedBitStreamInfo::read(b, kind))?;
-                let output = read_audio(b, kind, header.substreamid, &bsi, header.frame_size())?;
+                // Only a completed block scan can label the residual bits as fill.
+                let (before_aux, output) =
+                    read_audio(b, kind, header.substreamid, &bsi, header.frame_size())?;
                 let auxdatal = b.scope(f.auxdata, |b| {
                     read_aux(
                         b,
@@ -291,7 +298,7 @@ impl WireInspect for Eac3Frame {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Ac3Error> {
         let (frame, ()) =
-            Self::read_with(c, Self::F.audio_blocks_and_fill, |_, _, _, _, _| Ok(()))?;
+            Self::read_with(c, |_, _, _, _, _| Ok((Self::F.audio_blocks_and_fill, ())))?;
         Ok(frame)
     }
 }

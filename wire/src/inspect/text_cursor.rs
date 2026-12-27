@@ -989,9 +989,10 @@ mod tests {
     use crate::WireSchema;
 
     #[derive(WireSchema)]
-    #[wire_scope(entry)]
-    #[wire_transient(duration)]
-    #[wire_transient(other)]
+    #[wire(local, doc = "Timing entries in the test input.")]
+    #[wire_scope(entry, local, doc = "One timing entry.")]
+    #[wire_transient(duration, local, doc = "Duration of this entry.")]
+    #[wire_transient(other, local, doc = "Unrelated timing field.")]
     struct Timing {}
 
     #[test]

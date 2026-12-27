@@ -10,10 +10,26 @@ use super::{
 };
 
 #[derive(crate::WireSchema)]
-#[wire(name = "symbols")]
-#[wire_transient(earlier_symbols)]
-#[wire_transient(later_symbols)]
-#[wire_transient(coder_tail)]
+#[wire(
+    name = "symbols",
+    local,
+    doc = "Arithmetic symbols grouped by their coded partition."
+)]
+#[wire_transient(
+    earlier_symbols,
+    local,
+    doc = "Symbols folded before the expanded part of this partition."
+)]
+#[wire_transient(
+    later_symbols,
+    local,
+    doc = "Symbols folded after the expanded part of this partition."
+)]
+#[wire_transient(
+    coder_tail,
+    local,
+    doc = "Bits left in the partition after the last arithmetic symbol."
+)]
 struct Symbols;
 
 impl SyntaxTree {
@@ -715,11 +731,12 @@ mod tests {
     use bytes::Bytes;
 
     #[derive(crate::WireSchema)]
-    #[wire_transient(header)]
-    #[wire_transient(data)]
-    #[wire_scope(block)]
-    #[wire_transient(token)]
-    #[wire_computed(result)]
+    #[wire(local, doc = "Arithmetic partition test packet.")]
+    #[wire_transient(header, local, doc = "Packet header byte.")]
+    #[wire_transient(data, local, doc = "Arithmetic-coded partition.")]
+    #[wire_scope(block, local, doc = "Block of coded symbols.")]
+    #[wire_transient(token, local, doc = "One decoded arithmetic symbol.")]
+    #[wire_computed(result, local, doc = "Result derived from the coded symbols.")]
     struct Packet;
 
     fn read(c: &mut impl ByteCursor, end: usize) -> Result<u8, WireCodecError> {

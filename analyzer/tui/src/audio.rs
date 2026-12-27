@@ -128,6 +128,24 @@ impl View<'_> {
     }
 }
 
+fn program_suffix(tab: &SessionState) -> String {
+    let StageDataKind::Audio { ref params, .. } = tab.stage_data else {
+        return String::new();
+    };
+    let mut choices = params.program_choices();
+    let first = choices.next();
+    if tab.decode_program.is_none() && choices.next().is_none() {
+        return String::new();
+    }
+    match tab.decode_program.or(first) {
+        Some(analyzer_playback::AudioProgram::Independent(id)) => format!(" · P{id} · p next"),
+        Some(analyzer_playback::AudioProgram::Complete(id)) => {
+            format!(" · P{id} + dependents · p next")
+        }
+        None => String::new(),
+    }
+}
+
 enum Unavailable<'a> {
     Status(&'static str),
     Failed(&'a DecodeError),
@@ -145,7 +163,12 @@ impl Unavailable<'_> {
     }
 
     fn render(&self, frame: &mut Frame<'_>, area: Rect, tab: &SessionState, focused: bool) {
-        let inner = panel(frame, area, "Audio", focused);
+        let inner = panel(
+            frame,
+            area,
+            &format!("Audio{}", program_suffix(tab)),
+            focused,
+        );
         let mut rows = vec![Line::styled(self.message(), WARNING)];
         if let StageDataKind::Audio {
             frame_id, params, ..
@@ -206,7 +229,7 @@ impl Audio {
             decode_gen: tab.decode_gen,
             frame_id,
             action: tab.decode_action,
-            mode: DecodeMode::Audio,
+            mode: DecodeMode::Audio(tab.decode_program),
         };
         let owner = (tab.session.source_id, key);
         if self.owner != Some(owner) {
@@ -295,6 +318,25 @@ impl Audio {
         detail: bool,
     ) -> Option<AppCommand> {
         use KeyCode::*;
+        // Allow a return to the primary service even when the selected
+        // programme is missing and there is no decoded plot.
+        if key == Char('p')
+            && let StageDataKind::Audio { ref params, .. } = tab.stage_data
+        {
+            let mut choices = params.program_choices();
+            let current = tab
+                .decode_program
+                .or_else(|| params.program_choices().next());
+            let next = choices
+                .find(|p| Some(*p) == current)
+                .and_then(|_| choices.next());
+            if next.is_some() || tab.decode_program.is_some() {
+                self.zoom = 0;
+                self.reset_detail();
+                return Some(AppCommand::SetAudioProgram(next));
+            }
+            return None;
+        }
         if key == Char('w') {
             self.zoom = 0;
             self.top = 0;
@@ -393,9 +435,10 @@ impl Audio {
             AudioPlot::Spectrum => ("Spectrum", "bins · −96…0 dBFS", view.spectrum()),
         };
         let title = format!(
-            "{name} · {} · {} Hz",
+            "{name} · {} · {} Hz{}",
             view.speaker(),
-            view.audio.sample_rate
+            view.audio.sample_rate,
+            program_suffix(tab)
         );
         let inner = panel(frame, area, &title, focused);
         if inner.is_empty() {

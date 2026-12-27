@@ -29,6 +29,7 @@ struct Target {
     tab: SessionId,
     source: SourceId,
     track: TrackId,
+    program: Option<analyzer_playback::AudioProgram>,
     anchor: FrameId,
     seconds: u32,
 }
@@ -46,19 +47,16 @@ impl Target {
             tab: tab.id,
             source: tab.session.source_id,
             track: tab.session.frame(frame_id)?.track_id,
+            program: tab.decode_program,
             anchor: frame_id,
             seconds: tab.audio_focus.seconds,
         })
     }
 
     fn analyze(self, session: &AnalysisSession, cancel: &AtomicBool) -> PlotResult {
-        let data = analyze_audio_context(
-            crate::playback(),
-            session,
-            self.anchor,
-            self.seconds,
-            cancel,
-        )?;
+        let mut cursor = crate::playback().audio();
+        cursor.select_program(self.program);
+        let data = analyze_audio_context(cursor, session, self.anchor, self.seconds, cancel)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(AudioContextError::Cancelled);
         }
@@ -699,7 +697,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(logs.writer())
             .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
+        (logs, yams_diagnostics::testing::set_default!(subscriber))
     }
 
     #[test]
@@ -711,6 +709,7 @@ mod tests {
                 tab: SessionId(19),
                 source: session.source_id,
                 track: session.frames[0].track_id,
+                program: None,
                 anchor: FrameId(3),
                 seconds: 1,
             },
@@ -718,8 +717,14 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let data = Arc::new(
-            analyze_audio_context(crate::playback(), &session, FrameId(3), 1, &false.into())
-                .unwrap(),
+            analyze_audio_context(
+                crate::playback().audio(),
+                &session,
+                FrameId(3),
+                1,
+                &false.into(),
+            )
+            .unwrap(),
         );
         let (logs, _guard) = capture_logs();
         let samples = 17..17;
@@ -774,6 +779,7 @@ mod tests {
             tab: SessionId(19),
             source: session.source_id,
             track: session.frames[0].track_id,
+            program: None,
             anchor: FrameId(3),
             seconds: 1,
         };
@@ -848,7 +854,7 @@ mod tests {
         let session =
             analyzer_inputs::Inputs::from_bytes("audio.aac", DEMO_AAC_ADTS.into(), None).unwrap();
         let mut data = analyze_audio_context(
-            crate::playback(),
+            crate::playback().audio(),
             &session,
             FrameId(0),
             1,
@@ -890,6 +896,7 @@ mod tests {
             tab: SessionId(1),
             source: session.source_id,
             track: session.frames[0].track_id,
+            program: None,
             anchor: FrameId(0),
             seconds: 1,
         };
@@ -899,7 +906,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let mut data = analyze_audio_context(
-            crate::playback(),
+            crate::playback().audio(),
             &session,
             target.anchor,
             target.seconds,
@@ -974,6 +981,7 @@ mod tests {
             tab: SessionId(1),
             source: session.source_id,
             track: session.frames[0].track_id,
+            program: None,
             anchor: FrameId(0),
             seconds: 1,
         };
@@ -989,8 +997,14 @@ mod tests {
         };
         assert!(request.matches(target, &session, None));
         assert!(!request.matches(other, &session, None));
-        let data = analyze_audio_context(crate::playback(), &session, target.anchor, 1, &cancelled)
-            .unwrap();
+        let data = analyze_audio_context(
+            crate::playback().audio(),
+            &session,
+            target.anchor,
+            1,
+            &cancelled,
+        )
+        .unwrap();
         assert!(request.matches(other, &session, Some(&data)));
         for changed in [
             Target {
@@ -999,6 +1013,10 @@ mod tests {
             },
             Target {
                 track: TrackId(2),
+                ..target
+            },
+            Target {
+                program: Some(analyzer_playback::AudioProgram::Independent(1)),
                 ..target
             },
             Target {

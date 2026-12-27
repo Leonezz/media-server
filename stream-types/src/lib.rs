@@ -138,12 +138,28 @@ impl From<usize> for ReplayPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LayerId(String);
+/// Shared by the layer registry, current track watch and immutable media facts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LayerId(std::sync::Arc<str>);
+
+impl std::borrow::Borrow<str> for LayerId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::str::FromStr for LayerId {
+    type Err = InvalidStreamValue;
+
+    fn from_str(id: &str) -> Result<Self, Self::Err> {
+        Self::validate(id)?;
+        Ok(Self(id.into()))
+    }
+}
+
 impl LayerId {
     pub fn new(id: String) -> Result<Self, InvalidStreamValue> {
-        Self::validate(&id)?;
-        Ok(Self(id))
+        id.parse()
     }
 
     /// A layer can be referenced as a relative path component. Both
@@ -260,9 +276,13 @@ mod tests {
     fn layer_names_cannot_be_relative_path_components() {
         for name in [".", ".."] {
             assert_eq!(LayerId::new(name.into()), Err(InvalidStreamValue::Layer));
+            assert_eq!(name.parse::<LayerId>(), Err(InvalidStreamValue::Layer));
         }
         for name in ["a.b", "h/l", "high+low", "%2E", "..."] {
-            assert_eq!(LayerId::new(name.into()).unwrap().as_str(), name);
+            let id = LayerId::new(name.into()).unwrap();
+            assert_eq!(name.parse::<LayerId>().unwrap(), id);
+            assert_eq!(id.as_str(), name);
+            assert!(std::collections::HashSet::from([id]).contains(name));
         }
     }
     #[test]

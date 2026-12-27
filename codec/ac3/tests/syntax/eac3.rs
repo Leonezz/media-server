@@ -39,7 +39,7 @@ fn dec3_covers_each_stream_and_preserves_unassigned_extension_bytes() {
             assert_eq!(cfg.data_rate_kbps(), 640);
             assert_eq!(cfg.streams().len(), 2);
             assert_eq!(cfg.streams()[0].dependent_substreams, 1);
-            assert_eq!(cfg.streams()[0].channel_locations, Some(0x105));
+            assert_eq!(cfg.streams()[0].channel_locations.unwrap().bits(), 0x105);
             assert_eq!(cfg.streams()[0].channels(), 6);
             assert!(cfg.streams()[1].associated_service);
             assert_eq!(cfg.streams()[1].sample_rate(), 48_000);
@@ -183,11 +183,7 @@ fn enhanced_framing_is_distinct_from_ac3_and_complete_at_each_bit() {
         assert_eq!(probe, (n >= 6).then_some(256));
     }
     truncated::<Eac3Frame>(ENHANCED);
-    let mut split = VecDeque::with_capacity(raw.len() + 1);
-    split.extend(std::iter::repeat_n(0, raw.len() / 2));
-    split.extend(raw[..128].iter().copied());
-    split.drain(..raw.len() / 2);
-    split.extend(raw[128..].iter().copied());
+    let split = crate::split_buffer(&raw, 128);
     assert!(!split.as_slices().1.is_empty());
     assert_eq!(Eac3Frame::decode_exact(split).unwrap(), frame);
     let extended = [ENHANCED, MONO].concat();
@@ -334,7 +330,10 @@ fn dependent_and_converted_frames_keep_their_own_conditional_metadata() {
             }
         );
         assert_eq!(frame.substream_id(), 2);
-        assert_eq!(frame.bsi().chanmap, (kind == 1).then_some(0xa000));
+        assert_eq!(
+            frame.bsi().chanmap.map(|map| map.bits()),
+            (kind == 1).then_some(0xa000)
+        );
         assert_eq!(
             report
                 .tree

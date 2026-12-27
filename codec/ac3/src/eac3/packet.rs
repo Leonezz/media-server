@@ -9,7 +9,8 @@ use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, 
 use super::{Eac3Config, Eac3Frame, Eac3StreamType};
 use crate::Ac3Error;
 
-const MAX_GROUP_FRAMES: usize = 8 * (1 + 8);
+const MAX_GROUP_FRAMES: usize =
+    super::SUBSTREAM_COUNT as usize * (1 + super::SUBSTREAM_COUNT as usize);
 
 /// One to six audio blocks per substream. Frame order and per-frame
 /// integrity information are preserved even without PCM reconstruction.
@@ -123,15 +124,9 @@ impl Eac3Packet {
             self.independent,
             cfg.streams().len() as u8,
         )?;
-        let mut first = 0;
-        for service in cfg.streams() {
-            let frame = &self.frames[first];
-            let next = first
-                + 1
-                + self.frames[first + 1..]
-                    .iter()
-                    .take_while(|f| f.stream_type() == Eac3StreamType::Dependent)
-                    .count();
+        for (program, service) in self.programs().zip(cfg.streams()) {
+            let first = program.first_frame();
+            let frame = program.independent();
             let bsi = frame.bsi();
             check(
                 first,
@@ -146,20 +141,17 @@ impl Eac3Packet {
             check(
                 first,
                 "dependent_substreams",
-                (next - first - 1) as u8,
+                program.dependents().len() as u8,
                 service.dependent_substreams,
             )?;
             if let Some(locations) = service.channel_locations {
-                let mut actual = 0;
-                for dep in &self.frames[first + 1..next] {
-                    let map = dep.bsi().chanmap.unwrap_or(0);
-                    // Tables E.1.4 and F.6.1. chanmap counts from the MSB,
-                    // chan_loc from the LSB, omitting Lts/Rts and bed speakers.
-                    actual |= ((map.reverse_bits() >> 5) & 0xff) | ((map & 2) << 7);
-                }
-                check(first, "chan_loc", actual, locations)?;
+                check(
+                    first,
+                    "chan_loc",
+                    program.additional_locations().bits(),
+                    locations.bits(),
+                )?;
             }
-            first = next;
         }
         Ok(())
     }
@@ -172,7 +164,7 @@ impl Eac3Packet {
 
     pub(crate) fn read_with<C: ByteCursor>(
         c: &mut C,
-        mut read: impl FnMut(&mut C::Sub, bool) -> Result<Eac3Frame, Ac3Error>,
+        mut read: impl FnMut(&mut C::Sub, Option<super::FrameAddress>) -> Result<Eac3Frame, Ac3Error>,
     ) -> Result<Self, Ac3Error> {
         let f = Self::F;
         let mut packet = Self {
@@ -187,8 +179,8 @@ impl Eac3Packet {
             loop {
                 let index = packet.frames.len();
                 c.scope_indexed(f.frame, index as u32, |c| {
-                    let (len, primary) = Eac3Frame::window(c);
-                    let frame = c.sub_bytes(f.syncframe, len, |sub| read(sub, primary))?;
+                    let (len, address) = Eac3Frame::window(c, group.independent);
+                    let frame = c.sub_bytes(f.syncframe, len, |sub| read(sub, address))?;
                     group.push(&mut packet, frame)
                 })?;
                 if !c.has_remaining() {
@@ -339,7 +331,12 @@ fn same_stream(i: usize, frame: &Eac3Frame, reference: &Eac3Frame) -> Result<(),
     check(i, "bsmod", a.bsmod.unwrap_or(0), b.bsmod.unwrap_or(0))?;
     check(i, "acmod", a.acmod(), b.acmod())?;
     check(i, "lfeon", a.lfeon, b.lfeon)?;
-    check(i, "chanmap", a.chanmap.unwrap_or(0), b.chanmap.unwrap_or(0))
+    check(
+        i,
+        "chanmap",
+        a.chanmap.map_or(0, |map| map.bits()),
+        b.chanmap.map_or(0, |map| map.bits()),
+    )
 }
 
 fn check<T: Into<u32> + Eq>(

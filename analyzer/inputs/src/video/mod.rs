@@ -256,11 +256,24 @@ impl Packet<'_> {
     }
 }
 
+/// Returned by the grammar that actually consumed a declaration or sample.
+/// Standalone units and readers without a length prefix produce no event.
+pub(crate) enum PrefixRead {
+    Declaration {
+        field: wire_codec::FieldSpec,
+        width: Option<u8>,
+    },
+    Sample {
+        field: wire_codec::FieldSpec,
+        failures: analyzer_core::LengthFailures,
+    },
+}
+
 pub(crate) struct Outcome {
     pub kind: FrameKind,
     pub damaged: bool,
     pub dimensions: Option<(u32, u32)>,
-    pub length_size: Option<u8>,
+    pub prefix: Option<PrefixRead>,
     pub preview_limit: Option<TrackCapabilityReason>,
 }
 impl Outcome {
@@ -269,7 +282,7 @@ impl Outcome {
             kind,
             damaged,
             dimensions: None,
-            length_size: None,
+            prefix: None,
             preview_limit: None,
         }
     }

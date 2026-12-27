@@ -23,8 +23,10 @@ use analyzer_inputs::{
     Inputs, Movie,
     codecs::{AC3, EAC3, MP3},
 };
-use analyzer_playback::{AudioDecoder, AudioPurpose, ChannelLayout, DecodeError, Playback};
-use analyzer_runtime::context::analyze_audio_context;
+use analyzer_playback::{
+    AudioDecoder, AudioProgram, AudioPurpose, ChannelLayout, DecodeError, Playback, Speaker,
+};
+use analyzer_runtime::context::{AudioContextError, analyze_audio_context, decode_audio_interval};
 use tokio_util::bytes::Bytes;
 
 #[path = "audio/opus.rs"]
@@ -234,7 +236,7 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
     }
     let id = ids[5];
     let context =
-        analyze_audio_context(playback(), &movie, id, 1, &AtomicBool::new(false)).unwrap();
+        analyze_audio_context(playback().audio(), &movie, id, 1, &AtomicBool::new(false)).unwrap();
     assert_eq!(context.skipped, 0);
     assert_eq!(context.samples(), 6 * 2_048);
     assert_eq!(context.pcm.layout, ChannelLayout::stereo());
@@ -256,8 +258,14 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
         core.mp4_record(core_id).unwrap().audible_samples,
         Some(0..1_024)
     );
-    let decoded =
-        analyze_audio_context(playback(), &core, core_id, 1, &AtomicBool::new(false)).unwrap();
+    let decoded = analyze_audio_context(
+        playback().audio(),
+        &core,
+        core_id,
+        1,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(decoded.pcm.sample_rate, 48_000);
     assert_eq!(decoded.samples(), 6 * 2_048);
     assert_eq!(decoded.frame_sample(2_047), Some((core_ids[0], 2_047)));
@@ -275,9 +283,14 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
             Some((skip, play)),
         );
         let frames = track(&trimmed, 1);
-        let clipped =
-            analyze_audio_context(playback(), &trimmed, frames[5], 1, &AtomicBool::new(false))
-                .unwrap();
+        let clipped = analyze_audio_context(
+            playback().audio(),
+            &trimmed,
+            frames[5],
+            1,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(clipped.samples(), play as usize);
         assert_eq!(clipped.frame_sample(0), Some((frames[0], skip as usize)));
         assert!(clipped.pcm.samples == expected[2 * skip as usize..2 * (skip + play) as usize]);
@@ -650,7 +663,7 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
                         probe
                             .regions
                             .iter()
-                            .filter(|r| !r.sources.is_empty())
+                            .filter(|r| r.series.is_empty() && !r.sources.is_empty())
                             .count(),
                         6
                     );
@@ -665,6 +678,14 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
                         );
                     } else {
                         assert_eq!(probe.title, "E-AC-3");
+                        // A mono spectral view identifies the same coded block
+                        // as its header, without contributing another block.
+                        assert_eq!(probe.regions.len(), 12);
+                        for block in probe.regions.as_chunks::<2>().0 {
+                            assert!(!block[1].series.is_empty());
+                            assert_eq!(block[1].sources, block[0].sources);
+                            assert_eq!(block[1].samples, block[0].samples);
+                        }
                         assert!(
                             probe
                                 .fields
@@ -676,7 +697,8 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
             }
         }
         let context =
-            analyze_audio_context(playback(), &s, ids[7], 1, &AtomicBool::new(false)).unwrap();
+            analyze_audio_context(playback().audio(), &s, ids[7], 1, &AtomicBool::new(false))
+                .unwrap();
         assert_eq!(context.skipped, 0);
         assert_eq!(context.pcm.layout, layout);
         assert!(context.pcm.probe.is_none());
@@ -1100,7 +1122,8 @@ fn original_movie_matches_a_separate_decoder_on_both_complete_tracks() {
         }
         for &id in &[ids[0], ids[14616], *ids.last().unwrap()] {
             let window =
-                analyze_audio_context(playback(), &s, id, 1, &AtomicBool::new(false)).unwrap();
+                analyze_audio_context(playback().audio(), &s, id, 1, &AtomicBool::new(false))
+                    .unwrap();
             assert_eq!(window.skipped, 0);
             assert_eq!(window.pcm.layout, layout);
             assert_eq!(window.samples(), 48_000);
@@ -1139,7 +1162,7 @@ fn coarse_matroska_ticks_preserve_pcm_without_concealing_a_missing_packet() {
     };
     let pcm = |s: &AnalysisSession| {
         decode_audio_interval(
-            playback(),
+            playback().audio(),
             s,
             FrameId(1),
             0..96_000,
@@ -1167,6 +1190,228 @@ fn coarse_matroska_ticks_preserve_pcm_without_concealing_a_missing_packet() {
         );
         assert!(pcm(&gap).is_err());
     }
+}
+
+// Three 32 ms groups, each with two independent mono tones and one dependent
+// frame per programme. FFmpeg 48 kHz E-AC-3 sources, repacketized with an
+// explicit channel map and updated CRCs. Programme 0 adds a silent top center.
+// Programme 1 uses the first 250 Hz syncframe from audio.mp4 and adds a
+// 610/786 Hz rear pair. Both dependents use ID 0 within their own programme.
+const PROGRAMMES: &[u8] = include_bytes!("../../decode/tests/programs.eac3");
+
+#[test]
+fn eac3_programme_switch_and_seek_preserve_only_the_selected_history() {
+    let s = Inputs::from_bytes("programs.eac3", Bytes::from_static(PROGRAMMES), None).unwrap();
+    let ids = [FrameId(0), FrameId(1), FrameId(2)];
+    assert_eq!(s.frames.len(), ids.len());
+    for id in ids {
+        assert_eq!(s.audio_duration_us(id), Some(32_000));
+    }
+    let mut cursor = playback().audio();
+    let primary = cursor.decode_audio(&s, ids[0]).unwrap();
+    assert_eq!(primary.layout, ChannelLayout::mono());
+    cursor.select_program(Some(AudioProgram::Independent(1)));
+    let alternate = cursor.decode_audio(&s, ids[1]).unwrap();
+    assert_eq!(alternate.layout, primary.layout);
+    assert_ne!(alternate.samples, primary.samples);
+    cursor.select_program(None);
+    assert_eq!(
+        cursor.decode_audio(&s, ids[0]).unwrap().samples,
+        primary.samples
+    );
+    assert_eq!(
+        cursor.decode_audio(&s, ids[1]).unwrap().samples,
+        cursor.fresh().decode_audio(&s, ids[1]).unwrap().samples
+    );
+
+    cursor.select_program(Some(AudioProgram::Complete(0)));
+    let front = cursor.decode_audio(&s, ids[1]).unwrap();
+    assert_eq!(
+        front.layout.speakers(),
+        &[Speaker::FrontCenter, Speaker::TopCenter]
+    );
+    cursor.select_program(Some(AudioProgram::Complete(1)));
+    let mut linear = Vec::new();
+    for id in ids {
+        let pcm = cursor
+            .decode_request(&s, id, AudioPurpose::Pcm, &mut || false)
+            .unwrap();
+        assert_eq!(
+            pcm.layout.speakers(),
+            &[Speaker::FrontCenter, Speaker::BackLeft, Speaker::BackRight]
+        );
+        assert_eq!(pcm.samples.len(), 3 * 1536);
+        if id == ids[1] {
+            assert!(
+                pcm.samples
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|v| v[0])
+                    .eq(alternate.samples.iter().copied())
+            );
+        }
+        linear.extend(pcm.samples);
+    }
+    assert!(matches!(
+        cursor.decode_request(&s, ids[1], AudioPurpose::Pcm, &mut || true),
+        Err(DecodeError::Cancelled)
+    ));
+    for i in [1, 0, 2] {
+        let pcm = cursor.decode_audio(&s, ids[i]).unwrap();
+        assert_eq!(pcm.samples, linear[i * 4608..(i + 1) * 4608]);
+    }
+    let active = AtomicBool::new(false);
+    let context = analyze_audio_context(cursor.fresh(), &s, ids[1], 1, &active).unwrap();
+    assert_eq!(context.pcm.samples, linear);
+    assert!(context.pcm.gaps.is_empty());
+    assert_eq!(context.spans.len(), 3);
+    let clip = decode_audio_interval(cursor.fresh(), &s, ids[1], 32_000..96_000, &active).unwrap();
+    assert_eq!(clip.samples, linear[4608..]);
+    cursor.select_program(Some(AudioProgram::Independent(2)));
+    assert!(matches!(
+        cursor.decode_audio(&s, ids[1]),
+        Err(DecodeError::UnsupportedTrack(_))
+    ));
+    cursor.select_program(None);
+    assert_eq!(
+        cursor.decode_audio(&s, ids[0]).unwrap().samples,
+        primary.samples
+    );
+}
+
+#[test]
+fn eac3_packet_expansion_reaches_every_programme_and_matches_sample_evidence() {
+    let s = Inputs::from_bytes("programs.eac3", Bytes::from_static(PROGRAMMES), None).unwrap();
+    let id = FrameId(1);
+    let unit_id = s.frame(id).unwrap().sub_units[0];
+    let unit = s.sub_unit(unit_id).unwrap();
+    let read = playback().unit_inspector(&s, unit_id).unwrap();
+    let mut polls = 0;
+    let stopped = read(&s, unit, None, &mut || {
+        polls += 1;
+        polls == 3
+    });
+    assert_eq!(
+        yams_diagnostics::DiagnosticReport::capture(&stopped.unwrap_err()).code(),
+        "audio.cancelled"
+    );
+    let stack = s.resolve_lineage(EntityAnchor::SubUnit(unit_id));
+    let initial = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+    let region = initial.region_for_unit(&s, unit_id).unwrap();
+    let page = read(&s, unit, None, &mut || false).unwrap();
+    let expanded = initial.with_unit_page(&s, region, page).unwrap();
+    assert_eq!(expanded.raw_bytes, initial.raw_bytes);
+    assert!(expanded.unit_error(unit_id).is_none());
+    assert!(!expanded.tree.output_budget_exhausted);
+    let mut cursor = playback().audio();
+    for (programme, frames) in [(0, &[0, 1][..]), (1, &[2, 3, 3][..])] {
+        cursor.select_program(Some(AudioProgram::Complete(programme)));
+        let analysis = cursor.decode_audio(&s, id).unwrap().analysis();
+        let probe = analysis.probe.as_ref().unwrap();
+        for (channel, frame) in frames.iter().enumerate() {
+            for block in 0..6 {
+                let path = format!("substreams.frame[{frame}].syncframe.body.bits.audblk[{block}]");
+                let node = expanded.tree.find_by_path(&path).unwrap();
+                let base = unit.byte_range.start as u64 * 8;
+                let bits =
+                    base + node.span.start.to_wire_bits()..base + node.span.end.to_wire_bits();
+                let selected = analysis.region_page(Some(channel), Some(block * 256), 0, 16);
+                assert!(!selected.indices.is_empty());
+                assert!(selected.next_cursor.is_none());
+                for index in selected.indices {
+                    let [origin] = probe.regions[index].sources.as_slice() else {
+                        panic!("expected a single physical source for {path}");
+                    };
+                    assert_eq!(origin.frame_id, id);
+                    assert_eq!(origin.bits, bits);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn eac3_replaced_speaker_excludes_the_original_blocks_even_after_seek() {
+    // Remap the first silent dependent from Ts to C (chanmap 0x4000) and
+    // use its independently computed CRC. The independent tone now has
+    // no output, although both syncframes are needed for packet validation.
+    let mut group = PROGRAMMES[..512].to_vec();
+    group[390..392].copy_from_slice(&[0xd4, 0]);
+    group[510..].copy_from_slice(&[0x15, 0x17]);
+    let s = Inputs::from_bytes("replace.eac3", group.repeat(3).into(), None).unwrap();
+    let mut cursor = playback().audio();
+    let id = FrameId(1);
+    let tone = cursor.decode_audio(&s, id).unwrap();
+    assert!(tone.samples.iter().any(|v| v.abs() > 0.01));
+    cursor.select_program(Some(AudioProgram::Complete(0)));
+    let rendered = cursor.decode_audio(&s, id).unwrap();
+    assert_eq!(rendered.layout, ChannelLayout::mono());
+    assert!(rendered.samples.iter().all(|v| v.abs() < 1e-6));
+    let analysis = rendered.analysis();
+    let probe = analysis.probe.as_ref().unwrap();
+    assert_eq!(
+        probe.sources,
+        [analyzer_playback::AudioOrigin {
+            frame_id: id,
+            bits: 7168..8192
+        }]
+    );
+    // Page through a single sample rather than the unfiltered probe.
+    let first = analysis.region_page(Some(0), Some(512), 0, 1);
+    let second = analysis.region_page(Some(0), Some(512), first.next_cursor.unwrap(), 1);
+    assert_eq!(first.indices.len(), 1);
+    assert_eq!(second.indices.len(), 1);
+    assert_ne!(first.indices, second.indices);
+    assert!(second.next_cursor.is_none());
+    for index in first.indices.into_iter().chain(second.indices) {
+        assert_eq!(
+            probe.regions[index].sources,
+            [analyzer_playback::AudioOrigin {
+                frame_id: id,
+                bits: 7651..7753
+            }]
+        );
+    }
+}
+
+#[test]
+fn eac3_missing_programme_is_a_gap_not_a_fallback_or_a_failed_restart() {
+    const PACKET: usize = 1152;
+    const FIRST_PROGRAMME: usize = 512;
+    let bytes = [
+        &PROGRAMMES[..PACKET + FIRST_PROGRAMME],
+        &PROGRAMMES[2 * PACKET..],
+    ]
+    .concat();
+    let s = Inputs::from_bytes("restart.eac3", bytes.into(), None).unwrap();
+    let mut cursor = playback().audio();
+    cursor.select_program(Some(AudioProgram::Complete(1)));
+    let active = AtomicBool::new(false);
+    assert!(matches!(
+        analyze_audio_context(cursor.fresh(), &s, FrameId(1), 1, &active),
+        Err(AudioContextError::Decode(_))
+    ));
+    let ctx = analyze_audio_context(cursor.fresh(), &s, FrameId(2), 1, &active).unwrap();
+    assert_eq!(ctx.skipped, 1);
+    assert_eq!(ctx.pcm.gaps.len(), 1);
+    assert_eq!(ctx.pcm.gaps[0], 1536..3072);
+    assert!(matches!(
+        decode_audio_interval(cursor.fresh(), &s, FrameId(0), 0..96_000, &active),
+        Err(AudioContextError::IncompleteInterval { .. })
+    ));
+    let cold = Inputs::from_bytes(
+        "cold.eac3",
+        Bytes::from_static(&PROGRAMMES[2 * PACKET..]),
+        None,
+    )
+    .unwrap();
+    let fresh = cursor.fresh().decode_audio(&cold, FrameId(0)).unwrap();
+    assert_eq!(
+        cursor.decode_audio(&s, FrameId(2)).unwrap().samples,
+        fresh.samples
+    );
+    assert_eq!(ctx.pcm.samples[3072 * 3..], fresh.samples);
 }
 
 #[test]

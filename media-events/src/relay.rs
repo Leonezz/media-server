@@ -68,12 +68,18 @@ pub enum JobPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Session {
     pub id: Uuid,
+    /// Stable across retries of a supervised job, including claims that are
+    /// cancelled before connecting. Standalone transfers have no job.
+    pub job_revision: Option<Uuid>,
     pub protocol: Protocol,
 }
 
 /// The ID is public. A restart or recreation allocates a new revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
+    /// The registry position at which this incarnation was installed.
+    /// Configured jobs are present in the initial directory at zero.
+    pub admitted_at: crate::StateRevision,
     pub id: String,
     pub revision: Uuid,
     pub local: StreamIdentifier,

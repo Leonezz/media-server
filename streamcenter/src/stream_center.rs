@@ -1,3 +1,5 @@
+use media_event_dispatch::{Reporter, StateReader};
+use media_events::{PublicationEnd, PublicationPhase, Publisher, SourceState, StateRevision};
 use observability::ObservabilityHub;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -14,12 +16,17 @@ use yams_diagnostics::{ContextError, ResultExt, frame, log_failure, reason};
 mod arrivals;
 pub(crate) mod handle;
 mod requests;
+mod state;
+
+pub use state::StreamCenterReader;
 
 pub use handle::StreamCenterHandle;
 pub(crate) use handle::{Dispatch, StreamCenterEvent, request};
 pub use requests::CenterLimits;
 use requests::{CenterCommand, CommandQuota, acquire};
-pub(crate) use requests::{Cleanup, CleanupTicket, NewSubscription, SourceCommand};
+pub(crate) use requests::{
+    Charged, Cleanup, CleanupTicket, NewSubscription, SourceCommand, charge_reply, charge_rows,
+};
 
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
@@ -28,13 +35,19 @@ use crate::{
     stream_source::StreamSource,
 };
 
+// Separate history and delivery pools preserve admission for publishers.
+const MEDIA_POOL_BYTES: usize = 1024 * 1024 * 1024;
+
 #[derive(Debug)]
 struct StreamSourceHandles {
     signal_sender: mpsc::Sender<SourceCommand>,
     ordinary: Arc<Semaphore>,
     subscriptions: Arc<Semaphore>,
     task_id: Id,
-    closing: bool,
+    phase: PublicationPhase,
+    publisher: Publisher,
+    started_at: std::time::SystemTime,
+    state: StateReader<SourceState>,
     publication_id: PublicationId,
     ticket: Arc<CleanupTicket>,
     obs: StreamCenterObs,
@@ -43,6 +56,7 @@ struct StreamSourceHandles {
 #[derive(Debug)]
 pub struct StreamCenter {
     streams: HashMap<StreamIdentifier, StreamSourceHandles>,
+    catalog_revision: StateRevision,
     event_receiver: mpsc::Receiver<CenterCommand>,
     event_sender: Arc<Dispatch>,
     limits: CenterLimits,
@@ -51,6 +65,7 @@ pub struct StreamCenter {
     media: crate::delivery::MediaPools,
     reply_bytes: Arc<Semaphore>,
     obs_hub: ObservabilityHub,
+    events: Reporter,
     sources: JoinSet<StreamCenterResult<()>>,
     /// A panic or abort must be attributable even when the task returns nothing.
     source_keys: HashMap<Id, PublicationKey>,
@@ -89,6 +104,7 @@ impl StreamCenter {
         let reply_bytes = Arc::new(Semaphore::new(limits.reply_bytes));
         Ok(Self {
             streams: HashMap::new(),
+            catalog_revision: StateRevision::default(),
             event_receiver,
             event_sender: Arc::new(Dispatch::Registry {
                 tx,
@@ -102,12 +118,20 @@ impl StreamCenter {
             reply_bytes,
             subscriptions: Arc::new(Semaphore::new(limits.subscriptions)),
             publications: Arc::new(Semaphore::new(limits.publications)),
-            media: crate::delivery::MediaPools::new(1024 * 1024 * 1024),
+            media: crate::delivery::MediaPools::new(MEDIA_POOL_BYTES),
             obs_hub,
+            events: Reporter::default(),
             sources: JoinSet::new(),
             source_keys: HashMap::new(),
         })
     }
+    /// Install the host's event routes before starting the registry.
+    #[must_use]
+    pub fn with_media_events(mut self, events: Reporter) -> Self {
+        self.events = events;
+        self
+    }
+
     pub fn handle(&self) -> StreamCenterHandle {
         StreamCenterHandle(self.event_sender.clone())
     }
@@ -150,7 +174,12 @@ impl StreamCenter {
             }
         }
         for stream in self.streams.values_mut() {
-            stream.stop(None);
+            stream.stop(
+                None,
+                &self.events,
+                &mut self.catalog_revision,
+                &self.source_keys[&stream.task_id],
+            );
         }
         let mut outcome = Ok(());
         while !self.sources.is_empty() {
@@ -221,17 +250,29 @@ impl StreamCenter {
         if entry.get().publication_id != key.id || entry.get().task_id != id {
             return outcome;
         }
-        let handles = entry.remove();
-        let reason = if outcome.is_err() {
-            "source_failed"
-        } else if shutdown {
-            "shutdown"
-        } else if handles.closing {
-            "unpublished"
-        } else {
-            "source_ended"
+        let (stream_id, handles) = entry.remove_entry();
+        let key = PublicationKey {
+            stream_id,
+            id: key.id,
         };
-        handles.obs.close(reason);
+        let reason = if outcome.is_err() {
+            PublicationEnd::SourceFailed
+        } else if shutdown {
+            PublicationEnd::Shutdown
+        } else if handles.phase == PublicationPhase::Closing {
+            PublicationEnd::Unpublished
+        } else {
+            PublicationEnd::SourceEnded
+        };
+        self.events
+            .commit(&mut self.catalog_revision)
+            .unpublished(&key, reason);
+        handles.obs.close(match reason {
+            PublicationEnd::SourceFailed => "source_failed",
+            PublicationEnd::Shutdown => "shutdown",
+            PublicationEnd::Unpublished => "unpublished",
+            PublicationEnd::SourceEnded => "source_ended",
+        });
         handles.ticket.lifetime.finish(outcome.is_ok());
         outcome
     }
@@ -245,12 +286,14 @@ impl StreamCenter {
                 let Some(stream) = self
                     .streams
                     .get_mut(&key.stream_id)
-                    .filter(|s| s.publication_id == key.id && !s.closing)
+                    .filter(|s| s.publication_id == key.id && s.phase == PublicationPhase::Active)
                 else {
                     return;
                 };
                 match cleanup {
-                    Cleanup::Stop(_, writer) => stream.stop(Some(writer)),
+                    Cleanup::Stop(key, writer) => {
+                        stream.stop(Some(writer), &self.events, &mut self.catalog_revision, &key)
+                    }
                     Cleanup::Unsubscribe(_, id) => stream.cleanup(SourceCommand::Unsubscribe {
                         id,
                         _ticket: ticket,
@@ -262,23 +305,36 @@ impl StreamCenter {
     }
 
     fn route(&mut self, event: StreamCenterEvent, bytes: tokio::sync::OwnedSemaphorePermit) {
-        let (id, expected) = match &event {
-            StreamCenterEvent::Publish { .. } => {
-                let StreamCenterEvent::Publish {
-                    trace,
-                    request,
-                    result_sender,
-                } = event
-                else {
-                    unreachable!()
-                };
+        let (id, expected) = match event {
+            StreamCenterEvent::Publish {
+                trace,
+                request,
+                result_sender,
+            } => {
                 self.process_publish_event(request, trace, result_sender);
                 return;
             }
-            StreamCenterEvent::Describe { stream_id, .. } => (stream_id, None),
-            StreamCenterEvent::Subscribe { request, .. } => (request.stream_id(), None),
-            StreamCenterEvent::SelectLayer { key, .. }
-            | StreamCenterEvent::Validate { key, .. } => (&key.stream_id, Some(key.id)),
+            StreamCenterEvent::Publications { result_sender } => {
+                if !result_sender.is_closed() {
+                    let _ = result_sender.send(self.publications());
+                }
+                return;
+            }
+            StreamCenterEvent::Publication { key, result_sender } => {
+                if !result_sender.is_closed() {
+                    let _ = result_sender.send(self.publication(&key));
+                }
+                return;
+            }
+            StreamCenterEvent::Capacity { result_sender } => {
+                let _ = result_sender.send(Ok(self.capacity()));
+                return;
+            }
+            StreamCenterEvent::Describe { ref stream_id, .. } => (stream_id, None),
+            StreamCenterEvent::Subscribe { ref request, .. } => (request.stream_id(), None),
+            StreamCenterEvent::Subscriptions { ref key, .. }
+            | StreamCenterEvent::SelectLayer { ref key, .. }
+            | StreamCenterEvent::Validate { ref key, .. } => (&key.stream_id, Some(key.id)),
         };
         let Some(stream) = self.streams.get(id) else {
             let error = StreamCenterError::StreamNotFound(id.clone());
@@ -362,7 +418,16 @@ impl StreamCenter {
                 responder: result_sender,
                 _permit,
             },
-            StreamCenterEvent::Publish { .. } => unreachable!(),
+            StreamCenterEvent::Subscriptions { result_sender, .. } => {
+                SourceCommand::Subscriptions {
+                    responder: result_sender,
+                    _permit,
+                }
+            }
+            StreamCenterEvent::Publish { .. }
+            | StreamCenterEvent::Publications { .. }
+            | StreamCenterEvent::Publication { .. }
+            | StreamCenterEvent::Capacity { .. } => unreachable!(),
         };
         slot.send(command);
     }
@@ -381,14 +446,13 @@ impl StreamCenter {
             let _ = result_sender.send(Err(StreamCenterError::DuplicateStream(stream_id)));
             return;
         }
-        if let Some(rid) = request
-            .track_ids
-            .simulcast_rids
-            .iter()
-            .find(|rid| LayerId::validate(rid).is_err())
-        {
-            let _ = result_sender.send(Err(StreamCenterError::InvalidLayer(rid.clone())));
-            return;
+        let mut declared = Vec::with_capacity(request.track_ids.simulcast_rids.len());
+        for rid in &request.track_ids.simulcast_rids {
+            let Ok(id) = rid.parse::<LayerId>() else {
+                let _ = result_sender.send(Err(StreamCenterError::InvalidLayer(rid.clone())));
+                return;
+            };
+            declared.push(id);
         }
         let Ok(quota) = acquire(&self.publications) else {
             let _ = result_sender.send(Err(StreamCenterError::Busy));
@@ -406,19 +470,24 @@ impl StreamCenter {
             &request.endpoint,
         );
         source_obs.publication_trace = trace;
+        let publisher = (&request.protocol).into();
         let mut source = StreamSource::new(
             request,
+            declared,
             frame_receiver,
             data_hub.clone(),
             signal_receiver,
             publisher_control_sender,
             source_obs,
+            self.events.clone(),
             self.media.clone(),
             self.reply_bytes.clone(),
         );
-        let key = source.key();
+        let key = source.key().clone();
         let tracks = source.observe_tracks();
-        obs.on_published(key.id);
+        let started_at = source.publish_start_time;
+        let state = source.state_reader();
+        let initial = state.snapshot();
         let abort = self.sources.spawn(async move { source.run().await });
         let task_id = abort.id();
         let ticket = Arc::new(CleanupTicket::new(quota, None, abort));
@@ -430,12 +499,22 @@ impl StreamCenter {
                 subscriptions: Arc::new(Semaphore::new(self.limits.subscriptions_per_source)),
                 ordinary: Arc::new(Semaphore::new(self.limits.source_requests)),
                 task_id,
-                closing: false,
+                phase: PublicationPhase::Active,
+                publisher,
+                started_at,
+                state,
                 publication_id: key.id,
                 ticket: ticket.clone(),
                 obs,
             },
         );
+        self.events.commit(&mut self.catalog_revision).published(
+            &key,
+            publisher,
+            started_at,
+            &initial.value,
+        );
+        self.streams[&key.stream_id].obs.on_published(key.id);
         self.event_sender.published(&key.stream_id);
         let _ = result_sender.send(Ok(Publication {
             key,

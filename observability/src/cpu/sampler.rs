@@ -58,7 +58,149 @@ mod imp {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    mod win {
+        use std::{ffi::c_void, io};
+
+        use super::RawProcessUsage;
+
+        const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const MAX_PATH: usize = 260;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+
+        impl FileTime {
+            fn to_usec(&self) -> u64 {
+                (((self.high as u64) << 32) | (self.low as u64)) / 10
+            }
+        }
+
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+
+        #[repr(C)]
+        struct ProcessEntry32W {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_process_id: u32,
+            th32_default_heap_id: usize,
+            th32_module_id: u32,
+            cnt_threads: u32,
+            th32_parent_process_id: u32,
+            pc_pri_class_base: i32,
+            dw_flags: u32,
+            sz_exe_file: [u16; MAX_PATH],
+        }
+
+        struct SnapshotHandle(*mut c_void);
+
+        impl Drop for SnapshotHandle {
+            fn drop(&mut self) {
+                // SAFETY: `SnapshotHandle` uniquely owns a valid snapshot handle.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetCurrentProcessId() -> u32;
+            fn GetProcessTimes(
+                process: *mut c_void,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+            fn K32GetProcessMemoryInfo(
+                process: *mut c_void,
+                counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+            fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut c_void;
+            fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+            fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+            fn CloseHandle(object: *mut c_void) -> i32;
+        }
+
+        fn read_thread_count(pid: u32) -> usize {
+            // SAFETY: Toolhelp returns `INVALID_HANDLE_VALUE` on failure; otherwise
+            // `SnapshotHandle` releases it on every exit path.
+            let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+                return 0;
+            }
+            let snapshot = SnapshotHandle(raw);
+            let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            // SAFETY: `entry.dw_size` is initialized per Win32 contract.
+            let mut ok = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+            while ok != 0 {
+                if entry.th32_process_id == pid {
+                    return entry.cnt_threads as usize;
+                }
+                ok = unsafe { Process32NextW(snapshot.0, &mut entry) };
+            }
+            0
+        }
+
+        pub(super) fn read_raw_usage() -> io::Result<RawProcessUsage> {
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            let mut counters: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+            counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+
+            // SAFETY: `GetCurrentProcess` returns a pseudo-handle that must not be closed.
+            let process = unsafe { GetCurrentProcess() };
+            let times_ok = unsafe {
+                GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user)
+            };
+            if times_ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mem_ok = unsafe { K32GetProcessMemoryInfo(process, &mut counters, counters.cb) };
+            if mem_ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let thread_count = unsafe { read_thread_count(GetCurrentProcessId()) };
+
+            Ok(RawProcessUsage {
+                user_usec: user.to_usec(),
+                sys_usec: kernel.to_usec(),
+                rss_bytes: counters.working_set_size as u64,
+                peak_rss_bytes: counters.peak_working_set_size as u64,
+                thread_count,
+                voluntary_csw: 0,
+                involuntary_csw: 0,
+            })
+        }
+    }
+
+    #[cfg(windows)]
+    use win::read_raw_usage;
+
+    #[cfg(not(any(unix, windows)))]
     fn read_raw_usage() -> io::Result<RawProcessUsage> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -272,7 +414,7 @@ mod imp {
                 .with_max_level(tracing::Level::DEBUG)
                 .with_writer(logs.writer())
                 .finish();
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let _guard = yams_diagnostics::testing::set_default!(subscriber);
             let sampler = CpuSampler {
                 logical_cores: 2,
                 inner: Mutex::default(),
@@ -352,6 +494,16 @@ mod imp {
                 })
                 .unwrap();
             assert_eq!(recovered.total_cpu_pct, 0.0);
+        }
+
+        #[cfg(any(unix, windows))]
+        #[test]
+        fn live_process_sample_reports_resident_memory_and_threads() {
+            let sampler = CpuSampler::new();
+            let snap = sampler.try_sample().unwrap().unwrap();
+            assert!(snap.rss_bytes > 0, "{snap:?}");
+            assert!(snap.peak_rss_bytes > 0, "{snap:?}");
+            assert!(snap.thread_count >= 1, "{snap:?}");
         }
     }
 }

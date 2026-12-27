@@ -2,12 +2,12 @@
 //! explicit schemas in library sources, including optional feature modules.
 //! It cannot see code emitted by other macros.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 use quote::quote;
 use syn::{Attribute, Item, Meta, Token, punctuated::Punctuated};
 
-use super::{ItemRole, Metadata, parse_schema};
+use super::{ItemRole, Metadata, parse_schema, references::FieldSource};
 
 #[derive(Default)]
 struct Inventory {
@@ -97,7 +97,6 @@ impl Inventory {
                 schema.root_doc.as_deref(),
                 &schema.root_metadata,
             );
-            let inherits = schema.root_metadata.refs.inheritable();
             if schema.root_metadata.is_local() {
                 self.local_roots += 1;
             } else if schema.root_metadata.refs.is_empty() {
@@ -112,16 +111,11 @@ impl Inventory {
                     field.doc.as_deref(),
                     &field.metadata,
                 );
-                // A value table alone does not define the field. Count a direct
-                // reference only once, even if a schema reference also applies.
-                if field.metadata.is_local() {
-                    self.local += 1;
-                } else if !field.metadata.refs.is_empty() {
-                    self.direct += 1;
-                } else if inherits {
-                    self.inherited += 1;
-                } else {
-                    self.problems.push(format!("{name} has no source"));
+                match field.metadata.field_source(&schema.root_metadata) {
+                    Some(FieldSource::Local) => self.local += 1,
+                    Some(FieldSource::Direct) => self.direct += 1,
+                    Some(FieldSource::Inherited) => self.inherited += 1,
+                    None => self.problems.push(format!("{name} has no source")),
                 }
                 match field.role {
                     ItemRole::Stored => self.stored += 1,
@@ -277,17 +271,34 @@ fn audit_requires_a_summary_for_each_field_even_with_a_documented_parent() {
 
 #[test]
 fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // Cargo supplies the package prefixes used in generated field keys.
+    // Discover new members without a second list of workspace directories.
+    let output = Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["metadata", "--format-version=1", "--no-deps", "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let mut problems = Vec::new();
-    for lib in ["codec", "formats"] {
-        for entry in fs::read_dir(root.join(lib)).unwrap() {
-            let dir = entry.unwrap().path();
-            if !dir.join("src").is_dir() {
-                continue;
-            }
-            let name = format!("{lib}/{}", dir.file_name().unwrap().to_string_lossy());
-            let mut inventory = Inventory::default();
-            inventory.directory(&dir.join("src"));
+    let mut fields = 0;
+    let mut schemas = 0;
+    for package in metadata["packages"].as_array().unwrap() {
+        let name = package["name"].as_str().unwrap();
+        let dir = Path::new(package["manifest_path"].as_str().unwrap())
+            .parent()
+            .unwrap()
+            .join("src");
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut inventory = Inventory::default();
+        inventory.directory(&dir);
+        if inventory.roots > 0 {
             eprintln!(
                 "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries ({} stored, {} transient, {} opaque, {} scopes, {} computed)",
                 inventory.roots,
@@ -303,8 +314,12 @@ fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
                 inventory.scopes,
                 inventory.computed,
             );
+            fields += inventory.fields;
+            schemas += inventory.roots;
             problems.extend(inventory.problems);
         }
     }
+    eprintln!("Explicit workspace definitions: {schemas} schemas, {fields} fields");
+    assert!(schemas > 0 && fields > 0);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

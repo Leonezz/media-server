@@ -474,6 +474,14 @@ fn enhanced_audio_reports_the_decoded_programme_on_each_pcm_path() {
     for op in ["frame", "waveform", "spectrogram"] {
         let r = report(&["audio", op, path, "--record", "0", "--limit", "1"]);
         assert_eq!(r["data"]["pcm_scope"], primary);
+        if op == "frame" {
+            let fields = r["data"]["probe"]["fields"].as_array().unwrap();
+            for id in 0..=1 {
+                let layout =
+                    format!("ID {id} · independent channels 1 · dependent substreams 0 · C");
+                assert!(fields.contains(&json!(["Programme layout", layout])));
+            }
+        }
     }
     let r = report(&[
         "audio", "wav", path, "--record", "0", "--from", "0s", "--to", "0.032s", "-o", output,
@@ -487,4 +495,250 @@ fn enhanced_audio_reports_the_decoded_programme_on_each_pcm_path() {
     assert_eq!(r["data"]["left_pcm_scope"], primary);
     assert_eq!(r["data"]["right_pcm_scope"], primary);
     assert_eq!(r["data"]["rows"][0]["difference"]["changed"], 0);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn enhanced_audio_programme_routes_the_same_channels_to_probe_windows_and_wav() {
+    let path = "../decode/tests/programs.eac3";
+    let scope = json!({"independent_substream":1,"other_substreams":"associated_dependents"});
+    let r = report(&[
+        "audio",
+        "frame",
+        path,
+        "--record",
+        "0",
+        "--program",
+        "1",
+        "--with-dependents",
+    ]);
+    assert_eq!(r["data"]["pcm_scope"], scope);
+    assert_eq!(r["data"]["samples_per_channel"], 1536);
+    let channels = r["data"]["channels"].as_array().unwrap();
+    assert_eq!(
+        channels
+            .iter()
+            .map(|c| c["speaker"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["FC", "BL", "BR"]
+    );
+    assert_eq!(
+        r["data"]["probe"]["sources"],
+        json!([
+            {"record":0,"media_bits":{"start":4096,"end":6144}},
+            {"record":0,"media_bits":{"start":6144,"end":9216}}
+        ])
+    );
+    // Independent FFmpeg PCM reference at the same native sample; the two
+    // rear channels share a coded block, not the front block's bit range.
+    for (channel, reference, sync, start, end) in [
+        ("0", -0.1247239, "2", 5004, 5449),
+        ("1", -0.1036242, "3", 7422, 7881),
+        ("2", 0.1246376, "3", 7422, 7881),
+    ] {
+        let r = report(&[
+            "audio",
+            "sample",
+            path,
+            "--record",
+            "0",
+            "--program",
+            "1",
+            "--with-dependents",
+            "--channel",
+            channel,
+            "--sample",
+            "398",
+        ]);
+        assert!((r["data"]["value"].as_f64().unwrap() - reference).abs() < 0.0004);
+        let rows = r["data"]["rows"].as_array().unwrap();
+        assert_eq!(r["status"], "partial");
+        let output: usize = channel.parse().unwrap();
+        // Only the selected syncframe contributes a header. The stereo
+        // dependency's coupling must address BL/BR, not coded slots 0/1.
+        assert_eq!(rows.len(), if output == 0 { 2 } else { 3 });
+        for row in rows {
+            assert!(
+                row["fields"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(["Sync frame", sync]))
+            );
+            assert_eq!(row["samples"], json!({"start":256,"end":512}));
+            assert_eq!(
+                row["sources"],
+                json!([{"record":0,"media_bits":{"start":start,"end":end}}])
+            );
+        }
+        assert_eq!(
+            rows.last().unwrap()["channels"],
+            json!({"kind":"output","outputs":[output]})
+        );
+        if output == 0 {
+            assert_eq!(rows[0]["channels"], json!({"kind":"output","outputs":[0]}));
+        } else {
+            assert_eq!(
+                rows[0]["channels"],
+                json!({"kind":"shared","outputs":[1,2],"reason":"Shared audio block header"})
+            );
+            assert_eq!(
+                rows[1]["channels"],
+                json!({"kind":"shared","outputs":[1,2],"reason":"Channel coupling"})
+            );
+        }
+    }
+    for op in ["waveform", "spectrogram"] {
+        let r = report(&[
+            "audio",
+            op,
+            path,
+            "--record",
+            "1",
+            "--channel",
+            "2",
+            "--program",
+            "1",
+            "--with-dependents",
+            "--limit",
+            "1",
+        ]);
+        let window = &r["data"]["window"];
+        assert_eq!(r["data"]["pcm_scope"], scope);
+        assert_eq!(window["samples_per_channel"], 4608);
+        assert_eq!(window["speaker"], "BR");
+        assert_eq!(window["selected_samples"], json!({"start":1536,"end":3072}));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("alternate.wav");
+    let r = report(&[
+        "audio",
+        "wav",
+        path,
+        "--from",
+        "0s",
+        "--to",
+        "32ms",
+        "-o",
+        out.to_str().unwrap(),
+        "--program",
+        "1",
+        "--with-dependents",
+    ]);
+    assert_eq!(r["data"]["pcm_scope"], scope);
+    let wav = std::fs::read(out).unwrap();
+    assert_eq!(wav.len(), 80 + 1536 * 3 * 4);
+    assert_eq!(&wav[40..44], &0x34u32.to_le_bytes()); // FC | BL | BR
+    let bytes = 80 + (398 * 3 + 2) * 4;
+    assert!(
+        (f32::from_le_bytes(wav[bytes..bytes + 4].try_into().unwrap()) - 0.1246376).abs() < 0.0004
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn enhanced_audio_comparison_and_errors_respect_each_programme_request() {
+    let path = "../decode/tests/programs.eac3";
+    let r = report(&[
+        "compare",
+        "audio",
+        path,
+        "--left-program",
+        "0",
+        "--right-program",
+        "1",
+        "--from",
+        "0s",
+        "--to",
+        "32ms",
+    ]);
+    for (side, id) in [("left_pcm_scope", 0), ("right_pcm_scope", 1)] {
+        assert_eq!(
+            r["data"][side],
+            json!({"independent_substream":id, "other_substreams":"excluded"})
+        );
+    }
+    assert!(
+        r["data"]["rows"][0]["difference"]["changed"]
+            .as_u64()
+            .unwrap()
+            > 1400
+    );
+    let r = report(&[
+        "compare",
+        "audio",
+        path,
+        "--left-program",
+        "1",
+        "--left-with-dependents",
+        "--right-program",
+        "1",
+        "--right-with-dependents",
+        "--from",
+        "0s",
+        "--to",
+        "96ms",
+    ]);
+    let rows = r["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row["difference"]["changed"] == 0));
+    probe(
+        &[
+            "compare",
+            "audio",
+            path,
+            "--left-program",
+            "0",
+            "--right-program",
+            "1",
+            "--right-with-dependents",
+            "--from",
+            "0s",
+            "--to",
+            "32ms",
+        ],
+        4,
+    );
+    probe(
+        &["audio", "frame", path, "--record", "0", "--with-dependents"],
+        2,
+    );
+    probe(
+        &["audio", "frame", path, "--record", "0", "--program", "8"],
+        4,
+    );
+    probe(
+        &["audio", "waveform", path, "--record", "1", "--program", "2"],
+        4,
+    );
+    probe(
+        &[
+            "audio",
+            "frame",
+            "../decode/tests/audio.mp4",
+            "--record",
+            "3",
+            "--program",
+            "0",
+        ],
+        4,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("missing.wav");
+    probe(
+        &[
+            "audio",
+            "wav",
+            path,
+            "--program",
+            "2",
+            "--from",
+            "0s",
+            "--to",
+            "32ms",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+        4,
+    );
+    assert!(!out.exists());
 }

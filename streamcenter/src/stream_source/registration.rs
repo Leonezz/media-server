@@ -8,7 +8,7 @@ use crate::{
         Registration, ResourceOwner, StreamDescription, SubscribeCondition, SubscribeRequest,
         Subscription,
     },
-    stream_center::{CleanupTicket, Dispatch},
+    stream_center::{Charged, CleanupTicket, Dispatch, charge_reply},
 };
 use std::sync::{Arc, Weak};
 use stream_types::{SubscriptionId, TrackState};
@@ -17,7 +17,7 @@ impl StreamSource {
     pub(super) fn describe(
         &self,
         preferred_layer: Option<&str>,
-    ) -> StreamCenterResult<(StreamDescription, tokio::sync::OwnedSemaphorePermit)> {
+    ) -> StreamCenterResult<Charged<StreamDescription>> {
         let view = self
             .timeline
             .select(preferred_layer, tokio::time::Instant::now().into_std())?;
@@ -26,13 +26,7 @@ impl StreamSource {
         let bytes = (64 * 1024usize)
             .saturating_add(view.video.video_config_bytes())
             .saturating_add(view.shared.audio_config_bytes());
-        let charge = self
-            .reply_bytes
-            .clone()
-            .try_acquire_many_owned(
-                u32::try_from(bytes).map_err(|_| StreamCenterError::RequestTooLarge)?,
-            )
-            .map_err(|_| StreamCenterError::Busy)?;
+        let charge = charge_reply(&self.reply_bytes, bytes)?;
         let snapshot = view.snapshot();
         Ok((
             StreamDescription {
@@ -44,7 +38,7 @@ impl StreamSource {
                 publisher_endpoint: self.request.endpoint.clone(),
                 publisher_attributes: self.request.attributes.clone(),
                 track_ids: self.request.track_ids.clone(),
-                stream_id: self.identifier.clone(),
+                stream_id: self.key.stream_id.clone(),
                 publish_start_time: self.publish_start_time,
                 subscriber_count: self.subscribers.len(),
                 #[cfg(any(test, feature = "test-support"))]
@@ -70,7 +64,7 @@ impl StreamSource {
         center: Weak<Dispatch>,
         ticket: Arc<CleanupTicket>,
     ) -> StreamCenterResult<Subscription> {
-        let key = self.key();
+        let key = self.key().clone();
         let (options, negotiation) = match request.condition {
             SubscribeCondition::Current(_, options) => (options, None),
             SubscribeCondition::SamePublication(expected, options) if expected == key => {
@@ -149,6 +143,9 @@ impl StreamSource {
         };
         self.subscribers.insert(id, handler);
         let joined = &self.subscribers[&id];
+        self.commit_subscriptions(|commit, count| {
+            commit.subscribed(&self.key, id, (&joined.play_protocol).into(), count)
+        });
         self.obs.on_subscriber_joined(
             id,
             &joined.play_protocol,

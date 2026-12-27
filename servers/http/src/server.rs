@@ -1032,7 +1032,7 @@ mod tests {
             .with_span_events(FmtSpan::NEW)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let center = stream_center::stream_center::StreamCenter::new();
         let server = HttpServer::try_new(
             TcpListener::bind("127.0.0.1:0").await.unwrap(),

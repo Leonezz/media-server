@@ -603,7 +603,7 @@ async fn bad_announce_is_sampled_and_cannot_commit_a_presentation() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let center = spawn_stream_center();
     let mut client = spawn_rtsp_session(center.clone());
     for i in 0..7 {
@@ -650,7 +650,7 @@ async fn setup_reports_one_sampled_cause_without_committing_or_echoing_parameter
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let center = spawn_stream_center();
     for (extra, expected, reason) in [
         (
@@ -1642,7 +1642,7 @@ async fn shutdown_during_role_cleanup_keeps_the_session_failure_and_waits_for_re
         .with_max_level(tracing::Level::WARN)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let stop = CancellationToken::new();
     let mut serving = Box::pin(crate::server::serve_session(session, stop.clone()));
     tokio::task::yield_now().await;

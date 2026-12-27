@@ -4,7 +4,7 @@ use std::{
 };
 
 use analyzer_core::{
-    DiagnosticGroup, DiagnosticIssue, DiagnosticOccurrence, DiagnosticSeverity,
+    DiagnosticEvidence, DiagnosticGroup, DiagnosticIssue, DiagnosticOccurrence, DiagnosticSeverity,
     format_duration_range_ms,
 };
 use serde::{Deserialize, Serialize};
@@ -435,7 +435,7 @@ impl Ord for ReorderEntry {
 struct TrackState {
     kind: TrackKind,
     clock_period: Option<Option<u64>>,
-    last_dts_us: Option<i64>,
+    last_dts: Option<(FrameId, i64)>,
     seen_anchor: bool,
     broken_gop: bool,
     first_unanchored_delta: Option<(FrameId, usize, Option<PacketId>, Option<i64>)>,
@@ -449,7 +449,7 @@ impl Default for TrackState {
         Self {
             kind: TrackKind::Video,
             clock_period: None,
-            last_dts_us: None,
+            last_dts: None,
             seen_anchor: false,
             broken_gop: false,
             first_unanchored_delta: None,
@@ -516,6 +516,7 @@ impl StreamDoctor {
                 && let Some((fid, idx, pid, ts_ms)) = state.first_unanchored_delta.take()
             {
                 issues.push(DiagnosticIssue {
+                    evidence: None,
                     id: DiagnosticId(issues.len() as u32),
                     code: "MISSING_DECODER_CONFIG".to_owned(),
                     severity: DiagnosticSeverity::Error,
@@ -594,7 +595,7 @@ impl StreamDoctor {
                     let state = self.tracks.get_mut(&track_id).expect("track exists");
                     state.last_presented = None;
                     state.max_presented_pts_us = None;
-                    state.last_dts_us = None;
+                    state.last_dts = None;
                 }
                 self.tracks
                     .get_mut(&track_id)
@@ -622,6 +623,7 @@ impl StreamDoctor {
                         DiagnosticSeverity::Error
                     };
                     issues.push(DiagnosticIssue {
+                        evidence: None,
                         id: DiagnosticId(issues.len() as u32),
                         code: "MISSING_DECODER_CONFIG".to_owned(),
                         severity,
@@ -663,6 +665,7 @@ impl StreamDoctor {
                                     DiagnosticSeverity::Error
                                 };
                                 issues.push(DiagnosticIssue {
+                                    evidence: None,
                                     id: DiagnosticId(issues.len() as u32),
                                     code: "MISSING_DECODER_CONFIG".to_owned(),
                                     severity,
@@ -704,6 +707,7 @@ impl StreamDoctor {
             {
                 frame.is_error_propagated = true;
                 issues.push(DiagnosticIssue {
+                    evidence: None,
                     id: DiagnosticId(issues.len() as u32),
                     code: "UNRESOLVED_DISPLAY".into(),
                     severity: DiagnosticSeverity::Error,
@@ -728,6 +732,7 @@ impl StreamDoctor {
                         .broken_gop = true;
                 }
                 issues.push(DiagnosticIssue {
+                    evidence: Some(DiagnosticEvidence::RecordIntegrity),
                     id: DiagnosticId(issues.len() as u32),
                     code: "CORRUPTED_FRAME".to_owned(),
                     severity: DiagnosticSeverity::Error,
@@ -754,9 +759,9 @@ impl StreamDoctor {
                 let rollback = self
                     .tracks
                     .get(&track_id)
-                    .and_then(|s| s.last_dts_us)
-                    .filter(|&prev_dts_us| timing.dts_us < prev_dts_us);
-                if let Some(prev_dts_us) = rollback {
+                    .and_then(|s| s.last_dts)
+                    .filter(|&(_, prev_dts_us)| timing.dts_us < prev_dts_us);
+                if let Some((previous, prev_dts_us)) = rollback {
                     self.flush_track(track_id, config, issues);
                     let state = self.tracks.get_mut(&track_id).expect("track exists");
                     state.last_presented = None;
@@ -765,6 +770,11 @@ impl StreamDoctor {
                         i64::try_from(i128::from(prev_dts_us) - i128::from(timing.dts_us))
                             .unwrap_or(i64::MAX);
                     issues.push(DiagnosticIssue {
+                        evidence: Some(DiagnosticEvidence::DecodeOrder {
+                            previous,
+                            previous_us: prev_dts_us,
+                            current_us: timing.dts_us,
+                        }),
                         id: DiagnosticId(issues.len() as u32),
                         code: "DTS_ROLLBACK".to_owned(),
                         severity: DiagnosticSeverity::Error,
@@ -792,7 +802,7 @@ impl StreamDoctor {
                 self.tracks
                     .get_mut(&track_id)
                     .expect("track exists")
-                    .last_dts_us = has_dts.then_some(timing.dts_us);
+                    .last_dts = has_dts.then_some((frame.id, timing.dts_us));
                 if !has_pts
                     || context.is_some_and(|ctx| {
                         ctx.index.navigation.presentation.has_display(frame.id) == Some(false)
@@ -917,6 +927,7 @@ impl StreamDoctor {
                     )
                 };
                 issues.push(DiagnosticIssue {
+                    evidence: None,
                     id: DiagnosticId(issues.len() as u32),
                     code: "PTS_DISCONTINUITY".to_owned(),
                     severity: DiagnosticSeverity::Warning,
@@ -983,6 +994,7 @@ impl StreamDoctor {
                     ),
                 };
                 issues.push(DiagnosticIssue {
+                    evidence: None,
                     id: DiagnosticId(issues.len() as u32),
                     code: "AV_SYNC_DRIFT".to_owned(),
                     severity: DiagnosticSeverity::Warning,
@@ -1030,6 +1042,7 @@ impl StreamDoctor {
                 };
                 let noun = if missing == 1 { "slot" } else { "slots" };
                 issues.push(DiagnosticIssue {
+                    evidence: None,
                     id: DiagnosticId(issues.len() as u32),
                     code: "MISSING_REFERENCE".to_owned(),
                     severity: DiagnosticSeverity::Warning,
@@ -1066,6 +1079,7 @@ impl StreamDoctor {
                 let diff = seq.wrapping_sub(prev);
                 if diff == 0 {
                     issues.push(DiagnosticIssue {
+                        evidence: None,
                         id: DiagnosticId(issues.len() as u32),
                         code: "RTP_DUP_SEQ".to_owned(),
                         severity: DiagnosticSeverity::Warning,
@@ -1080,6 +1094,7 @@ impl StreamDoctor {
                 } else if diff > 1 && diff < 0x8000 {
                     let lost = diff - 1;
                     issues.push(DiagnosticIssue {
+                        evidence: None,
                         id: DiagnosticId(issues.len() as u32),
                         code: "RTP_SEQ_GAP".to_owned(),
                         severity: DiagnosticSeverity::Error,
@@ -1099,6 +1114,7 @@ impl StreamDoctor {
                     });
                 } else if diff >= 0x8000 {
                     issues.push(DiagnosticIssue {
+                        evidence: None,
                         id: DiagnosticId(issues.len() as u32),
                         code: "RTP_OUT_OF_ORDER".to_owned(),
                         severity: DiagnosticSeverity::Warning,

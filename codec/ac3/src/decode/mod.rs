@@ -9,7 +9,7 @@ mod block;
 mod coupling;
 mod enhanced;
 mod plan;
-mod primary;
+mod program;
 mod spectrum;
 mod transform;
 
@@ -22,49 +22,18 @@ use wire_codec::{
 
 use self::{block::Blocks, plan::FramePlan};
 use crate::{Ac3Config, Ac3Error, Ac3Frame, BitStreamInfo, config::DecoderConfig};
-pub use enhanced::{DecodedEac3Frame, eac3_channel_layout};
-pub use primary::DecodedEac3Primary;
+pub use enhanced::{DecodedEac3Frame, Eac3BlockScan, eac3_channel_layout};
+pub use program::{DecodedEac3Packet, Eac3Decoder, Eac3FrameBlocks, Eac3Selection};
 
-/// PCM order. The two programmes in 1+1 mode are not a stereo pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Channel {
-    DualMono1,
-    DualMono2,
-    FrontLeft,
-    FrontRight,
-    FrontCenter,
-    LowFrequency,
-    BackCenter,
-    SideLeft,
-    SideRight,
-}
-
-fn coded_order(acmod: u8, lfeon: bool) -> Vec<Channel> {
-    use Channel::*;
-    let mut channels = match acmod {
-        0 => vec![DualMono1, DualMono2],
-        1 => vec![FrontCenter],
-        2 => vec![FrontLeft, FrontRight],
-        3 => vec![FrontLeft, FrontCenter, FrontRight],
-        4 => vec![FrontLeft, FrontRight, BackCenter],
-        5 => vec![FrontLeft, FrontCenter, FrontRight, BackCenter],
-        6 => vec![FrontLeft, FrontRight, SideLeft, SideRight],
-        7 => vec![FrontLeft, FrontCenter, FrontRight, SideLeft, SideRight],
-        _ => unreachable!("validated channel mode"),
-    };
-    if lfeon {
-        channels.push(LowFrequency);
-    }
-    channels
-}
+use crate::{Channel, channel::coded_order};
 
 /// The output layout is knowable before PCM is available.
 pub fn channel_layout(config: Ac3Config) -> Vec<Channel> {
-    ordered(config.acmod(), config.lfeon())
+    ordered(config.acmod(), config.lfeon(), None)
 }
 
-fn ordered(acmod: u8, lfeon: bool) -> Vec<Channel> {
-    let mut channels = coded_order(acmod, lfeon);
+fn ordered(acmod: u8, lfeon: bool, custom: Option<crate::Eac3ChannelMap>) -> Vec<Channel> {
+    let mut channels = coded_order(acmod, lfeon, custom);
     channels.sort_unstable();
     channels
 }
@@ -301,9 +270,8 @@ impl Pending<'_> {
         }
         for (idx, pcm) in samples.chunks_exact_mut(stride).enumerate() {
             let start = self.offset + end_bit - remaining(b);
-            b.scope_indexed(Syntax::F.audblk, idx as u32, |b| {
-                state.read(b, idx as u8, self.decoder, pcm)
-            })?;
+            state.read(b, idx as u8)?;
+            state.synthesize(self.decoder, pcm);
             if let Some(blocks) = &mut self.blocks {
                 blocks.push(state.info(start, self.offset + end_bit - remaining(b)));
             }

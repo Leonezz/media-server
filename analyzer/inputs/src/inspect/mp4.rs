@@ -31,29 +31,114 @@ use crate::{
 };
 
 #[derive(WireSchema)]
-#[wire(name = "media_samples")]
-#[wire_transient(sample)]
-#[wire_transient(sample_group)]
+#[wire(
+    name = "media_samples",
+    local,
+    doc = "Byte-indexed view of samples within a media data box."
+)]
+#[wire_transient(sample, spec = media_standards::ISO_14496_12_2026, semantics = "8.1.1.3", semantics = "8.5.1.1",
+    doc = "Media bytes of one sample located by its track's sample table or fragment run.")]
+#[wire_transient(
+    sample_group,
+    local,
+    doc = "Page of adjacent sample descriptors in source byte order."
+)]
 struct Samples;
 
-/// The time and track fields are resolved from the sample tables, fragment
-/// defaults and edits. Only sample_data occupies bytes inside this extent.
+/// Media sample with its track, timing and description from the sample table or fragment run.
 #[derive(WireSchema)]
-#[wire(name = "mp4_sample")]
-#[wire_computed(track_id)]
-#[wire_computed(sample_description_index)]
-#[wire_computed(configuration_generation)]
-#[wire_computed(container_sync)]
-#[wire_computed(sync_explicit)]
-#[wire_computed(delivered)]
-#[wire_computed(discontinuity_sequence)]
-#[wire_computed(timescale, unit = "ticks/s")]
-#[wire_computed(source_dts, unit = "ticks")]
-#[wire_computed(composition_offset, unit = "ticks")]
-#[wire_computed(sample_duration, unit = "ticks")]
-#[wire_computed(decode_time_ns, unit = "ns")]
-#[wire_computed(presentation_time_ns, unit = "ns")]
-#[wire_transient(sample_data)]
+#[wire(name = "mp4_sample", spec = media_standards::ISO_14496_12_2026, semantics = "8.5.1.1")]
+#[wire_computed(
+    track_id,
+    direct_only,
+    semantics = "8.3.2.3",
+    semantics = "8.8.7.3",
+    doc = "Identifier of the track containing this sample."
+)]
+#[wire_computed(
+    sample_description_index,
+    direct_only,
+    semantics = "8.7.4.3",
+    semantics = "8.8.7.3",
+    semantics = "8.8.3.3",
+    doc = "One-based index of the sample entry describing this sample."
+)]
+#[wire_computed(
+    configuration_generation,
+    local,
+    doc = "Track configuration revision in effect for this sample, including in-band updates."
+)]
+#[wire_computed(
+    container_sync,
+    direct_only,
+    semantics = "8.6.2.1",
+    semantics = "8.8.3.1",
+    doc = "Sync sample status indicated by the sync sample table or fragment sample flags and their defaults."
+)]
+#[wire_computed(
+    sync_explicit,
+    local,
+    doc = "Whether a sync table or sample flags supplied the sync status explicitly."
+)]
+#[wire_computed(
+    delivered,
+    local,
+    doc = "Whether delivery of this sample has been observed."
+)]
+#[wire_computed(discontinuity_sequence, direct_only, spec = media_standards::RFC8216, semantics = "6.2.1",
+    doc = "HLS discontinuity sequence number of the media segment containing the sample.")]
+#[wire_computed(
+    timescale,
+    unit = "ticks/s",
+    direct_only,
+    semantics = "8.4.2.3",
+    doc = "Number of media time units that elapse in one second for this track."
+)]
+#[wire_computed(
+    source_dts,
+    unit = "ticks",
+    direct_only,
+    semantics = "8.6.1.2.3",
+    semantics = "8.8.12.3",
+    semantics = "8.8.8.3",
+    doc = "Decode time on the original media timeline before presentation edits."
+)]
+#[wire_computed(
+    composition_offset,
+    unit = "ticks",
+    direct_only,
+    semantics = "8.6.1.3.3",
+    semantics = "8.8.8.3",
+    doc = "Offset added to the sample decode time to obtain its composition time."
+)]
+#[wire_computed(
+    sample_duration,
+    unit = "ticks",
+    direct_only,
+    semantics = "8.6.1.2.3",
+    semantics = "8.8.8.3",
+    semantics = "8.8.7.3",
+    semantics = "8.8.3.3",
+    doc = "Duration of the sample in the track's media time units."
+)]
+#[wire_computed(
+    decode_time_ns,
+    unit = "ns",
+    local,
+    doc = "Decode time mapped to the session timeline in nanoseconds."
+)]
+#[wire_computed(
+    presentation_time_ns,
+    unit = "ns",
+    local,
+    doc = "Presentation time mapped to the session timeline in nanoseconds."
+)]
+#[wire_transient(
+    sample_data,
+    direct_only,
+    semantics = "8.1.1.3",
+    doc = "Contiguous media data belonging to this sample, excluding the enclosing box header."
+)]
 struct Sample;
 
 impl WireInspectWith<&Mp4Record> for Sample {
@@ -106,12 +191,23 @@ impl WireInspectWith<&Mp4Record> for Sample {
 }
 
 #[derive(WireSchema)]
-#[wire(name = "cenc_sample_layout")]
-#[wire_computed(scheme)]
-#[wire_computed(iv)]
-#[wire_scope(subsamples)]
-#[wire_transient(clear_bytes)]
-#[wire_transient(protected_bytes)]
+#[wire(name = "cenc_sample_layout", spec = media_standards::ISO_23001_7_2023, semantics = "7.2")]
+#[wire_computed(scheme, direct_only, spec = media_standards::ISO_14496_12_2026, semantics = "13.4.6.3",
+    doc = "Four-character identifier of the protection scheme applied to the sample entry.")]
+#[wire_computed(
+    iv,
+    semantics = "8.2",
+    doc = "Initialization vector for this sample, supplied per sample or as a constant for the track."
+)]
+#[wire_scope(
+    subsamples,
+    doc = "One pair of clear and protected regions in sample byte order."
+)]
+#[wire_transient(clear_bytes, doc = "Bytes left clear at the start of this subsample.")]
+#[wire_transient(
+    protected_bytes,
+    doc = "Region subject to the protection scheme, including any blocks skipped by its encryption pattern."
+)]
 struct CencSampleLayout;
 
 struct CencSampleInspectCtx<'a> {
@@ -262,10 +358,22 @@ fn inspect_frame(session: &AnalysisSession, frame: &MediaFrame) -> Option<Inspec
 }
 
 #[derive(WireSchema)]
-#[wire(name = "stsd_box")]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(trailing_bytes)]
+#[wire(name = "stsd_box", spec = media_standards::ISO_14496_12_2026, syntax = "8.5.2.2")]
+#[wire_scope(
+    box_header,
+    direct_only,
+    syntax = "4.2.2",
+    doc = "Box size and type preceding the sample description box payload."
+)]
+#[wire_scope(
+    box_payload,
+    doc = "Full box fields and sample entries describing the formats used by this track."
+)]
+#[wire_transient(
+    trailing_bytes,
+    local,
+    doc = "Uninterpreted bytes remaining inside the declared stsd box boundary."
+)]
 struct StsdBoxFrame;
 
 impl WireInspect for StsdBoxFrame {
@@ -286,10 +394,19 @@ impl WireInspect for StsdBoxFrame {
 }
 
 #[derive(WireSchema)]
-#[wire(name = "trak_box")]
-#[wire_scope(box_header)]
-#[wire_scope(box_payload)]
-#[wire_transient(trailing_bytes)]
+#[wire(name = "trak_box", spec = media_standards::ISO_14496_12_2026, syntax = "8.3.1.2")]
+#[wire_scope(
+    box_header,
+    direct_only,
+    syntax = "4.2.2",
+    doc = "Box size and type preceding the track box payload."
+)]
+#[wire_scope(box_payload, doc = "Child boxes defining a track and its media.")]
+#[wire_transient(
+    trailing_bytes,
+    local,
+    doc = "Uninterpreted bytes remaining inside the declared trak box boundary."
+)]
 struct TrakBoxFrame;
 
 impl WireInspect for TrakBoxFrame {

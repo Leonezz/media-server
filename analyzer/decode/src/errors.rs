@@ -418,13 +418,21 @@ fn ac3_failure(source: &ContextError) -> &'static str {
     use codec_ac3::{Ac3Error, Eac3Feature::*};
     match find_source::<Ac3Error>(source) {
         Some(Ac3Error::UnsupportedEac3(feature)) => match feature {
-            DependentSubstream => "E-AC-3 dependent substream rendering unavailable",
-            AdditionalService => "E-AC-3 additional programme rendering unavailable",
+            DependentSubstream => "An E-AC-3 dependent frame requires its parent programme",
+            AdditionalService => "A non-primary E-AC-3 frame requires a programme selection",
             TransientProcessing => "E-AC-3 transient processing unavailable",
             AdaptiveHybridTransform => "E-AC-3 adaptive hybrid transform unavailable",
             SpectralExtension => "E-AC-3 spectral extension unavailable",
             EnhancedCoupling => "E-AC-3 enhanced coupling unavailable",
         },
+        Some(Ac3Error::MissingProgram { .. }) => "Selected E-AC-3 programme is absent",
+        Some(Ac3Error::ProgramChannels { .. }) => {
+            "Selected E-AC-3 programme exceeds the output channel limit"
+        }
+        Some(Ac3Error::ConflictingChannel { .. }) => {
+            "E-AC-3 dependent substreams supply the same speaker"
+        }
+        Some(Ac3Error::ProgramId { .. }) => "E-AC-3 programme ID must be in 0..=7",
         _ => "Invalid AC-3 or E-AC-3 sync frame or audio block",
     }
 }
@@ -487,7 +495,12 @@ impl AudioIssue {
             Self::Ac3(source)
                 if matches!(
                     find_source::<codec_ac3::Ac3Error>(source),
-                    Some(codec_ac3::Ac3Error::UnsupportedEac3(_))
+                    Some(
+                        codec_ac3::Ac3Error::UnsupportedEac3(_)
+                            | codec_ac3::Ac3Error::ProgramId { .. }
+                            | codec_ac3::Ac3Error::MissingProgram { .. }
+                            | codec_ac3::Ac3Error::ProgramChannels { .. }
+                    )
                 ) =>
             {
                 DecodeError::UnsupportedTrack

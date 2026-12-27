@@ -165,7 +165,7 @@ pub(super) struct Blocks {
 
 impl Blocks {
     pub(super) fn new(config: DecoderConfig, seed: u16, plan: Option<FramePlan>) -> Self {
-        let mut order: Vec<_> = coded_order(config.acmod, config.lfeon)
+        let mut order: Vec<_> = coded_order(config.acmod, config.lfeon, config.chanmap)
             .into_iter()
             .enumerate()
             .collect();
@@ -186,13 +186,13 @@ impl Blocks {
         }
     }
 
-    pub(super) fn read(
-        &mut self,
-        b: &mut impl BitCursor,
-        block: u8,
-        decoder: &mut Decoder,
-        pcm: &mut [f32],
-    ) -> Result<(), Ac3Error> {
+    pub(super) fn read(&mut self, b: &mut impl BitCursor, block: u8) -> Result<(), Ac3Error> {
+        b.scope_indexed(super::Syntax::F.audblk, u32::from(block), |b| {
+            self.read_syntax(b, block)
+        })
+    }
+
+    fn read_syntax(&mut self, b: &mut impl BitCursor, block: u8) -> Result<(), Ac3Error> {
         let f = Syntax::F;
         let plan = self.plan.as_ref();
         let strategy = plan.map(|p| &p.blocks[usize::from(block)]);
@@ -286,10 +286,14 @@ impl Blocks {
             self.undo_rematrix();
         }
 
-        for (slot, &(ch, channel)) in self.order.iter().enumerate() {
+        Ok(())
+    }
+
+    pub(super) fn synthesize(&mut self, decoder: &mut Decoder, pcm: &mut [f32]) {
+        for (slot, &(ch, _)) in self.order.iter().enumerate() {
             let spectrum = &mut self.channels[ch];
             if decoder.drc {
-                let programme = usize::from(channel == Channel::DualMono2);
+                let programme = usize::from(self.config.acmod == 0 && ch == 1);
                 if let Some(code) = self.dynamic_range[programme] {
                     let gain = dynamic_gain(code);
                     for value in &mut spectrum.coefficients {
@@ -306,7 +310,6 @@ impl Blocks {
                 decoder.unclipped,
             );
         }
-        Ok(())
     }
 
     // Spectrum snapshots copy the exponent and allocation bins. Materialize
@@ -373,6 +376,7 @@ fn reused_rematrix_flags_exclude_bands_above_the_current_coupling_boundary() {
         bsid: 8,
         acmod: 2,
         lfeon: false,
+        chanmap: None,
     };
     let mut blocks = Blocks::new(config, 1, None);
     let first = REMATRIX[3];

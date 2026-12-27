@@ -901,7 +901,7 @@ mod tests {
                 .with_ansi(false)
                 .with_writer(logs.writer())
                 .finish();
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let _guard = yams_diagnostics::testing::set_default!(subscriber);
             let client = WebRtcClient::<MockHttpBackend>::with_backend(WebRtcClientConfig {
                 transport_policy: IceTransportPolicy::TcpOnly,
                 trickle_ice: false,

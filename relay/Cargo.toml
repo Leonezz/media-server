@@ -27,6 +27,7 @@ httpflv-client = { workspace = true }
 httpfmp4-client = { workspace = true }
 media-core = { workspace = true }
 media-events = { workspace = true }
+media-event-dispatch = { workspace = true }
 moq-client = { workspace = true }
 moq-formats = { workspace = true }
 moq-proto = { workspace = true }

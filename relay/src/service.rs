@@ -2,6 +2,8 @@
 //! connection attempts sequentially, including cleanup and retry deadlines.
 use std::{fmt, sync::Arc};
 
+use media_event_dispatch::StateReader;
+use media_events::Versioned;
 use stream_center::{events::PublicationTracks, stream_center::StreamCenterHandle};
 use stream_types::{PublicationId, StreamIdentifier};
 use tokio::{
@@ -42,13 +44,18 @@ pub struct JobStatus {
 mod control;
 mod demand;
 mod registry;
+mod status;
 
-pub use control::{ControlError, RelayHandle};
+pub(crate) use status::StatusWriter;
+
+pub use control::{ControlError, RelayHandle, RelayReader};
 pub use demand::{DemandCoordinator, DemandError, DemandLease};
 pub use registry::RelayService;
 
 #[derive(Clone, Debug)]
 pub struct JobMonitor {
+    /// Directory revision at admission. Never compare to the job state revision.
+    pub admitted_at: media_events::StateRevision,
     /// Changes when the job is recreated or explicitly restarted, not on retries.
     pub revision: Uuid,
     /// Only runtime jobs have a public template ID and can be deleted.
@@ -57,7 +64,7 @@ pub struct JobMonitor {
     pub local: StreamIdentifier,
     pub direction: Direction,
     pub protocol: Protocol,
-    status: watch::Receiver<JobStatus>,
+    status: StateReader<JobStatus>,
     usage: Option<watch::Receiver<demand::Usage>>,
 }
 
@@ -70,7 +77,17 @@ impl JobMonitor {
     /// Return an owned value so observers cannot hold a watch read guard
     /// across an await and block the worker that updates it.
     pub fn snapshot(&self) -> JobStatus {
-        self.status.borrow().clone()
+        self.status.snapshot().value
+    }
+
+    /// The same redacted projection and local revision as RelayChanged.
+    /// Retry counters, demand and sample progress are sampled separately.
+    pub fn state(&self) -> Versioned<media_events::relay::State> {
+        let status = self.status.snapshot();
+        Versioned {
+            revision: status.revision,
+            value: status::project(&status.value),
+        }
     }
 
     /// Each monitor follows exactly one revision. A terminal snapshot remains
@@ -80,7 +97,7 @@ impl JobMonitor {
         mut ready: impl FnMut(&JobStatus) -> bool,
     ) -> Result<JobStatus, JobWaitError> {
         loop {
-            let status = self.status.borrow_and_update().clone();
+            let status = self.status.snapshot_and_update().value;
             if ready(&status) {
                 return Ok(status);
             }
@@ -141,12 +158,10 @@ impl Diagnostic for ServiceError {
 }
 
 struct Job {
-    id: String,
-    revision: Uuid,
     template: Option<String>,
     demand: Option<Arc<demand::Demand>>,
     transfer: Arc<Transfer>,
-    status: watch::Sender<JobStatus>,
+    status: Arc<StatusWriter>,
 }
 
 fn status_code(error: &RelayError, fallback: &'static str) -> &'static str {
@@ -155,18 +170,20 @@ fn status_code(error: &RelayError, fallback: &'static str) -> &'static str {
 }
 
 impl Job {
+    fn identity(&self) -> &media_events::relay::Job {
+        &self.status.identity
+    }
+
     fn monitor(&self) -> JobMonitor {
-        let (direction, protocol) = match self.transfer.as_ref() {
-            Transfer::Pull(pull) => (Direction::Pull, pull.protocol()),
-            Transfer::Push(push) => (Direction::Push, push.protocol()),
-        };
+        let identity = self.identity();
         JobMonitor {
-            revision: self.revision,
+            admitted_at: identity.admitted_at,
+            revision: identity.revision,
             template: self.template.clone(),
-            id: self.id.clone(),
-            local: self.transfer.local().clone(),
-            direction,
-            protocol,
+            id: identity.id.clone(),
+            local: identity.local.clone(),
+            direction: identity.direction,
+            protocol: identity.protocol,
             status: self.status.subscribe(),
             usage: self.demand.as_ref().map(|d| d.subscribe()),
         }
@@ -218,8 +235,8 @@ impl Job {
                         &error,
                         error.diagnostic_or("relay.failed"),
                         "relay job stopped",
-                        job_id = self.id.as_str(),
-                        revision = tracing::field::display(self.revision),
+                        job_id = self.identity().id.as_str(),
+                        revision = tracing::field::display(self.identity().revision),
                         session_id = tracing::field::display(attempt.id)
                     );
                     return match error {
@@ -237,15 +254,15 @@ impl Job {
                 // transfer is still observable even when nobody needs a retry.
                 if let Some(error) = error {
                     let code = status_code(&error, "relay.interrupted");
-                    self.status.send_modify(|s| s.last_error = Some(code));
+                    self.status.update(|s| s.last_error = Some(code));
                     log_failure!(
                         WARN,
                         "relay.interrupted",
                         &error,
                         error.diagnostic_or("relay.interrupted"),
                         "relay transfer ended without retry",
-                        job_id = self.id.as_str(),
-                        revision = tracing::field::display(self.revision),
+                        job_id = self.identity().id.as_str(),
+                        revision = tracing::field::display(self.identity().revision),
                         session_id = tracing::field::display(attempt.id)
                     );
                 }
@@ -254,7 +271,7 @@ impl Job {
             let delay = backoff.next();
             let until = Instant::now() + delay;
             let code = error.as_ref().map(|e| status_code(e, "relay.retry"));
-            self.status.send_modify(|s| {
+            self.status.update(|s| {
                 s.phase = JobPhase::Backoff;
                 s.claiming = false;
                 s.retries = s.retries.saturating_add(1);
@@ -270,8 +287,8 @@ impl Job {
                     &error,
                     error.diagnostic_or("relay.retry"),
                     "relay will retry after backoff",
-                    job_id = self.id.as_str(),
-                    revision = tracing::field::display(self.revision),
+                    job_id = self.identity().id.as_str(),
+                    revision = tracing::field::display(self.identity().revision),
                     session_id = tracing::field::display(attempt.id),
                     count = count,
                     delay_ms = delay.as_millis() as u64
@@ -294,26 +311,34 @@ mod tests {
 
     #[tokio::test]
     async fn observers_see_owned_values_and_the_final_state_after_close() {
-        let (tx, rx) = watch::channel(JobStatus::default());
-        let mut watcher = JobMonitor {
-            revision: Uuid::now_v7(),
+        let local = StreamIdentifier::new("live".into(), "camera".into()).unwrap();
+        let transfer = Arc::new(Transfer::Pull(
+            crate::Pull::try_new("rtmp://localhost/live/camera", local).unwrap(),
+        ));
+        let job = Job {
             template: None,
-            id: "camera".into(),
-            local: StreamIdentifier::new("live".into(), "camera".into()).unwrap(),
-            direction: Direction::Pull,
-            protocol: Protocol::Rtmp,
-            status: rx,
-            usage: None,
+            demand: None,
+            status: StatusWriter::new(
+                "camera".into(),
+                &transfer,
+                Default::default(),
+                Default::default(),
+            ),
+            transfer,
         };
+        let mut watcher = job.monitor();
         let original = watcher.snapshot();
-        tx.send_modify(|s| s.phase = JobPhase::Delivering);
-        drop(tx);
+        job.status
+            .update(|status| status.phase = JobPhase::Delivering);
+        drop(job);
         let latest = watcher
             .wait_for(|s| s.phase == JobPhase::Delivering)
             .await
             .unwrap();
         assert_eq!(original.phase, JobPhase::Pending);
         assert_eq!(latest.phase, JobPhase::Delivering);
+        assert_eq!(watcher.state().revision.0, 1);
+        assert_eq!(watcher.state().value.phase, latest.phase);
         assert!(watcher.wait_for(|_| false).await.is_err());
     }
 

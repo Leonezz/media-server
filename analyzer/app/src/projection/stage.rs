@@ -61,12 +61,55 @@ pub struct VideoMetaSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioMetaSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<analyzer_core::AudioProgramInfo>,
     pub codec: String,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
     pub duration_us: Option<u64>,
     pub byte_len: usize,
     pub approx_kbps: Option<u32>,
+}
+
+impl AudioMetaSummary {
+    /// Preserve coded order and offer complete playback only when this
+    /// programme has additional streams. A replacement need not add channels.
+    pub fn program_entries(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            analyzer_playback::AudioProgram,
+            &analyzer_core::AudioProgramInfo,
+        ),
+    > {
+        use analyzer_playback::AudioProgram;
+        self.programs.iter().flat_map(|info| {
+            std::iter::once((AudioProgram::Independent(info.id), info)).chain(
+                (info.dependent_substreams > 0).then_some((AudioProgram::Complete(info.id), info)),
+            )
+        })
+    }
+
+    pub fn program_choices(&self) -> impl Iterator<Item = analyzer_playback::AudioProgram> + '_ {
+        self.program_entries().map(|(program, _)| program)
+    }
+
+    /// The primary channel count is not a fallback for a missing service.
+    /// For complete programmes trust the decoder's routed output only.
+    pub fn declared_channels(
+        &self,
+        program: Option<analyzer_playback::AudioProgram>,
+    ) -> Option<u16> {
+        match program {
+            None => self.channels,
+            Some(analyzer_playback::AudioProgram::Independent(id)) => self
+                .programs
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.independent_channels),
+            Some(analyzer_playback::AudioProgram::Complete(_)) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,6 +401,10 @@ pub fn project_stage_data(
                 project_frame_stage(session, fid)
             } else if let Some(pkt_id) = issue.packet_id {
                 project_stage_data(playback, session, EntityAnchor::Packet(pkt_id))
+            } else if let Some(analyzer_core::DiagnosticEvidence::Container { start, .. }) =
+                issue.evidence
+            {
+                project_stage_data(playback, session, EntityAnchor::SourceBytes(start))
             } else {
                 StageDataKind::Empty {
                     hint: t!("stage_select_issue"),
@@ -1102,6 +1149,7 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             StageDataKind::Audio {
                 frame_id,
                 params: AudioMetaSummary {
+                    programs: properties.programs,
                     codec: frame.codec.short_name().to_owned(),
                     sample_rate: properties.sample_rate,
                     channels: properties.channels,

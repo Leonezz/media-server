@@ -109,6 +109,9 @@ pub struct Request {
     /// Read contextual syntax. An indexed --path can load a folded arithmetic group.
     #[arg(long)]
     pub deep: bool,
+    /// Include field definitions, code-table matches and versioned sources for this page.
+    #[arg(long)]
+    pub explain: bool,
     /// Maximum depth below the selected field or tree root.
     #[arg(long)]
     pub depth: Option<u16>,
@@ -153,6 +156,7 @@ impl Request {
     pub fn classic(&self) -> bool {
         matches!(self.layer, None | Some(Layer::Index(_)))
             && !self.deep
+            && !self.explain
             && self.path.is_none()
             && self.offset.is_none()
             && self.bit.is_none()
