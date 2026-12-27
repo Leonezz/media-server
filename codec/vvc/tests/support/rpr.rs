@@ -4,6 +4,23 @@ pub const SHIFTED: &[u8] = &[
     0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0xa7, 0xa9, 0x08, 0, 0x81, 0xec, 0x85, 0x96, 0x58, 0x80,
 ];
 
+// Scaling offsets [1,1,1,1] alter both window dimensions.
+pub const SCALED: &[u8] = &[
+    0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0xa4, 0x92, 0x90, 0x80, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88,
+];
+
+// [0,0,1,-1], [3,-3,2,-2] and [-1,1,0,0] respectively.
+pub const VERTICAL: &[u8] = &[
+    0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0xe9, 0xa9, 0x08, 0, 0x81, 0xec, 0x85, 0x96, 0x58, 0x80,
+];
+pub const BOTH: &[u8] = &[
+    0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0x98, 0xe4, 0x2a, 0x90, 0x80, 0x08, 0x1e, 0xc8, 0x59, 0x65,
+    0x88,
+];
+pub const REVERSE: &[u8] = &[
+    0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0xb5, 0xa9, 0x08, 0, 0x81, 0xec, 0x85, 0x96, 0x58, 0x80,
+];
+
 /// VTM 24.0 GDR POC 5..11. Disable TMVP on the last P slice and remove
 /// sh_collocated_ref_idx, realign its CABAC payload, and omit its old DPH.
 pub fn gdr(pps: Option<&[u8]>) -> Vec<u8> {
@@ -17,4 +34,34 @@ pub fn gdr(pps: Option<&[u8]>) -> Vec<u8> {
     bytes.extend_from_slice(&[0x10, 0x29, 0x11, 0x7e]);
     bytes.extend_from_slice(&b[1116..1162]);
     bytes
+}
+
+/// Repeat the final slice as POC 12. Its L0 contains POCs 11, 10, 9, 8.
+/// Only 11 was coded after the first PPS replacement.
+pub fn following(pps: Option<&[u8]>) -> Vec<u8> {
+    let mut bytes = gdr(Some(SHIFTED));
+    let mut tail = gdr(pps);
+    let poc = tail.len() - (1162 - 1102) + 7;
+    assert_eq!(tail[poc], 0x2e);
+    tail[poc] = 0x32;
+    bytes.extend_from_slice(&tail[1095..]); // AUD, optional PPS and P slice
+    bytes
+}
+
+/// Native POC 11 and translated POCs 10..8. Disable the only remaining
+/// per-reference tool, PROF, at bit 57 of the POC 12 NAL.
+pub fn mixed_without_prof() -> Vec<u8> {
+    let mut bytes = following(None);
+    let nal = bytes.len() - (1162 - 1102) + 4;
+    bytes[nal + 7] |= 0x40;
+    bytes
+}
+
+/// First two VTM pictures, replacing the PPS before the P slice.
+/// Disable TMVP for the translated collocated picture and omit its old DPH.
+pub fn idr(pps: &[u8]) -> Vec<u8> {
+    let b = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
+    let mut tail = b[371..404].to_vec();
+    tail[378 - 371] &= !0x10;
+    [&b[..371], &[0, 0, 0, 1], pps, &tail].concat()
 }

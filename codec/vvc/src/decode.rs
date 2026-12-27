@@ -29,6 +29,7 @@ pub use hash::{HashCheck, HashError, HashMethod};
 
 use crate::{
     VvcAccessUnit, VvcChromaFormat, VvcCodecError, VvcConfig, VvcNaluType, VvcRandomAccess,
+    access::MAX_DPB_PICTURES,
     output::{
         VvcOutputBatch, VvcPictureOutput, VvcReferenceBinding, VvcReferenceSource,
         VvcReferenceTarget,
@@ -68,30 +69,47 @@ pub fn check_limits(config: &VvcConfig) -> Result<(), DecodeError> {
             "mixed NAL unit types in one picture",
         ));
     }
+    check_buffers(config, &[])
+}
+
+fn check_buffers(config: &VvcConfig, shifts: &[ReferenceShift]) -> Result<(), DecodeError> {
     let seq = config.sequence();
     let sps = &seq.prefix;
-    let (w, h) = (
+    let footprint = |w: u32, h: u32| {
+        let pixels = u64::from(w) * u64::from(h);
+        if w > MAX_SIDE || h > MAX_SIDE || pixels > MAX_LUMA_SAMPLES {
+            return Err(DecodeError::Limit);
+        }
+        // The backend allocates two unused 4:2:0 planes for monochrome.
+        let (sx, sy) = match sps.sps_chroma_format_idc {
+            VvcChromaFormat::Monochrome => (2, 2),
+            chroma => chroma.units(),
+        };
+        let per_plane = u64::from(w.div_ceil(sx)) * u64::from(h.div_ceil(sy));
+        Ok((pixels, pixels + 2 * per_plane))
+    };
+    let (pixels, samples) = footprint(
         sps.sps_pic_width_max_in_luma_samples,
         sps.sps_pic_height_max_in_luma_samples,
-    );
-    let pixels = u64::from(w) * u64::from(h);
-    if w > MAX_SIDE || h > MAX_SIDE || pixels > MAX_LUMA_SAMPLES {
-        return Err(DecodeError::Limit);
-    }
-    let chroma = sps.sps_chroma_format_idc;
-    let (sx, sy) = chroma.units();
-    let per_plane = if chroma == VvcChromaFormat::Monochrome {
-        0
-    } else {
-        u64::from(w.div_ceil(sx)) * u64::from(h.div_ceil(sy))
-    };
+    )?;
     let retained = seq
         .dpb_parameters
         .last()
-        .map_or(16, |p| u64::from(p.dpb_max_dec_pic_buffering_minus1) + 1);
-    if pixels * retained > 6 * MAX_LUMA_SAMPLES
-        || (pixels + 2 * per_plane) * retained > 9 * MAX_LUMA_SAMPLES
-    {
+        .map_or(u64::from(MAX_DPB_PICTURES), |p| {
+            u64::from(p.dpb_max_dec_pic_buffering_minus1) + 1
+        });
+    let (mut luma, mut total) = (pixels * retained, samples * retained);
+    for shift in shifts {
+        let pps = &config.picture().prefix;
+        let (w, h) = shift.dimensions(
+            pps.pps_pic_width_in_luma_samples,
+            pps.pps_pic_height_in_luma_samples,
+        )?;
+        let (p, s) = footprint(w, h)?;
+        luma += p;
+        total += s;
+    }
+    if luma > 6 * MAX_LUMA_SAMPLES || total > 9 * MAX_LUMA_SAMPLES {
         return Err(DecodeError::Limit);
     }
     Ok(())
@@ -109,6 +127,27 @@ enum DecodePath {
     Walker,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReferenceShift {
+    poc: i32,
+    left: u32,
+    top: u32,
+}
+
+impl ReferenceShift {
+    fn dimensions(self, width: u32, height: u32) -> Result<(u32, u32), DecodeError> {
+        Ok((
+            width.checked_add(self.left).ok_or(DecodeError::Limit)?,
+            height.checked_add(self.top).ok_or(DecodeError::Limit)?,
+        ))
+    }
+}
+
+struct DecodePlan {
+    path: DecodePath,
+    shifts: Vec<ReferenceShift>,
+}
+
 impl DecodeSupport {
     /// Advance in decoding order after the output-order transition. A failed
     /// replay cannot resume until a new CLVSS supplies a fresh reference set.
@@ -118,7 +157,32 @@ impl DecodeSupport {
         batch: &VvcOutputBatch<T>,
     ) -> Result<(), DecodeError> {
         let previous = self.0.take();
-        self.0 = Some(DecodePath::select(previous, au, batch, false)?);
+        self.0 = Some(DecodePath::select(previous, au, batch, false)?.path);
+        Ok(())
+    }
+}
+
+/// The public walker exposes one CTU row without WPP or subpicture
+/// dispatch. Pick the DPB owner at refresh, before the first request
+/// for block evidence or a reference under a different scaling window.
+fn walker_sequence(config: &VvcConfig) -> Result<(), &'static str> {
+    let seq = config.sequence();
+    let sps = &seq.prefix;
+    let ctu = 1 << (5 + sps.sps_log2_ctu_size_minus5);
+    if seq.sps_long_term_ref_pics_flag {
+        Err("long-term reference marking")
+    } else if seq.sps_inter_layer_prediction_enabled_flag == Some(true) {
+        Err("inter-layer prediction")
+    } else if seq.subpictures.is_some() {
+        Err("subpicture boundaries")
+    } else if sps
+        .sample_format
+        .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
+    {
+        Err("wavefront parallel processing")
+    } else if sps.sps_pic_height_max_in_luma_samples > ctu {
+        Err("multiple CTU rows")
+    } else {
         Ok(())
     }
 }
@@ -129,7 +193,7 @@ impl DecodePath {
         au: &VvcAccessUnit<S>,
         batch: &VvcOutputBatch<T>,
         observe: bool,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<DecodePlan, DecodeError> {
         let entries = || {
             batch
                 .references
@@ -149,7 +213,14 @@ impl DecodePath {
                     .aps()
                     .iter()
                     .any(|n| n.header().nal_unit_type == VvcNaluType::SuffixApsNut);
-            if generated || suffix || observe {
+            // StreamDecoder cannot change the reference window. Only
+            // opt into the walker for a sequence it can safely retain.
+            let rpr = au
+                .config()
+                .sequence()
+                .prefix
+                .sps_ref_pic_resampling_enabled_flag;
+            if generated || suffix || ((rpr || observe) && walker_sequence(au.config()).is_ok()) {
                 Self::Walker
             } else {
                 Self::Stream
@@ -157,6 +228,11 @@ impl DecodePath {
         } else {
             previous.ok_or(DecodeError::MissingReference)?
         };
+        let mut plan = DecodePlan {
+            path,
+            shifts: Vec::new(),
+        };
+        let mut native = false;
         if !batch.skipped_rasl {
             for entry in entries().filter(|e| e.active) {
                 match entry.source {
@@ -168,15 +244,46 @@ impl DecodePath {
                     }
                 }
                 if path == Self::Walker {
-                    check_recovery_reference(entry)?;
+                    if let Some(shift) = check_walker_reference(entry)? {
+                        if !plan.shifts.contains(&shift) {
+                            if plan.shifts.len() == usize::from(MAX_DPB_PICTURES) {
+                                return Err(DecodeError::Limit);
+                            }
+                            plan.shifts.push(shift);
+                        }
+                    } else {
+                        native = true;
+                    }
                 }
             }
         }
-        Ok(path)
+        if !plan.shifts.is_empty() {
+            // The walker's wraparound and optical-flow gates apply to
+            // all active references. Never suppress a native entry's tools.
+            if au.config().sequence().subpictures.is_some()
+                || (native && !mixed_references_supported(au))
+            {
+                return Err(DecodeError::Unsupported("mixed or subpicture RPR"));
+            }
+            check_buffers(au.config(), &plan.shifts)?;
+        }
+        Ok(plan)
     }
 }
 
-fn check_recovery_reference<T>(entry: &VvcReferenceBinding<T>) -> Result<(), DecodeError> {
+fn mixed_references_supported<S>(au: &VvcAccessUnit<S>) -> bool {
+    let sps = au.config().sequence();
+    let ph = au.picture_header();
+    !au.config().picture().pps_ref_wraparound_enabled_flag
+        && (!sps.sps_bdof_enabled_flag || ph.ph_bdof_disabled_flag == Some(true))
+        && (!sps.sps_dmvr_enabled_flag || ph.ph_dmvr_disabled_flag == Some(true))
+        && (sps.sps_affine_prof_enabled_flag != Some(true)
+            || ph.ph_prof_disabled_flag == Some(true))
+}
+
+fn check_walker_reference<T>(
+    entry: &VvcReferenceBinding<T>,
+) -> Result<Option<ReferenceShift>, DecodeError> {
     match entry.target {
         VvcReferenceTarget::ShortTerm(_) => {}
         VvcReferenceTarget::LongTerm(_) | VvcReferenceTarget::LongTermLsb(_) => {
@@ -190,10 +297,27 @@ fn check_recovery_reference<T>(entry: &VvcReferenceBinding<T>) -> Result<(), Dec
             ));
         }
     }
-    if entry.scale.is_none_or(|s| s.constraints_active) {
-        return Err(DecodeError::Unsupported("GDR reference picture resampling"));
+    let Some(scale) = entry.scale else {
+        return Err(DecodeError::MissingReference);
+    };
+    if !scale.constraints_active {
+        return Ok(None);
     }
-    Ok(())
+    let (VvcReferenceSource::Picture { poc, .. }, Some([x, y])) =
+        (&entry.source, scale.translation)
+    else {
+        return Err(DecodeError::Unsupported("reference picture resampling"));
+    };
+    // The walker clips at the top/left of the supplied reference. A
+    // positive shift would need negative indices before that clipping.
+    if x > 0 || y > 0 || [x, y] == [0, 0] || [scale.x, scale.y] != [1 << 14; 2] {
+        return Err(DecodeError::Unsupported("reference picture resampling"));
+    }
+    Ok(Some(ReferenceShift {
+        poc: *poc,
+        left: x.unsigned_abs(),
+        top: y.unsigned_abs(),
+    }))
 }
 
 #[cfg(feature = "decode")]
@@ -425,12 +549,10 @@ impl Decoder {
             Backend::Stream(_) => DecodePath::Stream,
             Backend::Walker(_) => DecodePath::Walker,
         });
-        let observe = batch.reset
-            && self.block_budget.is_some_and(|budget| budget != 0)
-            && blocks::supports_sequence(config).is_ok();
-        let path = DecodePath::select(previous, au, &batch, observe)?;
+        let observe = self.block_budget.is_some_and(|budget| budget != 0);
+        let plan = DecodePath::select(previous, au, &batch, observe)?;
         if batch.reset {
-            match path {
+            match plan.path {
                 DecodePath::Walker => {
                     self.active = Some(Backend::Walker(recovery::Recovery::default()))
                 }
@@ -449,7 +571,7 @@ impl Decoder {
                 if batch.skipped_rasl {
                     return Ok(None);
                 }
-                let picture = recovery.decode(au, &batch, budget)?;
+                let picture = recovery.decode(au, &batch, &plan.shifts, budget)?;
                 return Picture::checked(picture, au, batch.poc).map(Some);
             }
         };
@@ -490,8 +612,10 @@ impl Decoder {
                     picture.blocks = Err(if budget == 0 {
                         BlockMapError::BudgetExceeded
                     } else {
-                        blocks::supports_sequence(config).err().unwrap_or(
-                            BlockMapError::Unsupported("stream backend selected at refresh"),
+                        BlockMapError::Unsupported(
+                            walker_sequence(config)
+                                .err()
+                                .unwrap_or("stream backend selected at refresh"),
                         )
                     });
                 }

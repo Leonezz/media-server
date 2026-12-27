@@ -21,9 +21,9 @@ use oxideav_h266::{
 };
 use wire_codec::ebsp::unescape_ebsp_to_rbsp;
 
-use super::{DecodeError, Reconstruction, Rect, backend, blocks::Capture};
+use super::{DecodeError, Reconstruction, Rect, ReferenceShift, backend, blocks::Capture};
 use crate::{
-    VvcAccessUnit, VvcConfig, VvcNaluType,
+    VvcAccessUnit, VvcChromaFormat, VvcConfig, VvcNaluType,
     access::VvcSliceType,
     output::{VvcOutputBatch, VvcReferenceBinding, VvcReferenceSource},
 };
@@ -44,18 +44,25 @@ impl Recovery {
         &mut self,
         entries: &[VvcReferenceBinding<()>],
         surface: &Surface,
+        adjusted: &[ReferencePicture],
     ) -> Result<Vec<ReferencePicture>> {
         entries
             .iter()
             .filter(|r| r.active)
             .map(|r| {
                 match r.source {
-                    VvcReferenceSource::Picture { poc, .. } => self
-                        .pictures
-                        .iter()
-                        .find(|p| p.poc == poc)
-                        .cloned()
-                        .ok_or(DecodeError::MissingReference),
+                    VvcReferenceSource::Picture { poc, .. } => {
+                        let pictures = if r.scale.is_some_and(|s| s.constraints_active) {
+                            adjusted
+                        } else {
+                            &self.pictures
+                        };
+                        pictures
+                            .iter()
+                            .find(|p| p.poc == poc)
+                            .cloned()
+                            .ok_or(DecodeError::MissingReference)
+                    }
                     VvcReferenceSource::Generated { poc } => {
                         // §8.3.4.2. All samples (including both chroma planes)
                         // are mid-level. None is the walker's all-intra motion
@@ -79,6 +86,7 @@ impl Recovery {
         &mut self,
         au: &VvcAccessUnit<T>,
         batch: &VvcOutputBatch<()>,
+        shifts: &[ReferenceShift],
         budget: Option<usize>,
     ) -> Result<Reconstruction> {
         // §8.3.3. All slices have the same retained set. Evict unused
@@ -101,7 +109,7 @@ impl Recovery {
                 pps.pps_pic_width_in_luma_samples,
                 pps.pps_pic_height_in_luma_samples,
             )
-            || surface.chroma != sps.sps_chroma_format_idc
+            || surface.chroma as u8 != sps.sps_chroma_format_idc
             || surface.depth != sps.bit_depth_y()
         {
             return Err(DecodeError::InconsistentPicture);
@@ -127,6 +135,28 @@ impl Recovery {
         .map_err(backend)?;
         walker.set_tile_scan(scan);
         configure_picture(&mut walker, &sps, &pps, &ph, &slices, &aps)?;
+        let mut adjusted = Vec::with_capacity(shifts.len());
+        if !shifts.is_empty() {
+            // §§8.5.1, 8.5.5.9, 8.5.6.1 and 8.5.6.3.1 disable these
+            // tools for scaled pictures. With native references in the
+            // same picture, preflight already required them to be off.
+            walker.set_ph_dmvr_disabled(true);
+            walker.set_ph_bdof_disabled(true);
+            walker.set_ph_prof_disabled(true);
+            set_ref_wraparound(0);
+            for shift in shifts {
+                let source = self
+                    .pictures
+                    .iter()
+                    .find(|p| p.poc == shift.poc)
+                    .ok_or(DecodeError::MissingReference)?;
+                adjusted.push(ReferencePicture {
+                    poc: source.poc,
+                    frame: Arc::new(surface.translated(&source.frame, *shift)?),
+                    motion_field: source.motion_field.clone(),
+                });
+            }
+        }
         let luma = first
             .sh_alf_aps_id_luma
             .iter()
@@ -156,8 +186,8 @@ impl Recovery {
             }
             configure_slice(&mut walker, &pps, &ph, sh, &filters)?;
             let [l0, l1] = &batch.references[i].lists;
-            walker.set_ref_pic_list_l0(self.list(l0, &surface)?);
-            walker.set_ref_pic_list_l1(self.list(l1, &surface)?);
+            walker.set_ref_pic_list_l0(self.list(l0, &surface, &adjusted)?);
+            walker.set_ref_pic_list_l1(self.list(l1, &surface, &adjusted)?);
             let col = au.slices()[i].collocated_reference(au.picture_header());
             walker.set_temporal_mvp(
                 batch.poc,
@@ -182,7 +212,7 @@ impl Recovery {
         }
         Ok(Reconstruction {
             poc: batch.poc,
-            chroma_format_idc: surface.chroma,
+            chroma_format_idc: surface.chroma as u8,
             bit_depth: surface.depth,
             frame,
             crop: (
@@ -200,7 +230,7 @@ struct Surface {
     width: u32,
     height: u32,
     depth: u32,
-    chroma: u8,
+    chroma: VvcChromaFormat,
     crop: Rect,
 }
 
@@ -213,7 +243,7 @@ impl Surface {
         Self {
             width,
             height,
-            chroma: sps.sps_chroma_format_idc as u8,
+            chroma: sps.sps_chroma_format_idc,
             depth: 8 + u32::from(sps.sample_format.expect("bound SPS").sps_bitdepth_minus8),
             crop: Rect {
                 x: x * left,
@@ -227,10 +257,60 @@ impl Surface {
         PictureBuffer::with_chroma_format_bd(
             self.width as usize,
             self.height as usize,
-            u32::from(self.chroma),
+            self.chroma as u32,
             seed,
             self.depth,
         )
+    }
+
+    // §8.5.6.3.1 (904)–(921). At unit scale each interpolation tap
+    // reads (x-left, y-top) with the original fractional phase. Prefix
+    // edge samples and retain the entire far edge, so that clipping to
+    // the expanded plane commutes with the translation. Do not shift
+    // motion vectors, previous DPB frames or collocated motion fields.
+    fn translated(&self, source: &PictureBuffer, shift: ReferenceShift) -> Result<PictureBuffer> {
+        let (sx, sy) = self.chroma.units();
+        if source.luma.width != self.width as usize
+            || source.luma.height != self.height as usize
+            || source.bit_depth() != self.depth
+            || !shift.left.is_multiple_of(sx)
+            || !shift.top.is_multiple_of(sy)
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        let (width, height) = shift.dimensions(self.width, self.height)?;
+        let mut picture = PictureBuffer::with_chroma_format_bd(
+            width as usize,
+            height as usize,
+            self.chroma as u32,
+            0,
+            self.depth,
+        );
+        for (i, (src, dst)) in [
+            (&source.luma, &mut picture.luma),
+            (&source.cb, &mut picture.cb),
+            (&source.cr, &mut picture.cr),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i != 0 && self.chroma == VvcChromaFormat::Monochrome {
+                break;
+            }
+            let (x, y) = if i == 0 { (1, 1) } else { (sx, sy) };
+            let left = (shift.left / x) as usize;
+            let top = (shift.top / y) as usize;
+            if (src.width, src.height) != (dst.width - left, dst.height - top) {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            for (y, row) in dst.samples.chunks_exact_mut(dst.stride).enumerate() {
+                let start = y.saturating_sub(top) * src.stride;
+                let line = &src.samples[start..start + src.width];
+                row[..left].fill(line[0]);
+                row[left..dst.width].copy_from_slice(line);
+            }
+        }
+        Ok(picture)
     }
 }
 
@@ -480,4 +560,79 @@ fn configure_slice(
         });
     }
     Ok(())
+}
+
+#[test]
+fn translated_references_preserve_every_edge_and_chroma_phase() {
+    use oxideav_h266::reconstruct::PicturePlane;
+
+    fn sample(p: &PicturePlane, x: i32, y: i32) -> u16 {
+        let col = x.clamp(0, p.width as i32 - 1) as usize;
+        let row = y.clamp(0, p.height as i32 - 1) as usize;
+        p.samples[row * p.stride + col]
+    }
+
+    for chroma in [
+        VvcChromaFormat::Monochrome,
+        VvcChromaFormat::Yuv420,
+        VvcChromaFormat::Yuv422,
+        VvcChromaFormat::Yuv444,
+    ] {
+        for depth in [8, 10, 12] {
+            let surface = Surface {
+                width: 16,
+                height: 8,
+                depth,
+                chroma,
+                crop: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 16,
+                    height: 8,
+                },
+            };
+            let (sx, sy) = chroma.units();
+            let shift = ReferenceShift {
+                poc: 1,
+                left: 3 * sx,
+                top: 2 * sy,
+            };
+            let mut source = surface.allocate(0);
+            for (i, plane) in [&mut source.luma, &mut source.cb, &mut source.cr]
+                .into_iter()
+                .enumerate()
+            {
+                for (j, value) in plane.samples.iter_mut().enumerate() {
+                    *value = (j + 37 * i) as u16;
+                }
+            }
+            let result = surface.translated(&source, shift).unwrap();
+            for (i, (src, dst)) in [
+                (&source.luma, &result.luma),
+                (&source.cb, &result.cb),
+                (&source.cr, &result.cr),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(dst.bit_depth, depth);
+                if i != 0 && chroma == VvcChromaFormat::Monochrome {
+                    assert!(dst.samples.iter().all(|v| *v == 1 << (depth - 1)));
+                    continue;
+                }
+                let (dx, dy) = if i == 0 {
+                    (shift.left as i32, shift.top as i32)
+                } else {
+                    (3, 2)
+                };
+                assert_eq!(dst.width, src.width + dx as usize);
+                assert_eq!(dst.height, src.height + dy as usize);
+                for y in -4..dst.height as i32 + 4 {
+                    for x in -4..dst.width as i32 + 4 {
+                        assert_eq!(sample(dst, x, y), sample(src, x - dx, y - dy));
+                    }
+                }
+            }
+        }
+    }
 }

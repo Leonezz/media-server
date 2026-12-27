@@ -12,40 +12,13 @@ use super::{
     Translation,
 };
 use crate::{
-    VvcAccessUnit, VvcConfig,
-    decode::{DecodeError, backend},
+    VvcAccessUnit,
+    decode::{DecodeError, backend, walker_sequence},
     output::VvcSliceReferences,
 };
 
-/// The backend exposes the single-tree CTU walk. Its row, tile, subpicture,
-/// ALF and global dual-tree dispatchers are private. Never skip any of their
-/// syntax or try to recover it by decoding the slice a second time.
-pub(in crate::decode) fn supports_sequence(config: &VvcConfig) -> Result<()> {
-    let seq = config.sequence();
-    let sps = &seq.prefix;
-    let ctu = 1 << (5 + sps.sps_log2_ctu_size_minus5);
-    let unsupported = if seq.sps_long_term_ref_pics_flag {
-        Some("long-term reference marking")
-    } else if seq.sps_inter_layer_prediction_enabled_flag == Some(true) {
-        Some("inter-layer prediction")
-    } else if seq.subpictures.is_some() {
-        Some("subpicture boundaries")
-    } else if sps
-        .sample_format
-        .is_some_and(|fmt| fmt.sps_entropy_coding_sync_enabled_flag)
-    {
-        Some("wavefront parallel processing")
-    } else if sps.sps_pic_height_max_in_luma_samples > ctu {
-        Some("multiple CTU rows")
-    } else {
-        None
-    };
-    match unsupported {
-        Some(reason) => Err(BlockMapError::Unsupported(reason)),
-        None => Ok(()),
-    }
-}
-
+/// The backend's tile, ALF and global dual-tree dispatchers are private.
+/// Never skip syntax or decode a slice a second time to recover it.
 fn prepare<T>(
     walker: &CtuWalker<'_, '_>,
     au: &VvcAccessUnit<T>,
@@ -57,7 +30,7 @@ fn prepare<T>(
         return Err(BlockMapError::BudgetExceeded);
     }
     let config = au.config();
-    supports_sequence(config)?;
+    walker_sequence(config).map_err(BlockMapError::Unsupported)?;
     let layout = walker.layout();
     let sh = walker.slice_header();
     if au.slices().len() != 1 || !walker.pps().pps_no_pic_partition_flag {

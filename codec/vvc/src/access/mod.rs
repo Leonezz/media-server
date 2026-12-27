@@ -33,6 +33,7 @@ pub use timing::{VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdSublayer, VvcTimingH
 mod slice;
 pub use slice::{VvcReferenceSelection, VvcSliceControls};
 mod sequence;
+pub(crate) use sequence::MAX_DPB_PICTURES;
 pub use sequence::{
     VvcChromaQpTable, VvcDpbParameters, VvcLadfInterval, VvcRefPicList, VvcReference,
     VvcSequenceHeader, VvcSpsRangeExtension,

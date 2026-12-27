@@ -6,7 +6,7 @@ use std::{fmt, sync::Arc};
 use crate::output::VvcReferenceSource;
 
 mod capture;
-pub(super) use capture::{Capture, supports_sequence};
+pub(super) use capture::Capture;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BlockMapError {

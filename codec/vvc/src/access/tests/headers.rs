@@ -474,7 +474,23 @@ fn reference_geometry_uses_inferred_windows_and_checks_resampling_ratios() {
             x: 1 << 14,
             y: 1 << 14,
             constraints_active: true,
+            translation: Some([2, -4]),
         }
+    );
+    assert_eq!(
+        shifted.reference_scale(base, true).unwrap().translation,
+        Some([-2, 4])
+    );
+    assert_eq!(
+        base.reference_scale(base, true).unwrap().translation,
+        Some([0, 0])
+    );
+    assert_eq!(
+        with_offsets([1, 0, 0, 0])
+            .reference_scale(base, true)
+            .unwrap()
+            .translation,
+        None
     );
     assert!(!base.collocated_compatible(shifted));
     let no_rpr = header(SpsNut, |w| {
@@ -535,6 +551,7 @@ fn reference_geometry_uses_inferred_windows_and_checks_resampling_ratios() {
     let sub = subpictures(false, false, 1);
     let sub = geometry(sub[0].clone(), sub[1].clone());
     assert!(sub.reference_scale(base, true).unwrap().constraints_active);
+    assert_eq!(sub.reference_scale(base, true).unwrap().translation, None);
     assert!(!sub.collocated_compatible(base));
 }
 

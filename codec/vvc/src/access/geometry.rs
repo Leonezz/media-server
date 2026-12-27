@@ -26,6 +26,10 @@ pub struct VvcReferenceScale {
     pub y: u32,
     /// The coded dimensions, any of the four offsets or subpicture count differ.
     pub constraints_active: bool,
+    /// For equal coded and scaling window sizes, the offset added to
+    /// motion-compensated coordinates in the reference picture (luma
+    /// samples). The reference origin is relative to the current origin.
+    pub translation: Option<[i32; 2]>,
 }
 
 impl VvcPictureParameters {
@@ -146,10 +150,29 @@ impl VvcReferenceGeometry {
             }
             scale[i] = (((r << 14) + (c >> 1)) / c) as u32;
         }
+        // §8.5.6.3.1 (904)–(921). Exact unity scaling preserves both
+        // fractional phases. A rounded Q14 ratio alone cannot prove that
+        // the two windows and coded extents have matching sizes.
+        let translation = if self.size == reference.size
+            && self.subpictures == reference.subpictures
+            && self.chroma == reference.chroma
+            && current == other
+        {
+            let (sw, sh) = self.chroma.units();
+            let x = (reference.offsets[0] - self.offsets[0]) * i64::from(sw);
+            let y = (reference.offsets[2] - self.offsets[2]) * i64::from(sh);
+            i32::try_from(x)
+                .ok()
+                .zip(i32::try_from(y).ok())
+                .map(|(x, y)| [x, y])
+        } else {
+            None
+        };
         Ok(VvcReferenceScale {
             x: scale[0],
             y: scale[1],
             constraints_active,
+            translation,
         })
     }
 }

@@ -9,7 +9,7 @@ use crate::{
 };
 use wire_codec::{BitCursor, ByteCursor, RbspByteCursor, StructSchema, WireInspect, WireSchema};
 
-const MAX_DPB_PICTURES: u8 = 16; // §A.4.2, Eq. (1595)
+pub(crate) const MAX_DPB_PICTURES: u8 = 16; // §A.4.2, Eq. (1595)
 const MAX_RPL_ENTRIES: u8 = MAX_DPB_PICTURES + 13; // §7.4.11
 const MAX_RPL_COUNT: u8 = 64;
 const MAX_VUI_BYTES: u32 = 1024;

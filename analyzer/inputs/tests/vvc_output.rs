@@ -521,10 +521,10 @@ fn vvc_rpr_keeps_each_scaled_reference_on_its_real_slice_and_rejects_incompatibl
     // Independent FFmpeg trace_headers vectors for PPS scaling offsets
     // [1,1,1,1] and [1,-1,0,0]. The latter translates a window without
     // changing the ratio. These edits exercise headers, not pixel decoding.
-    let scaled: &[u8] = &[
-        0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0xa4, 0x92, 0x90, 0x80, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88,
-    ];
-    for (pps, expected) in [(scaled, [15_872, 15_701]), (rpr::SHIFTED, [16_384, 16_384])] {
+    for (pps, expected) in [
+        (rpr::SCALED, [15_872, 15_701]),
+        (rpr::SHIFTED, [16_384, 16_384]),
+    ] {
         for tmvp in [false, true] {
             let mut tail = VTM[371..].to_vec();
             if !tmvp {
@@ -562,8 +562,42 @@ fn vvc_rpr_keeps_each_scaled_reference_on_its_real_slice_and_rejects_incompatibl
 }
 
 #[test]
+fn only_supported_translations_are_previewable_after_an_idr() {
+    for pps in [rpr::SHIFTED, rpr::SCALED, rpr::REVERSE] {
+        let s = raw(rpr::idr(pps));
+        let index = assemblies(&s).unwrap();
+        let frames = index.frames();
+        assert_eq!(frames.len(), 2);
+        let (first, last) = (&frames[0], &frames[1]);
+        let refs = s.picture_references(last.record).unwrap();
+        let binding = &index.vvc_resampled_references(refs.slices[0].sub_unit_id)[0];
+        assert_eq!((binding.poc, binding.frame), (0, Some(first.record)));
+        assert!(binding.active);
+        let supported = pps == rpr::SHIFTED;
+        assert_eq!(last.reconstruction_supported, supported);
+        assert_eq!(
+            record_preview_compatible(&s, s.frame(last.record).unwrap()),
+            supported
+        );
+        assert_eq!(
+            s.reference_lists(last.record)
+                .unwrap()
+                .replay_start(&s, last.record),
+            supported.then_some(first.record)
+        );
+    }
+}
+
+#[test]
 fn cold_gdr_keeps_real_rpr_evidence_without_advertising_an_unavailable_replay() {
-    for pps in [None, Some(rpr::SHIFTED)] {
+    for (pps, translation, supported) in [
+        (None, None, true),
+        (Some(rpr::SHIFTED), Some([-2, 0]), true),
+        (Some(rpr::VERTICAL), Some([0, -2]), true),
+        (Some(rpr::BOTH), Some([-6, -4]), true),
+        (Some(rpr::REVERSE), Some([2, 0]), false),
+        (Some(rpr::SCALED), None, false),
+    ] {
         let s = raw(rpr::gdr(pps));
         let index = assemblies(&s).unwrap();
         let frames = index.frames();
@@ -581,10 +615,16 @@ fn cold_gdr_keeps_real_rpr_evidence_without_advertising_an_unavailable_replay() 
             assert_eq!(active.clone().next().is_some(), scaled);
             for entry in active {
                 assert!(entry.scale.constraints_active);
-                assert_eq!((entry.scale.x, entry.scale.y), (16_384, 16_384));
+                let ratios = if translation.is_some() {
+                    (16_384, 16_384)
+                } else {
+                    (16_913, 17_096)
+                };
+                assert_eq!((entry.scale.x, entry.scale.y), ratios);
+                assert_eq!(entry.scale.translation, translation);
                 assert_eq!(entry.frame, Some(frames[entry.poc as usize - 5].record));
             }
-            let expected = (!scaled).then_some(frames[0].record);
+            let expected = (!scaled || supported).then_some(frames[0].record);
             assert_eq!(
                 s.reference_lists(frame.record)
                     .unwrap()
@@ -598,5 +638,29 @@ fn cold_gdr_keeps_real_rpr_evidence_without_advertising_an_unavailable_replay() 
                 visible
             );
         }
+    }
+    for (bytes, translated, supported) in [
+        (rpr::following(None), 3, false),
+        (rpr::mixed_without_prof(), 3, true),
+        (rpr::following(Some(rpr::BOTH)), 4, true),
+    ] {
+        let s = raw(bytes);
+        let index = assemblies(&s).unwrap();
+        let frames = index.frames();
+        assert_eq!(frames.len(), 8);
+        assert_eq!(s.presentation().displays().len(), 4);
+        assert!(frames[6].reconstruction_supported);
+        let last = &frames[7];
+        let refs = s.picture_references(last.record).unwrap();
+        assert_eq!(refs.poc, 12);
+        let scales = index.vvc_resampled_references(refs.slices[0].sub_unit_id);
+        assert_eq!(scales.iter().filter(|r| r.active).count(), translated);
+        assert_eq!(last.reconstruction_supported, supported);
+        assert_eq!(
+            s.reference_lists(last.record)
+                .unwrap()
+                .replay_start(&s, last.record),
+            supported.then_some(frames[0].record)
+        );
     }
 }

@@ -191,7 +191,7 @@ fn gdr_generates_short_term_samples_only_on_a_valid_recovery_path() {
         .constraints_active = true;
     assert!(matches!(
         check(&batch),
-        Err(DecodeError::Unsupported("GDR reference picture resampling"))
+        Err(DecodeError::Unsupported("reference picture resampling"))
     ));
     batch.references[0].lists[0][0]
         .scale
@@ -225,17 +225,48 @@ const GDR_POC: &[i32] = &[5, 6, 7, 8, 9, 10, 11];
 
 #[test]
 fn real_references_still_use_the_cold_gdr_walker_after_recovery() {
-    for pps in [None, Some(rpr::SHIFTED)] {
+    // VTM 24.0 POC 11, full native yuv420p10le planes with TMVP off.
+    for (pps, expected) in [
+        (
+            None,
+            Some("f2023c8713c89d968f71f2b9be0e34d15d8d84bf55b8b32560c05d9dabbadff2"),
+        ),
+        (
+            Some(rpr::SHIFTED),
+            Some("5ad0db0d3314561cc9e5a44ffe8fe5e523d7957da766eba9964857bda3edf365"),
+        ),
+        (
+            Some(rpr::VERTICAL),
+            Some("ec73f77136ab850a6221f057d0f9bd0ba71bbd74fa70d78d24ad57149ec0522d"),
+        ),
+        (
+            Some(rpr::BOTH),
+            Some("2909026620078dce9f232ab21da69ddfb7f0e367b8ef1bfefed7f2bcfa5636bb"),
+        ),
+        (Some(rpr::SCALED), None),
+        (Some(rpr::REVERSE), None),
+    ] {
         let mut order = VvcOutputOrder::default();
         let mut support = DecodeSupport::default();
         let mut plain = Decoder::default();
         let mut observed = Decoder::with_block_maps(128 * 1024);
         for au in assemble(&rpr::gdr(pps)) {
             let batch = order.observe(&au, ()).unwrap();
+            if batch.poc == 11 && pps == Some(rpr::SHIFTED) {
+                let mut oversize = batch.clone();
+                for entry in &mut oversize.references[0].lists[0] {
+                    entry.scale.as_mut().unwrap().translation = Some([i32::MIN, 0]);
+                }
+                let mut probe = support;
+                assert!(matches!(
+                    probe.advance(&au, &oversize),
+                    Err(DecodeError::Limit)
+                ));
+            }
             let eligibility = support.advance(&au, &batch);
             let a = plain.decode(&au);
             let b = observed.decode(&au);
-            if batch.poc == 11 && pps.is_some() {
+            if batch.poc == 11 && expected.is_none() {
                 assert!(batch.references[0].lists[0].iter().any(|r| {
                     r.active
                         && matches!(r.source, VvcReferenceSource::Picture { .. })
@@ -243,12 +274,12 @@ fn real_references_still_use_the_cold_gdr_walker_after_recovery() {
                 }));
                 assert!(matches!(
                     eligibility,
-                    Err(DecodeError::Unsupported("GDR reference picture resampling"))
+                    Err(DecodeError::Unsupported("reference picture resampling"))
                 ));
                 for result in [a, b] {
                     assert!(matches!(
                         result,
-                        Err(DecodeError::Unsupported("GDR reference picture resampling"))
+                        Err(DecodeError::Unsupported("reference picture resampling"))
                     ));
                 }
                 // A failed picture breaks subsequent replay, even for a
@@ -276,17 +307,7 @@ fn real_references_still_use_the_cold_gdr_walker_after_recovery() {
                 assert!(a.rows(c).eq(b.rows(c)));
             }
             if batch.poc == 11 {
-                // VTM 24.0, last 128x96 yuv420p10le frame, with TMVP off.
-                let mut sum = Sha256::new();
-                for c in 0..3 {
-                    for &v in a.rows(c).flatten() {
-                        sum.update(v.to_le_bytes());
-                    }
-                }
-                assert_eq!(
-                    format!("{:x}", sum.finalize()),
-                    "f2023c8713c89d968f71f2b9be0e34d15d8d84bf55b8b32560c05d9dabbadff2"
-                );
+                assert_eq!(native_sha256(&a), expected.unwrap());
             }
         }
         let idr = &assemble(VTM)[0];
@@ -294,6 +315,131 @@ fn real_references_still_use_the_cold_gdr_walker_after_recovery() {
         support.advance(idr, &batch).unwrap();
         assert!(plain.decode(idr).unwrap().is_some());
         assert!(observed.decode(idr).unwrap().is_some());
+    }
+}
+
+fn native_sha256(picture: &Picture) -> String {
+    let mut sum = Sha256::new();
+    for c in 0..3 {
+        for &v in picture.rows(c).flatten() {
+            sum.update(v.to_le_bytes());
+        }
+    }
+    format!("{:x}", sum.finalize())
+}
+
+#[test]
+fn translated_references_are_selected_before_the_first_observation_request() {
+    use codec_vvc::decode::{BlockMapError, InterMotion, Translation};
+
+    for pps in [rpr::SHIFTED, rpr::SCALED, rpr::REVERSE] {
+        let pictures = assemble(&rpr::idr(pps));
+        let [idr, inter] = &pictures[..] else {
+            panic!()
+        };
+        let mut order = VvcOutputOrder::default();
+        let mut support = DecodeSupport::default();
+        support
+            .advance(idr, &order.observe(idr, ()).unwrap())
+            .unwrap();
+        let available = support.advance(inter, &order.observe(inter, ()).unwrap());
+        assert_eq!(available.is_ok(), pps == rpr::SHIFTED);
+        for (mut decoder, map_error) in [
+            (Decoder::default(), Some(BlockMapError::Disabled)),
+            (
+                Decoder::with_block_maps(0),
+                Some(BlockMapError::BudgetExceeded),
+            ),
+            (Decoder::with_block_maps(128 * 1024), None),
+        ] {
+            decoder.decode_without_block_map(idr).unwrap().unwrap();
+            let result = decoder.decode(inter);
+            if pps == rpr::SHIFTED {
+                // VTM 24.0, POC 1, yuv420p10le.
+                let picture = result.unwrap().unwrap();
+                assert_eq!(
+                    native_sha256(&picture),
+                    "8258f2af716ecd4e146ceebea394614c00c2d7a38007f46d4beccf10f829f9b6"
+                );
+                if let Some(error) = map_error {
+                    assert_eq!(picture.block_map(), Err(error));
+                } else {
+                    // VTM D_BLOCK_STATISTICS_ALL. The window shift changes
+                    // sample fetches, never the decoded MotionBufL0 value.
+                    let first = picture.block_map().unwrap().at(0, 0).unwrap();
+                    assert_eq!(
+                        first.motion,
+                        InterMotion::Translational([
+                            Some(Translation {
+                                ref_idx: 0,
+                                reference: VvcReferenceSource::Picture { id: (), poc: 0 },
+                                dx_16: 256,
+                                dy_16: 0,
+                            }),
+                            None
+                        ])
+                    );
+                }
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(DecodeError::Unsupported("reference picture resampling"))
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_views_preserve_the_dpb_and_original_picture_samples() {
+    let frames = assemble(&rpr::following(Some(rpr::BOTH)));
+    let mut decoder = Decoder::with_block_maps(128 * 1024);
+    let mut pictures = Vec::new();
+    for au in &frames {
+        pictures.push(decoder.decode(au).unwrap().unwrap());
+    }
+    assert_eq!(pictures.len(), 8);
+    // VTM 24.0. POC 12 needs a different translation for POC 11
+    // than for the still-active pictures that preceded the first shift.
+    assert_eq!(
+        native_sha256(&pictures[7]),
+        "e4b28dcd24aba5872d6a264c9554a7f62f84710e708d382a6938296cf63c2e50"
+    );
+    assert_eq!(
+        native_sha256(&pictures[6]),
+        "5ad0db0d3314561cc9e5a44ffe8fe5e523d7957da766eba9964857bda3edf365"
+    );
+    assert!(pictures[5].hash_checks().eq([HashCheck::Compared {
+        method: HashMethod::Md5,
+        y: true,
+        chroma: Some([true, true]),
+    }]));
+    for (bytes, prof_disabled) in [
+        (rpr::mixed_without_prof(), true),
+        (rpr::following(None), false),
+    ] {
+        let frames = assemble(&bytes);
+        let (last, prefix) = frames.split_last().unwrap();
+        for au in prefix {
+            decoder.decode_without_block_map(au).unwrap().unwrap();
+        }
+        assert_eq!(last.picture_header().ph_pic_order_cnt_lsb, 12);
+        assert_eq!(
+            last.picture_header().ph_prof_disabled_flag,
+            Some(prof_disabled)
+        );
+        let result = decoder.decode(last);
+        if prof_disabled {
+            assert_eq!(
+                native_sha256(&result.unwrap().unwrap()),
+                "3bfaacfe156e3c3f979dc5183ef41ea08e92e4d76305f70f7c0129feeaa20eb2"
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(DecodeError::Unsupported("mixed or subpicture RPR"))
+            ));
+        }
     }
 }
 
