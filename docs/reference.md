@@ -559,6 +559,8 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 - [AAC-ELD](../codec/aac/src/raw_data_block/low_delay.rs)　支持 AOT 39 的基础配置，采样率、帧长和声道配置范围与 AAC-LD 相同。单声道元素从增益开始，声道对从共享频带和中侧声道掩码开始。非对称窗合成保留前三个包的重叠贡献，定位与导出使用文件实际标明的首尾裁剪量。带低延迟 SBR、ELD 配置扩展或错误恢复工具的轨道仍可查看配置，解码时会报告具体限制。
 
+- [ELD 配置扩展](../codec/aac/src/mpeg4_configuration/eld_specific_config/mod.rs)　探查按编码元素读取 LD-SBR 头，按单倍或双倍时钟计算输出采样率，区分核心声道和低延迟 MPEG Surround（LD-MPS）声明的输出声道。ELDv2 的 2-1-2 树可将 24 kHz 单声道核心标为 48 kHz 双声道输出。树类型未知或与下混声道、采样率不符时，输出声道数留空。配置树可查看空间参数与降采样信息。预览和采样查询分别用 `aac.eld_ld_sbr`、`aac.eld_ld_mps` 标明尚未支持的合成步骤。
+
 - [MP3](../analyzer/decode/src/mp3.rs) 与 [AC-3](../analyzer/decode/src/ac3.rs)　支持音频解码、单元检查与试听。MP3 解码会回查前序帧借用的字节，AC-3 可将 `dac3` 配置与同步帧对照。
 
 - [E-AC-3](../analyzer/decode/src/ac3/enhanced.rs)　支持 MP4 的 `ec-3` 和 `dec3`、Matroska 的 `A_EAC3` 以及 `.ec3` / `.eac3` 裸流。按同步帧累加实际块数，检查附加子流，解码独立子流 0。依赖子流、其他节目和对象音频不参与 PCM 合成。遇到尚未支持的增强耦合、频谱扩展、自适应混合变换或瞬态处理时，会报告解码限制。

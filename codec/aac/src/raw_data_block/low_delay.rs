@@ -17,6 +17,9 @@ use crate::errors::{AACCodecError, AACCodecResult};
 pub(super) fn layout(
     asc: &AudioSpecificConfig,
 ) -> Result<(LowDelayProfile, u8), AacCoreConfigError> {
+    if asc.signals_outer_extension() {
+        return Err(AacCoreConfigError::Profile);
+    }
     let profile = match (asc.audio_object_type, &asc.specific_config) {
         (AudioObjectType::ERAACLD, SpecificConfig::Ga(ga)) => {
             if ga.depends_on_core_coder {
@@ -39,9 +42,6 @@ pub(super) fn layout(
             {
                 return Err(AacCoreConfigError::ErrorProtection);
             }
-            if eld.ld_sbr.is_some() || !eld.eld_ext_data.is_empty() {
-                return Err(AacCoreConfigError::EldExtension);
-            }
             LowDelayProfile::Eld
         }
         _ => return Err(AacCoreConfigError::Profile),
@@ -49,8 +49,16 @@ pub(super) fn layout(
     if asc.ep_config.as_ref().map(|e| e.ep_config) != Some(0) {
         return Err(AacCoreConfigError::ErrorProtection);
     }
-    if asc.sbr_frequency().is_some() || asc.signals_ps() == Some(true) {
-        return Err(AacCoreConfigError::Profile);
+    if let SpecificConfig::ELD(eld) = &asc.specific_config {
+        if eld.spatial().is_some() {
+            return Err(AacCoreConfigError::LowDelaySurround);
+        }
+        if !eld.eld_ext_data.is_empty() {
+            return Err(AacCoreConfigError::EldExtension);
+        }
+        if eld.ld_sbr.is_some() {
+            return Err(AacCoreConfigError::LowDelaySbr);
+        }
     }
     let layout = asc.channel_configuration;
     if !matches!(layout, 1..=7 | 11 | 12) {

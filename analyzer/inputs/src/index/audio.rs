@@ -15,17 +15,12 @@ pub(super) fn asc_duration(source: &crate::ByteSource, header: &crate::MediaFram
 
 /// Preserve independently readable metadata even for an unsupported profile.
 pub(crate) fn aac_output(asc: &AudioSpecificConfig) -> (Option<u32>, Option<u16>) {
-    match codec_common::audio::AudioFormat::try_from(asc) {
-        Ok(format) => (
-            Some(format.sample_rate.as_hz()),
-            Some(format.channels.count().into()),
-        ),
-        Err(_) => (
-            asc.sampling_frequency
-                .or_else(|| asc.sampling_frequency_index.get_sampling_frequency()),
-            asc.core_channels().map(u16::from),
-        ),
-    }
+    // Each property may be known without the other. In particular a
+    // downmix count cannot stand in for an unknown spatial output.
+    (
+        asc.output_sample_rate(),
+        asc.output_channels().map(u16::from),
+    )
 }
 
 pub(crate) fn configured_duration(asc: &AudioSpecificConfig) -> Option<u64> {

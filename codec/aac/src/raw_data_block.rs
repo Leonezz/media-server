@@ -61,7 +61,11 @@ pub enum AacCoreConfigError {
     CoreCoder,
     #[error("unsupported AAC error protection or resilience tools")]
     ErrorProtection,
-    #[error("unsupported AAC-ELD extension or low-delay SBR")]
+    #[error("unsupported AAC-ELD low-delay SBR")]
+    LowDelaySbr,
+    #[error("unsupported AAC-ELD low-delay MPEG Surround")]
+    LowDelaySurround,
+    #[error("unsupported AAC-ELD configuration extension")]
     EldExtension,
 }
 
@@ -74,6 +78,8 @@ impl Diagnostic for AacCoreConfigError {
             Self::SampleRate => reason!("aac.lc_sample_rate"),
             Self::CoreCoder => reason!("aac.lc_core_coder"),
             Self::ErrorProtection => reason!("aac.error_protection"),
+            Self::LowDelaySbr => reason!("aac.eld_ld_sbr"),
+            Self::LowDelaySurround => reason!("aac.eld_ld_mps"),
             Self::EldExtension => reason!("aac.eld_extension"),
         })
     }
