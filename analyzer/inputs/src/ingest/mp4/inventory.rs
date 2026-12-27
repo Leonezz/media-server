@@ -249,6 +249,32 @@ fn media_track(
     }
 }
 
+/// Only a complete file scan can rule out fragments after this moov.
+/// A captured box may lack a position without being the end of a file.
+#[derive(Clone, Copy)]
+enum BoxInput<'a> {
+    Capture(Option<Mp4BoxPosition>),
+    File { following: &'a [Mp4BoxLocation] },
+}
+impl BoxInput<'_> {
+    fn position(self) -> Option<Mp4BoxPosition> {
+        match self {
+            Self::Capture(position) => position,
+            Self::File { .. } => None,
+        }
+    }
+
+    fn proves_flat_end(self) -> bool {
+        let Self::File { following } = self else {
+            return false;
+        };
+        !following
+            .iter()
+            .take_while(|b| b.box_type != FourCC::MOOV)
+            .any(|b| b.box_type == FourCC::MOOF)
+    }
+}
+
 #[derive(Default)]
 pub struct Mp4Stream {
     indexer: Mp4Indexer,
@@ -276,8 +302,9 @@ impl Mp4Stream {
         bytes: &ByteSource,
         init: PacketId,
         payload: Bytes,
-        epoch: Option<u64>,
+        input: BoxInput<'_>,
     ) -> AnalyzerResult<()> {
+        let epoch = input.position().and_then(|p| p.epoch);
         self.finish(draft);
         *self = Self {
             epoch,
@@ -293,6 +320,7 @@ impl Mp4Stream {
         };
         self.init = Some(init);
         let movie = inventory.movie;
+        let complete_table = !movie.has_mvex() && input.proves_flat_end();
         let metadata = inventory_moov_tracks(&movie);
         let first_track = draft.tracks.len();
         let mut supported = false;
@@ -572,7 +600,7 @@ impl Mp4Stream {
                         // Only a complete, single-description table identifies
                         // the physical end of one FLAC stream. Do this before
                         // filtering edits, missing mdat ranges or capture gaps.
-                        if !movie.has_mvex()
+                        if complete_table
                             && let [desc] = draft.container_configs.mp4.descriptions[&id].as_ref()
                             && desc.flac_config().is_some()
                             && let Some(last) = samples.last()
@@ -727,6 +755,18 @@ impl Mp4Stream {
         position: Option<Mp4BoxPosition>,
         observer: &mut dyn IndexObserver,
     ) -> AnalyzerResult<()> {
+        self.index(draft, bytes, packet, BoxInput::Capture(position), observer)
+    }
+
+    fn index(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &ByteSource,
+        packet: PacketId,
+        input: BoxInput<'_>,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<()> {
+        let position = input.position();
         let range = draft.packets[packet.0 as usize].byte_range.clone();
         // Even an mdat spanning many HTTP chunks needs only a box
         // header here. Each actual sample is sliced independently.
@@ -788,7 +828,7 @@ impl Mp4Stream {
         }
         let payload = || bytes.slice_bytes(range.start + header.header_size as usize..range.end);
         match header.box_type {
-            FourCC::MOOV => self.open(draft, bytes, packet, payload()?, epoch)?,
+            FourCC::MOOV => self.open(draft, bytes, packet, payload()?, input)?,
             FourCC::MOOF => {
                 self.finish(draft);
                 let Some(init) = self.init else {
@@ -830,14 +870,9 @@ impl Mp4Stream {
                             }
                         }
                         for (source, count) in index.declared_counts {
-                            let Some(track) = self.indexer.tracks.get_mut(&(init, source)) else {
-                                continue;
-                            };
-                            // Even a moof without a preceding mvex has no
-                            // claim on the end proof from the flat table.
-                            track.flac.begin_fragments();
-                            if let Some(info) =
-                                draft.tracks[track.id.0 as usize].container_info.as_mut()
+                            if let Some(track) = self.indexer.tracks.get(&(init, source))
+                                && let Some(info) =
+                                    draft.tracks[track.id.0 as usize].container_info.as_mut()
                             {
                                 let total = info.declared_sample_count.get_or_insert(0);
                                 *total = total.saturating_add(count);
@@ -1310,7 +1345,15 @@ pub(super) fn index_file(
         ..Default::default()
     };
     if let Some(init) = first_init {
-        input.index_box(draft, bytes, init, None, observer)?;
+        input.index(
+            draft,
+            bytes,
+            init,
+            BoxInput::File {
+                following: &boxes[init.0 as usize + 1..],
+            },
+            observer,
+        )?;
     }
     let first_orphan = first_init.and_then(|init| {
         boxes[..init.0 as usize]
@@ -1337,7 +1380,15 @@ pub(super) fn index_file(
                 || (loc.box_type == FourCC::MDAT && first_orphan.is_none_or(|orphan| i < orphan))
         }) && matches!(loc.box_type, FourCC::MOOV | FourCC::MOOF | FourCC::MDAT)
         {
-            input.index_box(draft, bytes, packet, None, observer)?;
+            input.index(
+                draft,
+                bytes,
+                packet,
+                BoxInput::File {
+                    following: &boxes[i + 1..],
+                },
+                observer,
+            )?;
         } else {
             // The scan already established the extent. Do not give a
             // leading ftyp (or a standalone segment) a future init.

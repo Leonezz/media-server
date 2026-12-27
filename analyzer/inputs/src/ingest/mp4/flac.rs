@@ -148,9 +148,7 @@ impl Sequence {
     pub(super) fn flat_tail(&mut self, last: SampleClock) {
         self.flat_tail = Some(last);
     }
-    pub(super) fn begin_fragments(&mut self) {
-        self.flat_tail = None;
-    }
+
     pub(super) fn interrupt(&mut self) {
         self.next = None;
     }
@@ -187,7 +185,8 @@ impl Sequence {
         };
         // A short block without a known end cannot be played yet. Validate
         // all other constraints, including its native number and byte bounds.
-        let unconfirmed = boundary.is_none() && block < *info.block_sizes().start();
+        let short = block < *info.block_sizes().start();
+        let unconfirmed = boundary.is_none() && short;
         let boundary = boundary.unwrap_or(if unconfirmed {
             FrameBoundary::Last
         } else {
@@ -209,13 +208,12 @@ impl Sequence {
             }
             _ => {}
         }
-        if unconfirmed {
-            self.next = Some(Continuation::AfterShortBlock(span.end));
-            Ok(None)
+        self.next = Some(if short {
+            Continuation::AfterShortBlock(span.end)
         } else {
-            self.next = Some(Continuation::Next(span.end));
-            Ok(Some(FlacSample { span, boundary }))
-        }
+            Continuation::Next(span.end)
+        });
+        Ok((!unconfirmed).then_some(FlacSample { span, boundary }))
     }
 }
 

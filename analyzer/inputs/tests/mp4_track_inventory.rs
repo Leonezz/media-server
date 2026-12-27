@@ -1357,6 +1357,10 @@ mod flac {
             let s = open(bytes.into());
             let ids = s.track_frames(TRACK);
             assert_eq!(ids.len(), 4, "{:?}", s.diagnostics);
+            let first = s.mp4_flac_sample(ids[1]).expect("flat prefix");
+            assert_eq!(first.samples(), 0..65);
+            assert_eq!(first.boundary(), codec_flac::FrameBoundary::Interior);
+            assert_eq!(s.mp4_record(ids[1]).unwrap().audible_samples, Some(0..65));
             assert_eq!(s.mp4_flac_sample(ids[2]).unwrap().samples(), 65..130);
             assert!(
                 !s.frame(ids[3]).unwrap().is_corrupted,
@@ -1368,6 +1372,23 @@ mod flac {
                 (total != 0).then_some(130..144)
             );
         }
+    }
+
+    #[test]
+    fn fragments_of_a_later_initialization_do_not_invalidate_a_flat_end() {
+        let mut data = file(
+            stream_info(0),
+            &[(FRAME, 65), (NEXT, 65), (SHORT, 14)],
+            |_| {},
+        )
+        .to_vec();
+        data.extend(audio_fragment(aac_entry(2, &[0x11, 0x90])));
+        let s = open(data.into());
+        let ids = s.track_frames(TRACK);
+        let last = s.mp4_flac_sample(ids[3]).unwrap();
+        assert_eq!(last.samples(), 130..144);
+        assert_eq!(last.boundary(), codec_flac::FrameBoundary::Last);
+        assert_eq!(s.indexed_samples(TrackId(1)), 1);
     }
 
     #[test]
@@ -1464,6 +1485,45 @@ mod flac {
         );
         assert!(s.frame(ids[2]).unwrap().is_corrupted);
         assert!(s.mp4_flac_sample(ids[2]).is_none());
+    }
+
+    #[test]
+    fn streaming_without_mvex_cannot_assume_the_flat_table_ends_the_stream() {
+        use analyzer_inputs::{
+            ByteSource,
+            ingest::{
+                IngestDraft,
+                mp4::{Mp4Stream, push_box},
+            },
+        };
+        let mut metadata = stream_info(0);
+        metadata[5] = 64; // variable block sizes 64..=65
+        let short = packet(SHORT, |p| {
+            p[1] = 0xf9;
+            p[4] = 0;
+        });
+        let next = packet(FRAME, |p| {
+            p[1] = 0xf9;
+            p[4] = 14;
+        });
+        let mut bytes = file(metadata, &[(&short, 14)], |_| {}).to_vec();
+        append_fragment(&mut bytes, 1, 14, &next, 65);
+        let bytes = Bytes::from(bytes);
+        let mut draft = IngestDraft::default();
+        let mut input = Mp4Stream::default();
+        let mut start = 0;
+        for b in mp4_formats::header::parse_child_boxes(bytes.clone()).unwrap() {
+            let end = start + b.header.total_size().unwrap() as usize;
+            let p = push_box(&mut draft, *b.header.box_type.as_bytes(), start..end, 0);
+            let source = ByteSource::from_bytes("capture", bytes.slice(..end));
+            input
+                .index_box(&mut draft, &source, p, None, &mut ())
+                .unwrap();
+            start = end;
+        }
+        assert_eq!(draft.frames.len(), 3);
+        assert!(!draft.frames[1].is_corrupted);
+        assert!(draft.frames[2].is_corrupted);
     }
 
     #[test]
