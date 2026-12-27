@@ -631,6 +631,7 @@ pub fn spawn_protocol_pull_source(
                 let tls = build_tls_config(&cfg.global)?;
                 let mut onvif_cfg = onvif_client::OnvifClientConfig::new(url);
                 onvif_cfg.connect_timeout = cfg.global.connect_timeout;
+                onvif_cfg.soap_timeout = cfg.global.idle_timeout;
                 onvif_cfg.tls = tls.clone();
                 if let Some(basic) = &cfg.global.basic
                     && let Some((u, p)) = basic.split_once(':')
@@ -640,9 +641,8 @@ pub fn spawn_protocol_pull_source(
                 }
                 let mut onvif =
                     onvif_client::OnvifClient::<DefaultHttpBackend>::try_new(onvif_cfg)?
-                        .with_tap(tap.clone());
+                        .with_tap(tap);
                 let rtsp_url = onvif.resolve_rtsp_uri(None).await?;
-                let target = rtsp_client::url::RtspTargetUrl::parse(rtsp_url.as_str())?;
                 let mut client_cfg = RtspClientConfig {
                     session,
                     connect_timeout: cfg.global.connect_timeout,
@@ -661,9 +661,7 @@ pub fn spawn_protocol_pull_source(
                     ClientControl::Stop,
                 );
                 let report = onvif
-                    .build_rtsp_client(client_cfg)
-                    .with_tap(tap)
-                    .pull_target(target, &mut sink, Some(&mut ctrl_rx))
+                    .pull_rtsp(&rtsp_url, client_cfg, &mut sink, Some(&mut ctrl_rx))
                     .await?;
                 Ok(SourceReport {
                     kind: "onvif".into(),

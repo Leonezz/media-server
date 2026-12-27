@@ -238,6 +238,7 @@ mod tests {
 
     #[test]
     fn srt_url_parser_validates_and_redacts() {
+        assert_eq!(SrtTargetUrl::parse("srt://[::1]:9000").unwrap().host, "::1");
         let u = SrtTargetUrl::parse(
             "srt://127.0.0.1:9000?mode=caller&streamid=#!::r=live/cam,m=publish&passphrase=TOP_SECRET_123&pbkeylen=32&latency=200",
         )

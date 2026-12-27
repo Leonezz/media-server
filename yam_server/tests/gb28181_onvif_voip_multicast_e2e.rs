@@ -278,6 +278,7 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
     .await
     .unwrap();
     assert!(got_video);
+    let first_publication = sub.publication().clone();
     sub.close().await.unwrap();
 
     // Pull via RTSP, HTTP-fMP4, HLS/CMAF, and WHEP.
@@ -353,6 +354,26 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
         .invite_live(device_id, channel_id, Some(transport))
         .await
         .unwrap();
+    let mut renewed = tx
+        .subscribe(stream_center::events::SubscribeRequest::current(
+            stream_center::stream_source::PlayProtocol::RTSP,
+            stream_id,
+            stream_types::PlaybackOptions::default(),
+        ))
+        .await
+        .unwrap();
+    assert_ne!(renewed.publication(), &first_publication);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = renewed.recv().await.unwrap() {
+            if frame.is_video_key_frame() {
+                return;
+            }
+        }
+        panic!("replacement publication closed before delivering a keyframe");
+    })
+    .await
+    .expect("the re-invited device must keep sending video");
+    renewed.close().await.unwrap();
     ctrl.stop_live(re_info.call_id).await.unwrap();
 
     sender_stop.cancel();
@@ -1331,9 +1352,10 @@ async fn onvif_ws_discovery_soap_ws_security_ssrf_guard_ptz_and_rtsp_pull() {
     assert_eq!(*ptz_calls.lock().unwrap(), vec!["ContinuousMove", "Stop"]);
 
     let (mut sink, mut rx) = frame_channel(16);
-    let rtsp_client = client.build_rtsp_client(RtspClientConfig::default());
     let pull = tokio::spawn(async move {
-        let _ = rtsp_client.pull(rtsp_uri.as_str(), &mut sink, None).await;
+        let _ = client
+            .pull_rtsp(&rtsp_uri, RtspClientConfig::default(), &mut sink, None)
+            .await;
     });
     let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
