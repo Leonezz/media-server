@@ -369,7 +369,10 @@ configuration. A citation alone says nothing about which checks ran.
   capability limits for in-band headers (`au02` / `au2C`). Keep configuration
   offsets separate from sample offsets. An implicit display uses the producing
   sample's composition time. [MP4 clip export](inputs/src/export/mp4.rs)
-  rejects AV2 descriptions even when the streaming adapter can mux the track.
+  preserves each validated description and reuses the original sample bytes.
+  The first video sample and a transition to a different declaration must
+  both be closed random access points. An in-band update within a declaration
+  is checked against the same entry's limits.
   For length-prefixed OBUs, advance past a terminated zero length by its exact
   encoded width. On an incomplete length or payload keep the remaining bytes
   in that record. Beyond `Av2ObuStream::MAX_OBUS`, inspection and indexing
@@ -948,8 +951,10 @@ come from the index and remain available without a pixel decoder.
 - [VVC](../codec/vvc/src/decode.rs) replays from a verified IDR, CRA or GDR.
   Suffix APS dependencies can move the replay point into an earlier access
   unit. A cold CRA skips associated RASL pictures. GDR recovery may require
-  suppressed reconstructions. Mixed NAL types or active prediction from an
-  unavailable reference prevent reconstruction. Match the decoded POC, crop
+  suppressed reconstructions. During this interval, missing short-term
+  reference pictures generated under H.266 §8.3.4 use neutral sample planes.
+  Generated long-term, inter-layer or resampled references, mixed NAL types
+  and missing active references prevent reconstruction. Match the decoded POC, crop
   and plane layout to the indexed producer. Decoded picture hash SEI checks
   use the uncropped component planes and belong to that producer.
 - [AV2](../codec/av2/src/decode.rs) requires continuity from a closed-loop key
