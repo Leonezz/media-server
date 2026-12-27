@@ -212,6 +212,14 @@ impl VvcTileGrid {
         Ok(ranges)
     }
 
+    // §§7.4.2.4.5, 7.4.8. An explicit delta can move back in raster order,
+    // but every CTU still needs decoded neighbours on the left and above.
+    fn ready(occupied: &[bool], tile: u32, columns: u32) -> bool {
+        !occupied[tile as usize]
+            && (tile.is_multiple_of(columns) || occupied[(tile - 1) as usize])
+            && (tile < columns || occupied[(tile - columns) as usize])
+    }
+
     /// §6.5.1, Eq. (21). The occupied map is per tile, not per CTU.
     fn rectangles(&mut self, b: &mut impl BitCursor) -> VvcCodecResult<()> {
         let f = &Self::F;
@@ -285,9 +293,13 @@ impl VvcTileGrid {
             }
             for row in y..y + h {
                 for col in x..x + w {
-                    if std::mem::replace(&mut occupied[(row * nx + col) as usize], true) {
-                        return Err(VvcCodecError::picture("overlapping rectangular slices"));
+                    let tile = row * nx + col;
+                    if !Self::ready(&occupied, tile, nx) {
+                        return Err(VvcCodecError::picture(
+                            "overlapping slice or unavailable tile neighbour",
+                        ));
                     }
+                    occupied[tile as usize] = true;
                 }
             }
             let mut top = row_starts[y as usize];
@@ -322,7 +334,7 @@ impl VvcTileGrid {
                         let target = i64::from(first).checked_add(v);
                         if let Some(next) = target
                             && (0..i64::from(self.num_tiles)).contains(&next)
-                            && !occupied[next as usize]
+                            && Self::ready(&occupied, next as u32, nx)
                         {
                             Ok(next as u32)
                         } else {

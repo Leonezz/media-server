@@ -328,9 +328,7 @@ impl VvcSliceControls {
         let sh_collocated_from_l0_flag = (mvp && !in_ph && bi)
             .then(|| b.bit(f.sh_collocated_from_l0_flag))
             .transpose()?;
-        let from_l1 =
-            bi && sh_collocated_from_l0_flag.or(ph.ph_collocated_from_l0_flag) == Some(false);
-        let n = active[usize::from(from_l1)];
+        let n = active[ph.collocated_list(slice_type, sh_collocated_from_l0_flag)];
         if mvp && in_ph && ph.ph_collocated_ref_idx.unwrap_or(0) >= n {
             return Err(VvcCodecError::picture(
                 "collocated reference is not active in the slice",

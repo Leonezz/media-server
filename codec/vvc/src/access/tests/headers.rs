@@ -315,6 +315,24 @@ fn rectangular_tile_deltas_preserve_the_signalled_order_and_reject_overlaps() {
             .collect::<Vec<_>>(),
         [0, 2, 1, 3]
     );
+    // The bottom-right tile is unoccupied but both neighbours are missing.
+    let gap = grid_pps(&nals[1], |w| {
+        w.write_bits(7, 0b1111010).unwrap();
+        w.write_ue(3).unwrap();
+        w.write_bits(3, 7).unwrap();
+        w.write_se(3).unwrap();
+    });
+    let invalid =
+        VvcPictureParameters::inspect_bytes_with(gap.payload().clone(), au.config().sequence());
+    assert!(invalid.parsed.is_err());
+    assert_eq!(
+        invalid
+            .tree
+            .find_by_path("rbsp.tile_grid.next_tile[0].pps_tile_idx_delta_val")
+            .unwrap()
+            .status,
+        NodeStatus::Invalid
+    );
     for delta in [0, -2, 2] {
         let bad = pps(delta);
         let report =
@@ -331,6 +349,188 @@ fn rectangular_tile_deltas_preserve_the_signalled_order_and_reject_overlaps() {
             BitHit::Node(field.id)
         );
     }
+}
+
+#[test]
+fn range_extension_uses_the_bit_depth_and_controls_both_slice_fields() {
+    let mut units = two_slices();
+    let extended = |depth| {
+        header(SpsNut, |w| {
+            copy(w, &units[0], 16..97);
+            w.write_ue(depth).unwrap();
+            copy(w, &units[0], 100..898);
+            w.write_bits(9, 0b1_1_0000000).unwrap();
+            w.write_bits(5, 0b11111).unwrap();
+        })
+    };
+    let bad = VvcSequenceHeader::inspect_bytes(extended(2).payload().clone());
+    assert!(bad.parsed.is_err());
+    assert_eq!(
+        bad.tree
+            .find_by_path("rbsp.sps_range_extension_flag")
+            .unwrap()
+            .status,
+        NodeStatus::Invalid
+    );
+    units[0] = extended(4);
+    let sps = VvcSequenceHeader::inspect_bytes(units[0].payload().clone());
+    assert!(
+        sps.parsed
+            .unwrap()
+            .range_extension
+            .unwrap()
+            .sps_extended_precision_flag
+    );
+    assert_coverage(&sps.tree, units[0].payload().len());
+    for unit in &mut units[3..] {
+        *unit = header(IdrNLp, |w| {
+            copy(w, unit, 16..24);
+            w.write_bits(4, 0b1111).unwrap();
+            copy(w, unit, 24..26);
+        });
+    }
+    let au = VvcAccessUnit::try_new(None, units).unwrap();
+    inspect(&au);
+    for s in au.slices() {
+        assert_eq!(s.controls.sh_ts_residual_coding_rice_idx_minus1, Some(7));
+        assert_eq!(s.controls.sh_reverse_last_sig_coeff_flag, Some(true));
+    }
+}
+
+fn scaled(source: &VvcNalUnit, offsets: [i64; 4], wrap: Option<u64>) -> VvcNalUnit {
+    header(PpsNut, |w| {
+        copy(w, source, 16..56);
+        w.write_bit(true);
+        for v in offsets {
+            w.write_se(v).unwrap();
+        }
+        copy(w, source, 57..83);
+        w.write_bit(wrap.is_some());
+        if let Some(offset) = wrap {
+            w.write_ue(offset).unwrap();
+        }
+        copy(w, source, 84..95);
+    })
+}
+
+#[test]
+fn scaling_offsets_and_wraparound_are_checked_in_chroma_and_block_units() {
+    let mut units = two_slices();
+    units[0] = header(SpsNut, |w| {
+        copy(w, &units[0], 16..858);
+        w.write_bit(true);
+        copy(w, &units[0], 859..899);
+    });
+    let pps = units[1].clone();
+    units[1] = scaled(&pps, [-960, 63, 47, 0], Some(14));
+    let au = VvcAccessUnit::try_new(None, units).unwrap();
+    inspect(&au);
+    let p = au.config().picture();
+    assert_eq!(p.pps_scaling_win_left_offset, Some(-960));
+    assert_eq!(p.pps_scaling_win_right_offset, Some(63));
+    assert_eq!(p.pps_pic_width_minus_wraparound_offset, Some(14));
+    for (offsets, wrap, name) in [
+        ([-961, 0, 0, 0], 14, "pps_scaling_win_left_offset"),
+        ([32, 32, 0, 0], 14, "pps_scaling_win_right_offset"),
+        ([0, 0, 48, 0], 14, "pps_scaling_win_top_offset"),
+        ([0, 0, -720, -1], 14, "pps_scaling_win_bottom_offset"),
+        ([0; 4], 15, "pps_pic_width_minus_wraparound_offset"),
+    ] {
+        let bad = scaled(&pps, offsets, Some(wrap));
+        let report =
+            VvcPictureParameters::inspect_bytes_with(bad.payload().clone(), au.config().sequence());
+        assert!(report.parsed.is_err());
+        let node = report.tree.find_by_path(&format!("rbsp.{name}")).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+}
+
+#[test]
+fn reference_geometry_uses_inferred_windows_and_checks_resampling_ratios() {
+    let units = two_slices();
+    let geometry = |sps, pps| {
+        VvcConfig::try_new(None, sps, pps)
+            .unwrap()
+            .reference_geometry()
+    };
+    let with_offsets = |v| geometry(units[0].clone(), scaled(&units[1], v, None));
+    let base = geometry(units[0].clone(), units[1].clone());
+    assert_eq!(base.coded_size(), (128, 96));
+    assert_eq!(base.window_size(), [128, 96]);
+    assert!(base.collocated_compatible(base));
+    let shifted = with_offsets([1, -1, -2, 2]);
+    assert_eq!(
+        base.reference_scale(shifted, true).unwrap(),
+        VvcReferenceScale {
+            x: 1 << 14,
+            y: 1 << 14,
+            constraints_active: true,
+        }
+    );
+    assert!(!base.collocated_compatible(shifted));
+    let no_rpr = header(SpsNut, |w| {
+        copy(w, &units[0], 16..65);
+        w.write_bit(false);
+        copy(w, &units[0], 67..899);
+    });
+    let no_rpr = geometry(no_rpr, units[1].clone());
+    assert!(no_rpr.reference_scale(shifted, true).is_err());
+    assert!(no_rpr.reference_scale(shifted, false).is_ok());
+    assert!(
+        !no_rpr
+            .reference_scale(base, true)
+            .unwrap()
+            .constraints_active
+    );
+    let crop = header(SpsNut, |w| {
+        copy(w, &units[0], 16..95);
+        w.write_bit(true);
+        for offset in [1, 2, 3, 4] {
+            w.write_ue(offset).unwrap();
+        }
+        copy(w, &units[0], 96..899);
+    });
+    let cfg = VvcConfig::try_new(None, crop, units[1].clone()).unwrap();
+    assert_eq!((cfg.width(), cfg.height()), (122, 82));
+    assert_eq!(cfg.reference_geometry(), with_offsets([1, 2, 3, 4]));
+    assert_eq!(cfg.reference_geometry().window_size(), [122, 82]);
+    assert_eq!(
+        with_offsets([1, 0, 0, 0])
+            .reference_scale(base, true)
+            .unwrap()
+            .x,
+        16644
+    );
+    assert_eq!(
+        base.reference_scale(with_offsets([56, 0, 0, 0]), true)
+            .unwrap()
+            .x,
+        2048
+    );
+    for offsets in [[57, 0, 0, 0], [-5, 0, 0, 0], [0, 0, 0, -49]] {
+        assert!(base.reference_scale(with_offsets(offsets), true).is_err());
+    }
+    assert!(
+        base.reference_scale(with_offsets([-4, 0, 0, 0]), true)
+            .is_ok()
+    );
+    let seq = vtm();
+    let larger_ctus = geometry(seq[1].clone(), seq[2].clone());
+    assert!(!larger_ctus.collocated_compatible(base));
+    assert!(
+        !larger_ctus
+            .reference_scale(base, true)
+            .unwrap()
+            .constraints_active
+    );
+    let sub = subpictures(false, false, 1);
+    let sub = geometry(sub[0].clone(), sub[1].clone());
+    assert!(sub.reference_scale(base, true).unwrap().constraints_active);
+    assert!(!sub.collocated_compatible(base));
 }
 
 #[test]
@@ -553,6 +753,7 @@ fn prediction_weight_tables_share_signed_bounds_with_distinct_header_sites() {
         assert_eq!(ph.ph_collocated_from_l0_flag, Some(false));
         for sh in au.slices() {
             assert_eq!(sh.active_counts(), [1, 1]);
+            assert_eq!(sh.collocated_reference(ph), Some((1, 0)));
             assert_eq!(sh.reference_lists(ph), ph.lists);
             assert_eq!(sh.controls.weights.is_none(), in_ph);
             assert_eq!(ph.weights.is_some(), in_ph);

@@ -359,27 +359,12 @@ impl VvcConfig {
         )?;
         let width = p.pps_pic_width_in_luma_samples;
         let height = p.pps_pic_height_in_luma_samples;
-        let max_width = s.sps_pic_width_max_in_luma_samples;
-        let max_height = s.sps_pic_height_max_in_luma_samples;
-        let same = (width, height) == (max_width, max_height);
         if pps.header().temporal_id() > s.sps_max_sublayers_minus1 {
             return Err(VvcCodecError::picture("PPS exceeds SPS temporal limit"));
         }
-        let (crop_x, crop_y) = if let Some(w) = picture.conformance_window {
-            (
-                w.pps_conf_win_left_offset + w.pps_conf_win_right_offset,
-                w.pps_conf_win_top_offset + w.pps_conf_win_bottom_offset,
-            )
-        } else if let Some(w) = s.conformance_window.filter(|_| same) {
-            (
-                w.sps_conf_win_left_offset + w.sps_conf_win_right_offset,
-                w.sps_conf_win_top_offset + w.sps_conf_win_bottom_offset,
-            )
-        } else {
-            (0, 0)
-        };
+        let [l, r, t, b] = picture.conformance_offsets(s);
         let (x, y) = s.sps_chroma_format_idc.units();
-        let (width, height) = (width - x * crop_x, height - y * crop_y);
+        let (width, height) = (width - x * (l + r), height - y * (t + b));
         Ok(Self(Arc::new(Snapshot {
             vps,
             sps,

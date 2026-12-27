@@ -230,6 +230,13 @@ pub struct VvcPictureHeader {
 }
 
 impl VvcPictureHeader {
+    pub(super) fn collocated_list(&self, slice_type: VvcSliceType, from_l0: Option<bool>) -> usize {
+        usize::from(
+            slice_type == VvcSliceType::B
+                && from_l0.or(self.ph_collocated_from_l0_flag) == Some(false),
+        )
+    }
+
     pub(super) fn retained_heap_bytes(&self) -> usize {
         allocation(&self.ph_alf_aps_id_luma)
             + allocation(&self.ph_extra_bit)
@@ -741,6 +748,21 @@ impl VvcSliceHeader {
     /// Effective active prefix lengths for L0 and L1 (§7.4.8, Eq. 139).
     pub fn active_counts(&self) -> [u8; 2] {
         self.controls.active_counts
+    }
+
+    /// §7.4.8. Effective list and active index for temporal motion prediction.
+    pub fn collocated_reference(&self, ph: &VvcPictureHeader) -> Option<(usize, usize)> {
+        let ty = self.slice_type();
+        if ty == VvcSliceType::I || ph.ph_temporal_mvp_enabled_flag != Some(true) {
+            return None;
+        }
+        let list = ph.collocated_list(ty, self.controls.sh_collocated_from_l0_flag);
+        let index = self
+            .controls
+            .sh_collocated_ref_idx
+            .or(ph.ph_collocated_ref_idx)
+            .unwrap_or(0);
+        Some((list, usize::from(index)))
     }
 
     pub fn slice_type(&self) -> VvcSliceType {

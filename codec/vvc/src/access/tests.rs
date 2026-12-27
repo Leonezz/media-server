@@ -999,6 +999,8 @@ fn pps_crop_uses_the_actual_picture_size_and_chroma_units() {
     );
     let config = VvcConfig::try_new(None, sps.clone(), cropped.clone()).unwrap();
     assert_eq!((config.width(), config.height()), (62, 62));
+    assert_eq!(config.reference_geometry().coded_size(), (64, 64));
+    assert_eq!(config.reference_geometry().window_size(), [62, 62]);
     let report =
         VvcPictureParameters::inspect_bytes_with(cropped.payload().clone(), config.sequence());
     assert_eq!(&report.parsed.unwrap(), config.picture());

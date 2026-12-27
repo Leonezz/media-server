@@ -9,6 +9,8 @@ mod picture;
 pub use picture::{VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType};
 mod config;
 pub use config::VvcConfig;
+mod geometry;
+pub use geometry::{VvcReferenceGeometry, VvcReferenceScale};
 mod pps;
 pub use pps::{VvcPictureParameters, VvcPpsWindow, VvcRectangularSlice, VvcTileGrid};
 mod timing;
