@@ -177,14 +177,25 @@ fn known_applications_are_bounded_and_future_versions_do_not_use_the_v1_layout()
     );
 }
 
-const EMDF: [u8; 22] = [
-    0xb5, 0, 0x3b, 0, 0, 8, 0, 0x37, 0xcd, 8, 0x21, 0, 0x80, 0x90, 0x84, 0, 0, 0, 0x18, 0, 0x20, 7,
+// Written and read independently with dolby_vision 3.5.0, profile81_config,
+// no display metadata. Both envelopes carry the same 41 logical bytes.
+const EMDF: [u8; 55] = [
+    0xb5, 0x00, 0x3b, 0x00, 0x00, 0x08, 0x00, 0x37, 0xcd, 0x08, 0x25, 0x20, 0x80, 0x90, 0x84, 0x06,
+    0x13, 0x65, 0x04, 0xf0, 0x03, 0xff, 0x80, 0x1f, 0xfc, 0x00, 0xff, 0xfd, 0x00, 0x00, 0x00, 0x80,
+    0x00, 0x00, 0x68, 0x00, 0x00, 0x04, 0x00, 0x00, 0x03, 0x40, 0x00, 0x00, 0x20, 0x00, 0x00, 0x0a,
+    0x62, 0x06, 0xa4, 0xa8, 0x00, 0x20, 0x07,
+];
+const NAL: [u8; 44] = [
+    0x19, 0x08, 0x09, 0x08, 0x40, 0x61, 0x36, 0x50, 0x4f, 0x00, 0x3f, 0xf8, 0x01, 0xff, 0xc0, 0x0f,
+    0xff, 0xd0, 0x00, 0x00, 0x08, 0x00, 0x00, 0x06, 0x80, 0x00, 0x00, 0x40, 0x00, 0x00, 0x34, 0x00,
+    0x00, 0x03, 0x02, 0x00, 0x00, 0x03, 0x00, 0xa6, 0x20, 0x6a, 0x4a, 0x80,
 ];
 
 #[test]
 fn emdf_rejects_the_whole_integer_or_the_offending_continuation_bit() {
     let mut zero = EMDF;
     zero[10] = 0x20;
+    zero[11] = 0;
     assert!(matches!(
         registered(&mut MsbBitReader::new(&zero)),
         Err(WireCodecError::ValueOutOfRange {
@@ -256,18 +267,40 @@ fn emdf_rejects_the_whole_integer_or_the_offending_continuation_bit() {
 
 #[test]
 fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
-    // Same synthetic RPU in an unaligned EMDF payload and an escaped NAL.
     let t35 = EMDF;
-    let nalu = [0x19, 8, 9, 8, 0x40, 0, 0, 3, 1, 0x80];
-    let header = dovi::RpuHeader::Vdr(dovi::VdrHeader {
-        rpu_format: 18,
-        vdr_rpu_profile: 1,
-        vdr_rpu_level: 0,
-        vdr_seq_info_present_flag: true,
-    });
+    let nalu = NAL;
     let nal = dovi::inspect_nalu(&nalu);
+    let header = dovi::decode_nalu(&nalu).unwrap();
     assert_eq!(nal.parsed.unwrap(), header);
-    assert_eq!(dovi::decode_nalu(&nalu).unwrap(), header);
+    let dovi::Rpu::Vdr(vdr) = &header else {
+        panic!()
+    };
+    assert_eq!(vdr.rpu_data_crc32, 0xa6206a4a);
+    assert_eq!(vdr.header.rpu_format, 18);
+    assert_eq!(vdr.header.vdr_rpu_profile, 1);
+    assert_eq!(vdr.header.vdr_rpu_level, 0);
+    let dovi::VdrData::Format18(processing) = &vdr.header.data else {
+        panic!()
+    };
+    assert_eq!(processing.prev_vdr_rpu_id, None);
+    assert!(!processing.vdr_dm_metadata_present_flag);
+    let sequence = processing.sequence.as_ref().unwrap();
+    assert_eq!(
+        (
+            sequence.bl_bit_depth_minus8,
+            sequence.el_bit_depth_minus8.minus8(),
+            sequence.vdr_bit_depth_minus8
+        ),
+        (2, 2, 4)
+    );
+    assert_eq!(sequence.el_bit_depth_minus8.extension(), 0);
+    assert!(sequence.disable_residual_flag);
+    assert_eq!(
+        sequence.coefficients,
+        dovi::Coefficients::Fixed(dovi::FixedPoint {
+            coefficient_log2_denom: 23
+        })
+    );
     let data = registered(&mut MsbBitReader::new(&t35)).unwrap();
     let ProviderData::Dolby(dolby) = data.provider.unwrap().data else {
         panic!()
@@ -275,7 +308,7 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
     assert_eq!(dolby.dolby_provider_code, DOLBY_EMDF);
     let envelope = dolby.dolby_vision.unwrap();
     assert_eq!(envelope.rpu, header);
-    assert_eq!(envelope.emdf_payload_size, 8);
+    assert_eq!(envelope.emdf_payload_size, 41);
     let emdf = inspect(&t35);
     // The wire name is shared, the code space and field widths are not.
     let hdr = inspect(HDR);
@@ -308,18 +341,35 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
         assert_eq!(tree.coverage().opaque_ranges, 1);
         assert!(tree.coverage().root_ok && tree.diagnostics.is_empty());
         continuous(tree);
-        let rest = tree.find_by_path("rpu_payload_and_trailer").unwrap();
+        let rest = tree.find_by_path("mapping_and_display_data").unwrap();
         assert!(rest.is_opaque() && rest.span.has_emulation_prevention());
-        assert_eq!(rest.span.effective_bits, 8 * 8 - 26);
+        assert_eq!(rest.span.effective_bits, 228);
+        let crc = tree.find_by_path("rpu_data_crc32").unwrap();
+        assert_eq!(crc.value, SyntaxValue::UInt(0xa6206a4a));
+        assert_eq!(crc.span.effective_bits, 32);
+        assert_eq!(crc.span.start, rest.span.end);
+        assert_eq!(tree.node_at_bit(crc.span.start), BitHit::Node(crc.id));
+        assert_eq!(
+            tree.find_by_path("coefficient_log2_denom").unwrap().value,
+            SyntaxValue::UInt(23)
+        );
     }
-    assert_eq!(nal.tree.ebsp_escapes, vec![7]);
+    assert_eq!(nal.tree.ebsp_escapes, vec![33, 37]);
     assert!(matches!(
-        nal.tree.node_at_bit(BitPos::new(7, 0)),
-        BitHit::EmulationPreventionByte { byte: 7, .. }
+        nal.tree.node_at_bit(BitPos::new(33, 0)),
+        BitHit::EmulationPreventionByte { byte: 33, .. }
     ));
     assert_eq!(
+        nal.tree.find_by_path("rpu_data_crc32").unwrap().span.start,
+        BitPos::new(39, 0)
+    );
+    assert_eq!(
+        emdf.find_by_path("rpu_type").unwrap().span.start,
+        BitPos::new(11, 4)
+    );
+    assert_eq!(
         emdf.find_by_path("next_payload_id").unwrap().span.start,
-        BitPos::new(20, 4)
+        BitPos::new(54, 4)
     );
     for end in 0..t35.len() {
         assert_eq!(
@@ -335,6 +385,192 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
             NodeStatus::Truncated
         );
     }
+}
+
+#[test]
+fn vdr_checksum_and_terminator_are_owned_by_the_damaged_field() {
+    for (index, field) in [(39, "rpu_data_crc32"), (43, "rpu_terminator")] {
+        let mut bad = NAL;
+        bad[index] ^= 1;
+        assert!(dovi::decode_nalu(&bad).is_err());
+        let report = dovi::inspect_nalu(&bad);
+        assert!(report.parsed.is_err());
+        let node = report.tree.find_by_path(field).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics.len(), 1);
+        assert_eq!(report.tree.diagnostics[0].span, node.span);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("coefficient_log2_denom")
+                .unwrap()
+                .status,
+            NodeStatus::Ok
+        );
+    }
+    let mut bad = EMDF;
+    bad[48] ^= 1;
+    let tree = inspect(&bad);
+    let crc = tree.find_by_path("rpu_data_crc32").unwrap();
+    assert_eq!(crc.status, NodeStatus::Invalid);
+    assert_eq!(tree.diagnostics[0].span, crc.span);
+    assert!(tree.find_by_path("next_payload_id").is_none());
+}
+
+#[test]
+fn vdr_reference_and_unknown_types_retain_their_exact_domains() {
+    // The independent writer emits a short previous-mapping RPU.
+    let previous = [
+        0x19, 0x08, 0x09, 0x08, 0x40, 0x61, 0x36, 0x50, 0x53, 0x00, 0xf1, 0xe9, 0x2e, 0xc3, 0x80,
+    ];
+    let report = dovi::inspect_nalu(&previous);
+    let dovi::Rpu::Vdr(vdr) = report.parsed.unwrap() else {
+        panic!()
+    };
+    let dovi::VdrData::Format18(p) = vdr.header.data else {
+        panic!()
+    };
+    assert_eq!(p.prev_vdr_rpu_id.unwrap().get(), 5);
+    let id = report.tree.find_by_path("prev_vdr_rpu_id").unwrap();
+    assert_eq!(id.value, SyntaxValue::UInt(5));
+    assert_eq!(id.span.effective_bits, 5);
+    assert_eq!(report.tree.node_at_bit(id.span.start), BitHit::Node(id.id));
+    assert!(dovi::MappingId::try_from(15).is_ok());
+    assert!(dovi::MappingId::try_from(16).is_err());
+    let other = dovi::inspect_nalu(&[0x19, 0x04, 0x91]);
+    assert_eq!(
+        other.parsed.unwrap(),
+        dovi::Rpu::Other {
+            rpu_type: 1,
+            payload_bits: 10
+        }
+    );
+    assert!(
+        other
+            .tree
+            .find_by_path("other_rpu_data")
+            .unwrap()
+            .is_opaque()
+    );
+    assert!(other.tree.find_by_path("rpu_data_crc32").is_none());
+    let mut zeros = NAL.to_vec();
+    zeros.extend([0, 0]);
+    let padded = dovi::inspect_nalu(&zeros);
+    assert_eq!(padded.parsed.unwrap(), dovi::decode_nalu(&NAL).unwrap());
+    assert_eq!(
+        padded
+            .tree
+            .find_by_path("trailing_zero_bytes")
+            .unwrap()
+            .span
+            .byte_range(),
+        44..46
+    );
+    continuous(&padded.tree);
+}
+
+#[test]
+fn missing_sequence_unknown_format_and_bad_references_have_distinct_outcomes() {
+    // Manually packed type 2 headers with independently calculated CRCs.
+    let no_sequence = [
+        0x19, 0x08, 0x09, 0x08, 0x11, 0x00, 0xef, 0xf3, 0x80, 0xd0, 0x80,
+    ];
+    let report = dovi::inspect_nalu(&no_sequence);
+    let value = dovi::decode_nalu(&no_sequence).unwrap();
+    assert_eq!(report.parsed.unwrap(), value);
+    let dovi::Rpu::Vdr(v) = value else { panic!() };
+    let dovi::VdrData::Format18(p) = v.header.data else {
+        panic!()
+    };
+    assert!(p.sequence.is_none());
+    assert_eq!(p.prev_vdr_rpu_id.unwrap().get(), 7);
+    assert!(report.tree.find_by_path("coefficient_data_type").is_none());
+    continuous(&report.tree);
+
+    let unknown = [0x19, 0x08, 0x12, 0x88, 0x6d, 0xb5, 0x79, 0x0f, 0x81, 0x80];
+    let report = dovi::inspect_nalu(&unknown);
+    let value = dovi::decode_nalu(&unknown).unwrap();
+    assert_eq!(report.parsed.unwrap(), value);
+    let dovi::Rpu::Vdr(v) = value else { panic!() };
+    assert_eq!(v.header.rpu_format, 37);
+    assert_eq!(
+        v.header.data,
+        dovi::VdrData::Unsupported {
+            sequence_present: true,
+            remaining_bits: 6
+        }
+    );
+    assert!(
+        report
+            .tree
+            .find_by_path("unsupported_vdr_data")
+            .unwrap()
+            .is_opaque()
+    );
+    assert!(report.tree.find_by_path("prev_vdr_rpu_id").is_none());
+    continuous(&report.tree);
+
+    for (raw, field, status) in [
+        (
+            &[
+                0x19, 0x08, 0x09, 0x08, 0x10, 0x88, 0x72, 0xee, 0x4c, 0x5a, 0x80,
+            ][..],
+            "prev_vdr_rpu_id",
+            NodeStatus::Invalid,
+        ),
+        (
+            &[0x19, 0x08, 0x09, 0x08, 0x40, 0x8f, 0x3d, 0xbe, 0xeb, 0x80][..],
+            "coefficient_log2_denom",
+            NodeStatus::Truncated,
+        ),
+        (
+            &[0x19, 0x08, 0x09, 0x08, 0x57, 0xdd, 0x6b, 0x35, 0x9e, 0x80][..],
+            "coefficient_data_type",
+            NodeStatus::Invalid,
+        ),
+    ] {
+        let report = dovi::inspect_nalu(raw);
+        let plain = dovi::decode_nalu(raw).unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&plain),
+            std::mem::discriminant(&report.parsed.unwrap_err())
+        );
+        let node = report.tree.find_by_path(field).unwrap();
+        assert_eq!(node.status, status, "{field}");
+        assert!(node.span.end <= BitPos::from_byte(raw.len() - 5));
+        assert!(report.tree.find_by_path("rpu_data_crc32").is_none());
+        assert_eq!(report.tree.diagnostics.len(), 1);
+        assert_eq!(report.tree.diagnostics[0].span, node.span);
+    }
+}
+
+#[test]
+fn escaped_zero_padding_is_only_stripped_from_a_vdr_unit() {
+    let padded = [&NAL[..], &[0, 0, 3, 0, 0, 3, 0]].concat();
+    let report = dovi::inspect_nalu(&padded);
+    assert_eq!(report.parsed.unwrap(), dovi::decode_nalu(&NAL).unwrap());
+    assert_eq!(
+        dovi::decode_nalu(&padded).unwrap(),
+        dovi::decode_nalu(&NAL).unwrap()
+    );
+    let padding = report.tree.find_by_path("trailing_zero_bytes").unwrap();
+    assert_eq!(padding.span.byte_range(), 44..51);
+    assert_eq!(padding.span.effective_bits, 40);
+    assert_eq!(report.tree.ebsp_escapes, [33, 37, 46, 49]);
+    continuous(&report.tree);
+    let other = [0x19, 0x04, 0x80, 0, 0, 3, 0];
+    let report = dovi::inspect_nalu(&other);
+    let value = dovi::decode_nalu(&other).unwrap();
+    assert_eq!(report.parsed.unwrap(), value);
+    assert_eq!(
+        value,
+        dovi::Rpu::Other {
+            rpu_type: 1,
+            payload_bits: 34
+        }
+    );
+    assert!(report.tree.find_by_path("trailing_zero_bytes").is_none());
+    continuous(&report.tree);
 }
 
 #[test]

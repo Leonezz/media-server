@@ -1,0 +1,252 @@
+//! VDR processing information from dolby_vision 3.5.0. Code points here
+//! describe the transformation, independently of the transport's profile.
+use wire_codec::{
+    BitCursor, BitInspectWith, FieldSpec, InspectLabel, WireCodecError, WireCodecResult, WireSchema,
+};
+
+const FORMAT_18: u16 = 18;
+const MAX_PROFILE: u8 = 1;
+const LEVEL: u8 = 0;
+const MAX_DENOM: u64 = 23;
+const MAX_VDR_DEPTH_MINUS8: u64 = 6;
+const MAX_MAPPING_ID: u64 = 15;
+const COEFF_FIXED: u64 = 0;
+const COEFF_FLOAT: u64 = 1;
+
+/// A reference in the VDR mapping namespace, distinct from DM metadata IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MappingId(u8);
+
+impl MappingId {
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    pub(super) fn read(c: &mut impl BitCursor, field: FieldSpec) -> WireCodecResult<Self> {
+        c.try_map_ue(field, Self::try_from)
+    }
+}
+
+impl TryFrom<u64> for MappingId {
+    type Error = WireCodecError;
+    fn try_from(value: u64) -> WireCodecResult<Self> {
+        Ok(Self(bounded(value, MAX_MAPPING_ID)? as u8))
+    }
+}
+
+impl InspectLabel for MappingId {}
+
+/// A single Exp-Golomb value packs the EL depth increment into its low
+/// octet. Preserve the extension octet, including its reserved high bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnhancementDepth(u16);
+
+impl EnhancementDepth {
+    pub const fn minus8(self) -> u8 {
+        self.0.to_le_bytes()[0]
+    }
+    pub const fn extension(self) -> u8 {
+        self.0.to_le_bytes()[1]
+    }
+}
+
+impl TryFrom<u64> for EnhancementDepth {
+    type Error = WireCodecError;
+    fn try_from(value: u64) -> WireCodecResult<Self> {
+        let word = Self(bounded(value, u16::MAX.into())? as u16);
+        bounded(word.minus8().into(), MAX_DEPTH_MINUS8)?;
+        Ok(word)
+    }
+}
+
+impl InspectLabel for EnhancementDepth {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::DOVI_RPU_HEADER_3_5)]
+pub struct FixedPoint {
+    #[wire(
+        unit = "bits",
+        doc = "Fractional bits in each fixed-point mapping coefficient."
+    )]
+    pub coefficient_log2_denom: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coefficients {
+    Fixed(FixedPoint),
+    Floating,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::DOVI_RPU_HEADER_3_5)]
+pub struct Sequence {
+    #[wire(doc = "Whether chroma resampling uses an explicit filter.")]
+    pub chroma_resampling_explicit_filter_flag: bool,
+    #[wire(
+        rename = "coefficient_data_type",
+        doc = "Fixed-point (0) or 32-bit floating point (1) mapping coefficients."
+    )]
+    pub coefficients: Coefficients,
+    #[wire(doc = "Normalization indicator of the reference processing unit.")]
+    pub vdr_rpu_normalized_idc: u8,
+    #[wire(doc = "Full-range base layer video values.")]
+    pub bl_video_full_range_flag: bool,
+    #[wire(doc = "Base layer bit depth minus eight.")]
+    pub bl_bit_depth_minus8: u8,
+    #[wire(doc = "Packed enhancement layer bit depth increment and extended mapping indicator.")]
+    pub el_bit_depth_minus8: EnhancementDepth,
+    #[wire(doc = "Processing bit depth minus eight.")]
+    pub vdr_bit_depth_minus8: u8,
+    #[wire(doc = "Base layer spatial resampling filter flag.")]
+    pub spatial_resampling_filter_flag: bool,
+    #[wire(
+        doc = "Three-bit display metadata compression code. Nonzero codes require separate interpretation."
+    )]
+    pub dm_compression: u8,
+    #[wire(doc = "Enhancement layer spatial resampling filter flag.")]
+    pub el_spatial_resampling_filter_flag: bool,
+    #[wire(doc = "When set, no enhancement residual parameters follow the pivots.")]
+    pub disable_residual_flag: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::DOVI_RPU_HEADER_3_5)]
+#[wire_transient(
+    use_prev_vdr_rpu_flag,
+    doc = "Selects the previous mapping ID instead of an inline mapping."
+)]
+#[wire_opaque(
+    mapping_and_display_data,
+    doc = "Uninterpreted mapping or display metadata up to the CRC."
+)]
+pub struct Processing {
+    #[wire(
+        doc = "Optional sequence information. Absence does not imply default coefficient widths."
+    )]
+    pub sequence: Option<Sequence>,
+    #[wire(doc = "Display management metadata is present in this RPU.")]
+    pub vdr_dm_metadata_present_flag: bool,
+    #[wire(doc = "Previously transmitted mapping required by this RPU, in the range 0 to 15.")]
+    pub prev_vdr_rpu_id: Option<MappingId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VdrData {
+    Format18(Processing),
+    Unsupported {
+        sequence_present: bool,
+        remaining_bits: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::DOVI_RPU_HEADER_3_5)]
+#[wire_transient(
+    vdr_seq_info_present_flag,
+    doc = "Signals the sequence information branch."
+)]
+#[wire_opaque(
+    unsupported_vdr_data,
+    doc = "Unrecognized format, processing profile or level."
+)]
+pub struct VdrHeader {
+    #[wire(hex, doc = "Eleven-bit format code selecting the RPU syntax.")]
+    pub rpu_format: u16,
+    #[wire(doc = "VDR processing profile, independent of the stream profile.")]
+    pub vdr_rpu_profile: u8,
+    #[wire(doc = "VDR processing level.")]
+    pub vdr_rpu_level: u8,
+    #[wire(doc = "Processing data for the signalled syntax.")]
+    pub data: VdrData,
+}
+
+fn bounded(value: u64, max: u64) -> WireCodecResult<u64> {
+    if value > max {
+        return Err(WireCodecError::ValueOutOfRange { value, min: 0, max });
+    }
+    Ok(value)
+}
+
+fn increment(c: &mut impl BitCursor, field: FieldSpec, max: u64) -> WireCodecResult<u8> {
+    c.try_map_ue(field, |value| Ok(bounded(value, max)? as u8))
+}
+
+const MAX_DEPTH_MINUS8: u64 = 8;
+
+fn sequence(c: &mut impl BitCursor) -> WireCodecResult<Sequence> {
+    let f = Sequence::F;
+    let chroma_resampling_explicit_filter_flag = c.bit(f.chroma_resampling_explicit_filter_flag)?;
+    let kind = c.try_map_bits(f.coefficients, 2, |code| bounded(code, COEFF_FLOAT))?;
+    let coefficients = if kind == COEFF_FIXED {
+        Coefficients::Fixed(FixedPoint {
+            coefficient_log2_denom: increment(c, FixedPoint::F.coefficient_log2_denom, MAX_DENOM)?,
+        })
+    } else {
+        Coefficients::Floating
+    };
+    Ok(Sequence {
+        chroma_resampling_explicit_filter_flag,
+        coefficients,
+        vdr_rpu_normalized_idc: c.u8_bits(f.vdr_rpu_normalized_idc, 2)?,
+        bl_video_full_range_flag: c.bit(f.bl_video_full_range_flag)?,
+        bl_bit_depth_minus8: increment(c, f.bl_bit_depth_minus8, MAX_DEPTH_MINUS8)?,
+        el_bit_depth_minus8: c.try_map_ue(f.el_bit_depth_minus8, EnhancementDepth::try_from)?,
+        vdr_bit_depth_minus8: increment(c, f.vdr_bit_depth_minus8, MAX_VDR_DEPTH_MINUS8)?,
+        spatial_resampling_filter_flag: c.bit(f.spatial_resampling_filter_flag)?,
+        dm_compression: c.u8_bits(f.dm_compression, 3)?,
+        el_spatial_resampling_filter_flag: c.bit(f.el_spatial_resampling_filter_flag)?,
+        disable_residual_flag: c.bit(f.disable_residual_flag)?,
+    })
+}
+
+fn remainder(c: &mut impl BitCursor, field: FieldSpec) -> WireCodecResult<u32> {
+    let bits = c.available_bits_up_to(u32::MAX as usize) as u32;
+    if bits != 0 {
+        c.bit_range(field, bits)?;
+    }
+    Ok(bits)
+}
+
+pub(super) struct Body;
+
+impl BitInspectWith<Body> for VdrHeader {
+    type Error = WireCodecError;
+    fn decode_traced_bits_with<C: BitCursor>(c: &mut C, _: Body) -> WireCodecResult<Self> {
+        let f = Self::F;
+        let rpu_format = c.u16_bits(f.rpu_format, 11)?;
+        let vdr_rpu_profile = c.u8_bits(f.vdr_rpu_profile, 4)?;
+        let vdr_rpu_level = c.u8_bits(f.vdr_rpu_level, 4)?;
+        let sequence_present = c.bit(f.vdr_seq_info_present_flag)?;
+        let data = if rpu_format == FORMAT_18
+            && vdr_rpu_profile <= MAX_PROFILE
+            && vdr_rpu_level == LEVEL
+        {
+            let fields = Processing::F;
+            let sequence = sequence_present
+                .then(|| c.scope(fields.sequence, sequence))
+                .transpose()?;
+            let vdr_dm_metadata_present_flag = c.bit(fields.vdr_dm_metadata_present_flag)?;
+            let prev_vdr_rpu_id = c
+                .bit(fields.use_prev_vdr_rpu_flag)?
+                .then(|| MappingId::read(c, fields.prev_vdr_rpu_id))
+                .transpose()?;
+            remainder(c, fields.mapping_and_display_data)?;
+            VdrData::Format18(Processing {
+                sequence,
+                vdr_dm_metadata_present_flag,
+                prev_vdr_rpu_id,
+            })
+        } else {
+            VdrData::Unsupported {
+                sequence_present,
+                remaining_bits: remainder(c, f.unsupported_vdr_data)?,
+            }
+        };
+        Ok(Self {
+            rpu_format,
+            vdr_rpu_profile,
+            vdr_rpu_level,
+            data,
+        })
+    }
+}
