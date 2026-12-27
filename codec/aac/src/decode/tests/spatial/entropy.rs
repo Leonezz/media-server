@@ -148,6 +148,10 @@ fn escape_symbols_follow_all_frequency_pairs_and_stay_inside_the_frame() {
     assert_eq!(vector.pairs[0].huff_2d, PairSymbol::Escape);
     assert_eq!(vector.pairs[1].deltas(), Some([0, 0]));
     assert_eq!(vector.escape_pcm, [[0, 1]]);
+    assert_eq!(
+        frame.ott_icc.indices[0].values().unwrap(),
+        [&[0; 8][..], &[1; 15]].concat()
+    );
 }
 
 #[test]

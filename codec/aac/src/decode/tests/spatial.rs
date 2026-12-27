@@ -1,6 +1,7 @@
 //! The AudioToolbox aacg downmix and LD-SBR payload occupy exactly 79 bits.
 //! Independent octets below start at that offset, before ER byte alignment.
 mod entropy;
+mod prediction;
 use super::*;
 use crate::decode::spatial::{AncillaryType, Framing, Segment};
 

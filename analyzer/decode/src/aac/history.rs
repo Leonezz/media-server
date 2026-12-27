@@ -72,7 +72,7 @@ fn replay_depth(
         if matches!(probe, Syntax(_)) && is_adts(access.session, prior.frame) {
             break;
         }
-        // ELD grid changes and staggered element headers need a single
+        // Spatial deltas, ELD grid changes and staggered headers need one
         // forward pass. A backwards trial could find only part of a set.
         if ordered || distance < warmup {
             depth = distance;
@@ -145,7 +145,7 @@ pub(super) fn prime(
     Ok(decoder)
 }
 
-/// Resolve dependent SBR/PS syntax without running the synthesis filterbanks.
+/// Resolve SBR, PS and LD-MPS syntax without running synthesis filterbanks.
 /// A malformed block breaks prediction. Later independent headers can
 /// initialize the remaining run within the same record budget.
 pub(super) fn prime_syntax<'a>(
