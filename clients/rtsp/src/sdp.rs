@@ -358,9 +358,7 @@ fn extract_bandwidth_kbps(media: &SDPMediaDescription) -> Option<u64> {
 mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
-    use codec_aac::mpeg4_configuration::audio_specific_config::{
-        AudioSpecificConfig, sampling_frequency_index::SamplingFrequencyIndex,
-    };
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
     use codec_common::{
         FrameType,
         audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, OpusConfig},
@@ -735,9 +733,8 @@ mod tests {
     #[test]
     fn invalid_asc_is_rejected_and_mono_opus_keeps_the_fixed_rtp_mapping() {
         let url: Url = "rtsp://127.0.0.1:8554/live/audio".parse().unwrap();
-        let mut asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
-        asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
-        asc.sampling_frequency = None;
+        // A complete ASC with a reserved rate index cannot establish an RTP clock.
+        let asc = AudioSpecificConfig::parse(&[0x16, 0x90]).unwrap();
         let invalid = AudioConfig::from(asc);
         assert!(build_describe_sdp(&audio_source(invalid.clone())).is_err());
         assert!(

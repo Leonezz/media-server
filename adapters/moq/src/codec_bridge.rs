@@ -372,8 +372,9 @@ pub fn decode_audio_config_from_track(
             let actual = u8::from(asc.audio_object_type);
             let matches_asc = |aot| {
                 aot == actual
-                    || (aot == 5 && asc.sbr_present_flag == 1)
-                    || (aot == 29 && asc.ps_present_flag == 1)
+                    || asc.hierarchical_extension.is_some_and(|ext| {
+                        aot == u8::from(AudioObjectType::SBR) || aot == u8::from(ext.object_type())
+                    })
             };
             if !asc.audio_object_type.is_aac_core() {
                 return Err(MoqAdapterError::UnsupportedAudioCodec);

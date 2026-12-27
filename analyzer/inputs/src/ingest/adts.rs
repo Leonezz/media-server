@@ -121,7 +121,7 @@ pub(super) fn ingest_aac_adts_observed(
             });
         }
     };
-    let sample_rate = first.map(|h| h.sample_rate);
+    let sample_rate = first.map(|h| h.sampling_frequency_index.hz());
     let channels = first.and_then(AdtsHeader::channels);
     let label = match (sample_rate, channels) {
         (Some(rate), Some(count)) => format!("AAC ADTS ({rate}Hz, {count}ch)"),
@@ -195,7 +195,12 @@ pub(super) fn ingest_aac_adts_observed(
         stream.push(super::audio::ElementaryFrame {
             range: offset..end,
             payload_start,
-            clock: header.map(|h| (h.sample_rate, 1024 * h.block_count() as u32)),
+            clock: header.map(|h| {
+                (
+                    h.sampling_frequency_index.hz(),
+                    1024 * h.block_count() as u32,
+                )
+            }),
             damaged: error.is_some(),
             summary,
         })?;
