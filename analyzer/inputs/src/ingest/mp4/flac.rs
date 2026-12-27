@@ -130,6 +130,7 @@ impl Diagnostic for SampleError {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Continuation {
     Next(u64),
     // A short block can only be final. Even a variable-block frame
@@ -165,7 +166,12 @@ impl Sequence {
                 FrameBoundary::Interior
             }
         });
-        let previous = self.next.take();
+        // A bad frame breaks an ordinary prediction of the next number.
+        // It cannot reopen a stream already terminated by a short block.
+        let previous = self.next;
+        if matches!(previous, Some(Continuation::Next(_))) {
+            self.next = None;
+        }
         let info = config.stream_info();
         let frame = Frame::decode_with_exact(raw, info)?;
         let header = frame.header();
