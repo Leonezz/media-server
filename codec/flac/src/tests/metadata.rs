@@ -98,6 +98,21 @@ fn every_defined_block_and_reserved_extensions_keep_their_wire_order() {
         (1, &[0, 0, 0]),
     ]);
     let (value, t) = check_record::<Metadata>(&raw);
+    assert_eq!(t.coverage().opaque_ranges, 2);
+    assert!(t.is_partial());
+    for (path, data) in [
+        ("blocks[2].payload.application.data", b"private".as_slice()),
+        ("blocks[7].payload.data", b"unknown"),
+        ("blocks[8].payload.data", b""),
+    ] {
+        let node = t.find_by_path(path).unwrap();
+        assert_eq!(node.role(), wire_codec::FieldRole::Opaque);
+        assert_eq!(node.is_opaque(), !data.is_empty());
+        assert_eq!(&raw[node.span.byte_range()], data);
+        if !data.is_empty() {
+            assert_eq!(t.node_at_bit(node.span.start), BitHit::Node(node.id));
+        }
+    }
     let blocks = value.additional_blocks();
     assert_eq!(
         blocks
@@ -282,9 +297,22 @@ fn bounded_children_never_borrow_from_the_next_block() {
     let mut long = tags("0x3");
     long.push(0xff);
     let raw = sequence(&[(4, &long), (1, &[])]);
-    let err = Metadata::decode_exact(&raw[..]).unwrap_err();
-    assert!(matches!(
-        find_source::<WireCodecError>(&err),
-        Some(WireCodecError::TrailingBytes(1))
-    ));
+    let mut plain = ByteReader::new(&raw[..]);
+    let err = Metadata::decode(&mut plain).unwrap_err();
+    let (report, tail) = Metadata::inspect_prefix(raw.clone().into());
+    assert_eq!(tail.as_ref(), plain.into_inner());
+    assert_eq!(tail.as_ref(), &raw[42 + long.len()..]);
+    for err in [err, report.parsed.unwrap_err()] {
+        assert!(matches!(
+            find_source::<WireCodecError>(&err),
+            Some(WireCodecError::TrailingBytes(1))
+        ));
+    }
+    let node = report.tree.find_by_path("blocks[1].payload").unwrap();
+    assert_eq!(node.status, NodeStatus::Invalid);
+    let length = report.tree.find_by_path("blocks[1].length").unwrap();
+    assert_eq!(
+        report.tree.length_bound(length.id).unwrap().progress,
+        PayloadProgress::Consumed(u32::try_from(long.len() - 1).unwrap())
+    );
 }

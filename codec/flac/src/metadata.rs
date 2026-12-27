@@ -41,6 +41,12 @@ const MAX_BLOCKS: usize = 4096;
     doc = "Payload length excluding the four-byte header."
 )]
 #[wire_transient(padding, syntax = "8.3", doc = "Zero-valued padding bytes.")]
+#[wire_opaque(
+    reserved,
+    rename = "data",
+    syntax = "8.1",
+    doc = "Payload of a reserved metadata block."
+)]
 pub struct Metadata {
     /// The mandatory first block supplies the stream-wide properties.
     stream_info: StreamInfo,
@@ -202,7 +208,10 @@ impl Metadata {
                     Ok(())
                 })
             })?),
-            BlockType::Reserved(code) => MetadataBlock::Reserved(ReservedBlock::read(c, code)),
+            BlockType::Reserved(code) => MetadataBlock::Reserved(ReservedBlock::new(
+                code,
+                c.remaining_bytes(Self::F.reserved),
+            )),
         })
     }
 }
@@ -266,21 +275,48 @@ impl WireEncode for Metadata {
 #[cfg(test)]
 mod limits {
     use super::*;
+    use wire_codec::{NodeStatus, WireInspectWith};
     use yams_diagnostics::DiagnosticReport;
+
+    // Exercise the real aggregate guard at its boundary without a 64 MiB fixture.
+    struct Offset(usize);
+    impl WireInspectWith<Offset> for MetadataBlock {
+        type Error = FlacError;
+        const SCHEMA: &'static StructSchema = &Metadata::SCHEMA;
+        fn decode_wire_with<C: ByteCursor>(c: &mut C, offset: Offset) -> Result<Self, Self::Error> {
+            Metadata::read_block(c, offset.0, Some(&[]), |sub, k| {
+                Metadata::extra(sub, k, &[])
+            })
+            .map(|(_, value)| value)
+        }
+    }
 
     #[test]
     fn aggregate_check_includes_headers_before_requesting_payload() {
         let raw = b"\x81\0\0\x01\0";
         let read = |offset| {
             let mut c = ByteReader::new(&raw[..]);
-            let result =
-                Metadata::read_block(&mut c, offset, Some(&[]), |c, k| Metadata::extra(c, k, &[]));
+            let result = MetadataBlock::decode_wire_with(&mut c, Offset(offset));
             (result, c.remaining())
         };
         let start = MAX_METADATA_BYTES - raw.len();
-        assert_eq!(read(start).0.unwrap(), (true, MetadataBlock::Padding(1)));
+        assert_eq!(read(start).0.unwrap(), MetadataBlock::Padding(1));
+        let (report, tail) =
+            MetadataBlock::inspect_prefix_with(bytes::Bytes::from_static(raw), Offset(start));
+        assert_eq!(report.parsed.unwrap(), MetadataBlock::Padding(1));
+        assert!(tail.is_empty());
         let (result, remaining) = read(start + 1);
         assert_eq!(remaining, 1);
+        let (report, tail) =
+            MetadataBlock::inspect_prefix_with(bytes::Bytes::from_static(raw), Offset(start + 1));
+        assert_eq!(tail.as_ref(), &raw[4..]);
+        assert_eq!(
+            DiagnosticReport::capture(&report.parsed.unwrap_err()).code(),
+            "flac.metadata_bytes"
+        );
+        let node = report.tree.find_by_path("blocks[1].length").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert!(report.tree.length_bound(node.id).is_none());
         assert_eq!(
             DiagnosticReport::capture(&result.unwrap_err()).code(),
             "flac.metadata_bytes"
@@ -302,6 +338,16 @@ mod limits {
         let mut c = ByteReader::new(&data[..]);
         let err = Metadata::decode(&mut c).unwrap_err();
         assert_eq!(c.remaining(), HEADER_BYTES - 1);
+        let (report, tail) = Metadata::inspect_prefix(bytes::Bytes::copy_from_slice(&data));
+        assert_eq!(tail.as_ref(), c.into_inner());
+        assert_eq!(
+            DiagnosticReport::capture(&report.parsed.unwrap_err()).code(),
+            "flac.metadata_count"
+        );
+        let path = format!("blocks[{}].header.is_last", MAX_BLOCKS - 1);
+        let node = report.tree.find_by_path(&path).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.byte_range(), last..last + 1);
         assert_eq!(
             DiagnosticReport::capture(&err).code(),
             "flac.metadata_count"

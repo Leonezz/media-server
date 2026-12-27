@@ -67,10 +67,15 @@ impl From<BlockType> for u8 {
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="application",spec=media_standards::RFC9639,syntax="8.4",doc="Application-specific extension.")]
+#[wire_opaque(
+    data,
+    syntax = "8.4",
+    doc = "Payload defined by the registered application."
+)]
 pub struct Application {
     /// Registered application identifier in wire order.
     id: [u8; 4],
-    /// Payload defined by the registered application.
+    #[wire(skip)]
     data: Bytes,
 }
 impl Application {
@@ -157,8 +162,7 @@ impl SeekPoint {
 }
 
 /// A reserved block carries a checked type code and an opaque byte range.
-#[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(spec=media_standards::RFC9639,syntax="8.1",doc="Reserved metadata block.")]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReservedBlock {
     /// Reserved selector read in the common metadata block header.
     kind: ReservedBlockType,
@@ -166,11 +170,8 @@ pub struct ReservedBlock {
     data: Bytes,
 }
 impl ReservedBlock {
-    pub(super) fn read(c: &mut impl ByteCursor, kind: ReservedBlockType) -> Self {
-        Self {
-            kind,
-            data: c.remaining_bytes(Self::F.data),
-        }
+    pub(super) fn new(kind: ReservedBlockType, data: Bytes) -> Self {
+        Self { kind, data }
     }
     pub const fn kind(&self) -> ReservedBlockType {
         self.kind
