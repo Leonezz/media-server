@@ -1108,6 +1108,72 @@ mod tests {
     }
 
     #[test]
+    fn moq_handshake_failures_keep_typed_causes_and_only_display_safe_hints() {
+        use moq_client::errors::MoqClientError;
+        use moq_proto::errors::{MoqProtoError, QuicExtension};
+
+        let classify = |cause: MoqProtoError| {
+            let failure = capture_result(
+                Err::<(), _>(MoqClientError::from(cause)),
+                CaptureFailure::Moq,
+                false,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                find_source::<MoqClientError>(&failure),
+                Some(MoqClientError::Proto(_))
+            ));
+            let issue = failure.issue();
+            let session = LiveCaptureError::Session(Arc::new(failure));
+            assert_eq!(session.to_string(), issue.to_string());
+            assert!(!session.public_message().contains("PRIVATE_PEER"));
+            issue
+        };
+
+        for (extension, issue) in [
+            (QuicExtension::Datagram, CaptureIssue::MoqDatagramRequired),
+            (
+                QuicExtension::ResetStreamAt,
+                CaptureIssue::MoqResetStreamAtRequired,
+            ),
+        ] {
+            assert_eq!(
+                classify(MoqProtoError::MissingQuicExtension(extension)),
+                issue
+            );
+        }
+        // The HTTP/3 decoder attaches a reviewed reason to Decode. Nothing
+        // from the underlying error text may be used to classify a failure.
+        for advertised in [false, true] {
+            let context = frame!("moq.webtransport").with_reason(reason!(
+                "moq.webtransport_setting_required",
+                setting = 0x33_u64,
+                advertised
+            ));
+            let error = ContextError::with_frame(std::io::Error::other("PRIVATE_PEER"), context)
+                .into_variant(MoqProtoError::Decode);
+            assert_eq!(
+                classify(error),
+                CaptureIssue::MoqWebTransportSettingRequired
+            );
+        }
+        for status in [307, 403, 503] {
+            assert_eq!(
+                classify(MoqProtoError::ConnectRejected(status)),
+                CaptureIssue::HttpStatus(status)
+            );
+        }
+        assert_eq!(
+            classify(MoqProtoError::ConnectRejected(600)),
+            CaptureIssue::Other
+        );
+        assert_eq!(
+            classify(MoqProtoError::Protocol("PRIVATE_PEER QUIC DATAGRAM")),
+            CaptureIssue::Other
+        );
+    }
+
+    #[test]
     fn a_limit_reports_an_independent_cleanup_failure_but_not_its_own_closed_sink() {
         use httpflv_client::errors::HttpFlvClientError;
         let logs = yams_diagnostics::testing::LogBuffer::default();
