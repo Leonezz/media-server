@@ -17,12 +17,14 @@ pub enum NalPlacement {
 #[derive(WireSchema)]
 #[wire(
     name = "annex_b",
-    doc = "Byte-stream NAL unit framing (Annex B) shared by AVC and HEVC.",
+    doc = "Byte-stream NAL unit framing (Annex B) shared by AVC, HEVC and VVC.",
     spec = media_standards::H264_V15,
     syntax = "Annex B.1.1",
     semantics = "Annex B.1.2",
     reference(spec = media_standards::H265_V10, clause = "Annex B.2.1", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = semantics)
+    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "Annex B.2.1", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "Annex B.2.2", role = semantics)
 )]
 #[wire_transient(
     start_code,
@@ -33,16 +35,18 @@ pub enum NalPlacement {
 #[wire_transient(
     payload,
     doc = "Escaped NAL unit bytes (EBSP) excluding the start code and trailing zero bytes.",
-    note = "Must be non-empty; parsed by the codec-specific AVC or HEVC NAL unit grammar.",
+    note = "Must be non-empty. Parsed by the codec-specific AVC, HEVC or VVC NAL unit grammar.",
     reference(spec = media_standards::H264_V15, clause = "7.3.1", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "7.3.1.1", role = syntax)
+    reference(spec = media_standards::H265_V10, clause = "7.3.1.1", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "7.3.1.1", role = syntax)
 )]
 #[wire_transient(
     trailing_zero_8bits,
     doc = "Zero-valued padding bytes following the NAL unit before the next start code or end of stream.",
     note = "Each byte must be 0x00.",
     constraint = "Annex B.1.2",
-    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = constraint)
+    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = constraint),
+    reference(spec = media_standards::H266_V4, clause = "Annex B.2.2", role = constraint)
 )]
 pub struct AnnexB;
 

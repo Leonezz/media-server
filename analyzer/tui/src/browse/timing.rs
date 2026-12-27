@@ -296,6 +296,11 @@ fn selection_detail(tab: &SessionState, out: &mut Vec<Line<'static>>) {
                 WARNING,
             ));
             out.push(Line::styled(clean(&issue.code), WARNING));
+            if let Some(analyzer_core::DiagnosticEvidence::Container { start, end, .. }) =
+                issue.evidence
+            {
+                out.push(format!("Source bytes [{start}, {end})").into());
+            }
             if let Some(frame) = issue.frame_id {
                 out.push(format!("Enter → record #{}", frame.0).into());
             }

@@ -271,7 +271,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
         let servers = [
             IceServerConfig::turn("turn:PRIVATE_NAME", "PRIVATE_USER", "PRIVATE_KEY"),
             IceServerConfig::stun("stun:slow.test"),

@@ -1,6 +1,6 @@
 import { formatBytes, formatKbps } from '../../../lib/utils.ts';
 import { isPackager } from '../../../domains/association.ts';
-import { deliveryFailures, flvAudioHeader, projectNode } from '../../../domains/telemetry.ts';
+import { deliveryFailures, flvAudioHeader, projectNode, transportSummary } from '../../../domains/telemetry.ts';
 import type {
   CmafIngestSessionSnapshot,
   CmafPackagerSnapshot,
@@ -52,7 +52,12 @@ export function summarizePublisher(
   let protoExtra = `入站队列 ${qLen}/${qCap}`;
   let protoExtraTone: MetricCell['tone'] = qLen > 16 ? 'warn' : 'default';
 
-  if (pubSess?.meta.kind === 'webrtc_session') {
+  const transport = pubSess && transportSummary(pubSess);
+  if (transport) {
+    subtitle = [transport.label, transport.peer, transport.detail].join(' · ');
+    protoExtra = transport.activity + ' · ' + transport.quality;
+    protoExtraTone = transport.warning ? 'warn' : 'default';
+  } else if (pubSess?.meta.kind === 'webrtc_session') {
     const w = pubSess.snapshot as WebRtcSessionSnapshot;
     const { lossPct, metrics } = projectNode(pubSess);
     const jitter = metrics.jitter_ms;
@@ -107,7 +112,7 @@ export function summarizePublisher(
       tone: stallInfo.tone,
     },
     {
-      label: pubSess?.meta.kind === 'webrtc_session' ? 'RTP 丢包 / 抖动' : '入站通道队列',
+      label: transport ? transport.label + ' 传输' : pubSess?.meta.kind === 'webrtc_session' ? 'RTP 丢包 / 抖动' : '入站通道队列',
       value: protoExtra,
       tone: protoExtraTone,
     },
@@ -126,7 +131,7 @@ export function summarizePublisher(
     cells,
     footerLeft:
       firstParts.length > 0 ? firstParts.join(' · ') : `累计 V:${streamSnap.video_frames_total}`,
-    footerRight: pubSess?.meta.kind === 'webrtc_session' ? `入站队列 ${qLen}/${qCap}` : undefined,
+    footerRight: transport || pubSess?.meta.kind === 'webrtc_session' ? `入站队列 ${qLen}/${qCap}` : undefined,
     status: (streamClosed
       ? 'closed'
       : (streamSnap.ingest_stall?.current_freeze_ms ?? 0) > 0
@@ -263,6 +268,21 @@ export function summarizePlaySession(
   ];
   const progress: MetricCell = { label: '视频停顿 (60s)', value: stallInfo.text, tone: stallInfo.tone };
 
+  const transport = transportSummary(node);
+  if (transport) {
+    return {
+      ...playback,
+      badge: transport.label + ' 拉流',
+      subtitle: transport.peer + ' · ' + transport.detail,
+      cells: [
+        { label: '已发媒体帧', value: '视频 ' + sub.video_frames_sent + ' · 音频 ' + sub.audio_frames_sent },
+        { label: '累计数据包', value: transport.activity },
+        { label: '传输恢复', value: transport.quality, tone: transport.warning ? 'warn' : 'default' },
+        { label: '下行队列堆积', value: qStr, tone: qTone },
+      ],
+      peerAddr: transport.peer,
+    };
+  }
   switch (node.meta.kind) {
     case 'webrtc_session': {
       const w = node.snapshot as WebRtcSessionSnapshot;

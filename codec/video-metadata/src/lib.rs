@@ -20,6 +20,8 @@ pub use hdr10plus::Hdr10Plus;
     reference(spec = media_standards::ATSC_A72_1_2023, clause = "7.4.2", role = informative),
     reference(spec = media_standards::H264_V15, clause = "Annex D.1", role = informative),
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = informative),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = informative),
+    reference(spec = media_standards::H274_V4, clause = "8.3", role = informative),
     reference(spec = media_standards::AV1, clause = "5.8.2", role = informative)
 )]
 #[wire_transient(
@@ -33,6 +35,9 @@ pub use hdr10plus::Hdr10Plus;
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
     reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.3.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.3.2", role = semantics),
     reference(spec = media_standards::AV1, clause = "5.8.2", role = syntax),
     reference(spec = media_standards::AV1, clause = "6.7.2", role = semantics)
 )]
@@ -47,6 +52,9 @@ pub use hdr10plus::Hdr10Plus;
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
     reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.3.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.3.2", role = semantics),
     reference(spec = media_standards::AV1, clause = "5.8.2", role = syntax),
     reference(spec = media_standards::AV1, clause = "6.7.2", role = semantics)
 )]

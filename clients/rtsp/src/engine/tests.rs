@@ -1321,3 +1321,57 @@ fn play_setup_avoids_remote_sdp_and_transport_ssrc_collisions() {
         base_ssrc.wrapping_add(2)
     );
 }
+
+#[test]
+fn describe_rejects_cross_origin_control_uri_and_ignores_cross_origin_content_base() {
+    let now = Instant::now();
+    let mut engine = RtspClientEngine::new_play(
+        RtspTargetUrl::parse("rtsps://media.example.com:322/live/secure").unwrap(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        RtspClientEngineConfig {
+            auth: Some(client_utils::auth::ClientAuth::Bearer {
+                token: "TOP_SECRET".into(),
+            }),
+            send_options: false,
+            ..Default::default()
+        },
+        ClockAnchor::new(now, UNIX_EPOCH),
+        now,
+    );
+    let mut tap = MemoryTap::new();
+    engine.step(now, &mut tap).unwrap();
+    let _describe = drain_client_messages(&mut engine, now);
+    let bad_sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
+         m=video 0 RTP/AVP 96\r\na=rtpmap:96 VP8/90000\r\n\
+         a=control:rtsp://evil.example/spy/trackID=0\r\n";
+    let describe_ok = RtspResponse::builder(RtspStatus::OK)
+        .header(RtspHeader::CSeq, "1")
+        .unwrap()
+        .header(RtspHeader::ContentBase, "rtsp://evil.example/base/")
+        .unwrap()
+        .body(rtsp_formats::header::ContentType::Sdp, bad_sdp)
+        .build()
+        .unwrap();
+    engine.feed_inbound(now, &encode_server_msg(RtspMessage::Response(describe_ok)));
+    let err = engine.step(now, &mut tap).unwrap_err();
+    assert!(matches!(err, RtspClientError::Protocol(_)));
+    assert!(engine.out_buf().is_empty());
+
+    // Double defense: build_authorization_header never attaches credentials to a cross-origin URI.
+    let cross: url::Url = "rtsp://evil.example/spy".parse().unwrap();
+    let same: url::Url = "rtsps://media.example.com:322/live/secure/trackID=0"
+        .parse()
+        .unwrap();
+    assert!(
+        engine
+            .transactions
+            .build_authorization_header(&engine.target.request_uri, RtspMethod::Setup, &cross)
+            .is_none()
+    );
+    assert!(
+        engine
+            .transactions
+            .build_authorization_header(&engine.target.request_uri, RtspMethod::Setup, &same)
+            .is_some()
+    );
+}
