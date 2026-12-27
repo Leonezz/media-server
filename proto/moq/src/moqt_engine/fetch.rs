@@ -160,7 +160,7 @@ fn append_window(
         for object in group {
             append(FetchObjectRecord::Object {
                 group_id: object.group_id,
-                subgroup_id: window.subgroup_id(),
+                subgroup_id: Some(moq_adapter::egress::PackagedMoqObject::SUBGROUP_ID),
                 object_id: object.object_id,
                 publisher_priority: object.publisher_priority,
                 properties: object.properties.clone(),

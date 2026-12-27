@@ -4,7 +4,12 @@ mod range;
 pub use cache::{FetchWindow, MAX_CACHED_MEDIA_AGE};
 pub use range::{FillSettings, SubscriptionRange, SubscriptionSettings};
 
-use std::{collections::VecDeque, num::NonZeroU64, time::Instant};
+use std::{
+    collections::VecDeque,
+    num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 use cache::TrackCache;
 
@@ -20,7 +25,7 @@ use media_core::{MediaFrame, StreamMetadata};
 use moq_formats::{
     loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
     msf::{MsfCatalog, MsfCatalogDocument, MsfInitData, MsfInitSource},
-    primitives::{FullTrackName, GroupId, Location, ObjectId, PublisherPriority},
+    primitives::{FullTrackName, GroupId, Location, ObjectId, PublisherPriority, SubgroupId},
     transport::{kvp::RawKeyValuePair, params::TrackPropertySummary},
 };
 use wire_codec::{NaluPackaging, WireDecode, WireEncodeWith};
@@ -101,6 +106,10 @@ pub struct PackagedMoqObject {
 }
 
 impl PackagedMoqObject {
+    /// MSF-02 §4.1.1. The packager declares group mapping, so live delivery
+    /// and any FETCH or Fill of the same object identify the same subgroup.
+    pub const SUBGROUP_ID: SubgroupId = SubgroupId(0);
+
     /// Inspect the exact cached snapshot being transmitted. It may predate
     /// the live catalog. The local packager only emits independent catalogs.
     pub fn catalog_for_inspection(&self) -> MoqAdapterResult<Option<Bytes>> {
@@ -279,11 +288,40 @@ fn measured_bitrate(kbps: Option<f64>, limit: usize) -> Option<u64> {
         .map(|v| v.round() as u64)
 }
 
-fn check_successor(group: Option<GroupId>) -> MoqAdapterResult<()> {
-    if group == Some(GroupId(u64::MAX)) {
-        return Err(MoqAdapterError::LocationExhausted);
+struct PublicationGroups {
+    first: GroupId,
+    last: GroupId,
+}
+
+impl PublicationGroups {
+    // Reserve once per publication, without retaining a tombstone for every
+    // retired name. The process-wide counter also covers concurrent publishers.
+    const RESERVATION: u64 = 1 << 32;
+
+    fn reserve(next: &AtomicU64, started_at: SystemTime) -> MoqAdapterResult<Self> {
+        let micros = started_at
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
+        let epoch = u64::try_from(micros).map_err(|_| MoqAdapterError::LocationExhausted)?;
+        let previous = next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.max(epoch).checked_add(Self::RESERVATION)
+            })
+            .map_err(|_| MoqAdapterError::LocationExhausted)?;
+        let first = previous.max(epoch);
+        Ok(Self {
+            first: GroupId(first),
+            last: GroupId(first + Self::RESERVATION - 1),
+        })
     }
-    Ok(())
+
+    fn check_successor(&self, group: Option<GroupId>) -> MoqAdapterResult<()> {
+        if group.is_some_and(|id| id >= self.last) {
+            return Err(MoqAdapterError::LocationExhausted);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -299,7 +337,7 @@ struct CatalogConfig {
 /// Pure synchronous Sans-I/O egress packager converting [`MediaFrame`]s into MSF Catalog + LOC Objects,
 /// with bounded recent-group caching shared by standalone FETCH and subscription fills.
 pub struct MoqEgressEngine {
-    initial_group: GroupId,
+    groups: PublicationGroups,
     config: CatalogConfig,
     catalog_cache: TrackCache,
 
@@ -340,11 +378,33 @@ impl MoqEgressEngine {
         Self::with_initial_group(max_cached_groups, GroupId(0))
     }
 
+    /// MSF-02 §6.1. Each new client or server publication gets a disjoint
+    /// group range even if its wall clock regresses. A process restart only
+    /// has the Unix microsecond anchor, not the previous process's counter.
+    pub fn for_publication(
+        max_cached_groups: usize,
+        started_at: SystemTime,
+    ) -> MoqAdapterResult<Self> {
+        static NEXT_GROUP: AtomicU64 = AtomicU64::new(0);
+        let groups = PublicationGroups::reserve(&NEXT_GROUP, started_at)?;
+        Ok(Self::with_groups(max_cached_groups, groups))
+    }
+
     /// Seed all tracks from the owner's next unused group across publication
     /// generations. The owner must never attach two clocks to the same name.
     pub fn with_initial_group(max_cached_groups: usize, initial_group: GroupId) -> Self {
+        Self::with_groups(
+            max_cached_groups,
+            PublicationGroups {
+                first: initial_group,
+                last: GroupId(u64::MAX),
+            },
+        )
+    }
+
+    fn with_groups(max_cached_groups: usize, groups: PublicationGroups) -> Self {
         Self {
-            initial_group,
+            groups,
             config: CatalogConfig::default(),
             catalog_cache: TrackCache::new(1),
             video_group: None,
@@ -420,7 +480,7 @@ impl MoqEgressEngine {
             MoqStandardTrackKind::Video => self.video_group,
         };
         self.cache(track)
-            .window(start, end, self.initial_group, open_group)
+            .window(start, end, self.groups.first, open_group)
     }
 
     /// Bootstrap a subscriber from the current group. Closed groups remain available to FETCH.
@@ -478,7 +538,7 @@ impl MoqEgressEngine {
 
     fn check_audio_boundary(&self) -> MoqAdapterResult<()> {
         if self.audio_next_obj.0 > 0 {
-            check_successor(self.audio_group)?;
+            self.groups.check_successor(self.audio_group)?;
         }
         Ok(())
     }
@@ -556,7 +616,7 @@ impl MoqEgressEngine {
                     .video_group
                     .or_else(|| self.video_cache.evicted_through().map(|l| l.group));
                 if is_key {
-                    check_successor(previous)?;
+                    self.groups.check_successor(previous)?;
                     self.check_audio_boundary()?;
                 } else if self.video_next_obj.0 == u64::MAX {
                     return Err(MoqAdapterError::LocationExhausted);
@@ -640,7 +700,7 @@ impl MoqEgressEngine {
                 }
                 let group_id = match (self.video_group, is_key) {
                     (None, _) => {
-                        let g = previous.map_or(self.initial_group, GroupId::next);
+                        let g = previous.map_or(self.groups.first, GroupId::next);
                         self.video_group = Some(g);
                         self.video_next_obj = ObjectId(0);
                         g
@@ -737,7 +797,7 @@ impl MoqEgressEngine {
                 self.audio_window.commit(charge);
                 let group_id = match self.audio_group {
                     None => {
-                        let g = self.video_group.unwrap_or(self.initial_group);
+                        let g = self.video_group.unwrap_or(self.groups.first);
                         self.audio_group = Some(g);
                         self.audio_next_obj = ObjectId(0);
                         g
@@ -855,12 +915,12 @@ impl MoqEgressEngine {
             return Ok(Vec::new());
         }
         let previous = self.catalog_cache.largest().map(|loc| loc.group);
-        check_successor(previous)?;
+        self.groups.check_successor(previous)?;
         self.config = staged;
 
         let mut events = Vec::with_capacity(2);
         let group_id = match previous {
-            None => self.initial_group,
+            None => self.groups.first,
             Some(prev) => {
                 events.push(MoqEgressEvent::GroupEnded {
                     track: MoqStandardTrackKind::Catalog,
@@ -919,6 +979,54 @@ mod tests {
             ))
         ));
         assert_eq!(egress.latest_cached_group(Video), cached);
+    }
+
+    #[test]
+    fn reservations_follow_the_clock_without_reusing_groups_on_clock_regression() {
+        let next = AtomicU64::new(0);
+        let start = UNIX_EPOCH + Duration::from_micros(1234);
+        let first = PublicationGroups::reserve(&next, start).unwrap();
+        assert_eq!(first.first, GroupId(1234));
+        let same = PublicationGroups::reserve(&next, start).unwrap();
+        let earlier = PublicationGroups::reserve(&next, UNIX_EPOCH).unwrap();
+        assert_eq!(same.first, first.last.next());
+        assert_eq!(earlier.first, same.last.next());
+        let future = earlier.last.0 + 100;
+        let later =
+            PublicationGroups::reserve(&next, UNIX_EPOCH + Duration::from_micros(future)).unwrap();
+        assert_eq!(later.first, GroupId(future));
+    }
+
+    #[test]
+    fn exhausted_reservations_stop_before_advancing_any_track() {
+        let next = AtomicU64::new(u64::MAX - PublicationGroups::RESERVATION);
+        let last = PublicationGroups::reserve(&next, UNIX_EPOCH).unwrap();
+        assert_eq!(last.last, GroupId(u64::MAX - 1));
+        assert!(matches!(
+            PublicationGroups::reserve(&next, UNIX_EPOCH),
+            Err(MoqAdapterError::LocationExhausted)
+        ));
+        assert_eq!(next.load(Ordering::Relaxed), u64::MAX);
+
+        let now = Instant::now();
+        let mut egress = MoqEgressEngine::with_groups(
+            1,
+            PublicationGroups {
+                first: GroupId(8),
+                last: GroupId(8),
+            },
+        );
+        egress.push_frame(now, &keyframe()).unwrap();
+        for frame in [audio(0), keyframe()] {
+            assert!(matches!(
+                egress.push_frame(now, &frame),
+                Err(MoqAdapterError::LocationExhausted)
+            ));
+        }
+        for track in [Catalog, Video] {
+            assert_eq!(egress.largest_location(track).unwrap().group, GroupId(8));
+        }
+        assert!(egress.largest_location(Audio).is_none());
     }
 
     #[test]

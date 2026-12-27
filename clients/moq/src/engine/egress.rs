@@ -15,7 +15,7 @@ use moq_adapter::egress::{
 };
 use moq_formats::{
     loc::LocObjectProperties,
-    primitives::{FullTrackName, Location, RequestId, SubgroupId, TrackAlias},
+    primitives::{FullTrackName, Location, RequestId, TrackAlias},
     transport::{
         data_streams::ObjectStatus,
         params::{GroupOrder, LocationFilter, MessageParameter},
@@ -85,24 +85,18 @@ impl PeerTrackSubscription {
     }
 }
 
-// Only subgroup/datagram records carry a wire alias. A fill contributes to
+// Only subgroup records carry a wire alias. A fill contributes to
 // the subscription's handoff using its own FETCH_HEADER request ID.
 #[derive(Clone, Copy)]
 enum Transmission {
     Subgroup {
         alias: TrackAlias,
     },
-    Datagram {
-        alias: TrackAlias,
-    },
     Fill {
         owner: TrackAlias,
         subscription: RequestId,
-        subgroup: Option<SubgroupId>,
     },
-    Fetch {
-        subgroup: Option<SubgroupId>,
-    },
+    Fetch,
 }
 
 impl Transmission {
@@ -110,22 +104,14 @@ impl Transmission {
         match self {
             Self::Subgroup { alias } => TapMoqDelivery::Subgroup {
                 track_alias: alias.0,
-                // send_subgroup_object opens streams with SubgroupIdMode::Zero.
-                subgroup_id: 0,
+                subgroup_id: PackagedMoqObject::SUBGROUP_ID.0,
             },
-            Self::Datagram { alias } => TapMoqDelivery::Datagram {
-                track_alias: alias.0,
-            },
-            Self::Fill {
-                subscription,
-                subgroup,
-                ..
-            } => TapMoqDelivery::Fill {
+            Self::Fill { subscription, .. } => TapMoqDelivery::Fill {
                 subscription_id: subscription.0,
-                subgroup_id: subgroup.map(|id| id.0),
+                subgroup_id: Some(PackagedMoqObject::SUBGROUP_ID.0),
             },
-            Self::Fetch { subgroup } => TapMoqDelivery::Fetch {
-                subgroup_id: subgroup.map(|id| id.0),
+            Self::Fetch => TapMoqDelivery::Fetch {
+                subgroup_id: Some(PackagedMoqObject::SUBGROUP_ID.0),
             },
         }
     }
@@ -156,9 +142,20 @@ pub(super) struct Publisher {
 }
 
 impl Publisher {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(mode: &MoqSessionMode) -> MoqClientResult<Self> {
+        const CACHED_GROUPS: usize = 4;
+        let packager = match mode {
+            MoqSessionMode::Push { started_at, .. } => {
+                MoqEgressEngine::for_publication(CACHED_GROUPS, *started_at)?
+            }
+            _ => MoqEgressEngine::new(CACHED_GROUPS),
+        };
+        Ok(Self::with_packager(packager))
+    }
+
+    fn with_packager(packager: MoqEgressEngine) -> Self {
         Self {
-            packager: MoqEgressEngine::new(4),
+            packager,
             queued: VecDeque::new(),
             queued_bytes: 0,
             produced: HashSet::new(),
@@ -540,8 +537,8 @@ impl<T: WireTap> MoqClientEngine<T> {
         self.driver.stream_progress()
     }
 
-    /// Unique `Video` and `Audio` media objects actually submitted to outbound MOQT streams or
-    /// datagrams (excludes `Catalog` updates and frames still buffered awaiting `REQUEST_OK` or a
+    /// Unique `Video` and `Audio` media objects actually submitted to outbound MOQT streams
+    /// (excludes `Catalog` updates and frames still buffered awaiting `REQUEST_OK` or a
     /// peer `SUBSCRIBE`).
     pub fn frames_published(&self) -> u64 {
         self.publisher.frames_published
@@ -902,17 +899,6 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
-    fn uses_datagrams(&self, kind: MoqStandardTrackKind) -> bool {
-        kind == MoqStandardTrackKind::Audio
-            && matches!(
-                self.mode,
-                MoqSessionMode::Push {
-                    audio_over_datagram: true,
-                    ..
-                }
-            )
-    }
-
     fn transmit_packaged_object(
         &mut self,
         now: Instant,
@@ -920,21 +906,10 @@ impl<T: WireTap> MoqClientEngine<T> {
         obj: &PackagedMoqObject,
     ) {
         let alias = sub.track_alias;
-        let (transmission, accepted) = if self.uses_datagrams(obj.track) {
-            (
-                Transmission::Datagram { alias },
-                self.driver
-                    .moqt_mut()
-                    .map(|moqt| moqt.send_datagram_object(alias, obj)),
-            )
-        } else {
-            (
-                Transmission::Subgroup { alias },
-                self.driver
-                    .moqt_mut()
-                    .map(|moqt| moqt.send_subgroup_object(alias, obj, sub.settings.order)),
-            )
-        };
+        let accepted = self
+            .driver
+            .moqt_mut()
+            .map(|moqt| moqt.send_subgroup_object(alias, obj, sub.settings.order));
         match accepted {
             Some(Ok(true)) => {}
             Some(Err(error)) => {
@@ -946,7 +921,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 return;
             }
         }
-        self.record_transmission(now, sub.request_id, transmission, obj);
+        self.record_transmission(now, sub.request_id, Transmission::Subgroup { alias }, obj);
     }
 
     fn record_transmission(
@@ -957,9 +932,8 @@ impl<T: WireTap> MoqClientEngine<T> {
         obj: &PackagedMoqObject,
     ) {
         let location = obj.location();
-        if let Transmission::Subgroup { alias: owner }
-        | Transmission::Datagram { alias: owner }
-        | Transmission::Fill { owner, .. } = transmission
+        if let Transmission::Subgroup { alias: owner } | Transmission::Fill { owner, .. } =
+            transmission
         {
             self.publisher
                 .submitted
@@ -1066,7 +1040,7 @@ mod tests {
     fn submitted_locations_follow_the_replayable_object_window_inside_a_group() {
         use MoqStandardTrackKind::Video;
 
-        let mut publisher = Publisher::new();
+        let mut publisher = Publisher::with_packager(MoqEgressEngine::default());
         publisher.queued.push_back(object(Video, 0, 1));
         let at = |object| Location {
             group: GroupId(0),
@@ -1090,7 +1064,7 @@ mod tests {
     fn catalog_update_never_overtakes_media_queued_before_it() {
         use MoqStandardTrackKind::{Catalog, Video};
 
-        let mut publisher = Publisher::new();
+        let mut publisher = Publisher::with_packager(MoqEgressEngine::default());
         for (group, size) in [(0, 100), (1, 200)] {
             let ev = object(Video, group, size);
             publisher.queued_bytes += egress_event_bytes(&ev);
