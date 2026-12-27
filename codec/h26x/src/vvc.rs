@@ -2,7 +2,10 @@
 //! A malformed optional interpretation is recoverable only at a known
 //! payload boundary. The shared SEI reader still validates the entire EBSP.
 
+mod extract;
 mod hash;
+mod nesting;
+pub use nesting::VvcScalableNesting;
 pub(super) mod prefix;
 pub use hash::{VvcComponents, VvcDecodedPictureHash, VvcPictureHash, VvcPictureHashes};
 use prefix::*;
@@ -20,8 +23,8 @@ use super::{
 
 /// Detail retention is independent of the grammar and the Wire tree budget.
 /// In addition to at most MAX_SEI_MESSAGES descriptors, bound all allocations
-/// owned by user data, including nested caption and HDR10+ lists.
-const MAX_USER_DATA_HEAP_BYTES: usize = 512 * 1024;
+/// owned by their details, including nesting, captions and HDR10+ lists.
+const MAX_SEI_DETAIL_HEAP_BYTES: usize = 512 * 1024;
 
 /// One VVC SEI NAL. Only a contiguous prefix of the message details is kept,
 /// so indexes in this list also address the original Wire message scopes.
@@ -31,12 +34,31 @@ pub struct VvcSeiMessages {
     /// Complete messages after the retained prefix, still scanned for hashes and errors.
     pub omitted_messages: u32,
     hashes: VvcPictureHashes,
+    // Direct NAL-level facts remain available past the detail budget.
+    timing: nesting::Timing,
+    contents: nesting::Contents,
+    direct_hash: bool,
+    required_olss: u16,
+    omitted_nesting: Option<VvcSei>,
 }
 
 impl VvcSeiMessages {
-    /// Non-nested suffix declarations, including those beyond the detail budget.
+    /// Direct declarations only, including those beyond the detail budget.
+    /// A subpicture hash stays in its scalable nesting message.
     pub fn picture_hashes(&self) -> VvcPictureHashes {
         self.hashes
+    }
+
+    /// Non-scalable-nested BP, PT, DUI or SLI, including omitted details.
+    /// H.266 C.6 step 3 exempts this entire NAL from layer exclusion.
+    pub fn has_ols_timing(&self) -> bool {
+        self.timing.any()
+    }
+
+    /// Check D.6.2 against the active VPS for every parsed OLS selection,
+    /// including omitted nesting details. Layer-only messages impose no bound.
+    pub fn validate_ols_count(&self, total_num_olss: usize) -> WireCodecResult<()> {
+        nesting::check_ols_count(self.required_olss, total_num_olss)
     }
 
     /// Owned allocations only. The enclosing NAL owns the original EBSP.
@@ -45,7 +67,7 @@ impl VvcSeiMessages {
             + self
                 .messages
                 .iter()
-                .map(|m| user_data_bytes(&m.data))
+                .map(|m| detail_bytes(&m.data))
                 .sum::<usize>()
     }
 
@@ -53,15 +75,20 @@ impl VvcSeiMessages {
         &mut self,
         c: &mut SeiReader<'_>,
         placement: VvcSei,
+        nal_layer_id: Option<u8>,
         header: SeiPayload,
         budget: &mut usize,
     ) -> WireCodecResult<()> {
+        use nesting::{Contents, Timing};
+        let timing = Timing::for_kind(header.kind);
+        self.timing.merge(timing);
+        self.direct_hash |= header.kind == nesting::DECODED_PICTURE_HASH;
         let syntax = placement.syntax(header.kind);
         let start = c.logical_bits_read();
         let mut interpreted_bits = 0;
         let mut data = SeiData::Opaque;
         let result = payload(c, header, false, |b, h| {
-            let parsed = syntax.decode(b, h);
+            let parsed = syntax.decode(b, h, nal_layer_id);
             interpreted_bits = b.logical_bits_read() - start;
             let (value, remainder) = parsed?;
             data = value;
@@ -76,6 +103,19 @@ impl VvcSeiMessages {
                 _ => VvcSeiIssue::Invalid("invalid VVC SEI syntax"),
             }));
         }
+        let contents = match &data {
+            SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
+                self.required_olss = self.required_olss.max(sn.required_olss());
+                if sn.nested.has_ols_timing() {
+                    Contents::NestedTiming
+                } else {
+                    Contents::NestedOther
+                }
+            }
+            _ if timing.any() || matches!(syntax, VvcPayloadSyntax::Filler) => Contents::DirectOnly,
+            _ => Contents::Ordinary,
+        };
+        let composition = self.contents.observe(contents);
         let conflict = match &data {
             SeiData::Codec(VvcSeiPayload::DecodedPictureHash(dph)) => {
                 self.hashes.record(dph.hash())
@@ -89,7 +129,7 @@ impl VvcSeiMessages {
         };
         if self.omitted_messages == 0
             && self.messages.len() < MAX_SEI_MESSAGES
-            && let Some(left) = budget.checked_sub(user_data_bytes(&data))
+            && let Some(left) = budget.checked_sub(detail_bytes(&data))
         {
             *budget = left;
             self.messages.push(SeiMessage {
@@ -100,6 +140,9 @@ impl VvcSeiMessages {
             });
         } else {
             self.omitted_messages += 1;
+            if header.kind == nesting::SCALABLE_NESTING {
+                self.omitted_nesting = Some(placement);
+            }
         }
         if conflict {
             return Err(c.field_error(
@@ -109,13 +152,13 @@ impl VvcSeiMessages {
                 ),
             ));
         }
-        result
+        result.and(composition)
     }
 }
 
 /// Shared user data, mastering display and content light use the corresponding
 /// SeiData variants. Unknown and context-dependent syntax stays opaque.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VvcSeiPayload {
     /// A run of 0xff octets of the length specified in the message header.
     Filler,
@@ -142,6 +185,7 @@ pub enum VvcSeiPayload {
     ExtendedDrap(VvcExtendedDrap),
     PhaseIndication(VvcPhaseIndication),
     DecodedPictureHash(VvcDecodedPictureHash),
+    ScalableNesting(Box<VvcScalableNesting>),
     Invalid(VvcSeiIssue),
 }
 
@@ -157,8 +201,11 @@ fn buffer_bytes<T>(values: &Vec<T>) -> usize {
     values.capacity() * size_of::<T>()
 }
 
-fn user_data_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
+fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
     match data {
+        SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
+            size_of::<VvcScalableNesting>() + sn.retained_heap_bytes()
+        }
         SeiData::Registered(value) => size_of::<RegisteredData>() + provider_bytes(value),
         SeiData::Unregistered(value) => value.encoder_info.as_ref().map_or(0, buffer_bytes),
         _ => 0,
@@ -215,10 +262,31 @@ impl VvcSei {
         c: &mut C,
         field: FieldSpec,
     ) -> Result<VvcSeiMessages, SeiError> {
+        self.read_with_layer(c, field, None)
+    }
+
+    /// Read an SEI NAL with its header's nuh_layer_id, validating explicit
+    /// scalable nesting layer identifiers at their original bit positions.
+    pub fn read_in_layer<C: ByteCursor>(
+        self,
+        c: &mut C,
+        field: FieldSpec,
+        nal_layer_id: u8,
+    ) -> Result<VvcSeiMessages, SeiError> {
+        nesting::check_layer(nal_layer_id)?;
+        self.read_with_layer(c, field, Some(nal_layer_id))
+    }
+
+    fn read_with_layer<C: ByteCursor>(
+        self,
+        c: &mut C,
+        field: FieldSpec,
+        nal_layer_id: Option<u8>,
+    ) -> Result<VvcSeiMessages, SeiError> {
         check_ebsp_len(c.remaining()).map_err(SeiError::Limit)?;
         let start = c.current_byte_offset() as u32;
         let ebsp = c.remaining_bytes(field);
-        let parse = |b: &mut SeiReader<'_>| self.read_rbsp(b, &ebsp);
+        let parse = |b: &mut SeiReader<'_>| self.read_rbsp(b, &ebsp, nal_layer_id);
         if C::TRACING {
             let report = inspect_rbsp(Sei::<()>::SCHEMA.root, &ebsp, parse);
             c.mount_subtree_here(start, report.tree);
@@ -228,11 +296,16 @@ impl VvcSei {
         }
     }
 
-    fn read_rbsp(self, b: &mut SeiReader<'_>, ebsp: &[u8]) -> Result<VvcSeiMessages, SeiError> {
+    fn read_rbsp(
+        self,
+        b: &mut SeiReader<'_>,
+        ebsp: &[u8],
+        nal_layer_id: Option<u8>,
+    ) -> Result<VvcSeiMessages, SeiError> {
         let mut messages = VvcSeiMessages::default();
-        let mut budget = MAX_USER_DATA_HEAP_BYTES;
+        let mut budget = MAX_SEI_DETAIL_HEAP_BYTES;
         read_sei(b, ebsp, &[], SeiMode::Vvc(self), |c, header| {
-            messages.read_message(c, self, header, &mut budget)
+            messages.read_message(c, self, nal_layer_id, header, &mut budget)
         })?;
         Ok(messages)
     }
@@ -259,7 +332,7 @@ impl VvcSei {
             (Prefix, 56) => "green_metadata",
             (Prefix, 130) => "decoding_unit_info",
             (Suffix, 132) => return VvcPayloadSyntax::DecodedPictureHash,
-            (_, 133) => "scalable_nesting",
+            (_, nesting::SCALABLE_NESTING) => return VvcPayloadSyntax::ScalableNesting(self),
             (Prefix, 137) => return VvcPayloadSyntax::MasteringDisplay,
             (Prefix, 142) => "colour_transform_info",
             (Prefix, 144) => return VvcPayloadSyntax::ContentLight,
@@ -310,6 +383,7 @@ enum VvcPayloadSyntax {
     MasteringDisplay,
     ContentLight,
     DecodedPictureHash,
+    ScalableNesting(VvcSei),
     Other(&'static str),
 }
 
@@ -325,6 +399,7 @@ impl VvcPayloadSyntax {
             Self::MasteringDisplay => "mastering_display_colour_volume",
             Self::ContentLight => "content_light_level_info",
             Self::DecodedPictureHash => VvcDecodedPictureHash::SCHEMA.name(),
+            Self::ScalableNesting(_) => VvcScalableNesting::SCHEMA.name(),
             Self::Other(name) => name,
         }
     }
@@ -333,6 +408,7 @@ impl VvcPayloadSyntax {
         self,
         c: &mut SeiReader<'_>,
         header: SeiPayload,
+        nal_layer_id: Option<u8>,
     ) -> WireCodecResult<(SeiData<VvcSeiPayload>, SeiRemainder)> {
         use SeiRemainder::{Extension, Opaque};
         Ok(match self {
@@ -388,6 +464,15 @@ impl VvcPayloadSyntax {
                 (
                     SeiData::Codec(VvcSeiPayload::DecodedPictureHash(value)),
                     tail,
+                )
+            }
+            Self::ScalableNesting(placement) => {
+                let nesting = c.scope(VvcScalableNesting::SCHEMA.root, |c| {
+                    VvcScalableNesting::decode(c, placement, nal_layer_id)
+                })?;
+                (
+                    SeiData::Codec(VvcSeiPayload::ScalableNesting(Box::new(nesting))),
+                    Extension,
                 )
             }
             Self::Other(_) => (SeiData::Opaque, Opaque),

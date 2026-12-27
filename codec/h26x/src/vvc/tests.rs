@@ -24,7 +24,7 @@ fn plain(placement: VvcSei, ebsp: &[u8]) -> Result<VvcSeiMessages, SeiError> {
 
 fn inspect(placement: VvcSei, ebsp: &[u8]) -> InspectReport<VvcSeiMessages, SeiError> {
     let report = inspect_rbsp(Sei::<()>::SCHEMA.root, ebsp, |b| {
-        placement.read_rbsp(b, ebsp)
+        placement.read_rbsp(b, ebsp, None)
     });
     let decoded = plain(placement, ebsp);
     assert_eq!(
@@ -378,10 +378,10 @@ fn late_hashes_and_framing_are_checked_after_detail_and_tree_omission() {
 }
 
 fn codec(sei: &VvcSeiMessages, i: usize) -> VvcSeiPayload {
-    let SeiData::Codec(value) = sei.messages[i].data else {
+    let SeiData::Codec(value) = &sei.messages[i].data else {
         panic!("expected VVC payload at index {i}");
     };
-    value
+    value.clone()
 }
 
 #[test]
@@ -783,7 +783,7 @@ fn nested_hdr_heap_limit_does_not_hide_late_hash_declarations() {
         + size_of::<ProcessingWindow>()
         + 2 * size_of::<Distribution>()
         + 2 * size_of::<Anchor>();
-    let limit = MAX_USER_DATA_HEAP_BYTES / cost;
+    let limit = MAX_SEI_DETAIL_HEAP_BYTES / cost;
     assert!(limit < MAX_SEI_MESSAGES);
     let mut raw = message.repeat(limit + 1);
     raw.extend([132, 4, 1, 0x80, 0x12, 0x34, 0x80]);
@@ -1159,3 +1159,5 @@ fn mounted_ebsp_offsets_and_diagnostics_include_the_enclosing_prefix_once() {
         BitPos::new(16, 0)
     );
 }
+
+mod nesting;
