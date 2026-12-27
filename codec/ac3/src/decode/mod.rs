@@ -245,7 +245,7 @@ impl Decoder {
 
     fn next_input(&mut self) {
         if let Some(previous) = &mut self.previous {
-            previous.inputs_back = 1;
+            previous.inputs_back += 1;
         }
         self.transients.next_input();
     }

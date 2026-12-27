@@ -22,7 +22,8 @@ fn declaration<'a>(access: &Access<'a>) -> Result<Option<&'a Eac3Config>, AudioI
 
 /// Rebuild the bounded pre-noise and overlap history on a cold seek.
 /// A packet may carry one to six blocks, including several time groups.
-/// A missing programme breaks continuity. Corrupt inputs still fail.
+/// A missing programme starts a new run. A clock gap inside the required
+/// history could hide an announcement, so it cannot serve as a cold start.
 pub(super) fn preroll(
     decoder: &mut Eac3Decoder,
     access: &Access<'_>,
@@ -42,26 +43,30 @@ pub(super) fn preroll(
         let failed = |issue: AudioIssue| issue.at(prior.frame, STAGE);
         let bytes = prior.bounded_bytes(Eac3Packet::MAX_BYTES).map_err(failed)?;
         let packet = Eac3Packet::decode_exact(&bytes[..]).map_err(|e| failed(e.into()))?;
+        // Check the nearest packet before trusting its duration or moving
+        // past it. The syntax reader has already computed the CRC residues.
+        packet.validate_crc().map_err(|e| failed(e.into()))?;
+        let config = declaration(&prior).map_err(failed)?;
+        if let Some(config) = config {
+            packet
+                .validate_config(config)
+                .map_err(|e| failed(e.into()))?;
+        }
         match packet.program(decoder.selection().id()) {
             Ok(_) => blocks += usize::from(packet.blocks()),
-            Err(Ac3Error::MissingProgram { .. }) => {
-                packet.validate_crc().map_err(|e| failed(e.into()))?;
-                if let Some(config) = declaration(&prior).map_err(failed)? {
-                    packet
-                        .validate_config(config)
-                        .map_err(|e| failed(e.into()))?;
-                }
-                break;
-            }
+            Err(Ac3Error::MissingProgram { .. }) => break,
             Err(e) => return Err(failed(e.into())),
         }
-        history.push((prior, bytes));
+        // Retain only the session references. A fragmented sample may
+        // require a separate allocation as large as an entire packet.
+        history.push((prior, config));
     }
-    for (prior, bytes) in history.into_iter().rev() {
+    for (prior, config) in history.into_iter().rev() {
         let failed = |issue: AudioIssue| issue.at(prior.frame, STAGE);
         check(cancelled).map_err(failed)?;
+        let bytes = prior.bounded_bytes(Eac3Packet::MAX_BYTES).map_err(failed)?;
         decoder
-            .decode_pcm(&bytes, declaration(&prior).map_err(failed)?)
+            .decode_pcm(&bytes, config)
             .map_err(|e| failed(e.into()))?;
     }
     Ok(())

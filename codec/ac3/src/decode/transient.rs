@@ -276,7 +276,13 @@ impl History {
         if !self.active() {
             return;
         }
-        let raw = Arc::from(&*pcm);
+        // Keep unmodified PCM starting with the first delayed source
+        // block. Far-future announcements need no samples yet.
+        let raw = self
+            .events
+            .iter()
+            .any(Event::needs_history)
+            .then(|| Arc::from(&*pcm));
         self.events.retain_mut(|event| {
             let channel = info
                 .as_deref_mut()
@@ -285,12 +291,12 @@ impl History {
             event.elapsed += BLOCK;
             event.elapsed < event.parameters.interval().end
         });
-        if self.active() {
+        if let Some(pcm) = raw {
             if self.recent.len() == DELAY_BLOCKS {
                 self.recent.pop_back();
             }
             self.recent.push_front(RawBlock {
-                pcm: raw,
+                pcm,
                 current: current.clone(),
                 previous: previous.cloned(),
             });
@@ -301,6 +307,12 @@ impl History {
 }
 
 impl Event {
+    fn needs_history(&self) -> bool {
+        let end = self.elapsed + BLOCK;
+        let interval = self.parameters.interval();
+        end < interval.end && end + self.parameters.delay() > interval.start
+    }
+
     fn apply(
         &self,
         pcm: &mut [f32],
@@ -339,14 +351,14 @@ impl Event {
                 delayed: Vec::with_capacity(end - i),
             });
             for j in i..end {
-                let gain = match phase {
-                    TransientPhase::FadeIn => INCOMING[self.elapsed + j - interval.start],
-                    TransientPhase::Replace => 1.,
-                    TransientPhase::FadeOut => OUTGOING[interval.end - self.elapsed - j - 1],
-                };
                 let out = &mut pcm[j * stride + self.slot];
-                let original = *out * (1. - gain);
-                let delayed = source.pcm[(offset + j - i) * stride + self.slot] * gain;
+                let input = source.pcm[(offset + j - i) * stride + self.slot];
+                let mix = |gain: f32| (*out * (1. - gain), input * gain);
+                let (original, delayed) = match phase {
+                    TransientPhase::FadeIn => mix(INCOMING[self.elapsed + j - interval.start]),
+                    TransientPhase::Replace => (0., input),
+                    TransientPhase::FadeOut => mix(OUTGOING[interval.end - self.elapsed - j - 1]),
+                };
                 *out = original + delayed;
                 if let Some(part) = &mut segment {
                     part.original.push(original);
