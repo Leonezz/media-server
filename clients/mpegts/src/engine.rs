@@ -1,15 +1,14 @@
 //! Zero-cost `WireTap`-instrumented MPEG-TS streaming demux engine.
 
-use std::{collections::HashMap, time::Instant};
+use std::time::Instant;
 
 use client_utils::{
     sink::SequencedMediaFrame,
-    tap::{TapDir, TapEvent, TapQosEvent, TapSequencer, TapTransportKind, TapUnitId, WireTap},
+    tap::{TapDir, TapEvent, TapMpegTsPackets, TapSequencer, TapTransportKind, WireTap},
 };
 use mpegts_adapter::{
     DemuxTraceEvent, MpegTsDemuxConfig, MpegTsStreamDemuxEngine, MpegTsStreamInfo,
 };
-use smallvec::SmallVec;
 
 use crate::errors::MpegTsClientResult;
 
@@ -25,7 +24,7 @@ pub(crate) enum DemuxInput<B> {
 pub struct MpegTsTapDemuxEngine {
     demux: MpegTsStreamDemuxEngine,
     sequencer: TapSequencer,
-    pkt_units: HashMap<u64, TapUnitId>,
+    pkt_units: TapMpegTsPackets,
     packets_received: u64,
     frames_emitted: u64,
     bytes_received: u64,
@@ -38,7 +37,7 @@ impl MpegTsTapDemuxEngine {
         Self {
             demux: MpegTsStreamDemuxEngine::new(config),
             sequencer: TapSequencer::new(),
-            pkt_units: HashMap::new(),
+            pkt_units: TapMpegTsPackets::default(),
             packets_received: 0,
             frames_emitted: 0,
             bytes_received: 0,
@@ -67,8 +66,8 @@ impl MpegTsTapDemuxEngine {
         self.demux.cc_discontinuities()
     }
 
-    pub fn has_pending_discontinuity(&mut self) -> bool {
-        self.demux.has_pending_discontinuity()
+    pub fn take_video_discontinuity(&mut self) -> bool {
+        self.demux.take_video_discontinuity()
     }
 
     pub fn last_batch_inband(&self) -> &[bool] {
@@ -171,20 +170,29 @@ impl MpegTsTapDemuxEngine {
                 self.pkt_units.clear();
             }
             DemuxInput::SegmentEnd => self.demux.finish_segment_traced(record)?,
-            DemuxInput::Eof => self.demux.finish_eof_traced(record)?,
+            DemuxInput::Eof => {
+                self.demux.finish_eof_traced(record)?;
+                self.pkt_units.clear();
+            }
         }
-        // Bound `pkt_units` in long live streams while keeping recent packet IDs for in-flight PES.
-        if self.pkt_units.len() > 16_384 {
-            let cutoff = self.packets_received.saturating_sub(8_192);
-            self.pkt_units.retain(|&seq, _| seq >= cutoff);
+        if T::ENABLED {
+            self.pkt_units.trim(&self.demux);
         }
         Ok(())
     }
 
-    pub fn finish_eof(&mut self) -> MpegTsClientResult<()> {
-        let mut sink = Vec::new();
-        self.demux.finish_eof(&mut sink)?;
-        Ok(())
+    /// Finish a stream fed by `push_bytes`, preserving the same sequence
+    /// for the final pictures and their transport evidence.
+    pub fn finish_eof<T: WireTap>(
+        &mut self,
+        now: Instant,
+        tap: &mut T,
+        out: &mut Vec<SequencedMediaFrame>,
+    ) -> MpegTsClientResult<()> {
+        let mut seq = std::mem::take(&mut self.sequencer);
+        let result = self.finish_eof_with_sequencer(now, &mut seq, tap, out);
+        self.sequencer = seq;
+        result
     }
 }
 
@@ -194,7 +202,7 @@ pub(crate) fn record_trace_event<T: WireTap>(
     now: Instant,
     sequencer: &mut TapSequencer,
     tap: &mut T,
-    pkt_units: &mut HashMap<u64, TapUnitId>,
+    pkt_units: &mut TapMpegTsPackets,
     packets_received: &mut u64,
     frames_emitted: &mut u64,
     raw_inband: &mut Vec<bool>,
@@ -228,27 +236,13 @@ pub(crate) fn record_trace_event<T: WireTap>(
         }
         DemuxTraceEvent::Psi(_) => {}
         DemuxTraceEvent::Frame(df) => {
-            let df = *df;
+            let mut df = *df;
             let frame_seq = sequencer.next_frame_seq();
             *frames_emitted += 1;
             raw_inband.push(df.is_inband_config);
             raw_after_discontinuity.push(df.after_discontinuity);
             if T::ENABLED {
-                let units: SmallVec<[TapUnitId; 4]> = df
-                    .packet_seqs
-                    .iter()
-                    .filter_map(|seq| pkt_units.get(seq).copied())
-                    .collect();
-                tap.on_event(
-                    now,
-                    TapEvent::Qos(TapQosEvent::FrameLineage {
-                        frame_seq,
-                        units,
-                        missing_fragments: u16::from(df.after_discontinuity),
-                        source: None,
-                        is_keyframe: df.frame.is_video_key_frame() || df.frame.is_sequence_header(),
-                    }),
-                );
+                tap.on_event(now, TapEvent::Qos(pkt_units.lineage(frame_seq, &mut df)));
             }
             out.push(SequencedMediaFrame {
                 frame_seq,

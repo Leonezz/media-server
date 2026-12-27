@@ -14,6 +14,7 @@ test-support = []
 default = ["hyper-client", "media-sink"]
 dtls = ["dep:dimpl", "dep:p256", "dep:rcgen"]
 media-sink = ["dep:media-core", "dep:tracing"]
+mpegts-tap = ["media-sink", "dep:mpegts-adapter"]
 ws-client = ["dep:ws-formats", "media-sink"]
 hyper-client = [
     "dep:http",
@@ -49,6 +50,7 @@ tokio-util = { workspace = true, features = ["io"] }
 url = { workspace = true }
 
 media-core = { workspace = true, optional = true }
+mpegts-adapter = { workspace = true, optional = true }
 ws-formats = { workspace = true, optional = true }
 
 [dev-dependencies]

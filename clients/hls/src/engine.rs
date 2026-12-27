@@ -14,7 +14,7 @@ use hls_formats::{
 };
 use httpfmp4_client::{
     engine::HttpFmp4DemuxEngine,
-    segmented::{LayerFailures, MediaProgress, SegmentPurpose},
+    segmented::{LayerFailures, MediaProgress, MpegTsVideoTail, SegmentPurpose},
 };
 use media_core::{
     MediaFrame, StreamMetadata, SubtitleFormat, TimedStreamEvent, TimedSubtitleSample,
@@ -103,6 +103,12 @@ pub enum HlsAction {
         delay: Duration,
         url: Url,
     },
+    /// Drain only pictures proven closed on the old timeline. The step
+    /// belonging to the new sequence remains queued until acknowledged.
+    FinishTimeline {
+        role: HlsTrackRole,
+        next_sequence: u64,
+    },
     /// A declared full-segment gap (`#EXT-X-GAP`) in ordered playback, after the valid prefix.
     MissingSegment {
         role: HlsTrackRole,
@@ -159,6 +165,14 @@ impl fmt::Debug for HlsAction {
                 .field("role", role)
                 .field("delay", delay)
                 .finish_non_exhaustive(),
+            Self::FinishTimeline {
+                role,
+                next_sequence,
+            } => f
+                .debug_struct("FinishTimeline")
+                .field("role", role)
+                .field("next_sequence", next_sequence)
+                .finish(),
             Self::MissingSegment { role, msn } => f
                 .debug_struct("MissingSegment")
                 .field("role", role)
@@ -180,6 +194,7 @@ impl HlsAction {
     pub fn role(&self) -> Option<HlsTrackRole> {
         match self {
             Self::FetchInit { role, .. }
+            | Self::FinishTimeline { role, .. }
             | Self::FetchPart { role, .. }
             | Self::MissingSegment { role, .. }
             | Self::MissingPart { role, .. }
@@ -391,6 +406,7 @@ struct HlsTrackState {
     latest_observed_map: Option<(u64, HlsInit)>,
     progress: Option<SampleProgress>,
     response_progress: Option<SampleProgress>,
+    ts_tail: MpegTsVideoTail,
     consumed_segments: HashSet<u64>,
     consumed_parts: HashSet<(u64, u32)>,
     last_consumed_msn: Option<u64>,
@@ -430,6 +446,7 @@ impl HlsTrackState {
             latest_observed_map: None,
             progress: None,
             response_progress: None,
+            ts_tail: MpegTsVideoTail::default(),
             consumed_segments: HashSet::new(),
             consumed_parts: HashSet::new(),
             last_consumed_msn: None,
@@ -477,6 +494,13 @@ impl HlsTrackState {
         let video = self.may_have_video();
         self.awaiting_independent_part = video;
         self.awaiting_video_keyframe = video;
+    }
+
+    fn skip_media(&mut self) {
+        // No continuity counter is guaranteed to expose a whole missing
+        // segment. Never join a buffered PES or picture across that gap.
+        self.demux.reset_transport();
+        self.require_random_access();
     }
 
     fn note_discontinuity_sequence(&mut self, disc_seq: u64) {
@@ -1270,6 +1294,20 @@ impl HlsPullEngine {
 
     pub fn next_action(&mut self) -> HlsAction {
         while let Some(step) = self.next_ready_step() {
+            if let Some(role) = step.role()
+                && let Some(next_sequence) = step.discontinuity_sequence()
+                && let Some(track) = self.track_mut(role)
+                && track
+                    .active_discontinuity_sequence
+                    .is_some_and(|old| old != next_sequence)
+                && track.demux.has_pending_vvc()
+            {
+                self.queue.push_front(step);
+                return HlsAction::FinishTimeline {
+                    role,
+                    next_sequence,
+                };
+            }
             let next = match step {
                 Step::Init {
                     role,
@@ -1304,7 +1342,7 @@ impl HlsPullEngine {
                         track.missing_segment_attempts.remove(&msn);
                         track.missing_part_attempts.retain(|&(m, _), _| m != msn);
                         track.mark_segment_consumed(msn);
-                        track.require_random_access();
+                        track.skip_media();
                         self.segments_skipped += 1;
                         continue;
                     }
@@ -1337,7 +1375,7 @@ impl HlsPullEngine {
                     if gap || (!ordered && track.awaiting_independent_part && !independent) {
                         track.missing_part_attempts.remove(&(msn, part));
                         track.mark_part_consumed(msn, part);
-                        track.require_random_access();
+                        track.skip_media();
                         self.parts_skipped += 1;
                         continue;
                     }

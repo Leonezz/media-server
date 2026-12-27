@@ -302,6 +302,178 @@ pub struct TapSampleSource {
     pub discontinuity_sequence: Option<u64>,
 }
 
+/// Source facts only the demuxer can supply at the point it commits a frame.
+#[cfg(feature = "media-sink")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TapFrameSource {
+    IsoBmff(TapSampleSource),
+    #[cfg(feature = "mpegts-tap")]
+    MpegTsVvc(Box<TapVvcSource>),
+    /// The adapter synthesized a configuration immediately before the AU.
+    /// It shares the track identity and epoch, but owns no physical bytes.
+    #[cfg(feature = "mpegts-tap")]
+    MpegTsVvcConfig {
+        pid: u16,
+        discontinuity_sequence: Option<u64>,
+        after_discontinuity: bool,
+    },
+}
+
+/// Original demux packet numbers correspond one-to-one with FrameLineage::units.
+/// The slices address the 188-byte TS packets inside any outer stride.
+#[cfg(feature = "mpegts-tap")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct TapVvcSource {
+    pub pid: u16,
+    /// Manifest clock epoch for HLS, absent for a raw TS stream.
+    pub discontinuity_sequence: Option<u64>,
+    /// A complete recovery picture, after discarding earlier damaged data.
+    pub after_discontinuity: bool,
+    pub pts_ticks_rel: u64,
+    pub dts_ticks_rel: u64,
+    pub packet_seqs: Vec<u64>,
+    pub framed_slices: Vec<mpegts_adapter::PacketSliceRef>,
+    pub source: mpegts_adapter::VvcAccessUnitSource,
+}
+
+#[cfg(feature = "mpegts-tap")]
+impl std::fmt::Debug for TapVvcSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TapVvcSource")
+            .field("pid", &self.pid)
+            .field("packets", &self.packet_seqs.len())
+            .field("pes", &self.source.pes.len())
+            .field("nals", &self.source.nals.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "mpegts-tap")]
+impl TapVvcSource {
+    pub fn retained_bytes(&self) -> usize {
+        use mpegts_adapter::{PacketSliceRef, VvcNalSource, VvcPesSource};
+        size_of::<Self>()
+            + self.packet_seqs.capacity() * size_of::<u64>()
+            + self.framed_slices.capacity() * size_of::<PacketSliceRef>()
+            + self.source.nals.capacity() * size_of::<VvcNalSource>()
+            + self.source.pes.capacity() * size_of::<VvcPesSource>()
+            + self
+                .source
+                .pes
+                .iter()
+                .map(|pes| {
+                    pes.header_slices.capacity() * size_of::<PacketSliceRef>()
+                        + pes.header.extra_optional_fields.len()
+                })
+                .sum::<usize>()
+    }
+}
+
+/// Per-demuxer association between transport packet numbers and capture IDs.
+/// Keep the normal rolling history plus only the older packets that still
+/// belong to an uncommitted VVC picture. The demuxer's own budgets bound those.
+#[cfg(feature = "mpegts-tap")]
+#[derive(Default)]
+pub struct TapMpegTsPackets {
+    units: std::collections::HashMap<u64, TapUnitId>,
+    next_trim: usize,
+    pub discontinuity_sequence: Option<u64>,
+}
+
+#[cfg(feature = "mpegts-tap")]
+impl TapMpegTsPackets {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn insert(&mut self, packet_seq: u64, unit: TapUnitId) {
+        self.units.insert(packet_seq, unit);
+    }
+
+    pub fn trim(&mut self, demux: &mpegts_adapter::MpegTsStreamDemuxEngine) {
+        self.trim_at(demux.packet_seq(), demux.pending_vvc_packet_seqs());
+    }
+
+    fn trim_at(&mut self, next: u64, pending: impl Iterator<Item = u64>) {
+        const HISTORY: usize = 8_192;
+        if self.units.len() <= self.next_trim.max(2 * HISTORY) {
+            return;
+        }
+        let cutoff = next.saturating_sub(HISTORY as u64);
+        let keep: std::collections::HashSet<_> = pending.filter(|&n| n < cutoff).collect();
+        self.units
+            .retain(|&seq, _| seq >= cutoff || keep.contains(&seq));
+        // Amortize the scan even if one access unit exceeds the history window.
+        self.next_trim = self.units.len() + HISTORY;
+    }
+
+    pub fn lineage(&self, frame_seq: u64, df: &mut mpegts_adapter::DemuxedFrame) -> TapQosEvent {
+        let units: SmallVec<[_; 4]> = df
+            .packet_seqs
+            .iter()
+            .filter_map(|seq| self.units.get(seq).copied())
+            .collect();
+        let is_vvc = df.is_vvc();
+        let source = if let Some(mut source) = df.vvc_source.take() {
+            for pes in &mut source.pes {
+                // A short optional field may share a buffer with the start of
+                // the payload. Retain and charge exactly the header bytes.
+                let extra = &mut pes.header.extra_optional_fields;
+                if !extra.is_empty() {
+                    *extra = Bytes::copy_from_slice(extra);
+                }
+            }
+            Some(TapFrameSource::MpegTsVvc(Box::new(TapVvcSource {
+                pid: df.pid.get(),
+                discontinuity_sequence: self.discontinuity_sequence,
+                after_discontinuity: df.after_discontinuity,
+                pts_ticks_rel: df.pts_ticks_rel,
+                dts_ticks_rel: df.dts_ticks_rel,
+                packet_seqs: std::mem::take(&mut df.packet_seqs).into_vec(),
+                framed_slices: std::mem::take(&mut df.framed_slices),
+                source: *source,
+            })))
+        } else if is_vvc && df.is_synthesized_config {
+            Some(TapFrameSource::MpegTsVvcConfig {
+                pid: df.pid.get(),
+                discontinuity_sequence: self.discontinuity_sequence,
+                after_discontinuity: df.after_discontinuity,
+            })
+        } else {
+            None
+        };
+        TapQosEvent::FrameLineage {
+            frame_seq,
+            units,
+            source,
+            missing_fragments: u16::from(df.after_discontinuity && !is_vvc),
+            is_keyframe: df.frame.is_video_key_frame() || df.frame.is_sequence_header(),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "mpegts-tap"))]
+#[test]
+fn ts_history_uses_demux_sequence_and_preserves_only_pending_old_packets() {
+    let mut packets = TapMpegTsPackets::default();
+    for seq in 0..16_400 {
+        packets.insert(seq, TapUnitId(seq + 1));
+    }
+    packets.trim_at(16_400, [1, 3, 16_399].into_iter());
+    assert!(!packets.units.contains_key(&0));
+    assert_eq!(packets.units.get(&1), Some(&TapUnitId(2)));
+    assert_eq!(packets.units.get(&3), Some(&TapUnitId(4)));
+    assert!(!packets.units.contains_key(&(16_400 - 8_193)));
+    assert!(packets.units.contains_key(&(16_400 - 8_192)));
+    assert!(packets.units.contains_key(&16_399));
+    for seq in 16_400..25_000 {
+        packets.insert(seq, TapUnitId(seq + 1));
+    }
+    packets.trim_at(25_000, std::iter::empty());
+    assert_eq!(packets.units.len(), 8_192);
+    assert!(!packets.units.contains_key(&1));
+}
+
 /// Tier 4: Transport-level QoS & assembled `MediaFrame` lineage correlation events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapQosEvent {
@@ -323,7 +495,7 @@ pub enum TapQosEvent {
     FrameLineage {
         frame_seq: u64,
         #[cfg(feature = "media-sink")]
-        source: Option<TapSampleSource>,
+        source: Option<TapFrameSource>,
         units: SmallVec<[TapUnitId; 4]>,
         missing_fragments: u16,
         is_keyframe: bool,
@@ -592,7 +764,26 @@ impl TapEvent {
                 } => namespace.len() + raw_json.len(),
             },
             Self::Qos(q) => match q {
-                TapQosEvent::FrameLineage { units, .. } => units.len() * size_of::<TapUnitId>(),
+                TapQosEvent::FrameLineage {
+                    units,
+                    #[cfg(feature = "mpegts-tap")]
+                    source,
+                    ..
+                } => {
+                    let bytes = units.len() * size_of::<TapUnitId>();
+                    #[cfg(feature = "mpegts-tap")]
+                    let bytes = if let Some(TapFrameSource::MpegTsVvc(vvc)) = source {
+                        let unit_bytes = if units.spilled() {
+                            units.capacity() * size_of::<TapUnitId>()
+                        } else {
+                            bytes
+                        };
+                        unit_bytes.saturating_add(vvc.retained_bytes())
+                    } else {
+                        bytes
+                    };
+                    bytes
+                }
                 TapQosEvent::Feedback { detail, .. } => detail.len(),
                 _ => 0,
             },

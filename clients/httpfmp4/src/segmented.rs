@@ -23,7 +23,9 @@ pub use driver::{
 pub use source::{
     ResourceBody, ResourceKind, ResourceRequest, ResourceResponse, SegmentPurpose, SegmentSource,
 };
-pub use track::{AccessPointProbe, MediaProgress, SegmentContinuation, TrackInput};
+pub use track::{
+    AccessPointProbe, MediaProgress, MpegTsVideoTail, SegmentContinuation, TrackInput,
+};
 
 /// Failures of optional layer changes that the owner has decided to absorb.
 /// Never pass a candidate URL, representation ID or layer preference here.
