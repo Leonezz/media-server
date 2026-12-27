@@ -7,7 +7,7 @@ use analyzer_app::{
     AnalysisView, AppCommand, ReferenceGraph, ReferenceSlot, SessionState, VideoComparison,
 };
 use analyzer_core::{EntityAnchor, FrameId, SliceReferences, presentation::PictureId};
-use analyzer_playback::{DecodeState, regions::Slot};
+use analyzer_playback::{DecodeState, prediction::UnitOrigin, regions::Slot};
 use analyzer_runtime::decode::DecodedPicture;
 
 use super::Probe;
@@ -27,8 +27,9 @@ enum Entry<'a> {
 
 /// Reference-list links require a confirmed selection. A picture-only
 /// decoder instead identifies the producer of a specific reconstruction.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Link {
+    Syntax(UnitOrigin),
     Pair(ReferenceSlot, FrameId),
     Picture(PictureId),
     Collocated(FrameId),
@@ -37,6 +38,12 @@ pub(super) enum Link {
 impl Link {
     pub(super) fn command(self, tab: &SessionState, id: FrameId) -> Option<AppCommand> {
         let anchor = match self {
+            Self::Syntax(origin) => {
+                if origin.resolve(&tab.session)?.frame_id != id {
+                    return None;
+                }
+                return Some(AppCommand::RevealUnitSource(origin));
+            }
             Self::Pair(slot, target) => {
                 let comparison = VideoComparison::Reference(slot);
                 if target == id || tab.comparison_target(comparison)? != target {

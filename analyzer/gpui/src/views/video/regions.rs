@@ -3,10 +3,11 @@ use analyzer_core::{AnalysisEntity, AnalysisSession, FrameId, ViewKind, presenta
 use analyzer_playback::{
     dependencies::{Point, ReadRole},
     model::BlockRect,
-    prediction::TracePoint,
+    prediction::{TracePoint, UnitOrigin},
     reconstruction::{Component, ResidualSource},
     regions::{
-        Displacement, EvidenceError, RegionDetails, RegionProbe, SampleEvidence, SampleRows,
+        AlphaDelta, AlphaRunEvidence, Displacement, EvidenceError, RegionDetails, RegionProbe,
+        SampleEvidence, SampleRows,
     },
 };
 use gpui::Div;
@@ -273,6 +274,80 @@ fn users(services: &AppServices, id: FrameId, picture: PictureId, cx: &App) -> D
     panel
 }
 
+fn syntax_button(
+    services: &AppServices,
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    origin: UnitOrigin,
+) -> Button {
+    let svc = services.clone();
+    Button::new(id)
+        .xsmall()
+        .outline()
+        .label(label)
+        .on_click(move |_, window, cx| {
+            svc.dispatch(
+                AppCommand::RevealUnitSource(origin.clone()),
+                Some(window),
+                cx,
+            );
+        })
+}
+
+fn alpha_panel(services: &AppServices, run: &AlphaRunEvidence) -> Div {
+    let grid = match run.rows {
+        SampleRows::Frame => t!("region_alpha_frame"),
+        SampleRows::TopField => t!("block_top_field"),
+        SampleRows::BottomField => t!("block_bottom_field"),
+    };
+    let delta = match run.difference {
+        AlphaDelta::Signed(v) => t!("region_alpha_signed", delta = format!("{v:+}")),
+        AlphaDelta::Modulo(v) => t!("region_alpha_modulo", delta = v),
+    };
+    let (x, y) = run.field_point;
+    let bits = |o: &UnitOrigin| format!("{}..{}", o.bits.start, o.bits.end);
+    group()
+        .child(heading(t!("region_alpha")))
+        .child(value(
+            grid,
+            format!("({x}, {y}) · {}", t!("video_slice", slice = run.slice)),
+        ))
+        .child(value(
+            t!("region_alpha_value"),
+            format!("{} · {} bit", run.sample.value, run.sample.bit_depth),
+        ))
+        .child(value(
+            t!("region_alpha_base"),
+            format!("{} · {delta}", run.base_value()),
+        ))
+        .child(value(
+            t!("region_alpha_run"),
+            t!(
+                "region_alpha_extent",
+                entry = run.entry,
+                start = run.run.start,
+                index = run.index_in_run(),
+                length = run.run.len()
+            ),
+        ))
+        .child(syntax_button(
+            services,
+            "region-alpha-difference",
+            t!(
+                "region_alpha_difference_bits",
+                bits = bits(&run.difference_origin)
+            )
+            .into_owned(),
+            run.difference_origin.clone(),
+        ))
+        .child(syntax_button(
+            services,
+            "region-alpha-run",
+            t!("region_alpha_run_bits", bits = bits(&run.run_origin)).into_owned(),
+            run.run_origin.clone(),
+        ))
+}
+
 pub(super) fn inspect(
     services: &AppServices,
     id: FrameId,
@@ -315,20 +390,12 @@ pub(super) fn inspect(
         .resolve(&services.engine.read(cx).active_tab().session)
         .is_some()
     {
-        let svc = services.clone();
-        block = block.child(
-            Button::new("region-source")
-                .xsmall()
-                .outline()
-                .label(t!("region_syntax"))
-                .on_click(move |_, window, cx| {
-                    svc.dispatch(
-                        AppCommand::RevealUnitSource(origin.clone()),
-                        Some(window),
-                        cx,
-                    );
-                }),
-        );
+        block = block.child(syntax_button(
+            services,
+            "region-source",
+            t!("region_syntax").into_owned(),
+            origin,
+        ));
     }
     panel = panel.child(block);
     let store = services.engine.read(cx);
@@ -393,6 +460,16 @@ pub(super) fn inspect(
         0
     };
     let active = store.active_region(point, component, depth);
+    if let Some(Ok(trace)) = active
+        && let Some(alpha) = &trace.alpha
+    {
+        panel = panel.child(match alpha {
+            Ok(run) => alpha_panel(services, run),
+            Err(error) => group()
+                .child(heading(t!("region_alpha")))
+                .child(note(error.to_string())),
+        });
+    }
     let evidence = match probe.sample(point, component) {
         Err(EvidenceError::Budget | EvidenceError::NotCaptured)
             if probe.sample_replay().is_some() =>

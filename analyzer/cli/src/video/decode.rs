@@ -158,7 +158,9 @@ pub(super) fn run(
                 "decoder did not capture a block map",
             ))?;
             let plane = q.component.unwrap_or_default();
-            let component = analyzer_playback::reconstruction::Component::from(plane);
+            let component = plane
+                .color()
+                .ok_or(ProbeError::Usage("alpha has no block grid"))?;
             if blocks.independent_planes().is_some() {
                 report.selection["component"] = json!(plane);
             } else if component != analyzer_playback::reconstruction::Component::Y {

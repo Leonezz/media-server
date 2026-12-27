@@ -34,7 +34,7 @@ pub enum Operation {
     Refs,
     /// Read preview and native component measurements at --xy.
     Pixel,
-    /// Follow verified prediction inputs at --xy.
+    /// Follow verified prediction inputs or an alpha run at --xy.
     Trace,
     /// Measure 64 bins per visible plane at the source and preview scales.
     Histogram,
@@ -49,6 +49,8 @@ pub enum Plane {
     Cb,
     #[value(alias = "v")]
     Cr,
+    /// Full-resolution opacity. Trace requires a run-coded alpha provider.
+    Alpha,
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum, PartialEq, Eq, Serialize)]
@@ -199,12 +201,14 @@ impl Target {
 }
 
 #[cfg(feature = "deep-analysis")]
-impl From<Plane> for analyzer_playback::reconstruction::Component {
-    fn from(plane: Plane) -> Self {
-        match plane {
-            Plane::Y => Self::Y,
-            Plane::Cb => Self::Cb,
-            Plane::Cr => Self::Cr,
+impl Plane {
+    fn color(self) -> Option<analyzer_playback::reconstruction::Component> {
+        use analyzer_playback::reconstruction::Component;
+        match self {
+            Self::Y => Some(Component::Y),
+            Self::Cb => Some(Component::Cb),
+            Self::Cr => Some(Component::Cr),
+            Self::Alpha => None,
         }
     }
 }
@@ -224,6 +228,13 @@ impl Request {
         let op = self.operation;
         if self.xy.is_none() && matches!(op, Pixel | Trace) {
             return Err(ProbeError::Usage("pixel and trace require --xy X,Y"));
+        }
+        if matches!(self.component, Some(Plane::Alpha))
+            && (!matches!(op, Pixel | Trace) || self.depth.unwrap_or_default() != 0)
+        {
+            return Err(ProbeError::Usage(
+                "alpha supports pixel and trace without dependency expansion",
+            ));
         }
         if self.xy.is_some() && !matches!(op, Pixel | Trace | Motion | Blocks)
             || self.output.is_some() && op != Frame

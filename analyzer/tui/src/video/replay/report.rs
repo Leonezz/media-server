@@ -10,7 +10,7 @@ use analyzer_playback::{
     dependencies::{DependencyError, InputKind, Observation, Stage},
     prediction::{PredictionTrace, TracePoint, UnitOrigin},
     reconstruction::Component,
-    regions::SampleEvidence,
+    regions::{AlphaDelta, AlphaRunEvidence, SampleEvidence, SampleRows},
 };
 
 use super::super::{probe, references::Link};
@@ -87,6 +87,12 @@ pub(super) fn read(request: Request, cancelled: impl Fn() -> bool) -> Outcome {
                 Err(error) => report.add(clean(&error.to_string()), WARNING),
             }
         }
+        if let Some(result) = trace.alpha {
+            match result {
+                Ok(run) => report.alpha(run),
+                Err(error) => report.add(format!("Alpha · {}", clean(&error.to_string())), WARNING),
+            }
+        }
         report.region(&trace.sample, frame.source_bit_depth());
     } else {
         let trace = picture.trace_prediction(&session, trace_point, cancelled)?;
@@ -123,6 +129,52 @@ impl Report {
             Line::styled(format!("↗ {}", clean(&label)), ACCENT),
             Some(target),
         ));
+    }
+
+    fn alpha(&mut self, run: AlphaRunEvidence) {
+        let grid = match run.rows {
+            SampleRows::Frame => "frame",
+            SampleRows::TopField => "top field",
+            SampleRows::BottomField => "bottom field",
+        };
+        let (x, y) = run.field_point;
+        let delta = match run.difference {
+            AlphaDelta::Signed(v) => format!("signed {v:+}"),
+            AlphaDelta::Modulo(v) => format!("modulo +{v}"),
+        };
+        self.add(
+            format!(
+                "Alpha {}b · {} · {grid} ({x},{y}) · slice #{}",
+                run.sample.bit_depth, run.sample.value, run.slice
+            ),
+            ACCENT,
+        );
+        self.add(
+            format!(
+                "Run #{} · start {} · index {} · length {}",
+                run.entry,
+                run.run.start,
+                run.index_in_run(),
+                run.run.len()
+            ),
+            DIM,
+        );
+        self.link(
+            format!(
+                "Base {} · {delta} · bits {}..{}",
+                run.base_value(),
+                run.difference_origin.bits.start,
+                run.difference_origin.bits.end
+            ),
+            Link::Syntax(run.difference_origin),
+        );
+        self.link(
+            format!(
+                "Run length · bits {}..{}",
+                run.run_origin.bits.start, run.run_origin.bits.end
+            ),
+            Link::Syntax(run.run_origin),
+        );
     }
 
     fn region(&mut self, sample: &SampleEvidence, depth: u8) {
@@ -271,7 +323,7 @@ impl Report {
             End => self.cursor = last,
             Left => self.horizontal = self.horizontal.saturating_sub(8),
             Right => self.horizontal = self.horizontal.saturating_add(8),
-            Enter => return self.rows.get(self.cursor)?.1?.command(tab, frame),
+            Enter => return self.rows.get(self.cursor)?.1.clone()?.command(tab, frame),
             _ => return None,
         }
         None
@@ -302,10 +354,10 @@ impl Report {
             .min(width.saturating_sub(area.width as usize) as u16);
         frame.render_widget(Paragraph::new(lines).scroll((0, self.horizontal)), area);
         if area.height > 1 {
-            let action = match self.rows[self.cursor].1 {
+            let action = match self.rows[self.cursor].1.as_ref() {
                 None => "r refs · s syntax",
                 Some(Link::Pair(slot, _))
-                    if tab.video_focus.comparison != Some(VideoComparison::Reference(slot)) =>
+                    if tab.video_focus.comparison != Some(VideoComparison::Reference(*slot)) =>
                 {
                     "Enter select"
                 }

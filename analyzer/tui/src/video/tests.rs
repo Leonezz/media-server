@@ -231,6 +231,42 @@ fn collect(video: &mut Video, engine: &WorkspaceEngine) {
 }
 
 #[test]
+fn prores_alpha_rows_link_to_the_difference_and_run_length() {
+    let bytes = include_bytes!("../../../decode/tests/prores-alpha.mkv");
+    let engine = selected(
+        Inputs::from_bytes("alpha.mkv", bytes.as_slice().into(), None).unwrap(),
+        FrameId(0),
+    );
+    let tab = engine.active_tab();
+    let picture = decode(&engine, analyzer_decode::playback());
+    let mut video = Video::default();
+    video.locate(tab, Some(&picture), 0, 1).unwrap();
+    video.key(KeyCode::Char('r'), tab, Some(&picture), false);
+    collect(&mut video, &engine);
+    let text = draw(&mut video, &engine, Some(&picture), true, 74, 25);
+    for label in [
+        "Alpha 16b · 32797",
+        "index 1 · length 241",
+        "Base 32800 · signed -3",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+    let mut links = Vec::new();
+    for _ in 0..8 {
+        if let Some(AppCommand::RevealUnitSource(origin)) =
+            video.key(KeyCode::Enter, tab, Some(&picture), true)
+        {
+            assert_eq!(origin.resolve(&tab.session).unwrap().frame_id, FrameId(0));
+            links.push(origin.bits);
+        }
+        video.key(KeyCode::Down, tab, Some(&picture), true);
+    }
+    assert_eq!(links, [439..445, 451..462]);
+    video.locate(tab, Some(&picture), 1, 0).unwrap();
+    assert!(video.replay.origin().is_none());
+}
+
+#[test]
 fn explicit_avc_replay_restores_the_requested_sample_and_coded_origin() {
     let bytes = include_bytes!("../../../decode/tests/avc_cabac.h264");
     let source = ByteSource::from_bytes("test.h264", bytes.as_slice().into());

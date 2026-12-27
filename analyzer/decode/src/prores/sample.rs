@@ -1,22 +1,159 @@
 //! Verify one field-local reconstruction against the retained native plane.
-use analyzer_core::{AnalysisSession, FrameId};
+use analyzer_core::{AnalysisSession, FrameId, SubUnit};
 use analyzer_playback::{
-    BlockProbe, DecodedVideoFrame, PredictionError,
+    AlphaSample, BlockProbe, DecodedVideoFrame, PredictionError,
     dependencies::Point,
     model::BlockRect,
-    prediction::TracePoint,
+    prediction::UnitOrigin,
     reconstruction::{
         Component, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
     },
-    regions::{RegionProbe, SampleEvidence, SampleRows},
+    regions::{
+        AlphaDelta, AlphaRunEvidence, EvidenceError, RegionProbe, SampleEvidence, SampleRows,
+    },
 };
 use codec_prores::{
     Field,
-    decode::{BlockTrace, ColorPlane},
+    decode::{AlphaDifference, BlockTrace, ColorPlane, SliceAt},
 };
+use tokio_util::bytes::Bytes;
 
 use super::blocks::{Observation, rows};
 use crate::errors::VideoIssue;
+
+/// Both colour blocks and alpha runs must belong to this exact display
+/// and physical unit. Keep the stored framing throughout the replay.
+struct Selection<'a> {
+    at: SliceAt<'a>,
+    origin: UnitOrigin,
+    unit: &'a SubUnit,
+    crop: BlockRect,
+}
+
+impl Selection<'_> {
+    fn read(
+        &self,
+        session: &AnalysisSession,
+        part: codec_prores::Component,
+    ) -> Result<Bytes, PredictionError> {
+        let part = part.range();
+        if part.end > self.unit.byte_range.len() {
+            return Err("ProRes partition outside the record".into());
+        }
+        let base = self.unit.byte_range.start;
+        session
+            .source
+            .slice_bytes(base + part.start..base + part.end)
+            .map_err(|e| {
+                VideoIssue::from(e)
+                    .at(self.unit.frame_id, "prores.replay")
+                    .into()
+            })
+    }
+}
+
+fn select<'a>(
+    session: &'a AnalysisSession,
+    id: FrameId,
+    expected: &'a DecodedVideoFrame,
+    point: Point,
+) -> Result<Selection<'a>, PredictionError> {
+    let observation = expected
+        .blocks
+        .as_ref()
+        .and_then(|b| b.native::<Observation>())
+        .ok_or("Missing ProRes slice map")?;
+    let at = observation
+        .frame
+        .slice_at(point.0, point.1)
+        .ok_or("Point outside the ProRes picture")?;
+    let origin = observation.slice_origin(&at);
+    let unit = origin
+        .resolve(session)
+        .ok_or("Missing ProRes slice source")?;
+    let target = session.frame(id).ok_or("Missing ProRes picture")?;
+    let crop = observation.picture_geometry().crop;
+    if unit.frame_id != id
+        || !target.sub_units.contains(&unit.id)
+        || target.payload_range != unit.byte_range
+        || target.is_corrupted
+        || target.is_error_propagated
+        || expected.block_error.is_some()
+        || target.pts_ms != expected.pts_ms
+        || expected.planes.alpha().map(|(depth, _)| depth)
+            != observation.frame.header.alpha.bit_depth()
+        || expected.layout() != observation.plane_layout()
+        || expected.source_bit_depth() != observation.frame.header.chroma.decoded_depth()
+        || (expected.width(), expected.height()) != (crop.width, crop.height)
+        || session
+            .presentation()
+            .displays_for_record(id)
+            .all(|ev| ev.target.as_ref().ok() != Some(&observation.picture))
+    {
+        return Err("Stale or damaged ProRes preview".into());
+    }
+    Ok(Selection {
+        at,
+        origin,
+        unit,
+        crop,
+    })
+}
+
+pub(super) fn alpha(
+    session: &AnalysisSession,
+    id: FrameId,
+    expected: &DecodedVideoFrame,
+    point: Point,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<AlphaRunEvidence, PredictionError> {
+    if cancelled() {
+        return Err(PredictionError::Cancelled);
+    }
+    let selection = select(session, id, expected, point)?;
+    let at = selection.at;
+    let part = at.slice.alpha.ok_or("No ProRes alpha partition")?;
+    let bytes = selection.read(session, part)?;
+    let trace = at
+        .alpha(bytes)
+        .map_err(|e| VideoIssue::from(e).at(id, "prores.alpha"))?;
+    if cancelled() {
+        return Err(PredictionError::Cancelled);
+    }
+    let (bit_depth, plane) = expected
+        .planes
+        .alpha()
+        .ok_or("No retained ProRes alpha plane")?;
+    let index = point.1 as usize * expected.width() as usize + point.0 as usize;
+    if plane.get(index) != Some(&trace.value) {
+        return Err(EvidenceError::Unverified.into());
+    }
+    let base = part.range().start as u64 * 8;
+    let source = |bits: std::ops::Range<usize>| UnitOrigin {
+        bits: base + bits.start as u64..base + bits.end as u64,
+        ..selection.origin.clone()
+    };
+    Ok(AlphaRunEvidence {
+        sample: AlphaSample {
+            bit_depth,
+            value: trace.value,
+        },
+        rows: rows(at.field),
+        field_point: at.field_point,
+        slice: at.index,
+        entry: trace.entry,
+        run: trace.first..trace.first + trace.run.count(),
+        selected: trace.selected,
+        previous: trace.previous,
+        difference: match trace.difference {
+            AlphaDifference::Short(_) => AlphaDelta::Signed(trace.difference.value() as i16),
+            AlphaDifference::Modulo(code) => AlphaDelta::Modulo(code.delta),
+        },
+        origin: source(trace.difference_bits.start..trace.run_bits.end),
+        difference_origin: source(trace.difference_field()),
+        run_origin: source(trace.run_field()),
+    })
+}
 
 pub(super) fn replay(
     session: &AnalysisSession,
@@ -30,53 +167,15 @@ pub(super) fn replay(
     if cancelled() {
         return Err(fail(VideoIssue::Cancelled).into());
     }
-    let observation = expected
-        .blocks
-        .as_ref()
-        .and_then(|b| b.native::<Observation>())
-        .ok_or("Missing ProRes slice map")?;
-    let unit = observation
-        .origin(TracePoint {
-            visible: point,
-            component,
-        })
-        .and_then(|origin| origin.resolve(session))
-        .ok_or("Missing ProRes slice source")?;
-    let target = session.frame(id).ok_or("Missing ProRes picture")?;
-    let crop = observation.picture_geometry().crop;
-    if unit.frame_id != id
-        || target.is_corrupted
-        || target.is_error_propagated
-        || expected.block_error.is_some()
-        || target.pts_ms != expected.pts_ms
-        || expected.layout() != observation.plane_layout()
-        || expected.source_bit_depth() != observation.frame.header.chroma.decoded_depth()
-        || (expected.width(), expected.height()) != (crop.width, crop.height)
-        || session
-            .presentation()
-            .displays_for_record(id)
-            .all(|ev| ev.target.as_ref().ok() != Some(&observation.picture))
-    {
-        return Err("Stale or damaged ProRes preview".into());
-    }
-    let at = observation
-        .frame
-        .slice_at(point.0, point.1)
-        .ok_or("Point outside the ProRes picture")?;
+    let selection = select(session, id, expected, point)?;
+    let at = selection.at;
+    let crop = selection.crop;
     let plane = match component {
         Component::Y => ColorPlane::Y,
         Component::Cb => ColorPlane::Cb,
         Component::Cr => ColorPlane::Cr,
     };
-    let part = plane.partition(at.slice).range();
-    if part.end > unit.byte_range.len() {
-        return Err("ProRes partition outside the record".into());
-    }
-    let base = unit.byte_range.start;
-    let bytes = session
-        .source
-        .slice_bytes(base + part.start..base + part.end)
-        .map_err(|e| fail(e.into()))?;
+    let bytes = selection.read(session, plane.partition(at.slice))?;
     let trace = at.block(plane, bytes).map_err(|e| fail(e.into()))?;
     if cancelled() {
         return Err(fail(VideoIssue::Cancelled).into());

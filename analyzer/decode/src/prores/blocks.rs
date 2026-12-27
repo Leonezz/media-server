@@ -10,11 +10,11 @@ use analyzer_playback::{
     prediction::{TracePoint, UnitOrigin},
     reconstruction::Component,
     regions::{
-        Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe, RegionReplay,
-        SampleEvidence, SampleRows,
+        AlphaReplay, Displacement, EvidenceError, RegionDetails, RegionLayout, RegionProbe,
+        RegionReplay, SampleEvidence, SampleRows,
     },
 };
-use codec_prores::{Field, FieldOrder, ProResFrame, decode::SliceAt};
+use codec_prores::{Alpha, Field, FieldOrder, ProResFrame, decode::SliceAt};
 
 pub(super) struct Observation {
     pub source_id: SourceId,
@@ -42,6 +42,16 @@ pub(super) fn rows(field: Field) -> SampleRows {
 }
 
 impl Observation {
+    pub(super) fn slice_origin(&self, at: &SliceAt<'_>) -> UnitOrigin {
+        let range = at.slice.range();
+        UnitOrigin {
+            source_id: self.source_id,
+            revision: self.revision,
+            unit: self.unit,
+            bits: range.start as u64 * 8..range.end as u64 * 8,
+        }
+    }
+
     // One contiguous rectangle must never include lines of the other
     // field. The complete extent remains available in picture coordinates.
     fn rect(&self, at: &SliceAt<'_>, y: u32, x: u32, width: u32, side: u32) -> BlockRect {
@@ -114,17 +124,14 @@ impl BlockProbe for Observation {
 impl RegionProbe for Observation {
     fn origin(&self, point: TracePoint) -> Option<UnitOrigin> {
         let (x, y) = point.visible;
-        let range = self.frame.slice_at(x, y)?.slice.range();
-        Some(UnitOrigin {
-            source_id: self.source_id,
-            revision: self.revision,
-            unit: self.unit,
-            bits: range.start as u64 * 8..range.end as u64 * 8,
-        })
+        Some(self.slice_origin(&self.frame.slice_at(x, y)?))
     }
 
     fn sample_replay(&self) -> Option<RegionReplay> {
         Some(super::sample::replay)
+    }
+    fn alpha_replay(&self) -> Option<AlphaReplay> {
+        (self.frame.header.alpha != Alpha::None).then_some(super::sample::alpha)
     }
     fn plane_layout(&self) -> PlaneLayout {
         super::plane_layout(self.frame.header.chroma)

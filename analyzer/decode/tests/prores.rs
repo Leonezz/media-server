@@ -52,6 +52,7 @@ fn independent_records_keep_exact_native_samples_and_signal() {
         let blocks = p.blocks.as_ref().unwrap();
         let region = blocks.regions().unwrap();
         assert!(!region.interleaved_fields());
+        assert!(region.alpha_replay().is_none());
         let origin = region.origin((15, 15).into()).unwrap();
         let start = if index == 0 { 30 } else { 38 };
         assert_eq!(origin.bits, start * 8..(start + 12) * 8);
@@ -221,6 +222,151 @@ fn focused_entropy_partitions_are_attached_to_the_original_frame_offsets() {
                 1
             );
         }
+    }
+}
+
+// Two hand-coded samples share a tiny Matroska file with the CLI and both
+// workbenches. The complete 16×16 frame has runs of 15 and 241 samples.
+// The body-only 15×17 record stores the bottom field first, padded to 16×16.
+#[test]
+fn alpha_replay_targets_numeric_leaves_in_both_record_shapes() {
+    use analyzer_playback::{PredictionError, regions::AlphaDelta};
+    use wire_codec::{BitHit, BitPos, InspectFocus};
+    let open = || {
+        Inputs::from_bytes(
+            "alpha.mkv",
+            Bytes::from_static(include_bytes!("prores-alpha.mkv")),
+            None,
+        )
+        .unwrap()
+    };
+    let session = open();
+    let mut decoder = analyzer_decode::playback().video();
+    for (record, point, rows, sample, selected, diff_name, length_name) in [
+        (
+            0,
+            (14, 0),
+            SampleRows::Frame,
+            32800,
+            14,
+            "delta",
+            "short_run",
+        ),
+        (
+            0,
+            (0, 1),
+            SampleRows::Frame,
+            32797,
+            16,
+            "abs_minus_one",
+            "long_run",
+        ),
+        (
+            1,
+            (14, 15),
+            SampleRows::BottomField,
+            63,
+            126,
+            "delta",
+            "long_run",
+        ),
+        (
+            1,
+            (14, 16),
+            SampleRows::TopField,
+            127,
+            142,
+            "delta",
+            "long_run",
+        ),
+    ] {
+        let id = FrameId(record);
+        let state = decoder.decode_frame(&session, id);
+        let frame = state.frame().unwrap();
+        let replay = frame
+            .blocks
+            .as_ref()
+            .unwrap()
+            .regions()
+            .unwrap()
+            .alpha_replay()
+            .unwrap();
+        let run = replay(&session, id, frame, point, &mut || false).unwrap();
+        assert_eq!(
+            run.sample,
+            frame.probe_pixel(point.0, point.1).unwrap().alpha.unwrap()
+        );
+        assert_eq!(
+            (run.rows, run.sample.value, run.selected),
+            (rows, sample, selected)
+        );
+        assert_eq!(rows.display_row(run.field_point.1), Some(point.1));
+        assert_eq!(run.field_point.0, point.0);
+        assert_eq!(run.slice, usize::from(rows == SampleRows::TopField));
+        if run.entry == 1 {
+            assert_eq!(run.previous, Some(32800));
+            assert_eq!(run.difference, AlphaDelta::Signed(-3));
+            assert_eq!(run.run, 15..256);
+        } else {
+            assert_eq!(run.previous, None);
+            assert_eq!(run.difference, AlphaDelta::Modulo(sample + 1));
+        }
+        for (origin, name) in [
+            (&run.difference_origin, diff_name),
+            (&run.run_origin, length_name),
+        ] {
+            let unit = origin.resolve(&session).unwrap();
+            assert_eq!(unit.frame_id, id);
+            assert!(
+                origin.bits.start >= run.origin.bits.start
+                    && origin.bits.end <= run.origin.bits.end
+            );
+            let read = analyzer_decode::playback()
+                .unit_inspector(&session, unit.id)
+                .unwrap();
+            let start = BitPos::from_total_bits(0, origin.bits.start as usize);
+            let view = read(
+                &session,
+                unit,
+                Some(InspectFocus::Byte(start.byte as usize)),
+                &mut || false,
+            )
+            .unwrap();
+            let BitHit::Node(node) = view.tree.node_at_bit(start) else {
+                panic!()
+            };
+            let leaf = view.tree.get(node).unwrap();
+            assert_eq!(leaf.name(), name);
+            assert_eq!(leaf.span.start, start);
+            assert_eq!(
+                leaf.span.end,
+                BitPos::from_total_bits(0, origin.bits.end as usize)
+            );
+        }
+        let mut calls = 0;
+        assert!(matches!(
+            replay(&session, id, frame, point, &mut || {
+                calls += 1;
+                calls == 2
+            }),
+            Err(PredictionError::Cancelled)
+        ));
+        assert!(replay(&open(), id, frame, point, &mut || false).is_err());
+        assert!(replay(&session, FrameId(1 - record), frame, point, &mut || false).is_err());
+        assert!(replay(&session, id, frame, (frame.width(), 0), &mut || false).is_err());
+        let mut stale = frame.clone();
+        stale.planes = stale
+            .planes
+            .with_alpha(
+                run.sample.bit_depth,
+                vec![0; (frame.width() * frame.height()) as usize],
+                || false,
+            )
+            .unwrap();
+        assert!(matches!(
+            replay(&session, id, &stale, point, &mut || false),
+            Err(PredictionError::Evidence(EvidenceError::Unverified))
+        ));
     }
 }
 

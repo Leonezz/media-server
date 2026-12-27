@@ -233,6 +233,45 @@ mod tests {
     }
 
     #[test]
+    fn prores_alpha_is_bound_to_the_locked_point_and_uses_field_rows() {
+        use analyzer_app::{AppCommand, PreparedSession};
+        use analyzer_core::EntityAnchor;
+        use analyzer_playback::regions::SampleRows;
+        let bytes = include_bytes!("../../../../decode/tests/prores-alpha.mkv");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("alpha.mkv", bytes.as_slice().into(), None)
+                .unwrap();
+        let mut store =
+            EngineStore::new(vec![("alpha".into(), None, PreparedSession::new(session))]);
+        let id = FrameId(1);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(id)));
+        display(&mut store, id);
+        for (y, rows, value) in [
+            (16, SampleRows::TopField, 127),
+            (15, SampleRows::BottomField, 63),
+        ] {
+            let point = (14, y);
+            let job = store.region_job(Some(point), Component::Y, 0).unwrap();
+            let target = job.target;
+            store.region.finish(target, job.run());
+            let result = store
+                .active_region(point, Component::Y, 0)
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            let alpha = result.alpha.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(
+                (alpha.rows, alpha.sample.value, alpha.field_point),
+                (rows, value, (14, y / 2))
+            );
+            assert!(result.graph.is_none());
+            assert!(store.active_region((13, y), Component::Y, 0).is_none());
+        }
+    }
+
+    #[test]
     fn depth_runs_only_on_request_and_cannot_replace_another_lock() {
         use analyzer_app::{AppCommand, PreparedSession};
         use analyzer_core::EntityAnchor;

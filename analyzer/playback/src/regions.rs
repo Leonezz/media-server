@@ -142,6 +142,53 @@ impl SampleEvidence {
     }
 }
 
+/// Alpha run coding is independent of prediction and colour transforms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "mode", content = "value", rename_all = "snake_case")]
+pub enum AlphaDelta {
+    Signed(i16),
+    Modulo(u16),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlphaRunEvidence {
+    pub sample: crate::AlphaSample,
+    pub rows: SampleRows,
+    /// Column and row within the coded picture or field.
+    pub field_point: Point,
+    pub slice: usize,
+    pub entry: usize,
+    /// Raster positions within the slice, including right padding.
+    pub run: std::ops::Range<usize>,
+    pub selected: usize,
+    /// Absent at the initial value of −1.
+    pub previous: Option<u16>,
+    pub difference: AlphaDelta,
+    /// Complete pair of codes, followed by the two syntax leaves to reveal.
+    pub origin: crate::prediction::UnitOrigin,
+    pub difference_origin: crate::prediction::UnitOrigin,
+    pub run_origin: crate::prediction::UnitOrigin,
+}
+
+impl AlphaRunEvidence {
+    pub fn base_value(&self) -> i32 {
+        self.previous.map_or(-1, i32::from)
+    }
+
+    pub fn index_in_run(&self) -> usize {
+        self.selected - self.run.start
+    }
+}
+
+/// Explicit worker entry point for one native, full-resolution alpha sample.
+pub type AlphaReplay = fn(
+    &AnalysisSession,
+    analyzer_core::FrameId,
+    &crate::DecodedVideoFrame,
+    Point,
+    &mut dyn FnMut() -> bool,
+) -> Result<AlphaRunEvidence, crate::PredictionError>;
+
 /// A worker may replay a bounded prefix for a single locked point when a
 /// block map could be retained but the complete sample history could not.
 /// The provider verifies the result against the displayed picture.
@@ -231,6 +278,11 @@ pub trait RegionProbe: Send + Sync {
     }
     /// Return a worker entry point. Snapshot lookups never run the replay.
     fn sample_replay(&self) -> Option<RegionReplay> {
+        None
+    }
+    /// Available only for an independently coded alpha run. Other alpha
+    /// planes can still expose native values without this evidence.
+    fn alpha_replay(&self) -> Option<AlphaReplay> {
         None
     }
     fn plane_layout(&self) -> crate::PlaneLayout {

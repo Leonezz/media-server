@@ -459,6 +459,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe video histogram train-passage.mp4 --record 453 --format json
 ./yams-probe video pixel train-passage.mp4 --record 453 --xy 326,325 --component y --format json
 ./yams-probe video trace train-passage.mp4 --record 453 --xy 326,325 --depth 2 --format json
+./yams-probe video trace analyzer/decode/tests/prores-alpha.mkv --record 0 --xy 0,1 --component alpha --format json
 ```
 
 - `--xy` 是可见亮度平面上的零基坐标。`samples` 给出可见画面的原位深分量值，`native` 提供已捕获的重建证据。`preview` 保留分量的高 8 位，RGB 和 PNG 由原位深样本转换到 8 位。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。64 个区间共用相同的高 6 位索引，`native_bin_width` 给出原位深下的区间宽度，`bin_width` 给出 8 位预览下的宽度。
@@ -616,7 +617,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 - [HEVC 多层码流](../codec/hevc/src/slice/sets.rs)　SHVC 和多视角视频可解码内嵌且可独立重建的基础层。MP4 和 Matroska 的配置保留各层原始参数，重建只选择基础层的参数链。其他层保留原始字节和位置，不参与基础层时间线或参考关系。容器的同步标记仍可检查，增强层的随机访问帧不会单独触发基础层跳转。缺少必需的 VPS、基础层由外部提供、需要跨层预测或 POC 重置时不提供重建。混层样本交给原生解码器，不承诺增强层或其他视角的画面。
 
-- [ProRes](../analyzer/decode/src/prores.rs)　支持常规 Proxy、LT、422、HQ、4444 和 4444 XQ，不含 RAW。可查看 10 位 4:2:2、12 位 4:4:4 和独立位深的透明度，按帧或场定位切片与分量块。MOV 保留完整帧，Matroska 按 `V_PRORES` 规定从帧体开始定位。
+- [ProRes](../analyzer/decode/src/prores.rs)　支持常规 Proxy、LT、422、HQ、4444 和 4444 XQ，不含 RAW。可查看 10 位 4:2:2、12 位 4:4:4 和独立位深的透明度，按帧或场定位切片与分量块。MOV 保留完整帧，Matroska 可直接从帧体定位。`video pixel --component alpha` 读取原始透明度和 8 位预览。`video trace --component alpha` 反查所选像素在帧或场内的位置、切片、游程、前值、差值与长度。`origin.bits` 覆盖完整游程编码，`difference_origin` 和 `run_origin` 指向数值字段，均为样本单元内从零开始、右端不含的位区间。透明度不支持递归预测。终端按 `r` 后选中差值或长度行按回车，桌面端锁定像素后点击相应字段即可跳回语法树。
 
 - [AAC](../analyzer/decode/src/aac.rs) 与 [Opus](../analyzer/decode/src/opus.rs)　桌面端可查看解码后的采样、波形与时频图，选区试听或导出 WAV。显式声明 SBR 的 HE-AAC 从缺少首个扩展头的位置启动时，先用 LC 核心出声，等待有效扩展头，检查视图会保留尚未解析的扩展位。Opus 可解码单声道、立体声和带声道映射的多流音频。
 
