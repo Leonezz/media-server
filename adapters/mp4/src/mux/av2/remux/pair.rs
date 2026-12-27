@@ -197,7 +197,7 @@ impl Track {
             description,
             source: source.clone(),
             assembler,
-            dimensions: av2::pair_picture(&unit)?,
+            dimensions: av2::validate_av2_paired_plane(source.pixels(), &unit, role)?,
         })
     }
 

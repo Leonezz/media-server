@@ -15,6 +15,10 @@ pub(super) fn h26x_color(signal: Option<codec_h26x::VideoSignal>) -> ColorConver
 /// Shared replay contract for the built-in sample probes. Other playback
 /// providers can implement VideoBackend directly without a block map.
 pub(crate) trait PictureDecoder: Send + Default {
+    fn accepts_separate_alpha(&self, _session: &AnalysisSession, _target: &MediaFrame) -> bool {
+        false
+    }
+
     fn decode(
         &mut self,
         session: &AnalysisSession,
@@ -113,7 +117,9 @@ impl<T: PictureDecoder> Decoder<T> {
             };
         }
 
-        if analyzer_inputs::requires_separate_alpha(session, frame.track_id) {
+        if analyzer_inputs::requires_separate_alpha(session, frame.track_id)
+            && !self.0.accepts_separate_alpha(session, frame)
+        {
             return DecodeState::Undecodable {
                 missing_prereq: VideoIssue::SeparateAlpha.at(frame_id, "select"),
                 nearest_keyframe: None,
@@ -173,9 +179,10 @@ impl<T: PictureDecoder> analyzer_playback::VideoBackend for Decoder<T> {
     }
 
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
-        s.frame(id)
-            .is_some_and(|f| !analyzer_inputs::requires_separate_alpha(s, f.track_id))
-            && self.0.supports_thumbnail(s, id)
+        s.frame(id).is_some_and(|f| {
+            !analyzer_inputs::requires_separate_alpha(s, f.track_id)
+                || self.0.accepts_separate_alpha(s, f)
+        }) && self.0.supports_thumbnail(s, id)
     }
     fn trace_prediction(
         &mut self,

@@ -87,6 +87,8 @@ pub(super) fn known_access(draft: &IngestDraft, id: FrameId) -> bool {
 pub(super) struct Description {
     pub config: Av2CodecConfiguration,
     pub pixi: Option<Av2PixelInformationBox>,
+    pub aligned_raster: bool,
+    pub pasp: Option<mp4_formats::boxes::PixelAspectRatioBox>,
     pub width: u16,
     pub height: u16,
 }
@@ -433,6 +435,15 @@ impl Track {
         };
         if visual_error.is_some() || pixel_error.is_some() {
             record.status = super::Mp4DescriptionStatus::Invalid;
+        }
+        if let Some(link) = draft.container_configs.mp4.av2_alpha.get_mut(&self.id) {
+            link.compatible &= desc.aligned_raster
+                && mp4_adapter::track::validate_av2_paired_plane(
+                    desc.pixi.as_ref(),
+                    &tu,
+                    link.role,
+                )
+                .is_ok();
         }
         let first = SubUnitId(draft.sub_units.len() as u32);
         let id =

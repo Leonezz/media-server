@@ -775,3 +775,68 @@ fn av2_clip_keeps_original_sample_entry_timing_and_reordered_pixels() {
         }
     }
 }
+
+// Separate AVM 1.0.0 lossless encodes. Y varies by 40 and the monochrome
+// auxiliary varies by 85 every 16 columns. stsd entries live after mdat.
+#[test]
+fn av2_auxiliary_opacity_follows_the_picture_for_preview_seek_and_thumbnail() {
+    use analyzer_inputs::{MovieInventory, record_preview_compatible};
+    use analyzer_playback::ChannelView;
+    let bytes = include_bytes!("../../inputs/tests/av2-alpha.mp4");
+    let session = open("alpha.mp4", &bytes[..]);
+    let graph = session.presentation();
+    let sample = session
+        .frames
+        .iter()
+        .find(|f| {
+            session
+                .mp4_av2_alpha(f.track_id)
+                .is_some_and(|link| link.auxiliary_sample(f.id).is_some())
+        })
+        .unwrap();
+    let id = sample.id;
+    let mask = session
+        .mp4_av2_alpha(sample.track_id)
+        .unwrap()
+        .auxiliary_sample(id)
+        .unwrap();
+    let display = graph.displays_for_record(id).next().unwrap();
+    let mut cursor = playback().video();
+    assert!(record_preview_compatible(&session, sample));
+    assert!(cursor.supports_thumbnail(&session, id));
+    assert!(!cursor.supports_thumbnail(&session, mask));
+    assert!(matches!(
+        cursor.decode_thumbnail(&session, mask, || false),
+        DecodeState::Undecodable { .. }
+    ));
+    for image in [
+        ready(cursor.decode_selection(&session, id, VideoSelection::Display(display.id), || false)),
+        ready(cursor.decode_thumbnail(&session, id, || false)),
+        ready(playback().video().decode_selection(
+            &session,
+            id,
+            VideoSelection::Picture(display.target.unwrap()),
+            || false,
+        )),
+    ] {
+        assert_eq!((image.width(), image.height()), (64, 64));
+        let (depth, values) = image.planes.alpha().unwrap();
+        assert_eq!(depth, 8);
+        let rgb = image.to_bgra(ChannelView::Rgb);
+        let y = &image.planes.as_u8().unwrap()[0];
+        for i in 0..4096 {
+            let band = (i % 64 / 16) as u8;
+            assert_eq!(y[i], 50 + 40 * band);
+            assert_eq!(values[i], u16::from(85 * band));
+            assert_eq!(rgb[4 * i + 3], 85 * band);
+        }
+        assert!(
+            image
+                .to_bgra(ChannelView::LumaY)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 255)
+        );
+    }
+}

@@ -182,11 +182,12 @@ fn paired_avm_samples_preserve_both_bindings_and_share_the_colour_vfr_clock() {
 
 #[test]
 fn auxiliary_selection_requires_the_declared_and_active_alpha_plane() {
-    use mp4_adapter::track::validate_av2_alpha_plane;
+    use mp4_adapter::track::validate_av2_paired_plane;
+    use mp4_formats::boxes::Av2AlphaRole::Auxiliary;
     let f = Fixture::new(Av02, Au02);
     let pixi = Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, 8, 0xa0][..]).unwrap();
-    validate_av2_alpha_plane(&pixi, &parse_gray(ALPHA)).unwrap();
-    assert!(validate_av2_alpha_plane(&pixi, &parse_gray(COLOUR)).is_err());
+    validate_av2_paired_plane(Some(&pixi), &parse_gray(ALPHA), Auxiliary).unwrap();
+    assert!(validate_av2_paired_plane(Some(&pixi), &parse_gray(COLOUR), Auxiliary).is_err());
     assert!(Av2AlphaEntry::decode_exact(entry(Au02, false), 1).is_err());
     assert!(Av2AlphaEntry::decode_exact(entry(Av02, true), 0).is_err());
     assert!(Av2RemuxEntry::decode_exact(entry(Av02, true), 1).is_err());

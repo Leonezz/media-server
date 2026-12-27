@@ -500,3 +500,81 @@ fn malformed_references_keep_every_physical_colour_target_in_discovery() {
         );
     }
 }
+
+const PAIRED: &[u8] = include_bytes!("../av2-alpha.mp4");
+
+#[test]
+fn synchronous_alpha_follows_the_colour_track_even_outside_the_selected_records() {
+    use analyzer_inputs::{ExportTracks, export_sample_bytes};
+    let original = Inputs::from_bytes("colour.mp4", Bytes::from_static(PAIRED), None).unwrap();
+    let sample = original
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap();
+    let colour = sample.track_id;
+    let mask = original
+        .mp4_av2_alpha(colour)
+        .unwrap()
+        .auxiliary_sample(sample.id)
+        .unwrap();
+    assert!(record_preview_compatible(&original, sample));
+    assert!(!record_preview_compatible(
+        &original,
+        original.frame(mask).unwrap()
+    ));
+    let mut range = ExportRange {
+        start_frame: sample.index,
+        end_frame: sample.index,
+        snap_to_gop_idr: false,
+    };
+    assert!(original.export_plan(range.av2_annex_b(colour)).is_err());
+    assert!(
+        original
+            .export_plan(ExportRange {
+                start_frame: mask.0 as usize,
+                end_frame: mask.0 as usize,
+                ..range
+            })
+            .is_err()
+    );
+    let selected = range.with_tracks(ExportTracks {
+        video: Some(colour),
+        audio: None,
+    });
+    range.start_frame = 0;
+    range.end_frame = original.frames.len() - 1;
+    for request in [selected, range.into()] {
+        let plan = original.export_plan(request).unwrap();
+        assert_eq!(plan.config_count, 2);
+        assert_eq!(
+            plan.total_bytes,
+            sample.payload_range.len() + original.frame(mask).unwrap().payload_range.len()
+        );
+        let data = export_sample_bytes(&original, request).unwrap();
+        let replay = Inputs::from_bytes("both.mp4", data, None).unwrap();
+        let picture = replay
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let alpha = replay
+            .mp4_av2_alpha(picture.track_id)
+            .unwrap()
+            .auxiliary_sample(picture.id)
+            .unwrap();
+        assert!(record_preview_compatible(&replay, picture));
+        for (before, after) in [(sample.id, picture.id), (mask, alpha)] {
+            let raw = |s: &analyzer_inputs::AnalysisSession, id| {
+                s.source
+                    .slice_bytes(s.frame(id).unwrap().payload_range.clone())
+                    .unwrap()
+            };
+            assert_eq!(raw(&original, before), raw(&replay, after));
+            assert_eq!(
+                original.mp4_description(before).unwrap().av2_pixels(),
+                replay.mp4_description(after).unwrap().av2_pixels()
+            );
+        }
+    }
+}

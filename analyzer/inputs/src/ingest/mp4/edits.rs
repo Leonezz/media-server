@@ -25,7 +25,10 @@ pub(super) fn register_video_edit(
     movie: &MovieBox,
     track: &TrackBox,
 ) {
-    if track.mdia.hdlr.handler_type != HandlerType::Video {
+    if !matches!(
+        track.mdia.hdlr.handler_type,
+        HandlerType::Video | HandlerType::AuxiliaryVideo
+    ) {
         return;
     }
     let id = track.tkhd.track_id;

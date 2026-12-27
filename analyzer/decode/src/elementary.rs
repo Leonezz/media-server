@@ -5,8 +5,8 @@
 mod vvc_blocks;
 
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, SubUnitId};
-use analyzer_inputs::Movie;
 use analyzer_inputs::ingest::elementary::{AssemblyIndex, FrameAssembly, FrameSyntax, assemblies};
+use analyzer_inputs::{Movie, MovieInventory};
 use analyzer_playback::{
     BlockError, BlockMap, ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError,
     PictureHashCheck, PictureHashMethod, PlaneLayout, VideoPlanes,
@@ -33,7 +33,10 @@ use crate::{
 pub(super) struct VvcDecoder(Option<Box<Replay<Vvc>>>);
 
 #[derive(Default)]
-pub(super) struct Av2Decoder(Option<Box<Replay<Av2>>>);
+pub(super) struct Av2Decoder {
+    colour: Option<Box<Replay<Av2>>>,
+    alpha: Option<Box<Replay<Av2>>>,
+}
 
 struct Record<'a> {
     session: &'a AnalysisSession,
@@ -819,9 +822,46 @@ impl PictureDecoder for VvcDecoder {
     }
 }
 
+fn av2_replay(
+    s: &AnalysisSession,
+    frame: &MediaFrame,
+    purpose: DecodePurpose,
+    cursor: &mut Option<Box<Replay<Av2>>>,
+    cancelled: &mut dyn FnMut() -> bool,
+    blocked: &mut Option<FrameId>,
+) -> Result<DecodedVideoFrame, FrameError> {
+    replay(
+        s,
+        frame,
+        purpose,
+        cursor,
+        cancelled,
+        blocked,
+        |decoder, input, chosen, stop| {
+            decoder.push(
+                input,
+                chosen,
+                !matches!(purpose, DecodePurpose::Thumbnail),
+                stop,
+            )
+        },
+    )
+}
+
+fn opacity(s: &AnalysisSession, frame: &MediaFrame) -> Option<FrameId> {
+    s.mp4_av2_alpha(frame.track_id)?.auxiliary_sample(frame.id)
+}
+
 impl PictureDecoder for Av2Decoder {
+    fn accepts_separate_alpha(&self, s: &AnalysisSession, frame: &MediaFrame) -> bool {
+        opacity(s, frame).is_some()
+    }
+
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
         supports_thumbnail(s, id)
+            && s.frame(id)
+                .and_then(|f| opacity(s, f))
+                .is_none_or(|a| supports_thumbnail(s, a))
     }
 
     fn decode(
@@ -830,24 +870,55 @@ impl PictureDecoder for Av2Decoder {
         frame: &MediaFrame,
         purpose: DecodePurpose,
         _capture: Option<&mut crate::prediction::Capture>,
-        cancelled: impl FnMut() -> bool,
+        mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
-        replay(
+        let mut image = av2_replay(s, frame, purpose, &mut self.colour, &mut cancelled, blocked)?;
+        let Some(id) = opacity(s, frame) else {
+            self.alpha = None;
+            return Ok(image);
+        };
+        let invalid = || VideoIssue::SeparateAlpha.at(id, "av2.alpha");
+        let auxiliary = s.frame(id).ok_or_else(invalid)?;
+        // IDs of output occurrences, picture IDs and seek anchors are
+        // local to the corresponding track. Only the sample link crosses
+        // tracks. An auxiliary failure cannot poison a colour GOP scan.
+        let selection = match purpose {
+            DecodePurpose::Picture(_) => {
+                let picture = s
+                    .presentation()
+                    .displays_for_record(id)
+                    .next()
+                    .and_then(|d| d.target.as_ref().ok().copied())
+                    .ok_or_else(invalid)?;
+                DecodePurpose::Picture(picture)
+            }
+            DecodePurpose::Preview(_) | DecodePurpose::Display(_) => DecodePurpose::Preview(None),
+            other => other,
+        };
+        let mask = av2_replay(
             s,
-            frame,
-            purpose,
-            &mut self.0,
-            cancelled,
-            blocked,
-            |decoder, input, chosen, stop| {
-                decoder.push(
-                    input,
-                    chosen,
-                    !matches!(purpose, DecodePurpose::Thumbnail),
-                    stop,
-                )
-            },
-        )
+            auxiliary,
+            selection,
+            &mut self.alpha,
+            &mut cancelled,
+            &mut None,
+        )?;
+        if mask.picture_hash.as_ref().is_some_and(|h| {
+            matches!(
+                h,
+                PictureHashCheck::Invalid(_)
+                    | PictureHashCheck::Frame { matches: false, .. }
+                    | PictureHashCheck::Compared { y: false, .. }
+            )
+        }) {
+            return Err(VideoIssue::Invalid("AV2 opacity hash mismatch").at(id, "av2.alpha"));
+        }
+        image.planes = image
+            .planes
+            .with_opacity_from(mask.planes, cancelled)
+            .map_err(|e| VideoIssue::from(e).at(id, "av2.alpha"))?;
+        image.label.push_str(" + alpha");
+        Ok(image)
     }
 }

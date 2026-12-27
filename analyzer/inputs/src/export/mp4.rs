@@ -1,6 +1,8 @@
 //! Copy a sample range to a seekable movie. Box offsets, sample tables and
 //! track edits are owned by the same muxer that writes client recordings.
 
+mod alpha;
+
 use crate::{Movie, MovieInventory, Mp4VideoEdit, TrackCapabilityReason};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -14,7 +16,8 @@ use media_core::MediaFrame as Encoded;
 use mp4_adapter::{
     demux::Av2AnnexBExtractor,
     mux::{
-        Av2RemuxEntry, Mp4Muxer, RemuxAudioStart, RemuxSample, VideoClipTiming, VideoPresentation,
+        Av2AlphaEntry, Av2PairSample, Av2PairValidator, Av2RemuxEntry, Mp4Muxer, RemuxAudioStart,
+        RemuxSample, VideoClipTiming, VideoPresentation,
     },
 };
 
@@ -22,7 +25,7 @@ use super::{ExportPlan, ExportRange, plan::Layout};
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, CodecKind, FrameId, FrameKind, MediaFrame,
     SnapshotVec, TrackId, TrackKind,
-    ingest::mp4::{Mp4Description, Mp4Record, video_edit_plan},
+    ingest::mp4::{Mp4Av2Alpha, Mp4Description, Mp4Record, video_edit_plan},
 };
 
 fn missing() -> AnalyzerError {
@@ -140,6 +143,7 @@ pub(super) struct MoviePlan {
     // The selected video track has one immutable stsd inventory. Several
     // in-band configurations may use the same physical slot.
     av2: BTreeMap<u32, Av2RemuxEntry>,
+    alpha: BTreeMap<u32, Av2AlphaEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,11 +498,25 @@ fn select_tracks(
         {
             continue;
         }
-        if session.mp4_av2_alpha(track.id).is_some() {
-            return Err(AnalyzerError::InvalidRange(format!(
-                "MP4 track #{} requires its associated AV2 alpha or colour track",
-                track.id.0
-            )));
+        if let Some(link) = session.mp4_av2_alpha(track.id) {
+            use mp4_formats::boxes::Av2AlphaRole;
+            if link.role == Av2AlphaRole::Auxiliary
+                && link.valid
+                && link.related_tracks.iter().any(|&id| {
+                    session.mp4_av2_alpha(id).is_some_and(Mp4Av2Alpha::paired)
+                        && index.mp4.get(&id).and_then(|t| t.within(range)).is_some()
+                })
+            {
+                // A selected colour sample pulls exactly one linked sample,
+                // regardless of interleaving or the caller's record bounds.
+                continue;
+            }
+            if !link.paired() {
+                return Err(AnalyzerError::InvalidRange(format!(
+                    "MP4 track #{} requires its associated AV2 alpha or colour track",
+                    track.id.0
+                )));
+            }
         }
         let slot = match track.kind {
             TrackKind::Video => &mut tracks.video,
@@ -531,7 +549,14 @@ pub(super) fn plan(
     checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
 ) -> AnalyzerResult<PreparedExport> {
     let tracks = select_tracks(index, session, range, target.tracks())?;
+    let link = tracks.video.and_then(|id| session.mp4_av2_alpha(id));
+    if link.is_some() && matches!(target, ExportTarget::Av2AnnexB(_)) {
+        return Err(AnalyzerError::InvalidRange(
+            "A standalone AV2 stream would lose the linked alpha track".into(),
+        ));
+    }
     let index = &index.mp4;
+    let linked = link.map(|b| alpha::Linked::new(b, index)).transpose()?;
     let mut output = ExportRange {
         snap_to_gop_idr: false,
         ..range
@@ -542,7 +567,10 @@ pub(super) fn plan(
         let (requested, last, _) = entries
             .within(range)
             .ok_or(AnalyzerError::InvalidTrackSelection)?;
-        output.start_frame = entries.video_start(session, video, range, checkpoint)?;
+        output.start_frame = match &linked {
+            Some(pair) => pair.start(session, entries, range, checkpoint)?,
+            None => entries.video_start(session, video, range, checkpoint)?,
+        };
         let (first, ..) = entries
             .within(output)
             .ok_or(AnalyzerError::InvalidTrackSelection)?;
@@ -588,6 +616,7 @@ pub(super) fn plan(
         });
     }
     let mut av2 = BTreeMap::new();
+    let mut alpha = BTreeMap::new();
     let mut total_bytes = 0usize;
     let mut config_count = 0;
     let mut first_picture = None;
@@ -622,6 +651,12 @@ pub(super) fn plan(
         if session.frame(first).ok_or_else(missing)?.codec == crate::codecs::AV2 {
             check_av2_range(session, track.id, first, last)?;
             config_count += entries.plan_av2(session, first, last, &mut av2, checkpoint)?;
+            if let Some(pair) = &linked {
+                let (extra, configs) =
+                    pair.prepare(session, output, &av2, &mut alpha, checkpoint)?;
+                total_bytes = total_bytes.checked_add(extra).ok_or_else(missing)?;
+                config_count += configs;
+            }
             continue;
         }
         let config = |id| {
@@ -703,6 +738,7 @@ pub(super) fn plan(
         writer: Box::new(Layout::Mp4(MoviePlan {
             tracks,
             av2,
+            alpha,
             video_edit,
         })),
     })
@@ -769,6 +805,21 @@ pub(super) fn emit(
             continue;
         }
         let track = match frame.kind {
+            FrameKind::VideoKey | FrameKind::VideoDelta if !movie.alpha.is_empty() => {
+                let mask = session
+                    .mp4_av2_alpha(frame.track_id)
+                    .and_then(|link| link.auxiliary_sample(frame.id))
+                    .ok_or_else(missing)?;
+                mux.write_av2_pair(alpha::pair(
+                    session,
+                    frame.id,
+                    mask,
+                    &movie.av2,
+                    &movie.alpha,
+                )?)
+                .diagnose(AnalyzerError::Container)?;
+                continue;
+            }
             FrameKind::VideoKey | FrameKind::VideoDelta => &mut video,
             FrameKind::Audio => &mut audio,
             _ => continue,

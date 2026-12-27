@@ -484,6 +484,7 @@ pub(super) fn ingest_observed(
         }
     }
     inventory::index_file(&mut draft, bytes, file.boxes(), init, observer)?;
+    alpha::pair_samples(&mut draft, bytes.len(), observer)?;
     if init.is_none() {
         let media = first_media
             .ok_or(Mp4AdapterError::MissingMoov)

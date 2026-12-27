@@ -1,14 +1,19 @@
 //! Translate a single initialization's resolved AV2 associations into
 //! session track identities. Never join by tkhd ID across initializations.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use analyzer_core::model::PreviewLimit;
+use codec_av2::assembly::Av2Output;
 use mp4_adapter::inventory::Mp4TrackInventory;
-use mp4_formats::boxes::{Av2AlphaIssue, Av2AlphaRole, moov::TrackInventory};
+use mp4_formats::boxes::{Av2AlphaIssue, Av2AlphaRole, TrackHeaderFlags, moov::TrackInventory};
 
-use super::inventory::issue;
-use crate::{MediaTrack, PacketId, TrackCapabilityReason, TrackId, ingest::IngestDraft};
+use super::{Mp4DescriptionStatus, Mp4Record, Mp4VideoEdit, description::Local, inventory::issue};
+use crate::{
+    AnalyzerResult, FrameId, FrameKind, IndexObserver, IndexPhase, MediaTrack, PacketId,
+    TrackCapabilityReason, TrackId, codecs,
+    ingest::{IngestDraft, elementary::FrameSyntax},
+};
 
 /// A colour track can be linked to at most one AV2 alpha track. An alpha
 /// track may serve several colour tracks. Validity covers the declaration,
@@ -18,6 +23,26 @@ pub struct Mp4Av2Alpha {
     pub role: Av2AlphaRole,
     pub related_tracks: Arc<[TrackId]>,
     pub valid: bool,
+    // A valid declaration alone is insufficient for pixel correspondence.
+    pub(super) compatible: bool,
+    samples: Arc<[(FrameId, FrameId)]>,
+}
+
+impl Mp4Av2Alpha {
+    /// The original auxiliary record for a colour sample in a fully
+    /// matched file. A live prefix cannot establish this correspondence.
+    pub fn auxiliary_sample(&self, colour: FrameId) -> Option<FrameId> {
+        let i = self.samples.binary_search_by_key(&colour, |p| p.0).ok()?;
+        Some(self.samples[i].1)
+    }
+
+    pub(crate) fn paired(&self) -> bool {
+        !self.samples.is_empty()
+    }
+
+    pub(crate) fn samples(&self) -> &[(FrameId, FrameId)] {
+        &self.samples
+    }
 }
 
 pub(super) fn reason(role: Av2AlphaRole, valid: bool) -> TrackCapabilityReason {
@@ -173,6 +198,23 @@ pub(super) fn index(
             .iter()
             .filter_map(|&slot| ids[slot])
             .collect();
+        // Compare the original fixed-point extents, including the TKHD
+        // interpretation flag. No rotation or resampling is applied here.
+        let header = |track: TrackId| physical[track.0 as usize - first].header.as_ref();
+        let compatible = match (binding.role, &*related_tracks) {
+            (Av2AlphaRole::Colour, &[auxiliary]) => {
+                header(id).zip(header(auxiliary)).is_some_and(|(a, b)| {
+                    a.matrix == b.matrix
+                        && a.width_fixed == b.width_fixed
+                        && a.height_fixed == b.height_fixed
+                        && (a.full_header.flags ^ b.full_header.flags)
+                            & TrackHeaderFlags::SIZE_IS_ASPECT_RATIO
+                            == 0
+                })
+            }
+            (Av2AlphaRole::Auxiliary, _) => true,
+            _ => false,
+        };
         draft.container_configs.mp4.av2_alpha.insert(
             id,
             Mp4Av2Alpha {
@@ -182,6 +224,8 @@ pub(super) fn index(
                     && !binding.related_tracks.iter().any(|&slot| broken[slot])
                     && related_tracks.len() == binding.related_tracks.len(),
                 related_tracks,
+                compatible,
+                samples: Arc::default(),
             },
         );
     }
@@ -202,4 +246,183 @@ pub(super) fn invalidate(draft: &mut IngestDraft, track: TrackId) {
             }
         }
     }
+}
+
+struct Picture<'a> {
+    record: &'a Mp4Record,
+    size: (u32, u32),
+    aspect: (u32, u32),
+    edit: Option<Mp4VideoEdit>,
+    reconstructible: bool,
+}
+
+fn picture(draft: &IngestDraft, id: FrameId) -> Option<Picture<'_>> {
+    let configs = &draft.container_configs;
+    let frame = &draft.frames[id.0 as usize];
+    let record = configs.mp4.frames.get(&id)?;
+    if frame.codec != codecs::AV2
+        || !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+        || frame.is_corrupted
+        || frame.is_error_propagated
+        || record.gap_before
+        || record.config.is_none()
+        || record.status != Mp4DescriptionStatus::Supported
+    {
+        return None;
+    }
+    let mut instructions = configs.video_assembly.for_record(id);
+    let instruction = instructions.next()?;
+    if instructions.next().is_some()
+        || !matches!(
+            instruction.syntax,
+            FrameSyntax::Av2 {
+                output: Av2Output::Immediate,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let entry = configs
+        .mp4
+        .descriptions
+        .get(&frame.track_id)?
+        .get(record.source.description_index.checked_sub(1)? as usize)?;
+    let Local::Av2(desc) = entry.local.as_ref()? else {
+        return None;
+    };
+    let edit = configs.mp4.aligned_video_edit(id, record);
+    if !matches!(
+        edit,
+        None | Some(Mp4VideoEdit::Visible {
+            end_ns: Some(_),
+            ..
+        })
+    ) {
+        return None;
+    }
+    Some(Picture {
+        record,
+        size: instruction.display_size?,
+        aspect: desc.pasp.map_or((1, 1), |p| (p.h_spacing, p.v_spacing)),
+        edit,
+        reconstructible: instruction.reconstruction_supported,
+    })
+}
+
+impl Picture<'_> {
+    fn matches(&self, other: &Self) -> bool {
+        let (c, a) = (self.record, other.record);
+        c.init == a.init
+            && c.dts_ns == a.dts_ns
+            && c.pts_ns == a.pts_ns
+            && c.clock()
+                .zip(a.clock())
+                .is_some_and(|(c, a)| mp4_adapter::matching_av2_sample_clocks(c, a))
+            && self.edit == other.edit
+            && self.size == other.size
+            && u64::from(self.aspect.0) * u64::from(other.aspect.1)
+                == u64::from(other.aspect.0) * u64::from(self.aspect.1)
+    }
+}
+
+/// Require one unambiguous immediately displayed pair at each source time.
+/// Work is linear in the number of indexed samples, including when one
+/// auxiliary track is shared by several colour tracks.
+pub(super) fn pair_samples(
+    draft: &mut IngestDraft,
+    bytes: usize,
+    observer: &mut dyn IndexObserver,
+) -> AnalyzerResult<()> {
+    let links = &draft.container_configs.mp4.av2_alpha;
+    if links.is_empty() {
+        return Ok(());
+    }
+    let checkpoint = |observer: &mut dyn IndexObserver| {
+        observer.checkpoint(IndexPhase::Reading {
+            offset: bytes,
+            bytes,
+        })
+    };
+    let mut records = HashMap::<TrackId, Vec<FrameId>>::new();
+    for (i, frame) in draft.frames.iter().enumerate() {
+        if i.is_multiple_of(128) {
+            checkpoint(observer)?;
+        }
+        if links.contains_key(&frame.track_id)
+            && draft
+                .container_configs
+                .mp4
+                .frames
+                .get(&frame.id)
+                .is_some_and(|r| r.clock().is_some())
+        {
+            records.entry(frame.track_id).or_default().push(frame.id);
+        }
+    }
+
+    'track: for (&id, colour) in &records {
+        let links = &draft.container_configs.mp4.av2_alpha;
+        let link = &links[&id];
+        let &[aux] = &*link.related_tracks else {
+            continue;
+        };
+        if link.role != Av2AlphaRole::Colour
+            || !link.valid
+            || !link.compatible
+            || !links
+                .get(&aux)
+                .is_some_and(|l| l.role == Av2AlphaRole::Auxiliary && l.valid && l.compatible)
+        {
+            continue;
+        }
+        let Some(alpha) = records.get(&aux).filter(|a| a.len() == colour.len()) else {
+            continue;
+        };
+        let mut reconstructible = true;
+        let mut last = None;
+        let mut pairs = Vec::with_capacity(colour.len());
+        for (i, (&c, &a)) in colour.iter().zip(alpha).enumerate() {
+            if i.is_multiple_of(128) {
+                checkpoint(observer)?;
+            }
+            let Some((left, right)) = picture(draft, c).zip(picture(draft, a)) else {
+                continue 'track;
+            };
+            let Some(clock) = left.record.clock() else {
+                continue 'track;
+            };
+            if last.is_some_and(|(dts, pts)| clock.dts <= dts || clock.pts() <= pts)
+                || !left.matches(&right)
+            {
+                continue 'track;
+            }
+            reconstructible &= left.reconstructible && right.reconstructible;
+            last = Some((clock.dts, clock.pts()));
+            pairs.push((c, a));
+        }
+        let Some(info) = &mut draft.tracks[id.0 as usize].container_info else {
+            continue;
+        };
+        let caps = &mut info.capabilities;
+        if !matches!(&caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
+                if limit.kind() == crate::Key::literal("mp4_av2_alpha"))
+        {
+            continue;
+        }
+        draft
+            .container_configs
+            .mp4
+            .av2_alpha
+            .get_mut(&id)
+            .unwrap()
+            .samples = pairs.into();
+        // This is a paired local file capability. A one-track transport
+        // cannot deliver the same picture.
+        if reconstructible {
+            caps.preview_compatible = true;
+            caps.reason = None;
+        }
+    }
+    Ok(())
 }

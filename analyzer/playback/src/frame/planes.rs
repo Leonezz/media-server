@@ -57,8 +57,9 @@ pub struct AlphaSample {
 
 impl AlphaSample {
     pub fn to_u8(self) -> u8 {
-        if self.bit_depth == 16 {
-            ((u32::from(self.value) + 128) / 257) as u8
+        if (9..=16).contains(&self.bit_depth) {
+            let max = (1_u32 << self.bit_depth) - 1;
+            ((u32::from(self.value) * 255 + max / 2) / max) as u8
         } else {
             self.value as u8
         }
@@ -173,12 +174,45 @@ impl VideoPlanes {
         values: Vec<u16>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Self, PlaneError> {
-        if !matches!(depth, 8 | 16) || values.len() != self.width as usize * self.height as usize {
+        if !(8..=16).contains(&depth) || values.len() != self.width as usize * self.height as usize
+        {
             return Err(PlaneError::Alpha(depth));
         }
         check_values(&values, depth, PlaneError::Alpha(depth), &mut cancelled)?;
         self.auxiliary.get_or_insert_default().alpha = Some(AlphaPlane { depth, values });
         Ok(self)
+    }
+
+    /// Use native, full-resolution monochrome samples as opacity. They do
+    /// not go through a video range or colour space conversion.
+    pub fn with_opacity_from(
+        self,
+        source: VideoPlanes,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Self, PlaneError> {
+        let depth = source.bit_depth();
+        if source.layout != PlaneLayout::Monochrome
+            || (source.width, source.height) != (self.width, self.height)
+            || self.alpha().is_some()
+        {
+            return Err(PlaneError::Alpha(depth));
+        }
+        let values = match source.storage {
+            Storage::Wide {
+                data: [y, _, _], ..
+            } => y,
+            Storage::Bytes([y, _, _]) => {
+                let mut out = Vec::with_capacity(y.len());
+                for row in y.chunks(self.width as usize) {
+                    if cancelled() {
+                        return Err(PlaneError::Cancelled);
+                    }
+                    out.extend(row.iter().copied().map(u16::from));
+                }
+                out
+            }
+        };
+        self.with_alpha(depth, values, cancelled)
     }
 
     pub fn alpha(&self) -> Option<(u8, &[u16])> {
@@ -493,7 +527,12 @@ mod tests {
 
     #[test]
     fn opacity_has_its_own_precision_and_component_views_remain_opaque() {
-        for (depth, mid, max) in [(8, 128, 255), (16, 32768, 65535)] {
+        for (depth, mid, max) in [
+            (8, 128, 255),
+            (10, 512, 1023),
+            (12, 2048, 4095),
+            (16, 32768, 65535),
+        ] {
             let frame = DecodedVideoFrame {
                 planes: planes()
                     .with_alpha(depth, vec![0, mid, max], || false)
@@ -528,7 +567,12 @@ mod tests {
                     .all(|p| p[3] == 255)
             );
         }
-        for (depth, data) in [(12, vec![0; 3]), (8, vec![256; 3]), (16, vec![0; 2])] {
+        for (depth, data) in [
+            (7, vec![0; 3]),
+            (8, vec![256; 3]),
+            (10, vec![1024; 3]),
+            (16, vec![0; 2]),
+        ] {
             assert!(planes().with_alpha(depth, data, || false).is_err());
         }
         assert!(matches!(

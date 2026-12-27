@@ -36,7 +36,7 @@ use wire_codec::{WireDecode, WireEncode};
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
 mod manifest;
-pub use crate::av2::validate_av2_alpha_plane;
+pub use crate::av2::validate_av2_paired_plane;
 pub use manifest::ManifestCodecs;
 
 /// Strongly-typed decoded codec configuration for a single MP4 `stsd` entry.

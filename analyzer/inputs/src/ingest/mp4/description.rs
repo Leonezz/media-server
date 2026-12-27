@@ -254,6 +254,8 @@ pub(super) fn classify(
             visual,
             config,
             pixi,
+            visual_ext,
+            pasp,
             ..
         }) if video.get(&codec).is_some() => {
             let expected = if handler == Some(HandlerType::AuxiliaryVideo) {
@@ -265,6 +267,8 @@ pub(super) fn classify(
                 Local::Av2(Arc::new(super::av2::Description {
                     config: config.clone(),
                     pixi: pixi.clone(),
+                    aligned_raster: visual_ext.clap.is_none() && visual_ext.fiel.is_none(),
+                    pasp: *pasp,
                     width: visual.width,
                     height: visual.height,
                 }))

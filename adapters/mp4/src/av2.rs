@@ -615,48 +615,35 @@ fn assemble_for(
         single_layer_for(obu, role)?;
     }
     let unit = assembler.assemble_external_unit(offset, sample.into_obus())?;
-    match role {
-        Av2AlphaRole::Colour => {
-            active(&unit)?;
-            check_channels(pixi, role)?;
-            if let Some(pixi) = pixi {
-                pixi.validate_direct(&unit)?;
-            }
-        }
-        Av2AlphaRole::Auxiliary => {
-            let pixi = pixi.ok_or(Mp4AdapterError::Av2ConfigurationMismatch)?;
-            validate_av2_alpha_plane(pixi, &unit)?;
-        }
+    active(&unit)?;
+    check_channels(pixi, role)?;
+    if let Some(pixi) = pixi {
+        pixi.validate_direct(&unit)?;
     }
     Ok(unit)
 }
 
-/// AV2-ISOBMFF §3.5.1.1. Validate the single, immediately presented
-/// auxiliary plane supported for composition and lossless copying. This
-/// does not establish a track reference, an edit or a matching colour CTS.
-pub fn validate_av2_alpha_plane(
-    pixi: &Av2PixelInformationBox,
+/// AV2-ISOBMFF §3.5.1.1. Check an actual colour or alpha picture,
+/// including inherited layer declarations. A track association and
+/// matching presentation times must be established separately.
+pub fn validate_av2_paired_plane(
+    pixi: Option<&Av2PixelInformationBox>,
     unit: &Av2TemporalUnit,
-) -> Mp4AdapterResult<()> {
-    check_channels(Some(pixi), Av2AlphaRole::Auxiliary)?;
+    role: Av2AlphaRole,
+) -> Mp4AdapterResult<(u32, u32)> {
+    check_channels(pixi, role)?;
+    if let Some(pixi) = pixi {
+        pixi.validate_direct(unit)?;
+    }
     let config = active(unit)?;
-    single_layer_for(config.sequence(), Av2AlphaRole::Auxiliary)?;
-    if config.syntax().prefix.chroma_format_idc != Av2ChromaFormat::Monochrome {
+    single_layer_for(config.sequence(), role)?;
+    if role == Av2AlphaRole::Auxiliary
+        && config.syntax().prefix.chroma_format_idc != Av2ChromaFormat::Monochrome
+    {
         return Err(Mp4AdapterError::UnsupportedCodec(
             "AV2 external alpha requires a monochrome plane".into(),
         ));
     }
-    pair_picture(unit)?;
-    if let Some(layers) = unit.frames()[0].layer_selection() {
-        for source in layers.local().into_iter().chain(layers.global()) {
-            single_layer_for(source.obu(), Av2AlphaRole::Auxiliary)?;
-        }
-    }
-    pixi.validate_direct(unit)?;
-    Ok(())
-}
-
-pub(crate) fn pair_picture(unit: &Av2TemporalUnit) -> Mp4AdapterResult<(u32, u32)> {
     if let [frame] = unit.frames()
         && frame.output() == Av2Output::Immediate
         && frame.header().xlayer_id() == 0
@@ -671,6 +658,11 @@ pub(crate) fn pair_picture(unit: &Av2TemporalUnit) -> Mp4AdapterResult<(u32, u32
             return Err(Mp4AdapterError::UnsupportedCodec(
                 "AV2 alpha pairing cannot resolve multistream or atlas composition".into(),
             ));
+        }
+        if let Some(layers) = frame.layer_selection() {
+            for source in layers.local().into_iter().chain(layers.global()) {
+                single_layer_for(source.obu(), role)?;
+            }
         }
         return Ok(size);
     }

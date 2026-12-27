@@ -17,16 +17,22 @@ pub fn record_preview_compatible(
     session: &crate::AnalysisSession,
     frame: &crate::MediaFrame,
 ) -> bool {
-    use crate::{DecoderParameters, index::BuiltinSession};
+    use crate::{DecoderParameters, MovieInventory, index::BuiltinSession};
     if frame.codec == crate::codecs::VVC || frame.codec == crate::codecs::AV2 {
         return matches!(
             frame.kind,
             crate::FrameKind::VideoKey | crate::FrameKind::VideoDelta
         ) && !frame.is_corrupted
             && !frame.is_error_propagated
-            && session
-                .track_capabilities(frame.track_id)
-                .is_none_or(|c| c.demux_supported && c.indexed && c.preview_compatible)
+            && session.track_capabilities(frame.track_id).is_none_or(|c| {
+                c.indexed
+                    && c.preview_compatible
+                    && (c.demux_supported
+                        || session
+                            .mp4_av2_alpha(frame.track_id)
+                            .and_then(|binding| binding.auxiliary_sample(frame.id))
+                            .is_some())
+            })
             && (if frame.codec == crate::codecs::VVC {
                 session
                     .reference_lists(frame.id)
