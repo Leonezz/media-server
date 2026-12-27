@@ -700,15 +700,17 @@ impl TapEvent {
                     source,
                     ..
                 } => {
-                    let bytes = units.len() * size_of::<TapUnitId>();
+                    // A synthesized configuration can carry the same spilled
+                    // packet list as the picture, without its separate source.
+                    let slots = if units.spilled() {
+                        units.capacity()
+                    } else {
+                        units.len()
+                    };
+                    let bytes = slots * size_of::<TapUnitId>();
                     #[cfg(feature = "mpegts-lineage")]
                     let bytes = if let Some(TapFrameSource::MpegTsVvc(vvc)) = source {
-                        let unit_bytes = if units.spilled() {
-                            units.capacity() * size_of::<TapUnitId>()
-                        } else {
-                            bytes
-                        };
-                        unit_bytes.saturating_add(vvc.retained_bytes())
+                        bytes.saturating_add(vvc.retained_bytes())
                     } else {
                         bytes
                     };
@@ -785,6 +787,41 @@ fn bounded_capture_preserves_prefix_and_gates_key_material() {
     assert_eq!(futures::executor::block_on(rx.recv()).unwrap().1, event);
     tap.on_event(Instant::now(), event);
     assert!(rx.truncated());
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_capture_charges_spilled_lineage_even_for_synthesized_configs() {
+    for (reserve, count, charged) in [(0, 3, 3), (32, 5, 32)] {
+        let cost = size_of::<(Instant, TapEvent)>() + charged * size_of::<TapUnitId>();
+        for (budget, accepted) in [(cost - 1, false), (cost, true)] {
+            let mut units = SmallVec::with_capacity(reserve);
+            units.extend((0..count).map(TapUnitId));
+            let event = TapEvent::Qos(TapQosEvent::FrameLineage {
+                frame_seq: 1,
+                #[cfg(feature = "mpegts-lineage")]
+                source: Some(TapFrameSource::MpegTsVvcConfig {
+                    pid: 0x100,
+                    discontinuity_sequence: Some(1),
+                    after_discontinuity: false,
+                }),
+                #[cfg(all(feature = "media-lineage", not(feature = "mpegts-lineage")))]
+                source: None,
+                units,
+                missing_fragments: 0,
+                is_keyframe: true,
+            });
+            let (mut tap, mut rx) = BoundedTap::capture(std::num::NonZeroUsize::MIN, budget);
+            tap.on_event(Instant::now(), event);
+            drop(tap);
+            assert_eq!(
+                rx.truncated(),
+                !accepted,
+                "reserve={reserve} budget={budget}"
+            );
+            assert_eq!(futures::executor::block_on(rx.recv()).is_some(), accepted);
+        }
+    }
 }
 
 pub const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
