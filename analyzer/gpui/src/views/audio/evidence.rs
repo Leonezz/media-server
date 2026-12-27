@@ -7,7 +7,7 @@ use analyzer_app::{AnalysisView, AppCommand, AudioScope, StageDataKind};
 use analyzer_core::{FrameId, SourceId};
 use analyzer_playback::{AudioAnalysis, AudioOrigin, AudioProbe, AudioSynthesis, AudioWindow};
 use gpui::{
-    App, Div, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    App, Div, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -252,13 +252,12 @@ impl Evidence {
         })
     }
 
-    fn sources(self: &Arc<Self>, services: &AppServices, sources: &[AudioOrigin]) -> Div {
+    fn source_actions(self: &Arc<Self>, services: &AppServices, sources: &[AudioOrigin]) -> Div {
         let mut list = div().flex_none().flex().flex_col().w_full();
         // Fragment order is meaningful. Adjacent physical addresses can also
         // have different owners, so keep each source as an independent action.
-        let parts: Vec<_> = physical_sources(sources).collect();
-        let count = parts.len();
-        for (index, src) in parts.into_iter().enumerate() {
+        let count = physical_sources(sources).count();
+        for (index, src) in physical_sources(sources).enumerate() {
             let mut caption = t!(
                 "audio_origin",
                 frame = src.frame_id.0,
@@ -293,25 +292,21 @@ impl Evidence {
         list
     }
 
-    fn window_sources(
-        self: &Arc<Self>,
-        services: &AppServices,
-        id: &'static str,
-        sources: &Arc<[AudioOrigin]>,
-    ) -> Div {
-        let Some(count) = folded_source_count(sources) else {
-            return self.sources(services, sources);
+    fn sources(self: &Arc<Self>, services: &AppServices, group: SourceGroup) -> Div {
+        let rows = SourceRows {
+            evidence: self.clone(),
+            services: services.clone(),
+            group,
         };
-        stack().child(disclosure(
-            id,
-            t!("audio_source_ranges"),
-            count.to_string(),
-            WindowSources {
-                evidence: self.clone(),
-                services: services.clone(),
-                sources: sources.clone(),
-            },
-        ))
+        match rows.group.folded_count(&self.probe) {
+            Some(count) => stack().child(disclosure(
+                rows.group.id(),
+                t!("audio_source_ranges"),
+                count.to_string(),
+                rows,
+            )),
+            None => stack().child(rows),
+        }
     }
 
     fn details(self: &Arc<Self>, services: &AppServices, layout: InspectorLayout) -> Div {
@@ -372,10 +367,9 @@ impl Evidence {
                         )
                         .into_owned(),
                     ))
-                    .child(self.window_sources(
+                    .child(self.sources(
                         services,
-                        "audio-current-sources",
-                        &window.current.sources,
+                        SourceGroup::Current(window.current.sources.clone()),
                     )),
             );
             summary = match &window.previous {
@@ -389,11 +383,7 @@ impl Evidence {
                             )
                             .into_owned(),
                         ))
-                        .child(self.window_sources(
-                            services,
-                            "audio-history-sources",
-                            &term.sources,
-                        )),
+                        .child(self.sources(services, SourceGroup::Previous(term.sources.clone()))),
                 ),
                 None => summary.child(note(t!("audio_window_reset"))),
             };
@@ -419,7 +409,7 @@ impl Evidence {
                 .when(!self.probe.fields.is_empty(), |el| {
                     el.child(facts(layout, self.probe.fields.iter().cloned()))
                 })
-                .child(self.sources(services, &self.probe.sources));
+                .child(self.sources(services, SourceGroup::Frame));
             if has_region {
                 panel = panel.child(disclosure(
                     "audio-frame-fields",
@@ -480,29 +470,56 @@ impl Evidence {
         if !region.fields.is_empty() {
             section = section.child(facts(layout, region.fields.iter().cloned()));
         }
-        section.child(self.sources(services, &region.sources))
+        section.child(self.sources(services, SourceGroup::Region(i)))
     }
 }
 
-/// Do not construct a navigation action per reservoir fragment while
-/// the disclosure is closed. Each action still checks the active sample.
+/// Retain window slices or an index into the immutable probe. A collapsed
+/// section never copies a reservoir or builds a navigation action per fragment.
+enum SourceGroup {
+    Current(Arc<[AudioOrigin]>),
+    Previous(Arc<[AudioOrigin]>),
+    Region(usize),
+    Frame,
+}
+
+impl SourceGroup {
+    fn id(&self) -> ElementId {
+        match self {
+            Self::Current(_) => "audio-current-sources".into(),
+            Self::Previous(_) => "audio-history-sources".into(),
+            Self::Region(i) => ("audio-region-sources", *i).into(),
+            Self::Frame => "audio-frame-sources".into(),
+        }
+    }
+
+    fn origins<'a>(&'a self, probe: &'a AudioProbe) -> &'a [AudioOrigin] {
+        match self {
+            Self::Current(origins) | Self::Previous(origins) => origins,
+            Self::Region(i) => &probe.regions[*i].sources,
+            Self::Frame => &probe.sources,
+        }
+    }
+
+    fn folded_count(&self, probe: &AudioProbe) -> Option<usize> {
+        const MAX_INLINE: usize = 8;
+        let count = physical_sources(self.origins(probe)).count();
+        (count > MAX_INLINE).then_some(count)
+    }
+}
+
 #[derive(IntoElement)]
-struct WindowSources {
+struct SourceRows {
     evidence: Arc<Evidence>,
     services: AppServices,
-    sources: Arc<[AudioOrigin]>,
+    group: SourceGroup,
 }
 
-impl RenderOnce for WindowSources {
+impl RenderOnce for SourceRows {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        self.evidence.sources(&self.services, &self.sources)
+        self.evidence
+            .source_actions(&self.services, self.group.origins(&self.evidence.probe))
     }
-}
-
-fn folded_source_count(sources: &[AudioOrigin]) -> Option<usize> {
-    const MAX_INLINE: usize = 8;
-    let count = physical_sources(sources).count();
-    (count > MAX_INLINE).then_some(count)
 }
 
 /// The active interval can have many simultaneous measurements. Select one
@@ -1172,10 +1189,34 @@ mod tests {
         };
         let mut long: Vec<_> = (0..8).map(|n| part(n, 0..8)).collect();
         long.push(part(8, 20..20));
-        assert_eq!(folded_source_count(&long), None);
+        let mut audio = frame();
+        let probe = Arc::make_mut(audio.probe.as_mut().unwrap());
+        probe.sources = long.clone();
+        assert_eq!(SourceGroup::Frame.folded_count(probe), None);
         long.extend((9..130).map(|n| part(n, 24..32)));
-        assert_eq!(folded_source_count(&long), Some(129));
-        assert_eq!(physical_sources(&long).last(), Some(part(129, 24..32)));
+        probe.sources = long.clone();
+        probe.regions[0].sources = long.clone();
+        probe.regions[1].sources = long.iter().rev().cloned().collect();
+        let groups = [
+            SourceGroup::Current(long.clone().into()),
+            SourceGroup::Previous(long.clone().into()),
+            SourceGroup::Region(0),
+            SourceGroup::Region(1),
+            SourceGroup::Frame,
+        ];
+        for (i, group) in groups.iter().enumerate() {
+            assert!(groups[..i].iter().all(|other| group.id() != other.id()));
+            assert_eq!(group.folded_count(probe), Some(129));
+            let mut expected = long.clone();
+            expected.remove(8);
+            if matches!(group, SourceGroup::Region(1)) {
+                expected.reverse();
+            }
+            assert_eq!(
+                physical_sources(group.origins(probe)).collect::<Vec<_>>(),
+                expected
+            );
+        }
 
         let fragments = [
             part(4, 157..173),
