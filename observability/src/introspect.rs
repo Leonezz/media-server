@@ -514,6 +514,7 @@ mod imp {
 
     #[must_use = "dropping NodeGuard immediately unregisters and archives the node"]
     pub struct NodeGuard<N: Introspectable> {
+        key: String,
         node: Arc<N>,
     }
 
@@ -526,15 +527,16 @@ mod imp {
     }
 
     impl<N: Introspectable> NodeGuard<N> {
-        pub(crate) fn noop(_key: String, node: N) -> Self {
+        pub(crate) fn noop(key: String, node: N) -> Self {
             Self {
+                key,
                 node: Arc::new(node),
             }
         }
 
         #[inline(always)]
         pub fn key(&self) -> &str {
-            ""
+            &self.key
         }
 
         #[inline(always)]
@@ -565,3 +567,17 @@ mod imp {
 #[cfg(feature = "enabled")]
 pub(crate) use imp::IntrospectRegistry;
 pub use imp::NodeGuard;
+
+#[test]
+fn disabled_registry_preserves_the_resource_key() {
+    struct TestNode;
+    impl Introspectable for TestNode {
+        const KIND: &'static str = "test_session";
+        type Snapshot = ();
+        fn inspect(&self, _now: Instant) {}
+    }
+    let hub = crate::ObservabilityHub::noop();
+    let guard = hub.register_simple("session-123", TestNode);
+    assert_eq!(guard.key(), "session-123");
+    assert!(hub.get_node(None, guard.key(), true).is_none());
+}

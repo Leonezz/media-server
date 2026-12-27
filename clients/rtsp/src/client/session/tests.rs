@@ -220,7 +220,7 @@ async fn publish_eof_surfaces_flush_error_and_teardown_bounds_wait_honors_stop_a
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let config = RtspClientConfig {
         connect_timeout: Duration::from_secs(5),
         engine: RtspClientEngineConfig {
@@ -571,7 +571,7 @@ async fn teardown_exits_immediately_on_non_200_response_without_waiting_for_slee
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let config = RtspClientConfig {
         connect_timeout: Duration::from_secs(5),
         engine: RtspClientEngineConfig {
@@ -630,7 +630,7 @@ async fn keepalive_rejections_are_sampled_without_ending_the_stream_or_logging_p
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let config = RtspClientConfig {
         engine: RtspClientEngineConfig {
             send_options: false,

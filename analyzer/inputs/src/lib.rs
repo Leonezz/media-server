@@ -93,7 +93,7 @@ mod tests {
             failed(crate::formats::FLV, b"FLV"),
             AnalyzerError::ShortHeader {
                 format: "FLV",
-                needed: 13,
+                needed: 9,
                 available: 3
             }
         ));

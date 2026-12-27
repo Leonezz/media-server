@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
-use stream_types::StreamIdentifier;
+use stream_types::{LayerId, StreamIdentifier};
 
 use crate::{
     delivery::SubscriberRetention,
@@ -16,7 +16,7 @@ use crate::{
 
 use super::{
     FrameDrop, SubscribeHandler, SubscriberLayerState,
-    timeline::{FrameUpdate, Timeline, VideoContinuity},
+    timeline::{Timeline, VideoContinuity},
 };
 
 const LAYER_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -31,12 +31,33 @@ struct Layer {
 }
 
 impl Layer {
+    fn new(order: usize) -> Self {
+        Self {
+            cache: GopQueue::new(60_000, 4000),
+            video: VideoContinuity::default(),
+            pixel_area: 0,
+            order,
+        }
+    }
+
+    fn record(&mut self, frame: &MediaFrame, now: Instant) -> Result<CacheUpdate, FrameDrop> {
+        if let MediaFrame::VideoConfig { config, .. } = frame {
+            self.pixel_area = config
+                .dimensions()
+                .map_or(0, |(w, h)| u64::from(w) * u64::from(h));
+        }
+        let update = self.cache.append_frame(frame.clone());
+        self.video.observe(frame, update, now)?;
+        Ok(update)
+    }
+
     fn active(&self, now: Instant) -> bool {
-        self.cache.video_config.is_some()
-            && self
-                .video
-                .last_frame_at
-                .is_some_and(|last| now.saturating_duration_since(last) < LAYER_STALL_TIMEOUT)
+        self.active_until().is_some_and(|until| now < until)
+    }
+
+    fn active_until(&self) -> Option<Instant> {
+        self.cache.video_config.as_ref()?;
+        self.video.last_frame_at?.checked_add(LAYER_STALL_TIMEOUT)
     }
 
     fn rank(&self) -> (Reverse<u64>, usize) {
@@ -45,28 +66,29 @@ impl Layer {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Layers(HashMap<String, Layer>);
+pub(super) struct Layers(HashMap<LayerId, Layer>);
 
 impl Layers {
-    pub(super) fn declare(&mut self, rids: Vec<String>) {
+    pub(super) fn declare(&mut self, rids: Vec<LayerId>) {
         for rid in rids {
-            self.get_or_insert(&rid);
+            let order = self.0.len();
+            self.0.entry(rid).or_insert_with(|| Layer::new(order));
         }
     }
 
-    fn get_or_insert(&mut self, rid: &str) -> &mut Layer {
-        if !self.0.contains_key(rid) {
-            self.0.insert(
-                rid.to_owned(),
-                Layer {
-                    cache: GopQueue::new(60_000, 4000),
-                    video: VideoContinuity::default(),
-                    pixel_area: 0,
-                    order: self.0.len(),
-                },
-            );
+    /// Only expiration of the selected active RID can change the default
+    /// choice without another frame. A stalled layer never rearms a timer.
+    pub(super) fn selection_deadline(&self, rid: &LayerId, now: Instant) -> Option<Instant> {
+        if self.0.len() < 2 {
+            return None;
         }
-        self.0.get_mut(rid).unwrap()
+        self.0.get(rid)?.active_until().filter(|until| *until > now)
+    }
+
+    pub(super) fn has_keyframe(&self, rid: &LayerId) -> bool {
+        self.0
+            .get(rid)
+            .is_some_and(|layer| layer.video.last_frame_at.is_some())
     }
 
     pub(super) fn caches_mut(&mut self) -> impl Iterator<Item = &mut GopQueue> {
@@ -93,33 +115,34 @@ impl Layers {
         frame: &MediaFrame,
         now: Instant,
     ) -> Result<CacheUpdate, FrameDrop> {
-        if !self.0.contains_key(rid) {
-            stream_types::LayerId::validate(rid).map_err(|source| FrameDrop::InvalidLayer {
+        if let Some(layer) = self.0.get_mut(rid) {
+            return layer.record(frame, now);
+        }
+        let id = rid
+            .parse::<LayerId>()
+            .map_err(|source| FrameDrop::InvalidLayer {
                 bytes: rid.len(),
                 source,
             })?;
-            if self.0.len() >= MAX_LAYERS {
-                return Err(FrameDrop::LayerLimit { limit: MAX_LAYERS });
-            }
+        if self.0.len() >= MAX_LAYERS {
+            return Err(FrameDrop::LayerLimit { limit: MAX_LAYERS });
         }
-        let layer = self.get_or_insert(rid);
-        if let MediaFrame::VideoConfig { config, .. } = frame {
-            layer.pixel_area = config
-                .dimensions()
-                .map_or(0, |(w, h)| u64::from(w) * u64::from(h));
-        }
-        let update = layer.cache.append_frame(frame.clone());
-        layer.video.observe(frame, update, now)?;
+        // A rejected first frame cannot create a candidate for automatic selection.
+        let mut layer = Layer::new(self.0.len());
+        let update = layer.record(frame, now)?;
+        self.0.insert(id, layer);
         Ok(update)
     }
 
     pub(super) fn ordered(&self) -> Vec<String> {
-        let mut ids: Vec<_> = self.0.keys().cloned().collect();
-        ids.sort_by_key(|rid| self.0[rid].rank());
-        ids
+        let mut ids: Vec<_> = self.0.iter().collect();
+        ids.sort_by_key(|(_, layer)| layer.rank());
+        ids.into_iter()
+            .map(|(rid, _)| rid.as_str().to_owned())
+            .collect()
     }
 
-    pub(super) fn best(&self, now: Instant) -> Option<&str> {
+    pub(super) fn best(&self, now: Instant) -> Option<&LayerId> {
         self.0
             .iter()
             .min_by_key(|(_, layer)| {
@@ -127,7 +150,7 @@ impl Layers {
                     layer.video.last_frame_at.is_none() && layer.cache.video_config.is_none();
                 (!layer.active(now), unseen, layer.rank())
             })
-            .map(|(rid, _)| rid.as_str())
+            .map(|(rid, _)| rid)
     }
 }
 
@@ -157,7 +180,7 @@ impl SubscriberLayerState {
             timeline
                 .layers
                 .best(now)
-                .map(str::to_owned)
+                .map(|rid| rid.as_str().to_owned())
                 .filter(|rid| available.contains(rid))
                 .or_else(|| available.first().cloned())
         });
@@ -179,7 +202,6 @@ impl SubscribeHandler {
         stream: &StreamIdentifier,
         frame: &MediaFrame,
         timeline: &Timeline,
-        update: &FrameUpdate,
         now: Instant,
         requests: &mut Vec<String>,
     ) -> SubscriberRetention {
@@ -206,7 +228,7 @@ impl SubscribeHandler {
                 state.pending_layer = state
                     .preferred_layer
                     .clone()
-                    .or_else(|| update.best.clone());
+                    .or_else(|| timeline.primary_rid().map(str::to_owned));
             } else if state.pending_layer.is_none()
                 && let Some(active) = &state.active_layer
             {
@@ -214,20 +236,20 @@ impl SubscribeHandler {
                     && !timeline
                         .layers
                         .0
-                        .get(active)
+                        .get(active.as_str())
                         .is_some_and(|layer| layer.active(now))
-                    && let Some(best) = &update.best
+                    && let Some(best) = timeline.primary_rid()
                     && best != active
                     && state.codec.is_none_or(|codec| {
                         timeline.snapshot.for_layer(Some(best)).codec() == Some(codec)
                     })
                 {
-                    state.pending_layer = Some(best.clone());
-                    if !requests.contains(best) {
-                        requests.push(best.clone());
+                    state.pending_layer = Some(best.to_owned());
+                    if !requests.iter().any(|rid| rid == best) {
+                        requests.push(best.to_owned());
                     }
                 } else if state.preferred_layer.is_none()
-                    && update.primary
+                    && timeline.primary_rid() == Some(rid)
                     && active != rid
                     && frame.is_video_key_frame()
                 {

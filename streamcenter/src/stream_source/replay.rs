@@ -31,7 +31,7 @@ impl Timeline {
                 .ok_or_else(|| StreamCenterError::InvalidLayer(requested.to_owned()))?;
             return Ok(self.view(Some(rid)));
         }
-        Ok(self.view(self.layers.best(now)))
+        Ok(self.view(self.layers.best(now).map(stream_types::LayerId::as_str)))
     }
 
     pub(super) fn view<'a>(&'a self, rid: Option<&'a str>) -> View<'a> {

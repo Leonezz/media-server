@@ -1,4 +1,4 @@
-//! Shared AVC/HEVC NAL unit framing, supplemental enhancement information and access unit delimiters.
+//! Shared AVC/HEVC/VVC NAL unit framing, supplemental enhancement information and access unit delimiters.
 
 pub mod annexb;
 mod clock;
@@ -10,7 +10,7 @@ pub mod vui;
 use std::{borrow::Cow, ops::Range};
 
 use wire_codec::{
-    BitCursor, BitRead, BitSpan, ByteReader, DEFAULT_MAX_WIRE_FRAME_LEN, FieldSpec,
+    BitCursor, BitRead, BitSpan, ByteCursor, ByteReader, DEFAULT_MAX_WIRE_FRAME_LEN, FieldSpec,
     InspectBitReader, InspectLabel, InspectReport, RbspBitCursor, SyntaxTree, SyntaxValue,
     WireCodecError, WireCodecResult, WireSchema, inspect::OwnedRbspBitReader, inspect_rbsp,
 };
@@ -45,7 +45,11 @@ pub enum LengthPrefixedNalu {
     /// Zero length, including the exact range of the offending prefix.
     Empty(Range<usize>),
     /// Available NAL bytes, possibly empty if only the length was received.
-    Truncated(Range<usize>),
+    Truncated {
+        prefix: Range<usize>,
+        declared: usize,
+        available: Range<usize>,
+    },
     /// Remaining bytes of an incomplete length prefix.
     TruncatedPrefix(Range<usize>),
     /// The configured length width is outside 1..=4 bytes.
@@ -72,7 +76,11 @@ pub fn length_prefixed_nalus(data: &[u8], width: u8) -> impl Iterator<Item = Len
             }
             Err(_) => LengthPrefixedNalu::Empty(prefix..start),
             Ok(len) if reader.advance(len).is_err() => {
-                return Some(LengthPrefixedNalu::Truncated(start..data.len()));
+                return Some(LengthPrefixedNalu::Truncated {
+                    prefix: prefix..start,
+                    declared: len,
+                    available: start..data.len(),
+                });
             }
             Ok(len) => LengthPrefixedNalu::Complete(start..start + len),
         };
@@ -136,7 +144,9 @@ pub struct HevcAud {
     syntax = "7.3.2.3",
     semantics = "7.4.2.3",
     reference(spec = media_standards::H265_V10, clause = "7.3.2.4", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "7.4.3.4", role = semantics)
+    reference(spec = media_standards::H265_V10, clause = "7.4.3.4", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "7.3.2.9", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "7.4.3.9", role = semantics)
 )]
 #[wire_scope(
     payload,
@@ -144,19 +154,23 @@ pub struct HevcAud {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.2", role = semantics)
 )]
 #[wire_opaque(
     payload_bytes,
     doc = "Unparsed byte-aligned remainder of an SEI payload.",
     syntax = "Annex D.1",
-    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax)
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax)
 )]
 #[wire_opaque(
     payload_bits,
     doc = "Unparsed sub-byte bits remaining before byte alignment inside an SEI payload.",
     syntax = "Annex D.1",
-    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax)
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax)
 )]
 #[wire_opaque(
     reserved_payload_extension_data,
@@ -165,7 +179,9 @@ pub struct HevcAud {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.2", role = semantics)
 )]
 #[wire_transient(
     payload_bit_equal_to_one,
@@ -174,7 +190,9 @@ pub struct HevcAud {
     syntax = "Annex D.1",
     constraint = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = constraint)
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = constraint),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.2", role = constraint)
 )]
 #[wire_transient(
     payload_bit_equal_to_zero,
@@ -183,7 +201,9 @@ pub struct HevcAud {
     syntax = "Annex D.1",
     constraint = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = constraint)
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = constraint),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.2", role = constraint)
 )]
 #[wire_computed(
     timing_context,
@@ -197,14 +217,21 @@ pub struct HevcAud {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H274_V4, clause = "8.3.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.3.2", role = semantics),
+    reference(spec = media_standards::H274_V4, clause = "8.4.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.4.2", role = semantics)
 )]
 pub struct Sei<T> {
     #[wire(rename = "message", doc = "Single SEI message with extended payload type, byte size, and bounded payload.",
     syntax = "7.3.2.3.1",
     semantics = "7.4.2.3.1",
     reference(spec = media_standards::H265_V10, clause = "7.3.5", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "7.4.6", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "7.4.6", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "7.3.6", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "7.4.7", role = semantics)
+)]
     pub messages: Vec<SeiMessage<T>>,
 }
 
@@ -249,7 +276,10 @@ pub struct DisplayPrimary {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H274_V4, clause = "8.9.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
+)]
     pub display_primaries_x: u16,
     #[wire(unit = "0.00002",
     doc = "Normalized CIE 1931 y chromaticity coordinate of mastering display primary c.",
@@ -257,7 +287,10 @@ pub struct DisplayPrimary {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H274_V4, clause = "8.9.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
+)]
     pub display_primaries_y: u16,
 }
 
@@ -268,7 +301,10 @@ pub struct MasteringDisplay {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H274_V4, clause = "8.9.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
+)]
     pub display_primaries: [DisplayPrimary; 3],
     #[wire(unit = "0.00002",
     doc = "Normalized CIE 1931 x chromaticity coordinate of the mastering display white point.",
@@ -276,7 +312,10 @@ pub struct MasteringDisplay {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H274_V4, clause = "8.9.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
+)]
     pub white_point_x: u16,
     #[wire(unit = "0.00002",
     doc = "Normalized CIE 1931 y chromaticity coordinate of the mastering display white point.",
@@ -284,7 +323,10 @@ pub struct MasteringDisplay {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H274_V4, clause = "8.9.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
+)]
     pub white_point_y: u16,
     #[wire(unit = "0.0001 cd/m^2",
     doc = "Nominal maximum luminance of the mastering display.",
@@ -292,7 +334,10 @@ pub struct MasteringDisplay {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H274_V4, clause = "8.9.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
+)]
     pub max_display_mastering_luminance: u32,
     #[wire(unit = "0.0001 cd/m^2",
     doc = "Nominal minimum luminance of the mastering display.",
@@ -300,7 +345,10 @@ pub struct MasteringDisplay {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H274_V4, clause = "8.9.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
+)]
     pub min_display_mastering_luminance: u32,
 }
 
@@ -313,7 +361,10 @@ pub struct ContentLight {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H274_V4, clause = "8.10.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.10.2", role = semantics)
+)]
     pub max_content_light_level: u16,
     #[wire(unit = "cd/m^2",
     doc = "Upper bound for the maximum frame-average light level across the video sequence (MaxFALL).",
@@ -321,7 +372,10 @@ pub struct ContentLight {
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H274_V4, clause = "8.10.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.10.2", role = semantics)
+)]
     pub max_pic_average_light_level: u16,
 }
 
@@ -333,21 +387,25 @@ pub struct ContentLight {
     syntax = "7.3.2.11",
     semantics = "7.4.2.11",
     reference(spec = media_standards::H265_V10, clause = "7.3.2.11", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "7.4.3.11", role = semantics)
+    reference(spec = media_standards::H265_V10, clause = "7.4.3.11", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "7.3.2.16", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "7.4.3.16", role = semantics)
 )]
 #[wire_transient(
     rbsp_stop_one_bit,
     doc = "Final 1-bit terminating the RBSP string of data bits.",
     note = "Must be equal to 1.",
     constraint = "7.4.2.11",
-    reference(spec = media_standards::H265_V10, clause = "7.4.3.11", role = constraint)
+    reference(spec = media_standards::H265_V10, clause = "7.4.3.11", role = constraint),
+    reference(spec = media_standards::H266_V4, clause = "7.4.3.16", role = constraint)
 )]
 #[wire_transient(
     rbsp_alignment_zero_bit,
     doc = "Zero padding bits appended after rbsp_stop_one_bit to reach the next byte boundary.",
     note = "Each bit must be equal to 0.",
     constraint = "7.4.2.11",
-    reference(spec = media_standards::H265_V10, clause = "7.4.3.11", role = constraint)
+    reference(spec = media_standards::H265_V10, clause = "7.4.3.11", role = constraint),
+    reference(spec = media_standards::H266_V4, clause = "7.4.3.16", role = constraint)
 )]
 #[wire_transient(
     trailing_zero_8bits,
@@ -359,7 +417,10 @@ pub struct ContentLight {
     constraint = "Annex B.1.2",
     reference(spec = media_standards::H265_V10, clause = "Annex B.2.1", role = syntax),
     reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = semantics),
-    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = constraint)
+    reference(spec = media_standards::H265_V10, clause = "Annex B.2.2", role = constraint),
+    reference(spec = media_standards::H266_V4, clause = "Annex B.2.1", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "Annex B.2.2", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "Annex B.2.2", role = constraint)
 )]
 struct Trailing;
 
@@ -441,7 +502,11 @@ pub struct SeiPayload {
     syntax = "7.3.2.3.1",
     semantics = "7.4.2.3.1",
     reference(spec = media_standards::H265_V10, clause = "7.3.5", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "7.4.6", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "7.4.6", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "7.3.6", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "7.4.7", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax)
+)]
     pub kind: u32,
     #[wire(rename = "payload_size", unit = "bytes",
     doc = "Declared RBSP byte length of sei_payload(), excluding emulation-prevention bytes.",
@@ -449,7 +514,10 @@ pub struct SeiPayload {
     syntax = "7.3.2.3.1",
     semantics = "7.4.2.3.1",
     reference(spec = media_standards::H265_V10, clause = "7.3.5", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "7.4.6", role = semantics))]
+    reference(spec = media_standards::H265_V10, clause = "7.4.6", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "7.3.6", role = syntax),
+    reference(spec = media_standards::H266_V4, clause = "7.4.7", role = semantics)
+)]
     pub size: u32,
 }
 
@@ -481,7 +549,139 @@ pub enum SeiError {
     Cancelled,
 }
 
+/// H.266 V4 D.2.1 assigns different payload syntaxes to the two SEI NAL types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VvcSei {
+    Prefix,
+    Suffix,
+}
+
+impl VvcSei {
+    /// Consume one bounded SEI EBSP. Both paths validate the entire envelope,
+    /// even if the optional syntax tree runs out of space.
+    pub fn read<C: ByteCursor>(self, c: &mut C, field: FieldSpec) -> Result<(), SeiError> {
+        let start = c.current_byte_offset() as u32;
+        let ebsp = c.remaining_bytes(field);
+        let parse = |b: &mut SeiReader<'_>| {
+            read_sei(b, &ebsp, &[], SeiMode::Vvc(self), |c, h| {
+                match self.syntax(h.kind) {
+                    VvcPayloadSyntax::Registered => {
+                        codec_video_metadata::registered(c)?;
+                    }
+                    VvcPayloadSyntax::Unregistered => {
+                        user_data::unregistered(c, h.size)?;
+                    }
+                    VvcPayloadSyntax::MasteringDisplay => {
+                        mastering_display(c)?;
+                    }
+                    VvcPayloadSyntax::ContentLight => {
+                        content_light(c)?;
+                    }
+                    VvcPayloadSyntax::Other(_) => {}
+                }
+                Ok(SeiRemainder::Opaque)
+            })
+        };
+        if C::TRACING {
+            let report = inspect_rbsp(Sei::<()>::SCHEMA.root, &ebsp, parse);
+            c.mount_subtree_here(start, report.tree);
+            report.parsed
+        } else {
+            wire_codec::decode_rbsp(&ebsp, parse)
+        }
+    }
+
+    fn syntax(self, kind: u32) -> VvcPayloadSyntax {
+        use VvcSei::{Prefix, Suffix};
+        // H.266 V4 D.2.1. Retain the payload bytes for recognized syntaxes
+        // without a context-free decoder, as well as for reserved_message().
+        VvcPayloadSyntax::Other(Some(match (self, kind) {
+            (Prefix, 0) => "buffering_period",
+            (Prefix, 1) => "pic_timing",
+            (_, 3) => "filler_payload",
+            (_, 4) => return VvcPayloadSyntax::Registered,
+            (_, 5) => return VvcPayloadSyntax::Unregistered,
+            (Prefix, 19) => "film_grain_characteristics",
+            (Prefix, 45) => "frame_packing_arrangement",
+            (Prefix, 47) => "display_orientation",
+            (Prefix, 56) => "green_metadata",
+            (Prefix, 129) => "parameter_sets_inclusion_indication",
+            (Prefix, 130) => "decoding_unit_info",
+            (Suffix, 132) => "decoded_picture_hash",
+            (_, 133) => "scalable_nesting",
+            (Prefix, 137) => return VvcPayloadSyntax::MasteringDisplay,
+            (Prefix, 142) => "colour_transform_info",
+            (Prefix, 144) => return VvcPayloadSyntax::ContentLight,
+            (Prefix, 145) => "dependent_rap_indication",
+            (Prefix, 147) => "alternative_transfer_characteristics",
+            (Prefix, 148) => "ambient_viewing_environment",
+            (Prefix, 149) => "content_colour_volume",
+            (Prefix, 150) => "equirectangular_projection",
+            (Prefix, 153) => "generalized_cubemap_projection",
+            (Prefix, 154) => "sphere_rotation",
+            (Prefix, 155) => "regionwise_packing",
+            (Prefix, 156) => "omni_viewport",
+            (Prefix, 165) => "alpha_channel_info",
+            (Prefix, 168) => "frame_field_info",
+            (Prefix, 177) => "depth_representation_info",
+            (Prefix, 179) => "multiview_acquisition_info",
+            (Prefix, 180) => "multiview_view_position",
+            (Prefix, 200) => "sei_manifest",
+            (Prefix, 201) => "sei_prefix_indication",
+            (Prefix, 202) => "annotated_regions",
+            (Prefix, 203) => "subpic_level_info",
+            (Prefix, 204) => "sample_aspect_ratio_info",
+            (Prefix, 205) => "shutter_interval_info",
+            (Prefix, 206) => "extended_drap_indication",
+            (Prefix, 207) => "constrained_rasl_encoding_indication",
+            (Prefix, 208) => "scalability_dimension_info",
+            (Prefix, 209) => "vdi_sei_envelope",
+            (_, 210) => "nn_post_filter_characteristics",
+            (_, 211) => "nn_post_filter_activation",
+            (Prefix, 212) => "phase_indication",
+            (Prefix, 213) => "sei_processing_order",
+            (_, 214) => "processing_order_nesting",
+            (_, 215) => "encoder_optimization_info",
+            (Prefix, 216) => "source_picture_timing_info",
+            (_, 217) => "object_mask_info",
+            (Prefix, 218) => "modality_info",
+            (Prefix, 219) => "text_description",
+            (Prefix, 220) => "digitally_signed_content_initialization",
+            (_, 221) => "digitally_signed_content_selection",
+            (Suffix, 222) => "digitally_signed_content_verification",
+            (Suffix, 223) => "generative_face_video",
+            (Suffix, 224) => "generative_enhancement_face_video",
+            (Prefix, 225) => "ai_usage_restrictions_request",
+            (Prefix, 226) => "packed_regions_info",
+            (Prefix, 227) => "image_format_metadata",
+            _ => "reserved_message",
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VvcPayloadSyntax {
+    Registered,
+    Unregistered,
+    MasteringDisplay,
+    ContentLight,
+    Other(Option<&'static str>),
+}
+
+impl VvcPayloadSyntax {
+    fn label(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Registered => "user_data_registered_itu_t_t35",
+            Self::Unregistered => "user_data_unregistered",
+            Self::MasteringDisplay => "mastering_display_colour_volume",
+            Self::ContentLight => "content_light_level_info",
+            Self::Other(name) => return name,
+        })
+    }
+}
+
 enum SeiMode<'a> {
+    Vvc(VvcSei),
     Collect,
     Visit(&'a mut dyn FnMut() -> bool),
 }
@@ -602,13 +802,17 @@ fn read_sei(
         let mut at_boundary = false;
         let mut payload_type = None;
         let result = c.scope_indexed(Sei::<()>::F.messages, index, |c| {
-            let kind = extended_value(c, SeiPayload::F.kind, extra_names)?;
+            let vvc = match mode {
+                SeiMode::Vvc(placement) => Some(placement),
+                _ => None,
+            };
+            let kind = extended_value(c, SeiPayload::F.kind, extra_names, vvc)?;
             payload_type = Some(kind);
-            let size = extended_value(c, SeiPayload::F.size, &[])?;
+            let size = extended_value(c, SeiPayload::F.size, &[], None)?;
             let start = c.logical_bits_read();
             let result = c.with_rbsp_bytes(size as usize, |c| {
                 c.scope(Sei::<()>::F.payload, |c| {
-                    payload(c, kind, size, &mut decode)
+                    payload(c, kind, size, vvc.is_none(), &mut decode)
                 })
             });
             at_boundary = c.is_byte_aligned() && (c.logical_bits_read() - start) / 8 == size;
@@ -626,7 +830,9 @@ fn read_sei(
             if !at_boundary || matches!(mode, SeiMode::Visit(_)) {
                 return Err(err);
             }
-            invalid.get_or_insert(err);
+            if matches!(mode, SeiMode::Collect) {
+                invalid.get_or_insert(err);
+            }
         }
         index += 1;
     }
@@ -641,6 +847,7 @@ fn payload(
     c: &mut SeiReader<'_>,
     kind: u32,
     size: u32,
+    sps_timing: bool,
     decode: &mut impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
 ) -> WireCodecResult<()> {
     let start = c.logical_bits_read();
@@ -656,7 +863,7 @@ fn payload(
     if matches!(parsed, Ok(SeiRemainder::Extension)) {
         return payload_extension(c, remaining);
     }
-    if matches!(kind, 0 | 1) && parsed.is_ok() {
+    if sps_timing && matches!(kind, 0 | 1) && parsed.is_ok() {
         c.computed(Sei::<()>::F.timing_context, || {
             (
                 SyntaxValue::Text("No unambiguous SPS timing layout".into()),
@@ -720,6 +927,7 @@ fn extended_value(
     c: &mut Bits<'_>,
     field: FieldSpec,
     extra_names: &[(u32, &'static str)],
+    vvc: Option<VvcSei>,
 ) -> WireCodecResult<u32> {
     c.byte_field(
         field,
@@ -736,7 +944,9 @@ fn extended_value(
             }
         },
         |&value, _| {
-            let label = if field == SeiPayload::F.kind {
+            let label = if let Some(vvc) = vvc {
+                vvc.syntax(value).label()
+            } else if field == SeiPayload::F.kind {
                 match value {
                     0 => Some("buffering_period"),
                     1 => Some("pic_timing"),
@@ -911,8 +1121,21 @@ mod tests {
         assert!(
             length_prefixed_nalus(&[0, 1, 0x65, 0], 2).eq([Complete(2..3), TruncatedPrefix(3..4)])
         );
-        assert!(length_prefixed_nalus(&[1, 0x65, 2], 1).eq([Complete(1..2), Truncated(3..3)]));
-        assert!(length_prefixed_nalus(&[0xff, 0xff, 0xff, 0xff, 0x41], 4).eq([Truncated(4..5)]));
+        assert!(length_prefixed_nalus(&[1, 0x65, 2], 1).eq([
+            Complete(1..2),
+            Truncated {
+                prefix: 2..3,
+                declared: 2,
+                available: 3..3
+            }
+        ]));
+        assert!(
+            length_prefixed_nalus(&[0xff, 0xff, 0xff, 0xff, 0x41], 4).eq([Truncated {
+                prefix: 0..4,
+                declared: u32::MAX as usize,
+                available: 4..5
+            }])
+        );
         for width in [0, 5, u8::MAX] {
             assert!(length_prefixed_nalus(&[0, 1], width).eq([InvalidWidth(width)]));
         }

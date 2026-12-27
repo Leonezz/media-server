@@ -17,7 +17,9 @@ impl ClipExporter for SessionIndex {
                 crate::formats::FLV
                 | crate::formats::AVC_ANNEX_B
                 | crate::formats::HEVC_ANNEX_B
+                | crate::formats::VVC_ANNEX_B
                 | crate::formats::AV1_OBU
+                | crate::formats::AV2_OBU
                 | crate::formats::IVF
                 | crate::formats::ADTS
                 | crate::formats::MP3
@@ -57,7 +59,7 @@ impl ClipWriter for Layout {
             Layout::Mp4(tracks) => return mp4::emit(session, plan.output, *tracks, &mut output),
             Layout::Flv { header, configs } => {
                 output.write_all(&source.slice_bytes(0..*header)?)?;
-                output.write_all(&[0; 4])?;
+                output.write_all(&[0; flv_formats::file::PreviousTagSize::LEN])?;
                 let mut last = None;
                 for frame in configs
                     .iter()

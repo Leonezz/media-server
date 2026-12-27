@@ -4,15 +4,12 @@ use http_server::config::{
     RelayCommand, RelayJobInfo, RelayManagement, RelayRejection, RelayRejectionKind, RelayReply,
 };
 use server_utils::playback::{Playback, Registration, SourceLease, SourceProvider, SourceReply};
-use stream_center::{
-    errors::{StreamCenterError, StreamCenterResult},
-    events::PublicationKey,
-};
+use stream_center::errors::{StreamCenterError, StreamCenterResult};
 use stream_relay::{
     ControlError, DemandCoordinator, DemandError, DemandLease, Direction, JobMonitor, JobPhase,
     PlanError, RelayHandle, RelayService,
 };
-use stream_types::{StreamIdentifier, TrackSelection};
+use stream_types::{PublicationKey, StreamIdentifier, TrackSelection};
 use tokio::time::Instant;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 

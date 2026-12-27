@@ -1,4 +1,5 @@
 pub mod errors;
+pub mod file;
 pub mod header;
 pub mod tag;
 

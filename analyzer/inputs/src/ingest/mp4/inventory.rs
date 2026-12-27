@@ -95,8 +95,9 @@ pub(super) fn issue(
     code: &'static str,
     detail: String,
 ) {
-    let issues = &mut draft.container_configs.mp4.issues;
+    let issues = &mut draft.container_configs.issues;
     issues.push(DiagnosticIssue {
+        evidence: None,
         id: DiagnosticId(issues.len() as u32),
         severity: if matches!(
             code,
