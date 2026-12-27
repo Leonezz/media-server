@@ -197,6 +197,15 @@ fn independent_and_converted_use_actual_block_count_and_all_snr_modes() {
     }
 }
 
+fn aht_frame() -> Vec<u8> {
+    super::metadata_frame(0, 0, 3, 1, |b| {
+        b.write_bits(3, 0).unwrap();
+        b.write_bits(2, 1).unwrap();
+        b.write_bits(20, 0).unwrap();
+        b.write_bit(true);
+    })
+}
+
 #[test]
 fn unsupported_tools_and_reserved_strategies_have_distinct_failures() {
     use codec_ac3::Eac3Feature;
@@ -227,12 +236,7 @@ fn unsupported_tools_and_reserved_strategies_have_distinct_failures() {
     }
 
     // AHT is actually selected in the first (and only) full-band channel.
-    let aht = super::metadata_frame(0, 0, 3, 1, |b| {
-        b.write_bits(3, 0).unwrap();
-        b.write_bits(2, 1).unwrap();
-        b.write_bits(20, 0).unwrap();
-        b.write_bit(true);
-    });
+    let aht = aht_frame();
     let r = Decoder::new().inspect_eac3(Bytes::from(aht));
     assert!(matches!(
         r.parsed,

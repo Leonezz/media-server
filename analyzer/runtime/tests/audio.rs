@@ -1267,6 +1267,57 @@ fn eac3_programme_switch_and_seek_preserve_only_the_selected_history() {
 }
 
 #[test]
+fn eac3_packet_expansion_reaches_every_programme_and_matches_sample_evidence() {
+    let s = Inputs::from_bytes("programs.eac3", Bytes::from_static(PROGRAMMES), None).unwrap();
+    let id = FrameId(1);
+    let unit_id = s.frame(id).unwrap().sub_units[0];
+    let unit = s.sub_unit(unit_id).unwrap();
+    let read = playback().unit_inspector(&s, unit_id).unwrap();
+    let mut polls = 0;
+    let stopped = read(&s, unit, None, &mut || {
+        polls += 1;
+        polls == 3
+    });
+    assert_eq!(
+        yams_diagnostics::DiagnosticReport::capture(&stopped.unwrap_err()).code(),
+        "audio.cancelled"
+    );
+    let stack = s.resolve_lineage(EntityAnchor::SubUnit(unit_id));
+    let initial = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+    let region = initial.region_for_unit(&s, unit_id).unwrap();
+    let page = read(&s, unit, None, &mut || false).unwrap();
+    let expanded = initial.with_unit_page(&s, region, page).unwrap();
+    assert_eq!(expanded.raw_bytes, initial.raw_bytes);
+    assert!(expanded.unit_error(unit_id).is_none());
+    assert!(!expanded.tree.output_budget_exhausted);
+    let mut cursor = playback().audio();
+    for (programme, frames) in [(0, &[0, 1][..]), (1, &[2, 3, 3][..])] {
+        cursor.select_program(Some(AudioProgram::Complete(programme)));
+        let analysis = cursor.decode_audio(&s, id).unwrap().analysis();
+        let probe = analysis.probe.as_ref().unwrap();
+        for (channel, frame) in frames.iter().enumerate() {
+            for block in 0..6 {
+                let path = format!("substreams.frame[{frame}].syncframe.body.bits.audblk[{block}]");
+                let node = expanded.tree.find_by_path(&path).unwrap();
+                let base = unit.byte_range.start as u64 * 8;
+                let bits =
+                    base + node.span.start.to_wire_bits()..base + node.span.end.to_wire_bits();
+                let selected = analysis.region_page(Some(channel), Some(block * 256), 0, 16);
+                assert!(!selected.indices.is_empty());
+                assert!(selected.next_cursor.is_none());
+                for index in selected.indices {
+                    let [origin] = probe.regions[index].sources.as_slice() else {
+                        panic!("expected a single physical source for {path}");
+                    };
+                    assert_eq!(origin.frame_id, id);
+                    assert_eq!(origin.bits, bits);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn eac3_replaced_speaker_excludes_the_original_blocks_even_after_seek() {
     // Remap the first silent dependent from Ts to C (chanmap 0x4000) and
     // use its independently computed CRC. The independent tone now has

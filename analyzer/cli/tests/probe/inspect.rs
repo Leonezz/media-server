@@ -770,6 +770,42 @@ fn mp3_reservoir_attachment_keeps_a_local_coordinate_system() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn deep_eac3_paths_resolve_the_selected_programmes_dependent_block() {
+    let file = "../decode/tests/programs.eac3";
+    let path = "substreams.frame[3].syncframe.body.bits.audblk[1]";
+    let out = report(&[
+        "inspect", file, "--record", "0", "--layer", "unit", "--deep", "--path", path, "--depth",
+        "0",
+    ]);
+    let row = &out["data"]["rows"][0];
+    assert_eq!(row["name"], "audblk");
+    assert_eq!(row["span"]["bits"], json!([7422, 7881]));
+    assert_eq!(out["coverage"]["unit_reads"], 1);
+    let sample = report(&[
+        "audio",
+        "sample",
+        file,
+        "--record",
+        "0",
+        "--program",
+        "1",
+        "--with-dependents",
+        "--channel",
+        "2",
+        "--sample",
+        "398",
+    ]);
+    let source = &sample["data"]["rows"][0]["sources"][0];
+    assert_eq!(source["record"], 0);
+    let bits = &source["media_bits"];
+    assert_eq!(
+        row["span"]["media_bits"],
+        json!([bits["start"], bits["end"]])
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn indexed_paths_replay_folded_groups_without_guessing_a_byte() {
     let vp8 = "../decode/tests/vp8.ivf";
     let args = ["inspect", vp8, "--record", "0", "--layer", "unit", "--deep"];

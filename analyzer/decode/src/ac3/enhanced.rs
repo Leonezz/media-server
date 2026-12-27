@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use analyzer_inputs::{MovieInventory, codecs::EAC3_ID};
-use codec_ac3::{Ac3Error, Eac3Config, Eac3Packet};
-use wire_codec::InspectOptions;
+use codec_ac3::{Ac3Error, Eac3Config, Eac3Packet, decode::Eac3BlockScan};
+use wire_codec::{InspectOptions, WireInspectWith};
 
 use super::*;
 
@@ -193,7 +193,7 @@ pub(crate) fn inspect_unit(
         Eac3Packet::MAX_BYTES,
         focus,
         cancelled,
-        |_, bytes, _| {
+        |_, bytes, cancelled| {
             if unit.kind != units::EAC3_PACKET {
                 return Err(AudioIssue::InvalidUnit);
             }
@@ -201,9 +201,11 @@ pub(crate) fn inspect_unit(
                 arithmetic_focus: focus,
                 ..InspectOptions::default()
             };
-            let report = decoder()
-                .into_program(Eac3Selection::default())
-                .inspect_with_options(bytes, None, options);
+            let report =
+                Eac3Packet::inspect_bytes_with_options(bytes, Eac3BlockScan { cancelled }, options);
+            if matches!(report.parsed, Err(Ac3Error::Cancelled)) {
+                return Err(AudioIssue::Cancelled);
+            }
             Ok((
                 report.tree,
                 report.parsed.err().map(|error| error.to_string()),

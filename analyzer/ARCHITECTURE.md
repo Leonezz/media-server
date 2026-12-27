@@ -1209,6 +1209,14 @@ not extend the clock. The MP4 reader checks the signalled configuration and
 flags partial six-block samples. The raw reader can change block count without
 resetting decoder overlap.
 
+Deep packet inspection expands all programmes and their dependent
+syncframes on the same byte cursor. [Eac3BlockScan](../codec/ac3/src/decode/enhanced.rs)
+uses the decoder's frame plan and audio block syntax without synthesizing PCM.
+An unsupported tool leaves its diagnostic on the signalling bit. The scan
+keeps the unparsed part of that syncframe distinct from verified fill,
+checks the trailer and CRC, and can continue into the next syncframe.
+Cancellation is checked between syncframes.
+
 The [audio cursor](playback/src/providers.rs) owns the programme selection
 and drops its decoder on a change. A fresh cursor for a window or a duration
 probe carries the same selection and no history. A fixed decoder rejects

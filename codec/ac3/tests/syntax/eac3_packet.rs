@@ -383,11 +383,7 @@ fn dependent_channel_pairs_and_second_lfe_match_dec3_bit_order() {
         })
     ));
     for n in 0..bytes.len() {
-        let mut split = VecDeque::with_capacity(bytes.len());
-        split.resize(bytes.len() - n, 0);
-        split.extend(&bytes[..n]);
-        split.drain(..bytes.len() - n);
-        split.extend(&bytes[n..]);
+        let split = crate::split_buffer(&bytes, n);
         assert_eq!(Eac3Packet::decode_exact(split).unwrap(), p);
     }
     let bad = [unit(0, 0, 3), mapped(0, 3, 1, 0x0400)].concat();
