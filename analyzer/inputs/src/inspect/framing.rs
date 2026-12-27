@@ -12,6 +12,17 @@ pub(super) fn inspect(
     frame: Option<crate::FrameId>,
     parameters: &super::VideoParameters,
 ) -> (Bytes, SyntaxTree, Option<String>) {
+    if target == crate::targets::ANNEX_B
+        && let Some(record) = frame.and_then(|id| session.frame(id))
+        && record.codec == crate::codecs::VVC
+    {
+        // H.266 Annex B validates zero_byte against the NAL type and
+        // stream position. A selected non-initial NAL is a fragment.
+        return super::from_report(
+            slice,
+            codec_vvc::VvcAnnexB::inspect_fragment(slice.clone(), record.index == 0),
+        );
+    }
     let (raw, mut tree, error) = match target {
         crate::targets::IVF_HEADER => {
             return super::from_report(slice, IvfHeader::inspect_bytes(slice.clone()));
@@ -29,15 +40,18 @@ pub(super) fn inspect(
     let Some(payload) = tree.find_by_path("payload") else {
         return (raw, tree, error);
     };
+    let payload_id = payload.id;
     let range = payload.span.byte_range();
     if range.is_empty() && error.is_some() {
         return (raw, tree, error);
     }
     let offset = range.start as u32;
-    let body = raw.slice(range);
-    let codec = frame.and_then(|id| session.frame(id)).map(|f| &f.codec);
+    let mut body = raw.slice(range);
+    let Some(record) = frame.and_then(|id| session.frame(id)) else {
+        return (raw, tree, error);
+    };
     let bindings = crate::video::Bindings::from_session(session);
-    let Some(binding) = codec.and_then(|c| bindings.get(c)) else {
+    let Some(binding) = bindings.get(&record.codec) else {
         return (raw, tree, error);
     };
     let framing = if target == crate::targets::ANNEX_B {
@@ -45,8 +59,18 @@ pub(super) fn inspect(
     } else {
         crate::video::Framing::Sample(None)
     };
+    // The container still covers the complete received payload. Replaying
+    // the codec over the omitted tail would turn a local cap into a parse error.
+    if let Some(tail) = crate::video::uninspected_tail(&session.sub_units, &record.sub_units) {
+        body.truncate(
+            tail.byte_range
+                .start
+                .saturating_sub(record.payload_range.start),
+        );
+        tree.output_budget_exhausted = true;
+    }
     let (subtree, codec_error) = (binding.sample)(body, framing, parameters);
-    tree.mount_subtree(payload.id, offset, subtree);
+    tree.mount_subtree(payload_id, offset, subtree);
     (raw, tree, error.or(codec_error))
 }
 

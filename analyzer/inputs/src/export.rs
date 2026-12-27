@@ -17,7 +17,9 @@ impl ClipExporter for SessionIndex {
                 crate::formats::FLV
                 | crate::formats::AVC_ANNEX_B
                 | crate::formats::HEVC_ANNEX_B
+                | crate::formats::VVC_ANNEX_B
                 | crate::formats::AV1_OBU
+                | crate::formats::AV2_OBU
                 | crate::formats::IVF
                 | crate::formats::ADTS
                 | crate::formats::MP3

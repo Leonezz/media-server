@@ -4,7 +4,7 @@ use bytes::Bytes;
 use crate::{
     bit_reader::BitRead,
     errors::{WireCodecError, WireCodecResult},
-    inspect::tree::{BitOrder, BitPos, record_escape_sorted},
+    inspect::tree::{BitOrder, BitPos, FieldSpec, record_escape_sorted},
 };
 
 use super::{BitCursor, InspectBitReader, RbspBitCursor, TracedBitSource};
@@ -75,50 +75,17 @@ impl<B: AsRef<[u8]>> OwnedRbspBitReader<B> {
     }
 
     pub fn more_rbsp_data(&self) -> bool {
-        let slice = self.ebsp.as_ref();
-        let mut total_bits_seen = 0usize;
-        let mut last_one_offset: Option<usize> = None;
+        self.rbsp_has_one(true)
+    }
 
-        if self.bits_left > 0 {
-            let mask = if self.bits_left == 8 {
-                0xFFu8
-            } else {
-                (1u8 << self.bits_left) - 1
-            };
-            let rem_cur = self.cur_byte & mask;
-            if rem_cur != 0 {
-                let tz = rem_cur.trailing_zeros() as u8;
-                last_one_offset = Some((self.bits_left - 1 - tz) as usize);
-            }
-            total_bits_seen = self.bits_left as usize;
-        }
-
-        let mut z = self.zeros_run;
-        for &b in &slice[self.next_idx..] {
-            if z == 2 && b == 0x03 {
-                z = 0;
-                continue;
-            }
-            z = if b == 0 {
-                z.saturating_add(1).min(2)
-            } else {
-                0
-            };
-            if b != 0 {
-                if total_bits_seen > 0 {
-                    return true;
-                }
-                let tz = b.trailing_zeros() as usize;
-                let offset = 7 - tz;
-                if offset > 0 {
-                    return true;
-                }
-                last_one_offset = Some(offset);
-            }
-            total_bits_seen += 8;
-        }
-
-        last_one_offset.is_some_and(|off| off > 0)
+    pub(crate) fn rbsp_has_one(&self, after_first: bool) -> bool {
+        crate::ebsp::rbsp_has_one(
+            self.cur_byte,
+            self.bits_left,
+            &self.ebsp.as_ref()[self.next_idx..],
+            self.zeros_run,
+            after_first,
+        )
     }
 }
 
@@ -216,6 +183,32 @@ impl<B: AsRef<[u8]>> RbspBitCursor for OwnedRbspBitReader<B> {
     fn more_rbsp_data(&self) -> bool {
         OwnedRbspBitReader::more_rbsp_data(self)
     }
+
+    fn has_rbsp_stop_bit(&self) -> bool {
+        self.rbsp_has_one(false)
+    }
+
+    fn remaining_rbsp_bits(&self) -> WireCodecResult<u32> {
+        crate::ebsp::remaining_rbsp_bits(
+            &self.ebsp.as_ref()[self.next_idx..],
+            self.zeros_run,
+            self.bits_left,
+        )
+    }
+
+    fn rbsp_remainder(&mut self, _field: FieldSpec) -> WireCodecResult<u32> {
+        let bytes = self.ebsp.as_ref().len();
+        let max = (u32::MAX / 8) as usize;
+        if bytes > max {
+            return Err(WireCodecError::LengthOverflow { value: bytes, max });
+        }
+        let start = self.logical_bits;
+        self.byte_align();
+        while self.pull_next_rbsp_byte().is_some() {
+            self.logical_bits += 8;
+        }
+        Ok(self.logical_bits - start)
+    }
 }
 
 impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
@@ -233,24 +226,9 @@ impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
 
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32) {
         let slice = self.ebsp.as_ref();
-        let mut idx = self.next_idx;
-        let mut z = self.zeros_run;
-        let mut rem_rbsp_bytes = 0u32;
-        while idx < slice.len() {
-            let b = slice[idx];
-            idx += 1;
-            if z == 2 && b == 0x03 {
-                z = 0;
-                continue;
-            }
-            z = if b == 0 {
-                z.saturating_add(1).min(2)
-            } else {
-                0
-            };
-            rem_rbsp_bytes += 1;
-        }
-        let total_logical = self.logical_bits + u32::from(self.bits_left) + rem_rbsp_bytes * 8;
+        let total_logical = self
+            .logical_bits
+            .saturating_add(self.remaining_rbsp_bits().unwrap_or(u32::MAX));
         (
             BitPos::new(base_byte + (slice.len() as u32), 0),
             total_logical,
@@ -265,7 +243,11 @@ impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
     fn prepare_field_start(&mut self, base_byte: u32, escapes: &mut Vec<u32>) {
         if self.bits_left == 0 {
             let slice = self.ebsp.as_ref();
-            while self.next_idx < slice.len() && self.zeros_run == 2 && slice[self.next_idx] == 0x03
+            // An escape between fields precedes the next logical byte. With no
+            // following byte, leave it for rbsp_remainder to own on the wire.
+            if self.next_idx + 1 < slice.len()
+                && self.zeros_run == 2
+                && slice[self.next_idx] == 0x03
             {
                 record_escape_sorted(escapes, base_byte + (self.next_idx as u32));
                 self.next_idx += 1;

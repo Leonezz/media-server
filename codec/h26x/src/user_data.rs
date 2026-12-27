@@ -1,4 +1,4 @@
-//! UUID-based unregistered user data common to AVC and HEVC.
+//! UUID-based unregistered user data common to AVC, HEVC and VVC.
 //! Unrecognised bytes stay visible in the enclosing payload.
 
 use wire_codec::{BitRead, SyntaxValue, WireCodecResult, WireSchema};
@@ -10,7 +10,9 @@ use super::{SeiReader, byte_range, skip_bytes};
     doc = "Unregistered SEI user data identified by a 128-bit UUID.",
     spec = media_standards::H264_V15,
     informative = "Annex D.1",
-    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = informative)
+    reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = informative),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = informative),
+    reference(spec = media_standards::H274_V4, clause = "8.4", role = informative)
 )]
 #[wire_transient(
     uuid_iso_iec_11578,
@@ -19,7 +21,10 @@ use super::{SeiReader, byte_range, skip_bytes};
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
-    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics)
+    reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics),
+    reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.4.1", role = syntax),
+    reference(spec = media_standards::H274_V4, clause = "8.4.2", role = semantics)
 )]
 #[wire_transient(
     encoder_info,

@@ -67,7 +67,7 @@ impl IvfRecords {
     }
 }
 
-/// Ingest an IVF container (`DKIF` file header + 12-byte frame headers) carrying AV1/VP8/VP9.
+/// Ingest an IVF container (`DKIF` file header + 12-byte frame headers) carrying AV1/AV2/VP8/VP9.
 pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     ingest_ivf_observed(source, &mut ())
 }
@@ -102,8 +102,11 @@ pub(crate) fn read(
             });
         }
     };
+    // SVT-AV2 0.1 writes AV02 and a sequence of Annex B OBUs per IVF record.
+    const AV2_FOURCC: &[u8; 4] = b"AV02";
     let codec = match &header.fourcc {
         b"AV01" => bindings.identify(VideoCodecCommon::AV1),
+        AV2_FOURCC if bindings.get(&crate::codecs::AV2).is_some() => crate::codecs::AV2,
         b"VP80" => bindings.identify(VideoCodecCommon::VP8),
         b"VP90" => bindings.identify(VideoCodecCommon::VP9),
         other => CodecKind::Unknown(String::from_utf8_lossy(other).into_owned()),
@@ -136,6 +139,9 @@ pub(crate) fn read(
     let mut offset = header.header_size();
     draft.container_configs.video = bindings;
     draft.container_configs.ivf.header = Some(header);
+    if codec == crate::codecs::AV2 {
+        draft.container_configs.video_track = Some(super::elementary::syntax_only(&codec));
+    }
     let mut gop_index = 0u32;
     let mut track = video::Track::default();
     let binding = bindings.get(&codec);
@@ -185,9 +191,8 @@ pub(crate) fn read(
         }
         // The legacy numeric columns are projections only. Missing or
         // unrepresentable times never enter the time indexes.
-        let pts_us = time
-            .and_then(crate::FrameTime::checked_micros)
-            .unwrap_or_default();
+        let presentation_us = time.and_then(crate::FrameTime::checked_micros);
+        let pts_us = presentation_us.unwrap_or_default();
         let pts_ms = pts_us / 1000;
         let packet_id = PacketId(draft.packets.len() as u32);
         let mut sub_units = Vec::new();
@@ -206,9 +211,35 @@ pub(crate) fn read(
         );
         let kind = result.kind;
         let is_corrupted = result.damaged;
+        let tail = video::uninspected_tail(&draft.sub_units, &sub_units);
+        let indexed_units = sub_units.len() - usize::from(tail.is_some());
+        if let Some(tail) = tail {
+            let issues = &mut draft.container_configs.issues;
+            issues.push(crate::DiagnosticIssue {
+                evidence: None,
+                id: crate::DiagnosticId(issues.len() as u32),
+                severity: crate::DiagnosticSeverity::Warning,
+                code: "IVF_UNIT_LIMIT".into(),
+                title: "IVF record inspection limit reached".into(),
+                detail: format!(
+                    "Indexed {} {} units. Bytes {}..{} remain available as raw data.",
+                    indexed_units,
+                    codec.short_name(),
+                    tail.byte_range.start,
+                    tail.byte_range.end,
+                ),
+                frame_id: Some(frame_id),
+                packet_id: Some(packet_id),
+                timestamp_ms: presentation_us.map(|us| us / 1000),
+                measured_ms: None,
+                threshold_ms: None,
+            });
+        }
         let summary = if binding.is_some() {
             let role = if is_corrupted {
                 "damaged sample"
+            } else if tail.is_some() {
+                "partially inspected sample"
             } else {
                 kind.short_badge()
             };
@@ -216,7 +247,7 @@ pub(crate) fn read(
                 "IVF {} {role} #{} ({} units, {}B)",
                 codec.short_name(),
                 draft.frames.len(),
-                sub_units.len(),
+                indexed_units,
                 payload_range.len()
             )
         } else {
