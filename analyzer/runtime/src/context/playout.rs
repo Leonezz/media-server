@@ -8,7 +8,7 @@ use super::{
 };
 use analyzer_core::{AnalysisSession, FrameId, SourceId};
 use analyzer_playback::{
-    AudioContext, AudioCursor, AudioPlayout, DecodeError, PlayoutChunk, PlayoutGap,
+    AudioContext, AudioCursor, AudioPlayout, DecodeError, GapSource, PlayoutChunk, PlayoutGap,
 };
 use std::{
     ops::Range,
@@ -23,42 +23,12 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 // can have many more input streams than interleaved output channels.
 const MAX_REGIONS: usize = MAX_TRACK_ENTRIES * FULL_RESOLUTION_PLANES;
 
-// Keep the timeline's own placement decisions. A hole in the final PCM
-// mask does not identify the packet that owns the hole.
-pub(super) enum Slot<G = Option<Overlap>> {
+// Measurement owns the placement of every decoded packet. A skipped
+// record only acquires a duration when the listening decoder reads it.
+pub(super) enum Slot {
     Priming,
     Placed { offset: i64, samples: Range<usize> },
-    Skipped(G),
-}
-
-// Keep the measurement clock only for an actual overlap candidate.
-// Resolve leading trim later, with the final layout and window origin.
-pub(super) struct Overlap {
-    offset: i64,
-    written: usize,
-}
-
-impl Slot {
-    pub(super) fn skipped(
-        stamp: Stamp,
-        selected: FrameId,
-        origin: i64,
-        pcm: &analyzer_playback::DecodedAudioChunk,
-        prior_length: usize,
-    ) -> Self {
-        if stamp.id > selected || pcm.samples.is_empty() {
-            return Self::Skipped(None);
-        }
-        let written = pcm.samples.len() / pcm.layout.len();
-        let offset = stamp.offset(origin, pcm.sample_rate, written, prior_length);
-        Self::Skipped((offset < written as i64).then_some(Overlap { offset, written }))
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Cut {
-    offset: i64,
-    start: usize,
+    Skipped,
 }
 
 #[derive(Default)]
@@ -75,83 +45,21 @@ impl Replay {
         self.steps.clear();
     }
 
-    // A later selection can cut several measured packets. Leading trims
-    // can also put consecutive skipped packets in reverse audible order.
-    // Resolve the suffix once, retaining decode order for prediction.
-    fn finish(
-        self,
-        selected: FrameId,
-        origin: i64,
-        rate: u32,
-        window_end: usize,
-        audible: impl Fn(FrameId) -> Option<Range<usize>>,
-    ) -> Vec<(Stamp, Slot<Pending>)> {
-        let mut ceiling = window_end;
-        let mut placed = window_end;
-        let mut first = window_end;
-        let mut boundary = Boundary::fixed(window_end);
-        let mut steps = Vec::with_capacity(self.steps.len());
-        for (stamp, slot) in self.steps.into_iter().rev() {
-            let mut resolved = Slot::Priming;
-            match slot {
-                Slot::Priming => {}
-                Slot::Placed {
-                    offset,
-                    mut samples,
-                } => {
-                    samples.end = samples.end.min(ceiling);
-                    if !samples.is_empty() {
-                        placed = samples.start;
-                        ceiling = placed;
-                        first = placed;
-                        boundary = Boundary::fixed(placed);
-                        resolved = Slot::Placed { offset, samples };
-                    }
-                }
-                Slot::Skipped(overlap) => {
-                    let range = audible(stamp.id);
-                    let trim = range.as_ref().map_or(0, |r| r.start);
-                    let offset = overlap.as_ref().map_or_else(
-                        || super::sample_offset(stamp.us, origin, rate),
-                        |o| o.offset,
-                    );
-                    let start = audible_start(offset, trim);
-                    let cut = overlap
-                        .filter(|o| start < o.written)
-                        .map(|_| Cut { offset, start });
-                    // The selection owns its whole gap up to the next
-                    // measured placement. Other skipped packets must yield
-                    // to the earliest audible successor, even across a
-                    // fully discarded or eclipsed record.
-                    let priority = stamp.id == selected;
-                    let limit = if priority { placed } else { first };
-                    if start < limit && !range.as_ref().is_some_and(Range::is_empty) {
-                        if cut.is_some() {
-                            ceiling = ceiling.min(start);
-                        }
-                        resolved = Slot::Skipped(Pending {
-                            cut,
-                            range,
-                            boundary: if priority {
-                                Boundary::fixed(placed)
-                            } else {
-                                boundary
-                            },
-                        });
-                        if start < first {
-                            boundary = Boundary {
-                                fixed: first,
-                                next: Some((stamp, trim)),
-                            };
-                            first = start;
-                        }
-                    }
+    // Resolve only measurements here. Never preempt a skipped record
+    // using a rounded timestamp: it might contain just a few audible
+    // samples and still advance the clock by an entire packet.
+    fn finish(mut self, mut end: usize) -> Vec<(Stamp, Slot)> {
+        for (_, slot) in self.steps.iter_mut().rev() {
+            if let Slot::Placed { samples, .. } = slot {
+                samples.end = samples.end.min(end);
+                if Range::is_empty(samples) {
+                    *slot = Slot::Priming;
+                } else {
+                    end = samples.start;
                 }
             }
-            steps.push((stamp, resolved));
         }
-        steps.reverse();
-        steps
+        self.steps
     }
 }
 
@@ -159,41 +67,79 @@ fn audible_start(offset: i64, trim: usize) -> usize {
     offset.saturating_add_unsigned(trim as u64).max(0) as usize
 }
 
-struct Pending {
-    cut: Option<Cut>,
-    range: Option<Range<usize>>,
-    boundary: Boundary,
+// Each packet is placed once in decode order, before the next timestamp
+// is quantized. An overlap can revoke provisional device output, but
+// never rewrites the analysis timeline or rewinds the codec.
+#[derive(Default)]
+struct Clock {
+    end: usize,
+    prior_length: usize,
+    // Later unmeasured packets cannot usurp the selection, a measured
+    // placement, or a known short/damaged interval.
+    protected: usize,
+    regions: Vec<Owner>,
 }
 
-// Only the nearest audible successor can snap to a provisional packet
-// end. The second edge (or next placement) is a hard limit.
-#[derive(Clone, Copy)]
-struct Boundary {
-    fixed: usize,
-    next: Option<(Stamp, usize)>,
+// Multiple input signals can contribute overlapping rows in arbitrary
+// order. Keep one clip point per owner and apply it once at the end.
+struct Owner {
+    first: usize,
+    samples: Range<usize>,
 }
 
-impl Boundary {
-    fn fixed(fixed: usize) -> Self {
-        Self { fixed, next: None }
-    }
-
-    fn clip(
-        self,
-        origin: i64,
-        rate: u32,
-        stop: usize,
+impl Clock {
+    fn place(
+        &mut self,
+        output: &mut PreparedPlayout,
+        samples: Range<usize>,
         length: usize,
-    ) -> (usize, Option<(FrameId, Cut)>) {
-        if let Some((stamp, trim)) = self.next {
-            let offset = stamp.offset(origin, rate, stop, length);
-            let start = audible_start(offset, trim);
-            if start < stop && start <= self.fixed {
-                return (start, Some((stamp.id, Cut { offset, start })));
+        protect_until: usize,
+    ) {
+        let start = samples.start;
+        if start < self.end {
+            let at = self
+                .regions
+                .partition_point(|owner| owner.samples.start < start);
+            if let Some(owner) = self.regions.get(at) {
+                output.regions.truncate(owner.first);
+                self.regions.truncate(at);
             }
+            if let Some(owner) = self.regions.last_mut() {
+                owner.samples.end = owner.samples.end.min(start);
+            }
+            output.truncate(start);
         }
-        (stop.min(self.fixed), None)
+        self.end = samples.end;
+        self.prior_length = length;
+        self.protected = self
+            .protected
+            .min(start)
+            .max(protect_until.min(samples.end));
     }
+
+    fn finish(self, output: &mut PreparedPlayout) {
+        let mut limit = output.regions.len();
+        for owner in self.regions.into_iter().rev() {
+            let end = owner.samples.end;
+            for r in &mut output.regions[owner.first..limit] {
+                r.gap.samples.end = r.gap.samples.end.min(end);
+                if let Some(synth) = &mut r.gap.synthesized {
+                    synth.end = synth.end.min(end);
+                    if Range::is_empty(synth) {
+                        r.gap.synthesized = None;
+                    }
+                }
+            }
+            limit = owner.first;
+        }
+        output.regions.retain(|r| !r.gap.samples.is_empty());
+    }
+}
+
+struct Placement {
+    offset: i64,
+    samples: Range<usize>,
+    protect_until: usize,
 }
 
 /// A lazy recipe for the exact window the user measured. No signal
@@ -201,7 +147,8 @@ impl Boundary {
 pub struct PlayoutPlan {
     source: SourceId,
     revision: u64,
-    steps: Vec<(Stamp, Slot<Pending>)>,
+    selected: FrameId,
+    steps: Vec<(Stamp, Slot)>,
     create: fn() -> Box<dyn AudioPlayout>,
     data: Arc<AudioContext>,
 }
@@ -242,18 +189,8 @@ pub fn analyze_audio_preview(
         .map(|create| PlayoutPlan {
             source: session.source_id,
             revision: session.revision,
-            steps: replay.finish(
-                selected,
-                data.start_us,
-                data.pcm.sample_rate,
-                data.samples(),
-                |id| {
-                    session
-                        .queries()
-                        .container()?
-                        .audible_samples(id, data.pcm.sample_rate)
-                },
-            ),
+            selected,
+            steps: replay.finish(data.samples()),
             create,
             data: data.clone(),
         });
@@ -358,16 +295,14 @@ impl PlayoutPlan {
             synthesized: Vec::new(),
             first_failure: None,
         };
-        let mut end = 0;
-        let mut prior_length = 0;
+        let mut clock = Clock::default();
         let rate = self.data.pcm.sample_rate;
-        let mut clipped_by: Option<(FrameId, Cut)> = None;
         for (stamp, slot) in &self.steps {
             check_cancelled(cancelled)?;
             let packet = match decoder
                 .play_packet(session, stamp.id, &mut || cancelled.load(Ordering::Relaxed))
             {
-                Ok(packet) => packet,
+                Ok(packet) => Some(packet),
                 Err(DecodeError::Cancelled) => return Err(AudioContextError::Cancelled),
                 // Failure to reproduce a measured frame invalidates this
                 // pass. Keep its typed cause without touching the analysis.
@@ -377,67 +312,131 @@ impl PlayoutPlan {
                             .with_reason(e.diagnostic())
                     });
                 }
-                // An already unreadable record is not confirmation of
-                // loss. Keep the first cause and start a new history.
+                // An unreadable record can bound another packet's output,
+                // never authorize replacement or seed subsequent prediction.
                 Err(error) => {
                     output.first_failure.get_or_insert((stamp.id, error));
                     decoder = (self.create)();
-                    prior_length = 0;
+                    None
+                }
+            };
+            if let Some(packet) = &packet {
+                if !packet.valid() {
+                    return Err(AudioContextError::UnsupportedPcm {
+                        frame: stamp.id,
+                        sample_rate: packet.sample_rate,
+                        channels: packet.layout.len(),
+                    });
+                }
+                if packet.sample_rate != rate || packet.layout != self.data.pcm.layout {
+                    clock.prior_length = 0;
                     continue;
                 }
+            }
+            let length = packet
+                .as_ref()
+                .map_or(0, |p| p.samples.len() / p.layout.len());
+            let placement = match slot {
+                Slot::Priming => None,
+                Slot::Placed { offset, samples } => Some(Placement {
+                    offset: *offset,
+                    samples: samples.clone(),
+                    protect_until: samples.end,
+                }),
+                Slot::Skipped => self.skipped(session, &clock, *stamp, packet.as_ref()),
             };
-            if !packet.valid() {
-                return Err(AudioContextError::UnsupportedPcm {
-                    frame: stamp.id,
-                    sample_rate: packet.sample_rate,
-                    channels: packet.layout.len(),
-                });
-            }
-            if packet.sample_rate != self.data.pcm.sample_rate
-                || packet.layout != self.data.pcm.layout
-            {
-                prior_length = 0;
-                continue;
-            }
-            let length = packet.samples.len() / packet.layout.len();
-            let (offset, samples, clip) = match slot {
-                Slot::Priming => continue,
-                Slot::Placed { offset, samples } => (*offset, samples.clone(), None),
-                Slot::Skipped(pending) => {
-                    // Reuse an offset only when this packet actually cut
-                    // the previous owner. A natural packet end may equal
-                    // the same edge after timestamp quantization and trim.
-                    let origin = self.data.start_us;
-                    let offset = clipped_by
-                        .filter(|(id, _)| *id == stamp.id)
-                        .map(|(_, cut)| cut)
-                        .or(pending.cut)
-                        .filter(|cut| cut.start == end)
-                        .map_or_else(
-                            || stamp.offset(origin, rate, end, prior_length),
-                            |cut| cut.offset,
-                        );
-                    let position = |n: usize| audible_start(offset, n.min(length));
-                    let range = pending.range.clone().unwrap_or(0..length);
-                    let start = position(range.start).max(end);
-                    let stop = position(range.end);
-                    let (stop, clip) = pending.boundary.clip(origin, rate, stop, length);
-                    (offset, start..stop, clip)
+            let Some(Placement {
+                offset,
+                samples,
+                protect_until,
+            }) = placement
+            else {
+                if packet.is_none() {
+                    clock.prior_length = 0;
                 }
-            };
-            if samples.is_empty() {
                 continue;
-            }
-            debug_assert!(samples.start >= end);
-            clipped_by = clip;
-            end = samples.end;
-            prior_length = length;
-            if !packet.gaps.is_empty() {
-                output.append(stamp.id, offset, samples, packet, cancelled)?;
+            };
+            clock.place(&mut output, samples.clone(), length, protect_until);
+            if let Some(packet) = packet
+                && !packet.gaps.is_empty()
+            {
+                let first = output.regions.len();
+                output.append(stamp.id, offset, samples.clone(), packet, cancelled)?;
+                if first < output.regions.len() {
+                    clock.regions.push(Owner { first, samples });
+                }
             }
         }
         check_cancelled(cancelled)?;
+        clock.finish(&mut output);
         Ok(output)
+    }
+
+    fn skipped(
+        &self,
+        session: &AnalysisSession,
+        clock: &Clock,
+        stamp: Stamp,
+        packet: Option<&PlayoutChunk>,
+    ) -> Option<Placement> {
+        let rate = self.data.pcm.sample_rate;
+        let audible = session
+            .queries()
+            .container()
+            .and_then(|c| c.audible_samples(stamp.id, rate));
+        if audible.as_ref().is_some_and(Range::is_empty) {
+            return None;
+        }
+        let offset = stamp.offset(self.data.start_us, rate, clock.end, clock.prior_length);
+        let position = |n| audible_start(offset, n).min(self.data.samples());
+        let floor = if stamp.id > self.selected {
+            clock.protected
+        } else {
+            0
+        };
+        let Some(p) = packet else {
+            // A declared duration can protect damaged audio, never authorize
+            // synthesis. With no duration, end the previous claim at the PTS.
+            let range = audible.unwrap_or_else(|| {
+                let duration = session.audio_duration_us(stamp.id).unwrap_or(0);
+                0..super::sample_offset(duration.min(1_000_000) as i64, 0, rate) as usize
+            });
+            let start = position(range.start).max(floor);
+            let end = position(range.end);
+            if end < start || (end == start && !range.is_empty()) {
+                return None;
+            }
+            return Some(Placement {
+                offset,
+                samples: start..end,
+                protect_until: end,
+            });
+        };
+        let length = p.samples.len() / p.layout.len();
+        let audible = audible.unwrap_or(0..length);
+        let start = position(audible.start.min(length)).max(floor);
+        let end = position(audible.end.min(length));
+        if start >= end {
+            return None;
+        }
+        let protect_until = if stamp.id == self.selected {
+            end
+        } else {
+            p.gaps
+                .iter()
+                .filter(|gap| {
+                    matches!(gap.source, GapSource::ShortFrame { .. })
+                        && gap.samples.start < audible.end
+                })
+                .map(|gap| position(gap.samples.end))
+                .max()
+                .unwrap_or(0)
+        };
+        Some(Placement {
+            offset,
+            samples: start..end,
+            protect_until,
+        })
     }
 }
 
@@ -452,6 +451,28 @@ fn merge(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
 }
 
 impl PreparedPlayout {
+    // Patches and synthesized unions are ordered and disjoint. Revoke
+    // wholly superseded intervals and shorten at most one at the cut.
+    fn truncate(&mut self, end: usize) {
+        let keep = self.patches.partition_point(|p| p.samples.start < end);
+        self.patches.truncate(keep);
+        if let Some(p) = self.patches.last_mut()
+            && p.samples.end > end
+        {
+            p.samples.end = end;
+            p.values
+                .truncate(p.samples.len() * self.data.pcm.layout.len());
+            if p.values.capacity() / 2 > p.values.len() {
+                p.values.shrink_to_fit();
+            }
+        }
+        let keep = self.synthesized.partition_point(|r| r.start < end);
+        self.synthesized.truncate(keep);
+        if let Some(r) = self.synthesized.last_mut() {
+            r.end = r.end.min(end);
+        }
+    }
+
     fn append(
         &mut self,
         frame: FrameId,
@@ -544,7 +565,7 @@ mod tests {
             us: 19_800 + i64::from(n) * 200,
             resolution_us: 1_000,
         };
-        replay.record(stamp(0), Slot::Skipped(None));
+        replay.record(stamp(0), Slot::Skipped);
         replay.record(stamp(1), Slot::Priming);
         replay.record(
             stamp(2),
@@ -560,8 +581,9 @@ mod tests {
                 samples: 960..2880,
             },
         );
-        let steps = replay.finish(FrameId(3), 0, 48_000, 2880, |_| None);
+        let steps = replay.finish(2880);
+        assert!(matches!(steps[0].1, Slot::Skipped));
         assert!(matches!(steps[2].1, Slot::Priming));
-        assert!(matches!(&steps[0].1, Slot::Skipped(p) if p.boundary.fixed == 960));
+        assert!(matches!(&steps[3].1, Slot::Placed{samples,..} if samples.start==960));
     }
 }

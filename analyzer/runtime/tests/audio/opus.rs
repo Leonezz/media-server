@@ -585,7 +585,36 @@ fn listen(session: &AnalysisSession, frame: u32) -> analyzer_runtime::context::P
         *data,
         analyze_audio_context(playback().audio(), session, id, 1, &false.into()).unwrap()
     );
-    plan.unwrap().prepare(session, &false.into()).unwrap()
+    let mix = plan.unwrap().prepare(session, &false.into()).unwrap();
+    // Compare both optimized device lookups to the final, clipped provenance
+    // for every overlap/trim example, including simultaneous signals.
+    let mut synthetic = vec![false; data.samples()];
+    let mut missing = vec![false; data.samples()];
+    for region in mix.regions() {
+        let gap = &region.gap;
+        assert!(!gap.samples.is_empty());
+        assert!(
+            data.pcm
+                .gaps
+                .iter()
+                .any(|h| h.start <= gap.samples.start && h.end >= gap.samples.end)
+        );
+        missing[gap.samples.clone()].fill(true);
+        if let Some(r) = &gap.synthesized {
+            assert!(!r.is_empty() && r.start >= gap.samples.start && r.end <= gap.samples.end);
+            synthetic[r.clone()].fill(true);
+        }
+    }
+    assert_eq!(
+        mix.synthesized_samples(0..data.samples()),
+        synthetic.iter().filter(|v| **v).count()
+    );
+    for (sample, allowed) in missing.into_iter().enumerate() {
+        let patched = mix.replacement(sample).is_some();
+        assert_eq!(mix.has_replacement(sample..sample + 1), patched);
+        assert!(!patched || allowed);
+    }
+    mix
 }
 
 fn tone_packet() -> &'static [u8] {
@@ -835,6 +864,97 @@ fn trimmed_out_of_order_gaps_do_not_hide_damage_or_short_frames() {
                 (r.frame, r.gap.samples.clone(), r.first_sample),
                 (FrameId(4), 1680..2640, 0)
             );
+        }
+    }
+}
+
+#[test]
+fn only_the_packet_that_cut_a_measured_span_may_reuse_its_edge() {
+    let tone = tone_packet();
+    let s = padded_webm(&[
+        (0, tone, 0),
+        (20, &[0xf6, 2, 0xff, 0xfe], 0),
+        (30, &[0xe4], 0),
+        (32, &[0xe4], -500_000),
+        (40, tone, 0),
+    ]);
+    for selected in [4, 5] {
+        let mix = listen(&s, selected);
+        let fourth = mix
+            .regions()
+            .iter()
+            .find(|r| r.frame == FrameId(4))
+            .unwrap();
+        assert_eq!(
+            (fourth.gap.samples.clone(), fourth.first_sample),
+            (1584..1680, 24)
+        );
+        assert!(!mix.has_replacement(1560..1584));
+    }
+}
+
+#[test]
+fn almost_fully_trimmed_gaps_still_advance_the_quantized_clock() {
+    let tone = tone_packet();
+    for second in [&[0xe4][..], &[0xe4, 0x7e]] {
+        for (trim_ns, trim) in [(0, 0), (-500_000, 24), (-2_250_000, 108)] {
+            for rounded in [22, 23] {
+                let s = padded_webm(&[
+                    (0, tone, 0),
+                    (20, second, trim_ns),
+                    (rounded, &[0xe4], 0),
+                    (25, tone, 0),
+                ]);
+                for selected in [1, 2, 3, 4] {
+                    let mix = listen(&s, selected);
+                    let regions: Vec<_> = mix
+                        .regions()
+                        .iter()
+                        .map(|r| (r.frame, r.gap.samples.clone(), r.first_sample))
+                        .collect();
+                    assert_eq!(
+                        regions,
+                        [
+                            (FrameId(2), 960 + trim..1080, trim),
+                            (FrameId(3), 1080..1200, 0)
+                        ]
+                    );
+                    assert!(!mix.has_replacement(960..960 + trim));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reordered_clock_cannot_skip_a_trimmed_short_or_damaged_packet() {
+    let tone = tone_packet();
+    for (middle, damaged) in [(&[0xec, 0x7e][..], false), (tone, true)] {
+        let mut s = padded_webm(&[
+            (0, tone, 0),
+            (20, &[0xec], 0),
+            (22, middle, -2_500_000),
+            (24, &[0xec], 0),
+            (30, tone, 0),
+        ]);
+        s.frames[3].is_corrupted = damaged;
+        for selected in [1, 3] {
+            let mix = listen(&s, selected);
+            assert_eq!(mix.regions()[0].gap.samples, 960..1176);
+            assert!(!mix.has_replacement(1176..1296));
+            if damaged {
+                assert_eq!(mix.first_failure().unwrap().0, FrameId(3));
+            } else {
+                let middle = &mix.regions()[1];
+                assert_eq!(
+                    (
+                        middle.frame,
+                        middle.gap.samples.clone(),
+                        middle.first_sample
+                    ),
+                    (FrameId(3), 1176..1296, 120)
+                );
+            }
         }
     }
 }
