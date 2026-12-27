@@ -145,6 +145,10 @@ pub(super) struct TrackIndex {
     invalid: SnapshotVec<FrameId>,
     cuts: SnapshotVec<FrameId>,
     av2_runs: SnapshotVec<(FrameId, FrameId)>,
+    // Within each GOP only record the samples that extend the required
+    // in-band prefix. A cut can never start half-way through a GOP.
+    av2_preroll: SnapshotVec<(FrameId, FrameId)>,
+    av2_floor: Option<FrameId>,
     previous: Option<(u64, Option<u64>, CodecKind)>,
 }
 
@@ -152,9 +156,11 @@ impl TrackIndex {
     pub(super) fn push(
         &mut self,
         frame: &MediaFrame,
-        record: Option<&Mp4Record>,
+        draft: &crate::ingest::IngestDraft,
+        graph: &crate::presentation::PresentationIndex,
         source_len: usize,
     ) {
+        let record = draft.container_configs.mp4.frames.get(&frame.id);
         let bytes = self.samples.last().map_or(0, |v| v.1);
         let total = bytes.checked_add(frame.payload_range.len());
         self.samples.push((frame.id, total.unwrap_or(usize::MAX)));
@@ -163,6 +169,8 @@ impl TrackIndex {
             || frame.is_error_propagated
             || frame.payload_range.is_empty()
             || frame.payload_range.end > source_len
+            || (frame.codec == crate::codecs::AV2
+                && self.index_av2_sources(frame, draft, graph).is_none())
             || !matches!(
                 frame.kind,
                 FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
@@ -194,6 +202,40 @@ impl TrackIndex {
             }
             self.previous = Some((r.dts_ns, r.discontinuity_sequence, frame.codec.clone()));
         }
+    }
+
+    fn index_av2_sources(
+        &mut self,
+        frame: &MediaFrame,
+        draft: &crate::ingest::IngestDraft,
+        graph: &crate::presentation::PresentationIndex,
+    ) -> Option<()> {
+        if frame.kind == FrameKind::VideoKey {
+            self.av2_floor = Some(frame.id);
+        }
+        let Some(floor) = self.av2_floor else {
+            // A mid-stream prefix cannot be selected for independent replay.
+            return Some(());
+        };
+        let mut earliest = floor;
+        for cfg in graph
+            .actions_for_record(frame.id)
+            .filter_map(|a| a.configuration)
+        {
+            for unit in &graph.configuration(cfg)?.units {
+                let source = draft.sub_units.get(unit.0 as usize)?.frame_id;
+                if source < earliest
+                    && draft.frames.get(source.0 as usize)?.kind != FrameKind::Config
+                {
+                    earliest = source;
+                }
+            }
+        }
+        if earliest < floor {
+            self.av2_preroll.push((frame.id, earliest));
+            self.av2_floor = Some(earliest);
+        }
+        Some(())
     }
 
     fn within(&self, range: ExportRange) -> Option<(FrameId, FrameId, usize)> {
@@ -257,34 +299,23 @@ impl TrackIndex {
             // parameters. Even an identical nclx is not the physical OPS.
             // Walk backwards once, extending the prefix whenever a selected
             // instruction consumes a parameter from before the current cut.
-            let graph = session.presentation();
-            let end = self.samples.partition_point(|&(id, _)| id <= last);
-            for &(id, _) in self.samples.range(..end).rev() {
-                if id < start || start == self.samples[0].0 {
+            let end = self.av2_preroll.partition_point(|&(id, _)| id <= last);
+            for &(id, source) in self.av2_preroll.range(..end).rev() {
+                if id < start {
                     break;
                 }
-                let origins = graph
-                    .actions_for_record(id)
-                    .filter_map(|a| a.configuration)
-                    .filter_map(|cfg| graph.configuration(cfg))
-                    .flat_map(|cfg| &cfg.units);
-                for &unit in origins {
-                    let source = session.sub_unit(unit).ok_or_else(missing)?.frame_id;
-                    if source >= start
-                        || session.frame(source).ok_or_else(missing)?.kind == FrameKind::Config
-                    {
-                        continue;
-                    }
-                    if range.snap_to_gop_idr
-                        && let Some(key) = preceding_key(source)
-                    {
-                        start = key;
-                    } else {
-                        return Err(AnalyzerError::InvalidRange(format!(
-                            "AV2 sample #{} requires an in-band parameter from sample #{}",
-                            id.0, source.0
-                        )));
-                    }
+                if source >= start {
+                    continue;
+                }
+                if range.snap_to_gop_idr
+                    && let Some(key) = preceding_key(source)
+                {
+                    start = key;
+                } else {
+                    return Err(AnalyzerError::InvalidRange(format!(
+                        "AV2 sample #{} requires an in-band parameter from sample #{}",
+                        id.0, source.0
+                    )));
                 }
             }
         }

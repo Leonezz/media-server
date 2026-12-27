@@ -72,14 +72,15 @@ impl ExportIndex {
         format: InputFormat,
         source: &ByteSource,
         frame: &MediaFrame,
-        mp4: Option<&crate::ingest::mp4::Mp4Record>,
+        draft: &crate::ingest::IngestDraft,
+        graph: &crate::presentation::PresentationIndex,
     ) {
         if format == crate::formats::MP4 {
             if frame.kind != FrameKind::Config {
                 self.mp4
                     .entry(frame.track_id)
                     .or_default()
-                    .push(frame, mp4, source.len());
+                    .push(frame, draft, graph, source.len());
             }
             return;
         }

@@ -410,7 +410,8 @@ impl SessionBuilder {
                 self.format,
                 source,
                 frame,
-                draft.container_configs.mp4.frames.get(&frame.id),
+                draft,
+                &index.navigation.presentation,
             );
         }
         Ok(index)
