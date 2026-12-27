@@ -333,12 +333,13 @@ impl<S: TracedBitSource + Clone> InspectBitReader<S> {
         desc: &'static FieldDescriptor,
         indices: std::ops::Range<u32>,
         total: u32,
-        out: &mut Vec<T>,
+        out: &mut T,
         read: &F,
     ) -> Result<(), E>
     where
         E: fmt::Display,
-        F: Fn(&mut Self, u32) -> Result<T, E>,
+        T: Default,
+        F: Fn(&mut Self, u32, &mut T) -> Result<(), E>,
     {
         if indices.is_empty() {
             return Ok(());
@@ -369,19 +370,14 @@ impl<S: TracedBitSource + Clone> InspectBitReader<S> {
         let mut probe = Self::new_silent(self.source.clone(), self.base_byte);
         let failure = indices
             .clone()
-            .find_map(|index| match read(&mut probe, index) {
-                Ok(value) => {
-                    out.push(value);
-                    None
-                }
-                Err(error) => Some((index, error)),
-            });
+            .find_map(|index| read(&mut probe, index, out).err().map(|e| (index, e)));
+        let mut scratch = T::default();
         if let Some((failed, _)) = &failure {
             // Recover the precise position before the failing row, without
             // committing its speculative data or duplicate escape offsets.
             probe.source = self.source.clone();
             for index in indices.start..*failed {
-                read(&mut probe, index)?;
+                read(&mut probe, index, &mut scratch)?;
             }
         }
         self.source = probe.source;
@@ -389,7 +385,7 @@ impl<S: TracedBitSource + Clone> InspectBitReader<S> {
             .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
         if let Some((failed, error)) = failure {
             emit(self, failed);
-            let _ = self.run_scope(desc, Some(failed), |c| read(c, failed));
+            let _ = self.run_scope(desc, Some(failed), |c| read(c, failed, &mut scratch));
             return Err(error);
         }
         emit(self, indices.end);
@@ -628,24 +624,25 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
         self.run_scope(scope.scope_descriptor(), Some(index), f)
     }
 
-    fn extend_table<Sc, T, E, F>(
+    fn table_rows<Sc, T, E, F>(
         &mut self,
         scope: Sc,
         indices: std::ops::Range<u32>,
-        out: &mut Vec<T>,
+        out: &mut T,
         read: F,
     ) -> Result<(), E>
     where
         Sc: ScopeTarget,
         E: fmt::Display,
-        F: Fn(&mut Self, u32) -> Result<T, E>,
+        T: Default,
+        F: Fn(&mut Self, u32, &mut T) -> Result<(), E>,
     {
         if indices.is_empty() {
             return Ok(());
         }
         let Some(options) = &self.options else {
             for index in indices {
-                out.push(read(self, index)?);
+                read(self, index, out)?;
             }
             return Ok(());
         };
@@ -656,6 +653,7 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
         let window = options.table_window(self.current_pos(), limit, entries, |byte| {
             let mut probe = Self::new_silent(self.source.clone(), self.base_byte);
             let mut escapes = Vec::new();
+            let mut scratch = T::default();
             for index in indices.clone() {
                 probe
                     .source
@@ -664,7 +662,7 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
                 if start.byte as usize > byte {
                     break;
                 }
-                read(&mut probe, index).ok()?;
+                read(&mut probe, index, &mut scratch).ok()?;
                 let end = probe.current_pos();
                 if start < end && BitPos::from_byte(byte) < end {
                     return Some(index as usize);
@@ -676,7 +674,7 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
         let end = indices.end;
         let Some(w) = window else {
             for index in indices {
-                out.push(self.run_scope(desc, Some(index), |c| read(c, index))?);
+                self.run_scope(desc, Some(index), |c| read(c, index, out))?;
             }
             return Ok(());
         };
@@ -687,7 +685,7 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
         self.fold_entries(desc, indices.start..visible.start, end, out, &read)?;
         let tail = visible.end..end;
         for index in visible {
-            out.push(self.run_scope(desc, Some(index), |c| read(c, index))?);
+            self.run_scope(desc, Some(index), |c| read(c, index, out))?;
         }
         self.fold_entries(desc, tail, end, out, &read)
     }

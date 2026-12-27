@@ -196,8 +196,33 @@ pub trait BitCursor: BitRead {
         E: fmt::Display,
         F: Fn(&mut Self, u32) -> Result<T, E>,
     {
+        self.table_rows(scope, indices, out, |c, index, out| {
+            out.push(read(c, index)?);
+            Ok(())
+        })
+    }
+
+    /// Decode nested rows directly into a bounded accumulator, for example
+    /// headers and a flat vector of values. Avoid a temporary allocation per
+    /// row. A probe or replay receives fresh default storage, so the reader
+    /// may append only and must never derive its syntax from that storage.
+    /// Discard the accumulator on failure, including the incomplete row.
+    #[inline]
+    fn table_rows<Sc, A, E, F>(
+        &mut self,
+        scope: Sc,
+        indices: std::ops::Range<u32>,
+        out: &mut A,
+        read: F,
+    ) -> Result<(), E>
+    where
+        Sc: ScopeTarget,
+        A: Default,
+        E: fmt::Display,
+        F: Fn(&mut Self, u32, &mut A) -> Result<(), E>,
+    {
         for index in indices {
-            out.push(self.scope_indexed(scope, index, |c| read(c, index))?);
+            self.scope_indexed(scope, index, |c| read(c, index, out))?;
         }
         Ok(())
     }

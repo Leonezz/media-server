@@ -163,10 +163,9 @@ fn literals(
     width: u8,
 ) -> Result<Vec<i64>, FlacError> {
     let mut values = Vec::with_capacity(count.into());
-    for i in 0..count {
-        let value = b.scope_indexed(group, i.into(), |b| b.signed_bits(field, width.into()))?;
-        values.push(value);
-    }
+    b.extend_table(group, 0..u32::from(count), &mut values, |b, _| {
+        b.signed_bits(field, width.into())
+    })?;
     Ok(values)
 }
 
