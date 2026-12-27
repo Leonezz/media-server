@@ -219,6 +219,25 @@ impl Fetches {
             .min_by_key(|&(at, _)| at)
     }
 
+    /// A catalog repair has one budget from REQUEST_UPDATE through Fill FIN.
+    /// Only ordinary reads switch to an idle timer after the response.
+    fn refresh_deadline(
+        &mut self,
+        now: Instant,
+        id: RequestId,
+        stage: &'static str,
+    ) -> MoqProtoResult<()> {
+        if self.catalog_recovery != Some(id)
+            && let Some(request) = self.requests.get_mut(&id)
+            && request.accepted.is_some()
+        {
+            request.deadline = now
+                .checked_add(self.response_timeout)
+                .ok_or(MoqProtoError::TimeoutOverflow(stage))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn check_capacity(&self) -> MoqProtoResult<()> {
         if self.requests.len() >= super::MAX_PENDING_FILLS {
             return Err(MoqProtoError::Protocol("too many outstanding fills"));
@@ -582,17 +601,11 @@ impl<T: WireTap> MoqClientEngine<T> {
         } else {
             None
         };
-        let ready = self.ready_read(id);
-        let Some(request) = self.fetches.requests.get_mut(&id) else {
+        if let Err(error) = self.fetches.refresh_deadline(now, id, "FETCH progress") {
+            self.fail_protocol_error(error);
             return;
-        };
-        if request.accepted.is_some() {
-            let Some(deadline) = now.checked_add(self.fetches.response_timeout) else {
-                self.fail_protocol_error(MoqProtoError::TimeoutOverflow("FETCH progress"));
-                return;
-            };
-            request.deadline = deadline;
         }
+        let ready = self.ready_read(id);
         let entry = Record {
             record,
             unit_id,
@@ -684,15 +697,15 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     fn confirm_read(&mut self, now: Instant, id: RequestId, range: SubscriptionRange) {
-        let Some(deadline) = now.checked_add(self.fetches.response_timeout) else {
-            self.fail_protocol_error(MoqProtoError::TimeoutOverflow("FETCH completion"));
+        let Some(request) = self.fetches.requests.get_mut(&id) else {
             return;
         };
-        if let Some(request) = self.fetches.requests.get_mut(&id) {
-            request.accepted = Some(range);
-            request.deadline = deadline;
-            self.advance_fetch(now, id);
+        request.accepted = Some(range);
+        if let Err(error) = self.fetches.refresh_deadline(now, id, "FETCH completion") {
+            self.fail_protocol_error(error);
+            return;
         }
+        self.advance_fetch(now, id);
     }
 
     pub(super) fn finish_fetch(&mut self, now: Instant, id: RequestId) {

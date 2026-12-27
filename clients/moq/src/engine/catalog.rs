@@ -752,8 +752,8 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     /// Called once already received events and held catalog objects have run.
-    /// The original subscription remains authoritative for live data, and a
-    /// repair has its own response, stream and deadline like any other Fill.
+    /// The original subscription remains authoritative for live data, and
+    /// one absolute deadline covers the repair response and its entire Fill.
     pub(super) fn settle_catalog_recovery(&mut self, now: Instant) -> bool {
         if !self.mode.uses_live_catalog() || self.fetches.catalog_pending(&self.catalog.catalog) {
             return false;

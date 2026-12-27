@@ -320,6 +320,87 @@ async fn media_fetch_completed_during_a_catalog_gap_waits_for_the_snapshot() {
 }
 
 #[tokio::test]
+async fn catalog_repair_keeps_its_original_deadline_through_reply_records_and_fin() {
+    let (mut link, control, repair) = QuicLink::video_held_during_repair().await;
+    let deadline = link.now + MoqtEngineConfig::default().setup_timeout;
+    assert_eq!(link.client.fetches.deadline(), Some(deadline));
+
+    link.now = deadline - Duration::from_millis(2);
+    link.accept_fill(control, Some(at(1, 2)));
+    assert_eq!(link.client.fetches.deadline(), Some(deadline));
+
+    // Even a complete snapshot still needs FIN before it can release media.
+    link.now = deadline - Duration::from_millis(1);
+    let data = link.open_fill(repair);
+    link.write(data, catalog_objects(1, &[0, 1, 2]));
+    link.exchange();
+    assert_eq!(link.client.ingest.last_catalog_location(), Some(at(1, 2)));
+    assert_eq!(link.client.fetches.deadline(), Some(deadline));
+    assert!(link.client.poll_events().is_empty());
+
+    link.now = deadline;
+    link.client.handle_timeout(link.now);
+    assert_eq!(
+        link.client.protocol_failure(),
+        Some("MSF catalog recovery timeout")
+    );
+    assert!(!link.client.fetches.pending());
+    assert!(!link.client.can_accept_clean_upstream_eof());
+    assert!(video_times(&link.client.poll_events()).is_empty());
+}
+
+#[tokio::test]
+async fn ordinary_catalog_fill_and_fetch_refresh_their_idle_timer_on_progress() {
+    for history in [false, true] {
+        let mode = if history {
+            MoqSessionMode::PullFetch {
+                track_name: "catalog".into(),
+                range: MoqFetchRange::Absolute(LocationFilter::None),
+                group_order: GroupOrder::Ascending,
+            }
+        } else {
+            subscribe_mode()
+        };
+        let mut link = QuicLink::before_setup_mode(mode).await;
+        link.complete_setup();
+        let (control, request) = link.take_request();
+        let timeout = MoqtEngineConfig::default().setup_timeout;
+        link.now += timeout / 2;
+        let id = match request {
+            RequestStreamMessage::Fetch(request) => {
+                link.finish_request_ok(control, Some(Location::ZERO));
+                request.request_id
+            }
+            RequestStreamMessage::Subscribe(request) => {
+                link.accept_catalog(control, Some(Location::ZERO));
+                request.request_id
+            }
+            _ => panic!("expected a catalog read"),
+        };
+        assert_eq!(link.client.fetches.deadline(), Some(link.now + timeout));
+
+        // The record arrives at the original deadline and FIN at the reply's
+        // deadline. Both are in time because of the preceding progress.
+        link.now += timeout / 2;
+        let data = link.open_fill(id);
+        link.write(data, catalog_objects(0, &[0]));
+        link.exchange();
+        assert_eq!(link.client.fetches.deadline(), Some(link.now + timeout));
+        link.now += timeout / 2;
+        link.peer.send_stream(data).finish().unwrap();
+        link.exchange();
+        assert!(link.client.protocol_failure().is_none());
+        if history {
+            assert!(link.client.poll_events().iter().any(|event| matches!(
+                event, MoqClientEngineEvent::FetchCompleted(batch) if batch.decode_result.is_ok()
+            )));
+        } else {
+            assert!(link.client.video_subscribe_request_id().is_some());
+        }
+    }
+}
+
+#[tokio::test]
 async fn incomplete_or_failed_catalog_repair_is_terminal_without_a_second_update() {
     #[derive(Clone, Copy, Debug)]
     enum Failure {
