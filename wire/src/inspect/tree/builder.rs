@@ -150,6 +150,24 @@ impl SyntaxTreeBuilder {
         }
     }
 
+    /// A bounded grammar may leave unconsumed bits after all its fields
+    /// succeeded. The active scope owns that failure, not its last field.
+    pub(in crate::inspect) fn fail_scope(
+        &mut self,
+        at: BitSpan,
+        status: NodeStatus,
+        error: &impl fmt::Display,
+    ) {
+        let Some(id) = self.current_parent().filter(|_| !self.omitted) else {
+            return;
+        };
+        let node = &mut self.tree.nodes[id.index()];
+        if node.status == NodeStatus::Ok {
+            node.status = status;
+        }
+        self.push_diagnostic(id, at, error.to_string());
+    }
+
     pub(in crate::inspect) fn invalidate_field(&mut self, field: FieldSpec, message: String) {
         let Some(parent) = self.current_parent() else {
             return;

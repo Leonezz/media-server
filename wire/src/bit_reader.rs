@@ -22,6 +22,14 @@ pub trait BitRead {
 
     fn has_bits(&self, count: usize) -> bool;
 
+    /// Unconsumed logical bits declared by the innermost MSB section,
+    /// even when the input is truncated. Outside a section there is no
+    /// declared end. Use this count for a field extending to that end,
+    /// and `available_bits_up_to` when inspecting the actual input.
+    fn section_remaining_bits(&self) -> Option<u32> {
+        None
+    }
+
     /// Count logical bits up to a limit without consuming any input.
     /// Readers that scan escaped input override this to make one pass.
     fn available_bits_up_to(&self, limit: usize) -> usize {
