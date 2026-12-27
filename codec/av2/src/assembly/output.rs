@@ -183,6 +183,20 @@ fn starts_interval(frame: &Av2CodedFrame) -> bool {
             && (0..=seq.prefix.max_mlayer_id).all(|m| seq.layer_present(m, header.mlayer_id())))
 }
 
+/// §§7.3.2 and 7.4.3 release the entire old queue before the new CLK.
+/// The pending list is already in the order used by flush(None). Check
+/// §6.16.7 against a copy of this stream's old clock without consuming
+/// any pictures or carrying ticks into the next sequence.
+pub(super) fn validate_pending(layer: &super::config::Layer) -> crate::errors::Av2CodecResult<()> {
+    if let Some(output) = &layer.output {
+        let mut previous = layer.last_timecode;
+        for picture in &output.pending {
+            picture.id.emit(&mut previous)?;
+        }
+    }
+    Ok(())
+}
+
 /// Validate while the TU can still be rejected. Production uses clock
 /// timestamps and the same transitions later replayed by observe_unit.
 /// A partial join cannot establish the high bits of earlier display hints.

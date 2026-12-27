@@ -836,7 +836,12 @@ impl Parameters {
     }
 
     /// A CMVS boundary invalidates references even for absent extended layers.
-    pub(super) fn end_multistream(&mut self) {
+    pub(super) fn end_multistream(&mut self) -> Av2CodecResult<()> {
+        // The first instruction releases every old stream in X order.
+        // Check them all before resetting even one of the old clocks.
+        self.layers
+            .values()
+            .try_for_each(super::output::validate_pending)?;
         self.operating_points.begin_sequence(GLOBAL_XLAYER_ID);
         for layer in self.layers.values_mut() {
             layer.references = Default::default();
@@ -847,12 +852,16 @@ impl Parameters {
                 leading.metadata = Default::default();
             }
         }
+        Ok(())
     }
 
     /// §7.3.8.1 requires independently available HLS at every random access
     /// point. Only a CLK unlocks the active sequence in its extended layer.
-    pub(super) fn random_access(&mut self, x: u8, kind: Av2ObuType) {
+    pub(super) fn random_access(&mut self, x: u8, kind: Av2ObuType) -> Av2CodecResult<()> {
         if kind == Av2ObuType::ClosedLoopKey {
+            if let Some(layer) = self.layers.get(&x) {
+                super::output::validate_pending(layer)?;
+            }
             self.operating_points.begin_sequence(x);
         }
         self.operating_points.random_access(x);
@@ -892,6 +901,7 @@ impl Parameters {
             available.multi = surviving_headers(available.multi, &layer.multi);
         }
         self.layers.insert(x, available);
+        Ok(())
     }
 }
 

@@ -714,7 +714,7 @@ pub(super) fn assemble(
     parameters.routing.begin_temporal_unit(&obus)?;
     let ends_previous_multistream = parameters.routing.ends_multistream();
     if ends_previous_multistream {
-        parameters.end_multistream();
+        parameters.end_multistream()?;
     }
     let mut started = [false; GLOBAL_XLAYER_ID as usize];
     let mut has_leading = false;
@@ -728,7 +728,7 @@ pub(super) fn assemble(
         unit.frame_layers |= 1 << x;
         if random_access_kind(h.obu_type) && !std::mem::replace(&mut started[usize::from(x)], true)
         {
-            parameters.random_access(x, h.obu_type);
+            parameters.random_access(x, h.obu_type)?;
         }
     }
     parameters.operating_points.begin_temporal_unit(has_leading);

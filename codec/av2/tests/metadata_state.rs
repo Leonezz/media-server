@@ -3,7 +3,9 @@
 //! 0, 2, 1. Metadata bytes are independent of the production parser.
 use bytes::Bytes;
 use codec_av2::{
-    assembly::{Av2AssemblyError, Av2CodedFrame, Av2RandomAccess, Av2TemporalAssembler},
+    assembly::{
+        Av2AssemblyError, Av2CodedFrame, Av2OutputOrder, Av2RandomAccess, Av2TemporalAssembler,
+    },
     errors::Av2CodecError,
     metadata::{Av2MetadataPayload as Payload, Av2MetadataType as Type},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
@@ -237,9 +239,15 @@ fn hdr_declarations_are_checked_on_the_first_picture_even_after_a_cancel() {
 }
 
 fn timecode(seconds: Option<u8>, n_frames: u16) -> Av2Obu {
+    clock_stamp(seconds, n_frames, false)
+}
+
+fn clock_stamp(seconds: Option<u8>, n_frames: u16, discontinuity: bool) -> Av2Obu {
     let mut b = MsbBitWriter::new();
-    b.write_bits(8, if seconds.is_some() { 4 } else { 0 })
-        .unwrap();
+    b.write_bits(5, 0).unwrap(); // no drops or offsets
+    b.write_bit(seconds.is_some());
+    b.write_bit(discontinuity);
+    b.write_bit(false);
     b.write_bits(9, u64::from(n_frames)).unwrap();
     if let Some(s) = seconds {
         b.write_bits(6, u64::from(s)).unwrap();
@@ -294,6 +302,232 @@ fn timecode_inherits_fields_in_decoding_order_but_checks_implicit_output_order()
         .assemble_external_unit(1000, vec![timecode(None, 1), key()])
         .unwrap_err();
     assert_eq!(err.assembly_offset(), Some(1000));
+}
+
+fn assert_clock_regression(error: Av2CodecError, offset: usize) {
+    assert_eq!(error.assembly_offset(), Some(offset));
+    assert!(matches!(
+        error,
+        Av2CodecError::FrameHeader { source, .. }
+            if matches!(*source, Av2CodecError::InvalidField { field: "clockTimestamp", .. })
+    ));
+}
+
+#[test]
+fn a_closed_key_validates_old_implicit_timecodes_before_replacing_the_clock() {
+    let mut a = assembler();
+    a.assemble_external_unit(100, vec![obu(CLOCK), timecode(Some(20), 0), key()])
+        .unwrap();
+    let pending = a
+        .assemble_external_unit(500, vec![timecode(Some(19), 0), hidden()])
+        .unwrap();
+    let mut ordinary = a.clone();
+    assert_clock_regression(
+        ordinary
+            .assemble_external_unit(900, vec![timecode(Some(20), 1), shown()])
+            .unwrap_err(),
+        500,
+    );
+    for restart in [vec![obu(CLOCK), timecode(Some(21), 0), key()], vec![key()]] {
+        let mut branch = a.clone();
+        let error = branch.assemble_external_unit(900, restart).unwrap_err();
+        assert_clock_regression(error, 500);
+        // The failed transition cannot publish a new assembly position.
+        // The externally installed sequence is still available after the gap.
+        let fresh = branch.assemble_external_unit(1300, vec![key()]).unwrap();
+        assert!(!fresh.follows(&pending.position()));
+    }
+}
+
+#[test]
+fn a_stream_cut_discards_the_old_queue_but_a_real_delimiter_must_validate_it() {
+    let mut a = assembler();
+    let first = a
+        .assemble_external_unit(100, vec![obu(CLOCK), timecode(Some(20), 0), key()])
+        .unwrap();
+    let pending = a
+        .assemble_external_unit(500, vec![timecode(Some(19), 0), hidden()])
+        .unwrap();
+    let mut order = Av2OutputOrder::default();
+    order.observe_unit(&first, |_| 1).unwrap();
+    order.observe_unit(&pending, |_| 2).unwrap();
+    // End of the available recording is not evidence of a sequence boundary.
+    assert!(a.finish().unwrap().is_none());
+    let mut cut = a.clone();
+    cut.reset();
+    let start = cut.assemble_external_unit(900, vec![seq(), key()]).unwrap();
+    assert!(!start.follows(&pending.position()));
+
+    let delimiter = || obu(&IVF[44..46]);
+    assert!(a.push(900, delimiter()).unwrap().is_none());
+    assert!(a.push(902, key()).unwrap().is_none());
+    assert_clock_regression(a.push(1200, delimiter()).unwrap_err(), 500);
+    assert!(a.push(1202, key()).unwrap().is_none());
+    let recovered = a.finish().unwrap().unwrap();
+    assert!(!recovered.follows(&pending.position()));
+    assert!(
+        order.observe_unit(&recovered, |_| 3).unwrap()[0]
+            .before
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_discontinuous_pending_stamp_can_restart_the_old_output_clock() {
+    let mut a = assembler();
+    a.assemble_external_unit(100, vec![obu(CLOCK), timecode(Some(20), 0), key()])
+        .unwrap();
+    a.assemble_external_unit(500, vec![clock_stamp(Some(19), 0, true), hidden()])
+        .unwrap();
+    a.assemble_external_unit(900, vec![obu(CLOCK), timecode(Some(2), 0), key()])
+        .unwrap();
+}
+
+#[test]
+fn a_flush_compares_every_pending_stamp_in_display_order() {
+    // The first pending picture (hint 2) is displayed after hint 1.
+    // Both are individually later than the key. Only comparing the last
+    // stamp of hint 1 with the first stamp of hint 2 detects the regression.
+    for last in [20, 21, 22] {
+        let mut a = assembler();
+        let mut order = Av2OutputOrder::default();
+        let first = a
+            .assemble_external_unit(100, vec![obu(CLOCK), timecode(Some(20), 0), key()])
+            .unwrap();
+        let later = a
+            .assemble_external_unit(500, vec![timecode(Some(21), 0), hidden()])
+            .unwrap();
+        let earlier = a
+            .assemble_external_unit(
+                900,
+                vec![
+                    timecode(Some(20), 0),
+                    timecode(Some(last), 0),
+                    intra_with_output(Kind::RegularTileGroup, 1, 2, false),
+                ],
+            )
+            .unwrap();
+        for (unit, hint) in [(&first, 0), (&later, 2), (&earlier, 1)] {
+            let batch = order.observe_unit(unit, |_| hint).unwrap();
+            assert!(batch[0].before.is_empty() && batch[0].after.is_empty());
+        }
+        let next = a.assemble_external_unit(1200, vec![key()]);
+        if last > 21 {
+            assert_clock_regression(next.unwrap_err(), 500);
+        } else {
+            let batch = order.observe_unit(&next.unwrap(), |_| 3).unwrap();
+            assert_eq!(batch[0].before, [1, 2]);
+        }
+    }
+}
+
+// Two independent extended layers. Changing the MSDO level at a CLK
+// ends the CMVS. Repeating the original MSDO resets only the CLK layer.
+fn operation(changed: bool) -> Av2Obu {
+    let level = if changed { 0x2c } else { 0x24 };
+    obu(&[8, 0x50, 4, level, 0x40, 0, 2, 0x42, 0x70])
+}
+
+fn two_streams() -> Av2TemporalAssembler {
+    let mut a = Av2TemporalAssembler::default();
+    a.assemble_external_unit(
+        100,
+        vec![
+            operation(false),
+            seq(),
+            obu(CLOCK),
+            timecode(Some(40), 0),
+            key(),
+            layer(seq(), 0, 1),
+            layer(obu(CLOCK), 0, 1),
+            layer(timecode(Some(20), 0), 0, 1),
+            layer(key(), 0, 1),
+        ],
+    )
+    .unwrap();
+    a
+}
+
+#[test]
+fn a_cmvs_end_checks_the_absent_stream_but_a_local_clk_waits() {
+    let mut a = two_streams();
+    let skipped = a
+        .assemble_external_unit(
+            1000,
+            vec![layer(timecode(Some(19), 0), 0, 1), layer(hidden(), 0, 1)],
+        )
+        .unwrap();
+    assert_eq!(skipped.frames()[0].timecode().unwrap().seconds_value, 19);
+    let local = a
+        .assemble_external_unit(1400, vec![operation(false), seq(), key()])
+        .unwrap();
+    assert!(!local.ends_previous_multistream());
+    for restart in [
+        vec![seq(), key()],
+        vec![operation(true), seq(), key()],
+        vec![operation(false), layer(seq(), 0, 1), layer(key(), 0, 1)],
+    ] {
+        let error = a.clone().assemble_external_unit(1800, restart).unwrap_err();
+        assert_clock_regression(error, 1000);
+    }
+}
+
+#[test]
+fn a_new_clock_does_not_compare_across_layers_or_across_sequences() {
+    let mut a = two_streams();
+    // X1's 21 seconds is valid even though X0 has already output 40.
+    a.assemble_external_unit(
+        1000,
+        vec![
+            timecode(Some(41), 0),
+            hidden(),
+            layer(timecode(Some(21), 0), 0, 1),
+            layer(hidden(), 0, 1),
+        ],
+    )
+    .unwrap();
+    let mut slower = CLOCK.to_vec();
+    slower[7..11].copy_from_slice(&15_000u32.to_be_bytes());
+    let end = a
+        .assemble_external_unit(1800, vec![seq(), obu(&slower), timecode(Some(1), 0), key()])
+        .unwrap();
+    assert!(end.ends_previous_multistream());
+    assert_eq!(
+        end.frames()[0].timecode().unwrap().clock_timestamp,
+        Some((3600 + 15 * 60 + 1) * 15_000)
+    );
+}
+
+#[test]
+fn equal_hints_in_one_stream_flush_timecodes_in_embedded_layer_order() {
+    let mut a = Av2TemporalAssembler::default();
+    a.assemble_external_unit(
+        100,
+        vec![
+            layered_sequence(),
+            obu(CLOCK),
+            timecode(Some(20), 0),
+            layered_key(0),
+            layered_key(1),
+        ],
+    )
+    .unwrap();
+    let base = timecode(Some(22), 0);
+    let lower = intra_with_output(Kind::RegularTileGroup, 5, 2, false);
+    let second_offset = 500 + base.encoded_len() + lower.encoded_len();
+    let upper = layer(intra_with_output(Kind::RegularTileGroup, 5, 3, false), 1, 0);
+    let pending = a
+        .assemble_external_unit(
+            500,
+            vec![base, lower, layer(timecode(Some(21), 0), 1, 0), upper],
+        )
+        .unwrap();
+    assert_eq!(pending.frames().len(), 2);
+    // Each timestamp would be valid against the earlier key on its own.
+    let error = a
+        .assemble_external_unit(900, vec![seq(), key()])
+        .unwrap_err();
+    assert_clock_regression(error, second_offset);
 }
 
 #[test]
@@ -440,10 +674,20 @@ fn open_key() -> Av2Obu {
 }
 
 fn intra(kind: Kind, hint: u8) -> Av2Obu {
+    intra_with_output(kind, hint, 2, true)
+}
+
+fn intra_with_output(kind: Kind, hint: u8, slot: u8, immediate: bool) -> Av2Obu {
     let mut b = MsbBitWriter::new();
-    b.write_bits(6, 0b111010).unwrap(); // immediate intra with inherited size
+    b.write_bits(4, 0b1110).unwrap(); // first tile, sequence 0, intra
+    b.write_bit(immediate);
+    if !immediate {
+        b.write_bit(true); // implicit output
+    }
+    b.write_bit(false); // inherited size
     b.write_bits(7, u64::from(hint)).unwrap();
-    b.write_bits(4, 0b1010).unwrap(); // refresh slot 2
+    b.write_bit(true);
+    b.write_bits(3, u64::from(slot)).unwrap();
     b.write_bits(3, 0).unwrap(); // screen, intra BC, disable CDF
     b.write_bits(8, 124).unwrap(); // quantizer
     b.write_bits(15, 0).unwrap(); // quantization and in-loop tools
