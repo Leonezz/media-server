@@ -3,7 +3,7 @@
 //! and the original coordinate system survive each new page.
 use wire_codec::{Graft, NodeId, SyntaxValue};
 
-use super::{DecodeState, ExpansionError, InspectMessage, InspectView, UnitPages};
+use super::{DecodeState, ExpansionError, InspectMessage, InspectView, UnitOutcome, UnitPages};
 use crate::{AnalysisSession, ByteBacking, EntityAnchor, SubUnitId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,8 +138,13 @@ impl InspectView {
             .is_some_and(|pages| pages.by_unit.contains_key(&id))
     }
 
+    /// Only explicitly reported inspection issues. A recovered syntax
+    /// diagnostic stays on its wire node and in the aggregate summary.
     pub fn unit_error(&self, id: SubUnitId) -> Option<&InspectMessage> {
-        self.unit_pages.as_ref()?.by_unit.get(&id)?.as_ref()
+        match self.unit_pages.as_ref()?.by_unit.get(&id)? {
+            UnitOutcome::Reported(issue) => Some(issue),
+            UnitOutcome::Complete | UnitOutcome::SyntaxFailure => None,
+        }
     }
 
     /// Build a candidate off the UI thread. A failed join leaves the original
@@ -324,18 +329,14 @@ impl InspectView {
             record: self.inspection_summary().decode,
             by_unit: Default::default(),
         });
-        // A recovered child can have a wire diagnostic without a backend
-        // message. Preserve that failure across later page replacements.
-        let issue = if detail.error_message.is_none()
-            && detail.inspection_summary().decode == DecodeState::Failed
-        {
-            Some(InspectMessage::Invalid(
-                "An embedded syntax field failed to parse".into(),
-            ))
-        } else {
-            detail.error_message
+        let outcome = match detail.error_message {
+            Some(issue) => UnitOutcome::Reported(issue),
+            None if detail.inspection_summary().decode == DecodeState::Failed => {
+                UnitOutcome::SyntaxFailure
+            }
+            None => UnitOutcome::Complete,
         };
-        pages.by_unit.insert(region.unit, issue);
+        pages.by_unit.insert(region.unit, outcome);
         Ok(next)
     }
 }

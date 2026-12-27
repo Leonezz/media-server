@@ -1,8 +1,8 @@
 //! Only paths, typed scalars and coordinates cross the report boundary.
 //! Free text, diagnostic messages and media buffers stay in the session.
 use analyzer_core::{
-    AnalysisSession, ByteBacking, EntityAnchor, EvidenceFields, FieldExplanation, FrameId,
-    InspectMessage, InspectView, LineageNode,
+    AnalysisSession, ByteBacking, CoverageSummary, DecodeState, EntityAnchor, EvidenceFields,
+    FieldExplanation, FrameId, InspectMessage, InspectView, LineageNode,
 };
 use serde_json::{Value, json};
 use wire_codec::{
@@ -126,8 +126,11 @@ impl<'a> Output<'a> {
         let id = self.trees.len();
         // A decoded attachment has its own grammar and failure domain.
         // Only the enclosing view can explain its own failed wire root.
-        let summary = context.map(|(view, _)| view.inspection_summary());
-        let coverage = summary.map_or_else(|| tree.coverage(), |s| s.coverage);
+        let summary = context.map_or_else(
+            || CoverageSummary::for_tree(tree, None),
+            |(view, _)| view.inspection_summary(),
+        );
+        let coverage = summary.coverage;
         let diagnostics = tree
             .diagnostics
             .iter()
@@ -140,22 +143,7 @@ impl<'a> Output<'a> {
             "omitted_entries":coverage.omitted_entries,"budget_exhausted":coverage.budget_exhausted,
             "root_ok":coverage.root_ok,"diagnostics":diagnostics,"diagnostic_count":tree.diagnostics.len(),
             "ebsp_escapes":tree.ebsp_escapes}));
-        let unsupported =
-            summary.is_some_and(|s| s.decode == analyzer_core::DecodeState::Unsupported);
-        let diagnostic = if coverage.budget_exhausted {
-            Some("budget_exceeded")
-        } else if !unsupported && (!coverage.root_ok || !tree.diagnostics.is_empty()) {
-            Some("syntax_diagnostic")
-        } else if coverage.opaque_ranges > 0 {
-            Some("opaque_payload")
-        } else if coverage.omitted_ranges > 0 {
-            Some("omitted_ranges")
-        } else {
-            None
-        };
-        if let Some(code) = diagnostic {
-            self.report.partial(json!({"code":code, "tree":id}));
-        }
+        report_coverage(&mut self.report, id, summary);
         let target = focus.and_then(|pos| match tree.node_at_bit(pos) {
             BitHit::Node(id) => Some(id),
             BitHit::EmulationPreventionByte { enclosing_node, .. } => enclosing_node,
@@ -341,4 +329,46 @@ fn explanation(reading: FieldExplanation) -> Value {
         "quantity":semantics.quantity.map(|q|format!("{q:?}")),
         "citation_policy":format!("{:?}",semantics.citation_policy),
         "table":semantics.values.map(|t|t.name),"value":value,"sources":sources})
+}
+
+fn report_coverage(report: &mut Report, id: usize, summary: CoverageSummary) {
+    let CoverageSummary { coverage, decode } = summary;
+    if coverage.budget_exhausted {
+        report.partial(json!({"code":"budget_exceeded","tree":id}));
+    }
+    // Output truncation and a syntax failure can occur in the same tree.
+    if decode == DecodeState::Failed {
+        report.partial(json!({"code":"syntax_diagnostic","tree":id}));
+    } else if !coverage.budget_exhausted && coverage.is_partial() {
+        let code = if coverage.opaque_ranges > 0 {
+            "opaque_payload"
+        } else {
+            "omitted_ranges"
+        };
+        report.partial(json!({"code":code,"tree":id}));
+    }
+}
+
+#[test]
+fn budget_and_recovered_damage_are_independent_report_facts() {
+    for decode in [
+        DecodeState::Ok,
+        DecodeState::Unsupported,
+        DecodeState::Failed,
+    ] {
+        let mut report = Report::new("inspect", None, Value::Null, Value::Null);
+        let coverage = wire_codec::Coverage {
+            root_ok: true,
+            budget_exhausted: true,
+            ..Default::default()
+        };
+        report_coverage(&mut report, 7, CoverageSummary { coverage, decode });
+        let mut expected = vec![json!({"code":"budget_exceeded","tree":7})];
+        if decode == DecodeState::Failed {
+            expected.push(json!({"code":"syntax_diagnostic","tree":7}));
+        }
+        assert_eq!(report.diagnostics, expected);
+        assert_eq!(report.status, "partial");
+        assert_eq!(report.coverage["complete"], false);
+    }
 }

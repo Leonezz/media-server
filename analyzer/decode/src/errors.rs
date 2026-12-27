@@ -597,16 +597,7 @@ impl Diagnostic for AudioIssue {
             Self::ObjectType(source) => source.diagnostic_or("aac.object_type"),
             Self::OpusPacket(source) => source.diagnostic_or("opus.packet"),
             Self::OpusHeader(source) => source.diagnostic_or("opus.header"),
-            Self::AacInit(source) => source.diagnostic_or("aac.decoder"),
-            // Tool names are internal. Keep the reviewed code and bit position
-            // for every presentation of this failure, including replay errors.
-            Self::AacBackend(source) => match find_source::<codec_aac::decode::DecodeError>(source)
-            {
-                Some(codec_aac::decode::DecodeError::Unsupported { bit, .. }) => {
-                    reason!("aac.unsupported_tool", bit = *bit)
-                }
-                _ => source.diagnostic_or("aac.decoder"),
-            },
+            Self::AacInit(source) | Self::AacBackend(source) => source.diagnostic_or("aac.decoder"),
             Self::OpusBackend(source) => source.diagnostic_or("opus.decoder"),
         })
     }
@@ -821,7 +812,14 @@ mod tests {
 
     #[test]
     fn audio_inspection_uses_reviewed_summaries_and_preserves_categories() {
-        use codec_aac::{decode::DecodeError as Aac, raw_data_block::LcConfigError};
+        use codec_aac::{
+            decode::{DecodeError as Aac, Decoder},
+            mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
+        };
+        let main = AudioSpecificConfig::parse(&[0x09, 0x90]).unwrap();
+        let Err(config_error @ Aac::Config(_)) = Decoder::try_new(&main) else {
+            panic!("AAC Main must report its unsupported core");
+        };
         use codec_ac3::{Ac3Error, Eac3Feature};
         for (issue, code) in [
             (
@@ -831,14 +829,9 @@ mod tests {
                 }),
                 "aac.unsupported_tool",
             ),
+            (AudioIssue::from(config_error), "aac.lc_profile"),
             (
-                AudioIssue::from(Aac::Config(LcConfigError::Channels(9))),
-                "aac.lc_channels",
-            ),
-            (
-                AudioIssue::from(Ac3Error::UnsupportedEac3(
-                    Eac3Feature::AdaptiveHybridTransform,
-                )),
+                AudioIssue::from(Ac3Error::UnsupportedEac3(Eac3Feature::DependentSubstream)),
                 "eac3.unsupported_tool",
             ),
         ] {
@@ -862,6 +855,37 @@ mod tests {
             crc.inspection_message(),
             InspectMessage::Invalid(_)
         ));
+    }
+
+    #[test]
+    fn aac_tool_names_stay_in_the_typed_source_even_with_nested_diagnostics() {
+        use codec_aac::decode::DecodeError as Aac;
+        let unsupported = || Aac::Unsupported {
+            tool: "private-feature",
+            bit: 27,
+        };
+        let error = unsupported();
+        let context = frame!("aac.decode", rate_hz = 48000u32, channels = 2usize)
+            .with_reason(error.diagnostic());
+        for issue in [
+            AudioIssue::from(unsupported()),
+            AudioIssue::AacBackend(ContextError::with_frame(error, context)),
+        ] {
+            let failure = issue.inspection(FrameId(1));
+            let report = DiagnosticReport::capture(&failure);
+            assert_eq!(
+                report.reason(),
+                Some(&reason!("aac.unsupported_tool", bit = 27usize))
+            );
+            assert!(!format!("{report} {report:?}").contains("private-feature"));
+            assert!(matches!(
+                find_source::<Aac>(&failure),
+                Some(Aac::Unsupported {
+                    tool: "private-feature",
+                    bit: 27
+                })
+            ));
+        }
     }
 
     #[test]

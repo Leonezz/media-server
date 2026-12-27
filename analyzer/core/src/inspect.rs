@@ -67,7 +67,16 @@ pub struct InspectView {
 #[derive(Debug, Clone)]
 struct UnitPages {
     record: DecodeState,
-    by_unit: std::collections::HashMap<crate::SubUnitId, Option<InspectMessage>>,
+    by_unit: std::collections::HashMap<crate::SubUnitId, UnitOutcome>,
+}
+
+// A recovered wire error still affects the record summary, but it is
+// not a decoder verdict on the whole unit. Only the backend can give one.
+#[derive(Debug, Clone)]
+enum UnitOutcome {
+    Complete,
+    SyntaxFailure,
+    Reported(InspectMessage),
 }
 
 /// Inspect a specific [`LineageNode`] from a [`crate::lineage::LineageStack`], preserving outer
@@ -350,7 +359,7 @@ impl DecodeState {
     fn resolve<'a>(
         record: Option<&InspectMessage>,
         inferred: Self,
-        pages: impl Iterator<Item = &'a InspectMessage>,
+        pages: impl Iterator<Item = &'a UnitOutcome>,
     ) -> Self {
         let mut state = match record {
             Some(InspectMessage::Invalid(_)) => Self::Failed,
@@ -362,8 +371,13 @@ impl DecodeState {
         }
         for issue in pages {
             match issue {
-                InspectMessage::Invalid(_) => return Self::Failed,
-                InspectMessage::Unsupported { .. } => state = Self::Unsupported,
+                UnitOutcome::Complete => {}
+                UnitOutcome::SyntaxFailure | UnitOutcome::Reported(InspectMessage::Invalid(_)) => {
+                    return Self::Failed;
+                }
+                UnitOutcome::Reported(InspectMessage::Unsupported { .. }) => {
+                    state = Self::Unsupported
+                }
             }
         }
         state
@@ -388,11 +402,10 @@ impl CoverageSummary {
         summary.coverage.is_partial().then_some(summary)
     }
 
-    fn for_tree(tree: &SyntaxTree, error: Option<&str>) -> Self {
+    /// Classify a standalone tree, including complete trees and decoded attachments.
+    pub fn for_tree(tree: &SyntaxTree, error: Option<&str>) -> Self {
         let coverage = tree.coverage();
-        let failed = !coverage.root_ok
-            || error.is_some()
-            || (!coverage.budget_exhausted && !tree.diagnostics.is_empty());
+        let failed = !coverage.root_ok || error.is_some() || tree.has_non_budget_diagnostics();
         Self {
             coverage,
             decode: if failed {
@@ -454,7 +467,7 @@ impl InspectView {
         let units = self
             .unit_pages
             .iter()
-            .flat_map(|pages| pages.by_unit.values().flatten());
+            .flat_map(|pages| pages.by_unit.values());
         summary.decode = DecodeState::resolve(self.error_message.as_ref(), inferred, units);
         summary
     }
@@ -805,7 +818,7 @@ mod tests {
             transport: None,
             unit_pages: Some(UnitPages {
                 record: DecodeState::Ok,
-                by_unit: [(unit, Some(issue))].into(),
+                by_unit: [(unit, UnitOutcome::Reported(issue))].into(),
             }),
             blocked_ranges: Default::default(),
         };
@@ -816,6 +829,35 @@ mod tests {
         view.tree.nodes[0].status = wire_codec::NodeStatus::Ok;
         view.unit_pages.as_mut().unwrap().record = DecodeState::Failed;
         assert_eq!(state(&view), DecodeState::Failed);
+        let pages = view.unit_pages.as_mut().unwrap();
+        pages.record = DecodeState::Ok;
+        pages.by_unit.insert(unit, UnitOutcome::SyntaxFailure);
+        assert!(view.unit_loaded(unit));
+        assert!(view.unit_error(unit).is_none());
+        assert_eq!(state(&view), DecodeState::Failed);
+        view.unit_pages
+            .as_mut()
+            .unwrap()
+            .by_unit
+            .insert(unit, UnitOutcome::Complete);
+        assert_eq!(state(&view), DecodeState::Ok);
+    }
+
+    #[test]
+    fn output_limits_do_not_hide_diagnostics_on_a_recovered_root() {
+        let mut tree = Raw::inspect_bytes(Bytes::from_static(&[0])).tree;
+        tree.output_budget_exhausted = true;
+        let state = |tree: &SyntaxTree| CoverageSummary::new(tree, None).unwrap().decode;
+        assert_eq!(state(&tree), DecodeState::Ok);
+        let root = tree.root().unwrap();
+        tree.diagnostics.push(wire_codec::SyntaxDiagnostic::error(
+            root.id,
+            root.span,
+            "inspection output budget exhausted".into(),
+        ));
+        assert_eq!(state(&tree), DecodeState::Failed);
+        tree.diagnostics[0].message.clear();
+        assert_eq!(state(&tree), DecodeState::Failed);
     }
 
     #[test]
@@ -858,9 +900,10 @@ mod tests {
             summary: "tool".into(),
             cause: reason!("test.unsupported"),
         };
-        let invalid = InspectMessage::Invalid("invalid".into());
+        let invalid = UnitOutcome::Reported(InspectMessage::Invalid("invalid".into()));
+        let limited = UnitOutcome::Reported(unsupported.clone());
         assert_eq!(
-            DecodeState::resolve(None, DecodeState::Ok, [&unsupported].into_iter()),
+            DecodeState::resolve(None, DecodeState::Ok, [&limited].into_iter()),
             DecodeState::Unsupported
         );
         // The wire reader also sets an unsupported unit's own root to
@@ -870,7 +913,7 @@ mod tests {
             DecodeState::Unsupported
         );
         assert_eq!(
-            DecodeState::resolve(None, DecodeState::Failed, [&unsupported].into_iter()),
+            DecodeState::resolve(None, DecodeState::Failed, [&limited].into_iter()),
             DecodeState::Failed
         );
         assert_eq!(
@@ -881,7 +924,12 @@ mod tests {
             ),
             DecodeState::Failed
         );
-        for messages in [[&invalid, &unsupported], [&unsupported, &invalid]] {
+        for messages in [
+            [&invalid, &limited],
+            [&limited, &invalid],
+            [&UnitOutcome::SyntaxFailure, &limited],
+            [&limited, &UnitOutcome::SyntaxFailure],
+        ] {
             assert_eq!(
                 DecodeState::resolve(None, DecodeState::Ok, messages.into_iter()),
                 DecodeState::Failed

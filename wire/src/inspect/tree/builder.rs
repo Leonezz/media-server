@@ -285,11 +285,9 @@ impl SyntaxTreeBuilder {
         {
             return;
         }
-        self.tree.diagnostics.push(SyntaxDiagnostic {
-            node_id,
-            span,
-            message,
-        });
+        self.tree
+            .diagnostics
+            .push(SyntaxDiagnostic::error(node_id, span, message));
     }
 
     #[inline]
@@ -581,11 +579,9 @@ impl SyntaxTreeBuilder {
         // A mounted subtree may already have reported its own exhaustion.
         self.tree.output_budget_exhausted |= self.omitted;
         if self.omitted && !self.tree.has_budget_diagnostic() {
-            self.tree.diagnostics.push(SyntaxDiagnostic {
-                node_id: NodeId(0),
-                span: BitSpan::empty(end, BitOrder::Msb0),
-                message: super::BUDGET_EXHAUSTED_MESSAGE.into(),
-            });
+            self.tree
+                .diagnostics
+                .push(SyntaxDiagnostic::budget_notice(end));
         }
         InspectReport {
             parsed,
@@ -786,7 +782,7 @@ mod tests {
             .tree
             .diagnostics
             .iter()
-            .filter(|d| d.message == super::super::BUDGET_EXHAUSTED_MESSAGE)
+            .filter(|d| d.is_budget_notice())
             .count();
         assert_eq!(budget_diags, 1);
     }

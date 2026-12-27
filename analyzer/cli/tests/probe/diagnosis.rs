@@ -281,7 +281,11 @@ fn doctor_retains_the_preroll_record_for_invalid_and_unsupported_audio() {
             diagnostics.iter().any(|d| d["code"] == "corrupted"),
             cause.is_none()
         );
-        assert!(diagnostics.iter().any(|d| d["code"] == "syntax_diagnostic"));
+        assert_eq!(
+            diagnostics.iter().any(|d| d["code"] == "syntax_diagnostic"),
+            cause.is_none(),
+            "{detail}"
+        );
     }
 }
 

@@ -209,6 +209,13 @@ pub struct SyntaxDiagnostic {
     pub node_id: NodeId,
     pub span: BitSpan,
     pub message: String,
+    kind: DiagnosticKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagnosticKind {
+    Error,
+    OutputBudget,
 }
 
 /// Result of reverse hit-testing a physical [`BitPos`] inside a [`SyntaxTree`].
@@ -238,6 +245,32 @@ pub struct SyntaxAttachment {
 
 /// Diagnostic message recorded once on the root when output hits a safety budget.
 pub(crate) const BUDGET_EXHAUSTED_MESSAGE: &str = "inspection output budget exhausted";
+
+impl SyntaxDiagnostic {
+    /// An input or inspection error, even if its text matches a fixed notice.
+    pub fn error(node_id: NodeId, span: BitSpan, message: String) -> Self {
+        Self {
+            node_id,
+            span,
+            message,
+            kind: DiagnosticKind::Error,
+        }
+    }
+
+    fn budget_notice(end: BitPos) -> Self {
+        Self {
+            node_id: NodeId(0),
+            span: BitSpan::empty(end, BitOrder::Msb0),
+            message: BUDGET_EXHAUSTED_MESSAGE.into(),
+            kind: DiagnosticKind::OutputBudget,
+        }
+    }
+
+    /// Redaction and localization must not change diagnostic classification.
+    pub fn is_budget_notice(&self) -> bool {
+        self.kind == DiagnosticKind::OutputBudget
+    }
+}
 
 /// Facts about how much of the decoded input a [`SyntaxTree`] currently shows.
 ///
@@ -331,10 +364,16 @@ impl SyntaxTree {
         }
     }
 
+    /// Other diagnostics can coexist with a budget notice, including a
+    /// failed partition mount on an otherwise successful root.
+    pub fn has_non_budget_diagnostics(&self) -> bool {
+        self.diagnostics.iter().any(|d| !d.is_budget_notice())
+    }
+
     pub(crate) fn has_budget_diagnostic(&self) -> bool {
         self.diagnostics
             .iter()
-            .any(|d| d.message == BUDGET_EXHAUSTED_MESSAGE)
+            .any(SyntaxDiagnostic::is_budget_notice)
     }
 
     /// Total number of repeated table entries covered by unexpanded omitted ranges.
