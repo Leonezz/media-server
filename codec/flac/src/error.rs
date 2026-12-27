@@ -10,6 +10,32 @@ pub enum FlacError {
     #[context]
     #[error("failed to read FLAC Vorbis comment")]
     ReadComment,
+    #[error("invalid FLAC picture media type")]
+    PictureMedia,
+    #[error("invalid FLAC picture description")]
+    PictureDescription(#[source] std::str::Utf8Error),
+    #[error("FLAC picture URI contains invalid bytes")]
+    PictureUri,
+    #[error("nonzero reserved FLAC cuesheet data")]
+    CueReserved,
+    #[error("invalid FLAC cuesheet catalog number")]
+    CueCatalog,
+    #[error("FLAC CD lead-in is too short ({0} samples)")]
+    CueLeadIn(u64),
+    #[error("invalid FLAC cuesheet track count {0}")]
+    CueTrackCount(u8),
+    #[error("FLAC CD offset {0} is not sector aligned")]
+    CueOffset(u64),
+    #[error("invalid FLAC cuesheet track number {0}")]
+    CueTrackNumber(u8),
+    #[error("duplicate FLAC cuesheet track number {0}")]
+    CueTrackDuplicate(u8),
+    #[error("invalid FLAC cuesheet ISRC")]
+    CueIsrc,
+    #[error("invalid FLAC index count {count} in track {track}")]
+    CueIndexCount { track: u8, count: u8 },
+    #[error("invalid FLAC cue index number {0}")]
+    CueIndexNumber(u8),
     #[error("invalid FLAC comment ({bytes} bytes): {issue}")]
     Comment {
         bytes: usize,
@@ -115,6 +141,19 @@ impl Diagnostic for FlacError {
         Some(match *self {
             Self::Wire(ref err) => return err.diagnostic(),
             Self::ReadComment(ref err) => return err.diagnostic(),
+            Self::PictureMedia => reason!("flac.picture_media"),
+            Self::PictureDescription(_) => reason!("flac.picture_description"),
+            Self::PictureUri => reason!("flac.picture_uri"),
+            Self::CueReserved => reason!("flac.cue_reserved"),
+            Self::CueCatalog => reason!("flac.cue_catalog"),
+            Self::CueLeadIn(samples) => reason!("flac.cue_lead_in", samples),
+            Self::CueTrackCount(count) => reason!("flac.cue_track_count", count),
+            Self::CueOffset(samples) => reason!("flac.cue_offset", samples),
+            Self::CueTrackNumber(number) => reason!("flac.cue_track_number", number),
+            Self::CueTrackDuplicate(number) => reason!("flac.cue_track_duplicate", number),
+            Self::CueIsrc => reason!("flac.cue_isrc"),
+            Self::CueIndexCount { track, count } => reason!("flac.cue_index_count", track, count),
+            Self::CueIndexNumber(number) => reason!("flac.cue_index_number", number),
             Self::Comment { issue, bytes } => {
                 let code = match issue {
                     CommentIssue::EmptyField => "flac.empty_field",
