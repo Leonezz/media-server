@@ -17,8 +17,8 @@ use server_utils::auth::{
     AdmissionService, AuthCredential, AuthProtocol, PublishIntent, RequestMeta, authorize,
 };
 use sip_formats::{
-    CatalogItem, GbDeviceId, GbMediaTransport, GbPtzCommand, SipFrameStatus, SipMessage,
-    extract_sip_frame,
+    CatalogItem, GbDeviceId, GbMediaTransport, GbPtzCommand, SipFrameStatus, SipKeepAlive,
+    SipMessage, extract_sip_frame,
 };
 use sip_proto::{
     Gb28181ServerEngine, Gb28181ServerEngineConfig, Gb28181ServerEvent, OutboundSipMessage,
@@ -352,6 +352,17 @@ type CatalogWaiterMap = HashMap<
         oneshot::Sender<Gb28181ServerResult<Vec<CatalogItem>>>,
     ),
 >;
+
+// Dropping a reply would make a registration transition look like a stopped driver.
+fn fail_catalog_queries(
+    waiters: &mut CatalogWaiterMap,
+    device_id: &GbDeviceId,
+    error: fn() -> Gb28181ServerError,
+) {
+    for (_, (_, reply)) in waiters.extract_if(|(id, _), _| id == device_id) {
+        let _ = reply.send(Err(error()));
+    }
+}
 
 pub struct PreparedGb28181Server {
     tcp_listener: TcpListener,
@@ -847,7 +858,9 @@ impl SipRuntime {
                             "gb28181.device_expired"
                         );
                     }
-                    catalog_waiters.retain(|(id, _), _| *id != device_id);
+                    fail_catalog_queries(catalog_waiters, &device_id, || {
+                        Gb28181ServerError::DeviceExpired
+                    });
                     tracing::info!(%device_id, "GB/T 28181 device registration expired");
                 }
                 Gb28181ServerEvent::DeviceUnregistered { device_id } => {
@@ -859,7 +872,9 @@ impl SipRuntime {
                             "gb28181.device_unregistered"
                         );
                     }
-                    catalog_waiters.retain(|(id, _), _| *id != device_id);
+                    fail_catalog_queries(catalog_waiters, &device_id, || {
+                        Gb28181ServerError::DeviceUnregistered
+                    });
                     tracing::info!(%device_id, "GB/T 28181 device unregistered");
                 }
                 _ => {}
@@ -1493,6 +1508,15 @@ async fn run_tcp_sip_conn(
                     loop {
                         match extract_sip_frame(&read_buf) {
                             Ok(SipFrameStatus::NeedMoreData) => break,
+                            Ok(SipFrameStatus::KeepAlive(signal)) => {
+                                bytes::Buf::advance(&mut read_buf, signal.as_bytes().len());
+                                if signal == SipKeepAlive::Ping && !matches!(
+                                    tokio::time::timeout_at(deadline, stream.write_all(SipKeepAlive::Pong.as_bytes())).await,
+                                    Ok(Ok(()))
+                                ) {
+                                    return;
+                                }
+                            }
                             Ok(SipFrameStatus::Frame { len }) => {
                                 let frame = read_buf.split_to(len);
                                 if let Ok(text) = std::str::from_utf8(&frame)
@@ -1542,8 +1566,22 @@ mod tcp_peer_tests {
         .await;
         assert_eq!(waiters.len(), 1);
         assert!(waiters.contains_key(&(active, 1)));
-        assert!(rx_expired.await.is_err());
-        assert!(rx_removed.await.is_err());
+        let expired = rx_expired
+            .await
+            .expect("expiration must reply to the query")
+            .unwrap_err();
+        let removed = rx_removed
+            .await
+            .expect("unregistration must reply to the query")
+            .unwrap_err();
+        assert_eq!(
+            expired.diagnostic().unwrap().code(),
+            "gb28181.device_expired"
+        );
+        assert_eq!(
+            removed.diagnostic().unwrap().code(),
+            "gb28181.device_unregistered"
+        );
         assert_eq!(
             rx_active.try_recv().unwrap_err(),
             oneshot::error::TryRecvError::Empty
@@ -1558,6 +1596,84 @@ mod tcp_peer_tests {
             kinds,
             ["gb28181.device_unregistered", "gb28181.device_expired"]
         );
+    }
+
+    #[tokio::test]
+    async fn losing_registration_finishes_all_queries_without_closing_control() {
+        let (tx, mut commands) = mpsc::channel(2);
+        let control = Gb28181ControlHandle { tx };
+        let device = GbDeviceId::try_new("34020000001180000001").unwrap();
+        let client = async {
+            let (first, second) = tokio::join!(
+                control.query_catalog(device.clone()),
+                control.query_catalog(device.clone())
+            );
+            for result in [first, second] {
+                assert!(matches!(
+                    result,
+                    Err(Gb28181ServerError::DeviceUnregistered)
+                ));
+            }
+            assert!(control.list_devices().await.unwrap().is_empty());
+        };
+        let driver = async {
+            let mut waiters = CatalogWaiterMap::new();
+            for sn in [1, 2] {
+                let Some(ControlCommand::QueryCatalog { device_id, reply }) = commands.recv().await
+                else {
+                    panic!("expected a catalog query");
+                };
+                waiters.insert((device_id, sn), (Instant::now() + COMMAND_TIMEOUT, reply));
+            }
+            SipRuntime::settle_sip_events(
+                [Gb28181ServerEvent::DeviceUnregistered {
+                    device_id: device.clone(),
+                }],
+                &observability::EventSink::default(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &mut waiters,
+            )
+            .await;
+            assert!(waiters.is_empty());
+            let Some(ControlCommand::ListDevices(reply)) = commands.recv().await else {
+                panic!("control should still accept commands");
+            };
+            reply.send(Vec::new()).unwrap();
+        };
+        tokio::join!(client, driver);
+    }
+
+    #[tokio::test]
+    async fn tcp_sip_answers_split_ping_and_delivers_only_the_following_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let (in_tx, mut messages) = mpsc::channel(2);
+        let (out_tx, out_rx) = mpsc::channel(1);
+        let id = TcpIdentity {
+            peer,
+            sender: out_tx.downgrade(),
+        };
+        let driver = tokio::spawn(async move {
+            run_tcp_sip_conn(stream, &id, in_tx, out_rx).await;
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            client.write_all(b"\r\n").await.unwrap();
+            client.write_all(b"\r\nOPTIONS sip:a@127.0.0.1 SIP/2.0\r\nCall-ID: c1\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            let mut pong = [0; 2];
+            client.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"\r\n");
+            let TcpEvent::Message(from, msg) = messages.recv().await.unwrap() else { panic!("expected SIP message") };
+            assert!(from.matches(&out_tx));
+            assert_eq!(from.peer, peer);
+            assert_eq!(msg.header("Call-ID"), Some("c1"));
+            assert!(messages.try_recv().is_err());
+            drop(out_tx);
+            driver.await.unwrap();
+        }).await.unwrap();
     }
 
     #[test]

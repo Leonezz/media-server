@@ -12,7 +12,7 @@ pub use id::{GbDeviceId, SipUri};
 pub use manscdp::{CatalogItem, MANSCDP_MAX_DEPTH, ManscdpMessage};
 pub use message::{
     MAX_SIP_CONTENT_LENGTH, MAX_SIP_HEADER_BYTES, MAX_SIP_HEADERS, SipAddress, SipAuthHeader,
-    SipCSeq, SipFrameStatus, SipHeader, SipMessage, SipMethod, SipStartLine, SipVia,
+    SipCSeq, SipFrameStatus, SipHeader, SipKeepAlive, SipMessage, SipMethod, SipStartLine, SipVia,
     extract_sip_frame,
 };
 pub use ptz::{GbPtzAction, GbPtzCommand, PTZ_CMD_LEN, PTZ_SYNC_BYTE, ptz_checksum};
@@ -50,6 +50,40 @@ mod tests {
         let uri = SipUri::parse("sip:admin:hunter2@192.168.1.10:5060?token=xyz").unwrap();
         assert!(!format!("{uri:?}").contains("hunter2"));
         assert!(!format!("{uri:?}").contains("xyz"));
+    }
+
+    #[test]
+    fn tcp_keepalives_are_outside_sip_framing() {
+        let ping = b"\r\n\r\n";
+        for split in 0..ping.len() {
+            assert_eq!(
+                extract_sip_frame(&ping[..split]).unwrap(),
+                SipFrameStatus::NeedMoreData
+            );
+        }
+        assert_eq!(
+            extract_sip_frame(ping).unwrap(),
+            SipFrameStatus::KeepAlive(SipKeepAlive::Ping)
+        );
+        let mut input =
+            b"\r\n\r\n\r\nSIP/2.0 200 OK\r\nContent-Length: 4\r\n\r\n\r\n\r\n".as_slice();
+        for expected in [SipKeepAlive::Ping, SipKeepAlive::Pong] {
+            assert_eq!(
+                extract_sip_frame(input).unwrap(),
+                SipFrameStatus::KeepAlive(expected)
+            );
+            input = &input[expected.as_bytes().len()..];
+        }
+        assert_eq!(
+            extract_sip_frame(input).unwrap(),
+            SipFrameStatus::Frame { len: input.len() }
+        );
+        assert!(matches!(
+            extract_sip_frame(b"SIP/2.0 200 OK\r\n\r\n"),
+            Err(SipFormatError::MissingHeader {
+                header: "Content-Length"
+            })
+        ));
     }
 
     #[test]

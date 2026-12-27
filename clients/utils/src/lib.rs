@@ -3,6 +3,7 @@ pub mod dial;
 #[cfg(feature = "dtls")]
 pub mod dtls;
 pub mod errors;
+pub mod host;
 pub mod http;
 #[cfg(feature = "media-sink")]
 pub mod sink;

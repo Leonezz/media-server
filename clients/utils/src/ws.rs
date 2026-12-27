@@ -234,7 +234,7 @@ impl WsClientConnection {
                 "WebSocket credentials require wss".into(),
             ));
         }
-        let host = crate::dial::url_dial_host(url)
+        let host = crate::host::url_dial_host(url)
             .ok_or_else(|| ClientUtilsError::InvalidUrl("missing host".into()))?;
         let target = validate_ws_request_target(url)?;
         let host_hdr = format_host_header(url)?;
@@ -457,7 +457,7 @@ mod tests {
     #[test]
     fn ipv6_socket_and_host_header_use_correct_syntax() {
         let url = Url::parse("wss://[2001:db8::1]:8443/live").unwrap();
-        assert_eq!(crate::dial::url_dial_host(&url), Some("2001:db8::1"));
+        assert_eq!(crate::host::url_dial_host(&url), Some("2001:db8::1"));
         assert_eq!(format_host_header(&url).unwrap(), "[2001:db8::1]:8443");
     }
 

@@ -66,7 +66,7 @@ impl HttpEndpoint {
                 )));
             }
         };
-        let host = crate::dial::url_dial_host(url)
+        let host = crate::host::url_dial_host(url)
             .ok_or_else(|| ClientUtilsError::InvalidUrl("URL missing host".into()))?
             .to_owned();
         let host_for_header = &url[url::Position::BeforeHost..url::Position::AfterHost];
