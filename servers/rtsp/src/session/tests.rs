@@ -1255,6 +1255,15 @@ async fn describe_preserves_pipelined_control_in_request_order() {
 
 #[tokio::test(start_paused = true)]
 async fn describe_holds_one_source_through_play_and_cannot_renew_its_grant() {
+    assert_playback_source_lifetime(false).await;
+}
+
+#[tokio::test]
+async fn multicast_play_retains_the_describe_source_until_teardown() {
+    assert_playback_source_lifetime(true).await;
+}
+
+async fn assert_playback_source_lifetime(multicast: bool) {
     use server_utils::{
         auth::{AuthFuture, AuthRequest, Authenticator, Identity, RequireIdentity},
         playback::{Playback, SourceLease, SourceProvider, SourceReply},
@@ -1318,15 +1327,39 @@ async fn describe_holds_one_source_through_play_and_cannot_renew_its_grant() {
     );
     session.cleanup_stream_role().await.unwrap();
     assert_eq!(slot.available_permits(), 1);
-    start_player(&mut session, PLAY_TRANSPORT).await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let registry = if multicast {
+        let cfg = crate::multicast::RtspMulticastConfig::try_new(
+            "239.255.92.1".parse().unwrap(),
+            1.try_into().unwrap(),
+            26400,
+            1,
+            std::net::Ipv4Addr::LOCALHOST,
+            true,
+        )
+        .unwrap();
+        let registry = crate::multicast::MulticastRegistry::new(cfg, center.clone(), stop.clone());
+        session = session.with_multicast(registry.clone());
+        start_player(&mut session, "RTP/AVP;multicast").await;
+        Some(registry)
+    } else {
+        start_player(&mut session, PLAY_TRANSPORT).await;
+        None
+    };
     assert_eq!(session.expires_at, Some(deadline));
     assert_eq!(slot.available_permits(), 0);
-    assert_eq!(
-        center.describe(&test_id()).await.unwrap().subscriber_count,
-        1
-    );
+    if !multicast {
+        assert_eq!(
+            center.describe(&test_id()).await.unwrap().subscriber_count,
+            1
+        );
+    }
     session.cleanup_stream_role().await.unwrap();
     assert_eq!(slot.available_permits(), 1);
+    stop.cancel();
+    if let Some(registry) = registry {
+        registry.drain().await;
+    }
     publisher.close().await.unwrap();
 }
 

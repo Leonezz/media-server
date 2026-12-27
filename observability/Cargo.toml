@@ -48,6 +48,8 @@ otlp = [
     "enabled",
     "otlp-config",
     "dep:async-trait",
+    "tokio/net",
+    "tokio/macros",
     "dep:opentelemetry-http",
     "dep:opentelemetry-proto",
     "dep:prost",

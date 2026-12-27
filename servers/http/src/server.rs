@@ -312,6 +312,8 @@ pub struct HttpServer {
     tls: Option<ServerTlsAcceptor>,
     capacity: Capacity,
     owns_packager_shutdown: bool,
+    /// Only a standalone listener owns its discovery snapshot.
+    local_discovery: Option<watch::Sender<ServerProtocolsInfo>>,
 }
 
 impl HttpServer {
@@ -326,11 +328,13 @@ impl HttpServer {
         auth: AdmissionService,
     ) -> std::io::Result<Self> {
         auth.check_listener(listener.local_addr()?.ip())?;
-        let protocols_info = ServerProtocolsInfo::from_http_port(listener.local_addr()?.port());
+        let (local_discovery, protocols_info) = watch::channel(
+            ServerProtocolsInfo::from_http_port(listener.local_addr()?.port()),
+        );
         Ok(Self {
             listener,
             context: HttpServerContext {
-                protocols_info: watch::channel(protocols_info).1,
+                protocols_info,
                 moq_cert_hashes_getter: None,
                 relays: None,
                 playback: Default::default(),
@@ -347,10 +351,18 @@ impl HttpServer {
             tls: None,
             capacity: Self::default_capacity(),
             owns_packager_shutdown: true,
+            local_discovery: Some(local_discovery),
         })
     }
 
     pub fn with_tls(mut self, tls: ServerTlsAcceptor) -> Self {
+        if let Some(local) = &self.local_discovery {
+            local.send_modify(|info| {
+                if info.http.enabled {
+                    info.https = std::mem::take(&mut info.http);
+                }
+            });
+        }
         self.tls = Some(tls);
         self
     }
@@ -433,6 +445,7 @@ impl HttpServer {
         mut self,
         protocols_info: watch::Receiver<ServerProtocolsInfo>,
     ) -> Self {
+        self.local_discovery = None;
         self.context.protocols_info = protocols_info;
         self
     }
@@ -749,7 +762,7 @@ impl HttpServer {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Ok(()),
-            published = discovery.wait_for(|info| info.http.enabled || info.https.enabled) => drop(published?),
+            published = discovery.wait_for(ServerProtocolsInfo::has_http_media) => drop(published?),
         }
         drop(discovery);
         let shutdown_bridge = owns_packager_shutdown.then(|| {

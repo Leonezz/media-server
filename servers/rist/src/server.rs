@@ -670,9 +670,11 @@ async fn run_ingest_session(
         obs_hub.as_ref(),
         &session_id,
         peer_rtp,
+        &publication.key().stream_id,
         profile_label(config.profile),
         "publish",
     );
+    obs.bind_publication(publication.id());
     let mut cfg = RistSessionConfig::new(config.profile, 0x5249_5354);
     cfg.virt_dst_port = config.virt_dst_port;
     cfg.buffer_ms = config.buffer_ms;
@@ -804,6 +806,8 @@ async fn run_ingest_session(
             }
         }
     }
+    obs.sync_engine_counters(engine.rexmit_packets, engine.repaired_packets);
+    obs.close("ended");
     if let Err(err) = publication.close().await
         && tracing::enabled!(tracing::Level::DEBUG)
     {
@@ -889,6 +893,7 @@ async fn run_egress_session(
         obs_hub.as_ref(),
         &session_id,
         peer_rtp,
+        &intent.stream,
         profile_label(config.profile),
         "play",
     );
@@ -913,6 +918,7 @@ async fn run_egress_session(
                     "failed to generate CSPRNG tokens for RIST egress session"
                 );
             }
+            obs.close("randomness_failed");
             return;
         }
     };
@@ -951,6 +957,7 @@ async fn run_egress_session(
                     "failed to build RIST egress echo challenge"
                 );
             }
+            obs.close("challenge_failed");
             return;
         }
     };
@@ -963,6 +970,7 @@ async fn run_egress_session(
     )
     .await
     {
+        obs.close("send_failed");
         return;
     }
     let confirm_deadline =
@@ -970,8 +978,8 @@ async fn run_egress_session(
     let mut confirmed = false;
     while !confirmed {
         tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = grant.expired() => return,
+            _ = cancel.cancelled() => { obs.close("cancelled"); return; }
+            _ = grant.expired() => { obs.close("expired"); return; }
             _ = tokio::time::sleep_until(confirm_deadline) => {
                 lock_registry(&registry).set_cooldown(peer_rtp, Instant::now());
                 tracing::debug!(
@@ -979,10 +987,10 @@ async fn run_egress_session(
                     session_id,
                     "dropped unconfirmed RIST egress peer before subscribing"
                 );
-                return;
+                obs.close("unconfirmed"); return;
             }
             msg = rx.recv() => {
-                let Some(dgram) = msg else { return; };
+                let Some(dgram) = msg else { obs.close("disconnected"); return; };
                 obs.record_rx();
                 let verified = match dgram {
                     InboundDatagram::RtpOrGre { now, bytes }
@@ -1033,9 +1041,11 @@ async fn run_egress_session(
                     "failed to subscribe for RIST egress"
                 );
             }
+            obs.close("subscribe_failed");
             return;
         }
     };
+    obs.bind_publication(sub.publication().id);
     let mut muxer = match MpegTsMuxer::new(MpegTsMuxConfig::default()) {
         Ok(m) => m,
         Err(err) => {
@@ -1049,6 +1059,7 @@ async fn run_egress_session(
                 let report = DiagnosticReport::capture(&close_err);
                 tracing::debug!(operation = "rist.subscription_close", session_id, code = report.code(), error = %report);
             }
+            obs.close("mux_failed");
             return;
         }
     };
@@ -1167,6 +1178,8 @@ async fn run_egress_session(
         }
         ts_out.clear();
     }
+    obs.sync_engine_counters(engine.rexmit_packets, engine.repaired_packets);
+    obs.close("ended");
     if let Err(err) = sub.close().await
         && tracing::enabled!(tracing::Level::DEBUG)
     {

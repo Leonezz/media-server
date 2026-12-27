@@ -55,8 +55,8 @@ impl Application {
 }
 
 /// Use the same bound ports for discovery of the local node and its startup
-/// announcement. GB28181 has a SIP port outside HTTP's protocol metadata.
-pub(super) fn listeners(info: &ServerProtocolsInfo, sip: Option<u16>) -> Arc<[Listener]> {
+/// announcement, including ephemeral GB28181 SIP endpoints.
+pub(super) fn listeners(info: &ServerProtocolsInfo) -> Arc<[Listener]> {
     use ListenerProtocol::*;
     [
         (Http, info.http.enabled.then_some(info.http.port)),
@@ -73,7 +73,10 @@ pub(super) fn listeners(info: &ServerProtocolsInfo, sip: Option<u16>) -> Arc<[Li
         (MoqUdp, info.moq.enabled.then_some(info.moq.port)),
         (SrtUdp, info.srt.enabled.then_some(info.srt.port)),
         (RistUdp, info.rist.enabled.then_some(info.rist.port)),
-        (Gb28181Sip, sip),
+        (
+            Gb28181Sip,
+            info.gb28181.enabled.then_some(info.gb28181.port),
+        ),
     ]
     .into_iter()
     .filter_map(|(protocol, port)| {

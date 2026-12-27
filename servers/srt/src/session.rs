@@ -151,9 +151,9 @@ pub(crate) async fn run_session(
     resource: PreparedMediaResource,
     cancel: CancellationToken,
 ) {
-    let role = match &resource {
-        PreparedMediaResource::Publish { .. } => "publish",
-        PreparedMediaResource::Play { .. } => "play",
+    let (role, publication_id) = match &resource {
+        PreparedMediaResource::Publish { publication, .. } => ("publish", publication.id()),
+        PreparedMediaResource::Play { subscription, .. } => ("play", subscription.publication().id),
     };
     let obs = SrtSessionObs::register(
         obs_hub.as_ref(),
@@ -164,6 +164,7 @@ pub(crate) async fn run_session(
         engine.is_encrypted(),
         engine.negotiated_latency_ms(),
     );
+    obs.bind_publication(publication_id);
 
     let mut deliveries = Vec::new();
     let mut send_failures = FailureCount::default();
@@ -181,6 +182,7 @@ pub(crate) async fn run_session(
     .await
     {
         resource.close(&session_id).await;
+        obs.close("initial_actions_failed");
         return;
     }
 
@@ -541,4 +543,5 @@ pub(crate) async fn run_session(
             }
         }
     }
+    obs.close("ended");
 }
