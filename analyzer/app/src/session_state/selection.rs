@@ -656,6 +656,7 @@ impl SessionState {
     }
 
     pub fn refresh_inspect_view(&mut self) {
+        self.inspection_failure = None;
         self.close_attachments();
         self.cancel_unit_request();
         self.unit_failure = None;
@@ -667,7 +668,6 @@ impl SessionState {
         self.selection.clear_field();
         let Some(active_node) = self.selection.lineage_stack.active_node().cloned() else {
             self.inspect_view = None;
-            self.inspect_error = None;
             return;
         };
 
@@ -715,7 +715,6 @@ impl SessionState {
                     }
                 }
                 self.selection.selected_node_id = picked;
-                self.inspect_error = view.error_message.as_deref().map(str::to_owned);
                 if self
                     .inspect_view
                     .as_ref()
@@ -734,7 +733,7 @@ impl SessionState {
             }
             Err(err) => {
                 self.inspect_view = None;
-                self.inspect_error = Some(err.to_string());
+                self.inspection_failure = Some(err);
             }
         }
     }

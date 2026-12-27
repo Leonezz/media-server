@@ -56,6 +56,12 @@ pub(super) struct AttachmentParent {
 }
 
 impl SessionState {
+    /// Failure to obtain a view. A partial view owns its typed record and
+    /// unit messages, including while navigating attachments or packets.
+    pub fn inspection_failure(&self) -> Option<&analyzer_core::AnalyzerError> {
+        self.inspection_failure.as_ref()
+    }
+
     pub fn attachment_depth(&self) -> usize {
         self.attachments.len()
     }
@@ -283,7 +289,6 @@ impl SessionState {
             });
             self.unit_failure = None;
             *view = Arc::new(child);
-            self.inspect_error = view.error_message.as_deref().map(str::to_owned);
             if self.byte_domain.is_none() {
                 self.byte_domain = Some(crate::ByteDomain::Received);
             }
@@ -298,7 +303,6 @@ impl SessionState {
     pub(crate) fn leave_packet(&mut self) {
         if let Some(branch) = self.packet_branch.take() {
             self.unit_failure = None;
-            self.inspect_error = branch.parent.error_message.as_deref().map(str::to_owned);
             self.inspect_view = Some(branch.parent);
             self.select_syntax_node(branch.node);
             self.refresh_watches();

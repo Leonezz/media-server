@@ -74,7 +74,6 @@ fn unsupported_tools_are_not_reported_as_damaged_input() {
         cause: yams_diagnostics::Reason::new("test.unsupported"),
     });
     view.tree.nodes[0].status = wire_codec::NodeStatus::Invalid;
-    tab.inspect_error = Some("unsupported tool".into());
     let text = screen(&mut Syntax::default(), tab, false, 90, 8);
     assert!(
         text.contains("unsupported") && !text.contains("damaged"),
@@ -82,7 +81,6 @@ fn unsupported_tools_are_not_reported_as_damaged_input() {
     );
     let view = Arc::make_mut(tab.inspect_view.as_mut().unwrap());
     view.error_message = None;
-    tab.inspect_error = None;
     let text = screen(&mut Syntax::default(), tab, false, 90, 8);
     assert!(
         text.contains("damaged") && !text.contains("unsupported"),

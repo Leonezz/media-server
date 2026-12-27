@@ -387,7 +387,7 @@ impl DecodeState {
 /// The one summary every view renders partial coverage from.
 ///
 /// Wording that claims validation or rules out media corruption is only allowed when
-/// [`DecodeState::Ok`]; omitted ranges in a failed record only cover the prefix before the error.
+/// [`DecodeState::Ok`]; an expanded unit may fail before or after a folded range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoverageSummary {
     pub coverage: Coverage,
@@ -442,9 +442,6 @@ impl CoverageSummary {
             }
             (DecodeState::Ok, false) => "all entries decoded and validated; expand on demand",
             (DecodeState::Ok, true) => "decode succeeded, not media corruption",
-            (DecodeState::Failed, _) if omitted_ranges > 0 => {
-                "omitted entries precede the parse error and were validated; see the parse error"
-            }
             (DecodeState::Failed, true) => {
                 "trailing syntax nodes omitted; the record failed to parse, see the diagnostics"
             }
@@ -975,7 +972,10 @@ mod tests {
             .line();
             assert!(!failed.contains("not media corruption"), "{failed}");
             assert!(!failed.contains("decode succeeded"), "{failed}");
-            assert!(!failed.contains("all entries decoded"), "{failed}");
+            assert!(
+                !failed.contains("validated") && !failed.contains("precede"),
+                "{failed}"
+            );
             let ok = CoverageSummary {
                 coverage: partial(ranges, budget),
                 decode: DecodeState::Ok,
