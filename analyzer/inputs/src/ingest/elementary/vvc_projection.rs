@@ -4,8 +4,9 @@ use super::{
     AnalyzerResult, AssemblyIndex, ByteSource, FrameAssembly, FrameKind, FrameSyntax,
     IndexObserver, IndexPhase, IngestDraft, PictureLayer, PictureOutput, Range, SnapshotVec,
     SubUnit, SubUnitId, VvcAccessUnitAssembler, VvcAnnexB, VvcConfig, VvcLayeredReferenceTracker,
-    VvcNalUnit, VvcOrigin, VvcOrigins, VvcParameter, VvcRandomAccess, VvcReferenceTracker,
-    commit_vvc_group, dimensions, find_annexb_nalu_ranges, missing_vvc_zero, unresolved,
+    VvcNalUnit, VvcOpiSource, VvcOrigin, VvcOrigins, VvcParameter, VvcRandomAccess,
+    VvcReferenceTracker, commit_vvc_group, dimensions, find_annexb_nalu_ranges, missing_vvc_zero,
+    unresolved,
 };
 use codec_vvc::{
     VvcCodecError, VvcCodecResult, VvcNaluHeader,
@@ -31,10 +32,17 @@ pub(super) struct Projection<'a> {
     survey: VvcLayerSurvey,
     requested: Option<crate::VvcOperatingPoint>,
     splitter: VvcAccessUnitSplitter<SubUnitId>,
+    opi: VvcOpiSource,
     selected: Option<Selected>,
     // Only coordinates are retained. A later CVS can select a layer that
     // first announced its parameter sets while another OLS was in use.
     history: std::collections::BTreeMap<(VvcParameter, u8, u8), SubUnitId>,
+}
+
+enum Physical<'a> {
+    Before(&'a VvcNalUnit),
+    Push(VvcNalUnit, SubUnitId),
+    Finish,
 }
 
 impl<'a> Projection<'a> {
@@ -67,6 +75,7 @@ impl<'a> Projection<'a> {
                 survey,
                 requested,
                 splitter: VvcAccessUnitSplitter::default(),
+                opi: VvcOpiSource::default(),
                 selected: None,
                 history: Default::default(),
             }),
@@ -95,24 +104,38 @@ impl<'a> Projection<'a> {
                 return Ok(());
             }
         };
-        let mut at = id;
-        match self
-            .splitter
-            .finish_before_tracked(&nal, |&source| at = source)
-        {
-            Ok(Some(group)) => self.process(draft, group)?,
-            Ok(None) => (),
-            Err(error) => {
-                self.close(draft);
-                unresolved(draft, at, &error);
+        self.split(draft, Physical::Before(&nal))?;
+        self.split(draft, Physical::Push(nal, id))
+    }
+
+    fn split(&mut self, draft: &mut IngestDraft, step: Physical<'_>) -> AnalyzerResult<()> {
+        let mut at = None;
+        let source = |&id: &SubUnitId| at = Some(id);
+        let mut broken = false;
+        let previous = |error| {
+            self.opi.confirm(draft, error)?;
+            broken = true;
+            Ok(())
+        };
+        let mut terminal = None;
+        let end = |source: Option<&SubUnitId>| terminal = Some(source.copied());
+        let result = match step {
+            Physical::Before(nal) => self.splitter.finish_before_tracked(nal, source, previous),
+            Physical::Push(nal, id) => self.splitter.push_tracked(nal, id, source, previous, end),
+            Physical::Finish => self.splitter.finish_tracked(source, previous, end),
+        };
+        match result {
+            Ok(Some(group)) => {
+                self.opi.observe(group.pending_opi_source());
+                self.process(draft, group, broken)?;
             }
-        }
-        match self.splitter.push_tracked(nal, id, |&source| at = source) {
-            Ok(Some(group)) => self.process(draft, group)?,
             Ok(None) => (),
             Err(error) => {
+                let at = terminal.and_then(|vcl| self.opi.0.or(vcl)).or(at);
                 self.close(draft);
-                unresolved(draft, at, &error);
+                if let Some(at) = at {
+                    unresolved(draft, at, &error);
+                }
             }
         }
         Ok(())
@@ -122,6 +145,7 @@ impl<'a> Projection<'a> {
         &mut self,
         draft: &mut IngestDraft,
         physical: VvcPhysicalAccessUnit<SubUnitId>,
+        previous_conflict: bool,
     ) -> AnalyzerResult<()> {
         let group = physical.units();
         let mut invalid = false;
@@ -161,7 +185,8 @@ impl<'a> Projection<'a> {
                     }
                 }
             };
-            if let Some(selected) = self.selected.as_mut()
+            if !previous_conflict
+                && let Some(selected) = self.selected.as_mut()
                 && selected.plan.same_target(&plan)
             {
                 // A projected PU may fail only when the next AUD arrives.
@@ -184,7 +209,9 @@ impl<'a> Projection<'a> {
                     self.history.clear();
                 }
                 let mut selected = self.restore(draft, plan)?;
-                if let Some(prior) = prior {
+                // A confirmed OPI conflict preserves known physical slots
+                // but breaks pending output, DPB and replay continuity.
+                if !previous_conflict && let Some(prior) = prior {
                     selected.inherit(prior);
                 }
                 self.selected = Some(selected);
@@ -216,6 +243,7 @@ impl<'a> Projection<'a> {
     fn close(&mut self, draft: &mut IngestDraft) {
         self.close_selected(draft);
         self.history.clear();
+        self.opi = VvcOpiSource::default();
         if !self.splitter.has_ended() {
             self.splitter = VvcAccessUnitSplitter::default();
         }
@@ -267,16 +295,7 @@ impl<'a> Projection<'a> {
     }
 
     pub(super) fn finish(mut self, draft: &mut IngestDraft) -> AnalyzerResult<()> {
-        let mut at = None;
-        match self.splitter.finish_tracked(|&source| at = Some(source)) {
-            Ok(Some(group)) => self.process(draft, group)?,
-            Ok(None) => (),
-            Err(error) => {
-                if let Some(id) = at {
-                    unresolved(draft, id, &error);
-                }
-            }
-        }
+        self.split(draft, Physical::Finish)?;
         self.close(draft);
         if self.requested.is_some() && draft.container_configs.video_assembly.frames.is_empty() {
             return Err(crate::AnalyzerError::InvalidRange(

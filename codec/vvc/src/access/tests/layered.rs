@@ -21,7 +21,7 @@ fn physical_eob_commits_the_complete_au_and_rejects_every_trailing_nal() {
     assert!(splitter.has_ended());
     for (i, n) in nals[..7].iter().enumerate() {
         let mut at = None;
-        let error = splitter.push_tracked(n.clone(), i + 8, |&tag| at = Some(tag));
+        let error = splitter.push_tracked(n.clone(), i + 8, |&tag| at = Some(tag), Err, |_| {});
         assert!(matches!(
             error,
             Err(VvcCodecError::InvalidPicture {
@@ -46,9 +46,9 @@ fn physical_ols_failure_names_the_original_opi_at_aud_or_eof() {
         let mut at = None;
         let track = |&tag: &usize| at = Some(tag);
         let result = if eof {
-            splitter.finish_tracked(track)
+            splitter.finish_tracked(track, Err, |_| {})
         } else {
-            splitter.push_tracked(stream.units()[15].nal.clone(), 15, track)
+            splitter.push_tracked(stream.units()[15].nal.clone(), 15, track, Err, |_| {})
         };
         assert!(matches!(
             result,
@@ -57,6 +57,63 @@ fn physical_ols_failure_names_the_original_opi_at_aud_or_eof() {
             })
         ));
         assert_eq!(at, Some(1));
+    }
+}
+
+#[test]
+fn a_deferred_ols_error_tracks_the_excluded_pu_and_distinguishes_two_cvs_failures() {
+    let b = include_bytes!("../../../tests/vtm-ols.vvc");
+    let mut first = b[..389].to_vec();
+    first[13] = 0xe5; // OLS 0, one layer. A subsequent CVSS adds layer 3.
+    let bytes = [first.as_slice(), &b[..7], &b[14..748]].concat();
+    let stream = VvcAnnexB::decode_exact(Bytes::from(bytes)).unwrap();
+    let input = stream.units();
+    for another_cvs in [false, true] {
+        let mut splitter = VvcAccessUnitSplitter::default();
+        for (i, u) in input.iter().enumerate() {
+            if let Some(au) = splitter.push(u.nal.clone(), i).unwrap() {
+                assert_eq!(i, 9);
+                assert_eq!(au.pending_opi_source(), None);
+            }
+        }
+        let group = splitter
+            .finish_before_tracked(&input[0].nal, |_| {}, Err)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.pending_opi_source(), Some(&21));
+        assert_eq!(input[21].nal.header().nuh_layer_id.get(), 3);
+        if another_cvs {
+            for (i, u) in input[9..].iter().enumerate() {
+                assert!(
+                    splitter
+                        .push(u.nal.clone(), input.len() + i)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        let mut previous = false;
+        let mut terminal = None;
+        let result = splitter.finish_tracked(
+            |_| {},
+            |e| {
+                assert!(matches!(
+                    e,
+                    VvcCodecError::InvalidPicture {
+                        reason: "CVS layer outside signalled OPI"
+                    }
+                ));
+                previous = true;
+                Ok(())
+            },
+            |source| terminal = Some(source.copied()),
+        );
+        assert!(result.is_err());
+        assert_eq!(previous, another_cvs);
+        // With no buffered picture EOF has no tag of its own. Otherwise
+        // it confirms the *new* CVS's separate layer-3 violation as well.
+        assert_eq!(terminal, Some(another_cvs.then_some(input.len() + 12)));
+        assert!(splitter.finish().unwrap().is_none());
     }
 }
 

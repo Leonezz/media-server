@@ -1075,8 +1075,7 @@ pub(crate) fn vvc_at(
         .video_assembly
         .requested_vvc_operating_point = requested;
     let mut projection = vvc_projection::Projection::probe(source, observer, requested)?;
-    let mut assembler = VvcAccessUnitAssembler::default();
-    let mut origins = VvcOrigins::default();
+    let mut raw = RawVvc::default();
     for (mut packet, payload) in find_annexb_nalu_ranges(data) {
         // The splitter puts leading_zero_8bits before the first start code.
         // Retain them on that first packet so every byte remains addressable.
@@ -1091,8 +1090,7 @@ pub(crate) fn vvc_at(
         }
         let frame = draft.frames.last().expect("indexed NAL record");
         if frame.is_corrupted || frame.sub_units.is_empty() {
-            assembler.reset();
-            origins = VvcOrigins::default();
+            raw = RawVvc::default();
             continue;
         }
         let id = frame.sub_units[0];
@@ -1103,54 +1101,112 @@ pub(crate) fn vvc_at(
         let result = VvcNalUnit::decode_exact(bytes).and_then(|nal| {
             // A new PH can delimit a valid picture and then fail to select
             // its own PPS. Commit the prefix before resolving the new NAL.
-            let boundary = match assembler.finish_before(&nal) {
-                Ok(Some(au)) => {
-                    commit_vvc(draft, au, &mut origins);
-                    true
-                }
-                Ok(None) => false,
-                Err(error) => {
-                    // The failed flush reset the assembler without consuming
-                    // this NAL, which can still start an independent AU.
-                    origins = VvcOrigins::default();
-                    if let Some(previous) = id.0.checked_sub(1) {
-                        unresolved(draft, SubUnitId(previous), &error);
-                    }
-                    false
-                }
-            };
+            let boundary = raw.flush(draft, Some(&nal), id.0.checked_sub(1).map(SubUnitId));
             if short && nal.header().requires_zero_byte(first || boundary) {
                 missing_vvc_zero(draft, id);
-                assembler.reset();
-                origins = VvcOrigins::default();
+                raw = RawVvc::default();
                 return Ok(None);
             }
-            assembler.push(nal, id)
+            raw.assembler.push(nal, id)
         });
         match result {
-            Ok(Some(au)) => commit_vvc(draft, au, &mut origins),
+            Ok(Some(au)) => raw.commit(draft, au),
             Ok(None) => {}
             Err(error) => {
-                assembler.reset();
-                origins = VvcOrigins::default();
+                raw = RawVvc::default();
                 unresolved(draft, id, &error);
             }
         }
     }
     if let Some(projection) = projection {
         projection.finish(&mut stream.draft)?;
-    }
-    match assembler.finish() {
-        Ok(Some(au)) => commit_vvc(&mut stream.draft, au, &mut origins),
-        Ok(None) => {}
-        Err(error) => {
-            if let Some(id) = stream.draft.sub_units.last().map(|u| u.id) {
-                unresolved(&mut stream.draft, id, &error);
-            }
-        }
+    } else {
+        let last = stream.draft.sub_units.last().map(|u| u.id);
+        raw.flush(&mut stream.draft, None, last);
     }
     finalize(&mut stream.draft);
     Ok(stream.draft)
+}
+
+/// §7.4.3.2 permits an OPI at a later CRA or GDR to supersede an inherited
+/// restriction for the entire CVS. Keep only the first conflicting source.
+#[derive(Default)]
+struct VvcOpiSource(Option<SubUnitId>);
+
+impl VvcOpiSource {
+    fn observe(&mut self, source: Option<&SubUnitId>) {
+        self.0 = source.map(|&id| self.0.unwrap_or(id));
+    }
+
+    fn confirm(
+        &mut self,
+        draft: &mut IngestDraft,
+        error: codec_vvc::VvcCodecError,
+    ) -> codec_vvc::VvcCodecResult<()> {
+        let Some(at) = self.0.take() else {
+            return Err(error);
+        };
+        unresolved(draft, at, &error);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RawVvc {
+    assembler: VvcAccessUnitAssembler<SubUnitId>,
+    origins: VvcOrigins,
+    opi: VvcOpiSource,
+}
+
+impl RawVvc {
+    fn commit(&mut self, draft: &mut IngestDraft, au: VvcAccessUnit<SubUnitId>) {
+        let source = self.assembler.has_pending_opi_conflict().then(|| {
+            &au.units()
+                .iter()
+                .find(|(n, _)| n.header().nal_unit_type.is_vcl())
+                .expect("complete VVC AU")
+                .1
+        });
+        self.opi.observe(source);
+        commit_vvc(draft, au, &mut self.origins);
+    }
+
+    fn flush(
+        &mut self,
+        draft: &mut IngestDraft,
+        next: Option<&VvcNalUnit>,
+        last: Option<SubUnitId>,
+    ) -> bool {
+        let previous = |error| {
+            self.opi.confirm(draft, error)?;
+            // The assembler retained its validated parameter slots. Their
+            // physical sources are unchanged, unlike replay and DPB state.
+            self.origins.references = VvcReferenceTracker::default();
+            Ok(())
+        };
+        let mut terminal = None;
+        let locate = |source: Option<&SubUnitId>| terminal = Some(source.copied());
+        let result = match next {
+            Some(nal) => self.assembler.finish_before_tracked(nal, previous, locate),
+            None => self.assembler.finish_tracked(previous, locate),
+        };
+        match result {
+            Ok(Some(au)) => {
+                self.commit(draft, au);
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                // A terminal OPI failure can belong to an earlier AU. All
+                // other errors stay on this AU, never its next delimiter.
+                if let Some(at) = terminal.and_then(|vcl| self.opi.0.or(vcl)).or(last) {
+                    unresolved(draft, at, &error);
+                }
+                *self = Self::default();
+                false
+            }
+        }
+    }
 }
 
 pub(super) fn av2(

@@ -355,6 +355,95 @@ fn late_opi_replaces_an_inherited_limit_for_the_whole_cvs_but_not_the_decode_tar
 }
 
 #[test]
+fn tracked_boundaries_keep_the_next_idr_and_report_only_terminal_opi_sources() {
+    let d = include_bytes!("../../../tests/vvenc-cra.vvc");
+    let low = &[0, 0, 0, 1, 0, 0x61, 0x4a][..];
+    let input = [&d[..480], low, &d[2540..3083], &d[..761]].concat();
+    let following = input.len();
+    let stream = VvcAnnexB::decode_exact(Bytes::from(input)).unwrap();
+    let idr = &stream.units()[..3];
+    let radl = stream.units().last().unwrap();
+    assert_eq!(radl.nal.header().nal_unit_type, RadlNut);
+    let mut buffered = VvcAccessUnitAssembler::default();
+    for unit in stream.units() {
+        buffered.push(unit.nal.clone(), unit.packet.start).unwrap();
+    }
+    // The buffered RADL is the first picture violating the inherited
+    // Htid 0. EOS, EOB and physical EOF must not become its source.
+    for end in [None, Some(EosNut), Some(EobNut)] {
+        let mut reader = buffered.clone();
+        let mut source = None;
+        let terminal = |tag: Option<&usize>| source = tag.copied();
+        let result = if let Some(kind) = end {
+            reader.push(nal(kind, &[]), following).unwrap();
+            reader.finish_before_tracked(&idr[0].nal, Err, terminal)
+        } else {
+            reader.finish_tracked(Err, terminal)
+        };
+        assert!(result.is_err());
+        assert_eq!(source, Some(radl.packet.start));
+        assert!(reader.finish().unwrap().is_none());
+    }
+
+    let mut pending = buffered;
+    let unit = pending.finish_before(&idr[0].nal).unwrap().unwrap();
+    assert!(pending.has_pending_opi_conflict());
+    assert_eq!(unit.units()[0].1, radl.packet.start);
+    let mut no_buffer = pending.clone();
+    let mut called = false;
+    assert!(
+        no_buffer
+            .finish_tracked(Err, |tag| {
+                assert!(tag.is_none());
+                called = true;
+            })
+            .is_err()
+    );
+    assert!(called);
+    for unit in idr {
+        assert!(
+            pending
+                .push(unit.nal.clone(), following + unit.packet.start)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(pending.clone().finish().is_err());
+    assert!(pending.clone().finish_before(&radl.nal).is_err());
+    assert!(
+        pending
+            .clone()
+            .push(radl.nal.clone(), following + 480)
+            .is_err()
+    );
+    for eof in [false, true] {
+        let mut reader = pending.clone();
+        let mut reported = false;
+        let previous = |_| {
+            reported = true;
+            Ok(())
+        };
+        let idr = if eof {
+            reader.finish_tracked(previous, |_| panic!("previous CVS only"))
+        } else {
+            reader.finish_before_tracked(&radl.nal, previous, |_| panic!("previous CVS only"))
+        };
+        let idr = idr.unwrap().unwrap();
+        assert_eq!(idr.random_access(), VvcRandomAccess::Idr);
+        assert_eq!(idr.units()[0].1, following);
+        assert!(reported);
+        assert!(!reader.has_pending_opi_conflict());
+    }
+    let mut incomplete = VvcAccessUnitAssembler::default();
+    incomplete.push(idr[0].nal.clone(), ()).unwrap();
+    assert!(
+        incomplete
+            .finish_tracked(Err, |_| panic!("missing picture"))
+            .is_err()
+    );
+}
+
+#[test]
 fn a_late_ols_replaces_only_its_own_inherited_field() {
     // Both IDRs use POC 0. Descending layer IDs delimit distinct AUs.
     let first = assemble(1)[0].clone().into_nals();

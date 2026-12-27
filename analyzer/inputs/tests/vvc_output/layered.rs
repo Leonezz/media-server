@@ -56,6 +56,145 @@ fn htid_switch_releases_prior_outputs_before_the_new_cvss() {
     }
 }
 
+// Htid 0 is declared by a late OPI at a CRA. The next IDR inherits that
+// restriction but uses the original decoding target (§§7.4.3.2 and 8.1.1).
+const LOW: &[u8] = &[0, 0, 0, 1, 0, 0x61, 0x4a];
+const HIGH: &[u8] = &[0, 0, 0, 1, 0, 0x61, 0x6a];
+
+fn inherited_stream(end: usize) -> Vec<u8> {
+    let d = refresh::VVENC;
+    [&d[..480], LOW, &d[refresh::CRA_START..3083], &d[..end]].concat()
+}
+
+fn at_tid(bytes: Vec<u8>, tid: u8) -> AnalysisSession {
+    use analyzer_inputs::{ByteSource, InputOptions, VvcOperatingPoint, formats};
+    InputOptions::default()
+        .with_vvc_operating_point(VvcOperatingPoint::try_new(0, tid).unwrap())
+        .open_source(
+            ByteSource::from_bytes("selected.vvc", bytes.into()),
+            formats::VVC_ANNEX_B,
+        )
+        .unwrap()
+}
+
+fn sole_opi_error(s: &AnalysisSession, record: usize, range: &str) {
+    assert_eq!(s.diagnostics.len(), 1, "{:?}", s.diagnostics);
+    let issue = &s.diagnostics[0];
+    assert_eq!(issue.code, "VVC_ASSEMBLY_INVALID");
+    assert_eq!(issue.frame_id, Some(s.frames[record].id));
+    assert_eq!(issue.packet_id, Some(s.packets[record].id));
+    assert!(issue.detail.contains(range), "{}", issue.detail);
+    assert!(s.sub_units[record].label.contains(" (assembly:"));
+}
+
+#[test]
+fn only_a_late_opi_in_the_same_cvs_can_resolve_an_inherited_conflict() {
+    let d = refresh::VVENC;
+    let idr = &d[..480];
+    let cra = &d[refresh::CRA_START..3083];
+    let prior = inherited_stream(refresh::CRA_START);
+    for (opi, next, last) in [(HIGH, idr, 29), (&[][..], idr, 28), (HIGH, cra, 30)] {
+        let stream = [prior.as_slice(), opi, next].concat();
+        for bytes in [with_eob(&stream), stream] {
+            for s in [raw(bytes.clone()), at_tid(bytes, 4)] {
+                let frames = assemblies(&s).unwrap().frames();
+                assert_eq!(frames.len(), 19, "{:?}", s.diagnostics);
+                assert_eq!(frames[17].record, s.frames[25].id);
+                let current = frames[18].record;
+                assert_eq!(current, s.frames[last].id);
+                if next == cra {
+                    assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
+                } else {
+                    // No pending output, replay state or references from
+                    // the broken CVS can be inherited by this new IDR.
+                    sole_opi_error(&s, 11, "bytes 1514..1791");
+                    let graph = s.presentation();
+                    assert_eq!(graph.restart(current), Restart::Candidate);
+                    assert!(s.picture_references(current).unwrap().dpb.before.is_empty());
+                    assert!(
+                        graph
+                            .displays()
+                            .iter()
+                            .all(|e| e.trigger != graph.pictures()[18].producer
+                                || e.target == Ok(PictureId(18)))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_opi_error_preserves_validated_slots_but_a_damaged_nal_does_not() {
+    let prior = inherited_stream(refresh::CRA_START);
+    let slice = &refresh::VVENC[148..480]; // IDR without its own SPS or PPS.
+    let damaged = &[0, 0, 0, 1, 0x80, 0x61, 0x6a][..]; // forbidden_zero_bit
+    for gap in [&[][..], damaged] {
+        let bytes = with_eob(&[prior.as_slice(), gap, HIGH, slice].concat());
+        for s in [raw(bytes.clone()), at_tid(bytes, 4)] {
+            let frames = assemblies(&s).unwrap().frames();
+            let idr = s.frames[s.frames.len() - 2].id;
+            if gap.is_empty() {
+                sole_opi_error(&s, 11, "bytes 1514..1791");
+                let last = frames.last().unwrap();
+                assert_eq!(last.record, idr);
+                assert_eq!(s.presentation().restart(idr), Restart::Candidate);
+                let FrameSyntax::Vvc {
+                    parameters: Some(ref sets),
+                    ..
+                } = last.syntax
+                else {
+                    panic!()
+                };
+                assert_eq!(&**sets, &[SubUnitId(8), SubUnitId(9), SubUnitId(6)]);
+            } else {
+                assert!(s.frames[26].is_corrupted);
+                assert!(frames.iter().all(|f| f.record < idr));
+                assert_ne!(s.presentation().restart(idr), Restart::Candidate);
+                assert!(
+                    s.diagnostics
+                        .iter()
+                        .any(|i| i.frame_id == Some(idr) && i.code == "VVC_ASSEMBLY_UNRESOLVED"),
+                    "{:?}",
+                    s.diagnostics
+                );
+                assert!(!s.sub_units[11].label.contains(" (assembly:"));
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_conflicts_refer_to_the_first_radl_even_when_the_last_au_is_buffered() {
+    for (end, tid, committed) in [(761, 1, 3), (refresh::CRA_START, 4, 17)] {
+        for delimiter in [None, Some(VvcNaluType::EosNut), Some(VvcNaluType::EobNut)] {
+            let mut bytes = inherited_stream(end);
+            if let Some(kind) = delimiter {
+                append(
+                    &mut bytes,
+                    &VvcNalUnit::try_new(VvcNaluHeader::new(kind), Bytes::new()).unwrap(),
+                );
+            }
+            for s in [raw(bytes.clone()), at_tid(bytes, tid)] {
+                sole_opi_error(&s, 11, "bytes 1514..1791");
+                assert_eq!(assemblies(&s).unwrap().frames().len(), committed);
+            }
+        }
+    }
+}
+
+#[test]
+fn inherited_ols_failure_names_the_excluded_layer_vcl() {
+    let mut first = INDEPENDENT[..389].to_vec();
+    first[13] = 0xe5; // OLS 0 includes only layer zero.
+    let bytes = [first.as_slice(), &INDEPENDENT[..7], &INDEPENDENT[14..748]].concat();
+    for bytes in [with_eob(&bytes), bytes] {
+        let s = raw(bytes);
+        assert_eq!(s.presentation().pictures().len(), 1);
+        sole_opi_error(&s, 21, "bytes 955..1071");
+    }
+}
+
 #[test]
 fn independent_ols_switch_preserves_pending_output() {
     // The new CVS selects layer 3 with the earlier parameter sets.

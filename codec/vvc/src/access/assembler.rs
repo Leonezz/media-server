@@ -577,6 +577,17 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// valid prefix even if the following `push` fails on the new picture.
     /// Callers handling atomic samples can use `push` alone.
     pub fn finish_before(&mut self, next: &VvcNalUnit) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
+        self.finish_before_tracked(next, Err, |_| {})
+    }
+
+    /// As [Self::finish_before], with separate attribution for a previous
+    /// CVS and for an EOS or EOB in the buffered AU. See [Self::finish_tracked].
+    pub fn finish_before_tracked(
+        &mut self,
+        next: &VvcNalUnit,
+        previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
+        terminal: impl FnOnce(Option<&T>),
+    ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
         let kind = next.header().nal_unit_type;
         let boundary = !next.must_discard()
             && self.picture.as_ref().is_some_and(|pic| {
@@ -584,7 +595,8 @@ impl<T> VvcAccessUnitAssembler<T> {
                     || (kind.is_vcl() && next.picture_header().is_some())
             });
         if boundary {
-            self.finish_access_unit()
+            self.flush(false, previous, terminal)
+                .inspect_err(|_| self.reset())
         } else {
             Ok(None)
         }
@@ -593,9 +605,21 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// Finish the bitstream, including inherited OPI restrictions that
     /// could still have been replaced by a late OPI in the last CVS.
     pub fn finish(&mut self) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        let unit = self.finish_access_unit()?;
-        self.operating.finish_cvs().inspect_err(|_| self.reset())?;
-        Ok(unit)
+        self.finish_tracked(Err, |_| {})
+    }
+
+    /// `previous` can report an earlier CVS conflict and accept a new
+    /// CVS as in [Self::finish_access_unit_tracked]. Only a final OPI
+    /// conflict in the current CVS calls `terminal`, then returns the
+    /// error. It receives the buffered AU's first VCL source, if any.
+    /// Prefer the first source already retained for a pending conflict.
+    pub fn finish_tracked(
+        &mut self,
+        previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
+        terminal: impl FnOnce(Option<&T>),
+    ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
+        self.flush(true, previous, terminal)
+            .inspect_err(|_| self.reset())
     }
 
     /// Flush a trusted external AU boundary. A PES, RTP marker or container
@@ -612,7 +636,8 @@ impl<T> VvcAccessUnitAssembler<T> {
         &mut self,
         previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.flush(previous).inspect_err(|_| self.reset())
+        self.flush(false, previous, |_| {})
+            .inspect_err(|_| self.reset())
     }
 
     /// A transport can retain the source of a provisional conflict until
@@ -623,9 +648,16 @@ impl<T> VvcAccessUnitAssembler<T> {
 
     fn flush(
         &mut self,
+        end_of_input: bool,
         previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
+        terminal: impl FnOnce(Option<&T>),
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
         if self.units.is_empty() {
+            if end_of_input {
+                self.operating
+                    .finish_cvs()
+                    .inspect_err(|_| terminal(None))?;
+            }
             return Ok(None);
         }
         let picture = self.take_picture()?;
@@ -641,13 +673,21 @@ impl<T> VvcAccessUnitAssembler<T> {
             picture.picture_header().ph_recovery_poc_cnt,
             previous,
         )?;
-        if self.units.last().is_some_and(|(n, _)| {
-            matches!(
-                n.header().nal_unit_type,
-                VvcNaluType::EosNut | VvcNaluType::EobNut
-            )
-        }) {
-            self.operating.finish_cvs()?;
+        if end_of_input
+            || self.units.last().is_some_and(|(n, _)| {
+                matches!(
+                    n.header().nal_unit_type,
+                    VvcNaluType::EosNut | VvcNaluType::EobNut
+                )
+            })
+        {
+            self.operating.finish_cvs().inspect_err(|_| {
+                let vcl = self
+                    .units
+                    .iter()
+                    .find(|(n, _)| n.header().nal_unit_type.is_vcl());
+                terminal(vcl.map(|(_, source)| source));
+            })?;
         }
         let units = self.commit_picture(&picture);
         let position = VvcAssemblyPosition(Arc::new(()));

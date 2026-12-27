@@ -194,7 +194,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         mut at: impl FnMut(&T),
     ) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
         self.splitter
-            .push_tracked(nal, tag, &mut at)
+            .push_tracked(nal, tag, &mut at, Err, |_| {})
             .and_then(|au| au.map(|au| self.assemble(au, at)).transpose())
             .inspect_err(|_| self.reset())
     }
@@ -207,7 +207,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         mut at: impl FnMut(&T),
     ) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
         self.splitter
-            .finish_before_tracked(next, &mut at)
+            .finish_before_tracked(next, &mut at, Err)
             .and_then(|au| au.map(|au| self.assemble(au, at)).transpose())
             .inspect_err(|_| self.reset())
     }
@@ -224,7 +224,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
     ) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
         let result = self
             .splitter
-            .finish_tracked(&mut at)
+            .finish_tracked(&mut at, Err, |_| {})
             .and_then(|au| au.map(|au| self.assemble(au, at)).transpose());
         self.reset();
         result

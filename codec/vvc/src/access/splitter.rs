@@ -52,6 +52,7 @@ pub struct VvcPhysicalAccessUnit<T> {
     pub(super) pictures: Vec<PhysicalPu>,
     pub(super) cvs_layers: u64,
     starts_cvs: bool,
+    pending_opi: Option<usize>,
 }
 
 impl<T> VvcPhysicalAccessUnit<T> {
@@ -66,6 +67,13 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn starts_cvs(&self) -> bool {
         self.starts_cvs
     }
+
+    /// Save the first such VCL while an inherited OPI conflicts with this
+    /// CVS. A late OPI may still resolve it. Clear the saved source when
+    /// this returns None, or on any input discontinuity.
+    pub fn pending_opi_source(&self) -> Option<&T> {
+        self.pending_opi.map(|i| &self.units[i].1)
+    }
 }
 
 pub(super) struct PhysicalVideo {
@@ -75,7 +83,7 @@ pub(super) struct PhysicalVideo {
 }
 
 impl PhysicalVideo {
-    fn check_ols(&self, index: u16, layers: u64) -> VvcCodecResult<()> {
+    fn check_ols(&self, index: u16, layers: u64, excluded: &mut u64) -> VvcCodecResult<()> {
         let Some(vps) = &self.vps else {
             if index != 0 {
                 return Err(VvcCodecError::picture("unknown inferred OLS"));
@@ -94,7 +102,8 @@ impl PhysicalVideo {
                 included |= 1 << params.layer_id(i).expect("VPS layer index").get();
             }
         }
-        if layers & !included != 0 {
+        *excluded = layers & !included;
+        if *excluded != 0 {
             return Err(VvcCodecError::picture("CVS layer outside signalled OPI"));
         }
         Ok(())
@@ -124,6 +133,7 @@ impl SourceSequence {
         pictures: PhysicalPictures,
         units: Group<T>,
         at: &mut impl FnMut(&T),
+        on_previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<VvcPhysicalAccessUnit<T>> {
         let PhysicalPictures {
             video,
@@ -135,15 +145,15 @@ impl SourceSequence {
         } = pictures;
         // A later delimiter can trigger validation of this AU. Attribute
         // deferred failures to the committed syntax, never that delimiter.
-        let vcl = |layer| {
-            &units
+        let index = |layer| {
+            units
                 .iter()
-                .find(|(n, _)| {
+                .position(|(n, _)| {
                     n.header().nal_unit_type.is_vcl() && n.header().nuh_layer_id == layer
                 })
                 .expect("physical PU has a VCL")
-                .1
         };
+        let vcl = |layer| &units[index(layer)].1;
         at(vcl(pictures[0].layer));
         let opi = units
             .get(usize::from(
@@ -166,18 +176,22 @@ impl SourceSequence {
             return Err(VvcCodecError::picture("missing initial CVSS AU"));
         }
         let previous = self.info.declared_ols();
-        self.info
-            .observe(&units, starts_cvs, required_htid_plus1)
-            .inspect_err(|_| {
-                if let Some((_, tag)) = opi {
-                    at(tag);
-                } else if let Some(pu) = pictures
-                    .iter()
-                    .find(|pu| !pu.immediate && pu.temporal_id + 1 == required_htid_plus1)
-                {
-                    at(vcl(pu.layer));
-                }
-            })?;
+        let checked = if starts_cvs {
+            self.info
+                .observe_tracked(&units, true, required_htid_plus1, on_previous)
+        } else {
+            self.info.observe(&units, false, required_htid_plus1)
+        };
+        checked.inspect_err(|_| {
+            if let Some((_, tag)) = opi {
+                at(tag);
+            } else if let Some(pu) = pictures
+                .iter()
+                .find(|pu| !pu.immediate && pu.temporal_id + 1 == required_htid_plus1)
+            {
+                at(vcl(pu.layer));
+            }
+        })?;
         if starts_cvs {
             self.layers = layers;
             self.vps = video.vps.clone();
@@ -213,23 +227,35 @@ impl SourceSequence {
             ));
         }
         self.require_clvss = (self.require_clvss & !layers) | (eos_dependents & self.layers);
+        let mut excluded = 0;
         if let Some(index) = self.info.declared_ols()
             && (starts_cvs || previous != Some(index))
         {
             self.info
-                .check_ols(video.check_ols(index, self.layers))
+                .check_ols(video.check_ols(index, self.layers, &mut excluded))
                 .inspect_err(|_| {
                     if let Some((_, tag)) = opi {
                         at(tag);
                     }
                 })?;
         }
+        let pending_opi = self.info.finish_cvs().is_err().then(|| {
+            let pu = pictures.iter().find(|pu| {
+                if excluded != 0 {
+                    excluded & bit(pu.layer) != 0
+                } else {
+                    !pu.immediate && pu.temporal_id + 1 == required_htid_plus1
+                }
+            });
+            index(pu.unwrap_or(&pictures[0]).layer)
+        });
         Ok(VvcPhysicalAccessUnit {
             units,
             video,
             pictures,
             cvs_layers: self.layers,
             starts_cvs,
+            pending_opi,
         })
     }
 }
@@ -308,6 +334,7 @@ impl<T> VvcAccessUnitSplitter<T> {
         &mut self,
         next: &VvcNalUnit,
         mut at: impl FnMut(&T),
+        on_previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<Option<VvcPhysicalAccessUnit<T>>> {
         if next.must_discard()
             || !matches!(
@@ -326,7 +353,7 @@ impl<T> VvcAccessUnitSplitter<T> {
         let previous = std::mem::take(&mut self.pending);
         self.bytes = 0;
         self.delimited_after = self.previous.take();
-        self.complete(previous, &mut at)
+        self.complete(previous, &mut at, on_previous)
             .map(Some)
             .inspect_err(|_| *self = Self::default())
     }
@@ -338,16 +365,22 @@ impl<T> VvcAccessUnitSplitter<T> {
         nal: VvcNalUnit,
         tag: T,
     ) -> VvcCodecResult<Option<VvcPhysicalAccessUnit<T>>> {
-        self.push_tracked(nal, tag, |_| {})
+        self.push_tracked(nal, tag, |_| {}, Err, |_| {})
     }
 
     /// Report the source of contextual errors, including a buffered OPI
     /// whose constraints cannot be checked before the complete AU is known.
+    /// If a new CVS confirms a previous OPI conflict, `on_previous` can
+    /// report it against the saved [VvcPhysicalAccessUnit::pending_opi_source]
+    /// and return Ok to continue. A final conflict in the current CVS calls
+    /// `terminal` and still fails, as in [super::VvcAccessUnitAssembler::finish_tracked].
     pub fn push_tracked(
         &mut self,
         nal: VvcNalUnit,
         tag: T,
         mut at: impl FnMut(&T),
+        mut on_previous: impl FnMut(VvcCodecError) -> VvcCodecResult<()>,
+        terminal: impl FnOnce(Option<&T>),
     ) -> VvcCodecResult<Option<VvcPhysicalAccessUnit<T>>> {
         at(&tag);
         if self.ended {
@@ -355,7 +388,7 @@ impl<T> VvcAccessUnitSplitter<T> {
         }
         let eob = !nal.must_discard() && nal.header().nal_unit_type == VvcNaluType::EobNut;
         let ready = self
-            .push_inner(nal, tag, &mut at)
+            .push_inner(nal, tag, &mut at, &mut on_previous)
             .inspect_err(|_| *self = Self::default())?;
         if !eob {
             return Ok(ready);
@@ -363,31 +396,45 @@ impl<T> VvcAccessUnitSplitter<T> {
         // §7.4.3.12. Return the valid prefix now, before a trailing NAL
         // could invalidate it. EOB itself can never begin the next AU.
         debug_assert!(ready.is_none());
-        let result = self.finish_tracked(at);
+        let result = self.finish_tracked(at, on_previous, terminal);
         self.ended = true;
         result
     }
 
     pub fn finish(&mut self) -> VvcCodecResult<Option<VvcPhysicalAccessUnit<T>>> {
-        self.finish_tracked(|_| {})
+        self.finish_tracked(|_| {}, Err, |_| {})
     }
 
     /// Finish the input with the same source tracking as [Self::push_tracked].
     pub fn finish_tracked(
         &mut self,
         mut at: impl FnMut(&T),
+        on_previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
+        terminal: impl FnOnce(Option<&T>),
     ) -> VvcCodecResult<Option<VvcPhysicalAccessUnit<T>>> {
         if self.pending.is_empty() {
+            // finish_before_tracked can have released the last AU without
+            // consuming the proposed delimiter. EOF still closes this CVS.
+            self.sequence.info.finish_cvs().inspect_err(|_| {
+                terminal(None);
+                *self = Self::default();
+            })?;
             return Ok(None);
         }
         let valid =
             self.previous.is_some() && self.candidate.is_none() && self.standalone.is_none();
         let remaining = std::mem::take(&mut self.pending);
         let result = if valid {
-            self.complete(remaining, &mut at).and_then(|au| {
-                self.sequence.info.finish_cvs()?;
-                Ok(au)
-            })
+            self.complete(remaining, &mut at, on_previous)
+                .and_then(|au| {
+                    self.sequence.info.finish_cvs().inspect_err(|_| {
+                        if let Some(source) = au.pending_opi_source() {
+                            at(source);
+                        }
+                        terminal(au.pending_opi_source());
+                    })?;
+                    Ok(au)
+                })
         } else {
             let index = self
                 .standalone
@@ -404,9 +451,14 @@ impl<T> VvcAccessUnitSplitter<T> {
         &mut self,
         units: Group<T>,
         at: &mut impl FnMut(&T),
+        on_previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<VvcPhysicalAccessUnit<T>> {
-        self.sequence
-            .complete(self.pictures.take().expect("physical picture"), units, at)
+        self.sequence.complete(
+            self.pictures.take().expect("physical picture"),
+            units,
+            at,
+            on_previous,
+        )
     }
 
     fn push_inner(
@@ -414,11 +466,12 @@ impl<T> VvcAccessUnitSplitter<T> {
         nal: VvcNalUnit,
         tag: T,
         at: &mut impl FnMut(&T),
+        on_previous: &mut impl FnMut(VvcCodecError) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<Option<VvcPhysicalAccessUnit<T>>> {
         use VvcNaluType::*;
         let header = nal.header();
         let kind = header.nal_unit_type;
-        let mut ready = self.finish_before_tracked(&nal, &mut *at)?;
+        let mut ready = self.finish_before_tracked(&nal, &mut *at, &mut *on_previous)?;
         if ready.is_some() {
             at(&tag);
         }
@@ -486,7 +539,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                             self.candidate.unwrap_or((self.pending.len(), self.bytes));
                         let next = self.pending.split_off(index);
                         let previous = std::mem::replace(&mut self.pending, next);
-                        ready = Some(self.complete(previous, at)?);
+                        ready = Some(self.complete(previous, at, on_previous)?);
                         at(&tag);
                         self.bytes -= bytes;
                     }
