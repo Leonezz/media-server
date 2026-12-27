@@ -8,7 +8,7 @@ use wire_codec::{
 
 use crate::{
     slice::{HevcParameterSets, SliceSps, se, ue},
-    vui::{Delays, SeiHrd},
+    vui::SeiHrd,
 };
 
 /// Syntax selected by a base-layer HEVC prefix SEI message.
@@ -254,10 +254,25 @@ pub struct ClockTimestamp {
     pub time_offset_value: Option<i32>,
 }
 
+// Only compare the syntax and bounds consumed by pic_timing(). The HRD
+// clock divisor gives delays their units but never changes their encoding.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TimingLayout {
     frame_info: bool,
-    delays: Option<Delays>,
+    delays: Option<DelayLayout>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DelayLayout {
+    au_bits: u32,
+    dpb_bits: u32,
+    dpb_delay_du_bits: Option<u32>,
+    decoding_units: Option<DecodingUnitLayout>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DecodingUnitLayout {
+    increment_bits: u32,
     max_units: u64,
 }
 
@@ -265,15 +280,21 @@ impl TimingLayout {
     fn from_sps(sps: &SliceSps) -> Option<Self> {
         let vui = sps.vui.as_ref()?;
         let frame_info = vui.frame_field_info_present_flag;
-        let delays = vui.sei_hrd().map(|hrd| hrd.delays);
-        let du_info = delays
-            .and_then(|d| d.sub_pic)
-            .is_some_and(|s| s.in_pic_timing);
-        (frame_info || delays.is_some()).then_some(Self {
-            frame_info,
-            delays,
-            max_units: if du_info { sps.pic_size_in_ctbs } else { 0 },
-        })
+        let delays = vui.sei_hrd().map(|hrd| {
+            let d = hrd.delays;
+            DelayLayout {
+                au_bits: d.au_bits,
+                dpb_bits: d.dpb_bits,
+                dpb_delay_du_bits: d.sub_pic.map(|sub| sub.dpb_delay_du_bits),
+                decoding_units: d.sub_pic.filter(|sub| sub.in_pic_timing).map(|sub| {
+                    DecodingUnitLayout {
+                        increment_bits: sub.du_increment_bits,
+                        max_units: sps.pic_size_in_ctbs,
+                    }
+                }),
+            }
+        });
+        (frame_info || delays.is_some()).then_some(Self { frame_info, delays })
     }
 }
 
@@ -559,14 +580,12 @@ fn pic_timing(
     out.au_cpb_removal_delay_minus1 =
         Some(b.u32_bits(f.au_cpb_removal_delay_minus1, delays.au_bits)?);
     out.pic_dpb_output_delay = Some(b.u32_bits(f.pic_dpb_output_delay, delays.dpb_bits)?);
-    let Some(sub) = delays.sub_pic else {
-        return Ok(out);
-    };
-    out.pic_dpb_output_du_delay =
-        Some(b.u32_bits(f.pic_dpb_output_du_delay, sub.dpb_delay_du_bits)?);
-    if sub.in_pic_timing {
+    if let Some(bits) = delays.dpb_delay_du_bits {
+        out.pic_dpb_output_du_delay = Some(b.u32_bits(f.pic_dpb_output_du_delay, bits)?);
+    }
+    if let Some(units) = delays.decoding_units {
         let last = b.try_map_ue(f.num_decoding_units_minus1, |v| {
-            if v >= layout.max_units || v >= *unit_budget {
+            if v >= units.max_units || v >= *unit_budget {
                 return Err(WireCodecError::InvalidData(
                     "HEVC decoding unit count exceeds picture or inspection limit",
                 ));
@@ -578,7 +597,7 @@ fn pic_timing(
         if common_delay {
             out.du_common_cpb_removal_delay_increment_minus1 = Some(b.u32_bits(
                 f.du_common_cpb_removal_delay_increment_minus1,
-                sub.du_increment_bits,
+                units.increment_bits,
             )?);
         }
         let entry = PictureDecodingUnit::F;
@@ -592,7 +611,7 @@ fn pic_timing(
                     let du_cpb_removal_delay_increment_minus1 = if !common_delay && i < last {
                         Some(b.u32_bits(
                             entry.du_cpb_removal_delay_increment_minus1,
-                            sub.du_increment_bits,
+                            units.increment_bits,
                         )?)
                     } else {
                         None
@@ -622,6 +641,7 @@ mod tests {
     use crate::{
         nalu::HevcNalUnit,
         ptl::{HevcProfileTierLevel, HevcRbspProfileTierLevel, HevcSubLayer},
+        vui::SubPicture,
     };
 
     fn field<'a>(tree: &'a SyntaxTree, path: &str) -> &'a SyntaxNode {
@@ -629,10 +649,26 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {path} in {tree}"))
     }
 
-    // Two temporal layers. The first has two schedules per HRD, the second
-    // infers one from low_delay_hrd_flag. Toggling the AU delay width lets
-    // this fixture exercise ambiguous SPS selections.
+    const SUB_PIC: SubPicture = SubPicture {
+        tick_divisor_minus2: 2,
+        du_increment_bits: 3,
+        in_pic_timing: true,
+        dpb_delay_du_bits: 4,
+    };
+
     fn sps(id: u64, au_bits: u64, count_minus1: u64) -> Bytes {
+        sps_with_sub_pic(id, au_bits, count_minus1, 64, SUB_PIC)
+    }
+
+    // Two temporal layers. The first has two schedules per HRD, the second
+    // infers one from low_delay_hrd_flag.
+    fn sps_with_sub_pic(
+        id: u64,
+        au_bits: u64,
+        count_minus1: u64,
+        width: u64,
+        sub: SubPicture,
+    ) -> Bytes {
         let mut b = MsbBitWriter::new();
         b.write_bits(8, 3).unwrap(); // VPS 0, two temporal layers, nested
         HevcRbspProfileTierLevel::try_new(
@@ -641,7 +677,7 @@ mod tests {
         )
         .unwrap()
         .write_rbsp(&mut b);
-        for value in [id, 1, 64, 64] {
+        for value in [id, 1, width, 64] {
             b.write_ue(value).unwrap();
         }
         b.write_bit(false); // no crop
@@ -660,10 +696,12 @@ mod tests {
         b.write_bits(32, 30000).unwrap();
         b.write_bits(2, 1).unwrap(); // no POC timing, HRD present
         b.write_bits(3, 7).unwrap(); // NAL and VCL HRD, sub-picture
-        b.write_bits(8, 2).unwrap();
-        b.write_bits(5, 2).unwrap(); // 3-bit DU increment
-        b.write_bit(true); // DU info in pic_timing
-        b.write_bits(5, 3).unwrap(); // 4-bit DU delay
+        b.write_bits(8, u64::from(sub.tick_divisor_minus2)).unwrap();
+        b.write_bits(5, u64::from(sub.du_increment_bits - 1))
+            .unwrap();
+        b.write_bit(sub.in_pic_timing);
+        b.write_bits(5, u64::from(sub.dpb_delay_du_bits - 1))
+            .unwrap();
         b.write_bits(12, 0).unwrap(); // three scales
         for bits in [6, au_bits, 5] {
             b.write_bits(5, bits - 1).unwrap();
@@ -798,6 +836,99 @@ mod tests {
         assert!(!HevcParameterSets::default().observe_bytes(invalid.clone()));
         let bad = HevcNalUnit::inspect_bytes(invalid).tree;
         assert_eq!(field(&bad, "cpb_cnt_minus1").status, NodeStatus::Invalid);
+    }
+
+    #[test]
+    fn picture_timing_ignores_the_clock_divisor_and_inactive_du_fields() {
+        let pt = picture(1, false);
+        for in_pic_timing in [true, false] {
+            let mut sets = HevcParameterSets::default();
+            for id in [0u8, 1] {
+                // A different DU increment width and CTB bound matter only
+                // when the decoding-unit table is present in this SEI.
+                let inactive = !in_pic_timing && id == 1;
+                let sub = SubPicture {
+                    tick_divisor_minus2: 2 + id,
+                    du_increment_bits: if inactive { 5 } else { 3 },
+                    in_pic_timing,
+                    ..SUB_PIC
+                };
+                let width = if inactive { 96 } else { 64 };
+                assert!(sets.observe_bytes(sps_with_sub_pic(id.into(), 8, 1, width, sub)));
+                let vui = sets
+                    .vui(crate::params::HevcSpsId::try_new(id).unwrap())
+                    .unwrap();
+                assert_eq!(vui.sei_hrd().unwrap().delays.sub_pic, Some(sub));
+            }
+            // 7 frame-info bits and 8 + 5 + 4 delay bits precede the DU table.
+            let payload = if in_pic_timing { &pt[..] } else { &pt[..3] };
+            let raw = body(&[(1, payload)]);
+            let parsed = decode(&raw, &sets).unwrap();
+            let report = inspect(&raw, &sets);
+            assert_eq!(report.parsed.unwrap(), parsed);
+            assert!(report.tree.diagnostics.is_empty(), "{}", report.tree);
+            let SeiData::Codec(Payload::PictureTiming(timing)) = &parsed.messages[0].data else {
+                panic!("identical picture timing syntax must be decoded")
+            };
+            assert_eq!(timing.pic_dpb_output_du_delay, Some(9));
+            assert_eq!(
+                timing.decoding_unit.len(),
+                if in_pic_timing { 2 } else { 0 }
+            );
+            let delay = field(&report.tree, "pic_dpb_output_du_delay");
+            assert_eq!(delay.value, SyntaxValue::UInt(9));
+            assert_eq!(delay.span.start, BitPos::new(4, 4));
+            assert_eq!(delay.span.effective_bits, 4);
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::new(4, 7)),
+                wire_codec::BitHit::Node(delay.id)
+            );
+        }
+    }
+
+    #[test]
+    fn picture_timing_stays_opaque_for_ambiguous_du_syntax_or_bounds() {
+        let raw = body(&[(1, &picture(1, false))]);
+        let mut sets = HevcParameterSets::default();
+        assert!(sets.observe_bytes(sps(0, 8, 1)));
+        for (width, sub) in [
+            (
+                64,
+                SubPicture {
+                    du_increment_bits: 5,
+                    ..SUB_PIC
+                },
+            ),
+            (
+                64,
+                SubPicture {
+                    dpb_delay_du_bits: 5,
+                    ..SUB_PIC
+                },
+            ),
+            (
+                64,
+                SubPicture {
+                    in_pic_timing: false,
+                    ..SUB_PIC
+                },
+            ),
+            (96, SUB_PIC),
+        ] {
+            assert!(sets.observe_bytes(sps_with_sub_pic(1, 8, 1, width, sub)));
+            let parsed = decode(&raw, &sets).unwrap();
+            let report = inspect(&raw, &sets);
+            assert_eq!(report.parsed.unwrap(), parsed);
+            assert!(matches!(parsed.messages[0].data, SeiData::Opaque));
+            assert_eq!(parsed.messages[0].interpreted_bits, 0);
+            assert!(report.tree.find_by_path("payload_bytes").is_some());
+            assert!(
+                report
+                    .tree
+                    .find_by_path("pic_dpb_output_du_delay")
+                    .is_none()
+            );
+        }
     }
 
     #[test]

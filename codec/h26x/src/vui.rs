@@ -9,7 +9,7 @@ pub enum AspectRatioIdc {
     Ratio12_11 = 2,
     Ratio10_11 = 3,
     Ratio16_11 = 4,
-    Ratio40_30 = 5,
+    Ratio40_33 = 5,
     Ratio24_11 = 6,
     Ratio20_11 = 7,
     Ratio32_11 = 8,
@@ -33,7 +33,7 @@ impl From<u8> for AspectRatioIdc {
             2 => AspectRatioIdc::Ratio12_11,
             3 => AspectRatioIdc::Ratio10_11,
             4 => AspectRatioIdc::Ratio16_11,
-            5 => AspectRatioIdc::Ratio40_30,
+            5 => AspectRatioIdc::Ratio40_33,
             6 => AspectRatioIdc::Ratio24_11,
             7 => AspectRatioIdc::Ratio20_11,
             8 => AspectRatioIdc::Ratio32_11,
@@ -59,7 +59,7 @@ impl From<AspectRatioIdc> for u8 {
             AspectRatioIdc::Ratio12_11 => 2,
             AspectRatioIdc::Ratio10_11 => 3,
             AspectRatioIdc::Ratio16_11 => 4,
-            AspectRatioIdc::Ratio40_30 => 5,
+            AspectRatioIdc::Ratio40_33 => 5,
             AspectRatioIdc::Ratio24_11 => 6,
             AspectRatioIdc::Ratio20_11 => 7,
             AspectRatioIdc::Ratio32_11 => 8,
@@ -124,4 +124,10 @@ impl From<VideoFormat> for u8 {
             VideoFormat::Reserved7 => 7,
         }
     }
+}
+
+#[test]
+fn aspect_ratio_idc_five_signals_40_by_33() {
+    assert_eq!(AspectRatioIdc::from(5), AspectRatioIdc::Ratio40_33);
+    assert_eq!(u8::from(AspectRatioIdc::Ratio40_33), 5);
 }
