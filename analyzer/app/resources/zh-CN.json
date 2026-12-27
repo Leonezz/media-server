@@ -167,6 +167,7 @@
   "audio_open": "无法打开音频输出设备",
   "audio_opening": "打开中…",
   "audio_opening_output": "正在打开音频输出",
+  "audio_source_ranges": "源比特范围",
   "audio_origin": "打开第 %{frame} 帧 · 源比特 [%{start}, %{end})",
   "audio_output": "音频输出失败",
   "audio_partial": "每声道缺少 %{missing} 个采样 · 频谱使用采样 %{first}–%{last}",

@@ -293,6 +293,27 @@ impl Evidence {
         list
     }
 
+    fn window_sources(
+        self: &Arc<Self>,
+        services: &AppServices,
+        id: &'static str,
+        sources: &Arc<[AudioOrigin]>,
+    ) -> Div {
+        let Some(count) = folded_source_count(sources) else {
+            return self.sources(services, sources);
+        };
+        stack().child(disclosure(
+            id,
+            t!("audio_source_ranges"),
+            count.to_string(),
+            WindowSources {
+                evidence: self.clone(),
+                services: services.clone(),
+                sources: sources.clone(),
+            },
+        ))
+    }
+
     fn details(self: &Arc<Self>, services: &AppServices, layout: InspectorLayout) -> Div {
         let mut panel = stack();
         let mut summary = stack().child(heading(self.probe.title));
@@ -351,7 +372,11 @@ impl Evidence {
                         )
                         .into_owned(),
                     ))
-                    .child(self.sources(services, &window.current.sources)),
+                    .child(self.window_sources(
+                        services,
+                        "audio-current-sources",
+                        &window.current.sources,
+                    )),
             );
             summary = match &window.previous {
                 Some(term) => summary.child(
@@ -364,7 +389,11 @@ impl Evidence {
                             )
                             .into_owned(),
                         ))
-                        .child(self.sources(services, &term.sources)),
+                        .child(self.window_sources(
+                            services,
+                            "audio-history-sources",
+                            &term.sources,
+                        )),
                 ),
                 None => summary.child(note(t!("audio_window_reset"))),
             };
@@ -453,6 +482,27 @@ impl Evidence {
         }
         section.child(self.sources(services, &region.sources))
     }
+}
+
+/// Do not construct a navigation action per reservoir fragment while
+/// the disclosure is closed. Each action still checks the active sample.
+#[derive(IntoElement)]
+struct WindowSources {
+    evidence: Arc<Evidence>,
+    services: AppServices,
+    sources: Arc<[AudioOrigin]>,
+}
+
+impl RenderOnce for WindowSources {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.evidence.sources(&self.services, &self.sources)
+    }
+}
+
+fn folded_source_count(sources: &[AudioOrigin]) -> Option<usize> {
+    const MAX_INLINE: usize = 8;
+    let count = physical_sources(sources).count();
+    (count > MAX_INLINE).then_some(count)
 }
 
 /// The active interval can have many simultaneous measurements. Select one
@@ -1120,6 +1170,13 @@ mod tests {
             frame_id: FrameId(frame),
             bits,
         };
+        let mut long: Vec<_> = (0..8).map(|n| part(n, 0..8)).collect();
+        long.push(part(8, 20..20));
+        assert_eq!(folded_source_count(&long), None);
+        long.extend((9..130).map(|n| part(n, 24..32)));
+        assert_eq!(folded_source_count(&long), Some(129));
+        assert_eq!(physical_sources(&long).last(), Some(part(129, 24..32)));
+
         let fragments = [
             part(4, 157..173),
             part(4, 192..193),

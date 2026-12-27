@@ -932,6 +932,7 @@ fn mp3_history_tracks_the_synthesis_delay_across_pcm_only_preroll_and_seeks() {
                 let history = result.previous.unwrap();
                 let mut expected = last.to_vec();
                 if offset < 480 {
+                    expected.retain(|src| !penultimate.iter().any(|part| part.covers(src)));
                     expected.extend_from_slice(&penultimate);
                 }
                 assert_eq!(history.sources.as_ref(), expected);
@@ -994,6 +995,38 @@ fn reused_mp3_scales_keep_exact_physical_fragments_across_the_reservoir() {
             .fields
             .contains(&("Reused scalefactors", "16 bits".into()))
     );
+
+    // The following frame initially depends on both granules. Bits
+    // inherited from gr0 already belong to its two physical fragments.
+    let next = playback()
+        .audio()
+        .decode_audio(&session, FrameId(2))
+        .unwrap()
+        .analysis();
+    let previous = |sample| {
+        next.region_page(Some(0), Some(sample), 0, 1)
+            .window
+            .unwrap()
+            .previous
+            .unwrap()
+            .sources
+    };
+    let prefix: Vec<_> = previous(479)
+        .iter()
+        .map(|s| (s.frame_id.0, s.bits.clone()))
+        .collect();
+    assert_eq!(
+        prefix,
+        [
+            (1, data - 59..data),
+            (1, data + 13..data + 23),
+            (1, data - 118..data - 59),
+            (0, 479 * 8..480 * 8),
+            (1, data..data + 13),
+        ]
+    );
+    // Once gr0 drops out, all three reused fragments of gr1 are needed.
+    assert_eq!(previous(480), window.current.sources);
 }
 
 #[test]

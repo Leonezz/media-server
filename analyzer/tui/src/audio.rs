@@ -636,11 +636,12 @@ impl<'a> Evidence<'a> {
                 evidence.limited |=
                     region.fields.len() > MAX_FIELDS || region.series.len() > MAX_SERIES;
                 evidence.regions.push(region);
-                if !evidence
-                    .window
-                    .as_ref()
-                    .is_some_and(|w| w.current.sources.as_ref() == region.sources)
-                {
+                if !evidence.window.as_ref().is_some_and(|w| {
+                    region
+                        .sources
+                        .iter()
+                        .all(|src| w.current.sources.iter().any(|part| part.covers(src)))
+                }) {
                     evidence.push(&region.sources, "Region");
                 }
             }

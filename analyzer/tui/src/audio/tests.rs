@@ -352,6 +352,7 @@ fn mp3_reservoir_sources_reveal_the_actual_earlier_record_and_back_restores_the_
     let evidence = Evidence::new(&view);
     let window = evidence.window.as_ref().unwrap();
     assert_eq!(window.first_sample, 480);
+    assert!(!evidence.origins.iter().any(|part| part.kind == "Region"));
     assert_eq!(window.current.sources[0].frame_id, frame_id);
     let history = &window.previous.as_ref().unwrap().sources;
     assert!(history[0].frame_id < frame_id);

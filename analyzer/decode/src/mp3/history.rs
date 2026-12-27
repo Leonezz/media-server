@@ -77,8 +77,11 @@ impl History {
                     // head and the penultimate granule's overlap. At slot
                     // 15, every delayed slot has been overwritten.
                     let end = GranuleWindow::TWO_GRANULE_SAMPLES;
+                    // gr1 can reuse gr0 scalefactors across reservoir
+                    // fragments. Keep them separately once gr0 expires.
                     let combined = recent
                         .iter()
+                        .filter(|src| !older.iter().any(|part| part.covers(src)))
                         .chain(older.iter())
                         .cloned()
                         .collect::<Arc<[_]>>();

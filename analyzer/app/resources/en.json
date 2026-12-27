@@ -167,6 +167,7 @@
   "audio_open": "Cannot open the audio output device",
   "audio_opening": "Opening…",
   "audio_opening_output": "Opening audio output",
+  "audio_source_ranges": "Source bit ranges",
   "audio_origin": "Open frame #%{frame} · source bits [%{start}, %{end})",
   "audio_output": "Audio output failed",
   "audio_partial": "%{missing} samples missing per channel · Spectrum uses samples %{first}–%{last}",

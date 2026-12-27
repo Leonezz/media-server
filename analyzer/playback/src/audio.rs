@@ -136,6 +136,16 @@ pub struct AudioOrigin {
     pub bits: Range<u64>,
 }
 
+impl AudioOrigin {
+    /// Coverage is physical and record-local. Adjacent fragments may have
+    /// distinct owners even when they describe the same logical field.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.frame_id == other.frame_id
+            && self.bits.start <= other.bits.start
+            && other.bits.end <= self.bits.end
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioSeries {
     pub label: String,
@@ -342,6 +352,31 @@ impl AudioWindowValues {
     }
 }
 
+impl AudioWindow<AudioWindowValues> {
+    fn reproduces(&self, current: f64, previous: f64, pcm: f32) -> bool {
+        let sum = current + previous;
+        if !pcm.is_finite() || !(sum as f32).is_finite() {
+            return false;
+        }
+        let Some(history) = &self.previous else {
+            return sum as f32 == pcm;
+        };
+        match (&self.current.value, &history.value) {
+            (AudioWindowValues::F32(_), AudioWindowValues::F32(_)) => sum as f32 == pcm,
+            (AudioWindowValues::F64(_), AudioWindowValues::F64(_)) => {
+                // Separate filter passes group additions differently. Allow
+                // only double-precision roundoff at the scale of the terms,
+                // including near cancellation and f32 rounding boundaries.
+                // Never modify the actual measured terms or the PCM sample.
+                const ROUND_OFF: f64 = 64. * f64::EPSILON;
+                let error = ROUND_OFF * (current.abs() + previous.abs());
+                error.is_finite() && (sum - error) as f32 <= pcm && pcm <= (sum + error) as f32
+            }
+            _ => false,
+        }
+    }
+}
+
 impl AudioTerm<AudioWindowValues> {
     fn at(&self, offset: usize) -> Option<AudioTerm<f64>> {
         let value = match &self.value {
@@ -416,8 +451,11 @@ impl crate::AudioAnalysis {
             Some(_) => return None,
             None => None,
         };
-        let value = current.value + previous.as_ref().map_or(0., |term| term.value);
-        if !(value as f32).is_finite() || value as f32 != self.sample(channel, sample)? {
+        if !window.reproduces(
+            current.value,
+            previous.as_ref().map_or(0., |term| term.value),
+            self.sample(channel, sample)?,
+        ) {
             return None;
         }
         Some(AudioWindow {
@@ -600,7 +638,22 @@ mod tests {
     }
 
     #[test]
-    fn a_window_requires_one_exact_finite_sum_at_a_measured_sample() {
+    fn source_coverage_requires_one_record_and_the_entire_interval() {
+        let part = |id, bits| AudioOrigin {
+            frame_id: FrameId(id),
+            bits,
+        };
+        let src = part(1, 7..30);
+        assert!(src.covers(&src));
+        assert!(src.covers(&part(1, 7..18)));
+        assert!(!src.covers(&part(2, 7..18)));
+        assert!(!src.covers(&part(1, 6..17)));
+        assert!(!src.covers(&part(1, 20..31)));
+        assert!(!src.covers(&part(1, 30..34)));
+    }
+
+    #[test]
+    fn a_window_requires_one_consistent_finite_sum_at_a_measured_sample() {
         let mut a = analysis(vec![region(AudioChannels::Global)]);
         let term = |value| AudioTerm {
             value: AudioWindowValues::F64(vec![value; 4].into_boxed_slice()),
@@ -634,7 +687,14 @@ mod tests {
         ] {
             assert!(select(&a, channel, sample).is_none());
         }
-        for case in 0..6 {
+        // Independent double-precision filter passes can cancel to a
+        // few arithmetic ulps even when the normal pass produced zero.
+        let residual = -0.5 + 2. * f64::EPSILON;
+        let probe = Arc::make_mut(a.probe.as_mut().unwrap());
+        probe.windows[0].previous = Some(term(residual));
+        let measured = select(&a, Some(0), Some(0)).unwrap();
+        assert_eq!(measured.previous.unwrap().value, residual);
+        for case in 0..9 {
             let probe = Arc::make_mut(a.probe.as_mut().unwrap());
             probe.windows = vec![window.clone()];
             let w = &mut probe.windows[0];
@@ -644,6 +704,15 @@ mod tests {
                 2 => w.previous.as_mut().unwrap().value = AudioWindowValues::F32(Box::new([-0.5])),
                 3 => w.current.sources = Arc::from([]),
                 4 => w.first_sample = 1,
+                5 => w.previous = Some(term(-0.5 + 1e-12)),
+                6 => {
+                    w.current.value = AudioWindowValues::F32(Box::new([0.5; 4]));
+                    w.previous.as_mut().unwrap().value =
+                        AudioWindowValues::F32(Box::new([-0.5 + f32::EPSILON; 4]));
+                }
+                7 => {
+                    w.previous.as_mut().unwrap().value = AudioWindowValues::F32(Box::new([-0.5; 4]))
+                }
                 _ => probe.windows.push(window.clone()),
             }
             let page = a.region_page(Some(0), Some(usize::from(case == 4)), 0, 1);
