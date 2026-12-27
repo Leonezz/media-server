@@ -137,17 +137,7 @@ impl AudioSpecificConfig {
             SpecificConfig::Ga(ga) => ga.program_config_element.as_ref().map_or(0, pce_bytes),
             SpecificConfig::SLS(sls) => sls.program_config_element.as_ref().map_or(0, pce_bytes),
             SpecificConfig::StructuredAudio(sa) => sa.retained_heap_bytes(),
-            SpecificConfig::ELD(eld) => {
-                size_of_val(eld.eld_ext_data.as_slice())
-                    + eld
-                        .eld_ext_data
-                        .iter()
-                        .map(|ext| ext.other_byte.len())
-                        .sum::<usize>()
-                    + eld.ld_sbr.as_ref().map_or(0, |sbr| {
-                        size_of_val(sbr.ld_sbr_header.sbr_headers.as_slice())
-                    })
-            }
+            SpecificConfig::ELD(eld) => eld.retained_heap_bytes(),
             SpecificConfig::ALS { config, .. } => {
                 config
                     .chan_pos

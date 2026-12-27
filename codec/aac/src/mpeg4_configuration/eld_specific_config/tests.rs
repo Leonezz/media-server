@@ -183,6 +183,7 @@ fn sbr_header_count_follows_coded_elements_and_writes_atomically() {
         assert_coverage(&report.tree);
         let sbr = eld(&asc).ld_sbr.as_ref().unwrap();
         assert_eq!(sbr.ld_sbr_header.len(), headers);
+        assert_eq!(asc.retained_heap_bytes(), headers * size_of::<SbrHeader>());
         assert!(
             sbr.ld_sbr_header
                 .iter()
@@ -223,6 +224,10 @@ fn unaligned_extensions_roundtrip_at_both_length_escapes() {
         assert_coverage(&report.tree);
         let parsed = report.parsed.unwrap();
         assert_eq!(eld(&parsed), eld(&asc));
+        assert_eq!(
+            parsed.retained_heap_bytes(),
+            size_of::<SbrHeader>() + 2 * size_of::<EldExtData>() + length + 2
+        );
         assert_eq!(parsed.to_bytes().unwrap(), bytes);
         let ty = report
             .tree
@@ -276,6 +281,7 @@ fn downscale_rates_have_exact_durations_and_reject_inconsistent_lengths() {
         let report = AudioSpecificConfig::inspect_slice(bytes);
         let asc = report.parsed.unwrap();
         assert_eq!(asc.output_sample_rate(), Some(rate));
+        assert_eq!(asc.retained_heap_bytes(), size_of::<EldExtData>());
         assert_eq!(asc.output_samples_per_frame(), Some(samples));
         assert_eq!(asc.to_bytes().unwrap().as_ref(), bytes);
         assert_coverage(&report.tree);
@@ -426,6 +432,7 @@ fn spatial_tree_payload_and_escaped_frequency_remain_bounded() {
     assert_eq!(spatial.sample_rate(), Some(48_000));
     assert_eq!(spatial.stereo().unwrap().bs_env_quant_mode, Some(true));
     assert_eq!(spatial.additional.other_byte, [0xa5]);
+    assert_eq!(asc.retained_heap_bytes(), size_of::<EldExtData>() + 1);
     assert_eq!(asc.to_bytes().unwrap().as_ref(), bytes);
     for (key, start, end) in [
         ("bs_sampling_frequency", 36, 60),

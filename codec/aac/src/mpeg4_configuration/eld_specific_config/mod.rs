@@ -73,6 +73,19 @@ pub struct ELDSpecificConfig {
 }
 
 impl ELDSpecificConfig {
+    pub(super) fn retained_heap_bytes(&self) -> usize {
+        size_of_val(self.eld_ext_data.as_slice())
+            + self
+                .eld_ext_data
+                .iter()
+                .map(EldExtData::retained_heap_bytes)
+                .sum::<usize>()
+            + self
+                .ld_sbr
+                .as_ref()
+                .map_or(0, |sbr| size_of_val(sbr.ld_sbr_header.as_slice()))
+    }
+
     /// Apply reduced-delay downscaling before the LD-SBR clock multiplier.
     /// An invalid ratio cannot define a PCM clock.
     pub(super) fn output_rate(&self, core: u32) -> Option<u32> {
@@ -201,6 +214,16 @@ pub enum EldExtData {
 }
 
 impl EldExtData {
+    // Typed fields live in the record itself. Only the remaining external
+    // payload is allocated separately, regardless of its encoded length.
+    fn retained_heap_bytes(&self) -> usize {
+        match self {
+            Self::Saoc(bytes) | Self::Reserved { data: bytes, .. } => bytes.other_byte.len(),
+            Self::Surround(config) => config.additional.other_byte.len(),
+            Self::Downscale(_) => 0,
+        }
+    }
+
     pub fn kind(&self) -> ExtensionType {
         match self {
             Self::Saoc(_) => ExtensionType::Saoc,
