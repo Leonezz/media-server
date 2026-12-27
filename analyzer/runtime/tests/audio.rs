@@ -1295,7 +1295,21 @@ fn eac3_packet_expansion_reaches_every_programme_and_matches_sample_evidence() {
         cursor.select_program(Some(AudioProgram::Complete(programme)));
         let analysis = cursor.decode_audio(&s, id).unwrap().analysis();
         let probe = analysis.probe.as_ref().unwrap();
+        let cold = cursor
+            .fresh()
+            .decode_audio(&s, FrameId(0))
+            .unwrap()
+            .analysis();
         for (channel, frame) in frames.iter().enumerate() {
+            let first = cold
+                .region_page(Some(channel), Some(0), 0, 1)
+                .window
+                .unwrap();
+            assert!(first.previous.is_none());
+            let last = cold.region_page(Some(channel), Some(1535), 0, 1);
+            let mut prior = cold.probe.as_ref().unwrap().regions[last.indices[0]]
+                .sources
+                .clone();
             for block in 0..6 {
                 let path = format!("substreams.frame[{frame}].syncframe.body.bits.audblk[{block}]");
                 let node = expanded.tree.find_by_path(&path).unwrap();
@@ -1305,7 +1319,18 @@ fn eac3_packet_expansion_reaches_every_programme_and_matches_sample_evidence() {
                 let selected = analysis.region_page(Some(channel), Some(block * 256), 0, 16);
                 assert!(!selected.indices.is_empty());
                 assert!(selected.next_cursor.is_none());
+                let window = selected.window.unwrap();
+                assert_eq!(window.channel, channel);
+                assert_eq!(window.first_sample, block * 256);
+                let previous = window.previous.unwrap();
+                assert_eq!(previous.sources.as_ref(), prior);
+                assert_eq!(
+                    window.current.value + previous.value,
+                    analysis.sample(channel, block * 256).unwrap()
+                );
+                prior = window.current.sources.to_vec();
                 for index in selected.indices {
+                    assert_eq!(probe.regions[index].sources, prior);
                     let [origin] = probe.regions[index].sources.as_slice() else {
                         panic!("expected a single physical source for {path}");
                     };
@@ -1350,6 +1375,18 @@ fn eac3_replaced_speaker_excludes_the_original_blocks_even_after_seek() {
     assert_eq!(second.indices.len(), 1);
     assert_ne!(first.indices, second.indices);
     assert!(second.next_cursor.is_none());
+    assert_eq!(first.window, second.window);
+    let quiet = first.window.unwrap();
+    let previous = quiet.previous.unwrap();
+    assert_eq!(
+        quiet.current.value + previous.value,
+        analysis.sample(0, 512).unwrap()
+    );
+    assert!(previous.sources[0].bits.start >= 7168);
+    assert_eq!(
+        previous.sources[0].bits.end,
+        quiet.current.sources[0].bits.start
+    );
     for index in first.indices.into_iter().chain(second.indices) {
         assert_eq!(
             probe.regions[index].sources,
@@ -1393,10 +1430,21 @@ fn eac3_missing_programme_is_a_gap_not_a_fallback_or_a_failed_restart() {
     )
     .unwrap();
     let fresh = cursor.fresh().decode_audio(&cold, FrameId(0)).unwrap();
-    assert_eq!(
-        cursor.decode_audio(&s, FrameId(2)).unwrap().samples,
-        fresh.samples
-    );
+    let restarted = cursor.decode_audio(&s, FrameId(2)).unwrap();
+    assert_eq!(restarted.samples, fresh.samples);
+    let analysis = restarted.analysis();
+    for channel in 0..3 {
+        let first = analysis
+            .region_page(Some(channel), Some(1), 0, 1)
+            .window
+            .unwrap();
+        assert!(first.previous.is_none());
+        let next = analysis
+            .region_page(Some(channel), Some(257), 0, 1)
+            .window
+            .unwrap();
+        assert_eq!(next.previous.unwrap().sources, first.current.sources);
+    }
     assert_eq!(ctx.pcm.samples[3072 * 3..], fresh.samples);
 }
 

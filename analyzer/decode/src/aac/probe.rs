@@ -674,6 +674,7 @@ pub(super) fn build(
     let probe = AudioProbe {
         title: "AAC",
         truncated: false,
+        windows: Vec::new(),
         synthesis: Some(AudioSynthesis {
             transform: if has_sbr {
                 "Inverse MDCT, window, overlap-add and QMF synthesis"

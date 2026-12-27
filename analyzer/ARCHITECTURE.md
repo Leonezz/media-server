@@ -1262,6 +1262,17 @@ Unknown routing and exhausted capture budgets make every page of the same
 selection partial. `AudioSynthesis` describes the transform and history that
 can contribute to an exact PCM value when bit tracing stops at coded regions.
 
+For AC-3 and E-AC-3, each substream carries the previous block's coded range
+with its window tails. Both reset and commit together, including during PCM-only
+preroll. Analysis captures the weighted terms at overlap-add, before clipping.
+The adapter maps each term to the final output speaker and translates its
+packet-relative range into physical fragments using the track's continuity
+rules. Only the first temporal block can refer to a preceding record.
+`AudioAnalysis::region_page` returns the two terms independently of the row
+cursor only when they have a unique source window and reproduce the measured
+PCM exactly. This identifies contributing blocks. Attribution to individual
+coefficients remains partial.
+
 A decoded
 window and timeline envelopes request PCM only. A selected access unit can also
 retain detailed evidence. Native speaker order and full-scale floating-point

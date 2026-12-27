@@ -1,7 +1,7 @@
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
 use super::{
-    BlockInfo, Channel, ChannelInfo, Decoder,
+    BlockInfo, Channel, ChannelInfo, Decoder, Window,
     allocation::Allocation,
     coded_order,
     coupling::Coupling,
@@ -289,7 +289,12 @@ impl Blocks {
         Ok(())
     }
 
-    pub(super) fn synthesize(&mut self, decoder: &mut Decoder, pcm: &mut [f32]) {
+    pub(super) fn synthesize(
+        &mut self,
+        decoder: &mut Decoder,
+        pcm: &mut [f32],
+        mut info: Option<&mut BlockInfo>,
+    ) {
         for (slot, &(ch, _)) in self.order.iter().enumerate() {
             let spectrum = &mut self.channels[ch];
             if decoder.drc {
@@ -308,13 +313,19 @@ impl Blocks {
                 &mut pcm[slot..],
                 self.order.len(),
                 decoder.unclipped,
+                info.as_mut().map(|block| &mut block.channels[slot].window),
             );
         }
     }
 
-    // Spectrum snapshots copy the exponent and allocation bins. Materialize
-    // them only for analysis, after the identical synthesis path has run.
-    pub(super) fn info(&self, start_bit: usize, end_bit: usize) -> BlockInfo {
+    // Allocate the spectrum and window snapshots together, after parsing
+    // all coded data. Synthesis then fills the two terms in output order.
+    pub(super) fn info(
+        &self,
+        start_bit: usize,
+        end_bit: usize,
+        previous: Option<std::ops::Range<usize>>,
+    ) -> BlockInfo {
         let channels = self
             .order
             .iter()
@@ -327,12 +338,17 @@ impl Blocks {
                     coupled: self.coupling.includes(ch),
                     gain_range: spectrum.gain_range,
                     spectrum: spectrum.info(),
+                    window: Window {
+                        current: Box::new([0.; 256]),
+                        previous: Box::new([0.; 256]),
+                    },
                 }
             })
             .collect();
         BlockInfo {
             start_bit,
             end_bit,
+            previous,
             dynamic_range: self.dynamic_range,
             rematrix: self.rematrix_ranges().map(|bins| !bins.is_empty()),
             coupling: self.coupling.info(),
@@ -387,7 +403,7 @@ fn reused_rematrix_flags_exclude_bands_above_the_current_coupling_boundary() {
     for (end, active) in [(first, false), (first + 1, true)] {
         blocks.channels[1].end = end;
         blocks.undo_rematrix();
-        assert_eq!(blocks.info(0, 1).rematrix[3], active);
+        assert_eq!(blocks.info(0, 1, None).rematrix[3], active);
         assert_eq!(
             blocks.channels[0].coefficients[first],
             if active { 3. } else { 2. }

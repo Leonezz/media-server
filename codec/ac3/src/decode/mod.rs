@@ -15,6 +15,7 @@ mod transform;
 
 use crate::trailer::{read_aux, remaining};
 use bytes::{Buf, Bytes};
+use std::ops::Range;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, InspectOptions, InspectReport, StructSchema, WireDecodeWith,
     WireInspectWith, WireSchema,
@@ -55,7 +56,22 @@ pub struct SpectrumInfo {
     pub fast_gain_code: u8,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The two weighted terms at the actual overlap-add operation, after
+/// rematrixing, coupling and any requested dynamic range gain, before clipping.
+/// A cold decoder contributes zero from its previous window.
+#[derive(Clone, PartialEq)]
+pub struct Window {
+    pub current: Box<[f32; 256]>,
+    pub previous: Box<[f32; 256]>,
+}
+
+impl std::fmt::Debug for Window {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Window").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChannelInfo {
     pub channel: Channel,
     pub block_switch: bool,
@@ -64,6 +80,7 @@ pub struct ChannelInfo {
     pub gain_range: u8,
     /// Independent coefficients. Coupled bins belong to the shared spectrum.
     pub spectrum: SpectrumInfo,
+    pub window: Window,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,11 +91,15 @@ pub struct CouplingInfo {
     pub spectrum: SpectrumInfo,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BlockInfo {
     /// Physical [start, end) relative to the input frame or packet, including side information.
     pub start_bit: usize,
     pub end_bit: usize,
+    /// Coded range of the block that supplied the previous window for this
+    /// substream. For the first temporal block it refers to the preceding
+    /// input, otherwise to this input. None means the history was reset.
+    pub previous: Option<Range<usize>>,
     /// Last signalled gain word per programme, or None for implicit unity.
     pub dynamic_range: [Option<u8>; 2],
     /// Effective bands with at least one pair of independent bins in this block.
@@ -117,12 +138,13 @@ impl DecodedFrame {
     }
 }
 
-/// Cross-frame history consists solely of the previous window tails.
+/// Cross-frame history consists of the previous window tails and their coded range.
 /// A failed CRC, malformed block, short frame or trailing bytes never changes it.
 #[derive(Clone, Debug, Default)]
 pub struct Decoder {
     config: Option<DecoderConfig>,
     overlap: Vec<[f32; 256]>,
+    previous: Option<Range<usize>>,
     drc: bool,
     unclipped: bool,
 }
@@ -150,6 +172,7 @@ impl Decoder {
     pub fn reset(&mut self) {
         self.config = None;
         self.overlap.clear();
+        self.previous = None;
     }
 
     pub fn decode(&mut self, input: &[u8]) -> Result<DecodedFrame, Ac3Error> {
@@ -271,10 +294,15 @@ impl Pending<'_> {
         for (idx, pcm) in samples.chunks_exact_mut(stride).enumerate() {
             let start = self.offset + end_bit - remaining(b);
             state.read(b, idx as u8)?;
-            state.synthesize(self.decoder, pcm);
-            if let Some(blocks) = &mut self.blocks {
-                blocks.push(state.info(start, self.offset + end_bit - remaining(b)));
-            }
+            let end = self.offset + end_bit - remaining(b);
+            // PCM-only preroll owns the exact same tails and coordinates.
+            // Allocate per-output measurements only for an analysis request.
+            let previous = self.decoder.previous.replace(start..end);
+            let info = self.blocks.as_mut().and_then(|blocks| {
+                blocks.push(state.info(start, end, previous));
+                blocks.last_mut()
+            });
+            state.synthesize(self.decoder, pcm, info);
         }
         Ok(samples)
     }

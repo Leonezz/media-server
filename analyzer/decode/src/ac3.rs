@@ -11,9 +11,9 @@ use analyzer_inputs::{
     effective_audio_config, units,
 };
 use analyzer_playback::{
-    AudioBackend, AudioChannels, AudioDecoder, AudioProbe, AudioProgram, AudioPurpose, AudioRegion,
-    AudioSeries, AudioSharing, AudioSynthesis, ChannelLayout, DecodeError, DecodeResult,
-    DecodedAudioChunk, FrameError, Speaker,
+    AudioBackend, AudioChannels, AudioDecoder, AudioOrigin, AudioProbe, AudioProgram, AudioPurpose,
+    AudioRegion, AudioSeries, AudioSharing, AudioSynthesis, AudioTerm, AudioWindow, ChannelLayout,
+    DecodeError, DecodeResult, DecodedAudioChunk, FrameError, Speaker,
 };
 use codec_ac3::{
     Ac3Config, Channel,
@@ -99,7 +99,6 @@ impl Stream {
                 let declared = declaration(access, cfg)?;
                 let layout = speakers(&channels);
                 let probe = blocks
-                    .as_ref()
                     .map(|blocks| probe(access, &frame, blocks, declared, &layout).map(Arc::new))
                     .transpose()?;
                 Ok(DecodedAudioChunk {
@@ -235,7 +234,7 @@ fn flags(flags: &[bool]) -> String {
 fn probe(
     access: &Access<'_>,
     frame: &codec_ac3::Ac3Frame,
-    blocks: &[BlockInfo],
+    blocks: [BlockInfo; 6],
     declared: Option<Ac3Config>,
     layout: &ChannelLayout,
 ) -> Result<AudioProbe, AudioIssue> {
@@ -268,6 +267,15 @@ fn probe(
             ));
         }
     }
+    let mut evidence = BlockEvidence::default();
+    append_blocks(
+        &mut evidence,
+        access,
+        BlockSource::Standard,
+        blocks,
+        cfg.acmod(),
+        layout,
+    )?;
     Ok(AudioProbe {
         truncated: false,
         synthesis: Some(AudioSynthesis {
@@ -277,14 +285,19 @@ fn probe(
         title: "AC-3",
         fields,
         sources: access.origins(0..frame.frame_size() * 8)?,
-        regions: block_regions(access, BlockSource::Standard(blocks), cfg.acmod(), layout)?,
+        regions: evidence.regions,
+        windows: evidence.windows,
     })
 }
 
 #[derive(Clone, Copy)]
 enum BlockSource<'a> {
-    Standard(&'a [BlockInfo]),
-    Enhanced(&'a Eac3FrameBlocks),
+    Standard,
+    Enhanced {
+        frame: usize,
+        first_block: usize,
+        output_channels: &'a [Option<usize>],
+    },
 }
 
 impl BlockSource<'_> {
@@ -292,38 +305,65 @@ impl BlockSource<'_> {
     /// the same final speaker assignments as the PCM interleaver.
     fn output(self, index: usize) -> Option<usize> {
         match self {
-            Self::Standard(_) => Some(index),
-            Self::Enhanced(frame) => frame.output_channels[index],
+            Self::Standard => Some(index),
+            Self::Enhanced {
+                output_channels, ..
+            } => output_channels[index],
         }
     }
 
     fn header(self, layout: &ChannelLayout) -> AudioChannels {
         match self {
-            Self::Enhanced(frame)
-                if frame.output_channels.iter().flatten().count() != layout.len() =>
-            {
-                AudioChannels::routed(
-                    frame.output_channels.iter().flatten().copied(),
-                    AudioSharing::BlockHeader,
-                )
-            }
+            Self::Enhanced {
+                output_channels, ..
+            } if output_channels.iter().flatten().count() != layout.len() => AudioChannels::routed(
+                output_channels.iter().flatten().copied(),
+                AudioSharing::BlockHeader,
+            ),
             _ => AudioChannels::Global,
         }
     }
 }
 
-fn block_regions(
+#[derive(Default)]
+struct BlockEvidence {
+    regions: Vec<AudioRegion>,
+    windows: Vec<AudioWindow<Box<[f32]>>>,
+}
+
+// The decoder decides whether a tail survived reset or a remapping. Only
+// the first temporal block may refer to a different physical access unit.
+fn previous_sources(
+    access: &Access<'_>,
+    idx: usize,
+    bits: Option<Range<usize>>,
+) -> Result<Option<Arc<[AudioOrigin]>>, AudioIssue> {
+    let Some(bits) = bits else { return Ok(None) };
+    let origins = if idx == 0 {
+        access
+            .prior(1)?
+            .ok_or(AudioIssue::InvalidUnit)?
+            .origins(bits)?
+    } else {
+        access.origins(bits)?
+    };
+    Ok(Some(origins.into()))
+}
+
+fn append_blocks(
+    evidence: &mut BlockEvidence,
     access: &Access<'_>,
     source: BlockSource<'_>,
+    blocks: impl IntoIterator<Item = BlockInfo>,
     acmod: u8,
     layout: &ChannelLayout,
-) -> Result<Vec<AudioRegion>, AudioIssue> {
-    let mut regions = Vec::new();
-    let (blocks, first_block) = match source {
-        BlockSource::Standard(blocks) => (blocks, 0),
-        BlockSource::Enhanced(frame) => (frame.blocks.as_slice(), frame.first_block),
+) -> Result<(), AudioIssue> {
+    let regions = &mut evidence.regions;
+    let first_block = match source {
+        BlockSource::Standard => 0,
+        BlockSource::Enhanced { first_block, .. } => first_block,
     };
-    for (local, block) in blocks.iter().enumerate() {
+    for (local, block) in blocks.into_iter().enumerate() {
         let start = regions.len();
         let idx = first_block + local;
         let samples = idx * 256..(idx + 1) * 256;
@@ -401,10 +441,24 @@ fn block_regions(
             }
             regions.push(region);
         }
-        for (index, channel) in block.channels.iter().enumerate() {
+        let current: Arc<[AudioOrigin]> = Arc::from(regions[start].sources.as_slice());
+        let previous = previous_sources(access, idx, block.previous)?;
+        for (index, channel) in block.channels.into_iter().enumerate() {
             let Some(output) = source.output(index) else {
                 continue;
             };
+            evidence.windows.push(AudioWindow {
+                channel: output,
+                first_sample: samples.start,
+                current: AudioTerm {
+                    value: channel.window.current,
+                    sources: current.clone(),
+                },
+                previous: previous.as_ref().map(|sources| AudioTerm {
+                    value: channel.window.previous as Box<[f32]>,
+                    sources: sources.clone(),
+                }),
+            });
             let mut region = spectrum(
                 AudioChannels::Output(output),
                 format!("Block {idx} · {}", layout.label(output)),
@@ -432,18 +486,18 @@ fn block_regions(
             }
             regions.push(region);
         }
-        if let BlockSource::Enhanced(frame) = source {
+        if let BlockSource::Enhanced { frame, .. } = source {
             // The coded block is the evidence boundary, including any
             // rematrix and coupling shared by its output channels.
             let (head, spectra) = regions[start..].split_at_mut(1);
-            head[0].fields.push(("Sync frame", frame.frame.to_string()));
+            head[0].fields.push(("Sync frame", frame.to_string()));
             for region in spectra {
-                region.fields.push(("Sync frame", frame.frame.to_string()));
+                region.fields.push(("Sync frame", frame.to_string()));
                 region.sources.clone_from(&head[0].sources);
             }
         }
     }
-    Ok(regions)
+    Ok(())
 }
 
 impl AudioDecoder for Ac3Decoder {

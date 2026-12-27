@@ -290,9 +290,53 @@ pub struct AudioSynthesis {
     pub history: &'static str,
 }
 
+/// One measured contribution and the physical block(s) that supplied it.
+/// A shared bit range describes the coded unit, not an individual coefficient.
+#[derive(Clone, PartialEq)]
+pub struct AudioTerm<T> {
+    pub value: T,
+    pub sources: Arc<[AudioOrigin]>,
+}
+
+impl<T> std::fmt::Debug for AudioTerm<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioTerm")
+            .field("sources", &self.sources)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Weighted overlap-add terms for a single output. The probe stores a block
+/// of each term, the page exposes just the requested sample from that block.
+/// Missing history after reset is different from a measured zero.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioWindow<T> {
+    pub channel: usize,
+    pub first_sample: usize,
+    pub current: AudioTerm<T>,
+    pub previous: Option<AudioTerm<T>>,
+}
+
+impl AudioTerm<Box<[f32]>> {
+    fn at(&self, offset: usize) -> Option<AudioTerm<f32>> {
+        let value = *self.value.get(offset)?;
+        if !value.is_finite()
+            || self.sources.is_empty()
+            || self.sources.iter().any(|s| s.bits.is_empty())
+        {
+            return None;
+        }
+        Some(AudioTerm {
+            value,
+            sources: self.sources.clone(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioProbe {
     pub synthesis: Option<AudioSynthesis>,
+    pub windows: Vec<AudioWindow<Box<[f32]>>>,
     pub title: &'static str,
     pub fields: Vec<(&'static str, String)>,
     /// True when the decoder reached its evidence budget.
@@ -303,18 +347,59 @@ pub struct AudioProbe {
 
 /// Indices address the original probe. The cursor is an offset in the
 /// filtered sequence, so unrelated speakers cannot consume a page.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct AudioRegionPage {
     pub indices: Vec<usize>,
     pub next_cursor: Option<usize>,
     /// Transform and history apply only to a measured sample, never a gap.
     pub synthesis: Option<AudioSynthesis>,
+    /// Independent of region pagination. Available only when the contributions
+    /// are unambiguous and add up to the measured sample.
+    pub window: Option<AudioWindow<f32>>,
     /// The provider omitted details, routing is unknown, or the selected
     /// sample has no measured PCM. Layered synthesis is not a one-bit trace.
     pub partial: bool,
 }
 
 impl crate::AudioAnalysis {
+    fn window_at(
+        &self,
+        probe: &AudioProbe,
+        channel: usize,
+        sample: usize,
+    ) -> Option<AudioWindow<f32>> {
+        let mut matching = probe.windows.iter().filter(|w| {
+            w.channel == channel
+                && sample
+                    .checked_sub(w.first_sample)
+                    .is_some_and(|i| i < w.current.value.len())
+        });
+        let window = matching.next()?;
+        let len = window.current.value.len();
+        if matching.next().is_some()
+            || window.first_sample.checked_add(len)? > self.samples_per_channel
+        {
+            return None;
+        }
+        let offset = sample - window.first_sample;
+        let current = window.current.at(offset)?;
+        let previous = match &window.previous {
+            Some(part) if part.value.len() == len => Some(part.at(offset)?),
+            Some(_) => return None,
+            None => None,
+        };
+        let value = current.value + previous.as_ref().map_or(0., |term| term.value);
+        if !value.is_finite() || value != self.sample(channel, sample)? {
+            return None;
+        }
+        Some(AudioWindow {
+            channel,
+            first_sample: window.first_sample,
+            current,
+            previous,
+        })
+    }
+
     pub fn region_page(
         &self,
         channel: Option<usize>,
@@ -340,6 +425,9 @@ impl crate::AudioAnalysis {
             return page;
         }
         page.synthesis = sample.and(probe.synthesis);
+        if let (Some(channel), Some(sample), Some(_)) = (channel, sample, page.synthesis) {
+            page.window = self.window_at(probe, channel, sample);
+        }
         page.partial = probe.truncated || page.synthesis.is_some();
         let mut skipped = 0;
         for (index, region) in probe.regions.iter().enumerate() {
@@ -399,6 +487,7 @@ mod tests {
                 title: "Test",
                 fields: Vec::new(),
                 synthesis: None,
+                windows: Vec::new(),
                 truncated: false,
                 regions,
                 sources: Vec::new(),
@@ -479,6 +568,58 @@ mod tests {
             let page = a.region_page(Some(0), sample, 0, 1);
             assert_eq!(page.synthesis, None);
             assert_eq!(page.partial, sample.is_some());
+        }
+    }
+
+    #[test]
+    fn a_window_requires_one_exact_finite_sum_at_a_measured_sample() {
+        let mut a = analysis(vec![region(AudioChannels::Global)]);
+        let term = |value| AudioTerm {
+            value: vec![value; 4].into_boxed_slice(),
+            sources: Arc::from([AudioOrigin {
+                frame_id: FrameId(1),
+                bits: 1..50,
+            }]),
+        };
+        let window = AudioWindow {
+            channel: 0,
+            first_sample: 0,
+            current: term(0.5),
+            previous: Some(term(-0.5)),
+        };
+        let probe = Arc::make_mut(a.probe.as_mut().unwrap());
+        probe.synthesis = Some(AudioSynthesis {
+            transform: "Transform",
+            history: "Overlap",
+        });
+        probe.windows.push(window.clone());
+        let select =
+            |a: &AudioAnalysis, channel, sample| a.region_page(channel, sample, 0, 1).window;
+        let zero = select(&a, Some(0), Some(0)).unwrap();
+        assert_eq!(zero.previous.unwrap().value, -0.5);
+        assert_eq!(zero.current.value, 0.5);
+        for (channel, sample) in [
+            (None, Some(0)),
+            (Some(0), None),
+            (Some(1), Some(1)),
+            (Some(0), Some(2)),
+        ] {
+            assert!(select(&a, channel, sample).is_none());
+        }
+        for case in 0..6 {
+            let probe = Arc::make_mut(a.probe.as_mut().unwrap());
+            probe.windows = vec![window.clone()];
+            let w = &mut probe.windows[0];
+            match case {
+                0 => w.current.value[0] = f32::NAN,
+                1 => w.current.value[0] = 0.25,
+                2 => w.previous.as_mut().unwrap().value = Box::new([-0.5]),
+                3 => w.current.sources = Arc::from([]),
+                4 => w.first_sample = 1,
+                _ => probe.windows.push(window.clone()),
+            }
+            let page = a.region_page(Some(0), Some(usize::from(case == 4)), 0, 1);
+            assert!(page.partial && page.window.is_none());
         }
     }
 

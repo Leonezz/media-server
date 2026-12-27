@@ -5,7 +5,7 @@ use std::{ops::Range, sync::Arc};
 
 use analyzer_app::{AnalysisView, AppCommand, AudioScope, StageDataKind};
 use analyzer_core::{FrameId, SourceId};
-use analyzer_playback::{AudioAnalysis, AudioOrigin, AudioProbe, AudioSynthesis};
+use analyzer_playback::{AudioAnalysis, AudioOrigin, AudioProbe, AudioSynthesis, AudioWindow};
 use gpui::{
     App, Div, InteractiveElement, IntoElement, ParentElement, RenderOnce,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
@@ -38,6 +38,7 @@ struct Evidence {
     selected: Vec<usize>,
     partial: bool,
     synthesis: Option<AudioSynthesis>,
+    window: Option<AudioWindow<f32>>,
     sample: Option<usize>,
     ranges: Vec<Range<usize>>,
     samples: usize,
@@ -77,16 +78,21 @@ impl Evidence {
         }
         ranges.sort_unstable_by_key(|r| (r.start, r.end));
         ranges.dedup();
-        let (selected, partial, synthesis) = if sample.is_some() {
+        let (selected, partial, synthesis, window) = if sample.is_some() {
             let page = analysis.region_page(Some(channel), sample, 0, limit);
-            (page.indices, page.partial, page.synthesis)
+            (page.indices, page.partial, page.synthesis, page.window)
         } else {
             let first = visible
                 .iter()
                 .copied()
                 .filter(|&i| ranges.first() == Some(&probe.regions[i].samples))
                 .collect();
-            (first, frame_page.partial, frame_page.synthesis)
+            (
+                first,
+                frame_page.partial,
+                frame_page.synthesis,
+                frame_page.window,
+            )
         };
         Some(Self {
             channel,
@@ -94,6 +100,7 @@ impl Evidence {
             selected,
             partial,
             synthesis,
+            window,
             source,
             frame,
             probe,
@@ -331,6 +338,32 @@ impl Evidence {
             summary = summary
                 .child(note(synthesis.transform))
                 .child(note(synthesis.history));
+        }
+        if let Some(window) = &self.window {
+            use super::waveform::pcm_level;
+            summary = summary.child(
+                stack()
+                    .id("audio-window-current")
+                    .child(note(
+                        t!(
+                            "audio_window_current",
+                            value = pcm_level(window.current.value)
+                        )
+                        .into_owned(),
+                    ))
+                    .child(self.sources(services, &window.current.sources)),
+            );
+            summary = match &window.previous {
+                Some(term) => summary.child(
+                    stack()
+                        .id("audio-window-previous")
+                        .child(note(
+                            t!("audio_window_previous", value = pcm_level(term.value)).into_owned(),
+                        ))
+                        .child(self.sources(services, &term.sources)),
+                ),
+                None => summary.child(note(t!("audio_window_reset"))),
+            };
         }
         panel = panel.child(summary);
         let (summaries, measured) = self.regions();
@@ -572,6 +605,7 @@ mod tests {
                 title: "Time measurements",
                 truncated: false,
                 synthesis: None,
+                windows: Vec::new(),
                 fields: Vec::new(),
                 regions: vec![
                     region("second", 576..1152),
@@ -935,6 +969,17 @@ mod tests {
             assert_eq!(summary.len(), 1);
             let origin = evidence.probe.regions[summary[0]].sources[0].clone();
             assert_eq!(origin.frame_id, frame);
+            let window = evidence.window.as_ref().unwrap();
+            assert_eq!(
+                window.current.sources.as_ref(),
+                std::slice::from_ref(&origin)
+            );
+            assert_eq!(window.first_sample, block * 256);
+            if block > 0 {
+                let previous = window.previous.as_ref().unwrap();
+                assert_eq!(previous.sources[0].bits.end, origin.bits.start);
+                assert_eq!(previous.sources[0].frame_id, frame);
+            }
             let byte = (origin.bits.start / 8) as usize;
             store
                 .engine
@@ -967,6 +1012,12 @@ mod tests {
                     Some(block * 256),
                 )
                 .unwrap();
+                let window = channel_view.window.as_ref().unwrap();
+                assert_eq!(window.channel, i);
+                assert_eq!(
+                    window.current.value + window.previous.as_ref().map_or(0., |p| p.value),
+                    analysis.sample(i, block * 256).unwrap()
+                );
                 let (_, measured) = channel_view.regions();
                 assert_eq!(
                     measured
