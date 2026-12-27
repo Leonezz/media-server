@@ -1,7 +1,7 @@
 //! Copy a sample range to a seekable movie. Box offsets, sample tables and
 //! track edits are owned by the same muxer that writes client recordings.
 
-use crate::{Movie, MovieInventory};
+use crate::{Movie, MovieInventory, TrackCapabilityReason};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     io::{Seek, Write},
@@ -11,19 +11,123 @@ use yams_diagnostics::ResultExt;
 
 use codec_common::audio::{AudioConfig, AudioPresentation};
 use media_core::MediaFrame as Encoded;
-use mp4_adapter::mux::{Av2RemuxEntry, Mp4Muxer, RemuxSample};
+use mp4_adapter::{
+    demux::Av2AnnexBExtractor,
+    mux::{Av2RemuxEntry, Mp4Muxer, RemuxSample},
+};
 
 use super::{ExportPlan, ExportRange, plan::Layout};
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, CodecKind, FrameId, FrameKind, MediaFrame,
-    SnapshotVec, TrackKind, ingest::mp4::Mp4Record,
+    SnapshotVec, TrackId, TrackKind,
+    ingest::mp4::{Mp4Description, Mp4Record},
 };
 
 fn missing() -> AnalyzerError {
     AnalyzerError::InvalidRange("MP4 sample has no source clock or effective configuration".into())
 }
 
-use super::{ExportTracks, PreparedExport};
+use super::{ExportTarget, ExportTracks, PreparedExport};
+
+fn check_av2_range(
+    session: &AnalysisSession,
+    track: TrackId,
+    first: FrameId,
+    last: FrameId,
+) -> AnalyzerResult<()> {
+    // A later fragment can introduce an essential group and stop sample
+    // indexing for this track. Its missing suffix has no FrameId to look up.
+    if let Some(TrackCapabilityReason::UnsupportedEssentialGroup { grouping_type }) = session
+        .track(track)
+        .and_then(|t| t.container_info.as_ref())
+        .and_then(|info| info.capabilities.reason.as_ref())
+    {
+        return Err(AnalyzerError::InvalidRange(format!(
+            "AV2 track #{} requires essential sample group {grouping_type}",
+            track.0
+        )));
+    }
+    if let Some((id, group)) = session.mp4_unsupported_visual_group(track, first, last) {
+        return Err(AnalyzerError::InvalidRange(format!(
+            "AV2 sample #{} requires visual sample group {group}",
+            id.0
+        )));
+    }
+    Ok(())
+}
+
+fn check_av2_start(session: &AnalysisSession, id: FrameId) -> AnalyzerResult<()> {
+    if session.frame(id).ok_or_else(missing)?.kind != FrameKind::VideoKey {
+        return Err(AnalyzerError::InvalidRange(format!(
+            "AV2 sample #{} must start at a closed random access point",
+            id.0
+        )));
+    }
+    Ok(())
+}
+
+fn av2_entry(session: &AnalysisSession, id: FrameId) -> AnalyzerResult<(FrameId, &Mp4Description)> {
+    let declaration = session.mp4_av2_declaration(id).ok_or_else(missing)?;
+    let origin = session.frame(declaration).ok_or_else(missing)?;
+    let frame = session.frame(id).ok_or_else(missing)?;
+    let desc = session
+        .mp4_description(id)
+        .filter(|d| {
+            d.av2_config().is_some()
+                && d.record.as_ref() == Some(&origin.payload_range)
+                && origin.track_id == frame.track_id
+        })
+        .ok_or_else(missing)?;
+    Ok((declaration, desc))
+}
+
+/// One physical sample description per elementary stream (AV2-ISOBMFF §3.4.1).
+/// A sample may activate a new in-band header without changing this entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Av2StreamPlan {
+    track: TrackId,
+    first: FrameId,
+}
+
+impl Av2StreamPlan {
+    pub(super) fn emit(
+        &self,
+        session: &AnalysisSession,
+        range: ExportRange,
+        output: &mut dyn Write,
+    ) -> AnalyzerResult<usize> {
+        let (declaration, desc) = av2_entry(session, self.first)?;
+        let mut extractor =
+            Av2AnnexBExtractor::decode_exact(session.source.slice_bytes(desc.range.clone())?)
+                .diagnose(AnalyzerError::Container)?;
+        let mut written = 0usize;
+        for frame in session.frames.range(range.start_frame..=range.end_frame) {
+            if frame.track_id != self.track || frame.kind == FrameKind::Config {
+                continue;
+            }
+            if !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                || session.mp4_av2_declaration(frame.id) != Some(declaration)
+            {
+                return Err(AnalyzerError::InvalidRange(format!(
+                    "AV2 Annex B requires consecutive samples of one sample entry (record #{})",
+                    frame.id.0
+                )));
+            }
+            let bytes = extractor
+                .extract_sample(
+                    session.mp4_config(frame.id).ok_or_else(missing)?,
+                    frame.payload_range.start as u64,
+                    session.source.slice_bytes(frame.payload_range.clone())?,
+                )
+                .diagnose(AnalyzerError::Container)?;
+            written = written.checked_add(bytes.len()).ok_or_else(|| {
+                AnalyzerError::InvalidRange("AV2 output exceeds platform limits".into())
+            })?;
+            output.write_all(&bytes)?;
+        }
+        Ok(written)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MoviePlan {
@@ -63,7 +167,11 @@ impl TrackIndex {
                 frame.kind,
                 FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
             )
-            || record.is_none_or(|r| r.config.is_none() || r.clock().is_none())
+            || record.is_none_or(|r| {
+                r.config.is_none()
+                    || r.clock().is_none()
+                    || r.status == crate::ingest::mp4::Mp4DescriptionStatus::Invalid
+            })
         {
             self.invalid.push(frame.id);
         }
@@ -77,7 +185,10 @@ impl TrackIndex {
                 self.av2_runs.push((frame.id, cfg));
             }
             if let Some((dts, epoch, codec)) = &self.previous
-                && (*dts > r.dts_ns || *epoch != r.discontinuity_sequence || *codec != frame.codec)
+                && (r.gap_before
+                    || *dts > r.dts_ns
+                    || *epoch != r.discontinuity_sequence
+                    || *codec != frame.codec)
             {
                 self.cuts.push(frame.id);
             }
@@ -133,25 +244,10 @@ impl TrackIndex {
         let changes = self.av2_runs.range(begin..end).map(|&(sample, _)| sample);
         let mut previous = None;
         for id in std::iter::once(first).chain(changes) {
-            let frame = session.frame(id).ok_or_else(missing)?;
-            let declaration = session.mp4_av2_declaration(id).ok_or_else(missing)?;
-            if previous.replace(declaration) != Some(declaration)
-                && frame.kind != FrameKind::VideoKey
-            {
-                return Err(AnalyzerError::InvalidRange(format!(
-                    "AV2 sample #{} must start at a closed random access point",
-                    id.0
-                )));
+            let (declaration, desc) = av2_entry(session, id)?;
+            if previous.replace(declaration) != Some(declaration) {
+                check_av2_start(session, id)?;
             }
-            let origin = session.frame(declaration).ok_or_else(missing)?;
-            let desc = session
-                .mp4_description(id)
-                .filter(|d| {
-                    d.av2_config().is_some()
-                        && d.record.as_ref() == Some(&origin.payload_range)
-                        && origin.track_id == frame.track_id
-                })
-                .ok_or_else(missing)?;
             let config = session.mp4_config(id).ok_or_else(missing)?;
             let entry = match slots.entry(desc.index) {
                 Entry::Occupied(slot) => slot.into_mut(),
@@ -174,8 +270,9 @@ pub(super) fn plan(
     index: &super::ExportIndex,
     session: &AnalysisSession,
     range: ExportRange,
-    selection: Option<ExportTracks>,
+    target: ExportTarget,
 ) -> AnalyzerResult<PreparedExport> {
+    let selection = target.tracks();
     let index = &index.mp4;
     let mut output = ExportRange {
         snap_to_gop_idr: false,
@@ -193,6 +290,39 @@ pub(super) fn plan(
                 })
                 .unwrap_or(range.start_frame),
         };
+    }
+    if let ExportTarget::Av2AnnexB(track) = target {
+        let entries = index
+            .get(&track)
+            .ok_or(AnalyzerError::InvalidTrackSelection)?;
+        let (first, last, _) = entries
+            .within(output)
+            .ok_or(AnalyzerError::InvalidTrackSelection)?;
+        if session.frame(first).ok_or_else(missing)?.codec != crate::codecs::AV2 {
+            return Err(AnalyzerError::InvalidTrackSelection);
+        }
+        entries.check(first, last)?;
+        check_av2_range(session, track, first, last)?;
+        check_av2_start(session, first)?;
+        let stream = Av2StreamPlan { track, first };
+        // Reconstruct incrementally during preflight, before a destination
+        // exists. This also gives dry runs an exact byte count.
+        let total_bytes = stream.emit(session, output, &mut std::io::sink())?;
+        return Ok(PreparedExport {
+            plan: ExportPlan {
+                requested_start: range.start_frame,
+                output,
+                total_bytes,
+                config_count: 1,
+                prefix_units: 0,
+                damaged_records: 0,
+                first_damaged: None,
+                first_picture: Some(first),
+                target,
+                configurations: vec![session.mp4_av2_declaration(first).ok_or_else(missing)?],
+            },
+            writer: Box::new(Layout::Av2AnnexB(stream)),
+        });
     }
     let mut tracks = ExportTracks::default();
     let mut av2 = BTreeMap::new();
@@ -245,6 +375,7 @@ pub(super) fn plan(
             AnalyzerError::InvalidRange("MP4 sample bytes exceed platform limits".into())
         })?;
         if session.frame(first).ok_or_else(missing)?.codec == crate::codecs::AV2 {
+            check_av2_range(session, track.id, first, last)?;
             config_count += entries.plan_av2(session, first, last, &mut av2)?;
             continue;
         }
@@ -308,7 +439,7 @@ pub(super) fn plan(
             damaged_records: 0,
             first_damaged: None,
             first_picture,
-            tracks: Some(tracks),
+            target: ExportTarget::Mp4(tracks),
             configurations: Vec::new(),
         },
         writer: Box::new(Layout::Mp4(MoviePlan { tracks, av2 })),

@@ -227,8 +227,8 @@ impl Track {
         draft: &mut IngestDraft,
         mut record: Mp4Record,
         mut sample: Captured,
-        location: SourceSpan,
-        desc: &Description,
+        (location, desc): (SourceSpan, &Description),
+        previous: Option<Box<State>>,
         interpreted: Option<(
             Result<InterpretedSample, Mp4AdapterError>,
             &SampleInterpreter,
@@ -237,9 +237,11 @@ impl Track {
         let packet = *sample.packets.last().expect("sample belongs to mdat");
         let mut reader = None;
         let mut failure = None;
+        let mut visual_error = None;
         let transport_error = matches!(&interpreted, Some((Err(e), _)) if !unsupported(e));
         let tu = match interpreted {
             Some((Ok(parsed), interpreter)) => {
+                visual_error = parsed.visual_error;
                 use codec_common::video::VideoFrameUnit;
                 use media_core::MediaFrame::Video;
                 let Video {
@@ -381,9 +383,21 @@ impl Track {
         } else {
             FrameKind::VideoDelta
         };
+        if visual_error.is_some() {
+            record.status = super::Mp4DescriptionStatus::Invalid;
+        }
         let first = SubUnitId(draft.sub_units.len() as u32);
         let id =
             self.index_record_with_units(draft, record, sample, Some(Units::Sample(tu.obus())));
+        if let Some(error) = visual_error {
+            inventory::issue(
+                draft,
+                packet,
+                Some(id),
+                "MP4_AV2_DIMENSIONS",
+                inventory::reason(&*error),
+            );
+        }
         let state = self.av2.as_mut().expect("bound AV2 description");
         for (&sub, obu) in draft.frames[id.0 as usize].sub_units.iter().zip(tu.obus()) {
             state.origins.insert(obu.offset, sub);
@@ -401,6 +415,13 @@ impl Track {
                     init: record.init.0,
                 }
             })?;
+        if let Some(previous) = previous {
+            draft.container_configs.video_assembly.handoff_av2_output(
+                previous.order,
+                &tu,
+                added.start,
+            );
+        }
         // The creation of the physical sample above precedes this commit.
         // Only a complete, supported and independently decodable TU can
         // promote the track, irrespective of stss and sample flags.

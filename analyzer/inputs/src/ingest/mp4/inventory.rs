@@ -14,8 +14,8 @@ use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{Mp4BoxLocation, SampleInterpreter, declared_duration},
     errors::Mp4AdapterError,
-    fragment::{TrackFragmentDefaults, TrackSample, index_fragment},
-    inventory::{Mp4TrackInventory, inventory_moov_tracks},
+    fragment::{TrackFragmentDefaults, TrackSample, index_fragment_with_visual_groups},
+    inventory::{Mp4TrackInventory, VisualGroupDefaults, inventory_moov_tracks},
     timeline::{index_track_samples, ticks_to_ns},
 };
 use mp4_formats::{
@@ -255,6 +255,7 @@ pub struct Mp4Stream {
     init: Option<PacketId>,
     epoch: Option<u64>,
     defaults: HashMap<u32, TrackFragmentDefaults>,
+    visual_groups: HashMap<u32, VisualGroupDefaults>,
     readers: HashMap<u32, SampleInterpreter>,
     non_local: HashSet<(u32, u32)>,
     trex: Vec<TrackExtendsBox>,
@@ -563,6 +564,18 @@ impl Mp4Stream {
                 )?;
             }
             let table = &trak.mdia.minf.stbl;
+            let mut groups = (trak.mdia.hdlr.handler_type == HandlerType::Video).then(|| {
+                let defaults = VisualGroupDefaults::new(table);
+                self.visual_groups.insert(track_id, defaults);
+                defaults.samples(table)
+            });
+            if let Some(kind) = groups.as_ref().and_then(|g| g.track_conflict()) {
+                draft
+                    .container_configs
+                    .mp4
+                    .visual_group_conflicts
+                    .insert(id, kind);
+            }
             let count = table.stsz.sample_count() as usize;
             if count > ((512 * 1024 * 1024) / size_of::<TrackSample>()).saturating_sub(flat.len()) {
                 issue(
@@ -579,6 +592,7 @@ impl Mp4Stream {
                         sample,
                         flags_explicit: table.stss.is_some(),
                         after_gap: false,
+                        visual_group: groups.as_mut().and_then(|g| g.next_sample()),
                     })),
                     Err(err) => issue(
                         draft,
@@ -664,7 +678,7 @@ impl Mp4Stream {
         if let Some(init) = self.init
             && let Some(state) = self.indexer.tracks.get_mut(&(init, track_id))
         {
-            state.invalidate();
+            state.break_timeline();
         }
     }
 
@@ -672,7 +686,7 @@ impl Mp4Stream {
         for (id, reader) in &mut self.readers {
             reader.invalidate();
             if let Some(state) = self.indexer.tracks.get_mut(&(init, *id)) {
-                state.invalidate();
+                state.break_timeline();
             }
         }
         for defaults in self.defaults.values_mut() {
@@ -803,22 +817,33 @@ impl Mp4Stream {
                 self.epoch = epoch;
                 self.fragment = Some(packet);
                 self.frag_senc.clear();
-                match index_fragment(payload()?, offset, &mut self.defaults, &self.trex) {
-                    Ok(index) => {
-                        if let Ok(moof) =
-                            mp4_formats::boxes::MovieFragmentBox::decode_exact(payload()?)
-                        {
-                            for traf in moof.trafs {
-                                if let Some(senc) = traf.senc {
-                                    let iv_size = draft
-                                        .container_configs
-                                        .mp4
-                                        .cenc_tracks
-                                        .get(&(init, traf.tfhd.track_id))
-                                        .map_or(8, |c| c.per_sample_iv_size);
-                                    if let Ok(entries) = senc.parse_entries(iv_size) {
-                                        self.frag_senc.insert(traf.tfhd.track_id, entries.into());
-                                    }
+                match index_fragment_with_visual_groups(
+                    payload()?,
+                    offset,
+                    &mut self.defaults,
+                    &self.trex,
+                    &self.visual_groups,
+                ) {
+                    Ok((index, moof)) => {
+                        for (source, kind) in index.visual_group_conflicts {
+                            if let Some(track) = self.indexer.tracks.get(&(init, source)) {
+                                draft
+                                    .container_configs
+                                    .mp4
+                                    .visual_group_conflicts
+                                    .insert(track.id, kind);
+                            }
+                        }
+                        for traf in moof.trafs {
+                            if let Some(senc) = traf.senc {
+                                let iv_size = draft
+                                    .container_configs
+                                    .mp4
+                                    .cenc_tracks
+                                    .get(&(init, traf.tfhd.track_id))
+                                    .map_or(8, |c| c.per_sample_iv_size);
+                                if let Ok(entries) = senc.parse_entries(iv_size) {
+                                    self.frag_senc.insert(traf.tfhd.track_id, entries.into());
                                 }
                             }
                         }
@@ -1069,18 +1094,24 @@ impl Mp4Stream {
                 .get(c)
                 .is_some_and(|r| r.source.description_index == sample.sample_description_index)
         });
-        if state.config.is_some() && config.is_none() {
+        let previous_av2 = if state.config.is_some() && config.is_none() {
             // Do not revive a file-local binding after an opaque stsd slot.
+            let previous = state.av2.take();
             state.invalidate();
-        } else if local.is_none() {
-            state.video.invalidate();
-        }
+            previous
+        } else {
+            if local.is_none() {
+                state.video.invalidate();
+            }
+            None
+        };
         let record = Mp4Record {
             init,
             sync: Some(sync),
             status,
             edited_ns: Some(edit),
             delivered: false,
+            gap_before: false,
             discontinuity_sequence: self.epoch,
             source: SampleSource {
                 track_id,
@@ -1122,8 +1153,8 @@ impl Mp4Stream {
                             kind: FrameKind::Unit,
                             damaged: false,
                         },
-                        location,
-                        &desc,
+                        (location, &desc),
+                        previous_av2,
                         av2.map(|result| (result, &*reader)),
                     )?;
                     check_sample(draft, reader, packet, frame_id, item);
@@ -1272,6 +1303,13 @@ fn check_sample(
     let track_id = item.track_id;
     let file_offset = item.sample.file_offset;
     let frame = &draft.frames[frame_id.0 as usize];
+    if let Some(kind) = item.visual_group {
+        draft
+            .container_configs
+            .mp4
+            .visual_groups
+            .insert((frame.track_id, frame_id), kind);
+    }
     if frame.is_corrupted {
         reader.invalidate();
         issue(

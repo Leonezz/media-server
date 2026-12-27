@@ -4,7 +4,7 @@ use std::{cell::Cell, num::ParseIntError, sync::Arc};
 use analyzer_app::SessionState;
 use analyzer_core::{
     AnalysisSession, AnalyzerError, ExportCapability, ExportPlan, ExportRange, ExportRequest,
-    ExportTracks, MediaTrack, TrackKind,
+    ExportTracks, MediaTrack, TrackKind, export::ExportTarget,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
@@ -141,7 +141,7 @@ fn preview(
     }
     session
         .export_plan(ExportRequest {
-            selected_tracks,
+            target: selected_tracks.map_or(ExportTarget::Source, ExportTarget::Mp4),
             range: ExportRange {
                 start_frame: start,
                 end_frame: end,

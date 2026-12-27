@@ -28,6 +28,7 @@ use media_core::{
     MediaFrame as Encoded,
     sample::{SampleClock, SamplePayload, SampleSource, SourceSpan},
 };
+use mp4_formats::fourcc::FourCC;
 use tokio_util::bytes::Bytes;
 
 use super::IngestDraft;
@@ -50,6 +51,8 @@ pub struct Mp4Record {
     pub edited_ns: Option<(i128, i128)>,
     /// Delivery evidence is optional and can arrive after the raw record.
     pub delivered: bool,
+    /// At least one unusable sample or fragment preceded this sample on its track.
+    pub gap_before: bool,
     pub status: Mp4DescriptionStatus,
     /// HLS clock shared by all renditions in the same discontinuity sequence.
     pub discontinuity_sequence: Option<u64>,
@@ -149,6 +152,11 @@ pub(crate) struct Mp4Records {
     configs: imbl::HashMap<FrameId, Configuration>,
     // In-band activation and the stored declaration have distinct origins.
     av2_declarations: imbl::HashMap<FrameId, FrameId>,
+    // Only the original sample records have a group assignment. Keep
+    // selection independent of sample-description and decoder changes.
+    visual_groups: imbl::OrdMap<(TrackId, FrameId), FourCC>,
+    // ISO/IEC 14496-12 §§10.9.1, 10.10.1 apply to the complete track.
+    visual_group_conflicts: imbl::HashMap<TrackId, FourCC>,
     // Track IDs are local to an initialization segment. Edits remain in
     // source ticks across changes of sample description and PCM clock.
     edits: imbl::HashMap<(PacketId, u32), mp4_adapter::timeline::PresentationEdit>,
@@ -275,6 +283,13 @@ pub trait Movie {
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record>;
     /// The stored av2C/au2C record for this sample's active generation.
     fn mp4_av2_declaration(&self, id: FrameId) -> Option<FrameId>;
+    /// First unsupported visual sample grouping in the inclusive record range.
+    fn mp4_unsupported_visual_group(
+        &self,
+        track: TrackId,
+        first: FrameId,
+        last: FrameId,
+    ) -> Option<(FrameId, FourCC)>;
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded>;
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget;
     fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8>;
@@ -323,6 +338,32 @@ impl Movie for AnalysisSession {
                 .filter(|f| f.codec == crate::codecs::AV2)
                 .map(|f| f.id)
         })
+    }
+
+    fn mp4_unsupported_visual_group(
+        &self,
+        track: TrackId,
+        first: FrameId,
+        last: FrameId,
+    ) -> Option<(FrameId, FourCC)> {
+        if first > last {
+            return None;
+        }
+        let mp4 = &self.builtin()?.container_configs.mp4;
+        if let Some(&kind) = mp4.visual_group_conflicts.get(&track) {
+            let frames = self.track_frames(track);
+            let start = frames.partition_point(|id| *id < first);
+            let id = frames
+                .range(start..)
+                .copied()
+                .take_while(|&id| id <= last)
+                .find(|id| mp4.frames.get(id).and_then(Mp4Record::clock).is_some())?;
+            return Some((id, kind));
+        }
+        mp4.visual_groups
+            .range((track, first)..=(track, last))
+            .next()
+            .map(|(&(_, id), &kind)| (id, kind))
     }
 
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded> {
@@ -456,6 +497,7 @@ struct Track {
     gop: u32,
     video: video::Track,
     av2: Option<Box<av2::State>>,
+    pending_gap: bool,
     presentation: Option<AudioPresentation>,
     seen_audio: bool,
 }
@@ -471,6 +513,11 @@ impl Track {
         self.video.invalidate();
     }
 
+    fn break_timeline(&mut self) {
+        self.pending_gap = true;
+        self.invalidate();
+    }
+
     fn new(id: TrackId) -> Self {
         Self {
             id,
@@ -478,6 +525,7 @@ impl Track {
             gop: 0,
             video: video::Track::default(),
             av2: None,
+            pending_gap: false,
             presentation: None,
             seen_audio: false,
         }
@@ -727,6 +775,7 @@ impl Mp4Indexer {
             sync: None,
             edited_ns: None,
             delivered: false,
+            gap_before: false,
             status: Mp4DescriptionStatus::Supported,
             discontinuity_sequence,
             dts_ns,
@@ -840,7 +889,7 @@ impl Track {
     fn index_record_with_units(
         &mut self,
         draft: &mut IngestDraft,
-        record: Mp4Record,
+        mut record: Mp4Record,
         sample: Captured,
         parsed: Option<av2::Units<'_>>,
     ) -> FrameId {
@@ -852,6 +901,11 @@ impl Track {
             kind: frame_kind,
             damaged,
         } = sample;
+        // Configuration records can be inserted before a recovered sample.
+        // The cut belongs to the media, even when it has a new declaration.
+        if frame_kind != FrameKind::Config {
+            record.gap_before = std::mem::take(&mut self.pending_gap);
+        }
         let index = draft.frames.len();
         let id = FrameId(index as u32);
         let track = &mut draft.tracks[self.id.0 as usize];

@@ -1,7 +1,7 @@
 //! Preserve the codec's choices, including superseded declarations, without
 //! retaining the metadata payloads or reconstructing layer/persistence rules.
 
-use std::{collections::BTreeSet, ops::Range};
+use std::ops::Range;
 
 use codec_av2::{
     assembly::{Av2CodedFrame, Av2MetadataSource},
@@ -38,16 +38,9 @@ impl Av2FrameMetadata {
         frame: &Av2CodedFrame,
         mut parameter: impl FnMut(usize, &Av2Obu) -> Option<SubUnitId>,
     ) -> Option<Self> {
-        let mut hashes = Vec::new();
-        let mut seen = BTreeSet::new();
         let mut bind = |source: &Av2MetadataSource| {
             let obu = parameter(source.offset(), source.obu())?;
             let unit_index = u16::try_from(source.unit_index()).ok()?;
-            if let Some(Av2MetadataPayload::DecodedFrameHash(hash)) = source.unit().syntax()
-                && seen.insert((obu.0, unit_index))
-            {
-                hashes.push(*hash);
-            }
             Some(Av2MetadataOrigin {
                 obu,
                 unit_index,
@@ -67,6 +60,14 @@ impl Av2FrameMetadata {
             .iter()
             .map(&mut bind)
             .collect::<Option<_>>()?;
+        let hashes = frame
+            .metadata()
+            .iter()
+            .filter_map(|source| match source.unit().syntax() {
+                Some(Av2MetadataPayload::DecodedFrameHash(hash)) => Some(*hash),
+                _ => None,
+            })
+            .collect();
         let timecode = match frame.timecode_sources() {
             Some([h, m, s]) => Some((frame.timecode()?, [bind(h)?, bind(m)?, bind(s)?])),
             None => None,
@@ -75,7 +76,7 @@ impl Av2FrameMetadata {
             active,
             updates,
             timecode,
-            hashes: hashes.into_boxed_slice(),
+            hashes,
         })
     }
 }

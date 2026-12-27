@@ -81,6 +81,9 @@ impl FourCC {
     pub const SUBT: Self = Self(*b"subt");
     pub const ROLL: Self = Self(*b"roll");
     pub const ESGH: Self = Self(*b"esgh");
+    pub const PASR: Self = Self(*b"pasr");
+    pub const CASG: Self = Self(*b"casg");
+    pub const ILCE: Self = Self(*b"ilce");
 
     // Sample table boxes
     pub const STSD: Self = Self(*b"stsd");
@@ -94,6 +97,7 @@ impl FourCC {
     pub const STSS: Self = Self(*b"stss");
     pub const SDTP: Self = Self(*b"sdtp");
     pub const SBGP: Self = Self(*b"sbgp");
+    pub const CSGP: Self = Self(*b"csgp");
     pub const SGPD: Self = Self(*b"sgpd");
 
     // Sample entry formats

@@ -2010,6 +2010,7 @@ mod tests {
                     sync: None,
                     edited_ns: None,
                     delivered: false,
+                    gap_before: false,
                     status: crate::ingest::mp4::Mp4DescriptionStatus::Supported,
                     init: PacketId(0),
                     source: SampleSource {
@@ -2276,6 +2277,7 @@ mod tests {
                 sync: None,
                 edited_ns: None,
                 delivered: false,
+                gap_before: false,
                 status: crate::ingest::mp4::Mp4DescriptionStatus::Supported,
                 init: PacketId(0),
                 source: SampleSource {
@@ -2835,6 +2837,7 @@ mod tests {
                     sync: None,
                     edited_ns: None,
                     delivered: false,
+                    gap_before: false,
                     status: crate::ingest::mp4::Mp4DescriptionStatus::Supported,
                     init: PacketId(0),
                     source: SampleSource {
@@ -3216,6 +3219,7 @@ mod tests {
                     sync: None,
                     edited_ns: None,
                     delivered: false,
+                    gap_before: false,
                     status: crate::ingest::mp4::Mp4DescriptionStatus::Supported,
                     init: PacketId(0),
                     source: SampleSource {

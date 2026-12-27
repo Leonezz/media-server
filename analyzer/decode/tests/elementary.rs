@@ -382,6 +382,11 @@ fn av2_redisplay_uses_its_own_grain_and_keeps_the_reconstruction_pristine() {
             assert_eq!(event.target, Ok(picture));
             assert_eq!(graph.is_explicit_redisplay(event.id), i == 1);
             let action = graph.action(event.trigger).unwrap();
+            let metadata = analyzer_inputs::ingest::elementary::assemblies(&s)
+                .unwrap()
+                .av2_metadata(action.units[0])
+                .unwrap();
+            assert_eq!(metadata.hashes.len(), 2);
             let expected = if i == 0 && key {
                 KEY
             } else if i == 1 && repeat {
@@ -408,6 +413,31 @@ fn av2_redisplay_uses_its_own_grain_and_keeps_the_reconstruction_pristine() {
             assert_eq!(av2_digest(frame), PLAIN);
         }
     }
+}
+
+#[test]
+fn av2_cancelled_hash_is_inspectable_but_not_verified() {
+    let mut data = IVF[44..286].to_vec();
+    data.extend([0x15, 0x20, 0xa1, 5, 0]);
+    data.extend([0xff; 16]);
+    data.extend([0x80, 4, 0x20, 0xa8, 5, 0x80]);
+    let s = open("cancel.av2", data);
+    let graph = s.presentation();
+    let event = &graph.displays()[0];
+    let action = graph.action(event.trigger).unwrap();
+    let md = analyzer_inputs::ingest::elementary::assemblies(&s)
+        .unwrap()
+        .av2_metadata(action.units[0])
+        .unwrap();
+    assert_eq!(md.updates.len(), 2);
+    assert!(md.active.is_empty() && md.hashes.is_empty());
+    let frame = ready(playback().video().decode_selection(
+        &s,
+        action.record,
+        VideoSelection::Display(event.id),
+        || false,
+    ));
+    assert_eq!(frame.picture_hash, None);
 }
 
 #[test]
@@ -619,6 +649,18 @@ fn av2_clip_keeps_original_sample_entry_timing_and_reordered_pixels() {
             assert_eq!(description(&original), description(&clip));
             assert_eq!(samples(&original), samples(&clip));
             verify(&clip, 3, 8, AV2_HASH);
+            let track = original.frames[key].track_id;
+            assert!(original.export_plan(dependent.av2_annex_b(track)).is_err());
+            let request = snapped.av2_annex_b(track);
+            let plan = original.export_plan(request).unwrap();
+            assert!(!plan.is_remux());
+            assert_eq!(plan.output.start_frame, key);
+            assert_eq!(plan.selected_tracks().unwrap().video, Some(track));
+            let bytes = export_sample_bytes(&original, plan.request()).unwrap();
+            assert_eq!(plan.total_bytes, bytes.len());
+            let ivf = include_bytes!("../../inputs/tests/svt-av2.ivf");
+            assert_eq!(bytes.as_ref(), [&ivf[44..286], &ivf[298..]].concat());
+            verify(&open("output.av2", bytes), 3, 8, AV2_HASH);
         }
     }
 }

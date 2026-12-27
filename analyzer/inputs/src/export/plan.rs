@@ -184,6 +184,7 @@ impl ExportIndex {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Layout {
     Mp4(mp4::MoviePlan),
+    Av2AnnexB(mp4::Av2StreamPlan),
     Flv {
         header: usize,
         configs: Vec<FrameId>,
@@ -198,20 +199,17 @@ pub(super) enum Layout {
     Raw,
 }
 
-use super::{ExportPlan, PreparedExport};
+use super::{ExportPlan, ExportTarget, PreparedExport};
 pub(super) fn prepare(
     index: &ExportIndex,
     session: &AnalysisSession,
     request: ExportRequest,
 ) -> AnalyzerResult<PreparedExport> {
-    let ExportRequest {
-        range,
-        selected_tracks,
-    } = request;
+    let ExportRequest { range, target } = request;
     if session.format == crate::formats::MP4 {
-        return mp4::plan(index, session, range, selected_tracks);
+        return mp4::plan(index, session, range, target);
     }
-    if selected_tracks.is_some() {
+    if target != ExportTarget::Source {
         return Err(AnalyzerError::InvalidRange(
             "Track selection requires an MP4 source".into(),
         ));
@@ -379,7 +377,7 @@ pub(super) fn prepare(
                 |s| s.pictures,
                 picture,
             ),
-            tracks: None,
+            target: ExportTarget::Source,
             configurations: match &layout {
                 Layout::Flv { configs, .. } => configs.clone(),
                 _ => Vec::new(),

@@ -167,7 +167,7 @@ pub enum VvcRestartParameter<'a> {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ImplicitOutputs {
     before: Vec<SubUnitId>,
     after: Vec<SubUnitId>,
@@ -575,6 +575,23 @@ impl AssemblyIndex {
         }
     }
 
+    /// At a continuous sample-entry change only display obligations survive.
+    /// Never link the old parameter, reference or reconstruction histories.
+    pub(super) fn handoff_av2_output(
+        &mut self,
+        previous: Av2History,
+        successor: &Av2TemporalUnit,
+        first_frame: usize,
+    ) {
+        let mut before = previous.order.finish_before_reconfiguration(successor);
+        if !before.is_empty() {
+            let trigger = SubUnitId(self.frames[first_frame].coded.start as u32);
+            let outputs = self.implicit.entry(trigger).or_default();
+            before.append(&mut outputs.before);
+            outputs.before = before;
+        }
+    }
+
     /// Attach a codec-validated TU in record order. Container readers can
     /// supply externally delimited samples and configuration OBUs in a
     /// different part of the file. No synthetic delimiter or clock is added.
@@ -670,17 +687,25 @@ impl AssemblyIndex {
                         bind(source.offset(), source.obu())?;
                     }
                 }
-                for timing in frame.removal_timings() {
-                    if let Some(set) = timing.operating_points {
-                        let id = origin(set.offset)?;
-                        let unit = units.get(id.0 as usize)?;
-                        if unit.byte_range.start != set.offset
-                            || unit.kind != av2_kind(Av2ObuType::OperatingPointSet)
-                        {
-                            return None;
-                        }
-                        selected.push(id);
+                let timing_sets = frame
+                    .removal_timings()
+                    .iter()
+                    .filter_map(|t| t.operating_points);
+                let layer = 1u32 << frame.header().xlayer_id();
+                let color_sets = tu
+                    .operating_point_colors()
+                    .iter()
+                    .filter(|binding| binding.xlayer_map & layer != 0)
+                    .map(|binding| binding.source.set);
+                for set in timing_sets.chain(color_sets) {
+                    let id = origin(set.offset)?;
+                    let unit = units.get(id.0 as usize)?;
+                    if unit.byte_range.start != set.offset
+                        || unit.kind != av2_kind(Av2ObuType::OperatingPointSet)
+                    {
+                        return None;
                     }
+                    selected.push(id);
                 }
                 if !frame.metadata().is_empty() || !frame.metadata_updates().is_empty() {
                     let bound = Av2FrameMetadata::bind(frame, |offset, obu| {

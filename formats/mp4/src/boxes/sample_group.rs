@@ -1,3 +1,8 @@
+mod compact;
+pub use compact::{
+    CompactGroupIndex, CompactGroupPattern, CompactGroupWidth, CompactSampleToGroupBox,
+};
+
 use std::{borrow::Cow, collections::BTreeSet};
 
 use bytes::{Buf, Bytes};
@@ -9,8 +14,41 @@ use wire_codec::{
 use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
-    header::FullBoxHeader,
+    header::{FullBoxHeader, encode_box},
 };
+
+/// Alternative sample-to-group representations, retained in wire order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SampleGroupMapping {
+    Runs(SampleToGroupBox),
+    Compact(CompactSampleToGroupBox),
+}
+
+impl SampleGroupMapping {
+    pub fn grouping_type(&self) -> FourCC {
+        match self {
+            Self::Runs(v) => v.grouping_type,
+            Self::Compact(v) => v.grouping_type,
+        }
+    }
+
+    pub fn grouping_type_parameter(&self) -> Option<u32> {
+        match self {
+            Self::Runs(v) => v.grouping_type_parameter,
+            Self::Compact(v) => v.grouping_type_parameter,
+        }
+    }
+
+    pub(super) fn encode_box(&self, in_fragment: bool) -> Mp4FormatResult<Bytes> {
+        match self {
+            Self::Runs(v) => encode_box(FourCC::SBGP, v),
+            Self::Compact(v) => {
+                v.check_scope(in_fragment)?;
+                encode_box(FourCC::CSGP, v)
+            }
+        }
+    }
+}
 
 /// Packed 8-bit sample dependency byte inside `sdtp` (ISO/IEC 14496-12 §8.6.4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -136,10 +174,14 @@ pub struct SampleToGroupBox {
     pub entries: Vec<SampleToGroupEntry>,
 }
 
-fn check_grouping_parameter(grouping_type: FourCC, parameter: u32) -> Mp4FormatResult<u32> {
+fn check_grouping_parameter(
+    box_type: FourCC,
+    grouping_type: FourCC,
+    parameter: u32,
+) -> Mp4FormatResult<u32> {
     if grouping_type == FourCC::ESGH && parameter != 0 {
         return Err(Mp4FormatError::InvalidField {
-            box_type: FourCC::SBGP,
+            box_type,
             field: "grouping_type_parameter",
             reason: format!("esgh requires zero, got {parameter}"),
         });
@@ -159,7 +201,7 @@ impl WireInspect for SampleToGroupBox {
         let grouping_type = FourCC::from_be_u32(c.u32_be(f.grouping_type)?);
         let grouping_type_parameter = if full_header.version == 1 {
             Some(c.try_map_u32_be(f.grouping_type_parameter, |parameter| {
-                check_grouping_parameter(grouping_type, parameter)
+                check_grouping_parameter(FourCC::SBGP, grouping_type, parameter)
             })?)
         } else {
             None
@@ -204,6 +246,7 @@ impl WireEncode for SampleToGroupBox {
             .map_err(|_| Mp4FormatError::SizeOverflow("sbgp entry count"))?;
         FullBoxHeader::require_v0_v1(FourCC::SBGP, self.full_header.version)?;
         let parameter = check_grouping_parameter(
+            FourCC::SBGP,
             self.grouping_type,
             self.grouping_type_parameter.unwrap_or(0),
         )?;
@@ -338,6 +381,18 @@ pub struct SampleGroupDescriptionBox {
 }
 
 impl SampleGroupDescriptionBox {
+    /// ISO/IEC 14496-12 §8.9.3.1. No fragment may add descriptions of this type.
+    pub fn static_group_description(&self) -> bool {
+        const STATIC_GROUP_DESCRIPTION: u32 = 0x000001;
+        self.full_header.flags & STATIC_GROUP_DESCRIPTION != 0
+    }
+
+    /// ISO/IEC 14496-12 §8.9.3.1. All samples use the applicable default.
+    pub fn static_mapping(&self) -> bool {
+        const STATIC_MAPPING: u32 = 0x000002;
+        self.full_header.flags & STATIC_MAPPING != 0
+    }
+
     /// ISO/IEC 14496-12 §8.9.3.1. A reader must understand these descriptions
     /// before processing the track, even if no explicit mapping is present.
     pub fn is_essential(&self) -> bool {

@@ -420,6 +420,88 @@ fn av2_pending_picture_can_trigger_earlier_displays() {
 }
 
 #[test]
+fn av2_annex_b_preflights_the_selected_track_and_reopens_the_written_stream() {
+    use analyzer_inputs::demo::{Av2SampleEntryKind::*, build_av2_mp4};
+
+    let temp = tempfile::tempdir().unwrap();
+    let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+    let elementary = [&ivf[44..286], &ivf[298..]].concat();
+    for (kind, fragmented) in [(Av02, false), (Au02, true)] {
+        let file = temp.path().join("source.mp4");
+        std::fs::write(&file, build_av2_mp4(kind, fragmented)).unwrap();
+        let out = temp.path().join(format!("{kind:?}.av2"));
+        let path = out.to_str().unwrap();
+        let input = file.to_str().unwrap();
+        let args = [
+            "extract",
+            input,
+            "--av2-annex-b",
+            "--from",
+            "0ms",
+            "--to",
+            "120ms",
+            "--clock",
+            "dts",
+            "-o",
+            path,
+        ];
+        let with = |extra: &[&'static str]| {
+            args.iter()
+                .copied()
+                .chain(extra.iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let plan = report(&with(&["--dry-run"]));
+        assert!(!out.exists());
+        let plan = &plan["data"];
+        assert_eq!(plan["remux"], false);
+        assert_eq!(plan["file_bytes"], elementary.len());
+        assert_eq!(plan["output"]["format"], "av2-annex-b");
+        assert_eq!(plan["output"]["records"], 3);
+        assert_eq!(plan["output"]["tracks"][0]["records"], 3);
+        assert_eq!(plan["output"]["tracks"].as_array().unwrap().len(), 1);
+        probe(&with(&["--audio-track", "0"]), 2);
+        probe(&with(&["--video-track", "9"]), 2);
+        let first = plan["first_picture"].as_u64().unwrap() + 1;
+        let record = first.to_string();
+        let exact = [
+            "extract",
+            input,
+            "--av2-annex-b",
+            "--start",
+            &record,
+            "--end",
+            &record,
+            "--no-snap-idr",
+            "-o",
+            path,
+        ];
+        probe(&exact, 2);
+        assert!(!out.exists());
+        let written = report(&with(&["--video-track", "0"]));
+        assert_eq!(written["data"]["output"], plan["output"]);
+        assert_eq!(written["data"]["file_bytes"], plan["file_bytes"]);
+        assert_eq!(std::fs::read(&out).unwrap(), elementary);
+        let readback = report(&["info", path]);
+        assert_eq!(readback["data"]["counts"]["pictures"], 3);
+        assert_eq!(readback["data"]["clocks"]["pts"], false);
+        probe(&args, 1);
+        assert_eq!(std::fs::read(&out).unwrap(), elementary);
+    }
+    probe(
+        &[
+            "extract",
+            "../inputs/tests/svt-av2.ivf",
+            "--av2-annex-b",
+            "--records",
+            "0..1",
+            "--dry-run",
+        ],
+        4,
+    );
+}
+
+#[test]
 fn vvc_and_av2_extract_exact_physical_ranges_even_after_a_keyframe() {
     let dir = tempfile::tempdir().unwrap();
     let raw = dir.path().join("source.av2");

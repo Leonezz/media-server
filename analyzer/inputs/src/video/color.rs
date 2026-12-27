@@ -135,7 +135,24 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
             let FrameSyntax::Av2 { color, .. } = frame.syntax else {
                 return None;
             };
-            color.map(av2_signal)
+            if let Some(color) = color {
+                return Some(av2_signal(color));
+            }
+            // MP4 forbids an in-sample CI. Without nclx, the activated
+            // configuration may still carry colour from the selected LCR or
+            // OPS. Bind it to the producer, never to a later display trigger.
+            use crate::MovieInventory;
+            if session.mp4_description(producer.record)?.color.is_some() {
+                return None;
+            }
+            let MediaFrame::VideoConfig { config, .. } = session.mp4_config(producer.record)?
+            else {
+                return None;
+            };
+            let VideoConfig::Av2(active) = config.as_ref() else {
+                return None;
+            };
+            active.color().map(av2_signal)
         }
         codecs::VP9_ID => {
             use crate::{

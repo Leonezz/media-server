@@ -54,8 +54,9 @@ pub use media_header::{
 pub use moov::{EditBox, MediaBox, MediaInformationBox, MovieBox, SampleTableBox, TrackBox};
 pub use mvhd::MovieHeaderBox;
 pub use sample_group::{
-    SampleDependencyFlags, SampleDependencyTypeBox, SampleGroupDescriptionBox,
-    SampleGroupDescriptionEntry, SampleToGroupBox, SampleToGroupEntry,
+    CompactSampleToGroupBox, SampleDependencyFlags, SampleDependencyTypeBox,
+    SampleGroupDescriptionBox, SampleGroupDescriptionEntry, SampleGroupMapping, SampleToGroupBox,
+    SampleToGroupEntry,
 };
 pub use sample_table::{
     ChunkOffsetBox, CompactSampleSizeBox, CompositionOffsetBox, CttsEntries, CttsEntryV0,

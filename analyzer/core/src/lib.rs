@@ -54,8 +54,8 @@ pub use detect::{
 };
 pub use errors::{AnalyzerError, AnalyzerResult};
 pub use export::{
-    ExportCapability, ExportPlan, ExportRange, ExportRequest, ExportTracks, export_doctor_json,
-    export_doctor_markdown, export_sample_bytes,
+    ExportCapability, ExportPlan, ExportRange, ExportRequest, ExportTarget, ExportTracks,
+    export_doctor_json, export_doctor_markdown, export_sample_bytes,
 };
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
 pub use inspect::{

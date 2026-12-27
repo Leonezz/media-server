@@ -6,8 +6,9 @@ use wire_codec::{
 
 use crate::{
     boxes::{
-        LevelAssignmentBox, ProtectionSystemSpecificHeaderBox, SampleDependencyTypeBox,
-        SampleGroupDescriptionBox, SampleToGroupBox, TrackExtensionPropertiesBox,
+        CompactSampleToGroupBox, LevelAssignmentBox, ProtectionSystemSpecificHeaderBox,
+        SampleDependencyTypeBox, SampleGroupDescriptionBox, SampleGroupMapping, SampleToGroupBox,
+        TrackExtensionPropertiesBox,
         cenc::{
             SampleAuxiliaryInformationOffsetsBox, SampleAuxiliaryInformationSizesBox,
             SampleEncryptionBox,
@@ -996,6 +997,10 @@ impl WireEncode for TrackRunBox {
     box_payload,
     doc = "Bounded payload byte range of a child box inside traf."
 )]
+#[wire_scope(
+    csgp,
+    doc = "Compact mapping in the ordered list of sample group mappings."
+)]
 #[wire_transient(
     unknown_box,
     doc = "Unrecognized or duplicate child box payload skipped inside traf."
@@ -1011,8 +1016,8 @@ pub struct TrackFragmentBox {
     pub truns: Vec<TrackRunBox>,
     /// Optional SampleDependencyTypeBox (sdtp) supplying per-sample dependency flags for this fragment.
     pub sdtp: Option<SampleDependencyTypeBox>,
-    /// SampleToGroupBox (sbgp) tables mapping fragment samples to sample groups, indexed in encounter order.
-    pub sbgp: Vec<SampleToGroupBox>,
+    /// Run and compact mappings of fragment samples to sample groups, in encounter order.
+    pub sbgp: Vec<SampleGroupMapping>,
     /// SampleGroupDescriptionBox (sgpd) tables defining fragment-local sample group entries, indexed in encounter order.
     pub sgpd: Vec<SampleGroupDescriptionBox>,
     /// SampleAuxiliaryInformationSizesBox (saiz) tables giving per-sample auxiliary information sizes, indexed in encounter order.
@@ -1095,7 +1100,13 @@ impl WireInspect for TrackFragmentBox {
                 let idx = sbgp.len() as u32;
                 let parsed = sub.scope_indexed(f.sbgp, idx, SampleToGroupBox::decode_wire)?;
                 finish_exact_sub(sub)?;
-                sbgp.push(parsed);
+                sbgp.push(SampleGroupMapping::Runs(parsed));
+            } else if t == FourCC::CSGP {
+                let idx = sbgp.len() as u32;
+                let parsed =
+                    sub.scope_indexed(f.csgp, idx, CompactSampleToGroupBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                sbgp.push(SampleGroupMapping::Compact(parsed));
             } else if t == FourCC::SGPD {
                 let idx = sgpd.len() as u32;
                 let parsed =
@@ -1175,7 +1186,7 @@ impl WireEncode for TrackFragmentBox {
                 writer.write_slice(&encode_box(FourCC::SDTP, sdtp)?);
             }
             for sbgp in &self.sbgp {
-                writer.write_slice(&encode_box(FourCC::SBGP, sbgp)?);
+                writer.write_slice(&sbgp.encode_box(true)?);
             }
             for sgpd in &self.sgpd {
                 writer.write_slice(&encode_box(FourCC::SGPD, sgpd)?);

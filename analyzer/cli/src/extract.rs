@@ -4,8 +4,10 @@ use std::{ops::Range, path::PathBuf};
 
 use analyzer_core::{
     AnalysisSession, ExportCapability, ExportRange, ExportRequest, ExportTracks, FrameKind,
-    TrackId, TrackKind, export::ExistingFile,
+    TrackId, TrackKind,
+    export::{ExistingFile, ExportTarget},
 };
+use analyzer_inputs::MovieInventory;
 use clap::Args;
 use serde_json::json;
 
@@ -48,6 +50,9 @@ pub struct Request {
     /// Zero-based MP4 audio track. Omit video for audio only.
     #[arg(long)]
     pub audio_track: Option<u32>,
+    /// Reconstruct AV2 Annex B from one clear MP4 video track. No audio or timestamps.
+    #[arg(long = "av2-annex-b", conflicts_with = "audio_track")]
+    pub av2_annex_b: bool,
     /// Show the validated plan without opening a destination.
     #[arg(long)]
     pub dry_run: bool,
@@ -80,7 +85,7 @@ impl Request {
         Ok(())
     }
 
-    fn tracks(&self, s: &AnalysisSession) -> Result<Option<ExportTracks>, ProbeError> {
+    fn target(&self, s: &AnalysisSession) -> Result<ExportTarget, ProbeError> {
         for (track, kind) in [
             (self.video_track, TrackKind::Video),
             (self.audio_track, TrackKind::Audio),
@@ -93,11 +98,33 @@ impl Request {
                 ));
             }
         }
+        if self.av2_annex_b {
+            let mut candidates = s.tracks.iter().filter(|track| {
+                track.kind == TrackKind::Video
+                    && self.video_track.is_none_or(|id| track.id == TrackId(id))
+                    && s.mp4_descriptions(track.id)
+                        .iter()
+                        .any(|desc| desc.codec == analyzer_inputs::codecs::AV2)
+            });
+            let video = candidates.next().ok_or(ProbeError::Unavailable(
+                "--av2-annex-b requires an AV2 video track in MP4",
+            ))?;
+            if candidates.next().is_some() {
+                return Err(ProbeError::Usage(
+                    "multiple AV2 tracks, select one with --video-track",
+                ));
+            }
+            return Ok(ExportTarget::Av2AnnexB(video.id));
+        }
         Ok(
-            (self.video_track.is_some() || self.audio_track.is_some()).then_some(ExportTracks {
-                video: self.video_track.map(TrackId),
-                audio: self.audio_track.map(TrackId),
-            }),
+            if self.video_track.is_some() || self.audio_track.is_some() {
+                ExportTarget::Mp4(ExportTracks {
+                    video: self.video_track.map(TrackId),
+                    audio: self.audio_track.map(TrackId),
+                })
+            } else {
+                ExportTarget::Source
+            },
         )
     }
 
@@ -164,17 +191,14 @@ impl Request {
                 "this recording has no clip exporter",
             ));
         }
-        let selected_tracks = self.tracks(s)?;
-        let (start_frame, end_frame, matched) = self.bounds(s, selected_tracks)?;
+        let target = self.target(s)?;
+        let (start_frame, end_frame, matched) = self.bounds(s, target.tracks())?;
         let range = ExportRange {
             start_frame,
             end_frame,
             snap_to_gop_idr: !self.no_snap_idr,
         };
-        let clip = s.prepare_clip(ExportRequest {
-            range,
-            selected_tracks,
-        })?;
+        let clip = s.prepare_clip(ExportRequest { range, target })?;
         let plan = clip.plan();
         let first = plan.output.start_frame;
         let end = plan.output.end_frame;
@@ -183,19 +207,26 @@ impl Request {
         for track in s
             .tracks
             .iter()
-            .filter(|t| plan.tracks.is_none_or(|v| v.contains(t.id)))
+            .filter(|t| plan.selected_tracks().is_none_or(|v| v.contains(t.id)))
         {
             let records = s.track_frames(track.id);
             let begin = records.partition_point(|id| (id.0 as usize) < first);
             let finish = records.partition_point(|id| id.0 as usize <= end);
-            if begin == finish {
+            let mut selected = records.range(begin..finish).copied().filter(|&id| {
+                !self.av2_annex_b || s.frame(id).is_some_and(|f| f.kind != FrameKind::Config)
+            });
+            let Some(first_record) = selected.next() else {
                 continue;
-            }
-            let count = finish - begin;
+            };
+            let (last_record, count) = if self.av2_annex_b {
+                selected.fold((first_record, 1usize), |(_, count), id| (id, count + 1))
+            } else {
+                (records[finish - 1], finish - begin)
+            };
             total += count;
             tracks.push(
-                json!({"track":track.id,"kind":track.kind,"first_record":records[begin],
-                "last_record":records[finish-1],"records":count}),
+                json!({"track":track.id,"kind":track.kind,"first_record":first_record,
+                "last_record":last_record,"records":count}),
             );
         }
         let mut report = Report::new(
@@ -218,6 +249,9 @@ impl Request {
                 "file_bytes":(!plan.is_remux()).then_some(plan.total_bytes),
             }),
         );
+        if self.av2_annex_b {
+            report.data["output"]["format"] = "av2-annex-b".into();
+        }
         if plan.damaged_records > 0 {
             report.partial(json!({"code":"damaged_records","count":plan.damaged_records,"first":plan.first_damaged}));
             if strict {

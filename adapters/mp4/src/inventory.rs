@@ -1,5 +1,8 @@
 //! Read-only ISO BMFF track inventory independent of playback track selection and decoders.
 
+mod visual;
+pub use visual::{VisualGroupDefaults, VisualSampleGroups};
+
 use std::ops::Range;
 
 use bytes::Bytes;

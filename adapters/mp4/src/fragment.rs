@@ -14,7 +14,7 @@ use wire_codec::WireDecode;
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    inventory::unsupported_essential_group,
+    inventory::{VisualGroupDefaults, unsupported_essential_group},
     timeline::{IndexedSample, ticks_to_ns, u_ticks_to_ns},
 };
 
@@ -257,6 +257,8 @@ pub struct TrackSample {
     pub sample: IndexedSample,
     pub flags_explicit: bool,
     pub after_gap: bool,
+    /// First unsupported visual mapping in an inventory with group bindings.
+    pub visual_group: Option<FourCC>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -273,6 +275,9 @@ pub struct FragmentIssue {
 pub struct FragmentIndex {
     /// Per-traf declarations, including runs whose payload cannot be located.
     pub declared_counts: Vec<(u32, u64)>,
+    /// A dynamic grouping conflicts with a static property in an entry of
+    /// this track. This affects the entire initialization.
+    pub visual_group_conflicts: Vec<(u32, FourCC)>,
     pub samples: Vec<TrackSample>,
     /// First failure per affected traf. Bound diagnostics even when one
     /// invalid offset propagates to thousands of subsequent samples.
@@ -300,26 +305,73 @@ pub fn index_fragment_with_durations(
     moof_offset: u64,
     tracks: &mut HashMap<u32, TrackFragmentDefaults>,
     all_trex: &[TrackExtendsBox],
-    mut on_duration: impl FnMut(DurationBinding, FragmentRowResult<'_>),
+    on_duration: impl FnMut(DurationBinding, FragmentRowResult<'_>),
 ) -> Mp4AdapterResult<FragmentIndex> {
     let moof = decode_moof(payload, MAX_FILE_FRAGMENT_SAMPLES)?;
-    for (id, kind) in essential_groups(&moof) {
+    index_decoded_fragment(&moof, moof_offset, tracks, all_trex, None, on_duration)
+}
+
+/// Inspect visual mappings and retain the very same parsed fragment for
+/// other sample auxiliary data. The caller chooses the initialization.
+pub fn index_fragment_with_visual_groups(
+    payload: Bytes,
+    moof_offset: u64,
+    tracks: &mut HashMap<u32, TrackFragmentDefaults>,
+    all_trex: &[TrackExtendsBox],
+    groups: &HashMap<u32, VisualGroupDefaults>,
+) -> Mp4AdapterResult<(FragmentIndex, MovieFragmentBox)> {
+    let moof = decode_moof(payload, MAX_FILE_FRAGMENT_SAMPLES)?;
+    let index = index_decoded_fragment(
+        &moof,
+        moof_offset,
+        tracks,
+        all_trex,
+        Some(groups),
+        |_, _| {},
+    )?;
+    Ok((index, moof))
+}
+
+fn index_decoded_fragment(
+    moof: &MovieFragmentBox,
+    moof_offset: u64,
+    tracks: &mut HashMap<u32, TrackFragmentDefaults>,
+    all_trex: &[TrackExtendsBox],
+    groups: Option<&HashMap<u32, VisualGroupDefaults>>,
+    mut on_duration: impl FnMut(DurationBinding, FragmentRowResult<'_>),
+) -> Mp4AdapterResult<FragmentIndex> {
+    for (id, kind) in essential_groups(moof) {
         if let Some(track) = tracks.get_mut(&id) {
             track.unsupported_essential_group.get_or_insert(kind);
         }
     }
     let mut samples = Vec::new();
+    let mut visual_group_conflicts = Vec::new();
+    let mut active = None;
     let resolved = resolve_layout(
-        &moof,
+        moof,
         moof_offset,
         all_trex,
         |id| tracks.get(&id),
         |_| None,
         false,
-        |binding, row, _| {
+        |binding, row, sample_in_traf| {
             on_duration(binding, row);
+            if sample_in_traf == 0 {
+                active = groups
+                    .and_then(|g| g.get(&binding.track_id))
+                    .map(|g| g.fragment(&moof.trafs[binding.traf]));
+                if let Some(kind) = active.as_ref().and_then(|g| g.track_conflict()) {
+                    visual_group_conflicts.push((binding.track_id, kind));
+                }
+            }
+            // Advance even when this sample will not survive indexing.
+            let visual_group = active.as_mut().and_then(|g| g.next_sample());
             if let Ok(item) = row {
-                samples.push(*item);
+                samples.push(TrackSample {
+                    visual_group,
+                    ..*item
+                });
             }
         },
     )?;
@@ -330,7 +382,8 @@ pub fn index_fragment_with_durations(
     }
     samples.sort_by_key(|s| s.sample.dts_ns);
     Ok(FragmentIndex {
-        declared_counts: crate::inventory::counts_from_moof(&moof),
+        declared_counts: crate::inventory::counts_from_moof(moof),
+        visual_group_conflicts,
         samples,
         issues: resolved.issues,
         trailing_gaps: resolved.gaps,
@@ -498,6 +551,7 @@ fn resolve_layout<'a>(
                         },
                         flags_explicit: flags.is_some(),
                         after_gap: layout.gaps.remove(&track_id),
+                        visual_group: None,
                     }),
                     sample_in_traf,
                 );

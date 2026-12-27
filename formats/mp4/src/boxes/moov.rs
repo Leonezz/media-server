@@ -8,14 +8,14 @@ use wire_codec::{
 
 use crate::{
     boxes::{
-        DataInformationBox, EditListBox, HandlerBox, HandlerType, HintMediaHeaderBox,
-        MediaHeaderBox, MediaHeaderVariant, MetaBox, MovieExtendsBox, MovieHeaderBox,
-        NullMediaHeaderBox, ProtectionSystemSpecificHeaderBox,
+        CompactSampleToGroupBox, DataInformationBox, EditListBox, HandlerBox, HandlerType,
+        HintMediaHeaderBox, MediaHeaderBox, MediaHeaderVariant, MetaBox, MovieExtendsBox,
+        MovieHeaderBox, NullMediaHeaderBox, ProtectionSystemSpecificHeaderBox,
         SampleAuxiliaryInformationOffsetsBox, SampleAuxiliaryInformationSizesBox,
         SampleDependencyTypeBox, SampleDescriptionBox, SampleEncryptionBox,
-        SampleGroupDescriptionBox, SampleSizeBox, SampleToChunkBox, SampleToGroupBox,
-        SoundMediaHeaderBox, SubtitleMediaHeaderBox, SyncSampleBox, TimeToSampleBox,
-        TrackHeaderBox, TrackReferenceBox, UserDataBox, VideoMediaHeaderBox,
+        SampleGroupDescriptionBox, SampleGroupMapping, SampleSizeBox, SampleToChunkBox,
+        SampleToGroupBox, SoundMediaHeaderBox, SubtitleMediaHeaderBox, SyncSampleBox,
+        TimeToSampleBox, TrackHeaderBox, TrackReferenceBox, UserDataBox, VideoMediaHeaderBox,
         sample_table::{ChunkOffsetBox, CompactSampleSizeBox, CompositionOffsetBox},
     },
     errors::{Mp4FormatError, Mp4FormatResult},
@@ -104,6 +104,10 @@ impl WireEncode for EditBox {
     stz2,
     doc = "Compact sample size ('stz2') child payload, unpacked into stsz when no 'stsz' was seen."
 )]
+#[wire_scope(
+    csgp,
+    doc = "Compact mapping in the ordered list of sample group mappings."
+)]
 #[wire_transient(
     unknown_box,
     doc = "Skipped payload bytes of an unrecognized or duplicate child box within stbl."
@@ -125,8 +129,8 @@ pub struct SampleTableBox {
     pub stss: Option<SyncSampleBox>,
     /// Optional 'sdtp' child box declaring per-sample coding dependency and redundancy flags.
     pub sdtp: Option<SampleDependencyTypeBox>,
-    /// Indexed 'sbgp' child boxes assigning runs of samples to sample group descriptions.
-    pub sbgp: Vec<SampleToGroupBox>,
+    /// Run and compact mappings to sample group descriptions, in encounter order.
+    pub sbgp: Vec<SampleGroupMapping>,
     /// Indexed 'sgpd' child boxes defining payload descriptions for sample groups.
     #[wire(constraint = "10.12.1")]
     pub sgpd: Vec<SampleGroupDescriptionBox>,
@@ -231,7 +235,14 @@ impl SampleTableBox {
                     let idx = sbgp.len() as u32;
                     let parsed = sub.scope_indexed(f.sbgp, idx, SampleToGroupBox::decode_wire)?;
                     finish_exact_sub(sub)?;
-                    sbgp.push(parsed);
+                    sbgp.push(SampleGroupMapping::Runs(parsed));
+                } else if t == FourCC::CSGP {
+                    let idx = sbgp.len() as u32;
+                    let parsed =
+                        sub.scope_indexed(f.csgp, idx, CompactSampleToGroupBox::decode_wire)?;
+                    parsed.check_scope(false)?;
+                    finish_exact_sub(sub)?;
+                    sbgp.push(SampleGroupMapping::Compact(parsed));
                 } else if t == FourCC::SGPD {
                     let idx = sgpd.len() as u32;
                     let parsed =
@@ -349,7 +360,7 @@ impl WireEncode for SampleTableBox {
                 writer.write_slice(&encode_box(FourCC::SDTP, sdtp)?);
             }
             for sbgp in &self.sbgp {
-                writer.write_slice(&encode_box(FourCC::SBGP, sbgp)?);
+                writer.write_slice(&sbgp.encode_box(false)?);
             }
             for sgpd in &self.sgpd {
                 writer.write_slice(&encode_box(FourCC::SGPD, sgpd)?);
@@ -1233,7 +1244,9 @@ mod tests {
             b"\0\0\0\0extn\0\0\0\x02\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\0\0\0",
             b"\0\0\0\0othr\0\0\0\x02\0\0\0\x01\0\0\0\0\0\0\0\x01\0\0\0\x01",
         ]
-        .map(|raw| SampleToGroupBox::decode_exact(raw.as_slice()).unwrap())
+        .map(|raw| {
+            SampleGroupMapping::Runs(SampleToGroupBox::decode_exact(raw.as_slice()).unwrap())
+        })
         .into();
         let raw = header_and_tracks(&movie);
         let report = MovieBox::inspect_bytes(raw.clone());
