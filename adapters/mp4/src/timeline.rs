@@ -1,8 +1,12 @@
+mod video;
+
+pub use video::{VideoEdit, VideoSampleEdit};
+
 use std::num::{NonZeroU32, NonZeroU64};
 
 use codec_common::audio::{AudioCodecCommon, AudioPresentation};
 use media_core::sample::SampleClock;
-use mp4_formats::boxes::{CttsEntries, EditListEntry, TrackBox};
+use mp4_formats::boxes::{CttsEntries, EditListBox, EditListEntry, TrackBox};
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
@@ -258,24 +262,77 @@ fn expand_samples(
     Ok(samples)
 }
 
-/// Compute signed `elst` presentation offset shift in nanoseconds for a track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct MediaEditError(&'static str);
+
+impl MediaEditError {
+    pub fn reason(self) -> &'static str {
+        self.0
+    }
+}
+
+/// The single normal-speed interval common to the decoder origin, PCM
+/// trimming and movie presentation. Preserve the two original tick units.
+struct MediaInterval {
+    delay: u64,
+    start: u64,
+    duration: u64,
+}
+
+impl MediaInterval {
+    fn parse(list: &EditListBox) -> Result<Self, MediaEditError> {
+        match list.full_header.flags {
+            0 => {}
+            1 => return Err(MediaEditError("repeated edit lists are not supported")),
+            _ => return Err(MediaEditError("reserved flags in the edit list")),
+        }
+        let Some((active, leading)) = list.entries.split_last() else {
+            return Err(MediaEditError("edit list has no media interval"));
+        };
+        if !leading.iter().all(EditListEntry::is_empty) {
+            return Err(MediaEditError("multiple media edits are not supported"));
+        }
+        let start = u64::try_from(active.media_time)
+            .map_err(|_| MediaEditError("negative media_time in the last edit is not supported"))?;
+        if list
+            .entries
+            .iter()
+            .any(|e| e.media_rate_integer != 1 || e.media_rate_fraction != 0)
+        {
+            return Err(MediaEditError(
+                "dwell and non-unit edit rates are not supported",
+            ));
+        }
+        let delay = leading
+            .iter()
+            .try_fold(0u64, |total, e| total.checked_add(e.segment_duration))
+            .ok_or(MediaEditError("edit delay exceeds the movie clock"))?;
+        let duration = active.segment_duration;
+        delay
+            .checked_add(duration)
+            .ok_or(MediaEditError("edit end exceeds the movie clock"))?;
+        Ok(Self {
+            delay,
+            start,
+            duration,
+        })
+    }
+
+    fn from_track(track: &TrackBox) -> Option<Self> {
+        Self::parse(track.edts.as_ref()?.elst.as_ref()?).ok()
+    }
+}
+
+/// Signed decoder offset for a representable edit. Unsupported edit lists
+/// must not shift other tracks during normalization. Use `VideoEdit` for
+/// presentation eligibility and an explicit reason for rejection.
 pub fn compute_edit_shift_ns(track: &TrackBox, movie_timescale: NonZeroU32) -> i128 {
-    let Some(elst) = track.edts.as_ref().and_then(|edts| edts.elst.as_ref()) else {
+    let Some(edit) = MediaInterval::from_track(track) else {
         return 0;
     };
-    let timescale = track.mdia.mdhd.timescale;
-    let mut edit_shift_ns: i128 = 0;
-    for entry in &elst.entries {
-        if entry.is_empty() {
-            // Empty edit delays presentation by segment_duration (in movie timescale).
-            edit_shift_ns += ticks_to_ns(entry.segment_duration as i128, movie_timescale);
-        } else {
-            // First active media edit starts playback at `media_time` (in track media timescale).
-            edit_shift_ns -= ticks_to_ns(i128::from(entry.media_time), timescale);
-            break;
-        }
-    }
-    edit_shift_ns
+    ticks_to_ns(edit.delay.into(), movie_timescale)
+        - ticks_to_ns(edit.start.into(), track.mdia.mdhd.timescale)
 }
 
 /// A representable track edit in its original movie and media clocks.
@@ -298,29 +355,20 @@ impl PresentationEdit {
         movie_timescale: NonZeroU32,
         decoded_ticks: u64,
     ) -> Option<Self> {
-        let (edit, leading) = track.edts.as_ref()?.elst.as_ref()?.entries.split_last()?;
-        if edit.media_time < 0
-            || edit.media_rate_integer != 1
-            || edit.media_rate_fraction != 0
-            || (edit.segment_duration == 0 && edit.media_time == 0)
-            || !leading.iter().all(EditListEntry::is_empty)
-        {
+        let edit = MediaInterval::from_track(track)?;
+        if edit.duration == 0 && edit.start == 0 {
             return None;
         }
         // A fragmented initialization may specify priming before the final
         // length is known. Do not infer a presentation end from that edit.
-        let duration = NonZeroU64::new(edit.segment_duration);
-        let end_ns = duration.map(|length| {
-            let end = leading.iter().fold(i128::from(length.get()), |n, entry| {
-                n + i128::from(entry.segment_duration)
-            });
-            ticks_to_ns(end, movie_timescale)
-        });
+        let duration = NonZeroU64::new(edit.duration);
+        let end_ns =
+            duration.map(|length| ticks_to_ns((edit.delay + length.get()).into(), movie_timescale));
         Some(Self {
             end_ns,
             media_timescale: track.mdia.mdhd.timescale,
             movie_timescale,
-            skip_ticks: edit.media_time as u64,
+            skip_ticks: edit.start,
             duration,
             decoded_ticks,
         })

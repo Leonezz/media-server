@@ -1158,7 +1158,7 @@ fn physical_bit_hit_and_two_local_paths_refer_to_the_same_field() {
         "--track",
         "0",
         "--time",
-        "5872.533ms",
+        "5839.166ms",
         "--path",
         "slice_header.slice_type",
     ]);

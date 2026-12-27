@@ -38,6 +38,7 @@ mod capture;
 mod compare;
 mod diagnosis;
 mod inspect;
+mod mp4_edits;
 mod mpegts;
 mod plan;
 mod query;

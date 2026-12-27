@@ -315,7 +315,7 @@ pub(crate) struct DoctorContext<'a> {
 
 struct FrameTiming {
     dts_us: i64,
-    pts_us: i64,
+    pts_us: Option<i64>,
     duration_us: Option<i64>,
     discontinuity_sequence: Option<u64>,
     local_clock: bool,
@@ -326,9 +326,18 @@ fn resolve_timing(frame: &MediaFrame, context: Option<&DoctorContext<'_>>) -> Fr
         if let Some(record) = ctx.containers.mp4.frames.get(&frame.id) {
             return FrameTiming {
                 dts_us: i64::try_from(record.dts_ns / 1000).unwrap_or(i64::MAX),
-                pts_us: i64::try_from(record.pts_ns / 1000).unwrap_or(i64::MAX),
+                pts_us: ctx
+                    .containers
+                    .mp4
+                    .presentation_ns(frame.id, record)
+                    .and_then(|ns| i64::try_from(ns / 1000).ok()),
+                // A missing picture can leave a long distance to the
+                // next CTS. The projected duration may shorten the expected
+                // cadence at an edit boundary, but must not erase a gap.
                 duration_us: record
                     .duration_us()
+                    .zip(ctx.containers.mp4.duration_us(frame.id, record))
+                    .map(|(nominal, presented)| nominal.min(presented))
                     .and_then(|us| i64::try_from(us).ok())
                     .filter(|&us| us > 0),
                 discontinuity_sequence: record.discontinuity_sequence,
@@ -358,7 +367,7 @@ fn resolve_timing(frame: &MediaFrame, context: Option<&DoctorContext<'_>>) -> Fr
         };
         return FrameTiming {
             dts_us,
-            pts_us,
+            pts_us: Some(pts_us),
             duration_us,
             discontinuity_sequence: None,
             local_clock,
@@ -367,7 +376,7 @@ fn resolve_timing(frame: &MediaFrame, context: Option<&DoctorContext<'_>>) -> Fr
 
     FrameTiming {
         dts_us: frame.dts_ms.saturating_mul(1000),
-        pts_us: frame.pts_ms.saturating_mul(1000),
+        pts_us: Some(frame.pts_ms.saturating_mul(1000)),
         duration_us: frame
             .duration_ms
             .filter(|&ms| ms > 0)
@@ -803,6 +812,9 @@ impl StreamDoctor {
                     .get_mut(&track_id)
                     .expect("track exists")
                     .last_dts = has_dts.then_some((frame.id, timing.dts_us));
+                let Some(pts_us) = timing.pts_us else {
+                    continue;
+                };
                 if !has_pts
                     || context.is_some_and(|ctx| {
                         ctx.index.navigation.presentation.has_display(frame.id) == Some(false)
@@ -826,7 +838,7 @@ impl StreamDoctor {
                 self.next_decode_seq = self.next_decode_seq.wrapping_add(1);
                 let entry = ReorderEntry {
                     clock_period: timing.discontinuity_sequence,
-                    pts_us: timing.pts_us,
+                    pts_us,
                     pts_ms: frame.pts_ms,
                     duration_us: timing.duration_us,
                     frame_id: frame.id,

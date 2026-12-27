@@ -1,7 +1,7 @@
 //! Copy a sample range to a seekable movie. Box offsets, sample tables and
 //! track edits are owned by the same muxer that writes client recordings.
 
-use crate::{Movie, MovieInventory, TrackCapabilityReason};
+use crate::{Movie, MovieInventory, Mp4VideoEdit, TrackCapabilityReason};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     io::{Seek, Write},
@@ -144,6 +144,9 @@ pub(super) struct TrackIndex {
     samples: SnapshotVec<(FrameId, usize)>,
     invalid: SnapshotVec<FrameId>,
     cuts: SnapshotVec<FrameId>,
+    // A long empty edit can exclude thousands of samples. Keep only state
+    // changes, including the transition back to a fully visible sample.
+    edits: SnapshotVec<(FrameId, Option<&'static str>)>,
     av2_runs: SnapshotVec<(FrameId, FrameId)>,
     // Within each GOP only record the samples that extend the required
     // in-band prefix. A cut can never start half-way through a GOP.
@@ -184,6 +187,15 @@ impl TrackIndex {
             self.invalid.push(frame.id);
         }
         if let Some(r) = record {
+            let reason = match draft.container_configs.mp4.video_edit(r) {
+                Some(Mp4VideoEdit::Excluded) => Some("excludes the sample"),
+                Some(Mp4VideoEdit::Visible { trimmed: true, .. }) => Some("trims the sample"),
+                Some(Mp4VideoEdit::Unsupported(reason)) => Some(reason),
+                _ => None,
+            };
+            if self.edits.last().and_then(|&(_, previous)| previous) != reason {
+                self.edits.push((frame.id, reason));
+            }
             // au02 activation can occur in mdat. Only index configurations
             // actually used by a sample, not every physical declaration.
             if frame.codec == crate::codecs::AV2
@@ -257,6 +269,20 @@ impl TrackIndex {
     }
 
     fn check(&self, first: FrameId, last: FrameId) -> AnalyzerResult<()> {
+        // Even a hidden pre-roll pulled in by keyframe alignment must not
+        // become an ordinary visible picture in an unedited output.
+        let edit = self.edits.partition_point(|&(id, _)| id <= first);
+        for &(id, reason) in self.edits.range(edit.saturating_sub(1)..) {
+            if id > last {
+                break;
+            }
+            if let Some(reason) = reason {
+                return Err(AnalyzerError::InvalidRange(format!(
+                    "MP4 video edit at sample #{} {reason}",
+                    id.max(first).0
+                )));
+            }
+        }
         let bad = self.invalid.partition_point(|&id| id < first);
         if let Some(id) = self.invalid.get(bad).filter(|&&id| id <= last) {
             return Err(AnalyzerError::InvalidRange(format!(

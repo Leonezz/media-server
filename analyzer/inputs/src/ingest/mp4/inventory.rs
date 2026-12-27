@@ -573,6 +573,7 @@ impl Mp4Stream {
                     break;
                 }
             }
+            super::edits::register_video_edit(draft, init, &movie, trak);
             if let Some(edit) = reader.presentation_edit() {
                 draft
                     .container_configs
@@ -623,13 +624,16 @@ impl Mp4Stream {
                 );
             } else {
                 match index_track_samples(trak, movie.mvhd.timescale) {
-                    Ok(samples) => flat.extend(samples.into_iter().map(|sample| TrackSample {
-                        track_id,
-                        sample,
-                        flags_explicit: table.stss.is_some(),
-                        after_gap: false,
-                        visual_group: groups.as_mut().and_then(|g| g.next_sample()),
-                    })),
+                    Ok(samples) => {
+                        super::edits::bind_samples(draft, init, track_id, &samples);
+                        flat.extend(samples.into_iter().map(|sample| TrackSample {
+                            track_id,
+                            sample,
+                            flags_explicit: table.stss.is_some(),
+                            after_gap: false,
+                            visual_group: groups.as_mut().and_then(|g| g.next_sample()),
+                        }));
+                    }
                     Err(err) => issue(
                         draft,
                         init,
@@ -1348,6 +1352,7 @@ impl Mp4Stream {
                 .cenc_samples
                 .insert(frame_id, entry);
         }
+        super::edits::index_video(draft, &record, &mut frame);
         draft.container_configs.mp4.insert(frame_id, record, None);
         draft.frames.push(frame);
         if let Some(error) = failure {

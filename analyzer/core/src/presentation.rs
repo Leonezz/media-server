@@ -161,6 +161,9 @@ struct RecordLinks {
     // A container may timestamp a group without identifying the presentation
     // instant of any individual picture in it.
     unbound_display_time: bool,
+    // A movie edit is applied to the sample supplying composition time.
+    // The same action can still release another sample's pending picture.
+    excluded_clock: bool,
 }
 
 /// The vectors use copy-on-write pages. Completing a multi-unit action on
@@ -339,6 +342,13 @@ impl PresentationIndex {
         self.records[record.0 as usize].has_display = Some(false);
     }
 
+    /// Register the edit before observing codec actions. An excluded sample
+    /// can remain a decode dependency or be shown again by a later instruction.
+    pub(crate) fn exclude_clock(&mut self, record: FrameId) {
+        self.records[record.0 as usize].excluded_clock = true;
+        self.no_display(record);
+    }
+
     pub fn no_display(&mut self, record: FrameId) {
         // Multiple pictures can belong to one record. Any display wins.
         self.records[record.0 as usize]
@@ -408,6 +418,7 @@ impl PresentationIndex {
             restart,
             has_display: None,
             unbound_display_time: false,
+            excluded_clock: false,
         });
     }
 
@@ -612,13 +623,13 @@ impl PresentationIndex {
         let (before, after) = resolve(before).zip(resolve(after)).unwrap_or_default();
         let start = self.displays.len();
         for &prior in &before {
-            self.append_display(trigger, Ok(prior));
+            self.append_implicit(trigger, prior);
         }
         if let Some(picture) = current {
             self.present(trigger, Ok(picture));
         }
         for &prior in &after {
-            self.append_display(trigger, Ok(prior));
+            self.append_implicit(trigger, prior);
         }
         if !before.is_empty() || !after.is_empty() {
             self.display_groups
@@ -632,15 +643,26 @@ impl PresentationIndex {
         target: Result<PictureId, MissingDependency>,
     ) {
         debug_assert!(self.actions[trigger.0 as usize].display.is_none());
-        let id = self.append_display(trigger, target);
-        self.actions[trigger.0 as usize].display = Some(id);
+        let id = self.append_display(trigger, target, trigger);
+        self.actions[trigger.0 as usize].display = id;
+    }
+
+    fn append_implicit(&mut self, trigger: DecodeActionId, picture: PictureId) {
+        let producer = self.pictures[picture.0 as usize].producer;
+        self.append_display(trigger, Ok(picture), producer);
     }
 
     fn append_display(
         &mut self,
         trigger: DecodeActionId,
         target: Result<PictureId, MissingDependency>,
-    ) -> DisplayEventId {
+        clock: DecodeActionId,
+    ) -> Option<DisplayEventId> {
+        let record = self.actions[trigger.0 as usize].record;
+        let time = self.actions[clock.0 as usize].record;
+        if self.records[time.0 as usize].excluded_clock {
+            return None;
+        }
         let id = DisplayEventId(self.displays.len() as u32);
         if let Ok(picture) = target
             && let Some(produced) = self.picture(picture)
@@ -651,14 +673,13 @@ impl PresentationIndex {
                 self.repeats.entry(picture).or_default().push(id);
             }
         }
-        let record = self.actions[trigger.0 as usize].record;
         self.records[record.0 as usize].has_display = Some(true);
         self.displays.push(DisplayEvent {
             id,
             trigger,
             target,
         });
-        id
+        Some(id)
     }
 }
 
@@ -812,6 +833,50 @@ mod tests {
         let actual = graph.reconstruction_display(picture.id).unwrap();
         assert_eq!(actual.id, DisplayEventId(2));
         assert!(!graph.is_explicit_redisplay(actual.id));
+    }
+
+    #[test]
+    fn movie_edits_filter_explicit_and_delayed_occurrences_by_their_own_clocks() {
+        for excluded in [FrameId(0), FrameId(1)] {
+            let mut graph = PresentationIndex::default();
+            let source = SubUnitId(0);
+            graph.begin(FrameId(0), Restart::Unknown);
+            if excluded == FrameId(0) {
+                graph.exclude_clock(excluded);
+            }
+            let producer = graph.push(
+                FrameId(0),
+                TrackId(0),
+                None,
+                ActionKind::Unresolved(MissingDependency::MissingPayload),
+                vec![source],
+            );
+            let picture = graph.complete_with_output(producer, None, PictureOutput::Implicit);
+            graph.begin(FrameId(1), Restart::Unknown);
+            if excluded == FrameId(1) {
+                graph.exclude_clock(excluded);
+            }
+            let show = graph.push(
+                FrameId(1),
+                TrackId(0),
+                None,
+                ActionKind::ShowExisting { slot: 1 },
+                vec![SubUnitId(1)],
+            );
+            graph.present_with_implicit_outputs(show, Some(picture.id), &[], &[source]);
+            assert_eq!(graph.displays().len(), 1);
+            let display = graph.displays_for_action(show).next().unwrap();
+            assert_eq!(display.target, Ok(picture.id));
+            assert_eq!(
+                graph.is_explicit_redisplay(display.id),
+                excluded == FrameId(0)
+            );
+            assert_eq!(
+                graph.reconstruction_display(picture.id).is_some(),
+                excluded == FrameId(1)
+            );
+            assert_eq!(graph.has_display(FrameId(1)), Some(true));
+        }
     }
 
     #[test]

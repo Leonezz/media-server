@@ -57,6 +57,7 @@ impl SessionIndex {
             observer,
             |presentation, frame| {
                 let metadata = draft.container_configs.metadata(frame.id);
+                let excluded = matches!(metadata.output, crate::ingest::RecordOutput::ExcludeClock);
                 let boundary = format.profile.boundary;
                 let sample = metadata.sample
                     || frame.kind == FrameKind::Audio
@@ -79,6 +80,7 @@ impl SessionIndex {
                     units: &draft.sub_units,
                     projected: projection.as_ref().map(Result::as_deref),
                     sample,
+                    exclude_clock: excluded,
                     epoch: metadata.binding.and_then(|b| b.discontinuity),
                     description: metadata.description,
                 };
@@ -88,7 +90,7 @@ impl SessionIndex {
                 } = index.analyzers.observe(record, presentation)?;
                 configs.video_assembly.project(record, presentation);
                 let time = draft.frame_times.get(&frame.id);
-                if metadata.suppress_output {
+                if matches!(metadata.output, crate::ingest::RecordOutput::Suppress) {
                     presentation.suppress_output(frame.id);
                 }
                 let dts_us = metadata.decode_us.unwrap_or_else(|| {
@@ -103,7 +105,7 @@ impl SessionIndex {
                     recovered_key,
                     decode_us: format.has_dts().then_some(dts_us),
                     clock_period: record.epoch,
-                    presentation: format.has_pts(time),
+                    presentation: !excluded && format.has_pts(time),
                     configuration,
                     fragmented: fragmented(format, frame),
                 })
@@ -171,12 +173,13 @@ impl crate::SessionQueries for SessionIndex {
     }
     fn frame_time(&self, session: &AnalysisSession, id: FrameId) -> Option<FrameTime> {
         if let Some(record) = self.container_configs.mp4.frames.get(&id) {
+            let pts = self.container_configs.mp4.presentation_ns(id, record)?;
             return Some(FrameTime {
                 domain: ClockDomain::MediaPts {
                     timescale: 1_000_000_000,
                 },
-                ticks: record.pts_ns,
-                elapsed_ticks: record.pts_ns.into(),
+                ticks: pts,
+                elapsed_ticks: pts.into(),
                 numerator: 1,
                 denominator: 1_000_000_000,
             });
@@ -322,7 +325,8 @@ impl crate::ContainerProjection for SessionIndex {
         if let Some(sample) = self.container_configs.matroska.sample(id) {
             return sample.duration_ns.map(|ns| ns / 1000);
         }
-        self.container_configs.mp4.frames.get(&id)?.duration_us()
+        let mp4 = &self.container_configs.mp4;
+        mp4.duration_us(id, mp4.frames.get(&id)?)
     }
     fn enclosing_packet(
         &self,

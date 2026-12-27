@@ -410,14 +410,15 @@ fn no_synthetic_clocks_and_half_open_windows() {
         "--track",
         "0",
         "--from",
-        "5.872533s",
+        // pos 3046374: CT 176176 minus the 1001-tick edit at 30 kHz.
+        "5.839166s",
         "--to",
-        "5872534us",
+        "5839167us",
     ]);
     let rows = timed["data"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["record"], 453);
-    assert_eq!(rows[0]["pts_us"], 5_872_533);
+    assert_eq!(rows[0]["pts_us"], 5_839_166);
     assert_eq!(rows[0]["clock"]["denominator"], 1_000_000_000);
     assert!(rows[0]["arrival_us"].is_null());
     let end = report(&[

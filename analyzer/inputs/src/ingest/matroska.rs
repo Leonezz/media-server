@@ -223,7 +223,11 @@ pub(super) fn read(
         let sample = configs.matroska.sample(id)?;
         Some(super::RecordMetadata {
             sample: true,
-            suppress_output: sample.suppress_output,
+            output: if sample.suppress_output {
+                super::RecordOutput::Suppress
+            } else {
+                super::RecordOutput::Unchanged
+            },
             ..Default::default()
         })
     });

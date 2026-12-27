@@ -92,11 +92,21 @@ pub struct ContainerConfigs {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum RecordOutput {
+    #[default]
+    Unchanged,
+    /// Preserve coded displays for inspection but hide the block during playback.
+    Suppress,
+    /// The composition time of the sample is absent from the movie timeline.
+    ExcludeClock,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RecordMetadata {
     pub binding: Option<crate::SampleBinding>,
     pub description: Option<crate::SampleDescription>,
     pub sample: bool,
-    pub suppress_output: bool,
+    pub output: RecordOutput,
     pub decode_us: Option<i64>,
 }
 

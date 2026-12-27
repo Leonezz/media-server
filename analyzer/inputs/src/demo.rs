@@ -543,6 +543,92 @@ pub fn build_av2_mp4(entry: Av2SampleEntryKind, fragmented: bool) -> Bytes {
     data.into_inner().into()
 }
 
+/// Three 40 ms SVT samples in au02, either independent keys or a reordered GOP.
+/// Every edit is a (duration, media time) pair in milliseconds.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_edited_av2_mp4(edits: &[(u64, i64)], reordered: bool) -> Bytes {
+    use mp4_formats::{
+        boxes::{
+            CompositionOffsetBox, CttsEntries, CttsEntryV1, EditBox, EditListBox, EditListEntry,
+            SampleSizeMode, SttsEntry, SyncSampleBox,
+        },
+        fourcc::FourCC,
+        header::{FullBoxHeader, encode_box, encode_raw_box},
+        mp4_box::Mp4Box,
+    };
+    use std::num::NonZeroU32;
+    use wire_codec::{ByteReader, WireDecode};
+
+    // Preserve the muxer's file brands, dimensions and sample description.
+    let mut input = ByteReader::from_bytes(build_av2_mp4(Av2SampleEntryKind::Au02, false));
+    let ftyp = Mp4Box::decode(&mut input)
+        .unwrap()
+        .encode_to_box_bytes()
+        .unwrap();
+    let mut movie = loop {
+        if let Mp4Box::Moov(m) = Mp4Box::decode(&mut input).unwrap() {
+            break m;
+        }
+    };
+    // Strip each temporal delimiter, as required for an MP4 temporal unit.
+    let ivf = include_bytes!("../tests/svt-av2.ivf");
+    let key = &ivf[46..286];
+    let samples = if reordered {
+        [key, &ivf[300..530], &ivf[532..551]]
+    } else {
+        [key; 3]
+    };
+    let payload = samples.concat();
+    let mdat = encode_raw_box(FourCC::MDAT, &payload).unwrap();
+    movie.mvhd.timescale = NonZeroU32::new(1000).unwrap();
+    movie.mvhd.duration = edits.iter().map(|e| e.0).sum();
+    let track = &mut movie.tracks[0];
+    track.tkhd.duration = movie.mvhd.duration;
+    track.mdia.mdhd.timescale = movie.mvhd.timescale;
+    track.mdia.mdhd.duration = 120;
+    track.edts = Some(EditBox {
+        elst: Some(EditListBox {
+            full_header: FullBoxHeader::new(0, 0),
+            entries: edits
+                .iter()
+                .map(|&(segment_duration, media_time)| EditListEntry {
+                    segment_duration,
+                    media_time,
+                    media_rate_integer: 1,
+                    media_rate_fraction: 0,
+                })
+                .collect(),
+        }),
+    });
+    let table = &mut track.mdia.minf.stbl;
+    table.stts.entries = vec![SttsEntry {
+        sample_count: 3,
+        sample_delta: 40,
+    }];
+    table.ctts = reordered.then(|| CompositionOffsetBox {
+        full_header: FullBoxHeader::new(1, 0),
+        entries: CttsEntries::V1(
+            [0, 40, -40]
+                .into_iter()
+                .map(|sample_offset| CttsEntryV1 {
+                    sample_count: 1,
+                    sample_offset,
+                })
+                .collect(),
+        ),
+    });
+    table.stss = reordered.then(|| SyncSampleBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_numbers: vec![NonZeroU32::MIN],
+    });
+    table.stsc.entries.truncate(1);
+    table.stsc.entries[0].samples_per_chunk = 3;
+    table.stsz.mode = SampleSizeMode::Variable(samples.iter().map(|s| s.len() as u32).collect());
+    table.stco.offsets = vec![(ftyp.len() + mdat.len() - payload.len()) as u64];
+    let moov = encode_box(FourCC::MOOV, movie.as_ref()).unwrap();
+    Bytes::from([ftyp, mdat, moov].concat())
+}
+
 /// Three-track MP4 fixture and the byte offset of the last video composition
 /// offset within moov. Requires more entries than the inline page.
 #[cfg(any(test, feature = "test-support"))]

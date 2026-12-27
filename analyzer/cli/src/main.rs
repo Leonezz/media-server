@@ -898,9 +898,12 @@ fn append_presentation(
             }
             return;
         }
-        let status = match picture.output {
-            PictureOutput::Hidden => "Hidden picture",
-            PictureOutput::Implicit => "Implicit output pending for picture",
+        use analyzer_inputs::Mp4VideoEdit;
+        let status = match (picture.output, session.mp4_video_edit(producer.record)) {
+            (_, Some(Mp4VideoEdit::Excluded)) => "Movie edit excludes picture",
+            (_, Some(Mp4VideoEdit::Unsupported(_))) => "Unsupported movie edit for picture",
+            (PictureOutput::Hidden, _) => "Hidden picture",
+            (PictureOutput::Implicit, _) => "Implicit output pending for picture",
             _ => "Display unconfirmed for picture",
         };
         out.push_str(&format!(
@@ -1037,11 +1040,39 @@ fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: F
                 clock.duration,
                 clock.composition_offset
             );
+            use analyzer_inputs::Mp4VideoEdit;
+            let edit = session.mp4_video_edit(frame_id);
+            let label = if edit.is_some() {
+                "Decoder transport"
+            } else {
+                "Timeline"
+            };
             let _ = writeln!(
                 out,
-                "Timeline · DTS {} ns · PTS {} ns",
+                "{label} · DTS {} ns · PTS {} ns",
                 rec.dts_ns, rec.pts_ns
             );
+            match edit {
+                Some(Mp4VideoEdit::Visible {
+                    start_ns,
+                    end_ns,
+                    trimmed,
+                }) => {
+                    let status = if trimmed { "trimmed" } else { "visible" };
+                    let _ = write!(out, "Movie edit · {status} · PTS {start_ns} ns");
+                    if let Some(end) = end_ns {
+                        let _ = write!(out, " · end {end} ns (exclusive)");
+                    }
+                    out.push('\n');
+                }
+                Some(Mp4VideoEdit::Excluded) => {
+                    out.push_str("Movie edit · excluded from presentation\n")
+                }
+                Some(Mp4VideoEdit::Unsupported(reason)) => {
+                    let _ = writeln!(out, "Movie edit · unsupported · {reason}");
+                }
+                None => {}
+            }
         }
     }
     let codec = session

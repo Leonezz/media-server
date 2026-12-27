@@ -5,11 +5,13 @@ use crate::index::BuiltinSession;
 use yams_diagnostics::ResultExt;
 mod av2;
 mod description;
+mod edits;
 mod enhanced;
 mod inventory;
 
 pub use description::{Mp4Description, Mp4DescriptionStatus};
 pub use inventory::{MovieInventory, Mp4BoxPosition, Mp4Stream, SampleSync};
+pub use mp4_adapter::timeline::VideoSampleEdit as Mp4VideoEdit;
 
 use std::{collections::HashMap, num::NonZeroU32, ops::Range, sync::Arc};
 
@@ -39,8 +41,9 @@ use crate::{
     TrackKind,
 };
 
-/// A captured configuration or sample. Presentation time includes the demuxer's
-/// edit and any segmented client's timeline alignment. Source ticks are unchanged.
+/// A captured configuration or sample. The unsigned timestamps are the decoder
+/// transport clock, including normalization and any segmented client's alignment.
+/// Movie::mp4_video_edit describes presentation without changing the source ticks.
 #[derive(Clone, Debug)]
 pub struct Mp4Record {
     pub init: PacketId,
@@ -81,7 +84,12 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
             in_band: matches!(m.source.payload, SamplePayload::InBand),
         }),
         sample: m.clock().is_some(),
-        suppress_output: false,
+        output: match source.mp4.aligned_video_edit(id, m) {
+            Some(Mp4VideoEdit::Excluded | Mp4VideoEdit::Unsupported(_)) => {
+                super::RecordOutput::ExcludeClock
+            }
+            _ => super::RecordOutput::Unchanged,
+        },
         decode_us: Some((m.dts_ns / 1000) as i64),
     })
 }
@@ -160,6 +168,9 @@ pub(crate) struct Mp4Records {
     // Track IDs are local to an initialization segment. Edits remain in
     // source ticks across changes of sample description and PCM clock.
     edits: imbl::HashMap<(PacketId, u32), mp4_adapter::timeline::PresentationEdit>,
+    video_edits: edits::VideoEdits,
+    // Sparse, only for delivery callbacks carrying a client clock adjustment.
+    video_alignment: imbl::HashMap<FrameId, i128>,
     pub(crate) presentation_spans: imbl::HashMap<Option<u64>, Range<u64>>,
     pub(crate) duration_ns: Option<u128>,
     declared_duration_ns: Option<u128>,
@@ -252,8 +263,8 @@ impl Mp4Records {
             .map(|ns| i64::try_from(ns / 1_000_000).unwrap_or(i64::MAX))
     }
 
-    fn add_duration(&mut self, record: &Mp4Record, sample_rate: Option<u32>) {
-        if let Some(span) = record.presentation_span(sample_rate) {
+    fn add_duration(&mut self, id: FrameId, record: &Mp4Record, sample_rate: Option<u32>) {
+        if let Some(span) = self.presentation_span(id, record, sample_rate) {
             // Only an explicit discontinuity starts another clock. A second
             // moov can describe concurrent audio or a rendition switch.
             // Extend either end so late audio and reordered pictures count
@@ -271,7 +282,7 @@ impl Mp4Records {
     }
 
     fn insert(&mut self, id: FrameId, record: Mp4Record, sample_rate: Option<u32>) {
-        self.add_duration(&record, sample_rate);
+        self.add_duration(id, &record, sample_rate);
         self.frames.insert(id, record);
     }
 }
@@ -281,6 +292,8 @@ pub trait Movie {
     fn mp4_box_type(&self, id: PacketId) -> Option<[u8; 4]>;
     fn mp4_sample_box(&self, frame: &MediaFrame) -> Option<(PacketId, &'static str)>;
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record>;
+    /// Physical samples are retained even outside an edited movie's visible interval.
+    fn mp4_video_edit(&self, id: FrameId) -> Option<Mp4VideoEdit>;
     /// The stored av2C/au2C record for this sample's active generation.
     fn mp4_av2_declaration(&self, id: FrameId) -> Option<FrameId>;
     /// First unsupported visual sample grouping in the inclusive record range.
@@ -328,6 +341,11 @@ impl Movie for AnalysisSession {
 
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record> {
         self.builtin()?.container_configs.mp4.frames.get(&id)
+    }
+
+    fn mp4_video_edit(&self, id: FrameId) -> Option<Mp4VideoEdit> {
+        let mp4 = &self.builtin()?.container_configs.mp4;
+        mp4.aligned_video_edit(id, mp4.frames.get(&id)?)
     }
 
     fn mp4_av2_declaration(&self, id: FrameId) -> Option<FrameId> {
@@ -699,10 +717,18 @@ impl Mp4Delivery {
             frame.get_presentation_timestamp_ns(),
         );
         if (record.dts_ns, record.pts_ns) != time {
+            if record.pts_ns != time.1
+                && record.clock().is_some()
+                && mp4.video_edits.contains_key(&(init, source.track_id))
+            {
+                mp4.video_alignment
+                    .insert(id, i128::from(time.1) - i128::from(record.pts_ns));
+            }
             (record.dts_ns, record.pts_ns) = time;
             raw.dts_ms = (time.0 / 1_000_000) as i64;
             raw.pts_ms = (time.1 / 1_000_000) as i64;
             raw.cts_ms = ((i128::from(time.1) - i128::from(time.0)) / 1_000_000) as i64;
+            let _ = mp4.project_video(&mp4.frames[&id], raw);
             self.realigned = true;
         }
         Ok(id)
@@ -725,7 +751,7 @@ impl Mp4Delivery {
                 let track = draft.frames[id.0 as usize].track_id;
                 draft.tracks[track.0 as usize].sample_rate
             });
-            mp4.add_duration(record, rate);
+            mp4.add_duration(*id, record, rate);
         }
     }
 }
@@ -1010,10 +1036,9 @@ impl Track {
             }
         }
         draft.container_configs.project = Some(metadata);
-        draft
-            .container_configs
-            .mp4
-            .insert(id, record, track.sample_rate);
+        let rate = track.sample_rate;
+        edits::index_video(draft, &record, &mut indexed);
+        draft.container_configs.mp4.insert(id, record, rate);
         draft.frames.push(indexed);
         id
     }

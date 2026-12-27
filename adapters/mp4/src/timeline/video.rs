@@ -1,0 +1,430 @@
+//! ISO/IEC 14496-12:2026 §§7.4, 8.6.1 and 8.6.6. Edited presentation
+//! is independent of the non-negative clock used to deliver decoder input.
+use std::{num::NonZeroU32, sync::Arc};
+
+use media_core::sample::SampleClock;
+use mp4_formats::boxes::{EditListBox, MovieBox, TrackBox};
+
+use super::{IndexedSample, MediaEditError, MediaInterval};
+
+#[derive(Clone, Copy)]
+enum MovieTimeline {
+    Flat,
+    Fragments,
+    Through(u64),
+}
+
+/// A physical video sample can still be required for decoding when no
+/// portion of it belongs to the movie presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoSampleEdit {
+    Visible {
+        start_ns: u64,
+        /// The last sample can have an unknown composition duration.
+        end_ns: Option<u64>,
+        /// A boundary cut through this sample. Copying the complete sample
+        /// requires a corresponding edit in the destination.
+        trimmed: bool,
+    },
+    Excluded,
+    Unsupported(&'static str),
+}
+
+impl VideoSampleEdit {
+    /// Translate an intact sample's normalized transport time to movie time.
+    /// This offset cannot describe a partial or non-presented sample.
+    pub fn offset_ns(self, normalized_pts_ns: u64) -> Option<i128> {
+        match self {
+            Self::Visible {
+                start_ns,
+                trimmed: false,
+                ..
+            } => Some(i128::from(start_ns) - i128::from(normalized_pts_ns)),
+            _ => None,
+        }
+    }
+}
+
+/// One normal-speed media interval following optional empty edits. Keep both
+/// timescales until the sample has been intersected with the exact edit.
+#[derive(Clone, Debug)]
+pub struct VideoEdit {
+    movie_scale: NonZeroU32,
+    media_scale: NonZeroU32,
+    delay: u64,
+    start: u64,
+    duration: Option<u64>,
+    media_end: Option<u64>,
+    composition: Arc<[i128]>,
+}
+
+impl VideoEdit {
+    pub fn from_track(movie: &MovieBox, track: &TrackBox) -> Result<Option<Self>, MediaEditError> {
+        let Some(list) = track.edts.as_ref().and_then(|e| e.elst.as_ref()) else {
+            return Ok(None);
+        };
+        let mdhd = &track.mdia.mdhd;
+        let duration_known = mdhd.duration != 0
+            && mdhd.duration != u64::MAX
+            && !(mdhd.full_header.version == 0 && mdhd.duration == u64::from(u32::MAX));
+        let timeline = match &movie.mvex {
+            None => MovieTimeline::Flat,
+            Some(extends) => match extends.mehd {
+                Some(header) => MovieTimeline::Through(header.fragment_duration),
+                None => MovieTimeline::Fragments,
+            },
+        };
+        Self::parse(
+            list,
+            movie.mvhd.timescale,
+            mdhd.timescale,
+            duration_known.then_some(mdhd.duration),
+            timeline,
+        )
+        .map(Some)
+    }
+
+    fn parse(
+        list: &EditListBox,
+        movie_scale: NonZeroU32,
+        media_scale: NonZeroU32,
+        media_end: Option<u64>,
+        timeline: MovieTimeline,
+    ) -> Result<Self, MediaEditError> {
+        let MediaInterval {
+            delay,
+            start,
+            duration,
+        } = MediaInterval::parse(list)?;
+        // §8.6.6.1. A zero-duration final edit may extend through future
+        // movie fragments. With mehd the final edit ends at its movie duration.
+        let duration = match (timeline, duration) {
+            (MovieTimeline::Fragments, 0) => None,
+            (MovieTimeline::Through(end), _) => Some(
+                end.checked_sub(delay)
+                    .filter(|&ticks| ticks > 0)
+                    .ok_or(MediaEditError("video edit has no media time within mehd"))?,
+            ),
+            (MovieTimeline::Flat, 0) => {
+                return Err(MediaEditError(
+                    "an open video edit requires a fragmented movie",
+                ));
+            }
+            (_, duration) => Some(duration),
+        };
+        let end = delay + duration.unwrap_or(0);
+        if super::ticks_to_ns(end.into(), movie_scale) > i128::from(u64::MAX) {
+            return Err(MediaEditError(
+                "video edit exceeds the nanosecond presentation clock",
+            ));
+        }
+        Ok(Self {
+            movie_scale,
+            media_scale,
+            delay,
+            start,
+            duration,
+            media_end,
+            composition: Arc::default(),
+        })
+    }
+
+    /// STTS deltas are decode durations. For reordered samples use the next
+    /// composition instant, including when an edit enters a picture in progress.
+    pub fn bind_samples(&mut self, samples: &[IndexedSample]) -> Result<(), MediaEditError> {
+        if samples.iter().all(|s| s.clock.composition_offset == 0) {
+            return Ok(());
+        }
+        let mut times: Vec<_> = samples
+            .iter()
+            .filter(|s| s.clock.composition_offset != i64::from(i32::MIN))
+            .map(|s| s.clock.pts())
+            .collect();
+        times.sort_unstable();
+        if times.windows(2).any(|w| w[0] == w[1]) {
+            return Err(MediaEditError(
+                "duplicate composition timestamps in edited video",
+            ));
+        }
+        // Some encoders put the sum of STTS deltas in mdhd even when
+        // CTTS delays every picture. Recover the final interval only if
+        // the track confirms a constant cadence in both orders. Allow
+        // missing intermediate pictures but require a complete final pair.
+        let step = samples[0].clock.duration;
+        if let (Some(&[penultimate, last]), Some(end)) = (times.last_chunk(), self.media_end)
+            && i128::from(end) <= last
+            && last - penultimate == i128::from(step)
+            && times.len() == samples.len()
+            && step != 0
+            && u128::from(step) * samples.len() as u128 == u128::from(end)
+            && samples.iter().all(|sample| sample.clock.duration == step)
+            && times
+                .windows(2)
+                .all(|pair| (pair[1] - pair[0]) % i128::from(step) == 0)
+        {
+            self.media_end = u64::try_from(last + i128::from(step)).ok();
+        }
+        self.composition = times.into();
+        Ok(())
+    }
+
+    pub fn sample(&self, clock: SampleClock) -> VideoSampleEdit {
+        if clock.timescale != self.media_scale {
+            return VideoSampleEdit::Unsupported(
+                "video edit and sample use different media clocks",
+            );
+        }
+        // §8.6.1.1 reserves the most negative ctts offset for non-output samples.
+        if clock.composition_offset == i64::from(i32::MIN) {
+            return VideoSampleEdit::Excluded;
+        }
+        let cts = clock.pts();
+        let end = match self.composition.binary_search(&cts) {
+            Ok(i) => self
+                .composition
+                .get(i + 1)
+                .copied()
+                .or_else(|| self.media_end.map(i128::from).filter(|&v| v > cts)),
+            // A decode delta is only a composition delta without reordering.
+            // For an unbound fragment, keep an unknown end rather than
+            // extending a reordered picture across an edit boundary.
+            Err(_) if clock.composition_offset != 0 => None,
+            Err(_) => (clock.duration != 0).then_some(cts + i128::from(clock.duration)),
+        };
+        // Use units of 1 / (media_scale * movie_scale) throughout. Even two
+        // u64 timestamps and an i64 offset multiplied by a u32 fit in i128.
+        let media = i128::from(self.media_scale.get());
+        let movie = i128::from(self.movie_scale.get());
+        let relative = |ticks: i128| (ticks - i128::from(self.start)) * movie;
+        let left = relative(cts);
+        let right = end.map(relative);
+        let limit = self.duration.map(|d| i128::from(d) * media);
+        if right.is_some_and(|r| r <= 0) || limit.is_some_and(|r| left >= r) {
+            return VideoSampleEdit::Excluded;
+        }
+        if end.is_none() && (left < 0 || limit.is_some()) {
+            return VideoSampleEdit::Unsupported(
+                "unknown composition end at a video edit boundary",
+            );
+        }
+        let trimmed = left < 0 || right.zip(limit).is_some_and(|(end, upper)| end > upper);
+        let ns = |relative| {
+            let value: i128 = i128::from(self.delay) * media + relative;
+            let scaled = (value as u128) * 1_000_000_000 / (media * movie) as u128;
+            u64::try_from(scaled)
+        };
+        let Ok(start_ns) = ns(left.max(0)) else {
+            return VideoSampleEdit::Unsupported("video edit start exceeds the nanosecond clock");
+        };
+        let Ok(end_ns) = right
+            .map(|r| ns(limit.map_or(r, |upper| r.min(upper))))
+            .transpose()
+        else {
+            return VideoSampleEdit::Unsupported("video edit end exceeds the nanosecond clock");
+        };
+        VideoSampleEdit::Visible {
+            start_ns,
+            end_ns,
+            trimmed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use VideoSampleEdit::{Excluded, Unsupported, Visible};
+    use mp4_formats::{boxes::EditListEntry, header::FullBoxHeader};
+
+    fn scale(value: u32) -> NonZeroU32 {
+        NonZeroU32::new(value).unwrap()
+    }
+
+    fn list(entries: &[(u64, i64)]) -> EditListBox {
+        EditListBox {
+            full_header: FullBoxHeader::new(1, 0),
+            entries: entries
+                .iter()
+                .map(|&(segment_duration, media_time)| EditListEntry {
+                    segment_duration,
+                    media_time,
+                    media_rate_integer: 1,
+                    media_rate_fraction: 0,
+                })
+                .collect(),
+        }
+    }
+
+    fn sample(dts: u64, offset: i64, duration: u32) -> IndexedSample {
+        IndexedSample {
+            file_offset: 0,
+            size: 1,
+            clock: SampleClock {
+                timescale: scale(1000),
+                dts,
+                composition_offset: offset,
+                duration,
+            },
+            dts_ns: i128::from(dts) * 1_000_000,
+            pts_ns: (i128::from(dts) + i128::from(offset)) * 1_000_000,
+            duration_ns: u64::from(duration) * 1_000_000,
+            is_sync: true,
+            sample_description_index: 1,
+        }
+    }
+
+    #[test]
+    fn video_edit_intersects_in_ticks_before_converting_to_nanoseconds() {
+        let edit = VideoEdit::parse(
+            &list(&[(1, -1), (1, 1)]),
+            scale(3),
+            scale(6),
+            None,
+            MovieTimeline::Flat,
+        )
+        .unwrap();
+        let at = |dts, duration| {
+            edit.sample(SampleClock {
+                timescale: scale(6),
+                dts,
+                composition_offset: 0,
+                duration,
+            })
+        };
+        assert_eq!(at(0, 1), Excluded);
+        assert_eq!(
+            at(0, 2),
+            Visible {
+                start_ns: 333_333_333,
+                end_ns: Some(500_000_000),
+                trimmed: true
+            }
+        );
+        assert_eq!(
+            at(2, 1),
+            Visible {
+                start_ns: 500_000_000,
+                end_ns: Some(666_666_666),
+                trimmed: false
+            }
+        );
+        assert_eq!(
+            at(2, 2),
+            Visible {
+                start_ns: 500_000_000,
+                end_ns: Some(666_666_666),
+                trimmed: true
+            }
+        );
+        assert_eq!(at(3, 1), Excluded);
+        assert!(matches!(at(1, 0), Unsupported(_)));
+    }
+
+    #[test]
+    fn video_edit_uses_composition_neighbours_and_excludes_non_output_samples() {
+        let mut edit = VideoEdit::parse(
+            &list(&[(15, 10)]),
+            scale(1000),
+            scale(1000),
+            Some(40),
+            MovieTimeline::Flat,
+        )
+        .unwrap();
+        // Decode order 0, 10, 30, 35. Composition intervals 0..5, 5..30, 30..40.
+        let samples = [
+            sample(0, 0, 10),
+            sample(10, 20, 20),
+            sample(30, -25, 5),
+            sample(35, i64::from(i32::MIN), 5),
+        ];
+        edit.bind_samples(&samples).unwrap();
+        assert_eq!(
+            samples.map(|s| edit.sample(s.clock)),
+            [
+                Excluded,
+                Excluded,
+                Visible {
+                    start_ns: 0,
+                    end_ns: Some(15_000_000),
+                    trimmed: true
+                },
+                Excluded
+            ]
+        );
+        assert!(
+            edit.bind_samples(&[sample(0, 0, 5), sample(5, -5, 5)])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn video_edit_accepts_a_constant_rate_decode_length_with_delayed_composition() {
+        let mut edit = VideoEdit::parse(
+            &list(&[(120, 40)]),
+            scale(1000),
+            scale(1000),
+            Some(120),
+            MovieTimeline::Flat,
+        )
+        .unwrap();
+        let samples = [sample(0, 40, 40), sample(40, 80, 40), sample(80, 0, 40)];
+        edit.bind_samples(&samples).unwrap();
+        assert_eq!(
+            edit.sample(samples[1].clock),
+            Visible {
+                start_ns: 80_000_000,
+                end_ns: Some(120_000_000),
+                trimmed: false
+            }
+        );
+    }
+
+    #[test]
+    fn video_edit_handles_fragment_extent_without_guessing_a_finite_end() {
+        let list = list(&[(20, -1), (0, 10)]);
+        let parse = |timeline| VideoEdit::parse(&list, scale(1000), scale(1000), None, timeline);
+        assert!(parse(MovieTimeline::Flat).is_err());
+        let open = parse(MovieTimeline::Fragments).unwrap();
+        assert_eq!(
+            open.sample(sample(100, 0, 0).clock),
+            Visible {
+                start_ns: 110_000_000,
+                end_ns: None,
+                trimmed: false
+            }
+        );
+        let finite = parse(MovieTimeline::Through(100)).unwrap();
+        assert_eq!(finite.sample(sample(90, 0, 40).clock), Excluded);
+        assert!(matches!(
+            finite.sample(sample(10, 1, 40).clock),
+            Unsupported(_)
+        ));
+        assert!(parse(MovieTimeline::Through(20)).is_err());
+    }
+
+    #[test]
+    fn video_edit_rejects_repetition_dwell_other_rates_and_overflows() {
+        let parse = |list: &EditListBox| {
+            VideoEdit::parse(list, scale(1), scale(1), None, MovieTimeline::Flat)
+        };
+        for flags in [1, 2] {
+            let mut edit = list(&[(120, 0)]);
+            edit.full_header = FullBoxHeader::new(1, flags);
+            assert!(parse(&edit).is_err());
+        }
+        for (rate, fraction) in [(0, 0), (1, 1), (-1, 0)] {
+            let mut edit = list(&[(120, 0)]);
+            edit.entries[0].media_rate_integer = rate;
+            edit.entries[0].media_rate_fraction = fraction;
+            assert!(parse(&edit).is_err());
+        }
+        for edits in [
+            &[][..],
+            &[(120, -1)],
+            &[(u64::MAX, -1), (10, 0)],
+            &[(u64::MAX, 0)],
+        ] {
+            assert!(parse(&list(edits)).is_err());
+        }
+    }
+}
