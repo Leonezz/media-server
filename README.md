@@ -179,7 +179,7 @@ In the [server’s Studio console](#yams-studio), you can inspect RTMP and RTSP 
 
 **Server repackages encoded frames without transcoding.** HLS and DASH share a CMAF segment window. A route works when the source codecs fit the destination protocol, container and player. For example, HTTP-fMP4 can carry both tracks of the H.264/AAC train clip. WHEP negotiates Opus audio, so the same source plays with video only over WHEP.
 
-The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 and AC-3 audio on selected paths. Analyzer also opens [local recordings and elementary streams](docs/reference.md#analyzer), including MP4, FLV, IVF, MP3, AC-3 and local HLS/DASH recordings. It can inspect VVC Annex B and AV2 OBU or IVF files at the unit level. VVC and AV2 playback and live delivery are unavailable. [Explore endpoints](https://yams.zhuwenq.cc/en/#protocols) · [Codec and protocol matrix (中文)](docs/reference.md#跨协议实时互转支持矩阵)
+The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 and AC-3 audio on selected paths. Analyzer also opens [local recordings and elementary streams](docs/reference.md#analyzer), including MP4, FLV, IVF, MP3, AC-3 and local HLS/DASH recordings. Single-layer VVC is supported over RTSP and by the MPEG-TS reader and writer. Analyzer indexes VVC pictures and AV2 temporal units, including AV2 in IVF and experimental MP4 files. VVC in MP4 and Matroska has track and sample information only. Neither codec has native playback. AV2 live delivery is unavailable. [Explore endpoints](https://yams.zhuwenq.cc/en/#protocols) · [Codec and protocol matrix (中文)](docs/reference.md#跨协议实时互转支持矩阵)
 
 ## How it fits together
 
