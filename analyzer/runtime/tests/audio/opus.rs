@@ -62,9 +62,13 @@ fn view(s: &AnalysisSession, anchor: EntityAnchor) -> InspectView {
 fn webm_header() -> Vec<u8> {
     let mut opus = b"OpusHead\x01\x06\x38\x01\x44\xac\0\0\0\xfd".to_vec();
     opus.extend_from_slice(&SURROUND[10..]);
+    opus_track(&opus, 6_500_000)
+}
+
+fn opus_track(head: &[u8], delay_ns: u32) -> Vec<u8> {
     let mut track = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x02\x86\x86A_OPUS".to_vec();
-    track.extend(element(&[0x63, 0xa2], &opus));
-    track.extend(element(&[0x56, 0xaa], &6_500_000u32.to_be_bytes()));
+    track.extend(element(&[0x63, 0xa2], head));
+    track.extend(element(&[0x56, 0xaa], &delay_ns.to_be_bytes()));
     let mut bytes = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
     bytes.extend(element(
         &[0x16, 0x54, 0xae, 0x6b],
@@ -665,6 +669,113 @@ fn a_wholly_skipped_selection_blocks_an_overlapping_empty_frame() {
             assert_eq!(mix.synthesized_samples(960..1920), 0);
             assert!(!mix.has_replacement(960..1920));
         }
+    }
+}
+
+#[test]
+fn skipped_owners_look_through_a_fully_overlapped_packet() {
+    use analyzer_playback::GapSource;
+    let tone = tone_packet();
+    let pair = [&[0xfd][..], &tone[1..], &tone[1..]].concat();
+    for (later, damaged) in [(&[0xfc, 0x7e][..], false), (tone, true)] {
+        let mut s = enhanced(&[
+            (0, &pair),
+            (20, &[0xff, 3]),
+            (30, &[0xf4, 0xff, 0xfe]), // 10 ms, entirely inside the first packet
+            (45, later),
+            (65, tone),
+        ]);
+        s.frames[4].is_corrupted = damaged;
+        let mix = listen(&s, 1);
+        assert!(mix.regions().iter().any(|r| r.frame == FrameId(2)));
+        assert!(
+            mix.regions()
+                .iter()
+                .filter(|r| r.frame == FrameId(2))
+                .all(|r| r.gap.samples.end <= 2160)
+        );
+        assert!(!mix.has_replacement(2160..3120));
+        if damaged {
+            assert_eq!(mix.first_failure().map(|(id, _)| id), Some(FrameId(4)));
+            assert!(mix.regions().iter().all(|r| r.frame != FrameId(4)));
+        } else {
+            let r = mix.regions().last().unwrap();
+            assert_eq!((r.frame, r.gap.samples.clone()), (FrameId(4), 2160..3120));
+            assert!(matches!(r.gap.source, GapSource::ShortFrame { .. }));
+        }
+    }
+}
+
+fn padded_webm(packets: &[(u8, &[u8], i32)]) -> AnalysisSession {
+    let mut bytes = opus_track(b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0", 0);
+    for &(ms, packet, discard_ns) in packets {
+        let block = [&[0x81, 0, ms, 0][..], packet].concat();
+        let mut group = element(&[0xa1], &block);
+        group.extend(element(&[0x75, 0xa2], &discard_ns.to_be_bytes()));
+        bytes.extend(element(&[0xa0], &group));
+    }
+    analyzer_inputs::Inputs::from_bytes("padded.webm", bytes.into(), None).unwrap()
+}
+
+#[test]
+fn skipped_owners_respect_audible_start_and_ignore_discarded_packets() {
+    let tone = tone_packet();
+    for (discard, end, expected) in [
+        (-6_500_000, 1920, 1992..2640),
+        (20_000_000, 1920, 0..0),
+        (-500_000, 1704, 1704..2640),
+    ] {
+        let s = padded_webm(&[
+            (0, tone, 0),
+            (20, &[0xfc], 0),
+            (35, &[0xfc], discard),
+            (55, tone, 0),
+        ]);
+        let mix = listen(&s, 1);
+        let first = &mix.regions()[0];
+        assert_eq!(
+            (first.frame, first.gap.samples.clone()),
+            (FrameId(2), 960..end)
+        );
+        if expected.is_empty() {
+            assert_eq!(mix.regions().len(), 1);
+        } else {
+            assert_eq!(mix.regions()[1].gap.samples, expected);
+            assert_eq!(mix.regions()[1].first_sample, expected.start - 1680);
+        }
+    }
+}
+
+#[test]
+fn skipped_owners_stop_at_a_selection_across_clipped_webm_records() {
+    let tone = tone_packet();
+    for (middle, discard) in [
+        (tone, 20_000_000),
+        (tone, -10_000_000),
+        (&[0xfc][..], -10_000_000),
+    ] {
+        let s = padded_webm(&[
+            (0, tone, 0),
+            (20, &[0xfd], 0),
+            (30, middle, discard),
+            (35, &[0xfc, 0x7e], 0),
+            (55, tone, 0),
+        ]);
+        let mix = listen(&s, 4);
+        let selected: Vec<_> = mix
+            .regions()
+            .iter()
+            .filter(|r| r.frame == FrameId(4))
+            .map(|r| (r.gap.samples.clone(), r.first_sample))
+            .collect();
+        if discard < 0 && middle == tone {
+            // The middle packet left a measured island. Neither empty
+            // frames nor a short selection may replace those samples.
+            assert_eq!(selected, [(1680..1920, 0), (2400..2640, 720)]);
+        } else {
+            assert_eq!(selected, [(1680..2640, 0)]);
+        }
+        assert!(!mix.has_replacement(1680..2640));
     }
 }
 
