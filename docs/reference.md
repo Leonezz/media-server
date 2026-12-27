@@ -222,7 +222,7 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 - [LOC 对象流](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html#section-4.1.1) 支持每组一条流和每个对象一条流。独立对象乱序时，每个接收会话最多暂存 64 个对象、8 MiB，等待前序对象最长 5 秒。只补取后面的位置不会消除前面的缺口。Rust 接收端按轨道或对象声明解压 GZIP，同一对象重复声明压缩会被拒绝，单个媒体对象解压前后各不得超过 32 MiB。
 - 每条音视频轨道最多缓存 4096 个对象、64 MiB，服务端最多保留 2 组，客户端发布时最多保留 4 组。对象从进入历史缓存起最多保留 30 秒，静默时也会到期。当前目录快照独立保留。到期不会重置轨道最大位置，后续请求会收到 `Gone` 前缀。
 - 服务端只观察获准的精确发布路径。派生轨道单独鉴权，收到对 `PUBLISH` 的 `REQUEST_OK` 后才开始交付，每会话最多 32 路，待确认最长 5 秒。跨协议 Relay 对媒体帧解封装并重新封装，未提供通用 MOQT Relay 的逐对象透明转发。
-- Studio 还要求浏览器支持 WebTransport 应用协议协商与 `RESET_STREAM_AT`。仅有 `WebTransport` API 无法确认这些能力。协商失败时可能在发送 CONNECT 及检查 Origin 之前结束连接。
+- Studio 还要求浏览器支持 WebTransport 应用协议协商与 `RESET_STREAM_AT`。仅有 `WebTransport` API 无法确认这些能力。协商失败时可能在发送 CONNECT 及检查 Origin 之前结束连接。此时可查看服务端的 `moq.session` 调试日志。`moq.quic_datagram_required` 和 `moq.reset_stream_at_required` 分别表示未协商 QUIC DATAGRAM 和可靠流重置。`moq.webtransport_setting_required` 给出未启用的 HTTP/3 设置编号 `setting`，`advertised=false` 表示对端未发送该项，`true` 表示显式禁用。
 
 普通 WHIP 输出根据实际配置和样本探测轨道。元数据只能提供线索。收到首个样本后，伴随轨道的探测窗口最长为 40 毫秒，按实际投递时间计算。同一文件用 `--pace asap` 和 `--pace realtime` 可能得到不同结果。
 
@@ -826,6 +826,16 @@ npm run dev
 ```
 
 在 `studio/` 运行 `npm run build:pages` 会将落地页和静态 Studio 打包到 `dist/pages/`。本地预览用 `npm run preview -- --outDir dist/pages`，打开 `http://127.0.0.1:4173/`。本地和 PR 预览默认提供源码启动指引。[Pages 工作流](../.github/workflows/pages.yml) 在首个正式 Release 前提供与站点同时构建的预览包，后续读取最近正式版的校验清单并固定下载版本。自托管时请将自己的页面来源精确加入 `local_browser_origins`，并在同一来源保留 `studio/`。
+
+在仓库根目录用 `cargo build -p yams --bin yam_server` 构建调试服务端，安装 Studio 依赖和对应的 Playwright 浏览器后，可单独检查原生握手。每次检查都会启动临时本机服务，只有浏览器实际选定 `moqt-23` 才会通过。
+
+```sh
+npm --prefix studio run test:browser -- --moq-handshake=chromium
+npm --prefix studio run test:browser -- --moq-handshake=firefox
+npm --prefix studio run test:browser -- --moq-handshake=webkit
+```
+
+Chromium 检查可加环境变量 `STUDIO_CHROME_CHANNEL=chrome` 使用已安装的 Chrome。握手成功后，另行运行 `npm --prefix studio run build:pages` 和 `npm --prefix studio run test:browser -- --moq`，用 Chromium 验证来源校验、双页面推拉、音视频解码和会话回收。
 
 ### 常用推拉流命令示例
 

@@ -3,14 +3,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { access, constants, mkdtemp, rm } from 'node:fs/promises';
+import { access, constants, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chromium } from 'playwright';
+import { stripVTControlCharacters } from 'node:util';
+import { chromium, firefox, webkit } from 'playwright';
 import { preview } from 'vite';
-import { pagesOrigin, testHostedMoq, testHostedStudio } from './hosted-studio.browser.mjs';
+import { pagesOrigin, probeMoqHandshake, testHostedMoq, testHostedStudio } from './hosted-studio.browser.mjs';
 
 const sleepUntil = async (read, label, timeout = 20000) => {
   const end = Date.now() + timeout;
@@ -98,8 +99,31 @@ const launchBrowser = () => chromium.launch({
   channel: process.env.STUDIO_CHROME_CHANNEL,
 });
 
+// Read only known codes and numeric settings from this probe's private server.
+// No peer text, certificate pins, URLs or unfiltered debug lines reach the report.
+async function handshakeFailure() {
+  for (const file of await readdir(temp)) {
+    if (!file.startsWith('yam.log.')) continue;
+    const log = stripVTControlCharacters(await readFile(join(temp, file), 'utf8'));
+    for (const line of log.split('\n')) {
+      if (!line.includes('operation="moq.session"')) continue;
+      const code = line.match(/code="(moq\.(?:quic_datagram_required|reset_stream_at_required|webtransport_setting_required))"/)?.[1];
+      if (!code) continue;
+      const setting = line.match(/\bsetting=(\d+) advertised=(true|false)\b/);
+      return setting ? code + ' setting=0x' + Number(setting[1]).toString(16) + ' advertised=' + setting[2] : code;
+    }
+  }
+  return 'rejected';
+}
+
 async function run() {
   const moqOnly = process.argv.includes('--moq');
+  const probe = process.argv.find(arg => arg === '--moq-handshake' || arg.startsWith('--moq-handshake='));
+  const engine = probe?.slice('--moq-handshake='.length);
+  if (probe) {
+    assert.ok(['chromium', 'firefox', 'webkit'].includes(engine), 'Expected --moq-handshake=chromium|firefox|webkit');
+    assert.ok(!moqOnly && !process.argv.includes('--pages'), 'Run the handshake separately from media checks');
+  }
   const binary = resolve(process.env.YAM_SERVER ?? '../target/debug/yam_server');
   await access(binary, constants.X_OK);
   if (moqOnly) await access('dist/pages/studio/index.html');
@@ -107,17 +131,34 @@ async function run() {
   const ports = await unusedPorts(kinds.length);
   const base = `http://127.0.0.1:${ports[0]}`;
   const api = async (key, signal) => (await fetch(`${base}/rest/v1/${key}`, { signal })).json();
-  if (!moqOnly) site = await preview({ preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
+  if (!moqOnly && !probe) site = await preview({ preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
   const studio = site && `http://127.0.0.1:${site.httpServer.address().port}`;
   const server = start(binary, [
-    '-c', resolve('../config/config.example.ini'), '--log-level', 'warn', '--log-dir', temp,
-    '--local-browser-origins', [studio, pagesOrigin].filter(Boolean).join(','),
+    '-c', resolve('../config/config.example.ini'), '--log-level', probe ? 'debug' : 'warn', '--log-dir', temp,
+    '--local-browser-origins', probe ? base : [studio, pagesOrigin].filter(Boolean).join(','),
     '--otlp-enable', 'false', ...kinds.flatMap((kind, index) => [`--${kind}-port`, String(ports[index])]),
   ], { YAM_HTTP_CMAF_IDLE_TIMEOUT_MS: '6000' });
   const info = await sleepUntil(() => {
     assert.equal(server.exitCode, null, server.log);
     return api('server-info').catch(() => null);
   }, 'HTTP discovery');
+
+  if (probe) {
+    browser = engine === 'chromium' ? await launchBrowser() : await { firefox, webkit }[engine].launch();
+    const client = await browser.newPage();
+    try {
+      // Use a real loopback origin. Intercepted routes can stall Firefox's UDP connection.
+      await client.goto(base + '/rest/v1/server-info');
+      const selected = await probeMoqHandshake(client, base, info.moq);
+      const result = selected === 'rejected' ? await handshakeFailure() : selected;
+      const label = engine + ' ' + browser.version() + ' WebTransport';
+      if (result !== 'moqt-23') assert.fail(label + ' failed (' + result + ')');
+      console.log(label + ' negotiated moqt-23');
+    } finally {
+      await client.close();
+    }
+    return;
+  }
 
   if (moqOnly) {
     browser = await launchBrowser();

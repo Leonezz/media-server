@@ -10,14 +10,46 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 export const pagesOrigin = 'https://yams.zhuwenq.cc';
 
-// WebTransport uses an HTTP/3 CONNECT with an Origin header, not an HTTP
-// preflight. Keep the endpoint, pin and browser permission identical for both
-// origins so the second handshake exercises the server's origin policy.
-async function checkWebTransport(browser, base, moq, { requireMedia = false } = {}) {
+function moqEndpoint(base, moq) {
   assert.ok(moq?.enabled && moq.cert_sha256_hashes?.length, 'MoQ endpoint and certificate pins required');
   const endpoint = new URL(moq.webtransport_path, base);
   endpoint.protocol = 'https:';
   endpoint.port = String(moq.port);
+  return endpoint;
+}
+
+// The native ready/closed promises reveal neither QUIC close details nor an
+// HTTP error status. Use only the selected protocol or a fixed failure label.
+export async function probeMoqHandshake(page, base, moq) {
+  const endpoint = moqEndpoint(base, moq);
+  return page.evaluate(async ({ url, hashes }) => {
+    if (!globalThis.WebTransport || !('protocol' in WebTransport.prototype)) return 'unsupported';
+    const serverCertificateHashes = hashes.map(hex => ({
+      algorithm: 'sha-256', value: Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16)),
+    }));
+    let transport;
+    try {
+      transport = new WebTransport(url, { serverCertificateHashes, protocols: ['moqt-23'], requireUnreliable: true });
+    } catch {
+      return 'construction failed';
+    }
+    try {
+      return await Promise.race([
+        transport.ready.then(() => transport.protocol === 'moqt-23' ? 'moqt-23' : 'mismatch', () => 'rejected'),
+        transport.closed.then(() => 'rejected', () => 'rejected'),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('CONNECT timeout')), 10000)),
+      ]);
+    } finally {
+      transport.close();
+    }
+  }, { url: endpoint.href, hashes: moq.cert_sha256_hashes });
+}
+
+// WebTransport uses an HTTP/3 CONNECT with an Origin header, not an HTTP
+// preflight. Keep the endpoint, pin and browser permission identical for both
+// origins so the second handshake exercises the server's origin policy.
+async function checkWebTransport(browser, base, moq, { requireMedia = false } = {}) {
+  const endpoint = moqEndpoint(base, moq);
 
   // ready rejects with the same WebTransportError for a QUIC close, a
   // certificate failure and a rejected CONNECT. Keep NetLog isolated from
@@ -28,22 +60,7 @@ async function checkWebTransport(browser, base, moq, { requireMedia = false } = 
       await page.context().grantPermissions(['local-network-access'], { origin });
       await page.route(origin + '/**', route => route.fulfill({ contentType: 'text/html', body: '<title>MoQ</title>' }));
       await page.goto(origin + '/');
-      return await page.evaluate(async ({ url, hashes }) => {
-        if (!globalThis.WebTransport || !('protocol' in WebTransport.prototype)) return 'unsupported';
-        const serverCertificateHashes = hashes.map(hex => ({
-          algorithm: 'sha-256', value: Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16)),
-        }));
-        const transport = new WebTransport(url, { serverCertificateHashes, protocols: ['moqt-23'], requireUnreliable: true });
-        void transport.closed.catch(() => {});
-        try {
-          return await Promise.race([
-            transport.ready.then(() => transport.protocol === 'moqt-23' ? 'moqt-23' : 'mismatch', () => 'rejected'),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('CONNECT timeout')), 10000)),
-          ]);
-        } finally {
-          transport.close();
-        }
-      }, { url: endpoint.href, hashes: moq.cert_sha256_hashes });
+      return await probeMoqHandshake(page, base, moq);
     } finally {
       await page.close();
     }
