@@ -205,12 +205,17 @@ pub(super) fn project(
     Ok(records.into_iter().cloned().collect())
 }
 
+pub(super) struct Repeated {
+    pub unit: Av2TemporalUnit,
+    pub state: Av2TemporalAssembler,
+}
+
 pub(super) fn sample(
     records: Vec<Av2Obu>,
     binding: &Av2CodecConfiguration,
     prior: &Av2TemporalAssembler,
     closed: bool,
-) -> Mp4AdapterResult<(Av2Sample, Option<Av2TemporalUnit>)> {
+) -> Mp4AdapterResult<(Av2Sample, Option<Repeated>)> {
     let sample = Av2Sample::try_new(records, binding)?;
     if !av2::has_optional_copies(binding, sample.obus()) {
         return Ok((sample, None));
@@ -222,7 +227,9 @@ pub(super) fn sample(
     let repeated = if closed {
         None
     } else {
-        Some(prior.clone().assemble_external_unit(0, records.clone())?)
+        let mut state = prior.clone();
+        let unit = state.assemble_external_unit(0, records.clone())?;
+        Some(Repeated { unit, state })
     };
     records.retain(|o| Av2Sample::configuration_order(o).is_none());
     Ok((Av2Sample::try_new(records, binding)?, repeated))

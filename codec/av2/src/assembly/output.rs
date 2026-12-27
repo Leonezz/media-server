@@ -183,20 +183,44 @@ fn starts_interval(frame: &Av2CodedFrame) -> bool {
             && (0..=seq.prefix.max_mlayer_id).all(|m| seq.layer_present(m, header.mlayer_id())))
 }
 
-/// Validate while the TU can still be rejected. Production uses zero-sized
-/// producer IDs and the same transitions later replayed by observe_unit.
+/// Validate while the TU can still be rejected. Production uses clock
+/// timestamps and the same transitions later replayed by observe_unit.
 /// A partial join cannot establish the high bits of earlier display hints.
 pub(super) fn validate(
-    state: &mut Option<Box<LayerOutput<()>>>,
+    state: &mut Option<Box<LayerOutput<super::metadata::OutputTimes>>>,
+    previous: &mut Option<crate::metadata::Av2ResolvedTimecode>,
     frame: &Av2CodedFrame,
     first: bool,
-) -> Result<(), Problem> {
+    offset: usize,
+) -> crate::errors::Av2CodecResult<()> {
     if state.is_none() && first && starts_interval(frame) {
         *state = Some(Box::default());
     }
-    let Some(order) = state else { return Ok(()) };
-    if order.advance(frame, first, ())?.is_none() {
-        *state = None;
+    let times = frame.metadata.output;
+    let batch = if let Some(order) = state {
+        let Some(batch) = order
+            .advance(frame, first, times)
+            .map_err(|e| e.at(offset))?
+        else {
+            *state = None;
+            *previous = None;
+            return Ok(());
+        };
+        batch
+    } else {
+        Av2ImplicitOutputs::empty()
+    };
+    for pending in batch.before {
+        pending.emit(previous)?;
+    }
+    if matches!(
+        frame.output(),
+        Av2Output::Immediate | Av2Output::ShowExisting
+    ) {
+        times.emit(previous)?;
+    }
+    for pending in batch.after {
+        pending.emit(previous)?;
     }
     Ok(())
 }

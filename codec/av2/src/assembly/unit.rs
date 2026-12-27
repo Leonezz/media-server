@@ -2,7 +2,9 @@
 
 use super::{
     Av2AssemblyError as Problem, Av2CodedFrame, Av2FrameConfig, Av2LocatedObu, Av2Output,
-    Av2RandomAccess, Av2TemporalUnit, config::Parameters,
+    Av2RandomAccess, Av2TemporalUnit,
+    config::{Parameter, Parameters},
+    metadata,
 };
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
@@ -91,6 +93,7 @@ enum PrefixOrder {
 
 #[derive(Default)]
 struct Prefix {
+    metadata: Vec<Parameter>,
     layer: Option<Av2ObuHeader>,
     content: Option<usize>,
     grain_updates: u8,
@@ -177,6 +180,7 @@ impl Av2CodedFrame {
             .retained_heap_bytes()
             .saturating_add(self.quantization_matrices.heap_bytes())
             .saturating_add(self.film_grain_heap_bytes())
+            .saturating_add(self.metadata.heap_bytes)
             .saturating_add(self.timings.capacity() * size_of::<super::Av2RemovalTimeBinding>())
             .saturating_add(
                 self.layer_selection()
@@ -212,6 +216,9 @@ struct Unit {
     frame_layers: u32,
     frames: Vec<Av2CodedFrame>,
     frame_budget: FrameBudget,
+    metadata_budget: metadata::Budget,
+    global_metadata: Vec<Parameter>,
+    frame_metadata: Vec<Parameter>,
     xlayer: Option<u8>,
     phase: HeaderOrder,
     first_kind: Option<Kind>,
@@ -379,11 +386,18 @@ impl Unit {
         {
             return Err(Problem::TileRange.at(obus[frame.indices.end - 1].offset));
         }
+        let x = frame.header.xlayer_id();
+        let first = previous.last().is_none_or(|p| p.header.xlayer_id() != x);
+        parameters.bind_metadata(
+            frame,
+            first,
+            &self.global_metadata,
+            &self.frame_metadata,
+            &mut self.metadata_budget,
+        )?;
         self.frame_budget
             .charge(frame.syntax_heap_bytes())
             .map_err(|e| e.at(obus[frame.indices.end - 1].offset))?;
-        let x = frame.header.xlayer_id();
-        let first = previous.last().is_none_or(|p| p.header.xlayer_id() != x);
         parameters
             .routing
             .observe_frame(frame, obus[frame.indices.start].offset)?;
@@ -392,8 +406,13 @@ impl Unit {
             .references
             .output_transition(frame, first)
             .map_err(|e| e.at_frame(obus[frame.indices.start].offset))?;
-        super::output::validate(&mut layer.output, frame, first)
-            .map_err(|problem| problem.at(obus[frame.indices.start].offset))
+        super::output::validate(
+            &mut layer.output,
+            &mut layer.last_timecode,
+            frame,
+            first,
+            obus[frame.indices.start].offset,
+        )
     }
 
     fn start_frame(
@@ -478,7 +497,9 @@ impl Unit {
         let display_size = config.display_size(coded).map_err(err)?;
         let tile_grid = info.tile_info.as_ref().map(|t| t.grid());
         self.first_kind.get_or_insert(kind);
-        let timings = std::mem::take(&mut self.prefix).timings;
+        let prefix = std::mem::take(&mut self.prefix);
+        self.frame_metadata = prefix.metadata;
+        let timings = prefix.timings;
         self.suffix = false;
         let frame = Av2CodedFrame {
             header: h,
@@ -490,6 +511,7 @@ impl Unit {
             quantization_matrices,
             film_grain,
             layer_selection,
+            metadata: Default::default(),
             timings,
             display_size,
             tile_grid,
@@ -549,6 +571,10 @@ impl Unit {
         self.advance(order).map_err(err)?;
         parameters.routing.define(record, false)?;
         match order {
+            HeaderOrder::Metadata => {
+                self.global_metadata.push(metadata::capture(record));
+                return Ok(());
+            }
             HeaderOrder::Sequence => return parameters.layer(x).store_sequence(record),
             HeaderOrder::OperatingPoint => {
                 let set = record.obu.operating_point_set().expect("validated OPS");
@@ -574,6 +600,7 @@ impl Unit {
                 return Err(err(Problem::ObuOrder));
             }
             self.suffix = true;
+            self.frame_metadata.push(metadata::capture(record));
             return Ok(());
         }
         let first = self
@@ -582,6 +609,9 @@ impl Unit {
             .is_none_or(|f| f.header.xlayer_id() != x || f.header.mlayer_id() != h.mlayer_id());
         self.prefix.add(h, first).map_err(err)?;
         match kind {
+            Kind::MetadataShort | Kind::MetadataGroup => {
+                self.prefix.metadata.push(metadata::capture(record));
+            }
             Kind::ContentInterpretation => self.prefix.content = Some(index),
             Kind::BufferRemovalTiming => {
                 let timing = record
@@ -635,9 +665,10 @@ fn classify(obus: &[Av2LocatedObu], frames: &[Av2CodedFrame]) -> Av2RandomAccess
         if header.obu_type == Kind::ContentInterpretation {
             local_content[usize::from(header.xlayer_id())] |= 1 << header.mlayer_id();
         }
-        o.obu.metadata().is_some_and(|m| !m.cancellations_only())
+        metadata::unresolved(&o.obu)
     }) || frames.iter().any(|frame| {
         frame.quantization_matrices.requires_prior
+            || frame.metadata.requires_prior
             || !frame.config.content_is_external()
                 && frame.config.content_obu().is_some_and(|ci| {
                     let h = ci.header();
@@ -734,6 +765,7 @@ pub(super) fn assemble(
         .operating_points
         .activate_external_models(checked)?;
     parameters.routing.finish_temporal_unit()?;
+    parameters.finish_metadata(unit.frame_layers, &unit.global_metadata)?;
     let frames = unit.frames;
     let random_access = classify(&obus, &frames);
     Ok(Av2TemporalUnit {

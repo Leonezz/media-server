@@ -466,7 +466,7 @@ pub(crate) fn decode(
                     .collect(),
             )
             .map_err(|_| Mp4AdapterError::Av2ConfigurationMismatch)?;
-        verify_optional_copies(&unit, &stripped)?;
+        verify_optional_copies(&unit, &stripped, assembler, &alternative)?;
     }
     Ok(unit)
 }
@@ -481,8 +481,12 @@ pub(crate) fn has_optional_copies(config: &Av2CodecConfiguration, obus: &[Av2Obu
 pub(crate) fn verify_optional_copies(
     original: &Av2TemporalUnit,
     stripped: &Av2TemporalUnit,
+    original_state: &Av2TemporalAssembler,
+    stripped_state: &Av2TemporalAssembler,
 ) -> Mp4AdapterResult<()> {
-    if !active(original)?.same_external_parameters(active(stripped)?) {
+    if !active(original)?.same_external_parameters(active(stripped)?)
+        || !original_state.same_metadata_state(stripped_state)
+    {
         return Err(Mp4AdapterError::Av2ConfigurationMismatch);
     }
     verify_projection(original, stripped)
@@ -515,6 +519,7 @@ pub(crate) fn verify_projection(
             || a.header() != b.header()
             || a.output() != b.output()
             || a.display_size() != b.display_size()
+            || !a.same_metadata(b)
             || !a.config().same_coding_parameters(b.config())
             || !same_source(a.film_grain_obu(), b.film_grain_obu())
             || !a

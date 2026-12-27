@@ -652,3 +652,112 @@ fn external_replacement_is_transactional_and_cannot_mutate_prior_snapshots() {
         }
     }
 }
+
+// §3.2.2.2 allows global prefix metadata in av2C. A local suffix or a
+// cancellation inside a coded frame remains in its physical sample.
+#[test]
+fn global_and_local_metadata_keep_their_origins_across_both_entries() {
+    const GLOBAL_VALUE: &[u8] = &[7, 0xa0, 31, 0x10, 3, 0x41, 5, 0x80];
+    const SUFFIX: &[u8] = &[6, 0x20, 0xa1, 3, 0x41, 6, 0x80];
+    const CANCEL: &[u8] = &[4, 0x20, 0x28, 3, 0x80];
+    for external in [false, true] {
+        let mut source = Av2TemporalAssembler::default();
+        let mut headers = vec![obu(GLOBAL_VALUE), obu(&IVF[46..68])];
+        if external {
+            source.install_external_parameters(4, &headers).unwrap();
+            headers.clear();
+        }
+        headers.push(obu(&IVF[68..286]));
+        let key = source.assemble_external_unit(100, headers).unwrap();
+        let next = source
+            .assemble_external_unit(400, vec![obu(&IVF[300..530]), obu(SUFFIX)])
+            .unwrap();
+        let last = source
+            .assemble_external_unit(800, vec![obu(CANCEL), obu(&IVF[532..551])])
+            .unwrap();
+        let frames = [
+            configuration(&key),
+            video(key, 0, 0),
+            video(next, STEP, 2 * STEP),
+            video(last, 2 * STEP, STEP),
+        ];
+        for kind in [Av02, Au02] {
+            for fragmented in [false, true] {
+                let bytes = encoded(kind, fragmented, &frames);
+                let decoded = read(&bytes);
+                assert_eq!(decoded.len(), 5);
+                let mut first = None;
+                for (index, raw) in [GLOBAL_VALUE, SUFFIX, GLOBAL_VALUE].into_iter().enumerate() {
+                    let picture = &unit(&decoded[index + 2]).frames()[0];
+                    assert!(picture.same_metadata(&unit(&frames[index + 1]).frames()[0]));
+                    let [source] = picture.metadata() else {
+                        panic!()
+                    };
+                    assert_eq!(source.is_external(), kind == Av02 && index != 1);
+                    assert_eq!(&bytes[source.offset()..][..raw.len()], raw);
+                    assert_eq!(
+                        &bytes[source.payload_range().unwrap()],
+                        &raw[raw.len() - 3..raw.len() - 1]
+                    );
+                    if index == 0 {
+                        first = Some(source.offset());
+                    }
+                    if index == 2 {
+                        assert_eq!(first, Some(source.offset()));
+                        let [cancel] = picture.metadata_updates() else {
+                            panic!()
+                        };
+                        assert!(cancel.unit().is_cancelled());
+                        assert_eq!(&bytes[cancel.offset()..][..CANCEL.len()], CANCEL);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn av02_optional_metadata_cannot_change_the_value_revealed_by_later_cancellation() {
+    const OLD: &[u8] = &[7, 0xa0, 31, 0x10, 3, 0x41, 1, 0x80];
+    const CURRENT: &[u8] = &[7, 0xa0, 31, 0x10, 3, 0x41, 2, 0x80];
+    const LOCAL: &[u8] = &[6, 0x20, 0x21, 3, 0x41, 3, 0x80];
+    const CANCEL: &[u8] = &[4, 0x20, 0x28, 3, 0x80];
+    let mut source = Av2TemporalAssembler::default();
+    source
+        .install_external_parameters(20, &[obu(OLD), obu(CURRENT), obu(&IVF[46..68])])
+        .unwrap();
+    let mut altered = source.clone();
+    let mut stripped = source.clone();
+    let a = altered
+        .assemble_external_unit(100, vec![obu(OLD), obu(LOCAL), obu(&IVF[68..286])])
+        .unwrap();
+    let b = stripped
+        .assemble_external_unit(100, vec![obu(LOCAL), obu(&IVF[68..286])])
+        .unwrap();
+    assert!(a.frames()[0].same_metadata(&b.frames()[0]));
+    assert!(!altered.same_metadata_state(&stripped));
+    for (mut branch, expected) in [(altered, OLD), (stripped, CURRENT)] {
+        let next = branch
+            .assemble_external_unit(500, vec![obu(CANCEL), obu(&IVF[300..530])])
+            .unwrap();
+        assert_eq!(next.frames()[0].metadata()[0].obu(), &obu(expected));
+    }
+    let cfg = configuration(&b);
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new_with_av2_entry(&mut out, Av02);
+    mux.write_frame(&cfg).unwrap();
+    assert!(matches!(
+        mux.write_sample(&cfg, raw_sample(&[OLD, LOCAL, &IVF[68..286]], 0)),
+        Err(Mp4AdapterError::Av2ConfigurationMismatch)
+    ));
+    mux.write_sample(&cfg, raw_sample(&[CURRENT, LOCAL, &IVF[68..286]], 0))
+        .unwrap();
+    mux.write_sample(&cfg, raw_sample(&[CANCEL, &IVF[300..530]], 1))
+        .unwrap();
+    assert_eq!(mux.finish().unwrap().video_frames, 2);
+    let decoded = read(out.get_ref());
+    let source = &unit(&decoded[3]).frames()[0].metadata()[0];
+    assert_eq!(source.obu(), &obu(CURRENT));
+    assert!(!source.is_external());
+    assert_eq!(&out.get_ref()[source.offset()..][..CURRENT.len()], CURRENT);
+}

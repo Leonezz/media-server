@@ -209,7 +209,7 @@ impl Av2Track {
         let payload = sample.encode_to_bytes()?;
         let projected = av2::assemble(&mut assembler, sample, Some(&plan.pixels), 0)?;
         if let Some(repeated) = repeated {
-            av2::verify_optional_copies(&repeated, &projected)?;
+            av2::verify_optional_copies(&repeated.unit, &projected, &repeated.state, &assembler)?;
         }
         av2::verify_projection(unit, &projected)?;
         let continuation = Continuation {

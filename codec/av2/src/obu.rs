@@ -157,7 +157,7 @@ enum PayloadInfo {
     FilmGrain(Av2FilmGrainObu),
     /// Frame boundary and association with parameter headers.
     FrameHeaderPrefix(Av2FrameHeaderPrefix),
-    /// Short or grouped metadata including each unit's header and extent.
+    /// Typed short or grouped metadata, including header and extension ranges.
     Metadata(Av2Metadata),
     /// Reusable frame-level overrides.
     #[wire(rename = "multi_frame_header_obu")]
@@ -307,7 +307,7 @@ impl Av2Obu {
             None
         }
     }
-    /// Metadata unit descriptors and ranges in the original payload (§§5.17.2–3).
+    /// Typed metadata units and their ranges in the original payload (§5.17).
     pub const fn metadata(&self) -> Option<&Av2Metadata> {
         if let PayloadInfo::Metadata(metadata) = &self.syntax {
             Some(metadata)
@@ -324,7 +324,7 @@ impl Av2Obu {
         }
     }
 
-    /// Payload plus collection capacities and the boxed sequence syntax.
+    /// Payload plus retained collection capacities and boxed syntax.
     /// Shared Bytes are charged once per retaining object.
     pub fn retained_heap_bytes(&self) -> usize {
         use crate::seq::Av2TileLayout;
@@ -356,6 +356,7 @@ impl Av2Obu {
                 PayloadInfo::MultiFrame(mfh) => storage(&mfh.segments),
                 PayloadInfo::QuantizationMatrix(matrix) => matrix.retained_heap_bytes(),
                 PayloadInfo::FilmGrain(grain) => grain.retained_heap_bytes(),
+                // The original payload above already covers the byte ranges.
                 PayloadInfo::Metadata(metadata) => metadata.retained_heap_bytes(),
                 PayloadInfo::Lcr(value) => value.retained_heap_bytes(),
                 PayloadInfo::Atlas(value) => value.retained_heap_bytes(),
@@ -689,6 +690,9 @@ impl Av2ObuStream {
     /// Local allocation limit for nested unit descriptors in a materialized
     /// stream or temporal unit. A single metadata group may carry up to 16,383.
     pub const MAX_METADATA_UNITS: usize = 16_384;
+    /// Local aggregate limit for expanded metadata syntax, including
+    /// registered provider records, layer maps and banding grids.
+    pub const MAX_METADATA_HEAP_BYTES: usize = 16 * 1024 * 1024;
     /// Cumulative storage for expanded quantizer weights and syntax in a
     /// stream or TU. Plane copies and repeat markers can expand short OBUs.
     pub const MAX_QUANTIZER_HEAP_BYTES: usize = 16 * 1024 * 1024;

@@ -462,13 +462,13 @@ impl Av2SequenceHeader {
         bit | (bit - 1)
     }
 
-    fn embedded_dependencies(&self, m: u8) -> u8 {
+    pub(crate) fn embedded_dependencies(&self, m: u8) -> u8 {
         self.mlayer_dependency_map
             .as_ref()
             .map_or_else(|| Self::default_dependencies(m), |map| map[usize::from(m)])
     }
 
-    fn temporal_dependencies(&self, m: u8, t: u8) -> u8 {
+    pub(crate) fn temporal_dependencies(&self, m: u8, t: u8) -> u8 {
         match self.tlayer_dependency_map.as_slice() {
             [] => Self::default_dependencies(t),
             [rows] => rows[usize::from(t)],

@@ -8,11 +8,13 @@ authors.workspace = true
 
 [features]
 default = []
-decode = ["dep:rav2d"]
+decode = ["dep:md-5", "dep:rav2d"]
 
 [dependencies]
 rav2d = { workspace = true, optional = true }
 bytes = { workspace = true }
+codec-video-metadata = { workspace = true }
+md-5 = { workspace = true, optional = true }
 media-standards = { workspace = true }
 thiserror = { workspace = true }
 wire-codec = { workspace = true }

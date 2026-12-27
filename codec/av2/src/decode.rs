@@ -179,6 +179,8 @@ mod projection;
 
 #[cfg(feature = "decode")]
 mod grain;
+#[cfg(feature = "decode")]
+pub mod hash;
 
 /// Which samples to return for a producer. Both modes emit in coding order
 /// and use ungrained reference pictures for subsequent predictions.

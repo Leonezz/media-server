@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::{Av2AssemblyError as Problem, Av2LocatedObu};
+use super::{Av2AssemblyError as Problem, Av2LocatedObu, metadata};
 use crate::{
     content::{Av2Color, Av2ContentInterpretation},
     errors::Av2CodecResult,
@@ -30,7 +30,11 @@ pub(crate) struct Definition {
 pub(crate) type Parameter = Arc<Definition>;
 
 pub(crate) fn charge(p: &Parameter) -> usize {
-    2 * size_of::<usize>() + size_of::<Definition>() + p.obu.retained_heap_bytes()
+    definition_bytes(&p.obu)
+}
+
+pub(super) fn definition_bytes(obu: &Av2Obu) -> usize {
+    2 * size_of::<usize>() + size_of::<Definition>() + obu.retained_heap_bytes()
 }
 
 /// The model belongs to a frame, independently of the decoder configuration.
@@ -383,7 +387,11 @@ pub(super) struct Parameters {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Layer {
     pub(super) references: crate::frame::Av2ReferenceState,
-    pub(super) output: Option<Box<super::output::LayerOutput<()>>>,
+    pub(super) output: Option<Box<super::output::LayerOutput<metadata::OutputTimes>>>,
+    pub(super) last_timecode: Option<crate::metadata::Av2ResolvedTimecode>,
+    metadata: metadata::LayerMetadata,
+    // Only during an OLK/RAS TU. Never retained by a committed assembly.
+    cold_metadata: Option<Box<metadata::LayerMetadata>>,
     sequences: BTreeMap<u8, Parameter>,
     // §7.3.6 constrains repetitions of the selected ID. Retain the first
     // conflict until activation, including conflicts in external parameters.
@@ -405,6 +413,7 @@ pub(super) struct Layer {
 /// retain the original regular source. Film grain slot updates can change it.
 #[derive(Debug, Clone)]
 struct Leading {
+    metadata: metadata::LayerMetadata,
     sequences: BTreeMap<u8, Parameter>,
     multi: BTreeMap<u8, Parameter>,
     content: Content,
@@ -509,6 +518,28 @@ impl Content {
     }
 }
 
+impl super::Av2TemporalAssembler {
+    /// Whether skipping a group of declarations would leave the same
+    /// persistent metadata, including shadowed global values and the
+    /// decoded timecode fields available to the next instruction.
+    pub fn same_metadata_state(&self, other: &Self) -> bool {
+        let left = &self.parameters.layers;
+        let right = &other.parameters.layers;
+        left.len() == right.len()
+            && left.iter().all(|(x, a)| {
+                right.get(x).is_some_and(|b| {
+                    a.last_timecode == b.last_timecode
+                        && a.metadata.same_state(&b.metadata)
+                        && match (&a.leading, &b.leading) {
+                            (Some(a), Some(b)) => a.metadata.same_state(&b.metadata),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                })
+            })
+    }
+}
+
 impl Parameters {
     pub(super) fn offsets(&self) -> impl Iterator<Item = usize> + '_ {
         self.external
@@ -530,10 +561,13 @@ impl Parameters {
                     .chain(layer.grain.iter().flatten())
                     .chain(layer.matrices.parameters())
                     .chain(layer.active.iter())
+                    .chain(layer.metadata.parameters())
+                    .chain(layer.leading.iter().flat_map(|l| l.metadata.parameters()))
                     .map(|header| header.offset)
             })
             .chain(self.operating_points.offsets())
             .chain(self.routing.offsets())
+            .chain(self.external_metadata().map(|p| p.offset))
     }
 
     pub(super) fn from_external(records: &[Av2LocatedObu]) -> Av2CodecResult<Self> {
@@ -547,16 +581,9 @@ impl Parameters {
             ) {
                 continue;
             }
-            // §7.3.7 allows global prefix metadata before the first extended
-            // layer. A cancellation has no body or decoder dependency. Its
-            // physical length has already contributed to later offsets.
-            if result.external.is_empty()
-                && h.xlayer_id() == GLOBAL_XLAYER_ID
-                && record
-                    .obu
-                    .metadata()
-                    .is_some_and(|m| !m.metadata_is_suffix && m.cancellations_only())
-            {
+            // §7.3.7 permits targeted global prefix metadata. Its lifetime
+            // starts when the first picture of each X layer is activated.
+            if result.external.is_empty() && metadata::external(&record.obu) {
                 continue;
             }
             if let Some(set) = record.obu.operating_point_set() {
@@ -595,6 +622,102 @@ impl Parameters {
 
     pub(super) fn layer(&mut self, x: u8) -> &mut Layer {
         self.layers.entry(x).or_default()
+    }
+
+    fn external_metadata(&self) -> impl Iterator<Item = &Parameter> {
+        self.headers
+            .iter()
+            .flat_map(|h| &h.records)
+            .filter(|p| p.obu.metadata().is_some())
+    }
+
+    pub(super) fn bind_metadata(
+        &mut self,
+        frame: &mut super::Av2CodedFrame,
+        first: bool,
+        global: &[Parameter],
+        local: &[Parameter],
+        budget: &mut metadata::Budget,
+    ) -> Av2CodecResult<()> {
+        let x = frame.header().xlayer_id();
+        let layer = self.layers.get_mut(&x).expect("activated layer");
+        let seq = layer
+            .active
+            .as_ref()
+            .expect("active sequence")
+            .obu
+            .sequence_syntax()
+            .expect("sequence");
+        let bind = |state: &mut metadata::LayerMetadata,
+                    frame: &mut super::Av2CodedFrame,
+                    budget: &mut metadata::Budget| {
+            if first {
+                state.begin(frame.config().sequence_offset())?;
+                if !state.started() {
+                    let external = self
+                        .headers
+                        .iter()
+                        .flat_map(|h| &h.records)
+                        .filter(|p| p.obu.metadata().is_some())
+                        .cloned();
+                    state.receive(external, seq, x, Some(frame))?;
+                }
+                state.receive(global.iter().cloned(), seq, x, Some(frame))?;
+            }
+            state.forward(frame)?;
+            state.receive(local.iter().cloned(), seq, x, Some(frame))?;
+            state.select(frame, budget)
+        };
+        // A prior cancellation can leave no selected source at all.
+        // Verify that starting here would not revive a stale external
+        // value, including one currently shadowed by a local update.
+        bind(&mut layer.metadata, frame, budget)?;
+        if let Some(state) = &mut layer.cold_metadata {
+            let actual = std::mem::take(&mut frame.metadata);
+            let replay = bind(state, frame, &mut metadata::Budget::default());
+            let alternate = std::mem::replace(&mut frame.metadata, actual);
+            if replay.is_err()
+                || !frame.metadata.same_selection(&alternate)
+                || !layer.metadata.same_state(state)
+            {
+                frame.metadata.requires_prior = true;
+                layer.cold_metadata = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_metadata(
+        &mut self,
+        present: u32,
+        global: &[Parameter],
+    ) -> Av2CodecResult<()> {
+        let mut budget = metadata::Budget::default();
+        for p in self.external_metadata() {
+            budget.retain(p)?;
+        }
+        for (&x, layer) in &mut self.layers {
+            layer.cold_metadata = None;
+            if present & (1 << x) == 0
+                && !global.is_empty()
+                && layer.metadata.started()
+                && let Some(seq) = layer.active.as_ref().and_then(|p| p.obu.sequence_syntax())
+            {
+                layer.metadata.begin(global[0].offset)?;
+                layer
+                    .metadata
+                    .receive(global.iter().cloned(), seq, x, None)?;
+            }
+            layer.metadata.end();
+            for p in layer
+                .metadata
+                .parameters()
+                .chain(layer.leading.iter().flat_map(|l| l.metadata.parameters()))
+            {
+                budget.retain(p)?;
+            }
+        }
+        Ok(())
     }
 
     // Only a successful TU may retire external sources. Ordinary pictures
@@ -701,6 +824,11 @@ impl Parameters {
         for layer in self.layers.values_mut() {
             layer.references = Default::default();
             layer.output = None;
+            layer.last_timecode = None;
+            layer.metadata = Default::default();
+            if let Some(leading) = &mut layer.leading {
+                leading.metadata = Default::default();
+            }
         }
     }
 
@@ -712,11 +840,21 @@ impl Parameters {
         }
         self.operating_points.random_access(x);
         let mut available = self.external.get(&x).cloned().unwrap_or_default();
+        let has_external_metadata = self
+            .external_metadata()
+            .any(|p| p.obu.metadata().is_some_and(|v| !v.cancellations_only()));
         if kind != Av2ObuType::ClosedLoopKey
             && let Some(layer) = self.layers.get_mut(&x)
         {
             available.references = std::mem::take(&mut layer.references);
             available.output = layer.output.take();
+            available.last_timecode = layer.last_timecode.take();
+            available.metadata = std::mem::take(&mut layer.metadata);
+            if available.metadata.started()
+                && (has_external_metadata || available.metadata.has_active())
+            {
+                available.cold_metadata = Some(Box::default());
+            }
             // A RAS may follow hidden frames and only resets dependent layers.
             // Apply reset_qm() at the actual frame header, after this TU's updates.
             available.matrices = std::mem::take(&mut layer.matrices);
@@ -755,6 +893,7 @@ impl Layer {
         if leading {
             self.leading.get_or_insert_with(|| {
                 Box::new(Leading {
+                    metadata: self.metadata.clone(),
                     sequences: self.sequences.clone(),
                     multi: self.multi.clone(),
                     content: self.content.clone(),
@@ -762,6 +901,7 @@ impl Layer {
                 })
             });
         } else if let Some(previous) = self.leading.take() {
+            self.metadata = previous.metadata;
             self.sequences = surviving_headers(previous.sequences, &self.sequences);
             self.multi = surviving_headers(previous.multi, &self.multi);
             self.superseded_grain |= previous.grain_updates;

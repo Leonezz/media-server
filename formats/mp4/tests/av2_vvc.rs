@@ -555,7 +555,10 @@ fn av2c_count_is_minus_one_and_metadata_eligibility_depends_on_layer_and_suffix(
         let metadata = config.obus()[index].metadata().unwrap();
         assert!(!metadata.metadata_is_suffix);
         assert_eq!(metadata.units.len(), 1);
-        assert_eq!(metadata.units[0].metadata_type, 1);
+        assert_eq!(
+            metadata.units[0].metadata_type,
+            codec_av2::metadata::Av2MetadataType::HdrCll
+        );
         assert_eq!(metadata.units[0].payload, None);
         field(
             &report.tree,

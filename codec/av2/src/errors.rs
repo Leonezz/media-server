@@ -19,6 +19,8 @@ pub enum Av2CodecError {
     ObuLimit { max: u32 },
     #[error("AV2 stream exceeds the limit of {max} metadata units")]
     MetadataLimit { max: usize },
+    #[error("AV2 stream exceeds the metadata storage limit of {max} bytes")]
+    MetadataStorageLimit { max: usize },
     #[error("AV2 stream exceeds the quantizer matrix storage limit of {max} bytes")]
     QuantizerLimit { max: usize },
     #[error("AV2 stream exceeds the layer syntax storage limit of {max} bytes")]
@@ -79,6 +81,7 @@ impl Diagnostic for Av2CodecError {
             Self::QuantizerDelta(value) => reason!("av2.quant_delta", value),
             Self::ObuLimit { max } => reason!("av2.obu_limit", max),
             Self::MetadataLimit { max } => reason!("av2.metadata_limit", max),
+            Self::MetadataStorageLimit { max } => reason!("av2.metadata_storage_limit", max),
             Self::QuantizerLimit { max } => reason!("av2.quantizer_limit", max),
             Self::LayerStorageLimit { max } => reason!("av2.layer_storage_limit", max),
             Self::Allocation { count, .. } => reason!("av2.allocation", count),

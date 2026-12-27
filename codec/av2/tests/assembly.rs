@@ -1775,7 +1775,7 @@ fn a_metadata_cancellation_needs_complete_headers_and_the_correct_position() {
     }
     let content = Av2Obu::try_new(
         Av2ObuHeader::new(Kind::MetadataShort),
-        Bytes::from_static(&[0, 3, 0x41, 0x80]),
+        Bytes::from_static(&[0, 3, 0x41, 1, 0x80]),
     )
     .unwrap();
     let unit = assemble(
@@ -2126,7 +2126,7 @@ fn external_global_metadata_cancellations_preserve_real_parameter_offsets() {
     assert_eq!(unit.config().unwrap().multi_frame_offset(), Some(46));
     assert!(unit.is_closed_random_access());
     let suffix = Av2Obu::decode_exact(&[5, 0xa0, 0x1f, 0x88, 1, 0x80][..]).unwrap();
-    let content = Av2Obu::decode_exact(&[6, 0xa0, 0x1f, 0, 3, 0x41, 0x80][..]).unwrap();
+    let content = Av2Obu::decode_exact(&[7, 0xa0, 0x1f, 0, 3, 0x41, 1, 0x80][..]).unwrap();
     for bad in [suffix, content, in_extended_layer(short.clone(), 0), clk()] {
         let kind = bad.header().obu_type;
         let err = a

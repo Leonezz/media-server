@@ -1,0 +1,622 @@
+//! AV2 §§6.16 and 7.3. The three picture instructions are the original
+//! SVT-AV2 sequence, implicit picture and immediate output in display order
+//! 0, 2, 1. Metadata bytes are independent of the production parser.
+use bytes::Bytes;
+use codec_av2::{
+    assembly::{Av2AssemblyError, Av2CodedFrame, Av2RandomAccess, Av2TemporalAssembler},
+    errors::Av2CodecError,
+    metadata::{Av2MetadataPayload as Payload, Av2MetadataType as Type},
+    obu::{Av2Obu, Av2ObuHeader, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
+};
+use wire_codec::{BitWrite, MsbBitWriter, WireDecode, WireEncode};
+
+const IVF: &[u8] = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+const COLOR: &[u8] = &[3, 0x60, 0x60, 0x34];
+const CLOCK: &[u8] = &[0x0b, 0x60, 4, 0, 0, 3, 0xe9, 0, 0, 0x75, 0x30, 0xa4];
+
+fn obu(raw: &[u8]) -> Av2Obu {
+    Av2Obu::decode_exact(raw).unwrap()
+}
+
+fn seq() -> Av2Obu {
+    obu(&IVF[46..68])
+}
+fn key() -> Av2Obu {
+    obu(&IVF[68..286])
+}
+fn hidden() -> Av2Obu {
+    obu(&IVF[300..530])
+}
+fn shown() -> Av2Obu {
+    obu(&IVF[532..551])
+}
+
+fn layer(obu: Av2Obu, m: u8, x: u8) -> Av2Obu {
+    let h = Av2ObuHeader::try_new(obu.header().obu_type, 0, Some((m, x))).unwrap();
+    Av2Obu::try_new(h, obu.payload().clone()).unwrap()
+}
+
+fn metadata(payload: &[u8]) -> Av2Obu {
+    Av2Obu::try_new(
+        Av2ObuHeader::new(Kind::MetadataShort),
+        Bytes::copy_from_slice(payload),
+    )
+    .unwrap()
+}
+
+fn group(payload: &[u8]) -> Av2Obu {
+    Av2Obu::try_new(
+        Av2ObuHeader::new(Kind::MetadataGroup),
+        Bytes::copy_from_slice(payload),
+    )
+    .unwrap()
+}
+
+fn registered(flags: u8, value: u8) -> Av2Obu {
+    metadata(&[flags, 3, 0x41, value, 0x80])
+}
+
+fn cll(flags: u8, value: u8) -> Av2Obu {
+    metadata(&[flags, 1, 0x03, value, 0, 10, 0x80])
+}
+
+fn assembler() -> Av2TemporalAssembler {
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(46, &[seq()]).unwrap();
+    a
+}
+
+fn bodies(frame: &Av2CodedFrame) -> Vec<u8> {
+    frame
+        .metadata()
+        .iter()
+        .map(|m| {
+            let range = m.unit().payload.as_ref().unwrap();
+            m.obu().payload()[range.end as usize - 1]
+        })
+        .collect()
+}
+
+#[test]
+fn prefix_suffix_and_group_cancellations_preserve_real_sources() {
+    // Two registered provider units. Basic value 1 and enhanced value 2.
+    let prefix = group(&[
+        0, 1, 3, 6, 2, 0x44, 0, 0x41, 1, 3, 6, 2, 0x4c, 0, 0x41, 2, 0x80,
+    ]);
+    let suffix = registered(0xa3, 3);
+    let start = 100;
+    let end = start + prefix.encoded_len() + key().encoded_len();
+    let mut a = assembler();
+    let u = a
+        .assemble_external_unit(start, vec![prefix.clone(), key(), suffix.clone()])
+        .unwrap();
+    assert!(u.is_closed_random_access());
+    let first = &u.frames()[0];
+    assert_eq!(bodies(first), [1, 2, 3]);
+    let [one, two, three] = first.metadata_updates() else {
+        panic!()
+    };
+    assert!(std::ptr::eq(one.obu(), two.obu()));
+    assert_eq!(one.unit_index(), 0);
+    assert_eq!(two.unit_index(), 1);
+    assert_eq!(one.payload_range(), Some(109..111));
+    assert_eq!(two.payload_range(), Some(116..118));
+    assert_eq!(three.offset(), end);
+    assert_eq!(three.payload_range(), Some(end + 4..end + 6));
+    assert_eq!(
+        three.obu().encode_to_vec().unwrap(),
+        suffix.encode_to_vec().unwrap()
+    );
+    assert!(a.parameter_offsets().any(|offset| offset == end));
+    let next = a.assemble_external_unit(400, vec![hidden()]).unwrap();
+    assert_eq!(bodies(&next.frames()[0]), [1, 2, 3]);
+    assert!(next.frames()[0].metadata_updates().is_empty());
+    let cancel = group(&[0x80, 0, 3, 1, 0x80]);
+    let final_unit = a
+        .assemble_external_unit(800, vec![shown(), cancel])
+        .unwrap();
+    let last = &final_unit.frames()[0];
+    assert!(last.metadata().is_empty());
+    let [removed] = last.metadata_updates() else {
+        panic!()
+    };
+    assert!(removed.unit().is_cancelled());
+    assert_eq!(removed.payload_range(), None);
+    assert_eq!(removed.offset(), 800 + shown().encoded_len());
+    assert!(!a.parameter_offsets().any(|offset| offset == end));
+    assert_eq!(bodies(first), [1, 2, 3]);
+    assert!(u.retained_heap_bytes() > next.retained_heap_bytes());
+}
+
+#[test]
+fn global_survives_cancel_and_only_another_global_replaces_it() {
+    let original = layer(registered(0x10, 5), 0, GLOBAL_XLAYER_ID);
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(1500, &[original.clone(), seq()])
+        .unwrap();
+    let first = a.assemble_external_unit(1500, vec![key()]).unwrap();
+    let source = &first.frames()[0].metadata()[0];
+    assert!(source.is_external());
+    assert_eq!(source.offset(), 1500);
+    assert_eq!(source.payload_range(), Some(1505..1507));
+    let change = a
+        .assemble_external_unit(2000, vec![registered(0x21, 6), hidden()])
+        .unwrap();
+    assert_eq!(bodies(&change.frames()[0]), [6]);
+    let mut branch = a.clone();
+    let restored = a
+        .assemble_external_unit(3000, vec![metadata(&[0x28, 3, 0x80]), shown()])
+        .unwrap();
+    assert_eq!(bodies(&restored.frames()[0]), [5]);
+    assert!(restored.frames()[0].metadata()[0].is_external());
+    let replaced = branch
+        .assemble_external_unit(
+            3000,
+            vec![registered(0x20, 7), shown(), metadata(&[0xa8, 3, 0x80])],
+        )
+        .unwrap();
+    assert_eq!(bodies(&replaced.frames()[0]), [7]);
+    assert!(!replaced.frames()[0].metadata()[0].is_external());
+    let boundary = branch.assemble_external_unit(4000, vec![key()]).unwrap();
+    assert_eq!(bodies(&boundary.frames()[0]), [5]);
+    assert_eq!(source.obu(), &original);
+}
+
+#[test]
+fn no_persistence_terminates_basic_and_never_reaches_the_next_picture() {
+    let mut a = assembler();
+    a.assemble_external_unit(50, vec![registered(0x21, 1), key()])
+        .unwrap();
+    let update = a
+        .assemble_external_unit(500, vec![hidden(), registered(0xa2, 2)])
+        .unwrap();
+    assert_eq!(bodies(&update.frames()[0]), [2]);
+    let next = a.assemble_external_unit(850, vec![shown()]).unwrap();
+    assert!(next.frames()[0].metadata().is_empty());
+}
+
+#[test]
+fn unknown_target_is_never_silently_promoted_to_a_global_declaration() {
+    let mut a = assembler();
+    let unresolved = registered(0, 1);
+    let key = a
+        .assemble_external_unit(600, vec![unresolved.clone(), key()])
+        .unwrap();
+    assert_eq!(key.random_access(), Av2RandomAccess::RequiresContext);
+    assert!(key.frames()[0].metadata().is_empty());
+    for bad in [
+        unresolved,
+        registered(0x20, 1),
+        registered(0x90, 1),
+        registered(0x17, 1),
+    ] {
+        let err = a
+            .install_external_parameters(40, &[layer(bad, 0, GLOBAL_XLAYER_ID), seq()])
+            .unwrap_err();
+        assert_eq!(err.assembly_offset(), Some(40));
+        assert!(matches!(
+            err,
+            Av2CodecError::Assembly {
+                problem: Av2AssemblyError::UnsupportedExternalParameter(Kind::MetadataShort),
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn hdr_declarations_are_checked_on_the_first_picture_even_after_a_cancel() {
+    let mut a = assembler();
+    let clk = a
+        .assemble_external_unit(60, vec![key(), cll(0xa1, 0x80)])
+        .unwrap();
+    let mut changed = a.clone();
+    let repeated = a
+        .assemble_external_unit(400, vec![cll(0x21, 0x80), hidden()])
+        .unwrap();
+    assert_eq!(repeated.frames()[0].metadata()[0].offset(), 400);
+    let clear = metadata(&[0x28, 1, 0x80]);
+    changed
+        .assemble_external_unit(400, vec![clear, hidden()])
+        .unwrap();
+    let err = changed
+        .assemble_external_unit(800, vec![cll(0x21, 0x81), shown()])
+        .unwrap_err();
+    assert_eq!(err.assembly_offset(), Some(800));
+    assert_eq!(
+        clk.frames()[0].metadata()[0].offset(),
+        60 + key().encoded_len()
+    );
+    assert!(!changed.parameter_offsets().any(|p| p == 800));
+    let new = changed.assemble_external_unit(900, vec![key()]).unwrap();
+    assert!(new.frames()[0].metadata().is_empty());
+    let late = changed
+        .assemble_external_unit(1300, vec![cll(0x21, 0x80), hidden()])
+        .unwrap_err();
+    assert_eq!(late.assembly_offset(), Some(1300));
+}
+
+fn timecode(seconds: Option<u8>, n_frames: u16) -> Av2Obu {
+    let mut b = MsbBitWriter::new();
+    b.write_bits(8, if seconds.is_some() { 4 } else { 0 })
+        .unwrap();
+    b.write_bits(9, u64::from(n_frames)).unwrap();
+    if let Some(s) = seconds {
+        b.write_bits(6, u64::from(s)).unwrap();
+        b.write_bits(6, 15).unwrap();
+        b.write_bits(5, 1).unwrap();
+    } else {
+        b.write_bit(false);
+    }
+    b.write_bits(5, 0).unwrap();
+    b.byte_align_zero();
+    metadata(&[&[0x22, 4][..], &b.into_bytes(), &[0x80]].concat())
+}
+
+#[test]
+fn timecode_inherits_fields_in_decoding_order_but_checks_implicit_output_order() {
+    let mut a = assembler();
+    let first = a
+        .assemble_external_unit(100, vec![obu(CLOCK), timecode(Some(20), 0), key()])
+        .unwrap();
+    let initial = &first.frames()[0];
+    let origin = 100 + CLOCK.len();
+    assert_eq!(initial.timecode().unwrap().hours_value, 1);
+    assert!(matches!(
+        initial.metadata()[0].unit().syntax(),
+        Some(Payload::Timecode(_))
+    ));
+    assert_eq!(initial.metadata()[0].unit().metadata_type, Type::Timecode);
+    let second = a
+        .assemble_external_unit(500, vec![timecode(None, 2), hidden()])
+        .unwrap();
+    let earlier = second.frames()[0].timecode().unwrap();
+    assert_eq!(earlier.seconds_value, 20);
+    assert!(
+        second.frames()[0]
+            .timecode_sources()
+            .unwrap()
+            .iter()
+            .all(|s| s.offset() == origin)
+    );
+    let mut bad = a.clone();
+    let third = a
+        .assemble_external_unit(900, vec![timecode(None, 1), shown()])
+        .unwrap();
+    let current = third.frames()[0].timecode().unwrap();
+    assert!(current.clock_timestamp < earlier.clock_timestamp);
+    assert_eq!(third.frames()[0].metadata()[0].offset(), 900);
+    let err = bad
+        .assemble_external_unit(900, vec![timecode(None, 3), shown()])
+        .unwrap_err();
+    assert_eq!(err.assembly_offset(), Some(500));
+    let err = a
+        .assemble_external_unit(1000, vec![timecode(None, 1), key()])
+        .unwrap_err();
+    assert_eq!(err.assembly_offset(), Some(1000));
+}
+
+#[test]
+fn scan_type_requires_the_active_content_interpretation_and_frame_interval() {
+    let mut a = assembler();
+    let scan = |structure: u8| metadata(&[0x21, 8, structure << 3, 0x80]);
+    let u = a
+        .assemble_external_unit(100, vec![obu(COLOR), scan(0), key()])
+        .unwrap();
+    assert!(matches!(
+        u.frames()[0].metadata()[0].unit().syntax(),
+        Some(Payload::ScanType(_))
+    ));
+    let mut other = a.clone();
+    let mode = other
+        .assemble_external_unit(500, vec![scan(1), hidden()])
+        .unwrap_err();
+    assert_eq!(mode.assembly_offset(), Some(500));
+    let interval = a
+        .assemble_external_unit(500, vec![scan(7), hidden()])
+        .unwrap_err();
+    assert_eq!(interval.assembly_offset(), Some(500));
+}
+
+fn layered_sequence() -> Av2Obu {
+    // M2 reaches M0 through M1. It has no direct M0 prediction dependency.
+    obu(&[
+        0x16, 4, 0x88, 0x0a, 1, 0x46, 0x6f, 0xf7, 0xd5, 0x7c, 0x41, 0xe2, 0xee, 0x69, 0x31, 0x8b,
+        0x2b, 0x17, 0xef, 0x4d, 0xcd, 0x15, 0xa1,
+    ])
+}
+
+fn layered_key(m: u8) -> Av2Obu {
+    let slot = [3, 0x43, 0x83][usize::from(m)];
+    layer(obu(&[8, 0x10, 0xe2, 8, slot, 0xe0, 0, 0, 0xb0]), m, 0)
+}
+
+#[test]
+fn hdr_inherits_through_ci_but_metadata_masks_use_direct_dependencies() {
+    let map = group(&[0, 0, 3, 8, 2, 0x64, 0, 7, 0x41, 1, 0x80]);
+    let mut a = Av2TemporalAssembler::default();
+    let u = a
+        .assemble_external_unit(
+            10,
+            vec![
+                layered_sequence(),
+                obu(COLOR),
+                cll(0x21, 0x80),
+                map,
+                layered_key(0),
+                layered_key(1),
+                layer(cll(0x21, 0x99), 2, 0),
+                layered_key(2),
+            ],
+        )
+        .unwrap();
+    let [base, next, final_layer] = u.frames() else {
+        panic!()
+    };
+    assert_eq!(base.metadata().len(), 2);
+    assert_eq!(next.metadata().len(), 2);
+    assert!(!base.metadata()[0].is_inherited());
+    assert!(next.metadata()[0].is_inherited());
+    assert_eq!(base.metadata()[0].offset(), next.metadata()[0].offset());
+    assert!(!next.metadata()[1].is_inherited());
+    assert_eq!(final_layer.metadata().len(), 1);
+    assert!(!final_layer.metadata()[0].is_inherited());
+    assert_eq!(final_layer.metadata()[0].offset(), u.obus()[6].offset);
+}
+
+#[test]
+fn global_targeting_does_not_imply_explicit_cross_layer_persistence() {
+    let explicit = group(&[0, 0, 3, 8, 2, 0x64, 0, 3, 0x41, 7, 0x80]);
+    for (record, persistent) in [(registered(0x11, 7), false), (explicit, true)] {
+        let mut a = Av2TemporalAssembler::default();
+        let start = a
+            .assemble_external_unit(
+                10,
+                vec![layered_sequence(), record, layered_key(0), layered_key(1)],
+            )
+            .unwrap();
+        assert_eq!(bodies(&start.frames()[0]), [7]);
+        assert_eq!(bodies(&start.frames()[1]), [7]);
+        let next = a
+            .assemble_external_unit(200, vec![layer(intra(Kind::RegularTileGroup, 5), 1, 0)])
+            .unwrap();
+        assert_eq!(!next.frames()[0].metadata().is_empty(), persistent);
+    }
+}
+
+#[test]
+fn sparse_xlayer_maps_and_skipped_layers_preserve_their_own_state() {
+    let mut a = Av2TemporalAssembler::default();
+    let first = a
+        .assemble_external_unit(
+            70,
+            vec![seq(), key(), layer(seq(), 0, 2), layer(key(), 0, 2)],
+        )
+        .unwrap();
+    assert!(first.frames().iter().all(|f| f.metadata().is_empty()));
+    // X0 mask is empty. The second map byte belongs to X2, not X1.
+    let targeted = layer(
+        group(&[0, 0, 3, 18, 2, 0x64, 0, 0, 0, 0, 5, 0, 1, 0x41, 9, 0x80]),
+        0,
+        GLOBAL_XLAYER_ID,
+    );
+    let next = a
+        .assemble_external_unit(800, vec![targeted, hidden()])
+        .unwrap();
+    assert!(next.frames()[0].metadata().is_empty());
+    let final_unit = a
+        .assemble_external_unit(1200, vec![shown(), layer(hidden(), 0, 2)])
+        .unwrap();
+    assert!(final_unit.frames()[0].metadata().is_empty());
+    assert_eq!(bodies(&final_unit.frames()[1]), [9]);
+    assert_eq!(final_unit.frames()[1].metadata()[0].offset(), 800);
+}
+
+fn open_key() -> Av2Obu {
+    let mut b = MsbBitWriter::new();
+    b.write_bits(3, 0b111).unwrap(); // first tile, no MFH, sequence 0
+    b.write_bits(3, 1).unwrap(); // long-term ID plus 1
+    b.write_bits(3, 0).unwrap(); // no dependencies
+    b.write_bit(true); // implicit output
+    b.write_bit(false);
+    b.write_bits(7, 4).unwrap(); // order hint
+    b.write_bits(6, 0).unwrap();
+    b.write_bytes(&[0x7c, 0, 0, 0xb0]).unwrap();
+    Av2Obu::try_new(Av2ObuHeader::new(Kind::OpenLoopKey), b.into_bytes()).unwrap()
+}
+
+fn intra(kind: Kind, hint: u8) -> Av2Obu {
+    let mut b = MsbBitWriter::new();
+    b.write_bits(6, 0b111010).unwrap(); // immediate intra with inherited size
+    b.write_bits(7, u64::from(hint)).unwrap();
+    b.write_bits(4, 0b1010).unwrap(); // refresh slot 2
+    b.write_bits(3, 0).unwrap(); // screen, intra BC, disable CDF
+    b.write_bits(8, 124).unwrap(); // quantizer
+    b.write_bits(15, 0).unwrap(); // quantization and in-loop tools
+    b.byte_align_zero();
+    b.write_bits(4, 0b1011).unwrap();
+    Av2Obu::try_new(Av2ObuHeader::new(kind), b.into_bytes()).unwrap()
+}
+
+#[test]
+fn open_access_marks_prior_state_and_leading_updates_cannot_escape() {
+    let mut a = assembler();
+    a.assemble_external_unit(60, vec![registered(0x21, 1), key()])
+        .unwrap();
+    let mut branch = a.clone();
+    let open = a.assemble_external_unit(300, vec![open_key()]).unwrap();
+    assert_eq!(open.random_access(), Av2RandomAccess::RequiresContext);
+    assert_eq!(bodies(&open.frames()[0]), [1]);
+    let repeated = branch
+        .assemble_external_unit(300, vec![registered(0x21, 1), open_key()])
+        .unwrap();
+    assert_eq!(repeated.random_access(), Av2RandomAccess::OpenOrSwitch);
+    let leading = a
+        .assemble_external_unit(
+            400,
+            vec![registered(0x21, 2), intra(Kind::LeadingTileGroup, 2)],
+        )
+        .unwrap();
+    assert_eq!(bodies(&leading.frames()[0]), [2]);
+    let regular = a
+        .assemble_external_unit(500, vec![intra(Kind::RegularTileGroup, 5)])
+        .unwrap();
+    assert_eq!(bodies(&regular.frames()[0]), [1]);
+    assert_eq!(regular.frames()[0].metadata()[0].offset(), 60);
+    assert!(!a.parameter_offsets().any(|p| p == 400));
+}
+
+#[test]
+fn an_open_start_cannot_revive_external_metadata_cancelled_in_an_earlier_unit() {
+    let mut a = Av2TemporalAssembler::default();
+    let external = layer(registered(0x11, 7), 0, GLOBAL_XLAYER_ID);
+    let cancel = metadata(&[0x28, 3, 0x80]);
+    a.install_external_parameters(10, &[external, seq()])
+        .unwrap();
+    let mut fresh = a.clone();
+    let mut repeated = a.clone();
+    let first = a
+        .assemble_external_unit(50, vec![cancel.clone(), key()])
+        .unwrap();
+    assert!(first.frames()[0].metadata().is_empty());
+    let sequential = a.assemble_external_unit(300, vec![open_key()]).unwrap();
+    assert_eq!(sequential.random_access(), Av2RandomAccess::RequiresContext);
+    assert!(sequential.frames()[0].metadata().is_empty());
+    let cold = fresh.assemble_external_unit(300, vec![open_key()]).unwrap();
+    assert_eq!(bodies(&cold.frames()[0]), [7]);
+    repeated
+        .assemble_external_unit(50, vec![cancel.clone(), key()])
+        .unwrap();
+    let safe = repeated
+        .assemble_external_unit(300, vec![cancel, open_key()])
+        .unwrap();
+    assert_eq!(safe.random_access(), Av2RandomAccess::OpenOrSwitch);
+    assert!(safe.frames()[0].metadata().is_empty());
+}
+
+#[test]
+fn retained_groups_count_all_siblings_once_and_rollback_on_overflow() {
+    // A sibling remaining live retains the whole group. Both groups fit
+    // individually and exceed the aggregate descriptor limit by one.
+    let large = |count: usize| {
+        let minus_one = count - 1;
+        let mut b = vec![0, 0x80 | (minus_one & 0x7f) as u8, (minus_one >> 7) as u8];
+        b.extend([1, 1].repeat(minus_one)); // HDR CLL cancellations
+        b.extend([3, 6, 2, 0x4c, 0, 0x41, 1, 0x80]); // enhanced registered value
+        group(&b)
+    };
+    let mut a = assembler();
+    let before = a
+        .assemble_external_unit(60, vec![large(8192), key()])
+        .unwrap();
+    let mut exact = a.clone();
+    let legal = exact
+        .assemble_external_unit(20000, vec![large(8192), hidden()])
+        .unwrap();
+    assert_eq!(bodies(&legal.frames()[0]), [1, 1]);
+    let overflow = a
+        .assemble_external_unit(20000, vec![large(8193), hidden()])
+        .unwrap_err();
+    assert!(matches!(
+        overflow,
+        Av2CodecError::Assembly {
+            problem: Av2AssemblyError::UnitLimit,
+            ..
+        }
+    ));
+    assert_eq!(overflow.assembly_offset(), Some(20000));
+    assert_eq!(bodies(&before.frames()[0]), [1]);
+    assert_eq!(a.parameter_offsets().collect::<Vec<_>>(), [46, 46]);
+    let recovered = a.assemble_external_unit(50000, vec![key()]).unwrap();
+    assert!(recovered.frames()[0].metadata().is_empty());
+}
+
+#[test]
+fn a_self_contained_suffix_hash_does_not_require_prior_state() {
+    for algorithm in [0, 0xf0] {
+        let mut payload = vec![0xa2, 5, algorithm];
+        payload.extend([0xff; 16]);
+        payload.push(0x80);
+        let mut a = assembler();
+        let u = a
+            .assemble_external_unit(60, vec![key(), metadata(&payload)])
+            .unwrap();
+        assert!(u.is_closed_random_access());
+        let [source] = u.frames()[0].metadata() else {
+            panic!()
+        };
+        assert!(matches!(
+            source.unit().syntax(),
+            Some(Payload::DecodedFrameHash(_))
+        ));
+        assert_eq!(source.offset(), 60 + key().encoded_len());
+        let next = a.assemble_external_unit(500, vec![hidden()]).unwrap();
+        assert!(next.frames()[0].metadata().is_empty());
+    }
+}
+
+#[test]
+fn temporal_dependencies_filter_prior_updates_and_preserve_lower_layers() {
+    // SVT's sequence with max_tlayer_id=1 and the explicit §5.4.1
+    // dependency row for T1. The two maps differ only at [1][0].
+    let sequence = |base: bool| {
+        obu(&[
+            0x16,
+            4,
+            0x80,
+            0x0a,
+            4,
+            0x19,
+            0xbf,
+            0xdf,
+            0x55,
+            if base { 0xc8 } else { 0x88 },
+            0x3c,
+            0x5d,
+            0xcd,
+            0x26,
+            0x31,
+            0x65,
+            0x62,
+            0xfd,
+            0xe9,
+            0xb9,
+            0xa2,
+            0xb4,
+            0x20,
+        ])
+    };
+    let enhancement = |obu: Av2Obu| {
+        let header = Av2ObuHeader::try_new(obu.header().obu_type, 1, None).unwrap();
+        Av2Obu::try_new(header, obu.payload().clone()).unwrap()
+    };
+    for base in [true, false] {
+        let mut a = Av2TemporalAssembler::default();
+        a.assemble_external_unit(0, vec![sequence(base), registered(0x21, 1), key()])
+            .unwrap();
+        let next = a
+            .assemble_external_unit(400, vec![enhancement(intra(Kind::RegularTileGroup, 1))])
+            .unwrap();
+        assert_eq!(
+            bodies(&next.frames()[0]),
+            if base { vec![1] } else { vec![] }
+        );
+        for flags in [0x21, 0x22] {
+            let mut branch = a.clone();
+            let changed = branch
+                .assemble_external_unit(
+                    500,
+                    vec![
+                        enhancement(registered(flags, 2)),
+                        enhancement(intra(Kind::RegularTileGroup, 2)),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(bodies(&changed.frames()[0]), [2]);
+            let restored = branch
+                .assemble_external_unit(600, vec![intra(Kind::RegularTileGroup, 3)])
+                .unwrap();
+            assert_eq!(bodies(&restored.frames()[0]), [1]);
+        }
+    }
+}

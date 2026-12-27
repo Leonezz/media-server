@@ -530,7 +530,7 @@ fn av2_unknown_access_does_not_contradict_an_implicit_sync_declaration() {
     use codec_av2::assembly::Av2RandomAccess;
     use mp4_formats::boxes::{Av2SampleEntryKind::Au02, SyncSampleBox};
     let gray = include_bytes!("../../../codec/av2/tests/data/gray.obu");
-    let sample = [&gray[2..24], &[5, 0x20, 0, 3, 0x41, 0x80], &gray[24..]].concat();
+    let sample = [&gray[2..24], &[6, 0x20, 0, 3, 0x41, 1, 0x80], &gray[24..]].concat();
     let s = single_video_file(av2_entry(Au02, vec![0, 0]), &[&sample]);
     let index = assemblies(&s).unwrap();
     assert!(matches!(

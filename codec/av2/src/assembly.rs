@@ -7,6 +7,7 @@
 //! output tracker retains order hints, never reference pixels or entropy state.
 
 pub(crate) mod config;
+mod metadata;
 mod output;
 mod unit;
 
@@ -18,6 +19,7 @@ use crate::{
     seq::Av2TileGrid,
 };
 pub use config::Av2FrameConfig;
+pub use metadata::Av2MetadataSource;
 pub use output::{Av2ImplicitOutputs, Av2OutputOrder};
 use std::{ops::Range, sync::Arc};
 use thiserror::Error;
@@ -150,6 +152,7 @@ pub struct Av2CodedFrame {
     quantization_matrices: crate::quantizer::Bindings,
     film_grain: Option<config::FilmGrainBinding>,
     layer_selection: Option<crate::lcr::Av2LayerSelection>,
+    metadata: metadata::FrameMetadata,
     timings: Vec<Av2RemovalTimeBinding>,
     display_size: Option<(u32, u32)>,
     tile_grid: Option<Av2TileGrid>,
@@ -324,6 +327,31 @@ impl Av2TemporalUnit {
     }
 }
 
+/// The OBU syntax budget excludes the original bytes. Assembly also
+/// detaches physical metadata records to release large input allocations.
+#[derive(Debug, Clone, Default)]
+struct AssemblyBudget {
+    syntax: Av2ObuBudget,
+    metadata_bytes: usize,
+}
+
+impl AssemblyBudget {
+    fn charge(&mut self, obu: &Av2Obu) -> Av2CodecResult<()> {
+        let bytes = if obu.metadata().is_some() {
+            config::definition_bytes(obu)
+        } else {
+            0
+        };
+        let max = Av2ObuStream::MAX_METADATA_HEAP_BYTES;
+        if bytes > max - self.metadata_bytes {
+            return Err(Av2CodecError::MetadataStorageLimit { max });
+        }
+        self.syntax.charge(obu)?;
+        self.metadata_bytes += bytes;
+        Ok(())
+    }
+}
+
 /// One elementary stream. Use a separate instance per independently ordered
 /// input and call reset() on discontinuities or failures in the OBU decoder.
 #[derive(Debug, Clone, Default)]
@@ -331,7 +359,7 @@ pub struct Av2TemporalAssembler {
     last: Option<Av2AssemblyPosition>,
     pending: Vec<Av2LocatedObu>,
     encoded_len: usize,
-    budget: Av2ObuBudget,
+    budget: AssemblyBudget,
     parameters: config::Parameters,
 }
 
@@ -357,8 +385,8 @@ impl Av2TemporalAssembler {
 
     /// Replace the external high-level syntax, including quantizer matrices (§7.3.8).
     /// Formats must enforce their own restrictions, e.g. CI is forbidden in av2C.
-    /// Global metadata cancellations may precede them. Other external OBUs
-    /// with unresolved dependencies are rejected at their original offsets.
+    /// Global prefix metadata with explicit targeting may precede them.
+    /// Unresolved external dependencies are rejected at their original offsets.
     /// The offset is the physical start of the first OBU's length prefix.
     /// Empty input selects in-band configuration. Replacing configuration
     /// drops all earlier history, including on an invalid replacement.
@@ -432,7 +460,7 @@ impl Av2TemporalAssembler {
         obus: impl IntoIterator<Item = &'a Av2Obu>,
     ) -> Av2CodecResult<()> {
         let mut bytes = 0;
-        let mut budget = Av2ObuBudget::default();
+        let mut budget = AssemblyBudget::default();
         for (count, obu) in obus.into_iter().enumerate() {
             bytes += Self::checked_size(bytes, obu, count, bytes, &mut budget)?;
         }
@@ -444,7 +472,7 @@ impl Av2TemporalAssembler {
         obu: &Av2Obu,
         count: usize,
         bytes: usize,
-        budget: &mut Av2ObuBudget,
+        budget: &mut AssemblyBudget,
     ) -> Av2CodecResult<usize> {
         let len = obu.encoded_len();
         if offset.checked_add(len).is_none() {
@@ -487,7 +515,7 @@ impl Av2TemporalAssembler {
         }
         let mut records = Vec::with_capacity(obus.len());
         let mut bytes = 0;
-        let mut budget = Av2ObuBudget::default();
+        let mut budget = AssemblyBudget::default();
         for obu in obus {
             if obu.header().obu_type == Av2ObuType::TemporalDelimiter {
                 return Err(Av2AssemblyError::UnexpectedDelimiter.at(offset));
@@ -514,7 +542,7 @@ impl Av2TemporalAssembler {
         } else if !delim && self.pending.is_empty() {
             Err(Av2AssemblyError::MissingDelimiter.at(offset))
         } else if delim {
-            Self::checked_size(offset, &obu, 0, 0, &mut Av2ObuBudget::default())
+            Self::checked_size(offset, &obu, 0, 0, &mut AssemblyBudget::default())
         } else {
             Self::checked_size(
                 offset,
@@ -528,7 +556,7 @@ impl Av2TemporalAssembler {
             self.last = None;
             self.pending.clear();
             self.encoded_len = 0;
-            self.budget = Av2ObuBudget::default();
+            self.budget = AssemblyBudget::default();
             self.parameters.discard_in_band();
         })?;
         let previous = if delim { self.finish() } else { Ok(None) };
@@ -543,7 +571,7 @@ impl Av2TemporalAssembler {
         if self.pending.is_empty() {
             return Ok(None);
         }
-        self.budget = Av2ObuBudget::default();
+        self.budget = AssemblyBudget::default();
         let result = unit::assemble(
             std::mem::take(&mut self.pending),
             std::mem::take(&mut self.encoded_len),

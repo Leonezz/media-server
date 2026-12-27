@@ -1,8 +1,35 @@
-//! AV2 metadata OBU envelopes (§§5.17.1–3, 6.16.1–3).
+//! AV2 metadata OBU envelopes and typed payloads (§§5.17 and 6.16).
 //! All ranges are relative to the original OBU payload, excluding its header.
+//! Unknown extensions, externally defined data and cancellation are distinct.
+
+mod banding;
+mod color;
+mod data;
+mod hash;
+mod payload;
+mod registry;
+mod time;
+
+pub use banding::{
+    Av2BandUnitSizes, Av2BandUnits, Av2BandingComponent, Av2BandingDetails, Av2BandingHints,
+};
+pub use color::{Av2HdrCll, Av2HdrMdcv, Av2IccInterpretation, Av2IccProfile, Av2MasteringPrimary};
+pub use data::{Av2ItutT35, Av2UserDataUnregistered};
+pub use hash::{Av2DecodedFrameHash, Av2HashType, ReservedHashType};
+pub use payload::Av2MetadataPayload;
+pub use registry::{
+    Av2MetadataApplication, Av2MetadataLayerSpecificity, Av2MetadataType,
+    ExternalMetadataApplication, ReservedMetadataApplication, ReservedMetadataType,
+};
+pub use time::{
+    Av2CountingType, Av2PictureStructure, Av2ResolvedTimecode, Av2ScanType, Av2TemporalPointInfo,
+    Av2Timecode, ReservedCountingType,
+};
 
 use std::{fmt, ops::Range};
-use wire_codec::{BitCursor, ByteCursor, FieldSpec, WireCodecError, WireSchema};
+use wire_codec::{
+    BitCursor, ByteCursor, FieldSpec, StructSchema, WireCodecError, WireInspectWith, WireSchema,
+};
 
 pub use crate::codes::{
     Av2MetadataLayer, Av2MetadataNecessity, Av2MetadataPersistence, ReservedMetadataLayer,
@@ -10,7 +37,7 @@ pub use crate::codes::{
 };
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
-    obu::{Av2Obu, Av2ObuHeader, Av2ObuType, GLOBAL_XLAYER_ID, MAX_LEB128_BYTES},
+    obu::{Av2Obu, Av2ObuHeader, Av2ObuStream, Av2ObuType, GLOBAL_XLAYER_ID, MAX_LEB128_BYTES},
 };
 
 // §6.16.3 limits one group. A separate local cap below bounds aggregate
@@ -18,16 +45,31 @@ use crate::{
 const MAX_METADATA_UNITS_PER_GROUP: u64 = 16_383;
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct MetadataBudget(usize);
+pub(crate) struct MetadataBudget {
+    units: usize,
+    heap_bytes: usize,
+}
+
+fn metadata_storage(used: usize, additional: usize) -> Av2CodecResult<usize> {
+    let max = Av2ObuStream::MAX_METADATA_HEAP_BYTES;
+    if additional > max - used {
+        return Err(Av2CodecError::MetadataStorageLimit { max });
+    }
+    Ok(used + additional)
+}
 
 impl MetadataBudget {
     pub(crate) fn charge(&mut self, obu: &Av2Obu) -> Av2CodecResult<()> {
-        let count = obu.metadata().map_or(0, |m| m.units.len());
-        let max = super::obu::Av2ObuStream::MAX_METADATA_UNITS;
-        if count > max - self.0 {
+        let Some(metadata) = obu.metadata() else {
+            return Ok(());
+        };
+        let count = metadata.units.len();
+        let max = Av2ObuStream::MAX_METADATA_UNITS;
+        if count > max - self.units {
             return Err(Av2CodecError::MetadataLimit { max });
         }
-        self.0 += count;
+        self.heap_bytes = metadata_storage(self.heap_bytes, metadata.retained_heap_bytes())?;
+        self.units += count;
         Ok(())
     }
 }
@@ -57,7 +99,8 @@ pub struct Av2Metadata {
     #[wire(values = Av2MetadataNecessity)]
     pub metadata_necessity_idc: Av2MetadataNecessity,
     /// Application identifier (Table 6.16). Zero for the short form.
-    pub metadata_application_id: u8,
+    #[wire(values = Av2MetadataApplication)]
+    pub metadata_application_id: Av2MetadataApplication,
     /// One entry in the short form or a bounded list in the group form.
     #[wire(rename = "metadata_unit")]
     pub units: Vec<Av2MetadataUnit>,
@@ -89,7 +132,8 @@ impl fmt::Debug for Av2Metadata {
 )]
 pub struct Av2MetadataUnit {
     /// Metadata type code, including unassigned 32-bit LEB128 values (Table 6.17).
-    pub metadata_type: u32,
+    #[wire(values = Av2MetadataType)]
+    pub metadata_type: Av2MetadataType,
     /// Original size of the grouped unit header, excluding the descriptor.
     pub muh_header_size: Option<u8>,
     /// Layer selection, absent for cancelled grouped units.
@@ -109,10 +153,45 @@ pub struct Av2MetadataUnit {
     /// Bounded type-specific metadata. Absent for cancellation.
     #[wire(rename = "metadata_payload", syntax = "5.17.1", semantics = "6.16.1")]
     pub payload: Option<Range<u32>>,
+    /// Reserved bits after the last known field, or the full extent of an
+    /// unknown unit. Half-open bit range in the original OBU payload.
+    #[wire(syntax = "5.17.1", semantics = "6.16.1", unit = "bits")]
+    pub metadata_unit_remaining_bit: Option<Range<u64>>,
+    #[wire(skip)]
+    syntax: Option<Av2MetadataPayload>,
 }
 
 impl Av2MetadataUnit {
-    fn new(metadata_type: u32) -> Self {
+    /// Typed contents. Only a cancellation has no payload syntax.
+    pub fn syntax(&self) -> Option<&Av2MetadataPayload> {
+        self.syntax.as_ref()
+    }
+
+    pub const fn is_cancelled(&self) -> bool {
+        self.syntax.is_none()
+    }
+
+    fn retained_heap_bytes(&self) -> usize {
+        self.muh_mlayer_map.capacity()
+            + self
+                .syntax()
+                .map_or(0, Av2MetadataPayload::retained_heap_bytes)
+    }
+
+    fn read_type(c: &mut impl ByteCursor, grouped: bool) -> Av2CodecResult<Av2MetadataType> {
+        c.try_map_uleb128_bounded(Self::F.metadata_type, MAX_LEB128_BYTES, |raw| {
+            let code =
+                u32::try_from(raw).map_err(|_| Av2CodecError::invalid("metadata_type", raw))?;
+            let kind = Av2MetadataType::from(code);
+            // §6.16.11 restricts the type itself, including cancellation.
+            if grouped && kind == Av2MetadataType::TemporalPointInfo {
+                return Err(Av2CodecError::invalid("metadata_type", raw));
+            }
+            Ok(kind)
+        })
+    }
+
+    fn new(metadata_type: Av2MetadataType) -> Self {
         Self {
             metadata_type,
             muh_header_size: None,
@@ -123,6 +202,8 @@ impl Av2MetadataUnit {
             muh_mlayer_map: Vec::new(),
             muh_header_extension_byte: None,
             payload: None,
+            metadata_unit_remaining_bit: None,
+            syntax: None,
         }
     }
 
@@ -133,8 +214,17 @@ impl Av2MetadataUnit {
         len: usize,
     ) -> Av2CodecResult<()> {
         let start = total - c.remaining();
-        c.bytes(Self::F.payload, len)?;
+        let (syntax, remaining) = c.sub_bytes(Self::F.payload, len, |payload| {
+            // The bounded child was established before computing the end.
+            Av2MetadataPayload::parse(
+                payload,
+                self.metadata_type,
+                start as u32..(start + len) as u32,
+            )
+        })?;
         self.payload = Some(start as u32..(total - c.remaining()) as u32);
+        self.metadata_unit_remaining_bit = remaining;
+        self.syntax = Some(syntax);
         Ok(())
     }
 
@@ -160,25 +250,32 @@ impl Av2MetadataUnit {
         self.muh_persistence_idc = Some(persistence);
         self.muh_priority = Some(priority);
         if layer == Av2MetadataLayer::Values {
-            let count = if obu.xlayer_id() == GLOBAL_XLAYER_ID {
+            let mut layers = if obu.xlayer_id() == GLOBAL_XLAYER_ID {
                 let map = c.try_map_u32_be(f.muh_xlayer_map, |v| {
                     (v >> GLOBAL_XLAYER_ID == 0)
                         .then_some(v)
                         .ok_or_else(|| Av2CodecError::invalid("muh_xlayer_map", v))
                 })?;
                 self.muh_xlayer_map = Some(map);
-                map.count_ones()
+                map
             } else {
-                1
+                1 << obu.xlayer_id()
             };
-            for i in 0..count {
-                self.muh_mlayer_map.push(c.scope_indexed(f.layer, i, |c| {
-                    c.try_map_u8(f.muh_mlayer_map, |v| {
-                        (v & ((1 << obu.mlayer_id()) - 1) == 0)
-                            .then_some(v)
-                            .ok_or_else(|| Av2CodecError::invalid("muh_mlayer_map", v))
-                    })
-                })?);
+            self.muh_mlayer_map
+                .reserve_exact(layers.count_ones() as usize);
+            while layers != 0 {
+                // The syntax index is the selected extended layer, not its
+                // position in the compact list of transmitted masks.
+                let xlayer = layers.trailing_zeros();
+                layers &= layers - 1;
+                self.muh_mlayer_map
+                    .push(c.scope_indexed(f.layer, xlayer, |c| {
+                        c.try_map_u8(f.muh_mlayer_map, |v| {
+                            (v & ((1 << obu.mlayer_id()) - 1) == 0)
+                                .then_some(v)
+                                .ok_or_else(|| Av2CodecError::invalid("muh_mlayer_map", v))
+                        })
+                    })?);
             }
         }
         Ok(size)
@@ -186,7 +283,7 @@ impl Av2MetadataUnit {
 
     fn grouped<C: ByteCursor>(c: &mut C, obu: Av2ObuHeader, total: usize) -> Av2CodecResult<Self> {
         let f = Self::F;
-        let mut unit = Self::new(leb(c, f.metadata_type, "metadata_type")?);
+        let mut unit = Self::new(Self::read_type(c, true)?);
         let (len, cancel) = c.msb_fields::<1, _, _, Av2CodecError, _>(f.descriptor, |b| {
             Ok((b.u8_bits(f.muh_header_size, 7)?, b.bit(f.muh_cancel_flag)?))
         })?;
@@ -212,9 +309,29 @@ impl Av2MetadataUnit {
     }
 }
 
+impl WireInspectWith<Av2ObuHeader> for Av2Metadata {
+    type Error = Av2CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, header: Av2ObuHeader) -> Av2CodecResult<Self> {
+        header.validate()?;
+        if !matches!(
+            header.obu_type,
+            Av2ObuType::MetadataShort | Av2ObuType::MetadataGroup
+        ) {
+            return Err(Av2CodecError::invalid("obu_type", header.obu_type.as_u8()));
+        }
+        let len = (c.remaining() as u64).saturating_add(header.encoded_len() as u64);
+        if len > u64::from(u32::MAX) {
+            return Err(Av2CodecError::InvalidObuSize(len));
+        }
+        Self::parse(c, header)
+    }
+}
+
 impl Av2Metadata {
     pub(crate) fn cancellations_only(&self) -> bool {
-        self.units.iter().all(|unit| unit.payload.is_none())
+        self.units.iter().all(Av2MetadataUnit::is_cancelled)
     }
 
     pub(crate) fn retained_heap_bytes(&self) -> usize {
@@ -222,7 +339,7 @@ impl Av2Metadata {
             + self
                 .units
                 .iter()
-                .map(|u| u.muh_mlayer_map.capacity())
+                .map(Av2MetadataUnit::retained_heap_bytes)
                 .sum::<usize>()
     }
 
@@ -243,7 +360,7 @@ impl Av2Metadata {
                 })?;
                 Ok((suffix, layer, cancel, persistence))
             })?;
-        let mut unit = Av2MetadataUnit::new(leb(c, f.metadata_type, "metadata_type")?);
+        let mut unit = Av2MetadataUnit::new(Av2MetadataUnit::read_type(c, false)?);
         unit.muh_layer_idc = Some(layer);
         unit.muh_persistence_idc = Some(persistence);
         if !cancel {
@@ -254,7 +371,7 @@ impl Av2Metadata {
         Ok(Self {
             metadata_is_suffix: suffix,
             metadata_necessity_idc: Av2MetadataNecessity::Undefined,
-            metadata_application_id: 0,
+            metadata_application_id: Av2MetadataApplication::Unspecified,
             units: vec![unit],
         })
     }
@@ -268,7 +385,9 @@ impl Av2Metadata {
                     b.try_map_bits(f.metadata_necessity_idc, 2, |v| {
                         Av2MetadataNecessity::try_from(v as u8)
                     })?,
-                    b.u8_bits(f.metadata_application_id, 5)?,
+                    b.try_map_bits(f.metadata_application_id, 5, |v| {
+                        Av2MetadataApplication::try_from(v as u8)
+                    })?,
                 ))
             })?;
         let count =
@@ -288,8 +407,14 @@ impl Av2Metadata {
             ));
         }
         let mut units = Vec::with_capacity(count as usize);
+        let mut used = metadata_storage(0, units.capacity() * size_of::<Av2MetadataUnit>())?;
         for i in 0..count {
-            units.push(c.scope_indexed(f.units, i, |c| Av2MetadataUnit::grouped(c, obu, total))?);
+            let unit = c.scope_indexed(f.units, i, |c| {
+                let unit = Av2MetadataUnit::grouped(c, obu, total)?;
+                used = metadata_storage(used, unit.retained_heap_bytes())?;
+                Ok::<_, Av2CodecError>(unit)
+            })?;
+            units.push(unit);
         }
         Ok(Self {
             metadata_is_suffix,
