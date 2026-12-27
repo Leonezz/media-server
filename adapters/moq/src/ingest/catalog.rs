@@ -1,39 +1,9 @@
 //! Single commit point for MSF catalog groups, their initialization
 //! references, decoder state and replay of bounded pre-catalog objects.
-use std::{borrow::Cow, io::Read};
-
-use flate2::bufread::GzDecoder;
 use moq_formats::msf::MAX_CATALOG_BYTES;
 
 use super::*;
 use crate::codec_bridge::AnnouncedAudio;
-
-fn catalog_payload<'a>(
-    input: &'a [u8],
-    track: Option<MsfCompression>,
-    properties: &[LocProperty],
-) -> MoqAdapterResult<Cow<'a, [u8]>> {
-    let object = MsfCompression::from_properties(properties)?;
-    if input.len() > MAX_CATALOG_BYTES || (track.is_some() && object.is_some()) {
-        return Err(MoqAdapterError::InvalidCompression);
-    }
-    if object.or(track) != Some(MsfCompression::Gzip) {
-        return Ok(Cow::Borrowed(input));
-    }
-    // Never trust ISIZE. Read through the checksum into a bounded buffer,
-    // and reject a second member or a trailing suffix after this object.
-    let mut decoder = GzDecoder::new(input);
-    let mut output = Vec::new();
-    decoder
-        .by_ref()
-        .take(MAX_CATALOG_BYTES as u64 + 1)
-        .read_to_end(&mut output)
-        .map_err(|_| MoqAdapterError::InvalidCompression)?;
-    if output.len() > MAX_CATALOG_BYTES || !decoder.into_inner().is_empty() {
-        return Err(MoqAdapterError::InvalidCompression);
-    }
-    Ok(Cow::Owned(output))
-}
 
 impl IngestTrackBinding {
     fn configuration_item(&self) -> Option<MoqIngestItem> {
@@ -189,13 +159,17 @@ impl MoqIngestEngine {
         track: &FullTrackName,
         properties: &[LocProperty],
     ) -> MoqAdapterResult<Vec<MoqIngestItem>> {
-        let view = LocHeaderView::from_track_properties(properties)?;
+        let header = TrackProperties {
+            loc: LocHeaderView::from_track_properties(properties)?,
+            compression: MsfCompression::from_properties(properties)?,
+        };
         if self.is_catalog(track) {
-            self.catalog_compression = MsfCompression::from_properties(properties)?;
+            self.catalog_compression = header.compression;
             return Ok(Vec::new());
         }
-        if self.track_properties.get(track) == Some(&view)
-            || (view == LocHeaderView::default() && !self.track_properties.contains_key(track))
+        let view = &header.loc;
+        if self.track_properties.get(track) == Some(&header)
+            || (header == TrackProperties::default() && !self.track_properties.contains_key(track))
         {
             return Ok(Vec::new());
         }
@@ -221,8 +195,8 @@ impl MoqIngestEngine {
             .track_properties
             .iter()
             .filter(|(name, _)| *name != track)
-            .fold(cost(track, &view), |bytes, (name, header)| {
-                bytes.saturating_add(cost(name, header))
+            .fold(cost(track, view), |bytes, (name, header)| {
+                bytes.saturating_add(cost(name, &header.loc))
             });
         if cost > self.max_pending_bytes {
             return Err(MoqAdapterError::PreCatalogLimit);
@@ -233,7 +207,7 @@ impl MoqIngestEngine {
             && let Some(description) = self.catalog.as_ref().and_then(|c| c.tracks.get(index))
         {
             if matches!(current.init, Some(MsfInitSource::TrackProperty(_))) {
-                if let Some(previous) = self.track_properties.get(track)
+                if let Some(previous) = self.track_properties.get(track).map(|h| &h.loc)
                     && (previous.video_config.is_some()
                         && previous.video_config != view.video_config
                         || previous.audio_config.is_some()
@@ -250,21 +224,21 @@ impl MoqIngestEngine {
                     current.role.clone(),
                     track,
                     current.init.as_ref(),
-                    Some(&view),
+                    Some(view),
                 )?;
                 if let Some(item) = binding.configuration_item() {
                     out.push(item);
                 }
                 self.tracks.insert(track.clone(), binding);
             } else if let Some(binding) = self.tracks.get_mut(track) {
-                validate_track_header(index, &binding.codec, binding.init.as_ref(), &view)?;
+                validate_track_header(index, &binding.codec, binding.init.as_ref(), view)?;
                 if binding.timescale != view.timescale {
                     binding.progress.next_timestamp = None;
                     binding.timescale = view.timescale;
                 }
             }
         }
-        self.track_properties.insert(track.clone(), view);
+        self.track_properties.insert(track.clone(), header);
         Ok(out)
     }
 
@@ -273,7 +247,7 @@ impl MoqIngestEngine {
         now: Instant,
         location: Location,
         properties: &[LocProperty],
-        payload: &[u8],
+        payload: Bytes,
     ) -> MoqAdapterResult<Vec<MoqIngestItem>> {
         if location.object.0 != 0
             && !self.last_catalog_location.is_some_and(|prev| {
@@ -287,7 +261,12 @@ impl MoqIngestEngine {
                 object: location.object.0,
             });
         }
-        let payload = catalog_payload(payload, self.catalog_compression, properties)?;
+        let payload = msf_payload(
+            payload,
+            self.catalog_compression,
+            properties,
+            MAX_CATALOG_BYTES,
+        )?;
         let mut removed = HashSet::new();
         let snap = match MsfCatalogDocument::from_json_slice(&payload)
             .ctx(MoqAdapterError::ReadCatalog, |e| {
@@ -400,7 +379,7 @@ impl MoqIngestEngine {
                 role,
                 &name,
                 source,
-                self.track_properties.get(&name),
+                self.track_properties.get(&name).map(|h| &h.loc),
             )?;
             if let Some(item) = binding.configuration_item() {
                 out.push(item);

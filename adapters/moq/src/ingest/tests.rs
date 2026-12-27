@@ -170,6 +170,83 @@ fn catalog_compression_is_exclusive_and_checks_the_entire_gzip_object() {
     assert_eq!(engine.catalog().unwrap().tracks[0].name, "source");
 }
 
+const AUDIO_CATALOG: &[u8] = br#"{"version":"draft-02","tracks":[
+    {"name":"sound","packaging":"loc","isLive":true,"role":"audio",
+     "codec":"mp4a.40.2","bitrate":96000,"samplerate":44100,"channelConfig":"2","initRef":"a"}
+    ],"initDataList":[{"id":"a","type":"object-property","data":"0x0F"}]}"#;
+
+#[test]
+fn media_compression_is_resolved_before_decoding_and_never_leaks_compressed_audio() {
+    let name = FullTrackName::new(TrackNamespace(vec![]), "sound");
+    let raw = Bytes::from_static(&[1, 2, 3, 4]);
+    let coded = Bytes::from(gzip(&raw));
+    let init = LocProperty::AudioConfig(Bytes::from_static(&[0x12, 0x10]));
+    let pts = LocProperty::Timestamp(123);
+    for on_track in [true, false] {
+        let mut engine = MoqIngestEngine::new();
+        if on_track {
+            engine
+                .set_track_properties(&name, &[compression(1)])
+                .unwrap();
+        }
+        receive(&mut engine, 0, 0, &[], AUDIO_CATALOG).unwrap();
+        let mut props = vec![pts.clone(), init.clone()];
+        if !on_track {
+            props.push(compression(1));
+        }
+        let mut invalid = props.clone();
+        invalid.push(compression(0));
+        assert!(
+            engine
+                .on_media_object(&name, GroupId(1), ObjectId(0), &invalid, coded.clone())
+                .is_err()
+        );
+        assert!(
+            engine
+                .on_media_object(&name, GroupId(1), ObjectId(0), &props, raw.clone())
+                .is_err()
+        );
+        assert!(engine.track_config(&name).is_none());
+        assert!(
+            engine
+                .set_track_properties(&name, &[compression(9)])
+                .is_err()
+        );
+        let frames = engine
+            .on_media_object(&name, GroupId(1), ObjectId(0), &props, coded.clone())
+            .unwrap();
+        assert!(
+            matches!(frames.as_slice(), [MoqIngestItem { frame: MediaFrame::AudioConfig { .. }, .. },
+            MoqIngestItem { frame: MediaFrame::Audio { payload, .. }, .. }] if *payload == raw)
+        );
+        let invalid = [pts.clone(), compression(8)];
+        assert!(
+            engine
+                .on_media_object(&name, GroupId(1), ObjectId(1), &invalid, raw.clone())
+                .is_err()
+        );
+        if !on_track {
+            let next = engine
+                .on_media_object(
+                    &name,
+                    GroupId(1),
+                    ObjectId(1),
+                    std::slice::from_ref(&pts),
+                    raw.clone(),
+                )
+                .unwrap();
+            assert!(
+                matches!(&next[0].frame, MediaFrame::Audio { payload, .. } if payload.as_ptr() == raw.as_ptr())
+            );
+        }
+    }
+    let payload = Bytes::from(gzip(&[0; 4097]));
+    assert!(matches!(
+        msf_payload(payload, Some(MsfCompression::Gzip), &[], 4096),
+        Err(MoqAdapterError::InvalidCompression)
+    ));
+}
+
 #[test]
 fn namespaced_track_properties_and_object_initialization_use_separate_clocks() {
     let home = named(b"home", "sound");

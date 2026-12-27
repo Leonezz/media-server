@@ -68,7 +68,7 @@ pub enum MoqAdapterError {
     CatalogGap { group: u64, object: u64 },
     #[error("invalid catalog group: {0}")]
     InvalidCatalogGroup(&'static str),
-    #[error("invalid or oversized MSF gzip payload")]
+    #[error("invalid or oversized MSF payload or conflicting compression properties")]
     InvalidCompression,
     #[error("publisher exceeded its media capacity")]
     MediaCapacity,

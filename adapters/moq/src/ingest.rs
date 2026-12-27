@@ -4,6 +4,7 @@ mod tests;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io::Read,
     num::{NonZeroU8, NonZeroU64},
     sync::Arc,
     time::{Duration, Instant},
@@ -21,6 +22,7 @@ use codec_common::{
 use codec_opus::access_unit::OpusAccessUnit;
 use codec_vp8::frame::Vp8Frame;
 use codec_vp9::config::inspect_vp9_sample;
+use flate2::bufread::GzDecoder;
 use media_core::{MediaFrame, StreamMetadata};
 use moq_formats::{
     codec_id::WebCodecsCodec,
@@ -48,6 +50,41 @@ pub const DEFAULT_MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PENDING_TRACK_EXPIRY: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_EXPECTED_TRACKS: usize = 32;
 const MAX_RETIRED_TRACKS: usize = 64;
+const MAX_MEDIA_OBJECT_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default, PartialEq, Eq)]
+struct TrackProperties {
+    loc: LocHeaderView,
+    compression: Option<MsfCompression>,
+}
+
+/// MSF-02 §12.1 applies to both catalog and media payloads. Keep the normal
+/// path zero-copy. Never trust ISIZE or consume a second member as one object.
+fn msf_payload(
+    input: Bytes,
+    track: Option<MsfCompression>,
+    properties: &[LocProperty],
+    limit: usize,
+) -> MoqAdapterResult<Bytes> {
+    let object = MsfCompression::from_properties(properties)?;
+    if input.len() > limit || (track.is_some() && object.is_some()) {
+        return Err(MoqAdapterError::InvalidCompression);
+    }
+    if object.or(track) != Some(MsfCompression::Gzip) {
+        return Ok(input);
+    }
+    let mut decoder = GzDecoder::new(input.as_ref());
+    let mut output = Vec::new();
+    decoder
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut output)
+        .map_err(|_| MoqAdapterError::InvalidCompression)?;
+    if output.len() > limit || !decoder.into_inner().is_empty() {
+        return Err(MoqAdapterError::InvalidCompression);
+    }
+    Ok(Bytes::from(output))
+}
 
 #[derive(Clone)]
 pub struct MoqIngestItem {
@@ -131,7 +168,7 @@ pub struct MoqIngestEngine {
     catalog: Option<MsfCatalog>,
     catalog_namespace: TrackNamespace,
     catalog_compression: Option<MsfCompression>,
-    track_properties: HashMap<FullTrackName, LocHeaderView>,
+    track_properties: HashMap<FullTrackName, TrackProperties>,
     last_catalog_location: Option<Location>,
     catalog_gap: Option<Location>,
     tracks: HashMap<FullTrackName, IngestTrackBinding>,
@@ -423,7 +460,7 @@ impl MoqIngestEngine {
             {
                 return Ok(Vec::new());
             }
-            let items = self.read_catalog(now, location, properties, &payload)?;
+            let items = self.read_catalog(now, location, properties, payload)?;
             self.last_catalog_location = Some(location);
             if self.catalog_gap <= self.last_catalog_location {
                 self.catalog_gap = None;
@@ -459,7 +496,7 @@ impl MoqIngestEngine {
                     timescale: self
                         .track_properties
                         .get(track_name)
-                        .and_then(|p| p.timescale),
+                        .and_then(|p| p.loc.timescale),
                     config: None,
                     progress: TrackProgress::default(),
                 });
@@ -499,6 +536,14 @@ impl MoqIngestEngine {
                 return Ok(Vec::new());
             }
         }
+        let payload = msf_payload(
+            payload,
+            self.track_properties
+                .get(track_name)
+                .and_then(|t| t.compression),
+            properties,
+            MAX_MEDIA_OBJECT_BYTES,
+        )?;
         let binding = self
             .tracks
             .get_mut(track_name)
