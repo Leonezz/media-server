@@ -505,6 +505,7 @@ fn low_rate_seek_restores_distant_reservoir_bytes_and_preserves_metadata_boundar
     }
     let mut sequential = playback().audio();
     let mut max_age = 0;
+    let (mut previous, mut older) = (Vec::new(), Vec::new());
     for frame in session.frames.iter() {
         assert_eq!(
             session.frame_time(frame.id).unwrap().ticks,
@@ -514,6 +515,23 @@ fn low_rate_seek_restores_distant_reservoir_bytes_and_preserves_metadata_boundar
         let seek = playback().audio().decode_audio(&session, frame.id).unwrap();
         assert!(reference.samples == seek.samples, "seek {}", frame.index);
         let evidence = seek.probe.unwrap();
+        assert_eq!(evidence.windows, reference.probe.unwrap().windows);
+        let history = |index: usize| {
+            evidence.windows[index]
+                .previous
+                .as_ref()
+                .map(|term| term.sources.as_ref())
+                .unwrap_or_default()
+        };
+        let mut expected = previous.clone();
+        expected.extend_from_slice(&older);
+        assert_eq!(history(0), expected);
+        if !older.is_empty() {
+            assert_eq!(evidence.windows[1].first_sample, 480);
+            assert_eq!(history(1), previous);
+        }
+        older = previous;
+        previous = evidence.windows[0].current.sources.to_vec();
         for part in &evidence.sources {
             max_age = max_age.max(frame.id.0 - part.frame_id.0);
             let origin = session.frame(part.frame_id).unwrap();
@@ -820,6 +838,114 @@ fn packetized_mp3(movie: &AnalysisSession, ids: &[FrameId]) -> [AnalysisSession;
 }
 
 #[test]
+fn mp3_history_keeps_the_previous_stereo_mode_even_with_empty_main_data() {
+    // MPEG-1 96 kb/s at 48 kHz. Keep both channels silent so that only
+    // the two independent side-info fields can identify the contributors.
+    let stereo = {
+        let mut bytes = vec![0xff, 0xfb, 0x74, 0x04];
+        bytes.resize(288, 0);
+        bytes
+    };
+    let mut joint = stereo.clone();
+    joint[3] = 0x64; // joint stereo with mid/side enabled
+    let bytes = [stereo.as_slice(), &joint, &stereo].concat();
+    let s = Inputs::from_bytes("mode.mp3", bytes.into(), None).unwrap();
+    for (n, shared) in [(1, true), (2, false)] {
+        let a = playback()
+            .audio()
+            .decode_audio(&s, FrameId(n))
+            .unwrap()
+            .analysis();
+        let window = |channel| {
+            a.region_page(Some(channel), Some(480), 0, 1)
+                .window
+                .unwrap()
+        };
+        let left = window(0);
+        let right = window(1);
+        assert_eq!(left.current.sources == right.current.sources, shared);
+        assert_eq!(left.current.sources.len(), if shared { 2 } else { 1 });
+        let l = left.previous.unwrap();
+        let r = right.previous.unwrap();
+        assert_eq!(l.sources == r.sources, !shared);
+        assert_eq!(l.sources.len(), if shared { 1 } else { 2 });
+        assert_eq!(l.value, 0.0);
+        assert_eq!(l.sources[0].frame_id, FrameId(n - 1));
+    }
+}
+
+#[test]
+fn mp3_history_tracks_the_synthesis_delay_across_pcm_only_preroll_and_seeks() {
+    let s = open(MOVIE);
+    let ids = track(&s, 1);
+    let mut cursor = playback().audio();
+    let initial = cursor.decode_audio(&s, ids[0]).unwrap().analysis();
+    for channel in 0..2 {
+        let first = initial
+            .region_page(Some(channel), Some(0), 0, 1)
+            .window
+            .unwrap();
+        assert!(first.previous.is_none());
+        let next = initial
+            .region_page(Some(channel), Some(576), 0, 1)
+            .window
+            .unwrap();
+        assert_eq!(next.previous.unwrap().sources, first.current.sources);
+    }
+    for &id in &ids[1..6] {
+        let pcm = cursor
+            .decode_request(&s, id, AudioPurpose::Pcm, &mut || false)
+            .unwrap();
+        assert!(pcm.probe.is_none());
+    }
+    let prior = cursor.fresh().decode_audio(&s, ids[5]).unwrap().analysis();
+    let warm = cursor.decode_audio(&s, ids[6]).unwrap().analysis();
+    let seek = cursor.fresh().decode_audio(&s, ids[6]).unwrap().analysis();
+    for channel in 0..2 {
+        let window = |a: &analyzer_playback::AudioAnalysis, sample| {
+            a.region_page(Some(channel), Some(sample), 0, 1)
+                .window
+                .unwrap()
+        };
+        let older = window(&prior, 0).current.sources;
+        let recent = window(&prior, 576).current.sources;
+        let head = window(&warm, 0).current.sources;
+        let tail = window(&warm, 576).current.sources;
+        assert_eq!(older[0].frame_id, ids[5]);
+        assert_eq!(recent[0].frame_id, ids[5]);
+        assert_eq!(head[0].frame_id, ids[6]);
+        assert_eq!(tail[0].frame_id, ids[6]);
+        assert_ne!(older[0].bits, recent[0].bits);
+        for (base, current, last, penultimate) in [
+            (0, head.clone(), recent.clone(), older),
+            (576, tail, head, recent),
+        ] {
+            for offset in [0, 479, 480, 575] {
+                let sample = base + offset;
+                let result = window(&warm, sample);
+                assert_eq!(result, window(&seek, sample));
+                assert_eq!(
+                    result.first_sample,
+                    base + if offset < 480 { 0 } else { 480 }
+                );
+                assert_eq!(result.current.sources, current);
+                let history = result.previous.unwrap();
+                let mut expected = last.to_vec();
+                if offset < 480 {
+                    expected.retain(|src| !penultimate.iter().any(|part| part.covers(src)));
+                    expected.extend_from_slice(&penultimate);
+                }
+                assert_eq!(history.sources.as_ref(), expected);
+                assert_eq!(
+                    (result.current.value + history.value) as f32,
+                    warm.sample(channel, sample).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn reused_mp3_scales_keep_exact_physical_fragments_across_the_reservoir() {
     // MPEG-1 mono, 160 kb/s at 48 kHz. Frame 1 borrows one byte.
     // scfsi 1101 copies bands 0..11 and 16..21. The middle group
@@ -840,6 +966,15 @@ fn reused_mp3_scales_keep_exact_physical_fragments_across_the_reservoir() {
     let page = analysis.region_page(Some(0), Some(576), 0, 4);
     assert_eq!(page.indices, [1]);
     let region = &analysis.probe.as_ref().unwrap().regions[1];
+    let window = page.window.unwrap();
+    let side = &window.current.sources[0];
+    assert_eq!(side.frame_id, FrameId(1));
+    assert_eq!(side.bits, 501 * 8 - 59..501 * 8);
+    assert_eq!(window.current.sources[1..], region.sources);
+    // An all-zero history is still a measured contribution.
+    let history = window.previous.unwrap();
+    assert_eq!(history.value, 0.0);
+    assert!(history.sources.iter().any(|s| s.frame_id == FrameId(0)));
     let sources: Vec<_> = region
         .sources
         .iter()
@@ -860,6 +995,38 @@ fn reused_mp3_scales_keep_exact_physical_fragments_across_the_reservoir() {
             .fields
             .contains(&("Reused scalefactors", "16 bits".into()))
     );
+
+    // The following frame initially depends on both granules. Bits
+    // inherited from gr0 already belong to its two physical fragments.
+    let next = playback()
+        .audio()
+        .decode_audio(&session, FrameId(2))
+        .unwrap()
+        .analysis();
+    let previous = |sample| {
+        next.region_page(Some(0), Some(sample), 0, 1)
+            .window
+            .unwrap()
+            .previous
+            .unwrap()
+            .sources
+    };
+    let prefix: Vec<_> = previous(479)
+        .iter()
+        .map(|s| (s.frame_id.0, s.bits.clone()))
+        .collect();
+    assert_eq!(
+        prefix,
+        [
+            (1, data - 59..data),
+            (1, data + 13..data + 23),
+            (1, data - 118..data - 59),
+            (0, 479 * 8..480 * 8),
+            (1, data..data + 13),
+        ]
+    );
+    // Once gr0 drops out, all three reused fragments of gr1 are needed.
+    assert_eq!(previous(480), window.current.sources);
 }
 
 #[test]
@@ -897,6 +1064,12 @@ fn packet_boundaries_preserve_pcm_reservoir_provenance_and_deep_syntax() {
                 .sources
                 .iter()
                 .chain(probe.regions.iter().flat_map(|r| &r.sources))
+                .chain(probe.windows.iter().flat_map(|w| {
+                    w.current
+                        .sources
+                        .iter()
+                        .chain(w.previous.iter().flat_map(|p| p.sources.iter()))
+                }))
             {
                 let source = s.frame(origin.frame_id).unwrap();
                 assert!(
@@ -1325,7 +1498,7 @@ fn eac3_packet_expansion_reaches_every_programme_and_matches_sample_evidence() {
                 let previous = window.previous.unwrap();
                 assert_eq!(previous.sources.as_ref(), prior);
                 assert_eq!(
-                    window.current.value + previous.value,
+                    (window.current.value + previous.value) as f32,
                     analysis.sample(channel, block * 256).unwrap()
                 );
                 prior = window.current.sources.to_vec();
@@ -1379,7 +1552,7 @@ fn eac3_replaced_speaker_excludes_the_original_blocks_even_after_seek() {
     let quiet = first.window.unwrap();
     let previous = quiet.previous.unwrap();
     assert_eq!(
-        quiet.current.value + previous.value,
+        (quiet.current.value + previous.value) as f32,
         analysis.sample(0, 512).unwrap()
     );
     assert!(previous.sources[0].bits.start >= 7168);

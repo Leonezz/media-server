@@ -546,9 +546,13 @@ impl Audio {
                 rows.push(label(synthesis.history).into());
             }
             if let Some(window) = &evidence.window {
-                rows.push(format!("Current block {}", pcm_level(window.current.value)).into());
+                rows.push(
+                    format!("Current block {}", pcm_level(window.current.value as f32)).into(),
+                );
                 rows.push(match &window.previous {
-                    Some(term) => format!("Previous block {}", pcm_level(term.value)).into(),
+                    Some(term) => {
+                        format!("Synthesis history {}", pcm_level(term.value as f32)).into()
+                    }
                     None => Line::styled("No previous window", DIM),
                 });
             }
@@ -602,7 +606,7 @@ struct Evidence<'a> {
     regions: Vec<&'a AudioRegion>,
     partial: bool,
     synthesis: Option<AudioSynthesis>,
-    window: Option<AudioWindow<f32>>,
+    window: Option<AudioWindow<f64>>,
     limited: bool,
 }
 
@@ -621,7 +625,7 @@ impl<'a> Evidence<'a> {
         if let Some(window) = page.window {
             evidence.push(&window.current.sources, "Current block");
             if let Some(term) = &window.previous {
-                evidence.push(&term.sources, "Previous block");
+                evidence.push(&term.sources, "Synthesis history");
             }
             evidence.window = Some(window);
         }
@@ -632,11 +636,12 @@ impl<'a> Evidence<'a> {
                 evidence.limited |=
                     region.fields.len() > MAX_FIELDS || region.series.len() > MAX_SERIES;
                 evidence.regions.push(region);
-                if !evidence
-                    .window
-                    .as_ref()
-                    .is_some_and(|w| w.current.sources.as_ref() == region.sources)
-                {
+                if !evidence.window.as_ref().is_some_and(|w| {
+                    region
+                        .sources
+                        .iter()
+                        .all(|src| w.current.sources.iter().any(|part| part.covers(src)))
+                }) {
                     evidence.push(&region.sources, "Region");
                 }
             }

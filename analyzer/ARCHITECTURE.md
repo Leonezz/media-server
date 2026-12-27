@@ -1262,6 +1262,21 @@ Unknown routing and exhausted capture budgets make every page of the same
 selection partial. `AudioSynthesis` describes the transform and history that
 can contribute to an exact PCM value when bit tracing stops at coded regions.
 
+For Layer III, PCM-only playback and analysis retain the preceding two
+granules' coded ranges separately from the byte reservoir. Analysis runs
+the same hybrid and polyphase kernels with empty history and with silent
+input on a copy of the live state. Only the normal decode advances the
+stream. The first 15 slots (480 samples) of each granule can still use two
+earlier granules. The last three slots can use only the immediate predecessor.
+Each interval links to channel side information, reused scalefactors and
+the physical main-data fragments, including both inputs to joint stereo.
+The two filter passes can group floating-point additions differently. At
+cancellation and rounding boundaries, compare their sum to PCM with a
+relative allowance of 64 double-precision epsilons on the sum of the term
+magnitudes, then round once to single precision. Keep both measured values
+unchanged. Reused scalefactor bits already covered by an earlier granule
+appear once while both granules contribute.
+
 For AC-3 and E-AC-3, each substream carries the previous block's coded range
 with its window tails. Both reset and commit together, including during PCM-only
 preroll. Analysis captures the weighted terms at overlap-add, before clipping.

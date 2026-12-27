@@ -114,7 +114,7 @@ fn sources(origins: &[AudioOrigin]) -> Vec<Value> {
         .collect()
 }
 
-fn contribution(term: &AudioTerm<f32>) -> Value {
+fn contribution(term: &AudioTerm<f64>) -> Value {
     json!({"value":term.value, "sources":sources(&term.sources)})
 }
 
