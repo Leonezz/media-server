@@ -127,6 +127,8 @@ documents! {
     // The IVF file layout is documented by the upstream muxer.
     (LIBVPX_IVF, WebM, ReferenceImplementation, "libvpx ivfenc.c", "v1.15.2", "IVF file and frame headers (reference implementation)",
         Some("https://github.com/webmproject/libvpx/blob/v1.15.2/ivfenc.c")),
+    (FLAC_ISOBMFF, Xiph, Draft, "FLAC-ISOBMFF", "0.0.4", "Encapsulation of FLAC in ISO Base Media File Format",
+        Some("https://github.com/xiph/flac/blob/1.5.0/doc/isoflac.txt")),
     (OPUS_ISOBMFF, Xiph, Draft, "Opus-ISOBMFF", "0.6.8 draft", "Encapsulation of Opus in ISO Base Media File Format",
         Some("https://www.opus-codec.org/docs/opus_in_isobmff.html")),
     (OPUS_MPEG2_TS, Xiph, Draft, "Opus-MPEG2-TS", "draft", "Encapsulation of Opus in MPEG-2 Transport Streams",

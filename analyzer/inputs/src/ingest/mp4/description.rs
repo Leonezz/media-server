@@ -80,6 +80,7 @@ pub(super) fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> Cod
         Mp4TrackCodec::MpegAudio => CodecKind::Unknown("MPEG Audio".to_owned()),
         Mp4TrackCodec::Ac3 => super::audio_codec(AudioCodecCommon::AC3),
         Mp4TrackCodec::Eac3 => codecs::EAC3,
+        Mp4TrackCodec::Flac => super::audio_codec(AudioCodecCommon::FLAC),
         Mp4TrackCodec::ProRes => codecs::PRORES,
         Mp4TrackCodec::Encrypted { original_format } => {
             CodecKind::Unknown(format!("Encrypted ({original_format})"))
@@ -203,6 +204,7 @@ pub(super) fn classify(
     use Mp4DescriptionStatus as Status;
     let codec = match (entry, decoded) {
         (Some(SampleEntry::Eac3 { .. }), _) => codecs::EAC3,
+        (Some(SampleEntry::Flac { .. }), _) => super::audio_codec(AudioCodecCommon::FLAC),
         (Some(SampleEntry::ProRes { .. }), _) => codecs::PRORES,
         (Some(SampleEntry::Vvc { .. }), _) => codecs::VVC,
         (Some(SampleEntry::Av2 { .. }), _) => codecs::AV2,
@@ -217,7 +219,9 @@ pub(super) fn classify(
         _ if matches!(failure, Some(Mp4AdapterError::NonLocalData { .. })) => Status::NonLocal,
         _ if extent.error.is_some() => Status::Invalid,
         Some(SampleEntry::Encrypted { .. }) => Status::Encrypted,
-        Some(SampleEntry::Unknown { .. } | SampleEntry::Vvc { .. }) => Status::Unsupported,
+        Some(SampleEntry::Unknown { .. } | SampleEntry::Vvc { .. } | SampleEntry::Flac { .. }) => {
+            Status::Unsupported
+        }
         // File-only decoders also need every essential transformation.
         _ if matches!(
             failure,

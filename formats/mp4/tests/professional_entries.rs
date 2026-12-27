@@ -133,6 +133,171 @@ fn prores_entries_preserve_image_descriptions_without_a_decoder_box() {
     assert!(matches!(raw.entries[0], SampleEntry::Unknown { .. }));
 }
 
+// FFmpeg 9.1, 65 samples of stereo 16-bit silence. The dfLa FullBox
+// header belongs to MP4. Only bytes 56..94 belong to the decoder.
+const FLAC: &[u8] = &[
+    0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 86, b'f', b'L', b'a', b'C', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 2, 0, 16, 0, 0, 0, 0, 0xbb, 0x80, 0, 0, 0, 0, 0, 50, b'd', b'f', b'L', b'a',
+    0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x22, 0x00, 0x41, 0x00, 0x41, 0x00, 0x00, 0x0f, 0x00,
+    0x00, 0x0f, 0x0b, 0xb8, 0x02, 0xf0, 0x00, 0x00, 0x00, 0x41, 0xbf, 0xd4, 0xf3, 0xf5, 0x18, 0xd7,
+    0x71, 0xed, 0x1e, 0x16, 0x3a, 0x74, 0x36, 0x0c, 0x87, 0x82,
+];
+
+#[test]
+fn flac_record_retains_the_native_metadata_range_without_the_full_box_header() {
+    use mp4_formats::boxes::FlacSpecificBox;
+    assert_eq!(BoxType::from_fourcc(FourCC::FLAC), BoxType::Flac);
+    assert!(BoxType::Flac.meta().is_container);
+    assert_eq!(BoxType::from_fourcc(FourCC::DFLA), BoxType::DfLa);
+    assert!(BoxType::DfLa.meta().is_full_box);
+    let input = Bytes::from_static(FLAC);
+    let r = SampleDescriptionBox::inspect_bytes(input.clone());
+    let parsed = r.parsed.unwrap();
+    assert_eq!(
+        SampleDescriptionBox::decode_exact(input.clone()).unwrap(),
+        parsed
+    );
+    let SampleEntry::Flac { audio, dfla, .. } = &parsed.entries[0] else {
+        panic!()
+    };
+    assert_eq!(audio.channel_count, 2);
+    assert_eq!(
+        *dfla,
+        FlacSpecificBox::decode_exact(input.slice(52..)).unwrap()
+    );
+    assert_eq!(dfla.metadata(), &input.slice(56..));
+    let metadata = parsed.entries[0].decoder_record().unwrap();
+    assert_eq!(
+        wire_codec::subslice_byte_range(&input, metadata),
+        Some(56..94)
+    );
+    assert_eq!(parsed.encode_to_bytes().unwrap(), input);
+    coverage(&r.tree, input.len());
+    let path = "entries[0].box_payload.child_box[0].box_payload.dfla";
+    field(
+        &r.tree,
+        &format!("{path}.full_header.version"),
+        52,
+        1,
+        SyntaxValue::UInt(0),
+    );
+    field(
+        &r.tree,
+        &format!("{path}.full_header.flags"),
+        53,
+        3,
+        SyntaxValue::UInt(0),
+    );
+    field(
+        &r.tree,
+        &format!("{path}.codec_config"),
+        56,
+        38,
+        SyntaxValue::BytesRange { start: 56, len: 38 },
+    );
+    for cut in 1..FLAC.len() {
+        let (a, b) = FLAC.split_at(cut);
+        let mut split = std::collections::VecDeque::from([b, a].concat());
+        split.rotate_right(cut);
+        assert_eq!(split.as_slices(), (a, b));
+        assert_eq!(SampleDescriptionBox::decode_exact(split).unwrap(), parsed);
+    }
+}
+
+#[test]
+fn flac_box_requires_one_nonempty_v0_record_with_zero_flags() {
+    use mp4_formats::boxes::FlacSpecificBox;
+    assert!(FlacSpecificBox::try_new(Bytes::new()).is_err());
+    for (offset, name, range) in [(52, "version", 52..53), (55, "flags", 53..56)] {
+        let mut raw = FLAC.to_vec();
+        raw[offset] = 1;
+        let r = SampleDescriptionBox::inspect_slice(&raw);
+        let plain = SampleDescriptionBox::decode_exact(&raw[..]).unwrap_err();
+        assert_eq!(plain.to_string(), r.parsed.unwrap_err().to_string());
+        let node = r
+            .tree
+            .find_by_path(&format!(
+                "entries[0].box_payload.child_box[0].box_payload.dfla.full_header.{name}"
+            ))
+            .unwrap();
+        assert_eq!(node.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(node.span.byte_range(), range);
+        assert!(r.tree.nodes.iter().all(|n| n.name() != "codec_config"));
+    }
+    let mut empty = FLAC[..56].to_vec();
+    empty[11] = 48;
+    empty[47] = 12;
+    let mut duplicate = FLAC.to_vec();
+    duplicate.extend(&FLAC[44..]);
+    duplicate[11] += 50;
+    let mut wrong = FLAC.to_vec();
+    wrong[48..52].copy_from_slice(b"dfla");
+    let check = |raw: &[u8], path: &str, range: std::ops::Range<usize>| {
+        let report = SampleDescriptionBox::inspect_slice(raw);
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(node.status, wire_codec::NodeStatus::Invalid, "{path}");
+        assert_eq!(node.span.byte_range(), range, "{path}");
+        [
+            SampleDescriptionBox::decode_exact(raw).unwrap_err(),
+            report.parsed.unwrap_err(),
+        ]
+    };
+    for err in check(
+        &empty,
+        "entries[0].box_payload.child_box[0].box_payload.dfla.codec_config",
+        56..56,
+    ) {
+        assert!(
+            matches!(
+                err,
+                Mp4FormatError::InvalidField {
+                    box_type: FourCC::DFLA,
+                    field: "codec_config",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+    for err in check(&wrong, "entries[0].box_payload", 16..94) {
+        assert!(
+            matches!(
+                err,
+                Mp4FormatError::MissingRequiredBox {
+                    parent: FourCC::FLAC,
+                    child: FourCC::DFLA
+                }
+            ),
+            "{err:?}"
+        );
+    }
+    // The second header establishes the duplicate, even if its payload is missing.
+    for len in [duplicate.len(), 102] {
+        duplicate.truncate(len);
+        duplicate[11] = (len - 8) as u8;
+        for err in check(
+            &duplicate,
+            "entries[0].box_payload.child_box[1].box_header.box_type",
+            98..102,
+        ) {
+            assert!(
+                matches!(
+                    err,
+                    Mp4FormatError::InvalidField {
+                        box_type: FourCC::FLAC,
+                        field: "codec_config",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+    }
+}
+
 const EAC3: &[u8] = &[
     0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 49, b'e', b'c', b'-', b'3', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 2, 0, 16, 0, 0, 0, 0, 0xbb, 0x80, 0, 0, 0, 0, 0, 13, b'd', b'e', b'c', b'3',
@@ -173,7 +338,7 @@ fn ec3_record_is_variable_length_and_separate_from_dac3() {
 
 #[test]
 fn truncated_children_missing_and_duplicate_decoder_records_are_rejected() {
-    for data in [EAC3.to_vec(), visual(b"apch")] {
+    for data in [FLAC.to_vec(), EAC3.to_vec(), visual(b"apch")] {
         for end in 0..data.len() {
             let plain = SampleDescriptionBox::decode_exact(&data[..end]).unwrap_err();
             let report = SampleDescriptionBox::inspect_slice(&data[..end]);
