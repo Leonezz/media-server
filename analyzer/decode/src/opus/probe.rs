@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use analyzer_playback::{
-    AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioSeries, AudioSharing, AudioSynthesis,
+    AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioSeries, AudioSynthesis,
 };
 use codec_opus::{
     decode::{
@@ -245,20 +245,7 @@ struct Routing {
 impl Routing {
     fn new(decoder: &Decoder, stream: usize) -> Self {
         let coupled = decoder.is_coupled(stream);
-        let projection = matches!(
-            decoder.head().channel_mapping,
-            OpusChannelMapping::Family3ProjectionAmbisonics { .. }
-        );
-        let route = |component: Option<usize>| {
-            let reason = if projection {
-                AudioSharing::Projection
-            } else if component.is_none() && coupled {
-                AudioSharing::CoupledStream
-            } else {
-                AudioSharing::ChannelMapping
-            };
-            AudioChannels::routed(decoder.stream_outputs(stream, component), reason)
-        };
+        let route = |component| super::routed_outputs(decoder, stream, component);
         Self {
             common: route(None),
             components: coupled.then(|| [route(Some(0)), route(Some(1))]),

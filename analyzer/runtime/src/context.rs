@@ -1,4 +1,7 @@
 //! A bounded PCM timeline and its multiframe waveform and spectrogram.
+mod playout;
+pub use playout::{PlayoutPlan, PlayoutRegion, PreparedPlayout, analyze_audio_preview};
+
 use analyzer_playback::AudioCursor;
 use analyzer_playback::{AudioChannelPlot, AudioContext, AudioSpan, frame::measured_ranges};
 use std::{
@@ -72,6 +75,11 @@ pub enum AudioContextError {
         samples: usize,
         channels: usize,
     },
+    #[error("Too many missing audio signals around frame #{} for a listening preview", .0.0)]
+    PlayoutLimit(FrameId),
+    #[context]
+    #[error("Could not replay the measured audio window · {}", decode_detail(.0))]
+    PlayoutDecode,
     #[error("No audible samples in the window around frame #{}", .0.0)]
     NoSamples(FrameId),
     #[context]
@@ -125,6 +133,8 @@ impl Diagnostic for AudioContextError {
                 samples = *samples,
                 channels = *channels
             ),
+            Self::PlayoutDecode(error) => error.diagnostic_or("audio.playout.decode"),
+            Self::PlayoutLimit(id) => reason!("audio.playout.limit", frame_id = id.0),
             Self::NoSamples(id) => reason!("audio.context.no_samples", selected = id.0),
             Self::Decode(error) => error.diagnostic_or("audio.context.decode"),
         })
@@ -682,6 +692,16 @@ pub fn analyze_audio_context(
     seconds: u32,
     cancelled: &AtomicBool,
 ) -> Result<AudioContext, AudioContextError> {
+    measured_window(cursor, session, selected, seconds, cancelled).map(|(data, _)| data)
+}
+
+fn measured_window(
+    cursor: AudioCursor,
+    session: &AnalysisSession,
+    selected: FrameId,
+    seconds: u32,
+    cancelled: &AtomicBool,
+) -> Result<(AudioContext, Vec<Stamp>), AudioContextError> {
     check_cancelled(cancelled)?;
     let (stamps, bounds) = window(
         &cursor,
@@ -697,15 +717,18 @@ pub fn analyze_audio_context(
         skipped,
     } = decode_window(cursor, session, selected, &stamps, bounds, cancelled)?;
     let (channels, columns, bins) = analyze_channels(&pcm, &spans, cancelled)?;
-    Ok(AudioContext {
-        start_us,
-        pcm,
-        spans,
-        channels,
-        columns,
-        bins,
-        skipped,
-    })
+    Ok((
+        AudioContext {
+            start_us,
+            pcm,
+            spans,
+            channels,
+            columns,
+            bins,
+            skipped,
+        },
+        stamps,
+    ))
 }
 
 #[cfg(test)]

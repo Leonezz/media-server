@@ -13,6 +13,7 @@ use std::{
 };
 
 use analyzer_playback::{AudioContext, ChannelLayout, Speaker};
+use analyzer_runtime::context::PreparedPlayout;
 use rodio::{
     ChannelCount, CpalError, CpalErrorKind, DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink,
     SampleRate, Source,
@@ -271,6 +272,7 @@ impl Playback {
 
     pub(crate) fn start(
         data: Arc<AudioContext>,
+        playout: Option<Arc<PreparedPlayout>>,
         samples: Range<usize>,
         channel: ListenChannel,
         repeat: bool,
@@ -282,6 +284,7 @@ impl Playback {
         this.controls.position.store(samples.start, Relaxed);
         let clip = Clip {
             data,
+            playout,
             samples,
             controls: this.controls.clone(),
         };
@@ -342,6 +345,7 @@ impl Drop for Playback {
 
 struct Clip {
     data: Arc<AudioContext>,
+    playout: Option<Arc<PreparedPlayout>>,
     samples: Range<usize>,
     controls: Arc<Controls>,
 }
@@ -355,6 +359,10 @@ impl Clip {
             || pcm.sample_rate == 0
             || !pcm.samples.len().is_multiple_of(channels)
             || !route.valid(&pcm.layout)
+            || self
+                .playout
+                .as_ref()
+                .is_some_and(|audio| !audio.belongs_to(&self.data))
         {
             return Err(PlaybackError::InvalidPcm {
                 sample_rate: pcm.sample_rate,
@@ -563,7 +571,12 @@ impl Preview {
         let pcm = &self.clip.data.pcm;
         let stride = pcm.layout.len();
         let start = position * stride;
-        let samples = &pcm.samples[start..start + stride];
+        let samples = self
+            .clip
+            .playout
+            .as_ref()
+            .and_then(|audio| audio.replacement(position))
+            .unwrap_or_else(|| &pcm.samples[start..start + stride]);
         match route {
             ListenChannel::Solo(i) => [samples[i]; 2],
             ListenChannel::Mix => samples
@@ -706,6 +719,7 @@ mod tests {
         let handle = Playback::new(&data.pcm.layout);
         let clip = Clip {
             data,
+            playout: None,
             samples: 1..3,
             controls: handle.controls.clone(),
         };
@@ -860,7 +874,7 @@ mod tests {
             let mut data = context(2);
             Arc::make_mut(&mut data).pcm.layout = layout;
             for route in [ListenChannel::Mix, ListenChannel::Solo(2)] {
-                let output = Playback::start(data.clone(), 1..3, route, false);
+                let output = Playback::start(data.clone(), None, 1..3, route, false);
                 assert!(matches!(
                     output.into_failure().as_deref(),
                     Some(PlaybackError::InvalidPcm { .. })
@@ -936,6 +950,7 @@ mod tests {
         let preview = Preview::new(
             Clip {
                 data,
+                playout: None,
                 samples: 0..9600,
                 controls: Arc::default(),
             },
@@ -963,7 +978,8 @@ mod tests {
     #[test]
     fn invalid_ranges_and_pcm_fail_before_device_access() {
         for samples in [1..1, 3..5] {
-            let player = Playback::start(context(2), samples.clone(), ListenChannel::Mix, false);
+            let player =
+                Playback::start(context(2), None, samples.clone(), ListenChannel::Mix, false);
             assert_eq!(player.status(), PlaybackStatus::Failed);
             let error = player.into_failure().unwrap();
             assert!(
@@ -971,13 +987,72 @@ mod tests {
                 if (*start..*end) == samples)
             );
         }
-        let player = Playback::start(context(3), 0..1, ListenChannel::Mix, false);
+        let player = Playback::start(context(3), None, 0..1, ListenChannel::Mix, false);
         let error = player.into_failure().unwrap();
         assert!(matches!(
             error.as_ref(),
             PlaybackError::InvalidPcm { channels: 3, .. }
         ));
         assert_eq!(error.diagnostic().unwrap().code(), "audio.playback.pcm");
+    }
+
+    #[test]
+    fn only_the_opted_in_mixer_sees_replacements_for_its_own_window() {
+        use crate::stores::audio_context::missing_opus_frame;
+        use analyzer_runtime::context::analyze_audio_preview;
+
+        let (session, id) = missing_opus_frame();
+        let (data, plan) =
+            analyze_audio_preview(crate::playback().audio(), &session, id, 1, &false.into())
+                .unwrap();
+        let plan = plan.unwrap();
+        let gap = data.pcm.gaps[0].clone();
+        let patch = Arc::new(plan.prepare(&session, &false.into()).unwrap());
+        let samples = gap.start - 1..gap.end + 1;
+        let mix = |playout| {
+            Preview::new(
+                Clip {
+                    data: data.clone(),
+                    samples: samples.clone(),
+                    controls: Arc::default(),
+                    playout,
+                },
+                SampleRate::new(data.pcm.sample_rate).unwrap(),
+                ChannelCount::new(2).unwrap(),
+            )
+        };
+        let strict = mix(None);
+        let audible = mix(Some(patch.clone()));
+        assert!(
+            gap.clone()
+                .any(|i| audible.monitor(i, ListenChannel::Mix) != [0., 0.])
+        );
+        for i in samples.clone() {
+            for route in [
+                ListenChannel::Mix,
+                ListenChannel::Solo(0),
+                ListenChannel::Solo(1),
+            ] {
+                if gap.contains(&i) {
+                    assert_eq!(strict.monitor(i, route), [0., 0.]);
+                    if let ListenChannel::Solo(channel) = route {
+                        assert_eq!(
+                            audible.monitor(i, route),
+                            [patch.replacement(i).unwrap()[channel]; 2]
+                        );
+                    }
+                } else {
+                    assert_eq!(strict.monitor(i, route), audible.monitor(i, route));
+                }
+            }
+        }
+        // A structurally identical but different window cannot use this pass.
+        let other = Arc::new((*data).clone());
+        let player = Playback::start(other, Some(patch), samples, ListenChannel::Mix, false);
+        assert!(matches!(
+            player.into_failure().as_deref(),
+            Some(PlaybackError::InvalidPcm { .. })
+        ));
     }
 
     #[test]
@@ -988,6 +1063,7 @@ mod tests {
         let controls = Arc::downgrade(&player.controls);
         let clip = Clip {
             data,
+            playout: None,
             samples: 0..2,
             controls: player.controls.clone(),
         };

@@ -129,7 +129,10 @@ pub fn playback() -> analyzer_playback::Playback {
         AudioProvider {
             inspect_unit: Some(opus::inspect_unit),
             codec: OPUS_ID,
-            factory: AudioFactory::Fixed(|| Box::<OpusDecoder>::default()),
+            factory: AudioFactory::Concealable {
+                create: || Box::<OpusDecoder>::default(),
+                playout: || Box::<opus::OpusPlayout>::default(),
+            },
         },
         AudioProvider {
             inspect_unit: Some(g711::inspect_pcmu),

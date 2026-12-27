@@ -264,7 +264,7 @@ impl AudioChannels {
         }
     }
 
-    fn valid_for(&self, count: usize) -> bool {
+    pub(crate) fn valid_for(&self, count: usize) -> bool {
         match self {
             Self::Output(i) => *i < count,
             Self::Shared(group) => group.outputs.last().is_some_and(|&i| i < count),

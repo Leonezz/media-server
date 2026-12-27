@@ -403,6 +403,153 @@ fn dops_surround_routes_pcm_and_trims_only_the_playback_window() {
     assert!(context.pcm.samples == samples[312 * 6..]);
 }
 
+fn without_first_stream(packet: &[u8]) -> Vec<u8> {
+    let mut data = vec![packet[0], 0];
+    data.extend_from_slice(&packet[2 + usize::from(packet[1])..]);
+    data
+}
+
+#[test]
+fn optional_playout_preserves_measured_pcm_and_does_not_replace_a_healthy_stream() {
+    use analyzer_playback::{AudioChannels, GapSource};
+    use analyzer_runtime::context::{analyze_audio_preview, decode_audio_interval};
+    let absent = without_first_stream(PACKETS[2]);
+    let damaged = movie(SURROUND, [PACKETS[0], PACKETS[1], &absent]);
+    let clean = movie(SURROUND, PACKETS);
+    let ids = track(&damaged, 1);
+    let cancel = AtomicBool::new(false);
+    let context = |s: &AnalysisSession| {
+        analyze_audio_context(playback().audio(), s, ids[1], 1, &cancel).unwrap()
+    };
+    let original = context(&damaged);
+    let intact = context(&clean);
+    let (data, plan) =
+        analyze_audio_preview(playback().audio(), &damaged, ids[1], 1, &cancel).unwrap();
+    assert_eq!(*data, original);
+    assert!(data.pcm.gaps.as_slice() == std::slice::from_ref(&(168..408)));
+    assert_eq!(data.samples(), 408);
+    assert!(data.frame_sample(168).is_none());
+    let before = analyzer_runtime::wave_bytes(&data.pcm, 0..data.samples()).unwrap();
+    let plan = plan.unwrap();
+    let mix = plan.prepare(&damaged, &cancel).unwrap();
+    assert!(mix.belongs_to(&data));
+    assert!(!mix.belongs_to(&std::sync::Arc::new(data.as_ref().clone())));
+    let [region] = mix.regions() else {
+        panic!("one missing stream")
+    };
+    assert_eq!(region.frame, ids[2]);
+    assert_eq!(region.first_sample, 0);
+    assert_eq!(region.gap.samples, 168..408);
+    assert_eq!(
+        region.gap.source,
+        GapSource::EmptyFrame {
+            header: 0,
+            index: 0
+        }
+    );
+    let AudioChannels::Shared(channels) = &region.gap.outputs else {
+        panic!("coupled stream")
+    };
+    assert_eq!(channels.outputs(), [0, 2]);
+    assert_eq!(mix.synthesized_samples(0..408), 240);
+    assert_eq!(mix.synthesized_samples(165..171), 3);
+    assert!(mix.replacement(167).is_none());
+    assert!(mix.replacement(408).is_none());
+    let mut nonzero = false;
+    for pos in 168..408 {
+        let row = mix.replacement(pos).unwrap();
+        for c in [1, 3, 4, 5] {
+            assert_eq!(row[c], intact.pcm.samples[pos * 6 + c]);
+        }
+        nonzero |= row[0] != 0. || row[2] != 0.;
+    }
+    assert!(nonzero);
+    assert_eq!(*data, original);
+    assert_eq!(
+        analyzer_runtime::wave_bytes(&data.pcm, 0..408).unwrap(),
+        before
+    );
+    assert!(before[before.len() - 240 * 6 * 4..].iter().all(|&v| v == 0));
+    assert!(analyzer_runtime::wave_bytes(&data.pcm, 168..408).is_err());
+    assert!(
+        decode_audio_interval(playback().audio(), &damaged, ids[1], 6500..15000, &cancel).is_err()
+    );
+    assert!(
+        analyze_audio_preview(playback().audio(), &clean, ids[1], 1, &cancel)
+            .unwrap()
+            .1
+            .is_none()
+    );
+}
+
+#[test]
+fn a_missing_multistream_packet_is_clipped_to_the_measured_window_after_priming() {
+    use analyzer_runtime::context::{AudioContextError, analyze_audio_preview};
+    let empty = [0xec, 0, 0xec, 0, 0xe8, 0, 0xe8];
+    let s = movie(SURROUND, [PACKETS[0], &empty, PACKETS[2]]);
+    let ids = track(&s, 1);
+    let cancel = AtomicBool::new(false);
+    let (data, plan) = analyze_audio_preview(playback().audio(), &s, ids[2], 1, &cancel).unwrap();
+    let plan = plan.expect("timed empty packet");
+    assert!(matches!(
+        plan.prepare(&s, &AtomicBool::new(true)),
+        Err(AudioContextError::Cancelled)
+    ));
+    let other = movie(SURROUND, PACKETS);
+    assert!(matches!(
+        plan.prepare(&other, &cancel),
+        Err(AudioContextError::Cancelled)
+    ));
+    let mix = plan.prepare(&s, &cancel).unwrap();
+    assert_eq!(mix.regions().len(), 4);
+    assert_eq!(data.skipped, 1);
+    let hole = &data.pcm.gaps[0];
+    // A missing selected packet may leave leading display space. That
+    // priming time must remain silent in both measurement and listening.
+    let start = ((6500 - data.start_us) * 48000 / 1_000_000) as usize;
+    let end = start + 168;
+    assert_eq!(hole.end, end);
+    for r in mix.regions() {
+        assert_eq!(r.first_sample, 72);
+        assert_eq!(r.frame, ids[1]);
+        assert_eq!(r.gap.samples, start..end);
+    }
+    assert_eq!(mix.synthesized_samples(0..data.samples()), 168);
+    assert!((0..start).all(|i| mix.replacement(i).is_none()));
+    assert!((start..end).any(|i| mix.replacement(i).unwrap().iter().any(|&v| v != 0.)));
+    assert!(mix.replacement(end).is_none());
+}
+
+#[test]
+fn inferred_clock_gaps_and_damaged_records_never_seed_audition_patches() {
+    use analyzer_runtime::context::analyze_audio_preview;
+    let mut bytes = webm_header();
+    for (&t, p) in [0, 5, 10, 25, 30, 35]
+        .iter()
+        .zip(PACKETS.into_iter().cycle())
+    {
+        let mut body = vec![0x81, 0, t, 0x80];
+        body.extend_from_slice(p);
+        bytes.extend(element(&[0xa3], &body));
+    }
+    let mut s = analyzer_inputs::Inputs::from_bytes("gap.webm", bytes.into(), None).unwrap();
+    let cancel = AtomicBool::new(false);
+    for damage in [false, true] {
+        s.frames[4].is_corrupted = damage;
+        let (data, plan) =
+            analyze_audio_preview(playback().audio(), &s, FrameId(2), 1, &cancel).unwrap();
+        assert!(!data.pcm.gaps.is_empty());
+        let mix = plan.unwrap().prepare(&s, &cancel).unwrap();
+        assert_eq!(
+            mix.first_failure().map(|(id, _)| id),
+            damage.then_some(FrameId(4))
+        );
+        assert!(mix.regions().is_empty());
+        assert_eq!(mix.synthesized_samples(0..data.samples()), 0);
+        assert!((0..data.samples()).all(|i| mix.replacement(i).is_none()));
+    }
+}
+
 #[test]
 fn dops_keeps_the_informational_input_rate_and_indexed_routing() {
     let s = movie(SURROUND, PACKETS);
