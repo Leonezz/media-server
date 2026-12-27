@@ -34,6 +34,36 @@ fn pos(bit: u32) -> BitPos {
 }
 
 #[test]
+fn replicated_spatial_slots_must_cover_the_output_at_the_signalled_clock() {
+    // 16 slots, 512 core samples. FDK-AAC 2.0.3 accepts the 24 kHz
+    // core at both rates. The last two ASCs fail its out-of-band check.
+    let same = &[
+        0xf8, 0xec, 0x21, 0x34, 0xa0, 0x8c, 0x48, 0xcf, 0x4e, 0x10, 0, 0,
+    ];
+    for (bytes, samples) in [(ASC, 1024), (same, 512)] {
+        let asc = AudioSpecificConfig::parse(bytes).unwrap();
+        let decoder = Decoder::try_new(&asc).unwrap();
+        assert_eq!(decoder.samples_per_frame(), samples);
+        assert_eq!(decoder.channels(), 2);
+    }
+    for bytes in [
+        [
+            0xf8, 0xe6, 0x21, 0x34, 0xa0, 0x8c, 0x48, 0x6f, 0x4e, 0x10, 0, 0,
+        ], // 48 → 48 kHz
+        [
+            0xf8, 0xf2, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0xcf, 0x2e, 0x10, 0, 0,
+        ], // 12 → 24 kHz
+    ] {
+        let asc = AudioSpecificConfig::parse(&bytes).unwrap();
+        assert!(RawInspector::try_new(&asc).is_ok());
+        assert_eq!(
+            AacCoreConfig::try_from(&asc),
+            Err(AacCoreConfigError::LowDelaySurround)
+        );
+    }
+}
+
+#[test]
 fn spatial_payload_keeps_its_unaligned_ancillary_header_and_er_padding_separate() {
     let asc = AudioSpecificConfig::parse(ASC).unwrap();
     let reader = RawInspector::try_new(&asc).unwrap();

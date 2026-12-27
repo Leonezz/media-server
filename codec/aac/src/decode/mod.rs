@@ -247,6 +247,13 @@ pub struct DecodedFrame {
     pub tree: Option<SyntaxTree>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SynthesisMode {
+    Playback,
+    Verify,
+    Analyze,
+}
+
 pub struct Decoder {
     config: AacCoreConfig,
     history: Vec<Overlap>,
@@ -334,7 +341,7 @@ impl Decoder {
     /// Synthesize one raw data block without allocating a syntax tree.
     pub fn decode(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
         let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
-        self.reconstruct(raw, None, true)
+        self.reconstruct(raw, SynthesisMode::Analyze)
     }
 
     /// Synthesis warm-up in complete coded blocks, including filterbank
@@ -372,24 +379,14 @@ impl Decoder {
     /// Playback and pre-roll need no history snapshots or analysis series.
     pub fn decode_pcm(&mut self, bytes: Bytes) -> Result<Vec<f32>, DecodeError> {
         let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
-        Ok(self.reconstruct(raw, None, false)?.pcm)
+        Ok(self.reconstruct(raw, SynthesisMode::Playback)?.pcm)
     }
 
     /// Like playback, but reject an incomplete spatial tail before
     /// committing any state. SBR header policy is selected independently.
     pub fn decode_complete_pcm(&mut self, bytes: Bytes) -> Result<Vec<f32>, DecodeError> {
         let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
-        for extension in &raw.extensions {
-            if let Some(frame) = extension
-                .ld_spatial
-                .as_ref()
-                .and_then(|v| v.spatial_frame.as_ref())
-                && let Err(missing) = &frame.tail
-            {
-                return Err(SpatialError::IncompleteSmoothing { bit: missing.bit }.into());
-            }
-        }
-        Ok(self.reconstruct(raw, None, false)?.pcm)
+        Ok(self.reconstruct(raw, SynthesisMode::Verify)?.pcm)
     }
 
     /// Inspect with the active extension predictors, without advancing them.
@@ -408,16 +405,17 @@ impl Decoder {
     /// Return the same PCM and evidence with the exact syntax trace attached.
     pub fn decode_inspected(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
         let report = self.inspect(bytes);
-        self.reconstruct(report.parsed?, Some(report.tree), true)
+        let mut frame = self.reconstruct(report.parsed?, SynthesisMode::Analyze)?;
+        frame.tree = Some(report.tree);
+        Ok(frame)
     }
 
     fn reconstruct(
         &mut self,
         raw: RawDataBlock,
-        tree: Option<SyntaxTree>,
-        evidence: bool,
+        mode: SynthesisMode,
     ) -> Result<DecodedFrame, DecodeError> {
-        let (next, frame) = self.synthesize(raw, tree, evidence)?;
+        let (next, frame) = self.synthesize(raw, mode)?;
         *self = next;
         Ok(frame)
     }
@@ -425,9 +423,9 @@ impl Decoder {
     fn synthesize(
         &self,
         mut raw: RawDataBlock,
-        tree: Option<SyntaxTree>,
-        evidence: bool,
+        mode: SynthesisMode,
     ) -> Result<(Self, DecodedFrame), DecodeError> {
+        let evidence = mode == SynthesisMode::Analyze;
         // Stage all mutable state so an invalid block or late numerical error
         // cannot change either the overlap or the next noise vector.
         let first_element = raw.first_element;
@@ -437,7 +435,7 @@ impl Decoder {
             .config
             .spatial()
             .map(|cfg| {
-                ld_mps::Plan::prepare(cfg, self.config.output_sample_rate(), &raw.extensions)
+                ld_mps::Plan::prepare(cfg, self.config.output_sample_rate(), &raw.extensions, mode)
             })
             .transpose()?;
         let mut channels = raw.channels;
@@ -560,7 +558,7 @@ impl Decoder {
                 coupling,
                 sbr,
                 pending_sbr: raw.pending_sbr,
-                tree,
+                tree: None,
             },
         ))
     }

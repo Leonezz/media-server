@@ -141,6 +141,22 @@ mod tests {
     }
 
     #[test]
+    fn selected_smoothing_distributes_short_groups_at_the_low_end() {
+        // SmgData uses the same group-to-band mapping as the parameter vectors.
+        let mut mixer = Mixer::new(23);
+        mixer.smoothing(Some(&Smoothing {
+            bs_smooth_mode: SmoothMode::Selected,
+            bs_smooth_time: Some(0),
+            bs_freq_res_stride_smg: Some(Stride::Five),
+            bs_smg_data: vec![true, false, true, false, true],
+        }));
+        for (band, duration) in mixer.smoothing.iter().enumerate() {
+            let selected = matches!(band, 0..=3 | 8..=12 | 18..=22);
+            assert_eq!(*duration, selected.then_some(64), "band {band}");
+        }
+    }
+
+    #[test]
     fn smoothing_reuses_the_band_mask_and_time_until_explicitly_cleared() {
         let mut mixer = Mixer::new(7);
         let mut smoothing = Smoothing {

@@ -4,7 +4,7 @@
 mod decor;
 mod matrix;
 
-use super::{DecodeError, ExtensionPayload, qmf, spatial};
+use super::{DecodeError, ExtensionPayload, SynthesisMode, qmf, spatial};
 use crate::{
     mpeg4_configuration::eld_specific_config::SpatialResolution, raw_data_block::low_delay::Spatial,
 };
@@ -117,6 +117,7 @@ impl<'a> Plan<'a> {
         config: Spatial,
         rate: u32,
         extensions: &'a [ExtensionPayload],
+        mode: SynthesisMode,
     ) -> Result<Self, SpatialError> {
         let mut data = extensions
             .iter()
@@ -133,12 +134,17 @@ impl<'a> Plan<'a> {
             Ok(tail) => (&tail.smoothing, SpatialReconstruction::Complete),
             // Permit one absent final mode after all vectors. Do not
             // extrapolate additional missing sets or shaping parameters.
-            Err(missing) if missing.completed.len() + 1 == frame.bs_param_slot.len() => (
-                &missing.completed,
-                SpatialReconstruction::Unsmoothed {
-                    set: missing.completed.len(),
-                },
-            ),
+            Err(missing)
+                if mode != SynthesisMode::Verify
+                    && missing.completed.len() + 1 == frame.bs_param_slot.len() =>
+            {
+                (
+                    &missing.completed,
+                    SpatialReconstruction::Unsmoothed {
+                        set: missing.completed.len(),
+                    },
+                )
+            }
             Err(missing) => return Err(SpatialError::IncompleteSmoothing { bit: missing.bit }),
         };
         let mut sets = Vec::with_capacity(frame.bs_param_slot.len());

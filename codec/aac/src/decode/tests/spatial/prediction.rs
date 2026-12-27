@@ -336,6 +336,11 @@ fn stereo_render_rejects_unusable_payloads_without_advancing_predictors() {
             packet(&[START, DELTA].concat()),
             SpatialError::MultipleFrames { bit: 135 },
         ),
+        // An incomplete second frame must not hide the duplicate, even in verification.
+        (
+            packet(&[START, &[0x93, 0x2e, 0x60]].concat()),
+            SpatialError::MultipleFrames { bit: 135 },
+        ),
         (
             packet(&[0x92, 0, 0]),
             SpatialError::UnsupportedPayload { bit: 79 },
@@ -350,12 +355,16 @@ fn stereo_render_rejects_unusable_payloads_without_advancing_predictors() {
         ),
     ] {
         assert!(decoder.inspect(bytes.clone()).parsed.is_ok());
-        let err = decoder.decode_pcm(bytes).unwrap_err();
-        assert!(
-            matches!(err,DecodeError::Spatial(failure) if failure==reason),
-            "{err}"
-        );
-        assert_eq!(decoder.frame_index, 1);
+        for err in [
+            decoder.decode_pcm(bytes.clone()).unwrap_err(),
+            decoder.decode_complete_pcm(bytes).unwrap_err(),
+        ] {
+            assert!(
+                matches!(err,DecodeError::Spatial(failure) if failure==reason),
+                "{err}"
+            );
+            assert_eq!(decoder.frame_index, 1);
+        }
     }
     let first = Bytes::from_static(FIRST);
     assert!(matches!(

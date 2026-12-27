@@ -1095,6 +1095,8 @@ mod tests {
             if let Some(bit) = missing {
                 use codec_aac::decode::SpatialError;
                 let err = verified.unwrap_err();
+                assert!(matches!(&err, DecodeError::DecoderFailed(failure)
+                    if failure.summary() == "Incomplete AAC LD-MPS smoothing data"));
                 assert_eq!(
                     DiagnosticReport::capture(&err).code(),
                     "aac.ld_mps_smoothing"
@@ -1106,6 +1108,34 @@ mod tests {
                 assert_eq!(verified.unwrap().samples.len(), 2048);
             }
         }
+    }
+
+    #[test]
+    fn fragmented_spatial_frames_are_unsupported_with_the_original_bit_and_frame() {
+        use codec_aac::decode::SpatialError;
+        use yams_diagnostics::{DiagnosticReport, find_source};
+        let config = &[0xf8, 0xe6, 0x20, 0x24, 0x33, 0xd7, 8, 0, 0];
+        let fragmented = &[0xa0, 0x14, 0x0a, 0x92, 0, 0][..];
+        let session = configured_flv(config, [fragmented]);
+        let error = AacDecoder::default()
+            .decode_request(&session, FrameId(1), AudioPurpose::Verify, &mut || false)
+            .unwrap_err();
+        let DecodeError::UnsupportedTrack(failure) = &error else {
+            panic!("{error}")
+        };
+        assert_eq!(failure.frame_id(), FrameId(1));
+        assert_eq!(
+            failure.summary(),
+            "Unsupported AAC LD-MPS fragment or configuration change"
+        );
+        assert_eq!(
+            DiagnosticReport::capture(&error).code(),
+            "aac.ld_mps_payload"
+        );
+        assert_eq!(
+            find_source::<SpatialError>(&error),
+            Some(&SpatialError::UnsupportedPayload { bit: 24 })
+        );
     }
 
     #[test]
