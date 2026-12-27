@@ -20,7 +20,12 @@ pub use slice::{VvcReferenceSelection, VvcSliceControls};
 mod sequence;
 pub use sequence::{
     VvcChromaQpTable, VvcDpbParameters, VvcLadfInterval, VvcRefPicList, VvcReference,
-    VvcSequenceHeader, VvcSpsRangeExtension, VvcVideoParameters,
+    VvcSequenceHeader, VvcSpsRangeExtension,
+};
+mod video;
+pub use video::{
+    VvcLayerReference, VvcOlsDpb, VvcOlsMode, VvcOutputLayerSet, VvcVideoParameters, VvcVpsDpb,
+    VvcVpsLayer, VvcVpsProfile, VvcVpsTiming,
 };
 mod vui;
 pub use vui::VvcVuiParameters;

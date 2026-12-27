@@ -9,9 +9,7 @@ use crate::{
     profile::zero,
     syntax::trailing_bits,
 };
-use wire_codec::{
-    BitCursor, BitRead, ByteCursor, RbspByteCursor, StructSchema, WireInspect, WireSchema,
-};
+use wire_codec::{BitCursor, ByteCursor, RbspByteCursor, StructSchema, WireInspect, WireSchema};
 
 const MAX_DPB_PICTURES: u8 = 16; // §A.4.2, Eq. (1595)
 const MAX_RPL_ENTRIES: u8 = MAX_DPB_PICTURES + 13; // §7.4.11
@@ -40,7 +38,11 @@ pub struct VvcDpbParameters {
 }
 
 impl VvcDpbParameters {
-    fn decode(b: &mut impl BitCursor, max_tid: u8, all: bool) -> VvcCodecResult<Vec<Self>> {
+    pub(super) fn decode(
+        b: &mut impl BitCursor,
+        max_tid: u8,
+        all: bool,
+    ) -> VvcCodecResult<Vec<Self>> {
         let f = &Self::F;
         let mut params: Vec<Self> = Vec::new();
         for i in (if all { 0 } else { max_tid })..=max_tid {
@@ -1077,60 +1079,5 @@ impl WireInspect for VvcSequenceHeader {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire<C: ByteCursor>(c: &mut C) -> VvcCodecResult<Self> {
         c.rbsp_bits(Self::F.rbsp, c.remaining(), Self::decode)
-    }
-}
-
-/// Complete single-layer VPS, with one inferred output layer set and PTL.
-#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "video_parameter_set_rbsp", spec = media_standards::H266_V4, syntax = "7.3.2.3", semantics = "7.4.3.3")]
-#[wire_scope(rbsp, doc = "Video parameter set RBSP.")]
-#[wire_opaque(vps_extension_data_flag, doc = "Reserved VPS extension data bits.")]
-#[wire_transient(
-    vps_ptl_alignment_zero_bit,
-    doc = "Zero padding before profile-tier-level."
-)]
-pub struct VvcVideoParameters {
-    #[wire(skip)]
-    pub prefix: crate::VvcVpsPrefix,
-    #[wire(skip)]
-    pub profile_tier_level: crate::VvcProfileTierLevel,
-    /// VPS extension syntax is present.
-    pub vps_extension_flag: bool,
-    #[wire(skip)]
-    pub extension_data_bits: u32,
-}
-
-impl WireInspect for VvcVideoParameters {
-    type Error = VvcCodecError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> VvcCodecResult<Self> {
-        c.rbsp_bits(Self::F.rbsp, c.remaining(), |b| {
-            let prefix = b.scope(
-                crate::VvcVpsPrefix::SCHEMA.root,
-                crate::VvcVpsPrefix::decode,
-            )?;
-            if prefix.vps_max_layers_minus1 != 0 {
-                return Err(VvcCodecError::unsupported("multi-layer VPS"));
-            }
-            while !b.is_byte_aligned() {
-                zero(b, Self::F.vps_ptl_alignment_zero_bit)?;
-            }
-            let profile_tier_level = b.scope(crate::VvcProfileTierLevel::SCHEMA.root, |b| {
-                crate::VvcProfileTierLevel::decode(b, prefix.vps_max_sublayers_minus1)
-            })?;
-            let vps_extension_flag = b.bit(Self::F.vps_extension_flag)?;
-            let extension_data_bits = if vps_extension_flag {
-                super::extension_bits(b, Self::F.vps_extension_data_flag)?
-            } else {
-                0
-            };
-            trailing_bits(b)?;
-            Ok(Self {
-                prefix,
-                profile_tier_level,
-                vps_extension_flag,
-                extension_data_bits,
-            })
-        })
     }
 }

@@ -1,4 +1,4 @@
-//! Profile-tier-level with profileTierPresentFlag set (SPS and DCI).
+//! H.266 V4 §7.3.3.1. Shared PTL syntax for SPS, VPS and DCI.
 
 use crate::{VvcCodecError, VvcCodecResult};
 use wire_codec::{BitCursor, BitWrite, FieldSpec, MsbBitWriter, WireSchema};
@@ -288,12 +288,36 @@ impl VvcProfileTierLevel {
     }
 
     pub(crate) fn decode(b: &mut impl BitCursor, max_tid: u8) -> VvcCodecResult<Self> {
+        Self::decode_or_inherit(b, max_tid, None)
+    }
+
+    /// §7.4.3.3 omits the profile, tier, constraints and subprofile syntax
+    /// when a VPS PTL inherits profile information from its predecessor.
+    pub(crate) fn decode_or_inherit(
+        b: &mut impl BitCursor,
+        max_tid: u8,
+        previous: Option<&Self>,
+    ) -> VvcCodecResult<Self> {
         let f = &Self::F;
-        let general_profile_idc = b.u8_bits(f.general_profile_idc, 7)?;
-        let general_tier_flag = b.bit(f.general_tier_flag)?;
+        let (general_profile_idc, general_tier_flag) = if let Some(p) = previous {
+            (p.general_profile_idc, p.general_tier_flag)
+        } else {
+            (
+                b.u8_bits(f.general_profile_idc, 7)?,
+                b.bit(f.general_tier_flag)?,
+            )
+        };
         let general_level_idc = b.u8_bits(f.general_level_idc, 8)?;
         let (ptl_frame_only_constraint_flag, ptl_multilayer_enabled_flag, constraints) =
-            Self::decode_constraints(b)?;
+            if let Some(p) = previous {
+                (
+                    b.bit(f.ptl_frame_only_constraint_flag)?,
+                    b.bit(f.ptl_multilayer_enabled_flag)?,
+                    p.constraints.clone(),
+                )
+            } else {
+                Self::decode_constraints(b)?
+            };
         let mut sublayer_level_idc = vec![None; usize::from(max_tid)];
         for i in (0..max_tid).rev() {
             let present = b.scope_indexed(f.sublayer, u32::from(i), |b| {
@@ -316,7 +340,11 @@ impl VvcProfileTierLevel {
             }
         }
         let mut general_sub_profile_idc = Vec::new();
-        let count = b.u8_bits(f.ptl_num_sub_profiles, 8)?;
+        let count = if previous.is_none() {
+            b.u8_bits(f.ptl_num_sub_profiles, 8)?
+        } else {
+            0
+        };
         for i in 0..count {
             general_sub_profile_idc.push(b.scope_indexed(f.sub_profile, u32::from(i), |b| {
                 b.u32_bits(f.general_sub_profile_idc, 32)

@@ -12,6 +12,7 @@ const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
 
 mod headers;
 mod sequence;
+mod video;
 
 fn vtm() -> Vec<VvcNalUnit> {
     VvcAnnexB::decode_exact(Bytes::from_static(VTM))
@@ -531,6 +532,20 @@ fn explicit_single_layer_vps_binds_only_its_own_sps() {
         Err(VvcCodecError::Unsupported { .. })
     ));
     let sps = linked_sps(false);
+    let different_level = edited(&vps, |v| v[5] ^= 1);
+    assert!(matches!(
+        VvcConfig::try_new(Some(different_level), sps.clone(), units[2].clone()),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "VPS and SPS profile-tier-level differ"
+        })
+    ));
+    let multilayer = nal(VvcNaluType::VpsNut, video::EACH);
+    assert!(matches!(
+        VvcConfig::try_new(Some(multilayer), sps.clone(), units[2].clone()),
+        Err(VvcCodecError::Unsupported {
+            feature: "multi-layer VPS"
+        })
+    ));
     let config = VvcConfig::try_new(Some(vps.clone()), sps.clone(), units[2].clone()).unwrap();
     assert_eq!(config.vps(), Some(&vps));
     assert_eq!(

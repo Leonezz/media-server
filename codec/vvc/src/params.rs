@@ -126,6 +126,17 @@ pub enum VvcChromaFormat {
 }
 
 impl VvcChromaFormat {
+    pub(crate) fn decode(b: &mut impl BitCursor, field: FieldSpec) -> VvcCodecResult<Self> {
+        b.try_map_bits(field, 2, |v| {
+            Ok(match v {
+                0 => Self::Monochrome,
+                1 => Self::Yuv420,
+                2 => Self::Yuv422,
+                _ => Self::Yuv444,
+            })
+        })
+    }
+
     pub(crate) fn units(self) -> (u32, u32) {
         match self {
             Self::Monochrome | Self::Yuv444 => (1, 1),
@@ -293,14 +304,7 @@ impl VvcSpsPrefix {
             b.u8_bits(f.sps_video_parameter_set_id, SPS_VPS_ID_BITS)?;
         let sps_max_sublayers_minus1 =
             bounded_bits(b, f.sps_max_sublayers_minus1, 3, MAX_TEMPORAL_ID)?;
-        let sps_chroma_format_idc = b.try_map_bits(f.sps_chroma_format_idc, 2, |v| {
-            Ok::<_, VvcCodecError>(match v {
-                0 => VvcChromaFormat::Monochrome,
-                1 => VvcChromaFormat::Yuv420,
-                2 => VvcChromaFormat::Yuv422,
-                _ => VvcChromaFormat::Yuv444,
-            })
-        })?;
+        let sps_chroma_format_idc = VvcChromaFormat::decode(b, f.sps_chroma_format_idc)?;
         let sps_log2_ctu_size_minus5 = bounded_bits(b, f.sps_log2_ctu_size_minus5, 2, 2)?;
         let has_ptl = b.try_map_bit(f.sps_ptl_dpb_hrd_params_present_flag, |v| {
             if !v && sps_video_parameter_set_id == 0 {

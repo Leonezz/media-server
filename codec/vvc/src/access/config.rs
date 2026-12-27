@@ -339,7 +339,15 @@ impl VvcConfig {
             _ => return Err(VvcCodecError::picture("SPS references a different VPS")),
         }
         if let Some(vps) = &vps {
-            VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(vps.payload().clone()))?;
+            let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
+                vps.payload().clone(),
+            ))?;
+            // §7.4.3.3. The sole OLS repeats its VPS PTL in the bound SPS.
+            if video.profile_for_ols(0) != s.profile_tier_level.as_deref() {
+                return Err(VvcCodecError::picture(
+                    "VPS and SPS profile-tier-level differ",
+                ));
+            }
         }
         let sequence =
             VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(sps.payload().clone()))?;

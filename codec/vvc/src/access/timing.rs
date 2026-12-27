@@ -36,25 +36,9 @@ impl VvcTimingHrd {
         let all = (max_tid > 0)
             .then(|| b.bit(f.sps_sublayer_cpb_params_present_flag))
             .transpose()?;
-        let first = if all == Some(true) { 0 } else { max_tid };
         let sublayers = b.scope(f.ols_timing_hrd_parameters, |b| {
-            (first..=max_tid)
-                .map(|id| {
-                    b.scope_indexed(VvcHrdSublayer::SCHEMA.root, u32::from(id), |b| {
-                        VvcHrdSublayer::decode(b, &general, count)
-                    })
-                })
-                .collect::<VvcCodecResult<Vec<_>>>()
+            VvcHrdSublayer::decode_ols(b, &general, count, max_tid, all == Some(true))
         })?;
-        if count == 0
-            && !sublayers
-                .iter()
-                .any(|s| s.elemental_duration_in_tc_minus1.is_some())
-        {
-            return Err(VvcCodecError::picture(
-                "timing without HRD has no fixed-rate sublayer",
-            ));
-        }
         Ok(Self {
             general,
             sps_sublayer_cpb_params_present_flag: all,
@@ -104,7 +88,7 @@ pub struct VvcGeneralTimingHrd {
 }
 
 impl VvcGeneralTimingHrd {
-    fn decode(b: &mut impl BitCursor) -> VvcCodecResult<(Self, u8)> {
+    pub(super) fn decode(b: &mut impl BitCursor) -> VvcCodecResult<(Self, u8)> {
         let f = &Self::F;
         let mut clock = |field| {
             b.try_map_bits(field, 32, |v| {
@@ -175,6 +159,33 @@ pub struct VvcHrdSublayer {
 }
 
 impl VvcHrdSublayer {
+    pub(super) fn decode_ols(
+        b: &mut impl BitCursor,
+        general: &VvcGeneralTimingHrd,
+        count: u8,
+        max_tid: u8,
+        all: bool,
+    ) -> VvcCodecResult<Vec<Self>> {
+        let first = if all { 0 } else { max_tid };
+        let sublayers = (first..=max_tid)
+            .map(|id| {
+                b.scope_indexed(Self::SCHEMA.root, u32::from(id), |b| {
+                    Self::decode(b, general, count)
+                })
+            })
+            .collect::<VvcCodecResult<Vec<_>>>()?;
+        if count == 0
+            && !sublayers
+                .iter()
+                .any(|s| s.elemental_duration_in_tc_minus1.is_some())
+        {
+            return Err(VvcCodecError::picture(
+                "timing without HRD has no fixed-rate sublayer",
+            ));
+        }
+        Ok(sublayers)
+    }
+
     fn decode(
         b: &mut impl BitCursor,
         general: &VvcGeneralTimingHrd,
