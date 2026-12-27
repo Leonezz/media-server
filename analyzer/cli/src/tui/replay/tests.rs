@@ -102,17 +102,20 @@ fn an_av2_implicit_picture_and_a_display_in_the_same_record_replay_separate_inde
     engine.reduce(AppCommand::SelectAnalysis(
         panel.rows[0].picture.as_ref().unwrap().key,
     ));
-    let (recipe, pending) = check(replay(engine.active_tab()));
+    let (recipe, deferred) = check(replay(engine.active_tab()));
     assert!(recipe.note.unwrap().contains("Implicit"));
-    assert_eq!(pending["data"]["rows"][0]["picture"], 1);
-    assert_eq!(pending["data"]["rows"][0]["output"], "implicit");
-    engine.reduce(AppCommand::SelectAnalysis(
-        panel.rows[1].display.as_ref().unwrap().key,
-    ));
-    let (recipe, shown) = check(replay(engine.active_tab()));
-    assert!(recipe.note.unwrap().contains("No preview decoder"));
-    assert_eq!(shown["data"]["rows"][0]["display"], 1);
-    assert_eq!(shown["data"]["rows"][0]["picture"], 2);
+    assert_eq!(deferred["data"]["rows"][0]["picture"], 1);
+    assert_eq!(deferred["data"]["rows"][0]["output"], "implicit");
+    assert_eq!(deferred["data"]["rows"][0]["display"], 2);
+    for (row, event, picture) in [(1, 1, 2), (0, 2, 1)] {
+        let key = panel.rows[row].display.as_ref().unwrap().key;
+        engine.reduce(AppCommand::SelectAnalysis(key));
+        assert_eq!(engine.active_tab().selection.analysis, Some(key));
+        let (recipe, shown) = check(replay(engine.active_tab()));
+        assert!(recipe.note.unwrap().contains("No preview decoder"));
+        assert_eq!(shown["data"]["rows"][0]["display"], event);
+        assert_eq!(shown["data"]["rows"][0]["picture"], picture);
+    }
 }
 
 #[test]

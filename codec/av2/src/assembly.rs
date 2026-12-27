@@ -3,10 +3,11 @@
 //! A delimiter starts an elementary-stream temporal unit. A format with a
 //! normative implicit delimiter may instead supply one complete, bounded TU.
 //! Neither the number of records nor their timestamps determine picture count. This layer
-//! checks ordering, header dependencies and output signalling. It does not run
-//! the reference buffer or entropy decoder, and cannot certify tile coverage.
+//! checks ordering, header dependencies and output signalling. The optional
+//! output tracker retains order hints, never reference pixels or entropy state.
 
 mod config;
+mod output;
 mod unit;
 
 pub use crate::frame::Av2Output;
@@ -18,6 +19,7 @@ use crate::{
     seq::Av2TileGrid,
 };
 pub use config::Av2FrameConfig;
+pub use output::{Av2ImplicitOutputs, Av2OutputOrder};
 use std::ops::Range;
 use thiserror::Error;
 

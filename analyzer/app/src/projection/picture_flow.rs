@@ -26,6 +26,17 @@ pub struct PresentationPanel {
     pub omitted: usize,
 }
 
+impl PresentationPanel {
+    /// Multiple displays can share the same trigger and byte anchor.
+    pub fn row_for(&self, key: AnalysisKey) -> Option<&PresentationRow> {
+        self.rows.iter().find(|row| {
+            row.action.key == key
+                || row.picture.as_ref().is_some_and(|link| link.key == key)
+                || row.display.as_ref().is_some_and(|link| link.key == key)
+        })
+    }
+}
+
 pub fn project_presentation(
     session: &AnalysisSession,
     record: FrameId,
@@ -73,7 +84,26 @@ pub fn project_presentation(
     let mut rows = Vec::new();
     const MAX_ROWS: usize = 16;
     let mut omitted = 0;
-    for action in graph.actions_for_record(record) {
+    let entries = graph.actions_for_record(record).flat_map(|action| {
+        // A deferred picture links to its display from the producer. Also
+        // expose it on a later trigger record, once per occurrence.
+        let events = graph.displays_for_action(action.id).filter(move |event| {
+            action.display == Some(event.id)
+                || event
+                    .target
+                    .ok()
+                    .and_then(|id| graph.picture(id))
+                    .and_then(|p| graph.action(p.producer))
+                    .is_some_and(|producer| producer.record != record)
+        });
+        action
+            .display
+            .is_none()
+            .then_some((action, None))
+            .into_iter()
+            .chain(events.map(move |event| (action, Some(event))))
+    });
+    for (action, event) in entries {
         if matches!(action.kind, ActionKind::Configure(_)) {
             continue;
         }
@@ -81,13 +111,16 @@ pub fn project_presentation(
             omitted += 1;
             continue;
         }
-        let event = action.display.and_then(|id| graph.display(id));
         let (target, occurrence, note) = match action.kind {
             ActionKind::Reconstruct(id) => {
-                let occurrence = event.or_else(|| graph.redisplays(id).next());
+                let id = event.and_then(|e| e.target.ok()).unwrap_or(id);
+                let occurrence = event.or_else(|| graph.first_display_for_picture(id));
                 let note = match graph.picture(id)?.output {
                     PictureOutput::Immediate => t!("presentation_visible"),
                     PictureOutput::Hidden => t!("presentation_hidden"),
+                    PictureOutput::Implicit if occurrence.is_some() => {
+                        t!("presentation_implicit_confirmed")
+                    }
                     PictureOutput::Implicit => t!("presentation_implicit"),
                     PictureOutput::Unknown => t!("presentation_unconfirmed"),
                 };
@@ -179,19 +212,30 @@ mod tests {
         .unwrap();
         let panel = project_presentation(&av2, FrameId(1)).unwrap();
         assert_eq!(panel.rows.len(), 2);
-        let pending = &panel.rows[0];
+        let deferred = &panel.rows[0];
         let shown = &panel.rows[1];
-        assert_eq!(pending.note, t!("presentation_implicit"));
-        assert!(pending.display.is_none());
+        assert_eq!(deferred.note, t!("presentation_implicit_confirmed"));
         assert_eq!(shown.note, t!("presentation_visible"));
-        assert!(shown.display.is_some());
-        for (row, unit) in [(pending, 4), (shown, 6)] {
+        for (row, unit, event) in [(deferred, 4, 2), (shown, 6, 1)] {
             let key = row.picture.as_ref().unwrap().key;
             assert_eq!(
                 av2.resolve_analysis(key),
                 Some(analyzer_core::EntityAnchor::SubUnit(
                     analyzer_core::SubUnitId(unit)
                 )),
+            );
+            let display = row.display.as_ref().unwrap().key;
+            assert_eq!(panel.row_for(display).unwrap().note, row.note);
+            assert_eq!(panel.row_for(key).unwrap().note, row.note);
+            assert_eq!(
+                display.entity,
+                AnalysisEntity::Display(analyzer_core::presentation::DisplayEventId(event))
+            );
+            assert_eq!(
+                av2.resolve_analysis(display),
+                Some(analyzer_core::EntityAnchor::SubUnit(
+                    analyzer_core::SubUnitId(6)
+                ))
             );
         }
         let vvc = analyzer_inputs::Inputs::from_bytes(
@@ -205,6 +249,42 @@ mod tests {
         let panel = project_presentation(&vvc, FrameId(5)).unwrap();
         assert_eq!(panel.rows[0].note, t!("presentation_unconfirmed"));
         assert!(panel.rows[0].display.is_none());
+    }
+
+    #[test]
+    fn implicit_picture_links_the_origin_and_trigger_without_inventing_an_eof_event() {
+        let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+        let read = |end| {
+            let bytes = [&ivf[44..286], &ivf[298..end]].concat();
+            analyzer_inputs::Inputs::from_bytes("sample.av2", bytes.into(), None).unwrap()
+        };
+        let prefix = read(530);
+        let pending = project_presentation(&prefix, FrameId(4)).unwrap();
+        assert_eq!(pending.rows[0].note, t!("presentation_implicit"));
+        assert!(pending.rows[0].display.is_none());
+
+        let s = read(ivf.len());
+        let origin = project_presentation(&s, FrameId(4)).unwrap();
+        let trigger = project_presentation(&s, FrameId(6)).unwrap();
+        assert_eq!(origin.rows.len(), 1);
+        assert_eq!(trigger.rows.len(), 2);
+        assert_eq!(trigger.rows[0].action.key, trigger.rows[1].action.key);
+        let picture = origin.rows[0].picture.as_ref().unwrap().key;
+        let display = origin.rows[0].display.as_ref().unwrap().key;
+        assert_eq!(trigger.rows[1].picture.as_ref().unwrap().key, picture);
+        assert_eq!(trigger.rows[1].display.as_ref().unwrap().key, display);
+        assert_ne!(trigger.rows[0].display.as_ref().unwrap().key, display);
+        assert_eq!(
+            trigger.row_for(display).unwrap().note,
+            t!("presentation_implicit_confirmed")
+        );
+        let (mut engine, _) = WorkspaceEngine::new(vec![("sample.av2".into(), None, s)]);
+        for (key, frame) in [(picture, FrameId(4)), (display, FrameId(6))] {
+            engine.reduce(AppCommand::SelectAnalysis(key));
+            let selection = &engine.active_tab().selection;
+            assert_eq!(selection.selected_frame, Some(frame));
+            assert_eq!(selection.analysis, Some(key));
+        }
     }
 
     #[test]

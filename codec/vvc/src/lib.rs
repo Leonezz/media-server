@@ -6,7 +6,8 @@
 
 pub mod access;
 pub use access::{
-    VvcAccessUnit, VvcAccessUnitAssembler, VvcConfig, VvcRandomAccess, VvcSuffixHistory,
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcConfig, VvcRandomAccess,
+    VvcSuffixHistory,
 };
 mod errors;
 pub mod nalu;

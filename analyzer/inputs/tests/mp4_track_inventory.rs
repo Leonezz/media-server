@@ -428,6 +428,56 @@ fn av2_entry(kind: mp4_formats::boxes::Av2SampleEntryKind, record: Vec<u8>) -> S
 }
 
 #[test]
+fn av2_delayed_display_keeps_its_coded_samples_composition_time() {
+    use analyzer_inputs::presentation::PictureId;
+    use mp4_formats::boxes::{
+        Av2SampleEntryKind::Av02, CompositionOffsetBox, CttsEntries, CttsEntryV1,
+    };
+
+    let ivf = include_bytes!("svt-av2.ivf");
+    let mut entry = av2_entry(Av02, [&[0, 0][..], &ivf[46..68]].concat());
+    let SampleEntry::Av2 { visual, .. } = &mut entry else {
+        unreachable!()
+    };
+    *visual = VisualSampleEntryHeader::new(128, 96);
+    // Reuse only coded OBUs. Each sample supplies its own TU boundary.
+    let s = video_file(
+        entry,
+        &[&ivf[68..286], &ivf[300..530], &ivf[532..551]],
+        |stbl| {
+            stbl.ctts = Some(CompositionOffsetBox {
+                full_header: FullBoxHeader::new(1, 0),
+                entries: CttsEntries::V1(
+                    [0, 40, -40]
+                        .map(|sample_offset| CttsEntryV1 {
+                            sample_count: 1,
+                            sample_offset,
+                        })
+                        .into(),
+                ),
+            });
+        },
+    );
+    let graph = s.presentation();
+    assert!(graph.displays().iter().map(|event| event.target).eq([
+        Ok(PictureId(0)),
+        Ok(PictureId(2)),
+        Ok(PictureId(1))
+    ]));
+    let delayed = &graph.displays()[2];
+    let coded = graph.action(graph.pictures()[1].producer).unwrap().record;
+    let trigger = graph.action(delayed.trigger).unwrap().record;
+    assert_ne!(coded, trigger);
+    assert_eq!(s.display_time(delayed.id), s.frame_time(coded));
+    let times: Vec<_> = graph
+        .displays()
+        .iter()
+        .map(|event| s.display_time(event.id).unwrap().checked_micros().unwrap())
+        .collect();
+    assert_eq!(times, [0, 40_000, 80_000]);
+}
+
+#[test]
 fn av2_external_parameter_offsets_follow_cancelled_global_metadata() {
     use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
     use mp4_formats::boxes::Av2SampleEntryKind::Av02;

@@ -30,6 +30,34 @@ fn nal(kind: VvcNaluType, payload: &'static [u8]) -> VvcNalUnit {
 }
 
 #[test]
+fn parameter_history_follows_only_the_committed_assembler_branch() {
+    let nals = vtm();
+    let read = |assembler: &mut VvcAccessUnitAssembler<usize>, range: std::ops::Range<usize>| {
+        for i in range {
+            assert!(assembler.push(nals[i].clone(), i).unwrap().is_none());
+        }
+        assembler.finish().unwrap().unwrap()
+    };
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let first = read(&mut assembler, 0..7);
+    let fork = read(&mut assembler.clone(), 7..10);
+    let second = read(&mut assembler, 7..10);
+    let third = read(&mut assembler, 10..13).without_sources();
+    assert_eq!(second, fork);
+    assert!(fork.follows(&first.position()));
+    assert!(second.follows(&first.position()));
+    assert!(third.follows(&second.position()));
+    assert!(!third.follows(&fork.position()));
+    assert!(!third.follows(&first.position()));
+    let mut fresh = VvcAccessUnitAssembler::with_config(first.config().clone());
+    let independent = read(&mut fresh, 7..10);
+    assert_eq!(independent, second);
+    assert!(!independent.follows(&first.position()));
+    assembler.reset();
+    assert!(!read(&mut assembler, 0..7).follows(&third.position()));
+}
+
+#[test]
 fn vtm_access_units_keep_original_nal_ranges_and_commit_only_complete_pictures() {
     let stream = VvcAnnexB::decode_exact(Bytes::from_static(VTM)).unwrap();
     let mut assembler = VvcAccessUnitAssembler::default();

@@ -8,6 +8,7 @@ use crate::{
     VvcApsType, VvcAudPicType, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit,
     VvcNaluHeader, VvcNaluType, VvcSyntax, annexb::MAX_ANNEX_B_UNITS,
 };
+use std::sync::Arc;
 use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspectWith};
 
 const MAX_AU_BYTES: usize = 64 * 1024 * 1024;
@@ -105,13 +106,29 @@ impl Picture {
     }
 }
 
+/// Identity of a committed picture in a parameter-set history. Keeps no
+/// media, configuration or chain of earlier pictures alive.
+#[derive(Clone, Debug)]
+pub struct VvcAssemblyPosition(Arc<()>);
+
 /// A whole single-layer picture, ordered non-VCL NALs and caller-owned
 /// source tags. Only the assembler can construct an access unit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct VvcAccessUnit<T = ()> {
     units: Vec<(VvcNalUnit, T)>,
     picture: Picture,
+    previous: Option<VvcAssemblyPosition>,
+    position: VvcAssemblyPosition,
 }
+
+// Assembly provenance is local to a reader. Identical bitstreams and tags
+// compare equally even when assembled by independent readers.
+impl<T: PartialEq> PartialEq for VvcAccessUnit<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.units == other.units && self.picture == other.picture
+    }
+}
+impl<T: Eq> Eq for VvcAccessUnit<T> {}
 
 impl VvcAccessUnit<()> {
     /// Validate one externally delimited picture. An embedded second picture
@@ -147,7 +164,20 @@ impl<T> VvcAccessUnit<T> {
         VvcAccessUnit {
             units: self.units.into_iter().map(|(n, _)| (n, ())).collect(),
             picture: self.picture,
+            previous: self.previous,
+            position: self.position,
         }
+    }
+    pub fn position(&self) -> VvcAssemblyPosition {
+        self.position.clone()
+    }
+    /// True only for adjacent commits of the same assembler, including
+    /// transactional clones. Seeding a fresh assembler from an identical
+    /// configuration cannot restore physical parameter-set origins.
+    pub fn follows(&self, previous: &VvcAssemblyPosition) -> bool {
+        self.previous
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(&p.0, &previous.0))
     }
     pub fn config(&self) -> &VvcConfig {
         &self.picture.config
@@ -266,7 +296,10 @@ impl<T> VvcAccessUnit<T> {
     /// Includes the backing arrays, payloads and configuration. Generic
     /// source tags count inline within the array, excluding external owners.
     pub fn retained_heap_bytes(&self) -> usize {
-        allocation(&self.units)
+        // Two reference counts per live identity. Charge shared allocations
+        // in full, as for the immutable configuration snapshot.
+        (1 + usize::from(self.previous.is_some())) * 2 * size_of::<usize>()
+            + allocation(&self.units)
             + self
                 .units
                 .iter()
@@ -302,6 +335,7 @@ enum Sequence {
 #[derive(Clone)]
 pub struct VvcAccessUnitAssembler<T = ()> {
     sets: ParameterSets,
+    last: Option<VvcAssemblyPosition>,
     sequence: Sequence,
     units: Vec<(VvcNalUnit, T)>,
     bytes: usize,
@@ -313,6 +347,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
     fn default() -> Self {
         Self {
             sets: ParameterSets::default(),
+            last: None,
             sequence: Sequence::Start,
             units: Vec::new(),
             bytes: 0,
@@ -390,7 +425,13 @@ impl<T> VvcAccessUnitAssembler<T> {
         self.bytes = 0;
         self.standalone = None;
         self.sets.next_picture();
-        Ok(Some(VvcAccessUnit { units, picture }))
+        let position = VvcAssemblyPosition(Arc::new(()));
+        Ok(Some(VvcAccessUnit {
+            units,
+            picture,
+            previous: self.last.replace(position.clone()),
+            position,
+        }))
     }
 
     fn push_inner(

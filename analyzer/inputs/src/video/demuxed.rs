@@ -9,16 +9,57 @@ use codec_common::{
     errors::CodecCommonResult,
     video::{VideoFrameInfo, VideoFrameUnit},
 };
+use codec_vvc::{VvcAccessUnit, VvcAssemblyPosition, VvcConfig};
 use wire_codec::{ByteReader, WireDecode, WireEncode};
 
 use super::*;
-use crate::ingest::IngestDraft;
+use crate::ingest::{IngestDraft, elementary::VvcOrigins};
 
 #[derive(Debug, Default)]
 pub struct DemuxedVideo {
     reader: Track,
     invalid_config: bool,
     gop: u32,
+    vvc: Option<VvcHistory>,
+}
+
+#[derive(Debug)]
+struct VvcHistory {
+    position: VvcAssemblyPosition,
+    origins: VvcOrigins,
+    binding: VvcBinding,
+}
+
+#[derive(Debug)]
+enum VvcBinding {
+    Active(VvcConfig),
+    Announced(VvcConfig),
+}
+
+impl VvcHistory {
+    // The RTP adapter announces a changed snapshot immediately before its
+    // picture. A repeated declaration or a second update without that picture
+    // starts a new binding. No declaration supplies physical NAL positions.
+    fn announce(self, next: &VvcConfig) -> Option<Self> {
+        match &self.binding {
+            VvcBinding::Active(old) if old != next => Some(Self {
+                binding: VvcBinding::Announced(next.clone()),
+                ..self
+            }),
+            _ => None,
+        }
+    }
+
+    fn into_origins(self, unit: &VvcAccessUnit) -> Option<VvcOrigins> {
+        // Equal bytes can be supplied again by SDP after a transport gap.
+        // Only the assembler knows whether its parameter history continued.
+        if !unit.follows(&self.position)
+            || matches!(self.binding, VvcBinding::Announced(ref cfg) if cfg != unit.config())
+        {
+            return None;
+        }
+        Some(self.origins)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -152,6 +193,7 @@ impl DemuxedVideo {
     ) -> VideoRecord {
         let codec = input.codec(draft);
         let binding = draft.container_configs.video.get(&codec);
+        let first = draft.sub_units.len();
         let mut configuration = None;
         let mut units = Vec::new();
         let mut range = 0..0;
@@ -288,6 +330,36 @@ impl DemuxedVideo {
                 }
             }
         };
+        let previous = self.vvc.take();
+        if let VideoInput::Configuration(VideoConfig::Vvc(next)) = input
+            && !result.damaged
+        {
+            self.vvc = previous.and_then(|history| history.announce(next));
+        } else if let VideoInput::Sample(_, VideoFrameUnit::Vvc { unit }) = input
+            && codec == crate::codecs::VVC
+            && !result.damaged
+            && !self.invalid_config
+        {
+            let group = first..draft.sub_units.len();
+            let assembly = &mut draft.container_configs.video_assembly;
+            if units.len() != unit.units().len()
+                || units.len() != group.len()
+                || assembly.attach_vvc(&draft.sub_units, group, unit).is_none()
+            {
+                result.damaged = true;
+                self.reader.invalidate();
+            } else {
+                let mut origins = previous
+                    .and_then(|history| history.into_origins(unit))
+                    .unwrap_or_default();
+                assembly.bind_vvc_origins(&mut origins, unit, |i| units[i]);
+                self.vvc = Some(VvcHistory {
+                    position: unit.position(),
+                    origins,
+                    binding: VvcBinding::Active(unit.config().clone()),
+                });
+            }
+        }
         if result.kind == FrameKind::VideoKey {
             if self.invalid_config || result.damaged {
                 result.kind = FrameKind::VideoDelta;

@@ -36,10 +36,15 @@ impl Av2FrameConfig {
     pub fn multi_frame_offset(&self) -> Option<usize> {
         self.multi_frame.as_ref().map(|p| p.offset)
     }
+
+    pub(super) fn same_sequence(&self, other: &Self) -> bool {
+        same_parameter(&self.sequence, &other.sequence)
+    }
+
     /// Compare OBU headers and payloads. The Annex B length is framing and
     /// can have multiple equivalent LEB128 encodings (§4.11.6).
     pub fn same_decoder_config(&self, other: &Self) -> bool {
-        same_parameter(&self.sequence, &other.sequence)
+        self.same_sequence(other)
             && match (&self.multi_frame, &other.multi_frame) {
                 (Some(a), Some(b)) => same_parameter(a, b),
                 (None, None) => true,

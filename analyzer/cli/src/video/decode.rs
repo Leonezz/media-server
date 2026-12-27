@@ -22,6 +22,18 @@ pub(crate) fn decode(
         let action = graph
             .action(id)
             .ok_or(ProbeError::Unavailable("unknown decode action"))?;
+        // The preview API can only select one display per action.
+        // Do not fall through to a different picture from the same trigger.
+        if let Some(picture) = target.picture
+            && graph
+                .picture(picture)
+                .is_some_and(|p| p.output == PictureOutput::Implicit)
+            && graph.first_display_for_picture(picture).is_some()
+        {
+            return Err(ProbeError::Unavailable(
+                "implicit display is indexed without preview support, use query displays",
+            ));
+        }
         if action.display.is_none() {
             let hidden = matches!(action.kind, ActionKind::Reconstruct(id)
                 if graph.picture(id).is_some_and(|p| p.output == PictureOutput::Hidden));

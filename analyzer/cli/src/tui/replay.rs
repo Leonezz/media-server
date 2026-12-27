@@ -345,7 +345,13 @@ fn video(input: &Replay<'_>) -> Result<Step> {
         .action(action)
         .filter(|a| a.record == frame_id)
         .ok_or(stale)?;
-    if let Some(display) = target.display {
+    // A trigger can present several pictures. Its primary display is only
+    // the default when the user did not select a specific occurrence.
+    let display = match entity {
+        Some(AnalysisEntity::Display(id)) => Some(id),
+        _ => target.display,
+    };
+    if let Some(display) = display {
         if graph.display(display).ok_or(stale)?.target.is_err() {
             return Ok(Step::row("query.displays", display.0)
                 .note("No resolved picture. Replays the indexed display event."));
@@ -370,6 +376,9 @@ fn video(input: &Replay<'_>) -> Result<Step> {
         let note = match graph.picture(picture).ok_or(stale)?.output {
             PictureOutput::Hidden => {
                 "This picture is hidden. Replays its reconstruction index without a preview."
+            }
+            PictureOutput::Implicit if graph.first_display_for_picture(picture).is_some() => {
+                "Implicit output is indexed. Replays the selected picture without a preview."
             }
             PictureOutput::Implicit => {
                 "Implicit output. No display event has been confirmed for this picture."

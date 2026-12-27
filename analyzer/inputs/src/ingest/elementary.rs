@@ -3,7 +3,10 @@
 use std::{ops::Range, sync::Arc};
 
 use codec_av2::{
-    assembly::{Av2Output, Av2RandomAccess, Av2TemporalAssembler, Av2TemporalUnit},
+    assembly::{
+        Av2ImplicitOutputs, Av2Output, Av2OutputOrder, Av2RandomAccess, Av2TemporalAssembler,
+        Av2TemporalUnit,
+    },
     errors::Av2CodecError,
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
 };
@@ -74,6 +77,8 @@ pub struct FrameAssembly {
 #[derive(Debug, Clone, Default)]
 pub struct AssemblyIndex {
     frames: SnapshotVec<FrameAssembly>,
+    // First coded OBU of the trigger -> first coded OBUs of earlier pictures.
+    implicit: imbl::HashMap<SubUnitId, Av2ImplicitOutputs<SubUnitId>>,
 }
 
 pub fn assemblies(session: &AnalysisSession) -> Option<&AssemblyIndex> {
@@ -198,6 +203,7 @@ impl AssemblyIndex {
         units: &SnapshotVec<SubUnit>,
         first: SubUnitId,
         tu: &Av2TemporalUnit,
+        order: &mut Av2OutputOrder<SubUnitId>,
         origin: impl Fn(usize) -> Option<SubUnitId>,
     ) -> Option<Range<usize>> {
         let start = first.0 as usize;
@@ -256,6 +262,17 @@ impl AssemblyIndex {
                     multi_frame,
                 },
             });
+        }
+        // Commit output state only after the entire TU has physical origins.
+        if self.frames.len() == begin + 1 {
+            let trigger = units[self.frames[begin].coded.start].id;
+            if let Some(outputs) = order.observe(tu, trigger)
+                && (!outputs.before.is_empty() || !outputs.after.is_empty())
+            {
+                self.implicit.insert(trigger, outputs);
+            }
+        } else {
+            order.reset();
         }
         Some(begin..self.frames.len())
     }
@@ -343,6 +360,32 @@ impl AssemblyIndex {
                 ActionKind::Unresolved(MissingDependency::MissingPayload),
                 units,
             );
+            if let Some(batch) = self.implicit.get(&record.units[assembled.coded.start].id) {
+                let resolve = |ids: &[SubUnitId]| {
+                    ids.iter()
+                        .map(|&id| {
+                            let prior = graph.action_for_unit(id)?;
+                            let ActionKind::Reconstruct(picture) = prior.kind else {
+                                return None;
+                            };
+                            (prior.track == frame.track_id
+                                && graph.picture(picture)?.output == PictureOutput::Implicit)
+                                .then_some(picture)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                };
+                if let (Some(before), Some(after)) = (resolve(&batch.before), resolve(&batch.after))
+                {
+                    graph.complete_with_implicit_outputs(
+                        action,
+                        Some(layer),
+                        output,
+                        &before,
+                        &after,
+                    );
+                    continue;
+                }
+            }
             graph.complete_with_output(action, Some(layer), output);
         }
         // A tile or slice tail can be in a different physical record. Only
@@ -680,9 +723,17 @@ fn unit_at(units: &SnapshotVec<SubUnit>, offset: usize) -> Option<SubUnitId> {
 /// The same assembler spans raw OBUs and successive IVF payloads. A physical
 /// record boundary is not a flush. Only the codec delimiter or EOF can commit.
 #[derive(Default)]
-pub(super) struct Av2Index(Av2TemporalAssembler);
+pub(super) struct Av2Index {
+    assembler: Av2TemporalAssembler,
+    order: Av2OutputOrder<SubUnitId>,
+}
 
 impl Av2Index {
+    fn reset(&mut self) {
+        self.assembler.reset();
+        self.order.reset();
+    }
+
     pub(super) fn record(
         &mut self,
         source: &ByteSource,
@@ -701,7 +752,7 @@ impl Av2Index {
                 }
             ) {
                 // The syntax reader retained a broken OBU or an unexamined tail.
-                self.0.reset();
+                self.reset();
                 continue;
             }
             let id = unit.id;
@@ -710,39 +761,43 @@ impl Av2Index {
             let obu = match Av2Obu::decode_exact(bytes) {
                 Ok(obu) => obu,
                 Err(error) => {
-                    self.0.reset();
+                    self.reset();
                     unresolved(draft, id, &error);
                     continue;
                 }
             };
-            Self::result(draft, id, self.0.push(offset, obu));
+            let result = self.assembler.push(offset, obu);
+            self.result(draft, id, result);
         }
         if damaged {
             // A truncated last payload can still begin with the delimiter
             // that completed the preceding, undamaged TU.
-            self.0.reset();
+            self.reset();
         }
         Ok(())
     }
 
     pub(super) fn finish(mut self, draft: &mut IngestDraft) {
         if let Some(id) = draft.sub_units.last().map(|u| u.id) {
-            Self::result(draft, id, self.0.finish());
+            let result = self.assembler.finish();
+            self.result(draft, id, result);
         }
         finalize(draft);
     }
 
     fn result(
+        &mut self,
         draft: &mut IngestDraft,
         trigger: SubUnitId,
         result: Result<Option<Av2TemporalUnit>, Av2CodecError>,
     ) {
         match result {
-            Ok(Some(tu)) => commit_av2(draft, tu),
+            Ok(Some(tu)) => commit_av2(draft, tu, &mut self.order),
             Ok(None) => {}
             Err(error) => {
                 // On a failed delimiter push the assembler already retained
                 // that delimiter for the next TU. Do not discard it again.
+                self.order.reset();
                 let failed = error
                     .assembly_offset()
                     .and_then(|offset| unit_at(&draft.sub_units, offset));
@@ -752,19 +807,21 @@ impl Av2Index {
     }
 }
 
-fn commit_av2(draft: &mut IngestDraft, tu: Av2TemporalUnit) {
+fn commit_av2(draft: &mut IngestDraft, tu: Av2TemporalUnit, order: &mut Av2OutputOrder<SubUnitId>) {
     let units = &draft.sub_units;
     let first = unit_at(units, tu.obus()[0].offset).expect("indexed delimiter");
     let last = units[first.0 as usize + tu.obus().len() - 1].frame_id;
     if draft.frames[last.0 as usize].is_corrupted {
+        order.reset();
         return;
     }
     let Some(added) =
         draft
             .container_configs
             .video_assembly
-            .attach_av2(units, first, &tu, |offset| unit_at(units, offset))
+            .attach_av2(units, first, &tu, order, |offset| unit_at(units, offset))
     else {
+        order.reset();
         return;
     };
     dimensions(draft, tu.display_size());
@@ -949,16 +1006,24 @@ mod tests {
             });
         }
         let mut index = AssemblyIndex::default();
+        let mut order = Av2OutputOrder::default();
         let first = SubUnitId(1);
-        assert!(index.attach_av2(&units, first, &tu, |_| None).is_none());
         assert!(
             index
-                .attach_av2(&units, first, &tu, |_| Some(first))
+                .attach_av2(&units, first, &tu, &mut order, |_| None)
+                .is_none()
+        );
+        assert!(
+            index
+                .attach_av2(&units, first, &tu, &mut order, |_| Some(first))
                 .is_none()
         );
         assert!(index.frames().is_empty());
         let origin = |offset| (offset == 500).then_some(SubUnitId(0));
-        assert_eq!(index.attach_av2(&units, first, &tu, origin), Some(0..1));
+        assert_eq!(
+            index.attach_av2(&units, first, &tu, &mut order, origin),
+            Some(0..1)
+        );
         let assembled = &index.frames()[0];
         assert_eq!(assembled.record, FrameId(1));
         assert_eq!(assembled.group, 1..2);
@@ -972,7 +1037,11 @@ mod tests {
             }
         ));
         assert!(index.for_unit(SubUnitId(0)).next().is_none());
-        assert!(index.attach_av2(&units, first, &tu, origin).is_none());
+        assert!(
+            index
+                .attach_av2(&units, first, &tu, &mut order, origin)
+                .is_none()
+        );
         assert_eq!(index.frames().len(), 1);
     }
 }
