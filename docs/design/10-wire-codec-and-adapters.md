@@ -387,22 +387,24 @@ Effect     (kind, subject, before?, after?, position)
 - `outputs` 只列本次实际产生的值或实体，可为空。`outcome` 写明这个操作成功、仍需输入、拒绝、失败、取消或结果未知，并附安全原因与适用范围。局部成功与外层失败可以并存。`effects` 只列已发生的改变，详见 8.7。
 - `Relation` 是从操作或已有结构投影的可导航关系。定义端点类型、方向、基数和限定条件，例如“此前缀限定这段载荷”“此样本使用该版本”。反查同一份引用即可，不再维护第二份选择规则。只要求用来证明结论的依赖无环，状态演进引用先前版本。
 
-**在解析代码中接入。** 先看 [AVCC 的读取代码](../../codec/h264/src/avcc.rs)。下段在已验证 `length_size` 只能取 1、2、4 的前提下执行，循环外的校验即使样本为空也不能省略。
+**在解析代码中接入。** [AVC](../../codec/h264/src/avcc.rs) 与 [HEVC](../../codec/hevc/src/hvcc.rs) 样本解析在进入循环前先验证宽度，再将允许的 1、2、4 字节映射为 `LengthPrefix`。即使样本为空也必须做这项检查。每条 NAL 只调用一次 [`ByteCursor::length_prefixed`](../../wire/src/inspect/byte_cursor.rs)。
 
 ```rust
 let nalu = c.scope_indexed(f.entry, idx, |ec| {
-    let len = match length_size {
-        1 => usize::from(ec.u8(f.nalu_length)?),
-        2 => usize::from(ec.u16_be(f.nalu_length)?),
-        _ => ec.u32_be(f.nalu_length)? as usize,
-    };
-    ec.sub_bytes(f.nalu, len, |nc| {
+    ec.length_prefixed(f.nalu_length, prefix, f.nalu, |nc| {
         NalUnit::read_nalu(nc, local.as_ref().or(sets))
     })
 })?;
 ```
 
-此处已经明确了条目序号、真实前缀和受限子游标。若把这种写法提取为 `length_prefixed` 或 `counted`，新操作应完成以下工作。
+此操作用于无符号大端前缀直接声明后续载荷字节数的语法，长度不含前缀。子解析器负责空载荷和尾随数据策略。检查时从任一端的节点 ID 调用 [`tree.length_bound(id)`](../../wire/src/inspect/tree.rs) 可找到同一次读取的前缀与载荷。批量查询遍历 `tree.length_bounds`。前缀节点的编码和值分别给出宽度和声明量，载荷节点的状态给出局部结果。
+
+- 前缀不完整时只有截断字段，未取得声明量，也没有载荷关系。
+- `PayloadProgress::ShortBy(n)` 表示载荷短缺 `n` 字节。载荷诊断范围只覆盖实际可见部分，父游标只提交了前缀。
+- `PayloadProgress::Consumed(n)` 表示子游标实际消费了 `n` 字节。即使子解析失败，父游标也已划出整段载荷。消费零字节与未进入子解析可明确区分。
+- 两个端点都被保留时才能查询关系。折叠项、预算耗尽和只选取一个端点的子树都可能缺少关系。节点 ID 限于所属树，参数给出的宽度不能证明来自某份配置。
+
+其他操作（例如按元素个数定界的 `counted`）也应遵守以下约束。
 
 1. 接收字段句柄、受检宽度或计数规则、目标作用域与子解析函数。由实际读取返回值及可选的本次实例引用。上层知道宽度来自哪份配置时，在调用边界提供绑定。
 2. 读取并校验前缀，按原有的长度、元素数和深度预算执行子解析。保留错误位置、分段行为和余量检查。前缀失败时不执行子解析，子解析失败时保留完整的前缀。

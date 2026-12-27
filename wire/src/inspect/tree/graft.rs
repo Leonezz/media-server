@@ -87,6 +87,14 @@ impl SyntaxTree {
             next += 1;
             true
         });
+        self.length_bounds.retain_mut(|bound| {
+            if let Some(remapped) = bound.remap(&ids) {
+                *bound = remapped;
+                true
+            } else {
+                false
+            }
+        });
         self.diagnostics.retain_mut(|d| {
             if d.node_id != parent
                 && let Some(id) = ids[d.node_id.index()]
@@ -231,6 +239,8 @@ impl SyntaxTree {
             }
             self.nodes.push(node);
         }
+        self.length_bounds
+            .extend(src.length_bounds.iter().filter_map(|b| b.remap(&id_map)));
         for d in plan.diagnostics(src) {
             let mut d = d.clone();
             d.node_id = id_map[d.node_id.index()].unwrap_or(parent);

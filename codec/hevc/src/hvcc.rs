@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue,
-    WireCodecError, WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, LengthPrefix, StructSchema,
+    SyntaxValue, WireCodecError, WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
 };
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -100,18 +100,17 @@ impl WireInspectWith<(u8, &HevcParameterSets)> for HvccNaluStream {
         if !(1..=4).contains(&length_size) {
             return Err(WireCodecError::InvalidData("invalid HEVC NAL length field width").into());
         }
-        let width = HevcNaluLengthSize::try_from_minus_one(length_size - 1)?;
+        let prefix = match HevcNaluLengthSize::try_from_minus_one(length_size - 1)? {
+            HevcNaluLengthSize::OneByte => LengthPrefix::U8,
+            HevcNaluLengthSize::TwoBytes => LengthPrefix::U16Be,
+            HevcNaluLengthSize::FourBytes => LengthPrefix::U32Be,
+        };
         let f = &Self::F;
         let mut nalus = Vec::new();
         // Attempt even a partial prefix so the cursor records its exact failing span.
         while c.has_remaining() {
             let nalu = c.scope_indexed(f.entry, nalus.len() as u32, |entry| {
-                let len = match width {
-                    HevcNaluLengthSize::OneByte => usize::from(entry.u8(f.nalu_length)?),
-                    HevcNaluLengthSize::TwoBytes => usize::from(entry.u16_be(f.nalu_length)?),
-                    HevcNaluLengthSize::FourBytes => entry.u32_be(f.nalu_length)? as usize,
-                };
-                entry.sub_bytes(f.nalu, len, |nc| {
+                entry.length_prefixed(f.nalu_length, prefix, f.nalu, |nc| {
                     HevcNalUnit::decode_wire_with(nc, active.as_ref())
                 })
             })?;

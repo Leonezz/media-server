@@ -7,9 +7,11 @@ use crate::{
     errors::{WireCodecError, WireCodecResult},
     inspect::{
         bit_cursor::{InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader, OwnedRbspBitReader},
+        byte_cursor::LengthPrefix,
         tree::{
             BitCoding, BitOrder, BitPos, BitSpan, ComputedSpec, FieldSpec, InspectLabel,
-            NodeStatus, ScopeTarget, SyntaxTree, SyntaxTreeBuilder, SyntaxValue,
+            LengthBound, NodeStatus, PayloadProgress, ScopeTarget, SyntaxTree, SyntaxTreeBuilder,
+            SyntaxValue,
         },
     },
 };
@@ -752,6 +754,39 @@ impl ByteCursor for InspectByteReader {
             )?;
         }
         Ok(out)
+    }
+
+    fn length_prefixed<Sc, T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        prefix: LengthPrefix,
+        scope: Sc,
+        f: F,
+    ) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut Self::Sub) -> Result<T, E>,
+    {
+        let prefix_id = self.builder.next_node_id();
+        let len = prefix.read(self, field)?;
+        let payload = self.builder.next_node_id();
+        let available = self.remaining();
+        let mut progress = None;
+        let result = self.sub_bytes(scope, len, |child| {
+            let result = f(child);
+            progress = Some(PayloadProgress::Consumed((len - child.remaining()) as u32));
+            result
+        });
+        if !self.silent {
+            self.builder.record_length_bound(LengthBound {
+                prefix: prefix_id,
+                payload,
+                progress: progress
+                    .unwrap_or_else(|| PayloadProgress::ShortBy((len - available) as u32)),
+            });
+        }
+        result
     }
 
     fn sub_bytes_with_raw<Sc, T, E, F>(
