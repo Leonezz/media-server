@@ -660,6 +660,96 @@ fn overlapping_packets_cannot_claim_the_selected_frames_gap() {
 }
 
 #[test]
+fn the_selected_gap_can_displace_only_the_overlapped_part_of_an_earlier_short_frame() {
+    let tone = tone_packet();
+    for selected in [&[0xfc][..], &[0xfc, 0x7e]] {
+        let s = enhanced(&[
+            (0, tone),
+            (20, &[0xfd, 0x7e, 0x7e]),
+            (30, selected),
+            (60, tone),
+        ]);
+        let mix = listen(&s, 3);
+        let parts: Vec<_> = mix
+            .regions()
+            .iter()
+            .map(|r| (r.frame.0, r.gap.samples.clone(), r.first_sample))
+            .collect();
+        assert_eq!(
+            parts,
+            [(2, 960..1440, 0), (3, 1440..2400, 0), (2, 2400..2880, 1440)]
+        );
+    }
+}
+
+#[test]
+fn a_selected_leading_trim_does_not_own_a_later_packets_audible_samples() {
+    let tone = tone_packet();
+    let s = padded_webm(&[
+        (0, tone, 0),
+        (20, &[0xf4], 0),
+        (30, &[0xfc], -10_000_000),
+        (32, &[0xf4, 0x7e], 0),
+        (50, tone, 0),
+    ]);
+    let mix = listen(&s, 3);
+    let parts: Vec<_> = mix
+        .regions()
+        .iter()
+        .map(|r| (r.frame.0, r.gap.samples.clone(), r.first_sample))
+        .collect();
+    assert_eq!(
+        parts,
+        [(2, 960..1440, 0), (4, 1536..1920, 0), (3, 1920..2400, 480)]
+    );
+    assert!(!mix.has_replacement(1440..1920));
+}
+
+#[test]
+fn a_second_reordered_loss_cannot_cross_an_earlier_audible_start() {
+    let tone = tone_packet();
+    let s = padded_webm(&[
+        (0, tone, 0),
+        (20, &[0xec], 0),
+        (22, &[0xec, 0x7e], -2_500_000),
+        (23, &[0xe4], 0),
+        (24, &[0xec], 0),
+        (30, tone, 0),
+    ]);
+    for selected in [1, 3, 6] {
+        let mix = listen(&s, selected);
+        let parts: Vec<_> = mix
+            .regions()
+            .iter()
+            .map(|r| (r.frame.0, r.gap.samples.clone()))
+            .collect();
+        assert_eq!(parts, [(2, 960..1176), (3, 1176..1296), (5, 1296..1392)]);
+    }
+}
+
+#[test]
+fn a_contiguous_measured_packets_explicit_trim_removes_a_longer_empty_packets_tail() {
+    let tone = tone_packet();
+    let s = padded_webm(&[
+        (0, tone, 0),
+        (20, &[0xfd], 0),
+        (30, &[0xe4, 0xff, 0xfe], 0),
+        (32, tone, -500_000),
+        (60, tone, 0),
+    ]);
+    for selected in [1, 4, 5] {
+        let mix = listen(&s, selected);
+        assert!(!mix.has_replacement(1560..1584));
+        assert_eq!(mix.synthesized_samples(1560..1584), 0);
+        assert!(
+            mix.regions()
+                .iter()
+                .all(|r| r.gap.samples.end <= 1560 || r.gap.samples.start >= 1584)
+        );
+    }
+}
+
+#[test]
 fn a_wholly_skipped_selection_blocks_an_overlapping_empty_frame() {
     use analyzer_playback::GapSource;
     let tone = tone_packet();
@@ -1107,7 +1197,7 @@ fn a_selected_missing_packet_has_priority_over_later_skipped_records() {
 #[test]
 fn the_selected_multistream_packet_owns_the_routing_of_an_overlapped_gap() {
     use analyzer_playback::AudioChannels;
-    let double = |missing_stream: usize, missing_part: usize| {
+    let double = |missing_stream: usize, missing_part: usize, gap: &[u8]| {
         // Self-delimited VBR pairs. Each stream has two 5 ms frames.
         let mut packet = Vec::new();
         let mut source = PACKETS[1];
@@ -1123,7 +1213,7 @@ fn the_selected_multistream_packet_owns_the_routing_of_an_overlapped_gap() {
             let frame = &source[header..header + n];
             let part = |index| {
                 if stream == missing_stream && index == missing_part {
-                    &[][..]
+                    gap
                 } else {
                     frame
                 }
@@ -1138,8 +1228,8 @@ fn the_selected_multistream_packet_owns_the_routing_of_an_overlapped_gap() {
         }
         packet
     };
-    let a = double(0, 1);
-    let b = double(1, 0);
+    let a = double(0, 1, &[]);
+    let b = double(1, 0, &[]);
     let mut bytes = webm_header();
     for (t, packet) in [
         (0, PACKETS[0]),
@@ -1172,33 +1262,38 @@ fn the_selected_multistream_packet_owns_the_routing_of_an_overlapped_gap() {
     let n = usize::from(partial[offset + 1]);
     partial[offset + 1] = 0;
     partial.drain(offset + 2..offset + 2 + n);
-    let mut bytes = webm_header();
-    for (t, packet) in [
-        (0, PACKETS[0]),
-        (5, a.as_slice()),
-        (10, partial.as_slice()),
-        (15, PACKETS[1]),
-    ] {
-        let mut body = vec![0x81, 0, t, 0x80];
-        body.extend_from_slice(packet);
-        bytes.extend(element(&[0xa3], &body));
+    // Stream 0 on the earlier packet may itself be short. It cannot
+    // mute the selected record's healthy pair or retain its old route.
+    let short = double(0, 1, &[0x7e]);
+    for earlier in [a.as_slice(), short.as_slice()] {
+        let mut bytes = webm_header();
+        for (t, packet) in [
+            (0, PACKETS[0]),
+            (5, earlier),
+            (10, partial.as_slice()),
+            (15, PACKETS[1]),
+        ] {
+            let mut body = vec![0x81, 0, t, 0x80];
+            body.extend_from_slice(packet);
+            bytes.extend(element(&[0xa3], &body));
+        }
+        let s = analyzer_inputs::Inputs::from_bytes("skipped.webm", bytes.into(), None).unwrap();
+        let mix = listen(&s, 3);
+        let [r] = mix.regions() else {
+            panic!("only the selected stream")
+        };
+        assert_eq!(r.frame, FrameId(3));
+        assert_eq!(r.gap.stream, 1);
+        assert_eq!(r.gap.samples, 168..408);
+        let AudioChannels::Shared(route) = &r.gap.outputs else {
+            panic!("a stereo pair")
+        };
+        assert_eq!(route.outputs(), [3, 4]);
+        assert!((168..408).any(|i| {
+            mix.replacement(i)
+                .is_some_and(|row| row[0] != 0. || row[2] != 0.)
+        }));
     }
-    let s = analyzer_inputs::Inputs::from_bytes("skipped.webm", bytes.into(), None).unwrap();
-    let mix = listen(&s, 3);
-    let [r] = mix.regions() else {
-        panic!("only the selected stream")
-    };
-    assert_eq!(r.frame, FrameId(3));
-    assert_eq!(r.gap.stream, 1);
-    assert_eq!(r.gap.samples, 168..408);
-    let AudioChannels::Shared(route) = &r.gap.outputs else {
-        panic!("a stereo pair")
-    };
-    assert_eq!(route.outputs(), [3, 4]);
-    assert!((168..408).any(|i| {
-        mix.replacement(i)
-            .is_some_and(|row| row[0] != 0. || row[2] != 0.)
-    }));
 }
 
 #[test]

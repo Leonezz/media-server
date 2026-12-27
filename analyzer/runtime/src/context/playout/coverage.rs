@@ -23,7 +23,15 @@ impl Claim {
     // later record starts inside it. Respect the measurement's choice of
     // packet on the far side of the selection.
     fn yields_to(self, new: Self, selected: FrameId, reversed: bool) -> bool {
-        if self.frame == selected || self.kind == Kind::Unavailable {
+        if self.frame == selected {
+            return false;
+        }
+        // Only audible samples compete for the selected packet. A cut
+        // does not confer ownership, even when its packet is selected.
+        if new.frame == selected && new.kind != Kind::Trimmed {
+            return true;
+        }
+        if self.kind == Kind::Unavailable {
             return false;
         }
         if self.kind == Kind::Placed && new.frame > selected {
@@ -31,7 +39,7 @@ impl Claim {
         }
         // A leading trim can reverse two audible starts. Do not move
         // an ordinary loss ahead of an already placed earlier owner.
-        !reversed || new.kind != Kind::Empty || new.frame == selected
+        !reversed || new.kind != Kind::Empty
     }
 }
 
@@ -120,8 +128,14 @@ impl Coverage {
             while let Some((&at, _)) = self.runs.range(part.clone()).next() {
                 self.runs.remove(&at);
             }
-            if self.runs.len() >= MAX_REGIONS {
+            // A leading trim clears the old tail without reserving the
+            // hole against an independent, later audible interval.
+            let clearing = claim.kind == Kind::Trimmed;
+            if self.runs.len() + usize::from(!clearing) > MAX_REGIONS {
                 return Err(AudioContextError::PlayoutLimit(claim.frame));
+            }
+            if clearing {
+                continue;
             }
             let values = if values.is_empty() {
                 Vec::new()
@@ -225,8 +239,42 @@ mod tests {
     }
 
     #[test]
+    fn only_audible_parts_of_the_selection_have_absolute_priority() {
+        let selected = FrameId(2);
+        let earlier = Claim {
+            frame: FrameId(1),
+            kind: Kind::Unavailable,
+        };
+        for kind in [Kind::Empty, Kind::Placed, Kind::Unavailable] {
+            let current = Claim {
+                frame: selected,
+                kind,
+            };
+            for reversed in [true, false] {
+                assert!(earlier.yields_to(current, selected, reversed));
+                for next in [Kind::Empty, Kind::Placed, Kind::Unavailable, Kind::Trimmed] {
+                    let later = Claim {
+                        frame: FrameId(3),
+                        kind: next,
+                    };
+                    assert!(!current.yields_to(later, selected, reversed));
+                    assert!(!earlier.yields_to(later, selected, reversed));
+                }
+                assert!(!earlier.yields_to(
+                    Claim {
+                        frame: selected,
+                        kind: Kind::Trimmed
+                    },
+                    selected,
+                    reversed
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn a_new_claim_can_own_several_disjoint_ranges_across_protected_signals() {
-        let mut coverage = Coverage::new(FrameId(4), 1);
+        let mut coverage = Coverage::new(FrameId(0), 1);
         for (n, r) in [(1, 7..9), (2, 1..3), (3, 4..6)] {
             coverage
                 .place(
@@ -244,7 +292,7 @@ mod tests {
             .place(
                 Claim {
                     frame: FrameId(4),
-                    kind: Kind::Empty,
+                    kind: Kind::Placed,
                 },
                 0..10,
                 false,

@@ -76,7 +76,9 @@ fn audible_start(offset: i64, trim: usize) -> usize {
 struct Clock {
     end: usize,
     prior_length: usize,
-    start: usize,
+    // An out-of-order packet advances the cadence but cannot make a
+    // second, still earlier loss look ordered.
+    latest_start: usize,
 }
 
 struct Placement {
@@ -283,13 +285,19 @@ impl PlayoutPlan {
             let length = packet
                 .as_ref()
                 .map_or(0, |p| p.samples.len() / p.layout.len());
+            let audible = session
+                .queries()
+                .container()
+                .and_then(|c| c.audible_samples(stamp.id, rate));
             let placement = match slot {
                 Slot::Priming => None,
                 Slot::Placed { offset, samples } => Some(Placement {
                     offset: *offset,
                     samples: samples.clone(),
                 }),
-                Slot::Skipped => self.skipped(session, &clock, *stamp, packet.as_ref()),
+                Slot::Skipped => {
+                    self.skipped(session, &clock, *stamp, packet.as_ref(), audible.clone())
+                }
             };
             let Some(placement) = placement else {
                 if packet.is_none() {
@@ -297,26 +305,30 @@ impl PlayoutPlan {
                 }
                 continue;
             };
-            let reversed = placement.samples.start < clock.start;
+            let reversed = placement.samples.start < clock.latest_start;
             // A contiguous packet can explicitly trim its leading samples.
             // Do not fill that cut with a still longer packet from before
             // the preceding one. A genuine overlap has no such clock edge.
-            if matches!(slot, Slot::Skipped)
-                && placement.offset == clock.end as i64
-                && placement.samples.start > clock.end
+            // The measured start may also be clipped by written PCM.
+            // Only the container's actual trim can cancel a prior tail.
+            if placement.offset == clock.end as i64
+                && let Some(range) = audible
+                && range.start != 0
             {
+                let trim_end =
+                    audible_start(placement.offset, range.start).min(placement.samples.start);
                 pending.coverage.place(
                     Claim {
                         frame: stamp.id,
                         kind: Kind::Trimmed,
                     },
-                    clock.end..placement.samples.start,
+                    clock.end..trim_end,
                     reversed,
                     &[],
                 )?;
             }
             clock = Clock {
-                start: placement.samples.start,
+                latest_start: clock.latest_start.max(placement.samples.start),
                 end: placement.samples.end,
                 prior_length: length,
             };
@@ -347,12 +359,9 @@ impl PlayoutPlan {
         clock: &Clock,
         stamp: Stamp,
         packet: Option<&PlayoutChunk>,
+        audible: Option<Range<usize>>,
     ) -> Option<Placement> {
         let rate = self.data.pcm.sample_rate;
-        let audible = session
-            .queries()
-            .container()
-            .and_then(|c| c.audible_samples(stamp.id, rate));
         let offset = stamp.offset(self.data.start_us, rate, clock.end, clock.prior_length);
         let position = |n| audible_start(offset, n).min(self.data.samples());
         let range = match packet {
