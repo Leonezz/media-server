@@ -425,7 +425,9 @@ function fixture(t, {
     const tracks = names.map(value => {
       const { initData, ...fields } = typeof value === 'string' ? { role: value } : value;
       const role = fields.role;
-      if (initData) initDataList.push({ id: role, type: 'inline', data: initData });
+      if (initData) initDataList.push({
+        id: role, ...(typeof initData === 'string' ? { type: 'inline', data: initData } : initData),
+      });
       return {
         name: role, packaging: 'loc', isLive: true, bitrate: 500000,
         ...(role === 'video' ? { codec: 'vp8', framerate: 30 } : { codec: 'opus', samplerate: 48000, channelConfig: '2' }),
@@ -678,6 +680,112 @@ test('LOC object-property configuration follows each new group and object-mapped
   await setImmediate();
   assert.deepEqual([...decoder.config.description], [5, 6]);
   assert.deepEqual(decoder.decoded.map(c => c.timestamp), [1, 2, 3]);
+  assert.deepEqual(calls.errors, []);
+});
+
+test('a mutable configuration cannot also be supplied in SUBSCRIBE_OK', async t => {
+  const { calls, profile, entered } = fixture(t, {
+    stall: 2, initial: [{ role: 'video', initData: { type: 'object-property', data: '0x0D' } }],
+  });
+  const opening = startMoqPlay(profile);
+  const reply = await entered.promise;
+  reply.enqueue(Uint8Array.of(4, 5, 2, 0, 13, 1, 42));
+  await assert.rejects(opening, { code: 'moqVideoConfig' });
+  assert.equal(calls.closes, 1);
+});
+
+test('an immutable configuration from SUBSCRIBE_OK cannot be replaced on an object', async t => {
+  const { calls, profile, entered, group, audioReady } = fixture(t, {
+    stall: 2, initial: [{ role: 'audio', initData: { type: 'track-property', data: '0x0F' } }],
+  });
+  const opening = startMoqPlay({ ...profile, tracks: 'audio' });
+  const reply = await entered.promise;
+  reply.enqueue(Uint8Array.of(4, 5, 2, 0, 15, 1, 42));
+  const handle = await opening;
+  t.after(handle.stop);
+  const decoder = await audioReady.promise;
+  assert.deepEqual([...decoder.config.description], [42]);
+  group(2, 1, 0, [1], [16, 1]);
+  await setImmediate();
+  group(2, 2, 0, [2], [15, 1, 43, 1, 2]);
+  await setImmediate();
+  assert.deepEqual(decoder.decoded.map(chunk => chunk.timestamp), [1]);
+  assert.deepEqual(calls.errors.map(error => error.code), ['moqAudioConfig']);
+  assert.equal(calls.closes, 1);
+});
+
+for (const [label, initData, props] of [
+  ['undeclared', undefined, [13, 1, 42, 3, 1]],
+  ['inline override', 'AQ==', [13, 1, 42, 3, 1]],
+  ['wrong role', { type: 'object-property', data: '0x0D' }, [13, 1, 42, 2, 1, 43, 1, 1]],
+  ['empty', { type: 'object-property', data: '0x0D' }, [13, 0, 3, 1]],
+]) {
+  test('selected video rejects ' + label + ' object configuration before decoding', async t => {
+    const { calls, profile, group } = fixture(t, { initial: [{ role: 'video', initData }] });
+    const decode = t.mock.method(globalThis.VideoDecoder.prototype, 'decode');
+    const handle = await startMoqPlay(profile);
+    t.after(handle.stop);
+    group(2, 1, 0, [1], props);
+    await setImmediate();
+    assert.equal(decode.mock.callCount(), 0);
+    assert.deepEqual(calls.errors.map(error => error.code), ['moqVideoConfig']);
+    assert.equal(calls.closes, 1);
+  });
+}
+
+test('failed optional audio reconfiguration discards the old decoder until a valid object config', async t => {
+  const { calls, profile, group, audioReady, videoReady } = fixture(t, {
+    initial: ['video', { role: 'audio', initData: { type: 'object-property', data: '0x0F' } }],
+  });
+  const decode = t.mock.method(globalThis.AudioDecoder.prototype, 'decode');
+  const player = await startMoqPlay({ ...profile, tracks: 'auto' });
+  t.after(player.stop);
+  const video = await videoReady.promise;
+  group(3, 1, 0, [1], [15, 1, 42, 1, 1]);
+  const old = await audioReady.promise;
+  const configure = t.mock.method(globalThis.AudioDecoder.prototype, 'configure', () => {
+    throw new DOMException('PRIVATE audio configuration', 'NotSupportedError');
+  });
+  group(3, 2, 0, [2], [15, 1, 43, 1, 2]);
+  await setImmediate();
+  configure.mock.restore();
+  group(3, 2, 1, [3], [16, 3]);
+  group(2, 1, 0, [4], [16, 4]);
+  await setImmediate();
+  assert.equal(old.state, 'closed');
+  assert.deepEqual(old.decoded.map(chunk => chunk.timestamp), [1]);
+  assert.deepEqual(video.decoded.map(chunk => chunk.timestamp), [4]);
+  group(3, 3, 0, [5], [15, 1, 42, 1, 5]);
+  await setImmediate();
+  assert.deepEqual(decode.mock.calls.map(call => call.arguments[0].timestamp), [1, 5]);
+  assert.notEqual(decode.mock.calls[1].this, old);
+  assert.deepEqual(calls.errors, []);
+  assert.equal(calls.closes, 0);
+});
+
+test('object initialization survives a bitrate update but not a change of audio format', async t => {
+  const track = { role: 'audio', codec: 'mp4a.40.2', initData: { type: 'object-property', data: '0x0F' } };
+  const { calls, profile, catalog, group, audioReady } = fixture(t, { initial: [track] });
+  const decode = t.mock.method(globalThis.AudioDecoder.prototype, 'decode');
+  const player = await startMoqPlay({ ...profile, tracks: 'audio' });
+  t.after(player.stop);
+  group(2, 1, 0, [1], [15, 2, 0x11, 0x90, 1, 1]);
+  const old = await audioReady.promise;
+  catalog([{ ...track, bitrate: 96000 }]);
+  await setImmediate();
+  group(2, 1, 1, [2], [16, 2]);
+  await setImmediate();
+  assert.deepEqual(old.decoded.map(chunk => chunk.timestamp), [1, 2]);
+
+  catalog([{ ...track, samplerate: 44100 }]);
+  await setImmediate();
+  assert.equal(old.state, 'closed');
+  group(2, 2, 0, [3], [16, 3]);
+  await setImmediate();
+  group(2, 3, 0, [4], [15, 2, 0x12, 0x10, 1, 4]);
+  await setImmediate();
+  assert.deepEqual(decode.mock.calls.map(call => call.arguments[0].timestamp), [1, 2, 4]);
+  assert.equal(decode.mock.calls[2].this.config.sampleRate, 44100);
   assert.deepEqual(calls.errors, []);
 });
 

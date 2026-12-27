@@ -104,6 +104,20 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
   let activeVideoSig = '';
   let activeAudioSig = '';
 
+  type MediaRole = Exclude<MoqTrackRole, 'catalog'>;
+  const releaseDecoder = (role: MediaRole) => {
+    const decoder = decoders[role];
+    decoders[role] = null;
+    if (decoder && decoder.state !== 'closed') decoder.close();
+    if (role === 'video') {
+      activeVideoSig = '';
+      waitingForVideoKey = true;
+    } else {
+      activeAudioSig = '';
+      nextAudioPlayTime = 0;
+    }
+  };
+
   const ensureVideoDecoder = (codec: string, initDataB64?: string) => {
     const sig = `${codec}|${initDataB64 ?? ''}`;
     if (decoders.video && decoders.video.state !== 'closed' && activeVideoSig === sig) return;
@@ -202,11 +216,13 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       decoders.audio.configure(acfg);
       activeAudioSig = sig;
     } catch (cause) {
+      // A failed configure() can leave WebCodecs configured for the old
+      // audio stream. Discard it even when playback can continue on video.
+      releaseDecoder('audio');
       if (!receiveVideo) session.fail('moqAudioConfig', cause);
     }
   };
 
-  type MediaRole = Exclude<MoqTrackRole, 'catalog'>;
   interface Binding {
     track: CatalogTrack;
     delivery: TrackDelivery;
@@ -218,16 +234,7 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
     if (!binding) return;
     binding.delivery.retire();
     bindings.delete(role);
-    const decoder = decoders[role];
-    decoders[role] = null;
-    if (decoder && decoder.state !== 'closed') decoder.close();
-    if (role === 'video') {
-      activeVideoSig = '';
-      waitingForVideoKey = true;
-    } else {
-      activeAudioSig = '';
-      nextAudioPlayTime = 0;
-    }
+    releaseDecoder(role);
   };
 
   const subscribeMedia = async (role: MediaRole, selected: CatalogTrack, optional: boolean) => {
@@ -252,22 +259,23 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
       }
       initialised = decoders[role]?.state === 'configured';
     };
+    const readInit = (scope: 'track-property' | 'object-property', properties: Properties) => {
+      try { return initProperty(track, scope, properties); }
+      catch (cause) { throw new MediaFailure(role === 'video' ? 'moqVideoConfig' : 'moqAudioConfig', { cause }); }
+    };
     const configure = (next: CatalogTrack) => {
       const changed = next.init?.data !== track.init?.data || next.init?.type !== track.init?.type ||
-        next.descriptor.codec !== track.descriptor.codec;
+        next.descriptor.codec !== track.descriptor.codec ||
+        next.descriptor.samplerate !== track.descriptor.samplerate ||
+        next.descriptor.channelConfig !== track.descriptor.channelConfig;
       track = next;
+      const data = readInit('track-property', trackProps);
       if (changed) {
         clock.reset();
         initialised = false;
+        if (track.init?.type === 'object-property') releaseDecoder(role);
       }
-      if (track.init?.type === 'object-property') return;
-      if (track.init?.type === 'track-property') {
-        const data = initProperty(track.init, trackProps);
-        if (!data) throw new MediaFailure(role === 'video' ? 'moqVideoConfig' : 'moqAudioConfig');
-        configureDecoder(bytesToBase64(data));
-      } else {
-        configureDecoder(track.init?.data);
-      }
+      if (track.init?.type !== 'object-property') configureDecoder(data ? bytesToBase64(data) : track.init?.data);
     };
     const gap = () => {
       clock.reset();
@@ -276,10 +284,8 @@ async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
     const sample = async (object: MoqObject) => {
       const payload = await msfPayload(object, trackProps, false);
       if (signal.aborted || bindings.get(role)?.configure !== configure) return;
-      if (track.init?.type === 'object-property') {
-        const bytes = initProperty(track.init, object.properties);
-        if (bytes) configureDecoder(bytesToBase64(bytes));
-      }
+      const bytes = readInit('object-property', object.properties);
+      if (bytes) configureDecoder(bytesToBase64(bytes));
       if (!initialised) return;
       const timestamp = clock.timestamp(object, trackProps, track.descriptor.codec!, payload);
       if (timestamp === null) { gap(); return; }

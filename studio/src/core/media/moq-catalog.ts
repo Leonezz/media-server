@@ -107,10 +107,19 @@ function initialization(entries: unknown): Map<string, InitSource> {
   return sources;
 }
 
-export function initProperty(source: InitSource, properties: Properties) {
-  const key = BigInt('0x' + source.data.replace(/^0x/i, ''));
-  const bytes = properties.get(key);
-  return bytes instanceof Uint8Array ? bytes : undefined;
+// MSF-02 §12.2. Only the selected role's declared source can initialize
+// the decoder. A mutable configuration need not repeat on every object.
+export function initProperty(track: CatalogTrack, scope: 'track-property' | 'object-property', properties: Properties) {
+  const video = properties.get(BigInt(LOC_PROP_VIDEO_CONFIG));
+  const audio = properties.get(BigInt(LOC_PROP_AUDIO_CONFIG));
+  if (video === undefined && audio === undefined) {
+    if (scope === 'track-property' && track.init?.type === scope) invalid();
+    return;
+  }
+  const bytes = track.mediaRole === 'video' ? video : audio;
+  if (track.init?.type !== scope || (video !== undefined && audio !== undefined) ||
+      !(bytes instanceof Uint8Array) || !bytes.length) invalid();
+  return bytes;
 }
 
 // MSF-02 §5.2.7 makes role optional. Mirror WebCodecsCodec::is_video /
