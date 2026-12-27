@@ -14,8 +14,9 @@ use super::{
 use crate::{
     VvcAccessUnit,
     decode::{
-        DecodeError, MAX_LUMA_SAMPLES, backend, check_rows, chroma_bdpcm, recovery::Rows,
-        requires_inter_mts_check, rpr::Sampler, walker_sequence,
+        CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, backend, check_rows, chroma_bdpcm,
+        may_need_chroma_proof, recovery::Rows, requires_inter_mts_check, rpr::Sampler,
+        walker_sequence,
     },
     output::VvcSliceReferences,
 };
@@ -173,6 +174,33 @@ impl Capture {
         self.inter_mts || self.deblocking.is_some() || self.map.is_ok() || resampling
     }
 
+    // The native slice dispatcher has no public leaf callback. When
+    // it was used, exclude safe cases on the actual reconstructed
+    // planes before considering the DPH fallback.
+    pub(in crate::decode) fn needs_chroma_proof<T>(
+        &self,
+        walker: &CtuWalker<'_, '_>,
+        au: &VvcAccessUnit<T>,
+        frame: &PictureBuffer,
+    ) -> std::result::Result<bool, DecodeError> {
+        if self.deblocking.is_some() || !may_need_chroma_proof(au) {
+            return Ok(false);
+        }
+        // §8.8.3.6.10 eqs. 1411–1423. Strong taps sum to eight;
+        // the weak delta is zero. Clipping around a constant sample
+        // cannot change it for any QP or tC. Check both complete
+        // planes before the first vertical edge, SAO and ALF.
+        if [&frame.cb, &frame.cr]
+            .iter()
+            .all(|p| p.samples.windows(2).all(|w| w[0] == w[1]))
+        {
+            return Ok(false);
+        }
+        let fmt = au.config().sequence().prefix.sps_chroma_format_idc;
+        let (width, height) = au.config().reference_geometry().coded_size();
+        suspect_chroma_edge(walker.motion_field(), width, height, fmt.units())
+    }
+
     pub(in crate::decode) fn decode_slice<'a>(
         &mut self,
         walker: &mut CtuWalker<'a, 'a>,
@@ -268,6 +296,53 @@ impl Capture {
         }
         Ok(first)
     }
+}
+
+// §§8.8.3.1, 8.8.3.5. In 0.0.14, only Inter and IBC write motion
+// cells. The missing BDPCM flag belongs to a single-tree Intra CU,
+// hence at least one side has no motion record. The other side must
+// not be Inter. An IBC luma block can share an independently coded
+// Intra chroma block in a local dual tree (§7.3.11.4). Residual
+// presence is irrelevant. Read the full 4×4 grid; the spatial access
+// method still enforces the final CTU's tile and WPP boundaries.
+fn suspect_chroma_edge(
+    motion: &MotionField,
+    width: u32,
+    height: u32,
+    (sx, sy): (u32, u32),
+) -> std::result::Result<bool, DecodeError> {
+    let w = motion.blocks_w as usize;
+    let h = motion.blocks_h as usize;
+    if w == 0
+        || motion.blocks_w != width.div_ceil(CELL)
+        || motion.blocks_h != height.div_ceil(CELL)
+        || w.checked_mul(h) != Some(motion.field.len())
+    {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    let x_step = (CHROMA_EDGE * sx / CELL) as usize;
+    let y_step = (CHROMA_EDGE * sy / CELL) as usize;
+    let suspect = |p: &MvField, q: &MvField| {
+        // §7.4.12.4 sets ModeTypeCondition to zero for 4:4:4.
+        // No local dual tree can hide Intra chroma under IBC there.
+        (!p.available && !q.available)
+            || (sx > 1 && p.available != q.available && !p.mode_inter && !q.mode_inter)
+    };
+    for (y, row) in motion.field.chunks_exact(w).enumerate() {
+        if (x_step..w)
+            .step_by(x_step)
+            .any(|x| suspect(&row[x - 1], &row[x]))
+        {
+            return Ok(true);
+        }
+        if y != 0 && y.is_multiple_of(y_step) {
+            let above = &motion.field[(y - 1) * w..y * w];
+            if above.iter().zip(row).any(|(p, q)| suspect(p, q)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 // OxideAV 0.0.14 returns after the inter chroma residual, without
@@ -404,6 +479,63 @@ fn motion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chroma_deblocking_checks_both_sides_on_the_component_grid() {
+        let inter = MvField {
+            mode_inter: true,
+            available: true,
+            pred_flag_l0: true,
+            ..MvField::UNAVAILABLE
+        };
+        let ibc = MvField {
+            available: true,
+            ..MvField::UNAVAILABLE
+        };
+        let mut field = MotionField::new(32, 32);
+        // The spatial view of this CTU hides its neighbours. The full
+        // picture still needs both sides of a WPP or tile boundary.
+        field.set_region(16, 16, 32, 32, 32);
+        for (p, q, suspect) in [
+            (inter, inter, false),
+            (ibc, ibc, false),
+            (MvField::UNAVAILABLE, inter, false),
+            (inter, MvField::UNAVAILABLE, false),
+            (MvField::UNAVAILABLE, ibc, true),
+            (ibc, MvField::UNAVAILABLE, true),
+            (MvField::UNAVAILABLE, MvField::UNAVAILABLE, true),
+        ] {
+            for (x, y) in [(12, 16), (16, 12)] {
+                field.field.fill(inter);
+                field.write_block(x, y, 4, 4, p);
+                field.write_block(16, 16, 4, 4, q);
+                assert_eq!(
+                    suspect_chroma_edge(&field, 32, 32, (1, 1)).unwrap(),
+                    !p.available && !q.available
+                );
+                assert_eq!(
+                    suspect_chroma_edge(&field, 32, 32, (2, 2)).unwrap(),
+                    suspect
+                );
+            }
+        }
+        for (x, y, formats) in [(4, 8, [true, false, false]), (8, 4, [true, true, false])] {
+            field.field.fill(inter);
+            field.write_block(x, y, 4, 4, MvField::UNAVAILABLE);
+            field.write_block(8, 8, 4, 4, MvField::UNAVAILABLE);
+            for (subsampling, suspect) in [(1, 1), (2, 1), (2, 2)].into_iter().zip(formats) {
+                assert_eq!(
+                    suspect_chroma_edge(&field, 32, 32, subsampling).unwrap(),
+                    suspect
+                );
+            }
+        }
+        field.field.pop();
+        assert!(matches!(
+            suspect_chroma_edge(&field, 32, 32, (2, 2)),
+            Err(DecodeError::InconsistentPicture)
+        ));
+    }
 
     #[test]
     fn inter_mts_presence_depends_on_significant_luma_groups() {

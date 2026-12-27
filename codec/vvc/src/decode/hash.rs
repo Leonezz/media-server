@@ -7,8 +7,7 @@ use oxideav_h266::{
     sei_payload::PictureHashValue,
 };
 
-use super::{Picture, Reconstruction};
-use crate::{VvcAccessUnit, VvcSyntax};
+use super::{DecodeError, Picture, Reconstruction, UNVERIFIED_BDPCM};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashMethod {
@@ -27,7 +26,7 @@ pub enum HashError {
     Components,
 }
 
-/// Hash failure is independent of whether a picture can be reconstructed.
+/// A per-method check of all coded components, including conformance padding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashCheck {
     Compared {
@@ -41,22 +40,48 @@ pub enum HashCheck {
     Invalid(HashError),
 }
 
-pub(super) fn declarations<T>(au: &VvcAccessUnit<T>) -> VvcPictureHashes {
-    au.units()
-        .iter()
-        .fold(VvcPictureHashes::default(), |hashes, (nal, _)| {
-            match nal.syntax() {
-                VvcSyntax::Sei(messages) => hashes.merge(messages.picture_hashes()),
-                _ => hashes,
-            }
-        })
+pub(super) enum PictureHashes {
+    Declared(VvcPictureHashes),
+    Verified(Box<[HashCheck]>),
 }
 
 impl Picture {
-    /// Compute only on request. Each known method is evaluated once per
-    /// traversal, irrespective of the number of identical declarations.
+    // A complete matching DPH can prove a result whose chroma edge
+    // flags are unavailable. A good method must not hide a second
+    // failed comparison, component-count error or declaration conflict.
+    pub(super) fn verify_chroma(&mut self) -> Result<(), DecodeError> {
+        let checks: Box<[_]> = self.hash_checks().collect();
+        if checks.is_empty() {
+            return Err(DecodeError::Unsupported(UNVERIFIED_BDPCM));
+        }
+        let mut verified = false;
+        for check in &checks {
+            match check {
+                HashCheck::Compared {
+                    y: true,
+                    chroma: Some([true, true]),
+                    ..
+                } => verified = true,
+                HashCheck::Unsupported { .. } => {}
+                _ => return Err(DecodeError::UnverifiedChroma(checks)),
+            }
+        }
+        if !verified {
+            return Err(DecodeError::UnverifiedChroma(checks));
+        }
+        self.hashes = PictureHashes::Verified(checks);
+        Ok(())
+    }
+
+    /// Compute on request, reusing checks required by chroma deblocking.
+    /// Each method is evaluated once per traversal, irrespective of the
+    /// number of identical declarations.
     pub fn hash_checks(&self) -> impl Iterator<Item = HashCheck> + '_ {
-        self.hashes.iter().map(|expected| match expected {
+        let (saved, hashes) = match &self.hashes {
+            PictureHashes::Declared(hashes) => (&[][..], *hashes),
+            PictureHashes::Verified(checks) => (checks.as_ref(), VvcPictureHashes::default()),
+        };
+        let deferred = hashes.iter().map(|expected| match expected {
             VvcPictureHash::Invalid => HashCheck::Invalid(HashError::Invalid),
             VvcPictureHash::Conflicting => HashCheck::Invalid(HashError::Conflicting),
             VvcPictureHash::Reserved { hash_type, .. } => HashCheck::Unsupported { hash_type },
@@ -72,7 +97,8 @@ impl Picture {
                 &v,
                 PictureHashValue::Checksum,
             ),
-        })
+        });
+        saved.iter().copied().chain(deferred)
     }
 }
 

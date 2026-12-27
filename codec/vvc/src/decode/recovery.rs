@@ -24,7 +24,7 @@ use oxideav_h266::{
 use wire_codec::ebsp::unescape_ebsp_to_rbsp;
 
 use super::{
-    DecodeError, Reconstruction, Rect, ReferenceShift, Sampling, backend, blocks::Capture,
+    DecodeError, Picture, Reconstruction, Rect, ReferenceShift, Sampling, backend, blocks::Capture,
     rpr::Sampler,
 };
 use crate::{
@@ -119,7 +119,7 @@ impl Recovery {
         batch: &VvcOutputBatch<()>,
         sampling: &Sampling,
         budget: Option<usize>,
-    ) -> Result<Reconstruction> {
+    ) -> Result<Picture> {
         // §8.3.3. All slices have the same retained set. Evict unused
         // samples before allocating the new picture. Inactive entries
         // keep their samples without becoming prediction candidates.
@@ -275,26 +275,15 @@ impl Recovery {
                 sampler.as_mut(),
             )?;
         }
+        let verify_chroma = capture.needs_chroma_proof(&walker, au, &frame)?;
         walker
             .apply_in_loop_filters_with_alf(&mut frame, &filters)
             .map_err(backend)?;
-        let frame = Arc::new(frame);
-
-        if !au.picture_header().prefix.ph_non_ref_pic_flag {
-            self.pictures.push(Stored {
-                origin: config.reference_geometry().scaling_origin(),
-                picture: ReferencePicture {
-                    poc: batch.poc,
-                    frame: Arc::clone(&frame),
-                    motion_field: Some(Arc::new(walker.motion_field_for_temporal())),
-                },
-            });
-        }
-        Ok(Reconstruction {
+        let decoded = Reconstruction {
             poc: batch.poc,
             chroma_format_idc: surface.chroma as u8,
             bit_depth: surface.depth,
-            frame,
+            frame: Arc::new(frame),
             crop: (
                 surface.crop.x as usize,
                 surface.crop.y as usize,
@@ -302,7 +291,19 @@ impl Recovery {
                 surface.crop.height as usize,
             ),
             blocks: capture.finish(),
-        })
+        };
+        let picture = Picture::checked(decoded, au, batch.poc, verify_chroma)?;
+        if !au.picture_header().prefix.ph_non_ref_pic_flag {
+            self.pictures.push(Stored {
+                origin: config.reference_geometry().scaling_origin(),
+                picture: ReferencePicture {
+                    poc: batch.poc,
+                    frame: Arc::clone(&picture.decoded.frame),
+                    motion_field: Some(Arc::new(walker.motion_field_for_temporal())),
+                },
+            });
+        }
+        Ok(picture)
     }
 }
 

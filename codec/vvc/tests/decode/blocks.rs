@@ -2,8 +2,8 @@ use super::{GDR_P, VTM, VVENC, assemble, assert_motion, native_sha256, refresh, 
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcNalUnit, VvcNaluType,
     decode::{
-        BlockMap, BlockMapError, DecodeError, Decoder, HashCheck, HashMethod, InterMotion, Mode,
-        Picture, Rect, Translation,
+        BlockMap, BlockMapError, DecodeError, Decoder, HashCheck, HashError, HashMethod,
+        InterMotion, Mode, Picture, Rect, Translation,
     },
     output::VvcReferenceSource,
 };
@@ -250,7 +250,7 @@ fn chroma_bdpcm_keeps_both_sides_of_a_single_tree_edge_unfiltered() {
 
     // Strip every DPH. The same pixels must reach both the caller
     // and the following B pictures even with no collection budget.
-    let stripped = without_suffix_sei(STREAM);
+    let stripped = without_suffix_sei_from(STREAM, 0);
     assert_eq!(stripped.len(), 6);
     for mut decoder in [Decoder::default(), Decoder::with_block_maps(0)] {
         let mut hash = Sha256::new();
@@ -270,18 +270,175 @@ fn chroma_bdpcm_keeps_both_sides_of_a_single_tree_edge_unfiltered() {
     }
 }
 
-fn without_suffix_sei(stream: &[u8]) -> Vec<VvcAccessUnit> {
+fn without_suffix_sei_from(stream: &[u8], start: usize) -> Vec<VvcAccessUnit> {
     let mut assembler = VvcAccessUnitAssembler::default();
     let mut stripped = Vec::new();
-    for au in assemble(stream) {
+    for (i, au) in assemble(stream).into_iter().enumerate() {
         for (nal, _) in au.units() {
-            if nal.header().nal_unit_type != VvcNaluType::SuffixSeiNut {
+            if i < start || nal.header().nal_unit_type != VvcNaluType::SuffixSeiNut {
                 stripped.extend(assembler.push(nal.clone(), ()).unwrap());
             }
         }
     }
     stripped.extend(assembler.finish().unwrap());
     stripped
+}
+
+// VVenC 1.14.0, same options as vvenc-bdpcm except WaveFrontSynchro=1
+// and DualITree=1. Input is synthetic checkerboards 0,0,0,flat,1,1,
+// with all planes of the flat source at 128. VTM 24.0 verifies every DPH.
+const BDPCM_WPP: &[u8] = include_bytes!("../vvenc-bdpcm-wpp.vvc");
+
+#[test]
+fn native_slice_dispatch_never_retains_an_unverified_chroma_edge() {
+    // IDR from vvenc-bdpcm's source with SAO=1. The combined backend
+    // dispatcher corrupts two Cb and four Cr samples in this single tree.
+    let sao = include_bytes!("../vvenc-bdpcm-sao.vvc");
+    for mut decoder in [
+        Decoder::default(),
+        Decoder::with_block_maps(0),
+        Decoder::with_block_maps(BUDGET),
+    ] {
+        for (stream, first_bad) in [(&sao[..], 0), (BDPCM_WPP, 4)] {
+            let units = assemble(stream);
+            for (au, (poc, sha256)) in units[..first_bad].iter().zip([
+                (
+                    3,
+                    "cae8b5e4e7ad11eb60a0519b3a3b4eb738e7fd68dea438991dfeb1188f2b800a",
+                ),
+                (
+                    1,
+                    "70779f78f2f9e14d37a23a8871e4cba6cbfb0f4c63e4baff40e2b4a1bbf5bf4a",
+                ),
+                (
+                    0,
+                    "0bb767d25c2a4afea15d28c73e041e75ebfde68eb93143c3608ac17b6ffa12dd",
+                ),
+                (
+                    2,
+                    "0bb767d25c2a4afea15d28c73e041e75ebfde68eb93143c3608ac17b6ffa12dd",
+                ),
+            ]) {
+                let pic = decoder.decode(au).unwrap().unwrap();
+                assert_eq!(pic.poc(), poc);
+                assert_eq!(native_sha256(&pic), sha256);
+                assert!(pic.hash_checks().eq([HashCheck::Compared {
+                    method: HashMethod::Md5,
+                    y: true,
+                    chroma: Some([true, true]),
+                }]));
+            }
+            // A dual-tree IDR does not protect the Intra CUs in the
+            // following WPP B slices. POC 5 differs at 4 Cb and 12 Cr
+            // samples. Preserve the comparison and invalidate its DPB.
+            assert!(matches!(
+                decoder.decode(&units[first_bad]),
+                Err(DecodeError::UnverifiedChroma(checks))
+                    if *checks == [HashCheck::Compared {
+                        method: HashMethod::Md5, y: true, chroma: Some([false, false]),
+                    }]
+            ));
+            if let Some(next) = units.get(first_bad + 1) {
+                assert!(matches!(
+                    decoder.decode(next),
+                    Err(DecodeError::MissingReference)
+                ));
+            }
+
+            // POC 1 is correct but has potential BDPCM neighbours that
+            // cannot be checked without its DPH. The dual-tree IDR
+            // remains safe to decode with no evidence or map budget.
+            // Also keep all prior hashes and drop only the DPH that
+            // would identify the wrong POC 5 samples.
+            let cases: &[(usize, usize)] = if first_bad == 0 {
+                &[(0, 0)]
+            } else {
+                &[(0, 1), (first_bad, first_bad)]
+            };
+            for &(start, risk) in cases {
+                let bare = without_suffix_sei_from(stream, start);
+                for (i, au) in bare[..risk].iter().enumerate() {
+                    let pic = decoder.decode_without_block_map(au).unwrap().unwrap();
+                    assert_eq!(pic.hash_checks().next().is_some(), i < start);
+                }
+                assert!(matches!(
+                    decoder.decode_without_block_map(&bare[risk]),
+                    Err(DecodeError::Unsupported(
+                        "unverified single-tree chroma BDPCM deblocking"
+                    ))
+                ));
+            }
+        }
+
+        // Single-tree I, WPP and BDPCM enabled, but deblocking leaves
+        // constant planes invariant. Synthetic 8-bit Y/Cb/Cr = 65/144/115.
+        let flat = assemble(include_bytes!("../vvenc-bdpcm-flat.vvc"));
+        let pic = decoder.decode(&flat[0]).unwrap().unwrap();
+        assert!(pic.hash_checks().next().is_none());
+        assert_eq!(
+            native_sha256(&pic),
+            "80cb254d326748304686a950aab6e8839ca64eb26940479e57c31c90325e964d"
+        );
+    }
+}
+
+#[test]
+fn a_matching_hash_cannot_mask_a_failed_chroma_check_in_another_method() {
+    let units = assemble(BDPCM_WPP);
+    let check = |crc: &[u8]| {
+        let mut assembler = VvcAccessUnitAssembler::default();
+        let mut pictures = Vec::new();
+        for (i, au) in units[..2].iter().enumerate() {
+            for (nal, _) in au.units() {
+                pictures.extend(assembler.push(nal.clone(), ()).unwrap());
+                if i == 1 && nal.header().nal_unit_type == VvcNaluType::SuffixSeiNut {
+                    let extra = VvcNalUnit::try_new(nal.header(), crc.to_vec().into()).unwrap();
+                    pictures.extend(assembler.push(extra, ()).unwrap());
+                }
+            }
+        }
+        pictures.extend(assembler.finish().unwrap());
+        let mut decoder = Decoder::default();
+        decoder.decode(&pictures[0]).unwrap().unwrap();
+        decoder.decode(&pictures[1])
+    };
+    let md5 = HashCheck::Compared {
+        method: HashMethod::Md5,
+        y: true,
+        chroma: Some([true, true]),
+    };
+    // A luma-only CRC does not cover this colour picture.
+    assert!(matches!(
+        check(&[0x84, 4, 1, 0x80, 0x75, 0x27, 0x80]),
+        Err(DecodeError::UnverifiedChroma(checks))
+            if *checks == [md5, HashCheck::Invalid(HashError::Components)]
+    ));
+    // Second declaration for POC 1 from the identical VVenC encode
+    // with -dph 2. Damage exactly one component at a time.
+    for damaged in [None, Some(0), Some(1), Some(2)] {
+        let mut crc = [0x84, 8, 1, 0, 0x75, 0x27, 0x34, 0xf1, 0x6c, 0xf8, 0x80];
+        if let Some(i) = damaged {
+            crc[4 + 2 * i] ^= 1;
+        }
+        let expected = [
+            md5,
+            HashCheck::Compared {
+                method: HashMethod::Crc,
+                y: damaged != Some(0),
+                chroma: Some([damaged != Some(1), damaged != Some(2)]),
+            },
+        ];
+        let decoded = check(&crc);
+        if damaged.is_some() {
+            assert!(
+                matches!(decoded, Err(DecodeError::UnverifiedChroma(checks)) if *checks == expected)
+            );
+        } else {
+            let pic = decoded.unwrap().unwrap();
+            assert!(pic.hash_checks().eq(expected));
+            assert!(pic.hash_checks().eq(expected));
+        }
+    }
 }
 
 #[test]
@@ -293,7 +450,7 @@ fn inter_mts_rejects_the_first_coded_index_without_relying_on_a_hash() {
     let stream = include_bytes!("../vtm-mts-inter.vvc");
     for (units, dph) in [
         (assemble(stream), true),
-        (without_suffix_sei(stream), false),
+        (without_suffix_sei_from(stream, 0), false),
     ] {
         assert_eq!(units.len(), 3);
         let seq = units[0].config().sequence();
@@ -581,7 +738,7 @@ fn resampled_residuals_share_the_selected_scaling_and_lmcs_sets() {
         "fd7264bb2991347f36abeefb9c50d6c4ae238e0a60b7daf6e9042226c96d8b74",
     );
     let mut decoder = Decoder::with_block_maps(0);
-    let stripped = without_suffix_sei(rpr::SCALING_LIST);
+    let stripped = without_suffix_sei_from(rpr::SCALING_LIST, 0);
     assert_eq!(stripped.len(), pictures.len());
     for ((picture, input), expected) in pictures.iter().zip(&stripped).zip([
         "0869fd92aeeed1fda913278e16b5e9315a74c99d5e0be23e16e65c56996788e2",
