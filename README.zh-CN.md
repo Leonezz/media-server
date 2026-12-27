@@ -169,7 +169,7 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 | HTTP-FLV / HTTP-fMP4 | 分发 | 拉流 | 支持 |
 | HLS / MPEG-DASH | 分发 | 拉流 | 支持 |
 
-MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC 只接受 TLS ALPN `moqt-23`。通过 HTTP/3（`h3`）使用 WebTransport 第 17 版草案时，双方必须协商可靠流重置（`RESET_STREAM_AT`），并选定 `moqt-23` 作为 WebTransport 应用协议。
+MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC 只接受 TLS ALPN `moqt-23`。通过 HTTP/3（`h3`）连接时，WebTransport 必须选定 `moqt-23` 作为应用协议。Rust 客户端使用要求可靠流重置（`RESET_STREAM_AT`）的 WebTransport 草案 17。服务端也接受明确声明草案 02 或 07 且来源获准的浏览器。
 
 在[服务端的 Studio 控制台](#yams-studio)中，可以查看 RTMP 和 RTSP 会话、生成客户端命令，通过 WHIP 推流，上传 CMAF 分片 MP4。推拉 MoQ 流需要浏览器支持上述 WebTransport 特性和相应的 WebCodecs 编码器或解码器。播放器支持 WHEP 选层，以及 HTTP-FLV、HTTP-fMP4、HLS 和 DASH 播放。
 

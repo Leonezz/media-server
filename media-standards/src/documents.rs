@@ -185,6 +185,10 @@ documents! {
         Some("https://datatracker.ietf.org/doc/draft-ietf-moq-msf/02/")),
     (LOC_05, Ietf, Draft, "draft-ietf-moq-loc", "05", "Low Overhead Media Container",
         Some("https://datatracker.ietf.org/doc/draft-ietf-moq-loc/05/")),
+    (WEBTRANSPORT_HTTP3_02, Ietf, Draft, "draft-ietf-webtrans-http3", "02", "WebTransport over HTTP/3",
+        Some("https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-02.html")),
+    (WEBTRANSPORT_HTTP3_07, Ietf, Draft, "draft-ietf-webtrans-http3", "07", "WebTransport over HTTP/3",
+        Some("https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-07.html")),
     (WEBTRANSPORT_HTTP3_17, Ietf, Draft, "draft-ietf-webtrans-http3", "17", "WebTransport over HTTP/3",
         Some("https://datatracker.ietf.org/doc/draft-ietf-webtrans-http3/17/")),
 

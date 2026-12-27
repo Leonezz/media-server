@@ -16,8 +16,8 @@ use tokio_util::bytes::Bytes;
 use wire_codec::WireFrame;
 
 use super::{
-    MoqProtoError, MoqProtoResult, MoqUnderlayKind, OutboundStreamBuffer, OutboundUniContext,
-    PendingUniOpen, QuicMoqConnectionDriver,
+    MoqProtoError, MoqProtoResult, OutboundStreamBuffer, OutboundUniContext, PendingUniOpen,
+    QuicMoqConnectionDriver,
 };
 
 #[cfg(test)]
@@ -27,17 +27,26 @@ mod tests;
 pub(super) struct ReliableResets {
     pub(super) prefixes: HashMap<StreamId, Prefix>,
     pub(super) awaiting_ack: HashSet<StreamId>,
-    pub(super) raw_fills: HashMap<StreamId, Weak<[u8]>>,
+    pub(super) fills_awaiting_header_ack: HashMap<StreamId, Weak<[u8]>>,
 }
 
 impl ReliableResets {
-    /// A raw peer need not support RESET_STREAM_AT. A plain reset drops all
+    /// Raw QUIC and older browser transports can lack RESET_STREAM_AT. A plain reset drops all
     /// unsent bytes, so let Quinn finish sending this tiny FETCH_HEADER first.
     /// Only a failed Fill takes this path. The normal write queue keeps its
     /// stream slot through acknowledgement, even after draining its chunks.
-    pub(super) fn retain_raw_fill(&mut self, id: StreamId, header: &[u8]) -> Bytes {
-        let owner = Arc::<[u8]>::from(header);
-        self.raw_fills.insert(id, Arc::downgrade(&owner));
+    pub(super) fn retain_fill_header(
+        &mut self,
+        id: StreamId,
+        transport: Option<&[u8]>,
+        header: &[u8],
+    ) -> Bytes {
+        let owner: Arc<[u8]> = match transport {
+            Some(prefix) => [prefix, header].concat().into(),
+            None => header.into(),
+        };
+        self.fills_awaiting_header_ack
+            .insert(id, Arc::downgrade(&owner));
         Bytes::from_owner(owner)
     }
 
@@ -120,7 +129,7 @@ impl QuicMoqConnectionDriver {
 
     pub(super) fn poll_resets(&mut self, now: Instant) {
         self.reliable.reap(&mut self.conn);
-        if self.close_reason.is_some() || self.reliable.raw_fills.is_empty() {
+        if self.close_reason.is_some() || self.reliable.fills_awaiting_header_ack.is_empty() {
             return;
         }
         // Quinn retains the owner supplied to write_chunks while any range
@@ -128,7 +137,7 @@ impl QuicMoqConnectionDriver {
         // releasing its bytes, so neither can be mistaken for a header ACK.
         let ready: Vec<_> = self
             .reliable
-            .raw_fills
+            .fills_awaiting_header_ack
             .iter()
             .filter(|(_, owner)| owner.strong_count() == 0)
             .map(|(&id, _)| id)
@@ -174,17 +183,15 @@ impl QuicMoqConnectionDriver {
     }
 
     pub(super) fn submit_reset(&mut self, now: Instant, id: StreamId, code: VarInt) {
-        self.reliable.raw_fills.remove(&id);
+        self.reliable.fills_awaiting_header_ack.remove(&id);
         self.send_buffers.remove(&id);
         // A late STOP_SENDING must never shorten an outstanding prefix.
         if self.reliable.awaiting_ack.contains(&id) {
             return;
         }
         let prefix = self.reliable.prefixes.remove(&id);
-        if !self.conn.peer_supports_reset_stream_at()
-            && self.underlay_kind() == Some(MoqUnderlayKind::RawQuic)
-        {
-            // MOQT §1.4 permits ordinary resets on raw QUIC. Retain the
+        if !self.conn.peer_supports_reset_stream_at() {
+            // MOQT §1.4, raw QUIC and pre-reliable-reset WT. Retain the
             // stream through the reset ACK even when no prefix is required.
             if self.conn.send_stream(id).reset(code).is_ok() {
                 self.reliable.awaiting_ack.insert(id);

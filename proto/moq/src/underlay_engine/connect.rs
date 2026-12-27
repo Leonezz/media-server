@@ -6,7 +6,7 @@ use tokio_util::bytes::BytesMut;
 
 use moq_formats::webtransport::{
     H3_FRAME_WEBTRANSPORT_BI_STREAM, H3Frame, WebTransportConnectRequest,
-    WebTransportConnectResponse,
+    WebTransportConnectResponse, WebTransportVersion,
     error_code::{
         H3_EXCESSIVE_LOAD, H3_FRAME_ERROR, H3_FRAME_UNEXPECTED, H3_MESSAGE_ERROR, H3_NO_ERROR,
         H3_REQUEST_INCOMPLETE, H3_REQUEST_REJECTED, H3_STREAM_CREATION_ERROR, WT_ALPN_ERROR,
@@ -26,6 +26,7 @@ pub(super) enum Endpoint {
     Server {
         path_prefix: String,
         browser_origins: BrowserOrigins,
+        reset_stream_at: bool,
     },
     Client(WebTransportConnectRequest),
 }
@@ -55,6 +56,8 @@ enum Phase {
 pub(super) struct Connect {
     phase: Phase,
     rx: BytesMut,
+    // A diagnostic about the response we queued, independent of session readiness.
+    pub(super) pending_status: Option<u16>,
 }
 
 impl Connect {
@@ -89,6 +92,10 @@ impl Connect {
 }
 
 impl UnderlayFramingEngine {
+    pub(crate) fn take_server_connect_status(&mut self) -> Option<u16> {
+        self.wt.as_mut()?.connect.pending_status.take()
+    }
+
     /// The driver calls this after QUIC has accepted the last pending byte,
     /// including after a writable retry. Only the server's pending successful
     /// CONNECT response can commit a session, and it commits exactly once.
@@ -122,7 +129,26 @@ impl WebTransport {
                 poll.actions
                     .push(UnderlayAction::OpenClientWtConnectBi { initial_bytes });
             }
-            Endpoint::Server { .. } => {
+            Endpoint::Server {
+                reset_stream_at, ..
+            } => {
+                if !reset_stream_at
+                    && self
+                        .control
+                        .settings
+                        .as_ref()
+                        .is_some_and(|s| s.version == WebTransportVersion::Draft17)
+                {
+                    let extension = crate::errors::QuicExtension::ResetStreamAt;
+                    self.connect.close();
+                    self.streams.discard_early();
+                    poll.failure = Some(MoqProtoError::MissingQuicExtension(extension));
+                    poll.actions.push(UnderlayAction::CloseConnection {
+                        code: moq_formats::webtransport::error_code::WT_REQUIREMENTS_NOT_MET,
+                        reason: extension.missing_reason().into(),
+                    });
+                    return Ok(());
+                }
                 if let Some(id) = self.connect.stream() {
                     self.drive_connect(id, false, poll)?;
                 }
@@ -257,6 +283,7 @@ impl WebTransport {
         let Endpoint::Server {
             path_prefix,
             browser_origins,
+            ..
         } = &self.endpoint
         else {
             return Err(invalid(
@@ -267,14 +294,16 @@ impl WebTransport {
         let Some(settings) = &self.control.settings else {
             return Ok(());
         };
-        let status = request_status(headers, path_prefix, browser_origins);
+        let status = request_status(headers, path_prefix, browser_origins, settings.version);
         let accepted = status == HTTP_OK;
-        let bytes = WebTransportConnectRequest::encode_response(
+        let bytes = WebTransportConnectResponse::encode(
             status,
             accepted.then_some(PROTOCOL),
             settings.max_field_section_size,
+            settings.version,
         )
         .map_err(|e| (H3_MESSAGE_ERROR, e))?;
+        self.connect.pending_status = Some(status);
         poll.actions.push(UnderlayAction::WriteRawQuicStream {
             stream_id: id,
             bytes,
@@ -347,7 +376,12 @@ const HTTP_BAD_REQUEST: u16 = 400;
 const HTTP_FORBIDDEN: u16 = 403;
 const HTTP_METHOD_NOT_ALLOWED: u16 = 405;
 
-fn request_status(headers: &[HeaderField], prefix: &str, origins: &BrowserOrigins) -> u16 {
+fn request_status(
+    headers: &[HeaderField],
+    prefix: &str,
+    origins: &BrowserOrigins,
+    version: WebTransportVersion,
+) -> u16 {
     let received = headers
         .iter()
         .filter(|h| h.name == "origin")
@@ -355,7 +389,7 @@ fn request_status(headers: &[HeaderField], prefix: &str, origins: &BrowserOrigin
     if !received.clone().all(valid_origin) || !origins.allows_request(received.map(str::as_bytes)) {
         return HTTP_FORBIDDEN;
     }
-    let Ok(req) = WebTransportConnectRequest::from_headers(headers) else {
+    let Ok(req) = WebTransportConnectRequest::from_headers(headers, version) else {
         return HTTP_BAD_REQUEST;
     };
     let path = req

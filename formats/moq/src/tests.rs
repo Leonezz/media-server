@@ -34,7 +34,8 @@ use crate::{
     },
     varint::{QUIC_VARINT_MAX, QuicVarInt},
     webtransport::{
-        H3Frame, WebTransportConnectRequest, decode_wt_datagram, encode_wt_datagram,
+        H3Frame, MAX_FIELD_SECTION_SIZE, WebTransportConnectRequest, WebTransportConnectResponse,
+        WebTransportVersion, decode_wt_datagram, encode_wt_datagram,
         qpack::{HeaderField, decode_qpack_headers},
     },
 };
@@ -520,14 +521,20 @@ fn test_h3_webtransport_qpack_and_huffman() {
     let Some(H3Frame::Headers(decoded_hdrs)) = H3Frame::try_decode(&mut frame_buf).unwrap() else {
         panic!("expected H3 HEADERS frame");
     };
-    let req = WebTransportConnectRequest::from_headers(&decoded_hdrs).unwrap();
+    let req = WebTransportConnectRequest::from_headers(&decoded_hdrs, WebTransportVersion::Draft17)
+        .unwrap();
     assert_eq!(req.path, "/moq");
     assert_eq!(req.available_protocols, vec!["moqt-23"]);
 
     let mut resp_buf = BytesMut::from(
-        WebTransportConnectRequest::encode_accept_response(Some("moqt-23"))
-            .unwrap()
-            .as_ref(),
+        WebTransportConnectResponse::encode(
+            200,
+            Some("moqt-23"),
+            MAX_FIELD_SECTION_SIZE,
+            WebTransportVersion::Draft17,
+        )
+        .unwrap()
+        .as_ref(),
     );
     let Some(H3Frame::Headers(resp_hdrs)) = H3Frame::try_decode(&mut resp_buf).unwrap() else {
         panic!("expected response headers");
@@ -1322,7 +1329,7 @@ fn marking_flags_retain_both_rfc_and_loc_roles() {
 
 #[test]
 fn http3_settings_and_goaway_retain_webtransport_context() {
-    let control_init = H3Frame::encode_control_stream_init();
+    let control_init = H3Frame::encode_server_control_stream_init(true);
     let settings_report = H3Frame::inspect_slice(&control_init[1..]);
     assert!(settings_report.parsed.is_ok());
     let setting_id = settings_report
@@ -1332,18 +1339,20 @@ fn http3_settings_and_goaway_retain_webtransport_context() {
     let setting_cites: Vec<_> = setting_id
         .semantics()
         .refs()
-        .map(|r| (r.citation(), r.role))
+        .map(|r| (r.spec, r.clause, r.role))
         .collect();
+    use media_standards::{
+        RFC9114, WEBTRANSPORT_HTTP3_02, WEBTRANSPORT_HTTP3_07, WEBTRANSPORT_HTTP3_17,
+    };
     assert_eq!(
         setting_cites,
         [
-            ("RFC 9114 §7.2.4".to_owned(), RefRole::Syntax),
-            ("RFC 9114 §7.2.4.1".to_owned(), RefRole::Constraint),
-            (
-                "draft-ietf-webtrans-http3 §3.1".to_owned(),
-                RefRole::Semantics
-            ),
-            ("RFC 9114 §7.1".to_owned(), RefRole::Syntax),
+            (&RFC9114, Some("7.2.4"), RefRole::Syntax),
+            (&RFC9114, Some("7.2.4.1"), RefRole::Constraint),
+            (&WEBTRANSPORT_HTTP3_17, Some("3.1"), RefRole::Semantics),
+            (&WEBTRANSPORT_HTTP3_07, Some("8.2"), RefRole::ValueTable),
+            (&WEBTRANSPORT_HTTP3_02, Some("8.2"), RefRole::ValueTable),
+            (&RFC9114, Some("7.1"), RefRole::Syntax),
         ]
     );
 

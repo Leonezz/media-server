@@ -111,7 +111,12 @@ impl QuicMoqConnectionDriver {
 
     /// Encode the mandatory WT header before consuming stream credit. The
     /// only successful path without a prefix is an established raw connection.
-    fn open_app_stream(&mut self, now: Instant, dir: Dir, header_len: usize) -> Option<StreamId> {
+    fn open_app_stream(
+        &mut self,
+        now: Instant,
+        dir: Dir,
+        header_len: usize,
+    ) -> Option<(StreamId, Option<Bytes>)> {
         let prefix = self
             .underlay
             .as_ref()
@@ -129,17 +134,38 @@ impl QuicMoqConnectionDriver {
         };
         let id = self.conn.streams().open(dir)?;
         let wt_len = prefix.as_ref().map_or(0, Bytes::len);
-        if wt_len != 0 || header_len != 0 {
+        if self.conn.peer_supports_reset_stream_at() && (wt_len != 0 || header_len != 0) {
             self.reliable
                 .prefixes
                 .insert(id, Prefix::new(wt_len, header_len));
         }
-        if let Some(prefix) = prefix {
-            // Keep the small header separate from the media buffer. The first
-            // application write flushes both in order without copying a FETCH.
-            self.send_buffers.entry(id).or_default().push(prefix, false);
-        }
-        Some(id)
+        Some((id, prefix))
+    }
+
+    fn enqueue_opening_write(
+        &mut self,
+        now: Instant,
+        id: StreamId,
+        prefix: Option<Bytes>,
+        bytes: Bytes,
+        fin: bool,
+    ) {
+        let bytes = if !fin
+            && self.delivery.fetch_request(id).is_some()
+            && !self.conn.peer_supports_reset_stream_at()
+        {
+            // Only a failed Fill has a header-only FETCH without a FIN. ACK
+            // both headers as a unit, even if the first packet is lost.
+            self.reliable
+                .retain_fill_header(id, prefix.as_deref(), &bytes)
+        } else {
+            if let Some(prefix) = prefix {
+                // Never copy a media payload just to prepend the WT header.
+                self.send_buffers.entry(id).or_default().push(prefix, false);
+            }
+            bytes
+        };
+        self.enqueue_stream_write(now, id, bytes, fin);
     }
 
     pub(super) fn try_open_queued_bi_streams(&mut self, now: Instant) {
@@ -159,7 +185,7 @@ impl QuicMoqConnectionDriver {
             }
         }
         while self.close_reason.is_none() && !self.pending_bi_opens.is_empty() {
-            let Some(id) = self.open_app_stream(now, Dir::Bi, 0) else {
+            let Some((id, prefix)) = self.open_app_stream(now, Dir::Bi, 0) else {
                 break;
             };
             let item = self.pending_bi_opens.pop_front().unwrap();
@@ -169,7 +195,7 @@ impl QuicMoqConnectionDriver {
             if let Some(moqt) = &mut self.moqt {
                 moqt.register_opened_bi_stream(item.request_id, id);
             }
-            self.enqueue_stream_write(now, id, item.initial_bytes, false);
+            self.enqueue_opening_write(now, id, prefix, item.initial_bytes, false);
         }
     }
 
@@ -197,17 +223,10 @@ impl QuicMoqConnectionDriver {
             } else {
                 0
             };
-            let Some(id) = self.open_app_stream(now, Dir::Uni, header_len) else {
+            let Some((id, prefix)) = self.open_app_stream(now, Dir::Uni, header_len) else {
                 break;
             };
-            let mut item = self.pending_uni_opens.pop_front().unwrap();
-            if !item.fin
-                && matches!(item.context, OutboundUniContext::Fetch { .. })
-                && !self.conn.peer_supports_reset_stream_at()
-                && self.underlay_kind() == Some(MoqUnderlayKind::RawQuic)
-            {
-                item.initial_bytes = self.reliable.retain_raw_fill(id, &item.initial_bytes);
-            }
+            let item = self.pending_uni_opens.pop_front().unwrap();
             let priority = match &item.context {
                 OutboundUniContext::Control => i32::MAX,
                 OutboundUniContext::Subgroup { priority, .. }
@@ -219,7 +238,7 @@ impl QuicMoqConnectionDriver {
                 moqt.note_outbound_stream(&item.context, id);
                 moqt.register_opened_uni_stream(&item.context, id);
             }
-            self.enqueue_stream_write(now, id, item.initial_bytes, item.fin);
+            self.enqueue_opening_write(now, id, prefix, item.initial_bytes, item.fin);
         }
     }
 
@@ -311,7 +330,7 @@ impl QuicMoqConnectionDriver {
         // Detach progress counters before Quinn or the send queue release
         // unsent bytes. Such releases cannot count as peer delivery.
         let retired = self.delivery.abort(id, Some(code));
-        self.reliable.raw_fills.remove(&id);
+        self.reliable.fills_awaiting_header_ack.remove(&id);
         let deferred = self.send_buffers.remove(&id).and_then(|buf| buf.reset);
         if let Some(raw) = raw {
             // Echo the peer's wire code, including non-application H3 errors.
@@ -384,7 +403,7 @@ impl QuicMoqConnectionDriver {
             Flush::ResetIncompleteFill(request_id) => {
                 // The failed Fill owns no live subgroup. Reset it only after
                 // the complete WT prefix and FETCH_HEADER reached Quinn.
-                if !self.reliable.raw_fills.contains_key(&id) {
+                if !self.reliable.fills_awaiting_header_ack.contains_key(&id) {
                     self.finish_failed_fill(now, id, request_id);
                 }
             }

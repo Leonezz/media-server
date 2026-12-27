@@ -281,6 +281,7 @@ impl WebTransport {
         self.connect.close();
         self.streams.discard_early();
         // Never expose an intermediate acceptance from a failed input batch.
+        self.connect.pending_status = None;
         poll.actions.clear();
         poll.events.clear();
         poll.malformed(code, error);
@@ -302,10 +303,12 @@ impl UnderlayFramingEngine {
     pub fn from_alpn(
         alpn: &[u8],
         expected_wt_path_prefix: impl Into<String>,
+        reset_stream_at: bool,
     ) -> MoqFormatResult<Self> {
         Self::new(alpn, MoqEndpointRole::Server, || Endpoint::Server {
             path_prefix: expected_wt_path_prefix.into(),
             browser_origins: BrowserOrigins::Any,
+            reset_stream_at,
         })
     }
 
@@ -394,10 +397,12 @@ impl UnderlayFramingEngine {
     /// datagram support. CONNECT must wait for this connection's peer SETTINGS.
     pub fn on_connection_established(&mut self) -> UnderlayPoll {
         let mut poll = UnderlayPoll::default();
-        if self.wt.is_some() {
-            let initial_bytes = match self.role {
-                MoqEndpointRole::Server => H3Frame::encode_control_stream_init(),
-                MoqEndpointRole::Client => H3Frame::encode_client_control_stream_init(),
+        if let Some(wt) = &self.wt {
+            let initial_bytes = match &wt.endpoint {
+                Endpoint::Server {
+                    reset_stream_at, ..
+                } => H3Frame::encode_server_control_stream_init(*reset_stream_at),
+                Endpoint::Client(_) => H3Frame::encode_client_control_stream_init(),
             };
             poll.actions
                 .push(UnderlayAction::OpenH3ControlUni { initial_bytes });

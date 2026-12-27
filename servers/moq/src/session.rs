@@ -272,6 +272,14 @@ impl MoqSessionTask {
         for _ in 0..16 {
             let now = Instant::now();
             let poll = self.driver.drive(now);
+            if let Some(status) = poll.server_connect_status {
+                tracing::debug!(
+                    operation = "moq.webtransport_connect",
+                    status,
+                    session = %self.bindings.session_id,
+                    "WebTransport CONNECT response queued"
+                );
+            }
 
             // HTTP/3 alone has no MOQT version. Wait for WT-Protocol selection.
             if self.bindings.obs.is_none()

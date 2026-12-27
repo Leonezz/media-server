@@ -1,4 +1,5 @@
-//! HTTP/3 Extended CONNECT and WebTransport stream/datagram framing (draft-ietf-webtrans-http3-17).
+//! HTTP/3 WebTransport framing. The native endpoints use draft-17. Browser
+//! CONNECT negotiation also recognizes the draft-02 and draft-07 signals.
 
 mod connect;
 mod protocol;
@@ -76,6 +77,19 @@ impl H3UniStreamType {
 
 /// Signal value prefixing bidirectional WebTransport streams (`0x41`).
 pub const H3_FRAME_WEBTRANSPORT_BI_STREAM: u64 = 0x41;
+
+/// The HTTP/3 WebTransport wire version is independent of the negotiated MOQT version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WebTransportVersion {
+    Draft02,
+    Draft07,
+    Draft17,
+}
+
+// draft-ietf-webtrans-http3-02 §8.2 and -07 §8.2. The server accepts one
+// session and RFC 9297 DATAGRAM, even on these browser CONNECT profiles.
+pub const H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT02: u64 = 0x2b60_3742;
+pub const H3_SETTING_WT_MAX_SESSIONS_DRAFT07: u64 = 0xc671_706a;
 
 /// Normative HTTP/3 `SETTINGS` identifiers used for WebTransport negotiation.
 pub const H3_SETTING_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
@@ -166,6 +180,8 @@ pub const fn h3_stream_error_to_wt(code: u64) -> Option<u32> {
     syntax = "7.2.4",
     constraint = "7.2.4.1",
     reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "3.1", role = semantics),
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_07, clause = "8.2", role = value_table),
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_02, clause = "8.2", role = value_table),
     doc = "HTTP/3 SETTINGS identifier varint (including WebTransport capability settings).",
     note = "HTTP/2 setting identifiers 0x02 through 0x05 are reserved in HTTP/3."
 )]
@@ -173,6 +189,8 @@ pub const fn h3_stream_error_to_wt(code: u64) -> Option<u32> {
     setting_val,
     syntax = "7.2.4",
     reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "3.1", role = semantics),
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_07, clause = "8.2", role = value_table),
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_02, clause = "8.2", role = value_table),
     doc = "HTTP/3 SETTINGS value varint paired with setting_id."
 )]
 #[wire_transient(
@@ -224,14 +242,19 @@ impl H3Frame {
         matches!(id, 0x02 | 0x06 | 0x08 | 0x09)
     }
 
-    /// The server advertises Extended CONNECT in addition to the two
-    /// settings both endpoints send for draft-17 (§§3.1 and 7.1).
-    pub fn encode_control_stream_init() -> Bytes {
-        Self::control_stream(&[
+    /// One session per connection. A server cannot offer draft-17 to a
+    /// peer that did not negotiate QUIC reliable reset (draft-17 §3.1).
+    pub fn encode_server_control_stream_init(reset_stream_at: bool) -> Bytes {
+        let mut extensions = vec![
             (H3_SETTING_ENABLE_CONNECT_PROTOCOL, 1),
             (H3_SETTING_H3_DATAGRAM, 1),
-            (H3_SETTING_WT_ENABLED, 1),
-        ])
+            (H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT02, 1),
+            (H3_SETTING_WT_MAX_SESSIONS_DRAFT07, 1),
+        ];
+        if reset_stream_at {
+            extensions.push((H3_SETTING_WT_ENABLED, 1));
+        }
+        Self::control_stream(&extensions)
     }
 
     pub fn encode_client_control_stream_init() -> Bytes {
@@ -361,6 +384,7 @@ impl WireInspect for H3Frame {
                                 H3_SETTING_ENABLE_CONNECT_PROTOCOL
                                     | H3_SETTING_H3_DATAGRAM
                                     | H3_SETTING_WT_ENABLED
+                                    | H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT02
                             ) && value > 1
                             {
                                 return Err(framing("invalid boolean HTTP/3 setting"));

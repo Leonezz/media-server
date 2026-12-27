@@ -1,4 +1,5 @@
 //! Extended CONNECT request and response semantics, draft-ietf-webtrans-http3-17 §§3.2–3.3.
+//! Browser wire versions are selected from SETTINGS before interpreting the upgrade token.
 
 use std::{fmt, net::Ipv6Addr};
 
@@ -8,14 +9,41 @@ use wire_codec::WireEncode;
 use crate::errors::MoqFormatResult;
 
 use super::{
-    H3Frame, MAX_FIELD_SECTION_SIZE, framing,
+    H3Frame, MAX_FIELD_SECTION_SIZE, WebTransportVersion, framing,
     protocol::Protocols,
     qpack::{HeaderField, check_field_section_size},
 };
 
 const UPGRADE_TOKEN: &str = "webtransport-h3";
+const LEGACY_UPGRADE_TOKEN: &str = "webtransport";
+// draft-ietf-webtrans-http3-02 §6 and -04 §6, still sent by browser implementations.
+const DRAFT02_OFFER: &str = "sec-webtransport-http3-draft02";
+const DRAFT02_ENABLED: &str = "1";
+const DRAFT_SELECTION: &str = "sec-webtransport-http3-draft";
+const DRAFT02_SELECTED: &str = "draft02";
 const AVAILABLE_PROTOCOLS: &str = "wt-available-protocols";
 const SELECTED_PROTOCOL: &str = "wt-protocol";
+
+impl WebTransportVersion {
+    const fn upgrade_token(self) -> &'static str {
+        match self {
+            Self::Draft02 | Self::Draft07 => LEGACY_UPGRADE_TOKEN,
+            Self::Draft17 => UPGRADE_TOKEN,
+        }
+    }
+
+    fn validate_draft_offer(self, offer: Option<&str>) -> MoqFormatResult<()> {
+        match (self, offer) {
+            // Chromium can send this marker alongside a draft-07 SETTINGS offer.
+            // It does not change the negotiated version or the response marker.
+            (Self::Draft02 | Self::Draft07, Some(DRAFT02_ENABLED)) => Ok(()),
+            (Self::Draft02, None) | (_, Some(_)) => {
+                Err(framing("invalid WebTransport draft offer"))
+            }
+            (_, None) => Ok(()),
+        }
+    }
+}
 
 /// An HTTP(S) host and optional decimal port, without user information.
 /// IPv6 literals require brackets and cannot be followed by an unparsed suffix.
@@ -142,7 +170,12 @@ impl fmt::Debug for WebTransportConnectRequest {
 }
 
 impl WebTransportConnectRequest {
-    pub fn from_headers(headers: &[HeaderField]) -> MoqFormatResult<Self> {
+    /// The server supplies the mutually supported wire version from HTTP/3 SETTINGS.
+    /// All versions use the same structured application protocol negotiation.
+    pub fn from_headers(
+        headers: &[HeaderField],
+        version: WebTransportVersion,
+    ) -> MoqFormatResult<Self> {
         validate_fields(headers)?;
         let mut method = None;
         let mut protocol = None;
@@ -151,6 +184,7 @@ impl WebTransportConnectRequest {
         let mut path = None;
         let mut host = None;
         let mut origin = None;
+        let mut draft_offer = None;
         let mut available_protocols = Vec::new();
 
         for field in headers {
@@ -162,20 +196,25 @@ impl WebTransportConnectRequest {
                 ":path" => singleton(&mut path, field)?,
                 "host" => singleton(&mut host, field)?,
                 "origin" => singleton(&mut origin, field)?,
+                DRAFT02_OFFER => singleton(&mut draft_offer, field)?,
                 // RFC 9651 Lists can be spread across multiple field lines.
                 AVAILABLE_PROTOCOLS => available_protocols.extend(Protocols::parse(&field.value)?),
-                name if name.starts_with(':') || name == SELECTED_PROTOCOL => {
+                name if name.starts_with(':')
+                    || matches!(name, SELECTED_PROTOCOL | DRAFT_SELECTION) =>
+                {
                     return Err(framing("unexpected WebTransport request field"));
                 }
                 _ => {}
             }
         }
 
-        if method != Some("CONNECT") || protocol != Some(UPGRADE_TOKEN) || scheme != Some("https") {
-            return Err(framing(
-                "expected HTTPS Extended CONNECT with webtransport-h3",
-            ));
+        if method != Some("CONNECT")
+            || protocol != Some(version.upgrade_token())
+            || scheme != Some("https")
+        {
+            return Err(framing("invalid WebTransport Extended CONNECT"));
         }
+        version.validate_draft_offer(draft_offer)?;
         let authority = authority
             .filter(|a| valid_authority(a))
             .ok_or_else(|| framing("missing or invalid Extended CONNECT authority"))?;
@@ -185,7 +224,10 @@ impl WebTransportConnectRequest {
         if host.is_some_and(|h| !h.eq_ignore_ascii_case(authority)) {
             return Err(framing("Host differs from Extended CONNECT authority"));
         }
-        if origin.is_some_and(|o| !valid_origin(o)) {
+        // Only the native draft-17 path supports non-browser clients without Origin.
+        if origin.map_or(version != WebTransportVersion::Draft17, |o| {
+            !valid_origin(o)
+        }) {
             return Err(framing("invalid WebTransport Origin"));
         }
         Ok(Self {
@@ -221,30 +263,6 @@ impl WebTransportConnectRequest {
         }
         encode_headers(headers, peer_max)
     }
-
-    pub fn encode_accept_response(selected_protocol: Option<&str>) -> MoqFormatResult<Bytes> {
-        Self::encode_response(200, selected_protocol, MAX_FIELD_SECTION_SIZE)
-    }
-
-    pub fn encode_response(
-        status: u16,
-        selected_protocol: Option<&str>,
-        peer_max: u64,
-    ) -> MoqFormatResult<Bytes> {
-        if !(200..=599).contains(&status) || (status >= 300 && selected_protocol.is_some()) {
-            return Err(framing(
-                "invalid WebTransport response status or protocol selection",
-            ));
-        }
-        let mut headers = vec![HeaderField::new(":status", status.to_string())];
-        if let Some(protocol) = selected_protocol {
-            headers.push(HeaderField::new(
-                SELECTED_PROTOCOL,
-                Protocols::serialize(protocol)?,
-            ));
-        }
-        encode_headers(headers, peer_max)
-    }
 }
 
 fn encode_headers(headers: Vec<HeaderField>, peer_max: u64) -> MoqFormatResult<Bytes> {
@@ -268,6 +286,30 @@ impl fmt::Debug for WebTransportConnectResponse {
 }
 
 impl WebTransportConnectResponse {
+    pub fn encode(
+        status: u16,
+        selected_protocol: Option<&str>,
+        peer_max: u64,
+        version: WebTransportVersion,
+    ) -> MoqFormatResult<Bytes> {
+        if !(200..=599).contains(&status) || (status >= 300 && selected_protocol.is_some()) {
+            return Err(framing(
+                "invalid WebTransport response status or protocol selection",
+            ));
+        }
+        let mut headers = vec![HeaderField::new(":status", status.to_string())];
+        if let Some(protocol) = selected_protocol {
+            headers.push(HeaderField::new(
+                SELECTED_PROTOCOL,
+                Protocols::serialize(protocol)?,
+            ));
+        }
+        if status < 300 && version == WebTransportVersion::Draft02 {
+            headers.push(HeaderField::new(DRAFT_SELECTION, DRAFT02_SELECTED));
+        }
+        encode_headers(headers, peer_max)
+    }
+
     pub fn from_headers(headers: &[HeaderField]) -> MoqFormatResult<Self> {
         validate_fields(headers)?;
         let mut status = None;
@@ -276,7 +318,9 @@ impl WebTransportConnectResponse {
             match field.name.as_str() {
                 ":status" => singleton(&mut status, field)?,
                 SELECTED_PROTOCOL => singleton(&mut selected, field)?,
-                name if name.starts_with(':') || name == AVAILABLE_PROTOCOLS => {
+                name if name.starts_with(':')
+                    || matches!(name, AVAILABLE_PROTOCOLS | DRAFT02_OFFER | DRAFT_SELECTION) =>
+                {
                     return Err(framing("unexpected WebTransport response field"));
                 }
                 _ => {}

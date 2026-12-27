@@ -1,13 +1,13 @@
-//! HTTP/3 critical streams and peer settings. Draft-17 uses a distinct
-//! SETTINGS_WT_ENABLED codepoint in both directions (§7.1).
+//! HTTP/3 critical streams and per-connection WebTransport negotiation.
 
 use moq_quinn_proto::{Side, StreamId};
 use tokio_util::bytes::BytesMut;
 
 use moq_formats::webtransport::{
-    H3_FRAME_WEBTRANSPORT_BI_STREAM, H3_SETTING_ENABLE_CONNECT_PROTOCOL, H3_SETTING_H3_DATAGRAM,
-    H3_SETTING_MAX_FIELD_SECTION_SIZE, H3_SETTING_WT_ENABLED, H3Frame, H3UniStreamType,
-    MAX_FIELD_SECTION_SIZE,
+    H3_FRAME_WEBTRANSPORT_BI_STREAM, H3_SETTING_ENABLE_CONNECT_PROTOCOL,
+    H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT02, H3_SETTING_H3_DATAGRAM,
+    H3_SETTING_MAX_FIELD_SECTION_SIZE, H3_SETTING_WT_ENABLED, H3_SETTING_WT_MAX_SESSIONS_DRAFT07,
+    H3Frame, H3UniStreamType, MAX_FIELD_SECTION_SIZE, WebTransportVersion,
     error_code::{
         H3_CLOSED_CRITICAL_STREAM, H3_EXCESSIVE_LOAD, H3_FRAME_ERROR, H3_FRAME_UNEXPECTED,
         H3_ID_ERROR, H3_MISSING_SETTINGS, H3_REQUEST_REJECTED, H3_SETTINGS_ERROR,
@@ -29,6 +29,7 @@ pub(super) struct PeerControl {
 }
 
 pub(super) struct PeerSettings {
+    pub(super) version: WebTransportVersion,
     pub(super) max_field_section_size: u64,
 }
 
@@ -48,11 +49,30 @@ impl PeerSettings {
             )),
         };
         require(H3_SETTING_H3_DATAGRAM)?;
-        require(H3_SETTING_WT_ENABLED)?;
-        if local == Side::Client {
-            require(H3_SETTING_ENABLE_CONNECT_PROTOCOL)?;
-        }
+        // §7.1 selects the highest common version. The Rust client only
+        // speaks -17. An explicit -17 offer commits the peer to its rules,
+        // even when it also advertises a browser profile.
+        let version = if local == Side::Client || setting(H3_SETTING_WT_ENABLED) == Some(1) {
+            require(H3_SETTING_WT_ENABLED)?;
+            if local == Side::Client {
+                require(H3_SETTING_ENABLE_CONNECT_PROTOCOL)?;
+            }
+            WebTransportVersion::Draft17
+        } else if setting(H3_SETTING_WT_MAX_SESSIONS_DRAFT07).is_some_and(|n| n > 0) {
+            WebTransportVersion::Draft07
+        } else if setting(H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT02) == Some(1) {
+            WebTransportVersion::Draft02
+        } else {
+            return Err((
+                WT_REQUIREMENTS_NOT_MET,
+                MoqFormatError::RequiredWebTransportSetting {
+                    id: H3_SETTING_WT_ENABLED,
+                    advertised: setting(H3_SETTING_WT_ENABLED).is_some(),
+                },
+            ));
+        };
         Ok(Self {
+            version,
             max_field_section_size: setting(H3_SETTING_MAX_FIELD_SECTION_SIZE)
                 .unwrap_or(MAX_FIELD_SECTION_SIZE),
         })

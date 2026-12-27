@@ -18,6 +18,9 @@ fn control_stream_settings_have_the_published_draft17_codepoint() {
     // Independent QUIC varints. 16384 and WT_ENABLED each use four octets.
     let common = [1, 0, 6, 0x80, 0, 0x40, 0, 7, 0];
     let datagrams_and_wt = [0x33, 1, 0xa0, 0xb8, 0x93, 0x3b, 1];
+    let browser = [
+        8, 1, 0x33, 1, 0xab, 0x60, 0x37, 0x42, 1, 0xc0, 0, 0, 0, 0xc6, 0x71, 0x70, 0x6a, 1,
+    ];
     for (init, extensions) in [
         (H3Frame::encode_http3_control_stream_init(), vec![]),
         (
@@ -25,8 +28,12 @@ fn control_stream_settings_have_the_published_draft17_codepoint() {
             datagrams_and_wt.to_vec(),
         ),
         (
-            H3Frame::encode_control_stream_init(),
-            [&[8, 1][..], &datagrams_and_wt].concat(),
+            H3Frame::encode_server_control_stream_init(true),
+            [&browser[..], &datagrams_and_wt[2..]].concat(),
+        ),
+        (
+            H3Frame::encode_server_control_stream_init(false),
+            browser.to_vec(),
         ),
     ] {
         let size = (common.len() + extensions.len()) as u8;
@@ -59,6 +66,7 @@ fn rejects_bad_settings_and_frame_lengths_before_reserving() {
         &[4, 2, 8, 2],
         &[4, 2, 0x33, 3],
         &[4, 5, 0xa0, 0xb8, 0x93, 0x3b, 2],
+        &[4, 5, 0xab, 0x60, 0x37, 0x42, 2],
         &[4, 1, 1],
         &[7, 2, 0, 0], // GOAWAY with a suffix
     ] {
@@ -74,7 +82,8 @@ fn rejects_bad_settings_and_frame_lengths_before_reserving() {
 #[test]
 fn extended_connect_roundtrips_only_modern_headers() {
     let headers = request_headers();
-    let request = WebTransportConnectRequest::from_headers(&headers).unwrap();
+    let request =
+        WebTransportConnectRequest::from_headers(&headers, WebTransportVersion::Draft17).unwrap();
     let wire = request.encode_request().unwrap();
     let inspect = H3Frame::inspect_bytes(wire.clone());
     assert_eq!(inspect.parsed.unwrap(), H3Frame::Headers(headers.clone()));
@@ -90,7 +99,13 @@ fn extended_connect_roundtrips_only_modern_headers() {
         );
         assert!(partial.is_empty());
     }
-    let accepted = WebTransportConnectRequest::encode_accept_response(Some("moqt-23")).unwrap();
+    let accepted = WebTransportConnectResponse::encode(
+        200,
+        Some("moqt-23"),
+        MAX_FIELD_SECTION_SIZE,
+        WebTransportVersion::Draft17,
+    )
+    .unwrap();
     assert_eq!(
         H3Frame::decode_exact(accepted).unwrap(),
         H3Frame::Headers(vec![
@@ -99,8 +114,95 @@ fn extended_connect_roundtrips_only_modern_headers() {
         ])
     );
     assert!(request.encode_request_with_limit(2).is_err());
-    assert!(WebTransportConnectRequest::encode_response(200, Some("moqt-23"), 2).is_err());
-    assert!(WebTransportConnectRequest::encode_response(403, Some("moqt-23"), 500).is_err());
+    assert!(
+        WebTransportConnectResponse::encode(200, Some("moqt-23"), 2, WebTransportVersion::Draft17)
+            .is_err()
+    );
+    assert!(
+        WebTransportConnectResponse::encode(
+            403,
+            Some("moqt-23"),
+            500,
+            WebTransportVersion::Draft17
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn browser_connect_binds_upgrade_and_draft_marker_to_peer_settings() {
+    use WebTransportVersion::*;
+    let mut headers = request_headers();
+    headers[1].value = "webtransport".into();
+    headers.push(HeaderField::new("origin", "http://127.0.0.1:8000"));
+    let marker = HeaderField::new("sec-webtransport-http3-draft02", "1");
+    let parse = WebTransportConnectRequest::from_headers;
+
+    assert!(parse(&headers, Draft02).is_err());
+    assert!(parse(&headers, Draft07).is_ok());
+    assert!(parse(&headers, Draft17).is_err());
+    headers.push(marker.clone());
+    for version in [Draft02, Draft07] {
+        let request = parse(&headers, version).unwrap();
+        assert_eq!(request.available_protocols, ["moqt-23"]);
+        for (name, value) in [
+            ("origin", "null"),
+            ("sec-webtransport-http3-draft02", "0"),
+            ("sec-webtransport-http3-draft02", "01"),
+            ("wt-available-protocols", "moqt-23"),
+        ] {
+            let mut invalid = headers.clone();
+            invalid.iter_mut().find(|h| h.name == name).unwrap().value = value.into();
+            assert!(parse(&invalid, version).is_err());
+        }
+        let mut missing = headers.clone();
+        missing.retain(|h| h.name != "origin");
+        assert!(parse(&missing, version).is_err());
+        for field in [
+            marker.clone(),
+            HeaderField::new("sec-webtransport-http3-draft", "draft02"),
+        ] {
+            let mut invalid = headers.clone();
+            invalid.push(field);
+            assert!(parse(&invalid, version).is_err());
+        }
+    }
+    headers[1].value = "webtransport-h3".into();
+    for version in [Draft02, Draft07, Draft17] {
+        assert!(parse(&headers, version).is_err());
+    }
+}
+
+#[test]
+fn only_successful_draft02_responses_select_the_legacy_wire_version() {
+    use WebTransportVersion::*;
+    let encode = WebTransportConnectResponse::encode;
+    let status = HeaderField::new(":status", "200");
+    let protocol = HeaderField::new("wt-protocol", r#""moqt-23""#);
+    let marker = HeaderField::new("sec-webtransport-http3-draft", "draft02");
+    for version in [Draft02, Draft07, Draft17] {
+        let bytes = encode(200, Some("moqt-23"), MAX_FIELD_SECTION_SIZE, version).unwrap();
+        let mut expected = vec![status.clone(), protocol.clone()];
+        if version == Draft02 {
+            expected.push(marker.clone());
+        }
+        assert_eq!(
+            H3Frame::decode_exact(bytes).unwrap(),
+            H3Frame::Headers(expected)
+        );
+        let rejected = encode(403, None, MAX_FIELD_SECTION_SIZE, version).unwrap();
+        assert_eq!(
+            H3Frame::decode_exact(rejected).unwrap(),
+            H3Frame::Headers(vec![HeaderField::new(":status", "403")])
+        );
+    }
+    // RFC 9114 §4.2.2 counts 32 bytes per field in addition to its name and value.
+    let limit = [&status, &protocol, &marker]
+        .map(|field| (32 + field.name.len() + field.value.len()) as u64)
+        .into_iter()
+        .sum::<u64>();
+    assert!(encode(200, Some("moqt-23"), limit, Draft02).is_ok());
+    assert!(encode(200, Some("moqt-23"), limit - 1, Draft02).is_err());
 }
 
 #[test]
@@ -108,10 +210,16 @@ fn malformed_connect_pseudo_headers_and_origins_are_never_defaulted() {
     for idx in 0..5 {
         let mut missing = request_headers();
         missing.remove(idx);
-        assert!(WebTransportConnectRequest::from_headers(&missing).is_err());
+        assert!(
+            WebTransportConnectRequest::from_headers(&missing, WebTransportVersion::Draft17)
+                .is_err()
+        );
         let mut duplicate = request_headers();
         duplicate.insert(idx, duplicate[idx].clone());
-        assert!(WebTransportConnectRequest::from_headers(&duplicate).is_err());
+        assert!(
+            WebTransportConnectRequest::from_headers(&duplicate, WebTransportVersion::Draft17)
+                .is_err()
+        );
     }
     for (index, value) in [
         (0, "GET"),
@@ -131,7 +239,8 @@ fn malformed_connect_pseudo_headers_and_origins_are_never_defaulted() {
         let mut fields = request_headers();
         fields[index].value = value.into();
         assert!(
-            WebTransportConnectRequest::from_headers(&fields).is_err(),
+            WebTransportConnectRequest::from_headers(&fields, WebTransportVersion::Draft17)
+                .is_err(),
             "{index}"
         );
     }
@@ -150,7 +259,10 @@ fn malformed_connect_pseudo_headers_and_origins_are_never_defaulted() {
     ] {
         let mut fields = request_headers();
         fields.push(HeaderField::new(name, value));
-        assert!(WebTransportConnectRequest::from_headers(&fields).is_err());
+        assert!(
+            WebTransportConnectRequest::from_headers(&fields, WebTransportVersion::Draft17)
+                .is_err()
+        );
     }
     assert!(valid_origin("https://[2001:db8::1]:443"));
     assert!(valid_origin("http://localhost:8080"));
@@ -164,7 +276,8 @@ fn structured_protocols_preserve_exact_strings_and_ignore_only_valid_parameters(
     let mut fields = request_headers();
     fields[5].value = line.into();
     fields.push(HeaderField::new("wt-available-protocols", r#""q\"\\uote""#));
-    let request = WebTransportConnectRequest::from_headers(&fields).unwrap();
+    let request =
+        WebTransportConnectRequest::from_headers(&fields, WebTransportVersion::Draft17).unwrap();
     assert_eq!(
         request.available_protocols,
         ["other,protocol", "moqt-23", "q\"\\uote"]
@@ -175,7 +288,7 @@ fn structured_protocols_preserve_exact_strings_and_ignore_only_valid_parameters(
         panic!("missing HEADERS");
     };
     assert_eq!(
-        WebTransportConnectRequest::from_headers(&roundtrip).unwrap(),
+        WebTransportConnectRequest::from_headers(&roundtrip, WebTransportVersion::Draft17).unwrap(),
         request
     );
     let parsed = protocol::Protocols::inspect_text(line);
@@ -224,7 +337,8 @@ fn malformed_structured_fields_do_not_salvage_a_recognized_member() {
         let mut fields = request_headers();
         fields[5].value = bad.into();
         assert!(
-            WebTransportConnectRequest::from_headers(&fields).is_err(),
+            WebTransportConnectRequest::from_headers(&fields, WebTransportVersion::Draft17)
+                .is_err(),
             "{bad}"
         );
         let response = [
@@ -251,6 +365,68 @@ fn malformed_structured_fields_do_not_salvage_a_recognized_member() {
     ] {
         assert!(WebTransportConnectResponse::from_headers(&invalid).is_err());
     }
+}
+
+#[test]
+fn browser_connect_decodes_static_references_and_huffman_fields() {
+    // Independent pylsqpack 1.2.1, dynamic capacity zero. The Origin name uses
+    // static index 90, both the protocol list name and value use HPACK Huffman.
+    const WIRE: &[u8] = &[
+        0x01, 0x40, 0x6e, 0x00, 0x00, 0xd7, 0xcf, 0x50, 0x8a, 0x08, 0x9d, 0x5c, 0x0b, 0x81, 0x70,
+        0xdc, 0x69, 0xa6, 0x99, 0x51, 0x83, 0x62, 0x93, 0xf6, 0x2f, 0x00, 0xb9, 0x5d, 0x87, 0x49,
+        0xc8, 0x7a, 0x3f, 0x89, 0xf0, 0x58, 0xd3, 0x60, 0xea, 0x45, 0x67, 0xb1, 0x3f, 0x2f, 0x0e,
+        0x41, 0x48, 0xb7, 0x82, 0xc6, 0x9b, 0x07, 0x52, 0x2b, 0x3d, 0x89, 0x5a, 0x74, 0xa6, 0xb6,
+        0x56, 0x92, 0xc1, 0xca, 0x90, 0x0b, 0x01, 0x31, 0x5f, 0x4b, 0x8f, 0x9d, 0x29, 0xae, 0xe3,
+        0x0c, 0x04, 0x4e, 0xae, 0x05, 0xc0, 0xb8, 0x6e, 0x3c, 0x00, 0x03, 0x2f, 0x09, 0xf0, 0x95,
+        0x87, 0xdc, 0x66, 0xa0, 0x71, 0xd0, 0x55, 0xab, 0xb0, 0xe9, 0x39, 0x0f, 0x42, 0x3f, 0x88,
+        0xfe, 0x69, 0x3f, 0x64, 0xac, 0x26, 0x7f, 0x9f,
+    ];
+    let frame = H3Frame::decode_exact(WIRE).unwrap();
+    let report = H3Frame::inspect_slice(WIRE);
+    assert_eq!(report.parsed.unwrap(), frame);
+    let H3Frame::Headers(headers) = &frame else {
+        panic!("missing CONNECT headers");
+    };
+    assert_eq!(
+        headers[6],
+        HeaderField::new("origin", "http://127.0.0.1:8000")
+    );
+    let request =
+        WebTransportConnectRequest::from_headers(headers, WebTransportVersion::Draft02).unwrap();
+    assert_eq!(request.path, "/moq");
+    assert_eq!(request.authority, "127.0.0.1:4443");
+    assert_eq!(request.available_protocols, ["moqt-23"]);
+    for (path, start, end) in [
+        ("field_line[6].value", 71, 86),
+        ("field_line[7].name", 88, 104),
+        ("field_line[7].value", 105, 113),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.span, wire_codec::BitSpan::from_byte_range(start, end));
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+    for split in 0..WIRE.len() {
+        let mut partial = BytesMut::from(&WIRE[..split]);
+        assert!(H3Frame::try_decode(&mut partial).unwrap().is_none());
+        assert_eq!(partial.as_ref(), &WIRE[..split]);
+        assert!(H3Frame::inspect_slice(&WIRE[..split]).parsed.is_err());
+        partial.extend_from_slice(&WIRE[split..]);
+        assert_eq!(
+            H3Frame::try_decode(&mut partial).unwrap().as_ref(),
+            Some(&frame)
+        );
+    }
+    let mut bad_padding = WIRE.to_vec();
+    *bad_padding.last_mut().unwrap() &= !1;
+    let invalid = H3Frame::inspect_slice(&bad_padding);
+    assert!(H3Frame::decode_exact(bad_padding.as_slice()).is_err());
+    assert!(invalid.parsed.is_err());
+    let value = invalid.tree.find_by_path("field_line[7].value").unwrap();
+    assert_eq!(value.status, NodeStatus::Invalid);
+    assert_eq!(value.span, wire_codec::BitSpan::from_byte_range(105, 113));
 }
 
 #[test]

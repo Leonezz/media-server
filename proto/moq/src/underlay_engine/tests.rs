@@ -1,6 +1,7 @@
 use moq_formats::webtransport::{
     H3_SETTING_ENABLE_CONNECT_PROTOCOL, H3_SETTING_H3_DATAGRAM, H3_SETTING_MAX_FIELD_SECTION_SIZE,
-    H3_SETTING_WT_ENABLED, WebTransportConnectResponse, error_code::*, qpack::HeaderField,
+    H3_SETTING_WT_ENABLED, MAX_FIELD_SECTION_SIZE, WebTransportConnectResponse,
+    WebTransportVersion, error_code::*, qpack::HeaderField,
 };
 use tokio_util::bytes::BytesMut;
 use wire_codec::WireDecode;
@@ -21,7 +22,7 @@ fn peer_control_id() -> StreamId {
 }
 
 fn server() -> UnderlayFramingEngine {
-    let mut server = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq").unwrap();
+    let mut server = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq", true).unwrap();
     let init = server.on_connection_established();
     assert!(matches!(
         init.actions.as_slice(),
@@ -50,7 +51,7 @@ fn deliver_settings(server: &mut UnderlayFramingEngine) -> UnderlayPoll {
 fn open_client(client: &mut UnderlayFramingEngine, id: StreamId) -> Bytes {
     let poll = client.handle_stream_data(
         peer_control_id(),
-        &H3Frame::encode_control_stream_init(),
+        &H3Frame::encode_server_control_stream_init(true),
         false,
     );
     let [UnderlayAction::OpenClientWtConnectBi { initial_bytes }] = poll.actions.as_slice() else {
@@ -67,7 +68,13 @@ fn connect_bytes() -> Bytes {
 }
 
 fn accepted() -> Bytes {
-    WebTransportConnectRequest::encode_accept_response(Some("moqt-23")).unwrap()
+    WebTransportConnectResponse::encode(
+        200,
+        Some("moqt-23"),
+        MAX_FIELD_SECTION_SIZE,
+        WebTransportVersion::Draft17,
+    )
+    .unwrap()
 }
 
 fn assert_closed(poll: &UnderlayPoll, expected: u64) {
@@ -93,7 +100,7 @@ fn assert_ready(poll: &UnderlayPoll) {
     );
 }
 
-fn response_status(poll: &UnderlayPoll, expected_fin: bool) -> u16 {
+fn response_headers(poll: &UnderlayPoll, expected_fin: bool) -> Vec<HeaderField> {
     let [
         UnderlayAction::WriteRawQuicStream {
             stream_id,
@@ -109,7 +116,11 @@ fn response_status(poll: &UnderlayPoll, expected_fin: bool) -> u16 {
     let H3Frame::Headers(fields) = H3Frame::decode_exact(bytes.clone()).unwrap() else {
         panic!("missing response headers");
     };
-    WebTransportConnectResponse::from_headers(&fields)
+    fields
+}
+
+fn response_status(poll: &UnderlayPoll, expected_fin: bool) -> u16 {
+    WebTransportConnectResponse::from_headers(&response_headers(poll, expected_fin))
         .unwrap()
         .status
 }
@@ -149,12 +160,12 @@ fn raw_quic_requires_exact_draft_alpn_and_preserves_application_data() {
         b"PRIVATE",
         b"h3-29",
     ] {
-        let error = UnderlayFramingEngine::from_alpn(invalid, "/moq").unwrap_err();
+        let error = UnderlayFramingEngine::from_alpn(invalid, "/moq", true).unwrap_err();
         assert!(!format!("{error:?} {error}").contains("PRIVATE"));
         assert!(UnderlayFramingEngine::new_client_from_alpn(invalid, "localhost", "/moq").is_err());
     }
     for mut raw in [
-        UnderlayFramingEngine::from_alpn(ALPN_MOQT, "/moq").unwrap(),
+        UnderlayFramingEngine::from_alpn(ALPN_MOQT, "/moq", true).unwrap(),
         UnderlayFramingEngine::new_client_from_alpn(ALPN_MOQT, "localhost", "/moq").unwrap(),
     ] {
         assert_eq!(raw.negotiated_version(), Some(MoqtVersion::Draft23));
@@ -199,7 +210,7 @@ fn client_waits_for_complete_settings_and_server_defers_early_connect() {
     let mut client = client();
     let mut server = server();
     assert_eq!(server.negotiated_version(), None);
-    let init = H3Frame::encode_control_stream_init();
+    let init = H3Frame::encode_server_control_stream_init(true);
     for byte in &init[..init.len() - 1] {
         let p = client.handle_stream_data(peer_control_id(), &[*byte], false);
         assert!(p.actions.is_empty() && p.events.is_empty());
@@ -211,7 +222,8 @@ fn client_waits_for_complete_settings_and_server_defers_early_connect() {
     let H3Frame::Headers(headers) = H3Frame::decode_exact(initial_bytes.clone()).unwrap() else {
         panic!("missing CONNECT headers");
     };
-    let req = WebTransportConnectRequest::from_headers(&headers).unwrap();
+    let req =
+        WebTransportConnectRequest::from_headers(&headers, WebTransportVersion::Draft17).unwrap();
     assert_eq!(req.available_protocols, ["moqt-23"]);
     client.register_client_wt_connect_stream(bi(0));
     for &byte in initial_bytes.iter() {
@@ -297,8 +309,221 @@ fn interrupted_response_never_commits_even_after_a_late_writable_notification() 
     assert_eq!(peer.negotiated_version(), None);
 }
 
+const STUDIO: &str = "https://studio.example";
+
+fn browser_server(reset: bool) -> UnderlayFramingEngine {
+    let mut server = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq", reset)
+        .unwrap()
+        .with_browser_origins(BrowserOrigins::Only([STUDIO.to_owned()].into()));
+    server.on_connection_established();
+    server
+}
+
+fn settings_bytes(pairs: &[(u64, u64)]) -> Vec<u8> {
+    let mut bytes = vec![0]; // HTTP/3 control stream.
+    bytes.extend(H3Frame::Settings(pairs.to_vec()).encode_to_bytes().unwrap());
+    bytes
+}
+
+fn browser_fields(marker: bool) -> Vec<HeaderField> {
+    let mut headers = vec![
+        HeaderField::new(":method", "CONNECT"),
+        HeaderField::new(":scheme", "https"),
+        HeaderField::new(":protocol", "webtransport"),
+        HeaderField::new(":authority", "media.example"),
+        HeaderField::new(":path", "/moq"),
+        HeaderField::new("origin", STUDIO),
+        HeaderField::new("wt-available-protocols", r#""moqt-23""#),
+    ];
+    if marker {
+        headers.push(HeaderField::new("sec-webtransport-http3-draft02", "1"));
+    }
+    headers
+}
+
 #[test]
-fn both_endpoints_require_modern_settings_and_apply_peer_field_limits() {
+fn browser_settings_select_a_single_wire_version_before_any_application_data() {
+    // Independent SETTINGS from Chrome, Firefox and WebKit, excluding GREASE.
+    // The last two rows exercise dual advertisement in both orders.
+    struct Offer {
+        pairs: &'static [(u64, u64)],
+        marker: bool,
+        reset_stream_at: bool,
+        expected: WebTransportVersion,
+    }
+    let cases = [
+        Offer {
+            pairs: &[
+                (1, 0x10000),
+                (6, 0x4000),
+                (7, 100),
+                (0x33, 1),
+                (0xffd277, 1),
+                (0x2b603742, 1),
+            ],
+            marker: true,
+            reset_stream_at: false,
+            expected: WebTransportVersion::Draft02,
+        },
+        Offer {
+            pairs: &[
+                (1, 0x10000),
+                (7, 20),
+                (0x2b603742, 1),
+                (0xffd277, 1),
+                (0x33, 1),
+                (8, 1),
+            ],
+            marker: true,
+            reset_stream_at: true,
+            expected: WebTransportVersion::Draft02,
+        },
+        Offer {
+            pairs: &[
+                (1, 0x3fff),
+                (7, 100),
+                (0x33, 1),
+                (0xc671706a, 1),
+                (0x14e9cd29, 1),
+                (0x2b61, 0x800000),
+                (0x2b64, 100),
+                (0x2b65, 100),
+            ],
+            marker: false,
+            reset_stream_at: false,
+            expected: WebTransportVersion::Draft07,
+        },
+        Offer {
+            pairs: &[(0x33, 1), (0xc671706a, 16), (0x2b603742, 1)],
+            marker: true,
+            reset_stream_at: false,
+            expected: WebTransportVersion::Draft07,
+        },
+        Offer {
+            pairs: &[(0x33, 1), (0x2b603742, 1), (0xc671706a, 16)],
+            marker: true,
+            reset_stream_at: false,
+            expected: WebTransportVersion::Draft07,
+        },
+    ];
+    for case in cases {
+        let mut peer = browser_server(case.reset_stream_at);
+        let request = H3Frame::Headers(browser_fields(case.marker))
+            .encode_to_bytes()
+            .unwrap();
+        let waiting = peer.handle_stream_data(bi(0), &request, false);
+        assert!(waiting.actions.is_empty() && waiting.events.is_empty());
+        assert_eq!(peer.take_server_connect_status(), None);
+        let early = peer.handle_stream_data(uni(1), &[0x40, 0x54, 0, 99], true);
+        assert!(early.actions.is_empty() && early.events.is_empty());
+        let settings = settings_bytes(case.pairs);
+        let (last, prefix) = settings.split_last().unwrap();
+        for byte in prefix {
+            let p = peer.handle_stream_data(uni(0), &[*byte], false);
+            assert!(p.actions.is_empty() && p.events.is_empty());
+        }
+        let pending = peer.handle_stream_data(uni(0), &[*last], false);
+        let fields = response_headers(&pending, false);
+        assert_eq!(peer.take_server_connect_status(), Some(200));
+        assert_eq!(peer.take_server_connect_status(), None);
+        let mut expected = vec![
+            HeaderField::new(":status", "200"),
+            HeaderField::new("wt-protocol", r#""moqt-23""#),
+        ];
+        if case.expected == WebTransportVersion::Draft02 {
+            expected.push(HeaderField::new("sec-webtransport-http3-draft", "draft02"));
+        }
+        assert_eq!(fields, expected);
+        let committed = commit_response(&mut peer, bi(0), &pending);
+        assert!(matches!(committed.events.as_slice(), [
+            UnderlayEvent::SessionReady { .. },
+            UnderlayEvent::AppUniStreamData { data, fin: true, .. }
+        ] if data.as_ref() == [99]));
+    }
+}
+
+#[test]
+fn browser_profiles_keep_origin_route_version_and_protocol_checks() {
+    for (setting, marker) in [(0x2b603742, true), (0xc671706a, false)] {
+        for (name, value, expected) in [
+            ("origin", Some("https://studio.example.evil"), 403),
+            ("origin", None, 400),
+            (":protocol", Some("webtransport-h3"), 400),
+            (":path", Some("/moq-other"), 405),
+            ("wt-available-protocols", None, 400),
+            ("wt-available-protocols", Some(r#""moqt-22""#), 400),
+            ("sec-webtransport-http3-draft02", Some("0"), 400),
+        ] {
+            let mut peer = browser_server(false);
+            let settings = settings_bytes(&[(0x33, 1), (setting, 1)]);
+            assert!(
+                peer.handle_stream_data(uni(0), &settings, false)
+                    .actions
+                    .is_empty()
+            );
+            let mut fields = browser_fields(marker);
+            if let Some(value) = value {
+                if let Some(field) = fields.iter_mut().find(|f| f.name == name) {
+                    field.value = value.to_owned();
+                } else {
+                    fields.push(HeaderField::new(name, value));
+                }
+            } else {
+                fields.retain(|f| f.name != name);
+            }
+            let bytes = H3Frame::Headers(fields).encode_to_bytes().unwrap();
+            let p = peer.handle_stream_data(bi(0), &bytes, false);
+            assert_eq!(response_status(&p, true), expected, "{name}");
+            assert_eq!(peer.take_server_connect_status(), Some(expected));
+            assert_eq!(peer.take_server_connect_status(), None);
+            assert!(p.events.is_empty() && peer.on_stream_write_complete(bi(0)).is_none());
+            assert_eq!(peer.negotiated_version(), None);
+        }
+    }
+}
+
+#[test]
+fn no_implicit_fallback_between_webtransport_versions() {
+    for pairs in [
+        vec![(0x33, 1), (0x14e9cd29, 1)],
+        vec![(0x33, 1), (0x2b603742, 0), (0xc671706a, 0)],
+        vec![(0xffd277, 1), (0x2b603742, 1)],
+        vec![(0xc671706a, 1)],
+    ] {
+        let p = browser_server(false).handle_stream_data(uni(0), &settings_bytes(&pairs), false);
+        assert_closed(&p, WT_REQUIREMENTS_NOT_MET);
+    }
+    let browser_only = H3Frame::encode_server_control_stream_init(false);
+    let p = client().handle_stream_data(peer_control_id(), &browser_only, false);
+    assert_closed(&p, WT_REQUIREMENTS_NOT_MET);
+
+    let all = settings_bytes(&[(0x33, 1), (0xc671706a, 1), (0x2b603742, 1), (0x20b8933b, 1)]);
+    let request = H3Frame::Headers(browser_fields(true))
+        .encode_to_bytes()
+        .unwrap();
+    for reset in [false, true] {
+        let mut peer = browser_server(reset);
+        let p = peer.handle_stream_data(bi(0), &request, false);
+        assert!(p.actions.is_empty());
+        let p = peer.handle_stream_data(uni(0), &all, false);
+        if reset {
+            // Negotiated -17, so the browser upgrade token must be rejected.
+            assert_eq!(response_status(&p, true), 400);
+        } else {
+            assert_closed(&p, WT_REQUIREMENTS_NOT_MET);
+            assert!(matches!(
+                p.failure,
+                Some(MoqProtoError::MissingQuicExtension(
+                    crate::errors::QuicExtension::ResetStreamAt
+                ))
+            ));
+        }
+        assert_eq!(peer.negotiated_version(), None);
+    }
+}
+
+#[test]
+fn both_endpoints_reject_missing_capabilities_and_apply_peer_field_limits() {
     for (mut endpoint, remote) in [(client(), peer_control_id()), (server(), uni(0))] {
         let mut required = vec![(H3_SETTING_H3_DATAGRAM, 1), (H3_SETTING_WT_ENABLED, 1)];
         if endpoint.role() == MoqEndpointRole::Client {
@@ -364,7 +589,11 @@ fn critical_stream_lifetime_and_control_frame_order_are_enforced() {
     }
     for trailing in [&[4, 0][..], &[1, 0], &[0, 0], &[0x40, 0x41]] {
         let mut peer = client();
-        let bytes = [H3Frame::encode_control_stream_init().as_ref(), trailing].concat();
+        let bytes = [
+            H3Frame::encode_server_control_stream_init(true).as_ref(),
+            trailing,
+        ]
+        .concat();
         assert_closed(
             &peer.handle_stream_data(peer_control_id(), &bytes, false),
             H3_FRAME_UNEXPECTED,
@@ -505,7 +734,8 @@ fn client_accepts_interim_headers_and_does_not_follow_a_redirect() {
     assert_ready(&first.handle_stream_data(bi(0), &accepted(), false));
     let mut second = client();
     open_client(&mut second, bi(0));
-    let redirect = WebTransportConnectRequest::encode_response(307, None, 4096).unwrap();
+    let redirect =
+        WebTransportConnectResponse::encode(307, None, 4096, WebTransportVersion::Draft17).unwrap();
     let p = second.handle_stream_data(bi(0), &redirect, true);
     assert!(matches!(
         p.failure,

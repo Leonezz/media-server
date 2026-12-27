@@ -168,6 +168,8 @@ pub struct DriverPoll {
     pub next_timeout: Option<Instant>,
     pub close_reason: Option<ConnectionClose>,
     pub stopped_subgroups: Vec<StoppedSubgroup>,
+    /// Server decision for this turn's CONNECT. A 2xx still awaits stream credit.
+    pub server_connect_status: Option<u16>,
 }
 
 // Keep readable streams queued across turns. Quinn only guarantees an edge
@@ -634,6 +636,10 @@ impl QuicMoqConnectionDriver {
         out.close_reason = self.close_reason;
         out.failure = self.failure.take();
         out.stopped_subgroups = self.delivery.subgroups.take_stopped();
+        out.server_connect_status = self
+            .underlay
+            .as_mut()
+            .and_then(|ul| ul.take_server_connect_status());
         out
     }
 
@@ -680,11 +686,14 @@ impl QuicMoqConnectionDriver {
             );
             return;
         };
-        // WebTransport over HTTP/3 §3.1 requires both QUIC extensions before
-        // SETTINGS. Raw MOQT §1.4 also supports peers without reliable reset.
+        // The native WT client offers only draft-17. A server must wait for
+        // HTTP/3 SETTINGS before it knows which version the browser offered.
         let missing = if max_datagram_size.is_none_or(|n| n == 0) {
             Some(QuicExtension::Datagram)
-        } else if alpn_bytes == ALPN_H3 && !self.conn.peer_supports_reset_stream_at() {
+        } else if self.role == MoqEndpointRole::Client
+            && alpn_bytes == ALPN_H3
+            && !self.conn.peer_supports_reset_stream_at()
+        {
             Some(QuicExtension::ResetStreamAt)
         } else {
             None
@@ -703,10 +712,12 @@ impl QuicMoqConnectionDriver {
             return;
         }
         let ul_res = match self.role {
-            MoqEndpointRole::Server => {
-                UnderlayFramingEngine::from_alpn(alpn_bytes, &self.wt_path_prefix)
-                    .map(|engine| engine.with_browser_origins(self.browser_origins.clone()))
-            }
+            MoqEndpointRole::Server => UnderlayFramingEngine::from_alpn(
+                alpn_bytes,
+                &self.wt_path_prefix,
+                self.conn.peer_supports_reset_stream_at(),
+            )
+            .map(|engine| engine.with_browser_origins(self.browser_origins.clone())),
             MoqEndpointRole::Client => UnderlayFramingEngine::new_client_from_alpn(
                 alpn_bytes,
                 &self.client_authority,
@@ -1420,7 +1431,7 @@ mod tests {
                 Dir::Bi => {
                     let settings = ul.handle_stream_data(
                         StreamId::new(Side::Server, Dir::Uni, 0),
-                        &H3Frame::encode_control_stream_init(),
+                        &H3Frame::encode_server_control_stream_init(true),
                         false,
                     );
                     assert!(matches!(
