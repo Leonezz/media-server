@@ -1062,6 +1062,37 @@ mod tests {
     }
 
     #[test]
+    fn withdrawing_video_preserves_audio_groups_and_never_reuses_video_locations() {
+        let now = Instant::now();
+        let mut engine = MoqEgressEngine::with_initial_group(2, GroupId(9));
+        engine.push_frame(now, &keyframe()).unwrap();
+        engine.push_frame(now, &audio(0)).unwrap();
+        let retired = engine.largest_location(Video).unwrap();
+        let kept = engine.latest_cached_group(Audio);
+        let events = engine.withdraw_video(now).unwrap();
+        assert!(events.contains(&MoqEgressEvent::GroupEnded {
+            track: Video,
+            group_id: retired.group,
+        }));
+        assert!(engine.latest_cached_group(Video).is_empty());
+        assert!(
+            engine
+                .fetch_window(Video, retired, retired)
+                .objects()
+                .is_empty()
+        );
+        assert_eq!(engine.evicted_through(Video), Some(retired));
+        assert_eq!(engine.latest_cached_group(Audio), kept);
+        assert!(engine.withdraw_video(now).unwrap().is_empty());
+        for index in 1..=MoqEgressEngine::AUDIO_ONLY_GROUP_MAX_FRAMES {
+            engine.push_frame(now, &audio(index * 20_000_000)).unwrap();
+        }
+        assert_eq!(engine.latest_cached_group(Audio)[0].group_id, GroupId(10));
+        engine.push_frame(now, &keyframe()).unwrap();
+        assert_eq!(engine.latest_cached_group(Video)[0].group_id, GroupId(10));
+    }
+
+    #[test]
     fn withdrawing_audio_also_retires_overdue_video_history() {
         let start = Instant::now();
         let mut egress = MoqEgressEngine::default();

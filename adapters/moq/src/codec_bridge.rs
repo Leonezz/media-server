@@ -105,7 +105,9 @@ pub fn build_video_msf_track(
             let (codec, raw, w, h) = encode_h264_config(h264)?;
             (codec, Some(Bytes::from(raw)), w.zip(h))
         }
-        VideoConfig::Vvc(_) | VideoConfig::Av2(_) => Err(MoqAdapterError::UnsupportedVideoCodec),
+        VideoConfig::Vvc(_) | VideoConfig::Av2(_) => {
+            return Err(MoqAdapterError::UnsupportedVideoCodec);
+        }
         VideoConfig::Hevc(hevc) => {
             let mut hvcc = hevc
                 .to_or_get_hvcc()?
