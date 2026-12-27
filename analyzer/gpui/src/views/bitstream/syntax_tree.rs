@@ -14,6 +14,9 @@ fn child_error(tree: &wire_codec::SyntaxTree, failure: wire_codec::ChildFailure)
                 .into_owned(),
             )
         }
+        wire_codec::ChildFailure::Diagnostic(position) => {
+            Some(t!("bitstream_child_diagnostic", bit = position.to_wire_bits()).into_owned())
+        }
         wire_codec::ChildFailure::Omitted => Some(t!("bitstream_omitted_child_error").into_owned()),
     }
 }

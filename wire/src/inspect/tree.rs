@@ -209,6 +209,13 @@ pub struct SyntaxDiagnostic {
     pub node_id: NodeId,
     pub span: BitSpan,
     pub message: String,
+    kind: DiagnosticKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagnosticKind {
+    Error,
+    OutputBudget,
 }
 
 /// Result of reverse hit-testing a physical [`BitPos`] inside a [`SyntaxTree`].
@@ -240,10 +247,28 @@ pub struct SyntaxAttachment {
 pub(crate) const BUDGET_EXHAUSTED_MESSAGE: &str = "inspection output budget exhausted";
 
 impl SyntaxDiagnostic {
-    /// This fixed notice carries no input text. Preserve it across redaction
-    /// so consumers can distinguish output limits from syntax errors.
+    /// An input or inspection error, even if its text matches a fixed notice.
+    pub fn error(node_id: NodeId, span: BitSpan, message: String) -> Self {
+        Self {
+            node_id,
+            span,
+            message,
+            kind: DiagnosticKind::Error,
+        }
+    }
+
+    fn budget_notice(end: BitPos) -> Self {
+        Self {
+            node_id: NodeId(0),
+            span: BitSpan::empty(end, BitOrder::Msb0),
+            message: BUDGET_EXHAUSTED_MESSAGE.into(),
+            kind: DiagnosticKind::OutputBudget,
+        }
+    }
+
+    /// Redaction and localization must not change diagnostic classification.
     pub fn is_budget_notice(&self) -> bool {
-        self.message == BUDGET_EXHAUSTED_MESSAGE
+        self.kind == DiagnosticKind::OutputBudget
     }
 }
 
@@ -252,6 +277,8 @@ impl SyntaxDiagnostic {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildFailure {
     Node(NodeId),
+    /// A recovered error has a diagnostic span but no failed field.
+    Diagnostic(BitPos),
     Omitted,
 }
 
@@ -359,6 +386,12 @@ impl SyntaxTree {
             .chain(self.nodes.iter().skip(1))
             .find(|node| node.status != NodeStatus::Ok)
             .map(|node| ChildFailure::Node(node.id))
+            .or_else(|| {
+                self.diagnostics
+                    .iter()
+                    .find(|d| !d.is_budget_notice())
+                    .map(|d| ChildFailure::Diagnostic(d.span.start))
+            })
             .or_else(|| self.omitted_child_failure.then_some(ChildFailure::Omitted))
     }
 

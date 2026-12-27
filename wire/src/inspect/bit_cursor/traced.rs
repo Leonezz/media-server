@@ -242,7 +242,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
             )
         };
         if let Err(ref err) = res
-            && self.builder.diagnostics_len() == diags_before
+            && !self.builder.has_error_since(diags_before)
         {
             self.builder.push_diagnostic(
                 scope_id,

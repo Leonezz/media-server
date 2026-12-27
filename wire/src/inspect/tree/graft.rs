@@ -8,7 +8,7 @@ use std::{borrow::Cow, ops::Range};
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use super::{
-    BitCoding, BitOrder, BitPos, BitSpan, FieldDescriptor, NodeId, NodeStatus, SyntaxAttachment,
+    BitCoding, BitPos, BitSpan, FieldDescriptor, NodeId, NodeStatus, SyntaxAttachment,
     SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
     builder::{MAX_DEPTH, Usage, display_bytes},
     record_escape_sorted,
@@ -43,6 +43,8 @@ pub enum Graft<'a> {
     /// larger record, this retains failures with no surviving child node.
     Unwrapped {
         tree: &'a SyntaxTree,
+        /// Source node represented by the existing destination parent.
+        wrapper: NodeId,
         roots: &'a [NodeId],
         byte_shift: u32,
     },
@@ -170,11 +172,14 @@ impl SyntaxTree {
                 tree,
                 roots,
                 byte_shift,
+                ..
             } => {
-                if roots.is_empty() {
-                    return Ok(first..first);
-                }
-                let plan = SelectionPlan::new(tree, roots, parent_depth)?;
+                let wrapper = match graft {
+                    Graft::Unwrapped { wrapper, .. } => Some(wrapper),
+                    _ if roots.is_empty() => return Ok(first..first),
+                    _ => None,
+                };
+                let plan = SelectionPlan::new(tree, roots, parent_depth, wrapper)?;
                 let mut extra = Usage::default();
                 let mut max_depth = parent_depth;
                 for &(old, depth) in &plan.order {
@@ -194,8 +199,7 @@ impl SyntaxTree {
                 self.commit_selection(parent, tree, &plan, byte_shift);
                 // Only the caller knows that the unselected wrapper owns
                 // exactly this unit. A table page or suffix has no such proof.
-                if matches!(graft, Graft::Unwrapped { .. }) || plan.selected.first() == Some(&true)
-                {
+                if wrapper.is_some() || plan.selected.first() == Some(&true) {
                     self.omitted_child_failure |= tree.omitted_child_failure;
                 }
             }
@@ -270,11 +274,7 @@ impl SyntaxTree {
             self.output_budget_exhausted = true;
             if !self.has_budget_diagnostic() {
                 let end = self.root().map_or(BitPos::from_byte(0), |r| r.span.end);
-                self.diagnostics.push(SyntaxDiagnostic {
-                    node_id: NodeId(0),
-                    span: BitSpan::empty(end, BitOrder::Msb0),
-                    message: super::BUDGET_EXHAUSTED_MESSAGE.into(),
-                });
+                self.diagnostics.push(SyntaxDiagnostic::budget_notice(end));
             }
         }
     }
@@ -282,6 +282,7 @@ impl SyntaxTree {
 
 /// Pre-order walk of the selected roots, computed once before any write.
 struct SelectionPlan {
+    wrapper: Option<NodeId>,
     /// `(source id, depth in the target tree)` in pre-order.
     order: Vec<(NodeId, u16)>,
     selected: Vec<bool>,
@@ -289,7 +290,15 @@ struct SelectionPlan {
 }
 
 impl SelectionPlan {
-    fn new(src: &SyntaxTree, roots: &[NodeId], parent_depth: u16) -> Result<Self, GraftError> {
+    fn new(
+        src: &SyntaxTree,
+        roots: &[NodeId],
+        parent_depth: u16,
+        wrapper: Option<NodeId>,
+    ) -> Result<Self, GraftError> {
+        if wrapper.is_some_and(|id| src.get(id).is_none()) {
+            return Err(GraftError::UnknownRoot);
+        }
         let mut requested = vec![false; src.nodes.len()];
         for &r in roots {
             if src.get(r).is_none() {
@@ -348,6 +357,7 @@ impl SelectionPlan {
             }
         }
         Ok(Self {
+            wrapper,
             order,
             selected,
             roots: effective_roots,
@@ -360,9 +370,11 @@ impl SelectionPlan {
 
     fn diagnostics<'t>(&self, src: &'t SyntaxTree) -> impl Iterator<Item = &'t SyntaxDiagnostic> {
         let selected = &self.selected;
-        src.diagnostics
-            .iter()
-            .filter(move |d| selected.get(d.node_id.index()).copied().unwrap_or(false))
+        src.diagnostics.iter().filter(move |d| {
+            selected.get(d.node_id.index()).is_some_and(|&chosen| {
+                chosen || self.wrapper == Some(d.node_id) && !d.is_budget_notice()
+            })
+        })
     }
 
     fn attachments<'t>(&self, src: &'t SyntaxTree) -> impl Iterator<Item = &'t SyntaxAttachment> {
@@ -448,11 +460,11 @@ mod tests {
         };
         tree.nodes[1].span = BitSpan::from_byte_range(0, 4);
         for id in [4, 5] {
-            tree.diagnostics.push(SyntaxDiagnostic {
-                node_id: NodeId(id),
-                span: BitSpan::from_byte_range(id as usize, id as usize + 1),
-                message: "diagnostic".into(),
-            });
+            tree.diagnostics.push(SyntaxDiagnostic::error(
+                NodeId(id),
+                BitSpan::from_byte_range(id as usize, id as usize + 1),
+                "diagnostic".into(),
+            ));
             tree.attach_decoded(
                 NodeId(id),
                 "bytes",
@@ -548,16 +560,16 @@ mod tests {
         field.status = NodeStatus::Invalid;
         src.nodes.push(field);
         src.nodes.push(node(3, Some(0), 1));
-        src.diagnostics.push(SyntaxDiagnostic {
-            node_id: NodeId(2),
-            span: BitSpan::from_byte_range(4, 5),
-            message: "bad".into(),
-        });
-        src.diagnostics.push(SyntaxDiagnostic {
-            node_id: NodeId(3),
-            span: BitSpan::from_byte_range(0, 0),
-            message: "unselected".into(),
-        });
+        src.diagnostics.push(SyntaxDiagnostic::error(
+            NodeId(2),
+            BitSpan::from_byte_range(4, 5),
+            "bad".into(),
+        ));
+        src.diagnostics.push(SyntaxDiagnostic::error(
+            NodeId(3),
+            BitSpan::from_byte_range(0, 0),
+            "unselected".into(),
+        ));
 
         let mut tree = SyntaxTree::default();
         tree.nodes.push(node(0, None, 0));
@@ -624,11 +636,8 @@ mod tests {
         src.nodes.push(node(0, None, 0));
         src.nodes.push(node(1, Some(0), 1));
         src.output_budget_exhausted = true;
-        src.diagnostics.push(SyntaxDiagnostic {
-            node_id: NodeId(0),
-            span: BitSpan::empty(BitPos::from_byte(0), BitOrder::Msb0),
-            message: super::super::BUDGET_EXHAUSTED_MESSAGE.into(),
-        });
+        src.diagnostics
+            .push(SyntaxDiagnostic::budget_notice(BitPos::from_byte(0)));
 
         let mut tree = SyntaxTree::default();
         tree.nodes.push(node(0, None, 0));
@@ -678,6 +687,7 @@ mod tests {
         tree.nodes.push(node(0, None, 0));
         let unwrapped = Graft::Unwrapped {
             tree: &src,
+            wrapper: NodeId(0),
             roots: &[NodeId(1)],
             byte_shift: 2,
         };
@@ -693,12 +703,55 @@ mod tests {
         );
         assert!(tree.has_budget_diagnostic());
         assert!(!tree.has_non_budget_diagnostics());
-        tree.diagnostics.push(SyntaxDiagnostic {
-            node_id: NodeId(0),
-            span: tree.nodes[0].span,
-            message: "partition did not match".into(),
-        });
+        tree.diagnostics.push(SyntaxDiagnostic::error(
+            NodeId(0),
+            tree.nodes[0].span,
+            "partition did not match".into(),
+        ));
         assert!(tree.has_non_budget_diagnostics());
+    }
+
+    #[test]
+    fn unwrapped_without_emitted_roots_keeps_coverage_and_shifted_diagnostics() {
+        let mut src = SyntaxTree::default();
+        src.nodes.push(node(0, None, 0));
+        src.output_budget_exhausted = true;
+        src.omitted_child_failure = true;
+        let mut parent = SyntaxTree::default();
+        parent.nodes.push(node(0, None, 0));
+        parent.nodes.push(node(1, Some(0), 1));
+        let graft = |tree: &mut SyntaxTree, src: &SyntaxTree| {
+            tree.try_graft(
+                NodeId(1),
+                Graft::Unwrapped {
+                    tree: src,
+                    wrapper: NodeId(0),
+                    roots: &[],
+                    byte_shift: 3,
+                },
+            )
+            .unwrap()
+        };
+        let mut omitted = parent.clone();
+        assert!(graft(&mut omitted, &src).is_empty());
+        assert!(omitted.has_budget_diagnostic());
+        assert_eq!(
+            omitted.coverage().failed_child,
+            Some(super::super::ChildFailure::Omitted)
+        );
+        src.diagnostics.push(SyntaxDiagnostic::error(
+            NodeId(0),
+            BitSpan::from_byte_range(1, 2),
+            "outer control".into(),
+        ));
+        assert!(graft(&mut parent, &src).is_empty());
+        assert_eq!(parent.diagnostics[0].node_id, NodeId(1));
+        assert_eq!(parent.diagnostics[0].span.byte_range(), 4..5);
+        assert_eq!(
+            parent.coverage().failed_child,
+            Some(super::super::ChildFailure::Diagnostic(BitPos::from_byte(4)))
+        );
+        assert!(parent.is_partial());
     }
 
     #[test]
