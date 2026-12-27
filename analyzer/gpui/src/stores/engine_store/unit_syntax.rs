@@ -863,7 +863,7 @@ mod tests {
         let problem = tab.unit_problem(next).unwrap();
         assert!(problem.contains('1'), "{problem}");
         assert!(!problem.contains("picture.inspect"));
-        assert_eq!(tab.inspect_error, None);
+        assert!(tab.inspection_failure().is_none());
         let control = view.tree.find_by_path("control_partition").unwrap();
         assert!(tab.visible_syntax_nodes().contains(&control.id));
         let frame_type = view.tree.find_by_path("frame_type").unwrap().id;

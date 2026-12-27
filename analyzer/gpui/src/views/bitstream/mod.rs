@@ -398,20 +398,23 @@ impl BitstreamView {
         let (inspect_view_opt, inspect_error) = {
             let store = self.services.engine.read(cx);
             let tab = store.active_tab();
-            let message = tab.inspect_error.clone().or_else(|| {
-                match tab.selection.anchor {
-                    EntityAnchor::Transport(id) => tab
-                        .session
-                        .transport_event(id)
-                        .and_then(|e| e.no_bytes_reason()),
-                    EntityAnchor::Signaling(id) => tab
-                        .session
-                        .signaling_event(id)
-                        .and_then(|e| e.no_bytes_reason()),
-                    _ => None,
-                }
-                .map(str::to_owned)
-            });
+            let message = tab
+                .inspection_failure()
+                .map(ToString::to_string)
+                .or_else(|| {
+                    match tab.selection.anchor {
+                        EntityAnchor::Transport(id) => tab
+                            .session
+                            .transport_event(id)
+                            .and_then(|e| e.no_bytes_reason()),
+                        EntityAnchor::Signaling(id) => tab
+                            .session
+                            .signaling_event(id)
+                            .and_then(|e| e.no_bytes_reason()),
+                        _ => None,
+                    }
+                    .map(str::to_owned)
+                });
             (tab.inspect_view.clone(), message)
         };
 

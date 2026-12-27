@@ -43,6 +43,51 @@ fn syntax_error(
         .or_else(|| record.map(ToString::to_string))
 }
 
+fn partial_message(view: &InspectView, summary: analyzer_core::CoverageSummary) -> Option<String> {
+    use analyzer_core::DecodeState;
+    let coverage = summary.coverage;
+    let ranges = coverage.omitted_ranges;
+    let entries = coverage.omitted_entries;
+    let opaque = coverage.opaque_ranges;
+    // A failed unit need not have a wire node. Its position relative to
+    // folded entries is unknown. Only a successful decode proves validation.
+    if summary.decode != DecodeState::Ok || opaque > 0 {
+        let mut facts = Vec::new();
+        if summary.decode == DecodeState::Unsupported {
+            facts.push(t!("bitstream_partial_unsupported").into_owned());
+        }
+        if ranges > 0 {
+            facts.push(t!("bitstream_partial_folded", count = entries).into_owned());
+        }
+        if opaque > 0 {
+            facts.push(t!("bitstream_partial_opaque", count = opaque).into_owned());
+        }
+        if coverage.budget_exhausted || view.expansion_limited() {
+            facts.push(t!("bitstream_partial_limited_output").into_owned());
+        }
+        return (!facts.is_empty()).then(|| facts.join(" · "));
+    }
+    let message = match (ranges > 0, coverage.budget_exhausted) {
+        (false, false) => return None,
+        _ if view.expansion_limited() => {
+            t!(
+                "bitstream_partial_limited",
+                entries = entries,
+                ranges = ranges
+            )
+        }
+        (true, false) if view.has_unit_pages() => t!("bitstream_folded_fields"),
+        (true, false) => t!(
+            "bitstream_partial_omitted",
+            entries = entries,
+            ranges = ranges
+        ),
+        (true, true) => t!("bitstream_partial_both", entries = entries, ranges = ranges),
+        (false, true) => t!("bitstream_partial_budget"),
+    };
+    Some(message.into_owned())
+}
+
 /// The outer list is indexed, not parsed. Only the active branch owns a
 /// syntax arena. Keep the arena's ids, byte origin and budgets unchanged.
 struct OutlineRows {
@@ -459,95 +504,10 @@ impl BitstreamView {
                 )
                 .into_owned()
             })
-            .or_else(|| tab.inspect_error.clone())
             .or_else(|| syntax_error(view, coverage))
             // Damage may already be displayed on the record map.
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
-        // The error banner already reports a failed nested parse.
-        let ranges = coverage.filter(|s| {
-            s.decode == analyzer_core::DecodeState::Unsupported || s.coverage.has_unexpanded_data()
-        });
-        let partial_msg = ranges.map(|summary| {
-            let entries = summary.coverage.omitted_entries;
-            if summary.decode == analyzer_core::DecodeState::Unsupported {
-                let mut facts = vec![t!("bitstream_partial_unsupported").into_owned()];
-                if entries != 0 {
-                    facts.push(t!("bitstream_partial_folded", count = entries).into_owned());
-                }
-                if summary.coverage.opaque_ranges != 0 {
-                    facts.push(
-                        t!(
-                            "bitstream_partial_opaque",
-                            count = summary.coverage.opaque_ranges
-                        )
-                        .into_owned(),
-                    );
-                }
-                if view.expansion_limited() || summary.coverage.budget_exhausted {
-                    facts.push(t!("bitstream_partial_limited_output").into_owned());
-                }
-                return facts.join(" · ");
-            }
-            let ranges = summary.coverage.omitted_ranges;
-            let opaque = summary.coverage.opaque_ranges;
-            if opaque > 0 || summary.coverage.failed_child.is_some() {
-                // The parent survived. Its folded entries need not precede
-                // this error, so do not infer validation from their order.
-                let mut facts = Vec::new();
-                if opaque > 0 {
-                    facts.push(t!("bitstream_partial_opaque", count = opaque).into_owned());
-                }
-                if ranges > 0 {
-                    facts.push(t!("bitstream_partial_folded", count = entries).into_owned());
-                }
-                if summary.coverage.budget_exhausted || view.expansion_limited() {
-                    facts.push(t!("bitstream_partial_limited_output").into_owned());
-                }
-                return facts.join(" · ");
-            }
-            if view.expansion_limited() {
-                return t!(
-                    "bitstream_partial_limited",
-                    entries = entries,
-                    ranges = ranges
-                )
-                .into_owned();
-            }
-            let failed = summary.decode == analyzer_core::DecodeState::Failed;
-            if ranges > 0 && !summary.coverage.budget_exhausted && !failed && view.has_unit_pages()
-            {
-                return t!("bitstream_folded_fields").into_owned();
-            }
-            let coverage = match (ranges > 0, summary.coverage.budget_exhausted, failed) {
-                (true, true, false) => {
-                    t!("bitstream_partial_both", entries = entries, ranges = ranges)
-                }
-                (true, true, true) => {
-                    t!(
-                        "bitstream_partial_both_failed",
-                        entries = entries,
-                        ranges = ranges
-                    )
-                }
-                (true, false, false) => {
-                    t!(
-                        "bitstream_partial_omitted",
-                        entries = entries,
-                        ranges = ranges
-                    )
-                }
-                (true, false, true) => {
-                    t!(
-                        "bitstream_partial_omitted_failed",
-                        entries = entries,
-                        ranges = ranges
-                    )
-                }
-                (false, _, false) => t!("bitstream_partial_budget"),
-                (false, _, true) => t!("bitstream_partial_budget_failed"),
-            };
-            coverage.into_owned()
-        });
+        let partial_msg = coverage.and_then(|summary| partial_message(view, summary));
 
         let min_body = if self.compact {
             px(62.) + crate::design::metrics().row * 2.35
@@ -749,8 +709,8 @@ impl BitstreamView {
                     .text_size(crate::design::metrics().small)
                     .text_color(colors::text_secondary())
                     .child(
-                        tab.inspect_error
-                            .clone()
+                        tab.inspection_failure()
+                            .map(ToString::to_string)
                             .unwrap_or_else(|| t!("bitstream_syntax_empty").into()),
                     ),
             );
@@ -960,7 +920,7 @@ mod tests {
             }),
         ] {
             parent.error_message = outer;
-            let view = parent
+            let mut view = parent
                 .with_unit_page(&session, region, detail.clone())
                 .unwrap();
             let summary = view.coverage_summary().unwrap();
@@ -968,6 +928,33 @@ mod tests {
             assert_eq!(
                 syntax_error(&view, Some(summary)).as_deref(),
                 Some("bad unit")
+            );
+            // A folded sibling and a unit that failed without a wire
+            // diagnostic can coexist on a successfully read parent.
+            let leaf = view.tree.nodes.last_mut().unwrap();
+            leaf.value = SyntaxValue::OmittedRange {
+                start_index: 0,
+                end_index: 3,
+                total: 3,
+            };
+            for limited in [false, true] {
+                view.tree.output_budget_exhausted = limited;
+                let summary = view.coverage_summary().unwrap();
+                assert!(summary.coverage.root_ok);
+                assert_eq!(summary.coverage.opaque_ranges, 0);
+                assert_eq!(summary.coverage.omitted_entries, 3);
+                let mut expected = t!("bitstream_partial_folded", count = 3).into_owned();
+                if limited {
+                    expected.push_str(" · ");
+                    expected.push_str(&t!("bitstream_partial_limited_output"));
+                }
+                assert_eq!(partial_message(&view, summary), Some(expected));
+                assert!(!summary.line().contains("validated"));
+            }
+            view.tree.omitted_child_failure = true;
+            assert_eq!(
+                syntax_error(&view, view.coverage_summary()).as_deref(),
+                Some(t!("bitstream_omitted_child_error").as_ref())
             );
         }
     }
