@@ -95,6 +95,7 @@ fn make_track(
     TrackBox {
         tkhd,
         tref: None,
+        trgr: None,
         edts: None,
         mdia: MediaBox {
             mdhd: MediaHeaderBox {

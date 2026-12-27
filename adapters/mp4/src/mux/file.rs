@@ -1061,6 +1061,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             tracks.push(TrackBox {
                 tkhd,
                 tref: None,
+                trgr: None,
                 edts,
                 mdia: MediaBox {
                     mdhd,
@@ -1137,6 +1138,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             tracks.push(TrackBox {
                 tkhd,
                 tref: None,
+                trgr: None,
                 edts,
                 mdia: MediaBox {
                     mdhd,

@@ -25,6 +25,7 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
     let v_track = TrackBox {
         tkhd: TrackHeaderBox::default_video(1, 256, 144, 0),
         tref: None,
+        trgr: None,
         edts: Some(EditBox {
             elst: Some(EditListBox {
                 full_header: FullBoxHeader::new(0, 0),
@@ -62,6 +63,7 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
     let a_track = TrackBox {
         tkhd: TrackHeaderBox::default_audio(2, 0),
         tref: None,
+        trgr: None,
         edts: None,
         mdia: MediaBox {
             mdhd: MediaHeaderBox {
@@ -212,6 +214,7 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
     let v_track = TrackBox {
         tkhd: TrackHeaderBox::default_video(2, 256, 144, 0),
         tref: None,
+        trgr: None,
         edts: None,
         mdia: MediaBox {
             mdhd: MediaHeaderBox {
@@ -239,6 +242,7 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
     let a_track = TrackBox {
         tkhd: TrackHeaderBox::default_audio(3, 0),
         tref: None,
+        trgr: None,
         edts: None,
         mdia: MediaBox {
             mdhd: MediaHeaderBox {
@@ -501,6 +505,7 @@ fn hybrid_mp4_with_stbl_samples_followed_by_moof_fragment() {
                 tracks: vec![TrackBox {
                     tkhd: TrackHeaderBox::default_video(1, 256, 144, 33),
                     tref: None,
+                    trgr: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {

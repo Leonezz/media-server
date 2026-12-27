@@ -606,6 +606,7 @@ fn demux_stsd_clear_to_encv_switch_and_missing_or_mismatched_senc() {
         tracks: vec![TrackBox {
             tkhd: TrackHeaderBox::default_video(1, 64, 64, 0),
             tref: None,
+            trgr: None,
             edts: None,
             mdia: MediaBox {
                 mdhd: MediaHeaderBox {

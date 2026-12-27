@@ -1064,6 +1064,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                 TrackBox {
                     tkhd: TrackHeaderBox::default_video(1, 256, 144, 333),
                     tref: None,
+                    trgr: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -1130,6 +1131,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                 TrackBox {
                     tkhd: TrackHeaderBox::default_audio(2, 300),
                     tref: None,
+                    trgr: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -1429,6 +1431,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
                 TrackBox {
                     tkhd: TrackHeaderBox::default_video(1, 256, 144, 0),
                     tref: None,
+                    trgr: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -1456,6 +1459,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
                 TrackBox {
                     tkhd: TrackHeaderBox::default_audio(2, 0),
                     tref: None,
+                    trgr: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {

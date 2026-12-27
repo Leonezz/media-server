@@ -36,6 +36,7 @@ impl FourCC {
     pub const TRAK: Self = Self(*b"trak");
     pub const TKHD: Self = Self(*b"tkhd");
     pub const TREF: Self = Self(*b"tref");
+    pub const TRGR: Self = Self(*b"trgr");
     pub const EDTS: Self = Self(*b"edts");
     pub const ELST: Self = Self(*b"elst");
     pub const MDIA: Self = Self(*b"mdia");
@@ -76,6 +77,8 @@ impl FourCC {
 
     // Track reference types & sample grouping types
     pub const CDSC: Self = Self(*b"cdsc");
+    pub const MSRC: Self = Self(*b"msrc");
+    pub const STER: Self = Self(*b"ster");
     pub const SYNC: Self = Self(*b"sync");
     pub const DPND: Self = Self(*b"dpnd");
     pub const SUBT: Self = Self(*b"subt");

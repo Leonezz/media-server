@@ -697,6 +697,7 @@ fn demo_aac_track(
     TrackBox {
         tkhd: TrackHeaderBox::default_audio(track_id, duration_ms),
         tref: None,
+        trgr: None,
         edts: None,
         mdia: MediaBox {
             mdhd: MediaHeaderBox {
@@ -805,6 +806,7 @@ pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Byt
             TrackBox {
                 tkhd: TrackHeaderBox::default_video(1, 1280, 720, 2000),
                 tref: None,
+                trgr: None,
                 edts: None,
                 mdia: MediaBox {
                     mdhd: MediaHeaderBox {
