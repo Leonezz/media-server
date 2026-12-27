@@ -11,7 +11,8 @@ use mp4_adapter::{
 use mp4_formats::boxes::{
     Av2AlphaIssue, Av2AlphaRole, Av2PixelInformationBox,
     Av2SampleEntryKind::{Au02, Av02},
-    PixelChannelId, TrackGroupBox, TrackGroupTypeBox, TrackReferenceBox, TrackReferenceTypeBox,
+    PixelChannelId, SyncSampleBox, TrackGroupBox, TrackGroupTypeBox, TrackReferenceBox,
+    TrackReferenceTypeBox,
 };
 use std::io::Cursor;
 
@@ -577,4 +578,114 @@ fn synchronous_alpha_follows_the_colour_track_even_outside_the_selected_records(
             );
         }
     }
+}
+
+fn paired_movie() -> MovieBox {
+    let body = PAIRED.windows(4).position(|w| w == b"moov").unwrap() + 4;
+    MovieBox::decode_exact(Bytes::from_static(&PAIRED[body..])).unwrap()
+}
+
+#[test]
+fn alpha_pairing_compares_original_ticks_and_fixed_point_layout() {
+    let mut movie = paired_movie();
+    let scale = NonZeroU32::new(2_000_000_000).unwrap();
+    let alpha = &mut movie.tracks[1].mdia;
+    alpha.mdhd.timescale = scale;
+    alpha.mdhd.duration = 80_000_000;
+    alpha.minf.stbl.stts.entries[0].sample_delta = 80_000_000;
+    let check = |m: &MovieBox, expected| {
+        let data = file_with_samples(m, &[&PAIRED[28..63], &PAIRED[63..89]]);
+        let s = Inputs::from_bytes("clock.mp4", data, None).unwrap();
+        let c = s
+            .frames
+            .iter()
+            .find(|f| f.track_id == TrackId(0) && f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let range = ExportRange {
+            start_frame: c.index,
+            end_frame: c.index,
+            snap_to_gop_idr: false,
+        };
+        assert_eq!(
+            s.mp4_av2_alpha(c.track_id)
+                .unwrap()
+                .auxiliary_sample(c.id)
+                .is_some(),
+            expected
+        );
+        assert_eq!(record_preview_compatible(&s, c), expected);
+        assert_eq!(s.export_plan(range).is_ok(), expected);
+    };
+    check(&movie, true);
+    // Half a nanosecond of drift is invisible in a millisecond timeline.
+    let mut drift = movie.clone();
+    drift.tracks[1].mdia.mdhd.duration += 1;
+    drift.tracks[1].mdia.minf.stbl.stts.entries[0].sample_delta += 1;
+    check(&drift, false);
+    let mut extent = movie.clone();
+    extent.tracks[1].tkhd.width_fixed += 1;
+    check(&extent, false);
+    movie.tracks[0].tkhd.matrix[6] += 1;
+    check(&movie, false);
+}
+
+#[test]
+fn an_intra_colour_sample_rewinds_to_the_auxiliary_reference_chain() {
+    use analyzer_inputs::export_sample_bytes;
+    // Three independent colour keys and a separate CLK / inter / inter
+    // mask. Store the whole colour track physically before the masks.
+    const MASK: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-alpha.obu");
+    let alpha = [&MASK[2..52], &MASK[54..65], &MASK[67..77]];
+    let mut movie = paired_movie();
+    for t in &mut movie.tracks {
+        t.tkhd.duration = 120;
+        t.mdia.mdhd.duration = 120;
+    }
+    movie.mvhd.duration = 120;
+    let colour = &mut movie.tracks[0].mdia.minf.stbl;
+    *colour = single_stbl(colour.stsd.entries[0].clone(), vec![35; 3], 40, 0);
+    let mut entry = av2_entry(Au02, vec![1, 15]);
+    let SampleEntry::Av2 { pixi, .. } = &mut entry else {
+        unreachable!()
+    };
+    *pixi = Some(Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, 8, 0xa0][..]).unwrap());
+    let mut table = single_stbl(entry, alpha.map(|a| a.len() as u32).to_vec(), 40, 0);
+    table.stss = Some(SyncSampleBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_numbers: vec![NonZeroU32::MIN],
+    });
+    movie.tracks[1].mdia.minf.stbl = table;
+    let data = file_with_samples(&movie, &[&PAIRED[28..63].repeat(3), &alpha.concat()]);
+    let original = Inputs::from_bytes("chain.mp4", data, None).unwrap();
+    let check = |s: &analyzer_inputs::AnalysisSession| {
+        let colours: Vec<_> = s
+            .frames
+            .iter()
+            .filter(|f| f.track_id == TrackId(0) && f.kind == FrameKind::VideoKey)
+            .collect();
+        assert_eq!(colours.len(), 3);
+        let link = s.mp4_av2_alpha(TrackId(0)).unwrap();
+        for (i, c) in colours.iter().enumerate() {
+            assert!(record_preview_compatible(s, c));
+            let a = s.frame(link.auxiliary_sample(c.id).unwrap()).unwrap();
+            assert_eq!(a.kind == FrameKind::VideoKey, i == 0);
+            assert_eq!(
+                &s.source.slice_bytes(a.payload_range.clone()).unwrap()[..],
+                alpha[i]
+            );
+        }
+        (colours[0].index, colours[2].index)
+    };
+    let (first, last) = check(&original);
+    let mut range = ExportRange {
+        start_frame: last,
+        end_frame: last,
+        snap_to_gop_idr: false,
+    };
+    assert!(original.export_plan(range).is_err());
+    range.snap_to_gop_idr = true;
+    let plan = original.export_plan(range).unwrap();
+    assert_eq!(plan.output.start_frame, first);
+    let data = export_sample_bytes(&original, range).unwrap();
+    check(&Inputs::from_bytes("trim.mp4", data, None).unwrap());
 }
