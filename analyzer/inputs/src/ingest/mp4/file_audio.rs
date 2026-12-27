@@ -31,7 +31,13 @@ impl FileAudio {
             Self::Flac(c) => c.format().channels().into(),
         }
     }
-    fn codec(&self) -> CodecKind {
+    pub(super) fn preview_limit(&self) -> Option<crate::TrackCapabilityReason> {
+        match self {
+            Self::Eac3(_) => None,
+            Self::Flac(_) => Some(codecs::FLAC_PREVIEW_LIMIT),
+        }
+    }
+    pub(super) fn codec(&self) -> CodecKind {
         match self {
             Self::Eac3(_) => codecs::EAC3,
             Self::Flac(_) => codecs::FLAC,

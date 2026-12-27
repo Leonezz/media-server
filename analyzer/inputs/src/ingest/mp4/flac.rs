@@ -90,16 +90,86 @@ impl FlacSample {
     pub(super) fn count(&self) -> u64 {
         self.span.end - self.span.start
     }
+}
 
-    fn read(
-        bytes: Bytes,
+#[with_context]
+#[derive(Debug, thiserror::Error)]
+pub(super) enum SampleError {
+    #[error("Invalid FLAC frame")]
+    #[context(from=codec_flac::FlacError, diagnostic)]
+    Frame,
+    #[error("FLAC sample and MP4 clock disagree")]
+    Clock {
+        timescale: u32,
+        duration: u32,
+        rate: u32,
+        block: u16,
+    },
+    #[error("FLAC sample numbers are discontinuous")]
+    Discontinuity { expected: u64, actual: u64 },
+    #[error("Another FLAC frame follows a short final block")]
+    AfterShortBlock { end: u64, actual: u64 },
+}
+impl Diagnostic for SampleError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Frame(ref e) => e.diagnostic_or("mp4.flac_frame"),
+            Self::Clock {
+                timescale,
+                duration,
+                rate,
+                block,
+            } => reason!("mp4.flac_clock", timescale, duration, rate, block),
+            Self::Discontinuity { expected, actual } => {
+                reason!("mp4.flac_position", expected, actual)
+            }
+            Self::AfterShortBlock { end, actual } => {
+                reason!("mp4.flac_after_short_block", end, actual)
+            }
+        })
+    }
+}
+
+enum Continuation {
+    Next(u64),
+    // A short block can only be final. Even a variable-block frame
+    // starting at its exact end cannot continue the same stream.
+    AfterShortBlock(u64),
+}
+
+/// Native numbering is continuous only within one uninterrupted binding.
+/// A presentation edit or the end of a capture cannot prove a final block.
+#[derive(Default)]
+pub(super) struct Sequence {
+    flat_tail: Option<SampleClock>,
+    next: Option<Continuation>,
+}
+impl Sequence {
+    pub(super) fn flat_tail(&mut self, last: SampleClock) {
+        self.flat_tail = Some(last);
+    }
+    pub(super) fn begin_fragments(&mut self) {
+        self.flat_tail = None;
+    }
+    pub(super) fn interrupt(&mut self) {
+        self.next = None;
+    }
+    pub(super) fn check(
+        &mut self,
+        raw: Bytes,
         config: &FlacConfig,
         clock: SampleClock,
-        physical: Option<FrameBoundary>,
-        expected: Option<u64>,
-    ) -> Result<Option<Self>, SampleError> {
+    ) -> Result<Option<FlacSample>, SampleError> {
+        let physical = self.flat_tail.map(|last| {
+            if last == clock {
+                FrameBoundary::Last
+            } else {
+                FrameBoundary::Interior
+            }
+        });
+        let previous = self.next.take();
         let info = config.stream_info();
-        let frame = Frame::decode_with_exact(bytes, info)?;
+        let frame = Frame::decode_with_exact(raw, info)?;
         let header = frame.header();
         let block = header.block_size();
         let rate = config.format.sample_rate().get();
@@ -124,81 +194,28 @@ impl FlacSample {
             FrameBoundary::Interior
         });
         let span = frame.sample_range(boundary)?;
-        if let Some(expected) = expected
-            && span.start != expected
-        {
-            return Err(SampleError::Discontinuity {
-                expected,
-                actual: span.start,
-            });
+        match previous {
+            Some(Continuation::Next(expected)) if expected != span.start => {
+                return Err(SampleError::Discontinuity {
+                    expected,
+                    actual: span.start,
+                });
+            }
+            Some(Continuation::AfterShortBlock(end)) => {
+                return Err(SampleError::AfterShortBlock {
+                    end,
+                    actual: span.start,
+                });
+            }
+            _ => {}
         }
-        Ok((!unconfirmed).then_some(Self { span, boundary }))
-    }
-}
-
-#[with_context]
-#[derive(Debug, thiserror::Error)]
-pub(super) enum SampleError {
-    #[error("Invalid FLAC frame")]
-    #[context(from=codec_flac::FlacError, diagnostic)]
-    Frame,
-    #[error("FLAC sample and MP4 clock disagree")]
-    Clock {
-        timescale: u32,
-        duration: u32,
-        rate: u32,
-        block: u16,
-    },
-    #[error("FLAC sample numbers are discontinuous")]
-    Discontinuity { expected: u64, actual: u64 },
-}
-impl Diagnostic for SampleError {
-    fn diagnostic(&self) -> Option<Reason> {
-        Some(match *self {
-            Self::Frame(ref e) => e.diagnostic_or("mp4.flac_frame"),
-            Self::Clock {
-                timescale,
-                duration,
-                rate,
-                block,
-            } => reason!("mp4.flac_clock", timescale, duration, rate, block),
-            Self::Discontinuity { expected, actual } => {
-                reason!("mp4.flac_position", expected, actual)
-            }
-        })
-    }
-}
-
-/// Native numbering is continuous only within one uninterrupted binding.
-/// A presentation edit or the end of a capture cannot prove a final block.
-#[derive(Default)]
-pub(super) struct Sequence {
-    flat_tail: Option<SampleClock>,
-    next: Option<u64>,
-}
-impl Sequence {
-    pub(super) fn flat_tail(&mut self, last: SampleClock) {
-        self.flat_tail = Some(last);
-    }
-    pub(super) fn interrupt(&mut self) {
-        self.next = None;
-    }
-    pub(super) fn check(
-        &mut self,
-        raw: Bytes,
-        config: &FlacConfig,
-        clock: SampleClock,
-    ) -> Result<Option<FlacSample>, SampleError> {
-        let physical = self.flat_tail.map(|last| {
-            if last == clock {
-                FrameBoundary::Last
-            } else {
-                FrameBoundary::Interior
-            }
-        });
-        let frame = FlacSample::read(raw, config, clock, physical, self.next.take())?;
-        self.next = frame.as_ref().map(|f| f.span.end);
-        Ok(frame)
+        if unconfirmed {
+            self.next = Some(Continuation::AfterShortBlock(span.end));
+            Ok(None)
+        } else {
+            self.next = Some(Continuation::Next(span.end));
+            Ok(Some(FlacSample { span, boundary }))
+        }
     }
 }
 

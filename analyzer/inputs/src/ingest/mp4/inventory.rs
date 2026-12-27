@@ -830,9 +830,14 @@ impl Mp4Stream {
                             }
                         }
                         for (source, count) in index.declared_counts {
-                            if let Some(track) = self.indexer.tracks.get(&(init, source))
-                                && let Some(info) =
-                                    draft.tracks[track.id.0 as usize].container_info.as_mut()
+                            let Some(track) = self.indexer.tracks.get_mut(&(init, source)) else {
+                                continue;
+                            };
+                            // Even a moof without a preceding mvex has no
+                            // claim on the end proof from the flat table.
+                            track.flac.begin_fragments();
+                            if let Some(info) =
+                                draft.tracks[track.id.0 as usize].container_info.as_mut()
                             {
                                 let total = info.declared_sample_count.get_or_insert(0);
                                 *total = total.saturating_add(count);

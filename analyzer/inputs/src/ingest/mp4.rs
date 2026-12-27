@@ -910,10 +910,8 @@ impl Track {
             if !capabilities.indexed || capabilities.reason.is_none() {
                 // Only configurations actually used by media constrain preview.
                 capabilities.reason = match config {
-                    Some(Configuration::FileAudio(FileAudio::Eac3(_)))
-                        if indexed.codec == crate::codecs::EAC3 =>
-                    {
-                        None
+                    Some(Configuration::FileAudio(file)) if file.codec() == indexed.codec => {
+                        file.preview_limit()
                     }
                     _ => crate::codecs::preview_limit(
                         draft.container_configs.video,
