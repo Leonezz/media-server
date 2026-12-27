@@ -21,36 +21,9 @@ use stream_types::{PlaybackOptions, StreamIdentifier};
 use url::Url;
 use webrtc_client::client::{WebRtcClient, WebRtcClientConfig, WhepSignalingMode};
 
-use crate::RelayError;
+use crate::{Protocol, RelayError};
 
 const MAX_URL_BYTES: usize = 8192;
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Direction {
-    Pull,
-    Push,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Protocol {
-    Rtmp,
-    Rtsp,
-    HttpFlv,
-    HttpFmp4,
-    Hls,
-    Dash,
-    Cmaf,
-    Whep,
-    Whip,
-    #[serde(rename = "moq-quic")]
-    MoqQuic,
-    #[serde(rename = "moq-wt")]
-    MoqWt,
-    Srt,
-    Rist,
-}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,26 +31,6 @@ pub enum CmafMethod {
     #[default]
     Post,
     Put,
-}
-
-impl Protocol {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Rtmp => "rtmp",
-            Self::Rtsp => "rtsp",
-            Self::HttpFlv => "httpflv",
-            Self::HttpFmp4 => "httpfmp4",
-            Self::Hls => "hls",
-            Self::Dash => "dash",
-            Self::Cmaf => "cmaf",
-            Self::Whep => "whep",
-            Self::Whip => "whip",
-            Self::MoqQuic => "moq-quic",
-            Self::MoqWt => "moq-wt",
-            Self::Srt => "srt",
-            Self::Rist => "rist",
-        }
-    }
 }
 
 /// The same checks apply to trusted server configuration and direct callers.

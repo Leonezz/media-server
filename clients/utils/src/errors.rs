@@ -157,6 +157,9 @@ pub enum ClientUtilsError {
     #[error("http redirect limit ({0}) exceeded")]
     RedirectLimitExceeded(usize),
     #[context]
+    #[error("datagram peer name resolution failed")]
+    DatagramResolve,
+    #[context]
     #[error("HTTP authentication challenge failed")]
     AuthChallenge,
     #[cfg(feature = "media-sink")]
@@ -217,6 +220,7 @@ impl ClientUtilsError {
             },
             Self::HttpStatus { status, .. } => reason!("http.status", status = *status),
             Self::RedirectLimitExceeded(limit) => reason!("http.redirect_limit", limit = *limit),
+            Self::DatagramResolve(e) => e.diagnostic_or("client.resolve"),
             Self::AuthChallenge(e) => e.diagnostic_or("http.auth_challenge"),
             #[cfg(feature = "media-sink")]
             Self::Delivery(error) => {

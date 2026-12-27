@@ -3,6 +3,7 @@ pub mod auth;
 pub use yams_net::dtls;
 pub mod errors;
 pub mod http;
+pub mod resolve;
 #[cfg(feature = "media-sink")]
 pub mod sink;
 pub use yams_net::{dial, tap, tls};

@@ -1,6 +1,8 @@
 //! Single task owner for checked routes, revisions and worker lifetimes.
 use std::{collections::HashMap, sync::Arc};
 
+use media_event_dispatch::Reporter;
+use media_events::{StateRevision, Versioned};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::{
     sync::{mpsc, watch},
@@ -8,11 +10,10 @@ use tokio::{
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 use yams_diagnostics::{Diagnostic, log_failure};
 
 use super::{
-    ControlError, Job, JobMonitor, JobPhase, JobStatus, RelayHandle, ServiceError, WorkerExit,
+    ControlError, Job, JobMonitor, JobPhase, RelayHandle, ServiceError, StatusWriter, WorkerExit,
     control::{Command, Mutation, Response},
     demand::{Demand, DemandCoordinator},
     status_code,
@@ -45,15 +46,15 @@ impl Entry {
         template: Option<String>,
         transfer: Arc<Transfer>,
         demand: Option<Arc<Demand>>,
+        admitted_at: StateRevision,
+        events: &Reporter,
     ) -> Self {
         Self {
             job: Arc::new(Job {
-                id,
+                status: StatusWriter::new(id, &transfer, admitted_at, events.clone()),
                 template,
                 demand,
                 transfer,
-                revision: Uuid::now_v7(),
-                status: watch::Sender::new(JobStatus::default()),
             }),
             state: State::Idle,
         }
@@ -65,6 +66,9 @@ impl Entry {
         workers: &mut Workers,
         shutdown: &CancellationToken,
     ) {
+        // The directory already contains this revision. Publish its initial
+        // state before a worker can enter Waiting, Connecting or Dormant.
+        self.job.status.launched();
         let job = self.job.clone();
         let center = center.clone();
         let stop = shutdown.child_token();
@@ -84,18 +88,28 @@ type Workers = JoinSet<WorkerExit>;
 type Exit = Result<(Id, WorkerExit), JoinError>;
 
 pub struct RelayService {
+    events: Reporter,
     center: StreamCenterHandle,
     entries: Vec<Entry>,
     templates: HashMap<String, Arc<Transfer>>,
     handle: RelayHandle,
     commands: mpsc::Receiver<Command>,
-    directory: watch::Sender<Vec<JobMonitor>>,
+    directory: watch::Sender<Versioned<Vec<JobMonitor>>>,
     workers: Workers,
 }
 
 impl RelayService {
     /// Prepare without spawning tasks or dialing any endpoints.
     pub fn new(center: StreamCenterHandle, plan: RelayPlan) -> Self {
+        Self::with_media_events(center, plan, Reporter::default())
+    }
+
+    /// Install the same routes for configured, dynamic and restarted jobs.
+    pub fn with_media_events(
+        center: StreamCenterHandle,
+        plan: RelayPlan,
+        events: Reporter,
+    ) -> Self {
         let mut entries = Vec::new();
         let mut templates = HashMap::new();
         for (id, transfer, activation) in plan.routes {
@@ -103,16 +117,27 @@ impl RelayService {
                 Activation::Always | Activation::OnDemand => {
                     let demand = (activation == Activation::OnDemand)
                         .then(|| Arc::new(Demand::new(plan.idle)));
-                    entries.push(Entry::new(id, None, Arc::new(transfer), demand));
+                    entries.push(Entry::new(
+                        id,
+                        None,
+                        Arc::new(transfer),
+                        demand,
+                        StateRevision::default(),
+                        &events,
+                    ));
                 }
                 Activation::Manual => {
                     templates.insert(id, Arc::new(transfer));
                 }
             }
         }
-        let (directory, jobs) = watch::channel(entries.iter().map(|e| e.job.monitor()).collect());
+        let (directory, jobs) = watch::channel(Versioned {
+            revision: StateRevision::default(),
+            value: entries.iter().map(|e| e.job.monitor()).collect(),
+        });
         let (handle, commands) = RelayHandle::new(jobs);
         Self {
+            events,
             center,
             entries,
             templates,
@@ -139,9 +164,11 @@ impl RelayService {
         self.handle.watch(id)
     }
 
-    fn publish_directory(&self) {
-        self.directory
-            .send_replace(self.entries.iter().map(|e| e.job.monitor()).collect());
+    fn publish_directory(&self, revision: StateRevision) {
+        self.directory.send_replace(Versioned {
+            revision,
+            value: self.entries.iter().map(|e| e.job.monitor()).collect(),
+        });
     }
 
     /// Wait for commands even when there were no jobs at startup. Never await
@@ -174,7 +201,7 @@ impl RelayService {
     }
 
     fn create(&mut self, id: &str, template: &str, shutdown: &CancellationToken) -> Response {
-        if let Some(entry) = self.entries.iter().find(|e| e.job.id == id) {
+        if let Some(entry) = self.entries.iter().find(|e| e.job.identity().id == id) {
             return if entry.job.template.as_deref() == Some(template) {
                 match entry.state {
                     State::Closing { .. } => Err(ControlError::Releasing),
@@ -197,11 +224,20 @@ impl RelayService {
                 .map(|e| e.job.transfer.as_ref())
                 .chain(std::iter::once(route.as_ref())),
         )?;
-        let mut entry = Entry::new(id.into(), Some(template.into()), route.clone(), None);
+        let mut revision = self.directory.borrow().revision;
+        let entry = Entry::new(
+            id.into(),
+            Some(template.into()),
+            route.clone(),
+            None,
+            revision.advance(),
+            &self.events,
+        );
         let monitor = entry.job.monitor();
-        entry.launch(&self.center, &mut self.workers, shutdown);
+        let index = self.entries.len();
         self.entries.push(entry);
-        self.publish_directory();
+        self.publish_directory(revision);
+        self.entries[index].launch(&self.center, &mut self.workers, shutdown);
         Ok(monitor)
     }
 
@@ -224,11 +260,15 @@ impl RelayService {
             }
             Mutation::Start(v) | Mutation::Stop(v) | Mutation::Delete(v) => *v,
         };
-        let Some(i) = self.entries.iter().position(|e| e.job.id == cmd.id) else {
+        let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.job.identity().id == cmd.id)
+        else {
             return cmd.reply(Err(ControlError::NotFound));
         };
         let entry = &mut self.entries[i];
-        if entry.job.revision != revision {
+        if entry.job.identity().revision != revision {
             return cmd.reply(Err(ControlError::Stale));
         }
         if matches!(entry.state, State::Unconfirmed) {
@@ -253,15 +293,18 @@ impl RelayService {
         }
         if matches!(cmd.action, Mutation::Start(_)) {
             if matches!(entry.state, State::Idle) {
+                let mut revision = self.directory.borrow().revision;
                 let previous = &entry.job;
                 *entry = Entry::new(
-                    previous.id.clone(),
+                    previous.identity().id.clone(),
                     previous.template.clone(),
                     previous.transfer.clone(),
                     None,
+                    revision.advance(),
+                    &self.events,
                 );
-                entry.launch(&self.center, &mut self.workers, shutdown);
-                self.publish_directory();
+                self.publish_directory(revision);
+                self.entries[i].launch(&self.center, &mut self.workers, shutdown);
             }
             return cmd.reply(Ok(self.entries[i].job.monitor()));
         }
@@ -276,10 +319,18 @@ impl RelayService {
         }
         let monitor = entry.job.monitor();
         if delete {
-            self.entries.remove(i);
-            self.publish_directory();
+            self.remove(i);
         }
         cmd.reply(Ok(monitor));
+    }
+
+    fn remove(&mut self, index: usize) {
+        let entry = self.entries.remove(index);
+        let mut revision = self.directory.borrow().revision;
+        let commit = self.events.commit(&mut revision);
+        self.publish_directory(revision);
+        let job = entry.job.identity();
+        commit.relay_removed(&job.id, job.revision);
     }
 
     fn complete(&mut self, exit: Exit) -> Result<(), ServiceError> {
@@ -299,13 +350,13 @@ impl RelayService {
             Ok((_, WorkerExit::Unconfirmed(source))) => (
                 Some(status_code(&source, "relay.failed")),
                 Err(ServiceError::Release {
-                    job_id: entry.job.id.clone(),
+                    job_id: entry.job.identity().id.clone(),
                     source,
                 }),
             ),
             Err(source) => {
                 let error = ServiceError::Worker {
-                    job_id: entry.job.id.clone(),
+                    job_id: entry.job.identity().id.clone(),
                     source,
                 };
                 log_failure!(
@@ -314,8 +365,8 @@ impl RelayService {
                     &error,
                     error.diagnostic_or("relay.worker_exit"),
                     "relay worker terminated unexpectedly",
-                    job_id = entry.job.id.as_str(),
-                    revision = tracing::field::display(entry.job.revision)
+                    job_id = entry.job.identity().id.as_str(),
+                    revision = tracing::field::display(entry.job.identity().revision)
                 );
                 (Some("relay.worker_exit"), Err(error))
             }
@@ -326,7 +377,7 @@ impl RelayService {
             State::Unconfirmed
         };
         let previous = std::mem::replace(&mut entry.state, next);
-        entry.job.status.send_modify(|status| {
+        entry.job.status.update(|status| {
             status.retry_at = None;
             if result.is_ok() {
                 status.claiming = false;
@@ -344,8 +395,7 @@ impl RelayService {
         {
             let monitor = entry.job.monitor();
             if delete && result.is_ok() {
-                self.entries.remove(i);
-                self.publish_directory();
+                self.remove(i);
             }
             for reply in replies {
                 reply.reply(if result.is_ok() {
@@ -372,7 +422,14 @@ mod tests {
         let local = StreamIdentifier::new("live".into(), "edge".into()).unwrap();
         let pull = Pull::try_new("rtmp://localhost/live/input", local).unwrap();
         let plan = RelayPlan::try_new(vec![("edge".into(), Transfer::Pull(pull))]).unwrap();
-        let mut owner = RelayService::new(StreamCenter::new().handle(), plan);
+        let (tx, mut events) = mpsc::channel(4);
+        let mut dispatch = media_event_dispatch::Dispatch::new();
+        let loss = dispatch.register([media_events::EventKind::Relay], tx);
+        let mut owner = RelayService::with_media_events(
+            StreamCenter::new().handle(),
+            plan,
+            dispatch.into_reporter(),
+        );
         let handle = owner.handle();
         let monitor = handle.watch("edge").unwrap();
         let stop = CancellationToken::new();
@@ -393,6 +450,14 @@ mod tests {
             Err(ServiceError::Release { .. })
         ));
         assert_eq!(monitor.snapshot().phase, JobPhase::Failed);
+        let event = events.try_recv().unwrap();
+        let media_events::MediaEvent::RelayChanged { job, state, .. } = &*event else {
+            panic!("unconfirmed release must not remove the job");
+        };
+        assert_eq!(job.revision, monitor.revision);
+        assert_eq!(state.phase, JobPhase::Failed);
+        assert_eq!(state.last_error, monitor.snapshot().last_error);
+        assert!(state.last_error.is_some());
         let (reply, ()) = tokio::join!(
             handle.start(
                 "edge",
@@ -406,5 +471,7 @@ mod tests {
         );
         assert!(matches!(reply, Err(ControlError::Unconfirmed)));
         assert!(owner.workers.is_empty());
+        assert!(events.is_empty());
+        assert_eq!(loss.pending(), 0);
     }
 }

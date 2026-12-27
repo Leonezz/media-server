@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -28,7 +28,7 @@ use sip_proto::{
 use stream_center::{
     events::PublishRequest, stream_center::StreamCenterHandle, stream_source::PublishProtocol,
 };
-use stream_types::{EndpointInfo, StreamIdentifier};
+use stream_types::{EndpointInfo, PublicationId, StreamIdentifier};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -257,6 +257,27 @@ async fn bind_sip_pair(ip: IpAddr, port: u16) -> Gb28181ServerResult<(TcpListene
     )))
 }
 
+// A normal stop joins the receiver. Dropping its owner at any await
+// point aborts the task, including while a normal stop is pending.
+struct MediaTask {
+    stop: CancellationToken,
+    handle: tokio_util::task::AbortOnDropHandle<()>,
+}
+
+impl MediaTask {
+    fn new(stop: CancellationToken, handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            stop,
+            handle: tokio_util::task::AbortOnDropHandle::new(handle),
+        }
+    }
+
+    async fn shutdown(self) -> Result<(), tokio::task::JoinError> {
+        self.stop.cancel();
+        self.handle.await
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MediaEstablished {
     remote_ip: IpAddr,
@@ -264,12 +285,118 @@ struct MediaEstablished {
     expected_ssrc: u32,
 }
 
+// A node lives exactly as long as the corresponding media receiver. Its
+// key is the publication endpoint's Call-ID, not a mutable device route.
+struct MediaNode {
+    stream_id: String,
+    publication_id: String,
+    peer_addr: SocketAddr,
+    transport: GbMediaTransport,
+    // Inspection must never count as a receiver of the negotiated media route.
+    established_ssrc: OnceLock<u32>,
+}
+
+#[derive(serde::Serialize)]
+struct MediaSnapshot {
+    stream_id: String,
+    publication_id: String,
+    peer_addr: SocketAddr,
+    role: &'static str,
+    transport: &'static str,
+    established: bool,
+    ssrc: Option<u32>,
+}
+
+impl observability::Introspectable for MediaNode {
+    const KIND: &'static str = "gb28181_session";
+    type Snapshot = MediaSnapshot;
+    fn inspect(&self, _now: Instant) -> MediaSnapshot {
+        let expected_ssrc = self.established_ssrc.get().copied();
+        MediaSnapshot {
+            stream_id: self.stream_id.clone(),
+            publication_id: self.publication_id.clone(),
+            peer_addr: self.peer_addr,
+            role: "publish",
+            transport: match self.transport {
+                GbMediaTransport::Udp => "udp",
+                GbMediaTransport::TcpActive => "tcp-active",
+                GbMediaTransport::TcpPassive => "tcp-passive",
+            },
+            established: expected_ssrc.is_some(),
+            ssrc: expected_ssrc.filter(|&s| s != 0),
+        }
+    }
+}
+
+type MediaSession = observability::NodeGuard<MediaNode>;
+
+impl MediaNode {
+    fn register(
+        obs: &ObservabilityHub,
+        call_id: &str,
+        stream_id: &StreamIdentifier,
+        publication_id: PublicationId,
+        peer_addr: SocketAddr,
+        transport: GbMediaTransport,
+    ) -> Option<MediaSession> {
+        obs.is_active().then(|| {
+            obs.register_simple(
+                call_id,
+                MediaNode {
+                    stream_id: stream_id.to_string(),
+                    publication_id: publication_id.to_string(),
+                    peer_addr,
+                    transport,
+                    established_ssrc: OnceLock::new(),
+                },
+            )
+        })
+    }
+}
+
+/// The worker must still be listening when the SIP driver commits the route.
+fn establish_media(
+    established_tx: &watch::Sender<Option<MediaEstablished>>,
+    session: Option<&MediaSession>,
+    media: MediaEstablished,
+) {
+    // Retransmitted answers must not reactivate or replace a committed route.
+    let ssrc = media.expected_ssrc;
+    if established_tx.borrow().is_some() || established_tx.send(Some(media)).is_err() {
+        return;
+    }
+    if let Some(guard) = session {
+        let _ = guard.established_ssrc.set(ssrc);
+        guard.activate(
+            "gb28181",
+            "publish",
+            "gb28181.closed",
+            Some(&guard.stream_id),
+        );
+        observability::obs_event!(
+            guard.events(),
+            Info,
+            "gb28181",
+            "gb28181.dialog_established"
+        );
+    }
+}
+
+fn close_media_session(guard: MediaSession) {
+    let reason = if guard.established_ssrc.get().is_some() {
+        "media_ended"
+    } else {
+        "negotiation_failed"
+    };
+    guard.close_with(reason);
+}
+
 struct MediaTaskEntry {
+    session: Option<MediaSession>,
     generation: u64,
     stream_id: StreamIdentifier,
-    stop: CancellationToken,
     established_tx: watch::Sender<Option<MediaEstablished>>,
-    handle: tokio_util::task::AbortOnDropHandle<()>,
+    task: MediaTask,
 }
 
 type TcpPeerMap = Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<String>>>>;
@@ -380,7 +507,7 @@ impl PreparedGb28181Server {
                     // Reap any finished media tasks even if the exit channel saturated.
                     let finished: Vec<String> = media_tasks
                         .iter()
-                        .filter(|(_, entry)| entry.handle.is_finished())
+                        .filter(|(_, entry)| entry.task.handle.is_finished())
                         .map(|(cid, _)| cid.clone())
                         .collect();
                     for call_id in finished {
@@ -646,29 +773,28 @@ impl PreparedGb28181Server {
                     remote_sdp,
                     ..
                 } => {
-                    if events_sink.enabled() {
-                        observability::obs_event!(
-                            events_sink,
-                            Info,
-                            "gb28181",
-                            "gb28181.dialog_established"
-                        );
-                    }
                     if let Ok(remote_ip) = remote_sdp.connection_ip.parse::<IpAddr>()
-                        && let Some(entry) = media_tasks.get_mut(&call_id)
+                        && let Ok(expected_ssrc) = ssrc.parse::<u32>()
+                        && let Some(entry) = media_tasks.get(&call_id)
                     {
-                        let expected_ssrc = ssrc.parse::<u32>().unwrap_or(0);
-                        let _ = entry.established_tx.send(Some(MediaEstablished {
-                            remote_ip,
-                            remote_port: remote_sdp.media_port,
-                            expected_ssrc,
-                        }));
+                        establish_media(
+                            &entry.established_tx,
+                            entry.session.as_ref(),
+                            MediaEstablished {
+                                remote_ip,
+                                remote_port: remote_sdp.media_port,
+                                expected_ssrc,
+                            },
+                        );
                     }
                 }
                 Gb28181ServerEvent::MediaDialogClosed { call_id, .. } => {
-                    if events_sink.enabled() {
+                    if let Some(guard) = media_tasks
+                        .get(&call_id)
+                        .and_then(|entry| entry.session.as_ref())
+                    {
                         observability::obs_event!(
-                            events_sink,
+                            guard.events(),
                             Info,
                             "gb28181",
                             "gb28181.dialog_closed"
@@ -847,7 +973,6 @@ impl PreparedGb28181Server {
 
         // Bind media socket on the server's configured interface IP before sending INVITE.
         let bind_ip = self.bound_addr.ip();
-        let (established_tx, established_rx) = watch::channel(None);
         let (media_port, receiver) = match media_transport {
             GbMediaTransport::Udp => {
                 let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
@@ -873,7 +998,6 @@ impl PreparedGb28181Server {
             media_port,
             media_transport,
         )?;
-        let expected_ssrc = dialog.ssrc.parse::<u32>().unwrap_or(0);
         let mut pub_req = PublishRequest::new(PublishProtocol::Gb28181, stream_id.clone());
         pub_req.attributes = auth_req.grant().attributes.clone();
         pub_req.endpoint = EndpointInfo::new(Some(dialog.call_id.clone()), Some(dev.contact_addr));
@@ -886,11 +1010,19 @@ impl PreparedGb28181Server {
         let call_id_log = dialog.call_id.clone();
         let exit_tx = media_exit_tx.clone();
         let peer_ip = dev.contact_addr.ip();
+        let (established_tx, established_rx) = watch::channel(None);
+        let session = MediaNode::register(
+            &self.obs,
+            &dialog.call_id,
+            &stream_id,
+            publication.id(),
+            dev.contact_addr,
+            media_transport,
+        );
         let handle = tokio::spawn(async move {
             run_media_receiver(
                 receiver,
                 peer_ip,
-                expected_ssrc,
                 established_rx,
                 grant_expires_at,
                 publication,
@@ -904,11 +1036,11 @@ impl PreparedGb28181Server {
         media_tasks.insert(
             dialog.call_id.clone(),
             MediaTaskEntry {
+                session,
                 generation,
                 stream_id: stream_id.clone(),
-                stop,
                 established_tx,
-                handle: tokio_util::task::AbortOnDropHandle::new(handle),
+                task: MediaTask::new(stop, handle),
             },
         );
         stream_calls.insert(stream_id.clone(), dialog.call_id.clone());
@@ -936,11 +1068,9 @@ enum MediaReceiver {
     TcpActive,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_media_receiver(
     receiver: MediaReceiver,
     expected_peer_ip: IpAddr,
-    mut expected_ssrc: u32,
     mut established_rx: watch::Receiver<Option<MediaEstablished>>,
     grant_expires_at: Option<tokio::time::Instant>,
     publication: stream_center::events::Publication,
@@ -950,17 +1080,13 @@ async fn run_media_receiver(
     // The same cancellation boundary covers setup, all I/O, blocked publication
     // sends and EOF draining. No nested branch can poll an expired grant again.
     let drive = async {
-        let deadline = tokio::time::Instant::now() + TCP_ACCEPT_TIMEOUT;
-        let Some(info) = wait_for_media(&mut established_rx, deadline).await else {
+        let Some(info) = wait_for_media(&mut established_rx).await else {
             return;
         };
         if info.remote_ip != expected_peer_ip {
             return;
         }
-        if info.expected_ssrc != 0 {
-            expected_ssrc = info.expected_ssrc;
-        }
-        let mut ingest = PsIngest::new(&call_id);
+        let mut ingest = PsIngest::new(&call_id, info.expected_ssrc);
         let stream = match receiver {
             MediaReceiver::Udp(sock) => {
                 let mut buf = vec![0u8; 64 * 1024];
@@ -970,13 +1096,7 @@ async fn run_media_receiver(
                     {
                         Ok(Ok((len, from))) => {
                             if from.ip() == info.remote_ip
-                                && !forward_rtp_packet(
-                                    &buf[..len],
-                                    expected_ssrc,
-                                    &mut ingest,
-                                    &publication,
-                                )
-                                .await
+                                && !forward_rtp_packet(&buf[..len], &mut ingest, &publication).await
                             {
                                 return;
                             }
@@ -999,9 +1119,7 @@ async fn run_media_receiver(
                     }
                 }
             }
-            MediaReceiver::TcpPassive(listener) => {
-                accept_tcp_passive_peer(&listener, deadline, info.remote_ip, &call_id).await
-            }
+            MediaReceiver::TcpPassive(listener) => info.accept_passive(&listener, &call_id).await,
             MediaReceiver::TcpActive => {
                 if info.remote_port == 0 {
                     return;
@@ -1028,7 +1146,7 @@ async fn run_media_receiver(
             }
         };
         if let Some(stream) = stream
-            && drive_tcp_media_stream(stream, expected_ssrc, &mut ingest, &publication).await
+            && drive_tcp_media_stream(stream, &mut ingest, &publication).await
         {
             match ingest.depacketizer.flush_eof() {
                 Ok(tail) => {
@@ -1075,17 +1193,20 @@ async fn run_media_receiver(
     }
 }
 
-// TCP connections and UDP packets may already be buffered by the kernel.
-// Never consume them with provisional SDP values or after the SIP dialog was lost.
+// The SIP engine owns the INVITE deadline. Releasing the dialog drops the
+// sender and cancels this wait, including before the task's first poll.
 async fn wait_for_media(
     established: &mut watch::Receiver<Option<MediaEstablished>>,
-    deadline: tokio::time::Instant,
 ) -> Option<MediaEstablished> {
-    tokio::time::timeout_at(deadline, established.wait_for(Option::is_some))
-        .await
-        .ok()?
-        .ok()?
-        .clone()
+    established.wait_for(Option::is_some).await.ok()?.clone()
+}
+
+impl MediaEstablished {
+    async fn accept_passive(&self, listener: &TcpListener, call_id: &str) -> Option<TcpStream> {
+        // The peer can only initiate its TCP media connection after the answer.
+        let deadline = tokio::time::Instant::now() + TCP_ACCEPT_TIMEOUT;
+        accept_tcp_passive_peer(listener, deadline, self.remote_ip, call_id).await
+    }
 }
 
 async fn accept_tcp_passive_peer(
@@ -1122,7 +1243,6 @@ async fn accept_tcp_passive_peer(
 /// Only a complete TCP EOF permits a final PS drain.
 async fn drive_tcp_media_stream(
     mut stream: TcpStream,
-    expected_ssrc: u32,
     ingest: &mut PsIngest<'_>,
     publication: &stream_center::events::Publication,
 ) -> bool {
@@ -1135,7 +1255,7 @@ async fn drive_tcp_media_stream(
             Ok(Ok(len)) => match framer.push(&buf[..len]) {
                 Ok(packets) => {
                     for pkt in packets {
-                        if !forward_rtp_packet(&pkt, expected_ssrc, ingest, publication).await {
+                        if !forward_rtp_packet(&pkt, ingest, publication).await {
                             return false;
                         }
                     }
@@ -1180,24 +1300,20 @@ struct PsIngest<'a> {
 }
 
 impl<'a> PsIngest<'a> {
-    fn new(call_id: &'a str) -> Self {
+    fn new(call_id: &'a str, ssrc: u32) -> Self {
         Self {
             call_id,
-            depacketizer: PsRtpDepacketizer::new(),
+            depacketizer: PsRtpDepacketizer::new(ssrc),
             failures: FailureCount::default(),
         }
     }
 
-    fn receive(&mut self, raw: &[u8], expected_ssrc: u32) -> Vec<MediaFrame> {
+    fn receive(&mut self, raw: &[u8]) -> Vec<MediaFrame> {
         let mut frames = Vec::new();
-        let result = RtpTrivialPacket::decode_exact(raw)
-            .map_err(MpegPsAdapterError::from)
-            .and_then(|packet| {
-                if expected_ssrc != 0 && packet.header.ssrc != expected_ssrc {
-                    return Ok(());
-                }
-                self.depacketizer.push_packet(&packet, &mut frames)
-            });
+        let result = (|| -> Result<(), MpegPsAdapterError> {
+            let packet = RtpTrivialPacket::decode_exact(raw)?;
+            self.depacketizer.push_packet(&packet, &mut frames)
+        })();
         if let Err(error) = result
             && let Some(count) = self.failures.record()
         {
@@ -1218,11 +1334,10 @@ impl<'a> PsIngest<'a> {
 
 async fn forward_rtp_packet(
     raw: &[u8],
-    expected_ssrc: u32,
     ingest: &mut PsIngest<'_>,
     publication: &stream_center::events::Publication,
 ) -> bool {
-    for frame in ingest.receive(raw, expected_ssrc) {
+    for frame in ingest.receive(raw) {
         if publication.send(frame).await.is_err() {
             return false;
         }
@@ -1235,12 +1350,13 @@ async fn stop_media_task(
     media_tasks: &mut HashMap<String, MediaTaskEntry>,
     stream_calls: &mut HashMap<StreamIdentifier, String>,
 ) {
+    let mut session = None;
     if let Some(entry) = media_tasks.remove(call_id) {
+        session = entry.session;
         if stream_calls.get(&entry.stream_id).map(String::as_str) == Some(call_id) {
             stream_calls.remove(&entry.stream_id);
         }
-        entry.stop.cancel();
-        if let Err(error) = entry.handle.await {
+        if let Err(error) = entry.task.shutdown().await {
             tracing::warn!(
                 call_id,
                 cancelled = error.is_cancelled(),
@@ -1248,6 +1364,9 @@ async fn stop_media_task(
                 "GB/T 28181 media task did not complete normally"
             );
         }
+    }
+    if let Some(guard) = session {
+        close_media_session(guard);
     }
 }
 
@@ -1360,14 +1479,23 @@ mod tests {
         let packet = packetizer.packetize(&records, 0).unwrap()[0]
             .encode_to_bytes()
             .unwrap();
-        let mut ingest = PsIngest::new("prefix-test");
-        assert!(ingest.receive(&packet, 41).is_empty());
-        assert_eq!(ingest.failures.total(), 0);
-        assert!(matches!(ingest.receive(&packet, 42).as_slice(),
+        let mut zero = PsIngest::new("negotiated-zero", 0);
+        assert!(zero.receive(&packet).is_empty());
+        assert_eq!(zero.failures.total(), 0);
+        let mut from_zero = PsRtpPacketizer::try_new(96, 0, 0, 1200).unwrap();
+        let same_sequence = from_zero.packetize(&records, 0).unwrap()[0]
+            .encode_to_bytes()
+            .unwrap();
+        assert!(matches!(
+            zero.receive(&same_sequence).as_slice(),
+            [MediaFrame::AudioConfig { .. }, MediaFrame::Audio { .. }]
+        ));
+        let mut ingest = PsIngest::new("prefix-test", 42);
+        assert!(matches!(ingest.receive(&packet).as_slice(),
             [MediaFrame::AudioConfig { .. }, MediaFrame::Audio { payload, .. }]
             if payload.as_ref() == [0x21]));
         assert_eq!(ingest.failures.total(), 1);
-        assert!(ingest.receive(&[], 42).is_empty());
+        assert!(ingest.receive(&[]).is_empty());
         assert_eq!(ingest.failures.total(), 2);
     }
 
@@ -1377,7 +1505,7 @@ mod tests {
         use wire_codec::WireEncode;
 
         let mut packetizer = PsRtpPacketizer::try_new(96, 42, 0, 1200).unwrap();
-        let mut ingest = PsIngest::new("damaged-ps");
+        let mut ingest = PsIngest::new("damaged-ps", 42);
         for bytes in [
             &[0, 0, 1, 0xe0, 0, 0][..],
             &[
@@ -1388,13 +1516,13 @@ mod tests {
             let raw = packetizer.packetize(&data, 0).unwrap()[0]
                 .encode_to_bytes()
                 .unwrap();
-            assert!(ingest.receive(&raw, 42).is_empty());
+            assert!(ingest.receive(&raw).is_empty());
             assert_eq!(ingest.failures.total(), 1);
         }
     }
 
     #[tokio::test]
-    async fn dropping_media_entry_aborts_a_blocked_receiver_without_external_cancellation() {
+    async fn dropping_media_task_aborts_a_blocked_receiver_without_external_cancellation() {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let (ready, started) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
@@ -1403,15 +1531,9 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let stop = CancellationToken::new();
-        let entry = MediaTaskEntry {
-            generation: 1,
-            stream_id: StreamIdentifier::new("gb28181".to_owned(), "test".to_owned()).unwrap(),
-            stop: stop.clone(),
-            established_tx: watch::channel(None).0,
-            handle: tokio_util::task::AbortOnDropHandle::new(handle),
-        };
+        let task = MediaTask::new(stop.clone(), handle);
         started.await.unwrap();
-        drop(entry);
+        drop(task);
         assert!(
             tokio::time::timeout(Duration::from_secs(1), rx)
                 .await
@@ -1421,32 +1543,39 @@ mod tests {
         assert!(!stop.is_cancelled());
     }
 
-    #[tokio::test]
-    async fn media_needs_a_confirmed_dialog_and_final_ssrc() {
+    #[tokio::test(start_paused = true)]
+    async fn late_answer_starts_a_fresh_passive_tcp_budget_and_keeps_zero_ssrc() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let (tx, mut rx) = watch::channel(None);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        assert!(
-            wait_for_media(&mut rx, tokio::time::Instant::now())
-                .await
-                .is_none()
-        );
-        let peer = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let setup = async {
+            let info = wait_for_media(&mut rx).await.unwrap();
+            assert_eq!(info.expected_ssrc, 0);
+            info.accept_passive(&listener, "late-answer").await
+        };
+        tokio::pin!(setup);
+        tokio::select! {
+            biased;
+            _ = &mut setup => panic!("media before negotiation"),
+            _ = tokio::time::sleep(TCP_ACCEPT_TIMEOUT - Duration::from_millis(250)) => {}
+        }
         tx.send(Some(MediaEstablished {
-            remote_ip: peer,
+            remote_ip: listener.local_addr().unwrap().ip(),
             remote_port: 40000,
-            expected_ssrc: 222,
+            expected_ssrc: 0,
         }))
         .unwrap();
-        assert_eq!(
-            wait_for_media(&mut rx, deadline)
-                .await
-                .unwrap()
-                .expected_ssrc,
-            222
-        );
+        let answered = tokio::time::Instant::now();
+        assert!(setup.await.is_none());
+        assert_eq!(answered.elapsed(), TCP_ACCEPT_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_closed_dialog_cannot_activate_its_media_socket() {
         let (tx, mut rx) = watch::channel(None);
         drop(tx);
-        assert!(wait_for_media(&mut rx, deadline).await.is_none());
+        assert!(wait_for_media(&mut rx).await.is_none());
     }
 
     #[tokio::test]
@@ -1467,5 +1596,92 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(accepted.peer_addr().unwrap(), allowed.local_addr().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod media_observation_tests {
+    use super::*;
+
+    fn offer(hub: &ObservabilityHub) -> Option<MediaSession> {
+        MediaNode::register(
+            hub,
+            "invite",
+            &StreamIdentifier::new("gb".to_owned(), "camera".to_owned()).unwrap(),
+            PublicationId::default(),
+            "127.0.0.1:5060".parse().unwrap(),
+            GbMediaTransport::Udp,
+        )
+    }
+
+    fn answer(expected_ssrc: u32) -> MediaEstablished {
+        MediaEstablished {
+            remote_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            remote_port: 6000,
+            expected_ssrc,
+        }
+    }
+
+    #[test]
+    fn rejected_or_abandoned_invite_never_counts_as_an_active_session() {
+        for receiver_exited in [false, true] {
+            let hub = ObservabilityHub::with_defaults();
+            let session = offer(&hub);
+            let (tx, rx) = watch::channel(None);
+            let pending = hub
+                .get_node(Some("gb28181_session"), "invite", false)
+                .unwrap();
+            assert_eq!(pending.snapshot["established"], false);
+            assert!(pending.recent_events.is_empty());
+            if receiver_exited {
+                drop(rx);
+                establish_media(&tx, session.as_ref(), answer(123));
+            }
+            if let Some(guard) = session {
+                close_media_session(guard);
+            }
+            let archived = hub.get_instance(&pending.meta.instance_id).unwrap();
+            assert_eq!(archived.snapshot["established"], false);
+            assert!(matches!(
+                archived.lifecycle,
+                observability::NodeLifecycle::Closed { reason, .. } if reason == "negotiation_failed"
+            ));
+            // A session terminal event is armed only by NodeGuard::activate.
+            assert!(archived.recent_events.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_the_first_delivered_answer_commits_the_media_route_and_activation() {
+        for hub in [ObservabilityHub::with_defaults(), ObservabilityHub::noop()] {
+            let session = offer(&hub);
+            let (tx, rx) = watch::channel(None);
+            establish_media(&tx, session.as_ref(), answer(123));
+            establish_media(&tx, session.as_ref(), answer(456));
+            assert_eq!(rx.borrow().as_ref().unwrap().expected_ssrc, 123);
+            drop(rx);
+            if let Some(guard) = session {
+                close_media_session(guard);
+            }
+            if hub.is_active() {
+                let archived = hub
+                    .get_node(Some("gb28181_session"), "invite", true)
+                    .unwrap();
+                assert_eq!(archived.snapshot["established"], true);
+                assert_eq!(archived.snapshot["ssrc"], 123);
+                assert!(matches!(
+                    archived.lifecycle,
+                    observability::NodeLifecycle::Closed { reason, .. } if reason == "media_ended"
+                ));
+                assert_eq!(
+                    archived
+                        .recent_events
+                        .iter()
+                        .map(|e| e.kind.as_str())
+                        .collect::<Vec<_>>(),
+                    ["gb28181.dialog_established", "gb28181.closed"]
+                );
+            }
+        }
     }
 }

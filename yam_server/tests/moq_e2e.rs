@@ -128,6 +128,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
         },
         srt: Default::default(),
         rist: Default::default(),
+        gb28181: Default::default(),
         monitoring: None,
     })
     .with_moq_cert_hashes_getter(Arc::new(move || cert_hashes_handle.current_sha256_hashes()));
