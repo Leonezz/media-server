@@ -202,9 +202,16 @@ pub(super) fn load(
         );
         match page {
             Ok(Some(page)) => {
-                if page.unit_error(unit).is_some() {
-                    out.report
-                        .partial(json!({"code":"corrupted","unit_id":unit}));
+                if let Some(issue) = page.unit_error(unit) {
+                    let diagnostic = match issue {
+                        analyzer_core::InspectMessage::Invalid(_) => {
+                            json!({"code":"corrupted","unit_id":unit})
+                        }
+                        analyzer_core::InspectMessage::Unsupported { cause, .. } => {
+                            json!({"code":"unsupported_configuration","unit_id":unit,"cause":cause.code()})
+                        }
+                    };
+                    out.report.partial(diagnostic);
                 }
                 *view = page;
             }

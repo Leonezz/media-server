@@ -125,6 +125,8 @@ pub struct SessionState {
     pub prev_watch_values: HashMap<String, String>,
 
     pub decode_action: Option<analyzer_core::presentation::DecodeActionId>,
+    /// Programme bound to the current decode generation, if explicitly selected.
+    pub decode_program: Option<analyzer_playback::AudioProgram>,
     pub decode_gen: DecodeGen,
     pub pending_decode_frame: Option<FrameId>,
     pub decode_summary: Option<DecodeSummary>,
@@ -252,6 +254,7 @@ impl SessionState {
             watch_overrides: HashMap::new(),
             prev_watch_values: HashMap::new(),
             decode_action: None,
+            decode_program: None,
             decode_gen: DecodeGen(0),
             pending_decode_frame: None,
             decode_summary: None,
@@ -280,6 +283,43 @@ impl SessionState {
     pub fn refresh_stage_data(&mut self) {
         self.stage_data =
             project_stage_data(self.playback, &self.session, self.selection.stage_anchor());
+    }
+
+    pub(crate) fn select_audio_program(
+        &mut self,
+        requested: Option<analyzer_playback::AudioProgram>,
+    ) -> Vec<AppEffect> {
+        let StageDataKind::Audio {
+            frame_id,
+            ref params,
+            ..
+        } = self.stage_data
+        else {
+            return Vec::new();
+        };
+        let Some(frame) = self.session.frame(frame_id) else {
+            return Vec::new();
+        };
+        if requested.is_some_and(|program| !params.program_choices().any(|p| p == program)) {
+            return Vec::new();
+        }
+        // Represent the default once. A missing service on a subsequent
+        // record remains selected so the decoder can report the gap.
+        let selected = requested.filter(|p| Some(*p) != params.program_choices().next());
+        if self.decode_program == selected {
+            return Vec::new();
+        }
+        self.audio_focus = crate::AudioFocus {
+            program: selected.map(|program| crate::AudioTrackProgram {
+                track: frame.track_id,
+                program,
+            }),
+            channel: 0,
+            bin: None,
+            sample: None,
+            ..self.audio_focus
+        };
+        self.request_selected_decode()
     }
 
     /// A single generation covers the selected medium. Switching away invalidates
@@ -315,9 +355,17 @@ impl SessionState {
             }
             _ => None,
         };
-        if target == requested && action == self.decode_action {
+        let program = match self.stage_data {
+            StageDataKind::Audio { frame_id, .. } => self
+                .audio_focus
+                .program
+                .and_then(|choice| choice.for_track(self.session.frame(frame_id)?.track_id)),
+            _ => None,
+        };
+        if target == requested && action == self.decode_action && program == self.decode_program {
             return Vec::new();
         }
+        self.decode_program = program;
         self.decode_action = action;
         self.decode_gen = self.decode_gen.next();
         self.decode_summary = None;

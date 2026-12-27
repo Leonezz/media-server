@@ -1,6 +1,8 @@
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
-use super::{SpectrumInfo, block::invalid, coupling::Coupling, remaining};
+use super::{
+    Span, SpectrumInfo, aht::Hybrid, block::invalid, coupling::Coupling, remaining, spx::Extension,
+};
 use crate::Ac3Error;
 
 /// AC-3 audio block spectral exponent strategies, channel bandwidth codes, differential exponent groups, gain ranges, and quantized mantissas.
@@ -133,13 +135,15 @@ pub(super) struct Spectrum {
     pub delta: [i16; 50],
     pub exponents: [u8; 256],
     pub bap: [u8; 256],
+    pub hybrid: Option<Hybrid>,
     pub coefficients: [f32; 256],
     mantissa_bits: usize,
 }
 
 impl Spectrum {
-    pub fn new() -> Self {
+    pub fn new(selection: Option<Span>) -> Self {
         Self {
+            hybrid: selection.map(Hybrid::Selected),
             start: 0,
             end: 0,
             strategy: 0,
@@ -157,7 +161,7 @@ impl Spectrum {
         }
     }
 
-    pub fn info(&self) -> SpectrumInfo {
+    pub fn info(&self, frame_end: usize) -> SpectrumInfo {
         SpectrumInfo {
             start_bin: self.start as u16,
             end_bin: self.end as u16,
@@ -166,7 +170,11 @@ impl Spectrum {
             bit_allocation: self.bap[self.start..self.end].to_vec(),
             mantissa_bits: self.mantissa_bits,
             snr_offset: self.snr_offset,
-            fast_gain_code: self.fast_gain_code,
+            fast_gain_code: self
+                .hybrid
+                .as_ref()
+                .map_or(self.fast_gain_code, Hybrid::fast_gain_code),
+            adaptive_hybrid: self.hybrid.as_ref().map(|h| h.info(frame_end)),
         }
     }
 
@@ -176,11 +184,12 @@ impl Spectrum {
         channels: &mut [Self],
         full_band: usize,
         cpl: &mut Coupling,
+        extension: &Extension,
         plan: Option<&super::plan::BlockPlan>,
     ) -> Result<(), Ac3Error> {
         let f = Syntax::F;
         let (full, lfe) = channels.split_at_mut(full_band);
-        if cpl.active {
+        if cpl.active() {
             let coupled = &mut cpl.spectrum;
             let needed = cpl.newly_active || cpl.start != coupled.start || cpl.end != coupled.end;
             coupled.strategy = match plan {
@@ -190,8 +199,16 @@ impl Spectrum {
             coupled.start = cpl.start;
             coupled.end = cpl.end;
         }
+        // Only independent full-bandwidth channels signal chbwcod.
+        let boundary = |ch| {
+            if cpl.includes(ch) {
+                Some(cpl.start)
+            } else {
+                extension.channel_start(ch)
+            }
+        };
         for (idx, spectrum) in full.iter_mut().enumerate() {
-            let required = block == 0 || (cpl.includes(idx) && spectrum.end != cpl.start);
+            let required = block == 0 || boundary(idx).is_some_and(|end| spectrum.end != end);
             spectrum.strategy = match plan {
                 Some(p) => checked_strategy(block, f.chexpstr, p.exponents[idx], required)?,
                 None => b.scope_indexed(f.strategy, idx as u32, |b| {
@@ -208,8 +225,8 @@ impl Spectrum {
         }
         for (idx, spectrum) in full.iter_mut().enumerate() {
             if spectrum.strategy != 0 {
-                spectrum.end = if cpl.includes(idx) {
-                    cpl.start
+                spectrum.end = if let Some(end) = boundary(idx) {
+                    end
                 } else {
                     let code = b.scope_indexed(f.bandwidth, idx as u32, |b| {
                         b.try_map_bits(f.chbwcod, 6, |v| {
@@ -225,7 +242,7 @@ impl Spectrum {
             }
         }
 
-        if cpl.active && cpl.spectrum.strategy != 0 {
+        if cpl.active() && cpl.spectrum.strategy != 0 {
             b.scope(f.coupling, |b| {
                 cpl.spectrum
                     .expand_exponents(b, block, f.cplabsexp, f.cplexps)
@@ -328,11 +345,26 @@ impl Dither {
         Self(0xa3c0_0000 | u32::from(seed))
     }
 
-    pub fn value(&mut self, exponent: u8) -> f32 {
+    fn draw(&mut self) -> f32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
-        let sample = (self.0 as i32) as f32 * (std::f32::consts::FRAC_1_SQRT_2 / 2147483648.);
+        (self.0 as i32) as f32
+    }
+
+    /// E.2.6.4.2.4 requires zero mean and unit variance for SPX. A
+    /// uniform variate on [-sqrt(3), sqrt(3)] has that normalization.
+    pub fn unit_variance(&mut self) -> f32 {
+        self.draw() * (3_f32.sqrt() / 2147483648.)
+    }
+
+    /// Uniform mantissa in the transform domain, before the six-point IDCT.
+    pub fn hybrid(&mut self) -> f32 {
+        self.draw() * (0.5 / 2147483648.)
+    }
+
+    pub fn value(&mut self, exponent: u8) -> f32 {
+        let sample = self.draw() * (std::f32::consts::FRAC_1_SQRT_2 / 2147483648.);
         sample / (1u32 << exponent) as f32
     }
 }
@@ -369,6 +401,11 @@ impl Mantissas {
     ) -> Result<(), Ac3Error> {
         let initial = remaining(b);
         spectrum.coefficients.fill(0.);
+        if spectrum.hybrid.is_some() {
+            Hybrid::reconstruct(b, block, spectrum, noise)?;
+            spectrum.mantissa_bits = initial - remaining(b);
+            return Ok(());
+        }
         for bin in spectrum.start..spectrum.end {
             let bap = spectrum.bap[bin];
             let exponent = spectrum.exponents[bin];

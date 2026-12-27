@@ -261,7 +261,7 @@ impl Allocation {
             self.read_enhanced(b, block, full_band, channels, cpl, plan)?;
         } else if update(b, block, f.snroffste, block == 0)? {
             self.coarse = b.u8_bits(f.csnroffst, 6)?;
-            if cpl.active {
+            if cpl.active() {
                 cpl.spectrum.fine = b.u8_bits(f.cplfsnroffst, 4)?;
                 cpl.spectrum.fast_gain_code = b.u8_bits(f.cplfgaincod, 3)?;
             }
@@ -277,7 +277,7 @@ impl Allocation {
                 lfe.fast_gain_code = b.u8_bits(f.lfefgaincod, 3)?;
             }
         }
-        if cpl.active
+        if cpl.active()
             && ((plan.is_some() && cpl.newly_active)
                 || update(b, block, f.cplleake, cpl.newly_active)?)
         {
@@ -293,12 +293,18 @@ impl Allocation {
 
         let silent = self.coarse == 0
             && channels.iter().all(|ch| ch.fine == 0)
-            && (!cpl.active || cpl.spectrum.fine == 0);
+            && (!cpl.active() || cpl.spectrum.fine == 0);
         let hearing = &HEARING[usize::from(config.fscod)];
         for spectrum in channels
             .iter_mut()
-            .chain(cpl.active.then_some(&mut cpl.spectrum))
+            .chain(cpl.active().then_some(&mut cpl.spectrum))
         {
+            // AHT transmitted all six blocks in block zero. Continue reading
+            // allocation controls for the other spectra, but never reinterpret
+            // an already decoded vector using a later block's mask.
+            if block != 0 && spectrum.hybrid.is_some() {
+                continue;
+            }
             spectrum.snr_offset = (i16::from(self.coarse) - 15) * 64 + i16::from(spectrum.fine) * 4;
             if silent {
                 spectrum.bap.fill(0);
@@ -340,7 +346,7 @@ impl Allocation {
                 if matches!(snr, Snr::Block) {
                     common = Some(b.u8_bits(f.blkfsnroffst, 4)?);
                 } else {
-                    if cpl.active {
+                    if cpl.active() {
                         cpl.spectrum.fine = b.u8_bits(f.cplfsnroffst, 4)?;
                     }
                     for (i, s) in channels[..full_band].iter_mut().enumerate() {
@@ -360,7 +366,7 @@ impl Allocation {
             }
         }
         if plan.fast_gain && b.bit(f.fgaincode)? {
-            if cpl.active {
+            if cpl.active() {
                 cpl.spectrum.fast_gain_code = b.u8_bits(f.cplfgaincod, 3)?;
             }
             for (i, s) in channels[..full_band].iter_mut().enumerate() {
@@ -397,6 +403,11 @@ impl Allocation {
             });
         }
 
+        let pointers = if spectrum.hybrid.is_some() {
+            &HEBAP
+        } else {
+            &BAP
+        };
         let gain = 128 * (1 + i16::from(spectrum.fast_gain_code));
         let mut fast = self.fast_leak;
         let mut slow = self.slow_leak;
@@ -406,7 +417,9 @@ impl Allocation {
         let mut direct = first == 0;
         for band in first..end {
             let energy = power[band];
-            if band < 20 && band + 1 < end {
+            // Enhanced coupling can start as low as band 13. Coupling
+            // always uses the leak path, even below the usual cutoff.
+            if first == 0 && band < 20 && band + 1 < end {
                 if power[band + 1] == energy + 256 {
                     low = if band < 7 { 384 } else { 320 };
                 } else if power[band + 1] < energy {
@@ -437,7 +450,7 @@ impl Allocation {
                 ((mask - spectrum.snr_offset - self.floor).max(0) & 0x1fe0) + self.floor;
             for bin in EDGES[band].max(spectrum.start)..EDGES[band + 1].min(spectrum.end) {
                 let index = ((psd(bin) - threshold) >> 5).clamp(0, 63);
-                spectrum.bap[bin] = BAP[index as usize];
+                spectrum.bap[bin] = pointers[index as usize];
             }
         }
     }
@@ -451,7 +464,7 @@ fn read_deltas(
 ) -> Result<(), Ac3Error> {
     let f = Syntax::F;
     let mut cpl_mode = 0;
-    if cpl.active {
+    if cpl.active() {
         cpl_mode = mode(b, block, f.cpldeltbae, cpl.newly_active)?;
     }
     let mut modes = [0; 5];
@@ -584,3 +597,33 @@ const BAP: [u8; 64] = [
     10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14,
     15, 15, 15, 15, 15, 15, 15, 15, 15,
 ];
+
+// ETSI TS 102 366 V1.4.1, Table E.2.1.
+#[rustfmt::skip]
+const HEBAP: [u8; 64] = [
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  8,  8,  8,  9,  9,  9, 10,
+    10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14,
+    14, 14, 14, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18,
+    18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19,
+];
+
+#[test]
+fn enhanced_coupling_below_band_20_uses_leaks_without_low_frequency_compensation() {
+    // Clause 6.2: only spectra starting at DC enter calc_lowcomp.
+    // At bin 13 the next PSD rises by 256. The coupling excitation is
+    // 2560 - 640, so a zero SNR offset gives BAP[640/32] = 7.
+    let mut allocation = Allocation {
+        fast_leak: 768,
+        slow_leak: 768,
+        ..Default::default()
+    };
+    allocation.set_parameters([2, 1, 1, 2, 7]);
+    let mut spectrum = Spectrum::new(None);
+    spectrum.start = 13;
+    spectrum.end = 73;
+    spectrum.fast_gain_code = 4;
+    spectrum.exponents[13] = 4;
+    spectrum.exponents[14..73].fill(2);
+    allocation.allocate(&mut spectrum, &HEARING[0]);
+    assert_eq!(spectrum.bap[13], 7);
+}

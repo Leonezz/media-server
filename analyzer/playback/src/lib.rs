@@ -14,16 +14,17 @@ use model::{PictureGeometry, PredictionCell, VideoBlock};
 
 mod audio;
 pub use audio::{
-    AudioOrigin, AudioProbe, AudioRegion, AudioSeries, ChannelLayout, Speaker,
-    audio_clock_tolerance_us,
+    AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioRegionPage, AudioSeries,
+    AudioSharing, AudioSynthesis, AudioTerm, AudioWindow, AudioWindowKind, AudioWindowValues,
+    ChannelLayout, SharedOutputs, Speaker, audio_clock_tolerance_us,
 };
 mod context;
 pub use context::{AudioChannelPlot, AudioContext, AudioSpan, SpanLevels};
 mod providers;
 pub use providers::{
-    AudioCursor, AudioProvider, DecodePurpose, DuplicateProvider, MAX_ANALYSIS_RECORDS, Playback,
-    UnitInspector, UnitPageError, VideoBackend, VideoCursor, VideoProbes, VideoProvider,
-    read_unit_page,
+    AudioBackend, AudioCursor, AudioFactory, AudioProgram, AudioProvider, DecodePurpose,
+    DuplicateProvider, MAX_ANALYSIS_RECORDS, Playback, UnitInspector, UnitPageError, VideoBackend,
+    VideoCursor, VideoProbes, VideoProvider, read_unit_page,
 };
 
 pub mod errors;

@@ -32,6 +32,15 @@ impl BitEncode for AudioSpecificConfig {
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         self.audio_object_type.check_specific_config()?;
+        match (&self.specific_config, self.audio_object_type) {
+            (SpecificConfig::ELD(config), AudioObjectType::ERAACELD) => {
+                config.validate_layout(self.channel_configuration)?;
+            }
+            (SpecificConfig::ELD(_), _) | (_, AudioObjectType::ERAACELD) => {
+                return Err(AACCodecError::InvalidSyntax("mismatched ELD configuration"));
+            }
+            _ => {}
+        }
         if self.ep_config.is_some() != self.audio_object_type.has_ep_config() {
             return Err(AACCodecError::InvalidSyntax(
                 "epConfig presence does not match audioObjectType",

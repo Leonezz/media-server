@@ -15,17 +15,12 @@ pub(super) fn asc_duration(source: &crate::ByteSource, header: &crate::MediaFram
 
 /// Preserve independently readable metadata even for an unsupported profile.
 pub(crate) fn aac_output(asc: &AudioSpecificConfig) -> (Option<u32>, Option<u16>) {
-    match codec_common::audio::AudioFormat::try_from(asc) {
-        Ok(format) => (
-            Some(format.sample_rate.as_hz()),
-            Some(format.channels.count().into()),
-        ),
-        Err(_) => (
-            asc.sampling_frequency
-                .or_else(|| asc.sampling_frequency_index.get_sampling_frequency()),
-            asc.core_channels().map(u16::from),
-        ),
-    }
+    // Each property may be known without the other. In particular a
+    // downmix count cannot stand in for an unknown spatial output.
+    (
+        asc.output_sample_rate(),
+        asc.output_channels().map(u16::from),
+    )
 }
 
 pub(crate) fn configured_duration(asc: &AudioSpecificConfig) -> Option<u64> {
@@ -118,6 +113,7 @@ impl AudioAnalyzer for Aac {
             )
             .ok()?;
             return Some(crate::AudioProperties {
+                programs: Vec::new(),
                 sample_rate: Some(header.sample_rate),
                 channels: header.channels().or_else(|| {
                     let codec_common::audio::AudioConfig::AAC(asc) =
@@ -145,6 +141,7 @@ impl AudioAnalyzer for Aac {
         };
         let (sample_rate, channels) = aac_output(&asc);
         Some(crate::AudioProperties {
+            programs: Vec::new(),
             sample_rate,
             channels,
             bit_rate: None,
@@ -265,6 +262,7 @@ impl AudioAnalyzer for Opus {
             .get()
         };
         Some(crate::AudioProperties {
+            programs: Vec::new(),
             sample_rate: Some(48_000),
             channels: Some(channels.into()),
             bit_rate: None,
@@ -329,6 +327,7 @@ impl AudioAnalyzer for Fixed {
         let bytes = session.sample_bytes(frame, 4096).ok()?;
         let info = (self.framing.parse)(bytes).ok()?.info;
         Some(crate::AudioProperties {
+            programs: Vec::new(),
             sample_rate: Some(info.rate),
             channels: Some(info.channels.into()),
             bit_rate: Some(info.bitrate),
@@ -379,6 +378,7 @@ impl AudioAnalyzer for SampleAudio {
         _frame: &crate::MediaFrame,
     ) -> Option<crate::AudioProperties> {
         Some(crate::AudioProperties {
+            programs: Vec::new(),
             sample_rate: Some(self.rate),
             channels: Some(1),
             bit_rate: Some(self.bitrate),

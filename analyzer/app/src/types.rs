@@ -327,10 +327,26 @@ pub enum AudioPlot {
     Spectrum,
 }
 
+/// Programme IDs are local to a track. Navigation may temporarily show
+/// another track or a non-audio record without changing this selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioTrackProgram {
+    pub track: TrackId,
+    pub program: analyzer_playback::AudioProgram,
+}
+
+impl AudioTrackProgram {
+    pub fn for_track(self, track: TrackId) -> Option<analyzer_playback::AudioProgram> {
+        (self.track == track).then_some(self.program)
+    }
+}
+
 /// Navigation stores the sample index, FFT bin and presentation choices. PCM,
 /// scrolling, output devices and playback are owned by the active window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioFocus {
+    #[serde(default)]
+    pub program: Option<AudioTrackProgram>,
     pub scope: AudioScope,
     pub plot: AudioPlot,
     #[serde(default)]
@@ -351,6 +367,7 @@ impl AudioFocus {
 impl Default for AudioFocus {
     fn default() -> Self {
         Self {
+            program: None,
             scope: AudioScope::Context,
             plot: AudioPlot::Waveform,
             channel: 0,

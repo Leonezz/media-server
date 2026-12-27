@@ -4,8 +4,8 @@ use std::str::FromStr;
 
 use bytes::Buf;
 use wire_codec::{
-    BitSpan, ByteReader, ByteWriter, InspectReport, InspectTextReader, NodeStatus, PlainTextReader,
-    StructSchema, SyntaxDiagnostic, TextCursor, TextInspect, WireDecode, WireEncode, WireSchema,
+    ByteReader, ByteWriter, PlainTextReader, StructSchema, TextCursor, TextInspect, WireDecode,
+    WireEncode, WireSchema,
 };
 
 use crate::{
@@ -138,30 +138,6 @@ impl TextInspect for Mpd {
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         parser::decode_mpd_cursor(cursor)
-    }
-
-    fn inspect_text(text: &str) -> InspectReport<Self, Self::Error> {
-        let mut cursor = InspectTextReader::new_root(Self::SCHEMA.root, text);
-        let parsed = Self::decode_text(&mut cursor);
-        let mut report = cursor.finish(parsed);
-        if let Err(ref err) = report.parsed
-            && report.tree.diagnostics.is_empty()
-            && let Some(root) = report.tree.nodes.first_mut()
-        {
-            root.status = NodeStatus::Invalid;
-            let root_id = root.id;
-            let span = if root.span.effective_bits > 0 {
-                root.span
-            } else {
-                BitSpan::from_byte_range(0, text.len())
-            };
-            report.tree.diagnostics.push(SyntaxDiagnostic {
-                node_id: root_id,
-                span,
-                message: err.to_string(),
-            });
-        }
-        report
     }
 }
 

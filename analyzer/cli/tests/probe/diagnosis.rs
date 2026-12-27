@@ -253,6 +253,39 @@ fn doctor_retains_the_preroll_record_for_invalid_and_unsupported_audio() {
         assert_eq!(e["status"], status);
         assert_eq!(e["reason"], reason);
         assert_eq!(e["cause"], json!(cause));
+
+        // Grafting the contextual tree must preserve the same distinction.
+        // The raw diagnostic text is deliberately absent from CLI output.
+        let detail = json_status(
+            &[
+                "inspect",
+                path.to_str().unwrap(),
+                "--record",
+                "0",
+                "--layer",
+                "unit",
+                "--deep",
+                "--limit",
+                "1",
+                "--require-complete",
+            ],
+            5,
+        );
+        let diagnostics = detail["diagnostics"].as_array().unwrap();
+        let expected = match cause {
+            Some(code) => json!({"code":"unsupported_configuration","unit_id":0,"cause":code}),
+            None => json!({"code":"corrupted","unit_id":0}),
+        };
+        assert!(diagnostics.contains(&expected), "{detail}");
+        assert_eq!(
+            diagnostics.iter().any(|d| d["code"] == "corrupted"),
+            cause.is_none()
+        );
+        assert_eq!(
+            diagnostics.iter().any(|d| d["code"] == "syntax_diagnostic"),
+            cause.is_none(),
+            "{detail}"
+        );
     }
 }
 

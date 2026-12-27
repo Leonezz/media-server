@@ -221,7 +221,7 @@ pub(super) fn inspect(
         &Access<'_>,
         Bytes,
         &mut dyn FnMut() -> bool,
-    ) -> Result<(SyntaxTree, Option<String>), AudioIssue>,
+    ) -> Result<(SyntaxTree, Option<analyzer_core::InspectMessage>), AudioIssue>,
 ) -> Result<InspectView, FrameError> {
     let run = || {
         check(cancelled)?;

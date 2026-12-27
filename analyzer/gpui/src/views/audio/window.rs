@@ -539,9 +539,14 @@ mod tests {
     fn playback_regions_never_cross_a_missing_packet_or_hidden_edge() {
         let session =
             analyzer_inputs::Inputs::from_bytes("test.aac", DEMO_AAC_ADTS.into(), None).unwrap();
-        let mut data =
-            analyze_audio_context(crate::playback(), &session, FrameId(1), 1, &false.into())
-                .unwrap();
+        let mut data = analyze_audio_context(
+            crate::playback().audio(),
+            &session,
+            FrameId(1),
+            1,
+            &false.into(),
+        )
+        .unwrap();
         assert_eq!(
             nearby(&data, FrameId(1), 0..data.samples(), false),
             Some(1024..2048)

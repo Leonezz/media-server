@@ -283,7 +283,7 @@ impl SessionState {
             });
             self.unit_failure = None;
             *view = Arc::new(child);
-            self.inspect_error = view.error_message.clone();
+            self.inspect_error = view.error_message.as_deref().map(str::to_owned);
             if self.byte_domain.is_none() {
                 self.byte_domain = Some(crate::ByteDomain::Received);
             }
@@ -298,7 +298,7 @@ impl SessionState {
     pub(crate) fn leave_packet(&mut self) {
         if let Some(branch) = self.packet_branch.take() {
             self.unit_failure = None;
-            self.inspect_error = branch.parent.error_message.clone();
+            self.inspect_error = branch.parent.error_message.as_deref().map(str::to_owned);
             self.inspect_view = Some(branch.parent);
             self.select_syntax_node(branch.node);
             self.refresh_watches();

@@ -402,10 +402,9 @@ pub(super) fn inspect_unit(
                 stop,
             );
             let error = report.parsed.err().map(|e| {
-                VideoIssue::from(e)
-                    .at(unit.frame_id, "avc.inspect")
-                    .summary()
-                    .to_owned()
+                crate::errors::video_inspection_error(
+                    VideoIssue::from(e).at(unit.frame_id, "avc.inspect"),
+                )
             });
             let range = unit.byte_range.clone();
             let backing = ByteBacking::StreamSlice {

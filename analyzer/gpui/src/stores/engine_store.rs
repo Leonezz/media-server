@@ -531,7 +531,7 @@ impl EngineStore {
                     let cache = self.caches.entry(session_id).or_default();
                     let mode = match tab.stage_data {
                         StageDataKind::Video { .. } => DecodeMode::Video(cache.channel),
-                        StageDataKind::Audio { .. } => DecodeMode::Audio,
+                        StageDataKind::Audio { .. } => DecodeMode::Audio(tab.decode_program),
                         _ => continue,
                     };
                     let key = DecodeKey {
@@ -912,9 +912,11 @@ fn matches_target(tab: &SessionState, key: DecodeKey) -> bool {
         && tab.decode_gen == key.decode_gen
         && tab.decode_action == key.action
         && match (&tab.stage_data, key.mode) {
-            (StageDataKind::Video { frame_id, .. }, DecodeMode::Video(_))
-            | (StageDataKind::Audio { frame_id, .. }, DecodeMode::Audio) => {
+            (StageDataKind::Video { frame_id, .. }, DecodeMode::Video(_)) => {
                 *frame_id == key.frame_id
+            }
+            (StageDataKind::Audio { frame_id, .. }, DecodeMode::Audio(program)) => {
+                *frame_id == key.frame_id && program == tab.decode_program
             }
             _ => false,
         }
@@ -1206,7 +1208,7 @@ mod tests {
             session_id: store.engine.active_tab,
             frame_id: audio,
             decode_gen: store.active_tab().decode_gen,
-            mode: DecodeMode::Audio,
+            mode: DecodeMode::Audio(None),
         };
         let error = || AnalyzedAudio {
             key,

@@ -1,8 +1,8 @@
 //! Only paths, typed scalars and coordinates cross the report boundary.
 //! Free text, diagnostic messages and media buffers stay in the session.
 use analyzer_core::{
-    AnalysisSession, ByteBacking, EntityAnchor, EvidenceFields, FieldExplanation, FrameId,
-    InspectView, LineageNode,
+    AnalysisSession, ByteBacking, CoverageSummary, DecodeState, EntityAnchor, EvidenceFields,
+    FieldExplanation, FrameId, InspectMessage, InspectView, LineageNode,
 };
 use serde_json::{Value, json};
 use wire_codec::{
@@ -94,9 +94,13 @@ impl<'a> Output<'a> {
                     .partial(json!({"code":"unresolved_bit","layer":layer}));
             }
         }
-        if view.error_message.is_some() {
-            self.report
-                .partial(json!({"code":"parse_error","layer":layer}));
+        if let Some(issue) = &view.error_message {
+            self.report.partial(match issue {
+                InspectMessage::Invalid(_) => json!({"code":"parse_error","layer":layer}),
+                InspectMessage::Unsupported { cause, .. } => {
+                    json!({"code":"unsupported_configuration","layer":layer,"cause":cause.code()})
+                }
+            });
         }
         self.layers.push(meta);
         self.tree(
@@ -105,7 +109,7 @@ impl<'a> Output<'a> {
             base,
             None,
             focus,
-            node.frame_id.map(|id| (view, id)),
+            Some((view, node.frame_id)),
         );
         Ok(())
     }
@@ -117,10 +121,16 @@ impl<'a> Output<'a> {
         base: Option<usize>,
         attachment: Option<Value>,
         focus: Option<BitPos>,
-        context: Option<(&InspectView, FrameId)>,
+        context: Option<(&InspectView, Option<FrameId>)>,
     ) {
         let id = self.trees.len();
-        let coverage = tree.coverage();
+        // A decoded attachment has its own grammar and failure domain.
+        // Only the enclosing view can explain its own failed wire root.
+        let summary = context.map_or_else(
+            || CoverageSummary::for_tree(tree, None),
+            |(view, _)| view.inspection_summary(),
+        );
+        let coverage = summary.coverage;
         let diagnostics = tree
             .diagnostics
             .iter()
@@ -133,14 +143,7 @@ impl<'a> Output<'a> {
             "omitted_entries":coverage.omitted_entries,"budget_exhausted":coverage.budget_exhausted,
             "root_ok":coverage.root_ok,"diagnostics":diagnostics,"diagnostic_count":tree.diagnostics.len(),
             "ebsp_escapes":tree.ebsp_escapes}));
-        if coverage.is_partial() || !coverage.root_ok || !tree.diagnostics.is_empty() {
-            self.report.partial(
-                json!({"code":if coverage.budget_exhausted {"budget_exceeded"}
-                else if !coverage.root_ok || !tree.diagnostics.is_empty() {"syntax_diagnostic"}
-                else if coverage.opaque_ranges > 0 {"opaque_payload"}
-                else {"omitted_ranges"},"tree":id}),
-            );
-        }
+        report_coverage(&mut self.report, id, summary);
         let target = focus.and_then(|pos| match tree.node_at_bit(pos) {
             BitHit::Node(id) => Some(id),
             BitHit::EmulationPreventionByte { enclosing_node, .. } => enclosing_node,
@@ -178,7 +181,7 @@ impl<'a> Output<'a> {
                 let mut row = node_row(tree, id, node, base);
                 if self.request.explain {
                     row["explanation"] = explanation(FieldExplanation::new(node));
-                    if let Some((view, record)) = context {
+                    if let Some((view, Some(record))) = context {
                         if let Some(clock) = view.composition_clock(self.session, record, node.id) {
                             row["explanation"]["clock"] = json!(clock);
                         }
@@ -326,4 +329,46 @@ fn explanation(reading: FieldExplanation) -> Value {
         "quantity":semantics.quantity.map(|q|format!("{q:?}")),
         "citation_policy":format!("{:?}",semantics.citation_policy),
         "table":semantics.values.map(|t|t.name),"value":value,"sources":sources})
+}
+
+fn report_coverage(report: &mut Report, id: usize, summary: CoverageSummary) {
+    let CoverageSummary { coverage, decode } = summary;
+    if coverage.budget_exhausted {
+        report.partial(json!({"code":"budget_exceeded","tree":id}));
+    }
+    // Output truncation and a syntax failure can occur in the same tree.
+    if decode == DecodeState::Failed {
+        report.partial(json!({"code":"syntax_diagnostic","tree":id}));
+    } else if !coverage.budget_exhausted && coverage.has_unexpanded_data() {
+        let code = if coverage.opaque_ranges > 0 {
+            "opaque_payload"
+        } else {
+            "omitted_ranges"
+        };
+        report.partial(json!({"code":code,"tree":id}));
+    }
+}
+
+#[test]
+fn budget_and_recovered_damage_are_independent_report_facts() {
+    for decode in [
+        DecodeState::Ok,
+        DecodeState::Unsupported,
+        DecodeState::Failed,
+    ] {
+        let mut report = Report::new("inspect", None, Value::Null, Value::Null);
+        let coverage = wire_codec::Coverage {
+            root_ok: true,
+            budget_exhausted: true,
+            ..Default::default()
+        };
+        report_coverage(&mut report, 7, CoverageSummary { coverage, decode });
+        let mut expected = vec![json!({"code":"budget_exceeded","tree":7})];
+        if decode == DecodeState::Failed {
+            expected.push(json!({"code":"syntax_diagnostic","tree":7}));
+        }
+        assert_eq!(report.diagnostics, expected);
+        assert_eq!(report.status, "partial");
+        assert_eq!(report.coverage["complete"], false);
+    }
 }

@@ -226,7 +226,11 @@ flowchart TD
    `LineageSlot` per layer and siblings within a layer. A fragmented frame can have several
    transport siblings. [`inspect_lineage_node`](core/src/inspect.rs) dispatches to the relevant
    wire or text inspector. The resulting `InspectView` pairs a `SyntaxTree` with the exact
-   `raw_bytes` its bit spans address.
+   `raw_bytes` its bit spans address. [InspectMessage](core/src/inspect.rs)
+   preserves unsupported coding tools separately from invalid syntax when
+   a contextual page is grafted. The decoder supplies the classification
+   from the error chain. Views can display the summary, while the CLI emits
+   a stable cause code without the original diagnostic text.
 4. **Query.** [`FilterExpr`](core/src/filter.rs) evaluates against candidate frames.
    [`FieldRegistry`](core/src/schema.rs) describes and evaluates `frame.*`, `track.kind`,
    `track.id` and `packet.count`. A path such as `syntax.nal_unit_type` inspects the candidate’s
@@ -1208,6 +1212,99 @@ sample links to that sample. A [negotiated configuration](inputs/src/audio/demux
 can supply a clock and decoder state without creating a byte link. Track discovery,
 sample duration and header inspection remain available without a decoder.
 
+For ER AAC-LD, the channel configuration supplies the order of elements. The
+shallow inspection reads the first tag and the optional pair window flag at
+their actual bit positions. The decoder shares the checked core configuration
+with ingestion and owns the overlap history for 480- or 512-sample windows.
+Both low-delay cores select scale factor bands and TNS ceilings at all
+13 indexed rates. An explicit rate must match an indexed rate. Validate
+any SBR grid independently at the core clock.
+Keep the priming packet for synthesis and apply edits when selecting audible
+samples. Unsupported resilience tools and long-term prediction are reported
+separately from malformed channel syntax.
+
+AAC-ELD uses the same channel ordering but omits the element tag and window
+flags. A single channel starts with its gain. A pair starts with shared band
+information and the mid/side mask. The asymmetric synthesis window contributes
+to three future periods. Retain that history in the decoder and reconstruct it
+on seek. Check ELD extensions and error resilience before interpreting a
+core-only element.
+
+For LD-SBR the ordered full-range elements own one header each. Read their
+payloads after the core and before the ER tail, including a separate CRC
+when signalled. A payload can replace its configuration header. Keep the
+updated grid, predictors and complex low-delay filterbank state in the same
+decoder transaction. For a seek, first recover any in-band changes to the
+ASC frequency tables within the last 512 continuous records. A fresh header
+can still depend on earlier envelope deltas. Replay older records in order
+for predictors, grid resets and phase. Warm the synthesis banks on the last
+32 blocks. At the history limit start with the ASC and the block ordinal
+for the initial grid. A prior override outside this window cannot be recovered
+until it is signalled again. A frame has 15 or 16 analysis slots at the core
+clock and emits 32 or 64 samples per slot. The LFE passes through the banks
+without a replication payload. Report source bits per coded element.
+
+For a trimmed MP4 track, shift the audible interval into raw PCM coordinates
+by one synthesis slot at the ASC output rate when LD-SBR supplies the QMF
+bands. With a standalone LD-MPS analysis and synthesis pair, shift by four
+slots. The accepted core configuration supplies this delay. Keep the original
+edit for compressed export. An unedited track retains every decoded sample.
+
+The ASC owns the LD-SBR header count, output clock and spatial channel
+mapping. Each LD-MPS record is bounded by its own extension length and
+aligned relative to its first bit. Decode the stereo tree parameters there
+and retain any further spatial-layer octets. Preserve independently known
+track properties if one is indeterminate. A mono downmix does not imply
+mono output. Reject unsupported spatial rendering before exposing the
+downmix as playable audio.
+
+The raw AAC syntax reader keeps SBR predictors without allocating synthesis
+filters. On a seek, restore them in coded order inside the same configuration
+and continuity run. The raw reader and the synthesis decoder share the
+history search. A PS refresh can require earlier deltas. Multiple SBR
+elements can replace their headers on different records.
+
+For an LD-MPS 2-1-2 frame using the current track configuration, preserve
+the original sample coordinates through the ancillary header, timing,
+CLD and ICC modes, transmitted indices and deltas, smoothing, temporal
+shaping and optional downmix gain. Relative spatial alignment ends before
+any following AAC fill. The final AAC byte alignment is separate. Keep
+fragments and replacement headers opaque. If the complete OTT vectors
+leave less than one smoothing mode and only zero padding, retain the
+vectors and report the incomplete tail at its start, even if no bit
+remains. Never infer a smoothing value from AAC alignment. RawInspector
+also resolves CLD, ICC and optional downmix-gain indices to fine-scale
+parameter bands. Only the final set of an accepted raw block can update
+the next block. Inspection is read-only. A missing smoothing suffix keeps
+both OTT vectors. A fragment, replacement header, missing payload or
+discontinuity clears the predictors. Replay can recover held and differential
+values even without SBR. An LD Time/Frequency pair predicts its first
+vector backwards even when the independence flag suppresses the second
+direction bit. An independent initial Keep has no predictor. Resolve
+dependencies before reporting a later syntax error in a damaged block.
+Report missing references explicitly at a run boundary. Reconstructed
+indices occupy no input bits.
+
+For stereo playback accept a single complete 2-1-2 payload with fine
+quantization, fixed downmix gain, no temporal shaping and a slot grid
+matching the output clock. Feed the replicated complex subbands directly
+to the stereo renderer when LD-SBR is active. Otherwise analyze the ELD
+downmix with the spatial QMF bank. Apply decorrelation, band energy control,
+matrix smoothing and slot interpolation before the two synthesis banks.
+Commit the core overlap, SBR history, spatial predictors and filters together
+after both outputs are finite. Replay all available continuous records within
+the 512-record search for spatial streams, including the filter state.
+A missing frame, a second frame, a fragment or a replacement configuration
+cannot produce standalone downmix PCM.
+
+When the final smoothing mode alone is absent, playback can use the complete
+vectors without smoothing that set. For a single independent set with this
+short tail, an initial CLD Keep without a predictor can use equal levels in
+the renderer. Do not store the fallback as predictor history or present it
+as bitstream data. Report these decisions in the audio probe. Strict decode
+verification rejects the incomplete mode at its original bit. Both output
+waveforms cite the downmix, any replication data and the spatial extension.
+
 Use a sample count and sample rate for each duration. Map presentation edits,
 clipped windows and loss intervals back to the original sample indices.
 Decode in source order within the same track, source generation, configuration
@@ -1222,11 +1319,43 @@ AC-3 and E-AC-3 block and spectrum snapshots. Sample-clock continuity uses
 the source tick and caps rounding tolerance below half a packet.
 
 [E-AC-3](inputs/src/audio/eac3.rs) keeps an access unit's physical syncframes
-together. Count blocks in the primary independent service once. Additional
-services and dependent substreams are addressable for inspection but do not
-extend the clock or add channels to the primary PCM. The MP4 reader checks
-the signalled configuration and flags partial six-block samples. The raw
-reader can change block count without resetting decoder overlap.
+together. Count blocks in the primary independent service once. The
+[programme view](../codec/ac3/src/eac3/program.rs) scopes dependent IDs to
+their independent service. Inspection reports the speaker layout after
+channel replacement for each multiplexed programme. Extra substreams do
+not extend the clock. The MP4 reader checks the signalled configuration and
+flags partial six-block samples. The raw reader can change block count without
+resetting decoder overlap.
+
+Deep packet inspection expands all programmes and their dependent
+syncframes on the same byte cursor. [Eac3BlockScan](../codec/ac3/src/decode/enhanced.rs)
+uses the decoder's frame plan and audio block syntax without synthesizing PCM.
+An unsupported tool leaves its diagnostic on the signalling bit. The scan
+keeps the unparsed part of that syncframe distinct from verified fill,
+checks the trailer and CRC, and can continue into the next syncframe.
+Cancellation is checked between syncframes.
+
+The [audio cursor](playback/src/providers.rs) owns the programme selection
+and drops its decoder on a change. A fresh cursor for a window or a duration
+probe carries the same selection and no history. A fixed decoder rejects
+programme requests. The [E-AC-3 adapter](decode/src/ac3/enhanced.rs) defaults
+to independent substream 0 and can select another independent programme or
+include its dependent speakers. Each output channel links to its syncframe
+and coded block, including any shared coupling. These ranges describe the
+block, not an individual sample's complete transform history. An absent
+programme in a validated preroll packet starts a new history. Its absence
+at the selected record fails an explicit request. Other missing packets
+stay visible as gaps, which prevent continuous export.
+
+The [input analyser](inputs/src/audio/eac3.rs) projects programme IDs,
+independent channel counts and dependent counts from the selected packet.
+[Audio focus](app/src/types.rs) stores a track-scoped choice in navigation
+history. Selecting a different programme on the same frame advances the
+decode generation. The [runtime](runtime/src/decode.rs) passes the choice
+to the worker cursor. A programme change also invalidates context playback,
+channel readings and filmstrip measurements, even for identical layouts.
+The desktop menu and terminal cycle share the same ordered choices.
+Terminal replay requests preserve the programme and dependent mode.
 
 A field that needs decoder history expands in place. The worker restores
 prerequisites on a private cursor and returns a page for the requested unit.
@@ -1237,8 +1366,47 @@ space. Physical source links still lead to the contributing records.
 The [audio probe](playback/src/audio.rs) associates a half-open sample interval
 with named measurements, numeric series and an ordered list of physical bit
 ranges. Keep disjoint fragments distinct. Layer III granules can refer to
-main data in several earlier frames. AC-3 blocks carry channel and coupling
-measurements within a syncframe. Each codec defines its own evidence. A decoded
+main data in several earlier frames. A reused Layer III scalefactor points
+back to its original bits in granule zero. Coupled AAC SBR shares one grid
+while harmonic flags and reconstructed envelopes follow their own channels.
+AC-3 blocks carry channel and coupling measurements within a syncframe. Each codec defines its own evidence and maps
+it to PCM output indices in `AudioChannels`. Overlapping intervals alone do
+not establish a speaker assignment. Opus uses the decoder's output mapping
+for both routing missing frames and attributing evidence. The CLI, TUI and
+desktop use `AudioAnalysis::region_page` to filter before pagination. Cursors
+count matching rows and indices address the original regions. A sample in a
+gap has no evidence rows. Frame origins remain available separately.
+Unknown routing and exhausted capture budgets make every page of the same
+selection partial. `AudioSynthesis` describes the transform and history that
+can contribute to an exact PCM value when bit tracing stops at coded regions.
+
+For Layer III, PCM-only playback and analysis retain the preceding two
+granules' coded ranges separately from the byte reservoir. Analysis runs
+the same hybrid and polyphase kernels with empty history and with silent
+input on a copy of the live state. Only the normal decode advances the
+stream. The first 15 slots (480 samples) of each granule can still use two
+earlier granules. The last three slots can use only the immediate predecessor.
+Each interval links to channel side information, reused scalefactors and
+the physical main-data fragments, including both inputs to joint stereo.
+The two filter passes can group floating-point additions differently. At
+cancellation and rounding boundaries, compare their sum to PCM with a
+relative allowance of 64 double-precision epsilons on the sum of the term
+magnitudes, then round once to single precision. Keep both measured values
+unchanged. Reused scalefactor bits already covered by an earlier granule
+appear once while both granules contribute.
+
+For AC-3 and E-AC-3, each substream carries the previous block's coded range
+with its window tails. Both reset and commit together, including during PCM-only
+preroll. Analysis captures the weighted terms at overlap-add, before clipping.
+The adapter maps each term to the final output speaker and translates its
+packet-relative range into physical fragments using the track's continuity
+rules. Only the first temporal block can refer to a preceding record.
+`AudioAnalysis::region_page` returns the two terms independently of the row
+cursor only when they have a unique source window and reproduce the measured
+PCM exactly. This identifies contributing blocks. Attribution to individual
+coefficients remains partial.
+
+A decoded
 window and timeline envelopes request PCM only. A selected access unit can also
 retain detailed evidence. Native speaker order and full-scale floating-point
 samples survive analysis and export. Solo and stereo monitoring affect only

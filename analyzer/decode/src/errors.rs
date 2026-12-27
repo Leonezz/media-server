@@ -1,6 +1,8 @@
 use std::fmt;
 
-use analyzer_core::{AnalyzerError, CodecKind, FrameId, MediaFrame, ReferenceError};
+use analyzer_core::{
+    AnalyzerError, CodecKind, FrameId, InspectMessage, MediaFrame, ReferenceError,
+};
 use thiserror::Error;
 use yams_diagnostics::{
     ContextError, Diagnostic, Reason, find_source, frame, reason, with_context,
@@ -195,6 +197,39 @@ impl Diagnostic for VideoIssue {
     }
 }
 
+/// Keep the reviewed UI summary, never the backend's private tool name.
+/// A segment or macroblock can wrap the actual unsupported coding mode.
+pub(crate) fn video_inspection_error(error: FrameError) -> InspectMessage {
+    use yams_diagnostics::typed_causes;
+    let unsupported = typed_causes::<codec_h264::decode::DecodeError>(&error)
+        .any(|e| matches!(e, codec_h264::decode::DecodeError::Unsupported(_)))
+        || typed_causes::<codec_hevc::decode::DecodeError>(&error)
+            .any(|e| matches!(e, codec_hevc::decode::DecodeError::Unsupported(_)))
+        || matches!(
+            find_source::<codec_av1::decode::DecodeError>(&error),
+            Some(codec_av1::decode::DecodeError::Unsupported)
+        )
+        || typed_causes::<codec_vp8::decode::DecodeError>(&error).any(vp8_reserved)
+        || typed_causes::<codec_vp9::decode::DecodeError>(&error).any(vp9_reserved)
+        || typed_causes::<codec_prores::ProResError>(&error)
+            .any(|e| matches!(e, codec_prores::ProResError::Version(_)))
+        || typed_causes::<VideoIssue>(&error).any(|e| {
+            matches!(
+                e,
+                VideoIssue::Unsupported { .. } | VideoIssue::SeparateAlpha
+            )
+        });
+    let summary = error.summary().to_owned();
+    if unsupported {
+        InspectMessage::Unsupported {
+            summary,
+            cause: error.diagnostic_or("video.unsupported"),
+        }
+    } else {
+        InspectMessage::Invalid(summary)
+    }
+}
+
 fn avc_failure(source: &ContextError) -> (&'static str, &'static str) {
     use codec_h264::{decode::DecodeError, errors::H264CodecError};
     let Some(mut cause) = find_source::<DecodeError>(source) else {
@@ -255,6 +290,22 @@ fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
     }
 }
 
+// Reserved extensions can require a newer decoder. A prohibited combination
+// of known fields (for example VP9 profile 1 with 4:2:0) is still malformed.
+fn vp9_reserved(error: &codec_vp9::decode::DecodeError) -> bool {
+    use codec_vp9::{decode::DecodeError, errors::Vp9CodecError, header::Vp9ColorSpace};
+    matches!(error, DecodeError::Header(Vp9CodecError::InvalidColorSpace(space))
+        if *space == Vp9ColorSpace::Reserved.as_u8())
+}
+
+fn vp8_reserved(error: &codec_vp8::decode::DecodeError) -> bool {
+    use codec_vp8::{decode::DecodeError, errors::Vp8CodecError};
+    matches!(
+        error,
+        DecodeError::ColorSpace | DecodeError::Header(Vp8CodecError::InvalidVersion(_))
+    )
+}
+
 fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
     use codec_vp9::{decode::DecodeError, errors::Vp9CodecError};
     use wire_codec::WireCodecError::UnexpectedEof;
@@ -270,6 +321,7 @@ fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
                 Vp9CodecError::EmptyFrame | Vp9CodecError::Wire(UnexpectedEof { .. }),
             ),
         ) => ("vp9.truncated", "Truncated VP9 frame"),
+        Some(error) if vp9_reserved(error) => ("vp9.unsupported", "Reserved VP9 color space"),
         Some(DecodeError::Header(
             Vp9CodecError::InvalidProfile(_)
             | Vp9CodecError::InvalidSrgbProfile(_)
@@ -278,8 +330,8 @@ fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
             | Vp9CodecError::InvalidSampling { .. }
             | Vp9CodecError::InvalidSrgbFormat,
         )) => (
-            "vp9.unsupported",
-            "Unsupported VP9 profile or color configuration",
+            "vp9.invalid_configuration",
+            "Invalid VP9 profile or color configuration",
         ),
         Some(DecodeError::Dimensions { .. }) => {
             ("vp9.size", "VP9 dimensions exceed the decode limit")
@@ -312,10 +364,9 @@ fn vp8_failure(source: &ContextError) -> (&'static str, &'static str) {
             "VP8 picture exceeds the padded allocation limit. Bitstream inspection is available.",
         ),
         Some(DecodeError::MotionVector { .. }) => ("vp8.motion", "VP8 motion vector out of range"),
-        Some(
-            DecodeError::ColorSpace
-            | DecodeError::Header(codec_vp8::errors::Vp8CodecError::InvalidVersion(_)),
-        ) => ("vp8.unsupported", "Unsupported VP8 version or color space"),
+        Some(error) if vp8_reserved(error) => {
+            ("vp8.unsupported", "Unsupported VP8 version or color space")
+        }
         _ => ("vp8.decoder", "Invalid VP8 picture data"),
     }
 }
@@ -394,10 +445,10 @@ pub(crate) enum AudioIssue {
     #[context]
     #[error("Invalid Opus sequence header")]
     OpusHeader,
-    #[context(from = codec_aac::raw_data_block::LcConfigError, diagnostic)]
+    #[context(from = codec_aac::raw_data_block::AacCoreConfigError, diagnostic)]
     #[error("Unsupported AAC decoder configuration")]
     AacInit,
-    #[context]
+    #[context(from = codec_aac::decode::DecodeError, diagnostic)]
     #[error("{}", aac_failure(.0))]
     AacBackend,
     #[context]
@@ -418,18 +469,59 @@ fn ac3_failure(source: &ContextError) -> &'static str {
     use codec_ac3::{Ac3Error, Eac3Feature::*};
     match find_source::<Ac3Error>(source) {
         Some(Ac3Error::UnsupportedEac3(feature)) => match feature {
-            DependentSubstream => "E-AC-3 dependent substream rendering unavailable",
-            AdditionalService => "E-AC-3 additional programme rendering unavailable",
-            TransientProcessing => "E-AC-3 transient processing unavailable",
-            AdaptiveHybridTransform => "E-AC-3 adaptive hybrid transform unavailable",
-            SpectralExtension => "E-AC-3 spectral extension unavailable",
-            EnhancedCoupling => "E-AC-3 enhanced coupling unavailable",
+            DependentSubstream => "An E-AC-3 dependent frame requires its parent programme",
+            AdditionalService => "A non-primary E-AC-3 frame requires a programme selection",
+            TransientLookbehind => "E-AC-3 transient requires PCM before its announcing frame",
+            OverlappingTransients => "Overlapping E-AC-3 transient corrections on one channel",
         },
+        Some(Ac3Error::MissingProgram { .. }) => "Selected E-AC-3 programme is absent",
+        Some(Ac3Error::ProgramChannels { .. }) => {
+            "Selected E-AC-3 programme exceeds the output channel limit"
+        }
+        Some(Ac3Error::ConflictingChannel { .. }) => {
+            "E-AC-3 dependent substreams supply the same speaker"
+        }
+        Some(Ac3Error::ProgramId { .. }) => "E-AC-3 programme ID must be in 0..=7",
         _ => "Invalid AC-3 or E-AC-3 sync frame or audio block",
     }
 }
 
 impl AudioIssue {
+    fn unsupported_configuration(&self) -> bool {
+        use codec_aac::decode::DecodeError as Aac;
+        use codec_ac3::Ac3Error;
+        match self {
+            Self::Ac3(source) => matches!(
+                find_source::<Ac3Error>(source),
+                Some(
+                    Ac3Error::UnsupportedEac3(_)
+                        | Ac3Error::ProgramId { .. }
+                        | Ac3Error::MissingProgram { .. }
+                        | Ac3Error::ProgramChannels { .. }
+                )
+            ),
+            Self::AacBackend(source) => matches!(
+                find_source::<Aac>(source),
+                Some(
+                    Aac::Unsupported { .. }
+                        | Aac::Config(_)
+                        | Aac::Spatial(codec_aac::decode::SpatialError::UnsupportedPayload { .. })
+                )
+            ),
+            Self::Unsupported(_) | Self::ObjectType(_) | Self::AacInit(_) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn inspection_message(self) -> InspectMessage {
+        let summary = self.to_string();
+        if !self.unsupported_configuration() {
+            return InspectMessage::Invalid(summary);
+        }
+        let cause = self.diagnostic_or("audio.unsupported");
+        InspectMessage::Unsupported { summary, cause }
+    }
+
     #[track_caller]
     pub(crate) fn preroll(self, frame: &MediaFrame, stage: &'static str) -> Self {
         Self::Preroll(self.at(frame, stage))
@@ -470,19 +562,10 @@ impl AudioIssue {
             bytes = frame.payload_range.len()
         )
         .with_reason(self.diagnostic());
-        let wrap = match &self {
-            Self::Ac3(source)
-                if matches!(
-                    find_source::<codec_ac3::Ac3Error>(source),
-                    Some(codec_ac3::Ac3Error::UnsupportedEac3(_))
-                ) =>
-            {
-                DecodeError::UnsupportedTrack
-            }
-            Self::Unsupported(_) | Self::ObjectType(_) | Self::AacInit(_) => {
-                DecodeError::UnsupportedTrack
-            }
-            _ => DecodeError::DecoderFailed,
+        let wrap = if self.unsupported_configuration() {
+            DecodeError::UnsupportedTrack
+        } else {
+            DecodeError::DecoderFailed
         };
         wrap(FrameError::new(
             frame.id,
@@ -523,12 +606,23 @@ impl Diagnostic for AudioIssue {
 }
 
 fn aac_failure(source: &ContextError) -> &'static str {
-    use codec_aac::decode::DecodeError;
+    use codec_aac::decode::{DecodeError, SpatialError};
     match find_source::<DecodeError>(source) {
+        Some(DecodeError::Spatial(error)) => match error {
+            SpatialError::MissingFrame => "Missing AAC LD-MPS frame",
+            SpatialError::MultipleFrames { .. } => "Multiple AAC LD-MPS frames in one block",
+            SpatialError::UnsupportedPayload { .. } => {
+                "Unsupported AAC LD-MPS fragment or configuration change"
+            }
+            SpatialError::MissingReference { .. } => "Missing previous AAC LD-MPS parameters",
+            SpatialError::IncompleteSmoothing { .. } => "Incomplete AAC LD-MPS smoothing data",
+            SpatialError::Downmix => "AAC downmix does not match the LD-MPS configuration",
+        },
         Some(DecodeError::MissingHeader { .. }) => {
             "Missing previous AAC extension header or envelope"
         }
         Some(DecodeError::Unsupported { .. }) => "Unsupported AAC coding tool",
+        Some(DecodeError::Config(_)) => "Unsupported AAC decoder configuration",
         Some(DecodeError::FrameSize { .. }) => "AAC raw data block exceeds its channel budget",
         Some(DecodeError::Layout { .. }) => "AAC channel elements disagree with configuration",
         Some(DecodeError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })) => {
@@ -652,6 +746,160 @@ mod tests {
         ));
         assert_eq!(DiagnosticReport::capture(&empty).code(), "av1.keyframe");
         assert_eq!(empty.summary(), "Missing AV1 reference picture");
+    }
+
+    #[test]
+    fn unit_pages_preserve_unsupported_tools_without_exposing_private_details() {
+        use codec_h264::decode::DecodeError as Avc;
+        use codec_hevc::decode::DecodeError as Hevc;
+        let nested = Avc::ComplementaryField {
+            slice: 2,
+            source: Box::new(Avc::Macroblock {
+                slice: 2,
+                address: 7,
+                source: Box::new(Avc::Unsupported("private-feature")),
+            }),
+        };
+        let segment = Hevc::Segment {
+            segment: 2,
+            ctu: 7,
+            position: wire_codec::BitPos::from_byte(4),
+            source: Box::new(Hevc::Unsupported("private-feature")),
+        };
+        for (error, code) in [
+            (VideoIssue::from(nested), "avc.unsupported"),
+            (VideoIssue::from(segment), "hevc.unsupported"),
+            (
+                VideoIssue::from(codec_vp8::decode::DecodeError::ColorSpace),
+                "vp8.unsupported",
+            ),
+            (
+                VideoIssue::from(codec_vp8::decode::DecodeError::Header(
+                    codec_vp8::errors::Vp8CodecError::InvalidVersion(6),
+                )),
+                "vp8.unsupported",
+            ),
+            (
+                VideoIssue::from(codec_vp9::decode::DecodeError::Header(
+                    codec_vp9::errors::Vp9CodecError::InvalidColorSpace(
+                        codec_vp9::header::Vp9ColorSpace::Reserved.as_u8(),
+                    ),
+                )),
+                "vp9.unsupported",
+            ),
+            (
+                VideoIssue::from(codec_prores::ProResError::Version(3)),
+                "prores.version",
+            ),
+            (VideoIssue::SeparateAlpha, "video.separate_alpha"),
+            (
+                VideoIssue::Unsupported {
+                    codec: "test".into(),
+                    kind: "picture",
+                },
+                "video.unsupported",
+            ),
+            (
+                VideoIssue::from(codec_av1::decode::DecodeError::Unsupported),
+                "av1.unsupported",
+            ),
+        ] {
+            let failure = error.at(FrameId(4), "picture.inspect");
+            let expected = failure.diagnostic().unwrap();
+            let message = video_inspection_error(failure);
+            assert!(!format!("{message} {message:?}").contains("private-feature"));
+            let InspectMessage::Unsupported { cause, .. } = message else {
+                panic!("lost the classification of {code}");
+            };
+            assert_eq!(cause.code(), code);
+            assert_eq!(cause, expected);
+        }
+        let invalid =
+            VideoIssue::from(Hevc::Invalid("private-feature")).at(FrameId(7), "hevc.inspect");
+        assert!(matches!(
+            video_inspection_error(invalid),
+            InspectMessage::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn audio_inspection_uses_reviewed_summaries_and_preserves_categories() {
+        use codec_aac::{
+            decode::{DecodeError as Aac, Decoder},
+            mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
+        };
+        // AAC-LC, 48 kHz, reserved channelConfiguration 9. Adding support
+        // for another valid audio object type must not invalidate this fixture.
+        let reserved = AudioSpecificConfig::parse(&[0x11, 0xc8]).unwrap();
+        let Err(config_error @ Aac::Config(_)) = Decoder::try_new(&reserved) else {
+            panic!("reserved AAC channel configuration accepted");
+        };
+        use codec_ac3::{Ac3Error, Eac3Feature};
+        for (issue, code) in [
+            (
+                AudioIssue::from(Aac::Unsupported {
+                    tool: "private-feature",
+                    bit: 27,
+                }),
+                "aac.unsupported_tool",
+            ),
+            (AudioIssue::from(config_error), "aac.lc_channels"),
+            (
+                AudioIssue::from(Ac3Error::UnsupportedEac3(Eac3Feature::DependentSubstream)),
+                "eac3.unsupported_tool",
+            ),
+        ] {
+            let direct = issue.diagnostic().unwrap();
+            let message = issue.inspection_message();
+            assert!(!format!("{message} {message:?}").contains("private-feature"));
+            let InspectMessage::Unsupported { cause, .. } = message else {
+                panic!("lost the classification of {code}");
+            };
+            assert_eq!(cause.code(), code);
+            assert_eq!(cause, direct);
+            if code == "aac.unsupported_tool" {
+                assert_eq!(cause, reason!("aac.unsupported_tool", bit = 27usize));
+            }
+        }
+        let crc = AudioIssue::from(Ac3Error::Crc {
+            part: 1,
+            residue: 7,
+        });
+        assert!(matches!(
+            crc.inspection_message(),
+            InspectMessage::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn aac_tool_names_stay_in_the_typed_source_even_with_nested_diagnostics() {
+        use codec_aac::decode::DecodeError as Aac;
+        let unsupported = || Aac::Unsupported {
+            tool: "private-feature",
+            bit: 27,
+        };
+        let error = unsupported();
+        let context = frame!("aac.decode", rate_hz = 48000u32, channels = 2usize)
+            .with_reason(error.diagnostic());
+        for issue in [
+            AudioIssue::from(unsupported()),
+            AudioIssue::AacBackend(ContextError::with_frame(error, context)),
+        ] {
+            let failure = issue.inspection(FrameId(1));
+            let report = DiagnosticReport::capture(&failure);
+            assert_eq!(
+                report.reason(),
+                Some(&reason!("aac.unsupported_tool", bit = 27usize))
+            );
+            assert!(!format!("{report} {report:?}").contains("private-feature"));
+            assert!(matches!(
+                find_source::<Aac>(&failure),
+                Some(Aac::Unsupported {
+                    tool: "private-feature",
+                    bit: 27
+                })
+            ));
+        }
     }
 
     #[test]

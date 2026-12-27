@@ -402,7 +402,7 @@ fn inspect_builtin(
         backing,
         raw_bytes,
         tree,
-        error_message,
+        error_message.map(analyzer_core::InspectMessage::Invalid),
     );
     if let Some(binding) = media.and_then(|f| bindings.get(&f.codec)) {
         view.profile.codec_roots = binding.roots;

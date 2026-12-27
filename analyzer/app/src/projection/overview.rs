@@ -662,13 +662,14 @@ mod tests {
     fn preview_requires_both_compatibility_and_an_installed_provider() {
         use crate::{StageDataKind, WorkspaceEngine};
         use analyzer_inputs::{Inputs, codecs};
-        use analyzer_playback::{AudioProvider, Playback};
+        use analyzer_playback::{AudioFactory, AudioProvider, Playback};
 
         static MP3_ONLY: &[AudioProvider] = &[AudioProvider {
-            independent_substream: None,
             codec: codecs::MP3_ID,
             inspect_unit: None,
-            create: || panic!("projecting a track must not construct a decoder"),
+            factory: AudioFactory::Fixed(|| {
+                panic!("projecting a track must not construct a decoder")
+            }),
         }];
         let file = include_bytes!("../../../decode/tests/audio.mp4");
         let session = Inputs::from_bytes("test.mp4", file.as_slice().into(), None).unwrap();

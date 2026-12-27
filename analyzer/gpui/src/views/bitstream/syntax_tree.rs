@@ -1,6 +1,26 @@
 use super::*;
 use rust_i18n::t;
 
+fn child_error(tree: &wire_codec::SyntaxTree, failure: wire_codec::ChildFailure) -> Option<String> {
+    match failure {
+        wire_codec::ChildFailure::Node(id) => {
+            let node = tree.get(id)?;
+            Some(
+                t!(
+                    "bitstream_child_error",
+                    field = tree.logical_node_path(id),
+                    bit = node.span.start.to_wire_bits()
+                )
+                .into_owned(),
+            )
+        }
+        wire_codec::ChildFailure::Diagnostic(position) => {
+            Some(t!("bitstream_child_diagnostic", bit = position.to_wire_bits()).into_owned())
+        }
+        wire_codec::ChildFailure::Omitted => Some(t!("bitstream_omitted_child_error").into_owned()),
+    }
+}
+
 /// The outer list is indexed, not parsed. Only the active branch owns a
 /// syntax arena. Keep the arena's ids, byte origin and budgets unchanged.
 struct OutlineRows {
@@ -406,6 +426,7 @@ impl BitstreamView {
             self.render_right_data_pane(view, data_mode, selected_node, reveal_byte, window, cx);
         let tab = self.services.engine.read(cx).active_tab();
         let damage = tab.damaged_length();
+        let coverage = view.coverage_summary();
         let err_msg = damage
             .map(|(_, lengths)| {
                 t!(
@@ -417,25 +438,55 @@ impl BitstreamView {
                 .into_owned()
             })
             .or_else(|| tab.inspect_error.clone())
-            .or_else(|| view.error_message.clone())
+            .or_else(|| view.error_message.as_deref().map(str::to_owned))
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
-        // One coverage summary drives every view. A failed parse never claims validation.
-        let partial_msg = view.coverage_summary().map(|summary| {
+        // Damage may already be displayed on the record map. Only an
+        // otherwise valid parent should fall back to its nested failure.
+        let err_msg = match (damage, err_msg) {
+            (None, None) => coverage
+                .and_then(|summary| summary.coverage.failed_child)
+                .and_then(|failure| child_error(&view.tree, failure)),
+            (_, reported) => reported,
+        };
+        // The error banner already reports a failed nested parse.
+        let ranges = coverage.filter(|s| s.coverage.has_unexpanded_data());
+        let partial_msg = ranges.map(|summary| {
             let entries = summary.coverage.omitted_entries;
-            let ranges = summary.coverage.omitted_ranges;
-            let opaque = summary.coverage.opaque_ranges;
-            if opaque > 0 {
-                let mut message = t!("bitstream_partial_opaque", count = opaque).into_owned();
-                if ranges > 0 {
-                    message.push_str(&format!(
-                        " · {}",
-                        t!("bitstream_partial_folded", count = entries)
-                    ));
+            if summary.decode == analyzer_core::DecodeState::Unsupported {
+                let mut facts = vec![t!("bitstream_partial_unsupported").into_owned()];
+                if entries != 0 {
+                    facts.push(t!("bitstream_partial_folded", count = entries).into_owned());
+                }
+                if summary.coverage.opaque_ranges != 0 {
+                    facts.push(
+                        t!(
+                            "bitstream_partial_opaque",
+                            count = summary.coverage.opaque_ranges
+                        )
+                        .into_owned(),
+                    );
                 }
                 if view.expansion_limited() || summary.coverage.budget_exhausted {
-                    message.push_str(&format!(" · {}", t!("bitstream_partial_limited_output")));
+                    facts.push(t!("bitstream_partial_limited_output").into_owned());
                 }
-                return message;
+                return facts.join(" · ");
+            }
+            let ranges = summary.coverage.omitted_ranges;
+            let opaque = summary.coverage.opaque_ranges;
+            if opaque > 0 || summary.coverage.failed_child.is_some() {
+                // The parent survived. Its folded entries need not precede
+                // this error, so do not infer validation from their order.
+                let mut facts = Vec::new();
+                if opaque > 0 {
+                    facts.push(t!("bitstream_partial_opaque", count = opaque).into_owned());
+                }
+                if ranges > 0 {
+                    facts.push(t!("bitstream_partial_folded", count = entries).into_owned());
+                }
+                if summary.coverage.budget_exhausted || view.expansion_limited() {
+                    facts.push(t!("bitstream_partial_limited_output").into_owned());
+                }
+                return facts.join(" · ");
             }
             if view.expansion_limited() {
                 return t!(
@@ -850,6 +901,19 @@ impl BitstreamView {
 mod tests {
     use super::*;
     use analyzer_core::FrameId;
+
+    #[test]
+    fn omitted_child_error_does_not_need_a_retained_field() {
+        let tree = wire_codec::SyntaxTree::default();
+        assert_eq!(
+            child_error(&tree, wire_codec::ChildFailure::Node(NodeId(0))),
+            None
+        );
+        assert_eq!(
+            child_error(&tree, wire_codec::ChildFailure::Omitted).as_deref(),
+            Some(t!("bitstream_omitted_child_error").as_ref())
+        );
+    }
 
     #[test]
     fn source_outline_mounts_the_active_sample_only_in_its_enclosing_packet() {

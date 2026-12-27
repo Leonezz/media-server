@@ -140,6 +140,7 @@ pub(crate) struct ChannelReading {
     session: SessionId,
     source: SourceId,
     track: analyzer_core::TrackId,
+    program: Option<analyzer_playback::AudioProgram>,
     layout: analyzer_playback::ChannelLayout,
     pub index: usize,
 }
@@ -159,6 +160,7 @@ impl ChannelReading {
                 session: tab.id,
                 source: tab.session.source_id,
                 track,
+                program: tab.decode_program,
                 layout: analysis.layout.clone(),
                 index,
             },
@@ -727,6 +729,9 @@ mod tests {
             .id;
         tab.select_anchor(EntityAnchor::Frame(next), true);
         assert_eq!(reading.resolve(&tab, &audio), Some(1));
+        tab.decode_program = Some(analyzer_playback::AudioProgram::Independent(1));
+        assert_eq!(reading.resolve(&tab, &audio), None);
+        tab.decode_program = None;
         audio.layout = ChannelLayout::discrete(2);
         assert_eq!(reading.resolve(&tab, &audio), None);
         audio.layout = ChannelLayout::stereo();

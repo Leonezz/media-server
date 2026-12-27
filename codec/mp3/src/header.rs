@@ -275,6 +275,16 @@ impl Mp3Header {
         }
     }
 
+    /// First physical byte of the main-data and ancillary area.
+    pub(crate) const fn main_data_offset(&self) -> usize {
+        let crc_bytes = if self.protection_absent {
+            0
+        } else {
+            size_of::<u16>()
+        };
+        Self::LEN + crc_bytes + self.side_info_len()
+    }
+
     pub fn mid_side_stereo(&self) -> bool {
         self.channel_mode == ChannelMode::JointStereo && self.ms_stereo
     }

@@ -277,7 +277,7 @@ fn feed(
         decoded.samples[gap.start * channels..gap.end * channels].fill(0.);
     }
     let probe = (purpose == AudioPurpose::Analysis)
-        .then(|| probe::build(access, decoder.head(), &decoded, cancelled).map(Arc::new))
+        .then(|| probe::build(access, decoder, &decoded, cancelled).map(Arc::new))
         .transpose()?;
     Ok(DecodedAudioChunk {
         gaps,
@@ -380,7 +380,10 @@ pub(super) fn inspect_unit(
             }
             Ok((
                 report.tree,
-                report.parsed.err().map(|error| error.to_string()),
+                report
+                    .parsed
+                    .err()
+                    .map(|error| analyzer_core::InspectMessage::Invalid(error.to_string())),
             ))
         },
     )

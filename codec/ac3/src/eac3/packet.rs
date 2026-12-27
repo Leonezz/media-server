@@ -4,12 +4,15 @@
 use std::ops::Range;
 
 use bytes::Buf;
-use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, WireSchema};
+use wire_codec::{
+    ByteCursor, ByteReader, ScopeSpec, StructSchema, WireDecode, WireInspect, WireSchema,
+};
 
-use super::{Eac3Config, Eac3Frame, Eac3StreamType};
+use super::{Eac3Config, Eac3Frame, Eac3StreamType, EnhancedBitStreamInfo, FrameAddress};
 use crate::Ac3Error;
 
-const MAX_GROUP_FRAMES: usize = 8 * (1 + 8);
+const MAX_GROUP_FRAMES: usize =
+    super::SUBSTREAM_COUNT as usize * (1 + super::SUBSTREAM_COUNT as usize);
 
 /// One to six audio blocks per substream. Frame order and per-frame
 /// integrity information are preserved even without PCM reconstruction.
@@ -123,15 +126,9 @@ impl Eac3Packet {
             self.independent,
             cfg.streams().len() as u8,
         )?;
-        let mut first = 0;
-        for service in cfg.streams() {
-            let frame = &self.frames[first];
-            let next = first
-                + 1
-                + self.frames[first + 1..]
-                    .iter()
-                    .take_while(|f| f.stream_type() == Eac3StreamType::Dependent)
-                    .count();
+        for (program, service) in self.programs().zip(cfg.streams()) {
+            let first = program.first_frame();
+            let frame = program.independent();
             let bsi = frame.bsi();
             check(
                 first,
@@ -146,20 +143,17 @@ impl Eac3Packet {
             check(
                 first,
                 "dependent_substreams",
-                (next - first - 1) as u8,
+                program.dependents().len() as u8,
                 service.dependent_substreams,
             )?;
             if let Some(locations) = service.channel_locations {
-                let mut actual = 0;
-                for dep in &self.frames[first + 1..next] {
-                    let map = dep.bsi().chanmap.unwrap_or(0);
-                    // Tables E.1.4 and F.6.1. chanmap counts from the MSB,
-                    // chan_loc from the LSB, omitting Lts/Rts and bed speakers.
-                    actual |= ((map.reverse_bits() >> 5) & 0xff) | ((map & 2) << 7);
-                }
-                check(first, "chan_loc", actual, locations)?;
+                check(
+                    first,
+                    "chan_loc",
+                    program.additional_locations().bits(),
+                    locations.bits(),
+                )?;
             }
-            first = next;
         }
         Ok(())
     }
@@ -172,7 +166,7 @@ impl Eac3Packet {
 
     pub(crate) fn read_with<C: ByteCursor>(
         c: &mut C,
-        mut read: impl FnMut(&mut C::Sub, bool) -> Result<Eac3Frame, Ac3Error>,
+        mut read: impl FnMut(&mut C::Sub, FrameSlot<'_>) -> Result<Eac3Frame, Ac3Error>,
     ) -> Result<Self, Ac3Error> {
         let f = Self::F;
         let mut packet = Self {
@@ -187,9 +181,14 @@ impl Eac3Packet {
             loop {
                 let index = packet.frames.len();
                 c.scope_indexed(f.frame, index as u32, |c| {
-                    let (len, primary) = Eac3Frame::window(c);
-                    let frame = c.sub_bytes(f.syncframe, len, |sub| read(sub, primary))?;
-                    group.push(&mut packet, frame)
+                    let len = Eac3Frame::window(c);
+                    let slot = FrameSlot {
+                        group: &mut group,
+                        packet: &mut packet,
+                    };
+                    let frame = c.sub_bytes(f.syncframe, len, |sub| read(sub, slot))?;
+                    packet.frames.push(frame);
+                    Ok::<_, Ac3Error>(())
                 })?;
                 if !c.has_remaining() {
                     break;
@@ -212,7 +211,37 @@ impl WireInspect for Eac3Packet {
     type Error = Ac3Error;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Ac3Error> {
-        Self::read_with(c, |sub, _| Eac3Frame::decode_wire(sub))
+        Self::read_with(c, |sub, slot| {
+            slot.read(sub, |_, _, _, _, _| Ok(Eac3Frame::F.audio_blocks_and_fill))
+        })
+    }
+}
+
+/// A single place in the packet being collected. Validate the actual BSI
+/// before allowing a block reader to select a synthesis history. No state
+/// leaves the packet reader if the body, trailer or a later slot fails.
+pub(crate) struct FrameSlot<'a> {
+    group: &'a mut Group,
+    packet: &'a mut Eac3Packet,
+}
+
+impl FrameSlot<'_> {
+    pub(crate) fn read<C: ByteCursor>(
+        self,
+        c: &mut C,
+        read_audio: impl FnOnce(
+            &mut <C::Sub as ByteCursor>::MsbSlice,
+            FrameAddress,
+            Eac3StreamType,
+            &EnhancedBitStreamInfo,
+            usize,
+        ) -> Result<ScopeSpec, Ac3Error>,
+    ) -> Result<Eac3Frame, Ac3Error> {
+        let (frame, ()) = Eac3Frame::read_with(c, |b, kind, id, bsi, size| {
+            let address = self.group.admit(self.packet, kind, id, bsi)?;
+            Ok((read_audio(b, address, kind, bsi, size)?, ()))
+        })?;
+        Ok(frame)
     }
 }
 
@@ -242,16 +271,30 @@ impl Group {
         Ok(())
     }
 
-    fn push(&mut self, packet: &mut Eac3Packet, frame: Eac3Frame) -> Result<(), Ac3Error> {
+    fn admit(
+        &mut self,
+        packet: &mut Eac3Packet,
+        kind: Eac3StreamType,
+        id: u8,
+        bsi: &EnhancedBitStreamInfo,
+    ) -> Result<FrameAddress, Ac3Error> {
         let index = packet.frames.len();
-        if frame.is_primary() {
+        let address = FrameAddress::resolve(kind, id, self.independent)
+            .filter(|address| index != 0 || address.is_primary())
+            .ok_or(Ac3Error::Packet {
+                frame: index,
+                field: "primary_first",
+                actual: 0,
+                expected: 1,
+            })?;
+        if address.is_primary() {
             if index > 0 {
                 self.finish(packet)?;
                 self.width.get_or_insert(index);
                 self.start = index;
                 self.independent = 0;
             }
-            let total = packet.blocks + frame.blocks();
+            let total = packet.blocks + bsi.blocks();
             if total > 6 {
                 return Err(Ac3Error::Packet {
                     frame: index,
@@ -261,18 +304,11 @@ impl Group {
                 });
             }
             packet.blocks = total;
-        } else if index == 0 {
-            return Err(Ac3Error::Packet {
-                frame: 0,
-                field: "primary_first",
-                actual: 0,
-                expected: 1,
-            });
         } else {
             check(
                 index,
                 "num_blocks",
-                frame.blocks(),
+                bsi.blocks(),
                 packet.frames[self.start].blocks(),
             )?;
         }
@@ -280,23 +316,18 @@ impl Group {
             check(
                 index,
                 "sample_rate",
-                frame.sample_rate(),
+                bsi.sample_rate(),
                 packet.sample_rate(),
             )?;
         }
-        match frame.stream_type() {
+        match kind {
             Eac3StreamType::Dependent => {
                 check(index, "converted_parent", self.converted, false)?;
-                check(index, "dependent_id", frame.substream_id(), self.dependent)?;
+                check(index, "dependent_id", id, self.dependent)?;
                 self.dependent += 1;
             }
             kind => {
-                check(
-                    index,
-                    "independent_id",
-                    frame.substream_id(),
-                    self.independent,
-                )?;
+                check(index, "independent_id", id, self.independent)?;
                 self.independent += 1;
                 self.converted = kind == Eac3StreamType::Converted;
                 self.dependent = 0;
@@ -312,34 +343,34 @@ impl Group {
                     expected: width as u32,
                 });
             }
-            same_stream(index, &frame, &packet.frames[slot])?;
+            same_stream(index, kind, id, bsi, &packet.frames[slot])?;
         } else {
             packet.independent = self.independent;
         }
-        packet.frames.push(frame);
-        Ok(())
+        Ok(address)
     }
 }
 
-fn same_stream(i: usize, frame: &Eac3Frame, reference: &Eac3Frame) -> Result<(), Ac3Error> {
-    check(
-        i,
-        "strmtyp",
-        frame.stream_type() as u8,
-        reference.stream_type() as u8,
-    )?;
-    check(
-        i,
-        "substreamid",
-        frame.substream_id(),
-        reference.substream_id(),
-    )?;
-    let (a, b) = (frame.bsi(), reference.bsi());
+fn same_stream(
+    i: usize,
+    kind: Eac3StreamType,
+    id: u8,
+    a: &EnhancedBitStreamInfo,
+    reference: &Eac3Frame,
+) -> Result<(), Ac3Error> {
+    check(i, "strmtyp", kind as u8, reference.stream_type() as u8)?;
+    check(i, "substreamid", id, reference.substream_id())?;
+    let b = reference.bsi();
     check(i, "bsid", a.bsid, b.bsid)?;
     check(i, "bsmod", a.bsmod.unwrap_or(0), b.bsmod.unwrap_or(0))?;
     check(i, "acmod", a.acmod(), b.acmod())?;
     check(i, "lfeon", a.lfeon, b.lfeon)?;
-    check(i, "chanmap", a.chanmap.unwrap_or(0), b.chanmap.unwrap_or(0))
+    check(
+        i,
+        "chanmap",
+        a.chanmap.map_or(0, |map| map.bits()),
+        b.chanmap.map_or(0, |map| map.bits()),
+    )
 }
 
 fn check<T: Into<u32> + Eq>(

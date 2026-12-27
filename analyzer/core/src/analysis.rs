@@ -130,10 +130,22 @@ pub trait VideoAnalyzer: Any + Debug + Send + Sync {
     }
 }
 
+/// A separately selectable service within one audio access unit. The
+/// codec owns ID validation and any speaker replacement rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AudioProgramInfo {
+    pub id: u8,
+    pub independent_channels: u16,
+    pub dependent_substreams: u8,
+}
+
 /// Facts local to a coded access unit. A track summary can describe a
 /// different epoch. These values are available before any PCM is allocated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AudioProperties {
+    /// Empty for codecs without programme selection. The first service
+    /// supplies the default independent output.
+    pub programs: Vec<AudioProgramInfo>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
     pub bit_rate: Option<u32>,

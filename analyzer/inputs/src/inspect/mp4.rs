@@ -608,16 +608,15 @@ fn enrich_senc_nodes(
             .filter(|n| n.parent == Some(report_payload_id))
             .map(|n| n.id)
             .collect();
-        if !entry_roots.is_empty() {
-            let _ = tree.try_graft(
-                payload_id,
-                wire_codec::Graft::Selected {
-                    tree: &report.tree,
-                    roots: &entry_roots,
-                    byte_shift: senc_range.start as u32,
-                },
-            );
-        }
+        let _ = tree.try_graft(
+            payload_id,
+            wire_codec::Graft::Unwrapped {
+                tree: &report.tree,
+                wrapper: report_payload_id,
+                roots: &entry_roots,
+                byte_shift: senc_range.start as u32,
+            },
+        );
     }
 }
 

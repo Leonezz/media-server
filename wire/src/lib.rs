@@ -29,14 +29,14 @@ pub use inspect::semantics::{
 };
 pub use inspect::{
     ArithmeticTrace, BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos,
-    BitReadCursor, BitSpan, ByteCursor, ComputedSpec, Coverage, DEFAULT_TABLE_INLINE_LIMIT,
-    DelimitedFields, DisplayHint, FieldDescriptor, FieldRole, FieldSpec, Graft, GraftError,
-    InspectBitReader, InspectByteReader, InspectFocus, InspectLabel, InspectOptions, InspectReport,
-    InspectTextReader, NodeId, NodeStatus, PendingNode, PlainTextReader, RbspBitCursor, ScopeSpec,
-    ScopeTarget, StructSchema, SymbolScope, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode,
-    SyntaxTree, SyntaxValue, TableSelection, TableWindow, TextCursor, TextInspect, TextInspectWith,
-    WireInspect, WireInspectWith, decode_rbsp, inspect_rbsp, inspect_rbsp_prefix,
-    subslice_byte_range,
+    BitReadCursor, BitSpan, ByteCursor, ChildFailure, ComputedSpec, Coverage,
+    DEFAULT_TABLE_INLINE_LIMIT, DelimitedFields, DisplayHint, FieldDescriptor, FieldRole,
+    FieldSpec, Graft, GraftError, InspectBitReader, InspectByteReader, InspectFocus, InspectLabel,
+    InspectOptions, InspectReport, InspectTextReader, NodeId, NodeStatus, PendingNode,
+    PlainTextReader, RbspBitCursor, ScopeSpec, ScopeTarget, StructSchema, SymbolScope,
+    SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue, TableSelection,
+    TableWindow, TextCursor, TextInspect, TextInspectWith, WireInspect, WireInspectWith,
+    decode_rbsp, inspect_rbsp, inspect_rbsp_prefix, subslice_byte_range,
 };
 pub use nalu::NaluPackaging;
 pub use traits::{
