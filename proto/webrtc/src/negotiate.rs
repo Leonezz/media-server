@@ -153,7 +153,8 @@ pub struct NegotiatedTrack<C = RtpCodec> {
     pub rids: Vec<Rid>,
     /// `a=simulcast` attribute.
     pub simulcast: Option<Simulcast>,
-    /// Ordered Simulcast layers negotiated on this track (empty for single-layer streams).
+    /// Ordered simulcast slots. An answer may retain just one named layer.
+    /// Empty for an ordinary track without simulcast.
     pub simulcast_layers: Vec<NegotiatedSimulcastLayer>,
 }
 
