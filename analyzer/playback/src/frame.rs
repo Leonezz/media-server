@@ -284,6 +284,12 @@ impl PictureHashMethod {
 /// has no chroma checks, even when its display conversion synthesizes chroma.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PictureHashCheck {
+    /// One digest covers the complete picture. It cannot identify a
+    /// particular component when the verification fails.
+    Frame {
+        method: PictureHashMethod,
+        matches: bool,
+    },
     Compared {
         method: PictureHashMethod,
         y: bool,
@@ -304,14 +310,16 @@ impl PictureHashCheck {
     pub fn is_verified(&self) -> bool {
         matches!(
             self,
-            Self::Compared {
-                y: true,
-                chroma: None | Some([true, true]),
-                ..
-            }
+            Self::Frame { matches: true, .. }
+                | Self::Compared {
+                    y: true,
+                    chroma: None | Some([true, true]),
+                    ..
+                }
         )
     }
 
+    /// Only independently checked components have individual verdicts.
     pub fn components(&self) -> impl Iterator<Item = (Component, bool)> {
         let checks = match *self {
             Self::Compared {
@@ -340,7 +348,8 @@ pub struct DecodedVideoFrame {
     pub blocks: Option<crate::BlockMap>,
     /// A failed optional inspection does not invalidate a decoded preview.
     pub block_error: Option<crate::BlockError>,
-    /// On the selected native picture before cropping or RGB conversion.
+    /// On the native samples specified by the codec, before RGB conversion.
+    /// AV2 declarations cover the visible crop and can include film grain.
     pub picture_hash: Option<PictureHashCheck>,
     pub planes: VideoPlanes,
     pub color: crate::ColorConversion,
@@ -748,6 +757,28 @@ impl DecodedAudioChunk {
 #[cfg(test)]
 mod plane_tests {
     use super::*;
+
+    #[test]
+    fn a_whole_frame_hash_never_implies_a_component_verdict() {
+        for matches in [true, false] {
+            let check = PictureHashCheck::Frame {
+                method: PictureHashMethod::Md5,
+                matches,
+            };
+            assert_eq!(check.is_verified(), matches);
+            assert_eq!(check.components().next(), None);
+        }
+        let mono = PictureHashCheck::Compared {
+            method: PictureHashMethod::Md5,
+            y: true,
+            chroma: None,
+        };
+        assert!(mono.is_verified());
+        assert_eq!(
+            mono.components().collect::<Vec<_>>(),
+            [(Component::Y, true)]
+        );
+    }
 
     #[test]
     fn cropped_plane_windows_and_reverse_navigation_agree_on_both_axes() {

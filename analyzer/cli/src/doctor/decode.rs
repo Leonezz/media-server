@@ -3,7 +3,7 @@
 use analyzer_core::{
     AnalysisSession, DiagnosticId, DiagnosticIssue, DiagnosticSeverity, FrameId, FrameKind,
     MediaFrame, SnapshotVec,
-    presentation::{ActionKind, DecodeActionId, PictureId, PictureOutput},
+    presentation::{ActionKind, DecodeActionId, PictureOutput},
 };
 use analyzer_playback::{
     AudioDecoder, AudioPurpose, DecodeError, DecodeState, FrameError, PictureHashCheck,
@@ -47,22 +47,55 @@ impl Failure {
     }
 }
 
+/// An explicit redisplay can have its own suffix, separate from the
+/// producer's and from any implicit output released by the same action.
+fn identify(
+    s: &AnalysisSession,
+    f: &MediaFrame,
+    action: Option<DecodeActionId>,
+    event: &mut serde_json::Value,
+) -> Option<i64> {
+    let Some(id) = action else {
+        return Clock::Pts.read(s, f);
+    };
+    let graph = s.presentation();
+    let action = graph.action(id)?;
+    let display = match action.kind {
+        ActionKind::Reconstruct(picture) => {
+            event["picture"] = json!(picture);
+            graph.reconstruction_display(picture)?.id
+        }
+        ActionKind::ShowExisting { .. } => {
+            event["action"] = json!(id);
+            let display = action.display?;
+            event["display"] = json!(display);
+            if let Ok(picture) = graph.display(display)?.target {
+                event["picture"] = json!(picture);
+            }
+            display
+        }
+        _ => return None,
+    };
+    s.display_time(display)?.checked_micros()
+}
+
 fn verification(
     check: PictureHashCheck,
+    s: &AnalysisSession,
     f: &MediaFrame,
-    picture: Option<PictureId>,
+    action: Option<DecodeActionId>,
     out: &mut DecodeCoverage,
 ) -> Outcome {
     let mut event = crate::video::decode::picture_hash(&check);
     event["record"] = json!(f.id);
     event["track"] = json!(f.track_id);
-    if let Some(id) = picture {
-        event["picture"] = json!(id);
-    }
+    let _ = identify(s, f, action, &mut event);
     out.picture_hashes.push(event);
+    if check.is_verified() {
+        return Outcome::Ready;
+    }
     match check {
-        PictureHashCheck::Compared { .. } if check.is_verified() => Outcome::Ready,
-        PictureHashCheck::Compared { .. } => Outcome::Failed {
+        PictureHashCheck::Frame { .. } | PictureHashCheck::Compared { .. } => Outcome::Failed {
             kind: Failure::HashMismatch,
             stage: "picture_hash",
             at: f.id,
@@ -136,15 +169,17 @@ fn video(
                 }
                 ActionKind::Reconstruct(id) => video_outcome(
                     cursor.decode_selection(s, f.id, VideoSelection::Picture(id), || false),
+                    s,
                     f,
-                    Some(id),
+                    Some(action.id),
                     out,
                 ),
                 ActionKind::ShowExisting { .. } => match action.display {
                     Some(id) => video_outcome(
                         cursor.decode_selection(s, f.id, VideoSelection::Display(id), || false),
+                        s,
                         f,
-                        None,
+                        Some(action.id),
                         out,
                     ),
                     None => Outcome::Unavailable(Availability::MissingPrerequisite, None),
@@ -213,20 +248,27 @@ fn video(
         }
     }
     (
-        video_outcome(cursor.decode_cancellable(s, f.id, || false), f, None, out),
+        video_outcome(
+            cursor.decode_cancellable(s, f.id, || false),
+            s,
+            f,
+            None,
+            out,
+        ),
         None,
     )
 }
 
 fn video_outcome(
     state: DecodeState,
+    s: &AnalysisSession,
     f: &MediaFrame,
-    picture: Option<PictureId>,
+    action: Option<DecodeActionId>,
     out: &mut DecodeCoverage,
 ) -> Outcome {
     match state {
         DecodeState::Ready(frame) => match frame.picture_hash {
-            Some(check) => verification(check, f, picture, out),
+            Some(check) => verification(check, s, f, action, out),
             None => Outcome::Ready,
         },
         DecodeState::CorruptedBestEffort { reason, .. } => Outcome::Failed {
@@ -297,32 +339,12 @@ pub(super) fn check(
                 &mut out,
             )
         };
-        let action = action.and_then(|id| s.presentation().action(id));
-        let identify = |event: &mut serde_json::Value| {
-            let Some(action) = action else {
-                return Clock::Pts.read(s, f);
-            };
-            let display = match action.kind {
-                ActionKind::Reconstruct(id) => {
-                    event["picture"] = json!(id);
-                    s.presentation().reconstruction_display(id)?.id
-                }
-                ActionKind::ShowExisting { .. } => {
-                    event["action"] = json!(action.id);
-                    let id = action.display?;
-                    event["display"] = json!(id);
-                    id
-                }
-                _ => return None,
-            };
-            s.display_time(display)?.checked_micros()
-        };
         match outcome {
             Outcome::Ready => out.checked += 1,
             Outcome::Unavailable(reason, source) => {
                 out.unavailable += 1;
                 let mut event = json!({"record":f.id,"track":f.track_id,"status":"unavailable","reason":reason});
-                let _ = identify(&mut event);
+                let _ = identify(s, f, action, &mut event);
                 if let Some(error) = source {
                     event["failed_record"] = json!(error.frame_id());
                     event["stage"] = json!(error.stage());
@@ -345,7 +367,7 @@ pub(super) fn check(
                 local += 1;
                 let mut event = json!({"record":f.id,"track":f.track_id,"status":"failed","issue":id,
                     "failed_record":at,"stage":stage,"reason":reason});
-                let pts = identify(&mut event);
+                let pts = identify(s, f, action, &mut event);
                 out.exceptions.push(event);
                 diagnostics.push(DiagnosticIssue {
                     evidence: None,

@@ -333,6 +333,17 @@ fn av2_redisplay_uses_its_own_grain_and_keeps_the_reconstruction_pristine() {
     const PLAIN: &str = "ef802620d335dc8c6489702ca64d08c7b3b95821a0633a36806ed0b59c30e835";
     const KEY: &str = "bcd9b0c2058f5956ed4e413cc6b83694bff7c03fc08bb16e41e5665fc46f5805";
     const REPEAT: &str = "8b44154bdb37b00957525bc0300cf97d8df30106f671ffb815dd79442f2b3891";
+    // Digests over AVM's unmodified raw output, before and after grain.
+    const RAW_MD5: u128 = 0xba9c5036d2e960e6abc1c58ac266cd83;
+    const KEY_MD5: u128 = 0x5b5e3bed4dbc1c651ddcb8ce5005b2c0;
+    const REPEAT_MD5: u128 = 0xfff733038b10bad564e55479359fdead;
+    fn declare(data: &mut Vec<u8>, display: u128) {
+        for (flags, digest) in [(0, RAW_MD5), (4, display)] {
+            data.extend_from_slice(&[0x15, 0x20, 0xa2, 5, flags]);
+            data.extend_from_slice(&digest.to_be_bytes());
+            data.push(0x80);
+        }
+    }
     const SLOT5: &[u8] = &[
         0x0b, 0x5c, 0x20, 0xcb, 0xa0, 0x14, 0x7f, 0xd0, 1, 2, 1, 0x60,
     ];
@@ -352,12 +363,14 @@ fn av2_redisplay_uses_its_own_grain_and_keeps_the_reconstruction_pristine() {
         } else {
             data.extend_from_slice(&IVF[68..286]);
         }
+        declare(&mut data, if key { KEY_MD5 } else { RAW_MD5 });
         data.extend_from_slice(&[1, 8]);
         data.extend_from_slice(if repeat {
             &[6, 0x30, 0xc0, 0x0f, 0xab, 0x3c, 0x40]
         } else {
             &[3, 0x30, 0xc0, 0x0a]
         });
+        declare(&mut data, if repeat { REPEAT_MD5 } else { RAW_MD5 });
         let s = open("grain.obu", data);
         let graph = s.presentation();
         assert_eq!(graph.pictures().len(), 1);
@@ -384,15 +397,45 @@ fn av2_redisplay_uses_its_own_grain_and_keeps_the_reconstruction_pristine() {
             assert_eq!(sources.contains(&(36..73)), i == 1 && repeat);
             let selected = VideoSelection::Display(event.id);
             let frame = ready(cursor.decode_selection(&s, action.record, selected, || false));
+            assert!(frame.picture_hash.as_ref().unwrap().is_verified());
             assert_eq!(av2_digest(frame), expected);
             let first = graph.action(graph.displays()[0].trigger).unwrap().record;
             let frame =
                 ready(
                     cursor.decode_selection(&s, first, VideoSelection::Picture(picture), || false),
                 );
+            assert!(frame.picture_hash.as_ref().unwrap().is_verified());
             assert_eq!(av2_digest(frame), PLAIN);
         }
     }
+}
+
+#[test]
+fn av2_hash_failure_is_separate_from_preview_and_thumbnail_work() {
+    use analyzer_playback::{PictureHashCheck, PictureHashMethod};
+    let mut data = analyzer_inputs::demo::build_hashed_av2().to_vec();
+    let end = data.len();
+    data[end - 2] ^= 1;
+    let s = open("mismatch.av2", data);
+    let graph = s.presentation();
+    let record = graph.action(graph.displays()[0].trigger).unwrap().record;
+    let mut video = playback().video();
+    let thumb = ready(video.decode_thumbnail(&s, record, || false));
+    assert_eq!(thumb.picture_hash, None);
+    let checked = ready(video.decode_selection(
+        &s,
+        record,
+        VideoSelection::Display(graph.displays()[0].id),
+        || false,
+    ));
+    assert_eq!(
+        checked.picture_hash,
+        Some(PictureHashCheck::Frame {
+            method: PictureHashMethod::Md5,
+            matches: false
+        })
+    );
+    assert_eq!(thumb.planes, checked.planes);
 }
 
 #[test]

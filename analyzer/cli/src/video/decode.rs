@@ -48,6 +48,10 @@ pub(crate) fn decode(
 
 pub(crate) fn picture_hash(check: &PictureHashCheck) -> Value {
     match check {
+        PictureHashCheck::Frame { method, matches } => {
+            let status = if *matches { "verified" } else { "mismatch" };
+            json!({"method":method,"status":status,"scope":"frame"})
+        }
         PictureHashCheck::Compared { method, .. } => {
             let components = check
                 .components()
@@ -106,7 +110,9 @@ pub(super) fn run(
         info["picture_hash"] = picture_hash(check);
         if !check.is_verified() {
             let code = match check {
-                PictureHashCheck::Compared { .. } => "picture_hash_mismatch",
+                PictureHashCheck::Frame { .. } | PictureHashCheck::Compared { .. } => {
+                    "picture_hash_mismatch"
+                }
                 PictureHashCheck::Unsupported { .. } => "picture_hash_unsupported",
                 PictureHashCheck::Invalid(_) => "picture_hash_invalid",
                 PictureHashCheck::Incomplete(_) => "picture_hash_incomplete",

@@ -12,6 +12,7 @@ use analyzer_playback::{
 use codec_av2::{
     assembly::{Av2TemporalAssembler, Av2TemporalUnit},
     decode as av2,
+    metadata::{Av2DecodedFrameHash, Av2HashType},
     obu::Av2Obu,
 };
 use codec_vvc::{
@@ -188,30 +189,44 @@ struct Vvc {
     decoder: vvc::Decoder,
 }
 
-/// The playback surface shows one verdict. Check all methods before choosing
-/// a representative one, so a valid checksum cannot mask a failing digest.
+/// The playback surface shows one verdict. A valid checksum must never
+/// mask an invalid declaration or a failing digest of the same picture.
+fn retain_verdict(result: &mut Option<PictureHashCheck>, check: PictureHashCheck) {
+    fn priority(check: &PictureHashCheck) -> u8 {
+        match check {
+            PictureHashCheck::Invalid(_) => 4,
+            PictureHashCheck::Unsupported { .. } => 0,
+            PictureHashCheck::Limit(_) | PictureHashCheck::Incomplete(_) => 2,
+            _ if check.is_verified() => 1,
+            _ => 3,
+        }
+    }
+    if result
+        .as_ref()
+        .is_none_or(|old| priority(&check) > priority(old))
+    {
+        *result = Some(check);
+    }
+}
+
 fn vvc_hash(
     picture: &vvc::Picture,
     record: FrameId,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<Option<PictureHashCheck>, VideoIssue> {
     let mut result = None;
-    let mut priority = 0;
     let mut checks = picture.hash_checks();
     loop {
         if stop() {
             return Err(VideoIssue::Cancelled);
         }
         let Some(check) = checks.next() else { break };
-        let (rank, check) = match check {
-            vvc::HashCheck::Invalid(error) => (
-                4,
-                PictureHashCheck::Invalid(Box::new(
-                    VideoIssue::from(error).at(record, "vvc.picture_hash"),
-                )),
-            ),
+        let check = match check {
+            vvc::HashCheck::Invalid(error) => PictureHashCheck::Invalid(Box::new(
+                VideoIssue::from(error).at(record, "vvc.picture_hash"),
+            )),
             vvc::HashCheck::Unsupported { hash_type } => {
-                (1, PictureHashCheck::Unsupported { hash_type })
+                PictureHashCheck::Unsupported { hash_type }
             }
             vvc::HashCheck::Compared { method, y, chroma } => {
                 let method = match method {
@@ -219,16 +234,56 @@ fn vvc_hash(
                     vvc::HashMethod::Crc => PictureHashMethod::Crc,
                     vvc::HashMethod::Checksum => PictureHashMethod::Checksum,
                 };
-                let check = PictureHashCheck::Compared { method, y, chroma };
-                (if check.is_verified() { 2 } else { 3 }, check)
+                PictureHashCheck::Compared { method, y, chroma }
             }
         };
-        if rank > priority {
-            priority = rank;
-            result = Some(check);
-        }
+        retain_verdict(&mut result, check);
     }
     Ok(result)
+}
+
+/// Compare all declarations for one set of cropped samples in a single pass.
+fn av2_hash<'a>(
+    picture: &av2::Picture,
+    record: FrameId,
+    declarations: impl Iterator<Item = &'a Av2DecodedFrameHash>,
+    result: &mut Option<PictureHashCheck>,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<(), VideoIssue> {
+    use av2::hash::HashCheck;
+    let mut hashes = None;
+    for expected in declarations {
+        if stop() {
+            return Err(VideoIssue::Cancelled);
+        }
+        if let Av2HashType::Reserved(_) = expected.hash_type {
+            retain_verdict(
+                result,
+                PictureHashCheck::Unsupported {
+                    hash_type: expected.hash_type.as_u8(),
+                },
+            );
+            continue;
+        }
+        let actual = match &hashes {
+            Some(value) => value,
+            None => hashes.insert(picture.frame_hashes(stop)?.ok_or(VideoIssue::Cancelled)?),
+        };
+        let method = PictureHashMethod::Md5;
+        let check = match actual.verify(expected) {
+            HashCheck::Frame { matches } => PictureHashCheck::Frame { method, matches },
+            HashCheck::Planes { y, chroma } => PictureHashCheck::Compared { method, y, chroma },
+            HashCheck::Unsupported { hash_type } => PictureHashCheck::Unsupported { hash_type },
+            HashCheck::WrongPlaneCount | HashCheck::WrongOutputMode => {
+                PictureHashCheck::Invalid(Box::new(
+                    VideoIssue::Invalid("AV2 hash does not describe this output")
+                        .at(record, "av2.picture_hash"),
+                ))
+            }
+        };
+        retain_verdict(result, check);
+    }
+    Ok(())
 }
 
 impl Vvc {
@@ -545,6 +600,7 @@ impl Av2 {
         &mut self,
         input: Record<'_>,
         selected: Option<PictureTarget>,
+        verify: bool,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Image>, VideoIssue> {
         // Multiple producers may share an IVF/MP4 record or occupy separate
@@ -610,10 +666,48 @@ impl Av2 {
         else {
             return Err("Expected an AV2 temporal unit".into());
         };
-        let pic = match (selected.event, film_grain) {
-            (None, _) => pic,
-            (Some(_), None) => pic.into_display(None)?,
-            (Some(_), Some(source)) => {
+        let declarations = verify
+            .then(|| {
+                input
+                    .index
+                    .av2_metadata(SubUnitId(output.coded.start as u32))
+            })
+            .flatten()
+            .map_or(&[][..], |metadata| &metadata.hashes);
+        let mut hash = None;
+        let layout = match pic.chroma_format() {
+            codec_av2::seq::Av2ChromaFormat::Monochrome => PlaneLayout::Monochrome,
+            codec_av2::seq::Av2ChromaFormat::Yuv420 => PlaneLayout::Yuv420,
+            codec_av2::seq::Av2ChromaFormat::Yuv422 => PlaneLayout::Yuv422,
+            codec_av2::seq::Av2ChromaFormat::Yuv444 => PlaneLayout::Yuv444,
+        };
+        let display = selected.event.is_some();
+        let need_display = display
+            || declarations
+                .iter()
+                .any(|h| h.has_grain && h.hash_type == Av2HashType::Md5);
+        // A picture request returns the reconstruction even if its declaration
+        // covers the grained output. Save it before consuming the picture.
+        let before = if !display && need_display && film_grain.is_some() {
+            Some(av2_planes(&pic, layout, stop)?)
+        } else {
+            None
+        };
+        // An unchanged display accepts both hash stages in the same traversal.
+        let split = need_display && film_grain.is_some();
+        if split {
+            av2_hash(
+                &pic,
+                output.record,
+                declarations.iter().filter(|h| !h.has_grain),
+                &mut hash,
+                stop,
+            )?;
+        }
+        let pic = match (need_display, film_grain) {
+            (false, _) => pic,
+            (true, None) => pic.into_display(None)?,
+            (true, Some(source)) => {
                 let mut remaining = Av2TemporalAssembler::MAX_PARAMETER_BYTES;
                 let obu = Av2Obu::decode_exact(input.bytes(source.obu, &mut remaining)?)
                     .map_err(av2::DecodeError::from)?;
@@ -621,32 +715,20 @@ impl Av2 {
                 pic.into_display(Some((grain, source.slot, source.seed)))?
             }
         };
-        let layout = match pic.chroma_format() {
-            codec_av2::seq::Av2ChromaFormat::Monochrome => PlaneLayout::Monochrome,
-            codec_av2::seq::Av2ChromaFormat::Yuv420 => PlaneLayout::Yuv420,
-            codec_av2::seq::Av2ChromaFormat::Yuv422 => PlaneLayout::Yuv422,
-            codec_av2::seq::Av2ChromaFormat::Yuv444 => PlaneLayout::Yuv444,
-        };
-        let planes = if pic.bit_depth() == 8 {
-            VideoPlanes::try_from_rows(
-                pic.size(),
-                layout,
-                pic.bit_depth(),
-                |c| pic.rows_u8(c as usize),
-                stop,
-            )?
-        } else {
-            VideoPlanes::try_from_rows(
-                pic.size(),
-                layout,
-                pic.bit_depth(),
-                |c| pic.rows_u16(c as usize),
-                stop,
-            )?
+        av2_hash(
+            &pic,
+            output.record,
+            declarations.iter().filter(|h| !split || h.has_grain),
+            &mut hash,
+            stop,
+        )?;
+        let planes = match before {
+            Some(planes) => planes,
+            None => av2_planes(&pic, layout, stop)?,
         };
         Ok(Some(Image {
             planes,
-            hash: None,
+            hash,
             color: ColorConversion::new(
                 color.map(analyzer_inputs::av2_signal).unwrap_or_default(),
                 DefaultMatrix::Bt709,
@@ -654,6 +736,30 @@ impl Av2 {
             label: format!("AV2 · {} · {}b", layout.label(), pic.bit_depth()),
         }))
     }
+}
+
+fn av2_planes(
+    pic: &av2::Picture,
+    layout: PlaneLayout,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<VideoPlanes, VideoIssue> {
+    Ok(if pic.bit_depth() == 8 {
+        VideoPlanes::try_from_rows(
+            pic.size(),
+            layout,
+            pic.bit_depth(),
+            |c| pic.rows_u8(c as usize),
+            stop,
+        )?
+    } else {
+        VideoPlanes::try_from_rows(
+            pic.size(),
+            layout,
+            pic.bit_depth(),
+            |c| pic.rows_u16(c as usize),
+            stop,
+        )?
+    })
 }
 
 impl PictureDecoder for VvcDecoder {
@@ -710,7 +816,14 @@ impl PictureDecoder for Av2Decoder {
             &mut self.0,
             cancelled,
             blocked,
-            Av2::push,
+            |decoder, input, chosen, stop| {
+                decoder.push(
+                    input,
+                    chosen,
+                    !matches!(purpose, DecodePurpose::Thumbnail),
+                    stop,
+                )
+            },
         )
     }
 }

@@ -15,6 +15,13 @@ use serde::{Deserialize, Serialize};
 
 pub fn picture_hash_label(check: &PictureHashCheck) -> String {
     match check {
+        PictureHashCheck::Frame { method, matches } => {
+            if *matches {
+                t!("frame_hash_verified", method = method.label()).into_owned()
+            } else {
+                t!("frame_hash_mismatch", method = method.label()).into_owned()
+            }
+        }
         PictureHashCheck::Compared { method, .. } if check.is_verified() => {
             t!("picture_hash_verified", method = method.label()).into_owned()
         }

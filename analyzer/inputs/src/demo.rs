@@ -445,6 +445,17 @@ pub(crate) const HEVC_MISSING_REFERENCE: &[&[u8]] = &[
 #[cfg(any(test, feature = "test-support"))]
 pub use mp4_formats::boxes::Av2SampleEntryKind;
 
+/// The first SVT-AV2 temporal unit followed by its full-picture MD5 suffix.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_hashed_av2() -> Bytes {
+    let mut bytes = include_bytes!("../tests/svt-av2.ivf")[44..286].to_vec();
+    bytes.extend_from_slice(&[
+        0x15, 0x20, 0xa2, 0x05, 0x00, 0xba, 0x9c, 0x50, 0x36, 0xd2, 0xe9, 0x60, 0xe6, 0xab, 0xc1,
+        0xc5, 0x8a, 0xc2, 0x66, 0xcd, 0x83, 0x80,
+    ]);
+    bytes.into()
+}
+
 /// A deferred picture in slot 1 and a show-existing instruction that also
 /// releases its normal output. The two IVF ticks deliberately differ.
 #[cfg(any(test, feature = "test-support"))]

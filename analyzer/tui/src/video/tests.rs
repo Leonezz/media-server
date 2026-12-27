@@ -221,6 +221,37 @@ fn preview_is_responsive_and_pending_decode_keeps_a_saved_probe() {
 }
 
 #[test]
+fn av2_whole_frame_hash_does_not_assign_a_failure_to_any_plane() {
+    for (corrupt, verdict) in [(false, "verified"), (true, "mismatch")] {
+        let mut data = analyzer_inputs::demo::build_hashed_av2().to_vec();
+        if corrupt {
+            let last_digest_byte = data.len() - 2;
+            data[last_digest_byte] ^= 1;
+        }
+        let engine = selected(
+            Inputs::from_bytes("hash.av2", data.into(), None).unwrap(),
+            FrameId(2),
+        );
+        let picture = decode(&engine, analyzer_decode::playback());
+        let mut video = Video::default();
+        let text = draw(&mut video, &engine, Some(&picture), false, 80, 20);
+        let line = text.lines().find(|l| l.contains("MD5")).expect("hash line");
+        assert!(
+            line.contains(&format!("MD5 · Whole-frame hash {verdict}")),
+            "{line}"
+        );
+        assert!(
+            !["Y", "Cb", "Cr"]
+                .into_iter()
+                .any(|name| line.contains(name))
+        );
+        assert!(text.contains("128×96"), "{text}");
+        let frame = picture.state.frame().unwrap();
+        assert_eq!(frame.probe_pixel(0, 0).unwrap().luma_y, 16);
+    }
+}
+
+#[test]
 fn vvc_picture_hash_warns_about_cb_without_hiding_the_pixels() {
     let mut data = include_bytes!("../../../inputs/tests/vtm.vvc").to_vec();
     let header = [0, 0xc1, 0x84, 0x32, 0, 0];
