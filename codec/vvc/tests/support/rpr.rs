@@ -37,6 +37,12 @@ pub const WEIGHTED_B: &[u8] = include_bytes!("../vtm-rpr-wp-b.vvc");
 // TileColumnWidthArray=1, RectSlicePositions="0 3". Two tiles, one slice.
 pub const WEIGHTED_TILES: &[u8] = include_bytes!("../vtm-rpr-wp-tiles.vvc");
 
+// VTM 24.0 low-delay P, 128x128 synthetic modulated checkerboard and
+// chroma ramps. QP 31, ScalingList=2, LMCSEnable=1. Same windows as
+// WEIGHTED_P. Each asymmetric matrix uses 9 + (2*x + 3*y + 5*cIdx +
+// 4*isInter + 2*(1+log2(size))) % 17, DC = 10 + cIdx + 3*isInter.
+pub const SCALING_LIST: &[u8] = include_bytes!("../vtm-rpr-scaling.vvc");
+
 // PPS scaling offsets [1,-1,0,0] verified with FFmpeg trace_headers.
 // The resulting Q14 scale is unity, but the left edge moves by two samples.
 pub const SHIFTED: &[u8] = &[

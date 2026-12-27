@@ -1,19 +1,23 @@
 //! H.266 V4 §8.5.6.3. Resolve sampling from the actual post-merge
 //! motion field. Install each reconstructed block before the next CU
 //! can use its samples and before in-loop filtering or DPB insertion.
-use super::{DecodeError, Rect, backend, blocks::Capture, recovery::Stored};
+use super::{
+    DecodeError, Rect, backend,
+    blocks::Capture,
+    recovery::{ResidualAps, Stored},
+};
 use crate::{
     VvcAccessUnit, VvcChromaFormat,
     output::{VvcReferenceSource, VvcSliceReferences},
 };
 use oxideav_h266::{
-    aps::AdaptationParameterSet,
     ctu::CtuWalker,
     inter::{ExplicitWpTables, MotionVector, MvField},
     leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
     lmcs::LmcsDerived,
     picture_header::PictureHeader,
     reconstruct::{PictureBuffer, PicturePlane},
+    scaling_list::ScalingListData,
 };
 use predict::{Prediction, Reference};
 use residual::Residual;
@@ -40,6 +44,7 @@ pub(super) struct Sampler<'a> {
     joint_sign: bool,
     chroma_qps: Vec<Vec<i32>>,
     lmcs: Option<Mapping>,
+    scaling: Option<&'a ScalingListData>,
     size: u32,
     cols: u32,
     origins: Vec<Option<[u32; 2]>>,
@@ -53,14 +58,15 @@ impl<'a> Sampler<'a> {
         unavailable: Option<&'a PictureBuffer>,
         weights: Option<&'a ExplicitWpTables>,
         ph: &PictureHeader,
-        aps: &[AdaptationParameterSet],
+        aps: ResidualAps<'a>,
     ) -> Result<Self> {
         let config = au.config();
         let seq = config.sequence();
         let sh = walker.slice_header();
         let layout = walker.layout();
         if sh.sh_alf_enabled_flag
-            || sh.sh_explicit_scaling_list_used_flag
+            || sh.sh_explicit_scaling_list_used_flag != aps.scaling.is_some()
+            || sh.sh_lmcs_used_flag != aps.lmcs.is_some()
             || (layout.pic_height_in_ctbs_y > 1
                 && (sh.sh_sao_luma_used_flag
                     || sh.sh_sao_chroma_used_flag
@@ -69,12 +75,7 @@ impl<'a> Sampler<'a> {
         {
             return Err(DecodeError::InconsistentPicture);
         }
-        let lmcs = if sh.sh_lmcs_used_flag {
-            let data = aps
-                .iter()
-                .filter(|a| a.aps_adaptation_parameter_set_id == ph.ph_lmcs_aps_id)
-                .find_map(|a| a.lmcs_data.as_ref())
-                .ok_or(DecodeError::MissingReference)?;
+        let lmcs = if let Some(data) = aps.lmcs {
             Some(Mapping {
                 map: data.derive(walker.sps().bit_depth_y()).map_err(backend)?,
                 min: data.lmcs_min_bin_idx,
@@ -107,6 +108,7 @@ impl<'a> Sampler<'a> {
             joint_sign: ph.ph_joint_cbcr_sign_flag,
             chroma_qps,
             lmcs,
+            scaling: aps.scaling,
             size,
             cols,
             origins: vec![None; (rows * cols) as usize],
@@ -261,6 +263,7 @@ impl<'a> Sampler<'a> {
             levels,
             joint_sign: self.joint_sign,
             chroma_qps: &self.chroma_qps,
+            scaling: self.scaling,
         };
         let planes = if self.chroma == VvcChromaFormat::Monochrome {
             1

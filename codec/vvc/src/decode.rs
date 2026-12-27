@@ -362,10 +362,10 @@ impl DecodePath {
     }
 }
 
-fn check_inter_traversal<'a, S>(
-    au: &'a VvcAccessUnit<S>,
+fn check_inter_traversal<S>(
+    au: &VvcAccessUnit<S>,
     reason: &'static str,
-) -> Result<&'a crate::access::VvcSliceHeader, DecodeError> {
+) -> Result<(), DecodeError> {
     let config = au.config();
     let ph = au.picture_header();
     let [slice] = au.slices() else {
@@ -393,17 +393,14 @@ fn check_inter_traversal<'a, S>(
     {
         return Err(DecodeError::Unsupported(reason));
     }
-    Ok(slice)
+    Ok(())
 }
 
 fn check_resampling<S>(au: &VvcAccessUnit<S>) -> Result<(), DecodeError> {
     let config = au.config();
-    let slice = check_inter_traversal(au, "reference picture resampling")?;
+    check_inter_traversal(au, "reference picture resampling")?;
     if config.sequence().sps_ibc_enabled_flag
         || config.sequence().sps_act_enabled_flag == Some(true)
-        || slice
-            .sh_explicit_scaling_list_used_flag
-            .unwrap_or(au.picture_header().ph_scaling_list_aps_id.is_some())
     {
         return Err(DecodeError::Unsupported("reference picture resampling"));
     }

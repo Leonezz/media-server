@@ -727,6 +727,44 @@ fn weighted_rpr_keeps_each_window_and_blocks_preview_only_at_unsupported_tiles()
 }
 
 #[test]
+fn scaling_lists_preserve_both_aps_origins_across_resampled_pictures() {
+    let s = raw(rpr::SCALING_LIST.to_vec());
+    let index = assemblies(&s).unwrap();
+    let frames = index.frames();
+    assert_eq!(frames.len(), 3);
+    for (i, frame) in frames.iter().enumerate() {
+        assert!(frame.reconstruction_supported);
+        assert!(record_preview_compatible(
+            &s,
+            s.frame(frame.record).unwrap()
+        ));
+        assert_eq!(
+            s.reference_lists(frame.record)
+                .unwrap()
+                .replay_start(&s, frame.record),
+            Some(frames[0].record)
+        );
+        let FrameSyntax::Vvc {
+            parameters: Some(ids),
+            ..
+        } = &frame.syntax
+        else {
+            panic!("missing in-band parameter origins");
+        };
+        // Both APS identifiers are zero. A PPS replacement must preserve
+        // the physical source of each distinct APS type.
+        assert_eq!(ids.len(), 4);
+        assert!(ids.contains(&SubUnitId(2)));
+        assert!(ids.contains(&SubUnitId(3)));
+        if i > 0 {
+            let refs = s.picture_references(frame.record).unwrap();
+            let scaled = index.vvc_resampled_references(refs.slices[0].sub_unit_id);
+            assert_eq!(scaled.iter().filter(|r| r.active).count(), i);
+        }
+    }
+}
+
+#[test]
 fn unsupported_alf_keeps_the_true_reference_and_no_preview_after_recovery() {
     let s = raw(rpr::alf());
     let index = assemblies(&s).unwrap();

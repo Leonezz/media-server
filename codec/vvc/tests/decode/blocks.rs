@@ -555,6 +555,48 @@ fn resampled_inter_residuals_follow_each_transform_unit() {
 }
 
 #[test]
+fn resampled_residuals_share_the_selected_scaling_and_lmcs_sets() {
+    let units = assemble(rpr::SCALING_LIST);
+    assert_eq!(units.len(), 3);
+    for au in &units {
+        let ph = au.picture_header();
+        assert_eq!(ph.ph_lmcs_aps_id, Some(0));
+        assert_eq!(ph.ph_scaling_list_aps_id, Some(0));
+        assert_eq!(ph.ph_chroma_residual_scale_flag, Some(true));
+        assert_eq!(
+            au.config()
+                .aps()
+                .iter()
+                .filter(|a| au.references_aps(a))
+                .count(),
+            2
+        );
+    }
+
+    // POC 1 has four luma TUs in one CU. POC 2 uses rectangular TUs
+    // and joint Cb-Cr, with distinct scaling lists for the two planes.
+    let pictures = alongside(rpr::SCALING_LIST, BUDGET);
+    compare_stats(
+        &pictures[1..],
+        "fd7264bb2991347f36abeefb9c50d6c4ae238e0a60b7daf6e9042226c96d8b74",
+    );
+    let mut decoder = Decoder::with_block_maps(0);
+    let stripped = without_suffix_sei(rpr::SCALING_LIST);
+    assert_eq!(stripped.len(), pictures.len());
+    for ((picture, input), expected) in pictures.iter().zip(&stripped).zip([
+        "0869fd92aeeed1fda913278e16b5e9315a74c99d5e0be23e16e65c56996788e2",
+        "0b69b3816c42ace29070c7258aff02db0d3471cf9c67696758bab81361341c1a",
+        "7448bc89229f67d67b231df2223cef302964ce677346b16a289b2af1142c7d26",
+    ]) {
+        assert_eq!(native_sha256(picture), expected);
+        let unverified = decoder.decode(input).unwrap().unwrap();
+        assert_eq!(unverified.block_map(), Err(BlockMapError::BudgetExceeded));
+        assert_eq!(unverified.hash_checks().count(), 0);
+        assert_eq!(native_sha256(&unverified), expected);
+    }
+}
+
+#[test]
 fn a_rectangular_slice_can_still_need_multiple_tile_decoders() {
     let mut plain = Decoder::default();
     let mut observed = Decoder::with_block_maps(BUDGET);

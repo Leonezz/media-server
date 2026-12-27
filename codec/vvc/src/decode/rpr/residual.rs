@@ -3,8 +3,12 @@
 use super::{DecodeError, Rect, Result, backend};
 use oxideav_h266::{
     ctu::CtuWalker,
-    dequant::{DequantParams, dequantize_tb_flat},
+    dequant::{
+        DequantParams, PredModeKind, dequantize_tb_flat, dequantize_tb_with_scaling_list,
+        expand_scaling_matrix, log2_matrix_size, scaling_matrix_id,
+    },
     leaf_cu::{LeafCuInfo, LeafCuResidual},
+    scaling_list::ScalingListData,
     sps::ChromaQpTable,
     transform::{
         CodedTransform, TrType, TuCResMode, derive_coded_c_idx, sbt_num_fourths_tb0, sbt_tr_types,
@@ -18,6 +22,7 @@ pub(super) struct Residual<'a, 'b, 'c> {
     pub levels: &'a LeafCuResidual,
     pub joint_sign: bool,
     pub chroma_qps: &'a [Vec<i32>],
+    pub scaling: Option<&'a ScalingListData>,
 }
 
 /// A transform unit holds one or three transform blocks. Coordinates
@@ -215,7 +220,7 @@ impl<'a> Residual<'a, '_, '_> {
             bdpcm: false,
             bdpcm_dir: false,
         };
-        let coeffs = dequantize_tb_flat(levels, &params).map_err(backend)?;
+        let coeffs = dequantize(self.scaling, coded, levels, &params)?;
         let transform = if skip {
             CodedTransform::Skip
         } else {
@@ -253,9 +258,69 @@ impl<'a> Residual<'a, '_, '_> {
     }
 }
 
+/// §8.7.3, Table 38 and (1148)–(1150). These CUs are inter without
+/// ACT or LFNST. Joint chroma selects the coded plane's matrix for both
+/// output components. Transform skip always uses the flat factor.
+fn dequantize(
+    scaling: Option<&ScalingListData>,
+    coded: u32,
+    levels: &[i32],
+    params: &DequantParams,
+) -> Result<Vec<i32>> {
+    let Some(scaling) = scaling.filter(|_| !params.transform_skip) else {
+        return dequantize_tb_flat(levels, params).map_err(backend);
+    };
+    let (w, h) = (params.n_tb_w, params.n_tb_h);
+    let id = scaling_matrix_id(PredModeKind::InterOrIbc, coded, w, h)
+        .ok_or(DecodeError::InconsistentPicture)?;
+    let matrix = scaling
+        .scaling_matrix_rec
+        .get(id as usize)
+        .ok_or(DecodeError::InconsistentPicture)?;
+    const FIRST_DC_MATRIX: u32 = 14;
+    let dc = id
+        .checked_sub(FIRST_DC_MATRIX)
+        .map(|index| scaling.scaling_matrix_dc_rec[index as usize]);
+    let expanded =
+        expand_scaling_matrix(matrix, log2_matrix_size(id), w, h, dc).map_err(backend)?;
+    dequantize_tb_with_scaling_list(levels, &expanded, params).map_err(backend)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_scaling_selects_the_coded_plane_and_bypasses_transform_skip() {
+        let mut scaling = ScalingListData::flat16();
+        // Table 38. An inter 16x8 chroma block selects #18 (Cb) or
+        // #19 (Cr). At x=2,y=1 the expanded entry is (1,1).
+        scaling.scaling_matrix_rec[18][9] = 32;
+        scaling.scaling_matrix_dc_rec[4] = 8;
+        let levels = [2; 128];
+        let mut params = DequantParams::chroma_8bit(16, 8, 30);
+        let flat = dequantize(None, 1, &levels, &params).unwrap();
+        let cb = dequantize(Some(&scaling), 1, &levels, &params).unwrap();
+        assert!(cb[0] < flat[0]);
+        assert_eq!(cb[1], flat[1]);
+        assert!(cb[18] > flat[18]);
+        assert_eq!(cb[18], cb[19]);
+        assert_eq!(
+            dequantize(Some(&scaling), 2, &levels, &params).unwrap(),
+            flat
+        );
+
+        scaling.scaling_matrix_rec.truncate(18);
+        assert!(matches!(
+            dequantize(Some(&scaling), 1, &levels, &params),
+            Err(DecodeError::InconsistentPicture)
+        ));
+        params.transform_skip = true;
+        assert_eq!(
+            dequantize(Some(&scaling), 1, &levels, &params).unwrap(),
+            dequantize_tb_flat(&levels, &params).unwrap()
+        );
+    }
 
     #[test]
     fn sbt_splits_the_prediction_once_and_only_one_side_has_coefficients() {

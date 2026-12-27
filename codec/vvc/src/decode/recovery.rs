@@ -9,10 +9,12 @@ use oxideav_h266::{
     aps::{AdaptationParameterSet, AlfApsData, parse_aps},
     ctu::{CtuLayout, CtuWalker},
     inter::{ExplicitWpTables, ReferencePicture, set_ref_wraparound},
+    lmcs::LmcsData,
     nal::NalUnitType,
     picture_header::{PictureHeader, parse_picture_header_stateful},
     pps::{PicParameterSet, parse_pps},
     reconstruct::PictureBuffer,
+    scaling_list::ScalingListData,
     slice_header::{
         PhAlfState, PhState, SliceType, StatefulSliceHeader, parse_slice_header_stateful_with_scan,
     },
@@ -156,6 +158,7 @@ impl Recovery {
             .filter(|set| au.references_aps(set))
             .map(|set| parse_aps(&unescape_ebsp_to_rbsp(set.payload())).map_err(backend))
             .collect::<Result<Vec<_>>>()?;
+        let residual_aps = ResidualAps::bind(&aps, &ph, &slices)?;
         let layout = CtuLayout::from_sps_pps(&sps, &pps);
         let first = &slices[0];
         let open = || -> Result<_> {
@@ -169,7 +172,7 @@ impl Recovery {
             )
             .map_err(backend)?;
             walker.set_tile_scan(Arc::clone(&scan));
-            configure_picture(&mut walker, &sps, &pps, &ph, &slices, &aps)?;
+            configure_picture(&mut walker, &sps, &pps, &ph, residual_aps)?;
             Ok(walker)
         };
         let mut walker = open()?;
@@ -259,7 +262,7 @@ impl Recovery {
                     self.unavailable.as_deref(),
                     weights.as_ref(),
                     &ph,
-                    &aps,
+                    residual_aps,
                 )?)
             } else {
                 None
@@ -448,6 +451,14 @@ fn headers<T>(
             };
             if sh.sh_slice_type != kind
                 || sh.num_ref_idx_active != slice.active_counts().map(u32::from)
+                || sh.sh_explicit_scaling_list_used_flag
+                    != slice
+                        .sh_explicit_scaling_list_used_flag
+                        .unwrap_or(au.picture_header().ph_scaling_list_aps_id.is_some())
+                || sh.sh_lmcs_used_flag
+                    != slice
+                        .sh_lmcs_used_flag
+                        .unwrap_or(au.picture_header().ph_lmcs_aps_id.is_some())
                 || sh.trailing_bit_offset != 0
                 || sh.trailing_bits.len() * 8 != slice.unparsed_rbsp_bits as usize
             {
@@ -475,6 +486,12 @@ fn headers<T>(
     }
     let ph = ph.ok_or(DecodeError::InconsistentPicture)?;
     if ph.ph_pic_order_cnt_lsb != u32::from(au.picture_header().ph_pic_order_cnt_lsb)
+        || ph
+            .ph_explicit_scaling_list_enabled_flag
+            .then_some(ph.ph_scaling_list_aps_id)
+            != au.picture_header().ph_scaling_list_aps_id
+        || ph.ph_lmcs_enabled_flag.then_some(ph.ph_lmcs_aps_id)
+            != au.picture_header().ph_lmcs_aps_id
         || ph.ph_pic_parameter_set_id
             != u32::from(au.picture_header().prefix.ph_pic_parameter_set_id)
         || slices.len() != au.slices().len()
@@ -491,13 +508,52 @@ fn alf_aps(aps: &[AdaptationParameterSet], id: u8) -> Result<&AlfApsData> {
         .ok_or(DecodeError::MissingReference)
 }
 
+/// The walker and the RPR residual pass must use the same typed APS
+/// bindings. LMCS and scaling lists can share a numeric identifier.
+#[derive(Clone, Copy)]
+pub(super) struct ResidualAps<'a> {
+    pub(super) lmcs: Option<&'a LmcsData>,
+    pub(super) scaling: Option<&'a ScalingListData>,
+}
+
+impl<'a> ResidualAps<'a> {
+    fn bind(
+        aps: &'a [AdaptationParameterSet],
+        ph: &PictureHeader,
+        slices: &[StatefulSliceHeader],
+    ) -> Result<Self> {
+        let slot = |id| {
+            aps.iter()
+                .filter(move |a| a.aps_adaptation_parameter_set_id == id)
+        };
+        let lmcs = slices
+            .iter()
+            .any(|s| s.sh_lmcs_used_flag)
+            .then(|| {
+                slot(ph.ph_lmcs_aps_id)
+                    .find_map(|a| a.lmcs_data.as_ref())
+                    .ok_or(DecodeError::MissingReference)
+            })
+            .transpose()?;
+        let scaling = slices
+            .iter()
+            .any(|s| s.sh_explicit_scaling_list_used_flag)
+            .then(|| {
+                slot(ph.ph_scaling_list_aps_id)
+                    .find_map(|a| a.scaling_data.as_ref())
+                    .ok_or(DecodeError::MissingReference)
+            })
+            .transpose()?;
+        Ok(Self { lmcs, scaling })
+    }
+}
+
 fn configure_picture(
     walker: &mut CtuWalker<'_, '_>,
     sps: &SeqParameterSet,
     pps: &PicParameterSet,
     ph: &PictureHeader,
-    slices: &[StatefulSliceHeader],
-    aps: &[AdaptationParameterSet],
+    aps: ResidualAps<'_>,
 ) -> Result<()> {
     if let Some(o) = &ph.partition_override {
         let mut pc = sps.partition_constraints.clone();
@@ -554,22 +610,12 @@ fn configure_picture(
     walker.set_ph_bdof_disabled(ph.ph_bdof_disabled_flag);
     walker.set_ph_dmvr_disabled(ph.ph_dmvr_disabled_flag);
     walker.set_ph_prof_disabled(ph.ph_prof_disabled_flag);
-    let slot = |id| {
-        aps.iter()
-            .filter(move |a| a.aps_adaptation_parameter_set_id == id)
-    };
-    if slices.iter().any(|s| s.sh_lmcs_used_flag) {
-        let lmcs = slot(ph.ph_lmcs_aps_id)
-            .find_map(|a| a.lmcs_data.as_ref())
-            .ok_or(DecodeError::MissingReference)?;
+    if let Some(lmcs) = aps.lmcs {
         walker
             .set_lmcs(lmcs, ph.ph_chroma_residual_scale_flag)
             .map_err(backend)?;
     }
-    if slices.iter().any(|s| s.sh_explicit_scaling_list_used_flag) {
-        let scaling = slot(ph.ph_scaling_list_aps_id)
-            .find_map(|a| a.scaling_data.as_ref())
-            .ok_or(DecodeError::MissingReference)?;
+    if let Some(scaling) = aps.scaling {
         walker.set_scaling_list(scaling);
     }
     Ok(())
