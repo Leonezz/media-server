@@ -405,6 +405,7 @@ fn spawn_push_sink<T: WireTap + Clone + Sync>(
                 let password = target.password.clone().unwrap_or_default();
                 let client_cfg = gb28181_client::Gb28181ClientConfig::from_target(&target, password);
                 let report = gb28181_client::Gb28181DeviceClient::new(client_cfg)
+                    .with_tap(tap)
                     .run(frame_rx, cancel)
                     .await?;
                 Ok(SinkReport {

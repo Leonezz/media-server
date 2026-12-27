@@ -7,12 +7,14 @@ use std::{
 };
 
 use bytes::{Buf, Bytes, BytesMut};
+use client_utils::tap::{NoopTap, TapDir, TapEvent, TapSignalingEvent, WireTap};
 use media_core::MediaFrame;
 use mpegps_adapter::{
     DEFAULT_MAX_RTP_PAYLOAD_LEN, MpegPsMuxer, PsRtpPacketizer, Rfc4571Framer, ns_to_ps_ticks,
 };
 use sip_formats::{
-    GbDeviceId, GbMediaTransport, GbPtzCommand, SipFrameStatus, SipMessage, extract_sip_frame,
+    GbDeviceId, GbMediaTransport, GbPtzCommand, SipFrameStatus, SipMessage, SipStartLine,
+    extract_sip_frame,
 };
 use sip_proto::device::INVITE_ACK_TIMEOUT;
 use sip_proto::{ActiveDeviceMedia, Gb28181DeviceConfig, Gb28181DeviceEngine, Gb28181DeviceEvent};
@@ -181,21 +183,43 @@ impl Gb28181ClientConfig {
 }
 
 enum SipTransport {
-    Udp(UdpSocket, SocketAddr),
-    Tcp { stream: TcpStream, buf: BytesMut },
+    Udp {
+        sock: UdpSocket,
+        peer: SocketAddr,
+        unexpected: FailureCount,
+    },
+    Tcp {
+        stream: TcpStream,
+        buf: BytesMut,
+    },
+}
+
+fn status_code(msg: &SipMessage) -> Option<u16> {
+    match msg.start_line {
+        SipStartLine::Request { .. } => None,
+        SipStartLine::Response { status_code, .. } => Some(status_code),
+    }
+}
+
+struct PendingSip {
+    remaining: Bytes,
+    // Computed only when capture is enabled, before partial TCP writes.
+    summary: Option<TapSignalingEvent>,
 }
 
 // Only the current engine action batch can be queued. Do not accept more
 // input or keepalives until it drains. The sole write cursor survives select!
-struct SipOutbox {
-    frames: VecDeque<Bytes>,
+struct SipOutbox<T> {
+    frames: VecDeque<PendingSip>,
+    tap: T,
     timeout: Duration,
     write_by: tokio::time::Instant,
 }
 
-impl SipOutbox {
-    fn new(timeout: Duration) -> Self {
+impl<T: WireTap> SipOutbox<T> {
+    fn new(timeout: Duration, tap: T) -> Self {
         Self {
+            tap,
             frames: VecDeque::new(),
             timeout,
             write_by: tokio::time::Instant::now(),
@@ -207,7 +231,14 @@ impl SipOutbox {
         if self.frames.is_empty() {
             self.reset_stall_deadline()?;
         }
-        self.frames.push_back(frame);
+        self.frames.push_back(PendingSip {
+            summary: T::ENABLED.then(|| TapSignalingEvent::SipControl {
+                direction: TapDir::Tx,
+                status_code: status_code(msg),
+                bytes: frame.len(),
+            }),
+            remaining: frame,
+        });
         Ok(())
     }
 
@@ -225,8 +256,14 @@ impl SipOutbox {
             return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
         }
         let frame = self.frames.front_mut().expect("SIP write in progress");
-        frame.advance(n);
-        if frame.is_empty() {
+        frame.remaining.advance(n);
+        if frame.remaining.is_empty() {
+            if T::ENABLED
+                && let Some(summary) = frame.summary.take()
+            {
+                self.tap
+                    .on_event(std::time::Instant::now(), TapEvent::Signaling(summary));
+            }
             self.frames.pop_front();
         }
         if !self.frames.is_empty() {
@@ -239,7 +276,7 @@ impl SipOutbox {
 impl SipTransport {
     async fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Udp(sock, peer) => {
+            Self::Udp { sock, peer, .. } => {
                 let sent = sock.send_to(data, *peer).await?;
                 if sent != data.len() {
                     return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
@@ -250,15 +287,26 @@ impl SipTransport {
         }
     }
 
-    async fn advance(
+    async fn advance<T: WireTap>(
         &mut self,
-        out: &mut SipOutbox,
+        out: &mut SipOutbox<T>,
         scratch: &mut [u8],
     ) -> Gb28181ClientResult<Option<SipMessage>> {
         let Some(frame) = out.frames.front() else {
-            return self.recv(scratch).await.map(Some);
+            let (msg, bytes) = self.recv(scratch).await?;
+            if T::ENABLED {
+                out.tap.on_event(
+                    std::time::Instant::now(),
+                    TapEvent::Signaling(TapSignalingEvent::SipControl {
+                        direction: TapDir::Rx,
+                        status_code: status_code(&msg),
+                        bytes,
+                    }),
+                );
+            }
+            return Ok(Some(msg));
         };
-        let n = tokio::time::timeout_at(out.write_by, self.write(frame))
+        let n = tokio::time::timeout_at(out.write_by, self.write(&frame.remaining))
             .await
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "SIP write stalled")
@@ -267,9 +315,9 @@ impl SipTransport {
         Ok(None)
     }
 
-    async fn finish(
+    async fn finish<T: WireTap>(
         &mut self,
-        out: &mut SipOutbox,
+        out: &mut SipOutbox<T>,
         bye: Option<SipMessage>,
     ) -> Gb28181ClientResult<()> {
         if let Some(msg) = bye {
@@ -281,28 +329,29 @@ impl SipTransport {
         Ok(())
     }
 
-    async fn recv(&mut self, scratch: &mut [u8]) -> Gb28181ClientResult<SipMessage> {
+    async fn recv(&mut self, scratch: &mut [u8]) -> Gb28181ClientResult<(SipMessage, usize)> {
         match self {
-            Self::Udp(sock, expected_peer) => {
-                let mut unexpected = FailureCount::default();
-                loop {
-                    let (n, from) = sock.recv_from(scratch).await?;
-                    if from != *expected_peer {
-                        if let Some(count) = unexpected.record() {
-                            tracing::debug!(
-                                %from,
-                                expected = %expected_peer,
-                                count,
-                                "ignoring UDP SIP datagram from unexpected endpoint"
-                            );
-                        }
-                        continue;
+            Self::Udp {
+                sock,
+                peer: expected_peer,
+                unexpected,
+            } => loop {
+                let (n, from) = sock.recv_from(scratch).await?;
+                if from != *expected_peer {
+                    if let Some(count) = unexpected.record_at(std::time::Instant::now()) {
+                        tracing::debug!(
+                            %from,
+                            expected = %expected_peer,
+                            count,
+                            "ignoring UDP SIP datagram from unexpected endpoint"
+                        );
                     }
-                    let text = std::str::from_utf8(&scratch[..n])
-                        .map_err(|_| sip_formats::SipFormatError::InvalidUtf8)?;
-                    return Ok(SipMessage::parse_text(text)?);
+                    continue;
                 }
-            }
+                let text = std::str::from_utf8(&scratch[..n])
+                    .map_err(|_| sip_formats::SipFormatError::InvalidUtf8)?;
+                return Ok((SipMessage::parse_text(text)?, text.len()));
+            },
             Self::Tcp { stream, buf } => loop {
                 match extract_sip_frame(buf)? {
                     SipFrameStatus::NeedMoreData => {}
@@ -314,7 +363,7 @@ impl SipTransport {
                         let frame = buf.split_to(len);
                         let text = std::str::from_utf8(&frame)
                             .map_err(|_| sip_formats::SipFormatError::InvalidUtf8)?;
-                        return Ok(SipMessage::parse_text(text)?);
+                        return Ok((SipMessage::parse_text(text)?, text.len()));
                     }
                 }
                 let n = stream.read(scratch).await?;
@@ -399,15 +448,22 @@ impl DeviceMedia {
 
 /// GB/T 28181 simulated device client: registers over UDP/TCP SIP, answers Catalog/PTZ/INVITE,
 /// and pushes PS-RTP (`MP2P`) media from `frames`.
-pub struct Gb28181DeviceClient {
+pub struct Gb28181DeviceClient<T: WireTap = NoopTap> {
     cfg: Gb28181ClientConfig,
+    tap: T,
 }
 
 impl Gb28181DeviceClient {
     pub fn new(cfg: Gb28181ClientConfig) -> Self {
-        Self { cfg }
+        Self { cfg, tap: NoopTap }
     }
 
+    pub fn with_tap<T: WireTap>(self, tap: T) -> Gb28181DeviceClient<T> {
+        Gb28181DeviceClient { cfg: self.cfg, tap }
+    }
+}
+
+impl<T: WireTap> Gb28181DeviceClient<T> {
     pub async fn run(
         mut self,
         frames: mpsc::Receiver<MediaFrame>,
@@ -449,7 +505,11 @@ impl Gb28181DeviceClient {
             self.cfg.device.local_host = advertised_ip.to_string();
             self.cfg.device.local_port = local.port();
             self.cfg.device.transport = "UDP".to_owned();
-            SipTransport::Udp(sock, self.cfg.server_addr)
+            SipTransport::Udp {
+                sock,
+                peer: self.cfg.server_addr,
+                unexpected: FailureCount::default(),
+            }
         };
 
         let local_media_ip: IpAddr = self
@@ -463,7 +523,7 @@ impl Gb28181DeviceClient {
         let server_addr = self.cfg.server_addr;
         let mut engine = Gb28181DeviceEngine::new(self.cfg.device);
         let reg = engine.build_register(None, None)?;
-        let mut outbox = SipOutbox::new(connect_timeout);
+        let mut outbox = SipOutbox::new(connect_timeout, self.tap);
         outbox.queue(&reg)?;
         let register_deadline = tokio::time::Instant::now() + register_timeout;
 
@@ -552,7 +612,9 @@ impl Gb28181DeviceClient {
                         ack_by = None;
                     }
                 }
-                res = state.advance() => {
+                // Before registration the server cannot invite us. Backpressure
+                // the source so an early EOF cannot mask a failed REGISTER.
+                res = state.advance(), if engine.is_registered() => {
                     if matches!(res, Ok(None)) { continue; }
                     let bye = engine.build_bye(tokio::time::Instant::now().into_std(), server_addr)?;
                     let _ = tokio::time::timeout(connect_timeout, transport.finish(&mut outbox, bye)).await;
@@ -636,7 +698,7 @@ async fn send_ps_rtp(
                         )
                     })??;
                 if peer.ip() != expected_peer_ip {
-                    if let Some(count) = rejected.record() {
+                    if let Some(count) = rejected.record_at(std::time::Instant::now()) {
                         tracing::warn!(
                             call_id = %media.call_id,
                             %peer,
@@ -734,19 +796,29 @@ mod tests {
             stream,
             buf: BytesMut::new(),
         };
-        server.write_all(b"\r\nSIP/2.0 200 OK\r\nContent-Length: 4\r\n\r\n\r\n\r\n\r\n\r\nSIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        let first = "SIP/2.0 200 OK\r\nContent-Length: 4\r\n\r\n\r\n\r\n";
+        let second = "SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+        server
+            .write_all(format!("\r\n{first}\r\n\r\n{second}").as_bytes())
+            .await
+            .unwrap();
         server.shutdown().await.unwrap();
         let mut scratch = [0; 1];
-        assert_eq!(transport.recv(&mut scratch).await.unwrap().body, "\r\n\r\n");
-        assert!(transport.recv(&mut scratch).await.unwrap().body.is_empty());
+        for (raw, body) in [(first, "\r\n\r\n"), (second, "")] {
+            let (message, bytes) = transport.recv(&mut scratch).await.unwrap();
+            assert_eq!(message.body, body);
+            assert_eq!(bytes, raw.len());
+        }
     }
 
     #[test]
     fn sip_outbox_advances_only_the_first_frame_and_rejects_write_zero() {
-        let mut out = SipOutbox::new(Duration::from_secs(3));
-        let msg = SipMessage::response(200, "OK");
+        let tap = client_utils::tap::MemoryTap::new();
+        let mut out = SipOutbox::new(Duration::from_secs(3), tap.clone());
+        let msg = SipMessage::response(200, "PRIVATE reason")
+            .with_header("Authorization", "Digest username=\"PRIVATE\"");
         out.queue(&msg).unwrap();
-        let first = out.frames[0].clone();
+        let first = out.frames[0].remaining.clone();
         let deadline = out.write_by;
         out.queue(&msg).unwrap();
         assert_eq!(out.write_by, deadline);
@@ -754,10 +826,81 @@ mod tests {
             matches!(out.commit(0), Err(Gb28181ClientError::Io(e)) if e.kind() == std::io::ErrorKind::WriteZero)
         );
         out.commit(1).unwrap();
-        assert_eq!(out.frames[0], first.slice(1..));
+        assert_eq!(out.frames[0].remaining, first.slice(1..));
+        assert!(tap.is_empty());
         out.commit(first.len() - 1).unwrap();
+        let events = tap.snapshot();
+        assert!(!format!("{events:?}").contains("PRIVATE"));
+        assert!(
+            matches!(events.as_slice(), [(_, TapEvent::Signaling(TapSignalingEvent::SipControl{
+            direction:TapDir::Tx, status_code:Some(200),bytes
+        }))] if *bytes == first.len())
+        );
         assert_eq!(out.frames.len(), 1);
-        assert_eq!(out.frames[0], first);
+        assert_eq!(out.frames[0].remaining, first);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_input_eof_cannot_mask_a_register_timeout() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = Gb28181TargetUrl::parse(&format!(
+            "sip://34020000001180000001@{}/34020000002000000001",
+            peer.local_addr().unwrap()
+        ))
+        .unwrap();
+        let cfg = Gb28181ClientConfig::from_target(&target, String::new());
+        let tap = client_utils::tap::MemoryTap::new();
+        let client = Gb28181DeviceClient::new(cfg).with_tap(tap.clone());
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let result = client.run(rx, CancellationToken::new()).await;
+        assert!(matches!(result, Err(Gb28181ClientError::RegisterTimeout)));
+        assert!(matches!(
+            tap.snapshot().as_slice(),
+            [(
+                _,
+                TapEvent::Signaling(TapSignalingEvent::SipControl {
+                    direction: TapDir::Tx,
+                    status_code: None,
+                    ..
+                })
+            )]
+        ));
+    }
+
+    #[tokio::test]
+    async fn sip_tap_counts_only_complete_received_messages_and_withholds_fields() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut transport = SipTransport::Tcp {
+            stream,
+            buf: BytesMut::new(),
+        };
+        let tap = client_utils::tap::MemoryTap::new();
+        let mut out = SipOutbox::new(Duration::from_secs(2), tap.clone());
+        let first = b"SIP/2.0 401 SECRET\r\nWWW-Authenticate: Digest realm=\"SECRET\"\r\nContent-Length: 0\r\n\r\n";
+        let next = b"SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+        peer.write_all(&[&first[..], next].concat()).await.unwrap();
+        let mut scratch = [0u8; 31];
+        for (code, len) in [(401, first.len()), (200, next.len())] {
+            let received = transport
+                .advance(&mut out, &mut scratch)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status_code(&received), Some(code));
+            let events = tap.snapshot();
+            assert!(!format!("{events:?}").contains("SECRET"));
+            assert!(
+                matches!(events.last(), Some((_, TapEvent::Signaling(TapSignalingEvent::SipControl{
+                direction: TapDir::Rx,status_code:Some(actual),bytes
+            }))) if *actual==code && *bytes==len)
+            );
+        }
+        assert_eq!(tap.len(), 2);
     }
 
     #[tokio::test]
