@@ -22,20 +22,28 @@ const FIRST_LONG_RUN_MINUS_ONE: u16 = 1 << SHORT_RUN_BITS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AlphaLayout {
-    depth: Alpha,
+    bits: u32,
     samples: usize,
     padded: usize,
 }
 
 impl AlphaLayout {
     /// Decode an exact sample count, including right-edge padding.
-    pub fn exact(depth: Alpha, samples: usize) -> Self {
-        Self {
-            depth,
+    pub fn exact(depth: Alpha, samples: usize) -> Result<Self, ProResError> {
+        let bits = depth
+            .bit_depth()
+            .ok_or_else(|| invalid("alpha_channel_type", 0u8))?;
+        if samples == 0 {
+            return Err(invalid("alpha_count", 0u8));
+        }
+        bounded("alpha samples", samples, MAX_SAMPLES)?;
+        Ok(Self {
+            bits: bits.into(),
             samples,
             padded: samples,
-        }
+        })
     }
+
     /// The final macroblock row may cover fewer than 16 lines.
     pub fn slice(depth: Alpha, width_in_mb: u8, rows: u8) -> Result<Self, ProResError> {
         if !matches!(width_in_mb, 1 | 2 | 4 | 8) {
@@ -46,9 +54,8 @@ impl AlphaLayout {
         }
         let stride = MB * usize::from(width_in_mb);
         Ok(Self {
-            depth,
-            samples: stride * usize::from(rows),
             padded: stride * MB,
+            ..Self::exact(depth, stride * usize::from(rows))?
         })
     }
     /// The stored alpha rows are local to one picture, including fields.
@@ -71,11 +78,11 @@ impl AlphaLayout {
         let mut reader = ByteReader::from_bytes(raw);
         let mut selected_entry = None;
         let mut bit = 0;
-        scan(&mut reader, self, |entry, depth| {
+        scan(&mut reader, self, |entry| {
             if selected_entry.is_some() {
                 return;
             }
-            let split = bit + entry.difference.coded_bits(depth);
+            let split = bit + entry.difference.coded_bits(self.bits);
             let end = split + entry.run.coded_bits();
             if entry.samples().contains(&selected) {
                 selected_entry = Some(AlphaTrace {
@@ -84,7 +91,7 @@ impl AlphaLayout {
                     selected,
                     previous: entry.previous,
                     difference: entry.difference,
-                    run_length: entry.run.count(),
+                    run: entry.run,
                     value: entry.value,
                     difference_bits: bit..split,
                     run_bits: split..end,
@@ -106,10 +113,30 @@ pub struct AlphaTrace {
     /// The first run uses the normative initial value of −1.
     pub previous: Option<u16>,
     pub difference: AlphaDifference,
-    pub run_length: usize,
+    pub run: AlphaRun,
     pub value: u16,
     pub difference_bits: Range<usize>,
     pub run_bits: Range<usize>,
+}
+
+impl AlphaTrace {
+    /// Numeric leaf to reveal in a syntax inspector. The complete difference
+    /// code also contains the escape flag and, for a short code, its sign.
+    pub fn difference_field(&self) -> Range<usize> {
+        let signed = matches!(self.difference, AlphaDifference::Short(_));
+        self.difference_bits.start + 1..self.difference_bits.end - usize::from(signed)
+    }
+
+    /// Target the length itself, not the short/long discriminator. In the
+    /// single-sample case the single flag is the entire code.
+    pub fn run_field(&self) -> Range<usize> {
+        let width = match self.run {
+            AlphaRun::Single => 1,
+            AlphaRun::Short(_) => SHORT_RUN_BITS,
+            AlphaRun::Long(_) => LONG_RUN_BITS,
+        };
+        self.run_bits.end - width as usize..self.run_bits.end
+    }
 }
 
 /// The two alpha_difference codes in RDD 36 Tables 13 and 14.
@@ -135,22 +162,23 @@ pub struct ModuloDifference {
     pub delta: u16,
 }
 
-#[derive(Clone, Copy, WireSchema)]
-#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.3", semantics = "7.1.2", table = "Table 12")]
-struct ShortRun {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.3", semantics = "6.3.3", semantics = "7.1.2", table = "Table 12")]
+pub struct ShortRun {
     /// Four-bit run length minus one, with zero introducing the long form.
     short_run: u8,
 }
 
-#[derive(Clone, Copy, WireSchema)]
-#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.3", semantics = "7.1.2", table = "Table 12")]
-struct LongRun {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.3", semantics = "6.3.3", semantics = "7.1.2", table = "Table 12")]
+pub struct LongRun {
     /// Eleven-bit run length minus one for a run of at least seventeen samples.
     long_run: u16,
 }
 
-#[derive(Clone, Copy)]
-enum Run {
+/// The alpha_run code form, retaining the original run length field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlphaRun {
     Single,
     Short(ShortRun),
     Long(LongRun),
@@ -161,7 +189,7 @@ struct Entry {
     first: usize,
     previous: Option<u16>,
     difference: AlphaDifference,
-    run: Run,
+    run: AlphaRun,
     value: u16,
 }
 
@@ -220,7 +248,7 @@ impl WireInspectWith<AlphaLayout> for AlphaSamples {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: AlphaLayout) -> Result<Self, ProResError> {
         let mut samples = Vec::new();
-        scan(c, ctx, |entry, _| {
+        scan(c, ctx, |entry| {
             if entry.first == 0 {
                 samples.reserve_exact(ctx.samples);
             }
@@ -233,18 +261,10 @@ impl WireInspectWith<AlphaLayout> for AlphaSamples {
 fn scan<C: ByteCursor>(
     c: &mut C,
     ctx: AlphaLayout,
-    mut emit: impl FnMut(Entry, u32),
+    mut emit: impl FnMut(Entry),
 ) -> Result<(), ProResError> {
     let f = AlphaSamples::F;
-    let bits = match ctx.depth {
-        Alpha::Eight => 8,
-        Alpha::Sixteen => 16,
-        Alpha::None => return Err(invalid("alpha_channel_type", 0u8)),
-    };
-    if ctx.samples == 0 {
-        return Err(invalid("alpha_count", 0u8));
-    }
-    bounded("alpha samples", ctx.samples, MAX_SAMPLES)?;
+    let bits = ctx.bits;
     let len = c.remaining();
     bounded("component bytes", len, usize::from(u16::MAX))?;
     let mut tail = [0; 1];
@@ -263,24 +283,21 @@ fn scan<C: ByteCursor>(
             }
             let (difference, run) = b.scope_indexed(f.entry, index, |b| {
                 let delta = AlphaDifference::read(b, bits)?;
-                let run = Run::read(b, ctx.padded - first)?;
+                let run = AlphaRun::read(b, ctx.padded - first)?;
                 Ok::<_, ProResError>((delta, run))
             })?;
             // Initial −1, modulo wrapping and short endpoint crossings
             // all use the same reconstruction (RDD 36 §7.1.2).
             let value =
                 ((previous.map_or(-1, i32::from) + difference.value()) & ((1 << bits) - 1)) as u16;
-            emit(
-                Entry {
-                    index: index as usize,
-                    first,
-                    previous,
-                    difference,
-                    run,
-                    value,
-                },
-                bits,
-            );
+            emit(Entry {
+                index: index as usize,
+                first,
+                previous,
+                difference,
+                run,
+                value,
+            });
             first += run.count();
             previous = Some(value);
             index += 1;
@@ -331,8 +348,8 @@ impl AlphaDifference {
     }
 }
 
-impl Run {
-    fn count(self) -> usize {
+impl AlphaRun {
+    pub fn count(self) -> usize {
         match self {
             Self::Single => 1,
             Self::Short(v) => 1 + usize::from(v.short_run),

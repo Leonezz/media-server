@@ -15,7 +15,8 @@ use crate::{
 use transform::Transform;
 
 pub use alpha::{
-    AlphaDifference, AlphaLayout, AlphaSamples, AlphaTrace, ModuloDifference, ShortDifference,
+    AlphaDifference, AlphaLayout, AlphaRun, AlphaSamples, AlphaTrace, LongRun, ModuloDifference,
+    ShortDifference, ShortRun,
 };
 pub use coefficients::{BlockLayout, Coefficients};
 pub use probe::{BlockTrace, ColorPlane, SliceAt};
