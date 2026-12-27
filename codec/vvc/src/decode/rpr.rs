@@ -249,11 +249,7 @@ impl<'a> Sampler<'a> {
         {
             return Ok(());
         }
-        if info.cu_sbt_flag
-            || info.mts_idx != 0
-            || info.lfnst_idx != 0
-            || !levels.inter_tus.is_empty()
-        {
+        if info.mts_idx != 0 || info.lfnst_idx != 0 {
             return Err(DecodeError::Unsupported(
                 "RPR transform partition or kernel",
             ));
@@ -271,37 +267,45 @@ impl<'a> Sampler<'a> {
         } else {
             3
         };
+        let units = residual.units(rect)?;
         for c in 0..planes {
-            let chroma = c != 0;
-            let [sx, sy] = if chroma { [sw, sh] } else { [1; 2] };
-            let (w, h) = ((rect.width / sx) as usize, (rect.height / sy) as usize);
-            let chroma_scale = if chroma {
-                self.chroma_scale(rect, &frame.luma, w * h)?
-            } else {
-                None
-            };
-            let dst = match c {
-                0 => &mut frame.luma,
-                1 => &mut frame.cb,
-                _ => &mut frame.cr,
+            let (dst, luma) = match c {
+                0 => (&mut frame.luma, None),
+                1 => (&mut frame.cb, Some(&frame.luma)),
+                _ => (&mut frame.cr, Some(&frame.luma)),
             };
             predict::write(&lists, mv.bcw_idx, rect, c, self.weights, dst)?;
-            let res = residual.plane(c, w, h)?;
+            let chroma = luma.is_some();
+            let [sx, sy] = if chroma { [sw, sh] } else { [1; 2] };
             let max = (1i64 << dst.bit_depth) - 1;
-            for i in 0..h {
-                let dst_row = ((rect.y / sy) as usize + i) * dst.stride + (rect.x / sx) as usize;
-                for j in 0..w {
-                    let k = i * w + j;
-                    let p = dst.samples[dst_row + j];
-                    let r = res.as_ref().map_or(0, |v| i64::from(v[k]));
-                    let sample = if let Some((map, scale)) = chroma_scale {
-                        i64::from(map.scale_chroma_residual_sample(i64::from(p), r, scale))
-                    } else if let Some(mapping) = self.lmcs.as_ref().filter(|_| !chroma) {
-                        mapping.map.forward_map_luma_sample(p as u32) + r
-                    } else {
-                        i64::from(p) + r
-                    };
-                    dst.samples[dst_row + j] = sample.clamp(0, max) as u16;
+            for unit in units.clone() {
+                let rect = unit.rect;
+                let (w, h) = ((rect.width / sx) as usize, (rect.height / sy) as usize);
+                let res = residual.plane(&unit, c, w, h)?;
+                if res.is_none() && (chroma || self.lmcs.is_none()) {
+                    continue;
+                }
+                let chroma_scale = if let Some(luma) = luma {
+                    self.chroma_scale(rect, luma, w * h)?
+                } else {
+                    None
+                };
+                for i in 0..h {
+                    let dst_row =
+                        ((rect.y / sy) as usize + i) * dst.stride + (rect.x / sx) as usize;
+                    for j in 0..w {
+                        let k = i * w + j;
+                        let p = dst.samples[dst_row + j];
+                        let r = res.as_ref().map_or(0, |v| i64::from(v[k]));
+                        let sample = if let Some((map, scale)) = chroma_scale {
+                            i64::from(map.scale_chroma_residual_sample(i64::from(p), r, scale))
+                        } else if let Some(mapping) = self.lmcs.as_ref().filter(|_| !chroma) {
+                            mapping.map.forward_map_luma_sample(p as u32) + r
+                        } else {
+                            i64::from(p) + r
+                        };
+                        dst.samples[dst_row + j] = sample.clamp(0, max) as u16;
+                    }
                 }
             }
         }

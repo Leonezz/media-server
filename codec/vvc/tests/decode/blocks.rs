@@ -396,6 +396,79 @@ fn scaled_motion_uses_explicit_weights_in_the_slice_or_picture_header() {
 }
 
 #[test]
+fn resampled_inter_residuals_follow_each_transform_unit() {
+    // VTM 24.0 low-delay P, 128x128 4:2:0, QP 32, synthetic ramps and
+    // stripes. Same scaling windows as WEIGHTED_P, WeightedPredP=0,
+    // TransformSkip=0, MTS=1, SBT=1, SBTFast64WidthTh=1. The first
+    // stream has no LMCS. The second maps both sides of each SBT split.
+    let sbt = include_bytes!("../vtm-rpr-sbt.vvc");
+    let pictures = alongside(sbt, BUDGET);
+    compare_stats(
+        &pictures[1..],
+        "52ebd30c875ee34b783fee8f683107aa937c0e900450aa18e067e85c0075d438",
+    );
+    // VTM reports SbtIdx=1, SbtPos=1. Only the right 8x32 TU has
+    // coefficients and uses the implicit Table 40 luma transform.
+    let map = pictures[2].block_map().unwrap();
+    assert_eq!(
+        map.at(88, 96).unwrap().rect,
+        Rect {
+            x: 80,
+            y: 96,
+            width: 16,
+            height: 32
+        }
+    );
+    assert_eq!(
+        native_sha256(&pictures[2]),
+        "8dfb26f3cc486a60353b068e920a9c263a770402af84d924f194b3e213e81861"
+    );
+
+    let mapped = include_bytes!("../vtm-rpr-sbt-lmcs.vvc");
+    let pictures = alongside(mapped, BUDGET);
+    compare_stats(
+        &pictures[1..],
+        "d268e8697d9feef64e81f83135e932ec82e452bf858e4806c65b904ce6711598",
+    );
+    assert_eq!(
+        native_sha256(&pictures[2]),
+        "0fb0951766b043b5e1888db743c9c5d904a65ef26b155d6f3de49b4dd25bcc25"
+    );
+
+    // SBT=MTS=0 and LMCS chroma scaling. Each P picture has one
+    // inter CU, with four independently coded 64x64 luma TUs and
+    // their 32x32 chroma pairs. TU splits must not split CU evidence.
+    let tiled = include_bytes!("../vtm-rpr-tu.vvc");
+    let units = assemble(tiled);
+    assert_eq!(
+        units[1].picture_header().ph_chroma_residual_scale_flag,
+        Some(true)
+    );
+    let pictures = alongside(tiled, BUDGET);
+    compare_stats(
+        &pictures[1..],
+        "d48c7443df650d11817d6a9485f342e04bb9d41afc41a2dd2835d31869adc344",
+    );
+    for pic in &pictures[1..] {
+        let map = pic.block_map().unwrap();
+        assert_eq!(map.units().len(), 1);
+        assert_eq!(
+            map.units()[0].rect,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 128,
+                height: 128
+            }
+        );
+    }
+    assert_eq!(
+        native_sha256(&pictures[2]),
+        "0a7b19567c06cc2fba375984c29723f7542ed53e2b84de150f4f434279df78c0"
+    );
+}
+
+#[test]
 fn a_rectangular_slice_can_still_need_multiple_tile_decoders() {
     let mut plain = Decoder::default();
     let mut observed = Decoder::with_block_maps(BUDGET);
