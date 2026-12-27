@@ -365,6 +365,29 @@ pub enum TapRtxSkip {
     Malformed,
 }
 
+/// Local delivery observations. A successful flush is a receipt from the
+/// selected sink only. A driver can replay a retained configuration frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapDeliveryStep {
+    /// The offer returned success. A live policy may have discarded the
+    /// frame or may trim it later. This does not establish queue residency.
+    Offered,
+    /// The delivery policy or a closed driver refused the offer.
+    OfferRejected,
+    /// The sink rejected start_send for this frame.
+    SubmitFailed,
+    /// The sink accepted start_send. The flush is still outstanding.
+    Submitted,
+    /// The sink completed poll_flush successfully.
+    Flushed,
+    /// The sink returned an error from poll_flush.
+    FlushFailed,
+    /// The driver's flush or drain deadline expired with a submission outstanding.
+    FlushTimedOut,
+    /// The driver was released before a flush result was observed.
+    FlushCancelled,
+}
+
 /// Tier 4: Transport-level QoS & assembled `MediaFrame` lineage correlation events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapQosEvent {
@@ -398,6 +421,16 @@ pub enum TapQosEvent {
         rtx_ssrc: u32,
         rtx_seq: u16,
         reason: TapRtxSkip,
+    },
+    /// Session-local identity carried by the delivered frame. Some frames
+    /// (for example telephone events) have no corresponding lineage event.
+    FrameDelivery {
+        frame_seq: u64,
+        /// One-based start_send success count in this driver. A replay
+        /// retains its frame_seq but acquires a new submission number.
+        /// Offers and failed submissions have no number.
+        submission: Option<u64>,
+        step: TapDeliveryStep,
     },
     FrameLineage {
         frame_seq: u64,

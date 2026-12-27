@@ -5,11 +5,11 @@ use std::{
 };
 
 use analyzer_inputs::{
-    AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, DemuxedVideo, FrameId,
-    FrameKind, FrameTime, HttpPartKind, InputFormat, InspectTarget, MediaFrame, MediaTrack,
-    PacketId, PacketRecord, RtpAdmission, RtpDecision, RtpEvidence, RtxSkip, SessionBuilder,
-    SessionOrigin, SignalingEvent, SignalingId, TrackId, TrackKind, TransportEvent, TransportId,
-    VideoInput, WireMediaMapping, WireRecord,
+    AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, DeliveryEvidence,
+    DeliverySource, DeliveryStep, DemuxedVideo, FrameId, FrameKind, FrameTime, HttpPartKind,
+    InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, RtpAdmission,
+    RtpDecision, RtpEvidence, RtxSkip, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId,
+    TrackId, TrackKind, TransportEvent, TransportId, VideoInput, WireMediaMapping, WireRecord,
     ingest::{
         IngestDraft,
         flv::FlvTagIndexer,
@@ -22,9 +22,9 @@ use analyzer_inputs::{
 use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
-        HttpBodyKind, ManifestKind, TapBoxPosition, TapDir, TapEvent, TapHandshakeEvent,
-        TapMoqDelivery, TapQosEvent, TapRtpAdmission, TapRtpSource, TapRtxSkip, TapSampleSource,
-        TapSignalingEvent, TapTransportKind, TapUnitId,
+        HttpBodyKind, ManifestKind, TapBoxPosition, TapDeliveryStep, TapDir, TapEvent,
+        TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapRtpAdmission, TapRtpSource, TapRtxSkip,
+        TapSampleSource, TapSignalingEvent, TapTransportKind, TapUnitId,
     },
 };
 use flv_formats::{file, header::FLVHeader, tag::flv_tag_header::FLVTagType};
@@ -97,6 +97,11 @@ struct Lineage {
     mp4_media: HashMap<u64, StreamMediaFrame>,
     waiting: HashMap<TapUnitId, Vec<u64>>,
     waiting_rtp: HashMap<TapUnitId, Vec<TransportId>>,
+    // CaptureWriter enqueues the accepted frame before start_send returns.
+    // The driver has exactly one in-flight submission. Never search an older
+    // frame with the same sequence when a retained config is replayed.
+    accepted: Option<(u64, FrameId)>,
+    flushing: Option<(u64, u64, FrameId)>,
 }
 
 /// Appending a batch never mutates the bytes seen by previously published sessions.
@@ -1268,6 +1273,13 @@ impl LiveSessionAccumulator {
                 pending.source = source;
                 self.resolve_frame(frame_seq);
             }
+            TapEvent::Qos(TapQosEvent::FrameDelivery {
+                frame_seq,
+                submission,
+                step,
+            }) => {
+                self.record_delivery(ts_us, frame_seq, submission, step);
+            }
             TapEvent::Qos(TapQosEvent::SequenceGap {
                 source,
                 expected_seq,
@@ -1336,6 +1348,82 @@ impl LiveSessionAccumulator {
             }
             TapEvent::Qos(_) => {}
         }
+    }
+
+    fn record_delivery(
+        &mut self,
+        timestamp_us: i64,
+        frame_seq: u64,
+        submission: Option<u64>,
+        step: TapDeliveryStep,
+    ) {
+        let step = match step {
+            TapDeliveryStep::Offered => DeliveryStep::Offered,
+            TapDeliveryStep::OfferRejected => DeliveryStep::OfferRejected,
+            TapDeliveryStep::SubmitFailed => DeliveryStep::SubmitFailed,
+            TapDeliveryStep::Submitted => DeliveryStep::Submitted,
+            TapDeliveryStep::Flushed => DeliveryStep::Flushed,
+            TapDeliveryStep::FlushFailed => DeliveryStep::FlushFailed,
+            TapDeliveryStep::FlushTimedOut => DeliveryStep::FlushTimedOut,
+            TapDeliveryStep::FlushCancelled => DeliveryStep::FlushCancelled,
+        };
+        let mut source = None;
+        let record = match step {
+            DeliveryStep::Offered | DeliveryStep::OfferRejected => {
+                source = self.lineage.frames.get(&frame_seq).and_then(|pending| {
+                    Some(DeliverySource {
+                        units: pending.units.as_ref()?.iter().map(|id| id.0).collect(),
+                        missing_fragments: pending.missing_fragments,
+                    })
+                });
+                None
+            }
+            DeliveryStep::SubmitFailed => {
+                self.lineage.accepted = None;
+                None
+            }
+            DeliveryStep::Submitted => {
+                self.lineage.flushing = self
+                    .lineage
+                    .accepted
+                    .take()
+                    .filter(|(seq, _)| *seq == frame_seq)
+                    .zip(submission)
+                    .map(|((seq, frame), number)| (seq, number, frame));
+                self.lineage.flushing.map(|(_, _, frame)| frame)
+            }
+            DeliveryStep::Flushed
+            | DeliveryStep::FlushFailed
+            | DeliveryStep::FlushTimedOut
+            | DeliveryStep::FlushCancelled => self
+                .lineage
+                .flushing
+                .take_if(|(seq, number, _)| *seq == frame_seq && Some(*number) == submission)
+                .map(|(_, _, frame)| frame),
+        };
+        let index = self.draft.transport.len();
+        let id = TransportId(index as u32);
+        self.draft.container_configs.record_delivery(
+            id,
+            DeliveryEvidence {
+                frame_seq,
+                submission,
+                step,
+                record,
+                source,
+            },
+        );
+        self.draft.transport.push(TransportEvent {
+            id,
+            index,
+            timestamp_us,
+            direction: "Local".to_owned(),
+            protocol: "Delivery".to_owned(),
+            summary: format!("Frame {frame_seq} {step:?}"),
+            byte_range: 0..0,
+            inspect_target: InspectTarget::RawBytes,
+            wire: None,
+        });
     }
 
     fn record_rtp(&mut self, timestamp_us: i64, source: TapRtpSource, decision: RtpDecision) {
@@ -2296,6 +2384,7 @@ impl LiveSessionAccumulator {
                 });
             }
         }
+        self.lineage.accepted = Some((item.frame_seq, frame_id));
         self.lineage.frames.entry(item.frame_seq).or_default().frame = Some(frame_id);
         self.resolve_frame(item.frame_seq);
     }

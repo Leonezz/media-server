@@ -276,6 +276,9 @@ impl Plan<'_> {
                         row["records"] = json!(packet.all_frame_ids().collect::<Vec<_>>());
                     }
                 }
+                if let Some(event) = s.queries().delivery_evidence(t.id) {
+                    row["delivery"] = json!(event);
+                }
                 row
             })),
             Entity::Signaling => page.collect(s.signaling.iter()
@@ -346,10 +349,14 @@ pub fn timing(s: &AnalysisSession, f: &MediaFrame) -> Value {
 
 fn record_row(s: &AnalysisSession, f: &MediaFrame, select: &[String]) -> Value {
     if select.is_empty() {
-        return json!({"record":f.id,"track":f.track_id,"type":f.kind.filter_name(),"codec":codec_name(&f.codec),
+        let mut row = json!({"record":f.id,"track":f.track_id,"type":f.kind.filter_name(),"codec":codec_name(&f.codec),
             "pts_us":Clock::Pts.read(s,f),"dts_us":Clock::Dts.read(s,f),
             "size":s.frame_byte_len(f.id), "packets":f.packet_ids.len(),"units":f.sub_units.len(),
             "has_issue":f.is_corrupted || s.has_actionable_frame_issue(f.id),"corrupted":f.is_corrupted});
+        if let Some(events) = s.queries().delivery_events(f.id) {
+            row["delivery_events"] = json!(events.iter().collect::<Vec<_>>());
+        }
+        return row;
     }
     let mut row = json!({"record":f.id});
     for field in select {

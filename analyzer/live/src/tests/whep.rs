@@ -183,8 +183,21 @@ fn rtp_evidence_links_only_exact_units_and_survives_out_of_order_snapshots() {
             outcome: RtpAdmission::BehindWindow
         }
     );
+    // Reassembly can succeed and the sink still fail after accepting the
+    // frame. The duplicate repair must have no path to that delivery.
+    let delivery = |submission, step| {
+        TapEvent::Qos(TapQosEvent::FrameDelivery {
+            frame_seq: 9,
+            submission,
+            step,
+        })
+    };
+    use client_utils::tap::TapDeliveryStep;
     acc.push_tap_event(now, super::lineage(9, &[40, 42, 41], 0));
+    acc.push_tap_event(now, delivery(None, TapDeliveryStep::Offered));
     acc.push_media_frame(super::media(9));
+    acc.push_tap_event(now, delivery(Some(1), TapDeliveryStep::Submitted));
+    acc.push_tap_event(now, delivery(Some(1), TapDeliveryStep::FlushFailed));
     let after = acc.snapshot().unwrap();
     assert_eq!(
         after.frames[0].packet_ids,
@@ -193,6 +206,71 @@ fn rtp_evidence_links_only_exact_units_and_survives_out_of_order_snapshots() {
     assert_eq!(after.packets[3].frame_id, Some(FrameId(0)));
     assert_eq!(after.packets[2].frame_id, None);
     assert!(!after.frames[0].is_corrupted);
+    let repaired = after.queries().related_packet(TransportId(1)).unwrap();
+    let frame = after.packet(repaired).unwrap().frame_id.unwrap();
+    let events = after.queries().delivery_events(frame).unwrap();
+    assert_eq!(events.len(), 2);
+    let failure = after.queries().delivery_evidence(events[1]).unwrap();
+    assert_eq!(failure.step, analyzer_inputs::DeliveryStep::FlushFailed);
+    assert_eq!(failure.submission, Some(1));
+    assert_eq!(failure.record, Some(frame));
+    assert!(admitted.queries().delivery_events(frame).is_none());
+}
+
+#[test]
+fn delivery_distinguishes_replayed_submissions_and_does_not_guess_an_acknowledgement() {
+    use analyzer_inputs::{DeliveryStep, FrameId, TransportId};
+    use client_utils::tap::{TapDeliveryStep as Step, TapEvent, TapQosEvent};
+
+    let mut acc = crate::accumulator::LiveSessionAccumulator::new(
+        "rtp",
+        analyzer_inputs::protocols::WHEP.input_format(),
+    );
+    let now = Instant::now();
+    let delivery = |frame_seq, submission, step| {
+        TapEvent::Qos(TapQosEvent::FrameDelivery {
+            frame_seq,
+            submission,
+            step,
+        })
+    };
+    acc.push_tap_event(now, super::lineage(7, &[40, 42], 0));
+    acc.push_tap_event(now, delivery(7, None, Step::Offered));
+    acc.push_media_frame(super::media(7));
+    acc.push_tap_event(now, delivery(7, Some(1), Step::Submitted));
+    let pending = acc.snapshot().unwrap();
+    let offered = pending.queries().delivery_evidence(TransportId(0)).unwrap();
+    assert!(offered.record.is_none());
+    assert_eq!(offered.source.as_ref().unwrap().units, [40, 42]);
+    assert_eq!(
+        pending.queries().delivery_events(FrameId(0)).unwrap().len(),
+        1
+    );
+    acc.push_tap_event(now, delivery(7, Some(1), Step::Flushed));
+    acc.push_media_frame(super::media(7));
+    acc.push_tap_event(now, delivery(7, Some(2), Step::Submitted));
+    // A duplicate completion from the earlier submission cannot acknowledge
+    // the replay. A failed submit for another sequence has no frame either.
+    acc.push_tap_event(now, delivery(7, Some(1), Step::Flushed));
+    acc.push_tap_event(now, delivery(7, Some(2), Step::FlushFailed));
+    acc.push_tap_event(now, delivery(8, None, Step::SubmitFailed));
+    let end = acc.snapshot().unwrap();
+    let evidence = |id| end.queries().delivery_evidence(TransportId(id)).unwrap();
+    assert_eq!(evidence(2).record, Some(FrameId(0)));
+    assert_eq!(evidence(3).record, Some(FrameId(1)));
+    assert_eq!(evidence(4).record, None);
+    assert_eq!(evidence(5).record, Some(FrameId(1)));
+    assert_eq!(evidence(5).step, DeliveryStep::FlushFailed);
+    assert_eq!(evidence(6).record, None);
+    assert_eq!(
+        end.queries().delivery_events(FrameId(1)).unwrap()[1],
+        TransportId(5)
+    );
+    assert_eq!(
+        pending.queries().delivery_events(FrameId(0)).unwrap().len(),
+        1
+    );
+    assert!(end.transport.iter().all(|event| event.wire_len().is_none()));
 }
 
 #[test]
@@ -417,9 +495,20 @@ fn whep_live_capture_indexes_lineage_and_redacts_secrets() {
             ) && evidence
                 .packet_id
                 .and_then(|id| session.packet(id))
-                .is_some_and(|p| p.frame_id.is_some())
+                .and_then(|p| p.frame_id)
+                .and_then(|frame| session.queries().delivery_events(frame))
+                .is_some_and(|events| {
+                    events.iter().any(|&event| {
+                        session
+                            .queries()
+                            .delivery_evidence(event)
+                            .is_some_and(|delivery| {
+                                delivery.step == analyzer_inputs::DeliveryStep::Flushed
+                            })
+                    })
+                })
         }),
-        "expected an admitted RTP packet actually used in a frame"
+        "expected an admitted RTP packet used in a frame whose sink confirmed flush"
     );
     assert!(
         session

@@ -82,6 +82,8 @@ pub struct ContainerConfigs {
     pub(crate) matroska: matroska::Records,
     pub(crate) loc_packets: imbl::HashMap<crate::TransportId, crate::PacketId>,
     pub(crate) rtp_evidence: imbl::HashMap<crate::TransportId, crate::RtpEvidence>,
+    pub(crate) deliveries: imbl::HashMap<crate::TransportId, crate::DeliveryEvidence>,
+    pub(crate) delivery_events: imbl::HashMap<FrameId, crate::SnapshotVec<crate::TransportId>>,
     pub(crate) ogg: ogg::Records,
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
@@ -113,6 +115,17 @@ impl RecordMetadata {
 }
 
 impl ContainerConfigs {
+    pub fn record_delivery(
+        &mut self,
+        event: crate::TransportId,
+        evidence: crate::DeliveryEvidence,
+    ) {
+        if let Some(record) = evidence.record {
+            self.delivery_events.entry(record).or_default().push(event);
+        }
+        self.deliveries.insert(event, evidence);
+    }
+
     pub fn record_rtp_evidence(
         &mut self,
         record: crate::TransportId,

@@ -523,6 +523,7 @@ impl WireTap for CaptureWriter {
                 || !matches!(
                     qos,
                     TapQosEvent::FrameLineage { .. }
+                        | TapQosEvent::FrameDelivery { .. }
                         | TapQosEvent::SequenceGap { .. }
                         | TapQosEvent::RtxRecovered { .. }
                         | TapQosEvent::RtxSkipped { .. }
@@ -1061,6 +1062,44 @@ where
 mod tests {
     use super::*;
     use media_core::MediaFrame;
+
+    #[test]
+    fn a_capture_limit_after_submission_leaves_the_flush_unconfirmed() {
+        use client_utils::tap::TapDeliveryStep;
+        let limits = CaptureLimits {
+            max_bytes: 0,
+            max_records: 2,
+        };
+        let feed = Arc::new(Feed::new(analyzer_inputs::formats::RTSP, limits, 0));
+        let mut tap = CaptureWriter(feed.clone());
+        let now = Instant::now();
+        for step in [TapDeliveryStep::Submitted, TapDeliveryStep::Flushed] {
+            tap.on_event(
+                now,
+                TapEvent::Qos(TapQosEvent::FrameDelivery {
+                    frame_seq: 8,
+                    submission: Some(1),
+                    step,
+                }),
+            );
+        }
+        let mut inbox = feed.inbox.lock().unwrap();
+        let boundary = inbox.boundary(limits);
+        assert_eq!(boundary.accepted_inputs, 1);
+        assert_eq!(boundary.first_rejected.unwrap().input, CaptureInput::Qos);
+        let mut acc = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+        for input in std::mem::take(&mut inbox.pending) {
+            input.apply(&mut acc, Some(now));
+        }
+        let session = acc.snapshot().unwrap();
+        assert_eq!(session.transport.len(), 1);
+        let event = session
+            .queries()
+            .delivery_evidence(session.transport[0].id)
+            .unwrap();
+        assert_eq!(event.step, analyzer_core::DeliveryStep::Submitted);
+        assert_eq!(event.record, None);
+    }
 
     #[test]
     fn rtp_evidence_charges_each_input_link_before_admission_and_omits_feedback_text() {

@@ -2,9 +2,9 @@
 //! free text, key material and entire packets. Never move those to the writer.
 
 use client_utils::tap::{
-    ManifestKind, TapDir, TapEvent, TapHandshakeEvent as Handshake, TapMoqDelivery,
-    TapQosEvent as Qos, TapRtpAdmission, TapRtpSource, TapRtxSkip, TapSignalingEvent as Signal,
-    TapTransportKind as Transport,
+    ManifestKind, TapDeliveryStep, TapDir, TapEvent, TapHandshakeEvent as Handshake,
+    TapMoqDelivery, TapQosEvent as Qos, TapRtpAdmission, TapRtpSource, TapRtxSkip,
+    TapSignalingEvent as Signal, TapTransportKind as Transport,
 };
 use moq_formats::transport::{
     messages::{ControlStreamMessage, RequestStreamMessage},
@@ -188,6 +188,11 @@ pub(super) enum Summary {
         rtx_ssrc: u32,
         rtx_seq: u16,
         reason: &'static str,
+    },
+    FrameDelivery {
+        frame_seq: u64,
+        submission: Option<u64>,
+        step: &'static str,
     },
     FrameLineage {
         frame_seq: u64,
@@ -464,6 +469,24 @@ impl From<TapEvent> for Summary {
                     reason: match reason {
                         TapRtxSkip::Malformed => "malformed",
                         TapRtxSkip::PaddingProbe => "padding_probe",
+                    },
+                },
+                Qos::FrameDelivery {
+                    frame_seq,
+                    submission,
+                    step,
+                } => Self::FrameDelivery {
+                    frame_seq,
+                    submission,
+                    step: match step {
+                        TapDeliveryStep::Offered => "offered",
+                        TapDeliveryStep::OfferRejected => "offer_rejected",
+                        TapDeliveryStep::SubmitFailed => "submit_failed",
+                        TapDeliveryStep::Submitted => "submitted",
+                        TapDeliveryStep::Flushed => "flushed",
+                        TapDeliveryStep::FlushFailed => "flush_failed",
+                        TapDeliveryStep::FlushTimedOut => "flush_timed_out",
+                        TapDeliveryStep::FlushCancelled => "flush_cancelled",
                     },
                 },
                 Qos::FrameLineage {
