@@ -1,5 +1,6 @@
 //! VDR processing information from dolby_vision 3.5.0. Code points here
 //! describe the transformation, independently of the transport's profile.
+use super::display::{self, Compression, Display};
 use super::mapping::{self, Mapping, Reference};
 use wire_codec::{
     BitCursor, BitInspectWith, FieldSpec, InspectLabel, WireCodecError, WireCodecResult, WireSchema,
@@ -118,10 +119,8 @@ pub struct Sequence {
     pub vdr_bit_depth_minus8: u8,
     #[wire(doc = "Base layer spatial resampling filter flag.")]
     pub spatial_resampling_filter_flag: bool,
-    #[wire(
-        doc = "Three-bit display metadata compression code. Nonzero codes require separate interpretation."
-    )]
-    pub dm_compression: u8,
+    #[wire(doc = "Display metadata compression method. Code 1 omits the static signal fields.")]
+    pub dm_compression: Compression,
     #[wire(doc = "Enhancement layer spatial resampling filter flag.")]
     pub el_spatial_resampling_filter_flag: bool,
     #[wire(doc = "When set, no enhancement residual parameters follow the pivots.")]
@@ -142,9 +141,17 @@ pub struct Sequence {
     missing_sequence_data,
     doc = "Mapping parameters that require a sequence from an earlier RPU."
 )]
+#[wire_transient(
+    vdr_dm_metadata_present_flag,
+    doc = "Display metadata follows the mapping."
+)]
 #[wire_opaque(
-    display_management_data,
-    doc = "Uninterpreted display management metadata up to the CRC."
+    missing_display_sequence,
+    doc = "Display metadata requiring prior sequence information."
+)]
+#[wire_opaque(
+    unsupported_display_compression,
+    doc = "Display metadata with an unknown compression method."
 )]
 #[wire_opaque(additional_data, doc = "Additional whole bytes preceding the CRC.")]
 #[wire_transient(
@@ -156,9 +163,17 @@ pub struct Processing {
         doc = "Optional sequence information. Absence does not imply default coefficient widths."
     )]
     pub sequence: Option<Sequence>,
-    #[wire(doc = "Display management metadata is present in this RPU.")]
-    pub vdr_dm_metadata_present_flag: bool,
-    #[wire(rename="rpu_data_mapping",spec=media_standards::DOVI_MAPPING_3_5,doc = "Inline mapping parameters, a prior mapping ID or an unresolved sequence dependency.")]
+    #[wire(
+        rename = "vdr_dm_data",
+        spec = media_standards::DOVI_DM_3_5,
+        doc = "Display management data, including unresolved dependencies."
+    )]
+    pub display: Option<Display>,
+    #[wire(
+        rename = "rpu_data_mapping",
+        spec = media_standards::DOVI_MAPPING_3_5,
+        doc = "Inline mapping parameters, a prior mapping ID or an unresolved sequence dependency."
+    )]
     pub mapping: Mapping,
 }
 
@@ -223,7 +238,7 @@ fn sequence(c: &mut impl BitCursor) -> WireCodecResult<Sequence> {
         el_bit_depth_minus8: c.try_map_ue(f.el_bit_depth_minus8, EnhancementDepth::try_from)?,
         vdr_bit_depth_minus8: increment(c, f.vdr_bit_depth_minus8, MAX_VDR_DEPTH_MINUS8)?,
         spatial_resampling_filter_flag: c.bit(f.spatial_resampling_filter_flag)?,
-        dm_compression: c.u8_bits(f.dm_compression, 3)?,
+        dm_compression: c.try_map_bits(f.dm_compression, 3, Compression::try_from)?,
         el_spatial_resampling_filter_flag: c.bit(f.el_spatial_resampling_filter_flag)?,
         disable_residual_flag: c.bit(f.disable_residual_flag)?,
     })
@@ -242,6 +257,22 @@ pub(super) fn remainder(c: &mut impl BitCursor, field: FieldSpec) -> WireCodecRe
         c.bit_range(field, bits)?;
     }
     Ok(bits)
+}
+
+// The section starts six bits into the RPU, but ends on an RPU octet.
+// Use the declared end for alignment, independent of the EMDF carrier.
+pub(super) fn align(c: &mut impl BitCursor, field: FieldSpec) -> WireCodecResult<()> {
+    for _ in 0..remaining(c)? % u8::BITS {
+        c.try_map_bit(field, |bit| {
+            if bit {
+                return Err(WireCodecError::InvalidData(
+                    "nonzero Dolby Vision alignment bit",
+                ));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 pub(super) struct Body;
@@ -263,6 +294,14 @@ impl BitInspectWith<Body> for VdrHeader {
                 .then(|| c.scope(fields.sequence, sequence))
                 .transpose()?;
             let vdr_dm_metadata_present_flag = c.bit(fields.vdr_dm_metadata_present_flag)?;
+            if sequence.is_some_and(|s| s.dm_compression == Compression::DynamicOnly)
+                && !vdr_dm_metadata_present_flag
+            {
+                return Err(c.field_error(
+                    fields.vdr_dm_metadata_present_flag,
+                    WireCodecError::InvalidData("compressed display update is missing"),
+                ));
+            }
             let mapping = if c.bit(fields.use_prev_vdr_rpu_flag)? {
                 Mapping::Previous(Reference {
                     prev_vdr_rpu_id: MappingId::read(c, Reference::F.prev_vdr_rpu_id)?,
@@ -280,30 +319,30 @@ impl BitInspectWith<Body> for VdrHeader {
                     remaining_bits: remainder(c, fields.missing_sequence_data)?,
                 }
             };
-            if mapping.is_complete() {
-                if vdr_dm_metadata_present_flag {
-                    remainder(c, fields.display_management_data)?;
-                } else {
-                    // This section starts *after* the six type bits, but
-                    // ends at the original RPU octet boundary. Align from
-                    // that fixed end, independent of the EMDF bit offset.
-                    let bits = remaining(c)? as usize;
-                    for _ in 0..bits % u8::BITS as usize {
-                        c.try_map_bit(fields.alignment_zero_bit, |bit| {
-                            if bit {
-                                return Err(WireCodecError::InvalidData(
-                                    "nonzero Dolby Vision alignment bit",
-                                ));
-                            }
-                            Ok(())
-                        })?;
+            let display = if !vdr_dm_metadata_present_flag {
+                None
+            } else if !mapping.is_complete() {
+                Some(Display::BlockedByMapping)
+            } else {
+                Some(match sequence.as_ref().map(|s| s.dm_compression) {
+                    None => Display::MissingSequence {
+                        remaining_bits: remainder(c, fields.missing_display_sequence)?,
+                    },
+                    Some(Compression::Unknown(_)) => Display::UnknownCompression {
+                        remaining_bits: remainder(c, fields.unsupported_display_compression)?,
+                    },
+                    Some(mode) => {
+                        Display::Parsed(c.scope(fields.display, |c| display::parse(c, mode))?)
                     }
-                    remainder(c, fields.additional_data)?;
-                }
+                })
+            };
+            if mapping.is_complete() && matches!(display, None | Some(Display::Parsed(_))) {
+                align(c, fields.alignment_zero_bit)?;
+                remainder(c, fields.additional_data)?;
             }
             VdrData::Format18(Processing {
                 sequence,
-                vdr_dm_metadata_present_flag,
+                display,
                 mapping,
             })
         } else {
