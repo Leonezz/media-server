@@ -236,7 +236,14 @@ export async function testHostedMoq(browser, base, api, sleepUntil, localOrigin)
     const avcAvailable = await video.locator('option[value="h264"]').isEnabled();
     assert.equal(defaultVideo, avcAvailable ? 'h264' : 'vp8', 'Use the first available encoder');
     assert.ok(await video.locator('option[value="' + videoCodec + '"]').isEnabled(), 'Required ' + videoCodec + ' encoder');
-    if (defaultVideo !== videoCodec) await video.selectOption(videoCodec);
+    // A bitrate change starts a fresh probe. A hand-picked codec must
+    // survive the result even if the preferred H.264 encoder also works.
+    const manual = await video.locator('option[value="vp8"]').isEnabled() ? 'vp8' : videoCodec;
+    await video.selectOption(manual);
+    await dialog.locator('select:has(option[value="6000"])').selectOption('1000');
+    await start.waitFor();
+    assert.equal(await video.inputValue(), manual, 'Preserve an explicit video selection');
+    if (manual !== videoCodec) await video.selectOption(videoCodec);
     assert.equal(await dialog.locator('select:has(option[value="opus"])').inputValue(), 'opus');
     await start.click();
     const local = await liveTracks(publisher);

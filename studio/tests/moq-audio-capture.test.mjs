@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { MAX_AUDIO_BLOCKS, prepareAudioWorklet } from '../src/core/media/moq-audio-capture.ts';
+import { MAX_AUDIO_BLOCKS, prepareMoqAudioCapture } from '../src/core/media/moq-audio-capture.ts';
 import { probeSupportedMoqCodecs, startMoqPublish } from '../src/core/media/moq-publish-client.ts';
 
 const moduleUrl = new URL('../src/core/media/moq-audio-worklet.js', import.meta.url);
@@ -115,6 +115,8 @@ function browser(t, load = async () => {}) {
     t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name]);
   }
   const track = new EventTarget();
+  track.getSettings = () => ({ sampleRate: 48_000, channelCount: 2 });
+  track.stop = t.mock.fn();
   const controller = new AbortController();
   const errors = [];
   const session = {
@@ -131,6 +133,7 @@ function browser(t, load = async () => {}) {
   install('MediaStream', class { constructor(tracks) { assert.deepEqual(tracks, [track]); } });
   install('AudioContext', class {
     constructor({ sampleRate }) { assert.equal(sampleRate, 48000); }
+    sampleRate = 48_000;
     currentTime = 0.5;
     async resume() {}
     get audioWorklet() { return { addModule: load }; }
@@ -161,7 +164,7 @@ test('capture uses the video clock, never connects speakers and releases only bo
   });
   let now = 2200;
   t.mock.method(performance, 'now', () => now);
-  const capture = await prepareAudioWorklet(track, session);
+  const capture = await prepareMoqAudioCapture(track, session);
   assert.equal(source.connect.mock.callCount(), 0);
   assert.deepEqual(options, [{
     numberOfInputs: 1, numberOfOutputs: 0, channelCount: 2, channelCountMode: 'explicit',
@@ -198,7 +201,7 @@ test('capture uses the video clock, never connects speakers and releases only bo
 test('abort during worklet loading prevents a late graph and retains cancellation identity', async t => {
   const loading = Promise.withResolvers();
   const { track, controller, session, close, options } = browser(t, () => loading.promise);
-  const ready = prepareAudioWorklet(track, session);
+  const ready = prepareMoqAudioCapture(track, session);
   controller.abort();
   assert.equal(close.mock.callCount(), 1);
   loading.resolve();
@@ -208,7 +211,7 @@ test('abort during worklet loading prevents a late graph and retains cancellatio
 
 test('capture failures and port overruns terminate through the owner', async t => {
   const { session, track, port, errors, close } = browser(t);
-  const capture = await prepareAudioWorklet(track, session);
+  const capture = await prepareMoqAudioCapture(track, session);
   capture.start(() => assert.fail('overrun is not PCM'));
   port.onmessage({ data: null });
   assert.deepEqual(errors.map(e => e.code), ['moqBacklog']);
@@ -222,12 +225,91 @@ test('an unavailable or CSP-blocked capture path cannot silently publish video o
     mediaStream: { getVideoTracks: () => [{}], getAudioTracks: () => [track] },
     width: 320, height: 180, fps: 25, maxBitrateKbps: 500, audioCodec: 'opus',
   };
-  assert.deepEqual((await probeSupportedMoqCodecs()).audio, { opus: true, aac: true });
+  assert.deepEqual((await probeSupportedMoqCodecs(options)).audio, { opus: true, aac: true });
   await assert.rejects(startMoqPublish(options), error => error.code === 'moqAudioCapture' && error.cause === cause);
   assert.equal(close.mock.callCount(), 1);
   globalThis.AudioWorkletNode = undefined;
-  assert.deepEqual((await probeSupportedMoqCodecs()).audio, { opus: false, aac: false });
+  assert.deepEqual((await probeSupportedMoqCodecs(options)).audio, { opus: false, aac: false });
   await assert.rejects(startMoqPublish(options), { code: 'moqAudioCapture' });
   globalThis.MediaStreamTrackProcessor = class {};
-  assert.deepEqual((await probeSupportedMoqCodecs()).audio, { opus: true, aac: true });
+  assert.deepEqual((await probeSupportedMoqCodecs(options)).audio, { opus: true, aac: true });
+});
+
+test('a video-only track processor chooses the worklet before any WebTransport discovery', async t => {
+  const unavailable = new TypeError('only video tracks are supported');
+  const load = t.mock.fn(async () => {});
+  const { track, close, port } = browser(t, load);
+  const controller = new AbortController();
+  const fetch = t.mock.method(globalThis, 'fetch', async () => assert.fail('unexpected discovery'));
+  globalThis.MediaStreamTrackProcessor = class {
+    constructor(init) { assert.equal(init.track, track); throw unavailable; }
+  };
+  const opening = startMoqPublish({
+    mediaStream: { getVideoTracks: () => [{}], getAudioTracks: () => [track] },
+    width: 320, height: 180, fps: 25, maxBitrateKbps: 500, signal: controller.signal,
+  });
+  const cancelled = assert.rejects(opening, { name: 'AbortError' });
+  // Resume the Worklet while the initial activation is still in scope.
+  const initialLoads = load.mock.callCount();
+  controller.abort();
+  await cancelled;
+  assert.equal(initialLoads, 1);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(port.postMessage.mock.callCount(), 0);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('only audio capability errors may fall back to the worklet', async t => {
+  const { track, session, source, close } = browser(t);
+  const denied = new DOMException('source unavailable', 'NotAllowedError');
+  globalThis.MediaStreamTrackProcessor = class { constructor() { throw denied; } };
+  await assert.rejects(prepareMoqAudioCapture(track, session),
+    error => error.code === 'moqAudioCapture' && error.cause === denied);
+  assert.equal(close.mock.callCount(), 0);
+  globalThis.MediaStreamTrackProcessor = class {
+    constructor() { throw new DOMException('video only', 'NotSupportedError'); }
+  };
+  const ready = await prepareMoqAudioCapture(track, session);
+  ready.start(() => {});
+  assert.equal(source.connect.mock.callCount(), 1);
+  ready.stop();
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(track.stop.mock.callCount(), 0);
+});
+
+test('mismatched source settings use the audio graph for stereo conversion and resampling', async t => {
+  const { track, session, options, close } = browser(t);
+  track.getSettings = () => ({ sampleRate: 44_100, channelCount: 1 });
+  globalThis.MediaStreamTrackProcessor = class { constructor() { assert.fail('cannot normalize audio'); } };
+  const capture = await prepareMoqAudioCapture(track, session);
+  assert.equal(options[0].channelCount, 2);
+  track.dispatchEvent(new Event('ended'));
+  assert.ok(session.signal.aborted);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(track.stop.mock.callCount(), 0);
+  capture.stop();
+});
+
+test('native audio drains preflight samples and ends on an incompatible format change', async t => {
+  const { track, session, errors } = browser(t);
+  let input;
+  const readable = new ReadableStream({ start(c) { input = c; } });
+  globalThis.MediaStreamTrackProcessor = class { readable = readable; };
+  const capture = await prepareMoqAudioCapture(track, session);
+  const frames = [];
+  const frame = channels => ({
+    sampleRate: 48_000, numberOfChannels: channels, duration: 10_000, close: t.mock.fn(),
+  });
+  const old = frame(2), live = frame(2), wrong = frame(1);
+  input.enqueue(old);
+  await Promise.resolve();
+  capture.start(data => frames.push(data));
+  input.enqueue(live);
+  input.enqueue(wrong);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(frames, [live]);
+  for (const data of [old, live, wrong]) assert.equal(data.close.mock.callCount(), 1);
+  assert.deepEqual(errors.map(error => error.code), ['moqAudioCapture']);
+  assert.equal(readable.locked, false);
+  assert.equal(track.stop.mock.callCount(), 0);
 });

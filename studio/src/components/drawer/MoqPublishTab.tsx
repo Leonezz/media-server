@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { MediaFailure } from '@/core/media/media-error';
 import { Button } from '@/components/ui/primitives';
 import {
@@ -7,6 +7,7 @@ import {
   type MoqAudioCodecKind,
   type MoqCodecSupport,
   type MoqVideoCodecKind,
+  type MoqVideoSettings,
 } from '@/core/media-clients';
 import { cn } from '@/lib/utils';
 import {
@@ -37,7 +38,12 @@ export function MoqPublishTab({
   const [maxKbps, setMaxKbps] = useState<number>(1500);
   const [selectedVideo, setSelectedVideo] = useState<MoqVideoCodecKind>();
   const [audioCodec, setAudioCodec] = useState<MoqAudioCodecKind>('opus');
-  const [codecSupport, setCodecSupport] = useState<MoqCodecSupport | null>(null);
+  const settings = useMemo(() => {
+    const [width, height, fps] = parseWhipPreset(resPreset);
+    return { width, height, fps, maxBitrateKbps: maxKbps };
+  }, [resPreset, maxKbps]);
+  const [probe, setProbe] = useState<{ settings: MoqVideoSettings; support: MoqCodecSupport }>();
+  const codecSupport = probe?.settings === settings ? probe.support : undefined;
   const videoCodec = selectedVideo ?? (['h264', 'vp8', 'vp9', 'av1', 'hevc'] as const)
     .find(kind => codecSupport?.video[kind]) ?? 'h264';
   const unavailable = codecSupport && (!codecSupport.video[videoCodec]
@@ -45,17 +51,17 @@ export function MoqPublishTab({
   const [localFile, setLocalFile] = useState<File | null>(null);
   const [moqError, setMoqError] = useState<string | null>(null);
   const [moqBusy, setMoqBusy] = useState(false);
+  const settingsLocked = pubState.active || moqBusy;
 
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
-    const [w, h, fps] = parseWhipPreset(resPreset);
     const abort = new AbortController();
-    void probeSupportedMoqCodecs(w, h, fps, abort.signal).then((sup) => {
-      if (!abort.signal.aborted) setCodecSupport(sup);
+    void probeSupportedMoqCodecs(settings, abort.signal).then((support) => {
+      if (!abort.signal.aborted) setProbe({ settings, support });
     });
     return () => abort.abort();
-  }, [resPreset]);
+  }, [settings]);
 
   useEffect(() => {
     const el = previewVideoRef.current;
@@ -71,7 +77,7 @@ export function MoqPublishTab({
   const handleStartMoq = async () => {
     setMoqError(null);
     setMoqBusy(true);
-    const [width, height, fps] = parseWhipPreset(resPreset);
+    const { width, height, fps } = settings;
     try {
       await publishFromBrowser({
         app, stream, width, height, fps, sourceKind, localFile, label: 'MoQ 推流中',
@@ -82,8 +88,7 @@ export function MoqPublishTab({
           setMoqError(message);
           fail(message);
         },
-        httpBaseUrl, app, stream, mediaStream, width, height, fps,
-        maxBitrateKbps: maxKbps, videoCodec, audioCodec, onStateChange,
+        httpBaseUrl, app, stream, mediaStream, ...settings, videoCodec, audioCodec, onStateChange,
       }));
     } catch (err) {
       setMoqError(MediaFailure.text(err, 'publish'));
@@ -161,7 +166,7 @@ export function MoqPublishTab({
           <label className="block text-[11px] text-zinc-400 mb-1">视频编码 (WebCodecs)</label>
           <select
             value={videoCodec}
-            disabled={pubState.active}
+            disabled={settingsLocked}
             onChange={(e) => setSelectedVideo(e.target.value as MoqVideoCodecKind)}
             className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
           >
@@ -188,7 +193,7 @@ export function MoqPublishTab({
           <label className="block text-[11px] text-zinc-400 mb-1">音频编码 (WebCodecs)</label>
           <select
             value={audioCodec}
-            disabled={pubState.active}
+            disabled={settingsLocked}
             onChange={(e) => setAudioCodec(e.target.value as MoqAudioCodecKind)}
             className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
           >
@@ -205,11 +210,8 @@ export function MoqPublishTab({
           <label className="block text-[11px] text-zinc-400 mb-1">分辨率与帧率</label>
           <select
             value={resPreset}
-            disabled={pubState.active || moqBusy}
-            onChange={(e) => {
-              setCodecSupport(null);
-              setResPreset(e.target.value as WhipResPreset);
-            }}
+            disabled={settingsLocked}
+            onChange={(e) => setResPreset(e.target.value as WhipResPreset)}
             className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
           >
             <option value="1080p30">1920×1080 @ 30 fps</option>
@@ -224,6 +226,7 @@ export function MoqPublishTab({
           <label className="block text-[11px] text-zinc-400 mb-1">WebCodecs 目标码率</label>
           <select
             value={maxKbps}
+            disabled={settingsLocked}
             onChange={(e) => setMaxKbps(Number(e.target.value))}
             className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
           >

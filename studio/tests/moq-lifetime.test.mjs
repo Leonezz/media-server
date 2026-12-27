@@ -512,15 +512,21 @@ function fixture(t, {
       close() { this.state = 'closed'; }
     });
   }
+  install('VideoFrame', class { close() {} });
   install('VideoEncoder', class {
-    constructor({ output }) { calls.output = output; }
-    configure() { if (configureFails) throw new Error('encoder unavailable'); }
-    close() { calls.encoders++; }
+    static async isConfigSupported(config) { return { supported: true, config }; }
+    constructor({ output }) { this.output = calls.output = output; }
+    configure() { if (configureFails && calls.encoders > 0) throw new Error('encoder unavailable'); }
+    encode(_frame, { keyFrame }) {
+      if (keyFrame) this.output({ type: 'key', byteLength: 40 });
+    }
+    async flush() {}
+    close() { this.state = 'closed'; calls.encoders++; }
   });
   install('MediaStreamTrackProcessor', class { readable = new ReadableStream(); });
   install('EncodedVideoChunk', class { constructor(options) { Object.assign(this, options); } });
   install('EncodedAudioChunk', class { constructor(options) { Object.assign(this, options); } });
-  return { calls, profile, entered, remote, catalog, audioReady, videoReady, replies, requests, unis,
+  return { calls, profile, entered, remote, catalog, audioReady, videoReady, replies, requests, unis, install,
     uni, group, object, fill, snapshot, control: () => control, datagrams: () => datagrams };
 }
 
@@ -1157,7 +1163,7 @@ test('a post-PUBLISH encoder error releases all acquired resources', async t => 
     return MediaFailure.text(error, 'publish') === messages.moqVideoEncode;
   });
   assert.equal(calls.closes, 1);
-  assert.equal(calls.encoders, 1);
+  assert.equal(calls.encoders, 2, 'trial and publishing encoders');
 });
 
 test('MoQ discovery preserves the HTTP cause and exposes only its status', async t => {
@@ -1382,7 +1388,7 @@ test('remote termination reports one error and tears down a live publisher', asy
   assert.equal(calls.errors.length, 1);
   assert.equal(calls.errors[0].cause, cause);
   assert.equal(MediaFailure.text(calls.errors[0]), messages.moqClosed);
-  assert.equal(calls.encoders, 1);
+  assert.equal(calls.encoders, 2, 'trial and publishing encoders');
   await handle.stop();
   assert.equal(calls.closes, 1);
 });
@@ -1452,6 +1458,7 @@ test('the MoQ default video probe requires an actual AVC key frame and releases 
   });
   let closed = 0;
   let frames = 0;
+  const settings = { width: 640, height: 360, fps: 15, maxBitrateKbps: 4000 };
   let mode;
   let pending = Promise.withResolvers();
   const entered = Promise.withResolvers();
@@ -1468,6 +1475,7 @@ test('the MoQ default video probe requires an actual AVC key frame and releases 
     constructor({ output }) { this.output = output; }
     configure(config) {
       assert.equal(config.codec, 'avc1.42001f');
+      assert.equal(config.bitrate, 4_000_000);
       assert.equal(config.hardwareAcceleration, 'prefer-hardware');
     }
     encode(frame, { keyFrame }) {
@@ -1488,13 +1496,13 @@ test('the MoQ default video probe requires an actual AVC key frame and releases 
     }
   };
   for (mode of ['error', 'empty', 'key']) {
-    const { video } = await probeSupportedMoqCodecs(640, 360, 15);
+    const { video } = await probeSupportedMoqCodecs(settings);
     assert.equal(video.h264, mode === 'key');
     assert.equal(video.vp8, true);
   }
   mode = 'pending';
   const abort = new AbortController();
-  const detection = probeSupportedMoqCodecs(640, 360, 15, abort.signal);
+  const detection = probeSupportedMoqCodecs(settings, abort.signal);
   await entered.promise;
   abort.abort();
   await detection;
@@ -1505,7 +1513,7 @@ test('the MoQ default video probe requires an actual AVC key frame and releases 
   mode = 'timeout';
   pending = Promise.withResolvers();
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const cold = probeSupportedMoqCodecs(640, 360, 15);
+  const cold = probeSupportedMoqCodecs(settings);
   await setImmediate();
   t.mock.timers.tick(3000);
   assert.equal((await cold).video.h264, true);
@@ -1526,3 +1534,125 @@ test('cancelling capability detection before discovery prevents late publish att
   assert.equal(calls.requests, 0);
   assert.equal(calls.closes, 0);
 });
+
+test('AVC trial and launch use the exact requested bitrate and reject failing key frames before discovery', async t => {
+  const { calls } = fixture(t, { publishing: true });
+  const configurations = [];
+  const cause = new DOMException('encoder rate limit', 'EncodingError');
+  globalThis.VideoEncoder = class extends VideoEncoder {
+    configure(config) { this.config = config; configurations.push(config); }
+    encode(frame, options) {
+      if (this.config.bitrate === 6_000_000) throw cause;
+      super.encode(frame, options);
+    }
+  };
+  const low = { ...publish, maxBitrateKbps: 1500 };
+  const high = { ...publish, maxBitrateKbps: 6000 };
+  assert.equal((await probeSupportedMoqCodecs(low)).video.h264, true);
+  assert.equal((await probeSupportedMoqCodecs(high)).video.h264, false);
+  await assert.rejects(startMoqPublish(high),
+    error => error.code === 'moqVideoEncode' && error.cause === cause);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(calls.requests, 0);
+  assert.equal(calls.encoders, 3);
+  const handle = await startMoqPublish(low);
+  t.after(handle.stop);
+  const [selected, unsupported, retry, trial, live] = configurations;
+  assert.equal(selected.bitrate, 1_500_000);
+  assert.equal(unsupported.bitrate, 6_000_000);
+  assert.deepEqual(retry, unsupported);
+  assert.deepEqual(trial, selected);
+  assert.equal(live, trial);
+});
+
+function audioPublisher(t) {
+  const { calls, profile, install } = fixture(t, { publishing: true });
+  const track = Object.assign(new EventTarget(), {
+    getSettings: () => ({ sampleRate: 48_000, channelCount: 2 }),
+    stop: t.mock.fn(),
+  });
+  const options = { ...publish, audioCodec: 'opus', onError: profile.onError,
+    mediaStream: { ...publish.mediaStream, getAudioTracks: () => [track] } };
+  let input;
+  const cancel = t.mock.fn();
+  const readable = new ReadableStream({ start(c) { input = c; }, cancel });
+  globalThis.MediaStreamTrackProcessor = class {
+    constructor(init) { this.readable = init.track === track ? readable : new ReadableStream(); }
+  };
+  install('AudioEncoder', class {
+    static async isConfigSupported() { return { supported: true }; }
+    configure() {}
+    close() { calls.audioCloses++; }
+  });
+  return { options, calls, track, input, cancel, readable };
+}
+
+test('native audio EOF during capability checks prevents even endpoint discovery', async t => {
+  const { options, calls, track, input, readable } = audioPublisher(t);
+  const checking = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  globalThis.VideoEncoder.isConfigSupported = config => {
+    checking.resolve();
+    return resume.promise.then(() => ({ supported: true, config }));
+  };
+  const opening = startMoqPublish(options);
+  await checking.promise;
+  input.close();
+  await assert.rejects(opening, { code: 'moqAudioCapture' });
+  resume.resolve();
+  await setImmediate();
+  assert.equal(readable.locked, false);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(calls.requests, 0);
+  assert.equal(track.stop.mock.callCount(), 0);
+});
+
+test('a stalled AVC trial times out before discovery and releases the prepared audio reader', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { options, calls, track, cancel, readable } = audioPublisher(t);
+  const entered = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  globalThis.VideoEncoder = class extends VideoEncoder {
+    flush() { entered.resolve(); return pending.promise; }
+    close() { super.close(); pending.reject(new DOMException('closed', 'AbortError')); }
+  };
+  const opening = startMoqPublish(options);
+  await entered.promise;
+  t.mock.timers.tick(3000);
+  assert.equal(calls.encoders, 0, 'launch does not accept an inconclusive picker probe');
+  assert.ok(readable.locked);
+  t.mock.timers.tick(9001);
+  await assert.rejects(opening, { code: 'moqSetupTimeout' });
+  assert.equal(calls.encoders, 1);
+  assert.equal(readable.locked, false);
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(track.stop.mock.callCount(), 0);
+});
+
+for (const finish of ['EOF', 'stop', 'abort']) {
+  test('native audio reader lifetime on ' + finish, async t => {
+    const { options, calls, track, input, cancel, readable } = audioPublisher(t);
+    const controller = new AbortController();
+    const handle = await startMoqPublish({ ...options, signal: controller.signal });
+    t.after(handle.stop);
+    assert.equal(calls.requests, 4, 'setup and three track announcements');
+    assert.ok(readable.locked);
+    if (finish === 'EOF') input.close();
+    if (finish === 'stop') {
+      const draining = handle.stop();
+      assert.equal(readable.locked, false);
+      // The source owner can release the track while final writes drain.
+      track.dispatchEvent(new Event('ended'));
+      await draining;
+    }
+    if (finish === 'abort') controller.abort();
+    await setImmediate();
+    assert.deepEqual(calls.errors.map(error => error.code), finish === 'EOF' ? ['moqAudioCapture'] : []);
+    assert.equal(readable.locked, false);
+    assert.equal(cancel.mock.callCount(), finish === 'EOF' ? 0 : 1);
+    assert.equal(track.stop.mock.callCount(), 0);
+    assert.equal(calls.audioCloses, 1);
+    assert.equal(calls.closes, 1);
+  });
+}

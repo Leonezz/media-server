@@ -7,12 +7,19 @@ import {
 } from './moq-wire.ts';
 import { startMoqSession, type MoqSession } from './moq-session.ts';
 import {
-  MAX_AUDIO_BLOCKS, MOQ_AUDIO_FORMAT, audioTrackProcessor, canCaptureMoqAudio, prepareAudioWorklet,
+  MAX_AUDIO_BLOCKS, MOQ_AUDIO_FORMAT, canCaptureMoqAudio, prepareMoqAudioCapture,
 } from './moq-audio-capture.ts';
 import { MSF_VERSION, type InitSource, type MsfCatalogSnapshot, type MsfTrackDescriptor } from './moq-catalog.ts';
 
 export type MoqVideoCodecKind = 'h264' | 'vp8' | 'vp9' | 'av1' | 'hevc';
 export type MoqAudioCodecKind = 'opus' | 'aac' | 'none';
+
+export interface MoqVideoSettings {
+  width: number;
+  height: number;
+  fps: number;
+  maxBitrateKbps: number;
+}
 
 export interface MoqCodecSupport {
   video: Record<MoqVideoCodecKind, boolean>;
@@ -42,10 +49,7 @@ export function resolveMoqVideoCodecString(
 
 function buildBaseVideoEncoderConfig(
   kind: MoqVideoCodecKind,
-  width: number,
-  height: number,
-  fps: number,
-  maxBitrateKbps: number,
+  { width, height, fps, maxBitrateKbps }: MoqVideoSettings,
 ): VideoEncoderConfig {
   const cfg: VideoEncoderConfig & { hevc?: { format: string } } = {
     codec: resolveMoqVideoCodecString(kind, width, height, fps),
@@ -78,26 +82,26 @@ async function selectVideoConfig(base: VideoEncoderConfig, signal?: AbortSignal)
 }
 
 // A positive H.264 capability result can precede an asynchronous EncodingError
-// on the first key frame. Exercise just the default codec with a synthetic frame,
-// before requesting a real source or opening a WebTransport session.
-async function canStartAvc(config: VideoEncoderConfig, signal?: AbortSignal): Promise<boolean> {
-  if (typeof VideoFrame === 'undefined' || signal?.aborted) return false;
+// on the first key frame. Validate the exact configuration used for publication.
+async function checkAvcStart(config: VideoEncoderConfig, signal: AbortSignal | undefined, probing: boolean) {
+  if (typeof VideoFrame === 'undefined') throw new MediaFailure('videoEncoding');
   let key = false;
+  let failure: DOMException | undefined;
   const encoder = new VideoEncoder({
     output: chunk => { key ||= chunk.type === 'key' && chunk.byteLength > 0; },
-    error: () => { /* flush rejects on encoder failure */ },
+    error: cause => { failure = cause; },
   });
   const close = () => {
     if (encoder.state !== 'closed') encoder.close();
   };
   signal?.addEventListener('abort', close, { once: true });
-  // Cold hardware encoders can take seconds to initialize. A time budget
-  // bounds the UI probe, but only an actual codec failure overrides support.
+  // A cold encoder can outlast the picker budget. Leave it selectable but
+  // require a real key frame within the session setup deadline at launch.
   let timedOut = false;
-  const timer = setTimeout(() => {
+  const timer = probing ? setTimeout(() => {
     timedOut = true;
     close();
-  }, 3000);
+  }, 3000) : undefined;
   try {
     encoder.configure(config);
     const { width, height } = config;
@@ -110,9 +114,11 @@ async function canStartAvc(config: VideoEncoderConfig, signal?: AbortSignal): Pr
       frame.close();
     }
     await encoder.flush();
-    return key;
-  } catch {
-    return timedOut && !signal?.aborted;
+    if (failure) throw failure;
+    if (!key) throw new MediaFailure('videoEncoding');
+  } catch (cause) {
+    signal?.throwIfAborted();
+    if (failure || !timedOut) throw MediaFailure.from('moqVideoEncode', failure ?? cause);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', close);
@@ -120,10 +126,23 @@ async function canStartAvc(config: VideoEncoderConfig, signal?: AbortSignal): Pr
   }
 }
 
+async function prepareVideoConfig(
+  kind: MoqVideoCodecKind,
+  settings: MoqVideoSettings,
+  signal: AbortSignal | undefined,
+  mode: 'probe' | 'publish',
+) {
+  signal?.throwIfAborted();
+  const config = await selectVideoConfig(buildBaseVideoEncoderConfig(kind, settings), signal);
+  signal?.throwIfAborted();
+  if (!config) throw new MediaFailure('videoEncoding');
+  if (kind === 'h264') await checkAvcStart(config, signal, mode === 'probe');
+  signal?.throwIfAborted();
+  return config;
+}
+
 export async function probeSupportedMoqCodecs(
-  width = 1280,
-  height = 720,
-  fps = 30,
+  settings: MoqVideoSettings,
   signal?: AbortSignal,
 ): Promise<MoqCodecSupport> {
   const video: Record<MoqVideoCodecKind, boolean> = {
@@ -141,10 +160,9 @@ export async function probeSupportedMoqCodecs(
   if (typeof VideoEncoder !== 'undefined' && typeof VideoEncoder.isConfigSupported === 'function') {
     for (const kind of ['h264', 'vp8', 'vp9', 'av1', 'hevc'] as const) {
       try {
-        const base = buildBaseVideoEncoderConfig(kind, width, height, fps, 1500);
         if (signal?.aborted) return { video, audio };
-        const config = await selectVideoConfig(base, signal);
-        video[kind] = !!config && (kind !== 'h264' || await canStartAvc(config, signal));
+        await prepareVideoConfig(kind, settings, signal, 'probe');
+        video[kind] = true;
       } catch {
         video[kind] = false;
       }
@@ -156,6 +174,7 @@ export async function probeSupportedMoqCodecs(
       ['opus', 'opus'],
       ['aac', 'mp4a.40.2'],
     ] as const) {
+      if (signal?.aborted) return { video, audio };
       try {
         const res = await AudioEncoder.isConfigSupported({ codec, ...MOQ_AUDIO_FORMAT });
         audio[k] = Boolean(res.supported);
@@ -168,12 +187,8 @@ export async function probeSupportedMoqCodecs(
   return { video, audio };
 }
 
-export interface MoqPublishOptions extends StreamTarget {
+export interface MoqPublishOptions extends StreamTarget, MoqVideoSettings {
   mediaStream: MediaStream;
-  width: number;
-  height: number;
-  fps: number;
-  maxBitrateKbps: number;
   videoCodec?: MoqVideoCodecKind;
   audioCodec?: MoqAudioCodecKind;
   signal?: AbortSignal;
@@ -208,27 +223,17 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
   const videoCodecKind: MoqVideoCodecKind = opts.videoCodec ?? 'h264';
   const audioCodecKind: MoqAudioCodecKind = opts.audioCodec ?? 'opus';
   const aTrack = audioCodecKind === 'none' ? undefined : opts.mediaStream.getAudioTracks()[0];
-  const AudioProcCtor = audioTrackProcessor();
   if (aTrack && typeof AudioEncoder === 'undefined') throw new MediaFailure('audioEncoding');
-  const worklet = aTrack && !AudioProcCtor ? await prepareAudioWorklet(aTrack, session) : undefined;
-  const baseVideoCfg = buildBaseVideoEncoderConfig(
-    videoCodecKind,
-    opts.width,
-    opts.height,
-    opts.fps,
-    opts.maxBitrateKbps,
-  );
-
-  const selectedVideoCfg = await selectVideoConfig(baseVideoCfg, signal).catch(cause => {
+  const capture = aTrack ? await prepareMoqAudioCapture(aTrack, session) : undefined;
+  const selectedVideoCfg = await prepareVideoConfig(videoCodecKind, opts, signal, 'publish').catch(cause => {
     signal.throwIfAborted();
-    throw new MediaFailure('videoEncoding', { cause });
+    throw MediaFailure.from('videoEncoding', cause);
   });
   signal.throwIfAborted();
-  if (!selectedVideoCfg) throw new MediaFailure('videoEncoding');
 
   const targetAudioCodecStr = audioCodecKind === 'aac' ? 'mp4a.40.2' : 'opus';
   const audioConfig = { codec: targetAudioCodecStr, ...MOQ_AUDIO_FORMAT };
-  if (aTrack && typeof AudioEncoder.isConfigSupported === 'function') {
+  if (capture && typeof AudioEncoder.isConfigSupported === 'function') {
     const aSup = await AudioEncoder.isConfigSupported(audioConfig).catch((cause) => {
       signal.throwIfAborted();
       throw new MediaFailure('audioEncoding', { cause });
@@ -253,7 +258,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
 
   await announce('catalog', ALIAS_CATALOG);
   await announce('video', ALIAS_VIDEO);
-  if (aTrack) await announce('audio', ALIAS_AUDIO);
+  if (capture) await announce('audio', ALIAS_AUDIO);
   signal.throwIfAborted();
 
   let catalogGroupId = 0;
@@ -297,7 +302,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
     }
     tracks.push(vTrackDesc);
 
-    if (aTrack) {
+    if (capture) {
       const aTrackDesc: MsfTrackDescriptor = {
         name: 'audio',
         packaging: 'loc',
@@ -579,7 +584,7 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
   }
 
   // Optional encoded audio, anchored on the same capture clock as video.
-  if (aTrack) {
+  if (capture) {
     const aEncoder = new AudioEncoder({
       output: (chunk, meta) => {
         if (signal.aborted || stopping) return;
@@ -674,35 +679,17 @@ async function preparePublisher(opts: MoqPublishOptions, session: MoqSession) {
       catch (cause) { session.fail('moqAudioEncode', cause); }
     };
 
-    if (worklet) {
-      worklet.start(ad => encodeAudio(ad, ad.timestamp));
-    } else if (AudioProcCtor) {
-      const aproc = new AudioProcCtor({ track: aTrack });
-      const audioTrackReader = aproc.readable.getReader();
-      signal.addEventListener('abort', () => { void audioTrackReader.cancel().catch(() => {}); }, { once: true });
-      void (async () => {
-        try {
-          while (!signal.aborted && !stopping) {
-            const { value: ad, done } = await audioTrackReader.read();
-            if (done || !ad) break;
-            try { encodeAudio(ad, performance.now() * 1000 - ad.duration); }
-            finally { ad.close(); }
-          }
-        } catch (cause) {
-          if (!stopping) session.fail('moqAudioCapture', cause);
-        }
-      })();
-    }
+    capture.start(encodeAudio);
   }
 
   session.onStop(async () => {
     stopping = true;
-    worklet?.stop();
+    capture?.stop();
     await Promise.all(drainWriters.map(drain => drain()));
     signal.throwIfAborted();
     await Promise.all([videoWriter?.close(), audioWriter?.close()]);
     await wt.endPublication('video', currentVideoGroup + 1);
-    if (aTrack) await wt.endPublication('audio', audioStreams);
+    if (capture) await wt.endPublication('audio', audioStreams);
     if (catalogReady) await sendCatalog({ version: MSF_VERSION, isComplete: true, tracks: [] });
     await wt.endPublication('catalog', catalogGroupId);
   });
