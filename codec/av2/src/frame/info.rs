@@ -11,6 +11,7 @@ use super::{
     Av2IntraHeader, Av2Motion, Av2MultiFrameHeader, Av2Prediction, Av2Quantization,
     Av2ReferenceState, Av2TileGroup, Av2TipFilter, FrameToolsInput,
     group::MAX_HEADER_BYTES,
+    key::SwitchControl,
     references::{FrameReferences, ReferenceView},
 };
 use crate::{
@@ -41,6 +42,28 @@ pub enum Av2Output {
     NotOutput,
     /// Display a reference slot. No new picture is decoded by this instruction.
     ShowExisting,
+}
+
+/// Original switch-frame boundaries. Prediction begins at a payload
+/// offset. The inferred controls are located from the end of the
+/// header, including any variable-length global motion and grain syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SwitchHeader {
+    pub(crate) prediction_bit: u16,
+    pub(crate) deblocking_from_end: u16,
+    pub(crate) wiener_luma_from_end: Option<u16>,
+    /// End of the first match when a reference contains luma filters.
+    pub(crate) wiener_match_from_end: Option<u16>,
+    pub(crate) ccso_from_end: [Option<u16>; 3],
+    pub(crate) skip_from_end: u16,
+}
+
+/// A switch reference is excluded from primary selection (§5.18.2) and
+/// has no outgoing edges during motion-field sorting (§7.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SwitchReference {
+    pub(crate) primary_bit: u16,
+    pub(crate) last_after_intra: bool,
 }
 
 /// Frame syntax resolved against an immutable sequence and any reference inputs.
@@ -146,6 +169,10 @@ pub struct Av2FrameInfo {
     // is_global decision, including inferred identities (§5.18.9.1).
     #[wire(skip)]
     pub(crate) global_motion_bits: [u16; 1 + super::references::REFS_PER_FRAME as usize],
+    #[wire(skip)]
+    pub(crate) switch_header: Option<SwitchHeader>,
+    #[wire(skip)]
+    pub(crate) switch_reference: Option<SwitchReference>,
     #[wire(skip)]
     display_hint: Option<i32>,
     #[wire(skip)]
@@ -338,6 +365,8 @@ impl Av2FrameInfo {
             header_bits: None,
             post_tile_info_bits: None,
             global_motion_bits: [0; 1 + super::references::REFS_PER_FRAME as usize],
+            switch_header: None,
+            switch_reference: None,
             fgm_id: None,
             grain_seed: None,
         };
@@ -456,6 +485,7 @@ impl Av2FrameInfo {
             .transpose()?
             .flatten();
         let intra = key || info.frame_is_inter == Some(false);
+        let before_parameters = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
         let size = b.scope(f.parameters, |b| {
             info.parameters = Some(Av2FrameParameters::parse(
                 b, kind, seq, &info, &view, initial,
@@ -507,6 +537,29 @@ impl Av2FrameInfo {
                 e
             }
         })? {
+            if matches!(kind, Kind::Switch | Kind::RasFrame) {
+                info.switch_header = Some(SwitchHeader {
+                    prediction_bit: Self::header_distance(
+                        initial,
+                        b.available_bits_up_to(MAX_HEADER_BYTES * 8),
+                    )?,
+                    deblocking_from_end: 0,
+                    wiener_luma_from_end: None,
+                    wiener_match_from_end: None,
+                    ccso_from_end: [None; 3],
+                    skip_from_end: 0,
+                });
+            } else if let Some(pos) = refs
+                .pictures
+                .iter()
+                .position(|p| matches!(p.header.obu_type, Kind::Switch | Kind::RasFrame))
+            {
+                info.switch_reference = Some(SwitchReference {
+                    primary_bit: Self::header_distance(initial, before_parameters)?,
+                    last_after_intra: pos + 1 == refs.pictures.len()
+                        && refs.pictures[..pos].iter().all(|p| !p.inter),
+                });
+            }
             info.read_inter(b, kind, seq, mfh, size, &refs)?;
         } else {
             info.missing_history = true;
@@ -652,9 +705,20 @@ impl Av2FrameInfo {
                 .motion
                 .is_some_and(|m| m.frame_enabled_motion_modes[DELTAWARP]),
         };
-        self.tools = Some(Box::new(
-            b.scope(f.tools, |b| Av2FrameTools::parse(b, &ctx, &q))?,
-        ));
+        let (mut deblocking, mut ccso, mut skip_mode) = (0, [None; 3], 0);
+        let (mut wiener, mut wiener_match) = (None, None);
+        self.tools = Some(Box::new(b.scope(f.tools, |b| {
+            Av2FrameTools::parse(b, &ctx, &q, |control, b| {
+                let position = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+                match control {
+                    SwitchControl::Deblocking => deblocking = position,
+                    SwitchControl::LumaWiener => wiener = Some(position),
+                    SwitchControl::LumaWienerMatch => wiener_match = Some(position),
+                    SwitchControl::Ccso(plane) => ccso[plane] = Some(position),
+                    SwitchControl::SkipMode => skip_mode = position,
+                }
+            })
+        })?));
         self.quantization = Some(q);
         self.tile_info = Some(tiles);
         let mut positions = [0; 1 + super::references::REFS_PER_FRAME as usize];
@@ -672,6 +736,19 @@ impl Av2FrameInfo {
         self.grain(b, seq)?;
         let end = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
         self.post_tile_info_bits = Some((after_tiles - end) as u32);
+        if let Some(header) = &mut self.switch_header {
+            header.deblocking_from_end = Self::header_distance(deblocking, end)?;
+            header.wiener_luma_from_end = wiener
+                .map(|pos| Self::header_distance(pos, end))
+                .transpose()?;
+            header.wiener_match_from_end = wiener_match
+                .map(|pos| Self::header_distance(pos, end))
+                .transpose()?;
+            for (dst, src) in header.ccso_from_end.iter_mut().zip(ccso) {
+                *dst = src.map(|pos| Self::header_distance(pos, end)).transpose()?;
+            }
+            header.skip_from_end = Self::header_distance(skip_mode, end)?;
+        }
         if let Some(gm) = &self.global_motion {
             for (i, &position) in positions[..=gm.models.len()].iter().enumerate() {
                 self.global_motion_bits[i] = Self::header_distance(position, end)?;

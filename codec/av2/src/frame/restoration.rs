@@ -4,6 +4,7 @@ use wire_codec::{BitCursor, InspectLabel, WireSchema};
 use super::{
     FrameToolsInput,
     codes::{Av2Subexp, index},
+    key::SwitchControl,
 };
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
@@ -206,6 +207,7 @@ impl Av2RestorationPlane {
         b: &mut B,
         ctx: &FrameToolsInput<'_>,
         plane: usize,
+        before_switch_control: &mut impl FnMut(SwitchControl, &B),
     ) -> Av2CodecResult<Self> {
         use Av2RestorationType as Tool;
         let f = Self::F;
@@ -257,6 +259,9 @@ impl Av2RestorationPlane {
             rst_ref_pic_idx = Some(idx);
             count
         } else if plane == 0 {
+            if ctx.is_switch() {
+                before_switch_control(SwitchControl::LumaWiener, b);
+            }
             let idx = b.u8_bits(f.num_filter_classes_idx, 3)?;
             num_filter_classes_idx = Some(idx);
             FILTER_CLASSES[usize::from(idx)]
@@ -280,6 +285,7 @@ impl Av2RestorationPlane {
         b: &mut B,
         ctx: &FrameToolsInput<'_>,
         plane: usize,
+        before_switch_control: &mut impl FnMut(SwitchControl, &B),
     ) -> Av2CodecResult<()> {
         let cfg = ctx
             .seq
@@ -311,6 +317,13 @@ impl Av2RestorationPlane {
             let m = b.scope_indexed(f.matches, u32::from(i), |b| {
                 Av2WienerMatch::parse(b, counts, bases, &mut hits, i == 0)
             })?;
+            if i == 0
+                && plane == 0
+                && ctx.is_switch()
+                && ctx.references.iter().any(|p| p.filter_classes[0] != 0)
+            {
+                before_switch_control(SwitchControl::LumaWienerMatch, b);
+            }
             self.matches.push(m);
         }
         self.classes.reserve_exact(usize::from(classes));
@@ -361,12 +374,13 @@ impl Av2Restoration {
     pub(super) fn parse<B: BitCursor>(
         b: &mut B,
         ctx: &FrameToolsInput<'_>,
+        before_switch_control: &mut impl FnMut(SwitchControl, &B),
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let mut planes = Vec::with_capacity(ctx.planes());
         for plane in 0..ctx.planes() {
             planes.push(b.scope_indexed(f.planes, plane as u32, |b| {
-                Av2RestorationPlane::parse(b, ctx, plane)
+                Av2RestorationPlane::parse(b, ctx, plane, before_switch_control)
             })?);
         }
         let enabled = |p: &Av2RestorationPlane| p.restoration_type != Av2RestorationType::None;
@@ -427,7 +441,7 @@ impl Av2Restoration {
         for (plane, p) in planes.iter_mut().enumerate() {
             if p.frame_filters_on && p.rst_ref_pic_idx.is_none() {
                 b.scope_indexed(f.frame_filters, plane as u32, |b| {
-                    p.read_filters(b, ctx, plane)
+                    p.read_filters(b, ctx, plane, before_switch_control)
                 })?;
             }
         }

@@ -116,7 +116,7 @@ pub(super) struct History {
     slots: [Option<Saved>; NUM_REF_FRAMES],
 }
 
-/// Two zero-distance cases in §5.18.9.1 that rav2d 0.4.4 does not infer.
+/// Inferred controls in §5.18.9.1 that rav2d 0.4.4 reads explicitly.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Adjustments {
     pub(super) default_predictor: bool,
@@ -166,7 +166,7 @@ impl History {
                 .ok_or(DecodeError::MissingReference)?;
         }
         let mut adjustments = Adjustments {
-            default_predictor: base.distance == 0,
+            default_predictor: base.distance == 0 || (gm.is_some() && info.switch_header.is_some()),
             inferred_identity: 0,
         };
         let predictor = gm.map(|g| {

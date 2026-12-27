@@ -282,6 +282,7 @@ impl Av2Ccso {
     pub(super) fn parse<B: BitCursor>(
         b: &mut B,
         ctx: &FrameToolsInput<'_>,
+        mut before_switch_plane: impl FnMut(usize, &B),
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let size_log2 = if ctx.seq.sequence_filter_config.ccso_unit_matches_sb_size {
@@ -297,6 +298,9 @@ impl Av2Ccso {
         for (plane, entry) in planes.iter_mut().enumerate().take(ctx.planes()) {
             *entry = b.scope_indexed(f.plane, plane as u32, |b| {
                 if b.bit(f.ccso_planes)? {
+                    if ctx.is_switch() {
+                        before_switch_plane(plane, b);
+                    }
                     b.scope(f.planes, |b| Av2CcsoPlane::parse(b, ctx, plane, size_log2))
                         .map(Some)
                 } else {

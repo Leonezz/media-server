@@ -334,8 +334,7 @@ fn coincident_reference_and_predictor_preserve_following_grain_controls() {
 #[test]
 fn single_temporal_layer_also_infers_identity_and_the_default_predictor() {
     // With max_tlayer_id = 0 the sequence omits the dependency table
-    // flag and neither frame needs a projected reference map. AVM 1.0.0
-    // produces identical visible samples in both output modes.
+    // flag. AVM 1.0.0 produces identical visible samples in both modes.
     verify_coincident_motion(
         &[
             0x18, 0x04, 0x80, 0x0a, 0x00, 0x19, 0xbf, 0xdf, 0x07, 0x98, 0x00, 0x00, 0x03, 0xbb,

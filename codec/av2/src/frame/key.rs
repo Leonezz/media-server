@@ -112,11 +112,20 @@ pub struct Av2FrameTools {
     pub reduced_tx_set: u8,
 }
 
+pub(super) enum SwitchControl {
+    Deblocking,
+    LumaWiener,
+    LumaWienerMatch,
+    Ccso(usize),
+    SkipMode,
+}
+
 impl Av2FrameTools {
     pub(super) fn parse<B: BitCursor>(
         b: &mut B,
         ctx: &FrameToolsInput<'_>,
         q: &Av2Quantization,
+        mut before_switch_control: impl FnMut(SwitchControl, &B),
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let segments = b.scope(f.segments, |b| {
@@ -125,6 +134,9 @@ impl Av2FrameTools {
         let lossy = !segments.coded_lossless();
         let filter = &ctx.seq.sequence_filter_config;
         let single = ctx.seq.prefix.single_picture_header_flag;
+        if ctx.is_switch() {
+            before_switch_control(SwitchControl::Deblocking, b);
+        }
         let deblocking = lossy
             .then(|| b.scope(f.deblocking, |b| Av2Deblocking::parse(b, ctx)))
             .transpose()?;
@@ -135,13 +147,26 @@ impl Av2FrameTools {
             .then(|| b.scope(f.cdef, |b| Av2Cdef::parse(b, ctx)))
             .transpose()?;
         let restoration = (lossy && filter.enable_restoration)
-            .then(|| b.scope(f.restoration, |b| Av2Restoration::parse(b, ctx)))
+            .then(|| {
+                b.scope(f.restoration, |b| {
+                    Av2Restoration::parse(b, ctx, &mut before_switch_control)
+                })
+            })
             .transpose()?;
         let ccso = (lossy && filter.enable_ccso && (single || b.bit(f.ccso_frame_flag)?))
-            .then(|| b.scope(f.ccso, |b| Av2Ccso::parse(b, ctx)))
+            .then(|| {
+                b.scope(f.ccso, |b| {
+                    Av2Ccso::parse(b, ctx, |plane, b| {
+                        before_switch_control(SwitchControl::Ccso(plane), b);
+                    })
+                })
+            })
             .transpose()?;
         let tx_mode_select = lossy.then(|| b.bit(f.tx_mode_select)).transpose()?;
         let reference_select = !ctx.intra && b.bit(f.reference_select)?;
+        if ctx.is_switch() {
+            before_switch_control(SwitchControl::SkipMode, b);
+        }
         let skip_mode_present = ctx.is_inter() && b.bit(f.skip_mode_present)?;
         let allow_bawp =
             !ctx.intra && ctx.seq.sequence_inter_config.enable_bawp && b.bit(f.allow_bawp)?;

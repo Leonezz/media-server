@@ -57,7 +57,7 @@ pub struct Av2FrameParameters {
     #[wire(skip)]
     pub(super) inherited_size: Option<(u32, u32)>,
     // Bit offset from the original OBU payload, including is_first_tile_group.
-    // On a temporal inter picture this also locates an inferred map flag.
+    // This also locates an inferred map flag in an implicit-only sequence.
     #[wire(skip)]
     pub(crate) reference_map_bit: Option<u16>,
 }
@@ -148,7 +148,7 @@ impl Av2FrameParameters {
             return Ok(result);
         }
         if !intra {
-            if !switch && seq.prefix.max_tlayer_id > 0 {
+            if !switch {
                 let remaining = b.available_bits_up_to(super::group::MAX_HEADER_BYTES * 8);
                 result.reference_map_bit = Some(Av2FrameInfo::header_distance(initial, remaining)?);
             }

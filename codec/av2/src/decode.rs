@@ -72,20 +72,10 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     if matches!(s.seq_profile_idc, Av2Profile::Reserved(_)) {
         return Err(DecodeError::Unsupported("reserved sequence profile"));
     }
-    // rav2d 0.4.4 omits restricted_prediction_switch and reads size
-    // inheritance and reference MV flags absent from these headers.
-    // It can return a picture of the right size with incorrect samples.
-    if matches!(
-        frame.header().obu_type,
-        Av2ObuType::Switch | Av2ObuType::RasFrame
-    ) {
-        return Err(DecodeError::Unsupported(
-            "switch and random access switch frames",
-        ));
-    }
     if frame.info().missing_reference_history() {
         return Err(DecodeError::MissingReference);
     }
+    switch::check(frame)?;
     // The backend only implements the default tables. A reset or an
     // unselected custom level does not change the decoded coefficients.
     if frame
@@ -96,11 +86,15 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     }
     let info = frame.info();
     if s.max_tlayer_id > 0 {
-        // Only ordinary references can be made explicit without changing
-        // the backend's other reference operations (e.g. leading pictures).
+        // Switch/RAS carry explicit T0 references. The backend projection
+        // also preserves the resolved order of ordinary temporal lists.
         if !matches!(
             frame.header().obu_type,
-            Av2ObuType::ClosedLoopKey | Av2ObuType::RegularTileGroup | Av2ObuType::RegularSef
+            Av2ObuType::ClosedLoopKey
+                | Av2ObuType::RegularTileGroup
+                | Av2ObuType::RegularSef
+                | Av2ObuType::Switch
+                | Av2ObuType::RasFrame
         ) {
             return Err(DecodeError::Unsupported(
                 "temporal layers with special frame types",
@@ -176,6 +170,7 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
 mod global_motion;
 #[cfg(feature = "decode")]
 mod projection;
+mod switch;
 
 #[cfg(feature = "decode")]
 mod grain;
