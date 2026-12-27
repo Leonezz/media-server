@@ -44,6 +44,73 @@ fn audio_options_distinguish_unavailable_from_wrong_arguments() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn flac_integer_and_wave_exports_follow_the_same_coded_sample() {
+    let file = "../decode/tests/flac-stereo-24.mp4";
+    let select = |ch: &str| {
+        report(&[
+            "audio",
+            "sample",
+            file,
+            "--record",
+            "3",
+            "--sample",
+            "22",
+            "--channel",
+            ch,
+        ])
+    };
+    for (ch, rows, value) in [("0", 1, 7_000_450), ("1", 2, -7_050_449)] {
+        let response = select(ch);
+        let data = &response["data"];
+        assert_eq!(data["samples_per_channel"], 23);
+        assert_eq!(
+            data["integer_pcm"],
+            json!({
+                "value": value, "bits_per_sample": 24, "native_index": 150,
+            })
+        );
+        assert_eq!(
+            data["value"].as_f64().unwrap() as f32,
+            value as f32 / 8_388_608.
+        );
+        assert_eq!(data["rows"].as_array().unwrap().len(), rows);
+        assert_eq!(data["rows"][0]["channels"]["outputs"], json!([0, 1]));
+        assert_eq!(data["rows"][0]["channels"]["kind"], "shared");
+        assert_eq!(response["status"], "partial");
+        if rows == 2 {
+            assert_eq!(data["rows"][1]["channels"]["outputs"], json!([1]));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flac.wav");
+    let response = report(&[
+        "audio",
+        "wav",
+        file,
+        "--track",
+        "0",
+        "--from",
+        "1000us",
+        "--to",
+        "3000us",
+        "-o",
+        path.to_str().unwrap(),
+    ]);
+    assert_eq!(response["data"]["samples_per_channel"], 96);
+    let bytes = std::fs::read(path).unwrap();
+    let values: Vec<f32> = bytes[58..]
+        .chunks_exact(4)
+        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+        .collect();
+    let expected: Vec<_> = (48..144)
+        .flat_map(|i| [i * 100_003 - 8_000_000, 7_500_001 - i * 97_003])
+        .map(|v| v as f32 / 8_388_608.)
+        .collect();
+    assert_eq!(values, expected);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn native_audio_sample_regions_retain_untrimmed_coordinates_and_bit_ranges() {
     for (file, id, count, codec) in [
         (TRAIN, "452", 1024, "AAC"),

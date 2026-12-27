@@ -1355,6 +1355,16 @@ decoder can render the core for listening. Only analysis requests keep
 AC-3 and E-AC-3 block and spectrum snapshots. Sample-clock continuity uses
 the source tick and caps rounding tolerance below half a packet.
 
+[FLAC](decode/src/flac.rs) decodes each MP4 sample in isolation using its
+bound STREAMINFO and proven frame boundary. The codec returns interleaved
+signed integers. Only a selected analysis frame keeps [integer PCM](playback/src/audio/pcm.rs)
+and the physical subframes routed to each output. The native index counts
+samples per channel before presentation edits. The context applies those
+edits once when placing normalized samples on the playback timeline.
+Queries use the measured integers directly, including when two values round
+to the same float. The microsecond preview clock requires at least two ticks
+per sample. Higher rates share the existing aggregate window budget.
+
 [E-AC-3](inputs/src/audio/eac3.rs) keeps an access unit's physical syncframes
 together. Count blocks in the primary independent service once. The
 [programme view](../codec/ac3/src/eac3/program.rs) scopes dependent IDs to

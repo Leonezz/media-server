@@ -172,6 +172,13 @@ fn measure(q: &Request, a: &AudioAnalysis, report: &mut Report) -> Result<(), Pr
             }
             report.selection["sample"] = index.into();
             report.data["value"] = json!(a.sample(channel, index));
+            if let Some(pcm) = a.integer_sample(channel, index) {
+                report.data["integer_pcm"] = json!({
+                    "value": pcm.value,
+                    "bits_per_sample": pcm.bits_per_sample,
+                    "native_index": pcm.native_index,
+                });
+            }
         }
         if let Some(probe) = &a.probe {
             let page = a.region_page(filter, q.sample, q.page.cursor, q.page.limit as usize);

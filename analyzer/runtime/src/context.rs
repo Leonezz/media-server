@@ -21,7 +21,7 @@ const FFT_SIZE: usize = 1024;
 const MAX_COLUMNS: usize = 2048;
 const MAX_WAVEFORM_BINS: usize = 8192;
 // Preserve the existing maximum cost of 30 s at 96 kHz with eight planes.
-// Wider layouts share the same aggregate PCM and display budgets.
+// Higher rates and wider layouts share the same aggregate PCM and display budgets.
 const FULL_RESOLUTION_PLANES: usize = 8;
 pub(crate) const MAX_PCM_VALUES: usize = 30 * 96_000 * FULL_RESOLUTION_PLANES;
 pub(crate) const MAX_CHANNELS: usize = u8::MAX as usize;
@@ -224,7 +224,16 @@ fn window(
                 .checked_sub(range.start)
                 .filter(|n| (1..=30_000_000).contains(n))
                 .ok_or(AudioContextError::InvalidInterval)?;
-            if center.us >= range.end || center.us < range.start.saturating_sub(1_000_000) {
+            // Keep the bounded search around the selected packet. A long
+            // access unit (e.g. FLAC) may itself cover the requested start.
+            // Only the decoded samples can prove coverage of the interval.
+            let before = center.us < range.start.saturating_sub(1_000_000);
+            if center.us >= range.end
+                || (before
+                    && !session
+                        .audio_duration_us(selected)
+                        .is_some_and(|duration| center.us.abs_diff(range.start) < duration))
+            {
                 return Err(AudioContextError::IncompleteInterval { frame: selected });
             }
             (width, range.start)
@@ -251,13 +260,10 @@ fn window(
         {
             break;
         }
-        // Include one packet straddling the left edge. Use the source
-        // duration when known and bound the overlap on damaged clocks.
-        let duration = session
-            .audio_duration_us(id)
-            .unwrap_or(250_000)
-            .min(1_000_000);
-        if stamp.us < earliest.saturating_sub(duration as i64) {
+        // Take at most one packet straddling the left edge. A valid
+        // packet can span more than a second at low sample rates.
+        let duration = session.audio_duration_us(id).unwrap_or(250_000);
+        if stamp.us < earliest && stamp.us.abs_diff(earliest) > duration {
             break;
         }
         stamps.push(stamp);
@@ -408,7 +414,7 @@ fn decode_window(
                 continue;
             }
         };
-        if !(1..=96_000).contains(&chunk.sample_rate)
+        if !analyzer_core::model::AUDIO_PREVIEW_RATES_HZ.contains(&chunk.sample_rate)
             || !(1..=MAX_CHANNELS).contains(&chunk.layout.len())
             || chunk.samples.is_empty()
             || !chunk.valid_gaps()
@@ -529,14 +535,16 @@ fn decode_window(
     // When its duration is unknown, use the preceding block length only for
     // the display extent. No span is created for the missing PCM.
     if let Some(last) = last_gap {
-        let duration = session
-            .audio_duration_us(last.id)
-            .filter(|&us| us > 0)
-            .map_or(last_length as i64, |us| {
-                sample_offset(us.min(1_000_000) as i64, 0, pcm.sample_rate)
-            });
-        let end = (sample_offset(last.us, start_us, pcm.sample_rate) + duration)
-            .min(sample_offset(bounds.end, start_us, pcm.sample_rate));
+        let end = match session.audio_duration_us(last.id).filter(|&us| us > 0) {
+            Some(duration) => {
+                // Limit the gap by the requested window before converting to
+                // samples. The track clock may contain an oversized duration.
+                let end_us = last.us.saturating_add_unsigned(duration).min(bounds.end);
+                sample_offset(end_us, start_us, pcm.sample_rate)
+            }
+            None => (sample_offset(last.us, start_us, pcm.sample_rate) + last_length as i64)
+                .min(sample_offset(bounds.end, start_us, pcm.sample_rate)),
+        };
         let len = pcm_len(last.id, end.max(0) as usize, pcm.layout.len())?;
         pcm.samples.resize(len.max(pcm.samples.len()), 0.);
     }

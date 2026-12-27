@@ -7,6 +7,7 @@ use analyzer_app::{AnalysisView, AppCommand, AudioScope, StageDataKind};
 use analyzer_core::{FrameId, SourceId};
 use analyzer_playback::{
     AudioAnalysis, AudioOrigin, AudioProbe, AudioSynthesis, AudioWindow, AudioWindowKind,
+    IntegerSample,
 };
 use gpui::{
     App, Div, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce,
@@ -41,6 +42,7 @@ struct Evidence {
     partial: bool,
     synthesis: Option<AudioSynthesis>,
     window: Option<AudioWindow<f64>>,
+    integer: Option<IntegerSample>,
     sample: Option<usize>,
     ranges: Vec<Range<usize>>,
     samples: usize,
@@ -97,6 +99,7 @@ impl Evidence {
             )
         };
         Some(Self {
+            integer: sample.and_then(|i| analysis.integer_sample(channel, i)),
             channel,
             visible,
             selected,
@@ -345,6 +348,14 @@ impl Evidence {
                 );
             }
             summary = summary.child(strip);
+        }
+        if let Some(pcm) = self.integer {
+            summary = summary.child(note(t!(
+                "audio_integer_pcm",
+                value = pcm.value,
+                bits = pcm.bits_per_sample,
+                index = pcm.native_index
+            )));
         }
         if let Some(message) = self.empty_message() {
             summary = summary.child(note(message));
@@ -677,6 +688,7 @@ mod tests {
             layout: ChannelLayout::stereo(),
             samples: vec![0.; 2 * 1152],
             probe: Some(Arc::new(AudioProbe {
+                integer_pcm: None,
                 title: "Time measurements",
                 truncated: false,
                 synthesis: None,
@@ -693,6 +705,46 @@ mod tests {
             })),
         }
         .analysis()
+    }
+
+    #[test]
+    fn flac_selection_keeps_the_integer_value_and_physical_source_channel() {
+        use analyzer_core::FrameKind;
+        use analyzer_inputs::Inputs;
+        use analyzer_playback::AudioDecoder;
+
+        let bytes = include_bytes!("../../../../decode/tests/flac-stereo-24.mp4").as_slice();
+        let s = Inputs::from_bytes("stereo.mp4", bytes.into(), None).unwrap();
+        let id = s
+            .frames
+            .iter()
+            .rfind(|f| f.kind == FrameKind::Audio)
+            .unwrap()
+            .id;
+        let a = crate::playback()
+            .audio()
+            .decode_audio(&s, id)
+            .unwrap()
+            .analysis();
+        for (channel, value, indices) in [(0, 7_000_450, vec![0]), (1, -7_050_449, vec![0, 1])] {
+            let e = Evidence::new(s.source_id, id, &a, channel, Some(22)).unwrap();
+            assert_eq!(
+                e.integer,
+                Some(IntegerSample {
+                    value,
+                    native_index: 150,
+                    bits_per_sample: 24
+                })
+            );
+            assert_eq!(e.selected, indices);
+            assert!(e.partial);
+        }
+        assert!(
+            Evidence::new(s.source_id, id, &a, 0, None)
+                .unwrap()
+                .integer
+                .is_none()
+        );
     }
 
     #[test]

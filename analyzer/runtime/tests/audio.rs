@@ -29,6 +29,8 @@ use analyzer_playback::{
 use analyzer_runtime::context::{AudioContextError, analyze_audio_context, decode_audio_interval};
 use tokio_util::bytes::Bytes;
 
+#[path = "audio/flac.rs"]
+mod flac;
 #[path = "audio/opus.rs"]
 mod opus;
 
@@ -40,6 +42,7 @@ fn open(bytes: impl Into<Bytes>) -> AnalysisSession {
 
 struct AudioChunk<'a> {
     channels: u8,
+    sample_size: u16,
     config: &'a [u8],
     packets: &'a [&'a [u8]],
 }
@@ -55,9 +58,10 @@ fn single_audio_chunk(
     audio_movie(
         kind,
         config.0,
-        ticks,
+        &[(packets.len() as u32, ticks)],
         &[AudioChunk {
             channels,
+            sample_size: 16,
             config: config.1,
             packets,
         }],
@@ -68,7 +72,7 @@ fn single_audio_chunk(
 fn audio_movie(
     kind: &[u8; 4],
     config_box: &[u8; 4],
-    ticks: u32,
+    durations: &[(u32, u32)],
     chunks: &[AudioChunk<'_>],
     edit: Option<(u32, u32)>,
 ) -> AnalysisSession {
@@ -95,7 +99,7 @@ fn audio_movie(
             1,
             0,
             0,
-            u32::from(chunk.channels) << 16 | 16,
+            u32::from(chunk.channels) << 16 | u32::from(chunk.sample_size),
             0,
             48_000 << 16,
         ]);
@@ -110,12 +114,18 @@ fn audio_movie(
     }
     let mdat = atom(b"mdat", &data);
     let count = sizes.len() as u32;
-    let duration = count * ticks;
+    let mut stts = vec![0, durations.len() as u32];
+    let mut duration = 0;
+    assert_eq!(durations.iter().map(|&(n, _)| n).sum::<u32>(), count);
+    for &(n, ticks) in durations {
+        stts.extend([n, ticks]);
+        duration += n * ticks;
+    }
     let stbl = atom(
         b"stbl",
         &[
             atom(b"stsd", &stsd),
-            atom(b"stts", &words(&[0, 1, count, ticks])),
+            atom(b"stts", &words(&stts)),
             atom(b"stsc", &words(&stsc)),
             atom(b"stsz", &[words(&[0, 0, count]), words(&sizes)].concat()),
             atom(b"stco", &words(&stco)),
@@ -302,11 +312,13 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
         let mut chunks = [
             AudioChunk {
                 channels: 1,
+                sample_size: 16,
                 config: &implicit,
                 packets: &packets[..2],
             },
             AudioChunk {
                 channels: 2,
+                sample_size: 16,
                 config: &esds,
                 packets: &packets[2..],
             },
@@ -316,7 +328,13 @@ fn he_aac_v2_in_mp4_preserves_the_adts_output_and_ps_source_bits() {
             chunks[1].packets = &packets[..2];
             chunks.reverse();
         }
-        let changed = audio_movie(b"mp4a", b"esds", 2_048, &chunks, Some((0, 8_191)));
+        let changed = audio_movie(
+            b"mp4a",
+            b"esds",
+            &[(packets.len() as u32, 2_048)],
+            &chunks,
+            Some((0, 8_191)),
+        );
         let ids = track(&changed, 1);
         assert_eq!(ids.len(), 6);
         assert_ne!(
@@ -2469,13 +2487,14 @@ fn enhanced_ac3_config_changes_and_edits_follow_the_primary_pcm_clock() {
         .collect();
     let chunk = |range: std::ops::Range<usize>| AudioChunk {
         channels: 1,
+        sample_size: 16,
         config: dec3,
         packets: &packets[range],
     };
     let s = audio_movie(
         b"ec-3",
         b"dec3",
-        1536,
+        &[(4, 1536)],
         &[chunk(0..2), chunk(2..4)],
         Some((7, 6144 - 18)),
     );

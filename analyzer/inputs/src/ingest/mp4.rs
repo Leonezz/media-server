@@ -925,7 +925,7 @@ impl Track {
                 // Only configurations actually used by media constrain preview.
                 capabilities.reason = match config {
                     Some(Configuration::FileAudio(file)) if file.codec() == indexed.codec => {
-                        file.preview_limit()
+                        crate::codecs::audio_context_limit(file.sample_rate())
                     }
                     _ => crate::codecs::preview_limit(
                         draft.container_configs.video,

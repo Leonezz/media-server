@@ -1627,6 +1627,11 @@ mod flac {
         for (rate, audio) in [
             (96000u32, AudioSampleEntryHeader::new(2, 48000)),
             (192000, AudioSampleEntryHeader::new(2, 48000)),
+            (384000, AudioSampleEntryHeader::new(2, 48000)),
+            (
+                768000,
+                AudioSampleEntryHeader::with_sampling_rate_box(2, 768000).unwrap(),
+            ),
             (
                 96001,
                 AudioSampleEntryHeader::with_sampling_rate_box(2, 96001).unwrap(),
@@ -1650,6 +1655,14 @@ mod flac {
                 "{:?}",
                 s.diagnostics
             );
+            let caps = s.track_capabilities(TRACK).unwrap();
+            assert_eq!(caps.preview_compatible, rate != 768_000);
+            if rate == 768_000 {
+                assert!(matches!(
+                    caps.reason,
+                    Some(TrackCapabilityReason::PreviewLimit(_))
+                ));
+            }
             let id = s.track_frames(TRACK)[1];
             assert_eq!(s.mp4_flac_sample(id).unwrap().samples(), 0..65);
             let stack = s.resolve_lineage(EntityAnchor::Frame(id));
@@ -1855,13 +1868,8 @@ mod flac {
         assert_eq!((track.sample_rate, track.channels), (Some(48000), Some(2)));
         let caps = s.track_capabilities(id).unwrap();
         assert!(caps.indexed && caps.syntax_inspectable && caps.demux_supported);
-        assert!(!caps.preview_compatible);
-        assert_eq!(
-            caps.reason,
-            Some(TrackCapabilityReason::NoPreviewDecoder {
-                codec: analyzer_inputs::codecs::FLAC
-            })
-        );
+        assert!(caps.preview_compatible);
+        assert_eq!(caps.reason, None);
         let record = desc.record.clone().unwrap();
         assert_eq!(s.source.slice(record.clone()).unwrap(), METADATA);
         assert_eq!(s.indexed_samples(id), 1);

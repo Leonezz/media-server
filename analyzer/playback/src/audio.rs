@@ -3,6 +3,8 @@
 use std::{ops::Range, sync::Arc};
 
 use analyzer_core::FrameId;
+mod pcm;
+pub use pcm::{IntegerPcm, IntegerPcmError, IntegerSample};
 
 /// Adjacent timestamps may be rounded in opposite directions by half a
 /// source tick. Allow for the final microsecond conversion, but never join
@@ -162,6 +164,7 @@ pub struct AudioSeries {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioSharing {
     MidSide,
+    StereoDifference,
     Intensity,
     CorrelatedNoise,
     JointStereo,
@@ -189,6 +192,7 @@ impl AudioSharing {
     pub fn label(self) -> &'static str {
         match self {
             Self::MidSide => "Mid/side stereo",
+            Self::StereoDifference => "Stereo difference coding",
             Self::Intensity => "Intensity stereo",
             Self::CorrelatedNoise => "Correlated noise substitution",
             Self::JointStereo => "Mid/side and intensity stereo",
@@ -411,6 +415,8 @@ impl AudioTerm<AudioWindowValues> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioProbe {
+    /// Exact native measurements retained for a selected lossless frame.
+    pub integer_pcm: Option<IntegerPcm>,
     pub synthesis: Option<AudioSynthesis>,
     pub windows: Vec<AudioWindow<AudioWindowValues>>,
     pub title: &'static str,
@@ -547,6 +553,71 @@ mod tests {
     use super::*;
     use crate::{AudioAnalysis, DecodedAudioChunk};
 
+    #[test]
+    fn native_integer_samples_survive_float_collisions_and_respect_gaps() {
+        let layout = ChannelLayout::stereo();
+        let values = vec![i32::MAX, i32::MAX - 1, i32::MIN, -1, 0, 0];
+        let pcm = IntegerPcm::try_new(90..93, &layout, 32, values).unwrap();
+        let samples = pcm.normalized();
+        assert_eq!(samples[0], samples[1]);
+        assert_eq!(samples[2], -1.0);
+        assert!(!format!("{pcm:?}").contains("2147483647"));
+        let mut probe = analysis(Vec::new()).probe.unwrap();
+        Arc::make_mut(&mut probe).integer_pcm = Some(pcm);
+        let mut a = DecodedAudioChunk {
+            sample_rate: 48_000,
+            layout,
+            samples,
+            gaps: std::iter::once(2..3).collect(),
+            probe: Some(probe),
+        }
+        .analysis();
+        assert_eq!(a.integer_sample(0, 0).unwrap().value, i32::MAX);
+        assert_eq!(a.integer_sample(1, 0).unwrap().value, i32::MAX - 1);
+        assert_eq!(
+            a.integer_sample(1, 1),
+            Some(IntegerSample {
+                value: -1,
+                bits_per_sample: 32,
+                native_index: 91
+            })
+        );
+        assert!(a.integer_sample(0, 2).is_none());
+        assert!(a.integer_sample(2, 0).is_none());
+        assert!(a.integer_sample(0, usize::MAX).is_none());
+        Arc::make_mut(&mut a.channels[0].samples)[0] = 0.0;
+        assert!(a.integer_sample(0, 0).is_none());
+        a.layout = ChannelLayout::new([Speaker::FrontRight, Speaker::FrontLeft]);
+        assert!(a.integer_sample(1, 0).is_none());
+        a.layout = ChannelLayout::mono();
+        assert!(a.integer_sample(1, 0).is_none());
+    }
+
+    #[test]
+    fn invalid_integer_geometry_and_precision_never_reach_analysis() {
+        let layout = ChannelLayout::mono();
+        for bits in [0, 33, u8::MAX] {
+            assert!(matches!(
+                IntegerPcm::try_new(0..1, &layout, bits, vec![0]),
+                Err(IntegerPcmError::Precision(_))
+            ));
+        }
+        for n in [-8_388_609, 8_388_608] {
+            assert!(matches!(
+                IntegerPcm::try_new(0..1, &layout, 24, vec![n]),
+                Err(IntegerPcmError::Sample(0))
+            ));
+        }
+        let stereo = ChannelLayout::stereo();
+        for span in [0..0, 0..1, 0..u64::MAX] {
+            assert!(matches!(
+                IntegerPcm::try_new(span, &stereo, 24, vec![0]),
+                Err(IntegerPcmError::Shape)
+            ));
+        }
+        assert!(IntegerPcm::try_new(0..1, &ChannelLayout::discrete(0), 16, Vec::new()).is_err());
+    }
+
     fn region(channels: AudioChannels) -> AudioRegion {
         AudioRegion {
             channels,
@@ -565,6 +636,7 @@ mod tests {
             samples: vec![0., 1., 0., 0., 0., 0., 0., -1.],
             gaps: std::iter::once(2..3).collect(),
             probe: Some(Arc::new(AudioProbe {
+                integer_pcm: None,
                 title: "Test",
                 fields: Vec::new(),
                 synthesis: None,
