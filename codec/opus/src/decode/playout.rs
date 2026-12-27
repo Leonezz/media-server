@@ -21,6 +21,12 @@ const SHORT_FADE: usize = OpusFrameDuration::Ms5.samples_48k() as usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LostDuration(u32);
 
+impl LostDuration {
+    pub const fn samples_48k(self) -> u32 {
+        self.0
+    }
+}
+
 impl TryFrom<u32> for LostDuration {
     type Error = DecodeError;
     fn try_from(samples: u32) -> Result<Self, Self::Error> {
@@ -85,7 +91,9 @@ pub struct PlayoutDecoder {
 impl PlayoutDecoder {
     pub fn new(head: &OpusHead) -> Result<Self, DecodeError> {
         let decoder = Decoder::new(head)?;
-        let history = vec![History::default(); decoder.streams.len()];
+        let history = (0..decoder.streams.len())
+            .map(|stream| History::for_stream(&decoder, stream))
+            .collect();
         Ok(Self { decoder, history })
     }
 
@@ -106,7 +114,7 @@ impl PlayoutDecoder {
             .missing
             .into_iter()
             .filter(|m| m.affects_output)
-            .map(PlayoutGap::from)
+            .map(PlayoutGap::from_missing)
             .collect();
         self.finish(streams, packet.blocks, packet.duration, gaps, cancelled)
     }
@@ -119,20 +127,23 @@ impl PlayoutDecoder {
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PlayoutPacket, DecodeError> {
         check(cancelled)?;
-        let n = duration.0 as usize;
+        let n = duration.samples_48k() as usize;
         let mut blocks = Vec::with_capacity(self.history.len());
         let mut gaps = Vec::new();
-        for stream in 0..self.history.len() {
+        for (stream, state) in self.history.iter().enumerate() {
             check(cancelled)?;
-            blocks.push(vec![0.; n * self.decoder.stream_width(stream)]);
-            if self.decoder.stream_outputs(stream, None).next().is_some() {
-                gaps.push(PlayoutGap {
-                    stream,
-                    samples: 0..n,
-                    source: GapSource::LostPacket,
-                    concealment: None,
-                });
+            if state.audible.is_empty() {
+                // Keep column indices stable without materializing unused silence.
+                blocks.push(Vec::new());
+                continue;
             }
+            blocks.push(vec![0.; n * self.decoder.stream_width(stream)]);
+            gaps.push(PlayoutGap {
+                stream,
+                samples: 0..n,
+                source: GapSource::LostPacket,
+                concealment: None,
+            });
         }
         self.finish(
             vec![Stream::default(); self.history.len()],
@@ -157,7 +168,7 @@ impl PlayoutDecoder {
         let mut pending = gaps.iter_mut().peekable();
         for (stream, (state, block)) in history.iter_mut().zip(&mut blocks).enumerate() {
             check(cancelled)?;
-            if self.decoder.stream_outputs(stream, None).next().is_none() {
+            if state.audible.is_empty() {
                 continue;
             }
             let width = self.decoder.stream_width(stream);
@@ -168,7 +179,8 @@ impl PlayoutDecoder {
                 state.record(&block[start..end], width);
                 start = gap.samples.end * width;
                 if matches!(gap.source, GapSource::ShortFrame { .. }) {
-                    *state = History::default();
+                    state.real.clear();
+                    state.repeat = None;
                 } else {
                     gap.concealment = state.fill(&mut block[end..start], width, gap.samples.start);
                 }
@@ -183,8 +195,8 @@ impl PlayoutDecoder {
     }
 }
 
-impl From<MissingFrame> for PlayoutGap {
-    fn from(frame: MissingFrame) -> Self {
+impl PlayoutGap {
+    fn from_missing(frame: MissingFrame) -> Self {
         let MissingFrame {
             stream,
             toc_offset,
@@ -211,8 +223,11 @@ impl From<MissingFrame> for PlayoutGap {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct History {
+    // Each elementary signal has at most two components. A silent
+    // projection column must not influence its audible sibling's pitch.
+    audible: Range<usize>,
     real: Vec<f32>,
     repeat: Option<Repeat>,
 }
@@ -225,6 +240,20 @@ struct Repeat {
 }
 
 impl History {
+    fn for_stream(decoder: &Decoder, stream: usize) -> Self {
+        let mut active = (0..decoder.stream_width(stream))
+            .filter(|&ch| decoder.stream_outputs(stream, Some(ch)).next().is_some());
+        let audible = match active.next() {
+            Some(first) => first..active.next().unwrap_or(first) + 1,
+            None => 0..0,
+        };
+        Self {
+            audible,
+            real: Vec::new(),
+            repeat: None,
+        }
+    }
+
     fn record(&mut self, real: &[f32], width: usize) {
         if real.is_empty() {
             return;
@@ -245,7 +274,7 @@ impl History {
         }
         let repeat = self
             .repeat
-            .get_or_insert_with(|| Repeat::estimate(&self.real, width));
+            .get_or_insert_with(|| Repeat::estimate(&self.real, width, self.audible.clone()));
         let count = (out.len() / width).min(repeat.limit - repeat.elapsed);
         if count == 0 {
             return None;
@@ -259,7 +288,7 @@ impl History {
                 let value = cycle[base + ch];
                 // A weak match may start far from the last real sample.
                 // Ease into this short fade over the first half millisecond.
-                let value = if repeat.limit == SHORT_FADE && at < BRIDGE {
+                let value = if repeat.limit <= SHORT_FADE && at < BRIDGE {
                     let last = cycle[cycle.len() - width + ch];
                     last + (value - last) * (at as f32 / BRIDGE as f32)
                 } else {
@@ -277,9 +306,9 @@ impl History {
 }
 
 impl Repeat {
-    // Compare up to 5 ms of both channels together. Coarse search and
+    // Compare up to 5 ms of the routed components together. Coarse search and
     // local refinement bound the work even for the longest loss burst.
-    fn estimate(signal: &[f32], width: usize) -> Self {
+    fn estimate(signal: &[f32], width: usize, audible: Range<usize>) -> Self {
         const STRIDE: usize = 4;
         const MIN_LAG: usize = OPUS_SAMPLE_RATE_HZ as usize / 1000;
         let frames = signal.len() / width;
@@ -289,7 +318,7 @@ impl Repeat {
             let mut energy = 0.;
             let mut cross = 0.;
             for i in (frames - window..frames).step_by(stride) {
-                for ch in 0..width {
+                for ch in audible.clone() {
                     let a = f64::from(signal[i * width + ch]);
                     let b = f64::from(signal[(i - lag) * width + ch]);
                     energy += a * a + b * b;
@@ -318,7 +347,10 @@ impl Repeat {
         let (period, limit) = if best >= 0.6 {
             (period, MAX_CONCEALMENT)
         } else {
-            (frames.min(QUANTUM), SHORT_FADE)
+            // Do not loop a weakly matched transient at half gain. The
+            // final sample in this single pass is always attenuated to zero.
+            let tail = frames.min(SHORT_FADE);
+            (tail, tail)
         };
         Self {
             period,
@@ -339,7 +371,7 @@ mod tests {
             let phase = (i % PERIOD) as f32 * std::f32::consts::TAU / PERIOD as f32;
             [0.5 * phase.sin(), 0.25 * phase.cos()]
         };
-        let mut whole = History::default();
+        let mut whole = History::for_stream(&Decoder::new(&OpusHead::stereo_48k(0)).unwrap(), 0);
         whole.record(&(0..HISTORY * 2).flat_map(tone).collect::<Vec<_>>(), 2);
         assert_eq!(whole.real.len(), HISTORY * 2);
         let mut pieces = whole.clone();
@@ -364,8 +396,51 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_projection_column_cannot_select_the_audible_period() {
+        use crate::head::{AmbisonicsLayout, OpusChannelMapping};
+        use std::num::NonZeroU8;
+        let mut head = OpusHead::stereo_48k(0);
+        head.output_channel_count = NonZeroU8::new(4).unwrap();
+        for active in [0, 1] {
+            let mut weights = vec![0; 8];
+            weights[4 * active] = 16384;
+            head.channel_mapping = OpusChannelMapping::Family3ProjectionAmbisonics {
+                layout: AmbisonicsLayout {
+                    order: 1,
+                    non_diegetic_stereo: false,
+                },
+                stream_count: NonZeroU8::new(1).unwrap(),
+                coupled_count: 1,
+                demixing_matrix_q15: weights,
+            };
+            let mut decoder = PlayoutDecoder::new(&head).unwrap();
+            let real = (0..HISTORY)
+                .flat_map(|i| {
+                    let mut row = [((i % 100) as f32 - 50.) / 50.; 2];
+                    row[active] = 0.02 * ((i % 160) as f32 * std::f32::consts::TAU / 160.).sin();
+                    row
+                })
+                .collect::<Vec<_>>();
+            decoder.history[0].record(&real, 2);
+            let lost = decoder
+                .lost(LostDuration::try_from(960).unwrap(), &mut || false)
+                .unwrap();
+            let repaired = lost.gaps[0].concealment.as_ref().unwrap();
+            assert_eq!(repaired.period, 160);
+            assert_eq!(repaired.samples, 0..960);
+            assert!(
+                lost.samples
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|row| row[1..] == [0.; 3])
+            );
+        }
+    }
+
+    #[test]
     fn weak_correlation_bridges_from_real_pcm_and_times_out_early() {
-        let mut history = History::default();
+        let mut history = History::for_stream(&Decoder::new(&OpusHead::mono_48k(0)).unwrap(), 0);
         let mut real = [0.; HISTORY];
         real[HISTORY - 1] = 0.6;
         history.record(&real, 1);
@@ -373,7 +448,12 @@ mod tests {
         assert_eq!(history.fill(&mut out, 1, 0).unwrap().samples, 0..SHORT_FADE);
         assert_eq!(out[0], 0.6);
         assert!(out[1] < out[0] && out[1] > 0.);
-        assert!(out[SHORT_FADE - 1..].iter().all(|&v| v == 0.));
+        assert!(out[BRIDGE..].iter().all(|&v| v == 0.));
+        history.record(&real[HISTORY - QUANTUM..], 1);
+        let mut short = [0.; SHORT_FADE];
+        let fade = history.fill(&mut short, 1, 0).unwrap();
+        assert_eq!(fade.samples, 0..QUANTUM);
+        assert!(short[BRIDGE..].iter().all(|&v| v == 0.));
         assert!(history.fill(&mut out, 1, 0).is_none());
     }
 }

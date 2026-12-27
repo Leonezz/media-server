@@ -15,6 +15,12 @@ const NARROW: &[u8] = &[
     0, 0x83, 0xca, 0xbc, 0xc3, 0xe9, 0x95, 0xda, 0xd5, 0xa3, 0xd8, 0x4d, 0x48,
 ];
 
+// Independent medium-band 10 ms stereo SILK packet, TOC included.
+pub(super) const MB10_STEREO: &[u8] = &[
+    0x24, 0xa7, 0x8c, 0x58, 0x68, 0x2a, 0x85, 0xe1, 0xc5, 0xa6, 0x95, 0xe4, 0x8f, 0x9a, 0xb5, 0xfd,
+    0xc9, 0xcd, 0x68, 0x68, 0xbd, 0x06, 0xbe, 0xcb, 0x4e, 0xfb, 0x7b, 0x3d, 0x35,
+];
+
 fn mono() -> Decoder {
     Decoder::new(&OpusHead::mono_48k(0)).unwrap()
 }
@@ -174,6 +180,73 @@ fn an_empty_middle_frame_keeps_both_real_neighbors_and_the_inspection_unchanged(
             .parsed
             .unwrap(),
         regular.decode(bytes).unwrap()
+    );
+}
+
+#[test]
+fn explicit_loss_and_framed_absence_share_one_budget_until_real_audio_resumes() {
+    let input = Bytes::from_static(NARROW);
+    for (warmup, budget) in [(1, 240), (2, 2880)] {
+        let mut decoder = player();
+        for _ in 0..warmup {
+            decoder.decode(input.clone(), &mut || false).unwrap();
+        }
+        let start = LostDuration::try_from(budget - 120).unwrap();
+        assert_eq!(start.samples_48k(), budget - 120);
+        let lost = decoder.lost(start, &mut || false).unwrap();
+        assert_eq!(
+            lost.gaps[0].concealment.as_ref().unwrap().samples.len(),
+            start.samples_48k() as usize
+        );
+        // Two adjacent empty SILK frames. Only the first 2.5 ms can still be filled.
+        let empty = decoder
+            .decode(Bytes::from_static(&[1]), &mut || false)
+            .unwrap();
+        assert_eq!(empty.gaps.len(), 2);
+        assert_eq!(empty.gaps[0].concealment.as_ref().unwrap().samples, 0..120);
+        assert_eq!(empty.gaps[1].samples, 480..960);
+        assert!(empty.gaps[1].concealment.is_none());
+        assert!(empty.samples[120..].iter().all(|&x| x == 0.));
+        let after = decoder.lost(start, &mut || false).unwrap();
+        assert!(after.gaps[0].concealment.is_none());
+        assert!(after.samples.iter().all(|&x| x == 0.));
+        let fresh = decoder.decode(input.clone(), &mut || false).unwrap();
+        assert_eq!(
+            fresh.samples,
+            mono().decode_pcm(input.clone()).unwrap().samples
+        );
+        let renewed = decoder.lost(start, &mut || false).unwrap();
+        assert!(renewed.gaps[0].concealment.is_some());
+    }
+}
+
+#[test]
+fn a_short_frame_breaks_the_burst_until_the_next_coded_signal() {
+    let mut decoder = player();
+    decoder
+        .decode(Bytes::from_static(NARROW), &mut || false)
+        .unwrap();
+    let mixed = decoder
+        .decode(Bytes::from_static(&[3, 0x83, 0, 1, 0xab]), &mut || false)
+        .unwrap();
+    assert!(mixed.gaps[0].concealment.is_some());
+    assert_eq!(
+        mixed.gaps[1].source,
+        GapSource::ShortFrame {
+            toc_offset: 0,
+            index: 1,
+            byte_offset: 4
+        }
+    );
+    assert!(mixed.gaps[1..].iter().all(|g| g.concealment.is_none()));
+    let mut bytes = vec![3, 0x83, 1, (NARROW.len() - 1) as u8, 0xab];
+    bytes.extend_from_slice(&NARROW[1..]);
+    let mixed = decoder.decode(bytes.into(), &mut || false).unwrap();
+    assert_eq!(mixed.gaps.len(), 2);
+    assert!(mixed.gaps[0].concealment.is_none());
+    assert_eq!(
+        mixed.gaps[1].concealment.as_ref().unwrap().samples.start,
+        960
     );
 }
 
@@ -403,6 +476,77 @@ fn concealed_components_are_projected_once_and_healthy_channels_do_not_change() 
                 }
             }
         }
+    }
+}
+
+#[test]
+fn routed_stereo_columns_survive_projection_and_mid_mix_cancellation() {
+    let head = mapped(OpusChannelMapping::Family3ProjectionAmbisonics {
+        layout: AmbisonicsLayout {
+            order: 1,
+            non_diegetic_stereo: false,
+        },
+        stream_count: NonZeroU8::new(2).unwrap(),
+        coupled_count: 1,
+        // The second (uncoupled) stream is inaudible.
+        demixing_matrix_q15: vec![16384, 0, -16384, 8192, 0, 16384, 16384, 8192, 0, 0, 0, 0],
+    });
+    let mut packet = vec![MB10_STEREO[0], (MB10_STEREO.len() - 1) as u8];
+    packet.extend_from_slice(&MB10_STEREO[1..]);
+    packet.push(NARROW[0]);
+    let packet = Bytes::from(packet);
+    let initial = Decoder::new(&head)
+        .unwrap()
+        .decode_pcm(packet.clone())
+        .unwrap();
+    let seeded = || {
+        let mut d = PlayoutDecoder::new(&head).unwrap();
+        let mixed = d.decode(packet.clone(), &mut || false).unwrap();
+        assert!(mixed.gaps.is_empty());
+        assert_eq!(mixed.samples, initial.samples);
+        assert!(
+            mixed
+                .samples
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|row| row[0] != row[1])
+        );
+        d
+    };
+    let mut calls = 0;
+    let duration = LostDuration::try_from(480).unwrap();
+    let expected = seeded()
+        .lost(duration, &mut || {
+            calls += 1;
+            false
+        })
+        .unwrap();
+    assert_eq!(expected.gaps.len(), 1);
+    assert_eq!(expected.gaps[0].stream, 0);
+    assert!(
+        expected
+            .samples
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|row| row[0] != row[1])
+    );
+    // Abort at every cancellation point, including after the first
+    // signal was filled and between projection columns.
+    for stop in 1..=calls {
+        let mut d = seeded();
+        let mut at = 0;
+        assert!(matches!(
+            d.lost(duration, &mut || {
+                at += 1;
+                at == stop
+            }),
+            Err(DecodeError::Cancelled)
+        ));
+        let actual = d.lost(duration, &mut || false).unwrap();
+        assert_eq!(actual.samples, expected.samples);
+        assert_eq!(actual.gaps, expected.gaps);
     }
 }
 
