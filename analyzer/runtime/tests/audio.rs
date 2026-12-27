@@ -731,6 +731,75 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
 }
 
 #[test]
+fn an_empty_unit_prefix_preserves_its_typed_verdict_and_diagnostics() {
+    use analyzer_core::{DecodeState, InspectMessage, format_view_text};
+    use wire_codec::{NodeId, NodeStatus, SyntaxDiagnostic};
+    let s = open(MOVIE);
+    let id = track(&s, 3)[2];
+    let unit = s.sub_unit(s.frame(id).unwrap().sub_units[0]).unwrap();
+    let stack = s.resolve_lineage(EntityAnchor::Frame(id));
+    let initial = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+    let region = initial.region_for_unit(&s, unit.id).unwrap();
+    let read = playback().unit_inspector(&s, unit.id).unwrap();
+    let mut detail = read(&s, unit, None, &mut || false).unwrap();
+    let field = initial.tree.get(region.branch).unwrap();
+    let branch = detail
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.parent == Some(NodeId(0)) && n.desc == field.desc)
+        .unwrap()
+        .id;
+    detail.tree.clear_children(branch).unwrap();
+    let wrapper = &mut detail.tree.nodes[branch.index()];
+    wrapper.value = wire_codec::SyntaxValue::Group;
+    // An empty successful page cannot displace richer record syntax.
+    assert!(initial.with_unit_page(&s, region, detail.clone()).is_err());
+    let mut budget = detail.clone();
+    budget.tree.output_budget_exhausted = true;
+    let limited = initial.with_unit_page(&s, region, budget).unwrap();
+    assert_eq!(limited.inspection_summary().decode, DecodeState::Ok);
+    assert!(limited.tree.output_budget_exhausted);
+
+    let unsupported = InspectMessage::Unsupported {
+        summary: "test tool".into(),
+        cause: yams_diagnostics::reason!("test.audio_tool"),
+    };
+    detail.error_message = Some(unsupported.clone());
+    let unlocated = initial.with_unit_page(&s, region, detail.clone()).unwrap();
+    assert_eq!(unlocated.unit_error(unit.id), Some(&unsupported));
+    assert!(format_view_text(&unlocated).contains("does not support"));
+    detail.tree.nodes[branch.index()].status = NodeStatus::Invalid;
+    let span = detail.tree.nodes[branch.index()].span;
+    detail
+        .tree
+        .diagnostics
+        .push(SyntaxDiagnostic::error(branch, span, "test tool".into()));
+    let expanded = initial.with_unit_page(&s, region, detail.clone()).unwrap();
+    assert_eq!(expanded.unit_error(unit.id), Some(&unsupported));
+    assert_eq!(
+        expanded.inspection_summary().decode,
+        DecodeState::Unsupported
+    );
+    assert!(
+        expanded
+            .tree
+            .diagnostics
+            .iter()
+            .any(|d| d.node_id == region.branch && d.span == span.shifted_bytes(region.start))
+    );
+    let text = format_view_text(&expanded);
+    assert!(
+        text.contains("does not support") && !text.contains("parse error"),
+        "{text}"
+    );
+    detail.error_message = Some(InspectMessage::Invalid("bad field".into()));
+    let invalid = initial.with_unit_page(&s, region, detail).unwrap();
+    assert_eq!(invalid.inspection_summary().decode, DecodeState::Failed);
+    assert!(format_view_text(&invalid).contains("parse error"));
+}
+
+#[test]
 fn contextual_audio_syntax_expands_in_place_and_keeps_coordinates_separate() {
     let s = open(MOVIE);
     for source_id in [1, 2, 3] {

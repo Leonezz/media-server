@@ -444,12 +444,15 @@ impl BitstreamView {
         // otherwise valid parent should fall back to its nested failure.
         let err_msg = match (damage, err_msg) {
             (None, None) => coverage
+                .filter(|summary| summary.decode == analyzer_core::DecodeState::Failed)
                 .and_then(|summary| summary.coverage.failed_child)
                 .and_then(|failure| child_error(&view.tree, failure)),
             (_, reported) => reported,
         };
         // The error banner already reports a failed nested parse.
-        let ranges = coverage.filter(|s| s.coverage.has_unexpanded_data());
+        let ranges = coverage.filter(|s| {
+            s.decode == analyzer_core::DecodeState::Unsupported || s.coverage.has_unexpanded_data()
+        });
         let partial_msg = ranges.map(|summary| {
             let entries = summary.coverage.omitted_entries;
             if summary.decode == analyzer_core::DecodeState::Unsupported {

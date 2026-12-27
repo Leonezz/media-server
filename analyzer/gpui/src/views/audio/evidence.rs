@@ -359,7 +359,7 @@ impl Evidence {
         }
         if let Some(window) = &self.window {
             use super::waveform::pcm_level;
-            let value = pcm_level(window.current.value as f32);
+            let value = pcm_level(window.current.value);
             let current = match window.kind {
                 AudioWindowKind::OverlapAdd => t!("audio_window_current", value = value),
                 AudioWindowKind::TimeScaling => t!("audio_window_original", value = value),
@@ -375,7 +375,7 @@ impl Evidence {
             );
             summary = match &window.previous {
                 Some(term) => {
-                    let value = pcm_level(term.value as f32);
+                    let value = pcm_level(term.value);
                     let previous = match window.kind {
                         AudioWindowKind::OverlapAdd => t!("audio_window_previous", value = value),
                         AudioWindowKind::TimeScaling => t!("audio_window_delayed", value = value),

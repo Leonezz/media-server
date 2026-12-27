@@ -257,7 +257,15 @@ impl InspectView {
                     .map(|node| node.id),
             );
         }
-        if roots.is_empty() {
+        // A failure or a budget limit can precede the first child.
+        // Preserve the matching wrapper's own diagnostics and typed cause.
+        if roots.is_empty()
+            && branch.status == wire_codec::NodeStatus::Ok
+            && detail.error_message.is_none()
+            && !source.output_budget_exhausted
+            && !source.omitted_child_failure
+            && !source.diagnostics.iter().any(|d| d.node_id == branch.id)
+        {
             return Err(ExpansionError::NoMatch);
         }
         let mut next = self.clone();

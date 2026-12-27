@@ -106,7 +106,7 @@ impl SyntaxTree {
             }
         });
         self.diagnostics.retain_mut(|d| {
-            if d.node_id != parent
+            if (d.node_id != parent || d.is_budget_notice())
                 && let Some(id) = ids[d.node_id.index()]
             {
                 d.node_id = id;
@@ -682,6 +682,9 @@ mod tests {
             assert_eq!(d.span.start, tree.nodes[0].span.end);
             assert_eq!(d.span.end, d.span.start);
         }
+        tree.clear_children(NodeId(0)).unwrap();
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert!(tree.diagnostics[0].is_budget_notice());
     }
 
     #[test]

@@ -36,7 +36,8 @@ const MAX_FIELDS: usize = 12;
 const MAX_SERIES: usize = 4;
 
 // A tiny measured signal must not read as digital silence.
-fn pcm_level(value: f32) -> String {
+fn pcm_level(value: impl Into<f64>) -> String {
+    let value = value.into();
     if value != 0. && value.abs() < 0.000001 {
         format!("{value:+.5e}")
     } else {
@@ -554,9 +555,9 @@ impl Audio {
             }
             if let Some(window) = &evidence.window {
                 let (current, previous) = window_labels(window.kind);
-                rows.push(format!("{current} {}", pcm_level(window.current.value as f32)).into());
+                rows.push(format!("{current} {}", pcm_level(window.current.value)).into());
                 rows.push(match &window.previous {
-                    Some(term) => format!("{previous} {}", pcm_level(term.value as f32)).into(),
+                    Some(term) => format!("{previous} {}", pcm_level(term.value)).into(),
                     None => Line::styled("No previous window", DIM),
                 });
             }
@@ -642,10 +643,13 @@ impl<'a> Evidence<'a> {
                     region.fields.len() > MAX_FIELDS || region.series.len() > MAX_SERIES;
                 evidence.regions.push(region);
                 if !evidence.window.as_ref().is_some_and(|w| {
-                    region
-                        .sources
-                        .iter()
-                        .all(|src| w.current.sources.iter().any(|part| part.covers(src)))
+                    region.sources.iter().all(|src| {
+                        w.current
+                            .sources
+                            .iter()
+                            .chain(w.previous.iter().flat_map(|p| p.sources.iter()))
+                            .any(|part| part.covers(src))
+                    })
                 }) {
                     evidence.push(&region.sources, "Region");
                 }

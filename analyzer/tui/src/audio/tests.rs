@@ -173,6 +173,7 @@ fn real_aac_uses_independent_channel_sample_and_fft_axes() {
 fn gaps_retain_frame_origins_without_a_fake_zero_or_sample_regions() {
     assert_eq!(pcm_level(0.), "+0.0000000");
     assert_eq!(pcm_level(-1e-9), "-1.00000e-9");
+    assert_eq!(pcm_level(-1e-60_f64), "-1.00000e-60");
     let (mut engine, mut result) = aac();
     let mut ui = Audio::default();
     let pcm = DecodedAudioChunk {
@@ -286,6 +287,14 @@ fn time_scaling_distinguishes_delayed_pcm_from_an_overlap_tail() {
     let evidence = Evidence::new(&view);
     assert_eq!(evidence.origins[0].kind, "Original PCM");
     assert_eq!(evidence.origins[1].kind, "Delayed PCM");
+    for original in &evidence.origins[..3] {
+        assert!(
+            !evidence
+                .origins
+                .iter()
+                .any(|other| other.kind == "Region" && other.origin == original.origin)
+        );
+    }
     assert_eq!(evidence.origins[2].origin.bits, 931..1184);
     assert_eq!(evidence.origins[2].origin.frame_id, FrameId(1));
 }
