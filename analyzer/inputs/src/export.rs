@@ -9,6 +9,15 @@ use crate::{
 };
 
 impl ClipExporter for SessionIndex {
+    fn supports_keyframe_alignment(&self) -> bool {
+        // A bare VVC/AV2 key marks the first coded NAL/OBU. Rewinding to
+        // that unit would omit its delimiter and preceding parameters.
+        !matches!(
+            self.format,
+            crate::formats::VVC_ANNEX_B | crate::formats::AV2_OBU
+        )
+    }
+
     fn capability(&self, session: &AnalysisSession) -> ExportCapability {
         use ExportCapability::*;
         match (session.origin, session.format) {

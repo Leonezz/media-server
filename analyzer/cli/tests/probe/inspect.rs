@@ -1,13 +1,15 @@
 use super::*;
 
 #[test]
-fn vvc_and_av2_expose_source_fields_without_claiming_preview_or_pictures() {
-    for (file, codec, count, units, record, field, value, bits, document) in [
+fn vvc_and_av2_expose_source_fields_and_picture_boundaries_without_claiming_preview() {
+    for (file, codec, count, units, samples, displays, record, field, value, bits, document) in [
         (
             "../inputs/tests/vtm.vvc",
             "vvc",
             13,
             13,
+            3,
+            0,
             "1",
             "sps_pic_width_max_in_luma_samples",
             128,
@@ -19,6 +21,8 @@ fn vvc_and_av2_expose_source_fields_without_claiming_preview_or_pictures() {
             "av2",
             2,
             7,
+            2,
+            3,
             "0",
             "max_frame_width_minus_1",
             127,
@@ -30,10 +34,15 @@ fn vvc_and_av2_expose_source_fields_without_claiming_preview_or_pictures() {
         let data = &info["data"];
         assert_eq!(data["counts"]["records"], count);
         assert_eq!(data["counts"]["units"], units);
-        assert_eq!(data["counts"]["pictures"], 0);
-        assert_eq!(data["counts"]["displays"], 0);
+        assert_eq!(data["counts"]["pictures"], 3);
+        assert_eq!(data["counts"]["displays"], displays);
         assert_eq!(data["tracks"][0]["codec"], codec);
-        assert_eq!(data["tracks"][0]["indexed_samples"], 0);
+        assert_eq!(data["tracks"][0]["indexed_samples"], samples);
+        assert_eq!(data["tracks"][0]["presentation_index"], true);
+        assert_eq!(data["tracks"][0]["width"], 128);
+        assert_eq!(data["tracks"][0]["height"], 96);
+        assert_eq!(data["clocks"]["pts"], codec == "av2");
+        assert_eq!(data["clocks"]["dts"], false);
         let caps = report(&["capabilities", file, "--codec", codec, "--record", record]);
         let track = &caps["data"]["tracks"][0];
         assert_eq!(track["capabilities"]["syntax_inspectable"], true);
@@ -46,7 +55,12 @@ fn vvc_and_av2_expose_source_fields_without_claiming_preview_or_pictures() {
                 "not_built"
             }
         );
-        assert_eq!(caps["data"]["record"]["decode"], "not_applicable");
+        if codec == "vvc" {
+            // The selected record is an SPS, not a picture.
+            assert_eq!(caps["data"]["record"]["decode"], "not_applicable");
+        } else {
+            assert_eq!(caps["data"]["record"]["decode"], track["decode"]);
+        }
         let inspect = report(&[
             "inspect",
             file,
@@ -73,6 +87,183 @@ fn vvc_and_av2_expose_source_fields_without_claiming_preview_or_pictures() {
                 .iter()
                 .any(|s| s["document"] == document)
         );
+    }
+}
+
+#[test]
+fn av2_ivf_record_clock_is_not_a_frame_or_display_clock() {
+    let file = "../inputs/tests/svt-av2.ivf";
+    let rows = |kind| report(&["query", kind, file, "--record", "1"])["data"]["rows"].clone();
+    let pictures = rows("pictures");
+    assert_eq!(pictures.as_array().unwrap().len(), 2);
+    assert_eq!(pictures[0]["unit_ids"], json!([4]));
+    assert_eq!(pictures[1]["unit_ids"], json!([6]));
+    assert_eq!(pictures[0]["output"], "implicit");
+    assert_eq!(pictures[1]["output"], "immediate");
+    assert_eq!(pictures[0]["display"], 2);
+    assert_eq!(pictures[1]["display"], 1);
+    let displays = rows("displays");
+    assert_eq!(displays.as_array().unwrap().len(), 2);
+    for (index, picture) in [2, 1].into_iter().enumerate() {
+        let event = &displays[index];
+        assert_eq!(event["display"], index + 1);
+        assert_eq!(event["picture"], picture);
+        assert_eq!(event["action"], pictures[1]["action"]);
+        assert_eq!(event["record"], 1);
+        assert_eq!(event["origin_record"], 1);
+        assert!(event["pts_us"].is_null());
+    }
+    assert_ne!(pictures[0]["action"], pictures[1]["action"]);
+    let timing = rows("timing");
+    assert_eq!(timing[0]["clock"]["ticks"], 1);
+    assert!(timing[0]["dts_us"].is_null());
+    let timed = report(&["query", "displays", file, "--from", "0s"]);
+    assert_eq!(timed["data"]["rows"], json!([]));
+    let vvc = report(&[
+        "query",
+        "pictures",
+        "../inputs/tests/vtm.vvc",
+        "--record",
+        "5",
+    ]);
+    assert_eq!(vvc["data"]["rows"][0]["output"], "unknown");
+    let text = probe(&["inspect", file, "--record", "1"], 0);
+    let immediate = "Display #1 · trigger record #1 · picture #2";
+    let implicit = "Display #2 · trigger record #1 · picture #1";
+    assert_eq!(text.matches(immediate).count(), 1, "{text}");
+    assert_eq!(text.matches(implicit).count(), 1, "{text}");
+    assert!(text.find(immediate) < text.find(implicit));
+    assert!(!text.contains("Implicit output pending"), "{text}");
+    assert!(!text.contains("Hidden picture"), "{text}");
+    for (selector, id, expected, other) in [
+        ("--picture", "1", implicit, immediate),
+        ("--picture", "2", immediate, implicit),
+        ("--display", "1", immediate, implicit),
+        ("--display", "2", implicit, immediate),
+    ] {
+        let text = probe(&["inspect", file, selector, id], 0);
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains(other), "{text}");
+        assert!(!text.contains("Implicit output pending"), "{text}");
+    }
+    probe(&["video", "frame", file, "--picture", "1"], 4);
+    probe(&["video", "frame", file, "--display", "2"], 4);
+    let text = probe(&["inspect", "../inputs/tests/vtm.vvc", "--record", "5"], 0);
+    assert!(
+        text.contains("Display unconfirmed for picture #0"),
+        "{text}"
+    );
+    // Inspecting a picture selects its own OBU. Both display events
+    // select the OBU that triggered output, while keeping distinct IDs.
+    for (selector, id, unit) in [
+        ("--picture", "1", 4),
+        ("--picture", "2", 6),
+        ("--display", "1", 6),
+        ("--display", "2", 6),
+    ] {
+        let selected = report(&[
+            "inspect", file, selector, id, "--layer", "unit", "--limit", "1",
+        ]);
+        let layers = selected["data"]["layers"].as_array().unwrap();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0]["unit_id"], unit);
+        assert_eq!(
+            selected["selection"][&selector[2..]],
+            id.parse::<u32>().unwrap()
+        );
+    }
+}
+
+#[test]
+fn av2_implicit_output_needs_a_trigger_and_keeps_its_original_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("source.av2");
+    let path = raw.to_str().unwrap();
+    let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+    // First two complete temporal units, with order hints 0 and 2.
+    std::fs::write(&raw, [&ivf[44..286], &ivf[298..530]].concat()).unwrap();
+    let pictures = report(&["query", "pictures", path, "--record", "4"]);
+    assert_eq!(pictures["data"]["rows"][0]["output"], "implicit");
+    assert!(pictures["data"]["rows"][0]["display"].is_null());
+    let pending = probe(&["inspect", path, "--picture", "1"], 0);
+    assert!(
+        pending.contains("Implicit output pending for picture #1"),
+        "{pending}"
+    );
+    // The order-hint-1 picture triggers itself and then the waiting picture.
+    std::fs::write(&raw, [&ivf[44..286], &ivf[298..]].concat()).unwrap();
+    let pictures = report(&["query", "pictures", path, "--record", "4"]);
+    assert_eq!(pictures["data"]["rows"][0]["display"], 2);
+    let at_origin = report(&["query", "displays", path, "--record", "4"]);
+    assert_eq!(at_origin["data"]["rows"], json!([]));
+    let displays = report(&["query", "displays", path, "--record", "6"]);
+    let events = displays["data"]["rows"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["display"], 2);
+    assert_eq!(events[1]["picture"], 1);
+    assert_eq!(events[1]["record"], 6);
+    assert_eq!(events[1]["origin_record"], 4);
+    assert_eq!(events[1]["action"], events[0]["action"]);
+    assert!(events[1]["pts_us"].is_null());
+    let text = probe(&["inspect", path, "--display", "2"], 0);
+    assert!(
+        text.contains("Display #2 · trigger record #6 · picture #1 from record #4"),
+        "{text}"
+    );
+}
+
+#[test]
+fn av2_pending_picture_can_trigger_earlier_displays() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("overwritten.av2");
+    let path = raw.to_str().unwrap();
+    let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+    let mut bytes = ivf[44..286].to_vec();
+    // Regular intra-only TUs with implicit output. Order hint / refresh
+    // slot pairs 2/4, 3/5, 6/4 cause both earlier pictures to be released.
+    for prefix in [0xe40b07cb_u32, 0xe40f47cb, 0xe41b07cb] {
+        bytes.extend_from_slice(&[1, 8, 5, 0x1c]);
+        bytes.extend_from_slice(&prefix.to_be_bytes());
+    }
+    std::fs::write(&raw, bytes).unwrap();
+    let pending = "Implicit output pending for picture #3 from record #8";
+    let picture = probe(&["inspect", path, "--picture", "3"], 0);
+    assert!(picture.contains(pending), "{picture}");
+    assert!(!picture.contains("Display #"), "{picture}");
+    let record = probe(&["inspect", path, "--record", "8"], 0);
+    assert!(record.contains(pending), "{record}");
+    for id in [1, 2] {
+        let display = format!("Display #{id} · trigger record #8 · picture #{id}");
+        assert_eq!(record.matches(&display).count(), 1, "{record}");
+    }
+}
+
+#[test]
+fn vvc_and_av2_extract_exact_physical_ranges_even_after_a_keyframe() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("source.av2");
+    let ivf = std::fs::read("../inputs/tests/svt-av2.ivf").unwrap();
+    std::fs::write(&raw, [&ivf[44..286], &ivf[298..]].concat()).unwrap();
+    for (source, records, start, expected, name) in [
+        ("../inputs/tests/vtm.vvc", "7..10", 7, 364..462, "cut.vvc"),
+        (raw.to_str().unwrap(), "3..5", 3, 242..474, "cut.av2"),
+    ] {
+        let output = dir.path().join(name);
+        let path = output.to_str().unwrap();
+        let result = report(&["extract", source, "--records", records, "-o", path]);
+        assert_eq!(result["data"]["snapped"], false);
+        assert_eq!(result["data"]["output"]["start"], start);
+        assert_eq!(result["data"]["config_count"], 0);
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            &std::fs::read(source).unwrap()[expected]
+        );
+        let cut = report(&["info", path]);
+        assert_eq!(
+            cut["data"]["counts"]["records"],
+            result["data"]["output"]["records"]
+        );
+        assert_eq!(cut["data"]["counts"]["pictures"], 0);
     }
 }
 

@@ -41,6 +41,7 @@ pub struct Mp4Description {
 pub(super) enum Local {
     ProRes,
     Eac3(Arc<Eac3Config>),
+    Av2(Arc<super::av2::Description>),
 }
 
 impl Mp4Description {
@@ -52,7 +53,15 @@ impl Mp4Description {
     pub fn eac3_config(&self) -> Option<&Eac3Config> {
         match self.local.as_ref()? {
             Local::Eac3(config) => Some(config),
-            Local::ProRes => None,
+            Local::ProRes | Local::Av2(_) => None,
+        }
+    }
+
+    /// Bounded initialization data for this exact sample description.
+    pub(crate) fn av2_config(&self) -> Option<&mp4_formats::boxes::Av2CodecConfiguration> {
+        match self.local.as_ref()? {
+            Local::Av2(desc) => Some(&desc.config),
+            _ => None,
         }
     }
 }
@@ -61,7 +70,9 @@ pub(super) fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> Cod
     match codec {
         Mp4TrackCodec::H264 => video.identify(VideoCodecCommon::AVC),
         Mp4TrackCodec::Hevc => video.identify(VideoCodecCommon::HEVC),
+        Mp4TrackCodec::Vvc => video.identify(VideoCodecCommon::VVC),
         Mp4TrackCodec::Av1 => video.identify(VideoCodecCommon::AV1),
+        Mp4TrackCodec::Av2 => video.identify(VideoCodecCommon::AV2),
         Mp4TrackCodec::Vp8 => video.identify(VideoCodecCommon::VP8),
         Mp4TrackCodec::Vp9 => video.identify(VideoCodecCommon::VP9),
         Mp4TrackCodec::Aac => super::audio_codec(AudioCodecCommon::AAC),
@@ -97,8 +108,9 @@ pub(super) enum LocalDescriptionError {
     Dec3,
     #[error("E-AC-3 sample rates disagree")]
     Rate { entry_hz: u32, dec3_hz: u32 },
-    #[error("Invalid ProRes visual sample entry")]
-    ProRes {
+    #[error("Invalid visual sample entry")]
+    Visual {
+        codec: &'static str,
         width: u16,
         height: u16,
         frame_count: u16,
@@ -121,12 +133,14 @@ impl Diagnostic for LocalDescriptionError {
                     None => reason.field("missing", true),
                 }
             }
-            Self::ProRes {
+            Self::Visual {
+                codec,
                 width,
                 height,
                 frame_count,
             } => reason!(
-                "mp4.prores_entry",
+                "mp4.visual_entry",
+                codec = *codec,
                 width = *width,
                 height = *height,
                 frame_count = *frame_count
@@ -160,20 +174,22 @@ fn eac3(
     Ok(Local::Eac3(Arc::new(config)))
 }
 
-fn prores(
+fn check_visual(
     handler: Option<HandlerType>,
     visual: &mp4_formats::boxes::VisualSampleEntryHeader,
-) -> Result<Local, LocalDescriptionError> {
+    codec: &'static str,
+) -> Result<(), LocalDescriptionError> {
     check_handler(handler, HandlerType::Video)?;
     let (width, height, frame_count) = (visual.width, visual.height, visual.frame_count);
     if width == 0 || height == 0 || frame_count != 1 {
-        return Err(LocalDescriptionError::ProRes {
+        return Err(LocalDescriptionError::Visual {
+            codec,
             width,
             height,
             frame_count,
         });
     }
-    Ok(Local::ProRes)
+    Ok(())
 }
 
 pub(super) fn classify(
@@ -188,6 +204,8 @@ pub(super) fn classify(
     let codec = match (entry, decoded) {
         (Some(SampleEntry::Eac3 { .. }), _) => codecs::EAC3,
         (Some(SampleEntry::ProRes { .. }), _) => codecs::PRORES,
+        (Some(SampleEntry::Vvc { .. }), _) => codecs::VVC,
+        (Some(SampleEntry::Av2 { .. }), _) => codecs::AV2,
         (_, Some(DecodedTrackConfig::Video { codec, .. })) => video.identify(*codec),
         (_, Some(DecodedTrackConfig::Audio { codec, .. })) => super::audio_codec(*codec),
         (_, Some(DecodedTrackConfig::MpegAudio { .. })) => {
@@ -199,7 +217,7 @@ pub(super) fn classify(
         _ if matches!(failure, Some(Mp4AdapterError::NonLocalData { .. })) => Status::NonLocal,
         _ if extent.error.is_some() => Status::Invalid,
         Some(SampleEntry::Encrypted { .. }) => Status::Encrypted,
-        Some(SampleEntry::Unknown { .. }) => Status::Unsupported,
+        Some(SampleEntry::Unknown { .. } | SampleEntry::Vvc { .. }) => Status::Unsupported,
         // File-only decoders also need every essential transformation.
         _ if matches!(
             failure,
@@ -215,12 +233,26 @@ pub(super) fn classify(
             );
         }
         Some(SampleEntry::ProRes { visual, .. }) => {
-            let result = prores(handler, visual);
+            let result = check_visual(handler, visual, "ProRes").map(|()| Local::ProRes);
             if result.is_ok() && video.get(&codec).is_none() {
                 Status::Unsupported
             } else {
                 return (codec, Admission::File(result));
             }
+        }
+        Some(SampleEntry::Av2 {
+            visual,
+            config,
+            pixi,
+            ..
+        }) if video.get(&codec).is_some() => {
+            let result = check_visual(handler, visual, "AV2").map(|()| {
+                Local::Av2(Arc::new(super::av2::Description {
+                    config: config.clone(),
+                    pixi: pixi.clone(),
+                }))
+            });
+            return (codec, Admission::File(result));
         }
         _ if decoded.is_some() => Status::Supported,
         _ if matches!(
@@ -244,6 +276,8 @@ pub(super) fn color(entry: &SampleEntry) -> Option<VideoColor> {
         SampleEntry::ProRes { visual_ext, .. }
         | SampleEntry::Avc { visual_ext, .. }
         | SampleEntry::Hevc { visual_ext, .. }
+        | SampleEntry::Vvc { visual_ext, .. }
+        | SampleEntry::Av2 { visual_ext, .. }
         | SampleEntry::Vp8 { visual_ext, .. }
         | SampleEntry::Vp9 { visual_ext, .. }
         | SampleEntry::Av1 { visual_ext, .. } => visual_ext,

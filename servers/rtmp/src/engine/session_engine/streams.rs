@@ -10,6 +10,8 @@ use rtmp_formats::{
         consts::RESPONSE_STREAM_ID,
     },
 };
+use server_utils::playback::AudioFallback;
+use stream_types::PlaybackOptions;
 
 use crate::errors::RtmpServerResult;
 
@@ -110,7 +112,12 @@ impl RtmpSessionEngine {
         Ok(())
     }
 
-    pub fn accept_play(&mut self, now: Instant) -> RtmpServerResult<()> {
+    pub fn accept_play(
+        &mut self,
+        now: Instant,
+        playback: PlaybackOptions,
+        known_audio: bool,
+    ) -> RtmpServerResult<()> {
         let (message_stream_id, reset) = match self.phase {
             RtmpEnginePhase::PendingPlay {
                 message_stream_id,
@@ -122,6 +129,8 @@ impl RtmpSessionEngine {
         self.flv_mux = flv_adapter::FlvMuxState::default();
         self.phase = RtmpEnginePhase::Playing(RtmpPlayState {
             message_stream_id,
+            playback,
+            fallback: AudioFallback::new(known_audio),
             receive_audio: self.client_receive_audio,
             receive_video: self.client_receive_video,
             paused: false,
@@ -157,6 +166,9 @@ impl RtmpSessionEngine {
             PlayRejection::Rejected => (RtmpStatusCode::PlayFailed, "play rejected"),
             PlayRejection::UnsupportedAudio => {
                 (RtmpStatusCode::PlayFailed, "audio codec not negotiated")
+            }
+            PlayRejection::UnsupportedVideo => {
+                (RtmpStatusCode::PlayFailed, "unsupported video codec")
             }
         };
         self.phase = RtmpEnginePhase::Connected;

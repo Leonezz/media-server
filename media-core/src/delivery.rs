@@ -1,6 +1,8 @@
 //! Synchronous delivery decisions for one publication and one selected video layer.
 //! All time comes from the caller, including timer ticks on a quiet source.
 use crate::MediaFrame;
+use codec_common::video::VideoFrameUnit;
+use codec_vvc::VvcSuffixHistory;
 use std::{
     collections::VecDeque,
     num::NonZeroUsize,
@@ -125,6 +127,35 @@ pub enum DeliveryError {
     RecoveryTimeout,
     #[error("ordered delivery exhausted its budget")]
     Overloaded,
+    #[error("a required video parameter was not delivered before this picture")]
+    MissingVideoDependency,
+}
+
+/// Parameter sets actually delivered since the current entry point. A track
+/// declaration alone cannot establish that an earlier picture was delivered.
+#[derive(Clone, Debug, Default)]
+pub struct VideoDependencies {
+    suffixes: VvcSuffixHistory,
+}
+
+impl VideoDependencies {
+    pub fn advance(&mut self, frame: &MediaFrame) -> Result<(), DeliveryError> {
+        if let MediaFrame::Video { payload, .. } = frame {
+            match payload {
+                VideoFrameUnit::Vvc { unit } => {
+                    if !self.suffixes.advance(unit) {
+                        return Err(DeliveryError::MissingVideoDependency);
+                    }
+                }
+                _ => *self = Self::default(),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.suffixes.retained_heap_bytes()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +181,7 @@ pub struct LiveBacklog<T = MediaFrame> {
     waiting_until: Option<Instant>,
     restore_headers: bool,
     pending_video_config: bool,
+    dependencies: VideoDependencies,
 }
 
 impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
@@ -171,6 +203,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
             waiting_until: None,
             restore_headers: false,
             pending_video_config: false,
+            dependencies: VideoDependencies::default(),
         })
     }
     pub fn len(&self) -> usize {
@@ -180,7 +213,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         self.queue.is_empty()
     }
     pub fn retained_bytes(&self) -> usize {
-        self.bytes
+        self.bytes + self.dependencies.retained_bytes()
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.queue
@@ -211,6 +244,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         }
         if !video {
             self.headers[2] = None;
+            self.dependencies = VideoDependencies::default();
             self.pending_video_config = false;
             self.video = false;
             self.waiting_until = None;
@@ -239,6 +273,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     /// A gap or stream restart invalidates inter-frame dependencies even
     /// when the next decoder configuration compares equal to the old one.
     pub fn require_video_keyframe(&mut self, now: Instant) {
+        self.dependencies = VideoDependencies::default();
         if self.video && self.decodable {
             self.generation += 1;
             self.decodable = false;
@@ -292,20 +327,48 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         if kept_frames >= self.limits.max_frames() || bytes > self.limits.max_bytes() - kept_bytes {
             return Err(DeliveryError::FrameTooLarge);
         }
-        if let MediaFrame::VideoConfig {
+        enum ConfigChange {
+            Unchanged,
+            InBand,
+            Restart,
+        }
+        let change = if let MediaFrame::VideoConfig {
             config, layer_id, ..
         } = frame
         {
-            let changed = self.headers[2].as_ref().is_none_or(|old| {
-                !matches!(
-                    old.item.as_ref().as_ref(),
-                    MediaFrame::VideoConfig { config: prior, layer_id: rid, .. }
-                        if rid == layer_id && prior.same_decoder_config(config)
-                )
-            });
-            if changed {
+            let prior = self.headers[2]
+                .as_ref()
+                .and_then(|old| match old.item.as_ref().as_ref() {
+                    MediaFrame::VideoConfig {
+                        config,
+                        layer_id: rid,
+                        ..
+                    } if rid == layer_id => Some(config),
+                    _ => None,
+                });
+            match prior {
+                Some(old) if old.same_decoder_config(config) => ConfigChange::Unchanged,
+                Some(old) if old.is_inband_update(config) => ConfigChange::InBand,
+                _ => ConfigChange::Restart,
+            }
+        } else {
+            ConfigChange::Unchanged
+        };
+        // Restart releases the old history. Every other replacement must leave
+        // room for it alongside the retained headers, including during seed.
+        if header.is_some()
+            && !matches!(change, ConfigChange::Restart)
+            && self.dependencies.retained_bytes() > self.limits.max_bytes() - kept_bytes - bytes
+        {
+            return Err(DeliveryError::FrameTooLarge);
+        }
+        if !matches!(change, ConfigChange::Unchanged) {
+            // Recovery only retains the latest header. In-order delivery can
+            // keep the current GOP across an in-band update.
+            self.generation += 1;
+            if matches!(change, ConfigChange::Restart) {
+                self.dependencies = VideoDependencies::default();
                 self.pending_video_config = self.headers[2].is_some() || self.decodable;
-                self.generation += 1;
                 self.decodable = false;
                 self.wait_for_keyframe(at);
             }
@@ -337,9 +400,13 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
 
     /// Register decoder state from the separately budgeted replay prefix.
     pub fn seed(&mut self, item: T, at: Instant) -> Result<(), DeliveryError> {
-        if item.as_ref().is_video_key_frame() {
-            self.decodable = true;
-            self.waiting_until = None;
+        if matches!(item.as_ref(), MediaFrame::Video { .. }) {
+            let next = self.next_dependencies(item.as_ref(), 0)?;
+            self.dependencies = next;
+            if item.as_ref().is_video_key_frame() {
+                self.decodable = true;
+                self.waiting_until = None;
+            }
         } else if let (entry, Some(slot)) = self.observe(item, at)? {
             self.replace_header(slot, entry);
         }
@@ -348,7 +415,24 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
 
     fn over(&self) -> bool {
         self.queue.len() + usize::from(self.pending_video_config) > self.limits.max_frames()
-            || self.bytes > self.limits.max_bytes()
+            || self.retained_bytes() > self.limits.max_bytes()
+    }
+
+    fn next_dependencies(
+        &self,
+        frame: &MediaFrame,
+        bytes: usize,
+    ) -> Result<VideoDependencies, DeliveryError> {
+        let mut next = self.dependencies.clone();
+        next.advance(frame)?;
+        let minimum = self
+            .header_bytes()
+            .saturating_add(bytes)
+            .saturating_add(next.retained_bytes());
+        if minimum > self.limits.max_bytes() {
+            return Err(DeliveryError::FrameTooLarge);
+        }
+        Ok(next)
     }
 
     pub fn offer(&mut self, item: T, now: Instant) -> Result<Offer, DeliveryError> {
@@ -386,7 +470,22 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                 || (!self.waiting_for_keyframe() && matches!(frame, MediaFrame::Audio { .. })));
         let keyframe = frame.is_video_key_frame();
         let video_config = matches!(frame, MediaFrame::VideoConfig { .. });
+        let next = if matches!(frame, MediaFrame::Video { .. }) {
+            match self.next_dependencies(frame, frame.retained_bytes()) {
+                Ok(next) => Some(next),
+                Err(DeliveryError::MissingVideoDependency) if self.video => {
+                    self.require_video_keyframe(now);
+                    return self.recover(now);
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let (entry, header) = self.observe(item, now)?;
+        if let Some(next) = next {
+            self.dependencies = next;
+        }
         let previous_bytes = self.bytes;
         let previous_header = header.and_then(|slot| self.replace_header(slot, entry.clone()));
         if video_config && self.pending_video_config {
@@ -452,6 +551,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         let is_recent = |e: &Entry<T>| now.saturating_duration_since(e.at) < max_age;
         let video = self.video
             && (self.decodable || self.headers[2].is_some() || self.waiting_until.is_some());
+        let mut dependencies = VideoDependencies::default();
         if video {
             let candidate = self.queue.iter().rposition(|e| {
                 e.generation == self.generation
@@ -459,7 +559,10 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                     && e.item.as_ref().as_ref().is_video_key_frame()
             });
             if let Some(i) = candidate {
-                if self.queue[i].bytes > self.limits.max_bytes() - header_bytes
+                let key = &self.queue[i];
+                dependencies.advance(key.item.as_ref().as_ref())?;
+                if key.bytes.saturating_add(dependencies.retained_bytes())
+                    > self.limits.max_bytes() - header_bytes
                     || n_headers >= self.limits.max_frames()
                 {
                     return Err(DeliveryError::FrameTooLarge);
@@ -475,10 +578,22 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
             let frame = e.item.as_ref().as_ref();
             is_recent(e) && !frame.is_sequence_header() && !frame.is_metadata()
         });
+        // The previous history may include suffixes from a discarded GOP or
+        // a separately budgeted replay cursor. Validate only the kept prefix.
+        self.dependencies = dependencies;
+        if video
+            && queue.iter().skip(1).any(|entry| {
+                self.dependencies
+                    .advance(entry.item.as_ref().as_ref())
+                    .is_err()
+            })
+        {
+            queue.clear();
+        }
         self.bytes += queue.iter().map(|e| e.bytes).sum::<usize>();
         while !queue.is_empty()
             && (queue.len() + n_headers > self.limits.max_frames()
-                || self.bytes > self.limits.max_bytes())
+                || self.retained_bytes() > self.limits.max_bytes())
         {
             if video {
                 queue.clear();
@@ -489,6 +604,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         }
         self.restore_headers = queue.is_empty();
         if queue.is_empty() && video {
+            self.dependencies = VideoDependencies::default();
             self.decodable = false;
             self.waiting_until
                 .get_or_insert(now + self.recovery_timeout);

@@ -11,6 +11,12 @@ pub enum VvcCodecError {
     Wire(#[from] WireCodecError),
     #[error("invalid VVC {field} value {value}")]
     InvalidField { field: &'static str, value: u64 },
+    #[error("missing VVC {kind} {id}")]
+    MissingParameterSet { kind: &'static str, id: u8 },
+    #[error("unsupported VVC {feature}")]
+    Unsupported { feature: &'static str },
+    #[error("invalid VVC picture: {reason}")]
+    InvalidPicture { reason: &'static str },
     #[error("invalid VVC EBSP at NAL byte {offset}")]
     InvalidEbsp { offset: usize },
     #[error("invalid VVC SEI: {0}")]
@@ -23,6 +29,14 @@ pub enum VvcCodecError {
 }
 
 impl VvcCodecError {
+    pub(crate) fn picture(reason: &'static str) -> Self {
+        Self::InvalidPicture { reason }
+    }
+
+    pub(crate) fn unsupported(feature: &'static str) -> Self {
+        Self::Unsupported { feature }
+    }
+
     pub(crate) fn invalid(field: FieldSpec, value: impl Into<u64>) -> Self {
         Self::InvalidField {
             field: field.descriptor().name,
@@ -36,6 +50,11 @@ impl Diagnostic for VvcCodecError {
         Some(match *self {
             Self::Wire(ref e) => return e.diagnostic(),
             Self::InvalidField { field, value } => reason!("vvc.invalid_field", field, value),
+            Self::MissingParameterSet { kind, id } => {
+                reason!("vvc.missing_parameter_set", kind, id)
+            }
+            Self::Unsupported { feature } => reason!("vvc.unsupported", feature),
+            Self::InvalidPicture { reason } => reason!("vvc.invalid_picture", reason),
             Self::InvalidEbsp { offset } => reason!("vvc.invalid_ebsp", offset),
             Self::Sei(_) => reason!("vvc.invalid_sei"),
             Self::StreamNal(ref e) => return e.diagnostic(),

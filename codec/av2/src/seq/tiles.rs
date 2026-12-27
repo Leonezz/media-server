@@ -203,3 +203,97 @@ impl Av2SequenceTileConfig {
         })
     }
 }
+
+/// A frame's provably fixed tile grid. Derived only when the sequence layout
+/// must be reused or the entire picture fits inside one superblock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Av2TileGrid {
+    columns: u16,
+    rows: u16,
+}
+
+impl Av2TileGrid {
+    pub const fn columns(self) -> u16 {
+        self.columns
+    }
+    pub const fn rows(self) -> u16 {
+        self.rows
+    }
+    pub const fn tile_count(self) -> u16 {
+        self.columns * self.rows
+    }
+    pub(crate) fn index_bits(self) -> u32 {
+        tile_log2(1, u32::from(self.columns)) + tile_log2(1, u32::from(self.rows))
+    }
+}
+
+impl super::Av2SequenceHeader {
+    /// §§5.18.7.2–5.18.7.5. When tile layout can be overridden in the as-yet
+    /// unparsed part of the frame header, do not invent a tile count.
+    pub(crate) fn fixed_tile_grid(
+        &self,
+        width: u32,
+        height: u32,
+        intra: bool,
+    ) -> Option<Av2TileGrid> {
+        let sb = self.sequence_partition_config.superblock_size();
+        if self.sequence_partition_config.use_256x256_superblock && intra {
+            // Intra pictures use smaller superblocks than the sequence here.
+            return None;
+        }
+        let cols = width.div_ceil(sb);
+        let rows = height.div_ceil(sb);
+        if cols == 1 && rows == 1 {
+            return Some(Av2TileGrid {
+                columns: 1,
+                rows: 1,
+            });
+        }
+        self.inherited_tile_grid(width, height, intra)
+    }
+
+    pub(crate) fn inherited_tile_grid(
+        &self,
+        width: u32,
+        height: u32,
+        intra: bool,
+    ) -> Option<Av2TileGrid> {
+        if self.sequence_partition_config.use_256x256_superblock && intra {
+            return None;
+        }
+        let sb = self.sequence_partition_config.superblock_size();
+        let cols = width.div_ceil(sb);
+        let rows = height.div_ceil(sb);
+        let config = self.sequence_tile_config.as_ref()?;
+        if config.allow_tile_info_change {
+            return None;
+        }
+        let seq_cols = self.prefix.max_frame_width().div_ceil(sb);
+        let seq_rows = self.prefix.max_frame_height().div_ceil(sb);
+        match &config.layout {
+            Av2TileLayout::Explicit(e) => {
+                (seq_cols == cols && seq_rows == rows).then_some(Av2TileGrid {
+                    columns: e.width_in_sbs_minus_1.len() as u16,
+                    rows: e.height_in_sbs_minus_1.len() as u16,
+                })
+            }
+            Av2TileLayout::Uniform(u) => {
+                let (max_width, max_area) = limits(&self.prefix, sb, seq_cols, seq_rows).ok()?;
+                let min_cols = tile_log2(max_width, seq_cols);
+                let min_tiles = min_cols.max(tile_log2(max_area, seq_cols * seq_rows));
+                let increments = |bits: &[bool]| bits.iter().filter(|&&set| set).count() as u32;
+                let col_bits = min_cols + increments(&u.increment_tile_cols_log2);
+                let row_bits =
+                    min_tiles.saturating_sub(col_bits) + increments(&u.increment_tile_rows_log2);
+                let eligible = |blocks: u32, bits: u32| {
+                    let count = 1 << bits;
+                    (blocks > (count - 1) * blocks.div_ceil(count)).then_some(count as u16)
+                };
+                Some(Av2TileGrid {
+                    columns: eligible(cols, col_bits)?,
+                    rows: eligible(rows, row_bits)?,
+                })
+            }
+        }
+    }
+}

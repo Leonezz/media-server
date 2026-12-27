@@ -834,7 +834,93 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
     );
     assert_eq!(parsed_moov.tracks[0].tkhd.width_px(), 1280);
     assert!(!parsed_moov.has_mvex());
+    check_damaged_av2_vvc_slots(parsed_moov.clone());
     check_movie_inventory(parsed_moov, decoded_stsd.entries[1].clone());
+}
+
+fn check_damaged_av2_vvc_slots(mut movie: MovieBox) {
+    use mp4_formats::boxes::moov::MovieInventory;
+
+    // Encode opaque bodies deliberately so that the strict writer never
+    // needs a way to construct a malformed typed description.
+    let damaged = |format, child, data: &[u8]| {
+        let mut body = VisualSampleEntryHeader::new(64, 64)
+            .encode_to_vec()
+            .unwrap();
+        body.extend_from_slice(&encode_raw_box(child, data).unwrap());
+        SampleEntry::Unknown {
+            format,
+            data_reference_index: 1,
+            payload: body.into(),
+        }
+    };
+    let entries = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries;
+    let original = entries[0].clone();
+    entries.extend([
+        damaged(FourCC::AV02, FourCC::AV2C, &[0, 0, 2, 4]),
+        damaged(FourCC::VVC1, FourCC::HVCC, &[0x01]),
+        damaged(FourCC::AU02, FourCC::AU2C, &[0x10, 0]),
+        original.clone(),
+    ]);
+    let bytes = movie.encode_to_bytes().unwrap();
+    // A minimal build skips the opaque AV2 entries, but still diagnoses
+    // the following VVC entry with the wrong child box.
+    let error = MovieBox::decode_exact(bytes.clone()).unwrap_err();
+    #[cfg(feature = "av2")]
+    assert!(matches!(error, Mp4FormatError::Av2Obu { .. }));
+    #[cfg(not(feature = "av2"))]
+    assert!(matches!(
+        error,
+        Mp4FormatError::MissingRequiredBox {
+            child: FourCC::VVCC,
+            ..
+        }
+    ));
+    let plain = MovieInventory::read(bytes.clone()).unwrap();
+    let traced = MovieInventory::inspect(bytes.clone()).parsed.unwrap();
+    assert_eq!(plain.movie, traced.movie);
+    for inventory in [plain, traced] {
+        let extents = &inventory.tracks[0].entries;
+        let descriptions = &inventory.movie.tracks[0].mdia.minf.stbl.stsd.entries;
+        assert_eq!(extents.len(), 5);
+        assert_eq!(descriptions.len(), extents.len());
+        #[cfg(feature = "av2")]
+        assert!(matches!(
+            extents[1].error,
+            Some(Mp4FormatError::Av2Obu { offset: 2, .. })
+        ));
+        assert!(matches!(
+            extents[2].error,
+            Some(Mp4FormatError::MissingRequiredBox {
+                child: FourCC::VVCC,
+                ..
+            })
+        ));
+        #[cfg(feature = "av2")]
+        assert!(matches!(
+            extents[3].error,
+            Some(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::AU2C,
+                version: 1
+            })
+        ));
+        #[cfg(not(feature = "av2"))]
+        assert!(extents[1].error.is_none() && extents[3].error.is_none());
+        for index in 1..=3 {
+            let SampleEntry::Unknown {
+                payload, format, ..
+            } = &descriptions[index]
+            else {
+                panic!()
+            };
+            let extent = &extents[index];
+            assert_eq!(*format, extent.format);
+            assert_eq!(payload, &bytes[extent.range.start + 8..extent.range.end]);
+            assert_eq!(extent.range.end, extents[index + 1].range.start);
+        }
+        assert_eq!(descriptions[4], original);
+        assert!(extents[4].error.is_none());
+    }
 }
 
 fn check_movie_inventory(mut movie: MovieBox, other: SampleEntry) {

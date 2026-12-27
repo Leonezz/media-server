@@ -34,6 +34,12 @@ impl<'a> Output<'a> {
         if request.explain {
             selection["explain"] = true.into();
         }
+        if let Some(id) = request.picture {
+            selection["picture"] = id.into();
+        }
+        if let Some(id) = request.display {
+            selection["display"] = id.into();
+        }
         Self {
             request,
             session: s,

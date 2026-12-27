@@ -48,8 +48,17 @@ export function flvMode(media: PlaybackMedia = {}, options: PlaybackOptions = {}
 // Reject only known incompatibilities. The fMP4 player probes the actual
 // combination with MediaSource after parsing the initialization segment.
 export function playbackIssue(
-  protocol: PlayProto, media: PlaybackMedia = {}, options: PlaybackOptions = {}, player: 'studio' | 'ffplay' = 'studio',
+  protocol: PlayProto | 'rtmp' | 'rtsp', media: PlaybackMedia = {}, options: PlaybackOptions = {},
+  player: 'studio' | 'ffplay' = 'studio',
 ): MediaIssue | undefined {
+  if (options.tracks !== 'audio') {
+    switch (media.videoCodec?.toUpperCase()) {
+      case 'VVC':
+        if (protocol !== 'rtsp') return 'playbackVvc';
+        break;
+      case 'AV2': return 'playbackAv2';
+    }
+  }
   const audio = options.tracks === 'video' ? undefined : frameAudioCodec(media.audioCodec);
   switch (protocol) {
     case 'whep':

@@ -127,28 +127,77 @@ async fn known_unsupported_audio_still_allows_video_and_its_catalog() {
 }
 
 #[tokio::test]
-async fn late_unsupported_sample_ends_audio_and_catalog_requests_once() {
+async fn an_av2_replay_keeps_opus_and_an_audio_only_catalog() {
     let mut session = Session::new().await;
+    let id = StreamIdentifier::new("live".into(), "a".into()).unwrap();
+    let publisher = session
+        .center
+        .publish(CenterPublish::new(PublishProtocol::RTMP, id))
+        .await
+        .unwrap();
+    publisher.send(av2_config()).await.unwrap();
+    publisher.send(audio(AudioCodecCommon::OPUS)).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        publisher
+            .observe_tracks()
+            .wait_for(|s| s.audio_sample.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    expect_unsupported(&mut session, status(0, "a", "video")).await;
     assert!(matches!(
-        session.request(announce(0, "a")).await.0,
+        session.request(status(2, "a", "catalog")).await.0,
         Message::RequestOk(_)
     ));
-    for request in [subscribe(2, "a", "catalog"), subscribe(4, "a", "audio")] {
-        assert!(matches!(
-            session.request(request).await.0,
-            Message::SubscribeOk(_)
-        ));
-    }
-    let actions = dispatch(&mut session, audio(AudioCodecCommon::MP3));
-    assert_eq!(rejected_ids(&actions), [RequestId(2), RequestId(4)]);
-    for id in [RequestId(2), RequestId(4)] {
-        assert!(!session.engine.peer_request_active(id));
-        assert!(!session.bindings.egress().unwrap().is_subscribed(id));
-    }
-    assert!(dispatch(&mut session, audio(AudioCodecCommon::MP3)).is_empty());
-    expect_unsupported(&mut session, subscribe(6, "a", "catalog")).await;
-    expect_unsupported(&mut session, fetch_track(8, "a", "audio")).await;
+    let (reply, actions) = session.request(subscribe(4, "a", "audio")).await;
+    assert!(matches!(reply, Message::SubscribeOk(_)));
+    let objects = fetched(&actions, RequestId(4));
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].1.as_ref(), b"\x84\xff\xfe");
+    assert_single_track_catalog(&mut session, 6, "audio").await;
+    expect_unsupported(&mut session, fetch(8, "a")).await;
     session.bindings.close().await;
+    publisher.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_unsupported_sample_ends_its_track_and_catalog_requests_once() {
+    use codec_common::video::reader::parse_to_nal_units;
+    let vtm = include_bytes!("../../../../../analyzer/inputs/tests/vtm.vvc");
+    let vvc = MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VVC,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(0),
+        ),
+        payload: parse_to_nal_units(&vtm[..364], VideoCodecCommon::VVC, None).unwrap(),
+    };
+    for (kind, sample) in [("audio", audio(AudioCodecCommon::MP3)), ("video", vvc)] {
+        let mut session = Session::new().await;
+        assert!(matches!(
+            session.request(announce(0, "a")).await.0,
+            Message::RequestOk(_)
+        ));
+        for request in [subscribe(2, "a", "catalog"), subscribe(4, "a", kind)] {
+            assert!(matches!(
+                session.request(request).await.0,
+                Message::SubscribeOk(_)
+            ));
+        }
+        let actions = dispatch(&mut session, sample.clone());
+        assert_eq!(rejected_ids(&actions), [RequestId(2), RequestId(4)]);
+        for id in [RequestId(2), RequestId(4)] {
+            assert!(!session.engine.peer_request_active(id));
+            assert!(!session.bindings.egress().unwrap().is_subscribed(id));
+        }
+        assert!(dispatch(&mut session, sample).is_empty());
+        expect_unsupported(&mut session, subscribe(6, "a", "catalog")).await;
+        expect_unsupported(&mut session, fetch_track(8, "a", kind)).await;
+        expect_unsupported(&mut session, status(10, "a", kind)).await;
+        session.bindings.close().await;
+    }
 }
 
 #[tokio::test]
@@ -195,7 +244,22 @@ async fn switching_to_ac3_retires_only_audio_and_updates_the_video_catalog() {
     assert!(dispatch(&mut session, audio(AudioCodecCommon::AAC)).is_empty());
     expect_unsupported(&mut session, subscribe(8, "a", "audio")).await;
     expect_unsupported(&mut session, fetch_track(10, "a", "audio")).await;
-    let Message::Fetch(mut request) = fetch_track(12, "a", "catalog") else {
+    assert_single_track_catalog(&mut session, 12, "video").await;
+    subgroup(
+        &dispatch(&mut session, vp8(10, b"live")),
+        MoqStandardTrackKind::Video,
+    );
+    // A fresh configuration may recover audio, but must never replay old Opus.
+    let opus = AudioConfig::Opus(OpusConfig::default());
+    dispatch(&mut session, MediaFrame::audio_config(0, opus).unwrap());
+    let (reply, actions) = session.request(subscribe(14, "a", "audio")).await;
+    assert!(matches!(reply, Message::SubscribeOk(_)));
+    assert!(actions.is_empty());
+    session.bindings.close().await;
+}
+
+async fn assert_single_track_catalog(session: &mut Session, id: u64, name: &str) {
+    let Message::Fetch(mut request) = fetch_track(id, "a", "catalog") else {
         unreachable!()
     };
     let start = session
@@ -210,24 +274,72 @@ async fn switching_to_ac3_retires_only_audio_and_updates_the_video_catalog() {
     ));
     let (reply, actions) = session.request(Message::Fetch(request)).await;
     assert!(matches!(reply, Message::RequestOk(_)), "{reply:?}");
-    let objects = fetched(&actions, RequestId(12));
+    let objects = fetched(&actions, RequestId(id));
+    assert_eq!(objects.len(), 1);
     let MsfCatalogDocument::Snapshot(catalog) =
         MsfCatalogDocument::from_json_slice(&objects[0].1).unwrap()
     else {
         panic!("expected a complete catalog");
     };
     assert_eq!(catalog.tracks.len(), 1);
-    assert_eq!(catalog.tracks[0].name, "video");
+    assert_eq!(catalog.tracks[0].name, name);
+}
+
+#[tokio::test]
+async fn switching_to_av2_retires_video_history_and_alias_but_keeps_audio_live() {
+    use MoqStandardTrackKind::{Audio, Catalog, Video};
+    let mut session = Session::new().await;
+    assert!(matches!(
+        session.request(announce(0, "a")).await.0,
+        Message::RequestOk(_)
+    ));
+    for request in [
+        subscribe(2, "a", "video"),
+        subscribe(4, "a", "audio"),
+        subscribe(6, "a", "catalog"),
+    ] {
+        assert!(matches!(
+            session.request(request).await.0,
+            Message::SubscribeOk(_)
+        ));
+    }
+    let initial = dispatch(&mut session, vp8(0, b"first"));
+    let (old, _) = timeline::live_object(&initial);
+    let stream = StreamId::new(Side::Server, Dir::Uni, 1);
+    session
+        .engine
+        .register_opened_uni_stream(subgroup(&initial, Video), stream);
     subgroup(
-        &dispatch(&mut session, vp8(10, b"live")),
-        MoqStandardTrackKind::Video,
+        &dispatch(&mut session, audio(AudioCodecCommon::OPUS)),
+        Audio,
     );
-    // A fresh configuration may recover audio, but must never replay old Opus.
-    let opus = AudioConfig::Opus(OpusConfig::default());
-    dispatch(&mut session, MediaFrame::audio_config(0, opus).unwrap());
-    let (reply, actions) = session.request(subscribe(14, "a", "audio")).await;
+    let actions = dispatch(&mut session, av2_config());
+    subgroup(&actions, Catalog);
+    assert!(actions.iter().any(|action| matches!(action,
+        Action::WriteStream { stream_id, fin: true, bytes } if *stream_id == stream && bytes.is_empty()
+    )));
+    let reader = session.bindings.egress().unwrap();
+    assert!(!reader.is_subscribed(RequestId(2)));
+    assert!(reader.is_subscribed(RequestId(4)) && reader.is_subscribed(RequestId(6)));
+    assert_eq!(reader.timeline.largest(Video), None);
+    assert!(dispatch(&mut session, av2_config()).is_empty());
+    expect_unsupported(&mut session, status(8, "a", "video")).await;
+    expect_unsupported(&mut session, subscribe(10, "a", "video")).await;
+    expect_unsupported(&mut session, fetch(12, "a")).await;
+    assert_single_track_catalog(&mut session, 14, "audio").await;
+    dispatch(&mut session, audio(AudioCodecCommon::OPUS));
+    let (reply, actions) = session.request(fetch_track(16, "a", "audio")).await;
+    assert!(matches!(reply, Message::RequestOk(_)));
+    assert_eq!(fetched(&actions, RequestId(16)).len(), 2);
+
+    // A new keyframe can restart video, without reusing the retired GOP.
+    dispatch(&mut session, vp8(10, b"fresh"));
+    let (reply, actions) = session.request(subscribe(18, "a", "video")).await;
     assert!(matches!(reply, Message::SubscribeOk(_)));
-    assert!(actions.is_empty());
+    let objects = fetched(&actions, RequestId(18));
+    assert_eq!(objects.len(), 1);
+    assert!(objects[0].0.group > old.group);
+    assert_eq!(objects[0].1, vp8_sample(b"fresh"));
     session.bindings.close().await;
 }
 
