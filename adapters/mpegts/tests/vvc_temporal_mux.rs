@@ -17,6 +17,10 @@ use wire_codec::WireDecode;
 
 const B: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc");
 const CRA: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-cra.vvc");
+const VTM: &[u8] = include_bytes!("../../../analyzer/inputs/tests/vtm.vvc");
+// Main 10, main tier. VVenC signals level 1 and VTM signals level 3.1.
+const VVENC_RATE: i128 = 128 * 1_100;
+const VTM_RATE: i128 = 10_000 * 1_100;
 const BASE: u16 = 0x0100;
 const MID: u16 = 0x02ab;
 const TOP: u16 = 0x0123;
@@ -112,10 +116,9 @@ fn pmt(raw: &[u8]) -> PmtSection {
 // Independent of both the TS parser and the muxer's interval calculations.
 // Read PCR_base from the byte containing its final bit (§2.4.2.3) and
 // model the 512-byte queues one byte at a time, including TS overhead.
-fn check_vvenc_clock(raw: &[u8], max_interval: i128) -> usize {
+fn check_clock(raw: &[u8], rate: i128, max_interval: i128) -> usize {
     const SECOND: i128 = 27_000_000;
     const WRAP: i128 = (1 << 33) * 300;
-    const RATE: i128 = 128 * 1_100; // Main 10, main tier, level 1
     let pid = |p: &[u8]| u16::from_be_bytes([p[1] & 31, p[2]]);
     let mut clocks = Vec::<(usize, i128)>::new();
     let (packets, tail) = raw.as_chunks::<188>();
@@ -174,10 +177,10 @@ fn check_vvenc_clock(raw: &[u8], max_interval: i128) -> usize {
             }
             let (a, start) = clocks[interval];
             let (b, end) = clocks[interval + 1];
-            // Equations (2-4) and (2-5), scaled by RATE. Extrapolate only
+            // Equations (2-4) and (2-5), scaled by rate. Extrapolate only
             // non-payload bytes outside the first and last PCR_base.
-            let arrival = start * RATE
-                + (position as i128 - a as i128) * (end - start) * RATE / (b - a) as i128;
+            let arrival = start * rate
+                + (position as i128 - a as i128) * (end - start) * rate / (b - a) as i128;
             free[index] = free[index].max(arrival) + 8 * SECOND;
             assert!(
                 free[index] - arrival <= 512 * 8 * SECOND,
@@ -185,10 +188,10 @@ fn check_vvenc_clock(raw: &[u8], max_interval: i128) -> usize {
             );
             if byte >= payload {
                 assert!((a..b).contains(&position));
-                assert!(deadline * RATE - arrival <= 10 * SECOND * RATE);
+                assert!(deadline * rate - arrival <= 10 * SECOND * rate);
                 // Also budget one byte at the MB leak rate.
                 assert!(
-                    free[index] + 8 * SECOND <= deadline * RATE,
+                    free[index] + 8 * SECOND <= deadline * rate,
                     "late byte {position}"
                 );
             }
@@ -305,7 +308,7 @@ fn vvenc_b_wire_bytes_and_decode_order_across_three_pids() {
             0x10, 16, 0xdf, 0xf0, 0xfd, 0xfd, 0x8f, 0xac, 0x11, 0x55,
         ]
     );
-    assert_eq!(check_vvenc_clock(&out, 2_700_000), units.len());
+    assert_eq!(check_clock(&out, VVENC_RATE, 2_700_000), units.len());
     let frames = demux(&out);
     assert_eq!(frames.len(), units.len() + 1);
     assert!(frames[0].is_synthesized_config);
@@ -362,6 +365,253 @@ fn picture(frame: &DemuxedFrame) -> &VvcAccessUnit {
     unit
 }
 
+#[test]
+fn plain_vvc_delivers_each_pes_before_dts_or_its_implied_pts() {
+    for (source, rate, reorder) in [
+        (B, VVENC_RATE, true),
+        (CRA, VVENC_RATE, false),
+        (VTM, VTM_RATE, false),
+    ] {
+        let units = access_units(source);
+        let times = |i: usize| {
+            let dts = i as u64 * 3000;
+            let pts = if reorder { (POC[i] + 8) * 3000 } else { dts };
+            (pts, dts)
+        };
+        for origin in [0, ORIGIN, 126_000] {
+            let cfg = MpegTsMuxConfig {
+                base_timestamp_ticks: origin,
+                ..Default::default()
+            };
+            let mut mux = MpegTsMuxer::new(cfg).unwrap();
+            let mut out = BytesMut::new();
+            if origin == ORIGIN {
+                mux.push_frame(&announce(&units[0]), &mut out).unwrap();
+                assert!(out.is_empty());
+            }
+            for (i, unit) in units.iter().enumerate() {
+                let (pts, dts) = times(i);
+                mux.push_frame(&video(unit, pts, dts), &mut out).unwrap();
+            }
+            assert!(!mux.requires_vvc());
+            mux.check_video_assignment(VideoCodecCommon::AVC).unwrap();
+            assert_eq!(check_clock(&out, rate, 1_080_000), units.len());
+            let frames = demux(&out);
+            let pictures = frames
+                .iter()
+                .filter(|f| matches!(f.frame, MediaFrame::Video { .. }));
+            assert_eq!(pictures.clone().count(), units.len());
+            for (i, frame) in pictures.enumerate() {
+                let (pts, dts) = times(i);
+                let h = &frame.vvc_source.as_ref().unwrap().pes[0].header;
+                assert_eq!(h.pts.unwrap().get(), (origin + pts) % (1 << 33));
+                assert_eq!(
+                    h.dts.map(|d| d.get()),
+                    (pts != dts).then_some((origin + dts) % (1 << 33))
+                );
+                assert_eq!(frame.physical_pid, cfg.video_pid);
+                assert!(picture(frame).units().ends_with(units[i].units()));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_single_intermediate_pcr_shares_the_base_pes_even_at_a_segment_boundary() {
+    for (source, highest) in [(B, 5), (CRA, 4)] {
+        let units = access_units(source);
+        for layout in [None, Some(plan(&[(BASE, 0, highest)]))] {
+            let cfg = MpegTsMuxConfig {
+                pcr_interval_ns: 24_000_000,
+                ..config()
+            };
+            let mut mux = MpegTsMuxPlan::try_new(cfg, layout).unwrap().muxer();
+            let mut out = BytesMut::new();
+            for i in 0..=units.len() {
+                if i == units.len() {
+                    mux.mark_segment_boundary();
+                }
+                let start = out.len();
+                let t = i as u64 * 3000;
+                mux.push_frame(&video(&units[i % units.len()], t, t), &mut out)
+                    .unwrap();
+                if i != 0 {
+                    let mut clocks = packets(&out[start..])
+                        .filter(|p| p.adaptation_field.as_ref().is_some_and(|a| a.pcr.is_some()));
+                    assert!(clocks.next().unwrap().payload_unit_start_indicator);
+                    assert!(clocks.next().unwrap().payload.is_empty());
+                    assert!(clocks.next().is_none());
+                }
+            }
+            assert_eq!(check_clock(&out, VVENC_RATE, 648_000), units.len() + 1);
+        }
+    }
+}
+
+#[test]
+fn plain_vvc_uses_the_selected_sublayer_after_an_sps_announcement() {
+    use codec_vvc::VvcNalUnit;
+
+    let mut nals = access_units(B).remove(0).into_nals();
+    let mut sps = nals[0].payload().to_vec();
+    assert_eq!(&sps[3..7], &[16, 0x80, 0, 0]);
+    // PTL: level 2 for the full stream, explicit level 1 at TID 3.
+    sps[3] = 32;
+    sps[5] = 0x40;
+    sps.insert(6, 16);
+    nals[0] = VvcNalUnit::try_new(nals[0].header(), sps.into()).unwrap();
+    let full = VvcAccessUnit::try_new(None, nals.clone()).unwrap();
+    // In-band OPI selects OLS 0, opi_htid_plus1 = 4.
+    nals.insert(0, VvcNalUnit::decode_exact(&[0, 0x61, 0xf1][..]).unwrap());
+    let lower = VvcAccessUnit::try_new(None, nals).unwrap();
+    for (unit, tid, rate) in [(&full, 5, 1_500 * 1_100), (&lower, 3, VVENC_RATE)] {
+        let mut mux = MpegTsMuxer::new(config()).unwrap();
+        let mut out = BytesMut::new();
+        mux.push_frame(&announce(&full), &mut out).unwrap();
+        mux.push_frame(&video(unit, 0, 0), &mut out).unwrap();
+        assert_eq!(check_clock(&out, rate, 2_700_000), 1);
+        let closing = packets(&out)
+            .last()
+            .unwrap()
+            .adaptation_field
+            .unwrap()
+            .pcr
+            .unwrap();
+        assert_eq!(
+            closing.ticks_27mhz(),
+            ORIGIN * 300 - (513_u64 * 8 * 27_000_000).div_ceil(rate as u64)
+        );
+        assert_eq!(
+            picture(&demux(&out)[1]).operating_point().highest_tid(),
+            tid
+        );
+    }
+}
+
+#[test]
+fn plain_vvc_switches_leak_rate_only_with_a_matching_sps() {
+    use codec_vvc::VvcNalUnit;
+
+    let unit = &access_units(VTM)[0];
+    let mut nals = unit.clone().into_nals();
+    let mut sps = nals[1].payload().to_vec();
+    assert_eq!(sps[3], 51); // Same SPS ID, level 3.1 -> 4.
+    sps[3] = 64;
+    nals[1] = VvcNalUnit::try_new(nals[1].header(), sps.into()).unwrap();
+    let level4 = VvcAccessUnit::try_new(None, nals).unwrap();
+    let mut mux = MpegTsMuxer::new(config()).unwrap();
+    let mut out = BytesMut::new();
+    for (ticks, picture, rate) in [
+        (0, unit, VTM_RATE),
+        (3000, &level4, 12_000 * 1_100),
+        (6000, unit, VTM_RATE),
+    ] {
+        let before = out.len();
+        let frame = video(picture, ticks, ticks);
+        if ticks != 0 {
+            assert!(matches!(
+                mux.push_frame(&frame, &mut out),
+                Err(MpegTsAdapterError::UnsupportedVvc { pid: BASE, .. })
+            ));
+        }
+        mux.push_frame(&announce(picture), &mut out).unwrap();
+        assert_eq!(out.len(), before);
+        mux.push_frame(&frame, &mut out).unwrap();
+        let segment = &out[before..];
+        assert_eq!(check_clock(segment, rate, 2_700_000), 1);
+        let last = packets(segment)
+            .last()
+            .unwrap()
+            .adaptation_field
+            .unwrap()
+            .pcr
+            .unwrap();
+        let lead = (513_u64 * 8 * 27_000_000).div_ceil(rate as u64);
+        assert_eq!(
+            last.ticks_27mhz(),
+            ((ORIGIN + ticks) * 300 - lead) % ((1 << 33) * 300)
+        );
+    }
+    let frames = demux(&out);
+    assert_eq!(frames.len(), 6);
+    for (pair, unit) in frames.as_chunks::<2>().0.iter().zip([unit, &level4, unit]) {
+        assert!(pair[0].is_synthesized_config);
+        assert_eq!(picture(&pair[1]), unit);
+    }
+}
+
+#[test]
+fn plain_vvc_segments_stand_alone_and_recover_after_a_missing_idr_packet() {
+    let units = access_units(VTM);
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig {
+        base_timestamp_ticks: ORIGIN - 9000,
+        ..Default::default()
+    })
+    .unwrap();
+    let [first, second] = [0, 9000].map(|base| {
+        if base != 0 {
+            mux.mark_segment_boundary();
+        }
+        let mut segment = BytesMut::new();
+        for (i, unit) in units.iter().enumerate() {
+            let t = base + i as u64 * 3000;
+            mux.push_frame(&video(unit, t, t), &mut segment).unwrap();
+        }
+        assert_eq!(check_clock(&segment, VTM_RATE, 1_080_000), 3);
+        let frames = demux(&segment);
+        assert_eq!(frames.len(), 4);
+        for (frame, original) in frames[1..].iter().zip(&units) {
+            assert_eq!(picture(frame), original);
+        }
+        segment
+    });
+    let full = [&first[..], &second[..]].concat();
+    assert_eq!(check_clock(&full, VTM_RATE, 1_080_000), 6);
+    let lost = packets(&first)
+        .position(|p| {
+            p.pid.get() == BASE && !p.payload_unit_start_indicator && !p.payload.is_empty()
+        })
+        .unwrap()
+        * TS_PACKET_LEN;
+    for drop_packet in [false, true] {
+        let mut reader = MpegTsStreamDemuxEngine::new(Default::default());
+        let mut frames = Vec::new();
+        let mut collect = |event: DemuxTraceEvent<'_>| {
+            if let DemuxTraceEvent::Frame(frame) = event {
+                frames.push(*frame);
+            }
+        };
+        reader
+            .push_bytes_traced(&first[..lost], &mut collect)
+            .unwrap();
+        let resume = lost + usize::from(drop_packet) * TS_PACKET_LEN;
+        reader
+            .push_bytes_traced(&first[resume..], &mut collect)
+            .unwrap();
+        reader.finish_segment_traced(&mut collect).unwrap();
+        reader.push_bytes_traced(&second, &mut collect).unwrap();
+        reader.finish_eof_traced(&mut collect).unwrap();
+        assert_eq!(reader.cc_discontinuities(), u64::from(drop_packet));
+        assert_eq!(reader.total_buffered_bytes(), 0);
+        let pictures = frames
+            .iter()
+            .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(pictures.len(), if drop_packet { 3 } else { 6 });
+        let recovered = &pictures[pictures.len() - 3..];
+        assert_eq!(recovered[0].after_discontinuity, drop_packet);
+        for (i, frame) in recovered.iter().enumerate() {
+            assert_eq!(picture(frame), &units[i]);
+            let pes = &frame.vvc_source.as_ref().unwrap().pes[0].header;
+            assert_eq!(
+                pes.pts.unwrap().get(),
+                (ORIGIN + i as u64 * 3000) % (1 << 33)
+            );
+            assert!(pes.dts.is_none());
+        }
+    }
+}
+
 fn aac(ticks: u64) -> MediaFrame {
     use codec_common::audio::{
         AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
@@ -391,15 +641,16 @@ fn single_and_multiple_pids_keep_one_clock_through_audio_psi_and_segments() {
         0, 3000, 6000, 9000, 14400, 31800, 35000, 38000, 41000, 45000, 48000, 51500,
     ];
     for layout in [
-        plan(&[(BASE, 0, 5)]),
-        plan(&[(BASE, 0, 0), (MID, 1, 4), (TOP, 5, 5)]),
+        None,
+        Some(plan(&[(BASE, 0, 5)])),
+        Some(plan(&[(BASE, 0, 0), (MID, 1, 4), (TOP, 5, 5)])),
     ] {
         let cfg = MpegTsMuxConfig {
             pcr_interval_ns: 40_000_000,
             pat_pmt_interval_ns: 80_000_000,
             ..config()
         };
-        let mut mux = MpegTsMuxer::new_with_vvc_temporal_plan(cfg, layout).unwrap();
+        let mut mux = MpegTsMuxPlan::try_new(cfg, layout).unwrap().muxer();
         let mut out = BytesMut::new();
         for group in 0..2 {
             if group != 0 {
@@ -421,7 +672,7 @@ fn single_and_multiple_pids_keep_one_clock_through_audio_psi_and_segments() {
                 out.extend_from_slice(&next);
             }
         }
-        assert_eq!(check_vvenc_clock(&out, 1_080_000), 24);
+        assert_eq!(check_clock(&out, VVENC_RATE, 1_080_000), 24);
         let frames = demux(&out);
         assert_eq!(
             frames
@@ -444,24 +695,37 @@ fn single_and_multiple_pids_keep_one_clock_through_audio_psi_and_segments() {
 
 #[test]
 fn impossible_clock_rate_or_padding_budget_does_not_commit_any_bytes_or_state() {
-    let units = access_units(B);
     let tiny_interval = MpegTsMuxConfig {
         pcr_interval_ns: 1,
         ..config()
     };
-    assert!(MpegTsMuxer::new(tiny_interval).is_ok());
+    let mut ordinary = MpegTsMuxer::new(tiny_interval).unwrap();
+    let mut out = BytesMut::new();
+    assert!(matches!(
+        ordinary.push_frame(&announce(&access_units(B)[0]), &mut out),
+        Err(MpegTsAdapterError::UnsupportedVvc { pid: BASE, .. })
+    ));
+    assert!(out.is_empty());
     assert!(matches!(
         MpegTsMuxer::new_with_vvc_temporal_plan(tiny_interval, plan(&[(BASE, 0, 5)])),
         Err(MpegTsAdapterError::InvalidConfig(_))
     ));
+    check_clock_rollback(|| MpegTsMuxer::new(config()).unwrap());
+    check_clock_rollback(muxer);
+}
+
+fn check_clock_rollback(build: impl Fn() -> MpegTsMuxer) {
+    let units = access_units(B);
     let mut out = BytesMut::new();
     let idr = video(&units[0], 0, 0);
-    let mut mux = muxer();
+    let mut mux = build();
     mux.push_frame(&idr, &mut out).unwrap();
     let prefix = out.clone();
     // A four-packet IDR cannot fit in one 90 kHz tick, nor may an
     // arbitrary time jump expand into unbounded adaptation-only packets.
     for (unit, ticks) in [
+        (&units[1], 0),
+        (&units[1], 1 << 32),
         (&units[0], 1),
         (&units[1], 11 * 90_000),
         (&units[0], 3600 * 90_000),
@@ -478,11 +742,11 @@ fn impossible_clock_rate_or_padding_budget_does_not_commit_any_bytes_or_state() 
     let second = video(&units[1], 12_000, 3_000);
     mux.push_frame(&second, &mut out).unwrap();
     let mut expected = BytesMut::new();
-    let mut clean = muxer();
+    let mut clean = build();
     clean.push_frame(&idr, &mut expected).unwrap();
     clean.push_frame(&second, &mut expected).unwrap();
     assert_eq!(out, expected);
-    assert_eq!(check_vvenc_clock(&out, 2_700_000), 2);
+    assert_eq!(check_clock(&out, VVENC_RATE, 2_700_000), 2);
 }
 
 #[test]
@@ -519,16 +783,20 @@ fn long_first_pes_drains_at_the_signalled_rate_and_respects_cpb_capacity() {
     assert!(out.is_empty());
     let unit = filled(47_000);
     mux.push_frame(&video(&unit, 0, 0), &mut out).unwrap();
-    assert_eq!(check_vvenc_clock(&out, 1_080_000), 1);
+    assert_eq!(check_clock(&out, VVENC_RATE, 1_080_000), 1);
     assert_eq!(&picture(&demux(&out)[1]).units()[1..], unit.units());
 }
 
 #[test]
 fn a_new_segment_cannot_hide_a_previously_transmitted_audio_clock() {
+    check_audio_clock(MpegTsMuxer::new(config()).unwrap());
+    check_audio_clock(muxer());
+}
+
+fn check_audio_clock(mut mux: MpegTsMuxer) {
     use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
     use codec_common::audio::AudioConfig;
 
-    let mut mux = muxer();
     let mut out = BytesMut::new();
     let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
     mux.push_frame(
@@ -563,10 +831,15 @@ fn a_new_segment_cannot_hide_a_previously_transmitted_audio_clock() {
 
 #[test]
 fn vtm_nal_hrd_rate_and_cpb_are_checked_before_delivery() {
+    check_hrd(MpegTsMuxer::new(config()).unwrap());
+    check_hrd(MpegTsMuxer::new_with_vvc_temporal_plan(config(), plan(&[(BASE, 0, 0)])).unwrap());
+}
+
+fn check_hrd(mut mux: MpegTsMuxer) {
     use codec_vvc::VvcNalUnit;
     use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
 
-    let units = access_units(include_bytes!("../../../analyzer/inputs/tests/vtm.vvc"));
+    let units = access_units(VTM);
     let with_hrd = |schedule: &[u8]| {
         let mut nals = units[0].clone().into_nals();
         // VTM SPS timing-present flag at NAL bit 895. Fixed 30 Hz,
@@ -580,7 +853,6 @@ fn vtm_nal_hrd_rate_and_cpb_are_checked_before_delivery() {
         nals[1] = VvcNalUnit::try_new(nals[1].header(), rbsp_vec_to_ebsp_bytes(rbsp)).unwrap();
         VvcAccessUnit::try_new(None, nals).unwrap()
     };
-    let mut mux = MpegTsMuxer::new_with_vvc_temporal_plan(config(), plan(&[(BASE, 0, 0)])).unwrap();
     let mut out = BytesMut::new();
     // 32 768 × 512 bits/s exceeds the active Main 10 level 3.1.
     let too_fast = with_hrd(&[0x83, 0x4e, 0, 2, 0, 0, 0, 0x20, 0, 0x10]);
@@ -608,6 +880,7 @@ fn vtm_nal_hrd_rate_and_cpb_are_checked_before_delivery() {
     // 2 048 × 512 bits/s, 4 096 × 256 bits. No PTL-rate fallback.
     let valid = with_hrd(&[0x83, 0x4e, 0, 0x20, 0, 0, 0x20, 0, 0x10]);
     mux.push_frame(&video(&valid, 0, 0), &mut out).unwrap();
+    assert_eq!(check_clock(&out, 1_048_576, 2_700_000), 1);
     let end = packets(&out)
         .last()
         .unwrap()
@@ -846,21 +1119,10 @@ fn a_plan_is_opt_in_and_checked_before_emitting_anything() {
         matches!(&described.streams[0].descriptors[..], [TsDescriptor::VvcVideo(d)]
         if d.temporal_range == Some(VvcTemporalRange::try_new(0, 5).unwrap()))
     );
-    let payload = |raw: &[u8]| {
-        packets(raw)
-            .filter(|p| p.pid == cfg.video_pid && !p.payload.is_empty())
-            .map(|p| (p.continuity_counter, p.payload))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(payload(&out), payload(&default_out));
-    let first_clock = |raw: &[u8]| {
-        packets(raw)
-            .find_map(|p| p.adaptation_field?.pcr)
-            .unwrap()
-            .ticks_27mhz()
-    };
-    assert_eq!(first_clock(&default_out), ORIGIN * 300);
-    assert!(first_clock(&out) < first_clock(&default_out));
+    // Only the PMT declaration differs. PES packets, continuity counters
+    // and both PCR anchors are identical for the same representation.
+    assert_eq!(&out[2 * TS_PACKET_LEN..], &default_out[2 * TS_PACKET_LEN..]);
+    assert_eq!(check_clock(&default_out, VVENC_RATE, 2_700_000), 1);
 }
 
 #[test]
@@ -1022,13 +1284,18 @@ fn an_external_temporal_limit_cannot_hide_a_conflicting_in_band_opi() {
 
 #[test]
 fn audio_only_pmt_change_defers_repetition_until_a_temporal_zero_picture() {
+    check_audio_refresh(MpegTsMuxer::new(config()).unwrap());
+    check_audio_refresh(
+        MpegTsMuxer::new_with_vvc_temporal_plan(config(), plan(&[(BASE, 0, 0), (TOP, 1, 4)]))
+            .unwrap(),
+    );
+}
+
+fn check_audio_refresh(mut mux: MpegTsMuxer) {
     use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
     use codec_common::audio::AudioConfig;
 
     let units = access_units(CRA);
-    let mut mux =
-        MpegTsMuxer::new_with_vvc_temporal_plan(config(), plan(&[(BASE, 0, 0), (TOP, 1, 4)]))
-            .unwrap();
     let mut out = BytesMut::new();
     mux.push_frame(&video(&units[0], 0, 0), &mut out).unwrap();
     let first = pmt(&out);
@@ -1046,8 +1313,9 @@ fn audio_only_pmt_change_defers_repetition_until_a_temporal_zero_picture() {
     }
     let second = pmt(&out[offset..]);
     assert_eq!(second.version_number, first.version_number + 1);
-    assert_eq!(&second.streams[..2], &first.streams);
-    assert_eq!(second.streams[2].elementary_pid, config().audio_pid);
+    let (audio, video_streams) = second.streams.split_last().unwrap();
+    assert_eq!(video_streams, &first.streams);
+    assert_eq!(audio.elementary_pid, config().audio_pid);
     assert_eq!(second.pcr_pid, config().video_pid);
     let cra = &units[16];
     let bare = VvcAccessUnit::try_new(

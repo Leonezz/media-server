@@ -1,4 +1,4 @@
-//! H.222.0 V9 §§2.6.130, 2.23.1 and 2.23.3. A PID carries complete
+//! H.222.0 V9 §§2.6.130 and 2.23.1–3. A PID carries complete
 //! access units. Each prefix of the hierarchy is a separate representation.
 
 use std::{collections::VecDeque, fmt, sync::Arc};
@@ -29,7 +29,6 @@ use crate::{
 struct Representation {
     assembler: Arc<VvcAccessUnitAssembler>,
     next_cc: u8,
-    transport: TransportBuffer,
 }
 
 #[derive(Clone)]
@@ -39,11 +38,26 @@ pub(super) struct TemporalMux {
     declarations: Arc<[PmtStream]>,
     layer: Option<VvcLayerId>,
     dci: Option<Arc<(Bytes, VvcDci)>>,
-    limits: Arc<[VvcNalHrdLimits]>,
+}
+
+// The single-PID case (§2.23.2) has the same clock and the same leak
+// model as a one-member prefix of §2.23.3. It needs no temporal plan,
+// hierarchy descriptors or secondary access-unit assembler.
+#[derive(Clone)]
+struct ClockPid {
+    pid: Pid,
+    highest_tid: u8,
+    limits: VvcNalHrdLimits,
+    transport: TransportBuffer,
+}
+
+#[derive(Clone)]
+pub(super) struct VvcClock {
+    pids: Arc<[ClockPid]>,
     interval: i128,
     last_dts: Option<(u64, Timestamp33, i128)>,
     anchor: ClockAnchor,
-    pending: Arc<VecDeque<BufferedAu>>,
+    pending: Option<Arc<VecDeque<BufferedAu>>>,
 }
 
 impl fmt::Debug for TemporalMux {
@@ -51,6 +65,14 @@ impl fmt::Debug for TemporalMux {
         f.debug_struct("TemporalMux")
             .field("plan", &self.plan)
             .field("layer", &self.layer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for VvcClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VvcClock")
+            .field("pid_count", &self.pids.len())
             .field("last_dts", &self.last_dts)
             .finish_non_exhaustive()
     }
@@ -63,7 +85,7 @@ fn unsupported(pid: Pid, reason: &'static str) -> Error {
     }
 }
 
-// H.222.0 V9 §§2.4.2.3, 2.7.2 and 2.23.3. Work in extended 27 MHz
+// H.222.0 V9 §§2.4.2.3, 2.7.2 and 2.23.2–3. Work in extended 27 MHz
 // ticks until serialization, including when the first PCR precedes zero.
 const SECOND: i128 = PCR_TIMESCALE as i128;
 const PCR_MAX_INTERVAL: i128 = SECOND / 10;
@@ -91,7 +113,7 @@ pub(super) fn clock_interval(ns: u64) -> i128 {
 #[derive(Clone, Copy)]
 enum ClockAnchor {
     Initial,
-    Audio {
+    External {
         ns: u64,
         clock: Pcr,
     },
@@ -207,25 +229,17 @@ impl Interval {
 }
 
 impl TemporalMux {
-    pub(super) fn new(plan: Arc<VvcTemporalPlan>, interval_ns: u64) -> Self {
+    pub(super) fn new(plan: Arc<VvcTemporalPlan>) -> Self {
         Self {
             representations: vec![Representation::default(); plan.ranges().len()].into(),
             plan,
             declarations: Arc::default(),
             layer: None,
             dci: None,
-            limits: Arc::default(),
-            interval: clock_interval(interval_ns),
-            last_dts: None,
-            anchor: ClockAnchor::Initial,
-            pending: Arc::default(),
         }
     }
 
     pub(super) fn start_segment(&mut self) {
-        if let ClockAnchor::Video { segment_start, .. } = &mut self.anchor {
-            *segment_start = true;
-        }
         for member in Arc::make_mut(&mut self.representations) {
             member.assembler = Arc::default();
         }
@@ -286,35 +300,10 @@ impl TemporalMux {
             sps
         };
         let mut streams = Vec::with_capacity(self.plan.ranges().len());
-        let mut limits = Vec::with_capacity(self.plan.ranges().len());
         for &(pid, range) in self.plan.ranges() {
             let descriptor = descriptor(config, profile, range.temporal_id_max())?;
             streams.push(self.plan.pmt_stream(pid, descriptor)?);
-            // A DCI can describe a higher level than this CVS. The SPS
-            // controls the actual transport rate and CPB, even then.
-            let limit = sequence
-                .nal_hrd_limits(range.temporal_id_max())
-                .ctx(Error::EncodeVideoAccessUnit, |e| {
-                    frame!("mpegts.mux.vvc.hrd", pid = pid.get()).with_reason(e.diagnostic())
-                })?;
-            if i128::from(limit.bit_rate()) * self.interval < TS_PACKET_LEN as i128 * BYTE_WORK {
-                return Err(unsupported(
-                    pid,
-                    "VVC transport rate too low for PCR interval",
-                ));
-            }
-            if limits
-                .iter()
-                .any(|prior: &VvcNalHrdLimits| prior.bit_rate() > limit.max_bit_rate())
-            {
-                return Err(unsupported(
-                    pid,
-                    "VVC representation leak rate below a contributing PID rate",
-                ));
-            }
-            limits.push(limit);
         }
-        self.limits = limits.into();
         self.layer = Some(config.layer_id());
         if streams == self.declarations.as_ref() {
             return Ok(false);
@@ -449,6 +438,117 @@ impl TemporalMux {
         Ok(())
     }
 
+    pub(super) fn destination(&mut self, index: usize) -> (Pid, &mut u8, Option<u8>) {
+        let base_cc = (index != 0).then_some(self.representations[0].next_cc);
+        (
+            self.plan.ranges()[index].0,
+            &mut Arc::make_mut(&mut self.representations)[index].next_cc,
+            base_cc,
+        )
+    }
+}
+
+impl VvcClock {
+    pub(super) fn new(interval_ns: u64) -> Self {
+        Self {
+            pids: Arc::default(),
+            interval: clock_interval(interval_ns),
+            last_dts: None,
+            anchor: ClockAnchor::Initial,
+            pending: None,
+        }
+    }
+
+    pub(super) fn start_segment(&mut self) {
+        if let ClockAnchor::Video { segment_start, .. } = &mut self.anchor {
+            *segment_start = true;
+        }
+    }
+
+    // A DCI can describe a higher level than this CVS. Even in that
+    // case the active SPS controls the transport rate and CPB size.
+    pub(super) fn configure(
+        &mut self,
+        config: &VvcConfig,
+        base: Pid,
+        temporal: Option<&TemporalMux>,
+        selected_tid: Option<u8>,
+    ) -> Result<()> {
+        if !config.is_independent_layer() {
+            return Err(unsupported(
+                base,
+                "VVC transport requires an independent picture layer",
+            ));
+        }
+        let sequence = config.sequence();
+        let mut pids = Vec::with_capacity(temporal.map_or(1, |t| t.plan.ranges().len()));
+        let mut add = |pid: Pid, highest_tid: u8| -> Result<()> {
+            let limits = sequence
+                .nal_hrd_limits(highest_tid)
+                .ctx(Error::EncodeVideoAccessUnit, |e| {
+                    frame!("mpegts.mux.vvc.hrd", pid = pid.get()).with_reason(e.diagnostic())
+                })?;
+            if i128::from(limits.bit_rate()) * self.interval < TS_PACKET_LEN as i128 * BYTE_WORK {
+                return Err(unsupported(
+                    pid,
+                    "VVC transport rate too low for PCR interval",
+                ));
+            }
+            if pids
+                .iter()
+                .any(|prior: &ClockPid| prior.limits.bit_rate() > limits.max_bit_rate())
+            {
+                return Err(unsupported(
+                    pid,
+                    "VVC representation leak rate below a contributing PID rate",
+                ));
+            }
+            // A configuration update is not a clock discontinuity. The
+            // fixed mux plan keeps the PID order stable across updates.
+            let transport = self
+                .pids
+                .get(pids.len())
+                .map(|p| p.transport.clone())
+                .unwrap_or_default();
+            pids.push(ClockPid {
+                pid,
+                highest_tid,
+                limits,
+                transport,
+            });
+            Ok(())
+        };
+        if let Some(t) = temporal {
+            for &(pid, range) in t.plan.ranges() {
+                add(pid, range.temporal_id_max())?;
+            }
+        } else {
+            add(
+                base,
+                selected_tid.unwrap_or(sequence.prefix.sps_max_sublayers_minus1),
+            )?;
+        }
+        self.pids = pids.into();
+        Ok(())
+    }
+
+    pub(super) fn bind_unit(
+        &mut self,
+        unit: &VvcAccessUnit,
+        base: Pid,
+        temporal: Option<&TemporalMux>,
+        newly_bound: bool,
+    ) -> Result<()> {
+        let tid = unit
+            .operating_point()
+            .highest_tid()
+            .min(unit.config().sequence().prefix.sps_max_sublayers_minus1);
+        if newly_bound || (temporal.is_none() && self.pids[0].highest_tid != tid) {
+            self.configure(unit.config(), base, temporal, Some(tid))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn advance_clock(
         &mut self,
         index: usize,
@@ -457,9 +557,9 @@ impl TemporalMux {
         dts: Timestamp33,
         pts: Timestamp33,
     ) -> Result<i128> {
-        // §2.23.3 aggregates AUs in ascending DTS order. Test in the actual
-        // PES timebase, where distinct nanosecond instants can coincide.
-        let pid = self.plan.ranges()[index].0;
+        // Check in the actual PES timebase, where distinct nanosecond
+        // instants can coincide. An omitted DTS is represented by PTS.
+        let pid = self.pids[index].pid;
         let half =
             nonnegative_ticks_to_ns(HALF_MODULO_33).expect("33-bit timestamp fits nanoseconds");
         if let Some((last, last_ticks, _)) = self.last_dts
@@ -469,16 +569,13 @@ impl TemporalMux {
         {
             return Err(unsupported(
                 pid,
-                "VVC temporal DTS must advance unambiguously at 90 kHz",
+                "VVC DTS must advance unambiguously at 90 kHz",
             ));
         }
         if pts_ns.abs_diff(dts_ns) > half
             || signed_mod33_diff(pts.get(), dts.get()) == -HALF_MODULO_33
         {
-            return Err(unsupported(
-                pid,
-                "ambiguous VVC temporal presentation timestamp",
-            ));
+            return Err(unsupported(pid, "ambiguous VVC presentation timestamp"));
         }
         let decoded = self.last_dts.map_or_else(
             || i128::from(dts.get()),
@@ -488,17 +585,15 @@ impl TemporalMux {
         Ok(decoded * i128::from(PCR_EXTENSION_MOD))
     }
 
-    pub(super) fn destination(&mut self, index: usize) -> (Pid, &mut u8) {
-        (
-            self.plan.ranges()[index].0,
-            &mut Arc::make_mut(&mut self.representations)[index].next_cc,
-        )
-    }
-
-    // Before video is announced the PMT can assign the clock to audio.
-    // A segment boundary does not erase an already transmitted clock.
-    pub(super) fn audio_clock(&mut self, ns: u64, clock: Pcr) {
-        self.anchor = ClockAnchor::Audio { ns, clock };
+    // A previous video codec or audio-only PMT may already have put
+    // a PCR on the wire. A segment boundary cannot erase that clock.
+    pub(super) fn external_clock(&mut self, ns: u64, clock: Pcr) {
+        if matches!(self.anchor, ClockAnchor::Video { .. }) {
+            self.pids = Arc::default();
+            self.pending = None;
+            self.last_dts = None;
+        }
+        self.anchor = ClockAnchor::External { ns, clock };
     }
 
     // Output buffers can be cleared or replaced after every push. Count
@@ -518,9 +613,10 @@ impl TemporalMux {
         let prior = tail + interval.other_packets * TS_PACKET_LEN;
         let body = interval.pes_packets * TS_PACKET_LEN;
         let mut feed = |i: usize, start: usize, bytes: usize| {
-            Arc::make_mut(&mut self.representations)[i].transport.feed(
-                self.plan.ranges()[i].0,
-                self.limits[i].bit_rate(),
+            let stream = &mut Arc::make_mut(&mut self.pids)[i];
+            stream.transport.feed(
+                stream.pid,
+                stream.limits.bit_rate(),
                 interval.arrival(start),
                 interval.arrival(start + bytes - 1),
                 bytes,
@@ -548,32 +644,32 @@ impl TemporalMux {
     ) -> Result<()> {
         if decode - start > STD_MAX_DELAY {
             return Err(unsupported(
-                self.plan.ranges()[index].0,
+                self.pids[index].pid,
                 "VVC delivery exceeds the STD delay",
             ));
         }
         // Charge all ES bytes from the beginning of their arrival window
         // until their DTS, independently for each decodable PID prefix.
-        let pending = Arc::make_mut(&mut self.pending);
+        let pending = Arc::make_mut(self.pending.get_or_insert_default());
         while pending.front().is_some_and(|old| old.decode <= start) {
             pending.pop_front();
         }
         if pending.len() >= MAX_BUFFERED_AUS {
             return Err(unsupported(
-                self.plan.ranges()[index].0,
+                self.pids[index].pid,
                 "VVC buffered AU limit exceeded",
             ));
         }
-        for (k, limit) in self.limits.iter().enumerate() {
+        for (k, stream) in self.pids.iter().enumerate() {
             let retained = pending
                 .iter()
                 .filter(|au| au.pid_index <= k)
                 .map(|au| au.bytes as u64)
                 .sum::<u64>();
             let added = if index <= k { bytes as u64 } else { 0 };
-            if retained + added > limit.cpb_size_bits() / 8 {
+            if retained + added > stream.limits.cpb_size_bits() / 8 {
                 return Err(unsupported(
-                    self.plan.ranges()[k].0,
+                    stream.pid,
                     "VVC elementary stream buffer would overflow",
                 ));
             }
@@ -595,10 +691,11 @@ impl TemporalMux {
         header: &PesHeader,
         payload_len: usize,
         random_access: bool,
+        base_cc: Option<u8>,
     ) -> Result<ClockBatch> {
-        let pid = self.plan.ranges()[index].0;
-        let base = self.plan.base_pid();
-        let (previous, mut other, inline) = match self.anchor {
+        let pid = self.pids[index].pid;
+        let base = self.pids[0].pid;
+        let (previous, mut other, boundary) = match self.anchor {
             ClockAnchor::Video {
                 ticks,
                 other,
@@ -610,19 +707,16 @@ impl TemporalMux {
             ),
             _ => (None, 0, true),
         };
-        if inline && index != 0 {
+        if boundary && index != 0 {
             return Err(unsupported(
                 pid,
                 "VVC clock requires an initial base picture",
             ));
         }
-        let af = super::first_adaptation(random_access, inline.then_some(pcr(0)));
-        let overhead = af.map(|a| a.total_len()).transpose()?.unwrap_or(0);
-        let packets = (payload_len + header.encoded_len() + overhead).div_ceil(TS_MAX_PAYLOAD_LEN);
         let rate = self
-            .limits
+            .pids
             .iter()
-            .map(|l| l.bit_rate())
+            .map(|p| p.limits.bit_rate())
             .min()
             .ok_or_else(|| unsupported(base, "missing VVC clock parameters"))?;
         let rate = i128::from(rate);
@@ -631,9 +725,19 @@ impl TemporalMux {
         // rate. PES headers are removed instantaneously at that stage.
         let lead = ((TB_BYTES + 1) * BYTE_WORK + rate - 1) / rate;
         let end = decode - lead;
+        // When one intermediate PCR is due, carry it on the first base
+        // payload. A separate clock-only packet can overflow a low-rate TB.
+        let split = previous.is_some_and(|last| {
+            let span = end - last;
+            span > self.interval && span <= 2 * self.interval
+        });
+        let inline = boundary || (index == 0 && split);
+        let af = super::first_adaptation(random_access, inline.then_some(pcr(0)));
+        let overhead = af.map(|a| a.total_len()).transpose()?.unwrap_or(0);
+        let packets = (payload_len + header.encoded_len() + overhead).div_ceil(TS_MAX_PAYLOAD_LEN);
         let mut batch = ClockBatch {
             base,
-            base_cc: (index != 0).then_some(self.representations[0].next_cc),
+            base_cc,
             opening: None,
             markers: smallvec::SmallVec::new(),
             next: 0,
@@ -646,11 +750,14 @@ impl TemporalMux {
             }
             let mut start = last;
             if inline {
-                // The first base PES at a boundary gets its own PCR.
                 // Weight each side by the packets entering the base TB.
                 // Audio/PSI affect the wire rate but do not consume its
                 // drain budget. The bridge checks their actual positions.
                 start += (end - last) / (1 + packets) as i128;
+                if split {
+                    // Keep both intervals in budget even for a large IDR.
+                    start = start.max(end - self.interval);
+                }
                 self.bridge(&mut batch, last, start, other)?;
                 other = 0;
             }
@@ -683,9 +790,9 @@ impl TemporalMux {
                 // At EOF extrapolate the final PCR packet's stuffing.
                 // Otherwise the next measured interval charges it once.
                 let tail = TS_PACKET_LEN - 1 - PCR_OFFSET;
-                self.representations[0].transport.clone().feed(
+                self.pids[0].transport.clone().feed(
                     base,
-                    self.limits[0].bit_rate(),
+                    self.pids[0].limits.bit_rate(),
                     span.arrival(span.bytes() + 1),
                     span.arrival(span.bytes() + tail),
                     tail,
@@ -707,7 +814,7 @@ impl TemporalMux {
     // Seed the first interval at or below the slowest Rx, adding the
     // clock-only packets themselves to the byte budget.
     fn first_window(&mut self, end: i128, remaining: usize, step: i128) -> Result<(i128, i128)> {
-        let base = self.plan.base_pid();
+        let base = self.pids[0].pid;
         let per_interval = self.interval / step;
         let count = if remaining == 0 {
             1
@@ -720,7 +827,7 @@ impl TemporalMux {
             (remaining as i128 + per_interval - 2) / (per_interval - 1)
         };
         let start = end - (remaining as i128 + count) * step;
-        let first = if let ClockAnchor::Audio { ns, clock } = self.anchor {
+        let first = if let ClockAnchor::External { ns, clock } = self.anchor {
             let now = self.last_dts.expect("advanced video DTS").0;
             let gap = (start - i128::from(clock.ticks_27mhz()))
                 .rem_euclid(i128::from(PCR_TICKS_27MHZ_MOD));
@@ -730,22 +837,19 @@ impl TemporalMux {
             {
                 return Err(unsupported(
                     base,
-                    "VVC delivery cannot continue the existing audio PCR",
+                    "VVC delivery cannot continue the existing program clock",
                 ));
             }
-            // Account for the entire prefix even if the last audio
+            // Account for the entire prefix even if the preceding
             // clock's interval leaves no time to drain any of it.
             start
         } else {
             start - (PCR_OFFSET as i128 * step + TS_PACKET_LEN as i128 - 1) / TS_PACKET_LEN as i128
         };
-        Arc::make_mut(&mut self.representations)[0].transport.feed(
-            base,
-            self.limits[0].bit_rate(),
-            first,
-            start,
-            PCR_OFFSET + 1,
-        )?;
+        let stream = &mut Arc::make_mut(&mut self.pids)[0];
+        stream
+            .transport
+            .feed(base, stream.limits.bit_rate(), first, start, PCR_OFFSET + 1)?;
         Ok((start, count))
     }
 

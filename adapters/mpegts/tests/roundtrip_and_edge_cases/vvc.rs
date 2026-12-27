@@ -1738,6 +1738,81 @@ fn unused_suffix_aps_allows_idr_entry_without_becoming_available_on_the_new_outp
 }
 
 #[test]
+fn ordinary_vvc_clock_yields_to_avc_and_resumes_on_the_same_pid() {
+    let mut muxer = MpegTsMuxer::new(MpegTsMuxConfig {
+        base_timestamp_ticks: BASE,
+        ..Default::default()
+    })
+    .unwrap();
+    let idr = &vtm_units()[0];
+    let mut out = BytesMut::new();
+    muxer
+        .push_frame(&video(idr.clone(), 0, 0), &mut out)
+        .unwrap();
+    let avc = || [h264_config(0).0, h264_video(30_000_000, 30_000_000, true)];
+    let from = out.len();
+    for frame in avc() {
+        muxer.push_frame(&frame, &mut out).unwrap();
+    }
+    let payloads = |bytes: &[u8]| {
+        bytes
+            .as_chunks::<TS_PACKET_LEN>()
+            .0
+            .iter()
+            .map(|data| TsPacket::decode_exact(data.as_slice()).unwrap())
+            .filter(|p| p.pid.get() == PID)
+            .map(|p| (p.adaptation_field, p.payload))
+            .collect::<Vec<_>>()
+    };
+    let actual = payloads(&out[from..]);
+    assert_eq!(actual, payloads(&mux(avc(), BASE)));
+    assert_eq!(
+        actual[0].0.as_ref().unwrap().pcr.unwrap().ticks_27mhz(),
+        (BASE + 2700) * 300
+    );
+    let before = out.clone();
+    assert!(matches!(
+        muxer.push_frame(&video(idr.clone(), 2700, 2700), &mut out),
+        Err(MpegTsAdapterError::UnsupportedVvc { pid: PID, .. })
+    ));
+    assert_eq!(out, before);
+    muxer
+        .push_frame(&video(idr.clone(), 5400, 5400), &mut out)
+        .unwrap();
+    let maps = out
+        .as_chunks::<TS_PACKET_LEN>()
+        .0
+        .iter()
+        .map(|data| TsPacket::decode_exact(data.as_slice()).unwrap())
+        .filter(|p| p.pid.get() == DEFAULT_PMT_PID)
+        .map(|p| {
+            let map = PmtSection::decode_exact(&p.payload[1..]).unwrap();
+            assert_eq!(map.pcr_pid.get(), PID);
+            assert!(map.streams[0].descriptors.is_empty());
+            (map.version_number, map.streams[0].stream_type)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        maps,
+        [
+            (0, stream_type::VVC),
+            (1, stream_type::AVC),
+            (2, stream_type::VVC)
+        ]
+    );
+    let frames = trace(&out[before.len()..], 17, Default::default()).unwrap();
+    assert_eq!(unit_of(&frames[1].frame), idr);
+    assert_eq!(
+        frames[1].vvc_source.as_ref().unwrap().pes[0]
+            .header
+            .pts
+            .unwrap()
+            .get(),
+        BASE + 5400
+    );
+}
+
+#[test]
 fn audio_triggered_pmt_generation_refreshes_video_parameter_sets() {
     let units = vtm_units();
     let mut muxer = MpegTsMuxer::new(MpegTsMuxConfig {

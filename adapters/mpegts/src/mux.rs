@@ -182,6 +182,7 @@ pub struct MpegTsMuxer {
     last_pcr_ns: Option<u64>,
     video: Option<VideoTrackState>,
     vvc_temporal: Option<TemporalMux>,
+    vvc_clock: vvc::VvcClock,
     audio: Option<AudioTrackState>,
     emitted_opus_trim: bool,
 }
@@ -270,10 +271,8 @@ impl MpegTsMuxPlan {
             last_psi_ns: None,
             last_pcr_ns: None,
             video: None,
-            vvc_temporal: self
-                .temporal
-                .clone()
-                .map(|plan| TemporalMux::new(plan, self.config.pcr_interval_ns)),
+            vvc_temporal: self.temporal.clone().map(TemporalMux::new),
+            vvc_clock: vvc::VvcClock::new(self.config.pcr_interval_ns),
             audio: None,
             emitted_opus_trim: false,
         }
@@ -324,6 +323,7 @@ impl MpegTsMuxer {
         if let Some(temporal) = &mut self.vvc_temporal {
             temporal.start_segment();
         }
+        self.vvc_clock.start_segment();
     }
 
     /// Mux one [`MediaFrame`] into zero or more 188-byte TS packets appended to `out`.
@@ -344,6 +344,7 @@ impl MpegTsMuxer {
         let saved_last_pcr_ns = self.last_pcr_ns;
         let saved_video = self.video.clone();
         let saved_temporal = self.vvc_temporal.clone();
+        let saved_clock = self.vvc_clock.clone();
         let saved_audio = self.audio.clone();
         let saved_emitted_opus_trim = self.emitted_opus_trim;
 
@@ -393,6 +394,7 @@ impl MpegTsMuxer {
             self.last_pcr_ns = saved_last_pcr_ns;
             self.video = saved_video;
             self.vvc_temporal = saved_temporal;
+            self.vvc_clock = saved_clock;
             self.audio = saved_audio;
             self.emitted_opus_trim = saved_emitted_opus_trim;
         }
@@ -500,6 +502,12 @@ impl MpegTsMuxer {
                 {
                     self.bump_pmt();
                 }
+                self.vvc_clock.configure(
+                    cfg,
+                    self.config.video_pid,
+                    self.vvc_temporal.as_ref(),
+                    None,
+                )?;
                 self.video = Some(VideoTrackState::Vvc {
                     config: cfg.as_ref().clone(),
                     sent_suffix_aps,
@@ -572,11 +580,7 @@ impl MpegTsMuxer {
         if let Some(VideoTrackState::Vvc { refresh, .. }) = &mut self.video
             && *refresh == VvcRefresh::Current
         {
-            *refresh = if self.vvc_temporal.is_some() {
-                VvcRefresh::AtNextTemporalZero
-            } else {
-                VvcRefresh::Required
-            };
+            *refresh = VvcRefresh::AtNextTemporalZero;
         }
         self.pmt_version = (self.pmt_version + 1) & 0x1F;
         self.psi_dirty = true;
@@ -701,11 +705,21 @@ impl MpegTsMuxer {
         )?;
         let start = out.len();
         self.maybe_emit_psi(dts_ns, is_keyframe, out)?;
-        if let Some(temporal) = &mut self.vvc_temporal {
-            let decode = temporal.advance_clock(index, dts_ns, pts_ns, dts.unwrap_or(pts), pts)?;
-            temporal.account_other(out.len() - start)?;
-            let clocks = temporal.schedule(index, decode, &header, au.len(), is_keyframe)?;
-            let (pid, cc) = temporal.destination(index);
+        if codec == VideoCodecCommon::VVC {
+            let decode =
+                self.vvc_clock
+                    .advance_clock(index, dts_ns, pts_ns, dts.unwrap_or(pts), pts)?;
+            self.vvc_clock.account_other(out.len() - start)?;
+            let (pid, cc, base_cc) = if let Some(temporal) = &mut self.vvc_temporal {
+                temporal.destination(index)
+            } else {
+                (self.config.video_pid, &mut self.video_cc, None)
+            };
+            let clocks =
+                self.vvc_clock
+                    .schedule(index, decode, &header, au.len(), is_keyframe, base_cc)?;
+            // The next non-VVC video uses its own PCR cadence.
+            self.last_pcr_ns = None;
             return emit_pes(
                 pid,
                 cc,
@@ -720,7 +734,8 @@ impl MpegTsMuxer {
         let pcr = self
             .should_emit_pcr(true, dts_ns, is_keyframe)
             .then(|| self.pcr_at(dts_ns));
-        if pcr.is_some() {
+        if let Some(clock) = pcr {
+            self.vvc_clock.external_clock(dts_ns, clock);
             self.last_pcr_ns = Some(dts_ns);
         }
         emit_pes(
@@ -783,6 +798,12 @@ impl MpegTsMuxer {
                 reason: "a temporal representation requires a TemporalId 0 configuration first",
             });
         }
+        self.vvc_clock.bind_unit(
+            unit,
+            self.config.video_pid,
+            self.vvc_temporal.as_ref(),
+            !matches!(self.video, Some(VideoTrackState::Vvc { .. })),
+        )?;
         if !sent_suffix_aps.advance(unit) {
             return Err(MpegTsAdapterError::UnsupportedVvc {
                 pid,
@@ -1110,9 +1131,7 @@ impl MpegTsMuxer {
             .should_emit_pcr(false, ts_ns, false)
             .then(|| self.pcr_at(ts_ns));
         if let Some(clock) = pcr {
-            if let Some(temporal) = &mut self.vvc_temporal {
-                temporal.audio_clock(ts_ns, clock);
-            }
+            self.vvc_clock.external_clock(ts_ns, clock);
             self.last_pcr_ns = Some(ts_ns);
         }
         emit_pes(
@@ -1125,10 +1144,7 @@ impl MpegTsMuxer {
             &framed,
             out,
         )?;
-        if let Some(temporal) = &mut self.vvc_temporal {
-            temporal.account_other(out.len() - start)?;
-        }
-        Ok(())
+        self.vvc_clock.account_other(out.len() - start)
     }
 }
 
