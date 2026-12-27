@@ -141,7 +141,7 @@ handshake_codes! {
     phases {
         0xffff_fffd => Done, "DONE", "Handshake completion.";
         0xffff_fffe => Agreement, "AGREEMENT", "Acknowledges a rendezvous conclusion.";
-        0xffff_ffff => Conclusion, "CONCLUSION", "Concludes the handshake after the initial exchange.";
+        0xffff_ffff => Conclusion, "CONCLUSION", "Marks the conclusion phase, which can include requests, responses and retransmissions.";
         0x0000_0000 => WaveAHand, "WAVEHAND", "Opens a rendezvous handshake.";
         0x0000_0001 => Induction, "INDUCTION", "Exchanges a cookie in the caller-listener handshake.";
     }
