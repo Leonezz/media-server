@@ -1,4 +1,4 @@
-//! RFC 9639 §§9.1.1–9.1.4. Selectors survive re-encoding even where a
+//! RFC 9639 §§9.1.1–9.1.4 and §9.2.7. Selectors survive re-encoding even where a
 //! literal and a table entry can both describe the same audio properties.
 use crate::FlacError;
 use wire_codec::InspectLabel;
@@ -92,4 +92,9 @@ code_table!(DepthCode, "flac.bit_depth", "9.1.4", DepthCode, {
     5 => Bits20: "20 bits per sample",
     6 => Bits24: "24 bits per sample",
     7 => Bits32: "32 bits per sample",
+});
+
+code_table!(ResidualMethod, "flac.residual_coding_method", "9.2.7", ResidualMethod, {
+    0 => Rice4: "Partitioned Rice with 4-bit parameters",
+    1 => Rice5: "Partitioned Rice with 5-bit parameters",
 });
