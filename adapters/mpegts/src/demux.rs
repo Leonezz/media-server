@@ -1493,10 +1493,11 @@ impl MpegTsStreamDemuxEngine {
                             .streams
                             .contains_key(&program.base().elementary_pid.get());
                     self.vvc = Some(Box::new(VvcStream::new(&program, remapped)));
-                } else if self.pcr_pid != Some(section.pcr_pid)
-                    && let Some(stream) = &mut self.vvc
-                {
-                    stream.forget_pcr();
+                } else if let Some(stream) = &mut self.vvc {
+                    stream.refresh_declarations(&program);
+                    if self.pcr_pid != Some(section.pcr_pid) {
+                        stream.forget_pcr();
+                    }
                 }
             }
             self.pcr_pid = Some(section.pcr_pid);

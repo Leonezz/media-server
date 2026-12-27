@@ -226,6 +226,27 @@ impl Pending {
                 })
     }
 
+    // A speculative PCR boundary must leave the scan position, source
+    // map and partially accumulated AU intact on a failed probe.
+    fn take_for_probe(&mut self) -> RawAu {
+        let len = self.bytes.len();
+        RawAu {
+            terminal: self.terminal_at(len),
+            bytes: std::mem::take(&mut self.bytes).freeze(),
+            pes: std::mem::take(&mut self.pes),
+            slices: self.map.sub_slices(0..len),
+            packet_seqs: std::mem::take(&mut self.packet_seqs),
+            time: std::mem::take(&mut self.time),
+        }
+    }
+
+    fn restore_probe(&mut self, au: RawAu) {
+        self.bytes = au.bytes.into();
+        self.pes = au.pes;
+        self.packet_seqs = au.packet_seqs;
+        self.time = au.time;
+    }
+
     /// The second result says whether the following AU begins in the same
     /// PES as this one, whose only timestamp has therefore been consumed.
     fn take(&mut self, len: usize) -> (RawAu, bool) {
@@ -282,6 +303,13 @@ enum Drain {
     End,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    Ordered,
+    Clock,
+    ClockTail,
+}
+
 impl RawAu {
     fn dts(&self) -> i128 {
         let Time::Queued(dts) = self.time else {
@@ -318,19 +346,44 @@ impl Elementary {
         self.declaration.elementary_pid
     }
 
+    fn head(&self) -> Option<i128> {
+        if let Some(au) = self.ready.front() {
+            return Some(au.dts());
+        }
+        if self.pending.saw_aud
+            && let Time::Queued(dts) = self.pending.time
+        {
+            return Some(dts);
+        }
+        None
+    }
+
     fn matches(&self, next: &PmtStream) -> bool {
         if self.pid() != next.elementary_pid || self.declaration.stream_type != next.stream_type {
             return false;
         }
-        // Compare the complete descriptor multiset. Repeated descriptors
-        // are legal and a changed count must still retire this mapping.
+        // An SPS change can update the advertised profile, tier or level
+        // without changing any PID or temporal assignment (§2.6.130).
+        // A changed descriptor count must still retire this mapping.
+        let equivalent = |a: &TsDescriptor, b: &TsDescriptor| match (a, b) {
+            (TsDescriptor::VvcVideo(a), TsDescriptor::VvcVideo(b)) => {
+                a.temporal_range == b.temporal_range
+                    && a.video_properties == b.video_properties
+                    && a.vvc_still_present_flag == b.vvc_still_present_flag
+                    && a.vvc_24hr_picture_present_flag == b.vvc_24hr_picture_present_flag
+                    && a.progressive_source_flag == b.progressive_source_flag
+                    && a.interlaced_source_flag == b.interlaced_source_flag
+                    && a.non_packed_constraint_flag == b.non_packed_constraint_flag
+            }
+            _ => a == b,
+        };
         let old = &self.declaration.descriptors;
         let new = &next.descriptors;
         old == new
             || (old.len() == new.len()
                 && old.iter().all(|d| {
-                    old.iter().filter(|&item| item == d).count()
-                        == new.iter().filter(|&item| item == d).count()
+                    old.iter().filter(|item| equivalent(item, d)).count()
+                        == new.iter().filter(|item| equivalent(item, d)).count()
                 }))
     }
 
@@ -451,7 +504,7 @@ struct DecodeOrder {
     pcr: Option<i128>,
     // Repeated PCRs cannot resolve a low-delay HRD exception or missing
     // parameter history. Try again only once the next head changes.
-    waiting_for_head: Option<i128>,
+    waiting_for_head: Option<(i128, Option<usize>)>,
     bytes: usize,
     packets: usize,
 }
@@ -565,6 +618,19 @@ impl VvcStream {
                 .elements
                 .iter()
                 .all(|e| program.elements().iter().any(|p| e.matches(p.stream)))
+    }
+
+    pub(super) fn refresh_declarations(&mut self, program: &VvcProgram<'_>) {
+        for e in &mut self.elements {
+            let next = program
+                .elements()
+                .iter()
+                .find(|p| p.stream.elementary_pid == e.pid())
+                .expect("unchanged VVC PID mapping");
+            if &e.declaration != next.stream {
+                e.declaration.clone_from(next.stream);
+            }
+        }
     }
 
     pub(super) fn pid(&self) -> Pid {
@@ -731,7 +797,7 @@ impl VvcStream {
         let e = &self.elements[index];
         e.check_budget(au.bytes.len(), au.packet_seqs.len(), config)?;
         if self.elements.len() == 1 {
-            self.emit(index, au, false, out)?;
+            self.emit(index, au, Proof::Ordered, out)?;
         } else {
             if !matches!(au.time, Time::Queued(_)) {
                 return Err(e.unsupported("no timestamp for the start of this access unit"));
@@ -857,23 +923,39 @@ impl VvcStream {
                 .elements
                 .iter()
                 .enumerate()
-                .filter_map(|(i, e)| e.ready.front().map(|au| (au.dts(), i)))
+                .filter_map(|(i, e)| e.head().map(|time| (time, i)))
                 .min()
             else {
                 unreachable!("queued packet references imply a queued AU")
             };
-            let mut by_pcr = false;
+            let selected = &self.elements[index];
+            let pending = selected.ready.is_empty();
+            let mut proof = if pending {
+                // A sublayer may disappear (§2.6.130 note 5). If it is
+                // blocking a later delimited picture, §2.23.3 forbids more
+                // data for this AU past its DTS except under low-delay HRD.
+                // Never interpret an unfinished PES or possible next AUD
+                // prefix as a final slice of the candidate picture.
+                let p = &selected.pending;
+                if !matches!(mode, Drain::Live)
+                    || self.order.pcr.is_none_or(|ticks| ticks < dts)
+                    || out.active_pes.contains_key(&selected.pid().get())
+                    || !p.saw_vcl
+                    || p.possible_aud_start() != p.bytes.len()
+                {
+                    return Ok(());
+                }
+                Proof::ClockTail
+            } else {
+                Proof::Ordered
+            };
             for (i, e) in self.elements.iter().enumerate() {
                 if i == index {
                     continue;
                 }
                 // A confirmed AUD and its PES timestamp can bound the next
                 // AU without assuming that its final NAL is complete.
-                let head = if let Some(au) = e.ready.front() {
-                    au.dts()
-                } else if e.pending.saw_aud
-                    && let Time::Queued(time) = e.pending.time
-                {
+                let head = if let Some(time) = e.head() {
                     time
                 } else if !e.pending.bytes.is_empty() {
                     return Ok(());
@@ -884,53 +966,65 @@ impl VvcStream {
                             if self.order.pcr.is_some_and(|ticks| ticks >= dts)
                                 && !out.active_pes.contains_key(&e.pid().get()) =>
                         {
-                            by_pcr = true;
+                            if proof == Proof::Ordered {
+                                proof = Proof::Clock;
+                            }
                             continue;
                         }
                         _ => return Ok(()),
                     }
                 };
-                if head < dts {
-                    return Ok(());
-                }
                 if head == dts {
                     return Err(e.unsupported("duplicate DTS across VVC elementary streams"));
                 }
             }
-            if by_pcr
+            let key = (dts, pending.then_some(selected.pending.bytes.len()));
+            if proof != Proof::Ordered
                 && ((self.last_config.is_none() && index != 0)
-                    || self.order.waiting_for_head == Some(dts))
+                    || self.order.waiting_for_head == Some(key))
             {
                 // A missing first base AU has not established its HRD yet.
                 return Ok(());
             }
-            let au = self.elements[index]
-                .ready
-                .pop_front()
-                .expect("selected head");
+            let e = &mut self.elements[index];
+            let au = if pending {
+                e.pending.take_for_probe()
+            } else {
+                e.ready.pop_front().expect("selected head")
+            };
             let bytes = au.bytes.len();
             let packets = au.packet_seqs.len();
-            if !self.emit(index, au, by_pcr, out)? {
-                self.order.waiting_for_head = Some(dts);
+            if let Some(deferred) = self.emit(index, au, proof, out)? {
+                let e = &mut self.elements[index];
+                if pending {
+                    e.pending.restore_probe(deferred);
+                } else {
+                    e.ready.push_front(deferred);
+                }
+                self.order.waiting_for_head = Some(key);
                 return Ok(());
             }
             self.order.waiting_for_head = None;
             self.order.committed = Some(dts);
-            self.order.bytes -= bytes;
-            self.order.packets -= packets;
+            if pending {
+                self.elements[index].pending = Pending::default();
+            } else {
+                self.order.bytes -= bytes;
+                self.order.packets -= packets;
+            }
         }
         Ok(())
     }
 
-    // False means that the candidate remains queued under the low-delay
-    // HRD exception. No decoder, timestamp or source has been committed.
+    // Returning the raw AU defers an unproven clock boundary. No decoder,
+    // timestamp, partial bytes or packet sources have been committed.
     fn emit(
         &mut self,
         index: usize,
         raw: RawAu,
-        by_pcr: bool,
+        proof: Proof,
         out: &mut VvcOutput<'_>,
-    ) -> Result<bool> {
+    ) -> Result<Option<RawAu>> {
         let pid = self.pid();
         let e = &self.elements[index];
         let physical_pid = e.pid();
@@ -940,15 +1034,18 @@ impl VvcStream {
         let Some(&seq) = raw.packet_seqs.first() else {
             return Err(e.unsupported("missing source for a VVC access unit"));
         };
-        let stream =
-            VvcAnnexB::decode_exact(raw.bytes.clone()).ctx(Error::DecodeVideoAccessUnit, |e| {
-                frame!(
-                    "mpegts.vvc.annex_b",
-                    pid = physical_pid.get(),
-                    packet_seq = seq
-                )
-                .with_reason(e.diagnostic())
-            })?;
+        let stream = VvcAnnexB::decode_exact(raw.bytes.clone());
+        if stream.is_err() && proof == Proof::ClockTail {
+            return Ok(Some(raw));
+        }
+        let stream = stream.ctx(Error::DecodeVideoAccessUnit, |e| {
+            frame!(
+                "mpegts.vvc.annex_b",
+                pid = physical_pid.get(),
+                packet_seq = seq
+            )
+            .with_reason(e.diagnostic())
+        })?;
         if self.recovering
             && (index != 0
                 || !stream
@@ -956,11 +1053,14 @@ impl VvcStream {
                     .iter()
                     .any(|u| !u.nal.must_discard() && u.nal.header().nal_unit_type.is_idr()))
         {
-            return Ok(true);
+            return Ok((proof == Proof::ClockTail).then_some(raw));
         }
-        let skip = e.redundant_prefix(stream.units())?;
+        let skip = match e.redundant_prefix(stream.units()) {
+            Err(_) if proof == Proof::ClockTail => return Ok(Some(raw)),
+            skip => skip?,
+        };
         let units = &stream.units()[skip..];
-        let unit = if by_pcr {
+        let unit = if proof != Proof::Ordered {
             // An earlier AU could still supply a required parameter set
             // under low-delay HRD. Probe a transactional assembler clone
             // before committing either an error or a new picture.
@@ -970,17 +1070,14 @@ impl VvcStream {
                     self.assembler = probe;
                     unit
                 }
-                _ => {
-                    self.elements[index].ready.push_front(raw);
-                    return Ok(false);
-                }
+                _ => return Ok(Some(raw)),
             }
         } else {
             e.assemble(&mut self.assembler, units, seq)?
         };
         if self.recovering && !unit.can_start_stream() {
             self.assembler.reset();
-            return Ok(true);
+            return Ok(None);
         }
         self.observations
             .observe(physical_pid, unit.temporal_id())
@@ -1006,7 +1103,7 @@ impl VvcStream {
                     .unsupported("no timestamp for the start of this access unit"));
             }
             Time::Queued(_) => unreachable!("queued timestamp was resolved in decoding order"),
-            Time::Preroll => return Ok(true),
+            Time::Preroll => return Ok(None),
             Time::Present {
                 pts_ns,
                 dts_ns,
@@ -1089,7 +1186,7 @@ impl VvcStream {
             after_discontinuity,
             is_synthesized_config: false,
         });
-        Ok(true)
+        Ok(None)
     }
 
     fn check_base_sets(&mut self, index: usize, unit: &VvcAccessUnit) -> Result<()> {
