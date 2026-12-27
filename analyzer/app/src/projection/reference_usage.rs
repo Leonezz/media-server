@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, fmt};
 use serde::{Deserialize, Serialize};
 
 use analyzer_core::{
-    FrameId, PictureReferences,
+    FrameId, PictureReferences, ReferenceSource, SliceReferences,
     model::{MotionVector, PictureGeometry, Prediction, PredictionCell, SampleRows},
 };
 use analyzer_playback::reconstruction::Component;
@@ -20,13 +20,27 @@ pub struct ReferenceSlot {
 }
 
 impl ReferenceSlot {
-    pub fn target(self, picture: &PictureReferences) -> Option<FrameId> {
-        *picture
+    /// Both UIs present the current slice's L0 slots followed by L1.
+    pub fn at_ordinal(
+        slice: usize,
+        refs: &SliceReferences,
+        ordinal: usize,
+    ) -> Option<(Self, ReferenceSource)> {
+        let first = refs.lists[0].len();
+        let list = usize::from(ordinal >= first);
+        let index = if list == 0 { ordinal } else { ordinal - first };
+        Some((Self { slice, list, index }, refs.source(list, index)?))
+    }
+
+    pub fn source(self, picture: &PictureReferences) -> Option<ReferenceSource> {
+        picture
             .slices
             .get(self.slice)?
-            .lists
-            .get(self.list)?
-            .get(self.index)?
+            .source(self.list, self.index)
+    }
+
+    pub fn target(self, picture: &PictureReferences) -> Option<FrameId> {
+        self.source(picture)?.frame_id()
     }
 
     /// A zero vector is observed use. An absent motion map cannot certify
@@ -540,7 +554,7 @@ impl ReferenceUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::{PictureDetails, SliceKind, SliceReferences, SubUnitId, model::BlockRect};
+    use analyzer_core::{PictureDetails, SliceKind, SubUnitId, model::BlockRect};
 
     fn picture() -> PictureReferences {
         PictureReferences {
@@ -558,6 +572,7 @@ mod tests {
                 slice_type: SliceKind::B,
                 colour_plane_id: None,
                 dependent: false,
+                generated: Box::default(),
                 lists: [
                     vec![None, Some(FrameId(2)), Some(FrameId(2))],
                     vec![Some(FrameId(2)), Some(FrameId(3))],
@@ -601,6 +616,54 @@ mod tests {
                 _ => [None; 2],
             },
         })
+    }
+
+    #[test]
+    fn generated_slots_keep_their_list_positions_but_have_no_comparison_target() {
+        use analyzer_core::GeneratedReference;
+
+        let mut picture = picture();
+        let refs = &mut picture.slices[0];
+        refs.lists = [vec![None, Some(FrameId(2))], vec![None, None]];
+        refs.generated = Box::new([
+            GeneratedReference {
+                list: 0,
+                slot: 0,
+                poc: -2,
+            },
+            GeneratedReference {
+                list: 1,
+                slot: 0,
+                poc: 3,
+            },
+        ]);
+        for (ordinal, expected) in [
+            ReferenceSource::Generated { poc: -2 },
+            ReferenceSource::Coded(FrameId(2)),
+            ReferenceSource::Generated { poc: 3 },
+            ReferenceSource::Missing,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (slot, source) = ReferenceSlot::at_ordinal(0, &picture.slices[0], ordinal).unwrap();
+            assert_eq!((slot.list, slot.index), (ordinal / 2, ordinal % 2));
+            assert_eq!(source, expected);
+            assert_eq!(slot.source(&picture), Some(expected));
+            assert_eq!(slot.target(&picture), expected.frame_id());
+        }
+        assert!(ReferenceSlot::at_ordinal(0, &picture.slices[0], 4).is_none());
+        let choose = |p: &PictureReferences| ReferenceSlot::for_comparison(p, Some(0), None);
+        assert_eq!(
+            choose(&picture),
+            Some(ReferenceSlot {
+                slice: 0,
+                list: 0,
+                index: 1
+            })
+        );
+        picture.slices[0].lists[0][1] = None;
+        assert_eq!(choose(&picture), None);
     }
 
     #[test]

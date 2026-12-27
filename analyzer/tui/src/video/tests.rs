@@ -90,6 +90,28 @@ fn draw(
 }
 
 #[test]
+fn vvc_recovery_shows_generated_references_without_offering_to_follow_them() {
+    let bytes = include_bytes!("../../../../codec/vvc/tests/vtm-gdr-p.vvc");
+    let session = Inputs::from_bytes("cold.vvc", bytes.as_slice().into(), None).unwrap();
+    let first = ingest::elementary::assemblies(&session).unwrap().frames()[0].record;
+    let engine = selected(session, first);
+    let mut video = Video::default();
+    let detail = draw(&mut video, &engine, None, true, 80, 28);
+    assert!(detail.contains("Candidates · slice 1/1"), "{detail}");
+    assert!(detail.contains("L0[0]  generated POC 4"), "{detail}");
+    assert!(!detail.contains("missing"), "{detail}");
+    assert!(
+        !detail.contains("Enter select") && !detail.contains("Enter follow"),
+        "{detail}"
+    );
+    assert!(
+        video
+            .key(KeyCode::Enter, engine.active_tab(), None, true)
+            .is_none()
+    );
+}
+
+#[test]
 fn vvc_delayed_display_follows_the_producers_reference_without_a_decode() {
     let bytes = include_bytes!("../../../../codec/vvc/tests/vvenc-b.vvc");
     let session = Inputs::from_bytes("vvenc-b.vvc", bytes.as_slice().into(), None).unwrap();

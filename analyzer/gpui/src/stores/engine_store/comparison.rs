@@ -1,7 +1,7 @@
 use super::super::viewport::ReferenceViewport;
 use super::*;
 use analyzer_app::{ReferenceGraph, ReferenceScope, VideoPin, project_reference_graph};
-use analyzer_core::SubUnitId;
+use analyzer_core::{ReferenceSource, SubUnitId};
 
 /// These are the exact endpoints shown on the stage. Page selection,
 /// preview decoding and the arrows all consume the same snapshot.
@@ -34,20 +34,8 @@ impl ReferenceWindow<'_> {
         Self::page_range(self.view.pages[usize::from(right)], self.count(right))
     }
 
-    pub fn reference(&self, ordinal: usize) -> Option<(ReferenceSlot, Option<FrameId>)> {
-        let slice = self.graph.slice()?;
-        let first = slice.lists[0].len();
-        let list = usize::from(ordinal >= first);
-        let index = if list == 0 { ordinal } else { ordinal - first };
-        let target = *slice.lists[list].get(index)?;
-        Some((
-            ReferenceSlot {
-                slice: self.graph.slice_index?,
-                list,
-                index,
-            },
-            target,
-        ))
+    pub fn reference(&self, ordinal: usize) -> Option<(ReferenceSlot, ReferenceSource)> {
+        ReferenceSlot::at_ordinal(self.graph.slice_index?, self.graph.slice()?, ordinal)
     }
 
     pub fn dependent(&self, index: usize) -> Option<(FrameId, Option<SubUnitId>)> {
@@ -60,7 +48,10 @@ impl ReferenceWindow<'_> {
 
     pub fn pictures(&self) -> Vec<FrameId> {
         let mut ids = vec![self.graph.frame];
-        ids.extend(self.range(false).filter_map(|i| self.reference(i)?.1));
+        ids.extend(
+            self.range(false)
+                .filter_map(|i| self.reference(i)?.1.frame_id()),
+        );
         ids.extend(
             self.range(true)
                 .filter_map(|i| self.dependent(i).map(|p| p.0)),

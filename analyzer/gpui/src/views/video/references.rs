@@ -12,7 +12,7 @@ use analyzer_app::{
     AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceSamples, ReferenceScope, ReferenceSlot,
     ReferenceUsage, SessionState,
 };
-use analyzer_core::{DpbAction, EntityAnchor, FrameId};
+use analyzer_core::{DpbAction, EntityAnchor, FrameId, ReferenceSource};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement, PathBuilder,
     StatefulInteractiveElement as _, Styled, assets::IconName, canvas, div, point,
@@ -311,7 +311,7 @@ fn reference_buffer(
 fn source_node(
     tab: &SessionState,
     slot: ReferenceSlot,
-    target: Option<FrameId>,
+    source: ReferenceSource,
     cell: Option<analyzer_core::model::PredictionCell>,
     usage: Option<&ReferenceUsage>,
     pair: Option<ReferenceSlot>,
@@ -319,16 +319,30 @@ fn source_node(
 ) -> diagram::Node {
     use diagram::{Action, Node};
     let title = format!("L{}[{}]", slot.list, slot.index);
-    let Some(id) = target else {
-        return Node {
-            frame: None,
-            title,
-            proof: t!("ref_not_found").into(),
-            hint: t!("ref_unmatched").into(),
-            action: Action::Missing,
-            evidence: None,
-            selected: false,
-        };
+    let id = match source {
+        ReferenceSource::Coded(id) => id,
+        ReferenceSource::Generated { poc } => {
+            return Node {
+                frame: None,
+                title,
+                proof: format!("POC {poc}"),
+                hint: t!("ref_generated_hint", poc = poc).into(),
+                action: Action::Generated,
+                evidence: None,
+                selected: false,
+            };
+        }
+        ReferenceSource::Missing => {
+            return Node {
+                frame: None,
+                title,
+                proof: t!("ref_not_found").into(),
+                hint: t!("ref_unmatched").into(),
+                action: Action::Missing,
+                evidence: None,
+                selected: false,
+            };
+        }
     };
     let row = slot_readout(tab, usage, slot, id, can_pair);
     let (evidence, proof) = if tab.video_focus.graph == Some(ReferenceScope::Block)
@@ -707,10 +721,47 @@ mod tests {
             slot.hint
                 .contains("Decode the current frame before comparing")
         );
-        let node = source_node(&tab, addr, Some(FrameId(3)), None, None, None, false);
+        let node = source_node(
+            &tab,
+            addr,
+            ReferenceSource::Coded(FrameId(3)),
+            None,
+            None,
+            None,
+            false,
+        );
         assert!(matches!(node.action, diagram::Action::Unavailable));
         let paired = slot_readout(&tab, None, addr, FrameId(3), true);
         assert!(paired.hint.contains("L0[2] · Compare Frame #3"));
+    }
+
+    #[test]
+    fn vvc_recovery_nodes_explain_generated_references_without_a_frame_link() {
+        use analyzer_app::SessionId;
+        use analyzer_inputs::{Inputs, ingest::elementary::assemblies};
+
+        let bytes = include_bytes!("../../../../../codec/vvc/tests/vtm-gdr-p.vvc");
+        let session = Inputs::from_bytes("cold.vvc", bytes.as_slice().into(), None).unwrap();
+        let first = assemblies(&session).unwrap().frames()[0].record;
+        let (tab, _) = SessionState::new(SessionId(1), "cold".into(), None, false, session);
+        let refs = tab.session.picture_references(first).unwrap();
+        let (slot, source) = ReferenceSlot::at_ordinal(0, &refs.slices[0], 0).unwrap();
+        let node = source_node(&tab, slot, source, None, None, Some(slot), true);
+        assert!(matches!(node.action, diagram::Action::Generated));
+        assert_eq!(node.proof, "POC 4");
+        assert!(node.hint.contains("8.3.4") && node.hint.contains("POC 4"));
+        assert!(node.frame.is_none() && node.evidence.is_none() && !node.selected);
+        let missing = source_node(
+            &tab,
+            slot,
+            ReferenceSource::Missing,
+            None,
+            None,
+            Some(slot),
+            true,
+        );
+        assert!(matches!(missing.action, diagram::Action::Missing));
+        assert_ne!(missing.proof, node.proof);
     }
 
     #[test]
@@ -750,8 +801,10 @@ mod tests {
         };
         let source = |slot: ReferenceSlot, at| {
             let tab = engine.active_tab();
-            let target = slot.target(tab.session.picture_references(from).unwrap());
-            source_node(tab, slot, target, at, None, Some(used), true)
+            let source = slot
+                .source(tab.session.picture_references(from).unwrap())
+                .unwrap();
+            source_node(tab, slot, source, at, None, Some(used), true)
         };
         let idle = source(ReferenceSlot { index: 0, ..used }, Some(cell));
         assert_eq!(idle.frame, Some(FrameId(4)));

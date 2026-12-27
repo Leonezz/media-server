@@ -136,7 +136,7 @@ fn both_lists_resolve_to_the_same_hidden_pu_without_duplicate_dependents() {
             }
         );
         assert!(rps[0].used);
-        assert_eq!(rps[0].frame_id, Some(base.record));
+        assert_eq!(rps[0].source.frame_id(), Some(base.record));
         let summary = refs.rps_summary().unwrap();
         assert!(summary.contains(&format!("ILRP layer 0 POC {i} → #{}", base.record.0)));
     }

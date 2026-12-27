@@ -1752,6 +1752,7 @@ mod block_tests {
                 colour_plane_id: None,
                 dependent: false,
                 lists: [vec![None, Some(FrameId(7))], vec![Some(FrameId(5))]],
+                generated: Box::default(),
             }],
         };
         let probe = project_video_block(&picture, block).unwrap();

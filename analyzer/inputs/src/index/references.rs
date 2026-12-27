@@ -8,8 +8,9 @@ use crate::{
     SubUnitKind, TrackId,
 };
 use crate::{
-    DpbEntry, DpbMarking, DpbSlot, DpbTransition, Mmco, PictureDetails, PictureReferences,
-    RefMarking, ReferenceError, ReferenceSetEntry, ReferenceTarget, SliceKind, SliceReferences,
+    DpbEntry, DpbMarking, DpbSlot, DpbTransition, GeneratedReference, Mmco, PictureDetails,
+    PictureReferences, RefMarking, ReferenceError, ReferenceSetEntry, ReferenceSource,
+    ReferenceTarget, SliceKind, SliceReferences,
 };
 use codec_h264::{nalu_type::NALUType, picture as avc};
 use codec_hevc::{
@@ -23,7 +24,7 @@ use codec_vvc::{
     },
     output::{
         VvcLayeredOutputOrder, VvcOutputBatch, VvcOutputOrder, VvcPictureOutputBatch,
-        VvcReferenceTarget,
+        VvcReferenceSource, VvcReferenceTarget,
     },
 };
 use imbl::HashMap;
@@ -530,12 +531,24 @@ fn vvc_slices<S>(
     let mut slices = Vec::with_capacity(pu.slices.len());
     for ((slice, refs), sub_unit_id) in pu.slices.iter().zip(&batch.references).zip(coded) {
         let mut lists = [Vec::new(), Vec::new()];
+        let mut generated = Vec::new();
         let mut resampling = Vec::new();
         for (list_id, (list, bindings)) in lists.iter_mut().zip(&refs.lists).enumerate() {
             for (slot, binding) in bindings.iter().enumerate() {
-                let frame_id = binding.source.id().map(|id| id.frame);
+                let source = match binding.source {
+                    VvcReferenceSource::Picture { id, .. } => ReferenceSource::Coded(id.frame),
+                    VvcReferenceSource::Generated { poc } => ReferenceSource::Generated { poc },
+                    VvcReferenceSource::Missing => ReferenceSource::Missing,
+                };
                 if binding.active {
-                    list.push(frame_id);
+                    if let ReferenceSource::Generated { poc } = source {
+                        generated.push(GeneratedReference {
+                            list: list_id,
+                            slot: list.len(),
+                            poc,
+                        });
+                    }
+                    list.push(source.frame_id());
                 }
                 if let (Some(scale), Some(poc)) = (binding.scale, binding.source.poc())
                     && scale.constraints_active
@@ -546,7 +559,7 @@ fn vvc_slices<S>(
                         active: binding.active,
                         scale,
                         poc,
-                        frame: frame_id,
+                        frame: source.frame_id(),
                     });
                 }
                 // RPS is a set. The active lists above retain repetitions
@@ -573,7 +586,7 @@ fn vvc_slices<S>(
                     };
                     rps.push(ReferenceSetEntry {
                         target,
-                        frame_id,
+                        source,
                         used: false,
                     });
                     rps.len() - 1
@@ -595,6 +608,7 @@ fn vvc_slices<S>(
             },
             dependent: false,
             lists,
+            generated: generated.into_boxed_slice(),
         });
     }
     (rps, slices)
@@ -721,6 +735,7 @@ impl Tracker {
                             dependent: false,
                             field: field_references(&s, picture.prediction_fields),
                             lists: frame_lists(s.lists),
+                            generated: Box::default(),
                         }
                     })
                     .collect();
@@ -774,6 +789,7 @@ impl Tracker {
                             dependent: s.dependent,
                             field: None,
                             lists: frame_lists(s.lists),
+                            generated: Box::default(),
                         }
                     })
                     .collect();
@@ -788,7 +804,9 @@ impl Tracker {
                                 ReferenceTarget::LongTermLsb(n)
                             }
                         },
-                        frame_id: entry.id.map(FrameId),
+                        source: entry.id.map_or(ReferenceSource::Missing, |id| {
+                            ReferenceSource::Coded(FrameId(id))
+                        }),
                         used: entry.used,
                     })
                     .collect();
@@ -1241,7 +1259,7 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            rps.iter().map(|r| r.frame_id).collect::<Vec<_>>(),
+            rps.iter().map(|r| r.source.frame_id()).collect::<Vec<_>>(),
             [f(3), f(4), f(2)]
         );
         assert!(rps.iter().all(|r| !r.used));

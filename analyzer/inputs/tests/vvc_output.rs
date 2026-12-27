@@ -289,20 +289,79 @@ fn cold_gdr_separates_a_replay_anchor_from_display_and_generated_references() {
     let f = &assemblies(&s).unwrap().frames()[0];
     let r = s.picture_references(f.record).unwrap();
     assert_eq!(r.poc, 1);
-    assert!(r.missing_slot_count() > 0);
+    assert_eq!(r.missing_slot_count(), 0);
     let PictureDetails::ReferenceSet {
         decode_start, rps, ..
     } = &r.details
     else {
         panic!("missing GDR reference set")
     };
-    assert_eq!(*decode_start, None);
+    assert_eq!(*decode_start, Some(f.record));
     assert!(rps.iter().any(|entry| entry.used
         && entry.target == ReferenceTarget::ShortTerm(0)
-        && entry.frame_id.is_none()));
-    assert_eq!(s.nearest_restart_before(f.record), None);
+        && matches!(
+            entry.source,
+            analyzer_core::ReferenceSource::Generated { poc: 0 }
+        )));
+    assert_eq!(s.presentation().restart(f.record), Restart::Candidate);
+    assert_eq!(s.nearest_restart_before(f.record), Some(f.record));
     assert!(!record_preview_compatible(&s, s.frame(f.record).unwrap()));
     assert!(s.presentation().displays().is_empty());
+}
+
+#[test]
+fn cold_gdr_generated_slots_have_no_physical_frame_or_display() {
+    use analyzer_core::ReferenceSource;
+
+    let p = include_bytes!("../../../codec/vvc/tests/vtm-gdr-p.vvc");
+    let b = include_bytes!("../../../codec/vvc/tests/vtm-gdr-b.vvc");
+    for (bytes, lists) in [(p.as_slice(), 1), (b.as_slice(), 2)] {
+        let s = raw(bytes.to_vec());
+        let graph = s.presentation();
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), 7);
+        assert_eq!(graph.pictures().len(), 7);
+        assert_eq!(graph.displays().len(), 3);
+        let first = frames[0].record;
+        assert_eq!(graph.restart(first), Restart::Candidate);
+        for (i, f) in frames.iter().enumerate() {
+            let row = s.frame(f.record).unwrap();
+            assert_eq!(row.kind, FrameKind::VideoDelta);
+            assert_eq!(s.nearest_keyframe_before(f.record), None);
+            assert_eq!(s.nearest_restart_before(f.record), Some(first));
+            let refs = s.picture_references(f.record).unwrap();
+            assert_eq!(refs.poc, 5 + i as i64);
+            assert_eq!(refs.slices.len(), 1);
+            assert_eq!(refs.missing_slot_count(), 0);
+            let slice = &refs.slices[0];
+            for (list, slots) in slice.lists.iter().enumerate() {
+                assert_eq!(slots.len(), if list < lists { 4 } else { 0 });
+                for (j, slot) in slots.iter().enumerate() {
+                    let expected = if j < i {
+                        ReferenceSource::Coded(frames[i - 1 - j].record)
+                    } else {
+                        ReferenceSource::Generated {
+                            poc: 4 + i as i32 - j as i32,
+                        }
+                    };
+                    assert_eq!(slice.source(list, j), Some(expected));
+                    assert_eq!(*slot, expected.frame_id());
+                }
+            }
+            for entry in refs.dpb.before.iter() {
+                assert!(frames.range(0..i).any(|prior| prior.record == entry.frame));
+            }
+            let p = &graph.pictures()[i];
+            assert_eq!(p.output == PictureOutput::Hidden, i < 4);
+            assert_eq!(record_preview_compatible(&s, row), i >= 4);
+            let display = graph.first_display_for_picture(p.id);
+            assert_eq!(display.is_some(), i >= 4);
+            if let Some(event) = display {
+                assert_eq!(s.display_clock_record(event.id), Some(f.record));
+                assert_eq!(s.display_time(event.id), None);
+            }
+        }
+    }
 }
 
 #[test]

@@ -1020,55 +1020,53 @@ impl StreamDoctor {
         if picture.skipped_rasl() {
             return;
         }
-        let missing = picture.missing_slot_count();
-        if missing == 0 {
-            return;
-        }
-
         // Collapse repeated slots and dependent slices into one frame warning.
         // An active candidate need not be selected by any coded block.
-        for (i, slice) in picture.slices.iter().enumerate() {
-            for (list, slots) in slice.lists.iter().enumerate() {
-                let Some(slot) = slots.iter().position(Option::is_none) else {
-                    continue;
-                };
-                // Only raw Annex B has one packet per unit. A PES can carry
-                // several NALs, or just a fragment of one.
-                let packet_id = if format.uses_start_codes()
-                    && format.profile.boundary == crate::RecordBoundary::Unit
-                {
-                    frame
-                        .sub_units
-                        .iter()
-                        .position(|id| *id == slice.sub_unit_id)
-                        .and_then(|idx| frame.packet_ids.get(idx).copied())
-                } else {
-                    containers
-                        .mpegps
-                        .get(&frame.id)
-                        .and_then(|record| record.unit(slice.sub_unit_id))
-                        .and_then(|spec| spec.packet)
-                };
-                let noun = if missing == 1 { "slot" } else { "slots" };
-                issues.push(DiagnosticIssue {
-                    evidence: None,
-                    id: DiagnosticId(issues.len() as u32),
-                    code: "MISSING_REFERENCE".to_owned(),
-                    severity: DiagnosticSeverity::Warning,
-                    title: format!("Missing reference on {} frame #{}", frame.codec.short_name(), frame.index),
-                    detail: format!(
-                        "Slice {} L{list}[{slot}] has no matching picture. This frame has {missing} unresolved active {noun}. Block usage is unknown.",
-                        i + 1
-                    ),
-                    frame_id: Some(frame.id),
-                    packet_id,
-                    timestamp_ms: Some(frame.pts_ms),
-                    measured_ms: None,
-                    threshold_ms: None,
-                });
-                return;
-            }
-        }
+        let mut missing = picture.missing_slots();
+        let Some((i, list, slot)) = missing.next() else {
+            return;
+        };
+        let missing = 1 + missing.count();
+        let slice = &picture.slices[i];
+        // Only raw Annex B has one packet per unit. A PES can carry
+        // several NALs, or just a fragment of one.
+        let packet_id = if format.uses_start_codes()
+            && format.profile.boundary == crate::RecordBoundary::Unit
+        {
+            frame
+                .sub_units
+                .iter()
+                .position(|id| *id == slice.sub_unit_id)
+                .and_then(|idx| frame.packet_ids.get(idx).copied())
+        } else {
+            containers
+                .mpegps
+                .get(&frame.id)
+                .and_then(|record| record.unit(slice.sub_unit_id))
+                .and_then(|spec| spec.packet)
+        };
+        let noun = if missing == 1 { "slot" } else { "slots" };
+        issues.push(DiagnosticIssue {
+            evidence: None,
+            id: DiagnosticId(issues.len() as u32),
+            code: "MISSING_REFERENCE".to_owned(),
+            severity: DiagnosticSeverity::Warning,
+            title: format!(
+                "Missing reference on {} frame #{}",
+                frame.codec.short_name(),
+                frame.index
+            ),
+            detail: format!(
+                "Slice {} L{list}[{slot}] has no matching picture. \
+                 This frame has {missing} unresolved active {noun}. Block usage is unknown.",
+                i + 1
+            ),
+            frame_id: Some(frame.id),
+            packet_id,
+            timestamp_ms: Some(frame.pts_ms),
+            measured_ms: None,
+            threshold_ms: None,
+        });
     }
 
     pub fn push_packets<'a>(
@@ -1240,6 +1238,71 @@ mod tests {
     }
 
     #[test]
+    fn generated_recovery_slots_do_not_mask_a_genuinely_missing_vvc_reference() {
+        use crate::{FilterExpr, Inputs, ReferenceSource, ingest::elementary::assemblies};
+
+        let data = include_bytes!("../../../codec/vvc/tests/vtm-gdr-p.vvc");
+        let session = Inputs::from_bytes("recovery.vvc", data.as_slice().into(), None).unwrap();
+        let frames = assemblies(&session).unwrap().frames();
+        assert_eq!(frames.len(), 7);
+        let missing = FilterExpr::parse("frame.missing_refs > 0")
+            .unwrap()
+            .unwrap();
+        for (i, assembly) in frames.iter().enumerate() {
+            let frame = session.frame(assembly.record).unwrap();
+            let refs = session.picture_references(frame.id).unwrap();
+            let slice = &refs.slices[0];
+            assert_eq!(slice.generated.len(), 4usize.saturating_sub(i));
+            assert_eq!(slice.source(0, 4), None);
+            assert!(!missing.matches(frame, &session));
+            for &record in refs.slots().flatten() {
+                assert!(frames.range(0..i).any(|f| f.record == record));
+            }
+        }
+        assert!(
+            session
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "MISSING_REFERENCE")
+        );
+        let frame = session.frame(frames[0].record).unwrap();
+        let mut picture = session.picture_references(frame.id).unwrap().clone();
+        assert!(picture.rps_summary().unwrap().contains("generated POC 4"));
+        let slice = &mut picture.slices[0];
+        assert!(
+            slice
+                .to_string()
+                .contains("L0 [generated POC 4, generated POC 3")
+        );
+        // Leave slots 0 and 2 generated. Their neighbours have no evidence.
+        slice.generated = Box::new([slice.generated[0], slice.generated[2]]);
+        assert_eq!(
+            slice.source(0, 0),
+            Some(ReferenceSource::Generated { poc: 4 })
+        );
+        assert_eq!(slice.source(0, 1), Some(ReferenceSource::Missing));
+        assert_eq!(
+            picture.missing_slots().collect::<Vec<_>>(),
+            [(0, 0, 1), (0, 0, 3)]
+        );
+        assert_eq!(picture.missing_slot_count(), 2);
+        let mut issues = Vec::new();
+        StreamDoctor::check_references(
+            frame,
+            &picture,
+            session.format,
+            &ContainerConfigs::default(),
+            &mut issues,
+        );
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].code, "MISSING_REFERENCE");
+        assert_eq!(issues[0].frame_id, Some(frame.id));
+        assert_eq!(issues[0].packet_id, frame.packet_ids.first().copied());
+        assert!(issues[0].detail.contains("Slice 1 L0[1]"));
+        assert!(issues[0].detail.contains("2 unresolved active slots"));
+    }
+
+    #[test]
     fn repeated_slots_across_slices_produce_one_warning_for_the_picture() {
         use crate::{PictureDetails, SliceKind, SliceReferences, SubUnitId};
         let session =
@@ -1266,6 +1329,7 @@ mod tests {
                     colour_plane_id: None,
                     dependent: false,
                     lists: [vec![Some(FrameId(0)), None, None], vec![]],
+                    generated: Box::default(),
                 })
                 .into(),
         };

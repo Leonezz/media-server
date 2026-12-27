@@ -19,6 +19,64 @@ fn delayed_vvc_display_queries_the_producers_candidate_lists() {
     probe(&["video", "refs", file, "--display", "7"], 2);
 }
 
+#[test]
+fn vvc_generated_references_keep_their_slots_without_inventing_records() {
+    let file = "../../codec/vvc/tests/vtm-gdr-p.vvc";
+    let mut records = Vec::new();
+    for picture in 0..7usize {
+        let result = report(&[
+            "video",
+            "refs",
+            file,
+            "--picture",
+            &picture.to_string(),
+            "--require-complete",
+        ]);
+        assert_eq!(result["coverage"]["complete"], true);
+        assert_eq!(result["data"]["poc"], picture + 5);
+        let rows = result["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        for (slot, row) in rows.iter().enumerate() {
+            assert_eq!(row["slot"], slot);
+            assert_eq!(row["list"], 0);
+            assert_eq!(row["missing"], false);
+            if slot < picture {
+                assert_eq!(row["reference"], records[picture - slot - 1]);
+                assert!(row.get("generated_poc").is_none());
+            } else {
+                assert_eq!(row.get("reference"), Some(&Value::Null));
+                assert_eq!(row["generated_poc"], 4 + picture - slot);
+            }
+        }
+        records.push(result["selection"]["record"].clone());
+    }
+    let users = report(&[
+        "video",
+        "refs",
+        file,
+        "--picture",
+        "0",
+        "--direction",
+        "users",
+    ]);
+    let dependents: Vec<_> = users["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["record"].clone())
+        .collect();
+    assert_eq!(dependents, records[1..=4]);
+    let doctor = report(&[
+        "doctor",
+        file,
+        "--check",
+        "references",
+        "--fail-on",
+        "warning",
+    ]);
+    assert_eq!(doctor["diagnostics"], json!([]));
+}
+
 #[cfg(feature = "deep-analysis")]
 #[test]
 fn av2_mp4_time_selects_the_occurrence_and_keeps_its_composition_time() {
@@ -320,6 +378,7 @@ fn candidate_slots_are_queryable_without_decoding() {
     assert_eq!(rows[0]["reference"], 4);
     assert_eq!(rows[1]["reference"], 3);
     assert_eq!(rows[1]["slot"], 1);
+    assert!(rows.iter().all(|row| row.get("generated_poc").is_none()));
     let users = report(&[
         "video",
         "refs",

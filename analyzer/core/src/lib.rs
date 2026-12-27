@@ -21,9 +21,10 @@ pub use identity::{CodecId, InvalidKey, Key};
 mod index;
 mod indexing;
 pub use index::references::{
-    DpbAction, DpbChange, DpbEntry, DpbMarking, DpbSlot, DpbTransition, FieldReferences, Mmco,
-    PictureDetails, PictureReferences, RefMarking, ReferenceError, ReferenceLists,
-    ReferenceSetEntry, ReferenceTarget, SliceKind, SliceReferences,
+    DpbAction, DpbChange, DpbEntry, DpbMarking, DpbSlot, DpbTransition, FieldReferences,
+    GeneratedReference, Mmco, PictureDetails, PictureReferences, RefMarking, ReferenceError,
+    ReferenceLists, ReferenceSetEntry, ReferenceSource, ReferenceTarget, SliceKind,
+    SliceReferences,
 };
 pub use index::{FrameTime, SourceSpan, WireDirection, WireSegment};
 pub use index::{Navigation, RecordPolicy};

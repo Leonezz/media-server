@@ -620,11 +620,53 @@ fn gdr_replays_hidden_but_reconstructed_dependencies_before_the_first_output() {
             }
         }
     }
-    let session = open("missing-gdr.vvc", refresh::inter_gdr());
+    let session = open("hidden-gdr.vvc", refresh::inter_gdr());
     assert!(matches!(
         select(&mut playback().video(), &session, 0),
         DecodeState::Undecodable { .. }
     ));
+}
+
+#[test]
+fn cold_gdr_seeks_match_vtm_after_four_hidden_recovery_pictures() {
+    // VTM 24.0 DecoderApp output for POCs 9..11, yuv420p10le.
+    for (bytes, expected) in [
+        (
+            include_bytes!("../../../codec/vvc/tests/vtm-gdr-p.vvc").as_slice(),
+            "c4ce4a5d869dc13b804d33a361f2cc0597d69a6f68277e05b0eafc3fa0371e3a",
+        ),
+        (
+            include_bytes!("../../../codec/vvc/tests/vtm-gdr-b.vvc").as_slice(),
+            "a1c7da47d378c552daaeeb1086374c9d31b2e41db68051627980b7552de6c032",
+        ),
+    ] {
+        let session = open("cold-gdr.vvc", bytes.to_vec());
+        let frames = assemblies(&session).unwrap().frames();
+        assert_eq!(frames.len(), 7);
+        let mut cursor = playback().video();
+        let last = ready(&mut cursor, &session, 6);
+        for (i, frame) in frames.iter().take(4).enumerate() {
+            assert!(matches!(
+                select(&mut cursor, &session, i),
+                DecodeState::Undecodable { .. }
+            ));
+            assert!(!cursor.supports_thumbnail(&session, frame.record));
+        }
+        let mut hash = Sha256::new();
+        for i in 4..7 {
+            let planes = ready(&mut cursor, &session, i);
+            assert_eq!(planes, ready(&mut playback().video(), &session, i));
+            if i == 6 {
+                assert_eq!(planes, last);
+            }
+            for plane in planes.as_u16().unwrap() {
+                for sample in plane {
+                    hash.update(sample.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), expected);
+    }
 }
 
 #[test]

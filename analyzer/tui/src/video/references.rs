@@ -6,7 +6,9 @@ use ratatui::text::Line;
 use analyzer_app::{
     AnalysisView, AppCommand, ReferenceGraph, ReferenceSlot, SessionState, VideoComparison,
 };
-use analyzer_core::{EntityAnchor, FrameId, SliceReferences, presentation::PictureId};
+use analyzer_core::{
+    EntityAnchor, FrameId, ReferenceSource, SliceReferences, presentation::PictureId,
+};
 use analyzer_playback::{DecodeState, regions::Slot};
 use analyzer_runtime::decode::DecodedPicture;
 
@@ -21,7 +23,7 @@ pub(super) struct References {
 }
 
 enum Entry<'a> {
-    List(ReferenceSlot, Option<FrameId>),
+    List(ReferenceSlot, ReferenceSource),
     Region(&'a Slot),
 }
 
@@ -131,18 +133,8 @@ impl References {
         row: usize,
     ) -> Option<Entry<'a>> {
         if let Some(slice) = self.slice(tab, id) {
-            let first = slice.lists[0].len();
-            let (list, index) = if row < first {
-                (0, row)
-            } else {
-                (1, row - first)
-            };
-            let slot = ReferenceSlot {
-                slice: self.slice?,
-                list,
-                index,
-            };
-            Some(Entry::List(slot, *slice.lists[list].get(index)?))
+            let (slot, source) = ReferenceSlot::at_ordinal(self.slice?, slice, row)?;
+            Some(Entry::List(slot, source))
         } else {
             Some(Entry::Region(probe.regions.as_ref()?.slots.get(row)?))
         }
@@ -174,7 +166,9 @@ impl References {
             PageDown => self.row = (self.row + self.page.max(1)).min(last),
             Enter => {
                 return match self.entry(tab, id, probe, self.row)? {
-                    Entry::List(slot, target) => Link::Pair(slot, target?).command(tab, id),
+                    Entry::List(slot, source) => {
+                        Link::Pair(slot, source.frame_id()?).command(tab, id)
+                    }
                     Entry::Region(slot) => Link::Picture(slot.before?).command(tab, id),
                 };
             }
@@ -244,20 +238,23 @@ impl References {
             let Some(entry) = self.entry(tab, id, probe, row) else {
                 break;
             };
-            let (label, missing) = match entry {
-                Entry::List(slot, target) => {
+            let (label, dim) = match entry {
+                Entry::List(slot, ReferenceSource::Missing) => {
+                    lines.push(Line::styled(
+                        format!("L{}[{}]  missing", slot.list, slot.index),
+                        if selected {
+                            WARNING.patch(SELECTED)
+                        } else {
+                            WARNING
+                        },
+                    ));
+                    continue;
+                }
+                Entry::List(slot, source @ ReferenceSource::Generated { .. }) => {
+                    (format!("L{}[{}]  {source}", slot.list, slot.index), true)
+                }
+                Entry::List(slot, ReferenceSource::Coded(target)) => {
                     let prefix = format!("L{}[{}]", slot.list, slot.index);
-                    let Some(target) = target else {
-                        lines.push(Line::styled(
-                            format!("{prefix}  missing"),
-                            if selected {
-                                WARNING.patch(SELECTED)
-                            } else {
-                                WARNING
-                            },
-                        ));
-                        continue;
-                    };
                     let here = match slot.observed(probe.cell) {
                         Some(true) => "used",
                         Some(false) => "no",
@@ -300,7 +297,7 @@ impl References {
             };
             let style = if selected {
                 SELECTED
-            } else if missing {
+            } else if dim {
                 DIM
             } else {
                 Default::default()

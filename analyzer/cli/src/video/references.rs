@@ -1,4 +1,4 @@
-use analyzer_core::AnalysisSession;
+use analyzer_core::{AnalysisSession, ReferenceSource};
 use serde_json::json;
 
 use super::{Direction, Mode, Request, Target};
@@ -26,20 +26,34 @@ pub(super) fn run(s: &AnalysisSession, target: Target, q: &Request) -> Result<Re
         let refs = s.picture_references(id).ok_or(ProbeError::Unavailable(
             "no indexed candidate lists for this picture",
         ))?;
-        report.data=match direction {
-            Direction::Inputs=>q.page.collect(refs.slices.iter().enumerate().flat_map(|(slice_index,slice)| {
-                slice.lists.iter().enumerate().flat_map(move |(list,slots)| {
-                    slots.iter().enumerate().map(move |(slot,reference)|
-                        json!({"record":id,"slice":slice_index,"unit_id":slice.sub_unit_id,"colour_plane_id":slice.colour_plane_id,
-                            "list":list,"slot":slot,"reference":reference,"missing":reference.is_none()}))
+        report.data = match direction {
+            Direction::Inputs => q.page.collect(refs.slices.iter().enumerate().flat_map(
+                |(slice_index, slice)| {
+                    slice.sources().map(move |(list, slot, source)| {
+                    let mut row = json!({
+                        "record":id, "slice":slice_index, "unit_id":slice.sub_unit_id,
+                        "colour_plane_id":slice.colour_plane_id, "list":list, "slot":slot,
+                        "reference":source.frame_id(), "missing":source == ReferenceSource::Missing,
+                    });
+                    if let ReferenceSource::Generated { poc } = source {
+                        row["generated_poc"] = poc.into();
+                    }
+                    row
                 })
-            })),
-            Direction::Users=>q.page.collect(s.reference_dependents(id).iter().map(|user|
-                json!({"record":user,"reference":id}))),
+                },
+            )),
+            Direction::Users => q.page.collect(
+                s.reference_dependents(id)
+                    .iter()
+                    .map(|user| json!({"record":user,"reference":id})),
+            ),
         };
         report.data["poc"] = refs.poc.into();
-        if direction == Direction::Inputs && refs.missing_slot_count() != 0 {
-            report.partial(json!({"code":"missing_reference","slots":refs.missing_slot_count()}));
+        if direction == Direction::Inputs {
+            let missing = refs.missing_slot_count();
+            if missing != 0 {
+                report.partial(json!({"code":"missing_reference","slots":missing}));
+            }
         }
         return Ok(report);
     }
