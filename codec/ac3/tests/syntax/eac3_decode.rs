@@ -7,6 +7,9 @@ use wire_codec::{BitWrite, SyntaxValue, WireDecode};
 
 use super::{ENHANCED, coverage, field};
 
+#[path = "eac3_coupling.rs"]
+mod coupling;
+
 #[path = "eac3_aht.rs"]
 mod hybrid;
 
@@ -325,7 +328,7 @@ fn stereo_extension_starts_at_the_implicit_coupling_end_after_rematrix() {
     let shared = &block.coupling.as_ref().unwrap().spectrum;
     assert_eq!(shared.start_bin..shared.end_bin, 37..73);
     for ch in &block.channels {
-        assert!(ch.coupled);
+        assert!(ch.coupling.is_some());
         assert_eq!(ch.spectrum.end_bin, 37);
         let bands = &ch.spectral_extension.as_ref().unwrap().bands;
         assert_eq!(bands[0].bins.start..bands[2].bins.end, 73..109);

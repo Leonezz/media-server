@@ -594,7 +594,7 @@ fn hybrid_and_ordinary_spectra_interleave_before_coupling_rematrix_and_extension
             let coupling = info.coupling.as_ref().unwrap();
             assert_eq!(coupling.spectrum.adaptive_hybrid.is_some(), mask & 4 != 0);
             for (ch, channel) in info.channels.iter().enumerate() {
-                assert!(channel.coupled);
+                assert!(channel.coupling.is_some());
                 assert!(channel.spectral_extension.is_some());
                 assert_eq!(
                     channel.spectrum.adaptive_hybrid.is_some(),

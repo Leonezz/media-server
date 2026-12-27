@@ -1482,6 +1482,72 @@ fn eac3_hybrid_windows_locate_the_first_block_even_after_pcm_only_preroll() {
 }
 
 #[test]
+fn eac3_enhanced_coupling_routes_reused_gains_to_their_own_output() {
+    use analyzer_playback::{AudioChannels, AudioOrigin, AudioSharing};
+    // The right channel updates its amplitudes in block 2, the left in
+    // block 4. All six blocks share a 13..73 coupling strategy.
+    const FRAME: [u8; 80] = [
+        0x0b, 0x77, 0x00, 0x27, 0x34, 0x87, 0xc2, 0x1f, 0xa0, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x55, 0x3e, 0x99, 0xf2, 0xe1, 0x5d, 0x7c, 0x89, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x4f, 0x9f, 0x3e, 0x7c, 0xf9, 0x1f, 0x08, 0xf8, 0xcb, 0x70, 0x00,
+        0x00, 0x00, 0x00, 0xa3, 0x6d, 0x80, 0xaa, 0x78, 0x00, 0x00, 0x00, 0x02, 0xc8, 0xdb, 0x60,
+        0x2a, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x97, 0x0a,
+    ];
+    let session = Inputs::from_bytes("gains.eac3", FRAME.repeat(3).into(), None).unwrap();
+    let mut cursor = playback().audio();
+    let id = FrameId(1);
+    let analysis = cursor.decode_audio(&session, id).unwrap().analysis();
+    let probe = analysis.probe.as_ref().unwrap();
+    let origin = |frame_id, bits| AudioOrigin { frame_id, bits };
+    let shared = AudioChannels::routed([0, 1], AudioSharing::Coupling);
+    for (output, words, code, scale) in [(0, 455..490, 12., 0.125), (1, 386..421, 17., 27. / 512.)]
+    {
+        let page = analysis.region_page(Some(output), Some(1312), 0, 16);
+        assert!(page.next_cursor.is_none());
+        let regions: Vec<_> = page.indices.iter().map(|&i| &probe.regions[i]).collect();
+        assert!(regions.iter().any(|r| {
+            r.channels == shared
+                && r.series
+                    .iter()
+                    .any(|s| s.unit == "bin" && s.values == [19., 25., 31., 37., 49., 61., 73.])
+        }));
+        let selected: Vec<_> = regions
+            .into_iter()
+            .filter(|r| r.series.iter().any(|s| s.unit == "ecplamp"))
+            .collect();
+        let [region] = selected.as_slice() else {
+            panic!("expected exactly one set of coupling amplitudes")
+        };
+        assert_eq!(region.channels, AudioChannels::Output(output));
+        assert_eq!(region.series[0].values[0], code);
+        assert_eq!(region.series[1].values[0], scale);
+        assert_eq!(
+            region.sources,
+            [
+                origin(id, 775..785),
+                origin(id, 640 + words.start..640 + words.end)
+            ]
+        );
+        let window = page.window.unwrap();
+        assert_eq!(&window.current.sources[..2], region.sources);
+        assert_eq!(window.current.sources[2], origin(id, 1140..1158));
+        let first = analysis
+            .region_page(Some(output), Some(0), 0, 16)
+            .window
+            .unwrap();
+        assert_eq!(
+            first.previous.unwrap().sources.as_ref(),
+            [
+                origin(FrameId(0), 135..145),
+                origin(FrameId(0), words),
+                origin(FrameId(0), 500..518)
+            ]
+        );
+    }
+}
+
+#[test]
 fn eac3_spectral_and_shared_controls_follow_coded_slots_and_final_outputs() {
     use analyzer_playback::{AudioChannels, AudioSharing};
     // Independently packed six-block frames, all-zero SNR. The first block

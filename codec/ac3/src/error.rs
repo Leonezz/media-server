@@ -10,7 +10,6 @@ pub enum Eac3Feature {
     DependentSubstream,
     AdditionalService,
     TransientProcessing,
-    EnhancedCoupling,
 }
 
 #[derive(Debug, Error)]
@@ -94,7 +93,6 @@ impl Diagnostic for Ac3Error {
                     Eac3Feature::DependentSubstream => "dependent_substream",
                     Eac3Feature::AdditionalService => "additional_service",
                     Eac3Feature::TransientProcessing => "transient_processing",
-                    Eac3Feature::EnhancedCoupling => "enhanced_coupling",
                 };
                 reason!("eac3.unsupported_tool", feature)
             }
