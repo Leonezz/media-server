@@ -19,18 +19,15 @@ use client_utils::{
 };
 use media_core::MediaFrame;
 use moq_formats::{
-    primitives::Location,
-    transport::{
-        messages::FetchMode,
-        params::{AuthToken, GroupOrder, SubscriptionFilter},
-    },
+    primitives::FullTrackName,
+    transport::params::{AuthToken, GroupOrder, LocationFilter},
 };
 use moq_proto::underlay_engine::MoqUnderlayKind;
 use tokio::{sync::mpsc, time};
 
 use self::control::{PendingControls, SetupOutcome, await_setup_with_controls};
 use crate::{
-    engine::{JoiningFetch, MoqFetchBatch, MoqPublishMode, MoqSessionMode},
+    engine::{MoqFetchBatch, MoqFetchRange, MoqPublishMode, MoqSessionMode},
     errors::{MoqClientError, MoqClientResult, TimeoutStage},
     url::MoqTargetUrl,
 };
@@ -53,8 +50,8 @@ impl MoqSessionMode {
 ///   `SinkClosed`-rejected items).
 /// - `frames_published`: unique `Video` and `Audio` media objects actually submitted to outbound
 ///   MOQT streams or datagrams (excludes MSF `catalog` updates, rejected input, frames dropped
-///   under `PUBLISH_OK(forward = false)` or without an active `PublishNamespace` subscriber, and
-///   frames still queued awaiting `PUBLISH_OK` when interrupted by `Stop` or cancellation).
+///   while paused or without an active `PublishNamespace` subscriber, and
+///   frames still queued awaiting `REQUEST_OK` when interrupted by `Stop` or cancellation).
 /// - `bytes_received` / `bytes_sent`: actual QUIC/UDP wire datagram bytes read from or written to
 ///   the session socket across both Raw QUIC and WebTransport/HTTP/3 (includes handshake, control
 ///   and catalog streams, LOC object headers/payloads, ACKs, and terminal `CONNECTION_CLOSE`).
@@ -72,7 +69,7 @@ pub enum MoqUnderlayPreference {
     /// Derive underlay from URL scheme (`https://` & `wt://` -> `WebTransport`; `moqt://`, `moq://`, `quic://` -> `RawQuic`).
     #[default]
     AutoUrl,
-    /// Force native Raw QUIC (`ALPN: moqt`, `moqt-23`).
+    /// Force native Raw QUIC (`ALPN: moqt-23`).
     RawQuic,
     /// Force WebTransport over HTTP/3 (`ALPN: h3`).
     WebTransport,
@@ -93,10 +90,12 @@ impl MoqUnderlayPreference {
 pub enum MoqControl {
     /// Standard cross-protocol control (`Stop`, `RequestKeyFrame`, `SelectLayer`).
     Client(ClientControl),
-    /// Issue an in-session MOQT `FETCH` (`Standalone`, `RelativeJoining`, or `AbsoluteJoining`).
-    Fetch {
-        mode: FetchMode,
-        group_order: GroupOrder,
+    /// Request a fresh fill on an established subscription. Standalone
+    /// history is returned separately by [MoqClient::fetch].
+    Fill {
+        track: FullTrackName,
+        filter: LocationFilter,
+        group_order: Option<GroupOrder>,
     },
 }
 
@@ -162,9 +161,12 @@ pub struct MoqClientConfig {
     pub max_pending_video_groups: NonZeroUsize,
     pub want_video: bool,
     pub want_audio: bool,
-    pub subscription_filter: SubscriptionFilter,
-    pub joining_fetch: Option<JoiningFetch>,
-    pub group_order: GroupOrder,
+    /// Applies to subscription-delivered media, independent of the fill.
+    pub subscription_filter: LocationFilter,
+    /// None disables media fill. Catalog acquisition always fills the current group.
+    pub fill: Option<LocationFilter>,
+    /// An omitted GROUP_ORDER uses the publisher's preference.
+    pub group_order: Option<GroupOrder>,
     pub publish_mode: MoqPublishMode,
     pub audio_over_datagram: bool,
 }
@@ -184,9 +186,9 @@ impl Default for MoqClientConfig {
             max_pending_video_groups: moq_proto::moqt_engine::DEFAULT_PENDING_VIDEO_GROUPS,
             want_video: true,
             want_audio: true,
-            subscription_filter: SubscriptionFilter::LatestObject,
-            joining_fetch: None,
-            group_order: GroupOrder::Ascending,
+            subscription_filter: LocationFilter::NextObject,
+            fill: Some(LocationFilter::RelativeStart { groups: 1 }),
+            group_order: None,
             publish_mode: MoqPublishMode::PublishTracks,
             audio_over_datagram: false,
         }
@@ -214,7 +216,7 @@ impl MoqClientConfig {
 }
 
 /// Single-loop async Media over QUIC client supporting `Raw QUIC` and `WebTransport/H3`
-/// pull (`SUBSCRIBE`), historical/joining `FETCH`, and push (`PUBLISH` & `PUBLISH_NAMESPACE`).
+/// pull (`SUBSCRIBE`), historical `FETCH`, and push (`PUBLISH` & `PUBLISH_NAMESPACE`).
 pub struct MoqClient<T: WireTap = NoopTap> {
     config: MoqClientConfig,
     tap: Arc<Mutex<T>>,
@@ -313,11 +315,11 @@ impl<T: WireTap> MoqClient<T> {
         let setup_deadline = self.setup_deadline()?;
         let delivery =
             DeliveryDriver::new(sink, self.config.session.delivery, self.config.want_video)?;
-        let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::PullSubscribe {
             want_video: self.config.want_video,
             want_audio: self.config.want_audio,
             filter: self.config.subscription_filter,
+            fill: self.config.fill,
             group_order: self.config.group_order,
         };
         let mut controls = PendingControls::default();
@@ -327,7 +329,7 @@ impl<T: WireTap> MoqClient<T> {
             &mut control_rx,
             &mut controls,
             mode.setup_stage(),
-            Box::pin(self.bind_and_connect(target, mode, cert_verification, setup_deadline)),
+            Box::pin(self.bind_and_connect(target, mode, setup_deadline)),
         )
         .await?
         {
@@ -337,7 +339,7 @@ impl<T: WireTap> MoqClient<T> {
         Box::pin(session.pull(delivery, control_rx, controls)).await
     }
 
-    /// Execute a standalone MOQT `FETCH` for `track_name` in `[start, end]` inclusive, returning both
+    /// Execute a standalone MOQT `FETCH` for `track_name` using an absolute location filter, returning both
     /// raw [`crate::engine::FetchedMoqObject`]s and the contiguous [`MoqFetchBatch::frame_prefix`].
     /// A complete transfer can contain malformed media. Check [`MoqFetchBatch::decode_result`]
     /// after delivering the prefix to distinguish that case from successful decoding.
@@ -345,28 +347,32 @@ impl<T: WireTap> MoqClient<T> {
         &self,
         url: &str,
         track_name: &str,
-        start: Location,
-        end: Location,
+        filter: LocationFilter,
+        group_order: GroupOrder,
     ) -> MoqClientResult<MoqFetchBatch> {
-        self.fetch_target(MoqTargetUrl::parse(url)?, track_name, start, end)
-            .await
+        self.fetch_target(
+            MoqTargetUrl::parse(url)?,
+            track_name,
+            MoqFetchRange::Absolute(filter),
+            group_order,
+        )
+        .await
     }
 
     /// Execute a standalone [`Self::fetch`] against an already parsed endpoint.
+    /// [`MoqFetchRange::LatestGroup`] first resolves a bounded range on this session.
     pub async fn fetch_target(
         &self,
         target: MoqTargetUrl,
         track_name: &str,
-        start: Location,
-        end: Location,
+        range: MoqFetchRange,
+        group_order: GroupOrder,
     ) -> MoqClientResult<MoqFetchBatch> {
         let setup_deadline = self.setup_deadline()?;
-        let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::PullFetch {
             track_name: track_name.to_owned(),
-            start,
-            end,
-            group_order: self.config.group_order,
+            range,
+            group_order,
         };
         let stage = mode.setup_stage();
         let mut session = time::timeout_at(
@@ -376,7 +382,6 @@ impl<T: WireTap> MoqClient<T> {
                 .until_cancelled(Box::pin(self.bind_and_connect(
                     target,
                     mode,
-                    cert_verification,
                     setup_deadline,
                 ))),
         )
@@ -430,7 +435,6 @@ impl<T: WireTap> MoqClient<T> {
         keyframe_req_tx: Option<mpsc::Sender<Option<String>>>,
     ) -> MoqClientResult<MoqSessionReport> {
         let setup_deadline = self.setup_deadline()?;
-        let cert_verification = self.config.cert_verification.resolve()?;
         let mode = MoqSessionMode::Push {
             publish_mode: self.config.publish_mode,
             audio_over_datagram: self.config.audio_over_datagram,
@@ -442,7 +446,7 @@ impl<T: WireTap> MoqClient<T> {
             &mut control_rx,
             &mut controls,
             mode.setup_stage(),
-            Box::pin(self.bind_and_connect(target, mode, cert_verification, setup_deadline)),
+            Box::pin(self.bind_and_connect(target, mode, setup_deadline)),
         )
         .await?
         {
@@ -472,8 +476,8 @@ mod tests {
             .fetch(
                 "rtmp://127.0.0.1/live/s",
                 "video",
-                Location::ZERO,
-                Location::ZERO,
+                LocationFilter::None,
+                GroupOrder::Ascending,
             )
             .await;
         assert!(matches!(fetch_err, Err(MoqClientError::InvalidUrl(_))));
@@ -493,8 +497,8 @@ mod tests {
         let fetch = client.fetch(
             "moqt://127.0.0.1/moq/live/s",
             "video",
-            Location::ZERO,
-            Location::ZERO,
+            LocationFilter::None,
+            GroupOrder::Ascending,
         );
         let fetch_size = std::mem::size_of_val(&fetch);
         let push = client.push("moqt://127.0.0.1/moq/live/s", rx, None);

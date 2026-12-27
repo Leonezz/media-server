@@ -68,13 +68,57 @@ jobs:
           key: studio
       - name: Build local media endpoint
         run: cargo build -p yams --bin yam_server
-      - name: Check live playback with FFmpeg and Chrome
+      - name: Check native Chrome MoQ publish/play and live playback with FFmpeg
         env:
           STUDIO_CHROME_CHANNEL: chrome
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
           npm --prefix studio run test:browser -- --pages
+
+  moq-interop:
+    name: MOQT-23 interoperability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select changes affecting MoQ
+        id: scope
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+             git diff --quiet HEAD^1 HEAD -- .github/workflows/ci.yml Cargo.toml wire media-standards \
+               formats/moq adapters/moq proto/moq clients/moq servers/moq servers/utils \
+               transport/net/src/tap.rs streamcenter yam_client/src/cli/moq.rs yam_client/src/tap.rs \
+               yam_client/src/pipeline/sources/protocol.rs yam_client/src/pipeline/sinks/protocol.rs \
+               yam_server/tests/moq_e2e{,.rs} studio/tests/fixtures/moqt-23.json; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@nightly
+        if: steps.scope.outputs.run == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.scope.outputs.run == 'true'
+        with:
+          key: moq-interop
+      - name: Build pinned imquic and compare decoded video and audio in both directions
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake libtool pkg-config cmake libssl-dev libglib2.0-dev libjansson-dev \
+            ffmpeg libavcodec-dev libavformat-dev libavutil-dev
+          export IMQUIC_SOURCE="$RUNNER_TEMP/imquic"
+          export IMQUIC_EXAMPLES="$IMQUIC_SOURCE/examples"
+          export YAMS_BIN="$PWD/target/debug"
+          suite=yam_server/tests/moq_e2e/interop
+          sh "$suite/build-imquic.sh" "$IMQUIC_SOURCE"
+          cargo build -p yams --bin yam_server --bin yam_client
+          cargo test -p yam_server --test moq_e2e -- --include-ignored --test-threads=1 --nocapture
+          python3 -B "$suite/run.py"
 
   check:
     name: Check

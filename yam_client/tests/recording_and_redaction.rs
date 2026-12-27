@@ -134,7 +134,7 @@ fn default_pull_args(source: String, output: Option<std::path::PathBuf>) -> Pull
         ice_restart_after: None,
         ice_restart_rebind: false,
         moq_underlay: MoqUnderlayChoice::Auto,
-        moq_fetch: None,
+        moq: Default::default(),
     }
 }
 
@@ -1340,7 +1340,7 @@ async fn pull_duration_stop_moq_discovery_fetch_cancel_and_overall_timeout_prese
     //    AND `--timeout` ALWAYS preserves `ClientError::Timeout("overall pull")` even with 0-frame recordings!
     {
         let mut dur_args = default_pull_args(format!("moqt://{udp_addr}/moq/live/cam"), None);
-        dur_args.moq_fetch = Some(MoqFetchModeChoice::Standalone);
+        dur_args.moq.moq_fetch = Some(MoqFetchModeChoice::Standalone);
         dur_args.duration = Some(Duration::from_millis(60));
         let global = GlobalOpts {
             insecure: true,
@@ -1362,7 +1362,7 @@ async fn pull_duration_stop_moq_discovery_fetch_cancel_and_overall_timeout_prese
             format!("moqt://{udp_addr}/moq/live/cam"),
             Some(existing_flv.clone()),
         );
-        timeout_args.moq_fetch = Some(MoqFetchModeChoice::Standalone);
+        timeout_args.moq.moq_fetch = Some(MoqFetchModeChoice::Standalone);
         timeout_args.timeout = Some(Duration::from_millis(60));
         let t1 = Instant::now();
         let err = commands::pull::execute(global, timeout_args)

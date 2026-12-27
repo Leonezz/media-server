@@ -294,7 +294,7 @@ test('disconnect stops capture immediately and closes only the old publisher aft
   await closing;
   assert.deepEqual(log, ['capture', 'old']);
   assert.equal(useBrowserPublishStore.getState().active, true);
-  await useBrowserPublishStore.getState().stopCurrent();
+  await useBrowserPublishStore.getState().finishCurrent();
   assert.deepEqual(log, ['capture', 'old', 'capture', 'new']);
 });
 

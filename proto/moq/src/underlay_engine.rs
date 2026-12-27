@@ -1,21 +1,37 @@
-use std::collections::{HashMap, HashSet};
+//! One MOQT session per QUIC connection. Native QUIC negotiates the
+//! version in TLS. On h3, ALPN selects only the HTTP transport and the
+//! version is not established until Extended CONNECT succeeds.
+mod connect;
+mod control;
+mod streams;
 
-use bytes::{Buf, Bytes, BytesMut};
+use std::fmt;
+
+use bytes::Bytes;
+use moq_quinn_proto::{Dir, Side, StreamId};
+use serde::{Deserialize, Serialize};
+
 use moq_formats::{
     errors::{MoqFormatError, MoqFormatResult},
-    primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23, MoqtVersion},
+    primitives::{ALPN_H3, ALPN_MOQT, MoqtVersion},
     webtransport::{
-        H3_FRAME_WEBTRANSPORT_BI_STREAM, H3Frame, H3UniStreamType, WebTransportConnectRequest,
-        WebTransportConnectResponse, decode_wt_datagram, encode_wt_datagram, write_wt_bi_header,
-        write_wt_uni_header,
+        H3Frame, WebTransportConnectRequest, WebTransportStreamHeader, WebTransportStreamKind,
+        decode_wt_datagram, encode_wt_datagram,
+        error_code::{
+            H3_CLOSED_CRITICAL_STREAM, H3_ID_ERROR, WT_REQUIREMENTS_NOT_MET, WT_SESSION_GONE,
+        },
     },
 };
-use quinn_proto::{Dir, StreamId};
-use serde::{Deserialize, Serialize};
 use utils::net::BrowserOrigins;
-use wire_codec::{ByteReader, ByteWriter};
+use wire_codec::WireEncode;
 
 use crate::errors::MoqProtoError;
+
+use self::{
+    connect::{Connect, Endpoint},
+    control::PeerControl,
+    streams::Streams,
+};
 
 /// Endpoint role in a Media over QUIC connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -43,11 +59,11 @@ impl MoqUnderlayKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum UnderlayAction {
     /// Open a local HTTP/3 Control unidirectional stream (`0x00` + `SETTINGS`).
     OpenH3ControlUni { initial_bytes: Bytes },
-    /// Open the client HTTP/3 Extended `CONNECT :protocol=webtransport` bidirectional stream.
+    /// Open the client HTTP/3 Extended `CONNECT :protocol=webtransport-h3` bidirectional stream.
     OpenClientWtConnectBi { initial_bytes: Bytes },
     /// Write framing bytes directly onto an existing QUIC stream.
     WriteRawQuicStream {
@@ -55,11 +71,48 @@ pub enum UnderlayAction {
         bytes: Bytes,
         fin: bool,
     },
+    /// Stop reading this stream and reset its send half if bidirectional.
+    /// Rejection of a buffered stream does not close the session.
+    RejectStream { stream_id: StreamId, code: u64 },
     /// Close the entire QUIC connection with an application/H3 error code.
     CloseConnection { code: u64, reason: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for UnderlayAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OpenH3ControlUni { initial_bytes } => f
+                .debug_struct("OpenH3ControlUni")
+                .field("len", &initial_bytes.len())
+                .finish(),
+            Self::OpenClientWtConnectBi { initial_bytes } => f
+                .debug_struct("OpenClientWtConnectBi")
+                .field("len", &initial_bytes.len())
+                .finish(),
+            Self::WriteRawQuicStream {
+                stream_id,
+                bytes,
+                fin,
+            } => f
+                .debug_struct("WriteRawQuicStream")
+                .field("stream_id", stream_id)
+                .field("len", &bytes.len())
+                .field("fin", fin)
+                .finish(),
+            Self::RejectStream { stream_id, code } => f
+                .debug_struct("RejectStream")
+                .field("stream_id", stream_id)
+                .field("code", code)
+                .finish(),
+            Self::CloseConnection { code, .. } => f
+                .debug_struct("CloseConnection")
+                .field("code", code)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum UnderlayEvent {
     /// Underlay framing is established and ready for MOQT control/request/data streams.
     SessionReady {
@@ -84,6 +137,38 @@ pub enum UnderlayEvent {
     },
 }
 
+impl fmt::Debug for UnderlayEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SessionReady { kind, version } => f
+                .debug_struct("SessionReady")
+                .field("kind", kind)
+                .field("version", version)
+                .finish(),
+            Self::AppBiStreamData {
+                stream_id,
+                data,
+                fin,
+            }
+            | Self::AppUniStreamData {
+                stream_id,
+                data,
+                fin,
+            } => f
+                .debug_struct("AppStreamData")
+                .field("stream_id", stream_id)
+                .field("len", &data.len())
+                .field("fin", fin)
+                .finish(),
+            Self::AppDatagram { data } => f
+                .debug_struct("AppDatagram")
+                .field("len", &data.len())
+                .finish(),
+            Self::SessionClosed { .. } => f.write_str("SessionClosed"),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct UnderlayPoll {
     pub failure: Option<MoqProtoError>,
@@ -91,114 +176,171 @@ pub struct UnderlayPoll {
     pub events: Vec<UnderlayEvent>,
 }
 
+const MISSING_WT_SETTINGS: &str = "missing required WebTransport SETTINGS";
+
 impl UnderlayPoll {
     #[track_caller]
     fn malformed(&mut self, code: u64, error: MoqFormatError) {
         if self.failure.is_none() {
+            // PeerControl emits REQUIREMENTS_NOT_MET only for missing SETTINGS.
+            // Never echo a decoder error or a peer-provided field in a QUIC close.
+            let reason = if code == WT_REQUIREMENTS_NOT_MET {
+                MISSING_WT_SETTINGS
+            } else {
+                "malformed WebTransport message"
+            };
             self.failure = Some(MoqProtoError::decode(error, "moq.webtransport"));
             self.actions.push(UnderlayAction::CloseConnection {
                 code,
-                reason: "malformed WebTransport message".into(),
+                reason: reason.into(),
             });
         }
     }
 }
 
-const MAX_PRE_CONNECT_STREAMS: usize = 16;
-const MAX_PRE_CONNECT_BYTES: usize = 64 * 1024;
-const MAX_IGNORED_UNI_STREAMS: usize = 1024;
+const MAX_H3_BUFFER: usize = 64 * 1024;
+const PROTOCOL: &str = MoqtVersion::Draft23.protocol();
 
-/// Deterministic Sans-I/O underlay adapter unifying Raw QUIC (`moqt` / `moqt-23` ALPN)
-/// and WebTransport over HTTP/3 (`h3` ALPN) symmetrically for both servers and clients.
-#[derive(Debug)]
+type FramingResult<T> = Result<T, (u64, MoqFormatError)>;
+
+fn invalid(code: u64, reason: &'static str) -> (u64, MoqFormatError) {
+    (code, MoqFormatError::WebTransportFraming(reason.into()))
+}
+
+impl UnderlayPoll {
+    fn ready(&mut self, kind: MoqUnderlayKind) {
+        self.events.push(UnderlayEvent::SessionReady {
+            kind,
+            version: MoqtVersion::Draft23,
+        });
+    }
+
+    fn receive(&mut self, stream_id: StreamId, data: Bytes, fin: bool) {
+        self.events.push(match stream_id.dir() {
+            Dir::Bi => UnderlayEvent::AppBiStreamData {
+                stream_id,
+                data,
+                fin,
+            },
+            Dir::Uni => UnderlayEvent::AppUniStreamData {
+                stream_id,
+                data,
+                fin,
+            },
+        });
+    }
+
+    fn reject(&mut self, stream_id: StreamId, code: u64) {
+        self.actions
+            .push(UnderlayAction::RejectStream { stream_id, code });
+    }
+}
+
+/// Only h3 needs stream demultiplexing and a second negotiation step.
 pub struct UnderlayFramingEngine {
     role: MoqEndpointRole,
-    kind: MoqUnderlayKind,
-    expected_wt_path_prefix: String,
-    browser_origins: BrowserOrigins,
-    client_authority: String,
-    client_path: String,
-    negotiated_version: MoqtVersion,
-    wt_session_id: Option<u64>,
-    wt_connect_stream: Option<StreamId>,
-    wt_connect_established: bool,
-    wt_connect_rx_buf: BytesMut,
-    peer_h3_control_stream: Option<StreamId>,
-    peer_control_buf: BytesMut,
-    ignored_uni_streams: HashSet<StreamId>,
-    active_app_bi: HashSet<StreamId>,
-    active_app_uni: HashSet<StreamId>,
-    pending_bi: HashMap<StreamId, (BytesMut, bool)>,
-    pending_uni: HashMap<StreamId, (BytesMut, bool)>,
+    wt: Option<Box<WebTransport>>,
+}
+
+impl fmt::Debug for UnderlayFramingEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnderlayFramingEngine")
+            .field("role", &self.role)
+            .field("kind", &self.kind())
+            .field("negotiated_version", &self.negotiated_version())
+            .finish_non_exhaustive()
+    }
+}
+
+struct WebTransport {
+    endpoint: Endpoint,
+    control: PeerControl,
+    local_control: Option<StreamId>,
+    connect: Connect,
+    streams: Streams,
+}
+
+impl WebTransport {
+    fn new(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
+            control: PeerControl::default(),
+            local_control: None,
+            connect: Connect::default(),
+            streams: Streams::default(),
+        }
+    }
+
+    fn active_session_id(&self) -> MoqFormatResult<u64> {
+        self.connect.active().map(u64::from).ok_or_else(|| {
+            MoqFormatError::WebTransportFraming("WebTransport CONNECT is not active".into())
+        })
+    }
+
+    fn fail(&mut self, poll: &mut UnderlayPoll, code: u64, error: MoqFormatError) {
+        self.connect.close();
+        self.streams.discard_early();
+        // Never expose an intermediate acceptance from a failed input batch.
+        self.connect.pending_status = None;
+        poll.actions.clear();
+        poll.events.clear();
+        poll.malformed(code, error);
+    }
 }
 
 impl UnderlayFramingEngine {
     pub(crate) fn with_browser_origins(mut self, origins: BrowserOrigins) -> Self {
-        self.browser_origins = origins;
+        if let Some(wt) = &mut self.wt
+            && let Endpoint::Server {
+                browser_origins, ..
+            } = &mut wt.endpoint
+        {
+            *browser_origins = origins;
+        }
         self
     }
 
-    /// Construct a server-role underlay engine from the negotiated TLS ALPN.
     pub fn from_alpn(
         alpn: &[u8],
         expected_wt_path_prefix: impl Into<String>,
+        reset_stream_at: bool,
     ) -> MoqFormatResult<Self> {
-        let (kind, version) = parse_alpn_kind_and_version(alpn)?;
-        Ok(Self {
-            role: MoqEndpointRole::Server,
-            kind,
-            expected_wt_path_prefix: expected_wt_path_prefix.into(),
+        Self::new(alpn, MoqEndpointRole::Server, || Endpoint::Server {
+            path_prefix: expected_wt_path_prefix.into(),
             browser_origins: BrowserOrigins::Any,
-            client_authority: String::new(),
-            client_path: String::new(),
-            negotiated_version: version,
-            wt_session_id: None,
-            wt_connect_stream: None,
-            wt_connect_established: false,
-            wt_connect_rx_buf: BytesMut::new(),
-            peer_h3_control_stream: None,
-            peer_control_buf: BytesMut::new(),
-            ignored_uni_streams: HashSet::new(),
-            active_app_bi: HashSet::new(),
-            active_app_uni: HashSet::new(),
-            pending_bi: HashMap::new(),
-            pending_uni: HashMap::new(),
+            reset_stream_at,
         })
     }
 
-    /// Construct a client-role underlay engine from the negotiated TLS ALPN, `:authority`, and `:path`.
     pub fn new_client_from_alpn(
         alpn: &[u8],
         authority: impl Into<String>,
         path: impl Into<String>,
     ) -> MoqFormatResult<Self> {
-        let (kind, version) = parse_alpn_kind_and_version(alpn)?;
-        let path_str = path.into();
-        let normalized_path = if path_str.is_empty() {
-            "/".to_owned()
-        } else {
-            path_str
-        };
-        Ok(Self {
-            role: MoqEndpointRole::Client,
-            kind,
-            expected_wt_path_prefix: String::new(),
-            browser_origins: BrowserOrigins::Any,
-            client_authority: authority.into(),
-            client_path: normalized_path,
-            negotiated_version: version,
-            wt_session_id: None,
-            wt_connect_stream: None,
-            wt_connect_established: false,
-            wt_connect_rx_buf: BytesMut::new(),
-            peer_h3_control_stream: None,
-            peer_control_buf: BytesMut::new(),
-            ignored_uni_streams: HashSet::new(),
-            active_app_bi: HashSet::new(),
-            active_app_uni: HashSet::new(),
-            pending_bi: HashMap::new(),
-            pending_uni: HashMap::new(),
+        Self::new(alpn, MoqEndpointRole::Client, || {
+            Endpoint::Client(WebTransportConnectRequest {
+                authority: authority.into(),
+                path: path.into(),
+                available_protocols: vec![PROTOCOL.to_owned()],
+            })
         })
+    }
+
+    fn new(
+        alpn: &[u8],
+        role: MoqEndpointRole,
+        endpoint: impl FnOnce() -> Endpoint,
+    ) -> MoqFormatResult<Self> {
+        let wt = match alpn {
+            ALPN_MOQT => None,
+            ALPN_H3 => Some(Box::new(WebTransport::new(endpoint()))),
+            _ => {
+                return Err(MoqFormatError::ProtocolViolation(
+                    "missing or unsupported ALPN".into(),
+                ));
+            }
+        };
+        Ok(Self { role, wt })
     }
 
     pub const fn role(&self) -> MoqEndpointRole {
@@ -206,878 +348,140 @@ impl UnderlayFramingEngine {
     }
 
     pub const fn kind(&self) -> MoqUnderlayKind {
-        self.kind
-    }
-
-    pub const fn negotiated_version(&self) -> MoqtVersion {
-        self.negotiated_version
-    }
-
-    /// Bind the QUIC `StreamId` allocated for [`UnderlayAction::OpenClientWtConnectBi`].
-    pub fn register_client_wt_connect_stream(&mut self, stream_id: StreamId) {
-        self.wt_connect_stream = Some(stream_id);
-        self.wt_session_id = Some(u64::from(stream_id));
-    }
-
-    /// Register a locally initiated application bidirectional stream so peer response bytes on the
-    /// reverse half (which carry no `0x41` WebTransport prefix per `draft-ietf-webtrans-http3` §4.2)
-    /// are routed directly as [`UnderlayEvent::AppBiStreamData`].
-    pub fn register_local_app_bi_stream(&mut self, stream_id: StreamId) {
-        if self.kind == MoqUnderlayKind::WebTransport {
-            self.active_app_bi.insert(stream_id);
+        if self.wt.is_some() {
+            MoqUnderlayKind::WebTransport
+        } else {
+            MoqUnderlayKind::RawQuic
         }
     }
 
-    /// Invoked once when the QUIC TLS handshake completes.
+    pub fn negotiated_version(&self) -> Option<MoqtVersion> {
+        if let Some(wt) = &self.wt {
+            wt.connect.active()?;
+        }
+        Some(MoqtVersion::Draft23)
+    }
+
+    /// A STOP_SENDING on the local HTTP/3 control stream is connection-fatal.
+    pub(crate) fn register_local_h3_control(&mut self, id: StreamId) {
+        if let Some(wt) = &mut self.wt {
+            wt.local_control = Some(id);
+        }
+    }
+
+    /// Bind the client-initiated bidirectional stream allocated for our CONNECT.
+    pub fn register_client_wt_connect_stream(&mut self, id: StreamId) {
+        if let Some(wt) = &mut self.wt
+            && self.role == MoqEndpointRole::Client
+            && id.initiator() == Side::Client
+            && id.dir() == Dir::Bi
+        {
+            wt.connect.register_client_stream(id);
+        }
+    }
+
+    /// Only the initiator sends a WT_STREAM prefix (§4.3). Response bytes
+    /// on a local request stream already belong to that application stream.
+    pub fn register_local_app_bi_stream(&mut self, id: StreamId) {
+        if let Some(wt) = &mut self.wt
+            && let Some(connect) = wt.connect.active()
+            && id != connect
+            && id.dir() == Dir::Bi
+            && id.initiator() == wt.endpoint.side()
+        {
+            wt.streams.register_local_bi(id);
+        }
+    }
+
+    /// Called once by the QUIC driver on Connected, after checking ALPN and
+    /// datagram support. CONNECT must wait for this connection's peer SETTINGS.
     pub fn on_connection_established(&mut self) -> UnderlayPoll {
         let mut poll = UnderlayPoll::default();
-        match (self.role, self.kind) {
-            (_, MoqUnderlayKind::RawQuic) => {
-                poll.events.push(UnderlayEvent::SessionReady {
-                    kind: MoqUnderlayKind::RawQuic,
-                    version: self.negotiated_version,
-                });
-            }
-            (MoqEndpointRole::Server, MoqUnderlayKind::WebTransport) => {
-                poll.actions.push(UnderlayAction::OpenH3ControlUni {
-                    initial_bytes: H3Frame::encode_control_stream_init(),
-                });
-            }
-            (MoqEndpointRole::Client, MoqUnderlayKind::WebTransport) => {
-                poll.actions.push(UnderlayAction::OpenH3ControlUni {
-                    initial_bytes: H3Frame::encode_control_stream_init(),
-                });
-                let req = WebTransportConnectRequest {
-                    authority: self.client_authority.clone(),
-                    path: self.client_path.clone(),
-                    available_protocols: vec!["moqt".to_owned(), "moqt-23".to_owned()],
-                };
-                match req.encode_request() {
-                    Ok(initial_bytes) => {
-                        poll.actions
-                            .push(UnderlayAction::OpenClientWtConnectBi { initial_bytes });
-                    }
-                    Err(e) => {
-                        poll.malformed(0x0101, e);
-                    }
-                }
-            }
+        if let Some(wt) = &self.wt {
+            let initial_bytes = match &wt.endpoint {
+                Endpoint::Server {
+                    reset_stream_at, ..
+                } => H3Frame::encode_server_control_stream_init(*reset_stream_at),
+                Endpoint::Client(_) => H3Frame::encode_client_control_stream_init(),
+            };
+            poll.actions
+                .push(UnderlayAction::OpenH3ControlUni { initial_bytes });
+        } else {
+            poll.ready(MoqUnderlayKind::RawQuic);
         }
         poll
     }
 
-    /// Prefix bytes that must be written at the start of a locally opened application stream.
     pub fn encode_local_stream_open_prefix(&self, dir: Dir) -> MoqFormatResult<Option<Bytes>> {
-        match self.kind {
-            MoqUnderlayKind::RawQuic => Ok(None),
-            MoqUnderlayKind::WebTransport => {
-                let sid = self
-                    .wt_session_id
-                    .filter(|_| self.wt_connect_established)
-                    .ok_or_else(|| {
-                        MoqFormatError::WebTransportFraming(
-                            "cannot open WebTransport stream before CONNECT completes".to_owned(),
-                        )
-                    })?;
-                let mut buf = BytesMut::with_capacity(8);
-                let mut writer = ByteWriter::new(&mut buf);
-                match dir {
-                    Dir::Bi => write_wt_bi_header(sid, &mut writer)?,
-                    Dir::Uni => write_wt_uni_header(sid, &mut writer)?,
-                }
-                Ok(Some(buf.freeze()))
-            }
+        let Some(wt) = &self.wt else { return Ok(None) };
+        let kind = match dir {
+            Dir::Bi => WebTransportStreamKind::Bi,
+            Dir::Uni => WebTransportStreamKind::Uni,
+        };
+        WebTransportStreamHeader {
+            kind,
+            session_id: wt.active_session_id()?,
         }
+        .encode_to_bytes()
+        .map(Some)
     }
 
     pub fn wrap_outgoing_datagram(&self, payload: Bytes) -> MoqFormatResult<Bytes> {
-        match self.kind {
-            MoqUnderlayKind::RawQuic => Ok(payload),
-            MoqUnderlayKind::WebTransport => {
-                let sid = self
-                    .wt_session_id
-                    .filter(|_| self.wt_connect_established)
-                    .ok_or_else(|| {
-                        MoqFormatError::WebTransportFraming(
-                            "cannot send WebTransport datagram before CONNECT completes".to_owned(),
-                        )
-                    })?;
-                encode_wt_datagram(sid, &payload)
-            }
-        }
+        let Some(wt) = &self.wt else {
+            return Ok(payload);
+        };
+        encode_wt_datagram(wt.active_session_id()?, &payload)
     }
 
     pub fn handle_datagram(&mut self, dgram: Bytes) -> UnderlayPoll {
         let mut poll = UnderlayPoll::default();
-        match self.kind {
-            MoqUnderlayKind::RawQuic => {
-                poll.events.push(UnderlayEvent::AppDatagram { data: dgram });
+        if let Some(wt) = &mut self.wt {
+            if !wt.connect.is_closed() {
+                match decode_wt_datagram(dgram) {
+                    Ok((sid, body)) => {
+                        wt.streams
+                            .datagram(wt.connect.active(), sid, body, &mut poll)
+                    }
+                    Err(e) => wt.fail(&mut poll, H3_ID_ERROR, e),
+                }
             }
-            MoqUnderlayKind::WebTransport => match decode_wt_datagram(dgram) {
-                Ok((sid, body))
-                    if self.wt_connect_established && Some(sid) == self.wt_session_id =>
-                {
-                    poll.events.push(UnderlayEvent::AppDatagram { data: body });
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    poll.malformed(0x0108, e);
-                }
-            },
+        } else {
+            poll.events.push(UnderlayEvent::AppDatagram { data: dgram });
         }
         poll
     }
 
-    /// Retire framing state on RESET or local STOP without reporting a successful FIN.
-    /// A reset on an HTTP/3 control or WebTransport CONNECT stream is fatal.
-    pub(crate) fn release_stream(&mut self, id: StreamId) -> bool {
-        self.ignored_uni_streams.remove(&id);
-        self.active_app_bi.remove(&id);
-        self.active_app_uni.remove(&id);
-        self.pending_bi.remove(&id);
-        self.pending_uni.remove(&id);
-        self.peer_h3_control_stream == Some(id) || self.wt_connect_stream == Some(id)
+    /// Retire framing on RESET or STOP without reporting a FIN. An HTTP/3
+    /// critical stream or the sole CONNECT also terminates this connection.
+    pub(crate) fn release_stream(&mut self, id: StreamId) -> Option<u64> {
+        let wt = self.wt.as_mut()?;
+        wt.streams.release(id);
+        let code = if wt.control.critical(id) || wt.local_control == Some(id) {
+            H3_CLOSED_CRITICAL_STREAM
+        } else if wt.connect.stream() == Some(id) {
+            WT_SESSION_GONE
+        } else {
+            return None;
+        };
+        wt.connect.close();
+        wt.streams.discard_early();
+        Some(code)
     }
 
-    /// Feed incoming stream chunk `(stream_id, data, fin)` from `quinn_proto::Connection`.
-    pub fn handle_stream_data(
-        &mut self,
-        stream_id: StreamId,
-        data: &[u8],
-        fin: bool,
-    ) -> UnderlayPoll {
+    pub fn handle_stream_data(&mut self, id: StreamId, data: &[u8], fin: bool) -> UnderlayPoll {
         let mut poll = UnderlayPoll::default();
-
-        if self.kind == MoqUnderlayKind::RawQuic {
-            let bytes = Bytes::copy_from_slice(data);
-            match stream_id.dir() {
-                Dir::Bi => poll.events.push(UnderlayEvent::AppBiStreamData {
-                    stream_id,
-                    data: bytes,
-                    fin,
-                }),
-                Dir::Uni => poll.events.push(UnderlayEvent::AppUniStreamData {
-                    stream_id,
-                    data: bytes,
-                    fin,
-                }),
+        if let Some(wt) = &mut self.wt {
+            if !wt.connect.is_closed()
+                && let Err((code, error)) = wt.stream_data(id, data, fin, &mut poll)
+            {
+                wt.fail(&mut poll, code, error);
             }
-            return poll;
+        } else {
+            poll.receive(id, Bytes::copy_from_slice(data), fin);
         }
-
-        // WebTransport over HTTP/3 demultiplexing
-        match stream_id.dir() {
-            Dir::Uni => self.handle_wt_uni_stream(stream_id, data, fin, &mut poll),
-            Dir::Bi => self.handle_wt_bi_stream(stream_id, data, fin, &mut poll),
-        }
-
         poll
     }
-
-    fn handle_wt_uni_stream(
-        &mut self,
-        stream_id: StreamId,
-        data: &[u8],
-        fin: bool,
-        poll: &mut UnderlayPoll,
-    ) {
-        if self.ignored_uni_streams.contains(&stream_id) {
-            if fin {
-                self.ignored_uni_streams.remove(&stream_id);
-            }
-            return;
-        }
-        if self.active_app_uni.contains(&stream_id) {
-            if fin {
-                self.active_app_uni.remove(&stream_id);
-            }
-            poll.events.push(UnderlayEvent::AppUniStreamData {
-                stream_id,
-                data: Bytes::copy_from_slice(data),
-                fin,
-            });
-            return;
-        }
-        if Some(stream_id) == self.peer_h3_control_stream {
-            if self.peer_control_buf.len().saturating_add(data.len()) > MAX_PRE_CONNECT_BYTES {
-                poll.actions.push(UnderlayAction::CloseConnection {
-                    code: 0x0107,
-                    reason: "HTTP/3 control stream buffer limit exceeded".to_owned(),
-                });
-                return;
-            }
-            self.peer_control_buf.extend_from_slice(data);
-            if let Err(e) = self.drain_peer_h3_control() {
-                poll.malformed(0x0109, e);
-            }
-            return;
-        }
-
-        if !self.pending_uni.contains_key(&stream_id)
-            && self.pending_stream_count() >= MAX_PRE_CONNECT_STREAMS
-        {
-            poll.actions.push(UnderlayAction::CloseConnection {
-                code: 0x0105,
-                reason: "too many buffered pre-CONNECT WebTransport streams".to_owned(),
-            });
-            return;
-        }
-        if self.pending_buffered_bytes().saturating_add(data.len()) > MAX_PRE_CONNECT_BYTES {
-            self.pending_uni.remove(&stream_id);
-            poll.actions.push(UnderlayAction::CloseConnection {
-                code: 0x0107,
-                reason: "pre-CONNECT WebTransport stream buffer limit exceeded".to_owned(),
-            });
-            return;
-        }
-
-        let (buf, pending_fin) = self.pending_uni.entry(stream_id).or_default();
-        buf.extend_from_slice(data);
-        *pending_fin |= fin;
-        let fin = *pending_fin;
-
-        let mut peek = ByteReader::from_slice(&buf[..]);
-        let start_len = peek.remaining();
-        let Some(stype) = peek.try_read_quic_varint() else {
-            if fin {
-                self.pending_uni.remove(&stream_id);
-                poll.actions.push(UnderlayAction::CloseConnection {
-                    code: 0x0108,
-                    reason: "truncated HTTP/3 unidirectional stream header".to_owned(),
-                });
-            }
-            return;
-        };
-
-        match H3UniStreamType::from_wire(stype) {
-            H3UniStreamType::Control => {
-                let consumed = start_len - peek.remaining();
-                let (mut rest, _fin) = self.pending_uni.remove(&stream_id).unwrap();
-                rest.advance(consumed);
-                if self.peer_h3_control_stream.is_some() {
-                    poll.actions.push(UnderlayAction::CloseConnection {
-                        code: 0x0105, // H3_STREAM_CREATION_ERROR
-                        reason: "duplicate HTTP/3 control stream".to_owned(),
-                    });
-                    return;
-                }
-                self.peer_h3_control_stream = Some(stream_id);
-                self.peer_control_buf.extend_from_slice(&rest);
-                if let Err(e) = self.drain_peer_h3_control() {
-                    poll.malformed(0x0109, e);
-                }
-            }
-            H3UniStreamType::QpackEncoder
-            | H3UniStreamType::QpackDecoder
-            | H3UniStreamType::Unknown(_) => {
-                self.pending_uni.remove(&stream_id);
-                if !fin {
-                    if self.ignored_uni_streams.len() >= MAX_IGNORED_UNI_STREAMS {
-                        poll.actions.push(UnderlayAction::CloseConnection {
-                            code: 0x0105,
-                            reason: "too many ignored HTTP/3 unidirectional streams".to_owned(),
-                        });
-                        return;
-                    }
-                    self.ignored_uni_streams.insert(stream_id);
-                }
-            }
-            H3UniStreamType::Push => {
-                self.pending_uni.remove(&stream_id);
-                poll.actions.push(UnderlayAction::CloseConnection {
-                    code: 0x0105,
-                    reason: "unexpected HTTP/3 push stream".to_owned(),
-                });
-            }
-            H3UniStreamType::WebTransport => {
-                let Some(sid) = peek.try_read_quic_varint() else {
-                    if fin {
-                        self.pending_uni.remove(&stream_id);
-                        poll.actions.push(UnderlayAction::CloseConnection {
-                            code: 0x0108,
-                            reason: "truncated WebTransport unidirectional stream header"
-                                .to_owned(),
-                        });
-                    }
-                    return; // Wait for full session_id varint
-                };
-                // Keep buffered if Extended CONNECT hasn't completed yet (out-of-order QUIC packets)
-                if !self.wt_connect_established {
-                    return;
-                }
-                let Some(expected_sid) = self.wt_session_id else {
-                    return;
-                };
-                let consumed = start_len - peek.remaining();
-                let (mut rest, fin) = self.pending_uni.remove(&stream_id).unwrap();
-                rest.advance(consumed);
-                if sid != expected_sid {
-                    if !fin {
-                        if self.ignored_uni_streams.len() >= MAX_IGNORED_UNI_STREAMS {
-                            poll.actions.push(UnderlayAction::CloseConnection {
-                                code: 0x0105,
-                                reason: "too many ignored WebTransport unidirectional streams"
-                                    .to_owned(),
-                            });
-                            return;
-                        }
-                        self.ignored_uni_streams.insert(stream_id);
-                    }
-                    return;
-                }
-                if !fin {
-                    self.active_app_uni.insert(stream_id);
-                }
-                if !rest.is_empty() || fin {
-                    poll.events.push(UnderlayEvent::AppUniStreamData {
-                        stream_id,
-                        data: rest.freeze(),
-                        fin,
-                    });
-                }
-            }
-        }
-    }
-
-    fn handle_wt_bi_stream(
-        &mut self,
-        stream_id: StreamId,
-        data: &[u8],
-        fin: bool,
-        poll: &mut UnderlayPoll,
-    ) {
-        if Some(stream_id) == self.wt_connect_stream {
-            if self.role == MoqEndpointRole::Client && !self.wt_connect_established {
-                self.handle_client_wt_connect_response(data, fin, poll);
-                return;
-            }
-            if fin {
-                poll.events.push(UnderlayEvent::SessionClosed {
-                    reason: "WebTransport CONNECT stream closed by peer".to_owned(),
-                });
-            }
-            return;
-        }
-        if self.active_app_bi.contains(&stream_id) {
-            if fin {
-                self.active_app_bi.remove(&stream_id);
-            }
-            poll.events.push(UnderlayEvent::AppBiStreamData {
-                stream_id,
-                data: Bytes::copy_from_slice(data),
-                fin,
-            });
-            return;
-        }
-
-        if !self.pending_bi.contains_key(&stream_id)
-            && self.pending_stream_count() >= MAX_PRE_CONNECT_STREAMS
-        {
-            poll.actions.push(UnderlayAction::CloseConnection {
-                code: 0x0105,
-                reason: "too many buffered pre-CONNECT WebTransport streams".to_owned(),
-            });
-            return;
-        }
-        if self.pending_buffered_bytes().saturating_add(data.len()) > MAX_PRE_CONNECT_BYTES {
-            self.pending_bi.remove(&stream_id);
-            poll.actions.push(UnderlayAction::CloseConnection {
-                code: 0x0107,
-                reason: "pre-CONNECT WebTransport stream buffer limit exceeded".to_owned(),
-            });
-            return;
-        }
-
-        let (buf, pending_fin) = self.pending_bi.entry(stream_id).or_default();
-        buf.extend_from_slice(data);
-        *pending_fin |= fin;
-        let fin = *pending_fin;
-
-        let mut peek = ByteReader::from_slice(&buf[..]);
-        let start_len = peek.remaining();
-        let Some(first) = peek.try_read_quic_varint() else {
-            if fin {
-                self.pending_bi.remove(&stream_id);
-                poll.actions.push(UnderlayAction::CloseConnection {
-                    code: 0x0108,
-                    reason: "truncated HTTP/3 bidirectional stream header".to_owned(),
-                });
-            }
-            return;
-        };
-
-        if first == H3_FRAME_WEBTRANSPORT_BI_STREAM {
-            let Some(sid) = peek.try_read_quic_varint() else {
-                if fin {
-                    self.pending_bi.remove(&stream_id);
-                    poll.actions.push(UnderlayAction::CloseConnection {
-                        code: 0x0108,
-                        reason: "truncated WebTransport bidirectional stream header".to_owned(),
-                    });
-                }
-                return;
-            };
-            if !self.wt_connect_established {
-                return;
-            }
-            let Some(expected_sid) = self.wt_session_id else {
-                return;
-            };
-            let consumed = start_len - peek.remaining();
-            let (mut rest, fin) = self.pending_bi.remove(&stream_id).unwrap();
-            rest.advance(consumed);
-            if sid != expected_sid {
-                return;
-            }
-            if !fin {
-                self.active_app_bi.insert(stream_id);
-            }
-            if !rest.is_empty() || fin {
-                poll.events.push(UnderlayEvent::AppBiStreamData {
-                    stream_id,
-                    data: rest.freeze(),
-                    fin,
-                });
-            }
-            return;
-        }
-
-        if self.role == MoqEndpointRole::Client {
-            // Unexpected non-WT bidirectional stream initiated by server
-            self.pending_bi.remove(&stream_id);
-            poll.actions.push(UnderlayAction::CloseConnection {
-                code: 0x0105,
-                reason: "server opened unexpected non-WebTransport bidirectional stream".to_owned(),
-            });
-            return;
-        }
-
-        // Server role: this must be the HTTP/3 Extended CONNECT request stream
-        match H3Frame::try_decode(buf) {
-            Ok(Some(H3Frame::Headers(hdrs))) => {
-                self.pending_bi.remove(&stream_id);
-                let origins = hdrs
-                    .iter()
-                    .filter(|h| h.name.eq_ignore_ascii_case("origin"))
-                    .map(|h| h.value.as_bytes());
-                if !self.browser_origins.allows_request(origins) {
-                    poll.actions.push(UnderlayAction::CloseConnection {
-                        code: 0x010B,
-                        reason: "WebTransport origin denied".to_owned(),
-                    });
-                    return;
-                }
-                match WebTransportConnectRequest::from_headers(&hdrs) {
-                    Ok(req) => {
-                        if !req.path.starts_with(&self.expected_wt_path_prefix) && req.path != "/" {
-                            poll.actions.push(UnderlayAction::CloseConnection {
-                                code: 0x0101,
-                                reason: "invalid WebTransport path".to_owned(),
-                            });
-                            return;
-                        }
-                        let (ver, selected_proto) =
-                            negotiate_wt_subprotocol(&req.available_protocols);
-                        self.negotiated_version = ver;
-                        let sid = u64::from(stream_id);
-                        self.wt_session_id = Some(sid);
-                        self.wt_connect_stream = Some(stream_id);
-                        self.wt_connect_established = true;
-
-                        if let Ok(resp_bytes) =
-                            WebTransportConnectRequest::encode_accept_response(selected_proto)
-                        {
-                            poll.actions.push(UnderlayAction::WriteRawQuicStream {
-                                stream_id,
-                                bytes: resp_bytes,
-                                fin: false,
-                            });
-                        }
-                        poll.events.push(UnderlayEvent::SessionReady {
-                            kind: MoqUnderlayKind::WebTransport,
-                            version: ver,
-                        });
-                        // Flush any buffered out-of-order WebTransport child streams
-                        self.flush_early_wt_streams(poll);
-                        if fin {
-                            poll.events.push(UnderlayEvent::SessionClosed {
-                                reason: "WebTransport CONNECT stream closed by peer".to_owned(),
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        poll.malformed(0x010B, e);
-                    }
-                }
-            }
-            Ok(Some(_)) | Ok(None) => {
-                if fin {
-                    self.pending_bi.remove(&stream_id);
-                    poll.actions.push(UnderlayAction::CloseConnection {
-                        code: 0x0108,
-                        reason: "truncated WebTransport CONNECT request".to_owned(),
-                    });
-                }
-            }
-            Err(e) => {
-                self.pending_bi.remove(&stream_id);
-                poll.malformed(0x0108, e);
-            }
-        }
-    }
-
-    fn handle_client_wt_connect_response(
-        &mut self,
-        data: &[u8],
-        fin: bool,
-        poll: &mut UnderlayPoll,
-    ) {
-        if self.wt_connect_rx_buf.len().saturating_add(data.len()) > MAX_PRE_CONNECT_BYTES {
-            poll.actions.push(UnderlayAction::CloseConnection {
-                code: 0x0107,
-                reason: "WebTransport CONNECT response buffer limit exceeded".to_owned(),
-            });
-            return;
-        }
-        self.wt_connect_rx_buf.extend_from_slice(data);
-        loop {
-            match H3Frame::try_decode(&mut self.wt_connect_rx_buf) {
-                Ok(Some(H3Frame::Headers(hdrs))) => {
-                    match WebTransportConnectResponse::from_headers(&hdrs) {
-                        Ok(resp) if (200..300).contains(&resp.status) => {
-                            if let Some(proto) = resp.selected_protocol.as_deref() {
-                                if proto == "moqt" {
-                                    self.negotiated_version = MoqtVersion::V1;
-                                } else if proto == "moqt-23" {
-                                    self.negotiated_version = MoqtVersion::Draft23;
-                                }
-                            }
-                            self.wt_connect_established = true;
-                            poll.events.push(UnderlayEvent::SessionReady {
-                                kind: MoqUnderlayKind::WebTransport,
-                                version: self.negotiated_version,
-                            });
-                            self.flush_early_wt_streams(poll);
-                            break;
-                        }
-                        Ok(resp) => {
-                            poll.failure = Some(MoqProtoError::ConnectRejected(resp.status));
-                            let reason = "WebTransport Extended CONNECT rejected".to_owned();
-                            poll.events.push(UnderlayEvent::SessionClosed {
-                                reason: reason.clone(),
-                            });
-                            poll.actions.push(UnderlayAction::CloseConnection {
-                                code: 0x0100,
-                                reason,
-                            });
-                            return;
-                        }
-                        Err(e) => {
-                            poll.malformed(0x010B, e);
-                            return;
-                        }
-                    }
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(e) => {
-                    poll.malformed(0x0108, e);
-                    return;
-                }
-            }
-        }
-
-        if fin {
-            poll.events.push(UnderlayEvent::SessionClosed {
-                reason: "WebTransport CONNECT stream closed by server".to_owned(),
-            });
-        }
-    }
-
-    fn flush_early_wt_streams(&mut self, poll: &mut UnderlayPoll) {
-        let mut bi_streams: Vec<(StreamId, BytesMut, bool)> = self
-            .pending_bi
-            .drain()
-            .map(|(sid, (buf, fin))| (sid, buf, fin))
-            .collect();
-        let mut uni_streams: Vec<(StreamId, BytesMut, bool)> = self
-            .pending_uni
-            .drain()
-            .map(|(sid, (buf, fin))| (sid, buf, fin))
-            .collect();
-        bi_streams.sort_by_key(|(sid, ..)| *sid);
-        for (sid, buf, fin) in bi_streams {
-            self.handle_wt_bi_stream(sid, &buf, fin, poll);
-            if poll
-                .actions
-                .iter()
-                .any(|a| matches!(a, UnderlayAction::CloseConnection { .. }))
-            {
-                return;
-            }
-        }
-        uni_streams.sort_by_key(|(sid, ..)| *sid);
-        for (sid, buf, fin) in uni_streams {
-            self.handle_wt_uni_stream(sid, &buf, fin, poll);
-            if poll
-                .actions
-                .iter()
-                .any(|a| matches!(a, UnderlayAction::CloseConnection { .. }))
-            {
-                return;
-            }
-        }
-    }
-
-    fn pending_stream_count(&self) -> usize {
-        self.pending_bi.len().saturating_add(self.pending_uni.len())
-    }
-
-    fn pending_buffered_bytes(&self) -> usize {
-        self.pending_bi
-            .values()
-            .chain(self.pending_uni.values())
-            .fold(0usize, |acc, (buf, _)| acc.saturating_add(buf.len()))
-    }
-
-    fn drain_peer_h3_control(&mut self) -> MoqFormatResult<()> {
-        while let Some(_frame) = H3Frame::try_decode(&mut self.peer_control_buf)? {}
-        Ok(())
-    }
-}
-
-fn parse_alpn_kind_and_version(alpn: &[u8]) -> MoqFormatResult<(MoqUnderlayKind, MoqtVersion)> {
-    if alpn == ALPN_H3 {
-        Ok((MoqUnderlayKind::WebTransport, MoqtVersion::Draft23))
-    } else if alpn == ALPN_MOQT {
-        Ok((MoqUnderlayKind::RawQuic, MoqtVersion::V1))
-    } else if alpn == ALPN_MOQT_DRAFT23 {
-        Ok((MoqUnderlayKind::RawQuic, MoqtVersion::Draft23))
-    } else if let Some(rest) = alpn.strip_prefix(b"moqt-")
-        && let Ok(s) = std::str::from_utf8(rest)
-        && let Ok(n) = s.parse::<u8>()
-    {
-        Ok((MoqUnderlayKind::RawQuic, MoqtVersion::Draft(n)))
-    } else {
-        Err(MoqFormatError::ProtocolViolation("unsupported ALPN".into()))
-    }
-}
-
-fn negotiate_wt_subprotocol(available: &[String]) -> (MoqtVersion, Option<&'static str>) {
-    for proto in available {
-        if proto == "moqt" {
-            return (MoqtVersion::V1, Some("moqt"));
-        }
-        if proto == "moqt-23" {
-            return (MoqtVersion::Draft23, Some("moqt-23"));
-        }
-    }
-    (MoqtVersion::Draft23, available.first().map(|_| "moqt-23"))
 }
 
 #[cfg(test)]
-mod tests {
-    use quinn_proto::Side;
-
-    use super::*;
-
-    #[test]
-    fn malformed_webtransport_data_and_unknown_alpn_are_safe() {
-        let error = parse_alpn_kind_and_version(b"PRIVATE").unwrap_err();
-        assert!(!format!("{error:?} {error}").contains("PRIVATE"));
-        let mut engine = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq").unwrap();
-        let poll = engine.handle_datagram(Bytes::new());
-        assert!(
-            matches!(poll.actions.as_slice(), [UnderlayAction::CloseConnection {code: 0x0108, reason}] if reason == "malformed WebTransport message")
-        );
-        let cause = poll.failure.unwrap();
-        assert!(yams_diagnostics::find_source::<MoqFormatError>(&cause).is_some());
-    }
-
-    #[test]
-    fn webtransport_rejects_untrusted_origins_before_ready_or_accept() {
-        use moq_formats::webtransport::qpack::HeaderField;
-        use wire_codec::WireEncode;
-
-        let allowed = "https://yams.zhuwenq.cc";
-        for (origins, accepted) in [
-            (vec![], true),
-            (vec![allowed], true),
-            (vec![allowed, allowed], false),
-            (vec!["null"], false),
-            (vec![""], false),
-            (vec!["https://yams.zhuwenq.cc.evil.example"], false),
-        ] {
-            let mut server = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq")
-                .unwrap()
-                .with_browser_origins(BrowserOrigins::Only([allowed.to_owned()].into()));
-            let _init = server.on_connection_established();
-            let mut headers = vec![
-                HeaderField::new(":method", "CONNECT"),
-                HeaderField::new(":protocol", "webtransport"),
-                HeaderField::new(":scheme", "https"),
-                HeaderField::new(":authority", "localhost:4443"),
-                HeaderField::new(":path", "/moq"),
-            ];
-            headers.extend(origins.into_iter().map(|v| HeaderField::new("origin", v)));
-            let bytes = H3Frame::Headers(headers).encode_to_bytes().unwrap();
-            let poll =
-                server.handle_stream_data(StreamId::new(Side::Client, Dir::Bi, 0), &bytes, false);
-            if accepted {
-                assert!(matches!(
-                    poll.events.as_slice(),
-                    [UnderlayEvent::SessionReady { .. }]
-                ));
-            } else {
-                assert!(poll.events.is_empty());
-                assert!(matches!(
-                    poll.actions.as_slice(),
-                    [UnderlayAction::CloseConnection { .. }]
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn early_webtransport_child_streams_preserve_fin_until_connect_completes() {
-        let mut client =
-            UnderlayFramingEngine::new_client_from_alpn(ALPN_H3, "localhost:4443", "/moq").unwrap();
-        let mut server = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq").unwrap();
-
-        let connect_sid = StreamId::new(Side::Client, Dir::Bi, 0);
-        let client_init = client.on_connection_established();
-        let _server_init = server.on_connection_established();
-        client.register_client_wt_connect_stream(connect_sid);
-
-        let connect_bytes = client_init
-            .actions
-            .into_iter()
-            .find_map(|a| match a {
-                UnderlayAction::OpenClientWtConnectBi { initial_bytes } => Some(initial_bytes),
-                _ => None,
-            })
-            .unwrap();
-
-        // Build early WebTransport child streams targeting session_id == u64::from(connect_sid) == 0
-        let wt_session_id = u64::from(connect_sid);
-        let mut early_uni = BytesMut::new();
-        write_wt_uni_header(wt_session_id, &mut ByteWriter::new(&mut early_uni)).unwrap();
-        early_uni.extend_from_slice(b"catalog-snapshot");
-
-        let mut early_bi = BytesMut::new();
-        write_wt_bi_header(wt_session_id, &mut ByteWriter::new(&mut early_bi)).unwrap();
-        early_bi.extend_from_slice(b"req-payload");
-
-        let uni_sid = StreamId::new(Side::Client, Dir::Uni, 1);
-        let bi_sid = StreamId::new(Side::Client, Dir::Bi, 1);
-
-        // Arrive out-of-order on server BEFORE Extended CONNECT headers arrive, with split FIN on bi!
-        assert!(
-            server
-                .handle_stream_data(uni_sid, &early_uni, true)
-                .events
-                .is_empty()
-        );
-        assert!(
-            server
-                .handle_stream_data(bi_sid, &early_bi, false)
-                .events
-                .is_empty()
-        );
-        assert!(
-            server
-                .handle_stream_data(bi_sid, &[], true)
-                .events
-                .is_empty()
-        );
-
-        // Now deliver Extended CONNECT request -> flush_early_wt_streams must preserve fin: true!
-        let poll = server.handle_stream_data(connect_sid, &connect_bytes, false);
-        assert!(poll.events.contains(&UnderlayEvent::AppUniStreamData {
-            stream_id: uni_sid,
-            data: Bytes::from_static(b"catalog-snapshot"),
-            fin: true,
-        }));
-        assert!(poll.events.contains(&UnderlayEvent::AppBiStreamData {
-            stream_id: bi_sid,
-            data: Bytes::from_static(b"req-payload"),
-            fin: true,
-        }));
-    }
-
-    #[test]
-    fn pre_connect_webtransport_streams_enforce_count_and_byte_caps() {
-        // 1. Stream count cap (> MAX_PRE_CONNECT_STREAMS across pending_bi + pending_uni)
-        {
-            let mut server = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq").unwrap();
-            let _ = server.on_connection_established();
-            let mut early_uni = BytesMut::new();
-            write_wt_uni_header(0, &mut ByteWriter::new(&mut early_uni)).unwrap();
-            early_uni.extend_from_slice(b"tiny");
-            let mut early_bi = BytesMut::new();
-            write_wt_bi_header(0, &mut ByteWriter::new(&mut early_bi)).unwrap();
-            early_bi.extend_from_slice(b"tiny");
-
-            for idx in 0..(MAX_PRE_CONNECT_STREAMS / 2) as u64 {
-                let u = server.handle_stream_data(
-                    StreamId::new(Side::Client, Dir::Uni, idx),
-                    &early_uni,
-                    true,
-                );
-                assert!(u.actions.is_empty());
-                let b = server.handle_stream_data(
-                    StreamId::new(Side::Client, Dir::Bi, idx + 1),
-                    &early_bi,
-                    true,
-                );
-                assert!(b.actions.is_empty());
-            }
-            let over = server.handle_stream_data(
-                StreamId::new(Side::Client, Dir::Uni, 99),
-                &early_uni,
-                true,
-            );
-            assert!(
-                over.actions
-                    .iter()
-                    .any(|a| matches!(a, UnderlayAction::CloseConnection { .. })),
-                "{over:?}"
-            );
-        }
-
-        // 2. Aggregate byte cap (> MAX_PRE_CONNECT_BYTES across pending_bi + pending_uni)
-        {
-            let mut server = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq").unwrap();
-            let _ = server.on_connection_established();
-            let mut big = BytesMut::new();
-            write_wt_uni_header(0, &mut ByteWriter::new(&mut big)).unwrap();
-            big.extend_from_slice(&vec![0x55; 24 * 1024]);
-
-            for idx in 0..2u64 {
-                let p = server.handle_stream_data(
-                    StreamId::new(Side::Client, Dir::Uni, idx),
-                    &big,
-                    false,
-                );
-                assert!(p.actions.is_empty());
-            }
-            // 3rd ~24 KiB stream pushes aggregate > 64 KiB -> CloseConnection
-            let over = server.handle_stream_data(
-                StreamId::new(Side::Client, Dir::Bi, 1),
-                &{
-                    let mut b = BytesMut::new();
-                    write_wt_bi_header(0, &mut ByteWriter::new(&mut b)).unwrap();
-                    b.extend_from_slice(&vec![0x66; 24 * 1024]);
-                    b
-                },
-                false,
-            );
-            assert!(
-                over.actions
-                    .iter()
-                    .any(|a| matches!(a, UnderlayAction::CloseConnection { .. })),
-                "{over:?}"
-            );
-        }
-    }
-}
+mod tests;

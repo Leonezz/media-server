@@ -10,6 +10,11 @@ use crate::video::{Bindings, Framing};
 use dash_formats::mpd::Mpd;
 use flv_formats::tag::{FLVTag, flv_tag_body::FLVTagBody};
 use hls_formats::playlist::HlsPlaylist;
+use moq_formats::{
+    loc::{LocHeaderView, LocObjectProperties},
+    msf::MsfCatalogDocument,
+    transport::messages::{ControlStreamMessage, RequestStreamMessage},
+};
 use mpegts_formats::{
     M2tsPacket, OpusAudioHeader, PatSection, PesHeader, PmtSection, Ts204Packet, TsPacket,
 };
@@ -322,6 +327,20 @@ fn inspect_builtin(
         crate::targets::RTP_MP2T => from_report(&slice, Mp2tPayload::inspect_bytes(slice.clone())),
         crate::targets::SRT_PACKET => inspect_srt_packet(&slice),
         crate::targets::RIST_GRE => inspect_rist_gre(&slice),
+        crate::targets::MOQT_CONTROL => {
+            from_report(&slice, ControlStreamMessage::inspect_bytes(slice.clone()))
+        }
+        crate::targets::MOQT_REQUEST => {
+            from_report(&slice, RequestStreamMessage::inspect_bytes(slice.clone()))
+        }
+        crate::targets::MSF_CATALOG => inspect_text_bytes::<MsfCatalogDocument>(&slice),
+        crate::targets::LOC_PROPERTIES => {
+            let report = LocObjectProperties::inspect_bytes(slice.clone());
+            let result = report
+                .parsed
+                .and_then(|raw| LocHeaderView::from_object_properties(&raw.properties));
+            (slice, report.tree, result.err().map(|e| e.to_string()))
+        }
         crate::targets::HLS_PLAYLIST => inspect_text_bytes::<HlsPlaylist>(&slice),
         crate::targets::DASH_MPD => inspect_text_bytes::<Mpd>(&slice),
         crate::targets::SCTE35_SPLICE_INFO => from_report(
@@ -341,9 +360,6 @@ fn inspect_builtin(
         ),
         crate::targets::SIP_MESSAGE => crate::ingest::mpegps::inspect_sip_bytes(&slice),
         crate::targets::GB28181_SDP => inspect_text_bytes::<sip_formats::Gb28181Sdp>(&slice),
-        crate::targets::MSF_CATALOG => {
-            inspect_text_bytes::<moq_formats::msf::MsfCatalogDocument>(&slice)
-        }
         crate::targets::MANSCDP_XML => inspect_text_bytes::<sip_formats::ManscdpMessage>(&slice),
         crate::targets::RTP_TELEPHONE_EVENT => from_report(
             &slice,
@@ -806,6 +822,144 @@ fn inspect_text_bytes<T: TextInspect>(buf: &Bytes) -> (Bytes, SyntaxTree, Option
 mod tests {
     use super::*;
     use crate::{EntityAnchor, demo};
+
+    #[test]
+    fn moqt_projection_keeps_numeric_wire_offsets_and_masks_all_octet_strings() {
+        use crate::{WireDirection, ingest::moq::MoqSignaling};
+        use wire_codec::{BitCoding, BitHit};
+
+        let session =
+            crate::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let capture =
+            |stream, raw| MoqSignaling::capture(stream, raw).into_event(0, 0, WireDirection::Tx);
+        let setup = Bytes::from_static(
+            b"\xaf\x00\x1e\x01\x08/PRIVATE\x02\x09\x03\x01PRIVATE\x02\x07PRIVATE",
+        );
+        let subscribe = Bytes::from_static(
+            b"\x03\x1e\x00\x01\x07PRIVATE\x07PRIVATE\x01\x03\x09\x03\x01PRIVATE",
+        );
+        // Non-minimal two-octet alias 1, a counted LARGEST_OBJECT and no ID.
+        let ok = Bytes::from_static(b"\x04\x06\x80\x01\x01\x09\x03\x07");
+        let goaway = Bytes::from_static(b"\x10\x11\x0fhttps://PRIVATE\x00");
+        for (stream_id, raw, name) in [
+            (2, setup, "SETUP"),
+            (3, goaway.clone(), "GOAWAY"),
+            (1, goaway, "GOAWAY"),
+            (0, subscribe, "SUBSCRIBE"),
+            (0, ok.clone(), "SUBSCRIBE_OK"),
+            (
+                0,
+                Bytes::from_static(b"\x0b\x0a\x02\x01\x07PRIVATE"),
+                "PUBLISH_DONE",
+            ),
+            (
+                0,
+                Bytes::from_static(b"\x05\x0a\x10\x00\x07PRIVATE"),
+                "REQUEST_ERROR",
+            ),
+        ] {
+            let transcript = capture(stream_id, raw.clone());
+            assert!(transcript.summary.contains(name), "{name}");
+            let masked = transcript
+                .redacted_frame()
+                .cloned()
+                .expect("complete and inspectable frame");
+            assert_eq!(masked.len(), raw.len());
+            assert!(!masked.windows(7).any(|w| w == b"PRIVATE"));
+            if name == "SUBSCRIBE_OK" {
+                assert_eq!(masked, raw);
+                assert!(transcript.summary.contains(" alias=1"));
+                assert!(!transcript.summary.contains(" request="));
+            } else if name == "SUBSCRIBE" {
+                assert!(transcript.summary.contains(" request=0"));
+            }
+            let view = inspect_target_bytes(
+                &session,
+                transcript.inspect_target,
+                name,
+                ByteBacking::Redacted { bytes: masked },
+                None,
+            )
+            .unwrap();
+            assert_eq!(view.error_message, None);
+            assert_eq!(view.payload_kind, PayloadKind::Binary);
+            let length = view.tree.find_by_path("message_length").unwrap();
+            assert_eq!(length.coding, BitCoding::Vi64);
+            assert_eq!(
+                length.span.byte_range().start,
+                if name == "SETUP" { 2 } else { 1 }
+            );
+            assert_eq!(
+                view.tree.node_at_bit(length.span.start),
+                BitHit::Node(length.id)
+            );
+            for len in 0..raw.len() {
+                assert!(
+                    capture(stream_id, raw.slice(..len))
+                        .redacted_frame()
+                        .is_none()
+                );
+            }
+        }
+        // The bidi is not a fallback control stream and old PUBLISH_OK is reserved.
+        for (stream_id, raw) in [
+            (0, Bytes::from_static(b"\xaf\x00\x00")),
+            (2, ok),
+            (0, Bytes::from_static(b"\x1e\x01\0")),
+            (2, Bytes::from_static(b"\xaf\x00\x00PRIVATE")),
+        ] {
+            assert!(capture(stream_id, raw).redacted_frame().is_none());
+        }
+    }
+
+    #[test]
+    fn moq_catalog_and_loc_inspect_only_the_recorded_byte_domain() {
+        use crate::targets::{LOC_PROPERTIES, MSF_CATALOG};
+        let session =
+            crate::Inputs::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let inspect = |target, raw| {
+            inspect_target_bytes(
+                &session,
+                target,
+                "moq",
+                ByteBacking::Redacted { bytes: raw },
+                None,
+            )
+            .unwrap()
+        };
+        let catalog = inspect(
+            MSF_CATALOG,
+            Bytes::from_static(br#"{"version":"draft-02","tracks":[]}"#),
+        );
+        assert_eq!(catalog.error_message, None);
+        assert_eq!(catalog.payload_kind, PayloadKind::TextUtf8);
+        let version = catalog.tree.find_by_path("version").unwrap();
+        assert_eq!(
+            &catalog.raw_bytes[version.span.byte_range()],
+            br#""draft-02""#
+        );
+        let old = inspect(
+            MSF_CATALOG,
+            Bytes::from_static(br#"{"version":1,"tracks":[]}"#),
+        );
+        assert!(old.error_message.is_some());
+
+        // No artificial length prefix. The second property's key delta is 8 and
+        // its resolved key is 16. A non-minimal timestamp retains both bytes.
+        let bytes = Bytes::from_static(&[8, 0xcf, 0x42, 0x40, 8, 0x80, 1]);
+        let loc = inspect(LOC_PROPERTIES, bytes.clone());
+        assert_eq!(loc.error_message, None);
+        assert_eq!(loc.payload_kind, PayloadKind::Binary);
+        let value = loc.tree.find_by_path("properties.entry[1].value").unwrap();
+        assert_eq!(value.span.byte_range(), 5..7);
+        assert!(
+            inspect(LOC_PROPERTIES, bytes.slice(..6))
+                .error_message
+                .is_some()
+        );
+        let duplicate = inspect(LOC_PROPERTIES, Bytes::from_static(&[16, 1, 0, 2]));
+        assert!(duplicate.error_message.is_some());
+    }
 
     #[test]
     fn unified_flv_tag_inspect_mounts_avcc_nalu_and_sps() {

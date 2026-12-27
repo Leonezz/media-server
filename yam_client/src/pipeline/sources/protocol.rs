@@ -12,10 +12,9 @@ use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
 use media_core::{MediaFrame, delivery::DeliveryPolicy};
 use moq_client::{
     client::{MoqClient, MoqClientConfig},
-    engine::{JoiningFetch, MoqFetchBatch},
+    engine::MoqFetchBatch,
     errors::MoqClientError,
 };
-use moq_formats::primitives::{GroupId, Location, ObjectId};
 use mpegts_client::{HttpTsClient, HttpTsClientConfig, UdpTsClient, UdpTsClientConfig, UdpTsMode};
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtsp_client::client::{RtspClient, RtspClientConfig};
@@ -26,7 +25,7 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     cli::{
-        GlobalOpts, IcePolicyChoice, MoqFetchModeChoice, MoqUnderlayChoice, RtspTransportMode,
+        GlobalOpts, IcePolicyChoice, MoqPullPlan, MoqUnderlayChoice, RtspTransportMode,
         TimedLayerSwitch, WhepModeChoice,
     },
     errors::{ClientError, ClientResult},
@@ -66,7 +65,7 @@ pub struct ProtocolPullConfig {
     pub ice_restart_after: Option<Duration>,
     pub ice_restart_rebind: bool,
     pub moq_underlay: MoqUnderlayChoice,
-    pub moq_fetch: Option<MoqFetchModeChoice>,
+    pub moq: MoqPullPlan,
     pub ordered: bool,
 }
 
@@ -558,18 +557,9 @@ fn spawn_pull_source<T: WireTap + Clone + Sync>(
                     result = discover_moq_hashes(&cfg.global) => result?,
                 };
                 let cert_verification = build_moq_cert_verification(&cfg.global, &discovered)?;
-                let joining_fetch = match cfg.moq_fetch {
-                    Some(MoqFetchModeChoice::Relative) => {
-                        Some(JoiningFetch::Relative { start_offset: 1 })
-                    }
-                    Some(MoqFetchModeChoice::Absolute) => Some(JoiningFetch::Absolute {
-                        start_group: GroupId(0),
-                    }),
-                    Some(MoqFetchModeChoice::Standalone) | None => None,
-                };
                 let (underlay, kind) =
                     moq_underlay_and_report_kind(cfg.moq_underlay, &target, Direction::Pull);
-                let client_cfg = MoqClientConfig {
+                let mut client_cfg = MoqClientConfig {
                     session,
                     underlay,
                     cert_verification,
@@ -581,11 +571,19 @@ fn spawn_pull_source<T: WireTap + Clone + Sync>(
                     }),
                     setup_timeout: cfg.global.connect_timeout,
                     idle_timeout: cfg.global.idle_timeout,
-                    joining_fetch,
                     ..Default::default()
                 };
+                if let MoqPullPlan::Live { fill, order } = &cfg.moq {
+                    client_cfg.fill = *fill;
+                    client_cfg.group_order = *order;
+                }
                 let client = MoqClient::new(client_cfg).with_tap(tap);
-                if matches!(cfg.moq_fetch, Some(MoqFetchModeChoice::Standalone)) {
+                if let MoqPullPlan::Standalone {
+                    track,
+                    range,
+                    order,
+                } = cfg.moq
+                {
                     let cancel_fetch = cancel.clone();
                     let hard_cancel_fetch = hard_cancel.clone();
                     let stopper =
@@ -593,20 +591,12 @@ fn spawn_pull_source<T: WireTap + Clone + Sync>(
                             cancel_fetch.cancelled().await;
                             hard_cancel_fetch.cancel();
                         }));
-                    let end = Location {
-                        group: GroupId(10),
-                        object: ObjectId(1000),
-                    };
                     let batch = client
-                        .fetch_target(target, "video", Location::ZERO, end)
+                        .fetch_target(target, &track, range, order)
                         .await
                         .ctx(ClientError::MoqFetch, |e| {
-                            frame!(
-                                "client.moq_fetch",
-                                end_group = end.group.0,
-                                end_object = end.object.0
-                            )
-                            .with_reason(e.diagnostic())
+                            frame!("client.moq_fetch", track_bytes = track.len())
+                                .with_reason(e.diagnostic())
                         })?;
                     drop(stopper);
                     let objects_len = batch.objects.len();

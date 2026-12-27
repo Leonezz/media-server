@@ -32,6 +32,10 @@ pub struct StreamIdentifier {
     app: String,
 }
 
+/// Per-segment byte budget for local stream center commands. Syntax-only
+/// validation remains independent of the registry's admission budget.
+pub const MAX_STREAM_SEGMENT_BYTES: usize = 1024;
+
 pub fn validate_segment(value: &str) -> Result<(), InvalidStreamValue> {
     if matches!(value, "" | "." | "..")
         || value.contains(['/', '\\', '?', '#'])

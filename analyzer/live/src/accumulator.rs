@@ -12,6 +12,7 @@ use analyzer_inputs::{
     ingest::{
         IngestDraft,
         flv::FlvTagIndexer,
+        moq::{self, MoqSignaling},
         mp4::{self, LocatedFrame, Mp4BoxPosition, Mp4Delivery, Mp4Stream},
         signaling::redacted_rtsp_message,
     },
@@ -21,7 +22,8 @@ use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
         HttpBodyKind, ManifestKind, TapBoxPosition, TapDir, TapEvent, TapHandshakeEvent,
-        TapQosEvent, TapSampleSource, TapSignalingEvent, TapTransportKind, TapUnitId,
+        TapMoqDelivery, TapQosEvent, TapSampleSource, TapSignalingEvent, TapTransportKind,
+        TapUnitId,
     },
 };
 use flv_formats::{file, header::FLVHeader, tag::flv_tag_header::FLVTagType};
@@ -30,6 +32,13 @@ use media_core::MediaFrame as StreamMediaFrame;
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireEncode};
 use yams_diagnostics::{ContextError, Diagnostic, FailureCount, frame, log_failure};
+
+fn wire_direction(direction: TapDir) -> analyzer_core::WireDirection {
+    match direction {
+        TapDir::Rx => analyzer_core::WireDirection::Rx,
+        TapDir::Tx => analyzer_core::WireDirection::Tx,
+    }
+}
 
 fn summarize_rtcp(direction: TapDir, payload: &[u8]) -> String {
     use rtp_formats::rtcp::{
@@ -971,6 +980,27 @@ impl LiveSessionAccumulator {
         )
     }
 
+    pub(crate) fn push_moq_signaling(
+        &mut self,
+        now: Instant,
+        direction: TapDir,
+        transcript: MoqSignaling,
+    ) {
+        let ts_us = now
+            .saturating_duration_since(self.start_instant)
+            .as_micros() as i64;
+        self.record_moq(ts_us, direction, transcript);
+    }
+
+    fn record_moq(&mut self, timestamp_us: i64, direction: TapDir, transcript: MoqSignaling) {
+        let event = transcript.into_event(
+            self.draft.signaling.len(),
+            timestamp_us,
+            wire_direction(direction),
+        );
+        self.draft.signaling.push(event);
+    }
+
     pub fn push_tap_event(&mut self, now: Instant, event: TapEvent) {
         let ts_us = now
             .saturating_duration_since(self.start_instant)
@@ -1034,6 +1064,7 @@ impl LiveSessionAccumulator {
                 } else {
                     self.wire_buf.append(&payload)
                 };
+                let pkt_id = PacketId(self.draft.packets.len() as u32);
                 let (protocol, seq, inspect_target, summary) = match kind {
                     TapTransportKind::FlvTag {
                         tag_type,
@@ -1079,15 +1110,50 @@ impl LiveSessionAccumulator {
                         format!("RTMP chunk type={msg_type_id} ts={timestamp}ms"),
                     ),
                     TapTransportKind::MoqObject {
+                        request_id,
+                        delivery,
                         group_id,
                         object_id,
-                        ..
-                    } => (
-                        "MOQT".to_owned(),
-                        Some(object_id as u32),
-                        InspectTarget::RawBytes,
-                        format!("MoQ Obj grp={group_id} id={object_id}"),
-                    ),
+                        status,
+                        loc_header,
+                    } => {
+                        let route = match delivery {
+                            TapMoqDelivery::Subgroup { track_alias, .. }
+                            | TapMoqDelivery::Datagram { track_alias } => {
+                                format!("alias={track_alias}")
+                            }
+                            TapMoqDelivery::Fetch { .. } => "FETCH".to_owned(),
+                            TapMoqDelivery::Fill {
+                                subscription_id, ..
+                            } => format!("Fill subscription={subscription_id}"),
+                        };
+                        let mode = match delivery {
+                            TapMoqDelivery::Datagram { .. } => "datagram".to_owned(),
+                            _ => delivery.subgroup_id().map_or_else(
+                                || "subgroup=none".to_owned(),
+                                |id| format!("subgroup={id}"),
+                            ),
+                        };
+                        let summary = format!(
+                            "MOQT request={request_id} {route} group={group_id} {mode} object={object_id} status={status}"
+                        );
+                        if !loc_header.is_empty() {
+                            moq::record_properties(
+                                &mut self.draft,
+                                pkt_id,
+                                ts_us,
+                                wire_direction(direction),
+                                loc_header,
+                                &summary,
+                            );
+                        }
+                        (
+                            "MOQT".to_owned(),
+                            u32::try_from(object_id).ok(),
+                            InspectTarget::RawBytes,
+                            summary,
+                        )
+                    }
                     TapTransportKind::TurnData { channel_number, .. } => (
                         "TURN".to_owned(),
                         None,
@@ -1150,7 +1216,6 @@ impl LiveSessionAccumulator {
                     }
                 };
 
-                let pkt_id = PacketId(self.draft.packets.len() as u32);
                 self.draft.packets.push(PacketRecord {
                     id: pkt_id,
                     index: self.draft.packets.len(),
@@ -1934,24 +1999,22 @@ impl LiveSessionAccumulator {
             TapSignalingEvent::MoqtControl {
                 direction,
                 stream_id,
-                msg_kind,
                 raw_bytes,
-            } => (
-                "MOQT".to_owned(),
-                format!("{direction:?}"),
-                format!("MOQT {msg_kind} (stream {stream_id})"),
-                Some(raw_bytes),
-                InspectTarget::RawBytes,
-                SignalingEvidence::Metadata,
-            ),
-            TapSignalingEvent::MsfCatalog { raw_json, .. } => (
-                "MSF".to_owned(),
-                "RX".to_owned(),
-                format!("MSF Catalog ({}B)", raw_json.len()),
-                Some(raw_json),
-                analyzer_inputs::targets::MSF_CATALOG,
-                SignalingEvidence::Metadata,
-            ),
+                ..
+            } => {
+                return self.record_moq(
+                    ts_us,
+                    direction,
+                    MoqSignaling::capture(stream_id, raw_bytes),
+                );
+            }
+            TapSignalingEvent::MsfCatalog {
+                direction,
+                raw_json,
+                ..
+            } => {
+                return self.record_moq(ts_us, direction, MoqSignaling::catalog(raw_json));
+            }
         };
 
         let range = bytes_opt

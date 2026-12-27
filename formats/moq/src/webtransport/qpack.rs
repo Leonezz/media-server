@@ -2,14 +2,28 @@
 //! with RFC 7541 Appendix B canonical Huffman decoding for HTTP/3 Extended CONNECT.
 
 use bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter};
+use wire_codec::{BitCursor, ByteCursor, ByteReader, ByteWriter, FieldSpec, WireSchema};
 
 use crate::errors::{MoqFormatError, MoqFormatResult};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use super::{MAX_FIELD_SECTION_SIZE, framing};
+
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "field_line", spec = media_standards::RFC9204, syntax = "4.5")]
 pub struct HeaderField {
+    /// HTTP field name supplied by a table reference or a literal string.
     pub name: String,
+    /// HTTP field value supplied by an indexed entry or a literal string.
     pub value: String,
+}
+
+impl std::fmt::Debug for HeaderField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeaderField")
+            .field("name_bytes", &self.name.len())
+            .field("value_bytes", &self.value.len())
+            .finish()
+    }
 }
 
 impl HeaderField {
@@ -21,37 +35,44 @@ impl HeaderField {
     }
 }
 
-/// Read an RFC 7541 §5.1 prefix integer from `reader`.
-fn read_prefix_int<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
-    prefix_bits: u8,
-    first_byte: u8,
+/// RFC 9114 §4.2.2 includes 32 bytes of overhead for each field line.
+fn add_field(size: u64, field: &HeaderField, max: u64) -> MoqFormatResult<u64> {
+    const FIELD_OVERHEAD: u64 = 32;
+    let length = size
+        .saturating_add(FIELD_OVERHEAD)
+        .saturating_add(field.name.len() as u64)
+        .saturating_add(field.value.len() as u64);
+    if length > max {
+        return Err(MoqFormatError::FieldLengthExceeded {
+            field: "h3.field_section",
+            length,
+            max,
+        });
+    }
+    Ok(length)
+}
+
+pub(super) fn check_field_section_size(headers: &[HeaderField], max: u64) -> MoqFormatResult<()> {
+    headers
+        .iter()
+        .try_fold(0, |size, field| add_field(size, field, max))?;
+    Ok(())
+}
+
+/// RFC 7541 §5.1 stores the excess over the all-ones prefix as a ULEB128.
+fn read_prefix_int<C: ByteCursor>(
+    cursor: &mut C,
+    field: FieldSpec,
+    prefix_bits: u32,
+    prefix: u64,
 ) -> MoqFormatResult<u64> {
-    let mask = ((1u16 << prefix_bits) - 1) as u8;
-    let mut value = u64::from(first_byte & mask);
-    if value < u64::from(mask) {
-        return Ok(value);
+    if prefix != (1 << prefix_bits) - 1 {
+        return Ok(prefix);
     }
-    let mut shift = 0u32;
-    loop {
-        let b = reader.read_u8().map_err(|_| {
-            MoqFormatError::WebTransportFraming("truncated QPACK prefix integer".to_owned())
-        })?;
-        value = value
-            .checked_add(u64::from(b & 0x7F) << shift)
-            .ok_or_else(|| {
-                MoqFormatError::WebTransportFraming("QPACK prefix integer overflow".to_owned())
-            })?;
-        if (b & 0x80) == 0 {
-            return Ok(value);
-        }
-        shift += 7;
-        if shift > 56 {
-            return Err(MoqFormatError::WebTransportFraming(
-                "QPACK prefix integer shift overflow".to_owned(),
-            ));
-        }
-    }
+    let extra = cursor.uleb128(field)?;
+    prefix
+        .checked_add(extra)
+        .ok_or_else(|| framing("QPACK prefix integer overflow"))
 }
 
 fn write_prefix_int(writer: &mut ByteWriter<'_>, prefix_bits: u8, flags: u8, mut value: u64) {
@@ -62,33 +83,39 @@ fn write_prefix_int(writer: &mut ByteWriter<'_>, prefix_bits: u8, flags: u8, mut
     }
     writer.write_u8(flags | (mask as u8));
     value -= mask;
-    while value >= 128 {
-        writer.write_u8(((value & 0x7F) as u8) | 0x80);
-        value >>= 7;
-    }
-    writer.write_u8(value as u8);
+    writer.write_uleb128(value);
 }
 
-fn read_qpack_string<B: Buf + Clone>(
-    reader: &mut ByteReader<B>,
-    huffman_bit_mask: u8,
-    len_prefix_bits: u8,
+fn read_qpack_string<C: ByteCursor>(
+    cursor: &mut C,
+    field: FieldSpec,
+    huffman: bool,
+    length: u64,
 ) -> MoqFormatResult<String> {
-    let first = reader.read_u8().map_err(|_| {
-        MoqFormatError::WebTransportFraming("truncated QPACK string header".to_owned())
-    })?;
-    let is_huffman = (first & huffman_bit_mask) != 0;
-    let len = read_prefix_int(reader, len_prefix_bits, first)? as usize;
-    let raw = reader.read_bytes(len).map_err(|_| {
-        MoqFormatError::WebTransportFraming("truncated QPACK string body".to_owned())
-    })?;
-    let bytes = if is_huffman {
-        huffman_decode(&raw)?
+    // The longest RFC 7541 code is 30 bits. Reject impossible lengths
+    // before allocating storage, even for a caller outside an H3 frame.
+    let max = if huffman {
+        MAX_FIELD_SECTION_SIZE * 4
     } else {
-        raw.to_vec()
+        MAX_FIELD_SECTION_SIZE
     };
-    String::from_utf8(bytes).map_err(|e| {
-        MoqFormatError::WebTransportFraming(format!("invalid UTF-8 in QPACK header: {e}"))
+    if length > max {
+        return Err(MoqFormatError::FieldLengthExceeded {
+            field: "qpack.string",
+            length,
+            max,
+        });
+    }
+    cursor.try_map_bytes(field, length as usize, |raw| {
+        let bytes = if huffman {
+            huffman_decode(&raw)?
+        } else {
+            raw.to_vec()
+        };
+        String::from_utf8(bytes).map_err(|e| MoqFormatError::InvalidUtf8 {
+            field: "qpack.string",
+            source: e.utf8_error(),
+        })
     })
 }
 
@@ -123,67 +150,226 @@ pub fn encode_qpack_headers(headers: &[HeaderField], writer: &mut ByteWriter<'_>
     }
 }
 
-/// Decode a stateless QPACK Field Section (`Required Insert Count == 0`).
+/// Decode a stateless QPACK Field Section (Required Insert Count == 0).
 pub fn decode_qpack_headers<B: Buf + Clone>(
     reader: &mut ByteReader<B>,
 ) -> MoqFormatResult<Vec<HeaderField>> {
-    if reader.remaining() < 2 {
-        return Err(MoqFormatError::WebTransportFraming(
-            "QPACK header block shorter than 2-byte prefix".to_owned(),
-        ));
-    }
-    let b0 = reader.read_u8()?;
-    let req_insert_count = read_prefix_int(reader, 8, b0)?;
-    if req_insert_count != 0 {
-        return Err(MoqFormatError::WebTransportFraming(format!(
-            "dynamic QPACK table disallowed (Required Insert Count = {req_insert_count})"
-        )));
-    }
-    let b1 = reader.read_u8().map_err(|_| {
-        MoqFormatError::WebTransportFraming("missing QPACK Delta Base byte".to_owned())
-    })?;
-    let _delta_base = read_prefix_int(reader, 7, b1)?;
+    decode_field_section(reader)
+}
 
-    let mut out = Vec::new();
-    while reader.has_remaining() {
-        let first = reader.peek_u8()?;
-        if (first & 0x80) != 0 {
-            // Indexed Field Line: `1_T_xxxxxx`
-            reader.advance(1)?;
-            if (first & 0x40) == 0 {
-                return Err(MoqFormatError::WebTransportFraming(
-                    "dynamic table reference in Indexed Field Line".to_owned(),
-                ));
-            }
-            let idx = read_prefix_int(reader, 6, first)? as usize;
-            let (name, val) = static_table_entry(idx).ok_or_else(|| {
-                MoqFormatError::WebTransportFraming(format!("invalid QPACK static index {idx}"))
-            })?;
-            out.push(HeaderField::new(name, val));
-        } else if (first & 0x40) != 0 {
-            // Literal Field Line With Name Reference: `01_N_T_xxxx`
-            reader.advance(1)?;
-            if (first & 0x10) == 0 {
-                return Err(MoqFormatError::WebTransportFraming(
-                    "dynamic table reference in Literal With Name Reference".to_owned(),
-                ));
-            }
-            let idx = read_prefix_int(reader, 4, first)? as usize;
-            let (name, _) = static_table_entry(idx).ok_or_else(|| {
-                MoqFormatError::WebTransportFraming(format!("invalid QPACK static index {idx}"))
-            })?;
-            let val = read_qpack_string(reader, 0x80, 7)?;
-            out.push(HeaderField::new(name, val));
-        } else if (first & 0x20) != 0 {
-            // Literal Field Line With Literal Name: `001_N_H_xxx`
-            let name = read_qpack_string(reader, 0x08, 3)?;
-            let val = read_qpack_string(reader, 0x80, 7)?;
-            out.push(HeaderField::new(name, val));
-        } else {
-            return Err(MoqFormatError::WebTransportFraming(format!(
-                "unsupported dynamic QPACK representation byte {first:#x}"
-            )));
+#[derive(WireSchema)]
+#[wire(name = "qpack_section_prefix", spec = media_standards::RFC9204, syntax = "4.5.1")]
+#[wire_scope(
+    base,
+    syntax = "4.5.1.2",
+    doc = "Sign bit and seven-bit integer prefix used to reconstruct the Base."
+)]
+struct FieldSectionPrefix {
+    /// Encoded Required Insert Count, zero when the section has no dynamic references.
+    #[wire(syntax = "4.5.1.1")]
+    required_insert_count: u64,
+    /// Set when the Base is less than the Required Insert Count.
+    #[wire(syntax = "4.5.1.2")]
+    negative: bool,
+    /// Distance from the Required Insert Count to the Base, minus one for a negative sign.
+    #[wire(syntax = "4.5.1.2")]
+    delta_base: u64,
+}
+
+impl FieldSectionPrefix {
+    fn read<C: ByteCursor>(cursor: &mut C) -> MoqFormatResult<Self> {
+        let f = &Self::F;
+        let required_insert_count = cursor.u8(f.required_insert_count)?;
+        let required_insert_count = read_prefix_int(
+            cursor,
+            f.required_insert_count,
+            8,
+            required_insert_count.into(),
+        )?;
+        let (negative, delta) = cursor.msb_fields::<1, _, _, MoqFormatError, _>(f.base, |b| {
+            Ok((b.bit(f.negative)?, b.bits(f.delta_base, 7)?))
+        })?;
+        let delta_base = read_prefix_int(cursor, f.delta_base, 7, delta)?;
+        Ok(Self {
+            required_insert_count,
+            negative,
+            delta_base,
+        })
+    }
+
+    fn validate(self) -> MoqFormatResult<()> {
+        if self.required_insert_count != 0 {
+            return Err(framing("dynamic QPACK table disallowed"));
         }
+        // With a zero insert count, any negative Delta Base underflows.
+        // A positive Base does not affect static references (§4.5.1.2).
+        if self.negative || self.delta_base >= 1 << 62 {
+            return Err(framing("invalid QPACK Base"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(WireSchema)]
+#[wire(name = "static_reference", spec = media_standards::RFC9204, syntax = "4.5.2")]
+struct StaticReference {
+    /// Zero-based static table index for a complete field line or just its name.
+    #[wire(syntax = "4.5.4", semantics = "3.1")]
+    index: u64,
+}
+
+impl StaticReference {
+    fn resolve<C: ByteCursor>(
+        self,
+        c: &mut C,
+        bits: u32,
+    ) -> MoqFormatResult<(&'static str, &'static str)> {
+        let index = read_prefix_int(c, Self::F.index, bits, self.index)?;
+        usize::try_from(index)
+            .ok()
+            .and_then(static_table_entry)
+            .ok_or_else(|| framing("invalid QPACK static index"))
+    }
+}
+
+#[derive(WireSchema)]
+#[wire(name = "literal", spec = media_standards::RFC9204, syntax = "4.5.6")]
+struct LiteralName {
+    /// Set when the literal name uses the HPACK Huffman code.
+    #[wire(semantics = "4.1.2")]
+    huffman: bool,
+    /// Encoded name length in octets, starting with a three-bit integer prefix.
+    #[wire(unit = "bytes")]
+    length: u64,
+}
+
+#[derive(WireSchema)]
+#[wire(name = "value_prefix", spec = media_standards::RFC9204, syntax = "4.5")]
+struct ValuePrefix {
+    /// Set when the literal value uses the HPACK Huffman code.
+    #[wire(syntax = "4.1.2")]
+    huffman: bool,
+    /// Encoded value length in octets, starting with a seven-bit integer prefix.
+    #[wire(syntax = "4.1.2", unit = "bytes")]
+    length: u64,
+}
+
+enum FieldSource {
+    Indexed(StaticReference),
+    NameReference(StaticReference),
+    Literal(LiteralName),
+}
+
+#[derive(WireSchema)]
+#[wire(name = "qpack_field_prefix", spec = media_standards::RFC9204, syntax = "4.5")]
+#[wire_transient(
+    indexed,
+    syntax = "4.5.2",
+    doc = "A leading one selects an indexed field line."
+)]
+#[wire_transient(
+    name_reference,
+    syntax = "4.5.4",
+    doc = "A one after the leading zero selects a literal value with a referenced name."
+)]
+#[wire_transient(
+    literal_name,
+    syntax = "4.5.6",
+    doc = "A one after two leading zeros selects a literal name and value."
+)]
+#[wire_transient(
+    static_table,
+    syntax = "4.5.2",
+    semantics = "4.5.4",
+    doc = "A set T bit selects the static table for an indexed field or name reference."
+)]
+struct FieldLine {
+    /// A set N bit requires intermediaries to forward this field line as a literal.
+    #[wire(semantics = "4.5.4")]
+    never_index: bool,
+    #[wire(skip)]
+    source: FieldSource,
+}
+
+impl FieldLine {
+    fn read<C: ByteCursor>(cursor: &mut C) -> MoqFormatResult<Self> {
+        let f = &Self::F;
+        cursor.msb_fields::<1, _, _, MoqFormatError, _>(Self::SCHEMA.root, |b| {
+            let indexed = b.bit(f.indexed)?;
+            let (source, never_index) = if indexed || b.bit(f.name_reference)? {
+                let never_index = !indexed && b.bit(f.never_index)?;
+                if !b.bit(f.static_table)? {
+                    return Err(framing("dynamic QPACK reference"));
+                }
+                let index = b.bits(StaticReference::F.index, if indexed { 6 } else { 4 })?;
+                let reference = StaticReference { index };
+                let source = if indexed {
+                    FieldSource::Indexed(reference)
+                } else {
+                    FieldSource::NameReference(reference)
+                };
+                (source, never_index)
+            } else {
+                if !b.bit(f.literal_name)? {
+                    return Err(framing("QPACK post-base reference"));
+                }
+                let never_index = b.bit(f.never_index)?;
+                let name = LiteralName {
+                    huffman: b.bit(LiteralName::F.huffman)?,
+                    length: b.bits(LiteralName::F.length, 3)?,
+                };
+                (FieldSource::Literal(name), never_index)
+            };
+            Ok(Self {
+                source,
+                never_index,
+            })
+        })
+    }
+}
+
+fn decode_field<C: ByteCursor>(cursor: &mut C) -> MoqFormatResult<HeaderField> {
+    let line = FieldLine::read(cursor)?;
+    // This endpoint terminates the header block. It never inserts decoded
+    // literals into a dynamic table or forwards them over a second connection.
+    let _never_index = line.never_index;
+    let name = match line.source {
+        FieldSource::Indexed(reference) => {
+            let (name, value) = reference.resolve(cursor, 6)?;
+            return Ok(HeaderField::new(name, value));
+        }
+        FieldSource::NameReference(reference) => reference.resolve(cursor, 4)?.0.to_owned(),
+        FieldSource::Literal(name) => {
+            let len = read_prefix_int(cursor, LiteralName::F.length, 3, name.length)?;
+            read_qpack_string(cursor, HeaderField::F.name, name.huffman, len)?
+        }
+    };
+    let f = &ValuePrefix::F;
+    let prefix =
+        cursor.msb_fields::<1, _, _, MoqFormatError, _>(ValuePrefix::SCHEMA.root, |b| {
+            Ok(ValuePrefix {
+                huffman: b.bit(f.huffman)?,
+                length: b.bits(f.length, 7)?,
+            })
+        })?;
+    let len = read_prefix_int(cursor, f.length, 7, prefix.length)?;
+    let value = read_qpack_string(cursor, HeaderField::F.value, prefix.huffman, len)?;
+    Ok(HeaderField { name, value })
+}
+
+pub(super) fn decode_field_section<C: ByteCursor>(
+    cursor: &mut C,
+) -> MoqFormatResult<Vec<HeaderField>> {
+    cursor.scope(FieldSectionPrefix::SCHEMA.root, |c| {
+        FieldSectionPrefix::read(c)?.validate()
+    })?;
+    let mut out = Vec::new();
+    let mut size = 0;
+    while cursor.has_remaining() {
+        let field =
+            cursor.scope_indexed(HeaderField::SCHEMA.root, out.len() as u32, decode_field)?;
+        size = add_field(size, &field, MAX_FIELD_SECTION_SIZE)?;
+        out.push(field);
     }
     Ok(out)
 }
