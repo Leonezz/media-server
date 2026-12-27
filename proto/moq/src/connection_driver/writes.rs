@@ -133,6 +133,9 @@ impl QuicMoqConnectionDriver {
             }
         };
         let id = self.conn.streams().open(dir)?;
+        if let Some(ul) = &mut self.underlay {
+            ul.register_local_app_stream(id);
+        }
         let wt_len = prefix.as_ref().map_or(0, Bytes::len);
         if self.conn.peer_supports_reset_stream_at() && (wt_len != 0 || header_len != 0) {
             self.reliable
@@ -189,9 +192,6 @@ impl QuicMoqConnectionDriver {
                 break;
             };
             let item = self.pending_bi_opens.pop_front().unwrap();
-            if let Some(ul) = &mut self.underlay {
-                ul.register_local_app_bi_stream(id);
-            }
             if let Some(moqt) = &mut self.moqt {
                 moqt.register_opened_bi_stream(item.request_id, id);
             }
@@ -323,6 +323,9 @@ impl QuicMoqConnectionDriver {
     }
 
     pub(super) fn stop_outbound(&mut self, now: Instant, id: StreamId, raw: Option<VarInt>) {
+        if self.wt_stopped(now, id, raw) {
+            return;
+        }
         if self.release_underlay_stream(now, id) {
             self.send_buffers.remove(&id);
             return;
@@ -340,6 +343,9 @@ impl QuicMoqConnectionDriver {
             self.submit_reset(now, id, raw);
         } else {
             self.reliable.prefixes.remove(&id);
+            if let Some(ul) = &mut self.underlay {
+                ul.release_send(id);
+            }
         }
         if id.dir() == Dir::Bi
             && let Some(code) = raw.or_else(|| self.checked_stream_error(now, code))

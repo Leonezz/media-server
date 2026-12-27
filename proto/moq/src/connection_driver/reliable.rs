@@ -94,6 +94,13 @@ impl Prefix {
     fn remaining(&self) -> usize {
         self.total - self.accepted
     }
+
+    /// Session termination guarantees the association header (§4.4), but
+    /// must not write any additional application bytes.
+    pub(super) fn transport_only(&mut self) {
+        self.total = self.transport;
+        self.accepted = self.accepted.min(self.transport);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +190,9 @@ impl QuicMoqConnectionDriver {
     }
 
     pub(super) fn submit_reset(&mut self, now: Instant, id: StreamId, code: VarInt) {
+        if let Some(ul) = &mut self.underlay {
+            ul.release_send(id);
+        }
         self.reliable.fills_awaiting_header_ack.remove(&id);
         self.send_buffers.remove(&id);
         // A late STOP_SENDING must never shorten an outstanding prefix.

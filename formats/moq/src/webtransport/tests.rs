@@ -545,3 +545,102 @@ fn application_reset_mapping_skips_http3_reserved_codes() {
         assert_eq!(h3_stream_error_to_wt(invalid), None);
     }
 }
+
+#[test]
+fn close_session_inspection_uses_the_original_bytes_and_checks_utf8() {
+    // Non-minimal type and length. The application code is a big-endian u32.
+    let wire = Bytes::from_static(&[
+        0x80, 0, 0x28, 0x43, 0x40, 6, 0x12, 0x34, 0x56, 0x78, b'o', b'k',
+    ]);
+    let report = WebTransportClose::inspect_slice(&wire);
+    let close = WebTransportClose::decode_exact(wire.clone()).unwrap();
+    assert_eq!(report.parsed.unwrap(), close);
+    assert_eq!(close, WebTransportClose::new(0x12345678, "ok"));
+    assert_eq!(
+        &close.encode_to_bytes().unwrap()[..],
+        [0x68, 0x43, 6, 0x12, 0x34, 0x56, 0x78, b'o', b'k']
+    );
+    for (field, start, end) in [
+        ("capsule_type", 0, 4),
+        ("length", 4, 6),
+        ("code", 6, 10),
+        ("reason", 10, 12),
+    ] {
+        let node = report.tree.find_by_path(field).unwrap();
+        assert_eq!(node.span.start, BitPos::from_byte(start));
+        assert_eq!(node.span.end, BitPos::from_byte(end));
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        for split in start..end {
+            assert!(WebTransportClose::decode_exact(wire.slice(..split)).is_err());
+            let truncated = WebTransportClose::inspect_slice(&wire[..split]);
+            assert!(truncated.parsed.is_err());
+            assert_eq!(
+                truncated.tree.find_by_path(field).unwrap().status,
+                NodeStatus::Truncated
+            );
+        }
+    }
+    for (bad, field) in [
+        (&[0x68, 0x44, 4, 0, 0, 0, 0][..], "capsule_type"),
+        (&[0x68, 0x43, 0x44, 5], "length"),
+        (&[0x68, 0x43, 3, 0, 0, 0], "length"),
+        (&[0x68, 0x43, 5, 0, 0, 0, 0, 0xff], "reason"),
+    ] {
+        assert!(WebTransportClose::decode_exact(bad).is_err());
+        let report = WebTransportClose::inspect_slice(bad);
+        assert!(report.parsed.is_err());
+        assert_eq!(
+            report.tree.find_by_path(field).unwrap().status,
+            NodeStatus::Invalid
+        );
+    }
+}
+
+#[test]
+fn close_session_reason_limit_applies_before_writing() {
+    for (prefix, expected_len) in [(1021, 1024), (1022, 1022), (1023, 1023)] {
+        let reason = format!("{}终PRIVATE", "a".repeat(prefix));
+        let close = WebTransportClose::new(u32::MAX, &reason);
+        assert_eq!(close.reason.len(), expected_len);
+        assert_eq!(
+            WebTransportClose::decode_exact(close.encode_to_bytes().unwrap()).unwrap(),
+            close
+        );
+        let invalid = WebTransportClose { code: 0, reason };
+        assert!(!format!("{invalid:?}").contains("PRIVATE"));
+        let mut bytes = BytesMut::from(&b"prefix"[..]);
+        assert!(invalid.encode(&mut ByteWriter::new(&mut bytes)).is_err());
+        assert_eq!(&bytes[..], b"prefix");
+    }
+}
+
+#[test]
+fn close_session_skips_unknown_capsules_without_buffering_their_values() {
+    let mut decoder = WebTransportCapsules::default();
+    // A zero-length capsule, then 65536 bytes containing fake close headers.
+    assert_eq!(
+        decoder.receive(&[0x21, 0, 0x22, 0x80, 1, 0, 0]).unwrap(),
+        None
+    );
+    assert!(decoder.finish().is_err());
+    for _ in 0..8192 {
+        assert_eq!(
+            decoder.receive(&[0x68, 0x43, 4, 0, 0, 0, 0, 0]).unwrap(),
+            None
+        );
+    }
+    decoder.finish().unwrap();
+    for b in [0x68, 0x43, 4, 0, 0, 0] {
+        assert_eq!(decoder.receive(&[b]).unwrap(), None);
+        assert!(decoder.finish().is_err());
+    }
+    assert_eq!(
+        decoder.receive(&[13]).unwrap(),
+        Some(WebTransportClose::new(13, ""))
+    );
+    decoder.finish().unwrap();
+    assert!(decoder.receive(&[0]).is_err());
+}
