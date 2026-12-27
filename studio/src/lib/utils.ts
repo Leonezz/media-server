@@ -50,6 +50,9 @@ export function protocolBadgeStyle(proto: string): string {
   if (p.includes('rtmp')) {
     return 'bg-orange-500/15 text-orange-300 border-orange-500/30';
   }
+  if (p === 'srt' || p === 'srt_session') return 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30';
+  if (p === 'rist' || p === 'rist_session') return 'bg-teal-500/15 text-teal-300 border-teal-500/30';
+  if (p.includes('gb28181')) return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
   if (p.includes('rtsp')) {
     return 'bg-violet-500/15 text-violet-300 border-violet-500/30';
   }

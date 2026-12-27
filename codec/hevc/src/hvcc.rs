@@ -66,6 +66,7 @@ impl HevcNaluLengthSize {
 )]
 #[wire_transient(
     nalu_length,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Sample NAL unit length. The HEVC configuration selects the prefix width."
 )]
@@ -356,6 +357,7 @@ impl InspectLabel for HevcTemporalLayerCount {}
 )]
 #[wire_transient(
     nal_unit_length,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Fixed 16-bit length of an array element."
 )]

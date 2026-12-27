@@ -183,10 +183,26 @@ fn inspect_builtin(
         crate::targets::ID3V1 => {
             from_report(&slice, id3_formats::Id3v1Tag::inspect_bytes(slice.clone()))
         }
-        crate::targets::FLV_HEADER => {
-            from_report(&slice, framing::FileHeader::inspect_bytes(slice.clone()))
+        crate::targets::FLV_HEADER => from_report(
+            &slice,
+            flv_formats::file::FileHeader::inspect_bytes(slice.clone()),
+        ),
+        crate::targets::FLV_PREVIOUS_TAG_SIZE => {
+            let expected = match &backing {
+                ByteBacking::StreamSlice { layer_range, .. } => {
+                    session.expected_backlink(layer_range.start)
+                }
+                _ => None,
+            }
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                crate::AnalyzerError::InvalidRange("missing FLV back-pointer boundary".to_owned())
+            })?;
+            from_report(
+                &slice,
+                flv_formats::file::PreviousTagSize::inspect_bytes_with(slice.clone(), expected),
+            )
         }
-        crate::targets::FLV_PREVIOUS_TAG_SIZE => framing::previous_size(session, &backing, &slice),
         crate::targets::FLV_TAG => {
             let context = match &backing {
                 ByteBacking::StreamSlice { layer_range, .. } => {
@@ -603,12 +619,12 @@ fn inspect_flv_payload(
 ) -> Option<(SyntaxTree, Option<String>)> {
     Some(match body {
         FLVTagBody::Video { header, body } => {
-            let (codec, kind, _, sequence, _) = classify_video_header(&header, bindings);
-            if kind == FrameKind::Signaling || (!sequence && body.is_empty()) {
+            let video = classify_video_header(&header, bindings);
+            if video.kind == FrameKind::Signaling || (!video.is_seq_hdr && body.is_empty()) {
                 return None;
             }
-            let binding = bindings.get(&codec)?;
-            if sequence {
+            let binding = bindings.get(&video.codec)?;
+            if video.is_seq_hdr {
                 (binding.configuration.as_ref()?.trace)(body, parameters)
             } else {
                 (binding.sample)(
@@ -640,9 +656,17 @@ fn from_report<T, E: std::fmt::Display>(
 }
 
 #[derive(WireSchema)]
-#[wire(name = "redacted_transcript")]
-#[wire_transient(start_line)]
-#[wire_transient(field)]
+#[wire(
+    name = "redacted_transcript",
+    local,
+    doc = "Retained text of a signaling message after redaction."
+)]
+#[wire_transient(start_line, local, doc = "First line of the redacted transcript.")]
+#[wire_transient(
+    field,
+    local,
+    doc = "Subsequent retained line, indexed in transcript order."
+)]
 struct RedactedTranscript;
 
 // Trace the retained UTF-8 text, never parse it as a complete RTSP message.
@@ -1190,6 +1214,33 @@ mod tests {
                 .iter()
                 .any(|n| n.name() == "cenc_sample_layout"),
             "expected cenc_sample_layout node"
+        );
+        let sample_field = |name: &str| {
+            sample_view
+                .tree
+                .nodes
+                .iter()
+                .find(|n| n.name() == name)
+                .unwrap()
+                .semantics()
+        };
+        let scheme = sample_field("scheme");
+        assert_eq!(
+            scheme
+                .refs()
+                .map(|r| (r.spec, r.clause))
+                .collect::<Vec<_>>(),
+            [(&media_standards::ISO_14496_12_2026, Some("13.4.6.3"))]
+        );
+        assert!(
+            sample_field("iv")
+                .refs()
+                .any(|r| r.spec == &media_standards::ISO_23001_7_2023 && r.clause == Some("8.2"))
+        );
+        assert!(
+            sample_field("protected_bytes")
+                .refs()
+                .any(|r| r.spec == &media_standards::ISO_23001_7_2023 && r.clause == Some("7.2"))
         );
         let moof_pkt = enc_session
             .packets

@@ -713,7 +713,7 @@ mod tests {
                 .with_max_level(tracing::Level::DEBUG)
                 .with_writer(logs.writer())
                 .finish();
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let _guard = yams_diagnostics::testing::set_default!(subscriber);
             let code = cause.diagnostic().unwrap().code();
             let handle = CmafPackagerHandle::new(CmafPackagerConfig::default());
             handle.set_failed(TerminalReason::from_mp4_adapter(cause, "live"));

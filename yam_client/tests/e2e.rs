@@ -152,6 +152,7 @@ impl TestServer {
                 },
                 srt: Default::default(),
                 rist: Default::default(),
+                gb28181: Default::default(),
                 monitoring: None,
             })
             .with_moq_cert_hashes_getter(Arc::new(move || cert_hashes.current_sha256_hashes()));

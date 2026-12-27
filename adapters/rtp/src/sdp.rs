@@ -746,6 +746,37 @@ mod tests {
     use sdp_formats::session::Sdp;
 
     #[test]
+    fn inspection_only_codecs_do_not_inherit_earlier_rtp_bindings() {
+        for name in ["H266", "VVC", "AV2"] {
+            for alternative in [false, true] {
+                let offers = if alternative { "96 97" } else { "96" };
+                let extra = if alternative {
+                    "a=rtpmap:97 VP8/90000\r\n"
+                } else {
+                    ""
+                };
+                let text = format!(
+                    "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                     m=video 9 RTP/AVP {offers}\r\n\
+                     a=rtpmap:96 {name}/90000\r\n\
+                     a=fmtp:96 profile=1\r\n{extra}"
+                );
+                let sdp = Sdp::reader().read_from(&text).unwrap();
+                let media = &sdp.media_description[0];
+                let selected = RtpTrackSpec::select(media).unwrap();
+                if alternative {
+                    let selected = selected.unwrap();
+                    assert_eq!(selected.map.payload_type, 97);
+                    assert_eq!(selected.map.encoding_name, "VP8");
+                    assert!(selected.fmtp.is_none());
+                } else {
+                    assert!(selected.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn validate_fec_associations_checks_red_ulpfec_and_flexfec_constraints() {
         let video_sdp = Sdp::reader()
             .read_from(

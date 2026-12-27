@@ -140,6 +140,15 @@ mod tests {
         assert_eq!(data.error_message, None);
         assert_eq!(data.payload_kind, PayloadKind::Binary);
         assert_eq!(field(&data, "chunk_size"), b"00a");
+        let size = data.tree.find_by_path("chunk_size").unwrap().semantics();
+        assert!(
+            size.refs()
+                .any(|r| r.spec == &media_standards::RFC9112 && r.clause == Some("7.1"))
+        );
+        assert_eq!(
+            size.field.semantics.quantity,
+            Some(FieldQuantity::PayloadBytes)
+        );
         assert_eq!(
             data.tree.find_by_path("chunk_size").unwrap().value,
             SyntaxValue::UInt(10)
@@ -220,6 +229,9 @@ mod tests {
         let payload = v.transport_payload().unwrap();
         let tail = v.tree.find_by_path("body.packet[1]").unwrap();
         assert_eq!(tail.span.byte_range(), 0..3);
+        // Packet placement is a projection of the recording index.
+        assert!(tail.semantics().field.semantics.summary.is_some());
+        assert_eq!(tail.semantics().refs().count(), 0);
         assert_eq!(v.transport_packet(tail.id), Some((PacketId(1), false)));
         let full = v.tree.find_by_path("body.packet[2]").unwrap();
         assert_eq!(full.meaning.as_deref(), Some("FLV-Audio"));

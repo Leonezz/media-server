@@ -2,6 +2,7 @@
 //! Checking only a matching mux/demux pair would miss a shared width bug.
 use std::num::NonZeroU32;
 
+use bytes::Bytes;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
@@ -31,7 +32,6 @@ use moq_adapter::{
     ingest::MoqIngestEngine,
 };
 use moq_formats::{loc::LocProperty, msf::MsfCatalogDocument};
-use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode, WireEncode, nalu::split_length_prefixed_nalus};
 
 const CODECS: [VideoCodecCommon; 2] = [VideoCodecCommon::AVC, VideoCodecCommon::HEVC];
@@ -300,7 +300,7 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
 
 #[test]
 fn signed_composition_limits_and_oversized_second_nal_preserve_the_active_plan() {
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
     use wire_codec::{ByteWriter, NaluPackaging, WireEncodeWith};
 
     for codec in CODECS {

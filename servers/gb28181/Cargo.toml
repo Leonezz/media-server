@@ -16,6 +16,7 @@ media-core = { workspace = true }
 mpegps-adapter = { workspace = true }
 observability = { workspace = true }
 rtp-formats = { workspace = true }
+serde = { workspace = true }
 server-utils = { workspace = true }
 sip-formats = { workspace = true }
 sip-proto = { workspace = true }
