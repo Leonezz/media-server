@@ -14,7 +14,7 @@ use yams_diagnostics::{log_failure, log_task_exit};
 
 use crate::{
     errors::{ClientError, ClientResult},
-    tap::ClientTap,
+    tap::TapRecording,
 };
 
 pub(crate) fn validate_timeout(name: &str, duration: Duration) -> ClientResult<()> {
@@ -276,7 +276,7 @@ async fn finish_sinks(
     completed: Vec<SinkCompletion>,
     has_recording: bool,
     cancel: CancellationToken,
-    tap: ClientTap,
+    capture: Option<PreparedRecording>,
 ) -> ClientResult<Vec<SinkReport>> {
     let mut files = Vec::new();
     let reports = completed
@@ -289,18 +289,13 @@ async fn finish_sinks(
             }
         })
         .collect();
-    if !files.is_empty() || matches!(tap, ClientTap::Jsonl(_)) {
+    files.extend(capture);
+    if !files.is_empty() {
         // Dropping a blocking task's join handle only detaches it. Revoke this
         // batch until publish_recordings passes its final pre-install check.
         let commit = cancel.child_token();
         let _cancel_on_drop = commit.clone().drop_guard();
-        join_result(
-            tokio::task::spawn_blocking(move || {
-                files.extend(tap.finish()?);
-                publish_recordings(files, &commit)
-            })
-            .await,
-        )?;
+        join_result(tokio::task::spawn_blocking(move || publish_recordings(files, &commit)).await)?;
     } else if has_recording && cancel.is_cancelled() {
         return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
     }
@@ -320,7 +315,7 @@ pub async fn run_fanout_pump(
         duration,
         max_frames,
         cancel,
-        ClientTap::default(),
+        TapRecording::default(),
     )
     .await
 }

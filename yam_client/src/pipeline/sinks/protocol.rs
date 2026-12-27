@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use client_utils::{
     http::{DefaultHttpBackend, redact_url_for_debug},
     sink::{ClientControl, SessionOptions},
+    tap::WireTap,
 };
 use cmaf_client::client::{CmafClient, CmafClientConfig};
 use media_core::MediaFrame;
@@ -65,6 +66,17 @@ pub struct ProtocolPushConfig {
 pub fn spawn_protocol_push_sink(
     cfg: ProtocolPushConfig,
     tap: ClientTap,
+    cancel: CancellationToken,
+) -> ClientResult<MediaSinkHandle> {
+    match tap {
+        ClientTap::Noop(tap) => spawn_push_sink(cfg, tap, cancel),
+        ClientTap::Jsonl(tap) => spawn_push_sink(cfg, tap, cancel),
+    }
+}
+
+fn spawn_push_sink<T: WireTap + Clone + Sync>(
+    cfg: ProtocolPushConfig,
+    tap: T,
     cancel: CancellationToken,
 ) -> ClientResult<MediaSinkHandle> {
     validate_timeout("connect_timeout", cfg.global.connect_timeout)?;

@@ -929,38 +929,54 @@ async fn rist_real_librist_sender_and_receiver_interop() {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let ts_data = mux_sample_ts(15);
-        let target_in: SocketAddr = format!("127.0.0.1:{in_port}").parse().unwrap();
-        for _ in 0..6 {
-            for chunk in ts_data.chunks(7 * TS_PACKET_LEN) {
-                let _ = src_udp.send_to(chunk, target_in).await;
+        // librist can publish on control traffic before its input socket
+        // is ready. Keep feeding while we wait for an actual media sample.
+        let request = SubscribeRequest::current(
+            PlayProtocol::HTTPFLV,
+            StreamIdentifier::new("live".into(), "librist".into()).unwrap(),
+            PlaybackOptions::default(),
+        );
+        let receive = async {
+            let mut sub = timeout(
+                Duration::from_secs(12),
+                handle.subscribe_when_published(request, &stop),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{profile:?}: no librist publication"))
+            .unwrap()
+            .expect("live test server");
+            let received = timeout(Duration::from_secs(2), async {
+                while let Some(frame) = sub.recv().await.unwrap() {
+                    if matches!(frame, MediaFrame::Audio { .. } | MediaFrame::Video { .. }) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await;
+            sub.close().await.unwrap();
+            assert!(
+                matches!(received, Ok(true)),
+                "{profile:?}: no demuxed librist sample"
+            );
+        };
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, in_port));
+        let feed = async {
+            let ts_data = mux_sample_ts(120);
+            for chunk in ts_data.chunks(7 * TS_PACKET_LEN).cycle() {
+                src_udp.send_to(chunk, target).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(12)).await;
             }
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let got_pub = handle
-            .subscribe(SubscribeRequest::current(
-                PlayProtocol::HTTPFLV,
-                StreamIdentifier::new("live".into(), "librist".into()).unwrap(),
-                PlaybackOptions::default(),
-            ))
-            .await;
-        let got_frame = if let Ok(mut s) = got_pub {
-            let res = timeout(Duration::from_secs(2), s.recv()).await;
-            let _ = s.close().await;
-            matches!(res, Ok(Ok(Some(_))))
-        } else {
-            let _ = sender.kill().await;
-            panic!("{profile:?}: ristsender did not establish StreamCenter publication");
         };
-        let _ = sender.kill().await;
-        assert!(
-            got_frame,
-            "{profile:?}: ristsender did not deliver any demuxed MediaFrame"
-        );
+        tokio::select! {
+            result = sender.wait() => panic!("{profile:?}: ristsender exited early: {result:?}"),
+            _ = feed => panic!("empty MPEG-TS input"),
+            _ = receive => {}
+        }
+        sender.kill().await.unwrap();
         stop.cancel();
         let _ = srv_task.await;
         let _ = c_task.await;
@@ -1012,24 +1028,29 @@ async fn rist_real_librist_sender_and_receiver_interop() {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let frames = sample_frames(20);
-    let feed = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        for _ in 0..4 {
-            for f in &frames {
-                let _ = pub_handle.send(f.clone()).await;
+    wait_for_players(&handle, "egress", 1).await;
+    let mut rbuf = [0u8; 2048];
+    let recv_res = timeout(Duration::from_secs(3), async {
+        let feed = async {
+            for frame in sample_frames(80) {
+                pub_handle.send(frame).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(12)).await;
             }
+        };
+        let packet = out_udp.recv_from(&mut rbuf);
+        tokio::pin!(packet);
+        tokio::select! {
+            result = &mut packet => result,
+            _ = feed => packet.await,
         }
-        let _ = pub_handle.close().await;
-    });
-    let mut rbuf = [0u8; 2048];
-    let recv_res = timeout(Duration::from_secs(3), out_udp.recv_from(&mut rbuf)).await;
+    })
+    .await;
+    pub_handle.close().await.unwrap();
     let _ = receiver.kill().await;
     let rx_out = receiver.wait_with_output().await.unwrap();
-    feed.abort();
     assert!(
         matches!(recv_res, Ok(Ok((n, _))) if n >= TS_PACKET_LEN && rbuf[0] == TS_SYNC_BYTE),
         "expected ristreceiver to receive MPEG-TS packets from PreparedRistServer\nSTDERR:\n{}",

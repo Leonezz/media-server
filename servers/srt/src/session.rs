@@ -38,7 +38,8 @@ impl PreparedMediaResource {
                 if let Err(err) = publication.close().await
                     && tracing::enabled!(tracing::Level::DEBUG)
                 {
-                    let report = DiagnosticReport::capture(&err);
+                    let report = DiagnosticReport::capture(&err)
+                        .with_fallback(err.diagnostic_or("srt.publication_close"));
                     tracing::debug!(
                         operation = "srt.publication_close",
                         session_id,
@@ -53,7 +54,8 @@ impl PreparedMediaResource {
                 if let Err(err) = subscription.close().await
                     && tracing::enabled!(tracing::Level::DEBUG)
                 {
-                    let report = DiagnosticReport::capture(&err);
+                    let report = DiagnosticReport::capture(&err)
+                        .with_fallback(err.diagnostic_or("srt.subscription_close"));
                     tracing::debug!(
                         operation = "srt.subscription_close",
                         session_id,
@@ -104,7 +106,7 @@ async fn exec_actions(
             SrtAction::SendPacket(pkt) => {
                 let is_rexmit = matches!(pkt, SrtPacket::Data(ref d) if d.header.retransmitted);
                 if let Err(err) = send_srt_packet(socket, peer, &pkt).await {
-                    if let Some(count) = send_failures.record() {
+                    if let Some(count) = send_failures.record_at(Instant::now()) {
                         tracing::debug!(
                             operation = "srt.send",
                             count,
@@ -227,10 +229,10 @@ pub(crate) async fn run_session(
                                 }
                             }
                             Err(err) if is_recoverable_packet_error(&err) => {
-                                if let Some(count) = packet_failures.record()
+                                if let Some(count) = packet_failures.record_at(Instant::now())
                                     && tracing::enabled!(tracing::Level::WARN)
                                 {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.on_packet"));
                                     tracing::warn!(
                                         operation = "srt.on_packet",
                                         session_id,
@@ -244,7 +246,7 @@ pub(crate) async fn run_session(
                             }
                             Err(err) => {
                                 if tracing::enabled!(tracing::Level::WARN) {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.on_packet"));
                                     tracing::warn!(
                                         operation = "srt.on_packet",
                                         session_id,
@@ -270,7 +272,7 @@ pub(crate) async fn run_session(
                                 if !matches!(err, SrtProtoError::Timeout)
                                     && tracing::enabled!(tracing::Level::WARN)
                                 {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.poll"));
                                     tracing::warn!(
                                         operation = "srt.poll",
                                         session_id,
@@ -339,7 +341,8 @@ pub(crate) async fn run_session(
             if let Err(err) = publication.close().await
                 && tracing::enabled!(tracing::Level::DEBUG)
             {
-                let report = DiagnosticReport::capture(&err);
+                let report = DiagnosticReport::capture(&err)
+                    .with_fallback(err.diagnostic_or("srt.publication_close"));
                 tracing::debug!(
                     operation = "srt.publication_close",
                     session_id,
@@ -378,10 +381,10 @@ pub(crate) async fn run_session(
                                 }
                             }
                             Err(err) if is_recoverable_packet_error(&err) => {
-                                if let Some(count) = packet_failures.record()
+                                if let Some(count) = packet_failures.record_at(Instant::now())
                                     && tracing::enabled!(tracing::Level::WARN)
                                 {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.on_packet"));
                                     tracing::warn!(
                                         operation = "srt.on_packet",
                                         session_id,
@@ -395,7 +398,7 @@ pub(crate) async fn run_session(
                             }
                             Err(err) => {
                                 if tracing::enabled!(tracing::Level::WARN) {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.on_packet"));
                                     tracing::warn!(
                                         operation = "srt.on_packet",
                                         session_id,
@@ -425,10 +428,10 @@ pub(crate) async fn run_session(
                                 }
                                 frame_ts_buf.clear();
                                 if let Err(err) = muxer.push_frame(&frame, &mut frame_ts_buf) {
-                                    if let Some(count) = mux_failures.record()
+                                    if let Some(count) = mux_failures.record_at(Instant::now())
                                         && tracing::enabled!(tracing::Level::DEBUG)
                                     {
-                                        let report = DiagnosticReport::capture(&err);
+                                        let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.ts_mux"));
                                         tracing::debug!(
                                             operation = "srt.ts_mux",
                                             session_id,
@@ -480,7 +483,7 @@ pub(crate) async fn run_session(
                                         }
                                         Err(err) => {
                                             if tracing::enabled!(tracing::Level::WARN) {
-                                                let report = DiagnosticReport::capture(&err);
+                                                let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.send_payload"));
                                                 tracing::warn!(
                                                     operation = "srt.send_payload",
                                                     session_id,
@@ -499,7 +502,7 @@ pub(crate) async fn run_session(
                             Ok(None) => closed = true,
                             Err(err) => {
                                 if tracing::enabled!(tracing::Level::WARN) {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.sub_recv"));
                                     tracing::warn!(
                                         operation = "srt.sub_recv",
                                         session_id,
@@ -524,7 +527,7 @@ pub(crate) async fn run_session(
                                 if !matches!(err, SrtProtoError::Timeout)
                                     && tracing::enabled!(tracing::Level::WARN)
                                 {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.poll"));
                                     tracing::warn!(
                                         operation = "srt.poll",
                                         session_id,
@@ -555,7 +558,8 @@ pub(crate) async fn run_session(
             if let Err(err) = subscription.close().await
                 && tracing::enabled!(tracing::Level::DEBUG)
             {
-                let report = DiagnosticReport::capture(&err);
+                let report = DiagnosticReport::capture(&err)
+                    .with_fallback(err.diagnostic_or("srt.subscription_close"));
                 tracing::debug!(
                     operation = "srt.subscription_close",
                     session_id,

@@ -19,7 +19,7 @@ use crate::{
     cli::{FileOutputFormat, FlvOutputMode},
     errors::{ClientError, ClientResult, RollbackFailure},
     pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
-    tap::ClientTap,
+    tap::PreparedTap,
 };
 
 use super::{
@@ -68,7 +68,7 @@ pub(crate) fn prepare_outputs<'a>(
     input: Option<&Path>,
     outputs: impl IntoIterator<Item = &'a Path>,
     path: Option<&'a Path>,
-) -> ClientResult<ClientTap> {
+) -> ClientResult<PreparedTap> {
     // Only media outputs interpret "-" as stdout.
     let path = path.map(|p| {
         if p == Path::new("-") {
@@ -78,7 +78,7 @@ pub(crate) fn prepare_outputs<'a>(
         }
     });
     validate_targets(input, outputs.into_iter().chain(path))?;
-    ClientTap::stage(path)
+    PreparedTap::stage(path)
 }
 
 /// Check the entire output set before starting a source, and again after a long recording.

@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use client_utils::{
     http::{DefaultHttpBackend, redact_url_for_debug},
     sink::{ClientControl, SessionOptions, TokioMpscMediaSink},
+    tap::WireTap,
 };
 use dash_client::client::{DashClient, DashClientConfig};
 use hls_client::client::{HlsClient, HlsClientConfig};
@@ -74,6 +75,17 @@ pub fn spawn_protocol_pull_source(
     tap: ClientTap,
     cancel: CancellationToken,
 ) -> ClientResult<MediaSourceHandle> {
+    match tap {
+        ClientTap::Noop(tap) => spawn_pull_source(cfg, tap, cancel),
+        ClientTap::Jsonl(tap) => spawn_pull_source(cfg, tap, cancel),
+    }
+}
+
+fn spawn_pull_source<T: WireTap + Clone + Sync>(
+    cfg: ProtocolPullConfig,
+    tap: T,
+    cancel: CancellationToken,
+) -> ClientResult<MediaSourceHandle> {
     validate_timeout("connect_timeout", cfg.global.connect_timeout)?;
     validate_timeout("idle_timeout", cfg.global.idle_timeout)?;
     if let Some(d) = cfg.auto_layer_after {
@@ -94,7 +106,7 @@ pub fn spawn_protocol_pull_source(
             .idle_timeout
             .max(DeliveryPolicy::DEFAULT_ORDERED_STALL_TIMEOUT);
         DeliveryPolicy::try_ordered(timeout)
-            .map_err(client_utils::errors::ClientUtilsError::from)?
+            .map_err(client_utils::errors::ClientUtilsError::Limits)?
     } else {
         DeliveryPolicy::live()
     };
@@ -713,7 +725,7 @@ async fn deliver_fetch(
     }
     batch
         .decode_result
-        .map_err(MoqClientError::from)
+        .map_err(MoqClientError::Object)
         .ctx(ClientError::MoqFetch, |e| {
             frame!("client.deliver_moq_fetch", objects, delivered).with_reason(e.diagnostic())
         })?;
