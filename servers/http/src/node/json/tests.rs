@@ -57,6 +57,12 @@ fn data(fact: MediaEvent, expected_name: &str) -> Value {
     to_value(body).unwrap()
 }
 
+fn decode(name: &str, value: &Value) -> Event {
+    Event::decode(name, &serde_json::to_vec(value).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 #[test]
 fn node_separates_server_lifecycle_directories_and_instantaneous_capacity() {
     let mut node = node();
@@ -86,10 +92,15 @@ fn node_separates_server_lifecycle_directories_and_instantaneous_capacity() {
         revision: StateRevision(4),
         value: ServerState::Draining,
     });
-    assert_eq!(
-        data(draining, "server_changed"),
-        json!({"state":"draining","server_revision":4})
-    );
+    let change = data(draining, "server_changed");
+    assert_eq!(change, json!({"state":"draining","server_revision":4}));
+    assert!(matches!(
+        decode("server_changed", &change),
+        Event::ServerChanged(Server {
+            state: node::ServerState::Draining,
+            server_revision: 4
+        })
+    ));
 }
 
 #[test]
@@ -138,7 +149,19 @@ fn publication_and_changes_share_identity_tracks_and_session_without_equating_re
             },
         }],
     };
-    let directory = &to_value(snapshot(&node)).unwrap()["publications"];
+    let json = to_value(snapshot(&node)).unwrap();
+    let Event::Snapshot(view) = decode("snapshot", &json) else {
+        panic!("expected snapshot")
+    };
+    assert_eq!(view.instance_id, node.server.instance_id);
+    assert_eq!(view.publications.revision, 17);
+    let entry = &view.publications.items[0];
+    assert_eq!(entry.key.stream_id, key().stream_id);
+    assert_eq!(entry.key.publication_id, Uuid::from_u128(1).into());
+    assert_eq!(entry.source_revision, 9);
+    assert_eq!(entry.phase, Phase::Closing);
+    assert!(entry.tracks.ready());
+    let directory = &json["publications"];
     assert_eq!(directory["revision"], 17);
     let row = &directory["items"][0];
     assert_eq!(
@@ -173,6 +196,10 @@ fn publication_and_changes_share_identity_tracks_and_session_without_equating_re
             "started_at":row["started_at"], "tracks":row["tracks"], "layers":row["layers"]
         })
     );
+    assert!(matches!(
+        decode("published", &published),
+        Event::Published(fact) if fact.key == entry.key && fact.catalog_revision == 16 && fact.tracks.ready()
+    ));
     let changed = data(
         MediaEvent::TracksChanged {
             state_revision: StateRevision(8),
@@ -188,6 +215,10 @@ fn publication_and_changes_share_identity_tracks_and_session_without_equating_re
             "source_revision":8, "key":row["key"], "tracks":row["tracks"], "layers":row["layers"]
         })
     );
+    assert!(matches!(
+        decode("tracks_changed", &changed),
+        Event::TracksChanged(fact) if fact.key == entry.key && fact.source_revision == 8 && fact.tracks.ready()
+    ));
     let closing = data(
         MediaEvent::Closing {
             catalog_revision: StateRevision(17),
@@ -196,6 +227,10 @@ fn publication_and_changes_share_identity_tracks_and_session_without_equating_re
         "closing",
     );
     assert_eq!(closing, json!({"catalog_revision":17,"key":row["key"]}));
+    assert!(matches!(
+        decode("closing", &closing),
+        Event::Closing(fact) if fact.key == entry.key && fact.catalog_revision == 17
+    ));
     let ended = data(
         MediaEvent::Unpublished {
             catalog_revision: StateRevision(18),
@@ -208,6 +243,10 @@ fn publication_and_changes_share_identity_tracks_and_session_without_equating_re
         ended,
         json!({"catalog_revision":18,"key":row["key"], "reason":"source_failed"})
     );
+    assert!(matches!(
+        decode("unpublished", &ended),
+        Event::Unpublished(fact) if fact.key == entry.key && fact.catalog_revision == 18
+    ));
 }
 
 #[test]
@@ -230,6 +269,10 @@ fn announcement_does_not_imply_sample_readiness_or_a_selected_layer() {
         "published",
     );
     assert_eq!(body["publisher"], json!({"kind":"webrtc"}));
+    assert!(matches!(
+        decode("published", &body),
+        Event::Published(fact) if !fact.tracks.ready()
+    ));
     assert_eq!(
         body["tracks"],
         json!({

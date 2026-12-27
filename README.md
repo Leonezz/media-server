@@ -13,6 +13,7 @@
 | What do you want to do? | Start with |
 | --- | --- |
 | Route a camera or encoder feed to browsers and players without transcoding | [YAMS Server](#yams-server) · `yam_server` with the optional [Studio console](#yams-studio) |
+| Try RTMP publish and HTTP-FLV playback scheduling on two nodes | [Cluster PoC](docs/reference.md#集群调度-poc) · build `yam_agent` and `yam_scheduler` from source |
 | Publish a file, record a stream or test a set of protocol pairs in CI | [YAMS Client](#yams-client) · `yam_client` |
 | Inspect the timing, reference pictures, bitstream and audio at one instant | [YAMS Analyzer](#yams-analyzer) · desktop |
 | Inspect a frame in the terminal, capture a live stream or generate a JSON report | [yams-probe](#yams-probe) · CLI and TUI |
@@ -32,6 +33,8 @@ Start [YAMS Server](https://yams.zhuwenq.cc/en/#server) with the [loopback-only 
 ```
 
 A local agent can [read node state](docs/reference.md#节点状态与实时同步) at `GET /rest/v1/node` or follow publications, subscriptions and relay jobs over SSE at `GET /rest/v1/node/watch`.
+
+To test scheduling locally, run `cargo build -p yams --bin yam_server --bin yam_agent --bin yam_scheduler` followed by `python3 tests/cluster_poc.py` with FFmpeg installed. Each agent discovers the media ports over HTTP. Clients ask the scheduler for a URL and stream directly to or from the selected server. The scheduler has no authentication. Use it only on a trusted test network.
 
 <a id="yams-studio"></a>
 

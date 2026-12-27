@@ -13,6 +13,7 @@
 | 你想做什么？ | 从哪个工具开始？ |
 | --- | --- |
 | 接收摄像头或编码器的推流，保留原始编码，分发给浏览器和播放器 | [YAMS Server](#yams-server) · `yam_server`（可选用 [Studio 控制台](#yams-studio)） |
+| 在两个节点间验证 RTMP 推流与 HTTP-FLV 播放调度 | [集群调度 POC](docs/reference.md#集群调度-poc) · 从源码构建 `yam_agent` 和 `yam_scheduler` |
 | 用文件推流、录制直播，或在 CI 里验证多种推拉流组合 | [YAMS Client](#yams-client) · `yam_client` |
 | 对照同一时刻的时序、参考画面、码流和声音 | [YAMS Analyzer](#yams-analyzer) · 桌面应用 |
 | 在终端里逐帧检查、抓取直播或生成 JSON 诊断报告 | [yams-probe](#yams-probe) · CLI 和 TUI |
@@ -32,6 +33,8 @@
 ```
 
 本机 Agent 可以通过 `GET /rest/v1/node` [读取节点状态](docs/reference.md#节点状态与实时同步)，或通过 `GET /rest/v1/node/watch` 订阅发布、订阅数与中继任务的实时变化。
+
+在本机验证调度链路时，先执行 `cargo build -p yams --bin yam_server --bin yam_agent --bin yam_scheduler`，安装 FFmpeg 后运行 `python3 tests/cluster_poc.py`。每个 Agent 通过 HTTP 自动发现媒体端口，客户端向调度器获取地址后直连选中的媒体服务器。调度器没有鉴权，仅限可信测试网络。
 
 <a id="yams-studio"></a>
 

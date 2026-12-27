@@ -66,15 +66,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: studio
-      - name: Build local media endpoint
-        run: cargo build -p yams --bin yam_server
-      - name: Check native Chrome MoQ publish/play and live playback with FFmpeg
-        env:
-          STUDIO_CHROME_CHANNEL: chrome
+      - name: Build local media and scheduling endpoints
+        run: cargo build -p yams --bin yam_server --bin yam_agent --bin yam_scheduler
+      - name: Check two-node RTMP and HTTP-FLV scheduling
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
-          npm --prefix studio run test:browser -- --pages
+          python3 tests/cluster_poc.py
+      - name: Check native Chrome MoQ publish/play and live playback with FFmpeg
+        env:
+          STUDIO_CHROME_CHANNEL: chrome
+        run: npm --prefix studio run test:browser -- --pages
 
   moq-interop:
     name: MOQT-23 interoperability
@@ -153,7 +155,7 @@ jobs:
               [.name, (.manifest_path | ltrimstr($root + "/"))]] |
             if length != ($ids | length) then error("missing workspace member")
             else sort[] | @tsv end')
-          hosts='yams|yam_client|yam_server|stun_client|stun_server|turn_server'
+          hosts='yams|yam_client|yam_server|yam-agent|yam-scheduler|stun_client|stun_server|turn_server'
           analyzers='analyzer-[a-z0-9-]+'
           center='stream-center|stream-relay'
           endpoints='server-utils|client-utils|[a-z0-9-]+-(client|server)|webrtc-signaling'
@@ -174,6 +176,9 @@ jobs:
               proto/moq/*) denied="$pure|rustls-native-certs" ;;
               proto/*) denied="$pure|media-core" ;;
               stream-types/*) denied="$pure|media-core|codec-[a-z0-9-]+" ;;
+              cluster/types/*) denied="$pure|media-core|observability|tracing|axum|hyper|wire-codec" ;;
+              cluster/agent/*) denied="$hosts|$analyzers|$center|server-utils|media-core|[a-z0-9-]+-(server|client)" ;;
+              cluster/scheduler/*) denied="$domain|media-core|wire-codec" ;;
               # Events name codecs via codec-identity. Only the dispatch queue needs Tokio.
               media-events/*) denied="$pure|media-core|codec-common|wire-codec|tracing|observability|getrandom|rand|[a-z0-9-]+-formats" ;;
               media-event-dispatch/*) denied="$domain|media-core|codec-common|wire-codec|tracing|observability|[a-z0-9-]+-formats" ;;
@@ -188,7 +193,8 @@ jobs:
                 denied="$hosts|$analyzers|stream-relay|client-utils|[a-z0-9-]+-client" ;;
               analyzer/*) denied="$hosts|$center|server-utils|[a-z0-9-]+-server" ;;
               debug_tools/*) denied="$domain" ;;
-              Cargo.toml|yam_server/*) denied="$analyzers" ;;
+              yam_server/*) denied="$analyzers|yam-agent|yam-scheduler" ;;
+              Cargo.toml) denied="$analyzers" ;;
               *) echo "No dependency policy for $package ($manifest)" >&2; exit 1 ;;
             esac
             echo "Minimum features for $package ($manifest)"
@@ -241,6 +247,7 @@ jobs:
           check_deps codec-identity 'codec-common|wire-codec|media-core|tokio|tokio-util' --no-default-features
           check_deps media-events 'getrandom|rand|tokio|tokio-util|tracing|observability|media-core|codec-common|wire-codec|stream-center|stream-relay|server-utils|[a-z0-9-]+-client|[a-z0-9-]+-formats' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p stream-types -p codec-identity -p media-events --no-default-features
+          cargo test --target-dir "$MIN_TARGET" -p cluster-types -p yam-agent -p yam-scheduler --no-default-features
           check_deps media-event-dispatch 'tracing|observability|media-core|codec-common|wire-codec|stream-center|stream-relay|server-utils|[a-z0-9-]+-client|[a-z0-9-]+-formats' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p media-event-dispatch --no-default-features
           check_deps server-utils 'stream-center|stream-relay' --no-default-features

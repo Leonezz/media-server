@@ -1,0 +1,26 @@
+[package]
+name = "yam-agent"
+description = "Watch one YAMS instance and report its live stream directory to a scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+client-utils = { workspace = true, default-features = false, features = ["hyper-client"] }
+cluster-types.workspace = true
+http.workspace = true
+iana-formats.workspace = true
+serde_json.workspace = true
+stream-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "rt", "test-util"] }

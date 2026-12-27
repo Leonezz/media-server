@@ -701,6 +701,69 @@ curl -fsSN http://127.0.0.1:8000/rest/v1/node/watch
 
 空闲时约每 2 秒发送一条 SSE 注释。授权到期、读取失败、慢连接丢失变化或连续 10 秒没有传输进展时结束响应。即使客户端暂停读取，传输层也会独立回收该 watch 的名额。断线或读超时后立即把视图标为不可用，重连时从新的 `snapshot` 开始，重新等候 `synced`。接口不保存历史，不发送事件 ID，也不使用 `Last-Event-ID` 续传。需要诊断历史时使用 `/rest/v1/events`。
 
+### 集群调度 POC
+
+在仓库根目录构建三个进程。安装 Python 3 和带 `libx264`、AAC 的 FFmpeg 后，可运行[双节点回环测试](../tests/cluster_poc.py)。测试自行申请本机端口、推送测试画面和静音音轨、解码返回的 HTTP-FLV 流并清理进程。
+
+```sh
+cargo build -p yams --bin yam_server --bin yam_agent --bin yam_scheduler
+python3 tests/cluster_poc.py
+```
+
+手动试用时，按下面的顺序在三个终端中各运行一行。每台媒体服务器对应一个 Agent。Agent 通过 `/rest/v1/server-info` 发现实际端口和可用协议，通过 [`/rest/v1/node/watch`](#节点状态与实时同步) 跟踪流状态。无需再向 Agent 填写媒体端口或复制服务器配置。
+
+```sh
+./target/debug/yam_scheduler --listen 127.0.0.1:9000
+YAM_ACCESS_MODE=local-development YAM_RTSP_ENABLE=false ./target/debug/yam_server --http-port 8000 --rtmp-port 1935
+./target/debug/yam_agent --server http://127.0.0.1:8000 --scheduler http://127.0.0.1:9000
+```
+
+如需第二个节点，再运行一组 Server 和 Agent，把媒体服务器的 HTTP 和 RTMP 端口分别改为 `8001` 和 `1936`，Agent 的 `--server` 改为 `http://127.0.0.1:8001`。两个 Agent 使用同一个调度器。
+
+在推流端先查询地址，将返回的 `url` 原样交给推流工具。开始推流后，在播放端查询同名流并使用返回的 `url` 播放。两端直接连接媒体服务器。
+
+```sh
+curl -fsS http://127.0.0.1:9000/v1/nodes
+curl -fsS -H 'Content-Type: application/json' -d '{"app":"live","stream":"demo","protocol":"rtmp"}' \
+  http://127.0.0.1:9000/v1/publish/resolve
+# 推流后执行
+curl -fsS http://127.0.0.1:9000/v1/streams
+curl -fsS -H 'Content-Type: application/json' -d '{"app":"live","stream":"demo","protocol":"httpflv"}' \
+  http://127.0.0.1:9000/v1/playback/resolve
+```
+
+| 调度器 HTTP 接口 | 行为 |
+| --- | --- |
+| `POST /v1/publish/resolve` | 在启用 RTMP 的节点中选择已有流最少的节点，返回如 `{"url":"rtmp://127.0.0.1:1935/live/demo"}`。目录中已占用的名称返回 409 `publication_conflict` |
+| `POST /v1/playback/resolve` | 在支持 HTTP-FLV 且已有该流就绪的节点间轮询，返回如 `{"url":"http://127.0.0.1:8000/live_stream/v1/live/demo.flv"}`。无流返回 404 `stream_not_found`，尚未就绪或正在关闭返回 503 `stream_not_ready` |
+| `GET /v1/nodes` | `nodes[]` 列出实例、上报对端 IP、媒体端口、HTTP 播放能力与流数 |
+| `GET /v1/streams` | `streams[]` 列出实例、应用名、流名、发布代次和就绪状态。以 `instance_id` 和 `publication_id` 区分不同节点及同名重推 |
+| `PUT /v1/nodes/{instance_id}` | Agent 用服务器本次启动的 UUID 全量替换该实例的记录，成功返回 204。撤回请求体为 `{"state":"unavailable"}` |
+
+推拉请求使用原始应用名和流名，每段最多 1024 字节，由调度器编码 URL。错误响应为 `{"code":"..."}`。无合适节点返回 503 `no_eligible_node`，协议方向不匹配返回 422 `unsupported_protocol`，未知协议或字段错误返回 400 `invalid_request`。
+
+**单轨播放**　`ready` 表示当前版本已有音频样本或视频关键帧。RTMP 开播时，另一条轨道可能仍为 `unknown`。默认 Enhanced FLV 会为可能晚到的轨道保留标记，FFmpeg 可能长时间等待探测。已知只有音频或只有视频时，在返回的播放地址后分别追加 `?tracks=audio` 或 `?tracks=video`。这些[播放参数](#播放参数和凭据)由媒体服务器处理。
+
+Agent 在首次同步完成、发布变化或就绪变化时上报，平时每 5 秒刷新。以下是一次完整上报的示例。
+
+```json
+{
+  "state": "ready",
+  "protocols": {
+    "rtmp": {"enabled": true, "port": 1935},
+    "http": {"enabled": true, "port": 8000}
+  },
+  "http_media": {"playback": ["httpflv"]},
+  "streams": [
+    {"app": "live", "stream": "demo", "publication_id": "019a421d-04a7-7000-913e-24822d87d5bb", "ready": true}
+  ]
+}
+```
+
+调度器仅在内存中保存最多 64 个实例、共 8192 条流，单次上报上限 4 MiB。距离最后一次成功上报满 15 秒的实例不再参与调度。Agent 发现节点离开就绪状态或 watch 断线时主动撤回。重连后从完整快照恢复。调度器重启后由 Agent 的下一次上报重建目录。
+
+**使用范围**　以上命令在同一台机器上运行多个节点。调度器没有鉴权，默认只监听回环地址。媒体服务器的 `local-development` 模式只允许回环监听，`public-playback` 禁止推流和读取节点状态。跨机部署需要另行提供合适的准入策略，并确保客户端能通过 Agent 上报连接的对端 IP 访问媒体端口。调度器不读取转发头，不预留名称或容量，也不创建 Relay 任务。详情见[选址与失效规则](design/12-stream-relay-and-clustering.md#66-推流与播放调度-poc)。
+
 ### 播放参数和凭据
 
 HTTP-FLV、HTTP-fMP4、WHEP、RTSP 和 RTMP 播放共用前三个参数。HLS 和 DASH 按清单窗口播放，不使用 `replayGops`。应用名和流名分别按路径段编码。参数名区分大小写，重复键、未知键及空值均会被拒绝。WHIP 发布只使用路径，不带播放参数。
@@ -729,11 +792,14 @@ media-server/
 ├── src/                       # 命令行二进制入口封装
 │   ├── media_client.rs        #   -> yam_client 多协议推拉流客户端
 │   ├── media_server.rs        #   -> yam_server 主流媒体服务器
+│   ├── yam_agent.rs           #   -> yam_agent 节点发现与上报
+│   ├── yam_scheduler.rs       #   -> yam_scheduler 推流和播放地址解析
 │   ├── stun_client.rs         #   -> stun_client STUN / NAT 行为探测工具
 │   ├── stun_server.rs         #   -> stun_server 独立 STUN 服务器
 │   └── turn_server.rs         #   -> turn_server 独立 TURN 中继服务器
 ├── yam_server/                # 主服务器装配、CLI/环境变量覆盖与端到端集成测试
 ├── yam_client/                # CLI、合成测试源、推拉流与验证管线
+├── cluster/                   # types 共享 HTTP 契约、agent 节点同步、scheduler 内存目录与选址
 ├── analyzer/                  # 桌面工作台、命令行、直播抓取和共享分析模型
 │   ├── gpui/                  #   yams-analyzer 桌面应用与安装包
 │   ├── cli/                   #   yams-probe 诊断、逐层检查、抓取与提取
