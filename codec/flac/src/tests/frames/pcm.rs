@@ -1,16 +1,13 @@
 //! Integer, unscaled reconstruction. Vectors in the first test were
 //! independently decoded from RFC 9639 Appendix D with libFLAC 1.5.0.
-use super::{D2_FIXED, D2_INFO, D2_LAST, D3_INFO, D3_LPC, EXAMPLE, mono};
+use super::{D2_FIXED, D2_INFO, D2_LAST, D3_INFO, D3_LPC, EXAMPLE, mono, synthetic};
 use crate::{
     FlacError, Frame,
     FrameBoundary::{Interior, Last},
     StreamInfo,
 };
 use bytes::Bytes;
-use wire_codec::{
-    BitWrite, MsbBitWriter, WireDecode, WireDecodeWith,
-    crc::{crc8_07, crc16_8005},
-};
+use wire_codec::{WireDecode, WireDecodeWith};
 
 fn read(info: &[u8], bytes: &[u8]) -> Frame {
     let info = StreamInfo::decode_exact(info).unwrap();
@@ -83,22 +80,139 @@ fn all_fixed_orders_predict_from_the_original_warm_up() {
     }
 }
 
+#[test]
+fn reduced_precision_is_checked_before_restoring_low_bits() {
+    // A fixed predictor and a one-tap LPC with coefficient 1 both
+    // reconstruct 31 + error at six bits, then restore two low bits.
+    for (header, coefficients) in [(0x13, &[][..]), (0x41, &[(4, 1), (5, 0), (2, 1)][..])] {
+        let predicted = |error| {
+            let mut fields = vec![(8, header), (2, 1), (6, 31)];
+            fields.extend_from_slice(coefficients);
+            fields.extend([(2, 0), (4, 0), (4, 15), (5, 2), (2, error)]);
+            mono_pcm(mono(2, &fields))
+        };
+        assert_eq!(predicted(3).unwrap(), [124, 120]);
+        assert!(matches!(
+            predicted(1),
+            Err(FlacError::PredictionOverflow {
+                channel: 0,
+                sample: 1,
+                precision: 6
+            })
+        ));
+    }
+    // The 16-bit frame omits more bits than the declared 8-bit stream can hold.
+    let raw = synthetic(0x08, 1, &[(8, 1), (10, 1), (6, 0)]);
+    assert!(matches!(
+        mono_pcm(raw),
+        Err(FlacError::DepthChange {
+            expected: 8,
+            actual: 16
+        })
+    ));
+}
+
+#[test]
+fn only_the_sum_of_prediction_and_residual_must_fit() {
+    // Order 4 predicts 4 * 50. The escaped error brings it back to 100.
+    let raw = mono(
+        5,
+        &[
+            (8, 0x18),
+            (24, 0),
+            (8, 50),
+            (2, 0),
+            (4, 0),
+            (4, 15),
+            (5, 8),
+            (8, 156),
+        ],
+    );
+    assert_eq!(mono_pcm(raw).unwrap(), [0, 0, 0, 50, 100]);
+    let raw = mono(1, &[(8, 0x10), (2, 0), (4, 0), (4, 15), (5, 9), (9, 128)]);
+    assert!(matches!(
+        mono_pcm(raw),
+        Err(FlacError::PredictionOverflow {
+            channel: 0,
+            sample: 0,
+            precision: 8
+        })
+    ));
+}
+
+#[test]
+fn wide_side_prediction_precedes_the_pcm_range_check() {
+    let mut info = test_info();
+    info[12] |= 3;
+    info[13] = 0xf0;
+    // Side/right with a first-order fixed side predictor and constant
+    // right. Maximum side is valid, but 2^32 overflows the predictor.
+    let side_right = |side, error, right| {
+        let raw = synthetic(
+            0x9e,
+            2,
+            &[
+                (8, 0x12),
+                (33, side),
+                (2, 0),
+                (4, 0),
+                (4, 15),
+                (5, 2),
+                (2, error),
+                (8, 0),
+                (32, right),
+            ],
+        );
+        read(&info, &raw).decode_pcm(Last)
+    };
+    assert_eq!(
+        side_right(0xffff_ffff, 0, 0x8000_0000).unwrap(),
+        [i32::MAX, i32::MIN].repeat(2)
+    );
+    assert!(matches!(
+        side_right(0xffff_ffff, 1, 0x8000_0000),
+        Err(FlacError::PredictionOverflow {
+            channel: 0,
+            sample: 1,
+            precision: 33
+        })
+    ));
+    // -2^32 fits in a side sample, but cannot describe two i32 values.
+    assert!(matches!(
+        side_right(0x1_0000_0001, 3, 0x7fff_ffff),
+        Err(FlacError::StereoOverflow {
+            channel: 0,
+            sample: 1,
+            precision: 32
+        })
+    ));
+    // The side channel itself omits two low bits, including for its warm-up.
+    let raw = synthetic(
+        0x9e,
+        2,
+        &[
+            (8, 0x13),
+            (2, 1),
+            (31, 0x3fff_ffff),
+            (11, 1),
+            (8, 0),
+            (32, 0x8000_0000),
+        ],
+    );
+    assert_eq!(
+        read(&info, &raw).decode_pcm(Last).unwrap(),
+        [i32::MAX - 3, i32::MIN].repeat(2)
+    );
+}
+
 fn stereo(mode: u8, mid: u64, side: u64) -> Frame {
     let mut info = test_info();
     info[12] |= 2;
-    let mut raw = vec![0xff, 0xf8, 0x68, mode, 0, 0];
-    raw.push(crc8_07(0, &raw));
-    let mut b = MsbBitWriter::new();
     // First channel omits two low bits. The side omits none.
-    b.write_bits(8, 1).unwrap();
-    b.write_bits(2, 1).unwrap();
-    b.write_bits(6, mid).unwrap();
-    b.write_bits(8, 0).unwrap();
-    b.write_bits(9, side).unwrap();
-    b.byte_align_zero();
-    raw.extend_from_slice(&b.into_bytes());
-    raw.extend_from_slice(&crc16_8005(0, &raw).to_be_bytes());
-    read(&info, &raw)
+    read(
+        &info,
+        &synthetic(mode, 1, &[(8, 1), (2, 1), (6, mid), (8, 0), (9, side)]),
+    )
 }
 
 #[test]
@@ -130,6 +244,11 @@ fn invalid_predictions_and_stereo_are_rejected_before_integer_narrowing() {
             precision: 8
         })
     ));
+    for (mid, side, channel) in [(31, 7, 0), (32, 2, 1)] {
+        assert!(
+            matches!(stereo(0xa2,mid,side).decode_pcm(Last), Err(FlacError::StereoOverflow{channel:c,sample:0,precision:8}) if c==channel)
+        );
+    }
     // The same syntactically valid mono frame with a different stream
     // declaration must not silently change the PCM format.
     let mut info = test_info();
@@ -189,24 +308,13 @@ fn long_lpc_accumulates_before_the_shift_and_rejects_an_invalid_result() {
     let frame = |coefficient| {
         // 32 maximum signed samples and 15-bit coefficients. The sum
         // exceeds i32 before shifting, even for a representable result.
-        let mut raw = vec![0xff, 0xf8, 0x68, 0x0e, 0, 32];
-        raw.push(crc8_07(0, &raw));
-        let mut body = MsbBitWriter::new();
-        body.write_bits(8, 0x7e).unwrap();
-        for _ in 0..32 {
-            body.write_bits(32, i32::MAX as u64).unwrap();
-        }
-        body.write_bits(4, 14).unwrap();
-        body.write_bits(5, 15).unwrap();
-        for _ in 0..32 {
-            body.write_bits(15, coefficient).unwrap();
-        }
+        let mut fields = vec![(8, 0x7e)];
+        fields.extend([(32, i32::MAX as u64); 32]);
+        fields.extend([(4, 14), (5, 15)]);
+        fields.extend([(15, coefficient); 32]);
         // One zero error, Rice parameter 0.
-        body.write_bits(11, 1).unwrap();
-        body.byte_align_zero();
-        raw.extend_from_slice(&body.into_bytes());
-        raw.extend_from_slice(&crc16_8005(0, &raw).to_be_bytes());
-        read(&info, &raw)
+        fields.push((11, 1));
+        read(&info, &synthetic(0x0e, 33, &fields))
     };
     assert_eq!(frame(1024).decode_pcm(Last).unwrap(), [i32::MAX; 33]);
     assert!(matches!(

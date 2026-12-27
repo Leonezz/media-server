@@ -183,11 +183,15 @@ fn linear_prediction_keeps_signed_coefficients_and_escape_partitions() {
 
 // Build a separately bounded 8-bit, mono frame with an explicit block size.
 fn mono(count: u8, fields: &[(u32, u64)]) -> Bytes {
+    synthetic(0x02, count, fields)
+}
+
+fn synthetic(assignment_and_depth: u8, count: u8, fields: &[(u32, u64)]) -> Bytes {
     use wire_codec::{
         BitWrite, MsbBitWriter,
         crc::{crc8_07, crc16_8005},
     };
-    let mut frame = D3_LPC[..5].to_vec();
+    let mut frame = vec![0xff, 0xf8, 0x68, assignment_and_depth, 0];
     frame.push(count - 1);
     frame.push(crc8_07(0, &frame));
     let mut bits = MsbBitWriter::new();
