@@ -341,6 +341,9 @@ fn inspect_builtin(
         ),
         crate::targets::SIP_MESSAGE => crate::ingest::mpegps::inspect_sip_bytes(&slice),
         crate::targets::GB28181_SDP => inspect_text_bytes::<sip_formats::Gb28181Sdp>(&slice),
+        crate::targets::MSF_CATALOG => {
+            inspect_text_bytes::<moq_formats::msf::MsfCatalogDocument>(&slice)
+        }
         crate::targets::MANSCDP_XML => inspect_text_bytes::<sip_formats::ManscdpMessage>(&slice),
         crate::targets::RTP_TELEPHONE_EVENT => from_report(
             &slice,

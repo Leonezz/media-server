@@ -187,6 +187,8 @@ documents! {
         Some("https://datatracker.ietf.org/doc/html/draft-pantos-hls-rfc8216bis-22")),
     (WHEP_05, Ietf, Draft, "draft-ietf-wish-whep", "05", "WebRTC-HTTP Egress Protocol",
         Some("https://datatracker.ietf.org/doc/draft-ietf-wish-whep/05/")),
+    (MSF_00, Ietf, Draft, "draft-ietf-moq-msf", "00", "MOQT Streaming Format",
+        Some("https://www.ietf.org/archive/id/draft-ietf-moq-msf-00.html")),
     (MSF_02, Ietf, Draft, "draft-ietf-moq-msf", "02", "MOQT Streaming Format",
         Some("https://datatracker.ietf.org/doc/draft-ietf-moq-msf/02/")),
     (LOC_05, Ietf, Draft, "draft-ietf-moq-loc", "05", "Low Overhead Media Container",
