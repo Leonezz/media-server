@@ -168,7 +168,6 @@ fn probe(
                 output_channels: &source.output_channels,
             },
             source.blocks,
-            p.frames()[source.frame].bsi().acmod(),
             layout,
         )?;
     }

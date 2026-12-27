@@ -135,7 +135,7 @@ fn expansion_replaces_only_the_frame_body_and_explains_every_bit() {
         assert_eq!(&front.bit_allocation[..5], &[8, 6, 6, 3, 1]);
         assert_eq!(front.mantissa_bits, 60);
         let lfe = &block.channels[3];
-        assert!(!lfe.coupled && !lfe.dither);
+        assert!(lfe.coupling.is_none() && !lfe.dither);
         assert_eq!(lfe.spectrum.end_bin, 7);
     }
     assert!(output.samples.iter().all(|&x| x.abs() < 0.000002));

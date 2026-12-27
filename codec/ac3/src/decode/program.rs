@@ -3,12 +3,13 @@
 use bytes::{Buf, Bytes};
 use wire_codec::{
     ByteCursor, ByteReader, InspectOptions, InspectReport, StructSchema, WireDecodeWith,
-    WireInspect, WireInspectWith,
+    WireInspectWith,
 };
 
 use super::{
     BlockInfo, Channel, DecodedPcm, Decoder, Pending,
-    enhanced::{FrameScope, decode_frame},
+    enhanced::{decode_audio, frame_seed},
+    ordered,
 };
 use crate::{Ac3Error, Eac3Config, Eac3Frame, Eac3Packet, Eac3ProgramId, eac3::FrameAddress};
 
@@ -216,29 +217,33 @@ impl WireInspectWith<PacketRead<'_>> for DecodedPcm<Eac3Packet> {
         let selection = ctx.decoder.selection;
         let mut streams = Vec::new();
         let mut offset = 0;
-        let packet = Eac3Packet::read_with(c, |sub, address| {
-            let frame = if let Some(address) = address.filter(|&a| selection.includes(a)) {
+        let packet = Eac3Packet::read_with(c, |sub, slot| {
+            let seed = frame_seed(sub);
+            let frame = slot.read(sub, |b, address, kind, bsi, size| {
+                if !selection.includes(address) {
+                    return Ok(Eac3Frame::F.audio_blocks_and_fill);
+                }
                 let mut blocks = Vec::new();
-                let decoded = decode_frame(
-                    sub,
+                let (fill, samples) = decode_audio(
+                    b,
                     Pending {
                         decoder: ctx.decoder.stream(address),
                         blocks: ctx.frames.is_some().then_some(&mut blocks),
                         offset,
                     },
-                    FrameScope::Programme,
+                    kind,
+                    bsi,
+                    size,
+                    seed,
                 )?;
                 streams.push(DecodedStream {
-                    channels: decoded.channels,
-                    samples: decoded.samples,
+                    channels: ordered(bsi.acmod(), bsi.lfeon, bsi.chanmap),
+                    samples,
                     blocks,
                 });
-                decoded.header
-            } else {
-                let frame = Eac3Frame::decode_wire(sub)?;
-                frame.validate_crc()?;
-                frame
-            };
+                Ok(fill)
+            })?;
+            frame.validate_crc()?;
             offset += frame.frame_size() * 8;
             Ok(frame)
         })?;

@@ -1,16 +1,16 @@
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
 use super::{
-    BlockInfo, Channel, ChannelInfo, Decoder, Window,
+    BlockInfo, BlockOrigin, Channel, ChannelInfo, Decoder, Window,
     allocation::Allocation,
     coded_order,
     coupling::Coupling,
-    enhanced::unsupported_if_set,
     plan::FramePlan,
     spectrum::{Dither, Mantissas, Spectrum},
+    spx::Extension,
     transform::synthesize,
 };
-use crate::{Ac3Error, Eac3Feature, config::DecoderConfig};
+use crate::{Ac3Error, config::DecoderConfig};
 
 /// Single AC-3 audio block (audblk) carrying side information, exponents, bit allocation parameters, optional skip data, and quantized mantissas for 256 PCM samples per channel.
 #[derive(WireSchema)]
@@ -48,20 +48,6 @@ use crate::{Ac3Error, Eac3Feature, config::DecoderConfig};
     dynrng2,
     doc = "Eight-bit line-mode dynamic range gain word for programme 2 in 1+1 dual mono mode.",
     semantics = "6.7.2.2"
-)]
-#[wire_transient(
-    spxstre,
-    direct_only,
-    syntax = "Annex E.1.2.4",
-    semantics = "Annex E.1.3.3.1",
-    doc = "Signals a new spectral extension strategy for the block instead of reuse of the preceding strategy."
-)]
-#[wire_transient(
-    spxinu,
-    direct_only,
-    syntax = "Annex E.1.2.4",
-    semantics = "Annex E.1.3.3.2",
-    doc = "Indicates whether spectral extension is applied in this block."
 )]
 #[wire_scope(
     coupling,
@@ -157,6 +143,7 @@ pub(super) struct Blocks {
     channels: Vec<Spectrum>,
     full_band: usize,
     coupling: Coupling,
+    extension: Extension,
     dynamic_range: [Option<u8>; 2],
     rematrix: [bool; 4],
     allocation: Allocation,
@@ -170,7 +157,10 @@ impl Blocks {
             .enumerate()
             .collect();
         order.sort_unstable_by_key(|&(_, channel)| channel);
-        let channels = (0..order.len()).map(|_| Spectrum::new()).collect();
+        let channels = (0..order.len())
+            .map(|ch| Spectrum::new(plan.as_ref().and_then(|p| p.hybrid.channels[ch])))
+            .collect();
+        let coupling = Coupling::new(plan.as_ref().and_then(|p| p.hybrid.coupling));
         let full_band = order.len() - usize::from(config.lfeon);
         Self {
             config,
@@ -178,7 +168,8 @@ impl Blocks {
             order,
             channels,
             full_band,
-            coupling: Coupling::new(),
+            coupling,
+            extension: Extension::default(),
             dynamic_range: [None; 2],
             rematrix: [false; 4],
             allocation: Allocation::default(),
@@ -211,18 +202,34 @@ impl Blocks {
         if self.config.acmod == 0 && b.bit(f.dynrng2e)? {
             self.dynamic_range[1] = Some(b.u8_bits(f.dynrng2, 8)?);
         }
-        if plan.is_some() && (block == 0 || b.bit(f.spxstre)?) {
-            unsupported_if_set(b, f.spxinu, Eac3Feature::SpectralExtension)?;
+        if let Some(strategy) = strategy {
+            // cplstre is in the already parsed frame plan. A new SPX
+            // strategy must meet the retained coupling band exactly.
+            let retained_end =
+                (self.coupling.active() && !strategy.update_coupling).then_some(self.coupling.end);
+            self.extension
+                .read(b, block, self.full_band, retained_end)?;
         }
         let stereo = self.config.acmod == 2;
         b.scope(f.coupling, |b| {
-            self.coupling
-                .read(b, block, self.full_band, stereo, strategy)
+            self.coupling.read(
+                b,
+                block,
+                self.full_band,
+                stereo,
+                strategy,
+                self.extension.start(),
+            )
         })?;
         if stereo && ((plan.is_some() && block == 0) || update(b, block, f.rematstr, block == 0)?) {
             self.rematrix.fill(false);
+            let limit = if self.coupling.active() {
+                Some(self.coupling.start)
+            } else {
+                self.extension.start()
+            };
             for (band, &start) in REMATRIX[..4].iter().enumerate() {
-                if self.coupling.active && start >= self.coupling.start {
+                if limit.is_some_and(|end| start >= end) {
                     break;
                 }
                 self.rematrix[band] =
@@ -237,6 +244,7 @@ impl Blocks {
                 &mut self.channels,
                 self.full_band,
                 &mut self.coupling,
+                &self.extension,
                 strategy,
             )
         })?;
@@ -278,14 +286,13 @@ impl Blocks {
                 read_coupling = true;
             }
         }
-        if self.coupling.active {
+        if self.coupling.active() {
             self.coupling
-                .expand(&mut self.channels[..self.full_band], &mut self.noise);
+                .expand(block, &mut self.channels[..self.full_band], &mut self.noise);
         }
         if stereo {
             self.undo_rematrix();
         }
-
         Ok(())
     }
 
@@ -295,6 +302,13 @@ impl Blocks {
         pcm: &mut [f32],
         mut info: Option<&mut BlockInfo>,
     ) {
+        if let Some(plan) = &self.plan {
+            self.extension.expand(
+                &mut self.channels[..self.full_band],
+                &plan.spx_attenuation,
+                &mut self.noise,
+            );
+        }
         for (slot, &(ch, _)) in self.order.iter().enumerate() {
             let spectrum = &mut self.channels[ch];
             if decoder.drc {
@@ -318,40 +332,101 @@ impl Blocks {
         }
     }
 
+    pub(super) fn origin(&self, coded: std::ops::Range<usize>, frame_end: usize) -> BlockOrigin {
+        let mut dependencies = Vec::new();
+        if self.coupling.spectrum.hybrid.is_some()
+            || self.coupling.enhanced()
+            || self.channels.iter().any(|s| s.hybrid.is_some())
+        {
+            let rematrix = self.rematrix_ranges().iter().any(|range| !range.is_empty());
+            for &(ch, _) in &self.order {
+                let mut extra = Vec::new();
+                // The current coded block already owns its in-band payload.
+                // Later blocks also depend on the first block's vector data.
+                let mut include = |spectrum: &Spectrum| {
+                    if let Some(hybrid) = &spectrum.hybrid {
+                        extra.extend(
+                            hybrid
+                                .sources(frame_end)
+                                .into_iter()
+                                .filter(|bits| bits.end <= coded.start),
+                        );
+                    }
+                };
+                include(&self.channels[ch]);
+                if ch < 2 && rematrix {
+                    include(&self.channels[1 - ch]);
+                }
+                if self.coupling.includes(ch) {
+                    include(&self.coupling.spectrum);
+                    extra.extend(
+                        self.coupling
+                            .inherited(ch, frame_end)
+                            .into_iter()
+                            .filter(|r| r.end <= coded.start),
+                    );
+                }
+                extra.sort_unstable_by_key(|range| range.start);
+                dependencies.push(extra);
+            }
+        }
+        BlockOrigin {
+            coded,
+            dependencies,
+        }
+    }
+
     // Allocate the spectrum and window snapshots together, after parsing
     // all coded data. Synthesis then fills the two terms in output order.
     pub(super) fn info(
         &self,
-        start_bit: usize,
-        end_bit: usize,
-        previous: Option<std::ops::Range<usize>>,
+        current: &BlockOrigin,
+        previous: Option<&BlockOrigin>,
+        frame_end: usize,
     ) -> BlockInfo {
         let channels = self
             .order
             .iter()
-            .map(|&(ch, channel)| {
+            .enumerate()
+            .map(|(slot, &(ch, channel))| {
                 let spectrum = &self.channels[ch];
                 ChannelInfo {
                     channel,
+                    coding: if ch < self.full_band {
+                        super::ChannelCoding::FullBand
+                    } else {
+                        super::ChannelCoding::LowFrequency
+                    },
                     block_switch: spectrum.switch,
                     dither: spectrum.dither,
-                    coupled: self.coupling.includes(ch),
+                    coupling: self.coupling.channel(ch, frame_end),
                     gain_range: spectrum.gain_range,
-                    spectrum: spectrum.info(),
+                    spectrum: spectrum.info(frame_end),
+                    spectral_extension: self.plan.as_ref().and_then(|plan| {
+                        self.extension.info(
+                            ch,
+                            plan.spx_attenuation.get(ch).copied().flatten(),
+                            frame_end,
+                        )
+                    }),
                     window: Window {
                         current: Box::new([0.; 256]),
                         previous: Box::new([0.; 256]),
+                        current_dependencies: current.for_slot(slot),
+                        previous_dependencies: previous
+                            .map(|p| p.for_slot(slot))
+                            .unwrap_or_default(),
                     },
                 }
             })
             .collect();
         BlockInfo {
-            start_bit,
-            end_bit,
-            previous,
+            start_bit: current.coded.start,
+            end_bit: current.coded.end,
+            previous: previous.map(|p| p.coded.clone()),
             dynamic_range: self.dynamic_range,
             rematrix: self.rematrix_ranges().map(|bins| !bins.is_empty()),
-            coupling: self.coupling.info(),
+            coupling: self.coupling.info(frame_end),
             channels,
         }
     }
@@ -386,6 +461,32 @@ impl Blocks {
 }
 
 #[test]
+fn coding_follows_the_slot_through_dependent_speaker_reordering() {
+    use super::ChannelCoding::{FullBand, LowFrequency};
+    let config = DecoderConfig {
+        fscod: 0,
+        bsid: 16,
+        acmod: 2,
+        lfeon: true,
+        // Rear stereo + LFE. The last coded slot sorts before both surrounds.
+        chanmap: Some(crate::Eac3ChannelMap::try_new(0x0201, 3).unwrap()),
+    };
+    let blocks = Blocks::new(config, 1, None);
+    let info = blocks.info(&blocks.origin(0..1, 1), None, 1);
+    assert_eq!(
+        info.channels
+            .iter()
+            .map(|v| (v.channel, v.coding))
+            .collect::<Vec<_>>(),
+        [
+            (Channel::LowFrequency, LowFrequency),
+            (Channel::BackLeft, FullBand),
+            (Channel::BackRight, FullBand),
+        ]
+    );
+}
+
+#[test]
 fn reused_rematrix_flags_exclude_bands_above_the_current_coupling_boundary() {
     let config = DecoderConfig {
         fscod: 0,
@@ -403,7 +504,10 @@ fn reused_rematrix_flags_exclude_bands_above_the_current_coupling_boundary() {
     for (end, active) in [(first, false), (first + 1, true)] {
         blocks.channels[1].end = end;
         blocks.undo_rematrix();
-        assert_eq!(blocks.info(0, 1, None).rematrix[3], active);
+        assert_eq!(
+            blocks.info(&blocks.origin(0..1, 1), None, 1).rematrix[3],
+            active
+        );
         assert_eq!(
             blocks.channels[0].coefficients[first],
             if active { 3. } else { 2. }

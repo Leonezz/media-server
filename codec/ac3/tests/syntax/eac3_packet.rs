@@ -293,9 +293,9 @@ fn programme_ids_scope_dependent_sources_and_short_group_offsets() {
     assert!(matches!(
         packet.program(2.try_into().unwrap()),
         Err(Ac3Error::MissingProgram {
-            id: 2,
+            id,
             available: 2
-        })
+        }) if id.get() == 2
     ));
     assert_eq!(u8::from(Eac3ProgramId::try_from(7).unwrap()), 7);
     assert!(Eac3ProgramId::try_from(8).is_err());
@@ -332,14 +332,20 @@ fn rendering_rejects_conflicting_dependents_and_excess_speakers_without_losing_i
     assert_eq!(default.len(), 1);
     assert_eq!(default[0].frame, 1);
     assert_eq!(default[0].channel, Channel::FrontCenter);
+    let conflict = packet
+        .program(1.try_into().unwrap())
+        .unwrap()
+        .routes()
+        .unwrap_err();
     assert!(matches!(
-        packet.program(1.try_into().unwrap()).unwrap().routes(),
-        Err(Ac3Error::ConflictingChannel {
+        conflict,
+        Ac3Error::ConflictingChannel {
             first: 3,
             second: 4,
             channel: Channel::FrontCenter
-        })
+        }
     ));
+    assert!(conflict.to_string().ends_with("both supply C"));
 
     let mut wide = metadata_frame(0, 0, 3, 7, |_| {});
     for (i, bits) in [0x0400, 0x0200, 0x0040, 0x0020, 0x0010]
@@ -364,7 +370,10 @@ fn rendering_rejects_conflicting_dependents_and_excess_speakers_without_losing_i
     packet.validate_crc().unwrap();
     assert!(matches!(
         packet.program(Eac3ProgramId::PRIMARY).unwrap().routes(),
-        Err(Ac3Error::ProgramChannels { id: 0, max: 16 })
+        Err(Ac3Error::ProgramChannels {
+            id: Eac3ProgramId::PRIMARY,
+            max: 16
+        })
     ));
 }
 

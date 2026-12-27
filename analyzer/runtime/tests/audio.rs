@@ -1586,6 +1586,259 @@ fn eac3_replaced_speaker_excludes_the_original_blocks_even_after_seek() {
 }
 
 #[test]
+fn eac3_hybrid_windows_locate_the_first_block_even_after_pcm_only_preroll() {
+    use analyzer_playback::{AudioChannels, AudioOrigin};
+    // One independent mono frame. The six-block vectors are coded only in
+    // block 0. The other five blocks each contain four control bits.
+    const FRAME: [u8; 80] = [
+        0x0b, 0x77, 0x00, 0x27, 0x32, 0x87, 0xc1, 0x08, 0x00, 0x09, 0x10, 0x00, 0x4b, 0xe7, 0xcf,
+        0x9f, 0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f,
+        0x3e, 0x7c, 0xf9, 0xf0, 0x00, 0x33, 0x25, 0x8f, 0x95, 0x71, 0xbf, 0x04, 0x87, 0x53, 0x61,
+        0x3b, 0x67, 0x9f, 0x11, 0x50, 0xb7, 0x46, 0x75, 0x43, 0xc6, 0x75, 0x43, 0xc6, 0x75, 0x47,
+        0x27, 0x27, 0x27, 0x27, 0x27, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xe9, 0xa2,
+    ];
+    let session = Inputs::from_bytes("hybrid.eac3", FRAME.repeat(3).into(), None).unwrap();
+    let mut cursor = playback().audio();
+    let id = FrameId(1);
+    let analysis = cursor.decode_audio(&session, id).unwrap().analysis();
+    let probe = analysis.probe.as_ref().unwrap();
+    let at = |frame_id, bits| AudioOrigin { frame_id, bits };
+    let selection = at(id, 716..717);
+    let payload = at(id, 912..1165);
+    let last = probe
+        .regions
+        .iter()
+        .find(|r| {
+            r.channels == AudioChannels::Output(0)
+                && r.samples.contains(&1312)
+                && r.series.iter().any(|s| s.unit == "HEBAP")
+        })
+        .unwrap();
+    assert_eq!(last.sources, [selection.clone(), payload.clone()]);
+    let allocation = last.series.iter().find(|s| s.unit == "HEBAP").unwrap();
+    assert_eq!(
+        allocation.values,
+        [[4.; 28].as_slice(), &[2.; 21], &[1.; 24]].concat()
+    );
+    let first = &probe.windows[0];
+    assert_eq!(
+        first.current.sources.as_ref(),
+        [selection.clone(), at(id, 728..1165)]
+    );
+    assert_eq!(
+        first.previous.as_ref().unwrap().sources.as_ref(),
+        [
+            at(FrameId(0), 76..77),
+            at(FrameId(0), 272..525),
+            at(FrameId(0), 541..545)
+        ]
+    );
+    let page = analysis.region_page(Some(0), Some(1312), 0, 16);
+    let window = page.window.unwrap();
+    assert_eq!(window.first_sample, 1280);
+    assert_eq!(
+        window.current.sources.as_ref(),
+        [selection.clone(), payload.clone(), at(id, 1181..1185)]
+    );
+    let previous = window.previous.unwrap();
+    assert_eq!(
+        previous.sources.as_ref(),
+        [selection, payload, at(id, 1177..1181)]
+    );
+    // The page checks the sum against the native PCM before publishing a
+    // window. Also check it against AudioToolbox's aligned 16-bit sample.
+    let measured = window.current.value + previous.value;
+    assert!((measured - 328. / 32768.).abs() < 0.000021);
+    let cold = cursor
+        .decode_audio(&session, FrameId(0))
+        .unwrap()
+        .analysis();
+    assert!(cold.probe.unwrap().windows[0].previous.is_none());
+    assert_eq!(
+        cursor
+            .decode_audio(&session, id)
+            .unwrap()
+            .analysis()
+            .probe
+            .as_ref()
+            .unwrap()
+            .windows,
+        probe.windows
+    );
+}
+
+#[test]
+fn eac3_enhanced_coupling_routes_reused_gains_to_their_own_output() {
+    use analyzer_playback::{AudioChannels, AudioOrigin, AudioSharing};
+    // The right channel updates its amplitudes in block 2, the left in
+    // block 4. All six blocks share a 13..73 coupling strategy.
+    const FRAME: [u8; 80] = [
+        0x0b, 0x77, 0x00, 0x27, 0x34, 0x87, 0xc2, 0x1f, 0xa0, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x55, 0x3e, 0x99, 0xf2, 0xe1, 0x5d, 0x7c, 0x89, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x4f, 0x9f, 0x3e, 0x7c, 0xf9, 0x1f, 0x08, 0xf8, 0xcb, 0x70, 0x00,
+        0x00, 0x00, 0x00, 0xa3, 0x6d, 0x80, 0xaa, 0x78, 0x00, 0x00, 0x00, 0x02, 0xc8, 0xdb, 0x60,
+        0x2a, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x97, 0x0a,
+    ];
+    let session = Inputs::from_bytes("gains.eac3", FRAME.repeat(3).into(), None).unwrap();
+    let mut cursor = playback().audio();
+    let id = FrameId(1);
+    let analysis = cursor.decode_audio(&session, id).unwrap().analysis();
+    let probe = analysis.probe.as_ref().unwrap();
+    let origin = |frame_id, bits| AudioOrigin { frame_id, bits };
+    let shared = AudioChannels::routed([0, 1], AudioSharing::Coupling);
+    for (output, words, code, scale) in [(0, 455..490, 12., 0.125), (1, 386..421, 17., 27. / 512.)]
+    {
+        let page = analysis.region_page(Some(output), Some(1312), 0, 16);
+        assert!(page.next_cursor.is_none());
+        let regions: Vec<_> = page.indices.iter().map(|&i| &probe.regions[i]).collect();
+        assert!(regions.iter().any(|r| {
+            r.channels == shared
+                && r.series
+                    .iter()
+                    .any(|s| s.unit == "bin" && s.values == [19., 25., 31., 37., 49., 61., 73.])
+        }));
+        let selected: Vec<_> = regions
+            .into_iter()
+            .filter(|r| r.series.iter().any(|s| s.unit == "ecplamp"))
+            .collect();
+        let [region] = selected.as_slice() else {
+            panic!("expected exactly one set of coupling amplitudes")
+        };
+        assert_eq!(region.channels, AudioChannels::Output(output));
+        assert_eq!(region.series[0].values[0], code);
+        assert_eq!(region.series[1].values[0], scale);
+        assert_eq!(
+            region.sources,
+            [
+                origin(id, 775..785),
+                origin(id, 640 + words.start..640 + words.end)
+            ]
+        );
+        let window = page.window.unwrap();
+        assert_eq!(&window.current.sources[..2], region.sources);
+        assert_eq!(window.current.sources[2], origin(id, 1140..1158));
+        let first = analysis
+            .region_page(Some(output), Some(0), 0, 16)
+            .window
+            .unwrap();
+        assert_eq!(
+            first.previous.unwrap().sources.as_ref(),
+            [
+                origin(FrameId(0), 135..145),
+                origin(FrameId(0), words),
+                origin(FrameId(0), 500..518)
+            ]
+        );
+    }
+}
+
+#[test]
+fn eac3_spectral_and_shared_controls_follow_coded_slots_and_final_outputs() {
+    use analyzer_playback::{AudioChannels, AudioSharing};
+    // Independently packed six-block frames, all-zero SNR. The first block
+    // signals SPX for each full-bandwidth slot. Every later block reuses it.
+    const PRIMARY: [u8; 64] = [
+        0x0b, 0x77, 0x00, 0x1f, 0x32, 0x87, 0xc2, 0x1f, 0xb0, 0x00, 0x00, 0x00, 0x40, 0x1f, 0x10,
+        0x45, 0x2c, 0x7c, 0xf9, 0xf3, 0xe3, 0x2d, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xdf, 0x40,
+    ];
+    const REAR: [u8; 64] = [
+        0x0b, 0x77, 0x40, 0x1f, 0x35, 0x87, 0xd0, 0x20, 0x11, 0x0f, 0xc0, 0x78, 0x00, 0x00, 0x40,
+        0x00, 0x01, 0xc0, 0x1f, 0x10, 0x45, 0x2f, 0x88, 0x22, 0x95, 0xc7, 0xcf, 0x9f, 0x3e, 0x31,
+        0xf3, 0xe7, 0xcf, 0x8c, 0x7c, 0xfb, 0x2d, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x9e, 0x15,
+    ];
+    const STEREO_LFE: [u8; 64] = [
+        0x0b, 0x77, 0x00, 0x1f, 0x35, 0x87, 0xc2, 0x1f, 0x80, 0xf0, 0x00, 0x00, 0x80, 0x00, 0x00,
+        0x00, 0xe0, 0x0f, 0x88, 0x22, 0x97, 0xc4, 0x11, 0x4a, 0xe3, 0xe7, 0xcf, 0x9f, 0x18, 0xf9,
+        0xf3, 0xe7, 0xc6, 0x3e, 0x7d, 0x96, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x5f, 0xa0,
+    ];
+    const REPLACE: [u8; 64] = [
+        0x0b, 0x77, 0x40, 0x1f, 0x34, 0x87, 0xda, 0x00, 0x01, 0x0f, 0xc0, 0x78, 0x00, 0x00, 0x00,
+        0x00, 0x2c, 0x00, 0x31, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x31, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e,
+        0x32, 0xdc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xb8, 0x4b,
+    ];
+    let decode = |independent: &[u8], dependent: &[u8]| {
+        let data = [independent, dependent].concat().repeat(3);
+        let session = Inputs::from_bytes("spx.eac3", data.into(), None).unwrap();
+        let mut cursor = playback().audio();
+        cursor.select_program(Some(AudioProgram::Complete(0)));
+        cursor
+            .decode_audio(&session, FrameId(1))
+            .unwrap()
+            .analysis()
+    };
+    // Dependent acmod 2 with an LFE slot and chanmap 0x0201. The rear
+    // pair comes after LFE in PCM order and before it in bitstream order.
+    let audio = decode(&PRIMARY, &REAR);
+    let probe = audio.probe.as_ref().unwrap();
+    let selected = |channel| {
+        audio
+            .region_page(Some(channel), Some(770), 0, 64)
+            .indices
+            .into_iter()
+            .map(|i| &probe.regions[i])
+            .collect::<Vec<_>>()
+    };
+    let rematrix = AudioChannels::routed([2, 3], AudioSharing::Rematrix);
+    let center = selected(0);
+    let spx = center
+        .iter()
+        .find(|r| r.label.ends_with("Spectral extension"))
+        .unwrap();
+    assert_eq!(spx.channels, AudioChannels::Output(0));
+    assert_eq!(spx.series[0].values, [49., 61., 73.]);
+    assert_eq!(spx.series[2].values, [1., 1.25, 1.5]);
+    assert_eq!(spx.series[3].values, [0.; 3]);
+    assert_eq!(
+        spx.sources
+            .iter()
+            .map(|s| (s.frame_id, s.bits.clone()))
+            .collect::<Vec<_>>(),
+        [(FrameId(1), 1122..1131), (FrameId(1), 1131..1156)]
+    );
+    assert!(
+        selected(1)
+            .iter()
+            .all(|r| !r.label.ends_with("Spectral extension") && !r.label.ends_with("Rematrix"))
+    );
+    for ch in [2, 3] {
+        let regions = selected(ch);
+        assert!(regions.iter().any(|r| r.channels == rematrix));
+        let extension = regions
+            .iter()
+            .find(|r| r.label.ends_with("Spectral extension"))
+            .unwrap();
+        assert_eq!(extension.channels, AudioChannels::Output(ch));
+        assert!(
+            extension
+                .sources
+                .iter()
+                .all(|src| src.bits.start >= 1536 && src.bits.end < 1837)
+        );
+    }
+    // Only LFE survives from the independent frame after both front
+    // channels are replaced. No shared controls should escape unassigned.
+    let replaced = decode(&STEREO_LFE, &REPLACE);
+    let all = &replaced.probe.as_ref().unwrap().regions;
+    assert!(all.iter().all(|r| r.channels != AudioChannels::Unmapped));
+    assert!(all.iter().all(|r| !r.label.ends_with("Spectral extension")));
+    assert_eq!(
+        all.iter().filter(|r| r.label.ends_with("Rematrix")).count(),
+        6
+    );
+}
+
+#[test]
 fn eac3_missing_programme_is_a_gap_not_a_fallback_or_a_failed_restart() {
     const PACKET: usize = 1152;
     const FIRST_PROGRAMME: usize = 512;

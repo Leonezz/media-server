@@ -18,7 +18,10 @@ use analyzer_playback::{
 };
 use codec_ac3::{
     Ac3Config, Channel,
-    decode::{BlockInfo, Decoder, Eac3Decoder, Eac3FrameBlocks, Eac3Selection, SpectrumInfo},
+    decode::{
+        BlockInfo, ChannelCoding, ChannelCoupling, Decoder, Eac3Decoder, Eac3FrameBlocks,
+        Eac3Selection, EnhancedCouplingInfo, GaqMode, SpectralExtensionInfo, SpectrumInfo,
+    },
 };
 use codec_common::audio::AudioConfig;
 use wire_codec::{InspectFocus, WireDecode};
@@ -179,11 +182,12 @@ fn declaration(access: &Access<'_>, actual: Ac3Config) -> Result<Option<Ac3Confi
 }
 
 fn spectrum(
+    access: &Access<'_>,
     channels: AudioChannels,
     label: String,
     samples: Range<usize>,
     spec: &SpectrumInfo,
-) -> AudioRegion {
+) -> Result<AudioRegion, AudioIssue> {
     let strategy = match spec.exponent_strategy {
         0 => "Reuse",
         1 => "D15",
@@ -191,7 +195,7 @@ fn spectrum(
         3 => "D45",
         _ => "Unknown",
     };
-    AudioRegion {
+    let mut region = AudioRegion {
         channels,
         label,
         samples,
@@ -221,11 +225,133 @@ fn spectrum(
                 axis: "Bin",
                 first_index: usize::from(spec.start_bin),
                 label: "Bit allocation".into(),
-                unit: "BAP",
+                unit: if spec.adaptive_hybrid.is_some() {
+                    "HEBAP"
+                } else {
+                    "BAP"
+                },
                 values: spec.bit_allocation.iter().map(|&v| f32::from(v)).collect(),
             },
         ],
+    };
+    if let Some(aht) = &spec.adaptive_hybrid {
+        let mode = match aht.mode {
+            GaqMode::Off => "Off",
+            GaqMode::OneOrTwo => "1 or 2",
+            GaqMode::OneOrFour => "1 or 4",
+            GaqMode::Grouped => "Grouped 1, 2 or 4",
+        };
+        region.fields.extend([
+            ("Adaptive hybrid transform", "6 blocks".into()),
+            (
+                "AHT payload",
+                format!("{} bits in block 0", aht.payload.len()),
+            ),
+            ("GAQ mode", mode.into()),
+        ]);
+        region
+            .sources
+            .extend(access.origins(aht.selection.clone())?);
+        region.sources.extend(access.origins(aht.payload.clone())?);
+        if aht.gains.iter().any(Option::is_some) {
+            region.series.push(AudioSeries {
+                axis: "Bin",
+                first_index: usize::from(spec.start_bin),
+                label: "GAQ gain (unity outside active bins)".into(),
+                unit: "×",
+                values: aht
+                    .gains
+                    .iter()
+                    .map(|g| g.map_or(1., |v| f32::from(v.factor())))
+                    .collect(),
+            });
+        }
     }
+    Ok(region)
+}
+
+fn enhanced_coupling(
+    access: &Access<'_>,
+    output: usize,
+    samples: Range<usize>,
+    label: String,
+    coordinates: EnhancedCouplingInfo,
+) -> Result<AudioRegion, AudioIssue> {
+    let mut sources = Vec::new();
+    for bits in coordinates.sources {
+        sources.extend(access.origins(bits)?);
+    }
+    let series = |label: &str, unit, values| AudioSeries {
+        axis: "Band",
+        first_index: 0,
+        label: label.into(),
+        unit,
+        values,
+    };
+    Ok(AudioRegion {
+        channels: AudioChannels::Output(output),
+        label,
+        samples,
+        fields: vec![("Coupling", "Enhanced".into())],
+        sources,
+        series: vec![
+            series(
+                "Amplitude code",
+                "ecplamp",
+                coordinates
+                    .amplitudes
+                    .iter()
+                    .map(|v| f32::from(v.code()))
+                    .collect(),
+            ),
+            series(
+                "Linear gain",
+                "×",
+                coordinates.amplitudes.iter().map(|v| v.gain()).collect(),
+            ),
+        ],
+    })
+}
+
+fn spectral_extension(
+    access: &Access<'_>,
+    output: usize,
+    samples: Range<usize>,
+    label: String,
+    extension: SpectralExtensionInfo,
+) -> Result<AudioRegion, AudioIssue> {
+    let mut sources = Vec::new();
+    for bits in extension.sources {
+        sources.extend(access.origins(bits)?);
+    }
+    let mut fields = vec![
+        ("Copy start bin", extension.copy_start.to_string()),
+        ("Blend code", extension.blend_code.to_string()),
+        ("Master coordinate", extension.master_code.to_string()),
+    ];
+    if let Some(code) = extension.attenuation_code {
+        fields.push(("Attenuation code", code.to_string()));
+    }
+    let series = |label: &str, unit, project: fn(&codec_ac3::decode::SpxBand) -> f32| AudioSeries {
+        axis: "SPX band",
+        first_index: 0,
+        label: label.into(),
+        unit,
+        values: extension.bands.iter().map(project).collect(),
+    };
+    Ok(AudioRegion {
+        channels: AudioChannels::Output(output),
+        label,
+        samples,
+        fields,
+        sources,
+        series: vec![
+            series("First bin", "bin", |b| f32::from(b.bins.start)),
+            series("Exclusive end", "bin", |b| f32::from(b.bins.end)),
+            series("Gain", "×", |b| b.gain),
+            series("Noise energy fraction", "ratio", |b| b.noise_fraction),
+        ],
+    })
 }
 
 fn flags(flags: &[bool]) -> String {
@@ -269,14 +395,7 @@ fn probe(
         }
     }
     let mut evidence = BlockEvidence::default();
-    append_blocks(
-        &mut evidence,
-        access,
-        BlockSource::Standard,
-        blocks,
-        cfg.acmod(),
-        layout,
-    )?;
+    append_blocks(&mut evidence, access, BlockSource::Standard, blocks, layout)?;
     Ok(AudioProbe {
         truncated: false,
         synthesis: Some(AudioSynthesis {
@@ -313,6 +432,17 @@ impl BlockSource<'_> {
         }
     }
 
+    /// Shared tools only describe coded channels which still have an
+    /// output after programme selection and dependent replacements.
+    fn participants(
+        self,
+        slots: impl Iterator<Item = usize>,
+        sharing: AudioSharing,
+    ) -> Option<AudioChannels> {
+        let channels = AudioChannels::routed(slots.filter_map(|i| self.output(i)), sharing);
+        (channels != AudioChannels::Unmapped).then_some(channels)
+    }
+
     fn header(self, layout: &ChannelLayout) -> AudioChannels {
         match self {
             Self::Enhanced {
@@ -332,23 +462,22 @@ struct BlockEvidence {
     windows: Vec<AudioWindow<AudioWindowValues>>,
 }
 
-// The decoder decides whether a tail survived reset or a remapping. Only
-// the first temporal block may refer to a different physical access unit.
-fn previous_sources(
+// The same block can feed multiple outputs. Keep the common origin
+// shared unless the transform also depends on other physical intervals.
+fn window_sources(
     access: &Access<'_>,
-    idx: usize,
-    bits: Option<Range<usize>>,
-) -> Result<Option<Arc<[AudioOrigin]>>, AudioIssue> {
-    let Some(bits) = bits else { return Ok(None) };
-    let origins = if idx == 0 {
-        access
-            .prior(1)?
-            .ok_or(AudioIssue::InvalidUnit)?
-            .origins(bits)?
-    } else {
-        access.origins(bits)?
-    };
-    Ok(Some(origins.into()))
+    block: &Arc<[AudioOrigin]>,
+    dependencies: Vec<Range<usize>>,
+) -> Result<Arc<[AudioOrigin]>, AudioIssue> {
+    if dependencies.is_empty() {
+        return Ok(block.clone());
+    }
+    let mut sources = Vec::new();
+    for bits in dependencies {
+        sources.extend(access.origins(bits)?);
+    }
+    sources.extend_from_slice(block);
+    Ok(sources.into())
 }
 
 fn append_blocks(
@@ -356,7 +485,6 @@ fn append_blocks(
     access: &Access<'_>,
     source: BlockSource<'_>,
     blocks: impl IntoIterator<Item = BlockInfo>,
-    acmod: u8,
     layout: &ChannelLayout,
 ) -> Result<(), AudioIssue> {
     let regions = &mut evidence.regions;
@@ -399,13 +527,18 @@ fn append_blocks(
             sources: access.origins(block.start_bit..block.end_bit)?,
             series: vec![],
         });
-        if acmod == 2 && block.rematrix.iter().any(|&enabled| enabled) {
-            // The LFE (if present) is never part of the stereo pair.
+        if block.rematrix.iter().any(|&enabled| enabled)
+            && let Some(channels) = source.participants(
+                block
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, ch)| (ch.coding == ChannelCoding::FullBand).then_some(i)),
+                AudioSharing::Rematrix,
+            )
+        {
             regions.push(AudioRegion {
-                channels: AudioChannels::routed(
-                    (0..2).filter_map(|index| source.output(index)),
-                    AudioSharing::Rematrix,
-                ),
+                channels,
                 label: format!("Block {idx} · Rematrix"),
                 samples: samples.clone(),
                 fields: vec![("Rematrix bands", flags(&block.rematrix))],
@@ -413,21 +546,23 @@ fn append_blocks(
                 series: Vec::new(),
             });
         }
-        if let Some(shared) = &block.coupling {
+        if let Some(shared) = &block.coupling
+            && let Some(channels) = source.participants(
+                block
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, ch)| ch.coupling.is_some().then_some(i)),
+                AudioSharing::Coupling,
+            )
+        {
             let mut region = spectrum(
-                AudioChannels::routed(
-                    block
-                        .channels
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, ch)| ch.coupled)
-                        .filter_map(|(i, _)| source.output(i)),
-                    AudioSharing::Coupling,
-                ),
+                access,
+                channels,
                 format!("Block {idx} · Coupling"),
                 samples.clone(),
                 &shared.spectrum,
-            );
+            )?;
             region.series.push(AudioSeries {
                 axis: "Band",
                 first_index: 0,
@@ -443,7 +578,18 @@ fn append_blocks(
             regions.push(region);
         }
         let current: Arc<[AudioOrigin]> = Arc::from(regions[start].sources.as_slice());
-        let previous = previous_sources(access, idx, block.previous)?;
+        // Only the first temporal block can reference another packet.
+        // Read the predecessor once, including all its channel dependencies.
+        let prior = if idx == 0 && block.previous.is_some() {
+            Some(access.prior(1)?.ok_or(AudioIssue::InvalidUnit)?)
+        } else {
+            None
+        };
+        let history = prior.as_ref().unwrap_or(access);
+        let previous = block
+            .previous
+            .map(|bits| history.origins(bits).map(Arc::<[AudioOrigin]>::from))
+            .transpose()?;
         for (index, channel) in block.channels.into_iter().enumerate() {
             let Some(output) = source.output(index) else {
                 continue;
@@ -453,23 +599,29 @@ fn append_blocks(
                 first_sample: samples.start,
                 current: AudioTerm {
                     value: AudioWindowValues::F32(channel.window.current),
-                    sources: current.clone(),
+                    sources: window_sources(access, &current, channel.window.current_dependencies)?,
                 },
-                previous: previous.as_ref().map(|sources| AudioTerm {
-                    value: AudioWindowValues::F32(channel.window.previous),
-                    sources: sources.clone(),
-                }),
+                previous: if let Some(sources) = &previous {
+                    Some(AudioTerm {
+                        value: AudioWindowValues::F32(channel.window.previous),
+                        sources: window_sources(
+                            history,
+                            sources,
+                            channel.window.previous_dependencies,
+                        )?,
+                    })
+                } else {
+                    None
+                },
             });
             let mut region = spectrum(
+                access,
                 AudioChannels::Output(output),
                 format!("Block {idx} · {}", layout.label(output)),
                 samples.clone(),
                 &channel.spectrum,
-            );
-            if !matches!(
-                channel.channel,
-                Channel::LowFrequency | Channel::LowFrequency2
-            ) {
+            )?;
+            if channel.coding == ChannelCoding::FullBand {
                 region.fields.extend([
                     (
                         "Transform",
@@ -481,11 +633,32 @@ fn append_blocks(
                         .into(),
                     ),
                     ("Dither", u8::from(channel.dither).to_string()),
-                    ("Coupled", u8::from(channel.coupled).to_string()),
+                    ("Coupled", u8::from(channel.coupling.is_some()).to_string()),
                     ("Gain range", channel.gain_range.to_string()),
                 ]);
             }
             regions.push(region);
+            if let Some(ChannelCoupling::Enhanced(coordinates)) = channel.coupling {
+                regions.push(enhanced_coupling(
+                    access,
+                    output,
+                    samples.clone(),
+                    format!("Block {idx} · {} · Enhanced coupling", layout.label(output)),
+                    coordinates,
+                )?);
+            }
+            if let Some(extension) = channel.spectral_extension {
+                regions.push(spectral_extension(
+                    access,
+                    output,
+                    samples.clone(),
+                    format!(
+                        "Block {idx} · {} · Spectral extension",
+                        layout.label(output)
+                    ),
+                    extension,
+                )?);
+            }
         }
         if let BlockSource::Enhanced { frame, .. } = source {
             // The coded block is the evidence boundary, including any
@@ -494,7 +667,10 @@ fn append_blocks(
             head[0].fields.push(("Sync frame", frame.to_string()));
             for region in spectra {
                 region.fields.push(("Sync frame", frame.to_string()));
-                region.sources.clone_from(&head[0].sources);
+                // SPX, AHT and enhanced coupling may reference earlier syntax.
+                if region.sources.is_empty() {
+                    region.sources.clone_from(&head[0].sources);
+                }
             }
         }
     }

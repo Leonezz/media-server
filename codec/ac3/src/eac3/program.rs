@@ -46,6 +46,10 @@ pub(crate) struct FrameAddress {
 }
 
 impl FrameAddress {
+    pub(super) fn is_primary(self) -> bool {
+        self.program == Eac3ProgramId::PRIMARY && self.dependent.is_none()
+    }
+
     pub(super) fn resolve(kind: Eac3StreamType, id: u8, independent_count: u8) -> Option<Self> {
         Some(match kind {
             Eac3StreamType::Dependent => Self {
@@ -105,7 +109,7 @@ impl Eac3Packet {
         self.programs()
             .nth(usize::from(id.get()))
             .ok_or(Ac3Error::MissingProgram {
-                id: id.get(),
+                id,
                 available: self.independent_substreams(),
             })
     }
@@ -177,7 +181,7 @@ impl<'a> Eac3Program<'a> {
                 } else {
                     if routes.len() == MAX_CHANNELS {
                         return Err(Ac3Error::ProgramChannels {
-                            id: self.id().get(),
+                            id: self.id(),
                             max: MAX_CHANNELS,
                         });
                     }

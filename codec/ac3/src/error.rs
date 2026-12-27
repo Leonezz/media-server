@@ -10,9 +10,6 @@ pub enum Eac3Feature {
     DependentSubstream,
     AdditionalService,
     TransientProcessing,
-    AdaptiveHybridTransform,
-    SpectralExtension,
-    EnhancedCoupling,
 }
 
 #[derive(Debug, Error)]
@@ -43,16 +40,22 @@ pub enum Ac3Error {
     ChannelMap { map: u16, actual: u8, expected: u8 },
     #[error("Enhanced AC-3 programme ID {id} exceeds {max}")]
     ProgramId { id: u8, max: u8 },
-    #[error("Enhanced AC-3 programme {id} is absent ({available} available)")]
-    MissingProgram { id: u8, available: u8 },
-    #[error("Enhanced AC-3 dependent frames {first} and {second} both supply {channel:?}")]
+    #[error("Enhanced AC-3 programme {} is absent ({available} available)", .id.get())]
+    MissingProgram {
+        id: crate::Eac3ProgramId,
+        available: u8,
+    },
+    #[error("Enhanced AC-3 dependent frames {first} and {second} both supply {}", .channel.symbol())]
     ConflictingChannel {
         first: usize,
         second: usize,
         channel: crate::Channel,
     },
-    #[error("Enhanced AC-3 programme {id} exceeds {max} output channels")]
-    ProgramChannels { id: u8, max: usize },
+    #[error("Enhanced AC-3 programme {} exceeds {max} output channels", .id.get())]
+    ProgramChannels {
+        id: crate::Eac3ProgramId,
+        max: usize,
+    },
     #[error("Enhanced AC-3 frame {frame}: {field} is {actual}, expected {expected}")]
     Packet {
         frame: usize,
@@ -90,9 +93,6 @@ impl Diagnostic for Ac3Error {
                     Eac3Feature::DependentSubstream => "dependent_substream",
                     Eac3Feature::AdditionalService => "additional_service",
                     Eac3Feature::TransientProcessing => "transient_processing",
-                    Eac3Feature::AdaptiveHybridTransform => "adaptive_hybrid_transform",
-                    Eac3Feature::SpectralExtension => "spectral_extension",
-                    Eac3Feature::EnhancedCoupling => "enhanced_coupling",
                 };
                 reason!("eac3.unsupported_tool", feature)
             }
@@ -111,7 +111,7 @@ impl Diagnostic for Ac3Error {
             } => reason!("eac3.channel_map", map, actual, expected),
             Self::ProgramId { id, max } => reason!("eac3.program_id", id, max),
             Self::MissingProgram { id, available } => {
-                reason!("eac3.missing_program", id, available)
+                reason!("eac3.missing_program", id = id.get(), available)
             }
             Self::ConflictingChannel {
                 first,
@@ -123,7 +123,9 @@ impl Diagnostic for Ac3Error {
                 second,
                 speaker = channel.symbol()
             ),
-            Self::ProgramChannels { id, max } => reason!("eac3.program_channels", id, max),
+            Self::ProgramChannels { id, max } => {
+                reason!("eac3.program_channels", id = id.get(), max)
+            }
             Self::Packet {
                 frame,
                 field,
