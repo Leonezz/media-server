@@ -287,34 +287,14 @@ impl Av2ColorDescription {
         })
     }
 
-    fn read_idc<B: BitCursor>(b: &mut B) -> Av2CodecResult<Av2ColorDescriptionIdc> {
-        // §4.11.10: no terminator in 32 attempts is invalid, even if a
-        // following byte contains a zero. All parts belong to this one idc.
-        const MAX_PREFIX: u32 = 32;
-        const REMAINDER_BITS: u32 = 2;
+    pub(crate) fn read_idc<B: BitCursor>(b: &mut B) -> Av2CodecResult<Av2ColorDescriptionIdc> {
         let f = Self::F;
-        for q in 0..MAX_PREFIX {
-            let more = b.scope_indexed(f.prefix, q, |b| {
-                b.try_map_bit(f.rg_bit, |more| {
-                    if more && q + 1 == MAX_PREFIX {
-                        return Err(Av2CodecError::invalid(
-                            "ci_color_description_idc quotient",
-                            MAX_PREFIX,
-                        ));
-                    }
-                    Ok(more)
-                })
-            })?;
-            if !more {
-                let low = b.u8_bits(f.remainder, REMAINDER_BITS)?;
-                let idc = Av2ColorDescriptionIdc::try_from(((q as u8) << REMAINDER_BITS) | low)?;
-                b.computed(f.value, || {
-                    (SyntaxValue::UInt(idc.as_u8().into()), idc.inspect_label())
-                });
-                return Ok(idc);
-            }
-        }
-        unreachable!("the last prefix bit must terminate rg(2)")
+        let value = crate::codes::rice_golomb::<2>(b, f.prefix, f.rg_bit, f.remainder)?;
+        let idc = Av2ColorDescriptionIdc::try_from(value as u8)?;
+        b.computed(f.value, || {
+            (SyntaxValue::UInt(value.into()), idc.inspect_label())
+        });
+        Ok(idc)
     }
 
     /// Reserved selectors have no assigned triplet. Preserve their syntax

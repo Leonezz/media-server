@@ -7,12 +7,45 @@ use super::{
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     frame::{
-        Av2ContinuationContext, Av2FrameContext, Av2FrameInfo, Av2ReferenceState, Av2TileGroup,
-        leading, same_layer,
+        Av2ContinuationContext, Av2FrameContext, Av2FrameInfo, Av2ReferenceState,
+        Av2RestorationType, Av2TileGroup, leading, same_layer,
     },
     obu::{Av2ObuHeader, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
+    ops::{Av2OperatingPointContext, Av2OperatingPointSource},
+    seq::Av2TileGeometry,
 };
 use wire_codec::{ByteReader, WireInspectWith};
+
+fn operating_point_error(source: Av2OperatingPointSource) -> Av2CodecError {
+    Problem::OperatingPoint {
+        id: source.set.ops_id,
+        index: source.op_index,
+    }
+    .at(source.set.offset)
+}
+
+// Annex A.4 reserves an extra reconstruction buffer for a qualifying
+// DecodeCount == 2 picture. An isolated single-layer CLK is exempt.
+fn reserve_intermediate(info: &Av2FrameInfo, kind: Kind, max_mlayer_id: u8) -> bool {
+    if (kind == Kind::ClosedLoopKey && max_mlayer_id == 0)
+        || !info.intra.as_ref().is_some_and(|i| i.allow_global_intrabc)
+    {
+        return false;
+    }
+    info.tools.as_ref().is_some_and(|t| {
+        t.deblocking
+            .as_ref()
+            .is_some_and(|d| d.apply_deblocking_filter[0] || d.apply_deblocking_filter[1])
+            || t.gdf.is_some()
+            || t.cdef.is_some()
+            || t.ccso.is_some()
+            || t.restoration.as_ref().is_some_and(|r| {
+                r.planes
+                    .iter()
+                    .any(|p| p.restoration_type != Av2RestorationType::None)
+            })
+    })
+}
 
 fn read_info(
     record: &Av2LocatedObu,
@@ -60,8 +93,9 @@ enum PrefixOrder {
 struct Prefix {
     layer: Option<Av2ObuHeader>,
     content: Option<usize>,
+    grain_updates: u8,
     order: PrefixOrder,
-    timing: bool,
+    timings: Vec<super::Av2RemovalTimeBinding>,
 }
 
 impl Prefix {
@@ -74,14 +108,8 @@ impl Prefix {
                 PrefixOrder::Content
             }
             Kind::MultiFrameHeader => PrefixOrder::MultiFrame,
-            Kind::BufferRemovalTiming => {
-                if self.timing {
-                    return Err(Problem::ObuOrder);
-                }
-                self.timing = true;
-                PrefixOrder::Other
-            }
-            Kind::QuantizationMatrix
+            Kind::BufferRemovalTiming
+            | Kind::QuantizationMatrix
             | Kind::FilmGrain
             | Kind::MetadataShort
             | Kind::MetadataGroup => PrefixOrder::Other,
@@ -97,11 +125,67 @@ impl Prefix {
 }
 
 impl Av2CodedFrame {
+    // The actual picture may be smaller than the sequence maximum. Resolve
+    // the grid once, then apply all applicable Annex A.4 declarations.
+    fn validate_levels(
+        &self,
+        coded: Option<(u32, u32)>,
+        points: &Av2OperatingPointContext,
+        offset: usize,
+    ) -> Av2CodecResult<()> {
+        let seq = self.config.syntax();
+        let kind = self.header.obu_type;
+        let tiles = match (&self.info.tile_info, coded) {
+            (Some(t), Some(size)) => {
+                let intra = matches!(kind, Kind::ClosedLoopKey | Kind::OpenLoopKey)
+                    || self.info.frame_is_inter == Some(false);
+                Some(
+                    Av2TileGeometry::from_info(t, seq, size, kind, intra)
+                        .ok_or_else(|| Problem::TileRange.at(offset))?,
+                )
+            }
+            _ => None,
+        };
+        let reserve = reserve_intermediate(&self.info, kind, seq.prefix.max_mlayer_id);
+        let level = seq.prefix.seq_level_idx;
+        if let Some(limits) = level.limits() {
+            if !limits.allows_frame(seq.prefix.seq_tier, seq, reserve, coded, tiles) {
+                return Err(Av2CodecError::invalid("seq_level_idx", level.as_u8()).at_frame(offset));
+            }
+            if let Some(msdo) = self
+                .layer_selection()
+                .and_then(|selection| selection.msdo())
+                .and_then(|source| source.obu().msdo())
+                && let Some(allocation) = msdo.substream_limits(self.header.xlayer_id())
+                && !allocation.allows_frame(seq, reserve, coded, self.tile_grid)
+            {
+                return Err(Av2CodecError::invalid(
+                    "multistream_level_idx",
+                    msdo.multistream_level_idx.as_u8(),
+                )
+                .at_frame(offset));
+            }
+        }
+        if let Some(source) = points.frame_conflict(self.header, seq, coded, tiles, reserve) {
+            return Err(operating_point_error(source));
+        }
+        Ok(())
+    }
+
     pub(super) fn syntax_heap_bytes(&self) -> usize {
-        self.info.retained_heap_bytes().saturating_add(
-            self.continuations.capacity()
-                * size_of::<(usize, Option<crate::frame::Av2Continuation>)>(),
-        )
+        self.info
+            .retained_heap_bytes()
+            .saturating_add(self.quantization_matrices.heap_bytes())
+            .saturating_add(self.film_grain_heap_bytes())
+            .saturating_add(self.timings.capacity() * size_of::<super::Av2RemovalTimeBinding>())
+            .saturating_add(
+                self.layer_selection()
+                    .map_or(0, |s| s.retained_heap_bytes()),
+            )
+            .saturating_add(
+                self.continuations.capacity()
+                    * size_of::<(usize, Option<crate::frame::Av2Continuation>)>(),
+            )
     }
 }
 
@@ -230,7 +314,7 @@ impl Unit {
         obus: &[Av2LocatedObu],
         parameters: &mut Parameters,
     ) -> Av2CodecResult<()> {
-        let Some((frame, previous)) = self.frames.split_last() else {
+        let Some((frame, previous)) = self.frames.split_last_mut() else {
             return Ok(());
         };
         if frame.header.obu_type.is_tile_group()
@@ -245,8 +329,13 @@ impl Unit {
             .map_err(|e| e.at(obus[frame.indices.end - 1].offset))?;
         let x = frame.header.xlayer_id();
         let first = previous.last().is_none_or(|p| p.header.xlayer_id() != x);
-        parameters.layer(x).references.observe(frame, first);
-        Ok(())
+        parameters
+            .routing
+            .observe_frame(frame, obus[frame.indices.start].offset)?;
+        let layer = parameters.layer(x);
+        frame.output_transition = layer.references.output_transition(frame, first);
+        super::output::validate(&mut layer.output, frame, first)
+            .map_err(|problem| problem.at(obus[frame.indices.start].offset))
     }
 
     fn start_frame(
@@ -288,6 +377,22 @@ impl Unit {
             &layer.references,
             self.first_kind.is_none(),
         )?;
+        // §§7.3.3–4: multiple BRTs are permitted only for output frames.
+        // Their prefix cannot be judged until the frame header is available.
+        if info.output() == Av2Output::NotOutput
+            && let Some(second) = self.prefix.timings.get(1)
+        {
+            return Err(Problem::ObuOrder.at(obus[second.obu_index].offset));
+        }
+        let film_grain = info
+            .fgm_id
+            .map(|id| layer.bind_grain(record, config.syntax(), id))
+            .transpose()?;
+        let quantization_matrices =
+            parameters.bind_matrices(record, config.syntax(), &info, self.first_kind.is_none())?;
+        let layer_selection = parameters
+            .routing
+            .activate(h, config.syntax(), record.offset)?;
         // §7.3.6 requires the same OrderHint across embedded output layers.
         if info.output() != Av2Output::NotOutput
             && let Some(hint) = info.display_order_hint()
@@ -305,17 +410,24 @@ impl Unit {
         let display_size = config.display_size(coded).map_err(err)?;
         let tile_grid = info.tile_info.as_ref().map(|t| t.grid());
         self.first_kind.get_or_insert(kind);
-        self.prefix = Prefix::default();
+        let timings = std::mem::take(&mut self.prefix).timings;
         self.suffix = false;
-        self.frames.push(Av2CodedFrame {
+        let frame = Av2CodedFrame {
             header: h,
             indices: index..index + 1,
             config,
             info,
+            output_transition: None,
+            quantization_matrices,
+            film_grain,
+            layer_selection,
+            timings,
             display_size,
             tile_grid,
             continuations: Vec::new(),
-        });
+        };
+        frame.validate_levels(coded, &parameters.operating_points, record.offset)?;
+        self.frames.push(frame);
         Ok(())
     }
 
@@ -331,6 +443,9 @@ impl Unit {
         let kind = h.obu_type;
         let err = |problem: Problem| problem.at(record.offset);
         let global = x == GLOBAL_XLAYER_ID;
+        if !global {
+            parameters.check_active_layer(h).map_err(err)?;
+        }
         if matches!(kind, Kind::Reserved(_)) || (global && kind == Kind::Padding) {
             return Ok(());
         }
@@ -364,8 +479,16 @@ impl Unit {
             _ => HeaderOrder::Frames,
         };
         self.advance(order).map_err(err)?;
+        parameters.routing.define(record, false)?;
         match order {
             HeaderOrder::Sequence => return parameters.layer(x).store_sequence(record),
+            HeaderOrder::OperatingPoint => {
+                let set = record.obu.operating_point_set().expect("validated OPS");
+                return parameters
+                    .operating_points
+                    .apply(h, set, record.offset)
+                    .map_err(|e| e.at_frame(record.offset));
+            }
             HeaderOrder::Frames => {}
             _ => return Ok(()),
         }
@@ -392,6 +515,27 @@ impl Unit {
         self.prefix.add(h, first).map_err(err)?;
         match kind {
             Kind::ContentInterpretation => self.prefix.content = Some(index),
+            Kind::BufferRemovalTiming => {
+                let timing = record
+                    .obu
+                    .buffer_removal_timing()
+                    .expect("validated removal timing");
+                let operating_points = parameters
+                    .operating_points
+                    .validate_timing(h, timing)
+                    .map_err(|e| e.at_frame(record.offset))?;
+                self.prefix.timings.push(super::Av2RemovalTimeBinding {
+                    obu_index: index,
+                    operating_points,
+                });
+            }
+            Kind::QuantizationMatrix => parameters
+                .layer(x)
+                .matrices
+                .store(record, super::config::Origin::InBand)?,
+            Kind::FilmGrain => parameters
+                .layer(x)
+                .store_grain(record, &mut self.prefix.grain_updates)?,
             Kind::MultiFrameHeader => parameters.layer(x).store_multi(record)?,
             _ => {}
         }
@@ -417,30 +561,20 @@ fn classify(obus: &[Av2LocatedObu], frames: &[Av2CodedFrame]) -> Av2RandomAccess
     // A RAS can keep the current CI in sequential decoding. A cold start
     // cannot obtain an earlier in-band declaration from this TU (§7.3.8.1).
     let mut local_content = [0u8; GLOBAL_XLAYER_ID as usize];
-    // An ordering check or a generic stop bit does not validate OPS (§5.10),
-    // buffer removal timing (§5.12), or other unresolved HLS dependencies.
+    // Unresolved high-level dependencies still prevent an independent start.
     if obus.iter().any(|o| {
         let header = o.obu.header();
         if header.obu_type == Kind::ContentInterpretation {
             local_content[usize::from(header.xlayer_id())] |= 1 << header.mlayer_id();
         }
         o.obu.metadata().is_some_and(|m| !m.cancellations_only())
-            || matches!(
-                header.obu_type,
-                Kind::Msdo
-                    | Kind::LayerConfigurationRecord
-                    | Kind::OperatingPointSet
-                    | Kind::AtlasSegment
-                    | Kind::BufferRemovalTiming
-                    | Kind::FilmGrain
-                    | Kind::QuantizationMatrix
-            )
     }) || frames.iter().any(|frame| {
-        !frame.config.content_is_external()
-            && frame.config.content_obu().is_some_and(|ci| {
-                let h = ci.header();
-                local_content[usize::from(h.xlayer_id())] & (1 << h.mlayer_id()) == 0
-            })
+        frame.quantization_matrices.requires_prior
+            || !frame.config.content_is_external()
+                && frame.config.content_obu().is_some_and(|ci| {
+                    let h = ci.header();
+                    local_content[usize::from(h.xlayer_id())] & (1 << h.mlayer_id()) == 0
+                })
     }) {
         return Av2RandomAccess::RequiresContext;
     }
@@ -452,7 +586,6 @@ fn classify(obus: &[Av2LocatedObu], frames: &[Av2CodedFrame]) -> Av2RandomAccess
                         && frame.config.syntax().prefix.max_mlayer_id == 0
                         && frame.info.header_bits().is_some()
                         && !frame.info.missing_reference_history()
-                        && frame.info.fgm_id.is_none()
                 }) =>
         {
             Av2RandomAccess::Closed
@@ -479,16 +612,27 @@ pub(super) fn assemble(
     // before accepting this TU's parameters, independently per extended
     // layer because access points need not be aligned (§7.4.6).
     let mut unit = Unit::default();
+    parameters.routing.begin_temporal_unit(&obus)?;
+    let ends_previous_multistream = parameters.routing.ends_multistream();
+    if ends_previous_multistream {
+        parameters.end_multistream();
+    }
     let mut started = [false; GLOBAL_XLAYER_ID as usize];
+    let mut has_leading = false;
     for record in obus.iter().filter(|r| r.obu.starts_frame()) {
         let h = record.obu.header();
         let x = h.xlayer_id();
+        has_leading |= leading(h.obu_type);
+        if unit.frame_layers & (1 << x) == 0 {
+            parameters.layer(x).begin_temporal_unit(leading(h.obu_type));
+        }
         unit.frame_layers |= 1 << x;
         if random_access_kind(h.obu_type) && !std::mem::replace(&mut started[usize::from(x)], true)
         {
             parameters.random_access(x, h.obu_type);
         }
     }
+    parameters.operating_points.begin_temporal_unit(has_leading);
     let explicit = obus
         .first()
         .is_some_and(|r| r.obu.header().obu_type == Kind::TemporalDelimiter);
@@ -498,10 +642,35 @@ pub(super) fn assemble(
     unit.close_layer()
         .map_err(|problem| problem.at(obus.last().expect("delimiter").offset))?;
     unit.finish_frame(&obus, parameters)?;
+    // Each extended layer has a single active sequence. Validate its
+    // dependencies only once, after the complete key-layer set is known.
+    let mut checked = 0u32;
+    for frame in &unit.frames {
+        let x = frame.header.xlayer_id();
+        if checked & (1 << x) != 0 {
+            continue;
+        }
+        checked |= 1 << x;
+        let points = &parameters.operating_points;
+        let conflict = points
+            .sequence_conflict(x, frame.config.syntax())
+            .map(|(source, _)| source)
+            .or_else(|| {
+                points.key_frame_conflict(x, unit.frames.iter().map(Av2CodedFrame::header))
+            });
+        if let Some(source) = conflict {
+            return Err(operating_point_error(source));
+        }
+    }
+    parameters
+        .operating_points
+        .activate_external_models(checked)?;
+    parameters.routing.finish_temporal_unit()?;
     let frames = unit.frames;
     let random_access = classify(&obus, &frames);
     Ok(Av2TemporalUnit {
         previous: None,
+        ends_previous_multistream,
         position: Default::default(),
         obus,
         frames,

@@ -1,4 +1,4 @@
-//! Sequence, multi-frame and content lifetimes (§§6.14, 6.17.2, 7.3.6, 7.3.8).
+//! Sequence, multi-frame, matrix, grain and content lifetimes (§§6.12–14, 6.17.2, 7.3.6, 7.3.8).
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -6,26 +6,99 @@ use super::{Av2AssemblyError as Problem, Av2LocatedObu};
 use crate::{
     content::{Av2Color, Av2ContentInterpretation},
     errors::Av2CodecResult,
+    film_grain::{Av2FilmGrainModel, MAX_FILM_GRAIN},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType, GLOBAL_XLAYER_ID},
+    quantizer::{Av2QuantizerMatrix, Bindings, MatrixState},
     seq::Av2SequenceHeader,
 };
 
 /// A sample may have the same numeric offsets and bytes as its configuration
 /// record. Keep provenance on the selected definition across layer snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Origin {
+pub(crate) enum Origin {
     External,
     InBand,
 }
 
 #[derive(Debug)]
-struct Definition {
-    offset: usize,
-    obu: Av2Obu,
-    origin: Origin,
+pub(crate) struct Definition {
+    pub(crate) offset: usize,
+    pub(crate) obu: Av2Obu,
+    pub(crate) origin: Origin,
 }
 
-type Parameter = Arc<Definition>;
+pub(crate) type Parameter = Arc<Definition>;
+
+pub(crate) fn charge(p: &Parameter) -> usize {
+    2 * size_of::<usize>() + size_of::<Definition>() + p.obu.retained_heap_bytes()
+}
+
+/// The model belongs to a frame, independently of the decoder configuration.
+/// All slots supplied by one OBU share the same detached physical definition.
+#[derive(Debug, Clone)]
+pub(super) struct FilmGrainBinding(Parameter);
+
+impl super::Av2CodedFrame {
+    /// Referenced levels with a physical source, once each in ascending order.
+    /// Includes explicit defaults and all-level resets. No synthetic origin is
+    /// assigned to a built-in table or the matrix-disabled level 15.
+    pub fn quantization_matrix_levels(&self) -> impl Iterator<Item = u8> + '_ {
+        self.quantization_matrices.levels()
+    }
+
+    /// User-defined data at a referenced level (§7.14.4).
+    pub fn quantization_matrix(&self, level: u8) -> Option<&Av2QuantizerMatrix> {
+        self.quantization_matrix_obu(level)?
+            .quantization_matrix()?
+            .matrix(level)
+    }
+
+    /// The complete matrix OBU, which can define several levels.
+    pub fn quantization_matrix_obu(&self, level: u8) -> Option<&Av2Obu> {
+        Some(&self.quantization_matrices.get(level)?.obu)
+    }
+
+    /// Original offset of the selected OBU's Annex B length prefix.
+    pub fn quantization_matrix_offset(&self, level: u8) -> Option<usize> {
+        Some(self.quantization_matrices.get(level)?.offset)
+    }
+
+    /// True for definitions installed through external means (§7.3.8.9).
+    pub fn quantization_matrix_is_external(&self, level: u8) -> bool {
+        self.quantization_matrices
+            .get(level)
+            .is_some_and(|p| p.origin == Origin::External)
+    }
+
+    /// The model selected by this frame header, excluding the per-picture seed.
+    pub fn film_grain(&self) -> Option<&Av2FilmGrainModel> {
+        self.film_grain_obu()?
+            .film_grain()?
+            .model(self.info.fgm_id?)
+    }
+
+    /// Original OBU, including updates to slots other than the selected slot.
+    pub fn film_grain_obu(&self) -> Option<&Av2Obu> {
+        self.film_grain.as_ref().map(|binding| &binding.0.obu)
+    }
+
+    /// Physical start of the selected model's OBU length prefix.
+    pub fn film_grain_offset(&self) -> Option<usize> {
+        self.film_grain.as_ref().map(|binding| binding.0.offset)
+    }
+
+    pub fn film_grain_is_external(&self) -> bool {
+        self.film_grain
+            .as_ref()
+            .is_some_and(|binding| binding.0.origin == Origin::External)
+    }
+
+    pub(super) fn film_grain_heap_bytes(&self) -> usize {
+        self.film_grain
+            .as_ref()
+            .map_or(0, |binding| charge(&binding.0))
+    }
+}
 
 #[derive(Debug, Clone)]
 enum FrameContent {
@@ -64,8 +137,53 @@ impl super::Av2TemporalUnit {
     }
 }
 
-fn same_parameter(a: &Parameter, b: &Parameter) -> bool {
+pub(crate) fn same_parameter(a: &Parameter, b: &Parameter) -> bool {
     Arc::ptr_eq(a, b) || (a.obu.header() == b.obu.header() && a.obu.payload() == b.obu.payload())
+}
+
+/// Ordered external declarations from §§7.3.6–7.3.7. The per-frame
+/// prefix (including MFH, CI, QM and FGM) is resolved separately. Keep
+/// even unreferenced entries here, since later frames can use them.
+#[derive(Debug, Clone)]
+struct ExternalHeaders {
+    records: Vec<Parameter>,
+    heap_bytes: usize,
+}
+
+impl ExternalHeaders {
+    fn new(records: Vec<Parameter>) -> Option<Arc<Self>> {
+        if records.is_empty() {
+            return None;
+        }
+        let heap_bytes = 2 * size_of::<usize>()
+            + size_of::<Self>()
+            + records.capacity() * size_of::<Parameter>()
+            + records.iter().map(charge).sum::<usize>();
+        Some(Arc::new(Self {
+            records,
+            heap_bytes,
+        }))
+    }
+
+    fn capture(records: &[Av2LocatedObu]) -> Option<Arc<Self>> {
+        let records = records
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.obu.header().obu_type,
+                    Av2ObuType::Msdo
+                        | Av2ObuType::LayerConfigurationRecord
+                        | Av2ObuType::AtlasSegment
+                        | Av2ObuType::OperatingPointSet
+                        | Av2ObuType::SequenceHeader
+                        | Av2ObuType::MetadataShort
+                        | Av2ObuType::MetadataGroup
+                )
+            })
+            .map(|r| snapshot(r, Origin::External))
+            .collect();
+        Self::new(records)
+    }
 }
 
 /// Immutable, resolved parameter snapshot. An unreferenced sequence OBU is not
@@ -75,9 +193,42 @@ pub struct Av2FrameConfig {
     sequence: Parameter,
     multi_frame: Option<Parameter>,
     content: Option<FrameContent>,
+    headers: Option<Arc<ExternalHeaders>>,
 }
 
 impl Av2FrameConfig {
+    fn headers(&self) -> &[Parameter] {
+        self.headers.as_ref().map_or(&[], |h| &h.records)
+    }
+
+    /// Surviving external temporal-unit and extended-layer declarations
+    /// in input order, with their original Annex B length-prefix offsets.
+    /// Per-frame parameters have their own active-source accessors.
+    pub fn external_parameters(&self) -> impl ExactSizeIterator<Item = (usize, &Av2Obu)> {
+        self.headers().iter().map(|p| (p.offset, &p.obu))
+    }
+
+    /// Byte identity of the external declarations, independent of framing
+    /// and source position. The active SH is compared by same_sequence,
+    /// whether supplied externally or repeated at a frame boundary.
+    pub fn same_external_parameters(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (&self.headers, &other.headers)
+            && Arc::ptr_eq(a, b)
+        {
+            return true;
+        }
+        let extra = |p: &&Parameter| !same_parameter(p, &self.sequence);
+        self.headers()
+            .iter()
+            .filter(extra)
+            .map(|p| (p.obu.header(), p.obu.payload()))
+            .eq(other
+                .headers()
+                .iter()
+                .filter(|p| !same_parameter(p, &other.sequence))
+                .map(|p| (p.obu.header(), p.obu.payload())))
+    }
+
     pub fn sequence(&self) -> &Av2Obu {
         &self.sequence.obu
     }
@@ -138,6 +289,7 @@ impl Av2FrameConfig {
     /// configuration. Repetition in another TU or extra zero padding does not.
     pub fn same_decoder_config(&self, other: &Self) -> bool {
         self.same_coding_parameters(other)
+            && self.same_external_parameters(other)
             && self.content_interpretation() == other.content_interpretation()
     }
 
@@ -154,11 +306,9 @@ impl Av2FrameConfig {
 
     /// Include the two Arc counters and the nested dynamic syntax allocations.
     pub fn retained_heap_bytes(&self) -> usize {
-        fn charge(p: &Parameter) -> usize {
-            2 * size_of::<usize>() + size_of::<Definition>() + p.obu.retained_heap_bytes()
-        }
         charge(&self.sequence)
             + self.multi_frame.as_ref().map_or(0, charge)
+            + self.headers.as_ref().map_or(0, |h| h.heap_bytes)
             + match &self.content {
                 Some(FrameContent::Obu(p)) => charge(p),
                 Some(FrameContent::Properties(_)) => {
@@ -221,6 +371,9 @@ impl Av2FrameConfig {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Parameters {
+    pub(super) routing: crate::lcr::Av2LayerContext,
+    pub(super) operating_points: crate::ops::Av2OperatingPointContext,
+    headers: Option<Arc<ExternalHeaders>>,
     // Domains are independently bounded by the 5-bit extended layer and the
     // sequence/MFH UVLC limits. Never key these maps by a caller-supplied offset.
     layers: BTreeMap<u8, Layer>,
@@ -230,14 +383,42 @@ pub(super) struct Parameters {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Layer {
     pub(super) references: crate::frame::Av2ReferenceState,
+    pub(super) output: Option<Box<super::output::LayerOutput<()>>>,
     sequences: BTreeMap<u8, Parameter>,
     // §7.3.6 constrains repetitions of the selected ID. Retain the first
     // conflict until activation, including conflicts in external parameters.
     conflicts: BTreeMap<u8, usize>,
     multi: BTreeMap<u8, Parameter>,
     content: Content,
+    pub(super) matrices: MatrixState,
+    grain: [Option<Parameter>; MAX_FILM_GRAIN],
+    // A later frame in this TU may restore the same values. That cannot
+    // undo an earlier supersession of the externally supplied definition.
+    superseded_grain: u8,
+    leading: Option<Box<Leading>>,
     active: Option<Parameter>,
     seen_layers: u8,
+}
+
+/// Leading-only declarations must not become dependencies of regular frames
+/// (§7.4.4). CI repetitions are identical to the active interpretation, so
+/// retain the original regular source. Film grain slot updates can change it.
+#[derive(Debug, Clone)]
+struct Leading {
+    sequences: BTreeMap<u8, Parameter>,
+    multi: BTreeMap<u8, Parameter>,
+    content: Content,
+    grain_updates: u8,
+}
+
+/// Preserve the original physical source when the two decoding paths
+/// agree. A changed or newly introduced slot needs a regular declaration.
+fn surviving_headers(
+    mut prior: BTreeMap<u8, Parameter>,
+    live: &BTreeMap<u8, Parameter>,
+) -> BTreeMap<u8, Parameter> {
+    prior.retain(|id, p| live.get(id).is_some_and(|q| same_parameter(p, q)));
+    prior
 }
 
 /// One extended layer. Only direct declarations are stored. A higher layer
@@ -338,16 +519,34 @@ impl Parameters {
                     .sequences
                     .values()
                     .chain(layer.multi.values())
+                    .chain(
+                        layer
+                            .leading
+                            .iter()
+                            .flat_map(|l| l.sequences.values().chain(l.multi.values())),
+                    )
                     .chain(layer.content.direct.values())
+                    .chain(layer.leading.iter().flat_map(|l| l.content.direct.values()))
+                    .chain(layer.grain.iter().flatten())
+                    .chain(layer.matrices.parameters())
                     .chain(layer.active.iter())
                     .map(|header| header.offset)
             })
+            .chain(self.operating_points.offsets())
+            .chain(self.routing.offsets())
     }
 
     pub(super) fn from_external(records: &[Av2LocatedObu]) -> Av2CodecResult<Self> {
         let mut result = Self::default();
         for record in records {
             let h = record.obu.header();
+            result.routing.define(record, true)?;
+            if matches!(
+                h.obu_type,
+                Av2ObuType::Msdo | Av2ObuType::LayerConfigurationRecord | Av2ObuType::AtlasSegment
+            ) {
+                continue;
+            }
             // §7.3.7 allows global prefix metadata before the first extended
             // layer. A cancellation has no body or decoder dependency. Its
             // physical length has already contributed to later offsets.
@@ -360,22 +559,37 @@ impl Parameters {
             {
                 continue;
             }
+            if let Some(set) = record.obu.operating_point_set() {
+                result
+                    .operating_points
+                    .apply_external(h, set, record.offset)
+                    .map_err(|e| e.at_frame(record.offset))?;
+                continue;
+            }
             let layer = result.external.entry(h.xlayer_id()).or_default();
             layer.observe(h);
             match h.obu_type {
                 Av2ObuType::SequenceHeader => layer.define_sequence(record, Origin::External)?,
                 Av2ObuType::MultiFrameHeader => layer.define_multi(record, Origin::External)?,
+                Av2ObuType::QuantizationMatrix => layer.matrices.store(record, Origin::External)?,
+                Av2ObuType::FilmGrain => layer.define_grain(record, Origin::External),
                 Av2ObuType::ContentInterpretation => {
                     layer.content.define(record, Origin::External)?;
                 }
                 other => return Err(Problem::UnsupportedExternalParameter(other).at(record.offset)),
             }
         }
+        for layer in result.external.values_mut() {
+            layer.matrices.begin_unit(false);
+        }
+        result.headers = ExternalHeaders::capture(records);
         result.discard_in_band();
         Ok(result)
     }
 
     pub(super) fn discard_in_band(&mut self) {
+        self.routing.discard_in_band();
+        self.operating_points.discard_in_band();
         self.layers.clone_from(&self.external);
     }
 
@@ -383,14 +597,143 @@ impl Parameters {
         self.layers.entry(x).or_default()
     }
 
+    /// Once activated, the layer bounds apply to every OBU in that
+    /// extended layer, including padding after the final coded frame.
+    pub(super) fn check_active_layer(&self, h: Av2ObuHeader) -> Result<(), Problem> {
+        let sequence = self
+            .layers
+            .get(&h.xlayer_id())
+            .and_then(|layer| layer.active.as_ref())
+            .and_then(|active| active.obu.sequence_header());
+        if sequence.is_some_and(|seq| !seq.contains_layer(h)) {
+            return Err(Problem::LayerDependency);
+        }
+        Ok(())
+    }
+
+    // Only a successful TU may retire external sources. Ordinary pictures
+    // share their snapshot in O(1), without walking the parameter bank.
+    pub(super) fn commit_headers(&mut self, unit: &mut super::Av2TemporalUnit) {
+        let mut ops = false;
+        let mut layers = false;
+        for r in unit.obus() {
+            match r.obu.header().obu_type {
+                Av2ObuType::MultiFrameHeader => {
+                    let h = r.obu.header();
+                    let id = r
+                        .obu
+                        .multi_frame_header()
+                        .expect("multi-frame OBU")
+                        .mfh_id_minus_1
+                        + 1;
+                    if let Some(bank) = self.external.get_mut(&h.xlayer_id())
+                        && bank.multi.get(&id).is_some_and(|old| {
+                            old.obu.header() != h || old.obu.payload() != r.obu.payload()
+                        })
+                    {
+                        bank.multi.remove(&id);
+                    }
+                }
+                Av2ObuType::OperatingPointSet => ops = true,
+                Av2ObuType::Msdo
+                | Av2ObuType::LayerConfigurationRecord
+                | Av2ObuType::AtlasSegment => layers = true,
+                _ => {}
+            }
+        }
+        let Some(headers) = &self.headers else { return };
+        if ops || layers {
+            let external_sets = ops.then(|| {
+                self.operating_points
+                    .external_sources()
+                    .map(|s| (s.xlayer_id, s.ops_id))
+                    .collect::<std::collections::BTreeSet<_>>()
+            });
+            let keep = |p: &Parameter| {
+                if let Some(sets) = &external_sets
+                    && let Some(set) = p.obu.operating_point_set()
+                {
+                    return set.operating_points().is_empty()
+                        || sets.contains(&(p.obu.header().xlayer_id(), set.ops_id));
+                }
+                !layers || self.routing.retains_external(&p.obu)
+            };
+            if !headers.records.iter().all(keep) {
+                self.headers = ExternalHeaders::new(
+                    headers
+                        .records
+                        .iter()
+                        .filter(|p| keep(p))
+                        .cloned()
+                        .collect(),
+                );
+            }
+        }
+        for frame in &mut unit.frames {
+            frame.config.headers.clone_from(&self.headers);
+        }
+    }
+
+    /// External HLS remains available until superseded (§7.3.8.1). Retire a
+    /// changed model only after the whole TU succeeds. An unrelated slot in
+    /// the same OBU, or a repetition with a different mask, stays available.
+    pub(super) fn commit_models(&mut self) {
+        for (x, external) in &mut self.external {
+            let Some(layer) = self.layers.get(x) else {
+                continue;
+            };
+            external.matrices.retire_superseded(&layer.matrices);
+            if layer.superseded_grain != 0 {
+                for (id, old) in external.grain.iter_mut().enumerate() {
+                    if layer.superseded_grain & (1 << id) != 0 {
+                        *old = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn bind_matrices(
+        &mut self,
+        record: &Av2LocatedObu,
+        seq: &Av2SequenceHeader,
+        info: &crate::frame::Av2FrameInfo,
+        first: bool,
+    ) -> Av2CodecResult<Bindings> {
+        let x = record.obu.header().xlayer_id();
+        let external = self.external.get(&x).map(|layer| &layer.matrices);
+        self.layers
+            .entry(x)
+            .or_default()
+            .matrices
+            .bind(record, seq, info, first, external)
+    }
+
+    /// A CMVS boundary invalidates references even for absent extended layers.
+    pub(super) fn end_multistream(&mut self) {
+        self.operating_points.begin_sequence(GLOBAL_XLAYER_ID);
+        for layer in self.layers.values_mut() {
+            layer.references = Default::default();
+            layer.output = None;
+        }
+    }
+
     /// §7.3.8.1 requires independently available HLS at every random access
     /// point. Only a CLK unlocks the active sequence in its extended layer.
     pub(super) fn random_access(&mut self, x: u8, kind: Av2ObuType) {
+        if kind == Av2ObuType::ClosedLoopKey {
+            self.operating_points.begin_sequence(x);
+        }
+        self.operating_points.random_access(x);
         let mut available = self.external.get(&x).cloned().unwrap_or_default();
         if kind != Av2ObuType::ClosedLoopKey
             && let Some(layer) = self.layers.get_mut(&x)
         {
             available.references = std::mem::take(&mut layer.references);
+            available.output = layer.output.take();
+            // A RAS may follow hidden frames and only resets dependent layers.
+            // Apply reset_qm() at the actual frame header, after this TU's updates.
+            available.matrices = std::mem::take(&mut layer.matrices);
             available.active = layer.active.take();
             available.seen_layers |= layer.seen_layers;
             // §7.3.8.11 resets CI on CLK and OLK, not a switch frame.
@@ -404,24 +747,14 @@ impl Parameters {
             }
             // An earlier in-band update can have superseded an external
             // header. Never resurrect a stale external version at OLK/RAS.
-            available.sequences.retain(|id, p| {
-                layer
-                    .sequences
-                    .get(id)
-                    .is_some_and(|live| same_parameter(p, live))
-            });
-            available.multi.retain(|id, p| {
-                layer
-                    .multi
-                    .get(id)
-                    .is_some_and(|live| same_parameter(p, live))
-            });
+            available.sequences = surviving_headers(available.sequences, &layer.sequences);
+            available.multi = surviving_headers(available.multi, &layer.multi);
         }
         self.layers.insert(x, available);
     }
 }
 
-fn snapshot(record: &Av2LocatedObu, origin: Origin) -> Parameter {
+pub(crate) fn snapshot(record: &Av2LocatedObu, origin: Origin) -> Parameter {
     Arc::new(Definition {
         offset: record.offset,
         obu: record.obu.detached(),
@@ -430,6 +763,93 @@ fn snapshot(record: &Av2LocatedObu, origin: Origin) -> Parameter {
 }
 
 impl Layer {
+    pub(super) fn begin_temporal_unit(&mut self, leading: bool) {
+        self.superseded_grain = 0;
+        self.matrices.begin_unit(leading);
+        if leading {
+            self.leading.get_or_insert_with(|| {
+                Box::new(Leading {
+                    sequences: self.sequences.clone(),
+                    multi: self.multi.clone(),
+                    content: self.content.clone(),
+                    grain_updates: 0,
+                })
+            });
+        } else if let Some(previous) = self.leading.take() {
+            self.sequences = surviving_headers(previous.sequences, &self.sequences);
+            self.multi = surviving_headers(previous.multi, &self.multi);
+            self.superseded_grain |= previous.grain_updates;
+            for (id, slot) in self.grain.iter_mut().enumerate() {
+                if previous.grain_updates & (1 << id) != 0 {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn define_grain(&mut self, record: &Av2LocatedObu, origin: Origin) {
+        let updates = record.obu.film_grain().expect("film grain OBU");
+        let source = snapshot(record, origin);
+        for (id, model) in updates.models() {
+            let slot = &mut self.grain[usize::from(id)];
+            if origin == Origin::InBand
+                && let Some(old) = slot
+            {
+                let previous = old.obu.film_grain().expect("film grain OBU");
+                if !crate::frame::same_layer(old.obu.header(), source.obu.header())
+                    || previous.fgm_chroma_idc != updates.fgm_chroma_idc
+                    || previous.model(id) != Some(model)
+                {
+                    self.superseded_grain |= 1 << id;
+                }
+            }
+            *slot = Some(source.clone());
+        }
+        if let Some(leading) = &mut self.leading {
+            leading.grain_updates |= updates.fgm_update_flags();
+        }
+    }
+
+    pub(super) fn store_grain(
+        &mut self,
+        record: &Av2LocatedObu,
+        frame_updates: &mut u8,
+    ) -> Av2CodecResult<()> {
+        let mask = record
+            .obu
+            .film_grain()
+            .expect("film grain OBU")
+            .fgm_update_flags();
+        let duplicate = *frame_updates & mask;
+        if duplicate != 0 {
+            return Err(
+                Problem::DuplicateFilmGrain(duplicate.trailing_zeros() as u8).at(record.offset),
+            );
+        }
+        *frame_updates |= mask;
+        self.define_grain(record, Origin::InBand);
+        Ok(())
+    }
+
+    pub(super) fn bind_grain(
+        &self,
+        record: &Av2LocatedObu,
+        seq: &Av2SequenceHeader,
+        id: u8,
+    ) -> Av2CodecResult<FilmGrainBinding> {
+        let p = self.grain[usize::from(id)]
+            .as_ref()
+            .ok_or_else(|| Problem::MissingFilmGrain(id).at(record.offset))?;
+        if !seq.allows_reference(record.obu.header(), p.obu.header()) {
+            return Err(Problem::FilmGrainLayer(id).at(record.offset));
+        }
+        let model = p.obu.film_grain().expect("film grain OBU");
+        if model.fgm_chroma_idc != seq.prefix.chroma_format_idc {
+            return Err(Problem::FilmGrainChroma(id).at(record.offset));
+        }
+        Ok(FilmGrainBinding(p.clone()))
+    }
+
     pub(super) fn store_sequence(&mut self, record: &Av2LocatedObu) -> Av2CodecResult<()> {
         self.define_sequence(record, Origin::InBand)
     }
@@ -527,21 +947,18 @@ impl Layer {
         }
         let seq = sequence.obu.sequence_syntax().expect("sequence OBU");
         let header = record.obu.header();
-        if seq.prefix.seq_lcr_id != 0 {
-            return Err(Problem::UnresolvedLayerConfig(seq.prefix.seq_lcr_id).at(record.offset));
-        }
         // External CI need not follow the sequence in the supplied bank.
         // Check against the actual activated header, preserving its CI offset.
         if self.active.is_none()
-            && let Some(ci) = self.content.direct.values().find(|ci| {
-                let h = ci.obu.header();
-                h.mlayer_id() > seq.prefix.max_mlayer_id || h.tlayer_id() > seq.prefix.max_tlayer_id
-            })
+            && let Some(ci) = self
+                .content
+                .direct
+                .values()
+                .find(|ci| !seq.prefix.contains_layer(ci.obu.header()))
         {
             return Err(Problem::LayerDependency.at(ci.offset));
         }
-        if header.mlayer_id() > seq.prefix.max_mlayer_id
-            || header.tlayer_id() > seq.prefix.max_tlayer_id
+        if !seq.prefix.contains_layer(header)
             || self.seen_layers.count_ones() > u32::from(seq.prefix.seq_max_mlayer_cnt_minus_1) + 1
             || multi_frame
                 .as_ref()
@@ -550,18 +967,26 @@ impl Layer {
             return Err(Problem::LayerDependency.at(record.offset));
         }
         let m = header.mlayer_id();
+        let active_content = self
+            .leading
+            .as_mut()
+            .map_or(&mut self.content, |l| &mut l.content);
         if let Some(ci) = content {
             let at_key = (0..=m).any(|k| key_layers & (1 << k) != 0 && seq.layer_present(m, k));
             if !at_key {
-                self.content.repeat(seq, ci)?;
+                active_content.repeat(seq, ci)?;
             }
-            self.content.define(ci, Origin::InBand)?;
+            active_content.define(ci, Origin::InBand)?;
         }
         self.active = Some(sequence.clone());
         Ok(Av2FrameConfig {
             sequence: sequence.clone(),
             multi_frame,
-            content: self.content.resolve(seq, m).cloned().map(FrameContent::Obu),
+            headers: None,
+            content: active_content
+                .resolve(seq, m)
+                .cloned()
+                .map(FrameContent::Obu),
         })
     }
 

@@ -231,6 +231,7 @@ impl Av2FrameInfo {
         ctx: Av2FrameContext<'_>,
         seq: &Av2SequenceHeader,
         mfh: Option<&Av2MultiFrameHeader>,
+        initial: usize,
     ) -> Av2CodecResult<Self> {
         use Av2ObuType as Kind;
         let kind = ctx.header.obu_type;
@@ -435,7 +436,9 @@ impl Av2FrameInfo {
             .flatten();
         let intra = key || info.frame_is_inter == Some(false);
         let size = b.scope(f.parameters, |b| {
-            info.parameters = Some(Av2FrameParameters::parse(b, kind, seq, &info, &view)?);
+            info.parameters = Some(Av2FrameParameters::parse(
+                b, kind, seq, &info, &view, initial,
+            )?);
             info.refresh = view.refresh(&info).map_err(|e| {
                 let p = info.parameters.as_ref().expect("parameters");
                 let pf = Av2FrameParameters::F;
@@ -787,7 +790,7 @@ impl WireInspectWith<Av2FrameContext<'_>> for Av2FrameInfo {
         let (mut info, partial) =
             c.msb_prefix::<MAX_HEADER_BYTES, _, _, Av2CodecError, _>(scope, |b| {
                 let initial = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
-                let mut info = Self::parse(b, ctx, seq, mfh)?;
+                let mut info = Self::parse(b, ctx, seq, mfh, initial)?;
                 let consumed = initial - b.available_bits_up_to(MAX_HEADER_BYTES * 8);
                 if info.missing_history && !kind.is_sef() {
                     // Only an unresolved middle-of-stream join can reach this

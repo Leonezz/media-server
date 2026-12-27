@@ -33,8 +33,8 @@ pub use quantization::{
     Av2DeltaQ, Av2MatrixLevels, Av2Quantization, Av2SegmentQuantization, Av2SegmentSource,
     Av2Segmentation,
 };
-pub(crate) use references::leading;
 pub use references::{Av2FrameSources, Av2ReferenceSources};
+pub(crate) use references::{OutputTransition, leading};
 pub use restoration::{
     Av2Restoration, Av2RestorationPlane, Av2RestorationType, Av2WienerClass, Av2WienerMatch,
 };
@@ -47,7 +47,7 @@ use crate::{
 };
 use wire_codec::{BitCursor, WireSchema};
 
-const MAX_MFH_NUM: u8 = 16;
+pub(crate) const MAX_MFH_NUM: u8 = 16;
 
 /// Syntax state for one extended layer. Only a completed picture may replace
 /// reference slots. Unknown history (e.g. a mid-stream join) is distinct from

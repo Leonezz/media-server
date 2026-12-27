@@ -2,6 +2,7 @@
 //! separately from the coding-tool settings and layer dependency maps.
 
 mod blocks;
+mod levels;
 mod prediction;
 pub(crate) use prediction::{
     DELTAWARP, INTERINTRA, MAX_REF_BV_STACK_SIZE, MAX_REF_MV_STACK_SIZE, MOTION_MODES,
@@ -11,6 +12,10 @@ mod tiles;
 pub use blocks::{
     Av2RestorationTools, Av2Segment, Av2SequenceFilterConfig, Av2SequenceIntraConfig,
     Av2SequencePartitionConfig, Av2SequenceSegmentConfig,
+};
+pub use levels::{
+    Av2LevelLimits, Av2ProfileFactors, Av2ScaledRate, Av2SubstreamLimits, Av2TierLimits,
+    Av2TileGeometry, defined_av2_limits,
 };
 pub use prediction::{
     Av2OpticalFlow, Av2SequenceInterConfig, Av2SequenceSccConfig,
@@ -30,7 +35,8 @@ use crate::errors::{Av2CodecError, Av2CodecResult};
 use crate::obu::Av2ObuHeader;
 
 pub(crate) const MAX_SEQ_NUM: u8 = 16;
-const FIRST_HIGH_TIER_LEVEL: u8 = 4;
+pub(crate) const MAX_NUM_MLAYERS: u8 = 8;
+pub(crate) const MAX_NUM_TLAYERS: u32 = 4;
 
 /// AV2 §4.11.3 disallows 32 or more leading zero bits (the saturation value).
 pub(crate) fn bounded_uvlc<B: BitCursor>(
@@ -237,6 +243,10 @@ pub struct Av2SequenceHeaderPrefix {
 }
 
 impl Av2SequenceHeaderPrefix {
+    pub(crate) fn contains_layer(&self, header: Av2ObuHeader) -> bool {
+        header.mlayer_id() <= self.max_mlayer_id && header.tlayer_id() <= self.max_tlayer_id
+    }
+
     pub const fn max_frame_width(&self) -> u32 {
         self.max_frame_width_minus_1 as u32 + 1
     }
@@ -247,16 +257,16 @@ impl Av2SequenceHeaderPrefix {
         self.bit_depth_idc.bits()
     }
 
-    pub(crate) fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
+    fn parse<B: BitCursor>(b: &mut B, before_profile: impl FnOnce(&B)) -> Av2CodecResult<Self> {
         let f = Self::F;
         let seq_header_id = sequence_id(b, f.seq_header_id, "seq_header_id")?;
+        before_profile(b);
         let seq_profile_idc =
             b.try_map_bits(f.seq_profile_idc, 5, |v| Av2Profile::try_from(v as u8))?;
         let single_picture_header_flag = b.bit(f.single_picture_header_flag)?;
         let seq_level_idx = b.try_map_bits(f.seq_level_idx, 5, |v| Av2Level::try_from(v as u8))?;
-        let seq_tier = seq_level_idx.as_u8() >= FIRST_HIGH_TIER_LEVEL
-            && !single_picture_header_flag
-            && b.bit(f.seq_tier)?;
+        let seq_tier =
+            seq_level_idx.allows_high_tier() && !single_picture_header_flag && b.bit(f.seq_tier)?;
 
         let chroma_id = bounded_uvlc(
             b,
@@ -420,28 +430,95 @@ pub struct Av2SequenceHeader {
     pub film_grain_params_present: bool,
 }
 
+/// A selected layer omits one or more lower layers it depends on.
+/// The bits of `missing` are reference layer IDs in the indicated dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Av2LayerMapError {
+    Embedded {
+        mlayer_id: u8,
+        missing: u8,
+    },
+    Temporal {
+        mlayer_id: u8,
+        tlayer_id: u8,
+        missing: u8,
+    },
+}
+
+/// Locations in sequence_header_obu() used by the pixel backend adapter.
+/// The same parser defines the boundaries for all conditional syntax.
+pub(crate) enum SequenceBoundary {
+    Profile,
+    TemporalStart,
+    TemporalEnd,
+    ExplicitFlag,
+}
+
 impl Av2SequenceHeader {
-    /// The absent dependency maps permit lower layers and self. A single
-    /// temporal map applies to every embedded layer (§5.4.1).
-    pub(crate) fn allows_reference(&self, current: Av2ObuHeader, reference: Av2ObuHeader) -> bool {
-        let m = usize::from(current.mlayer_id());
-        let t = usize::from(current.tlayer_id());
-        if current.xlayer_id() != reference.xlayer_id()
-            || current.mlayer_id() > self.prefix.max_mlayer_id
-            || current.tlayer_id() > self.prefix.max_tlayer_id
-        {
-            return false;
+    // §5.4.1 initializes each row to all lower layers and self. A single
+    // temporal map, when present, is shared by every embedded layer.
+    fn default_dependencies(layer: u8) -> u8 {
+        let bit = 1u8 << layer;
+        bit | (bit - 1)
+    }
+
+    fn embedded_dependencies(&self, m: u8) -> u8 {
+        self.mlayer_dependency_map
+            .as_ref()
+            .map_or_else(|| Self::default_dependencies(m), |map| map[usize::from(m)])
+    }
+
+    fn temporal_dependencies(&self, m: u8, t: u8) -> u8 {
+        match self.tlayer_dependency_map.as_slice() {
+            [] => Self::default_dependencies(t),
+            [rows] => rows[usize::from(t)],
+            maps => maps[usize::from(m)][usize::from(t)],
         }
-        let embedded = self.mlayer_dependency_map.as_ref().map_or_else(
-            || reference.mlayer_id() <= current.mlayer_id(),
-            |map| map[m] & (1 << reference.mlayer_id()) != 0,
-        );
-        let temporal = match self.tlayer_dependency_map.as_slice() {
-            [] => reference.tlayer_id() <= current.tlayer_id(),
-            [rows] => rows[t] & (1 << reference.tlayer_id()) != 0,
-            maps => maps[m][t] & (1 << reference.tlayer_id()) != 0,
-        };
-        embedded && temporal
+    }
+
+    pub(crate) fn allows_reference(&self, current: Av2ObuHeader, reference: Av2ObuHeader) -> bool {
+        let m = current.mlayer_id();
+        let t = current.tlayer_id();
+        current.xlayer_id() == reference.xlayer_id()
+            && m <= self.prefix.max_mlayer_id
+            && t <= self.prefix.max_tlayer_id
+            && self.embedded_dependencies(m) & (1 << reference.mlayer_id()) != 0
+            && self.temporal_dependencies(m, t) & (1 << reference.tlayer_id()) != 0
+    }
+
+    /// §§6.8.9 and 6.10.7 use the same dependency closure for LCR and OPS.
+    /// Only selected rows of the activated sequence impose requirements.
+    pub(crate) fn check_layer_dependencies(
+        &self,
+        mlayer_map: u8,
+        tlayer_map: impl Fn(u8) -> u8,
+    ) -> Result<(), Av2LayerMapError> {
+        for m in 0..=self.prefix.max_mlayer_id {
+            if mlayer_map & (1 << m) == 0 {
+                continue;
+            }
+            let missing = self.embedded_dependencies(m) & !mlayer_map;
+            if missing != 0 {
+                return Err(Av2LayerMapError::Embedded {
+                    mlayer_id: m,
+                    missing,
+                });
+            }
+            let temporal = tlayer_map(m);
+            for t in 0..=self.prefix.max_tlayer_id {
+                if temporal & (1 << t) != 0 {
+                    let missing = self.temporal_dependencies(m, t) & !temporal;
+                    if missing != 0 {
+                        return Err(Av2LayerMapError::Temporal {
+                            mlayer_id: m,
+                            tlayer_id: t,
+                            missing,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The transitive closure of embedded dependencies is used when a
@@ -497,8 +574,15 @@ impl Av2SequenceHeader {
     }
 
     pub(crate) fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
+        Self::parse_with_boundaries(b, |_, _| {})
+    }
+
+    pub(crate) fn parse_with_boundaries<B: BitCursor>(
+        b: &mut B,
+        mut mark: impl FnMut(SequenceBoundary, &B),
+    ) -> Av2CodecResult<Self> {
         let f = Self::F;
-        let prefix = Av2SequenceHeaderPrefix::parse(b)?;
+        let prefix = Av2SequenceHeaderPrefix::parse(b, |b| mark(SequenceBoundary::Profile, b))?;
         let mono = prefix.chroma_format_idc == Av2ChromaFormat::Monochrome;
         let single = prefix.single_picture_header_flag;
         let mlayer_dependency_map =
@@ -511,6 +595,7 @@ impl Av2SequenceHeader {
             } else {
                 None
             };
+        mark(SequenceBoundary::TemporalStart, b);
         let mut tlayer_dependency_map = Vec::new();
         if prefix.max_tlayer_id > 0 && b.bit(f.tlayer_dependency_present_flag)? {
             let separate =
@@ -524,6 +609,7 @@ impl Av2SequenceHeader {
                 )?);
             }
         }
+        mark(SequenceBoundary::TemporalEnd, b);
         let sequence_partition_config = b.scope(f.sequence_partition_config, |b| {
             Av2SequencePartitionConfig::parse(b, mono, single)
         })?;
@@ -534,7 +620,7 @@ impl Av2SequenceHeader {
             Av2SequenceIntraConfig::parse(b, mono)
         })?;
         let sequence_inter_config = b.scope(f.sequence_inter_config, |b| {
-            Av2SequenceInterConfig::parse(b, single)
+            Av2SequenceInterConfig::parse(b, single, |b| mark(SequenceBoundary::ExplicitFlag, b))
         })?;
         let sequence_scc_config = b.scope(f.sequence_scc_config, |b| {
             Av2SequenceSccConfig::parse(b, single)

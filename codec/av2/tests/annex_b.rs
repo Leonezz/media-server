@@ -517,6 +517,9 @@ fn a_single_picture_key_flushes_previous_pictures_without_an_order_hint() {
     for obu in [
         Av2Obu::decode_exact(&ivf[530..532]).unwrap(),
         Av2Obu::decode_exact(SINGLE).unwrap(),
+        // Single-picture syntax infers apply_grain. Supply the selected
+        // monochrome slot 0 with no scaling points (§5.18.10.1).
+        Av2Obu::decode_exact(&[5, 0x5c, 1, 0x40, 0, 0x20][..]).unwrap(),
         clk,
     ] {
         let size = obu.encoded_len();
@@ -524,6 +527,11 @@ fn a_single_picture_key_flushes_previous_pictures_without_an_order_hint() {
         offset += size;
     }
     let key = assembler.finish().unwrap().unwrap();
+    assert_eq!(key.frames()[0].info().fgm_id, Some(0));
+    assert_eq!(
+        key.frames()[0].film_grain_offset(),
+        Some(532 + SINGLE.len())
+    );
     assert_eq!(key.frames()[0].info().order_hint, None);
     assert_eq!(key.frames()[0].output(), Av2Output::Immediate);
     let result = order.observe_unit(&key, |_| 2).unwrap().pop().unwrap();

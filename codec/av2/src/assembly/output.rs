@@ -1,11 +1,11 @@
-//! AV2 §§5.18.2, 7.21 and 7.23. Only a committed instruction releases a
+//! AV2 §§5.18.2, 7.3.2, 7.21 and 7.23. Only a committed instruction releases a
 //! picture here. A cut recording does not imply a decoder end-of-sequence flush.
 
-use super::{Av2AssemblyPosition, Av2CodedFrame, Av2Output, Av2TemporalUnit};
-use crate::{
-    frame::{Av2ReferenceState, leading},
-    obu::Av2ObuType as Kind,
+use super::{
+    Av2AssemblyError as Problem, Av2AssemblyPosition, Av2CodedFrame, Av2Output, Av2TemporalUnit,
 };
+use crate::{frame::leading, obu::Av2ObuType as Kind, seq::MAX_NUM_MLAYERS};
+use std::collections::BTreeMap;
 
 /// Implicit pictures released around one frame instruction. The current
 /// immediate output or show-existing display is supplied by the instruction
@@ -16,22 +16,63 @@ pub struct Av2ImplicitOutputs<T> {
     pub after: Vec<T>,
 }
 
-/// Tracks a single-layer sequence across committed temporal units. Only the
-/// order hints resolved by the frame parser participate in the output order.
+impl<T> Av2ImplicitOutputs<T> {
+    fn empty() -> Self {
+        Self {
+            before: Vec::new(),
+            after: Vec::new(),
+        }
+    }
+}
+
+/// Tracks independent extended layers across committed temporal units.
+/// All temporal layers of one stream share a single output order (§7.21.6).
+/// A stream can be absent from any number of units without losing its pending
+/// pictures (§7.3.1). All embedded layers participate. The caller chooses
+/// which texture and auxiliary pictures to present (§7.21.1).
 #[derive(Debug)]
 pub struct Av2OutputOrder<T> {
     position: Option<Av2AssemblyPosition>,
-    references: Av2ReferenceState,
+    layers: BTreeMap<u8, Box<LayerOutput<T>>>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct LayerOutput<T> {
     // Sorted by display order. Each implicit picture appears once even if it
     // occupies several slots, so this list is bounded by NumRefFrames.
     pending: Vec<Pending<T>>,
-    last_output: Option<i32>,
+    last_output: [Option<i32>; MAX_NUM_MLAYERS as usize],
     open_limit: Option<i32>,
 }
 
-#[derive(Debug)]
-struct Pending<T> {
+/// Lexicographic form of OrderHint * (max_mlayer_id + 1) + obu_mlayer_id.
+/// This also represents the successor of the largest possible 32-bit key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DisplayPosition {
     hint: i32,
+    mlayer: u8,
+}
+
+impl DisplayPosition {
+    fn successor(self, max_m: u8) -> Self {
+        if self.mlayer == max_m {
+            // OrderHint is at most 2^29 - 1.
+            Self {
+                hint: self.hint + 1,
+                mlayer: 0,
+            }
+        } else {
+            Self {
+                hint: self.hint,
+                mlayer: self.mlayer + 1,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Pending<T> {
+    position: DisplayPosition,
     slots: u16,
     id: T,
 }
@@ -40,16 +81,23 @@ impl<T> Default for Av2OutputOrder<T> {
     fn default() -> Self {
         Self {
             position: None,
-            references: Av2ReferenceState::default(),
+            layers: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> Default for LayerOutput<T> {
+    fn default() -> Self {
+        Self {
             pending: Vec::new(),
-            last_output: None,
+            last_output: [None; MAX_NUM_MLAYERS as usize],
             open_limit: None,
         }
     }
 }
 
 impl<T> Av2OutputOrder<T> {
-    /// Discard pending displays and the reference map without emitting output.
+    /// Discard pending displays without emitting output.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -60,9 +108,15 @@ impl<T> Av2OutputOrder<T> {
     /// implicit reconstructions, including a possible current reconstruction
     /// released during a multi-slot update (§7.23).
     ///
-    /// A gap, unavailable dependency, conflicting order or unsupported layer
-    /// yields None and invalidates the whole inference. An independent CLK
-    /// starts a new interval without releasing stale pictures across a gap.
+    /// A gap invalidates the inference. Each extended layer starts a fresh
+    /// interval at its own CLK or a restricted switch affecting every M layer.
+    /// Missing history leaves that layer's batches
+    /// empty without dropping another stream's proven releases. Returns None
+    /// if no layer of the TU can be tracked and no prior release is known.
+    /// At a confirmed §7.3.2 boundary the old sequence's outstanding outputs
+    /// belong to the first instruction's `before`, ordered by extended layer
+    /// then by its own display positions. These proven releases survive even
+    /// if the new sequence cannot be tracked.
     pub fn observe_unit(
         &mut self,
         unit: &Av2TemporalUnit,
@@ -70,147 +124,250 @@ impl<T> Av2OutputOrder<T> {
     ) -> Option<Vec<Av2ImplicitOutputs<T>>> {
         if !self.position.as_ref().is_some_and(|p| unit.follows(p)) {
             self.reset();
-            if unit.frames().first()?.header().obu_type != Kind::ClosedLoopKey {
-                return None;
+        }
+        let mut previous = Vec::new();
+        if unit.ends_previous_multistream() {
+            // Include streams absent from this TU. Different streams need
+            // not have comparable order hints or aligned random access points.
+            for layer in self.layers.values_mut() {
+                layer.flush(None, &mut previous);
             }
+            self.reset();
         }
         let mut result = Vec::with_capacity(unit.frames().len());
-        for (i, frame) in unit.frames().iter().enumerate() {
-            let Some(outputs) = self.advance(frame, i == 0, id(i)) else {
-                self.reset();
-                return None;
-            };
-            result.push(outputs);
-        }
-        if unit.frames().first()?.header().obu_type == Kind::OpenLoopKey {
-            // The sole output in this layer is last, including a possible
-            // regular output or SEF following a hidden OLK.
-            self.open_limit = unit.frames().last()?.info().display_order_hint();
+        let mut tracked = false;
+        for frames in unit
+            .frames()
+            .chunk_by(|a, b| a.header().xlayer_id() == b.header().xlayer_id())
+        {
+            let first = frames.first()?;
+            let x = first.header().xlayer_id();
+            let start = result.len();
+            if self.layers.contains_key(&x) || starts_interval(first) {
+                let layer = self.layers.entry(x).or_default();
+                for (i, frame) in frames.iter().enumerate() {
+                    // Conflicts already fail assembly. A partial caller
+                    // history cannot establish any additional releases.
+                    let Ok(Some(batch)) = layer.advance(frame, i == 0, id(start + i)) else {
+                        break;
+                    };
+                    result.push(batch);
+                }
+            }
+            if result.len() == start + frames.len() {
+                tracked = true;
+            } else {
+                self.layers.remove(&x);
+                result.truncate(start);
+                result.resize_with(start + frames.len(), Av2ImplicitOutputs::empty);
+            }
         }
         self.position = Some(unit.position());
-        Some(result)
+        if !previous.is_empty() {
+            let first = result.first_mut()?;
+            previous.append(&mut first.before);
+            first.before = previous;
+            tracked = true;
+        }
+        tracked.then_some(result)
     }
+}
 
+// §5.18.2 resets OrderHint and makes all old slots of dependent layers
+// ineligible. With an independent M layer there may still be prior outputs.
+fn starts_interval(frame: &Av2CodedFrame) -> bool {
+    let header = frame.header();
+    let seq = frame.config().syntax();
+    header.obu_type == Kind::ClosedLoopKey
+        || (frame.info().restricted_prediction_switch == Some(true)
+            && (0..=seq.prefix.max_mlayer_id).all(|m| seq.layer_present(m, header.mlayer_id())))
+}
+
+/// Validate while the TU can still be rejected. Production uses zero-sized
+/// producer IDs and the same transitions later replayed by observe_unit.
+/// A partial join cannot establish the high bits of earlier display hints.
+pub(super) fn validate(
+    state: &mut Option<Box<LayerOutput<()>>>,
+    frame: &Av2CodedFrame,
+    first: bool,
+) -> Result<(), Problem> {
+    if state.is_none() && first && starts_interval(frame) {
+        *state = Some(Box::default());
+    }
+    let Some(order) = state else { return Ok(()) };
+    if order.advance(frame, first, ())?.is_none() {
+        *state = None;
+    }
+    Ok(())
+}
+
+impl<T> LayerOutput<T> {
     fn advance(
         &mut self,
         frame: &Av2CodedFrame,
         first: bool,
         id: T,
-    ) -> Option<Av2ImplicitOutputs<T>> {
+    ) -> Result<Option<Av2ImplicitOutputs<T>>, Problem> {
         let header = frame.header();
         let kind = header.obu_type;
-        let seq = &frame.config().syntax().prefix;
+        let seq = frame.config().syntax();
+        let max_m = seq.prefix.max_mlayer_id;
+        let m = header.mlayer_id();
         let info = frame.info();
-        if header.xlayer_id() != 0
-            || seq.max_mlayer_id != 0
-            || seq.max_tlayer_id != 0
-            || info.missing_reference_history()
-        {
-            return None;
-        }
-        let hint = info.display_order_hint()?;
-        let mut refresh = info.refresh_mask()?;
-        let mut result = Av2ImplicitOutputs {
-            before: Vec::new(),
-            after: Vec::new(),
+        let (Some(transition), Some(hint), Some(mut refresh)) = (
+            frame.output_transition,
+            info.display_order_hint(),
+            info.refresh_mask(),
+        ) else {
+            return Ok(None);
         };
+        let mut result = Av2ImplicitOutputs::empty();
         if first && kind == Kind::ClosedLoopKey {
-            self.release_lower(i32::MAX, &mut result.before);
+            self.flush(None, &mut result.before);
             self.open_limit = None;
-            self.last_output = None;
+            self.last_output.fill(None);
         } else if first
             && !leading(kind)
             && let Some(limit) = self.open_limit.take()
         {
-            // §7.21.5 flushes only frames preceding the OLK's output, before
-            // the obsolete pre-OLK and leading slots lose their validity.
-            self.release_lower(limit, &mut result.before);
-        }
-        if info.restricted_prediction_switch == Some(true) {
-            // §5.18.2 makes each eligible slot output before restricting its
-            // hint. In one layer this releases the whole ordered queue.
-            self.release_lower(i32::MAX, &mut result.before);
-            self.last_output = None;
+            // §7.21.5 compares the unscaled hint. This excludes every embedded
+            // layer of the OLK's own TU, even if its first M layer was absent.
+            self.flush(Some(limit), &mut result.before);
         }
 
-        let (available, stored) = self.references.output_transition(frame, first);
+        // A hidden OLK can be followed by the actual output, including SEF.
+        // All embedded output layers in the TU share one hint (§7.3.6).
+        if kind == Kind::OpenLoopKey
+            || (!first
+                && !leading(kind)
+                && self.open_limit.is_some()
+                && frame.output() != Av2Output::NotOutput)
+        {
+            self.open_limit = Some(hint);
+        }
         self.pending.retain_mut(|entry| {
-            entry.slots &= available;
+            entry.slots &= transition.available;
             entry.slots != 0
         });
+        if info.restricted_prediction_switch == Some(true) {
+            // §5.18.2 invokes output_frame_buffers in reference slot order
+            // for each affected picture. That may also release lower and
+            // consecutive pictures from independent embedded layers.
+            let mut restricted = transition.restricted;
+            while restricted != 0 {
+                let bit = 1 << restricted.trailing_zeros();
+                restricted &= !bit;
+                self.release_slot(bit, max_m, &mut result.before);
+            }
+            for layer in 0..=max_m {
+                if seq.layer_present(layer, m) {
+                    self.last_output[usize::from(layer)] = None;
+                }
+            }
+        }
+
+        let position = DisplayPosition {
+            hint,
+            mlayer: transition.output_mlayer,
+        };
         let mut insert = (frame.output() == Av2Output::Implicit).then_some(id);
         while refresh != 0 {
             let bit = 1 << refresh.trailing_zeros();
             refresh &= !bit;
-            if let Some(old) = self.pending.iter().find(|p| p.slots & bit != 0) {
-                // §7.23 invokes output_frame_buffers(i) before writing slot i.
-                let target = old.hint;
-                self.release_lower(target + 1, &mut result.before);
-                self.release_successive(target, &mut result.before);
-            }
-            if stored & bit == 0 {
+            // §7.23 invokes output_frame_buffers(i) before writing slot i.
+            self.release_slot(bit, max_m, &mut result.before);
+            if transition.stored & bit == 0 {
                 continue;
             }
             if let Some(id) = insert.take() {
-                self.check_hint(hint)?;
-                let at = self.pending.partition_point(|p| p.hint < hint);
+                self.check_hint(hint, m)?;
+                let at = self.pending.partition_point(|p| p.position < position);
                 self.pending.insert(
                     at,
                     Pending {
-                        hint,
+                        position,
                         slots: bit,
                         id,
                     },
                 );
             } else if frame.output() == Av2Output::Implicit
-                && let Some(entry) = self.pending.iter_mut().find(|p| p.hint == hint)
+                && let Some(entry) = self.pending.iter_mut().find(|p| p.position == position)
             {
                 // A previous overwrite may already have released this picture.
                 entry.slots |= bit;
             }
         }
         if insert.is_some() {
-            return None;
+            return Ok(None);
         }
         if matches!(
             frame.output(),
             Av2Output::Immediate | Av2Output::ShowExisting
         ) {
-            if !seq.monotonic_output_order_flag {
-                self.check_hint(hint)?;
+            if !seq.prefix.monotonic_output_order_flag {
+                self.check_hint(hint, m)?;
             }
-            // With an explicit SEF hint, this display does not consume the
-            // selected reference's independent implicit output (§7.21.4).
-            self.release_lower(hint, &mut result.before);
-            self.last_output = Some(hint);
-            self.release_successive(hint, &mut result.after);
+            // An explicit SEF hint uses the current M layer, and does not
+            // consume the selected reference's implicit output (§7.21.4).
+            self.release_while(|p| p < position, &mut result.before);
+            self.last_output[usize::from(m)] = Some(hint);
+            self.release_successive(position, max_m, &mut result.after);
         }
-        Some(result)
+        Ok(Some(result))
     }
 
-    // §7.3.6 requires strictly increasing hints in display order until a
-    // new coded sequence or a restricted switch starts another epoch.
-    fn check_hint(&self, hint: i32) -> Option<()> {
-        (hint >= 0
-            && self.last_output.is_none_or(|last| hint > last)
-            && !self.pending.iter().any(|p| p.hint == hint))
-        .then_some(())
+    // §7.3.6 orders coded output frame units separately for each X and M.
+    // A derived SEF belongs to the instruction's M for this constraint, even
+    // though §7.2 uses the original picture's M for output_frame_buffers.
+    fn check_hint(&self, hint: i32, mlayer: u8) -> Result<(), Problem> {
+        let position = DisplayPosition { hint, mlayer };
+        if hint < 0
+            || self.last_output[usize::from(mlayer)].is_some_and(|last| hint <= last)
+            || self.pending.iter().any(|p| p.position == position)
+        {
+            return Err(Problem::OutputOrder { mlayer, hint });
+        }
+        Ok(())
     }
 
-    fn release_lower(&mut self, limit: i32, output: &mut Vec<T>) {
-        while self.pending.first().is_some_and(|p| p.hint < limit) {
-            let next = self.pending.remove(0);
-            self.last_output = Some(next.hint);
-            output.push(next.id);
+    fn flush(&mut self, limit: Option<i32>, output: &mut Vec<T>) {
+        self.release_while(|p| limit.is_none_or(|limit| p.hint < limit), output);
+    }
+
+    fn release_while(
+        &mut self,
+        mut test: impl FnMut(DisplayPosition) -> bool,
+        output: &mut Vec<T>,
+    ) {
+        while self.pending.first().is_some_and(|p| test(p.position)) {
+            self.release(0, output);
         }
     }
 
-    fn release_successive(&mut self, mut hint: i32, output: &mut Vec<T>) {
-        // All hints are restricted to the 29-bit positive display domain.
-        while self.pending.first().is_some_and(|p| p.hint == hint + 1) {
-            hint += 1;
-            self.last_output = Some(hint);
-            output.push(self.pending.remove(0).id);
+    fn release(&mut self, index: usize, output: &mut Vec<T>) {
+        let next = self.pending.remove(index);
+        self.last_output[usize::from(next.position.mlayer)] = Some(next.position.hint);
+        output.push(next.id);
+    }
+
+    fn release_slot(&mut self, bit: u16, max_m: u8, output: &mut Vec<T>) {
+        if let Some(old) = self.pending.iter().find(|p| p.slots & bit != 0) {
+            let target = old.position;
+            self.release_while(|p| p <= target, output);
+            self.release_successive(target, max_m, output);
+        }
+    }
+
+    fn release_successive(&mut self, mut prev: DisplayPosition, max_m: u8, output: &mut Vec<T>) {
+        // A derived SEF can use a lower M layer with the same hint as an
+        // independent pending picture. Only the exact successor qualifies.
+        loop {
+            let next = prev.successor(max_m);
+            let Some(index) = self.pending.iter().position(|p| p.position == next) else {
+                break;
+            };
+            self.release(index, output);
+            prev = next;
         }
     }
 }

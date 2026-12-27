@@ -141,8 +141,28 @@ pub(super) struct ReferenceView<'a> {
     allowed: u16,
 }
 
+/// One committed instruction seen from §§5.18.2, 7.2 and 7.23. Slot masks
+/// describe the same reference state as the frame parser and producer map.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OutputTransition {
+    /// Valid, unrestricted slots after OLK invalidation, before a switch.
+    pub available: u16,
+    /// Slots whose order hints become restricted during this instruction.
+    pub restricted: u16,
+    /// Slots written with a valid copy of this reconstruction.
+    pub stored: u16,
+    /// A derived SEF orders the selected picture using its original M layer.
+    pub output_mlayer: u8,
+}
+
 impl Av2ReferenceState {
-    fn prepare(&mut self, seq: &Av2SequenceHeader, h: Av2ObuHeader, first: bool, restricted: bool) {
+    fn prepare(
+        &mut self,
+        seq: &Av2SequenceHeader,
+        h: Av2ObuHeader,
+        first: bool,
+        restricted: bool,
+    ) -> u16 {
         let kind = h.obu_type;
         if kind == Kind::ClosedLoopKey {
             if first {
@@ -173,13 +193,19 @@ impl Av2ReferenceState {
                 self.known |= slot_mask(seq) & !keep.refreshed;
             }
         }
+        let mut newly_restricted = 0;
         if restricted {
-            for p in self.slots.iter_mut().flatten() {
-                if seq.layer_present(p.header.mlayer_id(), h.mlayer_id()) {
+            for (i, slot) in self.slots.iter_mut().enumerate() {
+                if let Some(p) = slot
+                    && p.order_hint != RESTRICTED_OH
+                    && seq.layer_present(p.header.mlayer_id(), h.mlayer_id())
+                {
+                    newly_restricted |= 1 << i;
                     p.order_hint = RESTRICTED_OH;
                 }
             }
         }
+        newly_restricted
     }
 
     /// Track a completed assembler frame for a subsequent contextual inspection.
@@ -189,31 +215,46 @@ impl Av2ReferenceState {
         self.commit_frame(frame, first_picture_in_tu);
     }
 
-    /// Valid, unrestricted slots just before §7.23, then the slots actually
-    /// populated by the new reconstruction. The output process must release
-    /// overwritten pictures in slot order, including multi-slot refreshes.
+    /// Keep pre-switch releases separate from §7.23 overwrites. Both must be
+    /// processed in slot order, including multi-slot refreshes.
     pub(crate) fn output_transition(
         &mut self,
         frame: &Av2CodedFrame,
         first_picture_in_tu: bool,
-    ) -> (u16, u16) {
-        self.prepare_frame(frame, first_picture_in_tu);
-        let mut eligible = 0;
+    ) -> Option<OutputTransition> {
+        let restricted = self.prepare_frame(frame, first_picture_in_tu);
+        let mut available = restricted;
         for (i, slot) in self.slots.iter().enumerate() {
             if slot.is_some_and(|p| p.order_hint != RESTRICTED_OH) {
-                eligible |= 1 << i;
+                available |= 1 << i;
             }
         }
-        (eligible, self.commit_frame(frame, first_picture_in_tu))
+        let info = frame.info();
+        let output_mlayer = match (info.frame_to_show_map_idx, info.sef_order_hint) {
+            (Some(slot), None) => self.slots[usize::from(slot)].map(|p| p.header.mlayer_id()),
+            _ => Some(frame.header().mlayer_id()),
+        };
+        // Even an unresolved join updates the parser's knowledge of the
+        // reference map. It does not establish an output-order constraint.
+        let stored = self.commit_frame(frame, first_picture_in_tu);
+        if info.missing_reference_history() {
+            return None;
+        }
+        Some(OutputTransition {
+            available,
+            restricted,
+            stored,
+            output_mlayer: output_mlayer?,
+        })
     }
 
-    fn prepare_frame(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) {
+    fn prepare_frame(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) -> u16 {
         self.prepare(
             frame.config().syntax(),
             frame.header(),
             first_picture_in_tu,
             frame.info().restricted_prediction_switch == Some(true),
-        );
+        )
     }
 
     // Return only newly populated slots. Key and switch refresh masks can

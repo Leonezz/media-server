@@ -5,8 +5,6 @@ use super::{Av2Level, Av2SequenceHeaderPrefix};
 use crate::errors::{Av2CodecError, Av2CodecResult};
 use wire_codec::{BitCursor, FieldSpec, ScopeSpec, WireSchema};
 
-const MAX_TILE_WIDTH: u32 = 4096;
-const MAX_TILE_AREA: u32 = 4096 * 2304;
 const MAX_TILE_COLS: u32 = 64;
 const MAX_TILE_ROWS: u32 = 64;
 
@@ -59,8 +57,8 @@ fn tile_log2(block: u32, target: u32) -> u32 {
     u32::BITS - (target.div_ceil(block) - 1).leading_zeros()
 }
 
-// §9.2 Tile_Width_Scaling_Factor and Tile_Area_Scaling_Factor are
-// specified in quarters. Return the integer multiplier after scaling.
+// Syntax uses superblocks. Reuse the Annex A.4 luma-sample limits
+// applied to both the full sequence and any declared operating points.
 fn limits(
     seq: &Av2SequenceHeaderPrefix,
     sb: u32,
@@ -71,20 +69,11 @@ fn limits(
     if level == Av2Level::MaximumParameters {
         return Ok((cols, rows * cols));
     }
-    if matches!(level, Av2Level::Reserved(_)) {
-        return Err(Av2CodecError::invalid("seq_level_idx", level.as_u8()));
-    }
-    let shift = u32::from(seq.seq_tier) + u32::from(level.as_u8() >= Av2Level::Level80.as_u8());
-    let shift = if level.as_u8() < Av2Level::Level70.as_u8() {
-        0
-    } else {
-        shift
-    };
-    let area_shift = shift + u32::from(level.as_u8() >= Av2Level::Level70.as_u8());
-    Ok((
-        (MAX_TILE_WIDTH << shift) / sb,
-        (MAX_TILE_AREA << area_shift) / (sb * sb),
-    ))
+    let tier = level
+        .limits()
+        .and_then(|limits| limits.tier(seq.seq_tier))
+        .ok_or_else(|| Av2CodecError::invalid("seq_level_idx", level.as_u8()))?;
+    Ok((tier.max_tile_width / sb, tier.max_tile_area / (sb * sb)))
 }
 
 fn increments<B: BitCursor>(
@@ -382,6 +371,60 @@ impl Av2TileInfo {
         self.internal_edges.is_multiple_of(size)
     }
 
+    /// Internal column and row starts in luma samples. Each axis starts at
+    /// zero, so the number of starts here is one less than the tile count.
+    /// The LCR alignment check needs all positions, including nonuniform ones.
+    pub(crate) fn tile_starts<'a>(
+        &'a self,
+        seq: &'a super::Av2SequenceHeader,
+        size: (u32, u32),
+        kind: crate::obu::Av2ObuType,
+        intra: bool,
+    ) -> (
+        impl Iterator<Item = u32> + 'a,
+        impl Iterator<Item = u32> + 'a,
+    ) {
+        let effective = self.layout.as_ref().or_else(|| {
+            seq.sequence_tile_config
+                .as_ref()
+                .filter(|_| kind != crate::obu::Av2ObuType::BridgeFrame)
+                .map(|cfg| &cfg.layout)
+        });
+        let explicit = match effective {
+            Some(Av2TileLayout::Explicit(e)) => Some(e),
+            _ => None,
+        };
+        let sb = seq.frame_superblock_size(intra);
+        let uniform_sb = seq.sequence_partition_config.superblock_size();
+        let starts = |pixels: u32, count: u16, sizes: Option<&'a [u16]>| {
+            // §§5.18.7.4–5. Uniform spacing uses the sequence superblock size,
+            // including for inherited layouts and intra-only pictures.
+            let full = pixels.next_multiple_of(8) / uniform_sb;
+            let bits = tile_log2(1, u32::from(count));
+            let base = full >> bits;
+            let extra = full - (base << bits);
+            (0..u32::from(count - 1)).scan(0u32, move |offset, i| {
+                *offset += match sizes {
+                    Some(values) => (u32::from(values[i as usize]) + 1) * sb,
+                    None => (base + u32::from(base == 0 || i < extra)) * uniform_sb,
+                };
+                Some(*offset)
+            })
+        };
+        (
+            starts(
+                size.0,
+                self.grid.columns,
+                explicit.map(|e| e.width_in_sbs_minus_1.as_slice()),
+            ),
+            starts(
+                size.1,
+                self.grid.rows,
+                explicit.map(|e| e.height_in_sbs_minus_1.as_slice()),
+            ),
+        )
+    }
+
     pub(crate) fn retained_heap_bytes(&self) -> usize {
         match &self.layout {
             None => 0,
@@ -450,45 +493,15 @@ impl Av2TileInfo {
             }
             tile_size_bytes_minus_1 = Some(b.u8_bits(f.tile_size_bytes_minus_1, 2)?);
         }
-        let effective = layout.as_ref().or_else(|| {
-            seq.sequence_tile_config
-                .as_ref()
-                .filter(|_| !bridge)
-                .map(|cfg| &cfg.layout)
-        });
-        let internal_edges = match effective {
-            Some(Av2TileLayout::Explicit(e)) => {
-                let edges = |sizes: &[u16]| {
-                    sizes
-                        .iter()
-                        .rev()
-                        .skip(1)
-                        .fold(0, |mask, &n| mask | ((u32::from(n) + 1) * sb))
-                };
-                edges(&e.width_in_sbs_minus_1) | edges(&e.height_in_sbs_minus_1)
-            }
-            _ => {
-                // The low zero bits common to every cumulative start are
-                // exactly those common to every non-final tile dimension.
-                let edges = |pixels: u32, count: u16| {
-                    let sb = params.uniform_sb;
-                    let full = pixels.next_multiple_of(8) / sb;
-                    let bits = tile_log2(1, u32::from(count));
-                    let base = full >> bits;
-                    let extra = full - (base << bits);
-                    (0..u32::from(count - 1)).fold(0, |mask, i| {
-                        mask | ((base + u32::from(base == 0 || i < extra)) * sb)
-                    })
-                };
-                edges(size.0, grid.columns) | edges(size.1, grid.rows)
-            }
-        };
-        Ok(Self {
+        let mut tiles = Self {
             layout,
             context_update_tile_id,
             tile_size_bytes_minus_1,
             grid,
-            internal_edges,
-        })
+            internal_edges: 0,
+        };
+        let (columns, rows) = tiles.tile_starts(seq, size, kind, intra);
+        tiles.internal_edges = columns.chain(rows).fold(0, |mask, start| mask | start);
+        Ok(tiles)
     }
 }

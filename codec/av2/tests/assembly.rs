@@ -344,14 +344,14 @@ fn implicit_output_survives_mfh_selection_but_not_lost_order_history() {
         2,
     );
     one_output(&mut order, &pending, 4).unwrap();
-    let duplicate = ordered_picture(
-        &mut assembler,
-        Kind::RegularTileGroup,
-        Av2Output::Implicit,
-        2,
-        5,
-    );
-    assert!(one_output(&mut order, &duplicate, 5).is_none());
+    let duplicate = picture_at(Kind::RegularTileGroup, 0, Av2Output::Implicit, None, 2, 5);
+    assert!(matches!(
+        assemble(&mut assembler, vec![td(), seq(), duplicate]),
+        Err(Av2CodecError::Assembly {
+            offset: 24,
+            problem: Problem::OutputOrder { mlayer: 0, hint: 2 },
+        })
+    ));
     assert!(one_output(&mut order, &units[2], 6).is_none());
     one_output(&mut order, &units[0], 7).unwrap();
     one_output(&mut order, &units[1], 8).unwrap();
@@ -424,18 +424,21 @@ fn mfh_activation_and_size_override_do_not_mutate_old_snapshots() {
     let cfg = first.config().unwrap();
     assert_eq!(cfg.sequence_offset(), 2);
     assert_eq!(cfg.multi_frame_offset(), Some(24));
-    let next = picture(Kind::RegularTileGroup, 1, Av2Output::Immediate, None);
+    let next = picture_at(Kind::RegularTileGroup, 1, Av2Output::Immediate, None, 5, 2);
     let second = assemble(&mut a, vec![td(), next.clone()]).unwrap();
     assert!(cfg.same_decoder_config(second.config().unwrap()));
     assert_eq!(second.display_size(), Some((64, 48)));
-    let third = assemble(&mut a, vec![td(), mfh(60, 40), next.clone()]).unwrap();
+    let resized = picture_at(Kind::RegularTileGroup, 1, Av2Output::Immediate, None, 6, 2);
+    let third = assemble(&mut a, vec![td(), mfh(60, 40), resized]).unwrap();
     assert_eq!(third.display_size(), Some((60, 40)));
     assert!(!cfg.same_decoder_config(third.config().unwrap()));
-    let smaller = picture(
+    let smaller = picture_at(
         Kind::RegularTileGroup,
         1,
         Av2Output::Immediate,
         Some((32, 24)),
+        7,
+        2,
     );
     let fourth = assemble(&mut a, vec![td(), smaller]).unwrap();
     assert_eq!(fourth.display_size(), Some((32, 24)));
@@ -703,7 +706,7 @@ fn explicit_inter_header(slot: u8, refresh: u8, primary: Option<u8>) -> MsbBitWr
     bits.write_bit(true); // inter
     bits.write_bit(true); // immediate
     bits.write_bit(true); // frame_size_override_flag
-    bits.write_bits(7, 1).unwrap();
+    bits.write_bits(7, 2).unwrap(); // after both the key and a possible RAS at 1
     bits.write_bit(primary.is_some());
     bits.write_bit(false); // cross-frame CDF allowed
     if let Some(index) = primary {
@@ -732,7 +735,14 @@ fn inherited_size_uses_only_live_slots_and_a_failure_forgets_the_map() {
     let mut a = Av2TemporalAssembler::default();
     a.install_external_parameters(46, std::slice::from_ref(&sequence))
         .unwrap();
-    let key = picture(Kind::ClosedLoopKey, 0, Av2Output::Immediate, Some((64, 48)));
+    let key = picture_at(
+        Kind::ClosedLoopKey,
+        0,
+        Av2Output::Immediate,
+        Some((64, 48)),
+        0,
+        0,
+    );
     let first = a.assemble_external_unit(100, vec![key.clone()]).unwrap();
     let mut state = Av2ReferenceState::default();
     state.observe(&first.frames()[0], true);
@@ -881,14 +891,16 @@ fn bridge_crops_the_source_and_show_existing_observes_the_completed_replacement(
     bits.write_bits(7, 47).unwrap();
     bits.write_bit(true); // trailing one
     let bridge = obu(Kind::BridgeFrame, bits);
-    let sef = group(Kind::RegularSef, 0xc6); // slot zero, derive hint
-    let unit = assemble(&mut a, vec![td(), bridge, sef.clone()]).unwrap();
+    // The bridge inherits hint 0 from the already displayed key. An explicit
+    // hint 1 can display the replacement without repeating that output hint.
+    let unit = assemble(&mut a, vec![td(), bridge, access::show_slot(0, 1)]).unwrap();
     let info = unit.frames()[0].info();
     assert_eq!(info.refresh_mask(), Some(1));
     assert_eq!(info.base_q_idx(), Some(66));
     assert_eq!(info.display_order_hint(), Some(0));
     assert!(info.tile_info.is_some() && info.tile_groups.is_empty());
     assert_eq!(unit.display_size(), Some((64, 48)));
+    let sef = group(Kind::RegularSef, 0xc6); // cannot derive after being shown
     assert!(assemble(&mut a, vec![td(), sef]).is_err());
 }
 
@@ -1153,9 +1165,11 @@ fn continuation_groups_belong_to_the_same_picture_and_keep_source_positions() {
     );
     let layer = Av2ObuHeader::try_new(Kind::ClosedLoopKey, 0, Some((1, 0))).unwrap();
     let wrong = Av2Obu::try_new(layer, tail.payload().clone()).unwrap();
+    // M1 is outside the activated sequence. An orphan in a legal layer
+    // still fails the continuation checks above.
     rejected(
         vec![td(), two_columns, head, wrong],
-        Problem::OrphanContinuation,
+        Problem::LayerDependency,
     );
     for (byte, field) in [
         (0x10, "tile_start_and_end_present_flag"),
@@ -1400,7 +1414,7 @@ fn external_snapshots_survive_sample_errors_but_never_configuration_changes() {
     let first = a.assemble_external_unit(804, vec![key.clone()]).unwrap();
     assert_eq!(first.config().unwrap().multi_frame_offset(), Some(422));
     assert_eq!(first.display_size(), Some((64, 48)));
-    let next = picture(Kind::RegularTileGroup, 1, Av2Output::Immediate, None);
+    let next = picture_at(Kind::RegularTileGroup, 1, Av2Output::Immediate, None, 5, 2);
     let replaced = a
         .assemble_external_unit(904, vec![mfh(32, 16), next.clone()])
         .unwrap();
@@ -1410,7 +1424,18 @@ fn external_snapshots_survive_sample_errors_but_never_configuration_changes() {
         a.assemble_external_unit(1004, vec![next.clone(), next.clone()])
             .is_err()
     );
-    let recovered = a.assemble_external_unit(1104, vec![key.clone()]).unwrap();
+    // A successfully replaced external MFH is unavailable even after
+    // recovering from a broken TU. Reinstalling the declaration is explicit.
+    assert!(matches!(
+        a.assemble_external_unit(1104, vec![key.clone()]),
+        Err(Av2CodecError::Assembly {
+            problem: Problem::MissingMultiFrame(1),
+            ..
+        })
+    ));
+    a.install_external_parameters(400, &[seq(), mfh(64, 48)])
+        .unwrap();
+    let recovered = a.assemble_external_unit(1204, vec![key.clone()]).unwrap();
     assert_eq!(recovered.display_size(), Some((64, 48)));
     a.install_external_parameters(1400, &[seq()]).unwrap();
     assert!(matches!(
@@ -1428,6 +1453,68 @@ fn external_snapshots_survive_sample_errors_but_never_configuration_changes() {
     a.install_external_parameters(2000, &[seq()]).unwrap();
     a.reset();
     assert!(a.assemble_external_unit(2100, vec![clk()]).is_err());
+}
+
+#[test]
+fn leading_only_headers_are_unavailable_to_regular_frames_after_open_access() {
+    let mfh = Av2Obu::decode_exact(&[2, 0x0c, 0xc2][..]).unwrap();
+    let mut base = Av2TemporalAssembler::default();
+    base.assemble_external_unit(20, vec![seq(), clk()]).unwrap();
+    base.assemble_external_unit(300, vec![seq(), access::open_key_at(4)])
+        .unwrap();
+    let leading = picture_at(Kind::LeadingTileGroup, 1, Av2Output::Immediate, None, 2, 2);
+    let unit = base
+        .assemble_external_unit(400, vec![seq(), mfh.clone(), leading])
+        .unwrap();
+    assert_eq!(unit.config().unwrap().multi_frame_offset(), Some(422));
+    assert!(base.parameter_offsets().any(|o| o == 300));
+    let regular = picture_at(Kind::RegularTileGroup, 1, Av2Output::Immediate, None, 5, 3);
+    assert!(matches!(
+        base.clone()
+            .assemble_external_unit(500, vec![regular.clone()]),
+        Err(Av2CodecError::Assembly {
+            offset: 500,
+            problem: Problem::MissingMultiFrame(1),
+            ..
+        })
+    ));
+    let next = base
+        .assemble_external_unit(500, vec![mfh, regular])
+        .unwrap();
+    assert_eq!(next.config().unwrap().multi_frame_offset(), Some(500));
+    assert_eq!(next.config().unwrap().sequence_offset(), 300);
+    assert!(!base.parameter_offsets().any(|o| matches!(o, 400 | 422)));
+}
+
+#[test]
+fn external_mfh_retirement_is_transactional_and_survives_new_closed_keys() {
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(400, &[seq(), mfh(64, 48)])
+        .unwrap();
+    let key = picture(Kind::ClosedLoopKey, 1, Av2Output::Immediate, None);
+    a.assemble_external_unit(800, vec![key.clone()]).unwrap();
+    let next = picture_at(Kind::RegularTileGroup, 1, Av2Output::Immediate, None, 5, 2);
+    assert!(
+        a.assemble_external_unit(900, vec![mfh(32, 16), next.clone(), next.clone()])
+            .is_err()
+    );
+    let old = a.assemble_external_unit(1000, vec![key.clone()]).unwrap();
+    assert_eq!(old.config().unwrap().multi_frame_offset(), Some(422));
+    a.assemble_external_unit(1200, vec![mfh(64, 48), next.clone()])
+        .unwrap();
+    let repeated = a.assemble_external_unit(1300, vec![key.clone()]).unwrap();
+    assert_eq!(repeated.config().unwrap().multi_frame_offset(), Some(422));
+    a.assemble_external_unit(1500, vec![mfh(32, 16), next])
+        .unwrap();
+    assert!(!a.parameter_offsets().any(|o| o == 422));
+    assert!(matches!(
+        a.assemble_external_unit(1600, vec![key]),
+        Err(Av2CodecError::Assembly {
+            problem: Problem::MissingMultiFrame(1),
+            ..
+        })
+    ));
+    assert_eq!(old.display_size(), Some((64, 48)));
 }
 
 #[test]
@@ -1835,9 +1922,12 @@ fn only_resolved_parameter_obus_can_certify_a_random_access_point() {
     )
     .unwrap();
     assert!(unit.is_closed_random_access());
-    for kind in [Kind::OperatingPointSet, Kind::BufferRemovalTiming] {
+    for (kind, bytes) in [
+        (Kind::OperatingPointSet, &[0x80, 0x40][..]),
+        (Kind::BufferRemovalTiming, &[0x02][..]),
+    ] {
         let parameter =
-            Av2Obu::try_new(Av2ObuHeader::new(kind), Bytes::from_static(&[0x80])).unwrap();
+            Av2Obu::try_new(Av2ObuHeader::new(kind), Bytes::from_static(bytes)).unwrap();
         let mut records = vec![td(), seq(), clk()];
         records.insert(
             if kind == Kind::OperatingPointSet {
@@ -1848,11 +1938,15 @@ fn only_resolved_parameter_obus_can_certify_a_random_access_point() {
             parameter,
         );
         let unit = assemble(&mut Av2TemporalAssembler::default(), records).unwrap();
-        assert_eq!(
-            unit.random_access(),
-            Av2RandomAccess::RequiresContext,
-            "{kind:?}"
-        );
+        assert_eq!(unit.random_access(), Av2RandomAccess::Closed, "{kind:?}");
+        let binding = unit.frames()[0].removal_timings().first();
+        if kind == Kind::BufferRemovalTiming {
+            let binding = binding.unwrap();
+            assert_eq!(binding.obu_index, 2);
+            assert!(binding.operating_points.is_none());
+        } else {
+            assert!(binding.is_none());
+        }
     }
 }
 
@@ -1949,7 +2043,29 @@ fn random_access_is_independent_in_each_extended_layer() {
     assert_eq!(next.frames()[0].config().sequence_offset(), 2);
     assert_eq!(next.frames()[1].header().xlayer_id(), 1);
     assert_eq!(next.random_access(), Av2RandomAccess::RequiresContext);
-    assert!(assemble(&mut a, vec![td(), regular()]).is_ok());
+    let later = Av2Obu::decode_exact(&IVF[532..551]).unwrap();
+    assert!(assemble(&mut a, vec![td(), later]).is_ok());
+}
+
+#[test]
+fn layer_limits_apply_to_padding_only_after_sequence_activation() {
+    for bytes in [[2, 0xe4, 0x20], [2, 0xe5, 0]] {
+        let padding = Av2Obu::decode_exact(&bytes[..]).unwrap();
+        let mut assembler = Av2TemporalAssembler::default();
+        let error =
+            assemble(&mut assembler, vec![td(), seq(), clk(), padding.clone()]).unwrap_err();
+        assert_eq!(error.assembly_offset(), Some(242));
+        assert!(matches!(
+            error,
+            Av2CodecError::Assembly {
+                problem: Problem::LayerDependency,
+                ..
+            }
+        ));
+        assemble(&mut assembler, vec![td(), seq(), clk()]).unwrap();
+        let error = assemble(&mut assembler, vec![td(), padding, regular()]).unwrap_err();
+        assert_eq!(error.assembly_offset(), Some(2));
+    }
 }
 
 #[test]

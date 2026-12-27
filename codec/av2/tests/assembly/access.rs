@@ -70,7 +70,7 @@ pub(super) fn show_slot(slot: u8, hint: u8) -> Av2Obu {
 #[test]
 fn show_existing_resolves_before_overwrite_and_never_becomes_a_producer() {
     let mut a = Av2TemporalAssembler::default();
-    let key = picture(Kind::ClosedLoopKey, 0, Av2Output::NotOutput, None);
+    let key = picture_at(Kind::ClosedLoopKey, 0, Av2Output::NotOutput, None, 0, 0);
     let show = group(Kind::RegularSef, 0xc6);
     let first = assemble(&mut a, vec![td(), seq(), key, show]).unwrap();
     let mut sources = Av2ReferenceSources::default();
@@ -440,9 +440,26 @@ fn only_applying_grain_requires_a_film_grain_model() {
     bits.write_bits(16, 0x1234).unwrap();
     bits.byte_align_zero();
     bits.write_bits(8, 0xb0).unwrap();
-    let unit = assemble(&mut a, vec![td(), sequence, obu(Kind::ClosedLoopKey, bits)]).unwrap();
-    let info = unit.frames()[0].info();
+    let frame = obu(Kind::ClosedLoopKey, bits);
+    let info = Av2FrameInfo::inspect_bytes_with(
+        frame.payload().clone(),
+        Av2FrameContext {
+            header: frame.header(),
+            references: None,
+            first_picture_in_tu: true,
+            sequence: &sequence,
+            multi_frame: None,
+        },
+    )
+    .parsed
+    .unwrap();
     assert_eq!(info.fgm_id, Some(5));
     assert_eq!(info.grain_seed, Some(0x1234));
-    assert_eq!(unit.random_access(), Av2RandomAccess::RequiresContext);
+    assert!(matches!(
+        assemble(&mut a, vec![td(), sequence, frame]),
+        Err(Av2CodecError::Assembly {
+            problem: Problem::MissingFilmGrain(5),
+            ..
+        })
+    ));
 }

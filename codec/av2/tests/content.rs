@@ -415,9 +415,19 @@ fn key() -> Av2Obu {
     obu(&IVF[68..286])
 }
 
-fn open() -> Av2Obu {
-    // No long-term dependencies. Implicit output, hint and refresh slot zero.
-    obu(&[8, 0x14, 0xe4, 0x40, 0, 0x7c, 0, 0, 0xb0])
+fn open(hint: u8) -> Av2Obu {
+    use wire_codec::{BitWrite, MsbBitWriter};
+
+    let mut b = MsbBitWriter::new();
+    b.write_bits(3, 0b111).unwrap(); // first group, MFH 0, sequence 0
+    b.write_bits(3, 1).unwrap(); // long-term ID plus one
+    b.write_bits(3, 0).unwrap(); // no long-term dependencies
+    b.write_bit(true); // implicit output
+    b.write_bit(false); // inherited size
+    b.write_bits(7, hint.into()).unwrap();
+    b.write_bits(6, 0).unwrap(); // refresh slot 0, screen content, intra BC, disable CDF
+    b.write_bytes(&[0x7c, 0, 0, 0xb0]).unwrap();
+    Av2Obu::try_new(Av2ObuHeader::new(Kind::OpenLoopKey), b.into_bytes()).unwrap()
 }
 
 fn regular() -> Av2Obu {
@@ -582,7 +592,7 @@ fn late_conflicting_misplaced_and_oversized_declarations_do_not_commit() {
     )
     .unwrap();
     rejected(
-        a.install_external_parameters(20, &[oversized.clone()]),
+        a.install_external_parameters(20, std::slice::from_ref(&oversized)),
         20,
         Problem::ParameterLimit,
     );
@@ -738,16 +748,17 @@ fn open_keys_reset_the_active_ci_while_switch_access_reports_prior_dependencies(
         .unwrap();
     assert_eq!(inline.random_access(), Av2RandomAccess::OpenOrSwitch);
     assert_eq!(inline.config().unwrap().content_offset(), Some(522));
-    let reset = a.assemble_external_unit(600, vec![seq(), open()]).unwrap();
+    let reset = a.assemble_external_unit(600, vec![seq(), open(2)]).unwrap();
+    assert_eq!(reset.frames()[0].info().order_hint, Some(2));
     assert_eq!(reset.config().unwrap().content_offset(), None);
     assert!(!a.parameter_offsets().any(|offset| offset == 522));
     rejected(
-        a.assemble_external_unit(700, vec![seq(), obu(PQ), open()]),
+        a.assemble_external_unit(700, vec![seq(), obu(PQ), open(3)]),
         722,
         Problem::ContentChange(0),
     );
     let cold = a
-        .assemble_external_unit(800, vec![seq(), obu(PQ), open()])
+        .assemble_external_unit(800, vec![seq(), obu(PQ), open(3)])
         .unwrap();
     assert_eq!(cold.config().unwrap().color(), content(PQ).color());
     a.install_external_parameters(1000, &[seq(), obu(BT709)])
@@ -773,8 +784,8 @@ fn embedded_layer_inheritance_uses_the_highest_reachable_declaration() {
             0x46,
             0x6f,
             0xf7,
-            if transitive { 0xd7 } else { 0xd6 },
-            0xd4,
+            0xd5,
+            if transitive { 0x7c } else { 0x6c },
             0x41,
             0xe2,
             0xee,
@@ -867,7 +878,8 @@ fn a_non_key_copy_after_an_open_key_must_match_both_the_original_and_reset_state
         let mut a = Av2TemporalAssembler::default();
         a.assemble_external_unit(0, vec![seq(), obu(raw), key()])
             .unwrap();
-        let reset = a.assemble_external_unit(300, vec![seq(), open()]).unwrap();
+        let reset = a.assemble_external_unit(300, vec![seq(), open(1)]).unwrap();
+        assert_eq!(reset.frames()[0].info().order_hint, Some(1));
         assert_eq!(reset.config().unwrap().content_interpretation(), None);
         let copy = a.assemble_external_unit(400, vec![obu(raw), regular()]);
         if raw == EMPTY {

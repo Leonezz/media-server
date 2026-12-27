@@ -1,0 +1,2140 @@
+//! AV2 §§5.10–12, 6.10–11 and 7.3.8.5. The local and global examples
+//! were packed independently from the syntax tables. THREE is the second
+//! local set emitted by AVM with two sets of three operating points.
+use bytes::Bytes;
+use codec_av2::{
+    assembly::{Av2AssemblyError, Av2TemporalAssembler},
+    content::{Av2Color, Av2ColorDescriptionIdc},
+    errors::{Av2CodecError, Av2CodecResult},
+    obu::{Av2Obu, Av2ObuHeader, Av2ObuStream, Av2ObuType as Kind, GLOBAL_XLAYER_ID as G},
+    ops::{
+        Av2BufferRemovalTiming as Timing, Av2OperatingPoint, Av2OperatingPointContext as Context,
+        Av2OperatingPointLayers as Layers, Av2OperatingPointSetSource as Source,
+        Av2OpsExtendedLayer, Av2OpsIntent as Intent, Av2OpsLayerSource as LayerSource,
+        Av2OpsMlayerInfoIdc as Idc,
+    },
+    seq::{Av2LayerMapError as Conflict, Av2Level, Av2Profile},
+};
+use std::collections::VecDeque;
+use wire_codec::{
+    BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireDecode, WireEncode, WireInspect,
+};
+
+const IVF: &[u8] = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+const LOCAL: &[u8] = &[
+    0x11, 0x48, 0x99, 0x90, 0xbc, 0x0b, 0x0c, 0x12, 0xd0, 2, 0x44, 2, 0x72, 0xaf, 0xc1, 0x44, 0xc0,
+    0x40,
+];
+const GLOBAL: &[u8] = &[
+    0x15, 0xc8, 0x1f, 0x29, 0, 9, 0x0e, 4, 0xd2, 0x20, 0, 0, 0, 0x80, 0x82, 0, 0x88, 0xcb, 0x40,
+    0x19, 0x88, 0x40,
+];
+const WIDE_SEQUENCE: [u8; 14] = [
+    0x0d, 4, 0x82, 0x0a, 0x95, 0xa7, 0xff, 0x1c, 0x39, 0xdd, 0xe4, 0x6e, 2, 0x20,
+];
+const WIDE_KEY: &[u8] = &[
+    0x0e, 0x10, 0xe2, 0x46, 0, 0, 0x13, 0xaa, 0x9a, 1, 0x22, 0xa5, 0x41, 0xc2, 0xc0,
+];
+const LEVEL_20: &[u8] = &[0x0a, 0x48, 9, 0, 8, 4, 0, 4, 0, 0x44, 0x40];
+const SIMPLE: &[u8] = &[8, 0x48, 9, 0, 0, 2, 0, 0x44, 0x40];
+const DELAYS_4_3: &[u8] = &[0x0a, 0x48, 9, 0, 0, 4, 0x94, 0x90, 8, 0x80, 0x40];
+const DELAYS_5_2: &[u8] = &[9, 0x48, 9, 0, 0, 3, 0x99, 0xc0, 0x22, 0x40];
+const DELAYS_5_3: &[u8] = &[0x0a, 0x48, 9, 0, 0, 4, 0x98, 0x90, 8, 0x80, 0x40];
+const THREE: &[u8] = &[
+    0x0e, 0x48, 0x0b, 0, 0, 2, 0, 0x44, 2, 0, 0x44, 2, 0, 0x44, 0x40,
+];
+const EMPTY_MAP: &[u8] = &[8, 0x48, 9, 0, 0, 2, 0, 0, 0x40];
+const CLEAR: &[u8] = &[3, 0x48, 8, 0x40];
+const RESET: &[u8] = &[3, 0x48, 0x80, 0x40];
+const GLOBAL_RESET: &[u8] = &[4, 0xc8, 0x1f, 0x80, 0x40];
+const NO_MAPS: &[u8] = &[
+    0x0c, 0xc8, 0x1f, 0x11, 0, 0, 5, 0x3f, 0xff, 0xff, 0xff, 0x80, 0x40,
+];
+const GLOBAL_2: &[u8] = &[0x0d, 0xc8, 0x1f, 0x11, 0, 1, 6, 0, 0, 0, 2, 0, 0x88, 0x40];
+const INHERIT_2: &[u8] = &[0x0d, 0xc8, 0x1f, 0x19, 0, 2, 6, 0, 0, 0, 2, 8, 0, 0x40];
+const SAME_SET: &[u8] = &[
+    0x14, 0xc8, 0x1f, 0x12, 0, 2, 6, 0, 0, 0, 2, 0x40, 0x44, 6, 0, 0, 0, 2, 8, 0, 0x40,
+];
+const BRT: &[u8] = &[4, 0x3c, 0x8b, 0x41, 0xc7];
+const BRT_ONE: &[u8] = &[3, 0x3c, 0x89, 0x82];
+const BRT_LAYER: &[u8] = &[2, 0x3c, 2];
+const BRT_MAX: &[u8] = &[6, 0x3c, 0x7f, 0xff, 0xff, 0xff, 0x7c];
+const OPS_PATH: &str = "open_bitstream_unit.operating_point_set_obu";
+const BRT_PATH: &str = "open_bitstream_unit.buffer_removal_timing_obu";
+
+fn obu(raw: &[u8]) -> Av2Obu {
+    Av2Obu::decode_exact(raw).unwrap()
+}
+
+fn check(raw: &[u8]) -> (Av2Obu, SyntaxTree) {
+    let input = Bytes::from([raw, SIMPLE].concat());
+    let (ordinary, suffix) = Av2Obu::decode_prefix(input.clone()).unwrap();
+    let (report, tail) = Av2Obu::inspect_prefix(input.clone());
+    assert_eq!(suffix, tail);
+    assert_eq!(tail.as_ref(), SIMPLE);
+    assert_eq!(ordinary, report.parsed.unwrap());
+    assert_eq!(ordinary.encode_to_vec().unwrap(), raw);
+    let payload = ordinary.payload();
+    assert_eq!(
+        payload.as_ptr(),
+        input[raw.len() - payload.len()..].as_ptr()
+    );
+    assert_eq!(
+        Av2Obu::try_new(ordinary.header(), payload.clone()).unwrap(),
+        ordinary
+    );
+    for cut in 1..raw.len() {
+        let mut split = VecDeque::with_capacity(raw.len());
+        split.resize(raw.len() - cut, 0u8);
+        split.extend(&raw[..cut]);
+        split.drain(..raw.len() - cut);
+        split.extend(&raw[cut..]);
+        assert_eq!(Av2Obu::decode_exact(split).unwrap(), ordinary);
+    }
+    let tree = report.tree;
+    assert!(tree.diagnostics.is_empty() && !tree.output_budget_exhausted);
+    assert_eq!(tree.root().unwrap().span.byte_range(), 0..raw.len());
+    for node in &tree.nodes {
+        assert_eq!(node.status, NodeStatus::Ok, "{}", node.name());
+        let mut next = node.span.start;
+        for child in tree
+            .nodes
+            .iter()
+            .filter(|c| c.parent == Some(node.id) && c.span.effective_bits != 0)
+        {
+            assert_eq!(child.span.start, next, "{}", child.name());
+            assert!(child.span.end.to_wire_bits() <= node.span.end.to_wire_bits());
+            next = child.span.end;
+        }
+        if next != node.span.start {
+            assert_eq!(node.span.end, next, "{}", node.name());
+        }
+    }
+    (ordinary, tree)
+}
+
+fn fields(tree: &SyntaxTree, scope: &str, checks: &[(&str, usize, usize, SyntaxValue)]) {
+    for (name, first, end, value) in checks {
+        let path = format!("{scope}.{name}");
+        let field = tree
+            .find_by_path(&path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert_eq!(&field.value, value, "{path}");
+        assert_eq!(
+            field.span.start,
+            BitPos::from_total_bits(0, *first),
+            "{path}"
+        );
+        assert_eq!(field.span.end, BitPos::from_total_bits(0, *end), "{path}");
+        for bit in *first..*end {
+            assert_eq!(
+                tree.node_at_bit(BitPos::from_total_bits(0, bit)),
+                BitHit::Node(field.id),
+                "{path}"
+            );
+        }
+    }
+}
+
+fn point(obu: &Av2Obu) -> &Av2OperatingPoint {
+    &obu.operating_point_set().unwrap().operating_points()[0]
+}
+
+#[test]
+fn local_fields_cover_alignment_timing_color_and_sparse_maps() {
+    use SyntaxValue::{Bool, UInt};
+    let (obu, tree) = check(LOCAL);
+    let set = obu.operating_point_set().unwrap();
+    assert!(set.ops_reset_flag);
+    assert_eq!(
+        (set.ops_id, set.priority(), set.intent()),
+        (3, 9, Intent::GainMap)
+    );
+    assert_eq!(set.parameters.unwrap().ops_mlayer_info_idc, None);
+    assert_eq!(set.operating_points().len(), 1);
+    assert_eq!(
+        obu.retained_heap_bytes(),
+        obu.payload().len() + size_of::<Av2OperatingPoint>()
+    );
+    let op = point(&obu);
+    assert_eq!(op.ops_data_size, 11);
+    assert_eq!(op.ops_op_intent, Some(Intent::Multiview));
+    let Layers::Local(layer) = op.layers else {
+        panic!()
+    };
+    let ptl = layer.ops_seq_profile_tier_level_info.unwrap();
+    assert_eq!(ptl.ops_seq_profile_idc, Av2Profile::Main420Ip1);
+    assert_eq!(ptl.ops_level_idx, Av2Level::Level41);
+    assert!(ptl.ops_tier_flag);
+    assert_eq!(ptl.ops_mlayer_count, 2);
+    let color = op.ops_color_info.unwrap();
+    assert_eq!(
+        color.ops_color_description_idc,
+        Av2ColorDescriptionIdc::Explicit
+    );
+    assert_eq!(
+        color.color(),
+        Some(Av2Color::try_new(9, 16, 9, true).unwrap())
+    );
+    let model = op.ops_decoder_model_info.unwrap();
+    assert_eq!(
+        (
+            model.ops_decoder_buffer_delay,
+            model.ops_encoder_buffer_delay
+        ),
+        (4, 1)
+    );
+    assert!(model.ops_low_delay_mode_flag);
+    assert_eq!(op.ops_initial_display_delay_minus_1, Some(15));
+    let map = layer.ops_mlayer_info;
+    assert_eq!(map.ops_mlayer_map, 5);
+    assert_eq!(
+        [0, 1, 2, 8].map(|m| map.tlayer_map(m)),
+        [Some(1), None, Some(3), None]
+    );
+
+    fields(
+        &tree,
+        OPS_PATH,
+        &[
+            ("descriptor.ops_reset_flag", 16, 17, Bool(true)),
+            ("descriptor.ops_id", 17, 21, UInt(3)),
+            ("descriptor.ops_cnt", 21, 24, UInt(1)),
+            ("parameters.ops_priority", 24, 28, UInt(9)),
+            ("parameters.ops_intent", 28, 35, UInt(5)),
+            ("parameters.ops_intent_present_flag", 35, 36, Bool(true)),
+            ("parameters.ops_ptl_present_flag", 36, 37, Bool(true)),
+            ("parameters.ops_color_info_present_flag", 37, 38, Bool(true)),
+            ("parameters.ops_reserved_2bits", 38, 40, UInt(0)),
+            ("operating_point_payload[0].ops_data_size", 40, 48, UInt(11)),
+            ("suffix.obu_extension_flag", 136, 137, Bool(false)),
+            ("suffix.trailing_one_bit", 137, 138, Bool(true)),
+        ],
+    );
+    let data = format!("{OPS_PATH}.operating_point_payload[0].data");
+    fields(
+        &tree,
+        &data,
+        &[
+            ("ops_op_intent", 48, 55, UInt(6)),
+            (
+                "ops_seq_profile_tier_level_info.ops_seq_profile_idc",
+                55,
+                60,
+                UInt(1),
+            ),
+            (
+                "ops_seq_profile_tier_level_info.ops_level_idx",
+                60,
+                65,
+                UInt(5),
+            ),
+            (
+                "ops_seq_profile_tier_level_info.ops_tier_flag",
+                65,
+                66,
+                Bool(true),
+            ),
+            (
+                "ops_seq_profile_tier_level_info.ops_mlayer_count",
+                66,
+                69,
+                UInt(2),
+            ),
+            (
+                "ops_seq_profile_tier_level_info.ops_ptl_reserved_2bits",
+                69,
+                71,
+                UInt(0),
+            ),
+            (
+                "ops_color_info.ops_color_description_idc.prefix[0].rg_bit",
+                71,
+                72,
+                Bool(false),
+            ),
+            (
+                "ops_color_info.ops_color_description_idc.remainder",
+                72,
+                74,
+                UInt(0),
+            ),
+            (
+                "ops_color_info.ops_color_description_idc.value",
+                74,
+                74,
+                UInt(0),
+            ),
+            ("ops_color_info.ops_color_primaries", 74, 82, UInt(9)),
+            (
+                "ops_color_info.ops_transfer_characteristics",
+                82,
+                90,
+                UInt(16),
+            ),
+            ("ops_color_info.ops_matrix_coefficients", 90, 98, UInt(9)),
+            ("ops_color_info.ops_full_range_flag", 98, 99, Bool(true)),
+            (
+                "ops_decoder_model_info_for_this_op_present_flag",
+                99,
+                100,
+                Bool(true),
+            ),
+            (
+                "ops_decoder_model_info.ops_decoder_buffer_delay",
+                100,
+                105,
+                UInt(4),
+            ),
+            (
+                "ops_decoder_model_info.ops_encoder_buffer_delay",
+                105,
+                108,
+                UInt(1),
+            ),
+            (
+                "ops_decoder_model_info.ops_low_delay_mode_flag",
+                108,
+                109,
+                Bool(true),
+            ),
+            (
+                "ops_initial_display_delay_present_flag",
+                109,
+                110,
+                Bool(true),
+            ),
+            ("ops_initial_display_delay_minus_1", 110, 114, UInt(15)),
+            ("ops_mlayer_info.ops_mlayer_map", 114, 122, UInt(5)),
+            (
+                "ops_mlayer_info.embedded_layer[0].ops_tlayer_map",
+                122,
+                126,
+                UInt(1),
+            ),
+            (
+                "ops_mlayer_info.embedded_layer[2].ops_tlayer_map",
+                126,
+                130,
+                UInt(3),
+            ),
+            ("byte_alignment[0].zero_bit", 130, 131, Bool(false)),
+            ("byte_alignment[5].zero_bit", 135, 136, Bool(false)),
+        ],
+    );
+    let code = tree
+        .find_by_path(&format!("{data}.ops_color_info.ops_color_primaries"))
+        .unwrap();
+    assert_eq!(&LOCAL[code.span.byte_range()], &[2, 0x44]);
+}
+
+#[test]
+fn global_fields_are_indexed_by_actual_extended_and_embedded_ids() {
+    use SyntaxValue::{Bool, UInt};
+    let (obu, tree) = check(GLOBAL);
+    let set = obu.operating_point_set().unwrap();
+    assert_eq!(
+        set.parameters.unwrap().ops_mlayer_info_idc,
+        Some(Idc::Explicit)
+    );
+    let Layers::Global(g) = &point(&obu).layers else {
+        panic!()
+    };
+    assert_eq!(g.ops_xlayer_map, 0x4000_0001);
+    assert_eq!(g.layers.len(), 2);
+    let agg = g.ops_aggregate_info.unwrap();
+    assert_eq!(agg.ops_config_idc.as_u8(), 1);
+    assert_eq!(agg.ops_aggregate_level_idx, Av2Level::Level50);
+    assert!(agg.ops_max_tier_flag);
+    assert_eq!(agg.ops_max_interop.as_u8(), 2);
+    assert_eq!((g.layers[0].xlayer_id, g.layers[1].xlayer_id), (0, 30));
+    assert_eq!(
+        g.layers[1]
+            .ops_seq_profile_tier_level_info
+            .unwrap()
+            .ops_seq_profile_idc,
+        Av2Profile::Main422Ip1
+    );
+    let LayerSource::Explicit(map) = g.layers[1].ops_mlayer_info else {
+        panic!()
+    };
+    assert_eq!(map.tlayer_map(0), Some(3));
+    assert_eq!(map.tlayer_map(1), Some(1));
+    assert_eq!(
+        obu.retained_heap_bytes(),
+        obu.payload().len() + size_of::<Av2OperatingPoint>() + 2 * size_of::<Av2OpsExtendedLayer>()
+    );
+    fields(
+        &tree,
+        OPS_PATH,
+        &[
+            ("parameters.ops_mlayer_info_idc", 46, 48, UInt(1)),
+            ("operating_point_payload[0].ops_data_size", 48, 56, UInt(14)),
+        ],
+    );
+    fields(
+        &tree,
+        &format!("{OPS_PATH}.operating_point_payload[0].data"),
+        &[
+            ("ops_aggregate_info.ops_config_idc", 56, 62, UInt(1)),
+            (
+                "ops_aggregate_info.ops_aggregate_level_idx",
+                62,
+                67,
+                UInt(6),
+            ),
+            ("ops_aggregate_info.ops_max_tier_flag", 67, 68, Bool(true)),
+            ("ops_aggregate_info.ops_max_interop", 68, 72, UInt(2)),
+            ("ops_xlayer_map", 74, 105, UInt(0x4000_0001)),
+            (
+                "extended_layer[0].ops_mlayer_info.ops_mlayer_map",
+                121,
+                129,
+                UInt(1),
+            ),
+            (
+                "extended_layer[30].ops_seq_profile_tier_level_info.ops_seq_profile_idc",
+                133,
+                138,
+                UInt(3),
+            ),
+            (
+                "extended_layer[30].ops_mlayer_info.ops_mlayer_map",
+                149,
+                157,
+                UInt(3),
+            ),
+            (
+                "extended_layer[30].ops_mlayer_info.embedded_layer[1].ops_tlayer_map",
+                161,
+                165,
+                UInt(1),
+            ),
+        ],
+    );
+    let (mask, _) = check(NO_MAPS);
+    let Layers::Global(g) = &point(&mask).layers else {
+        panic!()
+    };
+    assert_eq!(g.ops_xlayer_map, 0x7fff_ffff);
+    assert!(g.layers.is_empty());
+    assert_eq!(
+        mask.retained_heap_bytes(),
+        mask.payload().len() + size_of::<Av2OperatingPoint>()
+    );
+    let (sparse, _) = check(&[9, 0x48, 9, 0, 0, 3, 0x28, 2, 0, 0x40]);
+    let Layers::Local(l) = point(&sparse).layers else {
+        panic!()
+    };
+    assert_eq!(l.ops_mlayer_info.tlayer_map(5), Some(0));
+    assert_eq!(l.ops_mlayer_info.tlayer_map(7), Some(8));
+}
+
+#[test]
+fn removal_times_distinguish_absence_zero_and_maximum_rice_code() {
+    use SyntaxValue::{Bool, UInt};
+    let (obu, tree) = check(BRT);
+    let Timing::OperatingPoints(timing) = obu.buffer_removal_timing().unwrap() else {
+        panic!()
+    };
+    assert_eq!(timing.br_ops_id, 1);
+    assert_eq!(timing.br_time_op, [None, Some(0), Some(35)]);
+    assert_eq!(
+        obu.retained_heap_bytes(),
+        obu.payload().len() + 3 * size_of::<Option<u16>>()
+    );
+    fields(
+        &tree,
+        BRT_PATH,
+        &[
+            ("br_ops_dependent_flag", 16, 17, Bool(true)),
+            ("br_ops_id", 17, 21, UInt(1)),
+            ("br_ops_cnt", 21, 24, UInt(3)),
+            (
+                "operating_point[0].br_decoder_model_present_op_flag",
+                24,
+                25,
+                Bool(false),
+            ),
+            (
+                "operating_point[1].br_decoder_model_present_op_flag",
+                25,
+                26,
+                Bool(true),
+            ),
+            (
+                "operating_point[1].br_time_op.prefix[0].rg_bit",
+                26,
+                27,
+                Bool(false),
+            ),
+            ("operating_point[1].br_time_op.remainder", 27, 31, UInt(0)),
+            ("operating_point[1].br_time_op.value", 31, 31, UInt(0)),
+            (
+                "operating_point[2].br_decoder_model_present_op_flag",
+                31,
+                32,
+                Bool(true),
+            ),
+            (
+                "operating_point[2].br_time_op.prefix[2].rg_bit",
+                34,
+                35,
+                Bool(false),
+            ),
+            ("operating_point[2].br_time_op.remainder", 35, 39, UInt(3)),
+            ("operating_point[2].br_time_op.value", 39, 39, UInt(35)),
+            ("trailing_one_bit", 39, 40, Bool(true)),
+        ],
+    );
+    for (raw, expected) in [(BRT_LAYER, 0), (BRT_MAX, 511)] {
+        let (obu, tree) = check(raw);
+        let Timing::Layer(t) = obu.buffer_removal_timing().unwrap() else {
+            panic!()
+        };
+        assert_eq!(t.br_time, expected);
+        assert_eq!(obu.retained_heap_bytes(), obu.payload().len());
+        let end = 18 + usize::from(expected >> 4);
+        fields(
+            &tree,
+            BRT_PATH,
+            &[
+                ("br_ops_dependent_flag", 16, 17, Bool(false)),
+                (
+                    "br_time.remainder",
+                    end,
+                    end + 4,
+                    UInt(u64::from(expected & 15)),
+                ),
+                ("br_time.value", end + 4, end + 4, UInt(u64::from(expected))),
+            ],
+        );
+    }
+}
+
+fn sequence() -> Av2Obu {
+    obu(&IVF[46..68])
+}
+
+fn key() -> Av2Obu {
+    obu(&IVF[68..286])
+}
+
+fn regular() -> Av2Obu {
+    obu(&IVF[300..530])
+}
+
+fn source(offset: usize, external: bool) -> Source {
+    Source {
+        xlayer_id: 0,
+        ops_id: 1,
+        offset,
+        external,
+    }
+}
+
+fn invalid_at<T: std::fmt::Debug>(result: Av2CodecResult<T>, offset: usize, field: &str) {
+    let error = result.unwrap_err();
+    assert_eq!(error.assembly_offset(), Some(offset), "{error}");
+    let Av2CodecError::FrameHeader { source, .. } = error else {
+        panic!("{error}")
+    };
+    assert!(
+        matches!(*source, Av2CodecError::InvalidField {field: name, ..} if name == field),
+        "{source}"
+    );
+}
+
+#[test]
+fn assembly_binds_the_brt_to_its_original_obu_and_declared_set() {
+    let mut assembler = Av2TemporalAssembler::default();
+    // Preserve physical offsets even with a gap before the BRT.
+    for (offset, value) in [
+        (44, obu(&IVF[44..46])),
+        (46, obu(THREE)),
+        (61, sequence()),
+        (100, obu(BRT)),
+        (105, key()),
+    ] {
+        assert!(assembler.push(offset, value).unwrap().is_none());
+    }
+    let unit = assembler.finish().unwrap().unwrap();
+    assert!(unit.is_closed_random_access());
+    assert!(assembler.parameter_offsets().any(|x| x == 46));
+    let frame = &unit.frames()[0];
+    let binding = frame.removal_timings()[0];
+    assert_eq!(binding.obu_index, 3);
+    assert_eq!(frame.obu_range(), 4..5);
+    assert_eq!(binding.operating_points, Some(source(46, false)));
+    let record = &unit.obus()[binding.obu_index];
+    assert_eq!(record.offset, 100);
+    assert_eq!(
+        record.obu.buffer_removal_timing(),
+        obu(BRT).buffer_removal_timing()
+    );
+    assert_eq!(record.obu.encode_to_vec().unwrap(), BRT);
+
+    let next = assembler
+        .assemble_external_unit(400, vec![obu(BRT), regular()])
+        .unwrap();
+    let carried = next.frames()[0].removal_timings()[0];
+    assert_eq!(carried.obu_index, 0);
+    assert_eq!(carried.operating_points, binding.operating_points);
+    let independent = assembler
+        .assemble_external_unit(700, vec![sequence(), obu(BRT_LAYER), key()])
+        .unwrap();
+    assert!(independent.is_closed_random_access());
+    assert_eq!(
+        independent.frames()[0].removal_timings()[0].operating_points,
+        None
+    );
+    // The old declaration persists for sequential filtering but is no
+    // longer available as a reference at a cold start (§7.3.8.1).
+    invalid_at(
+        assembler.assemble_external_unit(1000, vec![sequence(), obu(BRT), key()]),
+        1022,
+        "br_ops_id",
+    );
+    assert!(!assembler.parameter_offsets().any(|x| x == 46));
+    assert_eq!(frame.removal_timings(), &[binding]);
+}
+
+#[test]
+fn external_origin_is_not_retroactively_changed_by_an_in_band_replacement() {
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(20, &[obu(THREE), sequence()])
+        .unwrap();
+    let first = a
+        .assemble_external_unit(100, vec![obu(BRT), key()])
+        .unwrap();
+    let external = first.frames()[0].removal_timings()[0];
+    assert_eq!(external.obu_index, 0);
+    assert_eq!(external.operating_points, Some(source(20, true)));
+    assert_eq!(first.obus().len(), 2);
+    let saved = first.frames()[0].config();
+    assert!(
+        saved
+            .external_parameters()
+            .eq([(20, &obu(THREE)), (20 + THREE.len(), &sequence())])
+    );
+    // A failed unit does not commit its attempted replacement or reset.
+    invalid_at(
+        a.assemble_external_unit(400, vec![obu(SIMPLE), obu(BRT), regular()]),
+        400 + SIMPLE.len(),
+        "br_ops_cnt",
+    );
+    invalid_at(
+        a.assemble_external_unit(700, vec![obu(CLEAR), obu(BRT), key()]),
+        700 + CLEAR.len(),
+        "br_ops_id",
+    );
+    let restored = a
+        .assemble_external_unit(1000, vec![obu(BRT), key()])
+        .unwrap();
+    assert_eq!(restored.frames()[0].removal_timings(), &[external]);
+    assert!(saved.same_external_parameters(restored.frames()[0].config()));
+    let replacement = a
+        .assemble_external_unit(1300, vec![obu(SIMPLE), obu(BRT_ONE), regular()])
+        .unwrap();
+    assert_eq!(
+        replacement.frames()[0].removal_timings()[0].operating_points,
+        Some(source(1300, false))
+    );
+    assert_eq!(first.frames()[0].removal_timings(), &[external]);
+    let current = replacement.frames()[0].config();
+    assert!(!saved.same_external_parameters(current));
+    assert!(
+        current
+            .external_parameters()
+            .eq([(20 + THREE.len(), &sequence())])
+    );
+    assert_eq!(saved.external_parameters().len(), 2);
+    assert!(!a.parameter_offsets().any(|x| x == 20));
+    assert!(a.parameter_offsets().any(|x| x == 1300));
+    // A later failure cannot revive an already superseded external set.
+    invalid_at(
+        a.assemble_external_unit(1540, vec![obu(BRT), regular()]),
+        1540,
+        "br_ops_cnt",
+    );
+    invalid_at(
+        a.assemble_external_unit(1550, vec![obu(BRT), key()]),
+        1550,
+        "br_ops_id",
+    );
+    assert!(!a.parameter_offsets().any(|x| x == 1300));
+    let no_timing = a.assemble_external_unit(1600, vec![key()]).unwrap();
+    assert!(no_timing.frames()[0].removal_timings().is_empty());
+    a.reset();
+    invalid_at(
+        a.assemble_external_unit(1900, vec![sequence(), obu(BRT), key()]),
+        1922,
+        "br_ops_id",
+    );
+}
+
+#[test]
+fn broken_external_references_and_filtered_keys_report_the_declaration_offset() {
+    let mut a = Av2TemporalAssembler::default();
+    invalid_at(
+        a.install_external_parameters(60, &[obu(INHERIT_2), obu(GLOBAL_2)]),
+        60,
+        "ops_embedded_ops_id",
+    );
+    a.install_external_parameters(
+        60,
+        &[obu(GLOBAL_2), obu(INHERIT_2), obu(EMPTY_MAP), sequence()],
+    )
+    .unwrap();
+    let err = a.assemble_external_unit(500, vec![key()]).unwrap_err();
+    assert_eq!(
+        err.assembly_offset(),
+        Some(60 + GLOBAL_2.len() + INHERIT_2.len())
+    );
+    assert!(matches!(
+        err,
+        Av2CodecError::Assembly {
+            problem: Av2AssemblyError::OperatingPoint { id: 1, index: 0 },
+            ..
+        }
+    ));
+    a.install_external_parameters(0, &[]).unwrap();
+    let err = a
+        .assemble_external_unit(900, vec![obu(EMPTY_MAP), sequence(), key()])
+        .unwrap_err();
+    assert_eq!(err.assembly_offset(), Some(900));
+    assert!(matches!(
+        err,
+        Av2CodecError::Assembly {
+            problem: Av2AssemblyError::OperatingPoint { id: 1, index: 0 },
+            ..
+        }
+    ));
+}
+
+fn apply(ctx: &mut Context, raw: &[u8], offset: usize) -> Av2CodecResult<()> {
+    let value = obu(raw);
+    ctx.apply(value.header(), value.operating_point_set().unwrap(), offset)
+}
+
+fn timing(ctx: &Context, raw: &[u8]) -> Av2CodecResult<Option<Source>> {
+    let value = obu(raw);
+    ctx.validate_timing(value.header(), value.buffer_removal_timing().unwrap())
+}
+
+#[test]
+fn context_validates_count_namespace_access_and_scoped_reset() {
+    let mut ctx = Context::default();
+    assert_eq!(
+        ctx.retained_heap_bytes(),
+        Context::default().retained_heap_bytes()
+    );
+    assert_eq!(timing(&ctx, BRT_LAYER).unwrap(), None);
+    assert!(timing(&ctx, BRT).is_err());
+    let ext = obu(THREE);
+    ctx.apply_external(ext.header(), ext.operating_point_set().unwrap(), 10)
+        .unwrap();
+    let bytes = ctx.retained_heap_bytes();
+    assert!(bytes > 0);
+    ctx.random_access(0);
+    assert_eq!(timing(&ctx, BRT).unwrap(), Some(source(10, true)));
+    assert!(timing(&ctx, BRT_ONE).is_err());
+    assert!(timing(&ctx, &[3, 0x3c, 0x88, 0x80]).is_err());
+    assert!(timing(&ctx, &[3, 0x3c, 0xa1, 0x82]).is_err());
+    let other = Av2ObuHeader::try_new(Kind::BufferRemovalTiming, 0, Some((0, 2))).unwrap();
+    let brt = obu(BRT);
+    assert!(
+        ctx.validate_timing(other, brt.buffer_removal_timing().unwrap())
+            .is_err()
+    );
+    assert!(
+        ctx.validate_timing(ext.header(), brt.buffer_removal_timing().unwrap())
+            .is_err()
+    );
+    let header = Av2ObuHeader::try_new(Kind::OperatingPointSet, 0, Some((0, 2))).unwrap();
+    assert!(
+        ctx.apply(header, ext.operating_point_set().unwrap(), 15)
+            .is_err()
+    );
+    let local_two = Av2Obu::try_new(header, ext.payload().clone()).unwrap();
+    ctx.apply(header, local_two.operating_point_set().unwrap(), 16)
+        .unwrap();
+    assert_eq!(
+        ctx.validate_timing(other, brt.buffer_removal_timing().unwrap())
+            .unwrap()
+            .unwrap()
+            .offset,
+        16
+    );
+    apply(&mut ctx, GLOBAL_2, 18).unwrap();
+    apply(&mut ctx, SIMPLE, 20).unwrap();
+    let snapshot = ctx.clone();
+    assert_eq!(timing(&snapshot, BRT_ONE).unwrap(), Some(source(20, false)));
+    assert!(snapshot.retained_heap_bytes() > bytes);
+    ctx.random_access(0);
+    assert!(timing(&ctx, BRT_ONE).is_err());
+    assert!(ctx.layer_map(0, 1, 0, 0).is_some());
+    assert!(apply(&mut ctx, INHERIT_2, 30).is_err());
+    assert_eq!(timing(&snapshot, BRT_ONE).unwrap(), Some(source(20, false)));
+    apply(&mut ctx, RESET, 40).unwrap();
+    assert!(ctx.layer_map(0, 1, 0, 0).is_none());
+    assert!(ctx.layer_map(2, 1, 0, 2).is_some());
+    assert!(ctx.layer_map(G, 2, 0, 2).is_some());
+    apply(&mut ctx, GLOBAL_RESET, 50).unwrap();
+    assert!(ctx.layer_map(2, 1, 0, 2).is_none());
+    assert!(ctx.layer_map(G, 2, 0, 2).is_none());
+    ctx.discard_in_band();
+    assert_eq!(timing(&ctx, BRT).unwrap(), Some(source(10, true)));
+    assert_eq!(ctx.retained_heap_bytes(), bytes);
+    apply(&mut ctx, LOCAL, 60).unwrap();
+    assert!(ctx.layer_map(0, 1, 0, 0).is_none());
+    assert!(ctx.layer_map(0, 3, 0, 0).is_some());
+    apply(&mut ctx, SIMPLE, 70).unwrap();
+    apply(&mut ctx, CLEAR, 80).unwrap();
+    assert!(ctx.layer_map(0, 1, 0, 0).is_none());
+    assert!(ctx.layer_map(0, 3, 0, 0).is_some());
+}
+
+#[test]
+fn inherited_maps_are_frozen_and_conflicting_replacements_are_atomic() {
+    let mut ctx = Context::default();
+    let (same, tree) = check(SAME_SET);
+    let s = same.operating_point_set().unwrap();
+    assert_eq!(
+        s.parameters.unwrap().ops_mlayer_info_idc,
+        Some(Idc::Selectable)
+    );
+    let Layers::Global(g) = &s.operating_points()[1].layers else {
+        panic!()
+    };
+    let LayerSource::Inherited(reference) = g.layers[0].ops_mlayer_info else {
+        panic!()
+    };
+    assert_eq!(
+        (
+            reference.ops_embedded_ops_id,
+            reference.ops_embedded_op_index
+        ),
+        (2, 0)
+    );
+    fields(
+        &tree,
+        &format!("{OPS_PATH}.operating_point_payload[1].data.extended_layer[2]"),
+        &[
+            (
+                "ops_mlayer_explicit_info_flag",
+                145,
+                146,
+                SyntaxValue::Bool(false),
+            ),
+            ("ops_embedded_ops_id", 146, 150, SyntaxValue::UInt(2)),
+            ("ops_embedded_op_index", 150, 153, SyntaxValue::UInt(0)),
+        ],
+    );
+    ctx.apply(same.header(), s, 10).unwrap();
+    let inherited = ctx.layer_map(G, 2, 1, 2).unwrap();
+    assert_eq!(inherited.origin.op_index, 0);
+    assert_eq!(inherited.inherited_from, Some(inherited.origin));
+    assert_eq!(inherited.info.tlayer_map(0), Some(1));
+
+    apply(&mut ctx, GLOBAL_2, 20).unwrap();
+    apply(&mut ctx, INHERIT_2, 30).unwrap();
+    apply(
+        &mut ctx,
+        &[0x0d, 0xc8, 0x1f, 0x21, 0, 2, 6, 0, 0, 0, 2, 0x0c, 0, 0x40],
+        40,
+    )
+    .unwrap();
+    let last = *ctx.layer_map(G, 4, 0, 2).unwrap();
+    assert_eq!(last.origin.set.offset, 20);
+    assert_eq!(last.inherited_from.unwrap().set.offset, 30);
+    assert!(
+        apply(
+            &mut ctx,
+            &[0x0d, 0xc8, 0x1f, 0x19, 0, 2, 6, 0, 0, 0, 2, 8, 0x80, 0x40],
+            50
+        )
+        .is_err()
+    );
+    assert_eq!(ctx.layer_map(G, 3, 0, 2).unwrap().origin.set.offset, 20);
+    apply(
+        &mut ctx,
+        &[0x0d, 0xc8, 0x1f, 0x11, 0, 1, 6, 0, 0, 0, 2, 0, 0x98, 0x40],
+        60,
+    )
+    .unwrap();
+    assert_eq!(
+        ctx.layer_map(G, 2, 0, 2).unwrap().info.tlayer_map(0),
+        Some(3)
+    );
+    assert_eq!(*ctx.layer_map(G, 4, 0, 2).unwrap(), last);
+    apply(&mut ctx, &[4, 0xc8, 0x1f, 0x18, 0x40], 70).unwrap();
+    assert!(ctx.layer_map(G, 3, 0, 2).is_none());
+    assert_eq!(*ctx.layer_map(G, 4, 0, 2).unwrap(), last);
+    assert!(ctx.offsets().any(|o| o == 20));
+    assert!(ctx.offsets().any(|o| o == 30));
+    assert!(!ctx.offsets().any(|o| o == 50));
+    for (i, raw) in [
+        NO_MAPS,
+        &[0x0d, 0xc8, 0x1f, 0x11, 0, 1, 6, 0, 0, 0, 1, 0, 0x88, 0x40],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        apply(&mut ctx, raw, 80 + i).unwrap();
+        assert!(ctx.layer_map(G, 2, 0, 2).is_none());
+        assert!(apply(&mut ctx, INHERIT_2, 90 + i).is_err());
+    }
+}
+
+#[test]
+fn layer_dependencies_are_checked_at_activation_for_each_selected_row() {
+    let mut seq = sequence().sequence_syntax().unwrap().clone();
+    seq.prefix.max_mlayer_id = 2;
+    seq.prefix.max_tlayer_id = 2;
+    seq.mlayer_dependency_map = None;
+    seq.tlayer_dependency_map.clear();
+    let mut ctx = Context::default();
+    apply(&mut ctx, &[9, 0x48, 9, 0, 0, 3, 1, 0x45, 0, 0x40], 100).unwrap();
+    assert!(ctx.validate_sequence(1, &seq).is_ok());
+    let (which, issue) = ctx.sequence_conflict(0, &seq).unwrap();
+    assert_eq!(which.set, source(100, false));
+    assert_eq!(
+        issue,
+        Conflict::Embedded {
+            mlayer_id: 2,
+            missing: 2
+        }
+    );
+    assert!(matches!(
+        ctx.validate_sequence(0, &seq),
+        Err(Av2CodecError::InvalidField {
+            field: "ops_mlayer_map",
+            ..
+        })
+    ));
+    seq.mlayer_dependency_map = Some(vec![1, 3, 5]);
+    assert_eq!(
+        ctx.sequence_conflict(0, &seq).unwrap().1,
+        Conflict::Temporal {
+            mlayer_id: 2,
+            tlayer_id: 2,
+            missing: 3
+        }
+    );
+    assert!(matches!(
+        ctx.validate_sequence(0, &seq),
+        Err(Av2CodecError::InvalidField {
+            field: "ops_tlayer_map",
+            ..
+        })
+    ));
+    seq.tlayer_dependency_map = vec![vec![1, 3, 4]];
+    ctx.validate_sequence(0, &seq).unwrap();
+    seq.tlayer_dependency_map = vec![vec![1, 3, 4], vec![1, 3, 7], vec![1, 3, 6]];
+    assert_eq!(
+        ctx.sequence_conflict(0, &seq).unwrap().1,
+        Conflict::Temporal {
+            mlayer_id: 2,
+            tlayer_id: 2,
+            missing: 2
+        }
+    );
+    seq.tlayer_dependency_map[2][2] = 4;
+    ctx.validate_sequence(0, &seq).unwrap();
+
+    let frame = |kind, m, t, x| Av2ObuHeader::try_new(kind, t, Some((m, x))).unwrap();
+    let key = frame(Kind::ClosedLoopKey, 0, 0, 0);
+    let open = frame(Kind::OpenLoopKey, 1, 0, 0);
+    let regular = frame(Kind::RegularTileGroup, 2, 2, 0);
+    let other = frame(Kind::ClosedLoopKey, 0, 0, 1);
+    assert_eq!(
+        ctx.key_frame_conflict(0, [open, regular, key].into_iter()),
+        Some(which)
+    );
+    assert_eq!(
+        ctx.key_frame_conflict(0, [open, other].into_iter()),
+        Some(which)
+    );
+    assert_eq!(
+        ctx.key_frame_conflict(0, [other, regular].into_iter()),
+        None
+    );
+    assert_eq!(
+        ctx.key_frame_conflict(0, [open, key, regular].into_iter()),
+        None
+    );
+    // A later key cannot cover an earlier non-key with the same layer IDs.
+    let earlier = frame(Kind::RegularTileGroup, 0, 0, 0);
+    assert_eq!(
+        ctx.key_frame_conflict(0, [earlier, key].into_iter()),
+        Some(which)
+    );
+}
+
+#[test]
+fn external_delay_sums_apply_from_activation_and_end_at_a_new_cvs() {
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(20, &[obu(DELAYS_4_3), sequence()])
+        .unwrap();
+    let initial = a
+        .assemble_external_unit(100, vec![obu(BRT_ONE), key()])
+        .unwrap();
+    assert_eq!(
+        initial.frames()[0].removal_timings()[0].operating_points,
+        Some(source(20, true))
+    );
+    // The model used for the previous frame came from the external declaration.
+    invalid_at(
+        a.assemble_external_unit(400, vec![obu(DELAYS_5_3), obu(BRT_ONE), regular()]),
+        400,
+        "ops_encoder_buffer_delay",
+    );
+    a.assemble_external_unit(700, vec![obu(BRT_ONE), key()])
+        .unwrap();
+    a.assemble_external_unit(1000, vec![obu(DELAYS_5_2), obu(BRT_ONE), regular()])
+        .unwrap();
+    // A CLK resets the invariant even if the identifier is reused.
+    a.assemble_external_unit(1300, vec![obu(DELAYS_5_3), obu(BRT_ONE), key()])
+        .unwrap();
+
+    // An external declaration replaced before its first frame is never activated.
+    a.install_external_parameters(1600, &[obu(DELAYS_4_3), sequence()])
+        .unwrap();
+    let replaced = a
+        .assemble_external_unit(1900, vec![obu(DELAYS_5_3), obu(BRT_ONE), key()])
+        .unwrap();
+    assert_eq!(
+        replaced.frames()[0].removal_timings()[0].operating_points,
+        Some(source(1900, false))
+    );
+}
+
+#[test]
+fn external_global_delay_sums_activate_only_on_the_selected_extended_layers() {
+    let global = |delay, layers| {
+        obu(&[
+            13,
+            0xc8,
+            0x1f,
+            9,
+            0,
+            0,
+            6,
+            delay,
+            0x90,
+            0,
+            0,
+            0,
+            layers << 4,
+            0x40,
+        ])
+    };
+    let mut a = Av2TemporalAssembler::default();
+    for layers in [1u8, 2] {
+        // No layer maps or PTL are signalled. The 31-bit mask still
+        // selects xlayer 0 or 1 and must govern decoder-model activation.
+        let old = global(0x94, layers);
+        assert_eq!(point(&old).ops_decoder_model_info.unwrap().total_delay(), 7);
+        a.install_external_parameters(20, &[old, sequence()])
+            .unwrap();
+        a.assemble_external_unit(100, vec![key()]).unwrap();
+        let new = global(0x98, layers);
+        assert_eq!(point(&new).ops_decoder_model_info.unwrap().total_delay(), 8);
+        let changed = a.assemble_external_unit(400, vec![new, regular()]);
+        if layers == 1 {
+            invalid_at(changed, 400, "ops_encoder_buffer_delay");
+        } else {
+            changed.unwrap();
+        }
+    }
+}
+
+#[test]
+fn decoder_delays_use_wide_sums_and_survive_cancellation_until_the_next_cvs() {
+    let (maximum, _) = check(&[
+        0x18, 0x48, 9, 0, 0, 0x12, 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1, 0xff, 0xff,
+        0xff, 0xff, 0, 0x88, 0x40,
+    ]);
+    let model = point(&maximum).ops_decoder_model_info.unwrap();
+    assert_eq!(model.ops_decoder_buffer_delay, u32::MAX - 1);
+    assert_eq!(model.ops_encoder_buffer_delay, u32::MAX - 1);
+    assert_eq!(model.total_delay(), 2 * u64::from(u32::MAX - 1));
+    let mut ctx = Context::default();
+    ctx.begin_sequence(0);
+    ctx.random_access(0);
+    apply(&mut ctx, DELAYS_4_3, 1).unwrap();
+    apply(&mut ctx, DELAYS_5_2, 2).unwrap();
+    assert!(apply(&mut ctx, DELAYS_5_3, 3).is_err());
+    assert_eq!(timing(&ctx, BRT_ONE).unwrap().unwrap().offset, 2);
+    apply(&mut ctx, RESET, 4).unwrap();
+    ctx.random_access(0);
+    ctx.begin_sequence(1);
+    assert!(apply(&mut ctx, DELAYS_5_3, 5).is_err());
+    ctx.begin_sequence(0);
+    apply(&mut ctx, DELAYS_5_3, 6).unwrap();
+    assert_eq!(timing(&ctx, BRT_ONE).unwrap().unwrap().offset, 6);
+}
+
+#[test]
+fn inspect_output_budget_never_changes_success_or_a_late_failure() {
+    let mut input = [LOCAL, GLOBAL, BRT].concat().repeat(2_000);
+    let plain = Av2ObuStream::decode_exact(input.as_slice()).unwrap();
+    let report = Av2ObuStream::inspect_slice(&input);
+    assert_eq!(plain.obus.len(), 6_000);
+    assert!(report.tree.output_budget_exhausted);
+    assert_eq!(plain, report.parsed.unwrap());
+    input.extend_from_slice(&[3, 0x48, 8, 0]);
+    let err = Av2ObuStream::decode_exact(input.as_slice()).unwrap_err();
+    let report = Av2ObuStream::inspect_slice(&input);
+    assert!(report.tree.output_budget_exhausted);
+    assert_eq!(err.to_string(), report.parsed.unwrap_err().to_string());
+}
+
+#[test]
+fn only_output_frames_permit_multiple_removal_timings() {
+    use codec_av2::assembly::{Av2Output, Av2RemovalTimeBinding};
+    let mut assembler = Av2TemporalAssembler::default();
+    let multi = assembler
+        .assemble_external_unit(
+            80,
+            vec![
+                obu(THREE),
+                sequence(),
+                obu(BRT_LAYER),
+                obu(BRT),
+                obu(BRT_MAX),
+                key(),
+            ],
+        )
+        .unwrap();
+    let frame = &multi.frames()[0];
+    assert_eq!(
+        frame.removal_timings(),
+        &[
+            Av2RemovalTimeBinding {
+                obu_index: 2,
+                operating_points: None
+            },
+            Av2RemovalTimeBinding {
+                obu_index: 3,
+                operating_points: Some(source(80, false))
+            },
+            Av2RemovalTimeBinding {
+                obu_index: 4,
+                operating_points: None
+            },
+        ]
+    );
+    assert_eq!(frame.obu_range(), 5..6);
+    assert!(
+        multi.retained_heap_bytes()
+            >= multi.encoded_len()
+                + frame.config().retained_heap_bytes()
+                + size_of_val(frame.removal_timings())
+    );
+
+    // §5.18.2, intra-only hidden picture at order hint 4, refresh slot 2,
+    // followed by a show-existing instruction using that slot.
+    let hidden = obu(&[8, 0x1c, 0xe0, 0x12, 0x83, 0xe0, 0, 0, 0xb0]);
+    let show = obu(&[2, 0x30, 0xd6]);
+    let pair = Av2TemporalAssembler::default()
+        .assemble_external_unit(
+            500,
+            vec![
+                sequence(),
+                obu(BRT_LAYER),
+                hidden.clone(),
+                obu(BRT_MAX),
+                obu(BRT_LAYER),
+                show.clone(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(pair.frames()[0].output(), Av2Output::NotOutput);
+    assert_eq!(pair.frames()[0].removal_timings().len(), 1);
+    assert_eq!(pair.frames()[1].output(), Av2Output::ShowExisting);
+    assert_eq!(pair.frames()[1].removal_timings().len(), 2);
+    let error = Av2TemporalAssembler::default()
+        .assemble_external_unit(
+            900,
+            vec![sequence(), obu(BRT_LAYER), obu(BRT_MAX), hidden, show],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.assembly_offset(),
+        Some(900 + sequence().encoded_len() + BRT_LAYER.len())
+    );
+    assert!(matches!(
+        error,
+        Av2CodecError::Assembly {
+            problem: Av2AssemblyError::ObuOrder,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn reserved_codes_reset_inference_and_nonminimal_leb128_are_lossless() {
+    let (reserved, _) = check(&[
+        0x0d, 0x48, 0x79, 0xf0, 0xf4, 7, 0xff, 0xff, 0xff, 0xff, 0xfd, 0xc0, 0x11, 0x40,
+    ]);
+    let set = reserved.operating_point_set().unwrap();
+    assert_eq!(set.intent().as_u8(), 7);
+    assert_eq!(set.priority(), 15);
+    assert_eq!(set.ops_id, 15);
+    assert_eq!(point(&reserved).ops_op_intent.unwrap().as_u8(), 127);
+    let color = point(&reserved).ops_color_info.unwrap();
+    assert!(color.ops_full_range_flag);
+    assert!(color.explicit.is_none());
+    assert_eq!(color.ops_color_description_idc.as_u8(), 127);
+    assert_eq!(color.color(), None);
+    let (reserved, _) = check(&[
+        0x10, 0xc8, 0x1f, 0x11, 0, 8, 9, 0xff, 0xde, 0, 0, 0, 0, 0xf7, 0xd2, 0, 0x40,
+    ]);
+    let Layers::Global(g) = &point(&reserved).layers else {
+        panic!()
+    };
+    let agg = g.ops_aggregate_info.unwrap();
+    assert_eq!(agg.ops_config_idc.as_u8(), 63);
+    assert_eq!(agg.ops_max_interop.as_u8(), 14);
+    assert_eq!(agg.ops_aggregate_level_idx.as_u8(), 30);
+    let layer = g.layers[0];
+    assert_eq!(
+        layer
+            .ops_seq_profile_tier_level_info
+            .unwrap()
+            .ops_seq_profile_idc
+            .as_u8(),
+        29
+    );
+    assert_eq!(layer.ops_mlayer_info, LayerSource::Absent);
+    for raw in [CLEAR, RESET, GLOBAL_RESET] {
+        let (obu, tree) = check(raw);
+        let set = obu.operating_point_set().unwrap();
+        assert_eq!(set.priority(), 0);
+        assert_eq!(set.intent(), Intent::Unspecified);
+        assert!(set.parameters.is_none() && set.operating_points().is_empty());
+        assert_eq!(obu.retained_heap_bytes(), obu.payload().len());
+        assert!(
+            tree.find_by_path(&format!("{OPS_PATH}.parameters"))
+                .is_none()
+        );
+    }
+    let long = &[
+        15, 0x48, 9, 0, 0, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 0, 0x44, 0x40,
+    ];
+    let (value, tree) = check(long);
+    assert_eq!(
+        value.operating_point_set(),
+        obu(SIMPLE).operating_point_set()
+    );
+    fields(
+        &tree,
+        OPS_PATH,
+        &[(
+            "operating_point_payload[0].ops_data_size",
+            40,
+            104,
+            SyntaxValue::UInt(2),
+        )],
+    );
+    let (three, tree) = check(THREE);
+    assert_eq!(
+        three
+            .operating_point_set()
+            .unwrap()
+            .operating_points()
+            .len(),
+        3
+    );
+    fields(
+        &tree,
+        OPS_PATH,
+        &[(
+            "operating_point_payload[2].ops_data_size",
+            88,
+            96,
+            SyntaxValue::UInt(2),
+        )],
+    );
+}
+
+fn malformed(raw: &[u8], name: &str, position: usize, status: NodeStatus) {
+    let (report, tail) = Av2Obu::inspect_prefix(Bytes::from([raw, SIMPLE].concat()));
+    assert_eq!(tail.as_ref(), SIMPLE);
+    let error = Av2Obu::decode_exact(raw).unwrap_err();
+    assert_eq!(error.to_string(), report.parsed.unwrap_err().to_string());
+    let node = report
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == name && n.status == status)
+        .unwrap_or_else(|| panic!("missing {status:?} {name} for {raw:02x?} ({error})"));
+    assert_eq!(
+        node.span.start,
+        BitPos::from_total_bits(0, position),
+        "{name} {error}"
+    );
+    assert!(
+        report
+            .tree
+            .diagnostics
+            .iter()
+            .any(|d| d.node_id == node.id && d.span == node.span),
+        "{name} {error}"
+    );
+}
+
+#[test]
+fn forbidden_values_and_references_report_their_physical_fields() {
+    for (raw, byte, bits, field, start) in [
+        (SIMPLE, 4, 1, "ops_reserved_2bits", 38),
+        (LOCAL, 8, 4, "ops_ptl_reserved_2bits", 69),
+        (GLOBAL, 5, 2, "ops_mlayer_info_idc", 46),
+        (INHERIT_2, 3, 0x80, "ops_embedded_ops_id", 90),
+        (SIMPLE, 7, 1, "zero_bit", 63),
+        (LOCAL, 16, 0x20, "zero_bit", 130),
+        (LOCAL, 17, 0x80, "obu_extension_flag", 136),
+        (LOCAL, 17, 0x40, "trailing_one_bit", 137),
+        (LOCAL, 17, 1, "trailing_zero_bit", 143),
+        (BRT, 4, 1, "trailing_one_bit", 39),
+        (BRT_LAYER, 2, 1, "trailing_zero_bit", 23),
+        (BRT_MAX, 6, 0x80, "rg_bit", 48),
+    ] {
+        let mut bad = raw.to_vec();
+        bad[byte] ^= bits;
+        malformed(&bad, field, start, NodeStatus::Invalid);
+    }
+    for (raw, field, start) in [
+        (
+            &[
+                0x11, 0x48, 9, 0, 0, 0x0b, 0x80, 0, 0, 0, 0x40, 0, 0, 0, 0x14, 2, 0x20, 0x40,
+            ][..],
+            "ops_decoder_buffer_delay",
+            49,
+        ),
+        (
+            &[0x0a, 0x48, 9, 0, 8, 4, 0, 0xa4, 0, 0x44, 0x40],
+            "ops_tier_flag",
+            58,
+        ),
+        (
+            &[0x0a, 0x48, 9, 0, 8, 4, 1, 8, 0, 0x44, 0x40],
+            "ops_mlayer_count",
+            59,
+        ),
+        (
+            &[0x0d, 0xc8, 0x1f, 0x11, 0, 2, 6, 0, 0, 0, 2, 8, 0, 0x40],
+            "ops_embedded_op_index",
+            94,
+        ),
+        (
+            &[
+                0x14, 0xc8, 0x1f, 0x12, 0, 2, 6, 0, 0, 0, 0, 0xc0, 0x44, 6, 0, 0, 0, 0, 0x88, 0,
+                0x40,
+            ],
+            "ops_embedded_op_index",
+            150,
+        ),
+        (
+            &[
+                0x0d, 0xc8, 0x1f, 0x19, 0, 2, 6, 0, 0, 0, 2, 0x0b, 0x80, 0x40,
+            ],
+            "ops_embedded_op_index",
+            94,
+        ),
+    ] {
+        malformed(raw, field, start, NodeStatus::Invalid);
+    }
+    // §6.10.2: a reference to an as-yet unseen, different ID needs
+    // decoder context. It remains a complete, independently inspectable OBU.
+    let (parsed, _) = check(INHERIT_2);
+    let mut ctx = Context::default();
+    assert!(
+        ctx.apply(parsed.header(), parsed.operating_point_set().unwrap(), 100)
+            .is_err()
+    );
+    assert_eq!(
+        ctx.retained_heap_bytes(),
+        Context::default().retained_heap_bytes()
+    );
+}
+
+#[test]
+fn each_point_is_bounded_even_if_a_following_point_could_complete_it() {
+    let mut short = THREE.to_vec();
+    short[5] = 1;
+    malformed(&short, "ops_mlayer_map", 50, NodeStatus::Truncated);
+    let first = Av2Obu::inspect_slice(&short).tree;
+    assert!(
+        first
+            .find_by_path(&format!("{OPS_PATH}.operating_point_payload[1]"))
+            .is_none()
+    );
+    let mut extra = THREE.to_vec();
+    extra[5] = 3;
+    malformed(&extra, "ops_data_size", 40, NodeStatus::Invalid);
+    let mut zero = THREE.to_vec();
+    zero[8] = 0;
+    malformed(&zero, "ops_data_size", 64, NodeStatus::Invalid);
+    for raw in [
+        &[9, 0x48, 9, 0, 0, 0x80, 0x80, 0x80, 0x80, 0x10][..], // 2^32
+        &[
+            12, 0x48, 9, 0, 0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+        ], // no stop within 8
+    ] {
+        malformed(raw, "ops_data_size", 40, NodeStatus::Invalid);
+    }
+}
+
+#[test]
+fn truncation_at_each_byte_never_reads_through_into_another_obu() {
+    for raw in [LOCAL, GLOBAL, THREE, SAME_SET, BRT, BRT_MAX] {
+        for cut in 0..raw.len() {
+            let bytes = &raw[..cut];
+            let report = Av2Obu::inspect_slice(bytes);
+            assert_eq!(
+                Av2Obu::decode_exact(bytes).unwrap_err().to_string(),
+                report.parsed.unwrap_err().to_string()
+            );
+            assert!(
+                report
+                    .tree
+                    .nodes
+                    .iter()
+                    .any(|n| n.status == NodeStatus::Truncated)
+            );
+        }
+        for end in 2..raw.len() {
+            let mut short = raw[..end].to_vec();
+            short[0] = (end - 1) as u8;
+            let (report, tail) =
+                Av2Obu::inspect_prefix(Bytes::from([short.as_slice(), SIMPLE].concat()));
+            assert_eq!(tail.as_ref(), SIMPLE);
+            assert_eq!(
+                Av2Obu::decode_exact(short.as_slice())
+                    .unwrap_err()
+                    .to_string(),
+                report.parsed.unwrap_err().to_string()
+            );
+            assert!(
+                report
+                    .tree
+                    .nodes
+                    .iter()
+                    .all(|n| n.span.end.to_wire_bits() <= (end * 8) as u64)
+            );
+        }
+    }
+}
+
+#[test]
+fn single_bit_payload_mutations_preserve_inspection_and_ordinary_decode_parity() {
+    for raw in [LOCAL, GLOBAL, THREE, SAME_SET, BRT, BRT_MAX] {
+        let first = 1 + obu(raw).header().encoded_len();
+        for bit in first * 8..raw.len() * 8 {
+            let mut sample = raw.to_vec();
+            sample[bit / 8] ^= 0x80 >> (bit % 8);
+            let (report, tail) =
+                Av2Obu::inspect_prefix(Bytes::from([sample.as_slice(), SIMPLE].concat()));
+            assert_eq!(tail.as_ref(), SIMPLE);
+            match Av2Obu::decode_exact(sample.as_slice()) {
+                Ok(value) => {
+                    assert_eq!(value, report.parsed.unwrap());
+                    assert_eq!(value.encode_to_vec().unwrap(), sample);
+                    assert!(report.tree.diagnostics.is_empty());
+                }
+                Err(error) => {
+                    assert_eq!(error.to_string(), report.parsed.unwrap_err().to_string());
+                    assert!(!report.tree.diagnostics.is_empty(), "{sample:02x?} {error}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn leading_only_ops_is_unavailable_to_a_regular_frame_after_open_access() {
+    // Open-loop key with no long-term dependencies and an immediate leading
+    // frame refreshing slot 2. Both use the sequence from the SVT fixture.
+    let open = obu(&[8, 0x14, 0xe0, 0x40, 0, 0x7c, 0, 0, 0xb0]);
+    let leading = obu(&[8, 0x18, 0xe8, 0x0d, 7, 0xc0, 0, 0, 0xb0]);
+    let mut a = Av2TemporalAssembler::default();
+    a.assemble_external_unit(0, vec![sequence(), open]).unwrap();
+    let skipped = a
+        .assemble_external_unit(100, vec![obu(THREE), obu(BRT), leading])
+        .unwrap();
+    let binding = skipped.frames()[0].removal_timings()[0];
+    assert_eq!(binding.operating_points, Some(source(100, false)));
+    let mut repeated = a.clone();
+    invalid_at(
+        a.assemble_external_unit(200, vec![obu(BRT), regular()]),
+        200,
+        "br_ops_id",
+    );
+    let valid = repeated
+        .assemble_external_unit(200, vec![obu(THREE), obu(BRT), regular()])
+        .unwrap();
+    assert_eq!(
+        valid.frames()[0].removal_timings()[0].operating_points,
+        Some(source(200, false))
+    );
+}
+
+#[test]
+fn only_an_equivalent_repetition_keeps_the_external_binding_at_random_access() {
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(20, &[obu(THREE), sequence()])
+        .unwrap();
+    let current = a
+        .assemble_external_unit(100, vec![obu(THREE), obu(BRT), key()])
+        .unwrap();
+    assert_eq!(
+        current.frames()[0].removal_timings()[0].operating_points,
+        Some(source(100, false))
+    );
+    let cold = a
+        .assemble_external_unit(500, vec![obu(BRT), key()])
+        .unwrap();
+    assert_eq!(
+        cold.frames()[0].removal_timings()[0].operating_points,
+        Some(source(20, true))
+    );
+    let repeated = current.frames()[0].config();
+    assert!(repeated.same_external_parameters(cold.frames()[0].config()));
+    assert_eq!(
+        repeated.external_parameters().next(),
+        Some((20, &obu(THREE)))
+    );
+    // Changing metadata alone also supersedes an external declaration.
+    let mut changed = THREE.to_vec();
+    changed[3] = 0x10;
+    a.assemble_external_unit(800, vec![obu(&changed), regular()])
+        .unwrap();
+    invalid_at(
+        a.assemble_external_unit(1200, vec![obu(BRT), key()]),
+        1200,
+        "br_ops_id",
+    );
+
+    let mut ctx = Context::default();
+    for (offset, raw) in [(1, GLOBAL_2), (2, INHERIT_2)] {
+        let v = obu(raw);
+        ctx.apply_external(v.header(), v.operating_point_set().unwrap(), offset)
+            .unwrap();
+    }
+    apply(
+        &mut ctx,
+        &[0x0d, 0xc8, 0x1f, 0x11, 0, 1, 6, 0, 0, 0, 2, 0, 0x98, 0x40],
+        3,
+    )
+    .unwrap();
+    apply(&mut ctx, INHERIT_2, 4).unwrap();
+    ctx.random_access(2);
+    // Same reference fields, different map. An unavailable in-band
+    // resolution cannot be replaced by its earlier external result.
+    assert!(
+        apply(
+            &mut ctx,
+            &[0x0d, 0xc8, 0x1f, 0x21, 0, 2, 6, 0, 0, 0, 2, 0x0c, 0, 0x40],
+            5
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn longest_payloads_fit_the_exact_size_bounds_without_losing_the_last_layer() {
+    use wire_codec::{BitWrite, MsbBitWriter};
+    let largest = |global: bool| {
+        let mut b = MsbBitWriter::new();
+        b.write_bits(7, 127).unwrap(); // intent
+        b.write_bits(16, if global { 0xffff } else { 0xfffc })
+            .unwrap(); // aggregate or PTL
+        b.write_bits(32, 0xffff_fffe).unwrap(); // selector quotient 31
+        b.write_bits(2, 3).unwrap();
+        b.write_bit(true); // full range
+        b.write_bit(true); // decoder model
+        b.write_uvlc(u32::MAX - 1).unwrap();
+        b.write_uvlc(u32::MAX - 1).unwrap();
+        b.write_bit(true); // low delay
+        b.write_bits(5, 31).unwrap(); // initial display delay
+        if global {
+            b.write_bits(31, 0x7fff_ffff).unwrap();
+        }
+        for _ in 0..if global { 31 } else { 1 } {
+            if global {
+                b.write_bits(16, 0xfffc).unwrap();
+                b.write_bit(true); // explicit maps
+            }
+            b.write_bits(8, 0xff).unwrap();
+            b.write_bits(32, 0xffff_ffff).unwrap();
+        }
+        b.into_vec()
+    };
+    let local = largest(false);
+    assert_eq!(local.len(), 29);
+    let input = [&[35, 0x48, 0x79, 0xff, 0xfc, 29][..], &local, &[0x40]].concat();
+    assert_eq!(point(&check(&input).0).ops_data_size, 29);
+    let global = largest(true);
+    assert_eq!(global.len(), 249);
+    // Annex B length 1763, seven 249-byte points, each prefixed by f9 01.
+    let mut input = vec![0xe3, 0x0d, 0xc8, 0x1f, 0x7f, 0xff, 0xfe];
+    for _ in 0..7 {
+        input.extend_from_slice(&[0xf9, 1]);
+        input.extend_from_slice(&global);
+    }
+    input.push(0x40);
+    let v = obu(&input);
+    assert_eq!(v.encode_to_vec().unwrap(), input);
+    let report = Av2Obu::inspect_slice(&input);
+    assert_eq!(v, report.parsed.unwrap());
+    assert!(!report.tree.output_budget_exhausted && report.tree.diagnostics.is_empty());
+    let op = v.operating_point_set().unwrap();
+    assert_eq!(op.operating_points().len(), 7);
+    let mut ctx = Context::default();
+    ctx.apply(v.header(), op, 10).unwrap();
+    assert_eq!(
+        ctx.layer_map(G, 15, 6, 30).unwrap().info.tlayer_map(7),
+        Some(15)
+    );
+    let bytes = ctx.retained_heap_bytes();
+    for offset in 11..30 {
+        ctx.apply(v.header(), op, offset).unwrap();
+        assert_eq!(ctx.retained_heap_bytes(), bytes);
+        assert!(!ctx.offsets().any(|x| x < offset));
+    }
+    malformed(
+        &[5, 0x48, 9, 0, 0, 30],
+        "ops_data_size",
+        40,
+        NodeStatus::Invalid,
+    );
+    malformed(
+        &[7, 0xc8, 0x1f, 9, 0, 2, 0xfa, 1],
+        "ops_data_size",
+        48,
+        NodeStatus::Invalid,
+    );
+}
+
+#[test]
+fn annex_a_numeric_limits_distinguish_maximum_parameters_from_reservations() {
+    use codec_av2::seq::defined_av2_limits;
+    for index in 0..32u8 {
+        let level = Av2Level::try_from(index).unwrap();
+        let profile = Av2Profile::try_from(index).unwrap();
+        assert_eq!(level.allows_high_tier(), index >= 4);
+        assert_eq!(
+            defined_av2_limits(Av2Profile::Configurable, level),
+            index <= 21 || index == 31
+        );
+        assert_eq!(
+            defined_av2_limits(profile, Av2Level::MaximumParameters),
+            index <= 4 || index == 31
+        );
+        assert_eq!(profile.factors().is_some(), index <= 4);
+        assert_eq!(level.limits().is_some(), index <= 21);
+        if let Some(l) = level.limits() {
+            assert_eq!(l.high.is_some(), index >= 4);
+            assert!(l.max_decode_rate > l.max_display_rate);
+            assert_eq!(l.main.max_frame_headers_per_sec, l.max_header_rate);
+            if let Some(high) = l.high {
+                assert_eq!(high.max_frame_headers_per_sec, 3 * l.max_header_rate);
+                assert_eq!(high.min_comp_basis, 4);
+                assert!(high.max_bitrate > l.main.max_bitrate);
+            }
+            assert!(l.allows_picture(l.max_dimension, 16));
+            assert!(l.allows_picture(16, l.max_dimension));
+            assert!(!l.allows_picture(l.max_dimension + 1, 16));
+            assert!(!l.allows_picture(16, l.max_dimension + 1));
+            assert!(!l.allows_picture(15, 16));
+            assert!(!l.allows_picture(16, 15));
+            assert!(!l.allows_picture(u32::MAX, u32::MAX));
+            let rows = l.max_tiles / l.max_tile_cols;
+            assert!(l.allows_tile_grid(l.max_tile_cols, rows));
+            assert!(!l.allows_tile_grid(l.max_tile_cols + 1, 1));
+            assert!(!l.allows_tile_grid(l.max_tile_cols, rows + 1));
+            assert!(!l.allows_tile_grid(0, 1));
+            assert!(!l.allows_tile_grid(u16::MAX, u16::MAX));
+        }
+    }
+    let low = Av2Level::Level20.limits().unwrap();
+    assert_eq!(low.max_pic_size, 147_456);
+    assert!(low.allows_picture(512, 288));
+    assert!(!low.allows_picture(512, 289));
+    assert_eq!(low.main.max_bitrate, 1_500_000);
+    assert_eq!(
+        low.main.decoder_bitrate(Av2Profile::Main422Ip1),
+        Some(2_500_500)
+    );
+    assert_eq!(low.main.decoder_bitrate(Av2Profile::Configurable), None);
+    let high = Av2Level::Level83.limits().unwrap();
+    assert_eq!(high.max_display_rate, 68_451_041_280);
+    assert_eq!(high.max_decode_rate, 75_296_145_408);
+    assert_eq!(
+        high.high.unwrap().decoder_bitrate(Av2Profile::Main444Ip1),
+        Some(8_000_000_000)
+    );
+    assert!(high.allows_tile_grid(64, 8));
+}
+
+fn frame_conflict(
+    ctx: &Context,
+    header: Av2ObuHeader,
+    chroma: codec_av2::seq::Av2ChromaFormat,
+    coded: Option<(u32, u32)>,
+    tiles: Option<codec_av2::seq::Av2TileGeometry>,
+) -> Option<codec_av2::ops::Av2OperatingPointSource> {
+    let mut seq = sequence().sequence_syntax().unwrap().clone();
+    seq.prefix.chroma_format_idc = chroma;
+    ctx.frame_conflict(header, &seq, coded, tiles, false)
+}
+
+#[test]
+fn profile_and_level_apply_only_to_selected_frames_and_are_not_inherited() {
+    use codec_av2::seq::Av2ChromaFormat::{Yuv420, Yuv422, Yuv444};
+    let frame = |x, m, t| Av2ObuHeader::try_new(Kind::RegularTileGroup, t, Some((m, x))).unwrap();
+    let base = frame(0, 0, 0);
+    let mut ctx = Context::default();
+    apply(&mut ctx, SIMPLE, 10).unwrap();
+    let bytes = ctx.retained_heap_bytes();
+    apply(&mut ctx, LEVEL_20, 20).unwrap();
+    assert!(ctx.retained_heap_bytes() > bytes);
+    assert_eq!(
+        frame_conflict(&ctx, base, Yuv420, Some((512, 288)), None),
+        None
+    );
+    let op = frame_conflict(&ctx, base, Yuv420, Some((512, 289)), None).unwrap();
+    assert_eq!(op.set, source(20, false));
+    assert_eq!(op.op_index, 0);
+    assert_eq!(frame_conflict(&ctx, base, Yuv444, None, None), Some(op));
+    for h in [frame(1, 0, 0), frame(0, 1, 0), frame(0, 0, 1)] {
+        assert_eq!(frame_conflict(&ctx, h, Yuv444, Some((641, 16)), None), None);
+    }
+    // A global declaration for x=2 can carry a PTL without a layer map.
+    let mut global = Context::default();
+    apply(
+        &mut global,
+        &[
+            0x10, 0xc8, 0x1f, 0x19, 0, 8, 9, 0, 0x81, 0, 0, 0, 2, 0, 2, 0, 0x40,
+        ],
+        30,
+    )
+    .unwrap();
+    let x2 = frame(2, 0, 0);
+    assert!(global.layer_map(G, 3, 0, 2).is_none());
+    assert_eq!(frame_conflict(&global, base, Yuv444, None, None), None);
+    assert_eq!(
+        frame_conflict(&global, x2, Yuv422, None, None)
+            .unwrap()
+            .set
+            .offset,
+        30
+    );
+    // The same declaration now borrows a map from a point with no PTL.
+    // Its own requirement remains in effect, even after the map is replaced.
+    apply(&mut global, GLOBAL_2, 40).unwrap();
+    apply(
+        &mut global,
+        &[
+            0x11, 0xc8, 0x1f, 0x19, 0, 0x0a, 0x0a, 0, 0x81, 0, 0, 0, 2, 0, 2, 8, 0, 0x40,
+        ],
+        50,
+    )
+    .unwrap();
+    assert_eq!(global.layer_map(G, 3, 0, 2).unwrap().origin.set.offset, 40);
+    assert_eq!(
+        frame_conflict(&global, frame(2, 0, 1), Yuv422, None, None),
+        None
+    );
+    let mut update = GLOBAL_2.to_vec();
+    update[12] = 0x98;
+    apply(&mut global, &update, 60).unwrap();
+    assert_eq!(
+        frame_conflict(&global, x2, Yuv422, None, None)
+            .unwrap()
+            .set
+            .offset,
+        50
+    );
+    assert_eq!(
+        frame_conflict(&global, frame(2, 0, 1), Yuv422, None, None),
+        None
+    );
+    apply(&mut global, INHERIT_2, 70).unwrap();
+    assert_eq!(frame_conflict(&global, x2, Yuv422, None, None), None);
+}
+
+#[test]
+fn assembly_checks_the_actual_picture_against_sequence_and_operating_point_limits() {
+    // Single-picture AVM stream (672x64 flat 8-bit 4:2:0). AVM chooses
+    // level 2.0 based on area, despite the 640-sample dimension limit.
+    let mut seq = WIDE_SEQUENCE;
+    let key = obu(WIDE_KEY);
+    let mut a = Av2TemporalAssembler::default();
+    let original = obu(&seq);
+    let prefix = original.sequence_header().unwrap();
+    assert_eq!(prefix.seq_level_idx, Av2Level::Level20);
+    assert_eq!(
+        (prefix.max_frame_width(), prefix.max_frame_height()),
+        (672, 64)
+    );
+    invalid_at(
+        a.assemble_external_unit(50, vec![original, key.clone()]),
+        50 + seq.len(),
+        "seq_level_idx",
+    );
+    seq[3] |= 0x10; // level 2.1 can contain this picture
+    let fixed = obu(&seq);
+    assert_eq!(
+        fixed.sequence_header().unwrap().seq_level_idx,
+        Av2Level::Level21
+    );
+    let valid = a
+        .assemble_external_unit(200, vec![fixed.clone(), key.clone()])
+        .unwrap();
+    assert_eq!(valid.frames()[0].display_size(), Some((672, 64)));
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(30, &[obu(LEVEL_20), fixed.clone()])
+        .unwrap();
+    assert!(matches!(
+        a.assemble_external_unit(900, vec![key.clone()]),
+        Err(Av2CodecError::Assembly {
+            offset: 30,
+            problem: Av2AssemblyError::OperatingPoint { id: 1, index: 0 }
+        })
+    ));
+    let mut relaxed = LEVEL_20.to_vec();
+    relaxed[7] |= 0x40; // ops_level_idx = 1
+    a.install_external_parameters(40, &[obu(&relaxed), fixed])
+        .unwrap();
+    assert!(a.assemble_external_unit(1000, vec![key]).is_ok());
+}
+
+#[test]
+fn skipped_leading_sets_and_committed_cancellations_have_distinct_lifetimes() {
+    let mut ctx = Context::default();
+    let ext = obu(THREE);
+    ctx.apply_external(ext.header(), ext.operating_point_set().unwrap(), 11)
+        .unwrap();
+    let bytes = ctx.retained_heap_bytes();
+    ctx.begin_temporal_unit(true);
+    apply(&mut ctx, SIMPLE, 22).unwrap();
+    ctx.commit_temporal_unit();
+    assert!(ctx.retained_heap_bytes() > bytes);
+    assert_eq!(timing(&ctx, BRT_ONE).unwrap(), Some(source(22, false)));
+    ctx.begin_temporal_unit(false);
+    assert_eq!(timing(&ctx, BRT).unwrap(), Some(source(11, true)));
+    assert_eq!(ctx.retained_heap_bytes(), bytes);
+    for change in [CLEAR, RESET, GLOBAL_RESET, SIMPLE] {
+        let mut cancelled = ctx.clone();
+        apply(&mut cancelled, change, 33).unwrap();
+        cancelled.commit_temporal_unit();
+        cancelled.discard_in_band();
+        assert!(timing(&cancelled, BRT).is_err());
+        let mut repeated = ctx.clone();
+        apply(&mut repeated, change, 44).unwrap();
+        apply(&mut repeated, THREE, 55).unwrap();
+        repeated.commit_temporal_unit();
+        repeated.random_access(0);
+        assert!(timing(&repeated, BRT).is_err());
+    }
+}
+
+#[test]
+fn scaled_tile_limits_keep_the_right_edge_exception_and_reject_oversize_tiles() {
+    for (level, high, width, area_factor) in [
+        (Av2Level::Level20, false, 4096, 1),
+        (Av2Level::Level63, true, 4096, 1),
+        (Av2Level::Level70, false, 4096, 2),
+        (Av2Level::Level73, true, 8192, 4),
+        (Av2Level::Level80, false, 8192, 4),
+        (Av2Level::Level83, true, 16384, 8),
+    ] {
+        let tier = level.limits().unwrap().tier(high).unwrap();
+        assert_eq!(tier.max_tile_width, width);
+        assert_eq!(tier.max_tile_area, 4096 * 2304 * area_factor);
+        let height = tier.max_tile_area / width;
+        assert!(tier.allows_tile(width, height, false));
+        assert!(!tier.allows_tile(width, height + 1, false));
+        assert!(!tier.allows_tile(width + 1, 8, true));
+        assert!(tier.allows_tile(64, 8, false));
+        assert!(!tier.allows_tile(56, 8, false));
+        assert!(tier.allows_tile(56, 8, true));
+        assert!(!tier.allows_tile(u32::MAX, u32::MAX, true));
+    }
+    assert_eq!(Av2Level::Level31.limits().unwrap().tier(true), None);
+}
+
+#[test]
+fn eight_column_avm_grid_does_not_fit_a_four_column_operating_point() {
+    use codec_av2::seq::{Av2ChromaFormat, Av2TileGeometry};
+    // One 512x96 AVM picture, 64-pixel superblocks, --tile-columns=3.
+    let mut seq = [
+        0x0d, 4, 0x82, 0x0a, 0x86, 0xff, 0xdf, 0x1c, 0x39, 0xdd, 0xe4, 0x6e, 2, 0x20,
+    ];
+    let mut raw = vec![0x3c, 0x10, 0xe3, 0xc2, 0x30, 0];
+    for i in 0..8 {
+        if i != 7 {
+            raw.push(5);
+        }
+        raw.extend_from_slice(&[0, 0x13, 0xaa, 0x9a, 1, 0x22]);
+    }
+    let key = obu(&raw);
+    invalid_at(
+        Av2TemporalAssembler::default().assemble_external_unit(100, vec![obu(&seq), key.clone()]),
+        100 + seq.len(),
+        "seq_level_idx",
+    );
+    seq[3] |= 0x40; // level 4.0, up to eight columns
+    let ok = Av2TemporalAssembler::default()
+        .assemble_external_unit(200, vec![obu(&seq), key.clone()])
+        .unwrap();
+    let grid = ok.frames()[0].tile_grid().unwrap();
+    assert_eq!((grid.columns(), grid.rows()), (8, 1));
+    let err = Av2TemporalAssembler::default()
+        .assemble_external_unit(400, vec![obu(LEVEL_20), obu(&seq), key.clone()])
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Av2CodecError::Assembly {
+            offset: 400,
+            problem: Av2AssemblyError::OperatingPoint { id: 1, index: 0 }
+        }
+    ));
+    // Isolate the area and width limits from the picture and grid checks.
+    let mut ctx = Context::default();
+    let mut level_6 = LEVEL_20.to_vec();
+    level_6[6..8].copy_from_slice(&[2, 0x84]);
+    apply(&mut ctx, &level_6, 600).unwrap();
+    let conflict = |width, height| {
+        frame_conflict(
+            &ctx,
+            key.header(),
+            Av2ChromaFormat::Yuv420,
+            None,
+            Some(Av2TileGeometry {
+                grid,
+                max_width: width,
+                max_height: height,
+                min_inner_width: Some(64),
+            }),
+        )
+    };
+    assert_eq!(conflict(4096, 2304), None);
+    assert_eq!(conflict(4096, 2312).unwrap().set.offset, 600);
+    assert_eq!(conflict(4104, 16).unwrap().set.offset, 600);
+}
+
+#[test]
+fn aggregate_constraints_point_to_the_first_incompatible_physical_field() {
+    // IP2 permits three selected extended layers carrying 3 + 3 + 2
+    // embedded layers. The ninth layer exceeds the combined limit.
+    let (valid, _) = check(&[
+        0x14, 0xc8, 0x1f, 0x19, 0, 8, 0x0d, 0, 0x82, 0, 0, 0, 3, 0x88, 0x86, 8, 0x86, 8, 0x84, 0,
+        0x40,
+    ]);
+    let Layers::Global(layers) = &point(&valid).layers else {
+        panic!()
+    };
+    let counts: Vec<_> = layers
+        .layers
+        .iter()
+        .map(|layer| {
+            layer
+                .ops_seq_profile_tier_level_info
+                .unwrap()
+                .ops_mlayer_count
+        })
+        .collect();
+    assert_eq!(counts, [3, 3, 2]);
+    malformed(
+        &[
+            0x14, 0xc8, 0x1f, 0x19, 0, 8, 0x0d, 0, 0x82, 0, 0, 0, 3, 0x88, 0x86, 8, 0x86, 8, 0x86,
+            0, 0x40,
+        ],
+        "ops_mlayer_count",
+        148,
+        NodeStatus::Invalid,
+    );
+    malformed(
+        &[
+            0x18, 0xc8, 0x1f, 0x19, 0, 8, 0x11, 0, 0x82, 0, 0, 0, 0x0f, 0x80, 0x82, 0, 0x82, 0,
+            0x82, 0, 0x82, 0, 0x82, 0, 0x40,
+        ],
+        "ops_xlayer_map",
+        74,
+        NodeStatus::Invalid,
+    );
+    malformed(
+        &[
+            0x10, 0xc8, 0x1f, 0x19, 0, 8, 9, 0, 0x80, 0, 0, 0, 0, 0x84, 0x84, 0, 0x40,
+        ],
+        "ops_mlayer_count",
+        116,
+        NodeStatus::Invalid,
+    );
+    malformed(
+        &[
+            0x12, 0xc8, 0x1f, 0x19, 0, 8, 0x0b, 0, 0x81, 0, 0, 0, 1, 0x84, 0x82, 4, 0x84, 0, 0x40,
+        ],
+        "ops_mlayer_count",
+        132,
+        NodeStatus::Invalid,
+    );
+    malformed(
+        &[
+            0x10, 0xc8, 0x1f, 0x19, 0, 8, 9, 0, 0x82, 0, 0, 0, 0, 0x80, 0x92, 0, 0x40,
+        ],
+        "ops_tier_flag",
+        115,
+        NodeStatus::Invalid,
+    );
+    malformed(
+        &[
+            0x10, 0xc8, 0x1f, 0x19, 0, 8, 9, 0, 0x81, 0, 0, 0, 0, 0x8c, 0x82, 0, 0x40,
+        ],
+        "ops_seq_profile_idc",
+        105,
+        NodeStatus::Invalid,
+    );
+
+    // A configurable layer defers the chroma check to frame activation.
+    use codec_av2::seq::Av2ChromaFormat::{Yuv420, Yuv444};
+    let mut ctx = Context::default();
+    let h = key().header();
+    apply(
+        &mut ctx,
+        &[
+            0x10, 0xc8, 0x1f, 0x19, 0, 8, 9, 0, 0x81, 0, 0, 0, 0, 0xfc, 0x82, 0, 0x40,
+        ],
+        15,
+    )
+    .unwrap();
+    assert_eq!(frame_conflict(&ctx, h, Yuv420, None, None), None);
+    assert_eq!(
+        frame_conflict(&ctx, h, Yuv444, None, None)
+            .unwrap()
+            .set
+            .offset,
+        15
+    );
+    // A reserved aggregate alone supplies no additional known restriction.
+    apply(
+        &mut ctx,
+        &[
+            0x10, 0xc8, 0x1f, 0x19, 0, 8, 9, 0xfc, 0x8e, 0, 0, 0, 0, 0x90, 0x82, 0, 0x40,
+        ],
+        25,
+    )
+    .unwrap();
+    assert_eq!(frame_conflict(&ctx, h, Yuv444, None, None), None);
+}
+
+#[test]
+fn reference_capacity_uses_sequence_maxima_and_the_intermediate_buffer_only_for_video() {
+    let low = Av2Level::Level20.limits().unwrap();
+    let mut seq = sequence().sequence_syntax().unwrap().clone();
+    seq.prefix.max_frame_width_minus_1 = 511;
+    seq.prefix.max_frame_height_minus_1 = 287;
+    seq.prefix.still_picture = false;
+    seq.sequence_inter_config.num_ref_frames_minus_1 = None;
+    assert_eq!(low.max_reference_frames(&seq, false), 8);
+    assert_eq!(low.max_reference_frames(&seq, true), 7);
+
+    let mut ctx = Context::default();
+    apply(&mut ctx, LEVEL_20, 70).unwrap();
+    let h = regular().header();
+    let conflict = |s: &codec_av2::seq::Av2SequenceHeader, reserve| {
+        ctx.frame_conflict(h, s, Some((128, 96)), None, reserve)
+    };
+    assert_eq!(conflict(&seq, false), None);
+    assert_eq!(conflict(&seq, true).unwrap().set.offset, 70);
+    seq.prefix.max_frame_height_minus_1 = 288;
+    assert_eq!(conflict(&seq, false).unwrap().set.offset, 70);
+    seq.prefix.still_picture = true;
+    assert_eq!(conflict(&seq, false), None);
+    seq.prefix.still_picture = false;
+    seq.prefix.max_frame_height_minus_1 = 143;
+    assert_eq!(low.max_reference_frames(&seq, false), 8);
+    seq.sequence_inter_config.num_ref_frames_minus_1 = Some(15);
+    assert_eq!(low.max_reference_frames(&seq, false), 16);
+    assert_eq!(low.max_reference_frames(&seq, true), 15);
+    assert_eq!(conflict(&seq, false), None);
+    assert!(conflict(&seq, true).is_some());
+
+    seq.prefix.max_frame_width_minus_1 = u16::MAX;
+    seq.prefix.max_frame_height_minus_1 = u16::MAX;
+    assert_eq!(low.max_reference_frames(&seq, true), 0);
+    assert_eq!(
+        Av2Level::Level83
+            .limits()
+            .unwrap()
+            .max_reference_frames(&seq, false),
+        0
+    );
+}
+
+#[test]
+fn multistream_allocation_uses_the_selected_index_and_exact_rate_ratios() {
+    let msdo = obu(&[8, 0x50, 4, 0x24, 0x40, 2, 2, 2, 0x30]);
+    let mut op = msdo.msdo().unwrap().clone();
+    assert_eq!(op.multistream_large_picture_idc, Some(1));
+    assert_eq!(op.multistream_level_idx, Av2Level::Level40);
+    assert!(op.multistream_tier);
+    let small = op.substream_limits(0).unwrap();
+    let large = op.substream_limits(1).unwrap();
+    assert_eq!(op.substream_limits(2), None);
+    assert_eq!((small.max_height, small.max_width), (640, 384));
+    assert_eq!((large.max_height, large.max_width), (1600, 896));
+    assert_eq!((small.max_tiles, small.max_tile_cols), (3, 3));
+    assert_eq!((large.max_tiles, large.max_tile_cols), (21, 7));
+    assert_eq!(large.max_header_rate, 132);
+    assert_eq!(large.max_bitrate.numerator, 60_000_000);
+    assert_eq!(large.max_bitrate.denominator.get(), 3);
+    assert_eq!(small.max_bitrate.numerator, 30_000_000);
+    assert_eq!(small.max_bitrate.denominator.get(), 9);
+    op.sub_streams[1].sub_xlayer_id = 30;
+    assert_eq!(op.substream_limits(30), Some(large));
+    assert_eq!(op.substream_limits(1), None);
+    op.multistream_large_picture_idc = None;
+    op.multistream_tier = false;
+    let even = op.substream_limits(30).unwrap();
+    assert_eq!(even, op.substream_limits(0).unwrap());
+    assert_eq!((even.max_height, even.max_width), (960, 576));
+    assert_eq!((even.max_tiles, even.max_tile_cols), (8, 4));
+    assert_eq!(even.max_bitrate.numerator, 12_000_000);
+    assert_eq!(even.max_decode_rate.numerator, 77_856_768);
+    assert_eq!(even.max_display_rate.denominator.get(), 4);
+    for i in 0..32 {
+        op.multistream_level_idx = Av2Level::try_from(i).unwrap();
+        assert_eq!(op.substream_limits(30).is_some(), (4..=21).contains(&i));
+    }
+}
+
+#[test]
+fn multistream_allocations_apply_in_addition_to_the_native_level() {
+    let mut seq = WIDE_SEQUENCE;
+    seq[3] |= 0x10; // level 2.1, picture fits its sequence
+    let small = &[8, 0x50, 4, 0x24, 0x40, 2, 2, 2, 0x30];
+    let mut a = Av2TemporalAssembler::default();
+    invalid_at(
+        a.assemble_external_unit(40, vec![obu(small), obu(&seq), obu(WIDE_KEY)]),
+        40 + small.len() + seq.len(),
+        "multistream_level_idx",
+    );
+    // Assign the larger allocation to xlayer 0 instead.
+    let first = a
+        .assemble_external_unit(
+            200,
+            vec![
+                obu(&[8, 0x50, 4, 0x24, 0, 2, 2, 2, 0x30]),
+                obu(&seq),
+                obu(WIDE_KEY),
+            ],
+        )
+        .unwrap();
+    assert_eq!(first.frames()[0].display_size(), Some((672, 64)));
+}

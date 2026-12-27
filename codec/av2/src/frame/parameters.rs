@@ -56,6 +56,10 @@ pub struct Av2FrameParameters {
     pub bridge_frame_height_minus_1: Option<u16>,
     #[wire(skip)]
     pub(super) inherited_size: Option<(u32, u32)>,
+    // Bit offset from the original OBU payload, including is_first_tile_group.
+    // On a temporal inter picture this also locates an inferred map flag.
+    #[wire(skip)]
+    pub(crate) reference_map_bit: Option<u16>,
 }
 
 impl Av2FrameParameters {
@@ -65,6 +69,7 @@ impl Av2FrameParameters {
         seq: &Av2SequenceHeader,
         info: &Av2FrameInfo,
         view: &ReferenceView<'_>,
+        initial: usize,
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let slots = seq.reference_slots();
@@ -87,6 +92,7 @@ impl Av2FrameParameters {
             bridge_frame_width_minus_1: None,
             bridge_frame_height_minus_1: None,
             inherited_size: None,
+            reference_map_bit: None,
         };
         if bridge {
             result.bridge_frame_overwrite_flag = Some(b.bit(f.bridge_frame_overwrite_flag)?);
@@ -142,6 +148,10 @@ impl Av2FrameParameters {
             return Ok(result);
         }
         if !intra {
+            if !switch && seq.prefix.max_tlayer_id > 0 {
+                let remaining = b.available_bits_up_to(super::group::MAX_HEADER_BYTES * 8);
+                result.reference_map_bit = Some((initial - remaining) as u16);
+            }
             if !switch && inter.explicit_ref_frame_map {
                 result.frame_explicit_ref_frame_map = Some(b.bit(f.frame_explicit_ref_frame_map)?);
             }

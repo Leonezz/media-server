@@ -2,7 +2,33 @@
 //! preserved for inspection. Chroma and bit depth have normative upper bounds.
 
 use crate::errors::{Av2CodecError, Av2CodecResult};
-use wire_codec::InspectLabel;
+use wire_codec::{BitCursor, FieldSpec, InspectLabel, ScopeSpec};
+
+/// AV2 §4.11.10 requires a terminating zero within 32 unary decisions.
+pub(crate) const MAX_RG_PREFIX_BITS: u32 = 32;
+
+/// Read rg(N) for colour selectors (N = 2) and removal times (N = 4).
+/// Keep the caller's field descriptors, labels and units on the wire tree.
+pub(crate) fn rice_golomb<const N: u32>(
+    b: &mut impl BitCursor,
+    prefix: ScopeSpec,
+    rg_bit: FieldSpec,
+    remainder: FieldSpec,
+) -> Av2CodecResult<u16> {
+    const { assert!(N <= u16::BITS - MAX_RG_PREFIX_BITS.ilog2()) };
+    let mut quotient = 0;
+    while b.scope_indexed(prefix, quotient, |b| {
+        b.try_map_bit(rg_bit, |more| {
+            if more && quotient + 1 == MAX_RG_PREFIX_BITS {
+                return Err(Av2CodecError::invalid("rg_bit", more));
+            }
+            Ok(more)
+        })
+    })? {
+        quotient += 1;
+    }
+    Ok(((quotient as u16) << N) | b.u16_bits(remainder, N)?)
+}
 
 // A single row defines the wire value, display label and checked conversions.
 macro_rules! byte_codes {
@@ -38,7 +64,7 @@ macro_rules! byte_codes {
         impl TryFrom<u8> for $ty {
             type Error = Av2CodecError;
             fn try_from(value: u8) -> Av2CodecResult<Self> {
-                match value {
+                match u16::from(value) {
                     $($code => Ok(Self::$variant),)+
                     $($low..=$high => Ok(Self::Reserved($reserved(value))),)?
                     _ => Err(Av2CodecError::invalid($field, value)),

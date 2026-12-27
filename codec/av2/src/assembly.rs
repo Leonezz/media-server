@@ -6,7 +6,7 @@
 //! checks ordering, header dependencies and output signalling. The optional
 //! output tracker retains order hints, never reference pixels or entropy state.
 
-mod config;
+pub(crate) mod config;
 mod output;
 mod unit;
 
@@ -14,8 +14,7 @@ pub use crate::frame::Av2Output;
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     frame::{Av2Continuation, Av2FrameInfo},
-    metadata::MetadataBudget,
-    obu::{Av2Obu, Av2ObuHeader, Av2ObuStream, Av2ObuType},
+    obu::{Av2Obu, Av2ObuBudget, Av2ObuHeader, Av2ObuStream, Av2ObuType},
     seq::Av2TileGrid,
 };
 pub use config::Av2FrameConfig;
@@ -46,6 +45,8 @@ pub enum Av2AssemblyError {
     ObuOrder,
     #[error("invalid frame order within extended layer")]
     FrameOrder,
+    #[error("non-increasing AV2 output order hint {hint} in embedded layer {mlayer}")]
+    OutputOrder { mlayer: u8, hint: i32 },
     #[error("continuation has no matching first tile group")]
     OrphanContinuation,
     #[error("repeated frame header disagrees with the first group")]
@@ -56,6 +57,24 @@ pub enum Av2AssemblyError {
     MissingSequence(u8),
     #[error("missing multi-frame header {0}")]
     MissingMultiFrame(u8),
+    #[error("no quantizer matrix is available for level {0}")]
+    MissingQuantizationMatrix(u8),
+    #[error("quantizer matrix level {0} was updated twice before the same frame")]
+    DuplicateQuantizationMatrix(u8),
+    #[error("an all-level quantizer matrix reset must be the first update before a frame")]
+    QuantizationMatrixResetOrder,
+    #[error("the current frame cannot reference the layer of quantizer matrix level {0}")]
+    QuantizationMatrixLayer(u8),
+    #[error("quantizer matrix level {0} does not match the active sequence's plane count")]
+    QuantizationMatrixPlanes(u8),
+    #[error("no film grain model is available for slot {0}")]
+    MissingFilmGrain(u8),
+    #[error("film grain slot {0} was updated twice before the same frame")]
+    DuplicateFilmGrain(u8),
+    #[error("the current frame cannot reference the layer of film grain slot {0}")]
+    FilmGrainLayer(u8),
+    #[error("film grain slot {0} has a different chroma format from the active sequence")]
+    FilmGrainChroma(u8),
     #[error(
         "conflicting copies of an active sequence header or a sequence change without a closed-loop key frame"
     )]
@@ -80,12 +99,22 @@ pub enum Av2AssemblyError {
     LayerDependency,
     #[error("layer configuration record {0} has not been resolved")]
     UnresolvedLayerConfig(u8),
+    #[error("atlas segment {0} has not been resolved")]
+    UnresolvedAtlas(u8),
+    #[error("conflicting layer configuration records")]
+    LayerConfigChange,
+    #[error("multistream operation changed outside a permitted boundary")]
+    MultistreamChange,
+    #[error(
+        "operating point {index} in set {id} violates a layer, key-frame or profile/level constraint"
+    )]
+    OperatingPoint { id: u8, index: u8 },
     #[error("invalid or inconsistent display crop")]
     InvalidCrop,
 }
 
 impl Av2AssemblyError {
-    fn at(self, offset: usize) -> Av2CodecError {
+    pub(crate) fn at(self, offset: usize) -> Av2CodecError {
         Av2CodecError::Assembly {
             offset,
             problem: self,
@@ -113,13 +142,38 @@ pub struct Av2CodedFrame {
     header: Av2ObuHeader,
     indices: Range<usize>,
     info: Av2FrameInfo,
+    output_transition: Option<crate::frame::OutputTransition>,
     config: Av2FrameConfig,
+    quantization_matrices: crate::quantizer::Bindings,
+    film_grain: Option<config::FilmGrainBinding>,
+    layer_selection: Option<crate::lcr::Av2LayerSelection>,
+    timings: Vec<Av2RemovalTimeBinding>,
     display_size: Option<(u32, u32)>,
     tile_grid: Option<Av2TileGrid>,
     continuations: Vec<(usize, Option<Av2Continuation>)>,
 }
 
+/// Timing OBU and the original operating-point declaration it selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Av2RemovalTimeBinding {
+    /// Index in the enclosing temporal unit.
+    pub obu_index: usize,
+    /// None for explicit per-layer timing independent of an operating point.
+    pub operating_points: Option<crate::ops::Av2OperatingPointSetSource>,
+}
+
 impl Av2CodedFrame {
+    /// Layer declarations selected at the active sequence header, with their original sources.
+    pub fn layer_selection(&self) -> Option<&crate::lcr::Av2LayerSelection> {
+        self.layer_selection.as_ref()
+    }
+
+    /// Buffer removal timings in OBU order. An output frame can have
+    /// several bindings. A non-output frame can have at most one.
+    pub fn removal_timings(&self) -> &[Av2RemovalTimeBinding] {
+        &self.timings
+    }
+
     pub const fn header(&self) -> Av2ObuHeader {
         self.header
     }
@@ -156,7 +210,7 @@ impl Av2CodedFrame {
 /// §7.4 random-access signalling, independent of tile or decoder validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Av2RandomAccess {
-    /// Single-stream CLK with the sequence and any selected MFH in this TU
+    /// Single-stream CLK with the sequence, selected MFH and grain models in this TU
     /// or explicitly available through external means (§7.3.8.1).
     Closed,
     /// OLK or RAS can require long-term reference pictures and leading-frame handling.
@@ -183,6 +237,7 @@ impl Eq for Av2AssemblyPosition {}
 #[derive(Debug, Clone)]
 pub struct Av2TemporalUnit {
     previous: Option<Av2AssemblyPosition>,
+    ends_previous_multistream: bool,
     position: Av2AssemblyPosition,
     obus: Vec<Av2LocatedObu>,
     frames: Vec<Av2CodedFrame>,
@@ -191,6 +246,12 @@ pub struct Av2TemporalUnit {
 }
 
 impl Av2TemporalUnit {
+    /// The preceding coded multistream sequence ended before this unit.
+    /// Pending outputs precede the new pictures, across all extended layers.
+    pub fn ends_previous_multistream(&self) -> bool {
+        self.ends_previous_multistream
+    }
+
     pub fn position(&self) -> Av2AssemblyPosition {
         self.position.clone()
     }
@@ -267,7 +328,7 @@ pub struct Av2TemporalAssembler {
     last: Option<Av2AssemblyPosition>,
     pending: Vec<Av2LocatedObu>,
     encoded_len: usize,
-    metadata: MetadataBudget,
+    budget: Av2ObuBudget,
     parameters: config::Parameters,
 }
 
@@ -276,6 +337,9 @@ impl Av2TemporalAssembler {
     pub const MAX_UNIT_BYTES: usize = 64 * 1024 * 1024;
     pub const MAX_UNIT_OBUS: usize = Av2ObuStream::MAX_OBUS as usize;
     pub const MAX_PARAMETER_BYTES: usize = 4096;
+    /// All 15 levels can carry 3 × (64 + 32 + 32) signed 17-bit deltas each.
+    /// Leave room for control flags, the Annex B envelope and trailing padding.
+    pub const MAX_QUANTIZER_BYTES: usize = 16 * 1024;
 
     /// Discard pending input, in-band history and all external configuration.
     pub fn reset(&mut self) {
@@ -288,7 +352,7 @@ impl Av2TemporalAssembler {
         self.parameters.offsets()
     }
 
-    /// Replace externally supplied sequence, multi-frame and content interpretation OBUs (§7.3.8).
+    /// Replace the external high-level syntax, including quantizer matrices (§7.3.8).
     /// Formats must enforce their own restrictions, e.g. CI is forbidden in av2C.
     /// Global metadata cancellations may precede them. Other external OBUs
     /// with unresolved dependencies are rejected at their original offsets.
@@ -312,7 +376,7 @@ impl Av2TemporalAssembler {
     /// Never call this on arbitrary chunks or IVF records. No delimiter, clock
     /// or external parameter bytes are inserted into the returned unit.
     /// Failed units invalidate all in-band parameters. The explicitly installed
-    /// external snapshot remains available until replaced or reset.
+    /// external snapshot remains available until superseded or reset.
     pub fn assemble_external_unit(
         &mut self,
         first_obu_offset: usize,
@@ -336,6 +400,9 @@ impl Av2TemporalAssembler {
     ) -> Av2CodecResult<Av2TemporalUnit> {
         match result {
             Ok(mut unit) => {
+                self.parameters.commit_models();
+                self.parameters.operating_points.commit_temporal_unit();
+                self.parameters.commit_headers(&mut unit);
                 unit.previous = self.last.replace(unit.position());
                 Ok(unit)
             }
@@ -354,12 +421,27 @@ impl Av2TemporalAssembler {
         Ok(())
     }
 
+    /// Check the same count, encoded size and expanded syntax limits as
+    /// assembly before cloning or serializing a projected list of OBUs.
+    /// Error offsets are relative to that list in Annex B framing. This
+    /// does not validate ordering, references or frame dependencies.
+    pub fn validate_unit_size<'a>(
+        obus: impl IntoIterator<Item = &'a Av2Obu>,
+    ) -> Av2CodecResult<()> {
+        let mut bytes = 0;
+        let mut budget = Av2ObuBudget::default();
+        for (count, obu) in obus.into_iter().enumerate() {
+            bytes += Self::checked_size(bytes, obu, count, bytes, &mut budget)?;
+        }
+        Ok(())
+    }
+
     fn checked_size(
         offset: usize,
         obu: &Av2Obu,
         count: usize,
         bytes: usize,
-        metadata: &mut MetadataBudget,
+        budget: &mut Av2ObuBudget,
     ) -> Av2CodecResult<usize> {
         let len = obu.encoded_len();
         if offset.checked_add(len).is_none() {
@@ -368,16 +450,26 @@ impl Av2TemporalAssembler {
         if count >= Self::MAX_UNIT_OBUS || len > Self::MAX_UNIT_BYTES - bytes {
             return Err(Av2AssemblyError::UnitLimit.at(offset));
         }
+        if obu.header().obu_type == Av2ObuType::QuantizationMatrix
+            && len > Self::MAX_QUANTIZER_BYTES
+        {
+            return Err(Av2AssemblyError::ParameterLimit.at(offset));
+        }
         if matches!(
             obu.header().obu_type,
             Av2ObuType::SequenceHeader
                 | Av2ObuType::MultiFrameHeader
+                | Av2ObuType::Msdo
+                | Av2ObuType::LayerConfigurationRecord
+                | Av2ObuType::AtlasSegment
+                | Av2ObuType::OperatingPointSet
+                | Av2ObuType::FilmGrain
                 | Av2ObuType::ContentInterpretation
         ) && len > Self::MAX_PARAMETER_BYTES
         {
             return Err(Av2AssemblyError::ParameterLimit.at(offset));
         }
-        metadata
+        budget
             .charge(obu)
             .map_err(|_| Av2AssemblyError::UnitLimit.at(offset))?;
         Ok(len)
@@ -392,12 +484,12 @@ impl Av2TemporalAssembler {
         }
         let mut records = Vec::with_capacity(obus.len());
         let mut bytes = 0;
-        let mut metadata = MetadataBudget::default();
+        let mut budget = Av2ObuBudget::default();
         for obu in obus {
             if obu.header().obu_type == Av2ObuType::TemporalDelimiter {
                 return Err(Av2AssemblyError::UnexpectedDelimiter.at(offset));
             }
-            let len = Self::checked_size(offset, &obu, records.len(), bytes, &mut metadata)?;
+            let len = Self::checked_size(offset, &obu, records.len(), bytes, &mut budget)?;
             records.push(Av2LocatedObu { offset, obu });
             offset += len;
             bytes += len;
@@ -419,21 +511,21 @@ impl Av2TemporalAssembler {
         } else if !delim && self.pending.is_empty() {
             Err(Av2AssemblyError::MissingDelimiter.at(offset))
         } else if delim {
-            Self::checked_size(offset, &obu, 0, 0, &mut MetadataBudget::default())
+            Self::checked_size(offset, &obu, 0, 0, &mut Av2ObuBudget::default())
         } else {
             Self::checked_size(
                 offset,
                 &obu,
                 self.pending.len(),
                 self.encoded_len,
-                &mut self.metadata,
+                &mut self.budget,
             )
         };
         let len = bounds.inspect_err(|_| {
             self.last = None;
             self.pending.clear();
             self.encoded_len = 0;
-            self.metadata = MetadataBudget::default();
+            self.budget = Av2ObuBudget::default();
             self.parameters.discard_in_band();
         })?;
         let previous = if delim { self.finish() } else { Ok(None) };
@@ -448,7 +540,7 @@ impl Av2TemporalAssembler {
         if self.pending.is_empty() {
             return Ok(None);
         }
-        self.metadata = MetadataBudget::default();
+        self.budget = Av2ObuBudget::default();
         let result = unit::assemble(
             std::mem::take(&mut self.pending),
             std::mem::take(&mut self.encoded_len),

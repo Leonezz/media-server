@@ -7,14 +7,19 @@
 //! timestamps remain the responsibility of the enclosing format.
 
 pub mod assembly;
+pub mod atlas;
 mod codes;
 pub mod content;
 pub mod decode;
 pub mod errors;
+pub mod film_grain;
 pub mod frame;
 mod header;
 mod kind;
+pub mod lcr;
 pub mod metadata;
 pub mod msdo;
 pub mod obu;
+pub mod ops;
+pub mod quantizer;
 pub mod seq;

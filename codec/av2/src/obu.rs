@@ -11,11 +11,17 @@ use wire_codec::{
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
+    atlas::Av2AtlasSegment,
     content::Av2ContentInterpretation,
     errors::{Av2CodecError, Av2CodecResult},
+    film_grain::Av2FilmGrainObu,
     frame::{Av2FrameHeaderPrefix, Av2MultiFrameHeader, Av2ObuContexts},
+    lcr::Av2LayerConfigurationRecord,
     metadata::{Av2Metadata, MetadataBudget},
     msdo::Av2Msdo,
+    ops::Av2BufferRemovalTiming,
+    ops::Av2OperatingPointSet,
+    quantizer::Av2QuantizerMatrixObu,
     seq::{Av2SequenceHeader, Av2SequenceHeaderPrefix},
 };
 pub use crate::{
@@ -143,6 +149,12 @@ enum PayloadInfo {
     /// Presentation, colour, sampling and display clock for one embedded layer.
     #[wire(rename = "content_interpretation_obu")]
     Content(Av2ContentInterpretation),
+    /// Quantizer matrix updates, or an all-level reset.
+    #[wire(rename = "quantizer_matrix_obu")]
+    QuantizationMatrix(Av2QuantizerMatrixObu),
+    /// Film grain model updates for one or more slots.
+    #[wire(rename = "film_grain_obu")]
+    FilmGrain(Av2FilmGrainObu),
     /// Frame boundary and association with parameter headers.
     FrameHeaderPrefix(Av2FrameHeaderPrefix),
     /// Short or grouped metadata including each unit's header and extent.
@@ -153,6 +165,18 @@ enum PayloadInfo {
     /// Profile, layer and resource limits for independent sub-bitstreams.
     #[wire(rename = "multistream_decoder_operation_obu")]
     Msdo(Av2Msdo),
+    /// Buffer removal timestamps for the selected operating points.
+    #[wire(rename = "buffer_removal_timing_obu")]
+    BufferRemovalTiming(Av2BufferRemovalTiming),
+    /// Operating points selecting layers of the coded sequence.
+    #[wire(rename = "operating_point_set_obu")]
+    OperatingPointSet(Av2OperatingPointSet),
+    /// Canvas segments and their layer associations.
+    #[wire(rename = "atlas_segment_info_obu")]
+    Atlas(Av2AtlasSegment),
+    /// Layer configuration and aggregate resource signalling.
+    #[wire(rename = "layer_config_record_obu")]
+    Lcr(Av2LayerConfigurationRecord),
     #[wire(skip)]
     Other,
 }
@@ -225,9 +249,53 @@ impl Av2Obu {
             None
         }
     }
+    /// Updates carried by this OBU. The coded frame resolves the selected levels.
+    pub const fn quantization_matrix(&self) -> Option<&Av2QuantizerMatrixObu> {
+        if let PayloadInfo::QuantizationMatrix(matrix) = &self.syntax {
+            Some(matrix)
+        } else {
+            None
+        }
+    }
+    /// Updates carried by this OBU. The coded frame resolves a selected model.
+    pub const fn film_grain(&self) -> Option<&Av2FilmGrainObu> {
+        if let PayloadInfo::FilmGrain(grain) = &self.syntax {
+            Some(grain)
+        } else {
+            None
+        }
+    }
     pub const fn multi_frame_header(&self) -> Option<&Av2MultiFrameHeader> {
         if let PayloadInfo::MultiFrame(header) = &self.syntax {
             Some(header)
+        } else {
+            None
+        }
+    }
+    pub const fn layer_configuration_record(&self) -> Option<&Av2LayerConfigurationRecord> {
+        if let PayloadInfo::Lcr(value) = &self.syntax {
+            Some(value)
+        } else {
+            None
+        }
+    }
+    pub const fn atlas_segment(&self) -> Option<&Av2AtlasSegment> {
+        if let PayloadInfo::Atlas(value) = &self.syntax {
+            Some(value)
+        } else {
+            None
+        }
+    }
+    pub const fn operating_point_set(&self) -> Option<&Av2OperatingPointSet> {
+        if let PayloadInfo::OperatingPointSet(value) = &self.syntax {
+            Some(value)
+        } else {
+            None
+        }
+    }
+    pub const fn buffer_removal_timing(&self) -> Option<&Av2BufferRemovalTiming> {
+        if let PayloadInfo::BufferRemovalTiming(value) = &self.syntax {
+            Some(value)
         } else {
             None
         }
@@ -286,7 +354,13 @@ impl Av2Obu {
                             })
                 }
                 PayloadInfo::MultiFrame(mfh) => storage(&mfh.segments),
+                PayloadInfo::QuantizationMatrix(matrix) => matrix.retained_heap_bytes(),
+                PayloadInfo::FilmGrain(grain) => grain.retained_heap_bytes(),
                 PayloadInfo::Metadata(metadata) => metadata.retained_heap_bytes(),
+                PayloadInfo::Lcr(value) => value.retained_heap_bytes(),
+                PayloadInfo::Atlas(value) => value.retained_heap_bytes(),
+                PayloadInfo::OperatingPointSet(value) => value.retained_heap_bytes(),
+                PayloadInfo::BufferRemovalTiming(value) => value.retained_heap_bytes(),
                 PayloadInfo::Msdo(msdo) => storage(&msdo.sub_streams),
                 _ => 0,
             }
@@ -332,6 +406,17 @@ impl Av2Obu {
                 Self::complete_payload(c, syntax.content, kind, Av2ContentInterpretation::parse)
                     .map(PayloadInfo::Content)
             }
+            Av2ObuType::QuantizationMatrix => Self::complete_payload(
+                c,
+                syntax.quantization_matrix,
+                kind,
+                Av2QuantizerMatrixObu::parse,
+            )
+            .map(PayloadInfo::QuantizationMatrix),
+            Av2ObuType::FilmGrain => {
+                Self::complete_payload(c, syntax.film_grain, kind, Av2FilmGrainObu::parse)
+                    .map(PayloadInfo::FilmGrain)
+            }
             Av2ObuType::MultiFrameHeader => {
                 Self::complete_payload(c, syntax.multi_frame, kind, Av2MultiFrameHeader::parse)
                     .map(PayloadInfo::MultiFrame)
@@ -339,6 +424,27 @@ impl Av2Obu {
             Av2ObuType::Msdo => {
                 Self::complete_payload(c, syntax.msdo, kind, Av2Msdo::parse).map(PayloadInfo::Msdo)
             }
+            Av2ObuType::LayerConfigurationRecord => c
+                .scope(syntax.lcr, |c| {
+                    Av2LayerConfigurationRecord::parse(c, header)
+                })
+                .map(PayloadInfo::Lcr),
+            Av2ObuType::AtlasSegment => {
+                Self::complete_payload(c, syntax.atlas, kind, |b| Av2AtlasSegment::parse(b, header))
+                    .map(PayloadInfo::Atlas)
+            }
+            Av2ObuType::OperatingPointSet => c
+                .scope(syntax.operating_point_set, |c| {
+                    Av2OperatingPointSet::parse(c, header)
+                })
+                .map(PayloadInfo::OperatingPointSet),
+            Av2ObuType::BufferRemovalTiming => Self::complete_payload(
+                c,
+                syntax.buffer_removal_timing,
+                kind,
+                Av2BufferRemovalTiming::parse,
+            )
+            .map(PayloadInfo::BufferRemovalTiming),
             kind if kind.is_frame() => Self::bounded_prefix(c, syntax.frame_header_prefix, |b| {
                 Av2FrameHeaderPrefix::parse(b, kind)
             })
@@ -439,18 +545,22 @@ impl Av2Obu {
     ) -> Av2CodecResult<T> {
         c.msb_bits(scope, c.remaining(), |b| {
             let result = parse(b)?;
-            if kind.is_extensible() {
-                b.try_map_bit(Self::F.obu_extension_flag, |bit| {
-                    if bit {
-                        Err(Av2CodecError::invalid("obu_extension_flag", bit))
-                    } else {
-                        Ok(bit)
-                    }
-                })?;
-            }
-            Self::trailing_bits(b)?;
+            Self::finish_payload(b, kind)?;
             Ok(result)
         })
+    }
+
+    pub(crate) fn finish_payload<B: BitCursor>(b: &mut B, kind: Av2ObuType) -> Av2CodecResult<()> {
+        if kind.is_extensible() {
+            b.try_map_bit(Self::F.obu_extension_flag, |bit| {
+                if bit {
+                    Err(Av2CodecError::invalid("obu_extension_flag", bit))
+                } else {
+                    Ok(bit)
+                }
+            })?;
+        }
+        Self::trailing_bits(b)
     }
 
     fn require_stop_bit(present: bool) -> Av2CodecResult<bool> {
@@ -579,6 +689,51 @@ impl Av2ObuStream {
     /// Local allocation limit for nested unit descriptors in a materialized
     /// stream or temporal unit. A single metadata group may carry up to 16,383.
     pub const MAX_METADATA_UNITS: usize = 16_384;
+    /// Cumulative storage for expanded quantizer weights and syntax in a
+    /// stream or TU. Plane copies and repeat markers can expand short OBUs.
+    pub const MAX_QUANTIZER_HEAP_BYTES: usize = 16 * 1024 * 1024;
+    /// Aggregate storage for layer and operating point declarations, atlas
+    /// layouts and removal time lists, independently of their wire length.
+    pub const MAX_LAYER_HEAP_BYTES: usize = 16 * 1024 * 1024;
+}
+
+/// Bound nested syntax independently of the envelope and record count.
+#[derive(Debug, Clone, Default)]
+pub struct Av2ObuBudget {
+    metadata: MetadataBudget,
+    quantizer_bytes: usize,
+    layer_bytes: usize,
+}
+
+impl Av2ObuBudget {
+    /// Charge a single parsed OBU before retaining it. On error the
+    /// failed record contributes nothing. The enclosing format still
+    /// owns its count limit, encoded byte limit and framing rules.
+    pub fn charge(&mut self, obu: &Av2Obu) -> Av2CodecResult<()> {
+        if matches!(
+            obu.header().obu_type,
+            Av2ObuType::LayerConfigurationRecord
+                | Av2ObuType::AtlasSegment
+                | Av2ObuType::OperatingPointSet
+                | Av2ObuType::BufferRemovalTiming
+        ) {
+            let max = Av2ObuStream::MAX_LAYER_HEAP_BYTES;
+            let bytes = obu.retained_heap_bytes() - obu.payload.len();
+            if bytes > max - self.layer_bytes {
+                return Err(Av2CodecError::LayerStorageLimit { max });
+            }
+            self.layer_bytes += bytes;
+        }
+        if let Some(update) = obu.quantization_matrix() {
+            let max = Av2ObuStream::MAX_QUANTIZER_HEAP_BYTES;
+            let bytes = update.retained_heap_bytes();
+            if bytes > max - self.quantizer_bytes {
+                return Err(Av2CodecError::QuantizerLimit { max });
+            }
+            self.quantizer_bytes += bytes;
+        }
+        self.metadata.charge(obu)
+    }
 }
 
 impl Av2ObuStream {
@@ -587,7 +742,7 @@ impl Av2ObuStream {
         mut decode: impl FnMut(&mut C, usize, usize) -> Av2CodecResult<Av2Obu>,
     ) -> Av2CodecResult<Self> {
         let mut obus = Vec::new();
-        let mut metadata = MetadataBudget::default();
+        let mut budget = Av2ObuBudget::default();
         let total = c.remaining();
         while c.has_remaining() {
             let index = obus.len() as u32;
@@ -599,7 +754,7 @@ impl Av2ObuStream {
                     });
                 }
                 let obu = decode(record, index as usize, offset)?;
-                metadata.charge(&obu)?;
+                budget.charge(&obu)?;
                 Ok(obu)
             });
             obus.push(result.ctx(Av2CodecError::StreamObu, |e| {
@@ -661,9 +816,9 @@ impl WireEncode for Av2ObuStream {
             });
         }
         writer.transaction(|w| {
-            let mut metadata = MetadataBudget::default();
+            let mut budget = Av2ObuBudget::default();
             for obu in &self.obus {
-                metadata.charge(obu)?;
+                budget.charge(obu)?;
                 obu.encode(w)?;
             }
             Ok(())
