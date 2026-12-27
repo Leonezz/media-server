@@ -8,6 +8,7 @@ use codec_common::{
 use media_core::MediaFrame;
 
 use crate::{
+    av2::SequenceConstraint,
     errors::{Mp4AdapterError, Mp4AdapterResult},
     track::{encode_video_sample_entry, supports_cmaf_audio_codec},
 };
@@ -69,6 +70,7 @@ pub(crate) struct PendingSample {
 struct PendingAv2 {
     description: Option<MuxVideoConfig>,
     continuation: Continuation,
+    constraint: SequenceConstraint,
 }
 
 /// A single translation for the lifetime of a track. Keep it with the
@@ -223,7 +225,7 @@ impl FragmentMux {
             TrackSelection::Configured => (true, true),
             TrackSelection::Expected { video, audio, .. } => (video, audio),
         };
-        if audio && matches!(self.kind, InitKind::Cmaf | InitKind::Manifest) {
+        if audio && matches!(self.kind, InitKind::Cmaf(_)) {
             let codec = match frame {
                 MediaFrame::AudioConfig { config, .. } => Some(config.as_ref().into()),
                 MediaFrame::Audio { frame_info, .. } => Some(frame_info.codec_id),
@@ -262,12 +264,13 @@ impl FragmentMux {
                     if let Some(cfg) = &self.video_cfg {
                         require_codec(cfg.codec, VideoCodecCommon::AV2)?;
                     }
-                    if matches!(self.kind, InitKind::Cmaf | InitKind::Manifest) {
-                        crate::av2::SequenceConstraint::Cmaf(None).observe(
-                            std::iter::once(expected.sequence())
-                                .chain(expected.external_parameters().map(|(_, o)| o)),
-                        )?;
-                    }
+                    // A declaration can be replaced before any sample is accepted.
+                    // Check it against the track without fixing the first sequence.
+                    let mut candidate = self.av2_constraint;
+                    candidate.observe(
+                        std::iter::once(expected.sequence())
+                            .chain(expected.external_parameters().map(|(_, o)| o)),
+                    )?;
                     let frozen = self.initialized() || !self.video.samples.is_empty();
                     return Ok(if self.av2.configure(expected, layer_id.clone(), frozen)? {
                         Input::Configured
@@ -342,10 +345,12 @@ impl FragmentMux {
                     let VideoFrameUnit::Av2 { unit } = payload else {
                         unreachable!()
                     };
-                    if matches!(self.kind, InitKind::Cmaf | InitKind::Manifest) {
+                    let mut constraint = self.av2_constraint;
+                    if matches!(constraint, SequenceConstraint::Cmaf(_)) {
                         let selected = crate::av2::active(unit)?;
-                        crate::av2::SequenceConstraint::Cmaf(None).observe(
+                        constraint.observe(
                             std::iter::once(selected.sequence())
+                                .chain(selected.external_parameters().map(|(_, o)| o))
                                 .chain(unit.obus().iter().map(|r| &r.obu)),
                         )?;
                     }
@@ -363,6 +368,7 @@ impl FragmentMux {
                     next.av2 = Some(Box::new(PendingAv2 {
                         description: prepared.description,
                         continuation: prepared.continuation,
+                        constraint,
                     }));
                     return Ok(Input::Sample(next));
                 }
@@ -447,6 +453,7 @@ impl FragmentMux {
                         self.video_cfg = Some(description);
                     }
                     self.av2.commit(update.continuation);
+                    self.av2_constraint = update.constraint;
                 }
                 self.video_cadence = cadence;
                 self.video.clock = Some(pending.clock);

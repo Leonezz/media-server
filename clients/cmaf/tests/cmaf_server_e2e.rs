@@ -32,6 +32,10 @@ use futures::StreamExt;
 use http_server::server::HttpServer;
 use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
 use media_core::delivery::{DeliveryPolicy, QueueLimits};
+use mp4_formats::{
+    boxes::{Av2SampleEntryKind, MovieBox},
+    fourcc::FourCC,
+};
 use stream_center::{
     events::PublishRequest,
     gop::MediaFrame,
@@ -281,8 +285,8 @@ const AV2_IVF: &[u8] = include_bytes!("../../../analyzer/inputs/tests/svt-av2.iv
 fn av2_source() -> Vec<MediaFrame> {
     use codec_av2::{assembly::Av2TemporalAssembler, obu::Av2ObuStream};
     let mut frames = Vec::new();
-    // The second IVF record contains two dependent TUs. The sequence is
-    // signalled once in the first TU, then carried out of band in av2C.
+    // The second IVF record contains two dependent TUs. The source
+    // sequence is signalled once, in the first TU.
     let mut assembler = Av2TemporalAssembler::default();
     for (i, (mut offset, end)) in [(44, 286), (298, 530), (530, 551)].into_iter().enumerate() {
         for obu in Av2ObuStream::decode_exact(&AV2_IVF[offset..end])
@@ -319,13 +323,52 @@ fn av2_source() -> Vec<MediaFrame> {
     frames
 }
 
-fn av2_client<B: HttpClientBackend>() -> CmafClient<B> {
+fn av2_client<B: HttpClientBackend>(entry: Av2SampleEntryKind) -> CmafClient<B> {
     let mut config = CmafClientConfig::default();
     config.mux.expect_audio = false;
+    config.mux.av2_entry = entry;
     CmafClient::new(config)
 }
 
-async fn av2_ingest_and_pull<B: HttpClientBackend>() {
+fn verify_av2_upload(tap: &MemoryTap, entry: Av2SampleEntryKind) {
+    let events = tap.snapshot();
+    let first_box = |wanted| {
+        events
+            .iter()
+            .find_map(|(_, event)| match event {
+                TapEvent::TransportUnit {
+                    id,
+                    direction: TapDir::Tx,
+                    kind: TapTransportKind::IsobmffBox { box_type, .. },
+                    payload,
+                } if FourCC::new(*box_type) == wanted => Some((*id, payload.slice(8..))),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (moov, bytes) = first_box(FourCC::MOOV);
+    let movie = MovieBox::decode_exact(bytes).unwrap();
+    let entries = &movie.tracks[0].mdia.minf.stbl.stsd.entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].format(), entry.fourcc());
+    let (mdat, payload) = first_box(FourCC::MDAT);
+    let mut sources = vec![first_box(FourCC::FTYP).0, moov];
+    let expected = match entry {
+        Av2SampleEntryKind::Av02 => &AV2_IVF[68..286],
+        Av2SampleEntryKind::Au02 => {
+            sources.extend([first_box(FourCC::MOOF).0, mdat]);
+            &AV2_IVF[46..286]
+        }
+    };
+    assert_eq!(payload.as_ref(), expected);
+    assert!(events.iter().any(|(_, event)| matches!(
+        event,
+        TapEvent::Qos(TapQosEvent::FrameLineage { frame_seq: 0, units, .. })
+        if units.as_slice() == sources
+    )));
+}
+
+async fn av2_ingest_and_pull<B: HttpClientBackend>(entry: Av2SampleEntryKind) {
     use client_utils::tap::TapFrameSource;
     use media_core::sample::SamplePayload;
     use wire_codec::WireEncode;
@@ -335,7 +378,9 @@ async fn av2_ingest_and_pull<B: HttpClientBackend>() {
     let ingest = Url::parse(&format!("http://{}/cmaf/v1/live/av2", env.addr)).unwrap();
     let pull = Url::parse(&format!("http://{}/fmp4/v1/live/av2.mp4", env.addr)).unwrap();
     let (tx, mut rx) = mpsc::channel(8);
-    let upload = tokio::spawn(async move { av2_client::<B>().push(&ingest, &mut rx, None).await });
+    let upload_tap = MemoryTap::new();
+    let client = av2_client::<B>(entry).with_tap(upload_tap.clone());
+    let upload = tokio::spawn(async move { client.push(&ingest, &mut rx, None).await });
     for frame in av2_source() {
         tx.send(frame).await.unwrap();
     }
@@ -402,6 +447,8 @@ async fn av2_ingest_and_pull<B: HttpClientBackend>() {
     drop(tx);
     let sent = upload.await.unwrap().unwrap();
     assert_eq!((sent.response_head.status, sent.frames_published), (200, 3));
+    verify_av2_upload(&upload_tap, entry);
+    // The downstream continuous fMP4 mux has an independent default av02 binding.
     let report = download.await.unwrap().unwrap();
     assert_eq!(report.response_head.status, 200);
     assert_eq!(
@@ -455,7 +502,7 @@ async fn av2_changed_sequence_finishes_and_releases_the_original_publication() {
         .unwrap();
         // Keep the input open. The new configuration must finish the
         // committed prefix and await the server's response before returning.
-        let error = av2_client::<B>()
+        let error = av2_client::<B>(Av2SampleEntryKind::Av02)
             .push(&url, &mut rx, None)
             .await
             .unwrap_err();
@@ -483,23 +530,27 @@ async fn av2_changed_sequence_finishes_and_releases_the_original_publication() {
 
 #[tokio::test]
 async fn native_av2_cmaf_push_and_httpfmp4_pull() {
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        av2_ingest_and_pull::<NativeHttp1Backend>(),
-    )
-    .await
-    .unwrap();
+    for entry in [Av2SampleEntryKind::Av02, Av2SampleEntryKind::Au02] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            av2_ingest_and_pull::<NativeHttp1Backend>(entry),
+        )
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(feature = "hyper-client")]
 #[tokio::test]
 async fn hyper_av2_cmaf_push_and_httpfmp4_pull() {
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        av2_ingest_and_pull::<client_utils::http::hyper_backend::HyperHttpBackend>(),
-    )
-    .await
-    .unwrap();
+    for entry in [Av2SampleEntryKind::Av02, Av2SampleEntryKind::Au02] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            av2_ingest_and_pull::<client_utils::http::hyper_backend::HyperHttpBackend>(entry),
+        )
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(feature = "hyper-client")]

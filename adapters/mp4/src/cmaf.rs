@@ -12,7 +12,11 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use codec_common::audio::AudioConfig;
 use media_core::MediaFrame;
-use mp4_formats::{boxes::EventMessageBox, fourcc::FourCC, header::encode_box};
+use mp4_formats::{
+    boxes::{Av2SampleEntryKind, EventMessageBox},
+    fourcc::FourCC,
+    header::encode_box,
+};
 
 use crate::{
     cenc::{CencInitMetadata, CencProtectionConfig},
@@ -30,6 +34,9 @@ use planner::Cut;
 pub struct CmafSegmenterConfig {
     pub expect_video: bool,
     pub expect_audio: bool,
+    /// AV2-ISOBMFF §§3.2.1, 4. The default av02 puts the sequence header
+    /// in av2C. Select au02 for in-band updates within a fixed CMAF track.
+    pub av2_entry: Av2SampleEntryKind,
     /// Minimum segment duration before cutting on the next video IDR keyframe.
     pub min_segment_duration_ns: u64,
     /// Target segment duration used for audio-only streams (or when splitting segments).
@@ -51,6 +58,7 @@ impl Default for CmafSegmenterConfig {
         Self {
             expect_video: true,
             expect_audio: true,
+            av2_entry: Av2SampleEntryKind::Av02,
             min_segment_duration_ns: 500_000_000,
             target_segment_duration_ns: 2_000_000_000,
             part_target_duration_ns: 250_000_000,
@@ -179,7 +187,7 @@ impl CmafSegmenter {
                     max_bytes: config.max_pending_bytes,
                 },
                 config.max_segment_bytes,
-                InitKind::Manifest,
+                InitKind::Cmaf(config.av2_entry),
             ),
             msn: 0,
             segment: OpenSegment::default(),

@@ -48,6 +48,9 @@ impl Default for FragmentMode {
 pub struct Fmp4StreamMuxConfig {
     pub expect_video: bool,
     pub expect_audio: bool,
+    /// AV2-ISOBMFF §3.2.1. Prefer av02. Select au02 when high-level
+    /// headers can change and a single initialization must cover the stream.
+    pub av2_entry: Av2SampleEntryKind,
     pub fragment_mode: FragmentMode,
     /// Maximum frames held before emitting the initialization segment when an expected track config
     /// has not yet arrived.
@@ -65,6 +68,7 @@ impl Default for Fmp4StreamMuxConfig {
         Self {
             expect_video: true,
             expect_audio: true,
+            av2_entry: Av2SampleEntryKind::Av02,
             fragment_mode: FragmentMode::default(),
             max_pending_frames: 64,
             max_pending_bytes: 8 * 1024 * 1024,
@@ -160,21 +164,12 @@ pub struct Fmp4StreamMuxEngine {
 
 impl Fmp4StreamMuxEngine {
     pub fn new(config: Fmp4StreamMuxConfig) -> Mp4AdapterResult<Self> {
-        Self::new_with_av2_entry(config, Av2SampleEntryKind::Av02)
-    }
-
-    /// Select the AV2 binding for continuous fMP4 delivery. CMAF ingest
-    /// uses a fixed out-of-band sequence declaration.
-    pub fn new_with_av2_entry(
-        config: Fmp4StreamMuxConfig,
-        kind: Av2SampleEntryKind,
-    ) -> Mp4AdapterResult<Self> {
-        Self::with_kind(config, InitKind::Fmp4(kind))
+        Self::with_kind(config, InitKind::Fmp4(config.av2_entry))
     }
 
     /// Apply CMAF profile checks before a track or sample enters the muxer.
     pub fn new_cmaf(config: Fmp4StreamMuxConfig) -> Mp4AdapterResult<Self> {
-        Self::with_kind(config, InitKind::Cmaf)
+        Self::with_kind(config, InitKind::Cmaf(config.av2_entry))
     }
 
     fn with_kind(config: Fmp4StreamMuxConfig, kind: InitKind) -> Mp4AdapterResult<Self> {

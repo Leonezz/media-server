@@ -28,6 +28,7 @@ use futures::StreamExt;
 use hls_client::client::{HlsClient, HlsClientConfig};
 use http_server::server::HttpServer;
 use media_core::delivery::{DeliveryPolicy, QueueLimits};
+use mp4_formats::boxes::Av2SampleEntryKind;
 use stream_center::{
     events::PublishRequest,
     gop::MediaFrame,
@@ -55,6 +56,10 @@ struct TestHttpEnv {
 
 impl TestHttpEnv {
     async fn start() -> Self {
+        Self::start_with_av2_entry(Av2SampleEntryKind::Av02).await
+    }
+
+    async fn start_with_av2_entry(av2_entry: Av2SampleEntryKind) -> Self {
         let mut stream_center = StreamCenter::new();
         let center = stream_center.handle();
         tokio::spawn(async move {
@@ -65,6 +70,7 @@ impl TestHttpEnv {
         let addr = listener.local_addr().unwrap();
         let packager_cfg = http_server::sessions::cmaf_packager::CmafPackagerConfig::builder()
             .segmenter(mp4_adapter::cmaf::CmafSegmenterConfig {
+                av2_entry,
                 min_segment_duration_ns: 300_000_000,
                 target_segment_duration_ns: 600_000_000,
                 part_target_duration_ns: 150_000_000,
@@ -261,9 +267,19 @@ mod av2_manifest;
 
 #[tokio::test]
 async fn e2e_av2_hls_standard_and_low_latency() {
+    av2_hls(Av2SampleEntryKind::Av02).await;
+}
+
+#[tokio::test]
+async fn e2e_av2_hls_au02_header_change_standard_and_low_latency() {
+    av2_hls(Av2SampleEntryKind::Au02).await;
+}
+
+async fn av2_hls(entry: Av2SampleEntryKind) {
     for low_latency in [false, true] {
         let report = av2_manifest::round_trip(
             client_utils::tap::ManifestKind::HlsPlaylist,
+            entry,
             |url, tap, mut sink| async move {
                 HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
                     low_latency,

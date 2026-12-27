@@ -28,6 +28,7 @@ use dash_client::client::{DashClient, DashClientConfig};
 use futures::StreamExt;
 use http_server::server::HttpServer;
 use media_core::delivery::{DeliveryPolicy, QueueLimits};
+use mp4_formats::boxes::Av2SampleEntryKind;
 use stream_center::{
     events::PublishRequest,
     gop::MediaFrame,
@@ -55,6 +56,10 @@ struct TestHttpEnv {
 
 impl TestHttpEnv {
     async fn start() -> Self {
+        Self::start_with_av2_entry(Av2SampleEntryKind::Av02).await
+    }
+
+    async fn start_with_av2_entry(av2_entry: Av2SampleEntryKind) -> Self {
         let mut stream_center = StreamCenter::new();
         let center = stream_center.handle();
         tokio::spawn(async move {
@@ -69,7 +74,16 @@ impl TestHttpEnv {
             None,
             server_utils::auth::AdmissionService::local_development(),
         )
-        .unwrap();
+        .unwrap()
+        .with_cmaf_packager_config(
+            http_server::sessions::cmaf_packager::CmafPackagerConfig::builder()
+                .segmenter(mp4_adapter::cmaf::CmafSegmenterConfig {
+                    av2_entry,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap(),
+        );
         let shutdown = tokio_util::sync::CancellationToken::new();
         tokio::spawn(async move {
             let _ = srv.run_until(shutdown).await;
@@ -269,9 +283,19 @@ mod av2_manifest;
 
 #[tokio::test]
 async fn e2e_av2_dash_standard_and_low_latency() {
+    av2_dash(Av2SampleEntryKind::Av02).await;
+}
+
+#[tokio::test]
+async fn e2e_av2_dash_au02_header_change_standard_and_low_latency() {
+    av2_dash(Av2SampleEntryKind::Au02).await;
+}
+
+async fn av2_dash(entry: Av2SampleEntryKind) {
     for low_latency in [false, true] {
         let report = av2_manifest::round_trip(
             client_utils::tap::ManifestKind::DashMpd,
+            entry,
             |url, tap, mut sink| async move {
                 DashClient::<NativeHttp1Backend>::new(DashClientConfig {
                     low_latency,

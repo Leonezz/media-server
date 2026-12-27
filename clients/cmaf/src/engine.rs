@@ -86,8 +86,8 @@ impl CmafIngestMuxEngine {
             if T::ENABLED {
                 let seq = self.sequencer.next_frame_seq();
                 if trace.video_config_requires_sample {
-                    // The sequence goes into av2C, but the selected
-                    // multi-frame header is carried by the next sample.
+                    // au2C carries only bounds. In-band sequence or multi-frame
+                    // headers need both the initialization and the activating sample.
                     if self.pending_video.is_empty() {
                         self.pending_init_frames.retain(|(_, video)| !*video);
                     }

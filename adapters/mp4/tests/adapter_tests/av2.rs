@@ -81,8 +81,13 @@ fn video(unit: Av2TemporalUnit, dts: u64, pts: u64) -> MediaFrame {
 }
 
 fn gray() -> Av2TemporalUnit {
+    parse_gray(GRAY)
+}
+
+fn parse_gray(bytes: &[u8]) -> Av2TemporalUnit {
     let VideoFrameUnit::Av2 { unit } =
-        codec_common::video::reader::parse_to_nal_units(GRAY, VideoCodecCommon::AV2, None).unwrap()
+        codec_common::video::reader::parse_to_nal_units(bytes, VideoCodecCommon::AV2, None)
+            .unwrap()
     else {
         panic!()
     };
@@ -769,8 +774,16 @@ fn continuous_and_manifest_delivery_bind_audio_before_av2_without_dropping_video
                 );
             }
         }
+        verify_av2_manifest_with_audio(&frames, kind);
     }
-    let mut cmaf = CmafSegmenter::new(Default::default()).unwrap();
+}
+
+fn verify_av2_manifest_with_audio(frames: &[MediaFrame], kind: Av2SampleEntryKind) {
+    let mut cmaf = CmafSegmenter::new(CmafSegmenterConfig {
+        av2_entry: kind,
+        ..Default::default()
+    })
+    .unwrap();
     let mut manifest = Fmp4StreamDemuxEngine::new_manifest(Default::default());
     let mut events = Vec::new();
     for (index, frame) in frames.iter().enumerate() {
@@ -788,16 +801,28 @@ fn continuous_and_manifest_delivery_bind_audio_before_av2_without_dropping_video
                 inits += 1;
                 assert_eq!(segment.video_dimensions, Some((128, 96)));
                 let declared = segment.codecs_attr().unwrap();
-                assert_eq!(declared, "av02.0000M,mp4a.40.2");
+                assert_eq!(
+                    declared,
+                    match kind {
+                        Av02 => "av02.0000M,mp4a.40.2",
+                        Au02 => "au02.0000M,mp4a.40.2",
+                    }
+                );
                 let (ftyp, movie) = init(&segment.bytes);
                 assert!(ftyp.has_compatible_brand(FourCC::CMFC));
                 assert!(ftyp.has_compatible_brand(FourCC::AV02));
+                assert!(!ftyp.has_compatible_brand(FourCC::AU02));
                 let entry = movie
                     .tracks
                     .iter()
                     .flat_map(|t| &t.mdia.minf.stbl.stsd.entries)
-                    .find(|entry| entry.format() == FourCC::AV02)
+                    .find(|entry| entry.format() == kind.fourcc())
                     .unwrap();
+                let SampleEntry::Av2 { config, .. } = entry else {
+                    panic!()
+                };
+                assert_eq!(config.kind(), kind);
+                assert_eq!(config.obus().is_empty(), kind == Au02);
                 assert_eq!(rfc6381_codec_string(entry), segment.video_codec_rfc6381);
                 manifest.set_manifest_codecs(ManifestCodecs::parse(Some(&declared)).unwrap());
                 manifest.push_bytes(&segment.bytes, &mut out).unwrap();
@@ -820,12 +845,115 @@ fn continuous_and_manifest_delivery_bind_audio_before_av2_without_dropping_video
                 payload: VideoFrameUnit::Av2 { unit },
             } => {
                 assert_eq!(unit.display_size(), Some((128, 96)));
+                assert_eq!(unit.config().unwrap().sequence_is_external(), kind == Av02);
+                assert_eq!(
+                    unit.obus()
+                        .iter()
+                        .any(|r| r.obu.sequence_header().is_some()),
+                    kind == Au02 && frame_info.timestamp.dts() == 0
+                );
                 Some((frame_info.timestamp.dts(), frame_info.timestamp.pts()))
             }
             _ => None,
         })
         .collect();
     assert_eq!(clocks, [(0, 0), (STEP, 2 * STEP), (2 * STEP, STEP)]);
+}
+
+#[test]
+fn av2_manifest_rejects_cenc_in_either_configuration_order_before_any_sample() {
+    use mp4_adapter::cenc::{CencKey, CencProtectionConfig};
+
+    let protection = CencProtectionConfig::cenc(CencKey::new([0x55; 16], [0x66; 16]));
+    let config = configuration(&gray());
+    for av2_entry in [Av02, Au02] {
+        let segmenter = || {
+            CmafSegmenter::new(CmafSegmenterConfig {
+                av2_entry,
+                expect_audio: false,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let mut protected = segmenter().with_cenc(protection.clone()).unwrap();
+        assert!(matches!(
+            protected.push_frame(&config),
+            Err(Mp4AdapterError::UnsupportedCodec(_))
+        ));
+        assert!(!protected.init_emitted());
+
+        let mut pending = segmenter();
+        assert!(pending.push_frame(&config).unwrap().is_empty());
+        assert!(matches!(
+            pending.with_cenc(protection.clone()),
+            Err(Mp4AdapterError::UnsupportedCodec(_))
+        ));
+    }
+}
+
+#[test]
+fn cmaf_au02_freezes_sequence_properties_only_on_the_first_accepted_sample() {
+    let mut delayed = GRAY.to_vec();
+    // seq_initial_display_delay_minus_1 is not stored in au2C or pixi.
+    delayed[10] ^= 0x10;
+    let other = parse_gray(&delayed);
+    let first = gray();
+    let delay = |unit: &Av2TemporalUnit| {
+        unit.config()
+            .unwrap()
+            .syntax()
+            .prefix
+            .seq_initial_display_delay_minus_1
+    };
+    assert_eq!((delay(&first), delay(&other)), (Some(5), Some(4)));
+    let mut mux = Fmp4StreamMuxEngine::new_cmaf(Fmp4StreamMuxConfig {
+        av2_entry: Au02,
+        expect_audio: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let incompatible = configuration(&other);
+    mux.push_frame(&incompatible).unwrap();
+    let mut rejected = video(other.clone(), 0, 0);
+    let MediaFrame::Video { frame_info, .. } = &mut rejected else {
+        panic!()
+    };
+    frame_info.frame_type = FrameType::CodedFrames;
+    assert!(matches!(
+        mux.push_frame(&rejected),
+        Err(Mp4AdapterError::Av2SyncMismatch)
+    ));
+    assert!(!mux.init_emitted() && mux.pending_samples() == 0);
+    mux.push_frame(&configuration(&first)).unwrap();
+    assert!(
+        mux.push_frame(&video(first.clone(), 0, 0))
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        mux.push_frame(&incompatible),
+        Err(Mp4AdapterError::VideoConfigurationChanged)
+    ));
+    let init_and_sample = mux.flush().unwrap().unwrap();
+    let mut reader = Fmp4StreamDemuxEngine::new_cmaf(Default::default());
+    let mut out = Vec::new();
+    reader.push_bytes(&init_and_sample, &mut out).unwrap();
+    assert!(matches!(
+        mux.push_frame(&video(other, STEP, STEP)),
+        Err(Mp4AdapterError::VideoConfigurationChanged)
+    ));
+    assert!(matches!(
+        mux.push_frame(&incompatible),
+        Err(Mp4AdapterError::VideoConfigurationChanged)
+    ));
+    assert_eq!(mux.pending_samples(), 0);
+    assert!(mux.push_frame(&video(first, STEP, STEP)).unwrap().is_none());
+    let tail = mux.finish_eof().unwrap().unwrap();
+    reader.push_bytes(&tail, &mut out).unwrap();
+    reader.finish_eof().unwrap();
+    assert_eq!(reader.file_info().unwrap().total_video_samples, 2);
+    assert_eq!(mux.stats().video_frames, 2);
 }
 
 #[test]

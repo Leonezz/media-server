@@ -27,6 +27,7 @@ use super::{
     },
 };
 use crate::{
+    av2::SequenceConstraint,
     cenc::{
         CencIvState, CencProtectionConfig, CencVideoParams, build_video_subsamples, encrypt_sample,
     },
@@ -35,9 +36,7 @@ use crate::{
 
 pub(crate) enum InitKind {
     Fmp4(Av2SampleEntryKind),
-    Cmaf,
-    /// Segmented output also needs a manifest-level codec declaration.
-    Manifest,
+    Cmaf(Av2SampleEntryKind),
 }
 
 pub(crate) struct PreparedInit {
@@ -65,6 +64,7 @@ pub(crate) struct TrackBuffer {
 pub(crate) struct FragmentMux {
     pub(super) kind: InitKind,
     pub(super) av2: super::av2::Av2Track,
+    pub(super) av2_constraint: SequenceConstraint,
     pub(super) selection: TrackSelection,
     pub(super) payload_limit: usize,
     pub(crate) video_cfg: Option<MuxVideoConfig>,
@@ -147,11 +147,13 @@ struct TrackFragment {
 
 impl FragmentMux {
     pub(crate) fn new(selection: TrackSelection, payload_limit: usize, kind: InitKind) -> Self {
+        let (entry, av2_constraint) = match kind {
+            InitKind::Fmp4(entry) => (entry, SequenceConstraint::Ordinary),
+            InitKind::Cmaf(entry) => (entry, SequenceConstraint::Cmaf(None)),
+        };
         Self {
-            av2: super::av2::Av2Track::new(match kind {
-                InitKind::Fmp4(entry) => entry,
-                InitKind::Cmaf | InitKind::Manifest => Av2SampleEntryKind::Av02,
-            }),
+            av2: super::av2::Av2Track::new(entry),
+            av2_constraint,
             kind,
             selection,
             payload_limit,
@@ -181,12 +183,18 @@ impl FragmentMux {
             ));
         }
         cenc.validate()?;
-        if let Some(vcfg) = &self.video_cfg
-            && !matches!(vcfg.codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC)
+        // The AV2 track is already selected before the first sample
+        // establishes its dimensions and materializes the description.
+        let codec = self
+            .video_cfg
+            .as_ref()
+            .map(|v| v.codec)
+            .or_else(|| self.av2.configured().then_some(VideoCodecCommon::AV2));
+        if let Some(codec) = codec
+            && !matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC)
         {
             return Err(Mp4AdapterError::UnsupportedCodec(format!(
-                "CENC is not supported for video codec {:?}",
-                vcfg.codec
+                "CENC is not supported for video codec {codec:?}"
             )));
         }
         self.video_iv = Some(CencIvState::from_config(&cenc, 0x01));
@@ -400,16 +408,14 @@ impl FragmentMux {
         let brands: &[FourCC] = match self.kind {
             InitKind::Fmp4(_) if av2 => &[FourCC::ISO5, FourCC::ISO6, FourCC::MP41, FourCC::AV02],
             InitKind::Fmp4(_) => &[FourCC::ISO5, FourCC::ISO6, FourCC::MP41],
-            InitKind::Cmaf | InitKind::Manifest if av2 => &[
+            InitKind::Cmaf(_) if av2 => &[
                 FourCC::ISO5,
                 FourCC::ISO6,
                 FourCC::CMFC,
                 FourCC::MP41,
                 FourCC::AV02,
             ],
-            InitKind::Cmaf | InitKind::Manifest => {
-                &[FourCC::ISO5, FourCC::ISO6, FourCC::CMFC, FourCC::MP41]
-            }
+            InitKind::Cmaf(_) => &[FourCC::ISO5, FourCC::ISO6, FourCC::CMFC, FourCC::MP41],
         };
         let (edits, offsets) = self.init_timing()?;
         let (bytes, video_id, audio_id) = build_fragmented_init_segment(

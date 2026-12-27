@@ -16,6 +16,7 @@ use codec_common::{
 };
 use futures::{StreamExt, channel::mpsc::Sender};
 use media_core::MediaFrame;
+use mp4_formats::boxes::Av2SampleEntryKind::{self, Au02, Av02};
 use stream_center::{
     control::StreamControl, events::PublishRequest, stream_source::PublishProtocol,
 };
@@ -38,9 +39,10 @@ impl WireTap for FirstManifest {
 
 pub(super) async fn round_trip<R: Send + 'static, F: Future<Output = R> + Send + 'static>(
     kind: ManifestKind,
+    entry: Av2SampleEntryKind,
     pull: impl FnOnce(Url, FirstManifest, Sender<SequencedMediaFrame>) -> F,
 ) -> R {
-    let env = super::TestHttpEnv::start().await;
+    let env = super::TestHttpEnv::start_with_av2_entry(entry).await;
     let id = StreamIdentifier::new("live".into(), "av2".into()).unwrap();
     let mut publication = env
         .center
@@ -48,12 +50,31 @@ pub(super) async fn round_trip<R: Send + 'static, F: Future<Output = R> + Send +
         .await
         .unwrap();
     let raw = include_bytes!("../../../../codec/av2/tests/data/gray.obu");
-    let payload = parse_to_nal_units(raw, VideoCodecCommon::AV2, None).unwrap();
-    let VideoFrameUnit::Av2 { unit } = &payload else {
-        panic!()
+    let parse = |bytes: &[u8], monotonic: bool| {
+        let VideoFrameUnit::Av2 { unit } =
+            parse_to_nal_units(bytes, VideoCodecCommon::AV2, None).unwrap()
+        else {
+            panic!()
+        };
+        assert!(unit.is_closed_random_access());
+        let prefix = &unit.config().unwrap().syntax().prefix;
+        assert_eq!(prefix.monotonic_output_order_flag, monotonic);
+        unit
     };
-    let original = unit.config().unwrap();
-    assert!(unit.is_closed_random_access());
+    let original = parse(raw, false);
+    let mut changed = *raw;
+    // Toggle monotonic_output_order_flag on a closed access point. None
+    // of the seven fixed CMAF sequence properties or dimensions change.
+    changed[7] ^= 0x40;
+    let switched = parse(&changed, true);
+    const SWITCH: u64 = 6;
+    let unit_at = |index| {
+        if entry == Au02 && index >= SWITCH {
+            &switched
+        } else {
+            &original
+        }
+    };
     // One complete segment at live join. Subsequent 600 ms batches each
     // close two HLS segments or one DASH segment, with one sample in lookahead.
     let timestamp_ms = |index: u64| match index {
@@ -66,20 +87,27 @@ pub(super) async fn round_trip<R: Send + 'static, F: Future<Output = R> + Send +
             FrameType::KeyFrame,
             MediaFrameTimestamp::with_timestamp_ms(timestamp_ms(index)),
         ),
-        payload: payload.clone(),
+        payload: VideoFrameUnit::Av2 {
+            unit: unit_at(index).clone(),
+        },
     };
-    publication
-        .send(MediaFrame::VideoConfig {
-            timestamp_nano: 0,
-            config: Box::new(VideoConfig::from(original.clone())),
-            layer_id: None,
-        })
-        .await
-        .unwrap();
+    let config = |index| MediaFrame::VideoConfig {
+        timestamp_nano: timestamp_ms(index) * 1_000_000,
+        config: Box::new(VideoConfig::from(unit_at(index).config().unwrap().clone())),
+        layer_id: None,
+    };
+    publication.send(config(0)).await.unwrap();
 
+    let codec = match entry {
+        Av02 => "av02.0000M",
+        Au02 => "au02.0000M",
+    };
     let (path, attr) = match kind {
-        ManifestKind::HlsPlaylist => ("hls/v1/live/av2/master.m3u8", "CODECS=\"av02.0000M\""),
-        ManifestKind::DashMpd => ("dash/v1/live/av2/manifest.mpd", "codecs=\"av02.0000M\""),
+        ManifestKind::HlsPlaylist => ("hls/v1/live/av2/master.m3u8", format!("CODECS=\"{codec}\"")),
+        ManifestKind::DashMpd => (
+            "dash/v1/live/av2/manifest.mpd",
+            format!("codecs=\"{codec}\""),
+        ),
     };
     let url = Url::parse(&format!("http://{}/{path}", env.addr)).unwrap();
     let (tx, first) = oneshot::channel();
@@ -96,8 +124,8 @@ pub(super) async fn round_trip<R: Send + 'static, F: Future<Output = R> + Send +
         publication.send(frame(1)).await.unwrap();
         let (got, body) = first.await.unwrap();
         assert_eq!(got, kind);
-        assert!(std::str::from_utf8(&body).unwrap().contains(attr));
-        let mut configured = false;
+        assert!(std::str::from_utf8(&body).unwrap().contains(&attr));
+        let mut configured = None;
         let mut delivered = 0;
         let mut verify = |item: SequencedMediaFrame| {
             match item.frame {
@@ -105,14 +133,28 @@ pub(super) async fn round_trip<R: Send + 'static, F: Future<Output = R> + Send +
                     let VideoConfig::Av2(active) = config.as_ref() else {
                         panic!()
                     };
-                    assert!(active.sequence_is_external() && active.same_decoder_config(original));
-                    configured = true;
+                    assert_eq!(active.sequence_is_external(), entry == Av02);
+                    assert!(active.same_decoder_config(unit_at(delivered).config().unwrap()));
+                    configured = Some(active.syntax().prefix.monotonic_output_order_flag);
                 }
                 MediaFrame::Video {
                     frame_info,
                     payload: VideoFrameUnit::Av2 { unit: received },
                 } => {
-                    assert!(configured && received.is_closed_random_access());
+                    let unit = unit_at(delivered);
+                    let expected = unit.config().unwrap();
+                    assert_eq!(
+                        configured,
+                        Some(expected.syntax().prefix.monotonic_output_order_flag)
+                    );
+                    assert!(received.is_closed_random_access());
+                    assert_eq!(
+                        received
+                            .obus()
+                            .iter()
+                            .any(|r| r.obu.sequence_header().is_some()),
+                        entry == Au02
+                    );
                     assert_eq!(frame_info.codec_id, VideoCodecCommon::AV2);
                     assert_eq!(
                         frame_info.timestamp.dts(),
@@ -120,7 +162,7 @@ pub(super) async fn round_trip<R: Send + 'static, F: Future<Output = R> + Send +
                     );
                     assert_eq!(frame_info.timestamp.pts(), frame_info.timestamp.dts());
                     assert_eq!(received.display_size(), unit.display_size());
-                    assert!(received.config().unwrap().same_decoder_config(original));
+                    assert!(received.config().unwrap().same_decoder_config(expected));
                     delivered += 1;
                 }
                 frame => assert!(!frame.is_video()),
@@ -142,6 +184,9 @@ pub(super) async fn round_trip<R: Send + 'static, F: Future<Output = R> + Send +
                 while verify(frames.next().await.expect("live AV2 sample")) < prefix {}
             }
             for n in start..start + 4 {
+                if entry == Au02 && n == SWITCH {
+                    publication.send(config(n)).await.unwrap();
+                }
                 publication.send(frame(n)).await.unwrap();
             }
         }
