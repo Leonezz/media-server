@@ -265,6 +265,9 @@ impl ClientUtilsError {
                     DeliveryError::FrameTooLarge => reason!("client.frame_too_large"),
                     DeliveryError::RecoveryTimeout => reason!("client.recovery_timeout"),
                     DeliveryError::Overloaded => reason!("client.delivery_overloaded"),
+                    DeliveryError::MissingVideoDependency => {
+                        reason!("client.missing_video_dependency")
+                    }
                 }
             }
             #[cfg(feature = "media-sink")]
