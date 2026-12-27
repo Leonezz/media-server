@@ -5,8 +5,8 @@ const GROUPED: &[u8] = include_bytes!("../../../tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../tests/vtm-ilrp.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../tests/vtm-spatial.vvc");
 
-fn physical(data: &'static [u8]) -> (VvcLayerSurvey, Vec<VvcPhysicalAccessUnit<usize>>) {
-    let stream = VvcAnnexB::decode_exact(Bytes::from_static(data)).unwrap();
+fn physical(data: impl Into<Bytes>) -> (VvcLayerSurvey, Vec<VvcPhysicalAccessUnit<usize>>) {
+    let stream = VvcAnnexB::decode_exact(data.into()).unwrap();
     let mut splitter = VvcAccessUnitSplitter::default();
     let mut survey = VvcLayerSurvey::default();
     let mut units = Vec::new();
@@ -22,6 +22,38 @@ fn physical(data: &'static [u8]) -> (VvcLayerSurvey, Vec<VvcPhysicalAccessUnit<u
     }
     units.extend(splitter.finish().unwrap());
     (survey, units)
+}
+
+#[test]
+fn vps_layer_membership_is_per_cvs_and_timing_sei_removal_is_stream_wide() {
+    const SEPARATE: &[u8] = include_bytes!("../../../tests/vtm-ols.vvc");
+    let (survey, input) = physical([VTM, SEPARATE, ILRP].concat());
+    assert_eq!(input.len(), 9);
+    let mut selected = None;
+    for (i, au) in input.into_iter().enumerate() {
+        if au.starts_cvs() {
+            let previous = selected.as_ref().map(VvcOlsSelection::operating_point);
+            let plan = survey.select_ols(&au, None, previous).unwrap();
+            assert_eq!(plan.operating_point().ols_index(), u16::from(i == 6));
+            if i == 0 || i == 6 {
+                // The same pictures in isolation would keep timing SEI.
+                let (local, groups) = physical(if i == 0 { VTM } else { ILRP });
+                let isolated = local.select_ols(&groups[0], None, None).unwrap();
+                assert_ne!(plan.rewrite(), isolated.rewrite());
+            }
+            selected = Some(plan);
+        }
+        let layers: Vec<_> = selected
+            .as_ref()
+            .unwrap()
+            .extract_au(au)
+            .unwrap()
+            .into_iter()
+            .filter(|(n, _)| n.header().nal_unit_type.is_vcl())
+            .map(|(n, _)| n.header().nuh_layer_id.get())
+            .collect();
+        assert_eq!(layers, if i < 6 { vec![0] } else { vec![0, 1] });
+    }
 }
 
 fn grouped(
@@ -64,6 +96,55 @@ fn vtm_independent_group_keeps_both_output_layers() {
             assert_eq!(pu.units(), &au.units()[pu.unit_range()]);
         }
     }
+}
+
+#[test]
+fn eos_targets_its_header_layer_and_only_future_aus_of_its_dependents() {
+    let split = |data: &'static [u8],
+                 after: usize,
+                 layer: u8,
+                 next: &[usize]|
+     -> VvcCodecResult<Vec<bool>> {
+        let stream = VvcAnnexB::decode_exact(Bytes::from_static(data))?;
+        let mut splitter = VvcAccessUnitSplitter::default();
+        let mut header = VvcNaluHeader::new(VvcNaluType::EosNut);
+        header.nuh_layer_id = VvcLayerId::try_from(layer).unwrap();
+        let mut starts = Vec::new();
+        for i in (0..13).chain(next.iter().copied()) {
+            let n = stream.units()[i].nal.clone();
+            if let Some(au) = splitter.push(n, ())? {
+                starts.push(au.starts_cvs());
+            }
+            if i == after {
+                let eos = VvcNalUnit::try_new(header, Bytes::new())?;
+                assert!(splitter.push(eos, ())?.is_none());
+            }
+        }
+        if let Some(au) = splitter.finish()? {
+            starts.push(au.starts_cvs());
+        }
+        Ok(starts)
+    };
+    // After either PU the EOS belongs to layer 0. A later layer 1
+    // picture can continue without a refresh only in the independent OLS.
+    for after in [7, 12] {
+        let next = &[13, 16, 17];
+        assert_eq!(split(GROUPED, after, 0, next).unwrap(), [true, false]);
+        assert!(matches!(
+            split(ILRP, after, 0, next),
+            Err(VvcCodecError::InvalidPicture {
+                reason: "dependent layer did not restart after EOS"
+            })
+        ));
+        assert_eq!(split(ILRP, after, 0, &[]).unwrap(), [true]);
+    }
+    assert!(matches!(
+        split(ILRP, 12, 2, &[]),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "EOS layer absent from CVS"
+        })
+    ));
+    assert!(split(GROUPED, 12, 0, &[13, 14, 15]).is_err());
 }
 
 #[test]
@@ -199,6 +280,37 @@ fn vtm_ilrp_fields_point_to_the_original_header_and_reject_unknown_direct_layers
     assert_eq!(field.span.start, BitPos::new(6, 2));
     assert_eq!(field.status, NodeStatus::Invalid);
     assert!(trace.tree.diagnostics.iter().any(|d| d.node_id == field.id));
+}
+
+#[test]
+fn a_late_ilrp_error_preserves_the_failing_source_instead_of_the_delimiter() {
+    for flush in [true, false] {
+        let (survey, input) = physical(ILRP);
+        let VvcOlsSelection::Layered(plan) = survey.select_ols(&input[0], None, None).unwrap()
+        else {
+            panic!()
+        };
+        let mut assembler = plan.assembler().unwrap();
+        let mut groups = input.into_iter();
+        for (mut nal, tag) in plan.extract_au(groups.next().unwrap()).unwrap() {
+            if *tag.original() == 11 {
+                nal = edited(&nal, |payload| payload[4] = 0x53);
+            }
+            assert!(assembler.push(nal, tag).unwrap().is_none());
+        }
+        let mut at = None;
+        let locate = |tag: &VvcExtractionSource<usize>| at = Some(*tag.original());
+        let result = if flush {
+            assembler.finish_tracked(locate)
+        } else {
+            let (aud, tag) = plan.extract_au(groups.next().unwrap()).unwrap().remove(0);
+            assert_eq!(*tag.original(), 13);
+            assembler.push_tracked(aud, tag, locate)
+        };
+        assert!(result.is_err());
+        assert_eq!(at, Some(11));
+        assert!(assembler.finish().unwrap().is_none());
+    }
 }
 
 #[test]

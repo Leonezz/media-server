@@ -78,6 +78,15 @@ impl VvcLayerSurvey {
             .is_some()
     }
 
+    fn restricted_to(&self, layers: impl IntoIterator<Item = VvcLayerId>) -> Self {
+        let mut scoped = Self::default();
+        for layer in layers {
+            let i = usize::from(layer.get());
+            scoped.observed[i] = self.observed[i];
+        }
+        scoped
+    }
+
     /// Resolve §8.1.1 against the VPS actually referenced at a CVS start.
     /// A missing OPI field at a later CVS inherits only that field from
     /// the previous selection. Callers may override both from outside.
@@ -125,7 +134,10 @@ impl VvcLayerSurvey {
             })
             .or_else(|| previous.map(VvcOperatingPoint::highest_tid));
         let source = &first_au.video;
-        let plan = if let Some(vps) = &source.vps {
+        // §§7.4.3.3–4 constrain the current CVS, whose layer membership
+        // is verified by the physical splitter. An earlier or later CVS
+        // may use another VPS (including the inferred single-layer VPS).
+        let mut plan = if let Some(vps) = &source.vps {
             let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
                 vps.payload().clone(),
             ))?;
@@ -134,12 +146,19 @@ impl VvcLayerSurvey {
                 return VvcOlsPlan::explicit(vps, target, &video, *self, external.is_some())
                     .map(VvcOlsSelection::Layered);
             }
-            VvcIndependentSubBitstream::explicit(vps, target, &video, *self)?
+            let scoped = self.restricted_to(
+                (0..=video.additional_layers.len())
+                    .map(|i| video.layer_id(i).expect("VPS layer index")),
+            );
+            VvcIndependentSubBitstream::explicit(vps, target, &video, scoped)?
         } else {
             let target =
                 VvcOperatingPoint::try_new(index.unwrap_or(0), tid.unwrap_or(source.max_tid))?;
-            VvcIndependentSubBitstream::inferred(source.layer, source.max_tid, target, *self)?
+            let scoped = self.restricted_to([source.layer]);
+            VvcIndependentSubBitstream::inferred(source.layer, source.max_tid, target, scoped)?
         };
+        // §C.6 step 9, in contrast, explicitly uses the entire bitstream.
+        plan.removes_layers = self.is_multilayer();
         // Under §8.1.1 the default Htid is an upper bound. A short
         // recording may finish before the highest sublayer appears.
         Ok(VvcOlsSelection::Independent(if external.is_some() {

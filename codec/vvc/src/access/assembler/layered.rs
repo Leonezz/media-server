@@ -181,18 +181,38 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         nal: VvcNalUnit,
         tag: T,
     ) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
+        self.push_tracked(nal, tag, |_| {})
+    }
+
+    /// Report which original NAL is undergoing contextual validation.
+    /// The incoming NAL can delimit an earlier AU. Its own tag is therefore
+    /// not necessarily the source of a slice-header or parameter-set error.
+    pub fn push_tracked(
+        &mut self,
+        nal: VvcNalUnit,
+        tag: T,
+        at: impl FnMut(&T),
+    ) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
         self.splitter
             .push(nal, tag)
-            .and_then(|au| au.map(|au| self.assemble(au)).transpose())
+            .and_then(|au| au.map(|au| self.assemble(au, at)).transpose())
             .inspect_err(|_| self.reset())
     }
 
     /// Flush the final AU at the end of the projected stream.
     pub fn finish(&mut self) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
+        self.finish_tracked(|_| {})
+    }
+
+    /// Flush with the same source tracking as [Self::push_tracked].
+    pub fn finish_tracked(
+        &mut self,
+        at: impl FnMut(&T),
+    ) -> VvcCodecResult<Option<VvcLayeredAccessUnit<T>>> {
         let result = self
             .splitter
             .finish()
-            .and_then(|au| au.map(|au| self.assemble(au)).transpose());
+            .and_then(|au| au.map(|au| self.assemble(au, at)).transpose());
         self.reset();
         result
     }
@@ -200,6 +220,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
     fn assemble(
         &mut self,
         au: VvcPhysicalAccessUnit<T>,
+        mut at: impl FnMut(&T),
     ) -> VvcCodecResult<VvcLayeredAccessUnit<T>> {
         use VvcNaluType::*;
         if self.ended || !same_vps_content(au.video.vps.as_ref(), Some(&self.plan.vps)) {
@@ -233,6 +254,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                 .get(i + 1)
                 .map_or(input.len(), |next| next.start - pu.start);
             for (nal, tag) in input.by_ref().take(count) {
+                at(&tag);
                 if !nal.must_discard() {
                     self.plan.check_nal(&nal)?;
                 }

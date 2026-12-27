@@ -104,6 +104,8 @@ impl PhysicalVideo {
 struct PhysicalPictures {
     video: PhysicalVideo,
     layers: u64,
+    eos_layers: u64,
+    eos_dependents: u64,
     pictures: Vec<PhysicalPu>,
     starts_cvs: bool,
     required_htid_plus1: u8,
@@ -113,6 +115,7 @@ struct PhysicalPictures {
 struct SourceSequence {
     info: OperatingInfo,
     layers: u64,
+    require_clvss: u64,
     vps: Option<VvcNalUnit>,
 }
 
@@ -125,6 +128,8 @@ impl SourceSequence {
         let PhysicalPictures {
             video,
             layers,
+            eos_layers,
+            eos_dependents,
             pictures,
             starts_cvs,
             required_htid_plus1,
@@ -139,6 +144,23 @@ impl SourceSequence {
         {
             return Err(VvcCodecError::picture("new layer or VPS within a CVS"));
         }
+        // §§7.4.2.2, 7.4.3.11. An EOS may belong to a different layer
+        // than the containing PU. Its dependent layers must start a new
+        // CLVS the first time they appear in a *subsequent* AU, even if
+        // they skipped several AUs. Do not apply it to this AU's later PUs.
+        if eos_layers & !self.layers != 0 {
+            return Err(VvcCodecError::picture("EOS layer absent from CVS"));
+        }
+        if self.require_clvss & layers != 0
+            && pictures
+                .iter()
+                .any(|pu| !pu.clvss && self.require_clvss & bit(pu.layer) != 0)
+        {
+            return Err(VvcCodecError::picture(
+                "dependent layer did not restart after EOS",
+            ));
+        }
+        self.require_clvss = (self.require_clvss & !layers) | (eos_dependents & self.layers);
         if let Some(index) = self.info.declared_ols()
             && (starts_cvs || previous != Some(index))
         {
@@ -287,6 +309,24 @@ impl<T> VvcAccessUnitSplitter<T> {
                 ));
             }
             if kind == EosNut {
+                let pictures = self
+                    .pictures
+                    .as_mut()
+                    .filter(|_| self.candidate.is_none())
+                    .ok_or_else(|| VvcCodecError::picture("EOS before picture"))?;
+                let layer = bit(header.nuh_layer_id);
+                if pictures.eos_layers & layer == 0 {
+                    pictures.eos_layers |= layer;
+                    if pictures.video.vps.is_some()
+                        && let Some((_, rules)) = &self.graph
+                    {
+                        for r in rules {
+                            if r.dependencies & layer != 0 {
+                                pictures.eos_dependents |= bit(r.id);
+                            }
+                        }
+                    }
+                }
                 self.order[usize::from(header.nuh_layer_id.get())] = LayerOrder::default();
             }
             if kind.is_vcl() {
@@ -348,6 +388,8 @@ impl<T> VvcAccessUnitSplitter<T> {
                         self.pictures = Some(PhysicalPictures {
                             video,
                             layers: layer,
+                            eos_layers: 0,
+                            eos_dependents: 0,
                             pictures: vec![pu],
                             starts_cvs: picture.clvss,
                             required_htid_plus1: picture.required_htid_plus1,

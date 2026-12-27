@@ -218,6 +218,65 @@ fn a_malformed_following_picture_does_not_erase_an_already_delimited_physical_au
 }
 
 #[test]
+fn late_ilrp_failure_points_to_the_enhancement_vcl_across_both_flush_paths() {
+    let end = wire_codec::nalu::find_annexb_nalu_ranges(ILRP)
+        .nth(13)
+        .unwrap()
+        .0
+        .start;
+    for length in [end, ILRP.len()] {
+        let mut bytes = ILRP[..length].to_vec();
+        assert_eq!(bytes[457], 0x6b);
+        bytes[457] = 0x53; // L0 selects a nonexistent direct reference layer.
+        let s = Inputs::from_bytes("ilrp.vvc", bytes.into(), Some(Path::new("ilrp.vvc"))).unwrap();
+        let issue = s
+            .diagnostics
+            .iter()
+            .find(|d| d.frame_id == Some(FrameId(11)))
+            .unwrap();
+        assert_eq!(issue.code, "VVC_ASSEMBLY_INVALID");
+        assert_eq!(issue.severity, DiagnosticSeverity::Error);
+        assert_eq!(issue.packet_id, Some(PacketId(11)));
+        assert!(issue.detail.contains("451..504"));
+        assert!(s.sub_units[11].label.contains("assembly:"));
+        assert!(!s.sub_units[6].label.contains("assembly:"));
+        assert!(!s.sub_units[12].label.contains("assembly:"));
+        assert!(assemblies(&s).is_none_or(|index| index.frames().is_empty()));
+    }
+}
+
+#[test]
+fn an_implicit_first_vps_does_not_hide_later_cvs_layer_changes() {
+    let bytes = [VVC, BOTH, ILRP].concat();
+    let s = Inputs::from_bytes("change.vvc", bytes.into(), Some(Path::new("change.vvc"))).unwrap();
+    assert_eq!(s.sub_units.len(), 61);
+    let index = assemblies(&s).unwrap();
+    assert_eq!(index.frames().len(), 12);
+    for (i, frame) in index.frames().iter().enumerate() {
+        let FrameSyntax::Vvc {
+            layer,
+            operating_point,
+            ..
+        } = frame.syntax
+        else {
+            panic!()
+        };
+        assert_eq!(
+            frame.record,
+            FrameId([5, 8, 11, 20, 29, 34, 44, 49, 52, 54, 57, 59][i])
+        );
+        assert_eq!(operating_point.ols_index(), u16::from(i >= 6));
+        assert_eq!(layer.spatial, u8::from(i >= 6 && i % 2 == 1));
+        assert_eq!(frame.reconstruction_supported, i < 6);
+    }
+    assert_eq!(
+        origins(index.vvc_active_parameters(&index.frames()[7])),
+        [40, 43, 46, 47, 48]
+    );
+    assert_eq!(index.vvc_projection(SubUnitId(26)), VvcProjection::Excluded);
+}
+
+#[test]
 fn vtm_grouped_ols_binds_each_picture_to_its_own_vcl_and_active_sets() {
     use analyzer_inputs::{ExportRange, export_sample_bytes};
     for data in [GROUPED, ILRP] {

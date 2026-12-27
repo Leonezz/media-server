@@ -98,11 +98,9 @@ impl VvcOlsPlan {
         let mut sublayers = [0; LAYERS];
         let mut layers = 0;
         let mut output = 0;
-        let mut present = 0;
         let mut supported_tids = 0;
         for (i, count) in ols.sublayers.iter().enumerate() {
             let id = video.layer_id(i).expect("VPS layer index");
-            present |= bit(id);
             if let Some(count) = *count {
                 let idx = usize::from(id.get());
                 let tids = survey.observed[idx];
@@ -122,9 +120,6 @@ impl VvcOlsPlan {
             if tids != 0 {
                 observed_layers |= 1u64 << i;
             }
-        }
-        if observed_layers & !present != 0 {
-            return Err(VvcCodecError::picture("VCL layer absent from active VPS"));
         }
         if requested && supported_tids & (1 << target.highest_tid()) == 0 {
             return Err(VvcCodecError::picture("target temporal sublayer absent"));

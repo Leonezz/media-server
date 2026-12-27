@@ -8,7 +8,7 @@ use super::{
     find_annexb_nalu_ranges, missing_vvc_zero, unresolved,
 };
 use codec_vvc::{
-    VvcCodecError, VvcCodecResult, VvcNaluHeader, VvcNaluType,
+    VvcCodecError, VvcCodecResult, VvcNaluHeader,
     access::{
         VvcAccessUnitSplitter, VvcExtractionSource, VvcLayerSurvey, VvcLayeredAccessUnit,
         VvcLayeredAccessUnitAssembler, VvcNalRewrite, VvcOlsSelection, VvcPhysicalAccessUnit,
@@ -38,8 +38,8 @@ pub(super) struct Projection<'a> {
 }
 
 impl<'a> Projection<'a> {
-    /// §C.6 step 9 refers to all VCL layers, including those absent from
-    /// this AU. The common implicit-VPS path stops at the very first VCL.
+    /// §C.6 step 9 refers to the entire input. An implicit-VPS first CVS
+    /// does not rule out additional layers in a later CVS (§7.4.3.4).
     pub(super) fn probe(
         source: &'a ByteSource,
         observer: &mut dyn IndexObserver,
@@ -47,7 +47,6 @@ impl<'a> Projection<'a> {
     ) -> AnalyzerResult<Option<Self>> {
         let data = source.as_slice();
         let mut survey = VvcLayerSurvey::default();
-        let mut has_vps = false;
         for (_, payload) in find_annexb_nalu_ranges(data) {
             // The census has not committed any records. Keep progress at
             // the first byte while still checking cancellation on every NAL.
@@ -60,13 +59,6 @@ impl<'a> Projection<'a> {
                 // its exact diagnostic and breaks assembly continuity.
                 continue;
             };
-            if header.must_discard() {
-                continue;
-            }
-            has_vps |= header.nal_unit_type == VvcNaluType::VpsNut;
-            if requested.is_none() && header.nal_unit_type.is_vcl() && !has_vps {
-                return Ok(None);
-            }
             survey.observe(header);
         }
         Ok(
@@ -166,15 +158,16 @@ impl<'a> Projection<'a> {
                     .insert((key, h.nuh_layer_id.get(), h.temporal_id()), *tag);
             }
         }
+        let mut at = id;
         if let Err(error) = self
             .selected
             .as_mut()
             .expect("selected OLS")
-            .push(draft, physical)
+            .push(draft, physical, &mut at)
         {
             self.close_selected(draft);
             self.history.clear();
-            unresolved(draft, id, &error);
+            unresolved(draft, at, &error);
         }
         Ok(())
     }
@@ -429,6 +422,7 @@ impl Selected {
         &mut self,
         draft: &mut IngestDraft,
         physical: VvcPhysicalAccessUnit<SubUnitId>,
+        at: &mut SubUnitId,
     ) -> VvcCodecResult<()> {
         let group = physical.units();
         let start = group[0].1.0 as usize;
@@ -465,6 +459,7 @@ impl Selected {
         }
         for (nal, source) in units {
             let id = *source.original();
+            *at = id;
             if matches!(source, VvcExtractionSource::Rewritten(_)) {
                 draft
                     .container_configs
@@ -474,7 +469,11 @@ impl Selected {
             }
             match &mut self.reader {
                 Reader::Independent { reader, pending } => {
-                    if let Some(au) = reader.finish_before(&nal)? {
+                    if let Some(au) = reader.finish_before(&nal).inspect_err(|_| {
+                        if let Some(previous) = pending {
+                            *at = SubUnitId((previous.end - 1) as u32);
+                        }
+                    })? {
                         let previous = pending.take().expect("projected AU origin");
                         commit_vvc_group(draft, au, previous, &mut self.origins);
                     }
@@ -488,7 +487,10 @@ impl Selected {
                     }
                 }
                 Reader::Layered(layered) => {
-                    if let Some(au) = layered.reader.push(nal, id)? {
+                    if let Some(au) = layered
+                        .reader
+                        .push_tracked(nal, id, |&source| *at = source)?
+                    {
                         layered.commit(draft, &mut self.origins, au)?;
                     }
                 }
@@ -510,21 +512,24 @@ impl Selected {
                 }
             }
             Reader::Layered(layered) => {
-                let Some(last) = layered
+                let Some(mut at) = layered
                     .pending
                     .back()
                     .map(|g| SubUnitId((g.end - 1) as u32))
                 else {
                     return;
                 };
-                let result = layered.reader.finish().and_then(|au| {
-                    if let Some(au) = au {
-                        layered.commit(draft, &mut self.origins, au)?;
-                    }
-                    Ok(())
-                });
+                let result = layered
+                    .reader
+                    .finish_tracked(|&source| at = source)
+                    .and_then(|au| {
+                        if let Some(au) = au {
+                            layered.commit(draft, &mut self.origins, au)?;
+                        }
+                        Ok(())
+                    });
                 if let Err(error) = result {
-                    unresolved(draft, last, &error);
+                    unresolved(draft, at, &error);
                 }
             }
         }
