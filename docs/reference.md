@@ -1107,6 +1107,7 @@ jaeger_url = http://127.0.0.1:16686
 | [RFC 9114](https://www.rfc-editor.org/rfc/rfc9114) | HTTP/3 | `moq-formats`, `moq-server` |
 | [RFC 9204](https://www.rfc-editor.org/rfc/rfc9204) | QPACK: Field Compression for HTTP/3 | `moq-formats` |
 | [RFC 9297](https://www.rfc-editor.org/rfc/rfc9297) | HTTP Datagrams and the Capsule Protocol | `moq-formats`, `moq-server` |
+| [RFC 9328](https://www.rfc-editor.org/rfc/rfc9328) | RTP Payload Format for Versatile Video Coding (VVC) | `rtp-formats` |
 | [RFC 9626](https://www.rfc-editor.org/rfc/rfc9626) | Video Frame Marking RTP Header Extension | `moq-formats` (LOC header extension) |
 | [RFC 9628](https://www.rfc-editor.org/rfc/rfc9628) | RTP Payload Format for VP9 Video | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
 | [RFC 9725](https://www.rfc-editor.org/rfc/rfc9725) | WebRTC-HTTP Ingestion Protocol (WHIP) | `http-server`, `webrtc-server` |
@@ -1129,6 +1130,11 @@ jaeger_url = http://127.0.0.1:16686
 | :--- | :--- | :--- |
 | **ITU-T Rec. H.264** / **ISO/IEC 14496-10** | Advanced Video Coding for Generic Audiovisual Services (AVC) | `codec-h264`, `codec-common` |
 | **ITU-T Rec. H.265** / **ISO/IEC 23008-2** | High Efficiency Video Coding (HEVC) | `codec-hevc`, `codec-common` |
+| [ITU-T H.222.0 (08/2023)](https://www.itu.int/rec/T-REC-H.222.0-202308-S/en) | Systems, Table 2-34 and §§2.6.129–132, 2.23 | `mpegts-formats`, `mpegts-adapter` |
+| [Matroska Codec Mappings draft 22](https://www.ietf.org/archive/id/draft-ietf-cellar-codec-22.html#section-3.3.10) | VVC CodecID | `matroska-formats`, `analyzer-inputs` |
+| [MP4RA Codecs](https://mp4ra.org/registered-types/codecs) / [Sample Entry Boxes](https://mp4ra.org/registered-types/sample-entry-boxes) | VVC sample entry and box identifiers | `mp4-formats` |
+| [AV2-ISOBMFF draft 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs) | AV2 Codec ISO Media File Format Binding | `mp4-formats` |
+| [MPEG w25891](https://www.mpeg.org/wp-content/uploads/mpeg_meetings/153_OnLine/w25891.zip) | Proposed extended PixelInformationBox syntax (§12.1.10) | `mp4-formats` |
 | [ITU-T H.266 (01/2026)](https://www.itu.int/rec/T-REC-H.266-202601-I/en) | Versatile video coding (Annex B, NAL units and syntax prefixes) | `codec-vvc`, `codec-h26x` |
 | **ITU-T Rec. H.273** / **ISO/IEC 23091-2** | Coding-Independent Code Points (CICP) for Video Signal Type Identification | `wire-codec`, `codec-vp8`, `codec-vp9`, `codec-av1` |
 | **ISO/IEC 14496-15** | Carriage of NAL Unit Structured Video in the ISO Base Media File Format (`avcC`, `hvcC`, Annex E.3) | `codec-h264`, `codec-hevc`, `flv-adapter`, `moq-adapter` |
