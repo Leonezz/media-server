@@ -1,6 +1,107 @@
 use super::*;
 
 #[test]
+fn durations_resolve_one_real_default_before_selection_and_pagination() {
+    // This recording stores the moov last. Append one mvex and two equal
+    // tfhd defaults, without changing any pre-existing chunk offsets.
+    let mut bytes = include_bytes!("../../../decode/tests/audio.mp4").to_vec();
+    let moov = bytes.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let size = u32::from_be_bytes(bytes[moov..moov + 4].try_into().unwrap());
+    assert_eq!(moov + size as usize, bytes.len());
+    let mut append_box = |kind: &[u8; 4], words: &[u32]| {
+        bytes.extend((8 + words.len() as u32 * 4).to_be_bytes());
+        bytes.extend(kind);
+        for word in words {
+            bytes.extend(word.to_be_bytes());
+        }
+    };
+    append_box(
+        b"mvex",
+        &[32, u32::from_be_bytes(*b"trex"), 0, 1, 1, 1024, 4, 0],
+    );
+    bytes[moov..moov + 4].copy_from_slice(&(size + 40).to_be_bytes());
+    for sequence in 1_u32..=2 {
+        // Three boxes in traf, default-base-is-moof and a two-sample trun.
+        let mut words = |words: &[u32]| {
+            for word in words {
+                bytes.extend(word.to_be_bytes());
+            }
+        };
+        words(&[
+            96,
+            u32::from_be_bytes(*b"moof"),
+            16,
+            u32::from_be_bytes(*b"mfhd"),
+            0,
+            sequence,
+        ]);
+        words(&[
+            72,
+            u32::from_be_bytes(*b"traf"),
+            28,
+            u32::from_be_bytes(*b"tfhd"),
+            0x02001a,
+            1,
+            1,
+            1024,
+            4,
+        ]);
+        words(&[
+            16,
+            u32::from_be_bytes(*b"tfdt"),
+            0,
+            19_584 + 2_048 * (sequence - 1),
+        ]);
+        words(&[20, u32::from_be_bytes(*b"trun"), 1, 2, 104]);
+        words(&[16, u32::from_be_bytes(*b"mdat"), 0x21100460, 0x21100460]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fragments.mp4");
+    std::fs::write(&path, bytes).unwrap();
+    let file = path.to_str().unwrap();
+    let all = report(&["query", "durations", file]);
+    let rows = all["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["source"]["kind"], "tfhd");
+    assert_eq!(rows[0]["ticks"], 1024);
+    assert_eq!(rows[0]["timescale"], 48_000);
+    assert_eq!(rows[0]["source"], rows[1]["source"]);
+    assert_ne!(rows[0]["source"], rows[2]["source"]);
+    let frame = rows[0]["frame"].as_u64().unwrap().to_string();
+    let moof = rows[0]["moof"].as_u64().unwrap().to_string();
+    let second = report(&[
+        "query",
+        "durations",
+        file,
+        "--same-source-as",
+        &frame,
+        "--cursor",
+        "1",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(second["data"]["rows"], json!([rows[1]]));
+    assert!(second["data"]["next_cursor"].is_null());
+    let one = report(&["query", "durations", file, "--record", &frame]);
+    assert_eq!(one["data"]["rows"], json!([rows[0]]));
+    let fragment = report(&["query", "durations", file, "--moof", &moof]);
+    assert_eq!(fragment["data"]["rows"], json!(&rows[..2]));
+    let request = json!({"version":1,"queries":[
+        {"id":"related","command":"query.durations","same_source_as":rows[0]["frame"],"moof":rows[0]["moof"]}
+    ]});
+    let plan: Value = serde_json::from_str(&plan::from_stdin(
+        &["run", file, "--plan", "-"],
+        request.to_string(),
+        0,
+    ))
+    .unwrap();
+    assert_eq!(plan["data"]["rows"][0]["result"]["data"], fragment["data"]);
+    probe(&["query", "durations", file, "--moof", "0"], 2);
+    probe(&["query", "durations", "--demo"], 4);
+    probe(&["query", "timing", "--demo", "--same-source-as", "0"], 2);
+}
+
+#[test]
 fn framing_users_page_by_actual_declaration_before_filtering_and_projection() {
     let all = report(&["query", "framing", "--demo", "--declared-by", "1"]);
     let rows = all["data"]["rows"].as_array().unwrap();

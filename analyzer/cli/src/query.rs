@@ -6,6 +6,7 @@ use analyzer_core::{
     presentation::ActionKind,
     schema::{SyntaxLookup, lookup_syntax},
 };
+use analyzer_inputs::{Movie, ingest::mp4::Mp4Duration};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,6 +30,8 @@ pub enum Entity {
     Configs,
     /// Actual sample-prefix width declarations, bindings and framing failures.
     Framing,
+    /// Fragmented MP4 duration choices in original fragment row order.
+    Durations,
     Pictures,
     Displays,
     Gops,
@@ -56,6 +59,12 @@ pub struct Query {
     /// Only samples that used this declaration record (query framing).
     #[arg(long, value_name = "RECORD")]
     pub declared_by: Option<u32>,
+    /// Select an MP4 movie fragment by packet ID (query durations).
+    #[arg(long, value_name = "PACKET")]
+    pub moof: Option<u32>,
+    /// Use the exact duration declaration selected for this sample (query durations).
+    #[arg(long, value_name = "RECORD")]
+    pub same_source_as: Option<u32>,
     #[command(flatten)]
     pub page: Page,
     #[arg(long, value_enum, default_value_t)]
@@ -135,6 +144,13 @@ impl Query {
         if self.entity != Entity::Framing && self.declared_by.is_some() {
             return Err(ProbeError::Usage("--declared-by applies to query framing"));
         }
+        if self.entity != Entity::Durations
+            && (self.moof.is_some() || self.same_source_as.is_some())
+        {
+            return Err(ProbeError::Usage(
+                "--moof and --same-source-as apply to query durations",
+            ));
+        }
         if self.entity != Entity::Records && (self.predicate.is_some() || !self.select.is_empty()) {
             return Err(ProbeError::Usage(
                 "--where and --select apply to query records",
@@ -208,11 +224,23 @@ impl Plan<'_> {
         if let Some(record) = q.declared_by {
             selection["declared_by"] = record.into();
         }
+        if let Some(packet) = q.moof {
+            selection["moof"] = packet.into();
+        }
+        if let Some(record) = q.same_source_as {
+            selection["same_source_as"] = record.into();
+        }
         let mut report = Report::new("query", session, selection, data);
-        if q.entity == Entity::Framing
+        if matches!(q.entity, Entity::Framing | Entity::Durations)
             && let Some(session) = session
         {
             report.include_evidence_context(session);
+        }
+        if q.entity == Entity::Durations
+            && let Some(index) = session.and_then(Movie::mp4_durations)
+            && index.omitted() != 0
+        {
+            report.partial(json!({"code":"duration_rows_omitted","capture_total":index.omitted()}));
         }
         let incomplete = report.data["rows"]
             .as_array()
@@ -240,6 +268,7 @@ impl Plan<'_> {
             Entity::Records => page.collect(records().filter(|f| self.predicate.as_ref().is_none_or(|p| p.matches(f,s)))
                 .map(|f| record_row(s,f,&q.select))),
             Entity::Timing => page.collect(records().map(|f| timing(s,f))),
+            Entity::Durations => duration_rows(s, q)?,
             Entity::Framing => {
                 let index = s.framing().ok_or(ProbeError::Unavailable(
                     "this input has no recorded sample framing decisions",
@@ -324,6 +353,45 @@ impl Plan<'_> {
                     "threshold_ms":d.threshold_ms,"evidence":d.evidence}))),
         })
     }
+}
+
+fn duration_rows(session: &AnalysisSession, q: &Query) -> Result<Value, ProbeError> {
+    let index = session.mp4_durations().ok_or(ProbeError::Unavailable(
+        "this input has no recorded fragment duration decisions",
+    ))?;
+    let moof = q.moof.map(analyzer_core::PacketId);
+    if moof.is_some_and(|id| session.mp4_box_type(id) != Some(*b"moof")) {
+        return Err(ProbeError::Usage("expected a moof packet"));
+    }
+    // Use the declaration identity selected at layout time. Equal tick counts,
+    // track IDs and even fragment offsets can occur under different defaults.
+    let rows: Box<dyn Iterator<Item = &Mp4Duration> + '_> = if let Some(id) = q.same_source_as {
+        crate::selection::record(session, id, None)?;
+        let source =
+            index
+                .sample(FrameId(id))
+                .and_then(|r| r.source)
+                .ok_or(ProbeError::Unavailable(
+                    "no duration declaration recorded for this sample",
+                ))?;
+        Box::new(index.uses(source))
+    } else if let Some(id) = q.selection.record {
+        Box::new(index.sample(FrameId(id)).into_iter())
+    } else if let Some(id) = moof {
+        Box::new(index.fragment(id))
+    } else {
+        Box::new(index.rows())
+    };
+    Ok(q.page.collect(
+        rows.filter(|r| {
+            moof.is_none_or(|id| id == r.moof)
+                && (!q.selection.constrained()
+                    || r.frame
+                        .and_then(|id| session.frame(id))
+                        .is_some_and(|f| q.selection.matches(session, f)))
+        })
+        .map(|r| json!(r)),
+    ))
 }
 
 pub fn timing(s: &AnalysisSession, f: &MediaFrame) -> Value {

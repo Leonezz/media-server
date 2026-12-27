@@ -385,6 +385,12 @@ Multi-file batches and other formats publish completed recordings.
 [MP4 ingest](inputs/src/ingest/mp4/inventory.rs) lists tracks before interpreting samples.
 When a sample description is unsupported, the track retains its container metadata
 and accessible byte ranges. Browsing the recording does not require a decoder.
+The [fragment duration index](inputs/src/ingest/mp4/duration.rs) captures the
+adapter's selected declaration before sorting or discarding layout rows.
+It links a frame only when the sample is published. Defaults are scoped by
+initialization or fragment packet and syntax ordinal. Missing media, a layout
+error and an absent duration remain distinguishable. A capture-wide limit
+reports omitted rows even when an individual reverse lookup returns no rows.
 
 The [file adapter](gpui/src/stores/engine_store/files.rs) delivers progress and
 results by task ID. A partial tab retains its identity and selection when the

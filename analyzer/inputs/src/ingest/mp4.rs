@@ -4,10 +4,12 @@
 use crate::index::BuiltinSession;
 use yams_diagnostics::ResultExt;
 mod description;
+mod duration;
 mod enhanced;
 mod inventory;
 
 pub use description::{Mp4Description, Mp4DescriptionStatus};
+pub use duration::{Mp4Duration, Mp4DurationSource, Mp4Durations};
 pub use inventory::{MovieInventory, Mp4BoxPosition, Mp4Stream, SampleSync};
 
 use std::{collections::HashMap, num::NonZeroU32, ops::Range, sync::Arc};
@@ -142,6 +144,7 @@ impl Configuration {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Mp4Records {
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
+    durations: Mp4Durations,
     descriptions: imbl::HashMap<TrackId, Arc<[Mp4Description]>>,
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
@@ -270,6 +273,9 @@ pub trait Movie {
     fn mp4_box_type(&self, id: PacketId) -> Option<[u8; 4]>;
     fn mp4_sample_box(&self, frame: &MediaFrame) -> Option<(PacketId, &'static str)>;
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record>;
+    /// Fragment layout decisions in this immutable session, including failed
+    /// rows. No index is exposed until a selected row has been observed.
+    fn mp4_durations(&self) -> Option<&Mp4Durations>;
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded>;
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget;
     fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8>;
@@ -308,6 +314,11 @@ impl Movie for AnalysisSession {
 
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record> {
         self.builtin()?.container_configs.mp4.frames.get(&id)
+    }
+
+    fn mp4_durations(&self) -> Option<&Mp4Durations> {
+        let durations = &self.builtin()?.container_configs.mp4.durations;
+        (!durations.is_empty()).then_some(durations)
     }
 
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded> {

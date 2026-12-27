@@ -434,6 +434,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe inspect --demo --record 11 --layer frame --path nalu_length --explain --format json
 ./yams-probe query framing --demo --record 1 --format json
 ./yams-probe query framing --demo --declared-by 1 --limit 5 --format json
+./yams-probe query durations sample.m4s --limit 10 --format json
 ```
 
 `inspect --explain` 为当前页的每个字段返回定义标识、说明、匹配的值表条目和可用的标准版次与条款。不同语法里的同名字段有独立标识。标准引用说明定义的出处，执行了哪些检查以实际诊断为准。自由文本值保持脱敏。桌面端与终端选中字段时使用相同的定义。
@@ -443,6 +444,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - 视频合成偏移的 `explanation.clock` 只关联读取器实际采用的字段。增强型 FLV 多轨标签尚未选定具体轨道时，仍可查看各字段的定义和偏移量。
 - FLV 音频的 DTS 回退检查会在 `data.evidence.clock_adjustments` 中列出影响时间的额外输入。若一个标签内有多个音频帧，`sample_offset` 提供前序帧的媒体字节范围、累计采样数、采样率和实际纳秒偏移。例如 22 ms 的标签中，第二帧之前已有 1,152 个 48 kHz 采样，其 DTS 为 46 ms。增强型标签的 `modifier_ns` 保留显式零值，原始修饰字段可在 `fields` 中核对。
 - `framing.binding` 记录读取器实际采用的宽度，`declared` 指向生效记录，`fallback` 表示读取器默认值。相同宽度的重复声明有独立记录。被拒绝的配置保留在 `last_rejection`，不会获得使用者。尚未记录此类决策的输入返回退出码 4。
+- `query durations` 按原始分片顺序列出 fMP4 样本的时长和时基。`--moof` 接收分片的包编号，`--record` 接收已发布的帧编号，`--same-source-as` 反查与指定帧共用同一处声明的样本。`source` 指向 `trun`、`tfhd` 或 `trex` 的实际语法位置，同值的不同声明独立计数。`ticks: 0` 是显式零值，`source: null` 表示该行没有可用声明。未发布的行仍可按分片查询，`frame` 为空，按帧、轨道或时间筛选时略过。超过保留上限时结果标为 `partial`，`duration_rows_omitted` 显示整次采集的遗漏总数。
 - 检查声明本身时，若此前已有生效配置，`previous_declaration` 指向直接前态的字段，`input_records` 同时包含前后两条声明的指纹。中间被拒绝的尝试不会成为前态。检查样本时只追踪该次读取所用的配置及相关拒绝记录。
 - `shortfall` 区分声明量、可用量与计算出的缺口。示例中的 4 字节前缀完整，声明 64 字节，正文只剩 4 字节，缺少 60 字节。前缀本身不完整时没有声明值，见 `failures.terminal`。`prefix.wire_rx` 只列出核验过的接收片段，跨 HTTP 分块时各段独立。离线样本的 `wire_coverage` 为 `unavailable`。
 

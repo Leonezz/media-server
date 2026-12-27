@@ -14,7 +14,7 @@ use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{Mp4BoxLocation, SampleInterpreter, declared_duration},
     errors::Mp4AdapterError,
-    fragment::{TrackFragmentDefaults, TrackSample, index_fragment},
+    fragment::{TrackFragmentDefaults, TrackSample, index_fragment_with_durations},
     inventory::{Mp4TrackInventory, inventory_moov_tracks},
     timeline::{index_track_samples, ticks_to_ns},
 };
@@ -568,12 +568,17 @@ impl Mp4Stream {
                 );
             } else {
                 match index_track_samples(trak, movie.mvhd.timescale) {
-                    Ok(samples) => flat.extend(samples.into_iter().map(|sample| TrackSample {
-                        track_id,
-                        sample,
-                        flags_explicit: table.stss.is_some(),
-                        after_gap: false,
-                    })),
+                    Ok(samples) => {
+                        flat.extend(samples.into_iter().enumerate().map(|(source_row, sample)| {
+                            TrackSample {
+                                track_id,
+                                source_row,
+                                sample,
+                                flags_explicit: table.stss.is_some(),
+                                after_gap: false,
+                            }
+                        }))
+                    }
                     Err(err) => issue(
                         draft,
                         init,
@@ -797,7 +802,14 @@ impl Mp4Stream {
                 self.epoch = epoch;
                 self.fragment = Some(packet);
                 self.frag_senc.clear();
-                match index_fragment(payload()?, offset, &mut self.defaults, &self.trex) {
+                let durations = &mut draft.container_configs.mp4.durations;
+                match index_fragment_with_durations(
+                    payload()?,
+                    offset,
+                    &mut self.defaults,
+                    &self.trex,
+                    |binding, layout| durations.observe(init, packet, binding, layout),
+                ) {
                     Ok(index) => {
                         if let Ok(moof) =
                             mp4_formats::boxes::MovieFragmentBox::decode_exact(payload()?)
@@ -940,7 +952,14 @@ impl Mp4Stream {
                         offset: sample.file_offset - offset,
                         size: sample.size,
                     };
-                    self.publish(draft, bytes, init, packet, item, span)?;
+                    let frame = self.publish(draft, bytes, init, packet, item, span)?;
+                    if let Some(moof) = self.fragment {
+                        draft
+                            .container_configs
+                            .mp4
+                            .durations
+                            .publish(moof, item.source_row, frame);
+                    }
                 }
             }
             _ => {}
@@ -956,7 +975,7 @@ impl Mp4Stream {
         packet: PacketId,
         item: TrackSample,
         span: SourceSpan,
-    ) -> AnalyzerResult<()> {
+    ) -> AnalyzerResult<FrameId> {
         let track_id = item.track_id;
         let senc_entry = if self.fragment.is_some() {
             self.frag_senc
@@ -1024,7 +1043,7 @@ impl Mp4Stream {
                     record.sync = Some(sync);
                     record.edited_ns = Some(edit);
                     check_sample(draft, reader, packet, frame_id, item);
-                    return Ok(());
+                    return Ok(frame_id);
                 }
                 Err(e) => failure = Some(e),
             }
@@ -1083,7 +1102,7 @@ impl Mp4Stream {
                 info.capabilities.demux_supported = true;
                 info.capabilities.syntax_inspectable = true;
             }
-            match local {
+            return match local {
                 description::Local::ProRes => {
                     let frame_id = state.index_record(
                         draft,
@@ -1098,6 +1117,7 @@ impl Mp4Stream {
                         },
                     );
                     check_sample(draft, reader, packet, frame_id, item);
+                    Ok(frame_id)
                 }
                 description::Local::Eac3(config) => {
                     let location = reader.record(sample.sample_description_index).ok_or(
@@ -1120,10 +1140,9 @@ impl Mp4Stream {
                         },
                         location,
                         config,
-                    )?;
+                    )
                 }
-            }
-            return Ok(());
+            };
         }
         let is_corrupted = failure.is_some() || status == Mp4DescriptionStatus::Invalid;
         let label = if is_corrupted {
@@ -1214,7 +1233,7 @@ impl Mp4Stream {
                 ),
             );
         }
-        Ok(())
+        Ok(frame_id)
     }
 }
 
