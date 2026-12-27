@@ -550,6 +550,16 @@ impl ByteCursor for InspectByteReader {
         error
     }
 
+    fn field_error_at<E: fmt::Display>(&mut self, field: FieldSpec, start: BitPos, error: E) -> E {
+        if !self.silent && !self.builder.output_omitted() {
+            self.builder
+                .invalidate_field_at(field, start, &error, |coding| {
+                    !matches!(coding, BitCoding::Group | BitCoding::Computed)
+                });
+        }
+        error
+    }
+
     fn try_map_bytes<T, E, F>(&mut self, field: FieldSpec, len: usize, map: F) -> Result<T, E>
     where
         T: InspectLabel,
@@ -756,11 +766,12 @@ impl ByteCursor for InspectByteReader {
         Ok(out)
     }
 
-    fn length_prefixed<Sc, T, E, F>(
+    fn try_length_prefixed<Sc, T, E, F>(
         &mut self,
         field: FieldSpec,
         prefix: LengthPrefix,
         scope: Sc,
+        validate: impl FnOnce(usize) -> Result<(), E>,
         f: F,
     ) -> Result<T, E>
     where
@@ -769,7 +780,7 @@ impl ByteCursor for InspectByteReader {
         F: FnOnce(&mut Self::Sub) -> Result<T, E>,
     {
         let prefix_id = self.builder.next_node_id();
-        let len = prefix.read(self, field)?;
+        let len = prefix.read(self, field, validate)?;
         let payload = self.builder.next_node_id();
         let available = self.remaining();
         let mut progress = None;

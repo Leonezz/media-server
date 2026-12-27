@@ -78,6 +78,24 @@ impl FlvMuxOptions {
         self.mp3_fourcc
     }
 
+    /// The muxer writes only AVC in legacy video tags. Every other codec
+    /// needs both Enhanced FLV and a FourCC that the tag writer understands.
+    pub fn supports_video(self, codec: VideoCodecCommon) -> bool {
+        codec == VideoCodecCommon::AVC
+            || (self.enhanced && TryInto::<VideoFourCC>::try_into(codec).is_ok())
+    }
+
+    /// Check actual decoder changes and coded frames, independently of
+    /// descriptive metadata which can predate the current decoder.
+    pub fn unsupported_video(self, frame: &MediaFrame) -> Option<VideoCodecCommon> {
+        let codec = match frame {
+            MediaFrame::VideoConfig { config, .. } => config.as_ref().into(),
+            MediaFrame::Video { frame_info, .. } => frame_info.codec_id,
+            _ => return None,
+        };
+        (!self.supports_video(codec)).then_some(codec)
+    }
+
     pub fn supports_audio(self, codec: AudioCodecCommon) -> bool {
         match codec {
             AudioCodecCommon::OPUS => self.enhanced,
@@ -676,6 +694,9 @@ fn video_config(
         VideoConfig::Av1(cfg) => (cfg.av1c.encode_to_bytes()?, None),
         VideoConfig::Vp8(cfg) => (cfg.vpcc.into_full_box().encode_to_bytes()?, None),
         VideoConfig::Vp9(cfg) => (cfg.vpcc.into_full_box().encode_to_bytes()?, None),
+        VideoConfig::Vvc(_) | VideoConfig::Av2(_) => {
+            return Err(FlvAdapterError::UnsupportedVideoConfig(frame_info.codec_id));
+        }
     };
     Ok((FLVTagBody::Video { header, body }, width))
 }

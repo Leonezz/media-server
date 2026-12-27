@@ -40,6 +40,8 @@
   "realtimeAc3": "YAMS 的 WebRTC 和 MoQ 不支持 AC-3。可尝试 HTTP-fMP4，或在有视频轨时选择仅视频。",
   "cmafMpegAudio": "YAMS 的 CMAF、HLS 和 DASH 不支持 MPEG Audio。可改用 AAC，或仅传输视频。",
   "cmafMp3": "YAMS 的 CMAF、HLS 和 DASH 不支持 MP3。可改用 AAC，或仅传输视频。",
+  "playbackVvc": "当前播放协议不支持 VVC 视频。如有兼容的音频轨，可选择仅音频。",
+  "playbackAv2": "当前播放协议不支持 AV2 视频。如有兼容的音频轨，可选择仅音频。",
   "standardFlvVideo": "YAMS 标准 FLV 仅支持 AVC 视频。请改用 Enhanced FLV 或选择仅音频。",
   "standardFlvOpus": "标准 FLV 不支持 Opus。请改用 Enhanced FLV 或选择仅视频。",
   "flvVp": "Studio 的 mpegts.js 无法解析 Enhanced FLV 中的 VP8 和 VP9。请尝试其他协议。",

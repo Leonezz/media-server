@@ -8,11 +8,12 @@
 use std::time::Instant;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+use codec_common::video::VideoCodecCommon;
 use flv_adapter::FlvMuxOptions;
-use flv_formats::{header::FLVHeader, tag::enhanced::ex_video::ex_video_header::VideoFourCC};
-use server_utils::params::FlvMode;
+use flv_formats::header::FLVHeader;
+use server_utils::{params::FlvMode, playback::AudioFallback};
 use stream_center::gop::MediaFrame;
+use stream_types::PlaybackOptions;
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireEncode};
 
@@ -23,7 +24,7 @@ use super::{
 
 // Use the same codec conversions as the FLV adapter for the header, metadata,
 // and every subsequent packet. The adapter writes only AVC as legacy video.
-fn mux_options(mode: FlvMode) -> FlvMuxOptions {
+pub(super) fn mux_options(mode: FlvMode) -> FlvMuxOptions {
     match mode {
         FlvMode::Standard => FlvMuxOptions::STANDARD,
         FlvMode::Enhanced => FlvMuxOptions::enhanced(false),
@@ -31,20 +32,12 @@ fn mux_options(mode: FlvMode) -> FlvMuxOptions {
     }
 }
 
-pub(super) fn supports_audio(mode: FlvMode, codec: AudioCodecCommon) -> bool {
-    mux_options(mode).supports_audio(codec)
-}
-
-pub(super) fn supports_video(mode: FlvMode, codec: VideoCodecCommon) -> bool {
-    codec == VideoCodecCommon::AVC
-        || (mode != FlvMode::Standard && TryInto::<VideoFourCC>::try_into(codec).is_ok())
-}
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FlvStreamMuxConfig {
     pub chunk_size: usize,
-    pub has_video: bool,
-    pub has_audio: bool,
+    /// Effective tracks after negotiation, including any mandatory video RID.
+    pub playback: PlaybackOptions,
+    pub known_audio: bool,
     pub mode: FlvMode,
 }
 
@@ -52,8 +45,8 @@ impl Default for FlvStreamMuxConfig {
     fn default() -> Self {
         Self {
             chunk_size: 4096,
-            has_video: true,
-            has_audio: true,
+            playback: PlaybackOptions::default(),
+            known_audio: false,
             mode: FlvMode::Enhanced,
         }
     }
@@ -64,6 +57,7 @@ pub struct FlvStreamMuxEngine {
     config: FlvStreamMuxConfig,
     buf: BytesMut,
     flv_mux: flv_adapter::FlvOutput,
+    fallback: AudioFallback<VideoCodecCommon>,
     has_video_sequence_header: bool,
     audio_configured: bool,
     first_video_frame_flushed: bool,
@@ -74,13 +68,11 @@ pub struct FlvStreamMuxEngine {
 impl FlvStreamMuxEngine {
     pub fn new(mut config: FlvStreamMuxConfig) -> HttpFlvSessionResult<Self> {
         config.chunk_size = config.chunk_size.max(1);
-        if !config.has_audio && !config.has_video {
-            return Err(super::errors::HttpFlvSessionError::NoCompatibleTracks);
-        }
+        let tracks = config.playback.tracks();
 
         let mut buf = BytesMut::with_capacity(config.chunk_size.saturating_mul(2).max(64));
         {
-            let flv_file_header = FLVHeader::new(config.has_audio, config.has_video);
+            let flv_file_header = FLVHeader::new(tracks.audio(), tracks.video());
             buf.reserve(9 + 4);
             let mut writer = ByteWriter::new(&mut buf);
             flv_file_header.encode(&mut writer)?;
@@ -88,11 +80,12 @@ impl FlvStreamMuxEngine {
         }
 
         Ok(Self {
+            fallback: AudioFallback::new(config.known_audio),
             config,
             buf,
             flv_mux: flv_adapter::FlvOutput::default(),
-            has_video_sequence_header: !config.has_video,
-            audio_configured: !config.has_audio,
+            has_video_sequence_header: !tracks.video(),
+            audio_configured: !tracks.audio(),
             first_video_frame_flushed: false,
             first_audio_frame_flushed: false,
             pending_ingested_at: None,
@@ -100,13 +93,17 @@ impl FlvStreamMuxEngine {
     }
 
     #[inline]
-    pub fn config(&self) -> FlvStreamMuxConfig {
-        self.config
+    pub fn config(&self) -> &FlvStreamMuxConfig {
+        &self.config
     }
 
     #[inline]
     pub fn pending_len(&self) -> usize {
         self.buf.len()
+    }
+
+    pub(super) fn audio_deadline(&self) -> Option<Instant> {
+        self.fallback.pending().map(|(until, _)| until)
     }
 
     /// Feed a single `MediaFrame` into the FLV muxer at `now`, returning a frozen HTTP body chunk
@@ -119,39 +116,31 @@ impl FlvStreamMuxEngine {
     ) -> HttpFlvSessionResult<Option<Bytes>> {
         // Recheck codecs here too. A publisher can replace a decoder after
         // the immutable FLV header was sent.
-        let audio = |codec| self.config.has_audio && supports_audio(self.config.mode, codec);
-        let video = |codec| self.config.has_video && supports_video(self.config.mode, codec);
+        let tracks = self.config.playback.tracks();
+        let mux = mux_options(self.config.mode);
+        if !self
+            .fallback
+            .accepts(
+                &self.config.playback,
+                &frame,
+                mux.unsupported_video(&frame),
+                now,
+            )
+            .map_err(|_| HttpFlvSessionError::NoCompatibleTracks)?
+        {
+            return Ok(None);
+        }
         match &mut frame {
-            MediaFrame::VideoConfig { config, .. } if !video(config.as_ref().into()) => {
-                return Ok(None);
-            }
-            MediaFrame::Video { frame_info, .. } if !video(frame_info.codec_id) => return Ok(None),
-            MediaFrame::AudioConfig { .. } | MediaFrame::Audio { .. } if !self.config.has_audio => {
-                return Ok(None);
-            }
-            MediaFrame::AudioConfig { config, .. } if !audio(config.as_ref().into()) => {
+            MediaFrame::AudioConfig { config, .. }
+                if !mux.supports_audio(config.as_ref().into()) =>
+            {
                 return Err(HttpFlvSessionError::NoCompatibleTracks);
             }
-            MediaFrame::Audio { frame_info, .. } if !audio(frame_info.codec_id) => {
+            MediaFrame::Audio { frame_info, .. } if !mux.supports_audio(frame_info.codec_id) => {
                 return Err(HttpFlvSessionError::NoCompatibleTracks);
             }
             MediaFrame::Metadata { metadata, .. } => {
-                if !self.config.has_video || metadata.video_codec.is_some_and(|codec| !video(codec))
-                {
-                    metadata.video_codec = None;
-                    metadata.width = None;
-                    metadata.height = None;
-                    metadata.frame_rate = None;
-                    metadata.video_data_rate = None;
-                }
-                if !self.config.has_audio || metadata.audio_codec.is_some_and(|codec| !audio(codec))
-                {
-                    metadata.audio_codec = None;
-                    metadata.audio_sample_rate = None;
-                    metadata.audio_sample_size = None;
-                    metadata.audio_channels = None;
-                    metadata.audio_data_rate = None;
-                }
+                mux.prune_metadata(metadata, tracks.audio(), tracks.video());
             }
             _ => {}
         }
@@ -170,7 +159,7 @@ impl FlvStreamMuxEngine {
         let payload_bytes = frame.payload_bytes_len();
         let tags = self
             .flv_mux
-            .push(frame, mux_options(self.config.mode))
+            .push(frame, mux)
             .ctx(HttpFlvSessionError::FlvAdapterError, |error| {
                 frame!("http.flv_mux", dts_ns, payload_bytes).with_reason(error.diagnostic())
             })?;
@@ -207,6 +196,9 @@ impl FlvStreamMuxEngine {
         obs: &mut HttpFlvSessionObs,
         now: Instant,
     ) -> HttpFlvSessionResult<Option<Bytes>> {
+        if self.audio_deadline().is_some() {
+            return Err(HttpFlvSessionError::NoCompatibleTracks);
+        }
         let tags = self
             .flv_mux
             .finish(mux_options(self.config.mode))
@@ -257,7 +249,10 @@ mod tests {
 
     use codec_common::{
         FrameType, MediaFrameTimestamp,
-        audio::{AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat, SampleRate},
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleFormat,
+            SampleRate,
+        },
         video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
     };
     use codec_vp8::vpcc::VpCodecConfigurationRecord;
@@ -362,13 +357,7 @@ mod tests {
     fn gates_early_frames_flushes_first_video_immediately_and_coalesces_subsequent_chunks() {
         let t0 = Instant::now();
         let mut obs = HttpFlvSessionObs::default();
-        let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig {
-            chunk_size: 4096,
-            has_video: true,
-            has_audio: true,
-            mode: FlvMode::Enhanced,
-        })
-        .unwrap();
+        let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig::default()).unwrap();
 
         // 9B FLV Header + 4B PreviousTagSize0 buffered initially
         assert_eq!(engine.pending_len(), 13);
@@ -429,10 +418,8 @@ mod tests {
         let t0 = Instant::now();
         let mut obs = HttpFlvSessionObs::default();
         let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig {
-            chunk_size: 4096,
-            has_video: true,
-            has_audio: true,
             mode: FlvMode::Standard,
+            ..Default::default()
         })
         .unwrap();
         assert!(
@@ -671,13 +658,7 @@ mod tests {
             &stream_types::StreamIdentifier::new("live".into(), "test".into()).unwrap(),
             4096,
         );
-        let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig {
-            chunk_size: 4096,
-            has_video: true,
-            has_audio: true,
-            mode: FlvMode::Enhanced,
-        })
-        .unwrap();
+        let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig::default()).unwrap();
 
         let opus_cfg = MediaFrame::AudioConfig {
             timestamp_nano: 0,

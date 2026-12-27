@@ -28,7 +28,7 @@ use wire_codec::{NaluPackaging, WireDecode, WireEncodeWith};
 use crate::{
     codec_bridge::{
         AUDIO_BYTES_PER_SECOND, VIDEO_BYTES_PER_SECOND, build_audio_msf_track,
-        build_video_msf_track, supports_audio_codec,
+        build_video_msf_track, supports_audio_codec, supports_video_codec,
     },
     errors::{MoqAdapterError, MoqAdapterResult},
 };
@@ -454,6 +454,28 @@ impl MoqEgressEngine {
         Ok(events)
     }
 
+    /// Retire the video track without changing the location of any audio object.
+    /// A subsequent video keyframe starts above the retired location.
+    pub fn withdraw_video(&mut self, now: Instant) -> MoqAdapterResult<Vec<MoqEgressEvent>> {
+        self.expire_media(now);
+        let mut events = self.update_catalog(|c| {
+            c.video_config = None;
+            c.video_extradata = None;
+            c.measured_fps = None;
+        })?;
+        self.video_cache.withdraw();
+        if let Some(group_id) = self.video_group.take() {
+            events.push(MoqEgressEvent::GroupEnded {
+                track: MoqStandardTrackKind::Video,
+                group_id,
+            });
+        }
+        self.video_next_obj = ObjectId(0);
+        self.video_cadence = VideoCadence::default();
+        self.need_video_keyframe = true;
+        Ok(events)
+    }
+
     fn check_audio_boundary(&self) -> MoqAdapterResult<()> {
         if self.audio_next_obj.0 > 0 {
             check_successor(self.audio_group)?;
@@ -523,12 +545,18 @@ impl MoqEgressEngine {
                         "mismatched_video_payload",
                     ));
                 }
+                if !supports_video_codec(frame_info.codec_id) {
+                    return Err(MoqAdapterError::UnsupportedVideoCodec);
+                }
                 let is_key = frame.is_video_key_frame();
                 if self.need_video_keyframe && !is_key {
                     return Err(MoqAdapterError::UnsupportedCodec("missing_group_keyframe"));
                 }
+                let previous = self
+                    .video_group
+                    .or_else(|| self.video_cache.evicted_through().map(|l| l.group));
                 if is_key {
-                    check_successor(self.video_group)?;
+                    check_successor(previous)?;
                     self.check_audio_boundary()?;
                 } else if self.video_next_obj.0 == u64::MAX {
                     return Err(MoqAdapterError::LocationExhausted);
@@ -563,6 +591,9 @@ impl MoqEgressEngine {
                             Some(VideoConfig::from(cfg))
                         }
                         VideoFrameUnit::H264 { .. } | VideoFrameUnit::Hevc { .. } => None,
+                        VideoFrameUnit::Vvc { .. } | VideoFrameUnit::Av2 { .. } => {
+                            return Err(MoqAdapterError::UnsupportedVideoCodec);
+                        }
                     }
                 } else {
                     None
@@ -609,7 +640,7 @@ impl MoqEgressEngine {
                 }
                 let group_id = match (self.video_group, is_key) {
                     (None, _) => {
-                        let g = self.initial_group;
+                        let g = previous.map_or(self.initial_group, GroupId::next);
                         self.video_group = Some(g);
                         self.video_next_obj = ObjectId(0);
                         g
@@ -868,6 +899,29 @@ mod tests {
     use MoqStandardTrackKind::{Audio, Catalog, Video};
 
     #[test]
+    fn av2_cannot_be_sent_under_a_cached_vp8_catalog() {
+        use codec_common::video::reader::parse_to_nal_units;
+        let now = Instant::now();
+        let mut egress = MoqEgressEngine::default();
+        let mut sample = keyframe();
+        egress.push_frame(now, &sample).unwrap();
+        let cached = egress.latest_cached_group(Video);
+        assert_eq!(cached.len(), 1);
+        let data = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+        let MediaFrame::Video { payload, .. } = &mut sample else {
+            unreachable!()
+        };
+        *payload = parse_to_nal_units(&data[44..286], VideoCodecCommon::AV2, None).unwrap();
+        assert!(matches!(
+            egress.push_frame(now, &sample),
+            Err(MoqAdapterError::UnsupportedCodec(
+                "mismatched_video_payload"
+            ))
+        ));
+        assert_eq!(egress.latest_cached_group(Video), cached);
+    }
+
+    #[test]
     fn cadence_averages_variable_frames_and_limits_rate_changes_to_media_seconds() {
         let mut cadence = VideoCadence::default();
         let mut dts = 0;
@@ -1005,6 +1059,37 @@ mod tests {
         egress.expire_media(later + MAX_CACHED_MEDIA_AGE);
         assert_eq!(egress.cached_range(Audio), Some((last, last)));
         assert_eq!(window.objects().len(), 2);
+    }
+
+    #[test]
+    fn withdrawing_video_preserves_audio_groups_and_never_reuses_video_locations() {
+        let now = Instant::now();
+        let mut engine = MoqEgressEngine::with_initial_group(2, GroupId(9));
+        engine.push_frame(now, &keyframe()).unwrap();
+        engine.push_frame(now, &audio(0)).unwrap();
+        let retired = engine.largest_location(Video).unwrap();
+        let kept = engine.latest_cached_group(Audio);
+        let events = engine.withdraw_video(now).unwrap();
+        assert!(events.contains(&MoqEgressEvent::GroupEnded {
+            track: Video,
+            group_id: retired.group,
+        }));
+        assert!(engine.latest_cached_group(Video).is_empty());
+        assert!(
+            engine
+                .fetch_window(Video, retired, retired)
+                .objects()
+                .is_empty()
+        );
+        assert_eq!(engine.evicted_through(Video), Some(retired));
+        assert_eq!(engine.latest_cached_group(Audio), kept);
+        assert!(engine.withdraw_video(now).unwrap().is_empty());
+        for index in 1..=MoqEgressEngine::AUDIO_ONLY_GROUP_MAX_FRAMES {
+            engine.push_frame(now, &audio(index * 20_000_000)).unwrap();
+        }
+        assert_eq!(engine.latest_cached_group(Audio)[0].group_id, GroupId(10));
+        engine.push_frame(now, &keyframe()).unwrap();
+        assert_eq!(engine.latest_cached_group(Video)[0].group_id, GroupId(10));
     }
 
     #[test]

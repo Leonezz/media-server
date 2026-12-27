@@ -159,6 +159,9 @@ impl WebRtcPeerEngine {
         whep_initial_layers: (Vec<String>, Option<String>),
         obs: WebRtcSessionObs,
     ) -> WebRtcServerResult<Self> {
+        if let Some(track) = &negotiated.video {
+            webrtc_proto::negotiate::webrtc_video_codec(track.codec.into())?;
+        }
         let now = clock_anchor.mono;
         let dtls = match negotiated.dtls_setup {
             SetupRole::Active => DtlsSession::new_client(cert.clone(), now)?,

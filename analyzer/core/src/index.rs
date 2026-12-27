@@ -656,9 +656,17 @@ impl AnalysisSession {
             .copied()
     }
 
-    /// Slices include all tracks, so even an audio mark rewinds to the latest
-    /// clean video keyframe in capture order. Keep preview and export identical.
+    /// For exporters that support alignment, even an audio mark rewinds to
+    /// the latest clean video keyframe in capture order. Preview and export
+    /// share the same policy, independent of keyframe navigation.
     pub fn export_start_frame(&self, start: usize) -> usize {
+        if self
+            .queries()
+            .exporter()
+            .is_some_and(|exporter| !exporter.supports_keyframe_alignment())
+        {
+            return start;
+        }
         self.navigation()
             .clean_keys
             .values()

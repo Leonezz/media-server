@@ -1,11 +1,11 @@
-//! AV2 Tables A.1, A.7, 6.2 and 6.3. Profile and level reservations are
+//! AV2 Tables A.1, A.7, 6.2, 6.3 and metadata codes (§6.16.3). Profile and level reservations are
 //! preserved for inspection. Chroma and bit depth have normative upper bounds.
 
 use crate::errors::{Av2CodecError, Av2CodecResult};
 use wire_codec::InspectLabel;
 
 // A single row defines the wire value, display label and checked conversions.
-macro_rules! sequence_codes {
+macro_rules! byte_codes {
     (
         $ty:ident, $field:tt, $table:tt, $clause:tt,
         { $($code:tt => $variant:ident, $label:tt;)+ }
@@ -61,7 +61,7 @@ macro_rules! sequence_codes {
     };
 }
 
-sequence_codes! {
+byte_codes! {
     Av2Profile, "seq_profile_idc", "av2.profile", "Annex A.2", {
         0 => Main420Ip0, "Main_420_10_IP0";
         1 => Main420Ip1, "Main_420_10_IP1";
@@ -73,7 +73,7 @@ sequence_codes! {
     reserved ReservedProfile, 5..=30;
 }
 
-sequence_codes! {
+byte_codes! {
     Av2Level, "seq_level_idx", "av2.level", "Annex A.4", {
         0 => Level20, "2.0";
         1 => Level21, "2.1";
@@ -102,7 +102,7 @@ sequence_codes! {
     reserved ReservedLevel, 22..=30;
 }
 
-sequence_codes! {
+byte_codes! {
     Av2ChromaFormat, "chroma_format_idc", "av2.chroma_format_idc", "6.4.1", {
         0 => Yuv420, "CHROMA_FORMAT_420";
         1 => Monochrome, "CHROMA_FORMAT_400";
@@ -111,7 +111,7 @@ sequence_codes! {
     }
 }
 
-sequence_codes! {
+byte_codes! {
     Av2BitDepth, "bit_depth_idc", "av2.bit_depth_idc", "6.4.1", {
         0 => Ten, "10 bit";
         1 => Eight, "8 bit";
@@ -151,4 +151,33 @@ impl Av2BitDepth {
             Self::Ten => 10,
         }
     }
+}
+
+byte_codes! {
+    Av2MetadataNecessity, "metadata_necessity_idc", "av2.metadata_necessity", "6.16.3", {
+        0 => Undefined, "UNDEFINED";
+        1 => Necessary, "NECESSARY";
+        2 => Advisory, "ADVISORY";
+        3 => Mixed, "MIXED";
+    }
+}
+
+byte_codes! {
+    Av2MetadataLayer, "muh_layer_idc", "av2.metadata_layer", "6.16.3", {
+        0 => Unspecified, "LAYER_UNSPECIFIED";
+        1 => Global, "LAYER_GLOBAL";
+        2 => Current, "LAYER_CURRENT";
+        3 => Values, "LAYER_VALUES";
+    }
+    reserved ReservedMetadataLayer, 4..=7;
+}
+
+byte_codes! {
+    Av2MetadataPersistence, "muh_persistence_idc", "av2.metadata_persistence", "6.16.3", {
+        0 => Global, "GLOBAL_PERSISTENCE";
+        1 => Basic, "BASIC_PERSISTENCE";
+        2 => None, "NO_PERSISTENCE";
+        3 => Enhanced, "ENHANCED_PERSISTENCE";
+    }
+    reserved ReservedMetadataPersistence, 4..=7;
 }

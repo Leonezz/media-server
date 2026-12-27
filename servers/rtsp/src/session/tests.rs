@@ -712,6 +712,50 @@ async fn setup_reports_one_sampled_cause_without_committing_or_echoing_parameter
 }
 
 #[tokio::test]
+async fn unsupported_h266_modes_and_av2_cannot_commit_a_record_track() {
+    let center = spawn_stream_center();
+    for description in [
+        "H266/48000",
+        "H266/90000/2",
+        "H266/90000\r\na=fmtp:96 sprop-max-don-diff=1;sprop-depack-buf-bytes=512",
+        "H266/90000\r\na=fmtp:96 sprop-ols-id=1",
+        "H266/90000\r\na=fmtp:96 level-id=67",
+        "H266/90000\r\na=ssrc:7 fmtp:96 sprop-sps=PRIVATE_SET;sprop-pps=PRIVATE_PPS",
+        "AV2/90000",
+    ] {
+        let mut client = spawn_rtsp_session(center.clone());
+        let sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
+             m=video 0 RTP/AVP 96\r\na=rtpmap:96 {description}\r\na=control:streamid=0\r\n"
+        );
+        let announce = control(RtspMethod::Announce, "source")
+            .body(rtsp_formats::header::ContentType::Sdp, sdp)
+            .build()
+            .unwrap();
+        assert_eq!(
+            send_and_recv_response(&mut client, announce).await.status(),
+            RtspStatus::OK
+        );
+        let setup = control(RtspMethod::Setup, "source/streamid=0")
+            .header(RtspHeader::Transport, RECORD_TRANSPORT)
+            .unwrap()
+            .build()
+            .unwrap();
+        let response = send_and_recv_response(&mut client, setup).await;
+        assert_eq!(
+            response.status(),
+            RtspStatus::UnsupportedMediaType,
+            "{description}"
+        );
+        assert!(response.headers().get_unique(RtspHeader::Session).is_none());
+        assert!(matches!(
+            center.describe(&test_id()).await,
+            Err(StreamCenterError::StreamNotFound(_))
+        ));
+    }
+}
+
+#[tokio::test]
 async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
     let center = spawn_stream_center();
     let mut client = spawn_rtsp_session(center.clone());

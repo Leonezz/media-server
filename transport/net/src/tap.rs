@@ -336,6 +336,73 @@ pub struct TapSampleSource {
     pub discontinuity_sequence: Option<u64>,
 }
 
+/// Source facts only the demuxer can supply at the point it commits a frame.
+#[cfg(feature = "media-lineage")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TapFrameSource {
+    IsoBmff(TapSampleSource),
+    #[cfg(feature = "mpegts-lineage")]
+    MpegTsVvc(Box<TapVvcSource>),
+    /// The adapter synthesized a configuration immediately before the AU.
+    /// It shares the track identity and epoch, but owns no physical bytes.
+    #[cfg(feature = "mpegts-lineage")]
+    MpegTsVvcConfig {
+        pid: u16,
+        discontinuity_sequence: Option<u64>,
+        after_discontinuity: bool,
+    },
+}
+
+/// Original demux packet numbers correspond one-to-one with FrameLineage::units.
+/// The slices address the 188-byte TS packets inside any outer stride.
+#[cfg(feature = "mpegts-lineage")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct TapVvcSource {
+    pub pid: u16,
+    /// Manifest clock epoch for HLS, absent for a raw TS stream.
+    pub discontinuity_sequence: Option<u64>,
+    /// A complete recovery picture, after discarding earlier damaged data.
+    pub after_discontinuity: bool,
+    pub pts_ticks_rel: u64,
+    pub dts_ticks_rel: u64,
+    pub packet_seqs: Vec<u64>,
+    pub framed_slices: Vec<mpegts_formats::PacketSliceRef>,
+    pub source: mpegts_formats::VvcAccessUnitSource,
+}
+
+#[cfg(feature = "mpegts-lineage")]
+impl std::fmt::Debug for TapVvcSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TapVvcSource")
+            .field("pid", &self.pid)
+            .field("packets", &self.packet_seqs.len())
+            .field("pes", &self.source.pes.len())
+            .field("nals", &self.source.nals.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "mpegts-lineage")]
+impl TapVvcSource {
+    pub fn retained_bytes(&self) -> usize {
+        use mpegts_formats::{PacketSliceRef, VvcNalSource, VvcPesSource};
+        size_of::<Self>()
+            + self.packet_seqs.capacity() * size_of::<u64>()
+            + self.framed_slices.capacity() * size_of::<PacketSliceRef>()
+            + self.source.nals.capacity() * size_of::<VvcNalSource>()
+            + self.source.pes.capacity() * size_of::<VvcPesSource>()
+            + self
+                .source
+                .pes
+                .iter()
+                .map(|pes| {
+                    pes.header_slices.capacity() * size_of::<PacketSliceRef>()
+                        + pes.header.extra_optional_fields.len()
+                })
+                .sum::<usize>()
+    }
+}
+
 /// Tier 4: Transport-level QoS & assembled `MediaFrame` lineage correlation events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapQosEvent {
@@ -357,7 +424,7 @@ pub enum TapQosEvent {
     FrameLineage {
         frame_seq: u64,
         #[cfg(feature = "media-lineage")]
-        source: Option<TapSampleSource>,
+        source: Option<TapFrameSource>,
         units: SmallVec<[TapUnitId; 4]>,
         missing_fragments: u16,
         is_keyframe: bool,
@@ -627,7 +694,28 @@ impl TapEvent {
                 } => namespace.len() + raw_json.len(),
             },
             Self::Qos(q) => match q {
-                TapQosEvent::FrameLineage { units, .. } => units.len() * size_of::<TapUnitId>(),
+                TapQosEvent::FrameLineage {
+                    units,
+                    #[cfg(feature = "mpegts-lineage")]
+                    source,
+                    ..
+                } => {
+                    // A synthesized configuration can carry the same spilled
+                    // packet list as the picture, without its separate source.
+                    let slots = if units.spilled() {
+                        units.capacity()
+                    } else {
+                        units.len()
+                    };
+                    let bytes = slots * size_of::<TapUnitId>();
+                    #[cfg(feature = "mpegts-lineage")]
+                    let bytes = if let Some(TapFrameSource::MpegTsVvc(vvc)) = source {
+                        bytes.saturating_add(vvc.retained_bytes())
+                    } else {
+                        bytes
+                    };
+                    bytes
+                }
                 TapQosEvent::Feedback { detail, .. } => detail.len(),
                 _ => 0,
             },
@@ -699,6 +787,41 @@ fn bounded_capture_preserves_prefix_and_gates_key_material() {
     assert_eq!(futures::executor::block_on(rx.recv()).unwrap().1, event);
     tap.on_event(Instant::now(), event);
     assert!(rx.truncated());
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_capture_charges_spilled_lineage_even_for_synthesized_configs() {
+    for (reserve, count, charged) in [(0, 3, 3), (32, 5, 32)] {
+        let cost = size_of::<(Instant, TapEvent)>() + charged * size_of::<TapUnitId>();
+        for (budget, accepted) in [(cost - 1, false), (cost, true)] {
+            let mut units = SmallVec::with_capacity(reserve);
+            units.extend((0..count).map(TapUnitId));
+            let event = TapEvent::Qos(TapQosEvent::FrameLineage {
+                frame_seq: 1,
+                #[cfg(feature = "mpegts-lineage")]
+                source: Some(TapFrameSource::MpegTsVvcConfig {
+                    pid: 0x100,
+                    discontinuity_sequence: Some(1),
+                    after_discontinuity: false,
+                }),
+                #[cfg(all(feature = "media-lineage", not(feature = "mpegts-lineage")))]
+                source: None,
+                units,
+                missing_fragments: 0,
+                is_keyframe: true,
+            });
+            let (mut tap, mut rx) = BoundedTap::capture(std::num::NonZeroUsize::MIN, budget);
+            tap.on_event(Instant::now(), event);
+            drop(tap);
+            assert_eq!(
+                rx.truncated(),
+                !accepted,
+                "reserve={reserve} budget={budget}"
+            );
+            assert_eq!(futures::executor::block_on(rx.recv()).is_some(), accepted);
+        }
+    }
 }
 
 pub const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;

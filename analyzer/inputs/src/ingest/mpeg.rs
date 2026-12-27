@@ -19,6 +19,26 @@ pub struct MpegUnitSpec {
     pub span: Range<usize>,
 }
 
+impl MpegUnitSpec {
+    pub(crate) fn backing(
+        &self,
+        source: &crate::ByteSource,
+        outer_range: Range<usize>,
+    ) -> AnalyzerResult<ByteBacking> {
+        Ok(if let [single] = self.ranges.as_slice() {
+            ByteBacking::StreamSlice {
+                outer_range,
+                layer_range: single.clone(),
+            }
+        } else {
+            ByteBacking::Reassembled {
+                bytes: source.gather_bytes(&self.ranges, self.span.len())?,
+                source_ranges: self.ranges.clone(),
+            }
+        })
+    }
+}
+
 pub(super) fn read_ranges<F>(ranges: &[Range<usize>], read: &F) -> AnalyzerResult<Bytes>
 where
     F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
@@ -49,17 +69,15 @@ pub(super) fn project(specs: &[MpegUnitSpec], input: UnitInput<'_>) -> Projectio
         specs
             .iter()
             .map(|spec| {
-                let backing = if let [single] = spec.ranges.as_slice() {
-                    ByteBacking::StreamSlice {
-                        outer_range: input.frame.byte_range.clone(),
-                        layer_range: single.clone(),
-                    }
+                let outer = if input.frame.codec == crate::codecs::VVC {
+                    spec.packet
+                        .and_then(|p| input.packets.get(p.0 as usize))
+                        .map(|p| p.byte_range.clone())
+                        .unwrap_or_else(|| spec.span.clone())
                 } else {
-                    ByteBacking::Reassembled {
-                        bytes: input.source.gather_bytes(&spec.ranges, spec.span.len())?,
-                        source_ranges: spec.ranges.clone(),
-                    }
+                    input.frame.byte_range.clone()
                 };
+                let backing = spec.backing(input.source, outer)?;
                 Ok(SourceUnit {
                     unit: Some(spec.unit),
                     packet: spec.packet,

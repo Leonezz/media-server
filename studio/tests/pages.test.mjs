@@ -16,7 +16,7 @@ const template = await readFile(new URL('../../landing/index.html', import.meta.
 function elementsOf(html) {
   const elements = [];
   function collect(node) {
-    if (node.attrs) elements.push({ tag: node.tagName, ...Object.fromEntries(node.attrs.map(a => [a.name, a.value])) });
+    if (node.attrs) elements.push({ node, tag: node.tagName, ...Object.fromEntries(node.attrs.map(a => [a.name, a.value])) });
     node.childNodes?.forEach(collect);
   }
   collect(parse(html));
@@ -180,7 +180,18 @@ test('both locales render complete, linked pages without JavaScript', () => {
     assert.equal(ids.length, new Set(ids).size);
     assert.equal(elements.find(el => el.tag === 'html').lang, locale.lang);
     assert.equal(elements.filter(el => el.tag === 'h1').length, 1);
-    assert.equal(elements.find(el => el.name === 'description').content.includes('Analyzer'), true);
+    const title = elements.find(el => el.tag === 'title').node.childNodes[0].value;
+    const description = elements.find(el => el.name === 'description').content;
+    const openSource = locale.lang === 'en' ? /open-source Rust/i : /开源 Rust/;
+    assert.match(title, openSource);
+    assert.match(description, openSource);
+    for (const term of ['Server', 'RTMP', 'RTSP', 'WebRTC', 'HLS', 'DASH', 'Studio', 'Client', 'Analyzer', 'yams-probe']) {
+      assert.ok(description.includes(term), locale.lang + ' description missing ' + term);
+    }
+    assert.equal(elements.find(el => el.property === 'og:title').content, title);
+    assert.equal(elements.find(el => el.name === 'twitter:title').content, title);
+    assert.equal(elements.find(el => el.property === 'og:description').content, description);
+    assert.equal(elements.find(el => el.name === 'twitter:description').content, description);
     assert.deepEqual(elements.filter(el => el.rel === 'canonical').map(el => el.href), [url]);
     assert.equal(elements.find(el => el.property === 'og:url').content, url);
     assert.deepEqual(Object.fromEntries(elements.filter(el => el.rel === 'alternate').map(el => [el.hreflang, el.href])),
@@ -202,6 +213,9 @@ test('both locales render complete, linked pages without JavaScript', () => {
       if (link.class?.split(' ').includes('launch')) assert.equal(new URL(link.href, url).href, origin + 'studio/');
     }
     const graph = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/)[1])['@graph'];
+    const page = graph.find(item => item['@type'] === 'WebPage');
+    assert.equal(page.name, title);
+    assert.equal(page.description, description);
     const project = graph.find(item => item['@type'] === 'SoftwareSourceCode');
     assert.equal(project.codeRepository, repository);
     assert.deepEqual(project.targetProduct.map(p => p.name), ['YAMS Client', 'yams-probe', 'YAMS Analyzer', 'YAMS Server']);
@@ -210,6 +224,24 @@ test('both locales render complete, linked pages without JavaScript', () => {
     const screenshot = elements.find(el => el.tag === 'img' && new URL(el.src, url).href === server.screenshot);
     assert.match(screenshot.alt, /YAMS Server/);
     assert.equal(elements.find(el => el.property === 'og:image:alt').content, screenshot.alt);
+  }
+});
+
+test('the Analyzer FAQ covers local recordings and live capture in both languages', () => {
+  for (const locale of locales) {
+    const elements = elementsOf(landingPage(template, locale, null));
+    const answer = elements.find(el => el.id === 'analyzer-inputs')?.node;
+    assert.ok(answer, locale.lang + ' missing Analyzer inputs');
+    const paragraphs = answer.childNodes.filter(n => n.tagName === 'p').map(n => n.childNodes[0].value);
+    const live = paragraphs.find(p => p.includes(locale.lang === 'en' ? 'Live capture' : '直播抓取'));
+    const local = paragraphs.filter(p => p !== live).join(' ');
+    for (const term of ['MOV', 'ProRes', 'MPEG-TS', 'MPEG-PS', 'MKV', 'WebM', 'Ogg', 'VVC', 'AV2', 'E-AC-3', 'PCAPNG', 'SDP']) {
+      assert.ok(local.includes(term), locale.lang + ' missing local input ' + term);
+    }
+    assert.match(local, locale.lang === 'en' ? /without playback/ : /不支持播放/);
+    for (const term of ['RTMP', 'RTSP', 'WHEP', 'HTTP-FLV', 'HTTP-fMP4', 'HTTP-TS', 'HLS', 'DASH', 'MoQ', 'SRT', 'RIST']) {
+      assert.ok(live?.includes(term), locale.lang + ' missing live input ' + term);
+    }
   }
 });
 

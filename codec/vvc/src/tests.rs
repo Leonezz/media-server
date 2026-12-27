@@ -19,7 +19,7 @@ const IDR: &[u8] = &[0x00, 0x39, 0xc1, 0xa6, 0x60];
 
 /// Every direct child consumes a distinct piece of the parent's logical
 /// range. Escape bytes can fall between children as well as inside a field.
-fn assert_coverage(tree: &SyntaxTree, bytes: usize) {
+pub(crate) fn assert_coverage(tree: &SyntaxTree, bytes: usize) {
     assert!(tree.diagnostics.is_empty(), "{:?}", tree.diagnostics);
     assert!(!tree.output_budget_exhausted);
     let root = tree.root().unwrap();
@@ -329,6 +329,21 @@ fn gci_and_physical_offsets_survive_emulation_prevention() {
         .constraints
         .as_ref()
         .unwrap();
+    let ptl = s.profile_tier_level.as_ref().unwrap();
+    let raw = ptl.encode_constraints().unwrap();
+    assert_eq!(
+        &raw[..],
+        wire_codec::ebsp::unescape_ebsp_to_rbsp(&input[6..21]).as_ref()
+    );
+    let mut reader = wire_codec::MsbBitReader::new(&raw);
+    let (frame, multilayer, decoded) =
+        VvcProfileTierLevel::decode_constraints(&mut reader).unwrap();
+    assert_eq!((frame, multilayer), (true, false));
+    assert_eq!(decoded.as_ref(), Some(gci));
+    assert_eq!(reader.position_bits(), raw.len() * 8);
+    let mut invalid = ptl.clone();
+    invalid.constraints.as_mut().unwrap().gci_reserved_bit = vec![true; 250];
+    assert!(invalid.encode_constraints().is_err());
     let extra = gci.additional.as_ref().unwrap();
     assert!(
         extra.gci_all_rap_pictures_constraint_flag
@@ -807,6 +822,10 @@ fn vtm_24_main10_annex_b_roundtrips_within_original_boundaries() {
     let ph = idr.nal.picture_header().unwrap();
     assert_eq!(pps.nal.parameter_set_id(), Some(ph.ph_pic_parameter_set_id));
     assert!(ph.ph_gdr_or_irap_pic_flag && !ph.ph_inter_slice_allowed_flag);
+    let au =
+        VvcAccessUnit::try_new(None, full.units().iter().map(|u| u.nal.clone()).collect()).unwrap();
+    assert!(au.is_random_access());
+    assert_eq!((au.config().width(), au.config().height()), (64, 64));
     assert_eq!(full.encode_to_bytes().unwrap(), data);
     for unit in full.units() {
         assert_eq!(roundtrip(&SAMPLE[unit.nal_range.clone()]), unit.nal);
