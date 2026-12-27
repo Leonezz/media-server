@@ -138,6 +138,8 @@ impl MediaFrame {
                                 })
                         }
                         VideoConfig::Av1(c) => size_of_val(c.as_ref()) + c.av1c.config_obus.len(),
+                        VideoConfig::Vvc(c) => size_of_val(c.as_ref()) + c.retained_heap_bytes(),
+                        VideoConfig::Av2(c) => size_of_val(c.as_ref()) + c.retained_heap_bytes(),
                         VideoConfig::Vp8(_) | VideoConfig::Vp9(_) => 0,
                     }
             }
@@ -180,6 +182,14 @@ impl MediaFrame {
                     })
             }
             Self::Audio { payload, .. } => payload.len(),
+            Self::Video {
+                payload: VideoFrameUnit::Vvc { unit },
+                ..
+            } => size_of_val(unit.as_ref()) + unit.retained_heap_bytes(),
+            Self::Video {
+                payload: VideoFrameUnit::Av2 { unit },
+                ..
+            } => size_of_val(unit.as_ref()) + unit.retained_heap_bytes(),
             Self::Video { payload, .. } => {
                 payload.bytes_cnt(0)
                     + match payload {
@@ -354,12 +364,23 @@ impl MediaFrame {
 
     #[inline]
     pub fn is_video_key_frame(&self) -> bool {
-        match self {
-            MediaFrame::Video {
-                frame_info,
-                payload: _,
-            } => frame_info.frame_type == FrameType::KeyFrame,
-            _ => false,
+        let Self::Video {
+            frame_info,
+            payload,
+        } = self
+        else {
+            return false;
+        };
+        if frame_info.frame_type != FrameType::KeyFrame {
+            return false;
+        }
+        // A sync flag cannot turn a dependent picture into a replay boundary.
+        match (frame_info.codec_id, payload) {
+            (VideoCodecCommon::VVC | VideoCodecCommon::AV2, _)
+            | (_, VideoFrameUnit::Vvc { .. } | VideoFrameUnit::Av2 { .. }) => {
+                payload.codec_id() == frame_info.codec_id && payload.is_random_access()
+            }
+            _ => true,
         }
     }
 
@@ -491,6 +512,75 @@ mod retained_tests {
     use super::*;
     use codec_common::audio::OpusConfig;
     use codec_opus::head::OpusChannelMapping;
+
+    #[test]
+    fn assembled_video_charges_saved_parameters_and_checks_replay_boundaries() {
+        use codec_common::{MediaFrameTimestamp, video::reader::parse_to_nal_units};
+        use codec_vvc::{VvcAccessUnitAssembler, VvcAnnexB};
+        use wire_codec::WireDecode;
+
+        let sample = |payload: VideoFrameUnit| MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                payload.codec_id(),
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(0),
+            ),
+            payload,
+        };
+        let check = |payload: VideoFrameUnit, config: VideoConfig, charge: usize| {
+            let bytes = payload.bytes_cnt(0);
+            let mut frame = sample(payload);
+            assert!(frame.is_video_key_frame());
+            assert!(frame.retained_bytes() > size_of::<MediaFrame>() + bytes);
+            let MediaFrame::Video { frame_info, .. } = &mut frame else {
+                unreachable!()
+            };
+            frame_info.codec_id = VideoCodecCommon::AVC;
+            assert!(!frame.is_video_key_frame());
+            let init = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(config),
+                layer_id: None,
+            };
+            assert!(charge > 0);
+            assert_eq!(
+                init.retained_bytes(),
+                size_of::<MediaFrame>() + size_of::<VideoConfig>() + charge
+            );
+        };
+
+        let data = include_bytes!("../../analyzer/inputs/tests/svt-av2.ivf");
+        let av2 = parse_to_nal_units(&data[44..286], VideoCodecCommon::AV2, None).unwrap();
+        let VideoFrameUnit::Av2 { unit } = &av2 else {
+            unreachable!()
+        };
+        let cfg = unit.config().unwrap().clone();
+        let charge = size_of_val(&cfg) + cfg.retained_heap_bytes();
+        check(av2, cfg.into(), charge);
+
+        let raw = Bytes::from_static(include_bytes!("../../analyzer/inputs/tests/vtm.vvc"));
+        let stream = VvcAnnexB::decode_exact(raw).unwrap();
+        let mut assembler = VvcAccessUnitAssembler::default();
+        let mut pictures = stream
+            .units()
+            .iter()
+            .filter_map(|u| assembler.push(u.nal.clone(), ()).unwrap());
+        let first = pictures.next().unwrap();
+        let cfg = first.config().clone();
+        let charge = size_of_val(&cfg) + cfg.retained_heap_bytes();
+        check(
+            VideoFrameUnit::Vvc {
+                unit: Box::new(first),
+            },
+            cfg.into(),
+            charge,
+        );
+        let trail = sample(VideoFrameUnit::Vvc {
+            unit: Box::new(pictures.next().unwrap()),
+        });
+        assert!(!trail.is_video_key_frame());
+        assert!(!trail.coded_video_timing().unwrap().keyframe);
+    }
 
     #[test]
     fn aac_structured_audio_charges_symbol_names_in_addition_to_the_asc() {

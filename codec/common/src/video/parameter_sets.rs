@@ -61,6 +61,9 @@ impl VideoConfig {
         match self {
             VideoConfig::H264(c) => c.validate_parameter_sets(),
             VideoConfig::Hevc(c) => c.validate_parameter_sets(),
+            // These immutable snapshots can only be obtained by resolving
+            // references through the codec's assembler.
+            VideoConfig::Vvc(_) | VideoConfig::Av2(_) => Ok(()),
             VideoConfig::Av1(c) => {
                 let embedded = super::Av1VideoConfig::parse_header(&c.av1c)?;
                 if let Some(parsed) = &c.sequence_header {

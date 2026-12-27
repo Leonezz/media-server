@@ -15,3 +15,5 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 codec-aac = { workspace = true }
+codec-vvc = { workspace = true }
+wire-codec = { workspace = true }

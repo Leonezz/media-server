@@ -7,6 +7,7 @@ use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
     seq::{Av1Profile, Av1SequenceHeader, inspect_av1_sample},
 };
+use codec_av2::assembly::{Av2FrameConfig, Av2TemporalUnit};
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu_type::NALUType,
 };
@@ -23,6 +24,7 @@ use codec_vp9::{
     config::{inspect_vp9_sample, vpcc_from_vp9_intra_info},
     header::{Vp9IntraFrameInfo, Vp9Profile},
 };
+use codec_vvc::{VvcAccessUnit, VvcConfig};
 use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireEncode};
 
@@ -245,7 +247,9 @@ impl Av1VideoConfig {
 pub enum VideoConfig {
     H264(Box<H264VideoConfig>),
     Hevc(Box<HevcVideoConfig>),
+    Vvc(Box<VvcConfig>),
     Av1(Box<Av1VideoConfig>),
+    Av2(Box<Av2FrameConfig>),
     Vp8(Vp8VideoConfig),
     Vp9(Vp9VideoConfig),
 }
@@ -273,6 +277,8 @@ impl VideoConfig {
                     && same_avc_bits(&a.sps_ext, &b.sps_ext)
             }
             (Self::Hevc(a), Self::Hevc(b)) => a == b,
+            (Self::Vvc(a), Self::Vvc(b)) => a == b,
+            (Self::Av2(a), Self::Av2(b)) => a.same_decoder_config(b),
             (Self::Vp8(a), Self::Vp8(b)) => a == b,
             (Self::Vp9(a), Self::Vp9(b)) => a == b,
             (Self::Av1(a), Self::Av1(b)) => a == b,
@@ -291,6 +297,9 @@ impl VideoConfig {
                 .sps
                 .as_ref()
                 .map(|sps| (sps.cropped_width(), sps.cropped_height())),
+            Self::Vvc(cfg) => Some((cfg.width(), cfg.height())),
+            // Sequence maxima can differ from every displayed picture.
+            Self::Av2(_) => None,
             Self::Av1(cfg) => cfg.width.zip(cfg.height).or_else(|| {
                 cfg.sequence_header
                     .as_ref()
@@ -311,7 +320,8 @@ impl VideoConfig {
     }
 
     /// Return the length-prefixed NALU size field byte width (`1`, `2`, or `4`) for NALU-based
-    /// codecs (H.264 / HEVC), or `None` for frame-based codecs (VP8 / VP9 / AV1).
+    /// codecs with a supported length declaration. An elementary VVC
+    /// configuration carries no container-specific length field.
     pub fn nalu_length_size(&self) -> Option<u8> {
         match self {
             Self::H264(cfg) => cfg
@@ -319,7 +329,7 @@ impl VideoConfig {
                 .as_ref()
                 .and_then(|rec| rec.length_size_minus_one.checked_add(1)),
             Self::Hevc(cfg) => cfg.hvcc.as_ref().map(|rec| rec.length_size.byte_len()),
-            Self::Av1(_) | Self::Vp8(_) | Self::Vp9(_) => None,
+            Self::Vvc(_) | Self::Av1(_) | Self::Av2(_) | Self::Vp8(_) | Self::Vp9(_) => None,
         }
     }
 }
@@ -364,6 +374,18 @@ impl From<HevcVideoConfig> for VideoConfig {
     }
 }
 
+impl From<VvcConfig> for VideoConfig {
+    fn from(value: VvcConfig) -> Self {
+        Self::Vvc(Box::new(value))
+    }
+}
+
+impl From<Av2FrameConfig> for VideoConfig {
+    fn from(value: Av2FrameConfig) -> Self {
+        Self::Av2(Box::new(value))
+    }
+}
+
 impl From<Av1VideoConfig> for VideoConfig {
     fn from(value: Av1VideoConfig) -> Self {
         Self::Av1(Box::new(value))
@@ -395,7 +417,9 @@ impl From<&VideoConfig> for VideoCodecCommon {
         match value {
             VideoConfig::H264(_) => VideoCodecCommon::AVC,
             VideoConfig::Hevc(_) => VideoCodecCommon::HEVC,
+            VideoConfig::Vvc(_) => VideoCodecCommon::VVC,
             VideoConfig::Av1(_) => VideoCodecCommon::AV1,
+            VideoConfig::Av2(_) => VideoCodecCommon::AV2,
             VideoConfig::Vp8(_) => VideoCodecCommon::VP8,
             VideoConfig::Vp9(_) => VideoCodecCommon::VP9,
         }
@@ -409,6 +433,14 @@ pub enum VideoFrameUnit {
     },
     Hevc {
         nal_units: Vec<codec_hevc::nalu::HevcNalUnit>,
+    },
+    /// An assembled picture with its active parameter sets.
+    Vvc {
+        unit: Box<VvcAccessUnit<()>>,
+    },
+    /// A temporal unit may carry several coded frames for one output time.
+    Av2 {
+        unit: Box<Av2TemporalUnit>,
     },
     Av1 {
         frame: Bytes,
@@ -427,6 +459,8 @@ impl VideoFrameUnit {
         match self {
             Self::H264 { .. } => VideoCodecCommon::AVC,
             Self::Hevc { .. } => VideoCodecCommon::HEVC,
+            Self::Vvc { .. } => VideoCodecCommon::VVC,
+            Self::Av2 { .. } => VideoCodecCommon::AV2,
             Self::Av1 { .. } => VideoCodecCommon::AV1,
             Self::Vp8 { .. } => VideoCodecCommon::VP8,
             Self::Vp9 { .. } => VideoCodecCommon::VP9,
@@ -437,6 +471,8 @@ impl VideoFrameUnit {
         match self {
             Self::H264 { nal_units } => nal_units.len(),
             Self::Hevc { nal_units } => nal_units.len(),
+            Self::Vvc { unit } => unit.units().len(),
+            Self::Av2 { unit } => unit.obus().len(),
             Self::Av1 { .. } | Self::Vp8 { .. } | Self::Vp9 { .. } => 1,
         }
     }
@@ -455,6 +491,20 @@ impl VideoFrameUnit {
                 .sum::<usize>()
                 .checked_add(nal_units.len().checked_mul(delimiter_size).unwrap())
                 .unwrap(),
+            Self::Vvc { unit } => {
+                unit.units()
+                    .iter()
+                    .enumerate()
+                    .fold(0usize, |size, (index, (nal, ()))| {
+                        let zero = delimiter_size
+                            == codec_vvc::VvcAnnexB::START_CODE_WITH_ZERO_BYTE_LEN - 1
+                            && nal.header().nal_unit_type.requires_zero_byte(index == 0);
+                        size.saturating_add(delimiter_size)
+                            .saturating_add(usize::from(zero))
+                            .saturating_add(nal.encoded_len())
+                    })
+            }
+            Self::Av2 { unit } => unit.encoded_len(),
             Self::Av1 { frame } | Self::Vp8 { frame } | Self::Vp9 { frame } => frame.len(),
         }
     }
@@ -469,6 +519,8 @@ impl VideoFrameUnit {
             Self::Hevc { nal_units } => {
                 HevcAccessUnitHeaders::from_nalus(nal_units).is_random_access(declared_sync)
             }
+            Self::Vvc { unit } => unit.is_random_access(),
+            Self::Av2 { unit } => unit.is_closed_random_access(),
             _ if declared_sync => true,
             Self::H264 { nal_units } => nal_units
                 .iter()
@@ -494,6 +546,90 @@ mod tests {
     use wire_codec::WireDecode;
 
     use super::*;
+
+    #[test]
+    fn vvc_sample_round_trips_only_one_assembled_picture() {
+        use tokio_util::bytes::BytesMut;
+        use wire_codec::{ByteWriter, NaluPackaging, WireEncodeWith};
+        let source =
+            Bytes::from_static(include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc"));
+        let stream = codec_vvc::VvcAnnexB::decode_exact(source.clone()).unwrap();
+        let first = source.slice(..stream.units()[7].packet.start);
+        let annex_b = NaluPackaging::AnnexB {
+            four_byte_start_code: false,
+        };
+        let parse = |bytes, packaging| {
+            reader::parse_nal_units_zero_copy(bytes, VideoCodecCommon::VVC, packaging)
+        };
+        let picture = parse(first, annex_b).unwrap();
+        let VideoFrameUnit::Vvc { unit } = &picture else {
+            panic!()
+        };
+        assert!(picture.is_random_access());
+        assert_eq!(picture.units_cnt(), 7);
+        let cfg = VideoConfig::from(unit.config().clone());
+        assert_eq!(cfg.dimensions(), Some((128, 96)));
+        assert_eq!(cfg.nalu_length_size(), None);
+        assert_eq!(VideoCodecCommon::from(&cfg), VideoCodecCommon::VVC);
+        assert!(parse(source, annex_b).is_err());
+        for format in [
+            annex_b,
+            NaluPackaging::AnnexB {
+                four_byte_start_code: true,
+            },
+            NaluPackaging::LengthPrefixed { len_bytes: 2 },
+            NaluPackaging::LengthPrefixed { len_bytes: 4 },
+        ] {
+            let bytes = picture.encode_with_to_bytes(format).unwrap();
+            assert_eq!(bytes.len(), picture.encoded_size_hint_with(&format));
+            let VideoFrameUnit::Vvc { unit: read } = parse(bytes, format).unwrap() else {
+                panic!()
+            };
+            assert_eq!(read.units(), unit.units());
+            assert!(cfg.same_decoder_config(&VideoConfig::from(read.config().clone())));
+        }
+        let mut prefix = BytesMut::from(&b"prefix"[..]);
+        assert!(
+            picture
+                .encode_with(
+                    &mut ByteWriter::new(&mut prefix),
+                    NaluPackaging::LengthPrefixed { len_bytes: 3 }
+                )
+                .is_err()
+        );
+        assert_eq!(prefix.as_ref(), b"prefix");
+    }
+
+    #[test]
+    fn av2_sample_counts_and_replays_the_original_length_fields() {
+        use wire_codec::NaluPackaging;
+        let data = Bytes::from_static(include_bytes!(
+            "../../../../analyzer/inputs/tests/svt-av2.ivf"
+        ));
+        let parse = |bytes| {
+            reader::parse_nal_units_zero_copy(
+                bytes,
+                VideoCodecCommon::AV2,
+                NaluPackaging::AnnexB {
+                    four_byte_start_code: false,
+                },
+            )
+        };
+        let first = data.slice(44..286);
+        let picture = parse(first.clone()).unwrap();
+        let VideoFrameUnit::Av2 { unit } = &picture else {
+            panic!()
+        };
+        assert_eq!(picture.units_cnt(), 3);
+        assert_eq!(picture.bytes_cnt(4), first.len());
+        assert_eq!(picture.encode_to_bytes().unwrap(), first);
+        let cfg = VideoConfig::from(unit.config().unwrap().clone());
+        assert_eq!(VideoCodecCommon::from(&cfg), VideoCodecCommon::AV2);
+        assert_eq!(cfg.dimensions(), None);
+        assert!(cfg.same_decoder_config(&cfg.clone()));
+        assert!(parse([first.as_ref(), first.as_ref()].concat().into()).is_err());
+        assert!(parse(data.slice(298..551)).is_err());
+    }
 
     #[test]
     fn layered_hvcc_keeps_the_wire_arrays_and_only_installs_layer_zero() {
