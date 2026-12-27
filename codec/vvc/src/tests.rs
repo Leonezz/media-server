@@ -434,10 +434,10 @@ fn operating_point_capabilities_and_sei_are_bounded() {
     };
     assert_eq!(d.dci_reserved_zero_4bits, 1);
     assert_eq!(d.profile_tier_levels[0].general_level_idc, 0x23);
-    assert_eq!(
+    assert!(matches!(
         roundtrip(&[0, 0xb9, 42, 1, 7, 0x80]).syntax(),
-        &VvcSyntax::Sei
-    );
+        VvcSyntax::Sei(sei) if sei.messages.len() == 1 && sei.messages[0].header.kind == 42
+    ));
     assert!(VvcNalUnit::decode_exact(&[0, 0xc1, 42, 5, 7, 0x80][..]).is_err());
 }
 
@@ -451,7 +451,6 @@ fn sei_payload_type_uses_the_vvc_nal_type_and_preserves_reserved_messages() {
         (0xc1, 0, "reserved_message"),
         (0xc1, 1, "reserved_message"),
         (0xb9, 132, "reserved_message"),
-        (0xc1, 132, "decoded_picture_hash"),
         (0xb9, 1, "pic_timing"),
     ] {
         let bytes = Bytes::from(vec![0, 0, 0, 1, 0, header, kind, 1, 0x80, 0x80]);
@@ -484,7 +483,22 @@ fn prefix_sei_inspects_hdr_and_registered_user_data_with_vvc_sources() {
         0, 0x10, 0, 144, 4, 3, 0xe8, 1, 0x90, 4, 1, 0x22, 0x80,
     ];
     let nal = roundtrip(raw);
-    assert_eq!(nal.syntax(), &VvcSyntax::Sei);
+    let VvcSyntax::Sei(sei) = nal.syntax() else {
+        panic!()
+    };
+    assert_eq!(sei.messages.len(), 3);
+    assert!(matches!(
+        sei.messages[0].data,
+        codec_h26x::SeiData::MasteringDisplay(_)
+    ));
+    assert!(matches!(
+        sei.messages[1].data,
+        codec_h26x::SeiData::ContentLight(_)
+    ));
+    assert!(matches!(
+        sei.messages[2].data,
+        codec_h26x::SeiData::Registered(_)
+    ));
     let tree = VvcNalUnit::inspect_slice(raw).tree;
     for (field, value, clause) in [
         ("display_primaries[2].display_primaries_y", 6, "8.9.1"),

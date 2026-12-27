@@ -6,10 +6,18 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+decode = ["dep:oxideav-h266"]
+
 [dependencies]
+oxideav-h266 = { workspace = true, optional = true }
 bytes = { workspace = true }
 codec-h26x = { workspace = true }
 media-standards = { workspace = true }
 thiserror = { workspace = true }
 wire-codec = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+sha2.workspace = true

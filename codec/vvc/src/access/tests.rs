@@ -11,6 +11,7 @@ use wire_codec::{
 const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
 
 mod headers;
+mod inspection;
 mod sequence;
 mod video;
 

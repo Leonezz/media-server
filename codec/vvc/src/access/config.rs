@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     VvcApsType, VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit,
-    VvcNaluType, VvcProfileTierLevel, VvcSyntax,
+    VvcNaluHeader, VvcNaluType, VvcProfileTierLevel, VvcSyntax,
 };
 use wire_codec::{ByteReader, WireCodecError, WireInspect, WireInspectWith};
 
@@ -32,6 +32,9 @@ fn profile_bytes(ptl: &VvcProfileTierLevel) -> usize {
 pub(super) fn nal_bytes(nal: &VvcNalUnit) -> usize {
     nal.payload().len()
         + match nal.syntax() {
+            VvcSyntax::Sei(messages) => {
+                size_of_val(messages.as_ref()) + messages.retained_heap_bytes()
+            }
             VvcSyntax::Sps(s) => s
                 .profile_tier_level
                 .as_deref()
@@ -282,6 +285,37 @@ impl VvcConfig {
         self.vps() == other.vps() && self.sps() == other.sps() && self.pps() == other.pps()
     }
 
+    /// Maximum combined encoded size of selected parameter sets, including
+    /// NAL headers. Enforce this budget while collecting fragmented records.
+    pub const MAX_PARAMETER_BYTES: usize = MAX_PARAMETER_BYTES;
+
+    /// Restore a single active snapshot. Unlike an assembler's history this
+    /// must contain exactly the selected VPS (if any), SPS, PPS and APS slots.
+    pub fn try_from_active_parameter_sets<'a>(
+        nals: impl IntoIterator<Item = &'a VvcNalUnit>,
+    ) -> VvcCodecResult<Self> {
+        let mut sets = ParameterSets::default();
+        let mut pps = None;
+        for nal in nals {
+            let slot = Slot::of(nal)?;
+            if sets.slots.iter().any(|(other, _)| *other == slot) {
+                return Err(VvcCodecError::picture("duplicate active parameter slot"));
+            }
+            if let Slot::Pps(id) = slot {
+                pps = Some(id);
+            }
+            sets.insert(nal)?;
+        }
+        let active =
+            sets.activate(pps.ok_or_else(|| VvcCodecError::picture("active PPS missing"))?)?;
+        if sets.slots.len() != 2 + usize::from(active.vps().is_some()) + active.aps().len() {
+            return Err(VvcCodecError::picture(
+                "unrelated parameter set in active snapshot",
+            ));
+        }
+        Ok(active)
+    }
+
     pub fn try_new(
         vps: Option<VvcNalUnit>,
         sps: VvcNalUnit,
@@ -415,6 +449,28 @@ impl VvcConfig {
     /// Visible height in luma samples after conformance cropping.
     pub fn height(&self) -> u32 {
         self.0.height
+    }
+
+    /// §§7.4.2.2 and 7.4.3.8. A standalone PH has the temporal ID of its
+    /// picture. The single layer admitted by this configuration is independent.
+    pub(super) fn validate_picture_nal(&self, header: VvcNaluHeader) -> VvcCodecResult<()> {
+        if header.nuh_layer_id != self.layer_id() {
+            return Err(VvcCodecError::unsupported(
+                "picture and parameter sets in different layers",
+            ));
+        }
+        let tid = header.temporal_id();
+        if header.nal_unit_type == VvcNaluType::StsaNut && tid == 0 {
+            return Err(VvcCodecError::picture("STSA in the base temporal sublayer"));
+        }
+        if tid > self.sequence().prefix.sps_max_sublayers_minus1
+            || tid < self.pps().header().temporal_id()
+        {
+            return Err(VvcCodecError::picture(
+                "picture temporal ID disagrees with configuration",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn require_aps(

@@ -1,7 +1,10 @@
 //! H.266 Annex B.2. Input is a bounded byte stream starting at an AU
 //! boundary. The independent NAL grammar remains available for excerpts.
 
-use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType};
+use crate::{
+    VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType,
+    access::{VvcInspectedNal, VvcNalContext},
+};
 use bytes::{Buf, Bytes};
 use std::ops::Range;
 use wire_codec::nalu::{find_annexb_nalu_ranges, has_annexb_prefix};
@@ -124,11 +127,88 @@ impl WireInspectWith<Boundaries<'_>> for VvcAnnexB {
 
     fn decode_wire_with<C: ByteCursor>(
         c: &mut C,
+        boundaries: Boundaries<'_>,
+    ) -> VvcCodecResult<Self> {
+        let (leading_zero_8bits, units) =
+            Self::read_stream(c, boundaries, |sub, _, packet, nal_range| {
+                let nal = VvcNalUnit::decode_wire(sub)?;
+                Ok((
+                    nal.header().nal_unit_type,
+                    VvcAnnexBUnit {
+                        packet,
+                        nal_range,
+                        nal,
+                    },
+                ))
+            })?;
+        Ok(Self {
+            leading_zero_8bits,
+            units,
+        })
+    }
+}
+
+/// Contextual counterpart of `VvcAnnexB`. The resolver receives physical
+/// packet indices and NAL ranges, excluding start codes and padding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VvcInspectedAnnexB {
+    pub units: Vec<VvcInspectedNal>,
+}
+
+struct Inspection<'a, 'b, 'ctx> {
+    bounds: Boundaries<'a>,
+    resolve: &'b mut dyn FnMut(usize, Range<usize>) -> VvcNalContext<'ctx>,
+}
+
+impl VvcInspectedAnnexB {
+    pub fn inspect_fragment<'ctx>(
+        data: Bytes,
+        first_in_stream: bool,
+        mut resolve: impl FnMut(usize, Range<usize>) -> VvcNalContext<'ctx>,
+    ) -> InspectReport<Self, VvcCodecError> {
+        Self::inspect_bytes_with(
+            data.clone(),
+            Inspection {
+                bounds: Boundaries {
+                    data: &data,
+                    first_in_stream,
+                },
+                resolve: &mut resolve,
+            },
+        )
+    }
+}
+
+impl WireInspectWith<Inspection<'_, '_, '_>> for VvcInspectedAnnexB {
+    type Error = VvcCodecError;
+    const SCHEMA: &'static StructSchema = &VvcAnnexB::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        c: &mut C,
+        ctx: Inspection<'_, '_, '_>,
+    ) -> VvcCodecResult<Self> {
+        let (_, units) = VvcAnnexB::read_stream(c, ctx.bounds, |sub, index, _, range| {
+            let nal = VvcInspectedNal::decode_wire_with(sub, (ctx.resolve)(index, range))?;
+            Ok((nal.header.nal_unit_type, nal))
+        })?;
+        Ok(Self { units })
+    }
+}
+
+impl VvcAnnexB {
+    fn read_stream<C: ByteCursor, T>(
+        c: &mut C,
         Boundaries {
             data,
             first_in_stream,
         }: Boundaries<'_>,
-    ) -> VvcCodecResult<Self> {
+        mut parse: impl FnMut(
+            &mut C::Sub,
+            usize,
+            Range<usize>,
+            Range<usize>,
+        ) -> VvcCodecResult<(VvcNaluType, T)>,
+    ) -> VvcCodecResult<(usize, Vec<T>)> {
         if data.len() > MAX_RECORD_BYTES {
             return Err(WireCodecError::LengthOverflow {
                 value: data.len(),
@@ -193,18 +273,15 @@ impl WireInspectWith<Boundaries<'_>> for VvcAnnexB {
                         reason: "empty NAL unit",
                     });
                 }
-                let nal = c
-                    .sub_bytes(f.nal, nal_range.len(), VvcNalUnit::decode_wire)
+                let (kind, nal) = c
+                    .sub_bytes(f.nal, nal_range.len(), |sub| {
+                        parse(sub, index, packet.clone(), nal_range.clone())
+                    })
                     .ctx(VvcCodecError::StreamNal, |e| {
                         frame!("vvc.decode_nal", index, offset = nal_range.start)
                             .with_reason(e.diagnostic())
                     })?;
-                if !has_zero_byte
-                    && nal
-                        .header()
-                        .nal_unit_type
-                        .requires_zero_byte(first_in_stream && index == 0)
-                {
+                if !has_zero_byte && kind.requires_zero_byte(first_in_stream && index == 0) {
                     return Err(c.field_error(
                         f.start_code_prefix_one_3bytes,
                         VvcCodecError::AnnexB {
@@ -219,16 +296,9 @@ impl WireInspectWith<Boundaries<'_>> for VvcAnnexB {
                 }
                 Ok(nal)
             })?;
-            units.push(VvcAnnexBUnit {
-                packet,
-                nal_range,
-                nal,
-            });
+            units.push(nal);
         }
-        Ok(Self {
-            leading_zero_8bits,
-            units,
-        })
+        Ok((leading_zero_8bits, units))
     }
 }
 

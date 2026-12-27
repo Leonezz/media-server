@@ -18,6 +18,10 @@ use wire_codec::{
     unparsed_rbsp_bits,
     doc = "Unparsed syntax following the context-free prefix, including trailing bits."
 )]
+#[wire_computed(
+    missing_context,
+    doc = "The prerequisite for parsing beyond this NAL prefix is unavailable."
+)]
 #[wire_scope(rbsp, doc = "RBSP syntax after removing emulation prevention bytes.")]
 #[wire_opaque(
     discarded_payload,
@@ -161,6 +165,13 @@ impl VvcNalUnit {
                 return Err(WireCodecError::InvalidData("no VVC RBSP grammar for NAL type").into());
             }
         };
+        Self::finish_prefix(b, prefix)
+    }
+
+    pub(crate) fn finish_prefix(
+        b: &mut impl RbspBitCursor,
+        prefix: VvcSyntax,
+    ) -> VvcCodecResult<(VvcSyntax, u32)> {
         // §7.4.2.1: even an opaque suffix needs a logical one. An escape
         // protecting a final cabac_zero_word cannot supply the stop bit.
         let has_stop = b.has_rbsp_stop_bit();
@@ -173,13 +184,24 @@ impl VvcNalUnit {
     }
 
     fn read_payload<C: ByteCursor>(c: &mut C, header: VvcNaluHeader) -> VvcCodecResult<Self> {
+        let (payload, (syntax, unparsed_rbsp_bits)) =
+            Self::bounded_payload(c, |sub| Self::payload_syntax(sub, header))?;
+        Ok(Self {
+            header,
+            payload,
+            syntax,
+            unparsed_rbsp_bits,
+        })
+    }
+
+    pub(crate) fn bounded_payload<C: ByteCursor, T>(
+        c: &mut C,
+        parse: impl FnOnce(&mut C::Sub) -> VvcCodecResult<T>,
+    ) -> VvcCodecResult<(Bytes, T)> {
         // Enforce the shared H.26x byte budget before coalescing a
         // segmented EBSP into a contiguous buffer.
         codec_h26x::check_ebsp_len(c.remaining())?;
-        let (payload, (syntax, unparsed_rbsp_bits)) =
-            c.sub_bytes_with_raw(Self::F.payload, c.remaining(), |sub| {
-                Self::payload_syntax(sub, header)
-            })?;
+        let (payload, value) = c.sub_bytes_with_raw(Self::F.payload, c.remaining(), parse)?;
         // §7.4.2.1 constrains the original NAL bytes, independently of which
         // prefix was parsed. A terminal 00 00 03 can protect a cabac_zero_word.
         if let Some(offset) = wire_codec::ebsp::invalid_nal_ebsp_byte(&payload) {
@@ -190,15 +212,10 @@ impl VvcNalUnit {
                 },
             ));
         }
-        Ok(Self {
-            header,
-            payload,
-            syntax,
-            unparsed_rbsp_bits,
-        })
+        Ok((payload, value))
     }
 
-    fn payload_syntax<C: ByteCursor>(
+    pub(crate) fn payload_syntax<C: ByteCursor>(
         c: &mut C,
         header: VvcNaluHeader,
     ) -> VvcCodecResult<(VvcSyntax, u32)> {
@@ -240,8 +257,8 @@ impl VvcNalUnit {
                 } else {
                     codec_h26x::VvcSei::Suffix
                 };
-                placement.read(c, f.payload)?;
-                Ok((VvcSyntax::Sei, 0))
+                let messages = placement.read(c, f.payload)?;
+                Ok((VvcSyntax::Sei(messages.into()), 0))
             }
             t if t.is_unspecified() => {
                 c.remaining_bytes(f.unspecified_payload);

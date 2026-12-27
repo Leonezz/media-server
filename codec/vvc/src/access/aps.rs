@@ -50,6 +50,13 @@ impl WireInspect for VvcAdaptationParameters {
 impl VvcAdaptationParameters {
     fn decode(b: &mut impl RbspByteCursor) -> VvcCodecResult<Self> {
         let prefix = b.scope(VvcApsPrefix::SCHEMA.root, VvcApsPrefix::decode)?;
+        Self::decode_tail(b, prefix)
+    }
+
+    pub(super) fn decode_tail(
+        b: &mut impl RbspByteCursor,
+        prefix: VvcApsPrefix,
+    ) -> VvcCodecResult<Self> {
         let chroma = prefix.aps_chroma_present_flag;
         let data = match prefix.aps_params_type {
             VvcApsType::Alf => VvcApsData::Alf(Box::new(

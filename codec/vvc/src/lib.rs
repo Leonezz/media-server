@@ -2,13 +2,15 @@
 //!
 //! A single NAL exposes only its context-free syntax. The bounded
 //! [`VvcAccessUnitAssembler`] resolves parameter-set dependencies and validates
-//! complete single-layer pictures. It does not decode CABAC or reconstruct pixels.
+//! complete single-layer pictures. The optional `decode` feature reconstructs
+//! these pictures separately from the output-order model.
 
 pub mod access;
 pub use access::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcConfig, VvcRandomAccess,
     VvcSuffixHistory,
 };
+pub mod decode;
 mod errors;
 pub mod nalu;
 pub mod output;

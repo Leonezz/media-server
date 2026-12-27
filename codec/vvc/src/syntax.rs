@@ -25,7 +25,7 @@ pub enum VvcSyntax {
     EndOfSequence,
     EndOfBitstream,
     Filler { bytes: usize },
-    Sei,
+    Sei(std::sync::Arc<codec_h26x::VvcSeiMessages>),
     Discarded,
     Unspecified,
 }

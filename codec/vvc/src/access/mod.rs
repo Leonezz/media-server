@@ -7,6 +7,8 @@ pub use assembler::{
 };
 mod picture;
 pub use picture::{VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType};
+mod inspection;
+pub use inspection::{VvcInspectedNal, VvcInspectedSyntax, VvcMissingContext, VvcNalContext};
 mod config;
 pub use config::VvcConfig;
 mod geometry;

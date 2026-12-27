@@ -633,9 +633,6 @@ impl<T> VvcAccessUnitAssembler<T> {
     fn append_slice(&mut self, nal: &VvcNalUnit) -> VvcCodecResult<()> {
         let h = nal.header();
         let kind = h.nal_unit_type;
-        if kind == VvcNaluType::StsaNut && h.temporal_id() == 0 {
-            return Err(VvcCodecError::picture("STSA in the base temporal sublayer"));
-        }
         let standalone = self.standalone.map(|i| &self.units[i].0);
         let (config, ph) = if let Some(pic) = &self.picture {
             if pic.header.nuh_layer_id != h.nuh_layer_id
@@ -646,6 +643,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             {
                 return Err(VvcCodecError::picture("unexpected continuation slice"));
             }
+            pic.config.validate_picture_nal(h)?;
             (pic.config.clone(), None)
         } else {
             if standalone.is_some() && nal.picture_header().is_some() {
@@ -659,18 +657,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .ok_or_else(|| VvcCodecError::picture("first slice has no PH"))?;
             let config = self.sets.activate(prefix.ph_pic_parameter_set_id)?;
             let mixed = config.picture().prefix.pps_mixed_nalu_types_in_pic_flag;
-            if h.nuh_layer_id != config.layer_id() {
-                return Err(VvcCodecError::unsupported(
-                    "picture and parameter sets in different layers",
-                ));
-            }
-            if h.temporal_id() > config.sequence().prefix.sps_max_sublayers_minus1
-                || h.temporal_id() < config.pps().header().temporal_id()
-            {
-                return Err(VvcCodecError::picture(
-                    "slice temporal ID disagrees with configuration",
-                ));
-            }
+            config.validate_picture_nal(h)?;
             for (n, _) in &self.units {
                 Self::validate_non_vcl(n, h, mixed)?;
             }
