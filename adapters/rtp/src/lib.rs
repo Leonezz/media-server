@@ -6,6 +6,8 @@ pub mod sdp;
 
 pub use engine::{RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine};
 
+use std::borrow::Cow;
+
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
@@ -21,18 +23,40 @@ use rtp_formats::packet::{
         RtpPacketizerAudioItem, RtpPacketizerItem, RtpPacketizerVideoItem,
         RtpTrivialPacketizerAACItem, RtpTrivialPacketizerAv1Item, RtpTrivialPacketizerH264Item,
         RtpTrivialPacketizerHevcItem, RtpTrivialPacketizerOpusItem, RtpTrivialPacketizerVp8Item,
-        RtpTrivialPacketizerVp9Item,
+        RtpTrivialPacketizerVp9Item, RtpTrivialPacketizerVvcItem,
     },
     sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem},
 };
+use rtp_formats::{errors::RtpError, payload_types::RtpVideoCodec};
 use wire_codec::{WireDecode, WireEncode};
 use yams_diagnostics::ResultExt;
+
+/// Both the publication probe and later samples must agree with the actual payload.
+pub fn video_payload_codec(
+    declared: VideoCodecCommon,
+    payload: &VideoFrameUnit,
+) -> Result<RtpVideoCodec, RtpError> {
+    let codec = RtpVideoCodec::try_from(declared)?;
+    if codec != RtpVideoCodec::try_from(payload.codec_id())? {
+        return Err(RtpError::WrongPacketizer {
+            expected: codec.as_sdp_name(),
+        });
+    }
+    Ok(codec)
+}
 
 pub fn media_frame_to_rtp_packetizer_item(
     frame: MediaFrame,
 ) -> errors::RtpAdapterResult<Option<RtpPacketizerItem>> {
-    if let MediaFrame::VideoConfig { config, .. } = &frame {
-        config.validate_parameter_sets()?;
+    match &frame {
+        MediaFrame::VideoConfig { config, .. } => config.validate_parameter_sets()?,
+        MediaFrame::Video {
+            frame_info,
+            payload,
+        } => {
+            video_payload_codec(frame_info.codec_id, payload)?;
+        }
+        _ => {}
     }
     Ok(match frame {
         MediaFrame::Video {
@@ -45,6 +69,12 @@ pub fn media_frame_to_rtp_packetizer_item(
             VideoFrameUnit::Hevc { nal_units } => Some(RtpPacketizerItem::Video(
                 RtpPacketizerVideoItem::Hevc(RtpTrivialPacketizerHevcItem { nalus: nal_units }),
             )),
+            VideoFrameUnit::Vvc { unit } => Some(RtpPacketizerItem::Video(
+                RtpPacketizerVideoItem::Vvc(RtpTrivialPacketizerVvcItem::AccessUnit(unit)),
+            )),
+            VideoFrameUnit::Av2 { .. } => {
+                return Err(RtpError::UnsupportedVideoCodec(VideoCodecCommon::AV2).into());
+            }
             VideoFrameUnit::Av1 { frame } => Some(RtpPacketizerItem::Video(
                 RtpPacketizerVideoItem::Av1(RtpTrivialPacketizerAv1Item {
                     frames: vec![frame],
@@ -158,6 +188,12 @@ pub fn media_frame_to_rtp_packetizer_item(
                 (!nal_units.is_empty()).then_some(RtpPacketizerItem::Video(
                     RtpPacketizerVideoItem::Hevc(RtpTrivialPacketizerHevcItem { nalus: nal_units }),
                 ))
+            }
+            VideoConfig::Vvc(config) => Some(RtpPacketizerItem::Video(
+                RtpPacketizerVideoItem::Vvc(RtpTrivialPacketizerVvcItem::Config(config)),
+            )),
+            VideoConfig::Av2(_) => {
+                return Err(RtpError::UnsupportedVideoCodec(VideoCodecCommon::AV2).into());
             }
             VideoConfig::Av1(av1_cfg) => {
                 let config_obus = if !av1_cfg.av1c.config_obus.is_empty() {
@@ -358,6 +394,18 @@ fn frame_from_rtp(
                     payload: VideoFrameUnit::Hevc { nal_units },
                 }
             }
+            RtpBufferVideoItem::Vvc(vvc) => MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VVC,
+                    if vvc.unit.is_random_access() {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                ),
+                payload: VideoFrameUnit::Vvc { unit: vvc.unit },
+            },
             RtpBufferVideoItem::Av1(av1) => MediaFrame::Video {
                 frame_info: VideoFrameInfo::new(
                     VideoCodecCommon::AV1,
@@ -405,26 +453,17 @@ pub fn extract_inband_video_config(
     item: &RtpBufferItem,
     previous: Option<&[u8]>,
 ) -> CodecCommonResult<Option<(Vec<u8>, MediaFrame)>> {
-    let (sig, config) = match item {
+    // H.26x access units share immutable snapshots. Compare their signatures
+    // before cloning a potentially large decoder record.
+    let snapshot = match item {
         RtpBufferItem::Video(RtpBufferVideoItem::H264(h264)) => {
-            let Some(config) = h264.inband_config() else {
-                return Ok(None);
-            };
-            if previous == Some(config.0.as_slice()) {
-                return Ok(None);
-            }
-            config.clone()
+            h264.inband_config().map(Cow::Borrowed)
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Hevc(hevc)) => {
-            let Some(config) = hevc.inband_config() else {
-                return Ok(None);
-            };
-            // Reassembled frames share one snapshot. Avoid cloning a potentially
-            // large decoder record for every unchanged frame.
-            if previous == Some(config.0.as_slice()) {
-                return Ok(None);
-            }
-            config.clone()
+            hevc.inband_config().map(Cow::Borrowed)
+        }
+        RtpBufferItem::Video(RtpBufferVideoItem::Vvc(vvc)) => {
+            vvc.inband_config().map(Cow::Borrowed)
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Av1(av1)) => {
             let Some(seq) = av1.sequence_header.as_ref() else {
@@ -435,7 +474,10 @@ pub fn extract_inband_video_config(
                 .as_ref()
                 .map(|o| codec_av1::obu::encode_av1_obus(std::slice::from_ref(o)));
             let cfg = Av1VideoConfig::from_sequence_header(seq, raw)?;
-            (cfg.av1c.encode_to_vec()?, VideoConfig::from(cfg))
+            Some(Cow::Owned((
+                cfg.av1c.encode_to_vec()?,
+                VideoConfig::from(cfg),
+            )))
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Vp8(vp8)) => {
             let Some(kf) = vp8.keyframe_header.as_ref() else {
@@ -443,7 +485,7 @@ pub fn extract_inband_video_config(
             };
             let cfg = Vp8VideoConfig::from_keyframe_header(kf);
             let sig = vp_signature(cfg.width, cfg.height, &cfg.vpcc)?;
-            (sig, VideoConfig::Vp8(cfg))
+            Some(Cow::Owned((sig, VideoConfig::Vp8(cfg))))
         }
         RtpBufferItem::Video(RtpBufferVideoItem::Vp9(vp9)) => {
             let Some(info) = vp9.intra_info.as_ref() else {
@@ -451,13 +493,17 @@ pub fn extract_inband_video_config(
             };
             let cfg = Vp9VideoConfig::from_intra_info(vp9.profile, info)?;
             let sig = vp_signature(cfg.width, cfg.height, &cfg.vpcc)?;
-            (sig, VideoConfig::Vp9(cfg))
+            Some(Cow::Owned((sig, VideoConfig::Vp9(cfg))))
         }
-        RtpBufferItem::Audio(_) => return Ok(None),
+        RtpBufferItem::Audio(_) => None,
     };
-    if previous == Some(sig.as_slice()) {
+    let Some(snapshot) = snapshot else {
+        return Ok(None);
+    };
+    if previous == Some(snapshot.0.as_slice()) {
         return Ok(None);
     }
+    let (sig, config) = snapshot.into_owned();
     Ok(Some((
         sig,
         MediaFrame::VideoConfig {

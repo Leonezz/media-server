@@ -23,6 +23,7 @@ codec-hevc = { workspace = true }
 codec-mp3 = { workspace = true }
 codec-vp8 = { workspace = true }
 codec-vp9 = { workspace = true }
+codec-vvc = { workspace = true }
 iana-formats = { workspace = true }
 mpegts-adapter = { workspace = true }
 mpegts-formats = { workspace = true }
