@@ -64,6 +64,14 @@ impl Mp4Description {
             _ => None,
         }
     }
+
+    /// Direct pixel property of the checked, clear AV2 sample entry.
+    pub fn av2_pixels(&self) -> Option<&mp4_formats::boxes::Av2PixelInformationBox> {
+        match self.local.as_ref()? {
+            Local::Av2(desc) => desc.pixi.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> CodecKind {
@@ -176,10 +184,11 @@ fn eac3(
 
 fn check_visual(
     handler: Option<HandlerType>,
+    expected: HandlerType,
     visual: &mp4_formats::boxes::VisualSampleEntryHeader,
     codec: &'static str,
 ) -> Result<(), LocalDescriptionError> {
-    check_handler(handler, HandlerType::Video)?;
+    check_handler(handler, expected)?;
     let (width, height, frame_count) = (visual.width, visual.height, visual.frame_count);
     if width == 0 || height == 0 || frame_count != 1 {
         return Err(LocalDescriptionError::Visual {
@@ -233,7 +242,8 @@ pub(super) fn classify(
             );
         }
         Some(SampleEntry::ProRes { visual, .. }) => {
-            let result = check_visual(handler, visual, "ProRes").map(|()| Local::ProRes);
+            let result =
+                check_visual(handler, HandlerType::Video, visual, "ProRes").map(|()| Local::ProRes);
             if result.is_ok() && video.get(&codec).is_none() {
                 Status::Unsupported
             } else {
@@ -246,7 +256,12 @@ pub(super) fn classify(
             pixi,
             ..
         }) if video.get(&codec).is_some() => {
-            let result = check_visual(handler, visual, "AV2").map(|()| {
+            let expected = if handler == Some(HandlerType::AuxiliaryVideo) {
+                HandlerType::AuxiliaryVideo
+            } else {
+                HandlerType::Video
+            };
+            let result = check_visual(handler, expected, visual, "AV2").map(|()| {
                 Local::Av2(Arc::new(super::av2::Description {
                     config: config.clone(),
                     pixi: pixi.clone(),

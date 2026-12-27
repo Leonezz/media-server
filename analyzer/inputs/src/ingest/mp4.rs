@@ -3,12 +3,14 @@
 
 use crate::index::BuiltinSession;
 use yams_diagnostics::ResultExt;
+mod alpha;
 mod av2;
 mod description;
 mod edits;
 mod enhanced;
 mod inventory;
 
+pub use alpha::Mp4Av2Alpha;
 pub use description::{Mp4Description, Mp4DescriptionStatus};
 pub use inventory::{MovieInventory, Mp4BoxPosition, Mp4Stream, SampleSync};
 pub use mp4_adapter::timeline::VideoSampleEdit as Mp4VideoEdit;
@@ -155,6 +157,7 @@ impl Configuration {
 pub(crate) struct Mp4Records {
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
     descriptions: imbl::HashMap<TrackId, Arc<[Mp4Description]>>,
+    av2_alpha: imbl::HashMap<TrackId, Mp4Av2Alpha>,
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
     configs: imbl::HashMap<FrameId, Configuration>,
@@ -1027,6 +1030,7 @@ impl Track {
         {
             super::note_hevc_auxiliary(&mut info.capabilities);
         }
+        alpha::restrict(track, draft.container_configs.mp4.av2_alpha.get(&self.id));
         if indexed.kind == FrameKind::VideoKey {
             self.gop = self.gop.saturating_add(1);
         }

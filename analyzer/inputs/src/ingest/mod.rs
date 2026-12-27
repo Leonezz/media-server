@@ -35,6 +35,16 @@ pub(crate) mod presentation;
 pub mod signaling;
 pub(crate) mod vp;
 
+/// A single video sample cannot reconstruct a separate alpha plane.
+/// An incomplete association also precludes an opaque fallback.
+pub fn requires_separate_alpha(session: &crate::AnalysisSession, id: crate::TrackId) -> bool {
+    use self::{matroska::MatroskaSession, mp4::MovieInventory};
+    session.mp4_av2_alpha(id).is_some()
+        || session
+            .matroska_track(id)
+            .is_some_and(matroska::separate_alpha)
+}
+
 /// Colour information belongs to the sample's actual description, even
 /// when another description of its track is now active.
 pub fn video_color(session: &crate::AnalysisSession, id: FrameId) -> Option<crate::VideoColor> {

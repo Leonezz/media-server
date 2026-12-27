@@ -13,10 +13,7 @@ use mp4_adapter::{
     track::validate_av2_sample_dimensions,
 };
 use mp4_formats::{
-    boxes::{
-        Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind, FileTypeBox,
-        SampleEntry,
-    },
+    boxes::{Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, FileTypeBox, SampleEntry},
     fourcc::FourCC,
 };
 use wire_codec::{WireDecode, WireDecodeWith};
@@ -28,12 +25,7 @@ use crate::{
 };
 
 pub(super) fn uses_av2(entry: &SampleEntry) -> bool {
-    // A damaged sample entry can still have an unambiguous stsd FourCC.
-    let format = match entry {
-        SampleEntry::Encrypted { sinf, .. } => sinf.frma.data_format,
-        _ => entry.format(),
-    };
-    Av2SampleEntryKind::from_fourcc(format).is_some()
+    entry.av2_kind().is_some()
 }
 
 /// AV2-ISOBMFF §3.1 covers both entry flavours, including protected
@@ -289,6 +281,7 @@ impl Track {
         let mut reader = None;
         let mut failure = None;
         let mut visual_error = None;
+        let mut pixel_error = None;
         let transport_error = matches!(&interpreted, Some((Err(e), _)) if !unsupported(e));
         let tu = match interpreted {
             Some((Ok(parsed), interpreter)) => {
@@ -369,7 +362,7 @@ impl Track {
                 self.bind_av2(draft, &mut record, location, &desc.config, false)?;
                 let state = self.av2.as_mut().expect("bound AV2 description");
                 let framed = Av2Sample::decode_with_exact(sample.raw.clone(), &desc.config);
-                let mut tu = match framed {
+                let tu = match framed {
                     Err(error) => {
                         sample.damaged = true;
                         failure = Some(error.to_string());
@@ -395,12 +388,9 @@ impl Track {
                 };
                 if let Some(unit) = &tu
                     && let Some(pixi) = &desc.pixi
-                    && let Some(first) = unit.frames().first()
-                    && let Err(error) = pixi.validate_sequence(&first.config().syntax().prefix)
+                    && let Err(error) = pixi.validate_direct(unit)
                 {
-                    sample.damaged = true;
-                    failure = Some(error.to_string());
-                    tu = None;
+                    pixel_error = Some(error);
                 }
                 if let Some(unit) = &tu {
                     // A file-only colour description cannot suppress the
@@ -441,12 +431,22 @@ impl Track {
         } else {
             FrameKind::VideoDelta
         };
-        if visual_error.is_some() {
+        if visual_error.is_some() || pixel_error.is_some() {
             record.status = super::Mp4DescriptionStatus::Invalid;
         }
         let first = SubUnitId(draft.sub_units.len() as u32);
         let id =
             self.index_record_with_units(draft, record, sample, Some(Units::Sample(tu.obus())));
+        if let Some(error) = pixel_error {
+            super::alpha::invalidate(draft, self.id);
+            inventory::issue(
+                draft,
+                packet,
+                Some(id),
+                "MP4_AV2_PIXI",
+                inventory::reason(&error),
+            );
+        }
         if let Some(error) = visual_error {
             inventory::issue(
                 draft,

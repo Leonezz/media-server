@@ -1,3 +1,5 @@
+#[cfg(feature = "av2")]
+mod av2_alpha;
 pub mod cenc;
 pub mod container;
 pub mod dinf;
@@ -19,6 +21,8 @@ pub mod tkhd;
 pub mod track_group;
 pub mod track_ref;
 
+#[cfg(feature = "av2")]
+pub use av2_alpha::{Av2AlphaBinding, Av2AlphaInventory, Av2AlphaIssue, Av2AlphaRole};
 pub use cenc::{
     OriginalFormatBox, ProtectionSchemeInfoBox, ProtectionSystemSpecificHeaderBox,
     SampleAuxiliaryInformationOffsetsBox, SampleAuxiliaryInformationSizesBox, SampleEncryptionBox,

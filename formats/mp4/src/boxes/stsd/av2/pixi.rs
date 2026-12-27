@@ -3,7 +3,9 @@
 
 use bytes::Buf;
 use codec_av2::{
+    assembly::{Av2CodedFrame, Av2TemporalUnit},
     content::Av2ChromaPosition,
+    lcr::{Av2LcrAuxiliaryType, Av2LcrLayerType},
     seq::{Av2BitDepth, Av2ChromaFormat, Av2SequenceHeaderPrefix},
 };
 use wire_codec::{
@@ -70,7 +72,7 @@ impl PixelChannelId {
         Self::FourthColour,
     ];
 
-    fn is_colour(self) -> bool {
+    pub(crate) fn is_colour(self) -> bool {
         matches!(
             self,
             Self::FirstColour | Self::SecondColour | Self::ThirdColour | Self::FourthColour
@@ -284,6 +286,62 @@ impl Av2PixelInformationBox {
 
     pub fn channels(&self) -> &[Av2PixelChannel] {
         &self.channels
+    }
+
+    /// Direct children describe the lowest available extended and embedded
+    /// layer (§3.2.3). Decoding order alone does not identify that layer.
+    pub fn validate_direct(&self, unit: &Av2TemporalUnit) -> Mp4FormatResult<()> {
+        let layer = |frame: &Av2CodedFrame| {
+            let header = frame.header();
+            (header.xlayer_id(), header.mlayer_id())
+        };
+        if let Some(first) = unit.frames().iter().map(layer).min() {
+            for frame in unit.frames().iter().filter(|frame| layer(frame) == first) {
+                self.validate_layer(frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the declarations actually selected by this picture. An
+    /// absent embedded-layer description does not imply a texture layer
+    /// for AV2-ISOBMFF §3.2.3.2, which constrains signalled values.
+    pub fn validate_layer(&self, frame: &Av2CodedFrame) -> Mp4FormatResult<()> {
+        self.validate_sequence(&frame.config().syntax().prefix)?;
+        let Some(selection) = frame.layer_selection() else {
+            return Ok(());
+        };
+        for source in selection.local().into_iter().chain(selection.global()) {
+            let Some(layer) = source
+                .obu()
+                .layer_configuration_record()
+                .and_then(|record| record.xlayer(frame.header().xlayer_id()))
+                .and_then(|x| x.lcr_embedded_layer_info.as_ref())
+                .and_then(|layers| layers.layer(frame.header().mlayer_id()))
+            else {
+                continue;
+            };
+            for channel in &self.channels {
+                let expected = match channel.channel_idc {
+                    PixelChannelId::Alpha => Some(Av2LcrAuxiliaryType::Alpha),
+                    PixelChannelId::Depth => Some(Av2LcrAuxiliaryType::Depth),
+                    PixelChannelId::Unused | PixelChannelId::Unspecified => continue,
+                    _ => None,
+                };
+                let kind = if expected.is_some() {
+                    Av2LcrLayerType::Auxiliary
+                } else {
+                    Av2LcrLayerType::Texture
+                };
+                if layer.lcr_layer_type != kind || layer.lcr_auxiliary_type != expected {
+                    return Err(invalid(
+                        "channel_idc",
+                        "conflicts with the selected AV2 layer configuration",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Resolve the single position that can be expressed by AV2 CI.

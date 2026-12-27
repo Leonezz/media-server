@@ -57,12 +57,18 @@ pub trait MovieInventory {
     /// Includes mixed-description tracks. The clip planner verifies the
     /// selected sample range and its actual description at each switch.
     fn mp4_av2_tracks(&self) -> impl Iterator<Item = &crate::MediaTrack>;
+    /// A linked track requires its counterpart even when the declaration is damaged.
+    fn mp4_av2_alpha(&self, track: TrackId) -> Option<&super::Mp4Av2Alpha>;
     fn mp4_box_position(&self, packet: PacketId) -> Option<Mp4BoxPosition>;
     fn mp4_descriptions(&self, id: TrackId) -> &[Mp4Description];
     fn mp4_description(&self, id: FrameId) -> Option<&Mp4Description>;
 }
 
 impl MovieInventory for AnalysisSession {
+    fn mp4_av2_alpha(&self, track: TrackId) -> Option<&super::Mp4Av2Alpha> {
+        self.builtin()?.container_configs.mp4.av2_alpha.get(&track)
+    }
+
     fn mp4_av2_tracks(&self) -> impl Iterator<Item = &crate::MediaTrack> {
         self.tracks.iter().filter(|track| {
             track.kind == crate::TrackKind::Video
@@ -154,6 +160,8 @@ fn map_inventory_reason(
 ) -> TrackCapabilityReason {
     use mp4_adapter::inventory::Mp4TrackCapabilityReason as R;
     match reason {
+        R::AuxiliaryVideo => super::alpha::auxiliary_reason(),
+        R::Av2Alpha { role, valid } => super::alpha::reason(*role, *valid),
         R::Encrypted {
             sample_entry,
             original_format,
@@ -212,11 +220,18 @@ fn media_track(
         mp4_adapter::inventory::Mp4TrackKind::Unknown => TrackKind::Unknown,
     };
     let codec = description::map_inventory_codec(&inv.codec, video);
-    let name = if kind == TrackKind::Unknown {
-        "Unknown track"
-    } else {
-        codec.short_name()
-    };
+    let name =
+        if inv.av2_alpha.as_ref().is_some_and(|b| {
+            b.role == mp4_formats::boxes::Av2AlphaRole::Auxiliary && b.issue.is_none()
+        }) {
+            "AV2 alpha"
+        } else if inv.handler_fourcc == FourCC::AUXV.0 {
+            "Auxiliary video"
+        } else if kind == TrackKind::Unknown {
+            "Unknown track"
+        } else {
+            codec.short_name()
+        };
     let label = track_label(name, inv.track_id, init_packet);
     MediaTrack {
         id,
@@ -338,6 +353,7 @@ impl Mp4Stream {
         self.init = Some(init);
         let movie = inventory.movie;
         let metadata = inventory_moov_tracks(&movie);
+        super::alpha::index(draft, init, &inventory.tracks, &metadata);
         let first_track = draft.tracks.len();
         let mut supported = false;
         let packet_range = draft.packets[init.0 as usize].byte_range.clone();
@@ -356,6 +372,15 @@ impl Mp4Stream {
         for item in inventory.tracks {
             let id = TrackId(draft.tracks.len() as u32);
             let track_id = item.header.as_ref().map(|h| h.track_id);
+            if let Some(error) = item.reference_error {
+                issue(
+                    draft,
+                    init,
+                    None,
+                    "MP4_INVALID_TRACK_REFERENCE",
+                    format!("Track {}. {}", id.0, reason(&error)),
+                );
+            }
             let mut descriptions = Vec::with_capacity(item.entries.len());
             let trak = item.movie_index.map(|i| &movie.tracks[i]);
             let (reader, failures) = match trak {
@@ -537,6 +562,7 @@ impl Mp4Stream {
                     track.channels = Some(cfg.streams()[0].channels().into());
                 }
             }
+            super::alpha::restrict(&mut track, draft.container_configs.mp4.av2_alpha.get(&id));
             draft.tracks.push(track);
             draft
                 .container_configs

@@ -547,8 +547,11 @@ pub(crate) fn assemble(
         single_layer(obu)?;
     }
     let unit = assembler.assemble_external_unit(offset, sample.into_obus())?;
-    let selected = active(&unit)?;
-    validate_pixels(pixi, selected)?;
+    active(&unit)?;
+    if let Some(pixi) = pixi {
+        require_colour(pixi)?;
+        pixi.validate_direct(&unit)?;
+    }
     Ok(unit)
 }
 
@@ -558,15 +561,20 @@ pub(crate) fn validate_pixels(
 ) -> Mp4AdapterResult<()> {
     if let Some(pixi) = pixi {
         pixi.validate_sequence(&selected.syntax().prefix)?;
-        if pixi
-            .channels()
-            .iter()
-            .any(|c| matches!(c.channel_idc, PixelChannelId::Alpha | PixelChannelId::Depth))
-        {
-            return Err(Mp4AdapterError::UnsupportedCodec(
-                "AV2 auxiliary pixel channels".into(),
-            ));
-        }
+        require_colour(pixi)?;
+    }
+    Ok(())
+}
+
+fn require_colour(pixi: &Av2PixelInformationBox) -> Mp4AdapterResult<()> {
+    if pixi
+        .channels()
+        .iter()
+        .any(|c| matches!(c.channel_idc, PixelChannelId::Alpha | PixelChannelId::Depth))
+    {
+        return Err(Mp4AdapterError::UnsupportedCodec(
+            "AV2 auxiliary pixel channels".into(),
+        ));
     }
     Ok(())
 }

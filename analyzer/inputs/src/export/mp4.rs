@@ -494,6 +494,12 @@ fn select_tracks(
         {
             continue;
         }
+        if session.mp4_av2_alpha(track.id).is_some() {
+            return Err(AnalyzerError::InvalidRange(format!(
+                "MP4 track #{} requires its associated AV2 alpha or colour track",
+                track.id.0
+            )));
+        }
         let slot = match track.kind {
             TrackKind::Video => &mut tracks.video,
             TrackKind::Audio => &mut tracks.audio,

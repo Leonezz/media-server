@@ -12,6 +12,8 @@ use crate::{errors::Mp4FormatError, fourcc::FourCC, header::FullBoxHeader};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum HandlerType {
     Video,
+    /// An auxiliary picture track is not independently presented (§12.1.1).
+    AuxiliaryVideo,
     Audio,
     Hint,
     Meta,
@@ -24,6 +26,8 @@ impl From<FourCC> for HandlerType {
     fn from(code: FourCC) -> Self {
         if code == FourCC::VIDE {
             Self::Video
+        } else if code == FourCC::AUXV {
+            Self::AuxiliaryVideo
         } else if code == FourCC::SOUN {
             Self::Audio
         } else if code == FourCC::HINT {
@@ -41,6 +45,7 @@ impl From<HandlerType> for FourCC {
     fn from(value: HandlerType) -> Self {
         match value {
             HandlerType::Video => FourCC::VIDE,
+            HandlerType::AuxiliaryVideo => FourCC::AUXV,
             HandlerType::Audio => FourCC::SOUN,
             HandlerType::Hint => FourCC::HINT,
             HandlerType::Meta => FourCC::META,

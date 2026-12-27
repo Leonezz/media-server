@@ -1875,12 +1875,18 @@ fn select_track(
     } else {
         "audio"
     };
-    let decode = |trak: &TrackBox| {
+    let alpha = (desired_handler == HandlerType::Video).then(|| moov.av2_alpha());
+    let decode = |slot: usize, trak: &TrackBox| {
         let entries = match unsupported_essential_group(&trak.mdia.minf.stbl.sgpd) {
             Some(grouping_type) => Err(Mp4AdapterError::UnsupportedEssentialGroup {
                 track_id: trak.tkhd.track_id,
                 grouping_type,
             }),
+            None if alpha.as_ref().and_then(|a| a.get(slot)).is_some() => {
+                Err(Mp4AdapterError::UnsupportedCodec(
+                    "AV2 alpha requires a verified colour and auxiliary track pair".into(),
+                ))
+            }
             None => decode_track_stsd_entries(trak, desired_handler, &config.cenc_keys).and_then(
                 |descriptions| {
                     let mut constraint = crate::av2::SequenceConstraint::Ordinary;
@@ -1925,9 +1931,10 @@ fn select_track(
         }
     };
     if let Some(id) = explicit_id {
-        let trak = tracks
+        let (slot, trak) = tracks
             .iter()
-            .find(|t| t.tkhd.track_id == id)
+            .enumerate()
+            .find(|(_, t)| t.tkhd.track_id == id)
             .ok_or(Mp4AdapterError::TrackNotFound(id))?;
         if trak.mdia.hdlr.handler_type != desired_handler {
             return Err(Mp4AdapterError::TrackHandlerMismatch {
@@ -1935,7 +1942,7 @@ fn select_track(
                 expected: label,
             });
         }
-        let (descriptions, constraint) = decode(trak)?;
+        let (descriptions, constraint) = decode(slot, trak)?;
         return Ok(TrackSelection {
             active: Some(SelectedTrack::new(
                 moov,
@@ -1952,7 +1959,7 @@ fn select_track(
     // Enabled tracks have priority, but each matching candidate gets one attempt.
     let mut selection = TrackSelection::default();
     for enabled in [true, false] {
-        for trak in tracks {
+        for (slot, trak) in tracks.iter().enumerate() {
             if trak.mdia.hdlr.handler_type != desired_handler || trak.tkhd.is_enabled() != enabled {
                 continue;
             }
@@ -1962,7 +1969,7 @@ fn select_track(
             if selection.active.is_some() && indexed {
                 continue;
             }
-            let (decoded, constraint) = match decode(trak) {
+            let (decoded, constraint) = match decode(slot, trak) {
                 Ok(decoded) => decoded,
                 Err(error) => {
                     failures.record(error);

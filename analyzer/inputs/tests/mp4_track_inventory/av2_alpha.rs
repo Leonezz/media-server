@@ -1,0 +1,502 @@
+//! AV2-ISOBMFF §§3.2.3.2, 3.5.1. A linked colour track cannot stand in
+//! for the composition even if each sample can be read independently.
+
+use super::*;
+use analyzer_inputs::{ExportRange, Inputs, record_preview_compatible};
+use mp4_adapter::{
+    demux::{Mp4DemuxConfig, Mp4Demuxer},
+    inventory::Mp4MoovTrackInventory,
+    live::Fmp4StreamDemuxEngine,
+};
+use mp4_formats::boxes::{
+    Av2AlphaIssue, Av2AlphaRole, Av2PixelInformationBox,
+    Av2SampleEntryKind::{Au02, Av02},
+    PixelChannelId, TrackGroupBox, TrackGroupTypeBox, TrackReferenceBox, TrackReferenceTypeBox,
+};
+use std::io::Cursor;
+
+const GRAY: &[u8] = include_bytes!("../../../../codec/av2/tests/data/gray.obu");
+
+pub(super) fn alpha_movie(colour_id: u32, alpha_id: u32) -> MovieBox {
+    let make = |id| {
+        let entry = av2_entry(Av02, [&[0, 0][..], &GRAY[2..24]].concat());
+        make_track(
+            TrackHeaderBox::default_video(id, 64, 64, 40),
+            HandlerType::Video,
+            "Video",
+            *b"und",
+            1000,
+            40,
+            single_stbl(entry, vec![GRAY[24..].len() as u32], 40, 0),
+        )
+    };
+    let mut alpha = make(alpha_id);
+    alpha.mdia.hdlr.handler_type = HandlerType::AuxiliaryVideo;
+    let SampleEntry::Av2 { pixi, .. } = &mut alpha.mdia.minf.stbl.stsd.entries[0] else {
+        unreachable!()
+    };
+    *pixi = Some(Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, 8, 0xa0][..]).unwrap());
+    alpha.tref = Some(TrackReferenceBox {
+        references: vec![TrackReferenceTypeBox {
+            reference_type: FourCC::CDSC,
+            track_ids: vec![colour_id],
+        }],
+    });
+    MovieBox {
+        mvhd: MovieHeaderBox {
+            next_track_id: colour_id.max(alpha_id) + 1,
+            ..Default::default()
+        },
+        tracks: vec![make(colour_id), alpha],
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: Vec::new(),
+    }
+}
+
+pub(super) fn alpha_file(movie: &MovieBox) -> Bytes {
+    let samples = vec![&GRAY[24..]; movie.tracks.len()];
+    file_with_samples(movie, &samples)
+}
+
+pub(super) fn file_with_samples(movie: &MovieBox, samples: &[&[u8]]) -> Bytes {
+    assert_eq!(samples.len(), movie.tracks.len());
+    let ftyp = encode_box(
+        FourCC::FTYP,
+        &FileTypeBox {
+            major_brand: FourCC::ISOM,
+            minor_version: 0,
+            compatible_brands: vec![FourCC::AV02],
+        },
+    )
+    .unwrap();
+    let mut movie = movie.clone();
+    let payload = samples.concat();
+    let mdat = encode_raw_box(FourCC::MDAT, &payload).unwrap();
+    let mut offset = ftyp.len() + mdat.len() - payload.len();
+    for (track, sample) in movie.tracks.iter_mut().zip(samples) {
+        track.mdia.minf.stbl.stco.offsets = vec![offset as u64];
+        offset += sample.len();
+    }
+    let moov = encode_box(FourCC::MOOV, &movie).unwrap();
+    Bytes::from([ftyp, mdat, moov].concat())
+}
+
+#[test]
+fn linked_tracks_keep_their_original_descriptions_and_both_real_samples() {
+    use analyzer_inputs::ingest::elementary::assemblies;
+    let wire = alpha_file(&alpha_movie(9, 4));
+    let session = Inputs::from_bytes("pair.mp4", wire.clone(), None).unwrap();
+    assert_eq!(session.tracks.len(), 2);
+    let pictures = assemblies(&session).unwrap().frames();
+    assert_eq!(pictures.len(), 2, "{:?}", session.diagnostics);
+    assert!(
+        !session
+            .diagnostics
+            .iter()
+            .any(|d| d.code.starts_with("MP4_AV2_ALPHA"))
+    );
+    for (index, role, id, kind, handler, channel) in [
+        (
+            0,
+            Av2AlphaRole::Colour,
+            9,
+            TrackKind::Video,
+            "vide",
+            PixelChannelId::Unspecified,
+        ),
+        (
+            1,
+            Av2AlphaRole::Auxiliary,
+            4,
+            TrackKind::Unknown,
+            "auxv",
+            PixelChannelId::Alpha,
+        ),
+    ] {
+        let track = &session.tracks[index];
+        assert_eq!(track.source_track_id, Some(id));
+        assert_eq!(track.kind, kind);
+        let info = track.container_info.as_ref().unwrap();
+        assert_eq!(info.handler_fourcc, handler);
+        let caps = &info.capabilities;
+        assert!(
+            caps.discovered && caps.indexed && caps.syntax_inspectable,
+            "{caps:?}"
+        );
+        assert!(!caps.demux_supported && !caps.preview_compatible);
+        assert!(analyzer_inputs::requires_separate_alpha(&session, track.id));
+        let binding = session.mp4_av2_alpha(track.id).unwrap();
+        assert!(binding.valid);
+        assert_eq!(binding.role, role);
+        assert_eq!(&*binding.related_tracks, &[TrackId(1 - index as u32)]);
+        let sample = session.frame(pictures[index].record).unwrap();
+        assert_eq!(sample.track_id, track.id);
+        assert_eq!(&wire[sample.byte_range.clone()], &GRAY[24..]);
+        assert_eq!(
+            session
+                .mp4_description(sample.id)
+                .unwrap()
+                .av2_pixels()
+                .unwrap()
+                .channels()[0]
+                .channel_idc,
+            channel
+        );
+    }
+    assert_eq!(
+        session
+            .mp4_av2_tracks()
+            .map(|track| track.id)
+            .collect::<Vec<_>>(),
+        vec![TrackId(0)]
+    );
+}
+
+#[test]
+fn linked_colour_never_plays_or_exports_without_alpha() {
+    let wire = alpha_file(&alpha_movie(9, 4));
+    let s = Inputs::from_bytes("alpha.mp4", wire.clone(), None).unwrap();
+    let colour = s
+        .frames
+        .iter()
+        .find(|f| f.track_id == TrackId(0) && f.kind == FrameKind::VideoKey)
+        .unwrap();
+    let range = ExportRange {
+        start_frame: colour.index,
+        end_frame: colour.index,
+        snap_to_gop_idr: false,
+    };
+    let preview = record_preview_compatible(&s, colour);
+    let mp4 = s.export_plan(range).is_ok();
+    let annex_b = s.export_plan(range.av2_annex_b(colour.track_id)).is_ok();
+    let demux = Mp4Demuxer::open(Cursor::new(wire), Mp4DemuxConfig::default()).is_ok();
+    let alpha = &s.mp4_descriptions(TrackId(1))[0];
+    assert_eq!(
+        (preview, mp4, annex_b, demux, alpha.status),
+        (false, false, false, false, Mp4DescriptionStatus::Supported)
+    );
+}
+
+fn references(movie: &mut MovieBox) -> &mut Vec<TrackReferenceTypeBox> {
+    &mut movie.tracks[1].tref.as_mut().unwrap().references
+}
+
+fn record(movie: &mut MovieBox, entry: SampleEntry, sample: &[u8]) -> Bytes {
+    movie.tracks[1].mdia.minf.stbl = single_stbl(entry, vec![sample.len() as u32], 40, 0);
+    file_with_samples(movie, &[&GRAY[24..], sample])
+}
+
+fn has_issue(s: &analyzer_inputs::AnalysisSession, code: &str) -> bool {
+    s.diagnostics.iter().any(|issue| issue.code == code)
+}
+
+#[test]
+fn au02_needs_explicit_alpha_pixels_on_the_auxiliary_description() {
+    for (channel, expected) in [
+        (Some(0xa0), None),
+        (None, Some("MP4_AV2_ALPHA_PIXI")),
+        (Some(0x20), Some("MP4_AV2_ALPHA_CHANNEL")),
+    ] {
+        let mut entry = av2_entry(Au02, vec![0, 0]);
+        let SampleEntry::Av2 { pixi, .. } = &mut entry else {
+            unreachable!()
+        };
+        *pixi = channel.map(|code| {
+            Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, 8, code][..]).unwrap()
+        });
+        let wire = record(&mut alpha_movie(9, 4), entry, &GRAY[2..]);
+        let s = Inputs::from_bytes("in-band.mp4", wire, None).unwrap();
+        for id in [TrackId(0), TrackId(1)] {
+            assert_eq!(s.mp4_av2_alpha(id).unwrap().valid, expected.is_none());
+            assert!(!s.track_capabilities(id).unwrap().preview_compatible);
+        }
+        if let Some(expected) = expected {
+            assert!(has_issue(&s, expected), "{:?}", s.diagnostics);
+        }
+    }
+}
+
+#[test]
+fn an_auxiliary_depth_track_does_not_create_an_alpha_requirement() {
+    let mut movie = alpha_movie(9, 4);
+    let SampleEntry::Av2 { pixi, .. } = &mut movie.tracks[1].mdia.minf.stbl.stsd.entries[0] else {
+        unreachable!()
+    };
+    *pixi = Some(Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, 8, 0xc0][..]).unwrap());
+    let wire = alpha_file(&movie);
+    let s = Inputs::from_bytes("depth.mp4", wire.clone(), None).unwrap();
+    assert!(s.mp4_av2_alpha(TrackId(0)).is_none());
+    assert!(s.mp4_av2_alpha(TrackId(1)).is_none());
+    assert!(s.track_capabilities(TrackId(0)).unwrap().preview_compatible);
+    assert!(!s.track_capabilities(TrackId(1)).unwrap().preview_compatible);
+    let d = Mp4Demuxer::open(Cursor::new(wire), Mp4DemuxConfig::default()).unwrap();
+    assert_eq!(d.file_info().video_track_id, Some(9));
+}
+
+#[test]
+fn indirect_and_direct_links_resolve_the_same_colour_only_once() {
+    let mut movie = alpha_movie(9, 4);
+    let mut other = movie.tracks[0].clone();
+    other.tkhd.track_id = 7;
+    movie.tracks.push(other);
+    for track in [0, 2] {
+        movie.tracks[track].trgr = Some(TrackGroupBox {
+            groups: vec![TrackGroupTypeBox::multi_source(19, true)],
+        });
+    }
+    references(&mut movie)[0].track_ids.push(19);
+    let wire = alpha_file(&movie);
+    let s = Inputs::from_bytes("groups.mp4", wire.clone(), None).unwrap();
+    let binding = s.mp4_av2_alpha(TrackId(1)).unwrap();
+    assert!(binding.valid);
+    assert_eq!(&*binding.related_tracks, &[TrackId(0), TrackId(2)]);
+    for id in [TrackId(0), TrackId(2)] {
+        assert_eq!(&*s.mp4_av2_alpha(id).unwrap().related_tracks, &[TrackId(1)]);
+    }
+    for id in [4, 7, 9] {
+        let config = Mp4DemuxConfig {
+            video_track_id: Some(id),
+            ..Default::default()
+        };
+        assert!(Mp4Demuxer::open(Cursor::new(wire.clone()), config).is_err());
+    }
+    references(&mut movie)[0].track_ids = vec![19];
+    for index in [0, 2] {
+        movie.tracks[index].trgr.as_mut().unwrap().groups[0].referenceable = false;
+    }
+    let graph = movie.av2_alpha();
+    assert_eq!(
+        graph.get(1).unwrap().issue,
+        Some(Av2AlphaIssue::MissingTarget { id: 19 })
+    );
+    assert!(graph.get(0).is_none() && graph.get(2).is_none());
+}
+
+#[test]
+fn duplicate_sources_wrong_handler_and_invalid_targets_stay_distinct() {
+    let mut movie = alpha_movie(9, 4);
+    let mut second = movie.tracks[1].clone();
+    second.tkhd.track_id = 6;
+    movie.tracks.push(second);
+    let s = Inputs::from_bytes("multiple.mp4", alpha_file(&movie), None).unwrap();
+    assert!(has_issue(&s, "MP4_AV2_ALPHA_DUPLICATE"));
+    let colour = s.mp4_av2_alpha(TrackId(0)).unwrap();
+    assert_eq!(&*colour.related_tracks, &[TrackId(1), TrackId(2)]);
+    assert!(!colour.valid);
+    for index in 0..3 {
+        assert!(!s.mp4_av2_alpha(TrackId(index)).unwrap().valid);
+    }
+    movie.tracks.pop();
+    movie.tracks[1].mdia.hdlr.handler_type = HandlerType::Video;
+    let wire = alpha_file(&movie);
+    let s = Inputs::from_bytes("handler.mp4", wire.clone(), None).unwrap();
+    assert!(has_issue(&s, "MP4_AV2_ALPHA_HANDLER"));
+    assert!(Mp4Demuxer::open(Cursor::new(wire), Default::default()).is_err());
+    movie.tracks[1].mdia.hdlr.handler_type = HandlerType::AuxiliaryVideo;
+    for (ids, expected) in [
+        (vec![4], Av2AlphaIssue::InvalidTarget { id: 4 }),
+        (vec![5], Av2AlphaIssue::MissingTarget { id: 5 }),
+        (vec![], Av2AlphaIssue::MissingReference),
+    ] {
+        references(&mut movie)[0].track_ids = ids;
+        let graph = movie.av2_alpha();
+        assert_eq!(graph.get(1).unwrap().issue, Some(expected));
+        assert!(graph.get(0).is_none());
+    }
+    movie.tracks[1].tref = None;
+    let s = Inputs::from_bytes("missing.mp4", alpha_file(&movie), None).unwrap();
+    assert!(has_issue(&s, "MP4_AV2_ALPHA_REFERENCE"));
+    assert!(!s.mp4_av2_alpha(TrackId(1)).unwrap().valid);
+}
+
+#[test]
+fn unrelated_audio_and_an_independent_avc_track_remain_selectable() {
+    let mut movie = alpha_movie(9, 4);
+    let audio = &[0x21u8, 0x10, 0x04, 0x60];
+    movie.tracks.push(make_track(
+        TrackHeaderBox::default_audio(3, 1024),
+        HandlerType::Audio,
+        "Stereo",
+        *b"eng",
+        48_000,
+        1024,
+        single_stbl(aac_entry(2, &[0x11, 0x90]), vec![4], 1024, 0),
+    ));
+    let mut samples: Vec<&[u8]> = vec![&GRAY[24..], &GRAY[24..], audio];
+    let audio_wire = file_with_samples(&movie, &samples);
+    let d = Mp4Demuxer::open(Cursor::new(audio_wire), Default::default()).unwrap();
+    assert_eq!(d.file_info().audio_track_id, Some(3));
+    assert_eq!(d.file_info().video_track_id, None);
+    assert!(d.file_info().skipped_tracks.is_some());
+    let idr = [&[0, 0, 0, 4][..], TEST_IDR_NALU].concat();
+    movie.tracks.push(make_track(
+        TrackHeaderBox::default_video(2, 640, 360, 40),
+        HandlerType::Video,
+        "AVC",
+        *b"und",
+        1000,
+        40,
+        single_stbl(avc_entry(), vec![idr.len() as u32], 40, 0),
+    ));
+    samples.push(&idr);
+    for (target, selected) in [(9, 2), (2, 9)] {
+        references(&mut movie)[0].track_ids = vec![target];
+        let wire = file_with_samples(&movie, &samples);
+        let d = Mp4Demuxer::open(Cursor::new(wire.clone()), Default::default()).unwrap();
+        assert_eq!(d.file_info().video_track_id, Some(selected));
+        assert_eq!(d.file_info().audio_track_id, Some(3));
+        let s = Inputs::from_bytes("mixed.mp4", wire, None).unwrap();
+        let linked = s
+            .tracks
+            .iter()
+            .find(|t| t.source_track_id == Some(target))
+            .unwrap();
+        assert!(s.mp4_av2_alpha(linked.id).unwrap().valid);
+        assert!(!s.track_capabilities(linked.id).unwrap().preview_compatible);
+        assert!(s.mp4_av2_alpha(TrackId(2)).is_none());
+    }
+}
+
+#[test]
+fn stream_init_rejects_the_linked_pair_before_committing_a_track() {
+    let mut movie = alpha_movie(9, 4);
+    let mut trexs = Vec::new();
+    for track in &mut movie.tracks {
+        let entry = track.mdia.minf.stbl.stsd.entries.pop().unwrap();
+        track.mdia.minf.stbl = single_stbl(entry, Vec::new(), 40, 0);
+        trexs.push(TrackExtendsBox {
+            full_header: FullBoxHeader::new(0, 0),
+            track_id: track.tkhd.track_id,
+            default_sample_description_index: 1,
+            default_sample_duration: 40,
+            default_sample_size: 0,
+            default_sample_flags: SampleFlags::default(),
+        });
+    }
+    movie.mvex = Some(MovieExtendsBox {
+        mehd: None,
+        trexs,
+        leva: None,
+        treps: Vec::new(),
+    });
+    let moov = encode_box(FourCC::MOOV, &movie).unwrap();
+    let inv = Mp4MoovTrackInventory::from_moov_box(0, 0, moov.clone()).unwrap();
+    assert!(!inv.demux_config().include_video);
+    assert!(
+        inv.tracks
+            .iter()
+            .all(|t| t.av2_alpha.is_some() && !t.capabilities.demux_supported)
+    );
+    let ftyp = encode_box(
+        FourCC::FTYP,
+        &FileTypeBox {
+            major_brand: FourCC::ISOM,
+            minor_version: 0,
+            compatible_brands: vec![FourCC::AV02],
+        },
+    )
+    .unwrap();
+    let init = [&ftyp[..], &moov[..]].concat();
+    let mut output = Vec::new();
+    for mut engine in [
+        Fmp4StreamDemuxEngine::new(Default::default()),
+        Fmp4StreamDemuxEngine::new_http(Default::default()),
+    ] {
+        assert!(engine.push_bytes(&init, &mut output).is_err());
+        assert!(output.is_empty() && engine.file_info().is_none());
+    }
+}
+
+#[test]
+fn the_active_lcr_must_identify_alpha_if_it_declares_an_embedded_layer() {
+    use analyzer_inputs::ingest::elementary::assemblies;
+    // Local record 1, no atlas. Embedded layer 0 covers temporal layer 0
+    // and has the same dimensions as the sequence. AV2 §§5.8.8–9.
+    const ALPHA: &[u8] = &[10, 0x40, 4, 0, 0x10, 1, 0x10, 0x10, 0, 8, 0x40];
+    const DEPTH: &[u8] = &[10, 0x40, 4, 0, 0x10, 1, 0x10, 0x10, 0x10, 8, 0x40];
+    const TEXTURE: &[u8] = &[9, 0x40, 4, 0, 0x10, 1, 0x10, 0, 8, 0x40];
+    let mut sequence = GRAY[2..24].to_vec();
+    sequence[4] = 0x20; // seq_lcr_id = 1
+    for (lcr, valid) in [(ALPHA, true), (TEXTURE, false), (DEPTH, false)] {
+        let mut entry = av2_entry(Au02, vec![0, 0]);
+        let SampleEntry::Av2 { pixi, .. } = &mut entry else {
+            unreachable!()
+        };
+        *pixi = Some(Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, 8, 0xa0][..]).unwrap());
+        let sample = [lcr, &sequence, &GRAY[24..]].concat();
+        let wire = record(&mut alpha_movie(9, 4), entry, &sample);
+        let s = Inputs::from_bytes("layers.mp4", wire, None).unwrap();
+        let pictures = assemblies(&s).unwrap().frames();
+        assert_eq!(pictures.len(), 2, "{:?}", s.diagnostics);
+        assert_eq!(has_issue(&s, "MP4_AV2_PIXI"), !valid, "{:?}", s.diagnostics);
+        assert_eq!(s.mp4_av2_alpha(TrackId(1)).unwrap().valid, valid);
+        assert_eq!(s.mp4_av2_alpha(TrackId(0)).unwrap().valid, valid);
+        let status = s.mp4_record(pictures[1].record).unwrap().status;
+        assert_eq!(
+            status,
+            if valid {
+                Mp4DescriptionStatus::Supported
+            } else {
+                Mp4DescriptionStatus::Invalid
+            }
+        );
+    }
+}
+
+#[test]
+fn malformed_references_keep_every_physical_colour_target_in_discovery() {
+    use mp4_formats::boxes::moov::MovieInventory as Discovery;
+    use wire_codec::WireInspect;
+    let mut movie = alpha_movie(9, 4);
+    let mut other = movie.tracks[0].clone();
+    other.tkhd.track_id = 7;
+    movie.tracks.push(other);
+    references(&mut movie).push(TrackReferenceTypeBox {
+        reference_type: FourCC::SYNC,
+        track_ids: vec![7],
+    });
+    let original = alpha_file(&movie);
+    let offset = |kind: FourCC| {
+        original
+            .windows(4)
+            .position(|w| w == kind.as_bytes())
+            .unwrap()
+    };
+    let moov = offset(FourCC::MOOV) + 4;
+    let sync = offset(FourCC::SYNC);
+    let cdsc = offset(FourCC::CDSC);
+    for repeated_id in [false, true] {
+        let mut wire = original.to_vec();
+        if repeated_id {
+            // Merge the two children and turn the second size/type into
+            // another pair of IDs, with a duplicate before the last target.
+            wire[cdsc - 4..cdsc].copy_from_slice(&24u32.to_be_bytes());
+            wire[sync - 4..sync].copy_from_slice(&9u32.to_be_bytes());
+            wire[sync..sync + 4].copy_from_slice(&7u32.to_be_bytes());
+        } else {
+            wire[sync..sync + 4].copy_from_slice(FourCC::CDSC.as_bytes());
+        }
+        let wire = Bytes::from(wire);
+        let payload = wire.slice(moov..);
+        assert!(MovieBox::decode_exact(payload.clone()).is_err());
+        assert!(MovieBox::inspect_bytes(payload.clone()).parsed.is_err());
+        let ordinary = Discovery::read(payload.clone()).unwrap();
+        let traced = Discovery::inspect(payload).parsed.unwrap();
+        assert_eq!(ordinary.movie, traced.movie);
+        assert!(ordinary.tracks[1].reference_error.is_some());
+        assert!(traced.tracks[1].reference_error.is_some());
+        let s = Inputs::from_bytes("references.mp4", wire, None).unwrap();
+        assert!(has_issue(&s, "MP4_INVALID_TRACK_REFERENCE"));
+        for id in [TrackId(0), TrackId(1), TrackId(2)] {
+            assert!(!s.mp4_av2_alpha(id).unwrap().valid);
+            assert!(analyzer_inputs::requires_separate_alpha(&s, id));
+            assert!(!s.track_capabilities(id).unwrap().preview_compatible);
+        }
+        assert_eq!(
+            &*s.mp4_av2_alpha(TrackId(1)).unwrap().related_tracks,
+            &[TrackId(0), TrackId(2)]
+        );
+    }
+}

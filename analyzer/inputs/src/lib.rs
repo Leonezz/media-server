@@ -38,11 +38,11 @@ mod resolve;
 pub use index::analyzers;
 pub use index::references::DecoderParameters;
 pub use index::video::record_preview_compatible;
-pub use ingest::SampleFraming;
 pub use ingest::ivf::IvfSession;
-pub use ingest::matroska::{MatroskaSample, MatroskaSession, requires_separate_alpha};
+pub use ingest::matroska::{MatroskaSample, MatroskaSession};
 pub use ingest::mp4::{Movie, MovieInventory, Mp4VideoEdit};
 pub use ingest::ogg::{OggSession, OggStream};
+pub use ingest::{SampleFraming, requires_separate_alpha};
 pub use model::{InputOptions, Inputs, VvcOperatingPoint};
 
 #[cfg(test)]

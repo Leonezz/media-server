@@ -149,6 +149,7 @@ impl<'a> Request<'a> {
     pub fn new(session: &'a AnalysisSession, target: FrameId) -> Option<Self> {
         let frame = session.frame(target)?;
         if !intact(frame)
+            || analyzer_inputs::requires_separate_alpha(session, frame.track_id)
             || frame.payload_range.len() > MAX_SAMPLE
             || session.presentation().has_display(target) == Some(false)
         {

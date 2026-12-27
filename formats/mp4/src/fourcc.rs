@@ -77,6 +77,7 @@ impl FourCC {
 
     // Track reference types & sample grouping types
     pub const CDSC: Self = Self(*b"cdsc");
+    pub const AUXL: Self = Self(*b"auxl");
     pub const MSRC: Self = Self(*b"msrc");
     pub const STER: Self = Self(*b"ster");
     pub const SYNC: Self = Self(*b"sync");
@@ -186,6 +187,7 @@ impl FourCC {
 
     // Handler types
     pub const VIDE: Self = Self(*b"vide");
+    pub const AUXV: Self = Self(*b"auxv");
     pub const SOUN: Self = Self(*b"soun");
     pub const HINT: Self = Self(*b"hint");
     pub const META: Self = Self(*b"meta");

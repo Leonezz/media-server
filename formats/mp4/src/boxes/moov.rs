@@ -498,7 +498,9 @@ impl MediaInformationBox {
             w.write_slice(&mh.encode_box_bytes()?);
         } else {
             let default_mh = match handler {
-                HandlerType::Video => MediaHeaderVariant::Video(VideoMediaHeaderBox::default()),
+                HandlerType::Video | HandlerType::AuxiliaryVideo => {
+                    MediaHeaderVariant::Video(VideoMediaHeaderBox::default())
+                }
                 HandlerType::Audio => MediaHeaderVariant::Sound(SoundMediaHeaderBox::default()),
                 HandlerType::Hint => MediaHeaderVariant::Hint(HintMediaHeaderBox::default()),
                 HandlerType::Meta | HandlerType::Other(_) => {
@@ -689,7 +691,14 @@ impl TrackBox {
     ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let mut tkhd = None;
-        let mut tref = None;
+        let mut tref: Option<TrackReferenceBox> = None;
+        let mut seen_tref = false;
+        let recovering = scan.is_some();
+        let duplicate_tref = || Mp4FormatError::InvalidField {
+            box_type: FourCC::TRAK,
+            field: "tref",
+            reason: "multiple track reference boxes".into(),
+        };
         let mut trgr = None;
         let mut seen_trgr = false;
         let mut edts = None;
@@ -703,6 +712,9 @@ impl TrackBox {
             f.box_payload,
             base,
             |kind| {
+                if kind == FourCC::TREF && std::mem::replace(&mut seen_tref, true) && !recovering {
+                    return Err(duplicate_tref());
+                }
                 if kind == FourCC::TRGR && std::mem::replace(&mut seen_trgr, true) {
                     return Err(Mp4FormatError::InvalidField {
                         box_type: FourCC::TRAK,
@@ -721,10 +733,21 @@ impl TrackBox {
                         scan.track().header = Some(parsed.clone());
                     }
                     tkhd = Some(parsed);
-                } else if t == FourCC::TREF && tref.is_none() {
-                    let parsed = sub.scope(f.tref, TrackReferenceBox::decode_wire)?;
+                } else if t == FourCC::TREF {
+                    let errors = scan.as_mut().map(|s| &mut s.track().reference_error);
+                    let parsed = sub.scope(f.tref, |sc| TrackReferenceBox::read(sc, errors))?;
                     finish_exact_sub(sub)?;
-                    tref = Some(parsed);
+                    if let Some(first) = &mut tref {
+                        let Some(scan) = &mut scan else {
+                            return Err(duplicate_tref());
+                        };
+                        scan.track()
+                            .reference_error
+                            .get_or_insert_with(duplicate_tref);
+                        first.references.extend(parsed.references);
+                    } else {
+                        tref = Some(parsed);
+                    }
                 } else if t == FourCC::TRGR {
                     trgr = Some(sub.scope(f.trgr, TrackGroupBox::decode_wire)?);
                     finish_exact_sub(sub)?;
@@ -873,6 +896,9 @@ pub struct TrackInventory {
     pub media_header: Option<MediaHeaderBox>,
     pub handler: Option<HandlerBox>,
     pub entries: Vec<DescriptionExtent>,
+    /// Recoverable tref violation. Retained identifiers are evidence, not
+    /// authority to accept a malformed reference for playback.
+    pub reference_error: Option<Mp4FormatError>,
     pub error: Option<Mp4FormatError>,
 }
 

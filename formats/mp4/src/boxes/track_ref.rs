@@ -13,9 +13,36 @@ use crate::{
     header::{decode_child_boxes_checked, encode_box},
 };
 
+const MAX_REFERENCE_BYTES: usize = 64 * 1024 * 1024;
+const ID_BYTES: usize = size_of::<u32>();
+
+fn charge(remaining: &mut usize, bytes: usize) -> Result<(), Mp4FormatError> {
+    *remaining = remaining
+        .checked_sub(size_of::<TrackReferenceTypeBox>())
+        .and_then(|left| left.checked_sub(bytes))
+        .ok_or(Mp4FormatError::SizeOverflow("expanded track references"))?;
+    Ok(())
+}
+
+// Strict decoding fails at the violating field. During discovery keep
+// every physically present ID, including repeated ones, so later targets
+// cannot become independently playable by damaging the first reference.
+fn report(
+    scan: Option<&mut Option<Mp4FormatError>>,
+    error: Mp4FormatError,
+) -> Result<(), Mp4FormatError> {
+    let Some(slot) = scan else { return Err(error) };
+    slot.get_or_insert(error);
+    Ok(())
+}
+
 /// Single reference child inside `TrackReferenceBox` (`tref`), e.g. `cdsc`, `sync`, `dpnd`, `subt`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "tref_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.3.3.2")]
+#[wire_transient(
+    incomplete_id,
+    doc = "Incomplete final identifier in a damaged reference during discovery."
+)]
 pub struct TrackReferenceTypeBox {
     /// Four-character box type from the enclosing child box header naming the reference relation (such as 'cdsc', 'sync', 'dpnd', or 'subt').
     #[wire(fourcc)]
@@ -64,24 +91,41 @@ impl WireInspectWith<FourCC> for TrackReferenceTypeBox {
         c: &mut C,
         reference_type: FourCC,
     ) -> Result<Self, Self::Error> {
+        Self::read(c, reference_type, None)
+    }
+}
+
+impl TrackReferenceTypeBox {
+    fn read<C: ByteCursor>(
+        c: &mut C,
+        reference_type: FourCC,
+        mut scan: Option<&mut Option<Mp4FormatError>>,
+    ) -> Result<Self, Mp4FormatError> {
         Self::check_type(reference_type)?;
         let f = &Self::F;
-        if !c.remaining().is_multiple_of(4) {
-            return Err(Mp4FormatError::InvalidField {
-                box_type: reference_type,
-                field: "track_ids",
-                reason: "trailing non-4-byte-aligned track IDs".to_owned(),
-            });
+        if !c.remaining().is_multiple_of(ID_BYTES) {
+            report(
+                scan.as_deref_mut(),
+                Mp4FormatError::InvalidField {
+                    box_type: reference_type,
+                    field: "track_ids",
+                    reason: "trailing non-4-byte-aligned track IDs".to_owned(),
+                },
+            )?;
         }
-        let mut track_ids = Vec::with_capacity(c.remaining() / 4);
+        let mut budget = MAX_REFERENCE_BYTES;
+        charge(&mut budget, c.remaining())?;
+        let mut track_ids = Vec::with_capacity(c.remaining() / ID_BYTES);
         let mut seen = HashSet::new();
-        let mut idx = 0u32;
-        while c.has_remaining() {
-            let id = c.u32_be_indexed(f.track_ids, idx)?;
-            Self::record_id(reference_type, &mut seen, id)
-                .map_err(|e| c.field_error(f.track_ids, e))?;
+        while c.remaining() >= ID_BYTES {
+            let id = c.u32_be_indexed(f.track_ids, track_ids.len() as u32)?;
+            if let Err(error) = Self::record_id(reference_type, &mut seen, id) {
+                report(scan.as_deref_mut(), c.field_error(f.track_ids, error))?;
+            }
             track_ids.push(id);
-            idx = idx.saturating_add(1);
+        }
+        if c.has_remaining() {
+            c.advance(f.incomplete_id, c.remaining())?;
         }
         Ok(Self {
             reference_type,
@@ -95,6 +139,8 @@ impl WireEncode for TrackReferenceTypeBox {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         Self::check_type(self.reference_type)?;
+        let mut budget = MAX_REFERENCE_BYTES;
+        charge(&mut budget, size_of_val(self.track_ids.as_slice()))?;
         let mut seen = HashSet::new();
         for &id in &self.track_ids {
             Self::record_id(self.reference_type, &mut seen, id)?;
@@ -154,9 +200,21 @@ impl WireInspect for TrackReferenceBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::read(c, None)
+    }
+}
+
+impl TrackReferenceBox {
+    pub(super) fn read<C: ByteCursor>(
+        c: &mut C,
+        mut scan: Option<&mut Option<Mp4FormatError>>,
+    ) -> Result<Self, Mp4FormatError> {
         let f = &Self::F;
         let mut references = Vec::new();
         let mut seen = HashSet::new();
+        let mut duplicate = None;
+        let recovering = scan.is_some();
+        let mut budget = MAX_REFERENCE_BYTES;
         decode_child_boxes_checked(
             c,
             f.child_box,
@@ -164,8 +222,10 @@ impl WireInspect for TrackReferenceBox {
             f.box_payload,
             0,
             |t| {
-                if !Self::is_free_space(t) {
-                    Self::record_type(&mut seen, t)?;
+                if !Self::is_free_space(t)
+                    && let Err(error) = Self::record_type(&mut seen, t)
+                {
+                    report(recovering.then_some(&mut duplicate), error)?;
                 }
                 Ok(())
             },
@@ -173,15 +233,19 @@ impl WireInspect for TrackReferenceBox {
                 if Self::is_free_space(hdr.box_type) {
                     sub.scope(f.free_space, FreeSpaceBox::decode_wire)?;
                 } else {
+                    charge(&mut budget, sub.remaining())?;
                     let idx = references.len() as u32;
                     let entry = sub.scope_indexed(f.references, idx, |sc| {
-                        TrackReferenceTypeBox::decode_wire_with(sc, hdr.box_type)
+                        TrackReferenceTypeBox::read(sc, hdr.box_type, scan.as_deref_mut())
                     })?;
                     references.push(entry);
                 }
                 Ok(())
             },
         )?;
+        if let Some(error) = duplicate {
+            report(scan, error)?;
+        }
         Ok(Self { references })
     }
 }
@@ -200,7 +264,9 @@ impl WireEncode for TrackReferenceBox {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         let mut seen = HashSet::new();
+        let mut budget = MAX_REFERENCE_BYTES;
         for entry in &self.references {
+            charge(&mut budget, size_of_val(entry.track_ids.as_slice()))?;
             Self::record_type(&mut seen, entry.reference_type)?;
         }
         writer.transaction(|w| {
