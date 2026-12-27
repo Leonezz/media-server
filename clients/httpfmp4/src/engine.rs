@@ -1170,7 +1170,7 @@ mod tests {
             let mut demux = SegmentPurpose::CmafPlayback.hls_demux(Default::default());
             demux.set_manifest_codecs(ManifestCodecs::parse(Some("av02.0000M")).unwrap());
             let mut data = vec![0; packets * TS_PACKET_LEN];
-            for packet in data.chunks_exact_mut(TS_PACKET_LEN) {
+            for packet in data.as_chunks_mut::<TS_PACKET_LEN>().0 {
                 packet[0] = TS_SYNC_BYTE;
             }
             let mut tap = CollectTap::default();
