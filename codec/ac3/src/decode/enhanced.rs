@@ -88,25 +88,8 @@ impl WireInspectWith<Pending<'_>> for DecodedPcm<Eac3Frame> {
     type Error = Ac3Error;
     const SCHEMA: &'static StructSchema = &Eac3Frame::SCHEMA;
     fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: Pending<'_>) -> Result<Self, Self::Error> {
-        decode_frame(c, ctx, FrameScope::Standalone)
-    }
-}
-
-pub(super) enum FrameScope {
-    Standalone,
-    Programme,
-}
-
-/// Both packet and standalone decoding share BSI, block syntax and the
-/// syncframe-local CRC seed. Only a packet establishes a parent programme.
-pub(super) fn decode_frame(
-    c: &mut impl ByteCursor,
-    mut ctx: Pending<'_>,
-    scope: FrameScope,
-) -> Result<DecodedPcm<Eac3Frame>, Ac3Error> {
-    let seed = frame_seed(c);
-    let (frame, samples) = Eac3Frame::read_with(c, |b, kind, id, bsi, size| {
-        if let FrameScope::Standalone = scope {
+        let seed = frame_seed(c);
+        let (frame, samples) = Eac3Frame::read_with(c, |b, kind, id, bsi, size| {
             match (kind, id) {
                 (Eac3StreamType::Dependent, _) => {
                     return Err(Ac3Error::UnsupportedEac3(Eac3Feature::DependentSubstream));
@@ -114,19 +97,32 @@ pub(super) fn decode_frame(
                 (_, 0) => {}
                 _ => return Err(Ac3Error::UnsupportedEac3(Eac3Feature::AdditionalService)),
             }
-        }
-        let plan = frame_plan(b, bsi, kind, size)?;
-        let samples = ctx.read_blocks(b, (size - 2) * 8, bsi.decoder_config(), seed, Some(plan))?;
-        Ok((Syntax::F.fill, samples))
-    })?;
-    frame.validate_crc()?;
-    let bsi = frame.bsi();
-    let channels = ordered(bsi.acmod(), bsi.lfeon, bsi.chanmap);
-    Ok(DecodedPcm {
-        header: frame,
-        samples,
-        channels,
-    })
+            decode_audio(b, ctx, kind, bsi, size, seed)
+        })?;
+        frame.validate_crc()?;
+        let bsi = frame.bsi();
+        let channels = ordered(bsi.acmod(), bsi.lfeon, bsi.chanmap);
+        Ok(Self {
+            header: frame,
+            samples,
+            channels,
+        })
+    }
+}
+
+/// Both standalone and admitted programme frames use the same block
+/// syntax, synthesis and syncframe-local CRC seed.
+pub(super) fn decode_audio(
+    b: &mut impl BitCursor,
+    mut ctx: Pending<'_>,
+    kind: Eac3StreamType,
+    bsi: &EnhancedBitStreamInfo,
+    size: usize,
+    seed: u16,
+) -> Result<(wire_codec::ScopeSpec, Vec<f32>), Ac3Error> {
+    let plan = frame_plan(b, bsi, kind, size)?;
+    let samples = ctx.read_blocks(b, (size - 2) * 8, bsi.decoder_config(), seed, Some(plan))?;
+    Ok((Syntax::F.fill, samples))
 }
 
 /// Expand all independent and dependent audio blocks without selecting a
@@ -156,12 +152,12 @@ impl WireInspectWith<Eac3BlockScan<'_>> for Eac3Packet {
         scan: Eac3BlockScan<'_>,
     ) -> Result<Self, Ac3Error> {
         let mut unsupported = None;
-        let packet = Self::read_with(c, |sub, _| {
+        let packet = Self::read_with(c, |sub, slot| {
             if (scan.cancelled)() {
                 return Err(Ac3Error::Cancelled);
             }
             let seed = frame_seed(sub);
-            let (frame, ()) = Eac3Frame::read_with(sub, |b, kind, _, bsi, size| {
+            let frame = slot.read(sub, |b, _, kind, bsi, size| {
                 let result = frame_plan(b, bsi, kind, size).and_then(|plan| {
                     let mut state = Blocks::new(bsi.decoder_config(), seed, Some(plan));
                     for index in 0..bsi.blocks() {
@@ -170,12 +166,12 @@ impl WireInspectWith<Eac3BlockScan<'_>> for Eac3Packet {
                     Ok(())
                 });
                 match result {
-                    Ok(()) => Ok((Syntax::F.fill, ())),
+                    Ok(()) => Ok(Syntax::F.fill),
                     // Preserve the exact failing field and continue at the
                     // next frame. No block state crosses this boundary.
                     Err(error @ Ac3Error::UnsupportedEac3(_)) => {
                         unsupported.get_or_insert(error);
-                        Ok((Eac3Frame::F.audio_blocks_and_fill, ()))
+                        Ok(Eac3Frame::F.audio_blocks_and_fill)
                     }
                     Err(error) => Err(error),
                 }
@@ -190,7 +186,7 @@ impl WireInspectWith<Eac3BlockScan<'_>> for Eac3Packet {
     }
 }
 
-fn frame_seed(c: &impl ByteCursor) -> u16 {
+pub(super) fn frame_seed(c: &impl ByteCursor) -> u16 {
     // The exact record ends in CRC2. Use it as a repeatable noise seed.
     let mut tail = [0; 2];
     c.peek_tail(&mut tail);
