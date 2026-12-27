@@ -5,8 +5,8 @@ use analyzer_core::{
     export::{ExistingFile, write_export},
 };
 use analyzer_playback::{
-    AudioAnalysis, AudioContext, AudioDecoder, AudioOrigin, AudioRegion, DecodedAudioChunk,
-    frame::measured_ranges,
+    AudioAnalysis, AudioContext, AudioCursor, AudioDecoder, AudioOrigin, AudioProgram, AudioRegion,
+    DecodedAudioChunk, frame::measured_ranges,
 };
 use analyzer_runtime::context::{analyze_audio_context, bin_samples, decode_audio_interval};
 use serde_json::{Value, json};
@@ -18,16 +18,45 @@ use crate::{
     selection::{self, Clock},
 };
 
-/// The selected programme applies to every chunk in the window, including
-/// PCM-only jobs that deliberately omit syntax probes.
-pub(crate) fn describe_pcm(data: &mut Value, key: &str, frame: &MediaFrame) {
-    if let Some(id) = frame
-        .codec
-        .id()
-        .and_then(|codec| analyzer_decode::playback().audio_provider(codec))
-        .and_then(|provider| provider.independent_substream)
-    {
-        data[key] = json!({"independent_substream":id, "other_substreams":"excluded"});
+pub(crate) fn program(id: Option<u8>, with_dependents: bool) -> Option<AudioProgram> {
+    id.map(|id| {
+        if with_dependents {
+            AudioProgram::Complete(id)
+        } else {
+            AudioProgram::Independent(id)
+        }
+    })
+}
+
+fn cursor(requested: Option<AudioProgram>) -> AudioCursor {
+    let mut decoder = analyzer_decode::playback().audio();
+    decoder.select_program(requested);
+    decoder
+}
+
+/// Describe the same selection for PCM-only windows and single-frame jobs.
+pub(crate) fn describe_pcm(
+    data: &mut Value,
+    key: &str,
+    frame: &MediaFrame,
+    requested: Option<AudioProgram>,
+) {
+    let default = || {
+        frame
+            .codec
+            .id()
+            .and_then(|codec| analyzer_decode::playback().audio_provider(codec))
+            .and_then(|provider| provider.default_program())
+    };
+    if let Some(selection) = requested.or_else(default) {
+        data[key] = match selection {
+            AudioProgram::Independent(id) => {
+                json!({"independent_substream":id,"other_substreams":"excluded"})
+            }
+            AudioProgram::Complete(id) => {
+                json!({"independent_substream":id,"other_substreams":"associated_dependents"})
+            }
+        };
     }
 }
 
@@ -66,16 +95,15 @@ pub(super) fn run(
         }),
         json!({}),
     );
+    let selected = program(q.program, q.with_dependents);
     if q.window.is_some() || matches!(q.operation, Operation::Waveform | Operation::Spectrogram) {
-        window(s, q, frame, &mut report)?;
+        window(s, q, frame, selected, &mut report)?;
     } else {
-        let pcm = analyzer_decode::playback()
-            .audio()
-            .decode_audio(s, frame.id)?;
+        let pcm = cursor(selected).decode_audio(s, frame.id)?;
         let analysis = pcm.analysis();
         measure(q, &analysis, &mut report)?;
     }
-    describe_pcm(&mut report.data, "pcm_scope", frame);
+    describe_pcm(&mut report.data, "pcm_scope", frame, selected);
     Ok(report)
 }
 
@@ -166,11 +194,12 @@ fn window(
     s: &AnalysisSession,
     q: &Request,
     frame: &MediaFrame,
+    selected: Option<AudioProgram>,
     report: &mut Report,
 ) -> Result<(), ProbeError> {
     let seconds = q.window.unwrap_or(5);
     let ctx = analyze_audio_context(
-        analyzer_decode::playback(),
+        cursor(selected),
         s,
         frame.id,
         seconds,
@@ -309,11 +338,12 @@ pub(crate) fn interval(
     s: &AnalysisSession,
     track: Option<u32>,
     record: Option<u32>,
+    selected: Option<AudioProgram>,
     bounds: Range<i64>,
 ) -> Result<(&MediaFrame, DecodedAudioChunk), ProbeError> {
     let frame = interval_start(s, track, record, bounds.start)?;
     let pcm = decode_audio_interval(
-        analyzer_decode::playback(),
+        cursor(selected),
         s,
         frame.id,
         bounds,
@@ -328,7 +358,8 @@ fn wav(s: &AnalysisSession, q: &Request, input: &InputArgs) -> Result<Report, Pr
         .as_ref()
         .ok_or(ProbeError::Usage("wav requires --output"))?;
     let bounds = validate_interval(q.from, q.to)?;
-    let (frame, pcm) = interval(s, q.track, q.record, bounds.clone())?;
+    let selected = program(q.program, q.with_dependents);
+    let (frame, pcm) = interval(s, q.track, q.record, selected, bounds.clone())?;
     let count = pcm.samples.len() / pcm.layout.len();
     let bytes = analyzer_runtime::wave_bytes(&pcm, 0..count)?;
     write_export(path, &bytes, &input.paths(), ExistingFile::Reject)?;
@@ -339,6 +370,6 @@ fn wav(s: &AnalysisSession, q: &Request, input: &InputArgs) -> Result<Report, Pr
         json!({"sample_rate":pcm.sample_rate,"samples_per_channel":count,"channels":pcm.layout.len(),
             "format":"f32le","wav_bytes":bytes.len()}),
     );
-    describe_pcm(&mut report.data, "pcm_scope", frame);
+    describe_pcm(&mut report.data, "pcm_scope", frame, selected);
     Ok(report)
 }

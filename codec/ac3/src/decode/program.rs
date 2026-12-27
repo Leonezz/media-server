@@ -46,6 +46,9 @@ impl Eac3Selection {
 pub struct Eac3FrameBlocks {
     pub frame: usize,
     pub first_block: usize,
+    /// For each entry of BlockInfo::channels, its final interleaved slot.
+    /// An overwritten independent channel has no direct output.
+    pub output_channels: Vec<Option<usize>>,
     pub blocks: Vec<BlockInfo>,
 }
 
@@ -249,6 +252,9 @@ impl WireInspectWith<PacketRead<'_>> for DecodedPcm<Eac3Packet> {
         };
         ctx.decoder.dependents.truncate(dependent_count);
         let width = 1 + dependent_count;
+        let routes = (dependent_count != 0)
+            .then(|| program.routes())
+            .transpose()?;
         if let Some(frames) = ctx.frames {
             let mut first_block = 0;
             for ((start, group), decoded) in program.groups().zip(streams.chunks_exact_mut(width)) {
@@ -256,6 +262,17 @@ impl WireInspectWith<PacketRead<'_>> for DecodedPcm<Eac3Packet> {
                     frames.push(Eac3FrameBlocks {
                         frame: start + slot,
                         first_block,
+                        output_channels: stream
+                            .channels
+                            .iter()
+                            .enumerate()
+                            .map(|(index, &channel)| match routes.as_deref() {
+                                Some(routes) => routes.iter().position(|route| {
+                                    route.frame == slot && route.channel == channel
+                                }),
+                                None => Some(index),
+                            })
+                            .collect(),
                         blocks: std::mem::take(&mut stream.blocks),
                     });
                 }
@@ -263,15 +280,14 @@ impl WireInspectWith<PacketRead<'_>> for DecodedPcm<Eac3Packet> {
             }
         }
 
-        let (channels, samples) = if dependent_count == 0 {
-            independent_pcm(streams)
-        } else {
-            interleave(
-                program,
+        let (channels, samples) = match routes {
+            None => independent_pcm(streams),
+            Some(routes) => interleave(
+                routes,
                 &streams,
                 width,
                 packet.samples_per_channel() as usize,
-            )?
+            ),
         };
         Ok(Self {
             header: packet,
@@ -296,13 +312,11 @@ fn independent_pcm(streams: Vec<DecodedStream>) -> (Vec<Channel>, Vec<f32>) {
 /// Render each source once into its own destination slot. Simultaneous
 /// dependent frames share the group's interval, including short groups.
 fn interleave(
-    program: crate::Eac3Program<'_>,
+    routes: Vec<crate::Eac3Route>,
     streams: &[DecodedStream],
     width: usize,
     n: usize,
-) -> Result<(Vec<Channel>, Vec<f32>), Ac3Error> {
-    let routes = program.routes()?;
-
+) -> (Vec<Channel>, Vec<f32>) {
     let mut pcm = vec![0.; n * routes.len()];
     for (out, route) in routes.iter().enumerate() {
         // A custom map follows bitstream order. Each transform has
@@ -324,5 +338,5 @@ fn interleave(
         }
     }
 
-    Ok((routes.into_iter().map(|r| r.channel).collect(), pcm))
+    (routes.into_iter().map(|r| r.channel).collect(), pcm)
 }

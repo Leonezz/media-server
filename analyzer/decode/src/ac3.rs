@@ -1,4 +1,4 @@
-//! Keep native speakers and the primary time-domain blocks. Monitoring and
+//! Keep native speakers and the selected time-domain blocks. Monitoring and
 //! optional dynamic range processing must not change the measured spectrum.
 mod enhanced;
 
@@ -11,12 +11,12 @@ use analyzer_inputs::{
     effective_audio_config, units,
 };
 use analyzer_playback::{
-    AudioDecoder, AudioProbe, AudioPurpose, AudioRegion, AudioSeries, ChannelLayout, DecodeError,
-    DecodeResult, DecodedAudioChunk, FrameError, Speaker,
+    AudioBackend, AudioDecoder, AudioProbe, AudioProgram, AudioPurpose, AudioRegion, AudioSeries,
+    ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk, FrameError, Speaker,
 };
 use codec_ac3::{
     Ac3Config, Channel,
-    decode::{BlockInfo, Decoder, Eac3Decoder, Eac3Selection, SpectrumInfo},
+    decode::{BlockInfo, Decoder, Eac3Decoder, Eac3FrameBlocks, Eac3Selection, SpectrumInfo},
 };
 use codec_common::audio::AudioConfig;
 use wire_codec::{InspectFocus, WireDecode};
@@ -46,11 +46,20 @@ impl Default for Ac3Decoder {
 }
 
 impl Ac3Decoder {
-    pub(super) fn enhanced() -> Self {
-        Self {
-            stream: Stream::Enhanced(decoder().into_program(Eac3Selection::default())),
+    pub(super) fn enhanced(
+        program: AudioProgram,
+        frame: &analyzer_core::MediaFrame,
+    ) -> DecodeResult<AudioBackend> {
+        let id = codec_ac3::Eac3ProgramId::try_from(program.id())
+            .map_err(|error| AudioIssue::from(error).at(frame, "eac3.select"))?;
+        let selection = match program {
+            AudioProgram::Independent(_) => Eac3Selection::Independent(id),
+            AudioProgram::Complete(_) => Eac3Selection::Complete(id),
+        };
+        Ok(Box::new(Self {
+            stream: Stream::Enhanced(decoder().into_program(selection)),
             position: None,
-        }
+        }))
     }
 }
 
@@ -256,19 +265,29 @@ fn probe(
         title: "AC-3",
         fields,
         sources: access.origins(0..frame.frame_size() * 8)?,
-        regions: block_regions(access, blocks, 0, cfg.acmod(), layout)?,
+        regions: block_regions(access, BlockSource::Standard(blocks), cfg.acmod(), layout)?,
     })
+}
+
+#[derive(Clone, Copy)]
+enum BlockSource<'a> {
+    Standard(&'a [BlockInfo]),
+    Enhanced(&'a Eac3FrameBlocks),
 }
 
 fn block_regions(
     access: &Access<'_>,
-    blocks: &[BlockInfo],
-    first_block: usize,
+    source: BlockSource<'_>,
     acmod: u8,
     layout: &ChannelLayout,
 ) -> Result<Vec<AudioRegion>, AudioIssue> {
     let mut regions = Vec::new();
+    let (blocks, first_block) = match source {
+        BlockSource::Standard(blocks) => (blocks, 0),
+        BlockSource::Enhanced(frame) => (frame.blocks.as_slice(), frame.first_block),
+    };
     for (local, block) in blocks.iter().enumerate() {
+        let start = regions.len();
         let idx = first_block + local;
         let samples = idx * 256..(idx + 1) * 256;
         let mut block_fields = vec![
@@ -325,12 +344,27 @@ fn block_regions(
             regions.push(region);
         }
         for (index, channel) in block.channels.iter().enumerate() {
+            let output = match source {
+                BlockSource::Standard(_) => index,
+                BlockSource::Enhanced(frame) => {
+                    let Some(output) = frame.output_channels[index] else {
+                        continue;
+                    };
+                    output
+                }
+            };
             let mut region = spectrum(
-                format!("Block {idx} · {}", layout.label(index)),
+                format!("Block {idx} · {}", layout.label(output)),
                 samples.clone(),
                 &channel.spectrum,
             );
-            if channel.channel != Channel::LowFrequency {
+            if matches!(source, BlockSource::Enhanced(_)) {
+                region.fields.push(("Output channel", output.to_string()));
+            }
+            if !matches!(
+                channel.channel,
+                Channel::LowFrequency | Channel::LowFrequency2
+            ) {
                 region.fields.extend([
                     (
                         "Transform",
@@ -347,6 +381,16 @@ fn block_regions(
                 ]);
             }
             regions.push(region);
+        }
+        if let BlockSource::Enhanced(frame) = source {
+            // The coded block is the evidence boundary, including any
+            // rematrix and coupling shared by its output channels.
+            let (head, spectra) = regions[start..].split_at_mut(1);
+            head[0].fields.push(("Sync frame", frame.frame.to_string()));
+            for region in spectra {
+                region.fields.push(("Sync frame", frame.frame.to_string()));
+                region.sources.clone_from(&head[0].sources);
+            }
         }
     }
     Ok(regions)
@@ -373,9 +417,13 @@ impl AudioDecoder for Ac3Decoder {
             self.stream.reset();
             // Only the previous overlap tail crosses a syncframe boundary.
             if let Some(prior) = access.prior(1).map_err(failed)? {
-                self.stream
-                    .decode(&prior, AudioPurpose::Pcm)
-                    .map_err(|issue| issue.at(prior.frame, preroll))?;
+                match &mut self.stream {
+                    stream @ Stream::Standard(_) => {
+                        stream.decode(&prior, AudioPurpose::Pcm).map(drop)
+                    }
+                    Stream::Enhanced(decoder) => enhanced::preroll(decoder, &prior),
+                }
+                .map_err(|issue| issue.at(prior.frame, preroll))?;
             }
         }
         check(cancelled).map_err(failed)?;

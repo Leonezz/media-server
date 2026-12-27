@@ -143,11 +143,23 @@ pub(super) fn audio(
     range: Range<i64>,
     left_record: Option<u32>,
     right_record: Option<u32>,
+    left_program: Option<analyzer_playback::AudioProgram>,
+    right_program: Option<analyzer_playback::AudioProgram>,
 ) -> Result<Report, ProbeError> {
-    let (left, a) =
-        audio::decode::interval(s.left, s.filter.left_track, left_record, range.clone())?;
-    let (right, b) =
-        audio::decode::interval(s.right, s.filter.right_track, right_record, range.clone())?;
+    let (left, a) = audio::decode::interval(
+        s.left,
+        s.filter.left_track,
+        left_record,
+        left_program,
+        range.clone(),
+    )?;
+    let (right, b) = audio::decode::interval(
+        s.right,
+        s.filter.right_track,
+        right_record,
+        right_program,
+        range.clone(),
+    )?;
     if a.sample_rate != b.sample_rate || a.layout != b.layout || a.samples.len() != b.samples.len()
     {
         return Err(ProbeError::Unavailable(
@@ -172,7 +184,7 @@ pub(super) fn audio(
         "left_track":left.track_id,"right_track":right.track_id, "left_record":left.id,"right_record":right.id}),
         json!({"measurement":"native_f32","sample_rate":a.sample_rate,"rows":rows}),
     );
-    audio::decode::describe_pcm(&mut report.data, "left_pcm_scope", left);
-    audio::decode::describe_pcm(&mut report.data, "right_pcm_scope", right);
+    audio::decode::describe_pcm(&mut report.data, "left_pcm_scope", left, left_program);
+    audio::decode::describe_pcm(&mut report.data, "right_pcm_scope", right, right_program);
     Ok(report)
 }
