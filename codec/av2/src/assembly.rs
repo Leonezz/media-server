@@ -20,7 +20,7 @@ use crate::{
 };
 pub use config::Av2FrameConfig;
 pub use output::{Av2ImplicitOutputs, Av2OutputOrder};
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 use thiserror::Error;
 
 /// A missing dependency or unsupported ordering is never a successfully emitted frame.
@@ -128,8 +128,8 @@ impl Av2CodedFrame {
     pub const fn tile_grid(&self) -> Option<Av2TileGrid> {
         self.tile_grid
     }
-    /// TU indices and parsed ranges of continuation groups. A copied frame
-    /// header or a frame-dependent grid leaves the range explicitly unknown.
+    /// TU indices and continuation ranges, including copied headers and
+    /// frame-dependent grids. See `info().tile_groups` for each tile's bytes.
     pub fn continuations(&self) -> &[(usize, Option<Av2Continuation>)] {
         &self.continuations
     }
@@ -153,9 +153,16 @@ pub enum Av2RandomAccess {
     NotSignalled,
 }
 
+/// A stable identity for a committed unit. A clone of the assembler can
+/// branch here, without making later units on different branches adjacent.
+#[derive(Debug, Clone, Default)]
+pub struct Av2AssemblyPosition(Arc<()>);
+
 /// One fully delimited and structurally assembled temporal unit.
 #[derive(Debug, Clone)]
 pub struct Av2TemporalUnit {
+    previous: Option<Av2AssemblyPosition>,
+    position: Av2AssemblyPosition,
     obus: Vec<Av2LocatedObu>,
     frames: Vec<Av2CodedFrame>,
     encoded_len: usize,
@@ -163,6 +170,16 @@ pub struct Av2TemporalUnit {
 }
 
 impl Av2TemporalUnit {
+    pub fn position(&self) -> Av2AssemblyPosition {
+        self.position.clone()
+    }
+
+    pub fn follows(&self, position: &Av2AssemblyPosition) -> bool {
+        self.previous
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(&p.0, &position.0))
+    }
+
     pub fn obus(&self) -> &[Av2LocatedObu] {
         &self.obus
     }
@@ -223,14 +240,16 @@ impl Av2TemporalUnit {
                             * size_of::<(usize, Option<Av2Continuation>)>(),
                     )
             }));
-        bytes.fold(records.saturating_add(frames), usize::saturating_add)
+        let identities = (1 + usize::from(self.previous.is_some())) * 2 * size_of::<usize>();
+        identities.saturating_add(bytes.fold(records.saturating_add(frames), usize::saturating_add))
     }
 }
 
 /// One elementary stream. Use a separate instance per independently ordered
 /// input and call reset() on discontinuities or failures in the OBU decoder.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Av2TemporalAssembler {
+    last: Option<Av2AssemblyPosition>,
     pending: Vec<Av2LocatedObu>,
     encoded_len: usize,
     metadata: MetadataBudget,
@@ -292,10 +311,24 @@ impl Av2TemporalAssembler {
                 unit::assemble(records, bytes, &mut self.parameters)
             },
         );
-        if result.is_err() {
-            self.parameters.discard_in_band();
+        self.commit(result)
+    }
+
+    fn commit(
+        &mut self,
+        result: Av2CodecResult<Av2TemporalUnit>,
+    ) -> Av2CodecResult<Av2TemporalUnit> {
+        match result {
+            Ok(mut unit) => {
+                unit.previous = self.last.replace(unit.position());
+                Ok(unit)
+            }
+            Err(error) => {
+                self.last = None;
+                self.parameters.discard_in_band();
+                Err(error)
+            }
         }
-        result
     }
 
     fn require_boundary(&self, offset: usize) -> Av2CodecResult<()> {
@@ -379,6 +412,7 @@ impl Av2TemporalAssembler {
             )
         };
         let len = bounds.inspect_err(|_| {
+            self.last = None;
             self.pending.clear();
             self.encoded_len = 0;
             self.metadata = MetadataBudget::default();
@@ -402,9 +436,6 @@ impl Av2TemporalAssembler {
             std::mem::take(&mut self.encoded_len),
             &mut self.parameters,
         );
-        if result.is_err() {
-            self.parameters.discard_in_band();
-        }
-        result.map(Some)
+        self.commit(result).map(Some)
     }
 }

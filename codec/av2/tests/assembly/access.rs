@@ -1,0 +1,264 @@
+//! Reference availability across temporal units and random-access points.
+
+use super::*;
+
+fn open_key() -> Av2Obu {
+    let mut bits = MsbBitWriter::new();
+    bits.write_bits(3, 0b111).unwrap(); // first group, MFH 0, sequence 0
+    bits.write_bits(3, 0).unwrap(); // no long-term ID
+    bits.write_bits(3, 0).unwrap(); // no long-term dependencies
+    bits.write_bit(true); // implicit output
+    bits.write_bit(false); // no size override
+    bits.write_bits(7, 0).unwrap();
+    bits.write_bits(3, 0).unwrap(); // refresh slot 0
+    bits.write_bits(3, 0).unwrap(); // screen content, intra BC, disable CDF
+    intra_tools(&mut bits);
+    bits.byte_align_zero();
+    bits.write_bits(8, 0xb0).unwrap();
+    obu(Kind::OpenLoopKey, bits)
+}
+
+#[test]
+fn first_regular_after_open_access_discards_unknown_and_leading_slots() {
+    let mut a = Av2TemporalAssembler::default();
+    let open = assemble(&mut a, vec![td(), seq(), open_key()]).unwrap();
+    assert_eq!(open.random_access(), Av2RandomAccess::OpenOrSwitch);
+    assert_eq!(open.frames()[0].info().refresh_mask(), Some(1));
+    let leading = |slot| {
+        picture_at(
+            Kind::LeadingTileGroup,
+            0,
+            Av2Output::Immediate,
+            None,
+            1,
+            slot,
+        )
+    };
+    assemble(&mut a, vec![td(), leading(2)]).unwrap();
+    let next = assemble(&mut a, vec![td(), regular()]).unwrap();
+    let info = next.frames()[0].info();
+    assert_eq!(info.reference_slots(), Some(&[0][..]));
+    assert!(info.has_all_tiles());
+    assert!(!info.missing_reference_history());
+    assert!(
+        assemble(
+            &mut a,
+            vec![td(), finish_inter(explicit_inter_header(2, 3, None))]
+        )
+        .is_err()
+    );
+
+    let open = assemble(&mut a, vec![td(), seq(), open_key()]).unwrap();
+    let mut state = Av2ReferenceState::default();
+    state.observe(&open.frames()[0], true);
+    let overwrite = leading(0);
+    let trace = Av2FrameInfo::inspect_bytes_with(
+        overwrite.payload().clone(),
+        Av2FrameContext {
+            header: overwrite.header(),
+            sequence: open.frames()[0].config().sequence(),
+            multi_frame: None,
+            references: Some(&state),
+            first_picture_in_tu: true,
+        },
+    );
+    assert!(trace.parsed.is_err());
+    assert_eq!(
+        trace
+            .tree
+            .find_by_path("frame_header_info.parameters.frame_to_refresh")
+            .unwrap()
+            .status,
+        NodeStatus::Invalid
+    );
+    assert!(assemble(&mut a, vec![td(), overwrite]).is_err());
+}
+
+fn ras_with_slot(id: u8, slot: u8) -> Av2Obu {
+    let mut bits = MsbBitWriter::new();
+    bits.write_bits(3, 0b111).unwrap();
+    bits.write_bit(true); // restricted prediction
+    bits.write_bits(3, 1).unwrap(); // one long-term dependency
+    bits.write_bits(3, id.into()).unwrap();
+    bits.write_bit(true); // immediate output, size override inferred
+    bits.write_bits(7, 1).unwrap();
+    bits.write_bits(3, 1).unwrap(); // one explicit reference
+    bits.write_bits(3, slot.into()).unwrap();
+    bits.write_bits(7, 127).unwrap();
+    bits.write_bits(7, 95).unwrap();
+    inter_tools(&mut bits, true);
+    bits.byte_align_zero();
+    bits.write_bits(8, 0xb0).unwrap();
+    obu(Kind::RasFrame, bits)
+}
+
+#[test]
+fn ras_retains_only_listed_long_term_slots_and_one_new_picture() {
+    let mut a = Av2TemporalAssembler::default();
+    let key = assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
+    assert_eq!(key.frames()[0].info().long_term_id_plus_1, Some(1));
+    let res = assemble(&mut a, vec![td(), seq(), ras_with_slot(0, 0)]).unwrap();
+    assert_eq!(res.random_access(), Av2RandomAccess::OpenOrSwitch);
+    let info = res.frames()[0].info();
+    assert_eq!(info.refresh_mask(), Some(0xfe));
+    assert_eq!(info.reference_slots(), Some(&[0][..]));
+    assert!(info.has_all_tiles());
+
+    let next = finish_inter(explicit_inter_header(1, 3, Some(0)));
+    assert!(
+        assemble(&mut a, vec![td(), next]).unwrap().frames()[0]
+            .info()
+            .has_all_tiles()
+    );
+    let nonexistent = finish_inter(explicit_inter_header(2, 3, None));
+    assert!(assemble(&mut a, vec![td(), nonexistent]).is_err());
+
+    for bad in [
+        ras_with_slot(1, 0),
+        ras_with_slot(7, 0),
+        ras_with_slot(0, 1),
+    ] {
+        assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
+        assert!(assemble(&mut a, vec![td(), seq(), bad]).is_err());
+    }
+}
+
+fn global_from(slot: u8, default_model: bool) -> Av2Obu {
+    let mut bits = MsbBitWriter::new();
+    bits.write_bits(3, 0b111).unwrap(); // first group, sequence 0
+    bits.write_bits(3, 0b110).unwrap(); // immediate inter, no size inheritance
+    bits.write_bits(7, 2).unwrap();
+    bits.write_bits(2, 0).unwrap(); // primary derived
+    bits.write_bit(true);
+    bits.write_bits(3, 3).unwrap(); // refresh slot 3
+    bits.write_bit(true); // explicit map
+    bits.write_bits(3, 1).unwrap();
+    bits.write_bits(3, slot.into()).unwrap();
+    bits.write_bit(false); // no MV prediction
+    inter_tools(&mut bits, false);
+    bits.write_bit(true); // global motion
+    bits.write_bit(default_model); // our_ref ns(2)
+    if slot != 0 {
+        bits.write_bit(false); // not global for the unrestricted reference
+    }
+    bits.byte_align_zero();
+    bits.write_bits(8, 0xb0).unwrap();
+    obu(Kind::RegularTileGroup, bits)
+}
+
+#[test]
+fn restricted_slots_cannot_supply_size_or_a_global_motion_predictor() {
+    let sequence = enable_inter_flag("enable_global_motion");
+    let mut a = Av2TemporalAssembler::default();
+    let key = assemble(&mut a, vec![td(), sequence.clone(), clk()]).unwrap();
+    let ras = assemble(&mut a, vec![td(), sequence.clone(), ras_with_slot(0, 0)]).unwrap();
+    let mut state = Av2ReferenceState::default();
+    state.observe(&key.frames()[0], true);
+    state.observe(&ras.frames()[0], true);
+    for (frame, path) in [
+        (
+            finish_inter(explicit_inter_header(0, 3, None)),
+            "frame_header_info.parameters.size_reference[0].found_ref",
+        ),
+        // Slot 0 is restricted. Slot 1 is the RAS whose only saved predictor is restricted.
+        (
+            global_from(0, false),
+            "frame_header_info.global_motion.our_ref",
+        ),
+        (
+            global_from(1, false),
+            "frame_header_info.global_motion.our_ref",
+        ),
+    ] {
+        let ctx = Av2FrameContext {
+            header: frame.header(),
+            references: Some(&state),
+            first_picture_in_tu: true,
+            sequence: &sequence,
+            multi_frame: None,
+        };
+        let report = Av2FrameInfo::inspect_bytes_with(frame.payload().clone(), ctx);
+        assert!(report.parsed.is_err(), "{path}");
+        assert_eq!(
+            report.tree.find_by_path(path).unwrap().status,
+            NodeStatus::Invalid,
+            "{path}"
+        );
+        assert!(assemble(&mut a.clone(), vec![td(), frame]).is_err());
+    }
+    for slot in [0, 1] {
+        let unit = assemble(&mut a.clone(), vec![td(), global_from(slot, true)]).unwrap();
+        let info = unit.frames()[0].info();
+        assert!(info.has_all_tiles());
+        assert_eq!(info.global_motion.as_ref().unwrap().our_ref, 1);
+    }
+}
+
+#[test]
+fn open_key_with_long_term_ids_cannot_wrap_the_order_hint() {
+    let mut a = Av2TemporalAssembler::default();
+    let key = picture_at(Kind::ClosedLoopKey, 0, Av2Output::Immediate, None, 127, 0);
+    let initial = assemble(&mut a, vec![td(), seq(), key]).unwrap();
+    let mut state = Av2ReferenceState::default();
+    state.observe(&initial.frames()[0], true);
+    let open = open_key();
+    let ctx = Av2FrameContext {
+        header: open.header(),
+        references: Some(&state),
+        first_picture_in_tu: true,
+        sequence: initial.frames()[0].config().sequence(),
+        multi_frame: None,
+    };
+    let report = Av2FrameInfo::inspect_bytes_with(open.payload().clone(), ctx);
+    assert!(report.parsed.is_err());
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("frame_header_info.order_hint")
+            .unwrap()
+            .status,
+        NodeStatus::Invalid
+    );
+    assert!(assemble(&mut a, vec![td(), seq(), open]).is_err());
+}
+
+#[test]
+fn hidden_closed_key_can_supply_the_output_of_its_own_unit() {
+    let key = picture(Kind::ClosedLoopKey, 0, Av2Output::NotOutput, None);
+    let show = group(Kind::RegularSef, 0xc6); // slot 0, derive, stop bit
+    let unit = assemble(
+        &mut Av2TemporalAssembler::default(),
+        vec![td(), seq(), key, show],
+    )
+    .unwrap();
+    assert!(unit.is_closed_random_access());
+    assert_eq!(unit.frames()[1].info().display_order_hint(), Some(4));
+    assert_eq!(unit.display_size(), Some((128, 96)));
+}
+
+#[test]
+fn only_applying_grain_requires_a_film_grain_model() {
+    let sequence = new_layout(0xa5);
+    let mut a = Av2TemporalAssembler::default();
+    let unit = assemble(&mut a, vec![td(), sequence.clone(), clk()]).unwrap();
+    assert!(unit.is_closed_random_access());
+    let info = unit.frames()[0].info();
+    assert_eq!(info.header_bits(), Some(43));
+    assert_eq!(info.fgm_id, None);
+    let key = clk();
+    let mut src = MsbBitReader::new(key.payload());
+    let mut bits = MsbBitWriter::new();
+    for _ in 0..43 {
+        bits.write_bit(src.read_bit().unwrap());
+    }
+    bits.write_bit(true);
+    bits.write_bits(3, 5).unwrap();
+    bits.write_bits(16, 0x1234).unwrap();
+    bits.byte_align_zero();
+    bits.write_bits(8, 0xb0).unwrap();
+    let unit = assemble(&mut a, vec![td(), sequence, obu(Kind::ClosedLoopKey, bits)]).unwrap();
+    let info = unit.frames()[0].info();
+    assert_eq!(info.fgm_id, Some(5));
+    assert_eq!(info.grain_seed, Some(0x1234));
+    assert_eq!(unit.random_access(), Av2RandomAccess::RequiresContext);
+}

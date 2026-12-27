@@ -1,13 +1,12 @@
-//! Deterministic tail of a single-tile closed-loop key (§§5.18.2, 5.19).
-//! Stop at the first unsupported conditional branch. In particular, a filter
-//! enable is never interpreted as a later zero alignment bit.
+//! Coding tools shared by intra, inter and switch pictures (§5.18.2).
 
-use super::Av2MultiFrameHeader;
-use crate::{
-    errors::{Av2CodecError, Av2CodecResult},
-    seq::{Av2ChromaFormat, Av2SequenceHeader},
-};
 use wire_codec::{BitCursor, WireSchema};
+
+use super::{
+    Av2Ccso, Av2Cdef, Av2CdefStrength, Av2Gdf, Av2Quantization, Av2Restoration,
+    Av2SegmentQuantization, FrameToolsInput,
+};
+use crate::errors::Av2CodecResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "deblocking_filter_params", spec = media_standards::AV2, syntax = "5.18.5.2", semantics = "6.17.5.2")]
@@ -18,6 +17,9 @@ use wire_codec::{BitCursor, WireSchema};
     doc = "Presence of a coded deblocking filter adjustment."
 )]
 pub struct Av2Deblocking {
+    /// Allow filtering across sub-block edges in an inter frame.
+    #[wire(syntax = "5.18.2", semantics = "6.17.2")]
+    pub allow_df_sub_pu: bool,
     /// Effective vertical Y, horizontal Y, U and V filter flags.
     pub apply_deblocking_filter: [bool; 4],
     /// Raw coded adjustments before bias removal. None means absent.
@@ -25,14 +27,14 @@ pub struct Av2Deblocking {
 }
 
 impl Av2Deblocking {
-    fn parse<B: BitCursor>(
-        b: &mut B,
-        mfh: Option<&Av2MultiFrameHeader>,
-        chroma: bool,
-        width: u32,
-    ) -> Av2CodecResult<Self> {
+    fn parse<B: BitCursor>(b: &mut B, ctx: &FrameToolsInput<'_>) -> Av2CodecResult<Self> {
         let f = Self::F;
-        let inherited = mfh.and_then(|h| h.mfh_apply_deblocking_filter);
+        let chroma = ctx.chroma();
+        let width = u32::from(ctx.seq.sequence_filter_config.df_par_bits_minus_2) + 2;
+        let allow_df_sub_pu = ctx.is_inter()
+            && ctx.seq.sequence_inter_config.enable_df_sub_pu
+            && b.bit(f.allow_df_sub_pu)?;
+        let inherited = ctx.mfh.and_then(|h| h.mfh_apply_deblocking_filter);
         let mut filters = [false; 4];
         for i in 0..filters.len() {
             if i == 2 && !(chroma && (filters[0] || filters[1])) {
@@ -55,171 +57,122 @@ impl Av2Deblocking {
             }
         }
         Ok(Self {
+            allow_df_sub_pu,
             apply_deblocking_filter: filters,
             df_delta_q,
         })
     }
 }
 
-/// Resolved fields after the base quantizer. A partial tail retains the last
-/// signalled decision. Only a located tile payload establishes completion.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "key_frame_tail", spec = media_standards::AV2, syntax = "5.18.2", semantics = "6.17.2")]
-#[wire_scope(
-    plane,
-    syntax = "5.18.7.11",
-    doc = "Restoration tool selection for a plane."
-)]
-#[wire_scope(alignment, syntax = "5.2.4", doc = "One bit of tile-group alignment.")]
+/// Syntax after quantization_params() for a frame with entropy-coded tiles.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "av2_frame_tools", spec = media_standards::AV2, syntax = "5.18.2", semantics = "6.17.2")]
 #[wire_transient(
-    zero_bit,
-    syntax = "5.2.4",
-    doc = "Must be zero before the tile payload."
+    gdf_frame_enable,
+    syntax = "5.18.7.9",
+    doc = "Guided detail filtering is present."
 )]
-pub struct Av2KeyFrameTail {
-    /// Frame uses per-segment parameters.
-    #[wire(syntax = "5.18.7.1", semantics = "6.17.7.1")]
-    pub segmentation_enabled: bool,
-    /// Frame uses quantization matrices.
-    #[wire(syntax = "5.18.6.2", semantics = "6.17.6.2")]
-    pub using_qmatrix: Option<bool>,
-    /// Per-block quantizer adjustments are present.
-    #[wire(syntax = "5.18.7.8", semantics = "6.17.7.4")]
-    pub delta_q_present: Option<bool>,
-    /// Adjustment resolution exponent.
-    #[wire(syntax = "5.18.7.8", semantics = "6.17.7.4")]
-    pub delta_q_res: Option<u8>,
-    /// Effective trellis-coded quantization decision.
-    pub allow_tcq: Option<bool>,
-    /// Effective parity hiding decision.
-    pub allow_parity_hiding: Option<bool>,
-    /// Deblocking controls for non-lossless frames.
+#[wire_transient(
+    cdef_frame_enable,
+    syntax = "5.18.7.10",
+    doc = "Directional enhancement filtering is present."
+)]
+#[wire_transient(
+    ccso_frame_flag,
+    syntax = "5.18.7.12",
+    doc = "Cross-component offset filtering is present."
+)]
+pub struct Av2FrameTools {
+    /// Segment parameters, quantizer matrices, delta-Q, TCQ and parity hiding.
+    pub segments: Av2SegmentQuantization,
+    /// Deblocking controls, absent on lossless frames.
     pub deblocking: Option<Av2Deblocking>,
-    /// Guided filtering enable.
-    #[wire(syntax = "5.18.7.9", semantics = "6.17.7.5")]
-    pub gdf_frame_enable: Option<bool>,
-    /// Constrained directional enhancement enable.
-    #[wire(syntax = "5.18.7.10", semantics = "6.17.7.6")]
-    pub cdef_frame_enable: Option<bool>,
-    /// Indices into the sequence-specific restoration tools for Y, U and V.
-    #[wire(syntax = "5.18.7.11", semantics = "6.17.7.7")]
-    pub tool_index: [Option<u8>; 3],
-    /// Cross-component sample offset enable.
-    #[wire(syntax = "5.18.7.12", semantics = "6.17.7.8")]
-    pub ccso_frame_flag: Option<bool>,
+    /// Guided detail filter controls.
+    pub gdf: Option<Av2Gdf>,
+    /// Directional enhancement filter controls.
+    pub cdef: Option<Av2Cdef>,
+    /// Restoration tools, unit sizes and frame filter banks.
+    pub restoration: Option<Av2Restoration>,
+    /// Per-plane cross-component sample offsets.
+    pub ccso: Option<Av2Ccso>,
     /// Select transform dimensions in the tile.
     #[wire(syntax = "5.18.8.1", semantics = "6.17.8.1")]
     pub tx_mode_select: Option<bool>,
+    /// Allow compound reference selection.
+    #[wire(syntax = "5.18.8.3", semantics = "6.17.8.3")]
+    pub reference_select: bool,
+    /// Signal skip-mode flags for eligible blocks.
+    #[wire(syntax = "5.18.8.2", semantics = "6.17.8.2")]
+    pub skip_mode_present: bool,
+    /// Allow block-adaptive weighted prediction.
+    pub allow_bawp: bool,
+    /// Allow warp motion vector mode.
+    pub allow_warpmv_mode: bool,
     /// Restriction on the set of allowed transforms.
-    pub reduced_tx_set: Option<u8>,
+    pub reduced_tx_set: u8,
 }
 
-impl Av2KeyFrameTail {
+impl Av2FrameTools {
     pub(super) fn parse<B: BitCursor>(
         b: &mut B,
-        seq: &Av2SequenceHeader,
-        mfh: Option<&Av2MultiFrameHeader>,
-        base_q_idx: u16,
+        ctx: &FrameToolsInput<'_>,
+        q: &Av2Quantization,
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
-        let mut tail = Self {
-            segmentation_enabled: b.bit(f.segmentation_enabled)?,
-            ..Self::default()
-        };
-        if tail.segmentation_enabled {
-            return Ok(tail);
-        }
-        let using_qmatrix = b.bit(f.using_qmatrix)?;
-        tail.using_qmatrix = Some(using_qmatrix);
-        if using_qmatrix {
-            return Ok(tail);
-        }
-        let delta = base_q_idx > 0 && b.bit(f.delta_q_present)?;
-        tail.delta_q_present = Some(delta);
-        if delta {
-            tail.delta_q_res = Some(b.u8_bits(f.delta_q_res, 2)?);
-        }
-        // With segmentation off and a positive base index no segment can
-        // satisfy the lossless test. Otherwise filter syntax may be absent.
-        if base_q_idx == 0 {
-            return Ok(tail);
-        }
-        let modes = &seq.sequence_transform_quant_entropy_config;
-        let tcq = if modes.choose_tcq_per_frame {
-            b.bit(f.allow_tcq)?
-        } else {
-            modes.enable_tcq
-        };
-        tail.allow_tcq = Some(tcq);
-        tail.allow_parity_hiding =
-            Some(!tcq && modes.enable_parity_hiding && b.bit(f.allow_parity_hiding)?);
-        let filter = &seq.sequence_filter_config;
-        let chroma = seq.prefix.chroma_format_idc != Av2ChromaFormat::Monochrome;
-        tail.deblocking = Some(b.scope(f.deblocking, |b| {
-            Av2Deblocking::parse(b, mfh, chroma, u32::from(filter.df_par_bits_minus_2) + 2)
-        })?);
-        let single = seq.prefix.single_picture_header_flag;
-        if filter.enable_gdf {
-            let enabled = single || b.bit(f.gdf_frame_enable)?;
-            tail.gdf_frame_enable = Some(enabled);
-            if enabled {
-                return Ok(tail);
-            }
-        }
-        if filter.enable_cdef {
-            let enabled = single || b.bit(f.cdef_frame_enable)?;
-            tail.cdef_frame_enable = Some(enabled);
-            if enabled {
-                return Ok(tail);
-            }
-        }
-        if let Some(tools) = filter.lr_tools_disable {
-            let planes = if chroma { 3 } else { 1 };
-            for plane in 0..planes {
-                // RESTORE_NONE, any enabled filters and, if two filters are
-                // available, an additional RESTORE_SWITCHABLE option.
-                let count = if plane == 0 {
-                    1 + u32::from(!tools.luma_pc_wiener_disabled)
-                        + u32::from(!tools.luma_nonsep_disabled)
-                } else {
-                    1 + u32::from(!tools.chroma_nonsep_disabled)
-                };
-                let n = count + u32::from(count > 2);
-                let tool = if n == 1 {
-                    0
-                } else {
-                    b.scope_indexed(f.plane, plane as u32, |b| b.ns(f.tool_index, n))? as u8
-                };
-                tail.tool_index[plane] = Some(tool);
-                if tool != 0 {
-                    return Ok(tail);
-                }
-            }
-        }
-        if filter.enable_ccso {
-            let enabled = single || b.bit(f.ccso_frame_flag)?;
-            tail.ccso_frame_flag = Some(enabled);
-            if enabled {
-                return Ok(tail);
-            }
-        }
-        tail.tx_mode_select = Some(b.bit(f.tx_mode_select)?);
-        tail.reduced_tx_set = Some(b.u8_bits(f.reduced_tx_set, 2)?);
-        // No inter-reference, global motion or film-grain fields remain on
-        // this branch. One tile implies no explicit tile start/end fields.
-        let mut index = 0;
-        while !b.is_byte_aligned() {
-            b.scope_indexed(f.alignment, index, |b| {
-                b.try_map_bit(f.zero_bit, |one| {
-                    if one {
-                        Err(Av2CodecError::invalid("zero_bit", one))
-                    } else {
-                        Ok(())
-                    }
-                })
-            })?;
-            index += 1;
-        }
-        Ok(tail)
+        let segments = b.scope(f.segments, |b| {
+            Av2SegmentQuantization::parse(b, ctx.seq, ctx.mfh, q, ctx.has_primary)
+        })?;
+        let lossy = !segments.coded_lossless();
+        let filter = &ctx.seq.sequence_filter_config;
+        let single = ctx.seq.prefix.single_picture_header_flag;
+        let deblocking = lossy
+            .then(|| b.scope(f.deblocking, |b| Av2Deblocking::parse(b, ctx)))
+            .transpose()?;
+        let gdf = (lossy && filter.enable_gdf && (single || b.bit(f.gdf_frame_enable)?))
+            .then(|| b.scope(f.gdf, |b| Av2Gdf::parse(b, ctx)))
+            .transpose()?;
+        let cdef = (lossy && filter.enable_cdef && (single || b.bit(f.cdef_frame_enable)?))
+            .then(|| b.scope(f.cdef, |b| Av2Cdef::parse(b, ctx)))
+            .transpose()?;
+        let restoration = (lossy && filter.enable_restoration)
+            .then(|| b.scope(f.restoration, |b| Av2Restoration::parse(b, ctx)))
+            .transpose()?;
+        let ccso = (lossy && filter.enable_ccso && (single || b.bit(f.ccso_frame_flag)?))
+            .then(|| b.scope(f.ccso, |b| Av2Ccso::parse(b, ctx)))
+            .transpose()?;
+        let tx_mode_select = lossy.then(|| b.bit(f.tx_mode_select)).transpose()?;
+        let reference_select = !ctx.intra && b.bit(f.reference_select)?;
+        let skip_mode_present = ctx.is_inter() && b.bit(f.skip_mode_present)?;
+        let allow_bawp =
+            !ctx.intra && ctx.seq.sequence_inter_config.enable_bawp && b.bit(f.allow_bawp)?;
+        let allow_warpmv_mode = !ctx.intra && ctx.delta_warp && b.bit(f.allow_warpmv_mode)?;
+        let reduced_tx_set = b.u8_bits(f.reduced_tx_set, 2)?;
+        Ok(Self {
+            segments,
+            deblocking,
+            gdf,
+            cdef,
+            restoration,
+            ccso,
+            tx_mode_select,
+            reference_select,
+            skip_mode_present,
+            allow_bawp,
+            allow_warpmv_mode,
+            reduced_tx_set,
+        })
+    }
+
+    pub(super) fn retained_heap_bytes(&self) -> usize {
+        self.segments.retained_heap_bytes()
+            + self
+                .cdef
+                .as_ref()
+                .map_or(0, |p| p.strengths.capacity() * size_of::<Av2CdefStrength>())
+            + self
+                .restoration
+                .as_ref()
+                .map_or(0, Av2Restoration::retained_heap_bytes)
+            + self.ccso.as_ref().map_or(0, Av2Ccso::retained_heap_bytes)
     }
 }

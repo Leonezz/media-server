@@ -1,78 +1,106 @@
-//! AV2 §5.19 continuation syntax when the tile grid is known and the
-//! continuation does not contain a repeated frame header.
+//! Continuation groups are read against their actual first group (§5.19).
+use wire_codec::{BitCursor, BitRead, ByteCursor, MsbBitReader, StructSchema, WireInspectWith};
 
+use super::{Av2FrameHeaderPrefix, Av2FrameInfo, Av2TileGroup, group::MAX_HEADER_BYTES};
 use crate::{
+    assembly::Av2AssemblyError,
     errors::{Av2CodecError, Av2CodecResult},
-    frame::Av2FrameHeaderPrefix,
-    obu::{Av2Obu, Av2ObuType},
-    seq::Av2TileGrid,
+    obu::Av2Obu,
 };
-use wire_codec::{BitCursor, ByteCursor, StructSchema, WireInspectWith, WireSchema};
 
-/// Physical continuation fields. The first group and copied headers require
-/// the end position of the full frame header before these fields can be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "av2_continuation", spec = media_standards::AV2, syntax = "5.19", semantics = "6.18")]
-#[wire_scope(
-    tile_group_obu,
-    doc = "Continuation of a frame with a fixed tile grid."
-)]
+/// Continuation range and group flags returned with the source OBU index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Av2Continuation {
-    /// Group header. This form has no frame header copy.
     pub prefix: Av2FrameHeaderPrefix,
-    /// A continuation cannot cover all tiles starting at tile zero.
     pub tile_start_and_end_present_flag: bool,
-    /// First tile number, inclusive.
     pub tg_start: u16,
-    /// Final tile number, inclusive.
     pub tg_end: u16,
 }
 
-impl WireInspectWith<(Av2ObuType, Av2TileGrid)> for Av2Continuation {
+/// Source of the repeated header and its exact bit count. The frame is read
+/// once, from the first group. A copy cannot advance reference state again.
+#[derive(Debug, Clone, Copy)]
+pub struct Av2ContinuationContext<'a> {
+    pub first: &'a Av2Obu,
+    pub info: &'a Av2FrameInfo,
+    /// Zero-based index in the frame. The group carrying the frame header is 0.
+    pub group_index: usize,
+    pub offset: usize,
+}
+
+impl WireInspectWith<Av2ContinuationContext<'_>> for Av2TileGroup {
     type Error = Av2CodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         c: &mut C,
-        (kind, grid): (Av2ObuType, Av2TileGrid),
+        ctx: Av2ContinuationContext<'_>,
     ) -> Av2CodecResult<Self> {
-        if !kind.is_tile_group() || grid.tile_count() <= 1 {
-            return Err(Av2CodecError::invalid(
-                "continuation_obu_type",
-                kind.as_u8(),
-            ));
+        let kind = ctx.first.header().obu_type;
+        let missing = || Av2CodecError::Assembly {
+            offset: ctx.offset,
+            problem: Av2AssemblyError::OrphanContinuation,
+        };
+        if !kind.is_tile_group()
+            || !ctx.first.starts_frame()
+            || ctx.first.frame_header() != Some(&ctx.info.prefix)
+        {
+            return Err(missing());
         }
+        let tiles = ctx.info.tile_info.as_ref().ok_or_else(missing)?;
+        let bits = ctx.info.header_bits().ok_or_else(missing)?;
+        let previous = ctx
+            .group_index
+            .checked_sub(1)
+            .and_then(|index| ctx.info.tile_groups.get(index))
+            .ok_or_else(missing)?;
         let f = Self::F;
-        Av2Obu::bounded_prefix(c, f.tile_group_obu, |b| {
-            let prefix = b.scope(f.prefix, |b| Av2FrameHeaderPrefix::parse(b, kind))?;
-            if prefix.frame_header_present_flag != Some(false) {
-                return Err(Av2CodecError::invalid("frame_header_present_flag", true));
-            }
-            let tile_start_and_end_present_flag =
-                b.try_map_bit(f.tile_start_and_end_present_flag, |flag| {
-                    flag.then_some(true).ok_or_else(|| {
-                        Av2CodecError::invalid("tile_start_and_end_present_flag", flag)
-                    })
+        let total = c.remaining();
+        let mut group =
+            c.msb_prefix::<MAX_HEADER_BYTES, _, _, Av2CodecError, _>(f.tile_group_obu, |b| {
+                let prefix = b.scope(f.continuation_prefix, |b| {
+                    let prefix = Av2FrameHeaderPrefix::parse(b, kind)?;
+                    if prefix.starts_frame() {
+                        return Err(
+                            b.field_error(Av2FrameHeaderPrefix::F.is_first_tile_group, missing())
+                        );
+                    }
+                    Ok(prefix)
                 })?;
-            let width = grid.index_bits();
-            let tg_start = b.try_map_bits(f.tg_start, width, |tile| {
-                if tile == 0 || tile >= u64::from(grid.tile_count()) {
-                    return Err(Av2CodecError::invalid("tg_start", tile));
+                if prefix.frame_header_present_flag == Some(true) {
+                    b.scope(f.frame_header_copy, |b| {
+                        let mut original = MsbBitReader::new(ctx.first.payload());
+                        original.skip_bits(1)?; // is_first_tile_group is outside frame_header.
+                        for i in 0..bits {
+                            let expected = original.read_bit()?;
+                            b.scope_indexed(f.copy_bit, i, |b| {
+                                b.try_map_bit(f.header_bit, |value| {
+                                    if value != expected {
+                                        return Err(Av2CodecError::Assembly {
+                                            offset: ctx.offset,
+                                            problem: Av2AssemblyError::HeaderCopyMismatch,
+                                        });
+                                    }
+                                    Ok(())
+                                })
+                            })?;
+                        }
+                        Ok::<_, Av2CodecError>(())
+                    })?;
                 }
-                Ok(tile as u16)
-            })?;
-            let tg_end = b.try_map_bits(f.tg_end, width, |tile| {
-                if tile < u64::from(tg_start) || tile >= u64::from(grid.tile_count()) {
-                    return Err(Av2CodecError::invalid("tg_end", tile));
+                let group = Self::parse_header(b, tiles, Some(prefix), ctx.info.uses_bru())?;
+                if previous.tg_end.checked_add(1) != Some(group.tg_start) {
+                    return Err(b.field_error(
+                        f.tg_start,
+                        Av2CodecError::Assembly {
+                            offset: ctx.offset,
+                            problem: Av2AssemblyError::TileRange,
+                        },
+                    ));
                 }
-                Ok(tile as u16)
+                Ok(group)
             })?;
-            Ok(Self {
-                prefix,
-                tile_start_and_end_present_flag,
-                tg_start,
-                tg_end,
-            })
-        })
+        group.payload(c, total, tiles)?;
+        Ok(group)
     }
 }

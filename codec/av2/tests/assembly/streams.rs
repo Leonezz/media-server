@@ -1,0 +1,274 @@
+//! Real, independently bounded AV2 sample payloads. No decoder feature is needed.
+
+use super::*;
+use wire_codec::SyntaxTree;
+
+fn assert_partition(tree: &SyntaxTree, len: usize) {
+    assert_eq!(tree.coverage().opaque_ranges, 0);
+    assert!(tree.diagnostics.is_empty() && !tree.output_budget_exhausted);
+    assert_eq!(tree.root().unwrap().span.end, BitPos::from_byte(len));
+    let mut ends = vec![None; tree.nodes.len()];
+    for node in &tree.nodes {
+        assert_eq!(node.status, NodeStatus::Ok);
+        if let Some(id) = node.parent
+            && node.span.effective_bits != 0
+        {
+            let parent = &tree.nodes[id.index()];
+            let start = ends[id.index()].unwrap_or(parent.span.start);
+            assert_eq!(start, node.span.start, "{}.{}", parent.name(), node.name());
+            ends[id.index()] = Some(node.span.end);
+        }
+    }
+    for (node, end) in tree.nodes.iter().zip(ends) {
+        if let Some(end) = end {
+            assert_eq!(end, node.span.end, "{}", node.name());
+        }
+    }
+}
+
+#[test]
+fn svt_inter_headers_replay_the_reference_map_and_partition_every_bit() {
+    let units = assemble_fixture();
+    let mut state = Av2ReferenceState::default();
+    let expectations = [
+        (42, 66, 255, &[][..], None, 6..215),
+        (68, 120, 2, &[0][..], None, 9..227),
+        (75, 120, 16, &[0, 1][..], Some(1), 10..17),
+    ];
+    for (i, (unit, (bits, q, refresh, refs, primary, data))) in
+        units.iter().zip(expectations).enumerate()
+    {
+        let frame = &unit.frames()[0];
+        let payload = unit.obus()[frame.obu_range().start].obu.payload();
+        let ctx = Av2FrameContext {
+            header: frame.header(),
+            sequence: frame.config().sequence(),
+            multi_frame: None,
+            references: Some(&state),
+            first_picture_in_tu: true,
+        };
+        let report = Av2FrameInfo::inspect_bytes_with(payload.clone(), ctx);
+        let info = report.parsed.unwrap();
+        assert_eq!(&info, frame.info());
+        assert_eq!(info.header_bits(), Some(bits));
+        assert_eq!(info.base_q_idx(), Some(q));
+        assert_eq!(info.reference_slots(), Some(refs));
+        assert_eq!(info.refresh_mask(), Some(refresh));
+        assert_eq!(info.primary_reference(), primary);
+        assert!(!info.missing_reference_history());
+        assert!(info.has_all_tiles());
+        assert_eq!(info.tile_groups[0].tiles[0].data, data);
+        let tree = &report.tree;
+        assert_partition(tree, payload.len());
+        let check = |path: &str, lo, hi, value| {
+            let node = tree.find_by_path(path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(node.span.start, BitPos::from_total_bits(0, lo));
+            assert_eq!(node.span.end, BitPos::from_total_bits(0, hi));
+            assert_eq!(node.value, value);
+            for bit in lo..hi {
+                assert_eq!(
+                    tree.node_at_bit(BitPos::from_total_bits(0, bit)),
+                    BitHit::Node(node.id)
+                );
+            }
+        };
+        if i == 1 {
+            check(
+                "frame_header_info.parameters.frame_to_refresh",
+                17,
+                20,
+                SyntaxValue::UInt(1),
+            );
+            check(
+                "frame_header_info.prediction.use_ref_frame_mvs",
+                21,
+                22,
+                SyntaxValue::Bool(true),
+            );
+            check(
+                "frame_header_info.quantization.base_q_idx",
+                28,
+                36,
+                SyntaxValue::UInt(120),
+            );
+            check(
+                "frame_header_info.tools.allow_warpmv_mode",
+                66,
+                67,
+                SyntaxValue::Bool(true),
+            );
+        } else if i == 2 {
+            check(
+                "frame_header_info.derived_reference[1].derived_ref_frame_idx",
+                20,
+                20,
+                SyntaxValue::UInt(1),
+            );
+            check(
+                "frame_header_info.prediction.tip_frame_mode",
+                21,
+                22,
+                SyntaxValue::Bool(true),
+            );
+            check(
+                "frame_header_info.prediction.allow_tip_hole_fill",
+                22,
+                23,
+                SyntaxValue::Bool(true),
+            );
+            check(
+                "frame_header_info.quantization.base_q_idx",
+                29,
+                37,
+                SyntaxValue::UInt(120),
+            );
+            check(
+                "frame_header_info.tools.skip_mode_present",
+                72,
+                73,
+                SyntaxValue::Bool(true),
+            );
+        }
+        for n in 0..=payload.len() {
+            let bytes = payload.slice(..n);
+            let mut plain = ByteReader::new(bytes.clone());
+            let result = Av2FrameInfo::decode_wire_with(&mut plain, ctx);
+            let (traced, rest) = Av2FrameInfo::inspect_prefix_with(bytes, ctx);
+            assert_eq!(plain.remaining(), rest.len());
+            assert_eq!(
+                result.map_err(|e| e.to_string()),
+                traced.parsed.map_err(|e| e.to_string())
+            );
+            if n <= data.start {
+                assert!(!traced.tree.diagnostics.is_empty());
+            }
+        }
+        state.observe(frame, true);
+    }
+}
+
+#[test]
+fn avm_two_column_tile_lengths_and_original_sample_offsets() {
+    const SOURCE: &[u8] = include_bytes!("../data/avm-tiles.ivf");
+    let units = assemble_records(SOURCE, &[(44, 2419), (2431, 2957), (2969, 3168)]);
+    let expected = [
+        (37, 79..81, 81..1250, 1250..2419),
+        (100, 2449..2451, 2451..2713, 2713..2957),
+        (60, 2982..2983, 2983..3091, 3091..3168),
+    ];
+    assert_eq!(units.len(), expected.len());
+    let mut state = Av2ReferenceState::default();
+    for (unit, (bits, size, left, right)) in units.iter().zip(expected) {
+        let [frame] = unit.frames() else {
+            panic!("one coded picture per TU");
+        };
+        let record = &unit.obus()[frame.obu_range().start];
+        let payload = record.obu.payload();
+        let origin = record.range().end - payload.len();
+        let ctx = Av2FrameContext {
+            header: frame.header(),
+            sequence: frame.config().sequence(),
+            multi_frame: frame.config().multi_frame(),
+            references: Some(&state),
+            first_picture_in_tu: true,
+        };
+        let report = Av2FrameInfo::inspect_bytes_with(payload.clone(), ctx);
+        let info = report.parsed.unwrap();
+        assert_eq!(&info, frame.info());
+        assert_partition(&report.tree, payload.len());
+        assert_eq!(info.header_bits(), Some(bits));
+        assert_eq!(info.tile_info.as_ref().unwrap().grid().columns(), 2);
+        assert!(info.has_all_tiles());
+        let field = report
+            .tree
+            .find_by_path("tiles[0].tile_size_minus_1")
+            .unwrap();
+        assert_eq!(field.span.start, BitPos::from_byte(size.start - origin));
+        assert_eq!(field.span.end, BitPos::from_byte(size.end - origin));
+        assert_eq!(field.value, SyntaxValue::UInt((left.len() - 1) as u64));
+        let mut wire_size = [0; 4];
+        wire_size[..size.len()].copy_from_slice(&SOURCE[size]);
+        assert_eq!(u32::from_le_bytes(wire_size) as usize + 1, left.len());
+        assert_eq!(info.tile_groups[0].tiles.len(), 2);
+        for (index, range) in [left, right].into_iter().enumerate() {
+            let tile = &info.tile_groups[0].tiles[index];
+            assert_eq!(tile.data, range.start - origin..range.end - origin);
+            assert_eq!(&payload[tile.data.clone()], &SOURCE[range]);
+            let field = report
+                .tree
+                .find_by_path(&format!("tiles[{index}].data"))
+                .unwrap();
+            assert_eq!(field.span.start, BitPos::from_byte(tile.data.start));
+            assert_eq!(field.span.end, BitPos::from_byte(tile.data.end));
+            assert_eq!(
+                report.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+        }
+        state.observe(frame, true);
+    }
+}
+
+#[test]
+fn reordered_svt_frames_preserve_qindex_width_display_hints_and_all_seven_slots() {
+    let eight = assemble_records(
+        include_bytes!("../data/reordered.ivf"),
+        &[
+            (44, 452),
+            (464, 3315),
+            (3327, 4345),
+            (4357, 6268),
+            (6280, 7206),
+            (7218, 9292),
+            (9304, 10434),
+        ],
+    );
+    let ten = assemble_records(
+        include_bytes!("../data/reordered-ten-bit.ivf"),
+        &[(44, 969), (981, 4780), (4792, 6118)],
+    );
+    for (units, hints, q_width, last_slots) in [
+        (
+            &eight,
+            &[0, 8, 4, 2, 1, 3, 6, 5, 7, 10, 9, 11][..],
+            8,
+            &[2, 0, 3, 1, 6, 5, 4][..],
+        ),
+        (&ten, &[0, 4, 2, 1, 3][..], 9, &[1, 4, 5, 0][..]),
+    ] {
+        assert_eq!(units.len(), hints.len());
+        let mut state = Av2ReferenceState::default();
+        for (unit, hint) in units.iter().zip(hints) {
+            let [frame] = unit.frames() else {
+                panic!("one coded picture per TU")
+            };
+            let payload = unit.obus()[frame.obu_range().start].obu.payload();
+            let ctx = Av2FrameContext {
+                header: frame.header(),
+                sequence: frame.config().sequence(),
+                multi_frame: frame.config().multi_frame(),
+                references: Some(&state),
+                first_picture_in_tu: true,
+            };
+            let report = Av2FrameInfo::inspect_bytes_with(payload.clone(), ctx);
+            assert_partition(&report.tree, payload.len());
+            let info = report.parsed.unwrap();
+            assert_eq!(&info, frame.info());
+            assert_eq!(info.display_order_hint(), Some(*hint));
+            assert!(info.has_all_tiles());
+            let q = report
+                .tree
+                .find_by_path("frame_header_info.quantization.base_q_idx")
+                .unwrap();
+            assert_eq!(q.span.effective_bits, q_width);
+            assert_eq!(
+                q.value,
+                SyntaxValue::UInt(u64::from(info.base_q_idx().unwrap()))
+            );
+            state.observe(frame, true);
+        }
+        let last = units.last().unwrap().frames()[0].info();
+        assert_eq!(last.reference_slots(), Some(last_slots));
+        assert_eq!(last.primary_reference(), Some(0));
+    }
+}

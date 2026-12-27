@@ -506,10 +506,11 @@ fn a_single_picture_key_flushes_previous_pictures_without_an_order_hint() {
         let releases = order.observe(&unit, id).unwrap();
         assert!(releases.before.is_empty() && releases.after.is_empty());
     }
-    // Single-picture CLK prefix with cur_mfh_id = 0 and seq_header_id = 15.
+    // Single-picture CLK with cur_mfh_id = 0, seq_header_id = 15 and
+    // a coded tile before the symbol exit marker.
     let clk = Av2Obu::try_new(
         Av2ObuHeader::new(Av2ObuType::ClosedLoopKey),
-        Bytes::from_static(&[0xc2, 0, 0, 0, 0, 0, 0x80]),
+        Bytes::from_static(&[0xc2, 0, 0, 0, 0, 0, 0xb0]),
     )
     .unwrap();
     let mut offset = 530;

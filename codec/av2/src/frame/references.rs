@@ -1,0 +1,706 @@
+//! Reference metadata for the frame header (§§5.18.2, 7.7, 7.8 and 7.23).
+//! No picture samples, motion fields or arithmetic decoder state are retained.
+
+use crate::{
+    assembly::Av2CodedFrame,
+    errors::{Av2CodecError, Av2CodecResult},
+    obu::{Av2ObuHeader, Av2ObuType as Kind},
+    seq::Av2SequenceHeader,
+};
+
+use super::{Av2FrameInfo, Av2ReferenceState, ReferencePicture};
+
+pub(super) const RESTRICTED_OH: i32 = -1;
+pub(super) const NUM_REF_FRAMES: usize = 16;
+pub(super) const REFS_PER_FRAME: u8 = 7;
+const PRIMARY_REF_NONE: u8 = 7;
+const DISPLAY_ORDER_HINT_BITS: u32 = 30;
+const DIST_WEIGHT_BITS: u32 = 6;
+const DIST_SCORE_LOOKUP: [i32; 7] = [0, 64, 96, 112, 120, 124, 126];
+
+/// Producer identities selected by a completed frame. A repeated reference
+/// keeps its original position. A missing producer leaves a hole in the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Av2FrameSources<T> {
+    /// The original picture displayed by a show-existing instruction.
+    ShowExisting(T),
+    /// The picture's reference list, empty for intra pictures.
+    References(Vec<Option<T>>),
+}
+
+/// Associates application IDs with the codec's reference buffers. Keep one
+/// instance per extended layer and reset it on a gap or failed assembly.
+#[derive(Debug, Clone)]
+pub struct Av2ReferenceSources<T> {
+    state: Av2ReferenceState,
+    producers: [Option<T>; NUM_REF_FRAMES],
+}
+
+impl<T> Default for Av2ReferenceSources<T> {
+    fn default() -> Self {
+        Self {
+            state: Av2ReferenceState::default(),
+            producers: [const { None }; NUM_REF_FRAMES],
+        }
+    }
+}
+
+impl<T> Av2ReferenceSources<T> {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl<T: Clone> Av2ReferenceSources<T> {
+    /// Observe once in decoding order. The first picture flag is per extended
+    /// layer within the TU. Resolve before refresh, including when the current
+    /// picture overwrites one of its own references. None means the selected
+    /// SEF source or the entire implicit reference list is unavailable.
+    pub fn observe(
+        &mut self,
+        frame: &Av2CodedFrame,
+        first_picture_in_tu: bool,
+        producer: T,
+    ) -> Option<Av2FrameSources<T>> {
+        self.state.prepare_frame(frame, first_picture_in_tu);
+        let resolve = |slot: u8| {
+            let i = usize::from(slot);
+            self.state.slots[i]?;
+            self.producers[i].clone()
+        };
+        let info = frame.info();
+        let sources = if let Some(slot) = info.frame_to_show_map_idx {
+            resolve(slot)
+                .filter(|_| !info.missing_reference_history())
+                .map(Av2FrameSources::ShowExisting)
+        } else {
+            info.reference_slots().map(|slots| {
+                Av2FrameSources::References(slots.iter().copied().map(resolve).collect())
+            })
+        };
+        let stored = self.state.commit_frame(frame, first_picture_in_tu);
+        for (i, source) in self.producers.iter_mut().enumerate() {
+            if self.state.slots[i].is_none() {
+                *source = None;
+            } else if stored & (1 << i) != 0 {
+                *source = Some(producer.clone());
+            }
+        }
+        sources
+    }
+}
+
+fn slot_mask(seq: &Av2SequenceHeader) -> u16 {
+    ((1u32 << seq.reference_slots()) - 1) as u16
+}
+
+fn leading(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::LeadingTileGroup | Kind::LeadingTip | Kind::LeadingSef
+    )
+}
+
+fn valid_size((w, h): (u32, u32), (rw, rh): (u32, u32)) -> bool {
+    2 * w >= rw && 2 * h >= rh && w <= 16 * rw && h <= 16 * rh
+}
+
+fn area_log2((w, h): (u32, u32)) -> i32 {
+    (u64::from(w) * u64::from(h)).ilog2() as i32
+}
+
+fn distance(a: i32, b: i32) -> i32 {
+    match (a == RESTRICTED_OH, b == RESTRICTED_OH) {
+        (true, true) => 0,
+        (true, false) => 127,
+        (false, true) => -127,
+        (false, false) => (a - b).clamp(-127, 127),
+    }
+}
+
+/// A projection of the map for one frame. It is never committed by an
+/// inspecting reader or by a frame that still awaits a continuation.
+pub(super) struct ReferenceView<'a> {
+    state: Av2ReferenceState,
+    seq: &'a Av2SequenceHeader,
+    header: Av2ObuHeader,
+    allowed: u16,
+}
+
+impl Av2ReferenceState {
+    fn prepare(&mut self, seq: &Av2SequenceHeader, h: Av2ObuHeader, first: bool, restricted: bool) {
+        let kind = h.obu_type;
+        if kind == Kind::ClosedLoopKey {
+            if first {
+                self.slots.fill(None);
+                self.known = slot_mask(seq);
+            }
+            self.open_refresh = None;
+        } else if first
+            && !leading(kind)
+            && let Some(keep) = self.open_refresh.take()
+        {
+            // §§5.18.2, 7.4.4. The first regular frame cannot see a leading
+            // frame's updates or any unlisted pre-OLK references. With no
+            // long-term dependencies this also resolves unknown join history.
+            for (i, picture) in self.slots.iter_mut().enumerate() {
+                if keep.refreshed & (1 << i) != 0 {
+                    continue;
+                }
+                if let Some(p) = picture
+                    && !p
+                        .long_term_id
+                        .is_some_and(|id| keep.long_term & (1 << id) != 0)
+                {
+                    *picture = None;
+                }
+            }
+            if keep.long_term == 0 {
+                self.known |= slot_mask(seq) & !keep.refreshed;
+            }
+        }
+        if restricted {
+            for p in self.slots.iter_mut().flatten() {
+                if seq.layer_present(p.header.mlayer_id(), h.mlayer_id()) {
+                    p.order_hint = RESTRICTED_OH;
+                }
+            }
+        }
+    }
+
+    /// Track a completed assembler frame for a subsequent contextual inspection.
+    /// Each extended layer uses a separate state. Discard it on discontinuity.
+    pub fn observe(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) {
+        self.prepare_frame(frame, first_picture_in_tu);
+        self.commit_frame(frame, first_picture_in_tu);
+    }
+
+    fn prepare_frame(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) {
+        self.prepare(
+            frame.config().syntax(),
+            frame.header(),
+            first_picture_in_tu,
+            frame.info().restricted_prediction_switch == Some(true),
+        );
+    }
+
+    // Return only newly populated slots. Key and switch refresh masks can
+    // also invalidate slots, and incomplete inputs can leave slots unknown.
+    fn commit_frame(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) -> u16 {
+        let h = frame.header();
+        let kind = h.obu_type;
+        let seq = frame.config().syntax();
+        let info = frame.info();
+        if let Some(index) = info.frame_to_show_map_idx {
+            if let Some(selected) = self.slots[usize::from(index)] {
+                for p in self
+                    .slots
+                    .iter_mut()
+                    .flatten()
+                    .filter(|p| p.identity == selected.identity)
+                {
+                    p.shown = true;
+                }
+            }
+            return 0;
+        }
+        let Some(mask) = info.refresh_mask() else {
+            // Refresh of a RAS frame may depend on unknown long-term slots.
+            *self = Self::default();
+            return 0;
+        };
+        if kind == Kind::OpenLoopKey
+            || (!first_picture_in_tu && !leading(kind) && self.open_refresh.is_some())
+        {
+            let keep = self.open_refresh.get_or_insert_default();
+            keep.refreshed |= mask;
+            if kind == Kind::OpenLoopKey {
+                for &id in &info.ref_long_term_id {
+                    keep.long_term |= 1 << id;
+                }
+            }
+        }
+        if mask == 0 {
+            return 0;
+        }
+        let mut filter_classes = [0; 3];
+        let mut ccso_sizes = [0; 3];
+        if let Some(tools) = &info.tools {
+            if let Some(lr) = &tools.restoration {
+                for (count, p) in filter_classes.iter_mut().zip(&lr.planes) {
+                    *count = p.class_count;
+                }
+            }
+            if let Some(ccso) = &tools.ccso {
+                for (size, p) in ccso_sizes.iter_mut().zip(&ccso.planes) {
+                    if p.is_some() {
+                        *size = ccso.size_log2;
+                    }
+                }
+            }
+        }
+        // The spec's monotonically increasing RefCounter is used solely for
+        // equality. A free live identity is equivalent and cannot wrap.
+        let used = self
+            .slots
+            .iter()
+            .flatten()
+            .fold(0u32, |v, p| v | (1 << p.identity));
+        let reference = (|| {
+            let references = info.reference_slots()?;
+            let mut restricted_refs = 0;
+            for (pos, &slot) in references.iter().enumerate() {
+                if self.slots[usize::from(slot)].is_some_and(|p| p.order_hint == RESTRICTED_OH) {
+                    restricted_refs |= 1 << pos;
+                }
+            }
+            Some(ReferencePicture {
+                identity: used.trailing_ones() as u8,
+                header: h,
+                size: info.coded_size(
+                    seq,
+                    frame
+                        .config()
+                        .multi_frame()
+                        .and_then(|m| m.multi_frame_header()),
+                )?,
+                order_hint: info.display_order_hint()?,
+                long_term_id: info.long_term_id_plus_1.and_then(|id| id.checked_sub(1)),
+                showable: info.immediate_output_frame || info.implicit_output_frame,
+                shown: info.immediate_output_frame,
+                inter: info.frame_is_inter == Some(true)
+                    || kind.is_tip_frame()
+                    || kind == Kind::BridgeFrame,
+                base_q_idx: info.base_q_idx()?,
+                ref_count: references.len() as u8,
+                restricted_refs,
+                filter_classes,
+                ccso_sizes,
+            })
+        })();
+        let first_only = matches!(
+            kind,
+            Kind::ClosedLoopKey | Kind::OpenLoopKey | Kind::Switch | Kind::RasFrame
+        );
+        let mut stored = 0;
+        for (i, p) in self.slots.iter_mut().enumerate() {
+            let bit = 1 << i;
+            if mask & bit == 0 {
+                continue;
+            }
+            let invalidate = first_only && i != mask.trailing_zeros() as usize;
+            *p = if invalidate { None } else { reference };
+            if p.is_some() {
+                stored |= bit;
+            }
+            if invalidate || p.is_some() {
+                self.known |= bit;
+            } else {
+                self.known &= !bit;
+            }
+        }
+        stored
+    }
+}
+
+impl<'a> ReferenceView<'a> {
+    pub(super) fn new(
+        previous: Option<&Av2ReferenceState>,
+        seq: &'a Av2SequenceHeader,
+        header: Av2ObuHeader,
+        first: bool,
+        restricted: bool,
+    ) -> Self {
+        let mut state = previous.cloned().unwrap_or_default();
+        state.prepare(seq, header, first, restricted);
+        let allowed = if !first && !leading(header.obu_type) {
+            state.open_refresh.map_or(u16::MAX, |keep| keep.refreshed)
+        } else {
+            u16::MAX
+        };
+        Self {
+            state,
+            seq,
+            header,
+            allowed: allowed & slot_mask(seq),
+        }
+    }
+
+    fn eligible(&self, i: usize, p: &ReferencePicture) -> bool {
+        self.allowed & (1 << i) != 0 && self.seq.allows_reference(self.header, p.header)
+    }
+
+    /// A complete sequential map must contain every long-term ID named at
+    /// random access. At a join those slots may be supplied externally.
+    pub(super) fn may_have_long_term(&self, id: u8) -> bool {
+        let mask = slot_mask(self.seq);
+        self.state.known & mask != mask
+            || self
+                .state
+                .slots
+                .iter()
+                .take(usize::from(self.seq.reference_slots()))
+                .flatten()
+                .any(|p| p.long_term_id == Some(id))
+    }
+
+    fn first_slot(&self, i: usize, p: &ReferencePicture) -> bool {
+        !self.state.slots[..i]
+            .iter()
+            .flatten()
+            .any(|q| q.identity == p.identity)
+    }
+
+    pub(super) fn reference(
+        &self,
+        index: u8,
+        info: &Av2FrameInfo,
+    ) -> Av2CodecResult<Option<ReferencePicture>> {
+        let i = usize::from(index);
+        let bit = 1 << i;
+        let invalid = || Av2CodecError::invalid("ref_frame_idx", index);
+        if self.allowed & bit == 0 {
+            return Err(invalid());
+        }
+        let Some(p) = self.state.slots[i] else {
+            return if self.state.known & bit == 0 {
+                Ok(None)
+            } else {
+                Err(invalid())
+            };
+        };
+        if !self.eligible(i, &p)
+            || (self.header.obu_type == Kind::RasFrame
+                && !p
+                    .long_term_id
+                    .is_some_and(|id| info.ref_long_term_id.contains(&id)))
+        {
+            return Err(invalid());
+        }
+        Ok(Some(p))
+    }
+
+    pub(super) fn order_hint(&self, lsb: u16, restricted: bool) -> Av2CodecResult<i32> {
+        let low = i32::from(lsb);
+        if self.header.obu_type == Kind::ClosedLoopKey || restricted {
+            return Ok(low);
+        }
+        let max = self
+            .state
+            .slots
+            .iter()
+            .flatten()
+            .filter(|p| p.showable && self.seq.allows_reference(self.header, p.header))
+            .map(|p| p.order_hint)
+            .max()
+            .unwrap_or(0)
+            .max(0);
+        let bits = u32::from(
+            self.seq
+                .sequence_inter_config
+                .order_hint_bits_minus_1
+                .unwrap_or_default(),
+        ) + 1;
+        let offset = max - (1 << (bits - 1)) - low;
+        let order = if offset >= 0 {
+            low + (((offset >> bits) + 1) << bits)
+        } else {
+            low
+        };
+        if order >= 1 << (DISPLAY_ORDER_HINT_BITS - 1)
+            || (self.seq.sequence_inter_config.long_term_frame_id_bits > 0
+                && matches!(self.header.obu_type, Kind::OpenLoopKey | Kind::RasFrame)
+                && order >= 1 << bits)
+        {
+            return Err(Av2CodecError::invalid("OrderHint", order as u32));
+        }
+        Ok(order)
+    }
+
+    pub(super) fn refresh(&self, info: &Av2FrameInfo) -> Av2CodecResult<Option<u16>> {
+        let mask = slot_mask(self.seq);
+        let params = info.parameters.as_ref();
+        let kind = self.header.obu_type;
+        let refresh = if let Some(flags) = params.and_then(|p| p.refresh_frame_flags) {
+            flags
+        } else if let Some(index) = params.and_then(|p| p.frame_to_refresh) {
+            1 << index
+        } else if kind == Kind::ClosedLoopKey {
+            mask
+        } else if kind == Kind::RasFrame {
+            if self.state.known & mask != mask && !info.ref_long_term_id.is_empty() {
+                return Ok(None);
+            }
+            self.state
+                .slots
+                .iter()
+                .enumerate()
+                .fold(mask, |flags, (i, p)| {
+                    if p.and_then(|p| p.long_term_id)
+                        .is_some_and(|id| info.ref_long_term_id.contains(&id))
+                    {
+                        flags & !(1 << i)
+                    } else {
+                        flags
+                    }
+                })
+        } else if let Some(index) = info
+            .bridge_frame_ref_idx
+            .filter(|_| params.is_some_and(|p| p.bridge_frame_overwrite_flag == Some(false)))
+        {
+            1 << index
+        } else {
+            0
+        };
+        if (refresh == 0 && !info.immediate_output_frame)
+            || (leading(kind)
+                && self
+                    .state
+                    .open_refresh
+                    .is_some_and(|keep| refresh & keep.refreshed != 0))
+        {
+            return Err(Av2CodecError::invalid("refresh_frame_flags", refresh));
+        }
+        if kind == Kind::RasFrame
+            && self.state.slots.iter().enumerate().any(|(i, p)| {
+                refresh & (1 << i) == 0
+                    && p.is_some_and(|p| {
+                        p.long_term_id.is_none()
+                            && self
+                                .seq
+                                .layer_present(p.header.mlayer_id(), self.header.mlayer_id())
+                    })
+            })
+        {
+            return Err(Av2CodecError::invalid("refresh_frame_flags", refresh));
+        }
+        Ok(Some(refresh))
+    }
+
+    // §7.7. Before frame_size_with_refs, size=None. Repeat the ranking
+    // afterwards with the actual size, then append restricted references.
+    pub(super) fn implicit(&self, order: i32, size: Option<(u32, u32)>) -> Option<Vec<u8>> {
+        if self.allowed & !self.state.known != 0 {
+            return None;
+        }
+        let distinct = self.state.slots.iter().enumerate().filter_map(|(i, p)| {
+            let p = p.as_ref()?;
+            (p.order_hint != RESTRICTED_OH && self.eligible(i, p) && self.first_slot(i, p))
+                .then_some((i, p))
+        });
+        let max = distinct
+            .clone()
+            .map(|(_, p)| p.order_hint)
+            .max()
+            .unwrap_or_default();
+        let mut ranked = Vec::with_capacity(usize::from(self.seq.reference_slots()));
+        for (i, p) in distinct {
+            if size.is_some_and(|s| !valid_size(s, p.size)) {
+                continue;
+            }
+            let d = distance(order, p.order_hint);
+            let t = d.abs() + i32::from(self.header.mlayer_id()) - i32::from(p.header.mlayer_id());
+            let term = if max > order {
+                t << DIST_WEIGHT_BITS
+            } else {
+                let cap = (DIST_SCORE_LOOKUP.len() - 1) as i32;
+                DIST_SCORE_LOOKUP[t.min(cap) as usize] + (t - cap).max(0)
+            };
+            let score = term + i32::from(p.base_q_idx) - (area_log2(p.size) << 5);
+            if ranked.iter().any(|r: &Rank| {
+                r.score == score && r.order == p.order_hint && r.layer == p.header.mlayer_id()
+            }) {
+                continue;
+            }
+            ranked.push(Rank {
+                slot: i as u8,
+                distance: d,
+                order: p.order_hint,
+                score,
+                q: p.base_q_idx,
+                layer: p.header.mlayer_id(),
+            });
+        }
+        if ranked.len() > usize::from(REFS_PER_FRAME)
+            && let Some(drop) = unmapped(&ranked)
+        {
+            ranked[drop].score = i32::MAX;
+        }
+        ranked.sort_by_key(|r| r.score);
+        let limit = usize::from(REFS_PER_FRAME.min(self.seq.reference_slots()));
+        let mut indices = Vec::with_capacity(limit);
+        indices.extend(ranked.iter().take(limit).map(|r| r.slot));
+        if size.is_some() {
+            for (i, p) in self.state.slots.iter().enumerate() {
+                if indices.len() >= limit {
+                    break;
+                }
+                if p.is_some_and(|p| p.order_hint == RESTRICTED_OH && self.eligible(i, &p)) {
+                    indices.push(i as u8);
+                }
+            }
+        }
+        Some(indices)
+    }
+
+    // This cross-field check must happen while the parameters scope is
+    // open, even if no prior pictures are available for a mid-stream join.
+    pub(super) fn check_primary(&self, info: &Av2FrameInfo) -> Av2CodecResult<()> {
+        let Some(primary) = info.parameters.as_ref().and_then(|p| p.primary_ref_frame) else {
+            return Ok(());
+        };
+        if primary == PRIMARY_REF_NONE {
+            return Ok(());
+        }
+        let Some(slots) = info.reference_slots() else {
+            return Ok(());
+        };
+        let invalid = || Av2CodecError::invalid("primary_ref_frame", primary);
+        let index = slots.get(usize::from(primary)).ok_or_else(invalid)?;
+        if self
+            .reference(*index, info)?
+            .is_some_and(|p| p.order_hint == RESTRICTED_OH)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(super) fn list(
+        &self,
+        info: &Av2FrameInfo,
+        size: (u32, u32),
+    ) -> Av2CodecResult<Option<FrameReferences>> {
+        let Some(indices) = info.reference_slots() else {
+            return Ok(None);
+        };
+        let mut pictures = Vec::with_capacity(indices.len());
+        let mut distinct = 0u8;
+        for (pos, &i) in indices.iter().enumerate() {
+            let Some(p) = self.reference(i, info)? else {
+                return Ok(None);
+            };
+            if !valid_size(size, p.size) {
+                return Err(Av2CodecError::invalid("ref_frame_size", i));
+            }
+            if self.first_slot(usize::from(i), &p) {
+                distinct |= 1 << pos;
+            }
+            pictures.push(p);
+        }
+        let Some(order_hint) = info.display_order_hint() else {
+            return Ok(None);
+        };
+        let max_order_hint = self
+            .state
+            .slots
+            .iter()
+            .flatten()
+            .map(|p| p.order_hint)
+            .max()
+            .unwrap_or_default();
+        Ok(Some(FrameReferences {
+            order_hint,
+            max_order_hint,
+            pictures,
+            distinct,
+            size,
+            refresh: info.refresh_mask().unwrap_or_default(),
+            slots: indices.to_vec(),
+        }))
+    }
+}
+
+struct Rank {
+    slot: u8,
+    distance: i32,
+    order: i32,
+    score: i32,
+    q: u16,
+    layer: u8,
+}
+
+fn unmapped(ranked: &[Rank]) -> Option<usize> {
+    let min = ranked.iter().map(|r| r.q).min()?;
+    let max = ranked.iter().map(|r| r.q).max()?;
+    let threshold = (min + max).div_ceil(2);
+    let mut sides = [(0u8, 0, 0); 2];
+    for (i, r) in ranked.iter().enumerate() {
+        if r.q < threshold || r.distance == 0 {
+            continue;
+        }
+        let (count, furthest, index) = &mut sides[usize::from(r.distance < 0)];
+        *count += 1;
+        if r.distance.abs() > *furthest {
+            *furthest = r.distance.abs();
+            *index = i;
+        }
+    }
+    let [past, future] = sides;
+    let chosen = if (past.0, past.1) >= (future.0, future.1) {
+        past
+    } else {
+        future
+    };
+    (chosen.0 != 0).then_some(chosen.2)
+}
+
+/// Only the current frame's selected references, in prediction order.
+pub(super) struct FrameReferences {
+    pub order_hint: i32,
+    pub max_order_hint: i32,
+    pub pictures: Vec<ReferencePicture>,
+    distinct: u8,
+    size: (u32, u32),
+    refresh: u16,
+    slots: Vec<u8>,
+}
+
+impl FrameReferences {
+    pub(super) fn valid_bru(&self, pos: u8) -> bool {
+        let i = usize::from(pos);
+        let p = &self.pictures[i];
+        p.order_hint != RESTRICTED_OH
+            && p.size == self.size
+            && self.refresh & (1 << self.slots[i]) != 0
+            && !self
+                .pictures
+                .iter()
+                .enumerate()
+                .any(|(j, r)| i != j && r.identity == p.identity)
+    }
+
+    pub(super) fn past_future(&self) -> Option<(&ReferencePicture, &ReferencePicture)> {
+        let past = self
+            .pictures
+            .iter()
+            .filter(|p| p.order_hint != RESTRICTED_OH && p.order_hint < self.order_hint)
+            .min_by_key(|p| distance(self.order_hint, p.order_hint))?;
+        let future = self
+            .pictures
+            .iter()
+            .filter(|p| p.order_hint > self.order_hint)
+            .min_by_key(|p| p.order_hint)?;
+        Some((past, future))
+    }
+
+    pub(super) fn primary(&self, signalled: Option<u8>, q: u16) -> Option<u8> {
+        if let Some(index) = signalled {
+            return (index != PRIMARY_REF_NONE).then_some(index);
+        }
+        self.pictures
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                p.inter && p.order_hint != RESTRICTED_OH && self.distinct & (1 << i) != 0
+            })
+            .min_by_key(|(_, p)| {
+                (
+                    p.base_q_idx.abs_diff(q),
+                    distance(self.order_hint, p.order_hint).abs() - 2 * area_log2(p.size),
+                    -p.order_hint,
+                )
+            })
+            .map(|(i, _)| i as u8)
+    }
+}

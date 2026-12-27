@@ -3,6 +3,9 @@
 
 mod blocks;
 mod prediction;
+pub(crate) use prediction::{
+    DELTAWARP, INTERINTRA, MAX_REF_BV_STACK_SIZE, MAX_REF_MV_STACK_SIZE, MOTION_MODES,
+};
 mod tiles;
 
 pub use blocks::{
@@ -14,7 +17,8 @@ pub use prediction::{
     Av2SequenceTransformQuantEntropyConfig,
 };
 pub use tiles::{
-    Av2ExplicitTiles, Av2SequenceTileConfig, Av2TileGrid, Av2TileLayout, Av2UniformTiles,
+    Av2ExplicitTiles, Av2SequenceTileConfig, Av2TileGrid, Av2TileInfo, Av2TileLayout,
+    Av2UniformTiles,
 };
 
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
@@ -23,6 +27,7 @@ pub use crate::codes::{
     Av2BitDepth, Av2ChromaFormat, Av2Level, Av2Profile, ReservedLevel, ReservedProfile,
 };
 use crate::errors::{Av2CodecError, Av2CodecResult};
+use crate::obu::Av2ObuHeader;
 
 pub(crate) const MAX_SEQ_NUM: u8 = 16;
 const FIRST_HIGH_TIER_LEVEL: u8 = 4;
@@ -416,6 +421,47 @@ pub struct Av2SequenceHeader {
 }
 
 impl Av2SequenceHeader {
+    /// The absent dependency maps permit lower layers and self. A single
+    /// temporal map applies to every embedded layer (§5.4.1).
+    pub(crate) fn allows_reference(&self, current: Av2ObuHeader, reference: Av2ObuHeader) -> bool {
+        let m = usize::from(current.mlayer_id());
+        let t = usize::from(current.tlayer_id());
+        if current.xlayer_id() != reference.xlayer_id()
+            || current.mlayer_id() > self.prefix.max_mlayer_id
+            || current.tlayer_id() > self.prefix.max_tlayer_id
+        {
+            return false;
+        }
+        let embedded = self.mlayer_dependency_map.as_ref().map_or_else(
+            || reference.mlayer_id() <= current.mlayer_id(),
+            |map| map[m] & (1 << reference.mlayer_id()) != 0,
+        );
+        let temporal = match self.tlayer_dependency_map.as_slice() {
+            [] => reference.tlayer_id() <= current.tlayer_id(),
+            [rows] => rows[t] & (1 << reference.tlayer_id()) != 0,
+            maps => maps[m][t] & (1 << reference.tlayer_id()) != 0,
+        };
+        embedded && temporal
+    }
+
+    /// The transitive closure of embedded dependencies is used when a
+    /// switch marks the slots of dependent layers as restricted (§5.4.1).
+    pub(crate) fn layer_present(&self, current: u8, reference: u8) -> bool {
+        if reference > current || current > self.prefix.max_mlayer_id {
+            return false;
+        }
+        let Some(map) = &self.mlayer_dependency_map else {
+            return true;
+        };
+        let mut active = 1u8 << current;
+        for layer in (reference..=current).rev() {
+            if active & (1 << layer) != 0 {
+                active |= map[usize::from(layer)];
+            }
+        }
+        active & (1 << reference) != 0
+    }
+
     /// Number of active reference slots in §5.4.6, including the two inferred defaults.
     pub(crate) fn reference_slots(&self) -> u8 {
         if self.prefix.single_picture_header_flag {

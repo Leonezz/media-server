@@ -136,27 +136,69 @@ fn sizes<B: BitCursor>(
     Ok(result)
 }
 
-impl Av2SequenceTileConfig {
-    pub(super) fn parse<B: BitCursor>(
-        b: &mut B,
+/// Limits use the actual frame SB. Uniform spacing uses the sequence SB,
+/// which can be larger for intra pictures (§§5.18.7.2–5).
+#[derive(Clone, Copy)]
+struct TileParams {
+    width: u32,
+    height: u32,
+    uniform_sb: u32,
+    cols: u32,
+    rows: u32,
+    max_width: u32,
+    min_cols: u32,
+    min_tiles: u32,
+}
+
+impl TileParams {
+    fn new(
         seq: &Av2SequenceHeaderPrefix,
+        (width, height): (u32, u32),
         sb: u32,
+        uniform_sb: u32,
     ) -> Av2CodecResult<Self> {
-        let f = Self::F;
-        let allow_tile_info_change = b.bit(f.allow_tile_info_change)?;
-        let cols = seq.max_frame_width().div_ceil(sb);
-        let rows = seq.max_frame_height().div_ceil(sb);
+        let cols = width.div_ceil(sb);
+        let rows = height.div_ceil(sb);
         let (max_width, max_area) = limits(seq, sb, cols, rows)?;
         let min_cols = tile_log2(max_width, cols);
         let min_tiles = min_cols.max(tile_log2(max_area, rows * cols));
-        let uniform = b.bit(f.uniform_tile_spacing_flag)?;
-        let layout = b.scope(f.layout, |b| {
+        Ok(Self {
+            width,
+            height,
+            uniform_sb,
+            cols,
+            rows,
+            max_width,
+            min_cols,
+            min_tiles,
+        })
+    }
+
+    fn parse<B: BitCursor>(
+        self,
+        b: &mut B,
+        field: FieldSpec,
+        uniform: bool,
+    ) -> Av2CodecResult<Av2TileLayout> {
+        let Self {
+            cols,
+            rows,
+            max_width,
+            min_cols,
+            min_tiles,
+            ..
+        } = self;
+        b.scope(field, |b| {
             if uniform {
                 let u = Av2UniformTiles::F;
                 let max_cols = tile_log2(1, cols.min(MAX_TILE_COLS));
                 let max_rows = tile_log2(1, rows.min(MAX_TILE_ROWS));
                 let (increment_tile_cols_log2, col_log2) =
                     increments(b, u.column, u.increment_tile_cols_log2, min_cols, max_cols)?;
+                let col_log2 = tile_log2(
+                    1,
+                    (1u32 << col_log2).min(self.width.div_ceil(self.uniform_sb)),
+                );
                 let min_rows = min_tiles.saturating_sub(col_log2);
                 if min_cols > max_cols || min_rows > max_rows {
                     return Err(Av2CodecError::invalid("uniform_tile_spacing_flag", uniform));
@@ -196,7 +238,47 @@ impl Av2SequenceTileConfig {
                     height_in_sbs_minus_1,
                 }))
             }
-        })?;
+        })
+    }
+
+    fn uniform_grid(self, col_log2: u32, row_log2: u32) -> Av2TileGrid {
+        // uniform_spacing never emits an empty tile. The final partial
+        // superblock belongs to the last (possibly only) column/row.
+        Av2TileGrid {
+            columns: (1u32 << col_log2).min(self.width.div_ceil(self.uniform_sb)) as u16,
+            rows: (1u32 << row_log2).min(self.height.div_ceil(self.uniform_sb)) as u16,
+        }
+    }
+
+    fn grid(self, layout: &Av2TileLayout) -> Av2TileGrid {
+        match layout {
+            Av2TileLayout::Explicit(e) => Av2TileGrid {
+                columns: e.width_in_sbs_minus_1.len() as u16,
+                rows: e.height_in_sbs_minus_1.len() as u16,
+            },
+            Av2TileLayout::Uniform(u) => {
+                let increments = |bits: &[bool]| bits.iter().filter(|&&v| v).count() as u32;
+                let col_log2 = self.min_cols + increments(&u.increment_tile_cols_log2);
+                let columns = (1u32 << col_log2).min(self.width.div_ceil(self.uniform_sb));
+                let row_log2 = self.min_tiles.saturating_sub(tile_log2(1, columns))
+                    + increments(&u.increment_tile_rows_log2);
+                self.uniform_grid(col_log2, row_log2)
+            }
+        }
+    }
+}
+
+impl Av2SequenceTileConfig {
+    pub(super) fn parse<B: BitCursor>(
+        b: &mut B,
+        seq: &Av2SequenceHeaderPrefix,
+        sb: u32,
+    ) -> Av2CodecResult<Self> {
+        let f = Self::F;
+        let allow_tile_info_change = b.bit(f.allow_tile_info_change)?;
+        let params = TileParams::new(seq, (seq.max_frame_width(), seq.max_frame_height()), sb, sb)?;
+        let uniform = b.bit(f.uniform_tile_spacing_flag)?;
+        let layout = params.parse(b, f.layout, uniform)?;
         Ok(Self {
             allow_tile_info_change,
             layout,
@@ -204,8 +286,7 @@ impl Av2SequenceTileConfig {
     }
 }
 
-/// A frame's provably fixed tile grid. Derived only when the sequence layout
-/// must be reused or the entire picture fits inside one superblock.
+/// Actual counts after applying uniform spacing or the explicit tile sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Av2TileGrid {
     columns: u16,
@@ -228,72 +309,186 @@ impl Av2TileGrid {
 }
 
 impl super::Av2SequenceHeader {
-    /// §§5.18.7.2–5.18.7.5. When tile layout can be overridden in the as-yet
-    /// unparsed part of the frame header, do not invent a tile count.
-    pub(crate) fn fixed_tile_grid(
-        &self,
-        width: u32,
-        height: u32,
-        intra: bool,
-    ) -> Option<Av2TileGrid> {
+    pub(crate) fn frame_superblock_size(&self, intra: bool) -> u32 {
         let sb = self.sequence_partition_config.superblock_size();
-        if self.sequence_partition_config.use_256x256_superblock && intra {
-            // Intra pictures use smaller superblocks than the sequence here.
-            return None;
-        }
-        let cols = width.div_ceil(sb);
-        let rows = height.div_ceil(sb);
-        if cols == 1 && rows == 1 {
-            return Some(Av2TileGrid {
-                columns: 1,
-                rows: 1,
-            });
-        }
-        self.inherited_tile_grid(width, height, intra)
+        if intra { sb.min(128) } else { sb }
     }
 
-    pub(crate) fn inherited_tile_grid(
-        &self,
-        width: u32,
-        height: u32,
-        intra: bool,
-    ) -> Option<Av2TileGrid> {
-        if self.sequence_partition_config.use_256x256_superblock && intra {
-            return None;
-        }
-        let sb = self.sequence_partition_config.superblock_size();
-        let cols = width.div_ceil(sb);
-        let rows = height.div_ceil(sb);
-        let config = self.sequence_tile_config.as_ref()?;
-        if config.allow_tile_info_change {
-            return None;
-        }
-        let seq_cols = self.prefix.max_frame_width().div_ceil(sb);
-        let seq_rows = self.prefix.max_frame_height().div_ceil(sb);
-        match &config.layout {
-            Av2TileLayout::Explicit(e) => {
-                (seq_cols == cols && seq_rows == rows).then_some(Av2TileGrid {
-                    columns: e.width_in_sbs_minus_1.len() as u16,
-                    rows: e.height_in_sbs_minus_1.len() as u16,
-                })
+    fn reusable_tiles(&self, frame: TileParams) -> Av2CodecResult<Option<Av2TileGrid>> {
+        let Some(config) = &self.sequence_tile_config else {
+            return Ok(None);
+        };
+        let sb = frame.uniform_sb;
+        let params = TileParams::new(
+            &self.prefix,
+            (
+                self.prefix.max_frame_width(),
+                self.prefix.max_frame_height(),
+            ),
+            sb,
+            sb,
+        )?;
+        let grid = params.grid(&config.layout);
+        Ok(match config.layout {
+            Av2TileLayout::Explicit(_) => {
+                (frame.cols == params.cols && frame.rows == params.rows).then_some(grid)
             }
-            Av2TileLayout::Uniform(u) => {
-                let (max_width, max_area) = limits(&self.prefix, sb, seq_cols, seq_rows).ok()?;
-                let min_cols = tile_log2(max_width, seq_cols);
-                let min_tiles = min_cols.max(tile_log2(max_area, seq_cols * seq_rows));
-                let increments = |bits: &[bool]| bits.iter().filter(|&&set| set).count() as u32;
-                let col_bits = min_cols + increments(&u.increment_tile_cols_log2);
-                let row_bits =
-                    min_tiles.saturating_sub(col_bits) + increments(&u.increment_tile_rows_log2);
+            Av2TileLayout::Uniform(_) => {
                 let eligible = |blocks: u32, bits: u32| {
                     let count = 1 << bits;
-                    (blocks > (count - 1) * blocks.div_ceil(count)).then_some(count as u16)
+                    blocks > (count - 1) * blocks.div_ceil(count)
                 };
-                Some(Av2TileGrid {
-                    columns: eligible(cols, col_bits)?,
-                    rows: eligible(rows, row_bits)?,
-                })
+                let col_bits = tile_log2(1, u32::from(grid.columns));
+                let row_bits = tile_log2(1, u32::from(grid.rows));
+                (eligible(frame.cols, col_bits) && eligible(frame.rows, row_bits))
+                    .then(|| frame.uniform_grid(col_bits, row_bits))
+            }
+        })
+    }
+}
+
+/// Tile syntax and the grid actually selected for a picture.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "av2_tile_info", spec = media_standards::AV2, syntax = "5.18.7.2", semantics = "6.17.7.2")]
+#[wire_transient(
+    reuse_tile_info,
+    doc = "Reuse an eligible sequence grid instead of signalling a frame layout."
+)]
+#[wire_transient(
+    uniform_tile_spacing_flag,
+    syntax = "5.18.7.3",
+    doc = "Use uniform spacing in the frame layout."
+)]
+pub struct Av2TileInfo {
+    /// Frame-local parameters, absent for reuse and inferred bridge layouts.
+    pub layout: Option<Av2TileLayout>,
+    /// Tile whose probability model updates the frame context.
+    pub context_update_tile_id: Option<u16>,
+    /// Encoded size field width minus one, in bytes.
+    pub tile_size_bytes_minus_1: Option<u8>,
+    #[wire(skip)]
+    grid: Av2TileGrid,
+    // OR of all internal tile starts, in luma samples, for GDF/CCSO and LR.
+    #[wire(skip)]
+    internal_edges: u32,
+}
+
+impl Av2TileInfo {
+    pub const fn grid(&self) -> Av2TileGrid {
+        self.grid
+    }
+
+    pub(crate) fn aligned_to(&self, size: u32) -> bool {
+        self.internal_edges.is_multiple_of(size)
+    }
+
+    pub(crate) fn retained_heap_bytes(&self) -> usize {
+        match &self.layout {
+            None => 0,
+            Some(Av2TileLayout::Uniform(u)) => {
+                u.increment_tile_cols_log2.capacity() + u.increment_tile_rows_log2.capacity()
+            }
+            Some(Av2TileLayout::Explicit(e)) => {
+                (e.width_in_sbs_minus_1.capacity() + e.height_in_sbs_minus_1.capacity())
+                    * size_of::<u16>()
             }
         }
+    }
+
+    pub(crate) fn parse<B: BitCursor>(
+        b: &mut B,
+        seq: &super::Av2SequenceHeader,
+        size: (u32, u32),
+        kind: crate::obu::Av2ObuType,
+        intra: bool,
+    ) -> Av2CodecResult<Self> {
+        let f = Self::F;
+        let sb = seq.frame_superblock_size(intra);
+        let params = TileParams::new(
+            &seq.prefix,
+            size,
+            sb,
+            seq.sequence_partition_config.superblock_size(),
+        )?;
+        let bridge = kind == crate::obu::Av2ObuType::BridgeFrame;
+        let (layout, grid) = if bridge {
+            (
+                None,
+                params.uniform_grid(
+                    params.min_cols,
+                    params.min_tiles.saturating_sub(params.min_cols),
+                ),
+            )
+        } else if let Some(grid) = seq.reusable_tiles(params)?
+            && (!seq
+                .sequence_tile_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.allow_tile_info_change)
+                || b.bit(f.reuse_tile_info)?)
+        {
+            (None, grid)
+        } else {
+            let uniform = b.bit(f.uniform_tile_spacing_flag)?;
+            let layout = params.parse(b, f.layout, uniform)?;
+            let grid = params.grid(&layout);
+            (Some(layout), grid)
+        };
+        let mut context_update_tile_id = None;
+        let mut tile_size_bytes_minus_1 = None;
+        if grid.tile_count() > 1 && !bridge && !kind.is_tip_frame() {
+            let modes = &seq.sequence_transform_quant_entropy_config;
+            if !modes.enable_avg_cdf || !modes.avg_cdf_type {
+                context_update_tile_id =
+                    Some(
+                        b.try_map_bits(f.context_update_tile_id, grid.index_bits(), |id| {
+                            if id >= u64::from(grid.tile_count()) {
+                                return Err(Av2CodecError::invalid("context_update_tile_id", id));
+                            }
+                            Ok(id as u16)
+                        })?,
+                    );
+            }
+            tile_size_bytes_minus_1 = Some(b.u8_bits(f.tile_size_bytes_minus_1, 2)?);
+        }
+        let effective = layout.as_ref().or_else(|| {
+            seq.sequence_tile_config
+                .as_ref()
+                .filter(|_| !bridge)
+                .map(|cfg| &cfg.layout)
+        });
+        let internal_edges = match effective {
+            Some(Av2TileLayout::Explicit(e)) => {
+                let edges = |sizes: &[u16]| {
+                    sizes
+                        .iter()
+                        .rev()
+                        .skip(1)
+                        .fold(0, |mask, &n| mask | ((u32::from(n) + 1) * sb))
+                };
+                edges(&e.width_in_sbs_minus_1) | edges(&e.height_in_sbs_minus_1)
+            }
+            _ => {
+                // The low zero bits common to every cumulative start are
+                // exactly those common to every non-final tile dimension.
+                let edges = |pixels: u32, count: u16| {
+                    let sb = params.uniform_sb;
+                    let full = pixels.next_multiple_of(8) / sb;
+                    let bits = tile_log2(1, u32::from(count));
+                    let base = full >> bits;
+                    let extra = full - (base << bits);
+                    (0..u32::from(count - 1)).fold(0, |mask, i| {
+                        mask | ((base + u32::from(base == 0 || i < extra)) * sb)
+                    })
+                };
+                edges(size.0, grid.columns) | edges(size.1, grid.rows)
+            }
+        };
+        Ok(Self {
+            layout,
+            context_update_tile_id,
+            tile_size_bytes_minus_1,
+            grid,
+            internal_edges,
+        })
     }
 }

@@ -142,6 +142,14 @@ pub struct Av2SequenceSegmentConfig {
 }
 
 impl Av2SequenceSegmentConfig {
+    pub(crate) const fn max_segments(&self) -> usize {
+        if self.enable_ext_seg {
+            EXTENDED_SEGMENTS
+        } else {
+            STANDARD_SEGMENTS
+        }
+    }
+
     pub(super) fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
         let f = Self::F;
         let enable_ext_seg = b.bit(f.enable_ext_seg)?;

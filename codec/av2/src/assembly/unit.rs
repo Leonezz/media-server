@@ -5,8 +5,10 @@ use super::{
     Av2RandomAccess, Av2TemporalUnit, config::Parameters,
 };
 use crate::{
-    errors::Av2CodecResult,
-    frame::{Av2Continuation, Av2FrameContext, Av2FrameInfo},
+    errors::{Av2CodecError, Av2CodecResult},
+    frame::{
+        Av2ContinuationContext, Av2FrameContext, Av2FrameInfo, Av2ReferenceState, Av2TileGroup,
+    },
     obu::{Av2ObuHeader, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
 };
 use wire_codec::{ByteReader, WireInspectWith};
@@ -24,13 +26,19 @@ fn leading(kind: Kind) -> bool {
     )
 }
 
-fn read_info(record: &Av2LocatedObu, config: &Av2FrameConfig) -> Av2CodecResult<Av2FrameInfo> {
+fn read_info(
+    record: &Av2LocatedObu,
+    config: &Av2FrameConfig,
+    references: &Av2ReferenceState,
+    first_picture_in_tu: bool,
+) -> Av2CodecResult<Av2FrameInfo> {
     let offset = record.offset;
-    let kind = record.obu.header().obu_type;
     Av2FrameInfo::decode_wire_with(
         &mut ByteReader::new(record.obu.payload().clone()),
         Av2FrameContext {
-            kind,
+            header: record.obu.header(),
+            references: Some(references),
+            first_picture_in_tu,
             sequence: config.sequence(),
             multi_frame: config.multi_frame(),
         },
@@ -108,7 +116,7 @@ struct Unit {
     xlayer: Option<u8>,
     phase: HeaderOrder,
     first_kind: Option<Kind>,
-    output_hint: Option<u16>,
+    output_hint: Option<i32>,
     prefix: Prefix,
     suffix: bool,
 }
@@ -152,7 +160,12 @@ impl Unit {
         Ok(())
     }
 
-    fn continue_frame(&mut self, record: &Av2LocatedObu, index: usize) -> Av2CodecResult<()> {
+    fn continue_frame(
+        &mut self,
+        obus: &[Av2LocatedObu],
+        record: &Av2LocatedObu,
+        index: usize,
+    ) -> Av2CodecResult<()> {
         let h = record.obu.header();
         let last = self
             .frames
@@ -165,44 +178,54 @@ impl Unit {
             })
             .ok_or_else(|| Problem::OrphanContinuation.at(record.offset))?;
         let offset = record.offset;
-        if last.tile_grid.is_some_and(|grid| {
-            last.continuations.len() + 1 >= usize::from(grid.tile_count())
-                || last
-                    .continuations
-                    .last()
-                    .is_some_and(|(_, c)| c.is_some_and(|v| v.tg_end + 1 == grid.tile_count()))
-        }) {
+        if last.info.inactive()
+            || last
+                .tile_grid
+                .zip(last.info.tile_groups.last())
+                .is_some_and(|(grid, group)| group.tg_end + 1 == grid.tile_count())
+        {
             return Err(Problem::TileRange.at(offset));
         }
-        let continuation = if record
-            .obu
-            .frame_header()
-            .is_some_and(|p| p.frame_header_present_flag == Some(true))
-        {
-            if !last.info.matches_copy(read_info(record, &last.config)?) {
-                return Err(Problem::HeaderCopyMismatch.at(offset));
-            }
-            None
-        } else if let Some(grid) = last.tile_grid {
-            let value = Av2Continuation::decode_wire_with(
-                &mut ByteReader::new(record.obu.payload().clone()),
-                (h.obu_type, grid),
-            )
-            .map_err(|error| error.at_frame(offset))?;
-            if usize::from(value.tg_start) <= last.continuations.len()
-                || last
-                    .continuations
-                    .last()
-                    .is_some_and(|(_, c)| c.is_some_and(|v| v.tg_end + 1 != value.tg_start))
-            {
-                return Err(Problem::TileRange.at(offset));
-            }
-            Some(value)
-        } else {
-            None
-        };
-        last.continuations.push((index, continuation));
+        let first = &obus[last.indices.start].obu;
+        let group = Av2TileGroup::decode_wire_with(
+            &mut ByteReader::new(record.obu.payload().clone()),
+            Av2ContinuationContext {
+                first,
+                info: &last.info,
+                group_index: last.info.tile_groups.len(),
+                offset,
+            },
+        )
+        .map_err(|e| match e {
+            Av2CodecError::Assembly { .. } => e,
+            _ => e.at_frame(offset),
+        })?;
+        last.continuations.push((index, group.continuation()));
+        last.info.tile_groups.push(group);
         last.indices.end = index + 1;
+        Ok(())
+    }
+
+    // Every previous picture is finalized exactly once, before the next
+    // header consults the reference map or before this unit is delivered.
+    fn finish_frame(
+        &self,
+        obus: &[Av2LocatedObu],
+        parameters: &mut Parameters,
+    ) -> Av2CodecResult<()> {
+        let Some((frame, previous)) = self.frames.split_last() else {
+            return Ok(());
+        };
+        if frame.header.obu_type.is_tile_group()
+            && !frame.info.inactive()
+            && !frame.info.missing_reference_history()
+            && !frame.info.has_all_tiles()
+        {
+            return Err(Problem::TileRange.at(obus[frame.indices.end - 1].offset));
+        }
+        let x = frame.header.xlayer_id();
+        let first = previous.last().is_none_or(|p| p.header.xlayer_id() != x);
+        parameters.layer(x).references.observe(frame, first);
         Ok(())
     }
 
@@ -232,13 +255,17 @@ impl Unit {
                 return Err(err(Problem::FrameOrder));
             }
         }
-        let config = parameters.layer(h.xlayer_id()).activate(record)?;
-        let info = read_info(record, &config)?;
+        let layer = parameters.layer(h.xlayer_id());
+        let config = layer.activate(record)?;
+        let info = read_info(
+            record,
+            &config,
+            &layer.references,
+            self.first_kind.is_none(),
+        )?;
         // §7.3.6 requires the same OrderHint across embedded output layers.
-        // A differing known low part disproves equality. Matching low parts
-        // alone cannot establish a full decoder-derived order hint.
         if info.output() != Av2Output::NotOutput
-            && let Some(hint) = info.order_hint.or(info.sef_order_hint)
+            && let Some(hint) = info.display_order_hint()
             && self
                 .output_hint
                 .replace(hint)
@@ -251,13 +278,7 @@ impl Unit {
             config.multi_frame().and_then(|o| o.multi_frame_header()),
         );
         let display_size = config.display_size(coded).map_err(err)?;
-        let tile_grid = if kind.is_tile_group() {
-            let intra = matches!(kind, Kind::ClosedLoopKey | Kind::OpenLoopKey)
-                || info.frame_is_inter == Some(false);
-            coded.and_then(|(w, h)| config.syntax().fixed_tile_grid(w, h, intra))
-        } else {
-            None
-        };
+        let tile_grid = info.tile_info.as_ref().map(|t| t.grid());
         self.first_kind.get_or_insert(kind);
         self.prefix = Prefix::default();
         self.suffix = false;
@@ -275,6 +296,7 @@ impl Unit {
 
     fn accept(
         &mut self,
+        obus: &[Av2LocatedObu],
         index: usize,
         record: &Av2LocatedObu,
         parameters: &mut Parameters,
@@ -324,9 +346,10 @@ impl Unit {
         }
         if kind.is_frame() {
             if record.obu.starts_frame() {
+                self.finish_frame(obus, parameters)?;
                 return self.start_frame(record, index, parameters);
             }
-            return self.continue_frame(record, index);
+            return self.continue_frame(obus, record, index);
         }
         if record.obu.metadata_is_suffix() == Some(true) {
             if self.prefix.layer.is_some()
@@ -384,16 +407,26 @@ fn classify(obus: &[Av2LocatedObu], frames: &[Av2CodedFrame]) -> Av2RandomAccess
         return Av2RandomAccess::RequiresContext;
     }
     match first.header.obu_type {
-        Kind::OpenLoopKey | Kind::RasFrame => Av2RandomAccess::OpenOrSwitch,
         Kind::ClosedLoopKey
-            if first.header.xlayer_id() == 0
-                && first.config.syntax().prefix.max_mlayer_id == 0
-                && !first.config.syntax().film_grain_params_present
-                && frames.len() == 1
-                && first.info.tile_group_payload.is_some()
-                && first.tile_grid.is_some_and(|grid| grid.tile_count() == 1) =>
+            if first.info.has_all_tiles()
+                && frames.iter().all(|frame| {
+                    frame.header.xlayer_id() == 0
+                        && frame.config.syntax().prefix.max_mlayer_id == 0
+                        && frame.info.header_bits().is_some()
+                        && !frame.info.missing_reference_history()
+                        && frame.info.fgm_id.is_none()
+                }) =>
         {
             Av2RandomAccess::Closed
+        }
+        _ if frames
+            .iter()
+            .all(|frame| frame.header.xlayer_id() == first.header.xlayer_id())
+            && frames.iter().any(|frame| {
+                matches!(frame.header.obu_type, Kind::OpenLoopKey | Kind::RasFrame)
+            }) =>
+        {
+            Av2RandomAccess::OpenOrSwitch
         }
         _ => Av2RandomAccess::RequiresContext,
     }
@@ -422,21 +455,16 @@ pub(super) fn assemble(
         .first()
         .is_some_and(|r| r.obu.header().obu_type == Kind::TemporalDelimiter);
     for (index, record) in obus.iter().enumerate().skip(usize::from(explicit)) {
-        unit.accept(index, record, parameters)?;
+        unit.accept(&obus, index, record, parameters)?;
     }
     unit.close_layer()
         .map_err(|problem| problem.at(obus.last().expect("delimiter").offset))?;
-    for frame in &unit.frames {
-        if let Some(grid) = frame.tile_grid
-            && let Some((index, Some(last))) = frame.continuations.last()
-            && last.tg_end + 1 != grid.tile_count()
-        {
-            return Err(Problem::TileRange.at(obus[*index].offset));
-        }
-    }
+    unit.finish_frame(&obus, parameters)?;
     let frames = unit.frames;
     let random_access = classify(&obus, &frames);
     Ok(Av2TemporalUnit {
+        previous: None,
+        position: Default::default(),
         obus,
         frames,
         encoded_len,

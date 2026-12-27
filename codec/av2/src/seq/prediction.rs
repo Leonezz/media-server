@@ -3,11 +3,11 @@
 use crate::errors::{Av2CodecError, Av2CodecResult};
 use wire_codec::{BitCursor, InspectLabel, WireSchema};
 
-const MOTION_MODES: usize = 5;
-const INTERINTRA: usize = 1;
-const DELTAWARP: usize = 3;
-const MAX_REF_MV_STACK_SIZE: u32 = 6;
-const MAX_REF_BV_STACK_SIZE: u32 = 4;
+pub(crate) const MOTION_MODES: usize = 5;
+pub(crate) const INTERINTRA: usize = 1;
+pub(crate) const DELTAWARP: usize = 3;
+pub(crate) const MAX_REF_MV_STACK_SIZE: u32 = 6;
+pub(crate) const MAX_REF_BV_STACK_SIZE: u32 = 4;
 
 /// AV2 Table 6.5 optical flow signalling mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]

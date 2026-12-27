@@ -9,7 +9,22 @@ use crate::{
     seq::Av2SequenceHeader,
 };
 
-type Parameter = Arc<Av2LocatedObu>;
+/// A sample may have the same numeric offsets and bytes as its configuration
+/// record. Keep provenance on the selected definition across layer snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    External,
+    InBand,
+}
+
+#[derive(Debug)]
+struct Definition {
+    offset: usize,
+    obu: Av2Obu,
+    origin: Origin,
+}
+
+type Parameter = Arc<Definition>;
 
 fn same_parameter(a: &Parameter, b: &Parameter) -> bool {
     Arc::ptr_eq(a, b) || (a.obu.header() == b.obu.header() && a.obu.payload() == b.obu.payload())
@@ -30,11 +45,20 @@ impl Av2FrameConfig {
     pub fn sequence_offset(&self) -> usize {
         self.sequence.offset
     }
+    /// Whether the active definition was installed through external means.
+    pub fn sequence_is_external(&self) -> bool {
+        self.sequence.origin == Origin::External
+    }
     pub fn multi_frame(&self) -> Option<&Av2Obu> {
         self.multi_frame.as_ref().map(|p| &p.obu)
     }
     pub fn multi_frame_offset(&self) -> Option<usize> {
         self.multi_frame.as_ref().map(|p| p.offset)
+    }
+    pub fn multi_frame_is_external(&self) -> bool {
+        self.multi_frame
+            .as_ref()
+            .is_some_and(|p| p.origin == Origin::External)
     }
 
     pub(super) fn same_sequence(&self, other: &Self) -> bool {
@@ -55,7 +79,7 @@ impl Av2FrameConfig {
     /// Include the two Arc counters and the nested dynamic syntax allocations.
     pub fn retained_heap_bytes(&self) -> usize {
         fn charge(p: &Parameter) -> usize {
-            2 * size_of::<usize>() + size_of::<Av2LocatedObu>() + p.obu.retained_heap_bytes()
+            2 * size_of::<usize>() + size_of::<Definition>() + p.obu.retained_heap_bytes()
         }
         charge(&self.sequence) + self.multi_frame.as_ref().map_or(0, charge)
     }
@@ -64,15 +88,27 @@ impl Av2FrameConfig {
         &self,
         coded: Option<(u32, u32)>,
     ) -> Result<Option<(u32, u32)>, Problem> {
-        use crate::seq::Av2ChromaFormat;
         let Some((width, height)) = coded else {
             return Ok(None);
         };
+        self.visible_rect(width, height)
+            .map(|(_, _, w, h)| Some((w, h)))
+    }
+
+    pub(crate) fn visible_rect(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, u32, u32), Problem> {
+        use crate::seq::Av2ChromaFormat;
         let seq = &self.syntax().prefix;
         let max_w = seq.max_frame_width();
         let max_h = seq.max_frame_height();
+        if width == 0 || height == 0 || width > max_w || height > max_h {
+            return Err(Problem::InvalidCrop);
+        }
         let Some(crop) = &seq.cropping_window else {
-            return Ok(Some((width, height)));
+            return Ok((0, 0, width, height));
         };
         let left = u32::from(crop.seq_cropping_win_left_offset) * width / max_w;
         let right = u32::from(crop.seq_cropping_win_right_offset) * width / max_w;
@@ -88,7 +124,7 @@ impl Av2FrameConfig {
         {
             return Err(Problem::InvalidCrop);
         }
-        Ok(Some((width - left - right, height - top - bottom)))
+        Ok((left, top, width - left - right, height - top - bottom))
     }
 
     /// The sequence selected through this frame's direct or MFH reference.
@@ -99,7 +135,7 @@ impl Av2FrameConfig {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Parameters {
     // Domains are independently bounded by the 5-bit extended layer and the
     // sequence/MFH UVLC limits. Never key these maps by a caller-supplied offset.
@@ -109,6 +145,7 @@ pub(super) struct Parameters {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Layer {
+    pub(super) references: crate::frame::Av2ReferenceState,
     sequences: BTreeMap<u8, Parameter>,
     // §7.3.6 constrains repetitions of the selected ID. Retain the first
     // conflict until activation, including conflicts in external parameters.
@@ -153,8 +190,8 @@ impl Parameters {
             let layer = result.external.entry(h.xlayer_id()).or_default();
             layer.observe(h);
             match h.obu_type {
-                Av2ObuType::SequenceHeader => layer.store_sequence(record)?,
-                Av2ObuType::MultiFrameHeader => layer.store_multi(record)?,
+                Av2ObuType::SequenceHeader => layer.define_sequence(record, Origin::External)?,
+                Av2ObuType::MultiFrameHeader => layer.define_multi(record, Origin::External)?,
                 other => return Err(Problem::UnsupportedExternalParameter(other).at(record.offset)),
             }
         }
@@ -175,6 +212,7 @@ impl Parameters {
     pub(super) fn random_access(&mut self, x: u8, closed: bool) {
         let mut available = self.external.get(&x).cloned().unwrap_or_default();
         if !closed && let Some(layer) = self.layers.get_mut(&x) {
+            available.references = std::mem::take(&mut layer.references);
             available.active = layer.active.take();
             available.seen_layers |= layer.seen_layers;
             // An earlier in-band update can have superseded an external
@@ -196,15 +234,20 @@ impl Parameters {
     }
 }
 
-fn snapshot(record: &Av2LocatedObu) -> Parameter {
-    Arc::new(Av2LocatedObu {
+fn snapshot(record: &Av2LocatedObu, origin: Origin) -> Parameter {
+    Arc::new(Definition {
         offset: record.offset,
         obu: record.obu.detached(),
+        origin,
     })
 }
 
 impl Layer {
     pub(super) fn store_sequence(&mut self, record: &Av2LocatedObu) -> Av2CodecResult<()> {
+        self.define_sequence(record, Origin::InBand)
+    }
+
+    fn define_sequence(&mut self, record: &Av2LocatedObu, origin: Origin) -> Av2CodecResult<()> {
         let header = record.obu.sequence_header().expect("sequence OBU");
         let id = header.seq_header_id;
         if self.active.as_ref().is_some_and(|a| {
@@ -227,11 +270,15 @@ impl Layer {
                     .is_some_and(|h| h.mfh_seq_header_id != id)
             });
         }
-        self.sequences.insert(id, snapshot(record));
+        self.sequences.insert(id, snapshot(record, origin));
         Ok(())
     }
 
     pub(super) fn store_multi(&mut self, record: &Av2LocatedObu) -> Av2CodecResult<()> {
+        self.define_multi(record, Origin::InBand)
+    }
+
+    fn define_multi(&mut self, record: &Av2LocatedObu, origin: Origin) -> Av2CodecResult<()> {
         let mfh = record.obu.multi_frame_header().expect("multi-frame OBU");
         let id = mfh.mfh_seq_header_id;
         let seq = self
@@ -247,7 +294,8 @@ impl Layer {
         {
             return Err(Problem::MultiFrameSize.at(record.offset));
         }
-        self.multi.insert(mfh.mfh_id_minus_1 + 1, snapshot(record));
+        self.multi
+            .insert(mfh.mfh_id_minus_1 + 1, snapshot(record, origin));
         Ok(())
     }
 
@@ -299,7 +347,7 @@ impl Layer {
             || self.seen_layers.count_ones() > u32::from(seq.prefix.seq_max_mlayer_cnt_minus_1) + 1
             || config
                 .multi_frame()
-                .is_some_and(|m| !allows(seq, header, m.header()))
+                .is_some_and(|m| !seq.allows_reference(header, m.header()))
         {
             return Err(Problem::LayerDependency.at(record.offset));
         }
@@ -310,21 +358,4 @@ impl Layer {
     pub(super) fn observe(&mut self, header: Av2ObuHeader) {
         self.seen_layers |= 1 << header.mlayer_id();
     }
-}
-
-/// The absent map permits lower layers and self. A single signalled temporal
-/// map applies to every embedded layer (§5.4.1).
-fn allows(seq: &Av2SequenceHeader, current: Av2ObuHeader, reference: Av2ObuHeader) -> bool {
-    let m = usize::from(current.mlayer_id());
-    let t = usize::from(current.tlayer_id());
-    let embedded = seq.mlayer_dependency_map.as_ref().map_or_else(
-        || reference.mlayer_id() <= current.mlayer_id(),
-        |map| map[m] & (1 << reference.mlayer_id()) != 0,
-    );
-    let temporal = match seq.tlayer_dependency_map.as_slice() {
-        [] => reference.tlayer_id() <= current.tlayer_id(),
-        [rows] => rows[t] & (1 << reference.tlayer_id()) != 0,
-        maps => maps[m][t] & (1 << reference.tlayer_id()) != 0,
-    };
-    embedded && temporal
 }

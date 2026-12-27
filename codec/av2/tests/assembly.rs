@@ -5,23 +5,36 @@ use codec_av2::{
         Av2TemporalAssembler, Av2TemporalUnit,
     },
     errors::{Av2CodecError, Av2CodecResult},
-    frame::{Av2Continuation, Av2FrameContext, Av2FrameInfo},
+    frame::{
+        Av2ContinuationContext, Av2FrameContext, Av2FrameInfo, Av2ReferenceState, Av2TileGroup,
+    },
     obu::{Av2Obu, Av2ObuHeader, Av2ObuStream, Av2ObuType as Kind},
 };
 use wire_codec::{
     BitHit, BitPos, BitRead, BitWrite, ByteReader, MsbBitReader, MsbBitWriter, NodeStatus,
-    SyntaxValue, WireDecode, WireEncode, WireInspectWith,
+    SyntaxValue, WireDecode, WireEncode, WireInspect, WireInspectWith,
 };
+
+#[path = "assembly/access.rs"]
+mod access;
+#[path = "assembly/streams.rs"]
+mod streams;
+#[path = "assembly/tools.rs"]
+mod tools;
 
 // SVT-AV2 v0.1.0, two IVF records. Only their independently bounded Annex B
 // payloads enter the codec. The container timestamps are deliberately unused.
 const IVF: &[u8] = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
 
 fn assemble_fixture() -> Vec<Av2TemporalUnit> {
+    assemble_records(IVF, &[(44, 286), (298, 551)])
+}
+
+fn assemble_records(bytes: &'static [u8], ranges: &[(usize, usize)]) -> Vec<Av2TemporalUnit> {
     let mut assembler = Av2TemporalAssembler::default();
     let mut units = Vec::new();
-    for (mut offset, end) in [(44, 286), (298, 551)] {
-        let input = Bytes::from_static(&IVF[offset..end]);
+    for &(mut offset, end) in ranges {
+        let input = Bytes::from_static(&bytes[offset..end]);
         let records = Av2ObuStream::decode_exact(input).unwrap().obus;
         for obu in records {
             let len = obu.encoded_len();
@@ -101,8 +114,8 @@ fn obu(kind: Kind, bits: MsbBitWriter) -> Av2Obu {
     Av2Obu::try_new(Av2ObuHeader::new(kind), bits.into_bytes()).unwrap()
 }
 
-// Independent §5.18.2 prefixes for the SVT sequence. These short vectors test
-// structural decisions, not entropy decoding. The unparsed suffix includes a stop.
+// Independent §5.18.2 headers for the SVT sequence, followed by a short tile.
+// These vectors test syntax and delimitation without arithmetic decoding.
 fn picture(kind: Kind, mfh: u32, output: Av2Output, size: Option<(u16, u16)>) -> Av2Obu {
     picture_at(kind, mfh, output, size, 4, 2)
 }
@@ -142,19 +155,40 @@ fn picture_at(
     }
     bits.write_bit(false); // screen content
     bits.write_bit(false); // intra block copy
-    bits.write_bits(8, 124).unwrap(); // base quantizer
-    if kind == Kind::ClosedLoopKey {
-        bits.write_bits(3, 0).unwrap(); // no segmentation, QM or delta Q
-        bits.write_bits(2, 0).unwrap(); // no Y filters, so no UV filter flags
-        bits.write_bits(2, 0).unwrap(); // GDF and CDEF disabled
-        bits.write_bits(4, 0).unwrap(); // RESTORE_NONE for Y, U and V
-        bits.write_bit(false); // no CCSO
-        bits.write_bit(false); // largest transform
-        bits.write_bits(2, 0).unwrap(); // full transform set
-        bits.byte_align_zero();
-    }
+    bits.write_bit(false); // disable_cdf_update
+    intra_tools(&mut bits);
+    bits.byte_align_zero();
     bits.write_bits(4, 0b1011).unwrap();
     obu(kind, bits)
+}
+
+fn intra_tools(bits: &mut MsbBitWriter) {
+    quantizer_to_tx_mode(bits);
+    bits.write_bits(2, 0).unwrap(); // full transform set
+}
+
+fn quantizer_to_tx_mode(bits: &mut MsbBitWriter) {
+    bits.write_bits(8, 124).unwrap(); // base quantizer
+    bits.write_bits(3, 0).unwrap(); // no segmentation, QM or delta Q
+    bits.write_bits(2, 0).unwrap(); // no Y filters, so no UV filter flags
+    bits.write_bits(2, 0).unwrap(); // GDF and CDEF disabled
+    bits.write_bits(4, 0).unwrap(); // RESTORE_NONE for Y, U and V
+    bits.write_bit(false); // no CCSO
+    bits.write_bit(false); // largest transform
+}
+
+fn inter_tools(bits: &mut MsbBitWriter, switch: bool) {
+    bits.write_bits(2, 0).unwrap(); // screen content, intra block copy
+    bits.write_bit(true); // quarter-pel precision
+    bits.write_bit(true); // switchable interpolation
+    bits.write_bit(false); // disable_cdf_update
+    quantizer_to_tx_mode(bits);
+    bits.write_bit(false); // reference_select
+    if !switch {
+        bits.write_bit(false);
+    } // skip_mode_present
+    bits.write_bit(false); // allow_warpmv_mode
+    bits.write_bits(2, 0).unwrap(); // full transform set
 }
 
 fn mfh(width: u16, height: u16) -> Av2Obu {
@@ -397,7 +431,7 @@ fn hidden_picture_and_show_existing_are_distinct_decisions() {
     assert_eq!(tu.frames()[0].output(), Av2Output::NotOutput);
     assert_eq!(tu.frames()[1].output(), Av2Output::ShowExisting);
     assert_eq!(tu.frames()[1].info().frame_to_show_map_idx, Some(2));
-    assert_eq!(tu.display_size(), None);
+    assert_eq!(tu.display_size(), Some((128, 96)));
     assert!(!tu.is_closed_random_access());
     let output = picture(Kind::RegularTileGroup, 1, Av2Output::Immediate, None);
     let mixed = assemble(&mut a, vec![td(), hidden, mfh(48, 40), output]).unwrap();
@@ -456,7 +490,9 @@ fn contextual_fields_cover_exact_bits_and_share_all_failure_paths() {
     let seq = seq();
     let key = clk();
     let ctx = Av2FrameContext {
-        kind: key.header().obu_type,
+        header: key.header(),
+        references: None,
+        first_picture_in_tu: true,
         sequence: &seq,
         multi_frame: None,
     };
@@ -464,15 +500,16 @@ fn contextual_fields_cover_exact_bits_and_share_all_failure_paths() {
     let report = Av2FrameInfo::inspect_bytes_with(payload.clone(), ctx);
     let parsed = report.parsed.unwrap();
     assert_eq!(&parsed, assemble_fixture()[0].frames()[0].info());
-    assert_eq!(parsed.tile_group_payload, Some(6..payload.len()));
+    assert_eq!(parsed.tile_groups[0].tiles[0].data, 6..payload.len());
     assert_eq!(
         parsed
-            .key_frame_tail
+            .tools
+            .as_deref()
             .unwrap()
             .deblocking
             .unwrap()
             .apply_deblocking_filter,
-        [true, false, false, false]
+        [false; 4]
     );
     for (path, lo, hi, value) in [
         (
@@ -507,43 +544,55 @@ fn contextual_fields_cover_exact_bits_and_share_all_failure_paths() {
             SyntaxValue::Bool(false),
         ),
         (
-            "frame_header_info.intra.base_q_idx",
+            "frame_header_info.disable_cdf_update",
             17,
-            25,
-            SyntaxValue::UInt(33),
-        ),
-        (
-            "frame_header_info.key_frame_tail.segmentation_enabled",
-            25,
-            26,
+            18,
             SyntaxValue::Bool(false),
         ),
         (
-            "frame_header_info.key_frame_tail.using_qmatrix",
+            "frame_header_info.quantization.base_q_idx",
+            18,
+            26,
+            SyntaxValue::UInt(66),
+        ),
+        (
+            "frame_header_info.tools.segments.segmentation_enabled",
             26,
             27,
             SyntaxValue::Bool(false),
         ),
         (
-            "frame_header_info.key_frame_tail.delta_q_present",
+            "frame_header_info.tools.segments.using_qmatrix",
             27,
             28,
             SyntaxValue::Bool(false),
         ),
         (
-            "frame_header_info.key_frame_tail.tx_mode_select",
+            "frame_header_info.tools.segments.delta_q_present",
+            28,
+            29,
+            SyntaxValue::Bool(true),
+        ),
+        (
+            "frame_header_info.tools.segments.delta_q_res",
+            29,
+            31,
+            SyntaxValue::UInt(0),
+        ),
+        (
+            "frame_header_info.tools.tx_mode_select",
             40,
             41,
             SyntaxValue::Bool(false),
         ),
         (
-            "frame_header_info.key_frame_tail.reduced_tx_set",
+            "frame_header_info.tools.reduced_tx_set",
             41,
             43,
             SyntaxValue::UInt(0),
         ),
         (
-            "frame_header_info.key_frame_tail.alignment[4].zero_bit",
+            "frame_header_info.tile_groups[0].alignment[4].zero_bit",
             47,
             48,
             SyntaxValue::Bool(false),
@@ -607,6 +656,197 @@ fn contextual_fields_cover_exact_bits_and_share_all_failure_paths() {
     );
 }
 
+fn explicit_inter_header(slot: u8, refresh: u8, primary: Option<u8>) -> MsbBitWriter {
+    let mut bits = MsbBitWriter::new();
+    bits.write_bits(3, 0b111).unwrap(); // first, MFH 0, sequence 0
+    bits.write_bit(true); // inter
+    bits.write_bit(true); // immediate
+    bits.write_bit(true); // frame_size_override_flag
+    bits.write_bits(7, 1).unwrap();
+    bits.write_bit(primary.is_some());
+    bits.write_bit(false); // cross-frame CDF allowed
+    if let Some(index) = primary {
+        bits.write_bits(3, index.into()).unwrap();
+    }
+    bits.write_bit(true);
+    bits.write_bits(3, refresh.into()).unwrap();
+    bits.write_bit(true); // explicit map
+    bits.write_bits(3, 1).unwrap(); // one reference
+    bits.write_bits(3, slot.into()).unwrap();
+    bits.write_bit(true); // found_ref
+    bits
+}
+
+fn finish_inter(mut bits: MsbBitWriter) -> Av2Obu {
+    bits.write_bit(false); // temporal motion vectors
+    inter_tools(&mut bits, false);
+    bits.byte_align_zero();
+    bits.write_bits(8, 0xb0).unwrap();
+    obu(Kind::RegularTileGroup, bits)
+}
+
+#[test]
+fn inherited_size_uses_only_live_slots_and_a_failure_forgets_the_map() {
+    let sequence = seq();
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(46, std::slice::from_ref(&sequence))
+        .unwrap();
+    let key = picture(Kind::ClosedLoopKey, 0, Av2Output::Immediate, Some((64, 48)));
+    let first = a.assemble_external_unit(100, vec![key.clone()]).unwrap();
+    let mut state = Av2ReferenceState::default();
+    state.observe(&first.frames()[0], true);
+    let inter = finish_inter(explicit_inter_header(0, 2, Some(0)));
+    let second = a.assemble_external_unit(130, vec![inter.clone()]).unwrap();
+    assert_eq!(second.display_size(), Some((64, 48)));
+    let info = second.frames()[0].info();
+    assert!(info.has_all_tiles());
+    assert_eq!(info.reference_slots(), Some(&[0][..]));
+    assert_eq!(info.primary_reference(), Some(0));
+    assert_eq!(info.refresh_mask(), Some(4));
+    assert_eq!(info.parameters.as_ref().unwrap().found_ref, [true]);
+    let ctx = Av2FrameContext {
+        header: inter.header(),
+        sequence: &sequence,
+        multi_frame: None,
+        references: Some(&state),
+        first_picture_in_tu: true,
+    };
+    // The key writes all eight positions, but only the lowest is valid.
+    let missing = finish_inter(explicit_inter_header(1, 2, None));
+    let trace = Av2FrameInfo::inspect_bytes_with(missing.payload().clone(), ctx);
+    assert!(trace.parsed.is_err());
+    let index = trace
+        .tree
+        .find_by_path("frame_header_info.parameters.reference[0].ref_frame_idx")
+        .unwrap();
+    assert_eq!(index.status, NodeStatus::Invalid);
+    assert_eq!(index.span.start, BitPos::from_total_bits(0, 23));
+    let invalid = finish_inter(explicit_inter_header(0, 2, Some(1)));
+    let trace = Av2FrameInfo::inspect_bytes_with(invalid.payload().clone(), ctx);
+    assert!(trace.parsed.is_err());
+    assert_eq!(
+        trace
+            .tree
+            .find_by_path("frame_header_info.parameters.primary_ref_frame")
+            .unwrap()
+            .status,
+        NodeStatus::Invalid
+    );
+    let error = a.assemble_external_unit(160, vec![missing]).unwrap_err();
+    assert_eq!(error.assembly_offset(), Some(160));
+    let joined = a.assemble_external_unit(190, vec![inter.clone()]).unwrap();
+    assert_eq!(joined.display_size(), None);
+    assert!(joined.frames()[0].info().missing_reference_history());
+    assert!(!joined.frames()[0].info().has_all_tiles());
+    a.assemble_external_unit(220, vec![key]).unwrap();
+    assert_eq!(
+        a.assemble_external_unit(250, vec![inter])
+            .unwrap()
+            .display_size(),
+        Some((64, 48))
+    );
+}
+
+fn enable_inter_flag(field: &str) -> Av2Obu {
+    let sequence = seq();
+    let mut encoded = sequence.encode_to_vec().unwrap();
+    let trace = Av2Obu::inspect_slice(&encoded);
+    let node = trace.tree.nodes.iter().find(|n| n.name() == field).unwrap();
+    assert_eq!(node.value, SyntaxValue::Bool(false));
+    let bit = node.span.start.to_wire_bits() as usize;
+    encoded[bit / 8] |= 1 << (7 - bit % 8);
+    Av2Obu::decode_exact(&encoded[..]).unwrap()
+}
+
+#[test]
+fn inactive_bru_requires_the_target_slot_and_trailing_bits() {
+    let sequence = enable_inter_flag("enable_bru");
+    let mut a = Av2TemporalAssembler::default();
+    let make = |refresh, stop| {
+        let mut bits = explicit_inter_header(0, refresh, None);
+        bits.write_bit(true); // use_bru, bru_ref inferred zero
+        bits.write_bit(true); // bru_inactive
+        bits.write_bit(stop);
+        bits.write_bit(!stop);
+        obu(Kind::RegularTileGroup, bits)
+    };
+    assemble(&mut a, vec![td(), sequence.clone(), clk()]).unwrap();
+    let inactive = assemble(&mut a, vec![td(), make(0, true)]).unwrap();
+    let info = inactive.frames()[0].info();
+    let prediction = info.prediction.unwrap();
+    assert_eq!(prediction.bru_ref, Some(0));
+    assert!(prediction.bru_inactive);
+    assert_eq!(info.base_q_idx(), Some(66));
+    assert!(info.header_bits().is_some() && info.tile_groups.is_empty());
+    for malformed in [make(1, true), make(0, false)] {
+        assemble(&mut a, vec![td(), sequence.clone(), clk()]).unwrap();
+        assert!(assemble(&mut a, vec![td(), malformed]).is_err());
+    }
+}
+
+#[test]
+fn tip_output_selects_past_and_future_and_uses_no_tile_payload() {
+    let mut a = Av2TemporalAssembler::default();
+    assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
+    assemble(&mut a, vec![td(), regular()]).unwrap();
+    let mut bits = MsbBitWriter::new();
+    bits.write_bits(2, 0b11).unwrap(); // MFH 0, sequence 0
+    bits.write_bit(true); // immediate
+    bits.write_bit(false); // default dimensions
+    bits.write_bits(7, 1).unwrap(); // between the two references
+    bits.write_bit(false); // implicit primary
+    bits.write_bit(true);
+    bits.write_bits(3, 4).unwrap();
+    bits.write_bit(false); // implicit map
+    bits.write_bit(true); // use_ref_frame_mvs
+    bits.write_bit(true); // hole fill, equal weights inferred
+    bits.write_bit(false); // vector is present
+    bits.write_bits(4, 3).unwrap();
+    bits.write_bits(4, 0).unwrap();
+    bits.write_bit(true); // negative row only
+    bits.write_bit(false); // no sharp filtering
+    bits.write_bit(true); // regular filter
+    bits.write_bit(true); // trailing one
+    let tip = obu(Kind::RegularTip, bits);
+    let unit = assemble(&mut a, vec![td(), tip.clone()]).unwrap();
+    let info = unit.frames()[0].info();
+    assert_eq!(info.reference_slots(), Some(&[0, 1][..]));
+    assert_eq!(info.base_q_idx(), Some(93));
+    assert_eq!(info.primary_reference(), Some(1));
+    let p = info.prediction.unwrap();
+    assert_eq!(p.tip_global_wtd_index, None);
+    let mv = p.tip_motion.unwrap();
+    assert_eq!((mv.tip_mv_row, mv.tip_mv_row_sign), (Some(3), Some(true)));
+    assert_eq!((mv.tip_mv_col, mv.tip_mv_col_sign), (Some(0), None));
+    assert_eq!(mv.tip_regular, Some(true));
+    assert!(info.tile_groups.is_empty() && info.disable_cdf_update.is_none());
+    assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
+    assert!(assemble(&mut a, vec![td(), tip]).is_err());
+}
+
+#[test]
+fn bridge_crops_the_source_and_show_existing_observes_the_completed_replacement() {
+    let mut a = Av2TemporalAssembler::default();
+    assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
+    let mut bits = MsbBitWriter::new();
+    bits.write_bit(true); // direct sequence, no MFH
+    bits.write_bits(3, 0).unwrap(); // slot zero
+    bits.write_bit(false); // implicit overwrite
+    bits.write_bits(7, 63).unwrap();
+    bits.write_bits(7, 47).unwrap();
+    bits.write_bit(true); // trailing one
+    let bridge = obu(Kind::BridgeFrame, bits);
+    let sef = group(Kind::RegularSef, 0xc6); // slot zero, derive hint
+    let unit = assemble(&mut a, vec![td(), bridge, sef.clone()]).unwrap();
+    let info = unit.frames()[0].info();
+    assert_eq!(info.refresh_mask(), Some(1));
+    assert_eq!(info.base_q_idx(), Some(66));
+    assert_eq!(info.display_order_hint(), Some(0));
+    assert!(info.tile_info.is_some() && info.tile_groups.is_empty());
+    assert_eq!(unit.display_size(), Some((64, 48)));
+    assert!(assemble(&mut a, vec![td(), sef]).is_err());
+}
+
 fn new_layout(byte: u8) -> Av2Obu {
     let mut raw = seq().payload().to_vec();
     // Last byte of this sequence is tile_info_present, allow_change, uniform,
@@ -620,19 +860,204 @@ fn group(kind: Kind, raw: u8) -> Av2Obu {
     Av2Obu::try_new(Av2ObuHeader::new(kind), Bytes::from(vec![raw])).unwrap()
 }
 
+// Closed key with an inherited uniform grid. A copy repeats precisely the
+// frame_header bits, never the first group's range or its alignment.
+fn tiled_key(count: u16, start: u16, end: u16, copy_hint: Option<u8>) -> Av2Obu {
+    let mut bits = MsbBitWriter::new();
+    let n = count.ilog2();
+    bits.write_bit(start == 0);
+    if start != 0 {
+        bits.write_bit(copy_hint.is_some());
+    }
+    if start == 0 || copy_hint.is_some() {
+        bits.write_uvlc(0).unwrap(); // MFH
+        bits.write_uvlc(0).unwrap(); // sequence
+        bits.write_bits(3, 1).unwrap(); // long-term ID + 1
+        bits.write_bit(true); // immediate
+        bits.write_bit(false); // size override
+        bits.write_bits(7, u64::from(copy_hint.unwrap_or(0)))
+            .unwrap();
+        bits.write_bits(3, 0).unwrap(); // screen, intraBC, CDF
+        bits.write_bits(n, 0).unwrap(); // context update tile
+        bits.write_bits(2, 0).unwrap(); // one-byte lengths
+        intra_tools(&mut bits);
+    }
+    bits.write_bit(true);
+    bits.write_bits(n, u64::from(start)).unwrap();
+    bits.write_bits(n, u64::from(end)).unwrap();
+    bits.byte_align_zero();
+    for tile in start..=end {
+        if tile < end {
+            bits.write_bits(8, 0).unwrap();
+        }
+        bits.write_bits(8, 0xb0).unwrap();
+    }
+    obu(Kind::ClosedLoopKey, bits)
+}
+
+#[test]
+fn all_tile_length_widths_are_little_endian_and_cannot_borrow_the_next_payload() {
+    let sequence = new_layout(0xb1);
+    let head = tiled_key(2, 0, 1, None);
+    let ctx = Av2FrameContext {
+        header: head.header(),
+        sequence: &sequence,
+        multi_frame: None,
+        references: None,
+        first_picture_in_tu: true,
+    };
+    assert_eq!(head.payload().len(), 9);
+    for width in 1..=4usize {
+        let mut raw = head.payload()[..6].to_vec();
+        // 19..21 is tile_size_bytes_minus_1. Omit tg_start and tg_end
+        // to select the whole grid, then finish the byte with zeros.
+        raw[2] |= ((width - 1) as u8) << 3;
+        raw[5] &= 0xf0;
+        let size = if width == 1 { 3u32 } else { 259 };
+        raw.extend_from_slice(&(size - 1).to_le_bytes()[..width]);
+        let start = raw.len();
+        raw.resize(start + size as usize, 0);
+        raw[start] = 0xb0;
+        let end = raw.len();
+        raw.push(0x40);
+        let bytes = Bytes::from(raw.clone());
+        let report = Av2FrameInfo::inspect_bytes_with(bytes.clone(), ctx);
+        let info = report.parsed.unwrap();
+        assert!(info.has_all_tiles());
+        let group = &info.tile_groups[0];
+        assert!(!group.tile_start_and_end_present_flag);
+        assert_eq!((group.tg_start, group.tg_end), (0, 1));
+        assert_eq!(group.tiles[0].data, start..end);
+        assert_eq!(group.tiles[1].data, end..end + 1);
+        let length = report
+            .tree
+            .find_by_path("tiles[0].tile_size_minus_1")
+            .unwrap();
+        assert_eq!(length.value, SyntaxValue::UInt(u64::from(size - 1)));
+        assert_eq!(length.span.start, BitPos::from_byte(6));
+        assert_eq!(length.span.end, BitPos::from_byte(start));
+        for split in 0..=bytes.len() {
+            let mut buf = std::collections::VecDeque::with_capacity(bytes.len());
+            buf.resize(bytes.len() - split, 0);
+            buf.extend(&bytes[..split]);
+            buf.drain(..bytes.len() - split);
+            buf.extend(&bytes[split..]);
+            let mut fragmented = ByteReader::new(buf);
+            let value = Av2FrameInfo::decode_wire_with(&mut fragmented, ctx).unwrap();
+            assert_eq!(value, info);
+            assert_eq!(fragmented.remaining(), 0);
+        }
+        // Short width, missing data, absent last tile, and an impossible
+        // size. The next OBU's length byte is never part of this reader.
+        raw[6..start].fill(0xff);
+        for bad in [
+            bytes.slice(..start - 1),
+            bytes.slice(..end - 1),
+            bytes.slice(..end),
+            Bytes::from(raw),
+        ] {
+            let mut plain = ByteReader::new(bad.clone());
+            let result = Av2FrameInfo::decode_wire_with(&mut plain, ctx).unwrap_err();
+            let (trace, rest) = Av2FrameInfo::inspect_prefix_with(bad, ctx);
+            assert_eq!(plain.remaining(), rest.len());
+            assert_eq!(result.to_string(), trace.parsed.unwrap_err().to_string());
+        }
+    }
+}
+
+#[test]
+fn copied_header_excludes_group_range_and_checks_its_last_bit() {
+    let sequence = new_layout(0xb1);
+    let first = tiled_key(2, 0, 0, None);
+    let copy = tiled_key(2, 1, 1, Some(0));
+    let ctx = Av2FrameContext {
+        header: first.header(),
+        sequence: &sequence,
+        multi_frame: None,
+        references: None,
+        first_picture_in_tu: true,
+    };
+    let info = Av2FrameInfo::inspect_bytes_with(first.payload().clone(), ctx)
+        .parsed
+        .unwrap();
+    assert!(!info.has_all_tiles());
+    let ctx = Av2ContinuationContext {
+        first: &first,
+        info: &info,
+        group_index: 1,
+        offset: 983,
+    };
+    let mut raw = copy.payload().to_vec();
+    let last = 1 + info.header_bits().unwrap() as usize;
+    raw[last / 8] ^= 1 << (7 - last % 8);
+    let report = Av2TileGroup::inspect_bytes_with(raw.into(), ctx);
+    assert!(matches!(
+        report.parsed,
+        Err(Av2CodecError::Assembly {
+            offset: 983,
+            problem: Problem::HeaderCopyMismatch
+        })
+    ));
+    let bad = report
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "header_bit" && n.status == NodeStatus::Invalid)
+        .unwrap();
+    assert_eq!(bad.span.start, BitPos::from_total_bits(0, last));
+    assert_eq!(bad.span.end, BitPos::from_total_bits(0, last + 1));
+}
+
+#[test]
+fn global_motion_reads_rotation_and_translation_symbols_in_wire_order() {
+    let mut a = Av2TemporalAssembler::default();
+    let sequence = enable_inter_flag("enable_global_motion");
+    assemble(&mut a, vec![td(), sequence, clk()]).unwrap();
+    let mut bits = explicit_inter_header(0, 1, None);
+    bits.write_bit(false); // ref-frame MVs
+    inter_tools(&mut bits, false);
+    bits.write_bit(true); // use_global_motion
+    bits.write_bit(true); // our_ref == NumTotalRefs, default model
+    bits.write_bit(true); // is_global
+    bits.write_bit(true); // rotation and zoom
+    for symbol in [1, 2, 3, 4] {
+        bits.write_bit(false); // first subexponential bucket
+        bits.write_bits(3, symbol).unwrap();
+    }
+    bits.byte_align_zero();
+    bits.write_bits(8, 0xb0).unwrap();
+    let unit = assemble(&mut a, vec![td(), obu(Kind::RegularTileGroup, bits)]).unwrap();
+    let motion = unit.frames()[0].info().global_motion.as_ref().unwrap();
+    assert_eq!(motion.our_ref, 1);
+    assert_eq!(motion.their_ref, None);
+    let model = motion.models[0].unwrap();
+    assert!(model.is_rot_zoom);
+    assert_eq!(
+        model.parameters.map(|v| v.map(|v| v.symbol)),
+        [Some(3), Some(4), Some(1), Some(2), None, None]
+    );
+}
+
 #[test]
 fn continuation_groups_belong_to_the_same_picture_and_keep_source_positions() {
     let mut a = Av2TemporalAssembler::default();
     let padding = Av2Obu::try_new(Av2ObuHeader::new(Kind::Padding), Bytes::new()).unwrap();
-    let tail = group(Kind::ClosedLoopKey, 0x39); // 00, present, start=1, end=1
+    let head = tiled_key(2, 0, 0, None);
+    let tail = tiled_key(2, 1, 1, None);
     let two_columns = new_layout(0xb1);
     let unit = assemble(
         &mut a,
-        vec![td(), two_columns.clone(), clk(), padding, tail.clone()],
+        vec![
+            td(),
+            two_columns.clone(),
+            head.clone(),
+            padding,
+            tail.clone(),
+        ],
     )
     .unwrap();
     assert_eq!(unit.frames().len(), 1);
-    assert_eq!(unit.random_access(), Av2RandomAccess::RequiresContext);
+    assert_eq!(unit.random_access(), Av2RandomAccess::Closed);
     let frame = &unit.frames()[0];
     assert_eq!(frame.obu_range(), 2..5);
     let grid = frame.tile_grid().unwrap();
@@ -641,9 +1066,15 @@ fn continuation_groups_belong_to_the_same_picture_and_keep_source_positions() {
         panic!("missing tile range")
     };
     assert_eq!((*index, extent.tg_start, extent.tg_end), (4, 1, 1));
-    let ctx = (Kind::ClosedLoopKey, grid);
-    let report = Av2Continuation::inspect_bytes_with(tail.payload().clone(), ctx);
-    assert_eq!(&report.parsed.unwrap(), extent);
+    let ctx = Av2ContinuationContext {
+        first: &unit.obus()[2].obu,
+        info: frame.info(),
+        group_index: 1,
+        offset: unit.obus()[4].offset,
+    };
+    let report = Av2TileGroup::inspect_bytes_with(tail.payload().clone(), ctx);
+    assert_eq!(&report.parsed.unwrap(), &frame.info().tile_groups[1]);
+    assert_eq!(frame.info().tile_groups[1].tiles[0].data, 1..2);
     let start = report.tree.find_by_path("tile_group_obu.tg_start").unwrap();
     assert_eq!(start.span.start, BitPos::from_total_bits(0, 3));
     assert_eq!(start.span.end, BitPos::from_total_bits(0, 4));
@@ -660,19 +1091,25 @@ fn continuation_groups_belong_to_the_same_picture_and_keep_source_positions() {
         vec![
             td(),
             two_columns.clone(),
-            clk(),
+            head.clone(),
             group(Kind::RegularTileGroup, 0x39),
         ],
         Problem::OrphanContinuation,
     );
     rejected(
-        vec![td(), two_columns.clone(), clk(), tail.clone(), tail.clone()],
+        vec![
+            td(),
+            two_columns.clone(),
+            head.clone(),
+            tail.clone(),
+            tail.clone(),
+        ],
         Problem::TileRange,
     );
     let layer = Av2ObuHeader::try_new(Kind::ClosedLoopKey, 0, Some((1, 0))).unwrap();
     let wrong = Av2Obu::try_new(layer, tail.payload().clone()).unwrap();
     rejected(
-        vec![td(), two_columns, clk(), wrong],
+        vec![td(), two_columns, head, wrong],
         Problem::OrphanContinuation,
     );
     for (byte, field) in [
@@ -682,9 +1119,9 @@ fn continuation_groups_belong_to_the_same_picture_and_keep_source_positions() {
     ] {
         let bytes = Bytes::from(vec![byte]);
         let mut plain = ByteReader::new(bytes.clone());
-        let report = Av2Continuation::inspect_bytes_with(bytes, ctx);
+        let report = Av2TileGroup::inspect_bytes_with(bytes, ctx);
         assert_eq!(
-            Av2Continuation::decode_wire_with(&mut plain, ctx)
+            Av2TileGroup::decode_wire_with(&mut plain, ctx)
                 .unwrap_err()
                 .to_string(),
             report.parsed.unwrap_err().to_string()
@@ -702,47 +1139,65 @@ fn continuation_groups_belong_to_the_same_picture_and_keep_source_positions() {
 
 #[test]
 fn known_tile_ranges_cannot_skip_or_truncate_the_end() {
-    let first = group(Kind::ClosedLoopKey, 0x2b); // start 1, end 1
-    let last = group(Kind::ClosedLoopKey, 0x37); // start 2, end 3
-    let gap = group(Kind::ClosedLoopKey, 0x3f); // start 3, end 3
+    let head = tiled_key(4, 0, 0, None);
+    let first = tiled_key(4, 1, 1, None);
+    let last = tiled_key(4, 2, 3, None);
+    let gap = tiled_key(4, 3, 3, None);
     let seq = new_layout(0xb9);
     let mut a = Av2TemporalAssembler::default();
-    let unit = assemble(&mut a, vec![td(), seq.clone(), clk(), first.clone(), last]).unwrap();
+    let unit = assemble(
+        &mut a,
+        vec![td(), seq.clone(), head.clone(), first.clone(), last],
+    )
+    .unwrap();
     assert_eq!(unit.frames()[0].continuations().len(), 2);
+    assert!(unit.is_closed_random_access());
+    let tiles = &unit.frames()[0].info().tile_groups[2].tiles;
+    assert_eq!(tiles[0].data, 2..3);
+    assert_eq!(tiles[1].data, 3..4);
+    let ctx = Av2ContinuationContext {
+        first: &head,
+        info: unit.frames()[0].info(),
+        group_index: 2,
+        offset: 179,
+    };
+    let trace = Av2TileGroup::inspect_bytes_with(gap.payload().clone(), ctx);
+    assert!(matches!(
+        trace.parsed,
+        Err(Av2CodecError::Assembly {
+            offset: 179,
+            problem: Problem::TileRange
+        })
+    ));
+    let field = trace.tree.find_by_path("tile_group_obu.tg_start").unwrap();
+    assert_eq!(field.status, NodeStatus::Invalid);
+    assert_eq!(field.span.start, BitPos::from_total_bits(0, 3));
+    assert_eq!(field.span.end, BitPos::from_total_bits(0, 5));
     rejected(
-        vec![td(), seq.clone(), clk(), first.clone()],
+        vec![td(), seq.clone(), head.clone(), first.clone()],
         Problem::TileRange,
     );
-    rejected(vec![td(), seq, clk(), first, gap], Problem::TileRange);
-}
-
-fn copied_header(change_hint: bool) -> Av2Obu {
-    let mut b = MsbBitWriter::new();
-    b.write_bit(false);
-    b.write_bit(true);
-    let key = clk();
-    let mut original = MsbBitReader::new(key.payload());
-    assert!(original.read_bit().unwrap()); // existing is_first_tile_group
-    for i in 1..key.payload().len() * 8 {
-        let value = original.read_bit().unwrap();
-        b.write_bit(value ^ (change_hint && i == 14));
-    }
-    obu(Kind::ClosedLoopKey, b)
+    rejected(vec![td(), seq, head, first, gap], Problem::TileRange);
 }
 
 #[test]
 fn copied_header_is_compared_through_the_last_resolved_field() {
     let seq = new_layout(0xb1);
+    let head = tiled_key(2, 0, 0, None);
     let unit = assemble(
         &mut Av2TemporalAssembler::default(),
-        vec![td(), seq.clone(), clk(), copied_header(false)],
+        vec![td(), seq.clone(), head.clone(), tiled_key(2, 1, 1, Some(0))],
     )
     .unwrap();
     assert_eq!(unit.frames().len(), 1);
-    assert_eq!(unit.frames()[0].continuations(), &[(3, None)]);
-    assert_eq!(unit.random_access(), Av2RandomAccess::RequiresContext);
+    let [(3, Some(suffix))] = unit.frames()[0].continuations() else {
+        panic!("missing copy range")
+    };
+    assert_eq!(suffix.prefix.frame_header_present_flag, Some(true));
+    assert_eq!((suffix.tg_start, suffix.tg_end), (1, 1));
+    assert!(unit.is_closed_random_access());
     rejected(
-        vec![td(), seq, clk(), copied_header(true)],
+        vec![td(), seq, head, tiled_key(2, 1, 1, Some(1))],
         Problem::HeaderCopyMismatch,
     );
 }
@@ -799,7 +1254,11 @@ fn sequence_activation_is_reference_driven_and_locked_until_a_new_clk() {
         })
     ));
     assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
-    let switched = assemble(&mut a, vec![td(), new_layout(0xb1), clk()]).unwrap();
+    let switched = assemble(
+        &mut a,
+        vec![td(), new_layout(0xb1), tiled_key(2, 0, 1, None)],
+    )
+    .unwrap();
     assert!(
         !switched
             .config()
@@ -849,6 +1308,42 @@ fn explicit_boundary_has_no_synthetic_delimiter_or_config_bytes() {
     assert_eq!(inline.frames()[0].obu_range(), 1..2);
     assert_eq!(inline.obus()[0].range(), 46..68);
     assert_eq!(inline.config().unwrap().sequence_offset(), 46);
+}
+
+#[test]
+fn identical_parameter_bytes_and_offsets_preserve_the_selected_source() {
+    let mut inputs = Av2TemporalAssembler::default();
+    inputs.install_external_parameters(46, &[seq()]).unwrap();
+    let mut candidate = inputs.clone();
+    let inline = candidate
+        .assemble_external_unit(46, vec![seq(), clk()])
+        .unwrap();
+    let external = inputs.assemble_external_unit(68, vec![clk()]).unwrap();
+    let inline_config = inline.config().unwrap();
+    let external_config = external.config().unwrap();
+    assert_eq!(
+        inline_config.sequence_offset(),
+        external_config.sequence_offset()
+    );
+    assert!(inline_config.same_decoder_config(external_config));
+    assert!(!inline_config.sequence_is_external());
+    assert!(external_config.sequence_is_external());
+    assert!(
+        !candidate
+            .assemble_external_unit(300, vec![regular()])
+            .unwrap()
+            .config()
+            .unwrap()
+            .sequence_is_external()
+    );
+    assert!(
+        candidate
+            .assemble_external_unit(700, vec![clk()])
+            .unwrap()
+            .config()
+            .unwrap()
+            .sequence_is_external()
+    );
 }
 
 #[test]
@@ -937,7 +1432,9 @@ fn open_or_switch(kind: Kind, mfh: u32) -> Av2Obu {
         bits.write_bits(7, 2).unwrap();
         bits.write_bits(3, 0).unwrap(); // frame_to_refresh
         bits.write_bits(2, 0).unwrap(); // screen content, intra block copy
-        bits.write_bits(8, 120).unwrap();
+        bits.write_bit(false); // disable_cdf_update
+        intra_tools(&mut bits);
+        bits.byte_align_zero();
     } else {
         bits.write_bit(true); // restricted prediction
         if kind == Kind::RasFrame {
@@ -951,6 +1448,8 @@ fn open_or_switch(kind: Kind, mfh: u32) -> Av2Obu {
         bits.write_bits(3, 0).unwrap(); // no explicit references
         bits.write_bits(7, 95).unwrap();
         bits.write_bits(7, 63).unwrap();
+        inter_tools(&mut bits, true);
+        bits.byte_align_zero();
     }
     bits.write_bits(4, 0b1011).unwrap();
     obu(kind, bits)
@@ -992,7 +1491,7 @@ fn open_loop_keys_and_switches_do_not_become_closed_access_points() {
 }
 
 #[test]
-fn reference_derived_size_and_unresolved_grain_stay_unknown() {
+fn reference_derived_size_stays_unknown_without_its_slot() {
     let mut inter = MsbBitWriter::new();
     inter.write_bits(3, 0b111).unwrap();
     inter.write_bit(true); // inter
@@ -1016,12 +1515,8 @@ fn reference_derived_size_and_unresolved_grain_stay_unknown() {
     assert_eq!(params.ref_frame_idx.as_deref(), Some(&[2][..]));
     assert_eq!(params.found_ref, [true]);
     assert!(tu.display_size().is_none());
-    let with_grain = assemble(
-        &mut Av2TemporalAssembler::default(),
-        vec![td(), new_layout(0xa5), clk()],
-    )
-    .unwrap();
-    assert_eq!(with_grain.random_access(), Av2RandomAccess::RequiresContext);
+    assert!(tu.frames()[0].info().missing_reference_history());
+    assert!(tu.frames()[0].info().header_bits().is_none());
 }
 
 #[test]
@@ -1042,14 +1537,10 @@ fn a_key_prefix_without_the_mandatory_quantizer_cannot_signal_closed_access() {
     a.push(322, clk()).unwrap();
     let good = a.finish().unwrap().unwrap();
     assert!(good.is_closed_random_access());
-    assert!(good.frames()[0].info().intra.unwrap().base_q_idx.is_some());
+    assert!(good.frames()[0].info().quantization.is_some());
 
     let mut b = Av2TemporalAssembler::default();
-    let hidden = Av2Obu::try_new(
-        Av2ObuHeader::new(Kind::RegularTileGroup),
-        Bytes::from_static(&[0xe0, 0x12, 0xac, 0xaa, 0x80]),
-    )
-    .unwrap();
+    let hidden = picture(Kind::RegularTileGroup, 0, Av2Output::NotOutput, None);
     let sef = group(Kind::RegularSef, 0xd6);
     let pair = assemble(&mut b, vec![td(), seq(), hidden, sef]).unwrap();
     assert_eq!(pair.frames()[0].output(), Av2Output::NotOutput);
@@ -1113,21 +1604,17 @@ fn an_aligned_key_header_requires_coded_tile_bits_before_the_stop() {
         assert_eq!(error.assembly_offset(), Some(24));
         assert!(matches!(error, Av2CodecError::FrameHeader { .. }));
     }
-    for bits in [0xc8, 0xa8] {
-        // segmentation or quantization matrix not resolved
-        let partial = Av2Obu::try_new(
-            header,
-            Bytes::from(vec![0xe6, 0, 0x10, bits, 0xff, 0xff, 0xff]),
-        )
-        .unwrap();
-        let unit = assemble(&mut a, vec![td(), seq(), partial]).unwrap();
-        assert_eq!(unit.random_access(), Av2RandomAccess::RequiresContext);
-        assert!(unit.frames()[0].info().tile_group_payload.is_none());
+    for bits in [0xa0, 0x90] {
+        // Truncated segment table and truncated quantizer matrices.
+        let partial =
+            Av2Obu::try_new(header, Bytes::from(vec![0xe6, 0, 0x10, bits, 0xff])).unwrap();
+        let error = assemble(&mut a, vec![td(), seq(), partial]).unwrap_err();
+        assert!(matches!(error, Av2CodecError::FrameHeader { .. }));
     }
     let gray = Av2ObuStream::decode_exact(&include_bytes!("data/gray.obu")[..]).unwrap();
     let unit = assemble(&mut a, gray.obus).unwrap();
     assert!(unit.is_closed_random_access());
-    assert_eq!(unit.frames()[0].info().tile_group_payload, Some(6..11));
+    assert_eq!(unit.frames()[0].info().tile_groups[0].tiles[0].data, 6..11);
 }
 
 #[test]
@@ -1300,7 +1787,12 @@ fn unresolved_parameter_obus_cannot_certify_a_random_access_point() {
         Kind::BufferRemovalTiming,
         Kind::ContentInterpretation,
     ] {
-        let opaque = Av2Obu::try_new(Av2ObuHeader::new(kind), Bytes::from_static(&[0x80])).unwrap();
+        let parameter = if kind == Kind::ContentInterpretation {
+            Av2Obu::decode_exact(&[0x03, 0x60, 0x60, 0x34][..]).unwrap()
+        } else {
+            Av2Obu::try_new(Av2ObuHeader::new(kind), Bytes::from_static(&[0x80])).unwrap()
+        };
+        assert_eq!(parameter.header().obu_type, kind);
         let mut records = vec![td(), seq(), clk()];
         records.insert(
             if kind == Kind::OperatingPointSet {
@@ -1308,7 +1800,7 @@ fn unresolved_parameter_obus_cannot_certify_a_random_access_point() {
             } else {
                 2
             },
-            opaque,
+            parameter,
         );
         let unit = assemble(&mut Av2TemporalAssembler::default(), records).unwrap();
         assert_eq!(

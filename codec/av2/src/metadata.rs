@@ -17,7 +17,7 @@ use crate::{
 // descriptors when an input contains many maximum-size groups.
 const MAX_METADATA_UNITS_PER_GROUP: u64 = 16_383;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct MetadataBudget(usize);
 
 impl MetadataBudget {
