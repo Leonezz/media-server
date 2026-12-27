@@ -1693,15 +1693,27 @@ mod tests {
                 HttpServer::build_router(ctx).layer(axum::Extension(axum::extract::ConnectInfo(
                     "127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap(),
                 )));
-            let resp = router
-                .oneshot(
-                    Request::get("/vod/v1/live/demo/archive.cmfv")
+            let get = |file: &str| {
+                router.clone().oneshot(
+                    Request::get(format!("/vod/v1/live/demo/{file}"))
                         .body(Body::empty())
                         .unwrap(),
                 )
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
+            };
+            assert_eq!(get("archive.cmfv").await.unwrap().status(), StatusCode::OK);
+
+            // A missing name at the common component limit may still be legal
+            // on this filesystem. Check the actual lookup before asserting 4xx.
+            for len in [255, 256] {
+                let file = "a".repeat(len);
+                let error = stream_dir.join(&file).canonicalize().unwrap_err();
+                let expected = match error.kind() {
+                    std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                    std::io::ErrorKind::InvalidFilename => StatusCode::BAD_REQUEST,
+                    other => panic!("unexpected lookup error for {len}-byte name: {other:?}"),
+                };
+                assert_eq!(get(&file).await.unwrap().status(), expected, "len={len}");
+            }
         }
     }
 

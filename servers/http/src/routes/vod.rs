@@ -169,8 +169,8 @@ fn vod_content_type(file: &str) -> &'static str {
     }
 }
 
-// Only an absent path is a lookup miss. Keep disk failures on the typed
-// HTTP error path, with a reviewed stage and no user-supplied file name.
+// Let the filesystem enforce its own name limits. Keep other disk failures
+// on the typed HTTP error path, without exposing user-supplied file names.
 #[track_caller]
 fn lookup<T>(result: io::Result<T>, stage: &'static str) -> HttpServerResult<T> {
     match result {
@@ -182,6 +182,7 @@ fn lookup<T>(result: io::Result<T>, stage: &'static str) -> HttpServerResult<T> 
         {
             Err(StatusCode::NOT_FOUND.into())
         }
+        Err(e) if e.kind() == io::ErrorKind::InvalidFilename => Err(StatusCode::BAD_REQUEST.into()),
         other => other.ctx(HttpServerError::VodFile, |e| {
             frame!("vod.lookup", stage).with_reason(e.diagnostic())
         }),
@@ -328,11 +329,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lookup_only_maps_missing_paths_to_not_found() {
+    fn lookup_distinguishes_missing_and_invalid_paths_from_disk_errors() {
         use yams_diagnostics::{DiagnosticReport, find_source};
         for kind in [io::ErrorKind::NotFound, io::ErrorKind::NotADirectory] {
             let e = lookup::<()>(Err(kind.into()), "open").unwrap_err();
             assert_eq!(e.status(), StatusCode::NOT_FOUND);
+        }
+        let e =
+            lookup::<()>(Err(io::ErrorKind::InvalidFilename.into()), "canonicalize").unwrap_err();
+        assert_eq!(e.status(), StatusCode::BAD_REQUEST);
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput] {
+            let e = lookup::<()>(Err(kind.into()), "open").unwrap_err();
+            assert_eq!(e.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(find_source::<io::Error>(&e).unwrap().kind(), kind);
         }
         let e = lookup::<()>(Err(io::Error::other("PRIVATE_VOD_PATH")), "metadata").unwrap_err();
         assert_eq!(e.status(), StatusCode::INTERNAL_SERVER_ERROR);
