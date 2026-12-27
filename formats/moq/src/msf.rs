@@ -1,284 +1,287 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+//! draft-ietf-moq-msf-02 §5. Snapshots, ordered updates and initialization
+//! references share one field grammar for production and inspection.
 
-use crate::{
-    codec_id::WebCodecsCodec,
-    errors::{MoqFormatError, MoqFormatResult},
+mod document;
+#[cfg(test)]
+mod tests;
+mod track;
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
 };
 
-/// Default MSF catalog version (`version: 1`).
-pub const MSF_CATALOG_VERSION: u32 = 1;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use bytes::Bytes;
+use serde::{Serialize, Serializer, ser::SerializeStruct};
+use wire_codec::{TextInspect, WireSchema};
 
-/// Strongly-typed MSF `packaging` attribute (`draft-ietf-moq-msf` main branch).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum MsfPackaging {
-    /// `"loc"` — Low Overhead Media Container (`draft-ietf-moq-loc`).
-    Loc,
-    /// `"cmaf"` — Common Media Application Format (`draft-ietf-moq-cmsf`).
-    Cmaf,
-    /// `"mediatimeline"` — MSF media timeline metadata track.
-    MediaTimeline,
-    /// `"eventtimeline"` — MSF event timeline metadata track.
-    EventTimeline,
-    Custom(String),
+use crate::{
+    errors::{MoqFormatError, MoqFormatResult},
+    loc::LocProperty,
+    primitives::{FullTrackName, TrackNamespace},
+};
+pub use track::{
+    MsfAccessibility, MsfBuffers, MsfDependency, MsfPackaging, MsfStreamMapping,
+    MsfTimelineTemplate, MsfTrack, MsfTrackPatch, MsfTrackRole,
+};
+
+pub const MSF_CATALOG_VERSION: MsfVersion = MsfVersion::Draft02;
+pub const MSF_COMPRESSION: u64 = 0x78;
+
+/// §12.1. Absence is distinct from an explicit "none" when checking scopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsfCompression {
+    None,
+    Gzip,
 }
 
-impl MsfPackaging {
-    pub fn as_str(&self) -> &str {
+impl MsfCompression {
+    pub fn from_properties(props: &[LocProperty]) -> MoqFormatResult<Option<Self>> {
+        use crate::transport::kvp::RawParamValue;
+        let mut found = None;
+        let resolved = crate::loc::resolved_properties(props)?;
+        for prop in resolved.iter() {
+            if let LocProperty::Unknown(raw) = prop
+                && raw.key == MSF_COMPRESSION
+            {
+                if found.is_some() {
+                    return Err(invalid("duplicate MSF compression property"));
+                }
+                found = Some(match raw.value {
+                    RawParamValue::VarInt(0) => Self::None,
+                    RawParamValue::VarInt(1) => Self::Gzip,
+                    _ => return Err(invalid("unsupported MSF compression")),
+                });
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// YAMS resource limits, not extensions of the MSF grammar.
+pub const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TRACKS: usize = 1024;
+const MAX_DELTA_EDITS: usize = 1024;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum MsfVersion {
+    #[default]
+    #[serde(rename = "draft-02")]
+    Draft02,
+}
+
+fn invalid(issue: &'static str) -> MoqFormatError {
+    MoqFormatError::InvalidCatalog(issue)
+}
+
+/// Source of decoder initialization data, either inline bytes or an object property.
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "msf_init_source", spec = media_standards::MSF_02, syntax = "5.1.7")]
+#[wire_transient(
+    kind,
+    rename = "type",
+    doc = "Discriminator for the initialization source."
+)]
+pub enum MsfInitSource {
+    Inline(Bytes),
+    TrackProperty(u64),
+    ObjectProperty(u64),
+}
+
+impl fmt::Debug for MsfInitSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Loc => "loc",
-            Self::Cmaf => "cmaf",
-            Self::MediaTimeline => "mediatimeline",
-            Self::EventTimeline => "eventtimeline",
-            Self::Custom(s) => s.as_str(),
+            Self::Inline(bytes) => f
+                .debug_struct("Inline")
+                .field("length", &bytes.len())
+                .finish(),
+            Self::TrackProperty(id) => f.debug_tuple("TrackProperty").field(id).finish(),
+            Self::ObjectProperty(id) => f.debug_tuple("ObjectProperty").field(id).finish(),
         }
     }
 }
 
-impl Serialize for MsfPackaging {
+#[derive(Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "msf_init_data", spec = media_standards::MSF_02, syntax = "5.1.7")]
+pub struct MsfInitData {
+    /// Catalog-unique identifier referenced by a track's initRef.
+    pub id: String,
+    /// Base64 initialization bytes or a hexadecimal property type, selected by the source type.
+    #[wire(rename = "data")]
+    pub source: MsfInitSource,
+}
+
+impl fmt::Debug for MsfInitData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MsfInitData")
+            .field("inline", &matches!(self.source, MsfInitSource::Inline(_)))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Serialize for MsfInitData {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for MsfPackaging {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Ok(match s.as_str() {
-            "loc" => Self::Loc,
-            "cmaf" => Self::Cmaf,
-            "mediatimeline" => Self::MediaTimeline,
-            "eventtimeline" => Self::EventTimeline,
-            _ => Self::Custom(s),
-        })
-    }
-}
-
-/// Strongly-typed MSF `role` attribute (`draft-ietf-moq-msf` main branch).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum MsfTrackRole {
-    Video,
-    Audio,
-    AudioDescription,
-    Caption,
-    Subtitle,
-    Sign,
-    Metadata,
-    Custom(String),
-}
-
-impl MsfTrackRole {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Video => "video",
-            Self::Audio => "audio",
-            Self::AudioDescription => "audiodescription",
-            Self::Caption => "caption",
-            Self::Subtitle => "subtitle",
-            Self::Sign => "sign",
-            Self::Metadata => "metadata",
-            Self::Custom(s) => s.as_str(),
-        }
-    }
-}
-
-impl Serialize for MsfTrackRole {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for MsfTrackRole {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Ok(match s.as_str() {
-            "video" => Self::Video,
-            "audio" => Self::Audio,
-            "audiodescription" => Self::AudioDescription,
-            "caption" => Self::Caption,
-            "subtitle" => Self::Subtitle,
-            "sign" => Self::Sign,
-            "metadata" => Self::Metadata,
-            _ => Self::Custom(s),
-        })
-    }
-}
-
-/// Strongly-typed MSF `streamMapping` mode for LOC tracks.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum MsfStreamMapping {
-    Group,
-    Object,
-    Datagram,
-    Custom(String),
-}
-
-impl Serialize for MsfStreamMapping {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let s = match self {
-            Self::Group => "group",
-            Self::Object => "object",
-            Self::Datagram => "datagram",
-            Self::Custom(c) => c.as_str(),
+        let mut fields = serializer.serialize_struct("MsfInitData", 3)?;
+        fields.serialize_field("id", &self.id)?;
+        let (kind, data) = match &self.source {
+            MsfInitSource::Inline(bytes) => ("inline", BASE64.encode(bytes)),
+            MsfInitSource::TrackProperty(id) => ("track-property", format!("{id:#04X}")),
+            MsfInitSource::ObjectProperty(id) => ("object-property", format!("{id:#04X}")),
         };
-        serializer.serialize_str(s)
+        fields.serialize_field("type", kind)?;
+        fields.serialize_field("data", &data)?;
+        fields.end()
     }
 }
 
-impl<'de> Deserialize<'de> for MsfStreamMapping {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Ok(match s.as_str() {
-            "group" => Self::Group,
-            "object" => Self::Object,
-            "datagram" => Self::Datagram,
-            _ => Self::Custom(s),
-        })
-    }
-}
-
-/// RFC 9605 SFrame end-to-end encryption metadata advertised on an MSF track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Complete independent snapshot. Only the last snapshot in a terminated
+/// broadcast may assert isComplete, and only with the value true.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, WireSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct MsfSFrameConfig {
-    pub cipher_suite: u16,
-    pub key_id: u64,
+#[wire(name = "msf_snapshot", spec = media_standards::MSF_02, syntax = "5.1")]
+pub struct MsfCatalog {
+    /// MSF version string governing the catalog syntax.
+    #[wire(semantics = "5.1.1")]
+    pub version: MsfVersion,
+    /// Wallclock time when the publisher generated this snapshot, in milliseconds since the Unix epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[wire(rename = "generatedAt", unit = "ms", semantics = "5.1.2", reference(spec = media_standards::MSF_02, clause = "11.6", role = semantics))]
+    pub generated_at: Option<u64>,
+    /// A true value commits the publisher to adding no more tracks or objects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[wire(rename = "isComplete", semantics = "5.1.3")]
+    pub is_complete: Option<bool>,
+    /// Tracks offered to subscribers by the publisher.
+    #[wire(semantics = "5.1.4")]
+    pub tracks: Vec<MsfTrack>,
+    /// Tracks on which the subscriber can publish data in the reverse direction.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[wire(rename = "publishTracks", semantics = "5.1.5")]
+    pub publish_tracks: Vec<MsfTrack>,
+    /// Initialization sources shared by tracks through their initRef identifiers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[wire(rename = "initDataList", semantics = "5.1.7")]
+    pub init_data_list: Vec<MsfInitData>,
 }
 
-impl MsfSFrameConfig {
-    pub fn validate(&self) -> MoqFormatResult<()> {
-        if !(0x0001..=0x0005).contains(&self.cipher_suite) {
-            return Err(MoqFormatError::UnsupportedSFrameCipherSuite(
-                self.cipher_suite,
-            ));
+#[derive(Clone, PartialEq, Eq, Serialize, WireSchema)]
+#[wire(name = "msf_remove", spec = media_standards::MSF_02, syntax = "5.1.6")]
+pub struct MsfTrackRemoveRef {
+    /// Namespace of the track to remove, defaulting to the catalog namespace.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "track::namespace_json"
+    )]
+    #[wire(semantics = "5.2.2")]
+    pub namespace: Option<Vec<String>>,
+    /// Name of the track to remove within that namespace.
+    #[wire(semantics = "5.2.3")]
+    pub name: String,
+}
+
+impl MsfTrackRemoveRef {
+    pub fn full_track_name(&self, base: &TrackNamespace) -> FullTrackName {
+        track::full_name(self.namespace.as_deref(), &self.name, base)
+    }
+}
+
+impl fmt::Debug for MsfTrackRemoveRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MsfTrackRemoveRef").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, WireSchema)]
+#[serde(tag = "op", content = "tracks", rename_all = "lowercase")]
+#[wire(name = "msf_operation", spec = media_standards::MSF_02, syntax = "5.1.6")]
+#[wire_transient(
+    op,
+    doc = "Discriminator selecting the operation's permitted track fields."
+)]
+#[wire_scope(
+    tracks,
+    doc = "Ordered array of additions, removals, clones, or updates."
+)]
+pub enum MsfOperation {
+    Add(Vec<MsfTrack>),
+    Remove(Vec<MsfTrackRemoveRef>),
+    Clone(Vec<MsfTrackPatch>),
+    Update(Vec<MsfTrackPatch>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, WireSchema)]
+#[serde(rename_all = "camelCase")]
+#[wire(name = "msf_delta", spec = media_standards::MSF_02, syntax = "5.3")]
+pub struct MsfCatalogDelta {
+    /// Wallclock time when the publisher generated this delta, in milliseconds since the Unix epoch.
+    #[wire(rename = "generatedAt", unit = "ms", semantics = "5.1.2", reference(spec = media_standards::MSF_02, clause = "11.6", role = semantics))]
+    pub generated_at: u64,
+    /// Track operations applied in order to the preceding catalog state.
+    #[wire(rename = "deltaUpdate", semantics = "5.1.6")]
+    pub delta_update: Vec<MsfOperation>,
+}
+
+impl MsfCatalogDelta {
+    fn validate(&self) -> MoqFormatResult<()> {
+        if self.delta_update.is_empty() || self.delta_update.len() > MAX_DELTA_EDITS {
+            return Err(invalid("invalid delta operation count"));
+        }
+        let mut edits = 0usize;
+        let base = TrackNamespace(Vec::new());
+        for op in &self.delta_update {
+            let n = match op {
+                MsfOperation::Add(tracks) => {
+                    for track in tracks {
+                        track.validate()?;
+                    }
+                    tracks.len()
+                }
+                MsfOperation::Remove(tracks) => {
+                    for track in tracks {
+                        track::check_name(track.namespace.as_deref(), &track.name, &base)?;
+                    }
+                    tracks.len()
+                }
+                MsfOperation::Clone(tracks) | MsfOperation::Update(tracks) => {
+                    let cloning = matches!(op, MsfOperation::Clone(_));
+                    for patch in tracks {
+                        let parent = patch
+                            .parent_name
+                            .as_deref()
+                            .ok_or_else(|| invalid("missing parentName"))?;
+                        track::check_name(patch.parent_namespace.as_deref(), parent, &base)?;
+                        if cloning {
+                            let child = patch
+                                .name
+                                .as_deref()
+                                .ok_or_else(|| invalid("missing clone name"))?;
+                            track::check_name(patch.namespace.as_deref(), child, &base)?;
+                            if child == parent {
+                                return Err(invalid("clone requires a new track name"));
+                            }
+                        } else if patch.name.is_some() || patch.namespace.is_some() {
+                            return Err(invalid("update cannot rename a track"));
+                        }
+                    }
+                    tracks.len()
+                }
+            };
+            edits = edits.saturating_add(n);
+            if edits > MAX_DELTA_EDITS {
+                return Err(invalid("delta edit budget exceeded"));
+            }
         }
         Ok(())
     }
 }
 
-/// Strongly-typed MSF Track descriptor.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MsfTrack {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub namespace: Option<Vec<String>>,
-    pub name: String,
-    pub packaging: MsfPackaging,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<MsfTrackRole>,
-    pub is_live: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_mapping: Option<MsfStreamMapping>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub codec: Option<WebCodecsCodec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub width: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub height: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub framerate: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bitrate: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timescale: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub samplerate: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel_config: Option<String>,
-    /// Base64-encoded codec initialization extradata (`AvcDecoderConfigurationRecord`, `AudioSpecificConfig`, etc.).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub init_data: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sframe: Option<MsfSFrameConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub render_group: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub alt_group: Option<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub depends: Vec<String>,
-}
-
-impl MsfTrack {
-    pub fn decoded_init_data(&self) -> MoqFormatResult<Option<Vec<u8>>> {
-        match &self.init_data {
-            Some(b64) if !b64.is_empty() => Ok(Some(BASE64_STANDARD.decode(b64.trim())?)),
-            _ => Ok(None),
-        }
-    }
-
-    pub fn with_init_data_bytes(mut self, bytes: &[u8]) -> Self {
-        self.init_data = Some(BASE64_STANDARD.encode(bytes));
-        self
-    }
-}
-
-/// Complete independent MSF Catalog snapshot published at Object 0 of a Catalog Group.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MsfCatalog {
-    pub version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generated_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_complete: Option<bool>,
-    pub tracks: Vec<MsfTrack>,
-}
-
-impl Default for MsfCatalog {
-    fn default() -> Self {
-        Self {
-            version: MSF_CATALOG_VERSION,
-            generated_at: None,
-            is_complete: None,
-            tracks: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MsfTrackRemoveRef {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub namespace: Option<Vec<String>>,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MsfTrackClone {
-    pub parent_name: String,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub codec: Option<WebCodecsCodec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub width: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub height: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub framerate: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bitrate: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub init_data: Option<String>,
-}
-
-/// Incremental `deltaUpdate` patch published on subsequent Objects within a Catalog Group.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MsfCatalogDelta {
-    pub delta_update: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generated_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub add_tracks: Vec<MsfTrack>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub remove_tracks: Vec<MsfTrackRemoveRef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub clone_tracks: Vec<MsfTrackClone>,
-}
-
-/// Strongly-typed MSF Catalog wire document (either full `Snapshot` or incremental `Delta`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, WireSchema)]
+#[wire(name = "msf_catalog", spec = media_standards::MSF_02, syntax = "5")]
+#[wire_transient(member_name, doc = "JSON member name selecting the following field.")]
+#[wire_scope(item, doc = "Array element in source order.")]
+#[wire_opaque(extension, doc = "Additional member outside the MSF vocabulary.")]
+#[wire_opaque(invalid_json, doc = "Malformed or incomplete input.")]
 pub enum MsfCatalogDocument {
     Snapshot(MsfCatalog),
     Delta(MsfCatalogDelta),
@@ -286,104 +289,354 @@ pub enum MsfCatalogDocument {
 
 impl MsfCatalogDocument {
     pub fn from_json_slice(bytes: &[u8]) -> MoqFormatResult<Self> {
-        let raw_val: serde_json::Value = serde_json::from_slice(bytes)?;
-        if raw_val
-            .get("deltaUpdate")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        {
-            let delta: MsfCatalogDelta = serde_json::from_value(raw_val)?;
-            for track in &delta.add_tracks {
-                if let Some(sframe) = &track.sframe {
-                    sframe.validate()?;
-                }
-            }
-            Ok(Self::Delta(delta))
-        } else {
-            let snap: MsfCatalog = serde_json::from_value(raw_val)?;
-            if snap.version != MSF_CATALOG_VERSION {
-                return Err(MoqFormatError::CatalogVersion(snap.version));
-            }
-            for track in &snap.tracks {
-                if let Some(sframe) = &track.sframe {
-                    sframe.validate()?;
-                }
-            }
-            Ok(Self::Snapshot(snap))
-        }
+        let text = std::str::from_utf8(bytes).map_err(|source| MoqFormatError::InvalidUtf8 {
+            field: "MSF catalog",
+            source,
+        })?;
+        Self::parse_text(text)
     }
 
     pub fn to_json_vec(&self) -> MoqFormatResult<Vec<u8>> {
-        match self {
-            Self::Snapshot(snap) => Ok(serde_json::to_vec(snap)?),
-            Self::Delta(delta) => Ok(serde_json::to_vec(delta)?),
-        }
+        let encoded = match self {
+            Self::Snapshot(snap) => {
+                snap.validate()?;
+                serde_json::to_vec(snap)?
+            }
+            Self::Delta(delta) => {
+                delta.validate()?;
+                serde_json::to_vec(delta)?
+            }
+        };
+        check_size(encoded.len())?;
+        Ok(encoded)
     }
 }
 
+fn check_size(length: usize) -> MoqFormatResult<()> {
+    if length > MAX_CATALOG_BYTES {
+        return Err(MoqFormatError::FieldLengthExceeded {
+            field: "MSF catalog",
+            length: length as u64,
+            max: MAX_CATALOG_BYTES as u64,
+        });
+    }
+    Ok(())
+}
+
 impl MsfCatalog {
-    /// Deterministically apply an [`MsfCatalogDelta`] to this snapshot in place.
-    pub fn apply_delta(&mut self, delta: &MsfCatalogDelta) -> MoqFormatResult<()> {
-        if !delta.delta_update {
-            return Err(MoqFormatError::NotDelta);
-        }
-        for (index, rem) in delta.remove_tracks.iter().enumerate() {
-            let before = self.tracks.len();
-            self.tracks
-                .retain(|t| !(t.name == rem.name && t.namespace == rem.namespace));
-            if self.tracks.len() == before {
-                return Err(MoqFormatError::MissingTrack {
-                    action: "remove",
-                    index,
+    /// §5 permits credentials, connection URIs, opaque initialization data,
+    /// and key material. Expose only an allowlisted media projection for
+    /// inspection, with synthetic names for all noncanonical identifiers.
+    pub fn encode_for_inspection(&self) -> MoqFormatResult<Bytes> {
+        use crate::codec_id::WebCodecsCodec;
+        use std::num::NonZeroU8;
+
+        let mut snapshot = MsfCatalog {
+            generated_at: self.generated_at,
+            is_complete: self.is_complete,
+            ..MsfCatalog::default()
+        };
+        let mut names = HashSet::new();
+        for (index, track) in self.tracks.iter().enumerate() {
+            if track.media_role().is_none()
+                || matches!(track.codec, Some(WebCodecsCodec::Custom(_)))
+            {
+                continue;
+            }
+            let name = match track.name.as_str() {
+                canonical @ (FullTrackName::AUDIO_TRACK_NAME | FullTrackName::VIDEO_TRACK_NAME)
+                    if names.insert(canonical) =>
+                {
+                    canonical.to_owned()
+                }
+                _ => format!("track-{index}"),
+            };
+            let mut safe = MsfTrack::new(name, MsfPackaging::Loc, track.is_live);
+            safe.codec = track.codec.clone();
+            safe.role = track.role.clone();
+            safe.width = track.width;
+            safe.height = track.height;
+            safe.bitrate = track.bitrate;
+            safe.avg_bitrate = track.avg_bitrate;
+            safe.timescale = track.timescale;
+            safe.framerate = track.framerate;
+            safe.samplerate = track.samplerate;
+            safe.packaging_metadata = Some(track.stream_mapping()?.metadata().into());
+            if let Some(channels) = &track.channel_config {
+                safe.channel_config = Some(match channels.as_str() {
+                    "mono" => "1".into(),
+                    "stereo" => "2".into(),
+                    _ => channels
+                        .parse::<NonZeroU8>()
+                        .map_or_else(|_| "unspecified".into(), |n| n.to_string()),
                 });
             }
-        }
-        for add in &delta.add_tracks {
-            if let Some(existing) = self
-                .tracks
-                .iter_mut()
-                .find(|t| t.name == add.name && t.namespace == add.namespace)
+            if let Some(
+                source @ (MsfInitSource::ObjectProperty(_) | MsfInitSource::TrackProperty(_)),
+            ) = self.init_source(track)?
             {
-                *existing = add.clone();
-            } else {
-                self.tracks.push(add.clone());
+                let id = format!("init-{index}");
+                safe.init_ref = Some(id.clone());
+                snapshot.init_data_list.push(MsfInitData {
+                    id,
+                    source: source.clone(),
+                });
+            }
+            snapshot.tracks.push(safe);
+        }
+        Ok(Bytes::from(
+            MsfCatalogDocument::Snapshot(snapshot).to_json_vec()?,
+        ))
+    }
+
+    pub fn set_inline_init_data(&mut self, index: usize, bytes: &[u8]) -> MoqFormatResult<()> {
+        let track = self
+            .tracks
+            .get_mut(index)
+            .ok_or(MoqFormatError::MissingTrack {
+                action: "initialize",
+                index,
+            })?;
+        if let Some(entry) = self.init_data_list.iter().find(
+            |entry| matches!(&entry.source, MsfInitSource::Inline(existing) if existing == bytes),
+        ) {
+            track.init_ref = Some(entry.id.clone());
+            return Ok(());
+        }
+        let mut n = self.init_data_list.len();
+        let mut id = format!("init{n}");
+        while self.init_data_list.iter().any(|entry| entry.id == id) {
+            n += 1;
+            id = format!("init{n}");
+        }
+        track.init_ref = Some(id.clone());
+        self.init_data_list.push(MsfInitData {
+            id,
+            source: MsfInitSource::Inline(Bytes::copy_from_slice(bytes)),
+        });
+        Ok(())
+    }
+
+    pub fn init_source(&self, track: &MsfTrack) -> MoqFormatResult<Option<&MsfInitSource>> {
+        track
+            .init_ref
+            .as_deref()
+            .map(|id| {
+                self.init_data_list
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .map(|entry| &entry.source)
+                    .ok_or_else(|| invalid("unresolved initRef"))
+            })
+            .transpose()
+    }
+
+    /// Inline data is available immediately. Track and object property sources
+    /// are resolved at reception, with their scope preserved.
+    pub fn decoded_init_data(&self, track: &MsfTrack) -> MoqFormatResult<Option<Bytes>> {
+        Ok(match self.init_source(track)? {
+            Some(MsfInitSource::Inline(bytes)) => Some(bytes.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn validate(&self) -> MoqFormatResult<()> {
+        self.validate_in(&TrackNamespace(Vec::new()))
+    }
+
+    /// Resolve inherited namespaces before comparing full names (§5.2.2–3).
+    pub fn validate_in(&self, base: &TrackNamespace) -> MoqFormatResult<()> {
+        if self.is_complete == Some(false)
+            || (self.is_complete == Some(true)
+                && self
+                    .tracks
+                    .iter()
+                    .chain(&self.publish_tracks)
+                    .any(|t| t.is_live))
+        {
+            return Err(invalid("invalid broadcast completion marker"));
+        }
+        if self.tracks.len().saturating_add(self.publish_tracks.len()) > MAX_TRACKS {
+            return Err(invalid("too many catalog tracks"));
+        }
+        let mut init = HashMap::new();
+        for entry in &self.init_data_list {
+            if entry.id.is_empty() || init.insert(entry.id.as_str(), &entry.source).is_some() {
+                return Err(invalid("duplicate or empty initialization identifier"));
             }
         }
-        for (index, cl) in delta.clone_tracks.iter().enumerate() {
-            let parent = self
-                .tracks
-                .iter()
-                .find(|t| t.name == cl.parent_name)
-                .ok_or(MoqFormatError::MissingTrack {
-                    action: "clone",
-                    index,
-                })?
-                .clone();
-            let mut derived = parent;
-            derived.name = cl.name.clone();
-            if let Some(c) = &cl.codec {
-                derived.codec = Some(c.clone());
+        let mut seen = HashSet::new();
+        let mut names = HashMap::new();
+        let mut render_groups = HashSet::new();
+        let mut groups = HashMap::new();
+        for track in self.tracks.iter().chain(&self.publish_tracks) {
+            track.validate()?;
+            track::check_name(track.namespace.as_deref(), &track.name, base)?;
+            if !seen.insert(track.full_track_name(base)) {
+                return Err(invalid("duplicate full track name"));
             }
-            if let Some(w) = cl.width {
-                derived.width = Some(w);
+            *names.entry(track.name.as_str()).or_insert(0usize) += 1;
+            if let Some(group) = track.render_group {
+                render_groups.insert(group);
             }
-            if let Some(h) = cl.height {
-                derived.height = Some(h);
+            if let Some(id) = &track.init_ref {
+                let source = init
+                    .get(id.as_str())
+                    .ok_or_else(|| invalid("unresolved initRef"))?;
+                match source {
+                    MsfInitSource::Inline(_) => {}
+                    MsfInitSource::TrackProperty(property)
+                    | MsfInitSource::ObjectProperty(property) => {
+                        if !matches!(
+                            *property,
+                            LocProperty::ID_AUDIO_CONFIG | LocProperty::ID_VIDEO_CONFIG
+                        ) || matches!(track.media_role(), Some(MsfTrackRole::Audio))
+                            && *property != LocProperty::ID_AUDIO_CONFIG
+                            || matches!(track.media_role(), Some(MsfTrackRole::Video))
+                                && *property != LocProperty::ID_VIDEO_CONFIG
+                        {
+                            return Err(invalid("wrong LOC initialization property"));
+                        }
+                    }
+                }
             }
-            if let Some(fps) = cl.framerate {
-                derived.framerate = Some(fps);
+            for (alternate, group) in [(false, track.render_group), (true, track.alt_group)] {
+                let Some(group) = group else {
+                    continue;
+                };
+                if track.is_live {
+                    let settings = (
+                        track.target_latency,
+                        track.buffers.as_ref(),
+                        if alternate {
+                            track.accessible_window_time
+                        } else {
+                            None
+                        },
+                    );
+                    if groups
+                        .insert((alternate, group), settings)
+                        .is_some_and(|old| old != settings)
+                    {
+                        return Err(invalid("inconsistent group playout settings"));
+                    }
+                }
             }
-            if let Some(br) = cl.bitrate {
-                derived.bitrate = Some(br);
-            }
-            if let Some(init) = &cl.init_data {
-                derived.init_data = Some(init.clone());
-            }
-            self.tracks.push(derived);
         }
-        if let Some(ts) = delta.generated_at {
-            self.generated_at = Some(ts);
+        for track in self.tracks.iter().chain(&self.publish_tracks) {
+            for dependency in &track.depends {
+                let valid = match dependency {
+                    MsfDependency::Track(name) => {
+                        name != &track.name && names.get(name.as_str()) == Some(&1)
+                    }
+                    MsfDependency::RenderGroup(group) => render_groups.contains(group),
+                };
+                if !valid {
+                    return Err(invalid("ambiguous or unresolved track dependency"));
+                }
+            }
         }
         Ok(())
+    }
+
+    pub fn apply_delta(&mut self, delta: &MsfCatalogDelta) -> MoqFormatResult<()> {
+        self.apply_delta_in(delta, &TrackNamespace(Vec::new()))
+    }
+
+    /// A failure never exposes a partially applied sequence or advances time.
+    pub fn apply_delta_in(
+        &mut self,
+        delta: &MsfCatalogDelta,
+        base: &TrackNamespace,
+    ) -> MoqFormatResult<()> {
+        if self.is_complete == Some(true) {
+            return Err(invalid("catalog is complete"));
+        }
+        delta.validate()?;
+        let mut staged = self.clone();
+        // A small delta can otherwise expand one large label or authInfo
+        // into thousands of owned copies. Budget the serialized snapshot
+        // and each clone before retaining it in the candidate.
+        let mut expansion = serde_json::to_vec(self)?.len();
+        check_size(expansion)?;
+        let mut declared: HashSet<_> = staged
+            .tracks
+            .iter()
+            .map(|t| t.full_track_name(base))
+            .collect();
+        for op in &delta.delta_update {
+            match op {
+                MsfOperation::Add(add) => {
+                    for track in add {
+                        if !declared.insert(track.full_track_name(base)) {
+                            return Err(invalid("duplicate added track"));
+                        }
+                        staged.tracks.push(track.clone());
+                    }
+                }
+                MsfOperation::Remove(remove) => {
+                    for (index, track) in remove.iter().enumerate() {
+                        let full = track.full_track_name(base);
+                        let at =
+                            staged
+                                .position(&full, base)
+                                .ok_or(MoqFormatError::MissingTrack {
+                                    action: "remove",
+                                    index,
+                                })?;
+                        staged.tracks.remove(at);
+                    }
+                }
+                MsfOperation::Clone(edits) | MsfOperation::Update(edits) => {
+                    let cloning = matches!(op, MsfOperation::Clone(_));
+                    let action = if cloning { "clone" } else { "update" };
+                    for (index, edit) in edits.iter().enumerate() {
+                        let parent = edit
+                            .parent_name
+                            .as_deref()
+                            .ok_or_else(|| invalid("missing parentName"))?;
+                        let full = track::full_name(edit.parent_namespace.as_deref(), parent, base);
+                        let at = staged
+                            .position(&full, base)
+                            .ok_or(MoqFormatError::MissingTrack { action, index })?;
+                        if cloning {
+                            let mut track = staged.tracks[at].clone();
+                            edit.apply(&mut track);
+                            track.validate()?;
+                            if !declared.insert(track.full_track_name(base)) {
+                                return Err(invalid("duplicate cloned track"));
+                            }
+                            expansion = expansion.saturating_add(serde_json::to_vec(&track)?.len());
+                            check_size(expansion)?;
+                            staged.tracks.push(track);
+                        } else {
+                            let track = &mut staged.tracks[at];
+                            if !track.is_live && edit.is_live == Some(true) {
+                                return Err(invalid("ended track cannot resume"));
+                            }
+                            if edit.template.is_some() && track.template != edit.template {
+                                return Err(invalid("timeline template is immutable"));
+                            }
+                            edit.apply(track);
+                            track.validate()?;
+                        }
+                    }
+                }
+            }
+            if staged.tracks.len() > MAX_TRACKS {
+                return Err(invalid("too many catalog tracks"));
+            }
+        }
+        staged.generated_at = Some(delta.generated_at);
+        staged.validate_in(base)?;
+        check_size(serde_json::to_vec(&staged)?.len())?;
+        *self = staged;
+        Ok(())
+    }
+
+    fn position(&self, full: &FullTrackName, base: &TrackNamespace) -> Option<usize> {
+        self.tracks
+            .iter()
+            .position(|t| t.name.as_bytes() == full.name && t.full_track_name(base) == *full)
     }
 }

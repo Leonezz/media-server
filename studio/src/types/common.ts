@@ -8,6 +8,7 @@ export interface ProtocolEndpointInfo {
 export interface MoqEndpointInfo {
   enabled: boolean;
   port: number;
+  object_relay_port?: number;
   webtransport_path: string;
   cert_sha256_hashes: string[];
 }

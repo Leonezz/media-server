@@ -31,7 +31,11 @@ use moq_adapter::{
     egress::{MoqEgressEngine, MoqEgressEvent},
     ingest::MoqIngestEngine,
 };
-use moq_formats::{loc::LocProperty, msf::MsfCatalogDocument};
+use moq_formats::{
+    loc::LocProperty,
+    msf::{MsfCatalogDocument, MsfInitSource},
+    primitives::{FullTrackName, GroupId, ObjectId, TrackNamespace},
+};
 use wire_codec::{ByteReader, WireDecode, WireEncode, nalu::split_length_prefixed_nalus};
 
 const CODECS: [VideoCodecCommon; 2] = [VideoCodecCommon::AVC, VideoCodecCommon::HEVC];
@@ -203,16 +207,20 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
             assert_eq!(split(body.clone(), width), expected);
             let decoded = wire(tag, &mut demux);
             assert_eq!(bytes(&decoded), expected);
+            let now = std::time::Instant::now();
             let mut sender = MoqEgressEngine::default();
-            sender.push_frame(&config).unwrap();
+            sender.push_frame(now, &config).unwrap();
             let catalog = sender.latest_catalog_object().unwrap().payload.clone();
             let MsfCatalogDocument::Snapshot(snapshot) =
                 MsfCatalogDocument::from_json_slice(&catalog).unwrap()
             else {
                 panic!()
             };
-            let declaration = Bytes::from(snapshot.tracks[0].decoded_init_data().unwrap().unwrap());
-            let events = sender.push_frame(&decoded).unwrap();
+            assert!(matches!(
+                snapshot.init_source(&snapshot.tracks[0]).unwrap(),
+                Some(MsfInitSource::ObjectProperty(LocProperty::ID_VIDEO_CONFIG))
+            ));
+            let events = sender.push_frame(now, &decoded).unwrap();
             let Some(MoqEgressEvent::Object(obj)) = events.last() else {
                 panic!()
             };
@@ -227,7 +235,6 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
                     }
                 })
                 .unwrap();
-            assert_eq!(&declaration, inline);
             let index = if codec == VideoCodecCommon::AVC {
                 4
             } else {
@@ -235,8 +242,9 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
             };
             let mut target = original.to_vec();
             target[index] |= 3;
-            assert_eq!(declaration.as_ref(), target);
-            for record in [&declaration, inline] {
+            assert_eq!(inline.as_ref(), target);
+            {
+                let record = inline;
                 let declared = match codec {
                     VideoCodecCommon::AVC => {
                         AvcDecoderConfigurationRecord::decode_exact(record.clone())
@@ -257,16 +265,19 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
             }
             assert_eq!(source.nalu_length_size(), Some(width));
             let mut receiver = MoqIngestEngine::default();
-            receiver.on_catalog_object(&catalog).unwrap();
-            // A damaged inline declaration must fail without replacing the
-            // catalog's framing. Retry the same object using only the catalog.
+            let name = |name: &str| FullTrackName::new(TrackNamespace(vec![]), name);
+            receiver
+                .on_media_object(&name("catalog"), GroupId(0), ObjectId(0), &[], catalog)
+                .unwrap();
+            // A damaged declaration must fail atomically. Retry with the
+            // original configuration carried by this group's first object.
             target[index] = (target[index] & !3) | 1;
             let mut properties = obj.properties.clone();
             properties.retain(|p| !matches!(p, LocProperty::VideoConfig(_)));
             properties.push(LocProperty::VideoConfig(Bytes::from(target)));
             let err = receiver
                 .on_media_object(
-                    obj.track.track_name(),
+                    &name(obj.track.track_name()),
                     obj.group_id,
                     obj.object_id,
                     &properties,
@@ -284,9 +295,10 @@ fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
                 ))
             ));
             properties.pop();
+            properties.push(LocProperty::VideoConfig(inline.clone()));
             let items = receiver
                 .on_media_object(
-                    obj.track.track_name(),
+                    &name(obj.track.track_name()),
                     obj.group_id,
                     obj.object_id,
                     &properties,
@@ -397,12 +409,13 @@ fn failed_hevc_synthesis_cannot_replace_a_working_flv_or_moq_configuration() {
     use yams_diagnostics::{DiagnosticReport, find_source};
 
     let mut mux = FlvMuxState::default();
+    let now = std::time::Instant::now();
     let mut moq = MoqEgressEngine::new(2);
     let good = config(VideoCodecCommon::HEVC, 1);
     mux.mux(&good, FlvMuxOptions::enhanced(true))
         .unwrap()
         .unwrap();
-    moq.push_frame(&good).unwrap();
+    moq.push_frame(now, &good).unwrap();
     let catalog = moq.latest_catalog_object().unwrap().payload.clone();
     let mut bad = good.clone();
     let MediaFrame::VideoConfig { config, .. } = &mut bad else {
@@ -414,7 +427,7 @@ fn failed_hevc_synthesis_cannot_replace_a_working_flv_or_moq_configuration() {
     parsed.hvcc = None;
     parsed.sps.as_mut().unwrap().bit_depth_luma = HevcBitDepth::try_new(16).unwrap();
     let flv_error = mux.mux(&bad, FlvMuxOptions::enhanced(true)).unwrap_err();
-    let moq_error = moq.push_frame(&bad).unwrap_err();
+    let moq_error = moq.push_frame(now, &bad).unwrap_err();
     for error in [&flv_error as &(dyn std::error::Error + 'static), &moq_error] {
         assert!(matches!(
             find_source::<HevcCodecError>(error),

@@ -135,8 +135,12 @@ fn a_one_track_burst_releases_only_its_oldest_prefix_after_the_sync_window() {
 async fn publication_observers_see_only_applied_tracks_and_never_follow_a_replacement() {
     let (center, id) = center();
     let arrival = center.publication_arrival(&id).unwrap();
+    assert!(center.observe_publication(&id).await.unwrap().is_none());
     let publisher = center
-        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+        .publish(PublishRequest {
+            endpoint: EndpointInfo::new(Some("source-session".into()), None),
+            ..PublishRequest::new(PublishProtocol::RTMP, id.clone())
+        })
         .await
         .unwrap();
     // No first poll of arrival until after the claim has been acknowledged.
@@ -144,7 +148,14 @@ async fn publication_observers_see_only_applied_tracks_and_never_follow_a_replac
         .await
         .unwrap()
         .unwrap();
+    let current = center.observe_publication(&id).await.unwrap().unwrap();
+    assert_eq!(&current.key, publisher.key());
+    assert!(current.is_published_by("source-session"));
+    assert!(!current.is_published_by("unrelated"));
+    assert!(!format!("{current:?}").contains("source-session"));
+    assert!(current.lifetime.is_active());
     let observer = publisher.observe_tracks();
+    assert_eq!(current.tracks.current(), observer.current());
     publisher.try_send(config(320)).unwrap();
     publisher.try_send(opus(ChannelLayout::Stereo)).unwrap();
     let headers = observer
@@ -173,6 +184,7 @@ async fn publication_observers_see_only_applied_tracks_and_never_follow_a_replac
             .unwrap()
             .unwrap();
         assert_eq!(applied.video_key, Some(TrackRevision(revision)));
+        assert_eq!(current.tracks.current(), Some(applied));
         if revision == 1 {
             publisher.try_send(audio(1020)).unwrap();
             let audio_ready = observer
@@ -198,12 +210,31 @@ async fn publication_observers_see_only_applied_tracks_and_never_follow_a_replac
     let desc = center.describe(&id).await.unwrap();
     assert_eq!(desc.key(), *publisher.key());
     assert!(desc.video_config.is_some());
+    assert_eq!(desc.subscriber_count, 0);
     publisher.close().await.unwrap();
+    current.lifetime.released().await.unwrap();
+    assert!(!current.lifetime.is_active());
+    assert!(center.observe_publication(&id).await.unwrap().is_none());
     let replacement = center
-        .publish(PublishRequest::new(PublishProtocol::RTMP, id))
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
         .await
         .unwrap();
     replacement.send(opus(ChannelLayout::Stereo)).await.unwrap();
+    let next = center.observe_publication(&id).await.unwrap().unwrap();
+    assert_eq!(&next.key, replacement.key());
+    assert!(!next.is_published_by("source-session"));
+    assert!(!next.is_published_by(""));
+    assert_ne!(next.key, current.key);
+    assert!(
+        timeout(
+            Duration::from_secs(1),
+            next.tracks.wait_for(|t| t.codecs.audio.is_some())
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(current.tracks.current().is_none());
     assert!(
         timeout(Duration::from_secs(1), observer.wait_for(|_| true))
             .await

@@ -1,0 +1,299 @@
+use super::*;
+use wire_codec::{BitHit, NodeStatus};
+
+fn snapshot(raw: &str) -> MsfCatalog {
+    MsfCatalog::parse_text(raw).unwrap()
+}
+fn delta(raw: &str) -> MsfCatalogDelta {
+    MsfCatalogDelta::parse_text(raw).unwrap()
+}
+
+#[test]
+fn independent_catalog_inspects_actual_spelling_and_keeps_sensitive_fields_private() {
+    let raw = r#" {
+        "tracks": [
+          {"name":"PRIVATE\u0020一","packaging":"loc","isLive":true,
+           "namespace":"PRIVATE\u002fcam","initRef":"avcc","buffers":{"min":20,"target":200},
+           "frame\u0072ate":29.97,"width":1920,"authInfo":{"token":"PRIVATE"}},
+          {"name":"二","packaging":"loc","isLive":false,"width":1920,"depends":["PRIVATE\u0020一"]}
+        ],
+        "vendor":{"token":"PRIVATE_KEY"},"version":"draft-02",
+        "initDataList":[{"data":"AQID","id":"avcc","type":"inline"}]
+    } "#;
+    let r = MsfCatalogDocument::inspect_text(raw);
+    let parsed = r.parsed.unwrap();
+    assert_eq!(
+        parsed,
+        MsfCatalogDocument::from_json_slice(raw.as_bytes()).unwrap()
+    );
+    let MsfCatalogDocument::Snapshot(snap) = &parsed else {
+        panic!()
+    };
+    assert_eq!(snap.tracks[0].name, "PRIVATE 一");
+    assert_eq!(
+        snap.tracks[0].namespace.as_deref().unwrap(),
+        ["PRIVATE", "cam"]
+    );
+    assert_eq!(snap.tracks[0].framerate, Some(29.97));
+    assert_eq!(
+        snap.decoded_init_data(&snap.tracks[0])
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        [1, 2, 3]
+    );
+    assert_eq!(snap, &serde_json::from_str::<MsfCatalog>(raw).unwrap());
+    assert!(!format!("{parsed:?}{:?}", r.tree).contains("PRIVATE"));
+    let mut end = 0;
+    for (path, expected) in [
+        ("tracks.item[0].name", r#""PRIVATE\u0020一""#),
+        ("tracks.item[0].namespace", r#""PRIVATE\u002fcam""#),
+        ("tracks.item[0].buffers.target", "200"),
+        ("tracks.item[0].framerate", "29.97"),
+        ("tracks.item[0].width", "1920"),
+        ("tracks.item[1].width", "1920"),
+        ("version", "\"draft-02\""),
+        ("initDataList.item[0].data", "\"AQID\""),
+    ] {
+        let node = r
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        let range = node.span.byte_range();
+        assert!(end <= range.start);
+        end = range.end;
+        assert_eq!(&raw[range], expected);
+        assert_eq!(
+            r.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        MsfCatalogDocument::from_json_slice(&parsed.to_json_vec().unwrap()).unwrap(),
+        parsed
+    );
+}
+
+#[test]
+fn ordered_updates_reuse_prior_edits_and_reject_all_or_none() {
+    let mut catalog = snapshot(r#"{"version":"draft-02","tracks":[]}"#);
+    let raw = r#"{"deltaUpdate":[
+      {"tracks":[{"namespace":"live/room","name":"main","packaging":"loc","isLive":true,"width":1920}],"op":"add"},
+      {"op":"clone","tracks":[{"parentName":"main","parentNamespace":"live/room","name":"low","width":320}]},
+      {"op":"update","tracks":[{"parentName":"low","parentNamespace":"live/room","height":240}]},
+      {"op":"remove","tracks":[{"name":"main","namespace":"live/room"}]}
+    ],"generatedAt":3}"#;
+    let report = MsfCatalogDocument::inspect_text(raw);
+    let MsfCatalogDocument::Delta(update) = report.parsed.unwrap() else {
+        panic!()
+    };
+    let node = report
+        .tree
+        .find_by_path("deltaUpdate.item[1].tracks.item[0].width")
+        .unwrap();
+    assert_eq!(&raw[node.span.byte_range()], "320");
+    assert_eq!(delta(raw), update);
+    catalog.apply_delta(&update).unwrap();
+    assert_eq!(catalog.tracks.len(), 1);
+    assert_eq!(
+        catalog.tracks[0].namespace.as_deref().unwrap(),
+        ["live", "room"]
+    );
+    assert_eq!(catalog.tracks[0].width, Some(320));
+    assert_eq!(catalog.tracks[0].height, Some(240));
+    let original = catalog.clone();
+    let update = delta(
+        r#"{"generatedAt":4,"deltaUpdate":[
+        {"op":"update","tracks":[{"parentName":"low","parentNamespace":"live/room","width":800}]},
+        {"op":"remove","tracks":[{"name":"unknown"}]}]}"#,
+    );
+    assert!(catalog.apply_delta(&update).is_err());
+    assert_eq!(catalog, original);
+}
+
+#[test]
+fn only_the_declared_namespace_or_an_inherited_namespace_can_bind() {
+    let catalog = snapshot(
+        r#"{"version":"draft-02","tracks":[
+        {"name":"camera","isLive":true,"packaging":"loc"},
+        {"name":"camera","namespace":"room","isLive":true,"packaging":"loc"}
+    ]}"#,
+    );
+    assert!(
+        catalog
+            .validate_in(&TrackNamespace(vec![Bytes::from_static(b"room")]))
+            .is_err()
+    );
+    assert!(
+        catalog
+            .validate_in(&TrackNamespace(vec![Bytes::from_static(b"outside")]))
+            .is_ok()
+    );
+}
+
+#[test]
+fn scope_and_mapping_are_explicit_and_round_trip() {
+    let raw = r#"{"version":"draft-02","tracks":[
+       {"name":"v","packaging":"loc","isLive":true,"codec":"vp8","bitrate":600000,"initRef":"vc",
+        "packagingMetadata":"vendor=option;streamMapping=object;streamMapping=group"},
+       {"name":"a","packaging":"loc","isLive":true,"role":"audio","codec":"opus","samplerate":48000,"channelConfig":"2","bitrate":64000,"initRef":"ac"}],
+       "initDataList":[{"id":"vc","type":"object-property","data":"0x0D"},{"id":"ac","type":"track-property","data":"0x0F"}]
+    }"#;
+    let catalog = snapshot(raw);
+    assert_eq!(
+        catalog.tracks[0].stream_mapping().unwrap(),
+        MsfStreamMapping::Object
+    );
+    assert_eq!(
+        catalog.tracks[1].stream_mapping().unwrap(),
+        MsfStreamMapping::Group
+    );
+    assert!(matches!(
+        catalog.init_source(&catalog.tracks[0]).unwrap(),
+        Some(MsfInitSource::ObjectProperty(LocProperty::ID_VIDEO_CONFIG))
+    ));
+    assert!(matches!(
+        catalog.init_source(&catalog.tracks[1]).unwrap(),
+        Some(MsfInitSource::TrackProperty(LocProperty::ID_AUDIO_CONFIG))
+    ));
+    let encoded = MsfCatalogDocument::Snapshot(catalog.clone())
+        .to_json_vec()
+        .unwrap();
+    assert_eq!(snapshot(std::str::from_utf8(&encoded).unwrap()), catalog);
+    assert!(MsfCatalog::parse_text(&raw.replace("0x0D", "0x0F")).is_err());
+}
+
+#[test]
+fn malformed_documents_have_the_same_failure_in_parse_and_inspection() {
+    for raw in [
+        r#"{"version":1,"tracks":[]}"#,
+        r#"{"version":"draft-01","tracks":[]}"#,
+        r#"{"version":"draft-02","version":"draft-02","tracks":[]}"#,
+        r#"{"version":"draft-02","isComplete":false,"tracks":[]}"#,
+        r#"{"version":"draft-02","isComplete":true,"tracks":[{"name":"x","packaging":"loc","isLive":true}]}"#,
+        r#"{"version":"draft-02","tracks":[{"name":"x","packaging":"loc","isLive":true,"initRef":"missing"}]}"#,
+        r#"{"version":"draft-02","tracks":[{"name":"x","namespace":["bad"],"packaging":"loc","isLive":true}]}"#,
+        r#"{"version":"draft-02","tracks":[{"name":"x","packaging":"loc","isLive":true,"role":"video","codec":"vp8","bitrate":1}]}"#,
+        r#"{"version":"draft-02","tracks":[{"name":"x","packaging":"loc","isLive":true,"role":"audio","codec":"opus","bitrate":1}]}"#,
+        r#"{"version":"draft-02","tracks":[{"name":"x","packaging":"loc","isLive":true,"targetLatency":30,"buffers":{"min":4}}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":true}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[]}"#,
+        r#"{"deltaUpdate":[{"op":"remove","tracks":[]}]}"#,
+        r#"{"generatedAt":1,"tracks":[],"deltaUpdate":[{"op":"remove","tracks":[]}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[{"op":"update","tracks":[{"name":"x"}]}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[{"op":"remove","tracks":[{"name":"x","isLive":false}]}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[{"op":"unknown","tracks":[]}]}"#,
+        r#"{"version":"draft-02","tracks":[]}e"#,
+    ] {
+        assert!(MsfCatalogDocument::parse_text(raw).is_err(), "{raw}");
+        assert!(
+            MsfCatalogDocument::inspect_text(raw).parsed.is_err(),
+            "{raw}"
+        );
+    }
+    let invalid = r#"{"tracks":[],"version":"PRIVATE"}"#;
+    let report = MsfCatalogDocument::inspect_text(invalid);
+    let node = report.tree.find_by_path("version").unwrap();
+    assert_eq!(node.status, NodeStatus::Invalid);
+    assert_eq!(&invalid[node.span.byte_range()], "\"PRIVATE\"");
+    assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+    let raw = r#"{"version":"draft-02","tracks":[]}"#;
+    for length in 0..raw.len() {
+        let prefix = &raw[..length];
+        assert!(MsfCatalogDocument::parse_text(prefix).is_err());
+        assert!(MsfCatalogDocument::inspect_text(prefix).parsed.is_err());
+    }
+}
+
+#[test]
+fn timeline_template_retains_physical_coordinates_and_rejects_malformed_pairs() {
+    use crate::primitives::{GroupId, Location, ObjectId};
+
+    let input = r#"{"version":"draft-02","tracks":[
+        {"name":"stream","packaging":"loc","isLive":false,
+         "template":[0, 2002, [13, 5], [1, 0], 1759924158381, 2002]}
+    ]}"#;
+    let inspected = MsfCatalogDocument::inspect_text(input);
+    let doc = inspected.parsed.unwrap();
+    assert_eq!(
+        MsfCatalogDocument::from_json_slice(input.as_bytes()).unwrap(),
+        doc
+    );
+    let MsfCatalogDocument::Snapshot(ref snap) = doc else {
+        panic!()
+    };
+    let template = snap.tracks[0].template.unwrap();
+    assert_eq!(
+        template.start_location,
+        Location {
+            group: GroupId(13),
+            object: ObjectId(5)
+        }
+    );
+    assert_eq!(template.delta_location.group, GroupId(1));
+    assert_eq!(template.delta_wallclock, 2002.);
+    for (path, value) in [
+        ("deltaMediaTime", "2002"),
+        ("startLocation.group", "13"),
+        ("startLocation.object", "5"),
+        ("deltaLocation.group", "1"),
+        ("startWallclock", "1759924158381"),
+    ] {
+        let node = inspected
+            .tree
+            .find_by_path(&format!("tracks.item[0].template.{path}"))
+            .unwrap();
+        assert_eq!(&input[node.span.byte_range()], value);
+        assert_eq!(
+            inspected.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+    assert_eq!(
+        MsfCatalogDocument::from_json_slice(&doc.to_json_vec().unwrap()).unwrap(),
+        doc
+    );
+    for invalid in ["[13]", "[13,5,7]", "[13,-1]"] {
+        assert!(MsfCatalogDocument::parse_text(&input.replace("[13, 5]", invalid)).is_err());
+    }
+    let mut next = snap.clone();
+    assert!(
+        next.apply_delta(&delta(
+            r#"{"generatedAt":2,"deltaUpdate":[
+        {"op":"update","tracks":[{"parentName":"stream","template":[0,1,[0,0],[1,0],0,0]}]}
+    ]}"#
+        ))
+        .is_err()
+    );
+    assert_eq!(next, *snap);
+}
+
+#[test]
+fn secure_tracks_are_validated_but_never_included_in_the_inspection_payload() {
+    let input = r#"{"version":"draft-02","tracks":[
+        {"name":"PRIVATE","packaging":"loc","isLive":true,
+         "codec":"vp8","bitrate":700000,"encryptionScheme":"moq-secure-objects",
+         "cipherSuite":"aes-128-gcm-sha256","keyId":"PRIVATE","trackBaseKey":"AQIDBA==",
+         "authInfo":{"cat":{"signature":"PRIVATE"}}}
+    ]}"#;
+    let inspected = MsfCatalogDocument::inspect_text(input);
+    assert!(!format!("{:?}", inspected.tree).contains("PRIVATE"));
+    let MsfCatalogDocument::Snapshot(source) = inspected.parsed.unwrap() else {
+        panic!()
+    };
+    assert!(!format!("{source:?}").contains("AQIDBA=="));
+    assert!(source.tracks[0].media_role().is_none());
+    assert_eq!(
+        source.encode_for_inspection().unwrap(),
+        r#"{"version":"draft-02","tracks":[]}"#
+    );
+    for malformed in [
+        input.replace("AQIDBA==", "bad-base64"),
+        input.replace(r#","trackBaseKey":"AQIDBA==""#, ""),
+        input.replace("aes-128-gcm-sha256", "unknown"),
+        input.replace(r#""cat":"#, r#""cat":{},"ca\u0074":"#),
+    ] {
+        assert!(MsfCatalogDocument::parse_text(&malformed).is_err());
+    }
+}

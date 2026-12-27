@@ -136,16 +136,20 @@ impl Resolver<'_> {
                 let Some(event) = self.transport_event(id) else {
                     return LineageStack::default();
                 };
-                let (byte_range, backing, target, payload_kind) = if let Some(http) = &event.wire {
+                let packet = self
+                    .queries()
+                    .related_packet(id)
+                    .and_then(|id| self.packet(id));
+                let (byte_range, backing, target, payload_kind) = if let Some(wire) = &event.wire {
                     (
-                        0..http.bytes.len(),
+                        0..wire.bytes.len(),
                         ByteBacking::Transport {
                             transport_id: id,
-                            kind: http.kind,
-                            bytes: http.bytes.clone(),
+                            kind: wire.kind,
+                            bytes: wire.bytes.clone(),
                         },
-                        http.kind.target,
-                        http.kind.payload_kind(&http.bytes),
+                        wire.kind.target,
+                        wire.kind.payload_kind(&wire.bytes),
                     )
                 } else if !event.byte_range.is_empty() {
                     (
@@ -172,8 +176,8 @@ impl Resolver<'_> {
                             backing,
                             target,
                             payload_kind,
-                            frame_id: None,
-                            packet_id: None,
+                            frame_id: packet.and_then(|p| p.frame_id),
+                            packet_id: packet.map(|p| p.id),
                             sub_unit_id: None,
                         }],
                     }],
@@ -205,6 +209,14 @@ impl Resolver<'_> {
                             layer_range: outer.clone(),
                         },
                         self.syntax_profile(sig.inspect_target).payload,
+                    )
+                } else if let Some(bytes) = sig.redacted_frame() {
+                    (
+                        0..bytes.len(),
+                        ByteBacking::Redacted {
+                            bytes: bytes.clone(),
+                        },
+                        PayloadKind::Binary,
                     )
                 } else if let Some(text) = sig.redacted_transcript() {
                     (
