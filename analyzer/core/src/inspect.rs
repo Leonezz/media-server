@@ -57,9 +57,17 @@ pub struct InspectView {
     source_frame: Option<crate::FrameId>,
     expansion: Option<&'static dyn NodeExpansion>,
     transport: Option<TransportPayload>,
-    // A completed page belongs to the indexed unit, independent of arena ids.
-    unit_pages: std::collections::HashMap<crate::SubUnitId, Option<InspectMessage>>,
+    unit_pages: Option<UnitPages>,
     blocked_ranges: std::collections::HashSet<NodeId>,
+}
+
+/// After a graft, the wire tree includes diagnostics from the expanded
+/// units. Keep the enclosing record's original outcome separately so a
+/// unit's own failed root cannot be counted again as damage to its parent.
+#[derive(Debug, Clone)]
+struct UnitPages {
+    record: DecodeState,
+    by_unit: std::collections::HashMap<crate::SubUnitId, Option<InspectMessage>>,
 }
 
 /// Inspect a specific [`LineageNode`] from a [`crate::lineage::LineageStack`], preserving outer
@@ -337,11 +345,22 @@ pub enum DecodeState {
 }
 
 impl DecodeState {
-    // The page map is unordered. A concrete error anywhere takes precedence
-    // over a tool limitation, even if the root reported the limitation first.
-    fn from_messages<'a>(issues: impl Iterator<Item = &'a InspectMessage>) -> Self {
-        let mut state = Self::Ok;
-        for issue in issues {
+    // A page can explain its own unsupported tool, never a failure of
+    // the enclosing record. The page map has no meaningful iteration order.
+    fn resolve<'a>(
+        record: Option<&InspectMessage>,
+        inferred: Self,
+        pages: impl Iterator<Item = &'a InspectMessage>,
+    ) -> Self {
+        let mut state = match record {
+            Some(InspectMessage::Invalid(_)) => Self::Failed,
+            Some(InspectMessage::Unsupported { .. }) => Self::Unsupported,
+            None => inferred,
+        };
+        if state == Self::Failed {
+            return state;
+        }
+        for issue in pages {
             match issue {
                 InspectMessage::Invalid(_) => return Self::Failed,
                 InspectMessage::Unsupported { .. } => state = Self::Unsupported,
@@ -365,15 +384,23 @@ impl CoverageSummary {
     /// Summarize `tree`, treating any root failure or reported `error` as a failed decode.
     /// Returns `None` when the tree shows everything it decoded.
     pub fn new(tree: &SyntaxTree, error: Option<&str>) -> Option<Self> {
+        let summary = Self::for_tree(tree, error);
+        summary.coverage.is_partial().then_some(summary)
+    }
+
+    fn for_tree(tree: &SyntaxTree, error: Option<&str>) -> Self {
         let coverage = tree.coverage();
-        coverage.is_partial().then_some(Self {
+        let failed = !coverage.root_ok
+            || error.is_some()
+            || (!coverage.budget_exhausted && !tree.diagnostics.is_empty());
+        Self {
             coverage,
-            decode: if coverage.root_ok && error.is_none() {
-                DecodeState::Ok
-            } else {
+            decode: if failed {
                 DecodeState::Failed
+            } else {
+                DecodeState::Ok
             },
-        })
+        }
     }
 
     /// Single-line plain text used by the CLI and text reports.
@@ -416,23 +443,25 @@ impl CoverageSummary {
 }
 
 impl InspectView {
-    /// Explicit reports from the record and its expanded units, independent
-    /// of the tree's output budget or the order in which pages were read.
-    pub fn reported_state(&self) -> DecodeState {
-        DecodeState::from_messages(
-            self.error_message
-                .iter()
-                .chain(self.unit_pages.values().flatten()),
-        )
+    /// Classify the record and its expanded units together, even if all
+    /// bytes are already visible. Callers can cache this with the view.
+    pub fn inspection_summary(&self) -> CoverageSummary {
+        let mut summary = CoverageSummary::for_tree(&self.tree, None);
+        let inferred = match &self.unit_pages {
+            Some(pages) if summary.coverage.root_ok => pages.record,
+            _ => summary.decode,
+        };
+        let units = self
+            .unit_pages
+            .iter()
+            .flat_map(|pages| pages.by_unit.values().flatten());
+        summary.decode = DecodeState::resolve(self.error_message.as_ref(), inferred, units);
+        summary
     }
 
     pub fn coverage_summary(&self) -> Option<CoverageSummary> {
-        let mut summary = CoverageSummary::new(&self.tree, None)?;
-        let reported = self.reported_state();
-        if reported != DecodeState::Ok {
-            summary.decode = reported;
-        }
-        Some(summary)
+        let summary = self.inspection_summary();
+        summary.coverage.is_partial().then_some(summary)
     }
 }
 
@@ -748,6 +777,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unsupported_page_cannot_downgrade_a_damaged_record() {
+        let unit = crate::SubUnitId(11);
+        let mut tree = Raw::inspect_bytes(Bytes::from_static(&[0])).tree;
+        tree.output_budget_exhausted = true;
+        let issue = InspectMessage::Unsupported {
+            summary: "tool".into(),
+            cause: reason!("test.unsupported"),
+        };
+        let mut view = InspectView {
+            target: InspectTarget::RawBytes,
+            profile: SyntaxProfile::default(),
+            label: String::new(),
+            backing: ByteBacking::Decoded {
+                bytes: Bytes::from_static(&[0]),
+            },
+            payload_kind: PayloadKind::Binary,
+            raw_bytes: Bytes::from_static(&[0]),
+            tree,
+            error_message: None,
+            snapshot: crate::SnapshotRef {
+                source_id: crate::SourceId::allocate(),
+                revision: 0,
+            },
+            source_frame: None,
+            expansion: None,
+            transport: None,
+            unit_pages: Some(UnitPages {
+                record: DecodeState::Ok,
+                by_unit: [(unit, Some(issue))].into(),
+            }),
+            blocked_ranges: Default::default(),
+        };
+        let state = |v: &InspectView| v.coverage_summary().unwrap().decode;
+        assert_eq!(state(&view), DecodeState::Unsupported);
+        view.tree.nodes[0].status = wire_codec::NodeStatus::Invalid;
+        assert_eq!(state(&view), DecodeState::Failed);
+        view.tree.nodes[0].status = wire_codec::NodeStatus::Ok;
+        view.unit_pages.as_mut().unwrap().record = DecodeState::Failed;
+        assert_eq!(state(&view), DecodeState::Failed);
+    }
+
+    #[test]
     fn coverage_line_never_claims_validation_for_failed_records() {
         let partial = |omitted_ranges, budget_exhausted| Coverage {
             omitted_entries: if omitted_ranges > 0 { 100 } else { 0 },
@@ -789,12 +860,30 @@ mod tests {
         };
         let invalid = InspectMessage::Invalid("invalid".into());
         assert_eq!(
-            DecodeState::from_messages([&unsupported].into_iter()),
+            DecodeState::resolve(None, DecodeState::Ok, [&unsupported].into_iter()),
             DecodeState::Unsupported
+        );
+        // The wire reader also sets an unsupported unit's own root to
+        // Invalid. Only a report for that same root may explain the status.
+        assert_eq!(
+            DecodeState::resolve(Some(&unsupported), DecodeState::Failed, std::iter::empty()),
+            DecodeState::Unsupported
+        );
+        assert_eq!(
+            DecodeState::resolve(None, DecodeState::Failed, [&unsupported].into_iter()),
+            DecodeState::Failed
+        );
+        assert_eq!(
+            DecodeState::resolve(
+                Some(&unsupported),
+                DecodeState::Failed,
+                [&invalid].into_iter()
+            ),
+            DecodeState::Failed
         );
         for messages in [[&invalid, &unsupported], [&unsupported, &invalid]] {
             assert_eq!(
-                DecodeState::from_messages(messages.into_iter()),
+                DecodeState::resolve(None, DecodeState::Ok, messages.into_iter()),
                 DecodeState::Failed
             );
         }

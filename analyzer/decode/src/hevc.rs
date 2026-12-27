@@ -14,7 +14,8 @@ use analyzer_core::{
 use analyzer_inputs::DecoderParameters;
 use analyzer_playback::{DecodePurpose, MAX_ANALYSIS_RECORDS};
 use codec_hevc::{decode::DecodeError, nalu::HevcNalUnit};
-use wire_codec::{InspectFocus, WireInspectWith};
+use tokio_util::bytes::Bytes;
+use wire_codec::{InspectFocus, SyntaxTree, WireInspectWith};
 
 use crate::{
     DecodedVideoFrame, FrameError,
@@ -220,19 +221,12 @@ pub(super) fn inspect_unit(
         }
         error = result.err();
     }
-    // Non-VCL units, unavailable prerequisites and unsupported picture tools
-    // still expose the ordinary syntax. A local syntax failure is more
-    // specific than a reconstruction failure from an earlier record.
-    let tree = match inspected {
-        Some(tree) => tree,
+    let (tree, error) = match inspected {
+        Some(tree) => (tree, error),
         None => {
             let empty = Default::default();
             let sets = session.hevc_parameter_sets(unit.id).unwrap_or(&empty);
-            let report = HevcNalUnit::inspect_bytes_with(bytes.clone(), sets);
-            if let Err(header) = report.parsed {
-                error = Some(local_header_error(id, error, header));
-            }
-            report.tree
+            inspect_header(id, bytes.clone(), sets, error)
         }
     };
     if stop() {
@@ -252,31 +246,58 @@ pub(super) fn inspect_unit(
     ))
 }
 
-fn local_header_error(
+// The NAL header is independent of the seek anchor, previous segments and
+// parameter sets. Its own failure always identifies the requested bytes.
+// A successful header read leaves the reconstruction failure intact.
+fn inspect_header(
     id: FrameId,
+    bytes: Bytes,
+    sets: &codec_hevc::slice::HevcParameterSets,
     replay: Option<FrameError>,
-    header: codec_hevc::errors::HevcCodecError,
-) -> FrameError {
-    replay
-        .filter(|failure| failure.frame_id() == id)
-        .unwrap_or_else(|| VideoIssue::from(DecodeError::Header(header)).at(id, "hevc.inspect"))
+) -> (SyntaxTree, Option<FrameError>) {
+    let report = HevcNalUnit::inspect_bytes_with(bytes, sets);
+    let header = report
+        .parsed
+        .err()
+        .map(|error| VideoIssue::from(DecodeError::Header(error)).at(id, "hevc.inspect"));
+    (report.tree, header.or(replay))
 }
 
 #[test]
-fn local_header_failure_precedes_an_unsupported_reference_only() {
+fn local_header_failure_precedes_replay_only_when_target_bytes_are_invalid() {
     use analyzer_core::InspectMessage;
-    use codec_hevc::errors::HevcCodecError;
+    use wire_codec::{BitPos, NodeStatus};
 
     let target = FrameId(2);
-    for origin in [FrameId(1), target] {
-        let error = VideoIssue::from(DecodeError::Unsupported("private-feature"))
-            .at(origin, "picture.decode");
-        let failure = local_header_error(target, Some(error), HevcCodecError::NonZeroForbiddenBit);
+    let sets = Default::default();
+    for error in [
+        VideoIssue::from(DecodeError::Unsupported("private-feature"))
+            .at(FrameId(1), "picture.decode"),
+        VideoIssue::from(DecodeError::Segment {
+            segment: 0,
+            ctu: 0,
+            position: BitPos::from_byte(2),
+            source: Box::new(DecodeError::Unsupported("private-feature")),
+        })
+        .at(target, "picture.decode"),
+        VideoIssue::Invalid("unavailable anchor").at(target, "hevc.seek"),
+    ] {
+        let (tree, failure) =
+            inspect_header(target, Bytes::from_static(&[0x82, 1]), &sets, Some(error));
+        assert_eq!(tree.root().unwrap().status, NodeStatus::Invalid);
+        let failure = failure.unwrap();
         assert_eq!(failure.frame_id(), target);
-        let message = crate::errors::video_inspection_error(failure);
-        assert_eq!(
-            matches!(message, InspectMessage::Unsupported { .. }),
-            origin == target
-        );
+        assert_eq!(failure.stage(), "hevc.inspect");
+        assert!(matches!(
+            crate::errors::video_inspection_error(failure),
+            InspectMessage::Invalid(_)
+        ));
     }
+    let replay =
+        VideoIssue::from(DecodeError::Unsupported("private-feature")).at(target, "picture.decode");
+    let (_, failure) = inspect_header(target, Bytes::from_static(&[0x7e, 1]), &sets, Some(replay));
+    assert!(matches!(
+        crate::errors::video_inspection_error(failure.unwrap()),
+        InspectMessage::Unsupported { .. }
+    ));
 }

@@ -109,7 +109,7 @@ impl<'a> Output<'a> {
             base,
             None,
             focus,
-            node.frame_id.map(|id| (view, id)),
+            Some((view, node.frame_id)),
         );
         Ok(())
     }
@@ -121,10 +121,13 @@ impl<'a> Output<'a> {
         base: Option<usize>,
         attachment: Option<Value>,
         focus: Option<BitPos>,
-        context: Option<(&InspectView, FrameId)>,
+        context: Option<(&InspectView, Option<FrameId>)>,
     ) {
         let id = self.trees.len();
-        let coverage = tree.coverage();
+        // A decoded attachment has its own grammar and failure domain.
+        // Only the enclosing view can explain its own failed wire root.
+        let summary = context.map(|(view, _)| view.inspection_summary());
+        let coverage = summary.map_or_else(|| tree.coverage(), |s| s.coverage);
         let diagnostics = tree
             .diagnostics
             .iter()
@@ -137,13 +140,21 @@ impl<'a> Output<'a> {
             "omitted_entries":coverage.omitted_entries,"budget_exhausted":coverage.budget_exhausted,
             "root_ok":coverage.root_ok,"diagnostics":diagnostics,"diagnostic_count":tree.diagnostics.len(),
             "ebsp_escapes":tree.ebsp_escapes}));
-        if coverage.is_partial() || !coverage.root_ok || !tree.diagnostics.is_empty() {
-            self.report.partial(
-                json!({"code":if coverage.budget_exhausted {"budget_exceeded"}
-                else if !coverage.root_ok || !tree.diagnostics.is_empty() {"syntax_diagnostic"}
-                else if coverage.opaque_ranges > 0 {"opaque_payload"}
-                else {"omitted_ranges"},"tree":id}),
-            );
+        let unsupported =
+            summary.is_some_and(|s| s.decode == analyzer_core::DecodeState::Unsupported);
+        let diagnostic = if coverage.budget_exhausted {
+            Some("budget_exceeded")
+        } else if !unsupported && (!coverage.root_ok || !tree.diagnostics.is_empty()) {
+            Some("syntax_diagnostic")
+        } else if coverage.opaque_ranges > 0 {
+            Some("opaque_payload")
+        } else if coverage.omitted_ranges > 0 {
+            Some("omitted_ranges")
+        } else {
+            None
+        };
+        if let Some(code) = diagnostic {
+            self.report.partial(json!({"code":code, "tree":id}));
         }
         let target = focus.and_then(|pos| match tree.node_at_bit(pos) {
             BitHit::Node(id) => Some(id),
@@ -182,7 +193,7 @@ impl<'a> Output<'a> {
                 let mut row = node_row(tree, id, node, base);
                 if self.request.explain {
                     row["explanation"] = explanation(FieldExplanation::new(node));
-                    if let Some((view, record)) = context {
+                    if let Some((view, Some(record))) = context {
                         if let Some(clock) = view.composition_clock(self.session, record, node.id) {
                             row["explanation"]["clock"] = json!(clock);
                         }

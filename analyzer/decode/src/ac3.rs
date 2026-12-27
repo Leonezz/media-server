@@ -509,7 +509,7 @@ pub(super) fn inspect_unit(
                 report
                     .parsed
                     .err()
-                    .map(|error| analyzer_core::InspectMessage::Invalid(error.to_string())),
+                    .map(|error| AudioIssue::from(error).inspection_message()),
             ))
         },
     )

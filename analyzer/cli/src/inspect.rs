@@ -433,6 +433,13 @@ mod tests {
         let slot = &stack.slots[stack.active_slot];
         let node = &slot.siblings[slot.active_idx];
         let mut view = inspect_lineage_node(&session, node).unwrap();
+        // Use the wire reader's actual failed root and diagnostic. Its
+        // structural coordinates remain visible after text redaction.
+        let root = wire_codec::ScopeSpec::from_static(view.tree.root().unwrap().desc);
+        view.tree = wire_codec::InspectTextReader::new_root(root, "PRIVATE")
+            .finish(Err::<(), _>("PRIVATE backend name"))
+            .tree;
+        assert!(!view.tree.diagnostics.is_empty());
         view.error_message = Some(analyzer_core::InspectMessage::Unsupported {
             summary: "PRIVATE".into(),
             cause: yams_diagnostics::reason!("test.tool", name = "PRIVATE"),
@@ -448,10 +455,10 @@ mod tests {
         let mut out = tree::Output::new(&req, &session, anchor);
         out.layer(0, 0, node, &view, None).unwrap();
         assert_eq!(
-            out.report.diagnostics[0],
-            serde_json::json!({
+            out.report.diagnostics,
+            [serde_json::json!({
                 "code":"unsupported_configuration", "layer":0, "cause":"test.tool",
-            })
+            })]
         );
         assert!(
             !serde_json::to_string(&out.report)

@@ -516,14 +516,7 @@ impl AudioIssue {
         if !self.unsupported_configuration() {
             return InspectMessage::Invalid(summary);
         }
-        // Tool names are internal to the decoder. Keep the bit coordinate
-        // and the reviewed category on this displayable boundary.
-        let cause = match find_source::<codec_aac::decode::DecodeError>(&self) {
-            Some(codec_aac::decode::DecodeError::Unsupported { bit, .. }) => {
-                reason!("aac.unsupported_tool", bit = *bit)
-            }
-            _ => self.diagnostic_or("audio.unsupported"),
-        };
+        let cause = self.diagnostic_or("audio.unsupported");
         InspectMessage::Unsupported { summary, cause }
     }
 
@@ -604,7 +597,16 @@ impl Diagnostic for AudioIssue {
             Self::ObjectType(source) => source.diagnostic_or("aac.object_type"),
             Self::OpusPacket(source) => source.diagnostic_or("opus.packet"),
             Self::OpusHeader(source) => source.diagnostic_or("opus.header"),
-            Self::AacInit(source) | Self::AacBackend(source) => source.diagnostic_or("aac.decoder"),
+            Self::AacInit(source) => source.diagnostic_or("aac.decoder"),
+            // Tool names are internal. Keep the reviewed code and bit position
+            // for every presentation of this failure, including replay errors.
+            Self::AacBackend(source) => match find_source::<codec_aac::decode::DecodeError>(source)
+            {
+                Some(codec_aac::decode::DecodeError::Unsupported { bit, .. }) => {
+                    reason!("aac.unsupported_tool", bit = *bit)
+                }
+                _ => source.diagnostic_or("aac.decoder"),
+            },
             Self::OpusBackend(source) => source.diagnostic_or("opus.decoder"),
         })
     }
@@ -840,12 +842,14 @@ mod tests {
                 "eac3.unsupported_tool",
             ),
         ] {
+            let direct = issue.diagnostic().unwrap();
             let message = issue.inspection_message();
             assert!(!format!("{message} {message:?}").contains("private-feature"));
             let InspectMessage::Unsupported { cause, .. } = message else {
                 panic!("lost the classification of {code}");
             };
             assert_eq!(cause.code(), code);
+            assert_eq!(cause, direct);
             if code == "aac.unsupported_tool" {
                 assert_eq!(cause, reason!("aac.unsupported_tool", bit = 27usize));
             }
