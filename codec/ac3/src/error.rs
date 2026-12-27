@@ -18,6 +18,9 @@ pub enum Eac3Feature {
 #[derive(Debug, Error)]
 pub enum Ac3Error {
     #[cfg(feature = "decode")]
+    #[error("Enhanced AC-3 block inspection cancelled")]
+    Cancelled,
+    #[cfg(feature = "decode")]
     #[error("unsupported Enhanced AC-3 coding tool {0:?}")]
     UnsupportedEac3(Eac3Feature),
     #[error("AC-3 wire error: {0}")]
@@ -79,6 +82,8 @@ pub enum Ac3Error {
 impl Diagnostic for Ac3Error {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
+            #[cfg(feature = "decode")]
+            Self::Cancelled => reason!("eac3.cancelled"),
             #[cfg(feature = "decode")]
             Self::UnsupportedEac3(tool) => {
                 let feature = match tool {

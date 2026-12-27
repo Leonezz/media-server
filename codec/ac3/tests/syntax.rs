@@ -23,6 +23,16 @@ const MONO: &[u8; 128] = &[
     0xd6, 0xb5, 0xad, 0x6a, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb2, 0xb0,
 ];
 
+fn split_buffer(data: &[u8], at: usize) -> VecDeque<u8> {
+    let mut split = VecDeque::with_capacity(data.len());
+    let pad = split.capacity() - at;
+    split.resize(pad, 0);
+    split.extend(&data[..at]);
+    split.drain(..pad);
+    split.extend(&data[at..]);
+    split
+}
+
 fn coverage(tree: &SyntaxTree, bytes: usize) {
     assert!(tree.diagnostics.is_empty(), "{tree}");
     assert_eq!(tree.root().unwrap().span.wire_bits(), bytes as u64 * 8);
@@ -214,11 +224,7 @@ fn ffmpeg_mono_frame_crc_boundaries_and_split_input() {
     assert!(report.tree.find_by_path("dsurmod").is_none());
     assert_eq!(Ac3Frame::decode_exact(raw.clone()).unwrap(), frame);
     for n in 0..=raw.len() {
-        let mut split = VecDeque::with_capacity(raw.len());
-        split.resize(raw.len() - n, 0);
-        split.extend(&raw[..n]);
-        split.drain(..raw.len() - n);
-        split.extend(&raw[n..]);
+        let split = crate::split_buffer(&raw, n);
         assert_eq!(Ac3Frame::decode_exact(split).unwrap(), frame);
         assert_eq!(
             Ac3Frame::peek_frame_len(&raw[..n]).unwrap(),

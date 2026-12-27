@@ -742,6 +742,21 @@ fn contextual_reads_follow_all_registered_backends_and_reuse_the_page() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn deep_eac3_paths_resolve_the_selected_programmes_dependent_block() {
+    let file = "../decode/tests/programs.eac3";
+    let path = "substreams.frame[3].syncframe.body.bits.audblk[1]";
+    let out = report(&[
+        "inspect", file, "--record", "0", "--layer", "unit", "--deep", "--path", path, "--depth",
+        "0",
+    ]);
+    let row = &out["data"]["rows"][0];
+    assert_eq!(row["name"], "audblk");
+    assert_eq!(row["span"]["bits"], json!([7422, 7881]));
+    assert_eq!(out["coverage"]["unit_reads"], 1);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn mp3_reservoir_attachment_keeps_a_local_coordinate_system() {
     let file = "../decode/tests/audio.mp4";
     let result = report(&[

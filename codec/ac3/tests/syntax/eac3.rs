@@ -183,11 +183,7 @@ fn enhanced_framing_is_distinct_from_ac3_and_complete_at_each_bit() {
         assert_eq!(probe, (n >= 6).then_some(256));
     }
     truncated::<Eac3Frame>(ENHANCED);
-    let mut split = VecDeque::with_capacity(raw.len() + 1);
-    split.extend(std::iter::repeat_n(0, raw.len() / 2));
-    split.extend(raw[..128].iter().copied());
-    split.drain(..raw.len() / 2);
-    split.extend(raw[128..].iter().copied());
+    let split = crate::split_buffer(&raw, 128);
     assert!(!split.as_slices().1.is_empty());
     assert_eq!(Eac3Frame::decode_exact(split).unwrap(), frame);
     let extended = [ENHANCED, MONO].concat();

@@ -22,7 +22,7 @@ use wire_codec::{
 
 use self::{block::Blocks, plan::FramePlan};
 use crate::{Ac3Config, Ac3Error, Ac3Frame, BitStreamInfo, config::DecoderConfig};
-pub use enhanced::{DecodedEac3Frame, eac3_channel_layout};
+pub use enhanced::{DecodedEac3Frame, Eac3BlockScan, eac3_channel_layout};
 pub use program::{DecodedEac3Packet, Eac3Decoder, Eac3FrameBlocks, Eac3Selection};
 
 use crate::{Channel, channel::coded_order};
@@ -270,9 +270,8 @@ impl Pending<'_> {
         }
         for (idx, pcm) in samples.chunks_exact_mut(stride).enumerate() {
             let start = self.offset + end_bit - remaining(b);
-            b.scope_indexed(Syntax::F.audblk, idx as u32, |b| {
-                state.read(b, idx as u8, self.decoder, pcm)
-            })?;
+            state.read(b, idx as u8)?;
+            state.synthesize(self.decoder, pcm);
             if let Some(blocks) = &mut self.blocks {
                 blocks.push(state.info(start, self.offset + end_bit - remaining(b)));
             }

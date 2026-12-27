@@ -186,13 +186,13 @@ impl Blocks {
         }
     }
 
-    pub(super) fn read(
-        &mut self,
-        b: &mut impl BitCursor,
-        block: u8,
-        decoder: &mut Decoder,
-        pcm: &mut [f32],
-    ) -> Result<(), Ac3Error> {
+    pub(super) fn read(&mut self, b: &mut impl BitCursor, block: u8) -> Result<(), Ac3Error> {
+        b.scope_indexed(super::Syntax::F.audblk, u32::from(block), |b| {
+            self.read_syntax(b, block)
+        })
+    }
+
+    fn read_syntax(&mut self, b: &mut impl BitCursor, block: u8) -> Result<(), Ac3Error> {
         let f = Syntax::F;
         let plan = self.plan.as_ref();
         let strategy = plan.map(|p| &p.blocks[usize::from(block)]);
@@ -286,6 +286,10 @@ impl Blocks {
             self.undo_rematrix();
         }
 
+        Ok(())
+    }
+
+    pub(super) fn synthesize(&mut self, decoder: &mut Decoder, pcm: &mut [f32]) {
         for (slot, &(ch, _)) in self.order.iter().enumerate() {
             let spectrum = &mut self.channels[ch];
             if decoder.drc {
@@ -306,7 +310,6 @@ impl Blocks {
                 decoder.unclipped,
             );
         }
-        Ok(())
     }
 
     // Spectrum snapshots copy the exponent and allocation bins. Materialize

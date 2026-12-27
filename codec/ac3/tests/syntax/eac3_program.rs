@@ -257,3 +257,169 @@ fn simultaneous_short_frames_replace_channels_without_double_counting() {
         1
     );
 }
+
+#[test]
+fn packet_block_scan_matches_the_selected_decodes_without_choosing_a_programme() {
+    use codec_ac3::{Eac3Packet, decode::Eac3BlockScan};
+    use wire_codec::{BitPos, WireDecodeWith, WireInspectWith};
+
+    let data = Bytes::from([ENHANCED, BACK_PAIR, &secondary(), BACK_PAIR].concat());
+    let scan = Eac3Packet::inspect_bytes_with(
+        data.clone(),
+        Eac3BlockScan {
+            cancelled: &mut || false,
+        },
+    );
+    let packet = scan.parsed.unwrap();
+    assert_eq!(packet, Eac3Packet::decode_exact(data.clone()).unwrap());
+    let split = crate::split_buffer(&data, ENHANCED.len() + 5);
+    assert_eq!(
+        packet,
+        Eac3Packet::decode_with_exact(
+            split,
+            Eac3BlockScan {
+                cancelled: &mut || false
+            },
+        )
+        .unwrap()
+    );
+    coverage(&scan.tree, data.len());
+    field(
+        &scan.tree,
+        "substreams.frame[2].syncframe.body.bits.audfrm.snroffststr",
+        5176,
+        2,
+        SyntaxValue::UInt(0),
+    );
+    for programme in [0, 1] {
+        let pcm = complete(programme).decode(&data, None).unwrap();
+        for frame in pcm.frames {
+            for (i, block) in frame.blocks.iter().enumerate() {
+                let path = format!(
+                    "substreams.frame[{}].syncframe.body.bits.audblk[{i}]",
+                    frame.frame
+                );
+                let node = scan.tree.find_by_path(&path).unwrap();
+                assert_eq!(node.span.start, BitPos::from_total_bits(0, block.start_bit));
+                assert_eq!(node.span.end, BitPos::from_total_bits(0, block.end_bit));
+            }
+        }
+    }
+}
+
+#[test]
+fn unsupported_block_tool_keeps_its_field_and_does_not_hide_the_next_programme() {
+    use codec_ac3::{Eac3Feature, Eac3Packet, decode::Eac3BlockScan};
+    use wire_codec::{NodeStatus, WireDecodeWith, WireInspectWith};
+    let data = Bytes::from([aht_frame(), secondary()].concat());
+    let report = Eac3Packet::inspect_bytes_with(
+        data.clone(),
+        Eac3BlockScan {
+            cancelled: &mut || false,
+        },
+    );
+    let plain = Eac3Packet::decode_with_exact(
+        data.clone(),
+        Eac3BlockScan {
+            cancelled: &mut || false,
+        },
+    );
+    for result in [plain, report.parsed] {
+        assert!(matches!(
+            result,
+            Err(Ac3Error::UnsupportedEac3(
+                Eac3Feature::AdaptiveHybridTransform
+            ))
+        ));
+    }
+    let flag = report
+        .tree
+        .find_by_path("substreams.frame[0].syncframe.body.bits.audfrm.aht[0].chahtinu")
+        .unwrap();
+    assert_eq!(flag.status, NodeStatus::Invalid);
+    assert!(report.tree.diagnostics.iter().any(|d| d.node_id == flag.id));
+    assert!(
+        report
+            .tree
+            .find_by_path("substreams.frame[0].syncframe.body.bits.auxdata.audio_blocks_and_fill")
+            .is_some()
+    );
+    assert!(
+        report
+            .tree
+            .find_by_path("substreams.frame[0].syncframe.body.bits.auxdata.fill")
+            .is_none()
+    );
+    field(
+        &report.tree,
+        "substreams.frame[1].syncframe.body.bits.audfrm.snroffststr",
+        568,
+        2,
+        SyntaxValue::UInt(0),
+    );
+    assert_eq!(
+        report.tree.root().unwrap().span.wire_bits(),
+        data.len() as u64 * 8
+    );
+    // An unrelated tool still cannot prevent listening to programme 1.
+    // Keep the second frame byte-identical, including its CRC dither seed.
+    let control = [ENHANCED, &secondary()].concat();
+    let expected = complete(1).decode_pcm(&control, None).unwrap();
+    assert!(complete(1).decode_pcm(&data, None).unwrap().samples == expected.samples);
+}
+
+#[test]
+fn block_scan_respects_frame_boundaries_cancellation_and_late_crc_errors() {
+    use codec_ac3::{Eac3Packet, decode::Eac3BlockScan};
+    use wire_codec::{WireDecodeWith, WireInspectWith};
+    let mut bytes = [ENHANCED, BACK_PAIR].concat();
+    let mut calls = 0;
+    let report = Eac3Packet::inspect_bytes_with(
+        Bytes::copy_from_slice(&bytes),
+        Eac3BlockScan {
+            cancelled: &mut || {
+                calls += 1;
+                calls == 2
+            },
+        },
+    );
+    assert!(matches!(report.parsed, Err(Ac3Error::Cancelled)));
+    assert_eq!(calls, 2);
+    assert!(
+        report
+            .tree
+            .find_by_path("substreams.frame[0].syncframe.body.bits.audblk[5]")
+            .is_some()
+    );
+    assert!(
+        report
+            .tree
+            .find_by_path("substreams.frame[1].syncframe.header")
+            .is_none()
+    );
+    *bytes.last_mut().unwrap() ^= 1;
+    for len in [ENHANCED.len() + 2, bytes.len() - 1, bytes.len()] {
+        let short = Bytes::copy_from_slice(&bytes[..len]);
+        let plain = Eac3Packet::decode_with_exact(
+            short.clone(),
+            Eac3BlockScan {
+                cancelled: &mut || false,
+            },
+        )
+        .unwrap_err();
+        let traced = Eac3Packet::inspect_bytes_with(
+            short,
+            Eac3BlockScan {
+                cancelled: &mut || false,
+            },
+        );
+        assert_eq!(plain.to_string(), traced.parsed.unwrap_err().to_string());
+        assert_eq!(matches!(plain, Ac3Error::Crc { .. }), len == bytes.len());
+        assert!(
+            traced
+                .tree
+                .find_by_path("substreams.frame[0].syncframe.crc2")
+                .is_some()
+        );
+    }
+}
