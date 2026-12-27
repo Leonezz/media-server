@@ -68,7 +68,11 @@ pub(crate) const MPD_NAMESPACE: &str = "urn:mpeg:dash:schema:mpd:2011";
 )]
 pub struct Mpd {
     /// Presentation delivery mode (MPD@type: static or dynamic).
-    #[wire(values = MpdType, note = "Optional; defaults to static when omitted.")]
+    #[wire(
+        values = MpdType,
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD PresentationType"),
+        note = "Optional; defaults to static when omitted."
+    )]
     pub mpd_type: MpdType,
     /// Comma-separated list of DASH profile URNs/URIs (MPD@profiles).
     #[wire(note = "Required non-empty string.")]

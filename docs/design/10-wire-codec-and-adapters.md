@@ -331,7 +331,8 @@ pub enum FLVTagType {
 
 **解释阶段**区分 `Raw` 原始编码或拼写、`Canonical` 按适用语法解码或规范化后的值、`Effective` 本次实际采用的值。相同阶段可以共用存储。不同阶段可有不同类型、合法性和来源，不能强制三者同时存在。
 
-- 文本解析用 `scope_str`、`record_str`、`try_map_str` 绑定真实 UTF-8 子切片。DASH 的 XML 实体先由文本语法解码，按字段允许的规则处理空白，再用所得词元查表。保留原文，禁止从转换后的文本搜索第一个同名片段。兼容别名或容错改写属于实现选择，不能冒充规范化规则。
+- 文本解析用 `scope_str`、`record_str`、`try_map_str` 绑定真实 UTF-8 子切片。若语法先转换文本，用 [`try_map_token(field, source, token, parse)`](../../wire/src/inspect/text_cursor.rs)。`source` 决定原文范围，`token` 同时交给解析函数和成功节点的值表查询。失败节点保留原文和诊断。禁止从转换后的文本搜索第一个同名片段，也不能用展示标签或兼容别名反推标准码。
+- 例如 [DASH 读取器](../../formats/dash/src/parser.rs) 将 `type="st&#97;tic"` 解码为 `static`，范围仍覆盖完整的 `st&#97;tic`。按 [PresentationType 定义](https://github.com/MPEGGroup/DASHSchema/blob/cc941bd4e2e4fb3ea6c7b1c37d3d5edf2ef3fbfe/DASH-MPD.xsd#L147-L155) 和 [xs:string 空白规则](https://www.w3.org/TR/2004/REC-xmlschema-2-20041028/#rf-whiteSpace)，XML 属性处理后不再裁剪 `MPD@type` 的空白。显式写错应定位到该属性，省略时沿用规范缺省值且不产生物理节点。
 - [Enhanced FLV](../../formats/flv/src/tag/enhanced/ex_video/reader.rs) 可以从 `ModEx` 进入 `Multitrack`，再得到实际包类型。每一层都是不同的判别实例。标注具体位段，后一个选择不能覆盖前一个判别码。
 - 未知码按策略被接受或归并时，原始码仍为未知，实际采用的行为另记。协议要求禁止的码在共享解析路径拒绝。允许保留的码必须通过受检类型无损往返。
 
