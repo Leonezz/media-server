@@ -150,7 +150,14 @@ impl SessionState {
             let p = tab.media_projection()?;
             translate(range.clone(), |b| p.to_local(b))
         };
-        if let Some(span) = local(self) {
+        // A frame can initially show its first PES without selecting that
+        // packet. Pin a clicked fragment to its actual packet and frame.
+        let fragmented = self
+            .inspected_frame()
+            .filter(|&frame| self.session.queries().frame_fragments(frame).is_some());
+        if (fragmented.is_none() || self.inspected_packet().is_some())
+            && let Some(span) = local(self)
+        {
             // Keep a mounted HTTP packet and the selected byte domain intact.
             self.inspect_byte_range(span);
             return vec![];
@@ -158,7 +165,12 @@ impl SessionState {
         let Some(anchor) = self.session.media_byte_anchor(range.start) else {
             return vec![];
         };
-        let effects = self.select_anchor(anchor, false);
+        let effects = match (fragmented, anchor) {
+            (Some(frame), analyzer_core::EntityAnchor::Packet(packet)) => {
+                self.select_packet_frame(packet, frame, false)
+            }
+            _ => self.select_anchor(anchor, false),
+        };
         if let Some(span) = local(self) {
             self.inspect_byte_range(span);
         }
@@ -445,7 +457,13 @@ impl SessionState {
                 _ if f.kind == FrameKind::Config => RecordPartKind::Configuration,
                 _ => RecordPartKind::Payload,
             };
-            parts.push(RecordPart::media(kind, unit.byte_range.clone()));
+            parts.extend(
+                self.session
+                    .unit_ranges(unit)
+                    .iter()
+                    .cloned()
+                    .map(|range| RecordPart::media(kind, range)),
+            );
         }
         parts.sort_by_key(|part| (part.range.start, part.range.end));
         let mut result = Vec::with_capacity(parts.len() + 1);
@@ -454,6 +472,22 @@ impl SessionState {
             RecordPartKind::Configuration
         } else {
             RecordPartKind::Payload
+        };
+        // Prefixes can straddle PES packets too. Only fill gaps within the
+        // sample, never the intervening packet headers or another stream.
+        let spans = self
+            .session
+            .queries()
+            .sample_fragments(f.id)
+            .unwrap_or_else(|| std::slice::from_ref(data));
+        let gap_parts = |kind, gap: Range<usize>| {
+            let first = spans.partition_point(|span| span.end <= gap.start);
+            spans[first..]
+                .iter()
+                .take_while(move |span| span.start < gap.end)
+                .map(move |span| {
+                    RecordPart::media(kind, gap.start.max(span.start)..gap.end.min(span.end))
+                })
         };
         // A lazily mounted sample has exactly the same framing before and
         // after expansion, including when HTTP splits a length in two.
@@ -475,13 +509,13 @@ impl SessionState {
                 } else {
                     other
                 };
-                result.push(RecordPart::media(kind, bytes));
+                result.extend(gap_parts(kind, bytes));
             }
             cursor = part.range.end;
             result.push(part);
         }
         if cursor < data.end {
-            result.push(RecordPart::media(other, cursor..data.end));
+            result.extend(gap_parts(other, cursor..data.end));
         }
         result
     }
@@ -642,6 +676,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn interleaved_pes_map_selects_only_the_physical_prefix_and_nal_fragments() {
+        use RecordPartKind::{Nalu, StartCode};
+        use analyzer_core::PacketId;
+
+        // PSM and four interleaved PES. E1 splits the start code, E0 splits
+        // the NAL itself. Each hole contains PES headers and the other SID.
+        let bytes = vec![
+            0, 0, 1, 0xbc, 0, 18, 0xe0, 0xff, 0, 0, 0, 8, 0x1b, 0xe0, 0, 0, 0x1b, 0xe1, 0, 0, 0xfb,
+            0x69, 0x9a, 0xc9, 0, 0, 1, 0xe1, 0, 10, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1, 0, 0, 0, 0, 1,
+            0xe0, 0, 12, 0x80, 0x80, 5, 0x21, 0, 1, 0x46, 0x51, 0, 0, 1, 0x65, 0, 0, 1, 0xe1, 0,
+            12, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1, 1, 0x65, 0x88, 0x84, 0, 0, 1, 0xe0, 0, 10, 0x80,
+            0x80, 5, 0x21, 0, 1, 0x46, 0x51, 0x90, 0x81,
+        ];
+        let source = analyzer_inputs::Inputs::from_source(
+            ByteSource::from_bytes("interleaved.ps", bytes.into()),
+            analyzer_inputs::formats::MPEG_PS,
+        )
+        .unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("interleaved".into(), None, source)]);
+        for (frame, expected) in [
+            (
+                FrameId(0),
+                [
+                    (StartCode, 38..40, 1),
+                    (StartCode, 72..73, 3),
+                    (Nalu, 73..76, 3),
+                ],
+            ),
+            (
+                FrameId(1),
+                [(StartCode, 54..57, 2), (Nalu, 57..58, 2), (Nalu, 90..92, 4)],
+            ),
+        ] {
+            engine.reduce(AppCommand::OpenInView {
+                view: AnalysisView::Bitstream,
+                anchor: EntityAnchor::Frame(frame),
+            });
+            let map = engine.active_tab().record_map().unwrap();
+            let lane = map
+                .lanes
+                .iter()
+                .find(|row| row.layer == SyntaxLayer::Codec)
+                .unwrap();
+            assert_eq!(lane.parts.len(), expected.len(), "{lane:?}");
+            for (part, (kind, range, packet)) in lane.parts.iter().zip(expected) {
+                assert_eq!((part.kind, &part.range), (kind, &range));
+                engine.reduce(AppCommand::SelectTimingField {
+                    frame,
+                    field: part.field,
+                });
+                let tab = engine.active_tab();
+                assert_eq!(tab.inspected_frame(), Some(frame));
+                assert_eq!(tab.inspected_packet(), Some(PacketId(packet)));
+                assert_eq!(tab.record_map().unwrap().cursor, Some(range.start));
+            }
+        }
+
+        // A reassembled NAL is inspected in local coordinates. Its second
+        // fragment must open the later PES, and Back must restore the NAL.
+        let frame = FrameId(1);
+        let unit = engine.active_tab().session.sub_units_of(frame)[0].id;
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor: EntityAnchor::SubUnit(unit),
+        });
+        let before = engine.active_tab().current_position();
+        let map = engine.active_tab().record_map().unwrap();
+        let fragment = map
+            .lanes
+            .iter()
+            .flat_map(|row| &row.parts)
+            .find(|part| part.range == (90..92))
+            .unwrap();
+        engine.reduce(AppCommand::SelectTimingField {
+            frame,
+            field: fragment.field,
+        });
+        assert_eq!(engine.active_tab().inspected_packet(), Some(PacketId(4)));
+        assert_eq!(engine.active_tab().record_map().unwrap().cursor, Some(90));
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), before);
     }
 
     #[test]

@@ -159,8 +159,8 @@ impl SessionBuilder {
         if finalize {
             self.doctor.finish(&config, &mut self.issues);
         }
-        // Annex B has a fixed one-to-one NAL/packet mapping, so retain the
-        // offending slice packet even when an AUD or SEI precedes it.
+        // Keep the offending slice's packet for raw Annex B and MPEG-PS.
+        // In PS the ingester tracks the first PES carrying the slice bytes.
         if !self.format.uses_start_codes() {
             for issue in &mut self.issues[before_frames..] {
                 issue.packet_id = None;

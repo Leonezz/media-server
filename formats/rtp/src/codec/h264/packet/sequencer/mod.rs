@@ -1,4 +1,4 @@
-use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame};
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use super::{AvcParameters, AvcSnapshot, RtpH264Packet};
 use crate::codec::h264::aggregation::{AggregatedPayload, AggregationPacketType};
@@ -201,10 +201,15 @@ impl RtpH264Sequencer {
             return previous;
         };
         self.update_parameters(&item)?;
+        // An interleaved suffix may be released on its own at EOF.
+        // Apply parameter updates, but never turn filler into a picture.
         if item
             .nal_units
             .iter()
-            .all(|n| matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS))
+            .all(|n| match self.packetization_mode {
+                PacketizationMode::Interleaved => !n.header.nal_unit_type.is_vcl(),
+                _ => matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS),
+            })
         {
             return previous;
         }
@@ -408,6 +413,40 @@ impl RtpBufferedSequencer for RtpH264Sequencer {
             .map(|item| RtpBufferItem::Video(RtpBufferVideoItem::H264(item)))
             .collect()
     }
+
+    fn finish(&mut self) -> Vec<RtpBufferItem> {
+        // Keep the existing ready prefix out of the bounded decoder queue
+        // while draining the final reordering window.
+        let mut ready = self.try_dump();
+        if let Some(order) = &mut self.de_interleaving_buffer {
+            let mut rejected = FailureCount::default();
+            for item in order.finish() {
+                // EOF has no error channel. A failed parameter update is
+                // transactional and must not discard later independent AUs.
+                if let Err(error) = self.enqueue_decoder_buffer(item)
+                    && let Some(count) = rejected.record()
+                {
+                    log_failure!(
+                        WARN,
+                        "rtp.h264_finish",
+                        &error,
+                        error.diagnostic_or("rtp.h264_parameter_update"),
+                        "Rejected invalid H.264 parameters at ordered EOF",
+                        count = count
+                    );
+                }
+            }
+            ready.extend(self.try_dump());
+        }
+        // No synthetic marker: an unfinished FU or access unit stays out
+        // of the decoder and cannot be completed by a later input.
+        self.timestamp_grouper = TimestampGrouper::default();
+        self.fragments_buffer = Some(RtpH264FragmentsBuffer::new(
+            DEFAULT_FRAGMENT_BUFFER_CAPACITY,
+        ));
+        self.budget = Default::default();
+        ready
+    }
 }
 
 #[test]
@@ -475,6 +514,165 @@ fn stap_b_advances_don_at_wrap_and_applies_the_marker_only_to_the_last_nal() {
             .as_ref()
             .unwrap()
             .last_delivered(),
-        0
+        Some(0)
     );
+}
+
+#[cfg(test)]
+mod interleaved_tests {
+    use super::*;
+    use crate::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+    use wire_codec::WireEncode;
+
+    // First picture of the x264 48x64 two-slice CAVLC sample, without
+    // Annex B start codes. The same picture is decoded by codec-h264.
+    const SAMPLE: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../codec/h264/tests/fixtures/mbaff-skip-cavlc.264"
+    ));
+
+    fn slices() -> [&'static [u8]; 2] {
+        [&SAMPLE[40..55], &SAMPLE[59..75]]
+    }
+
+    fn sequencer(depth: u64) -> RtpH264Sequencer {
+        RtpH264Sequencer::new(
+            PacketizationMode::Interleaved,
+            RtpH264DeInterleavingParameters {
+                sprop_interleaving_depth: Some(depth),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn header(sequence: u16, timestamp: u32, marker: bool) -> RtpHeader {
+        RtpHeaderBuilder::new(Default::default())
+            .ssrc(1)
+            .timestamp(timestamp)
+            .sequence_number(sequence)
+            .marker(marker)
+            .build()
+    }
+
+    fn stap_b(header: RtpHeader, don: u16, units: &[&[u8]]) -> RtpTrivialPacket {
+        let mut payload = vec![0x79];
+        payload.extend_from_slice(&don.to_be_bytes());
+        for nal in units {
+            payload.extend_from_slice(&u16::try_from(nal.len()).unwrap().to_be_bytes());
+            payload.extend_from_slice(nal);
+        }
+        RtpTrivialPacket::new(header, payload.into())
+    }
+
+    fn picture(batch: &[RtpBufferItem], timestamp: u32, don: u16) -> &RtpH264BufferItem {
+        let [RtpBufferItem::Video(RtpBufferVideoItem::H264(frame))] = batch else {
+            panic!("expected a single H.264 picture, got {batch:?}");
+        };
+        assert_eq!(frame.rtp_header.timestamp, timestamp);
+        assert!(frame.rtp_header.marker && frame.is_idr);
+        assert_eq!(frame.decode_order_number, Some(don));
+        let idrs: Vec<_> = frame
+            .nal_units
+            .iter()
+            .filter(|nal| nal.header.nal_unit_type == NALUType::IDRSlice)
+            .map(|nal| nal.encode_to_vec().unwrap())
+            .collect();
+        assert_eq!(idrs, slices());
+        frame
+    }
+
+    #[test]
+    fn first_stap_b_never_releases_the_marked_slice_before_its_prefix() {
+        for first in [0u16, 10, u16::MAX] {
+            let mut seq = sequencer(1);
+            seq.enqueue(stap_b(header(1, 90, true), first, &slices()))
+                .unwrap();
+            assert!(seq.try_dump().is_empty());
+            let next = first.wrapping_add(2);
+            seq.enqueue(stap_b(header(2, 180, true), next, &slices()))
+                .unwrap();
+            picture(&seq.try_dump(), 90, first);
+            picture(&seq.finish(), 180, next);
+            assert!(seq.finish().is_empty());
+        }
+    }
+
+    #[test]
+    fn ordered_eof_releases_the_marker_on_a_trailing_non_vcl_unit() {
+        let [a, b] = slices();
+        let mut seq = sequencer(0);
+        seq.enqueue(stap_b(
+            header(1, 90, true),
+            10,
+            &[a, b, &[0x0c, 0xff, 0x80]],
+        ))
+        .unwrap();
+        assert!(seq.try_dump().is_empty());
+        let batch = seq.finish();
+        let frame = picture(&batch, 90, 10);
+        assert_eq!(frame.nal_units.len(), 3);
+        assert_eq!(
+            frame.nal_units[2].header.nal_unit_type,
+            NALUType::FillerData
+        );
+        assert!(seq.finish().is_empty());
+    }
+
+    #[test]
+    fn ordered_eof_keeps_ready_and_later_pictures_around_bad_parameters_and_orphan_filler() {
+        let mut seq = sequencer(2);
+        // The ready prefix must not compete with the tail for queue space.
+        seq.buffer_capacity = 1;
+        seq.enqueue(stap_b(header(1, 90, true), 0, &slices()))
+            .unwrap();
+        seq.enqueue(stap_b(header(2, 180, true), 2, &[&[0x67, 0x80]]))
+            .unwrap();
+        seq.enqueue(stap_b(header(3, 270, true), 3, &slices()))
+            .unwrap();
+        // A standalone, non-reference STAP-B containing only filler.
+        seq.enqueue(RtpTrivialPacket::new(
+            header(4, 360, true),
+            (&[0x19, 0, 5, 0, 3, 0x0c, 0xff, 0x80][..]).into(),
+        ))
+        .unwrap();
+        assert_eq!(seq.decoder_buffer.len(), 1);
+        let batch = seq.finish();
+        assert_eq!(batch.len(), 2);
+        picture(&batch[..1], 90, 0);
+        picture(&batch[1..], 270, 3);
+        assert!(seq.finish().is_empty());
+    }
+
+    #[test]
+    fn ordered_eof_applies_parameter_sets_and_drops_unmarked_and_fragmented_tails() {
+        let [a, b] = slices();
+        let mut seq = sequencer(4);
+        seq.enqueue(stap_b(
+            header(1, 90, true),
+            u16::MAX,
+            &[&SAMPLE[4..26], &SAMPLE[30..36], a, b],
+        ))
+        .unwrap();
+        seq.enqueue(stap_b(header(2, 180, false), 3, &[a])).unwrap();
+        // FU-B starts the second slice but no FU-A carrying its end arrives.
+        seq.enqueue(RtpTrivialPacket::new(
+            header(3, 180, false),
+            (&[0x7d, 0x85, 0, 4, 0x20][..]).into(),
+        ))
+        .unwrap();
+        assert!(seq.try_dump().is_empty());
+        let batch = seq.finish();
+        let frame = picture(&batch, 90, u16::MAX);
+        assert!(frame.inband_config().is_some());
+        assert_eq!(frame.nal_units.len(), 4);
+        assert!(seq.finish().is_empty());
+        // A late FU-A cannot complete a discarded fragment.
+        assert!(
+            seq.enqueue(RtpTrivialPacket::new(
+                header(4, 180, true),
+                (&[0x7c, 0x45, 0x88][..]).into(),
+            ))
+            .is_err()
+        );
+    }
 }

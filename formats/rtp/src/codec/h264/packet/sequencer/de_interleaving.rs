@@ -35,7 +35,7 @@ impl From<&RtpH264Fmtp> for RtpH264DeInterleavingParameters {
 pub struct DeInterleavingBuffer {
     parameters: RtpH264DeInterleavingParameters,
     previous: Option<(u16, i64)>,
-    pdon: u16,
+    pdon: Option<u16>,
     by_don: BTreeMap<u16, VecDeque<Buffered>>,
     absolute: BTreeMap<i64, usize>,
     bytes: u64,
@@ -54,7 +54,7 @@ struct Buffered {
 impl DeInterleavingBuffer {
     const MAX_ITEMS: usize = 8192;
     #[cfg(test)]
-    pub(super) fn last_delivered(&self) -> u16 {
+    pub(super) fn last_delivered(&self) -> Option<u16> {
         self.pdon
     }
 
@@ -62,7 +62,7 @@ impl DeInterleavingBuffer {
         Self {
             parameters,
             previous: None,
-            pdon: 0,
+            pdon: None,
             by_don: BTreeMap::new(),
             absolute: BTreeMap::new(),
             bytes: 0,
@@ -80,8 +80,19 @@ impl DeInterleavingBuffer {
             .map(|(&don, _)| don)
     }
 
+    fn first_pending(&self) -> Option<u16> {
+        match self.pdon {
+            Some(last) => self.successor(last),
+            // RFC 6184 §5.5 permits any initial DON. Before the first
+            // delivery, anchor the window at its smallest unwrapped DON.
+            // Treating zero as already delivered puts DON 1 ahead of DON 0
+            // and can release a STAP-B marker before the first slice.
+            None => self.absolute.first_key_value().map(|(&abs, _)| abs as u16),
+        }
+    }
+
     fn next_ready(&self) -> Option<u16> {
-        let first = self.successor(self.pdon)?;
+        let first = self.first_pending()?;
         if self.vcl > self.parameters.sprop_interleaving_depth.unwrap_or(0) {
             return Some(first);
         }
@@ -97,6 +108,18 @@ impl DeInterleavingBuffer {
         let half = 1_u16 << 15;
         let start = n.wrapping_sub(half).wrapping_add(u16::from(n >= half));
         self.successor(start.wrapping_sub(1)).filter(eligible)
+    }
+
+    /// An ordered EOF closes the reordering window, including any
+    /// non-VCL suffix which carries the marker of an earlier picture.
+    pub(super) fn finish(&mut self) -> Vec<RtpH264BufferItem> {
+        let mut tail = Vec::with_capacity(self.count);
+        while let Some(don) = self.first_pending() {
+            tail.push(self.remove(don));
+        }
+        self.previous = None;
+        self.pdon = None;
+        tail
     }
 
     fn remove(&mut self, don: u16) -> RtpH264BufferItem {
@@ -171,7 +194,7 @@ impl GenericSequencer for DeInterleavingBuffer {
             result.push(self.remove(don));
         }
         if let Some(last) = result.last() {
-            self.pdon = last.decode_order_number.expect("checked on enqueue");
+            self.pdon = last.decode_order_number;
         }
         result
     }
@@ -207,7 +230,7 @@ mod tests {
             Err(RtpError::ReorderCapacity)
         ));
         assert_eq!(buffer.try_dump()[0].decode_order_number, Some(u16::MAX));
-        assert_eq!(buffer.pdon, u16::MAX);
+        assert_eq!(buffer.pdon, Some(u16::MAX));
         buffer.enqueue(item(Some(1))).unwrap();
         assert_eq!(buffer.previous, Some((1, 1)));
         assert_eq!(buffer.try_dump()[0].decode_order_number, Some(0));
@@ -242,12 +265,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             [65534, 65535]
         );
-        assert_eq!(buffer.pdon, 65535);
+        assert_eq!(buffer.pdon, Some(65535));
         assert_eq!(buffer.count, 4);
         assert!(buffer.try_dump().is_empty());
         buffer.enqueue(item(3, 0x61)).unwrap();
         assert_eq!(buffer.try_dump().len(), 2);
-        assert_eq!(buffer.pdon, 0);
+        assert_eq!(buffer.pdon, Some(0));
         assert_eq!(buffer.bytes, 6);
     }
 

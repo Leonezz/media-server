@@ -213,11 +213,10 @@ impl crate::SessionQueries for SessionIndex {
             .or_else(|| self.container_configs.ogg.fragments(id))
     }
     fn unit_fragments(&self, unit: &crate::SubUnit) -> Option<&[std::ops::Range<usize>]> {
-        let units = &self.container_configs.mpegps.get(&unit.frame_id)?.units;
-        let offset = unit.id.0.checked_sub(units.first()?.unit.0)?;
-        units
-            .get(offset as usize)
-            .filter(|spec| spec.unit == unit.id)
+        self.container_configs
+            .mpegps
+            .get(&unit.frame_id)?
+            .unit(unit.id)
             .map(|spec| spec.ranges.as_slice())
     }
     fn fragmented(&self, frame: &crate::MediaFrame) -> bool {
