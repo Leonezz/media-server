@@ -223,8 +223,11 @@ pub enum RtpError {
     #[error("invalid VVC NAL unit: {0}")]
     Vvc(#[from] codec_vvc::VvcCodecError),
     #[cfg(feature = "codecs")]
-    #[error("VVC RTP interleaving is unsupported by the in-order binding")]
+    #[error("unsupported or incomplete VVC RTP interleaving policy")]
     VvcInterleavingUnsupported,
+    #[cfg(feature = "codecs")]
+    #[error("VVC RTP needs at least {required} de-packetization bytes, declared {declared}")]
+    VvcDepackBufferTooSmall { required: usize, declared: usize },
     #[cfg(feature = "codecs")]
     #[error("unsupported VVC RTP configuration: {0}")]
     VvcConfiguration(&'static str),
@@ -420,6 +423,10 @@ impl Diagnostic for RtpError {
             Self::Vvc(ref e) => return e.diagnostic(),
             #[cfg(feature = "codecs")]
             Self::VvcInterleavingUnsupported => reason!("rtp.vvc_interleaving_unsupported"),
+            #[cfg(feature = "codecs")]
+            Self::VvcDepackBufferTooSmall { required, declared } => {
+                reason!("rtp.vvc_depack_buffer", required, declared)
+            }
             #[cfg(feature = "codecs")]
             Self::VvcConfiguration(feature) => reason!("rtp.vvc_configuration", feature),
             #[cfg(feature = "codecs")]

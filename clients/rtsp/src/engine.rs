@@ -15,7 +15,8 @@ use client_utils::{
     sink::SequencedMediaFrame,
     tap::{TapDir, TapEvent, TapSequencer, TapSignalingEvent, WireTap},
 };
-use rtp_session::clock::ClockAnchor;
+use rtp_formats::codec::vvc::VvcSendMode;
+use rtp_session::{clock::ClockAnchor, srtp::SrtpProfile};
 use rtsp_formats::{RtspMessage, RtspMessageFramed, consts::methods::RtspMethod};
 use sdp_formats::session::SDPMediaType;
 use tokio_util::{
@@ -26,7 +27,7 @@ use wire_codec::{WireEncode, WireFrame};
 
 use crate::{
     errors::{RtspClientError, RtspClientResult},
-    sdp::{RtspPresentationPlan, RtspPublishTracks, build_announce_presentation_with_srtp},
+    sdp::{RtspPresentationPlan, RtspPublishTracks, build_announce_presentation_with_vvc_mode},
     url::RtspTargetUrl,
 };
 
@@ -92,6 +93,8 @@ pub struct RtspClientEngineConfig {
     pub srtp: RtspSrtpPolicy,
     pub send_options: bool,
     pub rtp_mtu: usize,
+    /// Local ANNOUNCE/RECORD preference. PLAY follows the remote SDP.
+    pub vvc_send_mode: VvcSendMode,
     pub reorder_capacity: usize,
     pub max_gap_wait: Duration,
     pub read_timeout: Duration,
@@ -99,6 +102,13 @@ pub struct RtspClientEngineConfig {
     pub auth: Option<ClientAuth>,
     /// Deterministic base SSRC seed (`track_ssrc = base_ssrc.wrapping_add(track_idx as u32)`).
     pub base_local_ssrc: u32,
+}
+
+impl RtspClientEngineConfig {
+    pub(crate) fn media_mtu(&self, profile: Option<SrtpProfile>) -> usize {
+        self.rtp_mtu
+            .saturating_sub(profile.map_or(0, |p| p.rtp_tag_len()))
+    }
 }
 
 impl Default for RtspClientEngineConfig {
@@ -109,6 +119,7 @@ impl Default for RtspClientEngineConfig {
             srtp: RtspSrtpPolicy::PreferOnTls,
             send_options: true,
             rtp_mtu: DEFAULT_RTP_MTU,
+            vvc_send_mode: VvcSendMode::IN_ORDER,
             reorder_capacity: DEFAULT_INGEST_REORDER_CAP,
             max_gap_wait: DEFAULT_INGEST_MAX_GAP_WAIT,
             read_timeout: Duration::from_secs(20),
@@ -292,7 +303,12 @@ impl RtspClientEngine {
             config.srtp,
             RtspSrtpPolicy::Required | RtspSrtpPolicy::PreferOnTls
         ) && target.is_tls;
-        build_announce_presentation_with_srtp(&target.request_uri, publish_tracks, use_savpf)
+        build_announce_presentation_with_vvc_mode(
+            &target.request_uri,
+            publish_tracks,
+            use_savpf,
+            config.vvc_send_mode,
+        )
     }
 
     /// A player has no presentation until DESCRIBE succeeds.

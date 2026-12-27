@@ -6,6 +6,7 @@ use rtp_adapter::{
     errors::RtpAdapterError,
     sdp::{RtpMediaParameters, RtpTrackSpec},
 };
+use rtp_formats::codec::vvc::VvcSendMode;
 use rtp_session::srtp::SrtpProfile;
 use rtsp_formats::sdp_extension::{control::RtspSDPControl, presentation_sdp};
 use sdp_formats::{
@@ -213,6 +214,21 @@ pub fn build_announce_presentation_with_srtp(
     tracks_spec: &RtspPublishTracks,
     use_savpf: bool,
 ) -> RtspClientResult<RtspPresentationPlan> {
+    build_announce_presentation_with_vvc_mode(
+        base_url,
+        tracks_spec,
+        use_savpf,
+        VvcSendMode::IN_ORDER,
+    )
+}
+
+/// Build the presentation with an explicit H.266 sending policy.
+pub fn build_announce_presentation_with_vvc_mode(
+    base_url: &Url,
+    tracks_spec: &RtspPublishTracks,
+    use_savpf: bool,
+    vvc_send_mode: VvcSendMode,
+) -> RtspClientResult<RtspPresentationPlan> {
     if tracks_spec.is_empty() {
         return Err(RtspClientError::NoSupportedMediaTracks);
     }
@@ -230,10 +246,9 @@ pub fn build_announce_presentation_with_srtp(
             .audio
             .as_ref()
             .map(RtpMediaParameters::from_audio_config),
-        tracks_spec
-            .video
-            .as_ref()
-            .map(RtpMediaParameters::from_video_config),
+        tracks_spec.video.as_ref().map(|config| {
+            RtpMediaParameters::from_video_config_with_vvc_mode(config, vvc_send_mode)
+        }),
     ];
     for (idx, params) in tracks.into_iter().flatten().enumerate() {
         let mut media = params
@@ -655,6 +670,19 @@ mod tests {
         assert_eq!(vp8_plan.tracks.len(), 1);
         assert_eq!(vp8_plan.tracks[0].rtpmap.encoding_name, "VP8");
         assert_eq!(vp8_plan.video_layer_id(0), None);
+        let alternate = build_announce_presentation_with_vvc_mode(
+            &base_url,
+            &vp8_only,
+            false,
+            VvcSendMode::slice_first(512).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            alternate.tracks[0].rtpmap.to_string(),
+            vp8_plan.tracks[0].rtpmap.to_string()
+        );
+        assert!(alternate.tracks[0].fmtp.is_none());
+        assert!(!alternate.sdp_text.contains("sprop-max-don-diff"));
     }
 
     fn audio_source(config: AudioConfig) -> StreamDescription {

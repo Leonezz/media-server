@@ -1,6 +1,7 @@
 //! Drive RTSP framing, the media source and transport readiness on one task.
 use std::{io, net::SocketAddr, time::Instant};
 
+use rtp_formats::codec::vvc::VvcSendMode;
 use rtp_session::clock::ClockAnchor;
 use server_utils::auth::AdmissionService;
 use server_utils::auth::{AuthorizedRequest, DescribeIntent, PublishIntent};
@@ -105,6 +106,7 @@ impl RoleRelease {
 pub struct RtspSession<IO = TcpStream> {
     center: StreamCenterHandle,
     playback: Playback,
+    vvc_send_mode: VvcSendMode,
     reader: ReadHalf<IO>,
     writer: OutboundWriter<WriteHalf<IO>>,
     peer_addr: SocketAddr,
@@ -138,6 +140,7 @@ where
         Self {
             center,
             playback: Playback::default(),
+            vvc_send_mode: VvcSendMode::IN_ORDER,
             reader,
             writer: OutboundWriter::new(writer),
             peer_addr,
@@ -157,6 +160,12 @@ where
 
     pub fn with_playback(mut self, playback: Playback) -> Self {
         self.playback = playback;
+        self
+    }
+
+    /// Apply only to locally generated DESCRIBE and PLAY tracks.
+    pub fn with_vvc_send_mode(mut self, mode: VvcSendMode) -> Self {
+        self.vvc_send_mode = mode;
         self
     }
 

@@ -38,13 +38,21 @@ use crate::{
         RtspClientTimeout, RtspNegotiatedTransport, RtspTransportPreference,
     },
     errors::{RtspClientError, RtspClientResult},
-    sdp::RtspPublishTracks,
+    sdp::{RtspPresentationPlan, RtspPublishTracks},
     url::RtspTargetUrl,
 };
 
 pub(super) trait Media: Send {
     fn tracks(&self) -> Option<&RtspPublishTracks> {
         None
+    }
+
+    fn preflight_publish(
+        &mut self,
+        _plan: &RtspPresentationPlan,
+        _config: &RtspClientEngineConfig,
+    ) -> impl Future<Output = RtspClientResult<()>> + Send {
+        ready(Ok(()))
     }
 
     fn progress(&mut self) -> impl Future<Output = RtspClientResult<MediaProgress>> + Send;
@@ -144,7 +152,7 @@ impl<T: WireTap> RtspClient<T> {
                         Box::pin(Session::connect(
                             &target,
                             &self.config,
-                            media.tracks(),
+                            &mut media,
                             &mut self.tap,
                         )),
                     )
@@ -189,12 +197,16 @@ impl Session<TransportStream> {
     async fn connect<T: WireTap>(
         target: &RtspTargetUrl,
         config: &RtspClientConfig,
-        tracks: Option<&RtspPublishTracks>,
+        media: &mut impl Media,
         tap: &mut T,
     ) -> RtspClientResult<Self> {
-        let publish_plan = tracks
+        let publish_plan = media
+            .tracks()
             .map(|tracks| RtspClientEngine::prepare_publish(target, tracks, &config.engine))
             .transpose()?;
+        if let Some(plan) = &publish_plan {
+            media.preflight_publish(plan, &config.engine).await?;
+        }
         let ConnectedStream {
             stream: tcp,
             local_addr,

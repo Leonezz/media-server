@@ -34,7 +34,7 @@ use media::RtspTrackState;
 use setup::InterleavedChannels;
 pub use setup::{
     MulticastSetupParams, RtspSetupCommit, RtspSetupPlan, StagedSetup, build_describe_sdp,
-    build_describe_sdp_with_options,
+    build_describe_sdp_with_options, build_describe_sdp_with_vvc_mode,
 };
 
 pub(crate) const SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);

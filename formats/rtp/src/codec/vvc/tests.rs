@@ -300,7 +300,7 @@ fn packetizes_mtu_exactly_with_csrc_extension_wrap_and_marker() {
         .extension(ext)
         .build();
     let units = [nal(AUD), nal(EOS), filler(35), nal(IDR)];
-    let tx = VvcPacketizer::try_new(IN_ORDER).unwrap();
+    let mut tx = VvcPacketizer::try_new(IN_ORDER).unwrap();
     let mut rx = VvcDepacketizer::try_new(IN_ORDER).unwrap();
     let mtu = h.encoded_len() + 11;
     let packets = tx.packetize(&h, mtu, &units).unwrap();
@@ -338,8 +338,167 @@ fn packetizes_mtu_exactly_with_csrc_extension_wrap_and_marker() {
 }
 
 #[test]
+fn slice_first_fu_has_one_donl_and_marks_the_later_prefix() {
+    // RFC 9328 Figures 9 and 10. At six payload bytes the first FU has
+    // room for one byte, the next for three. P belongs to the last FU,
+    // while M belongs to the AUD that follows the slice in transmission.
+    let h = RtpHeaderBuilder::new(96.try_into().unwrap())
+        .sequence_number(u16::MAX)
+        .timestamp(42)
+        .ssrc(7)
+        .csrc(19)
+        .unwrap()
+        .extension(RtpHeaderExtension::try_new(0x4321, Bytes::from_static(&[1, 2, 3, 4])).unwrap())
+        .build();
+    let units = [nal(AUD), nal(&[0, 0x39, 0xc1, 0xa6, 0x60, 0x12, 0x80])];
+    let mut tx = VvcPacketizer::new(VvcSendMode::slice_first(16).unwrap(), u16::MAX);
+    let mtu = h.encoded_len() + 6;
+    assert!(matches!(
+        tx.packetize(&h, mtu - 1, &units),
+        Err(RtpError::MTUTooSmall(_))
+    ));
+    let packets = tx.packetize(&h, mtu, &units).unwrap();
+    let expected: &[&[u8]] = &[
+        &[0, 0xe9, 0x87, 0, 0, 0xc1],
+        &[0, 0xe9, 0x07, 0xa6, 0x60, 0x12],
+        &[0, 0xe9, 0x67, 0x80],
+        &[0, 0xa1, 0xff, 0xff, 0x98],
+    ];
+    assert_eq!(packets.len(), expected.len());
+    for (i, (packet, &raw)) in packets.iter().zip(expected).enumerate() {
+        assert_eq!(packet.payload, raw);
+        assert!(packet.encoded_len() <= mtu);
+        assert_eq!(
+            packet.header.sequence_number,
+            u16::MAX.wrapping_add(i as u16)
+        );
+        assert_eq!(packet.header.timestamp, 42);
+        assert_eq!(packet.header.csrcs(), &[19]);
+        assert_eq!(packet.header.extension(), h.extension());
+        assert_eq!(packet.header.marker, i == 3);
+    }
+    // Number NALs, never RTP packets. A later AU may consist of a bare slice.
+    let [next]: [_; 1] = tx
+        .packetize(&h, mtu + 1, &[nal(IDR)])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(next.payload, &[0, 0x39, 0, 1, 0xc1, 0xa6, 0x60][..]);
+    assert!(next.header.marker);
+}
+
+#[test]
+fn slice_first_aggregates_only_consecutive_dons_at_the_exact_mtu() {
+    // Independently specified header/size/data bytes for an AP, a slice
+    // and its preceding prefix. The AP crosses DON 65535 -> 0 implicitly.
+    let units = [
+        nal(AUD),
+        nal(&[0, 0xb9, 42, 1, 7, 0x80]),
+        nal(&[0, 0xb9, 42, 1, 8, 0x80]),
+        nal(IDR),
+    ];
+    let h = header();
+    let mtu = h.encoded_len() + 17;
+    let mode = VvcSendMode::slice_first(11).unwrap();
+    let packets = VvcPacketizer::new(mode, u16::MAX)
+        .packetize(&h, mtu, &units)
+        .unwrap();
+    assert_eq!(packets.len(), 3);
+    assert_eq!(
+        packets[0].payload,
+        &[
+            0, 0xe1, 0xff, 0xff, 0, 3, 0, 0xa1, 0x98, 0, 6, 0, 0xb9, 42, 1, 7, 0x80
+        ][..]
+    );
+    assert_eq!(packets[0].encoded_len(), mtu);
+    assert_eq!(packets[1].payload, &[0, 0x39, 0, 2, 0xc1, 0xa6, 0x60][..]);
+    assert_eq!(packets[2].payload, &[0, 0xb9, 0, 1, 42, 1, 8, 0x80][..]);
+    assert_eq!(
+        packets.iter().map(|p| p.header.marker).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    let singles = VvcPacketizer::new(mode, u16::MAX)
+        .packetize(&h, mtu - 1, &units)
+        .unwrap();
+    assert_eq!(singles.len(), 4);
+    assert_eq!(singles[0].payload, &[0, 0xa1, 0xff, 0xff, 0x98][..]);
+    assert_eq!(singles[1].payload, &[0, 0xb9, 0, 0, 42, 1, 7, 0x80][..]);
+}
+
+#[test]
+fn slice_first_rejects_unrealizable_declarations_and_keeps_the_don_on_error() {
+    let mut h = header();
+    let mode = VvcSendMode::slice_first(8).unwrap();
+    let mut tx = VvcPacketizer::new(mode, 100);
+    for nals in [vec![nal(IDR)], vec![nal(AUD)]] {
+        assert!(matches!(
+            tx.packetize(&h, 1200, &nals),
+            Err(RtpError::VvcConfiguration(_))
+        ));
+    }
+    let pair = [nal(AUD), nal(IDR)];
+    assert!(matches!(
+        tx.packetize(&h, 1200, &[nal(AUD), nal(IDR), nal(IDR)]),
+        Err(RtpError::VvcDepackBufferTooSmall {
+            required: 10,
+            declared: 8
+        })
+    ));
+    let packets = tx.packetize(&h, 1200, &pair).unwrap();
+    assert_eq!(packets[0].payload[2..4], [0, 101]);
+    assert_eq!(packets[1].payload[2..4], [0, 100]);
+    // The receiver still holds the five-byte slice, not the three-byte
+    // AUD that was sent last. Two five-byte NALs exceed the declaration.
+    assert!(matches!(
+        tx.packetize(&h, 1200, &[nal(IDR)]),
+        Err(RtpError::VvcDepackBufferTooSmall {
+            required: 10,
+            declared: 8
+        })
+    ));
+    let next = tx.packetize(&h, 1200, &[nal(&[0, 1, 0x40])]).unwrap();
+    assert_eq!(next[0].payload[2..4], [0, 102]);
+    h.ssrc += 1;
+    assert!(tx.packetize(&h, 1200, &[nal(IDR)]).is_err());
+    let reset = tx.packetize(&h, 1200, &pair).unwrap();
+    assert_eq!(reset[0].payload, packets[0].payload);
+    h.set_payload_type(97.try_into().unwrap());
+    assert!(tx.packetize(&h, 1200, &[nal(IDR)]).is_err());
+}
+
+#[test]
+fn slice_first_mode_round_trips_only_supported_sender_declarations() {
+    for bytes in [0, 1, 3, ReassemblyBudget::MAX_BYTES as u32 + 1, u32::MAX] {
+        assert!(VvcSendMode::slice_first(bytes).is_err());
+    }
+    let pictures = vtm_pictures();
+    let config = pictures[0].config();
+    assert!(RtpVvcFmtp::from_config(config, VvcSendMode::slice_first(114).unwrap()).is_err());
+    for bytes in [171, ReassemblyBudget::MAX_BYTES as u32] {
+        let mode = VvcSendMode::slice_first(bytes).unwrap();
+        let params = RtpVvcFmtp::from_config(config, mode).unwrap();
+        assert_eq!(params.sprop_max_don_diff, Some(1));
+        assert_eq!(params.sprop_depack_buf_bytes, Some(bytes));
+        let parsed: RtpVvcFmtp = params.to_string().parse().unwrap();
+        assert_eq!(
+            VvcSendMode::from_interleaving(parsed.interleaving().unwrap()).unwrap(),
+            mode
+        );
+    }
+    assert_eq!(VvcSendMode::default(), VvcSendMode::IN_ORDER);
+    assert_eq!(
+        RtpVvcFmtp::try_from(config).unwrap().sprop_max_don_diff,
+        Some(0)
+    );
+    assert!(matches!(
+        VvcSendMode::from_interleaving(Some(limits(2, 512))),
+        Err(RtpError::VvcInterleavingUnsupported)
+    ));
+}
+
+#[test]
 fn picture_end_is_not_marker_and_loss_rejects_the_suffix() {
-    let tx = VvcPacketizer::try_new(IN_ORDER).unwrap();
+    let mut tx = VvcPacketizer::try_new(IN_ORDER).unwrap();
     let mut rx = VvcDepacketizer::try_new(IN_ORDER).unwrap();
     let units = [nal(IDR), nal(EOS)];
     let h = header();
@@ -371,7 +530,7 @@ fn picture_end_is_not_marker_and_loss_rejects_the_suffix() {
 
 #[test]
 fn fragmented_nals_cannot_cross_boundaries_or_budget() {
-    let tx = VvcPacketizer::try_new(IN_ORDER).unwrap();
+    let mut tx = VvcPacketizer::try_new(IN_ORDER).unwrap();
     let h = header();
     let packets = tx
         .packetize(&h, h.encoded_len() + 4, &[nal(IDR), nal(AUD)])
@@ -836,6 +995,56 @@ fn vtm_pictures() -> Vec<codec_vvc::VvcAccessUnit<()>> {
 }
 
 #[test]
+fn slice_first_vtm_restores_every_nal_across_fragment_and_ap_thresholds() {
+    let pictures = vtm_pictures();
+    let mode = VvcSendMode::slice_first(171).unwrap();
+    // Cover every size from one start-FU byte through a complete prefix
+    // AP, then a jumbo packet. Both DONL and sequence numbers wrap.
+    for capacity in (6..=192).chain([1400]) {
+        let mut h = header();
+        h.sequence_number = u16::MAX - 2;
+        let mtu = h.encoded_len() + capacity;
+        let mut tx = VvcPacketizer::new(mode, u16::MAX - 4);
+        let mut rx = RtpVvcSequencer::new(None, Some(limits(1, 171)));
+        let mut decoded = Vec::new();
+        for (index, picture) in pictures.iter().enumerate() {
+            h.timestamp = 3_000 * index as u32;
+            let packets = tx.packetize(&h, mtu, &picture.clone().into_nals()).unwrap();
+            let count = packets.len();
+            for (i, packet) in packets.into_iter().enumerate() {
+                assert_eq!(packet.header.sequence_number, h.sequence_number);
+                h.sequence_number = h.sequence_number.wrapping_add(1);
+                assert_eq!(packet.header.marker, i + 1 == count);
+                let wire = packet.encode_to_bytes().unwrap();
+                assert!(wire.len() <= mtu);
+                rx.enqueue(RtpTrivialPacket::decode_exact(wire).unwrap())
+                    .unwrap();
+                decoded.extend(rx.try_dump());
+                assert!(
+                    rx.take_rejections().is_empty(),
+                    "payload capacity {capacity}"
+                );
+            }
+            assert_eq!(decoded.len(), index);
+        }
+        decoded.extend(rx.finish());
+        assert!(rx.take_rejections().is_empty());
+        assert_eq!(decoded.len(), pictures.len());
+        for (i, item) in decoded.into_iter().enumerate() {
+            let RtpBufferItem::Video(RtpBufferVideoItem::Vvc(item)) = item else {
+                panic!("unexpected VVC sequence output");
+            };
+            assert_eq!(item.rtp_header.timestamp, 3_000 * i as u32);
+            assert_eq!(
+                item.unit.as_ref(),
+                &pictures[i],
+                "payload capacity {capacity}"
+            );
+        }
+    }
+}
+
+#[test]
 fn every_interleaving_of_three_vtm_picture_prefixes_and_suffixes_restores_decode_order() {
     use itertools::Itertools;
 
@@ -1221,7 +1430,7 @@ fn lost_prefix_across_a_marker_requires_a_self_contained_refresh() {
     let first = pictures.remove(0);
     let mut second = pictures.remove(0).into_nals();
     assert_eq!(second.remove(0).header().nal_unit_type, VvcNaluType::AudNut);
-    let tx = VvcPacketizer::default();
+    let mut tx = VvcPacketizer::default();
     let mut rx = RtpVvcSequencer::new_passthru(None);
     let mut h = header();
     h.sequence_number = 1;
@@ -1324,7 +1533,7 @@ fn gap_recovery_accepts_sdp_sets_but_requires_fresh_inband_aps() {
 #[test]
 fn rejected_au_preserves_suffix_slots_and_end_of_sequence() {
     let [first, second] = vtm_with_suffix_aps(false);
-    let tx = VvcPacketizer::default();
+    let mut tx = VvcPacketizer::default();
     for eos in [false, true] {
         let mut rx = RtpVvcSequencer::new_passthru(None);
         let mut h = header();
@@ -1379,7 +1588,7 @@ fn runtime_rejects_ambiguous_au_and_recovers_without_a_partial_configuration() {
     assert_eq!(tx.rtp_header().sequence_number, h.sequence_number);
     assert!(tx.build().unwrap().is_empty());
 
-    let tx = VvcPacketizer::default();
+    let mut tx = VvcPacketizer::default();
     let mut rx = RtpVvcSequencer::new_passthru(None);
     let units = picture.into_nals();
     let mut mixed = units.clone();
@@ -1507,7 +1716,7 @@ fn inband_sps_cannot_widen_the_negotiated_operating_point() {
     bytes[3] = 67;
     *sps = VvcNalUnit::try_new(sps.header(), bytes.into()).unwrap();
     let raised = codec_vvc::VvcAccessUnit::try_new(None, nals.clone()).unwrap();
-    let tx = VvcPacketizer::default();
+    let mut tx = VvcPacketizer::default();
     let mut packets = tx.packetize(&header(), 1200, &nals).unwrap();
     assert_eq!(packets.len(), 1);
     let altered = packets.pop().unwrap();

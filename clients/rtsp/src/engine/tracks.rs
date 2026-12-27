@@ -623,10 +623,7 @@ impl RtspClientEngine {
             (None, None)
         };
 
-        let mtu = match srtp_profile {
-            Some(p) => self.config.rtp_mtu.saturating_sub(p.rtp_tag_len()),
-            None => self.config.rtp_mtu,
-        };
+        let mtu = self.config.media_mtu(srtp_profile);
         let pipeline = match self.role {
             DialogRole::Play => {
                 let mut ingest = RtpIngestTrackEngine::from_sdp(

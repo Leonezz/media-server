@@ -12,7 +12,9 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
 use bytes::{Buf, Bytes};
-use codec_vvc::{VvcGeneralConstraints, VvcNalUnit, VvcNaluType, VvcProfileTierLevel};
+use codec_vvc::{
+    VvcConfig, VvcGeneralConstraints, VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcProfileTierLevel,
+};
 use wire_codec::{
     BitRead, ByteCursor, ByteReader, DelimitedFields, FieldSpec, StructSchema, TextCursor,
     TextFieldError, TextInspect, WireCodecError, WireDecode, WireEncode, WireInspect, WireSchema,
@@ -35,6 +37,18 @@ const MAX_DON_DIFF: u16 = 32_767;
 // Bound decoded parameter data before allocating Base64 output or NAL tables.
 const MAX_FMTP_BYTES: usize = 1 << 20;
 
+pub(super) fn parameter_sets(config: &VvcConfig) -> impl Iterator<Item = &VvcNalUnit> {
+    config
+        .vps()
+        .into_iter()
+        .chain([config.sps(), config.pps()])
+        .chain(config.aps())
+}
+
+pub(super) fn prefix_sets(config: &VvcConfig) -> impl Iterator<Item = &VvcNalUnit> {
+    parameter_sets(config).filter(|set| set.header().nal_unit_type != VvcNaluType::SuffixApsNut)
+}
+
 /// Checked receiver limits for RFC 9328 §§6–7. The mode bit alone cannot
 /// configure a de-packetizer. The sender must also specify both limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +64,67 @@ impl VvcInterleaving {
 
     pub fn depack_buf_bytes(self) -> usize {
         self.depack_buf_bytes.get() as usize
+    }
+}
+
+/// A local RFC 9328 sending policy. The default uses decoding order and
+/// omits DONL. A receiver can support more policies than this sender.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VvcSendMode(Option<NonZeroU32>);
+
+impl VvcSendMode {
+    pub const IN_ORDER: Self = Self(None);
+    // The first slice crosses exactly one adjacent prefix NAL.
+    const SLICE_FIRST_DIFF: u16 = 1;
+
+    /// Start the first slice (including its entire FU train) one NAL early.
+    /// Its preceding prefix travels separately. Earlier parameter sets and
+    /// later NALs remain eligible for aggregation in decoding order.
+    pub fn slice_first(depack_buf_bytes: u32) -> RtpResult<Self> {
+        // At least the adjacent pair must fit in the receiver's buffer.
+        let min = 2 * VvcNaluHeader::LEN;
+        if !(min..=ReassemblyBudget::MAX_BYTES).contains(&(depack_buf_bytes as usize)) {
+            return Err(RtpError::payload_field(
+                RtpVvcFmtp::F.sprop_depack_buf_bytes.descriptor().name,
+                depack_buf_bytes as usize,
+                min,
+                ReassemblyBudget::MAX_BYTES,
+            ));
+        }
+        Ok(Self(NonZeroU32::new(depack_buf_bytes)))
+    }
+
+    /// Resolve local packetization from the exact declaration used for SDP.
+    pub fn from_interleaving(limits: Option<VvcInterleaving>) -> RtpResult<Self> {
+        match limits {
+            None => Ok(Self::IN_ORDER),
+            Some(limits) if limits.max_don_diff() == Self::SLICE_FIRST_DIFF => {
+                Self::slice_first(limits.depack_buf_bytes.get())
+            }
+            Some(_) => Err(RtpError::VvcInterleavingUnsupported),
+        }
+    }
+
+    pub fn depack_buf_bytes(self) -> Option<usize> {
+        self.0.map(|bytes| bytes.get() as usize)
+    }
+
+    pub(super) fn check_config(self, config: &VvcConfig) -> RtpResult<()> {
+        if let Some(capacity) = self.depack_buf_bytes() {
+            // The first AU sends at least SPS, PPS and the slice. At each
+            // insertion after the first, §6 retains the greatest-DON NAL.
+            // Any of these mandatory sets must fit with at least one header.
+            for set in prefix_sets(config) {
+                let required = set.encoded_len().saturating_add(VvcNaluHeader::LEN);
+                if required > capacity {
+                    return Err(RtpError::VvcDepackBufferTooSmall {
+                        required,
+                        declared: capacity,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -564,6 +639,14 @@ impl TryFrom<&codec_vvc::VvcConfig> for RtpVvcFmtp {
     type Error = RtpError;
 
     fn try_from(config: &codec_vvc::VvcConfig) -> RtpResult<Self> {
+        Self::from_config(config, VvcSendMode::IN_ORDER)
+    }
+}
+
+impl RtpVvcFmtp {
+    /// Derive both the operating point and the sender's order declaration.
+    pub fn from_config(config: &codec_vvc::VvcConfig, mode: VvcSendMode) -> RtpResult<Self> {
+        mode.check_config(config)?;
         let ptl = profile(config)?;
         if ptl.ptl_multilayer_enabled_flag {
             return Err(RtpError::VvcConfiguration("multilayer profile"));
@@ -578,8 +661,12 @@ impl TryFrom<&codec_vvc::VvcConfig> for RtpVvcFmtp {
             sprop_vps: config.vps().cloned().into_iter().collect(),
             sprop_sps: vec![config.sps().clone()],
             sprop_pps: vec![config.pps().clone()],
-            // Our packetizer always transmits NAL units in decoding order.
-            sprop_max_don_diff: Some(0),
+            sprop_max_don_diff: Some(if mode.0.is_some() {
+                VvcSendMode::SLICE_FIRST_DIFF
+            } else {
+                0
+            }),
+            sprop_depack_buf_bytes: mode.0.map(NonZeroU32::get),
             ..Self::default()
         };
         // APS are not SDP parameters in RFC 9328. The packetizer places
@@ -591,9 +678,7 @@ impl TryFrom<&codec_vvc::VvcConfig> for RtpVvcFmtp {
         }
         Ok(params)
     }
-}
 
-impl RtpVvcFmtp {
     /// Bind when receiver capabilities are meaningful. This implementation
     /// does not negotiate a receiver-selected layer, level or rate.
     pub fn to_video_config(&self) -> RtpResult<Option<codec_vvc::VvcConfig>> {

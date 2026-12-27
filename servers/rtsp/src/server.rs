@@ -1,4 +1,5 @@
 use observability::ObservabilityHub;
+use rtp_formats::codec::vvc::VvcSendMode;
 use server_utils::{
     auth::AdmissionService, playback::Playback, tcp::serve_tcp, tls::ServerTlsAcceptor,
 };
@@ -42,6 +43,7 @@ pub struct RtspServer {
     obs_hub: ObservabilityHub,
     auth: AdmissionService,
     playback: Playback,
+    vvc_send_mode: VvcSendMode,
     tls: Option<ServerTlsAcceptor>,
     multicast: Option<RtspMulticastConfig>,
 }
@@ -58,6 +60,7 @@ impl RtspServer {
             obs_hub: ObservabilityHub::noop(),
             auth,
             playback: Playback::default(),
+            vvc_send_mode: VvcSendMode::IN_ORDER,
             tls: None,
             multicast: None,
         }
@@ -65,6 +68,12 @@ impl RtspServer {
 
     pub fn with_playback(mut self, playback: Playback) -> Self {
         self.playback = playback;
+        self
+    }
+
+    /// Select the H.266 playback policy independently of incoming publishers.
+    pub fn with_vvc_send_mode(mut self, mode: VvcSendMode) -> Self {
+        self.vvc_send_mode = mode;
         self
     }
 
@@ -107,6 +116,7 @@ impl RtspServer {
             let center = self.center.clone();
             let auth = self.auth.clone();
             let playback = self.playback.clone();
+            let vvc_send_mode = self.vvc_send_mode;
             let obs_hub = self.obs_hub.clone();
             let tls = tls.clone();
             let tls_failures = tls_failures.clone();
@@ -118,6 +128,7 @@ impl RtspServer {
                             let session_obs = RtspSessionObs::register(&obs_hub, addr);
                             let session = RtspSession::new(center, tls_stream, addr, auth)
                                 .with_playback(playback)
+                                .with_vvc_send_mode(vvc_send_mode)
                                 .with_tls_control()
                                 .with_observability(session_obs);
                             serve_session(session, shutdown).await;
@@ -144,6 +155,7 @@ impl RtspServer {
                         let session_obs = RtspSessionObs::register(&obs_hub, addr);
                         let mut session = RtspSession::new(center, tcp_stream, addr, auth)
                             .with_playback(playback)
+                            .with_vvc_send_mode(vvc_send_mode)
                             .with_observability(session_obs);
                         if let Some(ref registry) = multicast_registry {
                             session = session.with_multicast(registry.clone());

@@ -17,7 +17,7 @@ use rtp_adapter::{
     sdp::{RtpMediaParameters, RtpTrackSpec},
 };
 use rtp_formats::{
-    codec::vvc::{RtpVvcFmtp, VvcDonMode, VvcRtpPacket, VvcRtpPayload},
+    codec::vvc::{RtpVvcFmtp, VvcDonMode, VvcRtpPacket, VvcRtpPayload, VvcSendMode},
     errors::RtpError,
     packet::RtpTrivialPacket,
 };
@@ -60,7 +60,13 @@ fn picture(au: &VvcAccessUnit, pts_ns: u64) -> MediaFrame {
     }
 }
 
-fn check_wire(tap: &MemoryTap, dir: TapDir, cfg: &VvcConfig, expected_packets: u64) {
+fn check_wire(
+    tap: &MemoryTap,
+    dir: TapDir,
+    cfg: &VvcConfig,
+    expected_packets: u64,
+    mode: VvcSendMode,
+) {
     let events = tap.snapshot();
     let sdp_kind = if dir == TapDir::Tx {
         "announce"
@@ -89,9 +95,12 @@ fn check_wire(tap: &MemoryTap, dir: TapDir, cfg: &VvcConfig, expected_packets: u
     let fmtp = track.fmtp.unwrap();
     assert_eq!(fmtp.fmt, track.map.payload_type);
     let params = fmtp.params.parse::<RtpVvcFmtp>().unwrap();
-    assert_eq!(params.don_mode(), VvcDonMode::InOrder);
-    assert_eq!(params.sprop_max_don_diff, Some(0));
-    assert_eq!(params.sprop_depack_buf_bytes.unwrap_or_default(), 0);
+    let interleaved = mode != VvcSendMode::IN_ORDER;
+    assert_eq!(params.sprop_max_don_diff, Some(u16::from(interleaved)));
+    assert_eq!(
+        params.sprop_depack_buf_bytes.map(|n| n as usize),
+        mode.depack_buf_bytes()
+    );
     let signalled = params.to_video_config().unwrap().unwrap();
     assert_eq!(signalled.vps(), cfg.vps());
     assert_eq!(signalled.sps(), cfg.sps());
@@ -103,6 +112,7 @@ fn check_wire(tap: &MemoryTap, dir: TapDir, cfg: &VvcConfig, expected_packets: u
     let mut packets = 0;
     let mut key_units = Vec::new();
     let mut fragmented_slice = false;
+    let mut dons = Vec::new();
     for (_, ev) in &events {
         let TapEvent::TransportUnit {
             id,
@@ -132,10 +142,20 @@ fn check_wire(tap: &MemoryTap, dir: TapDir, cfg: &VvcConfig, expected_packets: u
         if au == 0 {
             key_units.push(*id);
         }
+        let item = VvcRtpPacket::decode_with_exact(packet.payload, params.don_mode()).unwrap();
+        if interleaved {
+            let count = match &item.payload {
+                VvcRtpPayload::Aggregation(nals) => nals.len(),
+                VvcRtpPayload::Fragment(fu) if !fu.start => 0,
+                _ => 1,
+            };
+            assert_eq!(item.donl.is_some(), count != 0);
+            for i in 0..count {
+                dons.push(item.donl.unwrap().wrapping_add(i as u16));
+            }
+        }
         if dir == TapDir::Tx {
             assert!(payload.len() <= PUBLISH_MTU);
-            let item =
-                VvcRtpPacket::decode_with_exact(packet.payload, VvcDonMode::InOrder).unwrap();
             fragmented_slice |= matches!(
                 item.payload,
                 VvcRtpPayload::Fragment(fu) if fu.fu_type.is_vcl() && !fu.start && !fu.end
@@ -145,6 +165,19 @@ fn check_wire(tap: &MemoryTap, dir: TapDir, cfg: &VvcConfig, expected_packets: u
     }
     assert_eq!(au, 3);
     assert_eq!(packets, expected_packets);
+    if interleaved {
+        // Independently derived from VTM's 7, 3 and 3 NAL units. The
+        // first slice crosses just the preceding APS (IDR) or AUD (P).
+        let origin = dons[0];
+        assert_eq!(
+            dons.iter()
+                .map(|don| don.wrapping_sub(origin))
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3, 5, 4, 6, 8, 7, 9, 11, 10, 12]
+        );
+    } else {
+        assert_eq!(params.don_mode(), VvcDonMode::InOrder);
+    }
     if dir == TapDir::Tx {
         assert!(fragmented_slice);
     }
@@ -155,7 +188,7 @@ fn check_wire(tap: &MemoryTap, dir: TapDir, cfg: &VvcConfig, expected_packets: u
     )));
 }
 
-async fn vtm_round_trip(transport: RtspTransportPreference) {
+fn vtm_pictures() -> (VvcAnnexB, Vec<VvcAccessUnit>) {
     let source = VvcAnnexB::decode_exact(Bytes::from_static(VTM)).unwrap();
     let mut assembler = VvcAccessUnitAssembler::default();
     let mut pictures = Vec::new();
@@ -170,10 +203,19 @@ async fn vtm_round_trip(transport: RtspTransportPreference) {
             .collect::<Vec<_>>(),
         [7, 3, 3]
     );
+    (source, pictures)
+}
+
+async fn vtm_round_trip(
+    transport: RtspTransportPreference,
+    publish: VvcSendMode,
+    play: VvcSendMode,
+) {
+    let (source, pictures) = vtm_pictures();
     let cfg = pictures[0].config();
     assert_eq!(cfg.aps().len(), 2);
 
-    let env = TestRtspEnv::start().await;
+    let env = TestRtspEnv::start_with_options(None, play).await;
     let id = StreamIdentifier::new("live".into(), "vtm".into()).unwrap();
     let url = format!("rtsp://{}/live/vtm", env.addr);
     let publishing = MemoryTap::new();
@@ -182,6 +224,7 @@ async fn vtm_round_trip(transport: RtspTransportPreference) {
         engine: RtspClientEngineConfig {
             transport,
             rtp_mtu: PUBLISH_MTU,
+            vvc_send_mode: publish,
             ..Default::default()
         },
         ..Default::default()
@@ -199,6 +242,10 @@ async fn vtm_round_trip(transport: RtspTransportPreference) {
         .unwrap();
     }
     tx.send(picture(&pictures[0], 0)).await.unwrap();
+    if publish != VvcSendMode::IN_ORDER {
+        // Section 6 keeps the greatest DON until the next NAL or BYE.
+        tx.send(picture(&pictures[1], 33_333_333)).await.unwrap();
+    }
     env.wait_for("vtm", |d| d.video_config.is_some()).await;
     let description = env.sc_tx.describe(&id).await.unwrap();
     // RTSP registers on the first SETUP, before any later tracks are known.
@@ -221,8 +268,13 @@ async fn vtm_round_trip(transport: RtspTransportPreference) {
     .with_tap(playing.clone());
     let (mut rx, play_task) = start_player(&format!("{url}?replayGops=1"), player, None);
     env.wait_for("vtm", subscribed).await;
-    tx.send(picture(&pictures[1], 33_333_333)).await.unwrap();
+    if publish == VvcSendMode::IN_ORDER {
+        tx.send(picture(&pictures[1], 33_333_333)).await.unwrap();
+    }
     tx.send(picture(&pictures[2], 66_666_667)).await.unwrap();
+    let mut tx = Some(tx);
+    let delayed =
+        usize::from(publish != VvcSendMode::IN_ORDER) + usize::from(play != VvcSendMode::IN_ORDER);
     tokio::time::timeout(Duration::from_secs(4), async {
         let header = rx.next().await.expect("missing VVC configuration").frame;
         let MediaFrame::VideoConfig { config, .. } = header else {
@@ -231,6 +283,10 @@ async fn vtm_round_trip(transport: RtspTransportPreference) {
         assert!(matches!(config.as_ref(), VideoConfig::Vvc(c) if c.as_ref() == cfg));
         let mut records = source.units().iter();
         for (i, expected) in pictures.iter().enumerate() {
+            if pictures.len() - i == delayed {
+                // Let the publisher send BYE and the server finish PLAY.
+                drop(tx.take());
+            }
             let frame = rx.next().await.expect("missing VVC picture").frame;
             assert_eq!(frame.video_codec_id(), Some(VideoCodecCommon::VVC));
             assert_eq!(frame.is_video_key_frame(), i == 0);
@@ -276,18 +332,95 @@ async fn vtm_round_trip(transport: RtspTransportPreference) {
             )
         ));
     }
-    check_wire(&publishing, TapDir::Tx, cfg, sent.rtp_packets_sent);
-    check_wire(&playing, TapDir::Rx, cfg, received.rtp_packets_received);
+    check_wire(&publishing, TapDir::Tx, cfg, sent.rtp_packets_sent, publish);
+    check_wire(
+        &playing,
+        TapDir::Rx,
+        cfg,
+        received.rtp_packets_received,
+        play,
+    );
 }
 
 #[tokio::test]
 async fn vtm_publish_replay_and_live_over_interleaved_tcp() {
-    vtm_round_trip(RtspTransportPreference::TcpInterleaved).await;
+    vtm_round_trip(
+        RtspTransportPreference::TcpInterleaved,
+        VvcSendMode::IN_ORDER,
+        VvcSendMode::IN_ORDER,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn vtm_publish_replay_and_live_over_unicast_udp() {
-    vtm_round_trip(RtspTransportPreference::UdpUnicast).await;
+    vtm_round_trip(
+        RtspTransportPreference::UdpUnicast,
+        VvcSendMode::IN_ORDER,
+        VvcSendMode::IN_ORDER,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn vtm_announce_and_describe_choose_interleaving_independently() {
+    let mode = VvcSendMode::slice_first(171).unwrap();
+    let tcp = RtspTransportPreference::TcpInterleaved;
+    vtm_round_trip(tcp, mode, VvcSendMode::IN_ORDER).await;
+    vtm_round_trip(tcp, VvcSendMode::IN_ORDER, mode).await;
+    vtm_round_trip(tcp, mode, mode).await;
+}
+
+#[tokio::test]
+async fn slice_first_rejects_bad_config_or_first_picture_before_dial() {
+    let (_, pictures) = vtm_pictures();
+    let key = &pictures[0];
+    let url = "rtsp://127.0.0.1:1/live/vtm";
+    let tracks = RtspPublishTracks::new(Some(key.config().clone().into()), None);
+    for (capacity, explicit, send_frame) in [
+        (114, true, false), // Even the SPS and one NAL header cannot fit.
+        (170, true, true),  // The last slice and suffix need 171 bytes.
+        (170, false, true),
+        (171, true, false), // No first AU, even though the config fits.
+    ] {
+        let tap = MemoryTap::new();
+        let client = RtspClient::new(RtspClientConfig {
+            engine: RtspClientEngineConfig {
+                vvc_send_mode: VvcSendMode::slice_first(capacity).unwrap(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .with_tap(tap.clone());
+        let (tx, mut rx) = mpsc::channel(1);
+        if send_frame {
+            tx.send(picture(key, 0)).await.unwrap();
+        }
+        drop(tx);
+        let error = if explicit {
+            client
+                .push_with_tracks(url, tracks.clone(), &mut rx, None)
+                .await
+        } else {
+            client.push(url, &mut rx, None).await
+        }
+        .unwrap_err();
+        let cause = find_source::<RtpError>(&error);
+        if capacity < 171 {
+            let required = if send_frame { 171 } else { 115 };
+            assert!(
+                matches!(cause, Some(RtpError::VvcDepackBufferTooSmall { required: need, declared })
+                    if *need == required && *declared == capacity as usize),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(cause, Some(RtpError::VvcConfiguration(_))),
+                "{error:?}"
+            );
+        }
+        assert!(tap.snapshot().is_empty());
+    }
 }
 
 #[tokio::test]

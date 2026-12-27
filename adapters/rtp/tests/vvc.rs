@@ -16,7 +16,10 @@ use rtp_adapter::{
     sdp::{RtpMediaParameters, RtpTrackSpec},
 };
 use rtp_formats::{
-    codec::vvc::{RtpVvcFmtp, VvcDonMode, VvcFragment, VvcPacketizer, VvcRtpPacket, VvcRtpPayload},
+    codec::vvc::{
+        RtpVvcFmtp, VvcDonMode, VvcFragment, VvcPacketizer, VvcRtpPacket, VvcRtpPayload,
+        VvcSendMode,
+    },
     errors::{ReassemblyError, RtpError},
     header::RtpHeaderBuilder,
     packet::RtpTrivialPacket,
@@ -177,7 +180,22 @@ fn h266_track_requires_dynamic_pt_and_uses_only_its_own_receive_fmtp() {
     let spec =
         RtpTrackSpec::negotiated(RtpVideoCodec::H266, 96, 90_000, Some(interleaved)).unwrap();
     assert_eq!(receiver(&spec).clock_rate(), 90_000);
-    let err = spec.packetizer(7, MTU).err().unwrap();
+    assert!(spec.packetizer(7, MTU).is_ok());
+    let too_small = spec.packetizer(7, 16).err().unwrap();
+    assert!(matches!(
+        find_source::<RtpError>(&too_small),
+        Some(RtpError::MTUTooSmall(16))
+    ));
+    assert!(spec.packetizer(7, 20).is_ok());
+    let other = RtpTrackSpec::negotiated(
+        RtpVideoCodec::H266,
+        96,
+        90_000,
+        Some("sprop-max-don-diff=2;sprop-depack-buf-bytes=512"),
+    )
+    .unwrap();
+    assert_eq!(receiver(&other).clock_rate(), 90_000);
+    let err = other.packetizer(7, MTU).err().unwrap();
     assert!(matches!(
         find_source::<RtpError>(&err),
         Some(RtpError::VvcInterleavingUnsupported)
@@ -204,6 +222,147 @@ fn h266_track_requires_dynamic_pt_and_uses_only_its_own_receive_fmtp() {
         RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &spec.map, spec.fmtp.as_ref(), 64, GAP)
             .is_err()
     );
+}
+
+#[test]
+fn slice_first_instances_round_trip_vtm_at_exact_peak_with_reordered_rtp() {
+    let source = pictures();
+    // Independent VTM byte counts. At max-don-diff=1 the IDR slice
+    // (116) stays buffered when the delayed APS (21) leaves, then the
+    // suffix SEI (55) arrives and the actual peak is 171 bytes.
+    let lengths: Vec<_> = source[0]
+        .units()
+        .iter()
+        .map(|(nal, _)| nal.encoded_len())
+        .collect();
+    assert_eq!(lengths, [3, 113, 16, 14, 21, 116, 55]);
+    let config = VideoConfig::from(source[0].config().clone());
+    for capacity in [170, 171] {
+        let mode = VvcSendMode::slice_first(capacity).unwrap();
+        let params = RtpMediaParameters::from_video_config_with_vvc_mode(&config, mode).unwrap();
+        let fmtp = params.fmtp.as_ref().unwrap();
+        assert!(fmtp.params.contains("sprop-max-don-diff=1;"));
+        assert!(
+            fmtp.params
+                .ends_with(&format!("sprop-depack-buf-bytes={capacity}"))
+        );
+        let mut sender =
+            RtpEgressTrackEngine::from_sdp(7, &params.rtpmap, Some(fmtp), MTU).unwrap();
+        // The remote instance knows only the serialized SDP and RTP.
+        let sdp = Sdp::reader()
+            .read_from(&format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+             m=video 9 RTP/AVP 108\r\na=rtpmap:108 H266/90000\r\na=fmtp:108 {}\r\n",
+                fmtp.params
+            ))
+            .unwrap();
+        let spec = RtpTrackSpec::select(&sdp.media_description[0])
+            .unwrap()
+            .unwrap();
+        let mut rx = receiver(&spec);
+        rx.enable_packet_lineage();
+        if capacity < 171 {
+            let error = sender.begin_frame(picture(&source[0], 0)).unwrap_err();
+            assert!(matches!(
+                find_source::<RtpError>(&error),
+                Some(RtpError::VvcDepackBufferTooSmall {
+                    required: 171,
+                    declared: 170
+                })
+            ));
+            assert!(!sender.has_pending());
+            continue;
+        }
+        let now = Instant::now();
+        let mut frames = Vec::new();
+        let mut sources = Vec::new();
+        let mut timestamps = Vec::new();
+        for (i, unit) in source.iter().enumerate() {
+            let mut packets = packetize(&mut sender, unit, i as u64 * 33_333_333);
+            timestamps.push(packets[0].header.timestamp);
+            sources.push(
+                packets
+                    .iter()
+                    .map(|p| p.header.sequence_number)
+                    .collect::<Vec<_>>(),
+            );
+            assert!(packets.len() >= 3);
+            packets.swap(1, 2);
+            for packet in packets {
+                let wire = packet.encode_to_bytes().unwrap();
+                assert!(wire.len() <= MTU);
+                let out = rx
+                    .push_rtp(now, RtpTrivialPacket::decode_exact(wire).unwrap())
+                    .unwrap();
+                assert!(
+                    out.rejected_packets.is_empty(),
+                    "{:?}",
+                    out.rejected_packets
+                );
+                frames.extend(out.frames);
+            }
+            assert_eq!(frames.len(), [0, 2, 3][i]);
+        }
+        let tail = rx.finish();
+        assert!(tail.rejected_packets.is_empty() && !tail.more);
+        frames.extend(tail.frames);
+        assert_eq!(frames.len(), 4);
+        assert!(frames[0].frame.is_sequence_header());
+        for (i, frame) in frames[1..].iter().enumerate() {
+            assert_eq!(frame.rtp_timestamp, Some(timestamps[i]));
+            assert_eq!(frame.packet_timestamp, Some(timestamps[i]));
+            assert_eq!(
+                frame.packet_sequences.as_deref(),
+                Some(sources[i].as_slice())
+            );
+            assert!(matches!(&frame.frame, MediaFrame::Video {
+                payload: VideoFrameUnit::Vvc { unit }, ..
+            } if unit.as_ref() == &source[i]));
+        }
+    }
+}
+
+#[test]
+fn slice_first_partial_handoff_keeps_sequence_progress_and_refreshes_the_prefix() {
+    let source = pictures();
+    let spec = RtpTrackSpec::negotiated(
+        RtpVideoCodec::H266,
+        117,
+        90_000,
+        Some("sprop-max-don-diff=1;sprop-depack-buf-bytes=512"),
+    )
+    .unwrap();
+    let mut sender = spec.packetizer(7, MTU).unwrap();
+    sender.begin_frame(picture(&source[0], 0)).unwrap();
+    let first = sender.take_batch(1, MTU).unwrap().pop().unwrap();
+    assert!(!first.header.marker);
+    let first_don = VvcRtpPacket::decode_with_exact(first.payload, VvcDonMode::Donl)
+        .unwrap()
+        .donl
+        .unwrap();
+    sender.cancel_pending();
+    let retry = packetize(&mut sender, &source[0], 1_000_000_000);
+    let next = &retry[0];
+    assert_eq!(
+        next.header.sequence_number,
+        first.header.sequence_number.wrapping_add(1)
+    );
+    let next_don = VvcRtpPacket::decode_with_exact(next.payload.clone(), VvcDonMode::Donl)
+        .unwrap()
+        .donl
+        .unwrap();
+    assert_eq!(
+        next_don.wrapping_sub(first_don),
+        source[0].units().len() as u16
+    );
+    let mut rx = receiver(&spec);
+    for packet in retry {
+        let out = rx.push_rtp(Instant::now(), packet).unwrap();
+        assert!(out.rejected_packets.is_empty());
+    }
+    let tail = rx.finish();
+    assert_eq!(tail.frames.len(), 2);
+    assert!(tail.frames[1].frame.is_video_key_frame());
 }
 
 #[test]
@@ -1209,8 +1368,8 @@ fn a_new_ssrc_cannot_reuse_parameter_sets_from_the_previous_source() {
     let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None).unwrap();
     let mut rx = receiver(&spec);
     let now = Instant::now();
-    let sender = VvcPacketizer::try_new(VvcDonMode::InOrder).unwrap();
-    let packet = |ssrc, seq, picture: &VvcAccessUnit| {
+    let mut sender = VvcPacketizer::try_new(VvcDonMode::InOrder).unwrap();
+    let mut packet = |ssrc, seq, picture: &VvcAccessUnit| {
         let header = RtpHeaderBuilder::new(spec.map.payload_type.try_into().unwrap())
             .ssrc(ssrc)
             .sequence_number(seq)

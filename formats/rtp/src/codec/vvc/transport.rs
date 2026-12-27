@@ -1,10 +1,12 @@
+use std::ops::Range;
+
 use bytes::BytesMut;
 use codec_vvc::{VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcTemporalIdPlus1};
 use wire_codec::{WireDecodeWith, WireEncode};
 
 use super::{
-    VvcDonMode, VvcFragment, VvcRtpPacket, VvcRtpPayload, check_count, check_header,
-    packet::{FU_OVERHEAD, MIN_AP_UNITS, SIZE_BYTES},
+    VvcDonMode, VvcFragment, VvcRtpPacket, VvcRtpPayload, VvcSendMode, check_count, check_header,
+    packet::{DONL_BYTES, FU_OVERHEAD, MIN_AP_UNITS, SIZE_BYTES},
 };
 use crate::{
     errors::{ReassemblyError, RtpError, RtpResult},
@@ -13,16 +15,100 @@ use crate::{
     payload_types::RTP_ENCODING_H266,
 };
 
-/// A mode-checked packetizer for AUs supplied in decoding order.
+#[derive(Debug, Clone, Copy)]
+struct SendCursor {
+    source: (u32, u8),
+    next_don: u16,
+    retained_bytes: usize,
+    // A partial transport handoff can leave any NAL from the AU buffered.
+    cancel_bytes: usize,
+}
+
+/// A mode-checked packetizer for AUs supplied in decoding order. Keep one
+/// instance per source to maintain the DON and de-packetization budget.
 #[derive(Debug, Default)]
 pub struct VvcPacketizer {
-    _private: (),
+    mode: VvcSendMode,
+    initial_don: u16,
+    cursor: Option<SendCursor>,
 }
 
 impl VvcPacketizer {
+    /// The payload grammar alone cannot select an interleaving policy.
+    /// Use [`Self::new`] to supply a checked mode and an initial DON.
     pub fn try_new(mode: VvcDonMode) -> RtpResult<Self> {
         mode.require_in_order()?;
-        Ok(Self { _private: () })
+        Ok(Self::default())
+    }
+
+    pub fn new(mode: VvcSendMode, initial_don: u16) -> Self {
+        Self {
+            mode,
+            initial_don,
+            cursor: None,
+        }
+    }
+
+    pub(super) fn mode(&self) -> VvcSendMode {
+        self.mode
+    }
+
+    pub(super) fn discard_built(&mut self) {
+        if let Some(cursor) = &mut self.cursor {
+            cursor.retained_bytes = cursor.cancel_bytes;
+        }
+    }
+
+    fn plan(
+        &self,
+        header: &RtpHeader,
+        units: &[VvcNalUnit],
+        first_vcl: Option<usize>,
+    ) -> RtpResult<([Range<usize>; 4], Option<SendCursor>)> {
+        let count = units.len();
+        let ordered = [0..count, 0..0, 0..0, 0..0];
+        let Some(limit) = self.mode.depack_buf_bytes() else {
+            return Ok((ordered, None));
+        };
+        let source = (header.ssrc, header.payload_type());
+        let previous = self.cursor.filter(|cursor| cursor.source == source);
+        // Each range is consecutive in decoding order. APs must never cross
+        // a range boundary because subsequent DONs are implicit (§4.3.2).
+        let slice = first_vcl.filter(|&i| i > 0);
+        let runs = match slice {
+            Some(i) => [0..i - 1, i..i + 1, i - 1..i, i + 1..count],
+            None if previous.is_some() => ordered,
+            None => {
+                return Err(RtpError::VvcConfiguration(
+                    "slice-first transmission requires a prefix before the first slice",
+                ));
+            }
+        };
+        let mut cursor = previous.unwrap_or(SendCursor {
+            source,
+            next_don: self.initial_don,
+            retained_bytes: 0,
+            cancel_bytes: 0,
+        });
+        cursor.cancel_bytes = cursor.retained_bytes;
+        // With max-don-diff=1 and unique DONs, §6 retains just the NAL with
+        // the greatest DON. Count each AP member and each reassembled FU
+        // once, including its NAL header. The last NAL survives across AUs.
+        for i in runs.clone().into_iter().flatten() {
+            let size = units[i].encoded_len();
+            let required = cursor.retained_bytes.saturating_add(size);
+            if required > limit {
+                return Err(RtpError::VvcDepackBufferTooSmall {
+                    required,
+                    declared: limit,
+                });
+            }
+            if Some(i + 1) != slice {
+                cursor.retained_bytes = size;
+            }
+            cursor.cancel_bytes = cursor.cancel_bytes.max(size);
+        }
+        Ok((runs, Some(cursor)))
     }
 
     /// The caller supplies the first sequence number and a 90 kHz timestamp.
@@ -30,7 +116,7 @@ impl VvcPacketizer {
     /// any outer transport or protection overhead. No padding is generated.
     /// The caller retains ownership of its sequence cursor until success.
     pub fn packetize(
-        &self,
+        &mut self,
         header: &RtpHeader,
         mtu: usize,
         units: &[VvcNalUnit],
@@ -43,6 +129,7 @@ impl VvcPacketizer {
             .min(u16::MAX as usize)
             .saturating_sub(header.encoded_len());
         // P marks the final VCL fragment, even when a suffix SEI follows.
+        let mut first_vcl = None;
         let mut last_vcl = None;
         let mut picture = Picture::default();
         for (index, unit) in units.iter().enumerate() {
@@ -50,18 +137,18 @@ impl VvcPacketizer {
             check_header(nal)?;
             if nal.nal_unit_type.is_vcl() {
                 picture.accept(nal, false)?;
+                first_vcl.get_or_insert(index);
                 last_vcl = Some(index);
             }
         }
 
+        let (runs, mut cursor) = self.plan(header, units, first_vcl)?;
+        let first_don = cursor.map(|cursor| cursor.next_don);
+        let overhead = if first_don.is_some() { DONL_BYTES } else { 0 };
         let mut packets = Vec::new();
         let mut budget = ReassemblyBudget::default();
-        let mut emit = |payload| -> RtpResult<()> {
-            let payload = VvcRtpPacket {
-                donl: None,
-                payload,
-            }
-            .encode_to_bytes()?;
+        let mut emit = |donl, payload| -> RtpResult<()> {
+            let payload = VvcRtpPacket { donl, payload }.encode_to_bytes()?;
             let mut h = header.clone();
             h.sequence_number = h.sequence_number.wrapping_add(packets.len() as u16);
             h.marker = false;
@@ -70,55 +157,70 @@ impl VvcPacketizer {
             packets.push(packet);
             Ok(())
         };
-        let mut index = 0;
-        while index < units.len() {
-            let unit = &units[index];
-            if unit.encoded_len() > capacity {
-                if capacity <= FU_OVERHEAD {
-                    return Err(RtpError::MTUTooSmall(mtu));
+        for run in runs {
+            let mut index = run.start;
+            while index < run.end {
+                let unit = &units[index];
+                let donl = VvcRtpPacket::don_at(first_don, index);
+                if unit.encoded_len().saturating_add(overhead) > capacity {
+                    if capacity <= FU_OVERHEAD + overhead {
+                        return Err(RtpError::MTUTooSmall(mtu));
+                    }
+                    let nal = unit.header();
+                    let last = last_vcl == Some(index);
+                    let data = unit.payload();
+                    let mut offset = 0;
+                    while offset < data.len() {
+                        let start = offset == 0;
+                        let room = capacity - FU_OVERHEAD - if start { overhead } else { 0 };
+                        let next = (offset + room).min(data.len());
+                        let end = next == data.len();
+                        emit(
+                            if start { donl } else { None },
+                            VvcRtpPayload::Fragment(VvcFragment {
+                                start,
+                                end,
+                                picture_end: end && last,
+                                fu_type: nal.nal_unit_type,
+                                layer_id: nal.nuh_layer_id,
+                                tid: nal.nuh_temporal_id_plus1,
+                                data: data.slice(offset..next),
+                            }),
+                        )?;
+                        offset = next;
+                    }
+                    index += 1;
+                    continue;
                 }
-                let nal = unit.header();
-                let last = last_vcl == Some(index);
-                let data = unit.payload();
-                let mut offset = 0;
-                while offset < data.len() {
-                    let next = (offset + capacity - FU_OVERHEAD).min(data.len());
-                    let end = next == data.len();
-                    emit(VvcRtpPayload::Fragment(VvcFragment {
-                        start: offset == 0,
-                        end,
-                        picture_end: end && last,
-                        fu_type: nal.nal_unit_type,
-                        layer_id: nal.nuh_layer_id,
-                        tid: nal.nuh_temporal_id_plus1,
-                        data: data.slice(offset..next),
-                    }))?;
-                    offset = next;
-                }
-                index += 1;
-                continue;
-            }
 
-            let mut len = VvcNaluHeader::LEN;
-            let mut next = index;
-            while let Some(candidate) = units.get(next) {
-                len += SIZE_BYTES + candidate.encoded_len();
-                if len > capacity {
-                    break;
+                let mut len = VvcNaluHeader::LEN + overhead;
+                let mut next = index;
+                while let Some(candidate) = units[..run.end].get(next) {
+                    len += SIZE_BYTES + candidate.encoded_len();
+                    if len > capacity {
+                        break;
+                    }
+                    next += 1;
                 }
-                next += 1;
-            }
-            if next - index >= MIN_AP_UNITS {
-                emit(VvcRtpPayload::Aggregation(units[index..next].to_vec()))?;
-                index = next;
-            } else {
-                emit(VvcRtpPayload::Single(unit.clone()))?;
-                index += 1;
+                if next - index >= MIN_AP_UNITS {
+                    emit(
+                        donl,
+                        VvcRtpPayload::Aggregation(units[index..next].to_vec()),
+                    )?;
+                    index = next;
+                } else {
+                    emit(donl, VvcRtpPayload::Single(unit.clone()))?;
+                    index += 1;
+                }
             }
         }
         if let Some(last) = packets.last_mut() {
             last.header.marker = true;
         }
+        if let Some(cursor) = &mut cursor {
+            cursor.next_don = cursor.next_don.wrapping_add(units.len() as u16);
+        }
+        self.cursor = cursor;
         Ok(packets)
     }
 }

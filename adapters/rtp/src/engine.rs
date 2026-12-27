@@ -27,7 +27,7 @@ use rtp_formats::{
         },
         vp8::{RtpVp8Packetizer, RtpVp8Sequencer},
         vp9::{RtpVp9Packetizer, RtpVp9Sequencer},
-        vvc::{RtpVvcPacketizer, RtpVvcSequencer},
+        vvc::{RtpVvcPacketizer, RtpVvcSequencer, VvcSendMode},
     },
     packet::{
         RtpTrivialPacket,
@@ -949,11 +949,11 @@ impl RtpEgressTrackEngine {
                 config,
                 interleaving,
             } => {
-                if interleaving.is_some() {
-                    return Err(rtp_formats::errors::RtpError::VvcInterleavingUnsupported.into());
-                }
+                let mode = VvcSendMode::from_interleaving(interleaving)?;
                 Box::new(
-                    RtpVvcPacketizer::new(mtu, ssrc, payload_type).with_negotiated_config(config),
+                    RtpVvcPacketizer::new(mtu, ssrc, payload_type)
+                        .with_negotiated_config(config)
+                        .with_send_mode(mode)?,
                 )
             }
             PreparedPayload::Vp8 => Box::new(RtpVp8Packetizer::new(mtu, ssrc, payload_type)),

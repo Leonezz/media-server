@@ -1,5 +1,5 @@
-//! Single-layer VVC binding. Send in decoding order, and restore that order
-//! on reception when SDP signals interleaving. RTP repair stays upstream.
+//! Single-layer VVC binding. Packetization and reception follow the
+//! negotiated decoding-order policy. RTP repair stays upstream.
 
 use std::{fmt, sync::Arc};
 
@@ -12,8 +12,10 @@ use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteWriter, WireEncode};
 
 use super::{
-    VvcDepacketizer, VvcInterleaving, VvcPacketizer,
+    VvcDepacketizer, VvcInterleaving, VvcPacketizer, VvcSendMode,
     interleaving::{Interleaved, Reception},
+    packet::{DONL_BYTES, FU_OVERHEAD},
+    parameters::{parameter_sets, prefix_sets},
 };
 use crate::{
     errors::{ReassemblyError, RtpError, RtpResult},
@@ -28,14 +30,6 @@ use crate::{
     },
     payload_types::RtpVideoCodec,
 };
-
-fn parameter_sets(config: &VvcConfig) -> impl Iterator<Item = &VvcNalUnit> {
-    config
-        .vps()
-        .into_iter()
-        .chain([config.sps(), config.pps()])
-        .chain(config.aps())
-}
 
 fn signature(config: &VvcConfig) -> RtpResult<Vec<u8>> {
     let mut bytes = BytesMut::new();
@@ -55,6 +49,7 @@ struct SentSets {
 pub struct RtpVvcPacketizer {
     header: RtpHeader,
     mtu: usize,
+    packetizer: VvcPacketizer,
     packets: FramePackets,
     negotiated: Option<VvcConfig>,
     pending: Option<VvcConfig>,
@@ -67,6 +62,7 @@ impl fmt::Debug for RtpVvcPacketizer {
             .field("ssrc", &self.header.ssrc)
             .field("sequence", &self.header.sequence_number)
             .field("mtu", &self.mtu)
+            .field("send_mode", &self.packetizer.mode())
             .field("negotiated", &self.negotiated)
             .field("pending", &self.pending)
             .field("sent", &self.sent)
@@ -83,6 +79,7 @@ impl RtpVvcPacketizer {
                 .ssrc(ssrc)
                 .build(),
             mtu,
+            packetizer: VvcPacketizer::default(),
             packets: FramePackets::default(),
             negotiated: None,
             pending: None,
@@ -96,6 +93,22 @@ impl RtpVvcPacketizer {
     pub fn with_negotiated_config(mut self, config: Option<VvcConfig>) -> Self {
         self.negotiated = config;
         self
+    }
+
+    /// Select the same policy used to produce the local SDP declaration.
+    pub fn with_send_mode(mut self, mode: VvcSendMode) -> RtpResult<Self> {
+        if let Some(config) = &self.negotiated {
+            mode.check_config(config)?;
+        }
+        if mode != VvcSendMode::IN_ORDER
+            && self.mtu.saturating_sub(self.header.encoded_len()) <= FU_OVERHEAD + DONL_BYTES
+        {
+            // The initial parameter sets must fit either a single NAL or
+            // at least one octet of a start FU, including its DONL.
+            return Err(RtpError::MTUTooSmall(self.mtu));
+        }
+        self.packetizer = VvcPacketizer::new(mode, self.header.sequence_number);
+        Ok(self)
     }
 
     fn send(&mut self, unit: VvcAccessUnit<()>) -> RtpResult<()> {
@@ -135,11 +148,8 @@ impl RtpVvcPacketizer {
                     )
                 })
                 .count();
-            for set in parameter_sets(&config) {
+            for set in prefix_sets(&config) {
                 let kind = set.header().nal_unit_type;
-                if kind == VvcNaluType::SuffixApsNut {
-                    continue;
-                }
                 if let Some(index) = units.iter().position(|nal| nal == set) {
                     if matches!(
                         kind,
@@ -149,8 +159,7 @@ impl RtpVvcPacketizer {
                     }
                     continue;
                 }
-                if !refresh
-                    && previous.is_some_and(|cfg| parameter_sets(cfg).any(|sent| sent == set))
+                if !refresh && previous.is_some_and(|cfg| prefix_sets(cfg).any(|sent| sent == set))
                 {
                     continue;
                 }
@@ -168,7 +177,7 @@ impl RtpVvcPacketizer {
         }
         let mut h = self.header.clone();
         h.timestamp = self.packets.timestamp(&h, self.get_rtp_clockrate());
-        let packets = VvcPacketizer::default().packetize(&h, self.mtu, &units)?;
+        let packets = self.packetizer.packetize(&h, self.mtu, &units)?;
         self.packets.commit(&mut self.header, packets);
         self.sent = Some(SentSets {
             config: after_picture,
@@ -204,6 +213,7 @@ impl RtpTrivialPacketPacketizer for RtpVvcPacketizer {
             RtpPacketizerItem::Video(RtpPacketizerVideoItem::Vvc(item)) => match item {
                 RtpTrivialPacketizerVvcItem::Config(config) => {
                     super::parameters::check_inband_profile(self.negotiated.as_ref(), &config)?;
+                    self.packetizer.mode().check_config(&config)?;
                     self.pending = Some(*config);
                     Ok(())
                 }
@@ -221,6 +231,7 @@ impl RtpTrivialPacketPacketizer for RtpVvcPacketizer {
         // A partial handoff cannot establish which parameter sets reached
         // the receiver. Re-establish them before sending another picture.
         self.sent = None;
+        self.packetizer.discard_built();
     }
 }
 

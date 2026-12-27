@@ -24,7 +24,7 @@ use rtp_formats::{
         sample_audio::SampleAudioKind,
         vp8::RtpVp8Fmtp,
         vp9::RtpVp9Fmtp,
-        vvc::{RtpVvcFmtp, VvcInterleaving},
+        vvc::{RtpVvcFmtp, VvcInterleaving, VvcSendMode},
     },
     errors::RtpError,
     payload_types::{
@@ -136,6 +136,15 @@ impl RtpMediaParameters {
     }
 
     pub fn from_video_config(config: &VideoConfig) -> RtpAdapterResult<Self> {
+        Self::from_video_config_with_vvc_mode(config, VvcSendMode::IN_ORDER)
+    }
+
+    /// Select the local H.266 packetization policy. Other codecs retain
+    /// their own declarations regardless of this preference.
+    pub fn from_video_config_with_vvc_mode(
+        config: &VideoConfig,
+        mode: VvcSendMode,
+    ) -> RtpAdapterResult<Self> {
         config.validate_parameter_sets()?;
         let params = match config {
             VideoConfig::H264(h264) => RtpH264FmtpBuilder::try_from(h264.as_ref())?
@@ -143,7 +152,7 @@ impl RtpMediaParameters {
                 .build()
                 .to_string(),
             VideoConfig::Hevc(hevc) => RtpHevcFmtp::try_from(hevc.as_ref())?.to_string(),
-            VideoConfig::Vvc(vvc) => RtpVvcFmtp::try_from(vvc.as_ref())?.to_string(),
+            VideoConfig::Vvc(vvc) => RtpVvcFmtp::from_config(vvc, mode)?.to_string(),
             VideoConfig::Av1(av1) => RtpAv1Fmtp::from(&av1.av1c).to_string(),
             VideoConfig::Av2(_) => {
                 return Err(RtpError::UnsupportedVideoCodec(VideoCodecCommon::AV2).into());

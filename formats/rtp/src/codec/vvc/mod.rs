@@ -1,5 +1,5 @@
-//! RFC 9328 H.266 RTP payloads. Receive in transmission or interleaved
-//! order. The local sender always transmits in decoding order.
+//! RFC 9328 H.266 RTP payloads. Decoding order by default, with bounded
+//! interleaved reception and opt-in first-slice prioritization.
 
 mod binding;
 mod interleaving;
@@ -9,7 +9,7 @@ mod transport;
 
 pub use binding::{RtpVvcBufferItem, RtpVvcPacketizer, RtpVvcSequencer};
 pub use packet::{VvcDonMode, VvcFragment, VvcRtpPacket, VvcRtpPayload};
-pub use parameters::{RtpVvcFmtp, VvcInterleaving, VvcInteropConstraints};
+pub use parameters::{RtpVvcFmtp, VvcInterleaving, VvcInteropConstraints, VvcSendMode};
 pub use transport::{VvcDepacketizer, VvcPacketizer};
 
 use crate::errors::{RtpError, RtpResult};
