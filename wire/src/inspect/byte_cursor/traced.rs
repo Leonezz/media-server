@@ -10,7 +10,7 @@ use crate::{
     errors::{WireCodecError, WireCodecResult},
     inspect::{
         bit_cursor::{InspectBitReader, TracedBitSource},
-        options::{InspectOptions, TableSelection, TableWindow},
+        options::{InspectOptions, TableWindow},
         tree::{
             BitCoding, BitOrder, BitPos, BitSpan, FieldDescriptor, FieldSpec, InspectLabel,
             InspectReport, NodeStatus, ScopeSpec, SyntaxTreeBuilder, SyntaxValue,
@@ -316,7 +316,12 @@ impl InspectByteReader {
         let mut bit_reader = if self.silent {
             InspectBitReader::new_silent(source, start_byte as u32)
         } else {
-            InspectBitReader::new(source, start_byte as u32, std::mem::take(&mut self.builder))
+            InspectBitReader::new(
+                source,
+                start_byte as u32,
+                std::mem::take(&mut self.builder),
+                Arc::clone(&self.options),
+            )
         };
         let res = f(&mut bit_reader);
         let (mut source_after, restored_builder) = bit_reader.into_parts();
@@ -383,102 +388,37 @@ impl InspectByteReader {
     {
         let start_pos = self.pos;
         let options = Arc::clone(&self.options);
-        Self::select_window(&options, start_pos, self.limit, count, |byte_offset| {
-            let saved_pos = self.pos;
-            let saved_logical = self.logical_bits;
-            self.silent = true;
-            let mut hit = None;
-            let mut previous = None;
-            for idx in 0..count {
-                let e_start = self.pos;
-                let Ok(value) = decode_entry(self, idx as u32, previous.as_ref()) else {
-                    break;
-                };
-                previous = Some(value);
-                let e_end = self.pos;
-                if e_start <= byte_offset && byte_offset < e_end {
-                    hit = Some(idx);
-                    break;
+        options.table_window(
+            BitPos::from_byte(start_pos),
+            self.limit,
+            0..count,
+            |byte_offset| {
+                let saved_pos = self.pos;
+                let saved_logical = self.logical_bits;
+                self.silent = true;
+                let mut hit = None;
+                let mut previous = None;
+                for idx in 0..count {
+                    let e_start = self.pos;
+                    let Ok(value) = decode_entry(self, idx as u32, previous.as_ref()) else {
+                        break;
+                    };
+                    previous = Some(value);
+                    let e_end = self.pos;
+                    if e_start <= byte_offset && byte_offset < e_end {
+                        hit = Some(idx);
+                        break;
+                    }
+                    if e_start > byte_offset {
+                        break;
+                    }
                 }
-                if e_start > byte_offset {
-                    break;
-                }
-            }
-            self.pos = saved_pos;
-            self.logical_bits = saved_logical;
-            self.silent = false;
-            hit
-        })
-    }
-
-    fn select_window(
-        options: &InspectOptions,
-        start_pos: usize,
-        limit: usize,
-        count: usize,
-        mut locate: impl FnMut(usize) -> Option<usize>,
-    ) -> Option<TableWindow> {
-        for &selection in &options.table_selections {
-            if let TableSelection::WindowAt {
-                table_start_byte,
-                window,
-            } = selection
-                && table_start_byte == start_pos
-            {
-                return Some(window.clamped(count));
-            }
-        }
-        for &selection in &options.table_selections {
-            if let TableSelection::ContainingByte {
-                byte_offset,
-                page_size,
-            } = selection
-                && start_pos <= byte_offset
-                && byte_offset < limit
-                && let Some(hit_idx) = locate(byte_offset)
-            {
-                let page = page_size.max(1);
-                let win_start = (hit_idx / page) * page;
-                let win_end = win_start.saturating_add(page).min(count);
-                return Some(TableWindow::new(win_start, win_end));
-            }
-        }
-        if count <= options.table_inline_limit {
-            None
-        } else {
-            Some(TableWindow::new(0, options.table_inline_limit.min(count)))
-        }
-    }
-
-    fn push_omitted_range(
-        &mut self,
-        desc: &'static FieldDescriptor,
-        start_index: usize,
-        end_index: usize,
-        total: u32,
-        span: BitSpan,
-    ) {
-        if self.builder.output_omitted() {
-            return;
-        }
-        let start_index = u32::try_from(start_index).unwrap_or(u32::MAX);
-        let end_index = u32::try_from(end_index).unwrap_or(u32::MAX);
-        let count = end_index.saturating_sub(start_index);
-        self.builder.push_node(
-            desc,
-            None,
-            span,
-            BitCoding::Group,
-            SyntaxValue::OmittedRange {
-                start_index,
-                end_index,
-                total,
+                self.pos = saved_pos;
+                self.logical_bits = saved_logical;
+                self.silent = false;
+                hit
             },
-            Some(Cow::Owned(format!(
-                "{count} entries omitted ({start_index}..{end_index} of {total})"
-            ))),
-            NodeStatus::Ok,
-        );
+        )
     }
 
     fn decode_silent_table_range<T, E, F>(
@@ -507,7 +447,7 @@ impl InspectByteReader {
                     self.pos = entry_start_pos;
                     self.logical_bits = entry_start_logical;
                     if idx > omitted_start {
-                        self.push_omitted_range(
+                        self.builder.push_omitted_range(
                             desc,
                             omitted_start,
                             idx,
@@ -523,7 +463,7 @@ impl InspectByteReader {
             }
         }
         if range_end > omitted_start {
-            self.push_omitted_range(
+            self.builder.push_omitted_range(
                 desc,
                 omitted_start,
                 range_end,

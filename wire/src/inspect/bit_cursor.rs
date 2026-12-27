@@ -176,6 +176,32 @@ pub trait BitCursor: BitRead {
         f(self)
     }
 
+    /// Append an indexed sequence to caller-owned storage. The scope and
+    /// index belong to each row. A partition can start at a nonzero index.
+    /// Validate counts and combined allocation limits before calling.
+    ///
+    /// Tracing can probe an entry to find a byte or repeat a failing row
+    /// with diagnostics enabled. The closure must be deterministic and
+    /// free of external side effects. Only successful rows are appended.
+    #[inline]
+    fn extend_table<Sc, T, E, F>(
+        &mut self,
+        scope: Sc,
+        indices: std::ops::Range<u32>,
+        out: &mut Vec<T>,
+        read: F,
+    ) -> Result<(), E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: Fn(&mut Self, u32) -> Result<T, E>,
+    {
+        for index in indices {
+            out.push(self.scope_indexed(scope, index, |c| read(c, index))?);
+        }
+        Ok(())
+    }
+
     /// Emit a zero-bit computed metadata node when inspecting; completely elided on hot paths.
     #[inline(always)]
     fn computed<F>(&mut self, _spec: ComputedSpec, _f: F)
@@ -283,6 +309,13 @@ pub trait TracedBitSource: BitRead {
 
     fn wire_pos(&self, base_byte: u32) -> BitPos;
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32);
+
+    /// Exclusive physical byte bound for table lookups. A source with byte
+    /// escapes can answer without measuring its remaining logical length.
+    fn physical_byte_limit(&self, base_byte: u32) -> usize {
+        let (end, _) = self.eof_pos(base_byte);
+        end.byte as usize + usize::from(end.bit != 0)
+    }
     fn logical_bits_read(&self) -> u32;
     fn prepare_field_start(&mut self, _base_byte: u32, _escapes: &mut Vec<u32>) {}
     fn flush_escapes(&mut self, _base_byte: u32, _escapes: &mut Vec<u32>) {}

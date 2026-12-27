@@ -225,6 +225,10 @@ impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
         }
     }
 
+    fn physical_byte_limit(&self, base_byte: u32) -> usize {
+        base_byte as usize + self.ebsp.as_ref().len()
+    }
+
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32) {
         let slice = self.ebsp.as_ref();
         let total_logical = self

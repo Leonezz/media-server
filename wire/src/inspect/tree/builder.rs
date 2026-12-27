@@ -225,6 +225,36 @@ impl SyntaxTreeBuilder {
     fn current_depth(&self) -> u16 {
         self.scope_stack.len() as u16
     }
+    pub(in crate::inspect) fn push_omitted_range(
+        &mut self,
+        desc: &'static FieldDescriptor,
+        start_index: usize,
+        end_index: usize,
+        total: u32,
+        span: BitSpan,
+    ) {
+        if self.output_omitted() {
+            return;
+        }
+        let start_index = u32::try_from(start_index).unwrap_or(u32::MAX);
+        let end_index = u32::try_from(end_index).unwrap_or(u32::MAX);
+        let count = end_index.saturating_sub(start_index);
+        self.push_node(
+            desc,
+            None,
+            span,
+            BitCoding::Group,
+            SyntaxValue::OmittedRange {
+                start_index,
+                end_index,
+                total,
+            },
+            Some(Cow::Owned(format!(
+                "{count} entries omitted ({start_index}..{end_index} of {total})"
+            ))),
+            NodeStatus::Ok,
+        );
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_node(

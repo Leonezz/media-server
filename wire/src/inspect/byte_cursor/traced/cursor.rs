@@ -679,10 +679,12 @@ impl ByteCursor for InspectByteReader {
         if self.silent || len == 0 {
             return checked.map(|()| values);
         }
-        let window = Self::select_window(&self.options, start, self.pos, len, |byte| {
-            Some((byte - start) * 2)
-        })
-        .unwrap_or(crate::TableWindow::new(0, len));
+        let window = self
+            .options
+            .table_window(BitPos::from_byte(start), self.pos, 0..len, |byte| {
+                Some((byte - start) * 2)
+            })
+            .unwrap_or(crate::TableWindow::new(0, len));
         let pos = |i: usize| BitPos::new((start + i / 2) as u32, (i % 2 * 4) as u8);
         let span = |lo: usize, hi: usize| BitSpan {
             start: pos(lo),
@@ -696,7 +698,8 @@ impl ByteCursor for InspectByteReader {
             (window.start, window.end)
         };
         if lo > 0 {
-            self.push_omitted_range(field.descriptor(), 0, lo, count, span(0, lo));
+            self.builder
+                .push_omitted_range(field.descriptor(), 0, lo, count, span(0, lo));
         }
         for (i, &value) in values.iter().enumerate().take(hi).skip(lo) {
             if self.builder.output_omitted() {
@@ -713,7 +716,8 @@ impl ByteCursor for InspectByteReader {
             );
         }
         if hi < len {
-            self.push_omitted_range(field.descriptor(), hi, len, count, span(hi, len));
+            self.builder
+                .push_omitted_range(field.descriptor(), hi, len, count, span(hi, len));
         }
         if let Some(pad) = pad {
             self.builder.push_mapped(
