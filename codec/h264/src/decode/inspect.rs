@@ -119,10 +119,10 @@ impl WireInspectWith<Request<'_, '_>> for DecodedPicture {
                 }
                 trace.start_after_prefix(source.wire_pos(0).to_wire_bits() as usize);
                 cursor.mount_subtree_here(offset, report.tree);
-                let resolved = report
-                    .parsed
-                    .map_err(DecodeError::from)
-                    .and_then(|(syntax, sps)| resolve(input, syntax, sps));
+                let resolved = match report.parsed {
+                    Ok((syntax, sps)) => resolve(input, syntax, sps),
+                    Err(error) => Err(error.into()),
+                };
                 (resolved, source, prefix_escapes)
             }
             Err(e) => {

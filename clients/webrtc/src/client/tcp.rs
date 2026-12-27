@@ -24,7 +24,8 @@ use tokio_util::{
     task::AbortOnDropHandle,
 };
 use webrtc_formats::sdp_extension::rfc8445::Candidate;
-use webrtc_proto::transport::{TransportId, WriteError};
+use webrtc_proto::transport::TransportId;
+use webrtc_transport::WriteError;
 use wire_codec::rfc4571::Rfc4571Framed;
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
 
@@ -178,7 +179,7 @@ impl Tcp {
                         engine.register_tcp_active_connection(time::Instant::now().into_std(), id, local, peer)?;
                         self.attach(id, peer, stream);
                     }
-                    Err(error) => if let Some(count) = self.dial_failures.record() {
+                    Err(error) => if let Some(count) = self.dial_failures.record_at(tokio::time::Instant::now().into_std()) {
                         log_failure!(DEBUG, "webrtc.tcp.dial", &error, reason!("webrtc.dial"),
                             "Skipping unavailable ICE-TCP candidate", count = count);
                     }
@@ -215,7 +216,9 @@ impl Tcp {
                 frame!("webrtc.tcp.selected", connection_id = id).with_reason(e.diagnostic())
             })?;
         } else if let Err(error) = result
-            && let Some(count) = self.retired.record()
+            && let Some(count) = self
+                .retired
+                .record_at(tokio::time::Instant::now().into_std())
         {
             log_failure!(
                 DEBUG,

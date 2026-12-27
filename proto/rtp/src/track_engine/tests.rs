@@ -141,6 +141,7 @@ fn sender_track_emits_sr_with_anchored_ntp_and_computes_rtt_from_rr() {
     )
     .with_codec(96, "VP9");
 
+    let mut sent_bytes = 0;
     for seq in 1..=5u16 {
         let hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .sequence_number(seq)
@@ -148,8 +149,17 @@ fn sender_track_emits_sr_with_anchored_ntp_and_computes_rtt_from_rr() {
             .ssrc(0x1111_2222)
             .build();
         let pkt = RtpTrivialPacket::new(hdr, Bytes::from_static(&[1, 2, 3, 4]));
+        sent_bytes += pkt.encoded_len() as u64;
         track.on_outbound_rtp(t0 + Duration::from_millis(u64::from(seq) * 33), &pkt);
     }
+
+    // The RTP session keeps its own accounting, independent of observer features.
+    let sent = track.inspect_outbound(t0 + Duration::from_millis(500));
+    assert_eq!(sent.bytes_tx, sent_bytes);
+    assert!(sent.bitrate_kbps > 0.);
+    let expired = track.inspect_outbound(t0 + Duration::from_secs(9));
+    assert_eq!(expired.bytes_tx, sent_bytes);
+    assert_eq!(expired.bitrate_kbps, 0.);
 
     let sr_time = t0 + Duration::from_millis(2500);
     let sr_compound = track

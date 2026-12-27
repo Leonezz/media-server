@@ -13,7 +13,7 @@ use yams_diagnostics::{
     Diagnostic, FailureCount, ResultExt, frame, log_failure, reason, with_context,
 };
 
-use crate::{
+use webrtc_proto::{
     ice::ResolvedIceServer,
     types::{IceMode, IceServerConfig},
 };
@@ -119,7 +119,7 @@ async fn resolve_with(
         let addresses = match result {
             Ok(addresses) => addresses,
             Err(error) => {
-                if let Some(count) = failures.record() {
+                if let Some(count) = failures.record_at(tokio::time::Instant::now().into_std()) {
                     log_failure!(
                         DEBUG,
                         "ice.resolve",
@@ -151,7 +151,7 @@ async fn resolve_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
+    use webrtc_proto::{
         ice::{IceAgent, IceAgentConfig},
         transport::TransportId,
     };

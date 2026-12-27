@@ -2,8 +2,6 @@
 //! A PES can end inside a start code, header or slice. Its timestamp applies
 //! only to the first AU commencing in its payload.
 
-use std::ops::Range;
-
 use bytes::{Bytes, BytesMut};
 use codec_common::{
     FrameType, MediaFrameTimestamp,
@@ -15,8 +13,8 @@ use codec_vvc::{
 };
 use media_core::MediaFrame;
 use mpegts_formats::{
-    PesHeader, Pid, PmtSection, PmtStream, TsDescriptor, VvcClock, VvcHdrWcg, VvcTimingInfo,
-    stream_id, stream_type,
+    PesHeader, Pid, PmtSection, PmtStream, TsDescriptor, VvcAccessUnitSource, VvcClock, VvcHdrWcg,
+    VvcNalSource, VvcPesSource, VvcTimingInfo, stream_id, stream_type,
 };
 use smallvec::SmallVec;
 use wire_codec::{WireDecode, nalu::find_annexb_nalu_ranges};
@@ -29,39 +27,6 @@ use super::{
 use crate::{
     MpegTsAdapterError as Error, MpegTsAdapterResult as Result, PCR_TIMESCALE, TsClockUnwrapper,
 };
-
-/// Complete physical evidence for a VVC video frame, before removing redundant prefixes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VvcAccessUnitSource {
-    /// In elementary byte order. An individual PES may also contain part of an adjacent AU.
-    pub pes: Vec<VvcPesSource>,
-    /// Every physical NAL, including delimiters or parameter sets omitted from the logical AU.
-    pub nals: Vec<VvcNalSource>,
-}
-
-/// A contiguous part of an AU carried by a single PES packet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VvcPesSource {
-    pub header: PesHeader,
-    /// Includes header bytes in continuation TS packets.
-    pub header_slices: Vec<PacketSliceRef>,
-    /// Coordinates in the concatenated `DemuxedFrame::framed_slices`.
-    pub au_range: Range<usize>,
-    /// Corresponding coordinates in the original PES payload (excluding its header).
-    pub pes_range: Range<usize>,
-}
-
-/// Both byte ranges address the concatenated `DemuxedFrame::framed_slices`.
-/// Use `sub_slices_in_payload` to map either one to the original TS packets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VvcNalSource {
-    /// Annex B start code, NAL and trailing zero bytes.
-    pub packet: Range<usize>,
-    /// Header and EBSP without Annex B framing.
-    pub nal_range: Range<usize>,
-    /// Index in `VvcAccessUnit::units()`, absent for a verified redundant transport prefix.
-    pub unit_index: Option<usize>,
-}
 
 #[derive(Default)]
 struct Pending {

@@ -634,6 +634,13 @@ impl Header {
     }
 }
 
+fn consume_padding(c: &mut impl ByteCursor, padding: usize) -> OpusCodecResult<()> {
+    if padding != 0 {
+        c.advance(OpusPacket::F.padding_bytes, padding)?;
+    }
+    Ok(())
+}
+
 /// Framing, summary, self-delimited streams and synthesis all visit the same
 /// ordered fields. No length is inferred from the contents of a coded frame.
 pub(crate) fn walk_packet<C, E>(
@@ -731,10 +738,7 @@ where
     } else {
         payload(c)?;
     }
-    if padding != 0 {
-        c.advance(f.padding_bytes, padding)
-            .map_err(OpusCodecError::from)?;
-    }
+    consume_padding(c, padding)?;
     Ok(OpusPacketSummary {
         toc,
         frame_count: count,

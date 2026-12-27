@@ -16,7 +16,10 @@ pub use packet::{
     TS_SYNC_BYTE, Ts204Packet, TsPacket, TsPacketStride, detect_ts_stride,
     detect_ts_stride_streaming, find_sync_offset, packetize_bytes,
 };
-pub use pes::{OPUS_CONTROL_SYNCWORD, OpusAudioHeader, PesHeader, PesPacket};
+pub use pes::{
+    OPUS_CONTROL_SYNCWORD, OpusAudioHeader, PacketSliceRef, PesHeader, PesPacket,
+    VvcAccessUnitSource, VvcNalSource, VvcPesSource,
+};
 pub use psi::{
     DVB_EXT_OPUS_AUDIO, HierarchyDescriptor, HierarchyType, MAX_PAT_PMT_SECTION_LEN,
     MAX_PSI_SECTION_LEN, PatProgram, PatSection, PmtSection, PmtStream, TsDescriptor, VvcClock,

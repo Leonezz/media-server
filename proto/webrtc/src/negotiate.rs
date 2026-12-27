@@ -57,6 +57,15 @@ pub struct NegotiatedDataChannel {
     pub max_message_size: u64,
 }
 
+/// Convert an SDP repair payload type at the same protocol boundary on
+/// both endpoints. Invalid values are negotiation errors even when the
+/// caller also accepts RTP errors directly for packet operations.
+pub fn fec_payload_type(
+    pt: u8,
+) -> crate::errors::WebRtcProtoResult<rtp_formats::header::PayloadType> {
+    Ok(rtp_formats::header::PayloadType::try_from(pt)?)
+}
+
 /// Negotiated video Forward Error Correction scheme (`RED+ULPFEC` or `FlexFEC-03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NegotiatedVideoFec {

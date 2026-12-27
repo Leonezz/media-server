@@ -53,8 +53,8 @@ use crate::{
 };
 
 mod vvc;
+pub use mpegts_formats::{PacketSliceRef, VvcAccessUnitSource, VvcNalSource, VvcPesSource};
 use vvc::VvcStream;
-pub use vvc::{VvcAccessUnitSource, VvcNalSource, VvcPesSource};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
@@ -182,14 +182,6 @@ pub struct MpegTsStreamInfo {
     pub audio_pid: Option<Pid>,
     pub video_codec: Option<VideoCodecCommon>,
     pub audio_codec: Option<AudioCodecCommon>,
-}
-
-/// A single byte span referencing bytes inside a previously emitted TS packet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PacketSliceRef {
-    pub packet_seq: u64,
-    /// Half-open byte range within the 188-byte TS packet (`0..188`).
-    pub byte_range: Range<usize>,
 }
 
 /// Map a sub-range within a concatenated PES/elementary payload back to the exact

@@ -45,7 +45,10 @@ async fn main() -> ExitCode {
         )
         .with(observability::env_filter_or(|| {
             EnvFilter::new("debug,tokio=trace,runtime=trace")
-        }));
+        }))
+        .with(tracing_subscriber::filter::filter_fn(
+            observability::allow_transport_log,
+        ));
 
     if let Err(error) = registry.try_init() {
         let error = LoggerError::from(error);

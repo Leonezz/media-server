@@ -9,7 +9,9 @@ use stun_client::{
     errors::{AppError, AppResult},
 };
 use time::macros::format_description;
-use tracing_subscriber::{EnvFilter, fmt::time::LocalTime, util::SubscriberInitExt};
+use tracing_subscriber::{
+    EnvFilter, fmt::time::LocalTime, layer::SubscriberExt, util::SubscriberInitExt,
+};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 #[tokio::main]
@@ -144,6 +146,9 @@ async fn run() -> AppResult<()> {
             .with_writer(io::stderr)
             .log_internal_errors(false)
             .finish()
+            .with(tracing_subscriber::filter::filter_fn(
+                observability::allow_transport_log,
+            ))
             .try_init()
             .at(AppError::Logger)?;
     }

@@ -144,6 +144,13 @@ pub enum RtspClientError {
     WriteStallTimeout(Duration),
 }
 
+impl From<client_utils::errors::NetworkError> for RtspClientError {
+    #[track_caller]
+    fn from(error: client_utils::errors::NetworkError) -> Self {
+        Self::ClientUtils(error.into())
+    }
+}
+
 impl Diagnostic for RtspClientError {
     fn diagnostic(&self) -> Option<Reason> {
         let millis = |duration: &Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);

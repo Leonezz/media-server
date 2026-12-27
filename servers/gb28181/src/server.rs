@@ -1393,11 +1393,14 @@ async fn accept_tcp_passive_peer(
     expected_ip: IpAddr,
     call_id: &str,
 ) -> Option<TcpStream> {
+    let mut unexpected = FailureCount::default();
     loop {
         match tokio::time::timeout_at(deadline, listener.accept()).await {
             Ok(Ok((stream, addr))) if addr.ip() == expected_ip => return Some(stream),
             Ok(Ok((_, addr))) => {
-                tracing::warn!(call_id, %addr, expected = %expected_ip, "rejected TCP media peer IP mismatch");
+                if let Some(count) = unexpected.record_at(Instant::now()) {
+                    tracing::warn!(call_id, %addr, expected = %expected_ip, count, "rejected TCP media peer IP mismatch");
+                }
             }
             Ok(Err(error)) => {
                 log_failure!(
@@ -1493,7 +1496,7 @@ impl<'a> PsIngest<'a> {
             self.depacketizer.push_packet(&packet, &mut frames)
         })();
         if let Err(error) = result
-            && let Some(count) = self.failures.record()
+            && let Some(count) = self.failures.record_at(Instant::now())
         {
             log_failure!(
                 DEBUG,
