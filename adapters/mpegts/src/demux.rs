@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroU8,
     ops::Range,
+    sync::Arc,
 };
 
 use bytes::{Bytes, BytesMut};
@@ -295,12 +296,32 @@ impl DemuxedFrame {
 #[derive(Debug, Default)]
 struct CcTracker {
     expected_next: Option<u8>,
-    last_payload: Option<Bytes>,
+    last_packet: Option<TsPacket>,
     saw_duplicate: bool,
     non_pcr_vvc_flag: bool,
 }
 
 impl CcTracker {
+    // H.222.0 V9 §2.4.3.3: except for an updated PCR, every byte
+    // of the duplicate must match before that clock may advance VVC.
+    fn repeats_with_pcr(&self, pkt: &TsPacket) -> bool {
+        let Some(pcr) = pkt.adaptation_field.as_ref().and_then(|af| af.pcr) else {
+            return false;
+        };
+        let Some(mut last) = self.last_packet.clone() else {
+            return false;
+        };
+        let Some(old) = last
+            .adaptation_field
+            .as_mut()
+            .and_then(|af| af.pcr.as_mut())
+        else {
+            return false;
+        };
+        *old = pcr;
+        last == *pkt
+    }
+
     /// Returns `(is_duplicate, expected_cc_on_discontinuity)`.
     fn observe(&mut self, pkt: &TsPacket, non_pcr_vvc: bool) -> (bool, Option<u8>) {
         if pkt.pid.is_null() {
@@ -320,10 +341,10 @@ impl CcTracker {
             self.saw_duplicate = false;
             if has_payload {
                 self.expected_next = Some((pkt.continuity_counter + 1) & 0x0F);
-                self.last_payload = Some(pkt.payload.clone());
+                self.last_packet = Some(pkt.clone());
             } else {
                 self.expected_next = None;
-                self.last_payload = None;
+                self.last_packet = None;
             }
             return (false, Some(pkt.continuity_counter));
         }
@@ -332,14 +353,17 @@ impl CcTracker {
         }
         let Some(expected) = self.expected_next else {
             self.expected_next = Some((pkt.continuity_counter + 1) & 0x0F);
-            self.last_payload = Some(pkt.payload.clone());
+            self.last_packet = Some(pkt.clone());
             self.saw_duplicate = false;
             return (false, None);
         };
         let prev_cc = expected.wrapping_sub(1) & 0x0F;
         if pkt.continuity_counter == prev_cc
             && !self.saw_duplicate
-            && self.last_payload.as_ref() == Some(&pkt.payload)
+            && self
+                .last_packet
+                .as_ref()
+                .is_some_and(|last| last.payload == pkt.payload)
         {
             self.saw_duplicate = true;
             return (true, None);
@@ -347,8 +371,41 @@ impl CcTracker {
         self.saw_duplicate = false;
         let expected_on_disc = (pkt.continuity_counter != expected).then_some(expected);
         self.expected_next = Some((pkt.continuity_counter + 1) & 0x0F);
-        self.last_payload = Some(pkt.payload.clone());
+        self.last_packet = Some(pkt.clone());
         (false, expected_on_disc)
+    }
+}
+
+/// H.222.0 V9 §2.4.4.6. One entry per section of the current PAT is
+/// sufficient to prove removal. No program list or packet bytes are held.
+#[derive(Default)]
+struct PatCoverage {
+    transport_stream_id: u16,
+    version: u8,
+    contains_selected: Vec<Option<bool>>,
+}
+
+impl PatCoverage {
+    fn removed(&mut self, pat: &PatSection, selected: bool) -> bool {
+        let count = usize::from(pat.last_section_number) + 1;
+        if self.transport_stream_id != pat.transport_stream_id
+            || self.version != pat.version_number
+            || self.contains_selected.len() != count
+        {
+            self.transport_stream_id = pat.transport_stream_id;
+            self.version = pat.version_number;
+            self.contains_selected = vec![None; count];
+        }
+        let Some(slot) = self
+            .contains_selected
+            .get_mut(usize::from(pat.section_number))
+        else {
+            return false;
+        };
+        *slot = Some(selected);
+        self.contains_selected
+            .iter()
+            .all(|entry| *entry == Some(false))
     }
 }
 
@@ -383,6 +440,8 @@ enum PesState {
 #[derive(Debug)]
 struct PesBuffer {
     state: PesState,
+    // PTL may be updated while even the previous PES header is incomplete.
+    vvc_declarations: Option<Arc<[PmtStream]>>,
     bytes: BytesMut,
     packet_seqs: SmallVec<[u64; 8]>,
     header_slices: Vec<PacketSliceRef>,
@@ -584,6 +643,7 @@ pub struct MpegTsStreamDemuxEngine {
     in_sync: bool,
     discontinuity_pending: bool,
     pat_asm: PsiAssembler,
+    pat_coverage: PatCoverage,
     pmt_asm: PsiAssembler,
     selected_program: Option<u16>,
     pmt_pid: Option<Pid>,
@@ -620,6 +680,7 @@ impl MpegTsStreamDemuxEngine {
             in_sync: true,
             discontinuity_pending: false,
             pat_asm: PsiAssembler::default(),
+            pat_coverage: PatCoverage::default(),
             pmt_asm: PsiAssembler::default(),
             selected_program: config.program_number,
             pmt_pid: None,
@@ -767,6 +828,7 @@ impl MpegTsStreamDemuxEngine {
         self.input.clear();
         self.cc_trackers.clear();
         self.pat_asm.clear();
+        self.pat_coverage = PatCoverage::default();
         self.pmt_asm.clear();
         self.pes_buffers.clear();
         if let Some(vvc) = &mut self.vvc {
@@ -805,6 +867,7 @@ impl MpegTsStreamDemuxEngine {
         self.discontinuity_pending = true;
         self.cc_trackers.clear();
         self.pat_asm.clear();
+        self.pat_coverage = PatCoverage::default();
         self.pmt_asm.clear();
         self.discard_pending_media();
         Ok(())
@@ -1008,7 +1071,12 @@ impl MpegTsStreamDemuxEngine {
                     pid: demuxed_pkt.packet.pid.get(),
                 });
             }
-            if is_dup {
+            if is_dup
+                && (self.vvc.is_none()
+                    || self.pcr_pid != Some(demuxed_pkt.packet.pid)
+                    || !self.cc_trackers[&demuxed_pkt.packet.pid.get()]
+                        .repeats_with_pcr(&demuxed_pkt.packet))
+            {
                 continue;
             }
             if let Some(af) = &demuxed_pkt.packet.adaptation_field
@@ -1027,7 +1095,9 @@ impl MpegTsStreamDemuxEngine {
             if let Some(expected) = expected_cc {
                 self.handle_discontinuity(demuxed_pkt.packet.pid, &demuxed_pkt.packet, expected)?;
             }
-            self.process_packet(&demuxed_pkt, on_event)?;
+            if !is_dup {
+                self.process_packet(&demuxed_pkt, on_event)?;
+            }
             // Only this program's PCR can advance a sparse temporal subset.
             // Account for any PES bytes in this packet before using it.
             if self.pcr_pid == Some(demuxed_pkt.packet.pid)
@@ -1234,6 +1304,7 @@ impl MpegTsStreamDemuxEngine {
         }
         if pid == Pid::PAT {
             self.pat_asm.clear();
+            self.pat_coverage = PatCoverage::default();
         }
         Ok(())
     }
@@ -1266,6 +1337,7 @@ impl MpegTsStreamDemuxEngine {
         }
         if pid == Pid::PAT {
             self.pat_asm.clear();
+            self.pat_coverage = PatCoverage::default();
         }
         if self.config.cc_policy == CcDiscontinuityPolicy::Fail {
             return Err(MpegTsAdapterError::ContinuityDiscontinuity {
@@ -1363,6 +1435,7 @@ impl MpegTsStreamDemuxEngine {
                     .find(|p| p.program_number == wanted && p.program_number != 0),
                 None => section.programs.iter().find(|p| p.program_number != 0),
             };
+            let removed = self.pat_coverage.removed(&section, chosen.is_some());
             match chosen {
                 Some(prog) => {
                     self.selected_program = Some(prog.program_number);
@@ -1376,7 +1449,7 @@ impl MpegTsStreamDemuxEngine {
                         self.retain_active_pid_state();
                     }
                 }
-                None => {
+                None if removed => {
                     self.pmt_asm.clear();
                     self.pmt_pid = None;
                     self.pcr_pid = None;
@@ -1385,6 +1458,7 @@ impl MpegTsStreamDemuxEngine {
                     self.unsupported_pmt_seen = false;
                     self.retain_active_pid_state();
                 }
+                None => (),
             }
         }
         on_psi(&PsiEvent::Pat {
@@ -1494,7 +1568,7 @@ impl MpegTsStreamDemuxEngine {
                             .contains_key(&program.base().elementary_pid.get());
                     self.vvc = Some(Box::new(VvcStream::new(&program, remapped)));
                 } else if let Some(stream) = &mut self.vvc {
-                    stream.refresh_declarations(&program);
+                    stream.refresh_declarations(&program)?;
                     if self.pcr_pid != Some(section.pcr_pid) {
                         stream.forget_pcr();
                     }
@@ -1573,6 +1647,11 @@ impl MpegTsStreamDemuxEngine {
             packet_seqs.push(demuxed.packet_seq);
             let pes = PesBuffer {
                 state: PesState::Header { buf, slices },
+                vvc_declarations: self
+                    .vvc
+                    .as_ref()
+                    .filter(|_| self.streams.get(&pid_u16) == Some(&StreamCodec::Vvc))
+                    .map(|vvc| vvc.declarations.clone()),
                 bytes: BytesMut::new(),
                 packet_seqs,
                 header_slices: Vec::new(),

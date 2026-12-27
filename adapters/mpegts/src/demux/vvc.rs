@@ -4,6 +4,7 @@
 //! then commit complete pictures to one decoder in decoding order.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use codec_common::{
@@ -12,7 +13,7 @@ use codec_common::{
 };
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcAnnexBUnit, VvcAudPicType, VvcConfig,
-    VvcNaluHeader, VvcNaluType, VvcSyntax, access::VvcVideoParameters,
+    VvcDci, VvcNaluHeader, VvcNaluType, VvcSyntax, access::VvcVideoParameters,
 };
 use media_core::MediaFrame;
 use mpeg2_formats::{MODULO_33, signed_mod33_diff};
@@ -33,11 +34,20 @@ use crate::{
     MpegTsAdapterError as Error, MpegTsAdapterResult as Result, PCR_TIMESCALE, TsClockUnwrapper,
 };
 
+// A later PMT can arrive before an AU is delimited, or between the
+// fragments of its AUD. Preserve the declaration at each PES start until
+// the first byte of the AU (and its applicable timestamp) is known.
+#[derive(Clone)]
+struct BoundPes {
+    source: VvcPesSource,
+    declarations: Arc<[PmtStream]>,
+}
+
 #[derive(Default)]
 struct Pending {
     bytes: BytesMut,
     map: TrackedSliceMap,
-    pes: Vec<VvcPesSource>,
+    pes: Vec<BoundPes>,
     packet_seqs: SmallVec<[u64; 8]>,
     scan: usize,
     saw_aud: bool,
@@ -85,17 +95,17 @@ impl Time {
 
 struct RawAu {
     bytes: Bytes,
-    pes: Vec<VvcPesSource>,
+    pes: Vec<BoundPes>,
     slices: Vec<PacketSliceRef>,
     packet_seqs: SmallVec<[u64; 8]>,
     time: Time,
     terminal: Option<VvcNaluType>,
 }
 
-fn packet_ids(pes: &[VvcPesSource], slices: &[PacketSliceRef]) -> SmallVec<[u64; 8]> {
+fn packet_ids(pes: &[BoundPes], slices: &[PacketSliceRef]) -> SmallVec<[u64; 8]> {
     let mut ids: SmallVec<[u64; 8]> = pes
         .iter()
-        .flat_map(|p| &p.header_slices)
+        .flat_map(|p| &p.source.header_slices)
         .chain(slices)
         .map(|s| s.packet_seq)
         .collect();
@@ -255,23 +265,23 @@ impl Pending {
         let slices = self.map.sub_slices(0..len);
         self.map.drain_prefix(len);
         let mut pes = std::mem::take(&mut self.pes);
-        let split = pes.partition_point(|p| p.au_range.start < len);
+        let split = pes.partition_point(|p| p.source.au_range.start < len);
         self.pes = pes.split_off(split);
         let mut same_first_pes = false;
         if let Some(last) = pes.last_mut()
-            && last.au_range.end > len
+            && last.source.au_range.end > len
         {
             let mut rest = last.clone();
-            rest.pes_range.start += len - last.au_range.start;
-            rest.au_range.start = len;
-            last.au_range.end = len;
-            last.pes_range.end = rest.pes_range.start;
+            rest.source.pes_range.start += len - last.source.au_range.start;
+            rest.source.au_range.start = len;
+            last.source.au_range.end = len;
+            last.source.pes_range.end = rest.source.pes_range.start;
             self.pes.insert(0, rest);
             same_first_pes = split == 1;
         }
         for part in &mut self.pes {
-            part.au_range.start -= len;
-            part.au_range.end -= len;
+            part.source.au_range.start -= len;
+            part.source.au_range.end -= len;
         }
         let time = std::mem::take(&mut self.time);
         self.scan = 0;
@@ -325,17 +335,17 @@ impl RawAu {
         self.bytes = bytes.freeze();
         self.packet_seqs.extend(suffix.packet_seqs);
         self.slices.extend(suffix.slices);
-        self.pes.extend(suffix.pes.into_iter().map(|mut source| {
-            source.au_range.start += offset;
-            source.au_range.end += offset;
-            source
+        self.pes.extend(suffix.pes.into_iter().map(|mut part| {
+            part.source.au_range.start += offset;
+            part.source.au_range.end += offset;
+            part
         }));
         self.terminal = suffix.terminal;
     }
 }
 
 struct Elementary {
-    declaration: PmtStream,
+    pid: Pid,
     pending: Pending,
     ready: VecDeque<RawAu>,
     seeking_aud: bool,
@@ -343,7 +353,7 @@ struct Elementary {
 
 impl Elementary {
     fn pid(&self) -> Pid {
-        self.declaration.elementary_pid
+        self.pid
     }
 
     fn head(&self) -> Option<i128> {
@@ -358,8 +368,10 @@ impl Elementary {
         None
     }
 
-    fn matches(&self, next: &PmtStream) -> bool {
-        if self.pid() != next.elementary_pid || self.declaration.stream_type != next.stream_type {
+    fn matches(previous: &PmtStream, next: &PmtStream) -> bool {
+        if previous.elementary_pid != next.elementary_pid
+            || previous.stream_type != next.stream_type
+        {
             return false;
         }
         // An SPS change can update the advertised profile, tier or level
@@ -377,7 +389,7 @@ impl Elementary {
             }
             _ => a == b,
         };
-        let old = &self.declaration.descriptors;
+        let old = &previous.descriptors;
         let new = &next.descriptors;
         old == new
             || (old.len() == new.len()
@@ -441,7 +453,7 @@ impl Elementary {
                     || (p.terminal.is_some_and(|(kind, end)| {
                         kind == VvcNaluType::EobNut || end == p.bytes.len()
                     }) && p.pes.last().is_some_and(|last| {
-                        last.header.payload_len() == Some(last.pes_range.end)
+                        last.source.header.payload_len() == Some(last.source.pes_range.end)
                     })))
     }
 
@@ -468,11 +480,16 @@ impl Elementary {
         for slice in pes.payload_slices {
             pending.map.push(slice);
         }
-        pending.pes.push(VvcPesSource {
-            header,
-            header_slices: pes.header_slices,
-            au_range: offset..offset + len,
-            pes_range: 0..len,
+        pending.pes.push(BoundPes {
+            declarations: pes
+                .vvc_declarations
+                .expect("VVC PES captured its PMT at PUSI"),
+            source: VvcPesSource {
+                header,
+                header_slices: pes.header_slices,
+                au_range: offset..offset + len,
+                pes_range: 0..len,
+            },
         });
         if self.seeking_aud {
             self.seeking_aud = !pending.seek_aud();
@@ -536,10 +553,14 @@ enum SegmentTail {
 
 pub(super) struct VvcStream {
     elements: Vec<Elementary>,
+    pub(super) declarations: Arc<[PmtStream]>,
     observations: VvcTemporalObservations,
     order: DecodeOrder,
     assembler: VvcAccessUnitAssembler,
     last_config: Option<VvcConfig>,
+    // H.266 V4 §7.4.3.1 compares the complete DCI content, including
+    // extension data, across all CVSs of the bitstream.
+    dci: Option<(Bytes, VvcDci)>,
     // H.266 §7.4.2.2 already restricts VPS/SPS to TID 0 pictures.
     // A PPS can be repeated in a subset, but its content must occur on
     // the base PID (§2.23.1). Keep only detached PPS payloads by slot.
@@ -594,16 +615,22 @@ impl VvcStream {
                 .elements()
                 .iter()
                 .map(|e| Elementary {
-                    declaration: e.stream.clone(),
+                    pid: e.stream.elementary_pid,
                     pending: Pending::default(),
                     ready: VecDeque::new(),
                     seeking_aud: remapped,
                 })
                 .collect(),
+            declarations: program
+                .elements()
+                .iter()
+                .map(|e| e.stream.clone())
+                .collect(),
             observations: program.temporal_observations(),
             order: DecodeOrder::default(),
             assembler: VvcAccessUnitAssembler::default(),
             last_config: None,
+            dci: None,
             base_pps: BTreeMap::new(),
             recovering: remapped,
             tail: SegmentTail::Open,
@@ -614,23 +641,33 @@ impl VvcStream {
         // Reordering independent sibling declarations does not change the
         // transport or retire the active parameter-set history.
         self.elements.len() == program.elements().len()
-            && self
-                .elements
-                .iter()
-                .all(|e| program.elements().iter().any(|p| e.matches(p.stream)))
+            && self.declarations.iter().all(|e| {
+                program
+                    .elements()
+                    .iter()
+                    .any(|p| Elementary::matches(e, p.stream))
+            })
     }
 
-    pub(super) fn refresh_declarations(&mut self, program: &VvcProgram<'_>) {
-        for e in &mut self.elements {
-            let next = program
-                .elements()
-                .iter()
-                .find(|p| p.stream.elementary_pid == e.pid())
-                .expect("unchanged VVC PID mapping");
-            if &e.declaration != next.stream {
-                e.declaration.clone_from(next.stream);
+    pub(super) fn refresh_declarations(&mut self, program: &VvcProgram<'_>) -> Result<()> {
+        if self
+            .declarations
+            .iter()
+            .all(|e| program.elements().iter().any(|p| p.stream == e))
+        {
+            return Ok(());
+        }
+        if let Some((_, dci)) = &self.dci {
+            for member in program.elements() {
+                check_dci(member.stream, dci)?;
             }
         }
+        self.declarations = program
+            .elements()
+            .iter()
+            .map(|e| e.stream.clone())
+            .collect();
+        Ok(())
     }
 
     pub(super) fn pid(&self) -> Pid {
@@ -690,6 +727,7 @@ impl VvcStream {
         self.order = DecodeOrder::default();
         self.assembler.reset();
         self.last_config = None;
+        self.dci = None;
         self.base_pps.clear();
         self.recovering = true;
         self.tail = SegmentTail::Open;
@@ -698,7 +736,7 @@ impl VvcStream {
     fn begin(&mut self, index: usize, clock: &mut TsClockUnwrapper) -> Result<()> {
         let layered = self.elements.len() > 1;
         let e = &mut self.elements[index];
-        let header = &e.pending.pes[0].header;
+        let header = &e.pending.pes[0].source.header;
         if !layered {
             e.pending.time = Time::from_header(header, clock)?;
         } else if let Some(pts) = header.pts {
@@ -1085,7 +1123,32 @@ impl VvcStream {
                 MpegTsFormatError::InvalidVvcProgram { reason, .. } => e.unsupported(reason),
                 other => other.into(),
             })?;
-        e.check_declaration(&unit)?;
+        let declarations = &raw.pes[0].declarations;
+        let declaration = declarations
+            .iter()
+            .find(|stream| stream.elementary_pid == physical_pid)
+            .expect("unchanged temporal PID mapping");
+        e.check_declaration(&unit, declaration)?;
+        for (nal, ()) in unit.units() {
+            let VvcSyntax::Dci(dci) = nal.syntax() else {
+                continue;
+            };
+            if let Some((previous, _)) = &self.dci {
+                if previous != nal.payload() {
+                    return Err(e.unsupported("VVC DCI changed within a bitstream"));
+                }
+                continue;
+            }
+            if nal.encoded_len() > VvcConfig::MAX_PARAMETER_BYTES {
+                return Err(e.unsupported("VVC DCI exceeds the parameter-set budget"));
+            }
+            self.dci = Some((Bytes::copy_from_slice(nal.payload()), dci.clone()));
+        }
+        if let Some((_, dci)) = &self.dci {
+            for member in declarations.iter() {
+                check_dci(member, dci)?;
+            }
+        }
         if self.elements.len() > 1 {
             self.check_base_sets(index, &unit)?;
         }
@@ -1094,7 +1157,7 @@ impl VvcStream {
             _ => SegmentTail::Open,
         };
         let time = match raw.time {
-            Time::Queued(_) => Time::from_header(&raw.pes[0].header, out.clock)?,
+            Time::Queued(_) => Time::from_header(&raw.pes[0].source.header, out.clock)?,
             other => other,
         };
         let (pts_ns, dts_ns, pts_ticks_rel, dts_ticks_rel) = match time {
@@ -1115,7 +1178,7 @@ impl VvcStream {
         let pes_header_ref = raw
             .pes
             .first()
-            .and_then(|p| p.header_slices.first())
+            .and_then(|p| p.source.header_slices.first())
             .cloned();
         if self.last_config.as_ref() != Some(unit.config()) {
             self.last_config = Some(unit.config().clone());
@@ -1182,7 +1245,10 @@ impl VvcStream {
             pes_header_ref,
             payload_slices: raw.slices.clone(),
             framed_slices: raw.slices,
-            vvc_source: Some(Box::new(VvcAccessUnitSource { pes: raw.pes, nals })),
+            vvc_source: Some(Box::new(VvcAccessUnitSource {
+                pes: raw.pes.into_iter().map(|part| part.source).collect(),
+                nals,
+            })),
             after_discontinuity,
             is_synthesized_config: false,
         });
@@ -1255,12 +1321,32 @@ fn pcr_proves_order(config: &VvcConfig) -> bool {
     })
 }
 
+// H.222.0 V9 §2.6.130 applies the DCI to the complete representation,
+// including PIDs which never carry a DCI NAL themselves. An individual
+// SPS can signal a lower level or a subset profile.
+fn check_dci(stream: &PmtStream, dci: &VvcDci) -> Result<()> {
+    for descriptor in &stream.descriptors {
+        if let TsDescriptor::VvcVideo(video) = descriptor
+            && !dci.profile_tier_levels.iter().any(|ptl| {
+                ptl.general_profile_idc == video.profile_idc
+                    && ptl.general_tier_flag == video.tier_flag
+                    && ptl.general_sub_profile_idc == video.sub_profile_idc
+                    && ptl.ptl_frame_only_constraint_flag == video.frame_only_constraint_flag
+                    && ptl.general_level_idc == video.level_idc
+            })
+        {
+            return Err(Error::UnsupportedVvc {
+                pid: stream.elementary_pid.get(),
+                reason: "VVC video descriptor conflicts with DCI",
+            });
+        }
+    }
+    Ok(())
+}
+
 impl Elementary {
-    // §2.6.130 distinguishes the whole stream from an individual sequence.
-    // An SPS can signal a lower level or a subset profile. Only DCI provides
-    // a corresponding stream-wide profile/tier/level for an equality check.
-    fn check_declaration(&self, unit: &VvcAccessUnit) -> Result<()> {
-        for descriptor in &self.declaration.descriptors {
+    fn check_declaration(&self, unit: &VvcAccessUnit, declaration: &PmtStream) -> Result<()> {
+        for descriptor in &declaration.descriptors {
             let video = match descriptor {
                 TsDescriptor::VvcVideo(video) => video,
                 TsDescriptor::VvcTimingAndHrd(hrd) => {
@@ -1282,20 +1368,6 @@ impl Elementary {
                 return Err(self.unsupported(
                     "HDR/WCG signalling requires at least ten coded bits per sample",
                 ));
-            }
-            for (nal, ()) in unit.units() {
-                if let VvcSyntax::Dci(dci) = nal.syntax()
-                    && !dci.profile_tier_levels.iter().any(|ptl| {
-                        ptl.general_profile_idc == video.profile_idc
-                            && ptl.general_tier_flag == video.tier_flag
-                            && ptl.general_sub_profile_idc == video.sub_profile_idc
-                            && ptl.ptl_frame_only_constraint_flag
-                                == video.frame_only_constraint_flag
-                            && ptl.general_level_idc == video.level_idc
-                    })
-                {
-                    return Err(self.unsupported("VVC video descriptor conflicts with DCI"));
-                }
             }
         }
         Ok(())

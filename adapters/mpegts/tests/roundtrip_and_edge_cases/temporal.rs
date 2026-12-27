@@ -1591,3 +1591,292 @@ fn sparse_clock_probe_waits_for_complete_input_and_restores_the_original_sources
         }
     }
 }
+
+fn with_dci(mut bytes: Vec<u8>, level: u8) -> Vec<u8> {
+    let parsed = VvcAnnexB::decode_exact(bytes.as_slice()).unwrap();
+    let aud = &parsed.units()[0];
+    assert_eq!(aud.nal.header().nal_unit_type, VvcNaluType::AudNut);
+    bytes.splice(
+        aud.packet.end..aud.packet.end,
+        [0, 0, 0, 1, 0, 0x69, 0, 2, level, 0x80, 0, 0x40],
+    );
+    bytes
+}
+
+#[test]
+fn dci_constrains_all_temporal_descriptors_and_must_not_change_between_idrs() {
+    let pictures = pictures();
+    let first = with_dci(pictures[0].clone(), 64);
+    for offender in [None, Some(PID), Some(HIGH)] {
+        let mut streams = declarations(&[(PID, 0, 2), (HIGH, 3, 5)]);
+        if let Some(p) = offender {
+            let stream = streams
+                .iter_mut()
+                .find(|e| e.elementary_pid == pid(p))
+                .unwrap();
+            for descriptor in &mut stream.descriptors {
+                if let TsDescriptor::VvcVideo(video) = descriptor {
+                    assert!(video.frame_only_constraint_flag);
+                    video.frame_only_constraint_flag = false;
+                }
+            }
+        }
+        let mut raw = start(streams);
+        raw.extend(send(PID, &mut 5, BASE, 0, &first));
+        let mut high = 14;
+        for (i, data) in pictures.iter().enumerate().skip(1) {
+            raw.extend(send(HIGH, &mut high, BASE, i, data));
+        }
+        let result = trace(&raw, 79, Default::default());
+        if let Some(p) = offender {
+            assert!(
+                matches!(result, Err(MpegTsAdapterError::UnsupportedVvc { pid, .. }) if pid == p),
+                "offender {p}"
+            );
+        } else {
+            let frames = result.unwrap();
+            assert_eq!(videos(&frames).len(), 12);
+            for df in videos(&frames) {
+                check_source(&raw, df, 0);
+            }
+        }
+    }
+    for level in [64, 67] {
+        let mut cc = 3;
+        let raw = [
+            start(implicit_pair()),
+            pes(PID, &mut cc, Some(BASE), None, &first),
+            pes(
+                PID,
+                &mut cc,
+                Some(BASE + STEP),
+                None,
+                &with_dci(pictures[0].clone(), level),
+            ),
+        ]
+        .concat();
+        let result = trace(&raw, 131, Default::default());
+        if level == 64 {
+            assert_eq!(videos(&result.unwrap()).len(), 2);
+        } else {
+            assert!(matches!(
+                result,
+                Err(MpegTsAdapterError::UnsupportedVvc { pid: PID, .. })
+            ));
+        }
+    }
+}
+
+fn pat_part(tsid: u16, version: u8, section: u8, selected: bool, cc: u8) -> Vec<u8> {
+    use mpegts_formats::{PatProgram, PatSection};
+    let mut pat = PatSection::new(
+        tsid,
+        version,
+        vec![PatProgram {
+            program_number: if selected { 1 } else { 2 + u16::from(section) },
+            pid: pid(if selected {
+                DEFAULT_PMT_PID
+            } else {
+                DEFAULT_PMT_PID + 1 + u16::from(section)
+            }),
+        }],
+    )
+    .unwrap();
+    pat.section_number = section;
+    pat.last_section_number = 1;
+    wrap_psi_packet(Pid::PAT, cc, &pat.encode_to_bytes().unwrap())
+}
+
+#[test]
+fn an_absent_program_in_one_pat_section_is_not_a_removal_from_the_table() {
+    let [idr, trail] = tid1_prefix_aps_units();
+    for program_number in [None, Some(1)] {
+        let mut raw = [
+            pat_part(1, 0, 0, true, 0),
+            pat_part(1, 0, 1, false, 1),
+            update(implicit_pair(), 0, 0),
+            pes(PID, &mut 6, Some(BASE), None, &body(&idr)),
+            // New current version in reverse arrival order, including a
+            // repeated section. Do not infer removal on the first section.
+            pat_part(1, 1, 1, false, 2),
+            pat_part(1, 1, 1, false, 3),
+            pat_part(1, 1, 0, true, 4),
+            pes(HIGH, &mut 1, Some(BASE + STEP), None, &body(&trail)),
+        ]
+        .concat();
+        let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+            program_number,
+            ..Default::default()
+        });
+        let mut frames = vec![];
+        demux.push_bytes_traced(&raw, collect(&mut frames)).unwrap();
+        assert_eq!(demux.stream_info().unwrap().video_pid, Some(pid(PID)));
+        demux.finish_eof_traced(collect(&mut frames)).unwrap();
+        assert_eq!(videos(&frames).len(), 2);
+        for df in videos(&frames) {
+            check_source(&raw, df, 0);
+        }
+        // Do not combine different transport stream IDs or versions.
+        for (cc, part) in [
+            pat_part(1, 2, 0, false, 5),
+            pat_part(2, 2, 1, false, 6),
+            pat_part(2, 3, 0, false, 7),
+            pat_part(2, 3, 1, false, 8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            raw.extend(&part);
+            demux
+                .push_bytes_traced(&part, collect(&mut frames))
+                .unwrap();
+            assert_eq!(demux.stream_info().is_none(), cc == 3);
+        }
+    }
+}
+
+#[test]
+fn duplicate_payload_may_advance_the_selected_pcr_across_wrap_without_new_sources() {
+    let base = (1u64 << 33) - 1;
+    let mut cc = 9;
+    let mut raw = [
+        start(implicit_pair()),
+        pes(PID, &mut cc, Some(base), None, &VTM[..SECOND]),
+    ]
+    .concat();
+    let source_seq = (raw.len() / TS_PACKET_LEN) as u64;
+    let second = &VTM[SECOND..THIRD];
+    let header = PesHeader::with_timestamps(
+        stream_id::VIDEO_MIN,
+        second.len(),
+        Some(Timestamp33::new_masked(base + STEP)),
+        None,
+        false,
+    )
+    .unwrap()
+    .encode_to_bytes()
+    .unwrap();
+    let data = [&header[..], second].concat();
+    let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+    let mut frames = vec![];
+    let mut offset = 0;
+    for (i, ticks) in [base - 1, base + 1].into_iter().enumerate() {
+        let af = AdaptationField {
+            pcr: Some(Pcr::new(Timestamp33::new_masked(ticks).get(), 0).unwrap()),
+            ..Default::default()
+        };
+        let (pkt, used) = TsPacket::pack_payload(pid(PID), true, cc, Some(af), &data).unwrap();
+        assert_eq!(used, data.len());
+        if i == 1 {
+            // The same CC and payload cannot authorize a clock change if
+            // another header bit changed as well (§2.4.3.3).
+            let mut altered = pkt.clone();
+            altered.transport_priority = !altered.transport_priority;
+            let mut invalid = MpegTsStreamDemuxEngine::new(Default::default());
+            let mut out = Vec::new();
+            invalid.push_bytes(&raw, &mut out).unwrap();
+            invalid
+                .push_bytes(&altered.encode_to_bytes().unwrap(), &mut out)
+                .unwrap();
+            assert_eq!(invalid.latest_pcr().unwrap().base, base - 1);
+            assert!(out.is_empty());
+        }
+        raw.extend(pkt.encode_to_bytes().unwrap());
+        demux
+            .push_bytes_traced(&raw[offset..], collect(&mut frames))
+            .unwrap();
+        offset = raw.len();
+        assert_eq!(frames.len(), 2 * i);
+    }
+    assert_eq!(
+        demux.pending_vvc_packet_seqs().collect::<Vec<_>>(),
+        [source_seq]
+    );
+    demux.finish_eof_traced(collect(&mut frames)).unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[2].packet_seqs.as_slice(), [source_seq]);
+    assert_eq!(frames[2].dts_ticks_rel, STEP);
+    assert_eq!(demux.cc_discontinuities(), 0);
+    for df in videos(&frames) {
+        check_source(&raw, df, 0);
+    }
+}
+
+#[test]
+fn a_ptl_update_never_relabels_the_dci_of_an_earlier_pes() {
+    let bytes = pictures();
+    let first = with_dci(bytes[0].clone(), 64);
+    let good = declarations(&[(PID, 0, 2), (HIGH, 3, 5)]);
+    let mut bad = good.clone();
+    for descriptor in &mut bad[1].descriptors {
+        if let TsDescriptor::VvcVideo(video) = descriptor {
+            video.frame_only_constraint_flag = false;
+        }
+    }
+    for bad_first in [true, false] {
+        let (old, new) = if bad_first {
+            (&bad, &good)
+        } else {
+            (&good, &bad)
+        };
+        let first_pes = send(PID, &mut 6, BASE, 0, &first);
+        for split in [TS_PACKET_LEN, first_pes.len()] {
+            let raw = [
+                start(old.clone()),
+                first_pes[..split].to_vec(),
+                update(new.clone(), 1, 1),
+                first_pes[split..].to_vec(),
+                send(HIGH, &mut 5, BASE, 1, &bytes[1]),
+            ]
+            .concat();
+            let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+            let mut frames = vec![];
+            demux.push_bytes_traced(&raw, collect(&mut frames)).unwrap();
+            assert!(matches!(
+                demux.finish_eof_traced(collect(&mut frames)),
+                Err(MpegTsAdapterError::UnsupportedVvc { pid: HIGH, .. })
+            ));
+            assert_eq!(frames.len(), if bad_first { 0 } else { 2 });
+            if !bad_first {
+                check_source(&raw, &frames[1], 0);
+            }
+        }
+    }
+
+    // With a committed DCI a contradictory update can be rejected at
+    // the PMT itself, before changing clocks, packet queues or bindings.
+    let mut high = 3;
+    let mut raw = [
+        start(good.clone()),
+        send(PID, &mut 6, BASE, 0, &first),
+        send(HIGH, &mut high, BASE, 1, &bytes[1]),
+        send(HIGH, &mut high, BASE, 2, &bytes[2]),
+        clock_packet(PID, BASE),
+    ]
+    .concat();
+    let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+    let mut frames = vec![];
+    demux.push_bytes_traced(&raw, collect(&mut frames)).unwrap();
+    assert_eq!(frames.len(), 2);
+    let before = demux.pending_vvc_packet_seqs().collect::<Vec<_>>();
+    assert!(!before.is_empty());
+    let invalid = update(bad, 1, 1);
+    raw.extend(&invalid);
+    assert!(matches!(
+        demux.push_bytes_traced(&invalid, collect(&mut frames)),
+        Err(MpegTsAdapterError::UnsupportedVvc { pid: HIGH, .. })
+    ));
+    assert_eq!(demux.pending_vvc_packet_seqs().collect::<Vec<_>>(), before);
+    let offset = raw.len();
+    raw.extend(update(good, 1, 2));
+    raw.extend(send(HIGH, &mut high, BASE, 3, &bytes[3]));
+    demux
+        .push_bytes_traced(&raw[offset..], collect(&mut frames))
+        .unwrap();
+    demux.finish_eof_traced(collect(&mut frames)).unwrap();
+    assert_eq!(videos(&frames).len(), 4);
+    for df in videos(&frames) {
+        assert!(!df.after_discontinuity);
+        check_source(&raw, df, 0);
+    }
+}
