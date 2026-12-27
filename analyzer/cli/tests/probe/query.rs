@@ -96,6 +96,8 @@ fn durations_resolve_one_real_default_before_selection_and_pagination() {
     ))
     .unwrap();
     assert_eq!(plan["data"]["rows"][0]["result"]["data"], fragment["data"]);
+    // The original flat recording remains outside the fragment layout.
+    probe(&["query", "durations", file, "--same-source-as", "0"], 4);
     probe(&["query", "durations", file, "--moof", "0"], 2);
     probe(&["query", "durations", "--demo"], 4);
     probe(&["query", "timing", "--demo", "--same-source-as", "0"], 2);
