@@ -407,6 +407,35 @@ fn document_and_segment_keep_values_previously_consumed_as_annotations() {
 }
 
 #[test]
+fn track_language_defaults_do_not_create_source_fields() {
+    let head = b"\xd7\x81\x01\x73\xc5\x81\x02\x83\x81\x01\x86\x85V_VP9";
+    for (fields, legacy, bcp47, effective) in [
+        (&b""[..], None, None, "eng"),
+        (b"\x22\xb5\x9c\x80", Some(""), None, "eng"),
+        (b"\x22\xb5\x9c\x83und", Some("und"), None, "und"),
+        (b"\x22\xb5\x9d\x85pt-BR", None, Some("pt-BR"), "pt-BR"),
+    ] {
+        let raw = element(&[0xae], &[head.as_slice(), fields].concat());
+        let Value::Track(track) = check(&raw).value else {
+            panic!()
+        };
+        assert_eq!(track.language.as_deref(), legacy);
+        assert_eq!(track.language_bcp47.as_deref(), bcp47);
+        assert_eq!(track.effective_language(), effective);
+        let report = Record::inspect_bytes_with(Bytes::from(raw), SizeLimit::default());
+        for (field, expected) in [("language", legacy), ("language_bcp47", bcp47)] {
+            let node = report.tree.find_by_path(field);
+            assert_eq!(node.is_some(), expected.is_some());
+            if let Some(text) = expected {
+                let node = node.unwrap();
+                assert_eq!(node.value, SyntaxValue::Text(text.into()));
+                assert_eq!(node.span.effective_bits as usize, text.len() * 8);
+            }
+        }
+    }
+}
+
+#[test]
 fn track_languages_and_nested_extensions_retain_distinct_source_ranges() {
     let head = b"\xd7\x81\x01\x73\xc5\x81\x02\x83\x81\x01\x86\x85V_VP9";
     let video = element(
@@ -427,7 +456,7 @@ fn track_languages_and_nested_extensions_retain_distinct_source_ranges() {
     };
     assert_eq!(track.language.as_deref(), Some("chi"));
     assert_eq!(track.language_bcp47.as_deref(), Some("zh-CN"));
-    assert_eq!(track.effective_language(), Some("zh-CN"));
+    assert_eq!(track.effective_language(), "zh-CN");
     assert_eq!(record.extras.len(), 3);
     assert_eq!(record.extras[0].crc32, Some(0x04030201));
     for (item, id) in record.extras[1..].iter().zip([0x4142, 0x4143]) {

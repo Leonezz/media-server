@@ -15,6 +15,7 @@ const CONTENT_ENCODINGS: u32 = 0x6d80;
 const NAME: u32 = 0x536e;
 const LANGUAGE: u32 = 0x22b59c;
 const LANGUAGE_BCP47: u32 = 0x22b59d;
+const DEFAULT_LANGUAGE: &str = "eng";
 const FLAG_LACING: u32 = 0x9c;
 const DEFAULT_DURATION: u32 = 0x23e383;
 const TRACK_TIMESTAMP_SCALE: u32 = 0x23314f;
@@ -76,7 +77,7 @@ pub struct Track {
     pub name: Option<String>,
     #[wire(
         semantics = "5.1.4.1.19",
-        doc = "Legacy Matroska language identifier, superseded by LanguageBCP47 when present."
+        doc = "Legacy Matroska language identifier. Defaults to eng and is superseded by LanguageBCP47 when present."
     )]
     pub language: Option<String>,
     #[wire(semantics = "5.1.4.1.20", doc = "BCP 47 language tag for the track.")]
@@ -124,9 +125,13 @@ pub struct Track {
 }
 
 impl Track {
-    /// A BCP 47 tag takes precedence without changing the legacy Language field.
-    pub fn effective_language(&self) -> Option<&str> {
-        self.language_bcp47.as_deref().or(self.language.as_deref())
+    /// RFC 9559 §5.1.4.1.19 gives LanguageBCP47 precedence and defaults
+    /// an omitted or empty Language to `eng`. Keep both wire fields intact.
+    pub fn effective_language(&self) -> &str {
+        self.language_bcp47
+            .as_deref()
+            .or(self.language.as_deref().filter(|tag| !tag.is_empty()))
+            .unwrap_or(DEFAULT_LANGUAGE)
     }
 }
 
