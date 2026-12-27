@@ -14,12 +14,13 @@ use codec_h264::nalu_type::NALUType;
 use codec_hevc::nalu::{HevcNalUnit, HevcNaluType};
 use codec_mp3::{Mp3Header, MpegVersion};
 use codec_opus::head::OpusChannelMapping;
+use codec_vvc::{VvcAccessUnit, VvcConfig, VvcNaluType};
 use media_core::MediaFrame;
 use mpegts_formats::{
     AdaptationField, OpusAudioHeader, PatProgram, PatSection, Pcr, PesHeader, Pid, PmtSection,
     PmtStream, TS_PACKET_LEN, Timestamp33, TsDescriptor, TsPacket, stream_id, stream_type,
 };
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{ByteReader, ByteWriter, NaluPackaging, WireDecode, WireEncode, WireEncodeWith};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
@@ -75,6 +76,13 @@ enum VideoTrackState {
         pps: Vec<Bytes>,
         force_ps: bool,
     },
+    Vvc {
+        /// Expected configuration of the next picture.
+        config: VvcConfig,
+        /// Only a completed AU can establish inherited suffix APS on this output.
+        in_band: Option<VvcConfig>,
+        force_ps: bool,
+    },
 }
 
 impl VideoTrackState {
@@ -82,6 +90,7 @@ impl VideoTrackState {
         match self {
             Self::H264 { .. } => stream_type::AVC,
             Self::Hevc { .. } => stream_type::HEVC,
+            Self::Vvc { .. } => stream_type::VVC,
         }
     }
 }
@@ -167,10 +176,9 @@ impl MpegTsMuxer {
                 "program_number must be non-zero (0 is reserved for NIT)",
             ));
         }
-        let is_reserved = |pid: Pid| pid.get() <= 0x000F || pid == Pid::NULL;
-        if is_reserved(config.pmt_pid)
-            || is_reserved(config.video_pid)
-            || is_reserved(config.audio_pid)
+        if !config.pmt_pid.is_assignable()
+            || !config.video_pid.is_assignable()
+            || !config.audio_pid.is_assignable()
             || config.pmt_pid == config.video_pid
             || config.pmt_pid == config.audio_pid
             || config.video_pid == config.audio_pid
@@ -203,6 +211,9 @@ impl MpegTsMuxer {
     pub fn mark_segment_boundary(&mut self) {
         self.last_psi_ns = None;
         self.last_pcr_ns = None;
+        if let Some(VideoTrackState::Vvc { force_ps, .. }) = &mut self.video {
+            *force_ps = true;
+        }
     }
 
     /// Mux one [`MediaFrame`] into zero or more 188-byte TS packets appended to `out`.
@@ -342,6 +353,26 @@ impl MpegTsMuxer {
                 });
                 Ok(())
             }
+            VideoConfig::Vvc(cfg) => {
+                let in_band = match &self.video {
+                    Some(VideoTrackState::Vvc { config, .. }) if config == cfg.as_ref() => {
+                        // A demuxer can announce an APS already carried by the
+                        // preceding picture. Do not repeat it before this one.
+                        return Ok(());
+                    }
+                    Some(VideoTrackState::Vvc { in_band, .. }) => in_band.clone(),
+                    _ => {
+                        self.bump_pmt();
+                        None
+                    }
+                };
+                self.video = Some(VideoTrackState::Vvc {
+                    config: cfg.as_ref().clone(),
+                    in_band,
+                    force_ps: true,
+                });
+                Ok(())
+            }
             other => Err(MpegTsAdapterError::UnsupportedVideoCodec(
                 VideoCodecCommon::from(other),
             )),
@@ -400,6 +431,11 @@ impl MpegTsMuxer {
     fn bump_pmt(&mut self) {
         if self.psi_dirty {
             return;
+        }
+        // A new PMT generation may be triggered by an audio track. A reader
+        // starting at that generation still needs in-band VVC parameter sets.
+        if let Some(VideoTrackState::Vvc { force_ps, .. }) = &mut self.video {
+            *force_ps = true;
         }
         self.pmt_version = (self.pmt_version + 1) & 0x1F;
         self.psi_dirty = true;
@@ -479,17 +515,15 @@ impl MpegTsMuxer {
         payload: &VideoFrameUnit,
         out: &mut BytesMut,
     ) -> MpegTsAdapterResult<()> {
-        if !matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC) {
-            return Err(MpegTsAdapterError::UnsupportedVideoCodec(codec));
-        }
         // Build the complete Annex-B AU before touching PAT/PMT, CCs, or `out`.
-        let au = match (codec, payload) {
+        let (au, is_keyframe) = match (codec, payload) {
             (VideoCodecCommon::AVC, VideoFrameUnit::H264 { nal_units }) => {
-                self.build_h264_au(is_keyframe, nal_units)?
+                (self.build_h264_au(is_keyframe, nal_units)?, is_keyframe)
             }
             (VideoCodecCommon::HEVC, VideoFrameUnit::Hevc { nal_units }) => {
-                self.build_hevc_au(is_keyframe, nal_units)?
+                (self.build_hevc_au(is_keyframe, nal_units)?, is_keyframe)
             }
+            (VideoCodecCommon::VVC, _) => self.build_vvc_au(payload)?,
             _ => return Err(MpegTsAdapterError::UnsupportedVideoCodec(codec)),
         };
 
@@ -521,6 +555,59 @@ impl MpegTsMuxer {
             &au,
             out,
         )
+    }
+
+    fn build_vvc_au(&mut self, payload: &VideoFrameUnit) -> MpegTsAdapterResult<(BytesMut, bool)> {
+        let VideoFrameUnit::Vvc { unit } = payload else {
+            return Err(MpegTsAdapterError::UnsupportedVideoCodec(
+                VideoCodecCommon::VVC,
+            ));
+        };
+        let pid = self.config.video_pid.get();
+        let cfg = unit.config();
+        let (inject, in_band) = match &self.video {
+            Some(VideoTrackState::Vvc {
+                config,
+                in_band,
+                force_ps,
+            }) => {
+                if config != cfg {
+                    return Err(MpegTsAdapterError::UnsupportedVvc {
+                        pid,
+                        reason: "access unit does not match the announced VVC configuration",
+                    });
+                }
+                (*force_ps || unit.is_random_access(), in_band.as_ref())
+            }
+            _ => (true, None),
+        };
+        let prepared = prepare_vvc_au(unit, inject, in_band, pid)?;
+        let next = unit
+            .config_after_picture()
+            .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
+                frame!("mpegts.mux.vvc.suffix_aps", pid).with_reason(e.diagnostic())
+            })?;
+        let payload = prepared.as_ref().unwrap_or(payload);
+        let mut out = BytesMut::new();
+        payload
+            .encode_with(
+                &mut ByteWriter::new(&mut out),
+                NaluPackaging::AnnexB {
+                    four_byte_start_code: false,
+                },
+            )
+            .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
+                frame!("mpegts.mux.vvc", pid).with_reason(e.diagnostic())
+            })?;
+        if !matches!(self.video, Some(VideoTrackState::Vvc { .. })) {
+            self.bump_pmt();
+        }
+        self.video = Some(VideoTrackState::Vvc {
+            config: next.clone(),
+            in_band: Some(next),
+            force_ps: false,
+        });
+        Ok((out, unit.is_random_access()))
     }
 
     fn build_h264_au(
@@ -824,6 +911,90 @@ impl MpegTsMuxer {
             out,
         )
     }
+}
+
+// H.222.0 V9 §2.23.1 requires an AUD and the active parameter sets in the ES.
+// Keep a verified AU intact on the common path. When inserting NALs, validate
+// the resulting order and parameter binding again before writing any TS bytes.
+fn prepare_vvc_au(
+    unit: &VvcAccessUnit,
+    inject: bool,
+    in_band: Option<&VvcConfig>,
+    pid: u16,
+) -> MpegTsAdapterResult<Option<VideoFrameUnit>> {
+    use VvcNaluType::{AudNut, DciNut, OpiNut, PpsNut, PrefixApsNut, SpsNut, SuffixApsNut, VpsNut};
+    let config = unit.config();
+    let units = unit.units();
+    // A suffix carried by this AU becomes active only *after* its picture.
+    // Even an identical NAL at the end cannot supply a missing prior APS.
+    let mut inherit = false;
+    for aps in config
+        .aps()
+        .iter()
+        .filter(|n| n.header().nal_unit_type == SuffixApsNut)
+    {
+        if !in_band.is_some_and(|prior| prior.aps().contains(aps)) {
+            return Err(MpegTsAdapterError::UnsupportedVvc {
+                pid,
+                reason: "VVC picture needs a suffix APS from a preceding picture",
+            });
+        }
+        inherit = true;
+    }
+    let has_aud = units
+        .first()
+        .is_some_and(|(n, ())| n.header().nal_unit_type == AudNut);
+    let missing: Vec<_> = config
+        .vps()
+        .into_iter()
+        .chain([config.sps(), config.pps()])
+        .chain(config.aps())
+        .filter(|set| {
+            inject
+                && set.header().nal_unit_type != SuffixApsNut
+                && !units.iter().any(|(n, ())| n == *set)
+        })
+        .collect();
+    if has_aud && missing.is_empty() {
+        return Ok(None);
+    }
+    let mut nals = Vec::with_capacity(units.len() + missing.len() + usize::from(!has_aud));
+    if !has_aud {
+        nals.push(
+            unit.make_aud()
+                .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
+                    frame!("mpegts.mux.vvc.aud", pid).with_reason(e.diagnostic())
+                })?,
+        );
+    }
+    nals.extend(units.iter().map(|(nal, ())| nal.clone()));
+    for set in missing {
+        let kind = set.header().nal_unit_type;
+        let index = nals
+            .iter()
+            .take_while(|n| match n.header().nal_unit_type {
+                AudNut | OpiNut | DciNut | VpsNut => true,
+                SpsNut => kind != VpsNut,
+                PpsNut => matches!(kind, PpsNut | PrefixApsNut),
+                PrefixApsNut => kind == PrefixApsNut,
+                _ => false,
+            })
+            .count();
+        nals.insert(index, set.clone());
+    }
+    let prepared = VvcAccessUnit::try_new((!inject || inherit).then(|| config.clone()), nals)
+        .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
+            frame!("mpegts.mux.vvc.parameter_sets", pid).with_reason(e.diagnostic())
+        })?;
+    if prepared.config() != config {
+        return Err(MpegTsAdapterError::UnsupportedVvc {
+            pid,
+            reason: "in-band parameter sets select a different VVC configuration",
+        });
+    }
+    Ok(Some(VideoFrameUnit::Vvc {
+        unit: Box::new(prepared),
+    }))
 }
 
 fn encode_nal_h264(nal: &NalUnit) -> MpegTsAdapterResult<Bytes> {

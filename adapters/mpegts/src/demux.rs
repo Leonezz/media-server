@@ -52,6 +52,17 @@ use crate::{
     errors::{MpegTsAdapterError, MpegTsAdapterResult},
 };
 
+mod vvc;
+use vvc::VvcStream;
+pub use vvc::{VvcAccessUnitSource, VvcNalSource, VvcPesSource};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    Segment,
+    Timeline,
+    Eof,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum CcDiscontinuityPolicy {
     /// Drop incomplete PES on the disrupted PID, increment discontinuity counters, and recover at the next PES/keyframe.
@@ -63,13 +74,13 @@ pub enum CcDiscontinuityPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MpegTsDemuxConfig {
-    /// Maximum bytes buffered per in-progress PES or audio elementary stream.
+    /// Maximum bytes per in-progress PES, VVC access unit or audio elementary stream.
     pub max_pes_bytes: usize,
-    /// Maximum TS packets allowed in a single in-progress PES reassembly.
+    /// Maximum TS packets per in-progress PES or VVC access unit, including continuations.
     pub max_pes_packets: usize,
     /// Maximum bytes buffered per in-progress PSI section.
     pub max_psi_section_bytes: usize,
-    /// Global byte budget across input staging, PSI assemblers, PES buffers, and audio states.
+    /// Global byte budget across input staging, PSI, PES and elementary reassembly.
     pub max_total_buffered_bytes: usize,
     /// Select a specific MPEG-TS program number (`None` picks the first non-NIT program).
     pub program_number: Option<u16>,
@@ -126,6 +137,7 @@ const MAX_ADTS_RESYNC_BYTES: usize = 64 * 1024;
 pub enum StreamCodec {
     H264,
     Hevc,
+    Vvc,
     Aac,
     Mp3,
     Ac3,
@@ -134,13 +146,14 @@ pub enum StreamCodec {
 
 impl StreamCodec {
     pub fn is_video(self) -> bool {
-        matches!(self, Self::H264 | Self::Hevc)
+        matches!(self, Self::H264 | Self::Hevc | Self::Vvc)
     }
 
     pub fn from_pmt_stream(stream: &PmtStream) -> Option<Self> {
         match stream.stream_type {
             stream_type::AVC => Some(Self::H264),
             stream_type::HEVC => Some(Self::Hevc),
+            stream_type::VVC => Some(Self::Vvc),
             stream_type::AAC_ADTS => Some(Self::Aac),
             stream_type::MPEG1_AUDIO | stream_type::MPEG2_AUDIO => Some(Self::Mp3),
             stream_type::AC3_ATSC => Some(Self::Ac3),
@@ -259,10 +272,25 @@ pub struct DemuxedFrame {
     pub payload_slices: Vec<PacketSliceRef>,
     /// Exact framed unit slices (includes ADTS header or Opus control header when present).
     pub framed_slices: Vec<PacketSliceRef>,
+    /// Original VVC PES headers and Annex B ranges in the concatenated framed slices.
+    pub vvc_source: Option<Box<VvcAccessUnitSource>>,
     /// Whether this frame came from an audio/video PES following a discontinuity.
     pub after_discontinuity: bool,
     /// True for synthesized `VideoConfig` / `AudioConfig` frames carrying no standalone packet bytes.
     pub is_synthesized_config: bool,
+}
+
+impl DemuxedFrame {
+    /// Includes synthesized configuration announcements without a physical AU.
+    pub fn is_vvc(&self) -> bool {
+        match &self.frame {
+            MediaFrame::VideoConfig { config, .. } => {
+                matches!(config.as_ref(), VideoConfig::Vvc(_))
+            }
+            MediaFrame::Video { payload, .. } => matches!(payload, VideoFrameUnit::Vvc { .. }),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -352,7 +380,7 @@ struct PesBuffer {
     state: PesState,
     bytes: BytesMut,
     packet_seqs: SmallVec<[u64; 8]>,
-    pes_header_ref: Option<PacketSliceRef>,
+    header_slices: Vec<PacketSliceRef>,
     payload_slices: Vec<PacketSliceRef>,
     packets: usize,
     random_access: bool,
@@ -561,6 +589,7 @@ pub struct MpegTsStreamDemuxEngine {
     pes_buffers: HashMap<u16, PesBuffer>,
     audio_states: HashMap<u16, AudioStreamState>,
     video_params: HashMap<u16, VideoParamState>,
+    vvc: Option<Box<VvcStream>>,
     clock: TsClockUnwrapper,
 }
 
@@ -595,6 +624,7 @@ impl MpegTsStreamDemuxEngine {
             pes_buffers: HashMap::new(),
             audio_states: HashMap::new(),
             video_params: HashMap::new(),
+            vvc: None,
             clock: TsClockUnwrapper::new(),
         }
     }
@@ -633,6 +663,18 @@ impl MpegTsStreamDemuxEngine {
         self.next_packet_seq
     }
 
+    /// Original packets still needed for VVC lineage, in ascending order.
+    /// Includes header-only TS packets, the current PES and any earlier PES
+    /// held for a not-yet-delimited access unit. Query after draining events.
+    pub fn pending_vvc_packet_seqs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.vvc.iter().flat_map(|stream| {
+            let pes = self.pes_buffers.get(&stream.pid().get());
+            stream
+                .pending_packet_seqs()
+                .chain(pes.into_iter().flat_map(|p| p.packet_seqs.iter().copied()))
+        })
+    }
+
     pub fn total_buffered_bytes(&self) -> usize {
         let pes_bytes: usize = self.pes_buffers.values().map(PesBuffer::buffered_len).sum();
         let audio_bytes: usize = self.audio_states.values().map(|a| a.buf.len()).sum();
@@ -642,6 +684,7 @@ impl MpegTsStreamDemuxEngine {
             .saturating_add(self.pmt_asm.buf.len())
             .saturating_add(pes_bytes)
             .saturating_add(audio_bytes)
+            .saturating_add(self.vvc.as_ref().map_or(0, |vvc| vvc.buffered_len()))
     }
 
     fn check_total_budget(&self, extra: usize) -> MpegTsAdapterResult<()> {
@@ -669,6 +712,13 @@ impl MpegTsStreamDemuxEngine {
         self.pes_buffers.retain(|pid, _| streams.contains_key(pid));
         self.audio_states.retain(|pid, _| streams.contains_key(pid));
         self.video_params.retain(|pid, _| streams.contains_key(pid));
+        if self
+            .vvc
+            .as_ref()
+            .is_some_and(|vvc| streams.get(&vvc.pid().get()) != Some(&StreamCodec::Vvc))
+        {
+            self.vvc = None;
+        }
         self.cc_trackers.retain(|pid, _| {
             *pid == Pid::PAT.get()
                 || pmt_pid.is_some_and(|p| p.get() == *pid)
@@ -689,6 +739,14 @@ impl MpegTsStreamDemuxEngine {
         std::mem::take(&mut self.discontinuity_pending)
     }
 
+    /// Consume the same pending indication as [Self::has_pending_discontinuity].
+    /// For VVC, request another keyframe only if this video PID still needs
+    /// recovery after the current batch of events has been delivered.
+    pub fn take_video_discontinuity(&mut self) -> bool {
+        self.has_pending_discontinuity()
+            && self.vvc.as_ref().is_none_or(|video| video.is_recovering())
+    }
+
     pub fn pair_timelines(&mut self, other: &mut Self) {
         self.clock.pair_with(&mut other.clock);
     }
@@ -707,6 +765,9 @@ impl MpegTsStreamDemuxEngine {
         self.pat_asm.clear();
         self.pmt_asm.clear();
         self.pes_buffers.clear();
+        if let Some(vvc) = &mut self.vvc {
+            vvc.discard();
+        }
         for audio in self.audio_states.values_mut() {
             audio.clear();
         }
@@ -741,16 +802,29 @@ impl MpegTsStreamDemuxEngine {
         self.cc_trackers.clear();
         self.pat_asm.clear();
         self.pmt_asm.clear();
+        self.discard_pending_media();
+        Ok(())
+    }
+
+    // A queued PES can still contain an unprocessed timestamp from the old
+    // timeline. Leave packet staging, CC and program selection to the caller.
+    fn discard_pending_media(&mut self) {
         self.pes_buffers.clear();
+        if let Some(vvc) = &mut self.vvc {
+            vvc.discard();
+        }
         for audio in self.audio_states.values_mut() {
             audio.clear();
             audio.pending_after_disc = true;
         }
-        Ok(())
     }
 
     fn note_sync_loss(&mut self) {
         if self.in_sync {
+            if let Some(vvc) = &mut self.vvc {
+                self.pes_buffers.remove(&vvc.pid().get());
+                vvc.discard();
+            }
             self.sync_losses += 1;
             self.in_sync = false;
         }
@@ -935,6 +1009,13 @@ impl MpegTsStreamDemuxEngine {
                 && let Some(pcr) = af.pcr
                 && self.pcr_pid.is_none_or(|p| p == demuxed_pkt.packet.pid)
             {
+                // H.222.0 V9 §2.4.3.5: a new system clock starts at the
+                // flagged PCR on the program's PCR_PID. An earlier flag
+                // without PCR or a continuity counter gap cannot rebase it.
+                if af.discontinuity_indicator && self.pcr_pid == Some(demuxed_pkt.packet.pid) {
+                    self.clock.reset();
+                    self.discard_pending_media();
+                }
                 self.clock.observe_pcr(pcr);
             }
             if let Some(expected) = expected_cc {
@@ -945,10 +1026,13 @@ impl MpegTsStreamDemuxEngine {
     }
 
     pub fn check_eof_complete(&self) -> MpegTsAdapterResult<()> {
-        self.check_strict_incomplete_state()
+        self.check_strict_incomplete_state(None)
     }
 
-    fn check_strict_incomplete_state(&self) -> MpegTsAdapterResult<()> {
+    fn check_strict_incomplete_state(
+        &self,
+        continuing_pid: Option<Pid>,
+    ) -> MpegTsAdapterResult<()> {
         if !self.config.strict_eof {
             return Ok(());
         }
@@ -971,7 +1055,7 @@ impl MpegTsStreamDemuxEngine {
             });
         }
         for (&pid, pes) in &self.pes_buffers {
-            if pes.is_incomplete() {
+            if continuing_pid.is_none_or(|p| p.get() != pid) && pes.is_incomplete() {
                 return Err(MpegTsAdapterError::TruncatedAtEof {
                     pid,
                     buffered_bytes: pes.buffered_len(),
@@ -989,27 +1073,25 @@ impl MpegTsStreamDemuxEngine {
         Ok(())
     }
 
-    /// Flush completed or unbounded video PES packets at an HLS segment boundary.
-    pub fn finish_segment_traced<F>(&mut self, mut on_event: F) -> MpegTsAdapterResult<()>
+    /// Finish an HLS segment or part. VVC PES packets and pictures may continue
+    /// across this boundary unless a complete, bounded PES ends with EOS/EOB.
+    /// Call [Self::finish_eof_traced] at actual stream EOF
+    /// to deliver the last picture before releasing the transport packet map.
+    pub fn finish_segment_traced<F>(&mut self, on_event: F) -> MpegTsAdapterResult<()>
     where
         F: FnMut(DemuxTraceEvent<'_>),
     {
-        if self.stride.is_none() && !self.input.is_empty() {
-            self.drain_input_packets(true, &mut on_event)?;
-        }
-        let pids: SmallVec<[u16; 4]> = self.pes_buffers.keys().copied().collect();
-        for pid in pids {
-            let should_flush = self
-                .pes_buffers
-                .get(&pid)
-                .is_some_and(PesBuffer::is_complete_for_flush);
-            if should_flush && let Some(pes) = self.pes_buffers.remove(&pid) {
-                self.emit_pes(Pid::from_masked(pid), pes, &mut |df| {
-                    on_event(DemuxTraceEvent::Frame(Box::new(df)));
-                })?;
-            }
-        }
-        self.check_strict_incomplete_state()
+        self.finish_boundary(Boundary::Segment, on_event)
+    }
+
+    /// Close an explicitly ending timeline before [Self::reset_timeline].
+    /// An unbounded VVC PES may now end. Its last picture still needs EOS
+    /// or EOB. Consume the old timeline's events before releasing its sources.
+    pub fn finish_timeline_traced<F>(&mut self, on_event: F) -> MpegTsAdapterResult<()>
+    where
+        F: FnMut(DemuxTraceEvent<'_>),
+    {
+        self.finish_boundary(Boundary::Timeline, on_event)
     }
 
     /// Flush all pending bounded/unbounded PES buffers at stream EOF.
@@ -1021,18 +1103,38 @@ impl MpegTsStreamDemuxEngine {
         })
     }
 
-    pub fn finish_eof_traced<F>(&mut self, mut on_event: F) -> MpegTsAdapterResult<()>
+    pub fn finish_eof_traced<F>(&mut self, on_event: F) -> MpegTsAdapterResult<()>
+    where
+        F: FnMut(DemuxTraceEvent<'_>),
+    {
+        self.finish_boundary(Boundary::Eof, on_event)
+    }
+
+    fn finish_boundary<F>(&mut self, boundary: Boundary, mut on_event: F) -> MpegTsAdapterResult<()>
     where
         F: FnMut(DemuxTraceEvent<'_>),
     {
         if self.stride.is_none() && !self.input.is_empty() {
             self.drain_input_packets(true, &mut on_event)?;
         }
-        self.check_strict_incomplete_state()?;
+        if boundary != Boundary::Segment {
+            self.check_eof_complete()?;
+        }
+        let vvc_pid = self.vvc.as_ref().map(|vvc| vvc.pid());
         let pids: SmallVec<[u16; 4]> = self.pes_buffers.keys().copied().collect();
         for pid in pids {
+            if boundary == Boundary::Segment
+                && (vvc_pid.is_some_and(|p| p.get() == pid)
+                    || !self
+                        .pes_buffers
+                        .get(&pid)
+                        .is_some_and(PesBuffer::is_complete_for_flush))
+            {
+                continue;
+            }
             if let Some(pes) = self.pes_buffers.remove(&pid) {
                 if pes.is_incomplete() {
+                    self.discard_vvc(Pid::from_masked(pid));
                     continue;
                 }
                 if !pes.bytes.is_empty() {
@@ -1042,13 +1144,33 @@ impl MpegTsStreamDemuxEngine {
                 }
             }
         }
-        if self.unsupported_pmt_seen && self.streams.is_empty() {
+        if boundary == Boundary::Segment {
+            self.check_strict_incomplete_state(vvc_pid)?;
+        }
+        if let Some(stream) = &mut self.vvc
+            && stream.can_finish(boundary)
+        {
+            stream.finish(&self.config, &mut |df| {
+                on_event(DemuxTraceEvent::Frame(Box::new(df)));
+            })?;
+        }
+        if boundary == Boundary::Eof && self.unsupported_pmt_seen && self.streams.is_empty() {
             return Err(MpegTsAdapterError::NoSupportedElementaryStreams);
         }
         Ok(())
     }
 
+    fn discard_vvc(&mut self, pid: Pid) {
+        if let Some(stream) = &mut self.vvc
+            && stream.pid() == pid
+        {
+            self.pes_buffers.remove(&pid.get());
+            stream.discard();
+        }
+    }
+
     fn handle_transport_error(&mut self, pid: Pid) -> MpegTsAdapterResult<()> {
+        self.discard_vvc(pid);
         if self.config.strict_eof || self.config.cc_policy == CcDiscontinuityPolicy::Fail {
             return Err(MpegTsAdapterError::TransportError { pid: pid.get() });
         }
@@ -1074,6 +1196,7 @@ impl MpegTsStreamDemuxEngine {
         pkt: &TsPacket,
         expected: u8,
     ) -> MpegTsAdapterResult<()> {
+        self.discard_vvc(pid);
         let explicit = pkt
             .adaptation_field
             .as_ref()
@@ -1166,6 +1289,7 @@ impl MpegTsStreamDemuxEngine {
         self.feed_pes(demuxed, payload_base, &mut |df| {
             on_event(DemuxTraceEvent::Frame(Box::new(df)));
         })
+        .inspect_err(|_| self.discard_vvc(pkt.pid))
     }
 
     fn handle_pat<FPS>(
@@ -1249,7 +1373,7 @@ impl MpegTsStreamDemuxEngine {
                 .selected_program
                 .is_none_or(|p| p == section.program_number)
         {
-            self.pcr_pid = Some(section.pcr_pid);
+            let vvc = VvcStream::select(pid, &section)?;
             let mut next_streams = HashMap::new();
             let mut video_pid = None;
             let mut audio_pid = None;
@@ -1264,6 +1388,7 @@ impl MpegTsStreamDemuxEngine {
                         video_codec = Some(match codec {
                             StreamCodec::H264 => VideoCodecCommon::AVC,
                             StreamCodec::Hevc => VideoCodecCommon::HEVC,
+                            StreamCodec::Vvc => VideoCodecCommon::VVC,
                             _ => unreachable!(),
                         });
                     } else if !codec.is_video() && audio_pid.is_none() {
@@ -1279,6 +1404,24 @@ impl MpegTsStreamDemuxEngine {
                     }
                 }
             }
+            // Validate the complete replacement before changing PID ownership.
+            // The PMT version also changes for unrelated audio edits. Within
+            // the selected program only an ES remap resets video and its CC.
+            if let Some(declaration) = vvc
+                && self
+                    .vvc
+                    .as_ref()
+                    .is_none_or(|old| !old.matches(declaration))
+            {
+                let pid = declaration.elementary_pid.get();
+                self.pes_buffers.remove(&pid);
+                self.cc_trackers.remove(&pid);
+                self.vvc = Some(Box::new(VvcStream::new(
+                    declaration,
+                    self.streams.contains_key(&pid),
+                )));
+            }
+            self.pcr_pid = Some(section.pcr_pid);
             for (es_pid, old_codec) in &self.streams {
                 if next_streams.get(es_pid) != Some(old_codec) {
                     self.pes_buffers.remove(es_pid);
@@ -1325,6 +1468,7 @@ impl MpegTsStreamDemuxEngine {
             let mut prior_incomplete = false;
             if let Some(prev) = self.pes_buffers.remove(&pid_u16) {
                 if prev.is_incomplete() {
+                    self.discard_vvc(pkt.pid);
                     if self.config.strict_eof {
                         return Err(MpegTsAdapterError::TruncatedAtEof {
                             pid: pid_u16,
@@ -1352,7 +1496,7 @@ impl MpegTsStreamDemuxEngine {
                 state: PesState::Header { buf, slices },
                 bytes: BytesMut::new(),
                 packet_seqs,
-                pes_header_ref: None,
+                header_slices: Vec::new(),
                 payload_slices: Vec::new(),
                 packets: 1,
                 random_access: pkt
@@ -1473,18 +1617,17 @@ impl MpegTsStreamDemuxEngine {
             return Err(MpegTsAdapterError::ScrambledStreamUnsupported { pid: pid_u16 });
         }
         let declared_payload_len = header.payload_len();
-        if let Some(declared) = declared_payload_len
-            && declared > self.config.max_pes_bytes
-        {
+        let payload_len = declared_payload_len.unwrap_or(rem.len());
+        if payload_len > self.config.max_pes_bytes {
             return Err(MpegTsAdapterError::PesByteBudgetExceeded {
                 pid: pid_u16,
-                bytes: declared,
+                bytes: payload_len,
                 max_bytes: self.config.max_pes_bytes,
             });
         }
         let header_consumed = frozen.len() - rem.len();
         let header_slices = sub_slices_in_payload(slices, 0..header_consumed);
-        pes.pes_header_ref = header_slices.first().cloned();
+        pes.header_slices = header_slices;
         let mut body_slices = sub_slices_in_payload(slices, header_consumed..frozen.len());
         let mut body = BytesMut::from(&frozen[header_consumed..]);
         if let Some(declared) = declared_payload_len
@@ -1523,10 +1666,14 @@ impl MpegTsStreamDemuxEngine {
             PesState::Body { header, .. } => (header.pts, header.dts),
             PesState::Header { .. } => return Ok(()),
         };
-        let raw_payload = std::mem::take(&mut pes.bytes).freeze();
-
         match codec {
+            StreamCodec::Vvc => {
+                self.check_total_budget(pes.bytes.len())?;
+                let stream = self.vvc.as_mut().expect("selected VVC stream owns its PID");
+                stream.push(pes, &self.config, &mut self.clock, on_frame)
+            }
             StreamCodec::H264 | StreamCodec::Hevc => {
+                let raw_payload = std::mem::take(&mut pes.bytes).freeze();
                 let (allow_vcl, dts_ns, pts_ns, dts_ticks_rel, pts_ticks_rel) = match pts {
                     Some(pts) => match self.clock.unwrap_pts_dts_opt(pts, dts)? {
                         Some((dts_abs, pts_abs, dts_ns, pts_ns)) => {
@@ -1568,6 +1715,7 @@ impl MpegTsStreamDemuxEngine {
                 }
             }
             StreamCodec::Aac | StreamCodec::Mp3 | StreamCodec::Ac3 | StreamCodec::Opus { .. } => {
+                let raw_payload = std::mem::take(&mut pes.bytes).freeze();
                 let pes_pts_abs = pts.map(|pts| self.clock.unwrap_abs_ticks_unanchored(pts));
                 if pes_pts_abs.is_none()
                     && self
@@ -1752,10 +1900,11 @@ impl MpegTsStreamDemuxEngine {
                         dts_ticks_rel,
                         is_inband_config: true,
                         packet_seqs: pes.packet_seqs.clone(),
-                        pes_header_ref: pes.pes_header_ref.clone(),
+                        pes_header_ref: pes.header_slices.first().cloned(),
                         payload_slices: Vec::new(),
                         framed_slices: Vec::new(),
                         after_discontinuity: pes.after_discontinuity,
+                        vvc_source: None,
                         is_synthesized_config: true,
                     });
                 }
@@ -1783,10 +1932,11 @@ impl MpegTsStreamDemuxEngine {
             dts_ticks_rel,
             is_inband_config: false,
             packet_seqs: pes.packet_seqs.clone(),
-            pes_header_ref: pes.pes_header_ref.clone(),
+            pes_header_ref: pes.header_slices.first().cloned(),
             payload_slices: pes.payload_slices.clone(),
             framed_slices: pes.payload_slices.clone(),
             after_discontinuity: pes.after_discontinuity,
+            vvc_source: None,
             is_synthesized_config: false,
         });
         Ok(())
@@ -1926,10 +2076,11 @@ impl MpegTsStreamDemuxEngine {
                     dts_ticks_rel,
                     is_inband_config: true,
                     packet_seqs: pes.packet_seqs.clone(),
-                    pes_header_ref: pes.pes_header_ref.clone(),
+                    pes_header_ref: pes.header_slices.first().cloned(),
                     payload_slices: Vec::new(),
                     framed_slices: Vec::new(),
                     after_discontinuity: pes.after_discontinuity,
+                    vvc_source: None,
                     is_synthesized_config: true,
                 });
             }
@@ -1956,10 +2107,11 @@ impl MpegTsStreamDemuxEngine {
             dts_ticks_rel,
             is_inband_config: false,
             packet_seqs: pes.packet_seqs.clone(),
-            pes_header_ref: pes.pes_header_ref.clone(),
+            pes_header_ref: pes.header_slices.first().cloned(),
             payload_slices: pes.payload_slices.clone(),
             framed_slices: pes.payload_slices.clone(),
             after_discontinuity: pes.after_discontinuity,
+            vvc_source: None,
             is_synthesized_config: false,
         });
         Ok(())
@@ -2147,10 +2299,11 @@ impl MpegTsStreamDemuxEngine {
                                     dts_ticks_rel: ticks_rel,
                                     is_inband_config: true,
                                     packet_seqs: packet_seqs.clone(),
-                                    pes_header_ref: pes.pes_header_ref.clone(),
+                                    pes_header_ref: pes.header_slices.first().cloned(),
                                     payload_slices: Vec::new(),
                                     framed_slices: Vec::new(),
                                     after_discontinuity: after_disc,
+                                    vvc_source: None,
                                     is_synthesized_config: true,
                                 });
                             }
@@ -2174,10 +2327,11 @@ impl MpegTsStreamDemuxEngine {
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
                         packet_seqs,
-                        pes_header_ref: pes.pes_header_ref.clone(),
+                        pes_header_ref: pes.header_slices.first().cloned(),
                         payload_slices,
                         framed_slices,
                         after_discontinuity: after_disc,
+                        vvc_source: None,
                         is_synthesized_config: false,
                     });
                 }
@@ -2236,10 +2390,11 @@ impl MpegTsStreamDemuxEngine {
                                 dts_ticks_rel: ticks_rel,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
-                                pes_header_ref: pes.pes_header_ref.clone(),
+                                pes_header_ref: pes.header_slices.first().cloned(),
                                 payload_slices: Vec::new(),
                                 framed_slices: Vec::new(),
                                 after_discontinuity: after_disc,
+                                vvc_source: None,
                                 is_synthesized_config: true,
                             });
                         }
@@ -2262,10 +2417,11 @@ impl MpegTsStreamDemuxEngine {
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
                         packet_seqs,
-                        pes_header_ref: pes.pes_header_ref.clone(),
+                        pes_header_ref: pes.header_slices.first().cloned(),
                         payload_slices: payload_slices.clone(),
                         framed_slices: payload_slices,
                         after_discontinuity: after_disc,
+                        vvc_source: None,
                         is_synthesized_config: false,
                     });
                 }
@@ -2325,10 +2481,11 @@ impl MpegTsStreamDemuxEngine {
                                 dts_ticks_rel: ticks_rel,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
-                                pes_header_ref: pes.pes_header_ref.clone(),
+                                pes_header_ref: pes.header_slices.first().cloned(),
                                 payload_slices: Vec::new(),
                                 framed_slices: Vec::new(),
                                 after_discontinuity: after_disc,
+                                vvc_source: None,
                                 is_synthesized_config: true,
                             });
                         }
@@ -2351,10 +2508,11 @@ impl MpegTsStreamDemuxEngine {
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
                         packet_seqs,
-                        pes_header_ref: pes.pes_header_ref.clone(),
+                        pes_header_ref: pes.header_slices.first().cloned(),
                         payload_slices: payload_slices.clone(),
                         framed_slices: payload_slices,
                         after_discontinuity: after_disc,
+                        vvc_source: None,
                         is_synthesized_config: false,
                     });
                 }
@@ -2422,10 +2580,11 @@ impl MpegTsStreamDemuxEngine {
                                 dts_ticks_rel: ticks_rel,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
-                                pes_header_ref: pes.pes_header_ref.clone(),
+                                pes_header_ref: pes.header_slices.first().cloned(),
                                 payload_slices: Vec::new(),
                                 framed_slices: Vec::new(),
                                 after_discontinuity: after_disc,
+                                vvc_source: None,
                                 is_synthesized_config: true,
                             });
                         }
@@ -2448,10 +2607,11 @@ impl MpegTsStreamDemuxEngine {
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
                         packet_seqs,
-                        pes_header_ref: pes.pes_header_ref.clone(),
+                        pes_header_ref: pes.header_slices.first().cloned(),
                         payload_slices,
                         framed_slices,
                         after_discontinuity: after_disc,
+                        vvc_source: None,
                         is_synthesized_config: false,
                     });
                 }

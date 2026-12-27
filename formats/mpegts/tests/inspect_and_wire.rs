@@ -10,6 +10,9 @@ use wire_codec::{
     BitHit, ByteWriter, NodeStatus, SyntaxNode, SyntaxTree, WireDecode, WireEncode, WireInspect,
 };
 
+#[path = "inspect_and_wire/vvc.rs"]
+mod vvc;
+
 fn encode_bytes<T: WireEncode>(value: &T) -> Bytes
 where
     <T as WireEncode>::Error: std::fmt::Debug,

@@ -12,7 +12,7 @@ pub use clock::{
 pub use demux::{
     CcDiscontinuityPolicy, DemuxTraceEvent, DemuxedFrame, DemuxedTsPacket, MpegTsDemuxConfig,
     MpegTsStreamDemuxEngine, MpegTsStreamInfo, PacketSliceRef, PsiEvent, StreamCodec,
-    sub_slices_in_payload,
+    VvcAccessUnitSource, VvcNalSource, VvcPesSource, sub_slices_in_payload,
 };
 pub use errors::{MpegTsAdapterError, MpegTsAdapterResult};
 pub use mux::{

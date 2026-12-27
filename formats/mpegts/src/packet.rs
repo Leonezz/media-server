@@ -30,6 +30,13 @@ impl Pid {
     pub const TSDT: Self = Self(0x0002);
     pub const NULL: Self = Self(0x1FFF);
     pub const MAX: u16 = 0x1FFF;
+    /// H.222.0 V9 Table 2-3. The first PID assignable to a PMT or an elementary stream.
+    pub const FIRST_ASSIGNABLE: Self = Self(0x0010);
+
+    #[inline]
+    pub const fn is_assignable(self) -> bool {
+        self.0 >= Self::FIRST_ASSIGNABLE.0 && !self.is_null()
+    }
 
     #[inline]
     pub const fn new(raw: u16) -> MpegTsFormatResult<Self> {

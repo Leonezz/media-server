@@ -1,6 +1,6 @@
 //! ISO/IEC 13818-1 Program Specific Information (PAT, PMT, descriptors, CRC-32 verification).
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BytesMut};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireCodecError, WireDecode,
     WireEncode, WireInspect, WireSchema,
@@ -10,6 +10,16 @@ use crate::{
     crc::crc32_mpeg2,
     errors::{MpegTsFormatError, MpegTsFormatResult},
     packet::Pid,
+};
+
+mod descriptor;
+mod vvc;
+
+use descriptor::{DescriptorLocation, HierarchyIndices};
+pub use descriptor::{HierarchyDescriptor, HierarchyType, TsDescriptor};
+pub use vvc::{
+    VvcClock, VvcClockRatio, VvcHdrWcg, VvcStreamType, VvcTemporalRange, VvcTimingAndHrdDescriptor,
+    VvcTimingInfo, VvcVideoDescriptor, VvcVideoProperties,
 };
 
 pub mod table_id {
@@ -32,18 +42,31 @@ pub mod stream_type {
     pub const TIMED_METADATA: u8 = 0x15;
     pub const AVC: u8 = 0x1B;
     pub const HEVC: u8 = 0x24;
+    /// H.222.0 V9 Table 2-34. A complete stream or a temporal sub-bitstream with TemporalId 0.
+    pub const VVC: u8 = super::VvcStreamType::VideoOrTemporalSubBitstream as u8;
+    /// H.222.0 V9 Table 2-34. Requires the associated temporal sub-bitstream.
+    pub const VVC_TEMPORAL_SUBSET: u8 = super::VvcStreamType::TemporalSubset as u8;
     pub const AC3_ATSC: u8 = 0x81;
     pub const SCTE35: u8 = 0x86;
     pub const EAC3_ATSC: u8 = 0x87;
 }
 
+/// H.222.0 V9 Table 2-45 and private assignments used by supported audio formats.
 pub mod descriptor_tag {
+    pub const HIERARCHY: u8 = 0x04;
     pub const REGISTRATION: u8 = 0x05;
     pub const ISO_639_LANGUAGE: u8 = 0x0A;
+    pub const VVC_VIDEO: u8 = 0x39;
+    pub const EXTENSION: u8 = 0x3F;
     pub const AC3_DVB: u8 = 0x6A;
     pub const EAC3_DVB: u8 = 0x7A;
     pub const EXTENSION_DVB: u8 = 0x7F;
     pub const AC3_ATSC: u8 = 0x81;
+}
+
+/// MPEG extension identifiers (H.222.0 V9 Table 2-110), distinct from DVB extensions.
+pub mod extension_descriptor_tag {
+    pub const VVC_TIMING_AND_HRD: u8 = 0x15;
 }
 
 /// DVB extension descriptor tag for Opus audio (ETSI TS 103 491 §4 / SMPTE RDD 47).
@@ -53,106 +76,6 @@ pub const MAX_PSI_SECTION_LEN: u16 = 1021;
 pub const MAX_PAT_PMT_SECTION_LEN: u16 = 1021;
 const PSI_HEADER_AFTER_LEN: usize = 5;
 const CRC_LEN: usize = 4;
-
-/// A single ISO/IEC 13818-1 descriptor (`tag`, `length`, `data`).
-#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(
-    name = "ts_descriptor",
-    spec = media_standards::ISO_13818_1_2022,
-    syntax = "2.6.1",
-    semantics = "2.6.1"
-)]
-#[wire_transient(
-    descriptor_length,
-    unit = "bytes",
-    doc = "Number of descriptor payload bytes immediately following this length byte."
-)]
-pub struct TsDescriptor {
-    /// 8-bit tag identifying the syntax and meaning of the descriptor payload.
-    #[wire(hex)]
-    pub descriptor_tag: u8,
-    /// Descriptor body bytes as defined for descriptor_tag.
-    pub data: Bytes,
-}
-
-impl TsDescriptor {
-    pub fn registration(format_identifier: [u8; 4]) -> Self {
-        Self {
-            descriptor_tag: descriptor_tag::REGISTRATION,
-            data: Bytes::copy_from_slice(&format_identifier),
-        }
-    }
-
-    pub fn opus_extension(channel_config_code: u8) -> Self {
-        Self {
-            descriptor_tag: descriptor_tag::EXTENSION_DVB,
-            data: Bytes::copy_from_slice(&[DVB_EXT_OPUS_AUDIO, channel_config_code]),
-        }
-    }
-
-    pub fn registration_format_identifier(&self) -> Option<[u8; 4]> {
-        (self.descriptor_tag == descriptor_tag::REGISTRATION && self.data.len() >= 4)
-            .then(|| [self.data[0], self.data[1], self.data[2], self.data[3]])
-    }
-
-    pub fn opus_channel_config_code(&self) -> Option<u8> {
-        (self.descriptor_tag == descriptor_tag::EXTENSION_DVB
-            && self.data.len() >= 2
-            && self.data[0] == DVB_EXT_OPUS_AUDIO)
-            .then(|| self.data[1])
-    }
-
-    pub fn encoded_len(&self) -> MpegTsFormatResult<usize> {
-        if self.data.len() > u8::MAX as usize {
-            return Err(MpegTsFormatError::DescriptorLengthOutOfBounds {
-                declared: u8::MAX,
-                remaining: self.data.len(),
-            });
-        }
-        Ok(2 + self.data.len())
-    }
-
-    fn decode_from<C: ByteCursor>(c: &mut C) -> MpegTsFormatResult<Self> {
-        let f = Self::F;
-        if c.remaining() < 2 {
-            return Err(MpegTsFormatError::DescriptorLengthOutOfBounds {
-                declared: 0,
-                remaining: c.remaining(),
-            });
-        }
-        let descriptor_tag = c.u8(f.descriptor_tag)?;
-        let remaining_after_len = c.remaining().saturating_sub(1);
-        let len = c.try_map_u8(f.descriptor_length, |declared| {
-            if usize::from(declared) > remaining_after_len {
-                Err(MpegTsFormatError::DescriptorLengthOutOfBounds {
-                    declared,
-                    remaining: remaining_after_len,
-                })
-            } else {
-                Ok(declared)
-            }
-        })?;
-        let data = c.bytes(f.data, usize::from(len))?;
-        Ok(Self {
-            descriptor_tag,
-            data,
-        })
-    }
-
-    fn write_bytes(&self, w: &mut ByteWriter<'_>) -> MpegTsFormatResult<()> {
-        let _ = self.encoded_len()?;
-        let len = u8::try_from(self.data.len()).map_err(|_| {
-            MpegTsFormatError::DescriptorLengthOutOfBounds {
-                declared: u8::MAX,
-                remaining: self.data.len(),
-            }
-        })?;
-        w.write_u8(self.descriptor_tag);
-        w.write_u8(len);
-        w.write_slice(&self.data);
-        Ok(())
-    }
-}
 
 /// One entry inside a PAT section. `program_number == 0` identifies the NIT PID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -516,7 +439,7 @@ impl WireEncode for PatSection {
 )]
 pub struct PmtStream {
     /// 8-bit code identifying the type of elementary stream carried on elementary_pid.
-    #[wire(hex)]
+    #[wire(hex, values = VvcStreamType, spec = media_standards::H222_0_V9, table = "Table 2-34")]
     pub stream_type: u8,
     /// 13-bit PID of transport stream packets carrying this elementary stream.
     #[wire(hex)]
@@ -526,10 +449,29 @@ pub struct PmtStream {
 }
 
 impl PmtStream {
+    /// The PMT alone does not establish whether a 0x33 entry is a whole stream.
+    pub const fn vvc_stream_type(&self) -> Option<VvcStreamType> {
+        VvcStreamType::from_stream_type(self.stream_type)
+    }
+
+    /// Keep each declared dependency in wire order, even if the referenced layer is absent.
+    pub fn hierarchies(&self) -> impl Iterator<Item = &HierarchyDescriptor> {
+        self.descriptors
+            .iter()
+            .filter_map(|descriptor| match descriptor {
+                TsDescriptor::Hierarchy(hierarchy) => Some(hierarchy),
+                _ => None,
+            })
+    }
+
     pub fn encoded_len(&self) -> MpegTsFormatResult<usize> {
+        Ok(5 + self.descriptor_bytes()?)
+    }
+
+    fn descriptor_bytes(&self) -> MpegTsFormatResult<usize> {
         let mut desc_len = 0usize;
         for desc in &self.descriptors {
-            desc_len += desc.encoded_len()?;
+            desc_len += desc.encoded_len_at(DescriptorLocation::Elementary(self.stream_type))?;
         }
         if desc_len > 0x0FFF {
             return Err(MpegTsFormatError::EsInfoLengthOutOfBounds {
@@ -537,15 +479,15 @@ impl PmtStream {
                 available: 0x0FFF,
             });
         }
-        Ok(5 + desc_len)
+        Ok(desc_len)
     }
 
     pub fn is_ac3(&self) -> bool {
         self.stream_type == stream_type::AC3_ATSC
             || (self.stream_type == stream_type::PES_PRIVATE_DATA
                 && self.descriptors.iter().any(|d| {
-                    d.descriptor_tag == descriptor_tag::AC3_DVB
-                        || d.descriptor_tag == descriptor_tag::AC3_ATSC
+                    d.descriptor_tag() == descriptor_tag::AC3_DVB
+                        || d.descriptor_tag() == descriptor_tag::AC3_ATSC
                         || d.registration_format_identifier() == Some(*b"AC-3")
                 }))
     }
@@ -680,7 +622,7 @@ impl PmtSection {
     fn write_without_crc(&self, w: &mut ByteWriter<'_>) -> MpegTsFormatResult<()> {
         let mut prog_desc_len = 0usize;
         for d in &self.program_descriptors {
-            prog_desc_len += d.encoded_len()?;
+            prog_desc_len += d.encoded_len_at(DescriptorLocation::Program)?;
         }
         if prog_desc_len > 0x0FFF {
             return Err(MpegTsFormatError::ProgramInfoLengthOutOfBounds {
@@ -689,8 +631,12 @@ impl PmtSection {
             });
         }
         let mut streams_len = 0usize;
+        let mut layers = HierarchyIndices::default();
         for s in &self.streams {
             streams_len += s.encoded_len()?;
+            for h in s.hierarchies() {
+                layers.claim(h.hierarchy_layer_index)?;
+            }
         }
         let section_length = PSI_HEADER_AFTER_LEN + 4 + prog_desc_len + streams_len + CRC_LEN;
         if section_length > usize::from(MAX_PAT_PMT_SECTION_LEN) {
@@ -710,18 +656,15 @@ impl PmtSection {
         w.write_u16_be(0xE000 | self.pcr_pid.get());
         w.write_u16_be(0xF000 | (prog_desc_len as u16));
         for d in &self.program_descriptors {
-            d.write_bytes(w)?;
+            d.encode(w)?;
         }
         for s in &self.streams {
-            let mut es_len = 0usize;
-            for d in &s.descriptors {
-                es_len += d.encoded_len()?;
-            }
+            let es_len = s.descriptor_bytes()?;
             w.write_u8(s.stream_type);
             w.write_u16_be(0xE000 | s.elementary_pid.get());
             w.write_u16_be(0xF000 | (es_len as u16));
             for d in &s.descriptors {
-                d.write_bytes(w)?;
+                d.encode(w)?;
             }
         }
         Ok(())
@@ -817,11 +760,13 @@ impl WireInspect for PmtSection {
                         let mut descs = Vec::new();
                         let mut idx = 0u32;
                         while desc_sub.has_remaining() {
-                            let d = desc_sub.scope_indexed(
-                                f.descriptor,
-                                idx,
-                                TsDescriptor::decode_from,
-                            )?;
+                            let d = desc_sub.scope_indexed(f.descriptor, idx, |d| {
+                                TsDescriptor::decode_at(
+                                    d,
+                                    DescriptorLocation::Program,
+                                    &mut HierarchyIndices::default(),
+                                )
+                            })?;
                             descs.push(d);
                             idx += 1;
                         }
@@ -833,6 +778,7 @@ impl WireInspect for PmtSection {
             };
             let mut streams = Vec::new();
             let mut stream_idx = 0u32;
+            let mut layers = HierarchyIndices::default();
             while sub.has_remaining() {
                 if sub.remaining() < 5 {
                     return Err(MpegTsFormatError::SectionTrailingBytes {
@@ -878,7 +824,13 @@ impl WireInspect for PmtSection {
                                         descs.push(desc_sub.scope_indexed(
                                             sf.descriptor,
                                             didx,
-                                            TsDescriptor::decode_from,
+                                            |d| {
+                                                TsDescriptor::decode_at(
+                                                    d,
+                                                    DescriptorLocation::Elementary(stream_type),
+                                                    &mut layers,
+                                                )
+                                            },
                                         )?);
                                         didx += 1;
                                     }

@@ -31,7 +31,9 @@ pub fn signed_mod33_diff(a: u64, b: u64) -> i128 {
 /// Convert nanoseconds + base 90 kHz ticks into a wrapped 33-bit `Timestamp33`.
 #[inline]
 pub fn ns_to_ts_ticks_mod33(ns: u64, base_ticks: u64) -> Timestamp33 {
-    let ticks = (u128::from(ns) * u128::from(TS_TIMESCALE)) / 1_000_000_000;
+    // Round once at the 90 kHz boundary. Truncation in both directions loses
+    // a tick on remux for common rates such as 30 fps (33,333,333 ns -> 3,000).
+    let ticks = (u128::from(ns) * u128::from(TS_TIMESCALE) + 500_000_000) / 1_000_000_000;
     let total = ticks.wrapping_add(u128::from(base_ticks));
     Timestamp33::new_masked(total as u64)
 }

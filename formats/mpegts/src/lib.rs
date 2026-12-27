@@ -21,7 +21,10 @@ pub use pes::{
     stream_id_is_video,
 };
 pub use psi::{
-    DVB_EXT_OPUS_AUDIO, MAX_PAT_PMT_SECTION_LEN, MAX_PSI_SECTION_LEN, PatProgram, PatSection,
-    PmtSection, PmtStream, TsDescriptor, descriptor_tag, psi_section_total_len, stream_type,
-    strip_psi_pointer, verify_psi_crc_raw,
+    DVB_EXT_OPUS_AUDIO, HierarchyDescriptor, HierarchyType, MAX_PAT_PMT_SECTION_LEN,
+    MAX_PSI_SECTION_LEN, PatProgram, PatSection, PmtSection, PmtStream, TsDescriptor, VvcClock,
+    VvcClockRatio, VvcHdrWcg, VvcStreamType, VvcTemporalRange, VvcTimingAndHrdDescriptor,
+    VvcTimingInfo, VvcVideoDescriptor, VvcVideoProperties, descriptor_tag,
+    extension_descriptor_tag, psi_section_total_len, stream_type, strip_psi_pointer,
+    verify_psi_crc_raw,
 };
