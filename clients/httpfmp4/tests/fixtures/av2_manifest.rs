@@ -27,6 +27,52 @@ use url::Url;
 
 pub(super) struct FirstManifest(Option<oneshot::Sender<(ManifestKind, Bytes)>>);
 
+/// One closed SVT access point. The §5.15 content interpretation OBU
+/// selects BT.2100 PQ and full range, projected into the init's nclx.
+pub(super) fn descriptor_segment(entry: Av2SampleEntryKind) -> (Bytes, Bytes) {
+    use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
+
+    let ivf = include_bytes!("../../../../analyzer/inputs/tests/svt-av2.ivf");
+    let bytes = [
+        &ivf[44..68],
+        &[5, 0x60, 0x38, 0x56, 0xc3, 0x90],
+        &ivf[68..286],
+    ]
+    .concat();
+    let VideoFrameUnit::Av2 { unit } =
+        parse_to_nal_units(&bytes, VideoCodecCommon::AV2, None).unwrap()
+    else {
+        panic!()
+    };
+    let mut mux = Fmp4StreamMuxEngine::new_cmaf(Fmp4StreamMuxConfig {
+        expect_audio: false,
+        av2_entry: entry,
+        ..Default::default()
+    })
+    .unwrap();
+    let config = MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+        layer_id: None,
+    };
+    let sample = MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::AV2,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(0),
+        ),
+        payload: VideoFrameUnit::Av2 { unit },
+    };
+    assert!(mux.push_frame(&config).unwrap().is_none());
+    assert!(mux.push_frame(&sample).unwrap().is_none());
+    let chunks = mux.finish_eof_traced().unwrap();
+    let [init, segment] = chunks.as_slice() else {
+        panic!()
+    };
+    assert!(init.is_init && segment.video_samples == 1);
+    (init.bytes.clone(), segment.bytes.clone())
+}
+
 impl WireTap for FirstManifest {
     const ENABLED: bool = true;
 

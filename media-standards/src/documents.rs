@@ -110,6 +110,8 @@ documents! {
         Some("https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs")),
     (MPEG_W25891, Other("MPEG"), Draft, "MPEG w25891", "153", "Potential improvement on ISO/IEC 14496-12 8th edition DAM 2 Carriage of depth and alpha",
         Some("https://www.mpeg.org/wp-content/uploads/mpeg_meetings/153_OnLine/w25891.zip")),
+    (MPEG_W25931, Other("MPEG"), Draft, "MPEG w25931", "153", "Draft text of ISO/IEC 14496-12 8th edition FDAM 1 Tools for enhanced CMAF and DASH integration",
+        Some("https://www.mpeg.org/wp-content/uploads/mpeg_meetings/153_OnLine/w25931.zip")),
     (MP4RA_CODECS_20261227, Other("MP4RA"), Registry, "MP4RA Codecs", "2026-12-27", "Registered sample entry codes",
         Some("https://mp4ra.org/registered-types/codecs")),
     (MP4RA_SAMPLE_ENTRY_BOXES_20261227, Other("MP4RA"), Registry, "MP4RA Sample Entry Boxes", "2026-12-27", "Registered boxes in sample entries",

@@ -4,6 +4,8 @@
 mod annex_b;
 #[path = "av2/content.rs"]
 mod content;
+#[path = "av2/manifest.rs"]
+mod manifest;
 #[path = "av2/parameters.rs"]
 mod parameters;
 #[path = "av2/remux.rs"]

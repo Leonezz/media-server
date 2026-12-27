@@ -38,6 +38,69 @@ async fn pull_ordered_video(
 }
 
 #[tokio::test]
+async fn av2_descriptor_identifies_dash_video_and_honours_representation_override() {
+    use dash_client::errors::DashClientError;
+    use mp4_adapter::errors::Mp4AdapterError;
+
+    for (entry, codec) in [
+        (Av2SampleEntryKind::Av02, "av02"),
+        (Av2SampleEntryKind::Au02, "au02"),
+    ] {
+        let (init, segment) = av2_manifest::descriptor_segment(entry);
+        // No MIME type, dimensions, or contentType to identify the video.
+        for override_attrs in [None, Some("colr=1.13.1"), Some("usecase=vstereo")] {
+            let declaration = override_attrs
+                .map(|attrs| format!(r#"codecs="desc.{attrs}+codec={codec}.0000M""#))
+                .unwrap_or_default();
+            let mpd = format!(
+                r#"<MPD type="static" minBufferTime="PT1S" profiles="live" mediaPresentationDuration="PT1S">
+              <Period><AdaptationSet codecs="desc.colr=9.16.9+codec={codec}.0000M">
+                <SegmentTemplate initialization="init.mp4" media="seg-$Number$.m4s" duration="1"/>
+                <Representation id="main" bandwidth="100" {declaration}/>
+              </AdaptationSet></Period></MPD>"#
+            );
+            let mut responses: Vec<(&str, &[u8])> = vec![("/manifest.mpd", mpd.as_bytes())];
+            if override_attrs != Some("usecase=vstereo") {
+                responses.push(("/init.mp4", &init));
+            }
+            if override_attrs.is_none() {
+                responses.push(("/seg-1.m4s", &segment));
+            }
+            let (result, times) = pull_ordered_video(&responses, None).await;
+            match override_attrs {
+                None => {
+                    result.unwrap();
+                    assert_eq!(times, [0]);
+                }
+                Some(attrs) => {
+                    let err = result.unwrap_err();
+                    if attrs == "usecase=vstereo" {
+                        assert!(
+                            matches!(
+                                err,
+                                DashClientError::Mp4Adapter(Mp4AdapterError::UnsupportedCodec(_))
+                            ),
+                            "{err:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                err,
+                                DashClientError::Mp4Adapter(
+                                    Mp4AdapterError::Av2ManifestMismatch { .. }
+                                )
+                            ),
+                            "{err:?}"
+                        );
+                    }
+                    assert!(times.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn ordered_sequence_is_rejected_before_fetch_or_delivers_all_four_regular_segments() {
     use dash_client::errors::DashClientError;
     use dash_formats::errors::DashFormatError;

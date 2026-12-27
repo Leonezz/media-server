@@ -12,6 +12,7 @@
 pub mod av2_codec;
 pub mod box_type;
 pub mod boxes;
+pub mod codec_descriptor;
 pub mod descriptors;
 pub mod errors;
 pub mod fourcc;

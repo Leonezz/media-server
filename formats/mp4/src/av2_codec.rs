@@ -17,8 +17,6 @@ const DIGITS: &[u8; 32] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
 const HEX_DIGITS: usize = 16;
 const VERSION: &str = "0";
 const SEPARATOR: &str = ".";
-const DESCRIPTOR_PREFIX: &str = "desc.";
-const CODEC_PROPERTY: &str = "codec=";
 
 /// Tier suffix in the AV2 codecs parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
@@ -109,20 +107,6 @@ impl Av2CodecString {
                 .get(..code.as_bytes().len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(code.as_bytes()))
         })
-    }
-
-    /// §6.1 can signal capabilities in addition to the base codec. An
-    /// implementation of §6 alone must not erase them and accept the track.
-    pub fn is_av2_descriptor(token: &str) -> bool {
-        token
-            .strip_prefix(DESCRIPTOR_PREFIX)
-            .is_some_and(|properties| {
-                properties.split('+').any(|property| {
-                    property
-                        .strip_prefix(CODEC_PROPERTY)
-                        .is_some_and(Self::is_av2_token)
-                })
-            })
     }
 }
 
