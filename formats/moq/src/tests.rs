@@ -1474,6 +1474,63 @@ fn http3_settings_and_goaway_retain_webtransport_context() {
 }
 
 #[test]
+fn msf_member_names_and_extensions_roundtrip_by_object_ordinal() {
+    use wire_codec::{BitHit, NodeStatus, TextInspect};
+    let raw = r#"{"version":1, "PRIVATE\u0020一":"重复", "tr\u0061cks":[{"name":"一","vendor":42,"packaging":"loc","isLive":true, "extra":42}], "vendor":"重复"}"#;
+    let report = MsfCatalogDocument::inspect_text(raw);
+    let parsed = report.parsed.unwrap();
+    assert_eq!(
+        parsed,
+        MsfCatalogDocument::from_json_slice(raw.as_bytes()).unwrap()
+    );
+    let mut last_end = 0;
+    for (path, expected) in [
+        ("member_name[0]", r#""version""#),
+        ("member_name[1]", r#""PRIVATE\u0020一""#),
+        ("extension[1]", r#""重复""#),
+        ("member_name[2]", r#""tr\u0061cks""#),
+        ("tracks.item[0].member_name[0]", r#""name""#),
+        ("tracks.item[0].member_name[1]", r#""vendor""#),
+        ("tracks.item[0].extension[1]", "42"),
+        ("tracks.item[0].member_name[4]", r#""extra""#),
+        ("tracks.item[0].extension[4]", "42"),
+        ("member_name[3]", r#""vendor""#),
+        ("extension[3]", r#""重复""#),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert!(last_end <= node.span.byte_range().start);
+        last_end = node.span.byte_range().end;
+        assert_eq!(&raw[node.span.byte_range()], expected);
+        assert_eq!(report.tree.node_path(node.id), path);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+    for node in &report.tree.nodes {
+        let path = report.tree.node_path(node.id);
+        assert_eq!(
+            report.tree.find_by_path(&path).unwrap().id,
+            node.id,
+            "{path}"
+        );
+    }
+    assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+
+    let duplicate = r#"{"version":1,"tracks":[],"ver\u0073ion":2}"#;
+    let report = MsfCatalogDocument::inspect_text(duplicate);
+    assert!(report.parsed.is_err());
+    assert!(MsfCatalogDocument::from_json_slice(duplicate.as_bytes()).is_err());
+    let key = report.tree.find_by_path("member_name[2]").unwrap();
+    assert_eq!(key.status, NodeStatus::Invalid);
+    assert_eq!(&duplicate[key.span.byte_range()], r#""ver\u0073ion""#);
+    assert_eq!(report.tree.diagnostics[0].node_id, key.id);
+}
+
+#[test]
 fn msf_snapshot_fields_retain_order_escapes_and_original_byte_positions() {
     use wire_codec::{BitHit, TextInspect};
     let raw = r#" {

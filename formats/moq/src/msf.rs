@@ -402,9 +402,15 @@ pub struct MsfCatalogDelta {
 /// Strongly-typed MSF Catalog wire document (either full `Snapshot` or incremental `Delta`).
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(name="msf_catalog",spec=media_standards::MSF_00,syntax="5.1")]
-#[wire_transient(member_name, doc = "Member name selecting the following JSON field.")]
+#[wire_transient(
+    member_name,
+    doc = "Member name indexed by its position in the containing JSON object."
+)]
 #[wire_scope(item, doc = "One array element in source order.")]
-#[wire_opaque(extension, doc = "Value of an additional JSON member.")]
+#[wire_opaque(
+    extension,
+    doc = "Additional JSON member value with the same object index as its name."
+)]
 #[wire_opaque(invalid_json, doc = "Malformed or incomplete JSON syntax.")]
 pub enum MsfCatalogDocument {
     Snapshot(MsfCatalog),

@@ -38,10 +38,18 @@ where
     }
 }
 
+fn ordinal(field: &'static str, index: usize) -> MoqFormatResult<u32> {
+    u32::try_from(index).map_err(|_| MoqFormatError::FieldLengthExceeded {
+        field,
+        length: index as u64,
+        max: u64::from(u32::MAX),
+    })
+}
+
 fn object<'a, C: TextCursor<'a>>(
     c: &mut C,
     raw: &'a str,
-    mut visit: impl FnMut(&mut C, &str, &'a str) -> MoqFormatResult<()>,
+    mut visit: impl FnMut(&mut C, u32, &str, &'a str) -> MoqFormatResult<()>,
 ) -> MoqFormatResult<()> {
     let f = MsfCatalogDocument::F;
     let mut seen = HashSet::new();
@@ -50,7 +58,10 @@ fn object<'a, C: TextCursor<'a>>(
     let members = Members {
         field_error: &mut field_error,
         apply: |key: &'a str, value: &'a str| {
-            let name = c.try_map_redacted_str(f.member_name, key, |k| {
+            // Use the member's position in this object for both its raw
+            // key and any opaque value. Duplicate keys fail at their own index.
+            let index = ordinal("catalog object", seen.len())?;
+            let name = c.try_map_redacted_str_indexed(f.member_name, index, key, |k| {
                 let name: String = serde_json::from_str(k)?;
                 if seen.contains(&name) {
                     return Err(MoqFormatError::InvalidCatalogJson(
@@ -59,7 +70,7 @@ fn object<'a, C: TextCursor<'a>>(
                 }
                 Ok(name)
             })?;
-            visit(c, &name, value)?;
+            visit(c, index, &name, value)?;
             seen.insert(name);
             Ok(())
         },
@@ -93,8 +104,8 @@ fn required<T>(value: Option<T>, key: &'static str) -> MoqFormatResult<T> {
     value.ok_or_else(|| serde_json::Error::missing_field(key).into())
 }
 
-fn extension<'a>(c: &mut impl TextCursor<'a>, raw: &'a str) -> MoqFormatResult<()> {
-    c.try_map_redacted_str(MsfCatalogDocument::F.extension, raw, |_| Ok(()))
+fn extension<'a>(c: &mut impl TextCursor<'a>, index: u32, raw: &'a str) -> MoqFormatResult<()> {
+    c.try_map_redacted_str_indexed(MsfCatalogDocument::F.extension, index, raw, |_| Ok(()))
 }
 
 fn private<'a, T: Deserialize<'a>>(
@@ -169,12 +180,7 @@ fn array<'a, C: TextCursor<'a>, T>(
             .into_iter()
             .enumerate()
             .map(|(index, item)| {
-                let index =
-                    u32::try_from(index).map_err(|_| MoqFormatError::FieldLengthExceeded {
-                        field: "catalog array",
-                        length: index as u64,
-                        max: u64::from(u32::MAX),
-                    })?;
+                let index = ordinal("catalog array", index)?;
                 c.scope_str_indexed(MsfCatalogDocument::F.item, index, item.get(), |c| {
                     read(c, item.get())
                 })
@@ -200,7 +206,7 @@ impl MsfCatalogDocument {
         let (mut add_tracks, mut remove_tracks, mut clone_tracks) =
             (Vec::new(), Vec::new(), Vec::new());
         // The discriminator need not be the first JSON member.
-        object(c, raw, |c, key, v| {
+        object(c, raw, |c, index, key, v| {
             match key {
                 "deltaUpdate" => delta_update = token(c, d.delta_update, v)?,
                 "version" => {
@@ -220,7 +226,7 @@ impl MsfCatalogDocument {
                     remove_tracks = array(c, d.remove_tracks, v, MsfTrackRemoveRef::read)?
                 }
                 "cloneTracks" => clone_tracks = array(c, d.clone_tracks, v, MsfTrackClone::read)?,
-                _ => extension(c, v)?,
+                _ => extension(c, index, v)?,
             }
             Ok(())
         })?;
@@ -247,7 +253,7 @@ impl MsfSFrameConfig {
     fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
         let f = Self::F;
         let (mut cipher_suite, mut key_id) = (None, None);
-        object(c, raw, |c, key, v| {
+        object(c, raw, |c, index, key, v| {
             match key {
                 "cipherSuite" => {
                     let suite = scalar(c, f.cipher_suite, v)?;
@@ -257,7 +263,7 @@ impl MsfSFrameConfig {
                     })?)
                 }
                 "keyId" => key_id = Some(uint(c, f.key_id, v)?),
-                _ => extension(c, v)?,
+                _ => extension(c, index, v)?,
             }
             Ok(())
         })?;
@@ -290,7 +296,7 @@ impl MsfTrack {
         let mut render_group = None;
         let mut alt_group = None;
         let mut depends = Vec::new();
-        object(c, raw, |c, key, v| {
+        object(c, raw, |c, index, key, v| {
             match key {
                 "namespace" => namespace = optional(c, f.namespace, v, strings)?,
                 "name" => name = Some(private(c, f.name, v)?),
@@ -315,7 +321,7 @@ impl MsfTrack {
                 "renderGroup" => render_group = optional(c, f.render_group, v, uint)?,
                 "altGroup" => alt_group = optional(c, f.alt_group, v, uint)?,
                 "depends" => depends = strings(c, f.depends, v)?,
-                _ => extension(c, v)?,
+                _ => extension(c, index, v)?,
             }
             Ok(())
         })?;
@@ -348,11 +354,11 @@ impl MsfTrackRemoveRef {
         let f = Self::F;
         let mut namespace = None;
         let mut name = None;
-        object(c, raw, |c, key, v| {
+        object(c, raw, |c, index, key, v| {
             match key {
                 "namespace" => namespace = optional(c, f.namespace, v, strings)?,
                 "name" => name = Some(private(c, f.name, v)?),
-                _ => extension(c, v)?,
+                _ => extension(c, index, v)?,
             }
             Ok(())
         })?;
@@ -374,7 +380,7 @@ impl MsfTrackClone {
         let mut framerate = None;
         let mut bitrate = None;
         let mut init_data = None;
-        object(c, raw, |c, key, v| {
+        object(c, raw, |c, index, key, v| {
             match key {
                 "parentName" => parent_name = Some(private(c, f.parent_name, v)?),
                 "name" => name = Some(private(c, f.name, v)?),
@@ -384,7 +390,7 @@ impl MsfTrackClone {
                 "framerate" => framerate = optional(c, f.framerate, v, rate)?,
                 "bitrate" => bitrate = optional(c, f.bitrate, v, uint)?,
                 "initData" => init_data = optional(c, f.init_data, v, private)?,
-                _ => extension(c, v)?,
+                _ => extension(c, index, v)?,
             }
             Ok(())
         })?;
