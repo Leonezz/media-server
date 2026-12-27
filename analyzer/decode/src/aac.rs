@@ -421,8 +421,15 @@ pub(super) fn inspect_unit(
                 }
                 report => report,
             };
-            let error = error.map(|error| error.to_string());
-            Ok((tree, error))
+            use analyzer_core::InspectMessage;
+            let issue = error.map(|error| match error {
+                codec_aac::decode::DecodeError::Unsupported { .. } => InspectMessage::Unsupported {
+                    summary: error.to_string(),
+                    cause: error.diagnostic_or("audio.unsupported"),
+                },
+                _ => InspectMessage::Invalid(error.to_string()),
+            });
+            Ok((tree, issue))
         },
     )
 }

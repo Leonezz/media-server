@@ -3,7 +3,7 @@
 //! and the original coordinate system survive each new page.
 use wire_codec::{Graft, NodeId, SyntaxValue};
 
-use super::{ExpansionError, InspectView};
+use super::{ExpansionError, InspectMessage, InspectView};
 use crate::{AnalysisSession, ByteBacking, EntityAnchor, SubUnitId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,8 +136,8 @@ impl InspectView {
         self.unit_pages.contains_key(&id)
     }
 
-    pub fn unit_error(&self, id: SubUnitId) -> Option<&str> {
-        self.unit_pages.get(&id)?.as_deref()
+    pub fn unit_error(&self, id: SubUnitId) -> Option<&InspectMessage> {
+        self.unit_pages.get(&id)?.as_ref()
     }
 
     /// Build a candidate off the UI thread. A failed join leaves the original

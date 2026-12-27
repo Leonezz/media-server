@@ -6,6 +6,7 @@ use std::sync::Arc;
 use analyzer_inputs::{MovieInventory, codecs::EAC3_ID};
 use codec_ac3::{Ac3Error, Eac3Config, Eac3Packet, decode::Eac3BlockScan};
 use wire_codec::{InspectOptions, WireInspectWith};
+use yams_diagnostics::Diagnostic;
 
 use super::*;
 
@@ -203,13 +204,17 @@ pub(crate) fn inspect_unit(
             };
             let report =
                 Eac3Packet::inspect_bytes_with_options(bytes, Eac3BlockScan { cancelled }, options);
-            if matches!(report.parsed, Err(Ac3Error::Cancelled)) {
-                return Err(AudioIssue::Cancelled);
-            }
-            Ok((
-                report.tree,
-                report.parsed.err().map(|error| error.to_string()),
-            ))
+            use analyzer_core::InspectMessage;
+            let issue = match report.parsed {
+                Ok(_) => None,
+                Err(Ac3Error::Cancelled) => return Err(AudioIssue::Cancelled),
+                Err(error @ Ac3Error::UnsupportedEac3(_)) => Some(InspectMessage::Unsupported {
+                    summary: error.to_string(),
+                    cause: error.diagnostic_or("audio.unsupported"),
+                }),
+                Err(error) => Some(InspectMessage::Invalid(error.to_string())),
+            };
+            Ok((report.tree, issue))
         },
     )
 }

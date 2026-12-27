@@ -383,7 +383,9 @@ pub(super) fn protect_text(view: &mut InspectView) {
         redact(&mut view.tree);
         view.label = view.profile.badge.to_owned();
         if view.error_message.is_some() {
-            view.error_message = Some("invalid or truncated input".into());
+            view.error_message = Some(analyzer_core::InspectMessage::Invalid(
+                "invalid or truncated input".into(),
+            ));
         }
     }
 }

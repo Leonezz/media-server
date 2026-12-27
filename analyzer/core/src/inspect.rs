@@ -16,6 +16,31 @@ use wire_codec::{
 };
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
+/// A displayable inspection failure. The cause of an unsupported coding
+/// tool survives grafting even when its original field is outside the page.
+/// The message is for people. Consumers must not infer a cause from its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectMessage {
+    Invalid(String),
+    Unsupported { summary: String, cause: Reason },
+}
+
+impl std::ops::Deref for InspectMessage {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Invalid(summary) | Self::Unsupported { summary, .. } => summary,
+        }
+    }
+}
+
+impl std::fmt::Display for InspectMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
 /// Result of running on-demand [`WireInspect`] / [`TextInspect`] on a single [`LineageNode`].
 #[derive(Debug, Clone)]
 pub struct InspectView {
@@ -27,13 +52,13 @@ pub struct InspectView {
     /// Exact byte buffer matching `tree`'s [`wire_codec::BitSpan`] coordinates 1:1.
     pub raw_bytes: Bytes,
     pub tree: SyntaxTree,
-    pub error_message: Option<String>,
+    pub error_message: Option<InspectMessage>,
     snapshot: crate::SnapshotRef,
     source_frame: Option<crate::FrameId>,
     expansion: Option<&'static dyn NodeExpansion>,
     transport: Option<TransportPayload>,
     // A completed page belongs to the indexed unit, independent of arena ids.
-    unit_pages: std::collections::HashMap<crate::SubUnitId, Option<String>>,
+    unit_pages: std::collections::HashMap<crate::SubUnitId, Option<InspectMessage>>,
     blocked_ranges: std::collections::HashSet<NodeId>,
 }
 
@@ -131,7 +156,7 @@ pub fn inspect_raw(
         backing,
         bytes,
         tree,
-        error,
+        error.map(InspectMessage::Invalid),
     ))
 }
 
@@ -232,7 +257,7 @@ impl InspectView {
         backing: ByteBacking,
         raw_bytes: Bytes,
         tree: SyntaxTree,
-        error_message: Option<String>,
+        error_message: Option<InspectMessage>,
     ) -> Self {
         let profile = session.syntax_profile(target);
         let mut payload_kind = session

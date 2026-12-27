@@ -71,7 +71,13 @@ pub(super) fn inspect_unit(
                 return Err(AudioIssue::InvalidUnit);
             }
             let report = G722Frame::inspect_bytes(bytes.clone());
-            Ok((report.tree, report.parsed.err().map(|e| e.to_string())))
+            Ok((
+                report.tree,
+                report
+                    .parsed
+                    .err()
+                    .map(|e| analyzer_core::InspectMessage::Invalid(e.to_string())),
+            ))
         },
     )
 }

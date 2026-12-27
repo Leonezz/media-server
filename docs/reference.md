@@ -375,6 +375,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - 查询算术编码分区时，`--deep --path` 可通过首个语法页上同类分组的定义重读指定编号。上例的宏块 1620 包含像素 (326, 325)，样本层与单元层的 `media_bits` 均为 `[24389079, 24389097)`。将路径改为 `macroblock[1620].mb_origin_y` 可取到值 320。用单引号保护方括号，避免 Shell 展开。
 - `--cursor` 只对已载入的节点翻页。算术编码的折叠范围按符号计数，无法直接当作宏块序号。显式指定字节时优先定位该字节。若其他范围仍被折叠，即使找到目标，整棵树的 `coverage.complete` 仍为 `false`。按 `coverage.matched_nodes` 检查命中数。`compare fields --deep` 和计划中的 `inspect` 也遵循这套规则。
 
+- 在深度检查中，解码器明确报告暂不支持的编码工具时，单元诊断为 `unsupported_configuration`，`cause` 保留原因码（如 `eac3.unsupported_tool`）。非法字段仍会报告 `corrupted`。两者都可保留已解析的字段和位段，使用 `--require-complete` 时均返回退出码 5。
+
 #### 从诊断核对原始字段和生效配置
 
 ```bash

@@ -1,6 +1,8 @@
 use std::fmt;
 
-use analyzer_core::{AnalyzerError, CodecKind, FrameId, MediaFrame, ReferenceError};
+use analyzer_core::{
+    AnalyzerError, CodecKind, FrameId, InspectMessage, MediaFrame, ReferenceError,
+};
 use thiserror::Error;
 use yams_diagnostics::{
     ContextError, Diagnostic, Reason, find_source, frame, reason, with_context,
@@ -192,6 +194,29 @@ impl Diagnostic for VideoIssue {
             Self::Partition(source) => source.diagnostic_or("video.partition"),
             Self::ProRes(source) => source.diagnostic_or("prores.decoder"),
         })
+    }
+}
+
+/// Keep the reviewed UI summary, never the backend's private tool name.
+/// A segment or macroblock can wrap the actual unsupported coding mode.
+pub(crate) fn video_inspection_error(error: FrameError) -> InspectMessage {
+    use yams_diagnostics::typed_causes;
+    let unsupported = typed_causes::<codec_h264::decode::DecodeError>(&error)
+        .any(|e| matches!(e, codec_h264::decode::DecodeError::Unsupported(_)))
+        || typed_causes::<codec_hevc::decode::DecodeError>(&error)
+            .any(|e| matches!(e, codec_hevc::decode::DecodeError::Unsupported(_)))
+        || matches!(
+            find_source::<codec_av1::decode::DecodeError>(&error),
+            Some(codec_av1::decode::DecodeError::Unsupported)
+        );
+    let summary = error.summary().to_owned();
+    if unsupported {
+        InspectMessage::Unsupported {
+            summary,
+            cause: error.diagnostic_or("video.unsupported"),
+        }
+    } else {
+        InspectMessage::Invalid(summary)
     }
 }
 
@@ -665,6 +690,50 @@ mod tests {
         ));
         assert_eq!(DiagnosticReport::capture(&empty).code(), "av1.keyframe");
         assert_eq!(empty.summary(), "Missing AV1 reference picture");
+    }
+
+    #[test]
+    fn unit_pages_preserve_unsupported_tools_without_exposing_private_details() {
+        use codec_h264::decode::DecodeError as Avc;
+        use codec_hevc::decode::DecodeError as Hevc;
+        let nested = Avc::ComplementaryField {
+            slice: 2,
+            source: Box::new(Avc::Macroblock {
+                slice: 2,
+                address: 7,
+                source: Box::new(Avc::Unsupported("private-feature")),
+            }),
+        };
+        let segment = Hevc::Segment {
+            segment: 2,
+            ctu: 7,
+            position: wire_codec::BitPos::from_byte(4),
+            source: Box::new(Hevc::Unsupported("private-feature")),
+        };
+        for (error, code) in [
+            (VideoIssue::from(nested), "avc.unsupported"),
+            (VideoIssue::from(segment), "hevc.unsupported"),
+            (
+                VideoIssue::from(codec_av1::decode::DecodeError::Unsupported),
+                "av1.unsupported",
+            ),
+        ] {
+            let failure = error.at(FrameId(4), "picture.inspect");
+            let expected = failure.diagnostic().unwrap();
+            let message = video_inspection_error(failure);
+            assert!(!format!("{message} {message:?}").contains("private-feature"));
+            let InspectMessage::Unsupported { cause, .. } = message else {
+                panic!("lost the classification of {code}");
+            };
+            assert_eq!(cause.code(), code);
+            assert_eq!(cause, expected);
+        }
+        let invalid =
+            VideoIssue::from(Hevc::Invalid("private-feature")).at(FrameId(7), "hevc.inspect");
+        assert!(matches!(
+            video_inspection_error(invalid),
+            InspectMessage::Invalid(_)
+        ));
     }
 
     #[test]

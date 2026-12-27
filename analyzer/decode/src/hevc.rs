@@ -218,7 +218,7 @@ pub(super) fn inspect_unit(
         if stop() {
             return Err(fail(VideoIssue::Cancelled));
         }
-        error = result.err().map(|e| e.summary().to_owned());
+        error = result.err().map(crate::errors::video_inspection_error);
     }
     // Non-VCL units, unavailable prerequisites and unsupported picture tools
     // still expose the ordinary syntax. Preserve any reconstruction error.
@@ -230,9 +230,9 @@ pub(super) fn inspect_unit(
             let report = HevcNalUnit::inspect_bytes_with(bytes.clone(), sets);
             if let Err(header) = report.parsed {
                 error.get_or_insert_with(|| {
-                    fail(VideoIssue::from(DecodeError::Header(header)))
-                        .summary()
-                        .to_owned()
+                    crate::errors::video_inspection_error(fail(VideoIssue::from(
+                        DecodeError::Header(header),
+                    )))
                 });
             }
             report.tree
