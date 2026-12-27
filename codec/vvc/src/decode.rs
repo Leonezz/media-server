@@ -212,6 +212,16 @@ fn chroma_bdpcm(config: &VvcConfig) -> bool {
         && seq.prefix.sps_chroma_format_idc != VvcChromaFormat::Monochrome
 }
 
+// The explicit inter MTS flag allows mts_idx, but only the decoded
+// luma coefficients can establish its presence (§7.3.11.5).
+fn requires_inter_mts_check<S>(au: &VvcAccessUnit<S>) -> bool {
+    au.config().sequence().sps_explicit_mts_inter_enabled_flag == Some(true)
+        && au
+            .slices()
+            .iter()
+            .any(|s| s.slice_type() != crate::access::VvcSliceType::I)
+}
+
 fn check_rows<S>(au: &VvcAccessUnit<S>, sao: bool) -> Result<(), DecodeError> {
     let config = au.config();
     let (width, height) = config.reference_geometry().coded_size();
@@ -274,7 +284,10 @@ impl DecodePath {
                 .sequence()
                 .prefix
                 .sps_ref_pic_resampling_enabled_flag;
-            let leaves = rpr || observe || chroma_bdpcm(au.config());
+            let leaves = rpr
+                || observe
+                || chroma_bdpcm(au.config())
+                || au.config().sequence().sps_explicit_mts_inter_enabled_flag == Some(true);
             if generated || suffix || (leaves && walker_sequence(au.config()).is_ok()) {
                 Self::Walker
             } else {
@@ -286,6 +299,13 @@ impl DecodePath {
         let mut sampling = Sampling::Uniform(Vec::new());
         let mut native = false;
         if !batch.skipped_rasl {
+            if requires_inter_mts_check(au) {
+                let reason = "explicit inter MTS outside coding-unit traversal";
+                if path != Self::Walker {
+                    return Err(DecodeError::Unsupported(reason));
+                }
+                check_inter_traversal(au, reason)?;
+            }
             for entry in entries().filter(|e| e.active) {
                 match entry.source {
                     VvcReferenceSource::Picture { .. } => {}
@@ -342,11 +362,16 @@ impl DecodePath {
     }
 }
 
-fn check_resampling<S>(au: &VvcAccessUnit<S>) -> Result<(), DecodeError> {
+fn check_inter_traversal<'a, S>(
+    au: &'a VvcAccessUnit<S>,
+    reason: &'static str,
+) -> Result<&'a crate::access::VvcSliceHeader, DecodeError> {
     let config = au.config();
     let ph = au.picture_header();
     let [slice] = au.slices() else {
-        return Err(DecodeError::Unsupported("multi-slice reference resampling"));
+        return Err(DecodeError::Unsupported(
+            "multi-slice coding-unit traversal",
+        ));
     };
     check_rows(
         au,
@@ -362,14 +387,23 @@ fn check_resampling<S>(au: &VvcAccessUnit<S>) -> Result<(), DecodeError> {
                 == Some(true),
     )?;
     if walker_sequence(config).is_err()
-        || config.sequence().sps_ibc_enabled_flag
-        || config.sequence().sps_act_enabled_flag == Some(true)
         || config.picture().tile_count() != 1
         || slice.slice_type() == crate::access::VvcSliceType::I
         || slice.sh_alf_enabled_flag.or(ph.ph_alf_enabled_flag) == Some(true)
+    {
+        return Err(DecodeError::Unsupported(reason));
+    }
+    Ok(slice)
+}
+
+fn check_resampling<S>(au: &VvcAccessUnit<S>) -> Result<(), DecodeError> {
+    let config = au.config();
+    let slice = check_inter_traversal(au, "reference picture resampling")?;
+    if config.sequence().sps_ibc_enabled_flag
+        || config.sequence().sps_act_enabled_flag == Some(true)
         || slice
             .sh_explicit_scaling_list_used_flag
-            .unwrap_or(ph.ph_scaling_list_aps_id.is_some())
+            .unwrap_or(au.picture_header().ph_scaling_list_aps_id.is_some())
     {
         return Err(DecodeError::Unsupported("reference picture resampling"));
     }

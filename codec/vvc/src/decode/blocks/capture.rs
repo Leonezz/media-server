@@ -2,7 +2,7 @@ use oxideav_h266::{
     coding_tree::TreeType,
     ctu::{CtuCu, CtuIter, CtuWalker},
     inter::{MotionField, MotionVector, MvField, set_chroma_subsampling, set_ref_subpic_clip},
-    leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
+    leaf_cu::{CuPredMode, IspSplitType, LeafCuInfo, LeafCuResidual},
     reconstruct::{PictureBuffer, chroma_subsampling},
     slice_header::SliceType,
 };
@@ -14,8 +14,8 @@ use super::{
 use crate::{
     VvcAccessUnit,
     decode::{
-        DecodeError, MAX_LUMA_SAMPLES, Sampling, backend, check_rows, chroma_bdpcm, recovery::Rows,
-        rpr::Sampler, walker_sequence,
+        DecodeError, MAX_LUMA_SAMPLES, backend, check_rows, chroma_bdpcm, recovery::Rows,
+        requires_inter_mts_check, rpr::Sampler, walker_sequence,
     },
     output::VvcSliceReferences,
 };
@@ -128,6 +128,7 @@ impl ChromaDeblocking {
 pub(in crate::decode) struct Capture {
     map: Result<Builder>,
     deblocking: Option<ChromaDeblocking>,
+    inter_mts: bool,
 }
 
 impl Capture {
@@ -136,8 +137,12 @@ impl Capture {
         au: &VvcAccessUnit<T>,
         crop: Rect,
         budget: Option<usize>,
-    ) -> Self {
+    ) -> std::result::Result<Self, DecodeError> {
         let traversal = check_traversal(walker, au);
+        let inter_mts = requires_inter_mts_check(au);
+        if inter_mts && traversal.is_err() {
+            return Err(DecodeError::InconsistentPicture);
+        }
         let deblocking = (traversal.is_ok()
             && chroma_bdpcm(au.config())
             && !walker.pps().pps_deblocking_filter_disabled_flag
@@ -157,11 +162,15 @@ impl Capture {
                 )
             }),
         };
-        Self { map, deblocking }
+        Ok(Self {
+            map,
+            deblocking,
+            inter_mts,
+        })
     }
 
-    pub(in crate::decode) fn walks_cus(&self, sampling: &Sampling) -> bool {
-        self.deblocking.is_some() || self.map.is_ok() || matches!(sampling, Sampling::PerSample)
+    pub(in crate::decode) fn walks_cus(&self, resampling: bool) -> bool {
+        self.inter_mts || self.deblocking.is_some() || self.map.is_ok() || resampling
     }
 
     pub(in crate::decode) fn decode_slice<'a>(
@@ -172,7 +181,7 @@ impl Capture {
         references: &VvcSliceReferences<()>,
         mut sampler: Option<&mut Sampler<'_>>,
     ) -> std::result::Result<(), DecodeError> {
-        if self.deblocking.is_none() && self.map.is_err() && sampler.is_none() {
+        if !self.walks_cus(sampler.is_some()) {
             walker.decode_picture_into(frame).map_err(backend)?;
             return walker.finish_slice().map_err(backend);
         }
@@ -201,6 +210,9 @@ impl Capture {
                 return Err(DecodeError::InconsistentPicture);
             }
             for ((cu, info), residual) in cus.iter().zip(&infos).zip(&residuals) {
+                if self.inter_mts && has_inter_mts_idx(info, &residual.luma_levels)? {
+                    return Err(DecodeError::Unsupported("explicit inter MTS syntax"));
+                }
                 if let Some(deblocking) = &mut self.deblocking {
                     deblocking.reconstruct(walker, cu, info, residual, frame)?;
                 } else {
@@ -256,6 +268,40 @@ impl Capture {
         }
         Ok(first)
     }
+}
+
+// OxideAV 0.0.14 returns after the inter chroma residual, without
+// consuming mts_idx. Check the first such CU before using it or any
+// later syntax. Both a zero and a nonzero index consume CABAC bins.
+fn has_inter_mts_idx(info: &LeafCuInfo, levels: &[i32]) -> std::result::Result<bool, DecodeError> {
+    if info.pred_mode != CuPredMode::Inter
+        || info.tree == TreeType::DualTreeChroma
+        || !info.tu_y_coded_flag
+        || info.lfnst_idx != 0
+        || info.transform_skip_luma
+        || info.cb_width.max(info.cb_height) > 32
+        || info.isp_split != IspSplitType::NoSplit
+        || info.cu_sbt_flag
+    {
+        return Ok(false);
+    }
+    let w = info.cb_width as usize;
+    if w < 4 || info.cb_height < 4 || levels.len() != w * info.cb_height as usize {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    // §§7.3.11.5 and 7.3.11.11. Luma coefficient groups in these
+    // unsplit TBs are 4x4. MtsZeroOutSigCoeffFlag excludes any group
+    // outside the top-left 4x4 groups, MtsDcOnly excludes DC alone.
+    let mut ac = false;
+    for (i, &level) in levels.iter().enumerate().skip(1) {
+        if level != 0 {
+            if i % w >= 16 || i / w >= 16 {
+                return Ok(false);
+            }
+            ac = true;
+        }
+    }
+    Ok(ac)
 }
 
 fn leaf(
@@ -358,6 +404,52 @@ fn motion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inter_mts_presence_depends_on_significant_luma_groups() {
+        let info = LeafCuInfo {
+            pred_mode: CuPredMode::Inter,
+            cb_width: 32,
+            cb_height: 32,
+            tu_y_coded_flag: true,
+            ..Default::default()
+        };
+        let mut coeffs = [0; 32 * 32];
+        coeffs[0] = 3;
+        assert!(!has_inter_mts_idx(&info, &coeffs).unwrap());
+        coeffs[15 * 32 + 15] = -4;
+        assert!(has_inter_mts_idx(&info, &coeffs).unwrap());
+        for i in [16, 16 * 32] {
+            coeffs[i] = 1;
+            assert!(!has_inter_mts_idx(&info, &coeffs).unwrap());
+            coeffs[i] = 0;
+        }
+        assert!(has_inter_mts_idx(&info, &coeffs[1..]).is_err());
+        for absent in [
+            LeafCuInfo {
+                cu_sbt_flag: true,
+                ..info
+            },
+            LeafCuInfo {
+                transform_skip_luma: true,
+                ..info
+            },
+            LeafCuInfo {
+                cb_width: 64,
+                ..info
+            },
+            LeafCuInfo {
+                pred_mode: CuPredMode::Intra,
+                ..info
+            },
+            LeafCuInfo {
+                tree: TreeType::DualTreeChroma,
+                ..info
+            },
+        ] {
+            assert!(!has_inter_mts_idx(&absent, &coeffs).unwrap());
+        }
+    }
 
     #[test]
     fn bound_the_extra_chroma_rectangle_search_before_filtering() {

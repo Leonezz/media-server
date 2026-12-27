@@ -173,8 +173,8 @@ impl Recovery {
             Ok(walker)
         };
         let mut walker = open()?;
-        let mut capture = Capture::new(&walker, au, surface.crop, budget);
-        let mut rows = if capture.walks_cus(sampling)
+        let mut capture = Capture::new(&walker, au, surface.crop, budget)?;
+        let mut rows = if capture.walks_cus(matches!(sampling, Sampling::PerSample))
             && layout.pic_height_in_ctbs_y > 1
             && super::needs_row_history(au)
         {

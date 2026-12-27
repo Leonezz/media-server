@@ -250,16 +250,7 @@ fn chroma_bdpcm_keeps_both_sides_of_a_single_tree_edge_unfiltered() {
 
     // Strip every DPH. The same pixels must reach both the caller
     // and the following B pictures even with no collection budget.
-    let mut assembler = VvcAccessUnitAssembler::default();
-    let mut stripped = Vec::new();
-    for au in assemble(STREAM) {
-        for (nal, _) in au.units() {
-            if nal.header().nal_unit_type != VvcNaluType::SuffixSeiNut {
-                stripped.extend(assembler.push(nal.clone(), ()).unwrap());
-            }
-        }
-    }
-    stripped.extend(assembler.finish().unwrap());
+    let stripped = without_suffix_sei(STREAM);
     assert_eq!(stripped.len(), 6);
     for mut decoder in [Decoder::default(), Decoder::with_block_maps(0)] {
         let mut hash = Sha256::new();
@@ -276,6 +267,101 @@ fn chroma_bdpcm_keeps_both_sides_of_a_single_tree_edge_unfiltered() {
             format!("{:x}", hash.finalize()),
             "db48516e96e10e9357b715cd44a0887648f54b6fb58acf3d70bd906a0b24062d"
         );
+    }
+}
+
+fn without_suffix_sei(stream: &[u8]) -> Vec<VvcAccessUnit> {
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let mut stripped = Vec::new();
+    for au in assemble(stream) {
+        for (nal, _) in au.units() {
+            if nal.header().nal_unit_type != VvcNaluType::SuffixSeiNut {
+                stripped.extend(assembler.push(nal.clone(), ()).unwrap());
+            }
+        }
+    }
+    stripped.extend(assembler.finish().unwrap());
+    stripped
+}
+
+#[test]
+fn inter_mts_rejects_the_first_coded_index_without_relying_on_a_hash() {
+    // VTM 24.0 low-delay P, 64x64 synthetic checkerboards with an
+    // increasing sinusoidal residual. QP 24, MTS=2, RPR=SBT=SAO=ALF=0.
+    // POC 1 has two coded 32x64 inter CUs and no mts_idx. POC 2 starts
+    // with an 8x8 inter CU using DST-VII in both directions.
+    let stream = include_bytes!("../vtm-mts-inter.vvc");
+    for (units, dph) in [
+        (assemble(stream), true),
+        (without_suffix_sei(stream), false),
+    ] {
+        assert_eq!(units.len(), 3);
+        let seq = units[0].config().sequence();
+        assert_eq!(seq.sps_explicit_mts_inter_enabled_flag, Some(true));
+        assert!(!seq.prefix.sps_ref_pic_resampling_enabled_flag);
+        for mut decoder in [
+            Decoder::default(),
+            Decoder::with_block_maps(0),
+            Decoder::with_block_maps(BUDGET),
+        ] {
+            for (au, expected) in units.iter().zip([
+                "4da7b0ce71abb761af39f25315789dd2e54cdd9792753e80a9709c5f4b6b7361",
+                "42c7ee8419b795cac236aec4d6b2f3ff89fca750aefac6f6d47a83ac6ce20e32",
+            ]) {
+                let picture = decoder.decode(au).unwrap().unwrap();
+                assert_eq!(native_sha256(&picture), expected);
+                assert!(picture.hash_checks().eq(dph.then_some(HashCheck::Compared {
+                    method: HashMethod::Md5,
+                    y: true,
+                    chroma: Some([true, true]),
+                })));
+            }
+            assert!(matches!(
+                decoder.decode(&units[2]),
+                Err(DecodeError::Unsupported("explicit inter MTS syntax"))
+            ));
+            assert!(matches!(
+                decoder.decode(&units[2]),
+                Err(DecodeError::MissingReference)
+            ));
+            assert!(decoder.decode(&units[0]).unwrap().is_some());
+        }
+    }
+}
+
+#[test]
+fn explicit_inter_mts_requires_observable_cus_only_for_inter_slices() {
+    // VTM 24.0 low-delay P, synthetic flat 128x128, QP 32, CTUSize=64,
+    // MTS=2, WaveFrontSynchro=EntryPointsPresent=1, SAO=ALF=RPR=0.
+    let units = assemble(include_bytes!("../vtm-mts-wpp.vvc"));
+    let mut order = codec_vvc::output::VvcOutputOrder::default();
+    let mut support = codec_vvc::decode::DecodeSupport::default();
+    let mut decoder = Decoder::default();
+    assert_eq!(units.len(), 3);
+    for (i, au) in units.iter().enumerate() {
+        let batch = order.observe(au, ()).unwrap();
+        let check = support.advance(au, &batch);
+        let decoded = decoder.decode(au);
+        if i == 0 {
+            check.unwrap();
+            let pic = decoded.unwrap().unwrap();
+            assert!(pic.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            }]));
+        } else {
+            for err in [check.err(), decoded.err()] {
+                if i == 1 {
+                    assert!(matches!(
+                        err,
+                        Some(DecodeError::Unsupported("wavefront parallel processing"))
+                    ));
+                } else {
+                    assert!(matches!(err, Some(DecodeError::MissingReference)));
+                }
+            }
+        }
     }
 }
 
