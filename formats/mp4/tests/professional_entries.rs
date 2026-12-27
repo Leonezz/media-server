@@ -232,29 +232,68 @@ fn flac_box_requires_one_nonempty_v0_record_with_zero_flags() {
     duplicate[11] += 50;
     let mut wrong = FLAC.to_vec();
     wrong[48..52].copy_from_slice(b"dfla");
-    for (bytes, expected) in [
-        (empty, FourCC::DFLA),
-        (duplicate, FourCC::FLAC),
-        (wrong, FourCC::DFLA),
-    ] {
-        for err in [
-            SampleDescriptionBox::decode_exact(&bytes[..]).unwrap_err(),
-            SampleDescriptionBox::inspect_slice(&bytes)
-                .parsed
-                .unwrap_err(),
-        ] {
-            match err {
-                Mp4FormatError::MissingRequiredBox {
-                    parent: FourCC::FLAC,
-                    child,
-                } => assert_eq!(child, expected),
+    let check = |raw: &[u8], path: &str, range: std::ops::Range<usize>| {
+        let report = SampleDescriptionBox::inspect_slice(raw);
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(node.status, wire_codec::NodeStatus::Invalid, "{path}");
+        assert_eq!(node.span.byte_range(), range, "{path}");
+        [
+            SampleDescriptionBox::decode_exact(raw).unwrap_err(),
+            report.parsed.unwrap_err(),
+        ]
+    };
+    for err in check(
+        &empty,
+        "entries[0].box_payload.child_box[0].box_payload.dfla.codec_config",
+        56..56,
+    ) {
+        assert!(
+            matches!(
+                err,
                 Mp4FormatError::InvalidField {
-                    box_type,
+                    box_type: FourCC::DFLA,
                     field: "codec_config",
                     ..
-                } => assert_eq!(box_type, expected),
-                other => panic!("{other:?}"),
-            }
+                }
+            ),
+            "{err:?}"
+        );
+    }
+    for err in check(&wrong, "entries[0].box_payload", 16..94) {
+        assert!(
+            matches!(
+                err,
+                Mp4FormatError::MissingRequiredBox {
+                    parent: FourCC::FLAC,
+                    child: FourCC::DFLA
+                }
+            ),
+            "{err:?}"
+        );
+    }
+    // The second header establishes the duplicate, even if its payload is missing.
+    for len in [duplicate.len(), 102] {
+        duplicate.truncate(len);
+        duplicate[11] = (len - 8) as u8;
+        for err in check(
+            &duplicate,
+            "entries[0].box_payload.child_box[1].box_header.box_type",
+            98..102,
+        ) {
+            assert!(
+                matches!(
+                    err,
+                    Mp4FormatError::InvalidField {
+                        box_type: FourCC::FLAC,
+                        field: "codec_config",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
         }
     }
 }

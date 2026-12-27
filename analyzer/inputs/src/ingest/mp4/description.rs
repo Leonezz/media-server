@@ -219,7 +219,9 @@ pub(super) fn classify(
         _ if matches!(failure, Some(Mp4AdapterError::NonLocalData { .. })) => Status::NonLocal,
         _ if extent.error.is_some() => Status::Invalid,
         Some(SampleEntry::Encrypted { .. }) => Status::Encrypted,
-        Some(SampleEntry::Unknown { .. } | SampleEntry::Vvc { .. }) => Status::Unsupported,
+        Some(SampleEntry::Unknown { .. } | SampleEntry::Vvc { .. } | SampleEntry::Flac { .. }) => {
+            Status::Unsupported
+        }
         // File-only decoders also need every essential transformation.
         _ if matches!(
             failure,
