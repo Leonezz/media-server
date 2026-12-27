@@ -1,6 +1,9 @@
-//! H.222.0 V9 §§2.4.3.7 and 2.23.1. An AUD starts each transported AU.
+//! H.222.0 V9 §§2.4.3.7 and 2.23.1–3. An AUD starts each transported AU.
 //! A PES can end inside a start code, header or slice. Its timestamp applies
-//! only to the first AU commencing in its payload.
+//! only to the first AU commencing in its payload. Delimit each PID separately,
+//! then commit complete pictures to one decoder in decoding order.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::{Bytes, BytesMut};
 use codec_common::{
@@ -9,15 +12,17 @@ use codec_common::{
 };
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcAnnexBUnit, VvcAudPicType, VvcConfig,
-    VvcNaluHeader, VvcNaluType, VvcSyntax,
+    VvcNaluHeader, VvcNaluType, VvcSyntax, access::VvcVideoParameters,
 };
 use media_core::MediaFrame;
+use mpeg2_formats::{MODULO_33, signed_mod33_diff};
 use mpegts_formats::{
-    PesHeader, Pid, PmtSection, PmtStream, TsDescriptor, VvcAccessUnitSource, VvcClock, VvcHdrWcg,
-    VvcNalSource, VvcPesSource, VvcTimingInfo, stream_id, stream_type,
+    MpegTsFormatError, Pcr, PesHeader, Pid, PmtSection, PmtStream, TsDescriptor,
+    VvcAccessUnitSource, VvcClock, VvcHdrWcg, VvcNalSource, VvcPesSource, VvcProgram,
+    VvcTemporalObservations, VvcTimingInfo, stream_id,
 };
 use smallvec::SmallVec;
-use wire_codec::{WireDecode, nalu::find_annexb_nalu_ranges};
+use wire_codec::{ByteReader, WireDecode, WireInspect, nalu::find_annexb_nalu_ranges};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{
@@ -35,6 +40,7 @@ struct Pending {
     pes: Vec<VvcPesSource>,
     packet_seqs: SmallVec<[u64; 8]>,
     scan: usize,
+    saw_aud: bool,
     saw_vcl: bool,
     terminal_end: Option<usize>,
     time: Time,
@@ -44,6 +50,9 @@ struct Pending {
 enum Time {
     #[default]
     Missing,
+    /// A 33-bit DTS extended against the same reference for every PID.
+    /// Defer the media clock commit until all earlier pictures are known.
+    Queued(i128),
     Preroll,
     Present {
         pts_ns: u64,
@@ -174,6 +183,7 @@ impl Pending {
             if kind == VvcNaluType::AudNut && self.saw_vcl {
                 return Ok(Some(start));
             }
+            self.saw_aud |= kind == VvcNaluType::AudNut && start == 0;
             self.saw_vcl |= kind.is_vcl();
             self.terminal_end =
                 matches!(kind, VvcNaluType::EosNut | VvcNaluType::EobNut).then_some(self.scan);
@@ -214,6 +224,7 @@ impl Pending {
         }
         let time = std::mem::take(&mut self.time);
         self.scan = 0;
+        self.saw_aud = false;
         self.saw_vcl = false;
         self.terminal_end = None;
         let packet_seqs = if self.pes.is_empty() {
@@ -235,114 +246,30 @@ impl Pending {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Recovery {
-    Normal,
-    Remapped,
-    SeekingAud,
-    AwaitingIdr,
+enum Drain {
+    Live,
+    End,
 }
 
-pub(super) struct VvcStream {
+impl RawAu {
+    fn dts(&self) -> i128 {
+        let Time::Queued(dts) = self.time else {
+            unreachable!("only timestamped AUs enter the temporal queues")
+        };
+        dts
+    }
+}
+
+struct Elementary {
     declaration: PmtStream,
     pending: Pending,
-    assembler: VvcAccessUnitAssembler,
-    last_config: Option<VvcConfig>,
-    recovery: Recovery,
+    ready: VecDeque<RawAu>,
+    seeking_aud: bool,
 }
 
-impl VvcStream {
-    pub(super) fn select(pmt_pid: Pid, section: &PmtSection) -> Result<Option<&PmtStream>> {
-        let mut selected = None;
-        let mut video_count = 0;
-        for stream in &section.streams {
-            if stream.stream_type == stream_type::VVC_TEMPORAL_SUBSET {
-                return Err(Error::UnsupportedVvc {
-                    pid: stream.elementary_pid.get(),
-                    reason: "0x34 temporal video subset requires multi-PID aggregation",
-                });
-            }
-            if StreamCodec::from_pmt_stream(stream).is_some_and(StreamCodec::is_video) {
-                video_count += 1;
-            }
-            if stream.stream_type == stream_type::VVC {
-                selected = Some(stream);
-            }
-        }
-        if let Some(stream) = selected
-            && (!stream.elementary_pid.is_assignable()
-                || stream.elementary_pid == pmt_pid
-                || video_count != 1
-                || section
-                    .streams
-                    .iter()
-                    .filter(|s| s.elementary_pid == stream.elementary_pid)
-                    .count()
-                    != 1)
-        {
-            return Err(Error::UnsupportedVvc {
-                pid: stream.elementary_pid.get(),
-                reason: "a single VVC elementary stream with a dedicated PID is required",
-            });
-        }
-        Ok(selected)
-    }
-
-    pub(super) fn new(declaration: &PmtStream, remapped: bool) -> Self {
-        Self {
-            declaration: declaration.clone(),
-            pending: Pending::default(),
-            assembler: VvcAccessUnitAssembler::default(),
-            last_config: None,
-            recovery: if remapped {
-                Recovery::Remapped
-            } else {
-                Recovery::Normal
-            },
-        }
-    }
-
-    pub(super) fn matches(&self, declaration: &PmtStream) -> bool {
-        &self.declaration == declaration
-    }
-
-    pub(super) fn pid(&self) -> Pid {
+impl Elementary {
+    fn pid(&self) -> Pid {
         self.declaration.elementary_pid
-    }
-    pub(super) fn buffered_len(&self) -> usize {
-        self.pending.bytes.len()
-    }
-
-    pub(super) fn pending_packet_seqs(&self) -> impl Iterator<Item = u64> + '_ {
-        self.pending.packet_seqs.iter().copied()
-    }
-
-    pub(super) fn is_recovering(&self) -> bool {
-        matches!(self.recovery, Recovery::SeekingAud | Recovery::AwaitingIdr)
-    }
-
-    /// A terminal NAL has an empty payload. Only an explicit timeline end
-    /// can close an unbounded PES here. The full grammar and assembler
-    /// still validate the picture before it is committed.
-    pub(super) fn can_finish(&self, boundary: Boundary) -> bool {
-        if boundary == Boundary::Eof {
-            return true;
-        }
-        let p = &self.pending;
-        p.saw_vcl
-            && p.terminal_end
-                .is_some_and(|end| p.bytes[end..].iter().all(|&b| b == 0))
-            && (boundary == Boundary::Timeline
-                || p.pes
-                    .last()
-                    .is_some_and(|last| last.header.payload_len() == Some(last.pes_range.end)))
-    }
-
-    pub(super) fn discard(&mut self) {
-        self.pending = Pending::default();
-        self.assembler.reset();
-        self.last_config = None;
-        self.recovery = Recovery::SeekingAud;
     }
 
     fn unsupported(&self, reason: &'static str) -> Error {
@@ -370,45 +297,51 @@ impl VvcStream {
         Ok(())
     }
 
-    pub(super) fn push(
-        &mut self,
-        pes: PesBuffer,
-        config: &MpegTsDemuxConfig,
-        clock: &mut TsClockUnwrapper,
-        emit: &mut impl FnMut(DemuxedFrame),
-    ) -> Result<()> {
-        self.append(pes, config, clock, emit)
-            .inspect_err(|_| self.discard())
+    fn check_pending_budget(&self, config: &MpegTsDemuxConfig) -> Result<()> {
+        let p = &self.pending;
+        let bytes = p.bytes.len();
+        let packets = p.packet_seqs.len();
+        if p.saw_vcl && (bytes > config.max_pes_bytes || packets > config.max_pes_packets) {
+            let end = p.possible_aud_start();
+            if end < bytes {
+                return self.check_budget(end, p.packets_before(end), config);
+            }
+        }
+        self.check_budget(bytes, packets, config)
     }
 
-    fn append(
-        &mut self,
-        pes: PesBuffer,
-        config: &MpegTsDemuxConfig,
-        clock: &mut TsClockUnwrapper,
-        emit: &mut impl FnMut(DemuxedFrame),
-    ) -> Result<()> {
+    // A terminal NAL has an empty payload. Only an explicit timeline end
+    // can close an unbounded PES here. The assembler still validates the AU.
+    fn can_finish(&self, boundary: Boundary) -> bool {
+        let p = &self.pending;
+        if p.bytes.is_empty() || self.seeking_aud {
+            return false;
+        }
+        boundary == Boundary::Eof
+            || p.saw_vcl
+                && p.terminal_end
+                    .is_some_and(|end| p.bytes[end..].iter().all(|&b| b == 0))
+                && (boundary == Boundary::Timeline
+                    || p.pes
+                        .last()
+                        .is_some_and(|last| last.header.payload_len() == Some(last.pes_range.end)))
+    }
+
+    // Return whether the first byte of a new AU now has a PES header.
+    fn append(&mut self, pes: PesBuffer) -> Result<bool> {
         let PesState::Body { header, .. } = pes.state else {
             unreachable!()
         };
         if !stream_id::is_video(header.stream_id) {
             return Err(self.unsupported("expected a video PES stream_id"));
         }
-        if pes.bytes.is_empty()
-            || (self.recovery == Recovery::SeekingAud
-                && self.buffered_len() == 0
-                && header.pts.is_none())
-        {
-            return Ok(());
-        }
-        let pid = self.pid();
         let pending = &mut self.pending;
         let offset = pending.bytes.len();
         let len = pes.bytes.len();
+        if len == 0 || (self.seeking_aud && offset == 0 && header.pts.is_none()) {
+            return Ok(false);
+        }
         if offset == 0 {
-            if self.recovery != Recovery::SeekingAud {
-                pending.time = Time::from_header(&header, clock)?;
-            }
             pending.bytes = pes.bytes;
         } else {
             pending.bytes.extend_from_slice(&pes.bytes);
@@ -423,82 +356,490 @@ impl VvcStream {
             au_range: offset..offset + len,
             pes_range: 0..len,
         });
-        if self.recovery == Recovery::SeekingAud {
-            if !pending.seek_aud() {
-                return Ok(());
-            }
-            pending.time = Time::from_header(&pending.pes[0].header, clock)?;
-            self.recovery = Recovery::AwaitingIdr;
+        if self.seeking_aud {
+            self.seeking_aud = !pending.seek_aud();
+            return Ok(!self.seeking_aud);
         }
-        while let Some(len) = self.pending.boundary(pid)? {
-            let (au, same_first_pes) = self.pending.take(len);
-            self.check_budget(len, au.packet_seqs.len(), config)?;
-            self.emit(au, emit)?;
-            // An invalid timestamp on the following PES must not discard a
-            // valid picture whose end was established by this AUD.
-            if !same_first_pes && let Some(next) = self.pending.pes.first() {
-                self.pending.time = Time::from_header(&next.header, clock)?;
-            }
-        }
-        let bytes = self.buffered_len();
-        let packets = self.pending.packet_seqs.len();
-        if self.pending.saw_vcl
-            && (bytes > config.max_pes_bytes || packets > config.max_pes_packets)
+        Ok(offset == 0)
+    }
+
+    fn pending_packet_seqs<'a>(
+        &'a self,
+        pes: Option<&'a PesBuffer>,
+    ) -> impl Iterator<Item = u64> + 'a {
+        self.ready
+            .iter()
+            .flat_map(|au| &au.packet_seqs)
+            .chain(&self.pending.packet_seqs)
+            .chain(pes.into_iter().flat_map(|p| &p.packet_seqs))
+            .copied()
+    }
+}
+
+/// One modular DTS reference shared by the entire selected VVC program.
+/// Order keys can precede the first observed timestamp when a higher
+/// sublayer arrives first. Only ordered commits advance the media clock.
+#[derive(Default)]
+struct DecodeOrder {
+    first: Option<i128>,
+    committed: Option<i128>,
+    pcr: Option<i128>,
+    // Repeated PCRs cannot resolve a low-delay HRD exception or missing
+    // parameter history. Try again only once the next head changes.
+    waiting_for_head: Option<i128>,
+    bytes: usize,
+    packets: usize,
+}
+
+impl DecodeOrder {
+    fn extend(&self, raw: u64) -> i128 {
+        let Some(reference) = self.committed.or(self.first) else {
+            return i128::from(raw);
+        };
+        reference + signed_mod33_diff(raw, reference.rem_euclid(MODULO_33) as u64)
+    }
+}
+
+pub(super) struct VvcOutput<'a> {
+    pub(super) clock: &'a mut TsClockUnwrapper,
+    pub(super) generation: &'a mut u64,
+    pub(super) active_pes: &'a HashMap<u16, PesBuffer>,
+    pub(super) emit: &'a mut dyn FnMut(DemuxedFrame),
+}
+
+pub(super) struct VvcStream {
+    elements: Vec<Elementary>,
+    observations: VvcTemporalObservations,
+    order: DecodeOrder,
+    assembler: VvcAccessUnitAssembler,
+    last_config: Option<VvcConfig>,
+    // H.266 §7.4.2.2 already restricts VPS/SPS to TID 0 pictures.
+    // A PPS can be repeated in a subset, but its content must occur on
+    // the base PID (§2.23.1). Keep only detached PPS payloads by slot.
+    base_pps: BTreeMap<u8, Bytes>,
+    recovering: bool,
+}
+
+impl VvcStream {
+    pub(super) fn select(pmt_pid: Pid, section: &PmtSection) -> Result<Option<VvcProgram<'_>>> {
+        let Some(first) = section
+            .streams
+            .iter()
+            .find(|s| s.vvc_stream_type().is_some())
+        else {
+            return Ok(None);
+        };
+        let mut programs = section.vvc_programs().map_err(|err| match err {
+            MpegTsFormatError::InvalidVvcProgram { reason, .. } => Error::UnsupportedVvc {
+                pid: first.elementary_pid.get(),
+                reason,
+            },
+            other => other.into(),
+        })?;
+        if programs.len() != 1
+            || section.streams.iter().any(|s| {
+                StreamCodec::from_pmt_stream(s)
+                    .is_some_and(|c| c.is_video() && c != StreamCodec::Vvc)
+            })
         {
-            let end = self.pending.possible_aud_start();
-            if end < bytes {
-                return self.check_budget(end, self.pending.packets_before(end), config);
+            return Err(Error::UnsupportedVvc {
+                pid: first.elementary_pid.get(),
+                reason: "expected one VVC root and its associated temporal subsets",
+            });
+        }
+        if programs[0]
+            .elements()
+            .iter()
+            .any(|e| e.stream.elementary_pid == pmt_pid)
+        {
+            return Err(Error::UnsupportedVvc {
+                pid: pmt_pid.get(),
+                reason: "VVC cannot share the program map PID",
+            });
+        }
+        Ok(programs.pop())
+    }
+
+    pub(super) fn new(program: &VvcProgram<'_>, remapped: bool) -> Self {
+        Self {
+            elements: program
+                .elements()
+                .iter()
+                .map(|e| Elementary {
+                    declaration: e.stream.clone(),
+                    pending: Pending::default(),
+                    ready: VecDeque::new(),
+                    seeking_aud: remapped,
+                })
+                .collect(),
+            observations: program.temporal_observations(),
+            order: DecodeOrder::default(),
+            assembler: VvcAccessUnitAssembler::default(),
+            last_config: None,
+            base_pps: BTreeMap::new(),
+            recovering: remapped,
+        }
+    }
+
+    pub(super) fn matches(&self, program: &VvcProgram<'_>) -> bool {
+        // Reordering independent sibling declarations does not change the
+        // transport or retire the active parameter-set history.
+        self.elements.len() == program.elements().len()
+            && self.elements.iter().all(|e| {
+                program
+                    .elements()
+                    .iter()
+                    .any(|p| p.stream == &e.declaration)
+            })
+    }
+
+    pub(super) fn pid(&self) -> Pid {
+        self.elements[0].pid()
+    }
+
+    pub(super) fn pids(&self) -> impl Iterator<Item = Pid> + '_ {
+        self.elements.iter().map(Elementary::pid)
+    }
+
+    pub(super) fn buffered_len(&self) -> usize {
+        self.elements.iter().fold(self.order.bytes, |sum, e| {
+            sum.saturating_add(e.pending.bytes.len())
+        })
+    }
+
+    pub(super) fn pending_packet_seqs<'a>(
+        &'a self,
+        pes: &'a HashMap<u16, PesBuffer>,
+    ) -> impl Iterator<Item = u64> + 'a {
+        // Merge at most seven PID histories without another packet index.
+        // Two AUs sharing a PES repeat *all* its header packets, including
+        // ones earlier than the last payload packet of the preceding AU.
+        let mut streams: SmallVec<[_; 2]> = self
+            .elements
+            .iter()
+            .map(|e| e.pending_packet_seqs(pes.get(&e.pid().get())).peekable())
+            .collect();
+        let mut last = None;
+        std::iter::from_fn(move || {
+            loop {
+                let (_, i) = streams
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(|(i, stream)| stream.peek().map(|&seq| (seq, i)))
+                    .min()?;
+                let seq = streams[i].next()?;
+                if last.is_none_or(|previous| seq > previous) {
+                    last = Some(seq);
+                    return Some(seq);
+                }
+            }
+        })
+    }
+
+    pub(super) fn is_recovering(&self) -> bool {
+        self.recovering
+    }
+
+    pub(super) fn discard(&mut self) {
+        for e in &mut self.elements {
+            e.pending = Pending::default();
+            e.ready = VecDeque::new();
+            e.seeking_aud = true;
+        }
+        self.observations.reset();
+        self.order = DecodeOrder::default();
+        self.assembler.reset();
+        self.last_config = None;
+        self.base_pps.clear();
+        self.recovering = true;
+    }
+
+    fn begin(&mut self, index: usize, clock: &mut TsClockUnwrapper) -> Result<()> {
+        let layered = self.elements.len() > 1;
+        let e = &mut self.elements[index];
+        let header = &e.pending.pes[0].header;
+        if !layered {
+            e.pending.time = Time::from_header(header, clock)?;
+        } else if let Some(pts) = header.pts {
+            let stamp = header.dts.unwrap_or(pts);
+            let dts = self.order.extend(stamp.get());
+            self.order.first.get_or_insert(dts);
+            // Do not anchor to an early-arriving enhancement PID. Reserve
+            // the base's epoch for interleaved audio before a slow subset
+            // supplies its first head, without committing a picture yet.
+            if index == 0 && clock.origin_ticks().is_none() {
+                clock.unwrap_abs_ticks_unanchored(
+                    if signed_mod33_diff(pts.get(), stamp.get()) < 0 {
+                        pts
+                    } else {
+                        stamp
+                    },
+                );
+            }
+            if self.order.committed.is_some_and(|last| dts <= last)
+                || e.ready.back().is_some_and(|au| au.dts() >= dts)
+            {
+                return Err(e.unsupported("VVC decode timestamp did not advance"));
+            }
+            e.pending.time = Time::Queued(dts);
+        }
+        Ok(())
+    }
+
+    pub(super) fn push(
+        &mut self,
+        pid: Pid,
+        pes: PesBuffer,
+        config: &MpegTsDemuxConfig,
+        mut out: VvcOutput<'_>,
+    ) -> Result<()> {
+        let index = self
+            .elements
+            .iter()
+            .position(|e| e.pid() == pid)
+            .expect("selected VVC program owns each associated PID");
+        if self.elements[index].append(pes)? {
+            self.begin(index, out.clock)?;
+        }
+        if self.elements[index].seeking_aud {
+            return self.elements[index].check_pending_budget(config);
+        }
+        while let Some(len) = self.elements[index].pending.boundary(pid)? {
+            let (au, same_first_pes) = self.elements[index].pending.take(len);
+            self.queue(index, au, config, &mut out)?;
+            // Commit a valid delimited prefix even when the next PES has
+            // a bad timestamp. Never reuse the first AU's PES timestamp.
+            self.drain(Drain::Live, &mut out)?;
+            if !same_first_pes {
+                self.begin(index, out.clock)?;
             }
         }
-        self.check_budget(bytes, packets, config)
+        self.elements[index].check_pending_budget(config)?;
+        self.drain(Drain::Live, &mut out)?;
+        self.check_queue_budget(index, config)
+    }
+
+    fn queue(
+        &mut self,
+        index: usize,
+        au: RawAu,
+        config: &MpegTsDemuxConfig,
+        out: &mut VvcOutput<'_>,
+    ) -> Result<()> {
+        let e = &self.elements[index];
+        e.check_budget(au.bytes.len(), au.packet_seqs.len(), config)?;
+        if self.elements.len() == 1 {
+            self.emit(index, au, false, out)?;
+        } else {
+            if !matches!(au.time, Time::Queued(_)) {
+                return Err(e.unsupported("no timestamp for the start of this access unit"));
+            }
+            self.order.bytes += au.bytes.len();
+            self.order.packets += au.packet_seqs.len();
+            self.elements[index].ready.push_back(au);
+        }
+        Ok(())
+    }
+
+    fn check_queue_budget(&self, index: usize, config: &MpegTsDemuxConfig) -> Result<()> {
+        if self.order.packets > config.max_pes_packets {
+            return Err(Error::PesPacketBudgetExceeded {
+                pid: self.elements[index].pid().get(),
+                packets: self.order.packets,
+                max_packets: config.max_pes_packets,
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn finish(
         &mut self,
+        boundary: Boundary,
         config: &MpegTsDemuxConfig,
-        emit: &mut impl FnMut(DemuxedFrame),
+        mut out: VvcOutput<'_>,
     ) -> Result<()> {
-        if self.buffered_len() == 0 {
-            return Ok(());
+        for index in 0..self.elements.len() {
+            let e = &mut self.elements[index];
+            if e.can_finish(boundary) {
+                let (au, _) = e.pending.take(e.pending.bytes.len());
+                self.queue(index, au, config, &mut out)?;
+            } else if boundary == Boundary::Eof && e.seeking_aud {
+                e.pending = Pending::default();
+            }
         }
-        if self.recovery == Recovery::SeekingAud {
-            self.discard();
-            return Ok(());
-        }
-        let (au, _) = self.pending.take(self.buffered_len());
-        self.check_budget(au.bytes.len(), au.packet_seqs.len(), config)
-            .and_then(|()| self.emit(au, emit))
-            .inspect_err(|_| self.discard())
+        let mode = match boundary {
+            Boundary::Segment => Drain::Live,
+            Boundary::Timeline | Boundary::Eof => Drain::End,
+        };
+        self.drain(mode, &mut out)?;
+        self.check_queue_budget(0, config)
     }
 
-    fn emit(&mut self, raw: RawAu, emit: &mut impl FnMut(DemuxedFrame)) -> Result<()> {
-        let pid = self.pid();
-        let Some(&seq) = raw.packet_seqs.first() else {
-            return Err(self.unsupported("missing source for a VVC access unit"));
-        };
-        let stream = VvcAnnexB::decode_exact(raw.bytes).ctx(Error::DecodeVideoAccessUnit, |e| {
-            frame!("mpegts.vvc.annex_b", pid = pid.get(), packet_seq = seq)
-                .with_reason(e.diagnostic())
-        })?;
-        if self.recovery == Recovery::AwaitingIdr
-            && !stream
-                .units()
+    pub(super) fn forget_pcr(&mut self) {
+        self.order.pcr = None;
+    }
+
+    pub(super) fn advance_pcr(&mut self, pcr: Pcr, mut out: VvcOutput<'_>) -> Result<()> {
+        if self.elements.len() == 1 {
+            return Ok(());
+        }
+        // A subsequent AUD can delimit a picture whose DTS has already
+        // passed. Keep the extended bound until the clock source changes.
+        let ticks = self.order.extend(pcr.base);
+        self.order.first.get_or_insert(ticks);
+        self.order.pcr = Some(ticks);
+        self.drain(Drain::Live, &mut out)
+    }
+
+    fn drain(&mut self, mode: Drain, out: &mut VvcOutput<'_>) -> Result<()> {
+        while self.order.packets != 0 {
+            let Some((dts, index)) = self
+                .elements
                 .iter()
-                .any(|u| !u.nal.must_discard() && u.nal.header().nal_unit_type.is_idr())
-        {
-            return Ok(());
-        }
-        let skip = self.redundant_prefix(stream.units())?;
-        let unit = self.assemble(&stream.units()[skip..], seq)?;
-        if self.recovery == Recovery::AwaitingIdr && !unit.can_start_stream() {
-            return Ok(());
-        }
-        self.check_declaration(&unit)?;
-        let (pts_ns, dts_ns, pts_ticks_rel, dts_ticks_rel) = match raw.time {
-            Time::Missing => {
-                return Err(self.unsupported("no timestamp for the start of this access unit"));
+                .enumerate()
+                .filter_map(|(i, e)| e.ready.front().map(|au| (au.dts(), i)))
+                .min()
+            else {
+                unreachable!("queued packet references imply a queued AU")
+            };
+            let mut by_pcr = false;
+            for (i, e) in self.elements.iter().enumerate() {
+                if i == index {
+                    continue;
+                }
+                // A confirmed AUD and its PES timestamp can bound the next
+                // AU without assuming that its final NAL is complete.
+                let head = if let Some(au) = e.ready.front() {
+                    au.dts()
+                } else if e.pending.saw_aud
+                    && let Time::Queued(time) = e.pending.time
+                {
+                    time
+                } else if !e.pending.bytes.is_empty() {
+                    return Ok(());
+                } else {
+                    match mode {
+                        Drain::End => continue,
+                        Drain::Live
+                            if self.order.pcr.is_some_and(|ticks| ticks >= dts)
+                                && !out.active_pes.contains_key(&e.pid().get()) =>
+                        {
+                            by_pcr = true;
+                            continue;
+                        }
+                        _ => return Ok(()),
+                    }
+                };
+                if head < dts {
+                    return Ok(());
+                }
+                if head == dts {
+                    return Err(e.unsupported("duplicate DTS across VVC elementary streams"));
+                }
             }
-            Time::Preroll => return Ok(()),
+            if by_pcr
+                && ((self.last_config.is_none() && index != 0)
+                    || self.order.waiting_for_head == Some(dts))
+            {
+                // A missing first base AU has not established its HRD yet.
+                return Ok(());
+            }
+            let au = self.elements[index]
+                .ready
+                .pop_front()
+                .expect("selected head");
+            let bytes = au.bytes.len();
+            let packets = au.packet_seqs.len();
+            if !self.emit(index, au, by_pcr, out)? {
+                self.order.waiting_for_head = Some(dts);
+                return Ok(());
+            }
+            self.order.waiting_for_head = None;
+            self.order.committed = Some(dts);
+            self.order.bytes -= bytes;
+            self.order.packets -= packets;
+        }
+        Ok(())
+    }
+
+    // False means that the candidate remains queued under the low-delay
+    // HRD exception. No decoder, timestamp or source has been committed.
+    fn emit(
+        &mut self,
+        index: usize,
+        raw: RawAu,
+        by_pcr: bool,
+        out: &mut VvcOutput<'_>,
+    ) -> Result<bool> {
+        let pid = self.pid();
+        let e = &self.elements[index];
+        let physical_pid = e.pid();
+        let Some(&seq) = raw.packet_seqs.first() else {
+            return Err(e.unsupported("missing source for a VVC access unit"));
+        };
+        let stream =
+            VvcAnnexB::decode_exact(raw.bytes.clone()).ctx(Error::DecodeVideoAccessUnit, |e| {
+                frame!(
+                    "mpegts.vvc.annex_b",
+                    pid = physical_pid.get(),
+                    packet_seq = seq
+                )
+                .with_reason(e.diagnostic())
+            })?;
+        if self.recovering
+            && (index != 0
+                || !stream
+                    .units()
+                    .iter()
+                    .any(|u| !u.nal.must_discard() && u.nal.header().nal_unit_type.is_idr()))
+        {
+            return Ok(true);
+        }
+        let skip = e.redundant_prefix(stream.units())?;
+        let units = &stream.units()[skip..];
+        let unit = if by_pcr {
+            // An earlier AU could still supply a required parameter set
+            // under low-delay HRD. Probe a transactional assembler clone
+            // before committing either an error or a new picture.
+            let mut probe = self.assembler.clone();
+            match e.assemble(&mut probe, units, seq) {
+                Ok(unit) if pcr_proves_order(unit.config()) => {
+                    self.assembler = probe;
+                    unit
+                }
+                _ => {
+                    self.elements[index].ready.push_front(raw);
+                    return Ok(false);
+                }
+            }
+        } else {
+            e.assemble(&mut self.assembler, units, seq)?
+        };
+        if self.recovering && !unit.can_start_stream() {
+            self.assembler.reset();
+            return Ok(true);
+        }
+        self.observations
+            .observe(physical_pid, unit.temporal_id())
+            .map_err(|err| match err {
+                MpegTsFormatError::InvalidVvcProgram { reason, .. } => e.unsupported(reason),
+                other => other.into(),
+            })?;
+        e.check_declaration(&unit)?;
+        if self.elements.len() > 1 {
+            self.check_base_sets(index, &unit)?;
+        }
+        let time = match raw.time {
+            Time::Queued(_) => Time::from_header(&raw.pes[0].header, out.clock)?,
+            other => other,
+        };
+        let (pts_ns, dts_ns, pts_ticks_rel, dts_ticks_rel) = match time {
+            Time::Missing => {
+                return Err(self.elements[index]
+                    .unsupported("no timestamp for the start of this access unit"));
+            }
+            Time::Queued(_) => unreachable!("queued timestamp was resolved in decoding order"),
+            Time::Preroll => return Ok(true),
             Time::Present {
                 pts_ns,
                 dts_ns,
@@ -506,8 +847,7 @@ impl VvcStream {
                 dts_ticks_rel,
             } => (pts_ns, dts_ns, pts_ticks_rel, dts_ticks_rel),
         };
-        let after_discontinuity = self.recovery != Recovery::Normal;
-        self.recovery = Recovery::Normal;
+        let after_discontinuity = std::mem::take(&mut self.recovering);
         let pes_header_ref = raw
             .pes
             .first()
@@ -515,13 +855,16 @@ impl VvcStream {
             .cloned();
         if self.last_config.as_ref() != Some(unit.config()) {
             self.last_config = Some(unit.config().clone());
-            emit(DemuxedFrame {
+            *out.generation += 1;
+            (out.emit)(DemuxedFrame {
                 frame: MediaFrame::VideoConfig {
                     timestamp_nano: dts_ns,
                     config: Box::new(VideoConfig::from(unit.config().clone())),
                     layer_id: None,
                 },
                 pid,
+                physical_pid,
+                vvc_config_generation: Some(*out.generation),
                 pts_ticks_rel,
                 dts_ticks_rel,
                 is_inband_config: true,
@@ -554,7 +897,7 @@ impl VvcStream {
         } else {
             FrameType::CodedFrames
         };
-        emit(DemuxedFrame {
+        (out.emit)(DemuxedFrame {
             frame: MediaFrame::Video {
                 frame_info: VideoFrameInfo::new(
                     VideoCodecCommon::VVC,
@@ -566,6 +909,8 @@ impl VvcStream {
                 },
             },
             pid,
+            physical_pid,
+            vvc_config_generation: Some(*out.generation),
             pts_ticks_rel,
             dts_ticks_rel,
             is_inband_config: false,
@@ -577,9 +922,76 @@ impl VvcStream {
             after_discontinuity,
             is_synthesized_config: false,
         });
-        Ok(())
+        Ok(true)
     }
 
+    fn check_base_sets(&mut self, index: usize, unit: &VvcAccessUnit) -> Result<()> {
+        let e = &self.elements[index];
+        if !unit.config().is_independent_layer()
+            || self
+                .last_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.layer_id() != unit.layer_id())
+        {
+            return Err(e.unsupported("VVC temporal aggregation requires one independent layer"));
+        }
+        if index == 0 {
+            for (nal, ()) in unit.units() {
+                if let VvcSyntax::Pps(pps) = nal.syntax() {
+                    let slot = pps.pps_pic_parameter_set_id;
+                    if self.base_pps.get(&slot) == Some(nal.payload()) {
+                        continue;
+                    }
+                    self.base_pps.remove(&slot);
+                    let total =
+                        self.base_pps.values().map(Bytes::len).sum::<usize>() + nal.payload().len();
+                    if total > VvcConfig::MAX_PARAMETER_BYTES {
+                        return Err(
+                            e.unsupported("VVC base PPS history exceeds the parameter budget")
+                        );
+                    }
+                    // The active snapshot is already detached from PES storage.
+                    let bytes = if nal == unit.config().pps() {
+                        unit.config().pps().payload().clone()
+                    } else {
+                        Bytes::copy_from_slice(nal.payload())
+                    };
+                    self.base_pps.insert(slot, bytes);
+                }
+            }
+        }
+        let pps = unit.config().pps();
+        if pps.parameter_set_id().and_then(|id| self.base_pps.get(&id)) != Some(pps.payload()) {
+            return Err(e.unsupported("active VVC picture parameter set missing on the base PID"));
+        }
+        Ok(())
+    }
+}
+
+// H.222.0 V9 §2.23.3 normally prohibits any AU bytes arriving after
+// decoding time. Low-delay HRD explicitly allows underflow, so in that
+// case wait for a real head on every PID or a complete end of input.
+fn pcr_proves_order(config: &VvcConfig) -> bool {
+    if config.sequence().timing_hrd.as_ref().is_some_and(|hrd| {
+        hrd.sublayers
+            .iter()
+            .any(|s| s.low_delay_hrd_flag == Some(true))
+    }) {
+        return false;
+    }
+    config.vps().is_none_or(|vps| {
+        VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(vps.payload().clone()))
+            .is_ok_and(|video| {
+                video
+                    .timing_parameters
+                    .iter()
+                    .flat_map(|t| &t.sublayers)
+                    .all(|s| s.low_delay_hrd_flag != Some(true))
+            })
+    })
+}
+
+impl Elementary {
     // §2.6.130 distinguishes the whole stream from an individual sequence.
     // An SPS can signal a lower level or a subset profile. Only DCI provides
     // a corresponding stream-wide profile/tier/level for an equality check.
@@ -595,12 +1007,6 @@ impl VvcStream {
                 }
                 _ => continue,
             };
-            if video
-                .temporal_range
-                .is_some_and(|r| unit.temporal_id() > r.temporal_id_max())
-            {
-                return Err(self.unsupported("TemporalId exceeds the signalled PMT range"));
-            }
             if video.video_properties.hdr_wcg_idc() == VvcHdrWcg::HdrWcg
                 && unit
                     .config()
@@ -655,11 +1061,15 @@ impl VvcStream {
         Ok(())
     }
 
-    fn assemble(&mut self, units: &[VvcAnnexBUnit], seq: u64) -> Result<VvcAccessUnit> {
+    fn assemble(
+        &self,
+        assembler: &mut VvcAccessUnitAssembler,
+        units: &[VvcAnnexBUnit],
+        seq: u64,
+    ) -> Result<VvcAccessUnit> {
         let pid = self.pid().get();
         for u in units {
-            if self
-                .assembler
+            if assembler
                 .push(u.nal.clone(), ())
                 .ctx(Error::DecodeVideoAccessUnit, |e| {
                     frame!(
@@ -675,7 +1085,7 @@ impl VvcStream {
                 return Err(self.unsupported("missing AUD at an access unit boundary"));
             }
         }
-        self.assembler
+        assembler
             .finish()
             .ctx(Error::DecodeVideoAccessUnit, |e| {
                 frame!("mpegts.vvc.finish", pid, packet_seq = seq).with_reason(e.diagnostic())

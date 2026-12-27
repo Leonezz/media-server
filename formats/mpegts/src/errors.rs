@@ -69,6 +69,13 @@ pub enum MpegTsFormatError {
         reason: &'static str,
     },
 
+    #[error("invalid VVC program {field} value {value}: {reason}")]
+    InvalidVvcProgram {
+        field: &'static str,
+        value: u64,
+        reason: &'static str,
+    },
+
     #[error("PSI program_info_length {declared} exceeds available {available} bytes")]
     ProgramInfoLengthOutOfBounds { declared: u16, available: usize },
 
@@ -187,6 +194,9 @@ impl Diagnostic for MpegTsFormatError {
             } => reason!("mpegts.descriptor_length", declared, remaining),
             Self::InvalidDescriptorField { field, value, .. } => {
                 reason!("mpegts.descriptor_field", field, value)
+            }
+            Self::InvalidVvcProgram { field, value, .. } => {
+                reason!("mpegts.vvc_program", field, value)
             }
             Self::ProgramInfoLengthOutOfBounds {
                 declared,

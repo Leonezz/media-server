@@ -14,6 +14,9 @@ use mpegts_formats::{
 
 use super::*;
 
+#[path = "temporal.rs"]
+mod temporal;
+
 // VTM 24.0, 128 x 96, 10-bit, three pictures. Independent reference bytes
 // are shared with Analyzer. The offsets are the three original AUDs.
 const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
@@ -1138,7 +1141,11 @@ fn unsupported_programs_and_invalid_or_untimed_access_units_are_not_delivered() 
         vec![stream(Pid::NULL.get(), stream_type::VVC)],
         vec![stream(Pid::PAT.get(), stream_type::VVC)],
         vec![stream(DEFAULT_PMT_PID, stream_type::VVC)],
-        vec![base.clone(), subset],
+        vec![
+            base.clone(),
+            subset,
+            stream(PID + 2, stream_type::VVC_TEMPORAL_SUBSET),
+        ],
         vec![base.clone(), stream(PID + 1, stream_type::VVC)],
         vec![base.clone(), stream(PID, stream_type::AAC_ADTS)],
         vec![base, stream(PID + 1, stream_type::HEVC)],
@@ -1316,33 +1323,36 @@ fn pmt_video_descriptor_matches_stream_dci_without_requiring_every_sps_to_repeat
     ));
 }
 
+fn timed_vtm_picture(scale: u32, schedules: &[u8]) -> Vec<u8> {
+    use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
+
+    // The VTM SPS timing-present flag is NAL bit 895.
+    let annex = VvcAnnexB::decode_exact(&VTM[..SECOND]).unwrap();
+    let sps = &annex.units()[1];
+    let mut rbsp = unescape_ebsp_to_rbsp(sps.nal.payload()).into_owned();
+    assert_eq!(rbsp.split_off(109), [0x88, 0x10]);
+    rbsp.push(0x89);
+    rbsp.extend(1001u32.to_be_bytes());
+    rbsp.extend(scale.to_be_bytes());
+    rbsp.extend_from_slice(schedules);
+    let start = sps.nal_range.start + codec_vvc::VvcNaluHeader::LEN;
+    [
+        &VTM[..start],
+        &rbsp_vec_to_ebsp_bytes(rbsp),
+        &VTM[sps.nal_range.end..SECOND],
+    ]
+    .concat()
+}
+
 #[test]
 fn pmt_timing_matches_the_active_sps_tick_and_exact_clock_ratio() {
     use mpegts_formats::{
         TsDescriptor, VvcClock, VvcClockRatio, VvcTimingAndHrdDescriptor, VvcTimingInfo,
     };
     use std::num::NonZeroU32;
-    use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
 
-    // The VTM SPS timing-present flag is NAL bit 895. Use the fixed-rate,
-    // no-CPB syntax from codec-vvc's timing-only reference vector.
-    let picture = |scale: u32| {
-        let annex = VvcAnnexB::decode_exact(&VTM[..SECOND]).unwrap();
-        let sps = &annex.units()[1];
-        let mut rbsp = unescape_ebsp_to_rbsp(sps.nal.payload()).into_owned();
-        assert_eq!(rbsp.split_off(109), [0x88, 0x10]);
-        rbsp.push(0x89);
-        rbsp.extend(1001u32.to_be_bytes());
-        rbsp.extend(scale.to_be_bytes());
-        rbsp.push(0x31);
-        let start = sps.nal_range.start + codec_vvc::VvcNaluHeader::LEN;
-        [
-            &VTM[..start],
-            &rbsp_vec_to_ebsp_bytes(rbsp),
-            &VTM[sps.nal_range.end..SECOND],
-        ]
-        .concat()
-    };
+    // Fixed-rate, no-CPB syntax from codec-vvc's timing-only reference vector.
+    let picture = |scale| timed_vtm_picture(scale, &[0x31]);
     let transport = |clock, tick, body: &[u8]| {
         let mut es = stream(PID, stream_type::VVC);
         es.descriptors

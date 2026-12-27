@@ -160,7 +160,7 @@ pub struct VvcTemporalRange {
 }
 
 // H.266 §7.4.2.2 derives TemporalId from a nonzero three-bit nuh_temporal_id_plus1.
-const MAX_TEMPORAL_ID: u8 = 6;
+pub(super) const MAX_TEMPORAL_ID: u8 = 6;
 const TEMPORAL_ID_PREFIX: u8 = 0b1111_1000;
 
 impl VvcTemporalRange {
@@ -455,6 +455,22 @@ pub struct VvcTimingInfo {
     pub clock: VvcClock,
     /// Number of time_scale units per clock tick.
     pub num_units_in_tick: NonZeroU32,
+}
+
+impl VvcTimingInfo {
+    /// §2.6.132 allows both the implicit 90-kHz clock and a coded N/K
+    /// ratio. Compare their values without changing the wire representation.
+    pub(super) fn equivalent(self, other: Self) -> bool {
+        fn ratio(clock: VvcClock) -> (u64, u64) {
+            match clock {
+                VvcClock::Khz90 => (1, crate::PCR_EXTENSION_MOD),
+                VvcClock::Explicit(r) => (u64::from(r.n.get()), u64::from(r.k.get())),
+            }
+        }
+        let (n, k) = ratio(self.clock);
+        let (other_n, other_k) = ratio(other.clock);
+        self.num_units_in_tick == other.num_units_in_tick && n * other_k == other_n * k
+    }
 }
 
 /// H.222.0 V9 Table 2-139, carried by the MPEG extension descriptor.

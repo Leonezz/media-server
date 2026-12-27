@@ -54,7 +54,7 @@ use crate::{
 
 mod vvc;
 pub use mpegts_formats::{PacketSliceRef, VvcAccessUnitSource, VvcNalSource, VvcPesSource};
-use vvc::VvcStream;
+use vvc::{VvcOutput, VvcStream};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
@@ -77,6 +77,7 @@ pub struct MpegTsDemuxConfig {
     /// Maximum bytes per in-progress PES, VVC access unit or audio elementary stream.
     pub max_pes_bytes: usize,
     /// Maximum TS packets per in-progress PES or VVC access unit, including continuations.
+    /// Also bounds packet references queued for temporal VVC reordering.
     pub max_pes_packets: usize,
     /// Maximum bytes buffered per in-progress PSI section.
     pub max_psi_section_bytes: usize,
@@ -252,7 +253,13 @@ pub enum PsiEvent {
 #[derive(Debug, Clone)]
 pub struct DemuxedFrame {
     pub frame: MediaFrame,
+    /// Logical track PID. VVC temporal subsets share their 0x33 root's PID.
     pub pid: Pid,
+    /// PID of the PES carrying this unit, or the unit triggering a configuration.
+    pub physical_pid: Pid,
+    /// Monotonic within this demuxer. A new VVC configuration and its first
+    /// picture share a generation, including after loss or a changed mapping.
+    pub vvc_config_generation: Option<u64>,
     pub pts_ticks_rel: u64,
     pub dts_ticks_rel: u64,
     pub is_inband_config: bool,
@@ -582,6 +589,7 @@ pub struct MpegTsStreamDemuxEngine {
     audio_states: HashMap<u16, AudioStreamState>,
     video_params: HashMap<u16, VideoParamState>,
     vvc: Option<Box<VvcStream>>,
+    vvc_config_generation: u64,
     clock: TsClockUnwrapper,
 }
 
@@ -617,6 +625,7 @@ impl MpegTsStreamDemuxEngine {
             audio_states: HashMap::new(),
             video_params: HashMap::new(),
             vvc: None,
+            vvc_config_generation: 0,
             clock: TsClockUnwrapper::new(),
         }
     }
@@ -656,15 +665,12 @@ impl MpegTsStreamDemuxEngine {
     }
 
     /// Original packets still needed for VVC lineage, in ascending order.
-    /// Includes header-only TS packets, the current PES and any earlier PES
-    /// held for a not-yet-delimited access unit. Query after draining events.
+    /// Includes header-only packets, open PESs, pending AUs and complete AUs
+    /// awaiting decoding order on every associated PID. Query after draining events.
     pub fn pending_vvc_packet_seqs(&self) -> impl Iterator<Item = u64> + '_ {
-        self.vvc.iter().flat_map(|stream| {
-            let pes = self.pes_buffers.get(&stream.pid().get());
-            stream
-                .pending_packet_seqs()
-                .chain(pes.into_iter().flat_map(|p| p.packet_seqs.iter().copied()))
-        })
+        self.vvc
+            .iter()
+            .flat_map(|stream| stream.pending_packet_seqs(&self.pes_buffers))
     }
 
     pub fn total_buffered_bytes(&self) -> usize {
@@ -813,9 +819,8 @@ impl MpegTsStreamDemuxEngine {
 
     fn note_sync_loss(&mut self) {
         if self.in_sync {
-            if let Some(vvc) = &mut self.vvc {
-                self.pes_buffers.remove(&vvc.pid().get());
-                vvc.discard();
+            if let Some(vvc) = &self.vvc {
+                self.discard_vvc(vvc.pid());
             }
             self.sync_losses += 1;
             self.in_sync = false;
@@ -1014,17 +1019,37 @@ impl MpegTsStreamDemuxEngine {
                 self.handle_discontinuity(demuxed_pkt.packet.pid, &demuxed_pkt.packet, expected)?;
             }
             self.process_packet(&demuxed_pkt, on_event)?;
+            // Only this program's PCR can advance a sparse temporal subset.
+            // Account for any PES bytes in this packet before using it.
+            if self.pcr_pid == Some(demuxed_pkt.packet.pid)
+                && let Some(pcr) = demuxed_pkt
+                    .packet
+                    .adaptation_field
+                    .as_ref()
+                    .and_then(|a| a.pcr)
+                && let Some(stream) = &mut self.vvc
+            {
+                let root_pid = stream.pid();
+                stream
+                    .advance_pcr(
+                        pcr,
+                        VvcOutput {
+                            clock: &mut self.clock,
+                            generation: &mut self.vvc_config_generation,
+                            active_pes: &self.pes_buffers,
+                            emit: &mut |df| on_event(DemuxTraceEvent::Frame(Box::new(df))),
+                        },
+                    )
+                    .inspect_err(|_| self.discard_vvc(root_pid))?;
+            }
         }
     }
 
     pub fn check_eof_complete(&self) -> MpegTsAdapterResult<()> {
-        self.check_strict_incomplete_state(None)
+        self.check_strict_incomplete_state(Boundary::Eof)
     }
 
-    fn check_strict_incomplete_state(
-        &self,
-        continuing_pid: Option<Pid>,
-    ) -> MpegTsAdapterResult<()> {
+    fn check_strict_incomplete_state(&self, boundary: Boundary) -> MpegTsAdapterResult<()> {
         if !self.config.strict_eof {
             return Ok(());
         }
@@ -1047,7 +1072,10 @@ impl MpegTsStreamDemuxEngine {
             });
         }
         for (&pid, pes) in &self.pes_buffers {
-            if continuing_pid.is_none_or(|p| p.get() != pid) && pes.is_incomplete() {
+            if pes.is_incomplete()
+                && !(boundary == Boundary::Segment
+                    && self.streams.get(&pid) == Some(&StreamCodec::Vvc))
+            {
                 return Err(MpegTsAdapterError::TruncatedAtEof {
                     pid,
                     buffered_bytes: pes.buffered_len(),
@@ -1112,11 +1140,10 @@ impl MpegTsStreamDemuxEngine {
         if boundary != Boundary::Segment {
             self.check_eof_complete()?;
         }
-        let vvc_pid = self.vvc.as_ref().map(|vvc| vvc.pid());
         let pids: SmallVec<[u16; 4]> = self.pes_buffers.keys().copied().collect();
         for pid in pids {
             if boundary == Boundary::Segment
-                && (vvc_pid.is_some_and(|p| p.get() == pid)
+                && (self.streams.get(&pid) == Some(&StreamCodec::Vvc)
                     || !self
                         .pes_buffers
                         .get(&pid)
@@ -1137,14 +1164,22 @@ impl MpegTsStreamDemuxEngine {
             }
         }
         if boundary == Boundary::Segment {
-            self.check_strict_incomplete_state(vvc_pid)?;
+            self.check_strict_incomplete_state(boundary)?;
         }
-        if let Some(stream) = &mut self.vvc
-            && stream.can_finish(boundary)
-        {
-            stream.finish(&self.config, &mut |df| {
-                on_event(DemuxTraceEvent::Frame(Box::new(df)));
-            })?;
+        if let Some(stream) = &mut self.vvc {
+            let root_pid = stream.pid();
+            stream
+                .finish(
+                    boundary,
+                    &self.config,
+                    VvcOutput {
+                        clock: &mut self.clock,
+                        generation: &mut self.vvc_config_generation,
+                        active_pes: &self.pes_buffers,
+                        emit: &mut |df| on_event(DemuxTraceEvent::Frame(Box::new(df))),
+                    },
+                )
+                .inspect_err(|_| self.discard_vvc(root_pid))?;
         }
         if boundary == Boundary::Eof && self.unsupported_pmt_seen && self.streams.is_empty() {
             return Err(MpegTsAdapterError::NoSupportedElementaryStreams);
@@ -1154,9 +1189,11 @@ impl MpegTsStreamDemuxEngine {
 
     fn discard_vvc(&mut self, pid: Pid) {
         if let Some(stream) = &mut self.vvc
-            && stream.pid() == pid
+            && stream.pids().any(|p| p == pid)
         {
-            self.pes_buffers.remove(&pid.get());
+            for p in stream.pids() {
+                self.pes_buffers.remove(&p.get());
+            }
             stream.discard();
         }
     }
@@ -1399,19 +1436,28 @@ impl MpegTsStreamDemuxEngine {
             // Validate the complete replacement before changing PID ownership.
             // The PMT version also changes for unrelated audio edits. Within
             // the selected program only an ES remap resets video and its CC.
-            if let Some(declaration) = vvc
-                && self
-                    .vvc
-                    .as_ref()
-                    .is_none_or(|old| !old.matches(declaration))
-            {
-                let pid = declaration.elementary_pid.get();
-                self.pes_buffers.remove(&pid);
-                self.cc_trackers.remove(&pid);
-                self.vvc = Some(Box::new(VvcStream::new(
-                    declaration,
-                    self.streams.contains_key(&pid),
-                )));
+            if let Some(program) = vvc {
+                let changed = self.vvc.as_ref().is_none_or(|old| !old.matches(&program));
+                for element in program.elements() {
+                    let pid = element.stream.elementary_pid.get();
+                    next_streams.insert(pid, StreamCodec::Vvc);
+                    if changed {
+                        self.pes_buffers.remove(&pid);
+                        self.cc_trackers.remove(&pid);
+                    }
+                }
+                if changed {
+                    let remapped = self.vvc.is_some()
+                        || self.vvc_config_generation != 0
+                        || self
+                            .streams
+                            .contains_key(&program.base().elementary_pid.get());
+                    self.vvc = Some(Box::new(VvcStream::new(&program, remapped)));
+                } else if self.pcr_pid != Some(section.pcr_pid)
+                    && let Some(stream) = &mut self.vvc
+                {
+                    stream.forget_pcr();
+                }
             }
             self.pcr_pid = Some(section.pcr_pid);
             for (es_pid, old_codec) in &self.streams {
@@ -1662,7 +1708,19 @@ impl MpegTsStreamDemuxEngine {
             StreamCodec::Vvc => {
                 self.check_total_budget(pes.bytes.len())?;
                 let stream = self.vvc.as_mut().expect("selected VVC stream owns its PID");
-                stream.push(pes, &self.config, &mut self.clock, on_frame)
+                stream
+                    .push(
+                        pid,
+                        pes,
+                        &self.config,
+                        VvcOutput {
+                            clock: &mut self.clock,
+                            generation: &mut self.vvc_config_generation,
+                            active_pes: &self.pes_buffers,
+                            emit: on_frame,
+                        },
+                    )
+                    .inspect_err(|_| self.discard_vvc(pid))
             }
             StreamCodec::H264 | StreamCodec::Hevc => {
                 let raw_payload = std::mem::take(&mut pes.bytes).freeze();
@@ -1888,6 +1946,8 @@ impl MpegTsStreamDemuxEngine {
                             layer_id: None,
                         },
                         pid,
+                        physical_pid: pid,
+                        vvc_config_generation: None,
                         pts_ticks_rel,
                         dts_ticks_rel,
                         is_inband_config: true,
@@ -1920,6 +1980,8 @@ impl MpegTsStreamDemuxEngine {
                 payload: VideoFrameUnit::H264 { nal_units },
             },
             pid,
+            physical_pid: pid,
+            vvc_config_generation: None,
             pts_ticks_rel,
             dts_ticks_rel,
             is_inband_config: false,
@@ -2064,6 +2126,8 @@ impl MpegTsStreamDemuxEngine {
                         layer_id: None,
                     },
                     pid,
+                    physical_pid: pid,
+                    vvc_config_generation: None,
                     pts_ticks_rel,
                     dts_ticks_rel,
                     is_inband_config: true,
@@ -2095,6 +2159,8 @@ impl MpegTsStreamDemuxEngine {
                 payload: VideoFrameUnit::Hevc { nal_units },
             },
             pid,
+            physical_pid: pid,
+            vvc_config_generation: None,
             pts_ticks_rel,
             dts_ticks_rel,
             is_inband_config: false,
@@ -2287,6 +2353,8 @@ impl MpegTsStreamDemuxEngine {
                                         config: Box::new(cfg),
                                     },
                                     pid,
+                                    physical_pid: pid,
+                                    vvc_config_generation: None,
                                     pts_ticks_rel: ticks_rel,
                                     dts_ticks_rel: ticks_rel,
                                     is_inband_config: true,
@@ -2315,6 +2383,8 @@ impl MpegTsStreamDemuxEngine {
                             payload: raw_block,
                         },
                         pid,
+                        physical_pid: pid,
+                        vvc_config_generation: None,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
@@ -2378,6 +2448,8 @@ impl MpegTsStreamDemuxEngine {
                                     config: Box::new(audio_cfg),
                                 },
                                 pid,
+                                physical_pid: pid,
+                                vvc_config_generation: None,
                                 pts_ticks_rel: ticks_rel,
                                 dts_ticks_rel: ticks_rel,
                                 is_inband_config: true,
@@ -2405,6 +2477,8 @@ impl MpegTsStreamDemuxEngine {
                             payload: raw_frame,
                         },
                         pid,
+                        physical_pid: pid,
+                        vvc_config_generation: None,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
@@ -2469,6 +2543,8 @@ impl MpegTsStreamDemuxEngine {
                                     config: Box::new(audio_cfg),
                                 },
                                 pid,
+                                physical_pid: pid,
+                                vvc_config_generation: None,
                                 pts_ticks_rel: ticks_rel,
                                 dts_ticks_rel: ticks_rel,
                                 is_inband_config: true,
@@ -2496,6 +2572,8 @@ impl MpegTsStreamDemuxEngine {
                             payload: raw_frame,
                         },
                         pid,
+                        physical_pid: pid,
+                        vvc_config_generation: None,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
@@ -2568,6 +2646,8 @@ impl MpegTsStreamDemuxEngine {
                                     config: Box::new(audio_cfg),
                                 },
                                 pid,
+                                physical_pid: pid,
+                                vvc_config_generation: None,
                                 pts_ticks_rel: ticks_rel,
                                 dts_ticks_rel: ticks_rel,
                                 is_inband_config: true,
@@ -2595,6 +2675,8 @@ impl MpegTsStreamDemuxEngine {
                             payload: au_bytes,
                         },
                         pid,
+                        physical_pid: pid,
+                        vvc_config_generation: None,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
