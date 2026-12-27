@@ -11,13 +11,10 @@ use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
 use media_core::{MediaFrame, delivery::DeliveryPolicy};
 use moq_client::{
     client::{MoqClient, MoqClientConfig},
-    engine::MoqFetchBatch,
+    engine::{JoiningFetch, MoqFetchBatch},
     errors::MoqClientError,
 };
-use moq_formats::{
-    primitives::{GroupId, Location, ObjectId},
-    transport::params::SubscriptionFilter,
-};
+use moq_formats::primitives::{GroupId, Location, ObjectId};
 use mpegts_client::{HttpTsClient, HttpTsClientConfig, UdpTsClient, UdpTsClientConfig, UdpTsMode};
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtsp_client::client::{RtspClient, RtspClientConfig};
@@ -260,6 +257,7 @@ pub fn spawn_protocol_pull_source(
             Endpoint::Srt(ref target) => {
                 let client_cfg = srt_client::SrtClientConfig {
                     session,
+                    connect_timeout: cfg.global.connect_timeout,
                     read_idle_timeout: cfg.global.idle_timeout,
                     ..Default::default()
                 };
@@ -292,6 +290,7 @@ pub fn spawn_protocol_pull_source(
             Endpoint::Rist(ref target) => {
                 let client_cfg = rist_client::RistClientConfig {
                     session,
+                    connect_timeout: cfg.global.connect_timeout,
                     read_idle_timeout: cfg.global.idle_timeout,
                     ..Default::default()
                 };
@@ -538,11 +537,14 @@ pub fn spawn_protocol_pull_source(
                     result = discover_moq_hashes(&cfg.global) => result?,
                 };
                 let cert_verification = build_moq_cert_verification(&cfg.global, &discovered)?;
-                let subscription_filter = match cfg.moq_fetch {
-                    Some(MoqFetchModeChoice::Absolute) => SubscriptionFilter::AbsoluteStart {
-                        start: Location::ZERO,
-                    },
-                    _ => SubscriptionFilter::LatestObject,
+                let joining_fetch = match cfg.moq_fetch {
+                    Some(MoqFetchModeChoice::Relative) => {
+                        Some(JoiningFetch::Relative { start_offset: 1 })
+                    }
+                    Some(MoqFetchModeChoice::Absolute) => Some(JoiningFetch::Absolute {
+                        start_group: GroupId(0),
+                    }),
+                    Some(MoqFetchModeChoice::Standalone) | None => None,
                 };
                 let (underlay, kind) =
                     moq_underlay_and_report_kind(cfg.moq_underlay, &target, Direction::Pull);
@@ -558,7 +560,7 @@ pub fn spawn_protocol_pull_source(
                     }),
                     setup_timeout: cfg.global.connect_timeout,
                     idle_timeout: cfg.global.idle_timeout,
-                    subscription_filter,
+                    joining_fetch,
                     ..Default::default()
                 };
                 let client = MoqClient::new(client_cfg).with_tap(tap);

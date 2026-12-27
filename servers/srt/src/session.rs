@@ -8,7 +8,9 @@ use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxer, MpegTsStreamDemuxEngine};
 use observability::ObservabilityHub;
 use server_utils::{auth::Grant, playback::LiveSubscription};
 use srt_formats::SrtPacket;
-use srt_proto::{SRT_MAX_LIVE_PAYLOAD, SrtAction, SrtProtoError, SrtSessionEngine, SrtState};
+use srt_proto::{
+    SRT_MAX_LIVE_PAYLOAD, SrtAction, SrtDelivery, SrtProtoError, SrtSessionEngine, SrtState,
+};
 use stream_center::events::Publication;
 use tokio::{net::UdpSocket, sync::mpsc};
 use tokio_util::sync::CancellationToken;
@@ -83,12 +85,17 @@ pub(crate) fn encode_srt_packet(pkt: &SrtPacket) -> std::io::Result<Bytes> {
     Ok(buf.freeze())
 }
 
+enum PublishInput {
+    Payload(SrtDelivery),
+    Shutdown,
+}
+
 async fn exec_actions(
     socket: &UdpSocket,
     peer: SocketAddr,
     actions: Vec<SrtAction>,
     obs: &SrtSessionObs,
-    deliveries: &mut Vec<Bytes>,
+    deliveries: &mut Vec<PublishInput>,
     send_failures: &mut FailureCount,
 ) -> bool {
     let mut closed = false;
@@ -110,11 +117,14 @@ async fn exec_actions(
                     obs.record_tx(is_rexmit);
                 }
             }
-            SrtAction::DeliverPayload(bytes) => {
-                deliveries.push(bytes);
+            SrtAction::DeliverPayload(item) => {
+                deliveries.push(PublishInput::Payload(item));
             }
             SrtAction::Established(_) => {}
-            SrtAction::Closed(_) => {
+            SrtAction::Closed(reason) => {
+                if reason.is_none() {
+                    deliveries.push(PublishInput::Shutdown);
+                }
                 closed = true;
             }
         }
@@ -276,8 +286,27 @@ pub(crate) async fn run_session(
                     }
                 }
                 obs.record_dropped_too_late(engine.dropped_too_late());
+                // Only peer SHUTDOWN can certify the final unbounded PES. A
+                // cancellation, timeout or missing tail never enters this path.
                 for chunk in deliveries.drain(..) {
-                    if let Err(err) = demux.push_bytes(&chunk, &mut frames) {
+                    let decoded = match chunk {
+                        PublishInput::Payload(item) => {
+                            let prefix = if item.skipped_before != 0 {
+                                demux.notify_discontinuity(&mut frames)
+                            } else {
+                                Ok(())
+                            };
+                            prefix.and_then(|()| demux.push_bytes(&item.payload, &mut frames))
+                        }
+                        PublishInput::Shutdown if engine.has_receive_gap() => break,
+                        PublishInput::Shutdown => demux.finish_eof(&mut frames),
+                    };
+                    for frame in frames.drain(..) {
+                        if ingress.send(frame, engine.idle_deadline()).await.is_break() {
+                            break 'ingest;
+                        }
+                    }
+                    if let Err(err) = decoded {
                         if tracing::enabled!(tracing::Level::WARN) {
                             let report = DiagnosticReport::capture(&err)
                                 .with_fallback(err.diagnostic_or("srt.ts_demux"));
@@ -292,11 +321,6 @@ pub(crate) async fn run_session(
                         }
                         closed = true;
                         break;
-                    }
-                    for frame in frames.drain(..) {
-                        if ingress.send(frame, engine.idle_deadline()).await.is_break() {
-                            break 'ingest;
-                        }
                     }
                 }
             }

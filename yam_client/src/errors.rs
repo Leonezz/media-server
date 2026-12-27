@@ -171,6 +171,8 @@ pub enum ClientError {
     },
     #[error("no compatible FLV media frames")]
     NoFlvMedia { filtered: u64 },
+    #[error("no compatible MPEG-TS media frames")]
+    NoTsMedia,
 
     #[context]
     #[error("local MP4 input failed")]
@@ -392,6 +394,7 @@ impl ClientError {
                 required_bytes = *required_bytes,
                 limit_bytes = *limit_bytes
             ),
+            Self::NoTsMedia => reason!("recording.ts_no_media"),
             Self::NoFlvMedia { filtered } => {
                 reason!("recording.flv_no_media", filtered = *filtered)
             }

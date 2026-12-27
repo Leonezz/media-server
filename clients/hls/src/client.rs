@@ -401,7 +401,9 @@ async fn flush_hls_sidecars<R: SegmentSource<T>, T: WireTap, S: FrameSink>(
                 ManifestFetchOutcome::BlockingReloadRejected
                 | ManifestFetchOutcome::LayerSwitchInterrupted,
             )
-            | Err(HlsClientError::UnexpectedHttpStatus { status: 404 | 410 }) => {}
+            | Err(HlsClientError::UnexpectedHttpStatus { status: 404 | 410 }) => {
+                engine.note_subtitle_segment_fetched(seq);
+            }
             Err(err) => return Err(err),
         }
     }
