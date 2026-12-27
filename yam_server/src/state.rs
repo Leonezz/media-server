@@ -2,8 +2,9 @@
 //! authority, event inbox or cached copy of the publication/relay registries.
 use std::{num::NonZeroU16, sync::Arc, time::SystemTime};
 
+use http_server::node::{NodeJob, NodeReader};
 use media_event_dispatch::StateReader;
-use media_events::{Listener, ListenerProtocol, ServerInfo, ServerState};
+use media_events::{Listener, ListenerProtocol, ServerInfo, ServerState, Versioned, relay::Job};
 use stream_center::stream_center::StreamCenterReader;
 use stream_relay::RelayReader;
 use uuid::Uuid;
@@ -38,6 +39,41 @@ impl ServerReader {
             } else {
                 Arc::default()
             },
+        })
+    }
+}
+
+impl NodeReader for ServerReader {
+    fn server(&self) -> Option<ServerInfo> {
+        if self.relays.as_ref().is_some_and(RelayReader::is_closed) {
+            return None;
+        }
+        self.server()
+    }
+
+    fn streams(&self) -> &StreamCenterReader {
+        &self.streams
+    }
+
+    fn relays(&self) -> Option<Versioned<Vec<NodeJob>>> {
+        let jobs = self.relays.as_ref()?.jobs();
+        Some(Versioned {
+            revision: jobs.revision,
+            value: jobs
+                .value
+                .into_iter()
+                .map(|monitor| NodeJob {
+                    state: monitor.state(),
+                    job: Job {
+                        id: monitor.id,
+                        revision: monitor.revision,
+                        admitted_at: monitor.admitted_at,
+                        local: monitor.local,
+                        direction: monitor.direction,
+                        protocol: monitor.protocol,
+                    },
+                })
+                .collect(),
         })
     }
 }

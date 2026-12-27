@@ -642,7 +642,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 ## 3. HTTP 信令、直播与可观测性端点
 
-[示例配置](../config/config.example.ini) 的 HTTP 服务监听 `127.0.0.1:8000`，统一承载直播分发、WebRTC 信令与可观测性 API。
+[示例配置](../config/config.example.ini) 的 HTTP 服务监听 `127.0.0.1:8000`，统一承载直播分发、WebRTC 信令、节点状态与可观测性 API。
 
 只启用 HTTPS 或 HTTP/3 时，`server-info.http_media` 仍列出实际支持的媒体协议。Studio 沿用所选管理端点的协议、主机、端口和代理路径前缀。`gb28181.port` 是实际绑定的 SIP 端口。SRT、RIST 与 GB/T 28181 会话分别使用 `srt_session`、`rist_session` 和 `gb28181_session`，绑定发布后用 `publication_id` 区分同名流的不同代次。订阅确认前该值可为空。
 
@@ -660,9 +660,46 @@ RTSP 组播要求启用普通 RTSP 监听器，禁止使用 `local-development` 
 | **WebRTC 会话管理** | `PATCH /webrtc/v1/resource/{session_id}`<br>`DELETE /webrtc/v1/resource/{session_id}` | `PATCH`（`application/trickle-ice-sdpfrag`）注入 Trickle ICE 候选或执行 ICE Restart；`DELETE` 主动销毁会话 |
 | **Simulcast 切层** | `PATCH /webrtc/v1/resource/{session_id}/layer`<br>`DELETE /webrtc/v1/resource/{session_id}/layer` | 完成 WHEP 协商后发送 `application/json` 请求体 `{"layer":"h"}` 选择指定 RID。使用 DELETE 恢复自动选层 |
 | **服务元信息与健康** | `GET /rest/v1/hello`<br>`GET /rest/v1/server-info` | 查询服务是否存活。`server-info` 返回实际监听端口、`http_media.playback` 和 `http_media.publish` 协议列表、编译特性、MoQ 证书 SHA-256 指纹与外部监控地址 |
+| **节点状态与实时同步** | `GET /rest/v1/node`<br>`GET /rest/v1/node/watch` | 查询本次运行的发布、Relay 和资源余量，或从完整快照开始订阅实时变化。关闭观测时仍可用 |
 | **实时状态内省** | `GET /rest/v1/overview`<br>`GET /rest/v1/streams`<br>`GET /rest/v1/streams/{app}/{stream}`<br>`GET /rest/v1/sessions`<br>`GET /rest/v1/sessions/{session_id}` | 获取全局聚合概览、活跃流列表、单流全链路拓扑快照及活跃/历史归档会话详情 |
 | **实时告警事件流** | `GET /rest/v1/events`<br>`GET /rest/v1/events/stream` | 拉取最近结构化事件快照，或通过 SSE（`text/event-stream`）实时订阅服务事件 |
 | **指标与 CPU 剖析** | `GET /metrics`<br>`GET /rest/v1/system/cpu`<br>`GET /debug/pprof/profile?seconds=10&hz=99&format=json` | Prometheus 指标抓取；进程 CPU/RSS 快照（需 `cpu-stats`）；按需采样生成 CPU 火焰图 SVG / JSON（需 `cpu-profiling`） |
+
+### 节点状态与实时同步
+
+本机 Agent 用一个 HTTP 请求就能完成首次同步和持续跟踪。只想查看当前状态时可单独查询 JSON。以下命令适用于示例配置的本机回环地址。
+
+```sh
+curl -fsS http://127.0.0.1:8000/rest/v1/node
+curl -fsSN http://127.0.0.1:8000/rest/v1/node/watch
+```
+
+两个接口只接受 GET，不带查询参数，成功响应均为 `Cache-Control: no-store`。本机开发模式要求真实回环来源，公开播放模式拒绝访问。自定义鉴权需要已认证或内部主体，并分别授予整节点的 `ReadNode` 或 `WatchNode`。单流或观测事件权限不足。HTTP、HTTPS 和 HTTP/3 合计最多 8 条 watch 连接。读取超时、节点未就绪或配额用尽返回 503。嵌入式 HTTP 服务未装配节点读取器时返回 404。
+
+普通查询和 watch 的首条 `snapshot` 共用 32 MiB 编码缓冲预算，按实际申请的缓冲容量计费。持有响应数据的最后一份引用释放后归还额度。编码中额度不足时，在发送响应头前返回 503，不会返回截断快照，也不影响已经同步的 watch。
+
+快照中的 `instance_id` 标识本次运行，服务重启后会改变。`state`、`server_revision`、`started_at` 和 `listeners[]` 给出宿主状态、版本、UTC 启动时间和实际协议端口。MoQ 媒体监听标为 `moq_udp`，启用[对象中继](#moqt-object-relay)时另列 `moq_object_relay_udp`。公开的 `/rest/v1/moq-endpoint` 只公布媒体端口。
+
+| 字段 | 含义 |
+| --- | --- |
+| `publications.{revision,items}` | 发布目录。每条记录包含 `key`（`app`、`stream`、`publication_id`）、来源 `publisher`、`started_at`、`phase`（`active` 或 `closing`）、`source_revision`、`subscriptions`、`tracks`、`layers` 和取样时的 `subscription_slots`。订阅数包含打包器、转推等内部订阅 |
+| `tracks`、`layers` | 音视频轨道状态为 `unknown`、`absent` 或 `present`。已声明轨道带编码和轨道版本。`primary_rid` 表示主层，`audio_sample`、`video_key` 给出已收到可用样本或关键帧的版本，未就绪时为 `null`。分层信息按 RID 索引 |
+| `relays` | 未启用 Relay 时为 `null`，启用时为带 `revision` 和 `items` 的任务目录。每条记录含任务 `job`、`state_revision` 和 `state`。任务按 `id` 和 UUID `revision` 区分代次，`admitted_at` 是该代加入目录时的版本。状态含阶段、尝试 ID、发布 ID 和安全错误码，不含远端地址或凭据 |
+| `capacity` | `publications`、`subscriptions`、`cache_bytes`、`delivery_bytes` 各自的 `limit` 和 `available`。已预留和还在清理的资源也占用额度，采样值不能保证下一次准入成功 |
+
+`/node/watch` 返回 `text/event-stream`。每条事件的 `data` 都是 JSON。Agent 先用 `snapshot` 建立临时视图，按收到的顺序应用采样期间发生的变化，收到 `synced`（`{}`）后再对外报告已同步。每个目录、发布源、Relay 任务和宿主分别计版本，不能跨作用域比较。具体的[同步边界](design/12-stream-relay-and-clustering.md#65-节点状态与-agent) 由 HTTP 接口维护。
+
+| 事件 | Agent 的处理 |
+| --- | --- |
+| `published`、`closing`、`unpublished` | 按 `catalog_revision` 和完整 `key` 新增、标记排空或删除该代发布。新发布初始订阅数为 0，下线带 `reason` |
+| `tracks_changed`、`subscription_count_changed` | 对相同发布代次按 `source_revision` 替换轨道与分层，或用绝对值 `count` 覆盖订阅数 |
+| `relay_changed`、`relay_removed` | 前者包含完整任务和状态，按代次和状态版本更新。后者按 `catalog_revision`、`id`、`revision` 移除对应代次 |
+| `server_changed` | 更新 `server_revision` 和 `state`。服务离开 `ready` 后停止用于新调度 |
+| `capacity` | 每 5 秒替换节点级余量。单条发布的 `subscription_slots` 仅在快照中取样 |
+
+正常停服会尝试先发送 `server_changed`（`state=draining`），随后结束响应。宿主在原停服期限内最多等待 250 毫秒。收到该状态时立即停止调度，不再等待 `synced` 或 `stopped`。慢连接和异常退出可能只收到断线信号。
+
+空闲时约每 2 秒发送一条 SSE 注释。授权到期、读取失败、慢连接丢失变化或连续 10 秒没有传输进展时结束响应。即使客户端暂停读取，传输层也会独立回收该 watch 的名额。断线或读超时后立即把视图标为不可用，重连时从新的 `snapshot` 开始，重新等候 `synced`。接口不保存历史，不发送事件 ID，也不使用 `Last-Event-ID` 续传。需要诊断历史时使用 `/rest/v1/events`。
 
 ### 播放参数和凭据
 

@@ -10,6 +10,15 @@ pub enum Direction {
     Push,
 }
 
+impl Direction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pull => "pull",
+            Self::Push => "push",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
@@ -62,6 +71,22 @@ pub enum JobPhase {
     Backoff,
     Failed,
     Stopped,
+}
+
+impl JobPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Dormant => "dormant",
+            Self::Waiting => "waiting",
+            Self::Connecting => "connecting",
+            Self::Delivering => "delivering",
+            Self::Releasing => "releasing",
+            Self::Backoff => "backoff",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
 }
 
 /// One client attempt, also attached to its local publication or subscription.
