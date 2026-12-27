@@ -63,6 +63,7 @@ fn transport(error: &ClientUtilsError) -> bool {
         ClientUtilsError::HttpStatus { status, .. } => retry_status(*status),
         ClientUtilsError::TlsHandshake(error) => interrupted_transport(error),
         ClientUtilsError::HttpProtocol(error) => error.is_transport_interruption(),
+        ClientUtilsError::DatagramResolve(_) => retry_resolve(error),
         ClientUtilsError::Io(error) => interrupted_transport(error),
         ClientUtilsError::DialTimeout(_)
         | ClientUtilsError::DeliveryTimeout
@@ -298,6 +299,38 @@ mod tests {
     use rtmp_client::errors::{RtmpCommandStage, RtmpStatusCode};
 
     use super::*;
+
+    #[test]
+    fn datagram_resolver_errors_keep_their_phase_and_cause() {
+        use std::io::{Error, ErrorKind};
+        use yams_diagnostics::{ResultExt, find_source};
+
+        let dns = |kind| {
+            Err::<(), _>(Error::from(kind))
+                .at(ClientUtilsError::DatagramResolve)
+                .unwrap_err()
+        };
+        for (kind, retry) in [
+            (ErrorKind::Other, true),
+            (ErrorKind::TimedOut, true),
+            (ErrorKind::PermissionDenied, false),
+            (ErrorKind::InvalidInput, false),
+        ] {
+            for err in [
+                RelayError::Srt(dns(kind).into()),
+                RelayError::Rist(dns(kind).into()),
+            ] {
+                assert_eq!(find_source::<Error>(&err).unwrap().kind(), kind);
+                assert_eq!(err.retryable(), retry, "{err:?}");
+            }
+        }
+        for err in [
+            RelayError::Srt(Error::other("socket failure").into()),
+            RelayError::Rist(Error::other("socket failure").into()),
+        ] {
+            assert!(!err.retryable(), "{err:?}");
+        }
+    }
 
     #[test]
     fn srt_and_rist_retry_transport_loss_but_not_authentication_or_media_errors() {
