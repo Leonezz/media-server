@@ -180,8 +180,13 @@ impl Av2AnnexBExtractor {
         let output = self.reconstruct(&input, &mut elementary)?;
         av2::verify_projection(&input, &output)?;
         self.verify_hdr(&output)?;
+        // Verify both the actual fixed CI and the effective presentation
+        // after the output decoder has applied this TU's layer updates.
+        let signalled = av2::active(&output)?.content_interpretation().copied();
         if !source.same_metadata_state(&elementary)
-            || av2::active(&output)?.content_interpretation() != selected.content_interpretation()
+            || signalled != self.content
+            || av2::resolved_content(&output, signalled, self.has_nclx)?
+                != selected.content_interpretation().copied()
             || input.ends_previous_multistream() != output.ends_previous_multistream()
         {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
@@ -326,8 +331,9 @@ impl Av2AnnexBExtractor {
             .filter(|obu| !continue_metadata || obu.metadata().is_none());
         let ci = if access {
             let header = input.frames()[0].header();
-            av2::active(input)?
-                .content_interpretation()
+            // §3.4.1 step 5 restores container properties only. An OPS
+            // remains replaceable (§6.10.1), while CI is fixed (§6.14).
+            self.content
                 .map(|ci| ci.to_obu(header.tlayer_id(), None))
                 .transpose()?
         } else {

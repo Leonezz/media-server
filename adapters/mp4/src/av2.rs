@@ -298,14 +298,26 @@ pub(crate) fn apply_content(
     content: Option<Av2ContentInterpretation>,
     has_nclx: bool,
 ) -> Mp4AdapterResult<Av2TemporalUnit> {
+    Ok(match resolved_content(&unit, content, has_nclx)? {
+        Some(ci) => unit.with_external_content(ci)?,
+        None => unit,
+    })
+}
+
+/// Resolve the presentation for this TU. An OPS colour can change at
+/// the next TU without changing the CI carried by the sequence.
+pub(crate) fn resolved_content(
+    unit: &Av2TemporalUnit,
+    mut content: Option<Av2ContentInterpretation>,
+    has_nclx: bool,
+) -> Mp4AdapterResult<Option<Av2ContentInterpretation>> {
     let container = has_nclx.then(|| {
         content
             .as_ref()
             .and_then(Av2ContentInterpretation::color)
             .unwrap_or(DEFAULT_COLOR)
     });
-    let resolved = layer_color(&unit, container)?;
-    let mut content = content;
+    let resolved = layer_color(unit, container)?;
     if let Some(color) = resolved
         && !has_nclx
     {
@@ -313,10 +325,7 @@ pub(crate) fn apply_content(
         ci.color_description = Av2ContentInterpretation::from_color(color).color_description;
         content = Some(ci);
     }
-    Ok(match content {
-        Some(ci) => unit.with_external_content(ci)?,
-        None => unit,
-    })
+    Ok(content)
 }
 
 /// Recover the externally provided properties without inventing CI bytes

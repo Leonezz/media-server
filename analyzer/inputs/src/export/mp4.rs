@@ -254,7 +254,8 @@ impl TrackIndex {
                 Entry::Vacant(slot) => {
                     let bytes = session.source.slice_bytes(desc.range.clone())?;
                     slot.insert(
-                        Av2RemuxEntry::decode_exact(bytes).diagnose(AnalyzerError::Container)?,
+                        Av2RemuxEntry::decode_exact(bytes, desc.index)
+                            .diagnose(AnalyzerError::Container)?,
                     )
                 }
             };

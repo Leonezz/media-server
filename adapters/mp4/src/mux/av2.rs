@@ -43,7 +43,7 @@ struct Plan {
 
 enum Target {
     Projected(Av2PixelInformationBox),
-    Source(Av2RemuxEntry),
+    Source(remux::Remux),
 }
 
 impl Target {
@@ -254,7 +254,7 @@ impl Av2Track {
         plan.validate_input(config)?;
         let (binding, pixels) = match &plan.target {
             Target::Projected(pixels) => (plan.binding(), Some(pixels)),
-            Target::Source(entry) => (&plan.binding, entry.pixels()),
+            Target::Source(source) => (&plan.binding, source.entry.pixels()),
         };
         let mut assembler = plan.candidate(binding)?;
         let unit = av2::decode(&mut assembler, binding, pixels, 0, payload.clone())?;
@@ -266,9 +266,12 @@ impl Av2Track {
                 let presentation = plan.presentation_for(&unit)?;
                 (unit, presentation)
             }
-            Target::Source(entry) => {
+            Target::Source(source) => {
                 let changed = plan.binding_changed(binding);
-                (entry.apply(unit, config, changed)?, plan.presentation)
+                (
+                    source.entry.apply(unit, config, changed)?,
+                    plan.presentation,
+                )
             }
         };
         let continuation = Continuation {
@@ -352,11 +355,13 @@ impl Plan {
         if unit.is_closed_random_access() != is_sync {
             return Err(Mp4AdapterError::Av2SyncMismatch);
         }
-        if let Target::Source(entry) = &self.target {
+        if let Target::Source(source) = &self.target {
             let changed = self.binding_changed(&continuation.binding);
             return Ok(Prepared {
                 payload,
-                description: entry.description(&unit, changed, self.layer.as_deref())?,
+                description: source
+                    .entry
+                    .description(&unit, changed, self.layer.as_deref())?,
                 continuation,
             });
         }

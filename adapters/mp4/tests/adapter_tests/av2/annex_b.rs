@@ -505,6 +505,7 @@ fn avm_decodes_reconstructed_samples_and_the_original_ivf_to_identical_pixels() 
     }
 
     let original = decode(IVF);
+    assert!(decode(&extract(&content::changing_ops_movie(None)).concat()) == original);
     let picture = 128 * 96 * 3 / 2;
     assert_eq!(original.len(), 3 * picture);
     let restarted = decode(&cancelled_open_stream());

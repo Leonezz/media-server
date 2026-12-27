@@ -1,7 +1,7 @@
 //! A file copy keeps its original declaration. The active frame headers
 //! alone do not describe unselected sequences, au2C maxima or ICC data.
 
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, num::NonZeroU32, sync::Arc};
 
 use bytes::Bytes;
 use codec_av2::{
@@ -26,6 +26,7 @@ use crate::{
 /// Decode a single complete stsd entry, including its size and FourCC.
 #[derive(Clone)]
 pub struct Av2RemuxEntry {
+    description_index: NonZeroU32,
     source: Arc<Av2SourceEntry>,
     binding: Arc<Av2CodecConfiguration>,
     content: Option<Av2ContentInterpretation>,
@@ -34,7 +35,7 @@ pub struct Av2RemuxEntry {
 
 impl PartialEq for Av2RemuxEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.source == other.source
+        self.description_index == other.description_index && self.source == other.source
     }
 }
 
@@ -46,6 +47,7 @@ impl fmt::Debug for Av2RemuxEntry {
             unreachable!("AV2 source entry")
         };
         f.debug_struct("Av2RemuxEntry")
+            .field("description_index", &self.description_index)
             .field("kind", &self.binding.kind())
             .field("width", &visual.width)
             .field("height", &visual.height)
@@ -54,7 +56,12 @@ impl fmt::Debug for Av2RemuxEntry {
 }
 
 impl Av2RemuxEntry {
-    pub fn decode_exact(bytes: Bytes) -> Mp4AdapterResult<Self> {
+    /// The one-based index is local to the original track. Two identical
+    /// entries may be distinct decoder reset points in the same stsd.
+    pub fn decode_exact(bytes: Bytes, description_index: u32) -> Mp4AdapterResult<Self> {
+        let description_index = NonZeroU32::new(description_index).ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable("AV2 source description index is zero".into())
+        })?;
         let source = Arc::new(Av2SourceEntry::decode_exact(bytes)?);
         let SampleEntry::Av2 {
             visual,
@@ -91,6 +98,7 @@ impl Av2RemuxEntry {
         // for preview, even if the first picture uses only a subset.
         av2::bind(&config, 0)?;
         Ok(Self {
+            description_index,
             source,
             binding: Arc::new(config),
             content,
@@ -230,6 +238,29 @@ impl Av2RemuxEntry {
     }
 }
 
+/// Only a successful sample binds a source slot to its destination. Reuse
+/// the same decoder binding even when a caller rereads the source bytes
+/// after an unsuccessful attempt to activate a different description.
+pub(super) struct Remux {
+    pub(super) entry: Av2RemuxEntry,
+    committed: BTreeMap<NonZeroU32, (usize, Av2RemuxEntry)>,
+}
+
+impl Remux {
+    fn select(&mut self, entry: &Av2RemuxEntry) -> Mp4AdapterResult<()> {
+        let known = if self.entry.description_index == entry.description_index {
+            Some(&self.entry)
+        } else {
+            self.committed.get(&entry.description_index).map(|(_, e)| e)
+        };
+        if known.is_some_and(|original| original != entry) {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+        self.entry = known.unwrap_or(entry).clone();
+        Ok(())
+    }
+}
+
 impl Av2Track {
     pub(in crate::mux) fn configure_source(
         &mut self,
@@ -239,27 +270,50 @@ impl Av2Track {
     ) -> Mp4AdapterResult<()> {
         let presentation = av2::Presentation::from_config(config)?;
         if let Some(prior) = self.plan.as_mut() {
-            let Target::Source(old) = &prior.target else {
+            let Target::Source(source) = &mut prior.target else {
                 return Err(Mp4AdapterError::Av2ConfigurationMismatch);
             };
-            if old == entry {
-                // In-band sequence/MFH changes do not start a new stsd slot.
-                prior.expected = config.clone();
-                prior.presentation = presentation;
-                return Ok(());
-            }
+            source.select(entry)?;
+            // A new stsd slot resets the decoder even for identical bytes.
+            // In-band changes in a single slot keep the committed history.
+            prior.binding = source.entry.binding.clone();
+            prior.expected = config.clone();
+            prior.presentation = presentation;
+            return Ok(());
         }
-        // Retain the last committed decoder until a sample actually
-        // activates the replacement. Failed candidates never advance it.
-        let active = self.plan.take().and_then(|p| p.active);
         self.plan = Some(Box::new(Plan {
             layer: layer.map(str::to_owned),
             expected: config.clone(),
             binding: entry.binding.clone(),
             presentation,
-            target: Target::Source(entry.clone()),
-            active,
+            target: Target::Source(Remux {
+                entry: entry.clone(),
+                committed: BTreeMap::new(),
+            }),
+            active: None,
         }));
         Ok(())
+    }
+
+    pub(in crate::mux) fn file_slot(&self, entries: &[SampleEntry], entry: &SampleEntry) -> usize {
+        let plan = self.plan.as_ref().expect("prepared AV2 track");
+        match &plan.target {
+            Target::Source(source) => source
+                .committed
+                .get(&source.entry.description_index)
+                .map(|(slot, _)| *slot),
+            Target::Projected(_) => entries.iter().position(|e| e == entry),
+        }
+        .unwrap_or(entries.len())
+    }
+
+    pub(in crate::mux) fn commit_file_slot(&mut self, slot: usize) {
+        let plan = self.plan.as_mut().expect("prepared AV2 track");
+        if let Target::Source(source) = &mut plan.target {
+            let entry = &source.entry;
+            source
+                .committed
+                .insert(entry.description_index, (slot, entry.clone()));
+        }
     }
 }

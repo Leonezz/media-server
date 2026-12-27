@@ -60,6 +60,135 @@ fn read(bytes: &[u8]) -> Vec<MediaFrame> {
     std::iter::from_fn(|| file.next_frame().unwrap()).collect()
 }
 
+// The caller may reread the same stsd slot when it publishes a changed
+// configuration. Decode each extent again to exercise that path too.
+fn copy_samples(wire: &[u8]) -> Vec<u8> {
+    let entries = extents(wire);
+    let mut reader = Mp4Demuxer::open(Cursor::new(wire), Default::default()).unwrap();
+    let mut target = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut target);
+    let mut header = None;
+    let mut count = 0;
+    while let Some(item) = reader.next_frame_with_source().unwrap() {
+        match item.frame {
+            MediaFrame::VideoConfig { .. } => header = Some(item.frame),
+            MediaFrame::Video {
+                payload: VideoFrameUnit::Av2 { unit },
+                ..
+            } => {
+                let source = item.source.unwrap();
+                let index = source.description_index;
+                let entry = Av2RemuxEntry::decode_exact(entries[index as usize - 1].clone(), index)
+                    .unwrap();
+                let SamplePayload::Data { span, .. } = source.payload else {
+                    panic!()
+                };
+                let start = (reader.boxes()[item.media_box.unwrap()].start + span.offset) as usize;
+                let sample = RemuxSample {
+                    payload: Bytes::copy_from_slice(&wire[start..][..span.size as usize]),
+                    ..raw(&[], count, unit.is_closed_random_access())
+                };
+                let header = header.as_ref().unwrap();
+                mux.write_av2_remux_config(&entry, header).unwrap();
+                mux.write_sample(header, sample).unwrap();
+                count += 1;
+            }
+            MediaFrame::Metadata { .. } => {}
+            _ => panic!(),
+        }
+    }
+    assert_eq!(mux.finish().unwrap().video_frames, count);
+    target.into_inner()
+}
+
+#[test]
+fn one_slot_keeps_its_ops_history_across_in_band_colour_changes() {
+    let wire = content::changing_ops_movie(None);
+    let copied = copy_samples(&wire);
+    assert_eq!(extents(&copied), extents(&wire));
+    assert_eq!(annex_b::extract(&copied), annex_b::extract(&wire));
+}
+
+#[test]
+fn equal_source_bytes_preserve_only_the_actual_slot_boundaries() {
+    let key = &IVF[46..286];
+    let first = [content::FULL_709, key].concat();
+    for nclx in [false, true] {
+        for (start, next) in [(1, 1), (1, 2), (2, 1)] {
+            let switched = start != next;
+            let wire = custom_stream(
+                Au02,
+                |_, movie| {
+                    let entries = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries;
+                    let SampleEntry::Av2 {
+                        pixi, visual_ext, ..
+                    } = &mut entries[0]
+                    else {
+                        panic!()
+                    };
+                    *pixi = None;
+                    if nclx {
+                        visual_ext.colr.as_mut().unwrap().colour_type = ColourType::Nclx {
+                            colour_primaries: 1,
+                            transfer_characteristics: 1,
+                            matrix_coefficients: 1,
+                            full_range_flag: true,
+                        };
+                    } else {
+                        visual_ext.colr = None;
+                    }
+                    entries.push(entries[0].clone());
+                },
+                &[(start, &first), (next, key), (start, key)],
+            );
+            let [a, b] = extents(&wire).try_into().unwrap();
+            assert_eq!(a, b);
+            let one = Av2RemuxEntry::decode_exact(a.clone(), 1).unwrap();
+            let two = Av2RemuxEntry::decode_exact(b, 2).unwrap();
+            assert_ne!(one, two);
+            let copied = copy_samples(&wire);
+            assert_eq!(extents(&copied), vec![a; 1 + usize::from(switched)]);
+            let movie = init(&copied).1;
+            let runs = &movie.tracks[0].mdia.minf.stbl.stsc.entries;
+            assert_eq!(
+                runs.iter()
+                    .map(|e| e.sample_description_index.get())
+                    .collect::<Vec<_>>(),
+                if switched { vec![1, 2, 1] } else { vec![1] }
+            );
+            for file in [&wire, &copied] {
+                let mut selected = Vec::new();
+                for frame in read(file) {
+                    if let MediaFrame::Video {
+                        payload: VideoFrameUnit::Av2 { unit },
+                        ..
+                    } = frame
+                    {
+                        let ops = unit.operating_point_colors();
+                        selected.push(ops.len());
+                        for point in ops {
+                            let source = point.source.set;
+                            assert_eq!(source.ops_id, 1);
+                            assert!(!source.external);
+                            assert_eq!(
+                                &file[source.offset..][..content::FULL_709.len()],
+                                content::FULL_709
+                            );
+                        }
+                        // nclx can hide the loss or revival of OPS in the
+                        // effective colour. Inspect the actual slot as well.
+                        assert_eq!(
+                            unit.config().unwrap().color().is_some(),
+                            nclx || !ops.is_empty()
+                        );
+                    }
+                }
+                assert_eq!(selected, if switched { [1, 0, 0] } else { [1, 1, 1] });
+            }
+        }
+    }
+}
+
 #[test]
 fn output_must_fit_the_selected_entry_before_delivery_extraction_or_copy() {
     use mp4_adapter::demux::Av2AnnexBExtractor;
@@ -135,8 +264,8 @@ fn output_must_fit_the_selected_entry_before_delivery_extraction_or_copy() {
                 .extract_sample(header, start as u64, Bytes::from_static(key))
                 .unwrap_err(),
         );
-        let bad = Av2RemuxEntry::decode_exact(bad).unwrap();
-        let good = Av2RemuxEntry::decode_exact(good).unwrap();
+        let bad = Av2RemuxEntry::decode_exact(bad, 1).unwrap();
+        let good = Av2RemuxEntry::decode_exact(good, 2).unwrap();
         bad.validate_config(header).unwrap();
         mismatch(&bad.validate_sample_dimensions(unit).unwrap_err());
         good.validate_sample_dimensions(unit).unwrap();
@@ -229,7 +358,7 @@ fn copied_entries_keep_original_children_and_selected_media_in_both_bindings() {
         assert_eq!(extents(&original), std::slice::from_ref(&bytes));
         let frames = read(&original);
         let header = &frames[1];
-        let entry = Av2RemuxEntry::decode_exact(bytes.clone()).unwrap();
+        let entry = Av2RemuxEntry::decode_exact(bytes.clone(), 1).unwrap();
         assert_eq!(entry, entry.clone());
         let debug = format!("{entry:?}");
         assert!(debug.contains("128") && !debug.contains("ICC-private"));
@@ -246,7 +375,7 @@ fn copied_entries_keep_original_children_and_selected_media_in_both_bindings() {
             .into_iter()
             .enumerate()
         {
-            let new_read = Av2RemuxEntry::decode_exact(bytes.clone()).unwrap();
+            let new_read = Av2RemuxEntry::decode_exact(bytes.clone(), 1).unwrap();
             mux.write_av2_remux_config(&new_read, header).unwrap();
             mux.write_sample(header, raw(data, i as u64, i == 0))
                 .unwrap();
@@ -302,8 +431,8 @@ fn copied_entries_keep_original_children_and_selected_media_in_both_bindings() {
 fn rejected_switches_never_consume_a_sample_or_replace_the_committed_decoder() {
     let a = source(Av02, false);
     let b = source(Au02, false);
-    let first = Av2RemuxEntry::decode_exact(a.clone()).unwrap();
-    let second = Av2RemuxEntry::decode_exact(b.clone()).unwrap();
+    let first = Av2RemuxEntry::decode_exact(a.clone(), 1).unwrap();
+    let second = Av2RemuxEntry::decode_exact(b.clone(), 2).unwrap();
     let header = &av2_frames()[0];
     let other = configuration(&gray());
     let mut file = Cursor::new(Vec::new());
@@ -317,6 +446,12 @@ fn rejected_switches_never_consume_a_sample_or_replace_the_committed_decoder() {
     );
     mux.write_sample(header, raw(&IVF[68..286], 0, true))
         .unwrap();
+    // An already bound slot cannot be silently repurposed.
+    let changed = Av2RemuxEntry::decode_exact(b.clone(), 1).unwrap();
+    assert!(matches!(
+        mux.write_av2_remux_config(&changed, header),
+        Err(Mp4AdapterError::Av2ConfigurationMismatch)
+    ));
     mux.write_av2_remux_config(&second, header).unwrap();
     assert!(
         mux.write_sample(header, raw(&IVF[300..530], 1, false))
@@ -326,7 +461,12 @@ fn rejected_switches_never_consume_a_sample_or_replace_the_committed_decoder() {
         mux.write_sample(header, raw(&IVF[68..286], 1, true))
             .is_err()
     );
-    mux.write_av2_remux_config(&first, header).unwrap();
+    assert!(matches!(
+        mux.write_av2_remux_config(&changed, header),
+        Err(Mp4AdapterError::Av2ConfigurationMismatch)
+    ));
+    let reread = Av2RemuxEntry::decode_exact(a.clone(), 1).unwrap();
+    mux.write_av2_remux_config(&reread, header).unwrap();
     mux.write_sample(header, raw(&IVF[300..530], 1, false))
         .unwrap();
     mux.write_av2_remux_config(&second, header).unwrap();
@@ -355,8 +495,8 @@ fn unselected_global_metadata_cannot_be_removed_or_added_by_a_matching_sequence(
     let frames = [configuration(&unit), video(unit, 0, 0)];
     let file = encoded(Av02, false, &frames);
     let original = extents(&file).pop().unwrap();
-    let entry = Av2RemuxEntry::decode_exact(original.clone()).unwrap();
-    let plain = Av2RemuxEntry::decode_exact(source(Av02, false)).unwrap();
+    let entry = Av2RemuxEntry::decode_exact(original.clone(), 1).unwrap();
+    let plain = Av2RemuxEntry::decode_exact(source(Av02, false), 2).unwrap();
     let header = &frames[0];
     entry.validate_config(header).unwrap();
     assert!(entry.validate_config(&av2_frames()[0]).is_err());
@@ -403,25 +543,29 @@ fn remux_never_accepts_partial_protected_or_unaccounted_source_entries() {
         let mut bytes = source(kind, true).to_vec();
         let offset = bytes.len() - length;
         bytes[offset] = ignored;
-        let err = Av2RemuxEntry::decode_exact(bytes.into()).unwrap_err();
+        let err = Av2RemuxEntry::decode_exact(bytes.into(), 1).unwrap_err();
         assert!(err.to_string().contains("unused"), "{err}");
     }
     let input = source(Au02, false);
+    assert!(matches!(
+        Av2RemuxEntry::decode_exact(input.clone(), 0),
+        Err(Mp4AdapterError::InvalidSampleTable(_))
+    ));
     for end in 0..input.len() {
-        assert!(Av2RemuxEntry::decode_exact(input.slice(..end)).is_err());
+        assert!(Av2RemuxEntry::decode_exact(input.slice(..end), 1).is_err());
     }
     for (offset, value) in [(4, &b"encv"[..]), (4, b"avc1"), (0, &[0; 4]), (22, &[0, 2])] {
         let mut changed = input.to_vec();
         changed[offset..offset + value.len()].copy_from_slice(value);
-        assert!(Av2RemuxEntry::decode_exact(changed.into()).is_err());
+        assert!(Av2RemuxEntry::decode_exact(changed.into(), 1).is_err());
     }
     for extra in [b"sinf", b"free", b"au2C"] {
         let mut copy = input.to_vec();
         copy.extend([0, 0, 0, 8]);
         copy.extend(extra);
-        assert!(Av2RemuxEntry::decode_exact(Bytes::copy_from_slice(&copy)).is_err());
+        assert!(Av2RemuxEntry::decode_exact(Bytes::copy_from_slice(&copy), 1).is_err());
         let size = copy.len() as u64;
         copy[8..16].copy_from_slice(&size.to_be_bytes());
-        assert!(Av2RemuxEntry::decode_exact(copy.into()).is_err());
+        assert!(Av2RemuxEntry::decode_exact(copy.into(), 1).is_err());
     }
 }

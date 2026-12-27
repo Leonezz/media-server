@@ -382,11 +382,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             continuation,
         } = prepared;
         let index = if let Some(cfg) = description.as_ref() {
-            let slot = self
-                .video_entries
-                .iter()
-                .position(|e| *e == cfg.entry)
-                .unwrap_or(self.video_entries.len());
+            let slot = self.av2.file_slot(&self.video_entries, &cfg.entry);
             u32::try_from(slot)
                 .ok()
                 .and_then(|n| n.checked_add(1))
@@ -404,6 +400,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 cfg.height = cfg.height.max(previous.height);
             }
             if index.get() as usize > self.video_entries.len() {
+                self.av2.commit_file_slot(self.video_entries.len());
                 self.video_entries.push(cfg.entry.clone());
             }
             self.video_active_desc_index = index;
