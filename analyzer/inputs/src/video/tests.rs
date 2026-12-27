@@ -323,6 +323,275 @@ fn demuxed_nals_use_only_the_installed_reader_and_keep_exact_offsets() {
     }
 }
 
+mod demuxed_vvc {
+    use super::*;
+    use crate::ingest::elementary::FrameSyntax;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{VideoFrameInfo, VideoFrameUnit},
+    };
+    use codec_vvc::{
+        VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcConfig, VvcNalUnit, VvcNaluHeader,
+        VvcNaluType,
+    };
+
+    fn pictures() -> Vec<VideoFrameUnit> {
+        let stream = VvcAnnexB::decode_exact(&include_bytes!("../../tests/vtm.vvc")[..]).unwrap();
+        let mut assembler = VvcAccessUnitAssembler::default();
+        let mut pictures = Vec::new();
+        for nalu in stream.units() {
+            pictures.extend(assembler.push(nalu.nal.clone(), ()).unwrap());
+        }
+        pictures.extend(assembler.finish().unwrap());
+        pictures
+            .into_iter()
+            .map(|unit| VideoFrameUnit::Vvc {
+                unit: Box::new(unit),
+            })
+            .collect()
+    }
+
+    fn info() -> VideoFrameInfo {
+        VideoFrameInfo::new(
+            VideoCodecCommon::VVC,
+            FrameType::CodedFrames,
+            MediaFrameTimestamp::new(0, 0),
+        )
+    }
+
+    #[test]
+    fn exact_nal_groups_bind_only_to_this_tracks_inband_parameters() {
+        let mut draft = IngestDraft::default();
+        let mut reader = DemuxedVideo::default();
+        let mut source = vec![0xee; 5];
+        let info = info();
+        for (i, payload) in pictures().iter().enumerate() {
+            let input = VideoInput::Sample(&info, payload);
+            let start = source.len();
+            let record = reader.index(&mut draft, FrameId(i as u32), input, |bytes| {
+                let at = source.len();
+                source.extend_from_slice(bytes);
+                at..source.len()
+            });
+            assert!(!record.damaged);
+            assert_eq!(
+                record.kind,
+                if i == 0 {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                }
+            );
+            assert_eq!(record.range, start..source.len());
+            assert_eq!(input.cost(), (source.len() - start, record.units.len() + 1));
+            let VideoFrameUnit::Vvc { unit } = payload else {
+                unreachable!()
+            };
+            for (&id, (nal, ())) in record.units.iter().zip(unit.units()) {
+                let sub = &draft.sub_units[id.0 as usize];
+                assert_eq!(sub.frame_id, FrameId(i as u32));
+                assert_eq!(
+                    &source[sub.byte_range.clone()],
+                    nal.encode_to_vec().unwrap()
+                );
+            }
+        }
+        let frames = draft.container_configs.video_assembly.frames();
+        assert_eq!(frames.len(), 3);
+        for (i, (group, vcl)) in [(0..7, 5), (7..10, 8), (10..13, 11)]
+            .into_iter()
+            .enumerate()
+        {
+            let frame = &frames[i];
+            assert_eq!(frame.record, FrameId(i as u32));
+            assert_eq!(frame.group, group);
+            assert_eq!(frame.coded, vcl..vcl + 1);
+            let FrameSyntax::Vvc {
+                poc_lsb,
+                parameters: Some(positions),
+                ..
+            } = &frame.syntax
+            else {
+                panic!()
+            };
+            assert_eq!(*poc_lsb, i as u16);
+            assert_eq!(
+                positions.as_ref(),
+                &[SubUnitId(1), SubUnitId(2), SubUnitId(4), SubUnitId(3)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_fresh_sdp_baseline_cannot_reuse_equal_pre_loss_parameter_origins() {
+        let nals = key_nals();
+        let key = VvcAccessUnit::try_new(None, nals.clone()).unwrap();
+        let baseline = VvcConfig::try_new(None, nals[1].clone(), nals[2].clone()).unwrap();
+        // Lost packet, fresh assembler. Only the two APS and the IDR are
+        // received. Equal parameter values suppress the second announcement.
+        let recovered = VvcAccessUnit::try_new(Some(baseline), nals[3..6].to_vec()).unwrap();
+        assert_eq!(key.config(), recovered.config());
+        assert_eq!(
+            positions([(key, true), (recovered, false)]),
+            [Some(vec![1, 2, 4, 3]), None]
+        );
+    }
+
+    fn key_nals() -> Vec<VvcNalUnit> {
+        let VideoFrameUnit::Vvc { unit } = pictures().remove(0) else {
+            unreachable!()
+        };
+        unit.into_nals()
+    }
+
+    fn positions(stream: impl IntoIterator<Item = (VvcAccessUnit, bool)>) -> Vec<Option<Vec<u32>>> {
+        let mut reader = DemuxedVideo::default();
+        let mut draft = IngestDraft::default();
+        let info = info();
+        let (mut at, mut id) = (0, 0);
+        let mut push = |input: VideoInput<'_>| {
+            let record = reader.index(&mut draft, FrameId(id), input, |b| {
+                let start = at;
+                at += b.len();
+                start..at
+            });
+            assert!(!record.damaged);
+            id += 1;
+        };
+        for (unit, announced) in stream {
+            if announced {
+                push(VideoInput::Configuration(&unit.config().clone().into()));
+            }
+            push(VideoInput::Sample(
+                &info,
+                &VideoFrameUnit::Vvc {
+                    unit: Box::new(unit),
+                },
+            ));
+        }
+        draft
+            .container_configs
+            .video_assembly
+            .frames()
+            .iter()
+            .map(|frame| {
+                let FrameSyntax::Vvc { parameters, .. } = &frame.syntax else {
+                    unreachable!()
+                };
+                parameters
+                    .as_ref()
+                    .map(|ids| ids.iter().map(|id| id.0).collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn inband_updates_keep_the_unchanged_origins_and_apply_suffixes_one_picture_later() {
+        let nals = key_nals();
+        let mut assembler = VvcAccessUnitAssembler::default();
+        let mut picture = |nals: &[VvcNalUnit]| {
+            for nal in nals {
+                assert!(assembler.push(nal.clone(), ()).unwrap().is_none());
+            }
+            assembler.finish().unwrap().unwrap()
+        };
+        let key = picture(&nals);
+        let mut bytes = nals[2].payload().to_vec();
+        bytes[5] ^= 0x08; // PPS CABAC initialization flag, unused by this IDR.
+        let pps = VvcNalUnit::try_new(nals[2].header(), bytes.into()).unwrap();
+        let suffix = VvcNalUnit::try_new(
+            VvcNaluHeader::new(VvcNaluType::SuffixApsNut),
+            nals[3].payload().clone(),
+        )
+        .unwrap();
+        let changed = picture(&[pps, nals[5].clone(), suffix]);
+        let next = picture(&nals[5..6]);
+        let after = picture(&nals[5..6]);
+        assert_ne!(key.config(), changed.config());
+        assert_ne!(changed.config(), next.config());
+        assert_eq!(next.config(), after.config());
+        assert_eq!(
+            positions([
+                (key.clone(), true),
+                (changed, true),
+                (next.clone(), true),
+                (after, false)
+            ]),
+            [
+                Some(vec![1, 2, 4, 3]),
+                Some(vec![1, 7, 4, 3]),
+                Some(vec![1, 7, 4, 9]),
+                Some(vec![1, 7, 4, 9]),
+            ]
+        );
+        assert_eq!(positions([(key, true), (next, true)])[1], None);
+    }
+
+    #[test]
+    fn standalone_or_reconfigured_pictures_never_borrow_an_unrelated_origin() {
+        let pictures = pictures();
+        let info = info();
+        let key = VideoInput::Sample(&info, &pictures[0]);
+        let delta = VideoInput::Sample(&info, &pictures[1]);
+        let VideoFrameUnit::Vvc { unit } = &pictures[0] else {
+            unreachable!()
+        };
+        let declaration = VideoConfig::from(unit.config().clone());
+        let mut mismatch = info.clone();
+        mismatch.codec_id = VideoCodecCommon::AVC;
+
+        // Same PPS ID, different pps_cabac_init_present_flag. The new
+        // snapshot was learned out of band and the IDR does not use the flag.
+        let pps = unit.config().pps();
+        let mut changed = pps.payload().to_vec();
+        changed[5] ^= 0x08;
+        let pps = VvcNalUnit::try_new(pps.header(), changed.into()).unwrap();
+        let slice = unit.units()[5].0.clone();
+        let changed =
+            VvcAccessUnit::try_new(Some(unit.config().clone()), vec![pps, slice.clone()]).unwrap();
+        let external = VideoFrameUnit::Vvc {
+            unit: Box::new(
+                VvcAccessUnit::try_new(Some(changed.config().clone()), vec![slice]).unwrap(),
+            ),
+        };
+        let mut draft = IngestDraft::default();
+        let mut at = 0;
+        let mut push = |reader: &mut DemuxedVideo, id, input: VideoInput<'_>| {
+            reader.index(&mut draft, FrameId(id), input, |bytes| {
+                let start = at;
+                at += bytes.len();
+                start..at
+            })
+        };
+        let mut track = DemuxedVideo::default();
+        push(&mut track, 0, key);
+        push(&mut DemuxedVideo::default(), 1, delta);
+        push(&mut track, 2, VideoInput::Sample(&info, &external));
+        push(&mut track, 3, key);
+        let config = push(&mut track, 4, VideoInput::Configuration(&declaration));
+        assert!(config.units.is_empty() && config.range.is_empty());
+        push(&mut track, 5, delta);
+        push(&mut track, 6, key);
+        let bad = push(&mut track, 7, VideoInput::Sample(&mismatch, &pictures[0]));
+        assert!(bad.damaged && bad.units.is_empty());
+        assert_eq!(bad.kind, FrameKind::VideoDelta);
+        push(&mut track, 8, delta);
+        let assembly = &draft.container_configs.video_assembly;
+        assert_eq!(assembly.frames().len(), 7);
+        for id in [1, 2, 5, 8] {
+            let frame = assembly.for_record(FrameId(id)).next().unwrap();
+            assert!(matches!(
+                &frame.syntax,
+                FrameSyntax::Vvc {
+                    parameters: None,
+                    ..
+                }
+            ));
+        }
+        assert!(assembly.for_record(FrameId(7)).next().is_none());
+    }
+}
+
 #[test]
 fn duplicate_identity_or_input_fails_without_installing_a_prefix() {
     let mut analyzers = TrackAnalyzers::default();

@@ -324,7 +324,7 @@ impl Resolver<'_> {
         if self.sample_binding(sample).configuration != Some(config) {
             return None;
         }
-        if let Some(parameters) = self.ts_vvc_parameters(sample.id) {
+        if let Some(parameters) = self.inband_vvc_parameters(sample.id) {
             return self
                 .sub_unit(*parameters.first()?)
                 .map(|unit| unit.frame_id);
@@ -332,9 +332,16 @@ impl Resolver<'_> {
         self.audio_configuration(sample.id)
     }
 
-    fn ts_vvc_parameters(&self, frame: FrameId) -> Option<&[crate::SubUnitId]> {
+    fn inband_vvc_parameters(&self, frame: FrameId) -> Option<&[crate::SubUnitId]> {
         use crate::ingest::elementary::{FrameSyntax, assemblies};
-        crate::ingest::mpegts::vvc_source(self, frame)?;
+        // RTSP stores the de-packetized NALs in the media byte domain.
+        // A negotiated configuration alone cannot populate these origins.
+        if self.frame(frame)?.is_corrupted {
+            return None;
+        }
+        if self.format != crate::formats::RTSP {
+            crate::ingest::mpegts::vvc_source(self, frame)?;
+        }
         let picture = assemblies(self)?.for_record(frame).next()?;
         match &picture.syntax {
             FrameSyntax::Vvc { parameters, .. } => parameters.as_deref(),
@@ -349,7 +356,7 @@ impl Resolver<'_> {
             .unwrap_or_default();
         stack.select_preferred_role(LayerRole::CodecConfig);
         if let Some(frame) = stack.active_node().and_then(|n| n.frame_id)
-            && let Some(parameters) = self.ts_vvc_parameters(frame)
+            && let Some(parameters) = self.inband_vvc_parameters(frame)
             && let Some(slot) = stack.slots.get_mut(stack.active_slot)
             && let Some(index) = slot
                 .siblings
@@ -802,6 +809,17 @@ impl Resolver<'_> {
                 self.picture_references(frame_id)
                     .and_then(|picture| picture.slices.first())
                     .and_then(|slice| inner_subs.iter().position(|s| s.id == slice.sub_unit_id))
+                    .or_else(|| {
+                        if self.format != crate::formats::RTSP || frame.codec != crate::codecs::VVC
+                        {
+                            return None;
+                        }
+                        let picture = crate::ingest::elementary::assemblies(self)?
+                            .for_record(frame_id)
+                            .next()?;
+                        let first = self.sub_units.get(picture.coded.start)?.id;
+                        inner_subs.iter().position(|s| s.id == first)
+                    })
                     .unwrap_or(0)
             };
             let siblings = inner_subs
