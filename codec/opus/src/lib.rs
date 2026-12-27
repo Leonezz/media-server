@@ -45,7 +45,7 @@ mod tests {
 
     #[test]
     fn tags_retain_comment_index_offsets_and_typed_causes_without_comment_text() {
-        use crate::errors::CommentIssue;
+        use wire_codec::vorbis::CommentIssue;
         use wire_codec::{BitHit, BitPos, NodeStatus};
         use yams_diagnostics::{DiagnosticReport, find_source};
 

@@ -1,16 +1,6 @@
 use thiserror::Error;
-use wire_codec::WireCodecError;
+use wire_codec::{WireCodecError, vorbis::CommentIssue};
 use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
-
-#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
-pub enum CommentIssue {
-    #[error("empty field name")]
-    EmptyField,
-    #[error("field name must be printable ASCII excluding '='")]
-    InvalidField,
-    #[error("missing '=' delimiter")]
-    MissingDelimiter,
-}
 
 #[with_context]
 #[derive(Debug, Error)]

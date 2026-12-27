@@ -1,11 +1,31 @@
 use thiserror::Error;
-use wire_codec::WireCodecError;
-use yams_diagnostics::{Diagnostic, Reason, reason};
+use wire_codec::{WireCodecError, vorbis::CommentIssue};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum FlacError {
     #[error("FLAC wire error: {0}")]
     Wire(#[from] WireCodecError),
+    #[context]
+    #[error("failed to read FLAC Vorbis comment")]
+    ReadComment,
+    #[error("invalid FLAC comment ({bytes} bytes): {issue}")]
+    Comment {
+        bytes: usize,
+        #[source]
+        issue: CommentIssue,
+    },
+    #[error("invalid hexadecimal FLAC channel mask")]
+    MaskSyntax,
+    #[error("FLAC channel mask exceeds 32 bits")]
+    MaskRange(#[source] std::num::ParseIntError),
+    #[error("conflicting FLAC channel masks")]
+    MaskConflict,
+    #[error("unrecognized FLAC speaker flags {0:#x}")]
+    MaskUnknown(u32),
+    #[error("FLAC mask {bits:#x} assigns more than {channels} channels")]
+    MaskChannels { channels: u8, bits: u32 },
     #[error("invalid FLAC minimum block size {0}")]
     BlockMinimum(u16),
     #[error("invalid FLAC block size bounds {min}..={max}")]
@@ -94,6 +114,20 @@ impl Diagnostic for FlacError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
             Self::Wire(ref err) => return err.diagnostic(),
+            Self::ReadComment(ref err) => return err.diagnostic(),
+            Self::Comment { issue, bytes } => {
+                let code = match issue {
+                    CommentIssue::EmptyField => "flac.empty_field",
+                    CommentIssue::InvalidField => "flac.invalid_field",
+                    CommentIssue::MissingDelimiter => "flac.missing_delimiter",
+                };
+                reason!(code, bytes)
+            }
+            Self::MaskSyntax => reason!("flac.mask_syntax"),
+            Self::MaskRange(_) => reason!("flac.mask_range"),
+            Self::MaskConflict => reason!("flac.mask_conflict"),
+            Self::MaskUnknown(bits) => reason!("flac.mask_unknown", bits),
+            Self::MaskChannels { channels, bits } => reason!("flac.mask_channels", channels, bits),
             Self::BlockMinimum(min) => reason!("flac.minimum_block_size", min),
             Self::BlockRange { min, max } => reason!("flac.block_bounds", min, max),
             Self::FrameRange { min, max } => reason!("flac.frame_bounds", min, max),
