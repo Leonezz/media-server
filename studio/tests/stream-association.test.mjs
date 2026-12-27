@@ -219,6 +219,22 @@ test('window milestones use measured event times and keep delivery failure separ
   assert.equal(step('failed').detail, 'initialization_timeout');
 });
 
+test('video milestones use the observed configuration without assuming AVC parameter sets or levels', () => {
+  const hub = stream('new');
+  hub.snapshot.topology.publisher.protocol = 'rtsp';
+  const event = { kind: 'stream.video_config_updated', timestamp_unix_ms: 1020 };
+  const configStep = () => buildMilestoneSteps({ report: hub, mergedEvents: [event] }).find(s => s.id === 'v-cfg');
+  assert.equal(configStep().status, 'active');
+  hub.snapshot.video_config = { codec: 'VVC', width: 640, height: 480, level_idc: 35, pps_present: true, bit_depth_luma: 10 };
+  assert.equal(configStep().detail, 'VVC · 640×480 · level_idc=35 · 10-bit · SPS ✓ · PPS ✓');
+  hub.snapshot.video_config = { codec: 'AV2', width: 0, height: 0, level_idc: 0, bit_depth_luma: 8 };
+  const step = configStep();
+  assert.equal(step.status, 'done');
+  assert.equal(step.relMs, 20);
+  assert.doesNotMatch(step.title, /SPS|PPS/);
+  assert.equal(step.detail, 'AV2 · 分辨率待定 · seq_level_idx=0 · 8-bit · 序列头 ✓');
+});
+
 test('audio milestones keep measured frame sizes, layouts and profile details without assuming AAC headers', () => {
   const hub = stream('new');
   hub.snapshot.topology.publisher.protocol = 'rtmp';
