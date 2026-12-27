@@ -218,12 +218,7 @@ impl Outline {
             self.rows.len()
         );
         if let (Some(view), Some(summary)) = (&tab.inspect_view, self.summary) {
-            // A direct inspection message is also mirrored in the tab. An
-            // independent tab failure cannot be explained by a unit page.
             match summary.decode {
-                _ if tab.inspect_error.is_some() && view.error_message.is_none() => {
-                    title += " ! damaged"
-                }
                 DecodeState::Failed => title += " ! damaged",
                 DecodeState::Unsupported => title += " · unsupported",
                 DecodeState::Ok => {}
@@ -245,7 +240,7 @@ impl Outline {
         if self.rows.is_empty() {
             let message = if self.folded {
                 "Folded · Right to open"
-            } else if tab.inspect_error.is_some() {
+            } else if tab.inspection_failure().is_some() {
                 "Unable to inspect this record"
             } else {
                 "No syntax for this selection"
