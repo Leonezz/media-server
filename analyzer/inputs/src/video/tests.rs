@@ -28,7 +28,7 @@ const fn provider(common: VideoCodecCommon, create: fn() -> Box<dyn AccessUnits>
         common: Some(common),
         install: install::<Visibility>,
         create,
-        limit: |_| None,
+        limit: Some(|_| None),
         configuration: None,
         syntax: TEST_SYNTAX,
         roots: &["vp8_frame"],

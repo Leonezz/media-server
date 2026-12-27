@@ -302,6 +302,7 @@ fn inspect_builtin(
             }
         }
         crate::targets::MP4_SAMPLE => mp4::inspect_sample(session, frame, &slice, parameters),
+        crate::targets::MP4_AV2_CONFIG => mp4::inspect_av2_config(session, frame, &slice),
         crate::targets::MPEGTS_PACKET => {
             from_report(&slice, TsPacket::inspect_bytes(slice.clone()))
         }
