@@ -585,7 +585,36 @@ fn listen(session: &AnalysisSession, frame: u32) -> analyzer_runtime::context::P
         *data,
         analyze_audio_context(playback().audio(), session, id, 1, &false.into()).unwrap()
     );
-    plan.unwrap().prepare(session, &false.into()).unwrap()
+    let mix = plan.unwrap().prepare(session, &false.into()).unwrap();
+    // Compare both optimized device lookups to the final, clipped provenance
+    // for every overlap/trim example, including simultaneous signals.
+    let mut synthetic = vec![false; data.samples()];
+    let mut missing = vec![false; data.samples()];
+    for region in mix.regions() {
+        let gap = &region.gap;
+        assert!(!gap.samples.is_empty());
+        assert!(
+            data.pcm
+                .gaps
+                .iter()
+                .any(|h| h.start <= gap.samples.start && h.end >= gap.samples.end)
+        );
+        missing[gap.samples.clone()].fill(true);
+        if let Some(r) = &gap.synthesized {
+            assert!(!r.is_empty() && r.start >= gap.samples.start && r.end <= gap.samples.end);
+            synthetic[r.clone()].fill(true);
+        }
+    }
+    assert_eq!(
+        mix.synthesized_samples(0..data.samples()),
+        synthetic.iter().filter(|v| **v).count()
+    );
+    for (sample, allowed) in missing.into_iter().enumerate() {
+        let patched = mix.replacement(sample).is_some();
+        assert_eq!(mix.has_replacement(sample..sample + 1), patched);
+        assert!(!patched || allowed);
+    }
+    mix
 }
 
 fn tone_packet() -> &'static [u8] {
@@ -777,6 +806,302 @@ fn skipped_owners_stop_at_a_selection_across_clipped_webm_records() {
         }
         assert!(!mix.has_replacement(1680..2640));
     }
+}
+
+#[test]
+fn a_natural_end_is_not_a_trimmed_gap_boundary() {
+    let tone = tone_packet();
+    for prior in [&[0xe4, 0xff, 0xfe][..], &[0xe4]] {
+        let s = padded_webm(&[
+            (0, tone, 0),
+            (20, prior, 0),
+            (22, &[0xe4], -500_000),
+            (25, &[0xe4], 0),
+            (28, tone, 0),
+        ]);
+        for selected in [1, 3] {
+            let mix = listen(&s, selected);
+            let gap = mix
+                .regions()
+                .iter()
+                .find(|r| r.frame == FrameId(3))
+                .unwrap();
+            assert_eq!(
+                (gap.gap.samples.clone(), gap.first_sample),
+                (1104..1200, 24)
+            );
+            assert!(!mix.has_replacement(1080..1104));
+            assert_eq!(mix.regions().last().unwrap().gap.samples, 1200..1320);
+        }
+    }
+}
+
+#[test]
+fn trimmed_out_of_order_gaps_do_not_hide_damage_or_short_frames() {
+    let tone = tone_packet();
+    for (later, damaged) in [(&[0xfc, 0x7e][..], false), (tone, true)] {
+        let mut s = padded_webm(&[
+            (0, tone, 0),
+            (20, &[0xfd], 0),
+            (30, &[0xfc], -10_000_000),
+            (35, later, 0),
+            (55, tone, 0),
+        ]);
+        s.frames[4].is_corrupted = damaged;
+        let mix = listen(&s, 1);
+        assert!(!mix.has_replacement(1680..2640));
+        assert!(
+            mix.regions()
+                .iter()
+                .filter(|r| r.frame == FrameId(2))
+                .all(|r| r.gap.samples.end <= 1680)
+        );
+        if damaged {
+            assert_eq!(mix.first_failure().unwrap().0, FrameId(4));
+        } else {
+            let r = mix.regions().last().unwrap();
+            assert_eq!(
+                (r.frame, r.gap.samples.clone(), r.first_sample),
+                (FrameId(4), 1680..2640, 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn only_the_packet_that_cut_a_measured_span_may_reuse_its_edge() {
+    let tone = tone_packet();
+    let s = padded_webm(&[
+        (0, tone, 0),
+        (20, &[0xf6, 2, 0xff, 0xfe], 0),
+        (30, &[0xe4], 0),
+        (32, &[0xe4], -500_000),
+        (40, tone, 0),
+    ]);
+    for selected in [4, 5] {
+        let mix = listen(&s, selected);
+        let fourth = mix
+            .regions()
+            .iter()
+            .find(|r| r.frame == FrameId(4))
+            .unwrap();
+        assert_eq!(
+            (fourth.gap.samples.clone(), fourth.first_sample),
+            (1584..1680, 24)
+        );
+        assert!(!mix.has_replacement(1560..1584));
+        // The cut applies only to the explicit trim. The old packet
+        // still owns its disjoint final 5 ms.
+        let tail = mix.regions().last().unwrap();
+        assert_eq!(
+            (tail.frame, tail.gap.samples.clone(), tail.first_sample),
+            (FrameId(2), 1680..1920, 720)
+        );
+    }
+}
+
+#[test]
+fn almost_fully_trimmed_gaps_still_advance_the_quantized_clock() {
+    let tone = tone_packet();
+    for second in [&[0xe4][..], &[0xe4, 0x7e]] {
+        for (trim_ns, trim) in [(0, 0), (-500_000, 24), (-2_250_000, 108)] {
+            for rounded in [22, 23] {
+                let s = padded_webm(&[
+                    (0, tone, 0),
+                    (20, second, trim_ns),
+                    (rounded, &[0xe4], 0),
+                    (25, tone, 0),
+                ]);
+                for selected in [1, 2, 3, 4] {
+                    let mix = listen(&s, selected);
+                    let regions: Vec<_> = mix
+                        .regions()
+                        .iter()
+                        .map(|r| (r.frame, r.gap.samples.clone(), r.first_sample))
+                        .collect();
+                    assert_eq!(
+                        regions,
+                        [
+                            (FrameId(2), 960 + trim..1080, trim),
+                            (FrameId(3), 1080..1200, 0)
+                        ]
+                    );
+                    assert!(!mix.has_replacement(960..960 + trim));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reordered_clock_cannot_skip_a_trimmed_short_or_damaged_packet() {
+    let tone = tone_packet();
+    for (middle, damaged) in [(&[0xec, 0x7e][..], false), (tone, true)] {
+        let mut s = padded_webm(&[
+            (0, tone, 0),
+            (20, &[0xec], 0),
+            (22, middle, -2_500_000),
+            (24, &[0xec], 0),
+            (30, tone, 0),
+        ]);
+        s.frames[3].is_corrupted = damaged;
+        for selected in [1, 3, 5] {
+            let mix = listen(&s, selected);
+            assert_eq!(mix.regions()[0].gap.samples, 960..1176);
+            assert!(!mix.has_replacement(1176..1296));
+            if damaged {
+                assert_eq!(mix.first_failure().unwrap().0, FrameId(3));
+            } else {
+                let middle = &mix.regions()[1];
+                assert_eq!(
+                    (
+                        middle.frame,
+                        middle.gap.samples.clone(),
+                        middle.first_sample
+                    ),
+                    (FrameId(3), 1176..1296, 120)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn measured_islands_do_not_erase_the_selected_gaps_tail() {
+    let tone = tone_packet();
+    for (selected, fillable) in [(&[0xfd, 0x7e, 0x7e][..], false), (&[0xfd][..], true)] {
+        let session = enhanced(&[
+            (0, tone),
+            (20, selected),
+            (30, &[0xf4, 0xff, 0xfe]),
+            (40, &[0xfc]),
+            (60, tone),
+        ]);
+        let mix = listen(&session, 2);
+        assert!(!mix.has_replacement(1440..1920));
+        let tail = mix.regions().last().unwrap();
+        assert_eq!(
+            (tail.frame, tail.gap.samples.clone(), tail.first_sample),
+            (FrameId(2), 1920..2880, 960)
+        );
+        assert_eq!(mix.has_replacement(1920..2880), fillable);
+        assert_eq!(
+            mix.synthesized_samples(1920..2880),
+            if fillable { 960 } else { 0 }
+        );
+    }
+}
+
+#[test]
+fn a_packet_inside_measured_pcm_cannot_revoke_a_later_gap() {
+    let tone = tone_packet();
+    let mut partial = vec![0xfe, (tone.len() - 1) as u8];
+    partial.extend_from_slice(&tone[1..]);
+    let session = enhanced(&[(0, tone), (20, &partial), (25, &[0xf4]), (60, tone)]);
+    for selected in [3, 4] {
+        let mix = listen(&session, selected);
+        let [tail] = mix.regions() else {
+            panic!("only the second half of the partial packet is missing")
+        };
+        assert_eq!(
+            (tail.frame, tail.gap.samples.clone(), tail.first_sample),
+            (FrameId(2), 1920..2880, 960)
+        );
+        assert!(mix.has_replacement(1920..2880));
+    }
+}
+
+#[test]
+fn a_disjoint_short_or_damaged_packet_remains_protected_after_a_clock_reversal() {
+    let tone = tone_packet();
+    for (middle, damaged) in [(&[0xfc, 0x7e][..], false), (tone, true)] {
+        let mut s = padded_webm(&[
+            (0, tone, 0),
+            (20, middle, -10_000_000),
+            (22, &[0xe4], 0),
+            (26, &[0xfc], 0),
+            (46, tone, 0),
+        ]);
+        s.frames[2].is_corrupted = damaged;
+        for selected in [3, 5] {
+            let mix = listen(&s, selected);
+            assert!(!mix.has_replacement(1440..1920));
+            assert_eq!(mix.synthesized_samples(1440..1920), 0);
+            if !damaged {
+                let clipped = mix
+                    .regions()
+                    .iter()
+                    .find(|r| r.frame == FrameId(2))
+                    .unwrap();
+                assert_eq!(
+                    (clipped.gap.samples.clone(), clipped.first_sample),
+                    (1440..1920, 480)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_trailing_short_frame_does_not_lock_an_earlier_empty_frame() {
+    let tone = tone_packet();
+    for (later, damaged) in [(&[0xf4, 0x7e][..], false), (tone, true)] {
+        let mut s = enhanced(&[(0, tone), (20, &[0xfe, 0, 0x7e]), (25, later), (60, tone)]);
+        s.frames[3].is_corrupted = damaged;
+        let mix = listen(&s, 1);
+        assert!(!mix.has_replacement(1200..1680));
+        assert_eq!(mix.synthesized_samples(1200..1680), 0);
+        assert!(mix.has_replacement(960..1200));
+        assert!(!mix.has_replacement(1920..2880));
+        if !damaged {
+            assert!(mix.has_replacement(1680..1920));
+            let right = mix
+                .regions()
+                .iter()
+                .find(|r| r.gap.samples.start == 1680)
+                .unwrap();
+            assert_eq!((right.frame, right.first_sample), (FrameId(2), 720));
+        }
+    }
+}
+
+#[test]
+fn silent_parts_of_mixed_or_exhausted_packets_are_not_device_replacements() {
+    let tone = tone_packet();
+    for (packet, next, silent) in [
+        (&[0xfe, 0, 0x7e][..], 60, 1920..2880),
+        (&[0xff, 5][..], 120, 3840..5760),
+    ] {
+        let s = enhanced(&[(0, tone), (20, packet), (next, tone)]);
+        let mix = listen(&s, 1);
+        assert!(mix.has_replacement(960..1920));
+        assert_eq!(mix.synthesized_samples(silent.clone()), 0);
+        assert!(!mix.has_replacement(silent.clone()));
+        assert!(mix.replacement(silent.start).is_none());
+    }
+}
+
+#[test]
+fn a_selected_missing_packet_has_priority_over_later_skipped_records() {
+    let tone = tone_packet();
+    let s = padded_webm(&[
+        (0, tone, 0),
+        (20, &[0xfd], 0),
+        (30, &[0xfc], -10_000_000),
+        (35, &[0xfc, 0x7e], 0),
+        (55, tone, 0),
+    ]);
+    let mix = listen(&s, 3);
+    assert!(
+        mix.regions()
+            .iter()
+            .any(|r| r.frame == FrameId(3) && r.gap.samples == (1920..2400))
+    );
+    let s = enhanced(&[(0, tone), (20, &[0xfd]), (30, &[0xfc, 0x7e]), (60, tone)]);
+    let mix = listen(&s, 2);
+    assert_eq!(mix.regions().len(), 2);
+    assert!(mix.regions().iter().all(|r| r.frame == FrameId(2)));
+    assert_eq!(mix.regions()[1].gap.samples, 1920..2880);
 }
 
 #[test]

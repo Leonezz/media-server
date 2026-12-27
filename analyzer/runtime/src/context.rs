@@ -398,11 +398,7 @@ fn decode_window(
             }
             Err(err) => {
                 if let Some(log) = &mut replay {
-                    let prior = if last_gap.is_none() { last_length } else { 0 };
-                    log.record(
-                        stamp,
-                        Slot::skipped(stamp, selected, session, start_us, &pcm, prior),
-                    );
+                    log.record(stamp, Slot::Skipped);
                 }
                 last_gap = Some(stamp);
                 if failure.is_none() || stamp.id == selected {
