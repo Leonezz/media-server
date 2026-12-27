@@ -172,6 +172,13 @@ pub enum Av2RandomAccess {
 #[derive(Debug, Clone, Default)]
 pub struct Av2AssemblyPosition(Arc<()>);
 
+impl PartialEq for Av2AssemblyPosition {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Av2AssemblyPosition {}
+
 /// One fully delimited and structurally assembled temporal unit.
 #[derive(Debug, Clone)]
 pub struct Av2TemporalUnit {
@@ -189,9 +196,7 @@ impl Av2TemporalUnit {
     }
 
     pub fn follows(&self, position: &Av2AssemblyPosition) -> bool {
-        self.previous
-            .as_ref()
-            .is_some_and(|p| Arc::ptr_eq(&p.0, &position.0))
+        self.previous.as_ref() == Some(position)
     }
 
     pub fn obus(&self) -> &[Av2LocatedObu] {

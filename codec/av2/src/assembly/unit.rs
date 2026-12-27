@@ -8,18 +8,11 @@ use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     frame::{
         Av2ContinuationContext, Av2FrameContext, Av2FrameInfo, Av2ReferenceState, Av2TileGroup,
-        same_layer,
+        leading, same_layer,
     },
     obu::{Av2ObuHeader, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
 };
 use wire_codec::{ByteReader, WireInspectWith};
-
-fn leading(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::LeadingTileGroup | Kind::LeadingSef | Kind::LeadingTip
-    )
-}
 
 fn read_info(
     record: &Av2LocatedObu,

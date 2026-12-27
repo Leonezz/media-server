@@ -17,6 +17,8 @@ use wire_codec::{
 
 #[path = "assembly/access.rs"]
 mod access;
+#[path = "assembly/output.rs"]
+mod output;
 #[path = "assembly/streams.rs"]
 mod streams;
 #[path = "assembly/tools.rs"]
@@ -228,6 +230,17 @@ fn rejected(records: Vec<Av2Obu>, expected: Problem) {
     );
 }
 
+fn one_output<T: Copy>(
+    order: &mut Av2OutputOrder<T>,
+    unit: &Av2TemporalUnit,
+    producer: T,
+) -> Option<codec_av2::assembly::Av2ImplicitOutputs<T>> {
+    assert_eq!(unit.frames().len(), 1);
+    let mut outputs = order.observe_unit(unit, |_| producer)?;
+    assert_eq!(outputs.len(), 1);
+    outputs.pop()
+}
+
 #[test]
 fn svt_delayed_picture_needs_a_trigger_and_unbroken_history() {
     let units = assemble_fixture();
@@ -235,29 +248,39 @@ fn svt_delayed_picture_needs_a_trigger_and_unbroken_history() {
     let empty = |out: codec_av2::assembly::Av2ImplicitOutputs<usize>| {
         assert!(out.before.is_empty() && out.after.is_empty());
     };
-    empty(order.observe(&units[0], 0).unwrap());
-    empty(order.observe(&units[1], 1).unwrap());
-    let release = order.observe(&units[2], 2).unwrap();
+    empty(one_output(&mut order, &units[0], 0).unwrap());
+    empty(one_output(&mut order, &units[1], 1).unwrap());
+    let release = one_output(&mut order, &units[2], 2).unwrap();
     assert!(release.before.is_empty());
     assert_eq!(release.after, [1]);
-    empty(order.observe(&units[0], 3).unwrap());
-    empty(order.observe(&units[1], 4).unwrap());
+    empty(one_output(&mut order, &units[0], 3).unwrap());
+    empty(one_output(&mut order, &units[1], 4).unwrap());
     order.reset();
-    assert!(order.observe(&units[2], 5).is_none());
-    empty(order.observe(&units[0], 6).unwrap());
-    empty(order.observe(&units[1], 7).unwrap());
-    let restart = order.observe(&units[0], 8).unwrap();
-    assert_eq!(restart.before, [7]);
+    assert!(one_output(&mut order, &units[2], 5).is_none());
+    empty(one_output(&mut order, &units[0], 6).unwrap());
+    empty(one_output(&mut order, &units[1], 7).unwrap());
+    // Replaying a key from a different assembly cannot flush old pending output.
+    empty(one_output(&mut order, &units[0], 8).unwrap());
+    let mut assembler = Av2TemporalAssembler::default();
+    let first = assemble(&mut assembler, vec![td(), seq(), clk()]).unwrap();
+    let pending = assemble(&mut assembler, vec![td(), regular()]).unwrap();
+    let next_key = assemble(&mut assembler, vec![td(), seq(), clk()]).unwrap();
+    empty(one_output(&mut order, &first, 9).unwrap());
+    empty(one_output(&mut order, &pending, 10).unwrap());
+    let restart = one_output(&mut order, &next_key, 11).unwrap();
+    assert_eq!(restart.before, [10]);
     assert!(restart.after.is_empty());
 }
 
-fn ordered_picture(kind: Kind, output: Av2Output, hint: u8, slot: u8) -> Av2TemporalUnit {
+fn ordered_picture(
+    assembler: &mut Av2TemporalAssembler,
+    kind: Kind,
+    output: Av2Output,
+    hint: u8,
+    slot: u8,
+) -> Av2TemporalUnit {
     let body = picture_at(kind, 0, output, None, hint, slot);
-    assemble(
-        &mut Av2TemporalAssembler::default(),
-        vec![td(), seq(), body],
-    )
-    .unwrap()
+    assemble(assembler, vec![td(), seq(), body]).unwrap()
 }
 
 #[test]
@@ -265,10 +288,10 @@ fn implicit_output_stops_at_holes_and_releases_each_slot_once() {
     use Av2Output::{Immediate, Implicit};
     use Kind::{ClosedLoopKey, RegularTileGroup};
     let mut order = Av2OutputOrder::default();
+    let mut assembler = Av2TemporalAssembler::default();
     let mut step = |kind, output, hint, slot| {
-        order
-            .observe(&ordered_picture(kind, output, hint, slot), hint)
-            .unwrap()
+        let unit = ordered_picture(&mut assembler, kind, output, hint, slot);
+        one_output(&mut order, &unit, hint).unwrap()
     };
     step(ClosedLoopKey, Immediate, 0, 0);
     step(RegularTileGroup, Implicit, 3, 3);
@@ -289,33 +312,51 @@ fn implicit_output_stops_at_holes_and_releases_each_slot_once() {
 fn implicit_output_survives_mfh_selection_but_not_lost_order_history() {
     let units = assemble_fixture();
     let mut order = Av2OutputOrder::default();
-    order.observe(&units[0], 0).unwrap();
-    let pending = ordered_picture(Kind::RegularTileGroup, Av2Output::Implicit, 2, 2);
-    order.observe(&pending, 1).unwrap();
+    let mut assembler = Av2TemporalAssembler::default();
+    let key = assemble(&mut assembler, vec![td(), seq(), clk()]).unwrap();
+    one_output(&mut order, &key, 0).unwrap();
+    let pending = ordered_picture(
+        &mut assembler,
+        Kind::RegularTileGroup,
+        Av2Output::Implicit,
+        2,
+        2,
+    );
+    one_output(&mut order, &pending, 1).unwrap();
     let next = picture_at(Kind::RegularTileGroup, 1, Av2Output::Immediate, None, 1, 1);
-    let changed = assemble(
-        &mut Av2TemporalAssembler::default(),
-        vec![td(), seq(), mfh(64, 48), next],
-    )
-    .unwrap();
+    let changed = assemble(&mut assembler, vec![td(), seq(), mfh(64, 48), next]).unwrap();
     assert!(
         !units[0]
             .config()
             .unwrap()
             .same_decoder_config(changed.config().unwrap())
     );
-    assert_eq!(order.observe(&changed, 2).unwrap().after, [1]);
+    assert_eq!(one_output(&mut order, &changed, 2).unwrap().after, [1]);
 
     // Duplicate hints in the same output layer cannot prove two displays.
-    order.observe(&units[0], 3).unwrap();
-    order.observe(&pending, 4).unwrap();
-    let duplicate = ordered_picture(Kind::RegularTileGroup, Av2Output::Implicit, 2, 5);
-    assert!(order.observe(&duplicate, 5).is_none());
-    assert!(order.observe(&units[2], 6).is_none());
-    order.observe(&units[0], 7).unwrap();
-    order.observe(&units[1], 8).unwrap();
-    order.observe(&units[2], 9).unwrap();
-    assert!(order.observe(&units[2], 10).is_none());
+    let key = assemble(&mut assembler, vec![td(), seq(), clk()]).unwrap();
+    one_output(&mut order, &key, 3).unwrap();
+    let pending = ordered_picture(
+        &mut assembler,
+        Kind::RegularTileGroup,
+        Av2Output::Implicit,
+        2,
+        2,
+    );
+    one_output(&mut order, &pending, 4).unwrap();
+    let duplicate = ordered_picture(
+        &mut assembler,
+        Kind::RegularTileGroup,
+        Av2Output::Implicit,
+        2,
+        5,
+    );
+    assert!(one_output(&mut order, &duplicate, 5).is_none());
+    assert!(one_output(&mut order, &units[2], 6).is_none());
+    one_output(&mut order, &units[0], 7).unwrap();
+    one_output(&mut order, &units[1], 8).unwrap();
+    one_output(&mut order, &units[2], 9).unwrap();
+    assert!(one_output(&mut order, &units[2], 10).is_none());
 }
 
 #[test]
@@ -323,10 +364,10 @@ fn implicit_output_expands_wrapped_hints_and_flushes_before_overwrite() {
     use Av2Output::{Immediate, Implicit};
     use Kind::{ClosedLoopKey, RegularTileGroup};
     let mut order = Av2OutputOrder::default();
+    let mut assembler = Av2TemporalAssembler::default();
     let mut step = |kind, output, hint, slot| {
-        order
-            .observe(&ordered_picture(kind, output, hint, slot), hint)
-            .unwrap()
+        let unit = ordered_picture(&mut assembler, kind, output, hint, slot);
+        one_output(&mut order, &unit, hint).unwrap()
     };
     step(ClosedLoopKey, Immediate, 126, 0);
     step(RegularTileGroup, Implicit, 0, 3);
@@ -748,13 +789,17 @@ fn inherited_size_uses_only_live_slots_and_a_failure_forgets_the_map() {
 }
 
 fn enable_inter_flag(field: &str) -> Av2Obu {
+    set_inter_flag(field, true)
+}
+
+fn set_inter_flag(field: &str, enabled: bool) -> Av2Obu {
     let sequence = seq();
     let mut encoded = sequence.encode_to_vec().unwrap();
     let trace = Av2Obu::inspect_slice(&encoded);
     let node = trace.tree.nodes.iter().find(|n| n.name() == field).unwrap();
-    assert_eq!(node.value, SyntaxValue::Bool(false));
+    assert_eq!(node.value, SyntaxValue::Bool(!enabled));
     let bit = node.span.start.to_wire_bits() as usize;
-    encoded[bit / 8] |= 1 << (7 - bit % 8);
+    encoded[bit / 8] ^= 1 << (7 - bit % 8);
     Av2Obu::decode_exact(&encoded[..]).unwrap()
 }
 

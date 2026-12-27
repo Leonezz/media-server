@@ -1,212 +1,216 @@
-//! Syntax-only AV2 output ordering (§§5.18.2, 7.21.3–7.21.6 and 7.23).
-//! Only a decoded frame instruction can trigger output here. A physical EOF
-//! may be a cut recording, so it does not stand in for a decoder flush.
+//! AV2 §§5.18.2, 7.21 and 7.23. Only a committed instruction releases a
+//! picture here. A cut recording does not imply a decoder end-of-sequence flush.
 
-use super::{Av2FrameConfig, Av2Output, Av2TemporalUnit};
-use crate::obu::Av2ObuType;
+use super::{Av2AssemblyPosition, Av2CodedFrame, Av2Output, Av2TemporalUnit};
+use crate::{
+    frame::{Av2ReferenceState, leading},
+    obu::Av2ObuType as Kind,
+};
 
-// §5.18.2 get_disp_order_hint excludes the upper half of this domain.
-const DISPLAY_ORDER_HINT_BITS: u32 = 30;
-const HINT_LIMIT: u64 = 1 << (DISPLAY_ORDER_HINT_BITS - 1);
-
-/// Pictures released by a later instruction, around its own immediate output.
-/// Each identity comes from an earlier call to [`Av2OutputOrder::observe`].
+/// Implicit pictures released around one frame instruction. The current
+/// immediate output or show-existing display is supplied by the instruction
+/// itself. Even a hidden reconstruction can release an older picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Av2ImplicitOutputs<T> {
     pub before: Vec<T>,
     pub after: Vec<T>,
 }
 
-/// Tracks one complete single-layer coded sequence. No position is inferred
-/// from the container clock or from the number of pictures in a record.
+/// Tracks a single-layer sequence across committed temporal units. Only the
+/// order hints resolved by the frame parser participate in the output order.
 #[derive(Debug)]
 pub struct Av2OutputOrder<T> {
-    active: Option<Av2FrameConfig>,
-    slots: Vec<Option<Reference<T>>>,
-    last_output: Option<u64>,
+    position: Option<Av2AssemblyPosition>,
+    references: Av2ReferenceState,
+    // Sorted by display order. Each implicit picture appears once even if it
+    // occupies several slots, so this list is bounded by NumRefFrames.
+    pending: Vec<Pending<T>>,
+    last_output: Option<i32>,
+    open_limit: Option<i32>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Reference<T> {
-    hint: u64,
-    // An already displayed picture still participates in hint expansion.
-    pending: Option<T>,
+#[derive(Debug)]
+struct Pending<T> {
+    hint: i32,
+    slots: u16,
+    id: T,
 }
 
 impl<T> Default for Av2OutputOrder<T> {
     fn default() -> Self {
         Self {
-            active: None,
-            slots: Vec::new(),
+            position: None,
+            references: Av2ReferenceState::default(),
+            pending: Vec::new(),
             last_output: None,
+            open_limit: None,
         }
     }
 }
 
 impl<T> Av2OutputOrder<T> {
-    /// A gap invalidates both the pending outputs and the order-hint epoch.
+    /// Discard pending displays and the reference map without emitting output.
     pub fn reset(&mut self) {
-        self.active = None;
-        self.slots.clear();
-        self.last_output = None;
+        *self = Self::default();
     }
-}
 
-impl<T: Copy> Av2OutputOrder<T> {
-    /// Supply one identity for an assembled TU with one coded picture. A
-    /// missing result means no implicit display can be established. Explicit
-    /// immediate output remains available from the original frame header.
+    /// Observe a complete TU in decoding order. The closure supplies a producer
+    /// ID for a zero-based index into `unit.frames()`. Results have the same
+    /// length and order as that slice. The returned IDs are those of the
+    /// implicit reconstructions, including a possible current reconstruction
+    /// released during a multi-slot update (§7.23).
     ///
-    /// The supported interval starts with a closed-loop key and contains
-    /// regular single-layer frames refreshing at most one slot. Other frame
-    /// types, layer dependencies and ambiguous updates require a new key.
-    pub fn observe(&mut self, unit: &Av2TemporalUnit, id: T) -> Option<Av2ImplicitOutputs<T>> {
-        let result = self.advance(unit, id);
-        if result.is_none() {
+    /// A gap, unavailable dependency, conflicting order or unsupported layer
+    /// yields None and invalidates the whole inference. An independent CLK
+    /// starts a new interval without releasing stale pictures across a gap.
+    pub fn observe_unit(
+        &mut self,
+        unit: &Av2TemporalUnit,
+        mut id: impl FnMut(usize) -> T,
+    ) -> Option<Vec<Av2ImplicitOutputs<T>>> {
+        if !self.position.as_ref().is_some_and(|p| unit.follows(p)) {
             self.reset();
+            if unit.frames().first()?.header().obu_type != Kind::ClosedLoopKey {
+                return None;
+            }
         }
-        result
+        let mut result = Vec::with_capacity(unit.frames().len());
+        for (i, frame) in unit.frames().iter().enumerate() {
+            let Some(outputs) = self.advance(frame, i == 0, id(i)) else {
+                self.reset();
+                return None;
+            };
+            result.push(outputs);
+        }
+        if unit.frames().first()?.header().obu_type == Kind::OpenLoopKey {
+            // The sole output in this layer is last, including a possible
+            // regular output or SEF following a hidden OLK.
+            self.open_limit = unit.frames().last()?.info().display_order_hint();
+        }
+        self.position = Some(unit.position());
+        Some(result)
     }
 
-    fn advance(&mut self, unit: &Av2TemporalUnit, id: T) -> Option<Av2ImplicitOutputs<T>> {
-        let [frame] = unit.frames() else { return None };
+    fn advance(
+        &mut self,
+        frame: &Av2CodedFrame,
+        first: bool,
+        id: T,
+    ) -> Option<Av2ImplicitOutputs<T>> {
         let header = frame.header();
-        let config = frame.config();
-        let seq = config.syntax();
-        if header.xlayer_id() != 0 || seq.prefix.max_mlayer_id != 0 || seq.prefix.max_tlayer_id != 0
+        let kind = header.obu_type;
+        let seq = &frame.config().syntax().prefix;
+        let info = frame.info();
+        if header.xlayer_id() != 0
+            || seq.max_mlayer_id != 0
+            || seq.max_tlayer_id != 0
+            || info.missing_reference_history()
         {
             return None;
         }
+        let hint = info.display_order_hint()?;
+        let mut refresh = info.refresh_mask()?;
         let mut result = Av2ImplicitOutputs {
             before: Vec::new(),
             after: Vec::new(),
         };
-        if header.obu_type == Av2ObuType::ClosedLoopKey {
-            // startCVS flushes the preceding sequence before the current
-            // sequence header takes effect. A still has no order hint.
-            self.release_lower(HINT_LIMIT, &mut result.before);
-            self.reset();
-            if seq.prefix.single_picture_header_flag {
-                return Some(result);
-            }
-        }
-        let low = u64::from(frame.info().order_hint?);
-        let (hint, refresh) = match header.obu_type {
-            Av2ObuType::ClosedLoopKey => {
-                self.slots.resize(usize::from(seq.reference_slots()), None);
-                self.active = Some(config.clone());
-                // The key writes every slot but only the first is valid (§7.23).
-                (low, Some(0))
-            }
-            // Selecting another multi-frame header preserves the sequence (§7.3.8.7).
-            Av2ObuType::RegularTileGroup if self.active.as_ref()?.same_sequence(config) => {
-                let parameters = frame.info().parameters.as_ref()?;
-                let slot = match (parameters.frame_to_refresh, parameters.refresh_frame_flags) {
-                    (Some(index), None) => Some(usize::from(index)),
-                    (None, Some(0) | None) => None,
-                    (None, Some(mask)) if mask.is_power_of_two() => {
-                        Some(mask.trailing_zeros() as usize)
-                    }
-                    _ => return None,
-                };
-                let bits = seq.sequence_inter_config.order_hint_bits_minus_1? + 1;
-                let hint = self.expand(low, bits)?;
-                (hint, slot)
-            }
-            _ => return None,
-        };
-
-        if let Some(index) = refresh {
-            let previous = *self.slots.get(index)?;
-            if let Some(Reference {
-                hint,
-                pending: Some(_),
-            }) = previous
-            {
-                // Replacing an eligible slot triggers its output before the
-                // current picture has entered the reference map.
-                self.release_lower(hint, &mut result.before);
-                self.release_from(hint, &mut result.before);
-            }
-        }
-        // §7.3.6 requires strictly increasing output hints within this layer.
-        // An overwrite may itself have advanced the last output. Conflicts
-        // invalidate the entire deduction, including any releases above.
-        if hint >= HINT_LIMIT
-            || (!seq.prefix.monotonic_output_order_flag
-                && frame.output() != Av2Output::NotOutput
-                && (self.last_output.is_some_and(|last| hint <= last)
-                    || self
-                        .slots
-                        .iter()
-                        .flatten()
-                        .any(|r| r.pending.is_some() && r.hint == hint)))
+        if first && kind == Kind::ClosedLoopKey {
+            self.release_lower(i32::MAX, &mut result.before);
+            self.open_limit = None;
+            self.last_output = None;
+        } else if first
+            && !leading(kind)
+            && let Some(limit) = self.open_limit.take()
         {
+            // §7.21.5 flushes only frames preceding the OLK's output, before
+            // the obsolete pre-OLK and leading slots lose their validity.
+            self.release_lower(limit, &mut result.before);
+        }
+        if info.restricted_prediction_switch == Some(true) {
+            // §5.18.2 makes each eligible slot output before restricting its
+            // hint. In one layer this releases the whole ordered queue.
+            self.release_lower(i32::MAX, &mut result.before);
+            self.last_output = None;
+        }
+
+        let (available, stored) = self.references.output_transition(frame, first);
+        self.pending.retain_mut(|entry| {
+            entry.slots &= available;
+            entry.slots != 0
+        });
+        let mut insert = (frame.output() == Av2Output::Implicit).then_some(id);
+        while refresh != 0 {
+            let bit = 1 << refresh.trailing_zeros();
+            refresh &= !bit;
+            if let Some(old) = self.pending.iter().find(|p| p.slots & bit != 0) {
+                // §7.23 invokes output_frame_buffers(i) before writing slot i.
+                let target = old.hint;
+                self.release_lower(target + 1, &mut result.before);
+                self.release_successive(target, &mut result.before);
+            }
+            if stored & bit == 0 {
+                continue;
+            }
+            if let Some(id) = insert.take() {
+                self.check_hint(hint)?;
+                let at = self.pending.partition_point(|p| p.hint < hint);
+                self.pending.insert(
+                    at,
+                    Pending {
+                        hint,
+                        slots: bit,
+                        id,
+                    },
+                );
+            } else if frame.output() == Av2Output::Implicit
+                && let Some(entry) = self.pending.iter_mut().find(|p| p.hint == hint)
+            {
+                // A previous overwrite may already have released this picture.
+                entry.slots |= bit;
+            }
+        }
+        if insert.is_some() {
             return None;
         }
-        if let Some(index) = refresh {
-            self.slots[index] = match frame.output() {
-                Av2Output::Implicit => Some(Reference {
-                    hint,
-                    pending: Some(id),
-                }),
-                Av2Output::Immediate => Some(Reference {
-                    hint,
-                    pending: None,
-                }),
-                Av2Output::NotOutput => None,
-                Av2Output::ShowExisting => return None,
-            };
-        }
-        if frame.output() == Av2Output::Immediate {
+        if matches!(
+            frame.output(),
+            Av2Output::Immediate | Av2Output::ShowExisting
+        ) {
+            if !seq.monotonic_output_order_flag {
+                self.check_hint(hint)?;
+            }
+            // With an explicit SEF hint, this display does not consume the
+            // selected reference's independent implicit output (§7.21.4).
             self.release_lower(hint, &mut result.before);
             self.last_output = Some(hint);
-            self.release_from(hint.checked_add(1)?, &mut result.after);
+            self.release_successive(hint, &mut result.after);
         }
         Some(result)
     }
 
-    // get_disp_order_hint uses the greatest *showable* valid reference,
-    // not the last displayed picture. A half-range tie advances an epoch.
-    fn expand(&self, low: u64, bits: u8) -> Option<u64> {
-        let max = self
-            .slots
-            .iter()
-            .flatten()
-            .map(|r| r.hint)
-            .max()
-            .unwrap_or(0);
-        let period = 1u64 << bits;
-        match max.checked_sub(period / 2 + low) {
-            Some(delta) => low.checked_add((delta / period + 1).checked_mul(period)?),
-            None => Some(low),
+    // §7.3.6 requires strictly increasing hints in display order until a
+    // new coded sequence or a restricted switch starts another epoch.
+    fn check_hint(&self, hint: i32) -> Option<()> {
+        (hint >= 0
+            && self.last_output.is_none_or(|last| hint > last)
+            && !self.pending.iter().any(|p| p.hint == hint))
+        .then_some(())
+    }
+
+    fn release_lower(&mut self, limit: i32, output: &mut Vec<T>) {
+        while self.pending.first().is_some_and(|p| p.hint < limit) {
+            let next = self.pending.remove(0);
+            self.last_output = Some(next.hint);
+            output.push(next.id);
         }
     }
 
-    fn release_lower(&mut self, limit: u64, output: &mut Vec<T>) {
-        while let Some(reference) = self
-            .slots
-            .iter_mut()
-            .flatten()
-            .filter(|r| r.pending.is_some() && r.hint < limit)
-            .min_by_key(|r| r.hint)
-        {
-            output.extend(reference.pending.take());
-        }
-    }
-
-    fn release_from(&mut self, mut hint: u64, output: &mut Vec<T>) {
-        // Stop at the first hole. At most NumRefFrames slots can be released.
-        for _ in 0..self.slots.len() {
-            let start = output.len();
-            for reference in self.slots.iter_mut().flatten().filter(|r| r.hint == hint) {
-                output.extend(reference.pending.take());
-            }
-            if output.len() == start {
-                break;
-            }
-            self.last_output = Some(hint);
+    fn release_successive(&mut self, mut hint: i32, output: &mut Vec<T>) {
+        // All hints are restricted to the 29-bit positive display domain.
+        while self.pending.first().is_some_and(|p| p.hint == hint + 1) {
             hint += 1;
+            self.last_output = Some(hint);
+            output.push(self.pending.remove(0).id);
         }
     }
 }

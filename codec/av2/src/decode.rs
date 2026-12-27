@@ -1,5 +1,4 @@
-//! Software reconstruction of one independently delimited AV2 temporal unit
-//! at a time. Output is in *coding* order, including delayed pictures. No
+//! Software reconstruction of individual producers within a complete AV2 temporal unit. Output is in *coding* order, including delayed pictures. No
 //! picture receives a display event merely because a byte stream ended.
 
 #[cfg(feature = "decode")]
@@ -46,12 +45,23 @@ pub enum DecodeError {
 
 /// Check reconstruction limits without linking a pixel decoder. The caller
 /// must independently establish continuity from a valid restart point.
-pub fn check_frame(unit: &Av2TemporalUnit) -> Result<&Av2CodedFrame, DecodeError> {
-    let [frame] = unit.frames() else {
-        return Err(DecodeError::Unsupported(
-            "multiple frames per temporal unit",
-        ));
-    };
+pub fn check_unit(unit: &Av2TemporalUnit) -> Result<(), DecodeError> {
+    let first = unit
+        .frames()
+        .first()
+        .ok_or(DecodeError::InconsistentPicture)?;
+    for frame in unit.frames() {
+        if !first.config().same_sequence(frame.config()) {
+            return Err(DecodeError::Unsupported(
+                "multiple sequences within a temporal unit",
+            ));
+        }
+        check_frame(frame)?;
+    }
+    Ok(())
+}
+
+fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     let config = frame.config();
     let seq = config.syntax();
     let s = &seq.prefix;
@@ -106,7 +116,7 @@ pub fn check_frame(unit: &Av2TemporalUnit) -> Result<&Av2CodedFrame, DecodeError
     {
         return Err(DecodeError::Unsupported("wide order hint"));
     }
-    Ok(frame)
+    Ok(())
 }
 
 /// The reconstruction library accepts a single group. Reframe the validated
@@ -202,24 +212,41 @@ fn joined_tiles(unit: &Av2TemporalUnit, frame: &Av2CodedFrame) -> Result<Av2Obu,
 /// already resolved the selected parameter definitions, including their
 /// original source. The returned buffer has no bearing on source offsets.
 #[cfg(feature = "decode")]
-fn annex_b(unit: &Av2TemporalUnit, frame: &Av2CodedFrame) -> Result<Vec<u8>, DecodeError> {
+fn annex_b(
+    unit: &Av2TemporalUnit,
+    index: usize,
+    frame: &Av2CodedFrame,
+) -> Result<Vec<u8>, DecodeError> {
     let config = frame.config();
-    let mut obus = unit.obus().iter().map(|r| &r.obu);
+    // Only the first coded frame begins a new TU. Subsequent producers
+    // consume their own prefix and frame OBUs in decoding order (§7.3.6).
+    let start = match index.checked_sub(1) {
+        Some(prev) => unit.frames()[prev].obu_range().end,
+        None => usize::from(unit.has_explicit_delimiter()),
+    };
+    let obus = unit
+        .obus()
+        .get(start..frame.obu_range().end)
+        .ok_or(DecodeError::InconsistentPicture)?
+        .iter()
+        .map(|r| &r.obu);
     let delimiter;
-    let first = if unit.has_explicit_delimiter() {
-        obus.next().ok_or(DecodeError::InconsistentPicture)?
+    let first = if index != 0 {
+        None
+    } else if unit.has_explicit_delimiter() {
+        Some(&unit.obus()[0].obu)
     } else {
         delimiter = Av2Obu::try_new(
             Av2ObuHeader::new(Av2ObuType::TemporalDelimiter),
             Bytes::new(),
         )?;
-        &delimiter
+        Some(&delimiter)
     };
     // rav2d has one sequence slot. Feeding a declaration before activation
     // would clear the active references. Bind the selected MFH at its use,
     // even when its definition precedes the restart. CI is already resolved
     // by the codec and belongs to the display conversion.
-    let sequence = unit.is_closed_random_access().then(|| config.sequence());
+    let sequence = (index == 0 && unit.is_closed_random_access()).then(|| config.sequence());
     let joined = (frame.info().tile_groups.len() > 1)
         .then(|| joined_tiles(unit, frame))
         .transpose()?;
@@ -237,7 +264,8 @@ fn annex_b(unit: &Av2TemporalUnit, frame: &Av2CodedFrame) -> Result<Vec<u8>, Dec
         ))
         .then_some(o)
     });
-    let records = std::iter::once(first)
+    let records = first
+        .into_iter()
         .chain(sequence)
         .chain(config.multi_frame())
         .chain(obus);
@@ -356,7 +384,16 @@ impl Picture {
 pub struct Decoder {
     active: Option<Box<rav2d::Decoder>>,
     sequence: Option<Av2FrameConfig>,
-    last: Option<Av2AssemblyPosition>,
+    cursor: Option<Cursor>,
+}
+
+#[cfg(feature = "decode")]
+enum Cursor {
+    Complete(Av2AssemblyPosition),
+    Inside {
+        unit: Av2AssemblyPosition,
+        next: usize,
+    },
 }
 
 #[cfg(feature = "decode")]
@@ -365,19 +402,26 @@ impl Decoder {
         *self = Self::default();
     }
 
-    /// Return exactly one newly reconstructed producer, or no producer for
-    /// show-existing. The slot resolver associates that event with its source.
-    pub fn decode(&mut self, unit: &Av2TemporalUnit) -> Result<Option<Picture>, DecodeError> {
-        if self.last.as_ref().is_some_and(|last| !unit.follows(last))
-            || unit.is_closed_random_access()
-        {
-            self.reset();
-        }
-        let result = catch_unwind(AssertUnwindSafe(|| self.reconstruct(unit)))
+    /// Consume exactly one frame instruction in decoding order. Use the
+    /// index in `unit.frames()`. A show-existing instruction reuses a prior
+    /// reconstruction and returns None. An error invalidates all state.
+    pub fn decode_frame(
+        &mut self,
+        unit: &Av2TemporalUnit,
+        index: usize,
+    ) -> Result<Option<Picture>, DecodeError> {
+        let result = catch_unwind(AssertUnwindSafe(|| self.reconstruct(unit, index)))
             .unwrap_or(Err(DecodeError::BackendFailure));
         match result {
             Ok(pic) => {
-                self.last = Some(unit.position());
+                self.cursor = Some(if index + 1 == unit.frames().len() {
+                    Cursor::Complete(unit.position())
+                } else {
+                    Cursor::Inside {
+                        unit: unit.position(),
+                        next: index + 1,
+                    }
+                });
                 Ok(pic)
             }
             Err(error) => {
@@ -387,8 +431,30 @@ impl Decoder {
         }
     }
 
-    fn reconstruct(&mut self, unit: &Av2TemporalUnit) -> Result<Option<Picture>, DecodeError> {
-        let frame = check_frame(unit)?;
+    fn reconstruct(
+        &mut self,
+        unit: &Av2TemporalUnit,
+        index: usize,
+    ) -> Result<Option<Picture>, DecodeError> {
+        let frame = unit
+            .frames()
+            .get(index)
+            .ok_or(DecodeError::InconsistentPicture)?;
+        match (&self.cursor, index) {
+            (_, 0) if unit.is_closed_random_access() => self.reset(),
+            (Some(Cursor::Complete(last)), 0) if unit.follows(last) => {}
+            (
+                Some(Cursor::Inside {
+                    unit: current,
+                    next,
+                }),
+                i,
+            ) if *next == i && current == &unit.position() => {}
+            _ => return Err(DecodeError::MissingReference),
+        }
+        if index == 0 {
+            check_unit(unit)?;
+        }
         if self.active.is_none() {
             if !unit.is_closed_random_access() {
                 return Err(DecodeError::MissingReference);
@@ -420,7 +486,7 @@ impl Decoder {
             // does not reconstruct or refresh reference samples.
             return Ok(None);
         }
-        let data = annex_b(unit, frame)?;
+        let data = annex_b(unit, index, frame)?;
         let decoder = self.active.as_mut().ok_or(DecodeError::MissingReference)?;
         decoder.send_data(Some(Data::wrap(data)))?;
         let picture = decoder.get_picture()?;

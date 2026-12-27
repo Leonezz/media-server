@@ -503,7 +503,7 @@ fn a_single_picture_key_flushes_previous_pictures_without_an_order_hint() {
             offset += size;
         }
         let unit = assembler.finish().unwrap().unwrap();
-        let releases = order.observe(&unit, id).unwrap();
+        let releases = order.observe_unit(&unit, |_| id).unwrap().pop().unwrap();
         assert!(releases.before.is_empty() && releases.after.is_empty());
     }
     // Single-picture CLK with cur_mfh_id = 0, seq_header_id = 15 and
@@ -526,7 +526,7 @@ fn a_single_picture_key_flushes_previous_pictures_without_an_order_hint() {
     let key = assembler.finish().unwrap().unwrap();
     assert_eq!(key.frames()[0].info().order_hint, None);
     assert_eq!(key.frames()[0].output(), Av2Output::Immediate);
-    let result = order.observe(&key, 2).unwrap();
+    let result = order.observe_unit(&key, |_| 2).unwrap().pop().unwrap();
     assert_eq!(result.before, [1]);
     assert!(result.after.is_empty());
 }

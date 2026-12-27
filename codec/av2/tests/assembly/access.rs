@@ -57,7 +57,7 @@ fn reference_sources_keep_real_slot_order_and_report_gaps() {
     );
 }
 
-fn show_slot(slot: u8, hint: u8) -> Av2Obu {
+pub(super) fn show_slot(slot: u8, hint: u8) -> Av2Obu {
     let mut bits = MsbBitWriter::new();
     bits.write_bits(2, 0b11).unwrap(); // MFH and sequence zero
     bits.write_bits(3, slot.into()).unwrap();
@@ -147,13 +147,17 @@ fn indexed_snapshots_are_immutable_across_checkpoints_and_restart() {
 }
 
 fn open_key() -> Av2Obu {
+    open_key_at(0)
+}
+
+pub(super) fn open_key_at(hint: u8) -> Av2Obu {
     let mut bits = MsbBitWriter::new();
     bits.write_bits(3, 0b111).unwrap(); // first group, MFH 0, sequence 0
     bits.write_bits(3, 0).unwrap(); // no long-term ID
     bits.write_bits(3, 0).unwrap(); // no long-term dependencies
     bits.write_bit(true); // implicit output
     bits.write_bit(false); // no size override
-    bits.write_bits(7, 0).unwrap();
+    bits.write_bits(7, hint.into()).unwrap();
     bits.write_bits(3, 0).unwrap(); // refresh slot 0
     bits.write_bits(3, 0).unwrap(); // screen content, intra BC, disable CDF
     intra_tools(&mut bits);

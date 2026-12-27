@@ -33,6 +33,7 @@ pub use quantization::{
     Av2DeltaQ, Av2MatrixLevels, Av2Quantization, Av2SegmentQuantization, Av2SegmentSource,
     Av2Segmentation,
 };
+pub(crate) use references::leading;
 pub use references::{Av2FrameSources, Av2ReferenceSources};
 pub use restoration::{
     Av2Restoration, Av2RestorationPlane, Av2RestorationType, Av2WienerClass, Av2WienerMatch,

@@ -63,7 +63,8 @@ fn decode(units: &[Av2TemporalUnit]) -> Vec<Picture> {
     let mut decoder = Decoder::default();
     units
         .iter()
-        .filter_map(|u| decoder.decode(u).unwrap())
+        .flat_map(|u| (0..u.frames().len()).map(move |i| (u, i)))
+        .filter_map(|(u, i)| decoder.decode_frame(u, i).unwrap())
         .collect()
 }
 
@@ -135,8 +136,8 @@ fn show_existing_with_a_new_order_hint_does_not_reconstruct_twice() {
     assert_eq!(stream.len(), 2);
     assert_eq!(stream[1].frames()[0].info().sef_order_hint, Some(1));
     let mut decoder = Decoder::default();
-    assert!(decoder.decode(&stream[0]).unwrap().is_some());
-    assert!(decoder.decode(&stream[1]).unwrap().is_none());
+    assert!(decoder.decode_frame(&stream[0], 0).unwrap().is_some());
+    assert!(decoder.decode_frame(&stream[1], 0).unwrap().is_none());
 }
 
 #[test]
@@ -177,26 +178,26 @@ fn skipped_or_independently_reassembled_units_cannot_reuse_decoder_state() {
     let a = assemble(IVF, &[(44, 286), (298, 551)]);
     let b = assemble(IVF, &[(44, 286), (298, 551)]);
     let mut d = Decoder::default();
-    d.decode(&a[0]).unwrap();
+    d.decode_frame(&a[0], 0).unwrap();
     assert!(matches!(
-        d.decode(&a[2]),
+        d.decode_frame(&a[2], 0),
         Err(DecodeError::MissingReference)
     ));
     assert!(matches!(
-        d.decode(&a[1]),
+        d.decode_frame(&a[1], 0),
         Err(DecodeError::MissingReference)
     ));
-    d.decode(&a[0]).unwrap();
+    d.decode_frame(&a[0], 0).unwrap();
     assert!(matches!(
-        d.decode(&b[1]),
+        d.decode_frame(&b[1], 0),
         Err(DecodeError::MissingReference)
     ));
     for unit in &b {
-        d.decode(unit).unwrap();
+        d.decode_frame(unit, 0).unwrap();
     }
     d.reset();
     assert!(matches!(
-        d.decode(&b[1]),
+        d.decode_frame(&b[1], 0),
         Err(DecodeError::MissingReference)
     ));
 }
@@ -302,4 +303,51 @@ fn avm_two_tile_columns_reconstruct_both_sides_of_the_boundary() {
         pixel_hash(&pictures),
         "95639e0b8e97e1d5fcb31706907b806ed980acd0a429aa0e67662f444d0c78e9"
     );
+}
+
+// AVM v1.0.0, keyframe filtering with overlay. The same synthetic YUV
+// source as reordered.ivf. avmdec outputs twelve images from thirteen
+// reconstructions. A hidden key and its overlay both have order hint zero.
+#[test]
+fn multiple_producers_in_one_temporal_unit_have_distinct_decoder_positions() {
+    let bytes = include_bytes!("data/avm-overlay.ivf");
+    let ranges = &[
+        (44, 343),
+        (355, 604),
+        (616, 631),
+        (643, 689),
+        (701, 765),
+        (777, 806),
+        (818, 860),
+        (872, 905),
+    ];
+    let units = assemble(bytes, ranges);
+    assert_eq!(units[0].frames().len(), 2);
+    assert_eq!(
+        units[0].frames()[0].output(),
+        codec_av2::assembly::Av2Output::NotOutput
+    );
+    let mut pictures = decode(&units);
+    assert_eq!(pictures.len(), 13);
+    pictures.remove(0);
+    pictures.sort_by_key(Picture::order_hint);
+    assert_eq!(
+        pixel_hash(&pictures),
+        "056c227d3ed206aee6650bb809bfbe5600db822d62e24e34247b9411a54226d0"
+    );
+    let mut d = Decoder::default();
+    let other = assemble(bytes, ranges);
+    for (u, i) in [(&units[1], 0), (&other[0], 1)] {
+        d.decode_frame(&units[0], 0).unwrap();
+        assert!(matches!(
+            d.decode_frame(u, i),
+            Err(DecodeError::MissingReference)
+        ));
+        assert!(matches!(
+            d.decode_frame(&units[0], 1),
+            Err(DecodeError::MissingReference)
+        ));
+    }
+    d.decode_frame(&units[0], 0).unwrap();
+    assert!(d.decode_frame(&units[0].clone(), 1).unwrap().is_some());
 }

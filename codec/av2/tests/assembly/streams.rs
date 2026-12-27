@@ -359,6 +359,13 @@ fn reordered_svt_frames_preserve_qindex_width_display_hints_and_all_seven_slots(
         include_bytes!("../data/reordered-ten-bit.ivf"),
         &[(44, 969), (981, 4780), (4792, 6118)],
     );
+    assert_eq!(
+        output::displayed_offsets(&eight),
+        [
+            68, 2295, 1420, 3329, 480, 5439, 4359, 6282, 466, 8207, 7220, 9306
+        ]
+    );
+    assert_eq!(output::displayed_offsets(&ten), [68, 3435, 2165, 4794, 983]);
     for (units, hints, q_width, last_slots) in [
         (
             &eight,

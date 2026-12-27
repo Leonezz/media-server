@@ -108,7 +108,7 @@ fn slot_mask(seq: &Av2SequenceHeader) -> u16 {
     ((1u32 << seq.reference_slots()) - 1) as u16
 }
 
-fn leading(kind: Kind) -> bool {
+pub(crate) fn leading(kind: Kind) -> bool {
     matches!(
         kind,
         Kind::LeadingTileGroup | Kind::LeadingTip | Kind::LeadingSef
@@ -187,6 +187,24 @@ impl Av2ReferenceState {
     pub fn observe(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) {
         self.prepare_frame(frame, first_picture_in_tu);
         self.commit_frame(frame, first_picture_in_tu);
+    }
+
+    /// Valid, unrestricted slots just before §7.23, then the slots actually
+    /// populated by the new reconstruction. The output process must release
+    /// overwritten pictures in slot order, including multi-slot refreshes.
+    pub(crate) fn output_transition(
+        &mut self,
+        frame: &Av2CodedFrame,
+        first_picture_in_tu: bool,
+    ) -> (u16, u16) {
+        self.prepare_frame(frame, first_picture_in_tu);
+        let mut eligible = 0;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.is_some_and(|p| p.order_hint != RESTRICTED_OH) {
+                eligible |= 1 << i;
+            }
+        }
+        (eligible, self.commit_frame(frame, first_picture_in_tu))
     }
 
     fn prepare_frame(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) {
