@@ -1,8 +1,8 @@
 //! Enhanced AC-3 audio-frame syntax (Annex E.1.2.3). Unlike AC-3, the
 //! coupling and exponent strategies for all blocks precede the first block.
-use wire_codec::{BitCursor, WireSchema};
+use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
-use super::{enhanced::unsupported_if_set, spectrum::strategy, spx::Attenuation};
+use super::{Span, enhanced::unsupported_if_set, remaining, spectrum::strategy, spx::Attenuation};
 use crate::{Ac3Error, Eac3Feature, Eac3StreamType, EnhancedBitStreamInfo, config::checked};
 
 #[derive(WireSchema)]
@@ -210,7 +210,15 @@ pub(super) struct BlockPlan {
     pub lfe: u8,
 }
 
+#[derive(Default)]
+pub(super) struct HybridPlan {
+    pub coupling: Option<Span>,
+    // Coded order, including the optional LFE slot last.
+    pub channels: [Option<Span>; 6],
+}
+
 pub(super) struct FramePlan {
+    pub hybrid: HybridPlan,
     pub blocks: Vec<BlockPlan>,
     pub switches: bool,
     pub dither: bool,
@@ -262,9 +270,11 @@ impl FramePlan {
                 b.scope_indexed(f.converter, ch as u32, |b| b.u8_bits(f.convexpstr, 5))?;
             }
         }
-        if aht {
-            read_aht(b, &blocks, nf, info.lfeon)?;
-        }
+        let hybrid = if aht {
+            read_aht(b, &blocks, nf, info.lfeon)?
+        } else {
+            HybridPlan::default()
+        };
         let snr = match strategy {
             0 => Snr::Frame {
                 coarse: b.u8_bits(f.frmcsnroffst, 6)?,
@@ -295,6 +305,7 @@ impl FramePlan {
             }
         }
         Ok(Self {
+            hybrid,
             blocks,
             switches,
             dither,
@@ -361,28 +372,51 @@ fn read_strategies(
     Ok(())
 }
 
+// E.2.4.2 counts exponent regions. In coupling, a strategy update
+// starts another region even when it reuses the previous exponents.
 fn read_aht(
     b: &mut impl BitCursor,
     blocks: &[BlockPlan],
     nf: usize,
     lfe: bool,
-) -> Result<(), Ac3Error> {
+) -> Result<HybridPlan, Ac3Error> {
+    fn selection(b: &mut impl BitCursor, field: FieldSpec) -> Result<Option<Span>, Ac3Error> {
+        let before = remaining(b);
+        Ok(b.bit(field)?.then(|| Span {
+            before,
+            after: remaining(b),
+        }))
+    }
     let f = Syntax::F;
-    let tool = Eac3Feature::AdaptiveHybridTransform;
-    if blocks.iter().all(|p| p.coupled) && blocks[1..].iter().all(|p| p.coupling_exponents == 0) {
-        unsupported_if_set(b, f.cplahtinu, tool)?;
+    let mut plan = HybridPlan::default();
+    let subsequent = &blocks[1..];
+    if blocks[0].coupled
+        && subsequent
+            .iter()
+            .all(|p| !p.update_coupling && p.coupling_exponents == 0)
+    {
+        plan.coupling = selection(b, f.cplahtinu)?;
     }
     for ch in 0..nf {
-        if blocks[1..].iter().all(|p| p.exponents[ch] == 0) {
-            b.scope_indexed(f.aht, ch as u32, |b| {
-                unsupported_if_set(b, f.chahtinu, tool)
-            })?;
+        if subsequent.iter().all(|p| p.exponents[ch] == 0) {
+            plan.channels[ch] = b.scope_indexed(f.aht, ch as u32, |b| selection(b, f.chahtinu))?;
         }
     }
-    if lfe && blocks[1..].iter().all(|p| p.lfe == 0) {
-        unsupported_if_set(b, f.lfeahtinu, tool)?;
+    if lfe && subsequent.iter().all(|p| p.lfe == 0) {
+        plan.channels[nf] = selection(b, f.lfeahtinu)?;
     }
-    Ok(())
+    if plan.coupling.is_none() && plan.channels.iter().all(Option::is_none) {
+        // E.2.4.1: ahte asserts that at least one channel uses AHT.
+        return Err(b.field_error(
+            f.ahte,
+            Ac3Error::InvalidField {
+                field: f.ahte.descriptor().name,
+                value: 1,
+                max: 0,
+            },
+        ));
+    }
+    Ok(plan)
 }
 
 // Table E.1.9. The six entries are the ordinary D15, D25, D45 or

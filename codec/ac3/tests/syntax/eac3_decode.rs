@@ -7,6 +7,9 @@ use wire_codec::{BitWrite, SyntaxValue, WireDecode};
 
 use super::{ENHANCED, coverage, field};
 
+#[path = "eac3_aht.rs"]
+mod hybrid;
+
 #[path = "eac3_program.rs"]
 mod program;
 
@@ -819,12 +822,12 @@ fn independent_and_converted_use_actual_block_count_and_all_snr_modes() {
     }
 }
 
-fn aht_frame() -> Vec<u8> {
+fn transient_frame() -> Vec<u8> {
     super::metadata_frame(0, 0, 3, 1, |b| {
         b.write_bits(3, 0).unwrap();
-        b.write_bits(2, 1).unwrap();
-        b.write_bits(20, 0).unwrap();
-        b.write_bit(true);
+        b.write_bits(5, 1).unwrap(); // no AHT, frame SNR, transient processing
+        b.write_bits(27, 0).unwrap(); // flags, exponent strategies, SNR
+        b.write_bit(true); // chintransproc
     })
 }
 
@@ -857,18 +860,14 @@ fn unsupported_tools_and_reserved_strategies_have_distinct_failures() {
         assert!(matches!(result,Err(Ac3Error::UnsupportedEac3(v)) if v==feature));
     }
 
-    // AHT is actually selected in the first (and only) full-band channel.
-    let aht = aht_frame();
-    let r = Decoder::new().inspect_eac3(Bytes::from(aht));
+    let r = Decoder::new().inspect_eac3(Bytes::from(transient_frame()));
     assert!(matches!(
         r.parsed,
-        Err(Ac3Error::UnsupportedEac3(
-            Eac3Feature::AdaptiveHybridTransform
-        ))
+        Err(Ac3Error::UnsupportedEac3(Eac3Feature::TransientProcessing))
     ));
     assert_eq!(
         r.tree
-            .find_by_path("body.bits.audfrm.aht[0].chahtinu")
+            .find_by_path("body.bits.audfrm.transient[0].chintransproc")
             .unwrap()
             .status,
         NodeStatus::Invalid

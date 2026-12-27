@@ -1,6 +1,8 @@
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
-use super::{SpectrumInfo, block::invalid, coupling::Coupling, remaining, spx::Extension};
+use super::{
+    Span, SpectrumInfo, aht::Hybrid, block::invalid, coupling::Coupling, remaining, spx::Extension,
+};
 use crate::Ac3Error;
 
 /// AC-3 audio block spectral exponent strategies, channel bandwidth codes, differential exponent groups, gain ranges, and quantized mantissas.
@@ -133,13 +135,15 @@ pub(super) struct Spectrum {
     pub delta: [i16; 50],
     pub exponents: [u8; 256],
     pub bap: [u8; 256],
+    pub hybrid: Option<Hybrid>,
     pub coefficients: [f32; 256],
     mantissa_bits: usize,
 }
 
 impl Spectrum {
-    pub fn new() -> Self {
+    pub fn new(selection: Option<Span>) -> Self {
         Self {
+            hybrid: selection.map(Hybrid::Selected),
             start: 0,
             end: 0,
             strategy: 0,
@@ -157,7 +161,7 @@ impl Spectrum {
         }
     }
 
-    pub fn info(&self) -> SpectrumInfo {
+    pub fn info(&self, frame_end: usize) -> SpectrumInfo {
         SpectrumInfo {
             start_bin: self.start as u16,
             end_bin: self.end as u16,
@@ -166,7 +170,11 @@ impl Spectrum {
             bit_allocation: self.bap[self.start..self.end].to_vec(),
             mantissa_bits: self.mantissa_bits,
             snr_offset: self.snr_offset,
-            fast_gain_code: self.fast_gain_code,
+            fast_gain_code: self
+                .hybrid
+                .as_ref()
+                .map_or(self.fast_gain_code, Hybrid::fast_gain_code),
+            adaptive_hybrid: self.hybrid.as_ref().map(|h| h.info(frame_end)),
         }
     }
 
@@ -350,6 +358,11 @@ impl Dither {
         self.draw() * (3_f32.sqrt() / 2147483648.)
     }
 
+    /// Uniform mantissa in the transform domain, before the six-point IDCT.
+    pub fn hybrid(&mut self) -> f32 {
+        self.draw() * (0.5 / 2147483648.)
+    }
+
     pub fn value(&mut self, exponent: u8) -> f32 {
         let sample = self.draw() * (std::f32::consts::FRAC_1_SQRT_2 / 2147483648.);
         sample / (1u32 << exponent) as f32
@@ -388,6 +401,11 @@ impl Mantissas {
     ) -> Result<(), Ac3Error> {
         let initial = remaining(b);
         spectrum.coefficients.fill(0.);
+        if spectrum.hybrid.is_some() {
+            Hybrid::reconstruct(b, block, spectrum, noise)?;
+            spectrum.mantissa_bits = initial - remaining(b);
+            return Ok(());
+        }
         for bin in spectrum.start..spectrum.end {
             let bap = spectrum.bap[bin];
             let exponent = spectrum.exponents[bin];

@@ -1,7 +1,7 @@
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
 use super::{
-    BlockInfo, Channel, ChannelInfo, Decoder, Window,
+    BlockInfo, BlockOrigin, Channel, ChannelInfo, Decoder, Window,
     allocation::Allocation,
     coded_order,
     coupling::Coupling,
@@ -157,7 +157,10 @@ impl Blocks {
             .enumerate()
             .collect();
         order.sort_unstable_by_key(|&(_, channel)| channel);
-        let channels = (0..order.len()).map(|_| Spectrum::new()).collect();
+        let channels = (0..order.len())
+            .map(|ch| Spectrum::new(plan.as_ref().and_then(|p| p.hybrid.channels[ch])))
+            .collect();
+        let coupling = Coupling::new(plan.as_ref().and_then(|p| p.hybrid.coupling));
         let full_band = order.len() - usize::from(config.lfeon);
         Self {
             config,
@@ -165,7 +168,7 @@ impl Blocks {
             order,
             channels,
             full_band,
-            coupling: Coupling::new(),
+            coupling,
             extension: Extension::default(),
             dynamic_range: [None; 2],
             rematrix: [false; 4],
@@ -285,7 +288,7 @@ impl Blocks {
         }
         if self.coupling.active {
             self.coupling
-                .expand(&mut self.channels[..self.full_band], &mut self.noise);
+                .expand(block, &mut self.channels[..self.full_band], &mut self.noise);
         }
         if stereo {
             self.undo_rematrix();
@@ -329,19 +332,56 @@ impl Blocks {
         }
     }
 
+    pub(super) fn origin(&self, coded: std::ops::Range<usize>, frame_end: usize) -> BlockOrigin {
+        let mut dependencies = Vec::new();
+        if self.coupling.spectrum.hybrid.is_some()
+            || self.channels.iter().any(|s| s.hybrid.is_some())
+        {
+            let rematrix = self.rematrix_ranges().iter().any(|range| !range.is_empty());
+            for &(ch, _) in &self.order {
+                let mut extra = Vec::new();
+                // The current coded block already owns its in-band payload.
+                // Later blocks also depend on the first block's vector data.
+                let mut include = |spectrum: &Spectrum| {
+                    if let Some(hybrid) = &spectrum.hybrid {
+                        extra.extend(
+                            hybrid
+                                .sources(frame_end)
+                                .into_iter()
+                                .filter(|bits| bits.end <= coded.start),
+                        );
+                    }
+                };
+                include(&self.channels[ch]);
+                if ch < 2 && rematrix {
+                    include(&self.channels[1 - ch]);
+                }
+                if self.coupling.includes(ch) {
+                    include(&self.coupling.spectrum);
+                }
+                extra.sort_unstable_by_key(|range| range.start);
+                dependencies.push(extra);
+            }
+        }
+        BlockOrigin {
+            coded,
+            dependencies,
+        }
+    }
+
     // Allocate the spectrum and window snapshots together, after parsing
     // all coded data. Synthesis then fills the two terms in output order.
     pub(super) fn info(
         &self,
-        start_bit: usize,
-        end_bit: usize,
-        previous: Option<std::ops::Range<usize>>,
+        current: &BlockOrigin,
+        previous: Option<&BlockOrigin>,
         frame_end: usize,
     ) -> BlockInfo {
         let channels = self
             .order
             .iter()
-            .map(|&(ch, channel)| {
+            .enumerate()
+            .map(|(slot, &(ch, channel))| {
                 let spectrum = &self.channels[ch];
                 ChannelInfo {
                     channel,
@@ -354,7 +394,7 @@ impl Blocks {
                     dither: spectrum.dither,
                     coupled: self.coupling.includes(ch),
                     gain_range: spectrum.gain_range,
-                    spectrum: spectrum.info(),
+                    spectrum: spectrum.info(frame_end),
                     spectral_extension: self.plan.as_ref().and_then(|plan| {
                         self.extension.info(
                             ch,
@@ -365,17 +405,21 @@ impl Blocks {
                     window: Window {
                         current: Box::new([0.; 256]),
                         previous: Box::new([0.; 256]),
+                        current_dependencies: current.for_slot(slot),
+                        previous_dependencies: previous
+                            .map(|p| p.for_slot(slot))
+                            .unwrap_or_default(),
                     },
                 }
             })
             .collect();
         BlockInfo {
-            start_bit,
-            end_bit,
-            previous,
+            start_bit: current.coded.start,
+            end_bit: current.coded.end,
+            previous: previous.map(|p| p.coded.clone()),
             dynamic_range: self.dynamic_range,
             rematrix: self.rematrix_ranges().map(|bins| !bins.is_empty()),
-            coupling: self.coupling.info(),
+            coupling: self.coupling.info(frame_end),
             channels,
         }
     }
@@ -421,7 +465,7 @@ fn coding_follows_the_slot_through_dependent_speaker_reordering() {
         chanmap: Some(crate::Eac3ChannelMap::try_new(0x0201, 3).unwrap()),
     };
     let blocks = Blocks::new(config, 1, None);
-    let info = blocks.info(0, 1, None, 1);
+    let info = blocks.info(&blocks.origin(0..1, 1), None, 1);
     assert_eq!(
         info.channels
             .iter()
@@ -453,7 +497,10 @@ fn reused_rematrix_flags_exclude_bands_above_the_current_coupling_boundary() {
     for (end, active) in [(first, false), (first + 1, true)] {
         blocks.channels[1].end = end;
         blocks.undo_rematrix();
-        assert_eq!(blocks.info(0, 1, None, 1).rematrix[3], active);
+        assert_eq!(
+            blocks.info(&blocks.origin(0..1, 1), None, 1).rematrix[3],
+            active
+        );
         assert_eq!(
             blocks.channels[0].coefficients[first],
             if active { 3. } else { 2. }
