@@ -329,12 +329,18 @@ configuration. A citation alone says nothing about which checks ran.
   derives signed picture order counts, binds each slice's short- and long-term
   L0/L1 entries and maintains the decoded picture buffer (DPB). Its reorder
   and latency limits govern display events. HRD timing and PTS remain separate.
+  A change of operating point can hand pending pictures to the next sequence.
+  The first picture unit decides whether to release or discard them. Layer
+  and reference state start afresh. A gap or a failed assembly cancels the handoff.
   An end-of-bitstream NAL drains pending output. An end-of-sequence NAL or a
   physical file boundary alone leaves unproved displays pending.
 - **VVC containers and capture.** MP4 and Matroska retain opaque VVC samples,
   timing and configuration bytes. The project lacks the ISO/IEC 14496-15:2024
   text needed to implement the MP4 binding. The [MPEG-TS reader](inputs/src/ingest/mpegts/vvc.rs)
   links a picture to individual PES and TS packet fragments across PES boundaries.
+  For a temporal subset on a separate PID, the logical track uses the base PID.
+  Each record retains the physical PID and the effective configuration generation.
+  A continuity failure on a subset invalidates the affected reconstruction chain.
   For RTSP, the RFC 9328 receiver restores decoding order within the negotiated
   DON and byte limits. [Demuxed video](inputs/src/video/demuxed.rs) associates
   the access unit with its contributing RTP packets. NAL offsets belong to the
@@ -373,6 +379,13 @@ configuration. A citation alone says nothing about which checks ran.
   The first video sample and a transition to a different declaration must
   both be closed random access points. An in-band update within a declaration
   is checked against the same entry's limits.
+  A continuous description change can release earlier implicit displays while
+  starting new reference history. A skipped sample prevents that release.
+  Oversized samples retain their inspected syntax with a diagnostic.
+  For a single clear AV2 track, the CLI's `extract --av2-annex-b` target uses
+  the [adapter extractor](../adapters/mp4/src/demux/annex_b.rs) to reconstruct
+  a length-prefixed OBU stream. Planning processes the entire range before
+  creating a destination. A required visual group or a gap can rule out export.
   For length-prefixed OBUs, advance past a terminated zero length by its exact
   encoded width. On an incomplete length or payload keep the remaining bytes
   in that record. Beyond `Av2ObuStream::MAX_OBUS`, inspection and indexing
@@ -943,10 +956,10 @@ approximate. Never feed display-mapped RGB into sample or filter analysis.
 
 **Native VVC and AV2 reconstruction.** The [software providers](decode/src/elementary.rs)
 replay the selected producer in coding order. The desktop build and the CLI's
-`deep-analysis` feature install both providers. `VideoProbes::PreviewOnly`
-allows frames, native samples and histograms. Neither provider supplies
-block maps, motion traces or measured reference use. The VVC candidate lists
-come from the index and remain available without a pixel decoder.
+`deep-analysis` feature install both providers. Both expose frames, native
+samples and histograms. VVC candidate lists come from the index and remain
+available without a pixel decoder. Neither provider implements pixel-level
+prediction traces or measured reference usage.
 
 - [VVC](../codec/vvc/src/decode.rs) replays from a verified IDR, CRA or GDR.
   Suffix APS dependencies can move the replay point into an earlier access
@@ -954,12 +967,21 @@ come from the index and remain available without a pixel decoder.
   suppressed reconstructions. During this interval, missing short-term
   reference pictures generated under H.266 §8.3.4 use neutral sample planes.
   Generated long-term, inter-layer or resampled references, mixed NAL types
-  and missing active references prevent reconstruction. Match the decoded POC, crop
+  and missing active references prevent reconstruction. The decoder also
+  checks reference geometry and can translate a coded reference for supported
+  equal-scale window changes. Match the decoded POC, crop
   and plane layout to the indexed producer. Decoded picture hash SEI checks
   use the uncropped component planes and belong to that producer.
+  [Coding unit capture](decode/src/elementary/vvc_blocks.rs) maps luma leaves
+  to the visible crop, with a 32 MiB budget per retained picture. Translational
+  units expose each selected reference slot and the spatial vector before
+  DMVR in sixteenths of a luma sample. Geometric and subblock models remain
+  distinct. An unavailable block map leaves decoded pixels accessible.
 - [AV2](../codec/av2/src/decode.rs) requires continuity from a closed-loop key
   and accepts 8- or 10-bit monochrome or 4:2:0 in X0/M0. Ordinary temporal
-  layers use the verified references and global motion parameters. The decoder
+  layers use the verified references and global motion parameters. Switch
+  and RAS pictures require a backend representation that preserves reference
+  distances and the active prediction and restoration tools. The decoder
   joins complete tile groups without changing the source index. Picture
   selection returns the reconstruction before film grain synthesis. Display
   selection applies the model and seed of the actual display instruction
@@ -969,7 +991,7 @@ come from the index and remain available without a pixel decoder.
   A redisplay has its own verdict. A passing whole-frame declaration cannot
   mask a failing plane or establish a separate result for each component.
   Both modes reject selected custom quantization matrices, BRU tile activation,
-  unsupported multi-frame overrides and wide order hints.
+  unsupported multi-frame overrides and prediction distances above 127.
   The [selection tests](cli/tests/probe/video.rs) cover delayed and repeated
   presentations, including two displays triggered by one IVF record.
 
