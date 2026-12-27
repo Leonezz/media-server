@@ -94,47 +94,97 @@ function observeMedia(page, base) {
   }
 }
 
-const launchBrowser = () => chromium.launch({
+const launchBrowser = (engine = 'chromium') => engine === 'chromium' ? chromium.launch({
   executablePath: process.env.STUDIO_CHROME,
   channel: process.env.STUDIO_CHROME_CHANNEL,
-});
+}) : { firefox, webkit }[engine].launch();
 
 // Read only known codes and numeric settings from this probe's private server.
 // No peer text, certificate pins, URLs or unfiltered debug lines reach the report.
-async function handshakeFailure() {
-  for (const file of await readdir(temp)) {
-    if (!file.startsWith('yam.log.')) continue;
-    const log = stripVTControlCharacters(await readFile(join(temp, file), 'utf8'));
-    for (const line of log.split('\n')) {
-      if (!line.includes('operation="moq.session"')) continue;
+async function handshakeLog() {
+  const files = (await readdir(temp)).filter(file => file.startsWith('yam.log.')).sort();
+  const logs = await Promise.all(files.map(file => readFile(join(temp, file), 'utf8')));
+  const statuses = [];
+  let failure;
+  for (const line of stripVTControlCharacters(logs.join('\n')).split('\n')) {
+    if (line.includes('operation="moq.webtransport_connect"')) {
+      const status = line.match(/\bstatus=(\d{3})\b/);
+      if (status) statuses.push(Number(status[1]));
+    } else if (line.includes('operation="moq.session"') && !failure) {
       const code = line.match(/code="(moq\.(?:quic_datagram_required|reset_stream_at_required|webtransport_setting_required))"/)?.[1];
       if (!code) continue;
       const setting = line.match(/\bsetting=(\d+) advertised=(true|false)\b/);
-      return setting ? code + ' setting=0x' + Number(setting[1]).toString(16) + ' advertised=' + setting[2] : code;
+      failure = setting ? code + ' setting=0x' + Number(setting[1]).toString(16) + ' advertised=' + setting[2] : code;
     }
   }
-  return 'rejected';
+  return { statuses, failure };
+}
+
+// WebTransport.ready cannot distinguish a policy refusal from a certificate
+// error. Run sequential probes before any media, then match the local server's
+// CONNECT decisions. No connection with the wrong pin may reach HTTP/3.
+async function checkWebTransport(browser, base, moq, origin, deniedOrigin) {
+  const label = browser.browserType().name() + ' ' + browser.version() + ' WebTransport';
+  const probe = async (from, protocols, endpoint = moq) => {
+    const page = await browser.newPage();
+    try {
+      if (from.startsWith('https://')) {
+        await page.context().grantPermissions(['local-network-access'], { origin: from });
+        await page.route(from + '/**', route => route.fulfill({ contentType: 'text/html', body: '<title>MoQ</title>' }));
+        await page.goto(from + '/');
+      } else {
+        // Intercepting a request can stall Firefox's UDP connection.
+        await page.goto(from + (from === base ? '/rest/v1/server-info' : '/studio/'));
+      }
+      return await probeMoqHandshake(page, base, endpoint, protocols);
+    } finally {
+      await page.close();
+    }
+  };
+  const selected = await probe(origin);
+  if (selected !== 'moqt-23') assert.fail(label + ' failed (' + ((await handshakeLog()).failure ?? selected) + ')');
+  if (deniedOrigin) {
+    assert.equal(await probe(deniedOrigin), 'rejected', 'Untrusted WebTransport origin');
+    assert.equal(await probe(origin, []), 'rejected', 'Missing WebTransport protocol offer');
+    assert.equal(await probe(origin, ['moqt-22']), 'rejected', 'Stale MOQT protocol offer');
+  }
+  const badPin = '0'.repeat(64);
+  assert.ok(!moq.cert_sha256_hashes.includes(badPin));
+  assert.equal(await probe(origin, undefined, { ...moq, cert_sha256_hashes: [badPin] }), 'rejected', 'Wrong certificate pin');
+  assert.equal(await probe(origin), 'moqt-23', 'Valid connection after refusals');
+  const expected = deniedOrigin ? [200, 403, 400, 400, 200] : [200, 200];
+  const decisions = await sleepUntil(async () => {
+    const { statuses } = await handshakeLog();
+    return statuses.length >= expected.length && statuses;
+  }, 'WebTransport CONNECT statuses', 5000);
+  assert.deepEqual(decisions, expected, 'WebTransport CONNECT policy');
+  console.log(label + ' negotiated moqt-23 and rejected a wrong certificate pin. CONNECT statuses', decisions);
 }
 
 async function run() {
-  const moqOnly = process.argv.includes('--moq');
+  const moqOnly = process.argv.find(arg => arg === '--moq' || arg.startsWith('--moq='));
   const probe = process.argv.find(arg => arg === '--moq-handshake' || arg.startsWith('--moq-handshake='));
-  const engine = probe?.slice('--moq-handshake='.length);
-  if (probe) {
-    assert.ok(['chromium', 'firefox', 'webkit'].includes(engine), 'Expected --moq-handshake=chromium|firefox|webkit');
-    assert.ok(!moqOnly && !process.argv.includes('--pages'), 'Run the handshake separately from media checks');
+  const engine = probe ? probe.slice('--moq-handshake='.length)
+    : moqOnly && moqOnly !== '--moq' ? moqOnly.slice('--moq='.length) : 'chromium';
+  if (probe || moqOnly) {
+    assert.ok(['chromium', 'firefox', 'webkit'].includes(engine), 'Expected chromium|firefox|webkit');
+    assert.ok(!(moqOnly && probe) && !process.argv.includes('--pages'), 'Run each browser check separately');
   }
+  if (moqOnly) assert.equal(engine, 'chromium', 'Hosted media requires Chromium');
+  const pages = process.argv.includes('--pages');
   const binary = resolve(process.env.YAM_SERVER ?? '../target/debug/yam_server');
   await access(binary, constants.X_OK);
-  if (moqOnly) await access('dist/pages/studio/index.html');
+  if (moqOnly || pages) await access('dist/pages/studio/index.html');
   const kinds = ['http', 'rtmp', 'rtsp', 'webrtc', 'moq'];
   const ports = await unusedPorts(kinds.length);
   const base = `http://127.0.0.1:${ports[0]}`;
   const api = async (key, signal) => (await fetch(`${base}/rest/v1/${key}`, { signal })).json();
-  if (!moqOnly && !probe) site = await preview({ preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
+  if (!probe && !moqOnly) site = await preview({
+    preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error',
+  });
   const studio = site && `http://127.0.0.1:${site.httpServer.address().port}`;
   const server = start(binary, [
-    '-c', resolve('../config/config.example.ini'), '--log-level', probe ? 'debug' : 'warn', '--log-dir', temp,
+    '-c', resolve('../config/config.example.ini'), '--log-level', probe || moqOnly || pages ? 'debug' : 'warn', '--log-dir', temp,
     '--local-browser-origins', probe ? base : [studio, pagesOrigin].filter(Boolean).join(','),
     '--otlp-enable', 'false', ...kinds.flatMap((kind, index) => [`--${kind}-port`, String(ports[index])]),
   ], { YAM_HTTP_CMAF_IDLE_TIMEOUT_MS: '6000' });
@@ -143,27 +193,17 @@ async function run() {
     return api('server-info').catch(() => null);
   }, 'HTTP discovery');
 
-  if (probe) {
-    browser = engine === 'chromium' ? await launchBrowser() : await { firefox, webkit }[engine].launch();
-    const client = await browser.newPage();
-    try {
-      // Use a real loopback origin. Intercepted routes can stall Firefox's UDP connection.
-      await client.goto(base + '/rest/v1/server-info');
-      const selected = await probeMoqHandshake(client, base, info.moq);
-      const result = selected === 'rejected' ? await handshakeFailure() : selected;
-      const label = engine + ' ' + browser.version() + ' WebTransport';
-      if (result !== 'moqt-23') assert.fail(label + ' failed (' + result + ')');
-      console.log(label + ' negotiated moqt-23');
-    } finally {
-      await client.close();
+  if (probe || moqOnly || pages) {
+    browser = await launchBrowser(engine);
+    if (probe) {
+      await checkWebTransport(browser, base, info.moq, base);
+      return;
     }
-    return;
-  }
-
-  if (moqOnly) {
-    browser = await launchBrowser();
-    await testHostedMoq(browser, base, api, sleepUntil);
-    return;
+    await checkWebTransport(browser, base, info.moq, pagesOrigin, 'https://other.example');
+    if (moqOnly) {
+      await testHostedMoq(browser, base, api, sleepUntil);
+      return;
+    }
   }
 
   for (const proto of ['httpflv', 'httpfmp4', 'hls', 'dash']) assert.ok(info.http_media.playback.includes(proto));
@@ -183,7 +223,7 @@ async function run() {
     return (await api('sessions')).some(n => n.meta.kind === 'cmaf_ingest_session' && n.snapshot.video_frames >= 40);
   }, 'CMAF video frames');
 
-  browser = await launchBrowser();
+  browser ??= await launchBrowser();
   page = await browser.newPage({ viewport: { width: 1500, height: 960 } });
   await page.addInitScript((httpBaseUrl) => {
     const send = window.fetch;
@@ -412,7 +452,7 @@ async function run() {
   assert.deepEqual(errors, []);
   await page.close();
   page = undefined;
-  if (process.argv.includes('--pages')) await testHostedStudio(browser, base, api, sleepUntil);
+  if (pages) await testHostedStudio(browser, base, api, sleepUntil);
 }
 
 try {
