@@ -93,7 +93,8 @@ impl Replay {
                     samples.start = samples.start.min(end);
                     end = samples.start;
                 }
-                Slot::Skipped { cut: Some(cut) } => end = end.min(cut.start),
+                Slot::Skipped { cut: Some(cut) } if cut.start >= end => *slot = Slot::Priming,
+                Slot::Skipped { cut: Some(cut) } => end = cut.start,
                 Slot::Skipped { cut: None } | Slot::Priming => {}
             }
         }
@@ -101,26 +102,71 @@ impl Replay {
     }
 }
 
-// A priming or entirely clipped record can sit between a gap and the
-// next packet placed by the measurement. Look through them in linear
-// time, without recreating the timeline or storing another packet list.
+// A fully skipped packet has no measured length. Only its nearest
+// audible successor may follow the provisional end within clock tolerance.
+// The next fixed placement or later selection remains a hard bound.
+struct Boundary {
+    fixed: usize,
+    next: Option<(Stamp, usize)>,
+}
+
+impl Boundary {
+    fn limit(&self, origin: i64, rate: u32, stop: usize, length: usize) -> usize {
+        let Some((stamp, trim)) = self.next else {
+            return self.fixed;
+        };
+        let offset = stamp.offset(origin, rate, stop, length);
+        self.fixed
+            .min(offset.saturating_add_unsigned(trim as u64).max(0) as usize)
+    }
+}
+
 fn bounded_steps(
     steps: &[(Stamp, Slot)],
     window_end: usize,
-) -> impl Iterator<Item = (Stamp, &Slot, usize)> {
-    let mut owners = steps
+    audible: impl Fn(FrameId) -> Option<Range<usize>>,
+) -> impl Iterator<Item = (Stamp, &Slot, Boundary)> {
+    // Each cursor advances once through the same bounded list. Priming
+    // and clipped records still seed prediction, but never own samples.
+    let mut fixed = steps
         .iter()
         .filter_map(|(stamp, slot)| match slot {
             Slot::Placed { samples, .. } if !samples.is_empty() => Some((stamp.id, samples.start)),
+            Slot::Skipped { cut: Some(cut) } => Some((stamp.id, cut.start)),
             _ => None,
         })
         .peekable();
+    let mut skipped = steps
+        .iter()
+        .filter_map(move |(stamp, slot)| {
+            if !matches!(slot, Slot::Skipped { .. }) {
+                return None;
+            }
+            match audible(stamp.id) {
+                Some(range) if range.is_empty() => None,
+                range => Some((*stamp, range.map_or(0, |r| r.start))),
+            }
+        })
+        .peekable();
     steps.iter().map(move |(stamp, slot)| {
-        while owners.next_if(|(id, _)| *id <= stamp.id).is_some() {}
+        while skipped.next_if(|(s, _)| s.id <= stamp.id).is_some() {}
+        while fixed.next_if(|(id, _)| *id <= stamp.id).is_some() {}
+        let next = skipped
+            .peek()
+            .copied()
+            .filter(|(s, _)| fixed.peek().is_none_or(|(id, _)| s.id <= *id));
+        if let Some((s, _)) = next {
+            // This successor will use its snapped offset. Keep the
+            // fixed cursor on the first bound beyond it.
+            fixed.next_if(|(id, _)| *id == s.id);
+        }
         (
             *stamp,
             slot,
-            owners.peek().map_or(window_end, |&(_, start)| start),
+            Boundary {
+                fixed: fixed.peek().map_or(window_end, |&(_, start)| start),
+                next,
+            },
         )
     })
 }
@@ -278,9 +324,10 @@ impl PlayoutPlan {
         };
         let mut end = 0;
         let mut prior_length = 0;
-        for (i, (stamp, slot, mut limit)) in
-            bounded_steps(&self.steps, self.data.samples()).enumerate()
-        {
+        let rate = self.data.pcm.sample_rate;
+        let container = session.queries().container();
+        let audible = |id| container.and_then(|c| c.audible_samples(id, rate));
+        for (stamp, slot, boundary) in bounded_steps(&self.steps, self.data.samples(), audible) {
             check_cancelled(cancelled)?;
             let packet = match decoder
                 .play_packet(session, stamp.id, &mut || cancelled.load(Ordering::Relaxed))
@@ -317,7 +364,6 @@ impl PlayoutPlan {
                 prior_length = 0;
                 continue;
             }
-            let rate = packet.sample_rate;
             let length = packet.samples.len() / packet.layout.len();
             let (offset, samples) = match slot {
                 Slot::Priming => continue,
@@ -327,20 +373,19 @@ impl PlayoutPlan {
                     // Place it only now, using its own validated length, the
                     // same clock tolerance, and the next packet's boundary.
                     let origin = self.data.start_us;
+                    let audible = audible(stamp.id).unwrap_or(0..length);
+                    let raw = super::sample_offset(stamp.us, origin, rate);
                     let offset = match cut {
                         Some(cut) if cut.start == end => cut.offset,
+                        // The previous packet may already have been cut
+                        // at this audible edge. Snapping the timestamp to
+                        // that edge would apply a short leading trim twice.
+                        _ if raw.saturating_add_unsigned(audible.start as u64) == end as i64 => raw,
                         _ => stamp.offset(origin, rate, end, prior_length),
                     };
-                    let audible = session
-                        .queries()
-                        .container()
-                        .and_then(|c| c.audible_samples(stamp.id, rate))
-                        .unwrap_or(0..length);
                     let position = |n: usize| (offset + n.min(length) as i64).max(0) as usize;
                     let stop = position(audible.end);
-                    if let Some((next, Slot::Skipped { .. })) = self.steps.get(i + 1) {
-                        limit = limit.min(next.offset(origin, rate, stop, length).max(0) as usize);
-                    }
+                    let limit = boundary.limit(origin, rate, stop, length);
                     (offset, position(audible.start).max(end)..stop.min(limit))
                 }
             };
@@ -480,8 +525,8 @@ mod tests {
         );
         let steps = replay.finish(2880);
         assert!(matches!(&steps[2].1, Slot::Placed {samples,..} if samples.is_empty()));
-        let limits = bounded_steps(&steps, 2880)
-            .map(|(_, _, end)| end)
+        let limits = bounded_steps(&steps, 2880, |_| None)
+            .map(|(_, _, boundary)| boundary.fixed)
             .collect::<Vec<_>>();
         assert_eq!(limits, [960, 960, 960, 2880]);
     }

@@ -422,14 +422,29 @@ fn an_unrouted_signal_is_checked_but_has_no_recovery_buffer() {
         }
         // Even though the first stream is inaudible, an impossible
         // Appendix B length must still reject the whole access unit.
+        let mut valid = vec![MB40_FEC[0], (MB40_FEC.len() - 1) as u8];
+        valid.extend_from_slice(&MB40_FEC[1..]);
+        valid.extend_from_slice(MB40_FEC);
+        let valid = Bytes::from(valid);
+        let seeded = || {
+            let mut player = PlayoutDecoder::new(&head).unwrap();
+            player.decode(valid.clone(), &mut || false).unwrap();
+            player
+        };
+        let mut retry = seeded();
         assert!(
-            decoder
-                .prepare(
-                    Bytes::from_static(&[0x30, 0x7f, 0]),
-                    PacketMode::AfterLoss(n),
-                    &mut || false
-                )
+            retry
+                .decode_after_loss(n, Bytes::from_static(&[0x30, 0x7f, 0]), &mut || false)
                 .is_err()
         );
+        let actual = retry
+            .decode_after_loss(n, valid.clone(), &mut || false)
+            .unwrap();
+        let expected = seeded()
+            .decode_after_loss(n, valid.clone(), &mut || false)
+            .unwrap();
+        assert_eq!(actual.lost.gaps, expected.lost.gaps);
+        assert_eq!(actual.lost.samples, expected.lost.samples);
+        assert_eq!(actual.following.samples, expected.following.samples);
     }
 }
