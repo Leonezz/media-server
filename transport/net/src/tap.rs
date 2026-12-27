@@ -540,6 +540,13 @@ pub trait WireTap: Send + 'static {
     #[inline(always)]
     fn on_event(&mut self, _now: Instant, _event: TapEvent) {}
 
+    /// Best-effort terminal observation from a driver's destructor. Never wait
+    /// for a lock or capacity, do I/O, or call an untrusted callback here.
+    /// Opt in explicitly: ordinary `on_event` implementations may block.
+    /// A missing receipt leaves the outcome of the submission unknown.
+    #[inline(always)]
+    fn try_on_flush_cancelled(&mut self, _now: Instant, _frame_seq: u64, _submission: u64) {}
+
     #[inline(always)]
     fn on_http_body(&mut self, _now: Instant, _kind: HttpBodyKind, _raw: Bytes) {}
 
@@ -577,6 +584,19 @@ impl<T: WireTap> WireTap for Arc<Mutex<T>> {
             && let Ok(mut guard) = self.lock()
         {
             guard.on_event(now, event);
+        }
+    }
+
+    #[inline]
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        if T::ENABLED
+            && let Ok(mut guard) = self.try_lock()
+        {
+            // Catch inside each guard so a failing observer cannot poison
+            // even the innermost shared tap during teardown.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                guard.try_on_flush_cancelled(now, frame_seq, submission);
+            }));
         }
     }
 
@@ -660,6 +680,12 @@ impl WireTap for MemoryTap {
             .expect("MemoryTap mutex poisoned")
             .push((now, event));
     }
+
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        if let Ok(mut events) = self.events.try_lock() {
+            events.push((now, TapEvent::flush_cancelled(frame_seq, submission)));
+        }
+    }
 }
 
 /// A single producer is deliberate. Extra senders would each reserve an extra
@@ -708,6 +734,14 @@ impl BoundedTap {
 }
 
 impl TapEvent {
+    pub fn flush_cancelled(frame_seq: u64, submission: u64) -> Self {
+        Self::Qos(TapQosEvent::FrameDelivery {
+            frame_seq,
+            submission: Some(submission),
+            step: TapDeliveryStep::FlushCancelled,
+        })
+    }
+
     fn retained_size(&self) -> usize {
         use TapHandshakeEvent as H;
         use TapSignalingEvent as S;
@@ -807,6 +841,10 @@ impl WireTap for BoundedTap {
     fn wants_keylog(&self) -> bool {
         self.keylog
     }
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        self.on_event(now, TapEvent::flush_cancelled(frame_seq, submission));
+    }
+
     fn on_event(&mut self, now: Instant, mut event: TapEvent) {
         if self.truncated.load(std::sync::atomic::Ordering::Acquire) {
             return;
@@ -828,6 +866,21 @@ impl WireTap for BoundedTap {
             self.remaining -= cost;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_flush_obeys_the_bounded_tap_prefix() {
+    let now = Instant::now();
+    let (mut tap, mut rx) = BoundedTap::capture(std::num::NonZeroUsize::MIN, usize::MAX);
+    tap.try_on_flush_cancelled(now, 12, 1);
+    tap.try_on_flush_cancelled(now, 12, 2);
+    assert!(rx.truncated());
+    assert_eq!(
+        futures::executor::block_on(rx.recv()),
+        Some((now, TapEvent::flush_cancelled(12, 1)))
+    );
+    assert!(futures::executor::block_on(rx.recv()).is_none());
 }
 
 #[cfg(test)]

@@ -144,14 +144,7 @@ impl<T: WireTap> DeliveryTrace<T> {
             return;
         }
         let Some(tap) = &self.tap else { return };
-        // Cancellation may run while unwinding or while another owner holds
-        // the tap. Never wait for the observer during destruction.
-        let guard = if step == TapDeliveryStep::FlushCancelled {
-            tap.try_lock().ok()
-        } else {
-            tap.lock().ok()
-        };
-        let Some(mut guard) = guard else { return };
+        let Ok(mut guard) = tap.lock() else { return };
         // Keep the guard outside the unwind boundary. An observer failure
         // must neither poison the shared tap nor replace the sink's result.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -184,7 +177,18 @@ impl<T: WireTap> DeliveryTrace<T> {
 
 impl<T: WireTap> Drop for DeliveryTrace<T> {
     fn drop(&mut self) {
-        self.settle(TapDeliveryStep::FlushCancelled);
+        // The caller can supply another shared tap inside the driver's lock.
+        // Only invoke the nonblocking hook, all the way down to the recorder.
+        if T::ENABLED
+            && let Some((frame_seq, submission)) = self.pending.take()
+            && let Some(tap) = &mut self.tap
+        {
+            tap.try_on_flush_cancelled(
+                tokio::time::Instant::now().into_std(),
+                frame_seq,
+                submission,
+            );
+        }
     }
 }
 
@@ -967,14 +971,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_a_driver_never_waits_for_a_nested_shared_tap() {
+        for busy in [false, true] {
+            let tap = MemoryTap::new();
+            let inner = Arc::new(Mutex::new(tap.clone()));
+            let outer = Arc::new(Mutex::new(inner.clone()));
+            let (sink, _rx) = crate::sink::frame_channel(1);
+            let mut driver = DeliveryDriver::new_with_tap(
+                sink,
+                SessionOptions::ordered().delivery,
+                false,
+                &outer,
+            )
+            .unwrap();
+            driver.offer(frame(8)).unwrap();
+            driver.progress().await.unwrap();
+            assert_eq!((driver.submitted(), driver.delivered()), (1, 0));
+
+            // Release the lock even on regression so a blocking destructor
+            // yields a test failure instead of hanging the entire process.
+            let held = busy.then(|| inner.lock().unwrap());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                drop(driver);
+                tx.send(()).unwrap();
+            });
+            let dropped = rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            worker.join().unwrap();
+            dropped.expect("driver waited for the inner tap");
+            let mut expected = vec![(8, None, Offered), (8, Some(1), Submitted)];
+            if !busy {
+                expected.push((8, Some(1), FlushCancelled));
+            }
+            assert_eq!(steps(&tap), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn destruction_never_invokes_the_ordinary_observer() {
+        struct OrdinaryTap(MemoryTap);
+        impl WireTap for OrdinaryTap {
+            const ENABLED: bool = true;
+            fn on_event(&mut self, now: Instant, event: TapEvent) {
+                self.0.on_event(now, event);
+            }
+        }
+        let tap = MemoryTap::new();
+        let shared = Arc::new(Mutex::new(OrdinaryTap(tap.clone())));
+        let (sink, _rx) = crate::sink::frame_channel(1);
+        let mut driver =
+            DeliveryDriver::new_with_tap(sink, SessionOptions::ordered().delivery, false, &shared)
+                .unwrap();
+        driver.offer(frame(4)).unwrap();
+        driver.progress().await.unwrap();
+        drop(driver);
+        assert_eq!(steps(&tap), [(4, None, Offered), (4, Some(1), Submitted)]);
+    }
+
+    #[tokio::test]
     async fn observer_failure_does_not_replace_an_error_or_panic_during_drop() {
         struct FailingTap;
         impl WireTap for FailingTap {
             const ENABLED: bool = true;
+            fn try_on_flush_cancelled(&mut self, _: Instant, _: u64, _: u64) {
+                panic!("observer failed during cancellation");
+            }
             fn on_event(&mut self, _: Instant, event: TapEvent) {
                 if let TapEvent::Qos(TapQosEvent::FrameDelivery {
-                    step: FlushCancelled | SubmitFailed,
-                    ..
+                    step: SubmitFailed, ..
                 }) = event
                 {
                     panic!("observer failed");
@@ -994,10 +1059,12 @@ mod tests {
         assert!(!tap.is_poisoned());
 
         let (sink, _rx) = crate::sink::frame_channel(1);
-        let mut driver = DeliveryDriver::new_with_tap(sink, policy, false, &tap).unwrap();
+        let outer = Arc::new(Mutex::new(tap.clone()));
+        let mut driver = DeliveryDriver::new_with_tap(sink, policy, false, &outer).unwrap();
         driver.offer(frame(2)).unwrap();
         driver.progress().await.unwrap();
         drop(driver);
+        assert!(!outer.is_poisoned());
         assert!(!tap.is_poisoned());
 
         // A synchronous teardown can run with the observer already borrowed.

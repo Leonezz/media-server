@@ -309,6 +309,9 @@ configuration. A citation alone says nothing about which checks ran.
   that accepted frame. The driver supplies the original frame sequence and
   a distinct submission number for every replay. Only a matching flush
   observation closes the link. Missing events stay unknown, even on close.
+  During teardown the driver calls only `WireTap::try_on_flush_cancelled`.
+  Each wrapper must forward this opt-in hook without waiting for a lock
+  or capacity. A busy recorder can omit the receipt.
   Transport queries expose the step and records link back to its event IDs.
 - **AVC and HEVC Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
