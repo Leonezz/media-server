@@ -3,7 +3,7 @@
 mod fields;
 
 use super::{parameters, references};
-use crate::ingest::presentation::{Algorithm, Producers, RecordProducer};
+use crate::ingest::presentation::{NalConfig, Producers, dovi::History};
 use analyzer_core::{
     AnalyzerResult, FrameId, Key, RecordContext, ReferenceLists, TrackId, VideoAnalyzer,
     ViewDescriptor, ViewKind,
@@ -41,17 +41,6 @@ pub(crate) struct NalVideo {
     configs: Producers<NalConfig>,
     lists: Lists,
     hevc: HashMap<TrackId, Option<crate::TrackCapabilityReason>>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct NalConfig;
-impl Algorithm for NalConfig {
-    fn in_band_parameter(kind: &crate::SubUnitKind) -> bool {
-        parameters::is_parameter_unit(kind)
-    }
-    fn process(_: &mut RecordProducer<'_, Self>, _: RecordContext<'_>) -> AnalyzerResult<()> {
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -184,6 +173,10 @@ impl NalVideo {
         if reason.is_some() || !self.hevc.contains_key(&frame.track_id) {
             self.hevc.insert(frame.track_id, reason);
         }
+    }
+
+    pub(crate) fn rpus(&self, track: TrackId) -> Option<&History> {
+        self.configs.rpus(track)
     }
 
     pub(super) fn parameters(&self, track: TrackId) -> Option<&parameters::ParameterTimeline> {

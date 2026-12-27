@@ -37,19 +37,64 @@ impl InspectView {
         }
         let context = session.framing()?.widths.resolve(id)?;
         let payload = &session.frame(id)?.payload_range;
-        let occurrence = self.media_occurrence(session, id, node)?;
+        let occurrence = self.media_occurrence(session, id, node.id)?;
         (node.desc.key == context.binding.field
             && payload.start <= occurrence.start
             && occurrence.end <= payload.end)
             .then_some(context)
     }
 
-    fn media_occurrence(
+    /// Candidate record for a syntax branch. The caller still verifies
+    /// the exact source unit or projection against this record. A lazily
+    /// expanded packet can contain more than one sample or configuration.
+    pub fn field_frame(&self, session: &AnalysisSession, field: NodeId) -> Option<FrameId> {
+        let node = self.tree.get(field)?;
+        if !self.can_explain_in(session) {
+            return None;
+        }
+        if let Some((_, id)) = self.enclosing_sample(field) {
+            return Some(id);
+        }
+        let contains = |id| {
+            let record = session.frame(id)?;
+            let bytes = self.media_occurrence(session, id, field)?;
+            (record.byte_range.start <= bytes.start && bytes.end <= record.byte_range.end)
+                .then_some(id)
+        };
+        match &self.backing {
+            ByteBacking::Transport { .. } => {
+                let (_, packet) = self.enclosing_transport_packet(field)?;
+                session.packet(packet)?.all_frame_ids().find_map(contains)
+            }
+            ByteBacking::StreamSlice { layer_range, .. } => {
+                if let Some(id) = self.source_frame.and_then(contains) {
+                    return Some(id);
+                }
+                // A configuration nested in a container can have no
+                // frame selection, or belong to a different track.
+                let offset = layer_range
+                    .start
+                    .checked_add(node.span.byte_range().start)?;
+                let crate::EntityAnchor::Frame(id) = session.anchor_at_offset(offset)? else {
+                    return None;
+                };
+                contains(id)
+            }
+            ByteBacking::Reassembled { .. } => self.source_frame,
+            ByteBacking::Decoded { .. } | ByteBacking::Redacted { .. } => None,
+        }
+    }
+
+    /// Locate a field in the original media. A transport view must contain
+    /// a verified, expanded packet for this record. Transformed or reassembled
+    /// bytes have no single contiguous occurrence.
+    pub fn media_occurrence(
         &self,
         session: &AnalysisSession,
         id: FrameId,
-        node: &SyntaxNode,
+        field: NodeId,
     ) -> Option<std::ops::Range<usize>> {
+        let node = self.tree.get(field)?;
         let range = node.span.byte_range();
         // A short field can still identify the binding the reader used.
         // Only the scalar measurement itself requires a complete read.
@@ -81,7 +126,7 @@ impl InspectView {
         };
         let frame = session.frame(id)?;
         let input = session.queries().container()?.composition_input(id)?;
-        let media = self.media_occurrence(session, id, node)?;
+        let media = self.media_occurrence(session, id, node.id)?;
         if input.record != id
             || input.track != frame.track_id
             || node.desc.key != input.field.descriptor().key
@@ -123,7 +168,7 @@ impl InspectView {
                 && binding.is_none_or(|b| b.field == node.desc.key)
                 && FieldExplanation::new(node).measurement
                     == Some(FieldMeasurement::PayloadBytes(declared))
-                && self.media_occurrence(session, id, node).as_ref() == Some(&prefix)
+                && self.media_occurrence(session, id, node.id).as_ref() == Some(&prefix)
         })?;
         Some((node.id, lengths))
     }

@@ -1191,3 +1191,180 @@ fn hdr_inspection_distinguishes_unknown_content_and_broken_syntax_from_framing()
         }
     }
 }
+
+#[test]
+fn dovi_dependencies_resolve_in_unit_order_before_filtering_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rpu.ivf");
+    let source = include_bytes!("../../../decode/tests/av1-10.ivf");
+    // Two independent T.35/EMDF OBUs. The first declares mapping 15,
+    // the second requests 15 without carrying its own mapping.
+    let mapping = &[
+        0x2a, 0x60, 0x04, 0xb5, 0x00, 0x3b, 0x00, 0x00, 0x08, 0x00, 0x37, 0xcd, 0x08, 0x2a, 0x00,
+        0x80, 0x90, 0x84, 0x0e, 0x4d, 0x94, 0x20, 0x21, 0xa0, 0x01, 0x55, 0xaa, 0xa0, 0x07, 0xff,
+        0x00, 0x3f, 0xf0, 0x00, 0x7f, 0xed, 0x51, 0x40, 0x06, 0x80, 0x05, 0x00, 0x3e, 0x80, 0x01,
+        0x80, 0x15, 0x07, 0x00, 0x69, 0xc0, 0x0e, 0x50, 0x04, 0x30, 0x04, 0xc0, 0x14, 0x80, 0x16,
+        0x40, 0x06, 0x18, 0x01, 0xba, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x16, 0x00, 0x68, 0x01,
+        0xc7, 0xf6, 0x00, 0x64, 0x00, 0x78, 0x02, 0x0f, 0xe2, 0x00, 0x1e, 0x00, 0x88, 0x02, 0x4c,
+        0xd3, 0xcd, 0xea, 0x78, 0x00, 0x20, 0x07, 0x80,
+    ];
+    let reference = &[
+        0x2a, 0x1e, 0x04, 0xb5, 0x00, 0x3b, 0x00, 0x00, 0x08, 0x00, 0x37, 0xcd, 0x08, 0x21, 0xc0,
+        0x80, 0x90, 0x84, 0x0e, 0x4d, 0x94, 0x14, 0x20, 0x03, 0x3e, 0xa7, 0xf9, 0x18, 0x00, 0x20,
+        0x07, 0x80,
+    ];
+    let check = |obus: &[&[u8]], code| {
+        let mut file = source.to_vec();
+        let size = u32::from_le_bytes(file[32..36].try_into().unwrap());
+        let added: usize = obus.iter().map(|v| v.len()).sum();
+        file[32..36].copy_from_slice(&(size + added as u32).to_le_bytes());
+        file.splice(58..58, obus.iter().flat_map(|o| o.iter()).copied());
+        std::fs::write(&path, file).unwrap();
+        json_status(
+            &[
+                "inspect",
+                path.to_str().unwrap(),
+                "--record",
+                "0",
+                "--layer",
+                "unit",
+                "--require-complete",
+            ],
+            code,
+        )
+    };
+    let missing = check(&[reference, mapping], 5);
+    assert_eq!(missing["diagnostics"][0]["code"], "missing_context");
+    let filtered = json_status(
+        &[
+            "inspect",
+            path.to_str().unwrap(),
+            "--record",
+            "0",
+            "--layer",
+            "unit",
+            "--limit",
+            "1",
+            "--require-complete",
+        ],
+        5,
+    );
+    assert_eq!(filtered["diagnostics"][0]["code"], "missing_context");
+    let layer = |obu: &[u8], extension: u8| {
+        let mut packet = obu.to_vec();
+        packet[0] = 0x2e;
+        packet.insert(1, extension);
+        packet
+    };
+    let upper = layer(mapping, 8);
+    let other = layer(reference, 32);
+    let matching = layer(reference, 8);
+    let _ = check(&[&upper, &matching], 0);
+    let _ = check(&[&upper, &other], 5);
+    let _ = check(&[&upper, reference], 5);
+    let resolved = check(&[mapping, reference], 0);
+    let reports = |result: &serde_json::Value| {
+        result["data"]["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|layer| layer.get("dolby_vision").cloned())
+            .collect::<Vec<_>>()
+    };
+    let parsed = reports(&resolved);
+    assert_eq!(parsed.len(), 2);
+    for metadata in parsed {
+        assert_eq!(metadata["metadata"]["readable"], 1);
+        assert_eq!(metadata["enhancement_layer_reconstruction"], "unsupported");
+        assert_eq!(metadata["dynamic_mapping_applied"], false);
+    }
+    let unknown = &[
+        0x2a, 0x26, 0x04, 0xb5, 0x00, 0x3b, 0x00, 0x00, 0x08, 0x00, 0x37, 0xcd, 0x08, 0x22, 0xc0,
+        0x80, 0x90, 0x84, 0x0e, 0x4d, 0x95, 0x1c, 0xcd, 0xa4, 0x03, 0x00, 0x80, 0x3d, 0xdc, 0x25,
+        0x80, 0x0c, 0x81, 0xe7, 0x93, 0x68, 0x00, 0x20, 0x07, 0x80,
+    ];
+    let incomplete = check(&[unknown], 5);
+    assert!(
+        incomplete["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "opaque_payload")
+    );
+    assert_eq!(reports(&incomplete)[0]["metadata"]["partial"], 1);
+    let row = |result: &serde_json::Value| {
+        result["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "prev_vdr_rpu_id")
+            .unwrap()["dependency"]
+            .clone()
+    };
+    assert_eq!(row(&missing)["status"], "missing");
+    assert_eq!(row(&resolved)["status"], "resolved");
+    assert_eq!(row(&resolved)["origin"]["frame"], 0);
+    assert!(row(&resolved)["origin"]["unit"].is_number());
+    let mut bad = mapping.to_vec();
+    bad[20] ^= 1;
+    let broken = check(&[&bad, reference], 5);
+    assert_eq!(reports(&broken)[0]["metadata"]["damaged"], 1);
+    let reasons = broken["diagnostics"].as_array().unwrap();
+    assert!(reasons.iter().any(|d| d["code"] == "syntax_diagnostic"));
+    assert!(reasons.iter().any(|d| d["code"] == "missing_context"));
+
+    let _ = check(&[unknown, &bad], 5);
+    let mixed = json_status(
+        &[
+            "inspect",
+            path.to_str().unwrap(),
+            "--record",
+            "0",
+            "--layer",
+            "frame",
+            "--require-complete",
+        ],
+        5,
+    );
+    let codes = mixed["diagnostics"].as_array().unwrap();
+    for code in ["syntax_diagnostic", "opaque_payload"] {
+        assert!(codes.iter().any(|d| d["code"] == code), "{codes:?}");
+    }
+    // A good inner CRC cannot authorize the damaged EMDF or OBU wrapper.
+    for i in [
+        reference.len() - 1,
+        reference.len() - 2,
+        reference.len() - 3,
+    ] {
+        let mut corrupt = reference.to_vec();
+        corrupt[i] ^= 1;
+        let result = check(&[mapping, &corrupt], 5);
+        assert_eq!(reports(&result)[1]["metadata"]["damaged"], 1, "byte {i}");
+        assert!(
+            result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] != "missing_context")
+        );
+    }
+    let _ = check(&[mapping, &layer(reference, 0)], 0);
+    let _ = check(&[&layer(mapping, 0), reference], 0);
+    let seq = &source[46..58];
+    let _ = check(&[mapping, seq, reference], 0);
+    let raw = dir.path().join("repeated.obu");
+    std::fs::write(&raw, [seq, mapping, seq, reference].concat()).unwrap();
+    let repeated = json_status(
+        &[
+            "inspect",
+            raw.to_str().unwrap(),
+            "--record",
+            "3",
+            "--layer",
+            "unit",
+            "--require-complete",
+        ],
+        0,
+    );
+    assert_eq!(row(&repeated)["origin"]["frame"], 1);
+}

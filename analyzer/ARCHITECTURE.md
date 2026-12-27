@@ -226,7 +226,15 @@ flowchart TD
    `LineageSlot` per layer and siblings within a layer. A fragmented frame can have several
    transport siblings. [`inspect_lineage_node`](core/src/inspect.rs) dispatches to the relevant
    wire or text inspector. The resulting `InspectView` pairs a `SyntaxTree` with the exact
-   `raw_bytes` its bit spans address.
+   `raw_bytes` its bit spans address. `InspectView::field_dependencies` binds references to
+   prior declarations in the current tree. Producers retain ordered source identities per
+   track and configuration. Projected units must match the reader's backing and order key.
+   A tree may be expanded or renumbered, so its node IDs never enter the persistent index.
+   For Dolby Vision this links prior mapping IDs and static signal parameters in both
+   HEVC and AV1. Expanded boxes use the nearest sample and the original verified media
+   coordinates, including when nested inside an HTTP body or chunk. AV1 metadata requires
+   an intact EMDF and OBU envelope. Missing context, damaged syntax, opaque extensions
+   and inspection limits are independent diagnostics.
 4. **Query.** [`FilterExpr`](core/src/filter.rs) evaluates against candidate frames.
    [`FieldRegistry`](core/src/schema.rs) describes and evaluates `frame.*`, `track.kind`,
    `track.id` and `packet.count`. A path such as `syntax.nal_unit_type` inspects the candidate’s

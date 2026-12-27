@@ -313,7 +313,7 @@ mod tests {
         );
     }
 
-    fn push_video_tag(flv: &mut Vec<u8>, timestamp: u8, header: &[u8], payload: &[u8]) {
+    pub(super) fn push_video_tag(flv: &mut Vec<u8>, timestamp: u8, header: &[u8], payload: &[u8]) {
         let size = u8::try_from(header.len() + payload.len()).unwrap();
         flv.extend_from_slice(&[9, 0, 0, size, 0, 0, timestamp, 0, 0, 0, 0]);
         flv.extend_from_slice(header);

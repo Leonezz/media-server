@@ -52,9 +52,36 @@ pub fn inspect_lineage_node(
     )
 }
 
+/// A prior declaration actually consulted by one field of this tree.
+/// Projected units use a reader-local order key, never a physical offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct FieldOrigin {
+    pub frame: crate::FrameId,
+    pub unit: Option<crate::SubUnitId>,
+    pub before: usize,
+}
+
+/// A well-framed field can require unavailable state without a syntax error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FieldDependency {
+    Resolved { origin: FieldOrigin },
+    Missing,
+}
+
+pub type FieldDependencies = std::collections::HashMap<NodeId, FieldDependency>;
+
 /// Immutable, on-demand syntax projection. Inspectors get the exact selected
 /// source coordinates and cannot change the indexed records.
 pub trait Inspector {
+    /// Resolve only dependencies in this projection's physical coordinate system.
+    fn field_dependencies(
+        &self,
+        _session: &AnalysisSession,
+        _view: &InspectView,
+    ) -> FieldDependencies {
+        FieldDependencies::new()
+    }
     fn transport_payload(
         &self,
         _target: InspectTarget,
@@ -194,6 +221,19 @@ impl InspectView {
         self.belongs_to(session)
             || (self.snapshot.source_id == session.source_id
                 && session.extends_revision(self.snapshot.revision))
+    }
+
+    /// Query the current tree after expansion. A replaced subtree can
+    /// renumber arena nodes, so these keys must never enter the index.
+    pub fn field_dependencies(&self, session: &AnalysisSession) -> FieldDependencies {
+        if !self.can_explain_in(session) {
+            return FieldDependencies::new();
+        }
+        session
+            .queries()
+            .inspector()
+            .map(|i| i.field_dependencies(session, self))
+            .unwrap_or_default()
     }
 
     /// An attached tree already owns its grammar and coordinates. Do not
@@ -536,6 +576,18 @@ pub trait NodeExpansion: std::fmt::Debug + Send + Sync {
 impl InspectView {
     pub fn sample_at(&self, node: NodeId) -> Option<crate::FrameId> {
         self.expansion?.sample(self, node)
+    }
+    /// The nearest expanded sample owns this field, even in a box or
+    /// transport view with several independent records.
+    pub fn enclosing_sample(&self, mut id: NodeId) -> Option<(NodeId, crate::FrameId)> {
+        self.expansion?;
+        for _ in 0..=self.tree.get(id)?.depth {
+            if let Some(frame) = self.sample_at(id) {
+                return Some((id, frame));
+            }
+            id = self.tree.get(id)?.parent?;
+        }
+        None
     }
     pub fn table_scope(&self, node: NodeId) -> Option<NodeId> {
         self.expansion?.table_scope(self, node)

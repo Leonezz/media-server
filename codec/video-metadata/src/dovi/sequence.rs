@@ -278,6 +278,14 @@ pub(super) fn align(c: &mut impl BitCursor, field: FieldSpec) -> WireCodecResult
 
 pub(super) struct Body;
 
+impl VdrHeader {
+    /// Whether the signalled header selects the processing syntax that
+    /// can reference sequence information, mappings and display updates.
+    pub const fn supports_processing(format: u16, profile: u8, level: u8) -> bool {
+        format == FORMAT_18 && profile <= MAX_PROFILE && level == LEVEL
+    }
+}
+
 impl BitInspectWith<Body> for VdrHeader {
     type Error = WireCodecError;
     fn decode_traced_bits_with<C: BitCursor>(c: &mut C, _: Body) -> WireCodecResult<Self> {
@@ -286,10 +294,7 @@ impl BitInspectWith<Body> for VdrHeader {
         let vdr_rpu_profile = c.u8_bits(f.vdr_rpu_profile, 4)?;
         let vdr_rpu_level = c.u8_bits(f.vdr_rpu_level, 4)?;
         let sequence_present = c.bit(f.vdr_seq_info_present_flag)?;
-        let data = if rpu_format == FORMAT_18
-            && vdr_rpu_profile <= MAX_PROFILE
-            && vdr_rpu_level == LEVEL
-        {
+        let data = if Self::supports_processing(rpu_format, vdr_rpu_profile, vdr_rpu_level) {
             let fields = Processing::F;
             let sequence = sequence_present
                 .then(|| c.scope(fields.sequence, sequence))

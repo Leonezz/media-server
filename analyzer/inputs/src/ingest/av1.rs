@@ -24,12 +24,8 @@ pub fn sequence(
     session: &crate::AnalysisSession,
     id: ConfigurationId,
 ) -> Option<&codec_av1::seq::Av1SequenceHeader> {
-    use super::presentation::{Av1, Producers};
     let track = session.presentation().configuration(id)?.track;
-    let analyzer = session.builtin()?.analyzers.video(crate::codecs::AV1_ID)?;
-    (analyzer as &dyn std::any::Any)
-        .downcast_ref::<Producers<Av1>>()?
-        .sequence(track, id)
+    session.builtin()?.av1()?.sequence(track, id)
 }
 
 // Preserve the original public entry point for downstream callers.

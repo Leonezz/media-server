@@ -80,6 +80,7 @@ fn group_end(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Av1 {
     sequences: HashMap<ConfigurationId, Arc<Av1SequenceHeader>>,
+    rpus: dovi::History,
     sequence: Option<Arc<Av1SequenceHeader>>,
     slots: [Option<Slot>; 8],
     previous_frame_id: Option<u16>,
@@ -144,6 +145,10 @@ impl Av1 {
 }
 
 impl Producers<Av1> {
+    pub(crate) fn rpus(&self, track: TrackId) -> Option<&dovi::History> {
+        Some(&self.tracks.get(&track)?.algorithm.rpus)
+    }
+
     pub(crate) fn sequence(
         &self,
         track: TrackId,
@@ -159,6 +164,9 @@ impl Producers<Av1> {
 }
 
 impl Algorithm for Av1 {
+    fn begin_record(&mut self, record: RecordContext<'_>) {
+        self.rpus.begin(record);
+    }
     const VIEWS: &'static [ViewDescriptor] = &[ViewDescriptor {
         key: Key::literal("av1-pictures"),
         title: "Picture assembly and redisplay",
@@ -169,9 +177,11 @@ impl Algorithm for Av1 {
         self.end_picture(graph);
     }
     fn reset(&mut self, graph: &mut PresentationIndex) {
+        self.rpus.reset();
         self.reset_references(graph);
     }
     fn discard_configuration(&mut self) {
+        self.rpus.reset();
         self.sequence = None;
     }
     fn invalidates_configuration() -> bool {
@@ -226,6 +236,13 @@ impl Algorithm for Av1 {
             }
         }
 
+        for unit in units().filter(|unit| is_metadata(unit)) {
+            let raw = source.slice_bytes(unit.byte_range.clone())?;
+            match Av1Obu::decode_exact(raw) {
+                Ok(obu) => p.state.rpus.av1(unit, &obu),
+                Err(_) => p.state.rpus.reset(),
+            }
+        }
         Ok(())
     }
     fn process(p: &mut RecordProducer<'_, Self>, record: RecordContext<'_>) -> AnalyzerResult<()> {
@@ -237,6 +254,10 @@ impl Algorithm for Av1 {
         }
         Ok(())
     }
+}
+
+fn is_metadata(unit: &SubUnit) -> bool {
+    matches!(unit.kind, SubUnitKind::Tagged{schema:crate::units::AV1_OBU,code} if code==Av1ObuType::Metadata.as_u8())
 }
 
 fn is_obu(u: &SubUnit) -> bool {
@@ -251,6 +272,7 @@ fn is_obu(u: &SubUnit) -> bool {
 
 impl RecordProducer<'_, Av1> {
     fn install(&mut self, id: ConfigurationId, sequence: Av1SequenceHeader) {
+        self.state.rpus.reset();
         let sequence = Arc::new(sequence);
         self.state.sequences.insert(id, sequence.clone());
         self.state.sequence = Some(sequence);
@@ -300,6 +322,7 @@ impl RecordProducer<'_, Av1> {
                     Err(_) => self.damage(vec![unit.id]),
                 }
             }
+            Av1ObuType::Metadata => self.state.rpus.av1(unit, &obu),
             Av1ObuType::TemporalDelimiter => self.state.end_picture(self.graph),
             Av1ObuType::TileGroup | Av1ObuType::RedundantFrameHeader => {
                 self.av1_continuation(obu, unit.id);

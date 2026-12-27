@@ -1,6 +1,9 @@
 //! Common configuration history. Each installed producer owns only its
 //! codec state. A new track starts empty, even on a retained live snapshot.
 mod av1;
+pub(crate) mod dovi;
+mod nal;
+pub(crate) use nal::NalConfig;
 mod vp;
 pub(crate) use av1::Av1;
 pub(crate) use vp::{Vp8, Vp9};
@@ -22,6 +25,9 @@ pub(crate) trait Algorithm:
 {
     const VIEWS: &'static [ViewDescriptor] = &[];
     fn process(p: &mut RecordProducer<'_, Self>, record: RecordContext<'_>) -> AnalyzerResult<()>;
+    // Runs before configuration-only records and unsupported samples can
+    // return early. Algorithms that retain per-description state must see both.
+    fn begin_record(&mut self, _record: RecordContext<'_>) {}
     fn end(&mut self, _graph: &mut PresentationIndex) {}
     fn reset(&mut self, _graph: &mut PresentationIndex) {}
     fn discard_configuration(&mut self) {}
@@ -132,6 +138,7 @@ impl<A: Algorithm> Producers<A> {
             state.pending_configuration = false;
         }
         state.epoch = epoch;
+        state.algorithm.begin_record(record);
         if is_sample {
             let active = state
                 .config

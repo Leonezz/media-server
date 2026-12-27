@@ -12,6 +12,12 @@ use wire_codec::{
 use super::Request;
 use crate::{ProbeError, output::Report};
 
+struct Context<'a> {
+    view: &'a InspectView,
+    record: Option<FrameId>,
+    dependencies: analyzer_core::FieldDependencies,
+}
+
 pub(super) struct Output<'a> {
     pub(super) request: &'a Request,
     session: &'a AnalysisSession,
@@ -104,6 +110,28 @@ impl<'a> Output<'a> {
             self.report
                 .partial(json!({"code":"parse_error","layer":layer}));
         }
+        // This command inspects syntax. No picture reconstruction or tone
+        // mapping takes place, even when every metadata field is available.
+        if let Some(rpus) = analyzer_inputs::inspect::dolby_vision_metadata(view) {
+            meta["dolby_vision"] = json!({
+                "metadata":{"readable":rpus.readable,"partial":rpus.partial,"damaged":rpus.damaged,"budget_limited":rpus.budget_limited},
+                "enhancement_layer_reconstruction":"unsupported",
+                "dynamic_mapping_applied":false
+            });
+        }
+        // A path filter, focus or page must not hide a missing dependency.
+        let dependencies = view.field_dependencies(self.session);
+        let missing = dependencies
+            .values()
+            .filter(|d| matches!(d, analyzer_core::FieldDependency::Missing))
+            .count();
+        if missing != 0 {
+            self.report
+                .partial(json!({"code":"missing_context","layer":layer,"count":missing}));
+        }
+        if !dependencies.is_empty() {
+            meta["dependencies"] = json!({"total":dependencies.len(),"missing":missing});
+        }
         self.layers.push(meta);
         self.tree(
             &view.tree,
@@ -111,7 +139,11 @@ impl<'a> Output<'a> {
             base,
             None,
             focus,
-            node.frame_id.map(|id| (view, id)),
+            Some(Context {
+                view,
+                record: node.frame_id,
+                dependencies,
+            }),
         );
         Ok(())
     }
@@ -123,7 +155,7 @@ impl<'a> Output<'a> {
         base: Option<usize>,
         attachment: Option<Value>,
         focus: Option<BitPos>,
-        context: Option<(&InspectView, FrameId)>,
+        context: Option<Context<'_>>,
     ) {
         let id = self.trees.len();
         let coverage = tree.coverage();
@@ -139,13 +171,18 @@ impl<'a> Output<'a> {
             "omitted_entries":coverage.omitted_entries,"budget_exhausted":coverage.budget_exhausted,
             "root_ok":coverage.root_ok,"diagnostics":diagnostics,"diagnostic_count":tree.diagnostics.len(),
             "ebsp_escapes":tree.ebsp_escapes}));
-        if coverage.is_partial() || !coverage.root_ok || !tree.diagnostics.is_empty() {
-            self.report.partial(
-                json!({"code":if coverage.budget_exhausted {"budget_exceeded"}
-                else if !coverage.root_ok || !tree.diagnostics.is_empty() {"syntax_diagnostic"}
-                else if coverage.opaque_ranges > 0 {"opaque_payload"}
-                else {"omitted_ranges"},"tree":id}),
-            );
+        for (present, code) in [
+            (coverage.budget_exhausted, "budget_exceeded"),
+            (
+                !coverage.root_ok || tree.diagnostics.iter().any(|d| !d.is_budget_exhaustion()),
+                "syntax_diagnostic",
+            ),
+            (coverage.opaque_ranges != 0, "opaque_payload"),
+            (coverage.omitted_ranges != 0, "omitted_ranges"),
+        ] {
+            if present {
+                self.report.partial(json!({"code":code,"tree":id}));
+            }
         }
         let target = focus.and_then(|pos| match tree.node_at_bit(pos) {
             BitHit::Node(id) => Some(id),
@@ -182,9 +219,20 @@ impl<'a> Output<'a> {
             }
             if self.matched >= cursor && self.rows.len() < limit {
                 let mut row = node_row(tree, id, node, base);
+                if let Some(dependency) =
+                    context.as_ref().and_then(|c| c.dependencies.get(&node_id))
+                {
+                    row["dependency"] = json!(dependency);
+                }
                 if self.request.explain {
                     row["explanation"] = explanation(FieldExplanation::new(node));
-                    if let Some((view, record)) = context {
+                    if let Some(Context {
+                        view,
+                        record: Some(record),
+                        ..
+                    }) = &context
+                    {
+                        let record = *record;
                         if let Some(clock) = view.composition_clock(self.session, record, node.id) {
                             row["explanation"]["clock"] = json!(clock);
                         }

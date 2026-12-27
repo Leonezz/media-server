@@ -1,5 +1,7 @@
 use crate::ingest::flv::FlvSession;
 use crate::{MatroskaSession, SampleFraming, index::parameters::ParameterQuery};
+mod dovi;
+pub use dovi::{DolbyVisionMetadata, dolby_vision_metadata};
 mod framing;
 mod http;
 pub use analyzer_core::inspect::*;
@@ -56,6 +58,14 @@ use crate::{
 };
 
 impl Inspector for crate::index::SessionIndex {
+    fn field_dependencies(
+        &self,
+        session: &AnalysisSession,
+        view: &InspectView,
+    ) -> FieldDependencies {
+        dovi::dependencies(self, session, view)
+    }
+
     fn transport_payload(
         &self,
         target: InspectTarget,

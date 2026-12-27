@@ -116,6 +116,9 @@ pub enum HevcNaluType {
 }
 
 impl HevcNaluType {
+    /// An application-specific candidate, not sufficient to identify an RPU.
+    pub const DOLBY_VISION_CANDIDATE: Self = Self::Unspecified(62);
+
     pub fn try_from_u8(val: u8) -> HevcCodecResult<Self> {
         if val > 63 {
             return Err(HevcCodecError::InvalidNaluType(val));
@@ -408,6 +411,14 @@ impl HevcNaluHeader {
         self.layer_id.get() == 0 && self.nal_unit_type.is_vcl()
     }
 
+    /// Check every discriminator. Unspecified NAL units can carry unrelated data.
+    pub fn is_dolby_vision(self, first_payload_byte: Option<u8>) -> bool {
+        self.nal_unit_type == HevcNaluType::DOLBY_VISION_CANDIDATE
+            && self.layer_id == HevcLayerId::BASE
+            && self.temporal_id_plus1 == HevcTemporalIdPlus1::TID0
+            && first_payload_byte == Some(codec_video_metadata::dovi::NAL_PREFIX)
+    }
+
     /// Read a NAL header without consuming or copying the following EBSP.
     pub fn from_prefix(nal: &[u8]) -> HevcCodecResult<Self> {
         Self::from_bytes(
@@ -610,11 +621,7 @@ impl WireInspectWith<&HevcParameterSets> for HevcNalUnit {
         // Unspecified NAL units can carry other vendors' data. Require all
         // transport discriminants and the RPU prefix before interpreting it.
         let mut prefix = [0];
-        let dolby = header.nal_unit_type == HevcNaluType::Unspecified(62)
-            && header.layer_id == HevcLayerId::BASE
-            && header.temporal_id_plus1 == HevcTemporalIdPlus1::TID0
-            && c.peek_up_to(&mut prefix) == 1
-            && prefix[0] == codec_video_metadata::dovi::NAL_PREFIX;
+        let dolby = header.is_dolby_vision((c.peek_up_to(&mut prefix) == 1).then_some(prefix[0]));
         let field = if matches!(header.nal_unit_type, HevcNaluType::Unspecified(_)) && !dolby {
             f.unspecified_payload
         } else {
