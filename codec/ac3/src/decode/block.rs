@@ -226,7 +226,7 @@ impl Blocks {
             let limit = if self.coupling.active() {
                 Some(self.coupling.start)
             } else {
-                self.extension.start()
+                self.extension.start().map(|s| s.bin)
             };
             for (band, &start) in REMATRIX[..4].iter().enumerate() {
                 if limit.is_some_and(|end| start >= end) {

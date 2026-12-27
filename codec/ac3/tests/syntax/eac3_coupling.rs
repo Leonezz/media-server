@@ -525,39 +525,129 @@ fn only_participants_receive_the_shared_signal_in_speaker_order() {
     assert_eq!(decoder.decode_eac3(&data).unwrap(), next);
 }
 
+// Only L uses spectral extension. The right speaker still needs the
+// original SPX seam to interpret both enhanced coupling strategies.
+fn retained_seam(begin: u64) -> Vec<u8> {
+    sized_frame(128, 0, 0, 3, 2, |b| {
+        plan(b, 0, &[1], false);
+        for t in 0..6 {
+            b.write_bits(5, 0).unwrap();
+            if t == 0 {
+                b.write_bits(12, 0b110_00_000_000_0).unwrap();
+                b.write_bits(7, 0b11111_00).unwrap();
+                for _ in 0..3 {
+                    b.write_bits(6, 16).unwrap();
+                }
+            } else {
+                b.write_bits(2, 0).unwrap();
+            }
+            if t < 2 {
+                b.write_bit(true);
+                b.write_bits(4, if t == 0 { 2 } else { begin }).unwrap();
+                b.write_bit(false);
+            }
+            b.write_bit(false);
+            if t == 0 {
+                b.write_bits(11, 0).unwrap(); // two one-band amplitudes and reserved bit
+                b.write_bits(2, 0).unwrap();
+                exponents(b, 37, 49);
+            } else {
+                b.write_bits(5, 0).unwrap(); // reuse both amplitudes and rematrix flags
+            }
+            allocation(b, t);
+        }
+    })
+}
+
+#[test]
+fn enhanced_bounds_keep_the_spx_source_even_for_non_extending_outputs() {
+    let bytes = retained_seam(2);
+    let report = Decoder::new().inspect_eac3(bytes.clone().into());
+    let frame = report.parsed.unwrap();
+    assert_eq!(Decoder::new().decode_eac3(&bytes).unwrap(), frame);
+    coverage(&report.tree, bytes.len());
+    let boundary = report
+        .tree
+        .find_by_path("body.bits.audblk[0].spxbegf")
+        .unwrap()
+        .span;
+    let bits = boundary.start.to_wire_bits() as usize..boundary.end.to_wire_bits() as usize;
+    assert_eq!(bits.len(), 3);
+    for (idx, block) in frame.blocks.iter().enumerate() {
+        assert_eq!(block.coupling.as_ref().unwrap().band_ends, [49]);
+        for (i, ch) in block.channels.iter().enumerate() {
+            assert_eq!(ch.spectral_extension.is_some(), i == 0);
+            assert!(parameters(ch).sources.contains(&bits));
+            assert_eq!(ch.window.current_dependencies.contains(&bits), idx > 0);
+        }
+    }
+    let bad = retained_seam(3);
+    let report = Decoder::new().inspect_eac3(bad.clone().into());
+    for result in [report.parsed, Decoder::new().decode_eac3(&bad)] {
+        assert!(matches!(
+            result,
+            Err(Ac3Error::Block {
+                block: 1,
+                field: "ecplbegf",
+                value: 3
+            })
+        ));
+    }
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("body.bits.audblk[1].coupling.ecplbegf")
+            .unwrap()
+            .status,
+        NodeStatus::Invalid
+    );
+}
+
 // The same 37..145 bins are coded throughout. Changes to the band grid
 // do not require new exponents. The two coordinate formats cannot share
 // amplitude words, even if the participating speakers stay the same.
 fn switch_modes(omit_update: Option<usize>) -> Vec<u8> {
     sized_frame(192, 0, 0, 3, 2, |b| {
-        plan(b, 0, &[1, 2, 3], false);
+        plan(b, 0, &[1, 2, 3, 4, 5], false);
         for t in 0..6 {
             b.write_bits(6, 0).unwrap();
             match t {
-                0 | 2 | 3 => {
+                0 | 2..=5 => {
                     b.write_bit(true);
                     b.write_bits(8, 0x26).unwrap();
                     b.write_bit(t != 2);
                     if t != 2 {
-                        b.write_bits(4, if t == 0 { 0b1011 } else { 0 }).unwrap();
+                        b.write_bits(
+                            4,
+                            match t {
+                                0 | 4 => 0b1011,
+                                5 => 0b0010,
+                                _ => 0,
+                            },
+                        )
+                        .unwrap();
                     }
                 }
                 1 => b.write_bits(11, 0b000_0000_1100).unwrap(),
                 _ => {}
             }
             if t == 1 {
-                for _ in 0..2 {
-                    b.write_bit(true);
+                for ch in 0..2 {
+                    b.write_bit(ch != 0 || omit_update != Some(t));
                     b.write_bits(2, 0).unwrap();
                     for _ in 0..8 {
                         b.write_bits(8, 0x20).unwrap();
                     }
                 }
             } else {
-                let bands = if t < 3 { 6 } else { 9 };
+                let bands = match t {
+                    3 => 9,
+                    5 => 8,
+                    _ => 6,
+                };
                 b.write_bit(false);
                 for ch in 0..2 {
-                    let refresh = t <= 3 && !(ch == 0 && Some(t) == omit_update);
+                    let refresh = t != 4 && !(ch == 0 && Some(t) == omit_update);
                     if t != 0 {
                         b.write_bit(refresh);
                         if ch > 0 {
@@ -599,11 +689,11 @@ fn joins_survive_standard_coupling_but_coordinates_must_be_refreshed() {
     assert_eq!(report.parsed.unwrap(), plain);
     coverage(&report.tree, data.len());
     let joined = [49, 61, 73, 85, 109, 145];
-    for (t, size) in [6, 8, 6, 9, 9, 9].into_iter().enumerate() {
+    for (t, size) in [6, 8, 6, 9, 6, 8].into_iter().enumerate() {
         let block = &plain.blocks[t];
         let coupling = block.coupling.as_ref().unwrap();
         assert_eq!(coupling.band_ends.len(), size);
-        if t == 0 || t == 2 {
+        if matches!(t, 0 | 2 | 4) {
             assert_eq!(coupling.band_ends, joined);
         }
         if t == 1 {
@@ -611,6 +701,13 @@ fn joins_survive_standard_coupling_but_coordinates_must_be_refreshed() {
         } else {
             let info = parameters(&block.channels[0]);
             assert_eq!(info.amplitudes.len(), size);
+            if t == 4 {
+                let earlier = parameters(&plain.blocks[3].channels[0]);
+                let prefix = earlier.sources[1].start;
+                assert_eq!(info.amplitudes, earlier.amplitudes[..6]);
+                assert!(info.sources.contains(&(prefix..prefix + 30)));
+                assert!(!info.sources.contains(&earlier.sources[1]));
+            }
             if t == 2 {
                 for n in 9..13 {
                     let node = report
@@ -628,18 +725,23 @@ fn joins_survive_standard_coupling_but_coordinates_must_be_refreshed() {
         }
     }
     let next = decoder.clone().decode_eac3(&data).unwrap();
-    for t in [2, 3] {
+    for t in [1, 2, 3, 5] {
+        let (path, expected) = if t == 1 {
+            ("coordinates", "cplcoe")
+        } else {
+            ("ecpl_coordinates", "ecplparam1e")
+        };
         let invalid = switch_modes(Some(t));
         let report = decoder.inspect_eac3(invalid.clone().into());
         for result in [report.parsed, decoder.decode_eac3(&invalid)] {
             assert!(
-                matches!(result,Err(Ac3Error::Block{block,field:"ecplparam1e",value:0}) if usize::from(block)==t)
+                matches!(result,Err(Ac3Error::Block{block,field,value:0}) if field == expected && usize::from(block)==t)
             );
         }
         let node = report
             .tree
             .find_by_path(&format!(
-                "body.bits.audblk[{t}].coupling.ecpl_coordinates[0].ecplparam1e"
+                "body.bits.audblk[{t}].coupling.{path}[0].{expected}"
             ))
             .unwrap();
         assert_eq!(node.status, NodeStatus::Invalid);
