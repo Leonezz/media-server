@@ -121,6 +121,9 @@ jobs:
               wire/*|media-standards/*|rate-meter/*|utils/*)
                 denied="$pure|codec-[a-z0-9-]+|[a-z0-9-]+-formats|media-core" ;;
               codec/*) denied="$pure|media-core|[a-z0-9-]+-adapter" ;;
+              # IANA registries are shared constants, below both wire formats and protocol engines.
+              # Include rtp-session, the package name of proto/rtp.
+              formats/iana/*) denied="$pure|media-core|codec-[a-z0-9-]+|[a-z0-9-]+-(formats|adapter|proto)|rtp-session" ;;
               formats/flv/*|formats/moq/*) denied="$pure|media-core" ;;
               formats/*) denied="$pure|media-core|codec-[a-z0-9-]+" ;;
               adapters/*|media-core/*) denied="$pure" ;;
