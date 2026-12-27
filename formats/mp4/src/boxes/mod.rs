@@ -69,9 +69,12 @@ pub use streaming::{
     TrackExtensionPropertiesBox, TrackFragmentRandomAccessBox, TrackFragmentRandomAccessEntry,
 };
 pub use stsd::{
-    AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, HevcSampleEntryKind,
-    PixelAspectRatioBox, ProResSampleEntryKind, QuickTimeImageDescription, SampleDescriptionBox,
-    SampleEntry, VisualSampleEntryHeader,
+    AudioSampleEntryHeader, Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox,
+    Av2Sample, Av2SampleEntryKind, AvcSampleEntryKind, BitRateBox, CmafAv2Sequence,
+    HevcSampleEntryKind, InBandAv2CodecConfigurationBox, OutOfBandAv2CodecConfigurationBox,
+    PixelAspectRatioBox, PixelChannelId, PixelSubsampling, ProResSampleEntryKind,
+    QuickTimeImageDescription, SampleDescriptionBox, SampleEntry, VisualSampleEntryHeader,
+    VvcSampleEntryKind,
 };
 pub use subtitle::{WebVttCueBox, WebVttSample};
 pub use tkhd::{TrackHeaderBox, TrackHeaderFlags};

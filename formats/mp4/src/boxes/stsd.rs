@@ -1,8 +1,14 @@
 use std::borrow::Cow;
 
+mod av2;
 mod prores;
 mod wave;
 
+pub use av2::{
+    Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
+    CmafAv2Sequence, InBandAv2CodecConfigurationBox, OutOfBandAv2CodecConfigurationBox,
+    PixelChannelId, PixelSubsampling,
+};
 pub use prores::{ProResSampleEntryKind, QuickTimeImageDescription};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -18,15 +24,16 @@ use crate::{
             TrackEncryptionBox,
         },
         media_ext::{
-            ChannelLayoutBox, CleanApertureBox, ColourInformationBox, ContentLightLevelBox,
-            FieldHandlingBox, MasteringDisplayColourVolumeBox, VisualSampleExtensions,
+            ChannelLayoutBox, CleanApertureBox, ColourInformationBox, ColourType,
+            ContentLightLevelBox, FieldHandlingBox, MasteringDisplayColourVolumeBox,
+            VisualSampleExtensions,
         },
     },
     descriptors::EsdsBox,
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::{
-        FullBoxHeader, RawBox, decode_atom_list, decode_child_boxes, decode_child_boxes_at,
+        FullBoxHeader, RawBox, decode_child_boxes, decode_child_boxes_at, decode_list_at,
         encode_box, encode_raw_box, finish_exact_sub,
     },
 };
@@ -823,7 +830,36 @@ impl HevcSampleEntryKind {
     }
 }
 
-/// Strongly-typed `stsd` Sample Entry (ISO/IEC 14496-12 / -14 / -15, AV1, VPx, ProRes, Opus, AC-3 and E-AC-3).
+/// Registered VVC visual sample entries. Neither code declares a NAL length width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "mp4.vvc_sample_entry", spec = media_standards::MP4RA_CODECS_20261227)]
+pub enum VvcSampleEntryKind {
+    /// Parameter sets occur only in sample entries.
+    #[inspect(value = 0x7676_6331, label = "vvc1")]
+    Vvc1,
+    /// Parameter sets can occur in sample entries or samples.
+    #[inspect(value = 0x7676_6931, label = "vvi1")]
+    Vvi1,
+}
+
+impl VvcSampleEntryKind {
+    pub const fn from_fourcc(format: FourCC) -> Option<Self> {
+        match format {
+            FourCC::VVC1 => Some(Self::Vvc1),
+            FourCC::VVI1 => Some(Self::Vvi1),
+            _ => None,
+        }
+    }
+
+    pub const fn fourcc(self) -> FourCC {
+        match self {
+            Self::Vvc1 => FourCC::VVC1,
+            Self::Vvi1 => FourCC::VVI1,
+        }
+    }
+}
+
+/// Strongly-typed `stsd` sample entry, selected by its enclosing box type.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sample_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.5.2.2", semantics = "8.5.2.3")]
 #[wire_scope(
@@ -870,6 +906,20 @@ impl HevcSampleEntryKind {
     direct_only,
     semantics = "8.5.2.1",
     doc = "Raw codec-specific configuration box payload (`avcC`, `hvcC`, `av1C`, `vpcC`, `dOps`, 3-byte `dac3`, or variable-length `dec3`)."
+)]
+#[wire_opaque(
+    vvcc,
+    direct_only,
+    spec = media_standards::MP4RA_SAMPLE_ENTRY_BOXES_20261227,
+    reference(spec = media_standards::MP4RA_CODECS_20261227, role = informative),
+    doc = "VVC configuration box payload in its entirety. No decoder record layout is inferred."
+)]
+#[wire_scope(
+    pixi,
+    direct_only,
+    spec = media_standards::AV2_ISOBMFF_20261221,
+    semantics = "3.2.3.2",
+    doc = "Pixel information for the first embedded layer of the first extended layer."
 )]
 #[wire_scope(
     pasp,
@@ -1007,9 +1057,30 @@ pub enum SampleEntry {
         btrt: Option<BitRateBox>,
         visual_ext: VisualSampleExtensions,
     },
+    Vvc {
+        kind: VvcSampleEntryKind,
+        visual: VisualSampleEntryHeader,
+        /// All bytes following the `vvcC` box header, including any FullBox fields.
+        vvcc: Bytes,
+        pasp: Option<PixelAspectRatioBox>,
+        btrt: Option<BitRateBox>,
+        visual_ext: VisualSampleExtensions,
+    },
     Av1 {
         visual: VisualSampleEntryHeader,
         av1c: Bytes,
+        pasp: Option<PixelAspectRatioBox>,
+        btrt: Option<BitRateBox>,
+        visual_ext: VisualSampleExtensions,
+    },
+    Av2 {
+        visual: VisualSampleEntryHeader,
+        /// Determines both the sample entry and its required direct child.
+        config: Av2CodecConfiguration,
+        pixi: Option<Av2PixelInformationBox>,
+        /// Additional colour descriptions (e.g. ICC). The nclx description,
+        /// when present, always occupies visual_ext.colr.
+        additional_colr: Vec<ColourInformationBox>,
         pasp: Option<PixelAspectRatioBox>,
         btrt: Option<BitRateBox>,
         visual_ext: VisualSampleExtensions,
@@ -1158,6 +1229,37 @@ impl SampleEntry {
                 pasp,
                 btrt,
                 visual_ext,
+            });
+        }
+        if let Some(kind) = VvcSampleEntryKind::from_fourcc(format) {
+            let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
+            let (vvcc, pasp, btrt, visual_ext) = extract_visual_children(c, format, FourCC::VVCC)?;
+            return Ok(Self::Vvc {
+                kind,
+                visual,
+                vvcc,
+                pasp,
+                btrt,
+                visual_ext,
+            });
+        }
+        if let Some(kind) = Av2SampleEntryKind::from_fourcc(format) {
+            let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
+            let mut children = VisualChildren::default();
+            children.read(c, format, VisualEntry::Av2(kind))?;
+            let config = children.av2.ok_or(Mp4FormatError::MissingRequiredBox {
+                parent: format,
+                child: kind.config_fourcc(),
+            })?;
+            config.check_pixi(children.pixi.as_ref(), &children.visual_ext)?;
+            return Ok(Self::Av2 {
+                visual,
+                config,
+                pixi: children.pixi,
+                additional_colr: children.additional_colr,
+                pasp: children.pasp,
+                btrt: children.btrt,
+                visual_ext: children.visual_ext,
             });
         }
         if format == FourCC::AV01 {
@@ -1481,7 +1583,9 @@ impl SampleEntry {
             Self::ProRes { visual, .. }
             | Self::Avc { visual, .. }
             | Self::Hevc { visual, .. }
+            | Self::Vvc { visual, .. }
             | Self::Av1 { visual, .. }
+            | Self::Av2 { visual, .. }
             | Self::Vp8 { visual, .. }
             | Self::Vp9 { visual, .. }
             | Self::Encrypted {
@@ -1516,7 +1620,9 @@ impl SampleEntry {
         match self {
             Self::Avc { avcc, .. } => Some(avcc),
             Self::Hevc { hvcc, .. } => Some(hvcc),
+            Self::Vvc { vvcc, .. } => Some(vvcc),
             Self::Av1 { av1c, .. } => Some(av1c),
+            Self::Av2 { config, .. } => Some(config.as_bytes()),
             Self::Vp8 { vpcc, .. } | Self::Vp9 { vpcc, .. } => Some(vpcc),
             Self::Mp4a { esds, .. } => esds
                 .es_descriptor
@@ -1537,7 +1643,9 @@ impl SampleEntry {
             Self::ProRes { kind, .. } => kind.fourcc(),
             Self::Eac3 { .. } => FourCC::EC_3,
             Self::Hevc { kind, .. } => kind.fourcc(),
+            Self::Vvc { kind, .. } => kind.fourcc(),
             Self::Av1 { .. } => FourCC::AV01,
+            Self::Av2 { config, .. } => config.kind().fourcc(),
             Self::Vp8 { .. } => FourCC::VP08,
             Self::Vp9 { .. } => FourCC::VP09,
             Self::Mp4a { .. } => FourCC::MP4A,
@@ -1624,6 +1732,54 @@ impl SampleEntry {
                 btrt,
                 visual_ext,
             )?,
+            Self::Vvc {
+                visual,
+                vvcc,
+                pasp,
+                btrt,
+                visual_ext,
+                ..
+            } => encode_visual_entry(
+                &mut body,
+                visual,
+                FourCC::VVCC,
+                vvcc,
+                pasp,
+                btrt,
+                visual_ext,
+            )?,
+            Self::Av2 {
+                visual,
+                config,
+                pixi,
+                additional_colr,
+                pasp,
+                btrt,
+                visual_ext,
+            } => {
+                config.check_pixi(pixi.as_ref(), visual_ext)?;
+                if (!additional_colr.is_empty() && visual_ext.colr.is_none())
+                    || additional_colr
+                        .iter()
+                        .any(|c| matches!(c.colour_type, ColourType::Nclx { .. }))
+                {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: config.kind().fourcc(),
+                        field: "additional_colr",
+                        reason: "only non-nclx descriptions may follow the primary colr".into(),
+                    });
+                }
+                let mut w = ByteWriter::new(&mut body);
+                visual.encode(&mut w)?;
+                w.write_slice(&encode_box(config.kind().config_fourcc(), config)?);
+                if let Some(pixi) = pixi {
+                    w.write_slice(&encode_box(FourCC::PIXI, pixi)?);
+                }
+                write_extensions(&mut w, pasp, btrt, visual_ext)?;
+                for colr in additional_colr {
+                    w.write_slice(&encode_box(FourCC::COLR, colr)?);
+                }
+            }
             Self::Av1 {
                 visual,
                 av1c,
@@ -2130,18 +2286,57 @@ fn extract_visual_children<C: ByteCursor>(
 
 enum VisualEntry<'a> {
     Record(FourCC),
+    Av2(Av2SampleEntryKind),
     QuickTime(&'a mut QuickTimeImageDescription),
 }
 
 #[derive(Default)]
 struct VisualChildren {
     record: Option<Bytes>,
+    av2: Option<Av2CodecConfiguration>,
+    pixi: Option<Av2PixelInformationBox>,
+    additional_colr: Vec<ColourInformationBox>,
     pasp: Option<PixelAspectRatioBox>,
     btrt: Option<BitRateBox>,
     visual_ext: VisualSampleExtensions,
 }
 
 impl VisualChildren {
+    fn read_colr(&mut self, sub: &mut impl ByteCursor, parent: FourCC) -> Mp4FormatResult<()> {
+        let primary = &mut self.visual_ext.colr;
+        let parsed = sub.scope(SampleEntry::F.colr, |c| {
+            let parsed = ColourInformationBox::decode_wire(c)?;
+            if matches!(parsed.colour_type, ColourType::Nclx { .. })
+                && primary
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.colour_type, ColourType::Nclx { .. }))
+            {
+                return Err(c.field_error(
+                    ColourInformationBox::F.colour_type,
+                    Mp4FormatError::InvalidField {
+                        box_type: parent,
+                        field: "colour_type",
+                        reason: "duplicate nclx description".into(),
+                    },
+                ));
+            }
+            Ok(parsed)
+        })?;
+        finish_exact_sub(sub)?;
+        // AV2 permits ICC profiles alongside one nclx. Keep nclx in the
+        // primary slot independently of the physical order of the children.
+        if matches!(parsed.colour_type, ColourType::Nclx { .. }) {
+            if let Some(previous) = primary.replace(parsed) {
+                self.additional_colr.insert(0, previous);
+            }
+        } else if primary.is_some() {
+            self.additional_colr.push(parsed);
+        } else {
+            *primary = Some(parsed);
+        }
+        Ok(())
+    }
+
     fn read(
         &mut self,
         c: &mut impl ByteCursor,
@@ -2151,19 +2346,65 @@ impl VisualChildren {
         let f = &SampleEntry::F;
         let terminator =
             matches!(entry, VisualEntry::QuickTime(_)).then_some((parent, f.terminator));
-        let terminated = decode_atom_list(
+        // Check the original type field while the header is still in scope,
+        // including for a large-size box whose size follows the FourCC.
+        let required = match entry {
+            VisualEntry::Av2(kind) => Some(kind.config_fourcc()),
+            VisualEntry::Record(FourCC::VVCC) => Some(FourCC::VVCC),
+            _ => None,
+        };
+        let mut seen_config = false;
+        let mut seen_pixi = false;
+        let terminated = decode_list_at(
             c,
-            f.child_box,
-            f.box_header,
-            f.box_payload,
+            (f.child_box, f.box_header, f.box_payload),
+            0,
             terminator,
-            |hdr, sub| {
+            |t| {
+                let Some(expected) = required else {
+                    return Ok(());
+                };
+                if matches!(t, FourCC::AV2C | FourCC::AU2C | FourCC::VVCC) && t != expected {
+                    return Err(Mp4FormatError::UnexpectedBoxType {
+                        expected,
+                        actual: t,
+                    });
+                }
+                let duplicate = if t == expected {
+                    std::mem::replace(&mut seen_config, true)
+                } else if expected != FourCC::VVCC && t == FourCC::PIXI {
+                    std::mem::replace(&mut seen_pixi, true)
+                } else {
+                    false
+                };
+                if duplicate {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: parent,
+                        field: "box_type",
+                        reason: format!("duplicate {t} box"),
+                    });
+                }
+                Ok(())
+            },
+            |hdr, sub, _| {
                 let t = hdr.box_type;
-                if let VisualEntry::Record(kind) = &entry
+                if let VisualEntry::Av2(kind) = &entry
+                    && t == kind.config_fourcc()
+                {
+                    self.av2 = Some(Av2CodecConfiguration::decode_wire_with(sub, *kind)?);
+                } else if t == FourCC::PIXI && matches!(entry, VisualEntry::Av2(_)) {
+                    self.pixi = Some(sub.scope(f.pixi, Av2PixelInformationBox::decode_wire)?);
+                    finish_exact_sub(sub)?;
+                } else if let VisualEntry::Record(kind) = &entry
                     && t == *kind
                     && self.record.is_none()
                 {
-                    self.record = Some(sub.remaining_bytes(f.codec_config));
+                    let field = if t == FourCC::VVCC {
+                        f.vvcc
+                    } else {
+                        f.codec_config
+                    };
+                    self.record = Some(sub.remaining_bytes(field));
                 } else if t == FourCC::PASP && self.pasp.is_none() {
                     let parsed = sub.scope(f.pasp, PixelAspectRatioBox::decode_wire)?;
                     finish_exact_sub(sub)?;
@@ -2172,10 +2413,10 @@ impl VisualChildren {
                     let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
                     finish_exact_sub(sub)?;
                     self.btrt = Some(parsed);
-                } else if t == FourCC::COLR && self.visual_ext.colr.is_none() {
-                    let parsed = sub.scope(f.colr, ColourInformationBox::decode_wire)?;
-                    finish_exact_sub(sub)?;
-                    self.visual_ext.colr = Some(parsed);
+                } else if t == FourCC::COLR
+                    && (self.visual_ext.colr.is_none() || matches!(entry, VisualEntry::Av2(_)))
+                {
+                    self.read_colr(sub, parent)?;
                 } else if t == FourCC::CLAP && self.visual_ext.clap.is_none() {
                     let parsed = sub.scope(f.clap, CleanApertureBox::decode_wire)?;
                     finish_exact_sub(sub)?;

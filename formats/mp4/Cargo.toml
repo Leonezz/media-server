@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+codec-av2 = { workspace = true }
 media-standards = { workspace = true }
 yams-diagnostics = { workspace = true }
 bytes = { workspace = true }

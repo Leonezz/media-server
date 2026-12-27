@@ -1,6 +1,8 @@
 use std::io;
 
 use thiserror::Error;
+
+use codec_av2::errors::Av2CodecError;
 use wire_codec::WireCodecError;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
@@ -13,6 +15,18 @@ pub enum Mp4FormatError {
 
     #[error("wire codec error: {0}")]
     Wire(#[from] WireCodecError),
+
+    #[error("invalid au2C capability: {0}")]
+    Av2Capability(#[source] Av2CodecError),
+
+    #[error("AV2 OBU {index} at byte {offset} in {box_type}: {source}")]
+    Av2Obu {
+        box_type: FourCC,
+        index: u32,
+        offset: usize,
+        #[source]
+        source: Av2CodecError,
+    },
 
     #[error("a zero box size is only permitted at the top level of a file")]
     OpenEndedChild,
@@ -70,6 +84,13 @@ impl Diagnostic for Mp4FormatError {
         Some(match *self {
             Self::Io(ref error) => return error.diagnostic(),
             Self::Wire(ref error) => return error.diagnostic(),
+            Self::Av2Capability(_) => reason!("mp4.av2_capability"),
+            Self::Av2Obu {
+                box_type,
+                index,
+                offset,
+                ..
+            } => reason!("mp4.av2_obu", fourcc = box_type.to_be_u32(), index, offset),
             Self::OpenEndedChild => reason!("mp4.open_ended_child"),
             Self::InvalidBoxSize {
                 box_type,
