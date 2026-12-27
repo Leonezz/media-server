@@ -958,8 +958,7 @@ impl Mp4Stream {
                         draft
                             .container_configs
                             .mp4
-                            .durations
-                            .publish(moof, item.source_row, frame);
+                            .publish_duration(moof, item.source_row, frame);
                     }
                 }
             }
@@ -1077,6 +1076,7 @@ impl Mp4Stream {
         }
         let record = Mp4Record {
             init,
+            duration_omitted: false,
             sync: Some(sync),
             status,
             edited_ns: Some(edit),

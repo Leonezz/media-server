@@ -372,6 +372,8 @@ impl Plan<'_> {
 }
 
 fn duration_rows(session: &AnalysisSession, q: &Query) -> Result<Value, ProbeError> {
+    use analyzer_inputs::ingest::mp4::Mp4DurationLookup;
+
     let index = session.mp4_durations().ok_or(ProbeError::Unavailable(
         "this input has no recorded fragment duration decisions",
     ))?;
@@ -382,15 +384,17 @@ fn duration_rows(session: &AnalysisSession, q: &Query) -> Result<Value, ProbeErr
     // Use the declaration identity selected at layout time. Equal tick counts,
     // track IDs and even fragment offsets can occur under different defaults.
     let rows: Box<dyn Iterator<Item = &Mp4Duration> + '_> = if let Some(id) = q.same_source_as {
-        crate::selection::record(session, id, None)?;
-        let source =
-            index
-                .sample(FrameId(id))
-                .and_then(|r| r.source)
-                .ok_or(ProbeError::Unavailable(
+        let frame = crate::selection::record(session, id, None)?;
+        match session.mp4_duration_source(frame.id) {
+            Mp4DurationLookup::Declared(source) => Box::new(index.uses(source)),
+            // Keep the normal page and capture-wide omission diagnostic.
+            Mp4DurationLookup::Omitted => Box::new(std::iter::empty()),
+            Mp4DurationLookup::Unavailable => {
+                return Err(ProbeError::Unavailable(
                     "no duration declaration recorded for this sample",
-                ))?;
-        Box::new(index.uses(source))
+                ));
+            }
+        }
     } else if let Some(id) = q.selection.record {
         Box::new(index.sample(FrameId(id)).into_iter())
     } else if let Some(id) = moof {

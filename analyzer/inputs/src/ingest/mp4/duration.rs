@@ -8,6 +8,7 @@ use imbl::HashMap;
 use mp4_adapter::fragment::{DurationBinding, FragmentRowResult, SampleDuration};
 use serde::Serialize;
 
+use super::Mp4Records;
 use crate::{FrameId, PacketId, SnapshotVec};
 
 /// The selected declaration. All array indices are zero-based syntax indices.
@@ -28,6 +29,16 @@ pub enum Mp4DurationSource {
         init: PacketId,
         trex: usize,
     },
+}
+
+/// Result of looking up a fragment duration declaration by published record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mp4DurationLookup {
+    Declared(Mp4DurationSource),
+    /// No fragment declaration, including flat samples and configurations.
+    Unavailable,
+    /// The resolver observed the sample, but its decision exceeded the budget.
+    Omitted,
 }
 
 /// One observed layout row. A source with zero ticks is an explicit choice.
@@ -208,15 +219,36 @@ impl Mp4Durations {
         }
         self.rows.push(row);
     }
+}
 
-    pub(super) fn publish(&mut self, moof: PacketId, source_row: usize, frame: FrameId) {
-        let Some(range) = self.fragments.get(&moof) else {
-            return;
-        };
-        if source_row < range.len() {
+impl Mp4Records {
+    pub(super) fn publish_duration(&mut self, moof: PacketId, source_row: usize, frame: FrameId) {
+        let index = &mut self.durations;
+        if let Some(range) = index.fragments.get(&moof)
+            && source_row < range.len()
+        {
             let i = range.start + source_row;
-            self.rows[i].frame = Some(frame);
-            self.frames.insert(frame, i);
+            index.rows[i].frame = Some(frame);
+            index.frames.insert(frame, i);
+        } else if index.omitted != 0 {
+            // The resolver observes every published fragment sample in syntax
+            // order. The budget retains a prefix of those rows, independently
+            // of mdat order. Never allocate a second index for the rest.
+            self.frames
+                .get_mut(&frame)
+                .expect("just published")
+                .duration_omitted = true;
+        }
+    }
+
+    pub(super) fn duration_source(&self, frame: FrameId) -> Mp4DurationLookup {
+        if let Some(row) = self.durations.sample(frame) {
+            row.source
+                .map_or(Mp4DurationLookup::Unavailable, Mp4DurationLookup::Declared)
+        } else if self.frames.get(&frame).is_some_and(|r| r.duration_omitted) {
+            Mp4DurationLookup::Omitted
+        } else {
+            Mp4DurationLookup::Unavailable
         }
     }
 }
@@ -224,10 +256,28 @@ impl Mp4Durations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Inputs, Movie, index::BuiltinSession};
 
     #[test]
     fn a_cutoff_inside_a_fragment_never_reassigns_a_late_frame_or_invents_a_default() {
-        let mut index = Mp4Durations::default();
+        let bytes = include_bytes!("../../../../decode/tests/audio.mp4").as_slice();
+        let session = Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
+        let mut records = session.builtin().unwrap().container_configs.mp4.clone();
+        let mut samples = session
+            .frames
+            .iter()
+            .filter_map(|f| session.mp4_record(f.id)?.clock().map(|_| f.id));
+        let omitted = samples.next().unwrap();
+        let next_fragment = samples.next().unwrap();
+        let retained = samples.next().unwrap();
+        let flat = samples.next().unwrap();
+        let config = session
+            .frames
+            .iter()
+            .find(|f| f.kind == crate::FrameKind::Config)
+            .unwrap()
+            .id;
+        let index = &mut records.durations;
         let init = PacketId(0);
         let moof = PacketId(1);
         let source = Mp4DurationSource::Trex { init, trex: 0 };
@@ -257,16 +307,28 @@ mod tests {
             },
             1,
         );
-        index.publish(moof, 1, FrameId(0));
-        index.publish(PacketId(3), 0, FrameId(1));
-        index.publish(moof, 0, FrameId(2));
+        let before = records.clone();
+        records.publish_duration(moof, 1, omitted);
+        records.publish_duration(PacketId(3), 0, next_fragment);
+        records.publish_duration(moof, 0, retained);
+        let index = &records.durations;
         assert_eq!(index.omitted(), 2);
         assert_eq!(index.fragment(moof).len(), 1);
         assert_eq!(index.fragment(PacketId(3)).len(), 0);
         assert!(index.row(moof, 0, 0, 1).is_none());
-        assert!(index.sample(FrameId(0)).is_none());
-        assert!(index.sample(FrameId(1)).is_none());
-        assert_eq!(index.users(source).collect::<Vec<_>>(), [FrameId(2)]);
-        assert_eq!(index.sample(FrameId(2)).unwrap().ticks, Some(0));
+        for id in [omitted, next_fragment] {
+            assert!(index.sample(id).is_none());
+            assert_eq!(before.duration_source(id), Mp4DurationLookup::Unavailable);
+            assert_eq!(records.duration_source(id), Mp4DurationLookup::Omitted);
+        }
+        for id in [config, flat] {
+            assert_eq!(records.duration_source(id), Mp4DurationLookup::Unavailable);
+        }
+        assert_eq!(index.users(source).collect::<Vec<_>>(), [retained]);
+        assert_eq!(index.sample(retained).unwrap().ticks, Some(0));
+        assert_eq!(
+            records.duration_source(retained),
+            Mp4DurationLookup::Declared(source)
+        );
     }
 }
