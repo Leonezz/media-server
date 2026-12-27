@@ -21,7 +21,9 @@ use wire_codec::{
 };
 use yams_diagnostics::Diagnostic;
 
+mod av2_metadata;
 mod vvc_projection;
+pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
 pub use vvc_projection::VvcProjection;
 
 use super::IngestDraft;
@@ -120,6 +122,7 @@ pub struct AssemblyIndex {
     // Actual additional parameter OBUs selected by each frame. One OBU
     // may supply several tables or operating points.
     av2_parameters: imbl::HashMap<SubUnitId, Box<[SubUnitId]>>,
+    av2_metadata: imbl::HashMap<SubUnitId, Arc<Av2FrameMetadata>>,
     pub(crate) vvc_references: VvcReferenceIndex,
     // Physical VCL/PH-shaped NALs discarded by §7.4.2.2 are still inspectable.
     vvc_discarded: imbl::HashSet<SubUnitId>,
@@ -203,6 +206,12 @@ impl AssemblyIndex {
     /// Source OBUs selected by the actual reference slot transition.
     pub fn av2_sources(&self, first_coded: SubUnitId) -> Option<&Av2FrameSources<SubUnitId>> {
         self.av2_sources.get(&first_coded)
+    }
+
+    /// Declarations selected by this physical frame instruction, including
+    /// a show-existing instruction with its own output metadata.
+    pub fn av2_metadata(&self, first_coded: SubUnitId) -> Option<&Av2FrameMetadata> {
+        self.av2_metadata.get(&first_coded).map(Arc::as_ref)
     }
 
     pub fn frames(&self) -> &SnapshotVec<FrameAssembly> {
@@ -608,6 +617,7 @@ impl AssemblyIndex {
             && codec_av2::decode::check_unit(tu).is_ok();
         let begin = self.frames.len();
         let mut bindings = Vec::new();
+        let mut metadata = Vec::new();
         for frame in tu.frames() {
             let range = frame.obu_range();
             let coded = start + range.start..start + range.end;
@@ -672,6 +682,14 @@ impl AssemblyIndex {
                         selected.push(id);
                     }
                 }
+                if !frame.metadata().is_empty() || !frame.metadata_updates().is_empty() {
+                    let bound = Av2FrameMetadata::bind(frame, |offset, obu| {
+                        let id = parameter(offset, obu)?;
+                        selected.push(id);
+                        Some(id)
+                    })?;
+                    metadata.push((units[coded.start].id, Arc::new(bound)));
+                }
                 Some(())
             })();
             if multi_frame.is_some() != config.multi_frame().is_some()
@@ -712,6 +730,7 @@ impl AssemblyIndex {
         }
         // Commit references and output only after the entire TU has physical origins.
         self.av2_parameters.extend(bindings);
+        self.av2_metadata.extend(metadata);
         if previous.is_none() {
             history.reset();
         } else if tu.ends_previous_multistream() {

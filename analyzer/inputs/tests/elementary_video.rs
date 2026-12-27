@@ -1525,6 +1525,52 @@ fn terminated_zero_length_recovers_at_the_next_obu_in_raw_and_ivf() {
 }
 
 #[test]
+fn av2_timecode_preserves_physical_clock_sources_across_reordered_records() {
+    use codec_av2::metadata::Av2MetadataType;
+    // 30000/1001 clock. Only the key declares 01:15:20. The second and
+    // third TUs carry just n_frames = 2 and 1, in decoding order.
+    let timing = [11, 0x60, 4, 0, 0, 3, 0xe9, 0, 0, 0x75, 0x30, 0xa4];
+    let full = [9, 0x20, 0x22, 4, 4, 0, 0x28, 0x78, 0x40, 0x80];
+    let first = [&IVF[44..68], &timing, &full, &IVF[68..286]].concat();
+    let next = |range: std::ops::Range<usize>, time: [u8; 3]| {
+        [&[1, 8, 7, 0x20, 0x22, 4][..], &time, &[0x80], &IVF[range]].concat()
+    };
+    let second = next(300..530, [0, 1, 0]);
+    let third = next(532..551, [0, 0, 0x80]);
+    let data = ivf_records(&[(0, &first), (2, &second), (1, &third)]);
+    let s = Inputs::from_bytes("time.ivf", data.clone(), None).unwrap();
+    let index = assemblies(&s).unwrap();
+    assert_eq!(index.frames().len(), 3, "{:?}", s.diagnostics);
+    let mut ticks = Vec::new();
+    for (i, frame) in index.frames().iter().enumerate() {
+        let metadata = index
+            .av2_metadata(SubUnitId(frame.coded.start as u32))
+            .unwrap();
+        assert_eq!(metadata.updates, metadata.active);
+        assert!(metadata.hashes.is_empty());
+        let declared = &metadata.updates[0];
+        assert_eq!(declared.kind, Av2MetadataType::Timecode);
+        assert_eq!(
+            s.sub_unit(declared.obu).unwrap().frame_id,
+            FrameId(i as u32)
+        );
+        let (clock, fields) = metadata.timecode.as_ref().unwrap();
+        assert_eq!(
+            (clock.hours_value, clock.minutes_value, clock.seconds_value),
+            (1, 15, 20)
+        );
+        ticks.push(clock.clock_timestamp.unwrap());
+        for source in fields {
+            assert_eq!(s.sub_unit(source.obu).unwrap().frame_id, FrameId(0));
+            assert!(!source.inherited && !source.external);
+            let range = source.payload.clone().unwrap();
+            assert_eq!(&data[range], &full[4..9]);
+        }
+    }
+    assert!(ticks[0] < ticks[2] && ticks[2] < ticks[1]);
+}
+
+#[test]
 fn av2_index_limit_preserves_the_unexamined_tail_without_claiming_damage() {
     let limit = Av2ObuStream::MAX_OBUS as usize;
     // AV2 global padding with no payload. The original record has three OBUs.
@@ -1537,7 +1583,21 @@ fn av2_index_limit_preserves_the_unexamined_tail_without_claiming_damage() {
     assert!(!s.frames[0].is_corrupted && !s.frames[1].is_corrupted);
     assert_eq!(s.frames[0].sub_units.len(), limit + 1);
     assert_eq!(s.frames[1].sub_units.len(), 4);
-    assert_eq!(s.diagnostics.len(), 1);
+    // The omitted tail invalidates the assembly history. Both later TUs
+    // reference that lost sequence, without establishing a corrupt record.
+    assert_eq!(s.diagnostics.len(), 3);
+    for (i, range) in [300..530, 532..551].into_iter().enumerate() {
+        let issue = &s.diagnostics[i + 1];
+        assert_eq!(issue.code, "AV2_ASSEMBLY_UNRESOLVED");
+        assert_eq!(issue.severity, DiagnosticSeverity::Warning);
+        assert_eq!(issue.frame_id, Some(FrameId(1)));
+        assert_eq!(issue.packet_id, Some(PacketId(1)));
+        assert!(issue.detail.contains(&format!(
+            "{}..{} (av2.missing_sequence)",
+            range.start + padding.len(),
+            range.end + padding.len()
+        )));
+    }
     let issue = &s.diagnostics[0];
     assert_eq!(issue.code, "IVF_UNIT_LIMIT");
     assert_eq!(issue.severity, DiagnosticSeverity::Warning);
