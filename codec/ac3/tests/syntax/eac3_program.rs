@@ -458,7 +458,7 @@ fn invalid_programme_topology_precedes_errors_in_the_same_frames_audio_blocks() 
 fn unsupported_block_tool_keeps_its_field_and_does_not_hide_the_next_programme() {
     use codec_ac3::{Eac3Feature, Eac3Packet, decode::Eac3BlockScan};
     use wire_codec::{NodeStatus, WireDecodeWith, WireInspectWith};
-    let data = Bytes::from([aht_frame(), secondary()].concat());
+    let data = Bytes::from([transient_frame(), secondary()].concat());
     let report = Eac3Packet::inspect_bytes_with(
         data.clone(),
         Eac3BlockScan {
@@ -474,14 +474,12 @@ fn unsupported_block_tool_keeps_its_field_and_does_not_hide_the_next_programme()
     for result in [plain, report.parsed] {
         assert!(matches!(
             result,
-            Err(Ac3Error::UnsupportedEac3(
-                Eac3Feature::AdaptiveHybridTransform
-            ))
+            Err(Ac3Error::UnsupportedEac3(Eac3Feature::TransientProcessing))
         ));
     }
     let flag = report
         .tree
-        .find_by_path("substreams.frame[0].syncframe.body.bits.audfrm.aht[0].chahtinu")
+        .find_by_path("substreams.frame[0].syncframe.body.bits.audfrm.transient[0].chintransproc")
         .unwrap();
     assert_eq!(flag.status, NodeStatus::Invalid);
     assert!(report.tree.diagnostics.iter().any(|d| d.node_id == flag.id));

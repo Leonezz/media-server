@@ -8,6 +8,7 @@ use std::ops::Range;
 use wire_codec::{BitCursor, WireSchema};
 
 use super::{
+    Span,
     block::{invalid, update},
     remaining,
 };
@@ -50,20 +51,6 @@ pub struct SpectralExtensionInfo {
     pub attenuation_code: Option<u8>,
     pub bands: Vec<SpxBand>,
     pub sources: Vec<Range<usize>>,
-}
-
-// The decoder adds the packet offset only once, when taking a snapshot.
-// Both production and inspecting cursors share the same bounded frame end.
-#[derive(Clone, Copy)]
-struct Span {
-    before: usize,
-    after: usize,
-}
-
-impl Span {
-    fn bits(self, frame_end: usize) -> Range<usize> {
-        frame_end - self.before..frame_end - self.after
-    }
 }
 
 #[derive(Clone, Copy, WireSchema)]

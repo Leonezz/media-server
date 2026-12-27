@@ -1399,6 +1399,89 @@ fn eac3_replaced_speaker_excludes_the_original_blocks_even_after_seek() {
 }
 
 #[test]
+fn eac3_hybrid_windows_locate_the_first_block_even_after_pcm_only_preroll() {
+    use analyzer_playback::{AudioChannels, AudioOrigin};
+    // One independent mono frame. The six-block vectors are coded only in
+    // block 0. The other five blocks each contain four control bits.
+    const FRAME: [u8; 80] = [
+        0x0b, 0x77, 0x00, 0x27, 0x32, 0x87, 0xc1, 0x08, 0x00, 0x09, 0x10, 0x00, 0x4b, 0xe7, 0xcf,
+        0x9f, 0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f,
+        0x3e, 0x7c, 0xf9, 0xf0, 0x00, 0x33, 0x25, 0x8f, 0x95, 0x71, 0xbf, 0x04, 0x87, 0x53, 0x61,
+        0x3b, 0x67, 0x9f, 0x11, 0x50, 0xb7, 0x46, 0x75, 0x43, 0xc6, 0x75, 0x43, 0xc6, 0x75, 0x47,
+        0x27, 0x27, 0x27, 0x27, 0x27, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xe9, 0xa2,
+    ];
+    let session = Inputs::from_bytes("hybrid.eac3", FRAME.repeat(3).into(), None).unwrap();
+    let mut cursor = playback().audio();
+    let id = FrameId(1);
+    let analysis = cursor.decode_audio(&session, id).unwrap().analysis();
+    let probe = analysis.probe.as_ref().unwrap();
+    let at = |frame_id, bits| AudioOrigin { frame_id, bits };
+    let selection = at(id, 716..717);
+    let payload = at(id, 912..1165);
+    let last = probe
+        .regions
+        .iter()
+        .find(|r| {
+            r.channels == AudioChannels::Output(0)
+                && r.samples.contains(&1312)
+                && r.series.iter().any(|s| s.unit == "HEBAP")
+        })
+        .unwrap();
+    assert_eq!(last.sources, [selection.clone(), payload.clone()]);
+    let allocation = last.series.iter().find(|s| s.unit == "HEBAP").unwrap();
+    assert_eq!(
+        allocation.values,
+        [[4.; 28].as_slice(), &[2.; 21], &[1.; 24]].concat()
+    );
+    let first = &probe.windows[0];
+    assert_eq!(
+        first.current.sources.as_ref(),
+        [selection.clone(), at(id, 728..1165)]
+    );
+    assert_eq!(
+        first.previous.as_ref().unwrap().sources.as_ref(),
+        [
+            at(FrameId(0), 76..77),
+            at(FrameId(0), 272..525),
+            at(FrameId(0), 541..545)
+        ]
+    );
+    let page = analysis.region_page(Some(0), Some(1312), 0, 16);
+    let window = page.window.unwrap();
+    assert_eq!(window.first_sample, 1280);
+    assert_eq!(
+        window.current.sources.as_ref(),
+        [selection.clone(), payload.clone(), at(id, 1181..1185)]
+    );
+    let previous = window.previous.unwrap();
+    assert_eq!(
+        previous.sources.as_ref(),
+        [selection, payload, at(id, 1177..1181)]
+    );
+    // The page checks the sum against the native PCM before publishing a
+    // window. Also check it against AudioToolbox's aligned 16-bit sample.
+    let measured = window.current.value + previous.value;
+    assert!((measured - 328. / 32768.).abs() < 0.000021);
+    let cold = cursor
+        .decode_audio(&session, FrameId(0))
+        .unwrap()
+        .analysis();
+    assert!(cold.probe.unwrap().windows[0].previous.is_none());
+    assert_eq!(
+        cursor
+            .decode_audio(&session, id)
+            .unwrap()
+            .analysis()
+            .probe
+            .as_ref()
+            .unwrap()
+            .windows,
+        probe.windows
+    );
+}
+
+#[test]
 fn eac3_spectral_and_shared_controls_follow_coded_slots_and_final_outputs() {
     use analyzer_playback::{AudioChannels, AudioSharing};
     // Independently packed six-block frames, all-zero SNR. The first block

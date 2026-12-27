@@ -1,7 +1,7 @@
 use wire_codec::{BitCursor, WireSchema};
 
 use super::{
-    CouplingInfo,
+    CouplingInfo, Span, aht,
     block::{invalid, update},
     enhanced::unsupported_if_set,
     plan::BlockPlan,
@@ -129,6 +129,8 @@ pub(super) struct Coupling {
     pub end: usize,
     pub spectrum: Spectrum,
     participants: [bool; 5],
+    // Only unallocated bins need a separate six-block vector per participant.
+    hybrid_noise: [Vec<[f32; 6]>; 5],
     band_ends: Vec<u16>,
     merge: [bool; 18],
     phase_signalled: bool,
@@ -137,13 +139,14 @@ pub(super) struct Coupling {
 }
 
 impl Coupling {
-    pub fn new() -> Self {
+    pub fn new(selection: Option<Span>) -> Self {
         Self {
             active: false,
             newly_active: false,
             start: 0,
             end: 0,
-            spectrum: Spectrum::new(),
+            spectrum: Spectrum::new(selection),
+            hybrid_noise: Default::default(),
             participants: [false; 5],
             band_ends: Vec::with_capacity(18),
             // Table E.1.12, indexed by the absolute subband number.
@@ -161,11 +164,11 @@ impl Coupling {
         self.active && self.participants.get(ch) == Some(&true)
     }
 
-    pub fn info(&self) -> Option<CouplingInfo> {
+    pub fn info(&self, frame_end: usize) -> Option<CouplingInfo> {
         self.active.then(|| CouplingInfo {
             band_ends: self.band_ends.clone(),
             phase_flags: self.inverted[..self.band_ends.len()].to_vec(),
-            spectrum: self.spectrum.info(),
+            spectrum: self.spectrum.info(frame_end),
         })
     }
 
@@ -304,12 +307,13 @@ impl Coupling {
         Ok(())
     }
 
-    pub fn expand(&self, channels: &mut [Spectrum], noise: &mut Dither) {
+    pub fn expand(&mut self, block: u8, channels: &mut [Spectrum], noise: &mut Dither) {
         for (ch, spectrum) in channels.iter_mut().enumerate() {
             if !self.participants[ch] {
                 continue;
             }
             let mut start = self.start;
+            let mut uncoded = 0;
             for (band, &end) in self.band_ends.iter().enumerate() {
                 let mut scale = self.scales[ch][band];
                 if ch == 1 && self.inverted[band] {
@@ -318,10 +322,22 @@ impl Coupling {
                 for bin in start..usize::from(end) {
                     // Clause 6.3.4 requires uncorrelated dither *per*
                     // participant, not a single noise sample shared in phase.
-                    let value = if self.spectrum.bap[bin] == 0 && spectrum.dither {
+                    let value = if self.spectrum.bap[bin] != 0 {
+                        self.spectrum.coefficients[bin]
+                    } else if self.spectrum.hybrid.is_some() {
+                        // A new coupling strategy would preclude AHT. The
+                        // participants and bin order therefore stay fixed.
+                        let vectors = &mut self.hybrid_noise[ch];
+                        if block == 0 {
+                            vectors.push(aht::dither(noise, self.spectrum.exponents[bin]));
+                        }
+                        let value = vectors[uncoded][usize::from(block)];
+                        uncoded += 1;
+                        if spectrum.dither { value } else { 0. }
+                    } else if spectrum.dither {
                         noise.value(self.spectrum.exponents[bin])
                     } else {
-                        self.spectrum.coefficients[bin]
+                        0.
                     };
                     spectrum.coefficients[bin] = scale * value;
                 }

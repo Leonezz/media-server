@@ -299,6 +299,12 @@ impl Allocation {
             .iter_mut()
             .chain(cpl.active.then_some(&mut cpl.spectrum))
         {
+            // AHT transmitted all six blocks in block zero. Continue reading
+            // allocation controls for the other spectra, but never reinterpret
+            // an already decoded vector using a later block's mask.
+            if block != 0 && spectrum.hybrid.is_some() {
+                continue;
+            }
             spectrum.snr_offset = (i16::from(self.coarse) - 15) * 64 + i16::from(spectrum.fine) * 4;
             if silent {
                 spectrum.bap.fill(0);
@@ -397,6 +403,11 @@ impl Allocation {
             });
         }
 
+        let pointers = if spectrum.hybrid.is_some() {
+            &HEBAP
+        } else {
+            &BAP
+        };
         let gain = 128 * (1 + i16::from(spectrum.fast_gain_code));
         let mut fast = self.fast_leak;
         let mut slow = self.slow_leak;
@@ -437,7 +448,7 @@ impl Allocation {
                 ((mask - spectrum.snr_offset - self.floor).max(0) & 0x1fe0) + self.floor;
             for bin in EDGES[band].max(spectrum.start)..EDGES[band + 1].min(spectrum.end) {
                 let index = ((psd(bin) - threshold) >> 5).clamp(0, 63);
-                spectrum.bap[bin] = BAP[index as usize];
+                spectrum.bap[bin] = pointers[index as usize];
             }
         }
     }
@@ -583,4 +594,13 @@ const BAP: [u8; 64] = [
     0, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9,
     10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14,
     15, 15, 15, 15, 15, 15, 15, 15, 15,
+];
+
+// ETSI TS 102 366 V1.4.1, Table E.2.1.
+#[rustfmt::skip]
+const HEBAP: [u8; 64] = [
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  8,  8,  8,  9,  9,  9, 10,
+    10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14,
+    14, 14, 14, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18,
+    18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19,
 ];

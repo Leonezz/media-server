@@ -227,12 +227,23 @@ fn sized_frame(
     mode: u8,
     fill: impl FnOnce(&mut MsbBitWriter),
 ) -> Vec<u8> {
+    sized_frame_with_layout(size, kind, id, blocks, (mode, false), fill)
+}
+
+fn sized_frame_with_layout(
+    size: usize,
+    kind: u8,
+    id: u8,
+    blocks: u8,
+    (mode, lfe): (u8, bool),
+    fill: impl FnOnce(&mut MsbBitWriter),
+) -> Vec<u8> {
     let mut b = MsbBitWriter::new();
     for (bits, value) in [
         (2, 0),
         (2, blocks),
         (3, mode),
-        (1, 0),
+        (1, u8::from(lfe)),
         (5, 16),
         (5, 31),
         (1, 0),
