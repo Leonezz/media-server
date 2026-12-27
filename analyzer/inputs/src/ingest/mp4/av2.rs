@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 
 use codec_av2::{
-    assembly::{Av2AssemblyError, Av2LocatedObu, Av2TemporalAssembler},
-    errors::Av2CodecError,
+    assembly::{Av2LocatedObu, Av2TemporalAssembler},
     obu::Av2Obu,
 };
 use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
@@ -106,25 +105,6 @@ impl Units<'_> {
             }
         }
     }
-}
-
-fn unresolved(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |e| e.source()).any(|e| {
-        matches!(
-            e.downcast_ref::<Av2CodecError>(),
-            Some(Av2CodecError::Assembly {
-                problem: Av2AssemblyError::UnresolvedLayerConfig(_)
-                    | Av2AssemblyError::UnresolvedAtlas(_)
-                    | Av2AssemblyError::MissingSequence(_)
-                    | Av2AssemblyError::MissingMultiFrame(_)
-                    | Av2AssemblyError::MissingFilmGrain(_)
-                    | Av2AssemblyError::MissingQuantizationMatrix(_)
-                    | Av2AssemblyError::MissingContent(_)
-                    | Av2AssemblyError::UnsupportedExternalParameter(_),
-                ..
-            })
-        )
-    })
 }
 
 fn unsupported(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -257,7 +237,7 @@ impl Track {
         let packet = *sample.packets.last().expect("sample belongs to mdat");
         let mut reader = None;
         let mut failure = None;
-        let interpreted_transport = matches!(&interpreted, Some((Err(e), _)) if !unsupported(e));
+        let transport_error = matches!(&interpreted, Some((Err(e), _)) if !unsupported(e));
         let tu = match interpreted {
             Some((Ok(parsed), interpreter)) => {
                 use codec_common::video::VideoFrameUnit;
@@ -325,8 +305,8 @@ impl Track {
                 reader = Some(interpreter);
                 Some(*unit)
             }
-            Some((Err(error), _)) if interpreted_transport => {
-                sample.damaged = !unresolved(&error);
+            Some((Err(error), _)) if transport_error => {
+                sample.damaged = !crate::ingest::elementary::av2_unresolved(&error);
                 failure = Some(inventory::reason(&error));
                 None
             }
@@ -349,7 +329,8 @@ impl Track {
                             {
                                 Ok(tu) => Some(tu),
                                 Err(error) => {
-                                    sample.damaged = !unresolved(&error);
+                                    sample.damaged =
+                                        !crate::ingest::elementary::av2_unresolved(&error);
                                     failure = Some(error.to_string());
                                     None
                                 }
@@ -390,7 +371,7 @@ impl Track {
                     detail,
                 );
             }
-            if damaged || interpreted_transport {
+            if damaged || transport_error {
                 self.invalidate();
             }
             return Ok(id);

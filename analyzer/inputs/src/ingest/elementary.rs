@@ -1073,18 +1073,88 @@ pub(super) fn av2(
     Ok(stream.draft)
 }
 
-// An unsupported dependency is not evidence that the physical NAL/OBU
-// itself was malformed. Preserve its inspection label and the safe reason.
-fn unresolved(draft: &mut IngestDraft, id: SubUnitId, error: &impl Diagnostic) {
+pub(super) fn av2_unresolved(error: &(dyn std::error::Error + 'static)) -> bool {
+    use codec_av2::assembly::Av2AssemblyError;
+    std::iter::successors(Some(error), |e| e.source()).any(|e| {
+        matches!(
+            e.downcast_ref::<Av2CodecError>(),
+            Some(Av2CodecError::Assembly {
+                problem: Av2AssemblyError::UnresolvedLayerConfig(_)
+                    | Av2AssemblyError::UnresolvedAtlas(_)
+                    | Av2AssemblyError::MissingSequence(_)
+                    | Av2AssemblyError::MissingMultiFrame(_)
+                    | Av2AssemblyError::MissingFilmGrain(_)
+                    | Av2AssemblyError::MissingQuantizationMatrix(_)
+                    | Av2AssemblyError::MissingContent(_)
+                    | Av2AssemblyError::UnsupportedExternalParameter(_),
+                ..
+            })
+        )
+    })
+}
+
+// A failed assembly can share a record with a valid picture. Report the
+// rejected input without corrupting the other pictures or the next delimiter.
+fn unresolved(
+    draft: &mut IngestDraft,
+    id: SubUnitId,
+    error: &(impl Diagnostic + std::error::Error + 'static),
+) {
+    use crate::{DiagnosticId, DiagnosticIssue, DiagnosticSeverity};
+    use codec_vvc::VvcCodecError;
     let unit = &mut draft.sub_units[id.0 as usize];
-    let code = error
+    let reason = error
         .diagnostic()
         .map_or("unresolved", |reason| reason.code());
-    unit.label.push_str(&format!(" (assembly: {code})"));
+    unit.label.push_str(&format!(" (assembly: {reason})"));
     let frame = &mut draft.frames[unit.frame_id.0 as usize];
     if frame.sub_units.len() == 1 {
         frame.summary.clone_from(&unit.label);
     }
+    if frame.is_corrupted {
+        // The record integrity check already reports the framing failure.
+        return;
+    }
+    let source: &(dyn std::error::Error + 'static) = error;
+    let (code, severity) = if frame.codec == codecs::AV2 {
+        if av2_unresolved(source) {
+            ("AV2_ASSEMBLY_UNRESOLVED", DiagnosticSeverity::Warning)
+        } else {
+            ("AV2_ASSEMBLY_INVALID", DiagnosticSeverity::Error)
+        }
+    } else if matches!(
+        source.downcast_ref::<VvcCodecError>(),
+        Some(VvcCodecError::MissingParameterSet { .. } | VvcCodecError::Unsupported { .. })
+    ) {
+        ("VVC_ASSEMBLY_UNRESOLVED", DiagnosticSeverity::Warning)
+    } else {
+        ("VVC_ASSEMBLY_INVALID", DiagnosticSeverity::Error)
+    };
+    let issues = &mut draft.container_configs.issues;
+    issues.push(DiagnosticIssue {
+        evidence: None,
+        id: DiagnosticId(issues.len() as u32),
+        severity,
+        code: code.into(),
+        title: format!("{} assembly failed", frame.codec.short_name()),
+        detail: format!(
+            "{} at bytes {}..{} ({reason})",
+            frame.codec.short_name(),
+            unit.byte_range.start,
+            unit.byte_range.end
+        ),
+        frame_id: Some(frame.id),
+        packet_id: frame.packet_ids.first().copied(),
+        timestamp_ms: draft
+            .container_configs
+            .ivf
+            .header
+            .as_ref()
+            .and_then(|h| h.time_base())
+            .map(|_| frame.pts_ms),
+        measured_ms: None,
+        threshold_ms: None,
+    });
 }
 
 fn dimensions(draft: &mut IngestDraft, size: Option<(u32, u32)>) {

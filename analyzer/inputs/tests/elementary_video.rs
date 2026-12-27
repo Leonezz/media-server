@@ -301,6 +301,14 @@ fn vvc_a_new_ph_with_a_missing_pps_keeps_the_preceding_au_and_invalidates_histor
     assert_eq!(s.frames[14].kind, FrameKind::VideoKey);
     let orphan = view(&s, EntityAnchor::SubUnit(SubUnitId(7)));
     assert!(orphan.error_message.is_none());
+    let missing = s
+        .diagnostics
+        .iter()
+        .find(|d| d.frame_id == Some(FrameId(7)) && d.code == "VVC_ASSEMBLY_UNRESOLVED")
+        .expect("the absent declaration is distinct from malformed syntax");
+    assert_eq!(missing.packet_id, Some(PacketId(7)));
+    assert_eq!(missing.severity, DiagnosticSeverity::Warning);
+    assert!(missing.detail.contains("vvc.missing_parameter_set"));
     assert_eq!(
         orphan
             .tree
@@ -1075,6 +1083,24 @@ fn a_deferred_av2_header_error_points_to_the_coded_obu_and_preserves_the_next_de
     );
     assert_eq!(s.frames[2].kind, FrameKind::Unit);
     assert!(!s.sub_units[3].label.contains("assembly"));
+    let errors: Vec<_> = s
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Error)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = errors[0];
+    assert_eq!(error.code, "AV2_ASSEMBLY_INVALID");
+    assert_eq!(error.frame_id, Some(FrameId(2)));
+    assert_eq!(error.packet_id, Some(PacketId(2)));
+    assert_eq!(error.timestamp_ms, None);
+    assert!(error.detail.contains("av2.frame_header"));
+    let range = &s.sub_units[2].byte_range;
+    assert!(
+        error
+            .detail
+            .contains(&format!("{}..{}", range.start, range.end))
+    );
     assert_eq!(assemblies(&s).unwrap().frames().len(), 1);
     assert_eq!(assemblies(&s).unwrap().frames()[0].group, 3..6);
     assert_eq!(s.frames[5].kind, FrameKind::VideoKey);
