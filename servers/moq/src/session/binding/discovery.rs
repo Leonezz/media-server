@@ -139,6 +139,13 @@ struct Interest {
 }
 
 impl Interest {
+    fn history_fits(&self, current: &[PublicationObservation]) -> bool {
+        match &self.kind {
+            InterestKind::Namespaces => true,
+            InterestKind::Tracks(tracks) => tracks.history_fits(current),
+        }
+    }
+
     fn deadline(&self) -> Option<tokio::time::Instant> {
         self.candidates
             .values()
@@ -368,6 +375,14 @@ impl SessionBindings {
             DiscoveryEvent::SubscribeNamespaceRequested { .. }
             | DiscoveryEvent::SubscribeTracksRequested { .. } => moqt.accept_discovery(id),
             DiscoveryEvent::DiscoveryUpdated { update, .. } => {
+                // REQUEST_OK commits the new prefix and withdraws old names.
+                // Check the retained history before committing that response.
+                if !self.discovery.interests[&id].history_fits(&current) {
+                    return Err(Rejection::new(
+                        RequestErrorCode::ExcessiveLoad,
+                        "track discovery history exhausted",
+                    ));
+                }
                 moqt.accept_discovery_update(id, update.request_id)
             }
             _ => unreachable!("not an inbound discovery request"),
@@ -477,6 +492,7 @@ impl SessionBindings {
         };
         if !moqt.peer_request_active(id)
             || state.scope.grant.is_expired()
+            || !state.history_fits(&current)
             || (!current.is_empty() && !state.scope.renew(&self.auth))
         {
             self.discovery.finish(moqt, id);

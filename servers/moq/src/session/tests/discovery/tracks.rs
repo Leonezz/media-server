@@ -168,6 +168,100 @@ async fn subscribe_interest(session: &mut Session, request: Message) {
     assert!(actions.is_empty(), "{actions:?}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn prefix_history_is_separate_from_the_current_snapshot_and_checked_before_ok() {
+    let mut session = Session::new().await;
+    let mut first = Vec::new();
+    for i in 0..32 {
+        first.push(source_with_video(&session, &format!("camera-{i}")).await);
+    }
+    let second = publish_in(&session, "archive", "a").await;
+    seed_video(&second).await;
+    let parent = RequestId(0);
+    subscribe_interest(&mut session, tracks_under(parent.0, app_prefix(), vec![])).await;
+    // Leave all publishers alive, but free every offered child. Both
+    // PUBLISH and PUBLISH_SKIPPED count as seen for the current generation.
+    let mut started = Vec::new();
+    let mut skipped = 0;
+    for action in notifications(&mut session, 2 * first.len()).await {
+        if let Action::WriteStream {
+            stream_id,
+            bytes,
+            fin: false,
+        } = action
+        {
+            assert_eq!(stream_id, request_stream(parent));
+            assert!(matches!(
+                Message::decode_exact(bytes),
+                Ok(Message::PublishSkipped(_))
+            ));
+            skipped += 1;
+        } else {
+            started.push(action);
+        }
+    }
+    let sent = open_offers(&mut session, started);
+    assert!(skipped > 0 && !sent.is_empty());
+    assert_eq!(sent.len() + skipped, 2 * first.len());
+    for child in sent {
+        respond(&mut session, child.request_id, false).await;
+    }
+
+    let archive = TrackNamespace::from_yams_stream("archive", "a");
+    let actions = update_prefix(&mut session, 2, archive.clone()).await;
+    assert!(
+        actions.is_empty(),
+        "unexpected terminal response: {actions:?}"
+    );
+    assert!(session.engine.peer_request_active(parent));
+    for child in offers(&mut session, 2).await {
+        assert_eq!(child.track.namespace, archive);
+        respond(&mut session, child.request_id, false).await;
+    }
+    for (id, prefix) in [(4, app_prefix()), (6, archive)] {
+        assert!(update_prefix(&mut session, id, prefix).await.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), notifications(&mut session, 1))
+                .await
+                .is_err(),
+            "moving back must not repeat an offer or skip"
+        );
+    }
+
+    // The first prefix is no longer observed. Closing one of its sources
+    // must reclaim history even without a membership notification.
+    first.pop().unwrap().close().await.unwrap();
+    let third = publish_in(&session, "third", "a").await;
+    seed_video(&third).await;
+    assert!(
+        update_prefix(&mut session, 8, tuple(&["yams", "third"]))
+            .await
+            .is_empty()
+    );
+    for child in offers(&mut session, 2).await {
+        respond(&mut session, child.request_id, false).await;
+    }
+    // This move would retain 31 + 1 + 1 off-prefix generations. Reject
+    // the update atomically instead of writing REQUEST_OK followed by FIN.
+    let (reply, actions) = session
+        .exchange(
+            Instant::now(),
+            request_stream(parent),
+            change_prefix(10, &["yams", "empty"]),
+            false,
+        )
+        .await;
+    assert!(
+        matches!(reply, Message::RequestError(e) if e.error_code == RequestErrorCode::ExcessiveLoad)
+    );
+    assert!(actions.is_empty());
+    assert!(!session.engine.peer_request_active(parent) && !session.engine.is_closed());
+    session.bindings.close().await;
+    for source in first.into_iter().chain([second, third]) {
+        source.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn prefix_updates_preserve_only_intersecting_preparations_and_pending_offers() {
     let mut session = Session::new().await;
@@ -289,11 +383,13 @@ async fn prefix_withdraws_one_generation_and_ignores_its_queued_ok_after_republi
     let fresh = offers(&mut session, 2).await;
     let current = child(&fresh, "a", "video");
     assert_ne!(current, stale);
-    // The engine may reuse a retired alias for that same full track name.
-    // The old request id must never bind it to the replacement generation.
-    assert!(fresh.iter().all(|r| requests.iter().all(|old| {
-        old.request_id != r.request_id && (old.track_alias != r.track_alias || old.track == r.track)
-    })));
+    // An old reply or in-flight subgroup must not target the replacement,
+    // even though its full track name is identical.
+    assert!(fresh.iter().all(|r| {
+        requests
+            .iter()
+            .all(|old| old.request_id != r.request_id && old.track_alias != r.track_alias)
+    }));
     session
         .bindings
         .handle_event(&mut session.engine, Instant::now(), late.pop().unwrap())
@@ -971,6 +1067,76 @@ async fn child_expiry_ends_one_offer_without_ending_the_discovery() {
         && matches!(Message::decode_exact(bytes.clone()), Ok(Message::PublishDone(done)) if done.status_code==PublishDoneCode::ExpiredAuthToken))));
     assert!(session.engine.peer_request_active(RequestId(0)));
     assert_eq!(session.bindings.derived_readers().count(), 0);
+    session.bindings.close().await;
+    source.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn registration_outlives_a_short_catalog_grant_without_skipping_video() {
+    use server_utils::playback::{
+        Playback, Registration, SourceLease, SourceProvider, SourceReply,
+    };
+    use stream_center::errors::StreamCenterResult;
+    use stream_types::{PublicationKey, TrackSelection};
+    use tokio::sync::Semaphore;
+
+    struct SlowRegistration(Semaphore);
+    impl SourceProvider for SlowRegistration {
+        fn registration(&self, _: &StreamIdentifier) -> Option<Registration<'_>> {
+            Some(Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(self.0.acquire().await.unwrap())
+            }))
+        }
+
+        fn retain(&self, _: &PublicationKey) -> StreamCenterResult<Option<SourceLease>> {
+            Ok(None)
+        }
+
+        fn acquire<'a>(&'a self, _: &'a StreamIdentifier, _: TrackSelection) -> SourceReply<'a> {
+            panic!("discovery cannot acquire a source")
+        }
+    }
+
+    #[derive(Debug)]
+    struct ShortCatalog;
+    impl AccessPolicy for ShortCatalog {
+        fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            let expires_at = match &input.meta.moq.as_ref().unwrap().operation {
+                MoqOperation::SubscribeTracks => None,
+                MoqOperation::Subscribe { track, .. } => {
+                    let validity = if track == FullTrackName::CATALOG_TRACK_NAME {
+                        Duration::from_millis(10)
+                    } else {
+                        Duration::from_secs(60)
+                    };
+                    Some(tokio::time::Instant::now() + validity)
+                }
+                _ => return Ok(Decision::Deny),
+            };
+            Ok(Decision::Allow(Approval {
+                expires_at,
+                ..Default::default()
+            }))
+        }
+    }
+    let mut session = Session::with_playback(
+        AdmissionService::new(
+            Arc::new(admission::RequireNativeToken),
+            Arc::new(ShortCatalog),
+        ),
+        vec![],
+        Playback::new(SlowRegistration(Semaphore::new(1))),
+    )
+    .await;
+    let source = source_with_video(&session, "a").await;
+    subscribe_interest(&mut session, tracks(0, "a", vec![token(b"\xffPRIVATE")])).await;
+    // The catalog's 10 ms grant expires halfway through registration.
+    let video = offers(&mut session, 1).await.pop().unwrap();
+    assert_eq!(video.track, track("a", "video"));
+    respond(&mut session, video.request_id, true).await;
+    assert_eq!(session.bindings.derived_readers().count(), 1);
+    assert!(session.engine.peer_request_active(RequestId(0)));
     session.bindings.close().await;
     source.close().await.unwrap();
 }

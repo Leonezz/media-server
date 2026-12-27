@@ -21,7 +21,9 @@ use moq_formats::{
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
 use server_utils::auth::{AdmissionService, Grant};
-use stream_center::events::{PrimaryCodecs, ResourceLifetime, SubscribeRequest};
+use stream_center::events::{
+    PrimaryCodecs, PublicationObservation, ResourceLifetime, SubscribeRequest,
+};
 use stream_center::stream_source::PlayProtocol;
 use stream_types::{EndpointInfo, PublicationKey};
 use tokio::{
@@ -32,8 +34,8 @@ use tokio_util::sync::ReusableBoxFuture;
 use yams_diagnostics::log_task_exit;
 
 use super::{
-    AuthorizedInterest, Candidate, Candidates, Discovery, Interest, InterestKind,
-    MAX_DISCOVERY_CANDIDATES, SessionBindings, play_intent, restrict_expiry,
+    AuthorizedInterest, Candidate, Candidates, Discovery, Interest, InterestKind, SessionBindings,
+    play_intent, restrict_expiry,
 };
 use crate::session::{
     MAX_DERIVED_SUBSCRIPTIONS,
@@ -48,6 +50,15 @@ use crate::session::{
 // Apply a single quota across outstanding and established child streams.
 // Incomplete registrations have a separate task quota and a finite deadline.
 const OFFER_TIMEOUT: Duration = Duration::from_secs(5);
+
+// One full previous prefix can stay live while the current snapshot has
+// its own candidate budget. Never evict a sent or skipped name to make room.
+const MAX_PREVIOUS_GENERATIONS: usize = 32;
+
+fn offer_deadline(grant: &Grant) -> Instant {
+    let timeout = Instant::now() + OFFER_TIMEOUT;
+    grant.expires_at.map_or(timeout, |until| timeout.min(until))
+}
 
 pub(super) struct TrackInterest {
     // Retain only parameters the PUBLISH grammar permits. In particular,
@@ -139,6 +150,24 @@ impl TrackInterest {
                 self.request.parameters.push(p.clone());
             }
         }
+    }
+
+    pub(super) fn history_fits(&self, current: &[PublicationObservation]) -> bool {
+        if self.generations.len() <= MAX_PREVIOUS_GENERATIONS {
+            return true;
+        }
+        // Count only generations retained outside the incoming snapshot.
+        // Pending preparations without a sent name are cancelled on removal.
+        let selected: HashSet<_> = current.iter().map(|source| &source.key).collect();
+        self.generations
+            .iter()
+            .filter(|(key, generation)| {
+                !generation.seen.is_empty()
+                    && generation.lifetime.is_active()
+                    && !selected.contains(*key)
+            })
+            .count()
+            <= MAX_PREVIOUS_GENERATIONS
     }
 
     pub(super) fn retain_preparing(&mut self, candidates: &Candidates) {
@@ -459,11 +488,6 @@ impl SessionBindings {
             if children.is_empty() {
                 continue;
             }
-            // Reserve space before registration. A later prefix change must
-            // not evict a live generation and cause a repeat offer or skip.
-            if previous.is_none() && tracks.generations.len() >= MAX_DISCOVERY_CANDIDATES {
-                return false;
-            }
             let generation = tracks
                 .generations
                 .entry(key.clone())
@@ -504,10 +528,9 @@ impl SessionBindings {
             let center = self.center.clone();
             let playback = self.playback.clone();
             let timelines = self.timelines.clone();
-            let deadline = children
-                .iter()
-                .filter_map(|(_, g)| g.expires_at)
-                .fold(Instant::now() + OFFER_TIMEOUT, Instant::min);
+            // Registration belongs to the publication and inherits the
+            // parent deadline. Check each child's own grant at handoff.
+            let deadline = offer_deadline(&candidate.grant);
             let task = offers.preparing.spawn(async move {
                 let timeline = tokio::time::timeout_at(
                     deadline,
@@ -612,11 +635,7 @@ impl SessionBindings {
             };
             timeline.claim();
             let reader = Egress::new(timeline.reader_at(&start.snapshot), grant);
-            let timeout = Instant::now() + OFFER_TIMEOUT;
-            let deadline = reader
-                .grant
-                .expires_at
-                .map_or(timeout, |until| timeout.min(until));
+            let deadline = offer_deadline(&reader.grant);
             offers.pending.insert(
                 start.id,
                 Offer {
