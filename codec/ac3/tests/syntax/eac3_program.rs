@@ -187,7 +187,7 @@ fn selected_programme_owns_only_its_dependents_and_all_late_failures_roll_back()
     ));
     assert!(matches!(
         decoder.decode(ENHANCED, None),
-        Err(Ac3Error::MissingProgram { id: 1, .. })
+        Err(Ac3Error::MissingProgram { id, .. }) if id.get() == 1
     ));
     assert_eq!(
         decoder.decode(&unit, Some(&good_config)).unwrap(),
@@ -195,6 +195,45 @@ fn selected_programme_owns_only_its_dependents_and_all_late_failures_roll_back()
     );
     decoder.reset();
     assert_eq!(decoder.decode(&unit, None).unwrap(), output);
+}
+
+#[test]
+fn dependent_centre_replaces_nonzero_samples_and_keeps_the_coded_slot_order() {
+    // Repack the two independent tones as C, R (chanmap 0x6000).
+    // The first coded slot replaces the centre, but PCM order is R, C.
+    let mut dependent = BACK_PAIR.to_vec();
+    dependent[6..9].copy_from_slice(&[0xd6, 0, 0]);
+    dependent[382..].copy_from_slice(&[0x53, 0x04]);
+    let unit = Bytes::from([ENHANCED, &dependent].concat());
+    let mut decoder = complete(0);
+    let mut samples = Vec::new();
+    for _ in 0..2 {
+        let out = decoder.decode(&unit, None).unwrap();
+        assert_eq!(out.channels, [Channel::FrontRight, Channel::FrontCenter]);
+        assert_eq!(out.frames[0].output_channels, [None]);
+        assert_eq!(out.frames[1].output_channels, [Some(0), Some(1)]);
+        let routes = out
+            .packet
+            .program(Eac3ProgramId::PRIMARY)
+            .unwrap()
+            .routes()
+            .unwrap();
+        assert_eq!((routes[0].frame, routes[0].coded_channel), (1, 1));
+        assert_eq!((routes[1].frame, routes[1].coded_channel), (1, 0));
+        samples.extend(out.samples);
+    }
+    // Independent FFmpeg f32le reference from two consecutive packets.
+    assert_eq!(samples.len(), 3072 * 2);
+    for (i, right, centre) in [
+        (398, 0.1246376, -0.1036242),
+        (1535, -0.0484908, 0.1099341),
+        (1536, -0.0347349, 0.1093694),
+        (1552, 0.1372716, 0.0211644),
+        (3071, -0.0484469, 0.1099311),
+    ] {
+        assert!((samples[2 * i] - right).abs() < 0.0004, "R {i}");
+        assert!((samples[2 * i + 1] - centre).abs() < 0.0004, "C {i}");
+    }
 }
 
 #[test]
@@ -316,6 +355,101 @@ fn packet_block_scan_matches_the_selected_decodes_without_choosing_a_programme()
                 assert_eq!(node.span.start, BitPos::from_total_bits(0, block.start_bit));
                 assert_eq!(node.span.end, BitPos::from_total_bits(0, block.end_bit));
             }
+        }
+    }
+}
+
+#[test]
+fn invalid_programme_topology_precedes_errors_in_the_same_frames_audio_blocks() {
+    use codec_ac3::{Eac3Packet, decode::Eac3BlockScan};
+    use wire_codec::{WireInspect, WireInspectWith};
+    // Every offending frame also has the reserved snroffststr value 3.
+    // Its CRC is valid. Only the preceding BSI belongs to a usable prefix.
+    let bad_dep = silent_stream(1, 0, 3, 3, None);
+    let short = silent_frame(0, 0, 0);
+    let cases = [
+        (1, vec![silent_stream(0, 1, 3, 3, None)], "primary_first"),
+        (
+            0,
+            vec![silent_frame(2, 3, 0), bad_dep.clone()],
+            "converted_parent",
+        ),
+        (
+            0,
+            vec![ENHANCED.to_vec(), silent_stream(1, 0, 3, 0, None), bad_dep],
+            "dependent_id",
+        ),
+        (
+            2,
+            vec![ENHANCED.to_vec(), silent_stream(0, 2, 3, 3, None)],
+            "independent_id",
+        ),
+        (
+            0,
+            vec![ENHANCED.to_vec(), silent_stream(1, 0, 0, 3, None)],
+            "num_blocks",
+        ),
+        (
+            0,
+            vec![ENHANCED.to_vec(), silent_frame(0, 3, 3)],
+            "audio_blocks",
+        ),
+        (
+            0,
+            vec![
+                short.clone(),
+                short.clone(),
+                silent_stream(1, 0, 0, 3, None),
+            ],
+            "group_frames",
+        ),
+        (
+            0,
+            vec![
+                short.clone(),
+                silent_stream(1, 0, 0, 0, None),
+                short,
+                silent_stream(1, 0, 0, 3, Some(0x0080)),
+            ],
+            "chanmap",
+        ),
+    ];
+    for (program, frames, reason) in cases {
+        let index = frames.len() - 1;
+        let input = Bytes::from(frames.concat());
+        let mut decoder = complete(program);
+        let raw = Eac3Packet::inspect_bytes(input.clone());
+        let scan = Eac3Packet::inspect_bytes_with(
+            input.clone(),
+            Eac3BlockScan {
+                cancelled: &mut || false,
+            },
+        );
+        let decoded = decoder.inspect_with_options(input.clone(), None, Default::default());
+        for error in [
+            Eac3Packet::decode_exact(crate::split_buffer(&input, input.len() - 5)).unwrap_err(),
+            raw.parsed.unwrap_err(),
+            scan.parsed.unwrap_err(),
+            decoded.parsed.unwrap_err(),
+            decoder.decode_pcm(&input, None).unwrap_err(),
+            decoder.decode(&input, None).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, Ac3Error::Packet { frame, field, .. } if frame == index && field == reason),
+                "{reason}: {error}"
+            );
+        }
+        let prefix = format!("substreams.frame[{index}].syncframe.body.bits");
+        for tree in [&raw.tree, &scan.tree, &decoded.tree] {
+            assert!(tree.find_by_path(&format!("{prefix}.bsi")).is_some());
+            assert!(tree.find_by_path(&format!("{prefix}.audfrm")).is_none());
+            assert!(!tree.diagnostics.is_empty());
+        }
+        if program == 0 {
+            assert_eq!(
+                decoder.decode(ENHANCED, None).unwrap(),
+                complete(0).decode(ENHANCED, None).unwrap()
+            );
         }
     }
 }
