@@ -195,7 +195,7 @@ impl VvcSliceControls {
         slice_type: VvcSliceType,
         address: u32,
         tiles_minus1: u32,
-    ) -> VvcCodecResult<Self> {
+    ) -> VvcCodecResult<(Self, u32)> {
         let f = &Self::F;
         let s = ctx.config.sequence();
         let p = ctx.config.picture();
@@ -328,10 +328,14 @@ impl VvcSliceControls {
                 Err(VvcCodecError::invalid(f.byte_alignment_bit_equal_to_one, v))
             }
         })?;
+        // Keep the distance back to the last offset for deferred, physical
+        // bounds checks. Alignment always starts with one bit, even at a byte.
+        let mut alignment_bits = 1;
         while !b.is_byte_aligned() {
             zero(b, f.byte_alignment_bit_equal_to_zero)?;
+            alignment_bits += 1;
         }
-        Ok(Self {
+        let controls = Self {
             lists,
             sh_num_ref_idx_active_override_flag,
             sh_num_ref_idx_active_minus1,
@@ -350,6 +354,7 @@ impl VvcSliceControls {
             sh_ts_residual_coding_disabled_flag,
             sh_entry_offset_len_minus1,
             sh_entry_point_offset_minus1,
-        })
+        };
+        Ok((controls, alignment_bits))
     }
 }

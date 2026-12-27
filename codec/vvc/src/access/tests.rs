@@ -4,7 +4,9 @@ use crate::{
     VvcTemporalIdPlus1, tests::assert_coverage,
 };
 use bytes::Bytes;
-use wire_codec::{BitHit, BitPos, ByteReader, WireDecode, WireInspect, WireInspectWith};
+use wire_codec::{
+    BitHit, BitPos, ByteReader, NodeStatus, SyntaxValue, WireDecode, WireInspect, WireInspectWith,
+};
 
 const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
 
@@ -281,6 +283,34 @@ fn a_broken_next_picture_cannot_erase_an_already_delimited_prefix() {
 }
 
 #[test]
+fn unspecified_prefixes_delimit_a_complete_picture_before_they_are_rejected() {
+    use VvcNaluType::*;
+    let nals = vtm();
+    let mut state = VvcAccessUnitAssembler::default();
+    for (i, nal) in nals[..7].iter().enumerate() {
+        assert!(state.push(nal.clone(), i).unwrap().is_none());
+    }
+    for kind in [Unspec28, Unspec29, Unspec30, Unspec31] {
+        let mut stream = state.clone();
+        let next = nal(kind, &[0x80]);
+        let prefix = stream.finish_before(&next).unwrap();
+        if matches!(kind, Unspec28 | Unspec29) {
+            let au = prefix.unwrap();
+            assert!(au.is_random_access());
+            assert!(au.units().iter().map(|(_, i)| *i).eq(0..7));
+            assert!(stream.finish_before(&next).unwrap().is_none());
+        } else {
+            assert!(prefix.is_none());
+        }
+        assert!(matches!(
+            stream.push(next, 7),
+            Err(VvcCodecError::Unsupported { .. })
+        ));
+        assert!(stream.finish().unwrap().is_none());
+    }
+}
+
+#[test]
 fn same_id_pps_replacement_cannot_retroactively_change_an_earlier_picture() {
     let nals = vtm();
     let mut assembler = VvcAccessUnitAssembler::default();
@@ -527,8 +557,8 @@ fn two_slices() -> Vec<VvcNalUnit> {
             &[0, 0, 0x20, 0x40, 0xc2, 0x07, 0xd2, 0x53, 0x08, 0x01],
         ),
         nal(PhNut, &[0x88, 0x01, 0x80]),
-        nal(IdrNLp, &[0x09, 0xa0, 0xab, 0xcd, 0x80]),
-        nal(IdrNLp, &[0x49, 0xa0, 0xef, 0xab, 0x80]),
+        nal(IdrNLp, &[0x09, 0xe0, 0xab, 0xcd, 0xef, 0x80]),
+        nal(IdrNLp, &[0x49, 0xe0, 0xef, 0xab, 0xcd, 0x80]),
     ]
 }
 
@@ -540,7 +570,7 @@ fn separate_picture_header_requires_a_complete_ordered_slice_grid() {
     assert_eq!(au.slices().len(), 2);
     assert_eq!(au.slices()[0].sh_slice_address, Some(0));
     assert_eq!(au.slices()[1].sh_slice_address, Some(1));
-    assert_eq!(au.slices()[1].controls.sh_entry_point_offset_minus1, [0]);
+    assert_eq!(au.slices()[1].controls.sh_entry_point_offset_minus1, [1]);
     assert_eq!(au.config().picture().address_count(), 2);
     assert!(
         matches!(au.make_aud().unwrap().syntax(), VvcSyntax::Aud(a) if a.aud_pic_type == VvcAudPicType::I && a.aud_irap_or_gdr_flag)
@@ -623,7 +653,85 @@ fn slice_entry_points_are_bounded_in_the_escaped_byte_domain() {
     let bad = VvcSliceHeader::inspect_bytes_with(units[4].payload().clone(), ctx);
     let error = VvcAccessUnit::try_new(None, units).unwrap_err();
     assert_eq!(bad.parsed.unwrap_err().to_string(), error.to_string());
-    assert!(!bad.tree.diagnostics.is_empty());
+    let offset = bad
+        .tree
+        .find_by_path("ebsp.rbsp.slice_controls.entry[0].sh_entry_point_offset_minus1")
+        .unwrap();
+    assert_eq!(offset.value, SyntaxValue::UInt(5));
+    assert_eq!(offset.span.start.to_wire_bits(), 11);
+    assert_eq!(offset.span.end.to_wire_bits(), 14);
+    assert_eq!(offset.status, NodeStatus::Invalid);
+    assert_eq!(
+        bad.tree.node_at_bit(offset.span.start),
+        BitHit::Node(offset.id)
+    );
+    assert!(
+        bad.tree
+            .diagnostics
+            .iter()
+            .any(|d| d.node_id == offset.id && d.span == offset.span)
+    );
+}
+
+#[test]
+fn each_tile_needs_its_own_cabac_initialization_before_zero_words() {
+    use VvcNaluType::IdrNLp;
+    let mut units = two_slices();
+    let au = VvcAccessUnit::try_new(None, units.clone()).unwrap();
+    let ctx = VvcSliceContext {
+        config: au.config(),
+        picture_header: Some(au.picture_header()),
+        kind: IdrNLp,
+        temporal_id: 0,
+    };
+    for payload in [
+        // One byte for the first or the last tile.
+        &[0x49, 0xa0, 0xef, 0xab, 0x80][..],
+        &[0x49, 0xe0, 0xef, 0xab, 0x80],
+        // The second tile cannot initialize from cabac_zero_word or its escape.
+        &[0x49, 0xe0, 0xef, 0xab, 0, 0, 3],
+        &[0x49, 0xe0, 0xef, 0xab, 0x80, 0, 0, 3],
+        &[0x49, 0xe0, 0xef, 0xab, 0, 0, 3, 0, 0, 3],
+    ] {
+        units[4] = nal(IdrNLp, payload);
+        let mut plain = ByteReader::from_bytes(units[4].payload().clone());
+        let error = VvcSliceHeader::decode_wire_with(&mut plain, ctx).unwrap_err();
+        let (bad, rest) = VvcSliceHeader::inspect_prefix_with(units[4].payload().clone(), ctx);
+        assert_eq!(plain.remaining(), rest.len());
+        assert_eq!(bad.parsed.unwrap_err().to_string(), error.to_string());
+        assert!(!bad.tree.diagnostics.is_empty());
+        assert_eq!(
+            VvcAccessUnit::try_new(None, units.clone())
+                .unwrap_err()
+                .to_string(),
+            error.to_string()
+        );
+    }
+    // §9.3.4.3.5 permits the last bit read by CABAC to be the stop bit.
+    // It can be the ninth bit, even with two zero words following it.
+    units[4] = nal(
+        IdrNLp,
+        &[0x49, 0xe0, 0xef, 0xab, 0xcd, 0x80, 0, 0, 3, 0, 0, 3],
+    );
+    let good = VvcSliceHeader::inspect_bytes_with(units[4].payload().clone(), ctx);
+    assert_coverage(&good.tree, units[4].payload().len());
+    let unit = VvcAccessUnit::try_new(None, units).unwrap();
+    assert_eq!(&good.parsed.unwrap(), &unit.slices()[1]);
+    assert_eq!(unit.slices()[1].unparsed_rbsp_bits, 64);
+}
+
+fn two_slice_refresh(kind: VvcNaluType) -> Vec<VvcNalUnit> {
+    let mut units = two_slices();
+    // Same layout and PPS as the preceding IDR, with POC LSB 1.
+    units[2] = if kind == VvcNaluType::GdrNut {
+        nal(VvcNaluType::PhNut, &[0xa8, 0x0b, 0x30])
+    } else {
+        nal(VvcNaluType::PhNut, &[0x88, 0x09, 0x80])
+    };
+    // Two empty inline reference lists precede sh_qp_delta.
+    units[3] = nal(kind, &[0x07, 0x3c, 0xab, 0xcd, 0xef, 0x80]);
+    units[4] = nal(kind, &[0x47, 0x3c, 0xab, 0xcd, 0xef, 0x80]);
+    units
 }
 
 #[test]
@@ -632,14 +740,9 @@ fn cra_and_gdr_have_distinct_refresh_signals_without_independent_start() {
         (VvcNaluType::CraNut, VvcRandomAccess::Cra),
         (VvcNaluType::GdrNut, VvcRandomAccess::Gdr),
     ] {
-        let mut units = two_slices();
-        if kind == VvcNaluType::GdrNut {
-            units[2] = nal(VvcNaluType::PhNut, &[0xa8, 0x03, 0x30]);
-        }
-        // Two empty inline reference lists precede sh_qp_delta.
-        units[3] = nal(kind, &[0x07, 0x34, 0xab, 0xcd, 0x80]);
-        units[4] = nal(kind, &[0x47, 0x34, 0xab, 0xcd, 0x80]);
-        let au = VvcAccessUnit::try_new(None, units).unwrap();
+        let au = VvcAccessUnit::try_new(None, two_slice_refresh(kind)).unwrap();
+        assert_eq!(au.picture_header().ph_pic_order_cnt_lsb, 1);
+        assert_eq!(au.slices()[0].controls.sh_entry_point_offset_minus1, [1]);
         assert_eq!(au.random_access(), refresh);
         assert!(!au.is_random_access());
         assert_eq!(
@@ -647,6 +750,61 @@ fn cra_and_gdr_have_distinct_refresh_signals_without_independent_start() {
             (refresh == VvcRandomAccess::Gdr).then_some(2)
         );
     }
+}
+
+#[test]
+fn in_stream_cra_and_gdr_preserve_clvs_constraints_until_eos() {
+    use VvcNaluType::*;
+    let mut first = two_slices();
+    // Change only sps_gdr_enabled_flag, retaining the same SPS identifier.
+    first[0] = edited(&first[0], |v| v[6] &= 0x7f);
+    let mut state = VvcAccessUnitAssembler::default();
+    for unit in first {
+        state.push(unit, ()).unwrap();
+    }
+    let mut eos = state.clone();
+    eos.push(nal(EosNut, &[]), ()).unwrap();
+    eos.finish().unwrap().unwrap();
+    let idr = state.finish().unwrap().unwrap();
+    assert_eq!(idr.picture_header().ph_pic_order_cnt_lsb, 0);
+    assert!(!idr.config().sequence().prefix.sps_gdr_enabled_flag);
+    let feed = |mut stream: VvcAccessUnitAssembler, units: Vec<VvcNalUnit>| {
+        for unit in units {
+            assert!(stream.push(unit, ())?.is_none());
+        }
+        stream.finish()
+    };
+    for kind in [CraNut, GdrNut] {
+        let units = two_slice_refresh(kind);
+        assert_eq!(
+            units[0].parameter_set_id(),
+            idr.config().sps().parameter_set_id()
+        );
+        let after_eos = feed(eos.clone(), units.clone()).unwrap().unwrap();
+        assert_eq!(after_eos.picture_header().ph_pic_order_cnt_lsb, 1);
+        assert!(after_eos.config().sequence().prefix.sps_gdr_enabled_flag);
+        assert!(matches!(
+            feed(state.clone(), units.clone()),
+            Err(VvcCodecError::InvalidPicture {
+                reason: "PH placement or sequence parameters changed mid-sequence"
+            })
+        ));
+        let mut same = VvcAccessUnitAssembler::default();
+        for unit in two_slices() {
+            same.push(unit, ()).unwrap();
+        }
+        same.finish().unwrap().unwrap();
+        assert_eq!(
+            feed(same, units).unwrap().unwrap().config(),
+            after_eos.config()
+        );
+    }
+    assert!(
+        feed(state, two_slices())
+            .unwrap()
+            .unwrap()
+            .is_random_access()
+    );
 }
 
 #[test]
@@ -742,11 +900,19 @@ fn suffix_aps_is_available_only_to_later_pictures() {
     let first = state.finish().unwrap().unwrap();
     assert!(first.config().aps().contains(&nals[3]));
     assert!(!first.config().aps().contains(&suffix));
+    let after = first.config_after_picture().unwrap();
+    assert!(after.aps().contains(&suffix));
+    assert!(!after.aps().contains(&nals[3]));
+    assert_eq!(after.aps().len(), first.config().aps().len());
+    let mut attempt = state.clone();
+    assert!(attempt.push(nals[6].clone(), ()).is_err());
     for n in &nals[7..10] {
         state.push(n.clone(), ()).unwrap();
     }
     let second = state.finish().unwrap().unwrap();
     assert!(second.config().aps().contains(&suffix));
+    assert_eq!(second.config(), &after);
+    assert_eq!(second.config_after_picture().unwrap(), after);
 }
 
 #[test]

@@ -101,6 +101,21 @@ impl<T> VvcAccessUnit<T> {
     pub fn config(&self) -> &VvcConfig {
         &self.picture.config
     }
+    /// The same active VPS/SPS/PPS with any suffix APS updates applied for
+    /// subsequent pictures (§7.4.3.6). This picture still uses [Self::config].
+    pub fn config_after_picture(&self) -> VvcCodecResult<VvcConfig> {
+        let mut sets = None;
+        for (nal, _) in &self.units {
+            if nal.header().nal_unit_type == VvcNaluType::SuffixApsNut {
+                sets.get_or_insert_with(|| ParameterSets::from_config(self.config().clone()))
+                    .insert(nal)?;
+            }
+        }
+        match sets {
+            Some(mut sets) => sets.activate(self.picture_header().prefix.ph_pic_parameter_set_id),
+            None => Ok(self.config().clone()),
+        }
+    }
     pub fn picture_header(&self) -> &VvcPictureHeader {
         &self.picture.ph
     }
@@ -181,7 +196,7 @@ impl<T> VvcAccessUnit<T> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 enum Sequence {
     #[default]
     Start,
@@ -196,6 +211,9 @@ enum Sequence {
 /// Bounded H.266 V4 access-unit assembler. Each input must be one complete
 /// NAL. Source tags are opaque and follow the original NAL order unchanged.
 /// On any error all pending state and cached parameter sets are discarded.
+/// For transactional input, clone at an AU boundary to keep all parameter
+/// slots and sequence state without copying a pending picture or its tags.
+#[derive(Clone)]
 pub struct VvcAccessUnitAssembler<T = ()> {
     sets: ParameterSets,
     sequence: Sequence,
@@ -247,7 +265,9 @@ impl<T> VvcAccessUnitAssembler<T> {
         let boundary = !next.header().must_discard()
             && self.picture.as_ref().is_some_and(|pic| match kind {
                 AudNut | OpiNut | DciNut | VpsNut | SpsNut | PpsNut | PrefixApsNut | PhNut => true,
-                PrefixSeiNut => pic.complete(),
+                // §7.4.2.4.3–4: these may occur between slices, but
+                // cannot follow the last VCL of the same picture.
+                PrefixSeiNut | Unspec28 | Unspec29 => pic.complete(),
                 _ => kind.is_vcl() && next.picture_header().is_some(),
             });
         if boundary { self.finish() } else { Ok(None) }
@@ -437,24 +457,25 @@ impl<T> VvcAccessUnitAssembler<T> {
             for (n, _) in &self.units {
                 Self::validate_non_vcl(n, h)?;
             }
-            if !kind.is_irap() && kind != VvcNaluType::GdrNut {
-                match &self.sequence {
-                    Sequence::AfterEos => {
-                        return Err(VvcCodecError::picture("non-refresh picture after EOS"));
-                    }
-                    Sequence::Active {
-                        config: previous,
-                        embedded,
-                    } if *embedded != standalone.is_none()
-                        || previous.sps() != config.sps()
-                        || previous.vps() != config.vps() =>
-                    {
-                        return Err(VvcCodecError::picture(
-                            "PH placement or sequence parameters changed mid-sequence",
-                        ));
-                    }
-                    _ => (),
+            // §8.1.1: without an external override, CRA and GDR start
+            // a CLVS only at the start of the layer or following EOS.
+            match &self.sequence {
+                Sequence::AfterEos if !kind.is_irap() && kind != VvcNaluType::GdrNut => {
+                    return Err(VvcCodecError::picture("non-refresh picture after EOS"));
                 }
+                Sequence::Active {
+                    config: previous,
+                    embedded,
+                } if !kind.is_idr()
+                    && (*embedded != standalone.is_none()
+                        || previous.sps() != config.sps()
+                        || previous.vps() != config.vps()) =>
+                {
+                    return Err(VvcCodecError::picture(
+                        "PH placement or sequence parameters changed mid-sequence",
+                    ));
+                }
+                _ => (),
             }
             let ph = standalone
                 .map(|n| {

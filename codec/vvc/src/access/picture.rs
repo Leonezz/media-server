@@ -5,9 +5,15 @@ use crate::{
     VvcPictureHeaderPrefix, VvcSlicePrefix, params::ue32, syntax::trailing_bits,
 };
 use wire_codec::{
-    BitCursor, ByteCursor, InspectLabel, RbspBitCursor, RbspBitReader, StructSchema,
+    BitCursor, BitRead, ByteCursor, InspectLabel, RbspBitCursor, RbspBitReader, StructSchema,
     WireCodecError, WireInspectWith, WireSchema,
+    inspect::{OwnedRbspBitReader, TracedBitSource},
 };
+
+// §§9.3.1, 9.3.2.5: each entropy subset initializes its own arithmetic decoder.
+const CABAC_INIT_BITS: usize = 9;
+// §7.4.3.15 and Annex A: each terminal 16-bit zero word is escaped on the wire.
+const CABAC_ZERO_WORD_EBSP: [u8; 3] = [0, 0, 3];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "picture_header_rbsp", spec = media_standards::H266_V4, syntax = "7.3.2.8", semantics = "7.4.3.8")]
@@ -252,7 +258,7 @@ impl VvcSliceHeader {
         self.sh_slice_type.unwrap_or(VvcSliceType::I)
     }
 
-    fn decode(b: &mut impl RbspBitCursor, ctx: VvcSliceContext<'_>) -> VvcCodecResult<Self> {
+    fn decode(b: &mut impl RbspBitCursor, ctx: VvcSliceContext<'_>) -> VvcCodecResult<(Self, u32)> {
         let f = &Self::F;
         let s = ctx.config.sequence();
         let p = ctx.config.picture();
@@ -379,7 +385,7 @@ impl VvcSliceHeader {
             && ph.ph_scaling_list_aps_id.is_some())
         .then(|| b.bit(f.sh_explicit_scaling_list_used_flag))
         .transpose()?;
-        let controls = b.scope(VvcSliceControls::SCHEMA.root, |b| {
+        let (controls, alignment_bits) = b.scope(VvcSliceControls::SCHEMA.root, |b| {
             VvcSliceControls::decode(
                 b,
                 ctx,
@@ -389,9 +395,8 @@ impl VvcSliceHeader {
                 sh_num_tiles_in_slice_minus1.unwrap_or(0),
             )
         })?;
-        // §9.3.2.5 initializes the arithmetic decoder from nine bits. The
-        // coded payload stays opaque, including CABAC termination and padding.
-        const CABAC_INIT_BITS: usize = 9;
+        // Keep a short slice distinct from an invalid entry point. Per-subset
+        // checks below also need the original, escaped byte boundaries.
         if !b.has_bits(CABAC_INIT_BITS) {
             return Err(WireCodecError::eof_bits(
                 CABAC_INIT_BITS,
@@ -403,7 +408,7 @@ impl VvcSliceHeader {
             return Err(VvcCodecError::picture("missing slice data"));
         }
         let unparsed_rbsp_bits = b.rbsp_remainder(f.slice_remainder)?;
-        Ok(Self {
+        let slice = Self {
             picture_header,
             sh_slice_address,
             sh_num_tiles_in_slice_minus1,
@@ -420,8 +425,32 @@ impl VvcSliceHeader {
             sh_explicit_scaling_list_used_flag,
             controls,
             unparsed_rbsp_bits,
-        })
+        };
+        Ok((slice, alignment_bits))
     }
+}
+
+// §7.4.8, Eqs. (142)–(143): offsets count physical bytes, including escapes.
+// A cut can precede an escape. Give the shared RBSP reader the two preceding
+// octets as lookbehind, without counting them toward this subset's bits.
+fn has_cabac_init(data: &[u8], start: usize) -> bool {
+    const LOOKBEHIND: usize = 2;
+    let prefix = start.min(LOOKBEHIND);
+    RbspBitReader::new(&data[start - prefix..]).has_bits(prefix * 8 + CABAC_INIT_BITS)
+}
+
+fn invalid_entry(data: &[u8], offsets: &[u32]) -> Option<usize> {
+    let mut start = 0;
+    for (i, &offset) in offsets.iter().enumerate() {
+        let end = start as u64 + u64::from(offset) + 1;
+        if end >= data.len() as u64 || !has_cabac_init(&data[..end as usize], start) {
+            return Some(i);
+        }
+        start = end as usize;
+    }
+    // The remaining subset is delimited by the final offset, with no
+    // additional sh_entry_point_offset_minus1 for its length.
+    (!has_cabac_init(data, start)).then(|| offsets.len() - 1)
 }
 
 impl WireInspectWith<VvcSliceContext<'_>> for VvcSliceHeader {
@@ -431,36 +460,57 @@ impl WireInspectWith<VvcSliceContext<'_>> for VvcSliceHeader {
         c: &mut C,
         ctx: VvcSliceContext<'_>,
     ) -> VvcCodecResult<Self> {
-        let (ebsp, slice) = c.sub_bytes_with_raw(Self::F.ebsp, c.remaining(), |payload| {
-            payload.rbsp_bits(Self::F.rbsp, payload.remaining(), |b| Self::decode(b, ctx))
-        })?;
-        // §7.4.8, Eqs. (142)–(143): entry offsets include the escape bytes
-        // in the slice data. The final subset must start before its end.
-        let offset = slice
-            .controls
-            .sh_entry_point_offset_minus1
-            .iter()
-            .map(|&v| u64::from(v) + 1)
-            .sum::<u64>();
-        if offset >= u64::from(slice.unparsed_rbsp_bits / 8) {
-            // Only the ambiguous boundary needs a physical-to-logical
-            // conversion. Count from the start so a cut on an escape byte
-            // preserves its zero-run context. Byte alignment ends in a
-            // nonzero octet, so no escape can straddle the header boundary.
-            let inside = if offset < ebsp.len() as u64 {
-                let cut = ebsp.len() - offset as usize;
-                let all = RbspBitReader::new(&ebsp).remaining_rbsp_bits()?;
-                let before = RbspBitReader::new(&ebsp[..cut]).remaining_rbsp_bits()?;
-                all - before < slice.unparsed_rbsp_bits
-            } else {
-                false
-            };
-            if !inside {
-                return Err(c.field_error(
+        let base = c.current_byte_offset() as u32;
+        let (ebsp, (slice, alignment_bits)) =
+            c.sub_bytes_with_raw(Self::F.ebsp, c.remaining(), |payload| {
+                payload.rbsp_bits(Self::F.rbsp, payload.remaining(), |b| Self::decode(b, ctx))
+            })?;
+        let offsets = &slice.controls.sh_entry_point_offset_minus1;
+        // §9.3.4.3.5: the final bit read by the decoder may be the stop bit.
+        // Zero words after that bit never contribute to initialization.
+        let mut coded = ebsp.as_ref();
+        let mut coded_bits = slice.unparsed_rbsp_bits;
+        while let Some(rest) = coded.strip_suffix(&CABAC_ZERO_WORD_EBSP) {
+            coded = rest;
+            coded_bits -= 16;
+        }
+        if offsets.is_empty() && coded_bits >= CABAC_INIT_BITS as u32 {
+            return Ok(slice);
+        }
+
+        // The alignment marker ends in a nonzero byte. No escape can
+        // straddle the header/data boundary. Map it once for the whole grid.
+        let mut reader = OwnedRbspBitReader::new(ebsp.as_ref());
+        let header_bits = reader.remaining_rbsp_bits()? - slice.unparsed_rbsp_bits;
+        reader.skip_bits(header_bits)?;
+        let data_start = reader.wire_pos(0);
+        if offsets.is_empty() {
+            return Err(c.field_error_at(
+                Self::F.slice_remainder,
+                data_start.shifted_bytes(base),
+                VvcCodecError::picture("missing CABAC initialization before zero words"),
+            ));
+        }
+        if let Some(index) = invalid_entry(&coded[data_start.byte as usize..], offsets) {
+            let error = VvcCodecError::picture("slice entry point leaves too little coded data");
+            if C::TRACING {
+                let width = u32::from(
+                    slice
+                        .controls
+                        .sh_entry_offset_len_minus1
+                        .expect("offsets present"),
+                ) + 1;
+                let bits = header_bits - alignment_bits - (offsets.len() - index) as u32 * width;
+                let mut field = OwnedRbspBitReader::new(ebsp.as_ref());
+                field.skip_bits(bits)?;
+                field.prepare_field_start(base, &mut Vec::new());
+                return Err(c.field_error_at(
                     VvcSliceControls::F.sh_entry_point_offset_minus1,
-                    VvcCodecError::picture("slice entry points exceed the coded payload"),
+                    field.wire_pos(base),
+                    error,
                 ));
             }
+            return Err(error);
         }
         Ok(slice)
     }

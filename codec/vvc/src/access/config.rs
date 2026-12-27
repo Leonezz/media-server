@@ -83,7 +83,7 @@ impl Slot {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ParameterSets {
     slots: Vec<(Slot, VvcNalUnit)>,
     seen_in_picture: Vec<(Slot, VvcNaluType)>,
