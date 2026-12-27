@@ -1,6 +1,6 @@
 //! One-to-two box and arbitrary downmix parameters. All modes precede
 //! the payloads. A data pair supplies the two consecutive new sets at once.
-use super::{DecodeError, Input, books, entropy::Differential};
+use super::{BandIndices, DecodeError, Input, books, entropy::Differential};
 use wire_codec::{BitCursor, FieldSpec, InspectLabel, WireSchema};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -12,8 +12,8 @@ pub(super) enum Kind {
 /// The quantizer selects both the entropy alphabet and the absolute index range.
 #[derive(Clone, Copy)]
 pub(super) struct Quantizer {
-    kind: Kind,
-    coarse: bool,
+    pub(super) kind: Kind,
+    pub(super) coarse: bool,
 }
 
 impl Quantizer {
@@ -60,14 +60,19 @@ pub enum Stride {
     All = 3,
 }
 impl Stride {
-    pub fn groups(self, bands: usize) -> usize {
+    pub(super) fn width(self, bands: usize) -> usize {
         match self {
-            Self::One => bands,
-            Self::Two => bands.div_ceil(2),
-            Self::Five => bands.div_ceil(5),
-            Self::All => 1,
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Five => 5,
+            Self::All => bands.max(1),
         }
     }
+
+    pub fn groups(self, bands: usize) -> usize {
+        bands.div_ceil(self.width(bands))
+    }
+
     pub(super) fn read(
         b: &mut impl BitCursor,
         r: &mut Input<'_>,
@@ -77,16 +82,33 @@ impl Stride {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    pub count: usize,
+    pub bands: usize,
+    pub independent: bool,
+}
+
 /// A parameter is transmitted, reused, interpolated or set to its default.
 #[derive(Clone, Debug, Eq, PartialEq, WireSchema)]
 #[wire(id="ld_mps_parameter_data",spec=media_standards::ISO_23003_1_2007,syntax="5.2",semantics="6.1")]
 #[wire_scope(set_mode, doc = "Data mode of one spatial parameter set.")]
+#[wire_scope(resolved_set, doc = "One spatial parameter set in slot order.")]
+#[wire_scope(band, doc = "One full-resolution parameter band.")]
+#[wire_computed(index, doc = "Signed fine-scale index before dequantization.")]
+#[wire_computed(
+    missing_reference,
+    doc = "A required spatial predictor is unavailable."
+)]
 pub struct ParameterData {
     /// Per-set mode in parameter-slot order.
     #[wire(values=DataMode)]
     pub bs_data_mode: Vec<DataMode>,
     /// Data groups corresponding to new parameter sets only.
     pub groups: Vec<Group>,
+    /// Reconstructed fine-scale indices for every set, including held sets.
+    #[wire(skip)]
+    pub indices: Vec<BandIndices>,
 }
 
 /// Group header and the corresponding one or two vectors.
@@ -131,11 +153,15 @@ impl ParameterData {
         b: &mut impl BitCursor,
         r: &mut Input<'_>,
         kind: Kind,
-        count: usize,
-        bands: usize,
-        independent: bool,
+        layout: Layout,
+        previous: &BandIndices,
     ) -> Result<Self, DecodeError> {
         use DataMode::*;
+        let Layout {
+            count,
+            bands,
+            independent,
+        } = layout;
         let f = &Self::F;
         let mut modes = Vec::with_capacity(count);
         for i in 0..count {
@@ -149,16 +175,36 @@ impl ParameterData {
             })?;
             modes.push(mode);
         }
-        // Some AudioToolbox streams signal Keep in the first independent
-        // set. Retain the transmitted mode without synthesizing a predictor.
+        // Independent Keep/Interpolate cannot borrow an earlier slot. In
+        // the LD syntax a paired Time/Frequency group still predicts its
+        // first vector backwards, even when the second direction is implicit.
+        let initial = if independent && modes.first() != Some(&New) {
+            &BandIndices::MissingReference
+        } else {
+            previous
+        };
         let mut groups = Vec::new();
-        let mut i = 0;
-        while i < count {
-            if modes[i] != New {
-                i += 1;
-                continue;
+        let mut indices = Vec::with_capacity(count);
+        while indices.len() < count {
+            let i = indices.len();
+            // LD has at most two sets. Interpolate can only be the
+            // first one and coincides with its left (held) endpoint.
+            match modes[i] {
+                Default => {
+                    indices.push(BandIndices::Values {
+                        stride: Stride::All,
+                        bands: vec![0; bands].into_boxed_slice(),
+                    });
+                    continue;
+                }
+                Keep | Interpolate => {
+                    indices.push(indices.last().unwrap_or(initial).clone());
+                    continue;
+                }
+                New => {}
             }
-            let (group, width) = b.scope_indexed(f.groups, groups.len() as u32, |b| {
+            let at = r.pos;
+            let group = b.scope_indexed(f.groups, groups.len() as u32, |b| {
                 let f = &Group::F;
                 let at = r.pos;
                 let paired = r.flag(b, f.bs_data_pair)?;
@@ -186,21 +232,24 @@ impl ParameterData {
                         !independent || i > 0,
                     )?)
                 };
-                Ok((
-                    Group {
-                        bs_quant_coarse,
-                        bs_freq_res_stride,
-                        encoding,
-                    },
-                    1 + usize::from(paired),
-                ))
+                Ok::<_, DecodeError>(Group {
+                    bs_quant_coarse,
+                    bs_freq_res_stride,
+                    encoding,
+                })
             })?;
+            group
+                .resolve(kind, bands, initial, &mut indices)
+                .map_err(|value| r.invalid(b, f.groups, at, value))?;
             groups.push(group);
-            i += width;
+        }
+        for (i, set) in indices.iter().enumerate() {
+            b.scope_indexed(f.resolved_set, i as u32, |b| set.trace(b))?;
         }
         Ok(Self {
             bs_data_mode: modes,
             groups,
+            indices,
         })
     }
 }

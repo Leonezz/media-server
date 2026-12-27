@@ -6,7 +6,6 @@ pub mod spatial;
 
 use super::{DecodeError, Input, RawDataBlock};
 use crate::decode::sbr;
-use crate::mpeg4_configuration::eld_specific_config::LdSpatialConfig;
 
 /// Four-bit MPEG-4 Audio extension_type. Keep unassigned values distinct
 /// when their enclosing FIL element provides an independent length.
@@ -284,7 +283,7 @@ pub(super) fn ordered_tail(
     b: &mut impl BitCursor,
     input: &mut Input<'_>,
     bits: usize,
-    spatial: Option<&LdSpatialConfig>,
+    spatial: Option<spatial::Context<'_>>,
     block: &mut RawDataBlock,
 ) -> Result<(), DecodeError> {
     let count = (bits - input.pos) / 8;
@@ -294,7 +293,7 @@ pub(super) fn ordered_tail(
 #[derive(Clone, Copy)]
 enum Location<'a> {
     Fill(Option<(u8, bool)>),
-    Ordered(Option<&'a LdSpatialConfig>),
+    Ordered(Option<spatial::Context<'a>>),
 }
 
 fn payloads(
@@ -316,9 +315,9 @@ fn payloads(
             use ExtensionType::*;
             let mut ld_spatial = None;
             match (kind, location) {
-                (LowDelaySac, Location::Ordered(Some(config))) => {
+                (LowDelaySac, Location::Ordered(Some(state))) => {
                     ld_spatial = Some(Box::new(b.scope(ExtensionPayload::F.ld_spatial, |b| {
-                        spatial::read(b, input, config)
+                        state.read(b, input, &block.extensions)
                     })?));
                 }
                 (FillData, _) => {

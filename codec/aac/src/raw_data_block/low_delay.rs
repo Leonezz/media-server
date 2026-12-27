@@ -7,12 +7,15 @@ use wire_codec::{
 };
 
 use super::{
-    AacCoreConfigError, AudioObjectType, AudioSpecificConfig, ElementKind, LowDelayProfile, MsMask,
-    RawDataBlockUnit, Routing, SpecificConfig,
+    AacCoreConfig, AacCoreConfigError, AudioObjectType, AudioSpecificConfig, ElementKind,
+    LowDelayProfile, MsMask, RawDataBlockUnit, Routing, SpecificConfig,
 };
 use crate::errors::{AACCodecError, AACCodecResult};
 use crate::mpeg4_configuration::{
-    eld_specific_config::{LdSbr, LdSpatialConfig, SpatialTree},
+    eld_specific_config::{
+        LdSbr, LdSpatialConfig, Quantization, SpatialResolution, SpatialTree, StereoConfig,
+        TemporalShaping,
+    },
     sbr_header::SbrHeader,
 };
 
@@ -57,14 +60,72 @@ pub(super) fn sbr_elements(
     Ok(elements)
 }
 
+/// Only the fields that can change the 2-1-2 frame grammar or synthesis.
+/// The original ASC and any unknown extension bytes stay with the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Spatial {
+    pub(crate) resolution: SpatialResolution,
+    pub(crate) slots: u8,
+    pub(crate) stereo: StereoConfig,
+    pub(crate) extended: bool,
+}
+
+impl Spatial {
+    fn from_config(config: &LdSpatialConfig) -> Result<Self, AacCoreConfigError> {
+        Ok(Self {
+            resolution: config.bs_freq_res,
+            slots: config.time_slots() as u8,
+            stereo: *config
+                .stereo()
+                .ok_or(AacCoreConfigError::LowDelaySurround)?,
+            extended: !config.additional.other_byte.is_empty(),
+        })
+    }
+
+    /// ISO/IEC 23003-2 Annex B. The downmix clock determines the QMF
+    /// width. Each replicated slot consumes 32 core samples.
+    pub(crate) const fn bands(output_rate: u32) -> usize {
+        const WIDE_BAND_THRESHOLD: u32 = 27_713;
+        if output_rate < WIDE_BAND_THRESHOLD {
+            32
+        } else {
+            64
+        }
+    }
+
+    pub(super) fn check_render(self, core: AacCoreConfig) -> Result<(), AacCoreConfigError> {
+        let rate = core.output_sample_rate();
+        const MAX_OUTPUT_RATE: u32 = 55_426;
+        let bands = Self::bands(rate);
+        let stereo = self.stereo;
+        if self.extended
+            || rate > MAX_OUTPUT_RATE
+            || usize::from(self.slots) * bands != core.output_samples_per_frame()
+            || (core.has_sbr() && usize::from(self.slots) * 32 != core.samples_per_frame())
+            || stereo.bs_quant_mode != Quantization::Fine
+            || stereo.bs_arbitrary_downmix
+            || stereo.bs_fixed_gain_dmx > 7
+            || stereo.bs_temp_shape_config != TemporalShaping::NoWhitening
+        {
+            return Err(AacCoreConfigError::LowDelaySurround);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Replication {
+    pub output_rate: u32,
+    pub elements: SbrElements,
+}
+
 /// The coded layout can be known even if its output requires a separate
-/// spatial renderer. Keep the ASC borrowed so the parser cannot use spatial
-/// parameters from another configuration.
+/// spatial renderer. Derive the grammar and the core from this same ASC.
 #[derive(Clone, Copy)]
 pub(crate) struct Layout<'a> {
     pub(crate) profile: LowDelayProfile,
     pub(crate) asc: &'a AudioSpecificConfig,
-    pub(crate) spatial: Option<&'a LdSpatialConfig>,
+    pub(crate) spatial: Option<Spatial>,
 }
 
 /// Only attach the ordered grammar when the stream framing is known.
@@ -121,7 +182,7 @@ pub(crate) fn layout(asc: &AudioSpecificConfig) -> Result<Layout<'_>, AacCoreCon
         }
         eld.validate_layout(layout)
             .map_err(|_| AacCoreConfigError::LowDelaySbr)?;
-        spatial
+        spatial.map(Spatial::from_config).transpose()?
     } else {
         None
     };

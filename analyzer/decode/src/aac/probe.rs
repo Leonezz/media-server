@@ -1,13 +1,14 @@
 //! The channel stream carries coefficients in window-group order. Keep the
 //! band index separate from the deinterleaved bin and the PCM sample index.
 use analyzer_playback::{
-    AudioChannels, AudioProbe, AudioRegion, AudioSeries, AudioSharing, AudioSynthesis,
+    AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioSeries, AudioSharing, AudioSynthesis,
     ChannelLayout, Speaker,
 };
 use codec_aac::{
     decode::{
         AdtsBlock, BandEvidence, ChannelEvidence, CouplingPoint, DecodedFrame, OutputProfile,
-        SbrHeaderSource, StereoBand, WindowSequence,
+        SbrHeaderSource, SpatialReconstruction, StereoBand, WindowSequence,
+        spatial::{SmoothMode, SpatialFrame},
     },
     raw_data_block::{AacCoreConfig, MsMask, RawDataBlockPrefix},
 };
@@ -175,7 +176,8 @@ fn element_name(kind: &str, tag: Option<u8>) -> String {
 
 // Current-block coded inputs to each post-QMF output in speaker order.
 // Stereo reconstruction adds the peer stream below when a tool uses it.
-// Neither another element's SBR nor an ER tail belongs to this signal.
+// Only the contributing extension is included. Exclude ER fill and any
+// SBR belonging to an unrelated element.
 fn pcm_inputs(frame: &DecodedFrame) -> Vec<Vec<std::ops::Range<usize>>> {
     let mut inputs = vec![Vec::new(); frame.channels.len()];
     for ch in &frame.channels {
@@ -200,7 +202,84 @@ fn pcm_inputs(frame: &DecodedFrame) -> Vec<Vec<std::ops::Range<usize>>> {
             inputs[usize::from(channel)].push(packet.bits.clone());
         }
     }
+    for extension in &frame.extensions {
+        if extension.ld_spatial.is_some() {
+            // Both reconstructed outputs share a single coded downmix.
+            inputs[0].push(extension.bits.clone());
+        }
+    }
     inputs
+}
+
+fn spatial_regions(
+    regions: &mut Vec<AudioRegion>,
+    frame: &SpatialFrame,
+    decision: SpatialReconstruction,
+    sources: Vec<AudioOrigin>,
+    slots: usize,
+    samples: usize,
+) {
+    let width = samples / slots;
+    let mut start = 0;
+    for (set, &position) in frame.bs_param_slot.iter().enumerate() {
+        let target = usize::from(position) + 1;
+        // After the last transmitted position the decoder holds its
+        // target matrix through the end of this spatial frame.
+        let end = if set + 1 == frame.bs_param_slot.len() {
+            slots
+        } else {
+            target
+        };
+        let mut series = Vec::new();
+        let mut fields = vec![
+            ("Target slot", position.to_string()),
+            ("QMF slots", format!("{start}..{end}")),
+        ];
+        for (label, data) in [("CLD", &frame.ott_cld), ("ICC", &frame.ott_icc)] {
+            if let Some(values) = data.indices[set].values() {
+                series.push(plot(
+                    label,
+                    "Parameter band",
+                    "index",
+                    values.iter().copied().map(f32::from).collect(),
+                ));
+            }
+        }
+        match decision {
+            SpatialReconstruction::InitialBalance => {
+                fields.push((
+                    "CLD",
+                    "Missing reference, equal levels used for playback".into(),
+                ));
+                fields.push(("Smoothing", "Missing, disabled for playback".into()));
+            }
+            SpatialReconstruction::Unsmoothed { set: missing } if missing == set => {
+                fields.push(("Smoothing", "Missing, disabled for playback".into()));
+            }
+            _ => {
+                let modes = match &frame.tail {
+                    Ok(tail) => &tail.smoothing,
+                    Err(tail) => &tail.completed,
+                };
+                let mode = match modes[set].bs_smooth_mode {
+                    SmoothMode::Off => "Off",
+                    SmoothMode::Previous => "Previous",
+                    SmoothMode::All => "All bands",
+                    SmoothMode::Selected => "Selected bands",
+                };
+                fields.push(("Smoothing", mode.into()));
+            }
+        }
+        regions.push(AudioRegion {
+            channels: AudioChannels::routed([0, 1], AudioSharing::LowDelaySurround),
+            label: format!("LD-MPS · Set {}", set + 1),
+            samples: start * width..end * width,
+            fields,
+            sources: sources.clone(),
+            series,
+        });
+        start = end;
+    }
 }
 
 pub(super) fn build(
@@ -220,9 +299,9 @@ pub(super) fn build(
     };
     let n = decoded.pcm.len() / layout.len();
     let core = self::layout(config, config.channels())?;
-    let has_sbr = matches!(
+    let post_qmf = matches!(
         decoded.profile,
-        OutputProfile::He | OutputProfile::HeV2 | OutputProfile::EldSbr
+        OutputProfile::He | OutputProfile::HeV2 | OutputProfile::EldSbr | OutputProfile::EldMps(_)
     );
     let leading = if config.low_delay().is_some() {
         // The channel layout supplies the kind. The ELD single-channel
@@ -241,14 +320,14 @@ pub(super) fn build(
         0..RawDataBlockPrefix::ID_BITS as usize
     };
     // A pending SBR header also warms two output filters on a mono core.
-    // Only an active PS decoder justifies attributing this to PS.
+    // Attribute stereo expansion to the tool that actually produced it.
     let expanded = core.len() == 1 && layout.len() == 2;
     let output = |channel| {
         if expanded {
-            let reason = if decoded.profile == OutputProfile::HeV2 {
-                AudioSharing::ParametricStereo
-            } else {
-                AudioSharing::ChannelMapping
+            let reason = match decoded.profile {
+                OutputProfile::HeV2 => AudioSharing::ParametricStereo,
+                OutputProfile::EldMps(_) => AudioSharing::LowDelaySurround,
+                _ => AudioSharing::ChannelMapping,
             };
             AudioChannels::routed(0..layout.len(), reason)
         } else {
@@ -258,7 +337,7 @@ pub(super) fn build(
     let mut regions = Vec::new();
     // Both channels of a CPE share the same element header span. The
     // interleaved speaker order need not leave this pair adjacent.
-    let mut pcm = has_sbr.then(|| pcm_inputs(&decoded));
+    let mut pcm = post_qmf.then(|| pcm_inputs(&decoded));
     let mut stereo = Vec::new();
     for (i, left) in decoded.channels.iter().enumerate() {
         let Some(right) = decoded.channels[i + 1..]
@@ -335,7 +414,7 @@ pub(super) fn build(
             plot("Windowed block", "Window position", "FS", ch.windowed),
             plot("Prior overlap", "Core sample", "FS", ch.overlap),
         ]);
-        if !has_sbr {
+        if !post_qmf {
             series.push(plot(
                 "PCM",
                 "Core sample",
@@ -727,6 +806,20 @@ pub(super) fn build(
             }
         }
     }
+    if let OutputProfile::EldMps(decision) = decoded.profile {
+        let (bits, frame) = decoded
+            .extensions
+            .iter()
+            .find_map(|ext| {
+                Some((
+                    ext.bits.clone(),
+                    ext.ld_spatial.as_ref()?.spatial_frame.as_ref()?,
+                ))
+            })
+            .ok_or(AudioIssue::InvalidUnit)?;
+        let slots = config.ld_mps_slots().ok_or(AudioIssue::Configuration)?;
+        spatial_regions(&mut regions, frame, decision, origins(bits)?, slots, n);
+    }
     if let Some(inputs) = pcm {
         for i in 0..layout.len() {
             let channel = if expanded { 0 } else { i };
@@ -760,6 +853,8 @@ pub(super) fn build(
         OutputProfile::Ld => "AAC-LD",
         OutputProfile::Eld => "AAC-ELD",
         OutputProfile::EldSbr => "AAC-ELD + LD-SBR",
+        OutputProfile::EldMps(_) if config.has_ld_sbr() => "AAC-ELD + LD-SBR + LD-MPS",
+        OutputProfile::EldMps(_) => "AAC-ELD + LD-MPS",
         OutputProfile::He => "HE-AAC",
         OutputProfile::HeV2 => "HE-AACv2",
     };
@@ -767,20 +862,24 @@ pub(super) fn build(
         title: "AAC",
         truncated: false,
         synthesis: Some(AudioSynthesis {
-            transform: if decoded.profile == OutputProfile::EldSbr {
+            transform: if matches!(decoded.profile, OutputProfile::EldMps(_)) {
+                "Inverse low-delay MDCT, asymmetric overlap-add, spatial mixing and stereo QMF synthesis"
+            } else if decoded.profile == OutputProfile::EldSbr {
                 "Inverse low-delay MDCT, asymmetric window, overlap-add and low-delay QMF synthesis"
             } else if decoded.profile == OutputProfile::Eld {
                 "Inverse low-delay MDCT, asymmetric window and overlap-add"
-            } else if has_sbr {
+            } else if post_qmf {
                 "Inverse MDCT, window, overlap-add and QMF synthesis"
             } else {
                 "Inverse MDCT, window and overlap-add"
             },
-            history: if decoded.profile == OutputProfile::EldSbr {
+            history: if matches!(decoded.profile, OutputProfile::EldMps(_)) {
+                "Earlier blocks contribute overlap, spatial predictors, matrix smoothing and decorrelation filter state."
+            } else if decoded.profile == OutputProfile::EldSbr {
                 "The preceding three core blocks contribute overlap. Earlier SBR envelopes and filter state also affect the output."
             } else if decoded.profile == OutputProfile::Eld {
                 "The prior overlap curve sums contributions from the preceding three blocks."
-            } else if has_sbr {
+            } else if post_qmf {
                 "Prior core overlap and extension filter state can span earlier blocks."
             } else {
                 "The prior overlap curve is the preceding block tail added to the windowed core."

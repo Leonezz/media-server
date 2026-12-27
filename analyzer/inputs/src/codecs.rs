@@ -82,7 +82,7 @@ pub(crate) fn aac_ld_sbr() -> TrackCapabilityReason {
 pub(crate) fn aac_ld_mps() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_aac_ld_mps"),
-        "AAC-ELD preview cannot reconstruct low-delay MPEG Surround",
+        "AAC-ELD preview does not support this low-delay MPEG Surround configuration",
     ))
 }
 pub(crate) fn aac_eld_extension() -> TrackCapabilityReason {

@@ -1,22 +1,19 @@
-//! Syntax-only replay. Keep only the SBR predictors required to parse the
-//! next block. No overlap, synthesis filters or spatial renderer are needed.
-use super::{AacCoreConfig, DecodeError, RawDataBlock, RawDataBlockUnit, sbr};
+//! Syntax-only replay. Keep SBR predictors and the final LD-MPS indices,
+//! without overlap, synthesis filters or a spatial renderer.
+use super::{AacCoreConfig, DecodeError, RawDataBlock, RawDataBlockUnit, sbr, spatial};
 use crate::{
-    mpeg4_configuration::{
-        audio_specific_config::{AudioSpecificConfig, SpecificConfig},
-        eld_specific_config::LdSpatialConfig,
-    },
+    mpeg4_configuration::audio_specific_config::{AudioSpecificConfig, SpecificConfig},
     raw_data_block::{AacCoreConfigError, low_delay},
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{ByteCursor, ByteReader, InspectReport, StructSchema, WireInspectWith};
 
-/// Only the bitstream reader can obtain the downmix layout of an LD-MPS
-/// stream. Decoder construction still requires a playable AacCoreConfig.
+/// The configured grammar is independent of any previously decoded
+/// parameters. Cold reads have no predictor even with a known layout.
 #[derive(Clone, Copy)]
 pub(in crate::decode) struct BlockConfig<'a> {
     pub(super) core: AacCoreConfig,
-    pub(super) spatial: Option<&'a LdSpatialConfig>,
+    pub(super) spatial: Option<&'a spatial::History>,
 }
 
 impl From<AacCoreConfig> for BlockConfig<'_> {
@@ -29,25 +26,23 @@ impl From<AacCoreConfig> for BlockConfig<'_> {
 }
 
 /// Reads externally delimited AAC raw_data_block() records in coded order.
-pub struct RawInspector<'a> {
-    frame: BlockConfig<'a>,
+pub struct RawInspector {
+    core: AacCoreConfig,
+    spatial: Option<spatial::History>,
     previous: Vec<sbr::Packet>,
     startup: sbr::SbrStartup,
 }
 
-impl<'a> RawInspector<'a> {
-    pub fn try_new(asc: &'a AudioSpecificConfig) -> Result<Self, AacCoreConfigError> {
-        let frame = if matches!(asc.specific_config, SpecificConfig::ELD(_)) {
-            let layout = low_delay::layout(asc)?;
-            BlockConfig {
-                core: AacCoreConfig::ordered(layout)?,
-                spatial: layout.spatial,
-            }
+impl RawInspector {
+    pub fn try_new(asc: &AudioSpecificConfig) -> Result<Self, AacCoreConfigError> {
+        let core = if matches!(asc.specific_config, SpecificConfig::ELD(_)) {
+            AacCoreConfig::ordered(low_delay::layout(asc)?)?
         } else {
-            AacCoreConfig::try_from(asc)?.into()
+            AacCoreConfig::try_from(asc)?
         };
         Ok(Self {
-            frame,
+            core,
+            spatial: None,
             previous: Vec::new(),
             startup: sbr::SbrStartup::RequireHeader,
         })
@@ -58,16 +53,27 @@ impl<'a> RawInspector<'a> {
         self
     }
 
-    /// A partial set of in-band headers can still supply predictors to
-    /// another element. Such streams, and ELD's ASC overrides, need an
-    /// ordered pass rather than a search for one independent packet.
+    /// Partial in-band SBR headers, ELD grid changes and spatial prediction
+    /// can all depend on different records in the same continuous run.
     pub fn needs_ordered_replay(&self) -> bool {
-        self.frame.core.needs_ordered_sbr_replay()
+        self.core.needs_ordered_replay()
+    }
+
+    /// Whether an earlier block can change a cold inspection. A later
+    /// error can hide a missing spatial predictor or its range check.
+    /// Never rely on the (potentially clipped) tree to decide this.
+    pub fn needs_replay(&self, report: &InspectReport<RawDataBlock, DecodeError>) -> bool {
+        match &report.parsed {
+            Ok(block) => block.needs_spatial_history(),
+            Err(DecodeError::MissingHeader { .. }) => true,
+            Err(_) => self.core.spatial().is_some(),
+        }
     }
 
     /// Commit the syntax history only after an entire block parsed.
     pub fn advance(&mut self, bytes: Bytes) -> Result<(), DecodeError> {
         let block = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
+        self.spatial = spatial::History::last(&block.extensions);
         self.previous = block.sbr;
         Ok(())
     }
@@ -75,6 +81,7 @@ impl<'a> RawInspector<'a> {
     /// Discard predictors on a discontinuity or after a damaged record.
     pub fn reset(&mut self) {
         self.previous.clear();
+        self.spatial = None;
     }
 
     /// Inspecting a candidate never mutates the predictors.
@@ -83,17 +90,20 @@ impl<'a> RawInspector<'a> {
     }
 }
 
-impl WireInspectWith<&RawInspector<'_>> for RawDataBlock {
+impl WireInspectWith<&RawInspector> for RawDataBlock {
     type Error = DecodeError;
     const SCHEMA: &'static StructSchema = &RawDataBlockUnit::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(
         c: &mut C,
-        reader: &RawInspector<'_>,
+        reader: &RawInspector,
     ) -> Result<Self, DecodeError> {
         Self::parse(
             c,
-            reader.frame,
+            BlockConfig {
+                core: reader.core,
+                spatial: reader.spatial.as_ref(),
+            },
             sbr::History::Parsed(&reader.previous, reader.startup),
             None,
         )

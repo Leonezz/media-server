@@ -1141,6 +1141,9 @@ For ER AAC-LD, the channel configuration supplies the order of elements. The
 shallow inspection reads the first tag and the optional pair window flag at
 their actual bit positions. The decoder shares the checked core configuration
 with ingestion and owns the overlap history for 480- or 512-sample windows.
+Both low-delay cores select scale factor bands and TNS ceilings at all
+13 indexed rates. An explicit rate must match an indexed rate. Validate
+any SBR grid independently at the core clock.
 Keep the priming packet for synthesis and apply edits when selecting audible
 samples. Unsupported resilience tools and long-term prediction are reported
 separately from malformed channel syntax.
@@ -1167,9 +1170,10 @@ clock and emits 32 or 64 samples per slot. The LFE passes through the banks
 without a replication payload. Report source bits per coded element.
 
 For a trimmed MP4 track, shift the audible interval into raw PCM coordinates
-by one LD-SBR synthesis slot at the ASC output rate. Keep the original edit
-for compressed export.
-An unedited track retains every decoded sample.
+by one synthesis slot at the ASC output rate when LD-SBR supplies the QMF
+bands. With a standalone LD-MPS analysis and synthesis pair, shift by four
+slots. The accepted core configuration supplies this delay. Keep the original
+edit for compressed export. An unedited track retains every decoded sample.
 
 The ASC owns the LD-SBR header count, output clock and spatial channel
 mapping. Each LD-MPS record is bounded by its own extension length and
@@ -1193,9 +1197,38 @@ any following AAC fill. The final AAC byte alignment is separate. Keep
 fragments and replacement headers opaque. If the complete OTT vectors
 leave less than one smoothing mode and only zero padding, retain the
 vectors and report the incomplete tail at its start, even if no bit
-remains. Never infer a smoothing value from AAC alignment. These are
-transmitted parameters. Absolute prediction and stereo synthesis remain
-separate operations.
+remains. Never infer a smoothing value from AAC alignment. RawInspector
+also resolves CLD, ICC and optional downmix-gain indices to fine-scale
+parameter bands. Only the final set of an accepted raw block can update
+the next block. Inspection is read-only. A missing smoothing suffix keeps
+both OTT vectors. A fragment, replacement header, missing payload or
+discontinuity clears the predictors. Replay can recover held and differential
+values even without SBR. An LD Time/Frequency pair predicts its first
+vector backwards even when the independence flag suppresses the second
+direction bit. An independent initial Keep has no predictor. Resolve
+dependencies before reporting a later syntax error in a damaged block.
+Report missing references explicitly at a run boundary. Reconstructed
+indices occupy no input bits.
+
+For stereo playback accept a single complete 2-1-2 payload with fine
+quantization, fixed downmix gain, no temporal shaping and a slot grid
+matching the output clock. Feed the replicated complex subbands directly
+to the stereo renderer when LD-SBR is active. Otherwise analyze the ELD
+downmix with the spatial QMF bank. Apply decorrelation, band energy control,
+matrix smoothing and slot interpolation before the two synthesis banks.
+Commit the core overlap, SBR history, spatial predictors and filters together
+after both outputs are finite. Replay all available continuous records within
+the 512-record search for spatial streams, including the filter state.
+A missing frame, a second frame, a fragment or a replacement configuration
+cannot produce standalone downmix PCM.
+
+When the final smoothing mode alone is absent, playback can use the complete
+vectors without smoothing that set. For a single independent set with this
+short tail, an initial CLD Keep without a predictor can use equal levels in
+the renderer. Do not store the fallback as predictor history or present it
+as bitstream data. Report these decisions in the audio probe. Strict decode
+verification rejects the incomplete mode at its original bit. Both output
+waveforms cite the downmix, any replication data and the spatial extension.
 
 Use a sample count and sample rate for each duration. Map presentation edits,
 clipped windows and loss intervals back to the original sample indices.

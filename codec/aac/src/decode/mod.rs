@@ -10,6 +10,8 @@ mod books;
 mod checksum;
 mod filterbank;
 mod huffman;
+mod ld_mps;
+mod qmf;
 mod sbr;
 mod spectral;
 mod syntax;
@@ -29,6 +31,7 @@ use crate::{
 };
 pub use adts::AdtsBlock;
 use filterbank::Overlap;
+pub use ld_mps::{SpatialError, SpatialReconstruction};
 pub use sbr::{
     Envelope, LowDelayGrid, PendingSbr, PsEnvelope, PsEvidence, SbrEvidence, SbrHeaderSource,
     SbrStartup,
@@ -51,6 +54,8 @@ pub enum SbrReference {
 pub enum DecodeError {
     #[error("AAC configuration: {0}")]
     Config(#[from] AacCoreConfigError),
+    #[error("AAC low-delay MPEG Surround: {0}")]
+    Spatial(#[from] SpatialError),
     #[error("AAC raw data block: {0}")]
     Wire(#[from] WireCodecError),
     #[error("AAC program configuration: {0}")]
@@ -84,6 +89,7 @@ pub enum DecodeError {
 impl Diagnostic for DecodeError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
+            Self::Spatial(ref e) => return e.diagnostic(),
             Self::Config(ref e) => return e.diagnostic(),
             Self::Wire(ref e) => return e.diagnostic(),
             Self::Program(ref e) | Self::Adts(ref e) => return e.diagnostic(),
@@ -219,6 +225,7 @@ pub enum OutputProfile {
     Ld,
     Eld,
     EldSbr,
+    EldMps(SpatialReconstruction),
     He,
     HeV2,
 }
@@ -230,7 +237,7 @@ pub struct DecodedFrame {
     /// Extension types and physical payload positions in stream order.
     pub extensions: Vec<ExtensionPayload>,
     /// Untrimmed interleaved PCM in normalized sample units. The order is
-    /// given by `AacCoreConfig::speakers`, or L/R after parametric stereo.
+    /// given by `AacCoreConfig::speakers`, or L/R after stereo expansion.
     pub pcm: Vec<f32>,
     pub channels: Vec<ChannelEvidence>,
     /// Auxiliary channel elements and their actual routed gain lists.
@@ -240,11 +247,19 @@ pub struct DecodedFrame {
     pub tree: Option<SyntaxTree>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SynthesisMode {
+    Playback,
+    Verify,
+    Analyze,
+}
+
 pub struct Decoder {
     config: AacCoreConfig,
     history: Vec<Overlap>,
     coupling_history: Vec<Overlap>,
     sbr: Vec<sbr::Channel>,
+    spatial: Option<Box<ld_mps::State>>,
     sbr_startup: SbrStartup,
     frame_index: u64,
     initial_window_shape: Option<WindowShape>,
@@ -261,6 +276,7 @@ impl Decoder {
             history: Vec::new(),
             coupling_history: Vec::new(),
             sbr: Vec::new(),
+            spatial: None,
             sbr_startup: SbrStartup::UseCore,
             frame_index: 0,
             initial_window_shape: None,
@@ -276,6 +292,7 @@ impl Decoder {
         self.history.clear();
         self.coupling_history.clear();
         self.sbr.clear();
+        self.spatial = None;
         self.frame_index = 0;
     }
 
@@ -324,7 +341,7 @@ impl Decoder {
     /// Synthesize one raw data block without allocating a syntax tree.
     pub fn decode(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
         let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
-        self.reconstruct(raw, None, true)
+        self.reconstruct(raw, SynthesisMode::Analyze)
     }
 
     /// Synthesis warm-up in complete coded blocks, including filterbank
@@ -338,7 +355,12 @@ impl Decoder {
     /// Feed consecutive records in order, counting down to one before
     /// decoding the target block. Restart at any discontinuity.
     pub fn preroll(&mut self, bytes: Bytes, distance: usize) -> Result<(), DecodeError> {
-        if !self.config.needs_ordered_sbr_replay() || distance <= Self::SBR_WARMUP {
+        // Spatial matrix smoothing, the all-pass delay lines and the
+        // energy estimates can depend on the entire bounded replay run.
+        if self.config.has_ld_mps()
+            || !self.config.needs_ordered_replay()
+            || distance <= Self::SBR_WARMUP
+        {
             return self.decode_pcm(bytes).map(drop);
         }
         let block = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
@@ -357,7 +379,14 @@ impl Decoder {
     /// Playback and pre-roll need no history snapshots or analysis series.
     pub fn decode_pcm(&mut self, bytes: Bytes) -> Result<Vec<f32>, DecodeError> {
         let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
-        Ok(self.reconstruct(raw, None, false)?.pcm)
+        Ok(self.reconstruct(raw, SynthesisMode::Playback)?.pcm)
+    }
+
+    /// Like playback, but reject an incomplete spatial tail before
+    /// committing any state. SBR header policy is selected independently.
+    pub fn decode_complete_pcm(&mut self, bytes: Bytes) -> Result<Vec<f32>, DecodeError> {
+        let raw = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
+        Ok(self.reconstruct(raw, SynthesisMode::Verify)?.pcm)
     }
 
     /// Inspect with the active extension predictors, without advancing them.
@@ -376,16 +405,17 @@ impl Decoder {
     /// Return the same PCM and evidence with the exact syntax trace attached.
     pub fn decode_inspected(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
         let report = self.inspect(bytes);
-        self.reconstruct(report.parsed?, Some(report.tree), true)
+        let mut frame = self.reconstruct(report.parsed?, SynthesisMode::Analyze)?;
+        frame.tree = Some(report.tree);
+        Ok(frame)
     }
 
     fn reconstruct(
         &mut self,
         raw: RawDataBlock,
-        tree: Option<SyntaxTree>,
-        evidence: bool,
+        mode: SynthesisMode,
     ) -> Result<DecodedFrame, DecodeError> {
-        let (next, frame) = self.synthesize(raw, tree, evidence)?;
+        let (next, frame) = self.synthesize(raw, mode)?;
         *self = next;
         Ok(frame)
     }
@@ -393,14 +423,21 @@ impl Decoder {
     fn synthesize(
         &self,
         mut raw: RawDataBlock,
-        tree: Option<SyntaxTree>,
-        evidence: bool,
+        mode: SynthesisMode,
     ) -> Result<(Self, DecodedFrame), DecodeError> {
+        let evidence = mode == SynthesisMode::Analyze;
         // Stage all mutable state so an invalid block or late numerical error
         // cannot change either the overlap or the next noise vector.
         let first_element = raw.first_element;
         let mut noise = spectral::Noise::new(self.frame_index);
         raw.spectra(&mut noise, evidence)?;
+        let spatial = self
+            .config
+            .spatial()
+            .map(|cfg| {
+                ld_mps::Plan::prepare(cfg, self.config.output_sample_rate(), &raw.extensions, mode)
+            })
+            .transpose()?;
         let mut channels = raw.channels;
         let mut coupling = raw.coupling;
         let packets = raw.sbr;
@@ -452,7 +489,26 @@ impl Decoder {
         }
         let mut sbr = Vec::new();
         let mut extension_history = Vec::new();
-        if self.config.has_sbr() || !self.sbr.is_empty() || !packets.is_empty() {
+        let mut next_spatial = None;
+        let mut reconstruction = None;
+        if let Some(plan) = spatial {
+            let source = if self.config.has_sbr() {
+                let [packet] = <[_; 1]>::try_from(packets).map_err(|_| SpatialError::Downmix)?;
+                if evidence {
+                    sbr.push(packet.evidence());
+                }
+                let (channel, rows) =
+                    sbr::Channel::downmix(self.sbr.first(), packet, &pcm, self.frame_index);
+                extension_history.push(channel);
+                ld_mps::Downmix::Replicated(rows)
+            } else {
+                ld_mps::Downmix::Core(&pcm)
+            };
+            let (state, stereo) = plan.render(self.spatial.as_deref(), source)?;
+            next_spatial = Some(state);
+            pcm = stereo;
+            reconstruction = Some(plan.reconstruction);
+        } else if self.config.has_sbr() || !self.sbr.is_empty() || !packets.is_empty() {
             let rendered = sbr::render(
                 &self.sbr,
                 packets,
@@ -471,11 +527,14 @@ impl Decoder {
             history: next,
             coupling_history,
             sbr: extension_history,
+            spatial: next_spatial,
             sbr_startup: self.sbr_startup,
             frame_index: self.frame_index.wrapping_add(1),
             initial_window_shape: self.initial_window_shape,
         };
-        let profile = if let Some(low_delay) = state.config.low_delay() {
+        let profile = if let Some(reconstruction) = reconstruction {
+            OutputProfile::EldMps(reconstruction)
+        } else if let Some(low_delay) = state.config.low_delay() {
             match low_delay {
                 LowDelayProfile::Ld => OutputProfile::Ld,
                 LowDelayProfile::Eld if state.config.has_sbr() => OutputProfile::EldSbr,
@@ -499,7 +558,7 @@ impl Decoder {
                 coupling,
                 sbr,
                 pending_sbr: raw.pending_sbr,
-                tree,
+                tree: None,
             },
         ))
     }

@@ -39,10 +39,10 @@ enum CoreProfile {
         output_rate: Option<u32>,
         ps: Option<bool>,
     },
-    LowDelay(LowDelayProfile),
-    EldSbr {
-        output_rate: u32,
-        elements: low_delay::SbrElements,
+    Ld,
+    Eld {
+        sbr: Option<low_delay::Replication>,
+        spatial: Option<low_delay::Spatial>,
     },
 }
 
@@ -94,11 +94,11 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
 
     fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
         if asc.audio_object_type != AudioObjectType::AACLC {
-            let framing = low_delay::layout(asc)?;
-            if framing.spatial.is_some() {
-                return Err(AacCoreConfigError::LowDelaySurround);
+            let core = Self::ordered(low_delay::layout(asc)?)?;
+            if let Some(spatial) = core.spatial() {
+                spatial.check_render(core)?;
             }
-            return Self::ordered(framing);
+            return Ok(core);
         }
         let SpecificConfig::Ga(ga) = &asc.specific_config else {
             return Err(AacCoreConfigError::Profile);
@@ -106,10 +106,7 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
         if ga.depends_on_core_coder {
             return Err(AacCoreConfigError::CoreCoder);
         }
-        let sample_rate = asc
-            .core_sample_rate()
-            .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some())
-            .ok_or(AacCoreConfigError::SampleRate)?;
+        let sample_rate = Self::indexed_core_rate(asc)?;
         let layout = asc.channel_configuration;
         let routing = if layout == 0 {
             let pce = ga
@@ -150,28 +147,39 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
 }
 
 impl AacCoreConfig {
-    /// The ordered core is shared by synthesis and syntax inspection. A
-    /// downmix stays private to the bitstream reader until spatial rendering
-    /// is available. Public construction rejects that combination above.
+    // Both LC and low-delay cores have a band table at every indexed
+    // rate. An explicit clock must match a table exactly.
+    fn indexed_core_rate(asc: &AudioSpecificConfig) -> Result<u32, AacCoreConfigError> {
+        asc.core_sample_rate()
+            .filter(|&hz| SamplingFrequencyIndex::get_sampling_frequency_index(hz).is_some())
+            .ok_or(AacCoreConfigError::SampleRate)
+    }
+
+    /// Syntax inspection also accepts spatial layouts whose parameters
+    /// are known but whose output cannot yet be synthesized.
     pub(crate) fn ordered(framing: low_delay::Layout<'_>) -> Result<Self, AacCoreConfigError> {
-        let low_delay::Layout { profile, asc, .. } = framing;
+        let asc = framing.asc;
         let layout = asc.channel_configuration;
-        let sample_rate = asc
-            .core_sample_rate()
-            .filter(|hz| matches!(hz, 48000 | 44100 | 32000 | 24000 | 22050))
-            .ok_or(AacCoreConfigError::SampleRate)?;
+        let sample_rate = Self::indexed_core_rate(asc)?;
         let routing = Routing::indexed(layout)?;
-        let profile = if let SpecificConfig::ELD(eld) = &asc.specific_config
-            && let Some(sbr) = &eld.ld_sbr
-        {
-            CoreProfile::EldSbr {
-                output_rate: asc
-                    .output_sample_rate()
-                    .ok_or(AacCoreConfigError::SampleRate)?,
-                elements: low_delay::sbr_elements(sbr, &routing, sample_rate)?,
+        let profile = match &asc.specific_config {
+            SpecificConfig::ELD(eld) => {
+                let sbr = if let Some(sbr) = &eld.ld_sbr {
+                    Some(low_delay::Replication {
+                        output_rate: asc
+                            .output_sample_rate()
+                            .ok_or(AacCoreConfigError::SampleRate)?,
+                        elements: low_delay::sbr_elements(sbr, &routing, sample_rate)?,
+                    })
+                } else {
+                    None
+                };
+                CoreProfile::Eld {
+                    sbr,
+                    spatial: framing.spatial,
+                }
             }
-        } else {
-            CoreProfile::LowDelay(profile)
+            _ => CoreProfile::Ld,
         };
         Ok(Self {
             sample_rate,
@@ -186,8 +194,8 @@ impl AacCoreConfig {
 
     pub const fn low_delay(self) -> Option<LowDelayProfile> {
         match self.profile {
-            CoreProfile::LowDelay(profile) => Some(profile),
-            CoreProfile::EldSbr { .. } => Some(LowDelayProfile::Eld),
+            CoreProfile::Ld => Some(LowDelayProfile::Ld),
+            CoreProfile::Eld { .. } => Some(LowDelayProfile::Eld),
             CoreProfile::Lc { .. } => None,
         }
     }
@@ -195,7 +203,7 @@ impl AacCoreConfig {
     #[cfg(feature = "decode")]
     pub(crate) fn ld_sbr_elements(&self) -> impl Iterator<Item = &low_delay::SbrElement> {
         let all: &[Option<_>] = match &self.profile {
-            CoreProfile::EldSbr { elements, .. } => elements,
+            CoreProfile::Eld { sbr: Some(sbr), .. } => &sbr.elements,
             _ => &[],
         };
         all.iter().flatten()
@@ -274,22 +282,57 @@ impl AacCoreConfig {
             CoreProfile::Lc {
                 output_rate: Some(_),
                 ..
-            } | CoreProfile::EldSbr { .. }
+            } | CoreProfile::Eld { sbr: Some(_), .. }
         )
     }
 
     /// ELD has a starting header for every full-range element in the ASC.
     /// An in-band replacement remains active across later headerless blocks.
     pub const fn has_ld_sbr(self) -> bool {
-        matches!(self.profile, CoreProfile::EldSbr { .. })
+        matches!(self.profile, CoreProfile::Eld { sbr: Some(_), .. })
     }
 
     /// LD-SBR can replace an ASC grid in-band. In multi-element HE-AAC,
     /// distinct elements can receive their frequency headers in different
-    /// blocks. Neither case can be primed from one candidate in isolation.
+    /// blocks. LD-MPS also predicts across blocks without SBR. None of
+    /// these cases can be primed from one candidate in isolation.
     #[cfg(feature = "decode")]
-    pub fn needs_ordered_sbr_replay(&self) -> bool {
-        self.has_ld_sbr() || (self.has_sbr() && self.ordered_element(1).is_some())
+    pub fn needs_ordered_replay(&self) -> bool {
+        self.has_ld_mps()
+            || self.has_ld_sbr()
+            || (self.has_sbr() && self.ordered_element(1).is_some())
+    }
+
+    pub(crate) const fn spatial(self) -> Option<low_delay::Spatial> {
+        match self.profile {
+            CoreProfile::Eld { spatial, .. } => spatial,
+            _ => None,
+        }
+    }
+
+    /// The front single-channel element is a downmix for two outputs.
+    pub const fn has_ld_mps(self) -> bool {
+        self.spatial().is_some()
+    }
+
+    /// Number of spatial slots in one checked low-delay block.
+    pub fn ld_mps_slots(self) -> Option<usize> {
+        self.spatial().map(|spatial| usize::from(spatial.slots))
+    }
+
+    /// Translate an MP4 edit into PCM coordinates at the native output
+    /// clock. LD-SBR supplies the subbands directly, including for 2-1-2.
+    /// Without replication the downmix passes through both spatial banks.
+    pub fn ld_synthesis_delay(self) -> Option<u32> {
+        if self.has_ld_sbr() {
+            const CORE_SLOT: u32 = 32;
+            Some(CORE_SLOT * (self.output_sample_rate() / self.sample_rate()))
+        } else if self.has_ld_mps() {
+            const FILTER_DELAY_SLOTS: u32 = 4;
+            Some(FILTER_DELAY_SLOTS * low_delay::Spatial::bands(self.output_sample_rate()) as u32)
+        } else {
+            None
+        }
     }
 
     pub const fn has_ps(self) -> bool {
@@ -312,16 +355,18 @@ impl AacCoreConfig {
             CoreProfile::Lc {
                 output_rate: Some(rate),
                 ..
-            }
-            | CoreProfile::EldSbr {
-                output_rate: rate, ..
             } => rate,
+            CoreProfile::Eld { sbr: Some(sbr), .. } => sbr.output_rate,
             _ => self.sample_rate,
         }
     }
 
     pub const fn output_channels(self) -> usize {
-        if self.has_ps() { 2 } else { self.channels() }
+        if self.has_ps() || self.has_ld_mps() {
+            2
+        } else {
+            self.channels()
+        }
     }
 
     pub const fn output_samples_per_frame(self) -> usize {

@@ -265,7 +265,10 @@ impl WireInspectWith<&Decoder> for RawDataBlock {
     fn decode_wire_with<C: ByteCursor>(c: &mut C, decoder: &Decoder) -> Result<Self, DecodeError> {
         Self::parse(
             c,
-            decoder.config.into(),
+            BlockConfig {
+                core: decoder.config,
+                spatial: decoder.spatial.as_ref().map(|state| &state.history),
+            },
             sbr::History::Rendered(&decoder.sbr, decoder.sbr_startup),
             None,
         )
@@ -273,6 +276,15 @@ impl WireInspectWith<&Decoder> for RawDataBlock {
 }
 
 impl RawDataBlock {
+    /// Whether earlier packets could supply missing LD-MPS indices.
+    /// The transmitted syntax remains inspectable even at a run boundary.
+    pub(in crate::decode) fn needs_spatial_history(&self) -> bool {
+        self.extensions
+            .iter()
+            .filter_map(|e| e.ld_spatial.as_ref()?.spatial_frame.as_ref())
+            .any(spatial::SpatialFrame::needs_history)
+    }
+
     pub(super) fn parse(
         c: &mut impl ByteCursor,
         frame: BlockConfig<'_>,
@@ -471,7 +483,11 @@ impl RawDataBlock {
                 })?;
                 block.sbr.extend(packets);
             }
-            extensions::ordered_tail(b, &mut input, bytes * 8, frame.spatial, &mut block)?;
+            let spatial = config.spatial().map(|config| spatial::Context {
+                config,
+                history: frame.spatial,
+            });
+            extensions::ordered_tail(b, &mut input, bytes * 8, spatial, &mut block)?;
         }
         input.align(b)?;
         let limit = 768 * config.channels();

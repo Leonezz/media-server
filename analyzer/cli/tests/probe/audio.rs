@@ -290,6 +290,15 @@ fn aac_low_delay_wav_uses_the_audible_pts_interval_and_keeps_raw_sample_coordina
             0.226134,
             -0.0898613,
         ),
+        (
+            "aac-eld-ld-mps.mp4",
+            1024,
+            792,
+            "16500us",
+            "516500us",
+            0.1712036,
+            -0.0190125,
+        ),
     ] {
         let input = format!("../decode/tests/{file}");
         let path = dir.path().join(format!("{file}.wav"));
@@ -312,7 +321,13 @@ fn aac_low_delay_wav_uses_the_audible_pts_interval_and_keeps_raw_sample_coordina
         for (channel, expected) in [left, right].into_iter().enumerate() {
             let offset = 58 + (2 * 13177 + channel) * 4;
             let value = f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-            let tolerance = if file.contains("-sbr-") { 5e-5 } else { 2e-6 };
+            let tolerance = if file.contains("-ld-mps") {
+                9e-5
+            } else if file.contains("-sbr-") {
+                5e-5
+            } else {
+                2e-6
+            };
             assert!((value - expected).abs() < tolerance);
             let sample = report(&[
                 "audio",

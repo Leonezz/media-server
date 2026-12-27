@@ -11,6 +11,44 @@ fn decoder(bytes: &[u8]) -> Decoder {
 }
 
 #[test]
+fn low_delay_core_clocks_do_not_bypass_the_sbr_grid() {
+    use crate::{
+        mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex,
+        raw_data_block::AacCoreConfigError,
+    };
+    for (bytes, multiplier) in [(MONO, 1), (&[0xf8, 0xec, 0x31, 0xa7, 0, 0][..], 2)] {
+        let mut asc = AudioSpecificConfig::parse(bytes).unwrap();
+        for hz in [7_350, 64_000, 88_200, 96_000] {
+            asc.sampling_frequency_index =
+                SamplingFrequencyIndex::get_sampling_frequency_index(hz).unwrap();
+            assert_eq!(
+                AacCoreConfig::try_from(&asc),
+                Err(AacCoreConfigError::LowDelaySbr)
+            );
+            assert!(matches!(
+                RawInspector::try_new(&asc),
+                Err(AacCoreConfigError::LowDelaySbr)
+            ));
+        }
+        for hz in [8_000, 11_025, 12_000, 16_000] {
+            asc.sampling_frequency_index =
+                SamplingFrequencyIndex::get_sampling_frequency_index(hz).unwrap();
+            let parsed = AudioSpecificConfig::parse(&asc.to_bytes().unwrap()).unwrap();
+            let core = AacCoreConfig::try_from(&parsed).unwrap();
+            assert_eq!(
+                (core.sample_rate(), core.output_sample_rate()),
+                (hz, hz * multiplier)
+            );
+            assert_eq!(
+                Decoder::try_new(&parsed).unwrap().sample_rate(),
+                hz * multiplier
+            );
+            RawInspector::try_new(&parsed).unwrap();
+        }
+    }
+}
+
+#[test]
 fn fixed_grids_use_the_asc_without_a_fill_header_or_a_doubled_transform() {
     for (asc, raw, output, kx, end) in [
         (MONO, FIXED, 480, 9, 60),
@@ -24,7 +62,9 @@ fn fixed_grids_use_the_asc_without_a_fill_header_or_a_doubled_transform() {
     ] {
         let config = AudioSpecificConfig::parse(asc).unwrap();
         assert_eq!(
-            config.ld_sbr_synthesis_delay(),
+            AacCoreConfig::try_from(&config)
+                .unwrap()
+                .ld_synthesis_delay(),
             Some(if output == 480 { 32 } else { 64 })
         );
         assert_eq!(config.output_samples_per_frame(), Some(output as u32));

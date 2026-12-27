@@ -1311,7 +1311,7 @@
   "overview_track_reason_unsupported_aac_er_tools": "AAC preview does not support the signalled error protection or resilience tools",
   "overview_track_reason_unsupported_aac_profile": "Preview supports AAC-LC, HE-AAC, HE-AACv2, AAC-LD and AAC-ELD (including LD-SBR)",
   "overview_track_reason_unsupported_aac_ld_sbr": "AAC-ELD preview cannot use the signalled low-delay SBR configuration",
-  "overview_track_reason_unsupported_aac_ld_mps": "AAC-ELD preview cannot reconstruct low-delay MPEG Surround",
+  "overview_track_reason_unsupported_aac_ld_mps": "AAC-ELD preview does not support this low-delay MPEG Surround (LD-MPS) configuration",
   "overview_track_reason_unsupported_aac_eld_extension": "AAC-ELD preview cannot use this configuration extension",
   "overview_track_reason_unsupported_aac_sample_rate": "AAC has no scalefactor band layout at this sample rate",
   "overview_track_reason_unsupported_av1_format": "Unsupported AV1 profile, bit depth or chroma sampling",

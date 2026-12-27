@@ -31,8 +31,8 @@ fn predecessor<'a>(
 /// Syntax needs the last usable parameter set. PCM also needs a window
 /// of decoded audio to warm its filterbanks. Both searches stop at the
 /// same boundaries and commit at most one independently decodable anchor.
-enum HistoryProbe<'a, 'cfg> {
-    Syntax(&'a mut RawInspector<'cfg>),
+enum HistoryProbe<'a> {
+    Syntax(&'a mut RawInspector),
     Synthesis(&'a mut Decoder),
 }
 
@@ -45,7 +45,7 @@ fn syntax_bytes(prior: &Access<'_>) -> Result<Bytes, AudioIssue> {
 fn replay_depth(
     access: &Access<'_>,
     asc: &Bytes,
-    mut probe: HistoryProbe<'_, '_>,
+    mut probe: HistoryProbe<'_>,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<usize, AudioIssue> {
     use HistoryProbe::{Syntax, Synthesis};
@@ -54,7 +54,7 @@ fn replay_depth(
         Synthesis(decoder) => {
             let config = decoder.config();
             (
-                config.needs_ordered_sbr_replay(),
+                config.needs_ordered_replay(),
                 if config.has_sbr() {
                     Decoder::SBR_WARMUP
                 } else {
@@ -72,7 +72,7 @@ fn replay_depth(
         if matches!(probe, Syntax(_)) && is_adts(access.session, prior.frame) {
             break;
         }
-        // ELD grid changes and staggered element headers need a single
+        // Spatial deltas, ELD grid changes and staggered headers need one
         // forward pass. A backwards trial could find only part of a set.
         if ordered || distance < warmup {
             depth = distance;
@@ -145,15 +145,15 @@ pub(super) fn prime(
     Ok(decoder)
 }
 
-/// Resolve dependent SBR/PS syntax without running the synthesis filterbanks.
+/// Resolve SBR, PS and LD-MPS syntax without running synthesis filterbanks.
 /// A malformed block breaks prediction. Later independent headers can
 /// initialize the remaining run within the same record budget.
-pub(super) fn prime_syntax<'a>(
+pub(super) fn prime_syntax(
     access: &Access<'_>,
     asc: &Bytes,
-    mut reader: RawInspector<'a>,
+    mut reader: RawInspector,
     stop: &mut dyn FnMut() -> bool,
-) -> Result<RawInspector<'a>, AudioIssue> {
+) -> Result<RawInspector, AudioIssue> {
     let depth = replay_depth(access, asc, HistoryProbe::Syntax(&mut reader), stop)?;
     reader = reader.with_sbr_startup(SbrStartup::UseCore);
     for offset in (1..=depth).rev() {

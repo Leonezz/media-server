@@ -43,10 +43,14 @@ fn check_tree(tree: &SyntaxTree, len: usize) {
 fn check_physical_coverage(tree: &SyntaxTree, len: usize) {
     assert!(!tree.output_budget_exhausted && !tree.has_omitted_ranges());
     assert!(tree.diagnostics.is_empty(), "{:?}", tree.diagnostics);
+    assert!(tree.nodes.iter().all(|n| n.status == NodeStatus::Ok));
+    check_node_ranges(tree, len);
+}
+
+fn check_node_ranges(tree: &SyntaxTree, len: usize) {
     assert_eq!(tree.root().unwrap().span.byte_range(), 0..len);
     let mut next = vec![None; tree.nodes.len()];
     for node in &tree.nodes {
-        assert_eq!(node.status, NodeStatus::Ok);
         if node.role() == FieldRole::Computed {
             assert_eq!(node.span.wire_bits(), 0);
             continue;
@@ -412,10 +416,10 @@ fn ld_authoritative_config_limits_shallow_framing_and_synthesis() {
         config.extension_sampling_frequency_index = Some(SamplingFrequencyIndex::F96000);
         unsupported(&config, AacCoreConfigError::Profile);
     }
-    for hz in [96_000, 16_000, 8_000] {
+    for hz in [0, 7_349, 16_001, 96_001] {
         let mut config = stereo.clone();
-        config.sampling_frequency_index =
-            SamplingFrequencyIndex::get_sampling_frequency_index(hz).unwrap();
+        config.sampling_frequency_index = SamplingFrequencyIndex::Escape;
+        config.sampling_frequency = Some(hz);
         assert_eq!(
             AacCoreConfig::try_from(&config),
             Err(AacCoreConfigError::SampleRate)
@@ -424,6 +428,57 @@ fn ld_authoritative_config_limits_shallow_framing_and_synthesis() {
             FirstElement::from_config(&config),
             Some(FirstElement::LdPair)
         );
+    }
+}
+
+#[test]
+fn every_indexed_low_delay_clock_selects_the_right_bands_and_tns_ceiling() {
+    use crate::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex;
+    for (header, raw, n) in [
+        (&[0xb9, 0x89, 0][..], &LD_SINE[..], 512),
+        (&[0xb9, 0x8d, 0], &LD_SINE, 480),
+        (&[0xf8, 0xe6, 0x20, 0], ELD_LINE, 512),
+        (&[0xf8, 0xe6, 0x30, 0], ELD_LINE, 480),
+    ] {
+        let mut asc = AudioSpecificConfig::parse(header).unwrap();
+        for hz in [
+            7_350, 8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 64_000,
+            88_200, 96_000,
+        ] {
+            asc.sampling_frequency_index =
+                SamplingFrequencyIndex::get_sampling_frequency_index(hz).unwrap();
+            asc.sampling_frequency = None;
+            let parsed = AudioSpecificConfig::parse(&asc.to_bytes().unwrap()).unwrap();
+            let config = AacCoreConfig::try_from(&parsed).unwrap();
+            assert_eq!(
+                (config.sample_rate(), config.output_sample_rate()),
+                (hz, hz)
+            );
+            let table = bands::Bands::new(config, false);
+            let (count, last, tns) = match (n, hz) {
+                (480, ..=24_000) => (30, 448, 30),
+                (512, ..=24_000) => (31, 480, 31),
+                (_, 32_000) => (37, n - 32, 37),
+                (480, _) => (35, 432, if hz == 44_100 { 32 } else { 31 }),
+                (512, _) => (36, 460, if hz == 44_100 { 32 } else { 31 }),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                (table.count(), table.offset(count - 1), table.tns_limit),
+                (count, last, tns)
+            );
+            assert_eq!(table.offset(count), n);
+            let frame = Decoder::new(config)
+                .decode_inspected(Bytes::copy_from_slice(raw))
+                .unwrap();
+            check_tree(&frame.tree.unwrap(), raw.len());
+            assert_eq!(frame.pcm.len(), n);
+            assert!(frame.pcm.iter().any(|v| *v != 0.0));
+            asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
+            asc.sampling_frequency = Some(hz);
+            let explicit = AudioSpecificConfig::parse(&asc.to_bytes().unwrap()).unwrap();
+            assert_eq!(AacCoreConfig::try_from(&explicit), Ok(config));
+        }
     }
 }
 
@@ -1231,8 +1286,22 @@ fn eld_pair_header_and_extension_limits_agree_across_entry_points() {
         FirstElement::from_config(&extended),
         Some(FirstElement::EldSingle)
     );
+    let config = AacCoreConfig::try_from(&extended).unwrap();
+    assert_eq!((config.channels(), config.output_channels()), (1, 2));
     assert_eq!(
-        AacCoreConfig::try_from(&extended),
+        (config.sample_rate(), config.output_sample_rate()),
+        (24_000, 48_000)
+    );
+    assert_eq!(config.ld_mps_slots(), Some(16));
+    assert_eq!(config.ld_synthesis_delay(), Some(64));
+    // The syntax reader can inspect arbitrary downmix gain, but this
+    // signal cannot be rendered by the fixed-gain matrix.
+    let mut bytes = extended.to_bytes().unwrap().to_vec();
+    bytes[9] |= 0x40;
+    let unsupported = AudioSpecificConfig::parse(&bytes).unwrap();
+    assert!(RawInspector::try_new(&unsupported).is_ok());
+    assert_eq!(
+        AacCoreConfig::try_from(&unsupported),
         Err(AacCoreConfigError::LowDelaySurround)
     );
 }

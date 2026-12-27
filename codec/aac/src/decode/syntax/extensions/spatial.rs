@@ -3,6 +3,7 @@
 mod books;
 mod entropy;
 mod parameters;
+mod prediction;
 mod shaping;
 
 pub use shaping::{FrameTail, ShapeRun, SmoothMode, Smoothing, TemporalData};
@@ -10,8 +11,11 @@ pub use shaping::{FrameTail, ShapeRun, SmoothMode, Smoothing, TemporalData};
 pub use entropy::{Differential, Direction, Pair, PairSymbol, Scheme, Single, Vector};
 pub use parameters::{DataMode, Encoding, Group, ParameterData, Pcm, Stride};
 
-use super::{DecodeError, Input, LdSpatialConfig};
+use super::{DecodeError, ExtensionPayload, Input};
+use crate::raw_data_block::low_delay::Spatial;
 use parameters::Kind;
+pub use prediction::BandIndices;
+pub(in crate::decode) use prediction::History;
 use std::ops::Range;
 use wire_codec::{BitCursor, InspectLabel, WireSchema};
 
@@ -69,15 +73,16 @@ pub struct SpatialData {
 
 /// The complete OTT payload ended without room for a smoothing mode.
 /// Retain this condition separately from a normal frame with smoothing off.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("incomplete LD-MPS bs_smooth_mode at bit {bit} ({remaining} bits remain)")]
 pub struct MissingSmoothing {
     pub bit: usize,
     pub remaining: u8,
+    /// Earlier smoothing modes still belong to their original sets.
+    pub completed: Vec<Smoothing>,
 }
 
-/// Framing and transmitted spatial parameters. Decoding a time delta
-/// does not imply that the previous frame's absolute parameters are known.
+/// Transmitted parameters and any indices established by this coded run.
 #[derive(Clone, Debug, Eq, PartialEq, WireSchema)]
 #[wire(id="ld_mps_frame",spec = media_standards::ISO_23003_2_2018, syntax = "Annex B", semantics = "Annex B")]
 #[wire_transient(
@@ -101,50 +106,85 @@ pub struct SpatialFrame {
     pub tail: Result<FrameTail, MissingSmoothing>,
 }
 
-pub(super) fn read(
-    b: &mut impl BitCursor,
-    input: &mut Input<'_>,
-    config: &LdSpatialConfig,
-) -> Result<SpatialData, DecodeError> {
-    let f = &SpatialData::F;
-    use AncillaryType::*;
-    let anc_type = input.labeled(
-        b,
-        f.anc_type,
-        2,
-        &[Frame, HeaderAndFrame, Reserved2, Reserved3],
-    )?;
-    use Segment::*;
-    let anc_start_stop =
-        input.labeled(b, f.anc_start_stop, 2, &[Continue, Stop, Start, Complete])?;
-    input.reserve(b, f.spatial_payload, 1)?;
-    let spatial_frame = if (anc_type, anc_start_stop) == (Frame, Complete) {
-        Some(b.scope(f.spatial_frame, |b| SpatialFrame::read(b, input, config))?)
-    } else {
-        None
-    };
-    let complete = spatial_frame
-        .as_ref()
-        .is_some_and(|frame| frame.tail.is_ok())
-        && config.additional.other_byte.is_empty();
-    let spatial_payload = input.pos..if complete { input.pos } else { input.limit };
-    if !spatial_payload.is_empty() {
-        b.bit_range(f.spatial_payload, spatial_payload.len() as u32)?;
-        input.pos = spatial_payload.end;
+/// Earlier extensions in this block are provisional. Predictor ownership
+/// stays with the syntax cursor or the synthesis transaction.
+#[derive(Clone, Copy)]
+pub(in crate::decode::syntax) struct Context<'a> {
+    pub(in crate::decode::syntax) config: Spatial,
+    pub(in crate::decode::syntax) history: Option<&'a History>,
+}
+
+impl Context<'_> {
+    pub(super) fn read(
+        &self,
+        b: &mut impl BitCursor,
+        input: &mut Input<'_>,
+        extensions: &[ExtensionPayload],
+    ) -> Result<SpatialData, DecodeError> {
+        let config = &self.config;
+        let f = &SpatialData::F;
+        use AncillaryType::*;
+        let anc_type = input.labeled(
+            b,
+            f.anc_type,
+            2,
+            &[Frame, HeaderAndFrame, Reserved2, Reserved3],
+        )?;
+        use Segment::*;
+        let anc_start_stop =
+            input.labeled(b, f.anc_start_stop, 2, &[Continue, Stop, Start, Complete])?;
+        input.reserve(b, f.spatial_payload, 1)?;
+        let spatial_frame = if (anc_type, anc_start_stop) == (Frame, Complete) {
+            let earlier = History::last(extensions);
+            let empty = History::default();
+            Some(b.scope(f.spatial_frame, |b| {
+                SpatialFrame::read(
+                    b,
+                    input,
+                    config,
+                    earlier.as_ref().or(self.history).unwrap_or(&empty),
+                )
+            })?)
+        } else {
+            None
+        };
+        let complete = spatial_frame
+            .as_ref()
+            .is_some_and(|frame| frame.tail.is_ok())
+            && !config.extended;
+        let spatial_payload = input.pos..if complete { input.pos } else { input.limit };
+        if !spatial_payload.is_empty() {
+            b.bit_range(f.spatial_payload, spatial_payload.len() as u32)?;
+            input.pos = spatial_payload.end;
+        }
+        Ok(SpatialData {
+            anc_type,
+            anc_start_stop,
+            spatial_frame,
+            spatial_payload,
+        })
     }
-    Ok(SpatialData {
-        anc_type,
-        anc_start_stop,
-        spatial_frame,
-        spatial_payload,
-    })
 }
 
 impl SpatialFrame {
+    pub(in crate::decode::syntax) fn needs_history(&self) -> bool {
+        let unresolved = |data: &ParameterData| {
+            (!self.bs_independency_flag || data.bs_data_mode.first() == Some(&DataMode::New))
+                && data.indices.contains(&BandIndices::MissingReference)
+        };
+        unresolved(&self.ott_cld)
+            || unresolved(&self.ott_icc)
+            || self
+                .tail
+                .as_ref()
+                .is_ok_and(|tail| tail.arbitrary_downmix.as_ref().is_some_and(unresolved))
+    }
+
     fn read(
         b: &mut impl BitCursor,
         input: &mut Input<'_>,
-        config: &LdSpatialConfig,
+        config: &Spatial,
+        history: &History,
     ) -> Result<Self, DecodeError> {
         let start = input.pos;
         let f = &Self::F;
@@ -154,7 +194,7 @@ impl SpatialFrame {
             1,
             &[Framing::Fixed, Framing::Variable],
         )?;
-        let slots = config.time_slots();
+        let slots = u32::from(config.slots);
         let count_bit = input.pos;
         let coded = input.read(b, f.bs_num_param_sets, 1)?;
         let count = u32::from(coded) + 1;
@@ -183,30 +223,23 @@ impl SpatialFrame {
             bs_param_slot.push(slot);
         }
         let bs_independency_flag = input.flag(b, f.bs_independency_flag)?;
-        let bands = config.bs_freq_res.bands();
-        let count = bs_param_slot.len();
+        let layout = parameters::Layout {
+            bands: config.resolution.bands(),
+            count: bs_param_slot.len(),
+            independent: bs_independency_flag,
+        };
         let ott_cld = b.scope(f.ott_cld, |b| {
-            ParameterData::read(b, input, Kind::Cld, count, bands, bs_independency_flag)
+            ParameterData::read(b, input, Kind::Cld, layout, &history.cld)
         })?;
         let ott_icc = b.scope(f.ott_icc, |b| {
-            ParameterData::read(b, input, Kind::Icc, count, bands, bs_independency_flag)
+            ParameterData::read(b, input, Kind::Icc, layout, &history.icc)
         })?;
-        // Some AudioToolbox frames end with zero or one padding bit here.
-        // Keep the decoded OTT and SBR predictors. The failed scope records
-        // the exact missing field even when no bits remain to mark opaque.
-        // Never borrow an AAC alignment bit or infer a smoothing value.
-        let remaining = input.limit - input.pos;
-        let tail = if remaining == 0 || (remaining == 1 && input.lookahead() >> 31 == 0) {
-            b.scope(f.tail, |_| {
-                Err(MissingSmoothing {
-                    bit: input.pos,
-                    remaining: remaining as u8,
-                })
-            })
-        } else {
-            Ok(b.scope(f.tail, |b| {
-                FrameTail::read(b, input, config, start, count, bs_independency_flag)
-            })?)
+        let tail = match b.scope(f.tail, |b| {
+            FrameTail::read(b, input, config, start, layout, &history.gain)
+        }) {
+            Ok(tail) => Ok(tail),
+            Err(shaping::TailError::Missing(e)) => Err(e),
+            Err(shaping::TailError::Decode(e)) => return Err(e),
         };
         Ok(Self {
             bs_framing_type,
