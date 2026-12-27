@@ -50,6 +50,117 @@ fn setup_requires_both_directions_and_replays_a_buffered_request_once() {
 }
 
 #[test]
+fn pre_setup_publish_preserves_object_and_fin_read_times_without_rewinding_the_clock() {
+    let mut server = start_server(MoqtEngineConfig {
+        object_mode: ObjectMode::Opaque,
+        ..Default::default()
+    });
+    open_control(&mut server, Side::Server);
+    let request = RequestId(0);
+    let alias = TrackAlias(7);
+    let wire = RequestStreamMessage::Publish(PublishRequest {
+        request_id: request,
+        track: track(),
+        track_alias: alias,
+        parameters: vec![MessageParameter::LocationFilter(LocationFilter::None)],
+        track_properties: vec![],
+    })
+    .encode_to_bytes()
+    .unwrap();
+    server.handle_bi_stream_data(StreamId::new(Side::Client, Dir::Bi, 0), &wire, false);
+
+    let stream = data_stream(Side::Client, 0);
+    let first = server.now;
+    let header = first + Duration::from_millis(10);
+    let fin = first + Duration::from_millis(30);
+    let setup = first + Duration::from_millis(40);
+    // A complete subgroup header plus a delta, then the payload length,
+    // a one-byte object and finally a FIN with no data of its own.
+    server.handle_uni_stream_data(stream, &[0x30, 7, 1, 0], false);
+    server.set_now(header);
+    server.handle_uni_stream_data(stream, &[1], false);
+    server.set_now(first + Duration::from_millis(20));
+    server.handle_uni_stream_data(stream, b"a", false);
+    server.set_now(fin);
+    server.handle_uni_stream_data(stream, &[], true);
+    assert!(server.drain_events().is_empty());
+
+    server.set_now(setup);
+    server.handle_uni_stream_data(control_stream(Side::Client), CLIENT_SETUP, false);
+    assert_eq!(server.now, setup);
+    assert!(matches!(
+        server.drain_events().as_slice(),
+        [
+            MoqtSessionEvent::SetupCompleted { .. },
+            MoqtSessionEvent::PublishRequested { .. }
+        ]
+    ));
+    server.accept_publish(request, track(), alias);
+    let events = server.drain_events();
+    assert!(
+        matches!(events.as_slice(), [
+        MoqtSessionEvent::Object { event: ObjectEvent::Live {
+            stream_id: Some(id), received_at, header_received_at, ..
+        }, .. },
+        MoqtSessionEvent::Object { event: ObjectEvent::SubgroupEnded {
+            stream_id: ended, received_at: fin_at, reset: None, ..
+        }, .. }
+    ] if *id == stream && *ended == stream && *received_at == first
+        && *header_received_at == header && *fin_at == fin),
+        "{events:?}"
+    );
+    assert_eq!(server.now, setup);
+}
+
+#[test]
+fn pre_setup_object_read_budget_coalesces_one_turn_and_releases_on_reset() {
+    use crate::moqt_engine::control::MAX_PRE_SETUP_READS_PER_STREAM;
+    let mut server = start_server(MoqtEngineConfig {
+        object_mode: ObjectMode::Opaque,
+        ..Default::default()
+    });
+    open_control(&mut server, Side::Server);
+    for index in 0..2 {
+        let stream = data_stream(Side::Client, index);
+        server.handle_uni_stream_data(stream, &[0x30, 7, 1], false);
+        // Multiple callback fragments in one drive count as one arrival.
+        for _ in 0..=MAX_PRE_SETUP_READS_PER_STREAM {
+            server.handle_uni_stream_data(stream, &[0], false);
+        }
+        for _ in 1..MAX_PRE_SETUP_READS_PER_STREAM {
+            server.set_now(server.now + Duration::from_micros(1));
+            server.handle_uni_stream_data(stream, &[0], false);
+        }
+        assert!(!server.is_closed());
+        if index == 0 {
+            server.handle_stream_reset(stream, StreamResetErrorCode::Cancelled);
+            assert!(server.drain_events().is_empty());
+        } else {
+            server.set_now(server.now + Duration::from_micros(1));
+            server.handle_uni_stream_data(stream, &[0], false);
+            assert_close(&mut server, SessionErrorCode::InternalError);
+        }
+    }
+}
+
+#[test]
+fn pre_setup_object_metadata_shares_the_stream_byte_budget() {
+    let mut server = start_server(MoqtEngineConfig {
+        object_mode: ObjectMode::Opaque,
+        ..Default::default()
+    });
+    open_control(&mut server, Side::Server);
+    let mut data = vec![0; MAX_UNRESOLVED_ALIAS_STREAM_BYTES];
+    data[..3].copy_from_slice(&[0x30, 7, 1]);
+    // The second read fits exactly as wire bytes, but not with a timestamp.
+    let stream = data_stream(Side::Client, 0);
+    server.handle_uni_stream_data(stream, &data[..3], false);
+    assert!(!server.is_closed());
+    server.handle_uni_stream_data(stream, &data[3..], false);
+    assert_close(&mut server, SessionErrorCode::InternalError);
+}
+
+#[test]
 fn imquic_native_setup_without_authority_is_rejected_after_framing() {
     // Captured from imquic-moq-sub at 134ccba, native QUIC. Its last
     // delta selects unknown option 0x0a. Published -23 §9.1.8 uses 0x09.

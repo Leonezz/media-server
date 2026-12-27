@@ -1,3 +1,5 @@
+use std::{collections::VecDeque, time::Instant};
+
 use moq_quinn_proto::StreamId;
 use tokio_util::bytes::{Bytes, BytesMut};
 
@@ -69,6 +71,68 @@ enum Delivery {
     Discard,
 }
 
+// A known alias normally needs at most one pending header. An unknown alias
+// can hold several complete records when SUBSCRIBE_OK loses the race. Record
+// times only for deferred delivery and coalesce objects from the same read.
+#[derive(Debug, Default)]
+pub(super) struct SubgroupTimes {
+    scanned: usize,
+    headers: VecDeque<HeaderRun>,
+}
+
+#[derive(Debug)]
+struct HeaderRun {
+    first: Instant,
+    header: Instant,
+    remaining: usize,
+}
+
+impl InboundUniState {
+    fn note_subgroup_times(&mut self, has_properties: bool, now: Instant) {
+        let times = &mut self.subgroup_times;
+        while times.scanned < self.buf.len() {
+            let first = *self.record_start.get_or_insert(now);
+            // The peek knows the full wire size as soon as the header is
+            // complete. Leave validation and errors to the ordered decoder
+            // after alias resolution, preserving any successful prefix.
+            let Ok(Some(len)) = SubgroupObjectRecord::peek_frame_len_with(
+                has_properties,
+                &self.buf[times.scanned..],
+            ) else {
+                break;
+            };
+            self.record_start = None;
+            times.scanned += len;
+            if let Some(run) = times.headers.back_mut()
+                && run.first == first
+                && run.header == now
+            {
+                run.remaining += len;
+            } else {
+                times.headers.push_back(HeaderRun {
+                    first,
+                    header: now,
+                    remaining: len,
+                });
+            }
+        }
+    }
+
+    fn take_subgroup_times(&mut self, len: usize, now: Instant) -> (Instant, Instant) {
+        let times = &mut self.subgroup_times;
+        let Some(run) = times.headers.front_mut() else {
+            return (self.record_start.take().unwrap_or(now), now);
+        };
+        let result = (run.first, run.header);
+        run.remaining -= len;
+        times.scanned -= len;
+        if run.remaining == 0 {
+            times.headers.pop_front();
+        }
+        result
+    }
+}
+
 impl MoqtSessionEngine {
     pub(crate) fn pending_subgroup_bytes(&self) -> impl Iterator<Item = usize> + '_ {
         self.outbound_subgroups
@@ -100,7 +164,7 @@ impl MoqtSessionEngine {
             if self
                 .inbound_uni
                 .get(&id)
-                .is_some_and(|state| state.fin_seen)
+                .is_some_and(|state| state.fin_at.is_some())
             {
                 return;
             }
@@ -151,7 +215,7 @@ impl MoqtSessionEngine {
                     return;
                 }
                 if self.cfg.object_mode == ObjectMode::Opaque {
-                    self.report_subgroup_end(header, &state, Some(code));
+                    self.report_subgroup_end(id, header, &state, Some(code));
                 } else if let Some(binding) = self.inbound_alias_to_track.get(&header.track_alias) {
                     for &request_id in state.recipients.affected() {
                         if self.subscriptions.contains_key(&request_id) {
@@ -209,18 +273,22 @@ impl MoqtSessionEngine {
             )
         });
         if unfinished {
-            if self.stopped_subgroups.len() >= super::MAX_PENDING_STREAMS {
-                self.compact_egress_aliases();
-            }
-            if self.stopped_subgroups.len() >= super::MAX_PENDING_STREAMS {
-                self.fail_session(
-                    SessionErrorCode::InternalError,
-                    "too many stopped subgroups",
-                );
-                return;
-            }
-            self.stopped_subgroups.insert(key);
+            self.suppress_subgroup(key);
         }
+    }
+
+    pub(super) fn suppress_subgroup(&mut self, key: OutboundSubgroupKey) {
+        if self.stopped_subgroups.len() >= super::MAX_PENDING_STREAMS {
+            self.compact_egress_aliases();
+        }
+        if self.stopped_subgroups.len() >= super::MAX_PENDING_STREAMS {
+            self.fail_session(
+                SessionErrorCode::InternalError,
+                "too many stopped subgroups",
+            );
+            return;
+        }
+        self.stopped_subgroups.insert(key);
     }
 
     /// Bind a newly allocated QUIC unidirectional stream requested via `OpenUniDataStream`.
@@ -265,6 +333,7 @@ impl MoqtSessionEngine {
         data: &[u8],
         fin: bool,
         first_request_end: RequestId,
+        received_at: Instant,
     ) {
         if self.ignored_inbound_uni.contains(&stream_id) {
             if fin {
@@ -286,14 +355,17 @@ impl MoqtSessionEngine {
                 buf: BytesMut::new(),
                 header: None,
                 record_start: None,
+                subgroup_times: Default::default(),
                 previous_object: None,
                 resolved_subgroup: None,
                 subgroup_ended: false,
                 recipients: Default::default(),
-                fin_seen: false,
+                fin_at: None,
             },
         };
-        state.fin_seen |= fin;
+        if fin {
+            state.fin_at.get_or_insert(received_at);
+        }
         state.buf.extend_from_slice(data);
         if state.header.is_none() {
             match UniStreamHeader::try_decode(&mut state.buf) {
@@ -302,7 +374,7 @@ impl MoqtSessionEngine {
             }
         }
         let Some(header) = state.header else {
-            if state.fin_seen {
+            if state.fin_at.is_some() {
                 self.fail_session(
                     SessionErrorCode::InvalidStreamHeader,
                     "truncated data stream header",
@@ -313,20 +385,14 @@ impl MoqtSessionEngine {
             return;
         };
 
-        // The first byte after the stream header starts the object's cache
-        // lifetime. Waiting for an alias must not refresh that timestamp.
-        if !state.buf.is_empty() {
-            state.record_start.get_or_insert(self.now);
-        }
-
         // Publish each completed object immediately. A malformed or truncated
         // tail must preserve the committed prefix and never signal completion.
         let delivery = match header {
             UniStreamHeader::Subgroup(header) => {
-                self.receive_subgroup(stream_id, header, &mut state)
+                self.receive_subgroup(stream_id, header, &mut state, received_at)
             }
             UniStreamHeader::Fetch(header) => {
-                self.receive_fetch(stream_id, header.request_id, &mut state)
+                self.receive_fetch(stream_id, header.request_id, &mut state, received_at)
             }
         };
         match delivery {
@@ -339,10 +405,12 @@ impl MoqtSessionEngine {
                     }
                     UniStreamHeader::Fetch(header) => self.malformed_objects(&[header.request_id]),
                 }
-                self.evict_inbound_uni_stream(stream_id, state.fin_seen);
+                self.evict_inbound_uni_stream(stream_id, state.fin_at.is_some());
             }
             Err(error) => self.fail_decode(error, "moq.uni_stream"),
-            Ok(Delivery::Discard) => self.evict_inbound_uni_stream(stream_id, state.fin_seen),
+            Ok(Delivery::Discard) => {
+                self.evict_inbound_uni_stream(stream_id, state.fin_at.is_some())
+            }
             Ok(Delivery::WaitingForAlias) => {
                 self.inbound_uni.insert(stream_id, state);
                 let (streams, bytes) = self.unresolved_inbound_uni_usage();
@@ -357,7 +425,7 @@ impl MoqtSessionEngine {
                     );
                 }
             }
-            Ok(Delivery::Reading) if !state.fin_seen => {
+            Ok(Delivery::Reading) if state.fin_at.is_none() => {
                 self.inbound_uni.insert(stream_id, state);
             }
             Ok(Delivery::Reading) if !state.buf.is_empty() => {
@@ -365,7 +433,7 @@ impl MoqtSessionEngine {
             }
             Ok(Delivery::Reading) => match header {
                 UniStreamHeader::Subgroup(header) => {
-                    self.report_subgroup_end(header, &state, None);
+                    self.report_subgroup_end(stream_id, header, &state, None);
                     self.end_inbound_subgroup(stream_id, state.recipients);
                 }
                 UniStreamHeader::Fetch(header) => {
@@ -387,6 +455,7 @@ impl MoqtSessionEngine {
 
     fn report_subgroup_end(
         &mut self,
+        stream_id: StreamId,
         header: SubgroupHeader,
         state: &InboundUniState,
         reset: Option<StreamResetErrorCode>,
@@ -402,6 +471,8 @@ impl MoqtSessionEngine {
                 self.pending_events.push(MoqtSessionEvent::Object {
                     request_id,
                     event: ObjectEvent::SubgroupEnded {
+                        stream_id,
+                        received_at: state.fin_at.unwrap_or(self.now),
                         group: header.group_id,
                         subgroup,
                         last,
@@ -427,6 +498,7 @@ impl MoqtSessionEngine {
         stream_id: StreamId,
         header: SubgroupHeader,
         state: &mut InboundUniState,
+        read_at: Instant,
     ) -> Result<Delivery, MoqFormatError> {
         if state.recipients.unresolved() {
             if !self
@@ -441,6 +513,9 @@ impl MoqtSessionEngine {
                     return Err(MoqFormatError::ProtocolViolation(
                         "unresolved track alias buffer full".into(),
                     ));
+                }
+                if self.cfg.object_mode == ObjectMode::Opaque {
+                    state.note_subgroup_times(header.has_properties, read_at);
                 }
                 return Ok(Delivery::WaitingForAlias);
             }
@@ -460,6 +535,7 @@ impl MoqtSessionEngine {
                     "object follows End of Group or End of Track",
                 ));
             }
+            let before = state.buf.len();
             let record = match self.cfg.object_mode {
                 ObjectMode::Media => SubgroupObjectRecord::try_decode_with_raw_properties(
                     header.has_properties,
@@ -470,6 +546,9 @@ impl MoqtSessionEngine {
                 }
             }?;
             let Some((record, raw_properties)) = record else {
+                if self.cfg.object_mode == ObjectMode::Opaque {
+                    state.note_subgroup_times(header.has_properties, read_at);
+                }
                 break;
             };
             let first_object = state.previous_object.is_none() && header.first_object;
@@ -483,10 +562,8 @@ impl MoqtSessionEngine {
                     },
                 )?;
             }
-            let received_at = state.record_start.take().unwrap_or(self.now);
-            if !state.buf.is_empty() {
-                state.record_start = Some(self.now);
-            }
+            let (received_at, header_received_at) =
+                state.take_subgroup_times(before - state.buf.len(), read_at);
             state.previous_object = Some(object_id);
             state.subgroup_ended = record.status != ObjectStatus::Normal;
             let subgroup_id = *state
@@ -506,6 +583,7 @@ impl MoqtSessionEngine {
                     },
                     priority: header.publisher_priority,
                     received_at,
+                    header_received_at,
                     status: record.status,
                     properties: record.properties,
                     raw_properties,
@@ -522,6 +600,7 @@ impl MoqtSessionEngine {
         stream_id: StreamId,
         request_id: RequestId,
         state: &mut InboundUniState,
+        read_at: Instant,
     ) -> Result<Delivery, MoqFormatError> {
         let Some(mut fetch) = self.inbound_fetches.get_mut(&request_id) else {
             // This includes cancelled requests whose last fragments were in flight.
@@ -550,6 +629,9 @@ impl MoqtSessionEngine {
                 }
             }
         }
+        if !state.buf.is_empty() {
+            state.record_start.get_or_insert(read_at);
+        }
         loop {
             let record = match self.cfg.object_mode {
                 ObjectMode::Media => fetch.state.try_decode_with_raw_properties(&mut state.buf),
@@ -558,9 +640,9 @@ impl MoqtSessionEngine {
             let Some((record, raw_properties)) = record else {
                 break;
             };
-            let received_at = state.record_start.take().unwrap_or(self.now);
+            let received_at = state.record_start.take().unwrap_or(read_at);
             if !state.buf.is_empty() {
-                state.record_start = Some(self.now);
+                state.record_start = Some(read_at);
             }
             let event = match self.cfg.object_mode {
                 ObjectMode::Opaque => MoqtSessionEvent::Object {
@@ -623,6 +705,7 @@ impl MoqtSessionEngine {
                         },
                         priority: dgram.publisher_priority,
                         received_at: self.now,
+                        header_received_at: self.now,
                         status: dgram.status,
                         properties: dgram.properties,
                         raw_properties,
@@ -670,6 +753,7 @@ impl MoqtSessionEngine {
             })?;
         self.pending_actions
             .push(MoqtTransportAction::SendDatagram {
+                expires_at: None,
                 track_alias,
                 location: Location {
                     group: obj.group_id,
@@ -820,6 +904,7 @@ impl MoqtSessionEngine {
         self.outbound_subgroups.insert(
             key,
             ActiveOutboundSubgroup {
+                deadlines: Default::default(),
                 source,
                 stream_id: None,
                 pending_buf: BytesMut::new(),
@@ -882,14 +967,18 @@ impl MoqtSessionEngine {
 
     /// Gracefully finish an open subgroup stream (`FIN` with `END_OF_GROUP` flag set).
     pub fn finish_subgroup(&mut self, track_alias: TrackAlias, group_id: GroupId) {
-        self.finish_subgroup_stream(OutboundSubgroupKey {
-            track_alias,
-            group_id,
-            subgroup_id: SubgroupId(0),
-        });
+        self.finish_subgroup_stream(
+            OutboundSubgroupKey {
+                track_alias,
+                group_id,
+                subgroup_id: SubgroupId(0),
+            },
+            None,
+        );
     }
 
-    pub fn finish_subgroup_stream(&mut self, key: OutboundSubgroupKey) {
+    /// The absolute deadline, when set, includes time awaiting QUIC FIN ACK.
+    pub fn finish_subgroup_stream(&mut self, key: OutboundSubgroupKey, deadline: Option<Instant>) {
         if self.stopped_subgroups.remove(&key) {
             return;
         }
@@ -900,6 +989,7 @@ impl MoqtSessionEngine {
             return;
         }
         sub.finished = true;
+        sub.deadlines.fin = deadline;
 
         if let Some(sid) = sub.stream_id {
             self.pending_actions.push(MoqtTransportAction::WriteStream {
@@ -916,7 +1006,7 @@ impl MoqtSessionEngine {
     pub fn finish_all_subgroups(&mut self) {
         self.stopped_subgroups.clear();
         for key in self.outbound_subgroups.keys().copied().collect::<Vec<_>>() {
-            self.finish_subgroup_stream(key);
+            self.finish_subgroup_stream(key, None);
         }
     }
 
@@ -941,13 +1031,18 @@ impl MoqtSessionEngine {
                 Some(UniStreamHeader::Subgroup(sh))
                     if sh.track_alias == alias && st.recipients.unresolved() =>
                 {
-                    Some((sid, st.fin_seen))
+                    Some((sid, st.fin_at.is_some()))
                 }
                 _ => None,
             })
             .collect();
         for (sid, fin_seen) in waiting {
             self.handle_uni_stream_data(sid, &[], fin_seen);
+            if let Some(state) = self.inbound_uni.get_mut(&sid) {
+                // A long-lived stream may retain a single partial payload,
+                // but must not pin the previous alias backlog's allocation.
+                state.subgroup_times.headers.shrink_to_fit();
+            }
         }
     }
 
@@ -971,7 +1066,7 @@ impl MoqtSessionEngine {
                         .iter()
                         .any(|id| self.subscriptions.contains_key(id))
                 };
-                (revoked == Some(sh.track_alias) || orphaned).then_some((sid, st.fin_seen))
+                (revoked == Some(sh.track_alias) || orphaned).then_some((sid, st.fin_at.is_some()))
             })
             .collect();
         for (sid, fin_seen) in streams {
@@ -988,7 +1083,7 @@ impl MoqtSessionEngine {
             .iter()
             .filter_map(|(&sid, st)| match st.header {
                 Some(UniStreamHeader::Fetch(fh)) if fh.request_id == request_id => {
-                    Some((sid, st.fin_seen))
+                    Some((sid, st.fin_at.is_some()))
                 }
                 _ => None,
             })
@@ -1034,7 +1129,9 @@ impl MoqtSessionEngine {
                     if !self.inbound_alias_to_track.get(&sh.track_alias).is_some_and(InboundTrack::active)
             ) {
                 streams += 1;
-                bytes = bytes.saturating_add(st.buf.len());
+                bytes = bytes.saturating_add(st.buf.len()).saturating_add(
+                    st.subgroup_times.headers.capacity() * std::mem::size_of::<HeaderRun>(),
+                );
             }
         }
         (streams, bytes)
@@ -1068,7 +1165,9 @@ impl MoqtSessionEngine {
         key: OutboundSubgroupKey,
         code: StreamResetErrorCode,
     ) -> bool {
-        self.stopped_subgroups.remove(&key);
+        // A relay can reset one segment and immediately try to open its
+        // replacement. Only the real subgroup end (or alias retirement)
+        // releases the peer's STOP_SENDING, never an upstream handoff.
         let Some(stream_id) = self.outbound_subgroups.get(&key).map(|sub| sub.stream_id) else {
             return false;
         };
@@ -1468,6 +1567,40 @@ mod tests {
             payload: Bytes::from_static(b"x"),
             is_keyframe: true,
         }
+    }
+
+    #[test]
+    fn reset_during_relay_handoff_preserves_peer_stop_until_subgroup_end() {
+        let (_, mut server) = pair();
+        let obj = packaged(MoqStandardTrackKind::Audio);
+        let alias = TrackAlias(8);
+        assert!(
+            server
+                .send_subgroup_object(alias, &obj, GroupOrder::Ascending)
+                .unwrap()
+        );
+        let actions = server.drain_actions();
+        let [
+            MoqtTransportAction::OpenUniDataStream {
+                context: context @ OutboundUniContext::Subgroup { key, .. },
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!()
+        };
+        server.register_opened_uni_stream(context, data(0));
+        server.notify_stream_stopped(data(0));
+        assert!(!server.reset_subgroup_stream(*key, StreamResetErrorCode::Cancelled));
+        assert!(
+            !server
+                .send_subgroup_object(alias, &obj, GroupOrder::Ascending)
+                .unwrap()
+        );
+        assert!(server.drain_actions().is_empty());
+        assert!(server.stopped_subgroups.contains(key));
+        server.finish_subgroup_stream(*key, None);
+        assert!(server.stopped_subgroups.is_empty());
     }
 
     #[test]

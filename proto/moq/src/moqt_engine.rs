@@ -34,6 +34,8 @@ mod control;
 pub use auth::TokenScope;
 use control::SessionControl;
 mod data_streams;
+mod deadlines;
+pub use deadlines::DeliveryTimeouts;
 mod debug;
 mod discovery;
 pub use discovery::DiscoveryEvent;
@@ -126,6 +128,7 @@ pub enum MoqtTransportAction {
     },
     /// Send an unreliable MOQT datagram.
     SendDatagram {
+        expires_at: Option<Instant>,
         track_alias: TrackAlias,
         location: Location,
         bytes: Bytes,
@@ -310,17 +313,19 @@ struct InboundUniState {
     local_request_end: RequestId,
     buf: BytesMut,
     header: Option<UniStreamHeader>,
-    /// First byte of the current record. A partial record can span many reads.
+    /// First byte of a partial FETCH record or incomplete subgroup header.
     record_start: Option<Instant>,
+    subgroup_times: data_streams::SubgroupTimes,
     previous_object: Option<ObjectId>,
     resolved_subgroup: Option<SubgroupId>,
     subgroup_ended: bool,
     recipients: SubgroupRecipients,
-    fin_seen: bool,
+    fin_at: Option<Instant>,
 }
 
 #[derive(Debug)]
 struct ActiveOutboundSubgroup {
+    deadlines: deadlines::SubgroupDeadlines,
     source: SubgroupSource,
     stream_id: Option<StreamId>,
     pending_buf: BytesMut,
@@ -585,6 +590,11 @@ impl MoqtSessionEngine {
                     .values()
                     .filter_map(Subscription::deadline),
             )
+            .chain(
+                self.outbound_subgroups
+                    .values()
+                    .filter_map(|s| s.deadlines.next()),
+            )
             .min()
     }
 
@@ -603,6 +613,7 @@ impl MoqtSessionEngine {
             return;
         }
         self.set_now(now);
+        self.expire_forwarding();
         self.expire_subscriptions();
         if let Some(deadline) = self.control.deadline()
             && now >= deadline
@@ -658,6 +669,14 @@ impl MoqtSessionEngine {
     }
 
     pub(crate) fn drain_actions(&mut self) -> Vec<MoqtTransportAction> {
+        // Credit and timer wakeups can race. Expired opens must disappear
+        // before we account them or yield any writes to the transport.
+        self.expire_forwarding();
+        self.pending_actions.retain(|a| {
+            !matches!(a,
+                MoqtTransportAction::SendDatagram { expires_at: Some(end), .. } if *end <= self.now
+            )
+        });
         self.account_stream_opens();
         std::mem::take(&mut self.pending_actions)
     }

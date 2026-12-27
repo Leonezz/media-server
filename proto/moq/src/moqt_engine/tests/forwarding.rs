@@ -78,7 +78,7 @@ fn source(id: u64, first: bool) -> ObjectDelivery {
 
 fn send(sender: &mut MoqtSessionEngine, alias: TrackAlias, obj: &ForwardedObject) -> bool {
     sender
-        .forward_object(alias, obj, Default::default(), GroupOrder::Ascending)
+        .forward_object(alias, obj, Default::default(), GroupOrder::Ascending, None)
         .unwrap()
 }
 
@@ -114,7 +114,7 @@ fn independent_nonzero_subgroups_keep_order_deltas_and_real_boundaries() {
         let sid = data_stream(Side::Server, n as u64);
         tx.register_opened_uni_stream(&context, sid);
         if n == 0 {
-            tx.finish_subgroup_stream(*key);
+            tx.finish_subgroup_stream(*key, None);
         } else {
             assert!(tx.reset_subgroup_stream(*key, code));
         }
@@ -125,9 +125,12 @@ fn independent_nonzero_subgroups_keep_order_deltas_and_real_boundaries() {
         }
         let e = rx.drain_events();
         assert!(
-            matches!(e.as_slice(), [MoqtSessionEvent::Object { request_id, event: ObjectEvent::Live { object, received_at }}]
-            if *request_id == request && object == if n == 0 {&first} else {&other}
-            && *received_at >= start && *received_at < rx.now - Duration::from_millis(1)),
+            matches!(e.as_slice(), [MoqtSessionEvent::Object {
+                request_id,
+                event: ObjectEvent::Live { object, stream_id: Some(upstream), received_at, header_received_at }
+            }] if *request_id == request && *upstream == sid && object == if n == 0 {&first} else {&other}
+                && *received_at >= start && received_at < header_received_at
+                && *header_received_at == rx.now - Duration::from_millis(object.payload.len() as u64 + 1)),
             "{e:?}"
         );
         let text = format!("{e:?}");
@@ -153,6 +156,8 @@ fn independent_nonzero_subgroups_keep_order_deltas_and_real_boundaries() {
             request_id,
             event:
                 ObjectEvent::SubgroupEnded {
+                    stream_id,
+                    received_at,
                     group,
                     subgroup,
                     last,
@@ -163,6 +168,7 @@ fn independent_nonzero_subgroups_keep_order_deltas_and_real_boundaries() {
         else {
             panic!("{events:?}")
         };
+        assert_eq!((stream_id, received_at), (sid, rx.now));
         assert_eq!(
             (request_id, group, subgroup),
             (request, key.group_id, key.subgroup_id)
@@ -192,9 +198,106 @@ fn opaque_datagram_preserves_final_flag_without_allocating_subgroups() {
     };
     rx.handle_datagram(bytes.clone());
     assert!(
-        matches!(rx.drain_events().as_slice(), [MoqtSessionEvent::Object {request_id,event:ObjectEvent::Live{object:out,..}}] if *out==object && *request_id==request)
+        matches!(rx.drain_events().as_slice(), [MoqtSessionEvent::Object {
+            request_id,
+            event: ObjectEvent::Live {object: out, stream_id: None, received_at, header_received_at},
+        }] if *out == object && *request_id == request && *received_at == rx.now && *header_received_at == rx.now)
     );
     assert!(tx.outbound_subgroups.is_empty());
+}
+
+#[test]
+fn first_byte_header_and_fin_times_survive_late_alias_resolution() {
+    // SUBSCRIBE_OK may be delivered at any fragment boundary, including
+    // after all payloads and the FIN. It must never refresh a deadline.
+    let fragments: &[&[u8]] = &[
+        &[1, 0], // delta, no properties
+        &[2],    // first payload length
+        b"a",
+        &[b'b', 0, 0, 1, b'c', 0, 0, 1, b'd', 0], // two records and the next delta
+        &[0, 2, b'e'],                            // properties, payload length, partial payload
+        b"f",
+        &[], // FIN
+    ];
+    for bind_at in 0..=fragments.len() {
+        let (mut rx, mut tx) = pair();
+        rx.cfg.object_mode = ObjectMode::Opaque;
+        let request = rx
+            .send_subscribe(
+                track(),
+                Default::default(),
+                None,
+                LocationFilter::None,
+                vec![],
+            )
+            .unwrap();
+        let reply_stream = open(&mut rx, &mut tx, request);
+        let alias = TrackAlias(33);
+        let reply = RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+            track_alias: alias,
+            parameters: vec![],
+            track_properties: vec![],
+        })
+        .encode_to_bytes()
+        .unwrap();
+        let sid = data_stream(Side::Server, 0);
+        let header = SubgroupHeader {
+            track_alias: alias,
+            group_id: GroupId(2),
+            subgroup_id_mode: SubgroupIdMode::FirstObjectId,
+            publisher_priority: None,
+            has_properties: true,
+            end_of_group_on_fin: true,
+            first_object: true,
+        }
+        .encode_to_bytes()
+        .unwrap();
+        rx.handle_uni_stream_data(sid, &header, false);
+        let start = rx.now;
+        let at = |n: usize| start + Duration::from_millis(n as u64 * 10 + 10);
+        for n in 0..=fragments.len() {
+            if n == bind_at {
+                assert!(rx.drain_events().is_empty());
+                rx.set_now(at(n) - Duration::from_millis(1));
+                rx.handle_bi_stream_data(reply_stream, &reply, false);
+            }
+            if let Some(fragment) = fragments.get(n) {
+                rx.set_now(at(n));
+                rx.handle_uni_stream_data(sid, fragment, n + 1 == fragments.len());
+            }
+        }
+        let events = rx.drain_events();
+        assert_eq!(events.len(), 6, "bind at {bind_at}: {events:?}");
+        assert!(matches!(
+            events[0],
+            MoqtSessionEvent::ServerSubscribeAccepted { .. }
+        ));
+        for (n, (first, header)) in [(0, 1), (3, 3), (3, 3), (3, 4)].into_iter().enumerate() {
+            let MoqtSessionEvent::Object {
+                request_id,
+                event:
+                    ObjectEvent::Live {
+                        object,
+                        stream_id,
+                        received_at,
+                        header_received_at,
+                    },
+            } = &events[n + 1]
+            else {
+                panic!("{events:?}");
+            };
+            assert_eq!((*request_id, *stream_id), (request, Some(sid)));
+            assert_eq!(object.location.object, ObjectId(n as u64 + 1));
+            assert_eq!(
+                (*received_at, *header_received_at),
+                (at(first), at(header)),
+                "record {n}, bind at {bind_at}"
+            );
+        }
+        assert!(matches!(&events[5], MoqtSessionEvent::Object {
+            event: ObjectEvent::SubgroupEnded { stream_id, received_at, reset: None, .. }, ..
+        } if *stream_id == sid && *received_at == at(6)));
+    }
 }
 
 #[test]
@@ -270,7 +373,7 @@ fn rejected_forwarding_write_preserves_cursor_and_inflight_alias() {
     let mut bad = opaque(source(70, false), 2);
     bad.raw_properties = Bytes::from_static(&[1, 127]);
     assert!(
-        tx.forward_object(alias, &bad, Default::default(), GroupOrder::Ascending)
+        tx.forward_object(alias, &bad, Default::default(), GroupOrder::Ascending, None)
             .is_err()
     );
     assert!(send(&mut tx, alias, &opaque(source(70, false), 2)));
@@ -285,4 +388,150 @@ fn rejected_forwarding_write_preserves_cursor_and_inflight_alias() {
     assert!(
         matches!(tx.drain_actions().as_slice(), [MoqtTransportAction::WriteStream{stream_id,fin:true,..}] if *stream_id==sid)
     );
+}
+
+#[test]
+fn forwarding_deadlines_do_not_survive_transport_acceptance_or_refresh_on_credit() {
+    let (_, mut tx, _, alias) = opaque_pair();
+    let first = tx.now + Duration::from_millis(10);
+    let last = first + Duration::from_millis(5);
+    for (index, expires) in [(0, first), (1, last)] {
+        let object = opaque(source(4, index == 0), index);
+        assert!(
+            tx.forward_object(
+                alias,
+                &object,
+                Default::default(),
+                GroupOrder::Ascending,
+                Some(expires)
+            )
+            .unwrap()
+        );
+    }
+    let actions = tx.drain_actions();
+    let [
+        MoqtTransportAction::OpenUniDataStream {
+            context,
+            initial_bytes,
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}");
+    };
+    let OutboundUniContext::Subgroup { key, .. } = context else {
+        panic!()
+    };
+    let sid = data_stream(Side::Server, 0);
+    tx.register_opened_uni_stream(context, sid);
+    tx.set_subgroup_prefix(sid, 3);
+    // Accepting the entire WT prefix and all but one byte of the first
+    // MOQT record must not retire its deadline.
+    tx.accepted_subgroup_bytes(sid, initial_bytes.len() + 2);
+    assert_eq!(tx.next_timeout(), Some(first));
+    tx.accepted_subgroup_bytes(sid, 1);
+    assert_eq!(tx.next_timeout(), Some(last));
+    tx.handle_timeout(first);
+    assert!(tx.writable_subgroup(sid, first));
+    assert!(!tx.writable_subgroup(sid, last));
+    tx.set_now(last);
+    assert!(matches!(tx.drain_actions().as_slice(), [
+        MoqtTransportAction::ResetStream { stream_id, code: StreamResetErrorCode::DeliveryTimeout }
+    ] if *stream_id == sid));
+    assert!(!send(&mut tx, alias, &opaque(source(4, false), 2)));
+    assert!(send(&mut tx, alias, &opaque(source(5, true), 3)));
+    tx.finish_subgroup_stream(*key, None);
+    assert!(!tx.stopped_subgroups.contains(key));
+}
+
+#[test]
+fn expired_datagrams_and_unallocated_subgroups_never_reach_transport() {
+    for drained in [true, false] {
+        let (_, mut tx, _, alias) = opaque_pair();
+        let deadline = tx.now + Duration::from_millis(1);
+        let first = opaque(source(1, true), 0);
+        assert!(
+            tx.forward_object(
+                alias,
+                &first,
+                Default::default(),
+                GroupOrder::Ascending,
+                Some(deadline)
+            )
+            .unwrap()
+        );
+        if drained {
+            assert!(matches!(
+                tx.drain_actions().as_slice(),
+                [MoqtTransportAction::OpenUniDataStream { .. }]
+            ));
+        }
+        let dgram = opaque(
+            ObjectDelivery::Datagram {
+                end_of_group: false,
+            },
+            5,
+        );
+        assert!(
+            tx.forward_object(
+                alias,
+                &dgram,
+                Default::default(),
+                GroupOrder::Ascending,
+                Some(deadline)
+            )
+            .unwrap()
+        );
+        tx.handle_timeout(deadline);
+        if drained {
+            assert!(matches!(
+                tx.drain_actions().as_slice(),
+                [MoqtTransportAction::CancelPendingSubgroup { .. }]
+            ));
+        } else {
+            assert!(tx.drain_actions().is_empty());
+        }
+        assert!(
+            !tx.forward_object(
+                alias,
+                &dgram,
+                Default::default(),
+                GroupOrder::Ascending,
+                Some(deadline)
+            )
+            .unwrap()
+        );
+        assert!(tx.outbound_subgroups.is_empty());
+        assert!(tx.drain_actions().is_empty());
+    }
+}
+
+#[test]
+fn publisher_and_subscriber_timeout_values_combine_after_first_object_overrides() {
+    use moq_formats::transport::kvp::ObjectPropertySummary;
+    let ms = Duration::from_millis;
+    let defaults = DeliveryTimeouts::from_track(&TrackPropertySummary {
+        object_delivery_timeout: Some(ms(20)),
+        subgroup_delivery_timeout: Some(ms(10)),
+        ..Default::default()
+    });
+    // Property 2 is explicitly zero. Immutable properties contain
+    // an independently delta-coded subgroup override, type 6.
+    let overrides =
+        ObjectPropertySummary::parse(&Bytes::from_static(&[2, 0, 9, 2, 6, 7]), Location::ZERO)
+            .unwrap();
+    let subscriber = DeliveryTimeouts::default().updated(&[
+        MessageParameter::SubgroupDeliveryTimeout(ms(8)),
+        MessageParameter::ObjectDeliveryTimeout(ms(25)),
+    ]);
+    let limit = defaults
+        .with_first_object(&overrides)
+        .limited_by(subscriber);
+    assert_eq!(limit.object, ms(25));
+    assert_eq!(limit.subgroup, ms(7));
+    assert_eq!(defaults.limited_by(subscriber).object, ms(20));
+    let now = Instant::now();
+    assert_eq!(limit.object_deadline(now, false), Some(now + ms(25)));
+    assert_eq!(limit.object_deadline(now, true), Some(now + ms(7)));
+    assert_eq!(DeliveryTimeouts::default().subgroup_deadline(now), None);
 }

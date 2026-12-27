@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use bytes::Bytes;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, InspectLabel, SyntaxValue, WireInspect, WireSchema,
@@ -267,11 +269,14 @@ pub fn decode_single_stream_kvps<C: ByteCursor>(
     decode_key_value_pairs(reader, ctx, |c, key, len| decode_value(c, key, len, Ok))
 }
 
-/// Relay-visible object facts from both property lists (§§10.7–10.9).
+/// Relay-visible object facts from both property lists (§§10.1–10.2, 10.7–10.9).
 /// The immutable bytes are a slice of the received body, without its length.
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct ObjectPropertySummary {
     pub immutable: Option<Bytes>,
+    /// Explicit zero overrides a nonzero track-level value (§5.2).
+    pub object_delivery_timeout: Option<Duration>,
+    pub subgroup_delivery_timeout: Option<Duration>,
     pub prior_group_id_gap: Option<u64>,
     pub prior_object_id_gap: Option<u64>,
 }
@@ -280,6 +285,8 @@ impl std::fmt::Debug for ObjectPropertySummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObjectPropertySummary")
             .field("immutable_len", &self.immutable.as_ref().map(Bytes::len))
+            .field("object_delivery_timeout", &self.object_delivery_timeout)
+            .field("subgroup_delivery_timeout", &self.subgroup_delivery_timeout)
             .field("prior_group_id_gap", &self.prior_group_id_gap)
             .field("prior_object_id_gap", &self.prior_object_id_gap)
             .finish()
@@ -393,19 +400,26 @@ impl ObjectPropertyRules {
     ) -> MoqFormatResult<RawKeyValuePair> {
         decode_value(c, key, length, |pair| {
             self.record(key)?;
-            if let (Some(location), RawParamValue::VarInt(gap)) = (self.location, &pair.value) {
+            if let (Some(location), RawParamValue::VarInt(value)) = (self.location, &pair.value) {
                 match key {
+                    TrackPropertySummary::OBJECT_DELIVERY_TIMEOUT => {
+                        self.summary.object_delivery_timeout = Some(Duration::from_millis(*value));
+                    }
+                    TrackPropertySummary::SUBGROUP_DELIVERY_TIMEOUT => {
+                        self.summary.subgroup_delivery_timeout =
+                            Some(Duration::from_millis(*value));
+                    }
                     TrackPropertySummary::PRIOR_GROUP_ID_GAP => {
-                        if *gap > location.group.0 {
+                        if *value > location.group.0 {
                             return Err(Self::invalid(key, "prior group gap exceeds Group ID"));
                         }
-                        self.summary.prior_group_id_gap = Some(*gap);
+                        self.summary.prior_group_id_gap = Some(*value);
                     }
                     TrackPropertySummary::PRIOR_OBJECT_ID_GAP => {
-                        if *gap > location.object.0 {
+                        if *value > location.object.0 {
                             return Err(Self::invalid(key, "prior object gap exceeds Object ID"));
                         }
-                        self.summary.prior_object_id_gap = Some(*gap);
+                        self.summary.prior_object_id_gap = Some(*value);
                     }
                     _ => {}
                 }

@@ -237,6 +237,9 @@ impl QuicMoqConnectionDriver {
             if let Some(moqt) = &mut self.moqt {
                 moqt.note_outbound_stream(&item.context, id);
                 moqt.register_opened_uni_stream(&item.context, id);
+                if let Some(prefix) = &prefix {
+                    moqt.set_subgroup_prefix(id, prefix.len());
+                }
             }
             self.enqueue_opening_write(now, id, prefix, item.initial_bytes, item.fin);
         }
@@ -365,7 +368,25 @@ impl QuicMoqConnectionDriver {
         self.flush_stream(now, id);
     }
 
+    pub(super) fn expire_subgroup_acks(&mut self, now: Instant) {
+        for id in self.delivery.subgroups.expired(now) {
+            self.reset_outbound(now, id, StreamResetErrorCode::DeliveryTimeout);
+        }
+    }
+
     pub(super) fn flush_stream(&mut self, now: Instant, id: StreamId) {
+        // A Writable edge can race an expired or cancelled subgroup. Defer
+        // to the engine's RESET action; allow the mandatory reset prefix
+        // itself through after delivery state has been retired.
+        let subgroup = self.delivery.subgroups.contains(id);
+        if subgroup
+            && self
+                .moqt
+                .as_mut()
+                .is_some_and(|m| !m.writable_subgroup(id, now))
+        {
+            return;
+        }
         let Some(buf) = self.send_buffers.get_mut(&id) else {
             return;
         };
@@ -376,6 +397,9 @@ impl QuicMoqConnectionDriver {
                 .map(|written| {
                     if let Some(prefix) = prefix.as_deref_mut() {
                         prefix.advance(written.bytes);
+                    }
+                    if subgroup && let Some(engine) = &mut self.moqt {
+                        engine.accepted_subgroup_bytes(id, written.bytes);
                     }
                     written.bytes
                 })
@@ -392,6 +416,9 @@ impl QuicMoqConnectionDriver {
                     if id.dir() == Dir::Uni
                         && let Some(moqt) = &mut self.moqt
                     {
+                        if let Some(end) = moqt.subgroup_fin_deadline(id) {
+                            self.delivery.subgroups.commit_by(id, end);
+                        }
                         moqt.notify_uni_stream_flushed(id);
                         moqt.end_outbound_stream(id);
                     }

@@ -91,6 +91,7 @@ impl fmt::Debug for MoqtTransportAction {
                 track_alias,
                 location,
                 bytes,
+                ..
             } => f
                 .debug_struct("SendDatagram")
                 .field("track_alias", track_alias)

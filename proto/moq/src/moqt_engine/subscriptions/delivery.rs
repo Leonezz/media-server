@@ -105,7 +105,7 @@ impl MoqtSessionEngine {
             .copied()
             .collect();
         for key in groups {
-            self.finish_subgroup_stream(key);
+            self.finish_subgroup_stream(key, None);
         }
         self.send_done_if_drained(id);
     }

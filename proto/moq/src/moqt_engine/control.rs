@@ -12,7 +12,7 @@ use super::{
     AuthToken, Duration, HashMap, Instant, MAX_UNRESOLVED_ALIAS_STREAM_BYTES,
     MAX_UNRESOLVED_ALIAS_STREAMS, MAX_UNRESOLVED_ALIAS_TOTAL_BYTES, MoqEndpointRole, MoqProtoError,
     MoqUnderlayKind, MoqtControlTrace, MoqtSessionEngine, MoqtSessionEvent, MoqtTransportAction,
-    OutboundUniContext, RequestId, SessionErrorCode, SetupOption,
+    ObjectMode, OutboundUniContext, RequestId, SessionErrorCode, SetupOption,
 };
 use crate::errors::MoqProtoResult;
 
@@ -24,6 +24,15 @@ enum SetupPhase {
     Closed,
 }
 
+// Bound replay work independently of byte limits on a peer trickling data.
+pub(super) const MAX_PRE_SETUP_READS_PER_STREAM: usize = 1024;
+
+#[derive(Debug)]
+struct TimedRead {
+    end: usize,
+    at: Instant,
+}
+
 /// During setup the same buffer handles split type prefixes and reordered
 /// request or data streams. A reset discards only its own stream.
 #[derive(Debug)]
@@ -31,6 +40,27 @@ struct DeferredStream {
     first_request_end: RequestId,
     data: BytesMut,
     fin: bool,
+    // Only a known data stream in opaque mode needs its original read times.
+    reads: Vec<TimedRead>,
+}
+
+impl DeferredStream {
+    fn retained_bytes(&self) -> usize {
+        self.data.len() + self.reads.capacity() * std::mem::size_of::<TimedRead>()
+    }
+
+    fn record_read(&mut self, at: Instant, end: usize) -> bool {
+        if let Some(read) = self.reads.last_mut()
+            && read.at == at
+        {
+            read.end = end;
+        } else if self.reads.len() >= MAX_PRE_SETUP_READS_PER_STREAM {
+            return false;
+        } else {
+            self.reads.push(TimedRead { end, at });
+        }
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -111,7 +141,7 @@ impl SessionControl {
 
     fn take(&mut self, id: StreamId) -> Option<DeferredStream> {
         let stream = self.pending.remove(&id)?;
-        self.pending_bytes -= stream.data.len();
+        self.pending_bytes -= stream.retained_bytes();
         Some(stream)
     }
 }
@@ -206,6 +236,25 @@ impl MoqtSessionEngine {
             }
             match id.dir() {
                 Dir::Bi => self.handle_bi_stream_data(id, &stream.data, stream.fin),
+                Dir::Uni if !stream.reads.is_empty() => {
+                    // Replay original boundaries without rolling back the engine clock.
+                    // An empty FIN can arrive later than the final payload byte.
+                    let mut start = 0;
+                    let count = stream.reads.len();
+                    for (index, read) in stream.reads.into_iter().enumerate() {
+                        if self.closed {
+                            break;
+                        }
+                        self.handle_object_stream(
+                            id,
+                            &stream.data[start..read.end],
+                            stream.fin && index + 1 == count,
+                            stream.first_request_end,
+                            read.at,
+                        );
+                        start = read.end;
+                    }
+                }
                 Dir::Uni => self.route_uni(id, &stream.data, stream.fin, stream.first_request_end),
             }
         }
@@ -213,30 +262,58 @@ impl MoqtSessionEngine {
 
     pub(super) fn defer_stream(&mut self, id: StreamId, data: &[u8], fin: bool) {
         let first_request_end = self.local.next;
-        self.defer_at(id, data, fin, first_request_end);
+        self.defer_at(id, data, fin, first_request_end, None);
     }
 
-    fn defer_at(&mut self, id: StreamId, data: &[u8], fin: bool, first_request_end: RequestId) {
+    fn defer_object(&mut self, id: StreamId, data: &[u8], fin: bool, end: RequestId) {
+        let at = (self.cfg.object_mode == ObjectMode::Opaque).then_some(self.now);
+        self.defer_at(id, data, fin, end, at);
+    }
+
+    fn defer_at(
+        &mut self,
+        id: StreamId,
+        data: &[u8],
+        fin: bool,
+        first_request_end: RequestId,
+        received_at: Option<Instant>,
+    ) {
         let control = &mut self.control;
-        let current = control.pending.get(&id);
-        if (current.is_none() && control.pending.len() >= MAX_UNRESOLVED_ALIAS_STREAMS)
-            || data.len() > MAX_UNRESOLVED_ALIAS_TOTAL_BYTES - control.pending_bytes
-            || data.len() > MAX_UNRESOLVED_ALIAS_STREAM_BYTES - current.map_or(0, |s| s.data.len())
+        if control.pending.len() >= MAX_UNRESOLVED_ALIAS_STREAMS
+            && !control.pending.contains_key(&id)
         {
-            self.fail_session(
-                SessionErrorCode::InternalError,
-                "pre-SETUP stream budget exhausted",
-            );
-            return;
+            return self.pre_setup_full();
         }
         let stream = control.pending.entry(id).or_insert_with(|| DeferredStream {
             first_request_end,
             data: BytesMut::new(),
             fin: false,
+            reads: Vec::new(),
         });
+        let before = stream.retained_bytes();
+        if let Some(at) = received_at
+            && (!data.is_empty() || fin)
+            && !stream.record_read(at, stream.data.len() + data.len())
+        {
+            return self.pre_setup_full();
+        }
+        let retained = stream.retained_bytes() + data.len();
+        let added = retained - before;
+        if retained > MAX_UNRESOLVED_ALIAS_STREAM_BYTES
+            || added > MAX_UNRESOLVED_ALIAS_TOTAL_BYTES - control.pending_bytes
+        {
+            return self.pre_setup_full();
+        }
         stream.data.extend_from_slice(data);
         stream.fin |= fin;
-        control.pending_bytes += data.len();
+        control.pending_bytes += added;
+    }
+
+    fn pre_setup_full(&mut self) {
+        self.fail_session(
+            SessionErrorCode::InternalError,
+            "pre-SETUP stream budget exhausted",
+        );
     }
 
     /// The first vi64 on each uni stream is its type. SETUP is itself the
@@ -250,18 +327,21 @@ impl MoqtSessionEngine {
             return;
         }
         if self.inbound_uni.contains_key(&id) || self.ignored_inbound_uni.contains(&id) {
-            self.handle_object_stream(id, data, fin, self.local.next);
+            self.handle_object_stream(id, data, fin, self.local.next, self.now);
+            return;
+        }
+        // A complete deferred type can only be an object stream. Keep its
+        // original read boundaries, even for short fragments.
+        if !self.control.established()
+            && let Some(pending) = self.control.pending.get(&id)
+            && ByteReader::from_slice(&pending.data)
+                .try_read_vi64()
+                .is_some()
+        {
+            self.defer_object(id, data, fin, pending.first_request_end);
             return;
         }
         if let Some(mut pending) = self.control.take(id) {
-            // After the type is known, subsequent pre-SETUP data must still
-            // count against the same aggregate and per-stream limits.
-            if pending.data.len() >= 9 && !self.control.established() {
-                self.control.pending_bytes += pending.data.len();
-                self.control.pending.insert(id, pending);
-                self.defer_stream(id, data, fin);
-                return;
-            }
             pending.data.extend_from_slice(data);
             self.route_uni(
                 id,
@@ -280,7 +360,7 @@ impl MoqtSessionEngine {
                 SessionErrorCode::InvalidStreamHeader,
                 "truncated stream type",
             ),
-            None => self.defer_at(id, data, false, end),
+            None => self.defer_at(id, data, false, end, None),
             Some(MSG_SETUP) if self.control.remote.is_some() => {
                 self.fail_session(
                     SessionErrorCode::UnexpectedMessage,
@@ -296,8 +376,8 @@ impl MoqtSessionEngine {
                     self.evict_inbound_uni_stream(id, false);
                 }
             }
-            Some(_) if !self.control.established() => self.defer_at(id, data, fin, end),
-            Some(_) => self.handle_object_stream(id, data, fin, end),
+            Some(_) if !self.control.established() => self.defer_object(id, data, fin, end),
+            Some(_) => self.handle_object_stream(id, data, fin, end, self.now),
         }
     }
 

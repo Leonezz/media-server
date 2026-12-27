@@ -66,6 +66,7 @@ pub(in crate::moqt_engine) struct LiveObject {
     pub delivery: ObjectDelivery,
     pub priority: Option<PublisherPriority>,
     pub received_at: Instant,
+    pub header_received_at: Instant,
     pub status: ObjectStatus,
     pub properties: Vec<LocProperty>,
     pub raw_properties: Bytes,
@@ -194,7 +195,9 @@ impl MoqtSessionEngine {
                             raw_properties: object.raw_properties.clone(),
                             payload: object.payload.clone(),
                         },
+                        stream_id: stream.as_ref().map(|(id, _)| *id),
                         received_at: object.received_at,
+                        header_received_at: object.header_received_at,
                     },
                 });
                 continue;

@@ -18,6 +18,7 @@ use moq_formats::{
         params::GroupOrder,
     },
 };
+use moq_quinn_proto::StreamId;
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{ByteWriter, WireEncode};
 
@@ -81,10 +82,18 @@ impl fmt::Debug for ForwardedObject {
 pub enum ObjectEvent {
     Live {
         object: ForwardedObject,
+        /// A source stream is scoped to its session. Datagrams have no stream.
+        stream_id: Option<StreamId>,
+        /// First byte of this record, used for cache retention.
         received_at: Instant,
+        /// Last header byte, the origin of OBJECT_DELIVERY_TIMEOUT (§5.2).
+        header_received_at: Instant,
     },
     /// FIN and RESET must not be inferred from the next group to arrive.
     SubgroupEnded {
+        stream_id: StreamId,
+        /// Upstream FIN or RESET, even when binding the alias took longer.
+        received_at: Instant,
         group: GroupId,
         subgroup: SubgroupId,
         last: ObjectId,
@@ -104,6 +113,8 @@ impl fmt::Debug for ObjectEvent {
         match self {
             Self::Live { object, .. } => object.fmt(f),
             Self::SubgroupEnded {
+                stream_id,
+                received_at: _,
                 group,
                 subgroup,
                 last,
@@ -111,6 +122,7 @@ impl fmt::Debug for ObjectEvent {
                 reset,
             } => f
                 .debug_struct("SubgroupEnded")
+                .field("stream_id", stream_id)
                 .field("group", group)
                 .field("subgroup", subgroup)
                 .field("last", last)
@@ -133,6 +145,7 @@ impl MoqtSessionEngine {
         object: &ForwardedObject,
         subscriber: SubscriberPriority,
         order: GroupOrder,
+        expires_at: Option<Instant>,
     ) -> MoqProtoResult<bool> {
         if self.closed || !self.active_egress_alias(track_alias) {
             return Ok(false);
@@ -149,6 +162,9 @@ impl MoqtSessionEngine {
             let ObjectDelivery::Datagram { end_of_group } = object.delivery else {
                 unreachable!()
             };
+            if expires_at.is_some_and(|end| end <= self.now) {
+                return Ok(false);
+            }
             ObjectDatagram {
                 track_alias,
                 group_id: location.group,
@@ -162,6 +178,7 @@ impl MoqtSessionEngine {
             .encode_opaque(&mut writer, &object.raw_properties)?;
             self.pending_actions
                 .push(MoqtTransportAction::SendDatagram {
+                    expires_at,
                     track_alias,
                     location,
                     bytes: buf.freeze(),
@@ -174,6 +191,10 @@ impl MoqtSessionEngine {
             subgroup_id: id,
         };
         if self.stopped_subgroups.contains(&key) {
+            return Ok(false);
+        }
+        if expires_at.is_some_and(|end| end <= self.now) {
+            self.interrupt_forwarding(key, StreamResetErrorCode::DeliveryTimeout);
             return Ok(false);
         }
         let source = SubgroupSource::Forwarded {
@@ -215,13 +236,26 @@ impl MoqtSessionEngine {
             payload: object.payload.clone(),
         }
         .encode_opaque(&mut writer, true, &object.raw_properties)?;
-        if previous.is_some() {
-            self.append_subgroup(key, location.object, buf.freeze())
+        let bytes = buf.len();
+        let queued = if previous.is_some() {
+            self.append_subgroup(key, location.object, buf.freeze())?
         } else {
             let priority =
                 object_priority(subscriber, object.publisher_priority, order, location.group);
-            self.open_subgroup(key, source, priority, location.object, buf.freeze(), false)
+            self.open_subgroup(key, source, priority, location.object, buf.freeze(), false)?
+        };
+        if queued
+            && !self
+                .outbound_subgroups
+                .get_mut(&key)
+                .expect("queued subgroup")
+                .deadlines
+                .queue(bytes, expires_at)
+        {
+            self.interrupt_forwarding(key, StreamResetErrorCode::ExcessiveLoad);
+            return Ok(false);
         }
+        Ok(queued)
     }
 
     /// Cancel an accepted inbound PUBLISH or a local upstream request. Retire

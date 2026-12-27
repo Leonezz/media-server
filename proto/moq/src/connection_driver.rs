@@ -501,6 +501,7 @@ impl QuicMoqConnectionDriver {
             return;
         }
         self.conn.handle_timeout(now);
+        self.expire_subgroup_acks(now);
         if let Some(moqt) = &mut self.moqt {
             moqt.handle_timeout(now);
         }
@@ -590,6 +591,9 @@ impl QuicMoqConnectionDriver {
             }
         }
 
+        // A FIN acknowledgement in this event batch wins over a timer
+        // with the same timestamp. A pending expiry cannot revive a stream.
+        self.expire_subgroup_acks(now);
         self.poll_resets(now);
 
         // 2. A stream can be readable before TLS reports Connected. Leave
@@ -650,6 +654,7 @@ impl QuicMoqConnectionDriver {
         let moqt = self.moqt.as_ref().and_then(MoqtSessionEngine::next_timeout);
         quic.into_iter()
             .chain(moqt)
+            .chain(self.delivery.subgroups.next_timeout())
             .chain(self.setup_deadline)
             .chain(self.reads.resume_at)
             .min()
@@ -1099,6 +1104,7 @@ impl QuicMoqConnectionDriver {
                         track_alias,
                         location,
                         bytes,
+                        ..
                     } => {
                         // A terminal read may have queued a close behind this object.
                         if self.close_reason.is_some()

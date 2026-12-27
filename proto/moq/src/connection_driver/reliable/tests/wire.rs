@@ -248,3 +248,132 @@ fn responding_on_a_peer_initiated_bidi_does_not_repeat_the_wt_header() {
     let code = wt_stream_error_to_h3(StreamResetErrorCode::Cancelled.to_code() as u32);
     expect_reset(now, server, client, id, &[], code, 0);
 }
+
+#[test]
+fn delivery_timeout_resets_blocked_data_and_unacknowledged_fin_on_both_underlays() {
+    use crate::moqt_engine::{ForwardedObject, ObjectDelivery};
+    use moq_formats::transport::data_streams::ObjectStatus;
+
+    for alpn in [ALPN_H3, ALPN_MOQT] {
+        for credit in [2, 64 * 1024] {
+            let (mut now, mut client, mut server) = pair(alpn, credit);
+            let track =
+                FullTrackName::new(TrackNamespace::from_yams_stream("live", "camera"), "video");
+            let request = client
+                .driver()
+                .moqt_mut()
+                .unwrap()
+                .send_subscribe(
+                    track.clone(),
+                    Default::default(),
+                    None,
+                    LocationFilter::None,
+                    vec![],
+                )
+                .unwrap();
+            let mut alias = None;
+            for _ in 0..2000 {
+                now += Duration::from_millis(1);
+                if client
+                    .events(now)
+                    .iter()
+                    .any(|event| matches!(event, MoqtSessionEvent::ServerSubscribeAccepted { .. }))
+                {
+                    break;
+                }
+                client.send(now, &mut server);
+                for event in server.events(now) {
+                    if let MoqtSessionEvent::SubscribeRequested { .. } = event {
+                        alias = Some(
+                            server
+                                .driver()
+                                .moqt_mut()
+                                .unwrap()
+                                .accept_subscribe(request, &track, None, vec![])
+                                .unwrap(),
+                        );
+                    }
+                }
+                server.send(now, &mut client);
+            }
+            let key = OutboundSubgroupKey {
+                track_alias: alias.unwrap(),
+                group_id: GroupId(2),
+                subgroup_id: SubgroupId(11),
+            };
+            let header = SubgroupHeader {
+                track_alias: key.track_alias,
+                group_id: key.group_id,
+                subgroup_id_mode: SubgroupIdMode::Explicit(key.subgroup_id),
+                publisher_priority: Some(PublisherPriority(9)),
+                has_properties: true,
+                end_of_group_on_fin: false,
+                first_object: true,
+            }
+            .encode_to_bytes()
+            .unwrap();
+            let (prefix, code) = wt_or_raw(alpn, &header, StreamResetErrorCode::DeliveryTimeout);
+            let object = ForwardedObject {
+                location: Location {
+                    group: key.group_id,
+                    object: ObjectId(0),
+                },
+                delivery: ObjectDelivery::Subgroup {
+                    id: key.subgroup_id,
+                    first_object: true,
+                    end_of_group_on_fin: false,
+                },
+                publisher_priority: PublisherPriority(9),
+                status: ObjectStatus::Normal,
+                raw_properties: Bytes::new(),
+                payload: Bytes::from_static(&[0xab; 2048]),
+            };
+            let cutoff = now + Duration::from_millis(10);
+            let engine = server.driver().moqt_mut().unwrap();
+            assert!(
+                engine
+                    .forward_object(
+                        key.track_alias,
+                        &object,
+                        Default::default(),
+                        GroupOrder::Ascending,
+                        (credit == 2).then_some(cutoff)
+                    )
+                    .unwrap()
+            );
+            if credit > 2 {
+                engine.finish_subgroup_stream(key, Some(cutoff));
+            }
+            server.events(now);
+            let drv = server.driver();
+            let id = *drv
+                .reliable
+                .prefixes
+                .keys()
+                .find(|&&id| drv.delivery.subgroups.contains(id))
+                .unwrap();
+            let accepted = drv.stream_progress().stream_bytes_written as usize;
+            if credit == 2 {
+                assert_eq!(accepted, 2);
+                assert_eq!(drv.moqt().unwrap().next_timeout(), Some(cutoff));
+            } else {
+                assert!(accepted > object.payload.len());
+                assert!(!drv.send_buffers.contains_key(&id));
+                assert_eq!(drv.delivery.subgroups.next_timeout(), Some(cutoff));
+            }
+            // No packet has left the driver: the peer cannot have ACKed
+            // the accepted FIN. Timeout must preserve just the header.
+            drv.handle_timeout(cutoff);
+            assert_eq!(drv.delivery.subgroups.next_timeout(), None);
+            expect_reset(
+                cutoff,
+                server,
+                client,
+                id,
+                &prefix,
+                code,
+                accepted.max(prefix.len()),
+            );
+        }
+    }
+}

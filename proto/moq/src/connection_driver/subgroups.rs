@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use moq_formats::transport::error_codes::StreamResetErrorCode;
@@ -53,6 +54,8 @@ impl Drop for RetainedBytes {
 
 struct Subgroup {
     key: OutboundSubgroupKey,
+    // Handed off by the engine only once QUIC accepted our FIN.
+    commit_by: Option<Instant>,
     // Servers wait for final delivery but do not use the client's idle timer.
     released: Option<Arc<AtomicU64>>,
 }
@@ -78,9 +81,31 @@ impl SubgroupWrites {
             id,
             Subgroup {
                 key,
+                commit_by: None,
                 released: (id.initiator() == Side::Client).then(Arc::default),
             },
         );
+    }
+
+    pub(super) fn contains(&self, id: StreamId) -> bool {
+        self.active.contains_key(&id)
+    }
+
+    pub(super) fn commit_by(&mut self, id: StreamId, deadline: Instant) {
+        if let Some(stream) = self.active.get_mut(&id) {
+            stream.commit_by = Some(deadline);
+        }
+    }
+
+    pub(super) fn next_timeout(&self) -> Option<Instant> {
+        self.active.values().filter_map(|s| s.commit_by).min()
+    }
+
+    pub(super) fn expired(&self, now: Instant) -> Vec<StreamId> {
+        self.active
+            .iter()
+            .filter_map(|(&id, s)| s.commit_by.is_some_and(|at| at <= now).then_some(id))
+            .collect()
     }
 
     pub(super) fn pending(&self) -> bool {
