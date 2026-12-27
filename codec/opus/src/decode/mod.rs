@@ -11,9 +11,12 @@ mod tests;
 pub use celt::{CeltBand, CeltPartition, CeltPostFilter, CeltTrace};
 pub use frame::{Entropy, FrameEvidence, Transition, TransitionPosition};
 pub use playout::{
-    Concealment, GapSource, LostDuration, PlayoutDecoder, PlayoutGap, PlayoutPacket,
+    Concealment, GapFill, GapSource, LostDuration, PlayoutDecoder, PlayoutGap, PlayoutPacket,
+    PlayoutPair,
 };
-pub use silk::{SilkFrameTrace, SilkSignal, SilkSubframeTrace, SilkTrace};
+pub use silk::{
+    LbrrChannels, LbrrInterval, SilkFrameTrace, SilkSignal, SilkSubframeTrace, SilkTrace,
+};
 
 use std::ops::Range;
 
@@ -200,7 +203,7 @@ impl Decoder {
         mode: DecodeMode,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<DecodedPacket, DecodeError> {
-        let (streams, packet) = self.prepare(bytes, mode, cancelled)?;
+        let (streams, packet) = self.prepare(bytes, PacketMode::Regular(mode), cancelled)?;
         let packet = packet.mix(self, cancelled)?;
         check(cancelled)?;
         self.streams = streams;
@@ -213,7 +216,7 @@ impl Decoder {
     fn prepare(
         &self,
         bytes: Bytes,
-        mode: DecodeMode,
+        mode: PacketMode,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<(Vec<Stream>, ElementaryPacket), DecodeError> {
         check(cancelled)?;
@@ -242,9 +245,9 @@ impl Decoder {
             Context {
                 decoder: self,
                 candidates: &mut self.streams.clone(),
-                mode: DecodeMode::Analysis {
+                mode: PacketMode::Regular(DecodeMode::Analysis {
                     frames_per_stream: usize::MAX,
-                },
+                }),
                 cancelled: &mut || false,
             },
             options,
@@ -268,7 +271,7 @@ impl Decoder {
             Context {
                 decoder: self,
                 candidates: &mut self.streams.clone(),
-                mode: DecodeMode::History,
+                mode: PacketMode::Regular(DecodeMode::History),
                 cancelled,
             },
             options,
@@ -401,16 +404,41 @@ fn check(cancelled: &mut dyn FnMut() -> bool) -> Result<(), DecodeError> {
     }
 }
 
+// Only the listening decoder can supply a verified preceding loss. The
+// ordinary decode and inspection APIs cannot request synthetic or LBRR PCM.
+#[derive(Clone, Copy)]
+enum PacketMode {
+    Regular(DecodeMode),
+    AfterLoss(LostDuration),
+}
+
+#[derive(Clone, Copy)]
+enum FrameMode {
+    Pcm,
+    Evidence,
+    AfterLoss(LostDuration),
+}
+
 struct Context<'a> {
     decoder: &'a Decoder,
     candidates: &'a mut [Stream],
-    mode: DecodeMode,
+    mode: PacketMode,
     cancelled: &'a mut dyn FnMut() -> bool,
+}
+
+// The carrier location belongs to the packet reader. SILK provides
+// the protected intervals without assuming how frames were packed.
+struct Recovered {
+    stream: usize,
+    toc_offset: usize,
+    bytes: Range<usize>,
+    audio: silk::RedundantAudio,
 }
 
 // Physical gaps are attached to these unmixed stream signals. Optional
 // playout can repair one stream without replacing any of the others.
 struct ElementaryPacket {
+    recovered: Vec<Recovered>,
     blocks: Vec<Vec<f32>>,
     duration: usize,
     frames: Vec<FrameEvidence>,
@@ -454,6 +482,11 @@ impl WireInspectWith<Context<'_>> for ElementaryPacket {
             mode,
             cancelled,
         } = context;
+        let (mode, lost) = match mode {
+            PacketMode::Regular(mode) => (mode, None),
+            PacketMode::AfterLoss(duration) => (DecodeMode::Pcm, Some(duration)),
+        };
+        let mut recovered = Vec::new();
         let render = !matches!(mode, DecodeMode::History);
         let mut omitted_frames = 0;
         let start = cursor.remaining();
@@ -471,6 +504,20 @@ impl WireInspectWith<Context<'_>> for ElementaryPacket {
                 let mut last_range = 0;
                 let mut written = 0;
                 let channels = decoder.stream_width(stream);
+                // Unrouted streams must still pass the full packet grammar.
+                // Their lost signals need no synthesis or recovery buffer.
+                let mut audible = None;
+                let mut routed = || {
+                    *audible.get_or_insert_with(|| {
+                        decoder.stream_outputs(stream, None).next().is_some()
+                    })
+                };
+                let loss = if lost.is_some() && !routed() {
+                    candidates[stream] = Stream::default();
+                    None
+                } else {
+                    lost
+                };
                 let summary = walk_packet::<_, DecodeError>(c, delimited, |c, toc, index, len| {
                     check(cancelled)?;
                     let evidence = matches!(mode,DecodeMode::Analysis{frames_per_stream} if index<frames_per_stream);
@@ -479,12 +526,19 @@ impl WireInspectWith<Context<'_>> for ElementaryPacket {
                         .then_some(index as u32);
                     let (bytes, mut trace) =
                         c.take_partition(OpusPacket::F.frames, frame_index, len)?;
+                    // Redundancy in later frames covers audio inside this
+                    // packet, not the missing interval before the packet.
+                    let request = match (index, loss) {
+                        (0, Some(duration)) => FrameMode::AfterLoss(duration),
+                        _ if evidence => FrameMode::Evidence,
+                        _ => FrameMode::Pcm,
+                    };
                     let result = candidates[stream].decode(
                         &bytes,
                         toc.config,
                         usize::from(toc.channels().get()),
                         channels,
-                        evidence,
+                        request,
                         C::TRACING.then_some(&mut trace),
                     );
                     c.finish_partition(trace);
@@ -504,10 +558,7 @@ impl WireInspectWith<Context<'_>> for ElementaryPacket {
                                 toc_offset,
                                 bytes: at..at + len,
                                 samples: first..end,
-                                affects_output: decoder
-                                    .stream_outputs(stream, None)
-                                    .next()
-                                    .is_some(),
+                                affects_output: routed(),
                             });
                             written = end;
                             if render {
@@ -523,6 +574,14 @@ impl WireInspectWith<Context<'_>> for ElementaryPacket {
                             });
                         }
                     };
+                    if let Some(audio) = frame.recovered {
+                        recovered.push(Recovered {
+                            stream,
+                            toc_offset,
+                            bytes: at..at + len,
+                            audio,
+                        });
+                    }
                     last_range = frame.final_range;
                     written += frame.pcm.len() / channels;
                     if render {
@@ -561,6 +620,7 @@ impl WireInspectWith<Context<'_>> for ElementaryPacket {
             },
         )?;
         Ok(Self {
+            recovered,
             blocks,
             duration: duration as usize,
             frames,

@@ -502,8 +502,8 @@ impl AudioPlayout for OpusPlayout {
                         source,
                         outputs,
                         stream: gap.stream,
+                        synthesized: gap.concealment().map(|prefix| prefix.samples.clone()),
                         samples: gap.samples,
-                        synthesized: gap.concealment.map(|prefix| prefix.samples),
                     });
                 }
                 Ok(PlayoutChunk {

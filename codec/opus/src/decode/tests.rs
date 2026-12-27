@@ -94,7 +94,7 @@ fn playout_requires_a_trusted_duration_and_never_substitutes_malformed_input() {
                 stream: 0,
                 samples: 0..n as usize,
                 source: GapSource::LostPacket,
-                concealment: None
+                fill: GapFill::Unavailable
             }]
         );
     }
@@ -114,7 +114,7 @@ fn playout_requires_a_trusted_duration_and_never_substitutes_malformed_input() {
     let gap = decoder
         .lost(480.try_into().unwrap(), &mut || false)
         .unwrap();
-    assert!(gap.gaps[0].concealment.is_some());
+    assert!(gap.gaps[0].concealment().is_some());
     assert!(gap.samples.iter().any(|&v| v != 0.));
     let reset = decoder.decode(input, &mut || false).unwrap();
     assert_eq!(reset.samples, first.samples);
@@ -131,14 +131,14 @@ fn playout_requires_a_trusted_duration_and_never_substitutes_malformed_input() {
                 index: 0,
                 byte_offset: 1
             },
-            concealment: None,
+            fill: GapFill::Unavailable,
         }]
     );
     assert_eq!(short.samples, [0.; 480]);
     let empty = decoder
         .decode(Bytes::from_static(&[0]), &mut || false)
         .unwrap();
-    assert!(empty.gaps[0].concealment.is_none());
+    assert!(empty.gaps[0].concealment().is_none());
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn an_empty_middle_frame_keeps_both_real_neighbors_and_the_inspection_unchanged(
         }
     );
     assert_eq!(gap.samples, 480..960);
-    assert_eq!(gap.concealment.as_ref().unwrap().samples.start, 480);
+    assert_eq!(gap.concealment().unwrap().samples.start, 480);
     assert_eq!(output.samples.len(), 1440);
     assert_eq!(output.samples[..480], measured.samples[..480]);
     assert_eq!(output.samples[960..], measured.samples[960..]);
@@ -195,7 +195,7 @@ fn explicit_loss_and_framed_absence_share_one_budget_until_real_audio_resumes() 
         assert_eq!(start.samples_48k(), budget - 120);
         let lost = decoder.lost(start, &mut || false).unwrap();
         assert_eq!(
-            lost.gaps[0].concealment.as_ref().unwrap().samples.len(),
+            lost.gaps[0].concealment().unwrap().samples.len(),
             start.samples_48k() as usize
         );
         // Two adjacent empty SILK frames. Only the first 2.5 ms can still be filled.
@@ -203,12 +203,12 @@ fn explicit_loss_and_framed_absence_share_one_budget_until_real_audio_resumes() 
             .decode(Bytes::from_static(&[1]), &mut || false)
             .unwrap();
         assert_eq!(empty.gaps.len(), 2);
-        assert_eq!(empty.gaps[0].concealment.as_ref().unwrap().samples, 0..120);
+        assert_eq!(empty.gaps[0].concealment().unwrap().samples, 0..120);
         assert_eq!(empty.gaps[1].samples, 480..960);
-        assert!(empty.gaps[1].concealment.is_none());
+        assert!(empty.gaps[1].concealment().is_none());
         assert!(empty.samples[120..].iter().all(|&x| x == 0.));
         let after = decoder.lost(start, &mut || false).unwrap();
-        assert!(after.gaps[0].concealment.is_none());
+        assert!(after.gaps[0].concealment().is_none());
         assert!(after.samples.iter().all(|&x| x == 0.));
         let fresh = decoder.decode(input.clone(), &mut || false).unwrap();
         assert_eq!(
@@ -216,7 +216,7 @@ fn explicit_loss_and_framed_absence_share_one_budget_until_real_audio_resumes() 
             mono().decode_pcm(input.clone()).unwrap().samples
         );
         let renewed = decoder.lost(start, &mut || false).unwrap();
-        assert!(renewed.gaps[0].concealment.is_some());
+        assert!(renewed.gaps[0].concealment().is_some());
     }
 }
 
@@ -229,7 +229,7 @@ fn a_short_frame_breaks_the_burst_until_the_next_coded_signal() {
     let mixed = decoder
         .decode(Bytes::from_static(&[3, 0x83, 0, 1, 0xab]), &mut || false)
         .unwrap();
-    assert!(mixed.gaps[0].concealment.is_some());
+    assert!(mixed.gaps[0].concealment().is_some());
     assert_eq!(
         mixed.gaps[1].source,
         GapSource::ShortFrame {
@@ -238,16 +238,13 @@ fn a_short_frame_breaks_the_burst_until_the_next_coded_signal() {
             byte_offset: 4
         }
     );
-    assert!(mixed.gaps[1..].iter().all(|g| g.concealment.is_none()));
+    assert!(mixed.gaps[1..].iter().all(|g| g.concealment().is_none()));
     let mut bytes = vec![3, 0x83, 1, (NARROW.len() - 1) as u8, 0xab];
     bytes.extend_from_slice(&NARROW[1..]);
     let mixed = decoder.decode(bytes.into(), &mut || false).unwrap();
     assert_eq!(mixed.gaps.len(), 2);
-    assert!(mixed.gaps[0].concealment.is_none());
-    assert_eq!(
-        mixed.gaps[1].concealment.as_ref().unwrap().samples.start,
-        960
-    );
+    assert!(mixed.gaps[0].concealment().is_none());
+    assert_eq!(mixed.gaps[1].concealment().unwrap().samples.start, 960);
 }
 
 #[test]
@@ -458,7 +455,7 @@ fn concealed_components_are_projected_once_and_healthy_channels_do_not_change() 
                     index: 0
                 }
             );
-            assert_eq!(gap.concealment, second.gaps[0].concealment);
+            assert_eq!(gap.fill, second.gaps[0].fill);
             assert_ne!(full.samples, measured.samples);
             for (i, row) in full.samples.as_chunks::<4>().0.iter().enumerate() {
                 let a = first[i];
@@ -566,15 +563,15 @@ fn a_rejected_second_stream_cannot_seed_concealment_and_a_new_layout_starts_cold
     let duration = LostDuration::try_from(480).unwrap();
     let absent = decoder.lost(duration, &mut || false).unwrap();
     assert_eq!(absent.gaps.len(), 1);
-    assert!(absent.gaps[0].concealment.is_none());
+    assert!(absent.gaps[0].concealment().is_none());
     decoder.decode(pair(NARROW), &mut || false).unwrap();
     let warm = decoder.lost(duration, &mut || false).unwrap();
     assert_eq!(warm.gaps.len(), 1);
-    assert!(warm.gaps[0].concealment.is_some());
+    assert!(warm.gaps[0].concealment().is_some());
     let mut stereo = PlayoutDecoder::new(&OpusHead::stereo_48k(0)).unwrap();
     let empty = stereo.lost(duration, &mut || false).unwrap();
     assert_eq!(empty.samples, [0.; 960]);
-    assert!(empty.gaps[0].concealment.is_none());
+    assert!(empty.gaps[0].concealment().is_none());
     stereo
         .decode(Bytes::from_static(NARROW), &mut || false)
         .unwrap();

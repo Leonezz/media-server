@@ -1,5 +1,5 @@
 //! Optional listening-only concealment (RFC 6716 §4.4, RFC 7845 §4.1).
-//! The codec predictors always follow the real packet stream. Waveform
+//! Only complete SILK redundancy may advance a lost predictor. Waveform
 //! substitution runs on separate per-stream signals before channel mapping
 //! and gain, and is never fed back into a predictor or an inspection.
 
@@ -7,7 +7,10 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
-use super::{DecodeError, DecodeMode, Decoder, MissingFrame, OpusHead, Stream, check};
+use super::{
+    DecodeError, DecodeMode, Decoder, ElementaryPacket, LbrrInterval, MissingFrame, OpusHead,
+    PacketMode, Recovered, Stream, check,
+};
 use crate::{OPUS_SAMPLE_RATE_HZ, packet::MAX_OPUS_PACKET_SAMPLES_48K, toc::OpusFrameDuration};
 
 const QUANTUM: usize = OpusFrameDuration::Ms2_5.samples_48k() as usize;
@@ -66,12 +69,28 @@ pub struct Concealment {
     pub period: usize,
 }
 
+/// What the device can use for one routed gap. A waveform may cover a
+/// prefix only. LBRR is reported only for a full protected interval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GapFill {
+    Unavailable,
+    Waveform(Concealment),
+    /// Byte offsets within the following access unit. The range is the
+    /// complete carrier frame, not an independently decodable LBRR slice.
+    Lbrr {
+        toc_offset: usize,
+        bytes: Range<usize>,
+        /// One to three consecutive intervals, covering the whole gap.
+        intervals: Vec<LbrrInterval>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlayoutGap {
     pub stream: usize,
     pub samples: Range<usize>,
     pub source: GapSource,
-    pub concealment: Option<Concealment>,
+    pub fill: GapFill,
 }
 
 /// Interleaved, gain-adjusted 48 kHz output for listening only. A gap
@@ -79,6 +98,13 @@ pub struct PlayoutGap {
 pub struct PlayoutPacket {
     pub samples: Vec<f32>,
     pub gaps: Vec<PlayoutGap>,
+}
+
+/// Consecutive packets in time order. The missing packet always retains
+/// the source and fill for every affected signal.
+pub struct PlayoutPair {
+    pub lost: PlayoutPacket,
+    pub following: PlayoutPacket,
 }
 
 /// Owns one uninterrupted configuration and run. Create a fresh player
@@ -109,60 +135,120 @@ impl PlayoutDecoder {
         bytes: Bytes,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PlayoutPacket, DecodeError> {
-        let (streams, packet) = self.decoder.prepare(bytes, DecodeMode::Pcm, cancelled)?;
-        let gaps = packet
-            .missing
-            .into_iter()
-            .filter(|m| m.affects_output)
-            .map(PlayoutGap::from_missing)
-            .collect();
-        self.finish(streams, packet.blocks, packet.duration, gaps, cancelled)
+        let (streams, packet) =
+            self.decoder
+                .prepare(bytes, PacketMode::Regular(DecodeMode::Pcm), cancelled)?;
+        self.finish(streams, packet, self.history.clone(), cancelled)
     }
 
-    /// Advance by exactly one known missing packet. Never extrapolate from
-    /// the duration of the preceding packet or a rounded presentation time.
+    /// Advance by exactly one known missing packet without waiting for
+    /// another access unit. Do not derive the duration from rounded PTS.
     pub fn lost(
         &mut self,
         duration: LostDuration,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PlayoutPacket, DecodeError> {
         check(cancelled)?;
+        let mut history = self.history.clone();
+        let packet = self.render_loss(duration, &mut history, Vec::new(), cancelled)?;
+        check(cancelled)?;
+        self.decoder.streams.fill_with(Stream::default);
+        self.history = history;
+        Ok(packet)
+    }
+
+    /// The immediate successor is already available. Decode both instants
+    /// together. Commit neither on error or cancellation. Streams without
+    /// exact, complete SILK coverage take the same fallback as lost() followed
+    /// by decode(). The caller must not submit the successor twice.
+    pub fn decode_after_loss(
+        &mut self,
+        duration: LostDuration,
+        following: Bytes,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<PlayoutPair, DecodeError> {
+        let (streams, mut packet) =
+            self.decoder
+                .prepare(following, PacketMode::AfterLoss(duration), cancelled)?;
+        let mut history = self.history.clone();
+        let lost = self.render_loss(
+            duration,
+            &mut history,
+            std::mem::take(&mut packet.recovered),
+            cancelled,
+        )?;
+        let following = self.finish(streams, packet, history, cancelled)?;
+        Ok(PlayoutPair { lost, following })
+    }
+
+    fn render_loss(
+        &self,
+        duration: LostDuration,
+        history: &mut [History],
+        recovered: Vec<Recovered>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<PlayoutPacket, DecodeError> {
         let n = duration.samples_48k() as usize;
-        let mut blocks = Vec::with_capacity(self.history.len());
+        let mut blocks = Vec::with_capacity(history.len());
         let mut gaps = Vec::new();
-        for (stream, state) in self.history.iter().enumerate() {
+        let mut protected = recovered.into_iter().peekable();
+        for (stream, state) in history.iter_mut().enumerate() {
             check(cancelled)?;
+            let signal = protected.next_if(|entry| entry.stream == stream);
             if state.audible.is_empty() {
                 // Keep column indices stable without materializing unused silence.
                 blocks.push(Vec::new());
                 continue;
             }
-            blocks.push(vec![0.; n * self.decoder.stream_width(stream)]);
+            let width = self.decoder.stream_width(stream);
+            let fill = if let Some(signal) = signal {
+                if signal.audio.samples.len() != n * width {
+                    return Err(DecodeError::Invalid("inconsistent LBRR duration"));
+                }
+                blocks.push(signal.audio.samples);
+                // A redundant signal may advance SILK, but is never used
+                // as fresh source audio by the waveform predictor.
+                state.clear();
+                GapFill::Lbrr {
+                    toc_offset: signal.toc_offset,
+                    bytes: signal.bytes,
+                    intervals: signal.audio.intervals,
+                }
+            } else {
+                let mut block = vec![0.; n * width];
+                let fill = state.fill(&mut block, width, 0);
+                blocks.push(block);
+                fill
+            };
             gaps.push(PlayoutGap {
                 stream,
                 samples: 0..n,
                 source: GapSource::LostPacket,
-                concealment: None,
+                fill,
             });
         }
-        self.finish(
-            vec![Stream::default(); self.history.len()],
-            blocks,
-            n,
-            gaps,
-            cancelled,
-        )
+        let samples = self.decoder.render(blocks, n, cancelled)?;
+        Ok(PlayoutPacket { samples, gaps })
     }
 
     fn finish(
         &mut self,
         streams: Vec<Stream>,
-        mut blocks: Vec<Vec<f32>>,
-        duration: usize,
-        mut gaps: Vec<PlayoutGap>,
+        packet: ElementaryPacket,
+        mut history: Vec<History>,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<PlayoutPacket, DecodeError> {
-        let mut history = self.history.clone();
+        let ElementaryPacket {
+            mut blocks,
+            duration,
+            missing,
+            ..
+        } = packet;
+        let mut gaps: Vec<_> = missing
+            .into_iter()
+            .filter(|m| m.affects_output)
+            .map(PlayoutGap::from_missing)
+            .collect();
         // The shared packet reader visits streams in order, then frames
         // in time order. All bounds have been checked against the TOCs.
         let mut pending = gaps.iter_mut().peekable();
@@ -179,10 +265,9 @@ impl PlayoutDecoder {
                 state.record(&block[start..end], width);
                 start = gap.samples.end * width;
                 if matches!(gap.source, GapSource::ShortFrame { .. }) {
-                    state.real.clear();
-                    state.repeat = None;
+                    state.clear();
                 } else {
-                    gap.concealment = state.fill(&mut block[end..start], width, gap.samples.start);
+                    gap.fill = state.fill(&mut block[end..start], width, gap.samples.start);
                 }
             }
             state.record(&block[start..], width);
@@ -196,6 +281,14 @@ impl PlayoutDecoder {
 }
 
 impl PlayoutGap {
+    /// Only the inferred waveform counts as synthesized audio.
+    pub fn concealment(&self) -> Option<&Concealment> {
+        match &self.fill {
+            GapFill::Waveform(prefix) => Some(prefix),
+            _ => None,
+        }
+    }
+
     fn from_missing(frame: MissingFrame) -> Self {
         let MissingFrame {
             stream,
@@ -218,7 +311,7 @@ impl PlayoutGap {
             stream,
             samples,
             source,
-            concealment: None,
+            fill: GapFill::Unavailable,
         }
     }
 }
@@ -254,6 +347,11 @@ impl History {
         }
     }
 
+    fn clear(&mut self) {
+        self.real.clear();
+        self.repeat = None;
+    }
+
     fn record(&mut self, real: &[f32], width: usize) {
         if real.is_empty() {
             return;
@@ -268,7 +366,12 @@ impl History {
         self.real.extend_from_slice(recent);
     }
 
-    fn fill(&mut self, out: &mut [f32], width: usize, start: usize) -> Option<Concealment> {
+    fn fill(&mut self, out: &mut [f32], width: usize, start: usize) -> GapFill {
+        self.conceal(out, width, start)
+            .map_or(GapFill::Unavailable, GapFill::Waveform)
+    }
+
+    fn conceal(&mut self, out: &mut [f32], width: usize, start: usize) -> Option<Concealment> {
         if self.real.is_empty() {
             return None;
         }
@@ -376,7 +479,7 @@ mod tests {
         assert_eq!(whole.real.len(), HISTORY * 2);
         let mut pieces = whole.clone();
         let mut out = vec![0.; MAX_CONCEALMENT * 4];
-        let prefix = whole.fill(&mut out, 2, QUANTUM).unwrap();
+        let prefix = whole.conceal(&mut out, 2, QUANTUM).unwrap();
         assert_eq!(prefix.samples, QUANTUM..QUANTUM + MAX_CONCEALMENT);
         assert_eq!(prefix.period, PERIOD);
         for (i, row) in out.as_chunks::<2>().0.iter().enumerate() {
@@ -385,7 +488,7 @@ mod tests {
         }
         for (i, expected) in out.as_chunks::<{ 2 * QUANTUM }>().0.iter().enumerate() {
             let mut block = [0.; 2 * QUANTUM];
-            let patch = pieces.fill(&mut block, 2, 0);
+            let patch = pieces.conceal(&mut block, 2, 0);
             assert_eq!(patch.is_some(), i * QUANTUM < MAX_CONCEALMENT);
             assert_eq!(block.as_slice(), expected);
         }
@@ -425,7 +528,7 @@ mod tests {
             let lost = decoder
                 .lost(LostDuration::try_from(960).unwrap(), &mut || false)
                 .unwrap();
-            let repaired = lost.gaps[0].concealment.as_ref().unwrap();
+            let repaired = lost.gaps[0].concealment().unwrap();
             assert_eq!(repaired.period, 160);
             assert_eq!(repaired.samples, 0..960);
             assert!(
@@ -445,15 +548,18 @@ mod tests {
         real[HISTORY - 1] = 0.6;
         history.record(&real, 1);
         let mut out = [0.; HISTORY];
-        assert_eq!(history.fill(&mut out, 1, 0).unwrap().samples, 0..SHORT_FADE);
+        assert_eq!(
+            history.conceal(&mut out, 1, 0).unwrap().samples,
+            0..SHORT_FADE
+        );
         assert_eq!(out[0], 0.6);
         assert!(out[1] < out[0] && out[1] > 0.);
         assert!(out[BRIDGE..].iter().all(|&v| v == 0.));
         history.record(&real[HISTORY - QUANTUM..], 1);
         let mut short = [0.; SHORT_FADE];
-        let fade = history.fill(&mut short, 1, 0).unwrap();
+        let fade = history.conceal(&mut short, 1, 0).unwrap();
         assert_eq!(fade.samples, 0..QUANTUM);
         assert!(short[BRIDGE..].iter().all(|&v| v == 0.));
-        assert!(history.fill(&mut out, 1, 0).is_none());
+        assert!(history.conceal(&mut out, 1, 0).is_none());
     }
 }
