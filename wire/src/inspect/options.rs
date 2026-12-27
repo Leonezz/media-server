@@ -37,7 +37,7 @@ impl TableWindow {
 /// Targeted window selection for a repeated table inside an inspected buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TableSelection {
-    /// Materialize `window` for the table whose first entry begins at `table_start_byte`.
+    /// Materialize `window` for the table whose first entry begins on the boundary of `table_start_byte`.
     WindowAt {
         table_start_byte: usize,
         window: TableWindow,
@@ -139,7 +139,9 @@ impl InspectOptions {
                 TableSelection::WindowAt {
                     table_start_byte,
                     window,
-                } if table_start_byte == start.byte as usize => return Some(clip(window)),
+                } if start.bit == 0 && table_start_byte == start.byte as usize => {
+                    return Some(clip(window));
+                }
                 TableSelection::WindowAtBit {
                     table_start,
                     window,

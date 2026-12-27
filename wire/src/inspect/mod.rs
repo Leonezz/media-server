@@ -1606,30 +1606,64 @@ mod tests {
     #[test]
     fn bit_table_lsb_windows_distinguish_two_starts_in_one_byte() {
         let raw = Bytes::from_static(&[0b11_10_01_00]);
-        let options = InspectOptions::default()
-            .with_table_inline_limit(0)
-            .with_table_selection(TableSelection::window_at_bit(
-                BitPos::new(0, 4),
-                TableWindow::new(2, 3),
-            ));
-        let mut c = InspectByteReader::new_root_with_options(DemoTable::SCHEMA.root, raw, options);
-        let result = c.lsb_fields::<1, _, _, WireCodecError, _>(SubScopeTest::F.bits, |b| {
-            let mut values = Vec::new();
-            for range in [0..2, 2..4] {
-                b.extend_table(DemoTable::F.entries, range, &mut values, |b, _| {
-                    b.u8_bits(DemoTableEntry::F.id, 2)
-                })?;
+        let byte = TableSelection::window_at(0, TableWindow::new(0, 1));
+        let bit = TableSelection::window_at_bit(BitPos::new(0, 4), TableWindow::new(2, 3));
+        for (options, visible) in [
+            (
+                InspectOptions::default()
+                    .with_table_inline_limit(0)
+                    .with_table_selection(bit),
+                [false, false, true, false],
+            ),
+            (
+                InspectOptions::default().with_table_selection(byte),
+                [true, false, true, true],
+            ),
+            (
+                InspectOptions::default()
+                    .with_table_selection(byte)
+                    .with_table_selection(bit),
+                [true, false, true, false],
+            ),
+        ] {
+            let mut c = InspectByteReader::new_root_with_options(
+                DemoTable::SCHEMA.root,
+                raw.clone(),
+                options,
+            );
+            let result = c.lsb_fields::<1, _, _, WireCodecError, _>(SubScopeTest::F.bits, |b| {
+                let mut values = Vec::new();
+                for range in [0..2, 2..4] {
+                    b.extend_table(DemoTable::F.entries, range, &mut values, |b, _| {
+                        b.u8_bits(DemoTableEntry::F.id, 2)
+                    })?;
+                }
+                Ok(values)
+            });
+            let (report, tail) = c.finish_prefix(result);
+            assert!(tail.is_empty());
+            assert_eq!(report.parsed.unwrap(), [0, 1, 2, 3]);
+            assert_eq!(
+                report.tree.omitted_entry_count(),
+                visible.iter().filter(|&&v| !v).count() as u64
+            );
+            for (i, expected) in visible.into_iter().enumerate() {
+                assert_eq!(
+                    report
+                        .tree
+                        .find_by_path(&format!("bits.entries[{i}].id"))
+                        .is_some(),
+                    expected
+                );
             }
-            Ok(values)
-        });
-        let (report, tail) = c.finish_prefix(result);
-        assert!(tail.is_empty());
-        assert_eq!(report.parsed.unwrap(), [0, 1, 2, 3]);
-        assert_eq!(report.tree.omitted_entry_count(), 3);
-        let n = report.tree.find_by_path("bits.entries[2].id").unwrap();
-        assert_eq!(n.span.bit_order, BitOrder::Lsb0);
-        assert_eq!((n.span.start.bit, n.span.end.bit), (4, 6));
-        assert_eq!(report.tree.omitted_ranges().len(), 2);
+            let n = report.tree.find_by_path("bits.entries[2].id").unwrap();
+            assert_eq!(n.span.bit_order, BitOrder::Lsb0);
+            assert_eq!((n.span.start.bit, n.span.end.bit), (4, 6));
+            assert_eq!(
+                report.tree.omitted_ranges().len(),
+                if visible[3] { 1 } else { 2 }
+            );
+        }
     }
 
     #[test]
