@@ -11,8 +11,9 @@ use std::{borrow::Cow, ops::Range};
 
 use wire_codec::{
     BitCursor, BitRead, BitSpan, ByteCursor, ByteReader, DEFAULT_MAX_WIRE_FRAME_LEN, FieldSpec,
-    InspectBitReader, InspectLabel, InspectReport, RbspBitCursor, SyntaxTree, SyntaxValue,
-    WireCodecError, WireCodecResult, WireSchema, inspect::OwnedRbspBitReader, inspect_rbsp,
+    InspectBitReader, InspectLabel, InspectReport, RbspBitCursor, RbspByteCursor, SyntaxTree,
+    SyntaxValue, WireCodecError, WireCodecResult, WireSchema, inspect::OwnedRbspBitReader,
+    inspect_rbsp,
 };
 
 /// ITU-T H.264 §7.3.1 and H.265 §7.3.1.1 share the first NAL header bit.

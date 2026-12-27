@@ -198,6 +198,23 @@ pub trait RbspBitCursor: BitCursor {
     }
 }
 
+/// An RBSP cursor that can delimit byte-aligned payloads in logical bytes.
+/// The same cursor and escape history are used within the region. On success
+/// or error the enclosing limit is restored, retaining exactly the bits read.
+/// A short source stays short so field reads can report the physical EOF.
+pub trait RbspByteCursor: RbspBitCursor {
+    /// Number of unread logical bits before the final one bit, or `None`
+    /// when no stop bit exists. This scans the visible region once, including
+    /// a partially consumed byte, without advancing or recording escapes.
+    fn rbsp_data_bits(&self) -> WireCodecResult<Option<u32>>;
+
+    fn with_rbsp_bytes<T, E: From<WireCodecError>>(
+        &mut self,
+        len: usize,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E>;
+}
+
 impl BitCursor for MsbBitReader<'_> {}
 impl BitCursor for LsbBitReader<'_> {}
 impl BitCursor for RbspBitReader<'_> {}

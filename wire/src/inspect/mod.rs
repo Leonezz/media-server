@@ -23,7 +23,7 @@ use bytes::Bytes;
 pub use arithmetic::{ArithmeticTrace, SymbolScope};
 pub use bit_cursor::{
     BitCursor, BitReadCursor, InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader,
-    OwnedRbspBitReader, RbspBitCursor, TracedBitSource, decode_rbsp, inspect_rbsp,
+    OwnedRbspBitReader, RbspBitCursor, RbspByteCursor, TracedBitSource, decode_rbsp, inspect_rbsp,
     inspect_rbsp_prefix,
 };
 pub use byte_cursor::{ByteCursor, InspectByteReader, LengthPrefix};
@@ -461,6 +461,74 @@ mod tests {
     #[wire_transient(field_a, doc = "First 16 bits of the RBSP.")]
     #[wire_transient(field_b, doc = "Following 24 bits of the RBSP.")]
     struct DemoRbspSchema;
+
+    #[test]
+    fn bounded_rbsp_bytes_restore_outer_limits_on_success_and_truncation() {
+        fn read(b: &mut impl RbspByteCursor) -> Result<u64, WireCodecError> {
+            let f = &DemoRbspSchema::F;
+            assert_eq!(b.bits(f.field_a, 16)?, 0);
+            b.with_rbsp_bytes(3, |b| {
+                assert_eq!(b.remaining_rbsp_bits()?, 24);
+                assert!(!b.more_rbsp_data());
+                assert!(b.has_rbsp_stop_bit());
+                assert_eq!(b.rbsp_data_bits()?, Some(0));
+                assert_eq!(b.with_rbsp_bytes(1, |b| b.bits(f.field_a, 8))?, 128);
+                assert!(!b.has_rbsp_stop_bit());
+                assert_eq!(b.rbsp_data_bits()?, None);
+                Ok::<_, WireCodecError>(())
+            })?;
+            // Two unconsumed bytes of the previous region are still available.
+            let error = b.with_rbsp_bytes(2, |b| b.ue(f.field_b)).unwrap_err();
+            assert!(matches!(error, WireCodecError::UnexpectedEof { .. }));
+            assert_eq!(b.remaining_rbsp_bits()?, 8);
+            b.bits(f.field_a, 8)
+        }
+        let data = Bytes::from_static(&[0, 0, 0x80, 0, 0, 3, 2]);
+        let mut plain = OwnedRbspBitReader::new(data.clone());
+        assert_eq!(read(&mut plain).unwrap(), 2);
+        let report = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &data, |b| read(b));
+        assert_eq!(report.parsed.unwrap(), 2);
+        assert_eq!(report.tree.ebsp_escapes, [5]);
+        let node = report.tree.find_by_path("field_b").unwrap();
+        assert_eq!(node.status, NodeStatus::Truncated);
+        assert_eq!(node.span.byte_range(), 3..5);
+        assert_eq!(node.span.effective_bits, 16);
+        assert_eq!(report.tree.root().unwrap().span.end, plain.wire_pos(0));
+    }
+
+    #[test]
+    fn bounded_rbsp_bytes_keep_cross_boundary_escapes_with_a_full_tree() {
+        fn read(b: &mut impl RbspByteCursor, depth: usize) -> Result<u64, WireCodecError> {
+            if depth > 0 {
+                return b.scope(DemoRbspSchema::SCHEMA.root, |b| read(b, depth - 1));
+            }
+            let f = &DemoRbspSchema::F;
+            b.bits(f.field_a, 16)?;
+            b.with_rbsp_bytes(4, |b| {
+                assert_eq!(b.remaining_rbsp_bits()?, 32);
+                assert_eq!(b.rbsp_data_bits()?, Some(30));
+                assert_eq!(b.bits(f.field_b, 32)?, 0x0100_0002);
+                assert_eq!(b.remaining_rbsp_bits()?, 0);
+                Ok::<_, WireCodecError>(())
+            })?;
+            b.bits(f.field_a, 8)
+        }
+        let data = Bytes::from_static(&[0, 0, 3, 1, 0, 0, 3, 2, 0x80]);
+        let mut plain = OwnedRbspBitReader::new(data.clone());
+        assert_eq!(read(&mut plain, 0).unwrap(), 128);
+        for depth in [0, tree::MAX_DEPTH + 1] {
+            let report = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &data, |b| read(b, depth));
+            assert_eq!(report.parsed.unwrap(), 128);
+            assert_eq!(report.tree.output_budget_exhausted, depth > 0);
+            assert_eq!(report.tree.root().unwrap().span.end, plain.wire_pos(0));
+            assert_eq!(report.tree.ebsp_escapes, [2, 6]);
+            if depth == 0 {
+                let node = report.tree.find_by_path("field_b").unwrap();
+                assert_eq!(node.span.byte_range(), 3..8);
+                assert_eq!(node.span.effective_bits, 32);
+            }
+        }
+    }
 
     #[test]
     fn remaining_rbsp_bits_preserves_partial_byte_and_pending_escape_in_both_paths() {
