@@ -548,6 +548,7 @@ fn vvc_requires_a_complete_slice_grid_and_only_marks_the_proven_idr() {
             assert_eq!(graph.displays().len(), 1);
         }
         assert_eq!(s.picture_continuation(FrameId(3)), Some(FrameId(4)));
+        assert_eq!(s.presentation_end_record(FrameId(3)), FrameId(4));
         let key = access == VvcRandomAccess::Idr;
         assert_eq!(s.frames[3].kind == FrameKind::VideoKey, key);
         // A cold CRA or GDR can start decoder replay. The GDR itself
@@ -1145,6 +1146,8 @@ fn av2_resolves_a_show_existing_slot_to_its_hidden_reconstruction() {
     assert_eq!(graph.displays().len(), 2);
     assert_eq!(graph.has_display(FrameId(4)), Some(false));
     assert_eq!(graph.has_display(FrameId(5)), Some(true));
+    // A hidden producer is still independent of the explicit SEF at #5.
+    assert_eq!(s.presentation_end_record(FrameId(4)), FrameId(4));
     assert_eq!(s.frames[5].kind, FrameKind::VideoDelta);
     let show = graph.action_for_unit(SubUnitId(5)).unwrap();
     assert_eq!(show.kind, ActionKind::ShowExisting { slot: 2 });
@@ -1240,6 +1243,7 @@ fn av2_fragmented_coded_inputs_exclude_ivf_headers_and_intervening_padding() {
     assert_eq!(continuation.tree.coverage().opaque_ranges, 0);
     assert_eq!(s.action_last_record(start.id), Some(FrameId(1)));
     assert_eq!(s.picture_continuation(FrameId(0)), Some(FrameId(1)));
+    assert_eq!(s.presentation_end_record(FrameId(0)), FrameId(1));
     assert_eq!(s.frame_time(FrameId(0)).unwrap().ticks, 90);
     assert_eq!(s.frame_time(FrameId(1)).unwrap().ticks, 11);
     assert_eq!(s.display_time(start.display.unwrap()), None);

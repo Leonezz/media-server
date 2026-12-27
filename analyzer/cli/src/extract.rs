@@ -164,7 +164,7 @@ impl Request {
         // Account for interleaved tracks, but count only the original matches.
         let physical_end = |f: &analyzer_core::MediaFrame| {
             if clock == Clock::Pts {
-                s.picture_continuation(f.id).unwrap_or(f.id)
+                s.presentation_end_record(f.id)
             } else {
                 f.id
             }

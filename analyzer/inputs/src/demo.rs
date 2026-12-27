@@ -56,20 +56,25 @@ use wire_codec::{ByteWriter, WireDecode, WireEncode};
 /// ```
 pub const DEMO_AAC_ADTS: &[u8] = include_bytes!("demo_stereo.aac");
 
-// FLV carries raw access units after the AudioSpecificConfig header. Reuse
-// the ADTS ingester to strip each transport header, cycling for longer GOPs.
-fn demo_aac_tags() -> impl FnMut(u32) -> FLVTag {
+// Both MP4 and FLV carry raw access units. Strip the ADTS transport header
+// once per sample, cycling for longer GOPs.
+fn demo_aac_payloads() -> impl FnMut() -> Bytes {
     let bytes = Bytes::from_static(DEMO_AAC_ADTS);
     let source = crate::ByteSource::from_bytes("demo_stereo.aac", bytes.clone());
     let frames = crate::ingest::adts::ingest_aac_adts(&source)
         .expect("embedded AAC-LC frames")
         .frames;
     let mut index = 0usize;
-    move |timestamp| {
+    move || {
         let range = frames[index].payload_range.clone();
         index = (index + 1) % frames.len();
-        audio_tag(timestamp, AACPacketType::AACRaw, bytes.slice(range))
+        bytes.slice(range)
     }
+}
+
+fn demo_aac_tags() -> impl FnMut(u32) -> FLVTag {
+    let mut next = demo_aac_payloads();
+    move |timestamp| audio_tag(timestamp, AACPacketType::AACRaw, next())
 }
 
 /// Build a self-contained FLV byte stream for demos and unit tests.
@@ -547,6 +552,19 @@ pub fn build_av2_mp4(entry: Av2SampleEntryKind, fragmented: bool) -> Bytes {
 /// Every edit is a (duration, media time) pair in milliseconds.
 #[cfg(any(test, feature = "test-support"))]
 pub fn build_edited_av2_mp4(edits: &[(u64, i64)], reordered: bool) -> Bytes {
+    edited_av2_mp4(edits, reordered, None)
+}
+
+/// Add three 48 kHz AAC-LC samples, with an independent 10 ms edit at the
+/// audio head. The audible interval in movie time is [0, 54 ms).
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_edited_av2_mp4_with_aac(edits: &[(u64, i64)], reordered: bool) -> Bytes {
+    let mut next = demo_aac_payloads();
+    edited_av2_mp4(edits, reordered, Some(std::array::from_fn(|_| next())))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn edited_av2_mp4(edits: &[(u64, i64)], reordered: bool, audio: Option<[Bytes; 3]>) -> Bytes {
     use mp4_formats::{
         boxes::{
             CompositionOffsetBox, CttsEntries, CttsEntryV1, EditBox, EditListBox, EditListEntry,
@@ -578,7 +596,13 @@ pub fn build_edited_av2_mp4(edits: &[(u64, i64)], reordered: bool) -> Bytes {
     } else {
         [key; 3]
     };
-    let payload = samples.concat();
+    let mut payload = samples.concat();
+    let audio_start = payload.len();
+    if let Some(packets) = &audio {
+        for packet in packets {
+            payload.extend_from_slice(packet);
+        }
+    }
     let mdat = encode_raw_box(FourCC::MDAT, &payload).unwrap();
     movie.mvhd.timescale = NonZeroU32::new(1000).unwrap();
     movie.mvhd.duration = edits.iter().map(|e| e.0).sum();
@@ -586,20 +610,23 @@ pub fn build_edited_av2_mp4(edits: &[(u64, i64)], reordered: bool) -> Bytes {
     track.tkhd.duration = movie.mvhd.duration;
     track.mdia.mdhd.timescale = movie.mvhd.timescale;
     track.mdia.mdhd.duration = 120;
-    track.edts = Some(EditBox {
-        elst: Some(EditListBox {
-            full_header: FullBoxHeader::new(0, 0),
-            entries: edits
-                .iter()
-                .map(|&(segment_duration, media_time)| EditListEntry {
-                    segment_duration,
-                    media_time,
-                    media_rate_integer: 1,
-                    media_rate_fraction: 0,
-                })
-                .collect(),
-        }),
-    });
+    let edit_box = |edits: &[(u64, i64)]| {
+        Some(EditBox {
+            elst: Some(EditListBox {
+                full_header: FullBoxHeader::new(0, 0),
+                entries: edits
+                    .iter()
+                    .map(|&(segment_duration, media_time)| EditListEntry {
+                        segment_duration,
+                        media_time,
+                        media_rate_integer: 1,
+                        media_rate_fraction: 0,
+                    })
+                    .collect(),
+            }),
+        })
+    };
+    track.edts = edit_box(edits);
     let table = &mut track.mdia.minf.stbl;
     table.stts.entries = vec![SttsEntry {
         sample_count: 3,
@@ -624,7 +651,17 @@ pub fn build_edited_av2_mp4(edits: &[(u64, i64)], reordered: bool) -> Bytes {
     table.stsc.entries.truncate(1);
     table.stsc.entries[0].samples_per_chunk = 3;
     table.stsz.mode = SampleSizeMode::Variable(samples.iter().map(|s| s.len() as u32).collect());
-    table.stco.offsets = vec![(ftyp.len() + mdat.len() - payload.len()) as u64];
+    let offset = ftyp.len() + mdat.len() - payload.len();
+    table.stco.offsets = vec![offset as u64];
+    if let Some(packets) = audio {
+        let sizes = SampleSizeMode::Variable(packets.iter().map(|p| p.len() as u32).collect());
+        let mut audio = demo_aac_track(2, 54, sizes);
+        audio.mdia.minf.stbl.stco.offsets = vec![(offset + audio_start) as u64];
+        audio.edts = edit_box(&[(audio.tkhd.duration, 480)]);
+        movie.mvhd.duration = movie.mvhd.duration.max(audio.tkhd.duration);
+        movie.mvhd.next_track_id = 3;
+        movie.tracks.push(audio);
+    }
     let moov = encode_box(FourCC::MOOV, movie.as_ref()).unwrap();
     Bytes::from([ftyp, mdat, moov].concat())
 }
@@ -637,35 +674,28 @@ pub fn build_three_track_large_ctts_mp4(ctts_count: usize) -> (Bytes, usize) {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Bytes, usize) {
-    use std::num::NonZeroU32;
-
-    use mp4_formats::mp4_box::Mp4Box;
+fn demo_aac_track(
+    track_id: u32,
+    duration_ms: u64,
+    sizes: mp4_formats::boxes::SampleSizeMode,
+) -> mp4_formats::boxes::TrackBox {
     use mp4_formats::{
         boxes::{
-            AudioSampleEntryHeader, AvcSampleEntryKind, ChunkOffsetBox, CompositionOffsetBox,
-            CttsEntries, CttsEntryV1, FileTypeBox, HandlerBox, MediaBox, MediaDataBox,
-            MediaHeaderBox, MediaInformationBox, MovieBox, MovieHeaderBox, SampleDescriptionBox,
-            SampleEntry, SampleSizeBox, SampleSizeMode, SampleTableBox, SampleToChunkBox,
-            StscEntry, SttsEntry, TimeToSampleBox, TrackBox, TrackHeaderBox,
-            VisualSampleEntryHeader, VisualSampleExtensions,
+            AudioSampleEntryHeader, ChunkOffsetBox, HandlerBox, MediaBox, MediaHeaderBox,
+            MediaInformationBox, SampleDescriptionBox, SampleEntry, SampleSizeBox, SampleTableBox,
+            SampleToChunkBox, StscEntry, SttsEntry, TimeToSampleBox, TrackBox, TrackHeaderBox,
         },
         descriptors::EsdsBox,
-        fourcc::FourCC,
-        header::{FullBoxHeader, encode_box},
+        header::FullBoxHeader,
     };
-    use wire_codec::WireInspect;
-    let ftyp = encode_box(
-        FourCC::FTYP,
-        &FileTypeBox {
-            major_brand: FourCC::ISOM,
-            minor_version: 512,
-            compatible_brands: vec![FourCC::ISOM],
-        },
-    )
-    .unwrap();
-    let make_audio = |track_id: u32, samples: u32| TrackBox {
-        tkhd: TrackHeaderBox::default_audio(track_id, 2000),
+    use std::num::NonZeroU32;
+    let stsz = SampleSizeBox {
+        full_header: FullBoxHeader::new(0, 0),
+        mode: sizes,
+    };
+    let samples = stsz.sample_count();
+    TrackBox {
+        tkhd: TrackHeaderBox::default_audio(track_id, duration_ms),
         tref: None,
         edts: None,
         mdia: MediaBox {
@@ -708,13 +738,7 @@ pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Byt
                             sample_description_index: NonZeroU32::new(1).unwrap(),
                         }],
                     },
-                    stsz: SampleSizeBox {
-                        full_header: FullBoxHeader::new(0, 0),
-                        mode: SampleSizeMode::Uniform {
-                            sample_size: NonZeroU32::new(4).unwrap(),
-                            sample_count: samples,
-                        },
-                    },
+                    stsz,
                     stco: ChunkOffsetBox {
                         full_header: FullBoxHeader::new(0, 0),
                         offsets: vec![0],
@@ -731,6 +755,45 @@ pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Byt
         },
         udta: None,
         meta: None,
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Bytes, usize) {
+    use std::num::NonZeroU32;
+
+    use mp4_formats::mp4_box::Mp4Box;
+    use mp4_formats::{
+        boxes::{
+            AvcSampleEntryKind, ChunkOffsetBox, CompositionOffsetBox, CttsEntries, CttsEntryV1,
+            FileTypeBox, HandlerBox, MediaBox, MediaDataBox, MediaHeaderBox, MediaInformationBox,
+            MovieBox, MovieHeaderBox, SampleDescriptionBox, SampleEntry, SampleSizeBox,
+            SampleSizeMode, SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry,
+            TimeToSampleBox, TrackBox, TrackHeaderBox, VisualSampleEntryHeader,
+            VisualSampleExtensions,
+        },
+        fourcc::FourCC,
+        header::{FullBoxHeader, encode_box},
+    };
+    use wire_codec::WireInspect;
+    let ftyp = encode_box(
+        FourCC::FTYP,
+        &FileTypeBox {
+            major_brand: FourCC::ISOM,
+            minor_version: 512,
+            compatible_brands: vec![FourCC::ISOM],
+        },
+    )
+    .unwrap();
+    let make_audio = |id, sample_count| {
+        demo_aac_track(
+            id,
+            2000,
+            SampleSizeMode::Uniform {
+                sample_size: NonZeroU32::new(4).unwrap(),
+                sample_count,
+            },
+        )
     };
     let mut moov = MovieBox {
         mvhd: MovieHeaderBox {

@@ -740,6 +740,31 @@ impl AnalysisSession {
             .max()
     }
 
+    /// Last physical input needed to preserve this record's presentation.
+    /// A deferred picture can be released by a later, independently coded
+    /// action. Separate redisplay requests have their own composition clock.
+    pub fn presentation_end_record(&self, owner: FrameId) -> FrameId {
+        let graph = self.presentation();
+        let mut end = self.picture_continuation(owner).unwrap_or(owner);
+        for action in graph.actions_for_record(owner) {
+            let ActionKind::Reconstruct(picture) = action.kind else {
+                continue;
+            };
+            let Some(display) = graph.reconstruction_display(picture) else {
+                continue;
+            };
+            if display.trigger != action.id
+                && let Some(trigger) = graph.action(display.trigger)
+            {
+                end = end.max(trigger.record);
+                if let Some(last) = self.action_last_record(trigger.id) {
+                    end = end.max(last);
+                }
+            }
+        }
+        end
+    }
+
     /// Each origin remains in its own source coordinate system. Never
     /// replace disjoint units with their bounding byte range.
     pub fn action_spans(&self, id: DecodeActionId) -> impl Iterator<Item = SourceSpan> + '_ {

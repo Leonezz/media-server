@@ -168,6 +168,66 @@ impl VideoEdit {
         Ok(())
     }
 
+    /// Intersect a physical sample range, in this track's composition ticks,
+    /// with the edit before converting to nanoseconds. A stream-copy plan
+    /// needs exact boundaries, including the movie clock after empty edits.
+    /// Returns (skip from the earliest selected CTS, visible duration).
+    pub fn clip_ns(&self, first_cts: i128, end_cts: i128) -> Result<(u64, u64), MediaEditError> {
+        let overflow = MediaEditError("video clip exceeds the presentation clock");
+        let movie = i128::from(self.movie_scale.get());
+        let media = i128::from(self.media_scale.get());
+        let first = first_cts.checked_mul(movie).ok_or(overflow)?;
+        let end = end_cts.checked_mul(movie).ok_or(overflow)?;
+        let origin = i128::from(self.start) * movie;
+        let left = origin.max(first);
+        let right = self
+            .duration
+            .map_or(end, |d| end.min(origin + i128::from(d) * media));
+        if right <= left {
+            return Err(MediaEditError(
+                "no presented video within the selected range",
+            ));
+        }
+        let exact = |value: i128| {
+            let denominator = media * movie;
+            let numerator = (value % denominator) * 1_000_000_000;
+            if numerator % denominator != 0 {
+                return Err(MediaEditError(
+                    "video edit boundary falls between nanoseconds",
+                ));
+            }
+            let ns = (value / denominator)
+                .checked_mul(1_000_000_000)
+                .and_then(|base| base.checked_add(numerator / denominator))
+                .ok_or(overflow)?;
+            u64::try_from(ns).map_err(|_| overflow)
+        };
+        let skip = exact(left.checked_sub(first).ok_or(overflow)?)?;
+        let span = exact(right - left)?;
+        let delay = i128::from(self.delay) * media;
+        // The first movie PTS is also an A/V alignment anchor.
+        let start = exact((left - origin).checked_add(delay).ok_or(overflow)?)?;
+        start.checked_add(span).ok_or(overflow)?;
+        skip.checked_add(span).ok_or(overflow)?;
+        Ok((skip, span))
+    }
+
+    pub(crate) fn composition_end(&self, clock: SampleClock) -> Option<i128> {
+        let cts = clock.pts();
+        match self.composition.binary_search(&cts) {
+            Ok(i) => self
+                .composition
+                .get(i + 1)
+                .copied()
+                .or_else(|| self.media_end.map(i128::from).filter(|&v| v > cts)),
+            // A decode delta is only a composition delta without reordering.
+            // For an unbound fragment, keep an unknown end rather than
+            // extending a reordered picture across an edit boundary.
+            Err(_) if clock.composition_offset != 0 => None,
+            Err(_) => (clock.duration != 0).then_some(cts + i128::from(clock.duration)),
+        }
+    }
+
     pub fn sample(&self, clock: SampleClock) -> VideoSampleEdit {
         if clock.timescale != self.media_scale {
             return VideoSampleEdit::Unsupported(
@@ -179,18 +239,7 @@ impl VideoEdit {
             return VideoSampleEdit::Excluded;
         }
         let cts = clock.pts();
-        let end = match self.composition.binary_search(&cts) {
-            Ok(i) => self
-                .composition
-                .get(i + 1)
-                .copied()
-                .or_else(|| self.media_end.map(i128::from).filter(|&v| v > cts)),
-            // A decode delta is only a composition delta without reordering.
-            // For an unbound fragment, keep an unknown end rather than
-            // extending a reordered picture across an edit boundary.
-            Err(_) if clock.composition_offset != 0 => None,
-            Err(_) => (clock.duration != 0).then_some(cts + i128::from(clock.duration)),
-        };
+        let end = self.composition_end(clock);
         // Use units of 1 / (media_scale * movie_scale) throughout. Even two
         // u64 timestamps and an i64 offset multiplied by a u32 fit in i128.
         let media = i128::from(self.media_scale.get());
@@ -270,6 +319,42 @@ mod tests {
             duration_ns: u64::from(duration) * 1_000_000,
             is_sync: true,
             sample_description_index: 1,
+        }
+    }
+
+    #[test]
+    fn exact_video_clip_intersects_source_ticks_and_keeps_the_movie_phase() {
+        let edit = VideoEdit::parse(
+            &list(&[(15, -1), (50, 20)]),
+            scale(1000),
+            scale(1000),
+            Some(120),
+            MovieTimeline::Flat,
+        )
+        .unwrap();
+        assert_eq!(edit.clip_ns(0, 120), Ok((20_000_000, 50_000_000)));
+        assert_eq!(edit.clip_ns(40, 80), Ok((0, 30_000_000)));
+        assert_eq!(edit.clip_ns(-10, 40), Ok((30_000_000, 20_000_000)));
+        for (first, end) in [(80, 120), (0, 20), (40, 40), (i128::MIN, 0), (0, i128::MAX)] {
+            assert!(edit.clip_ns(first, end).is_err());
+        }
+
+        // A fractional skip, duration, or initial empty edit cannot be
+        // rounded into a supposedly lossless movie-copy plan.
+        for (movie, media, entries) in [
+            (1000, 7, vec![(1000, 1)]),
+            (3, 1000, vec![(1, 0)]),
+            (3, 1000, vec![(1, -1), (3, 0)]),
+        ] {
+            let edit = VideoEdit::parse(
+                &list(&entries),
+                scale(movie),
+                scale(media),
+                Some(2000),
+                MovieTimeline::Flat,
+            )
+            .unwrap();
+            assert!(edit.clip_ns(0, 2000).is_err());
         }
     }
 
@@ -376,6 +461,28 @@ mod tests {
                 end_ns: Some(120_000_000),
                 trimmed: false
             }
+        );
+    }
+
+    #[test]
+    fn remux_clips_to_the_next_composition_time_not_the_decode_delta() {
+        use crate::mux::{VideoClipTiming, VideoPresentation};
+        let mut edit = VideoEdit::parse(
+            &list(&[(60, 10)]),
+            scale(1000),
+            scale(1000),
+            Some(120),
+            MovieTimeline::Flat,
+        )
+        .unwrap();
+        // Three 40 ms decode deltas but the first display ends at 30 ms.
+        let samples = [sample(0, 0, 40), sample(40, 40, 40), sample(80, -50, 40)];
+        edit.bind_samples(&samples).unwrap();
+        let mut timing = VideoClipTiming::new(0);
+        timing.push(samples[0].clock, 0, 0).unwrap();
+        assert_eq!(
+            timing.finish(&edit, None).unwrap(),
+            VideoPresentation::try_new(10_000_000, 20_000_000).unwrap()
         );
     }
 

@@ -1,7 +1,10 @@
 //! Movie-time selection must preserve physical samples without presenting
 //! decoder pre-roll or trailing samples outside the edit.
 use super::*;
-use analyzer_inputs::{FrameId, Inputs, Movie, Mp4VideoEdit, demo::build_edited_av2_mp4};
+use analyzer_inputs::{
+    FrameId, FrameKind, Inputs, Movie, Mp4VideoEdit,
+    demo::{build_edited_av2_mp4, build_edited_av2_mp4_with_aac},
+};
 
 fn source(dir: &tempfile::TempDir, edits: &[(u64, i64)]) -> String {
     let path = dir.path().join("edited.mp4");
@@ -29,11 +32,19 @@ fn samples(path: &str) -> Vec<(FrameId, u64, Option<Mp4VideoEdit>)> {
     session
         .frames
         .iter()
+        .filter(|f| f.kind != FrameKind::Audio)
         .filter_map(|f| {
             let record = session.mp4_record(f.id)?;
             Some((f.id, record.clock()?.dts, session.mp4_video_edit(f.id)))
         })
         .collect()
+}
+
+fn copy_movie(dir: &tempfile::TempDir, name: &str, path: &str, selection: &[&str]) -> String {
+    let output = dir.path().join(name);
+    let out = output.to_str().unwrap();
+    report(&[&["extract", path][..], selection, &["-o", out]].concat());
+    out.to_owned()
 }
 
 fn inspect_edit(path: &str, id: FrameId, expected: &str) {
@@ -164,20 +175,56 @@ fn mp4_edit_intersects_both_sides_of_an_edit_after_empty_time() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["duration_ms"], 20);
     assert_eq!(rows[1]["duration_ms"], 30);
-    refuses_copy(
+    // A stream without timestamps cannot preserve a partial picture. An
+    // MP4 can explicitly carry either cut, or both, rebased to movie zero.
+    for (n, from, to, duration) in [
+        (0, "15ms", "35ms", 20_000_000),
+        (1, "35ms", "65ms", 30_000_000),
+    ] {
+        let selection = ["--clock", "pts", "--from", from, "--to", to];
+        refuses_target(
+            &dir,
+            &path,
+            &selection,
+            records[n].0,
+            "trims the sample",
+            &["--av2-annex-b"],
+        );
+        let out = copy_movie(&dir, &format!("cut{n}.mp4"), &path, &selection);
+        let copied = samples(&out);
+        assert_eq!(copied.len(), 1);
+        assert_eq!(
+            copied[0].2,
+            Some(Mp4VideoEdit::Visible {
+                start_ns: 0,
+                end_ns: Some(duration),
+                trimmed: true
+            })
+        );
+        assert_eq!(displays(&out), [(copied[0].0.0, 0)]);
+    }
+    let out = copy_movie(
         &dir,
+        "middle.mp4",
         &path,
-        &["--clock", "pts", "--from", "15ms", "--to", "35ms"],
-        records[0].0,
-        "trims the sample",
+        &["--clock", "pts", "--from", "15ms", "--to", "65ms"],
     );
-    refuses_copy(
-        &dir,
-        &path,
-        &["--clock", "pts", "--from", "35ms", "--to", "65ms"],
-        records[1].0,
-        "trims the sample",
+    let copied = samples(&out);
+    assert_eq!(copied.len(), 2);
+    assert_eq!(
+        displays(&out),
+        [(copied[0].0.0, 0), (copied[1].0.0, 20_000)]
     );
+    for (n, start_ns, end) in [(0, 0, 20_000_000), (1, 20_000_000, 50_000_000)] {
+        assert_eq!(
+            copied[n].2,
+            Some(Mp4VideoEdit::Visible {
+                start_ns,
+                end_ns: Some(end),
+                trimmed: true
+            })
+        );
+    }
 }
 
 #[test]
@@ -225,36 +272,109 @@ fn refuses_copy(
     reason: &str,
 ) {
     for target in [&[][..], &["--av2-annex-b"]] {
-        let output = dir.path().join("refused.mp4");
-        let result = Command::new(env!("CARGO_BIN_EXE_yams-probe"))
-            .args(["extract", path])
-            .args(selection)
-            .args(target)
-            .arg("-o")
-            .arg(&output)
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8(result.stderr).unwrap();
-        assert_eq!(
-            result.status.code(),
-            Some(2),
-            "{selection:?} {target:?} {stderr}"
-        );
-        assert!(
-            stderr.contains(&format!("MP4 video edit at sample #{}", id.0))
-                && stderr.contains(reason),
-            "{stderr}"
-        );
-        assert!(!output.exists());
+        refuses_target(dir, path, selection, id, reason, target);
     }
 }
 
+fn refuses_target(
+    dir: &tempfile::TempDir,
+    path: &str,
+    selection: &[&str],
+    id: FrameId,
+    reason: &str,
+    target: &[&str],
+) {
+    let output = dir.path().join("refused.mp4");
+    let result = Command::new(env!("CARGO_BIN_EXE_yams-probe"))
+        .args(["extract", path])
+        .args(selection)
+        .args(target)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(2),
+        "{selection:?} {target:?} {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("MP4 video edit at sample #{}", id.0)) && stderr.contains(reason),
+        "{stderr}"
+    );
+    assert!(!output.exists());
+}
+
 #[test]
-fn mp4_edit_retains_reordered_dependencies_but_excludes_hidden_preroll_from_copy() {
+fn mp4_edit_keeps_reordered_preroll_in_a_movie_and_rejects_it_in_annex_b() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("gop.mp4");
     let path = file.to_str().unwrap();
     std::fs::write(&file, build_edited_av2_mp4(&[(80, 40)], true)).unwrap();
+    let selection = ["--clock", "pts", "--from", "0ms", "--to", "80ms"];
+    check_reordered_preroll(path);
+    refuses_target(
+        &dir,
+        path,
+        &selection,
+        samples(path)[0].0,
+        "excludes the sample",
+        &["--av2-annex-b"],
+    );
+    let out = copy_movie(&dir, "gop-out.mp4", path, &selection);
+    check_reordered_preroll(&out);
+    let payloads = |path: &str| {
+        let session = Inputs::open_file(path).unwrap();
+        session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|frame| {
+                session
+                    .source
+                    .slice_bytes(frame.payload_range.clone())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(payloads(path), payloads(&out));
+}
+
+#[test]
+fn a_later_output_trigger_extends_only_the_pts_selection() {
+    use analyzer_inputs::demo::{Av2SampleEntryKind, build_av2_mp4};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("deferred.mp4");
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, build_av2_mp4(Av2SampleEntryKind::Au02, false)).unwrap();
+    let records = samples(path);
+    let session = Inputs::open_file(path).unwrap();
+    assert_eq!(session.picture_continuation(records[1].0), None);
+    assert_eq!(session.presentation_end_record(records[1].0), records[2].0);
+    assert_eq!(session.presentation_end_record(records[0].0), records[0].0);
+    for (clock, from, to, last) in [("pts", "80ms", "120ms", 2), ("dts", "40ms", "80ms", 1)] {
+        let clip = report(&[
+            "extract",
+            path,
+            "--clock",
+            clock,
+            "--from",
+            from,
+            "--to",
+            to,
+            "--dry-run",
+        ]);
+        assert_eq!(clip["data"]["matched_timed_records"], 1);
+        assert_eq!(
+            clip["data"]["output"]["tracks"][0]["last_record"],
+            records[last].0.0
+        );
+        assert_eq!(clip["data"]["output"]["records"], last + 1);
+    }
+}
+
+fn check_reordered_preroll(path: &str) {
     let records = samples(path);
     assert_eq!(records.len(), 3);
     assert_eq!(records[0].2, Some(Mp4VideoEdit::Excluded));
@@ -273,13 +393,6 @@ fn mp4_edit_retains_reordered_dependencies_but_excludes_hidden_preroll_from_copy
         let frame = report(&["video", "pixel", path, "--display", id, "--xy", "0,0"]);
         assert_eq!(frame["data"]["samples"]["y"], y);
     }
-    refuses_copy(
-        &dir,
-        path,
-        &["--clock", "pts", "--from", "0ms", "--to", "80ms"],
-        records[0].0,
-        "excludes the sample",
-    );
 }
 
 #[test]
@@ -295,4 +408,70 @@ fn mp4_edit_keeps_a_visible_delayed_output_even_when_its_trigger_is_excluded() {
         "query", "displays", path, "--from", "0ms", "--to", "40ms", "--clock", "pts",
     ]);
     assert_eq!(query["data"]["rows"][0]["origin_record"], records[1].0.0);
+    let out = copy_movie(
+        &dir,
+        "delayed-out.mp4",
+        path,
+        &["--clock", "pts", "--from", "0ms", "--to", "40ms"],
+    );
+    let copied = samples(&out);
+    assert_eq!(copied.len(), 3);
+    for n in [0, 2] {
+        assert_eq!(copied[n].2, Some(Mp4VideoEdit::Excluded));
+    }
+    assert_eq!(displays(&out), [(copied[2].0.0, 0)]);
+    let query = report(&["query", "displays", &out]);
+    assert_eq!(query["data"]["rows"][0]["origin_record"], copied[1].0.0);
+}
+
+#[test]
+fn mp4_edit_rebases_the_audible_head_and_visible_interval_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("audio.mp4");
+    let path = file.to_str().unwrap();
+    std::fs::write(
+        &file,
+        build_edited_av2_mp4_with_aac(&[(15, -1), (50, 20)], false),
+    )
+    .unwrap();
+    let check = |input: &str| {
+        let session = Inputs::open_file(input).unwrap();
+        let audio = session
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::Audio)
+            .map(|f| session.mp4_record(f.id).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(audio.len(), 3);
+        assert_eq!(audio[0].edited_ns, Some((-10_000_000, -10_000_000)));
+        for (packet, window) in audio.iter().zip([480..1024, 0..1024, 0..1024]) {
+            assert_eq!(packet.audible_samples.as_ref(), Some(&window));
+        }
+        let video = samples(input);
+        assert_eq!(video.len(), 3);
+        assert_eq!(video[2].2, Some(Mp4VideoEdit::Excluded));
+        assert_eq!(
+            displays(input),
+            [(video[0].0.0, 15_000), (video[1].0.0, 35_000)]
+        );
+        for (n, start_ns, end) in [(0, 15_000_000, 35_000_000), (1, 35_000_000, 65_000_000)] {
+            assert_eq!(
+                video[n].2,
+                Some(Mp4VideoEdit::Visible {
+                    start_ns,
+                    end_ns: Some(end),
+                    trimmed: true
+                })
+            );
+        }
+        session.frames.len()
+    };
+    let count = check(path);
+    let out = copy_movie(
+        &dir,
+        "audio-out.mp4",
+        path,
+        &["--records", &format!("0..{count}")],
+    );
+    check(&out);
 }

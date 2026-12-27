@@ -13,14 +13,16 @@ use codec_common::audio::{AudioConfig, AudioPresentation};
 use media_core::MediaFrame as Encoded;
 use mp4_adapter::{
     demux::Av2AnnexBExtractor,
-    mux::{Av2RemuxEntry, Mp4Muxer, RemuxSample},
+    mux::{
+        Av2RemuxEntry, Mp4Muxer, RemuxAudioStart, RemuxSample, VideoClipTiming, VideoPresentation,
+    },
 };
 
 use super::{ExportPlan, ExportRange, plan::Layout};
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, CodecKind, FrameId, FrameKind, MediaFrame,
     SnapshotVec, TrackId, TrackKind,
-    ingest::mp4::{Mp4Description, Mp4Record},
+    ingest::mp4::{Mp4Description, Mp4Record, video_edit_plan},
 };
 
 fn missing() -> AnalyzerError {
@@ -134,9 +136,18 @@ impl Av2StreamPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MoviePlan {
     tracks: ExportTracks,
+    video_edit: Option<VideoPresentation>,
     // The selected video track has one immutable stsd inventory. Several
     // in-band configurations may use the same physical slot.
     av2: BTreeMap<u32, Av2RemuxEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditImpact {
+    Intact,
+    Excluded,
+    Trimmed,
+    Unsupported(&'static str),
 }
 
 /// Samples exclude configuration records. Description changes and damaged
@@ -148,7 +159,7 @@ pub(super) struct TrackIndex {
     cuts: SnapshotVec<FrameId>,
     // A long empty edit can exclude thousands of samples. Keep only state
     // changes, including the transition back to a fully visible sample.
-    edits: SnapshotVec<(FrameId, Option<&'static str>)>,
+    edits: SnapshotVec<(FrameId, EditImpact)>,
     av2_runs: SnapshotVec<(FrameId, FrameId)>,
     // Within each GOP only record the samples that extend the required
     // in-band prefix. A cut can never start half-way through a GOP.
@@ -189,14 +200,19 @@ impl TrackIndex {
             self.invalid.push(frame.id);
         }
         if let Some(r) = record {
-            let reason = match draft.container_configs.mp4.video_edit(r) {
-                Some(Mp4VideoEdit::Excluded) => Some("excludes the sample"),
-                Some(Mp4VideoEdit::Visible { trimmed: true, .. }) => Some("trims the sample"),
-                Some(Mp4VideoEdit::Unsupported(reason)) => Some(reason),
-                _ => None,
+            let impact = match draft.container_configs.mp4.video_edit(r) {
+                Some(Mp4VideoEdit::Excluded) => EditImpact::Excluded,
+                Some(Mp4VideoEdit::Visible { trimmed: true, .. }) => EditImpact::Trimmed,
+                Some(Mp4VideoEdit::Unsupported(reason)) => EditImpact::Unsupported(reason),
+                _ => EditImpact::Intact,
             };
-            if self.edits.last().and_then(|&(_, previous)| previous) != reason {
-                self.edits.push((frame.id, reason));
+            if self
+                .edits
+                .last()
+                .map_or(EditImpact::Intact, |&(_, previous)| previous)
+                != impact
+            {
+                self.edits.push((frame.id, impact));
             }
             // au02 activation can occur in mdat. Only index configurations
             // actually used by a sample, not every physical declaration.
@@ -270,21 +286,50 @@ impl TrackIndex {
         ))
     }
 
-    fn check(&self, first: FrameId, last: FrameId) -> AnalyzerResult<()> {
-        // Even a hidden pre-roll pulled in by keyframe alignment must not
-        // become an ordinary visible picture in an unedited output.
+    /// Only a movie can carry the source edit. Do not let a rewind make an
+    /// entirely excluded selection appear to contain presented pictures.
+    fn needs_video_edit(
+        &self,
+        first: FrameId,
+        last: FrameId,
+        requested: FrameId,
+        target: ExportTarget,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
+    ) -> AnalyzerResult<bool> {
         let edit = self.edits.partition_point(|&(id, _)| id <= first);
-        for &(id, reason) in self.edits.range(edit.saturating_sub(1)..) {
+        let mut needed = false;
+        let mut excluded = false;
+        for &(id, impact) in self.edits.range(edit.saturating_sub(1)..) {
             if id > last {
                 break;
             }
-            if let Some(reason) = reason {
-                return Err(AnalyzerError::InvalidRange(format!(
-                    "MP4 video edit at sample #{} {reason}",
-                    id.max(first).0
-                )));
-            }
+            checkpoint()?;
+            excluded = matches!(impact, EditImpact::Excluded) && id <= requested;
+            let reason = match impact {
+                EditImpact::Intact => continue,
+                EditImpact::Unsupported(reason) => reason,
+                _ if !matches!(target, ExportTarget::Av2AnnexB(_)) => {
+                    needed = true;
+                    continue;
+                }
+                EditImpact::Excluded => "excludes the sample",
+                EditImpact::Trimmed => "trims the sample",
+            };
+            return Err(AnalyzerError::InvalidRange(format!(
+                "MP4 video edit at sample #{} {reason}",
+                id.max(first).0
+            )));
         }
+        if excluded {
+            return Err(AnalyzerError::InvalidRange(format!(
+                "MP4 video edit at sample #{} excludes the sample",
+                requested.0
+            )));
+        }
+        Ok(needed)
+    }
+
+    fn check(&self, first: FrameId, last: FrameId) -> AnalyzerResult<()> {
         let bad = self.invalid.partition_point(|&id| id < first);
         if let Some(id) = self.invalid.get(bad).filter(|&&id| id <= last) {
             return Err(AnalyzerError::InvalidRange(format!(
@@ -300,6 +345,36 @@ impl TrackIndex {
             )));
         }
         Ok(())
+    }
+
+    fn video_timing(
+        &self,
+        session: &AnalysisSession,
+        first: FrameId,
+        last: FrameId,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
+    ) -> AnalyzerResult<VideoClipTiming> {
+        let origin = session.mp4_record(first).ok_or_else(missing)?;
+        let mut timing = VideoClipTiming::new(origin.dts_ns);
+        let start = self.samples.partition_point(|&(id, _)| id < first);
+        let end = self.samples.partition_point(|&(id, _)| id <= last);
+        for &(id, _) in self.samples.range(start..end) {
+            checkpoint()?;
+            let record = session.mp4_record(id).ok_or_else(missing)?;
+            if record.init != origin.init || record.source.track_id != origin.source.track_id {
+                return Err(AnalyzerError::InvalidRange(
+                    "MP4 video edit spans more than one track initialization".into(),
+                ));
+            }
+            timing
+                .push(
+                    record.clock().ok_or_else(missing)?,
+                    record.dts_ns,
+                    record.pts_ns,
+                )
+                .diagnose(AnalyzerError::Container)?;
+        }
+        Ok(timing)
     }
 
     fn video_start(
@@ -445,8 +520,23 @@ pub(super) fn plan(
         snap_to_gop_idr: false,
         ..range
     };
+    let mut edited = None;
     if let Some(video) = tracks.video {
-        output.start_frame = index[&video].video_start(session, video, range, checkpoint)?;
+        let entries = &index[&video];
+        let (requested, last, _) = entries
+            .within(range)
+            .ok_or(AnalyzerError::InvalidTrackSelection)?;
+        output.start_frame = entries.video_start(session, video, range, checkpoint)?;
+        let (first, ..) = entries
+            .within(output)
+            .ok_or(AnalyzerError::InvalidTrackSelection)?;
+        if entries.needs_video_edit(first, last, requested, target, checkpoint)? {
+            entries.check(first, last)?;
+            edited = Some((
+                entries.video_timing(session, first, last, checkpoint)?,
+                video_edit_plan(session, first).ok_or_else(missing)?,
+            ));
+        }
     }
     if let ExportTarget::Av2AnnexB(track) = target {
         let entries = index
@@ -485,6 +575,7 @@ pub(super) fn plan(
     let mut total_bytes = 0usize;
     let mut config_count = 0;
     let mut first_picture = None;
+    let mut audio_start = None;
     for track in &session.tracks {
         if !tracks.contains(track.id) {
             continue;
@@ -550,7 +641,8 @@ pub(super) fn plan(
                     } else {
                         None
                     };
-                    clip_audio_header(&mut adjusted, audio_format.sample_rate.as_hz(), start)?;
+                    let presentation =
+                        clip_audio_header(&mut adjusted, audio_format.sample_rate.as_hz(), start)?;
                     let (_, scale) =
                         mp4_adapter::track::encode_audio_sample_entry(track.id.0, &adjusted)
                             .diagnose(crate::AnalyzerError::Container)?;
@@ -559,12 +651,26 @@ pub(super) fn plan(
                             "MP4 audio timescale changes in this range".into(),
                         ));
                     }
+                    if let Some(record) = start {
+                        audio_start = Some(RemuxAudioStart {
+                            timescale: scale,
+                            dts_ns: record.dts_ns,
+                            presentation,
+                        });
+                    }
                 }
                 _ => return Err(missing()),
             }
         }
         config_count += end - begin;
     }
+    let video_edit = edited
+        .map(|(timing, edit)| {
+            timing
+                .finish(edit, audio_start)
+                .diagnose(AnalyzerError::Container)
+        })
+        .transpose()?;
     Ok(PreparedExport {
         plan: ExportPlan {
             requested_start: range.start_frame,
@@ -578,7 +684,11 @@ pub(super) fn plan(
             target: ExportTarget::Mp4(tracks),
             configurations: Vec::new(),
         },
-        writer: Box::new(Layout::Mp4(MoviePlan { tracks, av2 })),
+        writer: Box::new(Layout::Mp4(MoviePlan {
+            tracks,
+            av2,
+            video_edit,
+        })),
     })
 }
 
@@ -633,6 +743,9 @@ pub(super) fn emit(
     output: &mut (impl Write + Seek),
 ) -> AnalyzerResult<usize> {
     let mut mux = Mp4Muxer::new(output);
+    if let Some(edit) = movie.video_edit {
+        mux = mux.with_video_presentation(edit);
+    }
     let mut video = OutputTrack::default();
     let mut audio = OutputTrack::default();
     for frame in session.frames.range(range.start_frame..=range.end_frame) {

@@ -136,6 +136,107 @@ pub struct RemuxSample {
     pub presentation: Option<AudioPresentation>,
 }
 
+/// A unit-rate edit over the selected physical video samples. The origin is
+/// their earliest composition time, which need not be the first decoded CTS.
+/// Earlier pictures are kept for decoder pre-roll, without becoming visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoPresentation {
+    skip_ns: u64,
+    span_ns: NonZeroU64,
+}
+
+impl VideoPresentation {
+    const SECOND: u64 = 1_000_000_000;
+
+    /// Check the media-side boundary independently of the output writer.
+    pub fn try_new(skip_ns: u64, span_ns: u64) -> Mp4AdapterResult<Self> {
+        let span_ns = NonZeroU64::new(span_ns).ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable("video edit has no visible time".into())
+        })?;
+        skip_ns.checked_add(span_ns.get()).ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable(
+                "video edit end exceeds the nanosecond clock".into(),
+            )
+        })?;
+        if !(u128::from(skip_ns) * u128::from(VIDEO_TIMESCALE))
+            .is_multiple_of(u128::from(Self::SECOND))
+        {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "video edit start falls between output media ticks".into(),
+            ));
+        }
+        Ok(Self { skip_ns, span_ns })
+    }
+
+    /// Audio contributes its output sample rate and the absolute difference,
+    /// in ns, between the first audible and the first visible timestamps.
+    /// Preserve both media clocks without rounding the duration or the delay.
+    pub fn movie_timescale(self, audio: Option<(NonZeroU32, u64)>) -> Mp4AdapterResult<NonZeroU32> {
+        fn gcd(mut a: u64, mut b: u64) -> u64 {
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        }
+        let (base, delay) = audio.map_or((MOVIE_TIMESCALE, 0), |(rate, delay)| (rate.get(), delay));
+        let common = gcd(Self::SECOND, gcd(self.span_ns.get(), delay));
+        let needed = Self::SECOND / common;
+        let scale = u64::from(base) / gcd(u64::from(base), needed) * needed;
+        let scale = u32::try_from(scale)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| {
+                Mp4AdapterError::InvalidSampleTable(
+                    "video edit and audio delay require an unrepresentable movie timescale".into(),
+                )
+            })?;
+        if u128::from(self.span_ns.get().max(delay)) * u128::from(scale.get())
+            / u128::from(Self::SECOND)
+            > u128::from(u64::MAX)
+        {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "video edit exceeds the movie clock".into(),
+            ));
+        }
+        Ok(scale)
+    }
+
+    pub(super) fn check_span(self, span_ticks: u128) -> Mp4AdapterResult<()> {
+        if u128::from(self.skip_ns + self.span_ns.get()) * u128::from(VIDEO_TIMESCALE)
+            > span_ticks * u128::from(Self::SECOND)
+        {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "video edit extends beyond the selected composition interval".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply(self, plan: &mut PreparedTrackTiming) -> Mp4AdapterResult<u64> {
+        self.check_span(plan.span_ticks)?;
+        let overflow = || {
+            Mp4AdapterError::InvalidSampleTable("video edit exceeds the output media clock".into())
+        };
+        let skip =
+            u128::from(self.skip_ns) * u128::from(VIDEO_TIMESCALE) / u128::from(Self::SECOND);
+        // mdhd covers the entire composition timeline, including pre-roll.
+        let media_end = u64::try_from(plan.media_time)
+            .ok()
+            .zip(u64::try_from(plan.span_ticks).ok())
+            .and_then(|(first, span)| first.checked_add(span))
+            .ok_or_else(overflow)?;
+        plan.media_time = plan
+            .media_time
+            .checked_add(i64::try_from(skip).map_err(|_| overflow())?)
+            .ok_or_else(overflow)?;
+        plan.first_pts_ns = plan
+            .first_pts_ns
+            .checked_add(i128::from(self.skip_ns))
+            .ok_or_else(overflow)?;
+        Ok(media_end)
+    }
+}
+
 struct PreparedTrackTiming {
     timings: SampleTimings,
     timescale: NonZeroU32,
@@ -198,24 +299,34 @@ fn prepare_track_timing(
     })
 }
 
+enum TrackEdit {
+    None,
+    Audio,
+    Video(VideoPresentation),
+}
+
 /// An edit is a presentation interval. Decode duration alone can cut off
 /// delayed pictures, and the last decoded picture need not be the last shown.
 fn track_presentation(
     plan: &PreparedTrackTiming,
     movie_first_pts_ns: i128,
     movie_scale: NonZeroU32,
-    trimmed: bool,
+    edit: TrackEdit,
 ) -> Mp4AdapterResult<(u64, Option<EditBox>)> {
     let overflow = || Mp4AdapterError::InvalidSampleTable("track presentation overflow".into());
     let delay = presentation_delay(plan.first_pts_ns, movie_first_pts_ns, movie_scale)?;
     let media_time = plan.media_time;
-    let duration = u64::try_from(
-        (plan.span_ticks * u128::from(movie_scale.get()))
+    let duration = match edit {
+        TrackEdit::Video(video) => {
+            u128::from(video.span_ns.get()) * u128::from(movie_scale.get())
+                / u128::from(VideoPresentation::SECOND)
+        }
+        _ => (plan.span_ticks * u128::from(movie_scale.get()))
             .div_ceil(u128::from(plan.timescale.get())),
-    )
-    .map_err(|_| overflow())?;
+    };
+    let duration = u64::try_from(duration).map_err(|_| overflow())?;
     let total = delay.checked_add(duration).ok_or_else(overflow)?;
-    if delay == 0 && media_time == 0 && !trimmed {
+    if delay == 0 && media_time == 0 && matches!(edit, TrackEdit::None) {
         return Ok((total, None));
     }
     Ok((total, Some(edit_box(delay, duration, media_time))))
@@ -251,6 +362,7 @@ pub struct Mp4Muxer<W: Write + Seek> {
     video_first_dts_ns: Option<u64>,
     audio_first_dts_ns: Option<u64>,
     audio_presentation: Option<AudioEdit>,
+    video_presentation: Option<VideoPresentation>,
     video_last_dts_ticks: u64,
     video_cadence: Cadence,
     audio_last_dts_ticks: u64,
@@ -286,6 +398,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             video_first_dts_ns: None,
             audio_first_dts_ns: None,
             audio_presentation: None,
+            video_presentation: None,
             video_last_dts_ticks: 0,
             video_cadence: Cadence::default(),
             audio_last_dts_ticks: 0,
@@ -295,6 +408,13 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             pending_audio: VecDeque::new(),
             pending_bytes: 0,
         }
+    }
+
+    /// Retain the selected physical video, including pre-roll, while
+    /// presenting only the specified composition interval in the movie.
+    pub fn with_video_presentation(mut self, edit: VideoPresentation) -> Self {
+        self.video_presentation = Some(edit);
+        self
     }
 
     fn file_type(video_brand: FourCC) -> Mp4AdapterResult<Bytes> {
@@ -528,18 +648,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     frame_type,
                     MediaFrameTimestamp::new(sample.pts_ns, sample.dts_ns),
                 );
-                let duration_ticks = if duration > 0 {
-                    Some(
-                        u32::try_from(rescale_ns_to_ticks(duration, VIDEO_TIMESCALE).max(1))
-                            .map_err(|_| {
-                                Mp4AdapterError::InvalidSampleTable(
-                                    "video duration exceeds u32 ticks".into(),
-                                )
-                            })?,
-                    )
-                } else {
-                    None
-                };
+                let duration_ticks = super::timing::video_duration(duration)?;
                 if let VideoConfig::Av2(expected) = config.as_ref() {
                     if self.av2.other_layer(layer_id.as_deref()) {
                         return Err(missing());
@@ -815,7 +924,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         self.writer.write_all(&total_mdat_size.to_be_bytes())?;
         self.writer.seek(SeekFrom::End(0))?;
 
-        let video_plan = if self.video_cfg.is_some() && !self.video_samples.is_empty() {
+        let mut video_plan = if self.video_cfg.is_some() && !self.video_samples.is_empty() {
             let timescale = NonZeroU32::new(VIDEO_TIMESCALE).expect("video media clock");
             Some(prepare_track_timing(
                 &self.video_samples,
@@ -839,12 +948,6 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             None
         };
 
-        // Even without an explicit trim, one track may start a fraction of
-        // a millisecond after the other. Keep edit delays on the sample clock.
-        let movie_scale = audio_plan.as_ref().map_or_else(
-            || NonZeroU32::new(MOVIE_TIMESCALE).unwrap(),
-            |plan| plan.timescale,
-        );
         if let (Some(plan), Some(edit)) = (&mut audio_plan, self.audio_presentation) {
             // Keep stts and mdhd on the decode clock. The edit advances only
             // the first audible PTS and can end partway through the final AU.
@@ -861,6 +964,33 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             plan.span_ticks =
                 u128::from(edit.duration.map_or(available, |d| d.get().min(available)));
         }
+        let (movie_scale, video_media_end) = if let Some(edit) = self.video_presentation {
+            let plan = video_plan.as_mut().ok_or_else(|| {
+                Mp4AdapterError::InvalidSampleTable("video edit requires video samples".into())
+            })?;
+            let end = edit.apply(plan)?;
+            let audio = audio_plan
+                .as_ref()
+                .map(|audio| {
+                    let delta = u64::try_from(audio.first_pts_ns.abs_diff(plan.first_pts_ns))
+                        .map_err(|_| {
+                            Mp4AdapterError::InvalidSampleTable("track delay overflow".into())
+                        })?;
+                    Ok::<_, Mp4AdapterError>((audio.timescale, delta))
+                })
+                .transpose()?;
+            (edit.movie_timescale(audio)?, Some(end))
+        } else {
+            // An audio track can start a fraction of a millisecond after
+            // the video. Keep the edit delay on its native sample clock.
+            (
+                audio_plan.as_ref().map_or_else(
+                    || NonZeroU32::new(MOVIE_TIMESCALE).unwrap(),
+                    |plan| plan.timescale,
+                ),
+                None,
+            )
+        };
         let movie_first_pts_ns = [
             video_plan.as_ref().map(|p| p.first_pts_ns),
             audio_plan.as_ref().map(|p| p.first_pts_ns),
@@ -876,13 +1006,19 @@ impl<W: Write + Seek> Mp4Muxer<W> {
 
         if let (Some(vcfg), Some(plan)) = (&self.video_cfg, video_plan) {
             let timescale = plan.timescale;
-            let (tkhd_duration, edts) =
-                track_presentation(&plan, movie_first_pts_ns, movie_scale, false)?;
+            let (tkhd_duration, edts) = track_presentation(
+                &plan,
+                movie_first_pts_ns,
+                movie_scale,
+                self.video_presentation
+                    .map_or(TrackEdit::None, TrackEdit::Video),
+            )?;
             let SampleTimings {
                 durations,
                 total_duration: media_duration_ticks,
                 ctts: ctts_info,
             } = plan.timings;
+            let media_duration_ticks = video_media_end.unwrap_or(media_duration_ticks);
             max_movie_duration = max_movie_duration.max(tkhd_duration);
 
             let sizes: Vec<u32> = self.video_samples.iter().map(|s| s.size).collect();
@@ -971,7 +1107,8 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 &plan,
                 movie_first_pts_ns,
                 movie_scale,
-                self.audio_presentation.is_some(),
+                self.audio_presentation
+                    .map_or(TrackEdit::None, |_| TrackEdit::Audio),
             )?;
             let SampleTimings {
                 durations,

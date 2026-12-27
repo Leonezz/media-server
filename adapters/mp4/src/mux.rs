@@ -7,8 +7,9 @@ mod tracks;
 
 pub use av2::Av2RemuxEntry;
 pub use boxes::encode_styp_box;
-pub use file::{Mp4Muxer, RemuxSample};
+pub use file::{Mp4Muxer, RemuxSample, VideoPresentation};
 pub(crate) use fragment::{Boundary, FragmentMux, InitKind, PreparedInit};
+pub use timing::{RemuxAudioStart, VideoClipTiming};
 pub(crate) use tracks::{Input, PendingSample, Track, TrackSelection};
 
 use std::{

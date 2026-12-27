@@ -1223,3 +1223,102 @@ fn hybrid_mp4_includes_empty_stbl_fragmented_audio_preroll() {
     assert_eq!(video_dts, Some(21_333_333));
     assert_eq!(audio_dts[1], 21_333_333);
 }
+
+#[test]
+fn video_presentation_uses_the_physical_cts_extent_and_a_common_audio_origin() {
+    use mp4_adapter::mux::VideoPresentation;
+    let sample_movie = |edit: VideoPresentation, pts: [u64; 3], first_dts: u64, audio: bool| {
+        let base = build_h264_and_opus_test_frames();
+        let mut output = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut output).with_video_presentation(edit);
+        mux.write_frame(&base[0])?;
+        if audio {
+            mux.write_frame(&base[1])?;
+            mux.write_frame(&base[3])?;
+        }
+        for (i, pts_ms) in pts.into_iter().enumerate() {
+            let mut frame = base[if i == 0 { 2 } else { 5 }].clone();
+            let MediaFrame::Video { frame_info, .. } = &mut frame else {
+                unreachable!()
+            };
+            frame_info.timestamp = MediaFrameTimestamp::new(
+                pts_ms * 1_000_000,
+                (first_dts + 40 * i as u64) * 1_000_000,
+            );
+            mux.write_frame(&frame)?;
+        }
+        mux.finish()?;
+        let boxes = extract_top_level_boxes(output.get_ref());
+        let (_, raw) = boxes.into_iter().find(|(t, _)| *t == FourCC::MOOV).unwrap();
+        Ok::<_, mp4_adapter::errors::Mp4AdapterError>(MovieBox::decode_exact(raw).unwrap())
+    };
+    let edit = VideoPresentation::try_new(20_000_000, 50_000_000).unwrap();
+    for (pts, first_dts, shift) in [
+        ([40, 120, 80], 0, 40),
+        ([80, 0, 40], 0, 0),
+        ([0, 80, 40], 40, 0),
+    ] {
+        let movie = sample_movie(edit, pts, first_dts, true).unwrap();
+        let scale = movie.mvhd.timescale;
+        assert_eq!(
+            scale,
+            edit.movie_timescale(Some((
+                NonZeroU32::new(48_000).unwrap(),
+                (shift + 20) * 1_000_000
+            )))
+            .unwrap()
+        );
+        assert_eq!(scale.get(), 48_000);
+        let track = &movie.tracks[0];
+        assert_eq!(track.mdia.mdhd.timescale.get(), 90_000);
+        assert_eq!(track.mdia.mdhd.duration, (120 + shift) * 90);
+        assert_eq!(track.mdia.minf.stbl.stsz.sample_count(), 3);
+        let entries = &track.edts.as_ref().unwrap().elst.as_ref().unwrap().entries;
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_empty());
+        assert_eq!(entries[0].segment_duration, (shift + 20) * 48);
+        assert_eq!(entries[1].media_time, ((shift + 20) * 90) as i64);
+        assert_eq!(entries[1].segment_duration, 50 * 48);
+        assert_eq!(track.tkhd.duration, (shift + 70) * 48);
+        assert_eq!(movie.mvhd.duration, track.tkhd.duration);
+    }
+    // A pure tail cut must still emit an edit even when media_time = 0.
+    let tail = VideoPresentation::try_new(0, 49_999_999).unwrap();
+    let movie = sample_movie(tail, [0, 80, 40], 0, false).unwrap();
+    let track = &movie.tracks[0];
+    assert_eq!(movie.mvhd.timescale.get(), 1_000_000_000);
+    assert_eq!(movie.mvhd.duration, 49_999_999);
+    assert_eq!(track.tkhd.duration, 49_999_999);
+    assert_eq!(track.mdia.mdhd.duration, 10_800);
+    let entries = &track.edts.as_ref().unwrap().elst.as_ref().unwrap().entries;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].media_time, 0);
+    assert_eq!(entries[0].segment_duration, 49_999_999);
+    let beyond = VideoPresentation::try_new(40_000_000, 80_000_001).unwrap();
+    assert!(sample_movie(beyond, [0, 80, 40], 0, false).is_err());
+}
+
+#[test]
+fn video_presentation_rejects_unrepresentable_boundaries_and_an_audio_only_movie() {
+    use mp4_adapter::mux::VideoPresentation;
+    for (skip, span) in [(0, 0), (1, 1_000_000), (u64::MAX, 1)] {
+        assert!(VideoPresentation::try_new(skip, span).is_err());
+    }
+    let edit = VideoPresentation::try_new(0, 10_000_000).unwrap();
+    assert!(
+        edit.movie_timescale(Some((NonZeroU32::new(44_100).unwrap(), 1)))
+            .is_err()
+    );
+    assert_eq!(
+        edit.movie_timescale(Some((NonZeroU32::new(48_000).unwrap(), 1)))
+            .unwrap()
+            .get(),
+        3_000_000_000
+    );
+    let base = build_h264_and_opus_test_frames();
+    let mut output = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut output).with_video_presentation(edit);
+    mux.write_frame(&base[1]).unwrap();
+    mux.write_frame(&base[3]).unwrap();
+    assert!(mux.finish().is_err());
+}

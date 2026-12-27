@@ -179,6 +179,21 @@ pub(crate) struct Mp4Records {
         imbl::HashMap<FrameId, mp4_formats::boxes::cenc::SampleEncryptionEntry>,
 }
 
+/// The original edit in media and movie ticks, before decoder normalization
+/// or any alignment applied by a segmented client.
+pub(crate) fn video_edit_plan(
+    session: &AnalysisSession,
+    id: FrameId,
+) -> Option<&mp4_adapter::timeline::VideoEdit> {
+    let mp4 = &session.builtin()?.container_configs.mp4;
+    let record = mp4.frames.get(&id)?;
+    record.clock()?;
+    mp4.video_edits
+        .get(&(record.init, record.source.track_id))?
+        .as_ref()
+        .ok()
+}
+
 pub(crate) fn cenc_track(
     session: &AnalysisSession,
     init: PacketId,

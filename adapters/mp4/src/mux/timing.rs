@@ -1,11 +1,137 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
+use codec_common::audio::AudioPresentation;
+use media_core::sample::SampleClock;
 use mp4_formats::{
     boxes::{EditBox, EditListBox, EditListEntry},
     header::FullBoxHeader,
 };
 
+use super::{VIDEO_TIMESCALE, VideoPresentation};
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
+
+pub(super) fn video_duration(ns: u64) -> Mp4AdapterResult<Option<u32>> {
+    if ns == 0 {
+        return Ok(None);
+    }
+    u32::try_from(rescale_ns_to_ticks(ns, VIDEO_TIMESCALE).max(1))
+        .map(Some)
+        .map_err(|_| Mp4AdapterError::InvalidSampleTable("video duration exceeds u32 ticks".into()))
+}
+
+/// First selected audio packet after adapting its sample description.
+/// Priming signalled inside the codec is not a second movie edit.
+pub struct RemuxAudioStart {
+    pub timescale: NonZeroU32,
+    pub dts_ns: u64,
+    pub presentation: Option<AudioPresentation>,
+}
+
+/// Constant-space preflight for a video cut requiring a presentation edit.
+/// Track the source composition interval separately from the output stts/ctts
+/// clocks. Only the final decode delta comes from the original sample duration.
+pub struct VideoClipTiming {
+    first_dts_ns: u64,
+    source_first: i128,
+    latest: Option<SampleClock>,
+    first: i128,
+    end: i128,
+    last: Option<(u64, i128, SampleClock)>,
+}
+
+impl VideoClipTiming {
+    pub fn new(first_dts_ns: u64) -> Self {
+        Self {
+            first_dts_ns,
+            source_first: i128::MAX,
+            latest: None,
+            first: i128::MAX,
+            end: i128::MIN,
+            last: None,
+        }
+    }
+
+    pub fn push(&mut self, clock: SampleClock, dts_ns: u64, pts_ns: u64) -> Mp4AdapterResult<()> {
+        let invalid = || {
+            Mp4AdapterError::InvalidSampleTable(
+                "video edit spans incompatible or unrepresentable sample clocks".into(),
+            )
+        };
+        if clock.composition_offset == i64::from(i32::MIN) {
+            // The non-output marker is a sentinel, not a negative CTS.
+            return Err(invalid());
+        }
+        let dts = rescale_ns_to_ticks(
+            dts_ns.checked_sub(self.first_dts_ns).ok_or_else(invalid)?,
+            VIDEO_TIMESCALE,
+        );
+        let pts = i128::from(rescale_signed_ns_to_ticks(
+            i128::from(pts_ns) - i128::from(self.first_dts_ns),
+            VIDEO_TIMESCALE,
+        ));
+        if let Some((previous, previous_pts, prior)) = self.last {
+            let delta = dts
+                .checked_sub(previous)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(invalid)?;
+            if clock.timescale != prior.timescale || delta == 0 {
+                return Err(invalid());
+            }
+            self.end = self.end.max(previous_pts + i128::from(delta));
+        }
+        self.first = self.first.min(pts);
+        self.source_first = self.source_first.min(clock.pts());
+        if self.latest.is_none_or(|prior| clock.pts() > prior.pts()) {
+            self.latest = Some(clock);
+        }
+        self.last = Some((dts, pts, clock));
+        Ok(())
+    }
+
+    pub fn finish(
+        self,
+        edit: &crate::timeline::VideoEdit,
+        audio: Option<RemuxAudioStart>,
+    ) -> Mp4AdapterResult<VideoPresentation> {
+        let unknown = || {
+            Mp4AdapterError::InvalidSampleTable(
+                "video edit requires a known final sample duration".into(),
+            )
+        };
+        let (_, pts, clock) = self.last.ok_or_else(unknown)?;
+        let duration = crate::timeline::u_ticks_to_ns(u64::from(clock.duration), clock.timescale);
+        let last_end = pts + i128::from(video_duration(duration)?.ok_or_else(unknown)?);
+        let end = self
+            .latest
+            .and_then(|last| edit.composition_end(last))
+            .ok_or_else(unknown)?;
+        let (skip, span) = edit
+            .clip_ns(self.source_first, end)
+            .map_err(|e| Mp4AdapterError::InvalidSampleTable(e.reason().into()))?;
+        let plan = VideoPresentation::try_new(skip, span)?;
+        plan.check_span((self.end.max(last_end) - self.first) as u128)?;
+        let audio = if let Some(start) = audio {
+            let video = i128::from(self.first_dts_ns)
+                + i128::from(skip)
+                + rescale_signed_ticks_to_ns(
+                    self.first,
+                    NonZeroU32::new(VIDEO_TIMESCALE).unwrap(),
+                )?;
+            let audible = i128::from(start.dts_ns)
+                + rescale_signed_ticks_to_ns(
+                    i128::from(start.presentation.map_or(0, |p| p.skip_samples)),
+                    start.timescale,
+                )?;
+            let delay = u64::try_from(video.abs_diff(audible))
+                .map_err(|_| Mp4AdapterError::InvalidSampleTable("track delay overflow".into()))?;
+            Some((start.timescale, delay))
+        } else {
+            None
+        };
+        plan.movie_timescale(audio)?;
+        Ok(plan)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct AudioEdit {
