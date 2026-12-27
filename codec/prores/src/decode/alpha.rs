@@ -1,15 +1,24 @@
 //! Lossless alpha is run-length coded in slice raster order, independently
 //! of the transform blocks and their quantization matrices.
-use bytes::Buf;
+use std::ops::Range;
+
+use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, BitRead, ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith,
     WireSchema,
 };
 
 use crate::{
-    Alpha, ProResError,
+    Alpha, ProResError, Slice,
     error::{bounded, invalid},
 };
+
+use super::MB;
+
+const MAX_SAMPLES: usize = 8 * MB * MB;
+const SHORT_RUN_BITS: u32 = 4;
+const LONG_RUN_BITS: u32 = 11;
+const FIRST_LONG_RUN_MINUS_ONE: u16 = 1 << SHORT_RUN_BITS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AlphaLayout {
@@ -32,15 +41,133 @@ impl AlphaLayout {
         if !matches!(width_in_mb, 1 | 2 | 4 | 8) {
             return Err(invalid("slice_width", width_in_mb));
         }
-        if !(1..=16).contains(&rows) {
+        if !(1..=MB).contains(&usize::from(rows)) {
             return Err(invalid("alpha_rows", rows));
         }
-        let stride = 16 * usize::from(width_in_mb);
+        let stride = MB * usize::from(width_in_mb);
         Ok(Self {
             depth,
             samples: stride * usize::from(rows),
-            padded: stride * 16,
+            padded: stride * MB,
         })
+    }
+    /// The stored alpha rows are local to one picture, including fields.
+    pub fn for_slice(
+        depth: Alpha,
+        slice: &Slice,
+        picture_height: usize,
+    ) -> Result<Self, ProResError> {
+        let top = usize::from(slice.mb_y) * MB;
+        let rows = picture_height.saturating_sub(top).min(MB);
+        Self::slice(depth, slice.width_in_mb, rows as u8)
+    }
+
+    /// Replay one stored sample without allocating an expanded plane. Finish
+    /// validating the entire partition before publishing the selected run.
+    pub fn trace(self, raw: Bytes, selected: usize) -> Result<AlphaTrace, ProResError> {
+        if selected >= self.samples {
+            return Err(invalid("alpha_sample", selected as u64));
+        }
+        let mut reader = ByteReader::from_bytes(raw);
+        let mut selected_entry = None;
+        let mut bit = 0;
+        scan(&mut reader, self, |entry, depth| {
+            if selected_entry.is_some() {
+                return;
+            }
+            let split = bit + entry.difference.coded_bits(depth);
+            let end = split + entry.run.coded_bits();
+            if entry.samples().contains(&selected) {
+                selected_entry = Some(AlphaTrace {
+                    entry: entry.index,
+                    first: entry.first,
+                    selected,
+                    previous: entry.previous,
+                    difference: entry.difference,
+                    run_length: entry.run.count(),
+                    value: entry.value,
+                    difference_bits: bit..split,
+                    run_bits: split..end,
+                });
+            }
+            bit = end;
+        })?;
+        selected_entry.ok_or_else(|| invalid("alpha_sample", selected as u64))
+    }
+}
+
+/// A complete run and its selected position in slice raster order. Bit
+/// ranges are relative to the first byte of the alpha partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlphaTrace {
+    pub entry: usize,
+    pub first: usize,
+    pub selected: usize,
+    /// The first run uses the normative initial value of −1.
+    pub previous: Option<u16>,
+    pub difference: AlphaDifference,
+    pub run_length: usize,
+    pub value: u16,
+    pub difference_bits: Range<usize>,
+    pub run_bits: Range<usize>,
+}
+
+/// The two alpha_difference codes in RDD 36 Tables 13 and 14.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlphaDifference {
+    Short(ShortDifference),
+    Modulo(ModuloDifference),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.3", semantics = "6.3.3", semantics = "7.1.2")]
+pub struct ShortDifference {
+    /// Magnitude of the short alpha difference minus one.
+    pub abs_minus_one: u8,
+    /// Indicates subtraction of the short difference magnitude when set.
+    pub sign: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.3", semantics = "6.3.3", semantics = "7.1.2")]
+pub struct ModuloDifference {
+    /// Full-width difference added to the preceding alpha value modulo the sample range.
+    pub delta: u16,
+}
+
+#[derive(Clone, Copy, WireSchema)]
+#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.3", semantics = "7.1.2", table = "Table 12")]
+struct ShortRun {
+    /// Four-bit run length minus one, with zero introducing the long form.
+    short_run: u8,
+}
+
+#[derive(Clone, Copy, WireSchema)]
+#[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.3", semantics = "7.1.2", table = "Table 12")]
+struct LongRun {
+    /// Eleven-bit run length minus one for a run of at least seventeen samples.
+    long_run: u16,
+}
+
+#[derive(Clone, Copy)]
+enum Run {
+    Single,
+    Short(ShortRun),
+    Long(LongRun),
+}
+
+struct Entry {
+    index: usize,
+    first: usize,
+    previous: Option<u16>,
+    difference: AlphaDifference,
+    run: Run,
+    value: u16,
+}
+
+impl Entry {
+    fn samples(&self) -> Range<usize> {
+        self.first..self.first + self.run.count()
     }
 }
 
@@ -51,31 +178,9 @@ impl AlphaLayout {
     doc = "Selects a full-precision modular difference instead of a short signed difference."
 )]
 #[wire_transient(
-    delta,
-    doc = "Full-width difference added to the preceding alpha value modulo the sample range."
-)]
-#[wire_transient(
-    abs_minus_one,
-    doc = "Magnitude of the short alpha difference minus one."
-)]
-#[wire_transient(
-    sign,
-    doc = "Indicates subtraction of the short difference magnitude when set."
-)]
-#[wire_transient(
     single,
     table = "Table 12",
     doc = "A set bit assigns the new alpha value to a single sample."
-)]
-#[wire_transient(
-    short_run,
-    table = "Table 12",
-    doc = "Four-bit run length minus one, with zero introducing the long form."
-)]
-#[wire_transient(
-    long_run,
-    table = "Table 12",
-    doc = "Eleven-bit run length minus one for a run of at least seventeen samples."
 )]
 #[wire_transient(
     zero_bit,
@@ -114,85 +219,152 @@ impl WireInspectWith<AlphaLayout> for AlphaSamples {
     type Error = ProResError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: AlphaLayout) -> Result<Self, ProResError> {
-        let f = Self::F;
-        let bits = match ctx.depth {
-            Alpha::Eight => 8,
-            Alpha::Sixteen => 16,
-            Alpha::None => return Err(invalid("alpha_channel_type", 0u8)),
-        };
-        if ctx.samples == 0 {
-            return Err(invalid("alpha_count", 0u8));
+        let mut samples = Vec::new();
+        scan(c, ctx, |entry, _| {
+            if entry.first == 0 {
+                samples.reserve_exact(ctx.samples);
+            }
+            samples.resize(entry.samples().end.min(ctx.samples), entry.value);
+        })?;
+        Ok(Self { samples })
+    }
+}
+
+fn scan<C: ByteCursor>(
+    c: &mut C,
+    ctx: AlphaLayout,
+    mut emit: impl FnMut(Entry, u32),
+) -> Result<(), ProResError> {
+    let f = AlphaSamples::F;
+    let bits = match ctx.depth {
+        Alpha::Eight => 8,
+        Alpha::Sixteen => 16,
+        Alpha::None => return Err(invalid("alpha_channel_type", 0u8)),
+    };
+    if ctx.samples == 0 {
+        return Err(invalid("alpha_count", 0u8));
+    }
+    bounded("alpha samples", ctx.samples, MAX_SAMPLES)?;
+    let len = c.remaining();
+    bounded("component bytes", len, usize::from(u16::MAX))?;
+    let mut tail = [0; 1];
+    c.peek_tail(&mut tail);
+    let pad = tail[0].trailing_zeros().min(7) as usize;
+    c.msb_bits(f.data, len, |b| {
+        let mut previous = None;
+        let mut first = 0;
+        let mut index = 0;
+        // RDD 36 omits bottom padding. Some encoders (prores_ks)
+        // code an entire macroblock row even on the lower edge. Allow
+        // exactly these two lengths, parsing every run in both cases.
+        while first < ctx.padded {
+            if first == ctx.samples && !b.has_bits(pad + 1) {
+                break;
+            }
+            let (difference, run) = b.scope_indexed(f.entry, index, |b| {
+                let delta = AlphaDifference::read(b, bits)?;
+                let run = Run::read(b, ctx.padded - first)?;
+                Ok::<_, ProResError>((delta, run))
+            })?;
+            // Initial −1, modulo wrapping and short endpoint crossings
+            // all use the same reconstruction (RDD 36 §7.1.2).
+            let value =
+                ((previous.map_or(-1, i32::from) + difference.value()) & ((1 << bits) - 1)) as u16;
+            emit(
+                Entry {
+                    index: index as usize,
+                    first,
+                    previous,
+                    difference,
+                    run,
+                    value,
+                },
+                bits,
+            );
+            first += run.count();
+            previous = Some(value);
+            index += 1;
         }
-        bounded("alpha samples", ctx.samples, 2048)?;
-        let len = c.remaining();
-        bounded("component bytes", len, usize::from(u16::MAX))?;
-        let mut tail = [0; 1];
-        c.peek_tail(&mut tail);
-        let pad = tail[0].trailing_zeros().min(7) as usize;
-        c.msb_bits(f.data, len, |b| {
-            let mut samples = Vec::with_capacity(ctx.padded);
-            let mut prev = -1i32;
-            let mut i = 0;
-            // RDD 36 omits bottom padding. Some encoders (prores_ks)
-            // code an entire macroblock row even on the lower edge. Allow
-            // exactly these two lengths, parsing every run in both cases.
-            while samples.len() < ctx.padded {
-                if samples.len() == ctx.samples && !b.has_bits(pad + 1) {
-                    break;
+        super::align(b, f.padding_bit, f.zero_bit)?;
+        if b.has_bits(8) {
+            b.u8_bits(f.trailing_byte, 8)?;
+            return Err(b.field_error(f.trailing_byte, invalid("alpha_trailing_data", len as u64)));
+        }
+        Ok(())
+    })
+}
+
+impl AlphaDifference {
+    fn magnitude_bits(bits: u32) -> u32 {
+        if bits == 8 { 3 } else { 6 }
+    }
+
+    fn read(b: &mut impl BitCursor, bits: u32) -> Result<Self, ProResError> {
+        if b.bit(AlphaSamples::F.escape)? {
+            Ok(Self::Modulo(ModuloDifference {
+                delta: b.u16_bits(ModuloDifference::F.delta, bits)?,
+            }))
+        } else {
+            Ok(Self::Short(ShortDifference {
+                abs_minus_one: b
+                    .u8_bits(ShortDifference::F.abs_minus_one, Self::magnitude_bits(bits))?,
+                sign: b.bit(ShortDifference::F.sign)?,
+            }))
+        }
+    }
+
+    pub fn value(self) -> i32 {
+        match self {
+            Self::Modulo(d) => i32::from(d.delta),
+            Self::Short(d) => {
+                let mag = 1 + i32::from(d.abs_minus_one);
+                if d.sign { -mag } else { mag }
+            }
+        }
+    }
+
+    fn coded_bits(self, bits: u32) -> usize {
+        match self {
+            Self::Modulo(_) => 1 + bits as usize,
+            Self::Short(_) => 2 + Self::magnitude_bits(bits) as usize,
+        }
+    }
+}
+
+impl Run {
+    fn count(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::Short(v) => 1 + usize::from(v.short_run),
+            Self::Long(v) => 1 + usize::from(v.long_run),
+        }
+    }
+
+    fn coded_bits(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::Short(_) => 1 + SHORT_RUN_BITS as usize,
+            Self::Long(_) => 1 + SHORT_RUN_BITS as usize + LONG_RUN_BITS as usize,
+        }
+    }
+
+    fn read(b: &mut impl BitCursor, left: usize) -> Result<Self, ProResError> {
+        if b.bit(AlphaSamples::F.single)? {
+            return Ok(Self::Single);
+        }
+        let short_run = b.u8_bits(ShortRun::F.short_run, SHORT_RUN_BITS)?;
+        if short_run == 0 {
+            let long_run = b.try_map_bits(LongRun::F.long_run, LONG_RUN_BITS, |v| {
+                if v < u64::from(FIRST_LONG_RUN_MINUS_ONE) || v as usize >= left {
+                    return Err(invalid("alpha_run", v + 1));
                 }
-                let (v, n) = b.scope_indexed(f.entry, i, |b| {
-                    let v = alpha(b, prev, bits)?;
-                    let n = run(b, ctx.padded - samples.len())?;
-                    Ok::<_, ProResError>((v, n))
-                })?;
-                samples.resize(samples.len() + n, v as u16);
-                prev = v;
-                i += 1;
-            }
-            super::align(b, f.padding_bit, f.zero_bit)?;
-            if b.has_bits(8) {
-                b.u8_bits(f.trailing_byte, 8)?;
-                return Err(
-                    b.field_error(f.trailing_byte, invalid("alpha_trailing_data", len as u64))
-                );
-            }
-            samples.truncate(ctx.samples);
-            Ok(Self { samples })
-        })
-    }
-}
-
-fn alpha(b: &mut impl BitCursor, prev: i32, bits: u32) -> Result<i32, ProResError> {
-    let f = AlphaSamples::F;
-    let mask = (1 << bits) - 1;
-    if b.bit(f.escape)? {
-        Ok((prev + b.bits(f.delta, bits)? as i32) & mask)
-    } else {
-        let mag = 1 + b.bits(f.abs_minus_one, if bits == 8 { 3 } else { 6 })? as i32;
-        let negative = b.bit(f.sign)?;
-        let value = if negative { prev - mag } else { prev + mag };
-        // The same modulo operation is permitted for short differences
-        // (7.1.2) and needed for encoders that cross the endpoint.
-        Ok(value & mask)
-    }
-}
-
-fn run(b: &mut impl BitCursor, left: usize) -> Result<usize, ProResError> {
-    let f = AlphaSamples::F;
-    if b.bit(f.single)? {
-        return Ok(1);
-    }
-    let short = b.u8_bits(f.short_run, 4)?;
-    if short == 0 {
-        b.try_map_bits(f.long_run, 11, |v| {
-            if v < 16 || v as usize >= left {
-                return Err(invalid("alpha_run", v + 1));
-            }
-            Ok((v + 1) as usize)
-        })
-    } else if usize::from(short) >= left {
-        Err(b.field_error(f.short_run, invalid("alpha_run", short + 1)))
-    } else {
-        Ok(usize::from(short) + 1)
+                Ok(v as u16)
+            })?;
+            Ok(Self::Long(LongRun { long_run }))
+        } else if usize::from(short_run) >= left {
+            Err(b.field_error(ShortRun::F.short_run, invalid("alpha_run", short_run + 1)))
+        } else {
+            Ok(Self::Short(ShortRun { short_run }))
+        }
     }
 }

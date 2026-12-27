@@ -83,10 +83,167 @@ fn lossless_alpha_uses_modulo_and_signed_deltas() {
     cover(&r.tree, 16);
     check(&r.tree, "data.entry[0].delta", 1, 8, 0);
     check(&r.tree, "data.entry[1].abs_minus_one", 11, 3, 2);
+    for (i, (difference, single)) in [(0..9, 9..10), (10..15, 15..16)].into_iter().enumerate() {
+        let trace = ctx.trace(Bytes::copy_from_slice(&raw), i).unwrap();
+        assert_eq!(trace.value, v.samples[i]);
+        assert_eq!(trace.run_length, 1);
+        assert_eq!(
+            (trace.difference_bits, trace.run_bits),
+            (difference, single)
+        );
+    }
     // A one-sample context cannot silently accept another sample.
     assert!(
         AlphaSamples::decode_with_exact(&raw[..], AlphaLayout::exact(Alpha::Eight, 1)).is_err()
     );
+}
+
+#[test]
+fn selected_alpha_run_crosses_a_row_and_matches_the_physical_syntax() {
+    use codec_prores::decode::AlphaDifference;
+    // Modulo +12 for 15 samples, short -3 for 17 more. The second
+    // run begins at column 15 and spans the entire next row.
+    let raw = Bytes::from(pack("1 00001100 0 1110 0 010 1 0 0000 00000010000"));
+    let layout = AlphaLayout::slice(Alpha::Eight, 1, 2).unwrap();
+    let report = AlphaSamples::inspect_bytes_with(raw.clone(), layout);
+    let decoded = report.parsed.unwrap();
+    cover(&report.tree, 40);
+    check(&report.tree, "data.entry[0].short_run", 10, 4, 14);
+    check(&report.tree, "data.entry[1].abs_minus_one", 15, 3, 2);
+    check(&report.tree, "data.entry[1].long_run", 24, 11, 16);
+    for (i, &sample) in decoded.samples.iter().enumerate() {
+        let trace = layout.trace(raw.clone(), i).unwrap();
+        assert_eq!((trace.selected, trace.value), (i, sample));
+        if i < 15 {
+            assert_eq!((trace.entry, trace.first, trace.run_length), (0, 0, 15));
+            assert_eq!(
+                (trace.previous, trace.difference.value(), sample),
+                (None, 12, 11)
+            );
+            assert!(matches!(trace.difference, AlphaDifference::Modulo(_)));
+            assert_eq!((trace.difference_bits, trace.run_bits), (0..9, 9..14));
+        } else {
+            assert_eq!((trace.entry, trace.first, trace.run_length), (1, 15, 17));
+            assert_eq!(
+                (trace.previous, trace.difference.value(), sample),
+                (Some(11), -3, 8)
+            );
+            assert!(matches!(trace.difference, AlphaDifference::Short(_)));
+            assert_eq!((trace.difference_bits, trace.run_bits), (14..19, 19..35));
+        }
+    }
+    for cut in 0..raw.len() {
+        let mut split = std::collections::VecDeque::with_capacity(raw.len());
+        let prefix = split.capacity() - cut;
+        split.resize(prefix, 0);
+        split.extend(&raw[..cut]);
+        split.drain(..prefix);
+        split.extend(&raw[cut..]);
+        assert_eq!(
+            split.as_slices().1.len(),
+            if cut == 0 { 0 } else { raw.len() - cut }
+        );
+        assert_eq!(
+            AlphaSamples::decode_with_exact(split, layout).unwrap(),
+            decoded
+        );
+        // Even the first entry may not escape a later truncation.
+        let bytes = raw.slice(..cut);
+        let error = layout.trace(bytes.clone(), 0).unwrap_err();
+        let inspection = AlphaSamples::inspect_bytes_with(bytes.clone(), layout);
+        assert!(!inspection.tree.diagnostics.is_empty());
+        assert_eq!(
+            inspection.parsed.unwrap_err().to_string(),
+            error.to_string()
+        );
+        assert_eq!(
+            AlphaSamples::decode_with_exact(bytes, layout)
+                .unwrap_err()
+                .to_string(),
+            error.to_string()
+        );
+    }
+    let mut trailing = raw.to_vec();
+    trailing.push(0);
+    assert!(layout.trace(trailing.into(), 0).is_err());
+    assert!(layout.trace(raw, 32).is_err());
+}
+
+#[test]
+fn alpha_selection_is_bounded_and_never_addresses_bottom_padding() {
+    let all = Bytes::from(pack("0 111111 0 0 0000 11111111111"));
+    let layout = AlphaLayout::slice(Alpha::Sixteen, 8, 1).unwrap();
+    let trace = layout.trace(all.clone(), 127).unwrap();
+    assert_eq!((trace.value, trace.run_length), (63, 2048));
+    assert_eq!((trace.difference_bits, trace.run_bits), (0..8, 8..24));
+    assert!(layout.trace(all.clone(), 128).is_err());
+    assert!(matches!(
+        AlphaLayout::exact(Alpha::Eight, 2049).trace(all.clone(), 0),
+        Err(ProResError::Limit {
+            resource: "alpha samples",
+            ..
+        })
+    ));
+    assert!(matches!(
+        AlphaLayout::exact(Alpha::Sixteen, 1).trace(vec![0; 65536].into(), 0),
+        Err(ProResError::Limit {
+            resource: "component bytes",
+            ..
+        })
+    ));
+    assert!(AlphaLayout::exact(Alpha::None, 1).trace(all, 0).is_err());
+    let frame = decode(Bytes::from_static(FLAT), &mut || false)
+        .unwrap()
+        .frame;
+    assert!(frame.slice_at(0, 0).unwrap().alpha(Bytes::new()).is_err());
+}
+
+#[test]
+fn alpha_coordinates_keep_field_parity_and_coded_stride_at_the_crop() {
+    for mode in [0xc4, 0xc8] {
+        let mut raw = FLAT[..28].to_vec();
+        raw[11] = 1;
+        raw[17] = 15;
+        raw[19] = 17;
+        raw[20] = mode;
+        raw[25] = 2;
+        for delta in [0x40, 0x60] {
+            let start = raw.len();
+            raw.extend_from_slice(&FLAT[28..38]);
+            raw.extend_from_slice(&[
+                0x40, 5, 0, 2, 0, 2, 0, 2, 0x82, 0x30, 0x82, 0x30, 0x82, 0x30,
+            ]);
+            raw.extend_from_slice(&[0x80 | delta >> 1, 0, 0, 0x7f, 0x80]);
+            raw[start + 4] = (raw.len() - start) as u8;
+            raw[start + 9] = (raw.len() - start - 10) as u8;
+        }
+        raw[3] = raw.len() as u8;
+        let raw = Bytes::from(raw);
+        let picture = decode(raw.clone(), &mut || false).unwrap();
+        let alpha = picture.alpha.unwrap();
+        assert!(picture.frame.slice_at(15, 0).is_none());
+        for y in 0..17 {
+            let at = picture.frame.slice_at(14, y).unwrap();
+            let first = (y % 2 == 0) == (mode == 0xc4);
+            assert_eq!(at.index, usize::from(!first));
+            let part = at.slice.alpha.unwrap().range();
+            let trace = at.alpha(raw.slice(part.clone())).unwrap();
+            assert_eq!(trace.selected, (y as usize / 2) * 16 + 14);
+            assert_eq!(trace.value, if first { 0x3fff } else { 0x5fff });
+            assert_eq!(trace.value, alpha[15 * y as usize + 14]);
+            assert_eq!(trace.run_length, 256);
+            assert_eq!((trace.difference_bits, trace.run_bits), (0..17, 17..33));
+            assert!(at.alpha(raw.clone()).is_err());
+            let mut hidden = at;
+            hidden.field_point.0 = 15;
+            assert!(hidden.alpha(raw.slice(part.clone())).is_err());
+            let mut corrupt = raw.slice(part.clone()).to_vec();
+            corrupt[4] |= 1; // Selected value intact, nonzero alignment after the run.
+            assert!(
+                matches!(at.alpha(corrupt.into()), Err(ProResError::Partition { offset, .. }) if offset == part.start)
+            );
+        }
+    }
 }
 
 #[test]
