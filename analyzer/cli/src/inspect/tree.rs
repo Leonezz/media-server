@@ -2,7 +2,7 @@
 //! Free text, diagnostic messages and media buffers stay in the session.
 use analyzer_core::{
     AnalysisSession, ByteBacking, EntityAnchor, EvidenceFields, FieldExplanation, FrameId,
-    InspectView, LineageNode,
+    InspectMessage, InspectView, LineageNode,
 };
 use serde_json::{Value, json};
 use wire_codec::{
@@ -94,9 +94,13 @@ impl<'a> Output<'a> {
                     .partial(json!({"code":"unresolved_bit","layer":layer}));
             }
         }
-        if view.error_message.is_some() {
-            self.report
-                .partial(json!({"code":"parse_error","layer":layer}));
+        if let Some(issue) = &view.error_message {
+            self.report.partial(match issue {
+                InspectMessage::Invalid(_) => json!({"code":"parse_error","layer":layer}),
+                InspectMessage::Unsupported { cause, .. } => {
+                    json!({"code":"unsupported_configuration","layer":layer,"cause":cause.code()})
+                }
+            });
         }
         self.layers.push(meta);
         self.tree(

@@ -218,10 +218,11 @@ pub(super) fn inspect_unit(
         if stop() {
             return Err(fail(VideoIssue::Cancelled));
         }
-        error = result.err().map(crate::errors::video_inspection_error);
+        error = result.err();
     }
     // Non-VCL units, unavailable prerequisites and unsupported picture tools
-    // still expose the ordinary syntax. Preserve any reconstruction error.
+    // still expose the ordinary syntax. A local syntax failure is more
+    // specific than a reconstruction failure from an earlier record.
     let tree = match inspected {
         Some(tree) => tree,
         None => {
@@ -229,11 +230,7 @@ pub(super) fn inspect_unit(
             let sets = session.hevc_parameter_sets(unit.id).unwrap_or(&empty);
             let report = HevcNalUnit::inspect_bytes_with(bytes.clone(), sets);
             if let Err(header) = report.parsed {
-                error.get_or_insert_with(|| {
-                    crate::errors::video_inspection_error(fail(VideoIssue::from(
-                        DecodeError::Header(header),
-                    )))
-                });
+                error = Some(local_header_error(id, error, header));
             }
             report.tree
         }
@@ -251,6 +248,35 @@ pub(super) fn inspect_unit(
         },
         bytes,
         tree,
-        error,
+        error.map(crate::errors::video_inspection_error),
     ))
+}
+
+fn local_header_error(
+    id: FrameId,
+    replay: Option<FrameError>,
+    header: codec_hevc::errors::HevcCodecError,
+) -> FrameError {
+    replay
+        .filter(|failure| failure.frame_id() == id)
+        .unwrap_or_else(|| VideoIssue::from(DecodeError::Header(header)).at(id, "hevc.inspect"))
+}
+
+#[test]
+fn local_header_failure_precedes_an_unsupported_reference_only() {
+    use analyzer_core::InspectMessage;
+    use codec_hevc::errors::HevcCodecError;
+
+    let target = FrameId(2);
+    for origin in [FrameId(1), target] {
+        let error = VideoIssue::from(DecodeError::Unsupported("private-feature"))
+            .at(origin, "picture.decode");
+        let failure = local_header_error(target, Some(error), HevcCodecError::NonZeroForbiddenBit);
+        assert_eq!(failure.frame_id(), target);
+        let message = crate::errors::video_inspection_error(failure);
+        assert_eq!(
+            matches!(message, InspectMessage::Unsupported { .. }),
+            origin == target
+        );
+    }
 }

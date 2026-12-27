@@ -218,8 +218,14 @@ impl Outline {
             self.rows.len()
         );
         if let Some(view) = &tab.inspect_view {
-            if tab.inspect_error.is_some() || !view.tree.diagnostics.is_empty() {
-                title += " ! damaged";
+            match view.reported_state() {
+                analyzer_core::DecodeState::Unsupported => title += " · unsupported",
+                analyzer_core::DecodeState::Failed => title += " ! damaged",
+                analyzer_core::DecodeState::Ok => {
+                    if tab.inspect_error.is_some() || !view.tree.diagnostics.is_empty() {
+                        title += " ! damaged";
+                    }
+                }
             }
             if view.tree.output_budget_exhausted || view.expansion_limited() {
                 title += " · limited";

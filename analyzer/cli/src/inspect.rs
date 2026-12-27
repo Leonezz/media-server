@@ -382,10 +382,17 @@ pub(super) fn protect_text(view: &mut InspectView) {
     {
         redact(&mut view.tree);
         view.label = view.profile.badge.to_owned();
-        if view.error_message.is_some() {
-            view.error_message = Some(analyzer_core::InspectMessage::Invalid(
-                "invalid or truncated input".into(),
-            ));
+        use analyzer_core::InspectMessage;
+        if let Some(issue) = &mut view.error_message {
+            *issue = match issue {
+                InspectMessage::Invalid(_) => {
+                    InspectMessage::Invalid("invalid or truncated input".into())
+                }
+                InspectMessage::Unsupported { cause, .. } => InspectMessage::Unsupported {
+                    summary: "unsupported configuration".into(),
+                    cause: yams_diagnostics::Reason::new(cause.code()),
+                },
+            };
         }
     }
 }
@@ -418,5 +425,38 @@ mod tests {
         )
         .unwrap();
         assert!(!text.contains("PRIVATE"), "{text}");
+
+        // A direct layer can report an unsupported tool without a unit page.
+        // Its stable category is public, its display text and fields are not.
+        let anchor = EntityAnchor::Frame(FrameId(0));
+        let stack = session.resolve_lineage(anchor);
+        let slot = &stack.slots[stack.active_slot];
+        let node = &slot.siblings[slot.active_idx];
+        let mut view = inspect_lineage_node(&session, node).unwrap();
+        view.error_message = Some(analyzer_core::InspectMessage::Unsupported {
+            summary: "PRIVATE".into(),
+            cause: yams_diagnostics::reason!("test.tool", name = "PRIVATE"),
+        });
+        protect_text(&mut view);
+        let Some(analyzer_core::InspectMessage::Unsupported { summary, cause }) =
+            &view.error_message
+        else {
+            panic!("redaction changed the error category");
+        };
+        assert!(!summary.contains("PRIVATE"));
+        assert!(cause.fields().is_empty());
+        let mut out = tree::Output::new(&req, &session, anchor);
+        out.layer(0, 0, node, &view, None).unwrap();
+        assert_eq!(
+            out.report.diagnostics[0],
+            serde_json::json!({
+                "code":"unsupported_configuration", "layer":0, "cause":"test.tool",
+            })
+        );
+        assert!(
+            !serde_json::to_string(&out.report)
+                .unwrap()
+                .contains("PRIVATE")
+        );
     }
 }

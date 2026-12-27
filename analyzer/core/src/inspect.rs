@@ -332,7 +332,23 @@ fn from_report<T, E: std::fmt::Display>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeState {
     Ok,
+    Unsupported,
     Failed,
+}
+
+impl DecodeState {
+    // The page map is unordered. A concrete error anywhere takes precedence
+    // over a tool limitation, even if the root reported the limitation first.
+    fn from_messages<'a>(issues: impl Iterator<Item = &'a InspectMessage>) -> Self {
+        let mut state = Self::Ok;
+        for issue in issues {
+            match issue {
+                InspectMessage::Invalid(_) => return Self::Failed,
+                InspectMessage::Unsupported { .. } => state = Self::Unsupported,
+            }
+        }
+        state
+    }
 }
 
 /// The one summary every view renders partial coverage from.
@@ -382,6 +398,7 @@ impl CoverageSummary {
             (DecodeState::Ok, _) if opaque_ranges > 0 => {
                 "raw data retained without validating its internal syntax"
             }
+            (DecodeState::Unsupported, _) => "the decoder does not support this configuration",
             (DecodeState::Failed, _) if opaque_ranges > 0 => {
                 "some data is uninterpreted and the record has a parse error"
             }
@@ -399,13 +416,23 @@ impl CoverageSummary {
 }
 
 impl InspectView {
-    /// Coverage summary that accounts for both the tree and the reported parse error.
+    /// Explicit reports from the record and its expanded units, independent
+    /// of the tree's output budget or the order in which pages were read.
+    pub fn reported_state(&self) -> DecodeState {
+        DecodeState::from_messages(
+            self.error_message
+                .iter()
+                .chain(self.unit_pages.values().flatten()),
+        )
+    }
+
     pub fn coverage_summary(&self) -> Option<CoverageSummary> {
-        let error = self
-            .error_message
-            .as_deref()
-            .or_else(|| self.unit_pages.values().find_map(Option::as_deref));
-        CoverageSummary::new(&self.tree, error)
+        let mut summary = CoverageSummary::new(&self.tree, None)?;
+        let reported = self.reported_state();
+        if reported != DecodeState::Ok {
+            summary.decode = reported;
+        }
+        Some(summary)
     }
 }
 
@@ -755,6 +782,32 @@ mod tests {
             .line();
             assert!(ok.starts_with("Coverage: partial ("), "{ok}");
         }
+
+        let unsupported = InspectMessage::Unsupported {
+            summary: "tool".into(),
+            cause: reason!("test.unsupported"),
+        };
+        let invalid = InspectMessage::Invalid("invalid".into());
+        assert_eq!(
+            DecodeState::from_messages([&unsupported].into_iter()),
+            DecodeState::Unsupported
+        );
+        for messages in [[&invalid, &unsupported], [&unsupported, &invalid]] {
+            assert_eq!(
+                DecodeState::from_messages(messages.into_iter()),
+                DecodeState::Failed
+            );
+        }
+        let line = CoverageSummary {
+            coverage: partial(1, true),
+            decode: DecodeState::Unsupported,
+        }
+        .line();
+        assert!(line.contains("does not support"), "{line}");
+        assert!(
+            !line.contains("parse error") && !line.contains("validated"),
+            "{line}"
+        );
 
         // A root failure or a reported error both count as a failed decode.
         let tree = SyntaxTree {

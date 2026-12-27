@@ -421,14 +421,7 @@ pub(super) fn inspect_unit(
                 }
                 report => report,
             };
-            use analyzer_core::InspectMessage;
-            let issue = error.map(|error| match error {
-                codec_aac::decode::DecodeError::Unsupported { .. } => InspectMessage::Unsupported {
-                    summary: error.to_string(),
-                    cause: error.diagnostic_or("audio.unsupported"),
-                },
-                _ => InspectMessage::Invalid(error.to_string()),
-            });
+            let issue = error.map(|error| AudioIssue::from(error).inspection_message());
             Ok((tree, issue))
         },
     )
