@@ -25,8 +25,8 @@ use media_core::StreamMetadata;
 use mp4_formats::{
     av2_codec::Av2CodecString,
     boxes::{
-        AudioSampleEntryHeader, Av2CodecConfiguration, Av2PixelInformationBox, AvcSampleEntryKind,
-        HandlerType, HevcSampleEntryKind, SampleEntry, VisualSampleEntryHeader,
+        AudioSampleEntryHeader, Av2AlphaRole, Av2CodecConfiguration, Av2PixelInformationBox,
+        AvcSampleEntryKind, HandlerType, HevcSampleEntryKind, SampleEntry, VisualSampleEntryHeader,
         VisualSampleExtensions,
     },
     descriptors::{EsdsBox, ObjectTypeIndication, StreamType},
@@ -36,6 +36,7 @@ use wire_codec::{WireDecode, WireEncode};
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
 mod manifest;
+pub use crate::av2::validate_av2_alpha_plane;
 pub use manifest::ManifestCodecs;
 
 /// Strongly-typed decoded codec configuration for a single MP4 `stsd` entry.
@@ -153,36 +154,45 @@ pub fn validate_av2_sample_dimensions(
     Ok(())
 }
 
+pub(crate) fn decode_av2_entry(
+    entry: &SampleEntry,
+    role: Av2AlphaRole,
+) -> Mp4AdapterResult<DecodedTrackConfig> {
+    let SampleEntry::Av2 {
+        config,
+        visual,
+        pixi,
+        pasp,
+        btrt,
+        visual_ext,
+        ..
+    } = entry
+    else {
+        return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+    };
+    if visual.width == 0 || visual.height == 0 || visual.frame_count != 1 {
+        return Err(Mp4AdapterError::InvalidSampleTable(
+            "AV2 requires nonzero visual dimensions and frame_count equal to one".into(),
+        ));
+    }
+    config.check_pixi(pixi.as_ref(), visual_ext)?;
+    crate::av2::validate_description(config, role)?;
+    Ok(DecodedTrackConfig::Av2 {
+        config: config.clone(),
+        pixi: pixi.clone(),
+        content: crate::av2::external_content(visual_ext, pixi.as_ref(), *pasp)?,
+        has_nclx: visual_ext.colr.is_some(),
+        width: visual.width,
+        height: visual.height,
+        bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
+    })
+}
+
 /// Convert an ISO BMFF `SampleEntry` into YAMS strongly-typed `VideoConfig` / `AudioConfig`.
 pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrackConfig> {
     match entry {
         SampleEntry::PreservedAv2(source) => decode_sample_entry(source.entry()),
-        SampleEntry::Av2 {
-            config,
-            visual,
-            pixi,
-            pasp,
-            btrt,
-            visual_ext,
-            ..
-        } => {
-            if visual.width == 0 || visual.height == 0 || visual.frame_count != 1 {
-                return Err(Mp4AdapterError::InvalidSampleTable(
-                    "AV2 requires nonzero visual dimensions and frame_count equal to one".into(),
-                ));
-            }
-            config.check_pixi(pixi.as_ref(), visual_ext)?;
-            crate::av2::validate_description(config)?;
-            Ok(DecodedTrackConfig::Av2 {
-                config: config.clone(),
-                pixi: pixi.clone(),
-                content: crate::av2::external_content(visual_ext, pixi.as_ref(), *pasp)?,
-                has_nclx: visual_ext.colr.is_some(),
-                width: visual.width,
-                height: visual.height,
-                bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
-            })
-        }
+        SampleEntry::Av2 { .. } => decode_av2_entry(entry, Av2AlphaRole::Colour),
         SampleEntry::Avc {
             kind,
             visual,
@@ -855,7 +865,7 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
             Some(out)
         }
         SampleEntry::Av2 { config, .. } => {
-            crate::av2::validate_description(config).ok()?;
+            crate::av2::validate_description(config, Av2AlphaRole::Colour).ok()?;
             let declared = Av2CodecString::from_configuration(config)?;
             declared.has_defined_limits().then(|| declared.to_string())
         }

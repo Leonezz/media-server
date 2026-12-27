@@ -4,7 +4,8 @@
 use bytes::Bytes;
 use codec_av2::{
     assembly::{
-        Av2AssemblyError, Av2CodedFrame, Av2FrameConfig, Av2TemporalAssembler, Av2TemporalUnit,
+        Av2AssemblyError, Av2CodedFrame, Av2FrameConfig, Av2Output, Av2TemporalAssembler,
+        Av2TemporalUnit,
     },
     atlas::Av2AtlasLayout,
     content::{
@@ -12,14 +13,16 @@ use codec_av2::{
         Av2ContentInterpretation, Av2MatrixCoefficients, Av2ScanType, Av2TransferCharacteristics,
     },
     errors::Av2CodecError,
-    lcr::{Av2LayerConfigurationRecord, Av2LcrLayerType},
+    lcr::{Av2LayerConfigurationRecord, Av2LcrAuxiliaryType, Av2LcrLayerType},
     obu::{Av2Obu, Av2ObuType, GLOBAL_XLAYER_ID},
     ops::{Av2OperatingPointLayers, Av2OpsIntent, Av2OpsLayerSource},
-    seq::{Av2Level, Av2Profile},
+    seq::{Av2ChromaFormat, Av2Level, Av2Profile},
 };
+use media_core::sample::SampleClock;
 use mp4_formats::boxes::{
-    Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind, CmafAv2Sequence,
-    ColourInformationBox, ColourType, PixelAspectRatioBox, PixelChannelId, VisualSampleExtensions,
+    Av2AlphaRole, Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
+    CmafAv2Sequence, ColourInformationBox, ColourType, PixelAspectRatioBox, PixelChannelId,
+    VisualSampleExtensions,
 };
 use wire_codec::{
     WireDecodeWith,
@@ -27,6 +30,26 @@ use wire_codec::{
 };
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
+
+/// Exact correspondence for synchronous AV2 colour and auxiliary samples.
+/// Compare original ticks before conversion to a shared presentation clock.
+/// Zero-duration and non-output samples cannot establish a visible pair.
+pub fn matching_av2_sample_clocks(colour: SampleClock, alpha: SampleClock) -> bool {
+    let comparable =
+        |c: SampleClock| c.duration != 0 && c.composition_offset != i64::from(i32::MIN);
+    // The widest term is a u64 DTS times a u32 timescale.
+    let equal = |a: i128, b: i128| {
+        a * i128::from(alpha.timescale.get()) == b * i128::from(colour.timescale.get())
+    };
+    comparable(colour)
+        && comparable(alpha)
+        && equal(i128::from(colour.dts), i128::from(alpha.dts))
+        && equal(
+            i128::from(colour.composition_offset),
+            i128::from(alpha.composition_offset),
+        )
+        && equal(i128::from(colour.duration), i128::from(alpha.duration))
+}
 
 /// Reserved codes are preserved by the wire reader, but do not establish
 /// profile coverage or an ordered level bound under §3.2.2.4.
@@ -70,6 +93,10 @@ impl SequenceConstraint {
 }
 
 pub(crate) fn single_layer(obu: &Av2Obu) -> Mp4AdapterResult<()> {
+    single_layer_for(obu, Av2AlphaRole::Colour)
+}
+
+fn single_layer_for(obu: &Av2Obu, role: Av2AlphaRole) -> Mp4AdapterResult<()> {
     let header = obu.header();
     let unsupported = || Mp4AdapterError::UnsupportedCodec("multilayer AV2 file track".into());
     if !matches!(header.xlayer_id(), 0 | GLOBAL_XLAYER_ID)
@@ -86,12 +113,22 @@ pub(crate) fn single_layer(obu: &Av2Obu) -> Mp4AdapterResult<()> {
         if let Some(info) = lcr
             .xlayer(0)
             .and_then(|x| x.lcr_embedded_layer_info.as_ref())
-            && (info.lcr_mlayer_map != 1
-                || info
-                    .layer(0)
-                    .is_none_or(|m| m.lcr_layer_type != Av2LcrLayerType::Texture))
         {
-            return Err(unsupported());
+            if info.lcr_mlayer_map != 1 {
+                return Err(unsupported());
+            }
+            let layer = info.layer(0).ok_or_else(unsupported)?;
+            let required = match role {
+                Av2AlphaRole::Colour => (Av2LcrLayerType::Texture, None),
+                Av2AlphaRole::Auxiliary => {
+                    (Av2LcrLayerType::Auxiliary, Some(Av2LcrAuxiliaryType::Alpha))
+                }
+            };
+            if (layer.lcr_layer_type, layer.lcr_auxiliary_type) != required {
+                return Err(Mp4AdapterError::UnsupportedCodec(
+                    "AV2 layer configuration conflicts with the track role".into(),
+                ));
+            }
         }
     }
     if let Some(atlas) = obu.atlas_segment() {
@@ -378,9 +415,12 @@ pub(crate) fn external_content(
     Ok(Some(ci))
 }
 
-pub(crate) fn validate_description(config: &Av2CodecConfiguration) -> Mp4AdapterResult<()> {
+pub(crate) fn validate_description(
+    config: &Av2CodecConfiguration,
+    role: Av2AlphaRole,
+) -> Mp4AdapterResult<()> {
     for obu in config.obus() {
-        single_layer(obu)?;
+        single_layer_for(obu, role)?;
     }
     if config.kind() == Av2SampleEntryKind::Av02
         && !config.obus().iter().any(|o| o.sequence_header().is_some())
@@ -429,6 +469,24 @@ pub(crate) fn decode(
     file_offset: u64,
     raw: Bytes,
 ) -> Mp4AdapterResult<Av2TemporalUnit> {
+    decode_for(
+        assembler,
+        config,
+        pixi,
+        file_offset,
+        raw,
+        Av2AlphaRole::Colour,
+    )
+}
+
+pub(crate) fn decode_for(
+    assembler: &mut Av2TemporalAssembler,
+    config: &Av2CodecConfiguration,
+    pixi: Option<&Av2PixelInformationBox>,
+    file_offset: u64,
+    raw: Bytes,
+    role: Av2AlphaRole,
+) -> Mp4AdapterResult<Av2TemporalUnit> {
     let offset = position(file_offset)?;
     if raw.len() > Av2TemporalAssembler::MAX_UNIT_BYTES {
         return Err(Av2CodecError::Assembly {
@@ -442,7 +500,7 @@ pub(crate) fn decode(
     // doing so cannot redirect a layer or change a picture's parameters.
     // Deliver the actual physical source, including the in-band origins.
     let alternative = has_optional_copies(config, sample.obus()).then(|| assembler.clone());
-    let unit = assemble(assembler, sample, pixi, offset)?;
+    let unit = assemble_for(assembler, sample, pixi, offset, role)?;
     if let Some(mut alternative) = alternative {
         // Only physical errors have a meaningful original byte offset.
         // Never report an offset computed in the shorter hypothetical TU.
@@ -543,16 +601,82 @@ pub(crate) fn assemble(
     pixi: Option<&Av2PixelInformationBox>,
     offset: usize,
 ) -> Mp4AdapterResult<Av2TemporalUnit> {
+    assemble_for(assembler, sample, pixi, offset, Av2AlphaRole::Colour)
+}
+
+fn assemble_for(
+    assembler: &mut Av2TemporalAssembler,
+    sample: Av2Sample,
+    pixi: Option<&Av2PixelInformationBox>,
+    offset: usize,
+    role: Av2AlphaRole,
+) -> Mp4AdapterResult<Av2TemporalUnit> {
     for obu in sample.obus() {
-        single_layer(obu)?;
+        single_layer_for(obu, role)?;
     }
     let unit = assembler.assemble_external_unit(offset, sample.into_obus())?;
-    active(&unit)?;
-    if let Some(pixi) = pixi {
-        require_colour(pixi)?;
-        pixi.validate_direct(&unit)?;
+    match role {
+        Av2AlphaRole::Colour => {
+            active(&unit)?;
+            check_channels(pixi, role)?;
+            if let Some(pixi) = pixi {
+                pixi.validate_direct(&unit)?;
+            }
+        }
+        Av2AlphaRole::Auxiliary => {
+            let pixi = pixi.ok_or(Mp4AdapterError::Av2ConfigurationMismatch)?;
+            validate_av2_alpha_plane(pixi, &unit)?;
+        }
     }
     Ok(unit)
+}
+
+/// AV2-ISOBMFF §3.5.1.1. Validate the single, immediately presented
+/// auxiliary plane supported for composition and lossless copying. This
+/// does not establish a track reference, an edit or a matching colour CTS.
+pub fn validate_av2_alpha_plane(
+    pixi: &Av2PixelInformationBox,
+    unit: &Av2TemporalUnit,
+) -> Mp4AdapterResult<()> {
+    check_channels(Some(pixi), Av2AlphaRole::Auxiliary)?;
+    let config = active(unit)?;
+    single_layer_for(config.sequence(), Av2AlphaRole::Auxiliary)?;
+    if config.syntax().prefix.chroma_format_idc != Av2ChromaFormat::Monochrome {
+        return Err(Mp4AdapterError::UnsupportedCodec(
+            "AV2 external alpha requires a monochrome plane".into(),
+        ));
+    }
+    pair_picture(unit)?;
+    if let Some(layers) = unit.frames()[0].layer_selection() {
+        for source in layers.local().into_iter().chain(layers.global()) {
+            single_layer_for(source.obu(), Av2AlphaRole::Auxiliary)?;
+        }
+    }
+    pixi.validate_direct(unit)?;
+    Ok(())
+}
+
+pub(crate) fn pair_picture(unit: &Av2TemporalUnit) -> Mp4AdapterResult<(u32, u32)> {
+    if let [frame] = unit.frames()
+        && frame.output() == Av2Output::Immediate
+        && frame.header().xlayer_id() == 0
+        && frame.header().mlayer_id() == 0
+        && let Some(size) = frame.display_size()
+    {
+        if let Some(layers) = frame.layer_selection()
+            && (layers.msdo().is_some()
+                || layers.local_atlas().is_some()
+                || layers.global_atlas().is_some())
+        {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 alpha pairing cannot resolve multistream or atlas composition".into(),
+            ));
+        }
+        return Ok(size);
+    }
+    Err(Mp4AdapterError::UnsupportedCodec(
+        "AV2 alpha pairing requires one immediately displayed picture per sample".into(),
+    ))
 }
 
 pub(crate) fn validate_pixels(
@@ -561,20 +685,31 @@ pub(crate) fn validate_pixels(
 ) -> Mp4AdapterResult<()> {
     if let Some(pixi) = pixi {
         pixi.validate_sequence(&selected.syntax().prefix)?;
-        require_colour(pixi)?;
+        check_channels(Some(pixi), Av2AlphaRole::Colour)?;
     }
     Ok(())
 }
 
-fn require_colour(pixi: &Av2PixelInformationBox) -> Mp4AdapterResult<()> {
-    if pixi
-        .channels()
-        .iter()
-        .any(|c| matches!(c.channel_idc, PixelChannelId::Alpha | PixelChannelId::Depth))
-    {
-        return Err(Mp4AdapterError::UnsupportedCodec(
-            "AV2 auxiliary pixel channels".into(),
-        ));
+pub(crate) fn check_channels(
+    pixi: Option<&Av2PixelInformationBox>,
+    role: Av2AlphaRole,
+) -> Mp4AdapterResult<()> {
+    let channels = pixi.map_or(&[][..], Av2PixelInformationBox::channels);
+    match role {
+        Av2AlphaRole::Auxiliary if !matches!(channels, [c] if c.channel_idc == PixelChannelId::Alpha && c.subsampling.is_none()) => {
+            Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 alpha pairing requires one direct full-resolution alpha channel".into(),
+            ))
+        }
+        Av2AlphaRole::Colour
+            if channels.iter().any(|c| {
+                matches!(c.channel_idc, PixelChannelId::Alpha | PixelChannelId::Depth)
+            }) =>
+        {
+            Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 auxiliary pixel channels".into(),
+            ))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }

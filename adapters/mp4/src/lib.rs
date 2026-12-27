@@ -16,6 +16,8 @@ pub mod timeline;
 pub mod track;
 pub mod vod;
 
+pub use av2::matching_av2_sample_clocks;
+
 /// File name hint used by recording inputs and by the default output muxer.
 /// Input parsers still determine fragmentation from the actual boxes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

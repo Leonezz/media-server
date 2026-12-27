@@ -7,7 +7,7 @@ use std::{
 use super::{
     DEFAULT_MAX_FRAGMENT_BYTES, MOVIE_TIMESCALE, Mp4MuxStats, MuxAudioConfig, MuxVideoConfig,
     VIDEO_TIMESCALE,
-    av2::{Av2RemuxEntry, Av2Track, Prepared},
+    av2::{Av2PairSample, Av2PairValidator, Av2RemuxEntry, Av2Track, Prepared},
     build_mux_audio_config, encode_video_sample_payload, require_codec,
     timing::{
         AudioEdit, Cadence, SampleTimings, compute_sample_timings, edit_box, presentation_delay,
@@ -28,10 +28,11 @@ use media_core::{MediaFrame, sample::SampleClock};
 use mp4_formats::{
     boxes::{
         Av2SampleEntryKind, ChunkOffsetBox, CompositionOffsetBox, CttsEntries, CttsEntryV0,
-        CttsEntryV1, EditBox, FileTypeBox, HandlerBox, MediaBox, MediaHeaderBox,
+        CttsEntryV1, EditBox, FileTypeBox, HandlerBox, HandlerType, MediaBox, MediaHeaderBox,
         MediaInformationBox, MovieBox, MovieHeaderBox, SampleDescriptionBox, SampleEntry,
         SampleSizeBox, SampleSizeMode, SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry,
-        SyncSampleBox, TimeToSampleBox, TrackBox, TrackHeaderBox,
+        SyncSampleBox, TimeToSampleBox, TrackBox, TrackHeaderBox, TrackReferenceBox,
+        TrackReferenceTypeBox,
     },
     fourcc::FourCC,
     header::{FullBoxHeader, encode_box},
@@ -346,6 +347,125 @@ fn write_mdat_header_64<W: Write>(writer: &mut W, total_box_size: u64) -> Mp4Ada
     Ok(())
 }
 
+// The colour track owns the media clock and edit. Copy only the proven
+// timing tables, never its chunk offsets, sample sizes, sync flags or slots.
+#[derive(Clone)]
+struct VideoTiming {
+    tkhd: TrackHeaderBox,
+    mdhd: MediaHeaderBox,
+    edts: Option<EditBox>,
+    stts: TimeToSampleBox,
+    ctts: Option<CompositionOffsetBox>,
+}
+
+impl VideoTiming {
+    fn track(
+        self,
+        samples: &[StdSampleRecord],
+        entries: Vec<SampleEntry>,
+        colour_id: Option<u32>,
+    ) -> TrackBox {
+        let tref = colour_id.map(|id| TrackReferenceBox {
+            references: vec![TrackReferenceTypeBox {
+                reference_type: FourCC::CDSC,
+                track_ids: vec![id],
+            }],
+        });
+        let hdlr = if colour_id.is_some() {
+            HandlerBox {
+                handler_type: HandlerType::AuxiliaryVideo,
+                ..HandlerBox::video("AlphaHandler")
+            }
+        } else {
+            HandlerBox::video("VideoHandler")
+        };
+        let sizes: Vec<u32> = samples.iter().map(|s| s.size).collect();
+        let offsets: Vec<u64> = samples.iter().map(|s| s.file_offset).collect();
+        let sync_numbers: Vec<NonZeroU32> = samples
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                s.is_sync
+                    .then(|| NonZeroU32::new((idx + 1) as u32))
+                    .flatten()
+            })
+            .collect();
+        let stss = (sync_numbers.len() != samples.len()).then_some(SyncSampleBox {
+            full_header: FullBoxHeader::new(0, 0),
+            sample_numbers: sync_numbers,
+        });
+
+        TrackBox {
+            tkhd: self.tkhd,
+            tref,
+            trgr: None,
+            edts: self.edts,
+            mdia: MediaBox {
+                mdhd: self.mdhd,
+                hdlr,
+                minf: MediaInformationBox {
+                    media_header: None,
+                    dinf: None,
+                    stbl: SampleTableBox {
+                        stsd: SampleDescriptionBox {
+                            full_header: FullBoxHeader::new(0, 0),
+                            entries,
+                        },
+                        stts: self.stts,
+                        ctts: self.ctts,
+                        stsc: rle_stsc(samples),
+                        stsz: SampleSizeBox {
+                            full_header: FullBoxHeader::new(0, 0),
+                            mode: SampleSizeMode::Variable(sizes),
+                        },
+                        stco: ChunkOffsetBox {
+                            full_header: FullBoxHeader::new(0, 0),
+                            offsets,
+                        },
+                        stss,
+                        sdtp: None,
+                        sbgp: Vec::new(),
+                        sgpd: Vec::new(),
+                        saiz: Vec::new(),
+                        saio: Vec::new(),
+                        senc: None,
+                    },
+                },
+            },
+            udta: None,
+            meta: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct AuxiliaryTrack {
+    validator: Av2PairValidator,
+    entries: Vec<SampleEntry>,
+    samples: Vec<StdSampleRecord>,
+}
+
+enum PairState {
+    Unpaired,
+    Active(Box<AuxiliaryTrack>),
+    // Write + Seek cannot truncate a partially transferred pair.
+    WriteFailed,
+}
+
+impl PairState {
+    fn check(&self, single_video: bool) -> Mp4AdapterResult<()> {
+        match self {
+            Self::WriteFailed => Err(Mp4AdapterError::InvalidSampleTable(
+                "incomplete AV2 colour and alpha write".into(),
+            )),
+            Self::Active(_) if single_video => Err(Mp4AdapterError::UnsupportedCodec(
+                "cannot mix paired AV2 and standalone video".into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Seekable standard ISO BMFF MP4 muxer (`ftyp` + 64-bit `mdat` + finalized trailing `moov`).
 ///
 /// Streams sample payloads straight to `mdat` as [`MediaFrame`]s arrive, records compact sample
@@ -359,6 +479,7 @@ pub struct Mp4Muxer<W: Write + Seek> {
 
     video_cfg: Option<MuxVideoConfig>,
     av2: Av2Track,
+    pair: PairState,
     video_entries: Vec<SampleEntry>,
     video_active_desc_index: NonZeroU32,
     audio_cfg: Option<MuxAudioConfig>,
@@ -395,6 +516,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             header_written: false,
             video_cfg: None,
             av2: Av2Track::new(kind),
+            pair: PairState::Unpaired,
             video_entries: Vec::new(),
             video_active_desc_index: one,
             audio_cfg: None,
@@ -604,6 +726,85 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         Ok(())
     }
 
+    /// Copy one synchronous AV2 colour and auxiliary sample pair verbatim.
+    /// A failed validation leaves both tracks untouched. A transfer failure
+    /// prevents finalizing a file that might contain half of a pair.
+    pub fn write_av2_pair(&mut self, pair: Av2PairSample<'_>) -> Mp4AdapterResult<()> {
+        self.pair.check(false)?;
+        let mut prepared = match &self.pair {
+            PairState::Unpaired => {
+                if self.av2.configured()
+                    || self.video_cfg.is_some()
+                    || !self.pending_video.is_empty()
+                {
+                    return Err(Mp4AdapterError::UnsupportedCodec(
+                        "cannot mix paired AV2 and standalone video".into(),
+                    ));
+                }
+                Av2PairValidator::default().prepare(&pair)?
+            }
+            PairState::Active(track) => track.validator.prepare(&pair)?,
+            PairState::WriteFailed => unreachable!("checked file state"),
+        };
+        let overflow =
+            || Mp4AdapterError::InvalidSampleTable("AV2 sample or file size overflow".into());
+        let size = u32::try_from(pair.colour.payload.len()).map_err(|_| overflow())?;
+        let alpha_size = u32::try_from(pair.alpha.payload.len()).map_err(|_| overflow())?;
+        let total = u64::from(size) + u64::from(alpha_size);
+        let mut track = match std::mem::replace(&mut self.pair, PairState::WriteFailed) {
+            PairState::Active(track) => track,
+            PairState::Unpaired => Box::<AuxiliaryTrack>::default(),
+            PairState::WriteFailed => unreachable!("checked file state"),
+        };
+        self.ensure_file_header()?;
+        let end = self.bytes_written.checked_add(total).ok_or_else(overflow)?;
+        self.writer.write_all(&pair.colour.payload)?;
+        self.writer.write_all(&pair.alpha.payload)?;
+
+        let (dts_ticks, pts_ticks) = prepared.ticks();
+        let colour = StdSampleRecord {
+            file_offset: self.bytes_written,
+            size,
+            dts_ticks,
+            pts_ticks,
+            is_sync: pair.colour.is_sync,
+            intrinsic_duration_ticks: Some(prepared.duration),
+            sample_description_index: prepared.colour.slot,
+        };
+        track.samples.push(StdSampleRecord {
+            file_offset: self.bytes_written + u64::from(size),
+            size: alpha_size,
+            is_sync: pair.alpha.is_sync,
+            sample_description_index: prepared.alpha.slot,
+            ..colour
+        });
+        self.video_samples.push(colour);
+        self.video_first_dts_ns.get_or_insert(pair.colour.dts_ns);
+        self.video_last_dts_ticks = dts_ticks;
+        self.video_cadence = self.video_cadence.after(pair.colour.dts_ns).0;
+        self.mdat_payload_bytes += total;
+        self.bytes_written = end;
+
+        if let Some(mut cfg) = prepared.colour.description.take() {
+            if let Some(previous) = &self.video_cfg {
+                cfg.width = cfg.width.max(previous.width);
+                cfg.height = cfg.height.max(previous.height);
+            }
+            if prepared.colour.slot.get() as usize > self.video_entries.len() {
+                self.video_entries.push(cfg.entry.clone());
+            }
+            self.video_cfg = Some(cfg);
+        }
+        if let Some(cfg) = prepared.alpha.description.take()
+            && prepared.alpha.slot.get() as usize > track.entries.len()
+        {
+            track.entries.push(cfg.entry);
+        }
+        track.validator.commit(prepared);
+        self.pair = PairState::Active(track);
+        Ok(())
+    }
+
     /// Select the original AV2 sample entry and its active configuration
     /// before copying samples with [Self::write_sample]. A description
     /// change takes effect only at a validated closed random access point.
@@ -612,6 +813,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         entry: &Av2RemuxEntry,
         header: &MediaFrame,
     ) -> Mp4AdapterResult<()> {
+        self.pair.check(true)?;
         let (config, layer) = entry.checked(header)?;
         self.check_pending_video(VideoCodecCommon::AV2, layer)?;
         if self.av2.other_layer(layer) {
@@ -632,6 +834,8 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         config: &MediaFrame,
         sample: RemuxSample,
     ) -> Mp4AdapterResult<()> {
+        self.pair
+            .check(matches!(config, MediaFrame::VideoConfig { .. }))?;
         let missing =
             || Mp4AdapterError::InvalidSampleTable("missing active sample description".into());
         let duration = crate::timeline::u_ticks_to_ns(
@@ -718,6 +922,10 @@ impl<W: Write + Seek> Mp4Muxer<W> {
 
     /// Push one [`MediaFrame`] into the muxer.
     pub fn write_frame(&mut self, frame: &MediaFrame) -> Mp4AdapterResult<()> {
+        self.pair.check(matches!(
+            frame,
+            MediaFrame::VideoConfig { .. } | MediaFrame::Video { .. }
+        ))?;
         match frame {
             MediaFrame::VideoConfig {
                 config, layer_id, ..
@@ -894,6 +1102,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
 
     /// Finalize the `mdat` header size and write trailing `moov` box.
     pub fn finish(mut self) -> Mp4AdapterResult<Mp4MuxStats> {
+        self.pair.check(false)?;
         if !self.pending_video.is_empty() || !self.pending_audio.is_empty() {
             return Err(Mp4AdapterError::InvalidSampleTable(
                 "end of input while waiting for track configuration".into(),
@@ -1025,23 +1234,6 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             let media_duration_ticks = plan.media_end;
             max_movie_duration = max_movie_duration.max(tkhd_duration);
 
-            let sizes: Vec<u32> = self.video_samples.iter().map(|s| s.size).collect();
-            let offsets: Vec<u64> = self.video_samples.iter().map(|s| s.file_offset).collect();
-            let sync_numbers: Vec<NonZeroU32> = self
-                .video_samples
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, s)| {
-                    s.is_sync
-                        .then(|| NonZeroU32::new((idx + 1) as u32))
-                        .flatten()
-                })
-                .collect();
-            let stss = (sync_numbers.len() != self.video_samples.len()).then_some(SyncSampleBox {
-                full_header: FullBoxHeader::new(0, 0),
-                sample_numbers: sync_numbers,
-            });
-
             let mut tkhd = TrackHeaderBox::default_video(
                 next_track_id,
                 vcfg.width.min(u32::from(u16::MAX)) as u16,
@@ -1062,48 +1254,26 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 duration: media_duration_ticks,
                 language: *b"und",
             };
-            tracks.push(TrackBox {
+            let timing = VideoTiming {
                 tkhd,
-                tref: None,
-                trgr: None,
+                mdhd,
                 edts,
-                mdia: MediaBox {
-                    mdhd,
-                    hdlr: HandlerBox::video("VideoHandler"),
-                    minf: MediaInformationBox {
-                        media_header: None,
-                        dinf: None,
-                        stbl: SampleTableBox {
-                            stsd: SampleDescriptionBox {
-                                full_header: FullBoxHeader::new(0, 0),
-                                entries: self.video_entries.clone(),
-                            },
-                            stts: rle_stts(&durations)?,
-                            ctts: ctts_info
-                                .map(|(neg, offs)| rle_ctts(neg, &offs))
-                                .transpose()?,
-                            stsc: rle_stsc(&self.video_samples),
-                            stsz: SampleSizeBox {
-                                full_header: FullBoxHeader::new(0, 0),
-                                mode: SampleSizeMode::Variable(sizes),
-                            },
-                            stco: ChunkOffsetBox {
-                                full_header: FullBoxHeader::new(0, 0),
-                                offsets,
-                            },
-                            stss,
-                            sdtp: None,
-                            sbgp: Vec::new(),
-                            sgpd: Vec::new(),
-                            saiz: Vec::new(),
-                            saio: Vec::new(),
-                            senc: None,
-                        },
-                    },
-                },
-                udta: None,
-                meta: None,
-            });
+                stts: rle_stts(&durations)?,
+                ctts: ctts_info
+                    .map(|(neg, offs)| rle_ctts(neg, &offs))
+                    .transpose()?,
+            };
+            let auxiliary = if let PairState::Active(track) = self.pair {
+                let mut alpha = timing.clone();
+                let colour_id = next_track_id;
+                next_track_id += 1;
+                alpha.tkhd.track_id = next_track_id;
+                Some(alpha.track(&track.samples, track.entries, Some(colour_id)))
+            } else {
+                None
+            };
+            tracks.push(timing.track(&self.video_samples, self.video_entries, None));
+            tracks.extend(auxiliary);
             next_track_id += 1;
         }
 

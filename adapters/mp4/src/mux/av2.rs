@@ -3,7 +3,7 @@
 
 mod projection;
 mod remux;
-pub use remux::Av2RemuxEntry;
+pub use remux::{Av2AlphaEntry, Av2PairSample, Av2PairValidator, Av2RemuxEntry};
 
 use std::sync::Arc;
 
@@ -14,9 +14,9 @@ use codec_av2::{
 };
 use codec_common::video::VideoCodecCommon;
 use mp4_formats::boxes::{
-    Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox, Av2SampleEntryKind,
-    InBandAv2CodecConfigurationBox, PixelChannelId, PixelSubsampling, SampleEntry,
-    VisualSampleEntryHeader, VisualSampleExtensions,
+    Av2AlphaRole, Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox,
+    Av2SampleEntryKind, InBandAv2CodecConfigurationBox, PixelChannelId, PixelSubsampling,
+    SampleEntry, VisualSampleEntryHeader, VisualSampleExtensions,
 };
 use wire_codec::WireEncode;
 
@@ -135,7 +135,7 @@ impl Av2Track {
                 )
             }
         };
-        av2::validate_description(&binding)?;
+        av2::validate_description(&binding, Av2AlphaRole::Colour)?;
         let chroma = presentation
             .chroma
             .map(|position| PixelSubsampling::for_av2_chroma(seq.chroma_format_idc, position))

@@ -1,6 +1,9 @@
 //! A file copy keeps its original declaration. The active frame headers
 //! alone do not describe unselected sequences, au2C maxima or ICC data.
 
+mod pair;
+pub use pair::{Av2AlphaEntry, Av2PairSample, Av2PairValidator};
+
 use std::{collections::BTreeMap, fmt, num::NonZeroU32, sync::Arc};
 
 use bytes::Bytes;
@@ -11,7 +14,8 @@ use codec_av2::{
 use codec_common::video::{VideoCodecCommon, VideoConfig};
 use media_core::MediaFrame;
 use mp4_formats::boxes::{
-    Av2CodecConfiguration, Av2PixelInformationBox, Av2SourceEntry, ColourType, SampleEntry,
+    Av2AlphaRole, Av2CodecConfiguration, Av2PixelInformationBox, Av2SourceEntry, ColourType,
+    SampleEntry,
 };
 use wire_codec::WireDecode;
 
@@ -19,7 +23,7 @@ use super::{Av2Track, MuxVideoConfig, Plan, Target, projection};
 use crate::{
     av2,
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    track::{DecodedTrackConfig, decode_sample_entry, validate_av2_sample_dimensions},
+    track::{DecodedTrackConfig, decode_av2_entry, validate_av2_sample_dimensions},
 };
 
 /// A clear AV2 declaration eligible for remux into a self-contained file.
@@ -59,6 +63,14 @@ impl Av2RemuxEntry {
     /// The one-based index is local to the original track. Two identical
     /// entries may be distinct decoder reset points in the same stsd.
     pub fn decode_exact(bytes: Bytes, description_index: u32) -> Mp4AdapterResult<Self> {
+        Self::decode_for(bytes, description_index, Av2AlphaRole::Colour)
+    }
+
+    fn decode_for(
+        bytes: Bytes,
+        description_index: u32,
+        role: Av2AlphaRole,
+    ) -> Mp4AdapterResult<Self> {
         let description_index = NonZeroU32::new(description_index).ok_or_else(|| {
             Mp4AdapterError::InvalidSampleTable("AV2 source description index is zero".into())
         })?;
@@ -87,13 +99,15 @@ impl Av2RemuxEntry {
         }
         let DecodedTrackConfig::Av2 {
             config,
+            pixi,
             content,
             has_nclx,
             ..
-        } = decode_sample_entry(source.entry())?
+        } = decode_av2_entry(source.entry(), role)?
         else {
             unreachable!("AV2 source binding")
         };
+        av2::check_channels(pixi.as_ref(), role)?;
         // Validate the complete external bank before accepting a candidate
         // for preview, even if the first picture uses only a subset.
         av2::bind(&config, 0)?;
