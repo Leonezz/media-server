@@ -1,6 +1,8 @@
 pub mod auth;
 #[cfg(feature = "tls-server")]
 pub mod dtls;
+#[cfg(feature = "live-ingress")]
+pub mod ingress;
 pub mod params;
 #[cfg(feature = "playback")]
 pub mod playback;
@@ -8,3 +10,4 @@ pub mod playback;
 pub mod tcp;
 #[cfg(feature = "tls-server")]
 pub mod tls;
+pub mod udp;

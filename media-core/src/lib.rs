@@ -144,7 +144,7 @@ impl MediaFrame {
             Self::AudioConfig { config, .. } => {
                 size_of::<AudioConfig>()
                     + match config.as_ref() {
-                        AudioConfig::AAC(c) => size_of_val(c.as_ref()),
+                        AudioConfig::AAC(c) => size_of_val(c.as_ref()) + c.retained_heap_bytes(),
                         AudioConfig::Mp3(_)
                         | AudioConfig::Ac3(_)
                         | AudioConfig::G711(_)
@@ -291,9 +291,15 @@ impl MediaFrame {
         }
     }
 
-    pub fn set_presentation_timestamp_ms(&mut self, pts_ms: u64) {
-        let ts = pts_ms.checked_mul(1_000_000).unwrap();
+    /// Try to set the presentation timestamp from milliseconds, returning `None` on `u64` overflow.
+    pub fn try_set_presentation_timestamp_ms(&mut self, pts_ms: u64) -> Option<()> {
+        let ts = pts_ms.checked_mul(1_000_000)?;
         self.set_presentation_timestamp_ns(ts);
+        Some(())
+    }
+
+    pub fn set_presentation_timestamp_ms(&mut self, pts_ms: u64) {
+        self.set_presentation_timestamp_ns(pts_ms.saturating_mul(1_000_000));
     }
 
     pub fn set_decode_timestamp_ns(&mut self, dts_nano: u64) {
@@ -314,9 +320,15 @@ impl MediaFrame {
         }
     }
 
-    pub fn set_decode_timestamp_ms(&mut self, dts_ms: u64) {
-        let ts = dts_ms.checked_mul(1_000_000).unwrap();
+    /// Try to set the decode timestamp from milliseconds, returning `None` on `u64` overflow.
+    pub fn try_set_decode_timestamp_ms(&mut self, dts_ms: u64) -> Option<()> {
+        let ts = dts_ms.checked_mul(1_000_000)?;
         self.set_decode_timestamp_ns(ts);
+        Some(())
+    }
+
+    pub fn set_decode_timestamp_ms(&mut self, dts_ms: u64) {
+        self.set_decode_timestamp_ns(dts_ms.saturating_mul(1_000_000));
     }
 
     #[inline]
@@ -481,6 +493,25 @@ mod retained_tests {
     use codec_opus::head::OpusChannelMapping;
 
     #[test]
+    fn aac_structured_audio_charges_symbol_names_in_addition_to_the_asc() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        let retained = |len: u8| {
+            // AOT 15, one symbol table, one name consisting of repeated ASCII 'A'.
+            let mut raw = vec![0x7a, 0x15, 0, 1, (len << 4) | 4];
+            raw.extend(std::iter::repeat_n(0x14, usize::from(len - 1)));
+            raw.push(0x10);
+            let cfg = AudioConfig::AAC(Box::new(AudioSpecificConfig::parse(&raw).unwrap()));
+            MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: cfg.audio_format().unwrap(),
+                config: Box::new(cfg),
+            }
+            .retained_bytes()
+        };
+        assert_eq!(retained(15) - retained(1), 14);
+    }
+
+    #[test]
     fn reserved_opus_mapping_is_charged_by_payload_length() {
         let config = |len| {
             let cfg = AudioConfig::Opus(OpusConfig {
@@ -502,5 +533,26 @@ mod retained_tests {
             config(1024).retained_bytes() - config(0).retained_bytes(),
             1024
         );
+    }
+
+    #[test]
+    fn timestamp_ms_setters_saturate_and_try_setters_report_overflow() {
+        let mut frame = MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::KeyFrame,
+                codec_common::audio::SampleRate::Hz48000,
+                codec_common::audio::SampleFormat::S16,
+                codec_common::audio::ChannelLayout::Stereo,
+                0,
+            ),
+            payload: Bytes::new(),
+        };
+        assert_eq!(frame.try_set_presentation_timestamp_ms(u64::MAX), None);
+        assert_eq!(frame.try_set_decode_timestamp_ms(u64::MAX), None);
+        frame.set_presentation_timestamp_ms(u64::MAX);
+        assert_eq!(frame.get_presentation_timestamp_ns(), u64::MAX);
+        frame.set_decode_timestamp_ms(u64::MAX);
+        assert_eq!(frame.get_decode_timestamp_ns(), u64::MAX);
     }
 }

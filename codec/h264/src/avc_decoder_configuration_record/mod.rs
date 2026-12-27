@@ -72,6 +72,7 @@ impl ParameterSetInAvcDecoderConfigurationRecord<Pps> {
 )]
 #[wire_transient(
     nalu_length,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Length of a parameter-set NAL unit, encoded as a fixed 16-bit integer."
 )]
@@ -159,6 +160,7 @@ impl SpsExtRelated {
 )]
 #[wire_transient(
     nalu_length,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Length of a parameter-set NAL unit, encoded as a fixed 16-bit integer."
 )]

@@ -25,7 +25,7 @@ use stream_center::{
     stream_source::{PlayProtocol, PublishProtocol},
 };
 use stream_types::EndpointInfo;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tracing::Instrument;
 use utils::random::{random_u32, uniform_random_f64};
 use uuid::Uuid;
@@ -287,7 +287,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                             n => self.engine.feed_inbound(&scratch[..n]),
                         }
                     }
-                    written = self.writer.write(self.engine.out_buf()), if self.engine.has_pending_outbound() => {
+                    written = self.writer.commit_prefix(self.engine.out_buf()), if self.engine.has_pending_outbound() => {
                         super::advance_tcp_write(&mut self.engine, written?)?;
                     }
                 }
@@ -583,7 +583,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                     RtspStatus::MethodNotValidInThisState,
                 ));
             }
-            let ActiveRtspRole::Described { multicast, .. } = &mut self.role else {
+            let ActiveRtspRole::Described {
+                multicast, source, ..
+            } = &mut self.role
+            else {
                 return Ok(rtsp_server_simple_response(
                     RtspStatus::MethodNotValidInThisState,
                 ));
@@ -598,7 +601,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             for lease in &mut leases {
                 lease.activate();
             }
-            self.role = ActiveRtspRole::PlayingMulticast(leases);
+            self.role = ActiveRtspRole::PlayingMulticast {
+                leases,
+                _source: source.take(),
+            };
             self.engine
                 .mark_playing(effective.options().tracks().video());
             return Ok(rtsp_server_simple_response(RtspStatus::OK));
