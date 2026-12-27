@@ -124,6 +124,10 @@ mod tests {
         assert!(raw.contains("200 OK"), "unexpected response: {raw}");
         assert!(raw.contains("\"port\":1935"));
         assert!(raw.contains("\"port\":8554"));
+        let info: cluster_types::node::ServerInfo =
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(info.rtmp_port().unwrap().get(), 1935);
+        assert_eq!(info.httpflv_port().unwrap().get(), addr.port());
 
         // 2. Verify GET /rest/v1/events/stream?stream=live/cam1 SSE push
         let sse_sock = TcpStream::connect(addr).await.unwrap();

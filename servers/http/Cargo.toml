@@ -16,6 +16,7 @@ cpu-profiling = ["cpu-stats", "observability/cpu-profiling"]
 otlp = ["observability/otlp"]
 
 [dependencies]
+cluster-types = { workspace = true }
 media-event-dispatch = { workspace = true }
 media-events = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }

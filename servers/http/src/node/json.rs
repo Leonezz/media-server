@@ -3,6 +3,9 @@
 use std::time::SystemTime;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use cluster_types::node::{
+    self, Catalog, Event, Listener, Membership, Phase, Published, Server, Track, TracksChanged,
+};
 use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
@@ -36,30 +39,16 @@ where
     }
 }
 
-#[derive(Serialize)]
-struct Catalog<T> {
-    revision: u64,
-    items: T,
-}
-
-#[derive(Serialize)]
-struct Server {
-    server_revision: u64,
-    state: &'static str,
-}
-
-impl From<Versioned<ServerState>> for Server {
-    fn from(server: Versioned<ServerState>) -> Self {
-        Self {
-            server_revision: server.revision.0,
-            state: match server.value {
-                ServerState::Starting => "starting",
-                ServerState::Ready => "ready",
-                ServerState::Draining => "draining",
-                ServerState::Stopped => "stopped",
-                ServerState::Failed => "failed",
-            },
-        }
+fn server_state(server: Versioned<ServerState>) -> Server {
+    Server {
+        server_revision: server.revision.0,
+        state: match server.value {
+            ServerState::Starting => node::ServerState::Starting,
+            ServerState::Ready => node::ServerState::Ready,
+            ServerState::Draining => node::ServerState::Draining,
+            ServerState::Stopped => node::ServerState::Stopped,
+            ServerState::Failed => node::ServerState::Failed,
+        },
     }
 }
 
@@ -76,16 +65,10 @@ pub(super) fn snapshot(source: &NodeSnapshot) -> impl Serialize + '_ {
         relays: Option<Catalog<R>>,
     }
 
-    #[derive(Serialize)]
-    struct Listener {
-        protocol: &'static str,
-        port: u16,
-    }
-
     let server = &source.server;
     Snapshot {
         instance_id: server.instance_id,
-        server: server.state.into(),
+        server: server_state(server.state),
         started_at: timestamp(server.started_at),
         listeners: Items(server.listeners.iter().map(|listener| Listener {
             protocol: match listener.protocol {
@@ -103,7 +86,7 @@ pub(super) fn snapshot(source: &NodeSnapshot) -> impl Serialize + '_ {
                 ListenerProtocol::RistUdp => "rist_udp",
                 ListenerProtocol::Gb28181Sip => "gb28181_sip",
             },
-            port: listener.port.get(),
+            port: listener.port,
         })),
         capacity: capacity(&source.capacity),
         publications: Catalog {
@@ -156,32 +139,17 @@ impl Serialize for Id {
     }
 }
 
-#[derive(Serialize)]
-struct Key<'a> {
-    app: &'a str,
-    stream: &'a str,
-    publication_id: Id,
-}
+type Key<'a> = node::KeyFields<&'a str, Id>;
 
-impl<'a> From<&'a PublicationKey> for Key<'a> {
-    fn from(key: &'a PublicationKey) -> Self {
-        Self {
-            app: key.stream_id.app(),
-            stream: key.stream_id.stream_name(),
-            publication_id: Id(key.id),
-        }
+fn publication_key(key: &PublicationKey) -> Key<'_> {
+    Key {
+        app: key.stream_id.app(),
+        stream: key.stream_id.stream_name(),
+        publication_id: Id(key.id),
     }
 }
 
-#[derive(Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum Track {
-    Unknown,
-    Absent,
-    Present { codec: &'static str, revision: u64 },
-}
-
-fn track<C>(state: &TrackState<C>, name: fn(&C) -> &'static str) -> Track {
+fn track<C>(state: &TrackState<C>, name: fn(&C) -> &'static str) -> Track<&'static str> {
     match state {
         TrackState::Unknown => Track::Unknown,
         TrackState::Absent => Track::Absent,
@@ -192,24 +160,15 @@ fn track<C>(state: &TrackState<C>, name: fn(&C) -> &'static str) -> Track {
     }
 }
 
-#[derive(Serialize)]
-struct Tracks<'a> {
-    primary_rid: Option<&'a str>,
-    audio: Track,
-    video: Track,
-    audio_sample: Option<u64>,
-    video_key: Option<u64>,
-}
+type Tracks<'a> = node::Tracks<&'a str>;
 
-impl<'a> From<&'a PrimaryTracks> for Tracks<'a> {
-    fn from(tracks: &'a PrimaryTracks) -> Self {
-        Self {
-            primary_rid: tracks.primary_rid.as_ref().map(|id| id.as_str()),
-            audio: track(&tracks.audio, AudioCodecCommon::get_codec_name),
-            video: track(&tracks.video, VideoCodecCommon::get_codec_name),
-            audio_sample: tracks.audio_sample.map(|rev| rev.0),
-            video_key: tracks.video_key.map(|rev| rev.0),
-        }
+fn primary_tracks(tracks: &PrimaryTracks) -> Tracks<'_> {
+    Tracks {
+        primary_rid: tracks.primary_rid.as_ref().map(|id| id.as_str()),
+        audio: track(&tracks.audio, AudioCodecCommon::get_codec_name),
+        video: track(&tracks.video, VideoCodecCommon::get_codec_name),
+        audio_sample: tracks.audio_sample.map(|rev| rev.0),
+        video_key: tracks.video_key.map(|rev| rev.0),
     }
 }
 
@@ -262,7 +221,7 @@ struct Publication<'a> {
     #[serde(with = "Origin")]
     publisher: Publisher,
     started_at: String,
-    phase: &'static str,
+    phase: Phase,
     source_revision: u64,
     subscriptions: usize,
     tracks: Tracks<'a>,
@@ -275,16 +234,16 @@ impl<'a> From<&'a PublicationInfo> for Publication<'a> {
     fn from(info: &'a PublicationInfo) -> Self {
         let source = &info.source.value;
         Self {
-            key: (&info.key).into(),
+            key: publication_key(&info.key),
             publisher: info.publisher,
             started_at: timestamp(info.started_at),
             phase: match info.phase {
-                PublicationPhase::Active => "active",
-                PublicationPhase::Closing => "closing",
+                PublicationPhase::Active => Phase::Active,
+                PublicationPhase::Closing => Phase::Closing,
             },
             source_revision: info.source.revision.0,
             subscriptions: source.subscriptions,
-            tracks: (&source.tracks).into(),
+            tracks: primary_tracks(&source.tracks),
             layers: Layers(&source.layers),
             subscription_slots: info.subscription_slots,
         }
@@ -344,27 +303,22 @@ impl<'a> Relay<'a> {
 #[serde(untagged)]
 enum Change<'a> {
     Published {
-        catalog_revision: u64,
-        key: Key<'a>,
+        #[serde(flatten)]
+        publication: Published<Key<'a>, Tracks<'a>>,
         #[serde(with = "Origin")]
         publisher: Publisher,
         started_at: String,
-        tracks: Tracks<'a>,
         layers: Layers<'a>,
     },
-    Closing {
-        catalog_revision: u64,
-        key: Key<'a>,
-    },
+    Closing(Membership<Key<'a>>),
     Unpublished {
-        catalog_revision: u64,
-        key: Key<'a>,
+        #[serde(flatten)]
+        publication: Membership<Key<'a>>,
         reason: &'static str,
     },
     Tracks {
-        source_revision: u64,
-        key: Key<'a>,
-        tracks: Tracks<'a>,
+        #[serde(flatten)]
+        change: TracksChanged<Key<'a>, Tracks<'a>>,
         layers: Layers<'a>,
     },
     SubscriptionCount {
@@ -391,13 +345,15 @@ pub(super) fn event(fact: &MediaEvent) -> (&'static str, impl Serialize + '_) {
             tracks,
             layers,
         } => (
-            "published",
+            Event::PUBLISHED,
             Change::Published {
-                catalog_revision: catalog_revision.0,
-                key: key.into(),
+                publication: Published {
+                    catalog_revision: catalog_revision.0,
+                    key: publication_key(key),
+                    tracks: primary_tracks(tracks),
+                },
                 publisher: *publisher,
                 started_at: timestamp(*started_at),
-                tracks: tracks.into(),
                 layers: Layers(layers),
             },
         ),
@@ -405,21 +361,23 @@ pub(super) fn event(fact: &MediaEvent) -> (&'static str, impl Serialize + '_) {
             catalog_revision,
             key,
         } => (
-            "closing",
-            Change::Closing {
+            Event::CLOSING,
+            Change::Closing(Membership {
                 catalog_revision: catalog_revision.0,
-                key: key.into(),
-            },
+                key: publication_key(key),
+            }),
         ),
         MediaEvent::Unpublished {
             catalog_revision,
             key,
             reason,
         } => (
-            "unpublished",
+            Event::UNPUBLISHED,
             Change::Unpublished {
-                catalog_revision: catalog_revision.0,
-                key: key.into(),
+                publication: Membership {
+                    catalog_revision: catalog_revision.0,
+                    key: publication_key(key),
+                },
                 reason: match reason {
                     PublicationEnd::Unpublished => "unpublished",
                     PublicationEnd::SourceEnded => "source_ended",
@@ -434,11 +392,13 @@ pub(super) fn event(fact: &MediaEvent) -> (&'static str, impl Serialize + '_) {
             tracks,
             layers,
         } => (
-            "tracks_changed",
+            Event::TRACKS_CHANGED,
             Change::Tracks {
-                source_revision: state_revision.0,
-                key: key.into(),
-                tracks: tracks.into(),
+                change: TracksChanged {
+                    source_revision: state_revision.0,
+                    key: publication_key(key),
+                    tracks: primary_tracks(tracks),
+                },
                 layers: Layers(layers),
             },
         ),
@@ -457,7 +417,7 @@ pub(super) fn event(fact: &MediaEvent) -> (&'static str, impl Serialize + '_) {
             "subscription_count_changed",
             Change::SubscriptionCount {
                 source_revision: state_revision.0,
-                key: key.into(),
+                key: publication_key(key),
                 count: *count,
             },
         ),
@@ -481,6 +441,8 @@ pub(super) fn event(fact: &MediaEvent) -> (&'static str, impl Serialize + '_) {
                 revision: *revision,
             },
         ),
-        MediaEvent::Server(server) => ("server_changed", Change::Server((*server).into())),
+        MediaEvent::Server(server) => {
+            (Event::SERVER_CHANGED, Change::Server(server_state(*server)))
+        }
     }
 }

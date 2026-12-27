@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+pub use cluster_types::node::ProtocolEndpointInfo;
 use serde::{Deserialize, Serialize};
 
 pub type DynamicCertHashesGetter = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -61,12 +62,6 @@ pub struct RelayJobInfo {
     pub samples: u64,
     pub last_error: Option<&'static str>,
     pub retry_in_ms: Option<u64>,
-}
-
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
-pub struct ProtocolEndpointInfo {
-    pub enabled: bool,
-    pub port: u16,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
