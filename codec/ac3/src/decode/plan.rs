@@ -2,8 +2,13 @@
 //! coupling and exponent strategies for all blocks precede the first block.
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
-use super::{Span, enhanced::unsupported_if_set, remaining, spectrum::strategy, spx::Attenuation};
-use crate::{Ac3Error, Eac3Feature, Eac3StreamType, EnhancedBitStreamInfo, config::checked};
+use super::{
+    Span, remaining,
+    spectrum::strategy,
+    spx::Attenuation,
+    transient::{History, Parameters},
+};
+use crate::{Ac3Error, Eac3StreamType, EnhancedBitStreamInfo, config::checked};
 
 #[derive(WireSchema)]
 #[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.3", semantics = "Annex E.1.3.2", id = "enhanced_audio_frame")]
@@ -221,6 +226,7 @@ pub(super) struct HybridPlan {
 
 pub(super) struct FramePlan {
     pub hybrid: HybridPlan,
+    pub transients: [Option<Parameters>; 5],
     pub blocks: Vec<BlockPlan>,
     pub switches: bool,
     pub dither: bool,
@@ -235,6 +241,7 @@ impl FramePlan {
         info: &EnhancedBitStreamInfo,
         kind: Eac3StreamType,
         size: usize,
+        history: Option<&History>,
     ) -> Result<Self, Ac3Error> {
         let f = Syntax::F;
         let n = usize::from(info.blocks());
@@ -285,10 +292,15 @@ impl FramePlan {
             1 => Snr::Block,
             _ => Snr::Channel,
         };
+        let mut transients = [None; 5];
         if transient {
-            for ch in 0..nf {
-                b.scope_indexed(f.transient, ch as u32, |b| {
-                    unsupported_if_set(b, f.chintransproc, Eac3Feature::TransientProcessing)
+            for (ch, entry) in transients[..nf].iter_mut().enumerate() {
+                *entry = b.scope_indexed(f.transient, ch as u32, |b| {
+                    let before = remaining(b);
+                    if !b.bit(f.chintransproc)? {
+                        return Ok(None);
+                    }
+                    Parameters::read(b, before, ch, history).map(Some)
                 })?;
             }
         }
@@ -308,6 +320,7 @@ impl FramePlan {
         }
         Ok(Self {
             hybrid,
+            transients,
             blocks,
             switches,
             dither,

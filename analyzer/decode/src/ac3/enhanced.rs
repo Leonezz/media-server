@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use analyzer_inputs::{MovieInventory, codecs::EAC3_ID};
-use codec_ac3::{Ac3Error, Eac3Config, Eac3Packet, decode::Eac3BlockScan};
+use codec_ac3::{
+    Ac3Error, Eac3Config, Eac3Packet,
+    decode::{EAC3_PREROLL_BLOCKS, Eac3BlockScan},
+};
 use wire_codec::{InspectOptions, WireInspectWith};
 
 use super::*;
@@ -17,15 +20,56 @@ fn declaration<'a>(access: &Access<'a>) -> Result<Option<&'a Eac3Config>, AudioI
         .transpose()
 }
 
-/// The previous validated time group can predate the selected programme.
-/// Its absence is a history boundary only during preroll. The requested
-/// packet must still contain the selected ID, and damage always propagates.
-pub(super) fn preroll(decoder: &mut Eac3Decoder, access: &Access<'_>) -> Result<(), AudioIssue> {
-    let bytes = access.bounded_bytes(Eac3Packet::MAX_BYTES)?;
-    match decoder.decode_pcm(&bytes, declaration(access)?) {
-        Ok(_) | Err(Ac3Error::MissingProgram { .. }) => Ok(()),
-        Err(error) => Err(error.into()),
+/// Rebuild the bounded pre-noise and overlap history on a cold seek.
+/// A packet may carry one to six blocks, including several time groups.
+/// A missing programme starts a new run. A clock gap inside the required
+/// history could hide an announcement, so it cannot serve as a cold start.
+pub(super) fn preroll(
+    decoder: &mut Eac3Decoder,
+    access: &Access<'_>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> DecodeResult<()> {
+    const STAGE: &str = "eac3.preroll";
+    let mut history = Vec::new();
+    let mut blocks = 0;
+    while blocks < EAC3_PREROLL_BLOCKS {
+        check(cancelled).map_err(|issue| issue.at(access.frame, STAGE))?;
+        let Some(prior) = access
+            .prior(history.len() + 1)
+            .map_err(|e| e.at(access.frame, STAGE))?
+        else {
+            break;
+        };
+        let failed = |issue: AudioIssue| issue.at(prior.frame, STAGE);
+        let bytes = prior.bounded_bytes(Eac3Packet::MAX_BYTES).map_err(failed)?;
+        let packet = Eac3Packet::decode_exact(&bytes[..]).map_err(|e| failed(e.into()))?;
+        // Check the nearest packet before trusting its duration or moving
+        // past it. The syntax reader has already computed the CRC residues.
+        packet.validate_crc().map_err(|e| failed(e.into()))?;
+        let config = declaration(&prior).map_err(failed)?;
+        if let Some(config) = config {
+            packet
+                .validate_config(config)
+                .map_err(|e| failed(e.into()))?;
+        }
+        match decoder.selection().validate_program(&packet) {
+            Ok(()) => blocks += usize::from(packet.blocks()),
+            Err(Ac3Error::MissingProgram { .. }) => break,
+            Err(e) => return Err(failed(e.into())),
+        }
+        // Retain only the session references. A fragmented sample may
+        // require a separate allocation as large as an entire packet.
+        history.push((prior, config));
     }
+    for (prior, config) in history.into_iter().rev() {
+        let failed = |issue: AudioIssue| issue.at(prior.frame, STAGE);
+        check(cancelled).map_err(failed)?;
+        let bytes = prior.bounded_bytes(Eac3Packet::MAX_BYTES).map_err(failed)?;
+        decoder
+            .decode_pcm(&bytes, config)
+            .map_err(|e| failed(e.into()))?;
+    }
+    Ok(())
 }
 
 pub(super) fn decode(
@@ -153,10 +197,18 @@ fn probe(
     let ranges = p.frame_ranges().collect::<Vec<_>>();
     let mut evidence = BlockEvidence::default();
     let mut sources = Vec::new();
+    let mut corrected = false;
     for source in frames {
         if source.output_channels.iter().all(Option::is_none) {
             continue;
         }
+        corrected |= source.blocks.iter().any(|block| {
+            block
+                .channels
+                .iter()
+                .zip(&source.output_channels)
+                .any(|(ch, output)| output.is_some() && !ch.transient.is_empty())
+        });
         let bytes = &ranges[source.frame];
         sources.extend(access.origins(bytes.start * 8..bytes.end * 8)?);
         append_blocks(
@@ -173,9 +225,16 @@ fn probe(
     }
     Ok(AudioProbe {
         truncated: false,
-        synthesis: Some(AudioSynthesis {
-            transform: "Inverse MDCT and overlap-add in 256-sample blocks",
-            history: "The first block can use the preceding syncframe tail. Later blocks overlap the preceding block.",
+        synthesis: Some(if corrected {
+            AudioSynthesis {
+                transform: "Inverse MDCT, overlap-add and transient pre-noise time scaling",
+                history: "In corrected intervals the measured terms are weighted original and delayed PCM. Each uses the unmodified overlap-add output.",
+            }
+        } else {
+            AudioSynthesis {
+                transform: "Inverse MDCT and overlap-add in 256-sample blocks",
+                history: "The first block can use the preceding syncframe tail. Later blocks overlap the preceding block.",
+            }
         }),
         title: "E-AC-3",
         fields,

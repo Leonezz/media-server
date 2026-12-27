@@ -5,7 +5,9 @@ use std::{ops::Range, sync::Arc};
 
 use analyzer_app::{AnalysisView, AppCommand, AudioScope, StageDataKind};
 use analyzer_core::{FrameId, SourceId};
-use analyzer_playback::{AudioAnalysis, AudioOrigin, AudioProbe, AudioSynthesis, AudioWindow};
+use analyzer_playback::{
+    AudioAnalysis, AudioOrigin, AudioProbe, AudioSynthesis, AudioWindow, AudioWindowKind,
+};
 use gpui::{
     App, Div, InteractiveElement, IntoElement, ParentElement, RenderOnce,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
@@ -341,27 +343,31 @@ impl Evidence {
         }
         if let Some(window) = &self.window {
             use super::waveform::pcm_level;
+            let value = pcm_level(window.current.value);
+            let current = match window.kind {
+                AudioWindowKind::OverlapAdd => t!("audio_window_current", value = value),
+                AudioWindowKind::TimeScaling => t!("audio_window_original", value = value),
+            };
             summary = summary.child(
                 stack()
                     .id("audio-window-current")
-                    .child(note(
-                        t!(
-                            "audio_window_current",
-                            value = pcm_level(window.current.value)
-                        )
-                        .into_owned(),
-                    ))
+                    .child(note(current.into_owned()))
                     .child(self.sources(services, &window.current.sources)),
             );
             summary = match &window.previous {
-                Some(term) => summary.child(
-                    stack()
-                        .id("audio-window-previous")
-                        .child(note(
-                            t!("audio_window_previous", value = pcm_level(term.value)).into_owned(),
-                        ))
-                        .child(self.sources(services, &term.sources)),
-                ),
+                Some(term) => {
+                    let value = pcm_level(term.value);
+                    let previous = match window.kind {
+                        AudioWindowKind::OverlapAdd => t!("audio_window_previous", value = value),
+                        AudioWindowKind::TimeScaling => t!("audio_window_delayed", value = value),
+                    };
+                    summary.child(
+                        stack()
+                            .id("audio-window-previous")
+                            .child(note(previous.into_owned()))
+                            .child(self.sources(services, &term.sources)),
+                    )
+                }
                 None => summary.child(note(t!("audio_window_reset"))),
             };
         }
@@ -950,6 +956,35 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn transient_window_preserves_its_stage_and_the_delayed_source() {
+        use analyzer_inputs::Inputs;
+        use analyzer_playback::AudioDecoder;
+        let bytes = include_bytes!("../../../../decode/tests/transient.eac3").repeat(3);
+        let session = Inputs::from_bytes("transient.eac3", bytes.into(), None).unwrap();
+        let frame = FrameId(2);
+        let analysis = crate::playback()
+            .audio()
+            .decode_audio(&session, frame)
+            .unwrap()
+            .analysis();
+        let at = |sample| {
+            Evidence::new(session.source_id, frame, &analysis, 0, Some(sample))
+                .unwrap()
+                .window
+                .unwrap()
+        };
+        assert_eq!(at(151).kind, AudioWindowKind::OverlapAdd);
+        let mixed = at(428);
+        assert_eq!(mixed.kind, AudioWindowKind::TimeScaling);
+        assert_eq!(mixed.current.value, 0.);
+        assert_eq!(mixed.current.sources[0].bits, 727..746);
+        let delayed = mixed.previous.unwrap();
+        assert_eq!(delayed.sources[1].bits, 931..1184);
+        assert!(delayed.sources.iter().all(|s| s.frame_id == FrameId(1)));
+        assert_eq!(at(896).kind, AudioWindowKind::OverlapAdd);
     }
 
     #[test]

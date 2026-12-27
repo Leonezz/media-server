@@ -1,7 +1,8 @@
 //! Native AC-3 and Enhanced AC-3 synthesis (TS 102 366, clauses 4–6 and Annex E).
 //!
 //! One decoder belongs to one consecutive run of complete sync frames. Feed one
-//! prior frame after seeking to restore the 256-sample overlap. Exponent,
+//! prior AC-3 frame to restore the 256-sample overlap. For Enhanced AC-3,
+//! replay up to [EAC3_PREROLL_BLOCKS] to include transient corrections. Exponent,
 //! allocation and coupling reuse never crosses a sync-frame boundary.
 
 mod aht;
@@ -14,6 +15,7 @@ mod program;
 mod spectrum;
 mod spx;
 mod transform;
+mod transient;
 
 use crate::trailer::{read_aux, remaining};
 use bytes::{Buf, Bytes};
@@ -30,6 +32,7 @@ pub use coupling::{Amplitude as EnhancedCouplingAmplitude, EnhancedCouplingInfo}
 pub use enhanced::{DecodedEac3Frame, Eac3BlockScan, eac3_channel_layout};
 pub use program::{DecodedEac3Packet, Eac3Decoder, Eac3FrameBlocks, Eac3Selection};
 pub use spx::{SpectralExtensionInfo, SpxBand};
+pub use transient::{EAC3_PREROLL_BLOCKS, TransientPhase, TransientSegment, TransientSource};
 
 use crate::{Channel, channel::coded_order};
 
@@ -118,7 +121,10 @@ pub struct ChannelInfo {
     pub spectrum: SpectrumInfo,
     /// Synthesized upper bands and their signalled parameters, if present.
     pub spectral_extension: Option<SpectralExtensionInfo>,
+    /// Raw overlap-add terms, before any time-domain correction.
     pub window: Window,
+    /// Final pre-noise corrections in ascending sample order.
+    pub transient: Vec<TransientSegment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,6 +193,7 @@ impl DecodedFrame {
 /// intervals, in the same speaker order as the synthesis buffers.
 #[derive(Clone, Debug)]
 struct BlockOrigin {
+    inputs_back: usize,
     coded: Range<usize>,
     dependencies: Vec<Vec<Range<usize>>>,
 }
@@ -197,13 +204,14 @@ impl BlockOrigin {
     }
 }
 
-/// Cross-frame history consists of the previous window tails and their coded ranges.
+/// Cross-frame history includes window tails and pending E-AC-3 time scaling.
 /// A failed CRC, malformed block, short frame or trailing bytes never changes it.
 #[derive(Clone, Debug, Default)]
 pub struct Decoder {
     config: Option<DecoderConfig>,
     overlap: Vec<[f32; 256]>,
     previous: Option<BlockOrigin>,
+    transients: transient::History,
     drc: bool,
     unclipped: bool,
 }
@@ -232,6 +240,14 @@ impl Decoder {
         self.config = None;
         self.overlap.clear();
         self.previous = None;
+        self.transients = transient::History::default();
+    }
+
+    fn next_input(&mut self) {
+        if let Some(previous) = &mut self.previous {
+            previous.inputs_back += 1;
+        }
+        self.transients.next_input();
     }
 
     pub fn decode(&mut self, input: &[u8]) -> Result<DecodedFrame, Ac3Error> {
@@ -345,6 +361,8 @@ impl Pending<'_> {
             self.decoder.config = Some(config);
         }
         let mut state = Blocks::new(config, seed, plan);
+        let frame_end = self.offset + end_bit;
+        state.announce_transients(self.decoder, frame_end);
         let stride = channels * 256;
         let mut samples = vec![0.; stride * n];
         if let Some(blocks) = &mut self.blocks {
@@ -354,20 +372,23 @@ impl Pending<'_> {
             let start = self.offset + end_bit - remaining(b);
             state.read(b, idx as u8)?;
             let end = self.offset + end_bit - remaining(b);
-            // PCM-only preroll needs origins only for its outgoing tails.
-            let frame_end = self.offset + end_bit;
-            let info = if let Some(blocks) = self.blocks.as_mut() {
-                let current = state.origin(start..end, frame_end);
-                blocks.push(state.info(&current, self.decoder.previous.as_ref(), frame_end));
-                self.decoder.previous = Some(current);
+            // PCM preroll keeps origins only for outgoing tails and
+            // unmodified blocks that a pending transient can still read.
+            if self.blocks.is_none() && idx + 1 < n && !self.decoder.transients.active() {
+                state.synthesize(self.decoder, pcm, None);
+                continue;
+            }
+            let current = state.origin(start..end, frame_end);
+            let previous = self.decoder.previous.take();
+            let mut info = self.blocks.as_mut().and_then(|blocks| {
+                blocks.push(state.info(&current, previous.as_ref(), frame_end));
                 blocks.last_mut()
-            } else {
-                if idx + 1 == n {
-                    self.decoder.previous = Some(state.origin(start..end, frame_end));
-                }
-                None
-            };
-            state.synthesize(self.decoder, pcm, info);
+            });
+            state.synthesize(self.decoder, pcm, info.as_deref_mut());
+            self.decoder
+                .transients
+                .apply(pcm, &current, previous.as_ref(), info);
+            self.decoder.previous = Some(current);
         }
         Ok(samples)
     }

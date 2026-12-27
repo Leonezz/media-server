@@ -296,6 +296,16 @@ impl Blocks {
         Ok(())
     }
 
+    pub(super) fn announce_transients(&self, decoder: &mut Decoder, frame_end: usize) {
+        if let Some(plan) = &self.plan {
+            for (slot, &(ch, _)) in self.order.iter().enumerate() {
+                if let Some(&Some(parameters)) = plan.transients.get(ch) {
+                    decoder.transients.announce(ch, slot, parameters, frame_end);
+                }
+            }
+        }
+    }
+
     pub(super) fn synthesize(
         &mut self,
         decoder: &mut Decoder,
@@ -371,6 +381,7 @@ impl Blocks {
             }
         }
         BlockOrigin {
+            inputs_back: 0,
             coded,
             dependencies,
         }
@@ -409,6 +420,7 @@ impl Blocks {
                             frame_end,
                         )
                     }),
+                    transient: Vec::new(),
                     window: Window {
                         current: Box::new([0.; 256]),
                         previous: Box::new([0.; 256]),

@@ -410,6 +410,7 @@ fn audio_overlap_distinguishes_cold_start_from_a_previous_physical_record() {
     let next = read("1", "1");
     let parts = &first["data"]["probe"]["synthesis"]["overlap"];
     assert_eq!(parts, &next["data"]["probe"]["synthesis"]["overlap"]);
+    assert_eq!(parts["kind"], "overlap_add");
     assert_eq!(parts["current"]["sources"][0]["record"], 1);
     assert_eq!(parts["previous"]["sources"][0]["record"], 0);
     assert_eq!(parts["first_sample"], 0);
@@ -419,6 +420,53 @@ fn audio_overlap_distinguishes_cold_start_from_a_previous_physical_record() {
         cold["data"]["value"]
     );
     assert_eq!(first["status"], "partial");
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn transient_mix_labels_apply_only_to_the_corrected_sample_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("transient.eac3");
+    std::fs::write(
+        &path,
+        include_bytes!("../../../decode/tests/transient.eac3").repeat(3),
+    )
+    .unwrap();
+    let read = |sample| {
+        report(&[
+            "audio",
+            "sample",
+            path.to_str().unwrap(),
+            "--record",
+            "2",
+            "--channel",
+            "0",
+            "--sample",
+            sample,
+            "--limit",
+            "1",
+        ])
+    };
+    for (sample, kind) in [
+        ("151", "overlap_add"),
+        ("152", "time_scaling"),
+        ("895", "time_scaling"),
+        ("896", "overlap_add"),
+    ] {
+        assert_eq!(
+            read(sample)["data"]["probe"]["synthesis"]["overlap"]["kind"],
+            kind
+        );
+    }
+    let r = read("428");
+    let mix = &r["data"]["probe"]["synthesis"]["overlap"];
+    assert_eq!(mix["current"]["value"], 0.);
+    assert_eq!(mix["previous"]["value"], r["data"]["value"]);
+    assert_eq!(mix["current"]["sources"][0]["record"], 1);
+    assert_eq!(
+        mix["previous"]["sources"][1]["media_bits"],
+        json!({"start":931,"end":1184})
+    );
 }
 
 #[cfg(feature = "deep-analysis")]

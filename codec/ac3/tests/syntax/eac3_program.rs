@@ -474,12 +474,12 @@ fn unsupported_block_tool_keeps_its_field_and_does_not_hide_the_next_programme()
     for result in [plain, report.parsed] {
         assert!(matches!(
             result,
-            Err(Ac3Error::UnsupportedEac3(Eac3Feature::TransientProcessing))
+            Err(Ac3Error::UnsupportedEac3(Eac3Feature::TransientLookbehind))
         ));
     }
     let flag = report
         .tree
-        .find_by_path("substreams.frame[0].syncframe.body.bits.audfrm.transient[0].chintransproc")
+        .find_by_path("substreams.frame[0].syncframe.body.bits.audfrm.transient[0].transprocloc")
         .unwrap();
     assert_eq!(flag.status, NodeStatus::Invalid);
     assert!(report.tree.diagnostics.iter().any(|d| d.node_id == flag.id));
