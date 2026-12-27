@@ -56,6 +56,7 @@ sys-locale.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+analyzer-inputs = { workspace = true, features = ["test-support"] }
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
