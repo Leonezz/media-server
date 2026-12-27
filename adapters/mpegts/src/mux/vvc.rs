@@ -16,7 +16,6 @@ use mpegts_formats::{
 use wire_codec::{ByteWriter, WireEncode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use super::MpegTsMuxConfig;
 use crate::errors::{MpegTsAdapterError as Error, MpegTsAdapterResult as Result};
 
 // The assembler at k sees exactly the NALs on PIDs 0..=k. It retains
@@ -56,29 +55,15 @@ fn unsupported(pid: Pid, reason: &'static str) -> Error {
 }
 
 impl TemporalMux {
-    pub(super) fn new(config: MpegTsMuxConfig, plan: VvcTemporalPlan) -> Result<Self> {
-        if plan.base_pid() != config.video_pid {
-            return Err(Error::InvalidConfig(
-                "VVC temporal base PID must match video_pid",
-            ));
-        }
-        if plan
-            .ranges()
-            .iter()
-            .any(|(pid, _)| *pid == config.pmt_pid || *pid == config.audio_pid)
-        {
-            return Err(Error::InvalidConfig(
-                "VVC temporal PIDs must not overlap PMT or audio PIDs",
-            ));
-        }
-        Ok(Self {
+    pub(super) fn new(plan: Arc<VvcTemporalPlan>) -> Self {
+        Self {
             representations: vec![Representation::default(); plan.ranges().len()].into(),
-            plan: Arc::new(plan),
+            plan,
             declarations: Arc::default(),
             layer: None,
             dci: None,
             last_dts: None,
-        })
+        }
     }
 
     pub(super) fn start_segment(&mut self) {

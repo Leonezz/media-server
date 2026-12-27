@@ -15,7 +15,7 @@ use client_utils::{
     tap::{NoopTap, TapDir, TapEvent, TapHandshakeEvent, TapSequencer, TapTransportKind, WireTap},
 };
 use media_core::MediaFrame;
-use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxConfig, MpegTsMuxer, MpegTsStreamInfo};
+use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxPlan, MpegTsMuxer, MpegTsStreamInfo};
 use mpegts_client::DatagramTsDelivery;
 use srt_formats::{
     HandshakeType, HsExtension, KM_SALT_LEN, KmPayload, RedactedSalt, RedactedWrappedKeys,
@@ -36,7 +36,8 @@ use crate::errors::{SrtClientError, SrtClientResult};
 pub struct SrtClientConfig {
     pub session: SessionOptions,
     pub demux: MpegTsDemuxConfig,
-    pub mux: MpegTsMuxConfig,
+    /// Checked MPEG-TS output layout for push sessions.
+    pub mux: MpegTsMuxPlan,
     pub connect_timeout: Duration,
     pub read_idle_timeout: Duration,
 }
@@ -46,7 +47,7 @@ impl Default for SrtClientConfig {
         Self {
             session: SessionOptions::default(),
             demux: MpegTsDemuxConfig::default(),
-            mux: MpegTsMuxConfig::default(),
+            mux: MpegTsMuxPlan::default(),
             connect_timeout: Duration::from_secs(10),
             read_idle_timeout: Duration::from_secs(10),
         }
@@ -676,7 +677,7 @@ impl<T: WireTap> SrtPushSession<T> {
             .session
             .until_cancelled(establish_session(&target, &config, &mut tap, &mut tap_seq))
             .await?;
-        let muxer = MpegTsMuxer::new(config.mux)?;
+        let muxer = config.mux.muxer();
         Ok(Self {
             socket,
             local_addr,
@@ -1116,7 +1117,7 @@ mod tests {
             local_addr,
             peer_addr,
             engine,
-            muxer: MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap(),
+            muxer: MpegTsMuxPlan::default().muxer(),
             ts_buf: BytesMut::new(),
             recv_buf: vec![0u8; 2048],
             tap,

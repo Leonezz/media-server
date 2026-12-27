@@ -4,6 +4,8 @@
 
 #[path = "common/h264.rs"]
 mod common_h264;
+#[path = "srt_rist_e2e/vvc.rs"]
+mod vvc;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -18,6 +20,7 @@ use std::{
 use analyzer_live::{CaptureOptions, LiveCaptureHandle};
 use bytes::{Bytes, BytesMut};
 use client_utils::sink::{ClientControl, SessionOptions, TokioMpscMediaSink};
+use client_utils::tap::MemoryTap;
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
@@ -25,9 +28,8 @@ use codec_common::{
         AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, SampleFormat,
         SampleRate,
     },
-    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
 };
-use codec_vvc::{VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB};
 use media_core::MediaFrame;
 use mpegts_adapter::{MpegTsMuxConfig, MpegTsMuxer};
 use mpegts_formats::{TS_PACKET_LEN, TS_SYNC_BYTE};
@@ -44,7 +46,9 @@ use srt_formats::{KmKeyLen, SrtRejectReason};
 use srt_proto::{Passphrase, SrtTargetUrl};
 use srt_server::{PreparedSrtServer, SrtServerConfig};
 use stream_center::{
-    events::SubscribeRequest, stream_center::StreamCenter, stream_source::PlayProtocol,
+    events::SubscribeRequest,
+    stream_center::StreamCenter,
+    stream_source::{PlayProtocol, PublishProtocol},
 };
 use stream_types::{PlaybackOptions, StreamIdentifier};
 use tokio::{
@@ -142,92 +146,17 @@ async fn wait_for_players(
     .unwrap_or_else(|_| panic!("{stream}: expected {players} committed playback subscriptions"))
 }
 
-fn vtm_pictures() -> Vec<VvcAccessUnit> {
-    use wire_codec::WireDecode;
-
-    let source = VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
-        "../../analyzer/inputs/tests/vtm.vvc"
-    )))
-    .unwrap();
-    let mut assembler = VvcAccessUnitAssembler::default();
-    let mut pictures = Vec::new();
-    for record in source.units() {
-        pictures.extend(assembler.push(record.nal.clone(), ()).unwrap());
-    }
-    pictures.extend(assembler.finish().unwrap());
-    assert_eq!(pictures.len(), 3);
-    pictures
-}
-
-fn vtm_frames(pictures: &[VvcAccessUnit]) -> impl Iterator<Item = MediaFrame> {
-    let header = MediaFrame::VideoConfig {
-        timestamp_nano: 0,
-        config: Box::new(VideoConfig::from(pictures[0].config().clone())),
-        layer_id: None,
-    };
-    // The VTM low-delay P fixture is 30 fps. Two further GOPs delimit both
-    // the ingress and playback demuxers' pending PES and AU without EOF.
-    let video = pictures
-        .iter()
-        .cycle()
-        .take(3 * pictures.len())
-        .enumerate()
-        .map(|(i, unit)| {
-            let ticks = i as i128 * i128::from(mpegts_formats::TIMESCALE) / 30;
-            MediaFrame::Video {
-                frame_info: VideoFrameInfo::new(
-                    VideoCodecCommon::VVC,
-                    if unit.can_start_stream() {
-                        FrameType::KeyFrame
-                    } else {
-                        FrameType::CodedFrames
-                    },
-                    MediaFrameTimestamp::with_timestamp_nano(
-                        mpegts_adapter::ticks_to_ns_u64(ticks).unwrap(),
-                    ),
-                ),
-                payload: VideoFrameUnit::Vvc {
-                    unit: Box::new(unit.clone()),
-                },
-            }
-        });
-    std::iter::once(header).chain(video)
-}
-
-async fn expect_vtm_gop(rx: &mut mpsc::Receiver<MediaFrame>, pictures: &[VvcAccessUnit]) {
-    let Some(MediaFrame::VideoConfig { config, .. }) = rx.recv().await else {
-        panic!("expected the VVC configuration before the first picture");
-    };
-    let VideoConfig::Vvc(cfg) = config.as_ref() else {
-        panic!("expected a VVC video track");
-    };
-    assert_eq!((cfg.width(), cfg.height()), (128, 96));
-    assert_eq!(cfg.as_ref(), pictures[0].config());
-    let timing = [
-        (FrameType::KeyFrame, 0),
-        (FrameType::CodedFrames, 33_333_333),
-        (FrameType::CodedFrames, 66_666_666),
-    ];
-    for (i, (kind, ns)) in timing.into_iter().enumerate() {
-        let Some(MediaFrame::Video {
-            frame_info,
-            payload: VideoFrameUnit::Vvc { unit },
-        }) = rx.recv().await
-        else {
-            panic!("missing VVC picture {i}");
-        };
-        assert_eq!(frame_info.codec_id, VideoCodecCommon::VVC);
-        assert_eq!(frame_info.frame_type, kind);
-        assert_eq!(
-            frame_info.timestamp,
-            MediaFrameTimestamp::with_timestamp_nano(ns)
-        );
-        assert_eq!(unit.as_ref(), &pictures[i], "VVC picture {i}");
-    }
+#[tokio::test]
+async fn srt_vvc_ts_push_and_pull_preserve_a_complete_gop() {
+    srt_vvc_loopback(vvc::Fixture::vtm()).await;
 }
 
 #[tokio::test]
-async fn srt_vvc_ts_push_and_pull_preserve_a_complete_gop() {
+async fn srt_vvc_temporal_subsets_remux_to_different_pids() {
+    srt_vvc_loopback(vvc::Fixture::vvenc()).await;
+}
+
+async fn srt_vvc_loopback(fixture: vvc::Fixture) {
     let mut center = StreamCenter::new();
     let handle = center.handle();
     let stop = CancellationToken::new();
@@ -235,6 +164,7 @@ async fn srt_vvc_ts_push_and_pull_preserve_a_complete_gop() {
         SrtServerConfig {
             port: 0,
             latency_ms: 60,
+            egress_mux: fixture.playback.clone(),
             ..Default::default()
         },
         handle.clone(),
@@ -248,16 +178,34 @@ async fn srt_vvc_ts_push_and_pull_preserve_a_complete_gop() {
         let url = |mode: &str| {
             format!("srt://{addr}?mode=caller&streamid=#!::r=live/vvc,m={mode}&latency=60")
         };
-        let mut push = SrtPushSession::connect(
+        let push_tap = MemoryTap::new();
+        let pull_tap = MemoryTap::new();
+        let mut push = SrtPushSession::connect_with_tap(
             SrtTargetUrl::parse(&url("publish")).unwrap(),
-            SrtClientConfig::default(),
+            SrtClientConfig {
+                mux: fixture.publisher.clone(),
+                ..Default::default()
+            },
+            push_tap.clone(),
         )
         .await
         .unwrap();
-        let (tx, mut rx) = mpsc::channel(16);
+        if fixture.publisher.vvc_temporal_plan().is_some() {
+            let avc = sample_frames(0).remove(0);
+            assert!(matches!(
+                push.send_frame(&avc).await,
+                Err(SrtClientError::MpegTsAdapter(
+                    mpegts_adapter::MpegTsAdapterError::UnsupportedVideoCodec(
+                        VideoCodecCommon::AVC
+                    )
+                ))
+            ));
+        }
+        let (tx, mut rx) = mpsc::channel(64);
         let (stop_tx, mut stop_rx) = mpsc::channel(1);
         let play = async {
             SrtClient::default()
+                .with_tap(pull_tap.clone())
                 .pull(
                     &url("request"),
                     &mut TokioMpscMediaSink::new(tx),
@@ -267,22 +215,22 @@ async fn srt_vvc_ts_push_and_pull_preserve_a_complete_gop() {
                 .unwrap()
         };
         let publish = async {
-            wait_for_players(&handle, "vvc", 1).await;
-            let pictures = vtm_pictures();
-            for frame in vtm_frames(&pictures) {
+            let before = wait_for_players(&handle, "vvc", 1).await;
+            for frame in fixture.frames() {
                 push.send_frame(&frame).await.unwrap();
             }
             push.pump_until_acked(Duration::from_millis(500))
                 .await
                 .unwrap();
-            expect_vtm_gop(&mut rx, &pictures).await;
+            fixture.expect_gop(&mut rx).await;
+            fixture
+                .check_publication(&handle, &before, PublishProtocol::SRT)
+                .await;
             stop_tx.send(ClientControl::Stop).await.unwrap();
         };
         let (report, ()) = tokio::join!(play, publish);
-        assert_eq!(
-            report.stream_info.unwrap().video_codec,
-            Some(VideoCodecCommon::VVC)
-        );
+        fixture.check_transport(report.stream_info.unwrap(), &push_tap, &pull_tap);
+        assert_eq!(report.peer_addr, addr);
         assert_eq!(report.cc_discontinuities, 0);
         push.finish().await.unwrap();
         stop.cancel();
@@ -302,6 +250,15 @@ async fn srt_vvc_ts_push_and_pull_preserve_a_complete_gop() {
 
 #[tokio::test]
 async fn rist_simple_and_main_vvc_ts_push_and_pull_preserve_a_complete_gop() {
+    rist_vvc_loopback(vvc::Fixture::vtm()).await;
+}
+
+#[tokio::test]
+async fn rist_simple_and_main_vvc_temporal_subsets_remux_to_different_pids() {
+    rist_vvc_loopback(vvc::Fixture::vvenc()).await;
+}
+
+async fn rist_vvc_loopback(fixture: vvc::Fixture) {
     for (profile, name) in [(RistProfile::Simple, "simple"), (RistProfile::Main, "main")] {
         let mut center = StreamCenter::new();
         let handle = center.handle();
@@ -312,6 +269,9 @@ async fn rist_simple_and_main_vvc_ts_push_and_pull_preserve_a_complete_gop() {
                     port: 0,
                     profile,
                     mode,
+                    egress_mux: (mode == RistServerMode::Egress
+                        && fixture.playback.vvc_temporal_plan().is_some())
+                    .then(|| fixture.playback.clone()),
                     stream: "vvc".into(),
                     ..Default::default()
                 },
@@ -325,24 +285,41 @@ async fn rist_simple_and_main_vvc_ts_push_and_pull_preserve_a_complete_gop() {
         let publish_url = format!("rist://{}?profile={name}", ingress.local_addr());
         let play_url = format!("rist://{}?profile={name}", egress.local_addr());
         let clients = async {
-            let mut push = RistPushSession::connect(
+            let push_tap = MemoryTap::new();
+            let pull_tap = MemoryTap::new();
+            let mut push = RistPushSession::connect_with_tap(
                 RistTargetUrl::parse(&publish_url).unwrap(),
-                RistClientConfig::default(),
+                RistClientConfig {
+                    mux: fixture.publisher.clone(),
+                    ..Default::default()
+                },
+                push_tap.clone(),
             )
             .await
             .unwrap();
-            let pictures = vtm_pictures();
-            let mut frames = vtm_frames(&pictures);
+            if fixture.publisher.vvc_temporal_plan().is_some() {
+                let avc = sample_frames(0).remove(0);
+                assert!(matches!(
+                    push.send_frame(&avc).await,
+                    Err(rist_client::RistClientError::MpegTsAdapter(
+                        mpegts_adapter::MpegTsAdapterError::UnsupportedVideoCodec(
+                            VideoCodecCommon::AVC
+                        )
+                    ))
+                ));
+            }
+            let mut frames = fixture.frames();
             // RIST opens the publication on the first media datagram. Its
             // initial PES stays pending until the next picture arrives.
             for frame in frames.by_ref().take(2) {
                 push.send_frame(&frame).await.unwrap();
             }
             wait_for_players(&handle, "vvc", 0).await;
-            let (tx, mut rx) = mpsc::channel(16);
+            let (tx, mut rx) = mpsc::channel(64);
             let (stop_tx, mut stop_rx) = mpsc::channel(1);
             let play = async {
                 RistClient::default()
+                    .with_tap(pull_tap.clone())
                     .pull(
                         &play_url,
                         &mut TokioMpscMediaSink::new(tx),
@@ -352,19 +329,19 @@ async fn rist_simple_and_main_vvc_ts_push_and_pull_preserve_a_complete_gop() {
                     .unwrap()
             };
             let publish = async {
-                wait_for_players(&handle, "vvc", 1).await;
+                let before = wait_for_players(&handle, "vvc", 1).await;
                 for frame in frames {
                     push.send_frame(&frame).await.unwrap();
                 }
-                expect_vtm_gop(&mut rx, &pictures).await;
+                fixture.expect_gop(&mut rx).await;
+                fixture
+                    .check_publication(&handle, &before, PublishProtocol::RIST)
+                    .await;
                 stop_tx.send(ClientControl::Stop).await.unwrap();
             };
             let (report, ()) = tokio::join!(play, publish);
             assert_eq!(report.profile, profile);
-            assert_eq!(
-                report.stream_info.unwrap().video_codec,
-                Some(VideoCodecCommon::VVC)
-            );
+            fixture.check_transport(report.stream_info.unwrap(), &push_tap, &pull_tap);
             assert_eq!(report.cc_discontinuities, 0);
             push.finish().await.unwrap();
             stop.cancel();

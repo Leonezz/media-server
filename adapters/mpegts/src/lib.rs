@@ -14,5 +14,6 @@ pub use demux::{
 pub use errors::{MpegTsAdapterError, MpegTsAdapterResult};
 pub use mpeg2_formats::ns_to_ticks_mod33;
 pub use mux::{
-    DEFAULT_AUDIO_PID, DEFAULT_PMT_PID, DEFAULT_VIDEO_PID, MpegTsMuxConfig, MpegTsMuxer,
+    DEFAULT_AUDIO_PID, DEFAULT_PMT_PID, DEFAULT_VIDEO_PID, MpegTsMuxConfig, MpegTsMuxPlan,
+    MpegTsMuxer,
 };

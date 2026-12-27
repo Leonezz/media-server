@@ -14,7 +14,7 @@ use client_utils::{
     tap::{NoopTap, RtpWireTransport, TapDir, TapEvent, TapSequencer, TapTransportKind, WireTap},
 };
 use media_core::MediaFrame;
-use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxConfig, MpegTsMuxer, MpegTsStreamInfo};
+use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxPlan, MpegTsMuxer, MpegTsStreamInfo};
 use mpegts_client::DatagramTsDelivery;
 use rist_formats::GrePacket;
 use rist_proto::{
@@ -59,7 +59,8 @@ fn frame_pts_ns(frame: &MediaFrame) -> Option<i128> {
 pub struct RistClientConfig {
     pub session: SessionOptions,
     pub demux: MpegTsDemuxConfig,
-    pub mux: MpegTsMuxConfig,
+    /// Checked MPEG-TS output layout for push sessions.
+    pub mux: MpegTsMuxPlan,
     pub connect_timeout: Duration,
     pub read_idle_timeout: Duration,
 }
@@ -69,7 +70,7 @@ impl Default for RistClientConfig {
         Self {
             session: SessionOptions::default(),
             demux: MpegTsDemuxConfig::default(),
-            mux: MpegTsMuxConfig::default(),
+            mux: MpegTsMuxPlan::default(),
             connect_timeout: Duration::from_secs(10),
             read_idle_timeout: Duration::from_secs(10),
         }
@@ -785,7 +786,7 @@ impl<T: WireTap> RistPushSession<T> {
         let initial_seq = (random_u32()? & 0xFFFF) as u16;
         let rtp_ts_offset = random_u32()?;
         let engine = RistSessionEngine::new(cfg, initial_seq, Instant::now());
-        let muxer = MpegTsMuxer::new(config.mux)?;
+        let muxer = config.mux.muxer();
         Ok(Self {
             rtp_or_gre,
             rtcp,
@@ -870,11 +871,11 @@ impl<T: WireTap> RistPushSession<T> {
 
     pub async fn send_frame(&mut self, frame: &MediaFrame) -> RistClientResult<()> {
         self.drain_incoming().await?;
+        self.ts_buf.clear();
+        self.muxer.push_frame(frame, &mut self.ts_buf)?;
         if let Some(pts_ns) = frame_pts_ns(frame) {
             self.last_rtp_ts = rtp_timestamp_90khz(pts_ns, self.rtp_ts_offset);
         }
-        self.ts_buf.clear();
-        self.muxer.push_frame(frame, &mut self.ts_buf)?;
         let now = Instant::now();
         while !self.ts_buf.is_empty() {
             let take = self.ts_buf.len().min(MAX_TS_CHUNK);

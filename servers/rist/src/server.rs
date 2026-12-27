@@ -11,7 +11,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use media_core::MediaFrame;
-use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxConfig, MpegTsMuxer, MpegTsStreamDemuxEngine};
+use mpegts_adapter::{MpegTsDemuxConfig, MpegTsStreamDemuxEngine};
 use observability::ObservabilityHub;
 use rist_formats::GrePacket;
 use rist_proto::{
@@ -1025,6 +1025,7 @@ async fn run_egress_session(
     }
 
     let endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_rtp));
+    let wants_video = intent.options.tracks().video();
     let subscribed = tokio::select! {
         biased;
         _ = cancel.cancelled() => { obs.close("cancelled"); return; }
@@ -1050,25 +1051,27 @@ async fn run_egress_session(
         }
     };
     obs.bind_publication(sub.publication().id);
-    let mut muxer = match MpegTsMuxer::new(MpegTsMuxConfig::default()) {
-        Ok(m) => m,
-        Err(err) => {
-            if tracing::enabled!(tracing::Level::ERROR) {
-                let report = DiagnosticReport::capture(&err)
-                    .with_fallback(err.diagnostic_or("rist.mux_init"));
-                tracing::error!(operation = "rist.mux_init", session_id, code = report.code(), error = %report);
-            }
-            if let Err(close_err) = sub.close().await
-                && tracing::enabled!(tracing::Level::DEBUG)
-            {
-                let report = DiagnosticReport::capture(&close_err);
-                tracing::debug!(operation = "rist.subscription_close", session_id, code = report.code(), error = %report);
-            }
-            obs.close("mux_failed");
-            return;
+    let mut muxer = config.egress_mux.unwrap_or_default().muxer();
+    if wants_video
+        && let Some(codec) = sub.snapshot().for_layer(sub.selected_layer()).codec()
+        && let Err(err) = muxer.check_video_assignment(codec)
+    {
+        if tracing::enabled!(tracing::Level::WARN) {
+            let report =
+                DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.mux_init"));
+            tracing::warn!(operation = "rist.mux_init", session_id, code = report.code(), error = %report);
         }
-    };
+        if let Err(close_err) = sub.close().await
+            && tracing::enabled!(tracing::Level::DEBUG)
+        {
+            let report = DiagnosticReport::capture(&close_err);
+            tracing::debug!(operation = "rist.subscription_close", session_id, code = report.code(), error = %report);
+        }
+        obs.close("mux_failed");
+        return;
+    }
 
+    let mut close_reason = "ended";
     let mut closed = false;
     while !closed {
         obs.sync_engine_counters(engine.rexmit_packets, engine.repaired_packets);
@@ -1079,11 +1082,16 @@ async fn run_egress_session(
             frame_res = sub.recv() => {
                 match frame_res {
                     Ok(Some(frame)) => {
-                        if let Some(pts_ns) = frame_pts_ns(&frame) {
-                            last_rtp_ts = rtp_timestamp_90khz(pts_ns, rtp_ts_offset);
-                        }
                         ts_buf.clear();
                         if let Err(err) = muxer.push_frame(&frame, &mut ts_buf) {
+                            if frame.is_video() && muxer.requires_vvc() {
+                                if tracing::enabled!(tracing::Level::WARN) {
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.ts_mux"));
+                                    tracing::warn!(operation = "rist.ts_mux", session_id, code = report.code(), error = %report, "cannot deliver the selected VVC temporal layout");
+                                }
+                                close_reason = "mux_failed";
+                                break;
+                            }
                             if let Some(count) = mux_failures.record_at(Instant::now())
                                 && tracing::enabled!(tracing::Level::DEBUG)
                             {
@@ -1091,6 +1099,9 @@ async fn run_egress_session(
                                 tracing::debug!(operation = "rist.ts_mux", session_id, count, code = report.code(), error = %report);
                             }
                             continue;
+                        }
+                        if let Some(pts_ns) = frame_pts_ns(&frame) {
+                            last_rtp_ts = rtp_timestamp_90khz(pts_ns, rtp_ts_offset);
                         }
                         let now = Instant::now();
                         while !ts_buf.is_empty() {
@@ -1184,7 +1195,7 @@ async fn run_egress_session(
         ts_out.clear();
     }
     obs.sync_engine_counters(engine.rexmit_packets, engine.repaired_packets);
-    obs.close("ended");
+    obs.close(close_reason);
     if let Err(err) = sub.close().await
         && tracing::enabled!(tracing::Level::DEBUG)
     {

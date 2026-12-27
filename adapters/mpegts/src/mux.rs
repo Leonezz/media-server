@@ -3,6 +3,8 @@
 mod vvc;
 use vvc::TemporalMux;
 
+use std::sync::Arc;
+
 use bytes::{Bytes, BytesMut};
 use codec_aac::{
     adts::AdtsHeader, mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
@@ -184,8 +186,27 @@ pub struct MpegTsMuxer {
     emitted_opus_trim: bool,
 }
 
-impl MpegTsMuxer {
-    pub fn new(config: MpegTsMuxConfig) -> MpegTsAdapterResult<Self> {
+/// Checked output parameters shared by a listener's sessions. Each session
+/// starts with its own PSI, continuity counters and VVC sequence state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MpegTsMuxPlan {
+    config: MpegTsMuxConfig,
+    temporal: Option<Arc<VvcTemporalPlan>>,
+}
+
+impl Default for MpegTsMuxPlan {
+    fn default() -> Self {
+        Self::try_new(MpegTsMuxConfig::default(), None).expect("valid default MPEG-TS plan")
+    }
+}
+
+impl MpegTsMuxPlan {
+    /// A temporal plan restricts the video track to single-layer VVC.
+    /// Without one, VVC uses a single video PID and no temporal subsets.
+    pub fn try_new(
+        config: MpegTsMuxConfig,
+        temporal: Option<VvcTemporalPlan>,
+    ) -> MpegTsAdapterResult<Self> {
         if config.program_number == 0 {
             return Err(MpegTsAdapterError::InvalidConfig(
                 "program_number must be non-zero (0 is reserved for NIT)",
@@ -202,8 +223,39 @@ impl MpegTsMuxer {
                 "PMT, video, and audio PIDs must be distinct non-reserved PIDs (0x0010..=0x1FFE)",
             ));
         }
+        if let Some(plan) = &temporal {
+            if plan.base_pid() != config.video_pid {
+                return Err(MpegTsAdapterError::InvalidConfig(
+                    "VVC temporal base PID must match video_pid",
+                ));
+            }
+            if plan
+                .ranges()
+                .iter()
+                .any(|(pid, _)| *pid == config.pmt_pid || *pid == config.audio_pid)
+            {
+                return Err(MpegTsAdapterError::InvalidConfig(
+                    "VVC temporal PIDs must not overlap PMT or audio PIDs",
+                ));
+            }
+        }
         Ok(Self {
             config,
+            temporal: temporal.map(Arc::new),
+        })
+    }
+
+    pub fn config(&self) -> MpegTsMuxConfig {
+        self.config
+    }
+
+    pub fn vvc_temporal_plan(&self) -> Option<&VvcTemporalPlan> {
+        self.temporal.as_deref()
+    }
+
+    pub fn muxer(&self) -> MpegTsMuxer {
+        MpegTsMuxer {
+            config: self.config,
             pat_cc: 0,
             pmt_cc: 0,
             video_cc: 0,
@@ -213,10 +265,16 @@ impl MpegTsMuxer {
             last_psi_ns: None,
             last_pcr_ns: None,
             video: None,
-            vvc_temporal: None,
+            vvc_temporal: self.temporal.clone().map(TemporalMux::new),
             audio: None,
             emitted_opus_trim: false,
-        })
+        }
+    }
+}
+
+impl MpegTsMuxer {
+    pub fn new(config: MpegTsMuxConfig) -> MpegTsAdapterResult<Self> {
+        Ok(MpegTsMuxPlan::try_new(config, None)?.muxer())
     }
 
     /// Route whole single-layer VVC access units to the selected temporal PIDs.
@@ -226,13 +284,25 @@ impl MpegTsMuxer {
         config: MpegTsMuxConfig,
         plan: VvcTemporalPlan,
     ) -> MpegTsAdapterResult<Self> {
-        let mut muxer = Self::new(config)?;
-        muxer.vvc_temporal = Some(TemporalMux::new(config, plan)?);
-        Ok(muxer)
+        Ok(MpegTsMuxPlan::try_new(config, Some(plan))?.muxer())
     }
 
     pub fn config(&self) -> MpegTsMuxConfig {
         self.config
+    }
+
+    /// A temporal selection fixes the video codec, including after track changes.
+    pub fn requires_vvc(&self) -> bool {
+        self.vvc_temporal.is_some()
+    }
+
+    /// Check a known video assignment against the selected temporal layout.
+    /// Parameter sets and actual samples are checked separately on input.
+    pub fn check_video_assignment(&self, codec: VideoCodecCommon) -> MpegTsAdapterResult<()> {
+        if self.requires_vvc() && codec != VideoCodecCommon::VVC {
+            return Err(MpegTsAdapterError::UnsupportedVideoCodec(codec));
+        }
+        Ok(())
     }
 
     /// Force PAT and PMT emission ahead of the next media packet (e.g. start of a new segment).
@@ -321,11 +391,7 @@ impl MpegTsMuxer {
     }
 
     fn update_video_config(&mut self, config: &VideoConfig) -> MpegTsAdapterResult<()> {
-        if self.vvc_temporal.is_some() && !matches!(config, VideoConfig::Vvc(_)) {
-            return Err(MpegTsAdapterError::UnsupportedVideoCodec(
-                VideoCodecCommon::from(config),
-            ));
-        }
+        self.check_video_assignment(VideoCodecCommon::from(config))?;
         config.validate_parameter_sets()?;
         match config {
             VideoConfig::H264(cfg) => {
@@ -599,9 +665,7 @@ impl MpegTsMuxer {
         out: &mut BytesMut,
     ) -> MpegTsAdapterResult<()> {
         // Build the complete Annex-B AU before touching PAT/PMT, CCs, or `out`.
-        if self.vvc_temporal.is_some() && codec != VideoCodecCommon::VVC {
-            return Err(MpegTsAdapterError::UnsupportedVideoCodec(codec));
-        }
+        self.check_video_assignment(codec)?;
         let (au, is_keyframe, index) = match (codec, payload) {
             (VideoCodecCommon::AVC, VideoFrameUnit::H264 { nal_units }) => {
                 (self.build_h264_au(is_keyframe, nal_units)?, is_keyframe, 0)

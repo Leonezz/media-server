@@ -7,7 +7,7 @@ use codec_vvc::{VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcNaluType};
 use media_core::MediaFrame;
 use mpegts_adapter::{
     DemuxTraceEvent, DemuxedFrame, MpegTsAdapterError, MpegTsDemuxConfig, MpegTsMuxConfig,
-    MpegTsMuxer, MpegTsStreamDemuxEngine, ticks_to_ns_u64,
+    MpegTsMuxPlan, MpegTsMuxer, MpegTsStreamDemuxEngine, ticks_to_ns_u64,
 };
 use mpegts_formats::{
     PesHeader, Pid, PmtSection, TS_PACKET_LEN, TsDescriptor, TsPacket, VvcTemporalPlan,
@@ -382,6 +382,51 @@ fn vtm_independent_ols_preserves_existing_aud_opi_vps_and_sei() {
         assert_eq!(frame.physical_pid.get(), pid);
         assert_eq!(picture(frame), original);
     }
+}
+
+#[test]
+fn vvc_mux_plan_checks_pid_conflicts_and_starts_independent_sessions() {
+    let cfg = config();
+    let layout = plan(&[(BASE, 0, 3), (MID, 4, 4), (TOP, 5, 5)]);
+    assert!(matches!(
+        MpegTsMuxPlan::try_new(
+            MpegTsMuxConfig {
+                audio_pid: Pid::new(MID).unwrap(),
+                ..cfg
+            },
+            Some(layout.clone())
+        ),
+        Err(MpegTsAdapterError::InvalidConfig(_))
+    ));
+    let checked = MpegTsMuxPlan::try_new(cfg, Some(layout.clone())).unwrap();
+    assert_eq!(checked.config(), cfg);
+    assert_eq!(checked.vvc_temporal_plan(), Some(&layout));
+    let units = access_units(B);
+    let first_gop = |mut mux: MpegTsMuxer| {
+        let mut out = BytesMut::new();
+        mux.push_frame(&announce(&units[0]), &mut out).unwrap();
+        for (i, unit) in units.iter().enumerate() {
+            mux.push_frame(&video(unit, POC[i] * 3000, i as u64 * 3000), &mut out)
+                .unwrap();
+        }
+        out
+    };
+    let session = checked.muxer();
+    assert!(session.requires_vvc());
+    assert!(
+        session
+            .check_video_assignment(VideoCodecCommon::AVC)
+            .is_err()
+    );
+    let expected = first_gop(muxer());
+    assert_eq!(first_gop(session), expected);
+    assert_eq!(first_gop(checked.muxer()), expected);
+    let plain = MpegTsMuxPlan::default();
+    assert!(plain.vvc_temporal_plan().is_none());
+    assert_eq!(
+        first_gop(plain.muxer()),
+        first_gop(MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap())
+    );
 }
 
 #[test]

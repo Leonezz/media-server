@@ -10,7 +10,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use mpegts_adapter::{MpegTsMuxConfig, MpegTsMuxer};
 use observability::ObservabilityHub;
 use server_utils::auth::{
     AdmissionService, AuthCredential, AuthProtocol, PlayIntent, PublishIntent, RequestMeta,
@@ -694,6 +693,7 @@ async fn handle_conclusion(
         } => {
             let stream_key = stream.to_string();
             let endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_addr));
+            let wants_video = options.tracks().video();
             let subscribed = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(SrtRejectReason::Close),
@@ -717,31 +717,35 @@ async fn handle_conclusion(
                     return Err(SrtRejectReason::Resource);
                 }
             };
-            let muxer = match MpegTsMuxer::new(MpegTsMuxConfig::default()) {
-                Ok(m) => m,
-                Err(err) => {
-                    if tracing::enabled!(tracing::Level::ERROR) {
-                        let report = DiagnosticReport::capture(&err);
-                        tracing::error!(
-                            operation = "srt.mux_init",
-                            session_id,
-                            code = report.code(),
-                            truncated = report.truncated(),
-                            error = %report,
-                            "failed to initialize MPEG-TS muxer"
-                        );
-                    }
-                    if let Err(close_err) = subscription.close().await {
-                        tracing::debug!(
-                            operation = "srt.subscription_close",
-                            session_id,
-                            code = close_err.reason().code(),
-                            "failed to close subscription after mux init error"
-                        );
-                    }
-                    return Err(SrtRejectReason::System);
+            let muxer = config.egress_mux.muxer();
+            if wants_video
+                && let Some(codec) = subscription
+                    .snapshot()
+                    .for_layer(subscription.selected_layer())
+                    .codec()
+                && let Err(err) = muxer.check_video_assignment(codec)
+            {
+                if tracing::enabled!(tracing::Level::WARN) {
+                    let report = DiagnosticReport::capture(&err);
+                    tracing::warn!(
+                        operation = "srt.mux_init",
+                        session_id,
+                        code = report.code(),
+                        truncated = report.truncated(),
+                        error = %report,
+                        "video track conflicts with the selected MPEG-TS layout"
+                    );
                 }
-            };
+                if let Err(close_err) = subscription.close().await {
+                    tracing::debug!(
+                        operation = "srt.subscription_close",
+                        session_id,
+                        code = close_err.reason().code(),
+                        "failed to close subscription after mux init error"
+                    );
+                }
+                return Err(SrtRejectReason::Resource);
+            }
             (
                 PreparedMediaResource::Play {
                     subscription: Box::new(subscription),

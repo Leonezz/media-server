@@ -1191,6 +1191,7 @@ impl RawAppConfig {
                 defaults.idle_timeout.as_millis() as u64,
             )?),
             tlpktdrop: self.get("srt_server.tlpktdrop", defaults.tlpktdrop)?,
+            egress_mux: defaults.egress_mux,
         };
         cfg.validate()
             .map_err(|_| self.error("srt_server", "invalid SRT server configuration"))?;
@@ -1218,6 +1219,7 @@ impl RawAppConfig {
             stream: self.get("rist_server.stream", defaults.stream)?,
             virt_dst_port: self.get("rist_server.virt_dst_port", defaults.virt_dst_port)?,
             buffer_ms: self.get("rist_server.buffer_ms", defaults.buffer_ms)?,
+            egress_mux: defaults.egress_mux,
             max_sessions: self.get("rist_server.max_sessions", defaults.max_sessions)?,
             idle_timeout: Duration::from_millis(self.get(
                 "rist_server.idle_timeout_ms",

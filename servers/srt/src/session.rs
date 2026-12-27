@@ -198,6 +198,7 @@ pub(crate) async fn run_session(
         return;
     }
 
+    let mut close_reason = "ended";
     match resource {
         PreparedMediaResource::Publish { publication, grant } => {
             let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
@@ -428,6 +429,14 @@ pub(crate) async fn run_session(
                                 }
                                 frame_ts_buf.clear();
                                 if let Err(err) = muxer.push_frame(&frame, &mut frame_ts_buf) {
+                                    if frame.is_video() && muxer.requires_vvc() {
+                                        if tracing::enabled!(tracing::Level::WARN) {
+                                            let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.ts_mux"));
+                                            tracing::warn!(operation = "srt.ts_mux", session_id, code = report.code(), error = %report, "cannot deliver the selected VVC temporal layout");
+                                        }
+                                        close_reason = "mux_failed";
+                                        break;
+                                    }
                                     if let Some(count) = mux_failures.record_at(Instant::now())
                                         && tracing::enabled!(tracing::Level::DEBUG)
                                     {
@@ -571,5 +580,5 @@ pub(crate) async fn run_session(
             }
         }
     }
-    obs.close("ended");
+    obs.close(close_reason);
 }

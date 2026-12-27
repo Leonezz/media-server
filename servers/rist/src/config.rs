@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use mpegts_adapter::MpegTsMuxPlan;
 use rist_proto::{DEFAULT_RIST_BUFFER_MS, DEFAULT_RIST_VIRT_DST_PORT, RistProfile};
 
 use crate::errors::{RistServerError, RistServerResult};
@@ -24,6 +25,8 @@ pub struct RistServerConfig {
     pub stream: String,
     pub virt_dst_port: u16,
     pub buffer_ms: u32,
+    /// Optional MPEG-TS output layout for egress only. Ingest follows the PMT.
+    pub egress_mux: Option<MpegTsMuxPlan>,
     pub max_sessions: usize,
     pub idle_timeout: Duration,
 }
@@ -39,6 +42,7 @@ impl Default for RistServerConfig {
             stream: "rist".to_owned(),
             virt_dst_port: DEFAULT_RIST_VIRT_DST_PORT,
             buffer_ms: DEFAULT_RIST_BUFFER_MS,
+            egress_mux: None,
             max_sessions: 64,
             idle_timeout: Duration::from_secs(5),
         }
@@ -47,6 +51,11 @@ impl Default for RistServerConfig {
 
 impl RistServerConfig {
     pub fn validate(&self) -> RistServerResult<()> {
+        if self.mode == RistServerMode::Ingest && self.egress_mux.is_some() {
+            return Err(RistServerError::InvalidConfig(
+                "egress_mux is only valid for RIST egress",
+            ));
+        }
         if self.app.is_empty() || self.stream.is_empty() {
             return Err(RistServerError::InvalidConfig(
                 "app and stream cannot be empty",
