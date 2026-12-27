@@ -1,5 +1,8 @@
 //! RFC 9639 Appendix D.1–D.3. The byte strings exclude unrelated metadata
 //! blocks. Channel properties and samples also checked against libFLAC.
+#[cfg(feature = "decode")]
+mod pcm;
+
 use super::{EXAMPLE, check_coverage};
 use crate::{
     ChannelAssignment, FlacError, Frame, FrameBoundary, ResidualCoding, ResidualMethod, Samples,
@@ -402,6 +405,11 @@ fn inherited_precision_and_one_sided_frame_bounds_use_the_current_stream() {
             panic!()
         };
         assert_eq!(*value, -(1i64 << (precision - 1)));
+        #[cfg(feature = "decode")]
+        assert_eq!(
+            frame.decode_pcm(FrameBoundary::Last).unwrap(),
+            [*value as i32]
+        );
     }
 }
 
@@ -422,7 +430,17 @@ fn decorrelated_channels_can_straddle_bytes_and_need_a_signed_33rd_bit() {
     body.byte_align_zero();
     raw.extend_from_slice(&body.into_bytes());
     raw.extend_from_slice(&crc16_8005(0, &raw).to_be_bytes());
-    let (frame, tree) = check_frame(&EXAMPLE[8..42], &raw);
+    let mut info = EXAMPLE[8..42].to_vec();
+    info[4..10].fill(0);
+    info[13] = 0xf0;
+    info[12] |= 1;
+    info[18..].fill(0);
+    let (frame, tree) = check_frame(&info, &raw);
+    #[cfg(feature = "decode")]
+    assert_eq!(
+        frame.decode_pcm(FrameBoundary::Last).unwrap(),
+        [i32::MAX, i32::MIN]
+    );
     let channels = frame.subframes();
     assert_eq!(channels[0].bit_range(), 56..97);
     assert_eq!(channels[1].bit_range(), 97..137);
