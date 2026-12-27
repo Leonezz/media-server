@@ -10,7 +10,9 @@ use crate::{
     errors::{WireCodecError, WireCodecResult},
     inspect::{
         bit_cursor::{BitCursor, RbspBitCursor},
-        tree::{ComputedSpec, FieldSpec, InspectLabel, ScopeTarget, SyntaxTree, SyntaxValue},
+        tree::{
+            BitPos, ComputedSpec, FieldSpec, InspectLabel, ScopeTarget, SyntaxTree, SyntaxValue,
+        },
     },
 };
 
@@ -202,6 +204,19 @@ pub trait ByteCursor {
     /// This preserves the original value and cursor position, as in [BitCursor::field_error].
     #[inline(always)]
     fn field_error<E: fmt::Display>(&mut self, _field: FieldSpec, error: E) -> E {
+        error
+    }
+
+    /// Pin a deferred error to an exact descendant, even after its scope has
+    /// closed. The physical bit position is relative to the inspection root.
+    /// The caller still returns the same error if the field was not recorded.
+    #[inline(always)]
+    fn field_error_at<E: fmt::Display>(
+        &mut self,
+        _field: FieldSpec,
+        _start: BitPos,
+        error: E,
+    ) -> E {
         error
     }
 
@@ -643,6 +658,66 @@ mod tests {
         assert_eq!(bad.span.byte_range(), 4..6);
         assert_eq!(bad.value, SyntaxValue::UInt(2));
         assert_eq!(tree.node_at_bit(bad.span.start), BitHit::Node(bad.id));
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert_eq!(tree.diagnostics[0].node_id, bad.id);
+        assert_eq!(tree.diagnostics[0].span, bad.span);
+    }
+
+    #[test]
+    fn deferred_field_error_marks_only_the_selected_closed_bit_scope() {
+        use crate::{BitHit, NodeStatus};
+
+        fn parse(c: &mut impl ByteCursor) -> WireCodecResult<()> {
+            let f = Packet::F;
+            c.u8(f.other)?;
+            let base = BitPos::from_byte(c.current_byte_offset());
+            for index in 0..2 {
+                c.scope_indexed(f.group, index, |sub| {
+                    sub.msb_fields::<1, _, _, WireCodecError, _>(f.group, |bits| {
+                        bits.bits(f.other, 3)?;
+                        bits.bits(f.byte, 5)?;
+                        Ok(())
+                    })
+                })?;
+            }
+            let start = BitPos::new(base.byte, 3);
+            // Neither a wrong descriptor nor a missing position may fall
+            // back to a similarly named field in the last scope.
+            c.field_error_at(f.other, start, "wrong descriptor");
+            c.field_error_at(f.byte, BitPos::new(base.byte, 4), "wrong position");
+            Err(c.field_error_at(f.byte, start, WireCodecError::InvalidData("first group")))
+        }
+
+        let data = Bytes::from_static(&[0, 0x22, 0x22, 9]);
+        let mut plain = ByteReader::from_bytes(data.clone());
+        let mut traced = InspectByteReader::new_root(Packet::SCHEMA.root, data.clone());
+        let result = parse(&mut traced);
+        let (report, rest) = traced.finish_prefix(result);
+        assert_eq!(
+            parse(&mut plain).unwrap_err().to_string(),
+            report.parsed.unwrap_err().to_string()
+        );
+        assert_eq!(plain.into_inner(), rest);
+        assert_eq!(rest, data.slice(3..));
+        let tree = report.tree;
+        let bad = tree.find_by_path("group[0].group.byte").unwrap();
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(bad.value, SyntaxValue::UInt(2));
+        assert_eq!(bad.span.start, BitPos::new(1, 3));
+        assert_eq!(bad.span.end, BitPos::from_byte(2));
+        assert_eq!(tree.node_at_bit(bad.span.start), BitHit::Node(bad.id));
+        assert_eq!(
+            tree.find_by_path("group[0]").unwrap().status,
+            NodeStatus::Invalid
+        );
+        assert_eq!(
+            tree.find_by_path("group[0].group").unwrap().status,
+            NodeStatus::Invalid
+        );
+        assert_eq!(
+            tree.find_by_path("group[1].group.byte").unwrap().status,
+            NodeStatus::Ok
+        );
         assert_eq!(tree.diagnostics.len(), 1);
         assert_eq!(tree.diagnostics[0].node_id, bad.id);
         assert_eq!(tree.diagnostics[0].span, bad.span);
