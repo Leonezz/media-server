@@ -1239,11 +1239,11 @@ mod tests {
                 HevcChromaFormatIdc::Chroma444,
             ] {
                 sps.chroma_format_idc = format;
-                assert_eq!(hevc(sps), None);
+                assert_eq!(hevc(sps.clone()), None);
             }
         }
         sps.bit_depth_luma = HevcBitDepth::BIT8;
-        assert_eq!(hevc(sps), Some(crate::codecs::hevc_format()));
+        assert_eq!(hevc(sps.clone()), Some(crate::codecs::hevc_format()));
         sps.bit_depth_chroma = HevcBitDepth::BIT8;
         sps.separate_colour_plane_flag = true;
         assert_eq!(hevc(sps), Some(crate::codecs::hevc_format()));

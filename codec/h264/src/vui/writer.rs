@@ -57,6 +57,13 @@ impl BitEncode for AspectRatioInfo {
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         let byte: u8 = self.aspect_ratio_idc.into();
+        if (byte == u8::from(super::AspectRatioIdc::ExtendedSAR))
+            != self.aspect_ratio_info_extended_sar.is_some()
+        {
+            return Err(H264CodecError::SyntaxError(
+                "aspect_ratio_idc and extended SAR disagree".into(),
+            ));
+        }
         writer.write_bits(8, byte as u64)?;
         if let Some(sar) = &self.aspect_ratio_info_extended_sar {
             sar.encode_bits(writer)?;
@@ -133,6 +140,12 @@ impl BitEncode for VuiParameters {
     type Error = H264CodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        let has_hrd = self.nal_hrd_parameters.is_some() || self.vcl_hrd_parameters.is_some();
+        if has_hrd != self.low_delay_hrd_flag.is_some() {
+            return Err(H264CodecError::SyntaxError(
+                "low_delay_hrd_flag requires HRD parameters and must be present with them".into(),
+            ));
+        }
         if let Some(aspect_ratio_info) = &self.aspect_ratio_info {
             writer.write_bit(true);
             aspect_ratio_info.encode_bits(writer)?;

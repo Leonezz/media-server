@@ -17,7 +17,7 @@ pub mod picture_hash;
 pub mod ptl;
 mod sei;
 pub mod slice;
-mod vui;
+pub mod vui;
 
 #[cfg(test)]
 mod tests {
@@ -237,7 +237,7 @@ mod tests {
         );
 
         let vps = HevcVps {
-            profile_tier_level: ptl,
+            profile_tier_level: ptl.into(),
             ..Default::default()
         };
         let mut sps = HevcSps::minimal_main(
@@ -324,7 +324,7 @@ mod tests {
             assert_eq!(node.value, wire_codec::SyntaxValue::UInt(7));
             assert_eq!(node.span.wire_bits(), 3);
             let sixteen = HevcBitDepth::try_new(16).unwrap();
-            let mut sps = sps;
+            let mut sps = sps.clone();
             let mut bad = record.clone();
             if field == "bit_depth_luma" {
                 bad.bit_depth_luma = sixteen;
@@ -611,7 +611,7 @@ mod tests {
         bw.write_bits(4, 0).unwrap(); // vps_id = 0
         bw.write_bits(3, 0).unwrap(); // max_sub_layers_minus1 = 0
         bw.write_bit(true); // nesting = 1
-        ptl.write_rbsp(&mut bw, Default::default()).unwrap();
+        crate::ptl::HevcRbspProfileTierLevel::from(ptl).write_rbsp(&mut bw);
         bw.write_ue(20).unwrap(); // INVALID sps_id = 20 (> 15)!
         bw.write_ue(1).unwrap();
         bw.write_rbsp_trailing_bits();
