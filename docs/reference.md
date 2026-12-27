@@ -893,8 +893,8 @@ cargo run --release --bin turn_server
 | `[https_server]` | HTTPS 使用 TCP 8443。打开 `http3_enable` 后还需开放同端口 UDP。TLS 文件沿用同一对路径 |
 | `[rtsp_server]` | 明文 RTSP 可配置 `multicast.enable`、`multicast.base_group`、`multicast.group_count`、`multicast.base_port`、`multicast.interface`、`multicast.ttl` 和 `multicast.loopback`。本机开发模式禁用组播 |
 | `[srt_server]` | UDP 9000。`default_app` 与可选的 `default_stream` 补全路由。可调 `latency_ms`、`tlpktdrop`、`max_sessions` 和 `idle_timeout_ms`。启用 `require_encryption` 前通过 `YAM_SRT_PASSPHRASE` 提供口令，`pbkeylen` 的单位为字节 |
-| `[rist_server]` | UDP 1968。`profile` 取 `simple` 或 `main`，`mode` 取 `ingest` 或 `egress`，用 `app` 与 `stream` 指定目标。另有 `buffer_ms`、`virt_dst_port`、`max_sessions` 和 `idle_timeout_ms` |
-| `[gb28181_server]` | SIP 5060。设置 `server_id`、`domain`、`realm` 与 `auto_invite_channels`，通过 `YAM_GB28181_PASSWORD` 注入口令。`media_transport` 可选 `udp` 或 `tcp-passive` |
+| `[rist_server]` | 默认 `profile = main` 只占用一个 UDP 端口（1968）。`profile = simple` 用 `port` 收发 RTP，用 `port + 1` 收发 RTCP。沿用示例端口时需同时预留并放行 UDP 1968、1969。`mode` 取 `ingest` 或 `egress`，用 `app` 与 `stream` 指定目标。另有 `buffer_ms`、`virt_dst_port`、`max_sessions` 和 `idle_timeout_ms` |
+| `[gb28181_server]` | SIP 5060。设置 `server_id`、`domain`、`realm` 与 `auto_invite_channels`，通过 `YAM_GB28181_PASSWORD` 注入口令。`media_transport` 可选 `udp` 或 `tcp-passive`。设备端默认使用 SIP 服务器的 IP 作为媒体地址。若服务端用 `announced_media_ip` 在 SDP 中公布了另一个 IP，在设备推流 URL 中用 `mediaIp` 指定该单播 IP，地址族须与 SIP 服务器相同，例如 `sip://192.0.2.1:5060?mediaIp=192.0.2.2` |
 | `[relay]` | `jobs` 是 JSON 数组，`YAM_RELAY_JOBS` 替换整份列表。`activation` 可选 `always`、`manual` 或仅拉流支持的 `on-demand`。`idle_timeout_ms` 控制最后一位消费者离开后的保留时间 |
 | `[http_server]` 的 VOD 字段 | 先配置已有目录 `vod_root_dir`，再设置 `vod_record_live_cmaf`、`vod_max_recording_bytes` 和 `vod_max_total_bytes`。归档通过 `/vod/v1/{app}/{stream}/{file}` 读取 |
 | `[http_server]` 的 CMAF 保护字段 | `cmaf_cenc_scheme` 取 `cenc` 或 `cbcs`。设置 `cmaf_cenc_kid` 和 `YAM_HTTP_CMAF_CENC_KEY_HEX`，按需提供 `cmaf_cenc_key_uri`。`cbcs` 还需要 `cmaf_cenc_constant_iv_hex`，`cenc` 禁止该字段 |
