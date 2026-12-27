@@ -177,11 +177,14 @@ pub fn spawn_protocol_pull_source(
                     frames_emitted: report.frames_emitted,
                     bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
-                    detail: Some(serde_json::json!({
-                        "status": report.response_head.status,
-                        "boxes_received": report.boxes_received,
-                        "final_url": redact_url_for_debug(&report.final_url),
-                    })),
+                    detail: Some(super::mp4::with_demux_diagnostics(
+                        serde_json::json!({
+                            "status": report.response_head.status,
+                            "boxes_received": report.boxes_received,
+                            "final_url": redact_url_for_debug(&report.final_url),
+                        }),
+                        report.file_info.as_ref(),
+                    )),
                 })
             }
             Endpoint::HttpTs(ref url) => {
@@ -359,13 +362,16 @@ pub fn spawn_protocol_pull_source(
                     frames_emitted: report.frames_emitted,
                     bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
-                    detail: Some(serde_json::json!({
-                        "playlists_fetched": report.playlists_fetched,
-                        "segments_fetched": report.segments_fetched,
-                        "parts_fetched": report.parts_fetched,
-                        "boxes_received": report.boxes_received,
-                        "final_url": redact_url_for_debug(&report.final_url),
-                    })),
+                    detail: Some(super::mp4::with_demux_diagnostics(
+                        serde_json::json!({
+                            "playlists_fetched": report.playlists_fetched,
+                            "segments_fetched": report.segments_fetched,
+                            "parts_fetched": report.parts_fetched,
+                            "boxes_received": report.boxes_received,
+                            "final_url": redact_url_for_debug(&report.final_url),
+                        }),
+                        report.file_info.as_ref(),
+                    )),
                 })
             }
             Endpoint::Dash(ref url) => {
@@ -407,13 +413,16 @@ pub fn spawn_protocol_pull_source(
                     frames_emitted: report.frames_emitted,
                     bytes_received: Some(report.bytes_received),
                     elapsed_ms: started.elapsed().as_millis() as u64,
-                    detail: Some(serde_json::json!({
-                        "manifests_fetched": report.manifests_fetched,
-                        "segments_fetched": report.segments_fetched,
-                        "chunks_received": report.chunks_received,
-                        "boxes_received": report.boxes_received,
-                        "final_url": redact_url_for_debug(&report.final_url),
-                    })),
+                    detail: Some(super::mp4::with_demux_diagnostics(
+                        serde_json::json!({
+                            "manifests_fetched": report.manifests_fetched,
+                            "segments_fetched": report.segments_fetched,
+                            "chunks_received": report.chunks_received,
+                            "boxes_received": report.boxes_received,
+                            "final_url": redact_url_for_debug(&report.final_url),
+                        }),
+                        report.file_info.as_ref(),
+                    )),
                 })
             }
             Endpoint::Rtmp(ref url) => {

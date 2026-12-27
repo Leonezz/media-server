@@ -362,13 +362,45 @@ fn automatic_selection_tries_each_bad_track_once_then_uses_a_disabled_fallback()
         movie.tracks.push(fallback);
         break_second_avcc(movie);
     });
-    let demux = Mp4Demuxer::open(Cursor::new(&init), Mp4DemuxConfig::default()).unwrap();
+    let mut demux = Mp4Demuxer::open(Cursor::new(&init), Mp4DemuxConfig::default()).unwrap();
     assert_eq!(demux.file_info().video_track_id, Some(3));
     assert_eq!(demux.file_info().audio_track_id, Some(2));
     let skipped = demux.file_info().skipped_tracks.as_ref().unwrap();
     assert_eq!(skipped.count, 1);
     assert_eq!(skipped.first_failure.code(), "h264.config_version");
     let output = skipped.first_failure.to_string();
+    let warnings = demux.take_diagnostics();
+    assert_eq!(warnings.samples().len(), 1);
+    assert_eq!(warnings.samples()[0].report.code(), "h264.config_version");
+    assert!(demux.take_diagnostics().samples().is_empty());
+
+    // Several successful initializations and a bad suffix can share one read.
+    // Drain the accepted prefix once, with a counter spanning all periods.
+    let mut live = Fmp4StreamDemuxEngine::new(Default::default());
+    let mut bytes = init.repeat(5);
+    bytes.extend(encode_raw_box(FourCC::MDAT, &[]).unwrap());
+    assert!(matches!(
+        live.push_bytes(&bytes, &mut vec![]),
+        Err(mp4_adapter::errors::Mp4AdapterError::MissingMoof)
+    ));
+    let warnings = live.take_diagnostics();
+    assert_eq!(
+        warnings
+            .samples()
+            .iter()
+            .map(|s| s.count)
+            .collect::<Vec<_>>(),
+        [1, 2, 4]
+    );
+    assert!(
+        warnings
+            .samples()
+            .iter()
+            .all(|s| s.context.operation() == "mp4.select_tracks"
+                && s.report.code() == "h264.config_version"
+                && !s.to_string().contains("PRIVATE"))
+    );
+    assert!(live.take_diagnostics().samples().is_empty());
     assert!(!logs.contents().contains("mp4.select_tracks"));
     assert!(!output.contains("PRIVATE"));
 }
@@ -796,6 +828,7 @@ fn first_fragment_essential_group_reselects_automatic_audio_before_its_first_sam
         wire.extend(two_audio_fragment(2, video, &[]));
         let check = |frames: &[MediaFrame], info: &mp4_adapter::demux::Mp4FileInfo| {
             assert_eq!((info.audio_track_id, info.channels), (Some(2), Some(2)));
+            assert_eq!(info.skipped_essential_groups, [(3, FourCC::new(*b"extn"))]);
             assert_eq!(info.total_audio_samples, 2);
             assert_eq!(info.total_video_samples, if video { 2 } else { 0 });
             let mut channels = None;
@@ -816,6 +849,13 @@ fn first_fragment_essential_group_reselects_automatic_audio_before_its_first_sam
             assert_eq!(timestamps, [0, 21_333_333]);
         };
 
+        let check_warning = |warnings: yams_diagnostics::DiagnosticSamples| {
+            let [warning] = warnings.samples() else {
+                panic!("expected a single group warning: {warnings:?}")
+            };
+            assert_eq!(warning.report.code(), "mp4.unsupported_essential_group");
+            assert!(warning.to_string().contains("track_id=3"));
+        };
         let mut file = Mp4Demuxer::open(Cursor::new(&wire), Mp4DemuxConfig::default()).unwrap();
         for _ in 0..2 {
             assert_eq!(file.file_info().audio_track_id, Some(3));
@@ -827,6 +867,7 @@ fn first_fragment_essential_group_reselects_automatic_audio_before_its_first_sam
                 frames.push(next.frame);
             }
             check(&frames, file.file_info());
+            check_warning(file.take_diagnostics());
             file.rewind().unwrap();
         }
         let mut pipe =
@@ -836,6 +877,7 @@ fn first_fragment_essential_group_reselects_automatic_audio_before_its_first_sam
             frames.push(frame);
         }
         check(&frames, pipe.file_info());
+        check_warning(pipe.take_diagnostics());
 
         let mut live = Fmp4StreamDemuxEngine::new(Default::default());
         frames.clear();
@@ -846,6 +888,7 @@ fn first_fragment_essential_group_reselects_automatic_audio_before_its_first_sam
         }
         live.finish_eof().unwrap();
         check(&frames, live.file_info().unwrap());
+        check_warning(live.take_diagnostics());
         assert_eq!(sources.len(), frames.len());
         let first = frames
             .iter()

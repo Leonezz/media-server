@@ -322,6 +322,73 @@ fn aac_play_engine(now: Instant) -> RtspClientEngine {
 }
 
 #[test]
+fn diagnostics_without_frames_are_logged_once_on_push_watchdog_and_eof() {
+    use client_utils::tap::NoopTap;
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+
+    let now = Instant::now();
+    let send = |engine: &mut RtspClientEngine, pt: u8, seq, payload: &'static [u8]| {
+        let header = RtpHeaderBuilder::new(pt.try_into().unwrap())
+            .ssrc(123)
+            .sequence_number(seq)
+            .timestamp(u32::from(seq) * 960)
+            .marker(true)
+            .build();
+        let raw = RtpTrivialPacket::new(header, payload.into())
+            .encode_to_bytes()
+            .unwrap();
+        engine
+            .process_inbound_track_packet(now, 0, false, raw, &mut NoopTap)
+            .unwrap();
+    };
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut engine = aac_play_engine(now);
+    for seq in 1..=5 {
+        send(&mut engine, 97, seq, b"PRIVATE_RTP_PAYLOAD");
+    }
+    assert_eq!(engine.frames_received, 0);
+    let output = logs.contents();
+    assert_eq!(
+        output.matches("operation=\"rtp.ingest\"").count(),
+        3,
+        "{output}"
+    );
+    for count in [1, 2, 4] {
+        assert!(output.contains(&format!("count={count} ")));
+    }
+    for (i, eof) in [false, true].into_iter().enumerate() {
+        let mut engine = aac_play_engine(now);
+        // A malformed AU header sits behind a sequence gap. It is rejected
+        // only when the watchdog or the clean EOF drain releases it.
+        send(&mut engine, 98, 0, &[0, 16, 0, 8, 1]);
+        send(&mut engine, 98, 2, &[0xff]);
+        let rejected = || {
+            logs.contents()
+                .matches("operation=\"rtp.depacketize\"")
+                .count()
+        };
+        assert_eq!(rejected(), i);
+        if !eof {
+            engine
+                .handle_timeout(now + engine.config.max_gap_wait, 1., &mut NoopTap)
+                .unwrap();
+            assert_eq!(rejected(), i + 1);
+        }
+        assert!(engine.finish_ingest(now, &mut NoopTap));
+        assert!(engine.finish_ingest(now, &mut NoopTap));
+        assert_eq!(rejected(), i + 1);
+    }
+    assert!(!logs.contents().contains("PRIVATE_RTP_PAYLOAD"));
+}
+
+#[test]
 fn aac_batches_resume_after_delivery_and_finish_once() {
     use client_utils::tap::NoopTap;
     use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};

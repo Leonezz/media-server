@@ -29,7 +29,7 @@ use mp4_formats::{
 use wire_codec::{NaluPackaging, WireDecode};
 use yams_diagnostics::{Diagnostic, DiagnosticReport, ResultExt, frame};
 
-use super::{Ac3BitrateCorrection, Mp4DemuxConfig, Mp4FileInfo, SkippedTracks};
+use super::{Ac3BitrateCorrection, DemuxDiagnostics, Mp4DemuxConfig, Mp4FileInfo, SkippedTracks};
 use crate::{
     cenc::{CencKey, CencKeyRing, CencTrackInfo, decrypt_sample},
     errors::{Mp4AdapterError, Mp4AdapterResult},
@@ -1044,25 +1044,36 @@ impl DemuxTracks {
         )
     }
 
-    pub(super) fn record_audio_correction(&self, info: &mut Mp4FileInfo) {
+    pub(super) fn record_audio_correction(
+        &self,
+        info: &mut Mp4FileInfo,
+        diagnostics: &mut DemuxDiagnostics,
+    ) {
         if let Some(correction) = self
             .audio
             .active
             .as_ref()
             .and_then(|t| t.last_ac3_correction)
+            && info.last_ac3_correction != Some(correction)
         {
             info.last_ac3_correction = Some(correction);
+            diagnostics.correction(correction);
         }
     }
 
-    pub(super) fn record_sample(&self, info: &mut Mp4FileInfo, fs: FragmentSample) {
+    pub(super) fn record_sample(
+        &self,
+        info: &mut Mp4FileInfo,
+        fs: FragmentSample,
+        diagnostics: &mut DemuxDiagnostics,
+    ) {
         match fs.kind {
             FragmentTrackKind::Video => {
                 info.total_video_samples = info.total_video_samples.saturating_add(1);
                 info.has_b_frames |= fs.sample.clock.composition_offset != 0;
             }
             FragmentTrackKind::Audio => {
-                self.record_audio_correction(info);
+                self.record_audio_correction(info, diagnostics);
                 // The decoder checked the index before committing this sample.
                 // The active slot may already refer to a later sample in the mdat.
                 let slot = (fs.sample.sample_description_index - 1) as usize;
@@ -1206,7 +1217,9 @@ impl DemuxTracks {
         moof: &MovieFragmentBox,
         box_start: u64,
         info: &mut Mp4FileInfo,
+        diagnostics: &mut DemuxDiagnostics,
     ) -> Mp4AdapterResult<PendingFragment> {
+        let first_group = info.skipped_essential_groups.len();
         self.apply_restrictions(moof, info)?;
         let mut tracks = self.clone();
         let indexed_samples = resolve_selected_samples(
@@ -1308,6 +1321,9 @@ impl DemuxTracks {
                 }
             }
         }
+        for &(track_id, grouping_type) in &info.skipped_essential_groups[first_group..] {
+            diagnostics.group(track_id, grouping_type);
+        }
         Ok(pending)
     }
 }
@@ -1341,6 +1357,7 @@ impl PendingFragment {
         payload: Bytes,
         out: &mut Vec<MediaFrame>,
         info: &mut Mp4FileInfo,
+        diagnostics: &mut DemuxDiagnostics,
         mut trace: Option<SampleTrace<'_>>,
     ) -> Mp4AdapterResult<DemuxTracks> {
         let payload_end = payload_start
@@ -1377,7 +1394,7 @@ impl PendingFragment {
         }
         // Publish accounting only after the whole fragment has committed.
         for (fs, _) in self.samples {
-            self.tracks.record_sample(info, fs);
+            self.tracks.record_sample(info, fs, diagnostics);
         }
         Ok(self.tracks)
     }
