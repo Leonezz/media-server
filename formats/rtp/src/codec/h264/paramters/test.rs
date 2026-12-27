@@ -17,7 +17,12 @@ mod tests {
             ("2", PacketizationMode::Interleaved),
         ] {
             let prefix = "max-fs=102; packetization-mode= ";
-            let text = format!("{prefix}{token} ");
+            let interleaving = if mode == PacketizationMode::Interleaved {
+                ";sprop-deint-buf-req=1024;sprop-interleaving-depth=1"
+            } else {
+                ""
+            };
+            let text = format!("{prefix}{token} {interleaving}");
             let parsed = text.parse::<RtpH264Fmtp>().unwrap();
             let report = RtpH264Fmtp::inspect_text(&text);
             assert_eq!(parsed.packetization_mode, Some(mode));
@@ -25,7 +30,7 @@ mod tests {
             assert_eq!(mode.to_string(), token);
             assert_eq!(
                 parsed.to_string(),
-                format!("packetization-mode={token};max-fs=102")
+                format!("packetization-mode={token}{interleaving};max-fs=102")
             );
 
             let node = report.tree.find_by_path("packetization_mode").unwrap();
@@ -288,7 +293,7 @@ mod tests {
         assert!("profile-level-id=€€".parse::<RtpH264Fmtp>().is_err());
         assert!("max-recv-level=€a".parse::<RtpH264Fmtp>().is_err());
 
-        let parameters = "profile-level-id=42A01E; packetization-mode=2; sprop-parameter-sets=Z2QAHqzZQNg95vARAAADAAEAAAMAMA8WLZY=,aO+Pyw==; sprop-interleaving-depth=45; max-mbps=108000";
+        let parameters = "profile-level-id=42A01E; packetization-mode=2; sprop-parameter-sets=Z2QAHqzZQNg95vARAAADAAEAAAMAMA8WLZY=,aO+Pyw==; sprop-interleaving-depth=45; sprop-deint-buf-req=64000; max-mbps=108000";
         let report = RtpH264Fmtp::inspect_text(parameters);
         assert!(report.is_ok(), "tree:\n{}", report.tree);
         assert!(report.tree.find_by_path("sprop_parameter_sets").is_some());
@@ -298,6 +303,7 @@ mod tests {
                 .find_by_path("sprop_interleaving_depth")
                 .is_some()
         );
+        assert!(report.tree.find_by_path("sprop_deint_buf_req").is_some());
         assert!(report.tree.find_by_path("max_mbps").is_some());
 
         let bad =
