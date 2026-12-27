@@ -13,7 +13,8 @@ use moq_quinn_proto::{Dir, FinishError, StreamId, VarInt, WriteError};
 
 use super::{
     DeferredReset, DeliveryWrites, MoqProtoError, MoqProtoResult, MoqUnderlayKind,
-    OutboundStreamBuffer, OutboundUniContext, QuicMoqConnectionDriver, reliable::Prefix,
+    OutboundStreamBuffer, OutboundUniContext, QuicMoqConnectionDriver, priority::next_uni_open,
+    reliable::Prefix,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -212,8 +213,9 @@ impl QuicMoqConnectionDriver {
             }
         }
         while self.close_reason.is_none() && !self.pending_uni_opens.is_empty() {
+            let selected = next_uni_open(&self.pending_uni_opens);
             let header_len = if self.conn.peer_supports_reset_stream_at() {
-                match self.pending_uni_opens[0].header_len() {
+                match self.pending_uni_opens[selected].header_len() {
                     Ok(n) => n,
                     Err(error) => {
                         self.fail_write(now, error);
@@ -226,7 +228,7 @@ impl QuicMoqConnectionDriver {
             let Some((id, prefix)) = self.open_app_stream(now, Dir::Uni, header_len) else {
                 break;
             };
-            let item = self.pending_uni_opens.pop_front().unwrap();
+            let item = self.pending_uni_opens.remove(selected).unwrap();
             let (priority, adjusted) = self.delivery.open(id, &item.context);
             for (stream, value) in adjusted.into_iter().chain([(id, priority)]) {
                 let _ = self.conn.send_stream(stream).set_priority(value);
@@ -545,7 +547,8 @@ mod tests {
         let request_id = RequestId(128);
         let context = OutboundUniContext::Fetch {
             request_id,
-            priority: 1,
+            priority: Default::default(),
+            fill: None,
         };
         let header = FetchHeader { request_id }.encode_to_bytes().unwrap();
         // Raw QUIC and WT on the first CONNECT stream.
@@ -593,7 +596,8 @@ mod tests {
             fetch,
             &OutboundUniContext::Fetch {
                 request_id: RequestId(8),
-                priority: 1,
+                priority: Default::default(),
+                fill: None,
             },
         );
         writes.open(

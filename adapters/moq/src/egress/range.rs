@@ -25,6 +25,7 @@ pub struct SubscriptionSettings {
 pub struct FillSettings {
     pub filter: LocationFilter,
     pub order: GroupOrder,
+    pub priority: SubscriberPriority,
 }
 
 impl SubscriptionSettings {
@@ -67,6 +68,7 @@ impl SubscriptionSettings {
         Some(FillSettings {
             filter: effective.filter,
             order: effective.order,
+            priority: effective.priority,
         })
     }
 }
@@ -242,6 +244,7 @@ mod tests {
         let nested = vec![
             MessageParameter::LocationFilter(LocationFilter::RelativeStart { groups: 1 }),
             MessageParameter::GroupOrder(GroupOrder::Ascending),
+            MessageParameter::SubscriberPriority(SubscriberPriority(0)),
         ];
         request.parameters = vec![
             MessageParameter::LocationFilter(LocationFilter::NextObject),
@@ -260,6 +263,7 @@ mod tests {
             Some(FillSettings {
                 filter: LocationFilter::RelativeStart { groups: 1 },
                 order: GroupOrder::Ascending,
+                priority: SubscriberPriority(0),
             })
         );
         assert_eq!(
@@ -267,6 +271,7 @@ mod tests {
             Some(FillSettings {
                 filter: LocationFilter::NextObject,
                 order: GroupOrder::Descending,
+                priority: SubscriberPriority(5),
             })
         );
 
@@ -282,11 +287,10 @@ mod tests {
         update.parameters = vec![MessageParameter::Paused(false)];
         let resumed = paused.updated(&update);
         assert_eq!(resumed, live);
-        update.parameters = vec![MessageParameter::SubscriberPriority(SubscriberPriority(9))];
-        assert_eq!(resumed.updated(&update).priority, SubscriberPriority(9));
         assert_eq!(resumed.fill(update.fill_parameters()), None);
         update.parameters = vec![
             MessageParameter::LocationFilter(LocationFilter::None),
+            MessageParameter::SubscriberPriority(SubscriberPriority(9)),
             MessageParameter::FillParameters(vec![]),
         ];
         let reset = resumed.updated(&update);
@@ -295,7 +299,21 @@ mod tests {
             Some(FillSettings {
                 filter: LocationFilter::None,
                 order: GroupOrder::Descending,
+                priority: SubscriberPriority(9),
             })
+        );
+        update.parameters = vec![MessageParameter::FillParameters(vec![
+            MessageParameter::SubscriberPriority(SubscriberPriority(255)),
+        ])];
+        let updated = reset.updated(&update);
+        assert_eq!(updated.priority, SubscriberPriority(9));
+        assert_eq!(
+            updated.fill(update.fill_parameters()).unwrap().priority,
+            SubscriberPriority(255)
+        );
+        assert_eq!(
+            updated.fill(Some(&[])).unwrap().priority,
+            SubscriberPriority(9)
         );
     }
 

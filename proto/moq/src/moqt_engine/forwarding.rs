@@ -22,7 +22,7 @@ use moq_formats::{
 use moq_quinn_proto::StreamId;
 use wire_codec::{ByteWriter, WireEncode};
 
-use super::{MoqtSessionEngine, MoqtTransportAction, OutboundSubgroupKey, SubgroupPriority};
+use super::{MoqtSessionEngine, MoqtTransportAction, OutboundSubgroupKey, StreamPriority};
 use crate::errors::{MoqProtoError, MoqProtoResult};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -261,7 +261,7 @@ impl MoqtSessionEngine {
         let queued = if previous.is_some() {
             self.append_subgroup(key, location.object, buf.freeze())?
         } else {
-            let priority = SubgroupPriority {
+            let priority = StreamPriority {
                 subscriber,
                 publisher: object.publisher_priority,
                 order,

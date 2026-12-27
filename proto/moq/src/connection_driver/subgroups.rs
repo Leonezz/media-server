@@ -10,30 +10,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use moq_formats::transport::{error_codes::StreamResetErrorCode, params::GroupOrder};
+use moq_formats::transport::error_codes::StreamResetErrorCode;
 use moq_quinn_proto::{Side, StreamId};
 
-use crate::moqt_engine::{MAX_PENDING_STREAMS, OutboundSubgroupKey, SubgroupPriority};
-
-// Quinn favors larger signed priorities. Keep the default priority pair
-// centered on zero, leaving space above media for control and replies.
-// The low bits order competing streams, never the absolute 64-bit Group ID.
-const BAND: i32 = 1 << 13;
-const _: () = assert!(BAND as usize > 2 * MAX_PENDING_STREAMS);
-
-fn band_center(priority: SubgroupPriority) -> i32 {
-    let class =
-        |p: SubgroupPriority| i32::from(u16::from_be_bytes([p.subscriber.0, p.publisher.0]));
-    (class(SubgroupPriority::default()) - class(priority)) * BAND
-}
-
-fn precedence(key: OutboundSubgroupKey, order: GroupOrder) -> (u64, u64) {
-    let group = match order {
-        GroupOrder::Ascending => !key.group_id.0,
-        GroupOrder::Descending => key.group_id.0,
-    };
-    (group, !key.subgroup_id.0)
-}
+use crate::moqt_engine::OutboundSubgroupKey;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamProgress {
@@ -74,8 +54,6 @@ impl Drop for RetainedBytes {
 
 struct Subgroup {
     key: OutboundSubgroupKey,
-    priority: SubgroupPriority,
-    rank: i32,
     // Handed off by the engine only once QUIC accepted our FIN.
     commit_by: Option<Instant>,
     // Servers wait for final delivery but do not use the client's idle timer.
@@ -98,76 +76,15 @@ pub(super) struct SubgroupWrites {
 }
 
 impl SubgroupWrites {
-    pub(super) fn open(
-        &mut self,
-        id: StreamId,
-        key: OutboundSubgroupKey,
-        priority: SubgroupPriority,
-    ) -> (i32, Vec<(StreamId, i32)>) {
-        let (rank, adjusted) = self.place(key, priority);
+    pub(super) fn open(&mut self, id: StreamId, key: OutboundSubgroupKey) {
         self.active.insert(
             id,
             Subgroup {
                 key,
-                priority,
-                rank,
                 commit_by: None,
                 released: (id.initiator() == Side::Client).then(Arc::default),
             },
         );
-        (band_center(priority) + rank, adjusted)
-    }
-
-    /// The stream still competes for bandwidth after local FIN. Keep its
-    /// position until ACK, STOP or eviction. Assign stable ranks because
-    /// Quinn snapshots priority when the first write enters its send queue.
-    fn place(
-        &mut self,
-        key: OutboundSubgroupKey,
-        priority: SubgroupPriority,
-    ) -> (i32, Vec<(StreamId, i32)>) {
-        let competes =
-            |s: &Subgroup| s.key.track_alias == key.track_alias && s.priority == priority;
-        let position = precedence(key, priority.order);
-        let mut lower = -BAND / 2;
-        let mut upper = BAND / 2;
-        for stream in self.active.values().filter(|s| competes(s)) {
-            match precedence(stream.key, priority.order).cmp(&position) {
-                std::cmp::Ordering::Less => lower = lower.max(stream.rank),
-                std::cmp::Ordering::Greater => upper = upper.min(stream.rank),
-                std::cmp::Ordering::Equal => return (stream.rank, Vec::new()),
-            }
-        }
-        if upper - lower > 1 {
-            let rank = match (lower == -BAND / 2, upper == BAND / 2) {
-                (true, false) => upper - 1,
-                (false, true) => lower + 1,
-                _ => lower.midpoint(upper),
-            };
-            return (rank, Vec::new());
-        }
-
-        // Rare insert between consecutive ranks or a continuously busy
-        // track reaching the band edge. Re-space only this competing set.
-        let mut peers: Vec<_> = self
-            .active
-            .iter_mut()
-            .filter(|(_, s)| competes(s))
-            .collect();
-        peers.sort_unstable_by_key(|(_, s)| precedence(s.key, priority.order));
-        let mut next = -(peers.len() as i32);
-        let mut adjusted = Vec::with_capacity(peers.len());
-        let mut rank = None;
-        for (&id, stream) in peers {
-            if rank.is_none() && precedence(stream.key, priority.order) > position {
-                rank = Some(next);
-                next += 2;
-            }
-            stream.rank = next;
-            adjusted.push((id, band_center(priority) + next));
-            next += 2;
-        }
-        (rank.unwrap_or(next), adjusted)
     }
 
     pub(super) fn contains(&self, id: StreamId) -> bool {
@@ -260,98 +177,8 @@ impl SubgroupWrites {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moq_formats::primitives::{
-        GroupId, PublisherPriority, SubgroupId, SubscriberPriority, TrackAlias,
-    };
+    use moq_formats::primitives::{GroupId, SubgroupId, TrackAlias};
     use moq_quinn_proto::Dir;
-
-    fn stream(index: u64) -> StreamId {
-        StreamId::new(Side::Server, Dir::Uni, index)
-    }
-
-    fn key(group: u64, subgroup: u64) -> OutboundSubgroupKey {
-        OutboundSubgroupKey {
-            track_alias: TrackAlias(1),
-            group_id: GroupId(group),
-            subgroup_id: SubgroupId(subgroup),
-        }
-    }
-
-    #[test]
-    fn large_and_sparse_groups_keep_their_order_across_ack_and_alias_boundaries() {
-        for order in [GroupOrder::Ascending, GroupOrder::Descending] {
-            let priority = SubgroupPriority {
-                order,
-                ..Default::default()
-            };
-            let mut writes = SubgroupWrites::default();
-            let epoch = 1_800_000_000_000_000;
-            let (first, _) = writes.open(stream(0), key(epoch, 0), priority);
-            let (next, _) = writes.open(stream(1), key(epoch + 1, 0), priority);
-            writes.finished(stream(0));
-            let (last, adjusted) = writes.open(stream(2), key(u64::MAX, 0), priority);
-            assert!(adjusted.is_empty());
-            match order {
-                GroupOrder::Ascending => assert!(first > next && next > last),
-                GroupOrder::Descending => assert!(first < next && next < last),
-            }
-            let mut other = key(1, 0);
-            other.track_alias = TrackAlias(2);
-            assert_eq!(writes.open(stream(3), other, priority).0, first);
-            assert!(writes.evicted(stream(1)));
-            assert!(writes.stopped(stream(2), StreamResetErrorCode::Cancelled));
-            assert_eq!(writes.open(stream(4), key(0, 0), priority).0, first);
-        }
-    }
-
-    #[test]
-    fn late_subgroups_rebalance_only_their_priority_band() {
-        let mut writes = SubgroupWrites::default();
-        let priority = SubgroupPriority {
-            order: GroupOrder::Descending,
-            ..Default::default()
-        };
-        let urgent = SubgroupPriority {
-            subscriber: SubscriberPriority(0),
-            publisher: PublisherPriority(255),
-            ..priority
-        };
-        let background = SubgroupPriority {
-            publisher: PublisherPriority(129),
-            ..priority
-        };
-        let (high, _) = writes.open(stream(0), key(0, 0), urgent);
-        let (low, _) = writes.open(stream(1), key(u64::MAX, 0), background);
-        writes.open(stream(2), key(5, 0), priority);
-        writes.open(stream(3), key(9, 0), priority);
-        let (middle, adjusted) = writes.open(stream(4), key(9, 8), priority);
-        assert_eq!(adjusted.len(), 2);
-        let [(old, lesser), (new, greater)] = adjusted.as_slice() else {
-            panic!()
-        };
-        assert_eq!((*old, *new), (stream(2), stream(3)));
-        assert!(low < *lesser && *lesser < middle && middle < *greater && *greater < high);
-    }
-
-    #[test]
-    fn a_continuously_busy_track_does_not_exhaust_priority_ranks() {
-        let mut writes = SubgroupWrites::default();
-        let mut previous = writes.open(stream(0), key(0, 0), Default::default()).0;
-        let mut rebalanced = false;
-        for n in 1..=BAND as u64 {
-            let (current, adjusted) = writes.open(stream(n), key(n, 0), Default::default());
-            if !adjusted.is_empty() {
-                assert_eq!(adjusted.len(), 1);
-                assert_eq!(adjusted[0].0, stream(n - 1));
-                previous = adjusted[0].1;
-                rebalanced = true;
-            }
-            assert!(previous > current);
-            writes.finished(stream(n - 1));
-            previous = current;
-        }
-        assert!(rebalanced);
-    }
 
     #[test]
     fn reset_discards_the_unacknowledged_suffix_without_renewing_the_idle_timer() {
@@ -362,7 +189,7 @@ mod tests {
         };
         let id = StreamId::new(Side::Client, Dir::Uni, 0);
         let mut writes = SubgroupWrites::default();
-        writes.open(id, key, Default::default());
+        writes.open(id, key);
         let mut bytes = Bytes::from(vec![1; PROGRESS_CHUNK + 13]);
         let prefix = writes.take_chunk(id, &mut bytes);
         let suffix = writes.take_chunk(id, &mut bytes);
@@ -395,7 +222,7 @@ mod tests {
         };
         let id = StreamId::new(Side::Client, Dir::Uni, 4);
         let mut writes = SubgroupWrites::default();
-        writes.open(id, key, Default::default());
+        writes.open(id, key);
         assert!(writes.pending());
         writes.evicted(id);
         assert!(!writes.pending());

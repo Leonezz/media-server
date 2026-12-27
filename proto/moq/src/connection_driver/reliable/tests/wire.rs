@@ -7,7 +7,7 @@ use crate::{
     moqt_engine::{ForwardedObject, ObjectDelivery, OutboundSubgroupKey},
 };
 use moq_formats::{
-    primitives::{PublisherPriority, SubgroupId, TrackAlias},
+    primitives::{PublisherPriority, SubgroupId, SubscriberPriority, TrackAlias},
     transport::{
         data_streams::{ObjectDatagram, ObjectStatus, SubgroupHeader, SubgroupIdMode},
         kvp::RawKeyValuePair,
@@ -92,7 +92,8 @@ fn failed_fill_is_attributable_even_when_a_multibyte_request_id_is_split() {
             drv.pending_uni_opens.push_back(PendingUniOpen {
                 context: OutboundUniContext::Fetch {
                     request_id,
-                    priority: 1,
+                    priority: Default::default(),
+                    fill: None,
                 },
                 initial_bytes: header.clone(),
                 fin: false,
@@ -130,7 +131,8 @@ fn cancelled_fetch_retains_only_the_header_before_and_after_fin_submission() {
             drv.pending_uni_opens.push_back(PendingUniOpen {
                 context: OutboundUniContext::Fetch {
                     request_id,
-                    priority: 1,
+                    priority: Default::default(),
+                    fill: None,
                 },
                 initial_bytes: Bytes::from([header.as_ref(), &body].concat()),
                 fin: true,
@@ -273,13 +275,24 @@ fn subscribe(
         .moqt_mut()
         .unwrap()
         .send_subscribe(
-            track.clone(),
+            track,
             Default::default(),
             None,
             LocationFilter::None,
             vec![],
         )
         .unwrap();
+    accept_subscription(now, client, server, id, None, properties)
+}
+
+fn accept_subscription(
+    now: &mut Instant,
+    client: &mut Peer,
+    server: &mut Peer,
+    id: RequestId,
+    largest: Option<Location>,
+    properties: Vec<RawKeyValuePair>,
+) -> TrackAlias {
     for _ in 0..2000 {
         *now += Duration::from_millis(1);
         for event in client.events(*now) {
@@ -301,13 +314,243 @@ fn subscribe(
                     .driver()
                     .moqt_mut()
                     .unwrap()
-                    .accept_subscribe(id, &track, None, properties.clone())
+                    .accept_subscribe(id, &request.track, largest, properties.clone())
                     .unwrap();
             }
         }
         server.send(*now, client);
     }
     panic!("subscription timed out");
+}
+
+// Reserve QUIC stream IDs without sending application data. The control
+// streams already opened during setup differ between Raw and WebTransport.
+fn leave_uni_credit(client: &mut Peer, server: &mut Peer, available: u64) {
+    let limit = client.driver().conn.max_concurrent_streams(Dir::Uni);
+    let used = client.driver().conn.streams().remote_open_streams(Dir::Uni);
+    for _ in used..limit - available {
+        server.driver().conn.streams().open(Dir::Uni).unwrap();
+    }
+}
+
+#[test]
+fn one_uni_credit_goes_to_the_first_highest_priority_fetch_on_both_underlays() {
+    use crate::moqt_engine::StreamPriority;
+
+    for alpn in [ALPN_H3, ALPN_MOQT] {
+        let (mut now, mut client, mut server) = pair(alpn, 4096);
+        leave_uni_credit(&mut client, &mut server, 1);
+        let drv = server.driver();
+        // Use transport-only FETCH responses, as in the reset fixtures.
+        // Their different request ID lengths also check the reliable prefix.
+        drv.moqt = None;
+        let first = RequestId(1 << 29);
+        for (request_id, subscriber) in [(RequestId(0), 255), (first, 0), (RequestId(4), 0)] {
+            drv.pending_uni_opens.push_back(PendingUniOpen {
+                context: OutboundUniContext::Fetch {
+                    request_id,
+                    priority: StreamPriority {
+                        subscriber: SubscriberPriority(subscriber),
+                        ..Default::default()
+                    },
+                    fill: None,
+                },
+                initial_bytes: FetchHeader { request_id }.encode_to_bytes().unwrap(),
+                fin: true,
+            });
+        }
+        drv.try_open_queued_uni_streams(now);
+        assert_eq!(drv.conn.streams().open(Dir::Uni), None);
+        assert_eq!(drv.pending_uni_opens.len(), 2);
+        let streams = drv.delivery.fetch_streams(first);
+        assert_eq!(streams.len(), 1, "{alpn:?}");
+        let id = streams[0];
+        let header = FetchHeader { request_id: first }.encode_to_bytes().unwrap();
+        let (expected, _) = wt_or_raw(alpn, &header, StreamResetErrorCode::Cancelled);
+        assert_eq!(drv.reliable.prefixes[&id].total, expected.len());
+        let mut capture = Capture::default();
+        for _ in 0..100 {
+            now += Duration::from_millis(1);
+            server.send(now, &mut client);
+            client.poll_raw(now).unwrap();
+            capture.read(&mut client, id);
+            if capture.fin {
+                break;
+            }
+        }
+        assert!(capture.fin);
+        assert_eq!(capture.bytes, expected);
+    }
+}
+
+#[test]
+fn accepted_priority_update_only_changes_blocked_live_opens_for_its_alias() {
+    use moq_adapter::egress::FetchWindow;
+
+    for alpn in [ALPN_H3, ALPN_MOQT] {
+        let (mut now, mut client, mut server) = pair(alpn, 4096);
+        let other = subscribe(&mut now, &mut client, &mut server, "other", vec![]);
+        let original = SubscriberPriority(64);
+        let changed = SubscriberPriority(7);
+        let id = client
+            .driver()
+            .moqt_mut()
+            .unwrap()
+            .send_subscribe(
+                FullTrackName::new(TrackNamespace::from_yams_stream("live", "camera"), "video"),
+                original,
+                None,
+                LocationFilter::NextObject,
+                vec![MessageParameter::FillParameters(vec![
+                    MessageParameter::LocationFilter(LocationFilter::None),
+                ])],
+            )
+            .unwrap();
+        let alias = accept_subscription(
+            &mut now,
+            &mut client,
+            &mut server,
+            id,
+            Some(Location::ZERO),
+            vec![],
+        );
+        assert_ne!(alias, other);
+        leave_uni_credit(&mut client, &mut server, 0);
+        let sample = |group| PackagedMoqObject {
+            track: MoqStandardTrackKind::Video,
+            group_id: GroupId(group),
+            object_id: ObjectId(0),
+            publisher_priority: PublisherPriority(96),
+            properties: vec![],
+            payload: Bytes::from_static(b"sample"),
+            is_keyframe: true,
+        };
+        let engine = server.driver().moqt_mut().unwrap();
+        assert!(engine.fulfill_fill(
+            id,
+            GroupOrder::Ascending,
+            &FetchWindow::from_objects(vec![sample(0)])
+        ));
+        for target in [other, alias] {
+            assert!(
+                engine
+                    .send_subgroup_object(target, &sample(1), GroupOrder::Ascending)
+                    .unwrap()
+            );
+        }
+        server.events(now);
+        let check = |server: &mut Peer, expected| {
+            let queue = &server.driver().pending_uni_opens;
+            assert_eq!(queue.len(), 3);
+            assert!(matches!(queue[0].context,
+                OutboundUniContext::Fetch { request_id, priority, fill: Some(position) }
+                if request_id == id && position.track_alias == alias && priority.subscriber == original
+            ));
+            for (index, target, subscriber) in [
+                (1, other, SubscriberPriority::default()),
+                (2, alias, expected),
+            ] {
+                assert!(matches!(queue[index].context,
+                    OutboundUniContext::Subgroup { key, priority, .. }
+                    if key.track_alias == target && priority.subscriber == subscriber
+                        && priority.publisher == PublisherPriority(96)
+                ));
+            }
+        };
+        check(&mut server, original);
+        let update_id = client
+            .driver()
+            .moqt_mut()
+            .unwrap()
+            .send_request_update(id, vec![MessageParameter::SubscriberPriority(changed)])
+            .unwrap()
+            .unwrap();
+        let mut acknowledged = false;
+        for _ in 0..2000 {
+            now += Duration::from_millis(1);
+            if client.events(now).into_iter().any(|event| {
+                matches!(event,
+                    MoqtSessionEvent::RequestUpdated { request_id, update_id: reply, .. }
+                    if request_id == id && reply == update_id
+                )
+            }) {
+                acknowledged = true;
+                break;
+            }
+            client.send(now, &mut server);
+            for event in server.events(now) {
+                if let MoqtSessionEvent::SubscriptionUpdated { request_id, update } = event {
+                    assert_eq!((request_id, update.request_id), (id, update_id));
+                    check(&mut server, original);
+                    server.driver().moqt_mut().unwrap().accept_update(
+                        id,
+                        update_id,
+                        Some(Location::ZERO),
+                    );
+                }
+            }
+            server.send(now, &mut client);
+        }
+        assert!(acknowledged, "{alpn:?}");
+        check(&mut server, changed);
+    }
+}
+
+#[test]
+fn large_group_order_decides_the_first_packet_on_both_underlays() {
+    for alpn in [ALPN_H3, ALPN_MOQT] {
+        for order in [GroupOrder::Ascending, GroupOrder::Descending] {
+            let (mut now, mut client, mut server) = pair(alpn, 4096);
+            let alias = subscribe(&mut now, &mut client, &mut server, "video", vec![]);
+            for group in [1_800_000_000_000_000, u64::MAX] {
+                let engine = server.driver().moqt_mut().unwrap();
+                let object = PackagedMoqObject {
+                    track: MoqStandardTrackKind::Video,
+                    group_id: GroupId(group),
+                    object_id: ObjectId(0),
+                    publisher_priority: PublisherPriority(96),
+                    properties: vec![],
+                    // Larger than the stream window so both streams have
+                    // data queued at the first poll_transmit.
+                    payload: Bytes::from_static(&[0x55; 8192]),
+                    is_keyframe: true,
+                };
+                assert!(engine.send_subgroup_object(alias, &object, order).unwrap());
+                // Admit one stream at a time before polling for packets. This
+                // checks Quinn's scheduling independently of our open queue.
+                server.events(now);
+            }
+            let drv = server.driver();
+            let mut streams: Vec<_> = drv
+                .send_buffers
+                .keys()
+                .copied()
+                .filter(|id| drv.delivery.subgroups.contains(*id))
+                .collect();
+            streams.sort_unstable_by_key(|id| id.index());
+            assert_eq!(streams.len(), 2);
+            let preferred = usize::from(order == GroupOrder::Descending);
+            let mut captures = [Capture::default(), Capture::default()];
+            'transmit: for _ in 0..100 {
+                now += Duration::from_millis(1);
+                for packet in server.packets(now, &mut false) {
+                    client.receive(now, server.addr, packet);
+                    client.poll_raw(now).unwrap();
+                    for (capture, &id) in captures.iter_mut().zip(&streams) {
+                        capture.read(&mut client, id);
+                    }
+                    if captures.iter().any(|capture| !capture.bytes.is_empty()) {
+                        break 'transmit;
+                    }
+                }
+            }
+            assert!(!captures[preferred].bytes.is_empty(), "{alpn:?} {order:?}");
+            assert!(
+                captures[1 - preferred].bytes.is_empty(),
+                "{alpn:?} {order:?}"
+            );
+        }
+    }
 }
 
 #[test]

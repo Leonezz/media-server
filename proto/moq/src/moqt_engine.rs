@@ -77,10 +77,18 @@ pub struct OutboundSubgroupKey {
 /// Scheduling inputs from MOQT §5.1.2. Only the transport knows which
 /// previously opened streams still compete with this one for transmission.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct SubgroupPriority {
+pub struct StreamPriority {
     pub subscriber: SubscriberPriority,
     pub publisher: PublisherPriority,
     pub order: GroupOrder,
+}
+
+/// The leading object of an accepted Fill competes with live streams
+/// belonging to the same subscription. Standalone FETCHes have no alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FillPosition {
+    pub track_alias: TrackAlias,
+    pub group_id: GroupId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,11 +97,12 @@ pub enum OutboundUniContext {
     Subgroup {
         key: OutboundSubgroupKey,
         source: SubgroupSource,
-        priority: SubgroupPriority,
+        priority: StreamPriority,
     },
     Fetch {
         request_id: RequestId,
-        priority: i32,
+        priority: StreamPriority,
+        fill: Option<FillPosition>,
     },
 }
 
@@ -120,6 +129,12 @@ pub enum MoqtTransportAction {
     SetStreamPriority {
         stream_id: StreamId,
         priority: i32,
+    },
+    /// Apply an accepted update to live subgroups still waiting for a QUIC
+    /// stream. Previously accepted Fills keep their own request priority.
+    SetPendingSubgroupPriority {
+        track_alias: TrackAlias,
+        subscriber: SubscriberPriority,
     },
     /// Abruptly reset an outbound stream (e.g. dropping stale video GOP under congestion).
     ResetStream {
@@ -334,7 +349,10 @@ impl InboundTrack {
 struct InboundFetch {
     track: FullTrackName,
     subscription: Option<RequestId>,
-    state: FetchStreamState,
+    // Only an initial Fill can depend on properties still in flight.
+    state: Option<FetchStreamState>,
+    // End offsets of reads before SUBSCRIBE_OK, for opaque relay timestamps.
+    deferred_reads: Vec<(usize, Instant)>,
     stream_id: Option<StreamId>,
 }
 

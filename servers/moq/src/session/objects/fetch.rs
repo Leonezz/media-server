@@ -320,7 +320,6 @@ impl Router {
         key: Key,
         parent: Key,
         settings: FillSettings,
-        priority: SubscriberPriority,
         timeout: Option<Duration>,
     ) {
         let Some(reader) = self.readers.get(&parent) else {
@@ -331,7 +330,7 @@ impl Router {
             track: reader.track.clone(),
             filter: settings.filter,
             order: settings.order,
-            priority,
+            priority: settings.priority,
             timeout,
             include: false,
         };
