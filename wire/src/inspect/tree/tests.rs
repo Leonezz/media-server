@@ -212,6 +212,60 @@ fn msb_section_truncation_cannot_use_the_following_escape_or_suffix() {
 }
 
 #[test]
+fn declared_section_tail_belongs_to_the_field_even_if_the_input_is_short() {
+    use crate::{
+        BitRead,
+        inspect::{OwnedRbspBitReader, inspect_rbsp_prefix},
+    };
+    #[derive(Debug, PartialEq)]
+    struct Tail;
+    impl crate::BitInspectWith<()> for Tail {
+        type Error = WireCodecError;
+        fn decode_traced_bits_with<C: BitCursor>(c: &mut C, _: ()) -> Result<Self, Self::Error> {
+            assert_eq!(c.section_remaining_bits(), Some(27));
+            c.bits(FieldSpec::from_static(&CHILD_FIELD_DESC), 3)?;
+            let remaining = c.section_remaining_bits().unwrap();
+            assert_eq!(remaining, 24);
+            c.bit_range(FieldSpec::from_static(&TAIL_DESC), remaining)?;
+            assert_eq!(c.section_remaining_bits(), Some(0));
+            Ok(Tail)
+        }
+    }
+    let input = &[0, 0, 3, 0, 1];
+    for n in [1, 2, 4, 5] {
+        let mut plain = OwnedRbspBitReader::new(&input[..n]);
+        assert_eq!(plain.section_remaining_bits(), None);
+        let result = plain.msb_section::<Tail, _>(27, (), |_| {});
+        let root = ScopeSpec::from_static(&ROOT_DESC);
+        let (report, rest) = inspect_rbsp_prefix(root, &input[..n], |c| {
+            c.msb_section::<Tail, _>(27, (), |_| {})
+        });
+        assert_eq!(rest.section_remaining_bits(), None);
+        assert_eq!(
+            plain.available_bits_up_to(32),
+            rest.available_bits_up_to(32)
+        );
+        let tail = report.tree.nodes.last().unwrap();
+        assert_eq!(tail.span.start, BitPos::new(0, 3));
+        if n == 5 {
+            assert_eq!(result.unwrap(), report.parsed.unwrap());
+            assert_eq!(tail.span.effective_bits, 24);
+            assert_eq!(tail.span.end, BitPos::new(4, 3));
+            assert_eq!(tail.status, NodeStatus::Ok);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                report.parsed.unwrap_err().to_string()
+            );
+            assert_eq!(tail.span.end, BitPos::from_byte(n));
+            assert_eq!(tail.status, NodeStatus::Truncated);
+            assert_eq!(report.tree.diagnostics.len(), 1);
+            assert_eq!(report.tree.diagnostics[0].span, tail.span);
+        }
+    }
+}
+
+#[test]
 fn msb_section_keeps_a_failed_prefix_within_its_own_budget() {
     let root = ScopeSpec::from_static(&ROOT_DESC);
     let bytes = Bytes::from_static(&[0x5a, 0x23, 0x40, 0x8a]);

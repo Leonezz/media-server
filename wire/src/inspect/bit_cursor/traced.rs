@@ -312,6 +312,10 @@ impl<S: TracedBitSource> BitRead for InspectBitReader<S> {
         self.source.has_bits(count)
     }
 
+    fn section_remaining_bits(&self) -> Option<u32> {
+        self.source.section_remaining_bits()
+    }
+
     fn available_bits_up_to(&self, limit: usize) -> usize {
         self.source.available_bits_up_to(limit)
     }

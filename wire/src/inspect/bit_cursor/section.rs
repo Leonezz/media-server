@@ -73,6 +73,10 @@ impl<R: BitRead, F: FnMut(u8)> BitRead for Section<'_, R, F> {
         count <= self.remaining as usize && self.source.has_bits(count)
     }
 
+    fn section_remaining_bits(&self) -> Option<u32> {
+        Some(self.remaining)
+    }
+
     fn available_bits_up_to(&self, limit: usize) -> usize {
         self.source
             .available_bits_up_to(limit.min(self.remaining as usize))

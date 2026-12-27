@@ -279,6 +279,10 @@ impl<R: BitRead + ?Sized> BitRead for BitReadCursor<'_, R> {
         self.0.has_bits(count)
     }
 
+    fn section_remaining_bits(&self) -> Option<u32> {
+        self.0.section_remaining_bits()
+    }
+
     fn available_bits_up_to(&self, limit: usize) -> usize {
         self.0.available_bits_up_to(limit)
     }
