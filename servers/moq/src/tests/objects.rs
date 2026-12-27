@@ -486,8 +486,8 @@ impl Relay {
         Peer::connect(self.objects, &self.hashes, alpn).await
     }
 
-    async fn publish(&self) -> (Peer, RequestId, TrackAlias) {
-        let mut publisher = self.peer(ALPN_MOQT).await;
+    async fn publish(&self, alpn: &'static [u8]) -> (Peer, RequestId, TrackAlias) {
+        let mut publisher = self.peer(alpn).await;
         publisher.send(Command::Publish);
         let event = publisher.next().await;
         let Event::PublishAccepted {
@@ -548,7 +548,7 @@ async fn exercise_fanout() {
     ));
     media_peer.close().await;
 
-    let (publisher, publication, track_alias) = relay.publish().await;
+    let (publisher, publication, track_alias) = relay.publish(ALPN_MOQT).await;
     let (mut raw, mut wt) = tokio::join!(relay.peer(ALPN_MOQT), relay.peer(ALPN_H3));
     let (raw_id, wt_id) = tokio::join!(raw.subscribe(), wt.subscribe());
     let first = sample(0);
@@ -577,6 +577,44 @@ async fn exercise_fanout() {
 }
 
 #[tokio::test]
+async fn publisher_can_subscribe_to_its_own_track_on_both_underlays() {
+    for alpn in [ALPN_MOQT, ALPN_H3] {
+        time::timeout(Duration::from_secs(15), exercise_self_subscription(alpn))
+            .await
+            .expect("loopback self-subscription stalled");
+    }
+}
+
+async fn exercise_self_subscription(alpn: &'static [u8]) {
+    let relay = Relay::start().await;
+    let (mut peer, publication, alias) = relay.publish(alpn).await;
+    let live = peer.subscribe().await;
+    assert_ne!(publication, live);
+    let first = sample(0);
+    peer.send(Command::Forward(alias, first.clone()));
+    peer.expect_live(live, &first).await;
+
+    // The returned object proves the relay has processed this publication.
+    // Only the reader is cancelled. A reflected FETCH would surface as an
+    // unexpected request on this same peer while we wait for the cached fill.
+    peer.send(Command::Cancel(live));
+    peer.send(Command::Subscribe(Some(first.location)));
+    let filled = peer
+        .expect_history(&first, Some(first.location), true)
+        .await;
+    assert_ne!(filled, live);
+    assert_ne!(filled, publication);
+
+    let last = sample(1);
+    peer.send(Command::Forward(alias, last.clone()));
+    peer.expect_live(filled, &last).await;
+    peer.send(Command::Finish(publication));
+    peer.expect_done(filled, last.location, 2).await;
+    peer.close().await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
 async fn cache_serves_exact_fetch_and_fill_and_a_miss_reaches_the_publisher() {
     time::timeout(Duration::from_secs(15), exercise_history())
         .await
@@ -585,7 +623,7 @@ async fn cache_serves_exact_fetch_and_fill_and_a_miss_reaches_the_publisher() {
 
 async fn exercise_history() {
     let relay = Relay::start().await;
-    let (mut publisher, publication, alias) = relay.publish().await;
+    let (mut publisher, publication, alias) = relay.publish(ALPN_MOQT).await;
     let (mut live, mut reader) = tokio::join!(relay.peer(ALPN_MOQT), relay.peer(ALPN_H3));
     let live_id = live.subscribe().await;
     let first = sample(0);

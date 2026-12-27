@@ -26,6 +26,30 @@ pub(super) struct Source {
     phase: SourcePhase,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SourceScope {
+    External(PeerId),
+    Subscriber(Key),
+}
+
+impl SourceScope {
+    fn peer(self) -> PeerId {
+        match self {
+            Self::External(peer) => peer,
+            Self::Subscriber(reader) => reader.peer,
+        }
+    }
+
+    fn includes(self, source: Key) -> bool {
+        // §3.1 permits explicit SUBSCRIBE to the peer's own direct PUBLISH.
+        // Both request IDs are peer-initiated. A namespace-derived upstream
+        // or discovery offer remains server-initiated for its entire lifetime.
+        source.peer != self.peer()
+            || matches!(self, Self::Subscriber(reader)
+                if reader.id.is_client_initiated() && source.id.is_client_initiated())
+    }
+}
+
 enum SourcePhase {
     Subscribing(Deadline),
     Confirming(Snapshot, Deadline),
@@ -213,8 +237,16 @@ impl Router {
         peer: PeerId,
         track: &FullTrackName,
     ) -> Option<(Option<Location>, Properties)> {
+        self.snapshot_for(SourceScope::External(peer), track)
+    }
+
+    pub(super) fn snapshot_for(
+        &self,
+        scope: SourceScope,
+        track: &FullTrackName,
+    ) -> Option<(Option<Location>, Properties)> {
         let mut sources = self.sources.iter().filter_map(|(key, source)| {
-            if key.peer == peer || source.track != *track || source.grant.is_expired() {
+            if !scope.includes(*key) || source.track != *track || source.grant.is_expired() {
                 return None;
             }
             source.usable().map(|state| (key.peer, key.id.0, state))
@@ -234,29 +266,34 @@ impl Router {
         Some((largest, best.2.properties.clone()))
     }
 
-    pub(super) fn publisher_key(&self, peer: PeerId, track: &FullTrackName) -> Option<Key> {
-        self.sources
+    pub(super) fn publisher_key(&self, scope: SourceScope, track: &FullTrackName) -> Option<Key> {
+        let peer = scope.peer();
+        let source = self
+            .sources
             .iter()
             .filter(|(key, source)| {
-                key.peer != peer
+                scope.includes(**key)
                     && source.track == *track
                     && source.established()
                     && !source.grant.is_expired()
             })
             .map(|(key, _)| *key)
-            .min_by_key(|key| (key.peer, key.id.0))
-            .or_else(|| {
-                self.namespaces
-                    .iter()
-                    .filter(|(key, p)| {
-                        key.peer != peer
-                            && track.namespace.starts_with_prefix(&p.namespace)
-                            && !p.grant.is_expired()
-                            && self.publisher_grant(**key, track).is_some()
-                    })
-                    .map(|(key, _)| *key)
-                    .min_by_key(|key| (key.peer, key.id.0))
+            .min_by_key(|key| (key.peer == peer, key.peer, key.id));
+        // Only a remote publisher can supply missing objects on a cache miss.
+        if source.is_some_and(|key| key.peer != peer) {
+            return source;
+        }
+        self.namespaces
+            .iter()
+            .filter(|(key, p)| {
+                key.peer != peer
+                    && track.namespace.starts_with_prefix(&p.namespace)
+                    && !p.grant.is_expired()
+                    && self.publisher_grant(**key, track).is_some()
             })
+            .map(|(key, _)| *key)
+            .min_by_key(|key| (key.peer, key.id))
+            .or(source)
     }
 
     pub(super) fn subscribe(&mut self, key: Key, request: SubscribeRequest, grant: Grant) {
@@ -272,12 +309,13 @@ impl Router {
             })
             .unwrap_or_default();
         let rendezvous = !timeout.is_zero();
+        let scope = SourceScope::Subscriber(key);
         if !rendezvous
-            && self.publisher_key(key.peer, &request.track).is_none()
+            && self.publisher_key(scope, &request.track).is_none()
             && !self
                 .sources
                 .iter()
-                .any(|(k, s)| k.peer != key.peer && s.track == request.track)
+                .any(|(k, s)| scope.includes(*k) && s.track == request.track)
         {
             return self.reject(key, None, Code::DoesNotExist, "no matching publisher");
         }
@@ -304,7 +342,9 @@ impl Router {
             })
             .collect();
         for key in keys {
-            let Some((largest, mut properties)) = self.snapshot(key.peer, track) else {
+            let Some((largest, mut properties)) =
+                self.snapshot_for(SourceScope::Subscriber(key), track)
+            else {
                 continue;
             };
             let reader = self.readers.get_mut(&key).expect("waiting reader");
@@ -363,7 +403,8 @@ impl Router {
             peer: parent.peer,
             id: update.request_id,
         };
-        let Some((largest, _)) = self.snapshot(parent.peer, &reader.track) else {
+        let Some((largest, _)) = self.snapshot_for(SourceScope::Subscriber(parent), &reader.track)
+        else {
             self.reject(
                 key,
                 Some(parent),
@@ -467,7 +508,7 @@ impl Router {
                     let ReaderPhase::Active(range) = &reader.phase else {
                         continue;
                     };
-                    if reader.track != name || reader_key.peer == key.peer {
+                    if reader.track != name || !SourceScope::Subscriber(reader_key).includes(key) {
                         continue;
                     }
                     let plan = match segment {

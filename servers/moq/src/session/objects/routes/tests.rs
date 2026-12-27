@@ -395,7 +395,125 @@ async fn conflicted_object_terminates_every_route_and_republish_has_a_new_cache(
 }
 
 #[tokio::test]
-async fn repeated_sources_do_not_end_another_publishers_stream_or_reflect_to_origin() {
+async fn explicit_self_subscription_waits_for_confirmation_and_cancels_independently() {
+    let mut router = router();
+    let mut publisher = peer(&mut router);
+    let source = begin_publish(&mut router, &mut publisher, vec![Param::Paused(true)]).await;
+    let reader = subscribe(&mut router, &publisher, 2, vec![]).await;
+    quiet(&mut publisher);
+    router.confirmed(source);
+    assert!(matches!(next(&mut publisher), Action::Resume(id) if id == source.id));
+    quiet(&mut publisher);
+    router.source_state(source, None, &[Param::Paused(false)]);
+    assert!(matches!(next(&mut publisher), Action::Subscribe(id, _, None, _) if id == reader.id));
+    router.receive(source, object(0, 5));
+    assert!(matches!(next(&mut publisher), Action::Object(id, obj, ..)
+        if id == reader.id && obj.location == location(0)));
+    router.receive(source, end(0, Some(Reset::Cancelled)));
+    expect_boundary(&mut publisher, Some(Reset::Cancelled));
+    change(
+        &mut router,
+        &mut publisher,
+        reader,
+        4,
+        vec![Param::Paused(true)],
+    )
+    .await;
+    router.retire(reader, Done::GoingAway);
+    assert!(router.sources.contains_key(&source));
+    assert!(router.readers.is_empty());
+    router.receive(source, object_on(2, 1, 6));
+    router.receive(source, end_on(2, 1, None));
+    quiet(&mut publisher);
+
+    let next_reader = subscribe(&mut router, &publisher, 6, vec![]).await;
+    assert!(
+        matches!(next(&mut publisher), Action::Subscribe(id, _, Some(at), _)
+        if id == next_reader.id && at == location(1))
+    );
+    router.retire(source, Done::TrackEnded);
+    assert!(
+        matches!(next(&mut publisher), Action::Done(id, Done::TrackEnded) if id == next_reader.id)
+    );
+    assert!(router.readers.is_empty() && router.sources.is_empty() && router.tracks.is_empty());
+    quiet(&mut publisher);
+}
+
+#[tokio::test]
+async fn a_namespace_alone_cannot_open_a_self_subscription_or_relay_loop() {
+    let mut router = router();
+    let mut publisher = peer(&mut router);
+    let owner = key(&publisher, 0);
+    router.namespace(owner, name().namespace, grant(&router, &publisher).await);
+    assert!(matches!(next(&mut publisher), Action::Namespace(..)));
+    let reader = subscribe(&mut router, &publisher, 2, vec![]).await;
+    assert!(
+        matches!(next(&mut publisher), Action::Reject(id, None, Code::DoesNotExist, _)
+        if id == reader.id)
+    );
+    assert!(router.opening.is_empty() && router.sources.is_empty() && router.readers.is_empty());
+    quiet(&mut publisher);
+}
+
+#[tokio::test]
+async fn detached_discovery_offer_does_not_become_an_explicit_self_subscription() {
+    use moq_formats::transport::messages::SubscribeTracksRequest;
+
+    let mut router = router();
+    let (mut local, mut remote) = (peer(&mut router), peer(&mut router));
+    let external = publish(&mut router, &mut remote, vec![]).await;
+    let watch = key(&local, 0);
+    router.discovery(
+        watch,
+        DiscoveryEvent::SubscribeTracksRequested {
+            stream_id: StreamId::new(Side::Client, Dir::Bi, 0),
+            request: SubscribeTracksRequest {
+                request_id: watch.id,
+                namespace_prefix: name().namespace,
+                parameters: vec![],
+            },
+        },
+        grant(&router, &local).await,
+    );
+    assert!(matches!(next(&mut local), Action::Discovery(..)));
+    let Action::Start(ticket, Start::Offer(..)) = next(&mut local) else {
+        panic!("expected an offer from the remote publication");
+    };
+    let offered = key(&local, 1);
+    router.started(local.id, ticket, Some(offered.id));
+    router.offer_accepted(offered);
+    router.remove_watch(watch);
+    assert_eq!(router.readers[&offered].watch, None);
+
+    let own = key(&local, 2);
+    router.publish(
+        own,
+        PublishRequest {
+            request_id: own.id,
+            track: name(),
+            track_alias: TrackAlias(8),
+            parameters: vec![],
+            track_properties: vec![],
+        },
+        grant(&router, &local).await,
+    );
+    assert!(matches!(next(&mut local), Action::Publish(..)));
+    router.confirmed(own);
+    let explicit = subscribe(&mut router, &local, 4, vec![]).await;
+    assert!(matches!(next(&mut local), Action::Subscribe(id, ..) if id == explicit.id));
+    router.receive(own, object(0, 1));
+    router.receive(own, end(0, None));
+    assert!(matches!(next(&mut local), Action::Object(id, ..) if id == explicit.id));
+    assert!(matches!(next(&mut local), Action::Boundary(id, ..) if id == explicit.id));
+    quiet(&mut local);
+    router.retire(external, Done::GoingAway);
+    assert!(matches!(next(&mut local), Action::Done(id, Done::GoingAway) if id == offered.id));
+    assert!(router.readers.contains_key(&explicit));
+    quiet(&mut local);
+}
+
+#[tokio::test]
+async fn duplicate_sources_deliver_once_to_explicit_readers_including_the_origin() {
     let mut router = router();
     let (mut a, mut b, mut viewer) = (peer(&mut router), peer(&mut router), peer(&mut router));
     let first = publish(&mut router, &mut a, vec![]).await;
@@ -407,15 +525,22 @@ async fn repeated_sources_do_not_end_another_publishers_stream_or_reflect_to_ori
     router.receive(first, object(0, 5));
     router.receive(second, object(0, 5));
     router.receive(second, end(0, Some(Reset::Cancelled)));
-    assert!(matches!(next(&mut viewer), Action::Object(..)));
-    quiet(&mut viewer);
-    quiet(&mut a);
+    router.retire(second, Done::GoingAway);
+    for session in [&mut viewer, &mut a] {
+        expect_object(session, 0);
+        quiet(session);
+    }
+    quiet(&mut b);
     router.receive(first, object(1, 6));
     router.receive(first, end(1, None));
-    assert!(matches!(next(&mut viewer), Action::Object(..)));
-    assert!(matches!(next(&mut viewer), Action::Boundary(_, _, _, None)));
-    quiet(&mut viewer);
-    quiet(&mut a);
+    router.retire(first, Done::TrackEnded);
+    for session in [&mut viewer, &mut a] {
+        expect_object(session, 1);
+        expect_boundary(session, None);
+        assert!(matches!(next(session), Action::Done(_, Done::TrackEnded)));
+        quiet(session);
+    }
+    quiet(&mut b);
 }
 
 #[tokio::test]

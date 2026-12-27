@@ -141,7 +141,7 @@ impl Router {
                 && self
                     .readers
                     .iter()
-                    .any(|(k, r)| k.peer != key.peer && r.track == *track)
+                    .any(|(k, r)| r.track == *track && SourceScope::Subscriber(*k).includes(*key))
             {
                 state.resuming = Some(Deadline::now() + TIMEOUT);
                 resume.push(*key);
@@ -305,10 +305,9 @@ impl Router {
                             ..
                         }
                     )
-                    && !self
-                        .sources
-                        .iter()
-                        .any(|(k, s)| k.peer != key.peer && s.track == *track)
+                    && !self.sources.iter().any(|(k, s)| {
+                        s.track == *track && SourceScope::Subscriber(key).includes(*k)
+                    })
                     && !self.opening.values().any(|o| {
                         o.peer != key.peer
                             && matches!(&o.purpose,

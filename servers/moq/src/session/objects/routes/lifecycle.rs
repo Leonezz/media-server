@@ -208,8 +208,8 @@ impl Router {
     }
 
     fn release_unused_sources(&mut self, track: &FullTrackName) {
-        // A reader cannot consume a subscription to its own peer. When
-        // distinct peers still read the track, every upstream is in use.
+        // Only namespace-derived upstreams depend on remote demand. Direct
+        // publications have their own lifetime, even on a self-subscription.
         let mut readers = self
             .readers
             .iter()
@@ -293,7 +293,9 @@ impl Router {
                 (reader.track == name
                     && !matches!(reader.phase, ReaderPhase::Waiting { .. })
                     && !self.sources.iter().any(|(other, s)| {
-                        other.peer != k.peer && s.track == name && s.established()
+                        s.track == name
+                            && s.established()
+                            && SourceScope::Subscriber(k).includes(*other)
                     }))
                 .then_some(k)
             })

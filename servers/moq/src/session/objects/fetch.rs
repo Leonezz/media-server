@@ -7,6 +7,7 @@ use moq_formats::{
     primitives::{GroupId, ObjectId},
     transport::messages::{FetchRequest, TrackStatusRequest},
 };
+use routes::SourceScope;
 
 const MAX_HISTORY: usize = 16;
 const MAX_LOOKUPS: usize = 128;
@@ -281,14 +282,12 @@ impl Reply {
 impl Router {
     fn history_route(
         &self,
-        key: Key,
+        scope: SourceScope,
         track: &FullTrackName,
         grant: &Grant,
         timeout: Option<Duration>,
     ) -> Result<Route, Code> {
-        let publisher = self
-            .publisher_key(key.peer, track)
-            .ok_or(Code::DoesNotExist)?;
+        let publisher = self.publisher_key(scope, track).ok_or(Code::DoesNotExist)?;
         let origin = self
             .publisher_grant(publisher, track)
             .ok_or(Code::Unavailable)?;
@@ -301,7 +300,12 @@ impl Router {
     }
 
     pub(super) fn status(&mut self, key: Key, request: TrackStatusRequest, grant: Grant) {
-        let route = match self.history_route(key, &request.track, &grant, None) {
+        let route = match self.history_route(
+            SourceScope::External(key.peer),
+            &request.track,
+            &grant,
+            None,
+        ) {
             Ok(route) => route,
             Err(code) => return self.reject(key, None, code, "track status unavailable"),
         };
@@ -400,11 +404,12 @@ impl Router {
             timeout,
             include,
         } = selection;
-        let route = match self.history_route(key, &track, grant, timeout) {
+        let scope = parent.map_or(SourceScope::External(key.peer), SourceScope::Subscriber);
+        let route = match self.history_route(scope, &track, grant, timeout) {
             Ok(route) => route,
             Err(code) => return self.history_error(key, parent, code),
         };
-        let frozen = self.snapshot(key.peer, &track);
+        let frozen = self.snapshot_for(scope, &track);
         let window = if let Some((latest, properties)) = frozen {
             let Some((start, end)) = SubscriptionRange::fetch(filter, latest) else {
                 return self.history_error(key, parent, Code::InvalidRange);
@@ -444,8 +449,15 @@ impl Router {
             include,
             pending: PendingFetch::new(filter, order),
         };
-        if let Some(hit) = self.cached_history(&history, None) {
+        // Only a remote publisher can supply a cache miss. A self-only fill
+        // preserves available records and marks gaps without reflecting FETCH.
+        let cache_only = history.route.publisher.peer == key.peer;
+        let missing = cache_only.then_some(FetchRangeKind::Unknown);
+        if let Some(hit) = self.cached_history(&history, missing) {
             return self.send_history(key, &history, hit);
+        }
+        if cache_only {
+            return self.history_error(key, parent, Code::Unavailable);
         }
         if history.deadline() <= Deadline::now() {
             return self.interrupt_history(key, history, Code::Timeout);
@@ -1028,6 +1040,87 @@ mod tests {
             Action::Publish(RequestId(0), ..)
         ));
         router.confirmed(key(publisher, 0));
+    }
+
+    #[tokio::test]
+    async fn self_subscription_fills_from_cache_and_only_fetches_gaps_from_other_peers() {
+        use moq_formats::transport::{
+            data_streams::ObjectStatus,
+            messages::{RequestUpdateMessage, SubscribeRequest},
+        };
+        use moq_proto::moqt_engine::{ForwardedObject, ObjectDelivery};
+
+        let (mut router, mut local, mut remote) = peers();
+        publish(&mut router, &mut local).await;
+        let now = Instant::now();
+        router.receive(
+            key(&local, 0),
+            ObjectEvent::Live {
+                object: ForwardedObject {
+                    location: at(1, 1),
+                    delivery: ObjectDelivery::Datagram {
+                        end_of_group: false,
+                    },
+                    publisher_priority: PublisherPriority(14),
+                    status: ObjectStatus::Normal,
+                    raw_properties: Bytes::new(),
+                    payload: Bytes::from_static(b"sample"),
+                },
+                stream_id: None,
+                received_at: now,
+                header_received_at: now,
+            },
+        );
+        let fill =
+            Param::FillParameters(vec![Param::LocationFilter(LocationFilter::AbsoluteStart {
+                start: at(1, 0),
+            })]);
+        let subscribe = Event::SubscribeRequested {
+            stream_id: StreamId::new(Side::Client, Dir::Bi, 1),
+            request: SubscribeRequest {
+                request_id: RequestId(2),
+                track: track_name(),
+                parameters: vec![
+                    Param::LocationFilter(LocationFilter::NextObject),
+                    fill.clone(),
+                ],
+            },
+        };
+        admit(&mut router, &local, subscribe).await;
+        assert!(matches!(local.actions.try_recv().unwrap().value,
+            Action::Subscribe(RequestId(2), _, Some(last), _) if last == at(1, 1)));
+        let Action::History(reply) = local.actions.try_recv().unwrap().value else {
+            panic!("self-subscription did not receive cached fill");
+        };
+        assert!(reply.fill && reply.id == RequestId(2));
+        assert_eq!(reply.data.largest, Some(at(1, 1)));
+        assert_eq!(
+            reply.data.records,
+            vec![
+                (gap(Unknown, at(1, 0)), Bytes::new()),
+                (object(at(1, 1)), Bytes::new()),
+            ]
+        );
+        assert!(router.opening.is_empty() && router.history.is_empty());
+
+        publish(&mut router, &mut remote).await;
+        let update = Event::SubscriptionUpdated {
+            request_id: RequestId(2),
+            update: RequestUpdateMessage {
+                request_id: RequestId(4),
+                parameters: vec![fill],
+            },
+        };
+        admit(&mut router, &local, update).await;
+        assert!(matches!(local.actions.try_recv().unwrap().value,
+            Action::Update(RequestId(2), RequestId(4), Some(last)) if last == at(1, 1)));
+        assert!(local.actions.try_recv().is_err());
+        assert!(matches!(
+            remote.actions.try_recv().unwrap().value,
+            Action::Start(_, Start::Fetch(..))
+        ));
+        router.retire(key(&local, 2), Done::GoingAway);
+        assert!(router.history.is_empty());
     }
 
     async fn start_fetch(router: &mut Router, reader: &Session, owner: &mut Session) {
