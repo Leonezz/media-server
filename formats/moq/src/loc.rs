@@ -10,8 +10,8 @@ use crate::{
     codec_id::WebCodecsCodec,
     errors::{MoqFormatError, MoqFormatResult},
     transport::kvp::{
-        RawKeyValuePair, RawParamValue, decode_length_prefixed_kvps, decode_single_stream_kvps,
-        encode_length_prefixed_kvps,
+        RawKeyValuePair, RawParamValue, decode_loc_properties, encode_length_prefixed_kvps,
+        length_prefixed,
     },
 };
 
@@ -233,7 +233,7 @@ impl AudioLevel {
 }
 
 /// Normative `draft-ietf-moq-loc` (main branch) Track and Object Properties.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::InspectLabel)]
 pub enum LocProperty {
     /// `0x08` (even): Timestamp units per second (`vi64`, must be non-zero).
     Timescale(NonZeroU64),
@@ -330,19 +330,15 @@ impl LocProperty {
         encode_length_prefixed_kvps(&raw, writer)
     }
 
-    pub fn decode_object_properties<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
-    ) -> MoqFormatResult<Vec<Self>> {
-        let raw = decode_length_prefixed_kvps(reader, "loc_object_properties")?;
-        raw.into_iter().map(Self::from_raw).collect()
+    pub fn decode_object_properties<C: ByteCursor>(reader: &mut C) -> MoqFormatResult<Vec<Self>> {
+        length_prefixed(reader, "loc_object_properties", decode_loc_properties)
     }
 
-    /// Decode an already length-delimited LOC properties body without re-encoding a length prefix.
-    pub fn decode_object_properties_body<B: Buf + Clone>(
-        reader: &mut ByteReader<B>,
+    /// Decode an already length-delimited LOC properties body.
+    pub fn decode_object_properties_body<C: ByteCursor>(
+        reader: &mut C,
     ) -> MoqFormatResult<Vec<Self>> {
-        let raw = decode_single_stream_kvps(reader, "loc_object_properties")?;
-        raw.into_iter().map(Self::from_raw).collect()
+        decode_loc_properties(reader)
     }
 }
 

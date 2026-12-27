@@ -1074,6 +1074,116 @@ fn subgroup_first_object_and_vi64_keep_their_wire_boundaries() {
 }
 
 #[test]
+fn properties_share_the_bounded_parent_cursor_and_preserve_their_layout() {
+    use wire_codec::{BitHit, BitSpan, SyntaxValue, WireDecodeWith};
+    // VI64 keys 8, then delta 1. One marking octet, followed by the media length and payload.
+    let raw = [0, 5, 8, 64, 1, 1, 0xe0, 1, b'x'];
+    let report = SubgroupObjectRecord::inspect_slice_with(&raw, true);
+    let record = report.parsed.unwrap();
+    assert_eq!(
+        record,
+        SubgroupObjectRecord::decode_with_exact(&raw[..], true).unwrap()
+    );
+    assert_eq!(record.encode_with_to_bytes(true).unwrap().as_ref(), &raw);
+    let tree = report.tree;
+    let node = |path| {
+        tree.find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path}"))
+    };
+    assert_eq!(
+        node("properties.entry[0].value").span,
+        BitSpan::from_byte_range(3, 4)
+    );
+    assert_eq!(node("properties.entry[1].key").value, SyntaxValue::UInt(1));
+    assert_eq!(
+        node("properties.entry[1].resolved_key").value,
+        SyntaxValue::UInt(9)
+    );
+    assert_eq!(
+        node("properties.entry[1].length").span,
+        BitSpan::from_byte_range(5, 6)
+    );
+    let marker = node("properties.entry[1].value.flags.independent");
+    assert_eq!(marker.span.byte_range(), 6..7);
+    assert_eq!(tree.node_at_bit(marker.span.start), BitHit::Node(marker.id));
+    assert_eq!(node("properties").span, BitSpan::from_byte_range(2, 7));
+    assert_eq!(node("payload_len").span, BitSpan::from_byte_range(7, 8));
+
+    let fetch = [1, 0, 2, 64, 6, 8, 0x40, 64, 9, 1, 0xe0, 1, b'x'];
+    let report = FetchObjectRecord::inspect_slice(&fetch);
+    assert_eq!(report.parsed.unwrap().properties, record.properties);
+    let node = report.tree.find_by_path("properties.entry[1].key").unwrap();
+    assert_eq!(node.value, SyntaxValue::UInt(9));
+    assert_eq!(node.span, BitSpan::from_byte_range(8, 9));
+    assert!(
+        report
+            .tree
+            .find_by_path("properties.entry[1].resolved_key")
+            .is_none()
+    );
+    let datagram = [0x0d, 1, 2, 5, 8, 64, 1, 1, 0xe0, b'x'];
+    let report = ObjectDatagram::inspect_slice(&datagram);
+    let parsed = report.parsed.unwrap();
+    assert_eq!(parsed.properties, record.properties);
+    assert_eq!(parsed.payload.as_ref(), b"x");
+    let node = report
+        .tree
+        .find_by_path("properties.entry[1].value.flags.independent")
+        .unwrap();
+    assert_eq!(node.span.byte_range(), 8..9);
+    for end in 0..raw.len() {
+        assert!(
+            SubgroupObjectRecord::inspect_slice_with(&raw[..end], true)
+                .parsed
+                .is_err()
+        );
+        assert!(SubgroupObjectRecord::decode_with_exact(&raw[..end], true).is_err());
+    }
+
+    // A two-octet value cannot consume the following length or payload.
+    let truncated = [0, 3, 9, 2, 0xe0, 1, b'x'];
+    for error in [
+        SubgroupObjectRecord::inspect_slice_with(&truncated, true)
+            .parsed
+            .unwrap_err(),
+        SubgroupObjectRecord::decode_with_exact(&truncated[..], true).unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                error,
+                crate::errors::MoqFormatError::TruncatedKeyValue {
+                    key: 9,
+                    block_offset: 2,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+    let invalid = [0, 2, 8, 0, 1, b'x'];
+    let report = SubgroupObjectRecord::inspect_slice_with(&invalid, true);
+    assert!(report.parsed.is_err());
+    let node = report
+        .tree
+        .find_by_path("properties.entry[0].value")
+        .unwrap();
+    assert_eq!(node.status, NodeStatus::Invalid);
+    assert_eq!(node.span, BitSpan::from_byte_range(3, 4));
+    let unknown = [0, 6, 9, 4, 1, 2, 3, 4, 1, b'x'];
+    let record = SubgroupObjectRecord::inspect_slice_with(&unknown, true)
+        .parsed
+        .unwrap();
+    assert!(matches!(
+        record.properties.as_slice(),
+        [LocProperty::Unknown(_)]
+    ));
+    assert_eq!(
+        record.encode_with_to_bytes(true).unwrap().as_ref(),
+        &unknown
+    );
+}
+
+#[test]
 fn properties_and_fetch_extensions_have_distinct_type_and_integer_encodings() {
     let properties = vec![
         LocProperty::Timescale(NonZeroU64::new(64).unwrap()),
