@@ -504,6 +504,20 @@ impl WireInspectWith<Context<'_>> for ElementaryPacket {
                 let mut last_range = 0;
                 let mut written = 0;
                 let channels = decoder.stream_width(stream);
+                // Unrouted streams must still pass the full packet grammar.
+                // Their lost signals need no synthesis or recovery buffer.
+                let mut audible = None;
+                let mut routed = || {
+                    *audible.get_or_insert_with(|| {
+                        decoder.stream_outputs(stream, None).next().is_some()
+                    })
+                };
+                let loss = if lost.is_some() && !routed() {
+                    candidates[stream] = Stream::default();
+                    None
+                } else {
+                    lost
+                };
                 let summary = walk_packet::<_, DecodeError>(c, delimited, |c, toc, index, len| {
                     check(cancelled)?;
                     let evidence = matches!(mode,DecodeMode::Analysis{frames_per_stream} if index<frames_per_stream);
@@ -514,7 +528,7 @@ impl WireInspectWith<Context<'_>> for ElementaryPacket {
                         c.take_partition(OpusPacket::F.frames, frame_index, len)?;
                     // Redundancy in later frames covers audio inside this
                     // packet, not the missing interval before the packet.
-                    let request = match (index, lost) {
+                    let request = match (index, loss) {
                         (0, Some(duration)) => FrameMode::AfterLoss(duration),
                         _ if evidence => FrameMode::Evidence,
                         _ => FrameMode::Pcm,
@@ -544,10 +558,7 @@ impl WireInspectWith<Context<'_>> for ElementaryPacket {
                                 toc_offset,
                                 bytes: at..at + len,
                                 samples: first..end,
-                                affects_output: decoder
-                                    .stream_outputs(stream, None)
-                                    .next()
-                                    .is_some(),
+                                affects_output: routed(),
                             });
                             written = end;
                             if render {

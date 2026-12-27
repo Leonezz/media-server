@@ -209,10 +209,14 @@ impl Stream {
             }
         }
         let evidence = matches!(request, FrameMode::Evidence);
-        let mut rd = RangeDecoder::new(bytes);
-        if trace.is_some() {
-            rd.trace();
-        }
+        let start_range = || {
+            let mut rd = RangeDecoder::new(bytes);
+            if trace.is_some() {
+                rd.trace();
+            }
+            rd
+        };
+        let mut rd = start_range();
         let mut redundant = None;
         let result = (|| {
             let mut silk = None;
@@ -223,13 +227,30 @@ impl Stream {
                 if self.previous == Some(OpusMode::CeltOnly) {
                     self.silk = SilkDecoder::default();
                 }
-                let low = self
+                let mut low = self
                     .silk
                     .decode_to(&mut rd, config, coded, channels, request)?;
+                redundant = redundancy(&mut rd, mode)?;
+                if low.recovered.is_some()
+                    && redundant
+                        .as_ref()
+                        .is_some_and(|r| r.position == TransitionPosition::Beginning)
+                {
+                    // RFC 6716 §4.5.1 signals a preceding CELT-only frame
+                    // *after* the LP data. Discard the speculative history
+                    // and run that layer once from the same cold state as
+                    // lost() + decode(). A trailing switch protects no
+                    // part of the preceding packet and needs no replay.
+                    self.silk = SilkDecoder::default();
+                    rd = start_range();
+                    low = self
+                        .silk
+                        .decode_to(&mut rd, config, coded, channels, FrameMode::Pcm)?;
+                    redundant = redundancy(&mut rd, mode)?;
+                }
                 pcm = low.pcm;
                 silk = low.trace;
                 recovered = low.recovered;
-                redundant = redundancy(&mut rd, mode)?;
             }
 
             // The leading redundant frame uses the *old* CELT state. The

@@ -317,3 +317,119 @@ fn stereo_recovery_distinguishes_intended_mid_only_from_an_unprotected_side() {
         assert_eq!(pair.following.samples, normal.samples);
     }
 }
+
+#[test]
+fn a_leading_celt_switch_rules_out_a_silk_only_loss_but_a_trailing_switch_does_not() {
+    use crate::decode::{Decoder, TransitionPosition};
+    // Two arithmetic terminations of the MB40 signal, followed by a
+    // 5 ms CELT transition. Independently verified with libopus 1.6.1
+    // using OPUS_GET_FINAL_RANGE on both complete 1920-sample outputs.
+    for (last, position, range) in [
+        (0x96, TransitionPosition::Beginning, 0x76d5_e200),
+        (0x98, TransitionPosition::End, 0x02a4_b96d),
+    ] {
+        let mut bytes = MB40_FEC.to_vec();
+        *bytes.last_mut().unwrap() = last;
+        bytes.extend_from_slice(&[0, 0xff, 0xff]);
+        let packet = Bytes::from(bytes);
+        let head = OpusHead::mono_48k(0);
+        let evidence = Decoder::new(&head).unwrap().decode(packet.clone()).unwrap();
+        assert_eq!(evidence.final_range, range);
+        assert_eq!(
+            evidence.frames[0].transition.as_ref().unwrap().position,
+            position
+        );
+        for warm in [false, true] {
+            let seeded = || {
+                let mut player = PlayoutDecoder::new(&head).unwrap();
+                if warm {
+                    player
+                        .decode(Bytes::from_static(MB10_MONO), &mut || false)
+                        .unwrap();
+                }
+                player
+            };
+            let duration = 1920.try_into().unwrap();
+            let mut joined = seeded();
+            let pair = joined
+                .decode_after_loss(duration, packet.clone(), &mut || false)
+                .unwrap();
+            if position == TransitionPosition::End {
+                assert!(matches!(pair.lost.gaps[0].fill, GapFill::Lbrr { .. }));
+                continue;
+            }
+            let mut split = seeded();
+            let lost = split.lost(duration, &mut || false).unwrap();
+            let real = split.decode(packet.clone(), &mut || false).unwrap();
+            assert_eq!(pair.lost.gaps, lost.gaps);
+            assert_eq!(pair.lost.samples, lost.samples);
+            assert_eq!(pair.following.samples, real.samples);
+            let next = Bytes::from_static(MB10_MONO);
+            assert_eq!(
+                joined.decode(next.clone(), &mut || false).unwrap().samples,
+                split.decode(next, &mut || false).unwrap().samples
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unrouted_signal_is_checked_but_has_no_recovery_buffer() {
+    use crate::decode::{Decoder, PacketMode};
+    use crate::head::{AmbisonicsLayout, ChannelMapEntry, OpusChannelMapping};
+    use std::num::NonZeroU8;
+    let stream_count = NonZeroU8::new(2).unwrap();
+    for mapping in [
+        OpusChannelMapping::Family255Discrete {
+            stream_count,
+            coupled_count: 0,
+            mapping: vec![ChannelMapEntry::DecodedChannel(1); 4],
+        },
+        OpusChannelMapping::Family3ProjectionAmbisonics {
+            layout: AmbisonicsLayout {
+                order: 1,
+                non_diegetic_stereo: false,
+            },
+            stream_count,
+            coupled_count: 0,
+            demixing_matrix_q15: vec![0, 0, 0, 0, 16384, 0, -16384, 8192],
+        },
+    ] {
+        let head = OpusHead {
+            output_channel_count: NonZeroU8::new(4).unwrap(),
+            channel_mapping: mapping,
+            ..OpusHead::mono_48k(0)
+        };
+        let decoder = Decoder::new(&head).unwrap();
+        let n = 1920.try_into().unwrap();
+        for first in [MB40_FEC, &MB40_FEC[..2]] {
+            let mut bytes = vec![first[0], (first.len() - 1) as u8];
+            bytes.extend_from_slice(&first[1..]);
+            bytes.extend_from_slice(MB40_FEC);
+            let bytes = Bytes::from(bytes);
+            let (_, candidate) = decoder
+                .prepare(bytes.clone(), PacketMode::AfterLoss(n), &mut || false)
+                .unwrap();
+            assert_eq!(candidate.recovered.len(), 1);
+            assert_eq!(candidate.recovered[0].stream, 1);
+            let pair = PlayoutDecoder::new(&head)
+                .unwrap()
+                .decode_after_loss(n, bytes, &mut || false)
+                .unwrap();
+            assert_eq!(pair.lost.gaps.len(), 1);
+            assert_eq!(pair.lost.gaps[0].stream, 1);
+            assert!(pair.following.gaps.is_empty());
+        }
+        // Even though the first stream is inaudible, an impossible
+        // Appendix B length must still reject the whole access unit.
+        assert!(
+            decoder
+                .prepare(
+                    Bytes::from_static(&[0x30, 0x7f, 0]),
+                    PacketMode::AfterLoss(n),
+                    &mut || false
+                )
+                .is_err()
+        );
+    }
+}
