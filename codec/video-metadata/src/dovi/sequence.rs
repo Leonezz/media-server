@@ -1,5 +1,6 @@
 //! VDR processing information from dolby_vision 3.5.0. Code points here
 //! describe the transformation, independently of the transport's profile.
+use super::mapping::{self, Mapping, Reference};
 use wire_codec::{
     BitCursor, BitInspectWith, FieldSpec, InspectLabel, WireCodecError, WireCodecResult, WireSchema,
 };
@@ -134,8 +135,17 @@ pub struct Sequence {
     doc = "Selects the previous mapping ID instead of an inline mapping."
 )]
 #[wire_opaque(
-    mapping_and_display_data,
-    doc = "Uninterpreted mapping or display metadata up to the CRC."
+    missing_sequence_data,
+    doc = "Mapping parameters that require a sequence from an earlier RPU."
+)]
+#[wire_opaque(
+    display_management_data,
+    doc = "Uninterpreted display management metadata up to the CRC."
+)]
+#[wire_opaque(additional_data, doc = "Additional whole bytes preceding the CRC.")]
+#[wire_transient(
+    alignment_zero_bit,
+    doc = "Zero bit aligning the logical RPU to a byte boundary."
 )]
 pub struct Processing {
     #[wire(
@@ -144,8 +154,8 @@ pub struct Processing {
     pub sequence: Option<Sequence>,
     #[wire(doc = "Display management metadata is present in this RPU.")]
     pub vdr_dm_metadata_present_flag: bool,
-    #[wire(doc = "Previously transmitted mapping required by this RPU, in the range 0 to 15.")]
-    pub prev_vdr_rpu_id: Option<MappingId>,
+    #[wire(rename="rpu_data_mapping",spec=media_standards::DOVI_MAPPING_3_5,doc = "Inline mapping parameters, a prior mapping ID or an unresolved sequence dependency.")]
+    pub mapping: Mapping,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,7 +188,7 @@ pub struct VdrHeader {
     pub data: VdrData,
 }
 
-fn bounded(value: u64, max: u64) -> WireCodecResult<u64> {
+pub(super) fn bounded(value: u64, max: u64) -> WireCodecResult<u64> {
     if value > max {
         return Err(WireCodecError::ValueOutOfRange { value, min: 0, max });
     }
@@ -249,15 +259,42 @@ impl BitInspectWith<Body> for VdrHeader {
                 .then(|| c.scope(fields.sequence, sequence))
                 .transpose()?;
             let vdr_dm_metadata_present_flag = c.bit(fields.vdr_dm_metadata_present_flag)?;
-            let prev_vdr_rpu_id = c
-                .bit(fields.use_prev_vdr_rpu_flag)?
-                .then(|| MappingId::read(c, fields.prev_vdr_rpu_id))
-                .transpose()?;
-            remainder(c, fields.mapping_and_display_data)?;
+            let mapping = if c.bit(fields.use_prev_vdr_rpu_flag)? {
+                Mapping::Previous(Reference {
+                    prev_vdr_rpu_id: MappingId::read(c, Reference::F.prev_vdr_rpu_id)?,
+                })
+            } else if let Some(sequence) = &sequence {
+                Mapping::Inline(c.scope(fields.mapping, |c| mapping::inline(c, sequence))?)
+            } else {
+                Mapping::MissingSequence {
+                    remaining_bits: remainder(c, fields.missing_sequence_data)?,
+                }
+            };
+            if mapping.is_complete() {
+                if vdr_dm_metadata_present_flag {
+                    remainder(c, fields.display_management_data)?;
+                } else {
+                    // This section starts *after* the six type bits, but
+                    // ends at the original RPU octet boundary. Align from
+                    // that fixed end, independent of the EMDF bit offset.
+                    let bits = remaining(c)? as usize;
+                    for _ in 0..bits % u8::BITS as usize {
+                        c.try_map_bit(fields.alignment_zero_bit, |bit| {
+                            if bit {
+                                return Err(WireCodecError::InvalidData(
+                                    "nonzero Dolby Vision alignment bit",
+                                ));
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    remainder(c, fields.additional_data)?;
+                }
+            }
             VdrData::Format18(Processing {
                 sequence,
                 vdr_dm_metadata_present_flag,
-                prev_vdr_rpu_id,
+                mapping,
             })
         } else {
             VdrData::Unsupported {

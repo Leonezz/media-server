@@ -3,6 +3,7 @@
 //! Both envelopes feed the same bounded logical data and integrity checks.
 //! The fixed prefix and any outer framing bytes are not part of the CRC.
 
+pub mod mapping;
 mod sequence;
 
 pub use sequence::{

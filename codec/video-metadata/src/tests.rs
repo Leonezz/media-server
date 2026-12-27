@@ -5,6 +5,8 @@ use wire_codec::{
 
 use super::*;
 
+mod dovi_mapping;
+
 // Independently packed ST 2094-40. One window, two distribution entries,
 // two Bezier anchors and saturation mapping. Also checked with FFprobe.
 const HDR: &[u8] = &[
@@ -282,7 +284,43 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
     let dovi::VdrData::Format18(processing) = &vdr.header.data else {
         panic!()
     };
-    assert_eq!(processing.prev_vdr_rpu_id, None);
+    let dovi::mapping::Mapping::Inline(data) = &processing.mapping else {
+        panic!()
+    };
+    assert_eq!(data.vdr_rpu_id.get(), 0);
+    assert_eq!(data.mapping_color_space, 0);
+    assert_eq!(data.mapping_chroma_format_idc, 0);
+    assert!(data.nlq_pivots.is_none());
+    let dovi::mapping::Pieces::Complete(parameters) = &data.pieces else {
+        panic!()
+    };
+    assert!(parameters.nlq.is_none());
+    for (pivots, curve) in data.component_pivots.iter().zip(&parameters.curve) {
+        assert_eq!(
+            pivots
+                .pivot
+                .iter()
+                .map(|p| p.pivot_value)
+                .collect::<Vec<_>>(),
+            [0, 1023]
+        );
+        let [dovi::mapping::Piece::Polynomial(poly)] = &curve.piece[..] else {
+            panic!()
+        };
+        assert_eq!(
+            poly.poly_coef,
+            [
+                dovi::mapping::Coefficient {
+                    integer: Some(0),
+                    value: 0
+                },
+                dovi::mapping::Coefficient {
+                    integer: Some(1),
+                    value: 0
+                }
+            ]
+        );
+    }
     assert!(!processing.vdr_dm_metadata_present_flag);
     let sequence = processing.sequence.as_ref().unwrap();
     assert_eq!(
@@ -338,16 +376,25 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
             source.kind,
             wire_codec::DocumentKind::ReferenceImplementation
         );
-        assert_eq!(tree.coverage().opaque_ranges, 1);
+        assert_eq!(tree.coverage().opaque_ranges, 0);
         assert!(tree.coverage().root_ok && tree.diagnostics.is_empty());
         continuous(tree);
-        let rest = tree.find_by_path("mapping_and_display_data").unwrap();
-        assert!(rest.is_opaque() && rest.span.has_emulation_prevention());
-        assert_eq!(rest.span.effective_bits, 228);
+        for i in 0..3 {
+            let term = tree
+                .find_by_path(&format!("curve[{i}].piece[0].poly_coef[1].integer"))
+                .unwrap();
+            assert_eq!(term.value, SyntaxValue::Int(1));
+            assert_eq!(tree.node_at_bit(term.span.start), BitHit::Node(term.id));
+            assert_eq!(term.span.effective_bits, 3);
+            let pivot = tree
+                .find_by_path(&format!("component_pivots[{i}].pivot[1].pivot_value"))
+                .unwrap();
+            assert_eq!(pivot.value, SyntaxValue::UInt(1023));
+            assert_eq!(pivot.span.effective_bits, 10);
+        }
         let crc = tree.find_by_path("rpu_data_crc32").unwrap();
         assert_eq!(crc.value, SyntaxValue::UInt(0xa6206a4a));
         assert_eq!(crc.span.effective_bits, 32);
-        assert_eq!(crc.span.start, rest.span.end);
         assert_eq!(tree.node_at_bit(crc.span.start), BitHit::Node(crc.id));
         assert_eq!(
             tree.find_by_path("coefficient_log2_denom").unwrap().value,
@@ -389,11 +436,14 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
 
 #[test]
 fn an_emdf_body_truncated_within_the_remaining_data_marks_that_field() {
+    let mut missing = EMDF;
+    // No sequence information or reference. The mapping needs prior context.
+    missing[14] &= !0b101;
     let mut unknown = EMDF;
     // Alter the format code, leaving the declared payload length unchanged.
     unknown[13] ^= 8;
     for (payload, name, byte, bit) in [
-        (&EMDF, "mapping_and_display_data", 19, 0),
+        (&missing, "missing_sequence_data", 15, 0),
         (&unknown, "unsupported_vdr_data", 14, 6),
     ] {
         for end in 19..=27 {
@@ -479,7 +529,10 @@ fn vdr_reference_and_unknown_types_retain_their_exact_domains() {
     let dovi::VdrData::Format18(p) = vdr.header.data else {
         panic!()
     };
-    assert_eq!(p.prev_vdr_rpu_id.unwrap().get(), 5);
+    let dovi::mapping::Mapping::Previous(reference) = p.mapping else {
+        panic!()
+    };
+    assert_eq!(reference.prev_vdr_rpu_id.get(), 5);
     let id = report.tree.find_by_path("prev_vdr_rpu_id").unwrap();
     assert_eq!(id.value, SyntaxValue::UInt(5));
     assert_eq!(id.span.effective_bits, 5);
@@ -532,7 +585,10 @@ fn missing_sequence_unknown_format_and_bad_references_have_distinct_outcomes() {
         panic!()
     };
     assert!(p.sequence.is_none());
-    assert_eq!(p.prev_vdr_rpu_id.unwrap().get(), 7);
+    let dovi::mapping::Mapping::Previous(reference) = p.mapping else {
+        panic!()
+    };
+    assert_eq!(reference.prev_vdr_rpu_id.get(), 7);
     assert!(report.tree.find_by_path("coefficient_data_type").is_none());
     continuous(&report.tree);
 
