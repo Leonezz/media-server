@@ -37,19 +37,23 @@ impl InspectView {
         }
         let context = session.framing()?.widths.resolve(id)?;
         let payload = &session.frame(id)?.payload_range;
-        let occurrence = self.media_occurrence(session, id, node)?;
+        let occurrence = self.media_occurrence(session, id, node.id)?;
         (node.desc.key == context.binding.field
             && payload.start <= occurrence.start
             && occurrence.end <= payload.end)
             .then_some(context)
     }
 
-    fn media_occurrence(
+    /// Locate a field in the original media. A transport view must contain
+    /// a verified, expanded packet for this record. Transformed or reassembled
+    /// bytes have no single contiguous occurrence.
+    pub fn media_occurrence(
         &self,
         session: &AnalysisSession,
         id: FrameId,
-        node: &SyntaxNode,
+        field: NodeId,
     ) -> Option<std::ops::Range<usize>> {
+        let node = self.tree.get(field)?;
         let range = node.span.byte_range();
         // A short field can still identify the binding the reader used.
         // Only the scalar measurement itself requires a complete read.
@@ -81,7 +85,7 @@ impl InspectView {
         };
         let frame = session.frame(id)?;
         let input = session.queries().container()?.composition_input(id)?;
-        let media = self.media_occurrence(session, id, node)?;
+        let media = self.media_occurrence(session, id, node.id)?;
         if input.record != id
             || input.track != frame.track_id
             || node.desc.key != input.field.descriptor().key
@@ -123,7 +127,7 @@ impl InspectView {
                 && binding.is_none_or(|b| b.field == node.desc.key)
                 && FieldExplanation::new(node).measurement
                     == Some(FieldMeasurement::PayloadBytes(declared))
-                && self.media_occurrence(session, id, node).as_ref() == Some(&prefix)
+                && self.media_occurrence(session, id, node.id).as_ref() == Some(&prefix)
         })?;
         Some((node.id, lengths))
     }

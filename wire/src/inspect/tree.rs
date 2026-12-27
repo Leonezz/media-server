@@ -211,6 +211,13 @@ pub struct SyntaxDiagnostic {
     pub message: String,
 }
 
+impl SyntaxDiagnostic {
+    /// The output limit did not change the result of parsing the record.
+    pub fn is_budget_exhaustion(&self) -> bool {
+        self.message == BUDGET_EXHAUSTED_MESSAGE
+    }
+}
+
 /// Result of reverse hit-testing a physical [`BitPos`] inside a [`SyntaxTree`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitHit {
@@ -377,7 +384,7 @@ impl SyntaxTree {
     pub(crate) fn has_budget_diagnostic(&self) -> bool {
         self.diagnostics
             .iter()
-            .any(|d| d.message == BUDGET_EXHAUSTED_MESSAGE)
+            .any(SyntaxDiagnostic::is_budget_exhaustion)
     }
 
     /// Total number of repeated table entries covered by unexpanded omitted ranges.

@@ -6,13 +6,12 @@ use crate::{
     InspectView, MediaFrame,
     index::SessionIndex,
     ingest::{
-        presentation::{
-            Av1, Producers,
-            dovi::{History, Sources},
-        },
+        presentation::dovi::{History, Sources},
         projected_units,
     },
 };
+use codec_av1::metadata::Av1Metadata;
+use codec_video_metadata::Dolby;
 use codec_video_metadata::dovi::{
     Emdf, Sequence, Vdr, VdrHeader,
     display::{Compression, Metadata},
@@ -27,24 +26,51 @@ pub struct DolbyVisionMetadata {
     pub readable: usize,
     pub partial: usize,
     pub damaged: usize,
+    /// The syntax output ended before the RPU's trailer was displayed.
+    pub budget_limited: usize,
 }
 
 struct Group<'a> {
     root: &'a SyntaxNode,
     fields: &'a [SyntaxNode],
+    status: Status,
 }
 
-impl Group<'_> {
-    fn damaged(&self) -> bool {
-        self.root.status != NodeStatus::Ok
-            || self.fields.iter().any(|node| node.status != NodeStatus::Ok)
+#[derive(Clone, Copy)]
+enum Status {
+    Damaged,
+    BudgetLimited,
+    Partial,
+    Readable,
+}
+
+fn status(view: &InspectView, root: &SyntaxNode, fields: &[SyntaxNode]) -> Status {
+    // The AV1 stop bit and EMDF footer follow the RPU. Validate only the
+    // enclosing metadata, never inherit a failure from another OBU.
+    let mut ancestors = std::iter::successors(Some(root), |node| view.tree.get(node.parent?))
+        .take(usize::from(root.depth) + 1);
+    if root.status != NodeStatus::Ok
+        || fields.iter().any(|n| n.status != NodeStatus::Ok)
+        || ancestors.any(|n| {
+            n.status != NodeStatus::Ok
+                && (n.desc == Dolby::F.dolby_vision.descriptor()
+                    || n.desc == Av1Metadata::SCHEMA.root.descriptor())
+        })
+    {
+        return Status::Damaged;
     }
-    fn checked(&self) -> bool {
-        !self.damaged()
-            && self
-                .fields
-                .iter()
-                .any(|n| n.desc == Vdr::F.rpu_data_crc32.descriptor())
+    if fields.iter().any(SyntaxNode::is_opaque) {
+        return Status::Partial;
+    }
+    if fields
+        .iter()
+        .any(|n| n.desc == Vdr::F.rpu_data_crc32.descriptor())
+    {
+        Status::Readable
+    } else if view.tree.output_budget_exhausted {
+        Status::BudgetLimited
+    } else {
+        Status::Partial
     }
 }
 
@@ -59,9 +85,11 @@ fn groups(view: &InspectView) -> impl Iterator<Item = Group<'_>> {
             .iter()
             .position(|n| n.depth <= root.depth)
             .unwrap_or(children.len());
+        let fields = &children[..end];
         Some(Group {
             root,
-            fields: &children[..end],
+            fields,
+            status: status(view, root, fields),
         })
     })
 }
@@ -70,12 +98,11 @@ pub fn dolby_vision_metadata(view: &InspectView) -> Option<DolbyVisionMetadata> 
     let mut coverage = None;
     for group in groups(view) {
         let counts = coverage.get_or_insert_with(DolbyVisionMetadata::default);
-        if group.damaged() {
-            counts.damaged += 1;
-        } else if !group.checked() || group.fields.iter().any(SyntaxNode::is_opaque) {
-            counts.partial += 1;
-        } else {
-            counts.readable += 1;
+        match group.status {
+            Status::Damaged => counts.damaged += 1,
+            Status::Partial => counts.partial += 1,
+            Status::Readable => counts.readable += 1,
+            Status::BudgetLimited => counts.budget_limited += 1,
         }
     }
     coverage
@@ -87,17 +114,25 @@ pub(super) fn dependencies(
     frame: Option<FrameId>,
 ) -> FieldDependencies {
     let mut out = FieldDependencies::new();
-    let mut groups = groups(view).filter(Group::checked).peekable();
-    if groups.peek().is_none() {
-        return out;
-    }
-    let inputs = frame
-        .and_then(|id| session.frame(id))
-        .and_then(|record| Inputs::new(index, session, view, record));
-    for group in groups {
-        let sources = inputs
+    // A single mdat or transport tree can contain many expanded samples.
+    // Build the unit lookup once per owner, including negative lookups.
+    let mut cached = None;
+    for group in groups(view) {
+        if matches!(group.status, Status::Damaged) {
+            continue;
+        }
+        let sample = view.enclosing_sample(group.root.id);
+        let key = sample.map(|(_, id)| id).or(frame);
+        if cached.as_ref().is_none_or(|(id, _)| *id != key) {
+            let inputs = key
+                .and_then(|id| session.frame(id))
+                .and_then(|record| Inputs::new(index, session, view, record));
+            cached = Some((key, inputs));
+        }
+        let sources = cached
             .as_ref()
-            .map(|i| i.sources(group.root))
+            .and_then(|(_, inputs)| inputs.as_ref())
+            .map(|i| i.sources(session, view, group.root))
             .unwrap_or_default();
         resolve(&mut out, group.fields, sources);
     }
@@ -111,6 +146,14 @@ fn dependency(origin: Option<FieldOrigin>) -> FieldDependency {
 }
 
 fn resolve(out: &mut FieldDependencies, fields: &[SyntaxNode], sources: Sources) {
+    // An unhandled profile preserves the presence flag as raw syntax.
+    // Only an actual format-18 processing branch can need this sequence.
+    if fields
+        .iter()
+        .any(|n| n.desc == VdrHeader::F.unsupported_vdr_data.descriptor())
+    {
+        return;
+    }
     let mut dynamic = false;
     let mut affected = None;
     for node in fields {
@@ -153,11 +196,10 @@ fn resolve(out: &mut FieldDependencies, fields: &[SyntaxNode], sources: Sources)
 }
 
 enum Inputs<'a> {
-    Projected(Sources),
+    Single(Sources),
     Contiguous {
         history: &'a History,
         frame: FrameId,
-        start: usize,
         units: Vec<&'a crate::SubUnit>,
     },
 }
@@ -175,9 +217,7 @@ impl<'a> Inputs<'a> {
                 crate::targets::HEVC_NALU,
             )
         } else if frame.codec == crate::codecs::AV1 {
-            let analyzer = index.analyzers.video(crate::codecs::AV1_ID)?;
-            let av1 = (analyzer as &dyn std::any::Any).downcast_ref::<Producers<Av1>>()?;
-            (av1.rpus(frame.track_id)?, crate::targets::AV1_OBU)
+            (index.av1()?.rpus(frame.track_id)?, crate::targets::AV1_OBU)
         } else {
             return None;
         };
@@ -190,54 +230,47 @@ impl<'a> Inputs<'a> {
             if matching.next().is_some() {
                 return None;
             }
-            return Some(Self::Projected(history.at(frame.id, unit.before)));
+            return Some(Self::Single(history.at(frame.id, unit.before)));
         }
-        let ByteBacking::StreamSlice { layer_range, .. } = &view.backing else {
-            return None;
-        };
-        let mut units: Vec<_> = frame
+        let units = frame
             .sub_units
             .iter()
             .filter_map(|&id| session.sub_unit(id))
-            .filter(|u| {
-                u.frame_id == frame.id
-                    && u.inspect_target == target
-                    && (if view.target == target {
-                        u.byte_range == *layer_range
-                    } else {
-                        layer_range.start <= u.byte_range.start
-                            && u.byte_range.end <= layer_range.end
-                    })
-            })
-            .collect();
+            .filter(|u| u.frame_id == frame.id && u.inspect_target == target);
+        if view.target == target {
+            let ByteBacking::StreamSlice { layer_range, .. } = &view.backing else {
+                return None;
+            };
+            let mut matching = units.filter(|u| u.byte_range == *layer_range);
+            let unit = matching.next()?;
+            return matching
+                .next()
+                .is_none()
+                .then(|| Self::Single(history.at(frame.id, unit.byte_range.start)));
+        }
+        let mut units: Vec<_> = units.collect();
         units.sort_unstable_by_key(|u| u.byte_range.start);
         Some(Self::Contiguous {
             history,
             frame: frame.id,
-            start: layer_range.start,
             units,
         })
     }
-    fn sources(&self, node: &SyntaxNode) -> Sources {
+    fn sources(&self, session: &AnalysisSession, view: &InspectView, node: &SyntaxNode) -> Sources {
         match self {
-            Self::Projected(sources) => *sources,
+            Self::Single(sources) => *sources,
             Self::Contiguous {
                 history,
                 frame,
-                start,
                 units,
             } => {
-                let bytes = node.span.byte_range();
-                let Some(first) = start.checked_add(bytes.start) else {
+                let Some(bytes) = view.media_occurrence(session, *frame, node.id) else {
                     return Sources::default();
                 };
-                let Some(last) = start.checked_add(bytes.end) else {
-                    return Sources::default();
-                };
-                let prior = &units[..units.partition_point(|u| u.byte_range.start <= first)];
+                let prior = &units[..units.partition_point(|u| u.byte_range.start <= bytes.start)];
                 prior
                     .last()
-                    .filter(|u| last <= u.byte_range.end)
+                    .filter(|u| bytes.end <= u.byte_range.end)
                     .map(|u| history.at(*frame, u.byte_range.start))
                     .unwrap_or_default()
             }

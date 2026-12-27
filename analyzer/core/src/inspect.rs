@@ -578,6 +578,18 @@ impl InspectView {
     pub fn sample_at(&self, node: NodeId) -> Option<crate::FrameId> {
         self.expansion?.sample(self, node)
     }
+    /// The nearest expanded sample owns this field, even in a box or
+    /// transport view with several independent records.
+    pub fn enclosing_sample(&self, mut id: NodeId) -> Option<(NodeId, crate::FrameId)> {
+        self.expansion?;
+        for _ in 0..=self.tree.get(id)?.depth {
+            if let Some(frame) = self.sample_at(id) {
+                return Some((id, frame));
+            }
+            id = self.tree.get(id)?.parent?;
+        }
+        None
+    }
     pub fn table_scope(&self, node: NodeId) -> Option<NodeId> {
         self.expansion?.table_scope(self, node)
     }

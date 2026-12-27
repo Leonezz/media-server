@@ -97,10 +97,8 @@ impl InspectView {
             })
         };
         let unit = self
-            .tree
-            .ancestors_and_self(root.id)
-            .into_iter()
-            .find_map(|id| self.sample_at(id))
+            .enclosing_sample(root.id)
+            .map(|(_, id)| id)
             .or(self.source_frame)
             .and_then(owner)
             .or_else(|| {

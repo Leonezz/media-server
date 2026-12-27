@@ -1312,4 +1312,59 @@ fn dovi_dependencies_resolve_in_unit_order_before_filtering_rows() {
     let reasons = broken["diagnostics"].as_array().unwrap();
     assert!(reasons.iter().any(|d| d["code"] == "syntax_diagnostic"));
     assert!(reasons.iter().any(|d| d["code"] == "missing_context"));
+
+    let _ = check(&[unknown, &bad], 5);
+    let mixed = json_status(
+        &[
+            "inspect",
+            path.to_str().unwrap(),
+            "--record",
+            "0",
+            "--layer",
+            "frame",
+            "--require-complete",
+        ],
+        5,
+    );
+    let codes = mixed["diagnostics"].as_array().unwrap();
+    for code in ["syntax_diagnostic", "opaque_payload"] {
+        assert!(codes.iter().any(|d| d["code"] == code), "{codes:?}");
+    }
+    // A good inner CRC cannot authorize the damaged EMDF or OBU wrapper.
+    for i in [
+        reference.len() - 1,
+        reference.len() - 2,
+        reference.len() - 3,
+    ] {
+        let mut corrupt = reference.to_vec();
+        corrupt[i] ^= 1;
+        let result = check(&[mapping, &corrupt], 5);
+        assert_eq!(reports(&result)[1]["metadata"]["damaged"], 1, "byte {i}");
+        assert!(
+            result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["code"] != "missing_context")
+        );
+    }
+    let _ = check(&[mapping, &layer(reference, 0)], 0);
+    let _ = check(&[&layer(mapping, 0), reference], 0);
+    let seq = &source[46..58];
+    let _ = check(&[mapping, seq, reference], 0);
+    let raw = dir.path().join("repeated.obu");
+    std::fs::write(&raw, [seq, mapping, seq, reference].concat()).unwrap();
+    let repeated = json_status(
+        &[
+            "inspect",
+            raw.to_str().unwrap(),
+            "--record",
+            "3",
+            "--layer",
+            "unit",
+            "--require-complete",
+        ],
+        0,
+    );
+    assert_eq!(row(&repeated)["origin"]["frame"], 1);
 }

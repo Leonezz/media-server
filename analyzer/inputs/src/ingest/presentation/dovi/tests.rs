@@ -264,3 +264,39 @@ fn detached_bytes_cannot_use_a_record_as_evidence() {
     let unrelated = stream(&[MAPPING, REFERENCE]);
     assert!(view(&session, 1).field_dependencies(&unrelated).is_empty());
 }
+
+#[test]
+fn unsupported_profile_does_not_require_a_format_18_sequence() {
+    // Format 18, profile 2, level 0, no sequence, six unsupported bits.
+    let s = stream(&[&[
+        0x7c, 0x01, 0x19, 0x08, 0x09, 0x10, 0x00, 0x21, 0xa2, 0x16, 0xdd, 0x80,
+    ]]);
+    let v = view(&s, 0);
+    assert_eq!(
+        crate::inspect::dolby_vision_metadata(&v).unwrap().partial,
+        1
+    );
+    assert_eq!(field(&s, &v, "vdr_seq_info_present_flag"), None);
+}
+
+#[test]
+fn tree_budget_does_not_hide_a_visible_reference() {
+    let s = stream(&[REFERENCE, MAPPING, REFERENCE]);
+    for (index, expected) in [(0, MISSING), (2, from(unit(&s, 1)))] {
+        let mut v = view(&s, index);
+        let crc = v
+            .tree
+            .nodes
+            .iter()
+            .position(|node| node.name() == "rpu_data_crc32")
+            .unwrap();
+        v.tree.nodes.truncate(crc);
+        v.tree.output_budget_exhausted = true;
+        let counts = crate::inspect::dolby_vision_metadata(&v).unwrap();
+        assert_eq!(
+            (counts.budget_limited, counts.partial, counts.readable),
+            (1, 0, 0)
+        );
+        assert_eq!(field(&s, &v, PREV), expected);
+    }
+}

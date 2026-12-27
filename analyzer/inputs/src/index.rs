@@ -6,7 +6,10 @@ pub(crate) mod video;
 use crate::{
     AnalysisSession, ClockDomain, FrameId, FrameKind, FrameTime, InputFormat, Navigation,
     RecordPolicy,
-    ingest::{ContainerConfigs, IngestDraft},
+    ingest::{
+        ContainerConfigs, IngestDraft,
+        presentation::{Av1, Producers},
+    },
 };
 use imbl::HashMap;
 
@@ -335,6 +338,9 @@ impl crate::ContainerProjection for SessionIndex {
 impl SessionIndex {
     pub(crate) fn video(&self, codec: crate::CodecId) -> Option<&video::NalVideo> {
         (self.analyzers.video(codec)? as &dyn std::any::Any).downcast_ref()
+    }
+    pub(crate) fn av1(&self) -> Option<&Producers<Av1>> {
+        (self.analyzers.video(crate::codecs::AV1_ID)? as &dyn std::any::Any).downcast_ref()
     }
     pub(crate) fn picture(&self, frame: &crate::MediaFrame) -> Option<&crate::PictureReferences> {
         self.analyzers

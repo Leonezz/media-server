@@ -22,6 +22,10 @@ impl Algorithm for NalConfig {
     fn begin_record(&mut self, record: RecordContext<'_>) {
         if record.frame.codec == crate::codecs::HEVC {
             self.history.begin(record);
+            // An in-band parameter record can return before the common reset.
+            if record.frame.kind == crate::FrameKind::Config {
+                self.history.reset();
+            }
         }
     }
     fn in_band_parameter(kind: &SubUnitKind) -> bool {

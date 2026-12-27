@@ -2323,3 +2323,110 @@ fn enhanced_ac3_configures_from_dec3_and_checks_each_real_sample_in_place() {
             .all(|&id| !wrong.frame(id).unwrap().is_corrupted)
     );
 }
+
+#[test]
+fn dovi_mdat_expansion_uses_each_sample_and_its_own_offset() {
+    use analyzer_inputs::{Expansion, FieldDependency, Inputs};
+    use mp4_formats::boxes::HevcSampleEntryKind;
+    let movie = Inputs::from_bytes(
+        "single.mp4",
+        include_bytes!("../../decode/tests/nclx-hevc.mp4")
+            .as_slice()
+            .into(),
+        None,
+    )
+    .unwrap();
+    let entry = SampleEntry::Hevc {
+        kind: HevcSampleEntryKind::Hvc1,
+        visual: VisualSampleEntryHeader::new(64, 64),
+        hvcc: movie
+            .source
+            .slice_bytes(movie.frames[0].payload_range.clone())
+            .unwrap(),
+        pasp: None,
+        btrt: None,
+        visual_ext: Default::default(),
+    };
+    let nal = |data: &[u8]| [&(data.len() as u32).to_be_bytes()[..], data].concat();
+    let mapping = nal(&[
+        0x7c, 0x01, 0x19, 0x08, 0x09, 0x08, 0x40, 0xe4, 0xd9, 0x42, 0x02, 0x1a, 0x00, 0x15, 0x5a,
+        0xaa, 0x00, 0x7f, 0xf0, 0x03, 0xff, 0x00, 0x07, 0xfe, 0xd5, 0x14, 0x00, 0x68, 0x00, 0x50,
+        0x03, 0xe8, 0x00, 0x18, 0x01, 0x50, 0x70, 0x06, 0x9c, 0x00, 0xe5, 0x00, 0x43, 0x00, 0x4c,
+        0x01, 0x48, 0x01, 0x64, 0x00, 0x61, 0x80, 0x1b, 0xa0, 0x00, 0x40, 0x00, 0x00, 0x10, 0x01,
+        0x60, 0x06, 0x80, 0x1c, 0x7f, 0x60, 0x06, 0x40, 0x07, 0x80, 0x20, 0xfe, 0x20, 0x01, 0xe0,
+        0x08, 0x80, 0x24, 0xcd, 0x3c, 0xde, 0xa7, 0x80,
+    ]);
+    let reference = nal(&[
+        0x7c, 0x01, 0x19, 0x08, 0x09, 0x08, 0x40, 0xe4, 0xd9, 0x41, 0x42, 0x00, 0x33, 0xea, 0x7f,
+        0x91, 0x80,
+    ]);
+    let mut session = single_video_file(entry, &[&reference, &mapping, &reference])
+        .with_origin(analyzer_inputs::SessionOrigin::LiveTransport);
+    let packet = session.frames[1].packet_ids[0];
+    assert_eq!(session.mp4_box_type(packet), Some(*b"mdat"));
+    let stack = session.resolve_lineage(EntityAnchor::Packet(packet));
+    let mut view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+    // Expand in reverse order. Only the last sample has a preceding mapping.
+    for n in [3, 1] {
+        let pos = view
+            .backing
+            .local_byte(session.frames[n].byte_range.start)
+            .unwrap();
+        assert!(view.expand(&session, Expansion::Byte(pos)).unwrap());
+        let deps = view.field_dependencies(&session);
+        assert!(deps.values().any(|d| matches!(d, FieldDependency::Resolved { origin } if origin.frame==session.frames[2].id)), "{deps:?}");
+    }
+    let deps = view.field_dependencies(&session);
+    assert_eq!(deps.len(), 2);
+    assert!(deps.values().any(|d| matches!(d, FieldDependency::Missing)));
+
+    // Carry the same mdat inside a chunk. Its framing is outside the media
+    // source, so local offsets start after the chunk-size line.
+    use analyzer_inputs::{
+        HttpPartKind, TransportEvent, TransportId, WireMediaMapping, WireRecord,
+    };
+    let media = session.packet(packet).unwrap().byte_range.clone();
+    let prefix = format!("{:x}\r\n", media.len());
+    let start = prefix.len();
+    let bytes = [
+        prefix.as_bytes(),
+        session.source.slice(media.clone()).unwrap(),
+        b"\r\n",
+    ]
+    .concat();
+    let kind = HttpPartKind::Chunk.wire();
+    let id = TransportId(0);
+    session.transport.push(TransportEvent {
+        id,
+        index: 0,
+        timestamp_us: 0,
+        direction: "Rx".into(),
+        protocol: "HTTP".into(),
+        summary: "Chunk".into(),
+        byte_range: 0..0,
+        inspect_target: kind.target,
+        wire: Some(WireRecord {
+            kind,
+            chunk_number: Some(0),
+            data_range: start..start + media.len(),
+            media: Some(WireMediaMapping {
+                wire_start: start,
+                source: media.clone(),
+            }),
+            bytes: bytes.into(),
+        }),
+    });
+    let stack = session.resolve_lineage(EntityAnchor::Transport(id));
+    let mut chunk = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+    let row = chunk
+        .transport_packet_nodes()
+        .find(|(_, id)| *id == packet)
+        .unwrap()
+        .0;
+    assert!(chunk.expand_transport_packet(&session, row));
+    let local = start + (session.frames[3].byte_range.start - media.start);
+    assert!(chunk.expand(&session, Expansion::Byte(local)).unwrap());
+    let deps = chunk.field_dependencies(&session);
+    assert_eq!(deps.len(), 1);
+    assert!(deps.values().any(|d| matches!(d, FieldDependency::Resolved { origin } if origin.frame == session.frames[2].id)), "{deps:?}");
+}

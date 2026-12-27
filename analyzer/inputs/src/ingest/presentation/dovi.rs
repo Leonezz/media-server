@@ -20,7 +20,7 @@ use imbl::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Layer {
     HevcBase,
-    Av1(Option<Av1ObuExtensionHeader>),
+    Av1(Av1ObuExtensionHeader),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -80,7 +80,7 @@ impl History {
                 index, generation, ..
             }) => Description::Selected { index, generation },
         };
-        if self.description != key || record.frame.kind == crate::FrameKind::Config {
+        if self.description != key {
             self.reset();
         }
         self.description = key;
@@ -90,7 +90,7 @@ impl History {
         if self.description == Description::Unsupported {
             return;
         }
-        let layer = Layer::Av1(obu.header.extension);
+        let layer = Layer::Av1(obu.header.extension.unwrap_or_default());
         // The outer OBU is already delimited. Metadata failure invalidates
         // this layer's evidence, never the surrounding picture assembly.
         let data = match obu.metadata() {

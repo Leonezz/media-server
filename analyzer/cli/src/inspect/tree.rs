@@ -114,7 +114,7 @@ impl<'a> Output<'a> {
         // mapping takes place, even when every metadata field is available.
         if let Some(rpus) = analyzer_inputs::inspect::dolby_vision_metadata(view) {
             meta["dolby_vision"] = json!({
-                "metadata":{"readable":rpus.readable,"partial":rpus.partial,"damaged":rpus.damaged},
+                "metadata":{"readable":rpus.readable,"partial":rpus.partial,"damaged":rpus.damaged,"budget_limited":rpus.budget_limited},
                 "enhancement_layer_reconstruction":"unsupported",
                 "dynamic_mapping_applied":false
             });
@@ -171,13 +171,18 @@ impl<'a> Output<'a> {
             "omitted_entries":coverage.omitted_entries,"budget_exhausted":coverage.budget_exhausted,
             "root_ok":coverage.root_ok,"diagnostics":diagnostics,"diagnostic_count":tree.diagnostics.len(),
             "ebsp_escapes":tree.ebsp_escapes}));
-        if coverage.is_partial() || !coverage.root_ok || !tree.diagnostics.is_empty() {
-            self.report.partial(
-                json!({"code":if coverage.budget_exhausted {"budget_exceeded"}
-                else if !coverage.root_ok || !tree.diagnostics.is_empty() {"syntax_diagnostic"}
-                else if coverage.opaque_ranges > 0 {"opaque_payload"}
-                else {"omitted_ranges"},"tree":id}),
-            );
+        for (present, code) in [
+            (coverage.budget_exhausted, "budget_exceeded"),
+            (
+                !coverage.root_ok || tree.diagnostics.iter().any(|d| !d.is_budget_exhaustion()),
+                "syntax_diagnostic",
+            ),
+            (coverage.opaque_ranges != 0, "opaque_payload"),
+            (coverage.omitted_ranges != 0, "omitted_ranges"),
+        ] {
+            if present {
+                self.report.partial(json!({"code":code,"tree":id}));
+            }
         }
         let target = focus.and_then(|pos| match tree.node_at_bit(pos) {
             BitHit::Node(id) => Some(id),
