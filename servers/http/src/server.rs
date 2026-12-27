@@ -1,6 +1,7 @@
 mod cors;
 pub(crate) mod delivery;
 mod egress;
+pub(crate) mod watch_delivery;
 
 use delivery::{ListenerDelivery, PendingRequest, Protocol};
 
@@ -84,6 +85,11 @@ impl Capacity {
 
     pub fn available_streams(&self) -> usize {
         self.streams.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_node_watches(&self) -> usize {
+        self.node_watches.available_permits()
     }
 }
 
@@ -632,7 +638,16 @@ impl HttpServer {
         }
     }
 
-    pub async fn run_until(self, shutdown: CancellationToken) -> HttpServerResult<()> {
+    pub(crate) async fn serve_h1_or_h2<IO>(
+        io: IO,
+        is_h2: bool,
+        peer: std::net::SocketAddr,
+        app: axum::Router,
+        stop: CancellationToken,
+        observe_writes: bool,
+    ) where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         use axum::{body::Body, extract::ConnectInfo};
         use hyper::{
             server::conn::{http1, http2},
@@ -643,7 +658,6 @@ impl HttpServer {
         use std::time::Duration;
         use tokio::task::JoinSet;
         use tower::ServiceExt;
-        use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
         #[derive(Clone)]
         struct ConnectionExecutor(Arc<Mutex<JoinSet<()>>>);
@@ -672,10 +686,77 @@ impl HttpServer {
                 let mut tasks = self.0.lock().unwrap_or_else(|e| e.into_inner());
                 while tasks.try_join_next().is_some() {}
                 tasks.spawn(async move {
-                    let _ = fut.await;
+                    // Hyper owns one task per H2 stream. Dropping just this
+                    // future resets that stream, leaving siblings running.
+                    drop(watch_delivery::drive(fut).await);
                 });
             }
         }
+
+        let shutdown = stop.clone();
+        let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+            let app = app.clone();
+            let stop = stop.clone();
+            async move {
+                let mut req = req.map(Body::new);
+                req.extensions_mut().insert(ConnectInfo(peer));
+                req.extensions_mut().insert(stop);
+                app.oneshot(req)
+                    .await
+                    .map(|response| watch_delivery::protect(response, is_h2))
+            }
+        });
+        let socket = egress::observe_socket(io, observe_writes);
+        let result = if is_h2 {
+            let exec = ConnectionExecutor::new();
+            let conn = http2::Builder::new(exec.clone())
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(128)
+                .max_header_list_size(16 * 1024)
+                .max_send_buf_size(256 * 1024)
+                .keep_alive_interval(Some(Duration::from_secs(30)))
+                .keep_alive_timeout(Duration::from_secs(10))
+                .serve_connection(TokioIo::new(socket), service);
+            tokio::pin!(conn);
+            let res = tokio::select! {
+                result = &mut conn => result,
+                _ = shutdown.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            };
+            exec.abort_all();
+            res
+        } else {
+            let conn = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(10))
+                .max_buf_size(64 * 1024)
+                .serve_connection(TokioIo::new(socket), service)
+                .with_upgrades();
+            tokio::pin!(conn);
+            let Some(result) = watch_delivery::drive(async {
+                tokio::select! {
+                    result = &mut conn => result,
+                    _ = shutdown.cancelled() => {
+                        conn.as_mut().graceful_shutdown();
+                        conn.await
+                    }
+                }
+            })
+            .await
+            else {
+                return;
+            };
+            result
+        };
+        if let Err(error) = result {
+            tracing::debug!(%peer, h2 = is_h2, closed = error.is_closed(), "HTTP connection ended");
+        }
+    }
+
+    pub async fn run_until(self, shutdown: CancellationToken) -> HttpServerResult<()> {
+        use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
         struct PackagerShutdownGuard {
             packager: Option<CmafPackagerManager>,
@@ -689,69 +770,6 @@ impl HttpServer {
                 if let Some(packager) = &self.packager {
                     packager.shutdown();
                 }
-            }
-        }
-
-        async fn serve_h1_or_h2<IO>(
-            io: IO,
-            is_h2: bool,
-            peer: std::net::SocketAddr,
-            app: axum::Router,
-            stop: CancellationToken,
-            observe_writes: bool,
-        ) where
-            IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-        {
-            let shutdown = stop.clone();
-            let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                let app = app.clone();
-                let stop = stop.clone();
-                async move {
-                    let mut req = req.map(Body::new);
-                    req.extensions_mut().insert(ConnectInfo(peer));
-                    req.extensions_mut().insert(stop);
-                    app.oneshot(req).await
-                }
-            });
-            let socket = egress::observe_socket(io, observe_writes);
-            let result = if is_h2 {
-                let exec = ConnectionExecutor::new();
-                let conn = http2::Builder::new(exec.clone())
-                    .timer(TokioTimer::new())
-                    .max_concurrent_streams(128)
-                    .max_header_list_size(16 * 1024)
-                    .max_send_buf_size(256 * 1024)
-                    .keep_alive_interval(Some(Duration::from_secs(30)))
-                    .keep_alive_timeout(Duration::from_secs(10))
-                    .serve_connection(TokioIo::new(socket), service);
-                tokio::pin!(conn);
-                let res = tokio::select! {
-                    result = &mut conn => result,
-                    _ = shutdown.cancelled() => {
-                        conn.as_mut().graceful_shutdown();
-                        conn.await
-                    }
-                };
-                exec.abort_all();
-                res
-            } else {
-                let conn = http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(10))
-                    .max_buf_size(64 * 1024)
-                    .serve_connection(TokioIo::new(socket), service)
-                    .with_upgrades();
-                tokio::pin!(conn);
-                tokio::select! {
-                    result = &mut conn => result,
-                    _ = shutdown.cancelled() => {
-                        conn.as_mut().graceful_shutdown();
-                        conn.await
-                    }
-                }
-            };
-            if let Err(error) = result {
-                tracing::debug!(%peer, h2 = is_h2, closed = error.is_closed(), "HTTP connection ended");
             }
         }
 
@@ -793,8 +811,15 @@ impl HttpServer {
                         Some(acceptor) => match acceptor.accept(socket, &stop).await {
                             Ok(tls_stream) => {
                                 let is_h2 = tls_stream.negotiated_alpn() == Some(b"h2");
-                                serve_h1_or_h2(tls_stream, is_h2, peer, app, stop, observe_writes)
-                                    .await;
+                                Self::serve_h1_or_h2(
+                                    tls_stream,
+                                    is_h2,
+                                    peer,
+                                    app,
+                                    stop,
+                                    observe_writes,
+                                )
+                                .await;
                             }
                             Err(server_utils::tls::ServerTlsError::Cancelled) => {}
                             Err(error) => {
@@ -815,7 +840,8 @@ impl HttpServer {
                             }
                         },
                         None => {
-                            serve_h1_or_h2(socket, false, peer, app, stop, observe_writes).await;
+                            Self::serve_h1_or_h2(socket, false, peer, app, stop, observe_writes)
+                                .await;
                         }
                     }
                 }

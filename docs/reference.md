@@ -625,7 +625,7 @@ curl -fsSN http://127.0.0.1:8000/rest/v1/node/watch
 | `server_changed` | 更新 `server_revision` 和 `state`。服务离开 `ready` 后停止用于新调度 |
 | `capacity` | 每 5 秒替换节点级余量。单条发布的 `subscription_slots` 仅在快照中取样 |
 
-空闲时约每 2 秒发送一条 SSE 注释。授权到期、读取失败或慢连接丢失变化会结束响应。断线或读超时后立即把视图标为不可用，重连时从新的 `snapshot` 开始，重新等候 `synced`。接口不保存历史，不发送事件 ID，也不使用 `Last-Event-ID` 续传。需要诊断历史时使用 `/rest/v1/events`。
+空闲时约每 2 秒发送一条 SSE 注释。授权到期、读取失败、慢连接丢失变化或连续 10 秒没有传输进展时结束响应。即使客户端暂停读取，传输层也会独立回收该 watch 的名额。断线或读超时后立即把视图标为不可用，重连时从新的 `snapshot` 开始，重新等候 `synced`。接口不保存历史，不发送事件 ID，也不使用 `Last-Event-ID` 续传。需要诊断历史时使用 `/rest/v1/events`。
 
 ### 播放参数和凭据
 

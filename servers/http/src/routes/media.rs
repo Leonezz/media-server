@@ -648,6 +648,7 @@ pub(crate) async fn management(
         _ => return Err(StatusCode::FORBIDDEN.into()),
     };
     let live = matches!(action, LiveEvents | WatchNode);
+    let node_watch = matches!(action, WatchNode);
     let authorized = admit(&parts, &ctx, AuthProtocol::Management, action).await?;
     let grant = authorized.grant();
     let relay_write = route.starts_with("/rest/v1/relays")
@@ -663,11 +664,16 @@ pub(crate) async fn management(
     if relay_write {
         return Ok(next.run(req).await);
     }
-    let response = tokio::select! {
+    let mut response = tokio::select! {
         biased;
         _=grant.expired()=>return Err(StatusCode::FORBIDDEN.into()),
         r=next.run(req)=>r,
     };
+    if node_watch && response.status().is_success() {
+        response
+            .extensions_mut()
+            .insert(crate::server::watch_delivery::WatchGrant(grant.expires_at));
+    }
     Ok(if let Some(at) = grant.expires_at.filter(|_| live) {
         response.map(|body| {
             Body::from_stream(

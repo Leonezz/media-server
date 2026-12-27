@@ -19,4 +19,4 @@ pub(crate) const NODE_PATH: &str = "/rest/v1/node";
 pub(crate) const NODE_WATCH_PATH: &str = "/rest/v1/node/watch";
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
