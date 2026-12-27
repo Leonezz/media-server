@@ -74,6 +74,29 @@ impl Mp3Frame {
     pub const fn frame_len(&self) -> usize {
         self.header.frame_len()
     }
+
+    /// Physical, frame-relative granule/channel side information, including
+    /// part2_3_length even when the main data is empty. Both window branches
+    /// have the same width (ISO/IEC 11172-3 and 13818-3 §2.4.1.7).
+    pub fn channel_side_bits(
+        &self,
+        granule: usize,
+        channel: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        const MPEG1_BITS: usize = 59;
+        const LSF_BITS: usize = 63;
+        let (count, width) = match self.config().version() {
+            crate::MpegVersion::Mpeg1 => (2, MPEG1_BITS),
+            crate::MpegVersion::Mpeg2 | crate::MpegVersion::Mpeg25 => (1, LSF_BITS),
+        };
+        let channels = usize::from(self.config().channels());
+        if granule >= count || channel >= channels {
+            return None;
+        }
+        let end = self.header.main_data_offset() * 8;
+        let start = end - ((count - granule) * channels - channel) * width;
+        Some(start..start + width)
+    }
 }
 
 fn crc16(header: &[u8], side: &[u8]) -> u16 {
@@ -107,10 +130,7 @@ impl WireInspect for Mp3Frame {
         };
         // At the lowest valid bitrate and highest sample rate a frame still
         // holds 24 bytes (LSF) or 96 bytes (MPEG-1), including CRC and side info.
-        let data_len = header.frame_len()
-            - Mp3Header::LEN
-            - 2 * usize::from(crc.is_some())
-            - header.side_info_len();
+        let data_len = header.frame_len() - header.main_data_offset();
         let calculated_crc = crc.map(|_| {
             let mut side = [0; 32];
             let len = c.peek_up_to(&mut side[..header.side_info_len()]);

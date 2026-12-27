@@ -7,7 +7,7 @@ use crate::mpeg4_configuration::program_config_element::{
     ChannelElement, ObjectType, ProgramConfigElement,
 };
 
-use super::{KnownFrequencyIndex, LcConfigError};
+use super::{AacCoreConfigError, ElementKind, KnownFrequencyIndex};
 
 /// Ordered as they appear in interleaved PCM. Only speakers present in
 /// the current program are included. A sole FrontCenter denotes mono.
@@ -51,11 +51,11 @@ enum Group {
 use Group::*;
 
 impl Group {
-    const fn id(self) -> u8 {
+    const fn id(self) -> ElementKind {
         match self {
-            Single(_) => 0,
-            Pair(_, _) => 1,
-            Bass(_) => 3,
+            Single(_) => ElementKind::Single,
+            Pair(_, _) => ElementKind::Pair,
+            Bass(_) => ElementKind::LowFrequency,
         }
     }
 
@@ -96,8 +96,8 @@ impl Routing {
         }
     }
 
-    pub(super) fn indexed(layout: u8) -> Result<Self, LcConfigError> {
-        let groups: &[Group] = match layout {
+    fn indexed_groups(layout: u8) -> Result<&'static [Group], AacCoreConfigError> {
+        Ok(match layout {
             1 => &[CENTER],
             2 => &[FRONT],
             3 => &[CENTER, FRONT],
@@ -126,10 +126,17 @@ impl Routing {
                 Pair(BottomFrontLeft, BottomFrontRight),
             ],
             14 => &[CENTER, FRONT, BACK, SUB, HEIGHT],
-            _ => return Err(LcConfigError::Channels(layout)),
-        };
+            _ => return Err(AacCoreConfigError::Channels(layout)),
+        })
+    }
+
+    pub(super) fn first_kind(layout: u8) -> Option<ElementKind> {
+        Self::indexed_groups(layout).ok()?.first().map(|g| g.id())
+    }
+
+    pub(super) fn indexed(layout: u8) -> Result<Self, AacCoreConfigError> {
         let mut output = Self::empty();
-        for &group in groups {
+        for &group in Self::indexed_groups(layout)? {
             output.push(group, None)?;
         }
         output.finish()
@@ -138,14 +145,14 @@ impl Routing {
     pub(super) fn from_pce(
         pce: &ProgramConfigElement,
         sample_rate: u32,
-    ) -> Result<Self, LcConfigError> {
+    ) -> Result<Self, AacCoreConfigError> {
         if !matches!(pce.object_type, ObjectType::AACLC) {
-            return Err(LcConfigError::Profile);
+            return Err(AacCoreConfigError::Profile);
         }
         if KnownFrequencyIndex::from_hz(sample_rate).map(KnownFrequencyIndex::index)
             != Some(pce.sampling_frequency_index)
         {
-            return Err(LcConfigError::SampleRate);
+            return Err(AacCoreConfigError::SampleRate);
         }
         let mut output = Self::empty();
         let count = |items: &[ChannelElement]| {
@@ -169,13 +176,13 @@ impl Routing {
                 FrontLeft,
                 FrontRight,
             ],
-            _ => return Err(LcConfigError::Channels(0)),
+            _ => return Err(AacCoreConfigError::Channels(0)),
         };
         output.place(&pce.front_channel_elements, front)?;
         let side: &[Speaker] = match count(&pce.side_channel_elements) {
             0 => &[],
             2 => &[SideLeft, SideRight],
-            _ => return Err(LcConfigError::Channels(0)),
+            _ => return Err(AacCoreConfigError::Channels(0)),
         };
         output.place(&pce.side_channel_elements, side)?;
         // Back elements run outside in, with an optional final center.
@@ -187,14 +194,14 @@ impl Routing {
             3 if side.is_empty() => &[SideLeft, SideRight, BackCenter],
             3 => &[BackLeft, BackRight, BackCenter],
             4 if side.is_empty() => &[SideLeft, SideRight, BackLeft, BackRight],
-            _ => return Err(LcConfigError::Channels(0)),
+            _ => return Err(AacCoreConfigError::Channels(0)),
         };
         output.place(&pce.back_channel_elements, back)?;
         for (i, &tag) in pce.lfe_element_tag_select.iter().enumerate() {
             let speaker = match i {
                 0 => Lfe,
                 1 => Lfe2,
-                _ => return Err(LcConfigError::Channels(0)),
+                _ => return Err(AacCoreConfigError::Channels(0)),
             };
             output.push(Bass(speaker), Some(tag))?;
         }
@@ -202,9 +209,9 @@ impl Routing {
             let slot = output
                 .coupling
                 .get_mut(usize::from(cc.tag_select))
-                .ok_or(LcConfigError::Channels(0))?;
+                .ok_or(AacCoreConfigError::Channels(0))?;
             if slot.replace(cc.is_ind_sw).is_some() {
-                return Err(LcConfigError::Channels(0));
+                return Err(AacCoreConfigError::Channels(0));
             }
         }
         output.finish()
@@ -219,13 +226,13 @@ impl Routing {
         &mut self,
         elements: &[ChannelElement],
         mut positions: &[Speaker],
-    ) -> Result<(), LcConfigError> {
+    ) -> Result<(), AacCoreConfigError> {
         for e in elements {
             let group = if e.is_cpe {
                 let pair = Pair(positions[0], positions[1]);
                 positions = &positions[2..];
                 if !matches!(pair, INNER | FRONT | SIDE | BACK) {
-                    return Err(LcConfigError::Channels(0));
+                    return Err(AacCoreConfigError::Channels(0));
                 }
                 pair
             } else {
@@ -238,7 +245,7 @@ impl Routing {
         Ok(())
     }
 
-    fn push(&mut self, group: Group, tag: Option<u8>) -> Result<(), LcConfigError> {
+    fn push(&mut self, group: Group, tag: Option<u8>) -> Result<(), AacCoreConfigError> {
         let i = self.len as usize;
         let j = self.channels as usize;
         let size = 1 + usize::from(matches!(group, Pair(_, _)));
@@ -249,7 +256,7 @@ impl Routing {
                     .iter()
                     .any(|&(prev, old)| prev.id() == group.id() && old == tag)
         {
-            return Err(LcConfigError::Channels(0));
+            return Err(AacCoreConfigError::Channels(0));
         }
         self.groups[i] = (group, tag);
         self.len += 1;
@@ -261,13 +268,13 @@ impl Routing {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Self, LcConfigError> {
+    fn finish(mut self) -> Result<Self, AacCoreConfigError> {
         if self.channels == 0 {
-            return Err(LcConfigError::Channels(0));
+            return Err(AacCoreConfigError::Channels(0));
         }
         self.speakers[..self.channels as usize].sort_unstable();
         if self.speakers().windows(2).any(|p| p[0] == p[1]) {
-            return Err(LcConfigError::Channels(0));
+            return Err(AacCoreConfigError::Channels(0));
         }
         Ok(self)
     }
@@ -280,10 +287,34 @@ impl Routing {
     }
 
     #[cfg(feature = "decode")]
-    pub(super) fn channel(&self, index: usize, id: u8, tag: u8) -> Option<u8> {
+    pub(super) fn element(&self, index: usize) -> Option<ElementKind> {
+        self.groups[..self.len as usize]
+            .get(index)
+            .map(|(g, _)| g.id())
+    }
+
+    /// Ordered SCEs and CPEs in transmission order. Each one owns a
+    /// separate LD-SBR header and may map to a different PCM index.
+    pub(super) fn full_range_elements(&self) -> impl Iterator<Item = (u8, bool)> + '_ {
+        self.groups[..self.len as usize]
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (group, _))| {
+                let kind = group.id();
+                if kind == ElementKind::LowFrequency {
+                    return None;
+                }
+                let first = self
+                    .channel(index, kind, None)
+                    .expect("validated indexed group");
+                Some((first, kind == ElementKind::Pair))
+            })
+    }
+
+    pub(super) fn channel(&self, index: usize, id: ElementKind, tag: Option<u8>) -> Option<u8> {
         let groups = &self.groups[..self.len as usize];
         let (group, _) = groups.iter().enumerate().find_map(|(i, (g, t))| {
-            (g.id() == id && t.map_or(index == i, |t| t == tag)).then_some((g, t))
+            (g.id() == id && t.map_or(index == i, |t| Some(t) == tag)).then_some((g, t))
         })?;
         self.speakers()
             .iter()

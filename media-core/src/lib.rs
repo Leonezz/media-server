@@ -519,6 +519,32 @@ mod retained_tests {
     use codec_common::audio::OpusConfig;
     use codec_opus::head::OpusChannelMapping;
 
+    fn retained_aac(raw: &[u8]) -> usize {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        let cfg = AudioConfig::AAC(Box::new(AudioSpecificConfig::parse(raw).unwrap()));
+        MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: cfg.audio_format().unwrap(),
+            config: Box::new(cfg),
+        }
+        .retained_bytes()
+    }
+
+    #[test]
+    fn aac_eld_charges_one_header_and_one_spatial_record_in_addition_to_the_asc() {
+        use codec_aac::mpeg4_configuration::{
+            eld_specific_config::EldExtData, sbr_header::SbrHeader,
+        };
+        let eld = [
+            0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0, 0,
+        ];
+        let lc = [0x11, 0x90];
+        assert_eq!(
+            retained_aac(&eld) - retained_aac(&lc),
+            size_of::<SbrHeader>() + size_of::<EldExtData>()
+        );
+    }
+
     #[test]
     fn assembled_video_charges_saved_parameters_and_checks_replay_boundaries() {
         use codec_common::{MediaFrameTimestamp, video::reader::parse_to_nal_units};
@@ -590,19 +616,12 @@ mod retained_tests {
 
     #[test]
     fn aac_structured_audio_charges_symbol_names_in_addition_to_the_asc() {
-        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
         let retained = |len: u8| {
             // AOT 15, one symbol table, one name consisting of repeated ASCII 'A'.
             let mut raw = vec![0x7a, 0x15, 0, 1, (len << 4) | 4];
             raw.extend(std::iter::repeat_n(0x14, usize::from(len - 1)));
             raw.push(0x10);
-            let cfg = AudioConfig::AAC(Box::new(AudioSpecificConfig::parse(&raw).unwrap()));
-            MediaFrame::AudioConfig {
-                timestamp_nano: 0,
-                audio_format: cfg.audio_format().unwrap(),
-                config: Box::new(cfg),
-            }
-            .retained_bytes()
+            retained_aac(&raw)
         };
         assert_eq!(retained(15) - retained(1), 14);
     }

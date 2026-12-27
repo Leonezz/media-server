@@ -456,10 +456,9 @@ impl SyntaxInput<'_> {
             .with_arithmetic_page(self.focus.unwrap_or(InspectFocus::Byte(0)), 2048);
         let report = T::inspect_bytes_with_options(bytes.clone(), ctx, options);
         let error = report.parsed.err().map(|e| {
-            e.into()
-                .at(self.unit.frame_id, "picture.inspect")
-                .summary()
-                .to_owned()
+            crate::errors::video_inspection_error(
+                e.into().at(self.unit.frame_id, "picture.inspect"),
+            )
         });
         let backing = ByteBacking::StreamSlice {
             outer_range: range.clone(),

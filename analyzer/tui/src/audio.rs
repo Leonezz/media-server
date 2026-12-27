@@ -14,7 +14,8 @@ use ratatui::{
 use analyzer_app::{AppCommand, AudioPlot, SessionState, StageDataKind};
 use analyzer_core::{EntityAnchor, SourceId, TrackKind};
 use analyzer_playback::{
-    AudioAnalysis, AudioOrigin, AudioRegion, ChannelAnalysis, DecodeError, frame::measured_ranges,
+    AudioAnalysis, AudioOrigin, AudioRegion, AudioSynthesis, AudioWindow, AudioWindowKind,
+    ChannelAnalysis, DecodeError, frame::measured_ranges,
 };
 use analyzer_runtime::{
     context::bin_samples,
@@ -29,17 +30,25 @@ mod tests;
 // A decoded record can be arbitrarily long. Move its window instead of
 // reducing an entire PCM plane on every terminal repaint.
 const MAX_WINDOW: usize = 16_384;
-const MAX_REGIONS: usize = 256;
+const MAX_REGIONS: usize = 16;
 const MAX_ORIGINS: usize = 128;
 const MAX_FIELDS: usize = 12;
 const MAX_SERIES: usize = 4;
 
 // A tiny measured signal must not read as digital silence.
-fn pcm_level(value: f32) -> String {
+fn pcm_level(value: impl Into<f64>) -> String {
+    let value = value.into();
     if value != 0. && value.abs() < 0.000001 {
         format!("{value:+.5e}")
     } else {
         format!("{value:+.7}")
+    }
+}
+
+fn window_labels(kind: AudioWindowKind) -> (&'static str, &'static str) {
+    match kind {
+        AudioWindowKind::OverlapAdd => ("Current block", "Synthesis history"),
+        AudioWindowKind::TimeScaling => ("Original PCM", "Delayed PCM"),
     }
 }
 
@@ -127,6 +136,24 @@ impl View<'_> {
     }
 }
 
+fn program_suffix(tab: &SessionState) -> String {
+    let StageDataKind::Audio { ref params, .. } = tab.stage_data else {
+        return String::new();
+    };
+    let mut choices = params.program_choices();
+    let first = choices.next();
+    if tab.decode_program.is_none() && choices.next().is_none() {
+        return String::new();
+    }
+    match tab.decode_program.or(first) {
+        Some(analyzer_playback::AudioProgram::Independent(id)) => format!(" · P{id} · p next"),
+        Some(analyzer_playback::AudioProgram::Complete(id)) => {
+            format!(" · P{id} + dependents · p next")
+        }
+        None => String::new(),
+    }
+}
+
 enum Unavailable<'a> {
     Status(&'static str),
     Failed(&'a DecodeError),
@@ -144,7 +171,12 @@ impl Unavailable<'_> {
     }
 
     fn render(&self, frame: &mut Frame<'_>, area: Rect, tab: &SessionState, focused: bool) {
-        let inner = panel(frame, area, "Audio", focused);
+        let inner = panel(
+            frame,
+            area,
+            &format!("Audio{}", program_suffix(tab)),
+            focused,
+        );
         let mut rows = vec![Line::styled(self.message(), WARNING)];
         if let StageDataKind::Audio {
             frame_id, params, ..
@@ -205,7 +237,7 @@ impl Audio {
             decode_gen: tab.decode_gen,
             frame_id,
             action: tab.decode_action,
-            mode: DecodeMode::Audio,
+            mode: DecodeMode::Audio(tab.decode_program),
         };
         let owner = (tab.session.source_id, key);
         if self.owner != Some(owner) {
@@ -294,6 +326,25 @@ impl Audio {
         detail: bool,
     ) -> Option<AppCommand> {
         use KeyCode::*;
+        // Allow a return to the primary service even when the selected
+        // programme is missing and there is no decoded plot.
+        if key == Char('p')
+            && let StageDataKind::Audio { ref params, .. } = tab.stage_data
+        {
+            let mut choices = params.program_choices();
+            let current = tab
+                .decode_program
+                .or_else(|| params.program_choices().next());
+            let next = choices
+                .find(|p| Some(*p) == current)
+                .and_then(|_| choices.next());
+            if next.is_some() || tab.decode_program.is_some() {
+                self.zoom = 0;
+                self.reset_detail();
+                return Some(AppCommand::SetAudioProgram(next));
+            }
+            return None;
+        }
         if key == Char('w') {
             self.zoom = 0;
             self.top = 0;
@@ -392,9 +443,10 @@ impl Audio {
             AudioPlot::Spectrum => ("Spectrum", "bins · −96…0 dBFS", view.spectrum()),
         };
         let title = format!(
-            "{name} · {} · {} Hz",
+            "{name} · {} · {} Hz{}",
             view.speaker(),
-            view.audio.sample_rate
+            view.audio.sample_rate,
+            program_suffix(tab)
         );
         let inner = panel(frame, area, &title, focused);
         if inner.is_empty() {
@@ -494,11 +546,29 @@ impl Audio {
             for (name, value) in probe.fields.iter().take(MAX_FIELDS) {
                 rows.push(format!("{} {}", label(name), label(value)).into());
             }
+            if evidence.partial {
+                rows.push(Line::styled("Partial sample attribution", WARNING));
+            }
+            if let Some(synthesis) = evidence.synthesis {
+                rows.push(label(synthesis.transform).into());
+                rows.push(label(synthesis.history).into());
+            }
+            if let Some(window) = &evidence.window {
+                let (current, previous) = window_labels(window.kind);
+                rows.push(format!("{current} {}", pcm_level(window.current.value)).into());
+                rows.push(match &window.previous {
+                    Some(term) => format!("{previous} {}", pcm_level(term.value)).into(),
+                    None => Line::styled("No previous window", DIM),
+                });
+            }
             if evidence.regions.is_empty() && view.sample.is_some() {
                 rows.push(Line::styled("No region for sample", DIM));
             }
             for region in &evidence.regions {
                 rows.push(Line::styled(label(&region.label), ACCENT));
+                if let Some(scope) = region.channels.scope_label() {
+                    rows.push(Line::styled(scope, DIM));
+                }
                 rows.push(
                     format!("Samples {}..{}", region.samples.start, region.samples.end).into(),
                 );
@@ -530,15 +600,18 @@ impl Audio {
     }
 }
 
-struct Origin<'a> {
-    origin: &'a AudioOrigin,
+struct Origin {
+    origin: AudioOrigin,
     kind: &'static str,
 }
 
 #[derive(Default)]
 struct Evidence<'a> {
-    origins: Vec<Origin<'a>>,
+    origins: Vec<Origin>,
     regions: Vec<&'a AudioRegion>,
+    partial: bool,
+    synthesis: Option<AudioSynthesis>,
+    window: Option<AudioWindow<f64>>,
     limited: bool,
 }
 
@@ -549,24 +622,35 @@ impl<'a> Evidence<'a> {
             return evidence;
         };
         evidence.limited = probe.fields.len() > MAX_FIELDS;
-        if let Some(sample) = view.sample {
-            if view.audio.sample(view.channel, sample).is_none() {
-                return evidence;
+        let page = view
+            .audio
+            .region_page(Some(view.channel), view.sample, 0, MAX_REGIONS);
+        evidence.partial = page.partial;
+        evidence.synthesis = page.synthesis;
+        if let Some(window) = page.window {
+            let (current, previous) = window_labels(window.kind);
+            evidence.push(&window.current.sources, current);
+            if let Some(term) = &window.previous {
+                evidence.push(&term.sources, previous);
             }
-            // Regions are time intervals. Coupled channels may share an
-            // interval, so never infer a channel from a provider's label.
-            evidence.limited |= probe.regions.len() > MAX_REGIONS;
-            for region in probe.regions.iter().take(MAX_REGIONS) {
-                if region.samples.end <= view.audio.samples_per_channel
-                    && region.samples.contains(&sample)
-                {
-                    if evidence.regions.len() >= 16 {
-                        evidence.limited = true;
-                        break;
-                    }
-                    evidence.limited |=
-                        region.fields.len() > MAX_FIELDS || region.series.len() > MAX_SERIES;
-                    evidence.regions.push(region);
+            evidence.window = Some(window);
+        }
+        if view.sample.is_some() {
+            evidence.limited |= page.next_cursor.is_some();
+            for index in page.indices {
+                let region = &probe.regions[index];
+                evidence.limited |=
+                    region.fields.len() > MAX_FIELDS || region.series.len() > MAX_SERIES;
+                evidence.regions.push(region);
+                if !evidence.window.as_ref().is_some_and(|w| {
+                    region.sources.iter().all(|src| {
+                        w.current
+                            .sources
+                            .iter()
+                            .chain(w.previous.iter().flat_map(|p| p.sources.iter()))
+                            .any(|part| part.covers(src))
+                    })
+                }) {
                     evidence.push(&region.sources, "Region");
                 }
             }
@@ -575,7 +659,7 @@ impl<'a> Evidence<'a> {
         evidence
     }
 
-    fn push(&mut self, sources: &'a [AudioOrigin], kind: &'static str) {
+    fn push(&mut self, sources: &[AudioOrigin], kind: &'static str) {
         let remaining = MAX_ORIGINS - self.origins.len();
         self.limited |= sources.len() > remaining;
         self.origins.extend(
@@ -583,6 +667,7 @@ impl<'a> Evidence<'a> {
                 .iter()
                 .take(remaining)
                 .filter(|source| !source.bits.is_empty())
+                .cloned()
                 .map(|origin| Origin { origin, kind }),
         );
     }

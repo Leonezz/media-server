@@ -5,9 +5,10 @@ use analyzer_app::{
 };
 use analyzer_core::{EntityAnchor, FrameId, FrameKind};
 use gpui::{
-    AnyElement, App, Context, Div, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled, Subscription, Window, assets::IconName, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, Div, ElementId, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Render, RenderOnce, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, assets::IconName, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{
     Icon, Sizable as _,
@@ -380,20 +381,20 @@ pub(crate) fn section_title(
 /// The trigger stays in the keyboard order even when the body is hidden.
 #[derive(IntoElement)]
 struct Disclosure {
-    id: &'static str,
+    id: ElementId,
     title: SharedString,
     summary: SharedString,
     body: AnyElement,
 }
 
 pub(crate) fn disclosure(
-    id: &'static str,
+    id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     summary: impl Into<SharedString>,
     body: impl IntoElement,
 ) -> impl IntoElement {
     Disclosure {
-        id,
+        id: id.into(),
         title: title.into(),
         summary: summary.into(),
         body: body.into_any_element(),
@@ -402,7 +403,7 @@ pub(crate) fn disclosure(
 
 impl RenderOnce for Disclosure {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(self.id, cx, |_, _| false);
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| false);
         let open = *state.read(cx);
         let name = format!("{} · {}", self.title, self.summary);
         let label = if open {

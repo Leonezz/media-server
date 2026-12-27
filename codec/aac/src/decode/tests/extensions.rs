@@ -49,9 +49,7 @@ pub(super) const HE: [&[u8]; 4] = [
 
 pub(super) fn high_efficiency() -> Decoder {
     let asc = AudioSpecificConfig::parse(&[0x13, 0x90]).unwrap();
-    Decoder::try_new(&asc)
-        .unwrap()
-        .with_initial_window_shape(WindowShape::Sine)
+    Decoder::try_new(&asc).unwrap().with_initial_sine_window()
 }
 
 #[test]
@@ -68,7 +66,10 @@ fn sbr_uses_the_same_header_and_predictors_for_inspection_and_pcm() {
     }
     assert!(matches!(
         plain.decode_pcm(Bytes::from_static(HE[1])),
-        Err(DecodeError::MissingHeader { bit: 2314 })
+        Err(DecodeError::MissingHeader {
+            bit: 2314,
+            reference: SbrReference::FrequencyTables
+        })
     ));
     assert_eq!(plain.sample_rate(), 22050);
     for (n, &bytes) in HE.iter().enumerate() {
@@ -88,7 +89,14 @@ fn sbr_uses_the_same_header_and_predictors_for_inspection_and_pcm() {
         for (i, sbr) in frame.sbr.iter().enumerate() {
             assert_eq!(sbr.channel, i as u8);
             assert!(sbr.coupled);
-            assert_eq!(sbr.header, n == 0);
+            assert_eq!(
+                sbr.header,
+                if n == 0 {
+                    SbrHeaderSource::InBand
+                } else {
+                    SbrHeaderSource::PreviousFrame
+                }
+            );
             assert_eq!(sbr.kx, 25);
             assert_eq!(sbr.noise_bands, [25, 36, 55]);
             assert_eq!(sbr.high_bands.len(), 13);
@@ -241,11 +249,17 @@ fn declared_sbr_can_start_with_core_audio_until_a_header_arrives() {
             .with_sbr_startup(SbrStartup::RequireHeader);
         assert!(matches!(
             seek.decode_pcm(packet.clone()),
-            Err(DecodeError::MissingHeader { bit: 2314 })
+            Err(DecodeError::MissingHeader {
+                bit: 2314,
+                reference: SbrReference::FrequencyTables
+            })
         ));
         assert!(matches!(
             seek.inspect(packet.clone()).parsed,
-            Err(DecodeError::MissingHeader { bit: 2314 })
+            Err(DecodeError::MissingHeader {
+                bit: 2314,
+                reference: SbrReference::FrequencyTables
+            })
         ));
         for _ in 0..2 {
             let frame = decoder.decode_inspected(packet.clone()).unwrap();
@@ -275,7 +289,12 @@ fn declared_sbr_can_start_with_core_audio_until_a_header_arrives() {
             );
             assert_eq!(frame.sbr.len(), 2);
             assert!(frame.pending_sbr.is_empty());
-            assert!(frame.sbr.iter().all(|ext| ext.header == (index == 0)));
+            assert!(
+                frame
+                    .sbr
+                    .iter()
+                    .all(|ext| (ext.header == SbrHeaderSource::InBand) == (index == 0))
+            );
         }
     }
 }
@@ -320,7 +339,10 @@ fn declared_sbr_still_requires_differential_history_and_complete_input() {
     differential[9] |= 2; // bs_df_env[0] at bit 78 needs a previous envelope.
     assert!(matches!(
         decoder.decode_pcm(differential.into()),
-        Err(DecodeError::MissingHeader { bit: 86 })
+        Err(DecodeError::MissingHeader {
+            bit: 86,
+            reference: SbrReference::Envelope
+        })
     ));
     let packet = Bytes::from_static(HE[1]);
     for len in 0..packet.len() {
@@ -357,9 +379,9 @@ fn parametric_stereo_requires_a_mono_core_in_indexed_and_program_layouts() {
         [0xeb, 0x01, 0x88, 0x02, 0xc0, 0, 0x80, 0, 0],
     ] {
         let config = AudioSpecificConfig::parse(&bytes).unwrap();
-        assert!(LcConfig::try_from(&config).is_err());
+        assert!(AacCoreConfig::try_from(&config).is_err());
     }
-    assert!(LcConfig::try_from(&explicit(29, 2, 6, 3)).is_err());
+    assert!(AacCoreConfig::try_from(&explicit(29, 2, 6, 3)).is_err());
 }
 
 #[test]
@@ -424,10 +446,10 @@ fn extension_rate_is_checked_against_the_coded_core() {
     for (aot, layout, rate, output, expected) in [
         (5, 2, 7, 4, Ok((44100, 2048))),
         (5, 2, 7, 7, Ok((22050, 1024))),
-        (5, 2, 7, 3, Err(LcConfigError::SampleRate)),
-        (29, 2, 6, 3, Err(LcConfigError::Profile)),
+        (5, 2, 7, 3, Err(AacCoreConfigError::SampleRate)),
+        (29, 2, 6, 3, Err(AacCoreConfigError::Profile)),
     ] {
-        let cfg = LcConfig::try_from(&explicit(aot, layout, rate, output));
+        let cfg = AacCoreConfig::try_from(&explicit(aot, layout, rate, output));
         assert_eq!(
             cfg.map(|v| (v.output_sample_rate(), v.output_samples_per_frame())),
             expected

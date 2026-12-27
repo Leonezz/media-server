@@ -36,6 +36,72 @@ pub struct AudioContext {
     pub skipped: usize,
 }
 
+/// Why a timed input has no measured signal. Offsets are bytes in
+/// the demuxed access unit, never inferred file offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapSource {
+    EmptyFrame {
+        header: usize,
+        index: usize,
+    },
+    ShortFrame {
+        header: usize,
+        index: usize,
+        byte: usize,
+    },
+    LostPacket,
+}
+
+/// One missing input signal. Other signals contributing to the same
+/// output may still be genuine audio. Ranges are per channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayoutGap {
+    pub stream: usize,
+    pub outputs: crate::AudioChannels,
+    pub source: GapSource,
+    pub samples: Range<usize>,
+    /// The synthesized prefix, if any. The remaining part is unavailable.
+    pub synthesized: Option<Range<usize>>,
+}
+
+/// Untrimmed, interleaved audio for the listening device only. A separate
+/// measured context owns all analysis and export sample values.
+pub struct PlayoutChunk {
+    pub sample_rate: u32,
+    pub layout: crate::ChannelLayout,
+    pub samples: Vec<f32>,
+    pub gaps: Vec<PlayoutGap>,
+}
+
+impl PlayoutChunk {
+    pub fn valid(&self) -> bool {
+        let width = self.layout.len();
+        if self.sample_rate == 0
+            || width == 0
+            || self.samples.is_empty()
+            || !self.samples.len().is_multiple_of(width)
+        {
+            return false;
+        }
+        let frames = self.samples.len() / width;
+        self.gaps.iter().all(|gap| {
+            !gap.samples.is_empty()
+                && gap.samples.end <= frames
+                && gap.outputs.valid_for(width)
+                && !matches!(
+                    gap.outputs,
+                    crate::AudioChannels::Unmapped | crate::AudioChannels::Unknown
+                )
+                && gap.synthesized.as_ref().is_none_or(|r| {
+                    !r.is_empty()
+                        && r.start == gap.samples.start
+                        && r.end <= gap.samples.end
+                        && !matches!(gap.source, GapSource::ShortFrame { .. })
+                })
+        })
+    }
+}
+
 /// Linear, relative to full scale. Both statistics cover exactly the same
 /// sample ranges, excluding any padding for missing audio.
 #[derive(Clone, Copy, Debug, PartialEq)]

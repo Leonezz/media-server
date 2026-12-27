@@ -44,6 +44,12 @@ fn parse_window(value: &str) -> Result<u32, &'static str> {
 pub struct Request {
     #[arg(value_enum)]
     pub operation: Operation,
+    /// E-AC-3 independent programme ID within the selected track (0 to 7).
+    #[arg(long)]
+    pub program: Option<u8>,
+    /// Render the selected programme's dependent speakers and replacements.
+    #[arg(long, requires = "program")]
+    pub with_dependents: bool,
     #[arg(long)]
     pub track: Option<u32>,
     /// Global audio record ID. For wav, disambiguate the packet containing --from.

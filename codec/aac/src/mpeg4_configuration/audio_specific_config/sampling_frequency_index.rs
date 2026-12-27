@@ -209,7 +209,7 @@ impl SamplingFrequency {
         }
     }
 
-    pub(super) fn clock_hz(self) -> Option<u32> {
+    pub(crate) fn clock_hz(self) -> Option<u32> {
         self.declared_hz().filter(|&hz| hz != 0)
     }
 
@@ -230,6 +230,16 @@ impl SamplingFrequency {
         let index = cursor.try_map_bits(index_field, 4, |raw| {
             SamplingFrequencyIndex::try_from(raw as u8)
         })?;
+        Self::read_payload(cursor, index, explicit_field)
+    }
+
+    // ELD extensions must check the enclosing record length at the
+    // index itself, before following an escape into the next record.
+    pub(in crate::mpeg4_configuration) fn read_payload<C: BitCursor>(
+        cursor: &mut C,
+        index: SamplingFrequencyIndex,
+        explicit_field: FieldSpec,
+    ) -> AACCodecResult<Self> {
         match index {
             SamplingFrequencyIndex::Escape => {
                 Self::explicit(cursor.bits(explicit_field, Frequency24::BITS)? as u32)

@@ -99,7 +99,10 @@ impl inspect::Inspector for Published {
             backing,
             raw,
             report.tree,
-            report.parsed.err().map(|e| e.to_string()),
+            report
+                .parsed
+                .err()
+                .map(|e| analyzer_core::InspectMessage::Invalid(e.to_string())),
         ))
     }
 }

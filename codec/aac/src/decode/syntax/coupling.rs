@@ -136,7 +136,7 @@ impl CouplingEvidence {
         for target in &mut self.targets {
             let matching = channels
                 .iter()
-                .filter(|ch| ch.tag == target.tag && ch.element == target.element);
+                .filter(|ch| ch.tag == Some(target.tag) && ch.element == target.element);
             let invalid = || DecodeError::Invalid {
                 field: "cc_target_tag_select",
                 bit: target.selection_bits.start + 1,
@@ -174,7 +174,7 @@ pub(super) fn read(
     let f = &Fields::F;
     let tag_field = RawDataBlock::F.element_instance_tag;
     let tag = input.read(b, tag_field, 4)?;
-    if previous.iter().any(|c| c.source.tag == tag) {
+    if previous.iter().any(|c| c.source.tag == Some(tag)) {
         return Err(input.invalid(b, tag_field, start + 3, tag));
     }
     let independent = input.flag(b, f.ind_sw_cce_flag)?;
@@ -226,7 +226,7 @@ pub(super) fn read(
     let scale = input.read(b, f.gain_element_scale, 2)?;
     let element = Element {
         kind: Kind::Coupling,
-        tag,
+        tag: Some(tag),
         header: start..input.pos,
         shared: None,
     };

@@ -1,9 +1,14 @@
 //! Enhanced AC-3 audio-frame syntax (Annex E.1.2.3). Unlike AC-3, the
 //! coupling and exponent strategies for all blocks precede the first block.
-use wire_codec::{BitCursor, WireSchema};
+use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
-use super::{enhanced::unsupported_if_set, spectrum::strategy};
-use crate::{Ac3Error, Eac3Feature, Eac3StreamType, EnhancedBitStreamInfo, config::checked};
+use super::{
+    Span, remaining,
+    spectrum::strategy,
+    spx::Attenuation,
+    transient::{History, Parameters},
+};
+use crate::{Ac3Error, Eac3StreamType, EnhancedBitStreamInfo, config::checked};
 
 #[derive(WireSchema)]
 #[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.3", semantics = "Annex E.1.3.2", id = "enhanced_audio_frame")]
@@ -15,7 +20,9 @@ use crate::{Ac3Error, Eac3Feature, Eac3StreamType, EnhancedBitStreamInfo, config
 #[wire_transient(
     ahte,
     semantics = "Annex E.1.3.2.2",
-    doc = "Enables signalling of adaptive hybrid transform use in the frame."
+    doc = "Enables signalling of adaptive hybrid transform use in the frame.",
+    constraint = "Annex E.2.4.1",
+    note = "When set, at least one eligible spectrum must select AHT."
 )]
 #[wire_transient(
     snroffststr,
@@ -138,16 +145,6 @@ use crate::{Ac3Error, Eac3Feature, Eac3StreamType, EnhancedBitStreamInfo, config
     doc = "Indicates transient pre-noise processing for the indexed channel."
 )]
 #[wire_transient(
-    chinspxatten,
-    semantics = "Annex E.1.3.2.24",
-    doc = "Indicates spectral extension attenuation for the indexed channel."
-)]
-#[wire_transient(
-    spxattencod,
-    semantics = "Annex E.1.3.2.25",
-    doc = "Attenuation code for the high-frequency components synthesized by spectral extension."
-)]
-#[wire_transient(
     blkstrtinfoe,
     semantics = "Annex E.1.3.2.26",
     doc = "Signals start positions of the audio blocks following the first block."
@@ -220,11 +217,21 @@ pub(super) struct BlockPlan {
     pub lfe: u8,
 }
 
+#[derive(Default)]
+pub(super) struct HybridPlan {
+    pub coupling: Option<Span>,
+    // Coded order, including the optional LFE slot last.
+    pub channels: [Option<Span>; 6],
+}
+
 pub(super) struct FramePlan {
+    pub hybrid: HybridPlan,
+    pub transients: [Option<Parameters>; 5],
     pub blocks: Vec<BlockPlan>,
     pub switches: bool,
     pub dither: bool,
     pub skip: bool,
+    pub spx_attenuation: [Option<Attenuation>; 5],
     pub allocation: AllocationPlan,
 }
 
@@ -234,6 +241,7 @@ impl FramePlan {
         info: &EnhancedBitStreamInfo,
         kind: Eac3StreamType,
         size: usize,
+        history: Option<&History>,
     ) -> Result<Self, Ac3Error> {
         let f = Syntax::F;
         let n = usize::from(info.blocks());
@@ -271,9 +279,11 @@ impl FramePlan {
                 b.scope_indexed(f.converter, ch as u32, |b| b.u8_bits(f.convexpstr, 5))?;
             }
         }
-        if aht {
-            read_aht(b, &blocks, nf, info.lfeon)?;
-        }
+        let hybrid = if aht {
+            read_aht(b, &blocks, nf, info.lfeon)?
+        } else {
+            HybridPlan::default()
+        };
         let snr = match strategy {
             0 => Snr::Frame {
                 coarse: b.u8_bits(f.frmcsnroffst, 6)?,
@@ -282,21 +292,22 @@ impl FramePlan {
             1 => Snr::Block,
             _ => Snr::Channel,
         };
+        let mut transients = [None; 5];
         if transient {
-            for ch in 0..nf {
-                b.scope_indexed(f.transient, ch as u32, |b| {
-                    unsupported_if_set(b, f.chintransproc, Eac3Feature::TransientProcessing)
+            for (ch, entry) in transients[..nf].iter_mut().enumerate() {
+                *entry = b.scope_indexed(f.transient, ch as u32, |b| {
+                    let before = remaining(b);
+                    if !b.bit(f.chintransproc)? {
+                        return Ok(None);
+                    }
+                    Parameters::read(b, before, ch, history).map(Some)
                 })?;
             }
         }
+        let mut spx_attenuation = [None; 5];
         if attenuation {
-            for ch in 0..nf {
-                b.scope_indexed(f.attenuation, ch as u32, |b| {
-                    if b.bit(f.chinspxatten)? {
-                        b.u8_bits(f.spxattencod, 5)?;
-                    }
-                    Ok::<_, Ac3Error>(())
-                })?;
+            for (ch, setting) in spx_attenuation[..nf].iter_mut().enumerate() {
+                *setting = b.scope_indexed(f.attenuation, ch as u32, Attenuation::read)?;
             }
         }
         if n > 1 && b.bit(f.blkstrtinfoe)? {
@@ -308,10 +319,13 @@ impl FramePlan {
             }
         }
         Ok(Self {
+            hybrid,
+            transients,
             blocks,
             switches,
             dither,
             skip,
+            spx_attenuation,
             allocation: AllocationPlan {
                 snr,
                 parameters,
@@ -373,28 +387,51 @@ fn read_strategies(
     Ok(())
 }
 
+// E.2.4.2 counts exponent regions. In coupling, a strategy update
+// starts another region even when it reuses the previous exponents.
 fn read_aht(
     b: &mut impl BitCursor,
     blocks: &[BlockPlan],
     nf: usize,
     lfe: bool,
-) -> Result<(), Ac3Error> {
+) -> Result<HybridPlan, Ac3Error> {
+    fn selection(b: &mut impl BitCursor, field: FieldSpec) -> Result<Option<Span>, Ac3Error> {
+        let before = remaining(b);
+        Ok(b.bit(field)?.then(|| Span {
+            before,
+            after: remaining(b),
+        }))
+    }
     let f = Syntax::F;
-    let tool = Eac3Feature::AdaptiveHybridTransform;
-    if blocks.iter().all(|p| p.coupled) && blocks[1..].iter().all(|p| p.coupling_exponents == 0) {
-        unsupported_if_set(b, f.cplahtinu, tool)?;
+    let mut plan = HybridPlan::default();
+    let subsequent = &blocks[1..];
+    if blocks[0].coupled
+        && subsequent
+            .iter()
+            .all(|p| !p.update_coupling && p.coupling_exponents == 0)
+    {
+        plan.coupling = selection(b, f.cplahtinu)?;
     }
     for ch in 0..nf {
-        if blocks[1..].iter().all(|p| p.exponents[ch] == 0) {
-            b.scope_indexed(f.aht, ch as u32, |b| {
-                unsupported_if_set(b, f.chahtinu, tool)
-            })?;
+        if subsequent.iter().all(|p| p.exponents[ch] == 0) {
+            plan.channels[ch] = b.scope_indexed(f.aht, ch as u32, |b| selection(b, f.chahtinu))?;
         }
     }
-    if lfe && blocks[1..].iter().all(|p| p.lfe == 0) {
-        unsupported_if_set(b, f.lfeahtinu, tool)?;
+    if lfe && subsequent.iter().all(|p| p.lfe == 0) {
+        plan.channels[nf] = selection(b, f.lfeahtinu)?;
     }
-    Ok(())
+    if plan.coupling.is_none() && plan.channels.iter().all(Option::is_none) {
+        // E.2.4.1: ahte asserts that at least one channel uses AHT.
+        return Err(b.field_error(
+            f.ahte,
+            Ac3Error::InvalidField {
+                field: f.ahte.descriptor().name,
+                value: 1,
+                max: 0,
+            },
+        ));
+    }
+    Ok(plan)
 }
 
 // Table E.1.9. The six entries are the ordinary D15, D25, D45 or

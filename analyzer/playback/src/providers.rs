@@ -2,7 +2,7 @@
 //! cursors. A source declaration alone never makes a backend available.
 use crate::display::{DisplayBackend, DisplayCursor};
 use crate::prediction::PredictionTrace;
-use analyzer_core::{AnalysisSession, CodecId, ExpansionError, FrameId, InspectView};
+use analyzer_core::{AnalysisSession, CodecId, ExpansionError, FrameId, InspectView, MediaFrame};
 use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason};
 
 use crate::{
@@ -136,13 +136,70 @@ pub struct VideoProvider {
     pub codec: CodecId,
     pub create: fn() -> Box<dyn VideoBackend>,
 }
+/// A programme is scoped to the selected track, independent of the
+/// requested analysis detail. The codec validates its own ID range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum AudioProgram {
+    Independent(u8),
+    Complete(u8),
+}
+
+impl AudioProgram {
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::Independent(id) | Self::Complete(id) => id,
+        }
+    }
+}
+
+pub type AudioBackend = Box<dyn AudioDecoder + Send>;
+
+/// Only a selectable provider accepts a programme. An explicit choice
+/// can never be silently ignored by a fixed decoder.
+pub enum AudioFactory {
+    Fixed(fn() -> AudioBackend),
+    /// A fixed decoder with an independent, opt-in listening backend.
+    Concealable {
+        create: fn() -> AudioBackend,
+        playout: fn() -> Box<dyn crate::AudioPlayout>,
+    },
+    Programs {
+        default: AudioProgram,
+        create: fn(AudioProgram, &MediaFrame) -> DecodeResult<AudioBackend>,
+    },
+}
+
 pub struct AudioProvider {
-    /// Set when this decoder renders just one independent programme. Other
-    /// indexed substreams remain available to the bitstream inspector.
-    pub independent_substream: Option<u8>,
     pub inspect_unit: Option<UnitInspector>,
     pub codec: CodecId,
-    pub create: fn() -> Box<dyn AudioDecoder + Send>,
+    pub factory: AudioFactory,
+}
+
+impl AudioProvider {
+    pub fn default_program(&self) -> Option<AudioProgram> {
+        match self.factory {
+            AudioFactory::Fixed(_) | AudioFactory::Concealable { .. } => None,
+            AudioFactory::Programs { default, .. } => Some(default),
+        }
+    }
+
+    fn create(
+        &self,
+        program: Option<AudioProgram>,
+        frame: &MediaFrame,
+    ) -> DecodeResult<AudioBackend> {
+        match (&self.factory, program) {
+            (AudioFactory::Fixed(create) | AudioFactory::Concealable { create, .. }, None) => {
+                Ok(create())
+            }
+            (AudioFactory::Fixed(_) | AudioFactory::Concealable { .. }, Some(program)) => {
+                Err(MissingBackend::Program(program.id()).audio_error(frame))
+            }
+            (AudioFactory::Programs { create, default }, requested) => {
+                create(requested.unwrap_or(*default), frame)
+            }
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -208,6 +265,7 @@ impl Playback {
     pub fn audio(self) -> AudioCursor {
         AudioCursor {
             playback: self,
+            program: None,
             backend: None,
         }
     }
@@ -277,6 +335,8 @@ impl Playback {
 enum MissingBackend {
     #[error("No audio decoder for this codec")]
     Audio,
+    #[error("This audio codec does not support programme selection (requested ID {0})")]
+    Program(u8),
     #[error("No video decoder for {0}")]
     Video(String),
 }
@@ -284,6 +344,7 @@ impl Diagnostic for MissingBackend {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::Audio => reason!("audio.unsupported"),
+            Self::Program(id) => reason!("audio.program_unsupported", id = *id),
             Self::Video(_) => reason!("video.unsupported"),
         })
     }
@@ -326,7 +387,7 @@ impl FrameError {
     pub fn unavailable_codec(&self) -> Option<&str> {
         match yams_diagnostics::find_source::<MissingBackend>(self)? {
             MissingBackend::Video(name) => Some(name.as_str()),
-            MissingBackend::Audio => None,
+            MissingBackend::Audio | MissingBackend::Program(_) => None,
         }
     }
 }
@@ -454,10 +515,67 @@ impl VideoDecoder for VideoCursor {
         self.decode_cancellable(s, id, || false)
     }
 }
+impl MissingBackend {
+    #[track_caller]
+    fn audio_error(self, media: &MediaFrame) -> DecodeError {
+        let context = frame!(
+            "decode.audio",
+            frame_id = media.id.0,
+            track_id = media.track_id.0,
+            stage = "audio.select"
+        )
+        .with_reason(self.diagnostic());
+        DecodeError::UnsupportedTrack(FrameError::new(
+            media.id,
+            "audio.select",
+            self.to_string(),
+            ContextError::with_frame(self, context),
+        ))
+    }
+}
+
 pub struct AudioCursor {
     playback: Playback,
-    backend: Option<(CodecId, Box<dyn AudioDecoder + Send>)>,
+    program: Option<AudioProgram>,
+    backend: Option<(CodecId, AudioBackend)>,
 }
+
+impl AudioCursor {
+    /// A changed selection starts a new history even at the same record.
+    pub fn select_program(&mut self, program: Option<AudioProgram>) {
+        if self.program != program {
+            self.backend = None;
+            self.program = program;
+        }
+    }
+
+    pub fn program(&self) -> Option<AudioProgram> {
+        self.program
+    }
+
+    /// A private cursor for a duration probe or a discontinuous replay.
+    pub fn fresh(&self) -> Self {
+        Self {
+            playback: self.playback,
+            program: self.program,
+            backend: None,
+        }
+    }
+
+    /// The factory and the measurement cursor never share mutable state.
+    /// An explicit programme cannot be played by a fixed provider.
+    pub fn playout_factory(&self, codec: CodecId) -> Option<fn() -> Box<dyn crate::AudioPlayout>> {
+        match (&self.provider(codec)?.factory, self.program) {
+            (AudioFactory::Concealable { playout, .. }, None) => Some(*playout),
+            _ => None,
+        }
+    }
+
+    pub fn provider(&self, codec: CodecId) -> Option<&'static AudioProvider> {
+        self.playback.audio_provider(codec)
+    }
+}
+
 impl AudioDecoder for AudioCursor {
     fn decode_request(
         &mut self,
@@ -480,35 +598,19 @@ impl AudioDecoder for AudioCursor {
             .and_then(|key| self.playback.audio_provider(key))
         else {
             self.backend = None;
-            let issue = MissingBackend::Audio;
-            let f = frame!(
-                "decode.audio",
-                frame_id = id.0,
-                track_id = media.track_id.0,
-                stage = "audio.select"
-            )
-            .with_reason(issue.diagnostic());
-            return Err(DecodeError::UnsupportedTrack(FrameError::new(
-                id,
-                "audio.select",
-                issue.to_string(),
-                ContextError::with_frame(issue, f),
-            )));
+            return Err(MissingBackend::Audio.audio_error(media));
         };
         let codec = provider.codec;
-        if self.backend.as_ref().is_some_and(|(key, _)| *key != codec) {
-            self.backend = None;
-        }
-        let (_, decoder) = self
-            .backend
-            .get_or_insert_with(|| (codec, (provider.create)()));
+        let mut decoder = match self.backend.take() {
+            Some((key, decoder)) if key == codec => decoder,
+            _ => provider.create(self.program, media)?,
+        };
         let result = decoder.decode_request(s, id, purpose, cancelled);
         if cancelled() {
-            self.backend = None;
             return Err(DecodeError::Cancelled);
         }
-        if result.is_err() {
-            self.backend = None;
+        if result.is_ok() {
+            self.backend = Some((codec, decoder));
         }
         result
     }
@@ -526,10 +628,9 @@ mod tests {
         create: || panic!("factory must not run at registration"),
     };
     const AUDIO: AudioProvider = AudioProvider {
-        independent_substream: None,
         inspect_unit: None,
         codec: CODEC,
-        create: || panic!("factory must not run at registration"),
+        factory: AudioFactory::Fixed(|| panic!("factory must not run at registration")),
     };
     #[test]
     fn installation_checks_ownership_without_allocating_decoders() {

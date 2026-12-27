@@ -100,6 +100,7 @@ impl AudioAnalyzer for Flac {
         }
         let config = s.mp4_description(frame.id)?.flac_config()?;
         Some(AudioProperties {
+            programs: Vec::new(),
             sample_rate: Some(config.format().sample_rate().get()),
             channels: Some(config.format().channels().into()),
             bit_rate: None,

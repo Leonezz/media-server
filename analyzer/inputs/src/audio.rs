@@ -10,7 +10,7 @@ use analyzer_core::{
 use codec_aac::{
     adts::AdtsFrame,
     mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-    raw_data_block::{RawDataBlockPrefix, RawDataBlockUnit},
+    raw_data_block::{RawDataBlockPrefix, RawDataBlockUnit, low_delay},
 };
 use codec_ac3::{Ac3Config, Ac3Frame};
 use codec_common::audio::{AudioCodecCommon, AudioConfig};
@@ -194,9 +194,24 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
     label: "AAC raw data block",
     badge: "AAC",
     configuration: false,
-    watches: &["id_syn_ele", "element_instance_tag"],
+    watches: &[
+        "id_syn_ele",
+        "element_instance_tag",
+        "global_gain",
+        "max_sfb",
+    ],
     contextual: Some(|_, node| RawDataBlockUnit::is_contextual(node)),
-    trace: trace::<RawDataBlockUnit>,
+    trace: |bytes, context| match context {
+        TraceContext::Packet(PacketLayout::AacLowDelay(first)) => {
+            let report = low_delay::BlockPrefix::inspect_bytes_with(bytes, first);
+            (report.tree, report.parsed.err().map(|e| e.to_string()))
+        }
+        TraceContext::Packet(_) => trace::<RawDataBlockUnit>(bytes, context),
+        TraceContext::Flac(_) => (
+            SyntaxTree::default(),
+            Some("AAC block requires an AAC layout".into()),
+        ),
+    },
 };
 const OPUS_TAGS: Syntax = Syntax {
     kind: units::OPUS_TAGS,
@@ -243,7 +258,7 @@ const OPUS_PACKET: Syntax = Syntax {
                 Some("Opus packet requires an Opus layout".into()),
             );
         };
-        let report = OpusAccessUnit::inspect_bytes_with(bytes, layout.streams);
+        let report = OpusAccessUnit::inspect_bytes_with(bytes, layout.opus_streams());
         (report.tree, report.parsed.err().map(|e| e.to_string()))
     },
 };
@@ -355,28 +370,46 @@ impl Framing {
     }
 }
 
-/// A declaration can supply the number of independent coded streams and
-/// an output width different from the channel flag of any single frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PacketLayout {
-    streams: NonZeroU8,
-    channels: Option<u16>,
-}
-
-impl Default for PacketLayout {
-    fn default() -> Self {
-        Self {
-            streams: NonZeroU8::MIN,
-            channels: None,
-        }
-    }
+/// Packet grammar selected by the active sequence header. A missing
+/// layout means there is no grammar we can safely attach to the sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PacketLayout {
+    #[default]
+    Single,
+    Opus {
+        streams: NonZeroU8,
+        channels: u16,
+    },
+    AacLowDelay(low_delay::FirstElement),
 }
 
 impl PacketLayout {
     fn from_head(head: &OpusHead) -> Self {
-        Self {
+        Self::Opus {
             streams: head.channel_mapping.stream_count(),
-            channels: Some(head.output_channel_count.get().into()),
+            channels: head.output_channel_count.get().into(),
+        }
+    }
+
+    fn aac(asc: &AudioSpecificConfig) -> Option<Self> {
+        if RawDataBlockPrefix::matches_config(asc) {
+            Some(Self::Single)
+        } else {
+            low_delay::FirstElement::from_config(asc).map(Self::AacLowDelay)
+        }
+    }
+
+    fn opus_streams(self) -> NonZeroU8 {
+        match self {
+            Self::Opus { streams, .. } => streams,
+            _ => NonZeroU8::MIN,
+        }
+    }
+
+    fn opus_channels(self) -> Option<u16> {
+        match self {
+            Self::Opus { channels, .. } => Some(channels),
+            _ => None,
         }
     }
 
@@ -433,9 +466,9 @@ fn opus_layout(config: Option<&AudioConfig>) -> Option<PacketLayout> {
     match config {
         None => Some(PacketLayout::default()),
         Some(AudioConfig::Opus(c)) => match &c.channel_mapping {
-            Some(mapping) => Some(PacketLayout {
+            Some(mapping) => Some(PacketLayout::Opus {
                 streams: mapping.stream_count(),
-                channels: Some(c.channels.count().into()),
+                channels: c.channels.count().into(),
             }),
             None if c.channels.count() <= 2 => Some(PacketLayout::default()),
             // A transport channel count alone does not describe multiplexing.
@@ -446,12 +479,12 @@ fn opus_layout(config: Option<&AudioConfig>) -> Option<PacketLayout> {
 }
 
 fn opus_packet(bytes: &[u8], layout: PacketLayout) -> Result<PacketInfo, FrameError> {
-    let samples = OpusAccessUnit::samples_48k(bytes, layout.streams)?;
+    let samples = OpusAccessUnit::samples_48k(bytes, layout.opus_streams())?;
     let duration = std::time::Duration::from_micros(u64::from(samples) * 1_000_000 / 48_000);
     Ok(PacketInfo {
         rate: 48_000,
         channels: layout
-            .channels
+            .opus_channels()
             .unwrap_or_else(|| u16::from(OpusToc::from_byte(bytes[0]).channels().get())),
         samples,
         duration: format!("{duration:?}"),
@@ -561,9 +594,9 @@ pub(crate) static BUILTINS: &[Binding] = &[
         demuxed: Some(demuxed::aac),
         common: &[AudioCodecCommon::AAC],
         sample: Some(&RAW_DATA_BLOCK),
-        packet_layout: |c| {
-            matches!(c, Some(AudioConfig::AAC(asc)) if RawDataBlockPrefix::matches_config(asc))
-                .then(PacketLayout::default)
+        packet_layout: |c| match c {
+            Some(AudioConfig::AAC(asc)) => PacketLayout::aac(asc),
+            _ => None,
         },
         mp4_config: Some(&ASC),
         framing: None,
@@ -578,8 +611,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
                 Ok(Some(HeaderInfo {
                     rate,
                     channels,
-                    packet_layout: RawDataBlockPrefix::matches_config(&asc)
-                        .then(PacketLayout::default),
+                    packet_layout: PacketLayout::aac(&asc),
                 }))
             },
             read_packet: None,

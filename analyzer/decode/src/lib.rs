@@ -57,7 +57,7 @@ pub fn playback() -> analyzer_playback::Playback {
         AAC_ID, AC3_ID, AV1_ID, AVC_ID, EAC3_ID, G711_PCMA_ID, G711_PCMU_ID, G722_ID, HEVC_ID,
         MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
     };
-    use analyzer_playback::{AudioProvider, Playback, VideoProvider};
+    use analyzer_playback::{AudioFactory, AudioProgram, AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
         VideoProvider {
             probes: analyzer_playback::VideoProbes::MotionGrid,
@@ -104,52 +104,50 @@ pub fn playback() -> analyzer_playback::Playback {
     ];
     static AUDIOS: &[AudioProvider] = &[
         AudioProvider {
-            independent_substream: None,
             codec: MP3_ID,
             inspect_unit: Some(mp3::inspect_unit),
-            create: || Box::<Mp3Decoder>::default(),
+            factory: AudioFactory::Fixed(|| Box::<Mp3Decoder>::default()),
         },
         AudioProvider {
-            independent_substream: None,
             codec: AC3_ID,
             inspect_unit: Some(ac3::inspect_unit),
-            create: || Box::<Ac3Decoder>::default(),
+            factory: AudioFactory::Fixed(|| Box::<Ac3Decoder>::default()),
         },
         AudioProvider {
-            independent_substream: Some(0),
             codec: EAC3_ID,
             inspect_unit: Some(ac3::inspect_enhanced),
-            create: || Box::new(Ac3Decoder::enhanced()),
+            factory: AudioFactory::Programs {
+                default: AudioProgram::Independent(codec_ac3::Eac3ProgramId::PRIMARY.get()),
+                create: Ac3Decoder::enhanced,
+            },
         },
         AudioProvider {
-            independent_substream: None,
             inspect_unit: Some(aac::inspect_unit),
             codec: AAC_ID,
-            create: || Box::<AacDecoder>::default(),
+            factory: AudioFactory::Fixed(|| Box::<AacDecoder>::default()),
         },
         AudioProvider {
-            independent_substream: None,
             inspect_unit: Some(opus::inspect_unit),
             codec: OPUS_ID,
-            create: || Box::<OpusDecoder>::default(),
+            factory: AudioFactory::Concealable {
+                create: || Box::<OpusDecoder>::default(),
+                playout: || Box::<opus::OpusPlayout>::default(),
+            },
         },
         AudioProvider {
-            independent_substream: None,
             inspect_unit: Some(g711::inspect_pcmu),
             codec: G711_PCMU_ID,
-            create: || Box::<G711PcmuDecoder>::default(),
+            factory: AudioFactory::Fixed(|| Box::<G711PcmuDecoder>::default()),
         },
         AudioProvider {
-            independent_substream: None,
             inspect_unit: Some(g711::inspect_pcma),
             codec: G711_PCMA_ID,
-            create: || Box::<G711PcmaDecoder>::default(),
+            factory: AudioFactory::Fixed(|| Box::<G711PcmaDecoder>::default()),
         },
         AudioProvider {
-            independent_substream: None,
             inspect_unit: Some(g722::inspect_unit),
             codec: G722_ID,
-            create: || Box::<G722Decoder>::default(),
+            factory: AudioFactory::Fixed(|| Box::<G722Decoder>::default()),
         },
     ];
     Playback::try_new(VIDEOS, AUDIOS).expect("built-in decoder identities must be unique")

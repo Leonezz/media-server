@@ -149,7 +149,7 @@
 | **AV1 OBU 流、序列头与 `av1C`** | `codec-av1`<br>`codec-common` | • AV1 §5.3 Open Bitstream Unit（`Av1ObuHeader`、可选扩展头 `temporal_id`/`spatial_id`、`leb128()` 长度定界）零拷贝流式切分与重封装<br>• AV1 §5.5 `sequence_header_obu()` 与 `color_config()` 跨字段规范校验解析与生成，Temporal Unit 关键帧快速检视<br>• 完整实现 AV1-ISOBMFF v1.2.0 `AV1CodecConfigurationRecord`（`av1C`）及 `av01.<profile>.<level><tier>.<bitDepth>...` RFC 6381 参数串双向解析 | • **AOMedia AV1 Bitstream & Decoding Process Specification v1.0.0**<br>• **AOMedia AV1 Codec ISO Media File Format Binding v1.2.0**<br>• **IETF RFC 6381** |
 | **AV2 码流检查** | `codec-av2` | 保留 OBU 原始长度和载荷，解析层标识、序列头、跨帧头、元数据外层和帧头的受支持分支。按时间单元关联有效参数、编码帧和输出指令，保守判断独立起播条件 | [AOMedia AV2 v1.0.0](https://av2.aomedia.org/v1.0.0/index.html) §5、§7、Annex B |
 | **AAC（MPEG-4 Audio）全规格配置解析** | `codec-aac`<br>`codec-common` | • 完整解析与序列化 `AudioSpecificConfig`，覆盖全部标准 Audio Object Types（AAC Main / LC / SSR / LTP、SBR / HE-AAC、PS / HE-AAC v2、ER-AAC-ELD 等）<br>• 子配置完备支持：`GASpecificConfig`、`ProgramConfigElement`、`ELDSpecificConfig`、`SSCSpecificConfig`、`TTSSpecificConfig`、`CELPSpecificConfig`、`HVXCSpecificConfig`、`DSTSpecificConfig`、`ALSSpecificConfig`、`SLSSpecificConfig`、`StructuredAudioSpecificConfig`、`ErrorProtectionSpecificConfig` | • **ISO/IEC 14496-3** (*Information technology — Coding of audio-visual objects — Part 3: Audio*) |
-| **Opus 规范级包帧、多声道头与容器封装** | `codec-opus`<br>`codec-common` | • RFC 6716 §3.1 32 项闭合 `OpusTocConfig`、§3.2 `Code 0..=3`（CBR/VBR、双字节帧长编码、多字节 Padding、120ms 时长上限校验）零拷贝 `OpusPacket` 与 O(1) `OpusPacketSummary`、§4.2.3 SILK LBRR 带内 FEC 与 DTX 检测<br>• RFC 7845 `OpusHead`（Q7.8 定点增益、Family 0 单/双声道、Family 1 `1..=8` 声道 Vorbis 环绕声布局、RFC 8486 Family 2/3 ACN/SN3D 与 S16LE Q15 投影矩阵 Ambisonics、Family 255 离散声道）与 `OpusTags`（含 `R128_TRACK_GAIN` / `R128_ALBUM_GAIN`）<br>• 完整实现 ISO-BMFF `OpusSpecificBox`（`dOps` 大端封装）与 `OpusHead` 无损互转 | • **IETF RFC 6716** (*Definition of the Opus Audio Codec*)<br>• **IETF RFC 7845** (*Ogg Encapsulation for the Opus Audio Codec*)<br>• **IETF RFC 8486** (*Ambisonics in an Ogg Opus Container*)<br>• **Xiph.Org Opus in ISO Base Media File Format (`dOps`)** |
+| **Opus 规范级包帧、多声道头与容器封装** | `codec-opus`<br>`codec-common` | • RFC 6716 §3.1 32 项闭合 `OpusTocConfig`、§3.2 `Code 0..=3`（CBR/VBR、双字节帧长编码、多字节 Padding、120ms 时长上限校验）零拷贝 `OpusPacket` 与 O(1) `OpusPacketSummary`、§4.2.3 SILK LBRR 带内 FEC 与 DTX 检测。启用 `decode` 后，播放调用方如已确认丢失时长且已取得紧随其后的包，可用 `PlayoutDecoder::decode_after_loss` 一并解码。仅接受首帧时长匹配且覆盖完整的纯 SILK 冗余，逐流保留缺口、载体范围和各时段的声道来源。桌面空帧补音不自动推断传输丢包<br>• RFC 7845 `OpusHead`（Q7.8 定点增益、Family 0 单/双声道、Family 1 `1..=8` 声道 Vorbis 环绕声布局、RFC 8486 Family 2/3 ACN/SN3D 与 S16LE Q15 投影矩阵 Ambisonics、Family 255 离散声道）与 `OpusTags`（含 `R128_TRACK_GAIN` / `R128_ALBUM_GAIN`）<br>• 完整实现 ISO-BMFF `OpusSpecificBox`（`dOps` 大端封装）与 `OpusHead` 无损互转 | • **IETF RFC 6716** (*Definition of the Opus Audio Codec*)<br>• **IETF RFC 7845** (*Ogg Encapsulation for the Opus Audio Codec*)<br>• **IETF RFC 8486** (*Ambisonics in an Ogg Opus Container*)<br>• **Xiph.Org Opus in ISO Base Media File Format (`dOps`)** |
 | **CICP 色彩空间、容器格式与会话描述** | `wire-codec`<br>`amf-formats`<br>`flv-formats`<br>`sdp-formats`<br>`moq-formats`<br>`iana-formats` | • **CICP 色彩码点**：强类型实现 ITU-T H.273 `CicpColorPrimaries`、`CicpTransferCharacteristics` 与 `CicpMatrixCoefficients`（严格拒绝规范保留禁用码点）<br>• **AMF0 / AMF3**：完整支持 Number、Boolean、String、Object、ECMA Array、Strict Array、Date、XML、ByteArray 等类型编解码<br>• **FLV & Enhanced FLV**：传统 Audio/Video/ScriptData Tag、Enhanced FLV 多编码 FourCC（`hvc1`/`av01`/`vp09`/`vp08`/`Opus`/`mp4a`）、`Multitrack`、`ModEx` 纳秒偏移及加密元数据头<br>• **SDP**：会话级与媒体级描述（`v=`、`o=`、`s=`、`c=`、`t=`、`m=`、`a=`）及可扩展强类型属性注册表（`SDPAttrManager`）<br>• **MSF & LOC**：MOQ Streaming Format JSON Catalog 生成解析、LOC 头部 TLV 扩展（含视频帧标记与音频电平扩展）及 WebCodecs 编解码器注册表字符串全编码互转 | • **ITU-T Rec. H.273** / **ISO/IEC 23091-2** (*CICP*)<br>• **Adobe AMF0 / AMF3 Specifications**<br>• **Adobe FLV v10.1** & **Veovera Enhanced RTMP v1/v2** & **IETF RFC 2630**<br>• **IETF RFC 8866** (*SDP*, obsoletes RFC 4566)<br>• **IETF RFC 5234** (*ABNF*) & **IETF RFC 5322**<br>• **IETF `draft-ietf-moq-msf`** & **`draft-ietf-moq-loc`**<br>• **IETF RFC 9626** & **IETF RFC 6464**<br>• **W3C WebCodecs Codec Registry** & **IANA Numbers** |
 
 ---
@@ -354,7 +354,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 - 视频面板用 `g` 输入 `pixel:326,325`，按方向键逐点移动，`c` 回到中心，`p` 切换分量。字符预览按原始位深映射灰阶，光标处显示原始分量值。按 `r` 请求重建证据和预测过程，再按一次取消或收起。按 `s` 可沿有效来源回到语法树，没有位范围时只定位到编码单元或记录。
 - 用 `Tab` 进入参考图面板，左右换切片，上下选参考项。第一次 `Enter` 选中配对，再按一次跟到参考图。候选列表和实际使用量分别显示，缺少观测时保留未知状态。
-- 音频面板用 `g` 输入 `sample:912,0`，定位到当前记录中通道 0 的第 912 号采样。左右移动，切换通道用上下键。`w` 切换波形和频谱，`+`、`-` 缩放窗口。详情面板用左右键选择来源，`Enter` 追到对应的编码字段。音频记录可能依赖之前的编码数据。
+- 音频面板用 `g` 输入 `sample:912,0`，定位到当前记录中通道 0 的第 912 号采样。左右移动，切换通道用上下键。`w` 切换波形和频谱，`+`、`-` 缩放窗口。多节目 E-AC-3 可用 `p` 在本轨道的可用节目间循环切换。`P1` 表示独立子流 1，`P1+` 同时包含该节目的依赖声道。复现命令和查询计划会保留节目选择。详情面板用左右键选择来源，`Enter` 追到对应的编码字段。音频记录可能依赖之前的编码数据。
 
 定位的坐标都从 0 开始。视频与音频间切换时按可用的媒体时间对齐，保留源记录编号。有解码损伤时，界面区分尽力恢复的预览和可复核的重建数据。
 
@@ -433,6 +433,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - 查询算术编码分区时，`--deep --path` 可通过首个语法页上同类分组的定义重读指定编号。上例的宏块 1620 包含像素 (326, 325)，样本层与单元层的 `media_bits` 均为 `[24389079, 24389097)`。将路径改为 `macroblock[1620].mb_origin_y` 可取到值 320。用单引号保护方括号，避免 Shell 展开。
 - `--cursor` 只对已载入的节点翻页。算术编码的折叠范围按符号计数，无法直接当作宏块序号。显式指定字节时优先定位该字节。若其他范围仍被折叠，即使找到目标，整棵树的 `coverage.complete` 仍为 `false`。按 `coverage.matched_nodes` 检查命中数。`compare fields --deep` 和计划中的 `inspect` 也遵循这套规则。
 
+- 在深度检查中，解码器明确报告暂不支持的编码工具时，单元诊断为 `unsupported_configuration`，`cause` 保留原因码（如 `eac3.unsupported_tool`）。非法字段仍会报告 `corrupted`。两者都可保留已解析的字段和位段，使用 `--require-complete` 时均返回退出码 5。
+
 #### 从诊断核对原始字段和生效配置
 
 ```bash
@@ -485,7 +487,11 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe audio wav train-passage.mp4 --track 1 --from 5s --to 8s -o clip.wav
 ```
 
-- 声道和采样号均从 0 开始。采样号在单个未裁剪的音频访问单元内按声道计数。第 452 条记录声道 0 的第 512 号采样约为 0.166729。`rows` 列出覆盖该时刻的编码区域，区域可跨多个声道。`sources` 保留来源记录和物理位范围，`--series` 同时展开记录到的系数序列。
+- E-AC-3 默认只解码主节目的独立子流。`--track` 选容器轨道，`--program N` 选该轨道内编号为 0 到 7 的独立节目。加上 `--with-dependents` 可按映射替换或增加该节目的声道。例子见 `yams-probe audio frame multi.eac3 --record 0 --program 1 --with-dependents --format json`。单帧、采样、波形、频谱和 WAV 使用同一选择，`data.pcm_scope` 标明合成范围。所选记录缺少该节目时返回错误。声道的来源定位到同步帧内的编码块，共享耦合的声道可以指向同一位段。
+- 声道和采样号均从 0 开始。采样号在单个未裁剪的音频访问单元内按声道计数。第 452 条记录声道 0 的第 512 号采样约为 0.166729。`sample` 默认选择声道 0，`frame` 省略 `--channel` 时列出全部声道。`rows` 先按声道和采样位置筛选，再分页。`next_cursor` 按筛选后的行计数，`index` 指向原区域。`sources` 保留来源记录和物理位范围，`--series` 同时展开记录到的系数序列。
+- `rows[].channels.kind` 区分单声道归属（`output`）、共享（`shared`）、全局（`global`）、未映射（`unmapped`）和待确认（`unknown`）。共享区域用 `outputs` 和 `reason` 说明所涉及的输出和原因。`probe.synthesis` 说明变换及历史依赖。若无法逐位追溯跨帧合成、声道归属不明确或证据达到预算，查询会标记 `partial`，已解出的 PCM 读数保持不变。采样落入缺口时没有读数和对应区域。
+- 查询 MP3 采样时，`probe.synthesis.overlap.current` 是当前粒度（granule）经混合变换和多相合成后的贡献，`previous` 是历史状态的合计贡献。每个粒度有 576 个采样，前 480 个最多依赖前两个粒度，最后 96 个最多依赖前一个。`first_sample` 指来源相同的这段采样的起点。`sources` 保留声道边信息、复用的比例因子和储备区的分段物理位范围，联合立体声会列出参与的两个输入。两路独立合成的结果相加时，过零点和舍入边界可能有双精度运算尾差。探查保留实测贡献和原始 PCM，历史来源中被同帧主数据完整覆盖的复用位段只列一次。重置后缺少历史时 `previous` 为 `null`，尚未分解到单个谱系数。
+- 查询 AC-3 或 E-AC-3 采样时，`probe.synthesis.overlap.kind` 表示最终相加的两项来自哪一步。`overlap_add` 的 `current` 和 `previous` 分别是当前块的加窗贡献和前一块的重叠贡献。E-AC-3 在瞬态校正区间返回 `time_scaling`，两项分别是加权的原始 PCM 和延迟 PCM。每项包含线性幅度 `value` 和对应编码块的物理位范围 `sources`。第一块可以引用同轨的前一条记录。历史清空时 `previous` 为 `null`，有历史但贡献为零时保留数值和来源。两项之和等于实际采样值，单个谱系数的贡献仍未分解。这些值不受证据分页或 `--series` 影响。
 - `waveform` 输出每个区间的有符号极值。`spectrogram` 输出从直流到奈奎斯特频率的各列，0 到 255 对应 −96 到 0 dBFS。两者支持 1、5、10、30 秒窗口，默认 5 秒。缺失区间见 `window.gaps`，整列缺失时数值为 `null`。`spectrum` 默认返回单帧连续采样的线性幅度，显式指定窗口时返回所选帧首个有效采样所在列的量化频谱。
 - WAV 保留原始声道顺序、采样率和 32 位浮点值。按 PTS 指定左闭右开的区间，最长 30 秒，边界按原始采样时钟就近取整。范围越界、解码缺口或配置切换导致覆盖不足时不写文件。样片的 5 到 8 秒应有每声道 144,000 个采样。
 - 同一轨道的 PTS 回退后可能有多个音频包覆盖 `--from`。此时先用 `query timing` 查看记录号，再给 `audio wav` 加上 `--record N` 指定包含起点的包。若未指定或记录与起点不符，命令返回 2，保留原有文件。
@@ -531,7 +537,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - `streams` 按媒体种类和出现顺序并排显示轨道属性。多轨文件可显式指定 `--left-track` 和 `--right-track`。`--left-init` 和 `--right-init` 各自提供初始化分片。
 - `timing` 在同类媒体中按 PTS、DTS 或实际到达时间找最近记录，偏差为右侧减左侧，单位为微秒。等距时取记录号较小者。不会自动平移两份文件的时间原点。超过 `--tolerance` 的行保留偏差并标为未匹配。无时钟的输入可选 `--align record` 按相同全局记录号精确匹配。
 - `fields` 和 `frames` 可显式选两条记录，省略右侧文件表示在同一份输入内比较。也可提供两份输入，仅指定左侧记录，让右侧按时钟匹配。上例的 `slice_type` 从 6 变为 5。字段比较保留各自的位坐标，支持 `--deep` 和 `--changes-only`。每侧最多比较 10,000 个语法节点，可用 `--layer` 和 `--path` 缩小范围。隐藏的文本、原始字节范围或不完整的字段不会被判定为相等。
-- `frames` 比较相同尺寸、平面布局和颜色矩阵下的 8 位预览，`audio` 比较同采样率、同声道布局的原始浮点 PCM。逐平面或逐声道输出变化数、首个差异、最大绝对差、平均绝对差和差值 RMS。位深相同时，`native_difference` 同时报告原始样本的差异。位深不同时该字段为 `null`，`native_comparison` 为 `bit_depth_mismatch`，此时只有 8 位 `difference` 可比。遇到重复时间段时，`compare audio` 可用 `--left-record` 和 `--right-record` 分别指定两边的起始音频包。
+- `frames` 比较相同尺寸、平面布局和颜色矩阵下的 8 位预览，`audio` 比较同采样率、同声道布局的原始浮点 PCM。逐平面或逐声道输出变化数、首个差异、最大绝对差、平均绝对差和差值 RMS。位深相同时，`native_difference` 同时报告原始样本的差异。位深不同时该字段为 `null`，`native_comparison` 为 `bit_depth_mismatch`，此时只有 8 位 `difference` 可比。遇到重复时间段时，`compare audio` 可用 `--left-record` 和 `--right-record` 分别指定两边的起始音频包。对 E-AC-3，可用 `--left-program` 和 `--right-program` 分别选节目，按需加 `--left-with-dependents` 或 `--right-with-dependents`。例如 `yams-probe compare audio multi.eac3 --left-program 0 --right-program 1 --from 0s --to 32ms` 比较同一文件中两个独立节目的首个 32 毫秒。
 
 #### 一次索引，多项分析
 
@@ -632,10 +638,23 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - [ProRes](../analyzer/decode/src/prores.rs)　支持常规 Proxy、LT、422、HQ、4444 和 4444 XQ，不含 RAW。可查看 10 位 4:2:2、12 位 4:4:4 和独立位深的透明度，按帧或场定位切片与分量块。MOV 保留完整帧，Matroska 按 `V_PRORES` 规定从帧体开始定位。
 
 - [AAC](../analyzer/decode/src/aac.rs) 与 [Opus](../analyzer/decode/src/opus.rs)　桌面端可查看解码后的采样、波形与时频图，选区试听或导出 WAV。显式声明 SBR 的 HE-AAC 从缺少首个扩展头的位置启动时，先用 LC 核心出声，等待有效扩展头，检查视图会保留尚未解析的扩展位。Opus 可解码单声道、立体声和带声道映射的多流音频。
+- **Opus 试听补音**　在时频图中打开带缺口的音频窗口，点击“试听补音”后再播放。开关仅对当前窗口生效，默认关闭。时长已知的空帧可用近期声音短暂补偿，连续合成最多 60 ms。时间戳跳变、损坏包和过短载荷不触发合成。界面分别显示缺口和合成时长，同时缺失的多个声道只计一次。波形、频谱和采样探查保留原始缺口。桌面端 WAV 在缺口处保持静音，命令行按时间段导出仍要求实测采样连续覆盖。
+
+- [AAC-LD](../codec/aac/src/raw_data_block.rs)　支持 ER AAC-LD（AOT 23）的 480、512 采样长窗，核心采样率覆盖 7.35、8、11.025、12、16、22.05、24、32、44.1、48、64、88.2 和 96 kHz。显式采样率也须与其中一档相符。声道配置为 1–7、11 或 12。支持正弦窗与低重叠窗。按配置定位声道元素，保留预热包用于合成，选区导出按可听样本裁剪。暂不支持长时预测、错误保护与恢复工具、依赖核心编码器的流及附带 SBR 或 PS 的 LD 组合。恒定码率包可携带填充扩展。探查能定位对齐前的扩展类型、填充字节和动态范围信息，未知的低延迟扩展会报告解码限制。
+
+- [AAC-ELD](../codec/aac/src/raw_data_block/low_delay.rs)　支持 AOT 39 的基础配置，采样率、帧长和声道配置范围与 AAC-LD 相同。单声道元素从增益开始，声道对从共享频带和中侧声道掩码开始。非对称窗合成保留前三个包的重叠贡献，定位与导出使用文件实际标明的首尾裁剪量。错误恢复工具、降采样和未支持的 ELD 扩展会报告具体限制。
+
+- [AAC-ELD 低延迟 SBR](../codec/aac/src/decode/sbr/mod.rs)　支持单倍和双倍采样率的 LD-SBR。每个核心帧含 480 或 512 个采样，双倍模式每声道输出 960 或 1024 个采样。可查看各编码元素使用的头部来源、固定或瞬态网格、频带和包络。跳转与单帧探查最多回看同配置的连续 512 条记录。超出范围时从 ASC 和帧序号起算，窗口之前的频带变更需要再次发送才能恢复。低频效果声道不携带复制参数。MP4 有裁剪时，可听区间按解码输出时钟平移 32 或 64 个采样。覆盖完整轨道的等长编辑保留全部采样。逐帧采样查询保留原始坐标，压缩导出保留原编辑信息。
+
+- [ELD 配置扩展](../codec/aac/src/mpeg4_configuration/eld_specific_config/mod.rs)　探查按编码元素读取 LD-SBR 头，按单倍或双倍时钟计算输出采样率，区分核心声道和低延迟 MPEG Surround（LD-MPS）声明的输出声道。ELDv2 的 2-1-2 树可将 24 kHz 单声道核心标为 48 kHz 双声道输出。树类型未知或与下混声道、采样率不符时，输出声道数留空。配置树可查看空间参数与降采样信息。对于 2-1-2 树，使用 `inspect --deep` 可展开核心、LD-SBR 和 `EXT_LDSAC_DATA` 分段标志。使用轨道配置的完整空间帧可查看时隙、独立标志、声道电平差（CLD）和声道间相关性（ICC）的传输模式、量化索引和差分值，以及平滑、时域整形和可选下混增益。按编码顺序恢复 CLD、ICC 和可选下混增益的逐频带索引，例如 `ott_cld.resolved_set[0].band[2].index`。这些计算值不占用原始位。历史缺失时显示 `missing_reference`，不填零。空间帧对齐、后续 AAC 填充和末尾字节对齐分别定位。若两组参数读完后只剩零个或一个零位，保留已读参数并在平滑字段起点报告 `syntax_diagnostic`。分片和新配置的尚未解析部分保留为原始位段，报告 `opaque_payload`。两种情况下 `--require-complete` 都返回 5。LD-SBR 头部数量或频带配置不可用时报告 `aac.eld_ld_sbr`。
+
+- [AAC-ELDv2 立体声](../codec/aac/src/decode/ld_mps/mod.rs)　原生合成 LD-MPS 2-1-2，支持单声道 ELD 下混以及带单倍或双倍 LD-SBR 的下混。要求单个完整空间帧、精细量化、固定下混增益、无时域整形，时隙数须匹配输出时钟。不支持的空间配置报告 `aac.eld_ld_mps`，分片、缺帧、重复帧和缺失预测参考分别诊断。跳转时按顺序恢复同一连续段内最多 512 条记录。MP4 有裁剪时，带 LD-SBR 的轨道按上文平移一个输出时隙，不带 LD-SBR 的轨道平移四个时隙（128 或 256 个采样）。音频分析展示每组 CLD、ICC、平滑状态和左右声道输出来源。
+
+  如果两组向量已读完，仅最后一个平滑模式缺失，试听和 PCM 导出可对该组禁用平滑。此时若独立帧只有一组参数且 CLD 声明沿用不存在的前值，仅对本次合成采用等电平，保留缺失标记。严格解码验证报告 `aac.ld_mps_smoothing`，不改变原始语法树和预测结果。
 
 - [MP3](../analyzer/decode/src/mp3.rs) 与 [AC-3](../analyzer/decode/src/ac3.rs)　支持音频解码、单元检查与试听。MP3 解码会回查前序帧借用的字节，AC-3 可将 `dac3` 配置与同步帧对照。
 
-- [E-AC-3](../analyzer/decode/src/ac3/enhanced.rs)　支持 MP4 的 `ec-3` 和 `dec3`、Matroska 的 `A_EAC3` 以及 `.ec3` / `.eac3` 裸流。按同步帧累加实际块数，检查附加子流，解码独立子流 0。依赖子流、其他节目和对象音频不参与 PCM 合成。遇到尚未支持的增强耦合、频谱扩展、自适应混合变换或瞬态处理时，会报告解码限制。
+- [E-AC-3](../analyzer/decode/src/ac3/enhanced.rs)　支持 MP4 的 `ec-3` 和 `dec3`、Matroska 的 `A_EAC3` 以及 `.ec3` / `.eac3` 裸流。按时间组累计实际块数，默认解码独立子流 0。多子流的帧探查按节目列出独立声道数、依赖子流数和映射后的扬声器位置。桌面音频面板的节目菜单、终端音频面板的 `p` 键以及 `yams-probe audio` 都可选择独立节目，并按需合成该节目的依赖声道。窗口试听和时间轴波形跟随当前轨道的节目选择。用 `inspect --deep` 展开包时可查看所有节目和依赖帧的音频块。例如 `substreams.frame[3].syncframe.body.bits.audblk[1]` 定位到包内第 4 个同步帧的第 2 块。遇到暂不支持的编码工具时保留标志位和未解析区间，继续检查后面的同步帧。支持频谱扩展（SPX）的频带平移、边界衰减和噪声混合。音频探针按输出声道列出频带范围、增益、噪声能量占比和实际参数所在的比特区间，包括从前序块复用的参数。JOC 复杂度标识仅供检查，暂不渲染对象音频。支持全频带声道、耦合声道和 LFE 的六块自适应混合变换（AHT）。探针按频点列出 HEBAP 和增益，后续块及跨帧重叠窗口可追溯到首块的向量或标量码字。增强耦合按 ETSI TS 102 366 V1.4.1 解码并逐声道显示频带幅度、增益和来源。ATSC A/52:2018 对额外参数的位数与含义有不同规定，尚未支持该版的相位和去相关处理。按声道处理跨同步帧的瞬态前噪声。随机定位会向前读取整包，直到覆盖此前 16 个音频块或到达节目起点。所需范围内遇到时钟断点时，定位会报告历史不足。断点后积累够 16 个连续块便可重新定位。探针在校正区间列出原始和延迟 PCM 对最终混音的实际贡献，可回查控制字段及两路采样的来源。如果合成需要使用声明帧之前的采样，或同一声道的校正区间重叠，解码器会明确报告限制。
 
 - [VP8 画面](../analyzer/decode/src/vp8.rs)　支持 8 位 4:2:0，MP4 的 vpcC 限 Profile 0。IVF 不可见帧更新参考槽，不生成缩略图。锁定像素可查看分区、运动、量化和分量重建，定位到所属宏块的控制位。整帧样本超出采集预算时仍保留预览和宏块图，并按需重放锁定的分量。超过画面分配或重放上限时可继续查看可用的码流语法。
 

@@ -209,6 +209,13 @@ pub struct SyntaxDiagnostic {
     pub node_id: NodeId,
     pub span: BitSpan,
     pub message: String,
+    kind: DiagnosticKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagnosticKind {
+    Error,
+    OutputBudget,
 }
 
 /// Result of reverse hit-testing a physical [`BitPos`] inside a [`SyntaxTree`].
@@ -239,6 +246,42 @@ pub struct SyntaxAttachment {
 /// Diagnostic message recorded once on the root when output hits a safety budget.
 pub(crate) const BUDGET_EXHAUSTED_MESSAGE: &str = "inspection output budget exhausted";
 
+impl SyntaxDiagnostic {
+    /// An input or inspection error, even if its text matches a fixed notice.
+    pub fn error(node_id: NodeId, span: BitSpan, message: String) -> Self {
+        Self {
+            node_id,
+            span,
+            message,
+            kind: DiagnosticKind::Error,
+        }
+    }
+
+    fn budget_notice(end: BitPos) -> Self {
+        Self {
+            node_id: NodeId(0),
+            span: BitSpan::empty(end, BitOrder::Msb0),
+            message: BUDGET_EXHAUSTED_MESSAGE.into(),
+            kind: DiagnosticKind::OutputBudget,
+        }
+    }
+
+    /// Redaction and localization must not change diagnostic classification.
+    pub fn is_budget_notice(&self) -> bool {
+        self.kind == DiagnosticKind::OutputBudget
+    }
+}
+
+/// A failed child may lie beyond the output budget. Never substitute
+/// a retained ancestor's location for a node that was not emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildFailure {
+    Node(NodeId),
+    /// A recovered error has a diagnostic span but no failed field.
+    Diagnostic(BitPos),
+    Omitted,
+}
+
 /// Facts about how much of the decoded input a [`SyntaxTree`] currently shows.
 ///
 /// This carries no wording: presentation layers decide what to claim from it.
@@ -252,14 +295,23 @@ pub struct Coverage {
     pub opaque_ranges: usize,
     /// Output hit a syntax tree safety budget.
     pub budget_exhausted: bool,
-    /// The root node reports [`NodeStatus::Ok`], i.e. the record decoded without error.
+    /// Whether the outer record decoded successfully.
     pub root_ok: bool,
+    /// A nested parse failed but the enclosing record was retained.
+    /// Output-budget diagnostics alone never indicate damaged input.
+    pub failed_child: Option<ChildFailure>,
 }
 
 impl Coverage {
+    /// There are omitted, opaque or budget-limited parts of the input.
+    #[inline]
+    pub const fn has_unexpanded_data(&self) -> bool {
+        self.budget_exhausted || self.omitted_ranges > 0 || self.opaque_ranges > 0
+    }
+
     #[inline]
     pub const fn is_partial(&self) -> bool {
-        self.budget_exhausted || self.omitted_ranges > 0 || self.opaque_ranges > 0
+        self.has_unexpanded_data() || self.failed_child.is_some()
     }
 }
 
@@ -310,6 +362,9 @@ pub struct SyntaxTree {
     /// True when output hit a syntax-tree safety budget (`MAX_NODES`, `MAX_DEPTH`,
     /// `MAX_DIAGNOSTIC_BYTES`, or `MAX_DISPLAY_BYTES`). Decoding itself is unaffected.
     pub output_budget_exhausted: bool,
+    /// A failed field, scope or mounted subtree was dropped by that budget.
+    /// This fact does not consume another node or diagnostic.
+    pub omitted_child_failure: bool,
 }
 
 impl SyntaxTree {
@@ -362,7 +417,28 @@ impl SyntaxTree {
         !self.omitted_ranges().is_empty()
     }
 
-    /// Summarize pagination, uninterpreted data, budget state and root decode status.
+    /// Prefer the diagnosed field over an enclosing failed scope. A
+    /// diagnostic may itself be omitted if its output budget is exhausted.
+    fn failed_child(&self) -> Option<ChildFailure> {
+        if self.root()?.status != NodeStatus::Ok {
+            return None;
+        }
+        self.diagnostics
+            .iter()
+            .filter_map(|d| self.get(d.node_id))
+            .chain(self.nodes.iter().skip(1))
+            .find(|node| node.status != NodeStatus::Ok)
+            .map(|node| ChildFailure::Node(node.id))
+            .or_else(|| {
+                self.diagnostics
+                    .iter()
+                    .find(|d| !d.is_budget_notice())
+                    .map(|d| ChildFailure::Diagnostic(d.span.start))
+            })
+            .or_else(|| self.omitted_child_failure.then_some(ChildFailure::Omitted))
+    }
+
+    /// Summarize pagination, uninterpreted data, budget and decode status.
     pub fn coverage(&self) -> Coverage {
         let omitted = self.omitted_ranges();
         Coverage {
@@ -371,13 +447,33 @@ impl SyntaxTree {
             opaque_ranges: self.nodes.iter().filter(|n| n.is_opaque()).count(),
             budget_exhausted: self.output_budget_exhausted,
             root_ok: self.root().is_some_and(|r| r.status == NodeStatus::Ok),
+            failed_child: self.failed_child(),
         }
     }
 
+    /// Other diagnostics can coexist with a budget notice, including a
+    /// failed partition mount on an otherwise successful root.
+    pub fn has_non_budget_diagnostics(&self) -> bool {
+        self.diagnostics.iter().any(|d| !d.is_budget_notice())
+    }
+
+    // One notice per coordinate space. A builder may mount a subtree
+    // before its own root closes, so refresh the position on finish.
+    fn note_budget_exhaustion(&mut self) {
+        self.output_budget_exhausted = true;
+        let end = self.root().map_or(BitPos::from_byte(0), |r| r.span.end);
+        if let Some(notice) = self.diagnostics.iter_mut().find(|d| d.is_budget_notice()) {
+            notice.span = BitSpan::empty(end, BitOrder::Msb0);
+        } else {
+            self.diagnostics.push(SyntaxDiagnostic::budget_notice(end));
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_budget_diagnostic(&self) -> bool {
         self.diagnostics
             .iter()
-            .any(|d| d.message == BUDGET_EXHAUSTED_MESSAGE)
+            .any(SyntaxDiagnostic::is_budget_notice)
     }
 
     /// Total number of repeated table entries covered by unexpanded omitted ranges.
@@ -385,11 +481,12 @@ impl SyntaxTree {
         self.omitted_ranges().into_iter().map(omitted_len).sum()
     }
 
-    /// True for folded ranges, uninterpreted syntax or a limited inspection.
+    /// True for folded ranges, uninterpreted syntax, a failed child or limited output.
     #[inline]
     pub fn is_partial(&self) -> bool {
         self.output_budget_exhausted
             || self.nodes.iter().any(SyntaxNode::is_opaque)
+            || self.failed_child().is_some()
             || self.has_omitted_ranges()
     }
 
@@ -611,7 +708,11 @@ impl SyntaxTree {
                 newly_inserted_before += 1;
             }
         }
-        for mut diag in subtree.diagnostics {
+        for mut diag in subtree
+            .diagnostics
+            .into_iter()
+            .filter(|d| !d.is_budget_notice())
+        {
             diag.node_id = NodeId(diag.node_id.0 + id_shift);
             diag.span = diag.span.shifted_bytes(base_byte_offset);
             self.diagnostics.push(diag);
@@ -620,7 +721,10 @@ impl SyntaxTree {
             att.parent_node = NodeId(att.parent_node.0 + id_shift);
             self.attachments.push(att);
         }
-        self.output_budget_exhausted |= subtree.output_budget_exhausted;
+        if subtree.output_budget_exhausted {
+            self.note_budget_exhaustion();
+        }
+        self.omitted_child_failure |= subtree.omitted_child_failure;
         (Some(NodeId(id_shift)), newly_inserted_before)
     }
 

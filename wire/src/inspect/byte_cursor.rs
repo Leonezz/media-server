@@ -786,24 +786,38 @@ mod tests {
     fn length_binding_never_reuses_an_id_when_only_the_prefix_fits_the_node_budget() {
         // One root plus two nodes per complete empty record leaves room for one prefix.
         let count = SyntaxTree::MAX_NODES / 2;
-        let mut c = InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from(vec![0; count]));
-        for _ in 0..count {
-            c.length_prefixed(Packet::F.byte, LengthPrefix::U8, Packet::F.group, |child| {
-                assert!(!child.has_remaining());
-                Ok::<_, WireCodecError>(())
-            })
-            .unwrap();
+        for invalid in [false, true] {
+            let mut c =
+                InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from(vec![0; count]));
+            for i in 0..count {
+                let rejected = invalid && i == count - 1;
+                let result =
+                    c.length_prefixed(Packet::F.byte, LengthPrefix::U8, Packet::F.group, |child| {
+                        assert!(!child.has_remaining());
+                        if rejected {
+                            return Err(WireCodecError::InvalidData("invalid empty payload"));
+                        }
+                        Ok(())
+                    });
+                assert_eq!(result.is_err(), rejected);
+            }
+            // The outer record recovers. The last prefix has no visible
+            // payload, but a suppressed child failure must still be reported.
+            let (report, tail) = c.finish_prefix(Ok::<_, WireCodecError>(()));
+            assert!(report.parsed.is_ok());
+            assert!(tail.is_empty());
+            let tree = report.tree;
+            assert!(tree.output_budget_exhausted);
+            assert_eq!(
+                tree.coverage().failed_child,
+                invalid.then_some(crate::ChildFailure::Omitted)
+            );
+            assert_eq!(tree.length_bounds.len(), count - 1);
+            let last = tree.nodes.last().unwrap();
+            assert_eq!(last.span.byte_range(), count - 1..count);
+            assert_eq!(last.value, SyntaxValue::UInt(0));
+            assert!(tree.length_bound(last.id).is_none());
         }
-        let (report, tail) = c.finish_prefix(Ok::<_, WireCodecError>(()));
-        assert!(report.parsed.is_ok());
-        assert!(tail.is_empty());
-        let tree = report.tree;
-        assert!(tree.output_budget_exhausted);
-        assert_eq!(tree.length_bounds.len(), count - 1);
-        let last = tree.nodes.last().unwrap();
-        assert_eq!(last.span.byte_range(), count - 1..count);
-        assert_eq!(last.value, SyntaxValue::UInt(0));
-        assert!(tree.length_bound(last.id).is_none());
     }
 
     #[test]

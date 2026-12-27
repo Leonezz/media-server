@@ -1,4 +1,7 @@
+mod recovery;
+
 use super::*;
+use crate::decode::tests::MB10_STEREO;
 use crate::toc::OpusToc;
 
 // Locally encoded single-frame Opus packets (TOC included). NB10 and MB10
@@ -11,10 +14,6 @@ const NB10_FIRST: &[u8] = &[
 const NB10_SECOND: &[u8] = &[
     0x00, 0xb1, 0x4c, 0x42, 0x18, 0x90, 0x0b, 0xfd, 0x7c, 0x14, 0x01, 0xf1, 0x34, 0xaf, 0x47, 0x15,
     0x63, 0x49, 0x45, 0x29, 0x58, 0x3e,
-];
-const MB10_STEREO: &[u8] = &[
-    0x24, 0xa7, 0x8c, 0x58, 0x68, 0x2a, 0x85, 0xe1, 0xc5, 0xa6, 0x95, 0xe4, 0x8f, 0x9a, 0xb5, 0xfd,
-    0xc9, 0xcd, 0x68, 0x68, 0xbd, 0x06, 0xbe, 0xcb, 0x4e, 0xfb, 0x7b, 0x3d, 0x35,
 ];
 // Independent medium-band mono noise used to exercise channel switching.
 const MB10_MONO: &[u8] = &[
@@ -43,15 +42,26 @@ fn inspect(decoder: &mut SilkDecoder, input: &[u8], expected: u32) -> (Vec<f32>,
     let mut traced = RangeDecoder::new(&input[1..]);
     traced.trace();
     let mut plain = RangeDecoder::new(&input[1..]);
-    let (pcm, trace) = decoder
+    let SilkAudio {
+        pcm,
+        trace,
+        recovered,
+    } = decoder
         .clone()
-        .decode_to(&mut traced, toc.config, channels, channels, true)
+        .decode_to(
+            &mut traced,
+            toc.config,
+            channels,
+            channels,
+            FrameMode::Evidence,
+        )
         .unwrap();
-    let (audio, none) = decoder
-        .decode_to(&mut plain, toc.config, channels, channels, false)
+    let audio = decoder
+        .decode_to(&mut plain, toc.config, channels, channels, FrameMode::Pcm)
         .unwrap();
-    assert!(none.is_none());
-    assert_eq!(audio, pcm);
+    assert!(recovered.is_none() && audio.recovered.is_none());
+    assert!(audio.trace.is_none());
+    assert_eq!(audio.pcm, pcm);
     assert_eq!(
         pcm.len(),
         toc.frame_duration().samples_48k() as usize * channels
@@ -102,7 +112,13 @@ fn consecutive_gain_pitch_and_spectral_history() {
     assert_eq!(frame.bits_q3, 24..749);
     let mut invalid = RangeDecoder::new(&[0]);
     assert!(matches!(
-        decoder.decode_to(&mut invalid, OpusTocConfig::CeltNb10Ms, 1, 1, true),
+        decoder.decode_to(
+            &mut invalid,
+            OpusTocConfig::CeltNb10Ms,
+            1,
+            1,
+            FrameMode::Evidence
+        ),
         Err(DecodeError::Invalid(_))
     ));
     assert_eq!(invalid.symbols(), 0);
@@ -229,8 +245,8 @@ fn every_lp_layout_is_bounded_on_extreme_entropy_inputs() {
             let mut decoder = SilkDecoder::default();
             for bytes in [&[0u8; 2][..], &[255; 1275][..], &[0x55; 32][..]] {
                 let mut rd = RangeDecoder::new(bytes);
-                let (pcm, trace) = decoder
-                    .decode_to(&mut rd, config, channels, channels, true)
+                let SilkAudio { pcm, trace, .. } = decoder
+                    .decode_to(&mut rd, config, channels, channels, FrameMode::Evidence)
                     .unwrap();
                 assert!(pcm.iter().all(|sample| (-1.0..=1.0).contains(sample)));
                 assert_eq!(
@@ -440,9 +456,10 @@ fn channel_changes_drain_both_resamplers_before_duplicating_mono() {
         let toc = OpusToc::from_byte(packet[0]);
         let coded = usize::from(toc.channels().get());
         let mut rd = RangeDecoder::new(&packet[1..]);
-        let (pcm, _) = decoder
-            .decode_to(&mut rd, toc.config, coded, output, false)
-            .unwrap();
+        let pcm = decoder
+            .decode_to(&mut rd, toc.config, coded, output, FrameMode::Pcm)
+            .unwrap()
+            .pcm;
         assert_eq!(pcm.len(), 480 * output);
         pcm
     }
