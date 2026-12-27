@@ -5,7 +5,7 @@ use crate::{
     mpeg4_configuration::audio_specific_config::{AudioSpecificConfig, SpecificConfig},
     raw_data_block::{AacCoreConfigError, low_delay},
 };
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{ByteCursor, ByteReader, InspectReport, StructSchema, WireInspectWith};
 
 /// The configured grammar is independent of any previously decoded

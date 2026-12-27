@@ -1,7 +1,7 @@
 //! First octet of an ER AAC-LD or AAC-ELD raw_data_block(). The configured
 //! element order determines the grammar. No id_syn_ele or terminator is coded.
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith, WireSchema,
 };

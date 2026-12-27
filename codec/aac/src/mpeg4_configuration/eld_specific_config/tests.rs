@@ -1,6 +1,6 @@
 use super::*;
 use crate::mpeg4_configuration::audio_specific_config::{AudioSpecificConfig, SpecificConfig};
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, ValueStatus, WireDecode, WireInspect};
 
 // AudioToolbox aacf and aacg at 48 kHz. The latter encodes a 24-kHz mono
@@ -155,7 +155,7 @@ fn assert_coverage(tree: &wire_codec::SyntaxTree) {
 
 #[test]
 fn sbr_header_count_follows_coded_elements_and_writes_atomically() {
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
     use wire_codec::{BitWrite, ByteWriter, MsbBitWriter, WireEncode};
     for (layout, headers) in [
         (1, 1),
