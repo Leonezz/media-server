@@ -72,6 +72,17 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     if matches!(s.seq_profile_idc, Av2Profile::Reserved(_)) {
         return Err(DecodeError::Unsupported("reserved sequence profile"));
     }
+    // rav2d 0.4.4 omits restricted_prediction_switch and reads size
+    // inheritance and reference MV flags absent from these headers.
+    // It can return a picture of the right size with incorrect samples.
+    if matches!(
+        frame.header().obu_type,
+        Av2ObuType::Switch | Av2ObuType::RasFrame
+    ) {
+        return Err(DecodeError::Unsupported(
+            "switch and random access switch frames",
+        ));
+    }
     if frame.info().missing_reference_history() {
         return Err(DecodeError::MissingReference);
     }

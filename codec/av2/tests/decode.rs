@@ -79,6 +79,9 @@ fn decode_mode(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<Picture> {
 #[path = "decode/grain.rs"]
 mod grain;
 
+#[path = "decode/switch.rs"]
+mod switch;
+
 #[path = "decode/temporal.rs"]
 mod temporal;
 

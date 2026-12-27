@@ -503,7 +503,7 @@ fn invalid_grain_bindings_and_second_applications_are_rejected() {
     }
 }
 
-fn avm_output(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<u8> {
+pub(super) fn avm_output(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<u8> {
     use std::{
         io::Write,
         process::{Command, Stdio},
