@@ -22,7 +22,7 @@ pub struct DecodedEac3Frame {
 
 /// Speaker order for the independent part of an EC3SpecificBox entry.
 pub fn eac3_channel_layout(stream: &IndependentSubstream) -> Vec<Channel> {
-    ordered(stream.acmod(), stream.lfeon)
+    ordered(stream.acmod(), stream.lfeon, None)
 }
 
 impl DecodedEac3Frame {
@@ -84,16 +84,30 @@ impl WireDecodeWith<Pending<'_>> for DecodedPcm<Eac3Frame> {
 impl WireInspectWith<Pending<'_>> for DecodedPcm<Eac3Frame> {
     type Error = Ac3Error;
     const SCHEMA: &'static StructSchema = &Eac3Frame::SCHEMA;
-    fn decode_wire_with<C: ByteCursor>(
-        c: &mut C,
-        mut ctx: Pending<'_>,
-    ) -> Result<Self, Self::Error> {
-        // The exact record ends in CRC2. Use it as a repeatable noise seed.
-        let mut tail = [0; 2];
-        c.peek_tail(&mut tail);
-        let seed = u16::from_be_bytes(tail);
-        let f = Syntax::F;
-        let (frame, samples) = Eac3Frame::read_with(c, f.fill, |b, kind, id, bsi, size| {
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: Pending<'_>) -> Result<Self, Self::Error> {
+        decode_frame(c, ctx, FrameScope::Standalone)
+    }
+}
+
+pub(super) enum FrameScope {
+    Standalone,
+    Programme,
+}
+
+/// Both packet and standalone decoding share BSI, block syntax and the
+/// syncframe-local CRC seed. Only a packet establishes a parent programme.
+pub(super) fn decode_frame(
+    c: &mut impl ByteCursor,
+    mut ctx: Pending<'_>,
+    scope: FrameScope,
+) -> Result<DecodedPcm<Eac3Frame>, Ac3Error> {
+    // The exact record ends in CRC2. Use it as a repeatable noise seed.
+    let mut tail = [0; 2];
+    c.peek_tail(&mut tail);
+    let seed = u16::from_be_bytes(tail);
+    let f = Syntax::F;
+    let (frame, samples) = Eac3Frame::read_with(c, f.fill, |b, kind, id, bsi, size| {
+        if let FrameScope::Standalone = scope {
             match (kind, id) {
                 (Eac3StreamType::Dependent, _) => {
                     return Err(Ac3Error::UnsupportedEac3(Eac3Feature::DependentSubstream));
@@ -101,17 +115,18 @@ impl WireInspectWith<Pending<'_>> for DecodedPcm<Eac3Frame> {
                 (_, 0) => {}
                 _ => return Err(Ac3Error::UnsupportedEac3(Eac3Feature::AdditionalService)),
             }
-            let plan = b.scope(f.audfrm, |b| FramePlan::read(b, bsi, kind, size))?;
-            ctx.read_blocks(b, (size - 2) * 8, bsi.decoder_config(), seed, Some(plan))
-        })?;
-        frame.validate_crc()?;
-        let channels = ordered(frame.bsi().acmod(), frame.bsi().lfeon);
-        Ok(Self {
-            header: frame,
-            samples,
-            channels,
-        })
-    }
+        }
+        let plan = b.scope(f.audfrm, |b| FramePlan::read(b, bsi, kind, size))?;
+        ctx.read_blocks(b, (size - 2) * 8, bsi.decoder_config(), seed, Some(plan))
+    })?;
+    frame.validate_crc()?;
+    let bsi = frame.bsi();
+    let channels = ordered(bsi.acmod(), bsi.lfeon, bsi.chanmap);
+    Ok(DecodedPcm {
+        header: frame,
+        samples,
+        channels,
+    })
 }
 
 pub(super) fn unsupported_if_set(

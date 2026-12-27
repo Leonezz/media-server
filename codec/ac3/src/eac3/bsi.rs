@@ -198,6 +198,7 @@ impl EnhancedBitStreamInfo {
             bsid: self.bsid,
             acmod: self.acmod,
             lfeon: self.lfeon,
+            chanmap: self.chanmap,
         }
     }
 

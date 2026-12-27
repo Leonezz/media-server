@@ -164,7 +164,7 @@ impl Eac3Packet {
 
     pub(crate) fn read_with<C: ByteCursor>(
         c: &mut C,
-        mut read: impl FnMut(&mut C::Sub, bool) -> Result<Eac3Frame, Ac3Error>,
+        mut read: impl FnMut(&mut C::Sub, Option<super::FrameAddress>) -> Result<Eac3Frame, Ac3Error>,
     ) -> Result<Self, Ac3Error> {
         let f = Self::F;
         let mut packet = Self {
@@ -179,8 +179,8 @@ impl Eac3Packet {
             loop {
                 let index = packet.frames.len();
                 c.scope_indexed(f.frame, index as u32, |c| {
-                    let (len, primary) = Eac3Frame::window(c);
-                    let frame = c.sub_bytes(f.syncframe, len, |sub| read(sub, primary))?;
+                    let (len, address) = Eac3Frame::window(c, group.independent);
+                    let frame = c.sub_bytes(f.syncframe, len, |sub| read(sub, address))?;
                     group.push(&mut packet, frame)
                 })?;
                 if !c.has_remaining() {

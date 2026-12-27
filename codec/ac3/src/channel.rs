@@ -85,7 +85,10 @@ pub(crate) const fn channel_count(acmod: u8, lfeon: bool) -> u8 {
     BED[acmod as usize].len() as u8 + lfeon as u8
 }
 
-pub(crate) fn coded_order(acmod: u8, lfeon: bool) -> Vec<Channel> {
+pub(crate) fn coded_order(acmod: u8, lfeon: bool, custom: Option<Eac3ChannelMap>) -> Vec<Channel> {
+    if let Some(map) = custom {
+        return map.channels().collect();
+    }
     let mut channels = BED[acmod as usize].to_vec();
     if lfeon {
         channels.push(Channel::LowFrequency);

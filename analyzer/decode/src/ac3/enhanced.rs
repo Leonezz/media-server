@@ -4,38 +4,37 @@
 use std::sync::Arc;
 
 use analyzer_inputs::{MovieInventory, codecs::EAC3_ID};
-use codec_ac3::{Eac3Config, Eac3Packet};
+use codec_ac3::{Eac3Config, Eac3Packet, decode::Eac3FrameBlocks};
 use wire_codec::InspectOptions;
 
 use super::*;
 
 pub(super) fn decode(
-    decoder: &mut Decoder,
+    decoder: &mut Eac3Decoder,
     access: &Access<'_>,
     purpose: AudioPurpose,
 ) -> Result<DecodedAudioChunk, AudioIssue> {
     let bytes = access.bounded_bytes(Eac3Packet::MAX_BYTES)?;
+    let config = if let Some(description) = access.session.mp4_description(access.frame.id) {
+        let config = description.eac3_config().ok_or(AudioIssue::Configuration)?;
+        Some(config)
+    } else {
+        None
+    };
     let (packet, channels, samples, blocks) = match purpose {
         AudioPurpose::Pcm | AudioPurpose::Verify => {
-            let pcm = decoder.decode_eac3_primary_pcm(&bytes)?;
+            let pcm = decoder.decode_pcm(&bytes, config)?;
             (pcm.header, pcm.channels, pcm.samples, None)
         }
         AudioPurpose::Analysis => {
-            let output = decoder.decode_eac3_primary(&bytes)?;
+            let output = decoder.decode(&bytes, config)?;
             (
                 output.packet,
                 output.channels,
                 output.samples,
-                Some(output.blocks),
+                Some(output.frames),
             )
         }
-    };
-    let config = if let Some(description) = access.session.mp4_description(access.frame.id) {
-        let config = description.eac3_config().ok_or(AudioIssue::Configuration)?;
-        packet.validate_config(config)?;
-        Some(config)
-    } else {
-        None
     };
     let layout = speakers(&channels);
     let probe = blocks
@@ -54,7 +53,7 @@ pub(super) fn decode(
 fn probe(
     access: &Access<'_>,
     p: &Eac3Packet,
-    blocks: &[BlockInfo],
+    frames: &[Eac3FrameBlocks],
     config: Option<&Eac3Config>,
     layout: &ChannelLayout,
 ) -> Result<AudioProbe, AudioIssue> {
@@ -114,6 +113,16 @@ fn probe(
             format!("Complexity {index} · no object rendering"),
         ));
     }
+    let mut regions = Vec::new();
+    for source in frames {
+        regions.extend(block_regions(
+            access,
+            &source.blocks,
+            source.first_block,
+            bsi.acmod(),
+            layout,
+        )?);
+    }
     let mut sources = Vec::new();
     for (frame, bytes) in p.frames().iter().zip(p.frame_ranges()) {
         if frame.is_primary() {
@@ -124,7 +133,7 @@ fn probe(
         title: "E-AC-3",
         fields,
         sources,
-        regions: block_regions(access, blocks, bsi.acmod(), layout)?,
+        regions,
     })
 }
 
@@ -149,7 +158,9 @@ pub(crate) fn inspect_unit(
                 arithmetic_focus: focus,
                 ..InspectOptions::default()
             };
-            let report = decoder().inspect_eac3_primary_with_options(bytes, options);
+            let report = decoder()
+                .into_program(Eac3Selection::default())
+                .inspect_with_options(bytes, None, options);
             Ok((
                 report.tree,
                 report.parsed.err().map(|error| error.to_string()),

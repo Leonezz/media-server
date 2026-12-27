@@ -1,8 +1,14 @@
 use bytes::Bytes;
-use codec_ac3::{Ac3Error, Channel, Eac3Frame, decode::Decoder};
+use codec_ac3::{
+    Ac3Error, Channel, Eac3Config, Eac3Frame, Eac3ProgramId,
+    decode::{Decoder, Eac3Decoder, Eac3Selection},
+};
 use wire_codec::{BitWrite, SyntaxValue, WireDecode};
 
 use super::{ENHANCED, coverage, field};
+
+#[path = "eac3_program.rs"]
+mod program;
 
 #[test]
 fn syncframe_produces_real_samples_and_every_block_is_traceable() {
@@ -80,8 +86,18 @@ fn rejected_eac3_does_not_advance_overlap_or_change_channel_mode() {
 // No mantissas or dither. Each exponent triplet is the centered code 62.
 // This exercises the four frame lengths without a reference encoder.
 fn silent_frame(kind: u8, code: u8, snr: u64) -> Vec<u8> {
+    silent_stream(kind, 0, code, snr, None)
+}
+
+fn silent_stream(kind: u8, id: u8, code: u8, snr: u64, map: Option<u16>) -> Vec<u8> {
     let n = [1, 2, 3, 6][usize::from(code)];
-    super::metadata_frame(kind, 0, code, 1, |b| {
+    super::metadata_frame(kind, id, code, 1, |b| {
+        if kind == 1 {
+            b.write_bit(map.is_some());
+            if let Some(bits) = map {
+                b.write_bits(16, bits.into()).unwrap();
+            }
+        }
         b.write_bits(2, 0).unwrap(); // no mixing or production metadata
         if kind == 0 && n < 6 {
             b.write_bit(true);
@@ -285,28 +301,33 @@ fn decoding_primary_keeps_each_crc_seed_and_skips_additional_programmes() {
     let additional = super::metadata_frame(0, 1, 3, 1, |_| {});
     let input = Bytes::from([ENHANCED, &dependent, &additional].concat());
     let reference = Decoder::new().decode_eac3(ENHANCED).unwrap();
-    let mut decoder = Decoder::new();
-    let output = decoder.decode_eac3_primary(&input).unwrap();
-    let mut pcm_decoder = Decoder::new();
-    let pcm = pcm_decoder.decode_eac3_primary_pcm(&input).unwrap();
+    let mut decoder = Eac3Decoder::new(Eac3Selection::default());
+    let output = decoder.decode(&input, None).unwrap();
+    let mut pcm_decoder = Eac3Decoder::new(Eac3Selection::default());
+    let pcm = pcm_decoder.decode_pcm(&input, None).unwrap();
     assert_eq!(pcm.header, output.packet);
     assert_eq!(pcm.channels, output.channels);
     assert_eq!(pcm.samples, output.samples);
     let mut damaged = input.to_vec();
     *damaged.last_mut().unwrap() ^= 1;
     assert!(matches!(
-        pcm_decoder.decode_eac3_primary_pcm(&damaged),
+        pcm_decoder.decode_pcm(&damaged, None),
         Err(Ac3Error::Crc { .. })
     ));
     assert_eq!(
-        pcm_decoder.decode_eac3_primary(ENHANCED).unwrap(),
-        decoder.clone().decode_eac3_primary(ENHANCED).unwrap()
+        pcm_decoder.decode(ENHANCED, None).unwrap(),
+        decoder.clone().decode(ENHANCED, None).unwrap()
     );
     assert_eq!(output.samples, reference.samples);
     assert_eq!(output.channels, reference.channels);
-    assert_eq!(output.blocks, reference.blocks);
+    assert_eq!(output.frames.len(), 1);
+    assert_eq!(output.frames[0].blocks, reference.blocks);
     assert_eq!(output.packet.frames().len(), 3);
-    let r = Decoder::new().inspect_eac3_primary(input.clone());
+    let r = Eac3Decoder::new(Eac3Selection::default()).inspect_with_options(
+        input.clone(),
+        None,
+        Default::default(),
+    );
     assert_eq!(r.parsed.unwrap(), output);
     coverage(&r.tree, input.len());
     assert!(
@@ -327,25 +348,25 @@ fn decoding_primary_keeps_each_crc_seed_and_skips_additional_programmes() {
         SyntaxValue::UInt(1),
     );
 
-    let expected = decoder.clone().decode_eac3(ENHANCED).unwrap();
+    let expected = decoder.clone().decode(ENHANCED, None).unwrap();
     let mut bad = input.to_vec();
     *bad.last_mut().unwrap() ^= 1;
     assert!(matches!(
-        decoder.decode_eac3_primary(&bad),
+        decoder.decode(&bad, None),
         Err(Ac3Error::Crc { .. })
     ));
     assert!(
         decoder
-            .inspect_eac3_primary(Bytes::from(bad))
+            .inspect_with_options(Bytes::from(bad), None, Default::default())
             .parsed
             .is_err()
     );
     assert!(
         decoder
-            .decode_eac3_primary(&[ENHANCED, ENHANCED].concat())
+            .decode(&[ENHANCED, ENHANCED].concat(), None)
             .is_err()
     );
-    assert_eq!(decoder.decode_eac3(ENHANCED).unwrap(), expected);
+    assert_eq!(decoder.decode(ENHANCED, None).unwrap(), expected);
 }
 
 #[test]
@@ -353,31 +374,32 @@ fn decoding_multiple_short_syncframes_commits_only_the_complete_packet() {
     for (code, n) in [(0, 6), (1, 3), (2, 2), (3, 1)] {
         let single = silent_frame(0, code, 0);
         let input = Bytes::from(single.repeat(n));
-        let mut decoder = Decoder::new();
-        decoder.decode_eac3(ENHANCED).unwrap();
-        let mut per_frame = decoder.clone();
+        let mut decoder = Eac3Decoder::new(Eac3Selection::default());
+        decoder.decode(ENHANCED, None).unwrap();
+        let mut per_frame = Decoder::new();
+        per_frame.decode_eac3(ENHANCED).unwrap();
         let mut traced = decoder.clone();
         let expected: Vec<f32> = (0..n)
             .flat_map(|_| per_frame.decode_eac3(&single).unwrap().samples)
             .collect();
         let mut bad = input.to_vec();
         *bad.last_mut().unwrap() ^= 1;
-        assert!(decoder.decode_eac3_primary(&bad).is_err());
+        assert!(decoder.decode(&bad, None).is_err());
         assert!(
             decoder
-                .inspect_eac3_primary(Bytes::from(bad))
+                .inspect_with_options(Bytes::from(bad), None, Default::default())
                 .parsed
                 .is_err()
         );
-        let actual = decoder.decode_eac3_primary(&input).unwrap();
+        let actual = decoder.decode(&input, None).unwrap();
         assert_eq!(actual.samples, expected);
         assert_eq!(actual.samples.len(), 1536);
-        assert_eq!(actual.blocks.len(), 6);
+        assert_eq!(actual.frames.len(), n);
         assert_eq!(actual.packet.blocks(), 6);
-        let r = traced.inspect_eac3_primary(input.clone());
+        let r = traced.inspect_with_options(input.clone(), None, Default::default());
         assert_eq!(r.parsed.unwrap(), actual);
         coverage(&r.tree, input.len());
-        for (i, block) in actual.blocks.iter().enumerate() {
+        for (i, block) in actual.frames.iter().flat_map(|f| &f.blocks).enumerate() {
             let frame = i * n / 6;
             let local = i % (6 / n);
             let node = r
@@ -396,8 +418,8 @@ fn decoding_multiple_short_syncframes_commits_only_the_complete_packet() {
             );
         }
         assert_eq!(
-            decoder.decode_eac3(ENHANCED).unwrap(),
-            per_frame.decode_eac3(ENHANCED).unwrap()
+            decoder.decode(ENHANCED, None).unwrap().samples,
+            per_frame.decode_eac3(ENHANCED).unwrap().samples
         );
     }
 }

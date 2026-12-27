@@ -9,7 +9,7 @@ mod block;
 mod coupling;
 mod enhanced;
 mod plan;
-mod primary;
+mod program;
 mod spectrum;
 mod transform;
 
@@ -23,17 +23,17 @@ use wire_codec::{
 use self::{block::Blocks, plan::FramePlan};
 use crate::{Ac3Config, Ac3Error, Ac3Frame, BitStreamInfo, config::DecoderConfig};
 pub use enhanced::{DecodedEac3Frame, eac3_channel_layout};
-pub use primary::DecodedEac3Primary;
+pub use program::{DecodedEac3Packet, Eac3Decoder, Eac3FrameBlocks, Eac3Selection};
 
 use crate::{Channel, channel::coded_order};
 
 /// The output layout is knowable before PCM is available.
 pub fn channel_layout(config: Ac3Config) -> Vec<Channel> {
-    ordered(config.acmod(), config.lfeon())
+    ordered(config.acmod(), config.lfeon(), None)
 }
 
-fn ordered(acmod: u8, lfeon: bool) -> Vec<Channel> {
-    let mut channels = coded_order(acmod, lfeon);
+fn ordered(acmod: u8, lfeon: bool, custom: Option<crate::Eac3ChannelMap>) -> Vec<Channel> {
+    let mut channels = coded_order(acmod, lfeon, custom);
     channels.sort_unstable();
     channels
 }
