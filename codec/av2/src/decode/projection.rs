@@ -375,10 +375,10 @@ pub(super) fn check_backend_references(
     frame: &Av2CodedFrame,
 ) -> Result<(), DecodeError> {
     let seq = frame.config().syntax();
-    if seq.prefix.max_tlayer_id == 0 {
+    let info = frame.info();
+    if seq.prefix.max_tlayer_id == 0 && info.global_motion.is_none() {
         return Ok(());
     }
-    let info = frame.info();
     let hdr = raw
         .frame_hdr
         .as_ref()

@@ -486,7 +486,10 @@ impl Decoder {
             self.active = Some(Box::new(rav2d::Decoder::open(&settings)?));
             self.sequence = Some(frame.config().clone());
             let seq = frame.config().syntax();
-            if seq.prefix.max_tlayer_id > 0 && seq.sequence_inter_config.enable_global_motion {
+            // Coincident display hints also occur within T0 (e.g. a
+            // hidden key and its overlay). Track the producer even when
+            // the reference list is already native to the backend.
+            if seq.sequence_inter_config.enable_global_motion {
                 self.motion = Some(Box::default());
             }
         } else if !self

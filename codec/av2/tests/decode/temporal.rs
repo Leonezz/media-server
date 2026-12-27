@@ -322,15 +322,38 @@ fn verify_motion_coordinates(units: &[Av2TemporalUnit]) {
 
 #[test]
 fn coincident_reference_and_predictor_preserve_following_grain_controls() {
+    verify_coincident_motion(
+        &[
+            0x18, 0x04, 0x80, 0x0a, 0x04, 0x19, 0xbf, 0xdf, 0x03, 0xcc, 0x00, 0x00, 0x01, 0xdd,
+            0xdc, 0xd2, 0x13, 0x57, 0xe7, 0x7f, 0xea, 0x4d, 0xcc, 0xad, 0x28,
+        ],
+        1,
+    );
+}
+
+#[test]
+fn single_temporal_layer_also_infers_identity_and_the_default_predictor() {
+    // With max_tlayer_id = 0 the sequence omits the dependency table
+    // flag and neither frame needs a projected reference map. AVM 1.0.0
+    // produces identical visible samples in both output modes.
+    verify_coincident_motion(
+        &[
+            0x18, 0x04, 0x80, 0x0a, 0x00, 0x19, 0xbf, 0xdf, 0x07, 0x98, 0x00, 0x00, 0x03, 0xbb,
+            0xb9, 0xa4, 0x26, 0xaf, 0xce, 0xff, 0xd4, 0x9b, 0x99, 0x5a, 0x50,
+        ],
+        0,
+    );
+}
+
+fn verify_coincident_motion(sequence: &[u8; 25], last_layer: u8) {
     // AVM's hidden key and its overlay both have hint 0. The overlay
     // infers identity without an is_global bit and refreshes slot 1.
-    // T1 then uses that zero-distance model as its base for rotzoom.
+    // The next picture uses that zero-distance model as its base for rotzoom.
     let source = include_bytes!("../data/avm-overlay.ivf");
+    let header = 0x1c | last_layer;
     let raw = [
-        &[
-            0x01, 0x08, 0x18, 0x04, 0x80, 0x0a, 0x04, 0x19, 0xbf, 0xdf, 0x03, 0xcc, 0x00, 0x00,
-            0x01, 0xdd, 0xdc, 0xd2, 0x13, 0x57, 0xe7, 0x7f, 0xea, 0x4d, 0xcc, 0xad, 0x28,
-        ][..],
+        &[0x01, 0x08][..],
+        sequence,
         &source[71..333],
         &[
             0x0b, 0x5c, 0x20, 0xcb, 0xa0, 0x14, 0x7f, 0xd0, 1, 2, 1, 0x60,
@@ -339,7 +362,7 @@ fn coincident_reference_and_predictor_preserve_following_grain_controls() {
             0x0d, 0x1c, 0xf8, 0x01, 0x29, 0x09, 0, 0, 0x8f, 0x44, 0x8d, 0, 0x81, 0x54,
         ],
         &[
-            0x01, 0x08, 0x0d, 0x1d, 0xf8, 0x08, 0x93, 0x21, 0x20, 0, 0x11, 0x64, 0x04, 0, 0x81,
+            0x01, 0x08, 0x0d, header, 0xf8, 0x08, 0x93, 0x21, 0x20, 0, 0x11, 0x64, 0x04, 0, 0x81,
             0x54,
         ],
     ]
@@ -357,7 +380,14 @@ fn coincident_reference_and_predictor_preserve_following_grain_controls() {
         (overlay.fgm_id, overlay.grain_seed),
         (Some(5), Some(0x1234))
     );
-    let next = units[1].frames()[0].info();
+    let frame = &units[1].frames()[0];
+    assert_eq!(frame.header().tlayer_id(), last_layer);
+    assert_eq!(frame.config().syntax().prefix.max_tlayer_id, last_layer);
+    assert_eq!(
+        frame.config().sequence().encode_to_vec().unwrap(),
+        *sequence
+    );
+    let next = frame.info();
     let g = next.global_motion.as_ref().unwrap();
     assert_eq!(next.reference_slots(), Some(&[1][..]));
     assert_eq!((g.our_ref, g.their_ref), (0, Some(0)));
