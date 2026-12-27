@@ -1460,6 +1460,12 @@ and synthesized prefix. Only the device mixer can substitute these rows.
 Measurements, plots, evidence, verified intervals and exports still use the
 original spans. The plot owns cancellation and discards late completions.
 
+The separate codec API `PlayoutDecoder::decode_after_loss` requires both a
+confirmed packet duration and its immediate successor. It can recover a
+complete SILK redundant layer and identifies its carrier and each protected
+interval. The analyzer has no such transport loss signal. It never infers one
+from a timestamp jump or an empty frame and does not call this paired API.
+
 ### Export
 
 The [range form](gpui/src/layout/export_dialog.rs) shows the requested inclusive
