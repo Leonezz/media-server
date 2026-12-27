@@ -1,11 +1,11 @@
 //! Slice syntax following adaptation parameter selection (§§7.3.7, 7.3.9).
 use super::{
-    VvcConfig, VvcPictureHeader, VvcRefPicList, VvcSliceContext, VvcSliceType, config::allocation,
-    disabled, se_range,
+    VvcConfig, VvcPictureHeader, VvcRefPicList, VvcSequenceHeader, VvcSliceContext, VvcSliceType,
+    config::allocation, se_range, ue_max,
 };
 use crate::{
     VvcChromaFormat, VvcCodecError, VvcCodecResult,
-    params::{bounded_bits, bounded_ue, ue32},
+    params::{bounded_bits, bounded_ue},
     profile::zero,
 };
 use wire_codec::{BitCursor, WireSchema};
@@ -28,15 +28,77 @@ pub struct VvcReferenceSelection {
     pub poc_lsb_lt: Vec<u16>,
     /// Optional POC MSB cycle distances in long-term entry order.
     pub delta_poc_msb_cycle_lt: Vec<Option<u32>>,
+    // §7.4.10: resolved once while the previous list and PPS are in scope.
+    #[wire(skip)]
+    selected_sps_index: Option<u8>,
 }
 
 impl VvcReferenceSelection {
+    /// Resolve the selected candidate, including implicit index zero, a
+    /// copied SPS list and an L1 index inferred from L0. Use the sequence
+    /// bound to the same access unit.
+    pub fn selected<'a>(
+        &'a self,
+        sps: &'a VvcSequenceHeader,
+        list: usize,
+    ) -> Option<&'a VvcRefPicList> {
+        if list > 1 {
+            return None;
+        }
+        self.local.as_ref().or_else(|| {
+            let source = if sps.sps_rpl1_same_as_rpl0_flag {
+                0
+            } else {
+                list
+            };
+            sps.ref_pic_lists
+                .get(source)?
+                .get(usize::from(self.selected_sps_index?))
+        })
+    }
+
+    pub(super) fn retained_heap_bytes(lists: &Vec<Self>) -> usize {
+        allocation(lists)
+            + lists
+                .iter()
+                .map(|l| {
+                    allocation(&l.poc_lsb_lt)
+                        + allocation(&l.delta_poc_msb_cycle_lt)
+                        + l.local.as_ref().map_or(0, |r| allocation(&r.entries))
+                })
+                .sum::<usize>()
+    }
+
+    pub(super) fn pair(b: &mut impl BitCursor, config: &VvcConfig) -> VvcCodecResult<Vec<Self>> {
+        let mut lists = Vec::with_capacity(2);
+        let mut previous = None;
+        for i in 0..2 {
+            let selection = b.scope_indexed(Self::SCHEMA.root, i, |b| {
+                Self::decode(b, config, i as usize, previous)
+            })?;
+            previous = selection.selected_sps_index;
+            lists.push(selection);
+        }
+        Ok(lists)
+    }
+
+    pub(super) fn counts(lists: &[Self], sps: &VvcSequenceHeader) -> VvcCodecResult<[u8; 2]> {
+        let mut entries = [0; 2];
+        for (i, selection) in lists.iter().enumerate() {
+            let list = selection
+                .selected(sps, i)
+                .ok_or_else(|| VvcCodecError::picture("unavailable SPS reference list index"))?;
+            entries[i] = list.entries.len() as u8;
+        }
+        Ok(entries)
+    }
+
     fn decode(
         b: &mut impl BitCursor,
         config: &VvcConfig,
         list: usize,
         previous: Option<u8>,
-    ) -> VvcCodecResult<(Self, u8, Option<u8>)> {
+    ) -> VvcCodecResult<Self> {
         let s = config.sequence();
         let f = &Self::F;
         let candidates = &s.ref_pic_lists[if s.sps_rpl1_same_as_rpl0_flag {
@@ -97,24 +159,20 @@ impl VvcReferenceSelection {
                 }
                 let delta = b
                     .bit(f.delta_poc_msb_cycle_present_flag)?
-                    .then(|| ue32(b, f.delta_poc_msb_cycle_lt))
+                    .then(|| ue_max(b, f.delta_poc_msb_cycle_lt, 1 << (32 - poc_bits)))
                     .transpose()?;
                 delta_poc_msb_cycle_lt.push(delta);
                 Ok::<_, VvcCodecError>(())
             })?;
         }
-        let n = selected.entries.len() as u8;
-        Ok((
-            Self {
-                rpl_sps_flag,
-                rpl_idx,
-                local,
-                poc_lsb_lt,
-                delta_poc_msb_cycle_lt,
-            },
-            n,
-            index,
-        ))
+        Ok(Self {
+            rpl_sps_flag,
+            rpl_idx,
+            local,
+            poc_lsb_lt,
+            delta_poc_msb_cycle_lt,
+            selected_sps_index: index,
+        })
     }
 }
 
@@ -134,6 +192,11 @@ impl VvcReferenceSelection {
     syntax = "7.3.2.17",
     semantics = "7.4.3.17"
 )]
+#[wire_transient(
+    sh_slice_header_extension_length,
+    doc = "Number of reserved header extension bytes."
+)]
+#[wire_scope(extension, doc = "One reserved header extension byte.")]
 pub struct VvcSliceControls {
     #[wire(skip)]
     pub lists: Vec<VvcReferenceSelection>,
@@ -141,32 +204,59 @@ pub struct VvcSliceControls {
     pub sh_num_ref_idx_active_override_flag: Option<bool>,
     /// Explicit active counts minus one per reference list.
     pub sh_num_ref_idx_active_minus1: [Option<u8>; 2],
+    /// Effective reference counts from Eq. (139), including PPS defaults.
+    #[wire(skip)]
+    pub(super) active_counts: [u8; 2],
     /// Swap the CABAC initialization table.
     pub sh_cabac_init_flag: Option<bool>,
     /// Select the collocated picture from reference list zero.
     pub sh_collocated_from_l0_flag: Option<bool>,
     /// Active reference index for the collocated picture.
     pub sh_collocated_ref_idx: Option<u8>,
+    #[wire(skip)]
+    pub weights: Option<Box<super::VvcPredictionWeights>>,
     /// Initial slice luma QP delta.
-    pub sh_qp_delta: i32,
+    pub sh_qp_delta: Option<i32>,
     /// Slice Cb QP offset.
     pub sh_cb_qp_offset: Option<i32>,
     /// Slice Cr QP offset.
     pub sh_cr_qp_offset: Option<i32>,
     /// Slice joint CbCr QP offset.
     pub sh_joint_cbcr_qp_offset: Option<i32>,
+    /// Allow CU-level selection from the chroma QP offset list.
+    pub sh_cu_chroma_qp_offset_enabled_flag: Option<bool>,
     /// Use luma SAO.
     pub sh_sao_luma_used_flag: Option<bool>,
     /// Use chroma SAO.
     pub sh_sao_chroma_used_flag: Option<bool>,
     /// Override deblocking parameters in this slice.
     pub sh_deblocking_params_present_flag: Option<bool>,
+    /// Disable deblocking for this slice.
+    pub sh_deblocking_filter_disabled_flag: Option<bool>,
+    /// Luma beta offset divided by two.
+    pub sh_luma_beta_offset_div2: Option<i32>,
+    /// Luma tc offset divided by two.
+    pub sh_luma_tc_offset_div2: Option<i32>,
+    /// Cb beta offset divided by two.
+    pub sh_cb_beta_offset_div2: Option<i32>,
+    /// Cb tc offset divided by two.
+    pub sh_cb_tc_offset_div2: Option<i32>,
+    /// Cr beta offset divided by two.
+    pub sh_cr_beta_offset_div2: Option<i32>,
+    /// Cr tc offset divided by two.
+    pub sh_cr_tc_offset_div2: Option<i32>,
+    /// Reserved extension bytes when the PPS enables this syntax.
+    pub sh_slice_header_extension_data_byte: Option<Vec<u8>>,
     /// Use dependent quantization.
     pub sh_dep_quant_used_flag: Option<bool>,
     /// Hide coefficient sign data.
     pub sh_sign_data_hiding_used_flag: Option<bool>,
     /// Disable transform skip residual coding.
     pub sh_ts_residual_coding_disabled_flag: Option<bool>,
+    /// Rice parameter for transform skip coding minus one.
+    pub sh_ts_residual_coding_rice_idx_minus1: Option<u8>,
+    /// Reverse the last significant coefficient coding order.
+    pub sh_reverse_last_sig_coeff_flag: Option<bool>,
     /// Entry point offset bit length minus one.
     pub sh_entry_offset_len_minus1: Option<u8>,
     /// Coded subset byte lengths minus one.
@@ -175,17 +265,16 @@ pub struct VvcSliceControls {
 
 impl VvcSliceControls {
     pub(super) fn retained_heap_bytes(&self) -> usize {
-        allocation(&self.lists)
-            + allocation(&self.sh_entry_point_offset_minus1)
+        VvcReferenceSelection::retained_heap_bytes(&self.lists)
             + self
-                .lists
-                .iter()
-                .map(|l| {
-                    allocation(&l.poc_lsb_lt)
-                        + allocation(&l.delta_poc_msb_cycle_lt)
-                        + l.local.as_ref().map_or(0, |r| allocation(&r.entries))
-                })
-                .sum::<usize>()
+                .weights
+                .as_deref()
+                .map_or(0, super::VvcPredictionWeights::retained_heap_bytes)
+            + self
+                .sh_slice_header_extension_data_byte
+                .as_ref()
+                .map_or(0, allocation)
+            + allocation(&self.sh_entry_point_offset_minus1)
     }
 
     pub(super) fn decode(
@@ -200,20 +289,13 @@ impl VvcSliceControls {
         let s = ctx.config.sequence();
         let p = ctx.config.picture();
         let format = s.prefix.sample_format.expect("bound SPS");
-        let mut lists = Vec::new();
-        let mut entries = [0; 2];
-        if !ctx.kind.is_idr() || s.sps_idr_rpl_present_flag {
-            let mut previous = None;
-            for (list, count) in entries.iter_mut().enumerate() {
-                let (selection, n, index) =
-                    b.scope_indexed(VvcReferenceSelection::SCHEMA.root, list as u32, |b| {
-                        VvcReferenceSelection::decode(b, ctx.config, list, previous)
-                    })?;
-                *count = n;
-                previous = index;
-                lists.push(selection);
-            }
-        }
+        let in_ph = p.pps_rpl_info_in_ph_flag == Some(true);
+        let lists = if !in_ph && (!ctx.kind.is_idr() || s.sps_idr_rpl_present_flag) {
+            VvcReferenceSelection::pair(b, ctx.config)?
+        } else {
+            Vec::new()
+        };
+        let entries = VvcReferenceSelection::counts(if in_ph { &ph.lists } else { &lists }, s)?;
         let inter = slice_type != VvcSliceType::I;
         let bi = slice_type == VvcSliceType::B;
         let sh_num_ref_idx_active_override_flag = ((inter && entries[0] > 1)
@@ -243,25 +325,47 @@ impl VvcSliceControls {
             .then(|| b.bit(f.sh_cabac_init_flag))
             .transpose()?;
         let mvp = inter && ph.ph_temporal_mvp_enabled_flag == Some(true);
-        let sh_collocated_from_l0_flag = (mvp && bi)
+        let sh_collocated_from_l0_flag = (mvp && !in_ph && bi)
             .then(|| b.bit(f.sh_collocated_from_l0_flag))
             .transpose()?;
-        let n = active[usize::from(sh_collocated_from_l0_flag == Some(false))];
-        let sh_collocated_ref_idx = (mvp && n > 1)
+        let from_l1 =
+            bi && sh_collocated_from_l0_flag.or(ph.ph_collocated_from_l0_flag) == Some(false);
+        let n = active[usize::from(from_l1)];
+        if mvp && in_ph && ph.ph_collocated_ref_idx.unwrap_or(0) >= n {
+            return Err(VvcCodecError::picture(
+                "collocated reference is not active in the slice",
+            ));
+        }
+        let sh_collocated_ref_idx = (mvp && !in_ph && n > 1)
             .then(|| bounded_ue(b, f.sh_collocated_ref_idx, n - 1))
             .transpose()?;
-        if (slice_type == VvcSliceType::P && p.pps_weighted_pred_flag)
-            || (bi && p.pps_weighted_bipred_flag)
-        {
-            return Err(VvcCodecError::unsupported("slice prediction weight table"));
+        let weighted = (slice_type == VvcSliceType::P && p.pps_weighted_pred_flag)
+            || (bi && p.pps_weighted_bipred_flag);
+        let weights = (weighted && p.pps_wp_info_in_ph_flag != Some(true))
+            .then(|| {
+                b.scope(super::VvcPredictionWeights::SCHEMA.root, |b| {
+                    super::VvcPredictionWeights::decode(b, ctx.config, active)
+                })
+            })
+            .transpose()?;
+        if weighted {
+            weights
+                .as_deref()
+                .or(ph.weights.as_deref())
+                .ok_or_else(|| VvcCodecError::picture("missing prediction weight table"))?
+                .check_active(active)?;
         }
         let base = 26 + p.pps_init_qp_minus26;
-        let sh_qp_delta = se_range(
-            b,
-            f.sh_qp_delta,
-            -6 * i32::from(format.sps_bitdepth_minus8) - base,
-            63 - base,
-        )?;
+        let sh_qp_delta = (p.pps_qp_delta_info_in_ph_flag != Some(true))
+            .then(|| {
+                se_range(
+                    b,
+                    f.sh_qp_delta,
+                    -6 * i32::from(format.sps_bitdepth_minus8) - base,
+                    63 - base,
+                )
+            })
+            .transpose()?;
         let qp = p.pps_slice_chroma_qp_offsets_present_flag == Some(true);
         let mut offset = |field, init: Option<i32>| {
             let init = init.unwrap_or(0);
@@ -276,18 +380,45 @@ impl VvcSliceControls {
         let sh_joint_cbcr_qp_offset = (qp && s.sps_joint_cbcr_enabled_flag == Some(true))
             .then(|| offset(f.sh_joint_cbcr_qp_offset, p.pps_joint_cbcr_qp_offset_value))
             .transpose()?;
-        let sh_sao_luma_used_flag = s
-            .sps_sao_enabled_flag
-            .then(|| b.bit(f.sh_sao_luma_used_flag))
-            .transpose()?;
-        let sh_sao_chroma_used_flag = (s.sps_sao_enabled_flag
+        let sh_cu_chroma_qp_offset_enabled_flag = (p.pps_cu_chroma_qp_offset_list_enabled_flag
+            == Some(true))
+        .then(|| b.bit(f.sh_cu_chroma_qp_offset_enabled_flag))
+        .transpose()?;
+        let sao = s.sps_sao_enabled_flag && p.pps_sao_info_in_ph_flag != Some(true);
+        let sh_sao_luma_used_flag = sao.then(|| b.bit(f.sh_sao_luma_used_flag)).transpose()?;
+        let sh_sao_chroma_used_flag = (sao
             && s.prefix.sps_chroma_format_idc != VvcChromaFormat::Monochrome)
             .then(|| b.bit(f.sh_sao_chroma_used_flag))
             .transpose()?;
         let sh_deblocking_params_present_flag = (p.pps_deblocking_filter_override_enabled_flag
-            == Some(true))
-        .then(|| disabled(b, f.sh_deblocking_params_present_flag))
+            == Some(true)
+            && p.pps_dbf_info_in_ph_flag != Some(true))
+        .then(|| b.bit(f.sh_deblocking_params_present_flag))
         .transpose()?;
+        let (
+            sh_deblocking_filter_disabled_flag,
+            [
+                sh_luma_beta_offset_div2,
+                sh_luma_tc_offset_div2,
+                sh_cb_beta_offset_div2,
+                sh_cb_tc_offset_div2,
+                sh_cr_beta_offset_div2,
+                sh_cr_tc_offset_div2,
+            ],
+        ) = super::deblocking(
+            b,
+            p,
+            sh_deblocking_params_present_flag,
+            f.sh_deblocking_filter_disabled_flag,
+            [
+                f.sh_luma_beta_offset_div2,
+                f.sh_luma_tc_offset_div2,
+                f.sh_cb_beta_offset_div2,
+                f.sh_cb_tc_offset_div2,
+                f.sh_cr_beta_offset_div2,
+                f.sh_cr_tc_offset_div2,
+            ],
+        )?;
         let sh_dep_quant_used_flag = s
             .sps_dep_quant_enabled_flag
             .then(|| b.bit(f.sh_dep_quant_used_flag))
@@ -301,15 +432,29 @@ impl VvcSliceControls {
             && sh_sign_data_hiding_used_flag != Some(true))
         .then(|| b.bit(f.sh_ts_residual_coding_disabled_flag))
         .transpose()?;
-        let count = if !format.sps_entry_point_offsets_present_flag {
-            0
-        } else if format.sps_entropy_coding_sync_enabled_flag {
-            return Err(VvcCodecError::unsupported("wavefront entry points"));
-        } else if p.raster_scan() {
-            tiles_minus1
-        } else {
-            p.rectangular_tiles(address) - 1
-        };
+        let sh_ts_residual_coding_rice_idx_minus1 = (sh_ts_residual_coding_disabled_flag
+            != Some(true)
+            && s.range_extension
+                .is_some_and(|r| r.sps_ts_residual_coding_rice_present_in_sh_flag == Some(true)))
+        .then(|| b.u8_bits(f.sh_ts_residual_coding_rice_idx_minus1, 3))
+        .transpose()?;
+        let sh_reverse_last_sig_coeff_flag = s
+            .range_extension
+            .is_some_and(|r| r.sps_reverse_last_sig_coeff_enabled_flag)
+            .then(|| b.bit(f.sh_reverse_last_sig_coeff_flag))
+            .transpose()?;
+        let sh_slice_header_extension_data_byte = p
+            .pps_slice_header_extension_present_flag
+            .then(|| {
+                super::header_extension(
+                    b,
+                    f.sh_slice_header_extension_length,
+                    f.extension,
+                    f.sh_slice_header_extension_data_byte,
+                )
+            })
+            .transpose()?;
+        let count = p.entry_points(&s.prefix, address, tiles_minus1)?;
         let sh_entry_offset_len_minus1 = (count > 0)
             .then(|| bounded_ue(b, f.sh_entry_offset_len_minus1, 31))
             .transpose()?;
@@ -339,9 +484,11 @@ impl VvcSliceControls {
             lists,
             sh_num_ref_idx_active_override_flag,
             sh_num_ref_idx_active_minus1,
+            active_counts: active,
             sh_cabac_init_flag,
             sh_collocated_from_l0_flag,
             sh_collocated_ref_idx,
+            weights,
             sh_qp_delta,
             sh_cb_qp_offset,
             sh_cr_qp_offset,
@@ -349,9 +496,20 @@ impl VvcSliceControls {
             sh_sao_luma_used_flag,
             sh_sao_chroma_used_flag,
             sh_deblocking_params_present_flag,
+            sh_cu_chroma_qp_offset_enabled_flag,
+            sh_deblocking_filter_disabled_flag,
+            sh_luma_beta_offset_div2,
+            sh_luma_tc_offset_div2,
+            sh_cb_beta_offset_div2,
+            sh_cb_tc_offset_div2,
+            sh_cr_beta_offset_div2,
+            sh_cr_tc_offset_div2,
+            sh_slice_header_extension_data_byte,
             sh_dep_quant_used_flag,
             sh_sign_data_hiding_used_flag,
             sh_ts_residual_coding_disabled_flag,
+            sh_ts_residual_coding_rice_idx_minus1,
+            sh_reverse_last_sig_coeff_flag,
             sh_entry_offset_len_minus1,
             sh_entry_point_offset_minus1,
         };

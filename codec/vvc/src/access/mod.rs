@@ -10,19 +10,138 @@ pub use picture::{VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceTyp
 mod config;
 pub use config::VvcConfig;
 mod pps;
-pub use pps::{VvcPictureParameters, VvcPpsWindow, VvcTileGrid};
+pub use pps::{VvcPictureParameters, VvcPpsWindow, VvcRectangularSlice, VvcTileGrid};
 mod timing;
 pub use timing::{VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdSublayer, VvcTimingHrd};
 mod slice;
 pub use slice::{VvcReferenceSelection, VvcSliceControls};
 mod sequence;
 pub use sequence::{
-    VvcChromaQpTable, VvcDpbParameters, VvcRefPicList, VvcReference, VvcSequenceHeader,
-    VvcVideoParameters,
+    VvcChromaQpTable, VvcDpbParameters, VvcLadfInterval, VvcRefPicList, VvcReference,
+    VvcSequenceHeader, VvcSpsRangeExtension, VvcVideoParameters,
 };
+mod vui;
+pub use vui::VvcVuiParameters;
+mod weights;
+pub use weights::VvcPredictionWeights;
+mod subpicture;
+pub use subpicture::{VvcSubpicture, VvcSubpictureLayout};
 
 use crate::{VvcCodecError, VvcCodecResult};
-use wire_codec::{BitCursor, FieldSpec};
+use wire_codec::{BitCursor, FieldSpec, RbspByteCursor, ScopeSpec};
+
+/// Future extension bits precede rbsp_stop_one_bit, unlike the byte-counted
+/// extensions in a picture or slice header.
+fn extension_bits(b: &mut impl RbspByteCursor, field: FieldSpec) -> VvcCodecResult<u32> {
+    let n = b.rbsp_data_bits()?.unwrap_or(0);
+    if n > 0 {
+        b.bit_range(field, n)?;
+    }
+    Ok(n)
+}
+
+fn header_extension(
+    b: &mut impl BitCursor,
+    len: FieldSpec,
+    scope: ScopeSpec,
+    byte: FieldSpec,
+) -> VvcCodecResult<Vec<u8>> {
+    const MAX_EXTENSION_BYTES: u32 = 256;
+    let n = ue_max(b, len, MAX_EXTENSION_BYTES)?;
+    (0..n)
+        .map(|i| Ok(b.scope_indexed(scope, i, |b| b.u8_bits(byte, 8))?))
+        .collect()
+}
+
+fn extra_bits(
+    b: &mut impl BitCursor,
+    scope: ScopeSpec,
+    field: FieldSpec,
+    n: usize,
+) -> VvcCodecResult<Vec<bool>> {
+    (0..n)
+        .map(|i| Ok(b.scope_indexed(scope, i as u32, |b| b.bit(field))?))
+        .collect()
+}
+
+fn permitted(b: &mut impl BitCursor, flag: FieldSpec, enabled: bool) -> VvcCodecResult<bool> {
+    b.try_map_bit(flag, |set| {
+        if set && !enabled {
+            Err(VvcCodecError::invalid(flag, set))
+        } else {
+            Ok(set)
+        }
+    })
+}
+
+// §§7.3.2.8 and 7.3.7. A signalled override re-enables filtering when the
+// PPS disables it, in which case there is no additional disabled flag.
+fn deblocking(
+    b: &mut impl BitCursor,
+    p: &VvcPictureParameters,
+    present: Option<bool>,
+    disabled: FieldSpec,
+    offsets: [FieldSpec; 6],
+) -> VvcCodecResult<(Option<bool>, [Option<i32>; 6])> {
+    let mut values = [None; 6];
+    if present != Some(true) {
+        return Ok((None, values));
+    }
+    let flag = (p.pps_deblocking_filter_disabled_flag != Some(true))
+        .then(|| b.bit(disabled))
+        .transpose()?;
+    if flag != Some(true) {
+        let n = if p.pps_chroma_tool_offsets_present_flag {
+            6
+        } else {
+            2
+        };
+        for (value, field) in values.iter_mut().zip(offsets).take(n) {
+            *value = Some(se_range(b, field, -12, 12)?);
+        }
+    }
+    Ok((flag, values))
+}
+
+/// §§7.4.3.4, 7.4.3.8. Positions need not be ordered. Every pair on an axis
+/// must be at least one CTU apart, even when positions came from the SPS.
+fn virtual_axis(
+    b: &mut impl BitCursor,
+    count: FieldSpec,
+    scope: wire_codec::ScopeSpec,
+    position: FieldSpec,
+    samples: u32,
+    ctu_log2: u8,
+    require_one: bool,
+) -> VvcCodecResult<Vec<u32>> {
+    const UNIT: u32 = 8;
+    const MAX_BOUNDARIES: u64 = 3;
+    let n = b.try_map_ue(count, |n| {
+        if n > MAX_BOUNDARIES || (samples <= UNIT && n != 0) || (require_one && n == 0) {
+            Err(VvcCodecError::invalid(count, n))
+        } else {
+            Ok(n as u32)
+        }
+    })?;
+    let mut positions = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let raw = b.scope_indexed(scope, i, |b| {
+            b.try_map_ue(position, |v| {
+                if v > u64::from(samples.div_ceil(UNIT) - 2)
+                    || positions
+                        .iter()
+                        .any(|&p| (v as u32).abs_diff(p) < (1 << ctu_log2) / UNIT)
+                {
+                    Err(VvcCodecError::invalid(position, v))
+                } else {
+                    Ok(v as u32)
+                }
+            })
+        })?;
+        positions.push(raw);
+    }
+    Ok(positions)
+}
 
 fn disabled(b: &mut impl BitCursor, field: FieldSpec) -> VvcCodecResult<bool> {
     b.try_map_bit(field, |set| {

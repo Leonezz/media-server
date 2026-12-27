@@ -10,6 +10,9 @@ use wire_codec::{
 
 const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
 
+mod headers;
+mod sequence;
+
 fn vtm() -> Vec<VvcNalUnit> {
     VvcAnnexB::decode_exact(Bytes::from_static(VTM))
         .unwrap()
@@ -27,6 +30,34 @@ fn edited(n: &VvcNalUnit, f: impl FnOnce(&mut [u8])) -> VvcNalUnit {
 
 fn nal(kind: VvcNaluType, payload: &'static [u8]) -> VvcNalUnit {
     VvcNalUnit::try_new(VvcNaluHeader::new(kind), Bytes::from_static(payload)).unwrap()
+}
+
+#[test]
+fn parameter_snapshot_defers_activation_and_keeps_real_aud_at_the_start() {
+    let nals = vtm();
+    let mut reader = VvcAccessUnitAssembler::try_with_parameter_sets(&nals[1..5]).unwrap();
+    assert!(reader.finish().unwrap().is_none());
+    for i in [0, 5, 6] {
+        assert!(reader.push(nals[i].clone(), i).unwrap().is_none());
+    }
+    let idr = reader.finish().unwrap().unwrap();
+    assert!(idr.is_random_access());
+    assert_eq!(
+        idr.units().iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+        [0, 5, 6]
+    );
+    assert_eq!(idr.config().pps(), &nals[2]);
+    assert_eq!(idr.units()[0].0.header().nal_unit_type, VvcNaluType::AudNut);
+    assert!(VvcAccessUnitAssembler::<()>::try_with_parameter_sets(&nals[..5]).is_err());
+    assert!(VvcAccessUnitAssembler::<()>::try_with_parameter_sets(&nals[1..6]).is_err());
+    let prior = edited(&nals[2], |payload| payload[5] ^= 0x08);
+    assert!(VvcAccessUnitAssembler::<()>::try_with_parameter_sets([&prior, &nals[2]]).is_err());
+    // An incomplete old snapshot can be superseded before activation.
+    let mut reader = VvcAccessUnitAssembler::try_with_parameter_sets([&prior]).unwrap();
+    for n in &nals[..7] {
+        reader.push(n.clone(), ()).unwrap();
+    }
+    assert_eq!(reader.finish().unwrap().unwrap().config(), idr.config());
 }
 
 #[test]
@@ -97,7 +128,7 @@ fn vtm_access_units_keep_original_nal_ranges_and_commit_only_complete_pictures()
     assert!(pictures[0].retained_heap_bytes() > config.retained_heap_bytes() + VTM.len());
     assert_eq!(pictures[0].slices()[0].sh_alf_aps_id_luma, [7]);
     assert_eq!(pictures[0].picture_header().ph_lmcs_aps_id, Some(0));
-    assert_eq!(pictures[0].slices()[0].controls.sh_qp_delta, -6);
+    assert_eq!(pictures[0].slices()[0].controls.sh_qp_delta, Some(-6));
     assert_eq!(pictures[1].slices()[0].controls.lists[0].rpl_idx, Some(8));
     assert_eq!(pictures[2].slices()[0].controls.lists[0].rpl_idx, Some(9));
     assert_eq!(
@@ -143,10 +174,7 @@ fn contextual_inspection_has_the_same_values_and_physical_spans_as_production() 
             .collect::<Vec<_>>(),
         [25, 25]
     );
-    let pps = VvcPictureParameters::inspect_bytes_with(
-        cfg.pps().payload().clone(),
-        &cfg.sequence().prefix,
-    );
+    let pps = VvcPictureParameters::inspect_bytes_with(cfg.pps().payload().clone(), cfg.sequence());
     assert_eq!(pps.parsed.as_ref().unwrap(), cfg.picture());
     assert_coverage(&pps.tree, cfg.pps().payload().len());
     for n in cfg.aps() {
@@ -541,7 +569,10 @@ fn malformed_or_unsupported_configuration_cannot_activate() {
     let mixed = edited(pps, |bytes| bytes[1] |= 0x20);
     assert!(matches!(
         VvcConfig::try_new(None, sps.clone(), mixed),
-        Err(VvcCodecError::Unsupported { .. })
+        Err(VvcCodecError::InvalidField {
+            field: "pps_mixed_nalu_types_in_pic_flag",
+            value: 1,
+        })
     ));
     let other_layer = VvcNaluHeader {
         nuh_layer_id: VvcLayerId::try_from(1).unwrap(),
@@ -968,10 +999,8 @@ fn pps_crop_uses_the_actual_picture_size_and_chroma_units() {
     );
     let config = VvcConfig::try_new(None, sps.clone(), cropped.clone()).unwrap();
     assert_eq!((config.width(), config.height()), (62, 62));
-    let report = VvcPictureParameters::inspect_bytes_with(
-        cropped.payload().clone(),
-        &config.sequence().prefix,
-    );
+    let report =
+        VvcPictureParameters::inspect_bytes_with(cropped.payload().clone(), config.sequence());
     assert_eq!(&report.parsed.unwrap(), config.picture());
     assert_coverage(&report.tree, cropped.payload().len());
     assert!(VvcConfig::try_new(None, original.clone(), cropped).is_err());

@@ -1,6 +1,8 @@
 //! Single-layer SPS syntax needed to locate the picture and slice headers.
 //! The cursor here starts at the first EBSP byte (after the NAL header).
-use super::{VvcTimingHrd, disabled, se_range, ue_max};
+use super::{
+    VvcSubpictureLayout, VvcTimingHrd, VvcVuiParameters, disabled, se_range, ue_max, virtual_axis,
+};
 use crate::{
     VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcSpsPrefix,
     params::{bounded_ue, ue32},
@@ -8,7 +10,7 @@ use crate::{
     syntax::trailing_bits,
 };
 use wire_codec::{
-    BitCursor, BitRead, ByteCursor, RbspBitCursor, StructSchema, WireInspect, WireSchema,
+    BitCursor, BitRead, ByteCursor, RbspByteCursor, StructSchema, WireInspect, WireSchema,
 };
 
 const MAX_DPB_PICTURES: u8 = 16; // §A.4.2, Eq. (1595)
@@ -16,6 +18,15 @@ const MAX_RPL_ENTRIES: u8 = MAX_DPB_PICTURES + 13; // §7.4.11
 const MAX_RPL_COUNT: u8 = 64;
 const MAX_VUI_BYTES: u32 = 1024;
 const MAX_ABS_DELTA_POC_ST: u32 = (1 << 15) - 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "ladf_interval", spec = media_standards::H266_V4, syntax = "7.3.2.4", semantics = "7.4.3.4")]
+pub struct VvcLadfInterval {
+    /// Luma-adaptive deblocking QP offset above this threshold.
+    pub sps_ladf_qp_offset: i32,
+    /// Increase from the previous interval's lower bound minus one.
+    pub sps_ladf_delta_threshold_minus1: u32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "dpb_parameters", spec = media_standards::H266_V4, syntax = "7.3.4", semantics = "7.4.5")]
@@ -79,10 +90,25 @@ impl VvcChromaQpTable {
         let count = ue_max(b, f.sps_num_points_in_qp_table_minus1, (36 - start) as u32)?;
         let mut x = Vec::new();
         let mut y = Vec::new();
+        // Each pivot in both axes must stay in [-QpBdOffset, 63].
+        // Subsequent increments are non-negative, so only the remaining
+        // upper range needs accounting.
+        let mut room_in = (63 - 26 - start) as u32;
+        let mut room_out = room_in;
         for i in 0..=count {
             b.scope_indexed(f.point, i, |b| {
-                x.push(ue32(b, f.sps_delta_qp_in_val_minus1)?);
-                y.push(ue32(b, f.sps_delta_qp_diff_val)?);
+                let dx = ue_max(b, f.sps_delta_qp_in_val_minus1, room_in - 1 - (count - i))?;
+                let diff = b.try_map_ue(f.sps_delta_qp_diff_val, |v| {
+                    if (v ^ u64::from(dx)) > u64::from(room_out) {
+                        Err(VvcCodecError::invalid(f.sps_delta_qp_diff_val, v))
+                    } else {
+                        Ok(v as u32)
+                    }
+                })?;
+                x.push(dx);
+                y.push(diff);
+                room_in -= dx + 1;
+                room_out -= dx ^ diff;
                 Ok::<_, VvcCodecError>(())
             })?;
         }
@@ -165,6 +191,38 @@ impl VvcRefPicList {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "sps_range_extension", spec = media_standards::H266_V4, syntax = "7.3.2.22", semantics = "7.4.3.22")]
+pub struct VvcSpsRangeExtension {
+    /// Extend coefficient dynamic range.
+    pub sps_extended_precision_flag: bool,
+    /// Signal the transform-skip Rice parameter in each eligible slice.
+    pub sps_ts_residual_coding_rice_present_in_sh_flag: Option<bool>,
+    /// Extended Rice coding for regular residuals.
+    pub sps_rrc_rice_extension_flag: bool,
+    /// Carry Rice adaptation statistics between transform units.
+    pub sps_persistent_rice_adaptation_enabled_flag: bool,
+    /// Signal reverse last significant coefficient coding per slice.
+    pub sps_reverse_last_sig_coeff_enabled_flag: bool,
+}
+
+impl VvcSpsRangeExtension {
+    fn decode(b: &mut impl BitCursor, transform_skip: bool) -> VvcCodecResult<Self> {
+        let f = &Self::F;
+        Ok(Self {
+            sps_extended_precision_flag: b.bit(f.sps_extended_precision_flag)?,
+            sps_ts_residual_coding_rice_present_in_sh_flag: transform_skip
+                .then(|| b.bit(f.sps_ts_residual_coding_rice_present_in_sh_flag))
+                .transpose()?,
+            sps_rrc_rice_extension_flag: b.bit(f.sps_rrc_rice_extension_flag)?,
+            sps_persistent_rice_adaptation_enabled_flag: b
+                .bit(f.sps_persistent_rice_adaptation_enabled_flag)?,
+            sps_reverse_last_sig_coeff_enabled_flag: b
+                .bit(f.sps_reverse_last_sig_coeff_enabled_flag)?,
+        })
+    }
+}
+
 /// Complete SPS header for the supported single-layer subset. Each field
 /// follows the wire order in §7.3.2.4. Explicitly unsupported tools stop
 /// parsing before any dependent field is consumed.
@@ -183,16 +241,57 @@ impl VvcRefPicList {
 )]
 #[wire_transient(sps_vui_parameters_present_flag, doc = "A VUI payload follows.")]
 #[wire_transient(sps_vui_alignment_zero_bit, doc = "Zero padding to byte alignment.")]
-#[wire_opaque(vui_payload, doc = "H.274 VUI payload in its declared byte range.")]
+#[wire_scope(
+    vui_payload,
+    doc = "H.274 parameters and payload alignment.",
+    syntax = "7.3.2.21",
+    semantics = "7.4.3.21"
+)]
+#[wire_transient(
+    sps_ladf_enabled_flag,
+    doc = "The luma-adaptive deblocking intervals follow."
+)]
+#[wire_transient(
+    sps_num_ladf_intervals_minus2,
+    doc = "Number of intensity intervals minus two."
+)]
+#[wire_transient(
+    sps_virtual_boundaries_present_flag,
+    doc = "Virtual boundaries are specified in the SPS."
+)]
+#[wire_transient(sps_num_ver_virtual_boundaries, doc = "Count of vertical boundaries.")]
+#[wire_transient(
+    sps_num_hor_virtual_boundaries,
+    doc = "Count of horizontal boundaries."
+)]
+#[wire_scope(vertical_boundary, doc = "Vertical virtual boundary.")]
+#[wire_scope(horizontal_boundary, doc = "Horizontal virtual boundary.")]
+#[wire_scope(extra_ph, doc = "One extra picture-header bit presence indicator.")]
+#[wire_scope(extra_sh, doc = "One extra slice-header bit presence indicator.")]
+#[wire_transient(
+    sps_num_extra_ph_bytes,
+    doc = "Byte count of picture-header extra bit indicators."
+)]
+#[wire_transient(
+    sps_num_extra_sh_bytes,
+    doc = "Byte count of slice-header extra bit indicators."
+)]
+#[wire_transient(
+    sps_range_extension_flag,
+    doc = "High bit-depth range extension follows."
+)]
+#[wire_opaque(sps_extension_data_flag, doc = "Reserved SPS extension data bits.")]
 pub struct VvcSequenceHeader {
     #[wire(skip)]
     pub prefix: VvcSpsPrefix,
+    #[wire(skip)]
+    pub subpictures: Option<VvcSubpictureLayout>,
     /// Number of bits in the POC MSB cycle minus one.
     pub sps_poc_msb_cycle_len_minus1: Option<u8>,
-    /// Number of extra picture-header presence bytes, zero in V4.
-    pub sps_num_extra_ph_bytes: u8,
-    /// Number of extra slice-header presence bytes, zero in V4.
-    pub sps_num_extra_sh_bytes: u8,
+    /// Presence indicators for additional picture-header bits.
+    pub sps_extra_ph_bit_present_flag: Vec<bool>,
+    /// Presence indicators for additional slice-header bits.
+    pub sps_extra_sh_bit_present_flag: Vec<bool>,
     /// DPB parameters are present for every sublayer.
     pub sps_sublayer_dpb_params_flag: Option<bool>,
     #[wire(skip)]
@@ -344,8 +443,10 @@ pub struct VvcSequenceHeader {
     pub sps_ibc_enabled_flag: bool,
     /// Six minus maximum intra block copy merge candidates.
     pub sps_six_minus_max_num_ibc_merge_cand: Option<u8>,
-    /// Enable luma-adaptive deblocking.
-    pub sps_ladf_enabled_flag: bool,
+    /// Deblocking QP offset in the lowest luma interval, if LADF is enabled.
+    pub sps_ladf_lowest_interval_qp_offset: Option<i32>,
+    #[wire(skip)]
+    pub ladf_intervals: Vec<VvcLadfInterval>,
     /// Allow explicit scaling list APS references.
     pub sps_explicit_scaling_list_enabled_flag: bool,
     /// Disable scaling for low-frequency non-separable transforms.
@@ -360,6 +461,10 @@ pub struct VvcSequenceHeader {
     pub sps_sign_data_hiding_enabled_flag: bool,
     /// Enable virtual boundaries.
     pub sps_virtual_boundaries_enabled_flag: bool,
+    /// Vertical boundary coordinates in units of eight luma samples minus one.
+    pub sps_virtual_boundary_pos_x_minus1: Vec<u32>,
+    /// Horizontal boundary coordinates in units of eight luma samples minus one.
+    pub sps_virtual_boundary_pos_y_minus1: Vec<u32>,
     /// Explicit SPS timing and HRD schedules for the single-layer OLS.
     #[wire(skip)]
     pub timing_hrd: Option<VvcTimingHrd>,
@@ -367,17 +472,42 @@ pub struct VvcSequenceHeader {
     pub sps_field_seq_flag: bool,
     /// Declared H.274 VUI payload byte count minus one.
     pub sps_vui_payload_size_minus1: Option<u32>,
+    #[wire(skip)]
+    pub vui: Option<VvcVuiParameters>,
     /// SPS extensions are present.
     pub sps_extension_flag: bool,
+    /// Reserved extension selector bits.
+    pub sps_extension_7bits: Option<u8>,
+    #[wire(skip)]
+    pub range_extension: Option<VvcSpsRangeExtension>,
+    #[wire(skip)]
+    pub extension_data_bits: u32,
 }
 
 impl VvcSequenceHeader {
-    fn decode(b: &mut impl RbspBitCursor) -> VvcCodecResult<Self> {
+    pub fn virtual_boundaries_present(&self) -> bool {
+        !self.sps_virtual_boundary_pos_x_minus1.is_empty()
+            || !self.sps_virtual_boundary_pos_y_minus1.is_empty()
+    }
+
+    fn decode(b: &mut impl RbspByteCursor) -> VvcCodecResult<Self> {
         let f = &Self::F;
-        let prefix = b.scope(VvcSpsPrefix::SCHEMA.root, VvcSpsPrefix::decode)?;
+        let mut prefix = b.scope(VvcSpsPrefix::SCHEMA.root, VvcSpsPrefix::decode)?;
+        let subpictures = if prefix.sample_format.is_none() {
+            let grid = b.scope(VvcSubpictureLayout::SCHEMA.root, |b| {
+                VvcSubpictureLayout::decode(b, &prefix)
+            })?;
+            prefix.sample_format = Some(b.scope(
+                crate::VvcSampleFormat::SCHEMA.root,
+                crate::VvcSampleFormat::decode,
+            )?);
+            Some(grid)
+        } else {
+            None
+        };
         let format = prefix
             .sample_format
-            .ok_or_else(|| VvcCodecError::unsupported("subpictures"))?;
+            .expect("SPS sample format just decoded");
         let chroma = prefix.sps_chroma_format_idc != VvcChromaFormat::Monochrome;
         if prefix.profile_tier_level.is_none() {
             return Err(VvcCodecError::picture(
@@ -394,8 +524,20 @@ impl VvcSequenceHeader {
                 )
             })
             .transpose()?;
-        let sps_num_extra_ph_bytes = no_extra_headers(b, f.sps_num_extra_ph_bytes)?;
-        let sps_num_extra_sh_bytes = no_extra_headers(b, f.sps_num_extra_sh_bytes)?;
+        let extra_ph = crate::params::bounded_bits(b, f.sps_num_extra_ph_bytes, 2, 2)?;
+        let sps_extra_ph_bit_present_flag = super::extra_bits(
+            b,
+            f.extra_ph,
+            f.sps_extra_ph_bit_present_flag,
+            usize::from(extra_ph) * 8,
+        )?;
+        let extra_sh = crate::params::bounded_bits(b, f.sps_num_extra_sh_bytes, 2, 2)?;
+        let sps_extra_sh_bit_present_flag = super::extra_bits(
+            b,
+            f.extra_sh,
+            f.sps_extra_sh_bit_present_flag,
+            usize::from(extra_sh) * 8,
+        )?;
         let sps_sublayer_dpb_params_flag = (prefix.sps_max_sublayers_minus1 > 0)
             .then(|| b.bit(f.sps_sublayer_dpb_params_flag))
             .transpose()?;
@@ -414,6 +556,18 @@ impl VvcSequenceHeader {
         // the minimum quadtree size of the corresponding tree.
         let ctu_log2 = u32::from(prefix.sps_log2_ctu_size_minus5) + 5;
         let min_cb_log2 = u32::from(sps_log2_min_luma_coding_block_size_minus2) + 2;
+        if !prefix
+            .sps_pic_width_max_in_luma_samples
+            .is_multiple_of(1 << min_cb_log2)
+            || !prefix
+                .sps_pic_height_max_in_luma_samples
+                .is_multiple_of(1 << min_cb_log2)
+        {
+            return Err(b.field_error(
+                f.sps_log2_min_luma_coding_block_size_minus2,
+                VvcCodecError::picture("SPS dimensions are not multiples of MinCbSizeY"),
+            ));
+        }
         let max_qt_diff = ctu_log2.min(6) - min_cb_log2;
         let max_mtt_depth = 2 * (ctu_log2 - min_cb_log2);
         let sps_partition_constraints_override_enabled_flag =
@@ -449,7 +603,14 @@ impl VvcSequenceHeader {
                 })
                 .transpose()?;
         let sps_qtbtt_dual_tree_intra_flag = chroma
-            .then(|| b.bit(f.sps_qtbtt_dual_tree_intra_flag))
+            .then(|| {
+                super::permitted(
+                    b,
+                    f.sps_qtbtt_dual_tree_intra_flag,
+                    sps_log2_diff_max_bt_min_qt_intra_slice_luma.unwrap_or(0)
+                        <= max_qt_diff - sps_log2_diff_min_qt_min_cb_intra_slice_luma,
+                )
+            })
             .transpose()?;
         let sps_log2_diff_min_qt_min_cb_intra_slice_chroma = (sps_qtbtt_dual_tree_intra_flag
             == Some(true))
@@ -592,7 +753,17 @@ impl VvcSequenceHeader {
             lists
         };
 
-        let sps_ref_wraparound_enabled_flag = b.bit(f.sps_ref_wraparound_enabled_flag)?;
+        let width_in_ctus = prefix
+            .sps_pic_width_max_in_luma_samples
+            .div_ceil(1 << ctu_log2);
+        let wrap_allowed = subpictures.as_ref().is_none_or(|layout| {
+            layout.regions.iter().all(|region| {
+                region.sps_subpic_treated_as_pic_flag == Some(false)
+                    || region.sps_subpic_width_minus1 + 1 == width_in_ctus
+            })
+        });
+        let sps_ref_wraparound_enabled_flag =
+            super::permitted(b, f.sps_ref_wraparound_enabled_flag, wrap_allowed)?;
         let sps_temporal_mvp_enabled_flag = b.bit(f.sps_temporal_mvp_enabled_flag)?;
         let sps_sbtmvp_enabled_flag = sps_temporal_mvp_enabled_flag
             .then(|| b.bit(f.sps_sbtmvp_enabled_flag))
@@ -666,13 +837,38 @@ impl VvcSequenceHeader {
         .then(|| b.bit(f.sps_act_enabled_flag))
         .transpose()?;
         let sps_min_qp_prime_ts = (sps_transform_skip_enabled_flag || sps_palette_enabled_flag)
-            .then(|| ue32(b, f.sps_min_qp_prime_ts))
+            .then(|| ue_max(b, f.sps_min_qp_prime_ts, 8))
             .transpose()?;
         let sps_ibc_enabled_flag = b.bit(f.sps_ibc_enabled_flag)?;
         let sps_six_minus_max_num_ibc_merge_cand = sps_ibc_enabled_flag
             .then(|| bounded_ue(b, f.sps_six_minus_max_num_ibc_merge_cand, 5))
             .transpose()?;
-        let sps_ladf_enabled_flag = disabled(b, f.sps_ladf_enabled_flag)?;
+        let mut ladf_intervals = Vec::new();
+        let sps_ladf_lowest_interval_qp_offset = if b.bit(f.sps_ladf_enabled_flag)? {
+            let count_minus2 = b.u8_bits(f.sps_num_ladf_intervals_minus2, 2)?;
+            let lowest = se_range(b, f.sps_ladf_lowest_interval_qp_offset, -63, 63)?;
+            let max_delta = (1 << (8 + format.sps_bitdepth_minus8)) - 3;
+            for i in 0..=count_minus2 {
+                ladf_intervals.push(b.scope_indexed(
+                    VvcLadfInterval::SCHEMA.root,
+                    i.into(),
+                    |b| {
+                        let f = &VvcLadfInterval::F;
+                        Ok::<_, VvcCodecError>(VvcLadfInterval {
+                            sps_ladf_qp_offset: se_range(b, f.sps_ladf_qp_offset, -63, 63)?,
+                            sps_ladf_delta_threshold_minus1: ue_max(
+                                b,
+                                f.sps_ladf_delta_threshold_minus1,
+                                max_delta,
+                            )?,
+                        })
+                    },
+                )?);
+            }
+            Some(lowest)
+        } else {
+            None
+        };
 
         let sps_explicit_scaling_list_enabled_flag =
             b.bit(f.sps_explicit_scaling_list_enabled_flag)?;
@@ -690,8 +886,42 @@ impl VvcSequenceHeader {
                 .transpose()?;
         let sps_dep_quant_enabled_flag = b.bit(f.sps_dep_quant_enabled_flag)?;
         let sps_sign_data_hiding_enabled_flag = b.bit(f.sps_sign_data_hiding_enabled_flag)?;
-        let sps_virtual_boundaries_enabled_flag =
-            disabled(b, f.sps_virtual_boundaries_enabled_flag)?;
+        let sps_virtual_boundaries_enabled_flag = b.bit(f.sps_virtual_boundaries_enabled_flag)?;
+        let boundaries = sps_virtual_boundaries_enabled_flag
+            && b.try_map_bit(f.sps_virtual_boundaries_present_flag, |flag| {
+                if (flag && prefix.sps_res_change_in_clvs_allowed_flag == Some(true))
+                    || (!flag && subpictures.is_some())
+                {
+                    return Err(VvcCodecError::invalid(
+                        f.sps_virtual_boundaries_present_flag,
+                        flag,
+                    ));
+                }
+                Ok(flag)
+            })?;
+        let (sps_virtual_boundary_pos_x_minus1, sps_virtual_boundary_pos_y_minus1) = if boundaries {
+            let x = virtual_axis(
+                b,
+                f.sps_num_ver_virtual_boundaries,
+                f.vertical_boundary,
+                f.sps_virtual_boundary_pos_x_minus1,
+                prefix.sps_pic_width_max_in_luma_samples,
+                ctu_log2 as u8,
+                false,
+            )?;
+            let y = virtual_axis(
+                b,
+                f.sps_num_hor_virtual_boundaries,
+                f.horizontal_boundary,
+                f.sps_virtual_boundary_pos_y_minus1,
+                prefix.sps_pic_height_max_in_luma_samples,
+                ctu_log2 as u8,
+                x.is_empty(),
+            )?;
+            (x, y)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let timing_hrd = b
             .bit(f.sps_timing_hrd_params_present_flag)?
@@ -702,23 +932,49 @@ impl VvcSequenceHeader {
             })
             .transpose()?;
         let sps_field_seq_flag = b.bit(f.sps_field_seq_flag)?;
-        let sps_vui_payload_size_minus1 = if b.bit(f.sps_vui_parameters_present_flag)? {
+        let (sps_vui_payload_size_minus1, vui) = if b.bit(f.sps_vui_parameters_present_flag)? {
             let size = ue_max(b, f.sps_vui_payload_size_minus1, MAX_VUI_BYTES - 1)?;
             while !b.is_byte_aligned() {
                 zero(b, f.sps_vui_alignment_zero_bit)?;
             }
-            b.bit_range(f.vui_payload, (size + 1) * 8)?;
-            Some(size)
+            let value = b.with_rbsp_bytes((size + 1) as usize, |b| {
+                b.scope(f.vui_payload, |b| {
+                    VvcVuiParameters::decode(b, prefix.sps_chroma_format_idc, size + 1)
+                })
+            })?;
+            (Some(size), Some(value))
         } else {
-            None
+            (None, None)
         };
-        let sps_extension_flag = disabled(b, f.sps_extension_flag)?;
+        let sps_extension_flag = b.bit(f.sps_extension_flag)?;
+        let range = sps_extension_flag
+            && super::permitted(
+                b,
+                f.sps_range_extension_flag,
+                format.sps_bitdepth_minus8 > 2,
+            )?;
+        let sps_extension_7bits = sps_extension_flag
+            .then(|| b.u8_bits(f.sps_extension_7bits, 7))
+            .transpose()?;
+        let range_extension = range
+            .then(|| {
+                b.scope(VvcSpsRangeExtension::SCHEMA.root, |b| {
+                    VvcSpsRangeExtension::decode(b, sps_transform_skip_enabled_flag)
+                })
+            })
+            .transpose()?;
+        let extension_data_bits = if sps_extension_7bits.unwrap_or(0) != 0 {
+            super::extension_bits(b, f.sps_extension_data_flag)?
+        } else {
+            0
+        };
         trailing_bits(b)?;
         Ok(Self {
             prefix,
+            subpictures,
             sps_poc_msb_cycle_len_minus1,
-            sps_num_extra_ph_bytes,
-            sps_num_extra_sh_bytes,
+            sps_extra_ph_bit_present_flag,
+            sps_extra_sh_bit_present_flag,
             sps_sublayer_dpb_params_flag,
             dpb_parameters,
             sps_log2_min_luma_coding_block_size_minus2,
@@ -793,7 +1049,8 @@ impl VvcSequenceHeader {
             sps_min_qp_prime_ts,
             sps_ibc_enabled_flag,
             sps_six_minus_max_num_ibc_merge_cand,
-            sps_ladf_enabled_flag,
+            sps_ladf_lowest_interval_qp_offset,
+            ladf_intervals,
             sps_explicit_scaling_list_enabled_flag,
             sps_scaling_matrix_for_lfnst_disabled_flag,
             sps_scaling_matrix_for_alternative_colour_space_disabled_flag,
@@ -801,21 +1058,18 @@ impl VvcSequenceHeader {
             sps_dep_quant_enabled_flag,
             sps_sign_data_hiding_enabled_flag,
             sps_virtual_boundaries_enabled_flag,
+            sps_virtual_boundary_pos_x_minus1,
+            sps_virtual_boundary_pos_y_minus1,
             timing_hrd,
             sps_field_seq_flag,
             sps_vui_payload_size_minus1,
+            vui,
             sps_extension_flag,
+            sps_extension_7bits,
+            range_extension,
+            extension_data_bits,
         })
     }
-}
-
-// §7.4.3.4 requires zero for V4, allows future lengths of one or two.
-fn no_extra_headers(b: &mut impl BitCursor, field: wire_codec::FieldSpec) -> VvcCodecResult<u8> {
-    b.try_map_bits(field, 2, |n| match n {
-        0 => Ok(0),
-        1 | 2 => Err(VvcCodecError::unsupported(field.descriptor().name)),
-        _ => Err(VvcCodecError::invalid(field, n)),
-    })
 }
 
 impl WireInspect for VvcSequenceHeader {
@@ -830,6 +1084,7 @@ impl WireInspect for VvcSequenceHeader {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "video_parameter_set_rbsp", spec = media_standards::H266_V4, syntax = "7.3.2.3", semantics = "7.4.3.3")]
 #[wire_scope(rbsp, doc = "Video parameter set RBSP.")]
+#[wire_opaque(vps_extension_data_flag, doc = "Reserved VPS extension data bits.")]
 #[wire_transient(
     vps_ptl_alignment_zero_bit,
     doc = "Zero padding before profile-tier-level."
@@ -841,6 +1096,8 @@ pub struct VvcVideoParameters {
     pub profile_tier_level: crate::VvcProfileTierLevel,
     /// VPS extension syntax is present.
     pub vps_extension_flag: bool,
+    #[wire(skip)]
+    pub extension_data_bits: u32,
 }
 
 impl WireInspect for VvcVideoParameters {
@@ -861,12 +1118,18 @@ impl WireInspect for VvcVideoParameters {
             let profile_tier_level = b.scope(crate::VvcProfileTierLevel::SCHEMA.root, |b| {
                 crate::VvcProfileTierLevel::decode(b, prefix.vps_max_sublayers_minus1)
             })?;
-            let vps_extension_flag = disabled(b, Self::F.vps_extension_flag)?;
+            let vps_extension_flag = b.bit(Self::F.vps_extension_flag)?;
+            let extension_data_bits = if vps_extension_flag {
+                super::extension_bits(b, Self::F.vps_extension_data_flag)?
+            } else {
+                0
+            };
             trailing_bits(b)?;
             Ok(Self {
                 prefix,
                 profile_tier_level,
                 vps_extension_flag,
+                extension_data_bits,
             })
         })
     }

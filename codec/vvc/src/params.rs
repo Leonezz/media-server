@@ -202,7 +202,7 @@ pub(crate) fn conformance_offsets(
     Ok([left, right, top, bottom])
 }
 
-/// Fields immediately following an absent subpicture table.
+/// Sample format following the optional subpicture table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "sps_sample_format", spec = media_standards::H266_V4, syntax = "7.3.2.4", semantics = "7.4.3.4")]
 pub struct VvcSampleFormat {
@@ -217,7 +217,7 @@ pub struct VvcSampleFormat {
 }
 
 impl VvcSampleFormat {
-    fn decode(b: &mut impl BitCursor) -> VvcCodecResult<Self> {
+    pub(crate) fn decode(b: &mut impl BitCursor) -> VvcCodecResult<Self> {
         let f = &Self::F;
         Ok(Self {
             sps_bitdepth_minus8: bounded_ue(b, f.sps_bitdepth_minus8, 8)?,
@@ -279,8 +279,8 @@ pub struct VvcSpsPrefix {
     pub sps_pic_height_max_in_luma_samples: u32,
     #[wire(skip)]
     pub conformance_window: Option<VvcSpsWindow>,
-    /// None when sps_subpic_info_present_flag is set. Do not guess a bit depth
-    /// across an unparsed subpicture grid.
+    /// The context-free prefix stops before an optional subpicture grid.
+    /// The complete SPS resolves the sample format after decoding that grid.
     #[wire(skip)]
     pub sample_format: Option<VvcSampleFormat>,
 }

@@ -355,34 +355,15 @@ impl VvcConfig {
             .collect::<VvcCodecResult<_>>()?;
         let picture = VvcPictureParameters::decode_wire_with(
             &mut ByteReader::from_bytes(pps.payload().clone()),
-            s,
+            &sequence,
         )?;
         let width = p.pps_pic_width_in_luma_samples;
         let height = p.pps_pic_height_in_luma_samples;
         let max_width = s.sps_pic_width_max_in_luma_samples;
         let max_height = s.sps_pic_height_max_in_luma_samples;
-        let min_cb = 1 << (sequence.sps_log2_min_luma_coding_block_size_minus2 + 2);
         let same = (width, height) == (max_width, max_height);
-        if width > max_width
-            || height > max_height
-            || (!same && s.sps_res_change_in_clvs_allowed_flag != Some(true))
-            || [width, height, max_width, max_height]
-                .iter()
-                .any(|v| !v.is_multiple_of(min_cb))
-        {
-            return Err(VvcCodecError::picture(
-                "PPS dimensions disagree with SPS limits",
-            ));
-        }
         if pps.header().temporal_id() > s.sps_max_sublayers_minus1 {
             return Err(VvcCodecError::picture("PPS exceeds SPS temporal limit"));
-        }
-        if picture.pps_weighted_pred_flag && !sequence.sps_weighted_pred_flag
-            || picture.pps_weighted_bipred_flag && !sequence.sps_weighted_bipred_flag
-        {
-            return Err(VvcCodecError::picture(
-                "PPS enables weighted prediction disabled by the SPS",
-            ));
         }
         let (crop_x, crop_y) = if let Some(w) = picture.conformance_window {
             (
@@ -529,6 +510,19 @@ impl VvcConfig {
                 .map_or(0, |v| size_of_val(v) + profile_bytes(v))
             + s.timing_hrd.as_ref().map_or(0, |h| h.retained_heap_bytes())
             + allocation(&s.dpb_parameters)
+            + allocation(&s.sps_extra_ph_bit_present_flag)
+            + allocation(&s.sps_extra_sh_bit_present_flag)
+            + s.subpictures.as_ref().map_or(0, |layout| {
+                allocation(&layout.regions) + allocation(&layout.sps_subpic_id)
+            })
+            + allocation(&self.picture().pps_subpic_id)
+            + allocation(&self.picture().subpicture_slices)
+            + allocation(&s.ladf_intervals)
+            + allocation(&self.picture().pps_cb_qp_offset_list)
+            + allocation(&self.picture().pps_cr_qp_offset_list)
+            + allocation(&self.picture().pps_joint_cbcr_qp_offset_list)
+            + allocation(&s.sps_virtual_boundary_pos_x_minus1)
+            + allocation(&s.sps_virtual_boundary_pos_y_minus1)
             + allocation(&s.chroma_qp_tables)
             + allocation(&s.ref_pic_lists);
         for t in &s.chroma_qp_tables {
@@ -546,7 +540,14 @@ impl VvcConfig {
                 + allocation(&g.pps_tile_row_height_minus1)
                 + allocation(&g.pps_slice_width_in_tiles_minus1)
                 + allocation(&g.pps_slice_height_in_tiles_minus1)
-                + allocation(&g.pps_exp_slice_height_in_ctus_minus1);
+                + allocation(&g.pps_exp_slice_height_in_ctus_minus1)
+                + g.pps_exp_slice_height_in_ctus_minus1
+                    .iter()
+                    .map(allocation)
+                    .sum::<usize>()
+                + allocation(&g.pps_tile_idx_delta_val)
+                + allocation(&g.row_heights)
+                + allocation(&g.rectangles);
         }
         bytes
     }

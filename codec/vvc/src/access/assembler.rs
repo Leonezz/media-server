@@ -11,8 +11,6 @@ use crate::{
 use std::sync::Arc;
 use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspectWith};
 
-const MAX_AU_BYTES: usize = 64 * 1024 * 1024;
-
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VvcRandomAccess {
@@ -77,28 +75,65 @@ impl VvcSuffixHistory {
 struct Picture {
     config: VvcConfig,
     header: VvcNaluHeader,
-    ph: VvcPictureHeader,
+    standalone: Option<Box<VvcPictureHeader>>,
     slices: Vec<VvcSliceHeader>,
     next_address: u32,
 }
 
 impl Picture {
+    fn mixed(&self) -> bool {
+        self.config
+            .picture()
+            .prefix
+            .pps_mixed_nalu_types_in_pic_flag
+    }
+
     fn complete(&self) -> bool {
         self.next_address == self.config.picture().address_count()
     }
 
     fn append(&mut self, slice: VvcSliceHeader) -> VvcCodecResult<()> {
-        if slice.sh_slice_address.unwrap_or(0) != self.next_address {
+        if slice.picture_address() != self.next_address {
             return Err(VvcCodecError::picture(
                 "non-contiguous or duplicate slice address",
             ));
         }
-        if let Some(first) = self.slices.first()
-            && first.sh_no_output_of_prior_pics_flag != slice.sh_no_output_of_prior_pics_flag
+        if let Some(flag) = slice.sh_no_output_of_prior_pics_flag
+            && let Some(previous) = self
+                .slices
+                .iter()
+                .find_map(|s| s.sh_no_output_of_prior_pics_flag)
+            && previous != flag
         {
             return Err(VvcCodecError::picture(
                 "inconsistent prior picture output flags",
             ));
+        }
+        if self.mixed() {
+            // §7.4.2.2. Distinct NAL types are only possible across subpicture
+            // boundaries. An IRAP subpicture can be mixed with TRAIL only.
+            if let Some(previous) = self.slices.last()
+                && previous.sh_subpic_id == slice.sh_subpic_id
+                && previous.nal_unit_type != slice.nal_unit_type
+            {
+                return Err(VvcCodecError::picture(
+                    "mixed NAL types within one subpicture",
+                ));
+            }
+            let kind = slice.nal_unit_type;
+            if kind == VvcNaluType::GdrNut
+                || self.slices.iter().any(|other| {
+                    let prior = other.nal_unit_type;
+                    (kind.is_irap() || prior.is_irap())
+                        && kind != prior
+                        && kind != VvcNaluType::TrailNut
+                        && prior != VvcNaluType::TrailNut
+                })
+            {
+                return Err(VvcCodecError::picture(
+                    "invalid combination of subpicture NAL types",
+                ));
+            }
         }
         self.next_address += 1 + slice.sh_num_tiles_in_slice_minus1.unwrap_or(0);
         self.slices.push(slice);
@@ -195,12 +230,19 @@ impl<T> VvcAccessUnit<T> {
         match aps.aps_params_type {
             VvcApsType::Lmcs => self.picture_header().ph_lmcs_aps_id == Some(id),
             VvcApsType::Scaling => self.picture_header().ph_scaling_list_aps_id == Some(id),
-            VvcApsType::Alf => self.slices().iter().any(|slice| {
-                slice.sh_alf_aps_id_luma.contains(&id)
-                    || slice.sh_alf_aps_id_chroma == Some(id)
-                    || slice.sh_alf_cc_cb_aps_id == Some(id)
-                    || slice.sh_alf_cc_cr_aps_id == Some(id)
-            }),
+            VvcApsType::Alf => {
+                let ph = self.picture_header();
+                ph.ph_alf_aps_id_luma.contains(&id)
+                    || ph.ph_alf_aps_id_chroma == Some(id)
+                    || ph.ph_alf_cc_cb_aps_id == Some(id)
+                    || ph.ph_alf_cc_cr_aps_id == Some(id)
+                    || self.slices().iter().any(|slice| {
+                        slice.sh_alf_aps_id_luma.contains(&id)
+                            || slice.sh_alf_aps_id_chroma == Some(id)
+                            || slice.sh_alf_cc_cb_aps_id == Some(id)
+                            || slice.sh_alf_cc_cr_aps_id == Some(id)
+                    })
+            }
             VvcApsType::Reserved(_) => false,
         }
     }
@@ -227,7 +269,11 @@ impl<T> VvcAccessUnit<T> {
         }
     }
     pub fn picture_header(&self) -> &VvcPictureHeader {
-        &self.picture.ph
+        self.picture
+            .standalone
+            .as_deref()
+            .or_else(|| self.picture.slices[0].picture_header.as_deref())
+            .expect("assembled picture has exactly one PH")
     }
     pub fn slices(&self) -> &[VvcSliceHeader] {
         &self.picture.slices
@@ -239,6 +285,9 @@ impl<T> VvcAccessUnit<T> {
         self.picture.header.temporal_id()
     }
     pub fn random_access(&self) -> VvcRandomAccess {
+        if self.picture.mixed() {
+            return VvcRandomAccess::None;
+        }
         match self.picture.header.nal_unit_type {
             VvcNaluType::IdrNLp | VvcNaluType::IdrWRadl => VvcRandomAccess::Idr,
             VvcNaluType::CraNut => VvcRandomAccess::Cra,
@@ -250,8 +299,8 @@ impl<T> VvcAccessUnit<T> {
     /// This is a structural classification, not proof of a successful pixel decode.
     pub fn is_random_access(&self) -> bool {
         self.random_access() == VvcRandomAccess::Idr
-            && self.picture.ph.prefix.ph_gdr_pic_flag == Some(false)
-            && !self.picture.ph.prefix.ph_inter_slice_allowed_flag
+            && self.picture_header().prefix.ph_gdr_pic_flag == Some(false)
+            && !self.picture_header().prefix.ph_inter_slice_allowed_flag
             && self
                 .slices()
                 .iter()
@@ -306,11 +355,17 @@ impl<T> VvcAccessUnit<T> {
                 .map(|(nal, _)| nal_bytes(nal))
                 .sum::<usize>()
             + self.config().retained_heap_bytes()
+            + size_of::<VvcPictureHeader>()
+            + self.picture_header().retained_heap_bytes()
             + allocation(&self.picture.slices)
             + self
                 .slices()
                 .iter()
-                .map(|s| allocation(&s.sh_alf_aps_id_luma) + s.controls.retained_heap_bytes())
+                .map(|s| {
+                    allocation(&s.sh_extra_bit)
+                        + allocation(&s.sh_alf_aps_id_luma)
+                        + s.controls.retained_heap_bytes()
+                })
                 .sum::<usize>()
     }
 }
@@ -358,6 +413,23 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
 }
 
 impl<T> VvcAccessUnitAssembler<T> {
+    /// Maximum sum of encoded NAL sizes in one access unit, excluding framing.
+    pub const MAX_UNIT_BYTES: usize = 64 * 1024 * 1024;
+
+    /// Restore parameter slots at an external AU boundary. Activation waits
+    /// for the first picture's PPS reference. Snapshot NALs are never added
+    /// to that picture's ordered NALs or assigned source tags.
+    pub fn try_with_parameter_sets<'a>(
+        nals: impl IntoIterator<Item = &'a VvcNalUnit>,
+    ) -> VvcCodecResult<Self> {
+        let mut assembler = Self::default();
+        for nal in nals {
+            assembler.sets.insert(nal)?;
+        }
+        assembler.sets.next_picture();
+        Ok(assembler)
+    }
+
     /// Seed from an out-of-band configuration or a previously committed AU.
     pub fn with_config(config: VvcConfig) -> Self {
         Self {
@@ -413,6 +485,16 @@ impl<T> VvcAccessUnitAssembler<T> {
                 "missing slice or tile at end of picture",
             ));
         }
+        if picture.mixed()
+            && picture
+                .slices
+                .iter()
+                .all(|s| s.nal_unit_type == picture.header.nal_unit_type)
+        {
+            return Err(VvcCodecError::picture(
+                "mixed picture contains only one VCL NAL type",
+            ));
+        }
         let units = std::mem::take(&mut self.units);
         self.sequence = match units.last().map(|(n, _)| n.header().nal_unit_type) {
             Some(VvcNaluType::EobNut) => Sequence::AfterEob,
@@ -465,10 +547,10 @@ impl<T> VvcAccessUnitAssembler<T> {
             .into());
         }
         self.bytes += nal.encoded_len();
-        if self.bytes > MAX_AU_BYTES {
+        if self.bytes > Self::MAX_UNIT_BYTES {
             return Err(WireCodecError::LengthOverflow {
                 value: self.bytes,
-                max: MAX_AU_BYTES,
+                max: Self::MAX_UNIT_BYTES,
             }
             .into());
         }
@@ -491,7 +573,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             }
             PrefixSeiNut => {
                 if let Some(pic) = &self.picture {
-                    Self::validate_non_vcl(&nal, pic.header)?;
+                    Self::validate_non_vcl(&nal, pic.header, pic.mixed())?;
                 }
             }
             SuffixApsNut | SuffixSeiNut | FdNut | EosNut | EobNut => {
@@ -499,7 +581,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                     .picture
                     .as_ref()
                     .ok_or_else(|| VvcCodecError::picture("suffix before first slice"))?;
-                Self::validate_non_vcl(&nal, pic.header)?;
+                Self::validate_non_vcl(&nal, pic.header, pic.mixed())?;
                 if kind == SuffixApsNut && !pic.complete() {
                     return Err(VvcCodecError::picture("suffix APS before last slice"));
                 }
@@ -514,7 +596,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         Ok(ready)
     }
 
-    fn validate_non_vcl(nal: &VvcNalUnit, slice: VvcNaluHeader) -> VvcCodecResult<()> {
+    fn validate_non_vcl(nal: &VvcNalUnit, slice: VvcNaluHeader, mixed: bool) -> VvcCodecResult<()> {
         use VvcNaluType::*;
         let h = nal.header();
         let tid = h.temporal_id();
@@ -539,7 +621,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         }
         if let VvcSyntax::Aud(aud) = nal.syntax()
             && aud.aud_irap_or_gdr_flag
-                != (slice.nal_unit_type.is_irap() || slice.nal_unit_type == GdrNut)
+                != (!mixed && (slice.nal_unit_type.is_irap() || slice.nal_unit_type == GdrNut))
         {
             return Err(VvcCodecError::picture(
                 "AUD refresh flag disagrees with picture",
@@ -551,12 +633,20 @@ impl<T> VvcAccessUnitAssembler<T> {
     fn append_slice(&mut self, nal: &VvcNalUnit) -> VvcCodecResult<()> {
         let h = nal.header();
         let kind = h.nal_unit_type;
+        if kind == VvcNaluType::StsaNut && h.temporal_id() == 0 {
+            return Err(VvcCodecError::picture("STSA in the base temporal sublayer"));
+        }
         let standalone = self.standalone.map(|i| &self.units[i].0);
         let (config, ph) = if let Some(pic) = &self.picture {
-            if pic.header != h || pic.complete() || standalone.is_none() {
+            if pic.header.nuh_layer_id != h.nuh_layer_id
+                || pic.header.temporal_id() != h.temporal_id()
+                || (!pic.mixed() && pic.header.nal_unit_type != kind)
+                || pic.complete()
+                || standalone.is_none()
+            {
                 return Err(VvcCodecError::picture("unexpected continuation slice"));
             }
-            (pic.config.clone(), Some(pic.ph))
+            (pic.config.clone(), None)
         } else {
             if standalone.is_some() && nal.picture_header().is_some() {
                 return Err(VvcCodecError::picture(
@@ -568,6 +658,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .picture_header()
                 .ok_or_else(|| VvcCodecError::picture("first slice has no PH"))?;
             let config = self.sets.activate(prefix.ph_pic_parameter_set_id)?;
+            let mixed = config.picture().prefix.pps_mixed_nalu_types_in_pic_flag;
             if h.nuh_layer_id != config.layer_id() {
                 return Err(VvcCodecError::unsupported(
                     "picture and parameter sets in different layers",
@@ -575,25 +666,24 @@ impl<T> VvcAccessUnitAssembler<T> {
             }
             if h.temporal_id() > config.sequence().prefix.sps_max_sublayers_minus1
                 || h.temporal_id() < config.pps().header().temporal_id()
-                || (kind == VvcNaluType::StsaNut && h.temporal_id() == 0)
             {
                 return Err(VvcCodecError::picture(
                     "slice temporal ID disagrees with configuration",
                 ));
             }
             for (n, _) in &self.units {
-                Self::validate_non_vcl(n, h)?;
+                Self::validate_non_vcl(n, h, mixed)?;
             }
             // §8.1.1: without an external override, CRA and GDR start
             // a CLVS only at the start of the layer or following EOS.
             match &self.sequence {
-                Sequence::AfterEos if !kind.is_irap() && kind != VvcNaluType::GdrNut => {
+                Sequence::AfterEos if mixed || (!kind.is_irap() && kind != VvcNaluType::GdrNut) => {
                     return Err(VvcCodecError::picture("non-refresh picture after EOS"));
                 }
                 Sequence::Active {
                     config: previous,
                     embedded,
-                } if !kind.is_idr()
+                } if (mixed || !kind.is_idr())
                     && (*embedded != standalone.is_none()
                         || previous.sps() != config.sps()
                         || previous.vps() != config.vps()) =>
@@ -620,7 +710,9 @@ impl<T> VvcAccessUnitAssembler<T> {
                 config: &config,
                 kind,
                 temporal_id: h.temporal_id(),
-                picture_header: ph.as_ref(),
+                picture_header: ph
+                    .as_ref()
+                    .or_else(|| self.picture.as_ref()?.standalone.as_deref()),
             },
         )?;
         if let Some((aud, _)) = self.units.first()
@@ -633,13 +725,10 @@ impl<T> VvcAccessUnitAssembler<T> {
         {
             return Err(VvcCodecError::picture("slice type not permitted by AUD"));
         }
-        let ph = ph
-            .or(slice.picture_header)
-            .ok_or_else(|| VvcCodecError::picture("first slice has no PH"))?;
         let picture = self.picture.get_or_insert_with(|| Picture {
             config,
             header: h,
-            ph,
+            standalone: ph.map(Box::new),
             slices: Vec::new(),
             next_address: 0,
         });
