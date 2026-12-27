@@ -213,7 +213,13 @@ async fn watch_reconnects_from_current_rtmp_membership_without_telemetry() {
         assert_eq!(loss.pending(), 0);
 
         app.run_until(async { Ok(()) }).await.unwrap();
-        while live.0.next_line().await.unwrap().is_some() {}
+        let draining = live.expect("server_changed").await;
+        assert_eq!(draining["state"], "draining");
+        assert_eq!(
+            draining["server_revision"].as_u64().unwrap(),
+            initial["server_revision"].as_u64().unwrap() + 1
+        );
+        assert!(live.0.next_line().await.unwrap().is_none());
         assert_eq!(reader.server().unwrap().state.value, ServerState::Stopped);
     })
     .await
@@ -269,10 +275,12 @@ async fn idle_watch_keeps_alive_and_samples_capacity_with_a_redacted_relay() {
         tokio::time::advance(Duration::from_secs(3)).await;
         tokio::time::resume();
         assert_eq!(live.expect("capacity").await, initial["capacity"]);
+        app.run_until(async { Ok(()) }).await.unwrap();
+        assert_eq!(live.expect("server_changed").await["state"], "draining");
+        assert!(live.0.next_line().await.unwrap().is_none());
     })
     .await
     .expect("idle node watch stopped making progress");
-    app.run_until(async { Ok(()) }).await.unwrap();
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@ use std::{error::Error, io, net::SocketAddr, sync::Arc, time::Duration};
 use http_server::{
     config::{MonitoringEndpointsInfo, MoqEndpointInfo, ProtocolEndpointInfo, ServerProtocolsInfo},
     node::NodeEvents,
-    server::HttpServer,
+    server::{HttpServer, NodeWatchDrain},
 };
 use media_event_dispatch::StateWriter;
 use media_events::ServerState;
@@ -33,6 +33,7 @@ use config::AppConfig;
 use errors::{AppError, AppResult};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const NODE_WATCH_GRACE: Duration = Duration::from_millis(250);
 // Included in each stage's budget so aborting never grants a fresh deadline.
 const REAP_RESERVE: Duration = Duration::from_millis(100);
 
@@ -75,6 +76,7 @@ type Services = JoinSet<AppResult<&'static str>>;
 // The center must remain available while the protocol tasks close their sessions.
 struct Application {
     lifecycle: StateWriter<ServerState>,
+    node_watch_drain: Option<NodeWatchDrain>,
     protocols: Services,
     center: Services,
     stop_protocols: CancellationToken,
@@ -522,6 +524,9 @@ impl Application {
         let shared_capacity = HttpServer::default_capacity();
         let mut app = Self {
             lifecycle: StateWriter::new(ServerState::Starting, config.media_events.clone()),
+            node_watch_drain: node_events
+                .as_ref()
+                .map(|_| shared_capacity.node_watch_drain()),
             protocols: JoinSet::new(),
             center: JoinSet::new(),
             stop_protocols: CancellationToken::new(),
@@ -785,12 +790,23 @@ impl Application {
             error = self.next_exit() => Err(error),
         };
 
+        let started = Instant::now();
         self.discovery.send_modify(withdraw);
         self.transition(ServerState::Draining);
         // Reserve the final second for the center even when a protocol
         // cannot drain. Never wait unboundedly for a cancelled task to join.
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let deadline = started + SHUTDOWN_TIMEOUT;
         let protocol_deadline = deadline - SHUTDOWN_TIMEOUT / 5;
+        // Give already authorized watchers a chance to hand the terminal
+        // event to their transports. Never wait for a remote acknowledgement
+        // or grant a fresh shutdown budget after the handoff.
+        if result.is_ok()
+            && let Some(watches) = self.node_watch_drain.take()
+        {
+            watches
+                .drain_until((started + NODE_WATCH_GRACE).min(protocol_deadline))
+                .await;
+        }
         self.stop_protocols.cancel();
         if let Some(packager) = &self.cmaf_packager {
             packager.shutdown();
@@ -1138,6 +1154,7 @@ mod tests {
         let (discovery, read) = watch::channel(initial);
         let app = Application {
             lifecycle: StateWriter::new(ServerState::Starting, Default::default()),
+            node_watch_drain: None,
             protocols: JoinSet::new(),
             center: JoinSet::new(),
             stop_protocols: CancellationToken::new(),

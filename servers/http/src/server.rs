@@ -54,6 +54,30 @@ pub struct HttpServerContext {
 /// Idle node agents must not consume media or management query slots.
 pub(crate) const NODE_WATCH_LIMIT: usize = 8;
 
+/// Only the host needs to wait for the final node notification. No access
+/// to the router, listeners or other admission lanes is required.
+pub struct NodeWatchDrain(Arc<Semaphore>);
+
+impl NodeWatchDrain {
+    /// Taking the entire lane queues behind active bodies and prevents
+    /// new admission. A deadline bounds even a permanently blocked peer.
+    pub async fn drain_until(self, deadline: tokio::time::Instant) {
+        let drained =
+            tokio::time::timeout_at(deadline, self.0.acquire_many(NODE_WATCH_LIMIT as u32)).await;
+        self.0.close();
+        // A closed lane has already stopped admitting watches.
+        if let Err(error) = drained {
+            tracing::warn!(
+                operation = "http.node.drain",
+                code = "node.drain_timeout",
+                remaining = NODE_WATCH_LIMIT.saturating_sub(self.0.available_permits()),
+                %error,
+                "Ending node watch drain at the shutdown deadline"
+            );
+        }
+    }
+}
+
 /// Limits are shared by all routers using this capacity. Requests
 /// that stream live data hold the lease until EOF, failure or early drop.
 #[derive(Clone)]
@@ -85,6 +109,10 @@ impl Capacity {
 
     pub fn available_streams(&self) -> usize {
         self.streams.available_permits()
+    }
+
+    pub fn node_watch_drain(&self) -> NodeWatchDrain {
+        NodeWatchDrain(self.node_watches.clone())
     }
 
     #[cfg(test)]
@@ -700,10 +728,10 @@ impl HttpServer {
             async move {
                 let mut req = req.map(Body::new);
                 req.extensions_mut().insert(ConnectInfo(peer));
-                req.extensions_mut().insert(stop);
+                req.extensions_mut().insert(stop.clone());
                 app.oneshot(req)
                     .await
-                    .map(|response| watch_delivery::protect(response, is_h2))
+                    .map(|response| watch_delivery::protect(response, is_h2, &stop))
             }
         });
         let socket = egress::observe_socket(io, observe_writes);

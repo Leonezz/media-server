@@ -58,11 +58,13 @@ pub(crate) async fn context(auth: AdmissionService) -> (StreamCenter, HttpServer
     (center, server.context().clone())
 }
 
-#[tokio::test(start_paused = true)]
-async fn h1_watch_releases_lease_with_a_full_socket_and_no_further_body_polls() {
+async fn blocked_h1_watch(
+    auth: AdmissionService,
+    on_blocked: impl AsyncFnOnce(&Capacity, &CancellationToken),
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let capacity = Capacity::new(1, 1);
-    let (mut center, app) = service(short_grant(), capacity.clone()).await;
+    let (mut center, app) = service(auth, capacity.clone()).await;
     let (mut client, server) = tokio::io::duplex(128);
     let stop = CancellationToken::new();
     let check = async {
@@ -74,7 +76,7 @@ async fn h1_watch_releases_lease_with_a_full_socket_and_no_further_body_polls() 
         client.read_exact(&mut first).await.unwrap();
         assert_eq!(&first, b"HTTP/1.1 200");
         assert_eq!(capacity.available_node_watches(), NODE_WATCH_LIMIT - 1);
-        tokio::time::advance(Duration::from_millis(50)).await;
+        on_blocked(&capacity, &stop).await;
     };
     let transport = HttpServer::serve_h1_or_h2(
         server,
@@ -94,6 +96,68 @@ async fn h1_watch_releases_lease_with_a_full_socket_and_no_further_body_polls() 
         stop.cancel();
     };
     let (_, exit) = tokio::join!(run, center.run_until(stop.cancelled()));
+    exit.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn h1_watch_releases_lease_with_a_full_socket_and_no_further_body_polls() {
+    blocked_h1_watch(short_grant(), async |_, _| {
+        tokio::time::advance(Duration::from_millis(50)).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_watch_yields_at_the_drain_deadline_without_waiting_for_the_write_timeout() {
+    use tokio::time::Instant;
+
+    blocked_h1_watch(
+        AdmissionService::local_development(),
+        async |capacity, stop| {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            capacity.node_watch_drain().drain_until(deadline).await;
+            assert!(Instant::now() >= deadline);
+            assert_eq!(capacity.available_node_watches(), NODE_WATCH_LIMIT - 1);
+            stop.cancel();
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_closes_admission_and_finishes_as_soon_as_the_last_watch_drops() {
+    use tokio::time::Instant;
+
+    let capacity = Capacity::new(1, 1);
+    let (mut center, app) = service(AdmissionService::local_development(), capacity.clone()).await;
+    let stop = CancellationToken::new();
+    let check = async {
+        let open = || {
+            app.clone()
+                .oneshot(request(Method::GET, NODE_WATCH_PATH, Body::empty()))
+        };
+        let watch = open().await.unwrap();
+        assert_eq!(watch.status(), StatusCode::OK);
+        let now = Instant::now();
+        let drain = capacity
+            .node_watch_drain()
+            .drain_until(now + Duration::from_secs(1));
+        tokio::pin!(drain);
+        assert!(futures::poll!(&mut drain).is_pending());
+        assert_eq!(
+            open().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(watch);
+        drain.await;
+        assert_eq!(Instant::now(), now);
+        assert_eq!(
+            open().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        stop.cancel();
+    };
+    let (_, exit) = tokio::join!(check, center.run_until(stop.cancelled()));
     exit.unwrap();
 }
 

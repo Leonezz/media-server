@@ -146,6 +146,37 @@ async fn lag_invalidates_bootstrap_or_live_view_even_without_another_change() {
 }
 
 #[tokio::test]
+async fn draining_during_bootstrap_is_terminal_even_with_more_queued_events() {
+    let mut reporter = Reporter::default();
+    let events = NodeEvents::register(&mut reporter);
+    let mut center = StreamCenter::new().with_media_events(reporter.clone());
+    let endpoint = events.endpoint(Reader {
+        streams: center.handle().reader(),
+        at_sample: move || {
+            let mut revision = StateRevision(1);
+            reporter.commit(&mut revision).server(ServerState::Draining);
+            reporter.commit(&mut revision).server(ServerState::Stopped);
+        },
+    });
+    let stop = CancellationToken::new();
+    let check = async {
+        let mut live = open(&endpoint).await;
+        next(&mut live, "snapshot").await;
+        let last = next(&mut live, "server_changed").await;
+        assert_eq!(last["state"], "draining");
+        assert_eq!(last["server_revision"], 2);
+        assert!(
+            live.frame().await.is_none(),
+            "must not send synced after drain"
+        );
+        assert_eq!(endpoint.events.upgrade().unwrap().receiver_count(), 0);
+        stop.cancel();
+    };
+    let (_, exit) = tokio::join!(check, center.run_until(stop.cancelled()));
+    exit.unwrap();
+}
+
+#[tokio::test]
 async fn overflow_during_sampling_refuses_the_watch_before_headers() {
     let mut reporter = Reporter::default();
     let events = NodeEvents::register(&mut reporter);

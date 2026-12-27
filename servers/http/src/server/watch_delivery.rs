@@ -16,6 +16,7 @@ use axum::{
 };
 use futures::TryStreamExt;
 use tokio::time::{Instant, Sleep, sleep_until};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 // Idle watches emit a keep-alive every two seconds. Enqueuing a keep-alive
 // must not renew the deadline when the transport stops accepting bytes.
@@ -35,6 +36,7 @@ struct Timer {
     grant: Option<Instant>,
     progress: Progress,
     alarm: Pin<Box<Sleep>>,
+    shutdown: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
 /// Neither the driver nor a queued chunk may keep a finished watch alive.
@@ -75,7 +77,7 @@ impl Drop for H2Frame {
     }
 }
 
-pub(crate) fn protect(mut response: Response, h2: bool) -> Response {
+pub(crate) fn protect(mut response: Response, h2: bool, stop: &CancellationToken) -> Response {
     let Some(WatchGrant(grant)) = response.extensions_mut().remove() else {
         return response;
     };
@@ -87,6 +89,7 @@ pub(crate) fn protect(mut response: Response, h2: bool) -> Response {
             grant,
             progress: Progress(Arc::downgrade(&last)),
             alarm: Box::pin(sleep_until(grant.map_or(stall, |at| at.min(stall)))),
+            shutdown: Box::pin(stop.clone().cancelled_owned()),
         }));
     });
     response.map(|body| {
@@ -114,6 +117,11 @@ fn expired(cx: &mut Context<'_>) -> bool {
             *slot = None;
             return false;
         };
+        // The host has already given healthy watches a bounded drain
+        // window. A stream waiting for flow control must now yield its lease.
+        if timer.shutdown.as_mut().poll(cx).is_ready() {
+            return true;
+        }
         if timer.alarm.as_mut().poll(cx).is_pending() {
             return false;
         }

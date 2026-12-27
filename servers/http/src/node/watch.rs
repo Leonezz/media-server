@@ -10,7 +10,7 @@ use axum::{
     },
 };
 use futures::{StreamExt, stream};
-use media_events::{MediaEvent, StateRevision};
+use media_events::{MediaEvent, ServerState, StateRevision};
 use stream_types::PublicationKey;
 use tokio::{
     sync::broadcast::{Receiver, error::RecvError},
@@ -37,7 +37,8 @@ impl NodeEndpoint {
         let watch = Watch::start(self, inbox, &snapshot)?;
         let changes = stream::unfold(watch, |mut watch| async move {
             match watch.next().await {
-                Ok(change) => Some((Ok::<_, Infallible>(change), watch)),
+                Ok(Some(change)) => Some((Ok::<_, Infallible>(change), watch)),
+                Ok(None) => None,
                 Err(error) => {
                     // Headers are committed. EOF invalidates the entire view,
                     // including any partial snapshot before the synced marker.
@@ -56,6 +57,7 @@ impl NodeEndpoint {
 enum Phase {
     CatchingUp(usize),
     Live(Interval),
+    Ended,
 }
 
 struct Watch {
@@ -97,16 +99,17 @@ impl Watch {
         })
     }
 
-    async fn next(&mut self) -> Result<Event, NodeError> {
+    async fn next(&mut self) -> Result<Option<Event>, NodeError> {
         loop {
             let received = match &mut self.phase {
+                Phase::Ended => return Ok(None),
                 Phase::CatchingUp(0) => {
                     // The peer may have stalled while reading the snapshot.
                     pending(&self.inbox)?;
                     let mut timer = interval_at(Instant::now() + SAMPLE_INTERVAL, SAMPLE_INTERVAL);
                     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
                     self.phase = Phase::Live(timer);
-                    return Ok(Event::default().event("synced").data("{}"));
+                    return Ok(Some(Event::default().event("synced").data("{}")));
                 }
                 Phase::CatchingUp(left) => {
                     *left -= 1;
@@ -115,10 +118,16 @@ impl Watch {
                 Phase::Live(timer) => tokio::select! {
                     change = self.inbox.recv() => change,
                     _ = timer.tick() => {
-                        self.endpoint.ready()?;
-                        let sample = timeout(READ_TIMEOUT, self.endpoint.reader.streams().capacity()).await??;
+                        // A simultaneous sample must not turn a committed
+                        // drain into EOF before the event can be delivered.
+                        let state = self.endpoint.reader.server().ok_or(NodeError::Unavailable)?.state;
+                        if state.value == ServerState::Ready {
+                            let sample = timeout(READ_TIMEOUT, self.endpoint.reader.streams().capacity()).await??;
+                            pending(&self.inbox)?;
+                            return Ok(Some(Event::default().event("capacity").json_data(json::capacity(&sample))?));
+                        }
                         pending(&self.inbox)?;
-                        return Ok(Event::default().event("capacity").json_data(json::capacity(&sample))?);
+                        Ok(Arc::new(MediaEvent::Server(state)))
                     }
                 },
             };
@@ -127,8 +136,14 @@ impl Watch {
                 RecvError::Lagged(lost) => NodeError::Gap(lost),
             })?;
             if self.versions.accept(&change)? {
+                if matches!(&*change, MediaEvent::Server(state) if state.value != ServerState::Ready)
+                {
+                    // No synced marker, capacity samples or media deltas can
+                    // make this view schedulable after the host withdraws it.
+                    self.phase = Phase::Ended;
+                }
                 let (name, data) = json::event(&change);
-                return Ok(Event::default().event(name).json_data(data)?);
+                return Ok(Some(Event::default().event(name).json_data(data)?));
             }
         }
     }

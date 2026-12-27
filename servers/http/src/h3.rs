@@ -1418,7 +1418,8 @@ async fn deliver_response(
 ) -> HandlerExit {
     let transfer = async {
         let Ok(response) = app.oneshot(req).await;
-        let (parts, mut body) = watch_delivery::protect(response, false).into_parts();
+        let (parts, mut body) =
+            watch_delivery::protect(response, false, &handler_cancel).into_parts();
         let mut h3_headers = Vec::with_capacity(parts.headers.len() + 1);
         h3_headers.push(HeaderField::new(
             ":status",
@@ -1506,6 +1507,7 @@ async fn deliver_response(
                 }
             }
         }
+        drop(body);
         let _ = resp_tx.send(StreamResponseMsg::End { sid }).await;
     };
     match watch_delivery::drive(transfer).await {
