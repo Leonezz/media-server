@@ -449,11 +449,7 @@ impl Gb28181DeviceEngine {
         self.active_call_id = Some(call_id.to_owned());
         self.active_from_hdr = msg.header("From").unwrap_or_default().to_owned();
         let to_base = msg.header("To").unwrap_or_default();
-        self.active_to_hdr = if to_base.contains(";tag=") {
-            to_base.to_owned()
-        } else {
-            format!("{to_base};tag={}", self.active_to_tag)
-        };
+        self.active_to_hdr = crate::response_to_header(to_base, &self.active_to_tag);
         self.pending_media = Some(ActiveDeviceMedia {
             call_id: call_id.to_owned(),
             remote_ip: offer.connection_ip,
@@ -533,12 +529,11 @@ fn device_reply(req: &SipMessage, status: u16, reason: &str, to_tag: &str) -> Si
     let mut resp = SipMessage::response(status, reason);
     for name in ["Via", "From", "To", "Call-ID", "CSeq"] {
         if let Some(val) = req.header(name) {
-            let value =
-                if name.eq_ignore_ascii_case("to") && !val.contains(";tag=") && status >= 200 {
-                    format!("{val};tag={to_tag}")
-                } else {
-                    val.to_owned()
-                };
+            let value = if status >= 200 && name.eq_ignore_ascii_case("to") {
+                crate::response_to_header(val, to_tag)
+            } else {
+                val.to_owned()
+            };
             resp = resp.with_header(name, value);
         }
     }

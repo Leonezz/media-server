@@ -5,6 +5,16 @@ pub mod digest;
 pub mod errors;
 pub mod server;
 
+// RFC 3261 §8.2.6.2: preserve an existing To tag. Only an address
+// parameter identifies a dialog, even when an extension contains ";tag=".
+fn response_to_header(value: &str, local_tag: &str) -> String {
+    if sip_formats::SipAddress::parse(value).is_ok_and(|address| address.tag.is_none()) {
+        format!("{value};tag={local_tag}")
+    } else {
+        value.to_owned()
+    }
+}
+
 pub use device::{ActiveDeviceMedia, Gb28181DeviceConfig, Gb28181DeviceEngine, Gb28181DeviceEvent};
 pub use digest::{
     DigestAlgorithm, DigestChallengeManager, DigestParams, Gb35114Verifier,
@@ -49,6 +59,24 @@ mod tests {
     }
 
     #[test]
+    fn response_to_header_preserves_a_real_tag_and_ignores_tag_text_in_extensions() {
+        let raw = r#"<sip:cam@host>;x-note="left;tag=not-a-dialog;right""#;
+        assert_eq!(response_to_header(raw, "local"), format!("{raw};tag=local"));
+        let tagged = format!("{raw}; TaG = existing");
+        assert_eq!(response_to_header(&tagged, "local"), tagged);
+    }
+
+    fn add_quoted_to_extension(request: &mut SipMessage) {
+        request
+            .headers
+            .iter_mut()
+            .find(|h| h.name == "To")
+            .unwrap()
+            .value
+            .push_str(r#";x-note="left;tag=not-a-dialog;right""#);
+    }
+
+    #[test]
     fn register_digest_md5_and_sha256_catalog_ptz_invite_bye() {
         for alg in [DigestAlgorithm::Md5, DigestAlgorithm::Sha256] {
             let now = Instant::now();
@@ -77,12 +105,16 @@ mod tests {
             let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
 
             // REGISTER -> 401 -> REGISTER(Digest) -> 200 OK
-            let r1 = dev.build_register(None, None).unwrap();
+            let mut r1 = dev.build_register(None, None).unwrap();
+            add_quoted_to_extension(&mut r1);
             let ev1 = srv
                 .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", r1)
                 .unwrap();
             let challenge = match &ev1[0] {
-                Gb28181ServerEvent::Send(o) => o.message.clone(),
+                Gb28181ServerEvent::Send(o) => {
+                    assert!(o.message.header("To").unwrap().ends_with(";tag=srv-resp"));
+                    o.message.clone()
+                }
                 other => panic!("expected 401 Send, got {other:?}"),
             };
             let dev_ev = dev.handle_message(challenge).unwrap();
@@ -138,10 +170,17 @@ mod tests {
                     30_000,
                     GbMediaTransport::TcpPassive,
                 )
+                .map(|(dlg, mut invite)| {
+                    add_quoted_to_extension(&mut invite.message);
+                    (dlg, invite)
+                })
                 .unwrap();
             let dev_inv = dev.handle_message(inv.message).unwrap();
             let inv_ok = match &dev_inv[0] {
-                Gb28181DeviceEvent::Send(m) => m.clone(),
+                Gb28181DeviceEvent::Send(m) => {
+                    assert!(m.header("To").unwrap().ends_with(";tag=dev-tag-1"));
+                    m.clone()
+                }
                 other => panic!("expected 200 OK SDP, got {other:?}"),
             };
             let srv_ack_ev = srv

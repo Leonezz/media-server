@@ -294,6 +294,7 @@ fn split_sent_by(raw: &str) -> SipFormatResult<(&str, Option<&str>)> {
 /// Parsed `From`, `To`, or `Contact` address header with optional `tag`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sip_address", spec = media_standards::RFC3261, syntax = "20.20")]
+#[wire_scope(param, doc = "One address parameter outside quoted strings.")]
 #[wire_opaque(extension, doc = "Additional address header parameter.")]
 pub struct SipAddress {
     /// Optional display name of the addressed party.
@@ -308,6 +309,37 @@ impl SipAddress {
     pub fn parse(raw: &str) -> SipFormatResult<Self> {
         <Self as TextInspect>::parse_text(raw)
     }
+
+    fn read_parameter<'a>(
+        c: &mut impl TextCursor<'a>,
+        param: &'a str,
+    ) -> SipFormatResult<Option<&'a str>> {
+        let f = Self::F;
+        let (name, value) = param
+            .split_once('=')
+            .map_or((param, None), |(name, value)| {
+                (name.trim_end(), Some(value.trim_start()))
+            });
+        let is_tag = name.eq_ignore_ascii_case("tag");
+        let token = if param.contains('"') {
+            let Some(inner) = value
+                .filter(|_| !name.contains('"'))
+                .and_then(|raw| quoted_content(raw, |_| {}))
+            else {
+                let field = if is_tag { f.tag } else { f.extension };
+                return c.try_map_redacted_str(field, param, |_| {
+                    Err(SipFormatError::InvalidHeader { header: "Address" })
+                });
+            };
+            Some(inner)
+        } else {
+            value
+        };
+        if is_tag && let Some(tag) = token {
+            return Ok(Some(c.record_str(f.tag, tag)));
+        }
+        c.try_map_redacted_str(f.extension, param, |_| Ok(None))
+    }
 }
 
 impl TextInspect for SipAddress {
@@ -318,33 +350,32 @@ impl TextInspect for SipAddress {
         let f = &Self::F;
         let full = c.remaining_str();
         let trimmed = full.trim();
-        let (display_slice, uri_str, params_str) = if let Some(lt) = trimmed.find('<') {
-            let gt = trimmed[lt..]
-                .find('>')
-                .map(|i| lt + i)
-                .ok_or(SipFormatError::InvalidHeader { header: "Address" })?;
-            let dn = trimmed[..lt].trim().trim_matches('"');
-            let display_slice = (!dn.is_empty()).then_some(dn);
-            (display_slice, &trimmed[lt + 1..gt], &trimmed[gt + 1..])
-        } else if let Some((u, p)) = trimmed.split_once(';') {
-            (None, u.trim(), p)
-        } else {
-            (None, trimmed, "")
-        };
+        let (display_slice, uri_str, params_str) =
+            if let Some((display, address)) = split_unquoted(trimmed, b'<') {
+                let (uri, params) = address
+                    .split_once('>')
+                    .ok_or(SipFormatError::InvalidHeader { header: "Address" })?;
+                let dn = display.trim().trim_matches('"');
+                let display_slice = (!dn.is_empty()).then_some(dn);
+                (display_slice, uri, params)
+            } else if let Some((u, p)) = trimmed.split_once(';') {
+                (None, u.trim(), p)
+            } else {
+                (None, trimmed, "")
+            };
         if let Some(dn) = display_slice {
             c.record_str(f.display_name, dn);
         }
         let uri = c.try_map_redacted_str(f.uri, uri_str, SipUri::parse)?;
         let mut tag = None;
-        for param in params_str.split(';') {
-            if let Some((k, v)) = param.trim().split_once('=')
-                && k.trim().eq_ignore_ascii_case("tag")
-            {
-                let tag_slice = v.trim().trim_matches('"');
-                c.record_str(f.tag, tag_slice);
-                tag = Some(tag_slice.to_owned());
-            } else if !param.trim().is_empty() {
-                c.try_map_redacted_str(f.extension, param.trim(), |_| Ok::<_, SipFormatError>(()))?;
+        for (index, param) in parameters(params_str, b';')
+            .filter(|p| !p.is_empty())
+            .enumerate()
+        {
+            if let Some(value) = c.scope_str_indexed(f.param, index as u32, param, |pc| {
+                Self::read_parameter(pc, param)
+            })? {
+                tag = Some(value.to_owned());
             }
         }
         c.take_bytes(full.len())?;
@@ -498,15 +529,10 @@ impl TextInspect for SipAuthHeader {
             random1: None,
             random2: None,
         };
-        let mut rest = rest.trim();
-        let mut index = 0;
-        while !rest.is_empty() {
-            // Bound every scope by the comma outside a quoted string. A quoted-pair
-            // keeps the following quote or backslash within the attribute value.
-            let (param, tail) = next_auth_parameter(rest);
-            c.scope_str_indexed(f.param, index, param, |pc| out.read_parameter(pc, param))?;
-            rest = tail.trim_start();
-            index += 1;
+        for (index, param) in parameters(rest, b',').enumerate() {
+            c.scope_str_indexed(f.param, index as u32, param, |pc| {
+                out.read_parameter(pc, param)
+            })?;
         }
         c.take_bytes(full.len())?;
         Ok(out)
@@ -524,7 +550,9 @@ impl fmt::Debug for SipAuthHeader {
     }
 }
 
-fn next_auth_parameter(input: &str) -> (&str, &str) {
+// RFC 3261 §25.1: a quoted-pair keeps the next quote or backslash inside
+// the quoted string. Return original slices so both cursors use wire offsets.
+fn split_unquoted(input: &str, delimiter: u8) -> Option<(&str, &str)> {
     let mut quoted = false;
     let mut escaped = false;
     for (offset, b) in input.bytes().enumerate() {
@@ -532,11 +560,25 @@ fn next_auth_parameter(input: &str) -> (&str, &str) {
             _ if escaped => escaped = false,
             b'\\' if quoted => escaped = true,
             b'"' => quoted = !quoted,
-            b',' if !quoted => return (input[..offset].trim_end(), &input[offset + 1..]),
+            _ if b == delimiter && !quoted => {
+                return Some((&input[..offset], &input[offset + 1..]));
+            }
             _ => {}
         }
     }
-    (input.trim_end(), &input[input.len()..])
+    None
+}
+
+fn parameters(mut input: &str, delimiter: u8) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        input = input.trim_start();
+        if input.is_empty() {
+            return None;
+        }
+        let (param, rest) = split_unquoted(input, delimiter).unwrap_or((input, ""));
+        input = rest;
+        Some(param.trim_end())
+    })
 }
 
 fn invalid_auth_attribute() -> SipFormatError {
@@ -545,23 +587,30 @@ fn invalid_auth_attribute() -> SipFormatError {
     }
 }
 
+// Validate quoted-pairs without allocating for opaque address parameters.
+// A caller that needs the decoded value can consume the unescaped characters.
+fn quoted_content(raw: &str, mut emit: impl FnMut(char)) -> Option<&str> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => emit(chars.next()?),
+            '"' => return None,
+            ch => emit(ch),
+        }
+    }
+    Some(inner)
+}
+
 fn auth_attribute_value(raw: &str) -> SipFormatResult<String> {
-    let Some(inner) = raw.strip_prefix('"') else {
+    if !raw.starts_with('"') {
         if raw.is_empty() || raw.contains('"') {
             return Err(invalid_auth_attribute());
         }
         return Ok(raw.to_owned());
-    };
-    let inner = inner.strip_suffix('"').ok_or_else(invalid_auth_attribute)?;
-    let mut value = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => value.push(chars.next().ok_or_else(invalid_auth_attribute)?),
-            '"' => return Err(invalid_auth_attribute()),
-            ch => value.push(ch),
-        }
     }
+    let mut value = String::with_capacity(raw.len());
+    quoted_content(raw, |ch| value.push(ch)).ok_or_else(invalid_auth_attribute)?;
     Ok(value)
 }
 
@@ -1078,15 +1127,44 @@ impl TextInspect for SipMessage {
     }
 }
 
+/// RFC 5626 §3.5.1 transport keep-alives, outside SIP messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SipKeepAlive {
+    Ping,
+    Pong,
+}
+
+impl SipKeepAlive {
+    pub const fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Ping => b"\r\n\r\n",
+            Self::Pong => b"\r\n",
+        }
+    }
+}
+
 /// Framing status for streaming SIP over TCP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SipFrameStatus {
     NeedMoreData,
+    KeepAlive(SipKeepAlive),
     Frame { len: usize },
 }
 
 /// Inspect a TCP receive buffer for one complete SIP message (`\r\n\r\n` + `Content-Length`).
 pub fn extract_sip_frame(buf: &[u8]) -> SipFormatResult<SipFrameStatus> {
+    // RFC 3261 §7.5 allows leading CRLFs. Keep an ambiguous prefix until
+    // another byte distinguishes a single CRLF from a split ping.
+    let ping = SipKeepAlive::Ping.as_bytes();
+    if buf.starts_with(ping) {
+        return Ok(SipFrameStatus::KeepAlive(SipKeepAlive::Ping));
+    }
+    if ping.starts_with(buf) {
+        return Ok(SipFrameStatus::NeedMoreData);
+    }
+    if buf.starts_with(SipKeepAlive::Pong.as_bytes()) {
+        return Ok(SipFrameStatus::KeepAlive(SipKeepAlive::Pong));
+    }
     let search_end = buf.len().min(MAX_SIP_HEADER_BYTES + 4);
     let Some(sep_pos) = buf[..search_end].windows(4).position(|w| w == b"\r\n\r\n") else {
         if buf.len() > MAX_SIP_HEADER_BYTES + 4 {
@@ -1263,6 +1341,84 @@ mod field_tests {
             "abc"
         );
         assert!(!format!("{:?}", r.tree).contains("PRIVATE"));
+    }
+
+    #[test]
+    fn address_parameters_preserve_quoted_semicolons_and_later_tags() {
+        for (base, note) in [
+            ("<sip:cam@host>", r#"x-note="left;right""#),
+            ("sip:cam@host", r#"x-note="left;tag=PRIVATE;right""#),
+            (
+                "<sip:cam@host;transport=tcp>",
+                r#"x-note="入口\";PRIVATE;right\\""#,
+            ),
+            ("sip:cam@host", r#"x-note="<PRIVATE>;tag=ignored""#),
+            (r#""入口 <cam>" <sip:cam@host>"#, r#"x-note=";""#),
+            ("sip:cam@host", r#"x-note="""#),
+        ] {
+            let raw = format!("{base}; {note} ; TaG = real ;flag");
+            let report = SipAddress::inspect_text(&raw);
+            let address = report.parsed.unwrap();
+            assert_eq!(address, SipAddress::parse(&raw).unwrap());
+            assert_eq!(address.tag.as_deref(), Some("real"));
+            assert_eq!(address.uri.host, "host");
+            for (path, span) in [
+                ("param[0].extension", note),
+                ("param[1].tag", "real"),
+                ("param[2].extension", "flag"),
+            ] {
+                let node = report
+                    .tree
+                    .find_by_path(path)
+                    .unwrap_or_else(|| panic!("{path}"));
+                assert_eq!(&raw[node.span.byte_range()], span);
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+            }
+            assert!(report.tree.find_by_path("param[3]").is_none());
+            assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+        }
+
+        let input = r#"<sip:cam@host>;x-note="left;tag=PRIVATE;right""#;
+        let message = SipMessage::response(200, "OK")
+            .with_header("From", input)
+            .with_header("To", input)
+            .with_header("Contact", input);
+        for address in [
+            message.from_addr().unwrap(),
+            message.to_addr().unwrap(),
+            message.contact().unwrap().unwrap(),
+        ] {
+            assert!(address.tag.is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_address_quotes_fail_at_the_redacted_parameter() {
+        for param in [
+            r#"x-note="PRIVATE;tag=fake"#,
+            r#"x-note="PRIVATE\""#,
+            r#"x-note="PRIVATE\"#,
+            r#"x-note="PRIVATE"tail"#,
+            r#"x-note=PRIV"ATE""#,
+        ] {
+            let raw = format!("<sip:cam@host>;tag=real;{param}");
+            let report = SipAddress::inspect_text(&raw);
+            for result in [report.parsed, SipAddress::parse(&raw)] {
+                assert!(matches!(
+                    result,
+                    Err(SipFormatError::InvalidHeader { header: "Address" })
+                ));
+            }
+            let node = report.tree.find_by_path("param[1].extension").unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(&raw[node.span.byte_range()], param);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            assert!(report.tree.find_by_path("param[0].tag").is_some());
+            assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+        }
     }
 
     #[test]
