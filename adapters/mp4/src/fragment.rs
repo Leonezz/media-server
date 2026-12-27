@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet},
     num::NonZeroU32,
 };
@@ -127,6 +128,8 @@ pub struct DurationBinding {
 
 /// Layout outcome for the same sample as a [`DurationBinding`]. Success
 /// describes this row only and does not imply commitment of the fragment.
+/// A later traf can precede this row in decode order. In that case use
+/// [`FragmentIndex::samples`] for the final positions of clock discontinuities.
 pub type FragmentRowResult<'a> = Result<&'a TrackSample, &'a FragmentIssue>;
 
 // A constraint in a later traf applies to the entire track, including earlier
@@ -213,7 +216,7 @@ pub(crate) fn resolve_selected_samples<'a>(
         |id| tracks().find(|t| t.track_id == id),
         |id| alternates.get(&id).map(|t| &**t),
         true,
-        |binding, row, sample_in_traf| {
+        |binding, row, sample_in_traf, _| {
             on_duration(binding, row);
             let Ok(record) = row else { return };
 
@@ -236,14 +239,14 @@ pub(crate) fn resolve_selected_samples<'a>(
             ));
         },
     )?;
-    out.sort_by_key(|(s, _, _)| s.sample.dts_ns);
+    out.sort_by(|a, b| decode_order(&a.0.sample, &b.0.sample));
     for track in selected
         .into_iter()
         .flatten()
         .chain(alternates.into_values())
     {
-        if let Some(&ticks) = next.advances.get(&track.track_id) {
-            track.next_dts_ticks = ticks;
+        if let Some(advance) = next.advances.get(&track.track_id) {
+            track.next_dts_ticks = advance.next;
         }
     }
     Ok(out)
@@ -256,6 +259,7 @@ pub struct TrackSample {
     pub track_id: u32,
     pub sample: IndexedSample,
     pub flags_explicit: bool,
+    /// First readable sample after a lost row or an overlapping decode interval.
     pub after_gap: bool,
     /// First unsupported visual mapping in an inventory with group bindings.
     pub visual_group: Option<FourCC>,
@@ -282,6 +286,7 @@ pub struct FragmentIndex {
     /// First failure per affected traf. Bound diagnostics even when one
     /// invalid offset propagates to thousands of subsequent samples.
     pub issues: Vec<FragmentIssue>,
+    /// A track can lose continuity even without a following row in this moof.
     pub trailing_gaps: HashSet<u32>,
 }
 
@@ -348,14 +353,14 @@ fn index_decoded_fragment(
     let mut samples = Vec::new();
     let mut visual_group_conflicts = Vec::new();
     let mut active = None;
-    let resolved = resolve_layout(
+    let mut resolved = resolve_layout(
         moof,
         moof_offset,
         all_trex,
         |id| tracks.get(&id),
         |_| None,
         false,
-        |binding, row, sample_in_traf| {
+        |binding, row, sample_in_traf, after_gap| {
             on_duration(binding, row);
             if sample_in_traf == 0 {
                 active = groups
@@ -369,18 +374,30 @@ fn index_decoded_fragment(
             let visual_group = active.as_mut().and_then(|g| g.next_sample());
             if let Ok(item) = row {
                 samples.push(TrackSample {
+                    after_gap,
                     visual_group,
                     ..*item
                 });
             }
         },
     )?;
-    for (id, ticks) in resolved.advances {
-        if let Some(track) = tracks.get_mut(&id) {
-            track.next_dts_ticks = ticks;
+    samples.sort_by(|a, b| decode_order(&a.sample, &b.sample));
+    // Multiple trafs of one track may be stored out of decode order.
+    // Only an actual overlap in that order breaks the indexed history.
+    if !resolved.overlaps.is_empty() {
+        for row in &mut samples {
+            if let Some(next) = resolved.overlaps.get_mut(&row.track_id) {
+                let clock = row.sample.clock;
+                row.after_gap |= next.is_some_and(|end| clock.dts < end);
+                *next = clock.dts.checked_add(u64::from(clock.duration));
+            }
         }
     }
-    samples.sort_by_key(|s| s.sample.dts_ns);
+    for (id, advance) in resolved.advances {
+        if let Some(track) = tracks.get_mut(&id) {
+            track.next_dts_ticks = advance.next;
+        }
+    }
     Ok(FragmentIndex {
         declared_counts: crate::inventory::counts_from_moof(moof),
         visual_group_conflicts,
@@ -390,9 +407,34 @@ fn index_decoded_fragment(
     })
 }
 
+// Track timescales can exceed 1 GHz. Retain the fractional nanosecond
+// on ties so two contiguous samples in reverse byte order cannot look
+// like a rollback. Edit shifts are already included in the integer part.
+fn decode_order(a: &IndexedSample, b: &IndexedSample) -> Ordering {
+    a.dts_ns.cmp(&b.dts_ns).then_with(|| {
+        // Both remainders and denominators fit u32, so each cross product fits u64.
+        let fraction = |row: &IndexedSample| {
+            let scale = u64::from(row.clock.timescale.get());
+            (row.clock.dts % scale * 1_000_000_000 % scale, scale)
+        };
+        let (x, xs) = fraction(a);
+        let (y, ys) = fraction(b);
+        (x * ys).cmp(&(y * xs))
+    })
+}
+
+// In a multi-traf moof a new anchor can be earlier than the last
+// sample's start (check in DTS order), or inside its duration (a cut).
+struct Advance {
+    last: Option<u64>,
+    next: Option<u64>,
+}
+
 #[derive(Default)]
 struct Layout {
-    advances: HashMap<u32, Option<u64>>,
+    advances: HashMap<u32, Advance>,
+    // Only allocated for tracks whose trafs need a check after DTS sorting.
+    overlaps: HashMap<u32, Option<u64>>,
     issues: Vec<FragmentIssue>,
     gaps: HashSet<u32>,
 }
@@ -404,7 +446,7 @@ fn resolve_layout<'a>(
     track: impl Fn(u32) -> Option<&'a TrackFragmentDefaults>,
     alternate: impl Fn(u32) -> Option<&'a TrackFragmentDefaults>,
     strict: bool,
-    mut visit: impl FnMut(DurationBinding, FragmentRowResult<'_>, usize),
+    mut visit: impl FnMut(DurationBinding, FragmentRowResult<'_>, usize, bool),
 ) -> Mp4AdapterResult<Layout> {
     let mut prev_traf_end = Some(moof_offset);
     let mut layout = Layout::default();
@@ -450,13 +492,36 @@ fn resolve_layout<'a>(
             prev_traf_end = base;
             continue;
         }
-        let mut dts = traf.tfdt.map(|t| t.base_media_decode_time).or_else(|| {
-            layout
-                .advances
-                .get(&track_id)
-                .copied()
-                .unwrap_or_else(|| clock.and_then(|t| t.next_dts_ticks))
-        });
+        let prior = layout.advances.get(&track_id);
+        let previous = prior.and_then(|a| a.last);
+        let expected = prior.map_or_else(|| clock.and_then(|t| t.next_dts_ticks), |a| a.next);
+        let mut dts = traf.tfdt.map(|t| t.base_media_decode_time).or(expected);
+        // ISO/IEC 14496-12:2026 §8.8.12.1. A later tfdt may extend
+        // the preceding sample (even a zero-duration one). An earlier
+        // anchor overlaps it. Keep the exact new clock for inspection,
+        // but never carry decoder history across the overlap. A traf
+        // with only tfdt can establish this boundary without a sample.
+        let mut local_overlap = false;
+        if let (Some(state), Some(start), Some(end)) = (state, dts, expected)
+            && start < end
+        {
+            if moof.trafs.len() > 1
+                && (prior.is_none() || previous.is_some())
+                && traf.truns.iter().any(|r| !r.samples.is_empty())
+            {
+                // Report the local decision in syntax order. An earlier
+                // traf may follow, so place the actual cut after sorting.
+                // Keep physical gaps and sample-less anchors independent.
+                local_overlap = previous.is_none_or(|last| start >= last);
+                layout
+                    .overlaps
+                    .entry(track_id)
+                    .or_insert(state.next_dts_ticks);
+            } else {
+                layout.gaps.insert(track_id);
+            }
+        }
+        let mut last = None;
         let mut run_start = 0usize;
         for (run_index, trun) in traf.truns.iter().enumerate() {
             if let Some(rel) = trun.data_offset {
@@ -472,6 +537,7 @@ fn resolve_layout<'a>(
                     .zip(size)
                     .and_then(|(n, len)| n.checked_add(u64::from(len)));
                 let current = dts;
+                last = current;
                 let duration = default_duration.resolve(s);
                 dts = current
                     .zip(duration.ticks())
@@ -508,7 +574,7 @@ fn resolve_layout<'a>(
                         reason,
                     };
                     if let Some(state) = state {
-                        visit(decision(state), Err(&issue), sample_in_traf);
+                        visit(decision(state), Err(&issue), sample_in_traf, false);
                         if strict {
                             return Err(Mp4AdapterError::FragmentLayout(issue));
                         }
@@ -534,6 +600,7 @@ fn resolve_layout<'a>(
                     composition_offset: s.composition_time_offset.unwrap_or(0),
                     duration: duration.ticks().expect("checked duration"),
                 };
+                let after_gap = layout.gaps.remove(&track_id);
                 visit(
                     decision(state),
                     Ok(&TrackSample {
@@ -550,16 +617,23 @@ fn resolve_layout<'a>(
                             sample_description_index,
                         },
                         flags_explicit: flags.is_some(),
-                        after_gap: layout.gaps.remove(&track_id),
+                        after_gap: after_gap || (local_overlap && sample_in_traf == 0),
                         visual_group: None,
                     }),
                     sample_in_traf,
+                    after_gap,
                 );
             }
             run_start += trun.samples.len();
         }
-        if clock.is_some() {
-            layout.advances.insert(track_id, dts);
+        // Commit the end of the last sample in decode order, not the
+        // largest duration end. A recovered short row may itself end
+        // before the preceding overlapping row. Never hide a lost clock.
+        let earlier = dts.is_some() && last.zip(previous).is_some_and(|(a, b)| a < b);
+        if clock.is_some() && !earlier {
+            layout
+                .advances
+                .insert(track_id, Advance { last, next: dts });
         }
         prev_traf_end = cursor;
     }
