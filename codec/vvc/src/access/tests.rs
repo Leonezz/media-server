@@ -563,6 +563,103 @@ fn two_slices() -> Vec<VvcNalUnit> {
 }
 
 #[test]
+fn qp_subdivision_is_bounded_by_the_active_slice_partition_constraints() {
+    let units = two_slices();
+    let pps = edited(&units[1], |bytes| bytes[8] |= 0x04);
+    let cfg = VvcConfig::try_new(None, units[0].clone(), pps).unwrap();
+    // CTU log2 = 6, minimum luma QT log2 = 3, maximum MTT depth = 3.
+    // Both bounds are 2 * (6 - 3 + 3) = 12 in this SPS.
+    for (field, valid, invalid) in [
+        (
+            "ph_cu_qp_delta_subdiv_intra_slice",
+            &[0x88, 0x00, 0x37][..],
+            &[0x88, 0x00, 0x3b][..],
+        ),
+        (
+            "ph_cu_qp_delta_subdiv_inter_slice",
+            &[0x28, 0x00, 0x34, 0x30][..],
+            &[0x28, 0x00, 0x38, 0x30][..],
+        ),
+    ] {
+        let valid = Bytes::copy_from_slice(valid);
+        let report = VvcPictureHeader::inspect_bytes_with(valid.clone(), &cfg);
+        let ph = report.parsed.unwrap();
+        assert_eq!(
+            VvcPictureHeader::decode_wire_with(&mut ByteReader::from_bytes(valid.clone()), &cfg,)
+                .unwrap(),
+            ph
+        );
+        assert_eq!(
+            ph.ph_cu_qp_delta_subdiv_intra_slice
+                .or(ph.ph_cu_qp_delta_subdiv_inter_slice),
+            Some(12)
+        );
+        assert_coverage(&report.tree, valid.len());
+        let data = Bytes::copy_from_slice(invalid);
+        let mut plain = ByteReader::from_bytes(data.clone());
+        let err = VvcPictureHeader::decode_wire_with(&mut plain, &cfg).unwrap_err();
+        let report = VvcPictureHeader::inspect_bytes_with(data, &cfg);
+        assert_eq!(err.to_string(), report.parsed.unwrap_err().to_string());
+        assert!(matches!(err, VvcCodecError::InvalidField { field: f, value: 13 } if f == field));
+        let node = report.tree.find_by_path(&format!("rbsp.{field}")).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.start, BitPos::new(1, 7));
+        assert_eq!(node.span.end, BitPos::new(2, 6));
+    }
+}
+
+#[test]
+fn referenced_lmcs_widths_and_pivots_use_the_active_sequence_bit_depth() {
+    use VvcNaluType::PrefixApsNut;
+    // 10-bit sequence, OrgCW = 64. One active bin can have width 8..=511.
+    let mut units = vtm()[..7].to_vec();
+    for bytes in [
+        &[0x20, 0x42, 0x06, 0xe2, 0x80][..], // width 8
+        &[0x20, 0x42, 0x02, 0x77, 0xe4],     // width 511
+        &[0x20, 0x47, 0x9b, 0x7d, 0x34],     // pivots 0, 9, 32
+    ] {
+        units[3] = nal(PrefixApsNut, bytes);
+        VvcAccessUnit::try_new(None, units.clone()).unwrap();
+    }
+    // A stored but unreferenced APS must not fail the picture.
+    units.insert(4, nal(PrefixApsNut, &[0x21, 0x70, 0x00, 0x04]));
+    VvcAccessUnit::try_new(None, units.clone()).unwrap();
+    for bytes in [
+        &[0x20, 0x42, 0x06, 0xe6, 0x80][..], // width 7
+        &[0x20, 0x42, 0x02, 0x78, 0x04],     // width 512
+        &[0x20, 0xc2, 0x06, 0xe2, 0x68],     // width 8 plus chroma offset -1
+        &[0x20, 0x47, 0x9b, 0x7e, 0xf4],     // pivots 0, 9, 18
+        &[0x20, 0x70, 0x00, 0x04],           // 16 * 64 exceeds 1023
+    ] {
+        units[3] = nal(PrefixApsNut, bytes);
+        assert!(
+            matches!(VvcAccessUnit::try_new(None, units.clone()),
+            Err(VvcCodecError::InvalidPicture { reason }) if reason.contains("LMCS")),
+            "{bytes:x?}"
+        );
+    }
+}
+
+#[test]
+fn scaling_list_chroma_must_match_the_referencing_sequence() {
+    let mut units = vtm()[..7].to_vec();
+    for (bytes, valid) in [
+        (&[0x40, 0x7f, 0xff, 0xe8][..], false),
+        (&[0x40, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfd][..], true),
+    ] {
+        units.insert(4, nal(VvcNaluType::PrefixApsNut, bytes));
+        let au = VvcAccessUnit::try_new(None, units.clone()).unwrap();
+        assert_eq!(
+            au.config()
+                .require_aps(crate::VvcApsType::Scaling, 0, 0, None)
+                .is_ok(),
+            valid
+        );
+        units.remove(4);
+    }
+}
+
+#[test]
 fn separate_picture_header_requires_a_complete_ordered_slice_grid() {
     let units = two_slices();
     let au = VvcAccessUnit::try_new(None, units.clone()).unwrap();

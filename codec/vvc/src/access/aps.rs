@@ -101,6 +101,45 @@ pub struct VvcLmcsData {
 }
 
 impl VvcLmcsData {
+    /// §7.4.3.19, equations (93)–(99). The same APS can be stored across
+    /// sequence changes. Only its use by a picture depends on the bit depth.
+    pub(super) fn check_depth(&self, bit_depth: u8) -> Result<(), &'static str> {
+        if self.lmcs_delta_cw_prec_minus1 > bit_depth - 2 {
+            return Err("LMCS precision exceeds sequence bit depth");
+        }
+        let signed = |value: i32, sign: Option<bool>| {
+            if sign == Some(true) { -value } else { value }
+        };
+        let chroma_delta = signed(
+            i32::from(self.lmcs_delta_abs_crs.unwrap_or(0)),
+            self.lmcs_delta_sign_crs_flag,
+        );
+        let levels = 1_i32 << bit_depth;
+        let nominal = levels / i32::from(LMCS_BINS);
+        let widths = (nominal >> 3)..(nominal << 3);
+        let step = 1_i32 << (bit_depth - 5);
+        let mut pivot = 0;
+        for (&magnitude, &sign) in self
+            .lmcs_delta_abs_cw
+            .iter()
+            .zip(&self.lmcs_delta_sign_cw_flag)
+        {
+            let width = nominal + signed(i32::from(magnitude), sign);
+            if !widths.contains(&width) || !widths.contains(&(width + chroma_delta)) {
+                return Err("LMCS codeword width outside sequence range");
+            }
+            let next = pivot + width;
+            if next >= levels {
+                return Err("LMCS codeword sum exceeds sequence range");
+            }
+            if pivot % step != 0 && pivot / step == next / step {
+                return Err("LMCS pivots lie in the same quantization interval");
+            }
+            pivot = next;
+        }
+        Ok(())
+    }
+
     fn decode(b: &mut impl BitCursor, chroma: bool) -> VvcCodecResult<Self> {
         let f = &Self::F;
         let lmcs_min_bin_idx = bounded_ue(b, f.lmcs_min_bin_idx, LMCS_BINS - 1)?;
