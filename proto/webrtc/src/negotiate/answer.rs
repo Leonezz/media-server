@@ -17,8 +17,8 @@ use super::{
     media::{direction, has_rtcp_rsize},
     remote::{RemoteKind, RemoteTransport},
     tracks::{
-        collect_tracks_msid_semantic, extract_fec_fr_ssrc, extract_media_msids,
-        extract_media_ssrcs, remote_msid_semantic,
+        apply_whip_simulcast_answer, collect_tracks_msid_semantic, extract_fec_fr_ssrc,
+        extract_media_msids, extract_media_ssrcs, remote_msid_semantic,
     },
 };
 use crate::errors::{WebRtcProtoError, WebRtcProtoResult};
@@ -216,7 +216,11 @@ impl Answer {
                     None
                 }
             };
-            extensions.merge(&NegotiatedExtMap::for_media(sdp, media, pt));
+            let video_extensions = NegotiatedExtMap::for_media(sdp, media, pt);
+            if !receiving && matches!(peer, RemoteKind::ServerAnswer) {
+                apply_whip_simulcast_answer(media, &mut track, &mut video_fec, &video_extensions)?;
+            }
+            extensions.merge(&video_extensions);
             accepted_count += 1;
             let has_rsize = has_rtcp_rsize(media);
             all_rtcp_rsize &= has_rsize;

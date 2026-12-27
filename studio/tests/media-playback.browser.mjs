@@ -391,5 +391,5 @@ try {
   }
   await browser?.close();
   await site?.close();
-  await rm(temp, { recursive: true, force: true });
+  await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

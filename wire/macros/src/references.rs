@@ -148,7 +148,6 @@ impl References {
         self.spec.is_none() && self.direct.is_empty() && self.additional.is_empty()
     }
 
-    #[cfg(test)]
     pub fn inheritable(&self) -> bool {
         let inherited = |role: &Option<Ident>| {
             role.as_ref()
@@ -196,12 +195,19 @@ pub(super) fn option<T: quote::ToTokens>(x: Option<T>) -> TokenStream {
     }
 }
 
+pub(super) enum FieldSource {
+    Local,
+    Direct,
+    Inherited,
+}
+
 #[derive(Default)]
 pub(super) struct Metadata {
     pub refs: References,
     policy: Option<Ident>,
     note: Option<String>,
     values: Option<Path>,
+    quantity: Option<Ident>,
 }
 
 impl Metadata {
@@ -215,6 +221,13 @@ impl Metadata {
             }
             Meta::NameValue(nv) if nv.path.is_ident("values") => {
                 set(&mut self.values, path(&nv.value)?, meta)?;
+            }
+            Meta::NameValue(nv) if nv.path.is_ident("quantity") => {
+                set(
+                    &mut self.quantity,
+                    path(&nv.value)?.require_ident()?.clone(),
+                    meta,
+                )?;
             }
             _ => return self.refs.parse(meta),
         }
@@ -230,7 +243,25 @@ impl Metadata {
         self.policy.as_ref().is_some_and(|p| p == "local")
     }
 
+    /// A value table describes code points, not the field itself. Only
+    /// syntax and semantics are inherited, as in NodeSemantics::sources.
+    pub fn field_source(&self, owner: &Self) -> Option<FieldSource> {
+        if self.is_local() {
+            Some(FieldSource::Local)
+        } else if !self.refs.is_empty() {
+            Some(FieldSource::Direct)
+        } else {
+            owner.refs.inheritable().then_some(FieldSource::Inherited)
+        }
+    }
+
     pub fn validate(&self, doc: Option<&str>, is_root: bool) -> syn::Result<()> {
+        if is_root && let Some(quantity) = &self.quantity {
+            return Err(Error::new_spanned(
+                quantity,
+                "a quantity describes a scalar field",
+            ));
+        }
         let Some(policy) = &self.policy else {
             return Ok(());
         };
@@ -266,6 +297,11 @@ impl Metadata {
         };
         let summary = option(doc);
         let note = option(self.note.as_ref());
+        let quantity = option(
+            self.quantity
+                .as_ref()
+                .map(|q| quote!(::wire_codec::FieldQuantity::#q)),
+        );
         let refs = self.refs.tokens(parent, "Semantics")?;
         let values = option(
             self.values
@@ -275,7 +311,7 @@ impl Metadata {
         Ok(quote! {
             &::wire_codec::Semantics {
                 citation_policy: ::wire_codec::CitationPolicy::#policy,
-                summary: #summary, note: #note, refs: #refs, values: #values,
+                summary: #summary, note: #note, refs: #refs, values: #values, quantity: #quantity,
             }
         })
     }

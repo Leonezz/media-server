@@ -157,6 +157,20 @@ fn split_length_field_keeps_media_and_http_addresses_separate() {
         .session
         .wire_media_spans(start..start + 4);
     assert_eq!(parts.len(), 2);
+    let session = &engine.active_tab().session;
+    let record = session
+        .frames
+        .iter()
+        .find(|frame| frame.payload_range.contains(&start))
+        .unwrap();
+    let observed = session.payload_shortfall(record.id).unwrap();
+    assert_eq!(observed.prefix.media, start..start + 4);
+    assert_eq!(
+        observed.prefix.wire_coverage,
+        analyzer_core::MappingCoverage::Exact
+    );
+    assert_eq!(observed.prefix.wire_rx, parts);
+    assert!(parts[0].wire.end < parts[1].wire.start);
     engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Transport(
         parts[0].record,
     )));
@@ -173,6 +187,8 @@ fn split_length_field_keeps_media_and_http_addresses_separate() {
     assert!(text.contains("**"), "{text}");
     let text = screen(&mut ui, tab, false, 53, 16);
     assert!(text.contains("Transport > Packet"), "{text}");
+    assert!(text.contains("Sample NAL unit length"), "{text}");
+    assert!(text.contains("14496-15") && text.contains("2022"), "{text}");
     press(&mut ui, &mut engine, Char('b'), true);
     assert_eq!(
         engine.active_tab().navigation_bytes().domain,

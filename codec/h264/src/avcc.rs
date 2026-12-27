@@ -11,6 +11,7 @@ use crate::{errors::H264CodecError, nalu::NalUnit, nalu_type::NALUType, slice::A
 )]
 #[wire_transient(
     nalu_length,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Sample NAL unit length. The active AVC configuration selects the prefix width.",
     semantics = "5.3.3.1"

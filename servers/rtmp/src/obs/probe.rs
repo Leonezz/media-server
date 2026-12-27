@@ -7,10 +7,8 @@ use std::{
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::{NodeGuard, ObservabilityHub, VideoProgress};
-use stream_center::{
-    events::SubscriptionId,
-    gop::{CodedVideoTiming, MediaFrame},
-};
+use stream_center::gop::{CodedVideoTiming, MediaFrame};
+use stream_types::SubscriptionId;
 use uuid::Uuid;
 
 use crate::engine::{RtmpEngineStats, session_engine::RtmpConnectInfo};

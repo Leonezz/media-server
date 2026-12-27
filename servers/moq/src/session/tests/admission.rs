@@ -65,7 +65,7 @@ async fn center_rejections_hide_stream_keys_and_sample_client_and_internal_failu
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let mut session = Session::new().await;
     for id in [0, 2, 4] {
         rejected(
