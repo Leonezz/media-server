@@ -21,9 +21,9 @@ use wire_codec::{ByteReader, ByteWriter, WireEncode, WireEncodeWith};
 use yams_diagnostics::{ContextFrame, Diagnostic, ResultExt, frame};
 
 use super::{
-    ActiveOutboundSubgroup, InboundTrack, InboundUniState, MoqtSessionEngine, MoqtSessionEvent,
-    MoqtTransportAction, ObjectDelivery, ObjectEvent, ObjectMode, OutboundSubgroupKey,
-    OutboundUniContext, SubgroupSource, subscriptions::LiveObject,
+    ActiveOutboundSubgroup, InboundTrack, InboundUniEnd, InboundUniState, MoqtSessionEngine,
+    MoqtSessionEvent, MoqtTransportAction, ObjectDelivery, ObjectEvent, ObjectMode,
+    OutboundSubgroupKey, OutboundUniContext, SubgroupSource, subscriptions::LiveObject,
 };
 
 fn object_failure(
@@ -159,12 +159,12 @@ impl MoqtSessionEngine {
             if self.ignored_inbound_uni.remove(&id) {
                 return;
             }
-            // A complete stream may still be awaiting SUBSCRIBE_OK. Its
-            // successfully received FIN takes precedence over a later reset.
+            // A terminal stream may still be awaiting alias resolution.
+            // A later RESET cannot replace its first FIN or RESET.
             if self
                 .inbound_uni
                 .get(&id)
-                .is_some_and(|state| state.fin_at.is_some())
+                .is_some_and(|state| state.end.is_some())
             {
                 return;
             }
@@ -201,38 +201,21 @@ impl MoqtSessionEngine {
                 return;
             }
             let report_unknown = self.role == crate::underlay_engine::MoqEndpointRole::Client;
-            if let (Some(UniStreamHeader::Subgroup(header)), Some(state)) = (header, removed) {
+            if let (Some(UniStreamHeader::Subgroup(header)), Some(mut state)) = (header, removed) {
+                let end = InboundUniEnd {
+                    received_at: self.now,
+                    reset: Some(code),
+                };
                 if state.recipients.unresolved() {
-                    if report_unknown
-                        && self.alias_can_wait(header.track_alias, state.local_request_end)
-                    {
-                        self.pending_events
-                            .push(MoqtSessionEvent::InboundDataReset {
-                                subgroup: None,
-                                code,
-                            });
+                    if self.alias_can_wait(header.track_alias, state.local_request_end) {
+                        // The prefix and its timestamps have already been charged
+                        // against the unresolved-alias budget.
+                        state.end = Some(end);
+                        self.inbound_uni.insert(id, state);
                     }
                     return;
                 }
-                if self.cfg.object_mode == ObjectMode::Opaque {
-                    self.report_subgroup_end(id, header, &state, Some(code));
-                } else if let Some(binding) = self.inbound_alias_to_track.get(&header.track_alias) {
-                    for &request_id in state.recipients.affected() {
-                        if self.subscriptions.contains_key(&request_id) {
-                            self.pending_events
-                                .push(MoqtSessionEvent::InboundDataReset {
-                                    subgroup: Some((
-                                        binding.track.clone(),
-                                        header.track_alias,
-                                        header.group_id,
-                                        request_id,
-                                    )),
-                                    code,
-                                });
-                        }
-                    }
-                }
-                self.end_inbound_subgroup(id, state.recipients);
+                self.finish_inbound_subgroup(id, header, state, end);
             } else if report_unknown {
                 self.pending_events
                     .push(MoqtSessionEvent::InboundDataReset {
@@ -357,13 +340,18 @@ impl MoqtSessionEngine {
                 resolved_subgroup: None,
                 subgroup_ended: false,
                 recipients: Default::default(),
-                fin_at: None,
+                end: None,
             },
         };
-        if fin {
-            state.fin_at.get_or_insert(received_at);
+        if state.end.is_none() {
+            if fin {
+                state.end = Some(InboundUniEnd {
+                    received_at,
+                    reset: None,
+                });
+            }
+            state.buf.extend_from_slice(data);
         }
-        state.buf.extend_from_slice(data);
         if state.header.is_none() {
             match UniStreamHeader::try_decode(&mut state.buf) {
                 Ok(header) => state.header = header,
@@ -371,7 +359,7 @@ impl MoqtSessionEngine {
             }
         }
         let Some(header) = state.header else {
-            if state.fin_at.is_some() {
+            if state.end.is_some() {
                 self.fail_session(
                     SessionErrorCode::InvalidStreamHeader,
                     "truncated data stream header",
@@ -402,12 +390,10 @@ impl MoqtSessionEngine {
                     }
                     UniStreamHeader::Fetch(header) => self.malformed_objects(&[header.request_id]),
                 }
-                self.evict_inbound_uni_stream(stream_id, state.fin_at.is_some());
+                self.evict_inbound_uni_stream(stream_id, state.end.is_some());
             }
             Err(error) => self.fail_decode(error, "moq.uni_stream"),
-            Ok(Delivery::Discard) => {
-                self.evict_inbound_uni_stream(stream_id, state.fin_at.is_some())
-            }
+            Ok(Delivery::Discard) => self.evict_inbound_uni_stream(stream_id, state.end.is_some()),
             Ok(Delivery::WaitingForAlias) => {
                 self.inbound_uni.insert(stream_id, state);
                 let (streams, bytes) = self.unresolved_inbound_uni_usage();
@@ -422,63 +408,92 @@ impl MoqtSessionEngine {
                     );
                 }
             }
-            Ok(Delivery::Reading) if state.fin_at.is_none() => {
-                self.inbound_uni.insert(stream_id, state);
-            }
-            Ok(Delivery::Reading) if !state.buf.is_empty() => {
-                self.fail_decode(MoqFormatError::TruncatedObject, "moq.uni_stream");
-            }
-            Ok(Delivery::Reading) => match header {
-                UniStreamHeader::Subgroup(header) => {
-                    self.report_subgroup_end(stream_id, header, &state, None);
-                    self.end_inbound_subgroup(stream_id, state.recipients);
+            Ok(Delivery::Reading) => {
+                let Some(end) = state.end else {
+                    self.inbound_uni.insert(stream_id, state);
+                    return;
+                };
+                // RESET only commits complete records. FIN also asserts that
+                // the stream ended on a record boundary.
+                if end.reset.is_none() && !state.buf.is_empty() {
+                    return self.fail_decode(MoqFormatError::TruncatedObject, "moq.uni_stream");
                 }
-                UniStreamHeader::Fetch(header) => {
-                    let subscription = self
-                        .inbound_fetches
-                        .remove(&header.request_id)
-                        .and_then(|fetch| fetch.subscription);
-                    self.pending_events
-                        .push(MoqtSessionEvent::FetchStreamFinished {
-                            request_id: header.request_id,
-                        });
-                    if let Some(subscription) = subscription {
-                        self.end_inbound_stream(subscription, stream_id);
+                match header {
+                    UniStreamHeader::Subgroup(header) => {
+                        self.finish_inbound_subgroup(stream_id, header, state, end);
+                    }
+                    UniStreamHeader::Fetch(header) => {
+                        let subscription = self
+                            .inbound_fetches
+                            .remove(&header.request_id)
+                            .and_then(|fetch| fetch.subscription);
+                        self.pending_events
+                            .push(MoqtSessionEvent::FetchStreamFinished {
+                                request_id: header.request_id,
+                            });
+                        if let Some(subscription) = subscription {
+                            self.end_inbound_stream(subscription, stream_id);
+                        }
                     }
                 }
-            },
+            }
         }
     }
 
-    fn report_subgroup_end(
+    fn finish_inbound_subgroup(
         &mut self,
         stream_id: StreamId,
         header: SubgroupHeader,
-        state: &InboundUniState,
-        reset: Option<StreamResetErrorCode>,
+        state: InboundUniState,
+        end: InboundUniEnd,
     ) {
-        if self.cfg.object_mode != ObjectMode::Opaque {
-            return;
-        }
-        let (Some(subgroup), Some(last)) = (state.resolved_subgroup, state.previous_object) else {
-            return;
-        };
-        for &request_id in state.recipients.affected() {
-            if self.subscriptions.contains_key(&request_id) {
-                self.pending_events.push(MoqtSessionEvent::Object {
-                    request_id,
-                    event: ObjectEvent::SubgroupEnded {
-                        stream_id,
-                        received_at: state.fin_at.unwrap_or(self.now),
-                        group: header.group_id,
-                        subgroup,
-                        last,
-                        end_of_group_on_fin: header.end_of_group_on_fin,
-                        reset,
-                    },
-                });
+        let requests = state
+            .recipients
+            .affected()
+            .iter()
+            .copied()
+            .filter(|id| self.subscriptions.contains_key(id));
+        match self.cfg.object_mode {
+            ObjectMode::Opaque => {
+                if let (Some(subgroup), Some(last)) =
+                    (state.resolved_subgroup, state.previous_object)
+                {
+                    self.pending_events.extend(requests.map(|request_id| {
+                        MoqtSessionEvent::Object {
+                            request_id,
+                            event: ObjectEvent::SubgroupEnded {
+                                stream_id,
+                                received_at: end.received_at,
+                                group: header.group_id,
+                                subgroup,
+                                last,
+                                end_of_group_on_fin: header.end_of_group_on_fin,
+                                reset: end.reset,
+                            },
+                        }
+                    }));
+                }
+            }
+            ObjectMode::Media => {
+                if let Some(code) = end.reset
+                    && let Some(binding) = self.inbound_alias_to_track.get(&header.track_alias)
+                {
+                    self.pending_events.extend(requests.map(|request_id| {
+                        MoqtSessionEvent::InboundDataReset {
+                            subgroup: Some((
+                                binding.track.clone(),
+                                header.track_alias,
+                                header.group_id,
+                                request_id,
+                            )),
+                            code,
+                        }
+                    }));
+                }
             }
         }
+        // A header without a complete object still counts toward PUBLISH_DONE.
+        self.end_inbound_subgroup(stream_id, state.recipients);
     }
 
     fn malformed_objects(&mut self, requests: &[RequestId]) {
@@ -1011,20 +1026,21 @@ impl MoqtSessionEngine {
     }
 
     pub(super) fn replay_pending_uni_streams_for_alias(&mut self, alias: TrackAlias) {
-        let waiting: Vec<(StreamId, bool)> = self
+        let waiting: Vec<StreamId> = self
             .inbound_uni
             .iter()
             .filter_map(|(&sid, st)| match st.header {
                 Some(UniStreamHeader::Subgroup(sh))
                     if sh.track_alias == alias && st.recipients.unresolved() =>
                 {
-                    Some((sid, st.fin_at.is_some()))
+                    Some(sid)
                 }
                 _ => None,
             })
             .collect();
-        for (sid, fin_seen) in waiting {
-            self.handle_uni_stream_data(sid, &[], fin_seen);
+        for sid in waiting {
+            // Feed no new bytes or terminal signal. Both are stored in the stream.
+            self.handle_uni_stream_data(sid, &[], false);
             if let Some(state) = self.inbound_uni.get_mut(&sid) {
                 // A long-lived stream may retain a single partial payload,
                 // but must not pin the previous alias backlog's allocation.
@@ -1053,11 +1069,11 @@ impl MoqtSessionEngine {
                         .iter()
                         .any(|id| self.subscriptions.contains_key(id))
                 };
-                (revoked == Some(sh.track_alias) || orphaned).then_some((sid, st.fin_at.is_some()))
+                (revoked == Some(sh.track_alias) || orphaned).then_some((sid, st.end.is_some()))
             })
             .collect();
-        for (sid, fin_seen) in streams {
-            self.evict_inbound_uni_stream(sid, fin_seen);
+        for (sid, ended) in streams {
+            self.evict_inbound_uni_stream(sid, ended);
             if self.closed {
                 break;
             }
@@ -1070,22 +1086,22 @@ impl MoqtSessionEngine {
             .iter()
             .filter_map(|(&sid, st)| match st.header {
                 Some(UniStreamHeader::Fetch(fh)) if fh.request_id == request_id => {
-                    Some((sid, st.fin_at.is_some()))
+                    Some((sid, st.end.is_some()))
                 }
                 _ => None,
             })
             .collect();
-        for (sid, fin_seen) in matching {
-            self.evict_inbound_uni_stream(sid, fin_seen);
+        for (sid, ended) in matching {
+            self.evict_inbound_uni_stream(sid, ended);
             if self.closed {
                 break;
             }
         }
     }
 
-    pub(super) fn evict_inbound_uni_stream(&mut self, stream_id: StreamId, fin_seen: bool) {
+    pub(super) fn evict_inbound_uni_stream(&mut self, stream_id: StreamId, ended: bool) {
         self.inbound_uni.remove(&stream_id);
-        if !fin_seen {
+        if !ended {
             if self.ignored_inbound_uni.len() >= super::MAX_PENDING_STREAMS {
                 self.fail_session(
                     SessionErrorCode::ProtocolViolation,

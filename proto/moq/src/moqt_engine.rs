@@ -322,7 +322,15 @@ struct InboundUniState {
     resolved_subgroup: Option<SubgroupId>,
     subgroup_ended: bool,
     recipients: SubgroupRecipients,
-    fin_at: Option<Instant>,
+    end: Option<InboundUniEnd>,
+}
+
+/// A subgroup can finish before its track alias is bound. Keep the first
+/// terminal indication with the received bytes until delivery or eviction.
+#[derive(Debug, Clone, Copy)]
+struct InboundUniEnd {
+    received_at: Instant,
+    reset: Option<StreamResetErrorCode>,
 }
 
 #[derive(Debug)]

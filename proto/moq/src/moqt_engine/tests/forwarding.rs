@@ -773,3 +773,185 @@ fn publisher_and_subscriber_timeout_values_combine_after_first_object_overrides(
     assert_eq!(limit.object_deadline(now, true), Some(now + ms(7)));
     assert_eq!(DeliveryTimeouts::default().subgroup_deadline(now), None);
 }
+
+#[test]
+fn early_reset_replays_complete_objects_then_settles_the_counted_subgroup() {
+    for mode in [ObjectMode::Opaque, ObjectMode::Media] {
+        let (mut rx, mut tx) = pair();
+        rx.cfg.object_mode = mode;
+        let id = rx
+            .send_subscribe(
+                track(),
+                Default::default(),
+                None,
+                LocationFilter::None,
+                vec![],
+            )
+            .unwrap();
+        let request = open(&mut rx, &mut tx, id);
+        let alias = tx.accept_subscribe(id, &track(), None, vec![]).unwrap();
+        let MoqtTransportAction::WriteStream { bytes: ok, .. } = tx.drain_actions().pop().unwrap()
+        else {
+            panic!("missing SUBSCRIBE_OK")
+        };
+        let sid = data_stream(Side::Server, 0);
+        let header = SubgroupHeader {
+            track_alias: alias,
+            group_id: GroupId(2),
+            subgroup_id_mode: SubgroupIdMode::FirstObjectId,
+            publisher_priority: None,
+            has_properties: true,
+            end_of_group_on_fin: true,
+            first_object: true,
+        }
+        .encode_to_bytes()
+        .unwrap();
+        let start = rx.now;
+        let at = |n| start + Duration::from_millis(n);
+        rx.handle_uni_stream_data(sid, &header, false);
+        rx.handle_uni_stream_data(sid, &[6, 0], false);
+        rx.set_now(at(1));
+        rx.handle_uni_stream_data(sid, &[2, b'a'], false);
+        rx.set_now(at(2));
+        // Complete two objects. The third payload is interrupted after one byte.
+        rx.handle_uni_stream_data(sid, &[b'b', 0, 0, 1, b'c', 0, 0, 2, b'd'], false);
+        rx.set_now(at(3));
+        let code = StreamResetErrorCode::TooFarBehind;
+        rx.handle_stream_reset(sid, code);
+        rx.set_now(at(4));
+        rx.handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
+        assert!(rx.drain_events().is_empty());
+        assert_eq!(rx.inbound_uni.len(), 1);
+
+        // One request-stream read binds the alias and declares one stream.
+        rx.set_now(at(5));
+        let mut response = ok.to_vec();
+        response.extend_from_slice(&[0x0b, 3, 2, 1, 0]); // PUBLISH_DONE, TrackEnded, count 1
+        rx.handle_bi_stream_data(request, &response, true);
+        let poll = rx.poll();
+        assert!(
+            matches!(poll.actions.as_slice(), [
+            MoqtTransportAction::WriteStream { stream_id, bytes, fin: true }
+        ] if *stream_id == request && bytes.is_empty()),
+            "{poll:?}"
+        );
+        assert!(poll.next_timeout.is_none());
+        let mut events = poll.events.into_iter();
+        assert!(
+            matches!(events.next(), Some(MoqtSessionEvent::ServerSubscribeAccepted {
+            request_id, ..
+        }) if request_id == id)
+        );
+        for (index, payload, first, header) in
+            [(6, &b"ab"[..], at(0), at(1)), (7, &b"c"[..], at(2), at(2))]
+        {
+            let event = events.next().unwrap();
+            match mode {
+                ObjectMode::Opaque => assert!(matches!(event, MoqtSessionEvent::Object {
+                    request_id, event: ObjectEvent::Live {
+                        object, stream_id: Some(stream), received_at, header_received_at
+                    }
+                } if request_id == id && stream == sid && object.location.object == ObjectId(index)
+                    && object.payload == payload && (received_at, header_received_at) == (first, header))),
+                ObjectMode::Media => assert!(matches!(event, MoqtSessionEvent::InboundObject {
+                    request_id, object_id, payload: bytes, ..
+                } if request_id == id && object_id == ObjectId(index) && bytes == payload)),
+            }
+        }
+        match mode {
+            ObjectMode::Opaque => assert!(matches!(events.next(), Some(MoqtSessionEvent::Object {
+                request_id, event: ObjectEvent::SubgroupEnded {
+                    stream_id, received_at, group: GroupId(2), subgroup: SubgroupId(6),
+                    last: ObjectId(7), end_of_group_on_fin: true, reset: Some(reset)
+                }
+            }) if request_id == id && stream_id == sid && received_at == at(3) && reset == code)),
+            ObjectMode::Media => assert!(
+                matches!(events.next(), Some(MoqtSessionEvent::InboundDataReset {
+                subgroup: Some((name, bound, GroupId(2), owner)), code: reset
+            }) if name == track() && bound == alias && owner == id && reset == code)
+            ),
+        }
+        assert!(matches!(events.next(), Some(MoqtSessionEvent::PublishDone {
+            request_id, stream_count: 1, ..
+        }) if request_id == id));
+        assert!(events.next().is_none());
+        assert!(!rx.is_closed() && !rx.has_unsettled_pull_streams());
+    }
+}
+
+#[test]
+fn early_reset_stays_bounded_and_cancellation_needs_no_stop_sending() {
+    for overflow in [false, true] {
+        let (mut rx, mut tx) = pair();
+        rx.cfg.object_mode = ObjectMode::Opaque;
+        let id = rx
+            .send_server_subscribe(track(), Default::default())
+            .unwrap();
+        let request = open(&mut rx, &mut tx, id);
+        let bytes = encode_subgroup_wire(TrackAlias(7), 4);
+        for index in 0..MAX_UNRESOLVED_ALIAS_STREAMS as u64 {
+            let sid = data_stream(Side::Server, index);
+            rx.handle_uni_stream_data(sid, &bytes, false);
+            rx.handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
+        }
+        assert_eq!(rx.inbound_uni.len(), MAX_UNRESOLVED_ALIAS_STREAMS);
+        assert!(rx.drain_events().is_empty());
+        if overflow {
+            let extra = data_stream(Side::Server, MAX_UNRESOLVED_ALIAS_STREAMS as u64);
+            rx.handle_uni_stream_data(extra, &bytes, false);
+            assert!(matches!(
+                rx.drain_actions().as_slice(),
+                [MoqtTransportAction::CloseSession {
+                    code: SessionErrorCode::ProtocolViolation,
+                    ..
+                }]
+            ));
+            assert!(rx.inbound_uni.is_empty());
+            continue;
+        }
+        rx.cancel_request(id);
+        assert!(rx.inbound_uni.is_empty() && rx.ignored_inbound_uni.is_empty());
+        assert!(!rx.has_unsettled_pull_streams());
+        assert!(rx.drain_actions().iter().all(|action| matches!(action,
+            MoqtTransportAction::ResetStream { stream_id, .. } |
+            MoqtTransportAction::StopSending { stream_id, .. } if *stream_id == request
+        )));
+    }
+}
+
+#[test]
+fn early_reset_on_pending_publish_counts_even_without_a_complete_object() {
+    for complete in [false, true] {
+        let (mut tx, mut rx) = pair();
+        rx.cfg.object_mode = ObjectMode::Opaque;
+        let (id, alias) = tx.send_publish(track(), vec![], vec![]).unwrap();
+        let request = open(&mut tx, &mut rx, id);
+        let sid = data_stream(Side::Client, 0);
+        let bytes = encode_subgroup_wire(alias, 4);
+        let len = if complete {
+            bytes.len()
+        } else {
+            bytes.len() - 1
+        };
+        rx.handle_uni_stream_data(sid, &bytes[..len], false);
+        rx.handle_stream_reset(sid, StreamResetErrorCode::DeliveryTimeout);
+        assert!(rx.drain_events().is_empty());
+        rx.accept_publish(id, track(), alias);
+        let events = rx.drain_events();
+        if complete {
+            assert!(matches!(events.as_slice(), [
+                MoqtSessionEvent::Object {request_id: live, event: ObjectEvent::Live { .. }},
+                MoqtSessionEvent::Object {request_id: end, event: ObjectEvent::SubgroupEnded {
+                    stream_id, reset: Some(StreamResetErrorCode::DeliveryTimeout), ..
+                }}
+            ] if *live == id && *end == id && *stream_id == sid));
+        } else {
+            assert!(events.is_empty(), "{events:?}");
+        }
+        rx.handle_bi_stream_data(request, &[0x0b, 3, 2, 1, 0], true);
+        assert!(matches!(rx.drain_events().as_slice(), [
+            MoqtSessionEvent::PublishDone {request_id, stream_count: 1, ..}
+        ] if *request_id == id));
+        assert!(!rx.is_closed() && !rx.has_unsettled_pull_streams());
+    }
+}
