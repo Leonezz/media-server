@@ -10,7 +10,7 @@ import {
 } from '@xyflow/react';
 import { useStudioStore } from '@/core/store';
 import { downstreamNodes, nodeKey, subscriptionCounts } from '@/domains/association';
-import { domainFor, projectNode } from '@/domains/telemetry';
+import { domainFor, projectNode, videoFormat } from '@/domains/telemetry';
 import { formatKbps, shortId } from '@/lib/utils';
 import type {
   NodeReport,
@@ -182,7 +182,7 @@ export function StreamTopology({
     const qWarn = inQ >= 16 || mixQ >= 24 || subMaxQ >= 16;
 
     const codecLine = vc
-      ? `${vc.codec} ${vc.profile_name} ${vc.width}×${vc.height}${
+      ? `${videoFormat(vc).summary}${
           ac ? ` · ${ac.codec} ${ac.sample_rate / 1000}kHz ${ac.channels}ch` : ' · 单视频轨'
         }`
       : '等待视频编码配置帧';

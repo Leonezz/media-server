@@ -23,8 +23,8 @@ use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
         HttpBodyKind, ManifestKind, TapBoxPosition, TapDeliveryStep, TapDir, TapEvent,
-        TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapRtpAdmission, TapRtpSource, TapRtxSkip,
-        TapSampleSource, TapSignalingEvent, TapTransportKind, TapUnitId,
+        TapFrameSource, TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapRtpAdmission,
+        TapRtpSource, TapRtxSkip, TapSignalingEvent, TapTransportKind, TapUnitId,
     },
 };
 use flv_formats::{file, header::FLVHeader, tag::flv_tag_header::FLVTagType};
@@ -85,7 +85,7 @@ struct PendingFrame {
     frame: Option<FrameId>,
     units: Option<Vec<TapUnitId>>,
     missing_fragments: u16,
-    source: Option<TapSampleSource>,
+    source: Option<TapFrameSource>,
 }
 
 #[derive(Default)]
@@ -398,6 +398,8 @@ pub struct LiveSessionAccumulator {
     mp4: Mp4Delivery,
     mp4_streams: HashMap<TapUnitId, Mp4Stream>,
     ts_epoch: u64,
+    ts_vvc: analyzer_inputs::ingest::mpegts::VvcIndex,
+    ts_vvc_tracks: HashMap<u16, TrackId>,
     ts_delivered: usize,
     ts_pmt_pid: Option<u16>,
     ts_pat_asm: LivePsiAssembler,
@@ -477,6 +479,8 @@ impl LiveSessionAccumulator {
             mp4: Mp4Delivery::default(),
             mp4_streams: HashMap::new(),
             ts_epoch: 0,
+            ts_vvc: Default::default(),
+            ts_vvc_tracks: HashMap::new(),
             ts_delivered: 0,
             ts_pmt_pid: None,
             ts_pat_asm: LivePsiAssembler::default(),
@@ -514,9 +518,12 @@ impl LiveSessionAccumulator {
         let Some(pending) = self.lineage.frames.get(&seq) else {
             return;
         };
-        let (Some(source), Some(units)) = (pending.source, pending.units.as_ref()) else {
+        let (Some(TapFrameSource::IsoBmff(source)), Some(units)) =
+            (pending.source.as_ref(), pending.units.as_ref())
+        else {
             return;
         };
+        let source = *source;
         let Some(&init) = self.lineage.packets.get(&source.init) else {
             return;
         };
@@ -690,24 +697,36 @@ impl LiveSessionAccumulator {
             return;
         };
         let missing_fragments = pending.missing_fragments;
-        self.lineage.frames.remove(&seq);
+        let origin = self
+            .lineage
+            .frames
+            .remove(&seq)
+            .expect("pending TS frame")
+            .source;
         let media = self.ts_media.remove(&seq).expect("checked");
+        let source_pid = match &origin {
+            Some(TapFrameSource::MpegTsVvc(vvc)) => Some(vvc.pid),
+            Some(TapFrameSource::MpegTsVvcConfig { pid, .. }) => Some(*pid),
+            _ => None,
+        };
         let track_id = match &media {
             StreamMediaFrame::VideoConfig { config, .. } => {
                 let codec = match codec_common::video::VideoCodecCommon::from(config.as_ref()) {
                     codec_common::video::VideoCodecCommon::AVC => analyzer_inputs::codecs::AVC,
                     codec_common::video::VideoCodecCommon::HEVC => analyzer_inputs::codecs::HEVC,
+                    codec_common::video::VideoCodecCommon::VVC => analyzer_inputs::codecs::VVC,
                     other => CodecKind::Unknown(format!("{other:?}")),
                 };
-                self.video_track(&codec, None)
+                self.ts_video_track(&codec, source_pid)
             }
             StreamMediaFrame::Video { frame_info, .. } => {
                 let codec = match frame_info.codec_id {
                     codec_common::video::VideoCodecCommon::AVC => analyzer_inputs::codecs::AVC,
                     codec_common::video::VideoCodecCommon::HEVC => analyzer_inputs::codecs::HEVC,
+                    codec_common::video::VideoCodecCommon::VVC => analyzer_inputs::codecs::VVC,
                     other => CodecKind::Unknown(format!("{other:?}")),
                 };
-                self.video_track(&codec, None)
+                self.ts_video_track(&codec, source_pid)
             }
             StreamMediaFrame::AudioConfig { config, .. } => {
                 let codec = analyzer_inputs::ingest::mpegts::audio_codec_from_config(config);
@@ -752,22 +771,68 @@ impl LiveSessionAccumulator {
         let acfg = self.ts_audio_cfg.get(&track_id).copied();
         let audio_cursor = self.ts_audio_cursors.entry(track_id).or_default();
         let source = self.wire_buf.snapshot("");
-        let result = analyzer_inputs::ingest::mpegts::index_delivered_ts_frame(
-            &mut self.draft,
-            frame_id,
-            media,
-            packets,
-            |r| source.slice_bytes(r),
-            &mut self.audio,
-            track_id,
-            self.ts_epoch,
-            missing_fragments,
-            vcfg,
-            acfg,
-            audio_cursor,
-        );
+        let links_published_packets = packets
+            .iter()
+            .any(|id| (id.0 as usize) < self.published_packets);
+        let result = if let Some(TapFrameSource::MpegTsVvc(origin)) = origin {
+            let origin = *origin;
+            let transport = analyzer_inputs::ingest::mpegts::VvcTransport {
+                media: &media,
+                packet_ids: packets,
+                discontinuity_sequence: origin.discontinuity_sequence,
+                after_discontinuity: origin.after_discontinuity,
+                pid: origin.pid,
+                pts_ticks_rel: origin.pts_ticks_rel,
+                dts_ticks_rel: origin.dts_ticks_rel,
+                packet_seqs: &origin.packet_seqs,
+                framed_slices: &origin.framed_slices,
+                source: origin.source,
+            };
+            self.ts_vvc
+                .index(&mut self.draft, track_id, vcfg, transport, &|r| {
+                    source.slice_bytes(r)
+                })
+        } else {
+            let epoch = match origin {
+                Some(TapFrameSource::MpegTsVvcConfig {
+                    pid,
+                    discontinuity_sequence,
+                    after_discontinuity,
+                }) => self.ts_vvc.epoch_for(
+                    track_id,
+                    pid,
+                    discontinuity_sequence,
+                    after_discontinuity,
+                ),
+                _ => self.ts_epoch,
+            };
+            analyzer_inputs::ingest::mpegts::index_delivered_ts_frame(
+                &mut self.draft,
+                frame_id,
+                media,
+                packets,
+                |r| source.slice_bytes(r),
+                &mut self.audio,
+                track_id,
+                epoch,
+                missing_fragments,
+                vcfg,
+                acfg,
+                audio_cursor,
+            )
+        };
+        if result.is_err()
+            && self.draft.tracks[track_id.0 as usize].codec == analyzer_inputs::codecs::VVC
+        {
+            // A rejected AU may have replaced a parameter set. Do not
+            // attribute later pictures to the previous physical occurrence.
+            self.ts_vvc.discard_origins();
+        }
         match result {
             Ok(_) => {
+                if links_published_packets {
+                    self.builder.mark_prefix_changed();
+                }
                 self.ts_delivered += 1;
                 if is_video_cfg {
                     self.ts_video_cfg.insert(track_id, frame_id);
@@ -940,6 +1005,9 @@ impl LiveSessionAccumulator {
         };
         if let Some(idx) = *slot
             && (slot_kind != TrackKind::Audio || self.draft.tracks[idx].codec == codec)
+            && (self.format != analyzer_inputs::formats::MPEG_TS
+                || (self.draft.tracks[idx].codec == analyzer_inputs::codecs::VVC)
+                    == (codec == analyzer_inputs::codecs::VVC))
         {
             return self.draft.tracks[idx].id;
         }
@@ -970,6 +1038,25 @@ impl LiveSessionAccumulator {
             init_packet: None,
             container_info: None,
         });
+        id
+    }
+
+    fn ts_video_track(&mut self, codec: &CodecKind, pid: Option<u16>) -> TrackId {
+        let Some(pid) = pid.filter(|_| *codec == analyzer_inputs::codecs::VVC) else {
+            return self.video_track(codec, None);
+        };
+        let id = *self.ts_vvc_tracks.entry(pid).or_insert_with(|| {
+            let tracks = &mut self.draft.tracks;
+            let id = Self::add_track(
+                tracks,
+                TrackKind::Video,
+                codec.clone(),
+                format!("Live Video (VVC, PID 0x{pid:04x})"),
+            );
+            tracks[id.0 as usize].source_track_id = Some(pid.into());
+            id
+        });
+        self.video_track_idx = Some(id.0 as usize);
         id
     }
 
@@ -1258,7 +1345,11 @@ impl LiveSessionAccumulator {
                 if self.format == analyzer_inputs::formats::MP4 && source.is_none() {
                     return; // Derived stream metadata is not an encoded AMF frame.
                 }
-                for &unit in units.iter().chain(source.as_ref().map(|s| &s.init)) {
+                let init = match &source {
+                    Some(TapFrameSource::IsoBmff(s)) => Some(&s.init),
+                    _ => None,
+                };
+                for &unit in units.iter().chain(init) {
                     if !self.lineage.packets.contains_key(&unit) {
                         self.lineage
                             .waiting
@@ -2555,19 +2646,21 @@ mod tests {
                         units: Default::default(),
                         missing_fragments: 0,
                         is_keyframe: true,
-                        source: Some(TapSampleSource {
-                            init,
-                            discontinuity_sequence: None,
-                            sample: SampleSource {
-                                track_id: 7,
-                                generation: 0,
-                                description_index: 1,
-                                payload: SamplePayload::Description(SourceSpan {
-                                    offset: 8,
-                                    size: frame_seq as u32,
-                                }),
+                        source: Some(TapFrameSource::IsoBmff(
+                            client_utils::tap::TapSampleSource {
+                                init,
+                                discontinuity_sequence: None,
+                                sample: SampleSource {
+                                    track_id: 7,
+                                    generation: 0,
+                                    description_index: 1,
+                                    payload: SamplePayload::Description(SourceSpan {
+                                        offset: 8,
+                                        size: frame_seq as u32,
+                                    }),
+                                },
                             },
-                        }),
+                        )),
                     }),
                 );
             }

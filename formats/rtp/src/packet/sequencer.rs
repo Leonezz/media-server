@@ -201,7 +201,7 @@ mod media {
             av1::RtpAv1BufferItem, h264::packet::sequencer::RtpH264BufferItem,
             hevc::RtpHevcBufferItem, mpeg4_generic::packet::sequencer::RtpMpeg4GenericBufferItem,
             opus::RtpOpusBufferItem, sample_audio::SampleAudioKind, vp8::RtpVp8BufferItem,
-            vp9::RtpVp9BufferItem,
+            vp9::RtpVp9BufferItem, vvc::RtpVvcBufferItem,
         },
         errors::RtpError,
     };
@@ -209,6 +209,7 @@ mod media {
     pub enum RtpBufferVideoItem {
         H264(RtpH264BufferItem),
         Hevc(RtpHevcBufferItem),
+        Vvc(RtpVvcBufferItem),
         Av1(RtpAv1BufferItem),
         Vp8(RtpVp8BufferItem),
         Vp9(RtpVp9BufferItem),
@@ -258,6 +259,7 @@ mod media {
                 ) => origins,
                 Self::Video(RtpBufferVideoItem::H264(item)) => &item.rtp_header.origins,
                 Self::Video(RtpBufferVideoItem::Hevc(item)) => &item.rtp_header.origins,
+                Self::Video(RtpBufferVideoItem::Vvc(item)) => &item.rtp_header.origins,
                 Self::Video(RtpBufferVideoItem::Av1(item)) => &item.rtp_header.origins,
                 Self::Video(RtpBufferVideoItem::Vp8(item)) => &item.rtp_header.origins,
                 Self::Video(RtpBufferVideoItem::Vp9(item)) => &item.rtp_header.origins,
@@ -291,6 +293,7 @@ mod media {
                 Self::Video(video) => match video {
                     RtpBufferVideoItem::H264(h264) => h264.rtp_header.timestamp,
                     RtpBufferVideoItem::Hevc(hevc) => hevc.rtp_header.timestamp,
+                    RtpBufferVideoItem::Vvc(vvc) => vvc.rtp_header.timestamp,
                     RtpBufferVideoItem::Av1(av1) => av1.rtp_header.timestamp,
                     RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.timestamp,
                     RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.timestamp,
@@ -312,6 +315,7 @@ mod media {
                 Self::Video(video) => match video {
                     RtpBufferVideoItem::H264(h264) => h264.rtp_header.sequence_number,
                     RtpBufferVideoItem::Hevc(hevc) => hevc.rtp_header.sequence_number,
+                    RtpBufferVideoItem::Vvc(vvc) => vvc.rtp_header.sequence_number,
                     RtpBufferVideoItem::Av1(av1) => av1.rtp_header.sequence_number,
                     RtpBufferVideoItem::Vp8(vp8) => vp8.rtp_header.sequence_number,
                     RtpBufferVideoItem::Vp9(vp9) => vp9.rtp_header.sequence_number,

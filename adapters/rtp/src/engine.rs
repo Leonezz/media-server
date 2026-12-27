@@ -26,12 +26,13 @@ use rtp_formats::{
         },
         vp8::{RtpVp8Packetizer, RtpVp8Sequencer},
         vp9::{RtpVp9Packetizer, RtpVp9Sequencer},
+        vvc::{RtpVvcPacketizer, RtpVvcSequencer},
     },
     packet::{
         RtpTrivialPacket,
         packetizer::RtpTrivialPacketPacketizer,
         sequencer::{
-            PacketOrigins, ReorderDecision, RtpBufferAudioItem, RtpBufferItem,
+            PacketOrigins, ReorderDecision, RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem,
             RtpBufferedSequencer, RtpTrivialSequencer, SequencerGapWatchdog,
         },
     },
@@ -644,7 +645,12 @@ impl RtpIngestTrackEngine {
                     config: Box::new(config.clone()),
                 }));
             }
-            if let Some(initial_cfg) = self.pending_initial_config.take() {
+            // RFC 9328 does not signal APS in SDP. If the first VVC AU
+            // completes the snapshot, publish only the configuration it uses.
+            let vvc = matches!(&item, RtpBufferItem::Video(RtpBufferVideoItem::Vvc(_)));
+            if let Some(initial_cfg) = self.pending_initial_config.take()
+                && !(vvc && inband.is_some())
+            {
                 out.frames.push(RtpIngestFrame {
                     frame: initial_cfg,
                     rtp_timestamp: None,
@@ -652,11 +658,19 @@ impl RtpIngestTrackEngine {
                     origins: PacketOrigins::default(),
                 });
             }
-            if let Some((sig, config_frame)) = inband {
-                if let MediaFrame::VideoConfig { ref config, .. } = config_frame
-                    && let Some(dims) = config.dimensions()
+            if let Some((sig, mut config_frame)) = inband {
+                if let MediaFrame::VideoConfig {
+                    config,
+                    timestamp_nano,
+                    ..
+                } = &mut config_frame
                 {
-                    self.last_dimensions = Some(dims);
+                    if vvc {
+                        *timestamp_nano = pts_ns;
+                    }
+                    if let Some(dims) = config.dimensions() {
+                        self.last_dimensions = Some(dims);
+                    }
                 }
                 self.last_inband_config_sig = Some(sig);
                 out.inband_config_updated = true;
@@ -705,6 +719,10 @@ impl RtpIngestTrackEngine {
             PreparedPayload::Hevc(config) => Ok((
                 Box::new(RtpHevcSequencer::new_passthru()),
                 config.map(video),
+            )),
+            PreparedPayload::Vvc(config) => Ok((
+                Box::new(RtpVvcSequencer::new_passthru(config.clone())),
+                config.map(|cfg| video(Box::new(cfg.into()))),
             )),
             PreparedPayload::Vp8 => Ok((Box::new(RtpVp8Sequencer::new_passthru()), None)),
             PreparedPayload::Vp9 => Ok((Box::new(RtpVp9Sequencer::new_passthru()), None)),
@@ -849,6 +867,9 @@ impl RtpEgressTrackEngine {
                 Box::new(p)
             }
             PreparedPayload::Hevc(_) => Box::new(RtpHevcPacketizer::new(mtu, ssrc, payload_type)),
+            PreparedPayload::Vvc(config) => Box::new(
+                RtpVvcPacketizer::new(mtu, ssrc, payload_type).with_negotiated_config(config),
+            ),
             PreparedPayload::Vp8 => Box::new(RtpVp8Packetizer::new(mtu, ssrc, payload_type)),
             PreparedPayload::Vp9 => Box::new(RtpVp9Packetizer::new(mtu, ssrc, payload_type)),
             PreparedPayload::Av1 => Box::new(RtpAv1Packetizer::new(mtu, ssrc, payload_type)),
@@ -1210,9 +1231,11 @@ impl RtpEgressTrackEngine {
             return Ok(());
         };
         if packets.len() > MAX_SAMPLE_PACKETS {
+            self.packetizer.discard_built();
             return Err(RtpAdapterError::SampleTooLarge);
         }
         if packets.iter().any(|packet| packet.encoded_len() > self.mtu) {
+            self.packetizer.discard_built();
             return Err(rtp_formats::errors::RtpError::MTUTooSmall(self.mtu).into());
         }
         // Correct continuity only at layer splices. Negative PTS deltas within a layer are valid.
@@ -1249,7 +1272,9 @@ impl RtpEgressTrackEngine {
     }
 
     pub fn cancel_pending(&mut self) {
-        self.pending = None;
+        if self.pending.take().is_some() {
+            self.packetizer.discard_built();
+        }
     }
 
     /// A budget failure is retryable. The first packet and the sequence counter

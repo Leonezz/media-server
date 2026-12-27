@@ -31,6 +31,7 @@ fn eviction_reason(error: DeliveryError) -> &'static str {
         DeliveryError::FrameTooLarge => "frame_too_large",
         DeliveryError::RecoveryTimeout => "recovery_timeout",
         DeliveryError::Overloaded => "overloaded",
+        DeliveryError::MissingVideoDependency => "missing_video_dependency",
     }
 }
 

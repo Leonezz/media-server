@@ -22,7 +22,7 @@ use sdp_formats::{
 };
 use webrtc_formats::sdp_extension::{
     rfc4585::RtcpFb,
-    rfc5576::{Ssrc, SsrcGroup, SsrcGroupSemantics},
+    rfc5576::{Ssrc, SsrcGroup, SsrcGroupSemantics, WebRtcSsrcExt},
     rfc5761::{RtcpMux, RtcpRsize},
     rfc8122::{Fingerprint, Setup, SetupRole},
     rfc8445::{Candidate, IceLite, IceOptions, IcePwd, IceUfrag},

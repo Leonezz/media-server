@@ -14,6 +14,7 @@ test-support = ["yams-net/test-support"]
 default = ["hyper-client", "media-sink"]
 dtls = ["yams-net/dtls"]
 media-sink = ["dep:media-core", "dep:tracing", "yams-net/media-lineage"]
+mpegts-tap = ["media-sink", "dep:mpegts-adapter", "yams-net/mpegts-lineage"]
 ws-client = ["dep:ws-formats", "media-sink"]
 rtp-lineage = ["media-sink", "dep:rtp-adapter", "dep:rtp-formats"]
 hyper-client = [
@@ -46,6 +47,7 @@ tokio-util = { workspace = true, features = ["io", "rt"] }
 url = { workspace = true }
 
 media-core = { workspace = true, optional = true }
+mpegts-adapter = { workspace = true, optional = true }
 ws-formats = { workspace = true, optional = true }
 rtp-adapter = { workspace = true, optional = true }
 rtp-formats = { workspace = true, optional = true }

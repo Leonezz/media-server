@@ -227,6 +227,7 @@ pub enum SubscriptionEnd {
     FrameTooLarge,
     RecoveryTimeout,
     Overloaded,
+    MissingVideoDependency,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

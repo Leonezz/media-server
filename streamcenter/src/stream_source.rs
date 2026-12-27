@@ -318,6 +318,7 @@ impl StreamSource {
             Some(DeliveryError::FrameTooLarge) => SubscriptionEnd::FrameTooLarge,
             Some(DeliveryError::Overloaded) => SubscriptionEnd::Overloaded,
             Some(DeliveryError::RecoveryTimeout) => SubscriptionEnd::RecoveryTimeout,
+            Some(DeliveryError::MissingVideoDependency) => SubscriptionEnd::MissingVideoDependency,
         };
         self.commit_subscriptions(|commit, count| {
             commit.unsubscribed(&self.key, id, reason, count)

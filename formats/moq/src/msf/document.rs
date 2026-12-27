@@ -311,7 +311,7 @@ pub(super) fn auth_info<'a, C: TextCursor<'a>>(
                 MsfCatalogDocument::F.extension,
                 index,
                 raw,
-                |text| serde_json::from_str(text).map_err(MoqFormatError::from),
+                |text| -> MoqFormatResult<_> { Ok(serde_json::from_str(text)?) },
             )?;
             schemes.insert(key.to_owned(), value);
             Ok(())

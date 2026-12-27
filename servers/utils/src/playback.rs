@@ -5,11 +5,13 @@ use std::{
     ops::{Deref, DerefMut},
     pin::Pin,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
     events::{PublicationTracks, StreamDescription, SubscribeRequest, Subscription},
+    gop::MediaFrame,
     stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
 };
@@ -20,6 +22,68 @@ use stream_types::{
 use tokio::sync::SemaphorePermit;
 
 use crate::auth::PlayIntent;
+
+/// FLV and RTMP can open before either codec is known. Once video proves
+/// unusable, Auto needs a real companion track within the same discovery
+/// window used before committing the FLV header.
+pub const FLV_COMPANION_WAIT: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioFallback<C> {
+    Unknown,
+    Waiting { until: Instant, video: C },
+    Confirmed,
+}
+
+impl<C: Copy> AudioFallback<C> {
+    pub fn new(known_audio: bool) -> Self {
+        if known_audio {
+            Self::Confirmed
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// Inspect decoder headers and samples in delivery order. Metadata is
+    /// descriptive only. Repeated unsupported video never extends the wait.
+    pub fn accepts(
+        &mut self,
+        options: &PlaybackOptions,
+        frame: &MediaFrame,
+        unsupported_video: Option<C>,
+        now: Instant,
+    ) -> Result<bool, C> {
+        let tracks = options.tracks();
+        if (frame.is_video() && !tracks.video()) || (frame.is_audio() && !tracks.audio()) {
+            return Ok(false);
+        }
+        if let Some(video) = unsupported_video {
+            if !tracks.audio() || options.preferred_layer().is_some() {
+                return Err(video);
+            }
+            if matches!(self, Self::Unknown) {
+                *self = Self::Waiting {
+                    until: now + FLV_COMPANION_WAIT,
+                    video,
+                };
+            }
+            return Ok(false);
+        }
+        if frame.is_audio() {
+            *self = Self::Confirmed;
+        } else if frame.is_video() && matches!(self, Self::Waiting { .. }) {
+            *self = Self::Unknown;
+        }
+        Ok(true)
+    }
+
+    pub fn pending(self) -> Option<(Instant, C)> {
+        match self {
+            Self::Waiting { until, video } => Some((until, video)),
+            _ => None,
+        }
+    }
+}
 
 pub type SourceReply<'a> =
     Pin<Box<dyn Future<Output = StreamCenterResult<Option<SourceLease>>> + Send + 'a>>;

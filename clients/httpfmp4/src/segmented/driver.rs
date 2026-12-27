@@ -25,7 +25,10 @@ use super::{
     ResourceResponse, SegmentContinuation, SegmentSource, SegmentedControlState, TrackInput,
     drain_delivery_interruptible, drain_ready_controls, offer_decoded_prefix, recv_control,
 };
-use crate::errors::{HttpFmp4ClientError, HttpFmp4ClientResult};
+use crate::{
+    engine::MpegTsBoundary,
+    errors::{HttpFmp4ClientError, HttpFmp4ClientResult},
+};
 
 pub struct SegmentedConfig<'a> {
     pub session: &'a SessionOptions,
@@ -463,6 +466,72 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         }
     }
 
+    /// An ended HLS rendition can still own its last VVC picture. Use the
+    /// same sequencer, track gates, wire tap and delivery limits as a read.
+    pub async fn finish_track(
+        &mut self,
+        mut input: TrackInput<'_>,
+        boundary: MpegTsBoundary,
+    ) -> HttpFmp4ClientResult<bool> {
+        if !self.running()? {
+            return Ok(false);
+        }
+        if input.demux.has_pending_vvc() {
+            input.continuation.resume_video_tail();
+        }
+        match self.finish_mpegts(&mut input, boundary).await {
+            Ok(outcome) => Ok(matches!(outcome, SegmentStreamOutcome::Completed)),
+            Err(SegmentFailure::Response(err) | SegmentFailure::Session(err)) => Err(err),
+        }
+    }
+
+    async fn finish_mpegts(
+        &mut self,
+        input: &mut TrackInput<'_>,
+        boundary: MpegTsBoundary,
+    ) -> Result<SegmentStreamOutcome, SegmentFailure> {
+        self.batch.clear();
+        let decoded = input.finish_mpegts(
+            boundary,
+            tokio::time::Instant::now().into_std(),
+            &mut self.tap,
+            &mut self.batch,
+        );
+        if !input.continuation.active() {
+            decoded?;
+            return Ok(if input.continuation.rejected() {
+                SegmentStreamOutcome::ProbeRejected(None)
+            } else {
+                SegmentStreamOutcome::Completed
+            });
+        }
+        if input.primary
+            && let Some(has_video) = input.demux.has_video_track()
+        {
+            if !has_video {
+                *input.awaiting_video_keyframe = false;
+            }
+            self.delivery.set_video_track(has_video);
+            if *input.awaiting_video_keyframe {
+                self.delivery.require_video_keyframe();
+            }
+        }
+        if !offer_decoded_prefix(
+            decoded,
+            &mut self.delivery,
+            &mut self.batch,
+            self.config.session,
+            &mut self.controls,
+            &mut self.state,
+        )
+        .await
+        .map_err(SegmentFailure::Session)?
+        {
+            return Ok(SegmentStreamOutcome::Stopped);
+        }
+        Ok(SegmentStreamOutcome::Completed)
+    }
+
     async fn read_segment(
         &mut self,
         url: &Url,
@@ -474,6 +543,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         let init_before = input.demux.init_boxes_received();
         let fragments_before = input.demux.fragments_received();
         let samples_before = input.demux.media_samples_received();
+        let first_packet = input.demux.next_ts_packet();
         let max_bytes = self.config.max_segment_bytes;
         let expected_range = if let Some(br) = byte_range {
             let len = usize::try_from(br.length).map_err(|_| {
@@ -676,44 +746,11 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             }
         }
 
-        // Flush any trailing unbounded PES at an HLS segment/part EOF before checking delivery counters.
-        if input.demux.is_mpegts() {
-            self.batch.clear();
-            let decoded = input.finish_segment(
-                tokio::time::Instant::now().into_std(),
-                &mut self.tap,
-                &mut self.batch,
-            );
-            if input.continuation.active() {
-                if input.primary
-                    && let Some(has_video) = input.demux.has_video_track()
-                {
-                    if !has_video {
-                        *input.awaiting_video_keyframe = false;
-                    }
-                    self.delivery.set_video_track(has_video);
-                    if *input.awaiting_video_keyframe {
-                        self.delivery.require_video_keyframe();
-                    }
-                }
-                if !offer_decoded_prefix(
-                    decoded,
-                    &mut self.delivery,
-                    &mut self.batch,
-                    self.config.session,
-                    &mut self.controls,
-                    &mut self.state,
-                )
-                .await
-                .map_err(SegmentFailure::Session)?
-                {
-                    return Ok(SegmentStreamOutcome::Stopped);
-                }
-            } else {
-                decoded?;
-                if input.continuation.rejected() {
-                    return Ok(SegmentStreamOutcome::ProbeRejected(None));
-                }
+        // A resource boundary can complete a PES but not necessarily a picture.
+        if input.demux.has_ts_segment() {
+            let outcome = self.finish_mpegts(input, MpegTsBoundary::Segment).await?;
+            if !matches!(outcome, SegmentStreamOutcome::Completed) {
+                return Ok(outcome);
             }
         }
 
@@ -732,6 +769,10 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             ),
             SegmentKind::Media if !input.continuation.active() => {
                 Ok(SegmentStreamOutcome::ProbeRejected(None))
+            }
+            SegmentKind::Media if input.demux.pending_vvc_since(first_packet) => {
+                input.continuation.remember_video_tail();
+                Ok(SegmentStreamOutcome::Completed)
             }
             SegmentKind::Media
                 if input.demux.fragments_received() <= fragments_before
