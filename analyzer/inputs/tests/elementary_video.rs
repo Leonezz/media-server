@@ -443,6 +443,67 @@ fn truncated_pps_cannot_set_the_track_size() {
 }
 
 #[test]
+#[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
+fn av2_display_order_matches_reference_pixels_for_raw_and_ivf() {
+    use std::{
+        io::{Seek, Write},
+        process::Command,
+    };
+
+    fn decode(input: &[u8]) -> Vec<u8> {
+        // AVM probes a raw OBU stream by seeking back to its start.
+        let mut source = tempfile::tempfile().unwrap();
+        source.write_all(input).unwrap();
+        source.rewind().unwrap();
+        let output = Command::new("avmdec")
+            .args([
+                "--i420",
+                "--threads=1",
+                "--output-bit-depth=8",
+                "-o",
+                "-",
+                "-",
+            ])
+            .stdin(source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    let raw = raw_av2();
+    let pixels = decode(IVF);
+    assert_eq!(pixels, decode(&raw));
+    let session = Inputs::from_bytes("raw.av2", raw, Some(Path::new("raw.av2"))).unwrap();
+    let graph = session.presentation();
+    let index = assemblies(&session).unwrap();
+    const SIZE: usize = 128 * 96 * 3 / 2;
+    assert_eq!(pixels.len(), 3 * SIZE);
+    assert_eq!(graph.displays().len(), 3);
+    for (event, image) in graph.displays().iter().zip(pixels.as_chunks::<SIZE>().0) {
+        let picture = graph.picture(event.target.unwrap()).unwrap();
+        let unit = graph.action(picture.producer).unwrap().units[0];
+        let assembly = index.for_unit(unit).next().unwrap();
+        let FrameSyntax::Av2 {
+            order_hint: Some(hint),
+            ..
+        } = assembly.syntax
+        else {
+            panic!()
+        };
+        // Independent source pattern at the centre of each top-row luma block.
+        for block in 0..8 {
+            let y = 16 + 28 * ((hint as usize + block) % 8);
+            assert!(image[8 * 128 + block * 16 + 8].abs_diff(y as u8) <= 8);
+        }
+    }
+}
+
+#[test]
 fn av2_links_the_same_three_temporal_units_to_raw_obus_and_two_ivf_records() {
     let raw = raw_av2();
     let s = Inputs::from_bytes("raw.obu", raw.clone(), Some(Path::new("raw.obu"))).unwrap();
@@ -480,8 +541,8 @@ fn av2_links_the_same_three_temporal_units_to_raw_obus_and_two_ivf_records() {
                 .map(|s| s.range)
                 .eq([session.sub_units[1].byte_range.clone()])
         );
-        // Decoding order is 0, 2, 1. The implicit frame has no proven output
-        // event and the two IVF timestamps cannot be reassigned to three TUs.
+        // Decoding order is 0, 2, 1. Presenting hint 1 also releases hint 2.
+        // Two IVF timestamps cannot be reassigned to three TUs.
         let expected = [
             (0..3, 2, Av2Output::Immediate, 0),
             (3..5, 4, Av2Output::Implicit, 2),
@@ -531,12 +592,26 @@ fn av2_links_the_same_three_temporal_units_to_raw_obus_and_two_ivf_records() {
                 }
             );
         }
+        assert!(graph.displays().iter().map(|e| e.target).eq([
+            Ok(PictureId(0)),
+            Ok(PictureId(2)),
+            Ok(PictureId(1))
+        ]));
+        let trigger = graph.pictures()[2].producer;
+        assert_eq!(graph.displays()[2].trigger, trigger);
+        assert_eq!(
+            graph.action(trigger).unwrap().display,
+            Some(graph.displays()[1].id)
+        );
+        assert_eq!(
+            graph.first_display_for_picture(PictureId(1)),
+            Some(&graph.displays()[2])
+        );
         assert!(
             graph
-                .displays()
-                .iter()
-                .map(|e| e.target)
-                .eq([Ok(PictureId(0)), Ok(PictureId(2))])
+                .displays_for_record(FrameId(records[2]))
+                .map(|e| e.id.0)
+                .eq([1, 2])
         );
         assert!(
             graph
@@ -673,6 +748,35 @@ fn av2_binds_the_selected_multi_frame_header_and_keeps_frame_size_overrides_loca
             graph.action_for_unit(mfh).unwrap().kind,
             ActionKind::Configure(config.id)
         );
+    }
+}
+
+#[test]
+fn av2_new_sequence_releases_before_its_key_only_after_unbroken_history() {
+    let raw = raw_av2();
+    // Complete the delayed TU by starting another CLK. A stray delimiter
+    // between them makes an empty TU and breaks the proof of output order.
+    for (gap, expected) in [(&raw[..0], &[0, 1, 2][..]), (&raw[..2], &[0, 2][..])] {
+        let input = [&raw[..474], gap, &raw[..242]].concat();
+        let session =
+            Inputs::from_bytes("restart.av2", input.into(), Some(Path::new("restart.av2")))
+                .unwrap();
+        let graph = session.presentation();
+        assert_eq!(graph.pictures().len(), 3);
+        let shown: Vec<_> = graph
+            .displays()
+            .iter()
+            .map(|d| d.target.unwrap().0)
+            .collect();
+        assert_eq!(shown, expected);
+        let key = graph.pictures()[2].producer;
+        assert_eq!(
+            graph.action(key).unwrap().display,
+            Some(graph.displays().last().unwrap().id)
+        );
+        let earlier = graph.first_display_for_picture(PictureId(1));
+        assert_eq!(earlier.map(|d| d.trigger), gap.is_empty().then_some(key));
+        assert_eq!(graph.displays_for_action(key).count(), expected.len() - 1);
     }
 }
 

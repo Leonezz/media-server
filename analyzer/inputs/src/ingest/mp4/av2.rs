@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use codec_av2::{
-    assembly::{Av2AssemblyError, Av2LocatedObu, Av2TemporalAssembler},
+    assembly::{Av2AssemblyError, Av2LocatedObu, Av2OutputOrder, Av2TemporalAssembler},
     errors::Av2CodecError,
     obu::Av2Obu,
 };
@@ -48,6 +48,7 @@ pub(super) struct Description {
 #[derive(Default)]
 pub(super) struct State {
     assembler: Av2TemporalAssembler,
+    order: Av2OutputOrder<SubUnitId>,
     // Only the origins of still-addressable parameter sets cross samples.
     origins: HashMap<usize, SubUnitId>,
     unsupported: bool,
@@ -215,6 +216,7 @@ impl Track {
             tu = None;
         }
         let Some(tu) = tu else {
+            state.order.reset();
             let damaged = sample.damaged;
             let id = self.index_record(draft, record, sample);
             if let Some(detail) = failure {
@@ -252,7 +254,7 @@ impl Track {
         draft
             .container_configs
             .video_assembly
-            .attach_av2(&draft.sub_units, first, &tu, |offset| {
+            .attach_av2(&draft.sub_units, first, &tu, &mut state.order, |offset| {
                 state.origins.get(&offset).copied()
             })
             .ok_or_else(|| {

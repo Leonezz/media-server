@@ -94,6 +94,8 @@ pub struct DecodeAction {
     pub configuration: Option<ConfigurationId>,
     pub units: Vec<SubUnitId>,
     pub kind: ActionKind,
+    /// The action's own immediate display or show-existing instruction.
+    /// Use `displays_for_action` to include output released from earlier pictures.
     pub display: Option<DisplayEventId>,
 }
 
@@ -106,7 +108,7 @@ pub enum PictureOutput {
     Immediate,
     /// Explicitly withheld at reconstruction. A later action can redisplay it.
     Hidden,
-    /// The codec signals an implicit output process whose events are unresolved.
+    /// A later trigger can release this picture for display.
     Implicit,
     /// An output event or explicit suppression has not been established.
     Unknown,
@@ -122,8 +124,9 @@ pub struct Picture {
     pub output: PictureOutput,
 }
 
-/// One presentation occurrence in trigger order. Its media clock belongs
-/// to the trigger even when the picture was coded in an earlier sample.
+/// One presentation occurrence in trigger order. An implicit output keeps
+/// the composition time of its coded sample. Explicit redisplay uses the
+/// sample with the display instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayEvent {
     pub id: DisplayEventId,
@@ -163,8 +166,10 @@ pub struct PresentationIndex {
     actions: SnapshotVec<DecodeAction>,
     pictures: SnapshotVec<Picture>,
     displays: SnapshotVec<DisplayEvent>,
-    // Only repeat presentations need a reverse entry. The immediate display
-    // is already on the reconstruction action.
+    // Only actions that release other pictures need a range. An ordinary
+    // action already identifies its sole event.
+    display_groups: imbl::HashMap<DecodeActionId, Range<usize>>,
+    // Reverse links for later triggers, including first implicit output.
     repeats: imbl::HashMap<PictureId, SnapshotVec<DisplayEventId>>,
     records: SnapshotVec<RecordLinks>,
     owners: SnapshotVec<Option<DecodeActionId>>,
@@ -212,6 +217,27 @@ impl PresentationIndex {
         self.displays.get(id.0 as usize)
     }
 
+    pub fn first_display_for_picture(&self, id: PictureId) -> Option<&DisplayEvent> {
+        let action = self.action(self.picture(id)?.producer)?;
+        action
+            .display
+            .and_then(|event| self.display(event))
+            .or_else(|| self.redisplays(id).next())
+    }
+
+    /// All the occurrences triggered by this action, in presentation order.
+    pub fn displays_for_action(&self, id: DecodeActionId) -> impl Iterator<Item = &DisplayEvent> {
+        let range = self.display_groups.get(&id).cloned().unwrap_or_else(|| {
+            self.action(id)
+                .and_then(|a| a.display)
+                .map_or(0..0, |event| {
+                    let start = event.0 as usize;
+                    start..start + 1
+                })
+        });
+        self.displays.range(range)
+    }
+
     pub fn sample_for_record(&self, record: FrameId) -> Option<&Sample> {
         self.sample(self.records.get(record.0 as usize)?.sample?)
     }
@@ -232,7 +258,7 @@ impl PresentationIndex {
 
     pub fn displays_for_record(&self, record: FrameId) -> impl Iterator<Item = &DisplayEvent> {
         self.actions_for_record(record)
-            .filter_map(|a| self.display(a.display?))
+            .flat_map(|a| self.displays_for_action(a.id))
     }
 
     /// Apply a container constraint after observing every codec action in
@@ -456,6 +482,19 @@ impl PresentationIndex {
         layer: Option<PictureLayer>,
         output: PictureOutput,
     ) -> Picture {
+        self.complete_with_implicit_outputs(producer, layer, output, &[], &[])
+    }
+
+    /// Release previously reconstructed pictures before or after this picture's
+    /// own output. Their production records and coded unit links do not move.
+    pub fn complete_with_implicit_outputs(
+        &mut self,
+        producer: DecodeActionId,
+        layer: Option<PictureLayer>,
+        output: PictureOutput,
+        before: &[PictureId],
+        after: &[PictureId],
+    ) -> Picture {
         let id = PictureId(self.pictures.len() as u32);
         self.actions[producer.0 as usize].kind = ActionKind::Reconstruct(id);
         let picture = Picture {
@@ -465,8 +504,19 @@ impl PresentationIndex {
             output,
         };
         self.pictures.push(picture);
+        let start = self.displays.len();
+        for &prior in before {
+            self.append_display(producer, Ok(prior));
+        }
         if output == PictureOutput::Immediate {
             self.present(producer, Ok(id));
+        }
+        for &prior in after {
+            self.append_display(producer, Ok(prior));
+        }
+        if !before.is_empty() || !after.is_empty() {
+            self.display_groups
+                .insert(producer, start..self.displays.len());
         }
         picture
     }
@@ -476,14 +526,22 @@ impl PresentationIndex {
         trigger: DecodeActionId,
         target: Result<PictureId, MissingDependency>,
     ) {
-        let id = DisplayEventId(self.displays.len() as u32);
         debug_assert!(self.actions[trigger.0 as usize].display.is_none());
+        let id = self.append_display(trigger, target);
+        self.actions[trigger.0 as usize].display = Some(id);
+    }
+
+    fn append_display(
+        &mut self,
+        trigger: DecodeActionId,
+        target: Result<PictureId, MissingDependency>,
+    ) -> DisplayEventId {
+        let id = DisplayEventId(self.displays.len() as u32);
         if let Ok(picture) = target
             && self.picture(picture).is_some_and(|p| p.producer != trigger)
         {
             self.repeats.entry(picture).or_default().push(id);
         }
-        self.actions[trigger.0 as usize].display = Some(id);
         let record = self.actions[trigger.0 as usize].record;
         self.records[record.0 as usize].has_display = Some(true);
         self.displays.push(DisplayEvent {
@@ -491,6 +549,7 @@ impl PresentationIndex {
             trigger,
             target,
         });
+        id
     }
 }
 
@@ -501,7 +560,19 @@ impl AnalysisSession {
 
     pub fn display_time(&self, id: DisplayEventId) -> Option<FrameTime> {
         let graph = self.presentation();
-        let record = graph.action(graph.display(id)?.trigger)?.record;
+        let event = graph.display(id)?;
+        let clock = event
+            .target
+            .ok()
+            .and_then(|picture| graph.picture(picture))
+            .filter(|p| {
+                p.output == PictureOutput::Implicit
+                    && graph
+                        .first_display_for_picture(p.id)
+                        .is_some_and(|first| first.id == id)
+            })
+            .map_or(event.trigger, |p| p.producer);
+        let record = graph.action(clock)?.record;
         if graph.records.get(record.0 as usize)?.unbound_display_time {
             return None;
         }
