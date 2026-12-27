@@ -191,11 +191,32 @@ pub trait TextCursor<'a>: Sized {
 
     /// Validate/convert text token `sub`, recording `T::inspect_label()` on `Ok` or pinning
     /// `NodeStatus::Invalid` + diagnostic to `sub`'s exact byte range on `Err`.
+    #[inline]
     fn try_map_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
     where
         T: InspectLabel,
         E: fmt::Display,
-        F: FnOnce(&'a str) -> Result<T, E>;
+        F: FnOnce(&'a str) -> Result<T, E>,
+    {
+        self.try_map_token(field, sub, sub, f)
+    }
+
+    /// Parse a grammar-normalized token (e.g. an XML attribute after entity
+    /// expansion). Only `source` identifies bytes in the input. On success
+    /// the text value used for table lookup is the token passed to `parse`,
+    /// even if the result has a different display label or an alias. On
+    /// failure the invalid node retains the original spelling and range.
+    fn try_map_token<'t, T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        source: &'a str,
+        token: &'t str,
+        parse: F,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display,
+        F: FnOnce(&'t str) -> Result<T, E>;
 
     /// Indexed variant of [`Self::try_map_str`].
     fn try_map_str_indexed<T, E, F>(
@@ -566,13 +587,19 @@ impl<'a> TextCursor<'a> for PlainTextReader<'a> {
     }
 
     #[inline(always)]
-    fn try_map_str<T, E, F>(&mut self, _field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    fn try_map_token<'t, T, E, F>(
+        &mut self,
+        _field: FieldSpec,
+        _source: &'a str,
+        token: &'t str,
+        parse: F,
+    ) -> Result<T, E>
     where
         T: InspectLabel,
         E: fmt::Display,
-        F: FnOnce(&'a str) -> Result<T, E>,
+        F: FnOnce(&'t str) -> Result<T, E>,
     {
-        f(sub)
+        parse(token)
     }
 
     #[inline(always)]
@@ -904,17 +931,23 @@ impl<'a> TextCursor<'a> for InspectTextReader<'a> {
         sub
     }
 
-    fn try_map_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
+    fn try_map_token<'t, T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        source: &'a str,
+        token: &'t str,
+        parse: F,
+    ) -> Result<T, E>
     where
         T: InspectLabel,
         E: fmt::Display,
-        F: FnOnce(&'a str) -> Result<T, E>,
+        F: FnOnce(&'t str) -> Result<T, E>,
     {
         self.map_typed_str(
             field,
             None,
-            sub,
-            |s| f(s).map(|v| (s, v)),
+            source,
+            |_| parse(token).map(|v| (token, v)),
             |s| SyntaxValue::Text(Cow::Owned(s.to_owned())),
         )
     }
