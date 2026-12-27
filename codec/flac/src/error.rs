@@ -10,6 +10,27 @@ pub enum FlacError {
     #[context]
     #[error("failed to read FLAC Vorbis comment")]
     ReadComment,
+    #[context]
+    #[error("failed to read FLAC metadata block")]
+    ReadMetadataBlock,
+    #[error("invalid FLAC metadata block type {0}")]
+    MetadataType(u8),
+    #[error("expected STREAMINFO as the first FLAC metadata block, got {0:?}")]
+    MetadataFirst(crate::BlockType),
+    #[error("duplicate FLAC metadata block {0:?}")]
+    MetadataDuplicate(crate::BlockType),
+    #[error("FLAC metadata exceeds the limit of {0} blocks")]
+    MetadataCount(usize),
+    #[error("FLAC metadata exceeds the limit of {0} bytes")]
+    MetadataBytes(usize),
+    #[error("invalid FLAC {kind:?} block length {len}")]
+    MetadataLength { kind: crate::BlockType, len: usize },
+    #[error("nonzero FLAC metadata padding")]
+    MetadataPadding,
+    #[error("FLAC seek point {index} for sample {sample} is out of order")]
+    SeekOrder { index: u32, sample: u64 },
+    #[error("duplicate FLAC picture icon {0:?}")]
+    DuplicateIcon(crate::PictureType),
     #[error("invalid FLAC picture media type")]
     PictureMedia,
     #[error("invalid FLAC picture description")]
@@ -141,6 +162,28 @@ impl Diagnostic for FlacError {
         Some(match *self {
             Self::Wire(ref err) => return err.diagnostic(),
             Self::ReadComment(ref err) => return err.diagnostic(),
+            Self::ReadMetadataBlock(ref err) => return err.diagnostic(),
+            Self::MetadataType(code) => reason!("flac.metadata_type", code),
+            Self::MetadataFirst(kind) => {
+                let code = u8::from(kind);
+                reason!("flac.metadata_first", code)
+            }
+            Self::MetadataDuplicate(kind) => {
+                let code = u8::from(kind);
+                reason!("flac.metadata_duplicate", code)
+            }
+            Self::MetadataCount(limit) => reason!("flac.metadata_count", limit),
+            Self::MetadataBytes(limit) => reason!("flac.metadata_bytes", limit),
+            Self::MetadataLength { kind, len } => {
+                let code = u8::from(kind);
+                reason!("flac.metadata_length", code, len)
+            }
+            Self::MetadataPadding => reason!("flac.metadata_padding"),
+            Self::SeekOrder { index, sample } => reason!("flac.seek_order", index, sample),
+            Self::DuplicateIcon(kind) => {
+                let code = u32::from(kind);
+                reason!("flac.duplicate_icon", code)
+            }
             Self::PictureMedia => reason!("flac.picture_media"),
             Self::PictureDescription(_) => reason!("flac.picture_description"),
             Self::PictureUri => reason!("flac.picture_uri"),

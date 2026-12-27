@@ -9,6 +9,7 @@ mod error;
 mod frame;
 mod header;
 mod layout;
+mod metadata;
 mod picture;
 mod residual;
 mod streaminfo;
@@ -21,6 +22,9 @@ pub use error::FlacError;
 pub use frame::Frame;
 pub use header::{CodedNumber, FrameBoundary, FrameHeader};
 pub use layout::{ChannelMask, Speaker};
+pub use metadata::{
+    Application, BlockType, Metadata, MetadataBlock, ReservedBlock, ReservedBlockType, SeekPoint,
+};
 pub use picture::{Picture, PictureMedia, PictureType, ReservedPictureType};
 pub use residual::{Partition, Residual, ResidualCoding};
 pub use streaminfo::{AudioFormat, StreamInfo};
