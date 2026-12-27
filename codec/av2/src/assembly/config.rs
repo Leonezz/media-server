@@ -151,6 +151,7 @@ pub(crate) fn same_parameter(a: &Parameter, b: &Parameter) -> bool {
 #[derive(Debug, Clone)]
 struct ExternalHeaders {
     records: Vec<Parameter>,
+    metadata_indices: Vec<usize>,
     heap_bytes: usize,
 }
 
@@ -159,14 +160,25 @@ impl ExternalHeaders {
         if records.is_empty() {
             return None;
         }
+        let metadata_indices: Vec<_> = records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.obu.metadata().map(|_| i))
+            .collect();
         let heap_bytes = 2 * size_of::<usize>()
             + size_of::<Self>()
             + records.capacity() * size_of::<Parameter>()
+            + metadata_indices.capacity() * size_of::<usize>()
             + records.iter().map(charge).sum::<usize>();
         Some(Arc::new(Self {
             records,
+            metadata_indices,
             heap_bytes,
         }))
+    }
+
+    fn metadata(&self) -> impl Iterator<Item = &Parameter> {
+        self.metadata_indices.iter().map(|&i| &self.records[i])
     }
 
     fn capture(records: &[Av2LocatedObu]) -> Option<Arc<Self>> {
@@ -625,10 +637,7 @@ impl Parameters {
     }
 
     fn external_metadata(&self) -> impl Iterator<Item = &Parameter> {
-        self.headers
-            .iter()
-            .flat_map(|h| &h.records)
-            .filter(|p| p.obu.metadata().is_some())
+        self.headers.iter().flat_map(|h| h.metadata())
     }
 
     pub(super) fn bind_metadata(
@@ -654,12 +663,7 @@ impl Parameters {
             if first {
                 state.begin(frame.config().sequence_offset())?;
                 if !state.started() {
-                    let external = self
-                        .headers
-                        .iter()
-                        .flat_map(|h| &h.records)
-                        .filter(|p| p.obu.metadata().is_some())
-                        .cloned();
+                    let external = self.headers.iter().flat_map(|h| h.metadata()).cloned();
                     state.receive(external, seq, x, Some(frame))?;
                 }
                 state.receive(global.iter().cloned(), seq, x, Some(frame))?;
@@ -691,7 +695,20 @@ impl Parameters {
         &mut self,
         present: u32,
         global: &[Parameter],
+        has_updates: bool,
     ) -> Av2CodecResult<()> {
+        // External records were charged when installed. With no incoming
+        // declaration, layers can only reuse or release that bounded set.
+        // Do not rescan dormant layers or allocate a deduplication set.
+        if !has_updates {
+            for (&x, layer) in &mut self.layers {
+                if present & (1 << x) != 0 {
+                    layer.cold_metadata = None;
+                    layer.metadata.end();
+                }
+            }
+            return Ok(());
+        }
         let mut budget = metadata::Budget::default();
         for p in self.external_metadata() {
             budget.retain(p)?;

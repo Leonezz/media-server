@@ -735,7 +735,9 @@ pub(super) fn assemble(
     let explicit = obus
         .first()
         .is_some_and(|r| r.obu.header().obu_type == Kind::TemporalDelimiter);
+    let mut metadata_updates = false;
     for (index, record) in obus.iter().enumerate().skip(usize::from(explicit)) {
+        metadata_updates |= record.obu.metadata().is_some();
         unit.accept(&obus, index, record, parameters)?;
     }
     unit.close_layer()
@@ -765,7 +767,7 @@ pub(super) fn assemble(
         .operating_points
         .activate_external_models(checked)?;
     parameters.routing.finish_temporal_unit()?;
-    parameters.finish_metadata(unit.frame_layers, &unit.global_metadata)?;
+    parameters.finish_metadata(unit.frame_layers, &unit.global_metadata, metadata_updates)?;
     let frames = unit.frames;
     let random_access = classify(&obus, &frames);
     Ok(Av2TemporalUnit {

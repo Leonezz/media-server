@@ -365,6 +365,20 @@ fn hdr_inherits_through_ci_but_metadata_masks_use_direct_dependencies() {
 }
 
 #[test]
+fn an_external_one_picture_value_expires_even_without_any_in_band_metadata() {
+    let mut a = Av2TemporalAssembler::default();
+    let once = layer(registered(0x12, 7), 0, GLOBAL_XLAYER_ID);
+    a.install_external_parameters(10, &[once, layered_sequence()])
+        .unwrap();
+    let first = a.assemble_external_unit(50, vec![layered_key(1)]).unwrap();
+    assert_eq!(bodies(&first.frames()[0]), [7]);
+    let later = a
+        .assemble_external_unit(200, vec![intra(Kind::RegularTileGroup, 5)])
+        .unwrap();
+    assert!(later.frames()[0].metadata().is_empty());
+}
+
+#[test]
 fn global_targeting_does_not_imply_explicit_cross_layer_persistence() {
     let explicit = group(&[0, 0, 3, 8, 2, 0x64, 0, 3, 0x41, 7, 0x80]);
     for (record, persistent) in [(registered(0x11, 7), false), (explicit, true)] {
