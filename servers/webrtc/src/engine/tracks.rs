@@ -81,6 +81,9 @@ fn create_webrtc_video_sequencer(
             Default::default(),
         )),
         RtpVideoCodec::H265 => Box::new(RtpHevcSequencer::new_passthru()),
+        RtpVideoCodec::H266 => {
+            unreachable!("WebRTC engine validates the negotiated codec before registering tracks")
+        }
         RtpVideoCodec::Av1 => Box::new(RtpAv1Sequencer::new_passthru()),
         RtpVideoCodec::Vp8 => Box::new(RtpVp8Sequencer::new_passthru()),
         RtpVideoCodec::Vp9 => Box::new(RtpVp9Sequencer::new_passthru()),
