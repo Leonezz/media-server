@@ -102,6 +102,21 @@ pub enum SpatialResolution {
     Bands4 = 7,
 }
 
+impl SpatialResolution {
+    /// Number of full-band parameters before frequency grouping.
+    pub const fn bands(self) -> usize {
+        match self {
+            Self::Bands23 => 23,
+            Self::Bands15 => 15,
+            Self::Bands12 => 12,
+            Self::Bands9 => 9,
+            Self::Bands7 => 7,
+            Self::Bands5 => 5,
+            Self::Bands4 => 4,
+        }
+    }
+}
+
 impl TryFrom<u8> for SpatialResolution {
     type Error = AACCodecError;
     fn try_from(value: u8) -> AACCodecResult<Self> {

@@ -252,14 +252,23 @@ pub struct Coverage {
     pub opaque_ranges: usize,
     /// Output hit a syntax tree safety budget.
     pub budget_exhausted: bool,
-    /// The root node reports [`NodeStatus::Ok`], i.e. the record decoded without error.
+    /// Whether the outer record decoded successfully.
     pub root_ok: bool,
+    /// A nested parse failed but the enclosing record was retained.
+    /// Output-budget diagnostics alone never indicate damaged input.
+    pub failed_child: Option<NodeId>,
 }
 
 impl Coverage {
+    /// There are omitted, opaque or budget-limited parts of the input.
+    #[inline]
+    pub const fn has_unexpanded_data(&self) -> bool {
+        self.budget_exhausted || self.omitted_ranges > 0 || self.opaque_ranges > 0
+    }
+
     #[inline]
     pub const fn is_partial(&self) -> bool {
-        self.budget_exhausted || self.omitted_ranges > 0 || self.opaque_ranges > 0
+        self.has_unexpanded_data() || self.failed_child.is_some()
     }
 }
 
@@ -319,7 +328,21 @@ impl SyntaxTree {
         !self.omitted_ranges().is_empty()
     }
 
-    /// Summarize pagination, uninterpreted data, budget state and root decode status.
+    /// Prefer the diagnosed field over an enclosing failed scope. A
+    /// diagnostic may itself be omitted if its output budget is exhausted.
+    fn failed_child(&self) -> Option<NodeId> {
+        if self.root()?.status != NodeStatus::Ok {
+            return None;
+        }
+        self.diagnostics
+            .iter()
+            .filter_map(|d| self.get(d.node_id))
+            .chain(self.nodes.iter().skip(1))
+            .find(|node| node.status != NodeStatus::Ok)
+            .map(|node| node.id)
+    }
+
+    /// Summarize pagination, uninterpreted data, budget and decode status.
     pub fn coverage(&self) -> Coverage {
         let omitted = self.omitted_ranges();
         Coverage {
@@ -328,6 +351,7 @@ impl SyntaxTree {
             opaque_ranges: self.nodes.iter().filter(|n| n.is_opaque()).count(),
             budget_exhausted: self.output_budget_exhausted,
             root_ok: self.root().is_some_and(|r| r.status == NodeStatus::Ok),
+            failed_child: self.failed_child(),
         }
     }
 
@@ -342,11 +366,12 @@ impl SyntaxTree {
         self.omitted_ranges().into_iter().map(omitted_len).sum()
     }
 
-    /// True for folded ranges, uninterpreted syntax or a limited inspection.
+    /// True for folded ranges, uninterpreted syntax, a failed child or limited output.
     #[inline]
     pub fn is_partial(&self) -> bool {
         self.output_budget_exhausted
             || self.nodes.iter().any(SyntaxNode::is_opaque)
+            || self.failed_child().is_some()
             || self.has_omitted_ranges()
     }
 

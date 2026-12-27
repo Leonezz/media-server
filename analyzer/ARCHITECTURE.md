@@ -1231,10 +1231,21 @@ downmix as playable audio.
 
 The raw AAC syntax reader keeps SBR predictors without allocating synthesis
 filters. On a seek, restore them in coded order inside the same configuration
-and continuity run. For a stereo LD-MPS extension, read the ancillary type,
-segmentation and complete frame timing relative to the original sample.
-Keep the remaining spatial parameters, fragments and replacement headers
-as explicit opaque ranges. The final AAC alignment is outside that range.
+and continuity run. The raw reader and the synthesis decoder share the
+history search. A PS refresh can require earlier deltas. Multiple SBR
+elements can replace their headers on different records.
+
+For an LD-MPS 2-1-2 frame using the current track configuration, preserve
+the original sample coordinates through the ancillary header, timing,
+CLD and ICC modes, transmitted indices and deltas, smoothing, temporal
+shaping and optional downmix gain. Relative spatial alignment ends before
+any following AAC fill. The final AAC byte alignment is separate. Keep
+fragments and replacement headers opaque. If the complete OTT vectors
+leave less than one smoothing mode and only zero padding, retain the
+vectors and report the incomplete tail at its start, even if no bit
+remains. Never infer a smoothing value from AAC alignment. These are
+transmitted parameters. Absolute prediction and stereo synthesis remain
+separate operations.
 
 Use a sample count and sample rate for each duration. Map presentation edits,
 clipped windows and loss intervals back to the original sample indices.

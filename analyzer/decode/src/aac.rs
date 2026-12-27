@@ -858,6 +858,48 @@ mod tests {
             assert_eq!(slot(0), first.map(SyntaxValue::UInt));
             assert_eq!(slot(1), first.map(|_| SyntaxValue::UInt(15)));
             assert!(view.tree.find_by_path("bs_independency_flag").is_some());
+            for path in ["ott_cld", "ott_icc"] {
+                assert!(
+                    view.tree
+                        .find_by_path(&format!("{path}.set_mode[0].bs_data_mode"))
+                        .is_some()
+                );
+            }
+            let missing = match index {
+                0 => Some(102),
+                10 => Some(845),
+                12 => Some(862),
+                17 => Some(2426),
+                24 => Some(638),
+                25 => Some(81),
+                _ => None,
+            };
+            let summary = view.coverage_summary();
+            assert_eq!(summary.is_some(), missing.is_some(), "unit {index}");
+            if let Some(summary) = summary {
+                assert_eq!(summary.decode, analyzer_core::DecodeState::Failed);
+                assert!(summary.line().contains("parse error"));
+            }
+            assert_eq!(
+                view.tree.diagnostics.len(),
+                usize::from(missing.is_some()),
+                "unit {index}"
+            );
+            assert_eq!(
+                view.tree
+                    .diagnostics
+                    .first()
+                    .map(|diag| diag.span.start.to_wire_bits()),
+                missing
+            );
+            assert_eq!(
+                view.tree.find_by_path("bs_smooth_mode").is_none(),
+                missing.is_some()
+            );
+            assert_eq!(
+                view.tree.find_by_path("spatial_payload").is_some(),
+                missing.is_some() && index != 12
+            );
             assert!(
                 view.tree
                     .find_by_path("ld_sbr_data[0].bs_header_flag")

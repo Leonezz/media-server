@@ -321,13 +321,13 @@ pub struct CoverageSummary {
 }
 
 impl CoverageSummary {
-    /// Summarize `tree`, treating any root failure or reported `error` as a failed decode.
+    /// Account for failed child scopes even when the outer record succeeded.
     /// Returns `None` when the tree shows everything it decoded.
     pub fn new(tree: &SyntaxTree, error: Option<&str>) -> Option<Self> {
         let coverage = tree.coverage();
         coverage.is_partial().then_some(Self {
             coverage,
-            decode: if coverage.root_ok && error.is_none() {
+            decode: if coverage.root_ok && coverage.failed_child.is_none() && error.is_none() {
                 DecodeState::Ok
             } else {
                 DecodeState::Failed
@@ -348,11 +348,18 @@ impl CoverageSummary {
             .then(|| format!("{omitted_entries} entries omitted across {omitted_ranges} range(s)"));
         let budget = budget_exhausted.then_some("inspection output budget exhausted");
         let opaque = (opaque_ranges > 0).then(|| format!("{opaque_ranges} uninterpreted range(s)"));
-        let facts = [omitted.as_deref(), opaque.as_deref(), budget]
+        let nested = self
+            .coverage
+            .failed_child
+            .map(|_| "nested syntax has a parse error");
+        let facts = [omitted.as_deref(), opaque.as_deref(), budget, nested]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join("; ");
+        if nested.is_some() {
+            return format!("Coverage: partial ({facts})");
+        }
         let verdict = match (self.decode, budget_exhausted) {
             (DecodeState::Ok, _) if opaque_ranges > 0 => {
                 "raw data retained without validating its internal syntax"
@@ -702,6 +709,7 @@ mod tests {
             omitted_ranges,
             budget_exhausted,
             root_ok: true,
+            failed_child: None,
             opaque_ranges: 0,
         };
         let mixed = CoverageSummary {

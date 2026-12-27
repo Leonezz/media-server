@@ -1,5 +1,6 @@
 //! The AudioToolbox aacg downmix and LD-SBR payload occupy exactly 79 bits.
 //! Independent octets below start at that offset, before ER byte alignment.
+mod entropy;
 use super::*;
 use crate::decode::spatial::{AncillaryType, Framing, Segment};
 
@@ -55,8 +56,20 @@ fn spatial_payload_keeps_its_unaligned_ancillary_header_and_er_padding_separate(
     assert_eq!(frame.bs_framing_type, Framing::Fixed);
     assert_eq!(frame.bs_param_slot, [15]);
     assert!(frame.bs_independency_flag);
-    assert_eq!(data.spatial_payload, 90..103);
-    spatial_coverage(&report.tree, FIRST.len());
+    use crate::decode::spatial::{DataMode, MissingSmoothing};
+    assert_eq!(frame.ott_cld.bs_data_mode, [DataMode::Keep]);
+    assert_eq!(frame.ott_icc.bs_data_mode, [DataMode::New]);
+    assert_eq!(
+        frame.tail,
+        Err(MissingSmoothing {
+            bit: 102,
+            remaining: 1
+        })
+    );
+    assert_eq!(data.spatial_payload, 102..103);
+    assert!(report.tree.is_partial());
+    assert_eq!(report.tree.diagnostics.len(), 1);
+    assert_eq!(report.tree.diagnostics[0].span.start, pos(102));
     for (field, start, end) in [
         ("extension_type", 79, 83),
         ("anc_type", 83, 85),
@@ -64,7 +77,9 @@ fn spatial_payload_keeps_its_unaligned_ancillary_header_and_er_padding_separate(
         ("bs_framing_type", 87, 88),
         ("bs_num_param_sets", 88, 89),
         ("bs_independency_flag", 89, 90),
-        ("spatial_payload", 90, 103),
+        ("ott_cld.set_mode[0].bs_data_mode", 90, 92),
+        ("ott_icc.set_mode[0].bs_data_mode", 92, 94),
+        ("spatial_payload", 102, 103),
         ("byte_alignment", 103, 104),
     ] {
         let node = report.tree.find_by_path(field).unwrap();
@@ -107,10 +122,13 @@ fn spatial_payload_keeps_its_unaligned_ancillary_header_and_er_padding_separate(
 fn parameter_slots_are_absolute_ordered_and_bounded_by_the_spatial_config() {
     let asc = AudioSpecificConfig::parse(ASC).unwrap();
     let mut reader = RawInspector::try_new(&asc).unwrap();
-    for (header, positions) in [([0x40, 0], [7, 15]), ([0xc7, 0xdf], [1, 15])] {
-        let bytes = packet(&[0x93, header[0], header[1]]);
+    for (header, positions) in [
+        (&[0x93, 0x40, 0][..], [7, 15]),
+        (&[0x93, 0xc7, 0xc0, 0][..], [1, 15]),
+    ] {
+        let bytes = packet(header);
         let report = reader.inspect(bytes.clone());
-        spatial_coverage(&report.tree, bytes.len());
+        check_tree(&report.tree, bytes.len());
         let data = report
             .parsed
             .unwrap()
@@ -208,7 +226,7 @@ fn non_power_of_two_slot_count_checks_the_declared_extent_not_just_the_bit_width
     assert_eq!(node.status, NodeStatus::Invalid);
     frame_length(&mut asc, 0);
     let reader = RawInspector::try_new(&asc).unwrap();
-    let report = reader.inspect(packet(&[0x93, 0x80]));
+    let report = reader.inspect(packet(&[0x93, 0x80, 0]));
     assert_eq!(
         report.parsed.unwrap().extensions[0]
             .ld_spatial
