@@ -3,7 +3,7 @@
 use crate::Movie;
 use crate::index::BuiltinSession;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     sync::Arc,
 };
@@ -248,6 +248,31 @@ fn media_track(
     }
 }
 
+#[derive(Clone, Copy)]
+struct MediaExtent {
+    packet: PacketId,
+    start: u64,
+    payload: u64,
+    end: u64,
+}
+
+impl MediaExtent {
+    fn contains(&self, item: &TrackSample) -> bool {
+        let sample = item.sample;
+        sample.file_offset >= self.payload
+            && sample
+                .file_offset
+                .checked_add(u64::from(sample.size))
+                .is_some_and(|n| n <= self.end)
+    }
+}
+
+struct PendingSample {
+    ready_at: u64,
+    order: usize,
+    item: TrackSample,
+}
+
 #[derive(Default)]
 pub struct Mp4Stream {
     indexer: Mp4Indexer,
@@ -260,7 +285,9 @@ pub struct Mp4Stream {
     non_local: HashSet<(u32, u32)>,
     trex: Vec<TrackExtendsBox>,
     fragment: Option<PacketId>,
-    pending: Vec<(usize, TrackSample)>,
+    pending: Vec<PendingSample>,
+    // Only backward references need to remember an earlier mdat. Never hold sample bytes.
+    earlier: BTreeMap<u64, Option<MediaExtent>>,
     shift: Option<i128>,
     trailing_gaps: HashSet<u32>,
     flat_senc:
@@ -278,7 +305,6 @@ impl Mp4Stream {
         payload: Bytes,
         epoch: Option<u64>,
     ) -> AnalyzerResult<()> {
-        self.finish(draft);
         *self = Self {
             epoch,
             stream: self.stream,
@@ -664,11 +690,29 @@ impl Mp4Stream {
             }
             self.shift = Some(-first);
         }
-        // Consume only the newly reachable suffix at each mdat. This also
-        // handles multiple mdats and a single outlier pointing past EOF.
-        self.pending = samples.into_iter().enumerate().collect();
+        // A later sample on the same track may be physically earlier. Do not
+        // commit it until every predecessor can be resolved or proved missing.
+        let mut through = HashMap::<u32, u64>::new();
+        self.pending = samples
+            .into_iter()
+            .enumerate()
+            .map(|(order, item)| {
+                let offset = item.sample.file_offset;
+                let bound = through.entry(item.track_id).or_default();
+                if offset < *bound {
+                    self.earlier.insert(offset, None);
+                } else {
+                    *bound = offset;
+                }
+                PendingSample {
+                    ready_at: *bound,
+                    order,
+                    item,
+                }
+            })
+            .collect();
         self.pending
-            .sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.sample.file_offset));
+            .sort_unstable_by_key(|s| std::cmp::Reverse(s.ready_at));
     }
 
     fn invalidate(&mut self, track_id: u32) {
@@ -694,34 +738,93 @@ impl Mp4Stream {
         }
     }
 
-    /// Complete a fragment without manufacturing samples for missing bytes.
-    pub fn finish(&mut self, draft: &mut IngestDraft) -> bool {
-        let changed = !self.pending.is_empty();
-        if let Some((_, first)) = self.pending.last()
-            && let Some(packet) = self.fragment.or(self.init)
-        {
+    /// Resolve each track in decode order. At a real boundary an unresolved
+    /// predecessor is a gap, even when its offset is beyond the entire file.
+    fn release(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &ByteSource,
+        current: Option<MediaExtent>,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<()> {
+        let Some(init) = self.init else { return Ok(()) };
+        let mut ready = if let Some(extent) = current {
+            for (_, source) in self.earlier.range_mut(extent.payload..extent.end) {
+                *source = Some(extent);
+            }
+            let first = self.pending.partition_point(|s| s.ready_at >= extent.end);
+            self.pending.split_off(first)
+        } else {
+            std::mem::take(&mut self.pending)
+        };
+        ready.sort_unstable_by_key(|s| s.order);
+        let mut missing = 0;
+        let mut first_missing = None;
+        for (index, queued) in ready.into_iter().enumerate() {
+            if index.is_multiple_of(128) {
+                observer.checkpoint(IndexPhase::Reading {
+                    offset: current.map_or(bytes.len(), |e| {
+                        draft.packets[e.packet.0 as usize].byte_range.start
+                    }),
+                    bytes: bytes.len(),
+                })?;
+            }
+            let item = queued.item;
+            let source = current.filter(|e| e.contains(&item)).or_else(|| {
+                self.earlier
+                    .get(&item.sample.file_offset)
+                    .copied()
+                    .flatten()
+                    .filter(|e| e.contains(&item))
+            });
+            let Some(source) = source else {
+                missing += 1;
+                first_missing.get_or_insert(item);
+                self.next_encryption(item.track_id);
+                self.invalidate(item.track_id);
+                continue;
+            };
+            if item.after_gap {
+                self.invalidate(item.track_id);
+            }
+            let span = SourceSpan {
+                offset: item.sample.file_offset - source.start,
+                size: item.sample.size,
+            };
+            self.publish(draft, bytes, init, source.packet, item, span)?;
+        }
+        if let Some(first) = first_missing {
             issue(
                 draft,
-                packet,
+                current.map(|e| e.packet).or(self.fragment).unwrap_or(init),
                 None,
                 "MP4_SAMPLE_RANGE",
                 format!(
                     "{} sample(s) lack a complete mdat extent. First track {}, offset {}, size {}.",
-                    self.pending.len(),
-                    first.track_id,
-                    first.sample.file_offset,
-                    first.sample.size
+                    missing, first.track_id, first.sample.file_offset, first.sample.size
                 ),
             );
-            self.trailing_gaps
-                .extend(self.pending.iter().map(|(_, s)| s.track_id));
         }
-        self.pending.clear();
+        Ok(())
+    }
+
+    /// Complete a fragment without manufacturing samples for missing bytes.
+    pub fn finish(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &ByteSource,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<bool> {
+        let changed = !self.pending.is_empty();
+        if changed {
+            self.release(draft, bytes, None, observer)?;
+        }
+        self.earlier.clear();
         for track in std::mem::take(&mut self.trailing_gaps) {
             self.invalidate(track);
         }
         self.fragment = None;
-        changed
+        Ok(changed)
     }
 
     /// Process the exact captured box. Logical offsets are those of this
@@ -795,9 +898,12 @@ impl Mp4Stream {
         }
         let payload = || bytes.slice_bytes(range.start + header.header_size as usize..range.end);
         match header.box_type {
-            FourCC::MOOV => self.open(draft, bytes, packet, payload()?, epoch)?,
+            FourCC::MOOV => {
+                self.finish(draft, bytes, observer)?;
+                self.open(draft, bytes, packet, payload()?, epoch)?;
+            }
             FourCC::MOOF => {
-                self.finish(draft);
+                self.finish(draft, bytes, observer)?;
                 let Some(init) = self.init else {
                     issue(
                         draft,
@@ -917,7 +1023,6 @@ impl Mp4Stream {
                 }
             }
             FourCC::MDAT => {
-                let Some(init) = self.init else { return Ok(()) };
                 let Some(end) = offset.checked_add(range.len() as u64) else {
                     issue(
                         draft,
@@ -928,55 +1033,29 @@ impl Mp4Stream {
                     );
                     return Ok(());
                 };
-                let first = self
-                    .pending
-                    .partition_point(|(_, s)| s.sample.file_offset >= end);
-                let mut available = self.pending.split_off(first);
-                available.sort_unstable_by_key(|(order, _)| *order);
-                for (index, (_, item)) in available.into_iter().enumerate() {
-                    if index.is_multiple_of(128) {
-                        observer.checkpoint(IndexPhase::Reading {
-                            offset: range.start,
-                            bytes: bytes.len(),
-                        })?;
-                    }
-                    let sample = item.sample;
-                    if sample.file_offset < offset + header.header_size
-                        || sample
-                            .file_offset
-                            .checked_add(u64::from(sample.size))
-                            .is_none_or(|n| n > end)
-                    {
-                        issue(
-                            draft,
-                            packet,
-                            None,
-                            "MP4_SAMPLE_RANGE",
-                            format!(
-                                "Track {}, offset {}, size {} outside mdat payload {}..{}",
-                                item.track_id,
-                                sample.file_offset,
-                                sample.size,
-                                offset + header.header_size,
-                                end
-                            ),
-                        );
-                        self.invalidate(item.track_id);
-                        continue;
-                    }
-                    if item.after_gap {
-                        self.invalidate(item.track_id);
-                    }
-                    let span = SourceSpan {
-                        offset: sample.file_offset - offset,
-                        size: sample.size,
-                    };
-                    self.publish(draft, bytes, init, packet, item, span)?;
-                }
+                let extent = MediaExtent {
+                    packet,
+                    start: offset,
+                    payload: offset + header.header_size,
+                    end,
+                };
+                self.release(draft, bytes, Some(extent), observer)?;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn next_encryption(
+        &mut self,
+        track_id: u32,
+    ) -> Option<mp4_formats::boxes::cenc::SampleEncryptionEntry> {
+        let entries = if self.fragment.is_some() {
+            &mut self.frag_senc
+        } else {
+            &mut self.flat_senc
+        };
+        entries.get_mut(&track_id)?.pop_front()
     }
 
     fn publish(
@@ -989,15 +1068,7 @@ impl Mp4Stream {
         span: SourceSpan,
     ) -> AnalyzerResult<()> {
         let track_id = item.track_id;
-        let senc_entry = if self.fragment.is_some() {
-            self.frag_senc
-                .get_mut(&track_id)
-                .and_then(|q| q.pop_front())
-        } else {
-            self.flat_senc
-                .get_mut(&track_id)
-                .and_then(|q| q.pop_front())
-        };
+        let senc_entry = self.next_encryption(track_id);
         let mut sample = item.sample;
         let edit = (sample.dts_ns, sample.pts_ns);
         let shift = self.shift.unwrap_or_default();
@@ -1395,7 +1466,7 @@ pub(super) fn index_file(
                 .insert(packet, position);
         }
     }
-    input.finish(draft);
+    input.finish(draft, bytes, observer)?;
     if boxes.iter().any(|b| b.box_type == FourCC::MOOF)
         || boxes.iter().filter(|b| b.box_type == FourCC::MOOV).count() > 1
     {

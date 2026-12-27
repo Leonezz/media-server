@@ -278,6 +278,15 @@ fn video_file(
     samples: &[&[u8]],
     edit: impl FnOnce(&mut SampleTableBox),
 ) -> analyzer_inputs::AnalysisSession {
+    analyzer_inputs::Inputs::from_bytes("video.mp4", video_bytes(entry, samples, edit), None)
+        .unwrap()
+}
+
+fn video_bytes(
+    entry: SampleEntry,
+    samples: &[&[u8]],
+    edit: impl FnOnce(&mut SampleTableBox),
+) -> Bytes {
     let duration = samples.len() as u64 * 40;
     let payload = samples.concat();
     let mut movie = MovieBox {
@@ -309,7 +318,7 @@ fn video_file(
     for pos in &mut movie.tracks[0].mdia.minf.stbl.stco.offsets {
         *pos += offset as u64;
     }
-    analyzer_inputs::Inputs::from_bytes("video.mp4", build_mp4(&movie, &payload), None).unwrap()
+    build_mp4(&movie, &payload)
 }
 
 #[test]
@@ -570,27 +579,29 @@ fn av2_description_change_cannot_release_a_pending_picture_across_an_unreadable_
     *visual = VisualSampleEntryHeader::new(128, 96);
     let key = &ivf[68..286];
     let pending = &ivf[300..530];
-    let s = video_file(entry.clone(), &[key, pending, key, key], |stbl| {
-        stbl.stsd.entries.push(entry);
-        stbl.stsc.entries[0].samples_per_chunk = 1;
-        stbl.stsc.entries.push(StscEntry {
-            first_chunk: NonZeroU32::new(4).unwrap(),
-            samples_per_chunk: 1,
-            sample_description_index: NonZeroU32::new(2).unwrap(),
+    for (offset, size) in [(448, 500), (50_000, 218)] {
+        let s = video_file(entry.clone(), &[key, pending, key, key], |stbl| {
+            stbl.stsd.entries.push(entry.clone());
+            stbl.stsc.entries[0].samples_per_chunk = 1;
+            stbl.stsc.entries.push(StscEntry {
+                first_chunk: NonZeroU32::new(4).unwrap(),
+                samples_per_chunk: 1,
+                sample_description_index: NonZeroU32::new(2).unwrap(),
+            });
+            stbl.stco.offsets = vec![0, 218, offset, 666];
+            stbl.stsz.mode = SampleSizeMode::Variable(vec![218, 230, size, 218]);
         });
-        stbl.stco.offsets = vec![0, 218, 448, 666];
-        stbl.stsz.mode = SampleSizeMode::Variable(vec![218, 230, 500, 218]);
-    });
-    assert!(s.diagnostics.iter().any(|d| d.code == "MP4_SAMPLE_RANGE"));
-    let graph = s.presentation();
-    assert_eq!(graph.pictures().len(), 3);
-    assert!(
-        graph
-            .displays()
-            .iter()
-            .map(|d| d.target)
-            .eq([Ok(PictureId(0)), Ok(PictureId(2))])
-    );
+        assert!(s.diagnostics.iter().any(|d| d.code == "MP4_SAMPLE_RANGE"));
+        let graph = s.presentation();
+        assert_eq!(graph.pictures().len(), 3);
+        assert!(
+            graph
+                .displays()
+                .iter()
+                .map(|d| d.target)
+                .eq([Ok(PictureId(0)), Ok(PictureId(2))])
+        );
+    }
 }
 
 #[test]
@@ -603,30 +614,93 @@ fn av2_unreadable_sample_breaks_export_until_the_recovered_key() {
         unreachable!()
     };
     *visual = VisualSampleEntryHeader::new(128, 96);
-    let s = video_file(entry, &[key, key, key], |stbl| {
+    for (offset, size) in [(240, 500), (50_000, 240)] {
+        let s = video_file(entry.clone(), &[key, key, key], |stbl| {
+            stbl.stsc.entries[0].samples_per_chunk = 1;
+            stbl.stco.offsets = vec![0, offset, 480];
+            stbl.stsz.mode = SampleSizeMode::Variable(vec![240, size, 240]);
+        });
+        assert!(s.diagnostics.iter().any(|d| d.code == "MP4_SAMPLE_RANGE"));
+        let keys: Vec<_> = s
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::VideoKey)
+            .collect();
+        assert_eq!(keys.len(), 2);
+        let track = keys[0].track_id;
+        let range = |start_frame| analyzer_inputs::ExportRange {
+            start_frame,
+            end_frame: keys[1].index,
+            snap_to_gop_idr: false,
+        };
+        let full = range(keys[0].index);
+        assert!(s.export_plan(full).is_err());
+        assert!(s.export_plan(full.av2_annex_b(track)).is_err());
+        let recovered = range(keys[1].index);
+        assert_eq!(s.export_plan(recovered).unwrap().total_bytes, key.len());
+        assert!(s.export_plan(recovered.av2_annex_b(track)).is_ok());
+    }
+}
+
+#[test]
+fn av2_decode_order_survives_backward_chunk_offsets_across_mdats() {
+    use mp4_formats::boxes::{
+        Av2SampleEntryKind::Av02, CompositionOffsetBox, CttsEntries, CttsEntryV1,
+    };
+    let ivf = include_bytes!("svt-av2.ivf");
+    let mut entry = av2_entry(Av02, [&[0, 0][..], &ivf[46..68]].concat());
+    let SampleEntry::Av2 { visual, .. } = &mut entry else {
+        unreachable!()
+    };
+    *visual = VisualSampleEntryHeader::new(128, 96);
+    let [key, pending, release] = [&ivf[68..286], &ivf[300..530], &ivf[532..551]];
+    let single = video_bytes(entry, &[key, pending, release], |stbl| {
         stbl.stsc.entries[0].samples_per_chunk = 1;
-        stbl.stco.offsets = vec![0, 240, 480];
-        stbl.stsz.mode = SampleSizeMode::Variable(vec![240, 500, 240]);
+        // The last decode sample comes from the first mdat, immediately after the key.
+        stbl.stco.offsets = vec![0, 245, 218];
+        stbl.ctts = Some(CompositionOffsetBox {
+            full_header: FullBoxHeader::new(1, 0),
+            entries: CttsEntries::V1(
+                [0, 40, -40]
+                    .map(|sample_offset| CttsEntryV1 {
+                        sample_count: 1,
+                        sample_offset,
+                    })
+                    .into(),
+            ),
+        });
     });
-    assert!(s.diagnostics.iter().any(|d| d.code == "MP4_SAMPLE_RANGE"));
-    let keys: Vec<_> = s
+    let first = encode_raw_box(FourCC::MDAT, &[key, release].concat()).unwrap();
+    let second = encode_raw_box(FourCC::MDAT, pending).unwrap();
+    let boxes = &single[..single.len() - key.len() - pending.len() - release.len() - 8];
+    let source = Bytes::from([boxes, &first, &second].concat());
+    let s = analyzer_inputs::Inputs::from_bytes("backward.mp4", source, None).unwrap();
+    let coded: Vec<_> = s
         .frames
         .iter()
-        .filter(|f| f.kind == FrameKind::VideoKey)
+        .filter(|f| f.kind != FrameKind::Config)
         .collect();
-    assert_eq!(keys.len(), 2);
-    let track = keys[0].track_id;
-    let range = |start_frame| analyzer_inputs::ExportRange {
-        start_frame,
-        end_frame: keys[1].index,
+    assert_eq!(coded.len(), 3);
+    assert_eq!(coded[0].packet_ids, coded[2].packet_ids);
+    assert_ne!(coded[0].packet_ids, coded[1].packet_ids);
+    assert!(coded.iter().all(|f| !f.is_corrupted));
+    let graph = s.presentation();
+    assert_eq!(graph.displays().len(), 3);
+    assert_eq!(
+        s.display_time(graph.displays()[2].id),
+        s.frame_time(graph.action(graph.pictures()[1].producer).unwrap().record)
+    );
+    let full = analyzer_inputs::ExportRange {
+        start_frame: coded[0].index,
+        end_frame: coded[2].index,
         snap_to_gop_idr: false,
     };
-    let full = range(keys[0].index);
-    assert!(s.export_plan(full).is_err());
-    assert!(s.export_plan(full.av2_annex_b(track)).is_err());
-    let recovered = range(keys[1].index);
-    assert_eq!(s.export_plan(recovered).unwrap().total_bytes, key.len());
-    assert!(s.export_plan(recovered.av2_annex_b(track)).is_ok());
+    assert_eq!(
+        s.export_plan(full.av2_annex_b(coded[0].track_id))
+            .unwrap()
+            .total_bytes,
+        495
+    );
 }
 
 #[test]

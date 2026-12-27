@@ -1584,8 +1584,35 @@ impl LiveSessionAccumulator {
 
     pub(crate) fn finish_http(&mut self) -> bool {
         let mut changed = self.finish_chunk(Bytes::new(), true);
-        for stream in self.mp4_streams.values_mut() {
-            changed |= stream.finish(&mut self.draft);
+        if !self.mp4_streams.is_empty() {
+            let source = self.wire_buf.snapshot("");
+            let first = self.draft.frames.len();
+            for stream in self.mp4_streams.values_mut() {
+                match stream.finish(&mut self.draft, &source, &mut ()) {
+                    Ok(released) => changed |= released,
+                    Err(error) => match &mut self.mp4_failures {
+                        SampleFailures::Live(failures) => {
+                            if let Some(count) = failures.record() {
+                                log_failure!(
+                                    WARN,
+                                    "analyzer.finish_mp4_stream",
+                                    &error,
+                                    error.diagnostic_or("mp4.finish"),
+                                    "Cannot finish captured ISO BMFF stream",
+                                    count = count
+                                );
+                            }
+                        }
+                        SampleFailures::Recording(first) => {
+                            first.get_or_insert(error);
+                        }
+                    },
+                }
+            }
+            if self.draft.frames.len() != first {
+                self.builder.mark_prefix_changed();
+                changed = true;
+            }
         }
         changed
     }
