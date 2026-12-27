@@ -23,6 +23,8 @@ mod hash;
 #[cfg(feature = "decode")]
 mod recovery;
 #[cfg(feature = "decode")]
+mod rpr;
+#[cfg(feature = "decode")]
 pub use blocks::{BlockMap, BlockMapError, CodingUnit, InterMotion, Mode, Rect, Translation};
 #[cfg(feature = "decode")]
 pub use hash::{HashCheck, HashError, HashMethod};
@@ -145,7 +147,29 @@ impl ReferenceShift {
 
 struct DecodePlan {
     path: DecodePath,
-    shifts: Vec<ReferenceShift>,
+    #[cfg(feature = "decode")]
+    sampling: Sampling,
+}
+
+enum Sampling {
+    Uniform(Vec<ReferenceShift>),
+    PerSample,
+}
+
+impl Sampling {
+    #[cfg(feature = "decode")]
+    fn shifts(&self) -> &[ReferenceShift] {
+        match self {
+            Self::Uniform(shifts) => shifts,
+            Self::PerSample => &[],
+        }
+    }
+}
+
+enum Prediction {
+    Native,
+    Shift(ReferenceShift),
+    Resample,
 }
 
 impl DecodeSupport {
@@ -228,10 +252,7 @@ impl DecodePath {
         } else {
             previous.ok_or(DecodeError::MissingReference)?
         };
-        let mut plan = DecodePlan {
-            path,
-            shifts: Vec::new(),
-        };
+        let mut sampling = Sampling::Uniform(Vec::new());
         let mut native = false;
         if !batch.skipped_rasl {
             for entry in entries().filter(|e| e.active) {
@@ -244,20 +265,24 @@ impl DecodePath {
                     }
                 }
                 if path == Self::Walker {
-                    if let Some(shift) = check_walker_reference(entry)? {
-                        if !plan.shifts.contains(&shift) {
-                            if plan.shifts.len() == usize::from(MAX_DPB_PICTURES) {
-                                return Err(DecodeError::Limit);
+                    match check_walker_reference(entry)? {
+                        Prediction::Native => native = true,
+                        Prediction::Resample => sampling = Sampling::PerSample,
+                        Prediction::Shift(shift) => {
+                            if let Sampling::Uniform(shifts) = &mut sampling
+                                && !shifts.contains(&shift)
+                            {
+                                if shifts.len() == usize::from(MAX_DPB_PICTURES) {
+                                    return Err(DecodeError::Limit);
+                                }
+                                shifts.push(shift);
                             }
-                            plan.shifts.push(shift);
                         }
-                    } else {
-                        native = true;
                     }
                 }
             }
         }
-        if !plan.shifts.is_empty() {
+        if !matches!(&sampling, Sampling::Uniform(shifts) if shifts.is_empty()) {
             // The walker's wraparound and optical-flow gates apply to
             // all active references. Never suppress a native entry's tools.
             if au.config().sequence().subpictures.is_some()
@@ -265,10 +290,39 @@ impl DecodePath {
             {
                 return Err(DecodeError::Unsupported("mixed or subpicture RPR"));
             }
-            check_buffers(au.config(), &plan.shifts)?;
+            match &sampling {
+                Sampling::Uniform(shifts) => check_buffers(au.config(), shifts)?,
+                Sampling::PerSample => check_resampling(au)?,
+            }
         }
-        Ok(plan)
+        Ok(DecodePlan {
+            path,
+            #[cfg(feature = "decode")]
+            sampling,
+        })
     }
+}
+
+fn check_resampling<S>(au: &VvcAccessUnit<S>) -> Result<(), DecodeError> {
+    let config = au.config();
+    let ph = au.picture_header();
+    let [slice] = au.slices() else {
+        return Err(DecodeError::Unsupported("multi-slice reference resampling"));
+    };
+    if walker_sequence(config).is_err()
+        || config.sequence().sps_ibc_enabled_flag
+        || config.sequence().sps_act_enabled_flag == Some(true)
+        || config.picture().grid.is_some()
+        || config.picture().pps_weighted_pred_flag
+        || slice.slice_type() != crate::access::VvcSliceType::P
+        || slice.sh_alf_enabled_flag.or(ph.ph_alf_enabled_flag) == Some(true)
+        || slice
+            .sh_explicit_scaling_list_used_flag
+            .unwrap_or(ph.ph_scaling_list_aps_id.is_some())
+    {
+        return Err(DecodeError::Unsupported("reference picture resampling"));
+    }
+    Ok(())
 }
 
 fn mixed_references_supported<S>(au: &VvcAccessUnit<S>) -> bool {
@@ -281,9 +335,7 @@ fn mixed_references_supported<S>(au: &VvcAccessUnit<S>) -> bool {
             || ph.ph_prof_disabled_flag == Some(true))
 }
 
-fn check_walker_reference<T>(
-    entry: &VvcReferenceBinding<T>,
-) -> Result<Option<ReferenceShift>, DecodeError> {
+fn check_walker_reference<T>(entry: &VvcReferenceBinding<T>) -> Result<Prediction, DecodeError> {
     match entry.target {
         VvcReferenceTarget::ShortTerm(_) => {}
         VvcReferenceTarget::LongTerm(_) | VvcReferenceTarget::LongTermLsb(_) => {
@@ -301,19 +353,21 @@ fn check_walker_reference<T>(
         return Err(DecodeError::MissingReference);
     };
     if !scale.constraints_active {
-        return Ok(None);
+        return Ok(Prediction::Native);
     }
-    let (VvcReferenceSource::Picture { poc, .. }, Some([x, y])) =
-        (&entry.source, scale.translation)
-    else {
+    let VvcReferenceSource::Picture { poc, .. } = &entry.source else {
         return Err(DecodeError::Unsupported("reference picture resampling"));
     };
-    // The walker clips at the top/left of the supplied reference. A
-    // positive shift would need negative indices before that clipping.
-    if x > 0 || y > 0 || [x, y] == [0, 0] || [scale.x, scale.y] != [1 << 14; 2] {
+    let Some([x, y]) = scale.translation else {
+        return Ok(Prediction::Resample);
+    };
+    if [x, y] == [0, 0] || [scale.x, scale.y] != [1 << 14; 2] {
         return Err(DecodeError::Unsupported("reference picture resampling"));
     }
-    Ok(Some(ReferenceShift {
+    if x > 0 || y > 0 {
+        return Ok(Prediction::Resample);
+    }
+    Ok(Prediction::Shift(ReferenceShift {
         poc: *poc,
         left: x.unsigned_abs(),
         top: y.unsigned_abs(),
@@ -571,7 +625,7 @@ impl Decoder {
                 if batch.skipped_rasl {
                     return Ok(None);
                 }
-                let picture = recovery.decode(au, &batch, &plan.shifts, budget)?;
+                let picture = recovery.decode(au, &batch, &plan.sampling, budget)?;
                 return Picture::checked(picture, au, batch.poc).map(Some);
             }
         };

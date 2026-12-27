@@ -1,0 +1,273 @@
+//! H.266 V4 §8.5.6.3. Resolve sampling from the actual post-merge
+//! motion field. Install each reconstructed block before the next CU
+//! can use its samples and before in-loop filtering or DPB insertion.
+use super::{DecodeError, Rect, backend, blocks::Capture, recovery::Stored};
+use crate::{
+    VvcAccessUnit, VvcChromaFormat,
+    output::{VvcReferenceSource, VvcSliceReferences},
+};
+use oxideav_h266::{
+    aps::AdaptationParameterSet,
+    ctu::CtuWalker,
+    leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
+    lmcs::LmcsDerived,
+    picture_header::PictureHeader,
+    reconstruct::{PictureBuffer, PicturePlane},
+};
+use predict::Prediction;
+use residual::Residual;
+mod filters;
+mod predict;
+mod residual;
+
+type Result<T> = std::result::Result<T, DecodeError>;
+
+struct Mapping {
+    map: LmcsDerived,
+    min: u8,
+    max: u8,
+    chroma: bool,
+}
+
+pub(super) struct Sampler<'a> {
+    pictures: &'a [Stored],
+    current: [i64; 2],
+    chroma: VvcChromaFormat,
+    collocated: [bool; 2],
+    joint_sign: bool,
+    chroma_qps: Vec<Vec<i32>>,
+    lmcs: Option<Mapping>,
+    size: u32,
+    cols: u32,
+    origins: Vec<Option<[u32; 2]>>,
+}
+
+impl<'a> Sampler<'a> {
+    pub(super) fn new<S>(
+        au: &VvcAccessUnit<S>,
+        walker: &CtuWalker<'_, '_>,
+        pictures: &'a [Stored],
+        ph: &PictureHeader,
+        aps: &[AdaptationParameterSet],
+    ) -> Result<Self> {
+        let config = au.config();
+        let seq = config.sequence();
+        let sh = walker.slice_header();
+        let layout = walker.layout();
+        if sh.sh_alf_enabled_flag
+            || sh.sh_explicit_scaling_list_used_flag
+            || layout.pic_height_in_ctbs_y != 1
+            || !walker.pps().pps_no_pic_partition_flag
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        let lmcs = if sh.sh_lmcs_used_flag {
+            let data = aps
+                .iter()
+                .filter(|a| a.aps_adaptation_parameter_set_id == ph.ph_lmcs_aps_id)
+                .find_map(|a| a.lmcs_data.as_ref())
+                .ok_or(DecodeError::MissingReference)?;
+            Some(Mapping {
+                map: data.derive(walker.sps().bit_depth_y()).map_err(backend)?,
+                min: data.lmcs_min_bin_idx,
+                max: data.lmcs_max_bin_idx(),
+                chroma: ph.ph_chroma_residual_scale_flag,
+            })
+        } else {
+            None
+        };
+        let sps = walker.sps();
+        let chroma_qps = sps
+            .tool_flags
+            .chroma_qp_tables
+            .iter()
+            .map(|table| table.build(6 * sps.sps_bitdepth_minus8 as i32))
+            .collect();
+        let size = layout.ctb_size_y.min(64);
+        let cols = layout.pic_width_luma.div_ceil(size);
+        let rows = layout.pic_height_luma.div_ceil(size);
+        Ok(Self {
+            pictures,
+            current: config.reference_geometry().scaling_origin(),
+            chroma: seq.prefix.sps_chroma_format_idc,
+            collocated: [
+                seq.sps_chroma_horizontal_collocated_flag.unwrap_or(true),
+                seq.sps_chroma_vertical_collocated_flag.unwrap_or(true),
+            ],
+            joint_sign: ph.ph_joint_cbcr_sign_flag,
+            chroma_qps,
+            lmcs,
+            size,
+            cols,
+            origins: vec![None; (rows * cols) as usize],
+        })
+    }
+
+    // §8.7.5.3 (1215)–(1218). The aligned point can be inside a CU
+    // with a different origin. Record it for intra and inter alike.
+    fn record(&mut self, rect: Rect) {
+        for y in rect.y.div_ceil(self.size)..(rect.y + rect.height).div_ceil(self.size) {
+            for x in rect.x.div_ceil(self.size)..(rect.x + rect.width).div_ceil(self.size) {
+                self.origins[(y * self.cols + x) as usize] = Some([rect.x, rect.y]);
+            }
+        }
+    }
+    fn chroma_scale(
+        &self,
+        rect: Rect,
+        luma: &PicturePlane,
+        n: usize,
+    ) -> Result<Option<(&LmcsDerived, u32)>> {
+        let Some(mapping) = self.lmcs.as_ref().filter(|l| l.chroma && n > 4) else {
+            return Ok(None);
+        };
+        let idx = rect.y / self.size * self.cols + rect.x / self.size;
+        let [x, y] = self.origins[idx as usize]
+            .ok_or(DecodeError::InconsistentPicture)?
+            .map(|v| v as usize);
+        let mut sum = 0u32;
+        for i in 0..self.size as usize {
+            if x != 0 {
+                sum += u32::from(luma.samples[(y + i).min(luma.height - 1) * luma.stride + x - 1]);
+            }
+            if y != 0 {
+                sum += u32::from(luma.samples[(y - 1) * luma.stride + (x + i).min(luma.width - 1)]);
+            }
+        }
+        let count = self.size * (u32::from(x > 0) + u32::from(y > 0));
+        let avg = (sum + (count >> 1))
+            .checked_div(count)
+            .unwrap_or(1 << (luma.bit_depth - 1));
+        let bin = mapping.map.idx_y_inv(avg, mapping.min, mapping.max);
+        Ok(Some((&mapping.map, mapping.map.chroma_var_scale(bin))))
+    }
+
+    pub(super) fn reconstruct(
+        &mut self,
+        walker: &CtuWalker<'_, '_>,
+        info: &LeafCuInfo,
+        levels: &LeafCuResidual,
+        frame: &mut PictureBuffer,
+        refs: &VvcSliceReferences<()>,
+    ) -> Result<()> {
+        let rect = Rect {
+            x: info.x0,
+            y: info.y0,
+            width: info.cb_width,
+            height: info.cb_height,
+        };
+        let layout = walker.layout();
+        if !(1..=layout.ctb_size_y).contains(&rect.width)
+            || !(1..=layout.ctb_size_y).contains(&rect.height)
+            || rect.x.saturating_add(rect.width) > layout.pic_width_luma
+            || rect.y.saturating_add(rect.height) > layout.pic_height_luma
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        self.record(rect);
+        if info.pred_mode != CuPredMode::Inter {
+            return Ok(());
+        }
+        let inter = &info.inter;
+        if inter.merge_data.gpm_flag
+            || inter.merge_data.merge_subblock_flag
+            || inter.non_merge.inter_affine_flag
+            || inter.merge_data.ciip_flag
+        {
+            return Err(DecodeError::Unsupported(
+                "RPR subblock, geometric or combined prediction",
+            ));
+        }
+        let mv = Capture::uniform_motion(walker.motion_field(), rect)
+            .map_err(|_| DecodeError::InconsistentPicture)?;
+        if !mv.pred_flag_l0 || mv.pred_flag_l1 {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        let entry = refs.lists[0]
+            .get(mv.ref_idx_l0 as usize)
+            .filter(|r| r.active)
+            .ok_or(DecodeError::MissingReference)?;
+        let scale = entry.scale.ok_or(DecodeError::MissingReference)?;
+        if !scale.constraints_active {
+            return Ok(());
+        }
+        let VvcReferenceSource::Picture { poc, .. } = entry.source else {
+            return Err(DecodeError::MissingReference);
+        };
+        let stored = self
+            .pictures
+            .iter()
+            .find(|p| p.picture.poc == poc)
+            .ok_or(DecodeError::MissingReference)?;
+        let source = &stored.picture.frame;
+        if info.cu_sbt_flag
+            || info.mts_idx != 0
+            || info.lfnst_idx != 0
+            || !levels.inter_tus.is_empty()
+        {
+            return Err(DecodeError::Unsupported(
+                "RPR transform partition or kernel",
+            ));
+        }
+        let (sw, sh) = self.chroma.units();
+        let prediction = Prediction {
+            current: self.current,
+            reference: stored.origin,
+            scale,
+            collocated: self.collocated,
+            subsampling: [sw, sh],
+            motion: mv.mv_l0,
+            half_pel: mv.hpel_if_idx == 1,
+        };
+        let residual = Residual {
+            walker,
+            info,
+            levels,
+            joint_sign: self.joint_sign,
+            chroma_qps: &self.chroma_qps,
+        };
+        let planes = if self.chroma == VvcChromaFormat::Monochrome {
+            1
+        } else {
+            3
+        };
+        for c in 0..planes {
+            let chroma = c != 0;
+            let [sx, sy] = if chroma { [sw, sh] } else { [1; 2] };
+            let (w, h) = ((rect.width / sx) as usize, (rect.height / sy) as usize);
+            let chroma_scale = if chroma {
+                self.chroma_scale(rect, &frame.luma, w * h)?
+            } else {
+                None
+            };
+            let (src, dst) = match c {
+                0 => (&source.luma, &mut frame.luma),
+                1 => (&source.cb, &mut frame.cb),
+                _ => (&source.cr, &mut frame.cr),
+            };
+            if src.bit_depth != dst.bit_depth || src.width == 0 || src.height == 0 {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            let pred = prediction.plane(src, rect, chroma);
+            let res = residual.plane(c, w, h)?;
+            let max = (1i64 << dst.bit_depth) - 1;
+            for i in 0..h {
+                let dst_row = ((rect.y / sy) as usize + i) * dst.stride + (rect.x / sx) as usize;
+                for j in 0..w {
+                    let k = i * w + j;
+                    let p = pred[k];
+                    let r = res.as_ref().map_or(0, |v| i64::from(v[k]));
+                    let sample = if let Some((map, scale)) = chroma_scale {
+                        i64::from(map.scale_chroma_residual_sample(i64::from(p), r, scale))
+                    } else if let Some(mapping) = self.lmcs.as_ref().filter(|_| !chroma) {
+                        mapping.map.forward_map_luma_sample(p as u32) + r
+                    } else {
+                        i64::from(p) + r
+                    };
+                    dst.samples[dst_row + j] = sample.clamp(0, max) as u16;
+                }
+            }
+        }
+        Ok(())
+    }
+}

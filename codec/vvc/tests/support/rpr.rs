@@ -1,3 +1,10 @@
+// VTM 24.0 encoder_lowdelay_P_vtm.cfg, synthetic moving checkerboards
+// and chroma gradients. 192x128 4:2:0 8-bit, 30 Hz, QP 35, three frames,
+// RPR=1, ScalingRatioHor=ScalingRatioVer=2, SwitchPocPeriod=1,
+// LMCSEnable=1, SEIDecodedPictureHash=1, Level=4. Disable UpscaledOutput,
+// SBT, MTS, Affine, PROF, IBC, CIIP, Geo, ALF, CCALF and TMVPMode.
+pub const RESOLUTION_SWITCH: &[u8] = include_bytes!("../vtm-rpr-p.vvc");
+
 // PPS scaling offsets [1,-1,0,0] verified with FFmpeg trace_headers.
 // The resulting Q14 scale is unity, but the left edge moves by two samples.
 pub const SHIFTED: &[u8] = &[
@@ -20,6 +27,25 @@ pub const BOTH: &[u8] = &[
 pub const REVERSE: &[u8] = &[
     0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0xb5, 0xa9, 0x08, 0, 0x81, 0xec, 0x85, 0x96, 0x58, 0x80,
 ];
+// [-1,1,-1,1], accessing both the right and the bottom edges.
+pub const REVERSE_BOTH: &[u8] = &[
+    0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0xb4, 0xd2, 0x90, 0x80, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88,
+];
+
+/// POC 9 with ALF, a scaled PPS and TMVP disabled as below. VTM 24.0
+/// decodes this combination but the public CTU traversal lacks ALF syntax.
+pub fn alf() -> Vec<u8> {
+    let b = include_bytes!("../vtm-gdr-p.vvc");
+    [
+        &b[..776],
+        &[0, 0, 0, 1],
+        SCALED,
+        &b[776..786],
+        &[0x10, 0x2a, 0x7f, 0xc8, 0x8b, 0xf0],
+        &b[792..893],
+    ]
+    .concat()
+}
 
 /// VTM 24.0 GDR POC 5..11. Disable TMVP on the last P slice and remove
 /// sh_collocated_ref_idx, realign its CABAC payload, and omit its old DPH.

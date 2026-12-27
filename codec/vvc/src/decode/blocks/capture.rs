@@ -1,7 +1,7 @@
 use oxideav_h266::{
     coding_tree::TreeType,
     ctu::{CtuCu, CtuIter, CtuWalker},
-    inter::{MotionField, MotionVector, set_chroma_subsampling, set_ref_subpic_clip},
+    inter::{MotionField, MotionVector, MvField, set_chroma_subsampling, set_ref_subpic_clip},
     leaf_cu::{CuPredMode, LeafCuInfo},
     reconstruct::{PictureBuffer, chroma_subsampling},
     slice_header::SliceType,
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     VvcAccessUnit,
-    decode::{DecodeError, backend, walker_sequence},
+    decode::{DecodeError, backend, rpr::Sampler, walker_sequence},
     output::VvcSliceReferences,
 };
 
@@ -91,8 +91,9 @@ impl Capture {
         walker: &mut CtuWalker<'_, '_>,
         frame: &mut PictureBuffer,
         references: &VvcSliceReferences<()>,
+        mut sampler: Option<&mut Sampler<'_>>,
     ) -> std::result::Result<(), DecodeError> {
-        if self.0.is_err() {
+        if self.0.is_err() && sampler.is_none() {
             return walker.decode_picture_into(frame).map_err(backend);
         }
 
@@ -115,6 +116,9 @@ impl Capture {
                 walker
                     .reconstruct_leaf_cu(cu, info, residual, frame)
                     .map_err(backend)?;
+                if let Some(sampler) = sampler.as_deref_mut() {
+                    sampler.reconstruct(walker, info, residual, frame, references)?;
+                }
                 if info.tree != TreeType::DualTreeChroma
                     && let Ok(builder) = &mut self.0
                 {
@@ -135,6 +139,24 @@ impl Capture {
 
     pub(in crate::decode) fn finish(self) -> Result<BlockMap> {
         self.0.and_then(Builder::finish)
+    }
+
+    // Read after reconstruction so merge and AMVP indices have been resolved.
+    // Neither sample prediction nor block evidence can use a representative
+    // vector when a 4×4 cell differs from the rest of the CU.
+    pub(in crate::decode) fn uniform_motion(field: &MotionField, rect: Rect) -> Result<MvField> {
+        let first = field.get_at_luma(rect.x as i32, rect.y as i32);
+        if !first.available || !first.mode_inter || !(first.pred_flag_l0 || first.pred_flag_l1) {
+            return Err(BlockMapError::Inconsistent);
+        }
+        for dy in (0..rect.height).step_by(CELL as usize) {
+            for dx in (0..rect.width).step_by(CELL as usize) {
+                if field.get_at_luma((rect.x + dx) as i32, (rect.y + dy) as i32) != first {
+                    return Err(BlockMapError::Inconsistent);
+                }
+            }
+        }
+        Ok(first)
     }
 }
 
@@ -212,19 +234,7 @@ fn motion(
         return Ok(InterMotion::Subblock);
     }
 
-    // Read after reconstruction so merge and AMVP indices have been
-    // resolved. Do not assign a representative vector to a non-uniform CU.
-    let first = field.get_at_luma(rect.x as i32, rect.y as i32);
-    if !first.available || !first.mode_inter || !(first.pred_flag_l0 || first.pred_flag_l1) {
-        return Err(BlockMapError::Inconsistent);
-    }
-    for dy in (0..rect.height).step_by(CELL as usize) {
-        for dx in (0..rect.width).step_by(CELL as usize) {
-            if field.get_at_luma((rect.x + dx) as i32, (rect.y + dy) as i32) != first {
-                return Err(BlockMapError::Inconsistent);
-            }
-        }
-    }
+    let first = Capture::uniform_motion(field, rect)?;
     let select = |list: usize, used: bool, idx: i32, mv: MotionVector| {
         if !used {
             return Ok(None);

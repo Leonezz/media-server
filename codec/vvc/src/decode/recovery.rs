@@ -21,7 +21,10 @@ use oxideav_h266::{
 };
 use wire_codec::ebsp::unescape_ebsp_to_rbsp;
 
-use super::{DecodeError, Reconstruction, Rect, ReferenceShift, backend, blocks::Capture};
+use super::{
+    DecodeError, Reconstruction, Rect, ReferenceShift, Sampling, backend, blocks::Capture,
+    rpr::Sampler,
+};
 use crate::{
     VvcAccessUnit, VvcChromaFormat, VvcConfig, VvcNaluType,
     access::VvcSliceType,
@@ -33,11 +36,16 @@ use crate::{
 /// set shared between all generated POCs.
 #[derive(Default)]
 pub(super) struct Recovery {
-    pictures: Vec<ReferencePicture>,
+    pictures: Vec<Stored>,
     unavailable: Option<Arc<PictureBuffer>>,
 }
 
 type Result<T> = std::result::Result<T, DecodeError>;
+
+pub(super) struct Stored {
+    pub(super) picture: ReferencePicture,
+    pub(super) origin: [i64; 2],
+}
 
 impl Recovery {
     fn list(
@@ -52,16 +60,16 @@ impl Recovery {
             .map(|r| {
                 match r.source {
                     VvcReferenceSource::Picture { poc, .. } => {
-                        let pictures = if r.scale.is_some_and(|s| s.constraints_active) {
-                            adjusted
+                        if !adjusted.is_empty() && r.scale.is_some_and(|s| s.constraints_active) {
+                            adjusted.iter().find(|p| p.poc == poc)
                         } else {
-                            &self.pictures
-                        };
-                        pictures
-                            .iter()
-                            .find(|p| p.poc == poc)
-                            .cloned()
-                            .ok_or(DecodeError::MissingReference)
+                            self.pictures
+                                .iter()
+                                .find(|p| p.picture.poc == poc)
+                                .map(|p| &p.picture)
+                        }
+                        .cloned()
+                        .ok_or(DecodeError::MissingReference)
                     }
                     VvcReferenceSource::Generated { poc } => {
                         // §8.3.4.2. All samples (including both chroma planes)
@@ -86,7 +94,7 @@ impl Recovery {
         &mut self,
         au: &VvcAccessUnit<T>,
         batch: &VvcOutputBatch<()>,
-        shifts: &[ReferenceShift],
+        sampling: &Sampling,
         budget: Option<usize>,
     ) -> Result<Reconstruction> {
         // §8.3.3. All slices have the same retained set. Evict unused
@@ -94,7 +102,7 @@ impl Recovery {
         // keep their samples without becoming prediction candidates.
         let entries = || batch.references[0].lists.iter().flatten();
         self.pictures.retain(|picture| {
-            entries().any(|r| matches!(r.source, VvcReferenceSource::Picture { poc, .. } if poc == picture.poc))
+            entries().any(|r| matches!(r.source, VvcReferenceSource::Picture { poc, .. } if poc == picture.picture.poc))
         });
         if !entries().any(|r| matches!(r.source, VvcReferenceSource::Generated { .. })) {
             self.unavailable = None;
@@ -135,8 +143,9 @@ impl Recovery {
         .map_err(backend)?;
         walker.set_tile_scan(scan);
         configure_picture(&mut walker, &sps, &pps, &ph, &slices, &aps)?;
+        let shifts = sampling.shifts();
         let mut adjusted = Vec::with_capacity(shifts.len());
-        if !shifts.is_empty() {
+        if !shifts.is_empty() || matches!(sampling, Sampling::PerSample) {
             // §§8.5.1, 8.5.5.9, 8.5.6.1 and 8.5.6.3.1 disable these
             // tools for scaled pictures. With native references in the
             // same picture, preflight already required them to be off.
@@ -148,6 +157,7 @@ impl Recovery {
                 let source = self
                     .pictures
                     .iter()
+                    .map(|p| &p.picture)
                     .find(|p| p.poc == shift.poc)
                     .ok_or(DecodeError::MissingReference)?;
                 adjusted.push(ReferencePicture {
@@ -195,7 +205,17 @@ impl Recovery {
                 col.is_none_or(|(list, _)| list == 0),
                 col.map_or(0, |(_, index)| index as u32),
             );
-            capture.decode_slice(&mut walker, &mut frame, &batch.references[i])?;
+            let mut sampler = if matches!(sampling, Sampling::PerSample) {
+                Some(Sampler::new(au, &walker, &self.pictures, &ph, &aps)?)
+            } else {
+                None
+            };
+            capture.decode_slice(
+                &mut walker,
+                &mut frame,
+                &batch.references[i],
+                sampler.as_mut(),
+            )?;
             walker.finish_slice().map_err(backend)?;
         }
         walker
@@ -204,10 +224,13 @@ impl Recovery {
         let frame = Arc::new(frame);
 
         if !au.picture_header().prefix.ph_non_ref_pic_flag {
-            self.pictures.push(ReferencePicture {
-                poc: batch.poc,
-                frame: Arc::clone(&frame),
-                motion_field: Some(Arc::new(walker.motion_field_for_temporal())),
+            self.pictures.push(Stored {
+                origin: config.reference_geometry().scaling_origin(),
+                picture: ReferencePicture {
+                    poc: batch.poc,
+                    frame: Arc::clone(&frame),
+                    motion_field: Some(Arc::new(walker.motion_field_for_temporal())),
+                },
             });
         }
         Ok(Reconstruction {

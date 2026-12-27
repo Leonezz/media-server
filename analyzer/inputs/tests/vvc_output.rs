@@ -562,7 +562,7 @@ fn vvc_rpr_keeps_each_scaled_reference_on_its_real_slice_and_rejects_incompatibl
 }
 
 #[test]
-fn only_supported_translations_are_previewable_after_an_idr() {
+fn translations_and_resampling_are_previewable_after_an_idr() {
     for pps in [rpr::SHIFTED, rpr::SCALED, rpr::REVERSE] {
         let s = raw(rpr::idr(pps));
         let index = assemblies(&s).unwrap();
@@ -573,30 +573,94 @@ fn only_supported_translations_are_previewable_after_an_idr() {
         let binding = &index.vvc_resampled_references(refs.slices[0].sub_unit_id)[0];
         assert_eq!((binding.poc, binding.frame), (0, Some(first.record)));
         assert!(binding.active);
-        let supported = pps == rpr::SHIFTED;
-        assert_eq!(last.reconstruction_supported, supported);
-        assert_eq!(
-            record_preview_compatible(&s, s.frame(last.record).unwrap()),
-            supported
-        );
+        assert!(last.reconstruction_supported);
+        assert!(record_preview_compatible(&s, s.frame(last.record).unwrap()));
         assert_eq!(
             s.reference_lists(last.record)
                 .unwrap()
                 .replay_start(&s, last.record),
-            supported.then_some(first.record)
+            Some(first.record)
         );
     }
 }
 
 #[test]
+fn vtm_switches_picture_sizes_on_one_replay_path() {
+    let s = raw(rpr::RESOLUTION_SWITCH.to_vec());
+    let index = assemblies(&s).unwrap();
+    let frames = index.frames();
+    assert_eq!(frames.len(), 3);
+    for (i, frame) in frames.iter().enumerate() {
+        let refs = s.picture_references(frame.record).unwrap();
+        assert_eq!(refs.poc, i as i64);
+        let scaled = index.vvc_resampled_references(refs.slices[0].sub_unit_id);
+        if i == 0 {
+            assert!(scaled.is_empty());
+        } else {
+            // POC 2 also carries the scaled picture in its inactive L1.
+            assert_eq!(scaled.len(), i);
+            let ratio = if i == 1 { 32_768 } else { 8_192 };
+            for (list, entry) in scaled.iter().enumerate() {
+                assert_eq!(entry.active, list == 0);
+                assert_eq!((entry.list, entry.index), (list, 0));
+                assert_eq!(entry.poc, i as i32 - 1);
+                assert_eq!(entry.frame, Some(frames[i - 1].record));
+                assert_eq!([entry.scale.x, entry.scale.y], [ratio; 2]);
+            }
+        }
+        assert!(frame.reconstruction_supported);
+        assert!(record_preview_compatible(
+            &s,
+            s.frame(frame.record).unwrap()
+        ));
+        assert_eq!(
+            s.reference_lists(frame.record)
+                .unwrap()
+                .replay_start(&s, frame.record),
+            Some(frames[0].record)
+        );
+    }
+}
+
+#[test]
+fn unsupported_alf_keeps_the_true_reference_and_no_preview_after_recovery() {
+    let s = raw(rpr::alf());
+    let index = assemblies(&s).unwrap();
+    let frames = index.frames();
+    assert_eq!(frames.len(), 5);
+    assert_eq!(s.presentation().displays().len(), 1);
+    let last = &frames[4];
+    let refs = s.picture_references(last.record).unwrap();
+    assert_eq!(refs.poc, 9);
+    let scaled = index.vvc_resampled_references(refs.slices[0].sub_unit_id);
+    assert!(
+        scaled
+            .iter()
+            .any(|r| r.active && r.frame == Some(frames[3].record))
+    );
+    assert!(!last.reconstruction_supported);
+    assert!(!record_preview_compatible(
+        &s,
+        s.frame(last.record).unwrap()
+    ));
+    assert_eq!(
+        s.reference_lists(last.record)
+            .unwrap()
+            .replay_start(&s, last.record),
+        None
+    );
+}
+
+#[test]
 fn cold_gdr_keeps_real_rpr_evidence_without_advertising_an_unavailable_replay() {
-    for (pps, translation, supported) in [
-        (None, None, true),
-        (Some(rpr::SHIFTED), Some([-2, 0]), true),
-        (Some(rpr::VERTICAL), Some([0, -2]), true),
-        (Some(rpr::BOTH), Some([-6, -4]), true),
-        (Some(rpr::REVERSE), Some([2, 0]), false),
-        (Some(rpr::SCALED), None, false),
+    for (pps, translation) in [
+        (None, None),
+        (Some(rpr::SHIFTED), Some([-2, 0])),
+        (Some(rpr::VERTICAL), Some([0, -2])),
+        (Some(rpr::BOTH), Some([-6, -4])),
+        (Some(rpr::REVERSE), Some([2, 0])),
+        (Some(rpr::REVERSE_BOTH), Some([2, 2])),
+        (Some(rpr::SCALED), None),
     ] {
         let s = raw(rpr::gdr(pps));
         let index = assemblies(&s).unwrap();
@@ -624,14 +688,13 @@ fn cold_gdr_keeps_real_rpr_evidence_without_advertising_an_unavailable_replay() 
                 assert_eq!(entry.scale.translation, translation);
                 assert_eq!(entry.frame, Some(frames[entry.poc as usize - 5].record));
             }
-            let expected = (!scaled || supported).then_some(frames[0].record);
             assert_eq!(
                 s.reference_lists(frame.record)
                     .unwrap()
                     .replay_start(&s, frame.record),
-                expected
+                Some(frames[0].record)
             );
-            let visible = expected.is_some() && i >= 4;
+            let visible = i >= 4;
             assert_eq!(frame.reconstruction_supported, visible);
             assert_eq!(
                 record_preview_compatible(&s, s.frame(frame.record).unwrap()),

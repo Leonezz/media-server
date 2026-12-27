@@ -91,6 +91,16 @@ impl VvcConfig {
 }
 
 impl VvcReferenceGeometry {
+    /// Left and top of the scaling window in luma samples (§8.5.6.3.1).
+    #[cfg(feature = "decode")]
+    pub(crate) fn scaling_origin(self) -> [i64; 2] {
+        let (sx, sy) = self.chroma.units();
+        [
+            self.offsets[0] * i64::from(sx),
+            self.offsets[2] * i64::from(sy),
+        ]
+    }
+
     /// Coded picture width and height in luma samples before cropping or scaling.
     pub fn coded_size(self) -> (u32, u32) {
         (self.size[0], self.size[1])
