@@ -282,7 +282,7 @@ impl TextInspect for SoapResponseEnvelope {
                                         c,
                                         r,
                                         &op,
-                                        "Service",
+                                        |_, tag| Ok(tag.local_name() == "Service"),
                                         OnvifService::read,
                                     )?)
                                 }
@@ -291,13 +291,22 @@ impl TextInspect for SoapResponseEnvelope {
                                     // descendant namespace declarations can shadow this binding.
                                     let version = match r.element_namespace(&op)?.as_deref() {
                                         Some(MEDIA2_NAMESPACE) => MediaProfileVersion::ProfileT,
-                                        _ => MediaProfileVersion::ProfileS,
+                                        Some(MEDIA1_NAMESPACE) | None => {
+                                            MediaProfileVersion::ProfileS
+                                        }
+                                        Some(_) => {
+                                            r.extension(c, op, f.extension)?;
+                                            return Ok(());
+                                        }
                                     };
                                     body = SoapResponseBody::Profiles(read_items(
                                         c,
                                         r,
                                         &op,
-                                        "Profiles",
+                                        |r, tag| {
+                                            Ok(tag.local_name() == "Profiles"
+                                                && in_namespace(r, tag, version.media_namespace())?)
+                                        },
                                         |c, r, item| MediaProfile::read(c, r, item, version),
                                     )?);
                                 }
@@ -335,19 +344,47 @@ impl TextInspect for SoapResponseEnvelope {
     }
 }
 
+const MEDIA1_NAMESPACE: &str = "http://www.onvif.org/ver10/media/wsdl";
 const MEDIA2_NAMESPACE: &str = "http://www.onvif.org/ver20/media/wsdl";
+const SCHEMA_NAMESPACE: &str = "http://www.onvif.org/ver10/schema";
+const SOAP_NAMESPACE: &str = "http://www.w3.org/2003/05/soap-envelope";
+
+// Some devices omit namespace declarations on their unprefixed children.
+// A bound name, however, must belong to the expected vocabulary.
+fn in_namespace(r: &XmlReader<'_>, tag: &StartTag<'_>, expected: &str) -> OnvifFormatResult<bool> {
+    Ok(r.element_namespace(tag)?
+        .as_deref()
+        .is_none_or(|ns| ns == expected))
+}
+
+impl MediaProfileVersion {
+    fn media_namespace(self) -> &'static str {
+        match self {
+            Self::ProfileS => MEDIA1_NAMESPACE,
+            Self::ProfileT => MEDIA2_NAMESPACE,
+        }
+    }
+
+    // Media1 uses tt:Profile. Media2 defines tr2:MediaProfile and tr2:ConfigurationSet.
+    fn field_namespace(self) -> &'static str {
+        match self {
+            Self::ProfileS => SCHEMA_NAMESPACE,
+            Self::ProfileT => MEDIA2_NAMESPACE,
+        }
+    }
+}
 
 fn read_items<'a, C: TextCursor<'a>, T>(
     c: &mut C,
     r: &mut XmlReader<'a>,
     op: &StartTag<'a>,
-    name: &str,
+    is_item: impl Fn(&XmlReader<'a>, &StartTag<'a>) -> OnvifFormatResult<bool>,
     mut item: impl FnMut(&mut C, &mut XmlReader<'a>, StartTag<'a>) -> OnvifFormatResult<T>,
 ) -> OnvifFormatResult<Vec<T>> {
     let f = SoapResponseEnvelope::F;
     let mut items = Vec::new();
     r.children(c, op, f.token, |c, r, tag| -> OnvifFormatResult<()> {
-        if tag.local_name() == name {
+        if is_item(r, &tag)? {
             items.push(r.element(c, f.item, Some(items.len() as u32), tag, &mut item)?);
         } else {
             r.extension(c, tag, f.extension)?;
@@ -467,12 +504,19 @@ impl MediaProfile {
             audio_encoding: None,
         };
         r.children(c, &item, doc.token, |c, r, tag| -> OnvifFormatResult<()> {
-            match tag.local_name() {
-                "Name" => profile.name = r.text_field(c, &tag, f.name)?,
-                "Configurations" => r.children(c, &tag, doc.token, |c, r, encoder| {
-                    profile.read_encoder(c, r, encoder)
-                })?,
-                _ => profile.read_encoder(c, r, tag)?,
+            match (version, tag.local_name()) {
+                (_, "Name") if in_namespace(r, &tag, version.field_namespace())? => {
+                    profile.name = r.text_field(c, &tag, f.name)?;
+                }
+                (MediaProfileVersion::ProfileT, "Configurations")
+                    if in_namespace(r, &tag, MEDIA2_NAMESPACE)? =>
+                {
+                    r.children(c, &tag, doc.token, |c, r, encoder| {
+                        profile.read_encoder(c, r, encoder)
+                    })?;
+                }
+                (MediaProfileVersion::ProfileS, _) => profile.read_encoder(c, r, tag)?,
+                _ => r.extension(c, tag, doc.extension)?,
             }
             Ok(())
         })?;
@@ -486,11 +530,17 @@ impl MediaProfile {
         encoder: StartTag<'a>,
     ) -> OnvifFormatResult<()> {
         let doc = SoapResponseEnvelope::F;
-        let (dest, field) = match encoder.local_name() {
-            "VideoEncoderConfiguration" | "VideoEncoder" => {
+        if !in_namespace(r, &encoder, self.version.field_namespace())? {
+            r.extension(c, encoder, doc.extension)?;
+            return Ok(());
+        }
+        let (dest, field) = match (self.version, encoder.local_name()) {
+            (MediaProfileVersion::ProfileS, "VideoEncoderConfiguration")
+            | (MediaProfileVersion::ProfileT, "VideoEncoder") => {
                 (&mut self.video_encoding, Self::F.video_encoding)
             }
-            "AudioEncoderConfiguration" | "AudioEncoder" => {
+            (MediaProfileVersion::ProfileS, "AudioEncoderConfiguration")
+            | (MediaProfileVersion::ProfileT, "AudioEncoder") => {
                 (&mut self.audio_encoding, Self::F.audio_encoding)
             }
             _ => {
@@ -499,7 +549,13 @@ impl MediaProfile {
             }
         };
         r.children(c, &encoder, doc.token, |c, r, tag| {
-            if tag.local_name() == "Encoding" {
+            // The encoder types are defined by tt. Some Media2 devices also
+            // qualify their Encoding children with the service namespace.
+            if tag.local_name() == "Encoding"
+                && r.element_namespace(&tag)?
+                    .as_deref()
+                    .is_none_or(|ns| ns == SCHEMA_NAMESPACE || ns == self.version.field_namespace())
+            {
                 *dest = Some(r.text_field(c, &tag, field)?);
             } else {
                 r.extension(c, tag, doc.extension)?;
@@ -540,6 +596,7 @@ impl StreamUri {
 
 #[derive(Default, WireSchema)]
 #[wire(spec=media_standards::SOAP_1_2_PART1,syntax="5.4")]
+#[wire_scope(translation, doc = "An additional localized SOAP fault reason.")]
 struct Fault {
     /// Top-level SOAP fault code.
     code: String,
@@ -558,6 +615,7 @@ impl Fault {
         let doc = SoapResponseEnvelope::F;
         let f = Self::F;
         let mut fault = Self::default();
+        let mut reason_count = 0;
         r.children(c, &op, doc.token, |c, r, tag| -> OnvifFormatResult<()> {
             match tag.local_name() {
                 "Code" => {
@@ -582,13 +640,29 @@ impl Fault {
                         Ok(())
                     })?
                 }
-                "Reason" => {
+                "Reason" if in_namespace(r, &tag, SOAP_NAMESPACE)? => {
                     r.children(c, &tag, doc.token, |c, r, text| -> OnvifFormatResult<()> {
-                        if text.local_name() == "Text" {
+                        if text.local_name() != "Text" || !in_namespace(r, &text, SOAP_NAMESPACE)? {
+                            r.extension(c, text, doc.extension)?;
+                            return Ok(());
+                        }
+                        // SOAP 1.2 §5.4.2 permits several languages. With no preferred
+                        // locale, return the first text and keep fault.reason unique.
+                        if reason_count == 0 {
                             fault.reason = r.redacted_field(c, &text, f.reason)?;
                         } else {
-                            r.extension(c, text, doc.extension)?;
+                            r.element(
+                                c,
+                                f.translation,
+                                Some(reason_count - 1),
+                                text,
+                                |c, r, text| -> OnvifFormatResult<()> {
+                                    r.redacted_field(c, &text, f.reason)?;
+                                    Ok(())
+                                },
+                            )?;
                         }
+                        reason_count += 1;
                         Ok(())
                     })?
                 }

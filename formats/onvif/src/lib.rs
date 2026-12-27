@@ -151,8 +151,18 @@ mod tests {
                 MediaProfileVersion::ProfileS,
             ),
         ] {
+            let (empty, encoders) = match version {
+                MediaProfileVersion::ProfileS => (
+                    "<VideoEncoderConfiguration/><AudioEncoderConfiguration/>",
+                    "<VideoEncoderConfiguration><Encoding>H264</Encoding></VideoEncoderConfiguration><AudioEncoderConfiguration><Encoding>AAC</Encoding></AudioEncoderConfiguration>",
+                ),
+                MediaProfileVersion::ProfileT => (
+                    "<Configurations><VideoEncoder/><AudioEncoder/></Configurations>",
+                    "<Configurations><VideoEncoder><Encoding>H264</Encoding></VideoEncoder><AudioEncoder><Encoding>AAC</Encoding></AudioEncoder></Configurations>",
+                ),
+            };
             let xml = soap(&format!(
-                r#"<{op} {ns}><Profiles/><Profiles token="PRIVATE&amp;一"><Name>一&amp;二</Name><VideoEncoderConfiguration/><AudioEncoderConfiguration><Encoding>AAC</Encoding></AudioEncoderConfiguration><Configurations><VideoEncoder><Encoding>H264</Encoding></VideoEncoder><AudioEncoder/></Configurations></Profiles></{op}>"#
+                r#"<{op} {ns}><Profiles/><Profiles>{empty}</Profiles><Profiles token="PRIVATE&amp;一"><Name>一&amp;二</Name>{encoders}</Profiles></{op}>"#
             ));
             let report = SoapResponseEnvelope::inspect_text(&xml);
             let parsed = report.parsed.unwrap();
@@ -160,12 +170,13 @@ mod tests {
             let SoapResponseBody::Profiles(items) = parsed.body else {
                 panic!()
             };
-            assert_eq!(items.len(), 2);
-            assert_eq!(items[1].version, version);
-            assert_eq!(items[1].token, "PRIVATE&一");
-            assert_eq!(items[1].name, "一&二");
-            assert_eq!(items[1].audio_encoding.as_deref(), Some("AAC"));
-            assert_eq!(items[1].video_encoding.as_deref(), Some("H264"));
+            assert_eq!(items.len(), 3);
+            assert!(items[1].video_encoding.is_none() && items[1].audio_encoding.is_none());
+            assert_eq!(items[2].version, version);
+            assert_eq!(items[2].token, "PRIVATE&一");
+            assert_eq!(items[2].name, "一&二");
+            assert_eq!(items[2].audio_encoding.as_deref(), Some("AAC"));
+            assert_eq!(items[2].video_encoding.as_deref(), Some("H264"));
             for (field, text) in [
                 ("token", "PRIVATE&amp;一"),
                 ("name", "一&amp;二"),
@@ -174,7 +185,7 @@ mod tests {
             ] {
                 let node = report
                     .tree
-                    .find_by_path(&format!("envelope.body.item[1].{field}"))
+                    .find_by_path(&format!("envelope.body.item[2].{field}"))
                     .unwrap();
                 assert_eq!(&xml[node.span.byte_range()], text);
                 assert_eq!(node.role(), wire_codec::FieldRole::Stored);
@@ -184,6 +195,114 @@ mod tests {
                 );
             }
             assert!(!format!("{:?} {:?}", items, report.tree).contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn media_profile_ignores_foreign_names_and_wrong_encoder_containers() {
+        let ns = r#"xmlns:one="http://www.onvif.org/ver10/media/wsdl" xmlns:two="http://www.onvif.org/ver20/media/wsdl" xmlns:t="http://www.onvif.org/ver10/schema" xmlns:v="urn:vendor""#;
+        for (service, version, fields) in [
+            (
+                "two",
+                MediaProfileVersion::ProfileT,
+                r#"
+                <two:Name>Main</two:Name>
+                <two:Configurations>
+                    <v:VideoEncoderConfiguration>PRIVATE</v:VideoEncoderConfiguration>
+                    <two:VideoEncoderConfiguration>PRIVATE</two:VideoEncoderConfiguration>
+                    <two:VideoEncoder><t:Encoding>H265</t:Encoding><v:Encoding>PRIVATE</v:Encoding></two:VideoEncoder>
+                    <two:AudioEncoder><t:Encoding>AAC</t:Encoding></two:AudioEncoder>
+                    <two:VideoEncoder xmlns:two="urn:vendor">PRIVATE</two:VideoEncoder>
+                </two:Configurations>
+                <two:VideoEncoder>PRIVATE</two:VideoEncoder>
+                <v:Configurations><two:AudioEncoder><t:Encoding>PRIVATE</t:Encoding></two:AudioEncoder></v:Configurations>"#,
+            ),
+            (
+                "one",
+                MediaProfileVersion::ProfileS,
+                r#"
+                <t:Name>Main</t:Name>
+                <t:VideoEncoderConfiguration><t:Encoding>H265</t:Encoding><v:Encoding>PRIVATE</v:Encoding></t:VideoEncoderConfiguration>
+                <t:AudioEncoderConfiguration><t:Encoding>AAC</t:Encoding></t:AudioEncoderConfiguration>
+                <v:VideoEncoderConfiguration>PRIVATE</v:VideoEncoderConfiguration>
+                <t:VideoEncoder>PRIVATE</t:VideoEncoder>
+                <two:Configurations><two:AudioEncoder><t:Encoding>PRIVATE</t:Encoding></two:AudioEncoder></two:Configurations>"#,
+            ),
+        ] {
+            let xml = soap(&format!(
+                r#"<{service}:GetProfilesResponse {ns}>
+                <v:Profiles token="PRIVATE"/>
+                <{service}:Profiles token="p">{fields}<v:Name>PRIVATE</v:Name></{service}:Profiles>
+            </{service}:GetProfilesResponse>"#
+            ));
+            let report = SoapResponseEnvelope::inspect_text(&xml);
+            let parsed = report.parsed.unwrap();
+            assert_eq!(SoapResponseEnvelope::parse(&xml).unwrap(), parsed);
+            let SoapResponseBody::Profiles(items) = parsed.body else {
+                panic!()
+            };
+            assert_eq!(items.len(), 1);
+            let profile = &items[0];
+            assert_eq!(profile.version, version);
+            assert_eq!(profile.token, "p");
+            assert_eq!(profile.name, "Main");
+            assert_eq!(profile.video_encoding.as_deref(), Some("H265"));
+            assert_eq!(profile.audio_encoding.as_deref(), Some("AAC"));
+            for (field, value) in [
+                ("name", "Main"),
+                ("video_encoding", "H265"),
+                ("audio_encoding", "AAC"),
+            ] {
+                let node = report
+                    .tree
+                    .find_by_path(&format!("envelope.body.item[0].{field}"))
+                    .unwrap();
+                assert_eq!(&xml[node.span.byte_range()], value);
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    wire_codec::BitHit::Node(node.id)
+                );
+            }
+            assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn multilingual_fault_reason_and_its_span_select_the_same_text() {
+        for (first, expected) in [("Busy", "Busy"), ("&#x5FD9;", "忙"), ("", "")] {
+            let xml = soap(&format!(
+                r#"<Fault><Code><Value>Sender</Value></Code><Reason><Text xml:lang="en">{first}</Text><Text xml:lang="zh">忙</Text><Text xml:lang="fr">PRIVATE</Text></Reason></Fault>"#
+            ));
+            let report = SoapResponseEnvelope::inspect_text(&xml);
+            for err in [
+                report.parsed.unwrap_err(),
+                SoapResponseEnvelope::parse(&xml).unwrap_err(),
+            ] {
+                let OnvifFormatError::SoapFault { reason, .. } = err else {
+                    panic!()
+                };
+                assert_eq!(reason, expected);
+            }
+            let node = report.tree.find_by_path("fault.reason").unwrap();
+            assert_eq!(&xml[node.span.byte_range()], first);
+            for (i, value) in ["忙", "PRIVATE"].iter().enumerate() {
+                let translation = report
+                    .tree
+                    .find_by_path(&format!("fault.translation[{i}].reason"))
+                    .unwrap();
+                assert_eq!(&xml[translation.span.byte_range()], *value);
+                assert_eq!(
+                    report.tree.node_at_bit(translation.span.start),
+                    wire_codec::BitHit::Node(translation.id)
+                );
+            }
+            if !first.is_empty() {
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    wire_codec::BitHit::Node(node.id)
+                );
+            }
+            assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
         }
     }
 
