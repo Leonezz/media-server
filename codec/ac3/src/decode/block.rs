@@ -206,7 +206,7 @@ impl Blocks {
             // cplstre is in the already parsed frame plan. A new SPX
             // strategy must meet the retained coupling band exactly.
             let retained_end =
-                (self.coupling.active && !strategy.update_coupling).then_some(self.coupling.end);
+                (self.coupling.active() && !strategy.update_coupling).then_some(self.coupling.end);
             self.extension
                 .read(b, block, self.full_band, retained_end)?;
         }
@@ -223,10 +223,10 @@ impl Blocks {
         })?;
         if stereo && ((plan.is_some() && block == 0) || update(b, block, f.rematstr, block == 0)?) {
             self.rematrix.fill(false);
-            let limit = if self.coupling.active {
+            let limit = if self.coupling.active() {
                 Some(self.coupling.start)
             } else {
-                self.extension.start()
+                self.extension.start().map(|s| s.bin)
             };
             for (band, &start) in REMATRIX[..4].iter().enumerate() {
                 if limit.is_some_and(|end| start >= end) {
@@ -286,7 +286,7 @@ impl Blocks {
                 read_coupling = true;
             }
         }
-        if self.coupling.active {
+        if self.coupling.active() {
             self.coupling
                 .expand(block, &mut self.channels[..self.full_band], &mut self.noise);
         }
@@ -335,6 +335,7 @@ impl Blocks {
     pub(super) fn origin(&self, coded: std::ops::Range<usize>, frame_end: usize) -> BlockOrigin {
         let mut dependencies = Vec::new();
         if self.coupling.spectrum.hybrid.is_some()
+            || self.coupling.enhanced()
             || self.channels.iter().any(|s| s.hybrid.is_some())
         {
             let rematrix = self.rematrix_ranges().iter().any(|range| !range.is_empty());
@@ -358,6 +359,12 @@ impl Blocks {
                 }
                 if self.coupling.includes(ch) {
                     include(&self.coupling.spectrum);
+                    extra.extend(
+                        self.coupling
+                            .inherited(ch, frame_end)
+                            .into_iter()
+                            .filter(|r| r.end <= coded.start),
+                    );
                 }
                 extra.sort_unstable_by_key(|range| range.start);
                 dependencies.push(extra);
@@ -392,7 +399,7 @@ impl Blocks {
                     },
                     block_switch: spectrum.switch,
                     dither: spectrum.dither,
-                    coupled: self.coupling.includes(ch),
+                    coupling: self.coupling.channel(ch, frame_end),
                     gain_range: spectrum.gain_range,
                     spectrum: spectrum.info(frame_end),
                     spectral_extension: self.plan.as_ref().and_then(|plan| {

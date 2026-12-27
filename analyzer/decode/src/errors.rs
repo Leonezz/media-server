@@ -421,7 +421,6 @@ fn ac3_failure(source: &ContextError) -> &'static str {
             DependentSubstream => "An E-AC-3 dependent frame requires its parent programme",
             AdditionalService => "A non-primary E-AC-3 frame requires a programme selection",
             TransientProcessing => "E-AC-3 transient processing unavailable",
-            EnhancedCoupling => "E-AC-3 enhanced coupling unavailable",
         },
         Some(Ac3Error::MissingProgram { .. }) => "Selected E-AC-3 programme is absent",
         Some(Ac3Error::ProgramChannels { .. }) => {

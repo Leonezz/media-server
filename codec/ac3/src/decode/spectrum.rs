@@ -189,7 +189,7 @@ impl Spectrum {
     ) -> Result<(), Ac3Error> {
         let f = Syntax::F;
         let (full, lfe) = channels.split_at_mut(full_band);
-        if cpl.active {
+        if cpl.active() {
             let coupled = &mut cpl.spectrum;
             let needed = cpl.newly_active || cpl.start != coupled.start || cpl.end != coupled.end;
             coupled.strategy = match plan {
@@ -242,7 +242,7 @@ impl Spectrum {
             }
         }
 
-        if cpl.active && cpl.spectrum.strategy != 0 {
+        if cpl.active() && cpl.spectrum.strategy != 0 {
             b.scope(f.coupling, |b| {
                 cpl.spectrum
                     .expand_exponents(b, block, f.cplabsexp, f.cplexps)

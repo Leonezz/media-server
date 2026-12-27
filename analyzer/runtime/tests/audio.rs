@@ -1482,6 +1482,144 @@ fn eac3_hybrid_windows_locate_the_first_block_even_after_pcm_only_preroll() {
 }
 
 #[test]
+fn eac3_enhanced_coupling_routes_reused_gains_to_their_own_output() {
+    use analyzer_playback::{AudioChannels, AudioOrigin, AudioSharing};
+    // The right channel updates its amplitudes in block 2, the left in
+    // block 4. All six blocks share a 13..73 coupling strategy.
+    const FRAME: [u8; 80] = [
+        0x0b, 0x77, 0x00, 0x27, 0x34, 0x87, 0xc2, 0x1f, 0xa0, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x55, 0x3e, 0x99, 0xf2, 0xe1, 0x5d, 0x7c, 0x89, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x4f, 0x9f, 0x3e, 0x7c, 0xf9, 0x1f, 0x08, 0xf8, 0xcb, 0x70, 0x00,
+        0x00, 0x00, 0x00, 0xa3, 0x6d, 0x80, 0xaa, 0x78, 0x00, 0x00, 0x00, 0x02, 0xc8, 0xdb, 0x60,
+        0x2a, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x97, 0x0a,
+    ];
+    let session = Inputs::from_bytes("gains.eac3", FRAME.repeat(3).into(), None).unwrap();
+    let mut cursor = playback().audio();
+    let id = FrameId(1);
+    let analysis = cursor.decode_audio(&session, id).unwrap().analysis();
+    let probe = analysis.probe.as_ref().unwrap();
+    let origin = |frame_id, bits| AudioOrigin { frame_id, bits };
+    let shared = AudioChannels::routed([0, 1], AudioSharing::Coupling);
+    for (output, words, code, scale) in [(0, 455..490, 12., 0.125), (1, 386..421, 17., 27. / 512.)]
+    {
+        let page = analysis.region_page(Some(output), Some(1312), 0, 16);
+        assert!(page.next_cursor.is_none());
+        let regions: Vec<_> = page.indices.iter().map(|&i| &probe.regions[i]).collect();
+        assert!(regions.iter().any(|r| {
+            r.channels == shared
+                && r.series
+                    .iter()
+                    .any(|s| s.unit == "bin" && s.values == [19., 25., 31., 37., 49., 61., 73.])
+        }));
+        let selected: Vec<_> = regions
+            .into_iter()
+            .filter(|r| r.series.iter().any(|s| s.unit == "ecplamp"))
+            .collect();
+        let [region] = selected.as_slice() else {
+            panic!("expected exactly one set of coupling amplitudes")
+        };
+        assert_eq!(region.channels, AudioChannels::Output(output));
+        assert_eq!(region.series[0].values[0], code);
+        assert_eq!(region.series[1].values[0], scale);
+        assert_eq!(
+            region.sources,
+            [
+                origin(id, 775..785),
+                origin(id, 640 + words.start..640 + words.end)
+            ]
+        );
+        let window = page.window.unwrap();
+        assert_eq!(&window.current.sources[..2], region.sources);
+        assert_eq!(window.current.sources[2], origin(id, 1140..1158));
+        let first = analysis
+            .region_page(Some(output), Some(0), 0, 16)
+            .window
+            .unwrap();
+        assert_eq!(
+            first.previous.unwrap().sources.as_ref(),
+            [
+                origin(FrameId(0), 135..145),
+                origin(FrameId(0), words),
+                origin(FrameId(0), 500..518)
+            ]
+        );
+    }
+}
+
+#[test]
+fn eac3_participation_moves_between_front_speakers_in_coded_order() {
+    use analyzer_playback::{AudioChannels, AudioOrigin};
+    // 3/0, coded L C R, zero SNR. The first three blocks signal D45
+    // exponents for all four spectra and enhanced coupling in bins 37..73.
+    // Masks 110, 011, 110 move the first participant. C always reuses its
+    // 3 amplitudes. Newly joining channels get fresh 5-bit words.
+    const FRAME: [u8; 128] = [
+        0x0b, 0x77, 0x00, 0x3f, 0x36, 0x87, 0xc2, 0x1f, 0xbe, 0x3f, 0xff, 0xff, 0xc0, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x0e, 0x20, 0x02, 0x10, 0x88, 0x42, 0x00, 0x00, 0x00, 0x13, 0xe7,
+        0xcf, 0x91, 0xf3, 0xe7, 0xc2, 0x3e, 0x7c, 0xf8, 0x47, 0xcf, 0x9f, 0x3e, 0x7c, 0xf8, 0xcb,
+        0x70, 0x00, 0x02, 0xc8, 0x02, 0x10, 0x80, 0x00, 0x00, 0x01, 0x3e, 0x7c, 0xf9, 0x1f, 0x3e,
+        0x7c, 0xf9, 0xf3, 0xe1, 0x1f, 0x3e, 0x7c, 0x23, 0xe7, 0xcf, 0x80, 0x00, 0x38, 0x80, 0x5a,
+        0xd6, 0x00, 0x27, 0xcf, 0x9f, 0x23, 0xe7, 0xcf, 0x84, 0x7c, 0xf9, 0xf0, 0x8f, 0x9f, 0x3e,
+        0x7c, 0xf9, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4a, 0xf3,
+    ];
+    let session = Inputs::from_bytes("moving.ec3", FRAME.repeat(2).into(), None).unwrap();
+    let id = FrameId(1);
+    let analysis = playback()
+        .audio()
+        .decode_audio(&session, id)
+        .unwrap()
+        .analysis();
+    let probe = analysis.probe.as_ref().unwrap();
+    for (block, expected) in [
+        [Some((1, 170)), None, Some((2, 185))],
+        [None, Some((8, 397)), Some((2, 185))],
+        [Some((11, 592)), None, Some((2, 185))],
+        [Some((11, 592)), None, Some((2, 185))],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (channel, entry) in expected.into_iter().enumerate() {
+            let page = analysis.region_page(Some(channel), Some(256 * block + 20), 0, 32);
+            let regions = page
+                .indices
+                .iter()
+                .map(|&i| &probe.regions[i])
+                .filter(|r| r.series.iter().any(|s| s.unit == "ecplamp"))
+                .collect::<Vec<_>>();
+            let Some((code, start)) = entry else {
+                assert!(regions.is_empty());
+                continue;
+            };
+            let [region] = regions.as_slice() else {
+                panic!("expected the active participant")
+            };
+            assert_eq!(region.channels, AudioChannels::Output(channel));
+            assert_eq!(region.series[0].values, [code as f32; 3]);
+            let words = AudioOrigin {
+                frame_id: id,
+                bits: 1024 + start..1024 + start + 15,
+            };
+            assert!(region.sources.contains(&words));
+            let window = page.window.unwrap();
+            if block > 0 && channel == 2 {
+                assert!(window.current.sources.contains(&words));
+            }
+            if block == 0 && channel == 0 {
+                let previous = window.previous.unwrap();
+                assert!(previous.sources.contains(&AudioOrigin {
+                    frame_id: FrameId(0),
+                    bits: 592..607
+                }));
+            }
+        }
+    }
+}
+
+#[test]
 fn eac3_spectral_and_shared_controls_follow_coded_slots_and_final_outputs() {
     use analyzer_playback::{AudioChannels, AudioSharing};
     // Independently packed six-block frames, all-zero SNR. The first block

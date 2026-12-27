@@ -18,8 +18,8 @@ use analyzer_playback::{
 use codec_ac3::{
     Ac3Config, Channel,
     decode::{
-        BlockInfo, ChannelCoding, Decoder, Eac3Decoder, Eac3FrameBlocks, Eac3Selection, GaqMode,
-        SpectralExtensionInfo, SpectrumInfo,
+        BlockInfo, ChannelCoding, ChannelCoupling, Decoder, Eac3Decoder, Eac3FrameBlocks,
+        Eac3Selection, EnhancedCouplingInfo, GaqMode, SpectralExtensionInfo, SpectrumInfo,
     },
 };
 use codec_common::audio::AudioConfig;
@@ -269,6 +269,49 @@ fn spectrum(
     Ok(region)
 }
 
+fn enhanced_coupling(
+    access: &Access<'_>,
+    output: usize,
+    samples: Range<usize>,
+    label: String,
+    coordinates: EnhancedCouplingInfo,
+) -> Result<AudioRegion, AudioIssue> {
+    let mut sources = Vec::new();
+    for bits in coordinates.sources {
+        sources.extend(access.origins(bits)?);
+    }
+    let series = |label: &str, unit, values| AudioSeries {
+        axis: "Band",
+        first_index: 0,
+        label: label.into(),
+        unit,
+        values,
+    };
+    Ok(AudioRegion {
+        channels: AudioChannels::Output(output),
+        label,
+        samples,
+        fields: vec![("Coupling", "Enhanced".into())],
+        sources,
+        series: vec![
+            series(
+                "Amplitude code",
+                "ecplamp",
+                coordinates
+                    .amplitudes
+                    .iter()
+                    .map(|v| f32::from(v.code()))
+                    .collect(),
+            ),
+            series(
+                "Linear gain",
+                "×",
+                coordinates.amplitudes.iter().map(|v| v.gain()).collect(),
+            ),
+        ],
+    })
+}
+
 fn spectral_extension(
     access: &Access<'_>,
     output: usize,
@@ -508,7 +551,7 @@ fn append_blocks(
                     .channels
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, ch)| ch.coupled.then_some(i)),
+                    .filter_map(|(i, ch)| ch.coupling.is_some().then_some(i)),
                 AudioSharing::Coupling,
             )
         {
@@ -589,11 +632,20 @@ fn append_blocks(
                         .into(),
                     ),
                     ("Dither", u8::from(channel.dither).to_string()),
-                    ("Coupled", u8::from(channel.coupled).to_string()),
+                    ("Coupled", u8::from(channel.coupling.is_some()).to_string()),
                     ("Gain range", channel.gain_range.to_string()),
                 ]);
             }
             regions.push(region);
+            if let Some(ChannelCoupling::Enhanced(coordinates)) = channel.coupling {
+                regions.push(enhanced_coupling(
+                    access,
+                    output,
+                    samples.clone(),
+                    format!("Block {idx} · {} · Enhanced coupling", layout.label(output)),
+                    coordinates,
+                )?);
+            }
             if let Some(extension) = channel.spectral_extension {
                 regions.push(spectral_extension(
                     access,
@@ -614,7 +666,7 @@ fn append_blocks(
             head[0].fields.push(("Sync frame", frame.to_string()));
             for region in spectra {
                 region.fields.push(("Sync frame", frame.to_string()));
-                // SPX and AHT may reference earlier syntax.
+                // SPX, AHT and enhanced coupling may reference earlier syntax.
                 if region.sources.is_empty() {
                     region.sources.clone_from(&head[0].sources);
                 }

@@ -26,6 +26,7 @@ use wire_codec::{
 use self::{block::Blocks, plan::FramePlan};
 use crate::{Ac3Config, Ac3Error, Ac3Frame, BitStreamInfo, config::DecoderConfig};
 pub use aht::{AdaptiveHybridInfo, GaqGain, GaqMode};
+pub use coupling::{Amplitude as EnhancedCouplingAmplitude, EnhancedCouplingInfo};
 pub use enhanced::{DecodedEac3Frame, Eac3BlockScan, eac3_channel_layout};
 pub use program::{DecodedEac3Packet, Eac3Decoder, Eac3FrameBlocks, Eac3Selection};
 pub use spx::{SpectralExtensionInfo, SpxBand};
@@ -111,7 +112,7 @@ pub struct ChannelInfo {
     pub coding: ChannelCoding,
     pub block_switch: bool,
     pub dither: bool,
-    pub coupled: bool,
+    pub coupling: Option<ChannelCoupling>,
     pub gain_range: u8,
     /// Independent coefficients. Coupled bins belong to the shared spectrum.
     pub spectrum: SpectrumInfo,
@@ -121,9 +122,16 @@ pub struct ChannelInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChannelCoupling {
+    Standard,
+    Enhanced(EnhancedCouplingInfo),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CouplingInfo {
     /// Exclusive end of each merged coupling band, in transform bins.
     pub band_ends: Vec<u16>,
+    /// Empty for enhanced coupling, which does not use stereo phase flags.
     pub phase_flags: Vec<bool>,
     pub spectrum: SpectrumInfo,
 }
@@ -175,7 +183,7 @@ impl DecodedFrame {
     }
 }
 
-/// Physical inputs of one set of overlap tails. Only AHT needs additional
+/// Physical inputs of one set of overlap tails. AHT and enhanced coupling can refer to earlier
 /// intervals, in the same speaker order as the synthesis buffers.
 #[derive(Clone, Debug)]
 struct BlockOrigin {
