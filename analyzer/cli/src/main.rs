@@ -223,6 +223,9 @@ enum ProbeError {
     #[error("frame #{} could not be decoded at {}", .0.frame_id().0, .0.stage())]
     Frame(#[from] analyzer_playback::FrameError),
     #[cfg(feature = "deep-analysis")]
+    #[error("could not inspect coding units on frame #{} at {}", .0.frame_id().0, .0.stage())]
+    Blocks(#[from] analyzer_playback::BlockError),
+    #[cfg(feature = "deep-analysis")]
     #[error("could not verify prediction inputs")]
     Prediction(#[from] analyzer_playback::PredictionError),
     #[cfg(feature = "deep-analysis")]
@@ -303,6 +306,7 @@ impl ProbeError {
             Self::Unavailable(_) => 4,
             #[cfg(feature = "deep-analysis")]
             Self::Frame(_)
+            | Self::Blocks(_)
             | Self::Prediction(_)
             | Self::Graph(_)
             | Self::Audio(_)
@@ -332,6 +336,12 @@ impl ProbeError {
             Self::Frame(error) => {
                 let report = DiagnosticReport::capture(error)
                     .with_fallback(error.diagnostic_or("probe.video"));
+                format!("{self} ({report})")
+            }
+            #[cfg(feature = "deep-analysis")]
+            Self::Blocks(error) => {
+                let report = DiagnosticReport::capture(error)
+                    .with_fallback(error.diagnostic_or("probe.blocks"));
                 format!("{self} ({report})")
             }
             Self::Expand(error) => {

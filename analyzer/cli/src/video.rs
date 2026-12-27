@@ -28,7 +28,7 @@ pub enum Operation {
     Frame,
     /// Inspect coding units, optionally at a single point.
     Blocks,
-    /// List motion cells or prediction regions in native units.
+    /// List native motion. VVC rows carry spatial CU vectors before DMVR.
     Motion,
     /// Inspect indexed candidates or bounded, verified reference usage.
     Refs,
@@ -334,6 +334,14 @@ impl Request {
         )?;
         #[cfg(feature = "deep-analysis")]
         match analyzer_decode::playback().video_probes(s, target.record) {
+            Some(analyzer_playback::VideoProbes::CodingUnits)
+                if self.operation == Operation::Trace
+                    || (self.operation == Operation::Refs && self.mode == Some(Mode::Used)) =>
+            {
+                return Err(ProbeError::Unavailable(
+                    "spatial CU vectors cannot verify sample dependencies or reference coverage",
+                ));
+            }
             Some(analyzer_playback::VideoProbes::Intra)
                 if matches!(self.operation, Operation::Motion | Operation::Refs) =>
             {

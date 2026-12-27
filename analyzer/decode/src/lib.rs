@@ -75,7 +75,7 @@ pub fn playback() -> analyzer_playback::Playback {
             create: || Box::<video::Decoder<hevc::HevcDecoder>>::default(),
         },
         VideoProvider {
-            probes: analyzer_playback::VideoProbes::PreviewOnly,
+            probes: analyzer_playback::VideoProbes::CodingUnits,
             inspect_unit: None,
             accepts_configuration: None,
             codec: VVC_ID,

@@ -25,6 +25,8 @@ use gpui_kit::component::{
 use image::{Rgba, RgbaImage};
 use rust_i18n::t;
 
+pub(super) mod coding_units;
+
 use crate::{
     components::heading,
     design::{colors, layout::InspectorLayout, metrics},
@@ -35,7 +37,12 @@ use crate::{
     widgets::inspector::{group, note, section_title, stack},
 };
 
-pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bool) -> AnyElement {
+pub(super) fn buttons(
+    services: &AppServices,
+    video: &VideoViewport,
+    compact: bool,
+    units: bool,
+) -> AnyElement {
     let modes = [
         (
             BlockOverlay::Off,
@@ -45,13 +52,21 @@ pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bo
         (
             BlockOverlay::Grid,
             t!("video_blocks"),
-            t!("video_blocks_hint"),
+            if units {
+                t!("video_cu_grid_hint")
+            } else {
+                t!("video_blocks_hint")
+            },
         ),
         (BlockOverlay::Qp, "QP".into(), t!("video_qp_hint")),
         (
             BlockOverlay::Motion,
             t!("video_motion"),
-            t!("video_motion_hint"),
+            if units {
+                t!("video_cu_motion_hint")
+            } else {
+                t!("video_motion_hint")
+            },
         ),
         (
             BlockOverlay::References,
@@ -61,10 +76,19 @@ pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bo
         (
             BlockOverlay::Prediction,
             t!("video_prediction"),
-            t!("video_prediction_hint"),
+            if units {
+                t!("video_cu_prediction_hint")
+            } else {
+                t!("video_prediction_hint")
+            },
         ),
     ];
-    let selected = video.blocks;
+    let available = move |mode| !units || mode != BlockOverlay::References;
+    let selected = if available(video.blocks) {
+        video.blocks
+    } else {
+        BlockOverlay::Off
+    };
     if compact {
         let viewport = services.viewport.clone();
         let label = modes
@@ -77,7 +101,7 @@ pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bo
             .outline()
             .tooltip(t!("video_layers"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                for (mode, name, _) in modes.iter().cloned() {
+                for (mode, name, _) in modes.iter().filter(|(mode, ..)| available(*mode)).cloned() {
                     let vp = viewport.clone();
                     menu = menu.item(PopupMenuItem::new(name).checked(mode == selected).on_click(
                         move |_, _, cx| super::update_video(&vp, cx, |v| v.blocks = mode),
@@ -91,6 +115,7 @@ pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bo
         .children(
             modes
                 .into_iter()
+                .filter(|(mode, ..)| available(*mode))
                 .enumerate()
                 .map(|(i, (mode, label, tooltip))| {
                     let vp = services.viewport.clone();
@@ -633,6 +658,9 @@ pub(super) fn paint(
     depth: u8,
     overview: Option<Arc<RenderImage>>,
 ) {
+    if let Some(units) = map.coding_units() {
+        return coding_units::paint(window, bounds, video, image, units, depth);
+    }
     // The detailed partition grid can coexist with native motion, QP,
     // reference and prediction overlays on the same picture.
     if let Some(probe) = map.regions()
@@ -1066,7 +1094,7 @@ pub(super) fn readout(
     if video.blocks == BlockOverlay::Off {
         return None;
     }
-    let map = frame.blocks.as_ref()?.motion_grid()?;
+    let blocks = frame.blocks.as_ref()?;
     let mut row = div()
         .id("video-block-probe")
         .w_full()
@@ -1078,6 +1106,10 @@ pub(super) fn readout(
         .text_xs()
         .whitespace_nowrap()
         .overflow_x_scroll();
+    if let Some(units) = blocks.coding_units() {
+        return coding_units::readout(row, video, units, frame.source_bit_depth());
+    }
+    let map = blocks.motion_grid()?;
     let stats = services.engine.read(cx).active_prediction_stats();
     row = row.children(distribution(video.blocks, stats));
     let Some(block) = video.probe().and_then(|(x, y)| map.at(x, y)) else {

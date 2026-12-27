@@ -140,7 +140,38 @@ fn vvc_delayed_display_follows_the_producers_reference_without_a_decode() {
 }
 
 #[test]
-fn av2_sibling_displays_and_vvc_planes_are_inspectable_without_block_probes() {
+fn vvc_delayed_display_uses_the_producers_coding_unit_and_syntax() {
+    let bytes = include_bytes!("../../../../codec/vvc/tests/vvenc-cu.vvc");
+    let session = Inputs::from_bytes("vvenc-cu.vvc", bytes.as_slice().into(), None).unwrap();
+    let mut engine = selected(session, FrameId(6));
+    let (location, trigger) = engine.active_tab().video_location("display:0").unwrap();
+    assert_eq!(trigger.frame, FrameId(12));
+    engine.reduce(AppCommand::Locate(location));
+    let tab = engine.active_tab();
+    let picture = decode(&engine, analyzer_decode::playback());
+    let mut video = Video::default();
+    video.locate(tab, Some(&picture), 32, 0).unwrap();
+    let detail = draw(&mut video, &engine, Some(&picture), true, 84, 30);
+    assert!(
+        detail.contains("L0[1] #2 · pre-DMVR (+288,+160)/16"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("L1[0] #4 · pre-DMVR (+384,+192)/16"),
+        "{detail}"
+    );
+    let Some(AppCommand::OpenInView {
+        view: AnalysisView::Bitstream,
+        anchor: EntityAnchor::SubUnit(unit),
+    }) = video.key(KeyCode::Char('s'), tab, Some(&picture), true)
+    else {
+        panic!("missing CU origin")
+    };
+    assert_eq!(tab.session.sub_unit(unit).unwrap().frame_id, FrameId(6));
+}
+
+#[test]
+fn av2_sibling_displays_and_vvc_coding_units_do_not_offer_sample_replay() {
     let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
     let mut engine = selected(
         Inputs::from_bytes("svt.ivf", ivf.as_slice().into(), None).unwrap(),
@@ -188,6 +219,21 @@ fn av2_sibling_displays_and_vvc_planes_are_inspectable_without_block_probes() {
             detail.contains(&format!("10b  Y {y}  Cb {cb}  Cr {cr}")),
             "{detail}"
         );
+        assert!(!detail.contains("needs replay"), "{detail}");
+        if record == 5 {
+            assert!(detail.contains("vvc.coding_units"), "{detail}");
+        } else if record == 8 {
+            assert!(
+                detail.contains("CTU #0 · Inter · QP 45 · slice QP 45"),
+                "{detail}"
+            );
+            assert!(detail.contains("CU 64×64 at (0,0)"), "{detail}");
+            assert!(
+                detail.contains("L0[0] #5 · pre-DMVR (+256,+0)/16"),
+                "{detail}"
+            );
+            assert!(detail.contains("s  Unit syntax"), "{detail}");
+        }
     }
 }
 
@@ -567,7 +613,7 @@ fn independent_colour_plane_switches_the_visible_block_and_slice_before_replay()
     for component in Component::ALL {
         assert_eq!(video.inspect(tab, Some(&picture)), Some(id));
         assert_eq!(video.component(), component);
-        let unit = video.probe.unit(tab, id).unwrap();
+        let unit = video.probe.unit(tab).unwrap();
         assert!(!units.contains(&unit));
         units.push(unit);
         let block = maps.for_component(component).at(24, 37).unwrap();

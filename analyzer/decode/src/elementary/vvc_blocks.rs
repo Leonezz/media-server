@@ -1,0 +1,248 @@
+//! Bind VVC luma leaves to the selected producer's physical slices. Spatial
+//! MvLX is retained in its native precision, independently of pixel tracing.
+use analyzer_core::{AnalysisSession, FrameId, ReferenceSource, SliceReferences};
+use analyzer_playback::{
+    BlockError, BlockMap, BlockProbe, CodingRegion, CodingUnits,
+    model::{
+        BlockRect, CodingMode, CodingUnit, PictureGeometry, SpatialMotion, SpatialTranslation,
+    },
+};
+use codec_vvc::{
+    decode::{self as vvc, BlockMapError, InterMotion, Mode},
+    output::VvcReferenceSource,
+};
+use yams_diagnostics::{Diagnostic, Reason, reason};
+
+/// Per retained picture. Decoder reference planes do not retain CU maps.
+pub(super) const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct CaptureError(BlockMapError);
+
+impl Diagnostic for CaptureError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self.0 {
+            BlockMapError::Disabled => reason!("vvc.blocks.disabled"),
+            BlockMapError::Unsupported(_) => reason!("vvc.blocks.unsupported"),
+            BlockMapError::BudgetExceeded => reason!("vvc.blocks.budget"),
+            BlockMapError::Inconsistent => reason!("vvc.blocks.inconsistent"),
+        })
+    }
+}
+
+pub(super) fn capture(
+    session: &AnalysisSession,
+    id: FrameId,
+    picture: &vvc::Picture,
+) -> Result<BlockMap, BlockError> {
+    Observation::bind(session, id, picture)
+        .map(BlockMap::new)
+        .map_err(|error| {
+            let message = match error {
+                BlockMapError::Disabled => "Coding unit capture disabled",
+                BlockMapError::Unsupported(feature) => feature,
+                BlockMapError::BudgetExceeded => "Coding unit map exceeds its memory budget",
+                BlockMapError::Inconsistent => "Coding units disagree with the indexed picture",
+            };
+            BlockError::new(id, "vvc.coding_units", message, CaptureError(error))
+        })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Observation {
+    map: vvc::BlockMap,
+    slices: Box<[SliceReferences]>,
+}
+
+fn area(r: vvc::Rect) -> BlockRect {
+    BlockRect {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+    }
+}
+
+/// Preserve rectangular splits, including leaves partially outside a crop.
+fn visible(r: BlockRect, crop: BlockRect) -> Option<BlockRect> {
+    let left = r.x.max(crop.x);
+    let top = r.y.max(crop.y);
+    let right =
+        r.x.checked_add(r.width)?
+            .min(crop.x.checked_add(crop.width)?);
+    let bottom =
+        r.y.checked_add(r.height)?
+            .min(crop.y.checked_add(crop.height)?);
+    (left < right && top < bottom).then(|| BlockRect {
+        x: left - crop.x,
+        y: top - crop.y,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
+impl Observation {
+    fn bind(
+        session: &AnalysisSession,
+        id: FrameId,
+        picture: &vvc::Picture,
+    ) -> Result<Self, BlockMapError> {
+        let map = picture.block_map()?;
+        let refs = session
+            .picture_references(id)
+            .ok_or(BlockMapError::Inconsistent)?;
+        if (map.crop.width, map.crop.height) != picture.size()
+            || refs.poc != i64::from(picture.poc())
+        {
+            return Err(BlockMapError::Inconsistent);
+        }
+        // Check the list position and the exact referenced POC together. A
+        // generated recovery picture never acquires a physical record here.
+        for cu in map.units() {
+            let slice = refs
+                .slices
+                .get(cu.slice_index)
+                .ok_or(BlockMapError::Inconsistent)?;
+            if let InterMotion::Translational(motion) = cu.motion {
+                for (list, vector) in motion.into_iter().enumerate() {
+                    let Some(mv) = vector else { continue };
+                    let source = slice.source(list, usize::from(mv.ref_idx));
+                    let bound = match (source, mv.reference) {
+                        (
+                            Some(ReferenceSource::Coded(frame)),
+                            VvcReferenceSource::Picture { poc, .. },
+                        ) => session
+                            .picture_references(frame)
+                            .is_some_and(|r| r.poc == i64::from(poc)),
+                        (
+                            Some(ReferenceSource::Generated { poc }),
+                            VvcReferenceSource::Generated { poc: expected },
+                        ) => poc == expected,
+                        _ => false,
+                    };
+                    if !bound {
+                        return Err(BlockMapError::Inconsistent);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            map: map.clone(),
+            slices: refs.slices.clone().into_boxed_slice(),
+        })
+    }
+
+    fn project(&self, cu: &vvc::CodingUnit) -> Option<CodingUnit> {
+        let slice = self.slices.get(cu.slice_index)?;
+        let crop = area(self.map.crop);
+        let coded_rect = area(cu.rect);
+        let rect = visible(coded_rect, crop)?;
+        let ctu = crate::blocks::visible_square(crop, cu.rect.x, cu.rect.y, self.map.ctu_size);
+        let motion = match cu.motion {
+            InterMotion::NotInter => SpatialMotion::NotInter,
+            InterMotion::Subblock => SpatialMotion::Subblock,
+            InterMotion::Geometric => SpatialMotion::Geometric,
+            InterMotion::Translational(vectors) => {
+                let mut result = [None; 2];
+                for (list, vector) in vectors.into_iter().enumerate() {
+                    if let Some(mv) = vector {
+                        result[list] = Some(SpatialTranslation {
+                            slot: mv.ref_idx,
+                            source: slice.source(list, usize::from(mv.ref_idx))?,
+                            poc: mv.reference.poc()?,
+                            dx_16: mv.dx_16,
+                            dy_16: mv.dy_16,
+                        });
+                    }
+                }
+                SpatialMotion::Translational(result)
+            }
+        };
+        Some(CodingUnit {
+            rect,
+            coded_rect,
+            ctu,
+            ctu_address: cu.ctu_address,
+            slice_index: cu.slice_index,
+            unit_id: slice.sub_unit_id,
+            mode: match cu.mode {
+                Mode::Intra => CodingMode::Intra,
+                Mode::Inter => CodingMode::Inter,
+                Mode::Ibc => CodingMode::Ibc,
+                Mode::Palette => CodingMode::Palette,
+            },
+            skip: cu.skip,
+            merge: cu.merge,
+            qp_y: cu.qp_y,
+            slice_qp_y: cu.slice_qp_y,
+            intra_mode: cu.intra_mode,
+            qt_depth: cu.qt_depth,
+            mtt_depth: cu.mtt_depth,
+            motion,
+        })
+    }
+}
+
+impl CodingUnits for Observation {
+    fn at(&self, x: u32, y: u32) -> Option<CodingUnit> {
+        let crop = self.map.crop;
+        if x >= crop.width || y >= crop.height {
+            return None;
+        }
+        self.project(self.map.at(x + crop.x, y + crop.y)?)
+    }
+
+    fn visible(&self) -> Box<dyn Iterator<Item = CodingUnit> + '_> {
+        Box::new(self.map.units().iter().filter_map(|cu| self.project(cu)))
+    }
+}
+
+impl BlockProbe for Observation {
+    fn picture_geometry(&self) -> PictureGeometry {
+        PictureGeometry {
+            coded_width: self.map.coded_width,
+            coded_height: self.map.coded_height,
+            crop: area(self.map.crop),
+        }
+    }
+
+    fn region_at(&self, x: u32, y: u32) -> Option<CodingRegion> {
+        let cu = self.at(x, y)?;
+        Some(CodingRegion {
+            label: "CTU",
+            index: cu.ctu_address,
+            rect: cu.ctu,
+            unit: Some(cu.unit_id),
+        })
+    }
+
+    fn coding_units(&self) -> Option<&dyn CodingUnits> {
+        Some(self)
+    }
+
+    fn same_map(&self, other: &dyn BlockProbe) -> bool {
+        (other as &dyn std::any::Any).downcast_ref::<Self>() == Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vvc_clips_rectangular_units_at_each_crop_edge() {
+        let r = |x, y, width, height| BlockRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let crop = r(6, 2, 16, 11);
+        assert_eq!(visible(r(0, 0, 16, 8), crop), Some(r(0, 0, 10, 6)));
+        assert_eq!(visible(r(16, 8, 16, 8), crop), Some(r(10, 6, 6, 5)));
+        assert_eq!(visible(r(0, 0, 6, 4), crop), None);
+        assert_eq!(visible(r(6, 13, 16, 8), crop), None);
+        assert_eq!(visible(r(16, 8, u32::MAX, 8), crop), None);
+    }
+}

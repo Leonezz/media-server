@@ -74,9 +74,10 @@ impl Video {
     }
 
     pub(crate) fn can_replay(picture: Option<&DecodedPicture>) -> bool {
-        picture.is_some_and(
-            |p| matches!(&*p.state, DecodeState::Ready(frame) if frame.blocks.is_some()),
-        )
+        picture.is_some_and(|p| {
+            matches!(&*p.state, DecodeState::Ready(frame)
+                if frame.blocks.as_ref().is_some_and(|map| map.supports_sample_trace()))
+        })
     }
 
     pub(crate) fn locate(
@@ -181,7 +182,7 @@ impl Video {
             }
             let anchor = self
                 .probe
-                .unit(tab, id)
+                .unit(tab)
                 .map(EntityAnchor::SubUnit)
                 .unwrap_or(EntityAnchor::Frame(id));
             return Some(AppCommand::OpenInView {
@@ -371,10 +372,10 @@ impl Video {
             None => "Pixel / references".into(),
         };
         let area = panel(frame, area, &title, focused);
-        let Some(id) = id else {
+        if id.is_none() {
             frame.render_widget(Line::styled("No video selected", DIM), area);
             return;
-        };
+        }
         if self.replay.visible() {
             self.replay.render(frame, area, tab);
             return;
@@ -387,7 +388,7 @@ impl Video {
             .is_some_and(|o| o.resolve(&tab.session).is_some())
         {
             "s  Source bits"
-        } else if self.probe.unit(tab, id).is_some() {
+        } else if self.probe.unit(tab).is_some() {
             "s  Unit syntax"
         } else {
             "s  Record syntax"

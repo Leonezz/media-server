@@ -4,6 +4,67 @@ pub use analyzer_core::model::{
     SampleRows,
 };
 
+/// CU prediction type. Skip and merge are separate choices, not modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodingMode {
+    Intra,
+    Inter,
+    Ibc,
+    Palette,
+}
+
+impl CodingMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Intra => "Intra",
+            Self::Inter => "Inter",
+            Self::Ibc => "IBC",
+            Self::Palette => "Palette",
+        }
+    }
+}
+
+/// Spatial MvLX before decoder-side motion vector refinement. These signed
+/// displacements are in sixteenths of a luma sample, including at the crop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpatialTranslation {
+    pub slot: u8,
+    pub source: analyzer_core::ReferenceSource,
+    pub poc: i32,
+    pub dx_16: i32,
+    pub dy_16: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpatialMotion {
+    NotInter,
+    Translational([Option<SpatialTranslation>; 2]),
+    /// The CU cannot be represented by a single vector for each list.
+    Subblock,
+    Geometric,
+}
+
+/// One decoded luma leaf. The visible CU and CTU are clipped to the crop.
+/// The coded rectangle retains the original origin and partition shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodingUnit {
+    pub rect: BlockRect,
+    pub coded_rect: BlockRect,
+    pub ctu: BlockRect,
+    pub ctu_address: u32,
+    pub slice_index: usize,
+    pub unit_id: analyzer_core::SubUnitId,
+    pub mode: CodingMode,
+    pub skip: bool,
+    pub merge: bool,
+    pub qp_y: i8,
+    pub slice_qp_y: i8,
+    pub intra_mode: Option<u8>,
+    pub qt_depth: u8,
+    pub mtt_depth: u8,
+    pub motion: SpatialMotion,
+}
+
 /// One component at the granularity retained by the entropy decoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComponentResidual {

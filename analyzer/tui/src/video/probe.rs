@@ -3,9 +3,10 @@ use std::sync::{Arc, Weak};
 use ratatui::text::Line;
 
 use analyzer_app::SessionState;
-use analyzer_core::{FrameId, SubUnitId, model::PredictionCell};
+use analyzer_core::{SubUnitId, model::PredictionCell};
 use analyzer_playback::{
     DecodeState, DecodedVideoFrame,
+    model::{CodingUnit, SpatialMotion},
     prediction::{TracePoint, UnitOrigin},
     reconstruction::Component,
     regions::{EvidenceError, RegionDetails, SampleEvidence},
@@ -30,7 +31,10 @@ pub(super) struct Probe {
 }
 
 impl Probe {
-    pub(super) fn unit(&self, tab: &SessionState, frame: FrameId) -> Option<SubUnitId> {
+    pub(super) fn unit(&self, tab: &SessionState) -> Option<SubUnitId> {
+        // The displayed pixels can belong to a different record than the
+        // output trigger. Validate the exact source against their producer.
+        let frame = tab.video_producer()?;
         self.unit
             .or_else(|| {
                 Some(
@@ -137,6 +141,12 @@ impl Probe {
         let region = map.region_at(x, y);
         self.unit = region.and_then(|r| r.unit);
         self.cell = map.prediction_at(x, y);
+        if let Some(units) = map.coding_units() {
+            if let Some(cu) = units.at(x, y) {
+                self.coding_unit(cu);
+            }
+            return;
+        }
         if let Some(block) = map.at(x, y) {
             let rect = block.unit;
             self.lines.push(Line::from(format!(
@@ -188,6 +198,48 @@ impl Probe {
                     .push(Line::styled("Native sample needs replay", DIM))
             }
             Err(error) => self.lines.push(Line::styled(reason(error), WARNING)),
+        }
+    }
+    fn coding_unit(&mut self, cu: CodingUnit) {
+        let rect = cu.rect;
+        self.lines.push(Line::from(format!(
+            "CTU #{} · {} · QP {} · slice QP {}",
+            cu.ctu_address,
+            cu.mode.label(),
+            cu.qp_y,
+            cu.slice_qp_y
+        )));
+        self.lines.push(Line::from(format!(
+            "CU {}×{} at ({},{}) · QT {} · MTT {}",
+            rect.width, rect.height, rect.x, rect.y, cu.qt_depth, cu.mtt_depth
+        )));
+        if let Some(mode) = cu.intra_mode {
+            self.lines
+                .push(Line::from(format!("IntraPredModeY {mode}")));
+        }
+        if cu.skip || cu.merge {
+            self.lines
+                .push(Line::from(format!("Skip {} · merge {}", cu.skip, cu.merge)));
+        }
+        match cu.motion {
+            SpatialMotion::NotInter => {}
+            SpatialMotion::Translational(vectors) => {
+                for (list, vector) in vectors.into_iter().enumerate() {
+                    if let Some(mv) = vector {
+                        self.lines.push(Line::from(format!(
+                            "L{list}[{}] {} · pre-DMVR ({:+},{:+})/16",
+                            mv.slot, mv.source, mv.dx_16, mv.dy_16
+                        )));
+                    }
+                }
+            }
+            SpatialMotion::Geometric => self.lines.push(Line::styled(
+                "Geometric partitions · no single CU vector",
+                DIM,
+            )),
+            SpatialMotion::Subblock => self
+                .lines
+                .push(Line::styled("Subblock motion · no single CU vector", DIM)),
         }
     }
 }

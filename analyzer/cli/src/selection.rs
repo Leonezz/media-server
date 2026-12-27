@@ -272,8 +272,22 @@ pub struct Page {
 
 impl Page {
     pub fn collect(&self, rows: impl IntoIterator<Item = Value>) -> Value {
+        self.collect_with(rows, std::convert::identity)
+    }
+
+    /// Project only rows in this page. Skipped rows and the lookahead do
+    /// not contribute to page-local evidence or diagnostics.
+    pub fn collect_with<T>(
+        &self,
+        rows: impl IntoIterator<Item = T>,
+        project: impl FnMut(T) -> Value,
+    ) -> Value {
         let mut iter = rows.into_iter().skip(self.cursor);
-        let rows = iter.by_ref().take(self.limit as usize).collect::<Vec<_>>();
+        let rows = iter
+            .by_ref()
+            .take(self.limit as usize)
+            .map(project)
+            .collect::<Vec<_>>();
         let next = iter
             .next()
             .and_then(|_| self.cursor.checked_add(rows.len()));

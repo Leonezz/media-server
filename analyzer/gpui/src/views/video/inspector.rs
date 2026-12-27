@@ -367,15 +367,14 @@ impl StageContributor for BlockEvidenceContributor {
             return Vec::new();
         };
         let vp = services.viewport.read(cx);
-        let item = if frame
-            .blocks
-            .as_ref()
-            .is_some_and(|m| m.motion_grid().is_some())
+        let item = if let Some(map) = frame.blocks.as_ref()
+            && (map.motion_grid().is_some() || map.coding_units().is_some())
         {
             blocks::buttons(
                 services,
                 &vp.video,
                 vp.stage_size.get().width < crate::design::metrics().small * 69.,
+                map.coding_units().is_some(),
             )
             .into_any_element()
         } else if frame.blocks.as_ref().is_some_and(|m| m.regions().is_some()) {
@@ -450,6 +449,9 @@ impl StageContributor for BlockEvidenceContributor {
                 None if map.motion_grid().is_some() => {
                     Some(group().child(note(t!("inspector_incomplete"))))
                 }
+                None if map.coding_units().is_some() => {
+                    Some(group().child(note(t!("video_pin_help"))))
+                }
                 None => None,
             };
             return Some(
@@ -512,6 +514,9 @@ impl StageContributor for BlockEvidenceContributor {
             }
         } else if map.motion_grid().is_some() {
             content = content.child(group().child(note(t!("inspector_incomplete"))));
+        }
+        if let Some(cu) = map.coding_units().and_then(|units| units.at(x, y)) {
+            content = content.child(blocks::coding_units::inspect(cu));
         }
         if let Some(region) = map.region_at(x, y)
             && (map.motion_grid().is_none() || map.regions().is_some())

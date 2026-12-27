@@ -2,12 +2,14 @@
 //! A later display selects the original producer. Decoding just the trigger
 //! record would use the wrong picture for a reordered stream.
 
+mod vvc_blocks;
+
 use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, SubUnitId};
 use analyzer_inputs::Movie;
 use analyzer_inputs::ingest::elementary::{AssemblyIndex, FrameAssembly, FrameSyntax, assemblies};
 use analyzer_playback::{
-    ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PictureHashCheck,
-    PictureHashMethod, PlaneLayout, VideoPlanes,
+    BlockError, BlockMap, ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError,
+    PictureHashCheck, PictureHashMethod, PlaneLayout, VideoPlanes,
 };
 use codec_av2::{
     assembly::{Av2TemporalAssembler, Av2TemporalUnit},
@@ -58,6 +60,7 @@ struct Image {
     color: ColorConversion,
     label: String,
     hash: Option<PictureHashCheck>,
+    blocks: Option<Result<BlockMap, BlockError>>,
 }
 
 /// The replay owner commits a checkpoint only after all pictures in the
@@ -155,11 +158,16 @@ fn replay<D: Default>(
         .and_then(|e| session.display_clock_record(e))
         .and_then(|id| session.frame(id))
         .unwrap_or(target);
+    let (blocks, block_error) = match image.blocks {
+        None => (None, None),
+        Some(Ok(map)) => (Some(map), None),
+        Some(Err(error)) => (None, Some(error)),
+    };
     Ok(DecodedVideoFrame {
         planes: image.planes,
         color: image.color,
-        blocks: None,
-        block_error: None,
+        blocks,
+        block_error,
         picture_hash: image.hash,
         pts_ms: clock.pts_ms,
         label: image.label,
@@ -183,10 +191,18 @@ fn supports_thumbnail(s: &AnalysisSession, id: FrameId) -> bool {
     })
 }
 
-#[derive(Default)]
 struct Vvc {
     assembler: Option<(FrameId, VvcAccessUnitAssembler)>,
     decoder: vvc::Decoder,
+}
+
+impl Default for Vvc {
+    fn default() -> Self {
+        Self {
+            assembler: None,
+            decoder: vvc::Decoder::with_block_maps(vvc_blocks::MAX_BYTES),
+        }
+    }
 }
 
 /// The playback surface shows one verdict. A valid checksum must never
@@ -432,7 +448,13 @@ impl Vvc {
             return Err("Incomplete VVC replay history".into());
         }
         let au = self.assemble(&input, stop)?;
-        let picture = self.decoder.decode(&au)?;
+        // Select the observation-capable backend at refresh, retaining a
+        // map only for the inspected picture. Thumbnails need pixels alone.
+        let picture = if chosen && verify {
+            self.decoder.decode(&au)?
+        } else {
+            self.decoder.decode_without_block_map(&au)?
+        };
         if lists.picture(id).is_some_and(|p| p.skipped_rasl()) {
             if picture.is_some() || chosen {
                 return Err("Skipped VVC RASL has no reconstruction".into());
@@ -462,6 +484,7 @@ impl Vvc {
         let signal = au.config().sequence().vui.as_ref().and_then(|v| v.signal());
         Ok(Some(Image {
             planes,
+            blocks: verify.then(|| vvc_blocks::capture(input.session, id, &pic)),
             hash: if verify {
                 vvc_hash(&pic, input.assembly.record, stop)?
             } else {
@@ -729,6 +752,7 @@ impl Av2 {
         Ok(Some(Image {
             planes,
             hash,
+            blocks: None,
             color: ColorConversion::new(
                 color.map(analyzer_inputs::av2_signal).unwrap_or_default(),
                 DefaultMatrix::Bt709,

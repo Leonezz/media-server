@@ -972,6 +972,19 @@ mod tests {
     }
 
     #[test]
+    fn vvc_coding_units_do_not_count_as_verified_motion_coverage() {
+        let bytes = include_bytes!("../../inputs/tests/vtm.vvc");
+        let inspected = render_annex_b(bytes, analyzer_inputs::formats::VVC_ANNEX_B, 1);
+        let image = inspected.state.frame().unwrap();
+        let map = image.blocks.as_ref().unwrap();
+        let units = map.coding_units().unwrap();
+        assert_eq!(units.at(0, 0).unwrap().qp_y, 45);
+        assert!(!map.supports_sample_trace());
+        assert!(inspected.histogram.is_some());
+        assert!(inspected.reference_usage.is_none() && inspected.prediction_stats.is_none());
+    }
+
+    #[test]
     fn prediction_replay_checks_source_and_cancellation_and_keeps_the_primary_cursor() {
         let bytes = include_bytes!("../../decode/tests/translation.h265");
         let session = || {

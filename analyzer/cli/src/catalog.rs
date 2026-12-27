@@ -265,6 +265,14 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                     probes[op] = json!(Availability::NotImplemented);
                 }
             }
+            VideoProbes::CodingUnits => {
+                probes["block_model"] = "luma_coding_units".into();
+                probes["motion_model"] = "spatial_pre_dmvr".into();
+                probes["motion_denominator"] = 16.into();
+                for op in ["verified_references", "trace"] {
+                    probes[op] = json!(Availability::NotImplemented);
+                }
+            }
             VideoProbes::Intra => {
                 for op in ["motion", "verified_references"] {
                     probes[op] = json!(Availability::NotApplicable);

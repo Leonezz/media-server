@@ -302,6 +302,8 @@ pub fn read_unit_page(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoProbes {
     PreviewOnly,
+    /// Leaf geometry, quantization and spatial motion before refinement.
+    CodingUnits,
     /// Independently coded regions and samples with no reference pictures.
     Intra,
     /// List-indexed motion cells and recursive sample dependencies.

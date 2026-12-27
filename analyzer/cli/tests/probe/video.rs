@@ -322,7 +322,7 @@ fn vvc_native_samples_belong_to_the_selected_producer() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
-fn sample_only_providers_do_not_advertise_or_return_block_evidence() {
+fn sample_only_providers_and_cu_maps_do_not_claim_unmeasured_reference_usage() {
     for (codec, file) in [
         ("vvc", "../inputs/tests/vtm.vvc"),
         ("av2", "../inputs/tests/svt-av2.ivf"),
@@ -332,8 +332,18 @@ fn sample_only_providers_do_not_advertise_or_return_block_evidence() {
         for operation in ["frame", "pixel", "histogram"] {
             assert_eq!(video[operation], "available");
         }
-        for operation in ["blocks", "motion", "trace", "verified_references"] {
+        for operation in ["trace", "verified_references"] {
             assert_eq!(video[operation], "not_implemented");
+        }
+        for operation in ["blocks", "motion"] {
+            assert_eq!(
+                video[operation],
+                if codec == "vvc" {
+                    "available"
+                } else {
+                    "not_implemented"
+                }
+            );
         }
         for operation in ["blocks", "motion", "trace"] {
             probe(
@@ -346,6 +356,131 @@ fn sample_only_providers_do_not_advertise_or_return_block_evidence() {
             4,
         );
     }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_leaf_units_are_paged_and_spatial_motion_precedes_dmvr() {
+    let file = "../inputs/tests/vtm.vvc";
+    let caps = report(&["capabilities", "--codec", "vvc"]);
+    let video = &caps["data"]["codecs"][0]["video"];
+    assert_eq!(video["block_model"], "luma_coding_units");
+    assert_eq!(video["motion_model"], "spatial_pre_dmvr");
+    assert_eq!(video["motion_denominator"], 16);
+    let first = report(&[
+        "video",
+        "pixel",
+        file,
+        "--picture",
+        "0",
+        "--xy",
+        "0,0",
+        "--require-complete",
+    ]);
+    assert_eq!(first["data"]["samples"]["bit_depth"], 10);
+    assert_eq!(
+        first["data"]["frame"]["block_error"]["stage"],
+        "vvc.coding_units"
+    );
+    assert_eq!(
+        first["data"]["frame"]["block_error"]["reason"],
+        "vvc.blocks.unsupported"
+    );
+    assert!(first["data"].get("coding_unit").is_none());
+
+    let all = report(&[
+        "video",
+        "blocks",
+        file,
+        "--picture",
+        "1",
+        "--require-complete",
+    ]);
+    let rows = all["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    let cu = &rows[0];
+    assert_eq!(cu["mode"], "Inter");
+    assert_eq!(cu["rect"], json!({"x":0,"y":0,"width":64,"height":64}));
+    assert_eq!(cu["qt_depth"], 1);
+    assert_eq!(cu["mtt_depth"], 0);
+    assert_eq!(cu["qp_y"], 45);
+    assert_eq!(cu["slice_qp_y"], 45);
+    assert_eq!(cu["skip"], false);
+    assert_eq!(cu["merge"], false);
+    assert_eq!(cu["motion_stage"], "spatial_pre_dmvr");
+    assert_eq!(
+        cu["l0"],
+        json!({"slot":0,"reference":5,"poc":0,"delta":[256,0],"denominator":16})
+    );
+    assert!(cu["l1"].is_null());
+    let page = report(&[
+        "video",
+        "blocks",
+        file,
+        "--display",
+        "1",
+        "--limit",
+        "3",
+        "--cursor",
+        "3",
+    ]);
+    assert_eq!(page["data"]["next_cursor"], 6);
+    assert_eq!(page["data"]["rows"], json!(rows[3..6]));
+    let pixel = report(&["video", "pixel", file, "--record", "8", "--xy", "0,0"]);
+    assert_eq!(&pixel["data"]["coding_unit"], cu);
+    let motion = report(&["video", "motion", file, "--display", "1", "--xy", "0,0"]);
+    assert_eq!(&motion["data"]["rows"][0], cu);
+    probe(
+        &["video", "trace", file, "--picture", "1", "--xy", "0,0"],
+        4,
+    );
+    probe(
+        &["video", "refs", file, "--picture", "1", "--mode", "used"],
+        4,
+    );
+
+    let file = "../../codec/vvc/tests/vvenc-cu.vvc";
+    let b = report(&[
+        "video",
+        "motion",
+        file,
+        "--picture",
+        "3",
+        "--xy",
+        "96,32",
+        "--require-complete",
+    ]);
+    let cu = &b["data"]["rows"][0];
+    for (list, poc, delta) in [("l0", 1, [18, 42]), ("l1", 3, [-18, -42])] {
+        assert_eq!(cu[list]["poc"], poc);
+        assert_eq!(cu[list]["delta"], json!(delta));
+        assert_eq!(cu[list]["denominator"], 16);
+    }
+    probe(
+        &["video", "blocks", file, "--picture", "3", "--xy", "188,0"],
+        2,
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_delayed_output_keeps_the_original_slice_and_both_motion_slots() {
+    let file = "../../codec/vvc/tests/vvenc-cu.vvc";
+    let at = |selector, id| report(&["video", "blocks", file, selector, id, "--xy", "32,0"]);
+    let coded = at("--picture", "2");
+    let shown = at("--display", "0");
+    assert_eq!(shown["selection"]["record"], 12);
+    assert_eq!(coded["selection"]["record"], 6);
+    assert_eq!(shown["data"]["rows"], coded["data"]["rows"]);
+    let row = &shown["data"]["rows"][0];
+    assert_eq!(row["unit_id"], 6);
+    assert_eq!(row["l0"]["slot"], 1);
+    assert_eq!(row["l0"]["reference"], 2);
+    assert_eq!(row["l1"]["slot"], 0);
+    assert_eq!(row["l1"]["reference"], 4);
+    let edge = report(&["video", "blocks", file, "--picture", "0", "--xy", "0,89"]);
+    assert_eq!(edge["data"]["rows"][0]["rect"]["height"], 2);
+    assert_eq!(edge["data"]["rows"][0]["coded_rect"]["height"], 4);
 }
 
 #[test]

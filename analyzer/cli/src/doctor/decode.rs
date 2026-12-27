@@ -153,7 +153,10 @@ fn video(
     out: &mut DecodeCoverage,
 ) -> (Outcome, Option<DecodeActionId>) {
     let graph = s.presentation();
-    if probes == Some(VideoProbes::PreviewOnly) {
+    if matches!(
+        probes,
+        Some(VideoProbes::PreviewOnly | VideoProbes::CodingUnits)
+    ) {
         // A trigger can release another record's reconstruction. Verify all
         // producers and explicit redisplays, counting each record only once.
         let mut result = (Outcome::Ready, None);

@@ -54,9 +54,11 @@ pub(super) fn probe(
         if q.operation == Operation::Trace {
             return Err(ProbeError::Unavailable("no captured prediction evidence"));
         }
-        if analyzer_decode::playback().video_probes(s, target.record)
-            == Some(analyzer_playback::VideoProbes::PreviewOnly)
-        {
+        use analyzer_playback::VideoProbes;
+        if matches!(
+            analyzer_decode::playback().video_probes(s, target.record),
+            Some(VideoProbes::PreviewOnly | VideoProbes::CodingUnits)
+        ) {
             return Ok(());
         }
         report.partial(
@@ -64,6 +66,12 @@ pub(super) fn probe(
         );
         return Ok(());
     };
+    if let Some(units) = blocks.coding_units() {
+        if let Some(cu) = units.at(point.0, point.1) {
+            report.data["coding_unit"] = super::decode::coding_unit(cu);
+        }
+        return Ok(());
+    }
     if let Some(region) = blocks.regions() {
         report.data["origin"] = json!(region.origin(trace_point));
         let limits = (q.operation == Operation::Trace).then_some(Limits {

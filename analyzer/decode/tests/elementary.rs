@@ -131,8 +131,119 @@ fn vtm_annex_b_and_discontiguous_ts_nals_have_identical_native_samples() {
                     .as_ref()
                     .is_some_and(|hash| hash.is_verified())
             );
+            if p.id.0 == 0 {
+                assert!(got.blocks.is_none());
+                let reason = got.block_error.unwrap();
+                assert_eq!(reason.frame_id(), record);
+                assert_eq!(reason.stage(), "vvc.coding_units");
+            } else {
+                let blocks = got.blocks.unwrap();
+                let units = blocks.coding_units().unwrap();
+                assert_eq!(units.visible().count(), if p.id.0 == 1 { 8 } else { 7 });
+                let cu = units.at(0, 0).unwrap();
+                assert_eq!(
+                    cu.unit_id,
+                    session.picture_references(record).unwrap().slices[0].sub_unit_id
+                );
+                assert_eq!(blocks.region_at(0, 0).unwrap().unit, Some(cu.unit_id));
+                assert!(got.block_error.is_none());
+                assert!(blocks.motion_grid().is_none() && blocks.regions().is_none());
+            }
         }
     }
+}
+
+#[test]
+fn vvc_cropped_coding_units_keep_exact_motion_and_source_slices() {
+    use analyzer_core::ReferenceSource;
+    use analyzer_playback::model::{CodingMode, SpatialMotion};
+
+    let data = include_bytes!("../../../codec/vvc/tests/vvenc-cu.vvc");
+    let session = open("cropped.vvc", data.as_slice());
+    let graph = session.presentation();
+    let mut cursor = playback().video();
+    let mut seen = Vec::new();
+    for picture in graph.pictures().iter() {
+        let record = graph.action(picture.producer).unwrap().record;
+        let refs = session.picture_references(record).unwrap();
+        seen.push(refs.poc);
+        let image = ready(cursor.decode_selection(
+            &session,
+            record,
+            VideoSelection::Picture(picture.id),
+            || false,
+        ));
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        let map = image.blocks.as_ref().unwrap();
+        let g = map.picture_geometry();
+        assert_eq!((g.coded_width, g.coded_height), (192, 96));
+        assert_eq!((g.crop.width, g.crop.height), (188, 90));
+        let units = map.coding_units().unwrap();
+        let mut area = 0;
+        for cu in units.visible() {
+            let r = cu.rect;
+            assert!(r.x + r.width <= image.width() && r.y + r.height <= image.height());
+            assert_eq!(units.at(r.x, r.y), Some(cu));
+            assert_eq!(units.at(r.x + r.width - 1, r.y + r.height - 1), Some(cu));
+            assert_eq!(cu.unit_id, refs.slices[cu.slice_index].sub_unit_id);
+            area += r.width * r.height;
+        }
+        assert_eq!(area, image.width() * image.height());
+        assert!(units.at(188, 0).is_none() && units.at(0, 90).is_none());
+        assert_eq!(units.at(187, 89).unwrap().ctu_address, 1);
+        if refs.poc == 3 {
+            let first = units.at(0, 0).unwrap();
+            assert_eq!(first.mode, CodingMode::Intra);
+            assert_eq!((first.qp_y, first.slice_qp_y), (27, 22));
+        }
+        let (point, expected) = match refs.poc {
+            0 => ((32, 0), [(1, 3, 288, 160), (0, 1, 384, 192)]),
+            2 => ((96, 32), [(0, 1, 18, 42), (0, 3, -18, -42)]),
+            _ => continue,
+        };
+        let cu = units.at(point.0, point.1).unwrap();
+        let SpatialMotion::Translational(vectors) = cu.motion else {
+            panic!("expected a translational B unit")
+        };
+        for (list, vector) in vectors.into_iter().enumerate() {
+            let mv = vector.unwrap();
+            assert_eq!((mv.slot, mv.poc, mv.dx_16, mv.dy_16), expected[list]);
+            assert_eq!(
+                refs.slices[cu.slice_index].source(list, mv.slot as usize),
+                Some(mv.source)
+            );
+            let ReferenceSource::Coded(frame) = mv.source else {
+                panic!("expected a coded reference")
+            };
+            assert_eq!(
+                session.picture_references(frame).unwrap().poc,
+                i64::from(mv.poc)
+            );
+        }
+    }
+    assert_eq!(seen, [3, 1, 0, 2, 5, 4]);
+}
+
+#[test]
+fn vvc_thumbnail_skips_the_map_but_a_following_preview_collects_it() {
+    let session = open("input.vvc", vvc_fixture::VTM);
+    let mut cursor = playback().video();
+    let graph = session.presentation();
+    let producer = |i: usize| graph.action(graph.pictures()[i].producer).unwrap().record;
+    let thumbnail = ready(cursor.decode_thumbnail(&session, producer(1), || false));
+    assert!(thumbnail.blocks.is_none() && thumbnail.block_error.is_none());
+    let preview =
+        ready(cursor.decode_selection(&session, producer(2), VideoSelection::Default, || false));
+    assert_eq!(
+        preview
+            .blocks
+            .unwrap()
+            .coding_units()
+            .unwrap()
+            .visible()
+            .count(),
+        7
+    );
 }
 
 #[test]

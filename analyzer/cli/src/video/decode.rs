@@ -5,6 +5,7 @@ use analyzer_core::{
 };
 use analyzer_playback::{
     BlockMap, ChannelView, DecodeState, DecodedVideoFrame, PictureHashCheck, VideoSelection,
+    model::{CodingUnit, SpatialMotion, SpatialTranslation},
     regions::Displacement,
 };
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
@@ -106,6 +107,10 @@ pub(super) fn run(
         "pts_us":target.pts_us(s),
         "picture_output":target.picture.and_then(|id|s.presentation().picture(id)).map(|p|p.output),
         "geometry":frame.blocks.as_ref().map(|b|b.picture_geometry())});
+    if let Some(error) = &frame.block_error {
+        info["block_error"] = json!({"record":error.frame_id(),"stage":error.stage(),
+            "reason":error.diagnostic().map(|reason|reason.code())});
+    }
     if let Some(check) = &frame.picture_hash {
         info["picture_hash"] = picture_hash(check);
         if !check.is_verified() {
@@ -174,6 +179,9 @@ pub(super) fn run(
                 "cr":color.then_some(h.v_bins.as_slice())});
         }
         Operation::Blocks | Operation::Motion => {
+            if let Some(error) = &frame.block_error {
+                return Err(error.clone().into());
+            }
             let blocks = frame.blocks.as_ref().ok_or(ProbeError::Unavailable(
                 "decoder did not capture a block map",
             ))?;
@@ -186,7 +194,30 @@ pub(super) fn run(
                     "picture has no independent component grid",
                 ));
             }
-            report.data = block_rows(blocks.for_component(component), q)?;
+            let map = blocks.for_component(component);
+            if let Some(units) = map.coding_units() {
+                let mut non_uniform = false;
+                let project = |cu: CodingUnit| {
+                    non_uniform |= matches!(
+                        cu.motion,
+                        SpatialMotion::Subblock | SpatialMotion::Geometric
+                    );
+                    coding_unit(cu)
+                };
+                report.data = if let Some((x, y)) = q.xy {
+                    let cu = units
+                        .at(x, y)
+                        .ok_or(ProbeError::Unavailable("no coding unit at this location"))?;
+                    q.page.collect_with([cu], project)
+                } else {
+                    q.page.collect_with(units.visible(), project)
+                };
+                if q.operation == Operation::Motion && non_uniform {
+                    report.partial(json!({"code":"non_uniform_spatial_motion"}));
+                }
+            } else {
+                report.data = block_rows(map, q)?;
+            }
         }
         Operation::Pixel | Operation::Trace => {
             super::samples::probe(s, target, &frame, q, &mut report)?
@@ -199,6 +230,31 @@ pub(super) fn run(
 
 pub(super) fn vector(v: Displacement) -> Value {
     json!({"delta":v.delta,"denominator":v.denominator.get()})
+}
+
+fn spatial(mv: SpatialTranslation) -> Value {
+    let mut row = json!({"slot":mv.slot, "reference":mv.source.frame_id(), "poc":mv.poc,
+        "delta":[mv.dx_16,mv.dy_16],"denominator":16});
+    if let analyzer_core::ReferenceSource::Generated { poc } = mv.source {
+        row["generated_poc"] = poc.into();
+    }
+    row
+}
+
+pub(super) fn coding_unit(cu: CodingUnit) -> Value {
+    let (kind, vectors) = match cu.motion {
+        SpatialMotion::NotInter => ("not_inter", [None; 2]),
+        SpatialMotion::Translational(vectors) => ("translational", vectors),
+        SpatialMotion::Geometric => ("geometric", [None; 2]),
+        SpatialMotion::Subblock => ("subblock", [None; 2]),
+    };
+    json!({"rect":cu.rect,"unit":cu.rect,"coded_rect":cu.coded_rect,
+        "grid":cu.ctu,"address":cu.ctu_address,"unit_id":cu.unit_id,"slice":cu.slice_index,
+        "mode":cu.mode.label(),"qp_y":cu.qp_y,"slice_qp_y":cu.slice_qp_y,
+        "skip":cu.skip,"merge":cu.merge,"intra_mode":cu.intra_mode,
+        "qt_depth":cu.qt_depth,"mtt_depth":cu.mtt_depth,
+        "motion":kind,"motion_stage":"spatial_pre_dmvr",
+        "l0":vectors[0].map(spatial),"l1":vectors[1].map(spatial)})
 }
 
 fn motion(v: Option<MotionVector>) -> Value {
