@@ -58,10 +58,9 @@ pub(crate) fn inspect_unit(
             bytes,
             tree,
             diagnostic.map(|e| {
-                VideoIssue::from(e)
-                    .at(unit.frame_id, "prores.partition")
-                    .summary()
-                    .to_owned()
+                crate::errors::video_inspection_error(
+                    VideoIssue::from(e).at(unit.frame_id, "prores.partition"),
+                )
             }),
         ))
     };

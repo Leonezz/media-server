@@ -506,7 +506,10 @@ pub(super) fn inspect_unit(
             let report = decoder().inspect(bytes);
             Ok((
                 report.tree,
-                report.parsed.err().map(|error| error.to_string()),
+                report
+                    .parsed
+                    .err()
+                    .map(|error| AudioIssue::from(error).inspection_message()),
             ))
         },
     )

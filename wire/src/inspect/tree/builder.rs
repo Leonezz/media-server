@@ -868,7 +868,7 @@ mod tests {
             .tree
             .diagnostics
             .iter()
-            .filter(|d| d.message == super::super::BUDGET_EXHAUSTED_MESSAGE)
+            .filter(|d| d.is_budget_notice())
             .count();
         assert_eq!(budget_diags, 1);
     }

@@ -226,7 +226,11 @@ flowchart TD
    `LineageSlot` per layer and siblings within a layer. A fragmented frame can have several
    transport siblings. [`inspect_lineage_node`](core/src/inspect.rs) dispatches to the relevant
    wire or text inspector. The resulting `InspectView` pairs a `SyntaxTree` with the exact
-   `raw_bytes` its bit spans address.
+   `raw_bytes` its bit spans address. [InspectMessage](core/src/inspect.rs)
+   preserves unsupported coding tools separately from invalid syntax when
+   a contextual page is grafted. The decoder supplies the classification
+   from the error chain. Views can display the summary, while the CLI emits
+   a stable cause code without the original diagnostic text.
 4. **Query.** [`FilterExpr`](core/src/filter.rs) evaluates against candidate frames.
    [`FieldRegistry`](core/src/schema.rs) describes and evaluates `frame.*`, `track.kind`,
    `track.id` and `packet.count`. A path such as `syntax.nal_unit_type` inspects the candidate’s

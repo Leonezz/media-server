@@ -638,6 +638,11 @@ mod tests {
         src.output_budget_exhausted = true;
         src.diagnostics
             .push(SyntaxDiagnostic::budget_notice(BitPos::from_byte(0)));
+        src.diagnostics.push(SyntaxDiagnostic::error(
+            NodeId(1),
+            src.nodes[1].span,
+            super::super::BUDGET_EXHAUSTED_MESSAGE.into(),
+        ));
 
         let mut tree = SyntaxTree::default();
         tree.nodes.push(node(0, None, 0));
@@ -652,10 +657,16 @@ mod tests {
         .unwrap();
         assert!(tree.output_budget_exhausted);
         assert!(tree.has_budget_diagnostic());
+        assert!(tree.has_non_budget_diagnostics());
+        for diagnostic in &mut tree.diagnostics {
+            diagnostic.message.clear();
+        }
+        assert!(tree.has_budget_diagnostic());
+        assert!(tree.has_non_budget_diagnostics());
         assert_eq!(
             tree.diagnostics
                 .iter()
-                .filter(|d| d.message == super::super::BUDGET_EXHAUSTED_MESSAGE)
+                .filter(|d| d.is_budget_notice())
                 .count(),
             1
         );

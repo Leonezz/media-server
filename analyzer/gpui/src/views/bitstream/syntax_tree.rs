@@ -438,7 +438,7 @@ impl BitstreamView {
                 .into_owned()
             })
             .or_else(|| tab.inspect_error.clone())
-            .or_else(|| view.error_message.clone())
+            .or_else(|| view.error_message.as_deref().map(str::to_owned))
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
         // Damage may already be displayed on the record map. Only an
         // otherwise valid parent should fall back to its nested failure.
@@ -452,6 +452,25 @@ impl BitstreamView {
         let ranges = coverage.filter(|s| s.coverage.has_unexpanded_data());
         let partial_msg = ranges.map(|summary| {
             let entries = summary.coverage.omitted_entries;
+            if summary.decode == analyzer_core::DecodeState::Unsupported {
+                let mut facts = vec![t!("bitstream_partial_unsupported").into_owned()];
+                if entries != 0 {
+                    facts.push(t!("bitstream_partial_folded", count = entries).into_owned());
+                }
+                if summary.coverage.opaque_ranges != 0 {
+                    facts.push(
+                        t!(
+                            "bitstream_partial_opaque",
+                            count = summary.coverage.opaque_ranges
+                        )
+                        .into_owned(),
+                    );
+                }
+                if view.expansion_limited() || summary.coverage.budget_exhausted {
+                    facts.push(t!("bitstream_partial_limited_output").into_owned());
+                }
+                return facts.join(" · ");
+            }
             let ranges = summary.coverage.omitted_ranges;
             let opaque = summary.coverage.opaque_ranges;
             if opaque > 0 || summary.coverage.failed_child.is_some() {

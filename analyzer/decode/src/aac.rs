@@ -354,8 +354,8 @@ pub(super) fn inspect_unit(
                 }
                 (report.tree, report.parsed.err())
             };
-            let error = error.map(|error| error.to_string());
-            Ok((tree, error))
+            let issue = error.map(|error| AudioIssue::from(error).inspection_message());
+            Ok((tree, issue))
         },
     )
 }

@@ -714,7 +714,7 @@ impl SessionState {
                     }
                 }
                 self.selection.selected_node_id = picked;
-                self.inspect_error = view.error_message.clone();
+                self.inspect_error = view.error_message.as_deref().map(str::to_owned);
                 if self
                     .inspect_view
                     .as_ref()
