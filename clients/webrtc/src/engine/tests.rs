@@ -381,6 +381,58 @@ fn sans_io_whep_client_engine_rtx_recovery_frame_lineage_and_keylog_gating() {
 }
 
 #[test]
+fn whep_samples_fec_failures_again_after_a_quiet_minute() {
+    use rtp_formats::{
+        header::{PayloadType, RtpHeaderBuilder},
+        packet::RtpTrivialPacket,
+    };
+    use rtp_session::fec::FecReceiver;
+    use webrtc_proto::negotiate::NegotiatedVideoFec;
+
+    let WhepPair {
+        mut cli_engine,
+        now,
+        ..
+    } = connect_whep(1200, false, client_utils::tap::NoopTap);
+    let red_pt = 116;
+    cli_engine.negotiated.video_fec = Some(NegotiatedVideoFec::RedUlpFec {
+        red_pt,
+        ulpfec_pt: 117,
+    });
+    let video = cli_engine.media.receive_track(true).unwrap();
+    video.fec_rx = Some(FecReceiver::new(video.remote_ssrc));
+    let header = RtpHeaderBuilder::new(PayloadType::try_from(red_pt).unwrap())
+        .ssrc(video.remote_ssrc.unwrap_or(1))
+        .build();
+    let empty_red = RtpTrivialPacket::new(header, Bytes::new());
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
+
+    for seconds in [0, 0, 0, 0, 0, 60] {
+        cli_engine
+            .handle_incoming_whep_rtp(
+                now + Duration::from_secs(seconds),
+                empty_red.clone(),
+                false,
+                TapUnitId(1),
+            )
+            .unwrap();
+    }
+    let report = logs.contents();
+    let samples: Vec<_> = report
+        .lines()
+        .filter(|line| line.contains("whep.fec"))
+        .collect();
+    assert_eq!(samples.len(), 4, "{report}");
+    assert!(samples.last().unwrap().contains("count=6"), "{report}");
+}
+
+#[test]
 fn replayed_or_invalid_srtp_packet_is_dropped_without_closing_session() {
     let WhepPair {
         mut cli_engine,

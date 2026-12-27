@@ -222,7 +222,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                         }
                     }
                     Err(err) => {
-                        if let Some(count) = tx.fec_failures.record() {
+                        if let Some(count) = tx.fec_failures.record_at(now) {
                             log_failure!(
                                 WARN,
                                 "webrtc.whip.audio_red",
@@ -284,7 +284,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                                     Ok((false, _)) => {}
                                     Err(err) => {
                                         if let ClientMedia::Publish(tx) = &mut self.media
-                                            && let Some(count) = tx.fec_failures.record()
+                                            && let Some(count) = tx.fec_failures.record_at(now)
                                         {
                                             log_failure!(
                                                 WARN,
@@ -300,7 +300,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                             }
                             Some(Err(err)) => {
                                 if let ClientMedia::Publish(tx) = &mut self.media
-                                    && let Some(count) = tx.fec_failures.record()
+                                    && let Some(count) = tx.fec_failures.record_at(now)
                                 {
                                     log_failure!(
                                         WARN,
