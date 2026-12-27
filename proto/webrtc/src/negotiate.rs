@@ -27,7 +27,7 @@ mod respond;
 mod tracks;
 
 pub use answer::{apply_client_offer_answer, apply_whep_answer};
-pub use codec::{is_webrtc_audio_codec, whip_audio_codec};
+pub use codec::{is_webrtc_audio_codec, webrtc_video_codec, whip_audio_codec};
 pub use offer::{
     build_whep_client_offer, build_whep_client_offer_with_extensions, build_whip_client_offer,
     build_whip_client_offer_with_extensions, generate_whep_offer,

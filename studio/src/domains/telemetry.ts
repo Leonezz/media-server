@@ -6,7 +6,7 @@ import type {
   HttpFlvSessionSnapshot, HttpFmp4SessionSnapshot, LatencyStats, MoqSessionSnapshot,
   NodeReport, OverviewReport, RtmpSessionSnapshot, RtspSessionSnapshot, StallStats, StreamSnapshot,
   SrtSessionSnapshot, RistSessionSnapshot, Gb28181SessionSnapshot,
-  StunServerSnapshot, TurnAllocationSnapshot, TurnClientSnapshot, WebRtcSessionSnapshot,
+  StunServerSnapshot, TurnAllocationSnapshot, TurnClientSnapshot, VideoConfigSnapshot, WebRtcSessionSnapshot,
 } from '../types/observability';
 
 export interface Snapshots {
@@ -74,6 +74,43 @@ function httpPull(s: HttpFlvSessionSnapshot | HttpFmp4SessionSnapshot) {
   const p = downstream(s.tx_bitrate_kbps, s.pipeline_latency, s.has_video ? s.delivery_stall : undefined);
   p.sendFailures = s.channel_closed_errors;
   return p;
+}
+
+export function videoSize({ width = 0, height = 0 }: { width?: number; height?: number }) {
+  return width > 0 && height > 0 ? `${width}×${height}` : '分辨率待定';
+}
+
+function videoParameters(config: VideoConfigSnapshot) {
+  const pps = config.pps_present ? 'PPS ✓' : 'PPS ✗';
+  switch (config.codec) {
+    case 'H264': return pps;
+    case 'HEVC': return `${config.vps_present ? 'VPS ✓' : 'VPS ✗'} · ${pps}`;
+    // The active VVC config binds SPS and PPS, but can omit VPS.
+    case 'VVC': return `${config.vps_present ? 'VPS ✓ · ' : ''}SPS ✓ · ${pps}`;
+    case 'AV1': return 'av1C ✓';
+    case 'AV2': return '序列头 ✓';
+    case 'VP8':
+    case 'VP9': return 'vpcC ✓';
+    default: return '已收到配置';
+  }
+}
+
+export function videoFormat(config: VideoConfigSnapshot) {
+  const { codec, level_idc, level_label, tier } = config;
+  // AV1/AV2 carry an index (including zero). Only H.264 uses decimal tenths.
+  const field = codec === 'AV2' ? 'seq_level_idx' : codec === 'AV1' ? 'seq_level_idx_0' : 'level_idc';
+  const raw = level_idc > 0 || codec === 'AV2' || codec === 'AV1' ? `${field}=${level_idc}` : '';
+  const label = level_label || (codec === 'H264' && level_idc > 0 ? (level_idc / 10).toFixed(1) : '');
+  const level = [label ? `L${label}` : raw, tier].filter(Boolean).join(' ');
+  const name = [codec, config.profile_name].filter(Boolean).join(' ');
+  const dimensions = videoSize(config);
+  return {
+    name, dimensions, level,
+    levelDetail: label && raw ? `${level} (${raw})` : level || '未声明',
+    summary: `${name} · ${dimensions}`,
+    parameters: videoParameters(config),
+    depth: config.bit_depth_luma > 0 ? `${config.bit_depth_luma}-bit` : '位深待定',
+  };
 }
 
 export function audioFormat(config: AudioConfigSnapshot) {

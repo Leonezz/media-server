@@ -1,5 +1,5 @@
 import { shortId } from '../../../lib/utils.ts';
-import { audioFormat, flvAudioHeader, transportSummary } from '../../../domains/telemetry.ts';
+import { audioFormat, flvAudioHeader, transportSummary, videoFormat } from '../../../domains/telemetry.ts';
 import { frameAudioCodec } from '../../../core/media/audio-codec.ts';
 import type {
   EventRecord,
@@ -122,7 +122,7 @@ export function buildWebRtcMilestones(ctx: ProtocolMilestoneContext): MilestoneS
         ? '视频首帧入站 (SRTP 解密 → StreamCenter)'
         : '视频首帧下发 (GOP/实时 → SRTP 发送)',
       detail: fv.done
-        ? `${streamSnap?.video_config ? `${streamSnap.video_config.codec} ${streamSnap.video_config.width}×${streamSnap.video_config.height}` : 'RTP Video'} · SSRC 0x${(s.signaling.video_ssrc ?? 0).toString(16)} · 已处理 ${vTrackPkts.toLocaleString()} pkts`
+        ? `${streamSnap?.video_config ? videoFormat(streamSnap.video_config).summary : 'RTP Video'} · SSRC 0x${(s.signaling.video_ssrc ?? 0).toString(16)} · 已处理 ${vTrackPkts.toLocaleString()} pkts`
         : s.signaling.video_pt !== undefined
           ? '等待首个视频关键帧 / RTP 包'
           : '未协商视频轨',
@@ -313,7 +313,7 @@ export function buildRtmpMilestones(ctx: ProtocolMilestoneContext): MilestoneSte
       id: 'first-v',
       title: isPub ? '视频序列头与视频首帧入站' : '视频序列头与视频首帧下发',
       detail: fv.done
-        ? `${streamSnap?.video_config ? `${streamSnap.video_config.codec} ${streamSnap.video_config.profile_name} ${streamSnap.video_config.width}×${streamSnap.video_config.height}` : 'FLV Video Tag'} · 正常流转`
+        ? `${streamSnap?.video_config ? videoFormat(streamSnap.video_config).summary : 'FLV Video Tag'} · 正常流转`
         : '等待首个视频帧',
       status: fv.done ? 'done' : isPub || isPlay ? 'active' : 'pending',
       atUnixMs: fv.atUnixMs,

@@ -193,6 +193,170 @@ impl TestServer {
 }
 
 #[tokio::test]
+async fn vvc_http_ts_pipe_publishes_rtsp_and_records_a_replayed_picture() {
+    use bytes::BytesMut;
+    use clap::Parser;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit, reader::parse_to_nal_units},
+    };
+    use media_core::MediaFrame;
+    use mpegts_adapter::{MpegTsMuxer, MpegTsStreamDemuxEngine};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use yam_client::{
+        cli::{ClientCli, Command},
+        pipeline::sinks::stats::evaluate_assertions,
+    };
+
+    // Repeat the VTM IDR (the second AUD starts at 364) so the TS demuxer
+    // can establish an AU boundary without reaching end of stream.
+    let vtm = include_bytes!("../../analyzer/inputs/tests/vtm.vvc");
+    let key = parse_to_nal_units(&vtm[..364], VideoCodecCommon::VVC, None).unwrap();
+    let mut mux = MpegTsMuxer::new(Default::default()).unwrap();
+    let mut ts = BytesMut::new();
+    let mut split = 0;
+    for ms in [0, 40, 80, 120] {
+        split = ts.len();
+        mux.push_frame(
+            &MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VVC,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_ms(ms),
+                ),
+                payload: key.clone(),
+            },
+            &mut ts,
+        )
+        .unwrap();
+    }
+    let srv = TestServer::start().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/source.ts", listener.local_addr().unwrap());
+    let publisher = format!("rtsp://127.0.0.1:{}/live/vvc", srv.rtsp_port);
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.ts");
+    let output = dir.path().join("replay.ts");
+    let pipe = ClientCli::try_parse_from([
+        "yam_client",
+        "pipe",
+        "-i",
+        &source,
+        "--in-protocol",
+        "httpts",
+        "-o",
+        &publisher,
+        "-o",
+        "stats",
+        "-o",
+        input.to_str().unwrap(),
+    ])
+    .unwrap();
+    let Command::Pipe(args) = pipe.command else {
+        unreachable!()
+    };
+    let watch = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = BufReader::new(&mut stream).lines();
+        while let Some(line) = request.next_line().await.unwrap() {
+            if line.is_empty() {
+                break;
+            }
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            ts.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&ts[..split]).await.unwrap();
+        // Keep the publisher alive until the late subscriber gets the saved GOP.
+        srv.wait_stream_active("vvc").await;
+        let client = ClientCli::try_parse_from([
+            "yam_client",
+            "pull",
+            &format!("{publisher}?replayGops=1"),
+            "--max-frames",
+            "1",
+            "--expect-video",
+            "vvc",
+            "--min-video-frames",
+            "1",
+            "-o",
+            output.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Command::Pull(play) = client.command else {
+            unreachable!()
+        };
+        let assertions = play.assertions.clone();
+        let pulled = commands::pull::execute(client.global, *play).await.unwrap();
+        stream.write_all(&ts[split..]).await.unwrap();
+        (pulled, assertions)
+    };
+    let (sent, (received, assertions)) = timeout(Duration::from_secs(15), async {
+        tokio::join!(commands::pipe::execute(pipe.global, args), watch)
+    })
+    .await
+    .unwrap();
+    srv.shutdown().await;
+    let report = sent.unwrap();
+    assert_eq!(report.source.kind, "httpts");
+    assert_eq!(report.sinks[0].kind, "rtsp-push");
+    assert_eq!(report.sinks[0].frames_consumed, 4);
+    assert_eq!(report.sinks[2].frames_consumed, 4);
+    let source = report.sinks[1].stats.as_ref().unwrap();
+    assert_eq!((source.video_config_count, source.video_frames), (1, 4));
+    evaluate_assertions(source, &assertions).unwrap();
+    let stats = received.sinks[0].stats.as_ref().unwrap();
+    assert_eq!(stats.video_codec.as_deref(), Some("VVC"));
+    assert_eq!(
+        (
+            stats.video_config_count,
+            stats.video_frames,
+            stats.video_keyframes
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(stats.bytes_total, key.bytes_cnt(4) as u64);
+    evaluate_assertions(stats, &assertions).unwrap();
+    assert!(
+        evaluate_assertions(
+            stats,
+            &PullAssertions {
+                expect_video: Some(VideoCodecExpect::Hevc),
+                ..assertions
+            }
+        )
+        .is_err()
+    );
+    let capture = &received.sinks[1];
+    assert_eq!(capture.kind, "ts-file");
+    assert_eq!(capture.frames_consumed, 1);
+    assert_eq!(capture.detail.as_ref().unwrap()["keyframes"], 1);
+    let recorded = std::fs::read(output).unwrap();
+    assert_eq!(capture.bytes_sent, recorded.len() as u64);
+    let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+    let mut frames = Vec::new();
+    demux.push_bytes(&recorded, &mut frames).unwrap();
+    demux.finish_eof(&mut frames).unwrap();
+    let [MediaFrame::VideoConfig { .. }, picture] = frames.as_slice() else {
+        panic!("expected precisely one configuration and one VVC picture");
+    };
+    assert!(picture.is_video_key_frame());
+    let MediaFrame::Video {
+        payload: VideoFrameUnit::Vvc { unit: recorded },
+        ..
+    } = picture
+    else {
+        unreachable!()
+    };
+    let VideoFrameUnit::Vvc { unit: original } = key else {
+        unreachable!()
+    };
+    assert_eq!(recorded, &original);
+}
+
+#[tokio::test]
 async fn synthetic_rtsp_push_answers_a_player_pli_before_the_next_gop() {
     use clap::Parser;
     use client_utils::sink::{ClientControl, TokioMpscMediaSink};

@@ -1,17 +1,40 @@
-//! Header inspection with no claim of a complete picture or decoder configuration.
+//! Physical header inspection. The elementary readers project only completed
+//! codec assemblies into the presentation index.
 //! Raw and enveloped AV2 share the same length-delimited OBU grammar.
 use super::*;
-use crate::{codecs, ingest::presentation::Producers, targets as t, units as u};
+use crate::{
+    codecs,
+    ingest::presentation::{Algorithm, Producers, RecordProducer},
+    targets as t, units as u,
+};
+use analyzer_core::{AnalyzerResult, Key, RecordContext, ViewDescriptor, ViewKind};
 use codec_av2::obu::{Av2Obu, Av2ObuStream};
 use codec_vvc::{VvcNalUnit, VvcSyntax};
 use wire_codec::{WireDecode, WireInspect};
 
+#[derive(Debug, Clone, Default)]
+struct Assembled;
+
+impl Algorithm for Assembled {
+    const VIEWS: &'static [ViewDescriptor] = &[ViewDescriptor {
+        key: Key::literal("assembled-pictures"),
+        title: "Picture assembly and output",
+        kind: ViewKind::Presentation,
+    }];
+
+    fn process(_: &mut RecordProducer<'_, Self>, _: RecordContext<'_>) -> AnalyzerResult<()> {
+        // AssemblyIndex projects the reader's committed groups immediately
+        // after Producers has bound the sample and any container description.
+        Ok(())
+    }
+}
+
 pub(super) const VVC: Binding = Binding {
     codec: codecs::VVC,
-    common: None,
-    install: install::<Producers>,
+    common: Some(VideoCodecCommon::VVC),
+    install: install::<Producers<Assembled>>,
     create: create::<Vvc>,
-    limit: |_| None,
+    limit: None,
     configuration: None,
     syntax: &[Syntax {
         payload: PayloadKind::EbspNal,
@@ -44,10 +67,10 @@ pub(super) const VVC: Binding = Binding {
 
 pub(super) const AV2: Binding = Binding {
     codec: codecs::AV2,
-    common: None,
-    install: install::<Producers>,
+    common: Some(VideoCodecCommon::AV2),
+    install: install::<Producers<Assembled>>,
     create: create::<Av2>,
-    limit: |_| None,
+    limit: None,
     configuration: None,
     syntax: &[Syntax {
         embeds_units: true,
@@ -111,7 +134,7 @@ impl AccessUnits for Vvc {
         if let Some(ph) = nal.picture_header() {
             label.push_str(&format!(" PPS={}", ph.ph_pic_parameter_set_id));
         }
-        let mut result = Outcome::new(FrameKind::Unit, false);
+        let result = Outcome::new(FrameKind::Unit, false);
         match nal.syntax() {
             VvcSyntax::Sps(sps) => label.push_str(&format!(
                 " max {}×{}",
@@ -124,7 +147,6 @@ impl AccessUnits for Vvc {
                     " SPS={} {width}×{height}",
                     pps.pps_seq_parameter_set_id
                 ));
-                result.dimensions = Some((width, height));
             }
             _ => {}
         }

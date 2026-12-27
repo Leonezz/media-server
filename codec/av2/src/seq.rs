@@ -13,7 +13,9 @@ pub use prediction::{
     Av2OpticalFlow, Av2SequenceInterConfig, Av2SequenceSccConfig,
     Av2SequenceTransformQuantEntropyConfig,
 };
-pub use tiles::{Av2ExplicitTiles, Av2SequenceTileConfig, Av2TileLayout, Av2UniformTiles};
+pub use tiles::{
+    Av2ExplicitTiles, Av2SequenceTileConfig, Av2TileGrid, Av2TileLayout, Av2UniformTiles,
+};
 
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
@@ -414,6 +416,17 @@ pub struct Av2SequenceHeader {
 }
 
 impl Av2SequenceHeader {
+    /// Number of active reference slots in §5.4.6, including the two inferred defaults.
+    pub(crate) fn reference_slots(&self) -> u8 {
+        if self.prefix.single_picture_header_flag {
+            2
+        } else {
+            self.sequence_inter_config
+                .num_ref_frames_minus_1
+                .map_or(8, |n| n + 1)
+        }
+    }
+
     fn dependencies<B: BitCursor>(
         b: &mut B,
         field: FieldSpec,

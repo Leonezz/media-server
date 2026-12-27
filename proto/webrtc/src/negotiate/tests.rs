@@ -45,6 +45,57 @@ a=rtpmap:111 opus/48000/2\r\n\
 a=fmtp:111 minptime=10;useinbandfec=1\r\n";
 
 #[test]
+fn rtsp_h266_never_becomes_a_webrtc_candidate_or_preference() {
+    use crate::errors::WebRtcProtoError;
+
+    for codec in [VideoCodecCommon::VVC, VideoCodecCommon::AV2] {
+        assert!(matches!(
+            webrtc_video_codec(codec),
+            Err(WebRtcProtoError::UnsupportedVideo(id)) if id == codec
+        ));
+    }
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let explicit = build_whip_client_offer(WhipClientOfferParams {
+        local_ufrag: "cliUfrag",
+        local_pwd: "cliPassword1234567890123",
+        cert_fingerprint: fp,
+        local_candidates: &[],
+        stream_id: "camera",
+        video_codec: Some(RtpVideoCodec::H266),
+        video_fmtp: None,
+        enable_video_rtx: false,
+        simulcast_layers: &[],
+        audio_codec: None,
+        enable_trickle: false,
+    });
+    assert!(matches!(
+        explicit,
+        Err(WebRtcProtoError::UnsupportedVideo(VideoCodecCommon::VVC))
+    ));
+    let offer = SAMPLE_OFFER.replace("96 VP8/90000", "96 H266/90000");
+    let negotiated = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhipPublish,
+        offer_sdp: &offer,
+        local_ufrag: "srvUfrag",
+        local_pwd: "srvPassword1234567890123",
+        cert_fingerprint: fp,
+        candidate_ips: &[],
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    })
+    .unwrap();
+    let track = negotiated.video.unwrap();
+    assert_eq!(
+        (track.payload_type, track.codec),
+        (102, RtpVideoCodec::H264)
+    );
+}
+
+#[test]
 fn whip_rejects_unsupported_audio_with_video_and_accepts_an_opus_alternative() {
     use crate::errors::WebRtcProtoError;
     use codec_common::audio::AudioCodecCommon;
