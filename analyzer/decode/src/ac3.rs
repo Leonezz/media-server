@@ -16,7 +16,7 @@ use analyzer_playback::{
 };
 use codec_ac3::{
     Ac3Config, Channel,
-    decode::{BlockInfo, Decoder, SpectrumInfo},
+    decode::{BlockInfo, Decoder, Eac3Decoder, Eac3Selection, SpectrumInfo},
 };
 use codec_common::audio::AudioConfig;
 use wire_codec::{InspectFocus, WireDecode};
@@ -26,38 +26,49 @@ use crate::{
     errors::AudioIssue,
 };
 
-#[derive(Default)]
 pub struct Ac3Decoder {
-    kind: Format,
-    active: Option<(Position, Decoder)>,
+    stream: Stream,
+    position: Option<Position>,
 }
 
-#[derive(Default, Clone, Copy)]
-enum Format {
-    #[default]
-    Standard,
-    Enhanced,
+enum Stream {
+    Standard(Decoder),
+    Enhanced(Eac3Decoder),
+}
+
+impl Default for Ac3Decoder {
+    fn default() -> Self {
+        Self {
+            stream: Stream::Standard(decoder()),
+            position: None,
+        }
+    }
 }
 
 impl Ac3Decoder {
     pub(super) fn enhanced() -> Self {
         Self {
-            kind: Format::Enhanced,
-            active: None,
+            stream: Stream::Enhanced(decoder().into_program(Eac3Selection::default())),
+            position: None,
         }
     }
 }
 
-impl Format {
+impl Stream {
+    fn reset(&mut self) {
+        match self {
+            Self::Standard(d) => d.reset(),
+            Self::Enhanced(d) => d.reset(),
+        }
+    }
     fn decode(
-        self,
-        decoder: &mut Decoder,
+        &mut self,
         access: &Access<'_>,
         purpose: AudioPurpose,
     ) -> Result<DecodedAudioChunk, AudioIssue> {
         match self {
-            Self::Enhanced => enhanced::decode(decoder, access, purpose),
-            Self::Standard => {
+            Self::Enhanced(decoder) => enhanced::decode(decoder, access, purpose),
+            Self::Standard(decoder) => {
                 let bytes = access.bytes()?;
                 let (frame, channels, samples, blocks) = match purpose {
                     AudioPurpose::Pcm | AudioPurpose::Verify => {
@@ -245,18 +256,20 @@ fn probe(
         title: "AC-3",
         fields,
         sources: access.origins(0..frame.frame_size() * 8)?,
-        regions: block_regions(access, blocks, cfg.acmod(), layout)?,
+        regions: block_regions(access, blocks, 0, cfg.acmod(), layout)?,
     })
 }
 
 fn block_regions(
     access: &Access<'_>,
     blocks: &[BlockInfo],
+    first_block: usize,
     acmod: u8,
     layout: &ChannelLayout,
 ) -> Result<Vec<AudioRegion>, AudioIssue> {
     let mut regions = Vec::new();
-    for (idx, block) in blocks.iter().enumerate() {
+    for (local, block) in blocks.iter().enumerate() {
+        let idx = first_block + local;
         let samples = idx * 256..(idx + 1) * 256;
         let mut block_fields = vec![
             (
@@ -347,35 +360,28 @@ impl AudioDecoder for Ac3Decoder {
         purpose: AudioPurpose,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> DecodeResult<DecodedAudioChunk> {
-        let (codec, stage, preroll) = match self.kind {
-            Format::Standard => (AC3_ID, "ac3.decode", "ac3.preroll"),
-            Format::Enhanced => (EAC3_ID, "eac3.decode", "eac3.preroll"),
+        let (codec, stage, preroll) = match self.stream {
+            Stream::Standard(_) => (AC3_ID, "ac3.decode", "ac3.preroll"),
+            Stream::Enhanced(_) => (EAC3_ID, "eac3.decode", "eac3.preroll"),
         };
-        let previous = self.active.take();
+        let previous = self.position.take();
         let record = session.frame(id).ok_or(DecodeError::FrameNotFound(id.0))?;
         let failed = |issue: AudioIssue| issue.at(record, stage);
         check(cancelled).map_err(failed)?;
         let access = Access::new(session, record, codec).map_err(failed)?;
-        let mut decoder = match previous {
-            Some((position, decoder)) if access.follows(position) => decoder,
-            _ => {
-                let mut fresh = decoder();
-                // Only the previous overlap tail crosses a syncframe boundary.
-                if let Some(prior) = access.prior(1).map_err(failed)? {
-                    self.kind
-                        .decode(&mut fresh, &prior, AudioPurpose::Pcm)
-                        .map_err(|issue| issue.at(prior.frame, preroll))?;
-                }
-                fresh
+        if !previous.is_some_and(|position| access.follows(position)) {
+            self.stream.reset();
+            // Only the previous overlap tail crosses a syncframe boundary.
+            if let Some(prior) = access.prior(1).map_err(failed)? {
+                self.stream
+                    .decode(&prior, AudioPurpose::Pcm)
+                    .map_err(|issue| issue.at(prior.frame, preroll))?;
             }
-        };
+        }
         check(cancelled).map_err(failed)?;
-        let output = self
-            .kind
-            .decode(&mut decoder, &access, purpose)
-            .map_err(failed)?;
+        let output = self.stream.decode(&access, purpose).map_err(failed)?;
         check(cancelled).map_err(failed)?;
-        self.active = Some((access.position, decoder));
+        self.position = Some(access.position);
         Ok(output)
     }
 }

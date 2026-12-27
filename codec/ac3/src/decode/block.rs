@@ -165,7 +165,7 @@ pub(super) struct Blocks {
 
 impl Blocks {
     pub(super) fn new(config: DecoderConfig, seed: u16, plan: Option<FramePlan>) -> Self {
-        let mut order: Vec<_> = coded_order(config.acmod, config.lfeon)
+        let mut order: Vec<_> = coded_order(config.acmod, config.lfeon, config.chanmap)
             .into_iter()
             .enumerate()
             .collect();
@@ -286,10 +286,10 @@ impl Blocks {
             self.undo_rematrix();
         }
 
-        for (slot, &(ch, channel)) in self.order.iter().enumerate() {
+        for (slot, &(ch, _)) in self.order.iter().enumerate() {
             let spectrum = &mut self.channels[ch];
             if decoder.drc {
-                let programme = usize::from(channel == Channel::DualMono2);
+                let programme = usize::from(self.config.acmod == 0 && ch == 1);
                 if let Some(code) = self.dynamic_range[programme] {
                     let gain = dynamic_gain(code);
                     for value in &mut spectrum.coefficients {

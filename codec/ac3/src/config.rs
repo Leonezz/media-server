@@ -20,6 +20,7 @@ pub(crate) struct DecoderConfig {
     pub bsid: u8,
     pub acmod: u8,
     pub lfeon: bool,
+    pub chanmap: Option<crate::Eac3ChannelMap>,
 }
 impl DecoderConfig {
     pub const fn channels(self) -> u8 {
@@ -158,6 +159,7 @@ impl Ac3Config {
             bsid: self.bsid,
             acmod: self.acmod,
             lfeon: self.lfeon,
+            chanmap: None,
         }
     }
 }

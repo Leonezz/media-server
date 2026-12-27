@@ -30,6 +30,29 @@ impl From<Eac3ProgramId> for u8 {
     }
 }
 
+/// Position of a syncframe in its current group. IDs on the wire are
+/// three bits and a dependent ID is meaningful only within its parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameAddress {
+    pub program: Eac3ProgramId,
+    pub dependent: Option<u8>,
+}
+
+impl FrameAddress {
+    pub(super) fn resolve(kind: Eac3StreamType, id: u8, independent_count: u8) -> Option<Self> {
+        Some(match kind {
+            Eac3StreamType::Dependent => Self {
+                program: Eac3ProgramId(independent_count.checked_sub(1)?),
+                dependent: Some(id),
+            },
+            Eac3StreamType::Independent | Eac3StreamType::Converted => Self {
+                program: Eac3ProgramId(id),
+                dependent: None,
+            },
+        })
+    }
+}
+
 /// One final speaker and its source inside a programme's synchronous group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Eac3Route {
@@ -128,10 +151,7 @@ impl<'a> Eac3Program<'a> {
         let first = &self.packet.frames()[self.start..self.start + self.count];
         for (frame, stream) in first.iter().enumerate() {
             let bsi = stream.bsi();
-            let channels = match bsi.chanmap {
-                Some(map) => map.channels().collect(),
-                None => coded_order(bsi.acmod(), bsi.lfeon),
-            };
+            let channels = coded_order(bsi.acmod(), bsi.lfeon, bsi.chanmap);
             for (coded_channel, channel) in channels.into_iter().enumerate() {
                 let route = Eac3Route {
                     channel,
