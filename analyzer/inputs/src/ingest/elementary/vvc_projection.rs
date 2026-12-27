@@ -1,15 +1,17 @@
 //! Physical Annex B indexing stays independent of the §C.6 stream selected
 //! for playback. Only OLS decisions and original SubUnitIds enter the index.
 use super::{
-    AnalyzerResult, ByteSource, IndexObserver, IndexPhase, IngestDraft, Range, SubUnitId,
-    VvcAccessUnitAssembler, VvcAnnexB, VvcConfig, VvcNalUnit, VvcOrigin, VvcOrigins, VvcParameter,
-    commit_vvc_group, find_annexb_nalu_ranges, missing_vvc_zero, unresolved,
+    AnalyzerResult, AssemblyIndex, ByteSource, FrameAssembly, FrameKind, FrameSyntax,
+    IndexObserver, IndexPhase, IngestDraft, PictureLayer, PictureOutput, Range, SnapshotVec,
+    SubUnit, SubUnitId, VvcAccessUnitAssembler, VvcAnnexB, VvcConfig, VvcLayeredReferenceTracker,
+    VvcNalUnit, VvcOrigin, VvcOrigins, VvcParameter, VvcRandomAccess, commit_vvc_group, dimensions,
+    find_annexb_nalu_ranges, missing_vvc_zero, unresolved,
 };
 use codec_vvc::{
     VvcCodecError, VvcCodecResult, VvcNaluHeader, VvcNaluType,
     access::{
-        VvcAccessUnitSplitter, VvcExtractionSource, VvcIndependentSubBitstream, VvcLayerSurvey,
-        VvcNalRewrite, VvcPhysicalAccessUnit,
+        VvcAccessUnitSplitter, VvcExtractionSource, VvcLayerSurvey, VvcLayeredAccessUnit,
+        VvcLayeredAccessUnitAssembler, VvcNalRewrite, VvcOlsSelection, VvcPhysicalAccessUnit,
     },
 };
 use wire_codec::WireDecode;
@@ -24,8 +26,6 @@ pub enum VvcProjection {
     Rewritten(VvcNalRewrite),
 }
 
-type Group = Vec<(VvcNalUnit, SubUnitId)>;
-
 pub(super) struct Projection<'a> {
     source: &'a ByteSource,
     survey: VvcLayerSurvey,
@@ -34,7 +34,7 @@ pub(super) struct Projection<'a> {
     selected: Option<Selected>,
     // Only coordinates are retained. A later CVS can select a layer that
     // first announced its parameter sets while another OLS was in use.
-    history: std::collections::BTreeMap<(VvcParameter, u8), SubUnitId>,
+    history: std::collections::BTreeMap<(VvcParameter, u8, u8), SubUnitId>,
 }
 
 impl<'a> Projection<'a> {
@@ -129,7 +129,7 @@ impl<'a> Projection<'a> {
             .map_or(group[0].1, |(_, id)| *id);
         if physical.starts_cvs() || self.selected.is_none() {
             let previous = self.selected.as_ref().map(|s| s.plan.operating_point());
-            let plan = self.survey.select(&physical, self.requested, previous);
+            let plan = self.survey.select_ols(&physical, self.requested, previous);
             let plan = if self.requested.is_some() {
                 plan.diagnose(crate::AnalyzerError::RecordingSample)?
             } else {
@@ -142,10 +142,11 @@ impl<'a> Projection<'a> {
                     }
                 }
             };
-            if self.selected.as_ref().is_some_and(|s| {
-                s.plan.layer_id() != plan.layer_id()
-                    || s.plan.operating_point() != plan.operating_point()
-            }) {
+            if self
+                .selected
+                .as_ref()
+                .is_some_and(|s| !s.plan.same_target(&plan))
+            {
                 // Layer-local POC, DPB and decoder histories never cross an
                 // OLS switch. Parameter slots are restored separately.
                 self.close_selected(draft);
@@ -160,14 +161,16 @@ impl<'a> Projection<'a> {
             if !nal.must_discard()
                 && let Some(key) = VvcParameter::key(nal)
             {
-                self.history.insert((key, nal.header().temporal_id()), *tag);
+                let h = nal.header();
+                self.history
+                    .insert((key, h.nuh_layer_id.get(), h.temporal_id()), *tag);
             }
         }
         if let Err(error) = self
             .selected
             .as_mut()
             .expect("selected OLS")
-            .push(draft, physical.into_units())
+            .push(draft, physical)
         {
             self.close_selected(draft);
             self.history.clear();
@@ -182,16 +185,12 @@ impl<'a> Projection<'a> {
         self.splitter = VvcAccessUnitSplitter::default();
     }
 
-    fn restore(
-        &self,
-        draft: &IngestDraft,
-        plan: VvcIndependentSubBitstream,
-    ) -> AnalyzerResult<Selected> {
+    fn restore(&self, draft: &IngestDraft, plan: VvcOlsSelection) -> AnalyzerResult<Selected> {
         use std::collections::BTreeMap;
-        let mut selected = Selected::new(plan);
+        let mut origins = VvcOrigins::default();
         let mut slots = BTreeMap::new();
-        for ((key, tid), &id) in &self.history {
-            if *tid > selected.plan.operating_point().highest_tid() {
+        for ((key, _, tid), &id) in &self.history {
+            if *tid > plan.operating_point().highest_tid() {
                 continue;
             }
             // §C.6 removes higher temporal sublayers first. A later removed
@@ -200,9 +199,7 @@ impl<'a> Projection<'a> {
             let data = &self.source.as_slice()[unit.byte_range.clone()];
             let header =
                 VvcNaluHeader::from_prefix(data).diagnose(crate::AnalyzerError::RecordingSample)?;
-            if header.nal_unit_type == VvcNaluType::VpsNut
-                || header.nuh_layer_id == selected.plan.layer_id()
-            {
+            if plan.includes_parameter(header) {
                 let value = slots.entry(key).or_insert(id);
                 *value = (*value).max(id);
             }
@@ -222,17 +219,9 @@ impl<'a> Projection<'a> {
             nals.push(
                 VvcNalUnit::decode_exact(bytes).diagnose(crate::AnalyzerError::RecordingSample)?,
             );
-            selected
-                .origins
-                .positions
-                .insert(key.clone(), VvcOrigin::Unit(id));
+            origins.positions.insert(key.clone(), VvcOrigin::Unit(id));
         }
-        if !nals.is_empty() {
-            selected.reader = VvcAccessUnitAssembler::try_with_parameter_sets(&nals)
-                .diagnose(crate::AnalyzerError::RecordingSample)?
-                .with_operating_point(selected.plan.operating_point());
-        }
-        Ok(selected)
+        Selected::new(plan, origins, &nals).diagnose(crate::AnalyzerError::RecordingSample)
     }
 
     fn close_selected(&mut self, draft: &mut IngestDraft) {
@@ -262,26 +251,189 @@ impl<'a> Projection<'a> {
 }
 
 struct Selected {
-    plan: VvcIndependentSubBitstream,
-    reader: VvcAccessUnitAssembler<SubUnitId>,
+    plan: VvcOlsSelection,
+    reader: Reader,
     origins: VvcOrigins,
-    pending: Option<Range<usize>>,
+}
+
+enum Reader {
+    Independent {
+        reader: Box<VvcAccessUnitAssembler<SubUnitId>>,
+        pending: Option<Range<usize>>,
+    },
+    Layered(Box<Layered>),
+}
+
+struct Layered {
+    reader: VvcLayeredAccessUnitAssembler<SubUnitId>,
+    tracker: VvcLayeredReferenceTracker,
+    // At least one retained NAL per range. The splitter bounds this queue
+    // even when a projected prefix survives several discarded pictures.
+    pending: std::collections::VecDeque<Range<usize>>,
+}
+
+impl Layered {
+    fn commit(
+        &mut self,
+        draft: &mut IngestDraft,
+        origins: &mut VvcOrigins,
+        au: VvcLayeredAccessUnit<SubUnitId>,
+    ) -> VvcCodecResult<()> {
+        let invalid = || VvcCodecError::InvalidPicture {
+            reason: "VVC picture does not match physical OLS sources",
+        };
+        let start = self.pending.front().ok_or_else(invalid)?.start;
+        let last = au.units().last().ok_or_else(invalid)?.1.0 as usize;
+        let end = loop {
+            let group = self.pending.pop_front().ok_or_else(invalid)?;
+            if group.contains(&last) {
+                break group.end;
+            }
+            if group.start > last {
+                return Err(invalid());
+            }
+        };
+        if origins
+            .position
+            .as_ref()
+            .is_some_and(|previous| !au.follows(previous))
+        {
+            return Err(invalid());
+        }
+        // APS updates after a PU's first VCL may be used by later PUs in
+        // this AU. Take each snapshot before processing that PU's suffix.
+        let mut snapshots = Vec::with_capacity(au.pictures().len());
+        for pu in au.pictures() {
+            let i = pu
+                .units()
+                .iter()
+                .position(|(n, _)| n.header().nal_unit_type.is_vcl())
+                .ok_or_else(invalid)?;
+            let (prefix, rest) = pu.units().split_at(i);
+            origins.observe(prefix, |i| prefix[i].1);
+            snapshots.push(origins.selected(pu.config()).ok_or_else(invalid)?);
+            origins.observe(rest, |i| rest[i].1);
+        }
+        let index = &mut draft.container_configs.video_assembly;
+        let frames = index
+            .attach_vvc_layered(&draft.sub_units, start..end, &au)
+            .ok_or_else(invalid)?;
+        let mut size = None;
+        for ((i, pu), snapshot) in frames.clone().zip(au.pictures()).zip(snapshots) {
+            let frame = &mut index.frames[i];
+            let FrameSyntax::Vvc { parameters, .. } = &mut frame.syntax else {
+                unreachable!()
+            };
+            *parameters = Some(snapshot);
+            draft.frames[frame.record.0 as usize].kind =
+                if pu.is_independent_layer() && pu.random_access() == VvcRandomAccess::Idr {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                };
+            if pu.is_output_layer() {
+                size = frame.display_size;
+            }
+        }
+        origins.position = Some(au.position());
+        index.bind_vvc_layered_output(&mut self.tracker, frames, &au);
+        dimensions(draft, size);
+        Ok(())
+    }
+}
+
+impl AssemblyIndex {
+    // Validate the entire physical AU before appending any of its pictures.
+    // The common group retains skipped NALs for lossless export, whereas
+    // each coded interval is specific to exactly one layer.
+    fn attach_vvc_layered(
+        &mut self,
+        units: &SnapshotVec<SubUnit>,
+        group: Range<usize>,
+        au: &VvcLayeredAccessUnit<SubUnitId>,
+    ) -> Option<Range<usize>> {
+        let discarded = self.validate_vvc_group(units, &group, au.units(), |i| au.units()[i].1)?;
+        let mut previous = self.frames.last().map(|f| f.record);
+        let mut pictures = Vec::with_capacity(au.pictures().len());
+        for pu in au.pictures() {
+            let (record, coded) = Self::vvc_picture_bounds(units, pu.units(), |i| pu.units()[i].1)?;
+            // References are keyed by the physical VCL record. A grouped
+            // Annex B picture must own a distinct record in decoding order.
+            if previous.replace(record).is_some_and(|id| id >= record) {
+                return None;
+            }
+            let ph = pu.picture_header();
+            pictures.push(FrameAssembly {
+                record,
+                group: group.clone(),
+                coded,
+                display_size: Some((pu.config().width(), pu.config().height())),
+                reconstruction_supported: false,
+                syntax: FrameSyntax::Vvc {
+                    access: pu.random_access(),
+                    operating_point: au.operating_point(),
+                    layer: PictureLayer {
+                        temporal: pu.temporal_id(),
+                        spatial: pu.layer_id().get(),
+                    },
+                    poc_lsb: ph.ph_pic_order_cnt_lsb,
+                    poc: None,
+                    output_flag: ph.ph_pic_output_flag,
+                    output: if !pu.is_output_layer() || ph.ph_pic_output_flag == Some(false) {
+                        PictureOutput::Hidden
+                    } else {
+                        PictureOutput::Unknown
+                    },
+                    parameters: None,
+                    declaration: None,
+                },
+            });
+        }
+        let start = self.frames.len();
+        self.vvc_discarded.extend(discarded);
+        for frame in pictures {
+            self.frames.push(frame);
+        }
+        Some(start..self.frames.len())
+    }
 }
 
 impl Selected {
-    fn new(plan: VvcIndependentSubBitstream) -> Self {
-        Self {
-            reader: VvcAccessUnitAssembler::default().with_operating_point(plan.operating_point()),
+    fn new(
+        plan: VvcOlsSelection,
+        origins: VvcOrigins,
+        sets: &[VvcNalUnit],
+    ) -> VvcCodecResult<Self> {
+        let reader = match &plan {
+            VvcOlsSelection::Independent(p) => Reader::Independent {
+                reader: Box::new(
+                    VvcAccessUnitAssembler::try_with_parameter_sets(sets)?
+                        .with_operating_point(p.operating_point()),
+                ),
+                pending: None,
+            },
+            VvcOlsSelection::Layered(p) => Reader::Layered(Box::new(Layered {
+                reader: VvcLayeredAccessUnitAssembler::try_with_parameter_sets(p.clone(), sets)?,
+                tracker: VvcLayeredReferenceTracker::default(),
+                pending: Default::default(),
+            })),
+        };
+        Ok(Self {
             plan,
-            origins: VvcOrigins::default(),
-            pending: None,
-        }
+            reader,
+            origins,
+        })
     }
 
-    fn push(&mut self, draft: &mut IngestDraft, group: Group) -> VvcCodecResult<()> {
+    fn push(
+        &mut self,
+        draft: &mut IngestDraft,
+        physical: VvcPhysicalAccessUnit<SubUnitId>,
+    ) -> VvcCodecResult<()> {
+        let group = physical.units();
         let start = group[0].1.0 as usize;
         let end = group[group.len() - 1].1.0 as usize + 1;
-        let units = self.plan.extract_au(group)?;
+        let units = self.plan.extract_au(physical)?;
         let mut kept = units
             .iter()
             .map(|(_, source)| *source.original())
@@ -306,6 +458,11 @@ impl Selected {
                 draft.packets[frame.index].summary.clone_from(&unit.label);
             }
         }
+        if !units.is_empty()
+            && let Reader::Layered(layered) = &mut self.reader
+        {
+            layered.pending.push_back(start..end);
+        }
         for (nal, source) in units {
             let id = *source.original();
             if matches!(source, VvcExtractionSource::Rewritten(_)) {
@@ -315,30 +472,106 @@ impl Selected {
                     .vvc_projection
                     .insert(id, VvcProjection::Rewritten(self.plan.rewrite()));
             }
-            if let Some(au) = self.reader.finish_before(&nal)? {
-                let previous = self.pending.take().expect("projected AU origin");
-                commit_vvc_group(draft, au, previous, &mut self.origins);
-            }
-            // A source AU can lose all pictures and still contribute PPS,
-            // APS or end markers. Only the selected assembler may commit.
-            self.pending.get_or_insert(start..end).end = end;
-            if self.reader.push(nal, id)?.is_some() {
-                return Err(VvcCodecError::InvalidPicture {
-                    reason: "unexpected projected AU boundary",
-                });
+            match &mut self.reader {
+                Reader::Independent { reader, pending } => {
+                    if let Some(au) = reader.finish_before(&nal)? {
+                        let previous = pending.take().expect("projected AU origin");
+                        commit_vvc_group(draft, au, previous, &mut self.origins);
+                    }
+                    // A projected AU may keep its PPS, APS or end markers
+                    // even when it loses every coded picture.
+                    pending.get_or_insert(start..end).end = end;
+                    if reader.push(nal, id)?.is_some() {
+                        return Err(VvcCodecError::InvalidPicture {
+                            reason: "unexpected projected AU boundary",
+                        });
+                    }
+                }
+                Reader::Layered(layered) => {
+                    if let Some(au) = layered.reader.push(nal, id)? {
+                        layered.commit(draft, &mut self.origins, au)?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
     fn finish(&mut self, draft: &mut IngestDraft) {
-        let Some(group) = self.pending.take() else {
-            return;
-        };
-        match self.reader.finish() {
-            Ok(Some(au)) => commit_vvc_group(draft, au, group, &mut self.origins),
-            Ok(None) => (),
-            Err(error) => unresolved(draft, SubUnitId((group.end - 1) as u32), &error),
+        match &mut self.reader {
+            Reader::Independent { reader, pending } => {
+                let Some(group) = pending.take() else {
+                    return;
+                };
+                match reader.finish() {
+                    Ok(Some(au)) => commit_vvc_group(draft, au, group, &mut self.origins),
+                    Ok(None) => (),
+                    Err(error) => unresolved(draft, SubUnitId((group.end - 1) as u32), &error),
+                }
+            }
+            Reader::Layered(layered) => {
+                let Some(last) = layered
+                    .pending
+                    .back()
+                    .map(|g| SubUnitId((g.end - 1) as u32))
+                else {
+                    return;
+                };
+                let result = layered.reader.finish().and_then(|au| {
+                    if let Some(au) = au {
+                        layered.commit(draft, &mut self.origins, au)?;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    unresolved(draft, last, &error);
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FrameId, codecs, targets};
+    use tokio_util::bytes::Bytes;
+
+    #[test]
+    fn shared_vcl_record_cannot_overwrite_a_layered_reference_binding() {
+        const DATA: &[u8] = include_bytes!("../../../../../codec/vvc/tests/vtm-ilrp.vvc");
+        let source = ByteSource::from_bytes("ilrp.vvc", Bytes::from_static(DATA));
+        let mut input = super::super::Stream::new(&source, codecs::VVC, "VVC", targets::ANNEX_B);
+        let mut survey = VvcLayerSurvey::default();
+        let mut splitter = VvcAccessUnitSplitter::default();
+        // The first AU holds one base VCL (6) and one dependent VCL (11).
+        for (i, (packet, payload)) in find_annexb_nalu_ranges(DATA).take(13).enumerate() {
+            input.record(packet, payload.clone(), &mut ()).unwrap();
+            let nal = VvcNalUnit::decode_exact(&DATA[payload]).unwrap();
+            survey.observe(nal.header());
+            assert!(splitter.push(nal, SubUnitId(i as u32)).unwrap().is_none());
+        }
+        let physical = splitter.finish().unwrap().unwrap();
+        let VvcOlsSelection::Layered(plan) = survey.select_ols(&physical, None, None).unwrap()
+        else {
+            panic!()
+        };
+        let projected = plan.extract_au(physical).unwrap();
+        let mut assembler = VvcLayeredAccessUnitAssembler::try_new(plan).unwrap();
+        for (nal, tag) in projected {
+            assert!(assembler.push(nal, *tag.original()).unwrap().is_none());
+        }
+        let au = assembler.finish().unwrap().unwrap();
+        let units = &mut input.draft.sub_units;
+        let mut index = AssemblyIndex::default();
+        for invalid in [FrameId(5), FrameId(6)] {
+            units[11].frame_id = invalid;
+            assert!(index.attach_vvc_layered(units, 0..13, &au).is_none());
+            assert!(index.frames().is_empty());
+        }
+        units[11].frame_id = FrameId(11);
+        assert_eq!(index.attach_vvc_layered(units, 0..13, &au), Some(0..2));
+        assert_eq!(index.frames()[0].record, FrameId(6));
+        assert_eq!(index.frames()[1].record, FrameId(11));
     }
 }

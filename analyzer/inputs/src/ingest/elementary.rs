@@ -25,6 +25,7 @@ mod vvc_projection;
 pub use vvc_projection::VvcProjection;
 
 use super::IngestDraft;
+pub(crate) use crate::index::references::VvcLayeredReferenceTracker;
 pub use crate::index::references::VvcResampledReference;
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind,
@@ -318,57 +319,9 @@ impl AssemblyIndex {
         au: &VvcAccessUnit<T>,
         origin: impl Fn(usize) -> SubUnitId,
     ) -> Option<()> {
-        if group.is_empty()
-            || group.end > units.len()
-            || self
-                .frames
-                .last()
-                .is_some_and(|f| f.group.end > group.start)
-        {
-            return None;
-        }
-        let mut expected = au
-            .units()
-            .iter()
-            .enumerate()
-            .map(|(i, (nal, _))| (origin(i), nal.header().nal_unit_type))
-            .peekable();
-        let mut discarded = Vec::new();
-        let mut record = None;
-        let mut header = None;
-        let mut end = None;
-        for (index, unit) in group.clone().zip(units.range(group.clone())) {
-            let SubUnitKind::Tagged {
-                schema: crate::units::VVC_NALU,
-                code,
-            } = unit.kind
-            else {
-                return None;
-            };
-            let ty = VvcNaluType::try_from(code).ok()?;
-            // Only the assembler's source tags can disambiguate a discarded
-            // NAL whose type code alone looks like a real PH or slice.
-            let Some((_, actual)) = expected.next_if(|(id, _)| *id == unit.id) else {
-                if (ty.is_vcl() || ty == VvcNaluType::PhNut)
-                    && self.vvc_projection(unit.id) != VvcProjection::Excluded
-                {
-                    discarded.push(unit.id);
-                }
-                continue;
-            };
-            if actual != ty {
-                return None;
-            }
-            if ty.is_vcl() || ty == VvcNaluType::PhNut {
-                header.get_or_insert(index);
-                if ty.is_vcl() {
-                    record.get_or_insert(unit.frame_id);
-                    end = Some(index + 1);
-                }
-            }
-        }
-        let record = record?;
-        if expected.next().is_some() || self.frames.last().is_some_and(|f| f.record > record) {
+        let discarded = self.validate_vvc_group(units, &group, au.units(), &origin)?;
+        let (record, coded) = Self::vvc_picture_bounds(units, au.units(), origin)?;
+        if self.frames.last().is_some_and(|f| f.record > record) {
             return None;
         }
         self.vvc_discarded.extend(discarded);
@@ -376,7 +329,7 @@ impl AssemblyIndex {
         self.frames.push(FrameAssembly {
             record,
             group,
-            coded: header?..end?,
+            coded,
             display_size: Some((au.config().width(), au.config().height())),
             // Resolved together with the picture's reference history below.
             reconstruction_supported: false,
@@ -402,6 +355,76 @@ impl AssemblyIndex {
         Some(())
     }
 
+    fn validate_vvc_group<T>(
+        &self,
+        units: &SnapshotVec<SubUnit>,
+        group: &Range<usize>,
+        nals: &[(VvcNalUnit, T)],
+        origin: impl Fn(usize) -> SubUnitId,
+    ) -> Option<Vec<SubUnitId>> {
+        if group.is_empty()
+            || group.end > units.len()
+            || self
+                .frames
+                .last()
+                .is_some_and(|f| f.group.end > group.start)
+        {
+            return None;
+        }
+        let mut expected = nals
+            .iter()
+            .enumerate()
+            .map(|(i, (nal, _))| (origin(i), nal.header().nal_unit_type))
+            .peekable();
+        let mut discarded = Vec::new();
+        for unit in units.range(group.clone()) {
+            let SubUnitKind::Tagged {
+                schema: crate::units::VVC_NALU,
+                code,
+            } = unit.kind
+            else {
+                return None;
+            };
+            let ty = VvcNaluType::try_from(code).ok()?;
+            // Only the assembler's source tags can disambiguate a discarded
+            // NAL whose type code alone looks like a real PH or slice.
+            let Some((_, actual)) = expected.next_if(|(id, _)| *id == unit.id) else {
+                if (ty.is_vcl() || ty == VvcNaluType::PhNut)
+                    && self.vvc_projection(unit.id) != VvcProjection::Excluded
+                {
+                    discarded.push(unit.id);
+                }
+                continue;
+            };
+            if actual != ty {
+                return None;
+            }
+        }
+        expected.next().is_none().then_some(discarded)
+    }
+
+    fn vvc_picture_bounds<T>(
+        units: &SnapshotVec<SubUnit>,
+        nals: &[(VvcNalUnit, T)],
+        origin: impl Fn(usize) -> SubUnitId,
+    ) -> Option<(FrameId, Range<usize>)> {
+        let mut record = None;
+        let mut header = None;
+        let mut end = None;
+        for (i, (nal, _)) in nals.iter().enumerate() {
+            let ty = nal.header().nal_unit_type;
+            if ty.is_vcl() || ty == VvcNaluType::PhNut {
+                let index = origin(i).0 as usize;
+                header.get_or_insert(index);
+                if ty.is_vcl() {
+                    record.get_or_insert(units.get(index)?.frame_id);
+                    end = Some(index + 1);
+                }
+            }
+        }
+        Some((record?, header?..end?))
+    }
+
     /// Call immediately after attaching a VVC AU. The transport owns the
     /// mapping from each assembler input index to its physical NAL and the
     /// lifetime of the parameter origins for this track and discontinuity.
@@ -420,8 +443,6 @@ impl AssemblyIndex {
                 FrameSyntax::Vvc {
                     parameters,
                     declaration,
-                    poc,
-                    output,
                     ..
                 },
             ..
@@ -492,6 +513,42 @@ impl AssemblyIndex {
             return;
         };
         *reconstruction_supported = start.is_some() && batch.output != VvcPictureOutput::Hidden;
+        self.apply_vvc_output(self.frames.len() - 1, batch);
+    }
+
+    /// Publish only after attaching every projected PU and its physical
+    /// parameter origins. Multi-layer reconstruction is not available.
+    pub(crate) fn bind_vvc_layered_output(
+        &mut self,
+        tracker: &mut VvcLayeredReferenceTracker,
+        frames: Range<usize>,
+        au: &codec_vvc::access::VvcLayeredAccessUnit<SubUnitId>,
+    ) {
+        let ids = self
+            .frames
+            .range(frames.clone())
+            .map(|frame| VvcPictureId {
+                frame: frame.record,
+                unit: SubUnitId(frame.coded.start as u32),
+            })
+            .collect::<Vec<_>>();
+        let Some(batches) = tracker.observe(&mut self.vvc_references, au, &ids) else {
+            return;
+        };
+        for (index, result) in frames.zip(batches) {
+            self.apply_vvc_output(index, result.batch);
+        }
+    }
+
+    fn apply_vvc_output(
+        &mut self,
+        index: usize,
+        batch: codec_vvc::output::VvcOutputBatch<VvcPictureId>,
+    ) {
+        let frame = &mut self.frames[index];
+        let FrameSyntax::Vvc { poc, output, .. } = &mut frame.syntax else {
+            unreachable!("attached VVC picture")
+        };
         *poc = Some(batch.poc);
         *output = match batch.output {
             VvcPictureOutput::Immediate => PictureOutput::Immediate,
@@ -500,7 +557,7 @@ impl AssemblyIndex {
         };
         if !batch.before.is_empty() || !batch.after.is_empty() {
             self.implicit.insert(
-                id.unit,
+                SubUnitId(frame.coded.start as u32),
                 ImplicitOutputs {
                     before: batch.before.into_iter().map(|p| p.unit).collect(),
                     after: batch.after.into_iter().map(|p| p.unit).collect(),

@@ -374,6 +374,7 @@ mod tests {
                 match &mut entry.target {
                     ReferenceTarget::LongTermLsb(_) => {}
                     ReferenceTarget::ShortTerm(x) | ReferenceTarget::LongTerm(x) => *x += shift,
+                    ReferenceTarget::InterLayer { .. } => panic!("unexpected HEVC layer"),
                 }
             }
             if shift == 1 {

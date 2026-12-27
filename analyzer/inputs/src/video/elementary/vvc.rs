@@ -4,12 +4,12 @@ use super::{IndexedUnit, SubUnit, SubUnitId, SubUnitKind, Trace, codecs, t, trac
 use crate::{
     AnalysisSession, MediaFrame,
     ingest::{
-        elementary::{VvcProjection, VvcRestartParameter, assemblies},
+        elementary::{FrameSyntax, VvcProjection, VvcRestartParameter, assemblies},
         mpegts::vvc_source,
     },
 };
 use codec_vvc::{
-    VvcAccessUnitAssembler, VvcConfig, VvcNalUnit, VvcNaluType, VvcSyntax,
+    VvcAccessUnitAssembler, VvcConfig, VvcLayerId, VvcNalUnit, VvcNaluType, VvcSyntax,
     access::{VvcInspectedNal, VvcInspectedSyntax, VvcNalContext, VvcPictureHeader},
     annexb::VvcInspectedAnnexB,
 };
@@ -54,7 +54,17 @@ impl Picture {
             // parameter history. Do not bind the projected layer's PPS to it.
             return Ok(None);
         }
-        let Some(picture) = index.for_unit(unit.id).next() else {
+        // All PUs in an OLS share one physical AU, but only one owns a
+        // particular slice or PH. A preceding PPS must be an actual source.
+        let Some(picture) = index.for_unit(unit.id).find(|candidate| {
+            if nal_type(unit) == Some(VvcNaluType::PpsNut) {
+                index
+                    .vvc_active_parameters(candidate)
+                    .any(|source| matches!(source,VvcRestartParameter::Unit(id) if id == unit.id))
+            } else {
+                candidate.coded.contains(&(unit.id.0 as usize))
+            }
+        }) else {
             return Ok(None);
         };
         let mut sources = index.vvc_active_parameters(picture).peekable();
@@ -113,7 +123,12 @@ impl Picture {
                 .ok_or_else(invalid)?;
             nals.push(nal);
         }
-        let config = VvcConfig::try_from_active_parameter_sets(&nals).map_err(|e| e.to_string())?;
+        let FrameSyntax::Vvc { layer, .. } = &picture.syntax else {
+            return Err(invalid());
+        };
+        let id = VvcLayerId::try_from(layer.spatial).map_err(|e| e.to_string())?;
+        let config = VvcConfig::try_from_active_parameter_sets_in_layer(&nals, id)
+            .map_err(|e| e.to_string())?;
         let header = if for_slice && picture.coded.start < first_vcl.0 as usize {
             let bytes = read(
                 SubUnitId(picture.coded.start as u32),

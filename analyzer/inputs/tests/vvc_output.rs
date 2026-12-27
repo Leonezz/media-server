@@ -26,6 +26,9 @@ mod refresh;
 #[path = "../../../codec/vvc/tests/support/subpictures.rs"]
 mod subpictures;
 
+#[path = "vvc_output/layered.rs"]
+mod layered;
+
 const VVENC: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc");
 const POC: [i32; 12] = [7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10];
 

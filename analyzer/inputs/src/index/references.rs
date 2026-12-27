@@ -17,9 +17,14 @@ use codec_hevc::{
     picture as hevc,
 };
 use codec_vvc::{
-    VvcAccessUnit, VvcApsType, VvcNaluType, VvcSyntax,
-    access::{VvcReferenceScale, VvcSliceType},
-    output::{VvcOutputBatch, VvcOutputOrder, VvcReferenceTarget},
+    VvcAccessUnit, VvcApsType, VvcAssemblyPosition, VvcConfig, VvcNalUnit, VvcNaluType, VvcSyntax,
+    access::{
+        VvcLayeredAccessUnit, VvcPictureHeader, VvcReferenceScale, VvcSliceHeader, VvcSliceType,
+    },
+    output::{
+        VvcLayeredOutputOrder, VvcOutputBatch, VvcOutputOrder, VvcPictureOutputBatch,
+        VvcReferenceTarget,
+    },
 };
 use imbl::HashMap;
 use std::sync::Arc;
@@ -221,7 +226,7 @@ impl ReferenceIndex {
 
 /// A separate picture header can precede the record containing the first
 /// VCL. Presentation uses that first coded unit, reference queries the record.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VvcPictureId {
     pub frame: FrameId,
     pub unit: SubUnitId,
@@ -348,28 +353,145 @@ impl VvcReferenceTracker {
             }
         };
         self.advance_restart(au, id.frame, &batch, has_parameters);
-        let marking = if batch.reset {
-            DpbMarking::RandomAccessReset
-        } else {
-            DpbMarking::ReferenceSet
-        };
-        let dpb = DpbTransition::capture(
+        let dpb = vvc_transition(
             &mut self.previous,
-            marking,
-            self.order.retained_references().map(|(id, long)| DpbEntry {
-                frame: id.frame,
-                slot: if long {
-                    DpbSlot::LongTerm
-                } else {
-                    DpbSlot::ShortTerm
-                },
-            }),
+            batch.reset,
+            self.order.retained_references(),
         );
-        let (rps, slices) = vvc_slices(au, &batch, origin, index);
-        let ph = &au.picture_header().prefix;
+        index.publish(
+            id.frame,
+            VvcPicture {
+                units: au.units(),
+                slices: au.slices(),
+                ph: au.picture_header(),
+                config: au.config(),
+                temporal_id: au.temporal_id(),
+            },
+            &batch,
+            dpb,
+            self.decode_start,
+            origin,
+        );
+        Some(batch)
+    }
+}
+
+/// Tracks one projected multi-layer OLS across complete, consecutive AUs.
+/// The reconstruction backend accepts only single-layer access units.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VvcLayeredReferenceTracker {
+    order: VvcLayeredOutputOrder<VvcPictureId>,
+    position: Option<VvcAssemblyPosition>,
+    previous: Arc<[DpbEntry]>,
+}
+
+impl VvcLayeredReferenceTracker {
+    pub(crate) fn observe(
+        &mut self,
+        index: &mut VvcReferenceIndex,
+        au: &VvcLayeredAccessUnit<SubUnitId>,
+        ids: &[VvcPictureId],
+    ) -> Option<Vec<VvcPictureOutputBatch<VvcPictureId>>> {
+        if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
+            *self = Self::default();
+        }
+        let batches = match self.order.observe_au(au, ids) {
+            Ok(batches) => batches,
+            Err(error) => {
+                *self = Self::default();
+                // The failure belongs to the complete AU. Share its typed
+                // cause without attributing it to any particular layer.
+                let context = yams_diagnostics::frame!(
+                    "references.vvc_access_unit",
+                    first_frame_id = ids.first()?.frame.0,
+                    last_frame_id = ids.last()?.frame.0
+                )
+                .with_reason(error.diagnostic_or("analyzer.references"));
+                let failure = ReferenceError::Failed {
+                    summary: "Missing or inconsistent VVC access unit references",
+                    source: Arc::new(yams_diagnostics::ContextError::with_frame(error, context)),
+                };
+                for id in ids {
+                    index.lists.insert(id.frame, Err(failure.clone()));
+                }
+                return None;
+            }
+        };
+        self.position = Some(au.position());
+        for (i, (pu, result)) in au.pictures().zip(&batches).enumerate() {
+            // A CLVSS of just one layer retains the remaining layers' DPB.
+            // Only the first PU of the CVSS resets the complete OLS.
+            let dpb = vvc_transition(
+                &mut self.previous,
+                au.starts_cvs() && i == 0,
+                result.retained_references.iter().copied(),
+            );
+            index.publish(
+                result.id.frame,
+                VvcPicture {
+                    units: pu.units(),
+                    slices: pu.slices(),
+                    ph: pu.picture_header(),
+                    config: pu.config(),
+                    temporal_id: pu.temporal_id(),
+                },
+                &result.batch,
+                dpb,
+                None,
+                |i| pu.units()[i].1,
+            );
+        }
+        Some(batches)
+    }
+}
+
+fn vvc_transition(
+    previous: &mut Arc<[DpbEntry]>,
+    reset: bool,
+    references: impl Iterator<Item = (VvcPictureId, bool)>,
+) -> DpbTransition {
+    let marking = if reset {
+        DpbMarking::RandomAccessReset
+    } else {
+        DpbMarking::ReferenceSet
+    };
+    DpbTransition::capture(
+        previous,
+        marking,
+        references.map(|(id, long)| DpbEntry {
+            frame: id.frame,
+            slot: if long {
+                DpbSlot::LongTerm
+            } else {
+                DpbSlot::ShortTerm
+            },
+        }),
+    )
+}
+
+struct VvcPicture<'a, S> {
+    units: &'a [(VvcNalUnit, S)],
+    slices: &'a [VvcSliceHeader],
+    ph: &'a VvcPictureHeader,
+    config: &'a VvcConfig,
+    temporal_id: u8,
+}
+
+impl VvcReferenceIndex {
+    fn publish<S>(
+        &mut self,
+        frame: FrameId,
+        pu: VvcPicture<'_, S>,
+        batch: &VvcOutputBatch<VvcPictureId>,
+        dpb: DpbTransition,
+        decode_start: Option<FrameId>,
+        origin: impl Fn(usize) -> SubUnitId,
+    ) {
+        let (rps, slices) = vvc_slices(&pu, batch, origin, self);
+        let ph = &pu.ph.prefix;
         let picture = PictureReferences {
-            color: au
-                .config()
+            color: pu
+                .config
                 .sequence()
                 .vui
                 .as_ref()
@@ -378,8 +500,8 @@ impl VvcReferenceTracker {
             poc: i64::from(batch.poc),
             details: PictureDetails::ReferenceSet {
                 pps_id: ph.ph_pic_parameter_set_id,
-                decode_start: self.decode_start,
-                temporal_id: au.temporal_id(),
+                decode_start,
+                temporal_id: pu.temporal_id,
                 skipped_rasl: batch.skipped_rasl,
                 rps,
             },
@@ -387,27 +509,26 @@ impl VvcReferenceTracker {
             dpb,
             slices,
         };
-        index.lists.insert(id.frame, Ok(picture));
-        Some(batch)
+        self.lists.insert(frame, Ok(picture));
     }
 }
 
 fn vvc_slices<S>(
-    au: &VvcAccessUnit<S>,
+    pu: &VvcPicture<'_, S>,
     batch: &VvcOutputBatch<VvcPictureId>,
     origin: impl Fn(usize) -> SubUnitId,
     index: &mut VvcReferenceIndex,
 ) -> (Vec<ReferenceSetEntry>, Vec<SliceReferences>) {
     let mut targets = std::collections::HashMap::new();
     let mut rps = Vec::<ReferenceSetEntry>::new();
-    let coded = au
-        .units()
+    let coded = pu
+        .units
         .iter()
         .enumerate()
         .filter(|(_, (nal, _))| nal.header().nal_unit_type.is_vcl())
         .map(|(i, _)| origin(i));
-    let mut slices = Vec::with_capacity(au.slices().len());
-    for ((slice, refs), sub_unit_id) in au.slices().iter().zip(&batch.references).zip(coded) {
+    let mut slices = Vec::with_capacity(pu.slices.len());
+    for ((slice, refs), sub_unit_id) in pu.slices.iter().zip(&batch.references).zip(coded) {
         let mut lists = [Vec::new(), Vec::new()];
         let mut resampling = Vec::new();
         for (list_id, (list, bindings)) in lists.iter_mut().zip(&refs.lists).enumerate() {
@@ -443,6 +564,12 @@ fn vvc_slices<S>(
                         VvcReferenceTarget::ShortTerm(p) => ReferenceTarget::ShortTerm(p.into()),
                         VvcReferenceTarget::LongTerm(p) => ReferenceTarget::LongTerm(p.into()),
                         VvcReferenceTarget::LongTermLsb(p) => ReferenceTarget::LongTermLsb(p),
+                        VvcReferenceTarget::InterLayer { layer_id, poc } => {
+                            ReferenceTarget::InterLayer {
+                                layer_id: layer_id.get(),
+                                poc: poc.into(),
+                            }
+                        }
                     };
                     rps.push(ReferenceSetEntry {
                         target,

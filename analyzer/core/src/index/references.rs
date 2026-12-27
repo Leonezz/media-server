@@ -17,6 +17,11 @@ pub enum ReferenceTarget {
     ShortTerm(i64),
     LongTerm(i64),
     LongTermLsb(u16),
+    /// A picture from a direct reference layer in this access unit.
+    InterLayer {
+        layer_id: u8,
+        poc: i64,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PictureReferences {
@@ -155,6 +160,7 @@ impl PictureReferences {
                     ShortTerm(poc) => format!("ST POC {poc}"),
                     LongTerm(poc) => format!("LT POC {poc}"),
                     LongTermLsb(lsb) => format!("LT LSB {lsb}"),
+                    InterLayer { layer_id, poc } => format!("ILRP layer {layer_id} POC {poc}"),
                 };
                 let id = reference
                     .frame_id

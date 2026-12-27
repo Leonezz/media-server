@@ -7,6 +7,9 @@ use analyzer_inputs::{
 };
 
 const BOTH: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ols.vvc");
+const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
+const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
+const SPATIAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-spatial.vvc");
 const TEMPORAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vvenc-b.vvc");
 
 fn selected(text: &str) -> InputOptions {
@@ -212,4 +215,146 @@ fn a_malformed_following_picture_does_not_erase_an_already_delimited_physical_au
     assert_eq!(index.frames().len(), 1);
     assert_eq!(index.frames()[0].record, FrameId(7));
     assert!(s.sub_units[16].label.contains("assembly:"));
+}
+
+#[test]
+fn vtm_grouped_ols_binds_each_picture_to_its_own_vcl_and_active_sets() {
+    use analyzer_inputs::{ExportRange, export_sample_bytes};
+    for data in [GROUPED, ILRP] {
+        let s = InputOptions::default()
+            .open_source(source(data), formats::VVC_ANNEX_B)
+            .unwrap();
+        let index = assemblies(&s).unwrap();
+        assert_eq!(s.sub_units.len(), 23);
+        assert_eq!(index.frames().len(), 6);
+        assert_eq!(index.requested_vvc_operating_point(), None);
+        let caps = s.track_capabilities(TrackId(0)).unwrap();
+        assert!(caps.indexed && caps.syntax_inspectable && !caps.preview_compatible);
+        for (i, picture) in index.frames().iter().enumerate() {
+            let layer = i % 2;
+            let record = [6, 11, 14, 16, 19, 21][i];
+            let group = [0..13, 13..18, 18..23][i / 2].clone();
+            assert_eq!(picture.record, FrameId(record));
+            assert_eq!(picture.group, group);
+            assert_eq!(picture.coded, record as usize..record as usize + 1);
+            assert!(!picture.reconstruction_supported);
+            assert_eq!(index.for_unit(SubUnitId(record)).count(), 2);
+            let FrameSyntax::Vvc {
+                operating_point,
+                layer: actual,
+                poc,
+                ..
+            } = picture.syntax
+            else {
+                panic!()
+            };
+            assert_eq!(operating_point, VvcOperatingPoint::try_new(1, 0).unwrap());
+            assert_eq!(actual.spatial as usize, layer);
+            assert_eq!(poc, Some((i / 2) as i32));
+            let sources = origins(index.vvc_active_parameters(picture));
+            assert_eq!(
+                sources,
+                if layer == 0 {
+                    vec![2, 3, 4, 5]
+                } else {
+                    vec![2, 5, 8, 9, 10]
+                }
+            );
+            let inspected = view(&s, EntityAnchor::SubUnit(SubUnitId(record)));
+            assert_eq!(
+                inspected
+                    .tree
+                    .find_by_path("ph_pic_parameter_set_id")
+                    .unwrap()
+                    .value,
+                SyntaxValue::UInt(layer as u64)
+            );
+            assert_eq!(
+                inspected
+                    .tree
+                    .find_by_path("ph_pic_order_cnt_lsb")
+                    .unwrap()
+                    .value,
+                SyntaxValue::UInt((i / 2) as u64)
+            );
+        }
+        let range = ExportRange {
+            start_frame: 0,
+            end_frame: 22,
+            snap_to_gop_idr: false,
+        };
+        assert_eq!(export_sample_bytes(&s, range).unwrap().as_ref(), data);
+    }
+}
+
+#[test]
+fn vtm_ilrp_wire_keeps_physical_layer_and_raw_ebsp_location() {
+    use wire_codec::{BitHit, BitPos};
+    let s = selected("1:0")
+        .open_source(source(ILRP), formats::VVC_ANNEX_B)
+        .unwrap();
+    let enhanced = view(&s, EntityAnchor::SubUnit(SubUnitId(11)));
+    assert_eq!(enhanced.raw_bytes.as_ref(), &ILRP[451..504]);
+    let index = enhanced
+        .tree
+        .find_by_path("ref_pic_lists[0].ref_pic_list_struct.reference[0].ilrp_idx")
+        .unwrap();
+    assert_eq!(index.value, SyntaxValue::UInt(0));
+    assert_eq!(index.span.start, BitPos::new(6, 2));
+    assert_eq!(
+        enhanced.tree.node_at_bit(index.span.start),
+        BitHit::Node(index.id)
+    );
+    let base = view(&s, EntityAnchor::SubUnit(SubUnitId(6)));
+    assert!(base.tree.find_by_path("ilrp_idx").is_none());
+    for id in [4, 9] {
+        let pps = view(&s, EntityAnchor::SubUnit(SubUnitId(id)));
+        assert!(pps.tree.find_by_path("pps_rpl1_idx_present_flag").is_some());
+    }
+    let single = selected("0:0")
+        .open_source(source(ILRP), formats::VVC_ANNEX_B)
+        .unwrap();
+    assert_eq!(assemblies(&single).unwrap().frames().len(), 3);
+    let unselected = view(&single, EntityAnchor::SubUnit(SubUnitId(11)));
+    assert_eq!(unselected.raw_bytes, enhanced.raw_bytes);
+    assert!(unselected.tree.find_by_path("missing_context").is_some());
+    assert!(unselected.tree.find_by_path("ilrp_idx").is_none());
+}
+
+#[test]
+fn vtm_spatial_ols_preserves_sparse_temporal_layer_selection_and_full_au_ranges() {
+    let s = selected("1:4")
+        .open_source(source(SPATIAL), formats::VVC_ANNEX_B)
+        .unwrap();
+    let index = assemblies(&s).unwrap();
+    assert_eq!(index.frames().len(), 7);
+    assert_eq!(
+        (s.tracks[0].width, s.tracks[0].height),
+        (Some(96), Some(96))
+    );
+    for (i, picture) in index.frames().iter().enumerate() {
+        let FrameSyntax::Vvc { layer, poc, .. } = picture.syntax else {
+            panic!()
+        };
+        assert_eq!(picture.record, FrameId([6, 12, 15, 17, 22, 27, 32][i]));
+        assert_eq!(layer.temporal, [0, 0, 2, 2, 3, 4, 4][i]);
+        assert_eq!(layer.spatial, [0, 1, 0, 1, 1, 1, 1][i]);
+        assert_eq!(poc, Some([0, 0, 4, 4, 2, 1, 3][i]));
+    }
+    assert_eq!(index.frames()[4].group, 19..24);
+    assert_eq!(index.vvc_projection(SubUnitId(19)), VvcProjection::Original);
+    assert_eq!(index.vvc_projection(SubUnitId(20)), VvcProjection::Excluded);
+    assert_eq!(index.vvc_projection(SubUnitId(21)), VvcProjection::Excluded);
+    assert_eq!(index.vvc_projection(SubUnitId(22)), VvcProjection::Original);
+    for (point, n) in [("1:0", 2), ("1:2", 4), ("1:3", 5), ("0:4", 5)] {
+        let s = selected(point)
+            .open_source(source(SPATIAL), formats::VVC_ANNEX_B)
+            .unwrap();
+        assert_eq!(assemblies(&s).unwrap().frames().len(), n);
+    }
+    assert!(
+        selected("1:1")
+            .open_source(source(SPATIAL), formats::VVC_ANNEX_B)
+            .is_err()
+    );
 }
