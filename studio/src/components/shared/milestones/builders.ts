@@ -32,6 +32,7 @@ export interface MilestoneStep {
 
 export interface FirstFrameTiming {
   done: boolean;
+  sinceSubscriptionMs?: number;
   relMs?: number;
   atUnixMs?: number;
 }
@@ -104,63 +105,39 @@ export function buildMilestoneSteps(params: {
     (e) => e.kind === 'session.first_audio_frame' || (!datagramViewer && e.kind === 'stream.first_audio_frame'),
   );
 
-  const resolveFirstVideoMs = (
-    hasVideoFrames: boolean,
+  const resolveFirstFrame = (
+    event: EventRecord | undefined,
+    sinceSubscription: number | undefined,
+    sincePublication: number | undefined,
+    hasFrames: boolean,
     isPublisher: boolean,
   ): FirstFrameTiming => {
-    if (firstVideoEv) {
-      const rel =
-        typeof firstVideoEv.fields.elapsed_ms === 'number'
-          ? firstVideoEv.fields.elapsed_ms
-          : firstVideoEv.timestamp_unix_ms - t0;
-      return { done: true, relMs: rel, atUnixMs: firstVideoEv.timestamp_unix_ms };
-    }
-    if (!isPublisher && typeof subscriberSnap?.first_video_ms === 'number') {
+    if (event) {
+      const elapsed = typeof event.fields.elapsed_ms === 'number' ? event.fields.elapsed_ms : undefined;
+      const atUnixMs = event.timestamp_unix_ms;
+      // A datagram session can spend time handshaking before joining the stream.
+      // Its first-media event measures elapsed_ms from subscription or publication.
       return {
         done: true,
-        relMs: subscriberSnap.first_video_ms,
-        atUnixMs: datagram ? undefined : t0 + subscriberSnap.first_video_ms,
+        atUnixMs,
+        relMs: datagram ? Math.max(0, atUnixMs - t0) : (elapsed ?? atUnixMs - t0),
+        sinceSubscriptionMs: datagramViewer ? elapsed : undefined,
       };
     }
-    if (isPublisher && streamSnap?.first_video_frame_ms !== undefined) {
-      const base = parentStream?.meta.created_unix_ms ?? t0;
-      return {
-        done: true,
-        relMs: Math.max(0, base + streamSnap.first_video_frame_ms - t0),
-        atUnixMs: base + streamSnap.first_video_frame_ms,
-      };
+    if (!isPublisher && typeof sinceSubscription === 'number') {
+      if (datagram) return { done: true, sinceSubscriptionMs: sinceSubscription };
+      return { done: true, relMs: sinceSubscription, atUnixMs: t0 + sinceSubscription };
     }
-    return { done: hasVideoFrames };
+    if (isPublisher && sincePublication !== undefined) {
+      const atUnixMs = (parentStream?.meta.created_unix_ms ?? t0) + sincePublication;
+      return { done: true, relMs: Math.max(0, atUnixMs - t0), atUnixMs };
+    }
+    return { done: hasFrames };
   };
-
-  const resolveFirstAudioMs = (
-    hasAudioFrames: boolean,
-    isPublisher: boolean,
-  ): FirstFrameTiming => {
-    if (firstAudioEv) {
-      const rel =
-        typeof firstAudioEv.fields.elapsed_ms === 'number'
-          ? firstAudioEv.fields.elapsed_ms
-          : firstAudioEv.timestamp_unix_ms - t0;
-      return { done: true, relMs: rel, atUnixMs: firstAudioEv.timestamp_unix_ms };
-    }
-    if (!isPublisher && typeof subscriberSnap?.first_audio_ms === 'number') {
-      return {
-        done: true,
-        relMs: subscriberSnap.first_audio_ms,
-        atUnixMs: datagram ? undefined : t0 + subscriberSnap.first_audio_ms,
-      };
-    }
-    if (isPublisher && streamSnap?.first_audio_frame_ms !== undefined) {
-      const base = parentStream?.meta.created_unix_ms ?? t0;
-      return {
-        done: true,
-        relMs: Math.max(0, base + streamSnap.first_audio_frame_ms - t0),
-        atUnixMs: base + streamSnap.first_audio_frame_ms,
-      };
-    }
-    return { done: hasAudioFrames };
-  };
+  const resolveFirstVideoMs = (hasFrames: boolean, isPublisher: boolean) =>
+    resolveFirstFrame(firstVideoEv, subscriberSnap?.first_video_ms, streamSnap?.first_video_frame_ms, hasFrames, isPublisher);
+  const resolveFirstAudioMs = (hasFrames: boolean, isPublisher: boolean) =>
+    resolveFirstFrame(firstAudioEv, subscriberSnap?.first_audio_ms, streamSnap?.first_audio_frame_ms, hasFrames, isPublisher);
 
   const ctx = {
     report,

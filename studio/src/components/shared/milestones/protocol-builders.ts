@@ -571,6 +571,7 @@ export function buildTransportMilestones(ctx: ProtocolMilestoneContext): Milesto
     steps.push({
       id, title, detail: timing.done ? (publishing ? '流中枢已接收' : '流中枢已交付订阅队列') : '尚无首帧记录',
       status: timing.done ? 'done' : 'pending', atUnixMs: timing.atUnixMs, relMs: timing.relMs,
+      costLabel: timing.sinceSubscriptionMs === undefined ? undefined : `订阅后 ${timing.sinceSubscriptionMs} ms`,
     });
   }
   if (isClosed) steps.push({

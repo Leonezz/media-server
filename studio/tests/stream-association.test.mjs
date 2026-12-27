@@ -423,7 +423,10 @@ test('SRT and RIST counters are transport facts, not measured loss, bitrate or f
     ], subscriberSnap: sub });
     assert.equal(upstreamOnly.find(s => s.id === 'first-video').status, 'pending');
     sub.first_audio_ms = 0;
-    assert.equal(milestones().find(s => s.id === 'first-audio').relMs, 0);
+    const audio = milestones().find(s => s.id === 'first-audio');
+    assert.equal(audio.status, 'done');
+    assert.equal(audio.relMs, undefined);
+    assert.equal(audio.costLabel, '订阅后 0 ms');
     sub.first_video_ms = 33;
     assert.equal(milestones().find(s => s.id === 'first-video').atUnixMs, undefined);
     const archived = report(kind, 'former-sub', snapshot, true);
@@ -432,7 +435,20 @@ test('SRT and RIST counters are transport facts, not measured loss, bitrate or f
     detached.recent_events = [];
     assert.ok(belongsToPublication(archived, detached));
     assert.ok(!belongsToPublication(archived, stream('old')));
-    assert.equal(milestones().find(s => s.id === 'first-video').relMs, 33);
+    const video = milestones().find(s => s.id === 'first-video');
+    assert.equal(video.relMs, undefined);
+    assert.equal(video.costLabel, '订阅后 33 ms');
+    // The session starts at 1000. The subscriber joins after a 500 ms handshake.
+    const withEvents = buildMilestoneSteps({ report: node, subscriberSnap: sub, mergedEvents: [
+      { kind: 'session.first_video_frame', timestamp_unix_ms: 1510, fields: { elapsed_ms: 10 } },
+      { kind: 'session.first_audio_frame', timestamp_unix_ms: 1500, fields: { elapsed_ms: 0 } },
+    ] });
+    for (const [id, rel, cost] of [['first-video', 510, 10], ['first-audio', 500, 0]]) {
+      const step = withEvents.find(s => s.id === id);
+      assert.equal(step.atUnixMs, 1000 + rel);
+      assert.equal(step.relMs, rel);
+      assert.equal(step.costLabel, `订阅后 ${cost} ms`);
+    }
     const publish = report(kind, 'pub-new', { ...snapshot, role: 'publish' });
     assert.equal(projectNode(publish).role, 'publish');
     const upstream = summarizePublisher({
