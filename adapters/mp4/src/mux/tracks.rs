@@ -263,8 +263,10 @@ impl FragmentMux {
                         require_codec(cfg.codec, VideoCodecCommon::AV2)?;
                     }
                     if matches!(self.kind, InitKind::Cmaf | InitKind::Manifest) {
-                        let seq = &expected.syntax().prefix;
-                        crate::av2::validate_cmaf_limits(seq.seq_profile_idc, seq.seq_level_idx)?;
+                        crate::av2::SequenceConstraint::Cmaf(None).observe(
+                            std::iter::once(expected.sequence())
+                                .chain(expected.external_parameters().map(|(_, o)| o)),
+                        )?;
                     }
                     let frozen = self.initialized() || !self.video.samples.is_empty();
                     return Ok(if self.av2.configure(expected, layer_id.clone(), frozen)? {
@@ -340,6 +342,13 @@ impl FragmentMux {
                     let VideoFrameUnit::Av2 { unit } = payload else {
                         unreachable!()
                     };
+                    if matches!(self.kind, InitKind::Cmaf | InitKind::Manifest) {
+                        let selected = crate::av2::active(unit)?;
+                        crate::av2::SequenceConstraint::Cmaf(None).observe(
+                            std::iter::once(selected.sequence())
+                                .chain(unit.obus().iter().map(|r| &r.obu)),
+                        )?;
+                    }
                     let prepared = self.av2.prepare(
                         unit,
                         frame_info.frame_type == FrameType::KeyFrame,

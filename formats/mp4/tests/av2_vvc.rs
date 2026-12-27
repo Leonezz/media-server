@@ -36,7 +36,7 @@ const PIXI: &[u8] = &[0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x62, 0x20, 0x82, 0x20];
 #[cfg(feature = "av2")]
 const NCLX: &[u8] = b"nclx\0\x02\0\x02\0\x02\0";
 #[cfg(feature = "av2")]
-const LCR: &[u8] = &[2, 0x40, 0x80];
+const LCR: &[u8] = &[5, 0x40, 4, 0, 0, 0x40];
 #[cfg(feature = "av2")]
 const MSDO: &[u8] = &[8, 0x50, 4, 0x24, 0x40, 0, 2, 0x42, 0x70];
 
@@ -621,6 +621,74 @@ fn config(kind: Av2SampleEntryKind) -> Av2CodecConfiguration {
         Au02 => Bytes::from_static(&[0, 0]),
     };
     Av2CodecConfiguration::decode_with_exact(payload, kind).unwrap()
+}
+
+#[cfg(feature = "av2")]
+#[test]
+fn av2_nested_budget_matches_construction_and_both_wire_paths_at_the_offending_obu() {
+    use codec_av2::{
+        errors::Av2CodecError,
+        obu::{Av2Obu, Av2ObuHeader, GLOBAL_XLAYER_ID},
+    };
+
+    // One group of 16,383 cancellations, then two one-unit OBUs.
+    let mut data = vec![0, 0xfe, 0x7f];
+    data.extend_from_slice(&[1, 1].repeat(16_383));
+    data.push(0x80);
+    let group = Av2Obu::try_new(
+        Av2ObuHeader::try_new(Av2ObuType::MetadataGroup, 0, Some((0, GLOBAL_XLAYER_ID))).unwrap(),
+        data.into(),
+    )
+    .unwrap();
+    let short = Av2Obu::decode_exact(&[5, 0xa0, 31, 8, 1, 0x80][..]).unwrap();
+    let records = vec![group, short.clone(), short];
+    let raw: Vec<u8> = records
+        .iter()
+        .flat_map(|o| o.encode_to_vec().unwrap())
+        .collect();
+    let offset = raw.len() - records[2].encoded_len();
+    let check = |e: Mp4FormatError, parent, at| {
+        assert!(matches!(e, Mp4FormatError::Av2Obu {
+            box_type, index: 2, offset,
+            source: Av2CodecError::MetadataLimit { .. },
+        } if box_type == parent && offset == at));
+    };
+    // Exactly the aggregate limit is permitted.
+    assert!(OutOfBandAv2CodecConfigurationBox::try_new(records[..2].to_vec()).is_ok());
+    check(
+        OutOfBandAv2CodecConfigurationBox::try_new(records.clone()).unwrap_err(),
+        FourCC::AV2C,
+        offset + 2,
+    );
+    let desc = Bytes::from([&[0, 2][..], &raw, &GRAY[2..24]].concat());
+    let mut reader = ByteReader::new(desc.clone());
+    check(
+        OutOfBandAv2CodecConfigurationBox::decode(&mut reader).unwrap_err(),
+        FourCC::AV2C,
+        offset + 2,
+    );
+    let (report, suffix) = OutOfBandAv2CodecConfigurationBox::inspect_prefix(desc);
+    check(report.parsed.unwrap_err(), FourCC::AV2C, offset + 2);
+    assert_eq!(reader.remaining(), suffix.len());
+    assert_eq!(suffix.as_ref(), &GRAY[2..24]);
+
+    let in_band = config(Au02);
+    check(
+        Av2Sample::try_new(records, &in_band).unwrap_err(),
+        FourCC::AU02,
+        offset,
+    );
+    let sample = Bytes::from([raw.as_slice(), &GRAY[2..]].concat());
+    let mut reader = ByteReader::new(sample.clone());
+    check(
+        Av2Sample::decode_with(&mut reader, &in_band).unwrap_err(),
+        FourCC::AU02,
+        offset,
+    );
+    let (report, suffix) = Av2Sample::inspect_prefix_with(sample, &in_band);
+    check(report.parsed.unwrap_err(), FourCC::AU02, offset);
+    assert_eq!(reader.remaining(), suffix.len());
+    assert_eq!(suffix.as_ref(), &GRAY[2..]);
 }
 
 #[cfg(feature = "av2")]

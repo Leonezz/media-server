@@ -42,7 +42,7 @@ pub enum Mp4AdapterError {
     #[error("AV2 file is missing the av02 brand in ftyp")]
     MissingAv2Brand,
 
-    #[error("AV2 sample does not match the active sequence or multi-frame header")]
+    #[error("AV2 sample does not match its active decoder parameters or presentation properties")]
     Av2ConfigurationMismatch,
 
     #[error("AV2 sample sync declaration disagrees with its random access point")]

@@ -32,7 +32,7 @@ const VERSION_BITS: u32 = 4;
 const PROFILE_BITS: u32 = 5;
 const LEVEL_BITS: u32 = 5;
 const TIER_BITS: u32 = 1;
-const MAX_CONFIG_OBUS: usize = u8::MAX as usize + 1;
+const AV2C_HEADER_BYTES: usize = 2;
 
 /// The entry and configuration code form a pair, never two independent choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
@@ -134,17 +134,24 @@ pub struct OutOfBandAv2CodecConfigurationBox {
 }
 
 impl OutOfBandAv2CodecConfigurationBox {
-    pub fn try_new(obus: Vec<Av2Obu>) -> Mp4FormatResult<Self> {
-        if !(1..=MAX_CONFIG_OBUS).contains(&obus.len()) {
+    /// Validate the eight-bit count-minus-one before copying any payloads.
+    pub fn validate_count(count: usize) -> Mp4FormatResult<()> {
+        const MAX_CONFIG_OBUS: usize = u8::MAX as usize + 1;
+        if !(1..=MAX_CONFIG_OBUS).contains(&count) {
             return Err(Mp4FormatError::InvalidField {
                 box_type: FourCC::AV2C,
                 field: "config_obus_count_minus1",
-                reason: format!("expected 1 to {MAX_CONFIG_OBUS} OBUs, got {}", obus.len()),
+                reason: format!("expected 1 to {MAX_CONFIG_OBUS} OBUs, got {count}"),
             });
         }
-        let mut order = sample::ObuOrder::default();
+        Ok(())
+    }
+
+    pub fn try_new(obus: Vec<Av2Obu>) -> Mp4FormatResult<Self> {
+        Self::validate_count(obus.len())?;
+        let mut check = sample::RecordCheck::configuration();
         for (index, obu) in obus.iter().enumerate() {
-            order.config(obu, index)?;
+            check.config(obu, index)?;
         }
         Ok(Self { obus })
     }
@@ -168,11 +175,11 @@ impl WireInspect for OutOfBandAv2CodecConfigurationBox {
         })?;
         let count = usize::from(c.u8(f.config_obus_count_minus1)?) + 1;
         let mut obus = Vec::with_capacity(count.min(c.remaining() / 2));
-        let mut order = sample::ObuOrder::default();
+        let mut check = sample::RecordCheck::configuration();
         for index in 0..count {
             let obu = c.scope_indexed(f.obus, index as u32, |c| {
                 let obu = read_obu(c, FourCC::AV2C, index as u32, total - c.remaining())?;
-                order.config(&obu, index)?;
+                check.config(&obu, index)?;
                 Ok::<_, Mp4FormatError>(obu)
             })?;
             obus.push(obu);
@@ -335,7 +342,7 @@ impl Av2CodecConfiguration {
     pub const fn first_obu_offset(&self) -> Option<usize> {
         match &self.record {
             // One version/unused octet followed by config_obus_count_minus1.
-            Configuration::OutOfBand(_) => Some(2),
+            Configuration::OutOfBand(_) => Some(AV2C_HEADER_BYTES),
             Configuration::InBand(_) => None,
         }
     }

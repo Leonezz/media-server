@@ -1,17 +1,20 @@
 //! An AV2 file description is incomplete until a sample activates the
 //! announced headers and establishes its cropped display dimensions.
 
+mod projection;
+
+use std::sync::Arc;
+
 use bytes::Bytes;
 use codec_av2::{
     assembly::{Av2AssemblyPosition, Av2FrameConfig, Av2TemporalAssembler, Av2TemporalUnit},
-    obu::{Av2ObuType, GLOBAL_XLAYER_ID},
     seq::Av2ChromaFormat,
 };
 use codec_common::video::VideoCodecCommon;
 use mp4_formats::boxes::{
-    Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
-    InBandAv2CodecConfigurationBox, OutOfBandAv2CodecConfigurationBox, PixelChannelId,
-    PixelSubsampling, SampleEntry, VisualSampleEntryHeader, VisualSampleExtensions,
+    Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox, Av2SampleEntryKind,
+    InBandAv2CodecConfigurationBox, PixelChannelId, PixelSubsampling, SampleEntry,
+    VisualSampleEntryHeader, VisualSampleExtensions,
 };
 use wire_codec::WireEncode;
 
@@ -30,7 +33,7 @@ pub(super) struct Av2Track {
 struct Plan {
     layer: Option<String>,
     expected: Av2FrameConfig,
-    binding: Av2CodecConfiguration,
+    binding: Arc<Av2CodecConfiguration>,
     presentation: av2::Presentation,
     pixels: Av2PixelInformationBox,
     active: Option<Continuation>,
@@ -41,6 +44,8 @@ struct Plan {
 pub(super) struct Continuation {
     assembler: Av2TemporalAssembler,
     source: Option<Av2AssemblyPosition>,
+    binding: Arc<Av2CodecConfiguration>,
+    presentation: av2::Presentation,
 }
 
 pub(super) struct Prepared {
@@ -85,24 +90,32 @@ impl Av2Track {
         let presentation = av2::Presentation::from_config(config)?;
         if let Some(p) = &self.plan
             && p.expected.same_coding_parameters(config)
+            && p.expected.same_external_parameters(config)
             && p.presentation == presentation
         {
             return Ok(false);
         }
         let seq = &config.syntax().prefix;
         // §3.2.2.2: MFH records must stay in the sample for both entries.
-        let binding =
-            match self.kind {
-                Av2SampleEntryKind::Av02 => Av2CodecConfiguration::try_from(
-                    OutOfBandAv2CodecConfigurationBox::try_new(vec![config.sequence().clone()])?,
-                )?,
-                Av2SampleEntryKind::Au02 => InBandAv2CodecConfigurationBox {
-                    max_profile_idc: seq.seq_profile_idc,
-                    max_level_idx: seq.seq_level_idx,
-                    max_tier: seq.seq_tier,
+        let binding = match self.kind {
+            Av2SampleEntryKind::Av02 => {
+                projection::out_of_band(config, &[], self.plan.as_ref().map(|p| &p.binding))?
+            }
+            Av2SampleEntryKind::Au02 => {
+                av2::single_layer(config.sequence())?;
+                for (_, obu) in config.external_parameters() {
+                    av2::single_layer(obu)?;
                 }
-                .into(),
-            };
+                Arc::new(
+                    InBandAv2CodecConfigurationBox {
+                        max_profile_idc: seq.seq_profile_idc,
+                        max_level_idx: seq.seq_level_idx,
+                        max_tier: seq.seq_tier,
+                    }
+                    .into(),
+                )
+            }
+        };
         av2::validate_description(&binding)?;
         let chroma = presentation
             .chroma
@@ -180,55 +193,30 @@ impl Av2Track {
         {
             return Err(Mp4AdapterError::Av2Discontinuity);
         }
-        let mut records = Vec::with_capacity(unit.obus().len());
-        for record in unit.obus() {
-            match record.obu.header().obu_type {
-                Av2ObuType::TemporalDelimiter | Av2ObuType::Padding => continue,
-                Av2ObuType::ContentInterpretation => {
-                    av2::single_layer(&record.obu)?;
-                    if record.obu.content_interpretation() != activated.content_interpretation() {
-                        return Err(Mp4AdapterError::Av2ConfigurationMismatch);
-                    }
-                }
-                _ => records.push(record.obu.clone()),
-            }
-        }
-        if unit.is_closed_random_access() || plan.active.is_none() {
-            // Repackage externally assembled TUs. The sequence follows global
-            // metadata and precedes all per-frame parameters in the base layer.
-            if self.kind == Av2SampleEntryKind::Au02
-                && !records.iter().any(|o| o.sequence_header().is_some())
-            {
-                let index = records.partition_point(|o| o.header().xlayer_id() == GLOBAL_XLAYER_ID);
-                records.insert(index, activated.sequence().clone());
-            }
-            if let Some(mfh) = activated.multi_frame()
-                && !records.iter().any(|o| o.multi_frame_header().is_some())
-            {
-                let index = records.partition_point(|o| {
-                    o.header().xlayer_id() == GLOBAL_XLAYER_ID || o.sequence_header().is_some()
-                });
-                records.insert(index, mfh.clone());
-            }
-        }
-        let sample = Av2Sample::try_new(records, &plan.binding)?;
-        // The constructor has checked that every optional copy is bit-exact
-        // and in order. This file plan places only the sequence in av2C.
-        let sample = if self.kind == Av2SampleEntryKind::Av02
-            && sample.obus().iter().any(|o| o.sequence_header().is_some())
-        {
-            let mut records = sample.into_obus();
-            records.retain(|o| o.sequence_header().is_none());
-            Av2Sample::try_new(records, &plan.binding)?
+        let records = projection::project(unit, self.kind)?;
+        let binding = if self.kind == Av2SampleEntryKind::Av02 && unit.is_closed_random_access() {
+            projection::out_of_band(activated, &records, Some(plan.binding()))?
         } else {
-            sample
+            plan.binding().clone()
         };
-        let mut assembler = plan.candidate()?;
+        let mut assembler = plan.candidate(&binding)?;
+        let (sample, repeated) = projection::sample(
+            records,
+            &binding,
+            &assembler,
+            unit.is_closed_random_access(),
+        )?;
         let payload = sample.encode_to_bytes()?;
         let projected = av2::assemble(&mut assembler, sample, Some(&plan.pixels), 0)?;
+        if let Some(repeated) = repeated {
+            av2::verify_optional_copies(&repeated, &projected)?;
+        }
+        av2::verify_projection(unit, &projected)?;
         let continuation = Continuation {
             assembler,
             source: Some(unit.position()),
+            binding,
+            presentation: plan.presentation_for(&projected)?,
         };
         plan.finish(projected, continuation, payload, is_sync, current)
     }
@@ -244,17 +232,23 @@ impl Av2Track {
     ) -> Mp4AdapterResult<Prepared> {
         let plan = self.current()?;
         plan.validate_input(config)?;
-        let mut assembler = plan.candidate()?;
+        let binding = plan.binding();
+        let mut assembler = plan.candidate(binding)?;
         let unit = av2::decode(
             &mut assembler,
-            &plan.binding,
+            binding,
             Some(&plan.pixels),
             0,
             payload.clone(),
         )?;
+        if self.kind == Av2SampleEntryKind::Au02 {
+            projection::check_in_band_copy(&unit, config)?;
+        }
         let continuation = Continuation {
             assembler,
             source: None,
+            binding: binding.clone(),
+            presentation: plan.presentation_for(&unit)?,
         };
         plan.finish(unit, continuation, payload, is_sync, current)
     }
@@ -267,6 +261,7 @@ impl Av2Track {
 impl Plan {
     fn validate_input(&self, config: &Av2FrameConfig) -> Mp4AdapterResult<()> {
         if !self.expected.same_coding_parameters(config)
+            || !self.expected.same_external_parameters(config)
             || self.presentation != av2::Presentation::from_config(config)?
         {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
@@ -274,10 +269,27 @@ impl Plan {
         Ok(())
     }
 
-    fn candidate(&self) -> Mp4AdapterResult<Av2TemporalAssembler> {
+    fn binding(&self) -> &Arc<Av2CodecConfiguration> {
+        self.active.as_ref().map_or(&self.binding, |c| &c.binding)
+    }
+
+    fn presentation_for(&self, unit: &Av2TemporalUnit) -> Mp4AdapterResult<av2::Presentation> {
+        if !unit.is_closed_random_access()
+            && let Some(active) = &self.active
+        {
+            return active.presentation.resolved(unit, true);
+        }
+        self.presentation
+            .resolved(unit, self.expected.color().is_some())
+    }
+
+    fn candidate(
+        &self,
+        binding: &Arc<Av2CodecConfiguration>,
+    ) -> Mp4AdapterResult<Av2TemporalAssembler> {
         match self.active.as_ref() {
-            Some(active) => Ok(active.assembler.clone()),
-            None => av2::bind(&self.binding, 0),
+            Some(active) if Arc::ptr_eq(binding, &active.binding) => Ok(active.assembler.clone()),
+            _ => av2::bind(binding, 0),
         }
     }
 
@@ -304,7 +316,11 @@ impl Plan {
             _ => None,
         });
         let size = unit.display_size();
-        let description = if self.active.is_none() || (size.is_some() && size != previous) {
+        let changed = self.active.as_ref().is_none_or(|prior| {
+            !Arc::ptr_eq(&prior.binding, &continuation.binding)
+                || prior.presentation != continuation.presentation
+        });
+        let description = if changed || (size.is_some() && size != previous) {
             if !is_sync {
                 return Err(Mp4AdapterError::UnsupportedCodec(
                     "starting an AV2 sample description requires a closed random access point"
@@ -316,7 +332,7 @@ impl Plan {
                     "AV2 display dimensions require decoder state".into(),
                 )
             })?;
-            Some(self.description(width, height)?)
+            Some(self.description(width, height, &continuation)?)
         } else {
             None
         };
@@ -327,22 +343,29 @@ impl Plan {
         })
     }
 
-    fn description(&self, width: u32, height: u32) -> Mp4AdapterResult<MuxVideoConfig> {
+    fn description(
+        &self,
+        width: u32,
+        height: u32,
+        continuation: &Continuation,
+    ) -> Mp4AdapterResult<MuxVideoConfig> {
         let dimension = |n| {
             u16::try_from(n).map_err(|_| {
                 Mp4AdapterError::InvalidSampleTable("AV2 display dimension exceeds u16".into())
             })
         };
         let visual_ext = VisualSampleExtensions {
-            colr: Some(self.presentation.colr()),
+            colr: Some(continuation.presentation.colr()),
             ..Default::default()
         };
-        self.binding.check_pixi(Some(&self.pixels), &visual_ext)?;
+        continuation
+            .binding
+            .check_pixi(Some(&self.pixels), &visual_ext)?;
         Ok(MuxVideoConfig {
             codec: VideoCodecCommon::AV2,
             entry: SampleEntry::Av2 {
                 visual: VisualSampleEntryHeader::new(dimension(width)?, dimension(height)?),
-                config: self.binding.clone(),
+                config: (*continuation.binding).clone(),
                 pixi: Some(self.pixels.clone()),
                 additional_colr: Vec::new(),
                 pasp: self.presentation.pasp,

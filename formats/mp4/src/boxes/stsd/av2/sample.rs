@@ -5,7 +5,7 @@
 use bytes::Buf;
 
 use codec_av2::{
-    obu::{Av2Obu, Av2ObuStream, Av2ObuType, GLOBAL_XLAYER_ID},
+    obu::{Av2Obu, Av2ObuBudget, Av2ObuStream, Av2ObuType, GLOBAL_XLAYER_ID},
     seq::{Av2BitDepth, Av2ChromaFormat, Av2Level, Av2Profile, Av2SequenceHeaderPrefix},
 };
 use wire_codec::{
@@ -14,7 +14,8 @@ use wire_codec::{
 };
 
 use super::{
-    Av2CodecConfiguration, Av2SampleEntryKind, InBandAv2CodecConfigurationBox, read_obu, write_obus,
+    AV2C_HEADER_BYTES, Av2CodecConfiguration, Av2SampleEntryKind, InBandAv2CodecConfigurationBox,
+    read_obu, write_obus,
 };
 use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
@@ -80,16 +81,50 @@ enum Position {
 }
 
 #[derive(Default)]
-pub(super) struct ObuOrder(Option<Position>);
+struct ObuOrder(Option<Position>);
 
-impl ObuOrder {
+/// Apply the same cumulative expansion limits to constructors and both
+/// wire paths. An OBU is charged before it can enter a retained vector.
+#[derive(Default)]
+pub(super) struct RecordCheck {
+    order: ObuOrder,
+    budget: Av2ObuBudget,
+    bytes: usize,
+}
+
+impl RecordCheck {
+    pub(super) fn configuration() -> Self {
+        Self {
+            bytes: AV2C_HEADER_BYTES,
+            ..Self::default()
+        }
+    }
+
+    fn accept(&mut self, obu: &Av2Obu, parent: FourCC, index: usize) -> Mp4FormatResult<bool> {
+        self.budget
+            .charge(obu)
+            .map_err(|source| Mp4FormatError::Av2Obu {
+                box_type: parent,
+                index: index as u32,
+                offset: self.bytes,
+                source,
+            })?;
+        self.bytes = self
+            .bytes
+            .checked_add(obu.encoded_len())
+            .ok_or_else(|| invalid(parent, index, "AV2 record extent overflow"))?;
+        self.order.accept(obu, parent, index)
+    }
+
     pub(super) fn config(&mut self, obu: &Av2Obu, index: usize) -> Mp4FormatResult<()> {
         if !self.accept(obu, FourCC::AV2C, index)? {
             return Err(invalid(FourCC::AV2C, index, "not a configuration OBU"));
         }
         Ok(())
     }
+}
 
+impl ObuOrder {
     /// True for an OBU subject to the bit-exact out-of-band copy rule.
     fn accept(&mut self, obu: &Av2Obu, parent: FourCC, index: usize) -> Mp4FormatResult<bool> {
         use Av2ObuType as Kind;
@@ -179,7 +214,7 @@ impl InBandAv2CodecConfigurationBox {
 struct SampleCheck<'a> {
     config: &'a Av2CodecConfiguration,
     remaining: &'a [Av2Obu],
-    order: ObuOrder,
+    records: RecordCheck,
 }
 
 impl<'a> SampleCheck<'a> {
@@ -187,13 +222,13 @@ impl<'a> SampleCheck<'a> {
         Self {
             config,
             remaining: config.obus(),
-            order: ObuOrder::default(),
+            records: RecordCheck::default(),
         }
     }
 
     fn accept(&mut self, obu: &Av2Obu, index: usize) -> Mp4FormatResult<()> {
         let parent = self.config.kind().fourcc();
-        if !self.order.accept(obu, parent, index)? {
+        if !self.records.accept(obu, parent, index)? {
             return Ok(());
         }
         if let Some(limits) = self.config.in_band() {
@@ -228,6 +263,18 @@ pub struct Av2Sample {
 }
 
 impl Av2Sample {
+    /// Ordering key for the possibly out-of-band OBUs in §3.2.2.2. Equal
+    /// keys retain declaration order. This only classifies one OBU. The
+    /// complete sample and configuration still require validation.
+    pub fn configuration_order(obu: &Av2Obu) -> Option<impl Copy + Ord + use<>> {
+        let mut order = ObuOrder::default();
+        if order.accept(obu, FourCC::AV2C, 0).ok()? {
+            order.0
+        } else {
+            None
+        }
+    }
+
     pub fn try_new(obus: Vec<Av2Obu>, config: &Av2CodecConfiguration) -> Mp4FormatResult<Self> {
         let mut check = SampleCheck::new(config);
         for (index, obu) in obus.iter().enumerate() {

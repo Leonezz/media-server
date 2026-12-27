@@ -3,7 +3,7 @@
 
 use std::{fmt, str::FromStr};
 
-use codec_av2::seq::{Av2Level, Av2Profile};
+use codec_av2::seq::{Av2Level, Av2Profile, defined_av2_limits};
 use wire_codec::{
     FieldSpec, InspectLabel, StructSchema, TextCursor, TextFieldError, TextInspect, WireSchema,
 };
@@ -19,12 +19,6 @@ const VERSION: &str = "0";
 const SEPARATOR: &str = ".";
 const DESCRIPTOR_PREFIX: &str = "desc.";
 const CODEC_PROPERTY: &str = "codec=";
-
-/// Both sides of a manifest binding need defined capabilities. Reserved
-/// values are still valid input to the wire reader for inspection.
-pub const fn defined_av2_limits(profile: Av2Profile, level: Av2Level) -> bool {
-    !matches!(profile, Av2Profile::Reserved(_)) && !matches!(level, Av2Level::Reserved(_))
-}
 
 /// Tier suffix in the AV2 codecs parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
@@ -81,8 +75,16 @@ impl Av2CodecString {
                 limits.max_tier,
             )
         } else {
-            let [obu] = config.obus() else { return None };
-            let seq = obu.sequence_header()?;
+            // §3.2.2.4 bounds SH and MSDO. Additional LCR, OPS, atlas or
+            // metadata records do not make one sequence ambiguous.
+            if config.obus().iter().any(|o| o.msdo().is_some()) {
+                return None;
+            }
+            let mut sequences = config.obus().iter().filter_map(|o| o.sequence_header());
+            let seq = sequences.next()?;
+            if sequences.next().is_some() {
+                return None;
+            }
             (seq.seq_profile_idc, seq.seq_level_idx, seq.seq_tier)
         };
         Some(Self {

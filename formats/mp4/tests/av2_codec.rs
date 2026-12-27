@@ -162,4 +162,14 @@ fn av2_declaration_uses_in_band_limits_or_a_single_unambiguous_out_of_band_seque
         Av2CodecString::from_configuration(&av2c(1, &[seq, seq].concat())),
         None
     );
+    let ops: &[u8] = &[8, 0x48, 9, 0, 0, 2, 0, 0x44, 0x40];
+    assert_eq!(
+        Av2CodecString::from_configuration(&av2c(1, &[ops, seq].concat())),
+        Av2CodecString::from_configuration(&av2c(0, seq))
+    );
+    let msdo: &[u8] = &[8, 0x50, 4, 0x24, 0x40, 0, 2, 0x42, 0x70];
+    assert_eq!(
+        Av2CodecString::from_configuration(&av2c(1, &[msdo, seq].concat())),
+        None
+    );
 }

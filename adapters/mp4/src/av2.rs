@@ -4,17 +4,20 @@
 use bytes::Bytes;
 use codec_av2::{
     assembly::{Av2AssemblyError, Av2FrameConfig, Av2TemporalAssembler, Av2TemporalUnit},
+    atlas::Av2AtlasLayout,
     content::{
         Av2AspectRatio, Av2AspectRatioIdc, Av2ChromaPosition, Av2ChromaPositions, Av2Color,
         Av2ContentInterpretation, Av2MatrixCoefficients, Av2ScanType, Av2TransferCharacteristics,
     },
     errors::Av2CodecError,
+    lcr::{Av2LayerConfigurationRecord, Av2LcrLayerType},
     obu::{Av2Obu, Av2ObuType, GLOBAL_XLAYER_ID},
+    ops::{Av2OperatingPointLayers, Av2OpsIntent, Av2OpsLayerSource},
     seq::{Av2Level, Av2Profile},
 };
 use mp4_formats::boxes::{
     Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind, CmafAv2Sequence,
-    ColourInformationBox, ColourType, PixelAspectRatioBox, VisualSampleExtensions,
+    ColourInformationBox, ColourType, PixelAspectRatioBox, PixelChannelId, VisualSampleExtensions,
 };
 use wire_codec::{
     WireDecodeWith,
@@ -26,7 +29,7 @@ use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 /// Reserved codes are preserved by the wire reader, but do not establish
 /// profile coverage or an ordered level bound under §3.2.2.4.
 pub(crate) fn validate_cmaf_limits(profile: Av2Profile, level: Av2Level) -> Mp4AdapterResult<()> {
-    if !mp4_formats::av2_codec::defined_av2_limits(profile, level) {
+    if !codec_av2::seq::defined_av2_limits(profile, level) {
         return Err(Mp4AdapterError::UnsupportedCodec(
             "reserved AV2 profile or level in a CMAF track".into(),
         ));
@@ -66,26 +69,66 @@ impl SequenceConstraint {
 
 pub(crate) fn single_layer(obu: &Av2Obu) -> Mp4AdapterResult<()> {
     let header = obu.header();
+    let unsupported = || Mp4AdapterError::UnsupportedCodec("multilayer AV2 file track".into());
     if !matches!(header.xlayer_id(), 0 | GLOBAL_XLAYER_ID)
         || header.mlayer_id() != 0
         || header.obu_type == Av2ObuType::Msdo
         || obu.sequence_header().is_some_and(|s| s.max_mlayer_id != 0)
     {
-        return Err(Mp4AdapterError::UnsupportedCodec(
-            "multilayer AV2 file track".into(),
-        ));
+        return Err(unsupported());
     }
-    // These records can change the colour or layer interpretation. The
-    // single-layer plan has no equivalent for them in the sample entry.
-    if matches!(
-        header.obu_type,
-        Av2ObuType::LayerConfigurationRecord
-            | Av2ObuType::OperatingPointSet
-            | Av2ObuType::AtlasSegment
-    ) {
-        return Err(Mp4AdapterError::UnsupportedCodec(
-            "AV2 metadata requires a container mapping".into(),
-        ));
+    if let Some(lcr) = obu.layer_configuration_record() {
+        if matches!(lcr, Av2LayerConfigurationRecord::Global(g) if g.lcr_xlayer_map != 1) {
+            return Err(unsupported());
+        }
+        if let Some(info) = lcr
+            .xlayer(0)
+            .and_then(|x| x.lcr_embedded_layer_info.as_ref())
+            && (info.lcr_mlayer_map != 1
+                || info
+                    .layer(0)
+                    .is_none_or(|m| m.lcr_layer_type != Av2LcrLayerType::Texture))
+        {
+            return Err(unsupported());
+        }
+    }
+    if let Some(atlas) = obu.atlas_segment() {
+        let other_inputs = match &atlas.layout {
+            Av2AtlasLayout::Single(_) | Av2AtlasLayout::Enhanced(_) => false,
+            Av2AtlasLayout::Basic(b) => b
+                .segments
+                .iter()
+                .any(|s| s.ats_input_stream_id.is_some_and(|x| x != 0)),
+            Av2AtlasLayout::Multistream(m) => m.segments.iter().any(|s| {
+                s.ats_msi_input_stream_id != 0 || s.ats_msi_alpha_segment_flag == Some(true)
+            }),
+        };
+        if other_inputs {
+            return Err(unsupported());
+        }
+    }
+    if let Some(set) = obu.operating_point_set() {
+        for op in set.operating_points() {
+            if !matches!(
+                op.ops_op_intent.unwrap_or_else(|| set.intent()),
+                Av2OpsIntent::Unspecified | Av2OpsIntent::Scalability
+            ) {
+                return Err(unsupported());
+            }
+            let more = match &op.layers {
+                Av2OperatingPointLayers::Local(l) => l.ops_mlayer_info.ops_mlayer_map > 1,
+                Av2OperatingPointLayers::Global(g) => {
+                    g.ops_xlayer_map != 1
+                        || g.layers.iter().any(|l| {
+                            matches!(l.ops_mlayer_info,
+                        Av2OpsLayerSource::Explicit(map) if map.ops_mlayer_map > 1)
+                        })
+                }
+            };
+            if more {
+                return Err(unsupported());
+            }
+        }
     }
     Ok(())
 }
@@ -162,6 +205,138 @@ impl Presentation {
             },
         }
     }
+
+    pub(crate) fn resolved(
+        mut self,
+        unit: &Av2TemporalUnit,
+        explicit: bool,
+    ) -> Mp4AdapterResult<Self> {
+        if let Some(color) = layer_color(
+            unit,
+            explicit.then_some(self.color),
+            unit.is_closed_random_access(),
+        )? {
+            self.color = color;
+        }
+        Ok(self)
+    }
+}
+
+// §3.2.3.1. Container values take precedence only over unspecified
+// components. An explicit range must always agree, including studio swing.
+fn layer_color(
+    unit: &Av2TemporalUnit,
+    container: Option<Av2Color>,
+    check_external: bool,
+) -> Mp4AdapterResult<Option<Av2Color>> {
+    let mut resolved = container;
+    let mut observe = |value: Option<Av2Color>| -> Mp4AdapterResult<()> {
+        let color = value.ok_or_else(|| {
+            Mp4AdapterError::UnsupportedCodec("unassigned AV2 layer colour description".into())
+        })?;
+        let color = Av2Color::try_new(
+            color.primaries.as_u8().into(),
+            color.transfer.as_u8().into(),
+            color.matrix.as_u8().into(),
+            color.full_range,
+        )?;
+        let Some(previous) = resolved.as_mut() else {
+            resolved = Some(color);
+            return Ok(());
+        };
+        if previous.full_range != color.full_range {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+        let merge = |a: u8, b: u8, unspecified: u8| {
+            if b == unspecified || b == a {
+                Ok(u16::from(a))
+            } else if container.is_none() && a == unspecified {
+                Ok(u16::from(b))
+            } else {
+                Err(Mp4AdapterError::Av2ConfigurationMismatch)
+            }
+        };
+        *previous = Av2Color::try_new(
+            merge(
+                previous.primaries.as_u8(),
+                color.primaries.as_u8(),
+                DEFAULT_COLOR.primaries.as_u8(),
+            )?,
+            merge(
+                previous.transfer.as_u8(),
+                color.transfer.as_u8(),
+                DEFAULT_COLOR.transfer.as_u8(),
+            )?,
+            merge(
+                previous.matrix.as_u8(),
+                color.matrix.as_u8(),
+                DEFAULT_COLOR.matrix.as_u8(),
+            )?,
+            previous.full_range,
+        )?;
+        Ok(())
+    };
+    // LCR selection is fixed for the active sequence. Ignore unreferenced
+    // candidates, including ones having a different colour description.
+    if let Some(selected) = unit.frames()[0].layer_selection() {
+        for record in selected.local().into_iter().chain(selected.global()) {
+            if let Some(info) = record
+                .obu()
+                .layer_configuration_record()
+                .and_then(|l| l.xlayer(0))
+                .and_then(|x| x.lcr_xlayer_color_info)
+            {
+                observe(info.color())?;
+            }
+        }
+    }
+    // av2C is immutable for the lifetime of a description. Once checked
+    // against a fixed nclx, only a new binding can change those records.
+    // Inline OPS records and the actual LCR selection are always checked.
+    for set in check_external
+        .then_some(active(unit)?)
+        .into_iter()
+        .flat_map(Av2FrameConfig::external_parameters)
+        .map(|(_, o)| o)
+        .chain(unit.obus().iter().map(|r| &r.obu))
+        .filter_map(Av2Obu::operating_point_set)
+    {
+        for info in set
+            .operating_points()
+            .iter()
+            .filter_map(|p| p.ops_color_info)
+        {
+            observe(info.color())?;
+        }
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn apply_content(
+    unit: Av2TemporalUnit,
+    content: Option<Av2ContentInterpretation>,
+    has_nclx: bool,
+    changed: bool,
+) -> Mp4AdapterResult<Av2TemporalUnit> {
+    let container = has_nclx.then(|| {
+        content
+            .as_ref()
+            .and_then(Av2ContentInterpretation::color)
+            .unwrap_or(DEFAULT_COLOR)
+    });
+    let resolved = layer_color(&unit, container, changed || !has_nclx)?;
+    let mut content = content;
+    if let Some(color) = resolved
+        && !has_nclx
+    {
+        let mut ci = content.unwrap_or_default();
+        ci.color_description = Av2ContentInterpretation::from_color(color).color_description;
+        content = Some(ci);
+    }
+    Ok(match content {
+        Some(ci) => unit.with_external_content(ci)?,
+        None => unit,
+    })
 }
 
 /// Recover the externally provided properties without inventing CI bytes
@@ -273,7 +448,89 @@ pub(crate) fn decode(
         .into());
     }
     let sample = Av2Sample::decode_with_exact(raw, config)?;
-    assemble(assembler, sample, pixi, offset)
+    // §3.3.2 permits a decoder to skip all optional copies. Verify that
+    // doing so cannot redirect a layer or change a picture's parameters.
+    // Deliver the actual physical source, including the in-band origins.
+    let alternative = has_optional_copies(config, sample.obus()).then(|| assembler.clone());
+    let unit = assemble(assembler, sample, pixi, offset)?;
+    if let Some(mut alternative) = alternative {
+        // Only physical errors have a meaningful original byte offset.
+        // Never report an offset computed in the shorter hypothetical TU.
+        let stripped = alternative
+            .assemble_external_unit(
+                offset,
+                unit.obus()
+                    .iter()
+                    .filter(|r| Av2Sample::configuration_order(&r.obu).is_none())
+                    .map(|r| r.obu.clone())
+                    .collect(),
+            )
+            .map_err(|_| Mp4AdapterError::Av2ConfigurationMismatch)?;
+        verify_optional_copies(&unit, &stripped)?;
+    }
+    Ok(unit)
+}
+
+pub(crate) fn has_optional_copies(config: &Av2CodecConfiguration, obus: &[Av2Obu]) -> bool {
+    config.kind() == Av2SampleEntryKind::Av02
+        && obus
+            .iter()
+            .any(|o| Av2Sample::configuration_order(o).is_some())
+}
+
+pub(crate) fn verify_optional_copies(
+    original: &Av2TemporalUnit,
+    stripped: &Av2TemporalUnit,
+) -> Mp4AdapterResult<()> {
+    if !active(original)?.same_external_parameters(active(stripped)?) {
+        return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+    }
+    verify_projection(original, stripped)
+}
+
+fn same_source(a: Option<&Av2Obu>, b: Option<&Av2Obu>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.header() == b.header() && a.payload() == b.payload(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// A successful parse alone cannot expose a dropped custom matrix: a
+/// decoder may silently use a built-in default for the same level.
+pub(crate) fn verify_projection(
+    input: &Av2TemporalUnit,
+    output: &Av2TemporalUnit,
+) -> Mp4AdapterResult<()> {
+    if input.frames().len() != output.frames().len() {
+        return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+    }
+    for (a, b) in input.frames().iter().zip(output.frames()) {
+        let layers = match (a.layer_selection(), b.layer_selection()) {
+            (Some(a), Some(b)) => a.same_parameters(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !layers
+            || a.header() != b.header()
+            || a.output() != b.output()
+            || a.display_size() != b.display_size()
+            || !a.config().same_coding_parameters(b.config())
+            || !same_source(a.film_grain_obu(), b.film_grain_obu())
+            || !a
+                .quantization_matrix_levels()
+                .eq(b.quantization_matrix_levels())
+            || a.quantization_matrix_levels().any(|level| {
+                !same_source(
+                    a.quantization_matrix_obu(level),
+                    b.quantization_matrix_obu(level),
+                )
+            })
+        {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn assemble(
@@ -289,6 +546,15 @@ pub(crate) fn assemble(
     let selected = active(&unit)?;
     if let Some(pixi) = pixi {
         pixi.validate_sequence(&selected.syntax().prefix)?;
+        if pixi
+            .channels()
+            .iter()
+            .any(|c| matches!(c.channel_idc, PixelChannelId::Alpha | PixelChannelId::Depth))
+        {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 auxiliary pixel channels".into(),
+            ));
+        }
     }
     Ok(unit)
 }

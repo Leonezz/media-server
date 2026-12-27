@@ -511,6 +511,7 @@ impl SelectedTrack {
                 config,
                 pixi,
                 content,
+                has_nclx,
                 ..
             } => {
                 let pts_ns = u64::try_from(sample.pts_ns.max(0)).map_err(|_| {
@@ -542,10 +543,7 @@ impl SelectedTrack {
                         sample.file_offset,
                         raw,
                     )?;
-                    let unit = match content {
-                        Some(ci) => unit.with_external_content(*ci)?,
-                        None => unit,
-                    };
+                    let unit = crate::av2::apply_content(unit, *content, *has_nclx, changed)?;
                     let mut constraint = self.av2_constraint;
                     // §3.3.5 also covers a zero trex default with no trun
                     // override. The non-sync bit is clear in that case.

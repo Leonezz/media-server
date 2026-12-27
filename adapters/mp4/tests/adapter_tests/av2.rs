@@ -2,6 +2,8 @@
 //! records contain three temporal units, including a delayed display.
 #[path = "av2/content.rs"]
 mod content;
+#[path = "av2/parameters.rs"]
+mod parameters;
 
 use super::*;
 use codec_av2::{
