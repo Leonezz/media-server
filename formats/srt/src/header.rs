@@ -118,8 +118,8 @@ control_types! {
     /// Requests removal of the specified message.
     #[inspect(label = "DROPREQ")]
     DropReq = 0x0007,
-    /// Reports a processing error at the receiver.
-    #[inspect(label = "PEERERROR")]
+    /// Reports a processing error at the receiver in the type-specific header word.
+    #[inspect(label = "PEERERROR", spec = media_standards::SRT_DRAFT_01, clause = "3.2.10")]
     PeerError = 0x0008,
     /// Identifies a user-defined control message.
     #[inspect(label = "User-Defined Type", status = private)]
@@ -260,7 +260,8 @@ pub struct ControlPacketHeader {
     pub control_type: ControlType,
     /// 16-bit control subtype or extended message type identifier.
     pub subtype: u16,
-    /// Control-type-specific 32-bit header field.
+    /// Control-type-specific 32-bit word. For PEERERROR this holds the peer error code.
+    #[wire(syntax = "3.2")]
     pub type_specific_info: u32,
     /// Packet timestamp in microseconds relative to connection start.
     pub timestamp_us: u32,
