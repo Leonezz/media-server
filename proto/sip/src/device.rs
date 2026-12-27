@@ -1,6 +1,10 @@
 //! Sans-I/O GB/T 28181 SIP device/client engine.
 
-use std::{net::IpAddr, time::Duration};
+use std::{
+    collections::VecDeque,
+    net::IpAddr,
+    time::{Duration, Instant},
+};
 
 use sip_formats::{
     CatalogItem, Gb28181Sdp, GbDeviceId, GbMediaTransport, GbPtzCommand, ManscdpMessage,
@@ -75,8 +79,21 @@ pub enum Gb28181DeviceEvent {
     },
 }
 
+/// RFC 3261 §13.3.1.4 and RFC 6026 §8.7 use 64 times the default T1.
+pub const INVITE_ACK_TIMEOUT: Duration = crate::SIP_64_T1;
+pub(super) const MAX_RETIRED_INVITES: usize = 64;
+
+// Keep only the transaction identity, never the SDP, listener or media owner.
+struct RetiredInvite {
+    expires_at: Instant,
+    key: [String; 4],
+}
+
+fn invite_key(msg: &SipMessage) -> [&str; 4] {
+    ["Call-ID", "CSeq", "Via", "From"].map(|name| msg.header(name).unwrap_or_default())
+}
+
 struct PendingRegister {
-    call_id: String,
     cseq: u32,
     expires: Option<u32>,
 }
@@ -109,15 +126,19 @@ pub struct Gb28181DeviceEngine {
     sn: u32,
     digest_nc: u32,
     register_auth_attempts: u8,
+    register_call_id: String,
     pending_register: Option<PendingRegister>,
     registered: bool,
     dialog: Option<DeviceDialog>,
+    retired: VecDeque<RetiredInvite>,
     active_to_tag: String,
 }
 
 impl Gb28181DeviceEngine {
     pub fn new(cfg: Gb28181DeviceConfig) -> Self {
         Self {
+            // RFC 3261 §10.2.4: one Call-ID across renewals, a new one after restart.
+            register_call_id: format!("reg-{:016x}@{}", rand::random::<u64>(), cfg.local_host),
             cfg,
             cseq: 1,
             sn: 1,
@@ -126,6 +147,7 @@ impl Gb28181DeviceEngine {
             pending_register: None,
             registered: false,
             dialog: None,
+            retired: VecDeque::new(),
             active_to_tag: "dev-tag-1".to_owned(),
         }
     }
@@ -141,10 +163,22 @@ impl Gb28181DeviceEngine {
     }
 
     /// The transport owner expires the unconfirmed answer and its listener together.
-    pub fn expire_unconfirmed_invite(&mut self) {
+    pub fn expire_unconfirmed_invite(&mut self, now: Instant) {
         if self.awaiting_invite_ack() {
-            self.dialog = None;
+            self.retire_dialog(now);
         }
+    }
+
+    fn retire_dialog(&mut self, now: Instant) -> Option<DeviceDialog> {
+        let dialog = self.dialog.take()?;
+        // Capacity is reserved when accepting the INVITE. An unrelated new
+        // transaction cannot evict an old one that can still be retransmitted.
+        debug_assert!(self.retired.len() < MAX_RETIRED_INVITES);
+        self.retired.push_back(RetiredInvite {
+            expires_at: now + INVITE_ACK_TIMEOUT,
+            key: invite_key(dialog.transaction()).map(str::to_owned),
+        });
+        Some(dialog)
     }
 
     pub fn is_registered(&self) -> bool {
@@ -172,7 +206,6 @@ impl Gb28181DeviceEngine {
             self.register_auth_attempts = 0;
         }
         let cseq = self.next_cseq();
-        let call_id = format!("reg-{}@{}", self.cfg.device_id, self.cfg.local_host);
         let uri = SipUri::parse(&format!(
             "sip:{}@{}",
             self.cfg.server_id, self.cfg.server_domain
@@ -198,7 +231,7 @@ impl Gb28181DeviceEngine {
                 "To",
                 format!("<sip:{}@{}>", self.cfg.device_id, self.cfg.server_domain),
             )
-            .with_header("Call-ID", call_id.clone())
+            .with_header("Call-ID", self.register_call_id.clone())
             .with_header("CSeq", format!("{cseq} REGISTER"))
             .with_header(
                 "Contact",
@@ -217,11 +250,7 @@ impl Gb28181DeviceEngine {
         if let Some(auth) = authorization {
             msg = msg.with_header("Authorization", auth);
         }
-        self.pending_register = Some(PendingRegister {
-            call_id,
-            cseq,
-            expires,
-        });
+        self.pending_register = Some(PendingRegister { cseq, expires });
         Ok(msg)
     }
 
@@ -237,13 +266,17 @@ impl Gb28181DeviceEngine {
 
     pub fn build_bye(
         &mut self,
+        now: Instant,
         server: std::net::SocketAddr,
     ) -> SipProtoResult<Option<SipMessage>> {
-        let Some(DeviceDialog::Answered { reply, .. }) = self.dialog.take() else {
+        if self.dialog.is_none() {
+            return Ok(None);
+        }
+        let uri = SipUri::parse(&format!("sip:{}@{server}", self.cfg.server_id))?;
+        let Some(DeviceDialog::Answered { reply, .. }) = self.retire_dialog(now) else {
             return Ok(None);
         };
         let cseq = self.next_cseq();
-        let uri = SipUri::parse(&format!("sip:{}@{server}", self.cfg.server_id))?;
         let msg = SipMessage::request(SipMethod::Bye, uri)
             .with_header(
                 "Via",
@@ -296,7 +329,11 @@ impl Gb28181DeviceEngine {
             .with_body("Application/MANSCDP+xml", xml))
     }
 
-    pub fn handle_message(&mut self, msg: SipMessage) -> SipProtoResult<Vec<Gb28181DeviceEvent>> {
+    pub fn handle_message(
+        &mut self,
+        now: Instant,
+        msg: SipMessage,
+    ) -> SipProtoResult<Vec<Gb28181DeviceEvent>> {
         match &msg.start_line {
             SipStartLine::Response { status_code, .. } => {
                 let cseq = msg.cseq()?;
@@ -304,7 +341,7 @@ impl Gb28181DeviceEngine {
                     let Some(pending) = self.pending_register.as_ref() else {
                         return Ok(Vec::new());
                     };
-                    if msg.call_id() != Some(pending.call_id.as_str())
+                    if msg.call_id() != Some(self.register_call_id.as_str())
                         || cseq.number != pending.cseq
                     {
                         return Ok(Vec::new());
@@ -360,14 +397,25 @@ impl Gb28181DeviceEngine {
                         self.register_auth_attempts = 0;
                         self.pending_register = None;
                         self.registered = pending_expires != Some(0);
-                        return Ok(vec![Gb28181DeviceEvent::Registered]);
+                        if self.registered {
+                            return Ok(vec![Gb28181DeviceEvent::Registered]);
+                        }
+                        let mut events = Vec::new();
+                        if let Some(dialog) = self.retire_dialog(now)
+                            && let Some(call_id) = dialog.transaction().call_id()
+                        {
+                            events.push(Gb28181DeviceEvent::StopMedia {
+                                call_id: call_id.to_owned(),
+                            });
+                        }
+                        return Ok(events);
                     }
                 }
                 Ok(Vec::new())
             }
             SipStartLine::Request { method, .. } => match method {
                 SipMethod::Message => self.handle_inbound_manscdp(&msg),
-                SipMethod::Invite => self.handle_inbound_invite(&msg),
+                SipMethod::Invite => self.handle_inbound_invite(now, &msg),
                 SipMethod::Ack => {
                     if let Some(DeviceDialog::Answered {
                         reply,
@@ -399,7 +447,7 @@ impl Gb28181DeviceEngine {
                             &self.active_to_tag,
                         ))]);
                     }
-                    self.dialog = None;
+                    self.retire_dialog(now);
                     Ok(vec![
                         Gb28181DeviceEvent::Send(device_reply(
                             &msg,
@@ -478,14 +526,23 @@ impl Gb28181DeviceEngine {
 
     fn handle_inbound_invite(
         &mut self,
+        now: Instant,
         msg: &SipMessage,
     ) -> SipProtoResult<Vec<Gb28181DeviceEvent>> {
+        while self
+            .retired
+            .front()
+            .is_some_and(|entry| now >= entry.expires_at)
+        {
+            self.retired.pop_front();
+        }
+        let key = invite_key(msg);
+        if self.retired.iter().any(|entry| entry.key == key) {
+            // Absorb delayed INVITEs even after BYE has released the input.
+            return Ok(Vec::new());
+        }
         if let Some(dialog) = &self.dialog {
-            let active = dialog.transaction();
-            if ["Call-ID", "CSeq", "Via", "From"]
-                .into_iter()
-                .all(|name| msg.header(name) == active.header(name))
-            {
+            if key == invite_key(dialog.transaction()) {
                 return Ok(match dialog {
                     DeviceDialog::Binding { .. } => Vec::new(),
                     DeviceDialog::Answered { reply, .. } => {
@@ -497,6 +554,14 @@ impl Gb28181DeviceEngine {
                 msg,
                 486,
                 "Busy Here",
+                &self.active_to_tag,
+            ))]);
+        }
+        if self.retired.len() == MAX_RETIRED_INVITES {
+            return Ok(vec![Gb28181DeviceEvent::Send(device_reply(
+                msg,
+                503,
+                "Service Unavailable",
                 &self.active_to_tag,
             ))]);
         }
@@ -516,9 +581,7 @@ impl Gb28181DeviceEngine {
             .parse::<IpAddr>()
             .map(|ip| ip.to_canonical());
         if remote_ip != Ok(expected)
-            || expected.is_unspecified()
-            || expected.is_multicast()
-            || matches!(expected, IpAddr::V4(ip) if ip.is_broadcast())
+            || !crate::is_unicast_media_ip(expected)
             || (offer.media_port == 0 && offer.transport != GbMediaTransport::TcpActive)
         {
             return Ok(vec![Gb28181DeviceEvent::Send(device_reply(

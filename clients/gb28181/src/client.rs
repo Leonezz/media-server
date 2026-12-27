@@ -14,6 +14,7 @@ use mpegps_adapter::{
 use sip_formats::{
     GbDeviceId, GbMediaTransport, GbPtzCommand, SipFrameStatus, SipMessage, extract_sip_frame,
 };
+use sip_proto::device::INVITE_ACK_TIMEOUT;
 use sip_proto::{ActiveDeviceMedia, Gb28181DeviceConfig, Gb28181DeviceEngine, Gb28181DeviceEvent};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -27,10 +28,12 @@ use yams_diagnostics::FailureCount;
 
 use crate::errors::{Gb28181ClientError, Gb28181ClientResult};
 
-/// Parsed `sip://[device_id[:password]@]host:port[/server_id]?transport=udp|tcp&channel=...` URL.
+/// Parsed `sip://[device_id[:password]@]host:port[/server_id]?transport=udp|tcp&channel=...&mediaIp=...` URL.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Gb28181TargetUrl {
     pub server_addr: SocketAddr,
+    /// An explicitly trusted media gateway. Defaults to the SIP peer.
+    pub media_ip: Option<IpAddr>,
     pub server_id: GbDeviceId,
     pub domain: String,
     pub device_id: GbDeviceId,
@@ -43,6 +46,7 @@ impl std::fmt::Debug for Gb28181TargetUrl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gb28181TargetUrl")
             .field("server_addr", &self.server_addr)
+            .field("media_ip", &self.media_ip)
             .field("server_id", &self.server_id)
             .field("domain", &self.domain)
             .field("device_id", &self.device_id)
@@ -96,16 +100,35 @@ impl Gb28181TargetUrl {
         let mut channel_id = default_ch;
         let mut domain = server_id.as_str()[..10].to_owned();
         let mut use_tcp_sip = false;
+        let mut media_ip = None;
         for (k, v) in url.query_pairs() {
             match k.as_ref() {
                 "channel" => channel_id = GbDeviceId::try_new(v.as_ref())?,
                 "domain" => domain = v.into_owned(),
                 "transport" => use_tcp_sip = v.eq_ignore_ascii_case("tcp"),
+                "mediaIp" => {
+                    if media_ip.is_some() {
+                        return Err(Gb28181ClientError::InvalidTarget("duplicate mediaIp"));
+                    }
+                    let gateway = v
+                        .parse::<IpAddr>()
+                        .map_err(|_| Gb28181ClientError::InvalidTarget("expected numeric mediaIp"))?
+                        .to_canonical();
+                    if gateway.is_ipv4() != ip.to_canonical().is_ipv4()
+                        || !sip_proto::is_unicast_media_ip(gateway)
+                    {
+                        return Err(Gb28181ClientError::InvalidTarget(
+                            "mediaIp must be unicast in the SIP address family",
+                        ));
+                    }
+                    media_ip = Some(gateway);
+                }
                 _ => {}
             }
         }
         Ok(Self {
             server_addr: SocketAddr::new(ip, port),
+            media_ip,
             server_id,
             domain,
             device_id,
@@ -136,7 +159,7 @@ impl Gb28181ClientConfig {
                 password,
                 server_id: target.server_id.clone(),
                 server_domain: target.domain.clone(),
-                expected_media_ip: target.server_addr.ip(),
+                expected_media_ip: target.media_ip.unwrap_or_else(|| target.server_addr.ip()),
                 local_host: "127.0.0.1".to_owned(),
                 local_port: 0,
                 transport: if target.use_tcp_sip {
@@ -281,11 +304,18 @@ impl SipTransport {
                 }
             }
             Self::Tcp { stream, buf } => loop {
-                if let SipFrameStatus::Frame { len } = extract_sip_frame(buf)? {
-                    let frame = buf.split_to(len);
-                    let text = std::str::from_utf8(&frame)
-                        .map_err(|_| sip_formats::SipFormatError::InvalidUtf8)?;
-                    return Ok(SipMessage::parse_text(text)?);
+                match extract_sip_frame(buf)? {
+                    SipFrameStatus::NeedMoreData => {}
+                    SipFrameStatus::KeepAlive(signal) => {
+                        bytes::Buf::advance(buf, signal.as_bytes().len());
+                        continue;
+                    }
+                    SipFrameStatus::Frame { len } => {
+                        let frame = buf.split_to(len);
+                        let text = std::str::from_utf8(&frame)
+                            .map_err(|_| sip_formats::SipFormatError::InvalidUtf8)?;
+                        return Ok(SipMessage::parse_text(text)?);
+                    }
                 }
                 let n = stream.read(scratch).await?;
                 if n == 0 {
@@ -452,7 +482,7 @@ impl Gb28181DeviceClient {
                         DeviceMedia::Waiting(input) => *input,
                         DeviceMedia::Running(active) => active.finish().await?,
                     };
-                    let bye = engine.build_bye(server_addr)?;
+                    let bye = engine.build_bye(tokio::time::Instant::now().into_std(), server_addr)?;
                     let _ = tokio::time::timeout(connect_timeout, transport.finish(&mut outbox, bye)).await;
                     return Ok(input.report);
                 }
@@ -460,7 +490,7 @@ impl Gb28181DeviceClient {
                     return Err(Gb28181ClientError::RegisterTimeout);
                 }
                 _ = tokio::time::sleep_until(ack_by.unwrap_or(register_deadline)), if ack_by.is_some() => {
-                    engine.expire_unconfirmed_invite();
+                    engine.expire_unconfirmed_invite(tokio::time::Instant::now().into_std());
                     pending_passive_listener = None;
                     ack_by = None;
                 }
@@ -470,7 +500,7 @@ impl Gb28181DeviceClient {
                 }
                 res = transport.advance(&mut outbox, &mut scratch) => {
                     let Some(msg) = res? else {continue};
-                    let events = engine.handle_message(msg)?;
+                    let events = engine.handle_message(tokio::time::Instant::now().into_std(), msg)?;
                     for ev in events {
                         match ev {
                             Gb28181DeviceEvent::Send(out) => outbox.queue(&out)?,
@@ -524,7 +554,7 @@ impl Gb28181DeviceClient {
                 }
                 res = state.advance() => {
                     if matches!(res, Ok(None)) { continue; }
-                    let bye = engine.build_bye(server_addr)?;
+                    let bye = engine.build_bye(tokio::time::Instant::now().into_std(), server_addr)?;
                     let _ = tokio::time::timeout(connect_timeout, transport.finish(&mut outbox, bye)).await;
                     if let Some(report) = res? { return Ok(report); }
                 }
@@ -533,7 +563,6 @@ impl Gb28181DeviceClient {
     }
 }
 
-const INVITE_ACK_TIMEOUT: Duration = Duration::from_secs(32);
 const MEDIA_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn stream_ps_rtp(
@@ -694,6 +723,24 @@ fn hex_digit(b: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn tcp_sip_skips_leading_crlf_without_consuming_message_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut transport = SipTransport::Tcp {
+            stream,
+            buf: BytesMut::new(),
+        };
+        server.write_all(b"\r\nSIP/2.0 200 OK\r\nContent-Length: 4\r\n\r\n\r\n\r\n\r\n\r\nSIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        server.shutdown().await.unwrap();
+        let mut scratch = [0; 1];
+        assert_eq!(transport.recv(&mut scratch).await.unwrap().body, "\r\n\r\n");
+        assert!(transport.recv(&mut scratch).await.unwrap().body.is_empty());
+    }
+
     #[test]
     fn sip_outbox_advances_only_the_first_frame_and_rejects_write_zero() {
         let mut out = SipOutbox::new(Duration::from_secs(3));
@@ -743,6 +790,44 @@ mod tests {
         drop(work);
         assert!(tx.is_closed());
         let _rebound = TcpListener::bind(addr).await.unwrap();
+    }
+
+    #[test]
+    fn target_pins_only_the_configured_media_gateway() {
+        for (url, expected) in [
+            ("sip://192.0.2.1:5060", "192.0.2.1"),
+            (
+                "sip://192.0.2.1:5060?transport=tcp&mediaIp=192.0.2.2",
+                "192.0.2.2",
+            ),
+            (
+                "sip://[2001:db8::1]?mediaIp=2001%3Adb8%3A%3A2",
+                "2001:db8::2",
+            ),
+        ] {
+            let target = Gb28181TargetUrl::parse(url).unwrap();
+            let cfg = Gb28181ClientConfig::from_target(&target, String::new());
+            assert_eq!(
+                cfg.device.expected_media_ip,
+                expected.parse::<IpAddr>().unwrap()
+            );
+            assert_eq!(cfg.server_addr, target.server_addr);
+        }
+        for invalid in [
+            "",
+            "invalid",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "192.0.2.2&mediaIp=192.0.2.3",
+            "::ffff:224.0.0.1",
+        ] {
+            assert!(
+                Gb28181TargetUrl::parse(&format!("sip://192.0.2.1?mediaIp={invalid}")).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

@@ -66,10 +66,8 @@ impl Gb28181ServerConfig {
             ));
         }
         if let Some(ip) = self.announced_media_ip
-            && (ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_ipv4() != self.address.is_ipv4()
-                || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast()))
+            && (!sip_proto::is_unicast_media_ip(ip)
+                || ip.to_canonical().is_ipv4() != self.address.to_canonical().is_ipv4())
         {
             return Err(Gb28181ServerError::InvalidConfig(
                 "announced_media_ip must be a unicast address in the listener address family",

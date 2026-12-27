@@ -959,15 +959,44 @@ impl TextInspect for SipMessage {
     }
 }
 
+/// RFC 5626 §3.5.1 transport keep-alives, outside SIP messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SipKeepAlive {
+    Ping,
+    Pong,
+}
+
+impl SipKeepAlive {
+    pub const fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Ping => b"\r\n\r\n",
+            Self::Pong => b"\r\n",
+        }
+    }
+}
+
 /// Framing status for streaming SIP over TCP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SipFrameStatus {
     NeedMoreData,
+    KeepAlive(SipKeepAlive),
     Frame { len: usize },
 }
 
 /// Inspect a TCP receive buffer for one complete SIP message (`\r\n\r\n` + `Content-Length`).
 pub fn extract_sip_frame(buf: &[u8]) -> SipFormatResult<SipFrameStatus> {
+    // RFC 3261 §7.5 allows leading CRLFs. Keep an ambiguous prefix until
+    // another byte distinguishes a single CRLF from a split ping.
+    let ping = SipKeepAlive::Ping.as_bytes();
+    if buf.starts_with(ping) {
+        return Ok(SipFrameStatus::KeepAlive(SipKeepAlive::Ping));
+    }
+    if ping.starts_with(buf) {
+        return Ok(SipFrameStatus::NeedMoreData);
+    }
+    if buf.starts_with(SipKeepAlive::Pong.as_bytes()) {
+        return Ok(SipFrameStatus::KeepAlive(SipKeepAlive::Pong));
+    }
     let search_end = buf.len().min(MAX_SIP_HEADER_BYTES + 4);
     let Some(sep_pos) = buf[..search_end].windows(4).position(|w| w == b"\r\n\r\n") else {
         if buf.len() > MAX_SIP_HEADER_BYTES + 4 {
