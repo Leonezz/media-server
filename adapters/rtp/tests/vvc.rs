@@ -609,15 +609,29 @@ fn sdp_parameter_sets_can_bootstrap_an_idr_with_in_band_aps() {
         .sequence_number(1)
         .timestamp(3_000)
         .build();
-    let packet = VvcPacketizer::try_new(VvcDonMode::InOrder)
-        .unwrap()
-        .packetize(&header, 1400, &nals)
-        .unwrap()
-        .pop()
-        .unwrap();
-    assert!(matches!(payload(&packet), VvcRtpPayload::Aggregation(_)));
+    let aggregate = |units: &[VvcNalUnit]| {
+        let mut packets = VvcPacketizer::try_new(VvcDonMode::InOrder)
+            .unwrap()
+            .packetize(&header, 1400, units)
+            .unwrap();
+        assert_eq!(packets.len(), 1);
+        let packet = packets.pop().unwrap();
+        assert!(matches!(payload(&packet), VvcRtpPayload::Aggregation(_)));
+        packet
+    };
+    let full = key
+        .units()
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect::<Vec<_>>();
     let now = Instant::now();
-    for (signalled, abandon) in [(false, false), (true, false), (true, true)] {
+    for (signalled, abandon, first) in [
+        (false, false, &nals),
+        (true, false, &nals),
+        (true, true, &nals),
+        (true, false, &full),
+        (true, true, &full),
+    ] {
         let mut rx = RtpIngestTrackEngine::from_sdp(
             SDPMediaType::Video,
             &media.rtpmap,
@@ -626,7 +640,7 @@ fn sdp_parameter_sets_can_bootstrap_an_idr_with_in_band_aps() {
             GAP,
         )
         .unwrap();
-        let out = rx.push_rtp(now, packet.clone()).unwrap();
+        let out = rx.push_rtp(now, aggregate(first)).unwrap();
         if !signalled {
             assert!(out.frames.is_empty() && !out.rejected_packets.is_empty());
             continue;
@@ -645,11 +659,11 @@ fn sdp_parameter_sets_can_bootstrap_an_idr_with_in_band_aps() {
         };
         assert!(matches!(config.as_ref(), VideoConfig::Vvc(c) if c.as_ref() == cfg));
         assert_eq!(unit.config(), cfg);
-        assert_eq!(unit.units().len(), nals.len());
+        assert_eq!(unit.units().len(), first.len());
 
         // After loss the original SDP still supplies SPS/PPS. This IDR carries
         // both APS itself and does not need any in-band state from sequence 1.
-        let mut next = packet.clone();
+        let mut next = aggregate(&nals);
         next.header.sequence_number = 3;
         next.header.timestamp = 9_000;
         assert!(rx.push_rtp(now, next).unwrap().frames.is_empty());
@@ -662,9 +676,18 @@ fn sdp_parameter_sets_can_bootstrap_an_idr_with_in_band_aps() {
         assert!(out.rejected_packets.is_empty() && !out.inband_config_updated);
         assert!(rx.poll_timeout().is_none());
         let recovered = out.into_media_frames();
-        assert!(matches!(recovered.as_slice(), [
-            MediaFrame::Video { payload: VideoFrameUnit::Vvc { unit: refreshed }, .. }
-        ] if refreshed == unit));
+        let [
+            MediaFrame::Video {
+                payload: VideoFrameUnit::Vvc { unit: refreshed },
+                ..
+            },
+        ] = recovered.as_slice()
+        else {
+            panic!()
+        };
+        assert_eq!(refreshed.config(), unit.config());
+        assert!(refreshed.units().iter().map(|(nal, _)| nal).eq(&nals));
+        assert!(!refreshed.follows(&unit.position()));
         assert_eq!(recovered[0].get_presentation_timestamp_ns(), 66_666_666);
     }
 }
