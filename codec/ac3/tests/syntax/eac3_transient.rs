@@ -137,18 +137,23 @@ fn every_block_and_both_fades_match_nonrecursive_synthesis() {
 fn adjacent_and_out_of_order_announcements_use_only_unmodified_samples() {
     let dry = timed_vector(None, None);
     let mut baseline = decoder();
-    let input: Vec<_> = (0..3)
+    let input: Vec<_> = (0..4)
         .flat_map(|_| baseline.decode_pcm(&dry, None).unwrap().samples)
         .collect();
     // In the first case the second delay line reads across the first
     // correction. In the second case a later announcement executes first.
-    for first in [1792, 4092] {
+    // In the last case the first correction ends at sample 2304.
+    // Even with the next event already announced, no delay line is
+    // needed for several blocks before its first source at sample 4356.
+    for (first, second) in [(1792, 1024), (4092, 1024), (2048, 4092)] {
         let mut d = decoder();
         let mut output = d.decode_pcm(&signal(first, 255), None).unwrap().samples;
-        output.extend(d.decode_pcm(&signal(1024, 255), None).unwrap().samples);
-        output.extend(d.decode_pcm(&dry, None).unwrap().samples);
+        output.extend(d.decode_pcm(&signal(second, 255), None).unwrap().samples);
+        for _ in 0..2 {
+            output.extend(d.decode_pcm(&dry, None).unwrap().samples);
+        }
         let a = reference(&input, usize::from(first), 255);
-        let b = reference(&input, 1536 + 1024, 255);
+        let b = reference(&input, 1536 + usize::from(second), 255);
         for (i, &actual) in output.iter().enumerate() {
             let expected = a[i] + b[i] - f64::from(input[i]);
             assert!((f64::from(actual) - expected).abs() < 1e-8, "{first} {i}");

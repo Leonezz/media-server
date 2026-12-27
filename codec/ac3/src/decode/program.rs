@@ -11,7 +11,10 @@ use super::{
     enhanced::{decode_audio, frame_seed},
     ordered,
 };
-use crate::{Ac3Error, Eac3Config, Eac3Frame, Eac3Packet, Eac3ProgramId, eac3::FrameAddress};
+use crate::{
+    Ac3Error, Eac3Config, Eac3Frame, Eac3Packet, Eac3Program, Eac3ProgramId, Eac3Route,
+    eac3::FrameAddress,
+};
 
 /// Independent-only rendering is the compatible presentation. Complete
 /// rendering applies replacements and extra channels for just this programme.
@@ -27,11 +30,31 @@ impl Default for Eac3Selection {
     }
 }
 
+struct SelectedProgram<'a> {
+    program: Eac3Program<'a>,
+    routes: Option<Vec<Eac3Route>>,
+}
+
 impl Eac3Selection {
     pub const fn id(self) -> Eac3ProgramId {
         match self {
             Self::Independent(id) | Self::Complete(id) => id,
         }
+    }
+
+    /// Check presence and speaker routing before counting this packet
+    /// towards a seek. Independent playback never routes dependents.
+    pub fn validate_program(self, packet: &Eac3Packet) -> Result<(), Ac3Error> {
+        self.resolve(packet).map(drop)
+    }
+
+    fn resolve(self, packet: &Eac3Packet) -> Result<SelectedProgram<'_>, Ac3Error> {
+        let program = packet.program(self.id())?;
+        let routes = match self {
+            Self::Complete(_) if !program.dependents().is_empty() => Some(program.routes()?),
+            _ => None,
+        };
+        Ok(SelectedProgram { program, routes })
     }
 
     fn includes(self, address: FrameAddress) -> bool {
@@ -255,16 +278,10 @@ impl WireInspectWith<PacketRead<'_>> for DecodedPcm<Eac3Packet> {
         if let Some(config) = ctx.config {
             packet.validate_config(config)?;
         }
-        let program = packet.program(selection.id())?;
-        let dependent_count = match selection {
-            Eac3Selection::Independent(_) => 0,
-            Eac3Selection::Complete(_) => program.dependents().len(),
-        };
+        let SelectedProgram { program, routes } = selection.resolve(&packet)?;
+        let dependent_count = routes.as_ref().map_or(0, |_| program.dependents().len());
         ctx.decoder.dependents.truncate(dependent_count);
         let width = 1 + dependent_count;
-        let routes = (dependent_count != 0)
-            .then(|| program.routes())
-            .transpose()?;
         if let Some(frames) = ctx.frames {
             let mut first_block = 0;
             for ((start, group), decoded) in program.groups().zip(streams.chunks_exact_mut(width)) {
@@ -322,7 +339,7 @@ fn independent_pcm(streams: Vec<DecodedStream>) -> (Vec<Channel>, Vec<f32>) {
 /// Render each source once into its own destination slot. Simultaneous
 /// dependent frames share the group's interval, including short groups.
 fn interleave(
-    routes: Vec<crate::Eac3Route>,
+    routes: Vec<Eac3Route>,
     streams: &[DecodedStream],
     width: usize,
     n: usize,

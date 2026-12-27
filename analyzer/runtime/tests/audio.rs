@@ -1124,27 +1124,41 @@ fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
     [id, &size, body].concat()
 }
 
+fn eac3_recording<'a>(
+    segment_ns: u32,
+    multiplier: f32,
+    frames: impl IntoIterator<Item = (u8, &'a [u8])>,
+) -> AnalysisSession {
+    let mut bytes = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".to_vec();
+    bytes.extend(element(
+        b"\x15\x49\xa9\x66",
+        &element(b"\x2a\xd7\xb1", &segment_ns.to_be_bytes()),
+    ));
+    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x02\x86\x86A_EAC3".to_vec();
+    entry.extend(element(b"\x23\x31\x4f", &multiplier.to_be_bytes()));
+    bytes.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
+    bytes.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+    for (tick, payload) in frames {
+        let mut packet = vec![0x81, 0, tick, 0x80];
+        packet.extend_from_slice(payload);
+        bytes.extend(element(&[0xa3], &packet));
+    }
+    Inputs::from_bytes("ticks.mka", bytes.into(), None).unwrap()
+}
+
 #[test]
 fn coarse_matroska_ticks_preserve_pcm_without_concealing_a_missing_packet() {
     use analyzer_runtime::context::decode_audio_interval;
     let source = open(MOVIE);
     let ids = track(&source, 3);
     let recording = |segment_ns: u32, multiplier: f32, times: &[u8]| {
-        let mut bytes = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".to_vec();
-        bytes.extend(element(
-            b"\x15\x49\xa9\x66",
-            &element(b"\x2a\xd7\xb1", &segment_ns.to_be_bytes()),
-        ));
-        let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x02\x86\x86A_EAC3".to_vec();
-        entry.extend(element(b"\x23\x31\x4f", &multiplier.to_be_bytes()));
-        bytes.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
-        bytes.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
-        for (&id, &tick) in ids.iter().zip(times) {
-            let mut packet = vec![0x81, 0, tick, 0x80];
-            packet.extend_from_slice(&MOVIE[source.frame(id).unwrap().payload_range.clone()]);
-            bytes.extend(element(&[0xa3], &packet));
-        }
-        Inputs::from_bytes("ticks.mka", bytes.into(), None).unwrap()
+        let frames = ids.iter().zip(times).map(|(&id, &tick)| {
+            (
+                tick,
+                &MOVIE[source.frame(id).unwrap().payload_range.clone()],
+            )
+        });
+        eac3_recording(segment_ns, multiplier, frames)
     };
     let pcm = |s: &AnalysisSession| {
         decode_audio_interval(
@@ -1566,6 +1580,35 @@ fn eac3_short_packets_keep_the_furthest_announcement_only_while_audible() {
     bytes[dry.len()..dry.len() * 2].copy_from_slice(&event);
     let s = Inputs::from_bytes("short.eac3", bytes.into(), None).unwrap();
     let control = Inputs::from_bytes("dry.eac3", dry.repeat(19).into(), None).unwrap();
+
+    // One missing 256-sample block after record 0, then exactly 16
+    // contiguous predecessors for record 17 and 17 for record 18.
+    let gap = eac3_recording(
+        1_000_000,
+        1.,
+        (0..19).map(|i| {
+            let tick = if i == 0 { 0 } else { ((i + 1) * 16 + 1) / 3 };
+            (tick as u8, dry.as_slice())
+        }),
+    );
+    let err = playback()
+        .audio()
+        .decode_audio(&gap, FrameId(17))
+        .unwrap_err();
+    assert_eq!(
+        yams_diagnostics::DiagnosticReport::capture(&err).code(),
+        "audio.missing_history"
+    );
+    let seek = playback().audio().decode_audio(&gap, FrameId(18)).unwrap();
+    assert_eq!(
+        seek.samples,
+        playback()
+            .audio()
+            .decode_audio(&control, FrameId(18))
+            .unwrap()
+            .samples
+    );
+
     let signal = AudioOrigin {
         frame_id: FrameId(1),
         bits: 184 * 8 + 78..184 * 8 + 97,
@@ -1592,6 +1635,39 @@ fn eac3_short_packets_keep_the_furthest_announcement_only_while_audible() {
             assert_eq!(w.kind == AudioWindowKind::TimeScaling, corrected);
             assert_eq!(w.current.sources.contains(&signal), corrected);
         }
+    }
+}
+
+#[test]
+fn eac3_preroll_rejects_only_selected_route_conflicts_before_older_errors() {
+    // A second dependent with substream ID 1 and a matching CRC claims
+    // the same top centre as dependent 0. Inventory still includes both.
+    let mut duplicate = PROGRAMMES[384..512].to_vec();
+    duplicate[2] = 0x48;
+    duplicate[126..].copy_from_slice(&[0xfa, 0x7b]);
+    let mut bytes = [&PROGRAMMES[..512], &duplicate].concat().repeat(3);
+    let mut s = Inputs::from_bytes("routes.eac3", bytes.clone().into(), None).unwrap();
+    let mut cursor = playback().audio();
+    let id = FrameId(2);
+    assert_eq!(
+        cursor.decode_audio(&s, id).unwrap().layout,
+        ChannelLayout::mono()
+    );
+    bytes[383] ^= 1;
+    s.source = analyzer_core::ByteSource::from_bytes("routes.eac3", bytes.into());
+    for (selection, code, frame) in [
+        (AudioProgram::Complete(0), "eac3.conflicting_channel", 1),
+        (AudioProgram::Independent(0), "ac3.crc", 0),
+    ] {
+        let mut decoder = cursor.fresh();
+        decoder.select_program(Some(selection));
+        let error = decoder.decode_audio(&s, id).unwrap_err();
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), code, "{report}");
+        assert!(
+            report.to_string().contains(&format!("frame_id={frame}")),
+            "{report}"
+        );
     }
 }
 
