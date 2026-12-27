@@ -1,5 +1,6 @@
 //! Commit completed requests, recover missing media and verify ordered EOF.
 //! Response-local sample positions become visible only after delivery succeeds.
+use httpfmp4_client::engine::MpegTsBoundary;
 use httpfmp4_client::segmented::{MediaProgress, SegmentContinuation, TrackInput};
 
 use super::{
@@ -129,8 +130,7 @@ impl HlsPullEngine {
                     track.missing_segment_attempts.remove(&msn);
                     track.mark_segment_consumed(msn);
                 }
-                track.demux.reset_transport();
-                track.require_random_access();
+                track.skip_media();
             }
             (
                 attempts,
@@ -232,6 +232,7 @@ impl HlsPullEngine {
                         }),
                 );
                 SegmentContinuation::resume(&mut progress.samples)
+                    .with_mpegts_tail(&mut track.ts_tail)
                     .with_discontinuity_sequence(disc_seq)
             }
         };
@@ -243,6 +244,48 @@ impl HlsPullEngine {
             sequencer: &mut self.sequencer,
             awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
             chunk_counter: None,
+        }
+    }
+
+    /// Only an ended rendition can certify the final access unit. Shutdown,
+    /// missing media, a variant switch or a discontinuity cannot do so.
+    pub(crate) fn end_input(
+        &mut self,
+        role: HlsTrackRole,
+        boundary: MpegTsBoundary,
+    ) -> Option<TrackInput<'_>> {
+        let track = match role {
+            HlsTrackRole::Primary => &mut self.primary,
+            HlsTrackRole::Audio => self.audio.as_mut()?,
+        };
+        if (boundary == MpegTsBoundary::Stream && !track.is_finished()) || !track.demux.is_mpegts()
+        {
+            return None;
+        }
+        let sequence = track.active_discontinuity_sequence.unwrap_or(0);
+        let continuation = track
+            .progress
+            .as_mut()
+            .filter(|p| p.discontinuity == sequence)
+            .map(|p| SegmentContinuation::resume(&mut p.samples))
+            .unwrap_or_default()
+            .with_mpegts_tail(&mut track.ts_tail)
+            .with_discontinuity_sequence(sequence);
+        Some(TrackInput {
+            primary: role == HlsTrackRole::Primary,
+            require_complete: self.require_complete,
+            continuation,
+            demux: &mut track.demux,
+            sequencer: &mut self.sequencer,
+            awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
+            chunk_counter: None,
+        })
+    }
+
+    /// Commit the clock reset only after the old source map was consumed.
+    pub fn note_timeline_finished(&mut self, role: HlsTrackRole, next_sequence: u64) {
+        if let Some(track) = self.track_mut(role) {
+            track.note_discontinuity_sequence(next_sequence);
         }
     }
 

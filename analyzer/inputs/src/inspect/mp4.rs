@@ -274,6 +274,23 @@ impl WireInspectWith<CencSampleInspectCtx<'_>> for CencSampleLayout {
     }
 }
 
+pub(super) fn inspect_av2_config(
+    session: &AnalysisSession,
+    frame: Option<FrameId>,
+    slice: &Bytes,
+) -> (Bytes, SyntaxTree, Option<String>) {
+    let Some(config) = frame
+        .and_then(|id| session.mp4_description(id))
+        .and_then(|desc| desc.av2_config())
+    else {
+        return super::from_report(slice, super::Raw::inspect_bytes(slice.clone()));
+    };
+    super::from_report(
+        slice,
+        mp4_formats::boxes::Av2CodecConfiguration::inspect_bytes_with(slice.clone(), config.kind()),
+    )
+}
+
 pub(super) fn inspect_sample(
     session: &AnalysisSession,
     frame: Option<FrameId>,
@@ -313,7 +330,14 @@ pub(super) fn inspect_sample(
     if frame.kind == FrameKind::Unit && record.status != Mp4DescriptionStatus::Supported {
         return (raw, tree, error);
     }
-    let parsed = if let Some(audio) = crate::audio::binding(&frame.codec) {
+    let parsed = if let Some(config) = session
+        .mp4_description(frame.id)
+        .and_then(|desc| desc.av2_config())
+    {
+        Some(super::trace(
+            mp4_formats::boxes::Av2Sample::inspect_bytes_with(slice.clone(), config),
+        ))
+    } else if let Some(audio) = crate::audio::binding(&frame.codec) {
         audio
             .mp4_syntax(frame.kind, session.mp4_config(frame.id))
             .map(|syntax| {

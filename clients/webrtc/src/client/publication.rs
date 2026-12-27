@@ -7,7 +7,7 @@ use media_core::MediaFrame;
 use rtp_adapter::{engine::MAX_SAMPLE_BYTES, errors::RtpAdapterError};
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use tokio::{sync::mpsc, time};
-use webrtc_proto::negotiate::WhipSimulcastLayerSpec;
+use webrtc_proto::negotiate::{WhipSimulcastLayerSpec, webrtc_video_codec};
 
 use super::{
     WhipProbe, WhipPublishSpec,
@@ -139,7 +139,7 @@ fn video_codec(frame: &MediaFrame) -> WebRtcClientResult<Option<RtpVideoCodec>> 
         MediaFrame::Video { frame_info, .. } => frame_info.codec_id,
         _ => return Ok(None),
     };
-    Ok(Some(RtpVideoCodec::try_from(codec)?))
+    Ok(Some(webrtc_video_codec(codec)?))
 }
 
 fn record_probed_whip_frame(
@@ -178,7 +178,7 @@ async fn probe_initial_whip_frames(
     let mut buffered = Vec::new();
     let mut bytes = 0usize;
     let deadline = time::Instant::now() + Duration::from_secs(5);
-    let mut video_codec = probe.video.map(RtpVideoCodec::try_from).transpose()?;
+    let mut video_codec = probe.video.map(webrtc_video_codec).transpose()?;
     let mut audio_codec = probe
         .audio
         .map(webrtc_proto::negotiate::whip_audio_codec)

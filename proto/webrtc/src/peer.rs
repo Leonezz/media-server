@@ -227,14 +227,14 @@ struct FailureSample {
 }
 
 impl IceFailures {
-    fn record(&mut self, error: IceFailure) {
+    fn record(&mut self, now: Instant, error: IceFailure) {
         let slot = match error {
             IceFailure::StunRejection(_) => &mut self.stun_rejection,
             IceFailure::Gather(_) => &mut self.gather,
             IceFailure::Transaction(_) => &mut self.transaction,
             IceFailure::Relay(_) => &mut self.relay,
         };
-        if let Some(count) = slot.count.record() {
+        if let Some(count) = slot.count.record_at(now) {
             slot.pending = Some((count, error));
         }
     }
@@ -529,7 +529,7 @@ impl TransportEngine {
             poll: &poll,
         });
         for error in poll.failures {
-            self.failures.record(error);
+            self.failures.record(now, error);
         }
         self.transmits
             .extend(poll.transmits.into_iter().map(|tx| Transmit {
@@ -765,7 +765,7 @@ impl TransportEngine {
                     Ok(Some(batch)) => batch,
                     Ok(None) => return false,
                     Err(error) => {
-                        self.failures.record(error);
+                        self.failures.record(now, error);
                         return false;
                     }
                 };

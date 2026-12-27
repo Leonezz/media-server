@@ -260,15 +260,19 @@ fn info_exposes_matroska_track_identity_without_a_codec_provider() {
 
 #[test]
 fn parameter_users_identify_the_exact_avc_declaration_after_id_reuse() {
-    // Two identical SPS/PPS/IDR runs. Repeating an ID installs a new declaration.
+    // Exact in-band repeats keep the existing declarations. Change level_idc
+    // and constrained_intra_pred_flag while keeping both parameter IDs at 0.
     let sps: &[u8] = &[
         0x67, 0x64, 0, 0x0a, 0xac, 0xd3, 8, 0x36, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xc8,
         0x3c, 0x48, 0x94, 0xe0,
     ];
     let pps: &[u8] = &[0x68, 0xea, 0xa3, 0xcb, 0x22, 0xc0];
     let idr: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0xcf, 0xcc];
+    let mut next_sps = sps.to_vec();
+    next_sps[3] = 0x0b;
+    let next_pps: &[u8] = &[0x68, 0xea, 0xa3, 0xcb, 0xa2, 0xc0];
     let mut bytes = Vec::new();
-    for nal in [sps, pps, idr, sps, pps, idr] {
+    for nal in [sps, pps, idr, &next_sps, next_pps, idr] {
         bytes.extend_from_slice(&[0, 0, 0, 1]);
         bytes.extend_from_slice(nal);
     }
@@ -280,8 +284,11 @@ fn parameter_users_identify_the_exact_avc_declaration_after_id_reuse() {
     let rows = declarations["data"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().all(|row| row["users"] == 1));
-    assert_eq!(rows[1]["declaration"]["id"], rows[3]["declaration"]["id"]);
-    assert_ne!(rows[1]["declaration"], rows[3]["declaration"]);
+    for (early, later) in [(0, 2), (1, 3)] {
+        assert_eq!(rows[early]["declaration"]["id"], 0);
+        assert_eq!(rows[later]["declaration"]["id"], 0);
+        assert_ne!(rows[early]["declaration"], rows[later]["declaration"]);
+    }
     let slices = report(&["query", "units", file, "--record", "5"]);
     let slice = &slices["data"]["rows"][0];
     assert_eq!(slice["activation"]["pps"], rows[3]["declaration"]);

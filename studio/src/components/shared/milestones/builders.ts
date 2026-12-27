@@ -1,6 +1,6 @@
 import { shortId } from '../../../lib/utils.ts';
 import { frameAudioCodec } from '../../../core/media/audio-codec.ts';
-import { audioFormat } from '../../../domains/telemetry.ts';
+import { audioFormat, videoFormat } from '../../../domains/telemetry.ts';
 import { isPackager, subscriptionCounts } from '../../../domains/association.ts';
 import { buildFragmentedMilestones } from './fragmented.ts';
 import type {
@@ -174,6 +174,7 @@ export function buildMilestoneSteps(params: {
       const pubEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.published');
       const vCfgEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.video_config_updated');
       const aCfgEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.audio_config_updated');
+      const video = s.video_config && videoFormat(s.video_config);
       const audio = s.audio_config;
       const audioCodec = frameAudioCodec(audio?.codec) ?? audio?.codec;
       const subEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.subscriber_joined');
@@ -189,11 +190,11 @@ export function buildMilestoneSteps(params: {
         },
         {
           id: 'v-cfg',
-          title: '视频编码头解析 (SPS / PPS)',
-          detail: s.video_config
-            ? `${s.video_config.codec} ${s.video_config.profile_name} L${(s.video_config.level_idc / 10).toFixed(1)} · ${s.video_config.width}×${s.video_config.height} · ${s.video_config.bit_depth_luma}-bit`
-            : '等待视频序列头',
-          status: s.video_config ? 'done' : 'active',
+          title: '视频编码配置解析',
+          detail: video
+            ? [video.summary, video.level, video.depth, video.parameters].filter(Boolean).join(' · ')
+            : '等待视频配置',
+          status: video ? 'done' : 'active',
           atUnixMs: vCfgEv?.timestamp_unix_ms,
           relMs: vCfgEv ? vCfgEv.timestamp_unix_ms - t0 : undefined,
         },

@@ -25,6 +25,7 @@ codec-h26x = { workspace = true }
 codec-hevc = { workspace = true }
 codec-mp3 = { workspace = true }
 codec-opus = { workspace = true }
+codec-vvc = { workspace = true }
 media-core = { workspace = true }
 mpegts-formats = { workspace = true }
 wire-codec = { workspace = true }
