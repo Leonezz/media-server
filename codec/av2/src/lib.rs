@@ -1,9 +1,11 @@
 //! AV2 v1.0.0 length-delimited elementary streams (Annex B).
 //!
 //! The framing layer exposes complete OBU headers, layer identifiers and the
-//! signalled sequence configuration. Tile groups need decoder state and may
-//! be continuations. OBU boundaries alone do not imply random-access points.
+//! signalled sequence configuration. [`assembly::Av2TemporalAssembler`] resolves
+//! frame dependencies and output signalling across records. It does not decode
+//! tile data or derive presentation timestamps from the order hints.
 
+pub mod assembly;
 mod codes;
 pub mod errors;
 pub mod frame;

@@ -23,7 +23,7 @@ pub use crate::{
 
 /// AV2 §4.11.6 allows non-minimal representations up to eight bytes long.
 const MAX_LEB128_BYTES: usize = 8;
-const FRAME_PROBE_BYTES: usize = 16;
+const FRAME_PROBE_BYTES: usize = 32;
 const BYTE_ALIGNED_STOP: u8 = 0x80;
 
 /// Preserve non-minimal LEB128 forms without holding a second decoded size.
@@ -140,6 +140,8 @@ enum PayloadInfo {
     Sequence(Box<Av2SequenceHeader>),
     /// Frame boundary and association with parameter headers.
     FrameHeaderPrefix(Av2FrameHeaderPrefix),
+    /// Metadata ordering bit, shared by both metadata forms.
+    Metadata(Av2MetadataPrefix),
     /// Reusable frame-level overrides.
     #[wire(rename = "multi_frame_header_obu")]
     MultiFrame(Av2MultiFrameHeader),
@@ -148,6 +150,13 @@ enum PayloadInfo {
     Msdo(Av2Msdo),
     #[wire(skip)]
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "metadata_prefix", spec = media_standards::AV2, syntax = "5.17.2", semantics = "6.16.2")]
+struct Av2MetadataPrefix {
+    /// True for suffix metadata. Both §§5.17.2 and 5.17.3 start with this bit.
+    metadata_is_suffix: bool,
 }
 
 impl fmt::Debug for Av2Obu {
@@ -224,6 +233,57 @@ impl Av2Obu {
             None
         }
     }
+    /// Metadata ordering shared by short and grouped forms (§§5.17.2–3).
+    pub const fn metadata_is_suffix(&self) -> Option<bool> {
+        if let PayloadInfo::Metadata(prefix) = &self.syntax {
+            Some(prefix.metadata_is_suffix)
+        } else {
+            None
+        }
+    }
+
+    /// Payload plus collection capacities and the boxed sequence syntax.
+    /// Shared Bytes are charged once per retaining object.
+    pub fn retained_heap_bytes(&self) -> usize {
+        use crate::seq::Av2TileLayout;
+        fn storage<T>(items: &Vec<T>) -> usize {
+            items.capacity() * size_of::<T>()
+        }
+        self.payload.len()
+            + match &self.syntax {
+                PayloadInfo::Sequence(seq) => {
+                    size_of::<Av2SequenceHeader>()
+                        + seq.mlayer_dependency_map.as_ref().map_or(0, storage)
+                        + storage(&seq.tlayer_dependency_map)
+                        + seq.tlayer_dependency_map.iter().map(storage).sum::<usize>()
+                        + storage(&seq.sequence_segment_config.segments)
+                        + seq
+                            .sequence_tile_config
+                            .as_ref()
+                            .map_or(0, |cfg| match &cfg.layout {
+                                Av2TileLayout::Uniform(u) => {
+                                    storage(&u.increment_tile_cols_log2)
+                                        + storage(&u.increment_tile_rows_log2)
+                                }
+                                Av2TileLayout::Explicit(e) => {
+                                    storage(&e.width_in_sbs_minus_1)
+                                        + storage(&e.height_in_sbs_minus_1)
+                                }
+                            })
+                }
+                PayloadInfo::MultiFrame(mfh) => storage(&mfh.segments),
+                PayloadInfo::Msdo(msdo) => storage(&msdo.sub_streams),
+                _ => 0,
+            }
+    }
+
+    /// Avoid retaining an arbitrarily large input allocation in the parameter cache.
+    pub(crate) fn detached(&self) -> Self {
+        let mut copy = self.clone();
+        copy.payload = Bytes::copy_from_slice(&self.payload);
+        copy
+    }
+
     /// True for the first tile group and standalone SEF, TIP and bridge frame headers.
     pub fn starts_frame(&self) -> bool {
         self.frame_header()
@@ -256,42 +316,17 @@ impl Av2Obu {
             Av2ObuType::Msdo => {
                 Self::complete_payload(c, syntax.msdo, kind, Av2Msdo::parse).map(PayloadInfo::Msdo)
             }
-            kind if kind.is_frame() => {
-                // Bound the two small UVLC fields, including enough room for a
-                // malformed overlong code to be reported by the shared reader.
-                let (prefix, has_one) = c.msb_prefix::<FRAME_PROBE_BYTES, _, _, Av2CodecError, _>(
-                    syntax.frame_header_prefix,
-                    |b| {
-                        let prefix = Av2FrameHeaderPrefix::parse(b, kind)?;
-                        // With no whole byte left, the partial byte must contain the stop
-                        // bit. Check it as one field before leaving the bit cursor. If the
-                        // prefix ended on the last bit, request one bit to report EOF.
-                        if !b.has_bits(u8::BITS as usize) {
-                            let width = (1..u8::BITS)
-                                .rfind(|&n| b.has_bits(n as usize))
-                                .unwrap_or(1);
-                            let has_one = b.try_map_bits(f.payload_remainder, width, |bits| {
-                                Self::require_stop_bit(bits != 0)
-                            })?;
-                            return Ok((prefix, has_one));
-                        }
-                        // The partial byte carries frame data. Only the symbol decoder knows the
-                        // position of its exit symbol.
-                        let mut has_one = false;
-                        let mut bit = 0;
-                        while !b.is_byte_aligned() {
-                            has_one |= b.scope_indexed(f.frame_fragment, bit, |b| {
-                                b.bit(f.payload_remainder)
-                            })?;
-                            bit += 1;
-                        }
-                        Ok((prefix, has_one))
-                    },
-                )?;
-                if c.has_remaining() {
-                    Self::opaque_remainder(c, has_one)?;
-                }
-                Ok(PayloadInfo::FrameHeaderPrefix(prefix))
+            kind if kind.is_frame() => Self::bounded_prefix(c, syntax.frame_header_prefix, |b| {
+                Av2FrameHeaderPrefix::parse(b, kind)
+            })
+            .map(PayloadInfo::FrameHeaderPrefix),
+            Av2ObuType::MetadataShort | Av2ObuType::MetadataGroup => {
+                Self::bounded_prefix(c, syntax.metadata, |b| {
+                    Ok(Av2MetadataPrefix {
+                        metadata_is_suffix: b.bit(Av2MetadataPrefix::F.metadata_is_suffix)?,
+                    })
+                })
+                .map(PayloadInfo::Metadata)
             }
             Av2ObuType::TemporalDelimiter => {
                 if c.has_remaining() {
@@ -319,6 +354,43 @@ impl Av2Obu {
                 Ok(PayloadInfo::Other)
             }
         }
+    }
+
+    // Two bounded UVLCs, up to seven 7-bit long-term references and all
+    // conditional fields through implicit_output_frame fit in this window.
+    pub(crate) fn bounded_prefix<C: ByteCursor, T>(
+        c: &mut C,
+        scope: ScopeSpec,
+        parse: impl for<'a> FnOnce(&mut C::MsbPrefix<'a>) -> Av2CodecResult<T>,
+    ) -> Av2CodecResult<T> {
+        let f = Self::F;
+        let (prefix, has_one) =
+            c.msb_prefix::<FRAME_PROBE_BYTES, _, _, Av2CodecError, _>(scope, |b| {
+                let prefix = parse(b)?;
+                // When less than a byte remains, require the payload stop bit
+                // here. An exactly exhausted prefix must report EOF.
+                if !b.has_bits(u8::BITS as usize) {
+                    let width = (1..u8::BITS)
+                        .rfind(|&n| b.has_bits(n as usize))
+                        .unwrap_or(1);
+                    let has_one = b.try_map_bits(f.payload_remainder, width, |bits| {
+                        Self::require_stop_bit(bits != 0)
+                    })?;
+                    return Ok((prefix, has_one));
+                }
+                let mut has_one = false;
+                let mut bit = 0;
+                while !b.is_byte_aligned() {
+                    has_one |=
+                        b.scope_indexed(f.frame_fragment, bit, |b| b.bit(f.payload_remainder))?;
+                    bit += 1;
+                }
+                Ok((prefix, has_one))
+            })?;
+        if c.has_remaining() {
+            Self::opaque_remainder(c, has_one)?;
+        }
+        Ok(prefix)
     }
 
     // §6.2.1 requires a stop bit somewhere in the unparsed payload, which may
@@ -359,7 +431,7 @@ impl Av2Obu {
             .ok_or_else(|| Av2CodecError::invalid("trailing_one_bit", present))
     }
 
-    fn trailing_bits<B: BitCursor>(b: &mut B) -> Av2CodecResult<()> {
+    pub(crate) fn trailing_bits<B: BitCursor>(b: &mut B) -> Av2CodecResult<()> {
         let f = Self::F;
         b.try_map_bit(f.trailing_one_bit, Self::require_stop_bit)?;
         while b.has_bits(1) {

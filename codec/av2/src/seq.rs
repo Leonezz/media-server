@@ -13,7 +13,9 @@ pub use prediction::{
     Av2OpticalFlow, Av2SequenceInterConfig, Av2SequenceSccConfig,
     Av2SequenceTransformQuantEntropyConfig,
 };
-pub use tiles::{Av2ExplicitTiles, Av2SequenceTileConfig, Av2TileLayout, Av2UniformTiles};
+pub use tiles::{
+    Av2ExplicitTiles, Av2SequenceTileConfig, Av2TileGrid, Av2TileLayout, Av2UniformTiles,
+};
 
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
