@@ -376,6 +376,24 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
         )
     }
 
+    fn unary(&mut self, field: FieldSpec, max: u32) -> WireCodecResult<u32> {
+        self.trace_primitive(
+            field,
+            BitCoding::Unary,
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| s.read_unary(max),
+        )
+    }
+
+    fn signed_rice(&mut self, field: FieldSpec, parameter: u8) -> WireCodecResult<i32> {
+        self.trace_primitive(
+            field,
+            BitCoding::SignedRice(parameter),
+            |v| SyntaxValue::Int(i64::from(v)),
+            |s| s.read_signed_rice(parameter),
+        )
+    }
+
     fn ue(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
         self.trace_primitive(field, BitCoding::Ue, SyntaxValue::UInt, |s| s.read_ue())
     }
