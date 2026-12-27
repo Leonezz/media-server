@@ -542,8 +542,8 @@ impl ByteCursor for InspectByteReader {
     }
 
     fn field_error<E: fmt::Display>(&mut self, field: FieldSpec, error: E) -> E {
-        if !self.silent && !self.builder.output_omitted() {
-            self.builder.invalidate_field(field, error.to_string());
+        if !self.silent {
+            self.builder.invalidate_field(field, &error);
         }
         error
     }

@@ -335,7 +335,7 @@ impl ArithmeticTrace {
                     target = Symbols::F.later_symbols;
                 }
             }
-            p.builder.invalidate_field(target, message.to_owned());
+            p.builder.invalidate_field(target, &message);
             p.failure = Some(NodeStatus::Invalid);
         }
     }

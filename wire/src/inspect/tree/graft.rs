@@ -249,6 +249,11 @@ impl SyntaxTree {
         }
         if src.output_budget_exhausted {
             self.output_budget_exhausted = true;
+            // A dropped failure has no field coordinate. Only a whole-record
+            // graft can unambiguously attribute it to the selected input.
+            if plan.selected.first() == Some(&true) {
+                self.omitted_child_failure |= src.omitted_child_failure;
+            }
             if !self.has_budget_diagnostic() {
                 let end = self.root().map_or(BitPos::from_byte(0), |r| r.span.end);
                 self.diagnostics.push(SyntaxDiagnostic {
@@ -631,6 +636,30 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn only_a_whole_record_graft_inherits_an_unlocated_failure() {
+        let mut src = SyntaxTree::default();
+        src.nodes.push(node(0, None, 0));
+        src.nodes.push(node(1, Some(0), 1));
+        src.output_budget_exhausted = true;
+        src.omitted_child_failure = true;
+        for id in [NodeId(0), NodeId(1)] {
+            let mut tree = SyntaxTree::default();
+            tree.nodes.push(node(0, None, 0));
+            tree.try_graft(
+                NodeId(0),
+                Graft::Selected {
+                    tree: &src,
+                    roots: &[id],
+                    byte_shift: 0,
+                },
+            )
+            .unwrap();
+            assert!(tree.output_budget_exhausted);
+            assert_eq!(tree.coverage().failed_child.is_some(), id == NodeId(0));
+        }
     }
 
     #[test]

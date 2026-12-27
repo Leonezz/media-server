@@ -239,6 +239,14 @@ pub struct SyntaxAttachment {
 /// Diagnostic message recorded once on the root when output hits a safety budget.
 pub(crate) const BUDGET_EXHAUSTED_MESSAGE: &str = "inspection output budget exhausted";
 
+/// A failed child may lie beyond the output budget. Never substitute
+/// a retained ancestor's location for a node that was not emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildFailure {
+    Node(NodeId),
+    Omitted,
+}
+
 /// Facts about how much of the decoded input a [`SyntaxTree`] currently shows.
 ///
 /// This carries no wording: presentation layers decide what to claim from it.
@@ -256,7 +264,7 @@ pub struct Coverage {
     pub root_ok: bool,
     /// A nested parse failed but the enclosing record was retained.
     /// Output-budget diagnostics alone never indicate damaged input.
-    pub failed_child: Option<NodeId>,
+    pub failed_child: Option<ChildFailure>,
 }
 
 impl Coverage {
@@ -284,6 +292,9 @@ pub struct SyntaxTree {
     /// True when output hit a syntax-tree safety budget (`MAX_NODES`, `MAX_DEPTH`,
     /// `MAX_DIAGNOSTIC_BYTES`, or `MAX_DISPLAY_BYTES`). Decoding itself is unaffected.
     pub output_budget_exhausted: bool,
+    /// A failed field, scope or mounted subtree was dropped by that budget.
+    /// This fact does not consume another node or diagnostic.
+    pub omitted_child_failure: bool,
 }
 
 impl SyntaxTree {
@@ -330,7 +341,7 @@ impl SyntaxTree {
 
     /// Prefer the diagnosed field over an enclosing failed scope. A
     /// diagnostic may itself be omitted if its output budget is exhausted.
-    fn failed_child(&self) -> Option<NodeId> {
+    fn failed_child(&self) -> Option<ChildFailure> {
         if self.root()?.status != NodeStatus::Ok {
             return None;
         }
@@ -339,7 +350,8 @@ impl SyntaxTree {
             .filter_map(|d| self.get(d.node_id))
             .chain(self.nodes.iter().skip(1))
             .find(|node| node.status != NodeStatus::Ok)
-            .map(|node| node.id)
+            .map(|node| ChildFailure::Node(node.id))
+            .or_else(|| self.omitted_child_failure.then_some(ChildFailure::Omitted))
     }
 
     /// Summarize pagination, uninterpreted data, budget and decode status.
@@ -597,6 +609,7 @@ impl SyntaxTree {
             self.attachments.push(att);
         }
         self.output_budget_exhausted |= subtree.output_budget_exhausted;
+        self.omitted_child_failure |= subtree.omitted_child_failure;
         (Some(NodeId(id_shift)), newly_inserted_before)
     }
 

@@ -110,14 +110,7 @@ impl<'a> Output<'a> {
             "omitted_entries":coverage.omitted_entries,"budget_exhausted":coverage.budget_exhausted,
             "root_ok":coverage.root_ok,"diagnostics":diagnostics,"diagnostic_count":tree.diagnostics.len(),
             "ebsp_escapes":tree.ebsp_escapes}));
-        if coverage.is_partial() || !coverage.root_ok || !tree.diagnostics.is_empty() {
-            self.report.partial(
-                json!({"code":if coverage.budget_exhausted {"budget_exceeded"}
-                else if !coverage.root_ok || !tree.diagnostics.is_empty() {"syntax_diagnostic"}
-                else if coverage.opaque_ranges > 0 {"opaque_payload"}
-                else {"omitted_ranges"},"tree":id}),
-            );
-        }
+        report_coverage(&mut self.report, id, coverage, !tree.diagnostics.is_empty());
         let target = focus.and_then(|pos| match tree.node_at_bit(pos) {
             BitHit::Node(id) => Some(id),
             BitHit::EmulationPreventionByte { enclosing_node, .. } => enclosing_node,
@@ -204,6 +197,32 @@ impl<'a> Output<'a> {
     }
 }
 
+fn report_coverage(
+    report: &mut Report,
+    id: usize,
+    coverage: wire_codec::Coverage,
+    has_diagnostics: bool,
+) {
+    if coverage.budget_exhausted {
+        report.partial(json!({"code":"budget_exceeded","tree":id}));
+    }
+    // A suppressed failure can have no diagnostic of its own. Emit
+    // both facts when the output limit and a parse failure coincide.
+    if !coverage.root_ok
+        || coverage.failed_child.is_some()
+        || (!coverage.budget_exhausted && has_diagnostics)
+    {
+        report.partial(json!({"code":"syntax_diagnostic","tree":id}));
+    } else if !coverage.budget_exhausted && coverage.has_unexpanded_data() {
+        let code = if coverage.opaque_ranges > 0 {
+            "opaque_payload"
+        } else {
+            "omitted_ranges"
+        };
+        report.partial(json!({"code":code,"tree":id}));
+    }
+}
+
 pub(super) fn path_match(full: &str, requested: &str) -> bool {
     full == requested
         || full
@@ -244,4 +263,32 @@ fn span(bits: BitSpan, base: Option<usize>) -> Value {
         .and_then(|v| Some([v.checked_add(start)?, v.checked_add(end)?]));
     json!({"bits":[start,end],"media_bits":media, "effective_bits":bits.effective_bits,
         "order":format!("{:?}",bits.bit_order)})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::{ChildFailure, Coverage};
+
+    #[test]
+    fn budget_and_recovered_damage_are_independent_report_facts() {
+        for (failed_child, has_diagnostics) in [(None, true), (Some(ChildFailure::Omitted), false)]
+        {
+            let mut report = Report::new("inspect", None, Value::Null, Value::Null);
+            let coverage = Coverage {
+                root_ok: true,
+                budget_exhausted: true,
+                failed_child,
+                ..Default::default()
+            };
+            report_coverage(&mut report, 7, coverage, has_diagnostics);
+            let mut expected = vec![json!({"code":"budget_exceeded","tree":7})];
+            if failed_child.is_some() {
+                expected.push(json!({"code":"syntax_diagnostic","tree":7}));
+            }
+            assert_eq!(report.diagnostics, expected);
+            assert_eq!(report.status, "partial");
+            assert_eq!(report.coverage["complete"], false);
+        }
+    }
 }
