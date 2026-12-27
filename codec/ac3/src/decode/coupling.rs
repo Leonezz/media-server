@@ -176,6 +176,7 @@ impl Coupling {
         full_band: usize,
         stereo: bool,
         plan: Option<&BlockPlan>,
+        extension_start: Option<usize>,
     ) -> Result<(), Ac3Error> {
         let f = Syntax::F;
         let was_active = self.active;
@@ -194,7 +195,7 @@ impl Coupling {
                 if plan.is_some() {
                     unsupported_if_set(b, f.ecplinu, Eac3Feature::EnhancedCoupling)?;
                 }
-                self.read_bands(b, block, full_band, stereo, plan.is_some())?;
+                self.read_bands(b, block, full_band, stereo, plan.is_some(), extension_start)?;
             }
         }
         self.newly_active = self.active && !was_active;
@@ -257,6 +258,7 @@ impl Coupling {
         full_band: usize,
         stereo: bool,
         enhanced: bool,
+        extension_start: Option<usize>,
     ) -> Result<(), Ac3Error> {
         let f = Syntax::F;
         for (ch, participates) in self.participants[..full_band].iter_mut().enumerate() {
@@ -268,20 +270,29 @@ impl Coupling {
             return Err(b.field_error(f.cplinu, invalid(block, f.cplinu, count as i32)));
         }
         self.phase_signalled = stereo && b.bit(f.phsflginu)?;
-        let begin = b.u8_bits(f.cplbegf, 4)?;
-        let end = b.try_map_bits(f.cplendf, 4, |v| {
-            if begin > v as u8 + 2 {
-                Err(invalid(block, f.cplendf, v as i32))
-            } else {
-                Ok(v as u8)
+        let begin = b.try_map_bits(f.cplbegf, 4, |v| {
+            if extension_start.is_some_and(|end| 37 + 12 * v as usize >= end) {
+                return Err(invalid(block, f.cplbegf, v as i32));
             }
+            Ok(v as usize)
         })?;
-        self.start = 37 + 12 * usize::from(begin);
-        self.end = 37 + 12 * usize::from(end + 3);
+        self.start = 37 + 12 * begin;
+        // E.1.2.4 omits cplendf in SPX blocks. Work in bins since
+        // the corresponding virtual four-bit code can be negative.
+        self.end = match extension_start {
+            Some(end) => end,
+            None => b.try_map_bits(f.cplendf, 4, |v| {
+                let end = 37 + 12 * (v as usize + 3);
+                if self.start >= end {
+                    return Err(invalid(block, f.cplendf, v as i32));
+                }
+                Ok(end)
+            })?,
+        };
         self.band_ends.clear();
         let signalled = !enhanced || b.bit(f.cplbndstrce)?;
-        for index in 1..u32::from(end + 3 - begin) {
-            let merge = &mut self.merge[usize::from(begin) + index as usize];
+        for index in 1..((self.end - self.start) / 12) as u32 {
+            let merge = &mut self.merge[begin + index as usize];
             if signalled {
                 *merge = b.scope_indexed(f.subband, index, |b| b.bit(f.cplbndstrc))?;
             }

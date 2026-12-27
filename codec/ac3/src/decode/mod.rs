@@ -11,6 +11,7 @@ mod enhanced;
 mod plan;
 mod program;
 mod spectrum;
+mod spx;
 mod transform;
 
 use crate::trailer::{read_aux, remaining};
@@ -25,6 +26,7 @@ use self::{block::Blocks, plan::FramePlan};
 use crate::{Ac3Config, Ac3Error, Ac3Frame, BitStreamInfo, config::DecoderConfig};
 pub use enhanced::{DecodedEac3Frame, Eac3BlockScan, eac3_channel_layout};
 pub use program::{DecodedEac3Packet, Eac3Decoder, Eac3FrameBlocks, Eac3Selection};
+pub use spx::{SpectralExtensionInfo, SpxBand};
 
 use crate::{Channel, channel::coded_order};
 
@@ -71,15 +73,26 @@ impl std::fmt::Debug for Window {
     }
 }
 
+/// The coded slot determines which tools apply. A dependent stream can
+/// assign its slots to other speakers and PCM output is speaker-sorted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelCoding {
+    FullBand,
+    LowFrequency,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChannelInfo {
     pub channel: Channel,
+    pub coding: ChannelCoding,
     pub block_switch: bool,
     pub dither: bool,
     pub coupled: bool,
     pub gain_range: u8,
     /// Independent coefficients. Coupled bins belong to the shared spectrum.
     pub spectrum: SpectrumInfo,
+    /// Synthesized upper bands and their signalled parameters, if present.
+    pub spectral_extension: Option<SpectralExtensionInfo>,
     pub window: Window,
 }
 
@@ -299,7 +312,7 @@ impl Pending<'_> {
             // Allocate per-output measurements only for an analysis request.
             let previous = self.decoder.previous.replace(start..end);
             let info = self.blocks.as_mut().and_then(|blocks| {
-                blocks.push(state.info(start, end, previous));
+                blocks.push(state.info(start, end, previous, self.offset + end_bit));
                 blocks.last_mut()
             });
             state.synthesize(self.decoder, pcm, info);

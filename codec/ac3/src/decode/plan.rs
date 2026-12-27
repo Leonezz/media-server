@@ -2,7 +2,7 @@
 //! coupling and exponent strategies for all blocks precede the first block.
 use wire_codec::{BitCursor, WireSchema};
 
-use super::{enhanced::unsupported_if_set, spectrum::strategy};
+use super::{enhanced::unsupported_if_set, spectrum::strategy, spx::Attenuation};
 use crate::{Ac3Error, Eac3Feature, Eac3StreamType, EnhancedBitStreamInfo, config::checked};
 
 #[derive(WireSchema)]
@@ -138,16 +138,6 @@ use crate::{Ac3Error, Eac3Feature, Eac3StreamType, EnhancedBitStreamInfo, config
     doc = "Indicates transient pre-noise processing for the indexed channel."
 )]
 #[wire_transient(
-    chinspxatten,
-    semantics = "Annex E.1.3.2.24",
-    doc = "Indicates spectral extension attenuation for the indexed channel."
-)]
-#[wire_transient(
-    spxattencod,
-    semantics = "Annex E.1.3.2.25",
-    doc = "Attenuation code for the high-frequency components synthesized by spectral extension."
-)]
-#[wire_transient(
     blkstrtinfoe,
     semantics = "Annex E.1.3.2.26",
     doc = "Signals start positions of the audio blocks following the first block."
@@ -225,6 +215,7 @@ pub(super) struct FramePlan {
     pub switches: bool,
     pub dither: bool,
     pub skip: bool,
+    pub spx_attenuation: [Option<Attenuation>; 5],
     pub allocation: AllocationPlan,
 }
 
@@ -289,14 +280,10 @@ impl FramePlan {
                 })?;
             }
         }
+        let mut spx_attenuation = [None; 5];
         if attenuation {
-            for ch in 0..nf {
-                b.scope_indexed(f.attenuation, ch as u32, |b| {
-                    if b.bit(f.chinspxatten)? {
-                        b.u8_bits(f.spxattencod, 5)?;
-                    }
-                    Ok::<_, Ac3Error>(())
-                })?;
+            for (ch, setting) in spx_attenuation[..nf].iter_mut().enumerate() {
+                *setting = b.scope_indexed(f.attenuation, ch as u32, Attenuation::read)?;
             }
         }
         if n > 1 && b.bit(f.blkstrtinfoe)? {
@@ -312,6 +299,7 @@ impl FramePlan {
             switches,
             dither,
             skip,
+            spx_attenuation,
             allocation: AllocationPlan {
                 snr,
                 parameters,

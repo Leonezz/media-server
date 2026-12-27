@@ -11,7 +11,6 @@ pub enum Eac3Feature {
     AdditionalService,
     TransientProcessing,
     AdaptiveHybridTransform,
-    SpectralExtension,
     EnhancedCoupling,
 }
 
@@ -91,7 +90,6 @@ impl Diagnostic for Ac3Error {
                     Eac3Feature::AdditionalService => "additional_service",
                     Eac3Feature::TransientProcessing => "transient_processing",
                     Eac3Feature::AdaptiveHybridTransform => "adaptive_hybrid_transform",
-                    Eac3Feature::SpectralExtension => "spectral_extension",
                     Eac3Feature::EnhancedCoupling => "enhanced_coupling",
                 };
                 reason!("eac3.unsupported_tool", feature)

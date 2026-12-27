@@ -1399,6 +1399,110 @@ fn eac3_replaced_speaker_excludes_the_original_blocks_even_after_seek() {
 }
 
 #[test]
+fn eac3_spectral_and_shared_controls_follow_coded_slots_and_final_outputs() {
+    use analyzer_playback::{AudioChannels, AudioSharing};
+    // Independently packed six-block frames, all-zero SNR. The first block
+    // signals SPX for each full-bandwidth slot. Every later block reuses it.
+    const PRIMARY: [u8; 64] = [
+        0x0b, 0x77, 0x00, 0x1f, 0x32, 0x87, 0xc2, 0x1f, 0xb0, 0x00, 0x00, 0x00, 0x40, 0x1f, 0x10,
+        0x45, 0x2c, 0x7c, 0xf9, 0xf3, 0xe3, 0x2d, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xdf, 0x40,
+    ];
+    const REAR: [u8; 64] = [
+        0x0b, 0x77, 0x40, 0x1f, 0x35, 0x87, 0xd0, 0x20, 0x11, 0x0f, 0xc0, 0x78, 0x00, 0x00, 0x40,
+        0x00, 0x01, 0xc0, 0x1f, 0x10, 0x45, 0x2f, 0x88, 0x22, 0x95, 0xc7, 0xcf, 0x9f, 0x3e, 0x31,
+        0xf3, 0xe7, 0xcf, 0x8c, 0x7c, 0xfb, 0x2d, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x9e, 0x15,
+    ];
+    const STEREO_LFE: [u8; 64] = [
+        0x0b, 0x77, 0x00, 0x1f, 0x35, 0x87, 0xc2, 0x1f, 0x80, 0xf0, 0x00, 0x00, 0x80, 0x00, 0x00,
+        0x00, 0xe0, 0x0f, 0x88, 0x22, 0x97, 0xc4, 0x11, 0x4a, 0xe3, 0xe7, 0xcf, 0x9f, 0x18, 0xf9,
+        0xf3, 0xe7, 0xc6, 0x3e, 0x7d, 0x96, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x5f, 0xa0,
+    ];
+    const REPLACE: [u8; 64] = [
+        0x0b, 0x77, 0x40, 0x1f, 0x34, 0x87, 0xda, 0x00, 0x01, 0x0f, 0xc0, 0x78, 0x00, 0x00, 0x00,
+        0x00, 0x2c, 0x00, 0x31, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x31, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e,
+        0x32, 0xdc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xb8, 0x4b,
+    ];
+    let decode = |independent: &[u8], dependent: &[u8]| {
+        let data = [independent, dependent].concat().repeat(3);
+        let session = Inputs::from_bytes("spx.eac3", data.into(), None).unwrap();
+        let mut cursor = playback().audio();
+        cursor.select_program(Some(AudioProgram::Complete(0)));
+        cursor
+            .decode_audio(&session, FrameId(1))
+            .unwrap()
+            .analysis()
+    };
+    // Dependent acmod 2 with an LFE slot and chanmap 0x0201. The rear
+    // pair comes after LFE in PCM order and before it in bitstream order.
+    let audio = decode(&PRIMARY, &REAR);
+    let probe = audio.probe.as_ref().unwrap();
+    let selected = |channel| {
+        audio
+            .region_page(Some(channel), Some(770), 0, 64)
+            .indices
+            .into_iter()
+            .map(|i| &probe.regions[i])
+            .collect::<Vec<_>>()
+    };
+    let rematrix = AudioChannels::routed([2, 3], AudioSharing::Rematrix);
+    let center = selected(0);
+    let spx = center
+        .iter()
+        .find(|r| r.label.ends_with("Spectral extension"))
+        .unwrap();
+    assert_eq!(spx.channels, AudioChannels::Output(0));
+    assert_eq!(spx.series[0].values, [49., 61., 73.]);
+    assert_eq!(spx.series[2].values, [1., 1.25, 1.5]);
+    assert_eq!(spx.series[3].values, [0.; 3]);
+    assert_eq!(
+        spx.sources
+            .iter()
+            .map(|s| (s.frame_id, s.bits.clone()))
+            .collect::<Vec<_>>(),
+        [(FrameId(1), 1122..1131), (FrameId(1), 1131..1156)]
+    );
+    assert!(
+        selected(1)
+            .iter()
+            .all(|r| !r.label.ends_with("Spectral extension") && !r.label.ends_with("Rematrix"))
+    );
+    for ch in [2, 3] {
+        let regions = selected(ch);
+        assert!(regions.iter().any(|r| r.channels == rematrix));
+        let extension = regions
+            .iter()
+            .find(|r| r.label.ends_with("Spectral extension"))
+            .unwrap();
+        assert_eq!(extension.channels, AudioChannels::Output(ch));
+        assert!(
+            extension
+                .sources
+                .iter()
+                .all(|src| src.bits.start >= 1536 && src.bits.end < 1837)
+        );
+    }
+    // Only LFE survives from the independent frame after both front
+    // channels are replaced. No shared controls should escape unassigned.
+    let replaced = decode(&STEREO_LFE, &REPLACE);
+    let all = &replaced.probe.as_ref().unwrap().regions;
+    assert!(all.iter().all(|r| r.channels != AudioChannels::Unmapped));
+    assert!(all.iter().all(|r| !r.label.ends_with("Spectral extension")));
+    assert_eq!(
+        all.iter().filter(|r| r.label.ends_with("Rematrix")).count(),
+        6
+    );
+}
+
+#[test]
 fn eac3_missing_programme_is_a_gap_not_a_fallback_or_a_failed_restart() {
     const PACKET: usize = 1152;
     const FIRST_PROGRAMME: usize = 512;

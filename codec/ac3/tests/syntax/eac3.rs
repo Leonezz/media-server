@@ -216,6 +216,17 @@ fn metadata_frame(
     mode: u8,
     fill: impl FnOnce(&mut MsbBitWriter),
 ) -> Vec<u8> {
+    sized_frame(64, kind, id, blocks, mode, fill)
+}
+
+fn sized_frame(
+    size: usize,
+    kind: u8,
+    id: u8,
+    blocks: u8,
+    mode: u8,
+    fill: impl FnOnce(&mut MsbBitWriter),
+) -> Vec<u8> {
     let mut b = MsbBitWriter::new();
     for (bits, value) in [
         (2, 0),
@@ -229,10 +240,17 @@ fn metadata_frame(
         b.write_bits(bits, value.into()).unwrap();
     }
     fill(&mut b);
-    let mut raw = vec![0x0b, 0x77, kind << 6 | id << 3, 31];
+    assert!(size.is_multiple_of(2) && (8..=4096).contains(&size));
+    let words = (size / 2 - 1) as u16;
+    let mut raw = vec![
+        0x0b,
+        0x77,
+        kind << 6 | id << 3 | (words >> 8) as u8,
+        words as u8,
+    ];
     raw.extend(b.into_vec());
-    assert!(raw.len() <= 60);
-    raw.resize(62, 0);
+    assert!(raw.len() <= size - 4);
+    raw.resize(size - 2, 0);
     let mut check = 0u16;
     for &v in &raw[2..] {
         check ^= u16::from(v) << 8;
