@@ -399,9 +399,17 @@ impl Av2ReferenceState {
         let reference = (|| {
             let references = info.reference_slots()?;
             let mut restricted_refs = 0;
+            let mut reference_hint_range = [info.display_order_hint()?; 2];
             for (pos, &slot) in references.iter().enumerate() {
-                if self.slots[usize::from(slot)].is_some_and(|p| p.order_hint == RESTRICTED_OH) {
+                let Some(picture) = self.slots[usize::from(slot)] else {
+                    continue;
+                };
+                let hint = picture.order_hint;
+                if hint == RESTRICTED_OH {
                     restricted_refs |= 1 << pos;
+                } else {
+                    reference_hint_range[0] = reference_hint_range[0].min(hint);
+                    reference_hint_range[1] = reference_hint_range[1].max(hint);
                 }
             }
             Some(ReferencePicture {
@@ -425,6 +433,7 @@ impl Av2ReferenceState {
                 base_q_idx: info.base_q_idx()?,
                 ref_count: references.len() as u8,
                 restricted_refs,
+                reference_hint_range,
                 filter_classes,
                 ccso_sizes,
             })

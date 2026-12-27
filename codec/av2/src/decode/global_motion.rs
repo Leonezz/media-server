@@ -182,7 +182,16 @@ impl History {
             warps: [DEFAULT_WARP; REFS_PER_FRAME as usize],
         };
         for (i, warp) in picture.warps[..slots.len()].iter_mut().enumerate() {
-            let distance = relative_distance(hint, source(i)?.hint);
+            let reference = source(i)?;
+            // §5.18.9.1 omits is_global for a restricted reference. Its
+            // model is identity and cannot be selected as a later predictor.
+            if info.restricted_references & (1 << i) != 0 {
+                if gm.is_some() {
+                    adjustments.inferred_identity |= 1 << i;
+                }
+                continue;
+            }
+            let distance = relative_distance(hint, reference.hint);
             if gm.is_some() && distance == 0 {
                 adjustments.inferred_identity |= 1 << i;
             }

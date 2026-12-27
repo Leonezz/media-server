@@ -17,6 +17,77 @@ const WIENER_NS_SHORT_COEFFS: usize = 6;
 const WIENER_NS_CHROMA_COEFFS: usize = 18;
 const WIENER_NS_LUMA_COEFFS: usize = 16;
 
+// AV2 v1.0.0 §5.20.10.6, get_translated_pc_wiener(m, j). Rows are
+// Pc_Wiener_Filters[0][Shuffled_Index[m]] clipped to the per-tap
+// ranges in §5.20.2.1. Both precisions are 7. Taps 12..16 are zero.
+#[cfg(feature = "decode")]
+const TRANSLATED_PC_WIENER: [[i8; 12]; 64] = [
+    [13, 13, -4, -5, 3, -7, -2, 1, -1, 2, 1, 1],
+    [16, 16, -7, -6, 11, -6, -3, 1, -3, 2, 2, 1],
+    [28, 0, -9, 9, -10, 14, 2, -1, -1, -8, 2, 0],
+    [-2, 17, 4, -3, 7, -6, -3, 2, -3, 0, -1, 1],
+    [5, 7, -2, -4, -3, -1, 1, 0, 1, 0, 0, 1],
+    [39, 32, -9, 3, -6, 12, -1, -5, -6, -8, 2, 1],
+    [18, 39, -5, -10, -11, -9, 5, 3, -2, -1, -1, 3],
+    [1, 1, 0, -1, -2, -3, 0, 1, 1, 1, 0, 0],
+    [8, 33, 0, -13, -10, 1, 2, -2, 2, -1, 0, 3],
+    [3, 3, 0, 1, -2, 13, 0, -4, -1, -4, 1, 1],
+    [17, 18, -7, -8, -8, -3, 1, 0, 2, 0, 2, 2],
+    [8, 12, -1, -4, 3, -5, -2, -1, -2, 2, 1, 1],
+    [33, 26, -8, -4, 7, -12, -4, 0, -5, 0, 2, 2],
+    [14, 12, -4, -5, -8, -7, 1, 0, 3, 3, 1, 0],
+    [1, 1, 0, -1, -3, -2, 1, 0, 1, 1, 0, 0],
+    [5, 4, -2, -1, -4, -4, 1, 1, 1, 1, 0, 0],
+    [28, 39, -9, -13, -13, -16, 3, 6, 1, 2, 0, 3],
+    [39, 2, -10, 8, 15, 15, -8, -8, -7, -8, 6, 1],
+    [7, 15, -3, -6, -5, -5, 2, 2, 0, 0, 0, 2],
+    [36, -1, -12, 4, 15, 15, -8, -8, -5, -6, 7, 1],
+    [4, 7, -1, -3, -5, -4, 1, 1, 2, 1, 0, 0],
+    [17, 17, -5, -1, 2, 5, -1, -2, -3, -4, 1, 1],
+    [13, 16, -7, -5, 15, -3, -3, 2, -6, 1, 1, 1],
+    [16, 18, -6, -7, -9, -9, 2, 2, 2, 2, 1, 1],
+    [5, 12, -1, -2, -4, 15, 1, -5, -1, -7, 1, 2],
+    [8, 10, -4, -5, -4, -4, 1, 1, 1, 1, 1, 1],
+    [17, 0, -4, 2, 15, -5, -5, 0, -5, 2, 1, 0],
+    [4, 3, 2, 2, -4, 15, 0, -6, 1, -6, 0, 0],
+    [36, 12, -12, -3, -11, 5, 1, -1, 3, -3, 2, 1],
+    [21, 26, -6, -8, -10, 7, 1, -4, 1, -3, 2, 2],
+    [32, 20, 1, 9, 15, 15, -7, -7, -7, -7, -2, -2],
+    [-2, -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [10, 11, -3, -3, -7, 8, 1, -3, 2, -4, 1, 1],
+    [5, 7, -2, -3, -2, -3, 1, 1, 0, 0, 0, 1],
+    [30, 15, -7, 0, -5, -13, 0, 1, -1, 2, 1, 0],
+    [16, 14, -6, -5, -2, -8, 0, 2, -1, 1, 1, 2],
+    [25, 25, -8, -8, -7, -5, 1, 0, 0, 0, 1, 2],
+    [23, 24, -8, -8, -1, -9, -1, 1, -1, 1, 2, 2],
+    [8, 14, -3, -4, -4, -8, 1, 3, 0, 1, 0, 1],
+    [-3, 6, 2, -2, 1, -2, 0, 1, -1, 0, -1, 1],
+    [-1, 3, 1, -1, -2, -1, 0, 0, 1, 0, 0, 0],
+    [2, 2, -1, -1, -2, -1, 1, 0, 1, 0, 0, 0],
+    [39, 39, -14, -14, -16, -16, 7, 7, -1, -3, 1, 7],
+    [12, 9, -5, -3, -8, -5, 2, 1, 2, 1, 1, 0],
+    [5, 7, -3, -4, -3, -1, 1, 0, 1, 0, 1, 1],
+    [18, 7, -4, 1, -10, 2, 1, -2, 2, -2, 1, 0],
+    [5, 6, -1, -2, -4, 4, 0, -2, 1, -2, 1, 1],
+    [18, 39, -3, -14, 3, -16, -2, 5, -4, 1, 0, 4],
+    [8, 8, -3, -3, -2, -4, 0, 2, 0, 0, 0, 1],
+    [39, 18, -14, -3, -5, -14, 1, 1, -1, 4, 3, 0],
+    [16, 4, -6, -1, -1, -6, 0, 1, 0, 2, 1, 0],
+    [4, 8, -2, -2, -5, -3, 2, 1, 1, 0, 0, 0],
+    [39, 39, -13, -14, -16, -16, 6, 5, 6, 4, 1, 3],
+    [-5, 11, 6, -3, 15, -3, -6, 1, -3, 0, -1, 1],
+    [25, 17, -6, -4, -12, -9, 1, 0, 3, 2, 1, 0],
+    [12, 14, -5, -6, -6, 2, 1, -1, 2, -1, 1, 1],
+    [14, 15, -6, -5, -4, -4, 1, 1, 0, 0, 1, 1],
+    [9, 10, -4, -4, -6, 0, 1, 0, 2, -1, 1, 1],
+    [24, 22, -7, -5, 15, -6, -5, -2, -6, 0, 2, 2],
+    [11, 8, -4, -1, -5, -6, 1, 1, 0, 1, 1, 0],
+    [39, 23, -7, -6, -12, -7, -2, -3, 3, 2, 2, 1],
+    [11, 11, -5, -5, -4, -5, 1, 1, 1, 1, 1, 1],
+    [11, 11, -5, -5, -1, -4, 0, 1, 0, 1, 1, 1],
+    [-7, 11, 7, -3, -2, 11, 0, -5, 0, -3, -1, 1],
+];
+
 /// Effective restoration type after mapping through sequence tool enables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 #[inspect(table = "av2.frame_restoration_type", spec = media_standards::AV2, clause = "6.17.7.7")]
@@ -130,6 +201,17 @@ pub struct Av2WienerClass {
 }
 
 impl Av2WienerClass {
+    /// Wiener_Ns_Taps_K and Wiener_Ns_Taps_Min (§5.20.2.1).
+    pub(crate) fn tap_domain(chroma: bool, j: usize) -> (u32, i32) {
+        match j {
+            0..=1 => (6, -24),
+            2..=3 => (5, -14),
+            4..=5 => (5, -16),
+            6..=9 if chroma => (5, -16),
+            _ => (4, -8),
+        }
+    }
+
     fn read_taps<B: BitCursor>(&mut self, b: &mut B, chroma: bool) -> Av2CodecResult<()> {
         let f = Self::F;
         let subset = b.scope(f.subset, |b| {
@@ -158,13 +240,7 @@ impl Av2WienerClass {
             {
                 continue;
             }
-            let k = if j < 2 {
-                6
-            } else if j < if chroma { 10 } else { 6 } {
-                5
-            } else {
-                4
-            };
+            let (k, _) = Self::tap_domain(chroma, j);
             self.coefficients[j] = Some(b.scope_indexed(f.coefficients, j as u32, |b| {
                 Av2Subexp::parse(b, 1 << k, k - 3)
             })?);
@@ -203,6 +279,44 @@ pub struct Av2RestorationPlane {
 }
 
 impl Av2RestorationPlane {
+    /// Resolve the frame bank in class order before changing the match
+    /// dictionary. §5.20.10.6 excludes all prior pictures on SWITCH_FRAME.
+    #[cfg(feature = "decode")]
+    pub(crate) fn switch_filters(
+        &self,
+        chroma: bool,
+    ) -> Option<[[i8; WIENER_NS_CHROMA_COEFFS]; 16]> {
+        let mut bank = [[0; WIENER_NS_CHROMA_COEFFS]; 16];
+        let count = self.classes.len();
+        if count != usize::from(self.class_count) || count != self.matches.len() {
+            return None;
+        }
+        for (i, (class, m)) in self.classes.iter().zip(&self.matches).enumerate() {
+            let index = usize::from(m.match_index);
+            let mut taps = [0; WIENER_NS_CHROMA_COEFFS];
+            if index >= count && !chroma {
+                taps[..12].copy_from_slice(TRANSLATED_PC_WIENER.get(index - count)?);
+            } else if index > 0 {
+                taps = *bank.get(..i)?.get(index - 1)?;
+            }
+            if !class.merged_param {
+                for (j, &symbol) in class.coefficients.iter().enumerate() {
+                    taps[j] = if let Some(symbol) = symbol {
+                        let (k, min) = Av2WienerClass::tap_domain(chroma, j);
+                        let prediction = i32::from(taps[j]) - min;
+                        i8::try_from(min + symbol.recenter(1 << k, prediction)).ok()?
+                    } else if class.wiener_ns_uv_sym && j >= WIENER_NS_SHORT_COEFFS && j % 2 == 1 {
+                        taps[j - 1]
+                    } else {
+                        0
+                    };
+                }
+            }
+            *bank.get_mut(i)? = taps;
+        }
+        Some(bank)
+    }
+
     fn parse<B: BitCursor>(
         b: &mut B,
         ctx: &FrameToolsInput<'_>,
@@ -236,6 +350,9 @@ impl Av2RestorationPlane {
         };
         let frame_filters_on = matches!(restoration_type, Tool::WienerNonsep | Tool::Switchable)
             && b.bit(f.frame_filters_on)?;
+        if frame_filters_on && ctx.is_switch() {
+            before_switch_control(SwitchControl::WienerTemporal(plane), b);
+        }
         let mut num_filter_classes_idx = None;
         let mut rst_ref_pic_idx = None;
         let class_count = if !frame_filters_on {
@@ -259,9 +376,6 @@ impl Av2RestorationPlane {
             rst_ref_pic_idx = Some(idx);
             count
         } else if plane == 0 {
-            if ctx.is_switch() {
-                before_switch_control(SwitchControl::LumaWiener, b);
-            }
             let idx = b.u8_bits(f.num_filter_classes_idx, 3)?;
             num_filter_classes_idx = Some(idx);
             FILTER_CLASSES[usize::from(idx)]
@@ -285,7 +399,6 @@ impl Av2RestorationPlane {
         b: &mut B,
         ctx: &FrameToolsInput<'_>,
         plane: usize,
-        before_switch_control: &mut impl FnMut(SwitchControl, &B),
     ) -> Av2CodecResult<()> {
         let cfg = ctx
             .seq
@@ -297,15 +410,11 @@ impl Av2RestorationPlane {
         let has_pc_group = has_pc && plane == 0;
         let bank_limit = if has_pc { 64 } else { 16 };
         let max_refs = bank_limit - classes - if has_pc_group { 16 } else { 0 };
-        let mut num_refs = 0u8;
-        if ctx.is_inter() {
-            for p in ctx.references.iter().filter(|p| p.order_hint >= 0) {
-                num_refs += p.filter_classes[plane];
-                if plane > 0 {
-                    num_refs += p.filter_classes[3 - plane];
-                }
-            }
-        }
+        let num_refs = if ctx.is_inter() {
+            Self::reference_classes(ctx, plane, false)
+        } else {
+            0
+        };
         let n = num_refs.min(max_refs);
         let pc = if has_pc_group { 64 - classes - n } else { 0 };
         let bases = [0, classes, classes + n];
@@ -317,13 +426,6 @@ impl Av2RestorationPlane {
             let m = b.scope_indexed(f.matches, u32::from(i), |b| {
                 Av2WienerMatch::parse(b, counts, bases, &mut hits, i == 0)
             })?;
-            if i == 0
-                && plane == 0
-                && ctx.is_switch()
-                && ctx.references.iter().any(|p| p.filter_classes[0] != 0)
-            {
-                before_switch_control(SwitchControl::LumaWienerMatch, b);
-            }
             self.matches.push(m);
         }
         self.classes.reserve_exact(usize::from(classes));
@@ -342,6 +444,22 @@ impl Av2RestorationPlane {
             }
         }
         Ok(())
+    }
+
+    // At most seven pictures, each with at most sixteen luma classes or
+    // one class on each chroma plane. Both chroma banks are searched.
+    fn reference_classes(ctx: &FrameToolsInput<'_>, plane: usize, include_restricted: bool) -> u8 {
+        ctx.references
+            .iter()
+            .filter(|p| include_restricted || p.order_hint >= 0)
+            .map(|p| {
+                if plane == 0 {
+                    p.filter_classes[0]
+                } else {
+                    p.filter_classes[1] + p.filter_classes[2]
+                }
+            })
+            .sum()
     }
 }
 
@@ -440,9 +558,16 @@ impl Av2Restoration {
         }
         for (plane, p) in planes.iter_mut().enumerate() {
             if p.frame_filters_on && p.rst_ref_pic_idx.is_none() {
+                if ctx.is_switch() {
+                    let classes = Av2RestorationPlane::reference_classes(ctx, plane, true);
+                    before_switch_control(SwitchControl::WienerStart(plane, classes), b);
+                }
                 b.scope_indexed(f.frame_filters, plane as u32, |b| {
-                    p.read_filters(b, ctx, plane, before_switch_control)
+                    p.read_filters(b, ctx, plane)
                 })?;
+                if ctx.is_switch() {
+                    before_switch_control(SwitchControl::WienerEnd(plane), b);
+                }
             }
         }
         Ok(Self {

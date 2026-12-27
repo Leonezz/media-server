@@ -12,7 +12,7 @@ use super::{
     Av2ReferenceState, Av2TileGroup, Av2TipFilter, FrameToolsInput,
     group::MAX_HEADER_BYTES,
     key::SwitchControl,
-    references::{FrameReferences, ReferenceView},
+    references::{FrameReferences, RESTRICTED_OH, ReferenceView},
 };
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
@@ -51,11 +51,19 @@ pub enum Av2Output {
 pub(crate) struct SwitchHeader {
     pub(crate) prediction_bit: u16,
     pub(crate) deblocking_from_end: u16,
-    pub(crate) wiener_luma_from_end: Option<u16>,
-    /// End of the first match when a reference contains luma filters.
-    pub(crate) wiener_match_from_end: Option<u16>,
+    pub(crate) wiener: [Option<SwitchWiener>; 3],
     pub(crate) ccso_from_end: [Option<u16>; 3],
     pub(crate) skip_from_end: u16,
+}
+
+/// A switch never predicts from another frame's Wiener bank. The backend
+/// sees the active reference banks even after an explicit temporal flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SwitchWiener {
+    pub(crate) temporal_from_end: u16,
+    pub(crate) start_from_end: u16,
+    pub(crate) end_from_end: u16,
+    pub(crate) reference_classes: u8,
 }
 
 /// A switch reference is excluded from primary selection (§5.18.2) and
@@ -63,7 +71,7 @@ pub(crate) struct SwitchHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SwitchReference {
     pub(crate) primary_bit: u16,
-    pub(crate) last_after_intra: bool,
+    pub(crate) motion_field_compatible: bool,
 }
 
 /// Frame syntax resolved against an immutable sequence and any reference inputs.
@@ -173,6 +181,16 @@ pub struct Av2FrameInfo {
     pub(crate) switch_header: Option<SwitchHeader>,
     #[wire(skip)]
     pub(crate) switch_reference: Option<SwitchReference>,
+    // Positions whose order hints were replaced by RESTRICTED_OH, including
+    // restrictions left in the reference buffer by an earlier picture.
+    #[wire(skip)]
+    pub(crate) restricted_references: u8,
+    // Original payload coordinate, independent of any projected bit width.
+    #[wire(skip)]
+    pub(crate) order_hint_bit: Option<u16>,
+    // Maximum separation of the display hints used by inter prediction.
+    #[wire(skip)]
+    pub(crate) prediction_span: u32,
     #[wire(skip)]
     display_hint: Option<i32>,
     #[wire(skip)]
@@ -367,6 +385,9 @@ impl Av2FrameInfo {
             global_motion_bits: [0; 1 + super::references::REFS_PER_FRAME as usize],
             switch_header: None,
             switch_reference: None,
+            restricted_references: 0,
+            order_hint_bit: None,
+            prediction_span: 0,
             fgm_id: None,
             grain_seed: None,
         };
@@ -468,6 +489,10 @@ impl Av2FrameInfo {
                     || b.bit(f.frame_size_override_flag)?,
             );
             let width = u32::from(inter.order_hint_bits_minus_1.unwrap_or_default()) + 1;
+            info.order_hint_bit = Some(Self::header_distance(
+                initial,
+                b.available_bits_up_to(MAX_HEADER_BYTES * 8),
+            )?);
             info.order_hint = Some(b.u16_bits(f.order_hint, width)?);
         }
         if let Some(low) = info.order_hint {
@@ -537,6 +562,11 @@ impl Av2FrameInfo {
                 e
             }
         })? {
+            for (i, picture) in refs.pictures.iter().enumerate() {
+                if picture.order_hint == RESTRICTED_OH {
+                    info.restricted_references |= 1 << i;
+                }
+            }
             if matches!(kind, Kind::Switch | Kind::RasFrame) {
                 info.switch_header = Some(SwitchHeader {
                     prediction_bit: Self::header_distance(
@@ -544,8 +574,7 @@ impl Av2FrameInfo {
                         b.available_bits_up_to(MAX_HEADER_BYTES * 8),
                     )?,
                     deblocking_from_end: 0,
-                    wiener_luma_from_end: None,
-                    wiener_match_from_end: None,
+                    wiener: [None; 3],
                     ccso_from_end: [None; 3],
                     skip_from_end: 0,
                 });
@@ -556,11 +585,31 @@ impl Av2FrameInfo {
             {
                 info.switch_reference = Some(SwitchReference {
                     primary_bit: Self::header_distance(initial, before_parameters)?,
-                    last_after_intra: pos + 1 == refs.pictures.len()
+                    motion_field_compatible: refs.pictures[pos].restricted_refs == 0
+                        && pos + 1 == refs.pictures.len()
                         && refs.pictures[..pos].iter().all(|p| !p.inter),
                 });
             }
             info.read_inter(b, kind, seq, mfh, size, &refs)?;
+            // §7.9 compares both each reference and its saved sources
+            // against the current picture. Only follow these edges for
+            // temporal motion fields. Independent references stop here.
+            let temporal = info.prediction.is_some_and(|p| p.use_ref_frame_mvs);
+            let (mut earliest, mut latest) = (refs.order_hint, refs.order_hint);
+            for p in refs
+                .pictures
+                .iter()
+                .filter(|p| p.order_hint != RESTRICTED_OH)
+            {
+                let [low, high] = if temporal {
+                    p.reference_hint_range
+                } else {
+                    [p.order_hint; 2]
+                };
+                earliest = earliest.min(low);
+                latest = latest.max(high);
+            }
+            info.prediction_span = latest.abs_diff(earliest);
         } else {
             info.missing_history = true;
         }
@@ -706,14 +755,18 @@ impl Av2FrameInfo {
                 .is_some_and(|m| m.frame_enabled_motion_modes[DELTAWARP]),
         };
         let (mut deblocking, mut ccso, mut skip_mode) = (0, [None; 3], 0);
-        let (mut wiener, mut wiener_match) = (None, None);
+        let mut wiener = [(None, 0, 0, 0); 3];
         self.tools = Some(Box::new(b.scope(f.tools, |b| {
             Av2FrameTools::parse(b, &ctx, &q, |control, b| {
                 let position = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
                 match control {
                     SwitchControl::Deblocking => deblocking = position,
-                    SwitchControl::LumaWiener => wiener = Some(position),
-                    SwitchControl::LumaWienerMatch => wiener_match = Some(position),
+                    SwitchControl::WienerTemporal(p) => wiener[p].0 = Some(position),
+                    SwitchControl::WienerStart(p, classes) => {
+                        wiener[p].1 = position;
+                        wiener[p].3 = classes;
+                    }
+                    SwitchControl::WienerEnd(p) => wiener[p].2 = position,
                     SwitchControl::Ccso(plane) => ccso[plane] = Some(position),
                     SwitchControl::SkipMode => skip_mode = position,
                 }
@@ -738,12 +791,18 @@ impl Av2FrameInfo {
         self.post_tile_info_bits = Some((after_tiles - end) as u32);
         if let Some(header) = &mut self.switch_header {
             header.deblocking_from_end = Self::header_distance(deblocking, end)?;
-            header.wiener_luma_from_end = wiener
-                .map(|pos| Self::header_distance(pos, end))
-                .transpose()?;
-            header.wiener_match_from_end = wiener_match
-                .map(|pos| Self::header_distance(pos, end))
-                .transpose()?;
+            for (dst, (temporal, start, stop, reference_classes)) in
+                header.wiener.iter_mut().zip(wiener)
+            {
+                if let Some(pos) = temporal {
+                    *dst = Some(SwitchWiener {
+                        temporal_from_end: Self::header_distance(pos, end)?,
+                        start_from_end: Self::header_distance(start, end)?,
+                        end_from_end: Self::header_distance(stop, end)?,
+                        reference_classes,
+                    });
+                }
+            }
             for (dst, src) in header.ccso_from_end.iter_mut().zip(ccso) {
                 *dst = src.map(|pos| Self::header_distance(pos, end)).transpose()?;
             }

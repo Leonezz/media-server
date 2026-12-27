@@ -451,6 +451,7 @@ pub(crate) enum SequenceBoundary {
     Profile,
     TemporalStart,
     TemporalEnd,
+    OrderHintBits,
     ExplicitFlag,
 }
 
@@ -620,7 +621,7 @@ impl Av2SequenceHeader {
             Av2SequenceIntraConfig::parse(b, mono)
         })?;
         let sequence_inter_config = b.scope(f.sequence_inter_config, |b| {
-            Av2SequenceInterConfig::parse(b, single, |b| mark(SequenceBoundary::ExplicitFlag, b))
+            Av2SequenceInterConfig::parse(b, single, &mut mark)
         })?;
         let sequence_scc_config = b.scope(f.sequence_scc_config, |b| {
             Av2SequenceSccConfig::parse(b, single)

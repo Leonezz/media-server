@@ -114,8 +114,9 @@ pub struct Av2FrameTools {
 
 pub(super) enum SwitchControl {
     Deblocking,
-    LumaWiener,
-    LumaWienerMatch,
+    WienerTemporal(usize),
+    WienerStart(usize, u8),
+    WienerEnd(usize),
     Ccso(usize),
     SkipMode,
 }

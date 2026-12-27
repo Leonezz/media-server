@@ -8,15 +8,21 @@ use crate::{assembly::Av2CodedFrame, obu::Av2ObuType};
 pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     let info = frame.info();
     let seq = frame.config().syntax();
+    if info.restricted_references != 0 && info.restricted_prediction_switch != Some(true) {
+        return Err(DecodeError::Unsupported(
+            "inter prediction from restricted reference pictures",
+        ));
+    }
     if let Some(reference) = info.switch_reference {
         // The backend sees the projected source as an inter picture.
         // In §7.8 it may visit that picture's references recursively.
         // A final switch preceded only by intra pictures cannot reorder
-        // the stack: every other vertex has already been visited.
+        // the stack: every other vertex has already been visited. Its
+        // own stored motion must also have unrestricted sources (§7.9).
         if !matches!(frame.header().obu_type, Av2ObuType::RegularTileGroup)
             || info
                 .prediction
-                .is_some_and(|p| p.use_ref_frame_mvs && !reference.last_after_intra)
+                .is_some_and(|p| p.use_ref_frame_mvs && !reference.motion_field_compatible)
         {
             return Err(DecodeError::Unsupported(
                 "motion-field ordering with a switch reference",
@@ -37,13 +43,8 @@ pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
             ));
         }
     }
-    let Some(restricted) = info.restricted_prediction_switch else {
+    if info.restricted_prediction_switch.is_none() {
         return Ok(());
-    };
-    if restricted {
-        return Err(DecodeError::Unsupported(
-            "switch frames that restrict earlier reference pictures",
-        ));
     }
     if info.reference_slots().is_none_or(<[u8]>::is_empty)
         || info.switch_header.is_none()
@@ -62,49 +63,71 @@ pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     if tools.reference_select {
         return Err(DecodeError::Unsupported("compound switch prediction"));
     }
+    // §6.17.2 permits only the samples of a restricted reference. With
+    // one source there is no cross-reference MV projection (§7.12.2.16).
+    // The switch already disables temporal MVs, TIP, skip mode and BAWP.
+    // A single new origin can preserve the signed distance to one source.
+    if info.restricted_prediction_switch == Some(true)
+        && (info.restricted_references != 1
+            || info.reference_slots().is_none_or(|slots| slots.len() != 1))
+    {
+        return Err(DecodeError::Unsupported(
+            "switch prediction with multiple restricted reference candidates",
+        ));
+    }
     if let Some(restoration) = &tools.restoration {
-        // §5.20.10.6 excludes every reference filter on SWITCH_FRAME.
-        // rav2d still visits the referenced banks and unconditionally
-        // constructs a third (PC Wiener) predictor group.
-        if restoration
-            .planes
-            .iter()
-            .skip(1)
-            .any(|p| p.frame_filters_on)
-        {
-            return Err(DecodeError::Unsupported(
-                "switch frame with chroma Wiener filter predictors",
-            ));
-        }
-        if restoration.planes[0].frame_filters_on {
-            let header = info.switch_header.ok_or(DecodeError::InconsistentPicture)?;
-            if header.wiener_luma_from_end.is_none() {
-                return Err(DecodeError::InconsistentPicture);
+        let header = info.switch_header.ok_or(DecodeError::InconsistentPicture)?;
+        for (plane, source) in restoration.planes.iter().enumerate() {
+            if !source.frame_filters_on {
+                continue;
             }
-            let luma = &restoration.planes[0];
-            let uses_pc = luma
-                .matches
-                .iter()
-                .any(|m| usize::from(m.match_index) >= luma.classes.len());
-            if (header.wiener_match_from_end.is_some() && uses_pc)
-                || seq
-                    .sequence_filter_config
-                    .lr_tools_disable
-                    .is_none_or(|cfg| cfg.luma_pc_wiener_disabled)
-            {
-                return Err(DecodeError::Unsupported(
-                    "switch frame with a different luma Wiener predictor dictionary",
-                ));
-            }
+            let bank = header.wiener[plane].ok_or(DecodeError::InconsistentPicture)?;
+            needs_group_bit(frame, plane, source.classes.len(), bank.reference_classes)?;
         }
     }
     Ok(())
 }
 
+/// rav2d initially predicts group 1 when it contains at least three
+/// reference filters, otherwise group 2. Choose group 0 by signalling
+/// use_alt_group and, only when both other groups exist, group_bit.
+fn needs_group_bit(
+    frame: &Av2CodedFrame,
+    plane: usize,
+    classes: usize,
+    references: u8,
+) -> Result<bool, DecodeError> {
+    const SMALL_BANK: usize = 16;
+    let cfg = frame
+        .config()
+        .syntax()
+        .sequence_filter_config
+        .lr_tools_disable
+        .ok_or(DecodeError::InconsistentPicture)?;
+    if plane != 0 || cfg.luma_pc_wiener_disabled {
+        // With PC disabled the backend still populates group 2 with
+        // the empty space in its small bank. Never predict from an
+        // empty group or rely on a wrapped group size.
+        let occupied = classes + usize::from(references);
+        if occupied == SMALL_BANK && references > 2 {
+            return Ok(false);
+        }
+        if occupied >= SMALL_BANK {
+            return Err(DecodeError::Unsupported(
+                "switch Wiener predictor bank with an empty or overflowing backend group",
+            ));
+        }
+    }
+    Ok(references != 0)
+}
+
 #[cfg(feature = "decode")]
 use {
     super::projection::{copy_to, write_explicit_slots},
-    crate::{errors::Av2CodecError, frame::REFS_PER_FRAME},
+    crate::{
+        errors::Av2CodecError,
+        frame::{Av2RestorationPlane, Av2WienerClass, REFS_PER_FRAME},
+    },
     wire_codec::{BitRead, BitWrite, MsbBitReader, MsbBitWriter},
 };
 
@@ -157,6 +180,7 @@ pub(super) fn needs_primary(frame: &Av2CodedFrame) -> bool {
 #[cfg(feature = "decode")]
 pub(super) fn write_prefix(
     frame: &Av2CodedFrame,
+    hint: u8,
     input: &mut MsbBitReader<'_>,
     output: &mut MsbBitWriter,
 ) -> Result<(), DecodeError> {
@@ -178,7 +202,6 @@ pub(super) fn write_prefix(
         .reference_slots()
         .ok_or(DecodeError::MissingReference)?;
     let mask = refresh_mask(frame).ok_or(DecodeError::MissingReference)?;
-    let hint = info.order_hint.ok_or_else(invalid)?;
     let mfh = info.prefix.cur_mfh_id.ok_or_else(invalid)?;
     let (width, height) = info.coded_size(seq, None).ok_or_else(invalid)?;
     input
@@ -200,10 +223,7 @@ pub(super) fn write_prefix(
     }
     output.write_bit(true); // frame_size_override_flag
     output
-        .write_bits(
-            u32::from(inter.order_hint_bits_minus_1.ok_or_else(invalid)?) + 1,
-            u64::from(hint),
-        )
+        .write_bits(u8::BITS, u64::from(hint))
         .map_err(Av2CodecError::from)?;
     write_primary(frame, output)?;
     if inter.enable_short_refresh_frame_flags {
@@ -237,6 +257,98 @@ pub(super) fn write_prefix(
     Ok(())
 }
 
+/// Inverse of the bounded subexponential decoding in §§5.18.9.3–6.
+/// All here use a predictor in the lower half (zero tap or group midpoint).
+#[cfg(feature = "decode")]
+fn write_symbol(
+    output: &mut MsbBitWriter,
+    n: u32,
+    k: u32,
+    predictor: u32,
+    value: u32,
+) -> Result<(), DecodeError> {
+    if value >= n || predictor > n / 2 {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    let mut symbol = if value > 2 * predictor {
+        value
+    } else if value >= predictor {
+        2 * (value - predictor)
+    } else {
+        2 * (predictor - value) - 1
+    };
+    let mut remaining = n;
+    let mut bucket = 0u32;
+    loop {
+        let width = k + bucket.saturating_sub(1);
+        let step = 1 << width;
+        if remaining <= 3 * step {
+            output
+                .write_ns(remaining, symbol)
+                .map_err(Av2CodecError::from)?;
+            break;
+        }
+        output.write_bit(symbol >= step);
+        if symbol < step {
+            output
+                .write_bits(width, u64::from(symbol))
+                .map_err(Av2CodecError::from)?;
+            break;
+        }
+        symbol -= step;
+        remaining -= step;
+        bucket += 1;
+    }
+    Ok(())
+}
+
+/// The backend counts reference filters even though §5.20.10.6 excludes
+/// them on switches. This can displace the selected PC entry entirely.
+/// Select the local zero predictor for every class and code the resolved
+/// taps explicitly. Subsequent frames see the same filter bank.
+#[cfg(feature = "decode")]
+fn write_filters(
+    output: &mut MsbBitWriter,
+    source: &Av2RestorationPlane,
+    chroma: bool,
+    group_bit: bool,
+) -> Result<(), DecodeError> {
+    let bank = source
+        .switch_filters(chroma)
+        .ok_or(DecodeError::InconsistentPicture)?;
+    let count = source.classes.len();
+    for i in 0..count {
+        // Either group 1 or 2 is initially predicted. After the first
+        // match group 0 always wins, and its range grows by one per class.
+        output.write_bit(i == 0);
+        if i == 0 && group_bit {
+            output.write_bit(false);
+        }
+        let n = i as u32 + 1;
+        write_symbol(output, n, 4, n / 2, 0)?;
+    }
+    output
+        .write_bits(count as u32, 0)
+        .map_err(Av2CodecError::from)?; // merged_param
+    for class in &bank[..count] {
+        // rav2d 0.4.4 reads all chroma taps, with no symmetry flag.
+        let taps = if chroma {
+            output.write_bits(2, 3).map_err(Av2CodecError::from)?;
+            &class[..]
+        } else {
+            output.write_bits(3, 7).map_err(Av2CodecError::from)?;
+            &class[..16]
+        };
+        for (j, &value) in taps.iter().enumerate() {
+            let (k, min) = Av2WienerClass::tap_domain(chroma, j);
+            let offset = u32::try_from(i32::from(value) - min)
+                .map_err(|_| DecodeError::InconsistentPicture)?;
+            write_symbol(output, 1 << k, k - 3, min.unsigned_abs(), offset)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "decode")]
 pub(super) fn write_tools(
     frame: &Av2CodedFrame,
@@ -257,17 +369,29 @@ pub(super) fn write_tools(
         copy_to(input, output, position(header.deblocking_from_end)?)?;
         output.write_bit(false);
     }
-    if let Some(distance) = header.wiener_luma_from_end {
-        copy_to(input, output, position(distance)?)?;
+    for bank in header.wiener.into_iter().flatten() {
+        copy_to(input, output, position(bank.temporal_from_end)?)?;
         output.write_bit(false); // temporal_pred_flag (§5.18.7.11)
     }
-    if let Some(distance) = header.wiener_match_from_end {
-        // An added reference group makes the first use_alt_group
-        // ambiguous. Group 0 has just one entry here (no position
-        // bits). It then wins every prediction because check() requires
-        // that all matches come from that same, unchanged local group.
-        copy_to(input, output, position(distance)?)?;
-        output.write_bit(false); // group_bit
+    for (plane, bank) in header.wiener.into_iter().enumerate() {
+        let Some(bank) = bank else { continue };
+        let source = info
+            .tools
+            .as_ref()
+            .and_then(|t| t.restoration.as_ref())
+            .and_then(|r| r.planes.get(plane))
+            .ok_or(DecodeError::InconsistentPicture)?;
+        copy_to(input, output, position(bank.start_from_end)?)?;
+        let width = bank
+            .start_from_end
+            .checked_sub(bank.end_from_end)
+            .ok_or(DecodeError::InconsistentPicture)?;
+        input
+            .skip_bits(u32::from(width))
+            .map_err(Av2CodecError::from)?;
+        let group_bit =
+            needs_group_bit(frame, plane, source.classes.len(), bank.reference_classes)?;
+        write_filters(output, source, plane != 0, group_bit)?;
     }
     // §5.18.7.12 only reads the reuse flags on INTER_FRAME. Preserve
     // the independent parameters of each enabled switch plane.

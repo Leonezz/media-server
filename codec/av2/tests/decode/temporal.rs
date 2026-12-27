@@ -1,7 +1,7 @@
 use super::*;
 use codec_av2::{
     decode::check_unit,
-    frame::{Av2FrameContext, Av2FrameInfo, Av2ReferenceState},
+    frame::{Av2FrameContext, Av2FrameInfo, Av2ReferenceSources, Av2ReferenceState},
     seq::Av2Profile,
 };
 use wire_codec::{BitHit, BitPos, SyntaxValue, WireEncode, WireInspectWith};
@@ -18,6 +18,17 @@ const EXPLICIT: [u8; 23] = [
     0x62, 0xfd, 0xe9, 0xb9, 0xa2, 0xb4, 0x20,
 ];
 
+const SVT_HASH: &str = "690eb0e77a4fa7811711cec21bac9980a44bec70eb4724a131598876d8055ba0";
+const DISTANT_HASH: &str = "5c43c80ab4b80e537405460b43d65a4466da952847715a6b94fbf064a3b0578b";
+const MOTION_HASH: &str = "9ef3b4ed2af955077d2014e9ae12b0e4323a04658f7a8065a491f0847ed2d0ae";
+const MOTION_FUTURE: &[u8] = &[
+    0xe7, 0x01, 0x1d, 0xf4, 0x08, 0x94, 0x67, 0x80, 0x28, 0x85, 0x00, 0xe7, 0xa1, 0xb2, 0x80,
+];
+const MOTION_CURRENT: [u8; 18] = [
+    0x18, 0x1d, 0xf8, 0x09, 0x8e, 0x33, 0xc0, 0xf0, 0x51, 0x04, 0x01, 0x8d, 0x80, 0x00, 0x40, 0x00,
+    0x00, 0x00,
+];
+
 fn stream(seq: [u8; 23], future: u8, current: u8) -> Vec<u8> {
     let mut ivf = IVF.to_vec();
     ivf.splice(46..68, seq);
@@ -28,10 +39,7 @@ fn stream(seq: [u8; 23], future: u8, current: u8) -> Vec<u8> {
 }
 
 fn verify(units: &[Av2TemporalUnit]) {
-    verify_hash(
-        units,
-        "690eb0e77a4fa7811711cec21bac9980a44bec70eb4724a131598876d8055ba0",
-    );
+    verify_hash(units, SVT_HASH);
 }
 
 fn verify_hash(units: &[Av2TemporalUnit], expected: &str) {
@@ -47,6 +55,226 @@ fn verify_hash(units: &[Av2TemporalUnit], expected: &str) {
         );
         pictures.sort_by_key(Picture::order_hint);
         assert_eq!(pixel_hash(&pictures), expected);
+    }
+}
+
+// Repack the original seven-bit field in these one-tile fixtures. Each
+// offset is relative to the source payload, independent of the projection.
+pub(super) fn hint_units(
+    original: &[Av2TemporalUnit],
+    width: u8,
+    orders: &[i32],
+    offsets: &[usize],
+    (seq_byte, shift): (usize, u8),
+) -> Vec<Av2TemporalUnit> {
+    use wire_codec::{BitRead, BitWrite, MsbBitReader, MsbBitWriter};
+
+    let mut raw = Vec::new();
+    assert_eq!(original.len(), orders.len());
+    assert_eq!(original.len(), offsets.len());
+    for ((unit, &order), &start) in original.iter().zip(orders).zip(offsets) {
+        raw.extend_from_slice(&IVF[44..46]); // one explicit TD per picture
+        let [frame] = unit.frames() else { panic!() };
+        for record in &unit.obus()[..frame.obu_range().start] {
+            if record.obu.sequence_header().is_some() {
+                let mut seq = record.obu.encode_to_vec().unwrap();
+                assert_eq!((seq[seq_byte] >> shift) & 15, 6);
+                seq[seq_byte] = (seq[seq_byte] & !(15 << shift)) | ((width - 1) << shift);
+                raw.extend_from_slice(&seq);
+            }
+        }
+        let source = &unit.obus()[frame.obu_range().start].obu;
+        let end = frame.info().header_bits().unwrap() as usize + 1;
+        let mut reader = MsbBitReader::new(source.payload());
+        let mut bits = MsbBitWriter::new();
+        for _ in 0..start {
+            bits.write_bit(reader.read_bit().unwrap());
+        }
+        assert_eq!(
+            reader.read_bits(7).unwrap(),
+            u64::from(frame.info().order_hint.unwrap())
+        );
+        let coded = u64::try_from(order).unwrap() & ((1 << width) - 1);
+        bits.write_bits(width.into(), coded).unwrap();
+        for _ in start + 7..end {
+            bits.write_bit(reader.read_bit().unwrap());
+        }
+        let mut payload = bits.into_vec();
+        let tile = &frame.info().tile_groups[0].tiles[0].data;
+        assert_eq!(*tile, end.div_ceil(8)..source.payload().len());
+        payload.extend_from_slice(&source.payload()[tile.clone()]);
+        let obu = Av2Obu::try_new(source.header(), payload.into()).unwrap();
+        raw.extend_from_slice(&obu.encode_to_vec().unwrap());
+    }
+    let units = assemble(&raw, &[(0, raw.len())]);
+    let encoded = units
+        .iter()
+        .flat_map(|u| u.obus())
+        .flat_map(|r| r.obu.encode_to_vec().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(encoded, raw);
+    units
+}
+
+#[derive(Clone, Copy)]
+enum HintSource {
+    T0,
+    T1,
+    Motion,
+}
+
+fn svt_hints(source: HintSource, width: u8, orders: [i32; 3]) -> Vec<Av2TemporalUnit> {
+    let (units, shift) = match source {
+        HintSource::T0 => (assemble(IVF, &[(44, 286), (298, 551)]), 4),
+        HintSource::T1 => (
+            assemble(&stream(DEFAULT, 1, 1), &[(44, 287), (299, 552)]),
+            3,
+        ),
+        HintSource::Motion => {
+            let mut seq = DEFAULT;
+            seq[16] |= 4;
+            let mut ivf = stream(seq, 1, 1);
+            ivf.splice(533..545, MOTION_CURRENT);
+            ivf.splice(301..313, MOTION_FUTURE.iter().copied());
+            (assemble(&ivf, &[(44, 287), (299, ivf.len())]), 3)
+        }
+    };
+    hint_units(&units, width, &orders, &[8, 7, 6], (12, shift))
+}
+
+// The first T1 case used to silently change 9,425 visible bytes. At
+// width 2, both +2 and -2 were treated as -2 by the backend.
+const HINT_CASES: &[(HintSource, u8, [i32; 3], &str)] = {
+    use HintSource::*;
+    &[
+        (T1, 2, [0, 2, 1], SVT_HASH),
+        (T0, 2, [0, 2, 1], SVT_HASH),
+        (T1, 2, [3, 5, 4], SVT_HASH),
+        (T1, 7, [0, 66, 64], DISTANT_HASH),
+        (T1, 8, [0, 66, 64], DISTANT_HASH),
+        (T0, 7, [0, 127, 64], DISTANT_HASH),
+        (T1, 8, [255, 257, 256], SVT_HASH),
+        (T1, 9, [256, 258, 257], SVT_HASH),
+        (T1, 16, [65535, 65537, 65536], SVT_HASH),
+        (Motion, 2, [0, 2, 1], MOTION_HASH),
+        (Motion, 16, [65535, 65537, 65536], MOTION_HASH),
+    ]
+};
+
+#[test]
+fn expanded_distances_preserve_coded_hints_wire_positions_and_pixels() {
+    for &(source, width, orders, hash) in HINT_CASES {
+        let units = svt_hints(source, width, orders);
+        let mut refs = Av2ReferenceSources::default();
+        let mut pictures = decode(&units);
+        assert_eq!(pictures.len(), 3);
+        for (i, (unit, start)) in units.iter().zip([8, 7, 6]).enumerate() {
+            check_unit(unit).unwrap();
+            let frame = &unit.frames()[0];
+            let syntax = &frame.config().syntax().sequence_inter_config;
+            assert_eq!(syntax.order_hint_bits_minus_1, Some(width - 1));
+            let coded = u16::try_from(orders[i] & ((1 << width) - 1)).unwrap();
+            assert_eq!(frame.info().display_order_hint(), Some(orders[i]));
+            assert_eq!(frame.info().order_hint, Some(coded));
+            assert_eq!(pictures[i].order_hint(), Some(coded));
+            let snapshot = refs.snapshot();
+            let state = snapshot.restore();
+            let report = Av2FrameInfo::inspect_bytes_with(
+                unit.obus()[frame.obu_range().start].obu.payload().clone(),
+                Av2FrameContext {
+                    header: frame.header(),
+                    sequence: frame.config().sequence(),
+                    multi_frame: frame.config().multi_frame(),
+                    references: Some(&state),
+                    first_picture_in_tu: true,
+                },
+            );
+            assert_eq!(&report.parsed.unwrap(), frame.info());
+            assert!(report.tree.diagnostics.is_empty());
+            assert!(!report.tree.output_budget_exhausted);
+            let field = report
+                .tree
+                .find_by_path("frame_header_info.order_hint")
+                .unwrap();
+            assert_eq!(field.value, SyntaxValue::UInt(coded.into()));
+            assert_eq!(field.span.start, BitPos::from_total_bits(0, start));
+            assert_eq!(
+                field.span.end,
+                BitPos::from_total_bits(0, start + usize::from(width))
+            );
+            assert_eq!(
+                report.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+            refs.observe(frame, true, i).unwrap();
+        }
+        pictures.swap(1, 2); // presentation order, including after source wrap
+        assert_eq!(pixel_hash(&pictures), hash);
+    }
+}
+
+#[test]
+fn bridge_keeps_its_inherited_order_and_never_submits_a_synthetic_hint() {
+    // Crop slot 0 to 64x48 and show the replacement with explicit SEF hint 1.
+    let raw = [
+        &IVF[44..286],
+        &[1, 8, 4, 0x4c, 0x83, 0xf5, 0xf0, 3, 0x30, 0xc0, 0x0c],
+    ]
+    .concat();
+    let units = assemble(&raw, &[(0, raw.len())]);
+    let info = units[1].frames()[0].info();
+    assert_eq!(info.order_hint, None);
+    assert_eq!(info.display_order_hint(), Some(0));
+    let mut decoder = Decoder::default();
+    decoder.decode_frame(&units[0], 0).unwrap();
+    for result in [
+        check_unit(&units[1]),
+        decoder.decode_frame(&units[1], 0).map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(DecodeError::Unsupported(
+                "bridge frame with an inherited order hint"
+            ))
+        ));
+    }
+}
+
+#[test]
+fn a_nonrepresentable_bidirectional_distance_fails_before_submission() {
+    for distance in [128, 129] {
+        let units = svt_hints(HintSource::T1, 8, [0, distance, 64]);
+        let mut decoder = Decoder::default();
+        decoder.decode_frame(&units[0], 0).unwrap();
+        for result in [
+            check_unit(&units[1]),
+            decoder.decode_frame(&units[1], 0).map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(DecodeError::Unsupported(
+                    "prediction order hints more than 127 steps apart"
+                ))
+            ));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
+fn expanded_distances_match_avm_in_presentation_order() {
+    for &(source, width, orders, hash) in HINT_CASES {
+        let units = svt_hints(source, width, orders);
+        let expected = grain::avm_output(&units, OutputMode::Reconstruction);
+        assert_eq!(format!("{:x}", Sha256::digest(&expected)), hash);
+        let mut pictures = decode(&units);
+        pictures.swap(1, 2);
+        let mut cursor = expected.as_slice();
+        for_each_chunk(&pictures, |bytes| {
+            assert_eq!(bytes, &cursor[..bytes.len()]);
+            cursor = &cursor[bytes.len()..];
+        });
+        assert!(cursor.is_empty());
     }
 }
 
@@ -204,17 +432,7 @@ fn scaled_rotzoom_and_affine_models_change_pixels_in_both_directions() {
     // the key. Its saved model becomes the predictor at distances +1
     // and -1 for hint 1. Only headers differ from the SVT sample.
     for (future, current, hash) in [
-        (
-            &[
-                0xe7, 0x01, 0x1d, 0xf4, 0x08, 0x94, 0x67, 0x80, 0x28, 0x85, 0x00, 0xe7, 0xa1, 0xb2,
-                0x80,
-            ][..],
-            [
-                0x18, 0x1d, 0xf8, 0x09, 0x8e, 0x33, 0xc0, 0xf0, 0x51, 0x04, 0x01, 0x8d, 0x80, 0x00,
-                0x40, 0x00, 0x00, 0x00,
-            ],
-            "9ef3b4ed2af955077d2014e9ae12b0e4323a04658f7a8065a491f0847ed2d0ae",
-        ),
+        (MOTION_FUTURE, MOTION_CURRENT, MOTION_HASH),
         (
             &[
                 0xe8, 0x01, 0x1d, 0xf4, 0x08, 0x94, 0x67, 0x80, 0x28, 0x85, 0x00, 0xe7, 0x2b, 0x1a,

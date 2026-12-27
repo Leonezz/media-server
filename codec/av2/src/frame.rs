@@ -87,6 +87,9 @@ struct ReferencePicture {
     base_q_idx: u16,
     ref_count: u8,
     restricted_refs: u8,
+    // Inclusive extrema of this picture and its unrestricted direct
+    // reference hints (§7.23 SavedOrderHints). Never include older edges.
+    reference_hint_range: [i32; 2],
     filter_classes: [u8; 3],
     ccso_sizes: [u8; 3],
 }

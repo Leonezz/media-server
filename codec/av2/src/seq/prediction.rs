@@ -134,7 +134,7 @@ impl Av2SequenceInterConfig {
     pub(super) fn parse<B: BitCursor>(
         b: &mut B,
         single: bool,
-        before_reference_flag: impl FnOnce(&B),
+        mut mark: impl FnMut(super::SequenceBoundary, &B),
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let seq_enabled_motion_modes = {
@@ -159,12 +159,13 @@ impl Av2SequenceInterConfig {
         let order_hint_bits_minus_1 = if single {
             None
         } else {
+            mark(super::SequenceBoundary::OrderHintBits, b);
             Some(b.u8_bits(f.order_hint_bits_minus_1, 4)?)
         };
         let enable_refmvbank = b.bit(f.enable_refmvbank)?;
         let disable_drl_reorder = b.bit(f.disable_drl_reorder)?;
         let constrain_drl_reorder = !disable_drl_reorder && b.bit(f.constrain_drl_reorder)?;
-        before_reference_flag(b);
+        mark(super::SequenceBoundary::ExplicitFlag, b);
         let explicit_ref_frame_map = !single && b.bit(f.explicit_ref_frame_map)?;
         let num_ref_frames_minus_1 = if !single && b.bit(f.explicit_num_ref_frames)? {
             Some(b.u8_bits(f.num_ref_frames_minus_1, 4)?)

@@ -156,12 +156,18 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     {
         return Err(DecodeError::Unsupported("sample format"));
     }
-    if frame
-        .info()
-        .order_hint
-        .is_some_and(|hint| hint > u16::from(u8::MAX))
-    {
-        return Err(DecodeError::Unsupported("wide order hint"));
+    // §5.18.3.1 clips a difference of expanded order hints. rav2d uses
+    // signed modular subtraction on its u8 frame offsets. Within 127
+    // steps both directions and equality are exact, including at wrap.
+    if info.prediction_span > i8::MAX as u32 {
+        return Err(DecodeError::Unsupported(
+            "prediction order hints more than 127 steps apart",
+        ));
+    }
+    if frame.header().obu_type == Av2ObuType::BridgeFrame {
+        return Err(DecodeError::Unsupported(
+            "bridge frame with an inherited order hint",
+        ));
     }
     Ok(())
 }
@@ -216,9 +222,10 @@ impl Picture {
     fn checked(
         raw: rav2d::Picture,
         frame: &Av2CodedFrame,
+        hint: u8,
         output_mode: OutputMode,
     ) -> Result<Self, DecodeError> {
-        check_backend_references(&raw, frame)?;
+        check_backend_references(&raw, frame, hint)?;
         let config = frame.config();
         let seq = &config.syntax().prefix;
         let chroma = match raw.p.layout {
@@ -246,10 +253,10 @@ impl Picture {
         if frame.display_size().is_some_and(|s| s != (crop.2, crop.3))
             || backend != selected.map(|(slot, seed)| (slot, u32::from(seed)))
             || raw.fgm.is_some() != selected.is_some()
-            || order_hint.is_some_and(|hint| {
+            || order_hint.is_some_and(|_| {
                 raw.frame_hdr
                     .as_ref()
-                    .is_none_or(|hdr| u16::from(hdr.frame_offset) != hint)
+                    .is_none_or(|hdr| hdr.frame_offset != hint)
             })
         {
             return Err(DecodeError::InconsistentPicture);
@@ -391,6 +398,7 @@ pub struct Decoder {
     cursor: Option<Cursor>,
     output_mode: OutputMode,
     motion: Option<Box<global_motion::History>>,
+    hints: projection::OrderHints,
 }
 
 #[cfg(feature = "decode")]
@@ -520,7 +528,9 @@ impl Decoder {
             .map(|history| history.prepare(frame))
             .transpose()?;
         let adjustments = motion.as_ref().map(|m| m.adjustments).unwrap_or_default();
-        let data = annex_b(unit, index, frame, adjustments)?;
+        let mut hints = self.hints;
+        let hint = hints.project(frame)?;
+        let data = annex_b(unit, index, frame, hint, adjustments)?;
         let decoder = self.active.as_mut().ok_or(DecodeError::MissingReference)?;
         decoder.send_data(Some(Data::wrap(data)))?;
         let picture = decoder.get_picture()?;
@@ -529,7 +539,9 @@ impl Decoder {
                 if let Some(prepared) = motion {
                     prepared.verify(&picture)?;
                 }
-                Picture::checked(picture, frame, self.output_mode).map(Some)
+                let result = Picture::checked(picture, frame, hint, self.output_mode)?;
+                self.hints = hints;
+                Ok(Some(result))
             }
             Err(error) => Err(error.into()),
             Ok(_) => Err(DecodeError::InconsistentPicture),
