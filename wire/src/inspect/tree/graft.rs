@@ -38,6 +38,14 @@ pub enum Graft<'a> {
         roots: &'a [NodeId],
         byte_shift: u32,
     },
+    /// The source is an inspection of a whole embedded unit. Its enclosing
+    /// nodes already exist in the destination. Unlike a selection from a
+    /// larger record, this retains failures with no surviving child node.
+    Unwrapped {
+        tree: &'a SyntaxTree,
+        roots: &'a [NodeId],
+        byte_shift: u32,
+    },
 }
 
 /// Why a [`Graft`] was rejected. The target tree is left unchanged in every case.
@@ -157,6 +165,11 @@ impl SyntaxTree {
                 tree,
                 roots,
                 byte_shift,
+            }
+            | Graft::Unwrapped {
+                tree,
+                roots,
+                byte_shift,
             } => {
                 if roots.is_empty() {
                     return Ok(first..first);
@@ -179,6 +192,12 @@ impl SyntaxTree {
                 }
                 self.check_fits(max_depth, &extra)?;
                 self.commit_selection(parent, tree, &plan, byte_shift);
+                // Only the caller knows that the unselected wrapper owns
+                // exactly this unit. A table page or suffix has no such proof.
+                if matches!(graft, Graft::Unwrapped { .. }) || plan.selected.first() == Some(&true)
+                {
+                    self.omitted_child_failure |= tree.omitted_child_failure;
+                }
             }
         }
         Ok(first..NodeId(self.nodes.len() as u32))
@@ -249,11 +268,6 @@ impl SyntaxTree {
         }
         if src.output_budget_exhausted {
             self.output_budget_exhausted = true;
-            // A dropped failure has no field coordinate. Only a whole-record
-            // graft can unambiguously attribute it to the selected input.
-            if plan.selected.first() == Some(&true) {
-                self.omitted_child_failure |= src.omitted_child_failure;
-            }
             if !self.has_budget_diagnostic() {
                 let end = self.root().map_or(BitPos::from_byte(0), |r| r.span.end);
                 self.diagnostics.push(SyntaxDiagnostic {
@@ -660,6 +674,31 @@ mod tests {
             assert!(tree.output_budget_exhausted);
             assert_eq!(tree.coverage().failed_child.is_some(), id == NodeId(0));
         }
+        let mut tree = SyntaxTree::default();
+        tree.nodes.push(node(0, None, 0));
+        let unwrapped = Graft::Unwrapped {
+            tree: &src,
+            roots: &[NodeId(1)],
+            byte_shift: 2,
+        };
+        assert_eq!(
+            tree.try_graft(NodeId(9), unwrapped),
+            Err(GraftError::UnknownParent)
+        );
+        assert!(!tree.omitted_child_failure);
+        tree.try_graft(NodeId(0), unwrapped).unwrap();
+        assert_eq!(
+            tree.coverage().failed_child,
+            Some(super::super::ChildFailure::Omitted)
+        );
+        assert!(tree.has_budget_diagnostic());
+        assert!(!tree.has_non_budget_diagnostics());
+        tree.diagnostics.push(SyntaxDiagnostic {
+            node_id: NodeId(0),
+            span: tree.nodes[0].span,
+            message: "partition did not match".into(),
+        });
+        assert!(tree.has_non_budget_diagnostics());
     }
 
     #[test]

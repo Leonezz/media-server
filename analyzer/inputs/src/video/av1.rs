@@ -230,7 +230,7 @@ fn mount_frame_headers(
             .collect();
         if let Err(e) = tree.try_graft(
             parent,
-            wire_codec::Graft::Selected {
+            wire_codec::Graft::Unwrapped {
                 tree: &report.tree,
                 roots: &roots,
                 byte_shift: start as u32,

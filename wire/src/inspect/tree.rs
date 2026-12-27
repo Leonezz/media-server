@@ -239,6 +239,14 @@ pub struct SyntaxAttachment {
 /// Diagnostic message recorded once on the root when output hits a safety budget.
 pub(crate) const BUDGET_EXHAUSTED_MESSAGE: &str = "inspection output budget exhausted";
 
+impl SyntaxDiagnostic {
+    /// This fixed notice carries no input text. Preserve it across redaction
+    /// so consumers can distinguish output limits from syntax errors.
+    pub fn is_budget_notice(&self) -> bool {
+        self.message == BUDGET_EXHAUSTED_MESSAGE
+    }
+}
+
 /// A failed child may lie beyond the output budget. Never substitute
 /// a retained ancestor's location for a node that was not emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,10 +375,16 @@ impl SyntaxTree {
         }
     }
 
+    /// Other diagnostics can coexist with a budget notice, including a
+    /// failed partition mount on an otherwise successful root.
+    pub fn has_non_budget_diagnostics(&self) -> bool {
+        self.diagnostics.iter().any(|d| !d.is_budget_notice())
+    }
+
     pub(crate) fn has_budget_diagnostic(&self) -> bool {
         self.diagnostics
             .iter()
-            .any(|d| d.message == BUDGET_EXHAUSTED_MESSAGE)
+            .any(SyntaxDiagnostic::is_budget_notice)
     }
 
     /// Total number of repeated table entries covered by unexpanded omitted ranges.

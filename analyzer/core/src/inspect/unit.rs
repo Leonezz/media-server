@@ -281,7 +281,7 @@ impl InspectView {
         next.tree
             .try_graft(
                 region.branch,
-                Graft::Selected {
+                Graft::Unwrapped {
                     tree: source,
                     roots: &roots,
                     byte_shift: region.start,

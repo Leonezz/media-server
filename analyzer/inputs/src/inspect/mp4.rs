@@ -494,7 +494,7 @@ fn enrich_senc_nodes(
         if !entry_roots.is_empty() {
             let _ = tree.try_graft(
                 payload_id,
-                wire_codec::Graft::Selected {
+                wire_codec::Graft::Unwrapped {
                     tree: &report.tree,
                     roots: &entry_roots,
                     byte_shift: senc_range.start as u32,
