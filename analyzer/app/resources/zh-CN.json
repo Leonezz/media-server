@@ -542,6 +542,8 @@
   "guide_prefix_declared": "记录 #%{frame} 声明此长度字段占 %{width} B。",
   "guide_prefix_fallback": "读取器使用了 %{width} B 的默认长度字段宽度。",
   "guide_prefix_rejected": "记录 #%{frame} 中的配置未被采纳。",
+  "guide_length_short": "声明长度为 %{declared} B，实际可用 %{available} B，还缺 %{missing} B，子解析尚未开始。",
+  "guide_length_consumed": "子解析器收到 %{available} B，实际消费了 %{consumed} B。",
   "evidence_group_badge": "%{count} 次 · %{location}",
   "evidence_group_badge_plain": "%{count} 次",
   "evidence_group_count": "共 %{count} 次",

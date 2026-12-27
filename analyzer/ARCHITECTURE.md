@@ -258,8 +258,13 @@ configuration. A citation alone says nothing about which checks ran.
   inspecting only missing direct dependencies on demand. It retains evidence
   for missing or ambiguous fields and hashes only inspected media records.
   Record fingerprints do not identify an entire input or transport session.
-  A length shortfall needs a complete prefix and a bounded payload. Wire
-  coverage is independent and uses verified intersections in receive order.
+  A length shortfall needs a complete prefix and a bounded payload.
+  [`LengthRead`](core/src/inspect/explanation.rs) resolves either endpoint
+  of a recorded `LengthBound` within its own tree. A failed child may have
+  consumed a fraction of a fully available slice. Only `ShortBy` establishes
+  that the parent could not supply the declared bytes. Filtering a page
+  preserves the other endpoint, while cropping it out of the tree drops the pair.
+  Wire coverage is independent and uses verified intersections in receive order.
   Decode order uses the two records compared by the rule, even with audio
   or configuration changes interleaved. The FLV reader also records any
   nanosecond modifier and the preceding access units that advance a sample's

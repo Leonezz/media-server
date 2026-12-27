@@ -59,7 +59,7 @@ pub use export::{
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
 pub use inspect::{
     CompositionClock, CoverageSummary, DecodeState, Expansion, ExpansionError, FieldExplanation,
-    FieldMeasurement, InspectView, RecordRole, SyntaxProfile, UnitProfile, UnitRole,
+    FieldMeasurement, InspectView, LengthRead, RecordRole, SyntaxProfile, UnitProfile, UnitRole,
     format_syntax_tree_text, format_view_text, inspect_lineage_node,
 };
 pub use lineage::{

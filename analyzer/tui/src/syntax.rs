@@ -266,6 +266,14 @@ impl Outline {
                 lineage(tab, area.width as usize)
             });
         }
+        if area.height >= 9
+            && let Some(context) = tab
+                .selection
+                .selected_node_id
+                .and_then(|id| tab.length_context(id))
+        {
+            lines.push(Line::styled(clean(&context), DIM));
+        }
         if area.height >= 7
             && let Some(view) = &tab.inspect_view
             && let Some(node) = tab
