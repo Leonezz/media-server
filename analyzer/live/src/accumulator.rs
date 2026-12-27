@@ -1804,6 +1804,21 @@ impl LiveSessionAccumulator {
     fn handle_signaling(&mut self, ts_us: i64, sig: TapSignalingEvent) {
         use analyzer_core::SignalingEvidence;
         let (protocol, direction, summary, bytes_opt, target, evidence) = match sig {
+            TapSignalingEvent::SipControl {
+                direction,
+                status_code,
+                bytes,
+            } => (
+                "SIP".to_owned(),
+                format!("{direction:?}"),
+                match status_code {
+                    Some(code) => format!("SIP {code} ({bytes}B)"),
+                    None => format!("SIP request ({bytes}B)"),
+                },
+                None,
+                InspectTarget::RawBytes,
+                SignalingEvidence::Withheld,
+            ),
             TapSignalingEvent::HttpRawHead {
                 direction,
                 status_code,
@@ -1934,7 +1949,7 @@ impl LiveSessionAccumulator {
                 "RX".to_owned(),
                 format!("MSF Catalog ({}B)", raw_json.len()),
                 Some(raw_json),
-                InspectTarget::RawBytes,
+                analyzer_inputs::targets::MSF_CATALOG,
                 SignalingEvidence::Metadata,
             ),
         };

@@ -63,7 +63,7 @@ fn hvcc(width: u8) -> HevcDecoderConfigurationRecord {
         NonZeroU32::new(1080).unwrap(),
         Default::default(),
     );
-    let mut other = sps;
+    let mut other = sps.clone();
     other.sps_id = HevcSpsId::try_new(1).unwrap();
     other.pic_width_in_luma_samples = NonZeroU32::new(640).unwrap();
     let mut record = HevcDecoderConfigurationRecord::try_from_parameter_sets(

@@ -124,6 +124,12 @@ impl MediaFrame {
                         }
                         VideoConfig::Hevc(c) => {
                             size_of_val(c.as_ref())
+                                + c.vps
+                                    .as_ref()
+                                    .map_or(0, |v| size_of_val(v.profile_tier_level.sub_layers()))
+                                + c.sps
+                                    .as_ref()
+                                    .map_or(0, |s| size_of_val(s.profile_tier_level.sub_layers()))
                                 + c.hvcc.as_ref().map_or(0, |h| {
                                     h.arrays
                                         .iter()

@@ -1,6 +1,7 @@
 //! GB/T 28181 SDP extension lines (`y=` 10-digit SSRC, `f=` codec descriptor, `TCP/RTP/AVP`).
 
-use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
+use sdp_formats::session::{SDPConnectionInformation, SDPMediaLine, SDPOrigin, Sdp};
+use wire_codec::{FieldSpec, InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
 
 use crate::errors::{SipFormatError, SipFormatResult};
 
@@ -25,33 +26,75 @@ impl GbMediaTransport {
 #[wire(name = "gb28181_sdp", spec = media_standards::GB_T_28181_2022, syntax = "Annex F")]
 #[wire_scope(line, doc = "Single SDP description line.")]
 #[wire_transient(line_prefix, doc = "Single-character SDP field type prefix.")]
-#[wire_transient(line_value, doc = "Text value of an SDP description line.")]
+#[wire_transient(padding, doc = "Whitespace between SDP tokens.")]
 #[wire_transient(
-    ssrc_y,
-    doc = "Ten-digit GB/T 28181 y= synchronization source identifier."
+    tcp_setup,
+    doc = "Active or passive role encoded in the TCP transport variant."
 )]
-#[wire_transient(media_f, doc = "GB/T 28181 f= media format descriptor line.")]
+#[wire_opaque(line_value, doc = "SDP extension outside the GB/T 28181 live profile.")]
 pub struct Gb28181Sdp {
-    #[wire(skip)]
+    /// Session label in the s= line.
     pub session_name: String,
-    #[wire(skip)]
+    /// Originator username identifying the device or channel.
     pub owner_id: String,
-    #[wire(skip)]
+    /// Media destination from the c= line, without the network and address types.
     pub connection_ip: String,
-    #[wire(skip)]
+    /// Video transport port.
     pub media_port: u16,
-    #[wire(skip)]
+    /// Selected RTP payload type.
     pub payload_type: u8,
-    #[wire(skip)]
+    /// RTP profile and the negotiated TCP setup role, if any.
     pub transport: GbMediaTransport,
-    #[wire(skip)]
+    /// Whether the peer advertises a send-only stream.
     pub is_sendonly: bool,
-    /// 10-digit GB/T 28181 `y=` SSRC (`0...` live, `1...` playback).
-    #[wire(skip)]
+    /// Ten-digit GB/T 28181 synchronization source, including leading zeroes.
+    #[wire(rename = "ssrc_y")]
     pub ssrc: Option<String>,
-    /// Optional GB/T 28181 `f=` media format descriptor.
-    #[wire(skip)]
+    /// Optional GB/T 28181 media format descriptor.
+    #[wire(rename = "media_f")]
     pub format_desc: Option<String>,
+}
+
+// Preserve the existing whitespace grammar. Each slice comes from this
+// occurrence in the original line, including repeated numbers and addresses.
+fn word<'a>(c: &mut impl TextCursor<'a>, rest: &mut &'a str, index: u32) -> &'a str {
+    let body = rest.trim_start();
+    if body.len() != rest.len() {
+        c.record_str_indexed(
+            Gb28181Sdp::F.padding,
+            index,
+            &rest[..rest.len() - body.len()],
+        );
+    }
+    let (value, tail) = body.split_at(body.find(char::is_whitespace).unwrap_or(body.len()));
+    *rest = tail;
+    value
+}
+
+// Extra SDP tokens are described by their standard schema. The GB projection
+// only keeps values used in live negotiation.
+fn standard_fields<'a>(
+    c: &mut impl TextCursor<'a>,
+    rest: &mut &'a str,
+    start: u32,
+    fields: &[FieldSpec],
+) {
+    for (index, &field) in (start..).zip(fields) {
+        let token = word(c, rest, index);
+        if token.is_empty() {
+            break;
+        }
+        c.record_str(field, token);
+    }
+}
+
+fn parse_ssrc(value: &str) -> SipFormatResult<u32> {
+    if value.len() != 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SipFormatError::InvalidSdpField { field: "y" });
+    }
+    value
+        .parse()
+        .map_err(|_| SipFormatError::InvalidSdpField { field: "y" })
 }
 
 impl Gb28181Sdp {
@@ -77,27 +120,37 @@ impl Gb28181Sdp {
     }
 
     pub fn ssrc_u32(&self) -> SipFormatResult<Option<u32>> {
-        self.ssrc
-            .as_deref()
-            .map(|s| {
-                if s.len() != 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(SipFormatError::InvalidSdpField { field: "y" });
-                }
-                s.parse::<u32>()
-                    .map_err(|_| SipFormatError::InvalidSdpField { field: "y" })
-            })
-            .transpose()
+        self.ssrc.as_deref().map(parse_ssrc).transpose()
     }
 
-    pub fn to_wire_string(&self) -> String {
+    pub fn try_to_wire_string(&self) -> SipFormatResult<String> {
+        let ctl = crate::message::contains_ctl;
+        if ctl(&self.owner_id) {
+            return Err(SipFormatError::InvalidSdpField { field: "o" });
+        }
+        if ctl(&self.session_name) {
+            return Err(SipFormatError::InvalidSdpField { field: "s" });
+        }
+        if ctl(&self.connection_ip) {
+            return Err(SipFormatError::InvalidSdpField { field: "c" });
+        }
+        self.ssrc_u32()?;
+        if self.format_desc.as_deref().is_some_and(ctl) {
+            return Err(SipFormatError::InvalidSdpField { field: "f" });
+        }
         let mut s = String::with_capacity(256);
         s.push_str("v=0\r\n");
+        let family = if self.connection_ip.parse::<std::net::Ipv6Addr>().is_ok() {
+            "IP6"
+        } else {
+            "IP4"
+        };
         s.push_str(&format!(
-            "o={} 0 0 IN IP4 {}\r\n",
+            "o={} 0 0 IN {family} {}\r\n",
             self.owner_id, self.connection_ip
         ));
         s.push_str(&format!("s={}\r\n", self.session_name));
-        s.push_str(&format!("c=IN IP4 {}\r\n", self.connection_ip));
+        s.push_str(&format!("c=IN {family} {}\r\n", self.connection_ip));
         s.push_str("t=0 0\r\n");
         s.push_str(&format!(
             "m=video {} {} {}\r\n",
@@ -128,7 +181,7 @@ impl Gb28181Sdp {
         if let Some(ref f) = self.format_desc {
             s.push_str(&format!("f={f}\r\n"));
         }
-        s
+        Ok(s)
     }
 
     pub fn parse(input: &str) -> SipFormatResult<Self> {
@@ -148,82 +201,129 @@ impl TextInspect for Gb28181Sdp {
         let mut media_port = 0u16;
         let mut payload_type = 96u8;
         let mut is_tcp = false;
-        let mut tcp_setup = None;
+        let mut tcp_active = false;
         let mut is_sendonly = false;
         let mut ssrc = None;
         let mut format_desc = None;
         let mut idx = 0u32;
 
+        if c.remaining_str().ends_with('\r') {
+            return Err(SipFormatError::InvalidSdpField { field: "line" });
+        }
         while let Some(line) = c.next_line() {
             if line.is_empty() {
                 continue;
             }
             c.scope_str_indexed(f.line, idx, line, |lc| {
+                if crate::message::contains_ctl(line) {
+                    return Err(SipFormatError::InvalidSdpField { field: "line" });
+                }
                 if let Some(v) = line.strip_prefix("s=") {
                     lc.record_str(f.line_prefix, &line[..2]);
-                    lc.record_str(f.line_value, v);
-                    session_name = v.to_owned();
-                } else if let Some(v) = line.strip_prefix("o=") {
+                    session_name = lc.record_str(f.session_name, v).to_owned();
+                } else if let Some(mut v) = line.strip_prefix("o=") {
                     lc.record_str(f.line_prefix, &line[..2]);
-                    lc.record_str(f.line_value, v);
-                    owner_id = v.split_whitespace().next().unwrap_or_default().to_owned();
-                } else if let Some(v) = line.strip_prefix("c=") {
-                    lc.record_str(f.line_prefix, &line[..2]);
-                    lc.record_str(f.line_value, v);
-                    if let Some(ip) = v.split_whitespace().nth(2) {
-                        connection_ip = ip.to_owned();
+                    let user = word(lc, &mut v, 0);
+                    owner_id = lc.record_str(f.owner_id, user).to_owned();
+                    let o = &SDPOrigin::F;
+                    standard_fields(
+                        lc,
+                        &mut v,
+                        1,
+                        &[
+                            o.session_id,
+                            o.session_version,
+                            o.net_type,
+                            o.addr_type,
+                            o.unicast_address,
+                        ],
+                    );
+                    if !v.is_empty() {
+                        lc.record_str(f.line_value, v);
                     }
-                } else if let Some(v) = line.strip_prefix("m=video ") {
+                } else if let Some(mut v) = line.strip_prefix("c=") {
+                    lc.record_str(f.line_prefix, &line[..2]);
+                    let conn = &SDPConnectionInformation::F;
+                    standard_fields(lc, &mut v, 0, &[conn.net_type, conn.addr_type]);
+                    let ip = word(lc, &mut v, 2);
+                    if !ip.is_empty() {
+                        connection_ip = lc.record_str(f.connection_ip, ip).to_owned();
+                    }
+                    if !v.is_empty() {
+                        lc.record_str(f.line_value, v);
+                    }
+                } else if let Some(mut v) = line.strip_prefix("m=video ") {
                     lc.record_str(f.line_prefix, &line[..8]);
-                    lc.record_str(f.line_value, v);
-                    let mut parts = v.split_whitespace();
-                    media_port = parts
-                        .next()
-                        .ok_or(SipFormatError::InvalidSdpField { field: "m" })?
-                        .parse::<u16>()
-                        .map_err(|_| SipFormatError::InvalidSdpField { field: "m" })?;
-                    let proto = parts
-                        .next()
-                        .ok_or(SipFormatError::InvalidSdpField { field: "m" })?;
-                    is_tcp = proto.eq_ignore_ascii_case("TCP/RTP/AVP");
-                    if let Some(pt_str) = parts.next() {
-                        payload_type = pt_str
-                            .parse::<u8>()
-                            .map_err(|_| SipFormatError::InvalidSdpField { field: "m" })?;
+                    let invalid = || SipFormatError::InvalidSdpField { field: "m" };
+                    let port = word(lc, &mut v, 0);
+                    media_port = lc.parse_uint_str(f.media_port, port, |_| invalid())?;
+                    let profile = word(lc, &mut v, 1);
+                    is_tcp = lc
+                        .try_map_str(f.transport, profile, |token| {
+                            if token.is_empty() {
+                                return Err(invalid());
+                            }
+                            Ok(token)
+                        })?
+                        .eq_ignore_ascii_case("TCP/RTP/AVP");
+                    let payload = word(lc, &mut v, 2);
+                    if !payload.is_empty() {
+                        payload_type = lc.parse_uint_str(f.payload_type, payload, |_| invalid())?;
                     }
-                } else if line == "a=sendonly" {
+                    let mut index = 1u32;
+                    while !v.is_empty() {
+                        let extra = word(lc, &mut v, index.saturating_add(2));
+                        if !extra.is_empty() {
+                            lc.record_str_indexed(SDPMediaLine::F.format, index, extra);
+                            index = index.saturating_add(1);
+                        }
+                    }
+                } else if matches!(line, "a=sendonly" | "a=recvonly") {
                     lc.record_str(f.line_prefix, &line[..2]);
-                    lc.record_str(f.line_value, &line[2..]);
-                    is_sendonly = true;
-                } else if line == "a=recvonly" {
-                    lc.record_str(f.line_prefix, &line[..2]);
-                    lc.record_str(f.line_value, &line[2..]);
-                    is_sendonly = false;
+                    is_sendonly = lc.record_str(f.is_sendonly, &line[2..]) == "sendonly";
                 } else if let Some(setup) = line.strip_prefix("a=setup:") {
                     lc.record_str(f.line_prefix, &line[..8]);
-                    lc.record_str(f.line_value, setup);
-                    tcp_setup = Some(setup.trim().to_ascii_lowercase());
-                } else if let Some(y_raw) = line.strip_prefix("y=") {
+                    tcp_active = lc
+                        .record_str(f.tcp_setup, setup)
+                        .trim()
+                        .eq_ignore_ascii_case("active");
+                } else if let Some(raw) = line.strip_prefix("y=") {
                     lc.record_str(f.line_prefix, &line[..2]);
-                    let y = y_raw.trim();
-                    lc.try_map_str(f.ssrc_y, y, |tok| {
-                        if tok.len() != 10 || !tok.bytes().all(|b| b.is_ascii_digit()) {
-                            return Err(SipFormatError::InvalidSdpField { field: "y" });
-                        }
-                        Ok::<_, SipFormatError>(tok)
-                    })?;
+                    let body = raw.trim_start();
+                    if raw.len() != body.len() {
+                        lc.record_str_indexed(f.padding, 0, &raw[..raw.len() - body.len()]);
+                    }
+                    let y = body.trim_end();
+                    lc.try_map_str(f.ssrc, y, |token| parse_ssrc(token).map(|_| token))?;
                     ssrc = Some(y.to_owned());
+                    if body.len() != y.len() {
+                        lc.record_str_indexed(f.padding, 1, &body[y.len()..]);
+                    }
                 } else if let Some(fd) = line.strip_prefix("f=") {
                     lc.record_str(f.line_prefix, &line[..2]);
-                    lc.record_str(f.media_f, fd);
-                    format_desc = Some(fd.to_owned());
-                } else if let Some((k_end, _)) = line.match_indices('=').next() {
-                    lc.record_str(f.line_prefix, &line[..k_end + 1]);
-                    if k_end + 1 < line.len() {
-                        lc.record_str(f.line_value, &line[k_end + 1..]);
+                    format_desc = Some(lc.record_str(f.format_desc, fd).to_owned());
+                } else if let Some(version) = line.strip_prefix("v=") {
+                    lc.record_str(f.line_prefix, &line[..2]);
+                    lc.record_str(Sdp::F.version, version);
+                } else if let Some(mut v) = line.strip_prefix("t=") {
+                    lc.record_str(f.line_prefix, &line[..2]);
+                    let t = &Sdp::F;
+                    standard_fields(lc, &mut v, 0, &[t.start_time, t.stop_time]);
+                    if !v.is_empty() {
+                        lc.record_str(f.line_value, v);
                     }
                 } else {
-                    lc.record_str(f.line_value, line);
+                    let value = if let Some((name, value)) = line.split_once('=') {
+                        lc.record_str(f.line_prefix, &line[..name.len() + 1]);
+                        value
+                    } else {
+                        line
+                    };
+                    if !value.is_empty() {
+                        lc.try_map_redacted_str(f.line_value, value, |_| {
+                            Ok::<_, SipFormatError>(())
+                        })?;
+                    }
                 }
                 Ok::<_, SipFormatError>(())
             })?;
@@ -232,13 +332,10 @@ impl TextInspect for Gb28181Sdp {
         if connection_ip.is_empty() {
             return Err(SipFormatError::InvalidSdpField { field: "c" });
         }
-        let transport = if is_tcp {
-            match tcp_setup.as_deref() {
-                Some("active") => GbMediaTransport::TcpActive,
-                _ => GbMediaTransport::TcpPassive,
-            }
-        } else {
-            GbMediaTransport::Udp
+        let transport = match (is_tcp, tcp_active) {
+            (false, _) => GbMediaTransport::Udp,
+            (true, true) => GbMediaTransport::TcpActive,
+            (true, false) => GbMediaTransport::TcpPassive,
         };
         Ok(Self {
             session_name,
@@ -251,5 +348,115 @@ impl TextInspect for Gb28181Sdp {
             ssrc,
             format_desc,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wire_codec::{BitHit, FieldRole, NodeStatus, SyntaxValue};
+
+    use super::*;
+
+    #[test]
+    fn live_sdp_keeps_stored_fields_and_repeated_tokens_in_their_original_lines() {
+        let input = concat!(
+            "v=0\r\n",
+            "o=123 123 123 IN IP4 127.0.0.1\r\n",
+            "s=直播\r\n",
+            "c=IN  IP4  127.0.0.1\r\n",
+            "t=0 0\r\n",
+            "m=video 96  TCP/RTP/AVP   96 97\r\n",
+            "a=setup:active\r\n",
+            "a=sendonly\r\n",
+            "y= 0100000001 \r\n",
+            "f=v/2/5/25/1/4000a/1/8/1\r\n",
+            "a=x-private:WITHHELD\r\n",
+        );
+        let report = Gb28181Sdp::inspect_text(input);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed, Gb28181Sdp::parse(input).unwrap());
+        assert_eq!(parsed.transport, GbMediaTransport::TcpActive);
+        assert!(parsed.is_sendonly);
+        assert_eq!(parsed.ssrc_u32().unwrap(), Some(100_000_001));
+        assert_eq!(parsed.media_port, 96);
+        assert_eq!(parsed.payload_type, 96);
+        for (path, expected) in [
+            ("line[1].owner_id", "123"),
+            ("line[2].session_name", "直播"),
+            ("line[3].connection_ip", "127.0.0.1"),
+            ("line[5].media_port", "96"),
+            ("line[5].transport", "TCP/RTP/AVP"),
+            ("line[5].payload_type", "96"),
+            ("line[7].is_sendonly", "sendonly"),
+            ("line[8].ssrc_y", "0100000001"),
+            ("line[9].media_f", "v/2/5/25/1/4000a/1/8/1"),
+        ] {
+            let node = report
+                .tree
+                .find_by_path(path)
+                .unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(node.role(), FieldRole::Stored);
+            assert_eq!(&input[node.span.byte_range()], expected);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+        let payload = report.tree.find_by_path("line[5].payload_type").unwrap();
+        assert_eq!(payload.value, SyntaxValue::UInt(96));
+        assert_eq!(
+            payload.span.byte_range().start,
+            input.rfind("96 97").unwrap()
+        );
+        for index in 0..input.lines().count() {
+            let line = report.tree.find_by_path(&format!("line[{index}]")).unwrap();
+            let mut end = line.span.start;
+            for node in report
+                .tree
+                .nodes
+                .iter()
+                .filter(|n| n.parent == Some(line.id))
+            {
+                assert_eq!(node.span.start, end, "line {index}, {}", node.name());
+                end = node.span.end;
+            }
+            assert_eq!(end, line.span.end);
+        }
+        assert!(!format!("{:?}", report.tree).contains("WITHHELD"));
+        assert_eq!(
+            Gb28181Sdp::parse(&parsed.try_to_wire_string().unwrap()).unwrap(),
+            parsed
+        );
+    }
+
+    #[test]
+    fn malformed_live_sdp_numbers_fail_on_the_exact_field_in_both_paths() {
+        for (line, field, token) in [
+            ("m=video 65536 RTP/AVP 96", "media_port", "65536"),
+            ("m=video 9000 RTP/AVP 256", "payload_type", "256"),
+            ("y=4294967296", "ssrc_y", "4294967296"),
+            ("y= 012x456789 ", "ssrc_y", "012x456789"),
+        ] {
+            let input = format!("c=IN IP4 127.0.0.1\r\n{line}\r\n");
+            let report = Gb28181Sdp::inspect_text(&input);
+            assert!(Gb28181Sdp::parse(&input).is_err());
+            assert!(report.parsed.is_err());
+            let node = report
+                .tree
+                .find_by_path(&format!("line[1].{field}"))
+                .unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(&input[node.span.byte_range()], token);
+            assert!(report.tree.find_by_path("line[0].connection_ip").is_some());
+        }
+        let invalid = Gb28181Sdp::new_live(
+            "a",
+            "127.0.0.1",
+            9000,
+            GbMediaTransport::Udp,
+            "4294967296",
+            false,
+        );
+        assert!(invalid.try_to_wire_string().is_err());
     }
 }

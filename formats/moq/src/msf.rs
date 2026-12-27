@@ -1,5 +1,8 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use wire_codec::{TextInspect, WireSchema};
+
+mod document;
 
 use crate::{
     codec_id::WebCodecsCodec,
@@ -9,7 +12,7 @@ use crate::{
 /// Default MSF catalog version (`version: 1`).
 pub const MSF_CATALOG_VERSION: u32 = 1;
 
-/// Strongly-typed MSF `packaging` attribute (`draft-ietf-moq-msf` main branch).
+/// Strongly-typed MSF `packaging` attribute (`draft-ietf-moq-msf-00`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MsfPackaging {
     /// `"loc"` — Low Overhead Media Container (`draft-ietf-moq-loc`).
@@ -54,7 +57,7 @@ impl<'de> Deserialize<'de> for MsfPackaging {
     }
 }
 
-/// Strongly-typed MSF `role` attribute (`draft-ietf-moq-msf` main branch).
+/// Strongly-typed MSF `role` attribute (`draft-ietf-moq-msf-00`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MsfTrackRole {
     Video,
@@ -138,63 +141,120 @@ impl<'de> Deserialize<'de> for MsfStreamMapping {
 }
 
 /// RFC 9605 SFrame end-to-end encryption metadata advertised on an MSF track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, WireSchema)]
 #[serde(rename_all = "camelCase")]
+#[wire(
+    name = "msf_sframe_config",
+    local,
+    doc = "SFrame metadata carried by the YAMS JSON extension."
+)]
 pub struct MsfSFrameConfig {
+    #[wire(rename = "cipherSuite", local, doc = "SFrame cipher suite identifier.")]
     pub cipher_suite: u16,
+    #[wire(rename = "keyId", local, doc = "SFrame key identifier.")]
     pub key_id: u64,
 }
 
 impl MsfSFrameConfig {
-    pub fn validate(&self) -> MoqFormatResult<()> {
-        if !(0x0001..=0x0005).contains(&self.cipher_suite) {
-            return Err(MoqFormatError::UnsupportedSFrameCipherSuite(
-                self.cipher_suite,
-            ));
+    fn validate_suite(suite: u16) -> MoqFormatResult<u16> {
+        const SUPPORTED: std::ops::RangeInclusive<u16> = 0x0001..=0x0005;
+        if !SUPPORTED.contains(&suite) {
+            return Err(MoqFormatError::UnsupportedSFrameCipherSuite(suite));
         }
+        Ok(suite)
+    }
+
+    pub fn validate(&self) -> MoqFormatResult<()> {
+        Self::validate_suite(self.cipher_suite)?;
         Ok(())
     }
 }
 
 /// Strongly-typed MSF Track descriptor.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, WireSchema)]
 #[serde(rename_all = "camelCase")]
+#[wire(name="msf_track",spec=media_standards::MSF_00,syntax="5.1")]
 pub struct MsfTrack {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(
+        semantics = "5.1.10",
+        doc = "Ordered components of the track namespace."
+    )]
     pub namespace: Option<Vec<String>>,
+    #[wire(semantics = "5.1.11", doc = "Track name within its namespace.")]
     pub name: String,
+    #[wire(semantics = "5.1.12", doc = "Media packaging used for the track.")]
     pub packaging: MsfPackaging,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.14", doc = "Presentation role of the track.")]
     pub role: Option<MsfTrackRole>,
+    #[wire(
+        rename = "isLive",
+        semantics = "5.1.15",
+        doc = "Whether the track is delivered live."
+    )]
     pub is_live: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(
+        rename = "streamMapping",
+        local,
+        doc = "LOC object-to-stream mapping extension."
+    )]
     pub stream_mapping: Option<MsfStreamMapping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.24", doc = "Codec registration string.")]
     pub codec: Option<WebCodecsCodec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.29", doc = "Coded video width in pixels.")]
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.30", doc = "Coded video height in pixels.")]
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.26", doc = "Frames per second.")]
     pub framerate: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.28", doc = "Track bit rate in bits per second.")]
     pub bitrate: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.27", doc = "Number of clock ticks per second.")]
     pub timescale: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.31", doc = "Audio sampling frequency in hertz.")]
     pub samplerate: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(
+        rename = "channelConfig",
+        semantics = "5.1.32",
+        doc = "Audio channel configuration."
+    )]
     pub channel_config: Option<String>,
-    /// Base64-encoded codec initialization extradata (`AvcDecoderConfigurationRecord`, `AudioSpecificConfig`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(
+        rename = "initData",
+        semantics = "5.1.20",
+        doc = "Base64-encoded codec initialization data."
+    )]
     pub init_data: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(local, doc = "SFrame encryption metadata extension.")]
     pub sframe: Option<MsfSFrameConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(
+        rename = "renderGroup",
+        semantics = "5.1.18",
+        doc = "Group of tracks presented together."
+    )]
     pub render_group: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(
+        rename = "altGroup",
+        semantics = "5.1.19",
+        doc = "Group of alternative tracks."
+    )]
     pub alt_group: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[wire(semantics = "5.1.21", doc = "Names of tracks required for decoding.")]
     pub depends: Vec<String>,
 }
 
@@ -213,14 +273,27 @@ impl MsfTrack {
 }
 
 /// Complete independent MSF Catalog snapshot published at Object 0 of a Catalog Group.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, WireSchema)]
 #[serde(rename_all = "camelCase")]
+#[wire(name="msf_snapshot",spec=media_standards::MSF_00,syntax="5.1")]
 pub struct MsfCatalog {
+    #[wire(semantics = "5.1.1", doc = "Catalog format version.")]
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(
+        rename = "generatedAt",
+        semantics = "5.1.6",
+        doc = "Generation time of this catalog object."
+    )]
     pub generated_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(
+        rename = "isComplete",
+        semantics = "5.1.7",
+        doc = "Whether the catalog is complete."
+    )]
     pub is_complete: Option<bool>,
+    #[wire(semantics = "5.1.8", doc = "Track descriptions in the snapshot.")]
     pub tracks: Vec<MsfTrack>,
 }
 
@@ -235,50 +308,110 @@ impl Default for MsfCatalog {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, WireSchema)]
 #[serde(rename_all = "camelCase")]
+#[wire(name="msf_remove",spec=media_standards::MSF_00,syntax="5.1")]
 pub struct MsfTrackRemoveRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(
+        semantics = "5.1.10",
+        doc = "Ordered components of the track namespace."
+    )]
     pub namespace: Option<Vec<String>>,
+    #[wire(semantics = "5.1.11", doc = "Track name within its namespace.")]
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, WireSchema)]
 #[serde(rename_all = "camelCase")]
+#[wire(name="msf_clone",spec=media_standards::MSF_00,syntax="5.1")]
 pub struct MsfTrackClone {
+    #[wire(
+        rename = "parentName",
+        semantics = "5.1.36",
+        doc = "Existing track from which the clone inherits parameters."
+    )]
     pub parent_name: String,
+    #[wire(semantics = "5.1.11", doc = "Track name within its namespace.")]
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.24", doc = "Codec registration string.")]
     pub codec: Option<WebCodecsCodec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.29", doc = "Coded video width in pixels.")]
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.30", doc = "Coded video height in pixels.")]
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.26", doc = "Frames per second.")]
     pub framerate: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(semantics = "5.1.28", doc = "Track bit rate in bits per second.")]
     pub bitrate: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(
+        rename = "initData",
+        semantics = "5.1.20",
+        doc = "Base64-encoded codec initialization data."
+    )]
     pub init_data: Option<String>,
 }
 
 /// Incremental `deltaUpdate` patch published on subsequent Objects within a Catalog Group.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, WireSchema)]
 #[serde(rename_all = "camelCase")]
+#[wire(name="msf_delta",spec=media_standards::MSF_00,syntax="5.1")]
 pub struct MsfCatalogDelta {
+    #[wire(
+        rename = "deltaUpdate",
+        semantics = "5.1.2",
+        doc = "Boolean indicating an incremental catalog update."
+    )]
     pub delta_update: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[wire(
+        rename = "generatedAt",
+        semantics = "5.1.6",
+        doc = "Generation time of this catalog object."
+    )]
     pub generated_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[wire(
+        rename = "addTracks",
+        semantics = "5.1.3",
+        doc = "Tracks to add or replace."
+    )]
     pub add_tracks: Vec<MsfTrack>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[wire(
+        rename = "removeTracks",
+        semantics = "5.1.4",
+        doc = "Tracks to remove by namespace and name."
+    )]
     pub remove_tracks: Vec<MsfTrackRemoveRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[wire(
+        rename = "cloneTracks",
+        semantics = "5.1.5",
+        doc = "Tracks derived from existing entries."
+    )]
     pub clone_tracks: Vec<MsfTrackClone>,
 }
 
 /// Strongly-typed MSF Catalog wire document (either full `Snapshot` or incremental `Delta`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, WireSchema)]
+#[wire(name="msf_catalog",spec=media_standards::MSF_00,syntax="5.1")]
+#[wire_transient(
+    member_name,
+    doc = "Member name indexed by its position in the containing JSON object."
+)]
+#[wire_scope(item, doc = "One array element in source order.")]
+#[wire_opaque(
+    extension,
+    doc = "Additional JSON member value with the same object index as its name."
+)]
+#[wire_opaque(invalid_json, doc = "Malformed or incomplete JSON syntax.")]
 pub enum MsfCatalogDocument {
     Snapshot(MsfCatalog),
     Delta(MsfCatalogDelta),
@@ -286,31 +419,11 @@ pub enum MsfCatalogDocument {
 
 impl MsfCatalogDocument {
     pub fn from_json_slice(bytes: &[u8]) -> MoqFormatResult<Self> {
-        let raw_val: serde_json::Value = serde_json::from_slice(bytes)?;
-        if raw_val
-            .get("deltaUpdate")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        {
-            let delta: MsfCatalogDelta = serde_json::from_value(raw_val)?;
-            for track in &delta.add_tracks {
-                if let Some(sframe) = &track.sframe {
-                    sframe.validate()?;
-                }
-            }
-            Ok(Self::Delta(delta))
-        } else {
-            let snap: MsfCatalog = serde_json::from_value(raw_val)?;
-            if snap.version != MSF_CATALOG_VERSION {
-                return Err(MoqFormatError::CatalogVersion(snap.version));
-            }
-            for track in &snap.tracks {
-                if let Some(sframe) = &track.sframe {
-                    sframe.validate()?;
-                }
-            }
-            Ok(Self::Snapshot(snap))
-        }
+        let text = std::str::from_utf8(bytes).map_err(|source| MoqFormatError::InvalidUtf8 {
+            field: "MSF catalog",
+            source,
+        })?;
+        Self::parse_text(text)
     }
 
     pub fn to_json_vec(&self) -> MoqFormatResult<Vec<u8>> {
@@ -385,5 +498,35 @@ impl MsfCatalog {
             self.generated_at = Some(ts);
         }
         Ok(())
+    }
+}
+
+impl std::fmt::Debug for MsfTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MsfTrack")
+            .field("is_live", &self.is_live)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("dependencies", &self.depends.len())
+            .field("init_data_len", &self.init_data.as_ref().map(String::len))
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for MsfTrackClone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MsfTrackClone")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("init_data_len", &self.init_data.as_ref().map(String::len))
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for MsfTrackRemoveRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MsfTrackRemoveRef")
+            .field("namespace_parts", &self.namespace.as_ref().map(Vec::len))
+            .finish_non_exhaustive()
     }
 }

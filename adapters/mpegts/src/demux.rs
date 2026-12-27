@@ -717,8 +717,26 @@ impl MpegTsStreamDemuxEngine {
         self.reset_transport();
     }
 
-    /// Notify the demuxer of an external transport discontinuity (e.g. RTP sequence gap).
-    pub fn notify_discontinuity(&mut self) {
+    /// Commit complete TS packets before an external loss boundary. A gap is
+    /// not an EOF: it cannot certify a final PES with an unspecified length.
+    pub fn notify_discontinuity(&mut self, out: &mut Vec<MediaFrame>) -> MpegTsAdapterResult<()> {
+        self.notify_discontinuity_traced(|ev| {
+            if let DemuxTraceEvent::Frame(df) = ev {
+                out.push(df.frame);
+            }
+        })
+    }
+
+    pub fn notify_discontinuity_traced<F>(&mut self, mut on_event: F) -> MpegTsAdapterResult<()>
+    where
+        F: FnMut(DemuxTraceEvent<'_>),
+    {
+        // A short PAT/PMT prefix may still be waiting for stride detection.
+        if self.stride.is_none() && !self.input.is_empty() {
+            self.drain_input_packets(true, &mut on_event)?;
+        }
+        self.input_offset += self.input.len() as u64;
+        self.input.clear();
         self.discontinuity_pending = true;
         self.cc_trackers.clear();
         self.pat_asm.clear();
@@ -728,6 +746,7 @@ impl MpegTsStreamDemuxEngine {
             audio.clear();
             audio.pending_after_disc = true;
         }
+        Ok(())
     }
 
     fn note_sync_loss(&mut self) {

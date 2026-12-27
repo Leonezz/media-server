@@ -161,6 +161,13 @@ pub enum TapHandshakeEvent {
 /// Tier 2: Raw signaling dialog transcripts.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TapSignalingEvent {
+    /// SIP signaling metadata only. Request URIs, all headers (including
+    /// Digest credentials), reason phrases and bodies never enter the tap.
+    SipControl {
+        direction: TapDir,
+        status_code: Option<u16>,
+        bytes: usize,
+    },
     HttpRawHead {
         direction: TapDir,
         status_code: Option<u16>,
@@ -569,6 +576,7 @@ impl TapEvent {
                 H::SrtEstablished { .. } => 0,
             },
             Self::Signaling(sig) => match sig {
+                S::SipControl { .. } => 0,
                 S::HttpRawHead { raw_head, .. } => raw_head.len(),
                 S::Sdp { sdp_text, .. } => sdp_text.len(),
                 S::RtspControl {

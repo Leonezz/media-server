@@ -39,6 +39,8 @@ use crate::{
 use webrtc_transport::{BoundUdpSockets, IceTunnelPool, WriteError, WriteQueue};
 
 mod answer;
+mod diagnostics;
+pub(crate) use diagnostics::report_peer_diagnostics;
 mod selection;
 
 use answer::PendingAnswer;
@@ -674,6 +676,7 @@ impl WebRtcSession {
     }
 
     fn drain_engine(&mut self, outbound: &mut WriteQueue) -> Result<(), SessionFailure> {
+        report_peer_diagnostics(self.engine.diagnostics());
         while let Some((count, error)) = self.engine.pop_ice_failure() {
             log_failure!(
                 WARN,

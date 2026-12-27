@@ -10,7 +10,7 @@ use crate::{
     pipeline::{MediaSinkHandle, SinkReport},
 };
 
-use super::recording::spawn_recording;
+use super::recording::{RecordingStage, spawn_recording};
 
 pub fn spawn_ts_file_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHandle {
     spawn_recording(path, cancel, move |writer, mut rx, stop| {
@@ -19,7 +19,7 @@ pub fn spawn_ts_file_sink(path: PathBuf, cancel: CancellationToken) -> MediaSink
 }
 
 fn write_ts(
-    writer: &mut impl Write,
+    stage: &mut RecordingStage,
     frames: impl IntoIterator<Item = MediaFrame>,
     stop: &CancellationToken,
 ) -> ClientResult<SinkReport> {
@@ -38,7 +38,7 @@ fn write_ts(
         buf.clear();
         mux.push_frame(&frame, &mut buf)?;
         if !buf.is_empty() {
-            writer.write_all(&buf)?;
+            stage.writer()?.write_all(&buf)?;
             bytes_written += buf.len() as u64;
         }
         if frame.is_video_key_frame() {
@@ -47,6 +47,9 @@ fn write_ts(
         frames_consumed += 1;
     }
 
+    if bytes_written == 0 && !stop.is_cancelled() {
+        return Err(ClientError::NoTsMedia);
+    }
     Ok(SinkReport {
         kind: "ts-file".into(),
         target: None,
@@ -58,4 +61,32 @@ fn write_ts(
             "keyframes": keyframes,
         })),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_ts_waits_for_muxed_data_and_preserves_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.ts");
+        std::fs::write(&path, b"existing").unwrap();
+        for target in [path.clone(), dir.path().join("missing/empty.ts")] {
+            let sink = spawn_ts_file_sink(target.clone(), CancellationToken::new());
+            drop(sink.tx);
+            assert!(matches!(
+                sink.task.await.unwrap(),
+                Err(ClientError::NoTsMedia)
+            ));
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let sink = spawn_ts_file_sink(target, cancel);
+            drop(sink.tx);
+            assert!(matches!(sink.task.await.unwrap(),
+                Ok(crate::pipeline::SinkCompletion::Complete(report)) if report.bytes_sent == 0));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

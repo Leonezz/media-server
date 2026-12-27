@@ -8,7 +8,9 @@ use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxer, MpegTsStreamDemuxEngine};
 use observability::ObservabilityHub;
 use server_utils::{auth::Grant, playback::LiveSubscription};
 use srt_formats::SrtPacket;
-use srt_proto::{SRT_MAX_LIVE_PAYLOAD, SrtAction, SrtProtoError, SrtSessionEngine, SrtState};
+use srt_proto::{
+    SRT_MAX_LIVE_PAYLOAD, SrtAction, SrtDelivery, SrtProtoError, SrtSessionEngine, SrtState,
+};
 use stream_center::events::Publication;
 use tokio::{net::UdpSocket, sync::mpsc};
 use tokio_util::sync::CancellationToken;
@@ -36,7 +38,8 @@ impl PreparedMediaResource {
                 if let Err(err) = publication.close().await
                     && tracing::enabled!(tracing::Level::DEBUG)
                 {
-                    let report = DiagnosticReport::capture(&err);
+                    let report = DiagnosticReport::capture(&err)
+                        .with_fallback(err.diagnostic_or("srt.publication_close"));
                     tracing::debug!(
                         operation = "srt.publication_close",
                         session_id,
@@ -51,7 +54,8 @@ impl PreparedMediaResource {
                 if let Err(err) = subscription.close().await
                     && tracing::enabled!(tracing::Level::DEBUG)
                 {
-                    let report = DiagnosticReport::capture(&err);
+                    let report = DiagnosticReport::capture(&err)
+                        .with_fallback(err.diagnostic_or("srt.subscription_close"));
                     tracing::debug!(
                         operation = "srt.subscription_close",
                         session_id,
@@ -83,12 +87,17 @@ pub(crate) fn encode_srt_packet(pkt: &SrtPacket) -> std::io::Result<Bytes> {
     Ok(buf.freeze())
 }
 
+enum PublishInput {
+    Payload(SrtDelivery),
+    Shutdown,
+}
+
 async fn exec_actions(
     socket: &UdpSocket,
     peer: SocketAddr,
     actions: Vec<SrtAction>,
     obs: &SrtSessionObs,
-    deliveries: &mut Vec<Bytes>,
+    deliveries: &mut Vec<PublishInput>,
     send_failures: &mut FailureCount,
 ) -> bool {
     let mut closed = false;
@@ -97,7 +106,7 @@ async fn exec_actions(
             SrtAction::SendPacket(pkt) => {
                 let is_rexmit = matches!(pkt, SrtPacket::Data(ref d) if d.header.retransmitted);
                 if let Err(err) = send_srt_packet(socket, peer, &pkt).await {
-                    if let Some(count) = send_failures.record() {
+                    if let Some(count) = send_failures.record_at(Instant::now()) {
                         tracing::debug!(
                             operation = "srt.send",
                             count,
@@ -110,11 +119,14 @@ async fn exec_actions(
                     obs.record_tx(is_rexmit);
                 }
             }
-            SrtAction::DeliverPayload(bytes) => {
-                deliveries.push(bytes);
+            SrtAction::DeliverPayload(item) => {
+                deliveries.push(PublishInput::Payload(item));
             }
             SrtAction::Established(_) => {}
-            SrtAction::Closed(_) => {
+            SrtAction::Closed(reason) => {
+                if reason.is_none() {
+                    deliveries.push(PublishInput::Shutdown);
+                }
                 closed = true;
             }
         }
@@ -217,10 +229,10 @@ pub(crate) async fn run_session(
                                 }
                             }
                             Err(err) if is_recoverable_packet_error(&err) => {
-                                if let Some(count) = packet_failures.record()
+                                if let Some(count) = packet_failures.record_at(Instant::now())
                                     && tracing::enabled!(tracing::Level::WARN)
                                 {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.on_packet"));
                                     tracing::warn!(
                                         operation = "srt.on_packet",
                                         session_id,
@@ -234,7 +246,7 @@ pub(crate) async fn run_session(
                             }
                             Err(err) => {
                                 if tracing::enabled!(tracing::Level::WARN) {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.on_packet"));
                                     tracing::warn!(
                                         operation = "srt.on_packet",
                                         session_id,
@@ -260,7 +272,7 @@ pub(crate) async fn run_session(
                                 if !matches!(err, SrtProtoError::Timeout)
                                     && tracing::enabled!(tracing::Level::WARN)
                                 {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.poll"));
                                     tracing::warn!(
                                         operation = "srt.poll",
                                         session_id,
@@ -276,8 +288,27 @@ pub(crate) async fn run_session(
                     }
                 }
                 obs.record_dropped_too_late(engine.dropped_too_late());
+                // Only peer SHUTDOWN can certify the final unbounded PES. A
+                // cancellation, timeout or missing tail never enters this path.
                 for chunk in deliveries.drain(..) {
-                    if let Err(err) = demux.push_bytes(&chunk, &mut frames) {
+                    let decoded = match chunk {
+                        PublishInput::Payload(item) => {
+                            let prefix = if item.skipped_before != 0 {
+                                demux.notify_discontinuity(&mut frames)
+                            } else {
+                                Ok(())
+                            };
+                            prefix.and_then(|()| demux.push_bytes(&item.payload, &mut frames))
+                        }
+                        PublishInput::Shutdown if engine.has_receive_gap() => break,
+                        PublishInput::Shutdown => demux.finish_eof(&mut frames),
+                    };
+                    for frame in frames.drain(..) {
+                        if ingress.send(frame, engine.idle_deadline()).await.is_break() {
+                            break 'ingest;
+                        }
+                    }
+                    if let Err(err) = decoded {
                         if tracing::enabled!(tracing::Level::WARN) {
                             let report = DiagnosticReport::capture(&err)
                                 .with_fallback(err.diagnostic_or("srt.ts_demux"));
@@ -292,11 +323,6 @@ pub(crate) async fn run_session(
                         }
                         closed = true;
                         break;
-                    }
-                    for frame in frames.drain(..) {
-                        if ingress.send(frame, engine.idle_deadline()).await.is_break() {
-                            break 'ingest;
-                        }
                     }
                 }
             }
@@ -315,7 +341,8 @@ pub(crate) async fn run_session(
             if let Err(err) = publication.close().await
                 && tracing::enabled!(tracing::Level::DEBUG)
             {
-                let report = DiagnosticReport::capture(&err);
+                let report = DiagnosticReport::capture(&err)
+                    .with_fallback(err.diagnostic_or("srt.publication_close"));
                 tracing::debug!(
                     operation = "srt.publication_close",
                     session_id,
@@ -354,10 +381,10 @@ pub(crate) async fn run_session(
                                 }
                             }
                             Err(err) if is_recoverable_packet_error(&err) => {
-                                if let Some(count) = packet_failures.record()
+                                if let Some(count) = packet_failures.record_at(Instant::now())
                                     && tracing::enabled!(tracing::Level::WARN)
                                 {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.on_packet"));
                                     tracing::warn!(
                                         operation = "srt.on_packet",
                                         session_id,
@@ -371,7 +398,7 @@ pub(crate) async fn run_session(
                             }
                             Err(err) => {
                                 if tracing::enabled!(tracing::Level::WARN) {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.on_packet"));
                                     tracing::warn!(
                                         operation = "srt.on_packet",
                                         session_id,
@@ -401,10 +428,10 @@ pub(crate) async fn run_session(
                                 }
                                 frame_ts_buf.clear();
                                 if let Err(err) = muxer.push_frame(&frame, &mut frame_ts_buf) {
-                                    if let Some(count) = mux_failures.record()
+                                    if let Some(count) = mux_failures.record_at(Instant::now())
                                         && tracing::enabled!(tracing::Level::DEBUG)
                                     {
-                                        let report = DiagnosticReport::capture(&err);
+                                        let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.ts_mux"));
                                         tracing::debug!(
                                             operation = "srt.ts_mux",
                                             session_id,
@@ -456,7 +483,7 @@ pub(crate) async fn run_session(
                                         }
                                         Err(err) => {
                                             if tracing::enabled!(tracing::Level::WARN) {
-                                                let report = DiagnosticReport::capture(&err);
+                                                let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.send_payload"));
                                                 tracing::warn!(
                                                     operation = "srt.send_payload",
                                                     session_id,
@@ -475,7 +502,7 @@ pub(crate) async fn run_session(
                             Ok(None) => closed = true,
                             Err(err) => {
                                 if tracing::enabled!(tracing::Level::WARN) {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.sub_recv"));
                                     tracing::warn!(
                                         operation = "srt.sub_recv",
                                         session_id,
@@ -500,7 +527,7 @@ pub(crate) async fn run_session(
                                 if !matches!(err, SrtProtoError::Timeout)
                                     && tracing::enabled!(tracing::Level::WARN)
                                 {
-                                    let report = DiagnosticReport::capture(&err);
+                                    let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.poll"));
                                     tracing::warn!(
                                         operation = "srt.poll",
                                         session_id,
@@ -531,7 +558,8 @@ pub(crate) async fn run_session(
             if let Err(err) = subscription.close().await
                 && tracing::enabled!(tracing::Level::DEBUG)
             {
-                let report = DiagnosticReport::capture(&err);
+                let report = DiagnosticReport::capture(&err)
+                    .with_fallback(err.diagnostic_or("srt.subscription_close"));
                 tracing::debug!(
                     operation = "srt.subscription_close",
                     session_id,

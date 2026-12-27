@@ -2,6 +2,7 @@ pub mod auth;
 #[cfg(feature = "dtls")]
 pub use yams_net::dtls;
 pub mod errors;
+pub mod host;
 pub mod http;
 pub mod resolve;
 #[cfg(feature = "media-sink")]

@@ -13,7 +13,6 @@ crate-type = ["lib"]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
 bytes = { workspace = true }
-tracing = { workspace = true }
 
 codec-aac = { workspace = true }
 codec-av1 = { workspace = true }

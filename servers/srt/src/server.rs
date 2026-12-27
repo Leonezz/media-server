@@ -213,6 +213,15 @@ pub struct PreparedSrtServer {
     obs_hub: Option<ObservabilityHub>,
 }
 
+#[derive(Default)]
+struct HandshakeFailures {
+    induction: FailureCount,
+    cookie_rejection: FailureCount,
+    conclusion_replay: FailureCount,
+    session_limit: FailureCount,
+    handshake_limit: FailureCount,
+}
+
 impl PreparedSrtServer {
     pub async fn bind(
         config: SrtServerConfig,
@@ -259,7 +268,7 @@ impl PreparedSrtServer {
         let mut join_set = tokio::task::JoinSet::new();
         let mut buf = vec![0u8; 2048];
         let mut recv_failures = FailureCount::default();
-        let mut send_failures = FailureCount::default();
+        let mut replies = HandshakeFailures::default();
         let mut peer_mismatch_drops = FailureCount::default();
 
         tracing::info!(
@@ -279,7 +288,7 @@ impl PreparedSrtServer {
                     let (n, peer_addr) = match recv {
                         Ok(pair) => pair,
                         Err(err) => {
-                            if let Some(count) = recv_failures.record() {
+                            if let Some(count) = recv_failures.record_at(Instant::now()) {
                                 tracing::debug!(
                                     operation = "srt.recv",
                                     count,
@@ -300,7 +309,7 @@ impl PreparedSrtServer {
                         let entry = lock_registry(&registry).sessions.get(&dst_id).cloned();
                         if let Some((bound_peer, tx)) = entry {
                             if peer_addr != bound_peer {
-                                if let Some(count) = peer_mismatch_drops.record() {
+                                if let Some(count) = peer_mismatch_drops.record_at(now) {
                                     tracing::debug!(
                                         operation = "srt.peer_mismatch",
                                         count,
@@ -337,7 +346,7 @@ impl PreparedSrtServer {
                             match send_srt_packet(&self.socket, peer_addr, &rsp).await {
                                 Ok(()) => record_handshake("induction"),
                                 Err(err) => {
-                                    if let Some(count) = send_failures.record() {
+                                    if let Some(count) = replies.induction.record_at(now) {
                                         tracing::debug!(
                                             operation = "srt.induction_rsp",
                                             count,
@@ -360,7 +369,7 @@ impl PreparedSrtServer {
                                 );
                                 if let Err(err) =
                                     send_srt_packet(&self.socket, peer_addr, &rej).await
-                                    && let Some(count) = send_failures.record()
+                                    && let Some(count) = replies.cookie_rejection.record_at(now)
                                 {
                                     tracing::debug!(
                                         operation = "srt.reject_bad_cookie",
@@ -381,7 +390,7 @@ impl PreparedSrtServer {
                                 Conclusion::Ignore => continue,
                                 Conclusion::Replay(response) => {
                                     if let Err(err) = self.socket.send_to(&response, peer_addr).await
-                                        && let Some(count) = send_failures.record()
+                                        && let Some(count) = replies.conclusion_replay.record_at(now)
                                     {
                                         tracing::debug!(operation = "srt.conclusion_replay", count,
                                             kind = ?err.kind(), "failed to repeat the SRT handshake response");
@@ -401,7 +410,7 @@ impl PreparedSrtServer {
                                 );
                                 if let Err(err) =
                                     send_srt_packet(&self.socket, peer_addr, &rej).await
-                                    && let Some(count) = send_failures.record()
+                                    && let Some(count) = replies.session_limit.record_at(now)
                                 {
                                     tracing::debug!(
                                         operation = "srt.reject_backlog",
@@ -423,7 +432,7 @@ impl PreparedSrtServer {
                                 );
                                 if let Err(err) =
                                     send_srt_packet(&self.socket, peer_addr, &rej).await
-                                    && let Some(count) = send_failures.record()
+                                    && let Some(count) = replies.handshake_limit.record_at(now)
                                 {
                                     tracing::debug!(
                                         operation = "srt.reject_hs_backlog",
@@ -548,6 +557,7 @@ async fn handle_conclusion(
                 username: None,
                 session_id: None,
                 host: None,
+                extensions: Vec::new(),
             }
         }
     };
@@ -818,6 +828,7 @@ mod tests {
             username: u.map(str::to_owned),
             session_id: s.map(str::to_owned),
             host: None,
+            extensions: Vec::new(),
         };
         assert_eq!(build_credential(&mk(None, None)), Ok(AuthCredential::None));
         assert!(matches!(

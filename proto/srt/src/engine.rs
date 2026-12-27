@@ -19,7 +19,7 @@ use crate::{
     crypto::{HaicryptContext, Passphrase},
     errors::{SrtProtoError, SrtProtoResult},
     send_buffer::{BufferedPacket, SendBuffer},
-    tsbpd::TsbpdReceiver,
+    tsbpd::{SrtDelivery, TsbpdReceiver},
     url::SrtMode,
 };
 
@@ -95,7 +95,7 @@ pub struct SrtEstablishedInfo {
 #[derive(Debug, Clone)]
 pub enum SrtAction {
     SendPacket(SrtPacket),
-    DeliverPayload(Bytes),
+    DeliverPayload(SrtDelivery),
     Established(SrtEstablishedInfo),
     Closed(Option<SrtRejectReason>),
 }
@@ -223,6 +223,19 @@ impl SrtSessionEngine {
 
     pub fn state(&self) -> SrtState {
         self.state
+    }
+
+    /// Switch the established stream to its read-idle budget without
+    /// extending the last packet's receive timestamp.
+    pub fn set_idle_timeout(&mut self, timeout: Duration) {
+        self.cfg.idle_timeout = timeout;
+    }
+
+    /// At peer shutdown even a consumed DROPREQ can still truncate the tail.
+    /// Earlier skips have already been handed off with the following payload.
+    pub fn has_receive_gap(&self) -> bool {
+        self.recv_buf.has_missing()
+            || (self.state == SrtState::Closed && self.recv_buf.has_incomplete_tail())
     }
 
     pub fn local_socket_id(&self) -> u32 {
@@ -816,7 +829,13 @@ impl SrtSessionEngine {
             SrtControlCif::Shutdown => {
                 self.last_recv_at = now;
                 self.state = SrtState::Closed;
-                Ok(vec![SrtAction::Closed(None)])
+                Ok(self
+                    .recv_buf
+                    .finish()
+                    .into_iter()
+                    .map(SrtAction::DeliverPayload)
+                    .chain(std::iter::once(SrtAction::Closed(None)))
+                    .collect())
             }
             SrtControlCif::KmReq(km) => {
                 self.last_recv_at = now;

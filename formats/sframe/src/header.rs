@@ -91,6 +91,49 @@ pub fn minimal_uint_bytes(val: u64) -> usize {
     }
 }
 
+/// The wire width is significant even for small values. An extended integer
+/// can start with zeroes and must re-encode to the same authenticated bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeaderInteger {
+    Inline(u8),
+    Extended(Bytes),
+}
+
+impl HeaderInteger {
+    fn minimal(value: u64) -> Self {
+        if value < 8 {
+            Self::Inline(value as u8)
+        } else {
+            let bytes = value.to_be_bytes();
+            Self::Extended(Bytes::copy_from_slice(
+                &bytes[bytes.len() - minimal_uint_bytes(value)..],
+            ))
+        }
+    }
+
+    fn value(&self) -> u64 {
+        match self {
+            Self::Inline(n) => u64::from(*n),
+            Self::Extended(bytes) => bytes.iter().fold(0, |n, byte| (n << 8) | u64::from(*byte)),
+        }
+    }
+
+    fn extra_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline(_) => &[],
+            Self::Extended(bytes) => bytes,
+        }
+    }
+
+    /// One extension bit followed by the inline value or byte count minus one.
+    fn nibble(&self) -> u8 {
+        match self {
+            Self::Inline(n) => *n,
+            Self::Extended(bytes) => 0b1000 | (bytes.len() as u8 - 1),
+        }
+    }
+}
+
 /// Variable-length SFrame header carrying key identifier and frame counter.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sframe_header", spec = media_standards::RFC9605, syntax = "4.3")]
@@ -106,78 +149,41 @@ pub fn minimal_uint_bytes(val: u64) -> usize {
     counter,
     doc = "Decoded frame counter derived from C or extended CTR bytes."
 )]
+#[wire_transient(
+    x_extended_kid,
+    doc = "Set for the extended key identifier representation."
+)]
+#[wire_transient(
+    k_kid_or_len,
+    doc = "Inline key identifier or extended byte count minus one."
+)]
+#[wire_transient(y_extended_ctr, doc = "Set for the extended counter representation.")]
+#[wire_transient(c_ctr_or_len, doc = "Inline counter or extended byte count minus one.")]
 pub struct SFrameHeader {
-    /// Extended key identifier flag selecting inline K (0) or K+1 byte KID field (1).
-    pub x_extended_kid: bool,
-    /// Inline key identifier value (when X=0) or extended KID byte count minus one (when X=1).
-    pub k_kid_or_len: u8,
-    /// Extended counter flag selecting inline C (0) or C+1 byte CTR field (1).
-    pub y_extended_ctr: bool,
-    /// Inline counter value (when Y=0) or extended CTR byte count minus one (when Y=1).
-    pub c_ctr_or_len: u8,
-    /// Big-endian extended key identifier bytes present when X=1.
-    pub kid_bytes: Option<Bytes>,
-    /// Big-endian extended frame counter bytes present when Y=1.
-    pub ctr_bytes: Option<Bytes>,
+    /// Key identifier, including its exact extended representation when present.
+    kid_bytes: HeaderInteger,
+    /// Frame counter, including its exact extended representation when present.
+    ctr_bytes: HeaderInteger,
 }
 
 impl SFrameHeader {
     pub fn new(key_id: u64, counter: u64) -> Self {
-        let (x_extended_kid, k_kid_or_len, kid_bytes) = if key_id < 8 {
-            (false, key_id as u8, None)
-        } else {
-            let n = minimal_uint_bytes(key_id);
-            let full = key_id.to_be_bytes();
-            (
-                true,
-                (n - 1) as u8,
-                Some(Bytes::copy_from_slice(&full[8 - n..])),
-            )
-        };
-        let (y_extended_ctr, c_ctr_or_len, ctr_bytes) = if counter < 8 {
-            (false, counter as u8, None)
-        } else {
-            let n = minimal_uint_bytes(counter);
-            let full = counter.to_be_bytes();
-            (
-                true,
-                (n - 1) as u8,
-                Some(Bytes::copy_from_slice(&full[8 - n..])),
-            )
-        };
         Self {
-            x_extended_kid,
-            k_kid_or_len,
-            y_extended_ctr,
-            c_ctr_or_len,
-            kid_bytes,
-            ctr_bytes,
+            kid_bytes: HeaderInteger::minimal(key_id),
+            ctr_bytes: HeaderInteger::minimal(counter),
         }
     }
 
     pub fn key_id(&self) -> u64 {
-        if self.x_extended_kid {
-            self.kid_bytes.as_ref().map_or(0, |b| {
-                b.iter().fold(0u64, |acc, &v| (acc << 8) | u64::from(v))
-            })
-        } else {
-            u64::from(self.k_kid_or_len)
-        }
+        self.kid_bytes.value()
     }
 
     pub fn counter(&self) -> u64 {
-        if self.y_extended_ctr {
-            self.ctr_bytes.as_ref().map_or(0, |b| {
-                b.iter().fold(0u64, |acc, &v| (acc << 8) | u64::from(v))
-            })
-        } else {
-            u64::from(self.c_ctr_or_len)
-        }
+        self.ctr_bytes.value()
     }
 
     pub fn encoded_len(&self) -> usize {
-        1 + self.kid_bytes.as_ref().map_or(0, Bytes::len)
-            + self.ctr_bytes.as_ref().map_or(0, Bytes::len)
+        1 + self.kid_bytes.extra_bytes().len() + self.ctr_bytes.extra_bytes().len()
     }
 
     pub fn encode_to_vec(&self) -> SFrameResult<Vec<u8>> {
@@ -196,24 +202,16 @@ impl SFrameHeader {
                 Ok::<_, SFrameError>((x, k, y, c))
             })?;
         let kid_bytes = if x_extended_kid {
-            let len = usize::from(k_kid_or_len) + 1;
-            let raw = cursor.bytes(Self::F.kid_bytes, len)?;
-            Some(raw)
+            HeaderInteger::Extended(cursor.bytes(Self::F.kid_bytes, usize::from(k_kid_or_len) + 1)?)
         } else {
-            None
+            HeaderInteger::Inline(k_kid_or_len)
         };
         let ctr_bytes = if y_extended_ctr {
-            let len = usize::from(c_ctr_or_len) + 1;
-            let raw = cursor.bytes(Self::F.ctr_bytes, len)?;
-            Some(raw)
+            HeaderInteger::Extended(cursor.bytes(Self::F.ctr_bytes, usize::from(c_ctr_or_len) + 1)?)
         } else {
-            None
+            HeaderInteger::Inline(c_ctr_or_len)
         };
         let hdr = Self {
-            x_extended_kid,
-            k_kid_or_len,
-            y_extended_ctr,
-            c_ctr_or_len,
             kid_bytes,
             ctr_bytes,
         };
@@ -246,42 +244,9 @@ impl WireEncode for SFrameHeader {
     type Error = SFrameError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> SFrameResult<()> {
-        if self.k_kid_or_len > 7 || self.c_ctr_or_len > 7 {
-            return Err(SFrameError::InvalidHeader(
-                "K and C fields must fit in 3 bits (0..=7)",
-            ));
-        }
-        if self.x_extended_kid {
-            let expected = usize::from(self.k_kid_or_len) + 1;
-            if self.kid_bytes.as_ref().map_or(0, Bytes::len) != expected {
-                return Err(SFrameError::InvalidHeader(
-                    "extended KID byte length does not match K+1",
-                ));
-            }
-        } else if self.kid_bytes.is_some() {
-            return Err(SFrameError::InvalidHeader("unexpected KID bytes when X=0"));
-        }
-        if self.y_extended_ctr {
-            let expected = usize::from(self.c_ctr_or_len) + 1;
-            if self.ctr_bytes.as_ref().map_or(0, Bytes::len) != expected {
-                return Err(SFrameError::InvalidHeader(
-                    "extended CTR byte length does not match C+1",
-                ));
-            }
-        } else if self.ctr_bytes.is_some() {
-            return Err(SFrameError::InvalidHeader("unexpected CTR bytes when Y=0"));
-        }
-        let config = (u8::from(self.x_extended_kid) << 7)
-            | ((self.k_kid_or_len & 0x07) << 4)
-            | (u8::from(self.y_extended_ctr) << 3)
-            | (self.c_ctr_or_len & 0x07);
-        writer.write_u8(config);
-        if let Some(kid) = &self.kid_bytes {
-            writer.write_slice(kid);
-        }
-        if let Some(ctr) = &self.ctr_bytes {
-            writer.write_slice(ctr);
-        }
+        writer.write_u8((self.kid_bytes.nibble() << 4) | self.ctr_bytes.nibble());
+        writer.write_slice(self.kid_bytes.extra_bytes());
+        writer.write_slice(self.ctr_bytes.extra_bytes());
         Ok(())
     }
 }

@@ -70,7 +70,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         ordered: args.output.is_some(),
     };
 
-    let source = spawn_protocol_pull_source(pull_cfg, tap.clone(), cancel.clone())?;
+    let source = spawn_protocol_pull_source(pull_cfg, tap.producer(), cancel.clone())?;
     let mut sinks = vec![spawn_stats_sink(if args.discard {
         "discard"
     } else {
@@ -79,6 +79,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
     if let Some(file) = file {
         sinks.push(file.spawn(args.flv_mode, cancel.clone()));
     }
+    let tap = tap.start()?;
     let _ = setup_guard.disarm();
     let pipeline = run_with_tap(
         source,

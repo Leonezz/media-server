@@ -1516,7 +1516,8 @@ mod tests {
     fn signaling_metadata_omits_sdp_catalog_and_unrecognized_command_text() {
         let mut acc = accumulator::LiveSessionAccumulator::new("capture", InputFormat::UNKNOWN);
         let sdp = "v=0\r\ns=PRIVATE\r\n";
-        let catalog = r#"{"name":"PRIVATE"}"#;
+        let catalog =
+            r#"{"version":1,"tracks":[{"name":"PRIVATE","packaging":"loc","isLive":true}]}"#;
         for event in [
             TapSignalingEvent::Sdp {
                 kind: "answer",
@@ -1545,6 +1546,12 @@ mod tests {
             session.signaling_text(session.signaling[1].id),
             Some(catalog)
         );
+        let stack = session.resolve_lineage(EntityAnchor::Signaling(session.signaling[1].id));
+        let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.target, analyzer_inputs::targets::MSF_CATALOG);
+        let name = view.tree.find_by_path("tracks.item[0].name").unwrap();
+        assert_eq!(&view.raw_bytes[name.span.byte_range()], br#""PRIVATE""#);
+        assert!(!format!("{:?}", view.tree).contains("PRIVATE"));
         assert_eq!(session.signaling_text(session.signaling[2].id), None);
         assert!(!format!("{:?}", session.signaling).contains("PRIVATE"));
     }

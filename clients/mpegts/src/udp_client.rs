@@ -394,42 +394,9 @@ impl<T: WireTap> UdpTsClient<T> {
 
         let upstream = session.until_stopped(&mut control_rx, read_body).await;
         if matches!(upstream, Ok(None)) {
-            let now = Instant::now();
-            batch.clear();
-            let eof_res: MpegTsClientResult<()> = if active_mode == UdpTsMode::RtpMp2t {
-                rtp_raw_inband.clear();
-                rtp_raw_after_disc.clear();
-                rtp_bridge.finish_eof_traced(|ev| {
-                    record_trace_event(
-                        ev,
-                        now,
-                        &mut sequencer,
-                        &mut self.tap,
-                        &mut rtp_pkt_units,
-                        &mut rtp_packets_seen,
-                        &mut rtp_frames_emitted,
-                        &mut rtp_raw_inband,
-                        &mut rtp_raw_after_disc,
-                        &mut batch,
-                    );
-                })?;
-                Ok(())
-            } else {
-                raw_demux.finish_eof_with_sequencer(now, &mut sequencer, &mut self.tap, &mut batch)
-            };
-            let offered = async {
-                for item in batch.drain(..) {
-                    while !delivery.can_accept(&item) {
-                        if delivery.progress().await? == DeliveryProgress::ConsumerClosed {
-                            return Ok(false);
-                        }
-                    }
-                    delivery.offer(item)?;
-                }
-                Ok(true)
-            }
-            .await;
-            let _ = settle_delivery("udpts.eof", eof_res, offered)?;
+            // Stop can interrupt an offer mid-batch. Only commit the accepted
+            // prefix. Neither Stop nor a datagram timeout constitutes a PES EOF.
+            delivery.drain_ready()?;
         } else {
             let drained = session
                 .until_stopped(&mut control_rx, delivery.drain(false))

@@ -66,6 +66,9 @@
 mod context;
 mod fields;
 mod report;
+mod samples;
+
+pub use samples::{DiagnosticSample, DiagnosticSamples, SampleLevel};
 
 pub use context::{
     Context, ContextError, HasContext, MAX_PROPAGATION_SITES, ResultExt, SourceLocation,

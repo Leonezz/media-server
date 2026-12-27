@@ -6,10 +6,14 @@ import {
   type InlineSeriesDef,
 } from '@/components/shared/TelemetryWidgets';
 import { fetchPrometheusRange } from '@/core/api-client';
+import { monitoringBaseUrl } from '@/core/url-safety';
 import { hosted } from '@/core/hosted';
 import { requestErrorText } from '@/core/request-error';
 import { cn } from '@/lib/utils';
-import { PALETTE, PROMQL_PRESETS, type ParsedMetricFamily } from './prom-utils';
+import {
+  PALETTE, PROMQL_PRESETS, prometheusScrapeConfig,
+  type ParsedMetricFamily, type PrometheusDeployment,
+} from './prom-utils';
 
 export function PrometheusTab({
   promText,
@@ -22,7 +26,7 @@ export function PrometheusTab({
   extPromUrl,
   setExtPromUrl,
   onSaveUrls,
-  httpPort,
+  httpBaseUrl,
 }: {
   promText: string;
   parsedFamilies: ParsedMetricFamily[];
@@ -34,7 +38,7 @@ export function PrometheusTab({
   extPromUrl: string;
   setExtPromUrl: (v: string) => void;
   onSaveUrls: () => void;
-  httpPort: number;
+  httpBaseUrl: string;
 }) {
   const [promViewMode, setPromViewMode] = useState<'workbench' | 'visual' | 'raw' | 'config'>(
     hosted ? 'visual' : 'workbench',
@@ -45,6 +49,7 @@ export function PrometheusTab({
   const [promQueryErr, setPromQueryErr] = useState<string | null>(null);
   const [promChartTs, setPromChartTs] = useState<number[]>([]);
   const [promChartSeries, setPromChartSeries] = useState<InlineSeriesDef[]>([]);
+  const [deployment, setDeployment] = useState<PrometheusDeployment>('compose');
   const [copiedCfg, setCopiedCfg] = useState(false);
 
   const filteredPromLines = useMemo(() => {
@@ -55,26 +60,16 @@ export function PrometheusTab({
   }, [promFilter, promText]);
 
   const prometheusYaml = useMemo(
-    () => `global:
-  scrape_interval: 5s
-  evaluation_interval: 5s
-
-scrape_configs:
-  - job_name: "yam_server"
-    metrics_path: "/metrics"
-    static_configs:
-      - targets: ["host.docker.internal:${httpPort}"]
-        labels:
-          service: "yam_server"
-          env: "local"`,
-    [httpPort],
+    () => prometheusScrapeConfig(httpBaseUrl, deployment),
+    [httpBaseUrl, deployment],
   );
 
+  const base = monitoringBaseUrl(extPromUrl);
   const runPromQlQuery = async () => {
+    if (!base || promQueryBusy) return;
     setPromQueryBusy(true);
     setPromQueryErr(null);
     try {
-      const base = extPromUrl.trim().replace(/\/+$/, '');
       const endSec = Math.floor(Date.now() / 1000);
       const startSec = endSec - promRangeMin * 60;
       const stepSec = Math.max(5, Math.floor((promRangeMin * 60) / 180));
@@ -186,7 +181,8 @@ scrape_configs:
                 onChange={(e) => setExtPromUrl(e.target.value)}
                 className="h-7 w-52 px-2 rounded bg-zinc-950 border border-zinc-800 text-zinc-200"
               />
-              <Button size="xs" variant="outline" onClick={onSaveUrls}>
+              {!base && <span role="alert" className="text-amber-400">请输入有效的 Prometheus 地址</span>}
+              <Button size="xs" variant="outline" disabled={!base} onClick={onSaveUrls}>
                 保存
               </Button>
             </div>
@@ -232,7 +228,7 @@ scrape_configs:
               onKeyDown={(e) => e.key === 'Enter' && void runPromQlQuery()}
               className="flex-1 h-8 px-3 rounded bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 mono-num focus:outline-none focus:border-sky-500"
             />
-            <Button size="sm" variant="primary" onClick={() => void runPromQlQuery()}>
+            <Button size="sm" variant="primary" disabled={!base || promQueryBusy} onClick={() => void runPromQlQuery()}>
               <Play className="w-3.5 h-3.5" />
               <span>{promQueryBusy ? '查询中…' : '执行查询'}</span>
             </Button>
@@ -263,14 +259,27 @@ scrape_configs:
 
       {promViewMode === 'config' && (
         <div className="flex-1 overflow-y-auto p-4 space-y-2 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="font-semibold text-zinc-200">
-              `config/monitoring/prometheus.yml` 抓取配置
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-zinc-200">
+              Prometheus 运行位置
+              <select
+                className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs"
+                value={deployment}
+                onChange={(event) => {
+                  setDeployment(event.target.value === 'native' ? 'native' : 'compose');
+                  setCopiedCfg(false);
+                }}
+              >
+                <option value="compose">Docker Compose</option>
+                <option value="native">本机进程</option>
+              </select>
+            </label>
             <Button
               size="xs"
               variant="outline"
+              disabled={!prometheusYaml}
               onClick={() => {
+                if (!prometheusYaml) return;
                 void navigator.clipboard.writeText(prometheusYaml);
                 setCopiedCfg(true);
                 window.setTimeout(() => setCopiedCfg(false), 1500);
@@ -280,8 +289,13 @@ scrape_configs:
               <span>{copiedCfg ? '已复制' : '复制配置'}</span>
             </Button>
           </div>
+          <p className="text-zinc-400">
+            {deployment === 'compose'
+              ? '用于 config/monitoring/prometheus.yml。本机回环地址会替换为 host.docker.internal，请确保容器能访问管理端口。'
+              : 'Prometheus 在本机运行，直接使用当前管理端点。'}
+          </p>
           <pre className="p-3 rounded-lg bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-300 mono-num overflow-x-auto m-0">
-            {prometheusYaml}
+            {prometheusYaml ?? '请先选择有效的管理端点'}
           </pre>
         </div>
       )}

@@ -154,14 +154,26 @@ The [36-second film](landing/media/analyzer/en/promo.mp4?raw=1) shows [v0.1.0-al
 
 | Protocol | Server | Client | Analyzer live capture |
 | --- | --- | --- | --- |
-| RTMP / Enhanced RTMP | Ingest, serve | Push, pull | Yes |
-| RTSP | Ingest, serve | Push, pull | Yes |
+| RTMP / Enhanced RTMP / RTMPS | Ingest, serve | Push, pull | Yes |
+| RTSP / RTSPS | Ingest, serve | Push, pull | Yes |
 | WebRTC · WHIP | Ingest | Push | — |
-| WebRTC · WHEP | Serve | Pull | — |
+| WebRTC · WHEP | Serve | Pull | Yes |
 | Media over QUIC | Ingest, serve | Push, pull | Yes |
 | CMAF | Ingest | Push | — |
 | HTTP-FLV / HTTP-fMP4 | Serve | Pull | Yes |
 | HLS / MPEG-DASH | Serve | Pull | Yes |
+| SRT | Ingest, serve | Push, pull | Yes |
+| RIST Simple / Main | Ingest or serve per listener | Push, pull | Yes |
+| MPEG-TS over HTTP(S) | — | Pull | Yes |
+| MPEG-TS over UDP / RTP | — | Receive | — |
+| GB/T 28181 | Register devices and invite PS over RTP | Publish as a SIP device | — |
+| ONVIF | — | Resolve a camera profile and pull RTSP | — |
+
+For live HTTP(S) input, pass the protocol explicitly, for example `--protocol whep` or `--protocol httpts`. The [example configuration](config/config.example.ini) keeps the optional listeners off. Enable HTTPS and HTTP/3 (H3) together to serve HTTP routes over TCP and QUIC on the same port. WebSocket playback uses WS or WSS for FLV and fragmented MP4.
+
+- **Distribution.** Relay pulls from an origin or pushes to a destination. A pull job can start on demand. VOD serves archived CMAF files with byte ranges. CMAF supports CENC protection with the `cenc` and `cbcs` schemes.
+- **Inspection.** Analyzer reads MPEG-TS, MPEG-PS, Matroska (MKV/WebM) and Ogg recordings. The codec libraries include G.711 A-law and μ-law, G.722 and ProRes. Container parsing and sample decoding have separate support limits.
+- **Application APIs.** The WebRTC client exposes DataChannel messages. The SFrame library parses protected frames and has an optional `crypto` feature. See the [technical reference](docs/reference.md#media-capabilities) for the scope of each tool.
 
 In the [server’s Studio console](#yams-studio), you can inspect RTMP and RTSP sessions, generate client commands, publish over WHIP, upload fragmented MP4 for CMAF, and publish or play MoQ over WebTransport. The players support WHEP layer switching, HTTP-FLV, HTTP-fMP4, HLS and DASH.
 

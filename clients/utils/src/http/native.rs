@@ -3,6 +3,7 @@
 
 use std::{
     fmt::{self, Write as _},
+    ops::Range,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -125,8 +126,8 @@ impl Http1ClientCodec {
     }
 
     /// Encode an [`HttpRequest`] into `out` and transition the codec to `WaitingHeaders`.
-    /// Returns the exact encoded header block slice (`..=\r\n\r\n`) for wire tapping.
-    pub fn encode_request(&mut self, req: &HttpRequest, out: &mut BytesMut) -> Bytes {
+    /// Returns the exact encoded header block range (`..=\r\n\r\n`) for wire tapping.
+    pub fn encode_request(&mut self, req: &HttpRequest, out: &mut BytesMut) -> Range<usize> {
         let start = out.len();
         out.extend_from_slice(req.method.as_str().as_bytes());
         out.extend_from_slice(b" ");
@@ -156,7 +157,7 @@ impl Http1ClientCodec {
             out.extend_from_slice(b"\r\n");
         }
         out.extend_from_slice(b"\r\n");
-        let raw_head = Bytes::copy_from_slice(&out[start..]);
+        let raw_head = start..out.len();
 
         if !req.body.is_empty() {
             out.extend_from_slice(&req.body);
@@ -170,7 +171,11 @@ impl Http1ClientCodec {
 
     /// Encode an [`HttpRequest`] header block using `Transfer-Encoding: chunked` (without sending
     /// a fixed `Content-Length`) and transition the codec to `WaitingHeaders`.
-    pub fn encode_chunked_request_head(&mut self, req: &HttpRequest, out: &mut BytesMut) -> Bytes {
+    pub fn encode_chunked_request_head(
+        &mut self,
+        req: &HttpRequest,
+        out: &mut BytesMut,
+    ) -> Range<usize> {
         let start = out.len();
         out.extend_from_slice(req.method.as_str().as_bytes());
         out.extend_from_slice(b" ");
@@ -194,7 +199,7 @@ impl Http1ClientCodec {
             out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
         }
         out.extend_from_slice(b"\r\n");
-        let raw_head = Bytes::copy_from_slice(&out[start..]);
+        let raw_head = start..out.len();
         self.state = BodyFraming::WaitingHeaders {
             req_method: req.method,
         };
@@ -643,7 +648,6 @@ impl HttpClientBackend for NativeHttp1Backend {
                 "HTTP/1.1 upload header flush timed out",
             ))
         })??;
-        conn.out_buf.clear();
         if T::ENABLED
             && let Ok(mut guard) = conn.tap.lock()
         {
@@ -652,10 +656,11 @@ impl HttpClientBackend for NativeHttp1Backend {
                 TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
                     direction: TapDir::Tx,
                     status_code: None,
-                    raw_head: raw_req_head,
+                    raw_head: Bytes::copy_from_slice(&conn.out_buf[raw_req_head]),
                 }),
             );
         }
+        conn.out_buf.clear();
         Ok(NativeHttp1Upload {
             progress: UploadProgress::default(),
             conn,
@@ -1067,7 +1072,7 @@ impl<T: WireTap> HttpClientConnection for NativeHttp1Connection<T> {
                 TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
                     direction: TapDir::Tx,
                     status_code: None,
-                    raw_head: raw_req_head,
+                    raw_head: Bytes::copy_from_slice(&self.out_buf[raw_req_head]),
                 }),
             );
         }
@@ -1279,6 +1284,28 @@ mod tests {
                 assert_eq!(buf.len(), MAX_HTTP_HEAD_BYTES + 4);
             }
             assert!(head_only.is_empty());
+        }
+    }
+
+    #[test]
+    fn request_head_ranges_exclude_prior_output_and_body() {
+        let request =
+            HttpRequest::new(HttpMethod::Post, "/stream").with_body(Bytes::from_static(b"media"));
+        for chunked in [false, true] {
+            let mut out = BytesMut::from(&b"prior"[..]);
+            let mut codec = Http1ClientCodec::new();
+            let head = if chunked {
+                codec.encode_chunked_request_head(&request, &mut out)
+            } else {
+                codec.encode_request(&request, &mut out)
+            };
+            assert_eq!(head.start, 5);
+            assert!(out[head.clone()].starts_with(b"POST /stream HTTP/1.1\r\n"));
+            assert!(out[head.clone()].ends_with(b"\r\n\r\n"));
+            assert_eq!(
+                &out[head.end..],
+                if chunked { &b""[..] } else { &b"media"[..] }
+            );
         }
     }
 
