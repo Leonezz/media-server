@@ -627,6 +627,48 @@ fn overlapping_packets_cannot_claim_the_selected_frames_gap() {
 }
 
 #[test]
+fn a_wholly_skipped_selection_blocks_an_overlapping_empty_frame() {
+    use analyzer_playback::GapSource;
+    let tone = tone_packet();
+    let mut earlier = vec![0xfe, (tone.len() - 1) as u8];
+    earlier.extend_from_slice(&tone[1..]);
+    for (later, damaged) in [
+        (&[0xfc, 0x7e][..], false),
+        (&[0xfc][..], false),
+        (tone, true),
+    ] {
+        let mut s = enhanced(&[(0, &earlier), (20, later), (40, tone)]);
+        s.frames[2].is_corrupted = damaged;
+        // An earlier selection still owns its entire packet. Choosing the
+        // overlapping record or a later one gives that record priority.
+        let original = listen(&s, 1);
+        assert_eq!(original.regions()[0].frame, FrameId(1));
+        assert!(original.has_replacement(960..1920));
+        for selected in [2, 3] {
+            let mix = listen(&s, selected);
+            if damaged {
+                assert!(mix.regions().is_empty());
+                assert_eq!(mix.first_failure().map(|(id, _)| id), Some(FrameId(2)));
+            } else {
+                let [region] = mix.regions() else {
+                    panic!("one whole-packet gap")
+                };
+                assert_eq!(region.frame, FrameId(2));
+                assert_eq!(region.gap.samples, 960..1920);
+                assert_eq!(region.first_sample, 0);
+                if later.len() == 1 {
+                    assert!(matches!(region.gap.source, GapSource::EmptyFrame { .. }));
+                    continue;
+                }
+                assert!(matches!(region.gap.source, GapSource::ShortFrame { .. }));
+            }
+            assert_eq!(mix.synthesized_samples(960..1920), 0);
+            assert!(!mix.has_replacement(960..1920));
+        }
+    }
+}
+
+#[test]
 fn the_selected_multistream_packet_owns_the_routing_of_an_overlapped_gap() {
     use analyzer_playback::AudioChannels;
     let double = |missing_stream: usize, missing_part: usize| {
@@ -687,6 +729,40 @@ fn the_selected_multistream_packet_owns_the_routing_of_an_overlapped_gap() {
         assert_eq!(outputs.outputs(), channels);
         assert_eq!(region.gap.samples, 168..408);
     }
+    // Now stream 1 is absent for the whole selection, so the measured
+    // decoder skips the record. Stream 0 is still healthy in this packet.
+    let mut partial = PACKETS[2].to_vec();
+    let offset = 2 + usize::from(partial[1]);
+    let n = usize::from(partial[offset + 1]);
+    partial[offset + 1] = 0;
+    partial.drain(offset + 2..offset + 2 + n);
+    let mut bytes = webm_header();
+    for (t, packet) in [
+        (0, PACKETS[0]),
+        (5, a.as_slice()),
+        (10, partial.as_slice()),
+        (15, PACKETS[1]),
+    ] {
+        let mut body = vec![0x81, 0, t, 0x80];
+        body.extend_from_slice(packet);
+        bytes.extend(element(&[0xa3], &body));
+    }
+    let s = analyzer_inputs::Inputs::from_bytes("skipped.webm", bytes.into(), None).unwrap();
+    let mix = listen(&s, 3);
+    let [r] = mix.regions() else {
+        panic!("only the selected stream")
+    };
+    assert_eq!(r.frame, FrameId(3));
+    assert_eq!(r.gap.stream, 1);
+    assert_eq!(r.gap.samples, 168..408);
+    let AudioChannels::Shared(route) = &r.gap.outputs else {
+        panic!("a stereo pair")
+    };
+    assert_eq!(route.outputs(), [3, 4]);
+    assert!((168..408).any(|i| {
+        mix.replacement(i)
+            .is_some_and(|row| row[0] != 0. || row[2] != 0.)
+    }));
 }
 
 #[test]
@@ -722,12 +798,14 @@ fn a_layout_reset_and_a_later_layout_change_bound_the_same_replay() {
 fn whole_empty_packets_share_clock_tolerance_and_do_not_allocate_silent_tails() {
     let tiny: &[u8] = &[0xe4, 0xff, 0xfe];
     let rounded = enhanced(&[(0, tiny), (2, &[0xe4]), (5, tiny)]);
-    let output = listen(&rounded, 1);
-    let [r] = output.regions() else {
-        panic!("one 2.5 ms packet")
-    };
-    assert_eq!(r.gap.samples, 120..240);
-    assert_eq!(r.first_sample, 0);
+    for selected in [1, 2, 3] {
+        let output = listen(&rounded, selected);
+        let [r] = output.regions() else {
+            panic!("one 2.5 ms packet")
+        };
+        assert_eq!(r.gap.samples, 120..240);
+        assert_eq!(r.first_sample, 0);
+    }
 
     let tone = tone_packet();
     let s = enhanced(&[
@@ -775,6 +853,28 @@ fn routed_outputs_are_shared_and_a_short_stream_does_not_mute_its_siblings() {
     assert!(!output.has_replacement(0..240));
     assert!(!output.has_replacement(720..730));
     assert!(!output.has_replacement(330..330));
+
+    // Clock jumps discard predictor history. They cannot multiply
+    // identical routing lists retained by the same listening window.
+    let mut bytes = webm_header();
+    for (t, packet) in [
+        (0, PACKETS[0]),
+        (5, PACKETS[1]),
+        (10, &short(PACKETS[1])),
+        (35, &short(PACKETS[2])),
+        (40, PACKETS[2]),
+    ] {
+        let mut body = vec![0x81, 0, t, 0x80];
+        body.extend_from_slice(packet);
+        bytes.extend(element(&[0xa3], &body));
+    }
+    let s = analyzer_inputs::Inputs::from_bytes("routing.webm", bytes.into(), None).unwrap();
+    let mix = listen(&s, 2);
+    let [left, right] = mix.regions() else {
+        panic!("two separated gaps")
+    };
+    assert_eq!(route(left), route(right));
+    assert!(left.gap.samples.end < right.gap.samples.start);
 }
 
 #[test]
