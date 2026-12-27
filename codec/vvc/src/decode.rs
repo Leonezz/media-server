@@ -27,17 +27,15 @@ pub use blocks::{BlockMap, BlockMapError, CodingUnit, InterMotion, Mode, Rect, T
 #[cfg(feature = "decode")]
 pub use hash::{HashCheck, HashError, HashMethod};
 
-#[cfg(feature = "decode")]
 use crate::{
-    VvcAccessUnit, VvcAssemblyPosition, VvcNaluType, VvcSuffixHistory, output::VvcOutputOrder,
-};
-use crate::{
-    VvcChromaFormat, VvcCodecError, VvcConfig,
+    VvcAccessUnit, VvcChromaFormat, VvcCodecError, VvcConfig, VvcNaluType, VvcRandomAccess,
     output::{
         VvcOutputBatch, VvcPictureOutput, VvcReferenceBinding, VvcReferenceSource,
         VvcReferenceTarget,
     },
 };
+#[cfg(feature = "decode")]
+use crate::{VvcAssemblyPosition, VvcSuffixHistory, output::VvcOutputOrder};
 
 // Keep the same per-image and retained-sample bounds as the HEVC path.
 const MAX_LUMA_SAMPLES: u64 = 35_651_584;
@@ -99,32 +97,83 @@ pub fn check_limits(config: &VvcConfig) -> Result<(), DecodeError> {
     Ok(())
 }
 
-/// §8.3.4 can generate unavailable reference pictures without coded samples.
-/// Active short-term GDR entries use neutral samples. The CTU backend
-/// cannot express long-term marking when deriving temporal candidates.
-pub fn check_references<T>(batch: &VvcOutputBatch<T>) -> Result<(), DecodeError> {
-    if batch.skipped_rasl {
-        return Ok(());
+/// Reference capabilities of one continuous software replay. This mirrors
+/// backend selection without retaining pictures or linking the decoder.
+/// Parameter availability and the suffix APS origins belong to the caller.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DecodeSupport(Option<DecodePath>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodePath {
+    Stream,
+    Walker,
+}
+
+impl DecodeSupport {
+    /// Advance in decoding order after the output-order transition. A failed
+    /// replay cannot resume until a new CLVSS supplies a fresh reference set.
+    pub fn advance<S, T>(
+        &mut self,
+        au: &VvcAccessUnit<S>,
+        batch: &VvcOutputBatch<T>,
+    ) -> Result<(), DecodeError> {
+        let previous = self.0.take();
+        self.0 = Some(DecodePath::select(previous, au, batch, false)?);
+        Ok(())
     }
-    for entry in batch
-        .references
-        .iter()
-        .flat_map(|s| s.lists.iter().flatten())
-    {
-        if !entry.active {
-            continue;
-        }
-        match entry.source {
-            VvcReferenceSource::Picture { .. } => {}
-            VvcReferenceSource::Generated { .. } if batch.output == VvcPictureOutput::Hidden => {
-                check_recovery_reference(entry)?;
+}
+
+impl DecodePath {
+    fn select<S, T>(
+        previous: Option<Self>,
+        au: &VvcAccessUnit<S>,
+        batch: &VvcOutputBatch<T>,
+        observe: bool,
+    ) -> Result<Self, DecodeError> {
+        let entries = || {
+            batch
+                .references
+                .iter()
+                .flat_map(|s| s.lists.iter().flatten())
+        };
+        let path = if batch.reset {
+            // An inactive §8.3.4 generated entry can become active later.
+            // Keep the walker for the whole CLVS, including real pictures
+            // referenced after the recovery point.
+            let generated = au.random_access() == VvcRandomAccess::Gdr
+                && entries().any(|e| matches!(e.source, VvcReferenceSource::Generated { .. }));
+            // A fresh stream decoder would have missed this suffix APS.
+            let suffix = previous == Some(Self::Walker)
+                && au
+                    .config()
+                    .aps()
+                    .iter()
+                    .any(|n| n.header().nal_unit_type == VvcNaluType::SuffixApsNut);
+            if generated || suffix || observe {
+                Self::Walker
+            } else {
+                Self::Stream
             }
-            VvcReferenceSource::Generated { .. } | VvcReferenceSource::Missing => {
-                return Err(DecodeError::MissingReference);
+        } else {
+            previous.ok_or(DecodeError::MissingReference)?
+        };
+        if !batch.skipped_rasl {
+            for entry in entries().filter(|e| e.active) {
+                match entry.source {
+                    VvcReferenceSource::Picture { .. } => {}
+                    VvcReferenceSource::Generated { .. }
+                        if path == Self::Walker && batch.output == VvcPictureOutput::Hidden => {}
+                    VvcReferenceSource::Generated { .. } | VvcReferenceSource::Missing => {
+                        return Err(DecodeError::MissingReference);
+                    }
+                }
+                if path == Self::Walker {
+                    check_recovery_reference(entry)?;
+                }
             }
         }
+        Ok(path)
     }
-    Ok(())
 }
 
 fn check_recovery_reference<T>(entry: &VvcReferenceBinding<T>) -> Result<(), DecodeError> {
@@ -289,7 +338,7 @@ impl Picture {
 #[cfg(feature = "decode")]
 enum Backend {
     Stream(Box<StreamDecoder>),
-    Recovery(recovery::Recovery),
+    Walker(recovery::Recovery),
 }
 
 /// One contiguous coded stream. Starting a different assembly branch drops
@@ -372,31 +421,21 @@ impl Decoder {
         let config = au.config();
         check_limits(config)?;
         let batch = self.order.observe(au, ())?;
-        check_references(&batch)?;
+        let previous = self.active.as_ref().map(|backend| match backend {
+            Backend::Stream(_) => DecodePath::Stream,
+            Backend::Walker(_) => DecodePath::Walker,
+        });
+        let observe = batch.reset
+            && self.block_budget.is_some_and(|budget| budget != 0)
+            && blocks::supports_sequence(config).is_ok();
+        let path = DecodePath::select(previous, au, &batch, observe)?;
         if batch.reset {
-            // An inactive, generated entry can become active on a later
-            // recovering picture. Keep one pixel backend for the whole CLVS.
-            let generated = au.random_access() == crate::VvcRandomAccess::Gdr
-                && batch
-                    .references
-                    .iter()
-                    .flat_map(|s| s.lists.iter().flatten())
-                    .any(|e| matches!(e.source, VvcReferenceSource::Generated { .. }));
-            // A new StreamDecoder would not have seen a preceding suffix
-            // APS. Keep using the verified active sets until that slot expires.
-            let recovering = matches!(self.active, Some(Backend::Recovery(_)));
-            let suffix = || {
-                config
-                    .aps()
-                    .iter()
-                    .any(|n| n.header().nal_unit_type == VvcNaluType::SuffixApsNut)
-            };
-            let observe = self.block_budget.is_some_and(|budget| budget != 0)
-                && blocks::supports_sequence(config).is_ok();
-            if generated || observe || (recovering && suffix()) {
-                self.active = Some(Backend::Recovery(recovery::Recovery::default()));
-            } else if recovering {
-                self.active = None;
+            match path {
+                DecodePath::Walker => {
+                    self.active = Some(Backend::Walker(recovery::Recovery::default()))
+                }
+                DecodePath::Stream if previous == Some(DecodePath::Walker) => self.active = None,
+                DecodePath::Stream => {}
             }
         }
         let decoder = match self.active.get_or_insert_with(|| {
@@ -406,7 +445,7 @@ impl Decoder {
             Backend::Stream(decoder)
         }) {
             Backend::Stream(decoder) => decoder,
-            Backend::Recovery(recovery) => {
+            Backend::Walker(recovery) => {
                 if batch.skipped_rasl {
                     return Ok(None);
                 }

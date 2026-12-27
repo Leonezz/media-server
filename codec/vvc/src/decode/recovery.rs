@@ -21,9 +21,7 @@ use oxideav_h266::{
 };
 use wire_codec::ebsp::unescape_ebsp_to_rbsp;
 
-use super::{
-    DecodeError, Reconstruction, Rect, backend, blocks::Capture, check_recovery_reference,
-};
+use super::{DecodeError, Reconstruction, Rect, backend, blocks::Capture};
 use crate::{
     VvcAccessUnit, VvcConfig, VvcNaluType,
     access::VvcSliceType,
@@ -51,7 +49,6 @@ impl Recovery {
             .iter()
             .filter(|r| r.active)
             .map(|r| {
-                check_recovery_reference(r)?;
                 match r.source {
                     VvcReferenceSource::Picture { poc, .. } => self
                         .pictures

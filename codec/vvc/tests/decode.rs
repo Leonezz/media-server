@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcChromaFormat, VvcCodecError,
-    decode::{DecodeError, Decoder, HashCheck, HashMethod, Picture, check_references},
+    decode::{DecodeError, DecodeSupport, Decoder, HashCheck, HashMethod, Picture},
     output::{VvcOutputOrder, VvcPictureOutput, VvcReferenceSource, VvcReferenceTarget},
 };
 use sha2::{Digest, Sha256};
@@ -13,6 +13,8 @@ use wire_codec::WireDecode;
 mod blocks;
 #[path = "support/refresh.rs"]
 mod refresh;
+#[path = "support/rpr.rs"]
+mod rpr;
 
 const VTM: &[u8] = include_bytes!("../../../analyzer/inputs/tests/vtm.vvc");
 // Generated with VVenC 1.14.0, --preset faster -t 1 --qp 28 -r 30,
@@ -174,18 +176,13 @@ fn gdr_generates_short_term_samples_only_on_a_valid_recovery_path() {
         batch.references[0].lists[0][0].source,
         VvcReferenceSource::Generated { poc: 0 }
     );
-    check_references(&batch).unwrap();
+    let check = |batch: &_| DecodeSupport::default().advance(&units[0], batch);
+    check(&batch).unwrap();
     batch.output = VvcPictureOutput::Immediate;
-    assert!(matches!(
-        check_references(&batch),
-        Err(DecodeError::MissingReference)
-    ));
+    assert!(matches!(check(&batch), Err(DecodeError::MissingReference)));
     batch.output = VvcPictureOutput::Hidden;
     batch.references[0].lists[0][0].source = VvcReferenceSource::Missing;
-    assert!(matches!(
-        check_references(&batch),
-        Err(DecodeError::MissingReference)
-    ));
+    assert!(matches!(check(&batch), Err(DecodeError::MissingReference)));
     batch.references[0].lists[0][0].source = VvcReferenceSource::Generated { poc: 0 };
     batch.references[0].lists[0][0]
         .scale
@@ -193,7 +190,7 @@ fn gdr_generates_short_term_samples_only_on_a_valid_recovery_path() {
         .unwrap()
         .constraints_active = true;
     assert!(matches!(
-        check_references(&batch),
+        check(&batch),
         Err(DecodeError::Unsupported("GDR reference picture resampling"))
     ));
     batch.references[0].lists[0][0]
@@ -203,7 +200,7 @@ fn gdr_generates_short_term_samples_only_on_a_valid_recovery_path() {
         .constraints_active = false;
     batch.references[0].lists[0][0].target = VvcReferenceTarget::LongTerm(0);
     assert!(matches!(
-        check_references(&batch),
+        check(&batch),
         Err(DecodeError::Unsupported(
             "GDR long-term reference prediction"
         ))
@@ -225,6 +222,80 @@ const GDR_B: &[u8] = include_bytes!("vtm-gdr-b.vvc");
 const GDR_P_SUM: &str = "818eda1475a75efa24d05ee0762eeb1711ecb1aad531d12002f64b23fbe7b33a";
 const GDR_B_SUM: &str = "e24f404da0abf403a77526211fcae9c0fe61ed1d8f571afb7e7a05ccd84b0051";
 const GDR_POC: &[i32] = &[5, 6, 7, 8, 9, 10, 11];
+
+#[test]
+fn real_references_still_use_the_cold_gdr_walker_after_recovery() {
+    for pps in [None, Some(rpr::SHIFTED)] {
+        let mut order = VvcOutputOrder::default();
+        let mut support = DecodeSupport::default();
+        let mut plain = Decoder::default();
+        let mut observed = Decoder::with_block_maps(128 * 1024);
+        for au in assemble(&rpr::gdr(pps)) {
+            let batch = order.observe(&au, ()).unwrap();
+            let eligibility = support.advance(&au, &batch);
+            let a = plain.decode(&au);
+            let b = observed.decode(&au);
+            if batch.poc == 11 && pps.is_some() {
+                assert!(batch.references[0].lists[0].iter().any(|r| {
+                    r.active
+                        && matches!(r.source, VvcReferenceSource::Picture { .. })
+                        && r.scale.is_some_and(|s| s.constraints_active)
+                }));
+                assert!(matches!(
+                    eligibility,
+                    Err(DecodeError::Unsupported("GDR reference picture resampling"))
+                ));
+                for result in [a, b] {
+                    assert!(matches!(
+                        result,
+                        Err(DecodeError::Unsupported("GDR reference picture resampling"))
+                    ));
+                }
+                // A failed picture breaks subsequent replay, even for a
+                // supported batch, until a fresh CLVSS is available.
+                let mut normal = batch.clone();
+                for entry in normal
+                    .references
+                    .iter_mut()
+                    .flat_map(|s| s.lists.iter_mut().flatten())
+                {
+                    if let Some(scale) = &mut entry.scale {
+                        scale.constraints_active = false;
+                    }
+                }
+                assert!(matches!(
+                    support.advance(&au, &normal),
+                    Err(DecodeError::MissingReference)
+                ));
+                continue;
+            }
+            eligibility.unwrap();
+            let a = a.unwrap().unwrap();
+            let b = b.unwrap().unwrap();
+            for c in 0..3 {
+                assert!(a.rows(c).eq(b.rows(c)));
+            }
+            if batch.poc == 11 {
+                // VTM 24.0, last 128x96 yuv420p10le frame, with TMVP off.
+                let mut sum = Sha256::new();
+                for c in 0..3 {
+                    for &v in a.rows(c).flatten() {
+                        sum.update(v.to_le_bytes());
+                    }
+                }
+                assert_eq!(
+                    format!("{:x}", sum.finalize()),
+                    "f2023c8713c89d968f71f2b9be0e34d15d8d84bf55b8b32560c05d9dabbadff2"
+                );
+            }
+        }
+        let idr = &assemble(VTM)[0];
+        let batch = VvcOutputOrder::default().observe(idr, ()).unwrap();
+        support.advance(idr, &batch).unwrap();
+        assert!(plain.decode(idr).unwrap().is_some());
+        assert!(observed.decode(idr).unwrap().is_some());
+    }
+}
 
 #[test]
 fn cold_gdr_matches_vtm_including_all_four_hidden_pictures() {

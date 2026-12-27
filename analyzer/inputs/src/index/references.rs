@@ -268,6 +268,7 @@ impl VvcReferenceIndex {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VvcReferenceTracker {
     order: VvcOutputOrder<VvcPictureId>,
+    support: codec_vvc::decode::DecodeSupport,
     previous: Arc<[DpbEntry]>,
     decode_start: Option<FrameId>,
     // Only suffix APS values actually delivered during a proven replay.
@@ -288,7 +289,7 @@ impl VvcReferenceTracker {
         // breaks the whole replay path. Keep indexing syntax and outputs.
         if !has_parameters
             || codec_vvc::decode::check_limits(au.config()).is_err()
-            || codec_vvc::decode::check_references(batch).is_err()
+            || self.support.advance(au, batch).is_err()
         {
             self.decode_start = None;
         } else if batch.reset {
@@ -307,6 +308,7 @@ impl VvcReferenceTracker {
                 .map(|(start, &origin)| start.min(origin));
         }
         let Some(start) = self.decode_start else {
+            self.support = codec_vvc::decode::DecodeSupport::default();
             self.suffix_starts.clear();
             return;
         };

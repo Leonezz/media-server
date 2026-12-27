@@ -23,6 +23,9 @@ mod vvc_fixture;
 #[path = "../../../codec/vvc/tests/support/refresh.rs"]
 mod refresh;
 
+#[path = "../../../codec/vvc/tests/support/rpr.rs"]
+mod rpr;
+
 #[path = "../../../codec/vvc/tests/support/subpictures.rs"]
 mod subpictures;
 
@@ -521,10 +524,7 @@ fn vvc_rpr_keeps_each_scaled_reference_on_its_real_slice_and_rejects_incompatibl
     let scaled: &[u8] = &[
         0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0xa4, 0x92, 0x90, 0x80, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88,
     ];
-    let shifted: &[u8] = &[
-        0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0xa7, 0xa9, 0x08, 0, 0x81, 0xec, 0x85, 0x96, 0x58, 0x80,
-    ];
-    for (pps, expected) in [(scaled, [15_872, 15_701]), (shifted, [16_384, 16_384])] {
+    for (pps, expected) in [(scaled, [15_872, 15_701]), (rpr::SHIFTED, [16_384, 16_384])] {
         for tmvp in [false, true] {
             let mut tail = VTM[371..].to_vec();
             if !tmvp {
@@ -557,6 +557,46 @@ fn vvc_rpr_keeps_each_scaled_reference_on_its_real_slice_and_rejects_incompatibl
                 assert_eq!(refs.slices[0].sub_unit_id, unit);
                 assert_eq!(refs.slices[0].lists[entry.list][entry.index], entry.frame);
             }
+        }
+    }
+}
+
+#[test]
+fn cold_gdr_keeps_real_rpr_evidence_without_advertising_an_unavailable_replay() {
+    for pps in [None, Some(rpr::SHIFTED)] {
+        let s = raw(rpr::gdr(pps));
+        let index = assemblies(&s).unwrap();
+        let frames = index.frames();
+        assert_eq!(frames.len(), 7);
+        assert_eq!(s.presentation().displays().len(), 3);
+        for (i, frame) in frames.iter().enumerate() {
+            let refs = s.picture_references(frame.record).unwrap();
+            assert_eq!(refs.poc, (5 + i) as i64);
+            let scaled = i == 6 && pps.is_some();
+            let unit = refs.slices[0].sub_unit_id;
+            let active = index
+                .vvc_resampled_references(unit)
+                .iter()
+                .filter(|r| r.active);
+            assert_eq!(active.clone().next().is_some(), scaled);
+            for entry in active {
+                assert!(entry.scale.constraints_active);
+                assert_eq!((entry.scale.x, entry.scale.y), (16_384, 16_384));
+                assert_eq!(entry.frame, Some(frames[entry.poc as usize - 5].record));
+            }
+            let expected = (!scaled).then_some(frames[0].record);
+            assert_eq!(
+                s.reference_lists(frame.record)
+                    .unwrap()
+                    .replay_start(&s, frame.record),
+                expected
+            );
+            let visible = expected.is_some() && i >= 4;
+            assert_eq!(frame.reconstruction_supported, visible);
+            assert_eq!(
+                record_preview_compatible(&s, s.frame(frame.record).unwrap()),
+                visible
+            );
         }
     }
 }
