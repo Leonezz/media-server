@@ -34,7 +34,14 @@ const DEC3: Syntax = Syntax {
     label: "dec3",
     badge: "dec3",
     configuration: true,
-    watches: &["data_rate", "num_ind_sub", "acmod", "lfeon", "num_dep_sub"],
+    watches: &[
+        "data_rate",
+        "num_ind_sub",
+        "acmod",
+        "lfeon",
+        "num_dep_sub",
+        "chan_loc",
+    ],
     contextual: None,
     trace: trace::<Eac3Config>,
 };
@@ -54,6 +61,7 @@ const PACKET: Syntax = Syntax {
         "bsid",
         "acmod",
         "lfeon",
+        "chanmap",
     ],
     contextual: Some(|root, node| {
         root.desc == Eac3Packet::SCHEMA.root.descriptor()

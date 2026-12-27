@@ -25,38 +25,7 @@ use crate::{Ac3Config, Ac3Error, Ac3Frame, BitStreamInfo, config::DecoderConfig}
 pub use enhanced::{DecodedEac3Frame, eac3_channel_layout};
 pub use primary::DecodedEac3Primary;
 
-/// PCM order. The two programmes in 1+1 mode are not a stereo pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Channel {
-    DualMono1,
-    DualMono2,
-    FrontLeft,
-    FrontRight,
-    FrontCenter,
-    LowFrequency,
-    BackCenter,
-    SideLeft,
-    SideRight,
-}
-
-fn coded_order(acmod: u8, lfeon: bool) -> Vec<Channel> {
-    use Channel::*;
-    let mut channels = match acmod {
-        0 => vec![DualMono1, DualMono2],
-        1 => vec![FrontCenter],
-        2 => vec![FrontLeft, FrontRight],
-        3 => vec![FrontLeft, FrontCenter, FrontRight],
-        4 => vec![FrontLeft, FrontRight, BackCenter],
-        5 => vec![FrontLeft, FrontCenter, FrontRight, BackCenter],
-        6 => vec![FrontLeft, FrontRight, SideLeft, SideRight],
-        7 => vec![FrontLeft, FrontCenter, FrontRight, SideLeft, SideRight],
-        _ => unreachable!("validated channel mode"),
-    };
-    if lfeon {
-        channels.push(LowFrequency);
-    }
-    channels
-}
+use crate::{Channel, channel::coded_order};
 
 /// The output layout is knowable before PCM is available.
 pub fn channel_layout(config: Ac3Config) -> Vec<Channel> {

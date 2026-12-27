@@ -15,8 +15,8 @@ use analyzer_playback::{
     DecodeResult, DecodedAudioChunk, FrameError, Speaker,
 };
 use codec_ac3::{
-    Ac3Config,
-    decode::{BlockInfo, Channel, Decoder, SpectrumInfo},
+    Ac3Config, Channel,
+    decode::{BlockInfo, Decoder, SpectrumInfo},
 };
 use codec_common::audio::AudioConfig;
 use wire_codec::{InspectFocus, WireDecode};
@@ -112,6 +112,21 @@ fn speakers(channels: &[Channel]) -> ChannelLayout {
                 Channel::SideLeft => Speaker::SideLeft,
                 Channel::SideRight => Speaker::SideRight,
                 Channel::BackCenter => Speaker::BackCenter,
+                Channel::BackLeft => Speaker::BackLeft,
+                Channel::BackRight => Speaker::BackRight,
+                Channel::FrontLeftOfCenter => Speaker::FrontLeftOfCenter,
+                Channel::FrontRightOfCenter => Speaker::FrontRightOfCenter,
+                Channel::TopCenter => Speaker::TopCenter,
+                Channel::TopFrontLeft => Speaker::TopFrontLeft,
+                Channel::TopFrontCenter => Speaker::TopFrontCenter,
+                Channel::TopFrontRight => Speaker::TopFrontRight,
+                Channel::TopSideLeft => Speaker::TopSideLeft,
+                Channel::TopSideRight => Speaker::TopSideRight,
+                Channel::WideLeft => Speaker::WideLeft,
+                Channel::WideRight => Speaker::WideRight,
+                Channel::SurroundDirectLeft => Speaker::SurroundDirectLeft,
+                Channel::SurroundDirectRight => Speaker::SurroundDirectRight,
+                Channel::LowFrequency2 => Speaker::Lfe2,
                 Channel::DualMono1 => Speaker::DualMonoLeft,
                 Channel::DualMono2 => Speaker::DualMonoRight,
             })

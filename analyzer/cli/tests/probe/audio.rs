@@ -259,6 +259,14 @@ fn enhanced_audio_reports_the_decoded_programme_on_each_pcm_path() {
     for op in ["frame", "waveform", "spectrogram"] {
         let r = report(&["audio", op, path, "--record", "0", "--limit", "1"]);
         assert_eq!(r["data"]["pcm_scope"], primary);
+        if op == "frame" {
+            let fields = r["data"]["probe"]["fields"].as_array().unwrap();
+            for id in 0..=1 {
+                let layout =
+                    format!("ID {id} · independent channels 1 · dependent substreams 0 · C");
+                assert!(fields.contains(&json!(["Programme layout", layout])));
+            }
+        }
     }
     let r = report(&[
         "audio", "wav", path, "--record", "0", "--from", "0s", "--to", "0.032s", "-o", output,

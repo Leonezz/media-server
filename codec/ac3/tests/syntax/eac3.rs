@@ -39,7 +39,7 @@ fn dec3_covers_each_stream_and_preserves_unassigned_extension_bytes() {
             assert_eq!(cfg.data_rate_kbps(), 640);
             assert_eq!(cfg.streams().len(), 2);
             assert_eq!(cfg.streams()[0].dependent_substreams, 1);
-            assert_eq!(cfg.streams()[0].channel_locations, Some(0x105));
+            assert_eq!(cfg.streams()[0].channel_locations.unwrap().bits(), 0x105);
             assert_eq!(cfg.streams()[0].channels(), 6);
             assert!(cfg.streams()[1].associated_service);
             assert_eq!(cfg.streams()[1].sample_rate(), 48_000);
@@ -334,7 +334,10 @@ fn dependent_and_converted_frames_keep_their_own_conditional_metadata() {
             }
         );
         assert_eq!(frame.substream_id(), 2);
-        assert_eq!(frame.bsi().chanmap, (kind == 1).then_some(0xa000));
+        assert_eq!(
+            frame.bsi().chanmap.map(|map| map.bits()),
+            (kind == 1).then_some(0xa000)
+        );
         assert_eq!(
             report
                 .tree

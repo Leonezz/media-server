@@ -3,7 +3,8 @@
 use bytes::Bytes;
 use codec_ac3::{
     Ac3Config, Ac3Error, Ac3Frame,
-    decode::{Channel::*, Decoder, channel_layout},
+    Channel::*,
+    decode::{Decoder, channel_layout},
 };
 use wire_codec::{
     BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireCodecError, WireInspect,
