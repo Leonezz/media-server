@@ -475,9 +475,13 @@ fn nested_pages_keep_the_consumed_prefix_of_a_failing_partition() {
                     start_index..end_index
                 })
                 .collect();
-            // A truncated last read has not advanced into the missing
-            // remainder. A focus outside committed input keeps the default page.
-            if byte.is_none() || (status == NodeStatus::Truncated && byte == Some(first_byte)) {
+            if byte == Some(first_byte) {
+                assert_eq!(
+                    tree.node_at_bit(BitPos::from_byte(first_byte)),
+                    BitHit::Node(node.id)
+                );
+            }
+            if byte.is_none() {
                 assert_eq!(ranges, [64..70, 9024..9060]);
             } else {
                 assert_eq!(ranges, [0..64, 8960..9056]);

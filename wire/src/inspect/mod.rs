@@ -1473,6 +1473,39 @@ mod tests {
     }
 
     #[test]
+    fn bit_table_focus_includes_the_available_part_of_a_truncated_field() {
+        let data = Bytes::from_static(&[0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0]);
+        let mut c = InspectByteReader::new_root_with_options(
+            DemoTable::SCHEMA.root,
+            data,
+            InspectOptions::default()
+                .with_table_inline_limit(1)
+                .with_table_selection(TableSelection::containing_byte(10, 2)),
+        );
+        let mut out = Vec::new();
+        let parsed = c.msb_prefix::<12, _, _, WireCodecError, _>(SubScopeTest::F.bits, |b| {
+            b.extend_table(DemoTable::F.entries, 0..6, &mut out, |b, _| {
+                b.u16_bits(DemoTableEntry::F.id, 16)
+            })
+        });
+        let (report, _) = c.finish_prefix(parsed);
+        assert!(matches!(
+            report.parsed,
+            Err(WireCodecError::UnexpectedEof { .. })
+        ));
+        assert_eq!(out, [1, 2, 3, 4, 5]);
+        let tree = report.tree;
+        assert_eq!(tree.omitted_entry_count(), 4);
+        assert!(tree.find_by_path("bits.entries[4].id").is_some());
+        let bad = tree.find_by_path("bits.entries[5].id").unwrap();
+        assert_eq!(bad.status, NodeStatus::Truncated);
+        assert_eq!(
+            tree.node_at_bit(BitPos::from_byte(10)),
+            BitHit::Node(bad.id)
+        );
+    }
+
+    #[test]
     fn bit_table_replay_uses_fresh_storage_and_writes_output_once() {
         for bad in [false, true] {
             let mut c = InspectByteReader::new_root_with_options(
