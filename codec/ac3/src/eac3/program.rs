@@ -20,7 +20,14 @@ impl Eac3ProgramId {
 impl TryFrom<u8> for Eac3ProgramId {
     type Error = Ac3Error;
     fn try_from(id: u8) -> Result<Self, Self::Error> {
-        crate::config::checked("independent_substream_id", id, Self::COUNT - 1).map(Self)
+        if id < Self::COUNT {
+            Ok(Self(id))
+        } else {
+            Err(Ac3Error::ProgramId {
+                id,
+                max: Self::COUNT - 1,
+            })
+        }
     }
 }
 

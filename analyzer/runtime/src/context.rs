@@ -1,5 +1,5 @@
 //! A bounded PCM timeline and its multiframe waveform and spectrogram.
-use analyzer_playback::Playback;
+use analyzer_playback::AudioCursor;
 use analyzer_playback::{AudioChannelPlot, AudioContext, AudioSpan, frame::measured_ranges};
 use std::{
     ops::Range,
@@ -165,7 +165,7 @@ enum Window {
 // Frame IDs, unlike PTS, are monotonic on a track. Stay on the selected side
 // of clock resets rather than sorting unrelated epochs into the same window.
 fn window(
-    playback: Playback,
+    cursor: &AudioCursor,
     session: &AnalysisSession,
     selected: FrameId,
     selection: Window,
@@ -180,7 +180,7 @@ fn window(
     if frame
         .codec
         .id()
-        .and_then(|id| playback.audio_provider(id))
+        .and_then(|id| cursor.provider(id))
         .is_none()
     {
         return Err(AudioContextError::UnsupportedCodec(selected));
@@ -274,7 +274,7 @@ fn window(
         // failure keep the indexed bounds. The timeline decodes this packet
         // in sequence and owns its failure and skip count.
         check_cancelled(cancelled)?;
-        if let Ok(chunk) = playback.audio().decode_request(
+        if let Ok(chunk) = cursor.fresh().decode_request(
             session,
             last.id,
             analyzer_playback::AudioPurpose::Pcm,
@@ -317,14 +317,14 @@ struct Timeline {
 }
 
 fn decode_window(
-    playback: Playback,
+    cursor: AudioCursor,
     session: &AnalysisSession,
     selected: FrameId,
     stamps: &[Stamp],
     bounds: Range<i64>,
     cancelled: &AtomicBool,
 ) -> Result<Timeline, AudioContextError> {
-    let mut decoder = playback.audio();
+    let mut decoder = cursor;
     let mut start_us = stamps[0].us.max(bounds.start);
     let mut spans: Vec<AudioSpan> = Vec::new();
     let mut pcm = DecodedAudioChunk {
@@ -340,6 +340,19 @@ fn decode_window(
     let mut last_gap = None;
     let mut failure = None;
     let mut last_length = 0;
+    let decode_failure = |failed: FrameId, error: DecodeError, skipped: usize| {
+        Err(error).ctx(AudioContextError::Decode, |e| {
+            frame!(
+                "audio.context.decode",
+                selected = selected.0,
+                failed = failed.0,
+                skipped,
+                start_us = bounds.start,
+                end_us = bounds.end
+            )
+            .with_reason(e.diagnostic())
+        })
+    };
     for &stamp in stamps {
         check_cancelled(cancelled)?;
         let chunk = match decoder.decode_request(
@@ -350,6 +363,13 @@ fn decode_window(
         ) {
             Ok(chunk) => chunk,
             Err(DecodeError::Cancelled) => return Err(AudioContextError::Cancelled),
+            Err(err @ DecodeError::UnsupportedTrack(_))
+                if stamp.id == selected && decoder.program().is_some() =>
+            {
+                // Other packets may carry the requested programme. Their
+                // PCM cannot stand in for an unavailable explicit selection.
+                return decode_failure(stamp.id, err, skipped + 1);
+            }
             Err(err) => {
                 last_gap = Some(stamp);
                 if failure.is_none() || stamp.id == selected {
@@ -460,17 +480,7 @@ fn decode_window(
         let Some((failed, error)) = failure else {
             return Err(AudioContextError::NoSamples(selected));
         };
-        return Err(error).ctx(AudioContextError::Decode, |e| {
-            frame!(
-                "audio.context.decode",
-                selected = selected.0,
-                failed = failed.0,
-                skipped,
-                start_us = bounds.start,
-                end_us = bounds.end
-            )
-            .with_reason(e.diagnostic())
-        });
+        return decode_failure(failed, error, skipped);
     }
     // Keep an undecodable tail visible, including a damaged selection at EOF.
     // When its duration is unknown, use the preceding block length only for
@@ -630,7 +640,7 @@ fn analyze_channels(
 /// epoch. Use the same nearest-sample rounding as context playback. Unlike
 /// the centered display window, this never shifts the clip or pads a gap.
 pub fn decode_audio_interval(
-    playback: Playback,
+    cursor: AudioCursor,
     session: &AnalysisSession,
     selected: FrameId,
     interval_us: Range<i64>,
@@ -638,14 +648,14 @@ pub fn decode_audio_interval(
 ) -> Result<DecodedAudioChunk, AudioContextError> {
     check_cancelled(cancelled)?;
     let (stamps, bounds) = window(
-        playback,
+        &cursor,
         session,
         selected,
         Window::Interval(interval_us),
         cancelled,
     )?;
     let timeline = decode_window(
-        playback,
+        cursor,
         session,
         selected,
         &stamps,
@@ -666,7 +676,7 @@ pub fn decode_audio_interval(
 
 /// Analyze a PTS window around the selected packet, shifting it at track edges.
 pub fn analyze_audio_context(
-    playback: Playback,
+    cursor: AudioCursor,
     session: &AnalysisSession,
     selected: FrameId,
     seconds: u32,
@@ -674,7 +684,7 @@ pub fn analyze_audio_context(
 ) -> Result<AudioContext, AudioContextError> {
     check_cancelled(cancelled)?;
     let (stamps, bounds) = window(
-        playback,
+        &cursor,
         session,
         selected,
         Window::Centered(seconds),
@@ -685,7 +695,7 @@ pub fn analyze_audio_context(
         pcm,
         spans,
         skipped,
-    } = decode_window(playback, session, selected, &stamps, bounds, cancelled)?;
+    } = decode_window(cursor, session, selected, &stamps, bounds, cancelled)?;
     let (channels, columns, bins) = analyze_channels(&pcm, &spans, cancelled)?;
     Ok(AudioContext {
         start_us,
@@ -710,7 +720,7 @@ mod tests {
 
     fn analyze(session: &AnalysisSession, frame: FrameId) -> AudioContext {
         analyze_audio_context(
-            analyzer_decode::playback(),
+            analyzer_decode::playback().audio(),
             session,
             frame,
             1,
@@ -726,7 +736,7 @@ mod tests {
                 .unwrap();
         let read = |range| {
             decode_audio_interval(
-                analyzer_decode::playback(),
+                analyzer_decode::playback().audio(),
                 &session,
                 FrameId(0),
                 range,
@@ -905,7 +915,7 @@ mod tests {
             }
         }
         let error = analyze_audio_context(
-            analyzer_decode::playback(),
+            analyzer_decode::playback().audio(),
             &session,
             selected,
             1,
@@ -953,7 +963,7 @@ mod tests {
         // An access unit straddling the left edge can be entirely clipped.
         assert!(matches!(
             decode_window(
-                analyzer_decode::playback(),
+                analyzer_decode::playback().audio(),
                 &session,
                 stamp.id,
                 &[stamp],
@@ -1099,7 +1109,7 @@ mod tests {
             .id;
         assert!(matches!(
             analyze_audio_context(
-                analyzer_decode::playback(),
+                analyzer_decode::playback().audio(),
                 &session,
                 first,
                 1,
@@ -1109,7 +1119,7 @@ mod tests {
         ));
         assert!(matches!(
             analyze_audio_context(
-                analyzer_decode::playback(),
+                analyzer_decode::playback().audio(),
                 &session,
                 first,
                 u32::MAX,
@@ -1119,7 +1129,7 @@ mod tests {
         ));
         assert!(matches!(
             analyze_audio_context(
-                analyzer_decode::playback(),
+                analyzer_decode::playback().audio(),
                 &session,
                 FrameId(0),
                 1,
@@ -1129,7 +1139,7 @@ mod tests {
         ));
         assert!(matches!(
             analyze_audio_context(
-                analyzer_decode::playback(),
+                analyzer_decode::playback().audio(),
                 &session,
                 FrameId(u32::MAX),
                 1,
@@ -1139,7 +1149,7 @@ mod tests {
         ));
         session.frames[first.0 as usize].codec = CodecKind::Unknown("PRIVATE_CODEC".into());
         let error = analyze_audio_context(
-            analyzer_decode::playback(),
+            analyzer_decode::playback().audio(),
             &session,
             first,
             1,

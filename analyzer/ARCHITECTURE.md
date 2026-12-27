@@ -1205,9 +1205,21 @@ together. Count blocks in the primary independent service once. The
 [programme view](../codec/ac3/src/eac3/program.rs) scopes dependent IDs to
 their independent service. Inspection reports the speaker layout after
 channel replacement for each multiplexed programme. Extra substreams do
-not extend the clock or add channels to the primary PCM. The MP4 reader checks
-the signalled configuration and flags partial six-block samples. The raw
-reader can change block count without resetting decoder overlap.
+not extend the clock. The MP4 reader checks the signalled configuration and
+flags partial six-block samples. The raw reader can change block count without
+resetting decoder overlap.
+
+The [audio cursor](playback/src/providers.rs) owns the programme selection
+and drops its decoder on a change. A fresh cursor for a window or a duration
+probe carries the same selection and no history. A fixed decoder rejects
+programme requests. The [E-AC-3 adapter](decode/src/ac3/enhanced.rs) defaults
+to independent substream 0 and can select another independent programme or
+include its dependent speakers. Each output channel links to its syncframe
+and coded block, including any shared coupling. These ranges describe the
+block, not an individual sample's complete transform history. An absent
+programme in a validated preroll packet starts a new history. Its absence
+at the selected record fails an explicit request. Other missing packets
+stay visible as gaps, which prevent continuous export.
 
 A field that needs decoder history expands in place. The worker restores
 prerequisites on a private cursor and returns a page for the requested unit.

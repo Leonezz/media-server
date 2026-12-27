@@ -38,6 +38,8 @@ pub enum Ac3Error {
         "Enhanced AC-3 channel map {map:#06x} describes {actual} channels, expected {expected}"
     )]
     ChannelMap { map: u16, actual: u8, expected: u8 },
+    #[error("Enhanced AC-3 programme ID {id} exceeds {max}")]
+    ProgramId { id: u8, max: u8 },
     #[error("Enhanced AC-3 programme {id} is absent ({available} available)")]
     MissingProgram { id: u8, available: u8 },
     #[error("Enhanced AC-3 dependent frames {first} and {second} both supply {channel:?}")]
@@ -102,6 +104,7 @@ impl Diagnostic for Ac3Error {
                 actual,
                 expected,
             } => reason!("eac3.channel_map", map, actual, expected),
+            Self::ProgramId { id, max } => reason!("eac3.program_id", id, max),
             Self::MissingProgram { id, available } => {
                 reason!("eac3.missing_program", id, available)
             }
