@@ -21,19 +21,7 @@ impl SbrHeader {
     pub fn frequency_bands(&self, core_rate: u32) -> Option<SbrBands> {
         let h = self;
         let rate = core_rate.checked_mul(2)?;
-        // A caller can also construct or modify a header directly. Check
-        // representability before indexing any table or computing its width.
-        if h.bs_start_freq > 15
-            || h.bs_stop_freq > 15
-            || h.bs_xover_band > 7
-            || h.bs_reserved > 3
-            || h.extra1
-                .is_some_and(|v| v.bs_freq_scale > 3 || v.bs_noise_bands > 3)
-            || h.extra2
-                .is_some_and(|v| v.bs_limiter_bands > 3 || v.bs_limiter_gains > 3)
-        {
-            return None;
-        }
+        self.validate().ok()?;
         let offset = match rate {
             16000 => [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7],
             22050 => [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13],

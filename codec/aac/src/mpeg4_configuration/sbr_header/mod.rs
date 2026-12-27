@@ -75,3 +75,26 @@ pub struct BsHeaderExtra2 {
     /// 1-bit flag disabling (1) or enabling 4-tap (0) temporal smoothing of SBR gain and noise.
     pub bs_smoothing_mode: bool, // 1 bit
 }
+
+impl SbrHeader {
+    /// Public fields may also come from in-memory edits. Share the wire
+    /// limits with the synthesis tables before indexing or writing.
+    pub(super) fn validate(&self) -> crate::errors::AACCodecResult<()> {
+        if self.bs_start_freq > 15
+            || self.bs_stop_freq > 15
+            || self.bs_xover_band > 7
+            || self.bs_reserved > 3
+            || self
+                .extra1
+                .is_some_and(|v| v.bs_freq_scale > 3 || v.bs_noise_bands > 3)
+            || self
+                .extra2
+                .is_some_and(|v| v.bs_limiter_bands > 3 || v.bs_limiter_gains > 3)
+        {
+            return Err(crate::errors::AACCodecError::InvalidSyntax(
+                "SBR header field exceeds its bit width",
+            ));
+        }
+        Ok(())
+    }
+}

@@ -4,10 +4,10 @@
 use super::{
     ExtensionBytes, SamplingFrequency, SamplingFrequencyIndex,
     reader::{frequency_index, frequency_payload},
-    writer::write_frequency,
+    writer::validate_frequency,
 };
 use crate::errors::{AACCodecError, AACCodecResult};
-use wire_codec::{BitCursor, BitWrite, InspectLabel, WireSchema};
+use wire_codec::{BitCursor, BitEncode, BitWrite, InspectLabel, WireSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 #[inspect(table = "aac.ld_mps.tree", spec = media_standards::ISO_23003_2_2018, clause = "Annex B")]
@@ -276,9 +276,22 @@ impl LdSpatialConfig {
         )) + self.tail_len()
     }
 
-    pub(super) fn write(&self, w: &mut (impl BitWrite + ?Sized)) -> AACCodecResult<()> {
+    pub(super) fn validate(&self) -> AACCodecResult<()> {
         self.bs_tree_config.check_tail(self.tail_len())?;
-        write_frequency(w, self.bs_sampling_frequency)?;
+        validate_frequency(self.bs_sampling_frequency)?;
+        if self.time_slots() > Self::MAX_TIME_SLOTS {
+            return Err(AACCodecError::InvalidSyntax(
+                "LD-MPS frame length exceeds its bit width",
+            ));
+        }
+        if let Some(stereo) = &self.stereo {
+            stereo.validate()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn write(&self, w: &mut (impl BitWrite + ?Sized)) -> AACCodecResult<()> {
+        self.bs_sampling_frequency.encode_bits(w)?;
         w.write_bits(Self::FRAME_LENGTH_BITS, self.bs_frame_length.into())?;
         w.write_bits(3, self.bs_freq_res as u64)?;
         w.write_bits(4, u8::from(self.bs_tree_config).into())?;
@@ -336,7 +349,11 @@ impl StereoConfig {
         })
     }
 
-    fn write(&self, w: &mut (impl BitWrite + ?Sized)) -> AACCodecResult<()> {
+    fn alignment_bits(&self) -> u32 {
+        6 - u32::from(self.bs_env_quant_mode.is_some())
+    }
+
+    fn validate(&self) -> AACCodecResult<()> {
         if (self.bs_temp_shape_config == TemporalShaping::Envelope)
             != self.bs_env_quant_mode.is_some()
         {
@@ -344,6 +361,15 @@ impl StereoConfig {
                 "inconsistent LD-MPS envelope quantization",
             ));
         }
+        if self.bs_fixed_gain_dmx >= 1 << 3 || self.byte_alignment >= 1 << self.alignment_bits() {
+            return Err(AACCodecError::InvalidSyntax(
+                "LD-MPS stereo field exceeds its bit width",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write(&self, w: &mut (impl BitWrite + ?Sized)) -> AACCodecResult<()> {
         w.write_bits(2, self.bs_quant_mode as u64)?;
         w.write_bit(self.bs_arbitrary_downmix);
         w.write_bits(3, self.bs_fixed_gain_dmx.into())?;
@@ -352,10 +378,7 @@ impl StereoConfig {
         if let Some(quant) = self.bs_env_quant_mode {
             w.write_bit(quant);
         }
-        w.write_bits(
-            6 - u32::from(self.bs_env_quant_mode.is_some()),
-            self.byte_alignment.into(),
-        )?;
+        w.write_bits(self.alignment_bits(), self.byte_alignment.into())?;
         Ok(())
     }
 }

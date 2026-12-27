@@ -12,6 +12,41 @@ const FIRST: &[u8] = &[
     0x68, 1, 0xf6, 2, 0x78, 0x60, 0, 0, 1, 0xc1, 0x26, 0x5c, 0xc0,
 ];
 
+#[test]
+fn spatial_framing_survives_an_unavailable_core_clock() {
+    use crate::raw_data_block::low_delay::FirstElement;
+    for prefix in [&[0xf8, 0xfa][..], &[0xf8, 0xfc], &[0xf8, 0xfe, 0, 0, 0]] {
+        // The outer frequency follows the escaped 11-bit object type.
+        let bytes = [prefix, &ASC[2..]].concat();
+        let asc = AudioSpecificConfig::parse(&bytes).unwrap();
+        assert_eq!(asc.to_bytes().unwrap().as_ref(), bytes);
+        assert_eq!(asc.output_sample_rate(), None);
+        assert_eq!(asc.output_channels(), None);
+        assert_eq!(
+            AacCoreConfig::try_from(&asc),
+            Err(AacCoreConfigError::SampleRate)
+        );
+        assert!(matches!(
+            RawInspector::try_new(&asc),
+            Err(AacCoreConfigError::SampleRate)
+        ));
+        assert_eq!(
+            FirstElement::from_config(&asc),
+            Some(FirstElement::EldSingle)
+        );
+    }
+    for (index, bad) in [(2, 0x41), (7, 0x8f)] {
+        let mut data = ASC.to_vec();
+        data[index] = bad;
+        let asc = AudioSpecificConfig::parse(&data).unwrap();
+        assert_eq!(
+            AacCoreConfig::try_from(&asc),
+            Err(AacCoreConfigError::LowDelaySurround)
+        );
+        assert_eq!(FirstElement::from_config(&asc), None);
+    }
+}
+
 fn packet(tail: &[u8]) -> Bytes {
     let mut bytes = FIRST[..10].to_vec();
     bytes[9] &= 0xfe;

@@ -604,6 +604,38 @@ mod tests {
     }
 
     #[test]
+    fn eld_output_distinguishes_downscale_clocks_from_unresolved_spatial_layouts() {
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        use yams_diagnostics::Diagnostic;
+        for (index, hz) in [(0x60, 24_000), (0x80, 16_000)] {
+            let asc = AudioSpecificConfig::parse(&[0xf8, 0xe6, 0x50, 0x31, index, 0]).unwrap();
+            let output = AudioFormat::try_from(&asc).unwrap();
+            assert_eq!(output.sample_rate.as_hz(), hz);
+            assert_eq!(output.channels, ChannelLayout::Stereo);
+        }
+        for raw in [
+            &[0xf8, 0xe6, 0x40, 0x31, 0x80, 0][..],
+            &[0xeb, 0x09, 0xfc, 0x70, 0x80, 0, 0, 0],
+        ] {
+            let asc = AudioSpecificConfig::parse(raw).unwrap();
+            let error = AudioFormat::try_from(&asc).unwrap_err();
+            assert_eq!(error.diagnostic().unwrap().code(), "aac.invalid_clock");
+        }
+        for (index, value) in [(2, 0x41), (7, 0x8f), (8, 0x3e)] {
+            let mut data = [
+                0xf8, 0xec, 0x21, 0xbd, 0x80, 0x9e, 0x48, 0x6f, 0x2e, 0x10, 0, 0,
+            ];
+            data[index] = value;
+            let asc = AudioSpecificConfig::parse(&data).unwrap();
+            let error = AudioFormat::try_from(&asc).unwrap_err();
+            assert_eq!(
+                error.diagnostic().unwrap().code(),
+                "aac.channel_configuration"
+            );
+        }
+    }
+
+    #[test]
     fn aac_requires_an_established_core_channel_count() {
         use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
         use yams_diagnostics::Diagnostic;

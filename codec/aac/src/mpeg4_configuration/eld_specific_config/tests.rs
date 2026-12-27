@@ -300,6 +300,51 @@ fn downscale_rates_have_exact_durations_and_reject_inconsistent_lengths() {
     }
 }
 
+fn rejected_before_eld_write(asc: &AudioSpecificConfig) {
+    use wire_codec::{BitEncode, BitWrite, MsbBitWriter};
+    let mut writer = MsbBitWriter::new();
+    writer.write_bit(true);
+    assert!(asc.encode_bits(&mut writer).is_err());
+    assert_eq!(writer.bits_written(), 1);
+    assert!(eld(asc).encode_bits(&mut writer).is_err());
+    assert_eq!(writer.bits_written(), 1);
+    assert_eq!(asc.output_sample_rate(), None);
+    assert_eq!(asc.output_channels(), None);
+}
+
+#[test]
+fn eld_configuration_mutations_are_checked_before_projection_or_writing() {
+    let surround = AudioSpecificConfig::parse(SURROUND).unwrap();
+    let down = AudioSpecificConfig::parse(&[0xf8, 0xe6, 0x40, 0x31, 0x60, 0]).unwrap();
+    for first in [&surround, &down] {
+        for second in [&surround, &down] {
+            let mut repeated = first.clone();
+            eld_mut(&mut repeated)
+                .eld_ext_data
+                .extend(eld(second).eld_ext_data.clone());
+            rejected_before_eld_write(&repeated);
+        }
+    }
+    let mut bad = surround.clone();
+    eld_mut(&mut bad).ld_sbr.as_mut().unwrap().ld_sbr_header[0].bs_stop_freq = 16;
+    rejected_before_eld_write(&bad);
+    let mut bad = surround.clone();
+    let EldExtData::Surround(config) = &mut eld_mut(&mut bad).eld_ext_data[0] else {
+        panic!()
+    };
+    config.bs_frame_length = LdSpatialConfig::MAX_TIME_SLOTS as u8;
+    rejected_before_eld_write(&bad);
+
+    let mut other = AudioSpecificConfig::parse(&[0xb9, 0x91, 0]).unwrap();
+    let mut eld = surround.clone();
+    std::mem::swap(&mut eld.specific_config, &mut other.specific_config);
+    for mismatch in [other, eld] {
+        assert_eq!(mismatch.output_channels(), None);
+        assert_eq!(mismatch.output_sample_rate(), None);
+        assert!(mismatch.to_bytes().is_err());
+    }
+}
+
 #[test]
 fn eld_frequency_preserves_the_wire_form_but_requires_a_clock() {
     use crate::mpeg4_configuration::audio_specific_config::sampling_frequency_index::KnownFrequencyIndex;
@@ -332,6 +377,18 @@ fn eld_frequency_preserves_the_wire_form_but_requires_a_clock() {
     zero[5..7].fill(0);
     invalid_field(&zero, "downscaled_sampling_frequency", 36, 24);
     rate(&mut asc, SamplingFrequency::explicit(0).unwrap());
+    rejected_before_eld_write(&asc);
+    let reserved = AudioSpecificConfig::parse(&[0x16, 0x90])
+        .unwrap()
+        .sampling_frequency;
+    for clock in [SamplingFrequency::explicit(0).unwrap(), reserved] {
+        let mut bad = AudioSpecificConfig::parse(SURROUND).unwrap();
+        let EldExtData::Surround(config) = &mut eld_mut(&mut bad).eld_ext_data[0] else {
+            panic!()
+        };
+        config.bs_sampling_frequency = clock;
+        rejected_before_eld_write(&bad);
+    }
     assert_eq!(asc.output_sample_rate(), None);
     assert!(asc.to_bytes().is_err());
     for index in [0xd0, 0xe0] {
@@ -347,6 +404,12 @@ fn eld_frequency_preserves_the_wire_form_but_requires_a_clock() {
             panic!()
         };
         rate(&mut asc, SamplingFrequency::Reserved(code));
+        rejected_before_eld_write(&asc);
+        let mut raw = SURROUND.to_vec();
+        // The four-bit spatial clock straddles the two octets at bit 55.
+        raw[6] |= 1;
+        raw[7] = (raw[7] & 0x1f) | (index << 1);
+        invalid_field(&raw, "bs_sampling_frequency_index", 55, 4);
         assert_eq!(asc.output_samples_per_frame(), None);
         assert!(asc.to_bytes().is_err());
     }
@@ -511,6 +574,7 @@ fn spatial_tree_payload_and_escaped_frequency_remain_bounded() {
     };
     assert_eq!(spatial.additional.other_byte, [1, 0x80]);
     spatial.additional.other_byte.clear();
+    rejected_before_eld_write(&asc);
     assert!(asc.to_bytes().is_err());
 }
 

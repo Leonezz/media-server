@@ -9,18 +9,42 @@ impl BitEncode for ELDSpecificConfig {
     type Error = AACCodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> AACCodecResult<()> {
+        self.validate()?;
+        self.write_validated(writer)
+    }
+}
+
+impl ELDSpecificConfig {
+    pub(in crate::mpeg4_configuration) fn validate(&self) -> AACCodecResult<()> {
+        if let Some(sbr) = &self.ld_sbr {
+            sbr.validate()?;
+        }
         let mut budget = ExtensionBudget::default();
         for record in &self.eld_ext_data {
             budget.check_kind(record.kind())?;
             budget.consume(record.kind(), record.byte_len())?;
+            match record {
+                EldExtData::Downscale(info) => {
+                    validate_frequency(info.downscaled_sampling_frequency)?
+                }
+                EldExtData::Surround(config) => config.validate()?,
+                EldExtData::Reserved { .. } | EldExtData::Saoc(_) => {}
+            }
         }
+        Ok(())
+    }
+
+    pub(in crate::mpeg4_configuration) fn write_validated<W: BitWrite + ?Sized>(
+        &self,
+        writer: &mut W,
+    ) -> AACCodecResult<()> {
         writer.write_bit(self.frame_length_flag);
         writer.write_bit(self.aac_section_data_resilience_flag);
         writer.write_bit(self.aac_scalefactor_data_resilience_flag);
         writer.write_bit(self.aac_spectral_data_resilience_flag);
         writer.write_bit(self.ld_sbr.is_some());
         if let Some(ld_sbr) = self.ld_sbr.as_ref() {
-            ld_sbr.encode_bits(writer)?;
+            ld_sbr.write_validated(writer)?;
         }
         for item in &self.eld_ext_data {
             item.write(writer)?;
@@ -65,25 +89,36 @@ impl BitEncode for LdSbr {
     type Error = AACCodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> AACCodecResult<()> {
+        self.validate()?;
+        self.write_validated(writer)
+    }
+}
+
+impl LdSbr {
+    fn validate(&self) -> AACCodecResult<()> {
+        for header in &self.ld_sbr_header {
+            header.validate()?;
+        }
+        Ok(())
+    }
+
+    fn write_validated<W: BitWrite + ?Sized>(&self, writer: &mut W) -> AACCodecResult<()> {
         writer.write_bit(self.ld_sbr_sampling_rate);
         writer.write_bit(self.ld_sbr_crc_flag);
         for header in &self.ld_sbr_header {
-            header.encode_bits(writer)?;
+            header.write_validated(writer)?;
         }
         Ok(())
     }
 }
 
-pub(super) fn write_frequency(
-    w: &mut (impl BitWrite + ?Sized),
-    frequency: SamplingFrequency,
-) -> AACCodecResult<()> {
+pub(super) fn validate_frequency(frequency: SamplingFrequency) -> AACCodecResult<()> {
     if frequency.clock_hz().is_none() {
         return Err(AACCodecError::InvalidSyntax(
             "invalid ELD sampling frequency",
         ));
     }
-    frequency.encode_bits(w)
+    Ok(())
 }
 
 impl DownscaleInfo {
@@ -99,7 +134,7 @@ impl DownscaleInfo {
     }
 
     fn write(&self, w: &mut (impl BitWrite + ?Sized)) -> AACCodecResult<()> {
-        write_frequency(w, self.downscaled_sampling_frequency)?;
+        self.downscaled_sampling_frequency.encode_bits(w)?;
         w.write_bits(4, 0)?;
         Ok(())
     }

@@ -169,11 +169,14 @@ impl AacCoreConfig {
         let profile = match &asc.specific_config {
             SpecificConfig::ELD(eld) => {
                 let sbr = if let Some(sbr) = &eld.ld_sbr {
+                    // Diagnose malformed headers at their owner before
+                    // deriving an output clock from the whole configuration.
+                    let elements = low_delay::sbr_elements(sbr, &routing, sample_rate)?;
                     Some(low_delay::Replication {
+                        elements,
                         output_rate: asc
                             .output_sample_rate()
                             .ok_or(AacCoreConfigError::SampleRate)?,
-                        elements: low_delay::sbr_elements(sbr, &routing, sample_rate)?,
                     })
                 } else {
                     None

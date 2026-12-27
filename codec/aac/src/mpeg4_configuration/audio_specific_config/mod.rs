@@ -216,11 +216,26 @@ impl AudioSpecificConfig {
         specific.saturating_add(ep)
     }
 
+    /// Project and write only the ELD grammar selected by this ASC.
+    fn checked_eld(&self) -> AACCodecResult<Option<&ELDSpecificConfig>> {
+        match (&self.specific_config, self.audio_object_type) {
+            (SpecificConfig::ELD(config), AudioObjectType::ERAACELD) => {
+                config.validate_layout(self.channel_configuration)?;
+                config.validate()?;
+                Ok(Some(config))
+            }
+            (SpecificConfig::ELD(_), _) | (_, AudioObjectType::ERAACELD) => {
+                Err(AACCodecError::InvalidSyntax("mismatched ELD configuration"))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Output clock signalled by the ASC, independent of decoder support.
     /// Implicit extensions cannot be inferred until the media is decoded.
     pub fn output_sample_rate(&self) -> Option<u32> {
         let core = self.sampling_frequency.clock_hz()?;
-        if let SpecificConfig::ELD(eld) = &self.specific_config {
+        if let Some(eld) = self.checked_eld().ok()? {
             if self.signals_outer_extension() {
                 return None;
             }
@@ -312,7 +327,7 @@ impl AudioSpecificConfig {
     /// Declared output channels after parametric stereo or low-delay MPEG Surround.
     pub fn output_channels(&self) -> Option<u8> {
         let core = self.core_channels()?;
-        if let SpecificConfig::ELD(eld) = &self.specific_config {
+        if let Some(eld) = self.checked_eld().ok()? {
             if self.signals_outer_extension() {
                 return None;
             }

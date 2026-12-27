@@ -173,7 +173,11 @@ pub(crate) fn layout(asc: &AudioSpecificConfig) -> Result<Layout<'_>, AacCoreCon
             if eld.eld_ext_data.len() != 1
                 || config.tree() != SpatialTree::Tree212
                 || config.time_slots() > LdSpatialConfig::MAX_TIME_SLOTS
-                || asc.output_channels().is_none()
+                || asc.core_channels() != Some(1)
+                || config.sample_rate().is_none()
+                // With an unavailable core clock the first element is
+                // still known. The indexed-rate check owns that error.
+                || asc.output_sample_rate().is_some_and(|rate| config.sample_rate() != Some(rate))
             {
                 return Err(AacCoreConfigError::LowDelaySurround);
             }

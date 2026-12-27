@@ -32,15 +32,7 @@ impl BitEncode for AudioSpecificConfig {
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         self.audio_object_type.check_specific_config()?;
-        match (&self.specific_config, self.audio_object_type) {
-            (SpecificConfig::ELD(config), AudioObjectType::ERAACELD) => {
-                config.validate_layout(self.channel_configuration)?;
-            }
-            (SpecificConfig::ELD(_), _) | (_, AudioObjectType::ERAACELD) => {
-                return Err(AACCodecError::InvalidSyntax("mismatched ELD configuration"));
-            }
-            _ => {}
-        }
+        let eld = self.checked_eld()?;
         if self.ep_config.is_some() != self.audio_object_type.has_ep_config() {
             return Err(AACCodecError::InvalidSyntax(
                 "epConfig presence does not match audioObjectType",
@@ -63,7 +55,11 @@ impl BitEncode for AudioSpecificConfig {
         if let Some(configuration) = self.extension_channel_configuration {
             writer.write_bits(4, configuration as u64)?;
         }
-        self.specific_config.encode_bits(writer)?;
+        if let Some(eld) = eld {
+            eld.write_validated(writer)?;
+        } else {
+            self.specific_config.encode_bits(writer)?;
+        }
         if let Some(ep_config) = self.ep_config.as_ref() {
             ep_config.write_validated(writer)?;
         }
