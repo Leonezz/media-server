@@ -5,6 +5,7 @@ use wire_codec::{
 
 use super::*;
 
+mod dovi_display;
 mod dovi_mapping;
 
 // Independently packed ST 2094-40. One window, two distribution entries,
@@ -59,6 +60,32 @@ fn continuous(tree: &SyntaxTree) {
             assert_eq!(node.span.effective_bits, bits);
         }
     }
+}
+
+fn processing(rpu: dovi::Rpu) -> dovi::Processing {
+    let dovi::Rpu::Vdr(vdr) = rpu else { panic!() };
+    let dovi::VdrData::Format18(processing) = vdr.header.data else {
+        panic!()
+    };
+    processing
+}
+
+fn dovi_pair(nal: &[u8], t35: &[u8]) -> (dovi::Processing, [SyntaxTree; 2]) {
+    let report = dovi::inspect_nalu(nal);
+    let value = dovi::decode_nalu(nal).unwrap();
+    assert_eq!(report.parsed.unwrap(), value);
+    let data = registered(&mut MsbBitReader::new(t35)).unwrap();
+    let ProviderData::Dolby(d) = data.provider.unwrap().data else {
+        panic!()
+    };
+    assert_eq!(d.dolby_vision.unwrap().rpu, value);
+    let trees = [report.tree, inspect(t35)];
+    for tree in &trees {
+        assert!(tree.coverage().root_ok && tree.diagnostics.is_empty());
+        assert_eq!(tree.coverage().opaque_ranges, 0);
+        continuous(tree);
+    }
+    (processing(value), trees)
 }
 
 #[test]
@@ -321,7 +348,7 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
             ]
         );
     }
-    assert!(!processing.vdr_dm_metadata_present_flag);
+    assert!(processing.display.is_none());
     let sequence = processing.sequence.as_ref().unwrap();
     assert_eq!(
         (

@@ -3,6 +3,7 @@
 //! Both envelopes feed the same bounded logical data and integrity checks.
 //! The fixed prefix and any outer framing bytes are not part of the CRC.
 
+pub mod display;
 pub mod mapping;
 mod sequence;
 
@@ -164,6 +165,20 @@ const TYPE_BITS: u32 = 6;
 const VDR_TYPE: u8 = 2;
 const TERMINATOR: u8 = 0x80;
 const TRAILER_BITS: u32 = u32::BITS + u8::BITS;
+
+// Fixed-size indexed fields used by the mapping and display payloads.
+fn indexed<T: Copy, const N: usize>(
+    mut read: impl FnMut(u32) -> WireCodecResult<T>,
+) -> WireCodecResult<[T; N]> {
+    const {
+        assert!(N > 0);
+    }
+    let mut values = [read(0)?; N];
+    for (i, value) in values.iter_mut().enumerate().skip(1) {
+        *value = read(i as u32)?;
+    }
+    Ok(values)
+}
 
 fn fixed(
     c: &mut impl BitCursor,

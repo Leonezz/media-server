@@ -291,12 +291,9 @@ fn piece<C: BitCursor>(c: &mut C, repr: Coefficients) -> WireCodecResult<Option<
             for j in 0..count {
                 order.push(
                     c.scope_indexed(f.order, j as u32, |c| -> WireCodecResult<_> {
-                        let mut term =
-                            |index| c.scope_indexed(RegressionOrder::F.mmr_coef, index, read);
-                        let mut mmr_coef = [term(0)?; MMR_TERMS];
-                        for (i, slot) in mmr_coef.iter_mut().enumerate().skip(1) {
-                            *slot = term(i as u32)?;
-                        }
+                        let mmr_coef = super::indexed(|index| {
+                            c.scope_indexed(RegressionOrder::F.mmr_coef, index, read)
+                        })?;
                         Ok(RegressionOrder { mmr_coef })
                     })?,
                 );
