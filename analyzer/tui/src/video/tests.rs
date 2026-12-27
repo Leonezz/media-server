@@ -231,6 +231,23 @@ fn collect(video: &mut Video, engine: &WorkspaceEngine) {
 }
 
 #[test]
+fn preview_reads_native_alpha_at_the_final_field_row_without_replay() {
+    let bytes = include_bytes!("../../../decode/tests/prores-alpha.mkv");
+    let engine = selected(
+        Inputs::from_bytes("alpha.mkv", bytes.as_slice().into(), None).unwrap(),
+        FrameId(1),
+    );
+    let picture = decode(&engine, analyzer_decode::playback());
+    let mut video = Video::default();
+    video
+        .locate(engine.active_tab(), Some(&picture), 14, 16)
+        .unwrap();
+    let text = draw(&mut video, &engine, Some(&picture), true, 74, 25);
+    assert!(text.contains("A 127 (8b)"), "{text}");
+    assert!(!video.busy());
+}
+
+#[test]
 fn prores_alpha_rows_link_to_the_difference_and_run_length() {
     let bytes = include_bytes!("../../../decode/tests/prores-alpha.mkv");
     let engine = selected(
@@ -241,6 +258,8 @@ fn prores_alpha_rows_link_to_the_difference_and_run_length() {
     let picture = decode(&engine, analyzer_decode::playback());
     let mut video = Video::default();
     video.locate(tab, Some(&picture), 0, 1).unwrap();
+    let text = draw(&mut video, &engine, Some(&picture), true, 74, 25);
+    assert!(text.contains("A 32797 (16b)"), "{text}");
     video.key(KeyCode::Char('r'), tab, Some(&picture), false);
     collect(&mut video, &engine);
     let text = draw(&mut video, &engine, Some(&picture), true, 74, 25);

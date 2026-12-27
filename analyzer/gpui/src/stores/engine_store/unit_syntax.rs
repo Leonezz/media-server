@@ -366,6 +366,32 @@ mod tests {
     }
 
     #[test]
+    fn a_single_sample_run_reveals_just_the_one_bit_flag() {
+        use analyzer_playback::VideoDecoder;
+        let mut bytes = include_bytes!("../../../../decode/tests/prores-alpha.mkv").to_vec();
+        // Same six-byte partition, now one initial sample and 255 repeats
+        // of the following value. The first run has no length field.
+        bytes[120..126].copy_from_slice(&[0xc0, 0x10, 0xc1, 0x40, 0x3f, 0x80]);
+        let session = Inputs::from_bytes("single.mkv", bytes.into(), None).unwrap();
+        let id = FrameId(0);
+        let state = crate::playback().video().decode_frame(&session, id);
+        let frame = state.frame().unwrap();
+        let run =
+            analyzer_runtime::dependencies::probe_alpha(&session, id, frame, (0, 0), || false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(run.run, 0..1);
+        assert_eq!(run.run_origin.bits, 433..434);
+        let mut store =
+            EngineStore::new(vec![("alpha".into(), None, PreparedSession::new(session))]);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(id)));
+        let path = reveal_origin(&mut store, run.run_origin);
+        assert!(path.ends_with("entry[0].single"), "{path}");
+    }
+
+    #[test]
     fn a_unit_relative_bit_can_open_a_late_page_from_another_record() {
         let mut store = open(LARGE);
         let session = &store.active_tab().session;

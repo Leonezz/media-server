@@ -35,20 +35,16 @@ impl Selection<'_> {
         &self,
         session: &AnalysisSession,
         part: codec_prores::Component,
-    ) -> Result<Bytes, PredictionError> {
+    ) -> Result<Bytes, VideoIssue> {
         let part = part.range();
         if part.end > self.unit.byte_range.len() {
-            return Err("ProRes partition outside the record".into());
+            return Err(VideoIssue::Invalid("ProRes partition outside the record"));
         }
         let base = self.unit.byte_range.start;
         session
             .source
             .slice_bytes(base + part.start..base + part.end)
-            .map_err(|e| {
-                VideoIssue::from(e)
-                    .at(self.unit.frame_id, "prores.replay")
-                    .into()
-            })
+            .map_err(VideoIssue::from)
     }
 }
 
@@ -113,10 +109,9 @@ pub(super) fn alpha(
     let selection = select(session, id, expected, point)?;
     let at = selection.at;
     let part = at.slice.alpha.ok_or("No ProRes alpha partition")?;
-    let bytes = selection.read(session, part)?;
-    let trace = at
-        .alpha(bytes)
-        .map_err(|e| VideoIssue::from(e).at(id, "prores.alpha"))?;
+    let fail = |issue: VideoIssue| issue.at(id, "prores.alpha");
+    let bytes = selection.read(session, part).map_err(fail)?;
+    let trace = at.alpha(bytes).map_err(|e| fail(e.into()))?;
     if cancelled() {
         return Err(PredictionError::Cancelled);
     }
@@ -175,7 +170,9 @@ pub(super) fn replay(
         Component::Cb => ColorPlane::Cb,
         Component::Cr => ColorPlane::Cr,
     };
-    let bytes = selection.read(session, plane.partition(at.slice))?;
+    let bytes = selection
+        .read(session, plane.partition(at.slice))
+        .map_err(fail)?;
     let trace = at.block(plane, bytes).map_err(|e| fail(e.into()))?;
     if cancelled() {
         return Err(fail(VideoIssue::Cancelled).into());

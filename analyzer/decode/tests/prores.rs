@@ -371,6 +371,35 @@ fn alpha_replay_targets_numeric_leaves_in_both_record_shapes() {
 }
 
 #[test]
+fn partition_read_errors_keep_the_requested_stage_and_source() {
+    use analyzer_playback::PredictionError;
+
+    let bytes = Bytes::from_static(include_bytes!("prores-alpha.mkv"));
+    let mut session = Inputs::from_bytes("alpha.mkv", bytes, None).unwrap();
+    let id = FrameId(0);
+    let state = analyzer_decode::playback()
+        .video()
+        .decode_frame(&session, id);
+    let frame = state.frame().unwrap();
+    let probe = frame.blocks.as_ref().unwrap().regions().unwrap();
+    // Preserve the index and snapshot but make the backing bytes unavailable.
+    session.source = analyzer_core::ByteSource::from_bytes("alpha.mkv", Bytes::new());
+    let alpha = probe.alpha_replay().unwrap()(&session, id, frame, (0, 1), &mut || false);
+    let colour =
+        probe.sample_replay().unwrap()(&session, id, frame, (0, 1), Component::Y, &mut || false);
+    for (error, stage) in [
+        (alpha.unwrap_err(), "prores.alpha"),
+        (colour.unwrap_err(), "prores.replay"),
+    ] {
+        let PredictionError::Replay(error) = error else {
+            panic!("expected a source read error, got {error}");
+        };
+        assert_eq!(error.stage(), stage);
+        assert!(std::error::Error::source(&error).is_some());
+    }
+}
+
+#[test]
 fn alpha_focus_uses_the_stored_depth_and_exposes_lossless_runs() {
     use wire_codec::{InspectFocus, SyntaxValue};
     let mut bytes = FLAT[..38].to_vec();
