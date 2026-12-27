@@ -107,7 +107,9 @@ impl Lists {
                 return None;
             }
             projected_units = Some(units);
-        } else {
+        } else if !record.description.is_some_and(|d| d.inspection_only) {
+            // A rejected sample can still expose an intact parameter NAL for
+            // inspection. Only the interpreter knows whether it committed.
             for unit in record.children() {
                 if parameters::is_parameter_unit(&unit.kind) {
                     self.parameters.entry(frame.track_id).or_default().observe(

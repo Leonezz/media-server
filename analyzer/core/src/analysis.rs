@@ -39,6 +39,9 @@ pub struct SampleDescription {
     pub has_configuration: bool,
     pub in_band: bool,
     pub supported: bool,
+    /// The selected description may be supported even when the interpreter
+    /// rejected this sample. Its readable syntax cannot update codec state.
+    pub inspection_only: bool,
 }
 
 /// One complete unit supplied in decoding order by the record reader.

@@ -531,6 +531,189 @@ fn single_video_file(entry: SampleEntry, samples: &[&[u8]]) -> analyzer_inputs::
     video_file(entry, samples, |_| {})
 }
 
+#[test]
+fn rejected_avc3_samples_keep_syntax_without_installing_their_sps() {
+    use analyzer_inputs::{DecoderParameters, ParameterKind, SampleFraming};
+    use codec_common::video::VideoConfig;
+
+    // Reference resolution needs a complete slice header and its matching sets.
+    let units = wire_codec::nalu::split_annexb_nalus(Bytes::from_static(include_bytes!(
+        "../../decode/tests/avc_cavlc.h264"
+    )));
+    let [sps, pps, idr_nal, ..] = units.as_slice() else {
+        panic!("expected SPS, PPS and IDR")
+    };
+    let mut sps = Sps::try_from(&NalUnit::decode_exact(sps.clone()).unwrap()).unwrap();
+    let pps = NalUnit::decode_exact(pps.clone()).unwrap();
+    let mut pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+    let entry = SampleEntry::Avc {
+        kind: AvcSampleEntryKind::Avc3,
+        visual: VisualSampleEntryHeader::new(64, 64),
+        avcc: AvcDecoderConfigurationRecord::try_from((&sps, &pps))
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap(),
+        pasp: None,
+        btrt: None,
+        visual_ext: Default::default(),
+    };
+    let original_level = sps.level_idc;
+    sps.level_idc += 1;
+    let replacement = sps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+    pps.pic_init_qp_minus26 += 1;
+    let update = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+    let prefixed = |nal: &[u8]| [(nal.len() as u32).to_be_bytes().as_slice(), nal].concat();
+    let idr = prefixed(idr_nal);
+    let next = [prefixed(&update), idr.clone()].concat();
+    // One truncated length and one fully delimited but invalid PPS. Neither
+    // sample commits the complete SPS that precedes the error.
+    for (tail, truncated) in [(vec![0, 0], true), (prefixed(&[0x68]), false)] {
+        let rejected = [prefixed(&replacement), tail].concat();
+        let session = single_video_file(entry.clone(), &[&idr, &rejected, &next]);
+        let samples: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| {
+                session
+                    .mp4_record(f.id)
+                    .is_some_and(|r| r.clock().is_some())
+            })
+            .collect();
+        let [first, failed, restored] = samples.as_slice() else {
+            panic!("expected three samples")
+        };
+        assert!(failed.is_corrupted);
+        assert_eq!(session.sample_nalu_length_size(failed.id), Some(4));
+        let syntax = session.sub_unit(failed.sub_units[0]).unwrap();
+        assert_eq!(
+            session.source.slice(syntax.byte_range.clone()).unwrap(),
+            replacement.as_ref()
+        );
+        assert_eq!(
+            session.framing().unwrap().failures(failed.id).is_some(),
+            truncated
+        );
+        assert!(session.parameter_declarations(failed.id).is_none());
+        let slice = |id| {
+            session
+                .picture_references(id)
+                .unwrap_or_else(|| panic!("frame {id:?}: {:?}", session.reference_error(id)))
+                .slices[0]
+                .sub_unit_id
+        };
+        let previous = session
+            .parameter_activation(slice(first.id))
+            .unwrap()
+            .sps
+            .unwrap();
+        let current = session.parameter_activation(slice(restored.id)).unwrap();
+        assert_eq!(current.sps, Some(previous));
+        assert_eq!(current.pps.unwrap().frame, restored.id);
+        assert!(
+            session
+                .parameter_users(previous)
+                .unwrap()
+                .iter()
+                .any(|&id| id == slice(restored.id))
+        );
+        let media_core::MediaFrame::VideoConfig { config, .. } =
+            session.mp4_config(restored.id).unwrap()
+        else {
+            panic!("expected video configuration")
+        };
+        let VideoConfig::H264(avc) = config.as_ref() else {
+            unreachable!()
+        };
+        let active = &avc
+            .avc_decoder_configuration_record
+            .as_ref()
+            .unwrap()
+            .sequence_parameter_sets[0]
+            .parameter_set;
+        let (_, indexed) = session
+            .avc_decoder_parameters(restored.id)
+            .unwrap()
+            .parse_slice(idr_nal)
+            .unwrap();
+        assert_eq!(active.level_idc, original_level);
+        assert_eq!(indexed.level_idc, active.level_idc);
+    }
+
+    // The same SPS in an accepted parameter-only sample must still install.
+    let session = single_video_file(entry, &[&idr, &prefixed(&replacement), &idr]);
+    let update = session
+        .frames
+        .iter()
+        .filter(|f| session.mp4_record(f.id).unwrap().clock().is_some())
+        .nth(1)
+        .unwrap();
+    assert!(
+        session
+            .parameter_declarations(update.id)
+            .unwrap()
+            .iter()
+            .any(|d| d.kind == ParameterKind::Sps)
+    );
+}
+
+#[test]
+fn rejected_hev1_sps_is_inspectable_and_only_the_retry_installs_it() {
+    use analyzer_inputs::{DecoderParameters, Inputs, ParameterKind, SampleFraming};
+    use codec_hevc::params::{HevcSps, HevcSpsId};
+    use mp4_formats::boxes::HevcSampleEntryKind;
+
+    let source = Inputs::from_bytes(
+        "hevc.mp4",
+        Bytes::from_static(include_bytes!("../../decode/tests/nclx-hevc.mp4")),
+        None,
+    )
+    .unwrap();
+    let hvcc = source
+        .source
+        .slice_bytes(source.frames[0].payload_range.clone())
+        .unwrap();
+    let entry = SampleEntry::Hevc {
+        kind: HevcSampleEntryKind::Hev1,
+        visual: VisualSampleEntryHeader::new(64, 64),
+        hvcc,
+        pasp: None,
+        btrt: None,
+        visual_ext: Default::default(),
+    };
+    let side = NonZeroU32::new(64).unwrap();
+    let sps = HevcSps {
+        sps_id: HevcSpsId::try_new(1).unwrap(),
+        ..HevcSps::minimal_main(side, side, Default::default())
+    }
+    .to_nalu()
+    .encode_to_bytes()
+    .unwrap();
+    assert_eq!(source.sample_nalu_length_size(source.frames[1].id), Some(4));
+    let valid = [(sps.len() as u32).to_be_bytes().as_slice(), &sps].concat();
+    let failed = [valid.as_slice(), &[0, 0]].concat();
+    let session = single_video_file(entry, &[&failed, &valid]);
+    let mut samples = session
+        .frames
+        .iter()
+        .filter(|f| session.mp4_record(f.id).unwrap().clock().is_some());
+    let failed = samples.next().unwrap();
+    let retry = samples.next().unwrap();
+    assert!(failed.is_corrupted);
+    assert!(session.framing().unwrap().failures(failed.id).is_some());
+    let syntax = session.sub_unit(failed.sub_units[0]).unwrap();
+    assert_eq!(
+        session.source.slice(syntax.byte_range.clone()).unwrap(),
+        sps.as_ref()
+    );
+    assert!(session.parameter_declarations(failed.id).is_none());
+    assert!(!retry.is_corrupted);
+    let declarations = session.parameter_declarations(retry.id).unwrap();
+    assert_eq!(declarations.len(), 1);
+    assert_eq!(declarations[0].kind, ParameterKind::Sps);
+    assert_eq!(declarations[0].id, 1);
+    assert_eq!(declarations[0].unit, Some(retry.sub_units[0]));
+}
+
 fn video_file(
     entry: SampleEntry,
     samples: &[&[u8]],

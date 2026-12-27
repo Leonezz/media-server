@@ -54,6 +54,9 @@ pub struct Mp4Record {
     pub edited_ns: Option<(i128, i128)>,
     /// Delivery evidence is optional and can arrive after the raw record.
     pub delivered: bool,
+    /// The sample interpreter rejected the candidate. Any remaining sub-units
+    /// describe the original input only, irrespective of delivery.
+    pub(crate) inspection_only: bool,
     pub status: Mp4DescriptionStatus,
     /// HLS clock shared by all renditions in the same discontinuity sequence.
     pub discontinuity_sequence: Option<u64>,
@@ -79,6 +82,7 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
             generation: m.source.generation,
             has_configuration: m.config.is_some(),
             supported: m.status == Mp4DescriptionStatus::Supported,
+            inspection_only: m.inspection_only,
             in_band: matches!(m.source.payload, SamplePayload::InBand),
         }),
         sample: m.clock().is_some(),
@@ -743,6 +747,7 @@ impl Mp4Indexer {
             sync: None,
             edited_ns: None,
             delivered: false,
+            inspection_only: false,
             status: Mp4DescriptionStatus::Supported,
             discontinuity_sequence,
             dts_ns,

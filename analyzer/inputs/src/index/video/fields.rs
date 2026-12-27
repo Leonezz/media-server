@@ -360,6 +360,7 @@ mod tests {
                 index: 1,
                 generation: 4,
                 supported: true,
+                inspection_only: false,
                 has_configuration: true,
                 in_band: false,
             }),

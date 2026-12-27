@@ -1109,6 +1109,7 @@ impl Mp4Stream {
             status,
             edited_ns: Some(edit),
             delivered: false,
+            inspection_only: failure.is_some(),
             discontinuity_sequence: self.epoch,
             source: SampleSource {
                 track_id,
