@@ -184,7 +184,7 @@ fn variable_subgroup_header_is_preserved_without_its_first_object() {
         drv.pending_uni_opens.push_back(PendingUniOpen {
             context: OutboundUniContext::Subgroup {
                 key,
-                track_kind: MoqStandardTrackKind::Video,
+                source: crate::moqt_engine::SubgroupSource::Media(MoqStandardTrackKind::Video),
                 priority: 1,
             },
             initial_bytes: Bytes::from([hdr.as_ref(), &[0xaa; 4096]].concat()),

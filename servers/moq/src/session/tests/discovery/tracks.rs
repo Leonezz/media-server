@@ -1120,7 +1120,8 @@ async fn each_video_alias_has_its_own_group_window_with_a_session_wide_child_lim
                 context:
                     OutboundUniContext::Subgroup {
                         key,
-                        track_kind: MoqStandardTrackKind::Video,
+                        source:
+                            moq_proto::moqt_engine::SubgroupSource::Media(MoqStandardTrackKind::Video),
                         ..
                     },
                 ..
@@ -1129,7 +1130,8 @@ async fn each_video_alias_has_its_own_group_window_with_a_session_wide_child_lim
                 context:
                     OutboundUniContext::Subgroup {
                         key,
-                        track_kind: MoqStandardTrackKind::Catalog,
+                        source:
+                            moq_proto::moqt_engine::SubgroupSource::Media(MoqStandardTrackKind::Catalog),
                         ..
                     },
                 fin: true,

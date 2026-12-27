@@ -4,7 +4,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use moq_adapter::egress::MoqStandardTrackKind;
 use moq_formats::{
     errors::MoqFormatError,
     loc::LocProperty,
@@ -39,6 +38,8 @@ mod debug;
 mod discovery;
 pub use discovery::DiscoveryEvent;
 mod fetch;
+mod forwarding;
+pub use forwarding::{ForwardedObject, ObjectDelivery, ObjectEvent, ObjectMode, SubgroupSource};
 mod local_requests;
 mod peer_requests;
 mod subscriptions;
@@ -73,7 +74,7 @@ pub enum OutboundUniContext {
     Control,
     Subgroup {
         key: OutboundSubgroupKey,
-        track_kind: MoqStandardTrackKind,
+        source: SubgroupSource,
         priority: i32,
     },
     Fetch {
@@ -229,6 +230,11 @@ pub enum MoqtSessionEvent {
         subgroup: Option<(FullTrackName, TrackAlias, GroupId, RequestId)>,
         code: StreamResetErrorCode,
     },
+    /// An object or boundary for an endpoint operating on opaque MOQT tracks.
+    Object {
+        request_id: RequestId,
+        event: ObjectEvent,
+    },
     InboundObject {
         request_id: RequestId,
         track: FullTrackName,
@@ -304,6 +310,8 @@ struct InboundUniState {
     local_request_end: RequestId,
     buf: BytesMut,
     header: Option<UniStreamHeader>,
+    /// First byte of the current record. A partial record can span many reads.
+    record_start: Option<Instant>,
     previous_object: Option<ObjectId>,
     resolved_subgroup: Option<SubgroupId>,
     subgroup_ended: bool,
@@ -313,7 +321,7 @@ struct InboundUniState {
 
 #[derive(Debug)]
 struct ActiveOutboundSubgroup {
-    track_kind: MoqStandardTrackKind,
+    source: SubgroupSource,
     stream_id: Option<StreamId>,
     pending_buf: BytesMut,
     pending_fin: bool,
@@ -334,6 +342,8 @@ pub struct MoqtEngineConfig {
     /// Maximum inbound token cache in bytes. Zero disables alias registration.
     pub max_auth_token_cache_size: u64,
     pub max_pending_video_groups: NonZeroUsize,
+    /// Media endpoints interpret LOC. Relays forward the original MOQT property body.
+    pub object_mode: ObjectMode,
     pub server_implementation: String,
 }
 
@@ -343,6 +353,7 @@ impl Default for MoqtEngineConfig {
             setup_timeout: Duration::from_secs(5),
             max_auth_token_cache_size: 0,
             max_pending_video_groups: DEFAULT_PENDING_VIDEO_GROUPS,
+            object_mode: ObjectMode::Media,
             server_implementation: format!("yams/{}", env!("CARGO_PKG_VERSION")),
         }
     }

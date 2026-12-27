@@ -11,7 +11,11 @@ fn subgroup(actions: &[Action], kind: MoqStandardTrackKind) -> &OutboundUniConte
         .iter()
         .find_map(|action| match action {
             Action::OpenUniDataStream {
-                context: context @ OutboundUniContext::Subgroup { track_kind, .. },
+                context:
+                    context @ OutboundUniContext::Subgroup {
+                        source: moq_proto::moqt_engine::SubgroupSource::Media(track_kind),
+                        ..
+                    },
                 ..
             } if *track_kind == kind => Some(context),
             _ => None,

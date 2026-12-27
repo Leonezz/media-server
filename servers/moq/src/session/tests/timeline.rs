@@ -41,21 +41,25 @@ impl Service {
 }
 
 pub(super) fn live_object(actions: &[Action]) -> (Location, SubgroupObjectRecord) {
-    let bytes = actions
-        .iter()
-        .find_map(|action| match action {
-            Action::OpenUniDataStream {
-                context:
-                    OutboundUniContext::Subgroup {
-                        track_kind: MoqStandardTrackKind::Video,
-                        ..
-                    },
-                initial_bytes,
-                ..
-            } => Some(initial_bytes),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("missing live video {actions:?}"));
+    let bytes =
+        actions
+            .iter()
+            .find_map(|action| match action {
+                Action::OpenUniDataStream {
+                    context:
+                        OutboundUniContext::Subgroup {
+                            source:
+                                moq_proto::moqt_engine::SubgroupSource::Media(
+                                    MoqStandardTrackKind::Video,
+                                ),
+                            ..
+                        },
+                    initial_bytes,
+                    ..
+                } => Some(initial_bytes),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing live video {actions:?}"));
     let mut buf = BytesMut::from(bytes.as_ref());
     let Some(UniStreamHeader::Subgroup(header)) = UniStreamHeader::try_decode(&mut buf).unwrap()
     else {
@@ -90,7 +94,9 @@ async fn next_video(session: &mut Session) -> (Location, SubgroupObjectRecord) {
                     a,
                     Action::OpenUniDataStream {
                         context: OutboundUniContext::Subgroup {
-                            track_kind: MoqStandardTrackKind::Video,
+                            source: moq_proto::moqt_engine::SubgroupSource::Media(
+                                MoqStandardTrackKind::Video
+                            ),
                             ..
                         },
                         ..

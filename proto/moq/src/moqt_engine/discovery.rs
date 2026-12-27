@@ -240,7 +240,7 @@ impl Discovery {
         name: &TrackNamespace,
     ) -> Option<TrackNamespace> {
         let peer = self.peer.get(&id)?;
-        if !peer.matches(interest, name) || name.is_session() {
+        if !peer.matches(interest, name) || name.is_unavailable_to_application() {
             return None;
         }
         TrackNamespace::new(name.0.clone()).ok()?;
@@ -501,7 +501,7 @@ impl MoqtSessionEngine {
                     .find_map(|queued| queued.change.prefix.as_ref())
             })
             .unwrap_or(&peer.prefix);
-        let reserved = prefix.is_session();
+        let reserved = prefix.is_unavailable_to_application();
         let result = self.receive_update_tokens(TokenScope::Play(prefix.clone()), &mut update);
         if self.closed {
             return;
@@ -693,7 +693,7 @@ impl MoqtSessionEngine {
             return Ok(());
         };
         if let Some(id) = publish_parent(request)
-            && (request.track.namespace.is_session()
+            && (request.track.namespace.is_unavailable_to_application()
                 || !self
                     .discovery
                     .peer

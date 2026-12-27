@@ -476,7 +476,8 @@ async fn second_track_and_fetch_dispatch_queued_video_and_finish_groups() {
             if let Action::OpenUniDataStream { context, .. } = action
                 && let OutboundUniContext::Subgroup {
                     key,
-                    track_kind: MoqStandardTrackKind::Video,
+                    source:
+                        moq_proto::moqt_engine::SubgroupSource::Media(MoqStandardTrackKind::Video),
                     ..
                 } = &context
             {

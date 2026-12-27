@@ -3,14 +3,19 @@
 //! already identifies its unique request and never uses this dispatch path.
 use moq_formats::{
     loc::LocProperty,
-    primitives::{FullTrackName, GroupId, Location, RequestId, SubgroupId, TrackAlias},
+    primitives::{
+        FullTrackName, GroupId, Location, PublisherPriority, RequestId, SubgroupId, TrackAlias,
+    },
     transport::data_streams::ObjectStatus,
 };
 use moq_quinn_proto::StreamId;
+use std::time::Instant;
 use tokio_util::bytes::Bytes;
 
 use super::MoqtSessionEngine;
-use crate::moqt_engine::{InboundTrack, MoqtSessionEvent};
+use crate::moqt_engine::{
+    ForwardedObject, InboundTrack, MoqtSessionEvent, ObjectDelivery, ObjectEvent, ObjectMode,
+};
 
 /// Freeze membership when the subgroup header resolves. A subsequent OK
 /// must not move an existing stream to a newly established subscription.
@@ -58,7 +63,9 @@ impl SubgroupRecipients {
 pub(in crate::moqt_engine) struct LiveObject {
     pub alias: TrackAlias,
     pub location: Location,
-    pub subgroup: Option<SubgroupId>,
+    pub delivery: ObjectDelivery,
+    pub priority: Option<PublisherPriority>,
+    pub received_at: Instant,
     pub status: ObjectStatus,
     pub properties: Vec<LocProperty>,
     pub raw_properties: Bytes,
@@ -172,18 +179,41 @@ impl MoqtSessionEngine {
             } else {
                 std::mem::take(&mut object.properties)
             };
+            if self.cfg.object_mode == ObjectMode::Opaque {
+                let publisher_priority = object
+                    .priority
+                    .unwrap_or(self.subscriptions[&request_id].default_priority);
+                self.pending_events.push(MoqtSessionEvent::Object {
+                    request_id,
+                    event: ObjectEvent::Live {
+                        object: ForwardedObject {
+                            location: object.location,
+                            delivery: object.delivery,
+                            publisher_priority,
+                            status: object.status,
+                            raw_properties: object.raw_properties.clone(),
+                            payload: object.payload.clone(),
+                        },
+                        received_at: object.received_at,
+                    },
+                });
+                continue;
+            }
             self.pending_events.push(MoqtSessionEvent::InboundObject {
                 request_id,
                 track: binding.track.clone(),
                 track_alias: object.alias,
                 group_id: object.location.group,
-                subgroup_id: object.subgroup.unwrap_or(SubgroupId(0)),
+                subgroup_id: match object.delivery {
+                    ObjectDelivery::Subgroup { id, .. } => id,
+                    ObjectDelivery::Datagram { .. } => SubgroupId(0),
+                },
                 object_id: object.location.object,
                 status: object.status,
                 properties,
                 raw_properties: object.raw_properties.clone(),
                 payload: object.payload.clone(),
-                from_datagram: object.subgroup.is_none(),
+                from_datagram: matches!(object.delivery, ObjectDelivery::Datagram { .. }),
             });
         }
         if unique

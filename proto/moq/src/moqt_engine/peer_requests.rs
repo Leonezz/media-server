@@ -19,7 +19,7 @@ use moq_formats::{
     },
 };
 use moq_quinn_proto::StreamId;
-use tokio_util::bytes::BytesMut;
+use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireEncode;
 
 use super::{
@@ -85,7 +85,7 @@ enum PeerStage {
     Done,
 }
 
-fn namespace(msg: &RequestStreamMessage) -> Option<&TrackNamespace> {
+pub(super) fn namespace(msg: &RequestStreamMessage) -> Option<&TrackNamespace> {
     match msg {
         RequestStreamMessage::Subscribe(m) => Some(&m.track.namespace),
         RequestStreamMessage::Publish(m) => Some(&m.track.namespace),
@@ -131,7 +131,22 @@ impl MoqtSessionEngine {
                 return false;
             }
         };
-        self.record_tx_trace(stream_id, msg.message_name(), &bytes);
+        self.write_encoded_response(stream_id, msg.message_name(), bytes, fin)
+    }
+
+    /// Used for both locally constructed responses and transactional replies
+    /// that must be encoded in full before a separate data stream is committed.
+    pub(super) fn write_encoded_response(
+        &mut self,
+        stream_id: StreamId,
+        msg_kind: &'static str,
+        bytes: Bytes,
+        fin: bool,
+    ) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.record_tx_trace(stream_id, msg_kind, &bytes);
         self.pending_actions.push(MoqtTransportAction::WriteStream {
             stream_id,
             bytes,
@@ -514,11 +529,11 @@ impl MoqtSessionEngine {
         if !self.control.accepting() {
             return self.reject_request(id, RequestErrorCode::GoingAway, "session draining");
         }
-        if namespace(&msg).is_some_and(TrackNamespace::is_session) {
+        if namespace(&msg).is_some_and(TrackNamespace::is_unavailable_to_application) {
             return self.reject_request(
                 id,
                 RequestErrorCode::DoesNotExist,
-                "unknown session resource",
+                "unavailable namespace",
             );
         }
         if let Err(code) = msg.validate_filter_ranges(0) {

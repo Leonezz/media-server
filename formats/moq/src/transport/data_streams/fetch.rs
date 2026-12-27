@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    ObjectLayout, bounded_length, checked_object_len, partial_header, peek_object_len, read_flags,
-    read_properties, take_object,
+    ObjectLayout, ObjectPropertyMode, PropertyEncoding, bounded_length, checked_object_len,
+    partial_header, peek_object_len, read_flags, read_properties, take_object,
 };
 
 /// End-of-range indicators in Table 8. Each includes its decoded endpoint.
@@ -110,7 +110,10 @@ impl fmt::Debug for FetchObjectRecord {
 
 /// An end-of-range indicator advances the position, but not these fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ObjectFields {
+struct ObjectHistory {
+    // A descending FETCH may continue into earlier groups after End of
+    // Track, but cannot declare a lower group to be the end of the track.
+    first_group: GroupId,
     subgroup_id: Option<SubgroupId>,
     publisher_priority: PublisherPriority,
 }
@@ -143,7 +146,7 @@ impl Previous {
 pub struct FetchStreamState {
     order: GroupOrder,
     previous: Previous,
-    last_object: Option<ObjectFields>,
+    last_object: Option<ObjectHistory>,
 }
 
 impl FetchStreamState {
@@ -168,6 +171,23 @@ impl FetchStreamState {
         &mut self,
         buf: &mut BytesMut,
     ) -> MoqFormatResult<Option<(FetchObjectRecord, Bytes)>> {
+        self.try_decode_mode(buf, ObjectPropertyMode::Loc)
+    }
+
+    /// Consume a complete relay entry and retain its raw properties body.
+    /// Incomplete or invalid input leaves the buffer and history unchanged.
+    pub fn try_decode_opaque(
+        &mut self,
+        buf: &mut BytesMut,
+    ) -> MoqFormatResult<Option<(FetchObjectRecord, Bytes)>> {
+        self.try_decode_mode(buf, ObjectPropertyMode::Opaque)
+    }
+
+    fn try_decode_mode(
+        &mut self,
+        buf: &mut BytesMut,
+        mode: ObjectPropertyMode,
+    ) -> MoqFormatResult<Option<(FetchObjectRecord, Bytes)>> {
         let mut peek = ByteReader::from_slice(buf);
         let Some(header) = partial_header(self.read_header(&mut peek))? else {
             return Ok(None);
@@ -184,7 +204,7 @@ impl FetchStreamState {
                 let Some(record) = take_object(buf, len, |reader| {
                     let start = reader.remaining();
                     reader.advance(header_len)?;
-                    object.read_body(reader, start)
+                    object.read_body(reader, start, mode)
                 })?
                 else {
                     return Ok(None);
@@ -202,65 +222,129 @@ impl FetchStreamState {
         record: &FetchObjectRecord,
         writer: &mut ByteWriter<'_>,
     ) -> MoqFormatResult<()> {
-        self.check_transition(matches!(
-            record,
-            FetchObjectRecord::EndOfGroup | FetchObjectRecord::EndOfTrack
-        ))?;
-        writer.transaction(|writer| {
-            match record {
-                FetchObjectRecord::Object {
-                    group_id,
-                    subgroup_id,
-                    object_id,
-                    publisher_priority,
-                    properties,
-                    payload,
-                } => {
-                    let location = Location {
-                        group: *group_id,
-                        object: *object_id,
-                    };
-                    let (group_id_delta, object_id_delta) = self.object_deltas(location)?;
-                    let previous = self.last_object;
-                    let subgroup_id =
-                        Subgroup::select(*subgroup_id, previous.and_then(|p| p.subgroup_id));
-                    let publisher_priority = (previous.map(|p| p.publisher_priority)
-                        != Some(*publisher_priority))
-                    .then_some(*publisher_priority);
-                    ObjectWire {
-                        group_id_delta,
-                        subgroup_id,
-                        object_id_delta,
-                        publisher_priority,
-                        properties,
-                        payload,
-                    }
-                    .write(writer)?;
-                }
-                FetchObjectRecord::EndOfRange { kind, end } => {
-                    let (group, object) = self.range_deltas(*end)?;
-                    writer.write_vi64((*kind).into());
-                    writer.write_vi64(group);
-                    writer.write_vi64(object);
-                }
-                FetchObjectRecord::EndOfGroup => writer.write_vi64(END_OF_GROUP),
-                FetchObjectRecord::EndOfTrack => writer.write_vi64(END_OF_TRACK),
-            }
-            Ok::<_, MoqFormatError>(())
-        })?;
+        self.write(record, writer, None)
+    }
+
+    /// Write one entry preserving the validated properties body verbatim.
+    /// Indicators require an empty body. A nonempty object properties list
+    /// must match the raw KVPs in order.
+    pub fn encode_opaque(
+        &mut self,
+        record: &FetchObjectRecord,
+        writer: &mut ByteWriter<'_>,
+        raw_properties: &Bytes,
+    ) -> MoqFormatResult<()> {
+        self.write(record, writer, Some(raw_properties))
+    }
+
+    /// Validate the next relay record and advance the same compression history
+    /// as an encode, without assembling or copying its wire payload.
+    pub fn validate_opaque(
+        &mut self,
+        record: &FetchObjectRecord,
+        raw_properties: &Bytes,
+    ) -> MoqFormatResult<()> {
+        self.prepare(record, Some(raw_properties))?;
         self.commit(record);
         Ok(())
     }
 
-    fn check_transition(&self, end_marker: bool) -> MoqFormatResult<()> {
+    fn write(
+        &mut self,
+        record: &FetchObjectRecord,
+        writer: &mut ByteWriter<'_>,
+        raw_properties: Option<&Bytes>,
+    ) -> MoqFormatResult<()> {
+        let wire = self.prepare(record, raw_properties)?;
+        writer.transaction(|writer| wire.write(writer))?;
+        self.commit(record);
+        Ok(())
+    }
+
+    fn prepare<'a>(
+        &self,
+        record: &'a FetchObjectRecord,
+        raw_properties: Option<&'a Bytes>,
+    ) -> MoqFormatResult<PreparedEntry<'a>> {
+        if raw_properties.is_some_and(|raw| !raw.is_empty())
+            && !matches!(record, FetchObjectRecord::Object { .. })
+        {
+            return Err(MoqFormatError::MalformedObject(
+                "FETCH indicator with properties",
+            ));
+        }
+        self.check_transition(match record {
+            FetchObjectRecord::EndOfGroup => Some(Indicator::EndOfGroup),
+            FetchObjectRecord::EndOfTrack => Some(Indicator::EndOfTrack),
+            _ => None,
+        })?;
+        Ok(match record {
+            FetchObjectRecord::Object {
+                group_id,
+                subgroup_id,
+                object_id,
+                publisher_priority,
+                properties,
+                payload,
+            } => {
+                let location = Location {
+                    group: *group_id,
+                    object: *object_id,
+                };
+                let (group_id_delta, object_id_delta) = self.object_deltas(location)?;
+                let properties = match raw_properties {
+                    Some(raw) => PropertyEncoding::opaque(raw, properties, Some(location))?,
+                    None => PropertyEncoding::Loc(properties),
+                };
+                let previous = self.last_object;
+                let subgroup_id =
+                    Subgroup::select(*subgroup_id, previous.and_then(|p| p.subgroup_id));
+                let publisher_priority = (previous.map(|p| p.publisher_priority)
+                    != Some(*publisher_priority))
+                .then_some(*publisher_priority);
+                let wire = ObjectWire {
+                    group_id_delta,
+                    subgroup_id,
+                    object_id_delta,
+                    publisher_priority,
+                    properties,
+                    payload,
+                };
+                if let Some(raw) = raw_properties {
+                    wire.check_opaque_len(raw)?;
+                }
+                PreparedEntry::Object(wire)
+            }
+            FetchObjectRecord::EndOfRange { kind, end } => {
+                let (group, object) = self.range_deltas(*end)?;
+                PreparedEntry::Range(*kind, group, object)
+            }
+            FetchObjectRecord::EndOfGroup => PreparedEntry::EndOfGroup,
+            FetchObjectRecord::EndOfTrack => PreparedEntry::EndOfTrack,
+        })
+    }
+
+    fn check_transition(&self, indicator: Option<Indicator>) -> MoqFormatResult<()> {
         if matches!(self.previous, Previous::EndOfTrack(_)) && self.order == GroupOrder::Ascending {
             return Err(MoqFormatError::MalformedObject(
                 "FETCH continued beyond End of Track",
             ));
         }
-        if end_marker && !matches!(self.previous, Previous::Object(_)) {
+        if matches!(
+            indicator,
+            Some(Indicator::EndOfGroup | Indicator::EndOfTrack)
+        ) && !matches!(self.previous, Previous::Object(_))
+        {
             return Err(MoqFormatError::MalformedObject(
                 "FETCH end marker must follow an object",
+            ));
+        }
+        if matches!(indicator, Some(Indicator::EndOfTrack))
+            && let (Previous::Object(location), Some(history)) = (self.previous, self.last_object)
+            && history.first_group > location.group
+        {
+            return Err(MoqFormatError::MalformedObject(
+                "FETCH End of Track precedes a received group",
             ));
         }
         Ok(())
@@ -275,7 +359,10 @@ impl FetchStreamState {
                 publisher_priority,
                 ..
             } => {
-                self.last_object = Some(ObjectFields {
+                self.last_object = Some(ObjectHistory {
+                    first_group: self
+                        .last_object
+                        .map_or(*group_id, |prior| prior.first_group),
                     subgroup_id: *subgroup_id,
                     publisher_priority: *publisher_priority,
                 });
@@ -366,6 +453,7 @@ fn increment(base: u64, delta: u64, bias: u64) -> MoqFormatResult<u64> {
 const END_OF_GROUP: u64 = 0x80;
 const END_OF_TRACK: u64 = 0x81;
 
+#[derive(Clone, Copy)]
 enum Indicator {
     EndOfGroup,
     EndOfTrack,
@@ -464,14 +552,62 @@ struct ObjectWire<'a> {
     publisher_priority: Option<PublisherPriority>,
     /// Object properties with delta-coded keys, including any LOC metadata.
     #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, clause = "2.3", role = semantics))]
-    properties: &'a [LocProperty],
+    properties: PropertyEncoding<'a>,
     /// Unmodified object payload.
     payload: &'a [u8],
 }
 
-impl ObjectWire<'_> {
+enum PreparedEntry<'a> {
+    Object(ObjectWire<'a>),
+    Range(FetchRangeKind, u64, u64),
+    EndOfGroup,
+    EndOfTrack,
+}
+
+impl PreparedEntry<'_> {
     fn write(&self, writer: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
-        let start = writer.len();
+        match self {
+            Self::Object(wire) => wire.write(writer)?,
+            Self::Range(kind, group, object) => {
+                writer.write_vi64((*kind).into());
+                writer.write_vi64(*group);
+                writer.write_vi64(*object);
+            }
+            Self::EndOfGroup => writer.write_vi64(END_OF_GROUP),
+            Self::EndOfTrack => writer.write_vi64(END_OF_TRACK),
+        }
+        Ok(())
+    }
+}
+
+impl ObjectWire<'_> {
+    fn deltas(&self) -> impl Iterator<Item = u64> {
+        let subgroup = match self.subgroup_id {
+            Subgroup::Explicit(id) => Some(id.0),
+            _ => None,
+        };
+        [self.group_id_delta, subgroup, self.object_id_delta]
+            .into_iter()
+            .flatten()
+    }
+
+    fn check_opaque_len(&self, raw: &Bytes) -> MoqFormatResult<()> {
+        use wire_codec::vi64_len;
+
+        let properties = if raw.is_empty() {
+            0
+        } else {
+            vi64_len(raw.len() as u64) + raw.len()
+        };
+        let header = vi64_len(self.flags().into())
+            + self.deltas().map(vi64_len).sum::<usize>()
+            + usize::from(self.publisher_priority.is_some())
+            + properties
+            + vi64_len(self.payload.len() as u64);
+        checked_object_len(header, self.payload.len() as u64).map(drop)
+    }
+
+    fn flags(&self) -> u8 {
         let mut flags = match self.subgroup_id {
             Subgroup::Zero => Subgroup::ZERO,
             Subgroup::Prior => Subgroup::PRIOR,
@@ -491,21 +627,20 @@ impl ObjectWire<'_> {
         if !self.properties.is_empty() {
             flags |= ObjectFlags::PROPERTIES;
         }
-        writer.write_vi64(flags.into());
-        if let Some(delta) = self.group_id_delta {
-            writer.write_vi64(delta);
-        }
-        if let Subgroup::Explicit(id) = self.subgroup_id {
-            writer.write_vi64(id.0);
-        }
-        if let Some(delta) = self.object_id_delta {
+        flags
+    }
+
+    fn write(&self, writer: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
+        let start = writer.len();
+        writer.write_vi64(self.flags().into());
+        for delta in self.deltas() {
             writer.write_vi64(delta);
         }
         if let Some(priority) = self.publisher_priority {
             writer.write_u8(priority.0);
         }
         if !self.properties.is_empty() {
-            LocProperty::encode_object_properties(self.properties, writer)?;
+            self.properties.write(writer)?;
         }
         writer.write_vi64(self.payload.len() as u64);
         checked_object_len(writer.len() - start, self.payload.len() as u64)?;
@@ -570,7 +705,8 @@ enum Header {
 
 struct ObjectHeader {
     location: Location,
-    fields: ObjectFields,
+    subgroup_id: Option<SubgroupId>,
+    publisher_priority: PublisherPriority,
     has_properties: bool,
 }
 
@@ -579,10 +715,19 @@ impl ObjectHeader {
         self,
         cursor: &mut C,
         start: usize,
+        mode: ObjectPropertyMode,
     ) -> MoqFormatResult<(FetchObjectRecord, Range<usize>)> {
         let f = &ObjectWire::F;
         let (properties, property_range) = if self.has_properties {
-            read_properties(cursor, start, ObjectLayout::Fetch, f.prop_len, f.properties)?
+            read_properties(
+                cursor,
+                start,
+                ObjectLayout::Fetch,
+                f.prop_len,
+                f.properties,
+                mode,
+                Some(self.location),
+            )?
         } else {
             Default::default()
         };
@@ -597,9 +742,9 @@ impl ObjectHeader {
         Ok((
             FetchObjectRecord::Object {
                 group_id: self.location.group,
-                subgroup_id: self.fields.subgroup_id,
+                subgroup_id: self.subgroup_id,
                 object_id: self.location.object,
-                publisher_priority: self.fields.publisher_priority,
+                publisher_priority: self.publisher_priority,
                 properties,
                 payload,
             },
@@ -616,12 +761,13 @@ impl FetchStreamState {
             // Includes incomplete vi64s: the cursor retains their exact diagnostic span.
             let indicator = cursor
                 .try_map_vi64(f.serialization_flags, |code| {
-                    self.check_transition(matches!(code, END_OF_GROUP | END_OF_TRACK))?;
-                    Ok::<_, MoqFormatError>(match code {
+                    let indicator = match code {
                         END_OF_GROUP => Indicator::EndOfGroup,
                         END_OF_TRACK => Indicator::EndOfTrack,
                         _ => Indicator::Range(FetchRangeKind::try_from(code)?),
-                    })
+                    };
+                    self.check_transition(Some(indicator))?;
+                    Ok::<_, MoqFormatError>(indicator)
                 })
                 .map_err(|e| e.at_field("fetch_object.serialization_flags"))?;
             let record = match indicator {
@@ -682,16 +828,14 @@ impl FetchStreamState {
         });
         Ok(Header::Object(ObjectHeader {
             location: Location { group, object },
-            fields: ObjectFields {
-                subgroup_id,
-                publisher_priority,
-            },
+            subgroup_id,
+            publisher_priority,
             has_properties: flags.properties,
         }))
     }
 
     fn validate_flags(&self, flags: &ObjectFlags) -> MoqFormatResult<()> {
-        self.check_transition(false)?;
+        self.check_transition(None)?;
         if self.previous == Previous::Start && !(flags.group_delta && flags.object_delta) {
             return Err(MoqFormatError::MalformedObject(
                 "first FETCH entry needs both IDs",
@@ -781,10 +925,24 @@ impl WireInspectWith<&FetchStreamState> for FetchObjectRecord {
         cursor: &mut C,
         state: &FetchStreamState,
     ) -> MoqFormatResult<Self> {
+        Self::decode_wire_with(cursor, (state, ObjectPropertyMode::Loc))
+    }
+}
+
+impl WireInspectWith<(&FetchStreamState, ObjectPropertyMode)> for FetchObjectRecord {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &ObjectWire::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        (state, mode): (&FetchStreamState, ObjectPropertyMode),
+    ) -> MoqFormatResult<Self> {
         let start = cursor.remaining();
         match state.read_header(cursor)? {
             Header::Indicator(record) => Ok(record),
-            Header::Object(object) => object.read_body(cursor, start).map(|(record, _)| record),
+            Header::Object(object) => object
+                .read_body(cursor, start, mode)
+                .map(|(record, _)| record),
         }
     }
 }
@@ -797,5 +955,16 @@ impl WireDecodeWith<&FetchStreamState> for FetchObjectRecord {
         state: &FetchStreamState,
     ) -> MoqFormatResult<Self> {
         Self::decode_wire_with(reader, state)
+    }
+}
+
+impl WireDecodeWith<(&FetchStreamState, ObjectPropertyMode)> for FetchObjectRecord {
+    type Error = MoqFormatError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        context: (&FetchStreamState, ObjectPropertyMode),
+    ) -> MoqFormatResult<Self> {
+        Self::decode_wire_with(reader, context)
     }
 }

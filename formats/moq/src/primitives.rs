@@ -240,6 +240,12 @@ impl TrackNamespace {
             .is_some_and(|field| field.as_ref() == Self::SESSION_PREFIX)
     }
 
+    /// §§2.4.3, 6.5. These names never reach application routing. Unknown
+    /// extensions beginning with a dot still belong to the application.
+    pub fn is_unavailable_to_application(&self) -> bool {
+        self.is_session() || self.0.first().is_some_and(|field| field.as_ref() == b".")
+    }
+
     pub const YAMS_PREFIX: &'static str = "yams";
 
     pub fn new(segments: Vec<Bytes>) -> MoqFormatResult<Self> {

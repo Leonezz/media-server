@@ -660,6 +660,10 @@ fn discovery_updates_cannot_bypass_filter_negotiation_or_access_session_resource
             &b"\x02\x0d\x02\x01\x34\x01\x08.session"[..],
             RequestErrorCode::DoesNotExist,
         ),
+        (
+            &b"\x02\x06\x02\x01\x34\x01\x01."[..],
+            RequestErrorCode::DoesNotExist,
+        ),
     ] {
         let (mut client, mut server) = pair();
         let id = client.send_subscribe_tracks(ns(b"p"), vec![]).unwrap();

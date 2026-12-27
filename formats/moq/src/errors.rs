@@ -4,7 +4,7 @@ use thiserror::Error;
 use wire_codec::WireCodecError;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
-use crate::transport::error_codes::SessionErrorCode;
+use crate::{primitives::TrackAlias, transport::error_codes::SessionErrorCode};
 
 #[derive(Error)]
 pub enum MoqFormatError {
@@ -68,6 +68,16 @@ pub enum MoqFormatError {
     TruncatedObject,
     #[error("malformed MOQT object: {0}")]
     MalformedObject(&'static str),
+    /// A track-local failure (§12.1). A datagram supplies its alias here;
+    /// SUBGROUP and FETCH are identified by the enclosing stream header.
+    #[error("malformed MOQT object property {key:#x}: {reason}")]
+    MalformedObjectProperty {
+        key: u64,
+        reason: &'static str,
+        track_alias: Option<TrackAlias>,
+        #[source]
+        source: Option<Box<MoqFormatError>>,
+    },
     #[error("malformed MOQT message: {0}")]
     MalformedMessage(&'static str),
     #[error("unexpected MOQT message type {0:#x}")]
@@ -178,6 +188,13 @@ impl Diagnostic for MoqFormatError {
             Self::KeyValueFormatting(_) => reason!("moq.key_value"),
             Self::TruncatedObject => reason!("moq.truncated_object"),
             Self::MalformedObject(field) => reason!("moq.malformed_object", field = *field),
+            Self::MalformedObjectProperty { key, reason, .. } => {
+                reason!(
+                    "moq.malformed_object_property",
+                    key = *key,
+                    reason = *reason
+                )
+            }
             Self::MalformedMessage(field) => reason!("moq.malformed_message", field = *field),
             Self::UnexpectedMessage(kind) => reason!("moq.unexpected_message", kind = *kind),
             Self::InvalidField(field) => reason!("moq.invalid_field", field = *field),
@@ -225,7 +242,14 @@ impl MoqFormatError {
             other => other,
         }
     }
-    /// Map wire-format decoding failures to the normative MOQT [`SessionErrorCode`].
+    /// Object property violations in §§8.4 and 10 invalidate the affected track
+    /// only. Handle these before passing session failures to `session_error_code`.
+    pub fn is_malformed_track(&self) -> bool {
+        matches!(self, Self::MalformedObjectProperty { .. })
+    }
+
+    /// Map session-level wire-format failures to the normative MOQT [`SessionErrorCode`].
+    /// This mapping is not applicable to track-local errors (see `is_malformed_track`).
     pub fn session_error_code(&self) -> SessionErrorCode {
         match self {
             Self::KeyValueFormatting(_)

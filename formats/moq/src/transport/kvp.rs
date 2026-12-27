@@ -1,9 +1,13 @@
 use bytes::Bytes;
-use wire_codec::{ByteCursor, ByteWriter, InspectLabel, SyntaxValue, WireInspect, WireSchema};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, InspectLabel, SyntaxValue, WireInspect, WireSchema,
+};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     loc::{LocProperty, VideoFrameMarking},
+    primitives::Location,
+    transport::params::TrackPropertySummary,
 };
 
 /// Bounded local resource limit. Includes every possible two-octet pair
@@ -14,10 +18,19 @@ const MAX_VALUE_LENGTH: u64 = u16::MAX as u64;
 /// Wire value of a MOQT `Key-Value-Pair`:
 /// - Even keys (`key % 2 == 0`) carry a `vi64` integer.
 /// - Odd keys (`key % 2 == 1`) carry a `vi64`-length-prefixed byte slice.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RawParamValue {
     VarInt(u64),
     Bytes(Bytes),
+}
+
+impl std::fmt::Debug for RawParamValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VarInt(_) => f.write_str("VarInt(..)"),
+            Self::Bytes(bytes) => f.debug_tuple("BytesLen").field(&bytes.len()).finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -252,6 +265,154 @@ pub fn decode_single_stream_kvps<C: ByteCursor>(
     ctx: &'static str,
 ) -> MoqFormatResult<Vec<RawKeyValuePair>> {
     decode_key_value_pairs(reader, ctx, |c, key, len| decode_value(c, key, len, Ok))
+}
+
+/// Relay-visible object facts from both property lists (§§10.7–10.9).
+/// The immutable bytes are a slice of the received body, without its length.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct ObjectPropertySummary {
+    pub immutable: Option<Bytes>,
+    pub prior_group_id_gap: Option<u64>,
+    pub prior_object_id_gap: Option<u64>,
+}
+
+impl std::fmt::Debug for ObjectPropertySummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectPropertySummary")
+            .field("immutable_len", &self.immutable.as_ref().map(Bytes::len))
+            .field("prior_group_id_gap", &self.prior_group_id_gap)
+            .field("prior_object_id_gap", &self.prior_object_id_gap)
+            .finish()
+    }
+}
+
+impl ObjectPropertySummary {
+    /// Check and summarize one already delimited body at its absolute location.
+    pub fn parse(raw: &Bytes, location: Location) -> MoqFormatResult<Self> {
+        super::data_streams::checked_object_len(0, raw.len() as u64)?;
+        let (_, summary) = decode_opaque_properties(
+            &mut ByteReader::new(raw.clone()),
+            Some(location),
+            |_| Ok(()),
+        )?;
+        Ok(summary)
+    }
+}
+
+/// MOQT-23 §§8.4, 10.1–10.9. Mutable and immutable properties share
+/// uniqueness and scope rules, but have independent delta-key histories.
+/// Only the outer list is retained. A validation-only projection to `()`
+/// lets the writer check a received body without allocating a second list.
+pub(crate) fn decode_opaque_properties<C: ByteCursor, T>(
+    reader: &mut C,
+    location: Option<Location>,
+    mut project: impl FnMut(RawKeyValuePair) -> MoqFormatResult<T>,
+) -> MoqFormatResult<(Vec<T>, ObjectPropertySummary)> {
+    let mut rules = ObjectPropertyRules {
+        seen: 0,
+        location,
+        summary: ObjectPropertySummary::default(),
+    };
+    let pairs = decode_key_value_pairs(reader, "object_properties", |c, key, len| {
+        if let (TrackPropertySummary::IMMUTABLE_PROPERTIES, Some(size)) = (key, len) {
+            rules
+                .record(key)
+                .map_err(|e| c.field_error(RawKeyValuePair::F.key, e))?;
+            let (bytes, _) = c.sub_bytes_with_raw(RawKeyValuePair::F.value, size, |nested| {
+                // Never recurse on an inner wrapper. Keep malformed inner
+                // KVPs local to the affected track (§10.7).
+                decode_key_value_pairs(nested, "immutable.object_properties", |c, key, len| {
+                    rules.read_value(c, key, len).map(drop)
+                })
+                .map_err(|error| match error {
+                    MoqFormatError::MalformedObjectProperty { .. } => error,
+                    source => MoqFormatError::MalformedObjectProperty {
+                        key,
+                        reason: "malformed immutable properties",
+                        track_alias: None,
+                        source: Some(Box::new(source)),
+                    },
+                })
+            })?;
+            rules.summary.immutable = Some(bytes.clone());
+            project(RawKeyValuePair::odd(key, bytes)?)
+        } else {
+            project(rules.read_value(c, key, len)?)
+        }
+    })?;
+    Ok((pairs, rules.summary))
+}
+
+struct ObjectPropertyRules {
+    seen: u64,
+    location: Option<Location>,
+    summary: ObjectPropertySummary,
+}
+
+impl ObjectPropertyRules {
+    fn invalid(key: u64, reason: &'static str) -> MoqFormatError {
+        MoqFormatError::MalformedObjectProperty {
+            key,
+            reason,
+            track_alias: None,
+            source: None,
+        }
+    }
+
+    fn record(&mut self, key: u64) -> MoqFormatResult<()> {
+        use TrackPropertySummary as P;
+        match key {
+            P::DEFAULT_PUBLISHER_PRIORITY
+            | P::DEFAULT_PUBLISHER_GROUP_ORDER
+            | P::DYNAMIC_GROUPS
+            | P::MAX_CACHE_DURATION => {
+                return Err(Self::invalid(key, "track-only property on an object"));
+            }
+            P::OBJECT_DELIVERY_TIMEOUT
+            | P::SUBGROUP_DELIVERY_TIMEOUT
+            | P::IMMUTABLE_PROPERTIES
+            | P::PRIOR_GROUP_ID_GAP
+            | P::PRIOR_OBJECT_ID_GAP => {
+                let mask = 1u64 << key;
+                if self.seen & mask != 0 {
+                    return Err(Self::invalid(key, "duplicate or nested object property"));
+                }
+                self.seen |= mask;
+            }
+            // Unknown (including application and LOC) keys can repeat.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn read_value<C: ByteCursor>(
+        &mut self,
+        c: &mut C,
+        key: u64,
+        length: Option<usize>,
+    ) -> MoqFormatResult<RawKeyValuePair> {
+        decode_value(c, key, length, |pair| {
+            self.record(key)?;
+            if let (Some(location), RawParamValue::VarInt(gap)) = (self.location, &pair.value) {
+                match key {
+                    TrackPropertySummary::PRIOR_GROUP_ID_GAP => {
+                        if *gap > location.group.0 {
+                            return Err(Self::invalid(key, "prior group gap exceeds Group ID"));
+                        }
+                        self.summary.prior_group_id_gap = Some(*gap);
+                    }
+                    TrackPropertySummary::PRIOR_OBJECT_ID_GAP => {
+                        if *gap > location.object.0 {
+                            return Err(Self::invalid(key, "prior object gap exceeds Object ID"));
+                        }
+                        self.summary.prior_object_id_gap = Some(*gap);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(pair)
+        })
+    }
 }
 
 /// Object Properties have a byte length, not an element count (§11.1.2).

@@ -16,7 +16,10 @@ use wire_codec::{
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     loc::LocProperty,
-    primitives::{GroupId, ObjectId, PublisherPriority, RequestId, SubgroupId, TrackAlias},
+    primitives::{
+        GroupId, Location, ObjectId, PublisherPriority, RequestId, SubgroupId, TrackAlias,
+    },
+    transport::kvp::decode_opaque_properties,
     varint::read_vi64_cursor,
 };
 
@@ -428,7 +431,7 @@ impl fmt::Debug for SubgroupObjectRecord {
     }
 }
 
-fn checked_object_len(prefix: usize, length: u64) -> MoqFormatResult<usize> {
+pub(super) fn checked_object_len(prefix: usize, length: u64) -> MoqFormatResult<usize> {
     let max = DEFAULT_MAX_WIRE_FRAME_LEN as u64;
     let length = length.saturating_add(prefix as u64);
     if length > max {
@@ -446,6 +449,67 @@ enum ObjectLayout {
     Subgroup,
     Fetch,
     Datagram,
+}
+
+/// Selects interpretation of the KVP values without changing MOQT framing.
+/// Existing entry points use LOC. Relays preserve application metadata as
+/// ordered [`LocProperty::Unknown`] pairs, even for keys recognized by LOC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectPropertyMode {
+    Loc,
+    Opaque,
+}
+
+/// Check a raw properties body against an absolute location. SUBGROUP
+/// callers resolve the delta using the enclosing stream's history before
+/// calling this. DATAGRAM and FETCH already carry that context internally.
+pub fn validate_opaque_properties(raw: &Bytes, location: Location) -> MoqFormatResult<()> {
+    super::kvp::ObjectPropertySummary::parse(raw, location).map(drop)
+}
+
+enum PropertyEncoding<'a> {
+    Loc(&'a [LocProperty]),
+    Opaque(&'a Bytes),
+}
+
+impl<'a> PropertyEncoding<'a> {
+    fn opaque(
+        raw: &'a Bytes,
+        properties: &[LocProperty],
+        location: Option<Location>,
+    ) -> MoqFormatResult<Self> {
+        checked_object_len(0, raw.len() as u64)?;
+        let mismatch = || MoqFormatError::MalformedObject("properties disagree with raw KVPs");
+        let mut expected = properties.iter();
+        decode_opaque_properties(&mut ByteReader::new(raw.clone()), location, |pair| {
+            if !properties.is_empty() && expected.next().ok_or_else(mismatch)?.to_raw()? != pair {
+                return Err(mismatch());
+            }
+            Ok(())
+        })?;
+        if expected.next().is_some() {
+            return Err(mismatch());
+        }
+        Ok(Self::Opaque(raw))
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Loc(properties) => properties.is_empty(),
+            Self::Opaque(raw) => raw.is_empty(),
+        }
+    }
+
+    fn write(&self, writer: &mut ByteWriter<'_>) -> MoqFormatResult<()> {
+        match self {
+            Self::Loc(properties) => LocProperty::encode_object_properties(properties, writer),
+            Self::Opaque(raw) => {
+                writer.write_vi64(raw.len() as u64);
+                writer.write_slice(raw);
+                Ok(())
+            }
+        }
+    }
 }
 
 // Use the entire record (including the actual, possibly non-minimal vi64
@@ -469,6 +533,8 @@ fn read_properties<C: ByteCursor>(
     layout: ObjectLayout,
     len_field: FieldSpec,
     body_field: FieldSpec,
+    mode: ObjectPropertyMode,
+    location: Option<Location>,
 ) -> MoqFormatResult<(Vec<LocProperty>, Range<usize>)> {
     let (length, body) = match layout {
         ObjectLayout::Subgroup => ("subgroup_object.prop_len", "subgroup_object.properties"),
@@ -485,7 +551,13 @@ fn read_properties<C: ByteCursor>(
     }
     let offset = start - cursor.remaining();
     let properties = cursor
-        .sub_bytes(body_field, len, LocProperty::decode_object_properties_body)
+        .sub_bytes(body_field, len, |body| match mode {
+            ObjectPropertyMode::Loc => LocProperty::decode_object_properties_body(body),
+            ObjectPropertyMode::Opaque => {
+                decode_opaque_properties(body, location, |pair| Ok(LocProperty::Unknown(pair)))
+                    .map(|(pairs, _)| pairs)
+            }
+        })
         .map_err(|e| e.at_field(body))?;
     Ok((properties, offset..offset + len))
 }
@@ -592,8 +664,37 @@ impl SubgroupObjectRecord {
         has_properties: bool,
         buf: &mut BytesMut,
     ) -> MoqFormatResult<Option<(Self, Bytes)>> {
+        Self::try_decode_mode(has_properties, buf, ObjectPropertyMode::Loc)
+    }
+
+    /// Decode one complete relay object and retain the exact properties body.
+    /// Check ID gaps with [`validate_opaque_properties`] after resolving the ID.
+    pub fn try_decode_opaque(
+        has_properties: bool,
+        buf: &mut BytesMut,
+    ) -> MoqFormatResult<Option<(Self, Bytes)>> {
+        Self::try_decode_mode(has_properties, buf, ObjectPropertyMode::Opaque)
+    }
+
+    fn try_decode_mode(
+        has_properties: bool,
+        buf: &mut BytesMut,
+        mode: ObjectPropertyMode,
+    ) -> MoqFormatResult<Option<(Self, Bytes)>> {
         let len = Self::peek_frame_len_with(has_properties, buf)?;
-        take_object(buf, len, |reader| Self::read(reader, has_properties))
+        take_object(buf, len, |reader| Self::read(reader, has_properties, mode))
+    }
+
+    /// Write a validated MOQT properties body verbatim, excluding the outer
+    /// length prefix. A nonempty `properties` list must match the KVPs in order.
+    pub fn encode_opaque(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        has_properties: bool,
+        raw_properties: &Bytes,
+    ) -> MoqFormatResult<()> {
+        let properties = PropertyEncoding::opaque(raw_properties, &self.properties, None)?;
+        self.write(writer, has_properties, properties)
     }
 }
 
@@ -605,21 +706,36 @@ impl WireEncodeWith<bool> for SubgroupObjectRecord {
         writer: &mut ByteWriter<'_>,
         has_properties: bool,
     ) -> Result<(), Self::Error> {
+        self.write(
+            writer,
+            has_properties,
+            PropertyEncoding::Loc(&self.properties),
+        )
+    }
+}
+
+impl SubgroupObjectRecord {
+    fn write(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        has_properties: bool,
+        properties: PropertyEncoding<'_>,
+    ) -> MoqFormatResult<()> {
         writer.transaction(|writer| {
             let start = writer.len();
             ObjectStatus::checked(
                 self.status.to_wire(),
-                !self.properties.is_empty(),
+                !properties.is_empty(),
                 !self.payload.is_empty(),
             )?;
-            if !has_properties && !self.properties.is_empty() {
+            if !has_properties && !properties.is_empty() {
                 return Err(MoqFormatError::MalformedObject(
                     "SUBGROUP_HEADER omits the properties block",
                 ));
             }
             writer.write_vi64(self.object_id_delta);
             if has_properties {
-                LocProperty::encode_object_properties(&self.properties, writer)?;
+                properties.write(writer)?;
             }
             writer.write_vi64(self.payload.len() as u64);
             checked_object_len(writer.len() - start, self.payload.len().max(1) as u64)?;
@@ -641,7 +757,19 @@ impl WireInspectWith<bool> for SubgroupObjectRecord {
         cursor: &mut C,
         has_properties: bool,
     ) -> Result<Self, Self::Error> {
-        Self::read(cursor, has_properties).map(|(record, _)| record)
+        Self::decode_wire_with(cursor, (has_properties, ObjectPropertyMode::Loc))
+    }
+}
+
+impl WireInspectWith<(bool, ObjectPropertyMode)> for SubgroupObjectRecord {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        (has_properties, mode): (bool, ObjectPropertyMode),
+    ) -> MoqFormatResult<Self> {
+        Self::read(cursor, has_properties, mode).map(|(record, _)| record)
     }
 }
 
@@ -649,6 +777,7 @@ impl SubgroupObjectRecord {
     fn read<C: ByteCursor>(
         cursor: &mut C,
         has_properties: bool,
+        mode: ObjectPropertyMode,
     ) -> MoqFormatResult<(Self, Range<usize>)> {
         let f = &Self::F;
         let start = cursor.remaining();
@@ -661,6 +790,8 @@ impl SubgroupObjectRecord {
                 ObjectLayout::Subgroup,
                 f.prop_len,
                 f.properties,
+                mode,
+                None,
             )?
         } else {
             Default::default()
@@ -707,6 +838,17 @@ impl WireDecodeWith<bool> for SubgroupObjectRecord {
         has_properties: bool,
     ) -> Result<Self, Self::Error> {
         Self::decode_wire_with(reader, has_properties)
+    }
+}
+
+impl WireDecodeWith<(bool, ObjectPropertyMode)> for SubgroupObjectRecord {
+    type Error = MoqFormatError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        context: (bool, ObjectPropertyMode),
+    ) -> MoqFormatResult<Self> {
+        Self::decode_wire_with(reader, context)
     }
 }
 
@@ -801,16 +943,42 @@ impl WireEncode for ObjectDatagram {
     type Error = MoqFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.write(writer, PropertyEncoding::Loc(&self.properties))
+    }
+}
+
+impl ObjectDatagram {
+    /// Preserve a validated raw properties body exactly. When supplied,
+    /// `self.properties` must describe the same ordered KVPs.
+    pub fn encode_opaque(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        raw_properties: &Bytes,
+    ) -> MoqFormatResult<()> {
+        let location = Location {
+            group: self.group_id,
+            object: self.object_id.unwrap_or_default(),
+        };
+        let properties =
+            PropertyEncoding::opaque(raw_properties, &self.properties, Some(location))?;
+        self.write(writer, properties)
+    }
+
+    fn write(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        properties: PropertyEncoding<'_>,
+    ) -> MoqFormatResult<()> {
         writer.transaction(|writer| {
             let start = writer.len();
             ObjectStatus::checked(
                 self.status.to_wire(),
-                !self.properties.is_empty(),
+                !properties.is_empty(),
                 !self.payload.is_empty(),
             )?;
             let is_status = self.payload.is_empty();
             let mut flags = 0u64;
-            if !self.properties.is_empty() {
+            if !properties.is_empty() {
                 flags |= Self::BIT_PROPERTIES;
             }
             if self.end_of_group {
@@ -838,8 +1006,8 @@ impl WireEncode for ObjectDatagram {
             if let Some(prio) = self.publisher_priority {
                 writer.write_u8(prio.0);
             }
-            if !self.properties.is_empty() {
-                LocProperty::encode_object_properties(&self.properties, writer)?;
+            if !properties.is_empty() {
+                properties.write(writer)?;
             }
             checked_object_len(writer.len() - start, self.payload.len().max(1) as u64)?;
             if is_status {
@@ -857,17 +1025,50 @@ impl WireInspect for ObjectDatagram {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
-        Self::read(cursor).map(|(record, _)| record)
+        Self::decode_wire_with(cursor, ObjectPropertyMode::Loc)
+    }
+}
+
+impl WireInspectWith<ObjectPropertyMode> for ObjectDatagram {
+    type Error = MoqFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        cursor: &mut C,
+        mode: ObjectPropertyMode,
+    ) -> MoqFormatResult<Self> {
+        Self::read(cursor, mode).map(|(record, _)| record)
+    }
+}
+
+impl WireDecodeWith<ObjectPropertyMode> for ObjectDatagram {
+    type Error = MoqFormatError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        mode: ObjectPropertyMode,
+    ) -> MoqFormatResult<Self> {
+        Self::decode_wire_with(reader, mode)
     }
 }
 
 impl ObjectDatagram {
     /// Decode one datagram and retain its original properties body without the length prefix.
     pub fn decode_with_raw_properties(data: Bytes) -> MoqFormatResult<(Self, Bytes)> {
-        decode_object(&data, Self::read)
+        decode_object(&data, |reader| Self::read(reader, ObjectPropertyMode::Loc))
     }
 
-    fn read<C: ByteCursor>(cursor: &mut C) -> MoqFormatResult<(Self, Range<usize>)> {
+    /// Decode one relay datagram without imposing an application format.
+    pub fn decode_opaque(data: Bytes) -> MoqFormatResult<(Self, Bytes)> {
+        decode_object(&data, |reader| {
+            Self::read(reader, ObjectPropertyMode::Opaque)
+        })
+    }
+
+    fn read<C: ByteCursor>(
+        cursor: &mut C,
+        mode: ObjectPropertyMode,
+    ) -> MoqFormatResult<(Self, Range<usize>)> {
         let f = &Self::F;
         let start = cursor.remaining();
         checked_object_len(0, start as u64)?;
@@ -920,7 +1121,21 @@ impl ObjectDatagram {
                 ObjectLayout::Datagram,
                 f.prop_len,
                 f.properties,
-            )?
+                mode,
+                Some(Location {
+                    group: group_id,
+                    object: object_id.unwrap_or_default(),
+                }),
+            )
+            .map_err(|mut error| {
+                if let MoqFormatError::MalformedObjectProperty {
+                    track_alias: alias, ..
+                } = &mut error
+                {
+                    *alias = Some(track_alias);
+                }
+                error
+            })?
         } else {
             Default::default()
         };

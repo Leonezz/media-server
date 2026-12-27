@@ -509,7 +509,7 @@ mod tests {
                     group_id: GroupId(3),
                     subgroup_id: SubgroupId(0),
                 },
-                track_kind: MoqStandardTrackKind::Video,
+                source: crate::moqt_engine::SubgroupSource::Media(MoqStandardTrackKind::Video),
                 priority: 1,
             },
         );

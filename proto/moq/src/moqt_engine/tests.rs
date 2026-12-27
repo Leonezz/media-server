@@ -4,12 +4,13 @@ mod control;
 mod delivery;
 mod discovery;
 mod fetch;
+mod forwarding;
 mod inbound;
 mod requests;
 
 use moq_quinn_proto::{Dir, Side};
 
-use moq_adapter::egress::{FetchWindow, PackagedMoqObject};
+use moq_adapter::egress::{FetchWindow, MoqStandardTrackKind, PackagedMoqObject};
 use moq_formats::primitives::PublisherPriority;
 use moq_formats::transport::{
     data_streams::FetchObjectRecord,

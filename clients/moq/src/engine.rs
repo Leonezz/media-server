@@ -1084,6 +1084,12 @@ impl<T: WireTap> MoqClientEngine<T> {
                     "unsolicited publication",
                 );
             }
+            MoqtSessionEvent::Object { .. } => {
+                // A media client cannot feed opaque protocol objects to an MSF decoder.
+                if let Some(moqt) = self.driver.moqt_mut() {
+                    moqt.close_session("opaque object mode requires an object consumer");
+                }
+            }
             MoqtSessionEvent::Discovery(event) => match event {
                 DiscoveryEvent::SubscribeNamespaceRequested { .. }
                 | DiscoveryEvent::SubscribeTracksRequested { .. } => self.reject_peer(

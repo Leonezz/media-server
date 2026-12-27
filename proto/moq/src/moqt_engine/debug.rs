@@ -177,6 +177,13 @@ impl fmt::Debug for MoqtSessionEvent {
                     .field("reason_bytes", reason_bytes)
                     .finish();
             }
+            Self::Object { request_id, event } => {
+                return f
+                    .debug_tuple("Object")
+                    .field(request_id)
+                    .field(event)
+                    .finish();
+            }
             Self::InboundDataReset { code, .. } => {
                 return f.debug_tuple("InboundDataReset").field(code).finish();
             }

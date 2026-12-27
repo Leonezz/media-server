@@ -8,7 +8,9 @@ use wire_codec::{
 use crate::{
     errors::MoqFormatError,
     loc::LocProperty,
-    primitives::{GroupId, Location, ObjectId, PublisherPriority, RequestId, SubgroupId},
+    primitives::{
+        GroupId, Location, ObjectId, PublisherPriority, RequestId, SubgroupId, TrackAlias,
+    },
     transport::{
         error_codes::SessionErrorCode,
         kvp::{RawKeyValuePair, RawParamValue},
@@ -17,8 +19,9 @@ use crate::{
 };
 
 use super::{
-    FetchHeader, FetchObjectRecord, FetchRangeKind, FetchStreamState, ObjectDatagram, ObjectStatus,
-    SubgroupIdMode, SubgroupObjectRecord, UniStreamHeader,
+    FetchHeader, FetchObjectRecord, FetchRangeKind, FetchStreamState, ObjectDatagram,
+    ObjectPropertyMode::Opaque, ObjectStatus, SubgroupIdMode, SubgroupObjectRecord,
+    UniStreamHeader, validate_opaque_properties,
 };
 
 fn location(group: u64, object: u64) -> Location {
@@ -226,6 +229,38 @@ fn descending_fetch_inherits_locations_from_leading_gaps_and_keeps_objects_ascen
             (&[0x00, 1, b'c'], object(4, Some(0), 3, 9, b"c")),
         ],
     );
+}
+
+#[test]
+fn descending_fetch_cannot_move_the_end_of_track_before_an_observed_object() {
+    for end_sent in [false, true] {
+        let mut state = FetchStreamState::new(GroupOrder::Descending);
+        encode(&mut state, &object(9, None, 0, 1, b""));
+        if end_sent {
+            encode(&mut state, &FetchObjectRecord::EndOfTrack);
+        }
+        encode(&mut state, &object(8, None, 0, 1, b""));
+        assert_rejected(
+            &state,
+            &[0x80, 0x81],
+            SessionErrorCode::MalformedObject,
+            "serialization_flags",
+        );
+        let before = state.clone();
+        let mut output = BytesMut::from(&b"prefix"[..]);
+        assert!(
+            state
+                .encode_opaque(
+                    &FetchObjectRecord::EndOfTrack,
+                    &mut ByteWriter::new(&mut output),
+                    &Bytes::new()
+                )
+                .is_err()
+        );
+        assert_eq!(state, before);
+        assert_eq!(output.as_ref(), b"prefix");
+        encode(&mut state, &FetchObjectRecord::EndOfGroup);
+    }
 }
 
 #[test]
@@ -593,6 +628,336 @@ fn raw_properties_keep_original_vi64_widths_and_exclude_the_length() {
         (FetchObjectRecord::EndOfGroup, Bytes::new())
     );
     assert!(fetch.is_empty());
+}
+
+#[test]
+fn opaque_objects_preserve_order_widths_and_nested_bytes_across_all_layouts() {
+    // The LOC interpretation would reject the zero timescale, both frame
+    // markings and the codec string. All are valid opaque MOQT KVPs.
+    let body = &[
+        0x80, 8, 0x80, 0, // 8, non-minimal key and integer
+        1, 0, 0, 5, 1, 2, 3, 4, 5, // 9 repeated
+        2, 0x80, 6, 0x80, 2, 0x80, 3, 6, 0, // 11, immutable 2 and 8
+        6, 1, 0xff, // 17, invalid UTF-8
+        0x68, 0x80, 6, b's', b'e', b'c', b'r', b'e', b't', // 0x79
+        0, 1, b'z', // 0x79 repeated
+    ][..];
+    let n = body.len() as u8;
+    let subgroup = [&[2, n][..], body, b"\x07PAYLOAD"].concat();
+    let datagram = [&[0x09, 1, 2, 2, n][..], body, b"PAYLOAD"].concat();
+    let fetch = [&[0x3c, 2, 2, 8, n][..], body, b"\x07PAYLOAD"].concat();
+    let initial = FetchStreamState::new(GroupOrder::Ascending);
+    assert!(SubgroupObjectRecord::decode_with_exact(&subgroup[..], true).is_err());
+    assert!(ObjectDatagram::decode_exact(&datagram[..]).is_err());
+    assert!(FetchObjectRecord::decode_with_exact(&fetch[..], &initial).is_err());
+
+    let sg = SubgroupObjectRecord::inspect_slice_with(&subgroup, (true, Opaque));
+    let dg = ObjectDatagram::inspect_slice_with(&datagram, Opaque);
+    let fr = FetchObjectRecord::inspect_slice_with(&fetch, (&initial, Opaque));
+    let s = sg.parsed.unwrap();
+    let d = dg.parsed.unwrap();
+    let f = fr.parsed.unwrap();
+    assert_eq!(s.properties, d.properties);
+    assert!(
+        matches!(&f, FetchObjectRecord::Object { properties, .. } if *properties == s.properties)
+    );
+    assert!(
+        s.properties
+            .iter()
+            .all(|p| matches!(p, LocProperty::Unknown(_)))
+    );
+    assert_eq!(
+        s.properties.iter().map(LocProperty::id).collect::<Vec<_>>(),
+        [8, 9, 9, 11, 17, 0x79, 0x79]
+    );
+    assert_eq!(
+        s.properties[5].to_raw().unwrap().value,
+        RawParamValue::Bytes(Bytes::from_static(b"secret"))
+    );
+    assert_eq!(
+        s.properties[6].to_raw().unwrap().value,
+        RawParamValue::Bytes(Bytes::from_static(b"z"))
+    );
+    let debug = format!(
+        "{s:?} {d:?} {f:?} {:?} {:?}",
+        s.properties,
+        s.properties[5].to_raw().unwrap()
+    );
+    assert!(!debug.contains("secret") && !debug.contains("PAYLOAD"));
+
+    for (tree, raw, offset) in [
+        (&sg.tree, &subgroup, 2),
+        (&dg.tree, &datagram, 5),
+        (&fr.tree, &fetch, 5),
+    ] {
+        assert_coverage(tree, raw.len());
+        let nested = tree
+            .find_by_path("properties.entry[3].value.entry[0].value")
+            .unwrap();
+        assert_eq!(nested.value, SyntaxValue::UInt(3));
+        assert_eq!(nested.span.byte_range(), offset + 18..offset + 20);
+        assert_eq!(tree.node_at_bit(nested.span.start), BitHit::Node(nested.id));
+        let last = tree.find_by_path("properties.entry[6].value").unwrap();
+        assert_eq!(&raw[last.span.byte_range()], b"z");
+    }
+    for cut in 0..subgroup.len() {
+        let (left, right) = subgroup.split_at(cut);
+        let mut buf = BytesMut::from(left);
+        assert_eq!(
+            SubgroupObjectRecord::try_decode_opaque(true, &mut buf).unwrap(),
+            None
+        );
+        assert_eq!(buf, left);
+        assert_eq!(
+            SubgroupObjectRecord::decode_with_exact(
+                crate::transport::SplitBytes(left, right),
+                (true, Opaque)
+            )
+            .unwrap(),
+            s
+        );
+    }
+    for cut in 0..fetch.len() {
+        let (left, right) = fetch.split_at(cut);
+        let mut buf = BytesMut::from(left);
+        let mut state = initial.clone();
+        assert_eq!(state.try_decode_opaque(&mut buf).unwrap(), None);
+        assert_eq!(state, initial);
+        assert_eq!(buf, left);
+        assert_eq!(
+            FetchObjectRecord::decode_with_exact(
+                crate::transport::SplitBytes(left, right),
+                (&initial, Opaque)
+            )
+            .unwrap(),
+            f
+        );
+    }
+    for cut in 0..datagram.len() {
+        let (left, right) = datagram.split_at(cut);
+        assert_eq!(
+            ObjectDatagram::decode_with_exact(crate::transport::SplitBytes(left, right), Opaque)
+                .unwrap(),
+            d
+        );
+    }
+
+    let mut buf = BytesMut::from(&subgroup[..]);
+    buf.extend_from_slice(&[0, 0, 0, 3]);
+    let start = buf.as_ptr();
+    let (record, raw) = SubgroupObjectRecord::try_decode_opaque(true, &mut buf)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record, s);
+    assert_eq!(raw, body);
+    assert_eq!(raw.as_ptr(), start.wrapping_add(2));
+    assert_eq!(record.payload.as_ptr(), start.wrapping_add(3 + body.len()));
+    assert_eq!(buf, &[0, 0, 0, 3][..]);
+    let mut output = BytesMut::new();
+    record
+        .encode_opaque(&mut ByteWriter::new(&mut output), true, &raw)
+        .unwrap();
+    assert_eq!(output.split(), subgroup);
+
+    let buf = Bytes::copy_from_slice(&datagram);
+    let start = buf.as_ptr();
+    let (mut record, raw) = ObjectDatagram::decode_opaque(buf).unwrap();
+    assert_eq!(record, d);
+    assert_eq!(raw, body);
+    assert_eq!(raw.as_ptr(), start.wrapping_add(5));
+    record.properties.clear(); // relay can use the validated body as its only source
+    record
+        .encode_opaque(&mut ByteWriter::new(&mut output), &raw)
+        .unwrap();
+    assert_eq!(output.split(), datagram);
+
+    let mut buf = BytesMut::from(&fetch[..]);
+    buf.extend_from_slice(&[0x80, 0x80]);
+    let start = buf.as_ptr();
+    let mut rx = initial.clone();
+    let (record, raw) = rx.try_decode_opaque(&mut buf).unwrap().unwrap();
+    assert_eq!(record, f);
+    assert_eq!(raw, body);
+    assert_eq!(raw.as_ptr(), start.wrapping_add(5));
+    let mut tx = initial;
+    tx.encode_opaque(&record, &mut ByteWriter::new(&mut output), &raw)
+        .unwrap();
+    assert_eq!(output, fetch);
+    assert_eq!(tx, rx);
+    assert_eq!(
+        rx.try_decode_opaque(&mut buf).unwrap().unwrap(),
+        (FetchObjectRecord::EndOfGroup, Bytes::new())
+    );
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn malformed_opaque_properties_preserve_record_boundaries_and_error_scope() {
+    let initial = FetchStreamState::new(GroupOrder::Ascending);
+    let cases: &[(&[u8], Option<SessionErrorCode>)] = &[
+        (&[0x80], Some(SessionErrorCode::MalformedKeyValue)), // incomplete delta
+        (&[0x78, 0x80], Some(SessionErrorCode::MalformedKeyValue)),
+        (&[0x79, 2, 0], Some(SessionErrorCode::MalformedKeyValue)),
+        (
+            &[0x79, 0xc1, 0, 0],
+            Some(SessionErrorCode::FieldLengthExceeded),
+        ),
+        (
+            &[
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 1, 0,
+            ],
+            Some(SessionErrorCode::DeltaEncodingOverflow),
+        ),
+        // The following failures invalidate the track only (§12.1).
+        (&[4, 0], None), // MAX_CACHE_DURATION on an object
+        (&[14, 9], None),
+        (&[0x22, 1], None),
+        (&[0x30, 1], None),
+        (&[2, 1, 0, 2], None),
+        (&[6, 1, 0, 2], None),
+        (&[0x3c, 0, 0, 1], None),
+        (&[0x3e, 0, 0, 1], None),
+        (&[11, 0, 0, 0], None),      // repeated wrapper
+        (&[11, 2, 11, 0], None),     // nested wrapper
+        (&[11, 2, 4, 0], None),      // track-only property inside wrapper
+        (&[2, 1, 9, 2, 2, 1], None), // duplicate across both lists
+        (&[11, 2, 6, 0x80], None),   // incomplete inner value
+    ];
+    for &(body, code) in cases {
+        let n = body.len() as u8;
+        let sg = [&[1, n][..], body, &[1, b'p', 0, 0, 0, 3]].concat();
+        let dg = [&[0x0d, 17, 1, n][..], body, b"p"].concat();
+        let fr = [&[0x3c, 1, 2, 8, n][..], body, &[1, b'p', 0, 0]].concat();
+        let mut buf = BytesMut::from(&sg[..]);
+        let mut fetch_buf = BytesMut::from(&fr[..]);
+        let mut state = initial.clone();
+        let errors = [
+            SubgroupObjectRecord::try_decode_opaque(true, &mut buf).unwrap_err(),
+            ObjectDatagram::decode_opaque(Bytes::from(dg)).unwrap_err(),
+            state.try_decode_opaque(&mut fetch_buf).unwrap_err(),
+            validate_opaque_properties(&Bytes::copy_from_slice(body), location(1, 2)).unwrap_err(),
+        ];
+        assert_eq!(state, initial);
+        assert_eq!(buf, sg);
+        assert_eq!(fetch_buf, fr);
+        if code.is_none() {
+            assert!(matches!(
+                errors[1],
+                MoqFormatError::MalformedObjectProperty {
+                    track_alias: Some(TrackAlias(17)),
+                    ..
+                }
+            ));
+        }
+        for e in errors {
+            assert_eq!(e.is_malformed_track(), code.is_none(), "{body:x?} {e}");
+            if let Some(code) = code {
+                assert_eq!(e.session_error_code(), code, "{body:x?} {e}");
+            }
+        }
+        let mut reader = ByteReader::from_slice(&sg);
+        let error = SubgroupObjectRecord::decode_with(&mut reader, (true, Opaque)).unwrap_err();
+        let (report, remaining) =
+            SubgroupObjectRecord::inspect_prefix_with(Bytes::from(sg.clone()), (true, Opaque));
+        assert_eq!(
+            std::mem::discriminant(&error),
+            std::mem::discriminant(&report.parsed.unwrap_err())
+        );
+        assert_eq!(reader.remaining(), remaining.len());
+        assert_eq!(remaining, &sg[n as usize + 2..]);
+        assert!(!report.tree.diagnostics.is_empty());
+        assert!(
+            report
+                .tree
+                .diagnostics
+                .iter()
+                .all(|d| d.span.end <= BitPos::from_byte(2 + n as usize))
+        );
+    }
+}
+
+#[test]
+fn opaque_id_gaps_are_checked_against_absolute_locations_in_both_lists() {
+    for body in [
+        &[0x3c, 3][..],
+        &[0x3e, 3],
+        &[11, 2, 0x3c, 3],
+        &[11, 2, 0x3e, 3],
+    ] {
+        let n = body.len() as u8;
+        let dg = [&[0x09, 17, 2, 2, n][..], body, b"p"].concat();
+        let fr = [&[0x3c, 2, 2, 8, n][..], body, &[0]].concat();
+        let mut state = FetchStreamState::new(GroupOrder::Ascending);
+        assert!(
+            ObjectDatagram::decode_opaque(Bytes::from(dg))
+                .unwrap_err()
+                .is_malformed_track()
+        );
+        assert!(
+            state
+                .try_decode_opaque(&mut BytesMut::from(&fr[..]))
+                .unwrap_err()
+                .is_malformed_track()
+        );
+        let sg = [&[0, n][..], body, &[1, b'p']].concat();
+        let (record, raw) =
+            SubgroupObjectRecord::try_decode_opaque(true, &mut BytesMut::from(&sg[..]))
+                .unwrap()
+                .unwrap();
+        assert!(
+            validate_opaque_properties(&raw, location(2, 2))
+                .unwrap_err()
+                .is_malformed_track()
+        );
+        let id = record.object_id(Some(ObjectId(2))).unwrap();
+        validate_opaque_properties(&raw, location(3, id.0)).unwrap();
+    }
+}
+
+#[test]
+fn opaque_writes_validate_raw_bytes_status_and_typed_kvp_agreement_before_commit() {
+    let mut sg = SubgroupObjectRecord {
+        object_id_delta: 0,
+        properties: Vec::new(),
+        status: ObjectStatus::Normal,
+        payload: Bytes::new(),
+    };
+    let mut dg = ObjectDatagram::decode_exact(&[0x0c, 17, 2, b'x'][..]).unwrap();
+    let mut state = FetchStreamState::new(GroupOrder::Ascending);
+    let record = object(2, Some(1), 0, 1, b"x");
+    let initial = state.clone();
+    let mut output = BytesMut::from(&b"prefix"[..]);
+    for raw in [&[0x79, 1][..], &[0x78], &[11, 1, 8], &[4, 0], &[6, 1, 0, 1]] {
+        let raw = Bytes::copy_from_slice(raw);
+        let mut w = ByteWriter::new(&mut output);
+        assert!(sg.encode_opaque(&mut w, true, &raw).is_err());
+        assert!(dg.encode_opaque(&mut w, &raw).is_err());
+        assert!(state.encode_opaque(&record, &mut w, &raw).is_err());
+        assert_eq!(state, initial);
+        assert_eq!(output.as_ref(), b"prefix");
+    }
+    let raw = Bytes::from_static(&[0x80, 16, 0x80, 6]);
+    let mut w = ByteWriter::new(&mut output);
+    assert!(sg.encode_opaque(&mut w, false, &raw).is_err());
+    sg.status = ObjectStatus::EndOfTrack;
+    assert!(matches!(
+        sg.encode_opaque(&mut w, true, &raw),
+        Err(MoqFormatError::InvalidObjectStatus { .. })
+    ));
+    dg.properties = vec![LocProperty::Timestamp(7)];
+    assert!(dg.encode_opaque(&mut w, &raw).is_err());
+    assert!(dg.encode_opaque(&mut w, &Bytes::new()).is_err());
+    assert!(
+        state
+            .encode_opaque(&gap(FetchRangeKind::Gone, 1, 1), &mut w, &raw)
+            .is_err()
+    );
+    assert_eq!(state, initial);
+    assert_eq!(output.as_ref(), b"prefix");
+    dg.properties = vec![LocProperty::Timestamp(6)];
+    dg.encode_opaque(&mut ByteWriter::new(&mut output), &raw)
+        .unwrap();
+    assert_eq!(&output[6..], &[0x0d, 17, 2, 4, 0x80, 16, 0x80, 6, b'x']);
 }
 
 #[test]

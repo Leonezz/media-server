@@ -13,7 +13,7 @@ use std::{
 
 use moq_adapter::egress::{SubscriptionRange, SubscriptionSettings};
 use moq_formats::{
-    primitives::{FullTrackName, Location, RequestId, TrackAlias},
+    primitives::{FullTrackName, Location, PublisherPriority, RequestId, TrackAlias},
     transport::{
         error_codes::{PublishDoneCode, RequestErrorCode},
         messages::{PublishStateNotifyMessage, RequestUpdateMessage},
@@ -66,6 +66,7 @@ pub(super) struct Subscription {
     // later status notification or a fill must not move the live boundary.
     live: SubscriptionRange,
     dynamic_groups: bool,
+    default_priority: PublisherPriority,
     largest: Option<Location>,
     initial_fill: Option<LocationFilter>,
     sent: VecDeque<SentUpdate>,
@@ -132,6 +133,7 @@ impl MoqtSessionEngine {
                 settings,
                 live: SubscriptionRange::new(settings.filter, None),
                 dynamic_groups: false,
+                default_priority: PublisherPriority::default(),
                 largest: None,
                 initial_fill,
                 sent: VecDeque::new(),
@@ -158,6 +160,7 @@ impl MoqtSessionEngine {
         sub.largest = largest;
         sub.live = SubscriptionRange::new(sub.settings.filter, largest);
         sub.dynamic_groups = properties.dynamic_groups;
+        sub.default_priority = properties.default_publisher_priority;
         sub.drain_timeout = sub
             .drain_timeout
             .max(properties.subgroup_delivery_timeout.unwrap_or_default())
@@ -213,6 +216,7 @@ impl MoqtSessionEngine {
         if let Some(sub) = self.subscriptions.get_mut(&id) {
             sub.largest = largest;
             sub.dynamic_groups = properties.dynamic_groups;
+            sub.default_priority = properties.default_publisher_priority;
             sub.drain_timeout = sub
                 .drain_timeout
                 .max(properties.subgroup_delivery_timeout.unwrap_or_default())

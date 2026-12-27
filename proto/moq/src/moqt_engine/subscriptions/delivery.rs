@@ -95,14 +95,17 @@ impl MoqtSessionEngine {
             return;
         }
         sub.phase = Phase::Finishing(alias, code);
+        // An asynchronous upstream FETCH can still be outstanding when
+        // the publisher ends. Account for its abort before PUBLISH_DONE.
+        self.abort_pending_fills(id);
         let groups: Vec<_> = self
             .outbound_subgroups
             .keys()
             .filter(|key| key.track_alias == alias)
-            .map(|key| key.group_id)
+            .copied()
             .collect();
-        for group in groups {
-            self.finish_subgroup(alias, group);
+        for key in groups {
+            self.finish_subgroup_stream(key);
         }
         self.send_done_if_drained(id);
     }

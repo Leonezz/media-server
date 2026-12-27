@@ -79,6 +79,12 @@ impl MoqtSessionEngine {
             .retain(|key| retained.contains(&key.track_alias));
     }
 
+    pub(in crate::moqt_engine) fn active_egress_alias(&self, alias: TrackAlias) -> bool {
+        self.subscriptions.values().any(|sub| {
+            sub.role == super::Role::Publisher && sub.phase == super::Phase::Active(alias)
+        })
+    }
+
     pub(in crate::moqt_engine) fn egress_owner(&self, alias: TrackAlias) -> Option<RequestId> {
         self.subscriptions.iter().find_map(|(&id, sub)| {
             (sub.role == super::Role::Publisher && sub.phase.alias() == Some(alias)).then_some(id)

@@ -6,9 +6,11 @@ use moq_formats::{
     transport::{
         data_streams::{FetchHeader, FetchObjectRecord, FetchRangeKind, FetchStreamState},
         error_codes::{RequestErrorCode, SessionErrorCode},
-        kvp::RawKeyValuePair,
-        messages::{MSG_FETCH, RequestOkMessage, RequestStreamMessage},
-        params::{GroupOrder, MessageParameter},
+        kvp::{RawKeyValuePair, RawParamValue},
+        messages::{
+            DEFAULT_MAX_CONTROL_MESSAGE_SIZE, MSG_FETCH, RequestOkMessage, RequestStreamMessage,
+        },
+        params::{GroupOrder, MessageParameter, TrackPropertySummary},
     },
 };
 use tokio_util::bytes::{Bytes, BytesMut};
@@ -35,29 +37,102 @@ enum Stage {
     ResetAfterHeader,
 }
 
+enum FetchSource<'a> {
+    Media(&'a FetchWindow),
+    /// Already in the requested order. A range marker describes a gap
+    /// relative to its predecessor, so even a stable sort could change it.
+    Relay(&'a [(FetchObjectRecord, Bytes)]),
+}
+
+fn encode_fetch_ok(
+    largest: Option<Location>,
+    track_properties: Vec<RawKeyValuePair>,
+) -> Result<(&'static str, Bytes), RequestErrorCode> {
+    // Each key takes at least one octet. Bound the count and byte strings
+    // before the control codec copies them and checks the exact framed size.
+    let mut remaining = (DEFAULT_MAX_CONTROL_MESSAGE_SIZE as usize)
+        .checked_sub(track_properties.len())
+        .ok_or(RequestErrorCode::ExcessiveLoad)?;
+    for pair in &track_properties {
+        if let RawParamValue::Bytes(value) = &pair.value {
+            remaining = remaining
+                .checked_sub(value.len())
+                .ok_or(RequestErrorCode::ExcessiveLoad)?;
+        }
+    }
+    let summary = TrackPropertySummary::parse(&track_properties)
+        .map_err(|_| RequestErrorCode::MalformedTrack)?;
+    if summary.malformed {
+        return Err(RequestErrorCode::MalformedTrack);
+    }
+    if !summary.mandatory_types.is_empty() {
+        return Err(RequestErrorCode::UnsupportedExtension);
+    }
+    let ok = RequestStreamMessage::RequestOk(RequestOkMessage {
+        parameters: largest
+            .map(MessageParameter::LargestObject)
+            .into_iter()
+            .collect(),
+        track_properties,
+    });
+    let bytes = ok
+        .encode_to_bytes()
+        .map_err(|_| RequestErrorCode::ExcessiveLoad)?;
+    Ok((ok.message_name(), bytes))
+}
+
 /// Prepare bytes before committing the response. A valid empty range still
-/// sends its header and FIN. Descending order reverses groups, never objects.
+/// sends its header and FIN.
 fn encode_fetch(
     request_id: RequestId,
     order: GroupOrder,
-    window: &FetchWindow,
+    source: FetchSource<'_>,
+    budget: usize,
 ) -> MoqProtoResult<Bytes> {
     let mut data = BytesMut::new();
     let mut writer = ByteWriter::new(&mut data);
     FetchHeader { request_id }.encode(&mut writer)?;
+    if writer.len() > budget {
+        return Err(MoqProtoError::RequestUnavailable);
+    }
     let mut state = FetchStreamState::new(order);
-    let mut append = |record: FetchObjectRecord| -> MoqProtoResult<()> {
-        if let FetchObjectRecord::Object { payload, .. } = &record
-            && payload.len() > MAX_QUEUED_STREAM_BYTES.saturating_sub(writer.len())
-        {
+    let mut append = |record: &FetchObjectRecord, raw: Option<&Bytes>| -> MoqProtoResult<()> {
+        let payload_len = match record {
+            FetchObjectRecord::Object { payload, .. } => payload.len(),
+            _ => 0,
+        };
+        // Charge the large slices before copying them, then check the
+        // actual delta-coded header and property lengths as well.
+        if payload_len.saturating_add(raw.map_or(0, Bytes::len)) > budget - writer.len() {
             return Err(MoqProtoError::RequestUnavailable);
         }
-        state.encode(&record, &mut writer)?;
-        if writer.len() > MAX_QUEUED_STREAM_BYTES {
+        match raw {
+            Some(properties) => state.encode_opaque(record, &mut writer, properties)?,
+            None => state.encode(record, &mut writer)?,
+        }
+        if writer.len() > budget {
             return Err(MoqProtoError::RequestUnavailable);
         }
         Ok(())
     };
+    match source {
+        FetchSource::Media(window) => append_window(order, window, |record| append(&record, None))?,
+        FetchSource::Relay(records) => {
+            for (record, raw) in records {
+                append(record, Some(raw))?;
+            }
+        }
+    }
+    Ok(data.freeze())
+}
+
+/// Media windows are stored in ascending order. Descending order reverses
+/// groups, never objects within a group.
+fn append_window(
+    order: GroupOrder,
+    window: &FetchWindow,
+    mut append: impl FnMut(FetchObjectRecord) -> MoqProtoResult<()>,
+) -> MoqProtoResult<()> {
     let gone = |end| FetchObjectRecord::EndOfRange {
         kind: FetchRangeKind::Gone,
         end,
@@ -122,7 +197,7 @@ fn encode_fetch(
             }))?;
         }
     }
-    Ok(data.freeze())
+    Ok(())
 }
 
 impl MoqtSessionEngine {
@@ -174,6 +249,44 @@ impl MoqtSessionEngine {
         track_properties: Vec<RawKeyValuePair>,
         window: &FetchWindow,
     ) -> bool {
+        self.respond_fetch(
+            id,
+            order,
+            largest,
+            track_properties,
+            FetchSource::Media(window),
+        )
+    }
+
+    /// Send a complete, authorized FETCH selection in wire order (§§3.2, 7.9).
+    /// Each record carries its original property body without the length prefix.
+    /// Indicators have an empty body. The caller resolves the requested range
+    /// and whether it includes the largest object before offering the batch.
+    pub fn accept_object_fetch(
+        &mut self,
+        id: RequestId,
+        order: GroupOrder,
+        largest: Option<Location>,
+        track_properties: Vec<RawKeyValuePair>,
+        records: &[(FetchObjectRecord, Bytes)],
+    ) -> bool {
+        self.respond_fetch(
+            id,
+            order,
+            largest,
+            track_properties,
+            FetchSource::Relay(records),
+        )
+    }
+
+    fn respond_fetch(
+        &mut self,
+        id: RequestId,
+        order: GroupOrder,
+        largest: Option<Location>,
+        track_properties: Vec<RawKeyValuePair>,
+        source: FetchSource<'_>,
+    ) -> bool {
         let Some(sid) = self.pending_peer_stream(id, MSG_FETCH) else {
             return false;
         };
@@ -185,7 +298,15 @@ impl MoqtSessionEngine {
             );
             return false;
         }
-        let bytes = match encode_fetch(id, order, window) {
+        let (name, ok) = match encode_fetch_ok(largest, track_properties) {
+            Ok(response) => response,
+            Err(code) => {
+                self.reject_request(id, code, "cannot encode FETCH response");
+                return false;
+            }
+        };
+        let budget = self.fetch_byte_budget().saturating_sub(ok.len());
+        let bytes = match encode_fetch(id, order, source, budget) {
             Ok(bytes) => bytes,
             Err(error) => {
                 let code = match error {
@@ -196,14 +317,7 @@ impl MoqtSessionEngine {
                 return false;
             }
         };
-        let ok = RequestStreamMessage::RequestOk(RequestOkMessage {
-            parameters: largest
-                .map(MessageParameter::LargestObject)
-                .into_iter()
-                .collect(),
-            track_properties,
-        });
-        if !self.write_response(sid, ok, true) {
+        if !self.write_encoded_response(sid, name, ok, true) {
             return false;
         }
         self.finish_peer_request(id);
@@ -219,6 +333,21 @@ impl MoqtSessionEngine {
     }
 
     pub fn fulfill_fill(&mut self, id: RequestId, order: GroupOrder, window: &FetchWindow) -> bool {
+        self.respond_fill(id, order, FetchSource::Media(window))
+    }
+
+    /// Deliver a previously accepted subscription or update's fill. A failed
+    /// batch resets only the fill after its FETCH_HEADER (§3.4.1).
+    pub fn fulfill_object_fill(
+        &mut self,
+        id: RequestId,
+        order: GroupOrder,
+        records: &[(FetchObjectRecord, Bytes)],
+    ) -> bool {
+        self.respond_fill(id, order, FetchSource::Relay(records))
+    }
+
+    fn respond_fill(&mut self, id: RequestId, order: GroupOrder, source: FetchSource<'_>) -> bool {
         if !self
             .outbound_fetches
             .get(&id)
@@ -226,7 +355,7 @@ impl MoqtSessionEngine {
         {
             return false;
         }
-        match encode_fetch(id, order, window) {
+        match encode_fetch(id, order, source, self.fetch_byte_budget()) {
             Ok(bytes) => {
                 self.outbound_fetches
                     .get_mut(&id)
@@ -239,6 +368,40 @@ impl MoqtSessionEngine {
                 self.abort_fill(id);
                 false
             }
+        }
+    }
+
+    /// Several requests may finish before the next driver poll. Reserve only
+    /// the remaining stream bytes so their batches cannot each claim the limit.
+    fn fetch_byte_budget(&self) -> usize {
+        self.pending_actions
+            .iter()
+            .filter_map(|action| match action {
+                MoqtTransportAction::OpenBiRequestStream { initial_bytes, .. }
+                | MoqtTransportAction::OpenUniDataStream { initial_bytes, .. } => {
+                    Some(initial_bytes.len())
+                }
+                MoqtTransportAction::WriteStream { bytes, .. } => Some(bytes.len()),
+                _ => None,
+            })
+            .chain(self.pending_subgroup_bytes())
+            .fold(MAX_QUEUED_STREAM_BYTES, usize::saturating_sub)
+    }
+
+    /// A subscription can end while a relay is still waiting for upstream
+    /// history. Account for those promised fills before fixing the stream
+    /// count in PUBLISH_DONE. Already queued or opened streams drain normally.
+    pub(super) fn abort_pending_fills(&mut self, subscription: RequestId) {
+        let pending: Vec<_> = self
+            .outbound_fetches
+            .iter()
+            .filter_map(|(&id, fetch)| {
+                (fetch.subscription == Some(subscription) && fetch.stage == Stage::AwaitingFill)
+                    .then_some(id)
+            })
+            .collect();
+        for id in pending {
+            self.abort_fill(id);
         }
     }
 
@@ -302,6 +465,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relay_budget_charges_header_properties_payload_and_range_indicators() {
+        let records = [
+            (
+                FetchObjectRecord::Object {
+                    group_id: GroupId(0),
+                    object_id: ObjectId(0),
+                    subgroup_id: None,
+                    publisher_priority: Default::default(),
+                    properties: vec![],
+                    payload: Bytes::from_static(b"payload"),
+                },
+                Bytes::from_static(&[0x80, 0x60, 0x80, 6]),
+            ),
+            (FetchObjectRecord::EndOfGroup, Bytes::new()),
+        ];
+        let encode = |budget| {
+            encode_fetch(
+                RequestId(u64::MAX),
+                GroupOrder::Ascending,
+                FetchSource::Relay(&records),
+                budget,
+            )
+        };
+        let wire = encode(MAX_QUEUED_STREAM_BYTES).unwrap();
+        for budget in 0..wire.len() {
+            assert!(matches!(
+                encode(budget),
+                Err(MoqProtoError::RequestUnavailable)
+            ));
+        }
+        assert_eq!(encode(wire.len()).unwrap(), wire);
+    }
+
+    #[test]
     fn descending_gone_never_expands_a_finite_last_group() {
         let publisher = MoqEgressEngine::with_initial_group(2, GroupId(9));
         let last = Location {
@@ -309,7 +506,13 @@ mod tests {
             object: ObjectId(3),
         };
         let window = publisher.fetch_window(MoqStandardTrackKind::Video, Location::ZERO, last);
-        let wire = encode_fetch(RequestId(2), GroupOrder::Descending, &window).unwrap();
+        let wire = encode_fetch(
+            RequestId(2),
+            GroupOrder::Descending,
+            FetchSource::Media(&window),
+            MAX_QUEUED_STREAM_BYTES,
+        )
+        .unwrap();
         let mut reader = ByteReader::new(wire);
         assert_eq!(
             UniStreamHeader::decode(&mut reader).unwrap(),

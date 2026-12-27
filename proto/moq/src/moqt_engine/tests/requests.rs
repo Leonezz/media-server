@@ -534,6 +534,10 @@ fn invalid_filters_and_unsupported_tracks_are_rejected_before_admission() {
             RequestErrorCode::DoesNotExist,
         ),
         (
+            &b"\x03\x07\x00\x01\x01.\x01t\x00"[..],
+            RequestErrorCode::DoesNotExist,
+        ),
+        (
             &[3, 9, 0, 0, 1, b't', 1, 0x26, 2, 0, 0][..],
             RequestErrorCode::InvalidFilter,
         ),

@@ -208,6 +208,11 @@ impl MoqtSessionEngine {
         if self.local.by_id.len() >= MAX_PENDING_STREAMS {
             return Err(MoqProtoError::RequestUnavailable);
         }
+        if super::peer_requests::namespace(&msg)
+            .is_some_and(|ns| ns.is_unavailable_to_application())
+        {
+            return Err(MoqProtoError::Protocol("unavailable namespace"));
+        }
         // Nothing is registered before validation and encoding have succeeded.
         msg.validate_filter_ranges(self.control.peer_filter_ranges)
             .map_err(|_| MoqProtoError::Protocol("unsupported filter ranges"))?;
@@ -515,6 +520,10 @@ impl MoqtSessionEngine {
     /// §6.4.2.3. A request queued for stream credit can be withdrawn locally.
     /// Once opened, stop both directions. A FIN alone would leave it running.
     pub fn cancel_request(&mut self, id: RequestId) {
+        self.cancel_local_request(id, StreamResetErrorCode::Cancelled);
+    }
+
+    pub(super) fn cancel_local_request(&mut self, id: RequestId, code: StreamResetErrorCode) {
         self.retire_request(id);
         let Some(mut req) = self.local.remove(id) else {
             return;
@@ -525,7 +534,7 @@ impl MoqtSessionEngine {
                 self.local.by_id.insert(id, req);
                 return;
             }
-            self.abort_request_stream(stream_id, StreamResetErrorCode::Cancelled);
+            self.abort_request_stream(stream_id, code);
             if let RequestState::Subscribe {
                 track,
                 accepted: false,
@@ -579,7 +588,12 @@ impl MoqtSessionEngine {
             && let Some(stream_id) = req.stream_id
         {
             if reset {
-                self.abort_request_stream(stream_id, StreamResetErrorCode::Cancelled);
+                let reset_code = if code == RequestErrorCode::MalformedTrack {
+                    StreamResetErrorCode::MalformedTrack
+                } else {
+                    StreamResetErrorCode::Cancelled
+                };
+                self.abort_request_stream(stream_id, reset_code);
             } else {
                 self.send_fin(stream_id);
             }
@@ -729,6 +743,15 @@ impl MoqtSessionEngine {
                         );
                     }
                     let properties = match TrackPropertySummary::parse(&ok.track_properties) {
+                        Ok(p) if !p.malformed && !p.mandatory_types.is_empty() => {
+                            return self.fail_request(
+                                id,
+                                RequestErrorCode::UnsupportedExtension,
+                                0,
+                                None,
+                                true,
+                            );
+                        }
                         Ok(properties) if !properties.malformed => properties,
                         Ok(_) => {
                             return self.fail_request(
@@ -765,6 +788,15 @@ impl MoqtSessionEngine {
                     }
                     if !ok.track_properties.is_empty() {
                         match TrackPropertySummary::parse(&ok.track_properties) {
+                            Ok(p) if !p.malformed && !p.mandatory_types.is_empty() => {
+                                return self.fail_request(
+                                    id,
+                                    RequestErrorCode::UnsupportedExtension,
+                                    0,
+                                    None,
+                                    true,
+                                );
+                            }
                             Ok(properties) if !properties.malformed => {}
                             Ok(_) => {
                                 return self.fail_request(

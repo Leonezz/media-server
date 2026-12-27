@@ -144,7 +144,7 @@ mod tests {
             uni(1),
             &OutboundUniContext::Subgroup {
                 key,
-                track_kind: MoqStandardTrackKind::Video,
+                source: crate::moqt_engine::SubgroupSource::Media(MoqStandardTrackKind::Video),
                 priority: 1,
             },
         );
