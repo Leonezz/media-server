@@ -14,7 +14,7 @@ use codec_h264::nalu_type::NALUType;
 use codec_hevc::nalu::{HevcNalUnit, HevcNaluType};
 use codec_mp3::{Mp3Header, MpegVersion};
 use codec_opus::head::OpusChannelMapping;
-use codec_vvc::{VvcAccessUnit, VvcConfig, VvcNaluType};
+use codec_vvc::{VvcAccessUnit, VvcConfig, VvcNaluType, VvcSuffixHistory};
 use media_core::MediaFrame;
 use mpegts_formats::{
     AdaptationField, OpusAudioHeader, PatProgram, PatSection, Pcr, PesHeader, Pid, PmtSection,
@@ -78,10 +78,12 @@ enum VideoTrackState {
         force_ps: bool,
     },
     Vvc {
-        /// Expected configuration of the next picture.
+        /// Announced base sets and, after a successful write, the active
+        /// prefix sets already delivered on this output.
         config: VvcConfig,
-        /// Only a completed AU can establish inherited suffix APS on this output.
-        in_band: Option<VvcConfig>,
+        /// Active suffix APS actually carried on this output. A source
+        /// snapshot alone can also contain sets from before the join.
+        sent_suffix_aps: VvcSuffixHistory,
         force_ps: bool,
     },
 }
@@ -355,21 +357,23 @@ impl MpegTsMuxer {
                 Ok(())
             }
             VideoConfig::Vvc(cfg) => {
-                let in_band = match &self.video {
-                    Some(VideoTrackState::Vvc { config, .. }) if config == cfg.as_ref() => {
-                        // A demuxer can announce an APS already carried by the
-                        // preceding picture. Do not repeat it before this one.
+                let sent_suffix_aps = match &self.video {
+                    Some(VideoTrackState::Vvc { config, .. }) if config.same_base_sets(cfg) => {
+                        // The AU binds the effective APS. An announcement alone
+                        // neither delivers new prefixes nor refreshes base sets.
                         return Ok(());
                     }
-                    Some(VideoTrackState::Vvc { in_band, .. }) => in_band.clone(),
+                    Some(VideoTrackState::Vvc {
+                        sent_suffix_aps, ..
+                    }) => sent_suffix_aps.clone(),
                     _ => {
                         self.bump_pmt();
-                        None
+                        VvcSuffixHistory::default()
                     }
                 };
                 self.video = Some(VideoTrackState::Vvc {
                     config: cfg.as_ref().clone(),
-                    in_band,
+                    sent_suffix_aps,
                     force_ps: true,
                 });
                 Ok(())
@@ -563,23 +567,33 @@ impl MpegTsMuxer {
         };
         let pid = self.config.video_pid.get();
         let cfg = unit.config();
-        let (inject, in_band) = match &self.video {
+        let random_access = unit.can_start_stream();
+        let (previous, mut sent_suffix_aps) = match &self.video {
             Some(VideoTrackState::Vvc {
                 config,
-                in_band,
+                sent_suffix_aps,
                 force_ps,
             }) => {
-                if config != cfg {
+                if !config.same_base_sets(cfg) {
                     return Err(MpegTsAdapterError::UnsupportedVvc {
                         pid,
                         reason: "access unit does not match the announced VVC configuration",
                     });
                 }
-                (*force_ps || unit.is_random_access(), in_band.as_ref())
+                (
+                    (!*force_ps && !random_access).then_some(config),
+                    sent_suffix_aps.clone(),
+                )
             }
-            _ => (true, None),
+            _ => (None, VvcSuffixHistory::default()),
         };
-        let prepared = prepare_vvc_au(unit, inject, in_band, pid)?;
+        if !sent_suffix_aps.advance(unit) {
+            return Err(MpegTsAdapterError::UnsupportedVvc {
+                pid,
+                reason: "VVC picture needs a suffix APS from a preceding picture",
+            });
+        }
+        let prepared = prepare_vvc_au(unit, previous, pid)?;
         let next = unit
             .config_after_picture()
             .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
@@ -601,11 +615,11 @@ impl MpegTsMuxer {
             self.bump_pmt();
         }
         self.video = Some(VideoTrackState::Vvc {
-            config: next.clone(),
-            in_band: Some(next),
+            config: next,
+            sent_suffix_aps,
             force_ps: false,
         });
-        Ok((out, unit.is_random_access()))
+        Ok((out, random_access))
     }
 
     fn build_h264_au(
@@ -916,40 +930,31 @@ impl MpegTsMuxer {
 // the resulting order and parameter binding again before writing any TS bytes.
 fn prepare_vvc_au(
     unit: &VvcAccessUnit,
-    inject: bool,
-    in_band: Option<&VvcConfig>,
+    previous: Option<&VvcConfig>,
     pid: u16,
 ) -> MpegTsAdapterResult<Option<VideoFrameUnit>> {
     use VvcNaluType::{AudNut, DciNut, OpiNut, PpsNut, PrefixApsNut, SpsNut, SuffixApsNut, VpsNut};
     let config = unit.config();
     let units = unit.units();
-    // A suffix carried by this AU becomes active only *after* its picture.
-    // Even an identical NAL at the end cannot supply a missing prior APS.
-    let mut inherit = false;
-    for aps in config
-        .aps()
-        .iter()
-        .filter(|n| n.header().nal_unit_type == SuffixApsNut)
-    {
-        if !in_band.is_some_and(|prior| prior.aps().contains(aps)) {
-            return Err(MpegTsAdapterError::UnsupportedVvc {
-                pid,
-                reason: "VVC picture needs a suffix APS from a preceding picture",
-            });
-        }
-        inherit = true;
-    }
+    let inherit = unit.required_suffix_aps().next().is_some();
     let has_aud = units
         .first()
         .is_some_and(|(n, ())| n.header().nal_unit_type == AudNut);
+    // On a continuous output only new prefix APS need inserting. Replaying
+    // an unchanged SPS here would invalidate a higher-temporal-ID picture.
+    let changed = previous != Some(config);
     let missing: Vec<_> = config
         .vps()
         .into_iter()
         .chain([config.sps(), config.pps()])
         .chain(config.aps())
         .filter(|set| {
-            inject
-                && set.header().nal_unit_type != SuffixApsNut
+            changed
+                && match set.header().nal_unit_type {
+                    SuffixApsNut => false,
+                    PrefixApsNut => previous.is_none_or(|prior| !prior.aps().contains(set)),
+                    _ => previous.is_none(),
+                }
                 && !units.iter().any(|(n, ())| n == *set)
         })
         .collect();
@@ -980,11 +985,19 @@ fn prepare_vvc_au(
             .count();
         nals.insert(index, set.clone());
     }
-    let prepared = VvcAccessUnit::try_new((!inject || inherit).then(|| config.clone()), nals)
+    let seed = previous
+        .cloned()
+        .or_else(|| inherit.then(|| config.clone()));
+    let prepared = VvcAccessUnit::try_new(seed, nals)
         .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
             frame!("mpegts.mux.vvc.parameter_sets", pid).with_reason(e.diagnostic())
         })?;
-    if prepared.config() != config {
+    if !prepared.config().same_base_sets(config)
+        || config
+            .aps()
+            .iter()
+            .any(|aps| unit.references_aps(aps) && !prepared.config().aps().contains(aps))
+    {
         return Err(MpegTsAdapterError::UnsupportedVvc {
             pid,
             reason: "in-band parameter sets select a different VVC configuration",

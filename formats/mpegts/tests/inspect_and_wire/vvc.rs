@@ -4,12 +4,12 @@ use bytes::{Bytes, BytesMut};
 use mpegts_formats::{
     HierarchyType, MpegTsFormatError, Pid, PmtSection, PmtStream, TsDescriptor, VvcClock,
     VvcClockRatio, VvcHdrWcg, VvcStreamType, VvcTemporalRange, VvcTimingAndHrdDescriptor,
-    VvcTimingInfo, VvcVideoDescriptor, VvcVideoProperties, crc32_mpeg2, descriptor_tag,
+    VvcTimingInfo, VvcVideoDescriptor, VvcVideoProperties, descriptor_tag,
     extension_descriptor_tag, stream_type,
 };
 use wire_codec::{
     BitHit, ByteReader, ByteWriter, FieldRole, NodeStatus, SyntaxTree, SyntaxValue, WireDecode,
-    WireEncode, WireFrame, WireInspect,
+    WireEncode, WireFrame, WireInspect, crc::crc32_mpeg2,
 };
 
 use super::assert_contiguous_coverage;

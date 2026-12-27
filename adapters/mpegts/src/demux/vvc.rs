@@ -16,7 +16,7 @@ use codec_vvc::{
 use media_core::MediaFrame;
 use mpegts_formats::{
     PesHeader, Pid, PmtSection, PmtStream, TsDescriptor, VvcClock, VvcHdrWcg, VvcTimingInfo,
-    stream_id_is_video, stream_type,
+    stream_id, stream_type,
 };
 use smallvec::SmallVec;
 use wire_codec::{WireDecode, nalu::find_annexb_nalu_ranges};
@@ -421,7 +421,7 @@ impl VvcStream {
         let PesState::Body { header, .. } = pes.state else {
             unreachable!()
         };
-        if !stream_id_is_video(header.stream_id) {
+        if !stream_id::is_video(header.stream_id) {
             return Err(self.unsupported("expected a video PES stream_id"));
         }
         if pes.bytes.is_empty()
@@ -520,7 +520,7 @@ impl VvcStream {
         }
         let skip = self.redundant_prefix(stream.units())?;
         let unit = self.assemble(&stream.units()[skip..], seq)?;
-        if self.recovery == Recovery::AwaitingIdr && !unit.is_random_access() {
+        if self.recovery == Recovery::AwaitingIdr && !unit.can_start_stream() {
             return Ok(());
         }
         self.check_declaration(&unit)?;
@@ -574,7 +574,7 @@ impl VvcStream {
                 unit_index: i.checked_sub(skip),
             })
             .collect();
-        let frame_type = if unit.is_random_access() {
+        let frame_type = if unit.can_start_stream() {
             FrameType::KeyFrame
         } else {
             FrameType::CodedFrames

@@ -102,7 +102,7 @@ fn unit_of(frame: &MediaFrame) -> &VvcAccessUnit {
     assert_eq!(frame_info.codec_id, VideoCodecCommon::VVC);
     assert_eq!(
         frame_info.frame_type == FrameType::KeyFrame,
-        unit.is_random_access()
+        unit.can_start_stream()
     );
     unit
 }
@@ -160,7 +160,7 @@ fn video(unit: VvcAccessUnit, pts: u64, dts: u64) -> MediaFrame {
     MediaFrame::Video {
         frame_info: VideoFrameInfo::new(
             VideoCodecCommon::VVC,
-            if unit.is_random_access() {
+            if unit.can_start_stream() {
                 FrameType::KeyFrame
             } else {
                 FrameType::CodedFrames
@@ -187,6 +187,21 @@ fn mux(frames: impl IntoIterator<Item = MediaFrame>, base_timestamp_ticks: u64) 
         muxer.push_frame(&frame, &mut output).unwrap();
     }
     output.freeze()
+}
+
+fn video_pes_random_access(raw: &[u8]) -> Vec<bool> {
+    let (packets, trailing) = raw.as_chunks::<TS_PACKET_LEN>();
+    assert!(trailing.is_empty());
+    packets
+        .iter()
+        .map(|packet| TsPacket::decode_exact(packet.as_slice()).unwrap())
+        .filter(|packet| packet.pid.get() == PID && packet.payload_unit_start_indicator)
+        .map(|packet| {
+            packet
+                .adaptation_field
+                .is_some_and(|af| af.random_access_indicator)
+        })
+        .collect()
 }
 
 #[test]
@@ -475,7 +490,6 @@ fn only_a_discontinuous_pcr_on_the_declared_pid_reanchors_the_program_clock() {
             let pcr = (!change || with_pcr).then(|| Pcr::new(pts - 9000, 0).unwrap());
             let af = AdaptationField {
                 discontinuity_indicator: change && explicit,
-                pcr_flag: pcr.is_some(),
                 pcr,
                 ..Default::default()
             };
@@ -1381,6 +1395,91 @@ fn same_id_sps_replacement_requires_matching_mux_configuration_and_precedes_the_
     assert_eq!(gather(&output, &again[3].framed_slices), changed);
 }
 
+fn tid1_prefix_aps_units() -> [VvcAccessUnit; 2] {
+    use codec_vvc::{VvcNalUnit, VvcNaluHeader, VvcTemporalIdPlus1};
+    use wire_codec::{BitRead, BitWrite, MsbBitWriter, RbspBitReader};
+
+    let units = vtm_units();
+    let mut idr = units[0].clone().into_nals();
+    // NAL bit positions from FFmpeg trace_headers on the VTM SPS. Raise
+    // sps_max_sublayers_minus1 to 1, omit a separate sublayer level and
+    // share the original DPB parameters between both temporal sublayers.
+    let mut original = RbspBitReader::new(idr[1].payload());
+    let mut sps = MsbBitWriter::new();
+    for bit in 16..899 {
+        match bit {
+            56 => sps.write_bits(8, 0).unwrap(), // sublayer level flag + padding
+            111 => sps.write_bit(false),         // sps_sublayer_dpb_params_flag
+            _ => (),
+        }
+        let value = original.read_bit().unwrap();
+        sps.write_bit(bit == 26 || value);
+    }
+    assert!(original.read_bit().unwrap()); // rbsp_stop_one_bit
+    sps.write_rbsp_trailing_bits();
+    idr[1] = VvcNalUnit::try_new(idr[1].header(), sps.into_ebsp_bytes()).unwrap();
+    let tid1 = |nal: &VvcNalUnit| {
+        let header = VvcNaluHeader {
+            nuh_temporal_id_plus1: VvcTemporalIdPlus1::TID1,
+            ..nal.header()
+        };
+        VvcNalUnit::try_new(header, nal.payload().clone()).unwrap()
+    };
+    let aps = tid1(&idr[3]);
+    let first = VvcAccessUnit::try_new(None, idr).unwrap();
+    let mut trail: Vec<_> = units[1].units().iter().map(|(n, ())| tid1(n)).collect();
+    trail.insert(1, aps.clone());
+    let second = VvcAccessUnit::try_new(Some(first.config().clone()), trail).unwrap();
+    assert!(first.config().same_base_sets(second.config()));
+    assert!(!first.config().aps().contains(&aps));
+    assert!(second.references_aps(&aps));
+    [first, second]
+}
+
+#[test]
+fn tid1_prefix_aps_update_does_not_reinsert_tid0_parameter_sets() {
+    let [first, second] = tid1_prefix_aps_units();
+    let raw = mux(
+        [
+            video(first.clone(), 0, 0),
+            video(second.clone(), 3000, 3000),
+        ],
+        BASE,
+    );
+    let frames = trace(&raw, 37, Default::default()).unwrap();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(unit_of(&frames[3].frame), &second);
+    check_source(&raw, &frames[3], 0);
+    assert_eq!(mux(frames.iter().map(|df| df.frame.clone()), BASE), raw);
+
+    // A detached configuration still needs exactly the new prefix in-band.
+    let mut trail = second.clone().into_nals();
+    trail.remove(1);
+    let bare = VvcAccessUnit::try_new(Some(second.config().clone()), trail).unwrap();
+    for announce in [false, true] {
+        let mut input = vec![video(first.clone(), 0, 0)];
+        if announce {
+            input.push(frames[2].frame.clone());
+        }
+        input.push(video(bare.clone(), 3000, 3000));
+        assert_eq!(mux(input, BASE), raw);
+    }
+
+    // Starting a segment still requires the base sets. They cannot be
+    // inserted into a TID1 AU, and a failed attempt must not write bytes.
+    let mut muxer = MpegTsMuxer::new(Default::default()).unwrap();
+    let mut out = BytesMut::new();
+    muxer.push_frame(&video(first, 0, 0), &mut out).unwrap();
+    muxer.mark_segment_boundary();
+    let before = out.clone();
+    muxer.push_frame(&frames[2].frame, &mut out).unwrap();
+    assert!(matches!(
+        muxer.push_frame(&video(second, 3000, 3000), &mut out),
+        Err(MpegTsAdapterError::EncodeVideoAccessUnit(_))
+    ));
+    assert_eq!(out, before);
+}
+
 #[test]
 fn suffix_aps_is_inherited_after_its_picture_for_direct_mux_and_demux_remux() {
     use codec_vvc::{VvcNalUnit, VvcNaluHeader};
@@ -1430,6 +1529,97 @@ fn suffix_aps_is_inherited_after_its_picture_for_direct_mux_and_demux_remux() {
         Err(MpegTsAdapterError::UnsupportedVvc { .. })
     ));
     assert!(output.is_empty());
+
+    // This is a structural IDR, but the LMCS prefix has been removed.
+    // Only a receiver that saw the preceding suffix can use the picture.
+    let mut idr = units[0].clone().into_nals();
+    idr.remove(3);
+    let dependent = VvcAccessUnit::try_new(Some(after), idr).unwrap();
+    assert!(dependent.is_random_access());
+    assert_eq!(dependent.required_suffix_aps().next(), Some(&suffix));
+    let mut hinted_idr = video(dependent.clone(), 3000, 3000);
+    if let MediaFrame::Video { frame_info, .. } = &mut hinted_idr {
+        frame_info.frame_type = FrameType::KeyFrame;
+    }
+    let raw = mux([video(first, 0, 0), hinted_idr], BASE);
+    assert_eq!(video_pes_random_access(&raw), [true, false]);
+    let frames = trace(&raw, 41, Default::default()).unwrap();
+    assert_eq!(unit_of(&frames.last().unwrap().frame), &dependent);
+    assert_eq!(mux(frames.into_iter().map(|df| df.frame), BASE), raw);
+}
+
+#[test]
+fn unused_suffix_aps_allows_idr_entry_without_becoming_available_on_the_new_output() {
+    use codec_vvc::{VvcNalUnit, VvcNaluHeader};
+
+    let units = vtm_units();
+    let mut nals = units[0].clone().into_nals();
+    let mut lmcs = nals[3].payload().to_vec();
+    assert_eq!(lmcs[0], 0x20);
+    lmcs[0] = 0x21; // Same LMCS parameters, APS id 1 instead of 0.
+    let suffix =
+        VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::SuffixApsNut), lmcs.into()).unwrap();
+    nals.push(suffix.clone());
+    let first = VvcAccessUnit::try_new(None, nals).unwrap();
+    let history = first.config_after_picture().unwrap();
+    let idr = VvcAccessUnit::try_new(Some(history.clone()), units[0].clone().into_nals()).unwrap();
+    assert!(idr.config().aps().contains(&suffix));
+    assert_eq!(idr.picture_header().ph_lmcs_aps_id, Some(0));
+
+    // FFmpeg trace_headers locates the two-bit ph_lmcs_aps_id at NAL bit
+    // 31. Its low bit is bit 16 of the payload, after the two-byte header.
+    let mut follow = units[1].clone().into_nals();
+    let mut slice = follow[1].payload().to_vec();
+    slice[2] |= 0x80;
+    follow[1] = VvcNalUnit::try_new(follow[1].header(), slice.into()).unwrap();
+    let dependent = VvcAccessUnit::try_new(Some(history.clone()), follow).unwrap();
+    assert_eq!(dependent.picture_header().ph_lmcs_aps_id, Some(1));
+    let requires_id1 = video(dependent.clone(), 3000, 3000);
+
+    for with_aud in [true, false] {
+        let mut fresh = MpegTsMuxer::new(Default::default()).unwrap();
+        let mut raw = BytesMut::new();
+        let entry = if with_aud {
+            idr.clone()
+        } else {
+            fresh
+                .push_frame(
+                    &MediaFrame::VideoConfig {
+                        timestamp_nano: 0,
+                        config: Box::new(VideoConfig::from(history.clone())),
+                        layer_id: None,
+                    },
+                    &mut raw,
+                )
+                .unwrap();
+            let mut nals = idr.clone().into_nals();
+            nals.remove(0);
+            VvcAccessUnit::try_new(Some(history.clone()), nals).unwrap()
+        };
+        fresh.push_frame(&video(entry, 0, 0), &mut raw).unwrap();
+        let frames = trace(&raw, 61, Default::default()).unwrap();
+        assert_eq!(unit_of(&frames[1].frame), &units[0]);
+        assert_eq!(gather(&raw, &frames[1].framed_slices), VTM[..SECOND]);
+        let before = raw.clone();
+        assert!(matches!(
+            fresh.push_frame(&requires_id1, &mut raw),
+            Err(MpegTsAdapterError::UnsupportedVvc { .. })
+        ));
+        assert_eq!(raw, before);
+    }
+
+    // On a continuous output the original suffix really was delivered.
+    let raw = mux(
+        [
+            video(first, 0, 0),
+            video(idr, 3000, 3000),
+            video(dependent.clone(), 6000, 6000),
+        ],
+        BASE,
+    );
+    let frames = trace(&raw, 97, Default::default()).unwrap();
+    assert_eq!(unit_of(&frames.last().unwrap().frame), &dependent);
+    assert_eq!(video_pes_random_access(&raw), [true, true, false]);
 }
 
 #[test]
@@ -1665,6 +1855,10 @@ fn ffmpeg_vtm_transport_demux_remux_and_pixel_equivalence() {
                 "0:v:0",
                 "-pix_fmt",
                 "yuv420p10le",
+                // A two-picture TS is too short for frame-rate estimation.
+                // Compare decoded pictures without CFR duplication.
+                "-fps_mode",
+                "passthrough",
                 "-f",
                 "rawvideo",
                 "pipe:1",
@@ -1675,4 +1869,10 @@ fn ffmpeg_vtm_transport_demux_remux_and_pixel_equivalence() {
     let reference = pixels("vvc", VTM);
     assert_eq!(reference.len(), 3 * 128 * 96 * 3);
     assert!(pixels("mpegts", &remuxed) == reference);
+
+    let [first, second] = tid1_prefix_aps_units();
+    let raw = mux([video(first, 0, 0), video(second, 3000, 3000)], BASE);
+    let decoded = pixels("mpegts", &raw);
+    assert_eq!(decoded.len(), 2 * 128 * 96 * 3);
+    assert!(decoded == reference[..decoded.len()]);
 }

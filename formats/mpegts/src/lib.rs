@@ -7,7 +7,7 @@ pub mod psi;
 
 pub use errors::{MpegTsFormatError, MpegTsFormatResult};
 pub use mpeg2_formats::{
-    PES_START_CODE_PREFIX, PtsDtsFlags, TIMESTAMP_33_MAX, Timestamp33, stream_id,
+    PES_START_CODE_PREFIX, PtsDtsFlags, TIMESCALE, TIMESTAMP_33_MAX, Timestamp33, stream_id,
 };
 pub use packet::{
     AdaptationField, AdaptationFieldControl, DVB_RS_PARITY_LEN, M2TS_EXTRA_HEADER_LEN,

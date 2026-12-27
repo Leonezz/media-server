@@ -417,7 +417,7 @@ impl VvcVideoDescriptor {
     }
 }
 
-/// H.222.0 V9 §2.6.132 maps the system clock to the VVC time scale by N/K.
+/// Ratio N/K mapping the system clock frequency to the VVC time scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "vvc_clock_ratio", spec = media_standards::H222_0_V9, syntax = "2.6.131", semantics = "2.6.132")]
 pub struct VvcClockRatio {
