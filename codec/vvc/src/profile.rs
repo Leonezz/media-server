@@ -1,7 +1,7 @@
 //! Profile-tier-level with profileTierPresentFlag set (SPS and DCI).
 
 use crate::{VvcCodecError, VvcCodecResult};
-use wire_codec::{BitCursor, FieldSpec, WireSchema};
+use wire_codec::{BitCursor, BitWrite, FieldSpec, MsbBitWriter, WireSchema};
 
 const GCI_EXTRA_FLAGS: u8 = 6;
 
@@ -61,6 +61,36 @@ macro_rules! general_constraints {
         ];
 
         impl VvcGeneralConstraints {
+            fn encode(&self, w: &mut impl BitWrite) -> VvcCodecResult<()> {
+                let f = &Self::F;
+                let depth = self.gci_sixteen_minus_max_bitdepth_constraint_idc;
+                if depth > 8 {
+                    return Err(VvcCodecError::invalid(f.gci_sixteen_minus_max_bitdepth_constraint_idc, depth));
+                }
+                let reserved = self.gci_reserved_bit.len();
+                if (self.additional.is_none() && reserved != 0)
+                    || reserved > usize::from(u8::MAX - GCI_EXTRA_FLAGS)
+                {
+                    return Err(VvcCodecError::invalid(f.gci_num_additional_bits, reserved as u64));
+                }
+                $(w.write_bit(self.$first);)*
+                w.write_bits(4, u64::from(depth))?;
+                w.write_bits(2, u64::from(self.gci_three_minus_max_chroma_format_constraint_idc))?;
+                $(w.write_bit(self.$second);)*
+                w.write_bits(2, u64::from(self.gci_three_minus_max_log2_ctu_size_constraint_idc))?;
+                $(w.write_bit(self.$third);)*
+                if let Some(extra) = &self.additional {
+                    w.write_bits(8, u64::from(GCI_EXTRA_FLAGS) + reserved as u64)?;
+                    $(w.write_bit(extra.$extra);)*
+                    for &bit in &self.gci_reserved_bit {
+                        w.write_bit(bit);
+                    }
+                } else {
+                    w.write_bits(8, 0)?;
+                }
+                Ok(())
+            }
+
             fn decode(b: &mut impl BitCursor) -> VvcCodecResult<Self> {
                 let f = &Self::F;
                 $(let $first = b.bit(f.$first)?;)*
@@ -218,11 +248,26 @@ pub struct VvcProfileTierLevel {
 }
 
 impl VvcProfileTierLevel {
-    pub(crate) fn decode(b: &mut impl BitCursor, max_tid: u8) -> VvcCodecResult<Self> {
+    /// Encode the raw byte-aligned constraint block used by interop-constraints,
+    /// without NAL emulation prevention or transport-specific Base64 encoding.
+    pub fn encode_constraints(&self) -> VvcCodecResult<bytes::Bytes> {
+        let mut w = MsbBitWriter::new();
+        w.write_bit(self.ptl_frame_only_constraint_flag);
+        w.write_bit(self.ptl_multilayer_enabled_flag);
+        w.write_bit(self.constraints.is_some());
+        if let Some(constraints) = &self.constraints {
+            constraints.encode(&mut w)?;
+        }
+        w.byte_align_zero();
+        Ok(w.into_bytes())
+    }
+
+    /// The byte-aligned PTL constraint block shared by profile_tier_level()
+    /// and the RFC 9328 interop-constraints parameter.
+    pub fn decode_constraints(
+        b: &mut impl BitCursor,
+    ) -> VvcCodecResult<(bool, bool, Option<VvcGeneralConstraints>)> {
         let f = &Self::F;
-        let general_profile_idc = b.u8_bits(f.general_profile_idc, 7)?;
-        let general_tier_flag = b.bit(f.general_tier_flag)?;
-        let general_level_idc = b.u8_bits(f.general_level_idc, 8)?;
         let ptl_frame_only_constraint_flag = b.bit(f.ptl_frame_only_constraint_flag)?;
         let ptl_multilayer_enabled_flag = b.bit(f.ptl_multilayer_enabled_flag)?;
         let constraints = b.scope(f.general_constraints_info, |b| {
@@ -235,6 +280,20 @@ impl VvcProfileTierLevel {
             }
             Ok::<_, VvcCodecError>(constraints)
         })?;
+        Ok((
+            ptl_frame_only_constraint_flag,
+            ptl_multilayer_enabled_flag,
+            constraints,
+        ))
+    }
+
+    pub(crate) fn decode(b: &mut impl BitCursor, max_tid: u8) -> VvcCodecResult<Self> {
+        let f = &Self::F;
+        let general_profile_idc = b.u8_bits(f.general_profile_idc, 7)?;
+        let general_tier_flag = b.bit(f.general_tier_flag)?;
+        let general_level_idc = b.u8_bits(f.general_level_idc, 8)?;
+        let (ptl_frame_only_constraint_flag, ptl_multilayer_enabled_flag, constraints) =
+            Self::decode_constraints(b)?;
         let mut sublayer_level_idc = vec![None; usize::from(max_tid)];
         for i in (0..max_tid).rev() {
             let present = b.scope_indexed(f.sublayer, u32::from(i), |b| {

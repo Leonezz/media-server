@@ -59,10 +59,22 @@ impl Rejection {
     #[track_caller]
     fn track(kind: MoqStandardTrackKind, code: RequestErrorCode) -> Self {
         if code == RequestErrorCode::NotSupported {
-            let cause = MoqAdapterError::UnsupportedAudioCodec;
+            let (cause, phrase) = match kind {
+                MoqStandardTrackKind::Audio => {
+                    (MoqAdapterError::UnsupportedAudioCodec, UNSUPPORTED_AUDIO)
+                }
+                MoqStandardTrackKind::Video => (
+                    MoqAdapterError::UnsupportedVideoCodec,
+                    "unsupported video codec",
+                ),
+                MoqStandardTrackKind::Catalog => (
+                    MoqAdapterError::UnsupportedCodec("catalog"),
+                    "no supported media codec",
+                ),
+            };
             let context =
                 frame!("moq.select_track", track = kind.track_name()).with_reason(cause.reason());
-            return Self::new(code, UNSUPPORTED_AUDIO).caused_by(cause, context);
+            return Self::new(code, phrase).caused_by(cause, context);
         }
         Self::new(code, "track request could not be served")
     }

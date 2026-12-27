@@ -512,6 +512,43 @@ async fn first_readers_wait_for_the_entire_initial_gop_before_live_delivery() {
 }
 
 #[tokio::test]
+async fn unsupported_announced_video_rejects_status_subscribe_and_fetch_without_pinning() {
+    for codec in [VideoCodecCommon::VVC, VideoCodecCommon::AV2] {
+        let mut session = Session::new().await;
+        let id = StreamIdentifier::new("live".into(), "a".into()).unwrap();
+        let mut request = CenterPublish::new(PublishProtocol::RTMP, id);
+        request.track_ids.announced_video_codec = Some(codec);
+        request.track_ids.complete = true;
+        let publisher = session.center.publish(request).await.unwrap();
+        for (base, kind, phrase) in [
+            (0, "video", "unsupported video codec"),
+            (6, "catalog", "no supported media codec"),
+        ] {
+            for request in [
+                status(base, "a", kind),
+                subscribe(base + 2, "a", kind),
+                fetch_track(base + 4, "a", kind),
+            ] {
+                let (reply, actions) = session.request(request).await;
+                let Message::RequestError(error) = reply else {
+                    panic!("unexpected response {reply:?}")
+                };
+                assert_eq!(error.error_code, RequestErrorCode::NotSupported);
+                assert_eq!(error.reason_phrase, phrase);
+                assert!(actions.is_empty());
+                assert!(session.bindings.egress().is_none());
+            }
+        }
+        assert!(matches!(
+            session.request(announce(12, "other")).await.0,
+            Message::RequestOk(_)
+        ));
+        session.bindings.close().await;
+        publisher.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn status_does_not_create_a_reader_and_agrees_with_the_exhaustive_track_list() {
     let service = Service::new(2);
     let mut request = CenterPublish::new(

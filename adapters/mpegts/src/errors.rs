@@ -20,6 +20,9 @@ pub enum MpegTsAdapterError {
     #[error("hevc codec error: {0}")]
     Hevc(#[from] codec_hevc::errors::HevcCodecError),
 
+    #[error("unsupported VVC transport on PID {pid:#06x}: {reason}")]
+    UnsupportedVvc { pid: u16, reason: &'static str },
+
     #[error("aac codec error: {0}")]
     Aac(#[from] codec_aac::errors::AACCodecError),
 
@@ -128,6 +131,7 @@ impl Diagnostic for MpegTsAdapterError {
             Self::CodecCommon(ref error) => return error.diagnostic(),
             Self::H264(ref error) => return error.diagnostic(),
             Self::Hevc(ref error) => return error.diagnostic(),
+            Self::UnsupportedVvc { pid, reason } => reason!("mpegts.unsupported_vvc", pid, reason),
             Self::Aac(ref error) => return error.diagnostic(),
             Self::Mp3(ref error) => return error.diagnostic(),
             Self::Ac3(ref error) => return error.diagnostic(),

@@ -12,7 +12,10 @@ use media_core::{
 };
 use mp4_adapter::errors::Mp4AdapterError;
 
-use crate::{engine::HttpFmp4DemuxEngine, errors::HttpFmp4ClientResult};
+use crate::{
+    engine::{HttpFmp4DemuxEngine, MpegTsBoundary},
+    errors::HttpFmp4ClientResult,
+};
 
 const SUB_SAMPLE_TOLERANCE_NS: i128 = 1_000_000;
 const MAX_NEGATIVE_DECODE_PREROLL_NS: i128 = 2_000_000_000;
@@ -150,6 +153,15 @@ impl MediaProgress {
     }
 }
 
+/// A picture buffered until timeline or stream EOF still belongs to the
+/// response that carried it. Preserve its original overlap and switch gates
+/// separately from the latest committed media positions.
+#[derive(Default)]
+pub struct MpegTsVideoTail {
+    after: Option<VideoProgress>,
+    switch_entry: Option<i128>,
+}
+
 /// Only compare against positions committed *before* this response. A response
 /// may itself contain distinct samples with identical decode times.
 #[derive(Default)]
@@ -157,6 +169,7 @@ pub struct SegmentContinuation<'a> {
     after: MediaProgress,
     pending: MediaProgress,
     progress: Option<&'a mut MediaProgress>,
+    ts_tail: Option<&'a mut MpegTsVideoTail>,
     timestamp_shift_ns: i128,
     switch_entered: bool,
     switch_entry_source_dts: i128,
@@ -179,6 +192,7 @@ impl<'a> SegmentContinuation<'a> {
             after: snapshot,
             pending: snapshot,
             progress: Some(progress),
+            ts_tail: None,
             timestamp_shift_ns,
             switch_entered: false,
             switch_entry_source_dts: 0,
@@ -193,6 +207,26 @@ impl<'a> SegmentContinuation<'a> {
     pub fn with_discontinuity_sequence(mut self, sequence: u64) -> Self {
         self.discontinuity_sequence = Some(sequence);
         self
+    }
+
+    pub fn with_mpegts_tail(mut self, tail: &'a mut MpegTsVideoTail) -> Self {
+        self.ts_tail = Some(tail);
+        self
+    }
+
+    pub(super) fn remember_video_tail(&mut self) {
+        if let Some(tail) = &mut self.ts_tail {
+            tail.after = self.after.video;
+            tail.switch_entry = self.switch_entered.then_some(self.switch_entry_source_dts);
+        }
+    }
+
+    pub(super) fn resume_video_tail(&mut self) {
+        if let Some(tail) = self.ts_tail.take() {
+            self.after.video = tail.after;
+            self.switch_entered = tail.switch_entry.is_some();
+            self.switch_entry_source_dts = tail.switch_entry.unwrap_or_default();
+        }
     }
 
     pub fn with_access_point_probe(mut self, probe: &'a mut AccessPointProbe) -> Self {
@@ -604,14 +638,29 @@ impl TrackInput<'_> {
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
-        if !self.demux.is_mpegts() {
+        self.finish_mpegts(MpegTsBoundary::Segment, now, tap, out)
+    }
+
+    pub(super) fn finish_mpegts<T: WireTap>(
+        &mut self,
+        boundary: MpegTsBoundary,
+        now: Instant,
+        tap: &mut T,
+        out: &mut Vec<SequencedMediaFrame>,
+    ) -> HttpFmp4ClientResult<()> {
+        if !self.demux.has_ts_segment() {
             return Ok(());
         }
         let initial = out.len();
         let init_before = self.demux.init_boxes_received();
-        let decoded = self
-            .demux
-            .finish_segment_with_sequencer(now, self.sequencer, tap, out);
+        let decoded = self.demux.finish_mpegts_with_sequencer(
+            boundary,
+            self.continuation.discontinuity_sequence,
+            now,
+            self.sequencer,
+            tap,
+            out,
+        );
         self.process_decoded_batch(initial, init_before, decoded, now, out)
     }
 

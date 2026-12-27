@@ -9,10 +9,12 @@ authors.workspace = true
 [features]
 test-support = []
 media-lineage = ["dep:media-core"]
+mpegts-lineage = ["media-lineage", "dep:mpegts-formats"]
 dtls = ["dep:dimpl", "dep:p256", "dep:rcgen"]
 
 [dependencies]
 media-core = { workspace = true, optional = true }
+mpegts-formats = { workspace = true, optional = true }
 bytes = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 dimpl = { workspace = true, optional = true }
