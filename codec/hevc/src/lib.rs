@@ -15,7 +15,7 @@ pub mod params;
 pub mod picture;
 pub mod picture_hash;
 pub mod ptl;
-mod sei;
+pub mod sei;
 pub mod slice;
 pub mod vui;
 

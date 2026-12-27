@@ -1,123 +1,116 @@
 //! AVC-specific supplemental enhancement information (H.264 Annex D).
 //! Payload boundaries and emulation prevention are handled by codec-h26x.
 
-use codec_h26x::{SeiReader, SeiRemainder};
-use wire_codec::{BitCursor, FieldSpec, SyntaxTree, WireCodecError, WireCodecResult, WireSchema};
+use codec_h26x::{ClockTime, Sei, SeiError, SeiPayload, SeiReader, SeiSyntax};
+use wire_codec::{
+    BitCursor, FieldSpec, InspectReport, WireCodecError, WireCodecResult, WireSchema,
+};
 
 use crate::{slice::AvcParameterSets, sps::Sps, vui::hrd_parameters::HrdParameters};
 
-#[derive(WireSchema)]
+/// AVC-specific payload syntax. A missing SPS leaves a readable ID and
+/// an opaque tail instead of guessing the HRD widths or schedule count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Payload {
+    BufferingPeriod(BufferingPeriod),
+    PictureTiming(PictureTiming),
+    RecoveryPoint(RecoveryPoint),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
-#[wire_transient(
-    seq_parameter_set_id,
-    doc = "Identifies the sequence parameter set (0 to 31) supplying HRD parameters for this buffering period."
-)]
-#[wire_scope(
-    nal_hrd,
-    doc = "NAL HRD initial CPB removal delay entry, indexed by delivery schedule (SchedSelIdx)."
-)]
-#[wire_scope(
-    vcl_hrd,
-    doc = "VCL HRD initial CPB removal delay entry, indexed by delivery schedule (SchedSelIdx)."
-)]
-#[wire_transient(
-    initial_cpb_removal_delay,
-    doc = "Nonzero delay in 90 kHz ticks between initial CPB arrival and removal of the first access unit, with bit width from the active SPS HRD."
-)]
-#[wire_transient(
-    initial_cpb_removal_delay_offset,
-    doc = "Initial CPB delivery time offset in 90 kHz ticks paired with initial_cpb_removal_delay, using the same SPS HRD bit width."
-)]
-#[wire_transient(
-    cpb_removal_delay,
-    doc = "Clock ticks after the preceding buffering-period access unit before removing this access unit from the CPB, with width from the active SPS HRD."
-)]
-#[wire_transient(
-    dpb_output_delay,
-    doc = "Clock ticks between CPB removal and DPB output of the decoded picture, with width from the active SPS HRD."
-)]
-#[wire_transient(
-    pic_struct,
-    doc = "Display structure (frame, field, or frame doubling/tripling, 0 to 8) that also selects how many clock_timestamp slots follow (1 to 3)."
-)]
-#[wire_scope(
-    clock_timestamp,
-    doc = "Clock timestamp slot indexed by display output order within pic_struct, holding a presence flag and optional timestamp fields."
-)]
+pub struct BufferingPeriod {
+    #[wire(
+        doc = "Identifies the sequence parameter set (0 to 31) supplying HRD parameters for this buffering period."
+    )]
+    pub seq_parameter_set_id: u8,
+    #[wire(
+        doc = "NAL HRD initial CPB removal delay entry, indexed by delivery schedule (SchedSelIdx)."
+    )]
+    pub nal_hrd: Option<Vec<InitialDelay>>,
+    #[wire(
+        doc = "VCL HRD initial CPB removal delay entry, indexed by delivery schedule (SchedSelIdx)."
+    )]
+    pub vcl_hrd: Option<Vec<InitialDelay>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
+pub struct InitialDelay {
+    #[wire(
+        doc = "Nonzero delay in 90 kHz ticks between initial CPB arrival and removal of the first access unit, with bit width from the active SPS HRD."
+    )]
+    pub initial_cpb_removal_delay: u32,
+    #[wire(
+        doc = "Initial CPB delivery time offset in 90 kHz ticks paired with initial_cpb_removal_delay, using the same SPS HRD bit width."
+    )]
+    pub initial_cpb_removal_delay_offset: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
 #[wire_transient(
     clock_timestamp_flag,
     doc = "Indicates whether timestamp fields follow in this clock_timestamp slot."
 )]
-#[wire_transient(
-    ct_type,
-    doc = "Source picture scan type, with 0 for progressive, 1 for interlaced and 2 for unknown."
-)]
-#[wire_transient(
-    nuit_field_based_flag,
-    doc = "Selects field intervals (1) or frame intervals (0) for num_units_in_tick when computing the clock timestamp."
-)]
-#[wire_transient(
-    counting_type,
-    doc = "Method for counting and optionally dropping n_frames values (0 to 6)."
-)]
-#[wire_transient(
-    full_timestamp_flag,
-    doc = "When true, codes seconds, minutes, and hours unconditionally. When false, gates them with nested presence flags."
-)]
-#[wire_transient(
-    discontinuity_flag,
-    doc = "Indicates a discontinuity between the current and previous clock timestamps."
-)]
-#[wire_transient(
-    cnt_dropped_flag,
-    doc = "Indicates that one or more n_frames counts were skipped according to counting_type."
-)]
-#[wire_transient(
-    n_frames,
-    doc = "Eight-bit frame counter within the current second for the clock timestamp."
-)]
-#[wire_transient(
-    seconds_flag,
-    doc = "Signals a seconds value and the minutes presence flag in a partial timestamp."
-)]
-#[wire_transient(
-    seconds_value,
-    doc = "Seconds component of the clock timestamp (0 to 59)."
-)]
-#[wire_transient(
-    minutes_flag,
-    doc = "Signals a minutes value and the hours presence flag in a partial timestamp with seconds."
-)]
-#[wire_transient(
-    minutes_value,
-    doc = "Minutes component of the clock timestamp (0 to 59)."
-)]
-#[wire_transient(
-    hours_flag,
-    doc = "Signals an hours value in a partial timestamp that already includes minutes."
-)]
-#[wire_transient(hours_value, doc = "Hours component of the clock timestamp (0 to 23).")]
-#[wire_transient(
-    time_offset,
-    doc = "Signed clock offset in units of 1/time_scale, coded in time_offset_length bits (24 bits when HRD is absent, omitted when length is zero)."
-)]
-#[wire_transient(
-    recovery_frame_cnt,
-    doc = "Number of frame_num increments in decoding order after this access unit before decoded output reaches the recovery point."
-)]
-#[wire_transient(
-    exact_match_flag,
-    doc = "Indicates whether pictures from the recovery point onward match decoding from the start of the sequence bit-for-bit."
-)]
-#[wire_transient(
-    broken_link_flag,
-    doc = "Indicates a broken link or splice at this access unit where pictures earlier in output order may be undecodable."
-)]
-#[wire_transient(
-    changing_slice_group_idc,
-    doc = "Indicates slice-group coverage during gradual decoding refresh (0 for full picture, 1 or 2 for restricted slice-group recovery)."
-)]
-struct Sei;
+pub struct PictureTiming {
+    #[wire(
+        doc = "Clock ticks after the preceding buffering-period access unit before removing this access unit from the CPB, with width from the active SPS HRD."
+    )]
+    pub cpb_removal_delay: Option<u32>,
+    #[wire(
+        doc = "Clock ticks between CPB removal and DPB output of the decoded picture, with width from the active SPS HRD."
+    )]
+    pub dpb_output_delay: Option<u32>,
+    #[wire(
+        doc = "Display structure (frame, field, or frame doubling/tripling, 0 to 8) that also selects how many clock_timestamp slots follow (1 to 3)."
+    )]
+    pub pic_struct: Option<u8>,
+    #[wire(
+        doc = "Clock timestamp slot indexed by display output order within pic_struct, holding a presence flag and optional timestamp fields."
+    )]
+    pub clock_timestamp: Vec<Option<ClockTimestamp>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
+pub struct ClockTimestamp {
+    #[wire(
+        doc = "Source picture scan type, with 0 for progressive, 1 for interlaced and 2 for unknown."
+    )]
+    pub ct_type: u8,
+    #[wire(
+        doc = "Selects field intervals (1) or frame intervals (0) for num_units_in_tick when computing the clock timestamp."
+    )]
+    pub nuit_field_based_flag: bool,
+    #[wire(doc = "Clock counting method, frame count and full or partial wall-clock components.")]
+    pub time: ClockTime,
+    #[wire(
+        doc = "Signed clock offset in units of 1/time_scale, coded in time_offset_length bits (24 bits when HRD is absent, omitted when length is zero)."
+    )]
+    pub time_offset: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
+pub struct RecoveryPoint {
+    #[wire(
+        doc = "Number of frame_num increments in decoding order after this access unit before decoded output reaches the recovery point."
+    )]
+    pub recovery_frame_cnt: u16,
+    #[wire(
+        doc = "Indicates whether pictures from the recovery point onward match decoding from the start of the sequence bit-for-bit."
+    )]
+    pub exact_match_flag: bool,
+    #[wire(
+        doc = "Indicates a broken link or splice at this access unit where pictures earlier in output order may be undecodable."
+    )]
+    pub broken_link_flag: bool,
+    #[wire(
+        doc = "Indicates slice-group coverage during gradual decoding refresh (0 for full picture, 1 or 2 for restricted slice-group recovery)."
+    )]
+    pub changing_slice_group_idc: u8,
+}
 
 /// Only the parts of the SPS that determine the layout of pic_timing().
 /// Two different SPS IDs can legitimately encode the same timing syntax.
@@ -167,75 +160,101 @@ impl Timing {
     }
 }
 
-pub(crate) fn inspect(ebsp: &[u8], sets: Option<&AvcParameterSets>) -> SyntaxTree {
-    // A buffering period narrows the context for subsequent messages within
-    // this NAL. Never leak that choice into a different random-access lookup.
+/// Decode one escaped AVC SEI body with an optional parameter-set snapshot.
+pub fn decode(ebsp: &[u8], sets: Option<&AvcParameterSets>) -> Result<Sei<Payload>, SeiError> {
+    codec_h26x::decode_sei_with(ebsp, decoder(sets))
+}
+
+pub fn inspect(
+    ebsp: &[u8],
+    sets: Option<&AvcParameterSets>,
+) -> InspectReport<Sei<Payload>, SeiError> {
+    codec_h26x::inspect_sei_with(ebsp, &[], decoder(sets))
+}
+
+fn decoder(
+    sets: Option<&AvcParameterSets>,
+) -> impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiSyntax<Payload>> + '_ {
+    // An explicit buffering period selects an SPS only within this NAL.
     let mut timing = sets.and_then(Timing::common);
-    codec_h26x::inspect_sei_with(ebsp, &[], |b, message| {
-        let kind = message.kind;
-        match kind {
+    move |b, message| {
+        let value = match message.kind {
             0 => {
                 timing = None;
-                let id = b.try_map_ue(Sei::F.seq_parameter_set_id, |v| {
+                let id = b.try_map_ue(BufferingPeriod::F.seq_parameter_set_id, |v| {
                     if v <= 31 {
                         Ok(v as u8)
                     } else {
                         Err(WireCodecError::InvalidData("AVC SEI SPS ID exceeds 31"))
                     }
                 })?;
+                let mut period = BufferingPeriod {
+                    seq_parameter_set_id: id,
+                    nal_hrd: None,
+                    vcl_hrd: None,
+                };
                 let Some(sps) = sets
                     .and_then(|sets| sets.sequences().find(|sps| sps.seq_parameter_set_id == id))
                 else {
-                    return Ok(SeiRemainder::Opaque);
+                    return Ok(SeiSyntax::Prefix(Payload::BufferingPeriod(period)));
                 };
-                buffering_period(b, sps)?;
+                if let Some(vui) = &sps.vui_parameters {
+                    if let Some(hrd) = &vui.nal_hrd_parameters {
+                        period.nal_hrd = Some(initial_delays(b, BufferingPeriod::F.nal_hrd, hrd)?);
+                    }
+                    if let Some(hrd) = &vui.vcl_hrd_parameters {
+                        period.vcl_hrd = Some(initial_delays(b, BufferingPeriod::F.vcl_hrd, hrd)?);
+                    }
+                }
                 timing = Timing::from_sps(sps);
+                Payload::BufferingPeriod(period)
             }
             1 => {
                 let Some(layout) = timing else {
-                    return Ok(SeiRemainder::Opaque);
+                    return Ok(SeiSyntax::Opaque);
                 };
-                pic_timing(b, layout)?;
+                Payload::PictureTiming(pic_timing(b, layout)?)
             }
-            6 => recovery_point(b)?,
-            _ => return Ok(SeiRemainder::Opaque),
-        }
-        Ok(SeiRemainder::Extension)
-    })
+            6 => Payload::RecoveryPoint(recovery_point(b)?),
+            _ => return Ok(SeiSyntax::Opaque),
+        };
+        Ok(SeiSyntax::Known(value))
+    }
 }
 
-fn buffering_period(b: &mut SeiReader<'_>, sps: &Sps) -> WireCodecResult<()> {
-    let Some(vui) = &sps.vui_parameters else {
-        return Ok(());
-    };
-    let f = Sei::F;
-    for (scope, parameters) in [
-        (f.nal_hrd, &vui.nal_hrd_parameters),
-        (f.vcl_hrd, &vui.vcl_hrd_parameters),
-    ] {
-        let Some(hrd) = parameters else { continue };
-        let width = u32::from(hrd.initial_cpb_removal_delay_length_minus1) + 1;
-        // Each HRD has its own count and width. The VUI reader bounds CPBs
-        // to 32, but callers can also construct an avcC from public fields.
-        if !(1..=32).contains(&hrd.sched_sels.len()) || width > 32 {
-            return Err(WireCodecError::InvalidData("invalid AVC HRD schedule"));
-        }
-        for i in 0..hrd.sched_sels.len() as u32 {
-            b.scope_indexed(scope, i, |b| {
-                b.try_map_bits(f.initial_cpb_removal_delay, width, |v| {
-                    if v == 0 {
-                        Err(WireCodecError::InvalidData(
-                            "zero initial CPB removal delay",
-                        ))
-                    } else {
-                        Ok(v)
-                    }
-                })?;
-                b.bits(f.initial_cpb_removal_delay_offset, width)
-            })?;
-        }
+fn initial_delays(
+    b: &mut SeiReader<'_>,
+    scope: FieldSpec,
+    hrd: &HrdParameters,
+) -> WireCodecResult<Vec<InitialDelay>> {
+    let width = u32::from(hrd.initial_cpb_removal_delay_length_minus1) + 1;
+    // Each HRD has its own count and width. Callers can also construct
+    // an avcC from public fields without going through the VUI reader.
+    if !(1..=32).contains(&hrd.sched_sels.len()) || width > 32 {
+        return Err(WireCodecError::InvalidData("invalid AVC HRD schedule"));
     }
-    Ok(())
+    let f = InitialDelay::F;
+    (0..hrd.sched_sels.len() as u32)
+        .map(|i| {
+            b.scope_indexed(scope, i, |b| {
+                let initial_cpb_removal_delay =
+                    b.try_map_bits(f.initial_cpb_removal_delay, width, |v| {
+                        if v == 0 {
+                            Err(WireCodecError::InvalidData(
+                                "zero initial CPB removal delay",
+                            ))
+                        } else {
+                            Ok(v as u32)
+                        }
+                    })?;
+                Ok(InitialDelay {
+                    initial_cpb_removal_delay,
+                    initial_cpb_removal_delay_offset: b
+                        .u32_bits(f.initial_cpb_removal_delay_offset, width)?,
+                })
+            })
+        })
+        .collect()
 }
 
 fn bounded(b: &mut SeiReader<'_>, field: FieldSpec, bits: u32, max: u64) -> WireCodecResult<u64> {
@@ -248,67 +267,73 @@ fn bounded(b: &mut SeiReader<'_>, field: FieldSpec, bits: u32, max: u64) -> Wire
     })
 }
 
-fn pic_timing(b: &mut SeiReader<'_>, timing: Timing) -> WireCodecResult<()> {
-    let f = Sei::F;
-    if timing.cpb_bits != 0 {
-        b.bits(f.cpb_removal_delay, timing.cpb_bits)?;
-        b.bits(f.dpb_output_delay, timing.dpb_bits)?;
-    }
-    if timing.pic_struct {
+fn pic_timing(b: &mut SeiReader<'_>, timing: Timing) -> WireCodecResult<PictureTiming> {
+    let f = PictureTiming::F;
+    let (cpb_removal_delay, dpb_output_delay) = if timing.cpb_bits != 0 {
+        (
+            Some(b.u32_bits(f.cpb_removal_delay, timing.cpb_bits)?),
+            Some(b.u32_bits(f.dpb_output_delay, timing.dpb_bits)?),
+        )
+    } else {
+        (None, None)
+    };
+    let mut clock_timestamp = Vec::new();
+    let pic_struct = if timing.pic_struct {
         // Table D-1. Frame doubling and tripling carry two and three slots.
-        let pic_struct = bounded(b, f.pic_struct, 4, 8)?;
+        let pic_struct = bounded(b, f.pic_struct, 4, 8)? as u8;
         let clocks = [1, 1, 1, 2, 2, 3, 3, 2, 3][pic_struct as usize];
         for i in 0..clocks {
-            b.scope_indexed(f.clock_timestamp, i, |b| {
-                if b.bit(f.clock_timestamp_flag)? {
-                    clock_timestamp(b, timing.time_offset_bits)?;
-                }
-                Ok::<_, WireCodecError>(())
-            })?;
+            clock_timestamp.push(b.scope_indexed(f.clock_timestamp, i, |b| {
+                b.bit(f.clock_timestamp_flag)?
+                    .then(|| clock(b, timing.time_offset_bits))
+                    .transpose()
+            })?);
         }
-    }
-    Ok(())
+        Some(pic_struct)
+    } else {
+        None
+    };
+    Ok(PictureTiming {
+        cpb_removal_delay,
+        dpb_output_delay,
+        pic_struct,
+        clock_timestamp,
+    })
 }
 
-fn clock_timestamp(b: &mut SeiReader<'_>, offset_bits: u32) -> WireCodecResult<()> {
-    let f = Sei::F;
-    bounded(b, f.ct_type, 2, 2)?;
-    b.bit(f.nuit_field_based_flag)?;
-    bounded(b, f.counting_type, 5, 6)?;
-    let full = b.bit(f.full_timestamp_flag)?;
-    b.bit(f.discontinuity_flag)?;
-    b.bit(f.cnt_dropped_flag)?;
-    b.bits(f.n_frames, 8)?;
-    if full || b.bit(f.seconds_flag)? {
-        bounded(b, f.seconds_value, 6, 59)?;
-        if full || b.bit(f.minutes_flag)? {
-            bounded(b, f.minutes_value, 6, 59)?;
-            if full || b.bit(f.hours_flag)? {
-                bounded(b, f.hours_value, 5, 23)?;
-            }
-        }
-    }
-    if offset_bits > 0 {
-        b.signed_bits(f.time_offset, offset_bits)?;
-    }
-    Ok(())
+fn clock(b: &mut SeiReader<'_>, offset_bits: u32) -> WireCodecResult<ClockTimestamp> {
+    let f = ClockTimestamp::F;
+    Ok(ClockTimestamp {
+        ct_type: bounded(b, f.ct_type, 2, 2)? as u8,
+        nuit_field_based_flag: b.bit(f.nuit_field_based_flag)?,
+        time: ClockTime::read_avc(b)?,
+        time_offset: if offset_bits > 0 {
+            Some(b.signed_bits(f.time_offset, offset_bits)? as i32)
+        } else {
+            None
+        },
+    })
 }
 
-fn recovery_point(b: &mut SeiReader<'_>) -> WireCodecResult<()> {
-    let f = Sei::F;
-    b.try_map_ue(f.recovery_frame_cnt, |v| {
+fn recovery_point(b: &mut SeiReader<'_>) -> WireCodecResult<RecoveryPoint> {
+    let f = RecoveryPoint::F;
+    let recovery_frame_cnt = b.try_map_ue(f.recovery_frame_cnt, |v| {
         u16::try_from(v)
             .map_err(|_| WireCodecError::InvalidData("AVC recovery_frame_cnt exceeds 65535"))
     })?;
-    b.bit(f.exact_match_flag)?;
-    b.bit(f.broken_link_flag)?;
-    bounded(b, f.changing_slice_group_idc, 2, 2)?;
-    Ok(())
+    Ok(RecoveryPoint {
+        recovery_frame_cnt,
+        exact_match_flag: b.bit(f.exact_match_flag)?,
+        broken_link_flag: b.bit(f.broken_link_flag)?,
+        changing_slice_group_idc: bounded(b, f.changing_slice_group_idc, 2, 2)? as u8,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use codec_h26x::SeiData;
+    use wire_codec::SyntaxTree;
     use wire_codec::{
         BitPos, BitWrite, MsbBitWriter, NodeStatus, SyntaxNode, SyntaxValue, WireDecode,
         WireEncode, WireInspect, WireInspectWith, ebsp::rbsp_vec_to_ebsp_bytes,
@@ -344,9 +369,56 @@ mod tests {
         let mut rbsp = vec![kind, bytes.len() as u8];
         rbsp.extend(bytes);
         rbsp.push(0x80);
-        let tree = inspect(&rbsp_vec_to_ebsp_bytes(rbsp), Some(&sets));
+        let raw = rbsp_vec_to_ebsp_bytes(rbsp);
+        let report = inspect(&raw, Some(&sets));
+        assert_eq!(report.parsed.unwrap(), decode(&raw, Some(&sets)).unwrap());
+        let tree = report.tree;
         assert!(tree.diagnostics.is_empty(), "{tree}");
         tree
+    }
+
+    #[test]
+    fn typed_messages_preserve_opaque_context_and_recovery_fields() {
+        let mut sets = AvcParameterSets::default();
+        assert!(sets.observe_bytes(Bytes::from_static(SPS)));
+        let bytes = [
+            &[0, 6, 0x93, 0xc6, 0x78, 0x23, 0x28, 0xc0][..],
+            &TIMING[1..TIMING.len() - 1],
+            &[6, 1, 0x75, 0x80],
+        ]
+        .concat();
+        let plain = decode(&bytes, Some(&sets)).unwrap();
+        assert_eq!(plain, inspect(&bytes, Some(&sets)).parsed.unwrap());
+        let SeiData::Codec(Payload::BufferingPeriod(period)) = &plain.messages[0].data else {
+            panic!()
+        };
+        assert_eq!(
+            period.nal_hrd.as_ref().unwrap()[0],
+            InitialDelay {
+                initial_cpb_removal_delay: 161999,
+                initial_cpb_removal_delay_offset: 18001,
+            }
+        );
+        assert!(period.vcl_hrd.is_none());
+        let SeiData::Codec(Payload::PictureTiming(timing)) = &plain.messages[1].data else {
+            panic!()
+        };
+        assert_eq!(timing.cpb_removal_delay, Some(2));
+        assert_eq!(timing.dpb_output_delay, Some(10));
+        assert_eq!(timing.clock_timestamp, [None]);
+        let no_context = decode(&bytes, None).unwrap();
+        assert_eq!(no_context.messages[0].interpreted_bits, 1);
+        assert_eq!(no_context.messages[1].data, SeiData::Opaque);
+        assert_eq!(
+            no_context.messages[2].data,
+            SeiData::Codec(Payload::RecoveryPoint(RecoveryPoint {
+                recovery_frame_cnt: 2,
+                exact_match_flag: true,
+                broken_link_flag: false,
+                changing_slice_group_idc: 2,
+            }))
+        );
+        assert_eq!(plain.messages[2], no_context.messages[2]);
     }
 
     #[test]
@@ -564,7 +636,10 @@ mod tests {
             (&[1, 4, 0, 0x10, 0xa9, 0x40], "pic_struct"),
         ] {
             let raw = [payload, &[6, 1, 0x75, 0x80]].concat();
-            let tree = inspect(&raw, Some(&sets));
+            let report = inspect(&raw, Some(&sets));
+            assert!(report.parsed.is_err());
+            assert!(decode(&raw, Some(&sets)).is_err());
+            let tree = report.tree;
             assert_ne!(node(&tree, bad).status, NodeStatus::Ok);
             assert_eq!(
                 node(&tree, "message[0]").span.byte_range().end,
