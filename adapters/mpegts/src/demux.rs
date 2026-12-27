@@ -297,11 +297,12 @@ struct CcTracker {
     expected_next: Option<u8>,
     last_payload: Option<Bytes>,
     saw_duplicate: bool,
+    non_pcr_vvc_flag: bool,
 }
 
 impl CcTracker {
     /// Returns `(is_duplicate, expected_cc_on_discontinuity)`.
-    fn observe(&mut self, pkt: &TsPacket) -> (bool, Option<u8>) {
+    fn observe(&mut self, pkt: &TsPacket, non_pcr_vvc: bool) -> (bool, Option<u8>) {
         if pkt.pid.is_null() {
             return (false, None);
         }
@@ -310,7 +311,12 @@ impl CcTracker {
             .adaptation_field
             .as_ref()
             .is_some_and(|af| af.discontinuity_indicator);
-        if explicit_disc {
+        // H.222.0 V9 §2.4.3.5 allows the indicator on two consecutive
+        // packets of a non-PCR PID. Check the second CC normally, so that
+        // a continuation does not discard the just restarted VVC PES.
+        let repeated = explicit_disc && non_pcr_vvc && self.non_pcr_vvc_flag;
+        self.non_pcr_vvc_flag = explicit_disc && non_pcr_vvc && !repeated;
+        if explicit_disc && !repeated {
             self.saw_duplicate = false;
             if has_payload {
                 self.expected_next = Some((pkt.continuity_counter + 1) & 0x0F);
@@ -958,10 +964,12 @@ impl MpegTsStreamDemuxEngine {
             let tei = packet.transport_error_indicator;
             let tracked = self.is_tracked_pid(packet.pid);
             let (is_dup, expected_cc) = if tracked && !tei {
+                let non_pcr_vvc = self.pcr_pid != Some(packet.pid)
+                    && self.streams.get(&packet.pid.get()) == Some(&StreamCodec::Vvc);
                 self.cc_trackers
                     .entry(packet.pid.get())
                     .or_default()
-                    .observe(&packet)
+                    .observe(&packet, non_pcr_vvc)
             } else {
                 (false, None)
             };
@@ -995,6 +1003,7 @@ impl MpegTsStreamDemuxEngine {
                 continue;
             }
             if demuxed_pkt.packet.transport_scrambling_control != ScramblingControl::NotScrambled {
+                self.discard_damaged_vvc(demuxed_pkt.packet.pid);
                 return Err(MpegTsAdapterError::ScrambledStreamUnsupported {
                     pid: demuxed_pkt.packet.pid.get(),
                 });
@@ -1198,8 +1207,18 @@ impl MpegTsStreamDemuxEngine {
         }
     }
 
+    fn discard_damaged_vvc(&mut self, pid: Pid) {
+        if self.streams.get(&pid.get()) == Some(&StreamCodec::Vvc) {
+            // A TEI packet was deliberately not observed. Do not count
+            // its missing CC a second time and discard an intervening
+            // recovery picture from another PID in the temporal group.
+            self.cc_trackers.remove(&pid.get());
+            self.discard_vvc(pid);
+        }
+    }
+
     fn handle_transport_error(&mut self, pid: Pid) -> MpegTsAdapterResult<()> {
-        self.discard_vvc(pid);
+        self.discard_damaged_vvc(pid);
         if self.config.strict_eof || self.config.cc_policy == CcDiscontinuityPolicy::Fail {
             return Err(MpegTsAdapterError::TransportError { pid: pid.get() });
         }
@@ -1306,9 +1325,7 @@ impl MpegTsStreamDemuxEngine {
                 self.config.strict_eof,
             )?;
             for (raw, slices) in sections {
-                self.handle_pmt(pkt.pid, demuxed.packet_seq, raw, slices, &mut |psi| {
-                    on_event(DemuxTraceEvent::Psi(psi));
-                })?;
+                self.handle_pmt(pkt.pid, demuxed.packet_seq, raw, slices, on_event)?;
             }
             return Ok(());
         }
@@ -1379,16 +1396,16 @@ impl MpegTsStreamDemuxEngine {
         Ok(())
     }
 
-    fn handle_pmt<FPS>(
+    fn handle_pmt<F>(
         &mut self,
         pid: Pid,
         packet_seq: u64,
         raw: Bytes,
         slices: Vec<PacketSliceRef>,
-        on_psi: &mut FPS,
+        on_event: &mut F,
     ) -> MpegTsAdapterResult<()>
     where
-        FPS: FnMut(&PsiEvent),
+        F: FnMut(DemuxTraceEvent<'_>),
     {
         verify_psi_crc_raw(&raw).ctx(MpegTsAdapterError::DecodePsi, |e| {
             frame!("mpegts.pmt.crc", pid = pid.get(), packet_seq).with_reason(e.diagnostic())
@@ -1436,8 +1453,31 @@ impl MpegTsStreamDemuxEngine {
             // Validate the complete replacement before changing PID ownership.
             // The PMT version also changes for unrelated audio edits. Within
             // the selected program only an ES remap resets video and its CC.
+            let changed = self
+                .vvc
+                .as_ref()
+                .zip(vvc.as_ref())
+                .is_none_or(|(old, new)| !old.matches(new));
+            if changed
+                && let Some(old) = &mut self.vvc
+                && old.has_final_eob(&self.pes_buffers)
+            {
+                // Deliver the old generation while its PID mapping and
+                // packet provenance are still current, before the PMT event.
+                let root_pid = old.pid();
+                old.finish(
+                    Boundary::Eof,
+                    &self.config,
+                    VvcOutput {
+                        clock: &mut self.clock,
+                        generation: &mut self.vvc_config_generation,
+                        active_pes: &self.pes_buffers,
+                        emit: &mut |df| on_event(DemuxTraceEvent::Frame(Box::new(df))),
+                    },
+                )
+                .inspect_err(|_| self.discard_vvc(root_pid))?;
+            }
             if let Some(program) = vvc {
-                let changed = self.vvc.as_ref().is_none_or(|old| !old.matches(&program));
                 for element in program.elements() {
                     let pid = element.stream.elementary_pid.get();
                     next_streams.insert(pid, StreamCodec::Vvc);
@@ -1480,13 +1520,13 @@ impl MpegTsStreamDemuxEngine {
                 audio_codec,
             });
         }
-        on_psi(&PsiEvent::Pmt {
+        on_event(DemuxTraceEvent::Psi(&PsiEvent::Pmt {
             pid,
             section,
             raw,
             packet_seq,
             slices,
-        });
+        }));
         Ok(())
     }
 

@@ -802,3 +802,540 @@ fn clock_bound_survives_late_delimitation_but_not_a_pcr_pid_change() {
         assert_eq!(frames[2].vvc_config_generation, Some(1));
     }
 }
+
+const EOB: &[u8] = &[0, 0, 1, 0, 0xb1];
+
+fn replace_subset(cc: u8) -> Vec<u8> {
+    let mut replacement = implicit_pair();
+    replacement[1].elementary_pid = pid(MID);
+    update(replacement, 1, cc)
+}
+
+fn videos(frames: &[DemuxedFrame]) -> Vec<&DemuxedFrame> {
+    frames.iter().filter(|df| df.vvc_source.is_some()).collect()
+}
+
+#[test]
+fn subset_tei_counts_once_and_keeps_the_recovered_root_idr() {
+    let [idr, trail] = tid1_prefix_aps_units();
+    let (mut root, mut high) = (1, 4);
+    let mut raw = [
+        start(implicit_pair()),
+        pes(PID, &mut root, Some(BASE), None, &body(&idr)),
+        pes(HIGH, &mut high, Some(BASE + STEP), None, &body(&trail)),
+    ]
+    .concat();
+    let damaged_seq = raw.len() / TS_PACKET_LEN;
+    let mut damaged = pes(HIGH, &mut high, Some(BASE + 2 * STEP), None, &[1, 2, 3]);
+    assert_eq!(damaged.len(), TS_PACKET_LEN);
+    damaged[1] |= 0x80;
+    raw.extend(damaged);
+    raw.extend(pes(
+        PID,
+        &mut root,
+        Some(BASE + 3 * STEP),
+        None,
+        &body(&idr),
+    ));
+    let split = raw.len();
+    raw.extend(pes(
+        HIGH,
+        &mut high,
+        Some(BASE + 4 * STEP),
+        None,
+        &body(&trail),
+    ));
+
+    let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+    let mut frames = vec![];
+    demux
+        .push_bytes_traced(&raw[..split], collect(&mut frames))
+        .unwrap();
+    assert_eq!(demux.cc_discontinuities(), 1);
+    let recovered = demux.pending_vvc_packet_seqs().collect::<Vec<_>>();
+    assert_eq!(
+        recovered,
+        ((damaged_seq + 1) as u64..(split / TS_PACKET_LEN) as u64).collect::<Vec<_>>()
+    );
+    let mut extra_gap = false;
+    demux
+        .push_bytes_traced(&raw[split..], |event| match event {
+            DemuxTraceEvent::Packet(p) => extra_gap |= p.discontinuity,
+            DemuxTraceEvent::Frame(df) => frames.push(*df),
+            _ => (),
+        })
+        .unwrap();
+    let retained = demux.pending_vvc_packet_seqs().collect::<Vec<_>>();
+    demux.finish_eof_traced(collect(&mut frames)).unwrap();
+    let pics = videos(&frames);
+    assert_eq!(
+        (demux.cc_discontinuities(), pics.len()),
+        (1, 2),
+        "pending {retained:?}"
+    );
+    assert!(!extra_gap);
+    assert!(retained.starts_with(&recovered));
+    assert_eq!(pics[0].packet_seqs.as_slice(), recovered);
+    for (index, df) in pics.iter().enumerate() {
+        assert_eq!(df.dts_ticks_rel, (index as u64 + 3) * STEP);
+        assert_eq!(df.physical_pid, pid([PID, HIGH][index]));
+        assert_eq!(df.after_discontinuity, index == 0);
+        check_source(&raw, df, 0);
+    }
+}
+
+#[test]
+fn pmt_change_drains_the_old_temporal_group_through_eob_before_publishing_new_pids() {
+    let [idr, trail] = tid1_prefix_aps_units();
+    let (mut root, mut high) = (1, 4);
+    let mut raw = [
+        start(implicit_pair()),
+        pes(PID, &mut root, Some(BASE), None, &body(&idr)),
+        pes(HIGH, &mut high, Some(BASE + STEP), None, &body(&trail)),
+        pes(
+            PID,
+            &mut root,
+            Some(BASE + 2 * STEP),
+            None,
+            &[body(&idr), EOB.to_vec()].concat(),
+        ),
+    ]
+    .concat();
+    let reference = trace(&raw, 107, Default::default()).unwrap();
+    assert_eq!(videos(&reference).len(), 3);
+    let change_seq = raw.len() / TS_PACKET_LEN;
+    raw.extend(replace_subset(1));
+    raw.extend(pes(
+        PID,
+        &mut root,
+        Some(BASE + 3 * STEP),
+        None,
+        &body(&idr),
+    ));
+    raw.extend(pes(MID, &mut 5, Some(BASE + 4 * STEP), None, &body(&trail)));
+    let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+    let mut frames = vec![];
+    let mut old_count = None;
+    for part in raw.chunks(37) {
+        demux
+            .push_bytes_traced(part, |event| match event {
+                DemuxTraceEvent::Frame(df) => frames.push(*df),
+                DemuxTraceEvent::Psi(mpegts_adapter::PsiEvent::Pmt { section, .. })
+                    if section.version_number == 1 =>
+                {
+                    old_count = Some(frames.len())
+                }
+                _ => (),
+            })
+            .unwrap();
+    }
+    demux.finish_eof_traced(collect(&mut frames)).unwrap();
+    let pics = videos(&frames);
+    assert_eq!(
+        pics.iter().map(|df| df.dts_ticks_rel).collect::<Vec<_>>(),
+        [0, STEP, 2 * STEP, 3 * STEP, 4 * STEP]
+    );
+    assert_eq!(old_count, Some(reference.len()));
+    for (df, expected) in frames.iter().zip(&reference) {
+        assert_eq!(df.physical_pid, expected.physical_pid);
+        assert_eq!(df.vvc_config_generation, expected.vvc_config_generation);
+        assert_eq!(df.packet_seqs, expected.packet_seqs);
+        assert_eq!(df.vvc_source, expected.vvc_source);
+        assert!(!df.after_discontinuity);
+    }
+    for (i, df) in pics.iter().enumerate() {
+        assert_eq!(df.pid, pid(PID));
+        assert_eq!(df.physical_pid, pid([PID, HIGH, PID, PID, MID][i]));
+        assert_eq!(df.after_discontinuity, i == 3);
+        assert!(df.packet_seqs.iter().all(|&seq| if i < 3 {
+            seq < change_seq as u64
+        } else {
+            seq > change_seq as u64
+        }));
+        check_source(&raw, df, 0);
+    }
+    assert_eq!(
+        pics[3].vvc_config_generation.unwrap(),
+        pics[2].vvc_config_generation.unwrap() + 1
+    );
+    assert!(!unit_of(&pics[3].frame).follows(&unit_of(&pics[2].frame).position()));
+    assert_eq!(demux.pending_vvc_packet_seqs().next(), None);
+}
+
+const EOS: &[u8] = &[0, 0, 1, 0, 0xa9];
+
+#[test]
+fn timeline_end_uses_the_last_eob_in_decoding_order_even_if_already_queued() {
+    let [idr, trail] = tid1_prefix_aps_units();
+    let mut cc = 14;
+    let raw = [
+        start(implicit_pair()),
+        pes(PID, &mut cc, Some(BASE), None, &body(&idr)),
+        // This EOB arrives before the earlier enhancement AU.
+        pes(
+            PID,
+            &mut cc,
+            Some(BASE + 2 * STEP),
+            None,
+            &[body(&idr), EOB.to_vec()].concat(),
+        ),
+        pes(HIGH, &mut 5, Some(BASE + STEP), None, &body(&trail)),
+    ]
+    .concat();
+    let reference = trace(&raw, 31, Default::default()).unwrap();
+    for segment in [false, true] {
+        let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+        let mut frames = vec![];
+        demux.push_bytes_traced(&raw, collect(&mut frames)).unwrap();
+        if segment {
+            demux.finish_segment_traced(collect(&mut frames)).unwrap();
+        }
+        demux.finish_timeline_traced(collect(&mut frames)).unwrap();
+        assert_eq!(demux.pending_vvc_packet_seqs().next(), None);
+        assert_eq!(frames.len(), reference.len());
+        for (df, expected) in frames.iter().zip(&reference) {
+            assert_eq!(df.dts_ticks_rel, expected.dts_ticks_rel);
+            assert_eq!(df.vvc_config_generation, expected.vvc_config_generation);
+            assert_eq!(df.vvc_source, expected.vvc_source);
+            assert_eq!(df.packet_seqs, expected.packet_seqs);
+        }
+        demux.reset_timeline();
+        demux.finish_eof_traced(collect(&mut frames)).unwrap();
+        assert_eq!(videos(&frames).len(), 3);
+    }
+}
+
+#[test]
+fn pmt_replacement_needs_a_complete_last_eob_and_no_partial_pes_on_any_pid() {
+    let [idr, trail] = tid1_prefix_aps_units();
+    let base = body(&idr);
+    let high = pes(HIGH, &mut 2, Some(BASE + STEP), None, &body(&trail));
+    let partial =
+        TsPacket::pack_payload(pid(HIGH), true, 2, None, &[0, 0, 1, stream_id::VIDEO_MIN])
+            .unwrap()
+            .0
+            .encode_to_bytes()
+            .unwrap();
+    let unbounded = encode_video_pes_packets(HIGH, &mut 0, BASE + STEP, None, &body(&trail));
+    for (terminal, sibling) in [
+        (&[][..], &[][..]),
+        (EOS, &[]),
+        (&EOB[..4], &[]),
+        (&[0, 0, 1, 0, 0xb1, 1], &[]),
+        (EOB, &partial[..]),
+        (EOB, &unbounded),
+        (EOB, &high),
+    ] {
+        let raw = [
+            start(implicit_pair()),
+            pes(
+                PID,
+                &mut 1,
+                Some(BASE),
+                None,
+                &[&base[..], terminal].concat(),
+            ),
+            sibling.to_vec(),
+            replace_subset(1),
+        ]
+        .concat();
+        let frames = trace(&raw, 113, Default::default()).unwrap();
+        assert!(
+            frames.is_empty(),
+            "terminal {terminal:?}, sibling length {}",
+            sibling.len()
+        );
+    }
+}
+
+#[test]
+fn invalid_replacement_does_not_retire_or_flush_the_previous_mapping() {
+    let [idr, _] = tid1_prefix_aps_units();
+    let mut raw = [
+        start(implicit_pair()),
+        pes(
+            PID,
+            &mut 1,
+            Some(BASE),
+            None,
+            &[body(&idr), EOB.to_vec()].concat(),
+        ),
+        clock_packet(PID, BASE + 1),
+    ]
+    .concat();
+    let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+    let mut frames = vec![];
+    demux.push_bytes_traced(&raw, collect(&mut frames)).unwrap();
+    let pending = demux.pending_vvc_packet_seqs().collect::<Vec<_>>();
+    assert!(!pending.is_empty());
+    let invalid = update(vec![stream(HIGH, stream_type::VVC_TEMPORAL_SUBSET)], 1, 1);
+    raw.extend(&invalid);
+    assert!(matches!(
+        demux.push_bytes_traced(&invalid, collect(&mut frames)),
+        Err(MpegTsAdapterError::UnsupportedVvc { .. })
+    ));
+    assert!(frames.is_empty());
+    assert_eq!(demux.pending_vvc_packet_seqs().collect::<Vec<_>>(), pending);
+    demux
+        .push_bytes_traced(&replace_subset(2), collect(&mut frames))
+        .unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[1].packet_seqs.as_slice(), pending);
+    check_source(&raw, &frames[1], 0);
+    assert_eq!(demux.pending_vvc_packet_seqs().next(), None);
+}
+
+#[test]
+fn descriptor_reordering_preserves_the_group_but_multiplicity_changes_retire_it() {
+    let [idr, trail] = tid1_prefix_aps_units();
+    let idr = body(&idr);
+    let mut decl = declarations(&[(PID, 0, 0), (HIGH, 1, 1)]);
+    let a = TsDescriptor::registration(*b"TEST");
+    let b = TsDescriptor::registration(*b"NEXT");
+    decl[1].descriptors.extend([a.clone(), a, b.clone()]);
+    for changed in [false, true] {
+        let mut replacement = decl.clone();
+        if changed {
+            // Same length and set, different multiplicity.
+            let index = replacement[1].descriptors.len() - 2;
+            replacement[1].descriptors[index] = b.clone();
+        }
+        replacement[1].descriptors.reverse();
+        let mut cc = 1;
+        let raw = [
+            start(decl.clone()),
+            pes(PID, &mut cc, Some(BASE), None, &idr[..64]),
+            update(replacement, 1, 1),
+            pes(PID, &mut cc, None, None, &idr[64..]),
+            pes(HIGH, &mut 4, Some(BASE + STEP), None, &body(&trail)),
+        ]
+        .concat();
+        let frames = trace(&raw, 67, Default::default()).unwrap();
+        if changed {
+            assert!(frames.is_empty());
+        } else {
+            let pics = videos(&frames);
+            assert_eq!(pics.len(), 2);
+            assert_eq!(pics[0].vvc_source.as_ref().unwrap().pes.len(), 2);
+            for (i, df) in pics.into_iter().enumerate() {
+                assert_eq!(df.dts_ticks_rel, i as u64 * STEP);
+                assert!(!df.after_discontinuity);
+                check_source(&raw, df, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn segment_end_never_spends_the_timestamp_or_sources_of_a_partial_next_aud() {
+    let [idr, _] = tid1_prefix_aps_units();
+    let bytes = body(&idr);
+    for cut in 1..=5 {
+        let mut cc = 11;
+        let mut raw = [
+            start(implicit_pair()),
+            pes(PID, &mut cc, Some(BASE), None, &[&bytes[..], EOS].concat()),
+            clock_packet(PID, BASE + 1),
+        ]
+        .concat();
+        let timed_seq = (raw.len() / TS_PACKET_LEN) as u64;
+        raw.extend(pes(PID, &mut cc, Some(BASE + STEP), None, &bytes[..cut]));
+        let split = raw.len();
+        raw.extend(pes(PID, &mut cc, None, None, &bytes[cut..]));
+        let reference = trace(&raw, 41, Default::default()).unwrap();
+        assert_eq!(videos(&reference).len(), 2);
+        let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+        let mut frames = vec![];
+        demux
+            .push_bytes_traced(&raw[..split], collect(&mut frames))
+            .unwrap();
+        demux.finish_segment_traced(collect(&mut frames)).unwrap();
+        assert!(
+            demux.pending_vvc_packet_seqs().any(|seq| seq == timed_seq),
+            "cut {cut}"
+        );
+        demux
+            .push_bytes_traced(&raw[split..], collect(&mut frames))
+            .unwrap();
+        demux.finish_eof_traced(collect(&mut frames)).unwrap();
+        assert_eq!(frames.len(), reference.len());
+        for (df, expected) in frames.iter().zip(&reference) {
+            assert_eq!(df.dts_ticks_rel, expected.dts_ticks_rel);
+            assert_eq!(df.vvc_source, expected.vvc_source);
+            assert_eq!(df.packet_seqs, expected.packet_seqs);
+        }
+        for df in videos(&frames) {
+            check_source(&raw, df, 0);
+        }
+        assert_eq!(demux.pending_vvc_packet_seqs().next(), None);
+    }
+}
+
+#[test]
+fn a_late_eob_can_complete_an_eos_picture_without_becoming_a_new_au() {
+    let [idr, _] = tid1_prefix_aps_units();
+    for (prefix, clock) in [
+        (tables(), vec![]),
+        (start(implicit_pair()), vec![]),
+        (start(implicit_pair()), clock_packet(PID, BASE + 1)),
+    ] {
+        for cut in 0..EOB.len() {
+            let mut cc = 3;
+            let mut raw = [
+                prefix.clone(),
+                pes(
+                    PID,
+                    &mut cc,
+                    Some(BASE),
+                    None,
+                    &[&body(&idr)[..], EOS, &EOB[..cut]].concat(),
+                ),
+                clock.clone(),
+            ]
+            .concat();
+            let split = raw.len();
+            raw.extend(pes(PID, &mut cc, None, None, &EOB[cut..]));
+            let reference = trace(&raw, 109, Default::default()).unwrap();
+            assert_eq!(videos(&reference).len(), 1);
+            let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+            let mut frames = vec![];
+            demux
+                .push_bytes_traced(&raw[..split], collect(&mut frames))
+                .unwrap();
+            demux.finish_segment_traced(collect(&mut frames)).unwrap();
+            demux
+                .push_bytes_traced(&raw[split..], collect(&mut frames))
+                .unwrap();
+            demux.finish_segment_traced(collect(&mut frames)).unwrap();
+            demux.finish_eof_traced(collect(&mut frames)).unwrap();
+            assert_eq!(frames.len(), reference.len());
+            assert_eq!(frames[1].dts_ticks_rel, 0);
+            check_source(&raw, &frames[1], 0);
+            if cut > 0 || (clock.is_empty() && prefix != tables()) {
+                assert_eq!(frames[1].vvc_source, reference[1].vvc_source);
+            }
+            assert_eq!(demux.pending_vvc_packet_seqs().next(), None);
+        }
+    }
+}
+
+#[test]
+fn consecutive_non_pcr_discontinuity_flags_keep_the_restarted_pes() {
+    let [idr, trail] = tid1_prefix_aps_units();
+    let bytes = body(&idr);
+    let section = PmtSection::new(1, 0, pid(MID), vec![], implicit_pair()).unwrap();
+    for repeats in [1, 2] {
+        let mut high = 2;
+        let mut raw = [
+            encode_pat(DEFAULT_PMT_PID, 0),
+            wrap_psi_packet(pid(DEFAULT_PMT_PID), 0, &section.encode_to_bytes().unwrap()),
+            pes(PID, &mut 0, Some(BASE), None, &bytes),
+            pes(HIGH, &mut high, Some(BASE + STEP), None, &body(&trail)),
+        ]
+        .concat();
+        let start = (raw.len() / TS_PACKET_LEN) as u64;
+        let header = PesHeader::with_timestamps(
+            stream_id::VIDEO_MIN,
+            bytes.len(),
+            Some(Timestamp33::new_masked(BASE + 2 * STEP)),
+            None,
+            false,
+        )
+        .unwrap();
+        let data = [&header.encode_to_bytes().unwrap()[..], &bytes].concat();
+        let (mut offset, mut n) = (0, 0);
+        while offset < data.len() {
+            let af = AdaptationField {
+                discontinuity_indicator: n < repeats,
+                ..Default::default()
+            };
+            let (packet, used) =
+                TsPacket::pack_payload(pid(PID), n == 0, 8 + n, Some(af), &data[offset..]).unwrap();
+            raw.extend(packet.encode_to_bytes().unwrap());
+            offset += used;
+            n += 1;
+        }
+        assert!(n >= 2);
+        raw.extend(pes(
+            HIGH,
+            &mut high,
+            Some(BASE + 3 * STEP),
+            None,
+            &body(&trail),
+        ));
+        let mut frames = vec![];
+        let mut discontinuities = vec![];
+        let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+        demux
+            .push_bytes_traced(&raw, |event| match event {
+                DemuxTraceEvent::Packet(packet) if packet.discontinuity => {
+                    discontinuities.push(packet.packet_seq)
+                }
+                DemuxTraceEvent::Frame(df) => frames.push(*df),
+                _ => (),
+            })
+            .unwrap();
+        demux.finish_eof_traced(collect(&mut frames)).unwrap();
+        let pics = videos(&frames);
+        assert_eq!(pics.len(), 2, "flags {repeats}, marked {discontinuities:?}");
+        assert_eq!(discontinuities, [start]);
+        assert_eq!(demux.cc_discontinuities(), 0);
+        for (i, df) in pics.iter().enumerate() {
+            assert_eq!(df.dts_ticks_rel, (i as u64 + 2) * STEP);
+            assert_eq!(df.after_discontinuity, i == 0);
+            assert!(df.packet_seqs.iter().all(|&seq| seq >= start));
+            check_source(&raw, df, 0);
+        }
+    }
+}
+
+#[test]
+fn scrambled_vvc_packet_cannot_bridge_a_partial_picture_after_error() {
+    let [idr, trail] = tid1_prefix_aps_units();
+    let bytes = body(&idr);
+    let (mut root, mut high) = (7, 1);
+    let mut raw = [
+        start(implicit_pair()),
+        pes(PID, &mut root, Some(BASE), None, &bytes[..64]),
+    ]
+    .concat();
+    let mut scrambled = pes(PID, &mut root, Some(BASE + STEP), None, &[1]);
+    scrambled[3] |= 0x80;
+    raw.extend(&scrambled);
+    let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+    let mut frames = vec![];
+    assert!(matches!(
+        demux.push_bytes_traced(&raw, collect(&mut frames)),
+        Err(MpegTsAdapterError::ScrambledStreamUnsupported { pid: PID })
+    ));
+    assert_eq!(demux.pending_vvc_packet_seqs().next(), None);
+    let split = raw.len();
+    raw.extend(pes(PID, &mut root, None, None, &bytes[64..]));
+    raw.extend(pes(
+        HIGH,
+        &mut high,
+        Some(BASE + 2 * STEP),
+        None,
+        &body(&trail),
+    ));
+    let start = (raw.len() / TS_PACKET_LEN) as u64;
+    raw.extend(pes(PID, &mut root, Some(BASE + 3 * STEP), None, &bytes));
+    raw.extend(pes(
+        HIGH,
+        &mut high,
+        Some(BASE + 4 * STEP),
+        None,
+        &body(&trail),
+    ));
+    demux
+        .push_bytes_traced(&raw[split..], collect(&mut frames))
+        .unwrap();
+    demux.finish_eof_traced(collect(&mut frames)).unwrap();
+    let pics = videos(&frames);
+    assert_eq!(pics.len(), 2);
+    assert!(pics[0].after_discontinuity);
+    for df in pics {
+        assert!(df.packet_seqs.iter().all(|&seq| seq >= start));
+        check_source(&raw, df, 0);
+    }
+}

@@ -42,7 +42,7 @@ struct Pending {
     scan: usize,
     saw_aud: bool,
     saw_vcl: bool,
-    terminal_end: Option<usize>,
+    terminal: Option<(VvcNaluType, usize)>,
     time: Time,
 }
 
@@ -89,6 +89,7 @@ struct RawAu {
     slices: Vec<PacketSliceRef>,
     packet_seqs: SmallVec<[u64; 8]>,
     time: Time,
+    terminal: Option<VvcNaluType>,
 }
 
 fn packet_ids(pes: &[VvcPesSource], slices: &[PacketSliceRef]) -> SmallVec<[u64; 8]> {
@@ -185,8 +186,8 @@ impl Pending {
             }
             self.saw_aud |= kind == VvcNaluType::AudNut && start == 0;
             self.saw_vcl |= kind.is_vcl();
-            self.terminal_end =
-                matches!(kind, VvcNaluType::EosNut | VvcNaluType::EobNut).then_some(self.scan);
+            self.terminal = matches!(kind, VvcNaluType::EosNut | VvcNaluType::EobNut)
+                .then_some((kind, self.scan));
         }
         // Only the final three bytes can start an as-yet incomplete prefix.
         self.scan = self.scan.max(
@@ -197,9 +198,38 @@ impl Pending {
         Ok(None)
     }
 
+    // Both terminal NALs have empty RBSPs. A non-empty payload or a
+    // following start code is not part of a complete terminal NAL.
+    fn terminal_at(&self, len: usize) -> Option<VvcNaluType> {
+        let (kind, end) = self.terminal?;
+        self.bytes
+            .get(end..len)?
+            .iter()
+            .all(|&b| b == 0)
+            .then_some(kind)
+    }
+
+    fn only_eob(&self) -> bool {
+        let Some((VvcNaluType::EobNut, end)) = self.terminal else {
+            return false;
+        };
+        // The ordinary header scanner already checked the NAL type, TID
+        // and discard rules. Require this to be the sole NAL, including
+        // the three-byte prefix allowed within an AU (H.266 Annex B).
+        self.terminal_at(self.bytes.len()).is_some()
+            && find_annexb_nalu_ranges(&self.bytes)
+                .next()
+                .is_some_and(|(packet, nal)| {
+                    nal.start > packet.start
+                        && nal.start + VvcNaluHeader::LEN == end
+                        && self.bytes[..packet.start].iter().all(|&b| b == 0)
+                })
+    }
+
     /// The second result says whether the following AU begins in the same
     /// PES as this one, whose only timestamp has therefore been consumed.
     fn take(&mut self, len: usize) -> (RawAu, bool) {
+        let terminal = self.terminal_at(len);
         let bytes = self.bytes.split_to(len).freeze();
         let slices = self.map.sub_slices(0..len);
         self.map.drain_prefix(len);
@@ -226,7 +256,7 @@ impl Pending {
         self.scan = 0;
         self.saw_aud = false;
         self.saw_vcl = false;
-        self.terminal_end = None;
+        self.terminal = None;
         let packet_seqs = if self.pes.is_empty() {
             std::mem::take(&mut self.packet_seqs)
         } else {
@@ -240,6 +270,7 @@ impl Pending {
                 slices,
                 packet_seqs,
                 time,
+                terminal,
             },
             same_first_pes,
         )
@@ -258,6 +289,21 @@ impl RawAu {
         };
         dts
     }
+
+    fn append_eob(&mut self, suffix: Self) {
+        let offset = self.bytes.len();
+        let mut bytes = BytesMut::from(std::mem::take(&mut self.bytes));
+        bytes.extend_from_slice(&suffix.bytes);
+        self.bytes = bytes.freeze();
+        self.packet_seqs.extend(suffix.packet_seqs);
+        self.slices.extend(suffix.slices);
+        self.pes.extend(suffix.pes.into_iter().map(|mut source| {
+            source.au_range.start += offset;
+            source.au_range.end += offset;
+            source
+        }));
+        self.terminal = suffix.terminal;
+    }
 }
 
 struct Elementary {
@@ -270,6 +316,22 @@ struct Elementary {
 impl Elementary {
     fn pid(&self) -> Pid {
         self.declaration.elementary_pid
+    }
+
+    fn matches(&self, next: &PmtStream) -> bool {
+        if self.pid() != next.elementary_pid || self.declaration.stream_type != next.stream_type {
+            return false;
+        }
+        // Compare the complete descriptor multiset. Repeated descriptors
+        // are legal and a changed count must still retire this mapping.
+        let old = &self.declaration.descriptors;
+        let new = &next.descriptors;
+        old == new
+            || (old.len() == new.len()
+                && old.iter().all(|d| {
+                    old.iter().filter(|&item| item == d).count()
+                        == new.iter().filter(|&item| item == d).count()
+                }))
     }
 
     fn unsupported(&self, reason: &'static str) -> Error {
@@ -319,12 +381,15 @@ impl Elementary {
         }
         boundary == Boundary::Eof
             || p.saw_vcl
-                && p.terminal_end
-                    .is_some_and(|end| p.bytes[end..].iter().all(|&b| b == 0))
+                && p.terminal_at(p.bytes.len()).is_some()
                 && (boundary == Boundary::Timeline
-                    || p.pes
-                        .last()
-                        .is_some_and(|last| last.header.payload_len() == Some(last.pes_range.end)))
+                    // Zeroes following EOS may begin the next timed AUD
+                    // or an optional EOB. Preserve their PES until known.
+                    || (p.terminal.is_some_and(|(kind, end)| {
+                        kind == VvcNaluType::EobNut || end == p.bytes.len()
+                    }) && p.pes.last().is_some_and(|last| {
+                        last.header.payload_len() == Some(last.pes_range.end)
+                    })))
     }
 
     // Return whether the first byte of a new AU now has a PES header.
@@ -407,6 +472,15 @@ pub(super) struct VvcOutput<'a> {
     pub(super) emit: &'a mut dyn FnMut(DemuxedFrame),
 }
 
+// An EOS ending a bounded HLS part may already have been delivered when
+// the optional final EOB of that same picture arrives in the next part.
+#[derive(PartialEq, Eq)]
+enum SegmentTail {
+    Open,
+    Eos(Pid),
+    LateEob,
+}
+
 pub(super) struct VvcStream {
     elements: Vec<Elementary>,
     observations: VvcTemporalObservations,
@@ -418,6 +492,7 @@ pub(super) struct VvcStream {
     // the base PID (§2.23.1). Keep only detached PPS payloads by slot.
     base_pps: BTreeMap<u8, Bytes>,
     recovering: bool,
+    tail: SegmentTail,
 }
 
 impl VvcStream {
@@ -478,6 +553,7 @@ impl VvcStream {
             last_config: None,
             base_pps: BTreeMap::new(),
             recovering: remapped,
+            tail: SegmentTail::Open,
         }
     }
 
@@ -485,12 +561,10 @@ impl VvcStream {
         // Reordering independent sibling declarations does not change the
         // transport or retire the active parameter-set history.
         self.elements.len() == program.elements().len()
-            && self.elements.iter().all(|e| {
-                program
-                    .elements()
-                    .iter()
-                    .any(|p| p.stream == &e.declaration)
-            })
+            && self
+                .elements
+                .iter()
+                .all(|e| program.elements().iter().any(|p| e.matches(p.stream)))
     }
 
     pub(super) fn pid(&self) -> Pid {
@@ -552,6 +626,7 @@ impl VvcStream {
         self.last_config = None;
         self.base_pps.clear();
         self.recovering = true;
+        self.tail = SegmentTail::Open;
     }
 
     fn begin(&mut self, index: usize, clock: &mut TsClockUnwrapper) -> Result<()> {
@@ -615,8 +690,35 @@ impl VvcStream {
             }
         }
         self.elements[index].check_pending_budget(config)?;
+        self.complete_segment_eos(index, config)?;
         self.drain(Drain::Live, &mut out)?;
         self.check_queue_budget(index, config)
+    }
+
+    fn complete_segment_eos(&mut self, index: usize, config: &MpegTsDemuxConfig) -> Result<()> {
+        let e = &mut self.elements[index];
+        if !matches!(e.pending.time, Time::Missing) || !e.pending.only_eob() {
+            return Ok(());
+        }
+        if let Some(au) = e.ready.back()
+            && au.terminal == Some(VvcNaluType::EosNut)
+        {
+            // This EOS has not yet been delivered. Retain every PES and
+            // packet slice of the continuation on the original picture.
+            let len = e.pending.bytes.len();
+            let packets = e.pending.packet_seqs.len();
+            e.check_budget(au.bytes.len() + len, au.packet_seqs.len() + packets, config)?;
+            self.order.bytes += len;
+            self.order.packets += packets;
+            let (suffix, _) = e.pending.take(len);
+            e.ready.back_mut().expect("queued EOS").append_eob(suffix);
+        } else if e.ready.is_empty() && self.tail == SegmentTail::Eos(e.pid()) {
+            // The previous frame is immutable. This is its legal terminal
+            // suffix, never a new picture requiring a new timestamp.
+            e.pending = Pending::default();
+            self.tail = SegmentTail::LateEob;
+        }
+        Ok(())
     }
 
     fn queue(
@@ -652,12 +754,60 @@ impl VvcStream {
         Ok(())
     }
 
+    // H.266 V4 §§7.4.2.4.3 and 7.4.3.12: EOB ends the entire bitstream
+    // in decoding order, not just its physical PID. At a hard boundary
+    // it can therefore delimit an earlier subset's last picture. An HLS
+    // segment alone cannot prove that all earlier PIDs have arrived.
+    pub(super) fn has_final_eob(&self, active_pes: &HashMap<u16, PesBuffer>) -> bool {
+        let mut eob = None;
+        let mut other = None;
+        for e in &self.elements {
+            if active_pes.contains_key(&e.pid().get()) {
+                return false;
+            }
+            let p = &e.pending;
+            let (dts, terminal) = if p.bytes.is_empty() {
+                // A previous segment may already have queued the EOB,
+                // waiting for the final AU on an earlier temporal PID.
+                let Some(au) = e.ready.back() else { continue };
+                (au.dts(), au.terminal == Some(VvcNaluType::EobNut))
+            } else {
+                if e.seeking_aud || !p.saw_aud || !p.saw_vcl {
+                    return false;
+                }
+                let dts = match p.time {
+                    Time::Missing => return false,
+                    Time::Queued(dts) => dts,
+                    // Only a single-PID stream resolves time immediately.
+                    Time::Preroll | Time::Present { .. } => 0,
+                };
+                (
+                    dts,
+                    p.terminal_at(p.bytes.len()) == Some(VvcNaluType::EobNut),
+                )
+            };
+            if terminal {
+                if eob.replace(dts).is_some() {
+                    return false;
+                }
+            } else {
+                other = Some(other.map_or(dts, |last: i128| last.max(dts)));
+            }
+        }
+        eob.is_some_and(|end| other.is_none_or(|last| last < end))
+    }
+
     pub(super) fn finish(
         &mut self,
         boundary: Boundary,
         config: &MpegTsDemuxConfig,
         mut out: VvcOutput<'_>,
     ) -> Result<()> {
+        let boundary = if boundary == Boundary::Timeline && self.has_final_eob(out.active_pes) {
+            Boundary::Eof
+        } else {
+            boundary
+        };
         for index in 0..self.elements.len() {
             let e = &mut self.elements[index];
             if e.can_finish(boundary) {
@@ -784,6 +934,9 @@ impl VvcStream {
         let pid = self.pid();
         let e = &self.elements[index];
         let physical_pid = e.pid();
+        if self.tail == SegmentTail::LateEob {
+            return Err(e.unsupported("NAL after end of bitstream"));
+        }
         let Some(&seq) = raw.packet_seqs.first() else {
             return Err(e.unsupported("missing source for a VVC access unit"));
         };
@@ -839,6 +992,10 @@ impl VvcStream {
         if self.elements.len() > 1 {
             self.check_base_sets(index, &unit)?;
         }
+        self.tail = match raw.terminal {
+            Some(VvcNaluType::EosNut) => SegmentTail::Eos(physical_pid),
+            _ => SegmentTail::Open,
+        };
         let time = match raw.time {
             Time::Queued(_) => Time::from_header(&raw.pes[0].header, out.clock)?,
             other => other,
