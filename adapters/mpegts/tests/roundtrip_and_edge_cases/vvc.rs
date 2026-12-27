@@ -263,6 +263,60 @@ fn vtm_roundtrip_keeps_complete_units_and_signed_pts_dts_across_wrap() {
 }
 
 #[test]
+fn application_nals_survive_ts_while_discarded_headers_cannot_split_the_au() {
+    let raw = [
+        &VTM[..187],
+        &[0, 0, 0, 1, 0, 0xe1, 0x80],
+        &[0, 0, 0, 1, 0x40, 0x41, 0x80],
+        &VTM[187..306],
+        &[0, 0, 1, 0x40, 0xa1, 0x80],
+        &[0, 0, 0, 1, 0, 0xf1, 0x80],
+        &VTM[306..SECOND],
+    ]
+    .concat();
+    let mut cc = 0;
+    let ts = [
+        tables(),
+        pes(PID, &mut cc, Some(BASE), None, &raw),
+        pes(PID, &mut cc, Some(BASE + 3_000), None, &VTM[SECOND..THIRD]),
+    ]
+    .concat();
+    let frames = trace(&ts, 1, MpegTsDemuxConfig::default()).unwrap();
+    assert_eq!(frames.len(), 3);
+    let first = &frames[1];
+    let unit = unit_of(&first.frame);
+    assert!(unit.can_start_stream());
+    assert_eq!(unit.slices().len(), 1);
+    assert_eq!(
+        unit.units()[5].0.header().nal_unit_type,
+        VvcNaluType::Unspec28
+    );
+    assert_eq!(
+        unit.units()[7].0.header().nal_unit_type,
+        VvcNaluType::Unspec30
+    );
+    let source = first.vvc_source.as_ref().unwrap();
+    assert_eq!(source.nals.len(), 11);
+    assert_eq!(gather(&ts, &first.framed_slices), raw);
+    assert!(source.nals.iter().map(|n| n.unit_index).eq([
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        Some(4),
+        Some(5),
+        None,
+        Some(6),
+        None,
+        Some(7),
+        Some(8),
+    ]));
+    let output = mux([video(unit.clone(), BASE, BASE)], 0);
+    let remuxed = trace(&output, TS_PACKET_LEN, MpegTsDemuxConfig::default()).unwrap();
+    assert_eq!(unit_of(&remuxed[1].frame), unit);
+}
+
+#[test]
 fn every_pes_split_including_aud_header_and_slice_has_exact_packet_lineage() {
     let expected = vtm_units().remove(0);
     for cut in 1..SECOND {

@@ -313,6 +313,19 @@ impl<T> VvcAccessUnit<T> {
         self.is_random_access() && self.required_suffix_aps().next().is_none()
     }
 
+    /// Structural start for a decoder observing its first AU (§8.1.1).
+    /// CRA requires suppression of associated RASL pictures and GDR may
+    /// require unavailable references. The caller must also validate the
+    /// suffix APS history and apply the actual CLVSS and recovery rules.
+    pub fn is_decoding_refresh(&self) -> bool {
+        match self.random_access() {
+            VvcRandomAccess::Idr => self.is_random_access(),
+            VvcRandomAccess::Cra => self.picture_header().prefix.ph_gdr_pic_flag == Some(false),
+            VvcRandomAccess::Gdr => self.picture_header().ph_recovery_poc_cnt.is_some(),
+            VvcRandomAccess::None => false,
+        }
+    }
+
     /// Synthesize a delimiter for a transport that requires one. H.266
     /// Table 7 specifies the narrowest superset of the AU's slice types.
     pub fn make_aud(&self) -> VvcCodecResult<VvcNalUnit> {
@@ -444,6 +457,7 @@ impl<T> VvcAccessUnitAssembler<T> {
     }
 
     /// Push a complete NAL. A new picture boundary releases the preceding AU.
+    /// Discarded NALs and their tags stay outside the logical picture.
     pub fn push(&mut self, nal: VvcNalUnit, source: T) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
         self.push_inner(nal, source).inspect_err(|_| self.reset())
     }
@@ -453,15 +467,11 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// valid prefix even if the following `push` fails on the new picture.
     /// Callers handling atomic samples can use `push` alone.
     pub fn finish_before(&mut self, next: &VvcNalUnit) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        use VvcNaluType::*;
         let kind = next.header().nal_unit_type;
-        let boundary = !next.header().must_discard()
-            && self.picture.as_ref().is_some_and(|pic| match kind {
-                AudNut | OpiNut | DciNut | VpsNut | SpsNut | PpsNut | PrefixApsNut | PhNut => true,
-                // §7.4.2.4.3–4: these may occur between slices, but
-                // cannot follow the last VCL of the same picture.
-                PrefixSeiNut | Unspec28 | Unspec29 => pic.complete(),
-                _ => kind.is_vcl() && next.picture_header().is_some(),
+        let boundary = !next.must_discard()
+            && self.picture.as_ref().is_some_and(|pic| {
+                kind.is_au_prefix(pic.complete())
+                    || (kind.is_vcl() && next.picture_header().is_some())
             });
         if boundary { self.finish() } else { Ok(None) }
     }
@@ -524,10 +534,10 @@ impl<T> VvcAccessUnitAssembler<T> {
         use VvcNaluType::*;
         let header = nal.header();
         let kind = header.nal_unit_type;
-        if header.must_discard() || kind.is_unspecified() {
-            return Err(VvcCodecError::unsupported(
-                "discarded or unspecified NAL unit in AU",
-            ));
+        // Remove future syntax before checking ordering. A discarded AUD,
+        // parameter set, or VCL cannot delimit or mutate the active picture.
+        if nal.must_discard() {
+            return Ok(None);
         }
         let ready = self.finish_before(&nal)?;
         let last = self.units.last().map(|(n, _)| n.header().nal_unit_type);
@@ -576,7 +586,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                     Self::validate_non_vcl(&nal, pic.header, pic.mixed())?;
                 }
             }
-            SuffixApsNut | SuffixSeiNut | FdNut | EosNut | EobNut => {
+            SuffixApsNut | SuffixSeiNut | FdNut | EosNut | EobNut | Unspec30 | Unspec31 => {
                 let pic = self
                     .picture
                     .as_ref()
@@ -599,6 +609,10 @@ impl<T> VvcAccessUnitAssembler<T> {
     fn validate_non_vcl(nal: &VvcNalUnit, slice: VvcNaluHeader, mixed: bool) -> VvcCodecResult<()> {
         use VvcNaluType::*;
         let h = nal.header();
+        if h.nal_unit_type.is_unspecified() {
+            // §7.4.2.2 assigns no decoding semantics to application data.
+            return Ok(());
+        }
         let tid = h.temporal_id();
         let target = slice.temporal_id();
         let valid = match h.nal_unit_type {

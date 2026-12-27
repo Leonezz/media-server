@@ -197,11 +197,15 @@ fn header_prefix_exact_truncated_and_invalid_fields_have_distinct_results() {
 fn reserved_values_are_retained_but_never_activated() {
     for data in [
         &[0x40, 0x79, 0x81][..],
+        &[0x40, 0x7a, 0x81],
+        &[0x40, 0x09, 0x81],
         &[0x38, 0x79, 0x81],
+        &[0x38, 0x7a, 0x81],
         &[0, 0x21, 0x81],
     ] {
         let nal = roundtrip(data);
         assert!(nal.header().must_discard());
+        assert!(nal.must_discard());
         assert_eq!(nal.syntax(), &VvcSyntax::Discarded);
         assert_eq!(nal.parameter_set_id(), None);
     }
@@ -218,6 +222,7 @@ fn reserved_values_are_retained_but_never_activated() {
         })
     ));
     let aps = roundtrip(&[0, 0x89, 0xff, 0x40]);
+    assert!(aps.must_discard());
     assert_eq!(aps.parameter_set_id(), None);
 }
 
@@ -904,6 +909,19 @@ fn annex_b_failure_retains_the_local_nal_cause_and_stops_at_its_boundary() {
 
 #[test]
 fn selected_annex_b_slice_keeps_its_original_zero_byte_context() {
+    // A future header with an AUD type code cannot start an AU.
+    let discarded = Bytes::from_static(&[0, 0, 1, 0x40, 0xa1, 0x80]);
+    let report = VvcAnnexB::inspect_fragment(discarded, false);
+    assert!(report.parsed.unwrap().units()[0].nal.must_discard());
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("discarded_payload")
+            .unwrap()
+            .span
+            .byte_range(),
+        5..6
+    );
     let data = Bytes::from_static(&[0, 0, 1, 0, 0x39, 0xc1, 0xa6, 0x60, 0, 0]);
     assert!(VvcAnnexB::inspect_bytes(data.clone()).parsed.is_err());
     assert!(

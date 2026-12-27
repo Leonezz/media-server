@@ -2,14 +2,14 @@
 //! boundary. The independent NAL grammar remains available for excerpts.
 
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType,
-    access::{VvcInspectedNal, VvcNalContext},
+    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcSyntax,
+    access::{VvcInspectedNal, VvcInspectedSyntax, VvcNalContext},
 };
 use bytes::{Buf, Bytes};
 use std::ops::Range;
 use wire_codec::nalu::{find_annexb_nalu_ranges, has_annexb_prefix};
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, InspectOptions, InspectReport, StructSchema,
+    BitPos, ByteCursor, ByteReader, ByteWriter, InspectOptions, InspectReport, StructSchema,
     WireCodecError, WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
     nalu::write_annexb_start_code,
 };
@@ -66,13 +66,64 @@ struct Boundaries<'a> {
 }
 
 impl VvcNaluType {
-    /// H.266 §B.2.2. Set `first_in_stream` when the record starts at an
+    /// H.266 §B.2.2. Set `first_in_au` when the record starts at an
     /// access-unit boundary. An AUD is always the first NAL of its AU.
     /// Other AU boundaries require additional sequence context.
-    pub const fn requires_zero_byte(self, first_in_stream: bool) -> bool {
-        first_in_stream
+    pub const fn requires_zero_byte(self, first_in_au: bool) -> bool {
+        first_in_au
             || self.is_parameter_set()
             || matches!(self, Self::DciNut | Self::OpiNut | Self::AudNut)
+    }
+}
+
+impl VvcNaluHeader {
+    /// A discarded header with the type code of an AUD or parameter set
+    /// does not establish a delimiter in the byte stream (§7.4.2.2).
+    pub const fn requires_zero_byte(self, first_in_au: bool) -> bool {
+        first_in_au || (!self.must_discard() && self.nal_unit_type.requires_zero_byte(false))
+    }
+}
+
+/// §§7.4.2.4.3–4. A picture header in the same or a lower layer than
+/// the preceding VCL proves an AU boundary. For an increasing layer ID
+/// the POC would also be needed. A prefix SEI or application NAL can
+/// instead be between two slices, so defer its check until the next PH.
+#[derive(Default)]
+struct AuPrefixes {
+    previous_vcl: Option<VvcLayerId>,
+    candidate: Option<Range<usize>>,
+}
+
+impl AuPrefixes {
+    fn missing_zero_byte(
+        &mut self,
+        header: VvcNaluHeader,
+        has_ph: bool,
+        prefix: Range<usize>,
+        first: bool,
+    ) -> Option<usize> {
+        let kind = header.nal_unit_type;
+        let short = |p: &Range<usize>| p.len() < VvcAnnexB::START_CODE_WITH_ZERO_BYTE_LEN;
+        if short(&prefix) && header.requires_zero_byte(first) {
+            return Some(prefix.start);
+        }
+        if header.must_discard() {
+            return None;
+        }
+        if kind.is_vcl() || kind == VvcNaluType::PhNut {
+            let previous = self.previous_vcl;
+            self.previous_vcl = kind.is_vcl().then_some(header.nuh_layer_id);
+            let first = self.candidate.take().unwrap_or(prefix);
+            if has_ph
+                && previous.is_some_and(|id| header.nuh_layer_id.get() <= id.get())
+                && short(&first)
+            {
+                return Some(first.start);
+            }
+        } else if self.previous_vcl.is_some() && kind.is_au_prefix(true) {
+            self.candidate.get_or_insert(prefix);
+        }
+        None
     }
 }
 
@@ -133,7 +184,8 @@ impl WireInspectWith<Boundaries<'_>> for VvcAnnexB {
             Self::read_stream(c, boundaries, |sub, _, packet, nal_range| {
                 let nal = VvcNalUnit::decode_wire(sub)?;
                 Ok((
-                    nal.header().nal_unit_type,
+                    nal.header(),
+                    nal.picture_header().is_some(),
                     VvcAnnexBUnit {
                         packet,
                         nal_range,
@@ -189,7 +241,16 @@ impl WireInspectWith<Inspection<'_, '_, '_>> for VvcInspectedAnnexB {
     ) -> VvcCodecResult<Self> {
         let (_, units) = VvcAnnexB::read_stream(c, ctx.bounds, |sub, index, _, range| {
             let nal = VvcInspectedNal::decode_wire_with(sub, (ctx.resolve)(index, range))?;
-            Ok((nal.header.nal_unit_type, nal))
+            let has_ph = match &nal.syntax {
+                VvcInspectedSyntax::PictureHeader(_) => true,
+                VvcInspectedSyntax::Slice(sh) => sh.picture_header.is_some(),
+                VvcInspectedSyntax::Basic { syntax, .. } => {
+                    matches!(syntax, VvcSyntax::PictureHeader(_))
+                        || matches!(syntax, VvcSyntax::Slice(sh) if sh.picture_header.is_some())
+                }
+                _ => false,
+            };
+            Ok((nal.header, has_ph, nal))
         })?;
         Ok(Self { units })
     }
@@ -207,7 +268,7 @@ impl VvcAnnexB {
             usize,
             Range<usize>,
             Range<usize>,
-        ) -> VvcCodecResult<(VvcNaluType, T)>,
+        ) -> VvcCodecResult<(VvcNaluHeader, bool, T)>,
     ) -> VvcCodecResult<(usize, Vec<T>)> {
         if data.len() > MAX_RECORD_BYTES {
             return Err(WireCodecError::LengthOverflow {
@@ -245,6 +306,8 @@ impl VvcAnnexB {
                 ))
             });
         }
+        let base = c.current_byte_offset();
+        let mut prefixes = AuPrefixes::default();
         let mut units = Vec::new();
         let mut leading_zero_8bits = 0;
         for (index, (packet, nal_range)) in find_annexb_nalu_ranges(data).enumerate() {
@@ -259,43 +322,50 @@ impl VvcAnnexB {
                 leading_zero_8bits = packet.start;
                 c.bytes(Self::F.leading_zero_8bits, packet.start)?;
             }
-            let nal = c.scope_indexed(VvcAnnexBUnit::SCHEMA.root, index as u32, |c| {
-                let f = &VvcAnnexBUnit::F;
-                let has_zero_byte =
-                    nal_range.start - packet.start == Self::START_CODE_WITH_ZERO_BYTE_LEN;
-                if has_zero_byte {
-                    c.u8(f.zero_byte)?;
-                }
-                c.bytes(f.start_code_prefix_one_3bytes, START_CODE_LEN)?;
-                if nal_range.is_empty() {
-                    return Err(VvcCodecError::AnnexB {
-                        offset: nal_range.start,
-                        reason: "empty NAL unit",
-                    });
-                }
-                let (kind, nal) = c
-                    .sub_bytes(f.nal, nal_range.len(), |sub| {
-                        parse(sub, index, packet.clone(), nal_range.clone())
-                    })
-                    .ctx(VvcCodecError::StreamNal, |e| {
-                        frame!("vvc.decode_nal", index, offset = nal_range.start)
-                            .with_reason(e.diagnostic())
-                    })?;
-                if !has_zero_byte && kind.requires_zero_byte(first_in_stream && index == 0) {
-                    return Err(c.field_error(
-                        f.start_code_prefix_one_3bytes,
-                        VvcCodecError::AnnexB {
-                            offset: packet.start,
-                            reason: "missing required zero_byte",
-                        },
-                    ));
-                }
-                let padding = packet.end - nal_range.end;
-                if padding != 0 {
-                    c.bytes(f.trailing_zero_8bits, padding)?;
-                }
-                Ok(nal)
-            })?;
+            let (header, has_ph, nal) =
+                c.scope_indexed(VvcAnnexBUnit::SCHEMA.root, index as u32, |c| {
+                    let f = &VvcAnnexBUnit::F;
+                    let has_zero_byte =
+                        nal_range.start - packet.start == Self::START_CODE_WITH_ZERO_BYTE_LEN;
+                    if has_zero_byte {
+                        c.u8(f.zero_byte)?;
+                    }
+                    c.bytes(f.start_code_prefix_one_3bytes, START_CODE_LEN)?;
+                    if nal_range.is_empty() {
+                        return Err(VvcCodecError::AnnexB {
+                            offset: nal_range.start,
+                            reason: "empty NAL unit",
+                        });
+                    }
+                    let parsed = c
+                        .sub_bytes(f.nal, nal_range.len(), |sub| {
+                            parse(sub, index, packet.clone(), nal_range.clone())
+                        })
+                        .ctx(VvcCodecError::StreamNal, |e| {
+                            frame!("vvc.decode_nal", index, offset = nal_range.start)
+                                .with_reason(e.diagnostic())
+                        })?;
+                    let padding = packet.end - nal_range.end;
+                    if padding != 0 {
+                        c.bytes(f.trailing_zero_8bits, padding)?;
+                    }
+                    Ok(parsed)
+                })?;
+            if let Some(offset) = prefixes.missing_zero_byte(
+                header,
+                has_ph,
+                packet.start..nal_range.start,
+                first_in_stream && index == 0,
+            ) {
+                return Err(c.field_error_at(
+                    VvcAnnexBUnit::F.start_code_prefix_one_3bytes,
+                    BitPos::new((base + offset) as u32, 0),
+                    VvcCodecError::AnnexB {
+                        offset,
+                        reason: "missing required zero_byte",
+                    },
+                ));
+            }
             units.push(nal);
         }
         Ok((leading_zero_8bits, units))

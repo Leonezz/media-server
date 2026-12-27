@@ -341,7 +341,7 @@ fn a_broken_next_picture_cannot_erase_an_already_delimited_prefix() {
 }
 
 #[test]
-fn unspecified_prefixes_delimit_a_complete_picture_before_they_are_rejected() {
+fn application_nals_keep_their_sources_and_follow_the_picture_order_rules() {
     use VvcNaluType::*;
     let nals = vtm();
     let mut state = VvcAccessUnitAssembler::default();
@@ -360,12 +360,57 @@ fn unspecified_prefixes_delimit_a_complete_picture_before_they_are_rejected() {
         } else {
             assert!(prefix.is_none());
         }
-        assert!(matches!(
-            stream.push(next, 7),
-            Err(VvcCodecError::Unsupported { .. })
-        ));
-        assert!(stream.finish().unwrap().is_none());
+        assert!(stream.push(next.clone(), 7).unwrap().is_none());
+        let before = matches!(kind, Unspec28 | Unspec29);
+        if before {
+            stream.push(nals[8].clone(), 8).unwrap();
+        } else {
+            assert!(
+                VvcAccessUnitAssembler::default()
+                    .push(next.clone(), ())
+                    .is_err()
+            );
+        }
+        let au = stream.finish().unwrap().unwrap();
+        assert_eq!(au.units()[if before { 0 } else { 7 }], (next.clone(), 7));
+        assert_eq!(au.slices().len(), 1);
+        assert_eq!(au.config().sps(), &nals[1]);
+        let mut grid = two_slices();
+        grid.insert(4, next);
+        assert_eq!(
+            VvcAccessUnit::try_new(None, grid).unwrap().slices().len(),
+            2
+        );
     }
+}
+
+#[test]
+fn future_headers_and_reserved_aps_never_split_or_mutate_a_picture() {
+    let nals = vtm();
+    let clean = VvcAccessUnit::try_new(None, nals[..7].to_vec()).unwrap();
+    let future = [
+        &[0x40, 0xa1, 0x80][..], // AUD with a future header
+        &[56, 0x41, 0x80],       // IDR in a reserved layer
+        &[0, 0x21, 0x80],        // reserved VCL
+        &[0, 0xd1, 0x80],        // reserved non-VCL
+        &[0, 0x89, 0xff, 0x20],  // reserved prefix APS
+        &[0, 0x91, 0xe0, 0x20],  // reserved suffix APS
+    ];
+    let mut stream = VvcAccessUnitAssembler::default();
+    for (i, nal) in nals[..7].iter().enumerate() {
+        stream.push(nal.clone(), i).unwrap();
+        for raw in future {
+            let ignored = VvcNalUnit::decode_exact(raw).unwrap();
+            assert!(ignored.must_discard());
+            assert!(stream.finish_before(&ignored).unwrap().is_none());
+            assert!(stream.push(ignored, usize::MAX).unwrap().is_none());
+        }
+    }
+    let actual = stream.finish().unwrap().unwrap();
+    assert!(actual.units().iter().map(|(_, id)| *id).eq(0..7));
+    assert_eq!(actual.without_sources(), clean);
+    assert!(stream.push(nals[8].clone(), 8).unwrap().is_none());
+    assert!(stream.finish().unwrap().is_some());
 }
 
 #[test]
@@ -1124,14 +1169,11 @@ fn suffix_aps_is_available_only_to_later_pictures() {
 }
 
 #[test]
-fn ignored_nal_types_and_a_broken_parameter_replacement_cannot_silently_reuse_old_state() {
+fn misplaced_application_data_and_broken_parameter_replacement_reset_old_state() {
     let nals = vtm();
     let first = VvcAccessUnit::try_new(None, nals[..7].to_vec()).unwrap();
     let mut state = VvcAccessUnitAssembler::with_config(first.config().clone());
-    assert!(matches!(
-        state.push(nal(VvcNaluType::Unspec28, &[0x80]), ()),
-        Err(VvcCodecError::Unsupported { .. })
-    ));
+    assert!(state.push(nal(VvcNaluType::Unspec30, &[0x80]), ()).is_err());
     assert!(matches!(
         state.push(nals[8].clone(), ()),
         Err(VvcCodecError::MissingParameterSet { .. })

@@ -10,6 +10,72 @@ fn picture(config: &VvcConfig) -> VvcNalContext<'_> {
 }
 
 #[test]
+fn annex_b_defers_au_start_validation_to_the_picture_that_proves_it() {
+    let nals = vtm();
+    let config = VvcConfig::try_from_active_parameter_sets(&nals[1..5]).unwrap();
+    let resolved = picture(&config);
+    // Replace the second AUD by either no prefix or an application prefix.
+    // Its first VCL embeds a PH in the same layer as the preceding VCL.
+    for extra in [&[][..], &[0, 0, 1, 0, 0xe1, 0x80]] {
+        let bad = Bytes::from([&VTM[..364], extra, &VTM[371..]].concat());
+        let good = Bytes::from([&VTM[..364], &[0], extra, &VTM[371..]].concat());
+        let ordinary = VvcAnnexB::decode_exact(good.clone()).unwrap();
+        assert_eq!(ordinary.encode_to_bytes().unwrap(), good);
+        let full = VvcInspectedAnnexB::inspect_fragment(good.clone(), true, |_, _| resolved);
+        assert!(full.parsed.is_ok());
+        assert_coverage(&full.tree, good.len());
+        let basic = VvcAnnexB::inspect_bytes(bad.clone());
+        let full = VvcInspectedAnnexB::inspect_fragment(bad.clone(), true, |_, _| resolved);
+        for err in [
+            VvcAnnexB::decode_exact(bad).unwrap_err(),
+            basic.parsed.unwrap_err(),
+            full.parsed.unwrap_err(),
+        ] {
+            assert!(matches!(err, VvcCodecError::AnnexB { offset: 364, .. }));
+        }
+        for tree in [basic.tree, full.tree] {
+            let path = "byte_stream_nal_unit[7].start_code_prefix_one_3bytes";
+            let field = tree.find_by_path(path).unwrap();
+            assert_eq!(field.status, NodeStatus::Invalid);
+            assert_eq!(field.span.byte_range(), 364..367);
+            assert_eq!(tree.node_at_bit(field.span.start), BitHit::Node(field.id));
+            assert!(tree.diagnostics.iter().any(|d| d.node_id == field.id));
+        }
+    }
+}
+
+#[test]
+fn annex_b_prefix_between_slices_and_a_higher_layer_need_no_extra_zero() {
+    let units = two_slices();
+    let mut raw = Vec::new();
+    for (i, nal) in units.iter().enumerate() {
+        if i == 4 {
+            raw.extend_from_slice(&[0, 0, 1, 0, 0xe9, 0x80]);
+        }
+        if i < 2 {
+            raw.push(0);
+        }
+        raw.extend_from_slice(&[0, 0, 1]);
+        raw.extend_from_slice(&nal.encode_to_bytes().unwrap());
+    }
+    let first = VvcAnnexB::decode_exact(raw.as_slice()).unwrap();
+    let grid = first.units().iter().map(|u| u.nal.clone()).collect();
+    let au = VvcAccessUnit::try_new(None, grid).unwrap();
+    assert_eq!(au.slices().len(), 2);
+    // A separate PH for the next picture in the same layer proves a
+    // boundary. A higher layer alone would require a POC comparison.
+    let offset = raw.len();
+    raw.extend_from_slice(&[0, 0, 1]);
+    raw.extend_from_slice(&units[2].encode_to_bytes().unwrap());
+    assert!(matches!(
+        VvcAnnexB::decode_exact(raw.as_slice()),
+        Err(VvcCodecError::AnnexB { offset: actual, .. }) if actual == offset
+    ));
+    raw[offset + 3] = 1;
+    assert!(VvcAnnexB::decode_exact(raw.as_slice()).is_ok());
+}
+
+#[test]
 fn contextual_inspection_obeys_the_same_layer_and_temporal_bounds_as_assembly() {
     let mut units = two_slices();
     let config = VvcConfig::try_from_active_parameter_sets(&units[..2]).unwrap();

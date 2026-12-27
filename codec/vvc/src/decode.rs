@@ -1,6 +1,6 @@
 //! Optional software reconstruction of committed single-layer access units.
-//! Each call returns the coded picture, never a frame inferred from display
-//! order. A caller seeking to a presentation event must replay its producer.
+//! Results follow coding order. A caller seeking to a presentation event
+//! must replay its producer, including intervening suppressed pictures.
 
 #[cfg(feature = "decode")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -19,7 +19,10 @@ pub use hash::{HashCheck, HashError, HashMethod};
 use crate::{
     VvcAccessUnit, VvcAssemblyPosition, VvcNaluType, VvcSuffixHistory, output::VvcOutputOrder,
 };
-use crate::{VvcChromaFormat, VvcCodecError, VvcConfig};
+use crate::{
+    VvcChromaFormat, VvcCodecError, VvcConfig,
+    output::{VvcOutputBatch, VvcReferenceSource},
+};
 
 // Keep the same per-image and retained-sample bounds as the HEVC path.
 const MAX_LUMA_SAMPLES: u64 = 35_651_584;
@@ -27,7 +30,7 @@ const MAX_SIDE: u32 = 16_888;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
-    #[error("VVC reconstruction requires a random access point and its parameters")]
+    #[error("VVC reconstruction requires a valid refresh picture and its parameters")]
     MissingReference,
     #[error("VVC reconstruction exceeds the picture or reference buffer limit")]
     Limit,
@@ -77,6 +80,22 @@ pub fn check_limits(config: &VvcConfig) -> Result<(), DecodeError> {
         || (pixels + 2 * per_plane) * retained > 9 * MAX_LUMA_SAMPLES
     {
         return Err(DecodeError::Limit);
+    }
+    Ok(())
+}
+
+/// §8.3.4 can generate unavailable reference pictures without coded samples.
+/// The backend skips RASL at a cold CRA, but cannot supply neutral reference
+/// planes for active GDR prediction. Inactive list entries need no pixels.
+pub fn check_references<T>(batch: &VvcOutputBatch<T>) -> Result<(), DecodeError> {
+    if !batch.skipped_rasl
+        && batch.references.iter().any(|slice| {
+            slice.lists.iter().flatten().any(|entry| {
+                entry.active && matches!(entry.source, VvcReferenceSource::Generated { .. })
+            })
+        })
+    {
+        return Err(DecodeError::Unsupported("generated reference samples"));
     }
     Ok(())
 }
@@ -202,9 +221,11 @@ impl Decoder {
         *self = Self::default();
     }
 
-    /// Decode exactly one committed picture in coding order. After any error
-    /// the next call must start independently, as no partial DPB is reusable.
-    pub fn decode<T>(&mut self, au: &VvcAccessUnit<T>) -> Result<Picture, DecodeError> {
+    /// Decode one committed AU in coding order. Only an associated RASL
+    /// skipped at a cold CRA returns `None`. Reconstructed recovery pictures
+    /// have samples even when PictureOutputFlag is zero. An error drops the
+    /// entire DPB so that the next call must start independently.
+    pub fn decode<T>(&mut self, au: &VvcAccessUnit<T>) -> Result<Option<Picture>, DecodeError> {
         if self.last.as_ref().is_some_and(|last| !au.follows(last)) {
             self.reset();
         }
@@ -222,13 +243,14 @@ impl Decoder {
         }
     }
 
-    fn reconstruct<T>(&mut self, au: &VvcAccessUnit<T>) -> Result<Picture, DecodeError> {
-        if (self.active.is_none() && !au.can_start_stream()) || !self.suffix.advance(au) {
+    fn reconstruct<T>(&mut self, au: &VvcAccessUnit<T>) -> Result<Option<Picture>, DecodeError> {
+        if (self.active.is_none() && !au.is_decoding_refresh()) || !self.suffix.advance(au) {
             return Err(DecodeError::MissingReference);
         }
         let config = au.config();
         check_limits(config)?;
         let batch = self.order.observe(au, ())?;
+        check_references(&batch)?;
         let decoder = self.active.get_or_insert_with(|| {
             let mut decoder = Box::new(StreamDecoder::new());
             decoder.set_max_pixels(Some(MAX_LUMA_SAMPLES));
@@ -238,7 +260,7 @@ impl Decoder {
 
         // Inject only the sets selected by the assembler. This also handles
         // out-of-band configuration and seeks whose original SPS precedes
-        // the IDR. Suffix APS must stay after the picture they accompany.
+        // the refresh. Suffix APS must stay after the picture they accompany.
         let sets = config
             .vps()
             .into_iter()
@@ -248,7 +270,8 @@ impl Decoder {
             }));
         let remaining = au.units().iter().map(|(nal, _)| nal).filter(|nal| {
             let kind = nal.header().nal_unit_type;
-            !kind.is_parameter_set() || kind == VvcNaluType::SuffixApsNut
+            !kind.is_unspecified()
+                && (!kind.is_parameter_set() || kind == VvcNaluType::SuffixApsNut)
         });
         let mut result = None;
         let mut multiple = false;
@@ -267,10 +290,12 @@ impl Decoder {
         if multiple {
             return Err(DecodeError::InconsistentPicture);
         }
-        Picture::checked(
-            result.ok_or(DecodeError::InconsistentPicture)?,
-            au,
-            batch.poc,
-        )
+        match result {
+            None if batch.skipped_rasl => Ok(None),
+            Some(picture) if !batch.skipped_rasl => {
+                Picture::checked(picture, au, batch.poc).map(Some)
+            }
+            _ => Err(DecodeError::InconsistentPicture),
+        }
     }
 }

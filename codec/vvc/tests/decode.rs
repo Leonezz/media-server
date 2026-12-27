@@ -8,6 +8,9 @@ use codec_vvc::{
 use sha2::{Digest, Sha256};
 use wire_codec::WireDecode;
 
+#[path = "support/refresh.rs"]
+mod refresh;
+
 const VTM: &[u8] = include_bytes!("../../../analyzer/inputs/tests/vtm.vvc");
 // Generated with VVenC 1.14.0, --preset faster -t 1 --qp 28 -r 30,
 // from 12 synthetic 128x96 8-bit 4:2:0 moving checkerboards. One IDR and
@@ -27,12 +30,16 @@ fn assemble(bytes: &[u8]) -> Vec<VvcAccessUnit> {
     units
 }
 
-fn check(bytes: &'static [u8], pocs: &[i32], expected: &str) {
+fn check(bytes: &[u8], pocs: &[i32], expected: &str) {
     let mut decoder = Decoder::default();
-    let mut pictures: Vec<Picture> = assemble(bytes)
+    let pictures = assemble(bytes)
         .iter()
-        .map(|unit| decoder.decode(unit).unwrap())
+        .map(|unit| decoder.decode(unit).unwrap().expect("coded picture"))
         .collect();
+    check_samples(pictures, pocs, expected);
+}
+
+fn check_samples(mut pictures: Vec<Picture>, pocs: &[i32], expected: &str) {
     assert_eq!(pictures.iter().map(Picture::poc).collect::<Vec<_>>(), pocs);
 
     // Compare all visible samples in display order with an independent
@@ -60,11 +67,19 @@ fn check(bytes: &'static [u8], pocs: &[i32], expected: &str) {
 
 #[test]
 fn vtm_samples_match_independent_reconstruction() {
-    check(
-        VTM,
-        &[0, 1, 2],
-        "4c6b867b466d668946f6f3d57544be145afb9ea1c8596eed7d3e12b33b262c4a",
-    );
+    let expected = "4c6b867b466d668946f6f3d57544be145afb9ea1c8596eed7d3e12b33b262c4a";
+    check(VTM, &[0, 1, 2], expected);
+    // Application metadata and future syntax cannot affect reconstructed pixels.
+    let extended = [
+        &VTM[..187],
+        &[0, 0, 0, 1, 0, 0xe1, 0x80],
+        &[0, 0, 0, 1, 0x40, 0x41, 0x80],
+        &VTM[187..306],
+        &[0, 0, 0, 1, 0, 0xf1, 0x80],
+        &VTM[306..],
+    ]
+    .concat();
+    check(&extended, &[0, 1, 2], expected);
 }
 
 #[test]
@@ -80,7 +95,7 @@ fn suffix_aps_does_not_hide_a_following_decoded_picture_hash() {
         assert_eq!(units.len(), 3);
         let mut decoder = Decoder::default();
         for (i, unit) in units.iter().enumerate() {
-            let picture = decoder.decode(unit).unwrap();
+            let picture = decoder.decode(unit).unwrap().expect("coded picture");
             let mismatch = if i == 0 { damaged } else { None };
             assert_eq!(
                 picture.hash_checks().collect::<Vec<_>>(),
@@ -101,6 +116,65 @@ fn leading_and_reordered_vvenc_pictures_match_independent_reconstruction() {
         &[7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10],
         "46caa97a9ed943e4864d0bed516c34bb06b663575883802a6d84466d9c5cc570",
     );
+}
+
+#[test]
+fn only_a_cold_cra_skips_its_associated_rasl() {
+    check(
+        refresh::VVENC,
+        &[
+            15, 7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10, 13, 12, 14, 31, 23, 19, 17, 16, 18, 21, 20,
+            22, 27, 25, 24, 26, 29, 28, 30, 35, 33, 32, 34, 36,
+        ],
+        "d17290869204db0f742a462c9f78a5cedd1db1c2a6f347b3c8873be567fa8106",
+    );
+    let units = assemble(&refresh::VVENC[refresh::CRA_START..]);
+    assert_eq!(units.len(), 21);
+    assert!(units[0].is_decoding_refresh());
+    assert!(!units[0].can_start_stream());
+    let mut decoder = Decoder::default();
+    assert!(matches!(
+        decoder.decode(&units[1]),
+        Err(DecodeError::MissingReference)
+    ));
+    let mut pictures = Vec::new();
+    for (i, unit) in units.iter().enumerate() {
+        let picture = decoder.decode(unit).unwrap();
+        assert_eq!(picture.is_none(), (1..=15).contains(&i));
+        pictures.extend(picture);
+    }
+    check_samples(
+        pictures,
+        &[31, 35, 33, 32, 34, 36],
+        "e5778593f153e0629c4f5d8b9ef998da12a010009bbed32906671c5fc9a6e9ec",
+    );
+}
+
+#[test]
+fn gdr_decodes_hidden_references_but_never_fabricates_unavailable_samples() {
+    // The original VTM pixels are unchanged, including the hidden prefix
+    // the following P pictures use. Output suppression is tested separately.
+    for count in [0, 1, 2] {
+        check(
+            &refresh::intra_gdr(count),
+            &[0, 1, 2],
+            "4c6b867b466d668946f6f3d57544be145afb9ea1c8596eed7d3e12b33b262c4a",
+        );
+    }
+    let mut decoder = Decoder::default();
+    let missing = assemble(&refresh::inter_gdr());
+    assert!(missing[0].is_decoding_refresh());
+    assert!(!missing[0].can_start_stream());
+    assert!(matches!(
+        decoder.decode(&missing[0]),
+        Err(DecodeError::Unsupported("generated reference samples"))
+    ));
+    let units = assemble(VTM);
+    assert!(matches!(
+        decoder.decode(&units[1]),
+        Err(DecodeError::MissingReference)
+    ));
+    assert_eq!(decoder.decode(&units[0]).unwrap().unwrap().poc(), 0);
 }
 
 #[test]
@@ -149,7 +223,7 @@ fn vvenc_native_planes_match_ffmpeg_across_coding_tools() {
         let mut decoder = Decoder::default();
         let mut pictures: Vec<_> = assemble(data)
             .iter()
-            .map(|au| decoder.decode(au).unwrap())
+            .map(|au| decoder.decode(au).unwrap().expect("coded picture"))
             .collect();
         assert_eq!(pictures.len(), count);
         pictures.sort_by_key(Picture::poc);
@@ -188,13 +262,13 @@ fn seek_seeds_the_selected_parameters_and_gaps_invalidate_references() {
             .collect(),
     )
     .unwrap();
-    assert_eq!(decoder.decode(&no_sets).unwrap().poc(), 0);
+    assert_eq!(decoder.decode(&no_sets).unwrap().unwrap().poc(), 0);
     // Identical parameters on another branch cannot stand in for a decoded predecessor.
     assert!(matches!(
         decoder.decode(&units[1]),
         Err(DecodeError::MissingReference)
     ));
-    decoder.decode(idr).unwrap();
+    decoder.decode(idr).unwrap().expect("IDR");
     assert!(matches!(
         decoder.decode(&units[2]),
         Err(DecodeError::MissingReference)
@@ -204,7 +278,7 @@ fn seek_seeds_the_selected_parameters_and_gaps_invalidate_references() {
         Err(DecodeError::MissingReference)
     ));
     for unit in &units {
-        decoder.decode(unit).unwrap();
+        decoder.decode(unit).unwrap().expect("coded picture");
     }
     decoder.reset();
     assert!(matches!(

@@ -159,17 +159,22 @@ impl Pending {
                 self.scan = start;
                 return Ok(None);
             }
-            let kind = VvcNaluHeader::from_prefix(&self.bytes[header..])
-                .ctx(Error::DecodeVideoAccessUnit, |e| {
+            let parsed = VvcNaluHeader::from_prefix(&self.bytes[header..]).ctx(
+                Error::DecodeVideoAccessUnit,
+                |e| {
                     frame!("mpegts.vvc.nal_header", pid = pid.get(), offset = header)
                         .with_reason(e.diagnostic())
-                })?
-                .nal_unit_type;
+                },
+            )?;
+            self.scan = header + VvcNaluHeader::LEN;
+            if parsed.must_discard() {
+                continue;
+            }
+            let kind = parsed.nal_unit_type;
             if kind == VvcNaluType::AudNut && self.saw_vcl {
                 return Ok(Some(start));
             }
             self.saw_vcl |= kind.is_vcl();
-            self.scan = header + VvcNaluHeader::LEN;
             self.terminal_end =
                 matches!(kind, VvcNaluType::EosNut | VvcNaluType::EobNut).then_some(self.scan);
         }
@@ -479,7 +484,7 @@ impl VvcStream {
             && !stream
                 .units()
                 .iter()
-                .any(|u| u.nal.header().nal_unit_type.is_idr())
+                .any(|u| !u.nal.must_discard() && u.nal.header().nal_unit_type.is_idr())
         {
             return Ok(());
         }
@@ -529,6 +534,7 @@ impl VvcStream {
                 is_synthesized_config: true,
             });
         }
+        let mut logical = 0..;
         let nals = stream
             .units()
             .iter()
@@ -536,7 +542,11 @@ impl VvcStream {
             .map(|(i, u)| VvcNalSource {
                 packet: u.packet.clone(),
                 nal_range: u.nal_range.clone(),
-                unit_index: i.checked_sub(skip),
+                unit_index: if i >= skip && !u.nal.must_discard() {
+                    logical.next()
+                } else {
+                    None
+                },
             })
             .collect();
         let frame_type = if unit.can_start_stream() {

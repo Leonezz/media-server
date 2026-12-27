@@ -98,6 +98,14 @@ impl VvcNalUnit {
         self.unparsed_rbsp_bits
     }
 
+    /// H.266 §§7.4.2.2 and 7.4.3.6. Keep the physical NAL inspectable,
+    /// but remove these units before interpreting access-unit syntax.
+    /// Application-defined UNSPEC NALs are still part of the ordered AU.
+    pub fn must_discard(&self) -> bool {
+        matches!(self.syntax(), VvcSyntax::Discarded)
+            || matches!(self.syntax(), VvcSyntax::Aps(a) if matches!(a.aps_params_type, VvcApsType::Reserved(_)))
+    }
+
     /// Returns the declared ID in the namespace of this parameter set type.
     /// An APS ID is meaningful only together with its APS type.
     pub fn parameter_set_id(&self) -> Option<u8> {
