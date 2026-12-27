@@ -168,7 +168,9 @@ impl Admission {
     }
 }
 
-pub(super) fn request(event: &MoqtSessionEvent) -> Option<(RequestId, &[MessageParameter])> {
+pub(in crate::session) fn request(
+    event: &MoqtSessionEvent,
+) -> Option<(RequestId, &[MessageParameter])> {
     match event {
         MoqtSessionEvent::PublishRequested { request: r, .. } => {
             Some((r.request_id, &r.parameters))
@@ -1073,7 +1075,9 @@ impl SessionBindings {
     }
 }
 
-fn policy_filter(filter: LocationFilter) -> RequestResult<MoqLocationFilter> {
+pub(in crate::session) fn policy_filter(
+    filter: LocationFilter,
+) -> RequestResult<MoqLocationFilter> {
     let pair = |loc: Location| (loc.group.0, loc.object.0);
     Ok(match filter {
         LocationFilter::None => MoqLocationFilter::None,
@@ -1117,7 +1121,7 @@ pub(super) fn standard_track(track: &FullTrackName) -> RequestResult<MoqStandard
 /// The server's admission service accepts one credential. The engine has
 /// already applied each cache operation and expanded every reference, so
 /// neither a retry nor a late asynchronous completion can change its value.
-fn credential(params: &[MessageParameter]) -> RequestResult<AuthCredential> {
+pub(in crate::session) fn credential(params: &[MessageParameter]) -> RequestResult<AuthCredential> {
     let invalid = || {
         Rejection::new(
             RequestErrorCode::MalformedAuthToken,

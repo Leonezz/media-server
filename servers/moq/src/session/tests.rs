@@ -1226,3 +1226,27 @@ async fn publish_cancel_cycles_leave_no_per_track_state_and_catalog_expiry_is_at
         "{output}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn grant_expiry_preempts_a_simultaneous_protocol_timeout() {
+    use std::ops::ControlFlow::{Break, Continue};
+    use tokio::time;
+
+    let expiry = time::Instant::now() + Duration::from_secs(1);
+    let ready = std::future::ready(Continue(()));
+    assert_eq!(
+        super::before_grant_expiry(Some(expiry), ready).await,
+        Continue(())
+    );
+
+    // Both timers wake the same task. The protocol branch must not start
+    // another catalog repair once the publication grant has expired.
+    let protocol_timeout = async {
+        time::sleep_until(expiry).await;
+        Continue(())
+    };
+    assert_eq!(
+        super::before_grant_expiry(Some(expiry), protocol_timeout).await,
+        Break("grant_expired")
+    );
+}

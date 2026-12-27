@@ -73,6 +73,9 @@ pub struct ProtocolEndpointInfo {
 pub struct MoqEndpointInfo {
     pub enabled: bool,
     pub port: u16,
+    /// Bound object relay port, available only in management discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_relay_port: Option<u16>,
     pub webtransport_path: String,
     #[serde(default)]
     pub cert_sha256_hashes: Vec<String>,

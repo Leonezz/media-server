@@ -41,7 +41,7 @@ use stream_center::{
 };
 use stream_types::{EndpointInfo, StreamIdentifier};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
     sync::mpsc,
     time::{interval, timeout},
 };
@@ -184,6 +184,91 @@ fn test_example_config_parses_moq_section() {
     let moq = cfg.moq().unwrap();
     assert_eq!(moq.webtransport_path, "/moq");
     assert_eq!(moq.port, 4443);
+    assert_eq!(moq.object_relay_port, None);
+}
+
+#[tokio::test]
+async fn object_relay_is_opt_in_and_releases_both_udp_listeners_on_shutdown() {
+    let center = StreamCenter::new();
+    let handle = center.handle();
+    let mut tasks = ServiceTasks::new(center);
+    let server = |object_relay_port| {
+        MoqServer::new(
+            MoqServerConfig {
+                address: Ipv4Addr::LOCALHOST.into(),
+                port: 0,
+                object_relay_port,
+                ..Default::default()
+            },
+            handle.clone(),
+            server_utils::auth::AdmissionService::local_development(),
+        )
+    };
+    let media_only = server(None).prepare(tasks.cancellation()).await.unwrap();
+    assert_eq!(media_only.object_relay_port(), None);
+    let fixed = media_only.bound_port();
+    drop(media_only);
+
+    // Reuse the released port as the fixed listener next to a dynamic media port.
+    let both = server(Some(fixed))
+        .prepare(tasks.cancellation())
+        .await
+        .unwrap();
+    assert_eq!(both.object_relay_port(), Some(fixed));
+    assert_ne!(both.bound_port(), 0);
+    assert_ne!(both.bound_port(), fixed);
+    let ports = [both.bound_port(), fixed];
+    for port in ports {
+        let error = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    }
+    tasks.start(|stop| both.run_until(stop));
+    tasks.shutdown().await;
+    for port in ports {
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn object_relay_rejects_conflicts_and_rolls_back_a_partial_bind() {
+    let center = StreamCenter::new();
+    let startup = tokio_util::sync::CancellationToken::new();
+    let media = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let media_addr = media.local_addr().unwrap();
+    let relay_port = relay.local_addr().unwrap().port();
+    let server = |port| {
+        MoqServer::new(
+            MoqServerConfig {
+                address: media_addr.ip(),
+                port,
+                object_relay_port: Some(relay_port),
+                ..Default::default()
+            },
+            center.handle(),
+            server_utils::auth::AdmissionService::local_development(),
+        )
+    };
+    // The port is occupied too. The duplicate must fail static validation first.
+    let error = server(relay_port).prepare(&startup).await.err().unwrap();
+    assert_eq!(
+        yams_diagnostics::find_source::<std::io::Error>(&error)
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    drop(media);
+    let error = server(media_addr.port())
+        .prepare(&startup)
+        .await
+        .err()
+        .unwrap();
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "io.address_in_use");
+    assert!(report.to_string().contains(&format!("port={relay_port}")));
+    UdpSocket::bind(media_addr).await.unwrap();
 }
 
 #[tokio::test]
@@ -235,6 +320,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
         moq: MoqEndpointInfo {
             enabled: true,
             port: moq_port,
+            object_relay_port: None,
             webtransport_path: "/moq".to_owned(),
             cert_sha256_hashes: initial_hashes,
         },

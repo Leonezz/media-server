@@ -171,6 +171,8 @@ The [36-second film](landing/media/analyzer/en/promo.mp4?raw=1) shows [v0.1.0-al
 
 MoQ uses MOQT-23 with MSF-02 catalogs and LOC-05 media objects. Native QUIC accepts only `moqt-23` as the TLS ALPN. Over HTTP/3 (`h3`), WebTransport must select `moqt-23`. The Rust client uses WebTransport draft 17 with reliable stream resets (`RESET_STREAM_AT`). The server also accepts browsers that explicitly advertise draft 02 or 07 and send a trusted Origin. Authorized subscribers can discover local namespaces and tracks by application or by full stream name. Enumerating a prefix requires a separate grant.
 
+For applications that publish opaque MOQT objects, set `object_relay_port = 4444` under `[moq_server]` to enable the experimental [object relay](docs/reference.md#moqt-object-relay). It uses a separate UDP port and preserves binary track names, object properties and payloads. Studio and cross-protocol playback continue to use the media port. The relay is disabled by default.
+
 In the [server’s Studio console](#yams-studio), you can inspect RTMP and RTSP sessions, generate client commands, publish over WHIP and upload fragmented MP4 for CMAF. To publish or play MoQ, the browser must support the WebTransport features above and the relevant WebCodecs encoders or decoders. The players support WHEP layer switching, HTTP-FLV, HTTP-fMP4, HLS and DASH.
 
 **Server repackages encoded frames without transcoding.** HLS and DASH share a CMAF segment window. A route works when the source codecs fit the destination protocol, container and player. For example, HTTP-fMP4 can carry both tracks of the H.264/AAC train clip. WHEP negotiates Opus audio, so the same source plays with video only over WHEP.

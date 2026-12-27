@@ -171,6 +171,8 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC 只接受 TLS ALPN `moqt-23`。通过 HTTP/3（`h3`）连接时，WebTransport 必须选定 `moqt-23` 作为应用协议。Rust 客户端使用要求可靠流重置（`RESET_STREAM_AT`）的 WebTransport 草案 17。服务端也接受明确声明草案 02 或 07 且来源获准的浏览器。获准的订阅者可按应用或完整流名发现本机命名空间和轨道。枚举前缀需要单独授权。
 
+需要转发原始 MOQT 对象时，在 `[moq_server]` 下设置 `object_relay_port = 4444`，启用实验性的[对象中继](docs/reference.md#moqt-object-relay)。它使用独立 UDP 端口，保留二进制轨道名、对象属性和载荷。Studio 和跨协议推拉流继续使用媒体端口。对象中继默认关闭。
+
 在[服务端的 Studio 控制台](#yams-studio)中，可以查看 RTMP 和 RTSP 会话、生成客户端命令，通过 WHIP 推流，上传 CMAF 分片 MP4。推拉 MoQ 流需要浏览器支持上述 WebTransport 特性和相应的 WebCodecs 编码器或解码器。播放器支持 WHEP 选层，以及 HTTP-FLV、HTTP-fMP4、HLS 和 DASH 播放。
 
 **Server 重新封装已编码的媒体帧，不做转码。** HLS 和 DASH 复用同一组 CMAF 分片。能否播放取决于目标协议、容器和播放器是否都支持源编码。以列车样片为例，HTTP-fMP4 可以保留 H.264 和 AAC 两轨。WHEP 音频使用 Opus，因此播放同一来源时只有视频。

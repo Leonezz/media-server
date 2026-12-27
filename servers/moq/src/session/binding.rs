@@ -19,20 +19,20 @@ use yams_diagnostics::{ContextError, ContextFrame, FailureCount, frame, log_fail
 use super::{Timelines, UNSUPPORTED_AUDIO, egress::Egress, ingest::Ingest};
 use crate::obs::{MoqSessionObs, MoqSessionRole};
 
-type RequestResult<T> = Result<T, Rejection>;
+pub(super) type RequestResult<T> = Result<T, Rejection>;
 
 // Only the code and a reviewed static phrase cross the wire. A source, if
 // present, is retained until the session owner has decided whether to log.
 #[derive(Debug, thiserror::Error)]
 #[error("{phrase}")]
 pub(super) struct Rejection {
-    code: RequestErrorCode,
-    phrase: &'static str,
+    pub(super) code: RequestErrorCode,
+    pub(super) phrase: &'static str,
     source: Option<ContextError>,
 }
 
 impl Rejection {
-    fn new(code: RequestErrorCode, phrase: &'static str) -> Self {
+    pub(super) fn new(code: RequestErrorCode, phrase: &'static str) -> Self {
         Self {
             code,
             phrase,
@@ -41,7 +41,7 @@ impl Rejection {
     }
 
     #[track_caller]
-    fn caused_by(
+    pub(super) fn caused_by(
         mut self,
         error: impl std::error::Error + Send + Sync + 'static,
         frame: ContextFrame,
@@ -80,10 +80,10 @@ impl Rejection {
     }
 }
 
-mod admission;
+pub(super) mod admission;
 mod discovery;
-pub(super) use admission::Admissions;
-use admission::{Admission, Prepared, request, standard_track};
+use admission::{Admission, Prepared, standard_track};
+pub(super) use admission::{Admissions, request};
 use discovery::Discovery;
 
 struct BoundStream {
@@ -681,6 +681,6 @@ async fn close_publication(publication: stream_center::events::Publication, sess
 }
 
 // A shared stream can never outlive the shortest grant that contributes to it.
-fn restrict_expiry(current: &mut Grant, fresh: &Grant) {
+pub(super) fn restrict_expiry(current: &mut Grant, fresh: &Grant) {
     current.expires_at = current.expires_at.into_iter().chain(fresh.expires_at).min();
 }

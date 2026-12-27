@@ -147,6 +147,7 @@ impl TestServer {
                 moq: MoqEndpointInfo {
                     enabled: true,
                     port: moq_port,
+                    object_relay_port: None,
                     webtransport_path: "/moq".into(),
                     cert_sha256_hashes: initial_hashes,
                 },

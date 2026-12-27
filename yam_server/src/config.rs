@@ -196,6 +196,18 @@ impl AppConfig {
         })
     }
 
+    pub(crate) fn check_moq_listeners(
+        &self,
+        address: IpAddr,
+        media_port: u16,
+        object_relay_port: Option<u16>,
+    ) -> AppResult<()> {
+        for port in std::iter::once(media_port).chain(object_relay_port) {
+            self.check_relay_listener(RelayListener::Moq(SocketAddr::new(address, port)))?;
+        }
+        Ok(())
+    }
+
     pub fn with_cmaf_packager_config(mut self, config: CmafPackagerConfig) -> Self {
         self.cmaf_packager = config;
         self
@@ -295,7 +307,7 @@ impl AppConfig {
             }
         }
         if let Some(moq) = self.moq() {
-            self.check_relay_listener(RelayListener::Moq(SocketAddr::new(moq.address, moq.port)))?;
+            self.check_moq_listeners(moq.address, moq.port, moq.object_relay_port)?;
         }
         if let Some(srt) = self.srt() {
             self.check_relay_listener(RelayListener::Srt(SocketAddr::new(srt.address, srt.port)))?;
@@ -1098,9 +1110,10 @@ impl RawAppConfig {
                 })?
             }
         };
-        Ok(MoqServerConfig {
+        let config = MoqServerConfig {
             address: self.get("moq_server.address", address)?,
             port: self.get("moq_server.port", defaults.port)?,
+            object_relay_port: self.optional("moq_server.object_relay_port")?,
             webtransport_path: self
                 .get("moq_server.webtransport_path", defaults.webtransport_path)?,
             certificate,
@@ -1124,7 +1137,14 @@ impl RawAppConfig {
                 })?,
             },
             idle_timeout,
-        })
+        };
+        if config.has_port_conflict() {
+            return Err(self.error(
+                "moq_server.object_relay_port",
+                "object relay and media require distinct UDP ports",
+            ));
+        }
+        Ok(config)
     }
 
     fn srt(&self, address: IpAddr) -> AppResult<SrtServerConfig> {
