@@ -1473,6 +1473,44 @@ mod tests {
     }
 
     #[test]
+    fn bit_table_replay_uses_fresh_storage_and_writes_output_once() {
+        for bad in [false, true] {
+            let mut c = InspectByteReader::new_root_with_options(
+                DemoTable::SCHEMA.root,
+                Bytes::from_static(&[1, 2, 3, 4]),
+                InspectOptions::default().with_table_inline_limit(1),
+            );
+            let mut out = Vec::new();
+            let visits = std::cell::RefCell::new(Vec::new());
+            let parsed = c.msb_prefix::<4, _, _, WireCodecError, _>(SubScopeTest::F.bits, |b| {
+                b.table_rows(DemoTable::F.entries, 0..4, &mut out, |b, index, values| {
+                    let n = b.u8_bits(DemoTableEntry::F.id, 8)?;
+                    if index == 3 {
+                        visits.borrow_mut().push(values.len());
+                        if bad {
+                            return Err(b.field_error(
+                                DemoTableEntry::F.id,
+                                WireCodecError::InvalidData("row"),
+                            ));
+                        }
+                    }
+                    values.push(n);
+                    Ok(())
+                })
+            });
+            if bad {
+                assert!(parsed.is_err());
+                assert_eq!(out, [1, 2, 3]);
+                assert_eq!(*visits.borrow(), [3, 0]);
+            } else {
+                parsed.unwrap();
+                assert_eq!(out, [1, 2, 3, 4]);
+                assert_eq!(*visits.borrow(), [3]);
+            }
+        }
+    }
+
+    #[test]
     fn bit_table_windows_keep_absolute_indices_and_unaligned_ranges() {
         fn read(c: &mut impl ByteCursor) -> crate::WireCodecResult<Vec<u8>> {
             c.msb_prefix::<4, _, _, WireCodecError, _>(SubScopeTest::F.bits, |b| {

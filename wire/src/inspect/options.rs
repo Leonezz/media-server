@@ -35,6 +35,9 @@ impl TableWindow {
 }
 
 /// Targeted window selection for a repeated table inside an inspected buffer.
+/// Positional windows apply to every table at the given start. For nested
+/// tables sharing a start, use `ContainingByte` to page each level by its
+/// own containing row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TableSelection {
     /// Materialize `window` for the table whose first entry begins on the boundary of `table_start_byte`.

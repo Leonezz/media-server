@@ -187,12 +187,16 @@ fn mono(count: u8, fields: &[(u32, u64)]) -> Bytes {
 }
 
 fn synthetic(assignment_and_depth: u8, count: u8, fields: &[(u32, u64)]) -> Bytes {
+    let mut frame = vec![0xff, 0xf8, 0x68, assignment_and_depth, 0];
+    frame.push(count - 1);
+    synthetic_block(frame, fields)
+}
+
+fn synthetic_block(mut frame: Vec<u8>, fields: &[(u32, u64)]) -> Bytes {
     use wire_codec::{
         BitWrite, MsbBitWriter,
         crc::{crc8_07, crc16_8005},
     };
-    let mut frame = vec![0xff, 0xf8, 0x68, assignment_and_depth, 0];
-    frame.push(count - 1);
     frame.push(crc8_07(0, &frame));
     let mut bits = MsbBitWriter::new();
     for &(width, value) in fields {
@@ -406,6 +410,86 @@ fn folding_partitions_preserves_all_channels_without_nested_allocations() {
             .find_by_path("subframes[7].samples.residual.partitions[255].sample[16383].values")
             .is_some()
     );
+}
+
+#[test]
+fn nested_pages_keep_the_consumed_prefix_of_a_failing_partition() {
+    use wire_codec::{InspectOptions, TableSelection};
+    // Fixed predictor of order zero, 128 partitions of 128 samples.
+    // Skip 70 partitions with the all-zero escape. In partition 70,
+    // follow 100 good Rice-5 codes with an illegal signed minimum.
+    let mut fields = vec![(8, 0x10), (2, 1), (4, 7)];
+    for _ in 0..70 {
+        fields.extend([(5, 31), (5, 0)]);
+    }
+    fields.push((5, 30));
+    fields.extend([(31, 1 << 30); 100]);
+    let start = 8 * 8 + fields.iter().map(|(n, _)| *n as usize).sum::<usize>();
+    fields.push((34, (1 << 31) - 1));
+    let bad = synthetic_block(vec![0xff, 0xf8, 0x78, 0x02, 0, 0x3f, 0xff], &fields);
+    let info = StreamInfo::decode_exact(D3_INFO).unwrap();
+    let first_byte = start.div_ceil(8);
+    for (input, status) in [
+        (bad.clone(), NodeStatus::Invalid),
+        (bad.slice(..first_byte + 1), NodeStatus::Truncated),
+    ] {
+        let mut reader = ByteReader::new(input.clone());
+        let error = Frame::decode_with(&mut reader, &info).unwrap_err();
+        let tail = reader.into_inner();
+        assert!(matches!(
+            (&error, status),
+            (FlacError::ResidualLimit, NodeStatus::Invalid)
+                | (
+                    FlacError::Wire(WireCodecError::UnexpectedEof { .. }),
+                    NodeStatus::Truncated
+                )
+        ));
+        // Exercise both folded levels, then select a valid prefix in
+        // the failing partition and the consumed part of the bad code.
+        for byte in [None, Some(first_byte - 6), Some(first_byte)] {
+            let mut options = InspectOptions::default();
+            if let Some(offset) = byte {
+                options = options.with_table_selection(TableSelection::containing_byte(offset, 8));
+            }
+            let (report, rest) = Frame::inspect_prefix_with_options(input.clone(), &info, options);
+            assert_eq!(rest, tail);
+            assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            let tree = report.tree;
+            let path = "partitions[70].sample[9060].values";
+            let node = tree.find_by_path(path).unwrap();
+            assert_eq!(node.status, status);
+            assert_eq!(tree.diagnostics[0].node_id, node.id);
+            assert_eq!(node.span.start.to_wire_bits() as usize, start);
+            let ranges: Vec<_> = tree
+                .omitted_ranges()
+                .iter()
+                .map(|node| {
+                    let SyntaxValue::OmittedRange {
+                        start_index,
+                        end_index,
+                        ..
+                    } = node.value
+                    else {
+                        unreachable!()
+                    };
+                    start_index..end_index
+                })
+                .collect();
+            // A truncated last read has not advanced into the missing
+            // remainder. A focus outside committed input keeps the default page.
+            if byte.is_none() || (status == NodeStatus::Truncated && byte == Some(first_byte)) {
+                assert_eq!(ranges, [64..70, 9024..9060]);
+            } else {
+                assert_eq!(ranges, [0..64, 8960..9056]);
+                for sample in 9056..9060 {
+                    assert!(
+                        tree.find_by_path(&format!("partitions[70].sample[{sample}].values"))
+                            .is_some()
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
