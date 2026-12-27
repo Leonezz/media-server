@@ -201,6 +201,13 @@ impl SessionState {
                 )
             }
             StateOrigin::Fallback => t!("guide_prefix_fallback", width = state.value),
+            StateOrigin::Description { id } => t!(
+                "guide_prefix_description",
+                packet = id.packet.0,
+                track = id.track.0,
+                entry = id.entry,
+                width = state.value
+            ),
         }
         .into_owned();
         if let Some(rejected) = context.last_rejection {

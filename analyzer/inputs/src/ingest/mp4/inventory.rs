@@ -17,6 +17,7 @@ use mp4_adapter::{
     fragment::{TrackFragmentDefaults, TrackSample, index_fragment_with_durations},
     inventory::{Mp4TrackInventory, inventory_moov_tracks},
     timeline::{index_track_samples, ticks_to_ns},
+    track::DecodedTrackConfig,
 };
 use mp4_formats::{
     boxes::{HandlerType, TrackExtendsBox, moov::MovieInventory as Moov},
@@ -323,11 +324,12 @@ impl Mp4Stream {
             for (slot, extent) in item.entries.into_iter().enumerate() {
                 let index = slot as u32 + 1;
                 let entry = trak.and_then(|t| t.mdia.minf.stbl.stsd.entries.get(slot));
+                let decoded = reader.as_ref().and_then(|r| r.description(index));
                 let (codec, admission) = description::classify(
                     &extent,
                     entry,
                     trak.map(|t| t.mdia.hdlr.handler_type),
-                    reader.as_ref().and_then(|r| r.description(index)),
+                    decoded,
                     failures.get(slot).and_then(Option::as_ref),
                     draft.container_configs.video,
                 );
@@ -377,6 +379,32 @@ impl Mp4Stream {
                     .and_then(|r| r.record(index))
                     .map(|span| span_in(&draft.packets[init.0 as usize], span))
                     .transpose()?;
+                // Samples name an stsd slot, even when a later in-band
+                // parameter update changes the active decoder generation.
+                if status == Mp4DescriptionStatus::Supported
+                    && let Some(DecodedTrackConfig::Video {
+                        codec,
+                        nalu_len_size: Some(width),
+                        ..
+                    }) = decoded
+                    && let Some(field) = crate::video::length_width_field(*codec)
+                    && let Some(media) = &record
+                {
+                    draft
+                        .container_configs
+                        .framing
+                        .get_or_insert_default()
+                        .define_width(
+                            crate::DescriptionId {
+                                packet: init,
+                                track: id,
+                                entry: index,
+                            },
+                            field,
+                            media.clone(),
+                            *width,
+                        );
+                }
                 descriptions.push(Mp4Description {
                     index,
                     format: extent.format.0,
@@ -1175,15 +1203,12 @@ impl Mp4Stream {
             // A failed codec admission can still yield addressable syntax.
             // Keep these ranges without committing an update or promoting
             // the sample to a playable picture.
-            let active = record
-                .config
-                .and_then(|id| draft.container_configs.mp4.configs.get(&id));
             super::index_units(
                 &mut frame,
                 &mut draft.sub_units,
-                active.and_then(super::Configuration::transport),
+                &record,
                 &mut crate::video::Track::default(),
-                draft.container_configs.video,
+                &mut draft.container_configs,
                 raw,
             );
             frame.kind = FrameKind::Unit;

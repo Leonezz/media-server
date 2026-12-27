@@ -398,7 +398,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 | `query` 对象 | 可查内容 |
 | --- | --- |
 | `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定。跨页重组的编码单元用 `source_ranges` 列出各段字节，`range` 为 `null` |
-| `framing` | FLV 中 AVC、HEVC 样本的长度字段宽度、配置采纳记录和读取结果。用 `--declared-by` 反查实际使用某次声明的样本 |
+| `framing` | FLV、Matroska 和 MP4 中 AVC、HEVC 样本的长度字段宽度、配置来源和读取结果。用 `--declared-by` 反查配置记录的使用者，或用 `--description 包编号,轨道编号,条目序号` 反查 MP4 样本描述。条目序号从 1 开始 |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
 | `pictures`、`displays` | 分别按重建和显示顺序列出，保留隐藏图像和重显示来源。需要轨道提供显示索引，例如 VP9 超帧。H.264 的参考关系可通过 `inspect` 查看 |
 | `gops`、`timing`、`issues` | 视频 GOP、时间轴与诊断事件。时间窗口命中任一成员就返回整组 GOP。到达时钟只使用真实采集时间，记录取最早关联包 |
@@ -443,7 +443,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - `fields` 列出检查直接引用的字段。成功定位时，`occurrence.media_bits` 是媒体源上的半开位区间。无法唯一定位时标明 `unavailable` 或 `ambiguous`，并将检查标记为 `partial`。`input_records` 按记录号列出本次核对的媒体区间及 SHA-256，范围仅限这些记录。进程内的 `source.snapshot` 标识同一来源的一次发布，跨进程核对还需比较内容和位置。
 - 视频合成偏移的 `explanation.clock` 只关联读取器实际采用的字段。增强型 FLV 多轨标签尚未选定具体轨道时，仍可查看各字段的定义和偏移量。
 - FLV 音频的 DTS 回退检查会在 `data.evidence.clock_adjustments` 中列出影响时间的额外输入。若一个标签内有多个音频帧，`sample_offset` 提供前序帧的媒体字节范围、累计采样数、采样率和实际纳秒偏移。例如 22 ms 的标签中，第二帧之前已有 1,152 个 48 kHz 采样，其 DTS 为 46 ms。增强型标签的 `modifier_ns` 保留显式零值，原始修饰字段可在 `fields` 中核对。
-- `framing.binding` 记录读取器实际采用的宽度，`declared` 指向生效记录，`fallback` 表示读取器默认值。相同宽度的重复声明有独立记录。被拒绝的配置保留在 `last_rejection`，不会获得使用者。尚未记录此类决策的输入返回退出码 4。
+- `framing.binding` 记录读取器实际采用的宽度，`declared` 指向生效记录，`fallback` 表示读取器默认值。相同宽度的重复声明有独立记录。FLV 拒绝新配置后，沿用值会保留 `last_rejection`。Matroska 的 `CodecState` 替换失败会清空当前宽度。MP4 的 `description` 给出初始化包、Analyzer 轨道、样本描述序号和配置记录的媒体字节范围，带内更新参数集不会改变宽度的声明身份。尚未记录此类决策的输入返回退出码 4。
 - `query durations` 按原始分片顺序列出 fMP4 样本的时长和时基。`--moof` 接收分片的包编号，`--record` 接收已发布的帧编号，`--same-source-as` 反查与指定帧共用同一处声明的样本。`source` 指向 `trun`、`tfhd` 或 `trex` 的实际语法位置，同值的不同声明独立计数。`ticks: 0` 是显式零值，`source: null` 表示该行没有可用声明。未发布的行仍可按分片查询，`frame` 为空，按帧、轨道或时间筛选时略过。超过保留上限时结果标为 `partial`，`duration_rows_omitted` 显示整次采集的遗漏总数。
 - 检查声明本身时，若此前已有生效配置，`previous_declaration` 指向直接前态的字段，`input_records` 同时包含前后两条声明的指纹。中间被拒绝的尝试不会成为前态。检查样本时只追踪该次读取所用的配置及相关拒绝记录。
 - `shortfall` 区分声明量、可用量与计算出的缺口。示例中的 4 字节前缀完整，声明 64 字节，正文只剩 4 字节，缺少 60 字节。前缀本身不完整时没有声明值，见 `failures.terminal`。`prefix.wire_rx` 只列出核验过的接收片段，跨 HTTP 分块时各段独立。离线样本的 `wire_coverage` 为 `unavailable`。

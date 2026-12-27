@@ -59,6 +59,9 @@ pub struct Query {
     /// Only samples that used this declaration record (query framing).
     #[arg(long, value_name = "RECORD")]
     pub declared_by: Option<u32>,
+    /// Samples using an exact description, given its packet, analyzer track and one-based entry.
+    #[arg(long, value_name = "PACKET,TRACK,ENTRY", value_parser = parse_description, conflicts_with = "declared_by")]
+    pub description: Option<analyzer_core::DescriptionId>,
     /// Select an MP4 movie fragment by packet ID (query durations).
     #[arg(long, value_name = "PACKET")]
     pub moof: Option<u32>,
@@ -74,6 +77,24 @@ pub struct Query {
 pub struct Plan<'a> {
     query: &'a Query,
     predicate: Option<FilterExpr>,
+}
+
+fn parse_description(value: &str) -> Result<analyzer_core::DescriptionId, &'static str> {
+    const USAGE: &str = "expected PACKET,TRACK,ENTRY with a one-based entry";
+    let mut ids = value.split(',').map(str::parse::<u32>);
+    let (Some(Ok(packet)), Some(Ok(track)), Some(Ok(entry)), None) =
+        (ids.next(), ids.next(), ids.next(), ids.next())
+    else {
+        return Err(USAGE);
+    };
+    if entry == 0 {
+        return Err(USAGE);
+    }
+    Ok(analyzer_core::DescriptionId {
+        packet: analyzer_core::PacketId(packet),
+        track: analyzer_core::TrackId(track),
+        entry,
+    })
 }
 
 fn check_field(field: &str) -> Result<(), ProbeError> {
@@ -143,6 +164,9 @@ impl Query {
         }
         if self.entity != Entity::Framing && self.declared_by.is_some() {
             return Err(ProbeError::Usage("--declared-by applies to query framing"));
+        }
+        if self.entity != Entity::Framing && self.description.is_some() {
+            return Err(ProbeError::Usage("--description applies to query framing"));
         }
         if self.entity != Entity::Durations
             && (self.moof.is_some() || self.same_source_as.is_some())
@@ -224,6 +248,9 @@ impl Plan<'_> {
         if let Some(record) = q.declared_by {
             selection["declared_by"] = record.into();
         }
+        if let Some(description) = q.description {
+            selection["description"] = json!(description);
+        }
         if let Some(packet) = q.moof {
             selection["moof"] = packet.into();
         }
@@ -276,10 +303,18 @@ impl Plan<'_> {
                 let row = |f: &MediaFrame| json!({
                     "record":f.id, "track":f.track_id, "framing":s.framing_evidence(f.id)
                 });
-                if let Some(id) = q.declared_by {
-                    let users = index.widths.users(FrameId(id)).ok_or(ProbeError::Usage(
+                let users = if let Some(id) = q.description {
+                    Some(index.description_users(id).ok_or(ProbeError::Usage(
+                        "expected a known sample width description",
+                    ))?)
+                } else if let Some(id) = q.declared_by {
+                    Some(index.widths.users(FrameId(id)).ok_or(ProbeError::Usage(
                         "expected a framing declaration record",
-                    ))?;
+                    ))?)
+                } else {
+                    None
+                };
+                if let Some(users) = users {
                     page.collect(users.iter().filter_map(|&id| s.frame(id))
                         .filter(|f| filter.matches(s, f)).map(row))
                 } else {

@@ -85,6 +85,14 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
 }
 
 impl Mp4Record {
+    fn description_id(&self, track: TrackId) -> crate::DescriptionId {
+        crate::DescriptionId {
+            packet: self.init,
+            track,
+            entry: self.source.description_index,
+        }
+    }
+
     pub fn clock(&self) -> Option<SampleClock> {
         match self.source.payload {
             SamplePayload::Data { clock, .. } => Some(clock),
@@ -347,10 +355,10 @@ impl Movie for AnalysisSession {
     }
 
     fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8> {
-        match self.mp4_config(id)? {
-            Encoded::VideoConfig { config, .. } => config.nalu_length_size(),
-            _ => None,
-        }
+        let key = self
+            .mp4_record(id)?
+            .description_id(self.frame(id)?.track_id);
+        self.framing()?.description_width(key)
     }
 }
 
@@ -841,9 +849,6 @@ impl Track {
             pts_ns,
             ..
         } = record;
-        let config = record
-            .config
-            .and_then(|id| draft.container_configs.mp4.configs.get(&id));
         let mut indexed = MediaFrame {
             id,
             track_id: self.id,
@@ -866,9 +871,9 @@ impl Track {
         index_units(
             &mut indexed,
             &mut draft.sub_units,
-            config.and_then(Configuration::transport),
+            &record,
             &mut self.video,
-            draft.container_configs.video,
+            &mut draft.container_configs,
             raw,
         );
         if indexed.is_corrupted && indexed.kind == FrameKind::VideoKey {
@@ -882,6 +887,9 @@ impl Track {
             let capabilities = &mut info.capabilities;
             if !capabilities.indexed || capabilities.reason.is_none() {
                 // Only configurations actually used by media constrain preview.
+                let config = record
+                    .config
+                    .and_then(|id| draft.container_configs.mp4.configs.get(&id));
                 capabilities.reason = match config {
                     Some(Configuration::Eac3(_)) if indexed.codec == crate::codecs::EAC3 => None,
                     _ => crate::codecs::preview_limit(
@@ -988,9 +996,9 @@ fn intersect_samples(start: u128, end: u128, window: Range<u128>) -> Option<Rang
 fn index_units(
     frame: &mut MediaFrame,
     units: &mut crate::SnapshotVec<SubUnit>,
-    config: Option<&Encoded>,
+    record: &Mp4Record,
     video: &mut video::Track,
-    bindings: video::Bindings,
+    configs: &mut super::ContainerConfigs,
     raw: Bytes,
 ) {
     if raw.is_empty() {
@@ -1014,6 +1022,10 @@ fn index_units(
         frame.sub_units.push(unit);
     };
     if let Some(audio) = crate::audio::binding(&frame.codec) {
+        let config = record
+            .config
+            .and_then(|id| configs.mp4.configs.get(&id))
+            .and_then(Configuration::transport);
         if let Some(syntax) = audio.mp4_syntax(frame.kind, config) {
             one(syntax.kind, syntax.target, syntax.label);
         } else if frame.kind == FrameKind::Audio {
@@ -1025,12 +1037,15 @@ fn index_units(
         }
         return;
     }
-    let width = match config {
-        Some(Encoded::VideoConfig { config, .. }) => config.nalu_length_size(),
-        _ => None,
-    };
+    // A failed first sample of a new description has no committed decoder
+    // configuration. The selected description still governs its byte syntax.
+    let key = record.description_id(frame.track_id);
+    let width = configs
+        .framing
+        .as_ref()
+        .and_then(|f| f.description_width(key));
     let result = video.index(
-        bindings.get(&frame.codec),
+        configs.video.get(&frame.codec),
         video::Packet {
             bytes: raw,
             start: range.start,
@@ -1042,6 +1057,11 @@ fn index_units(
             children: &mut frame.sub_units,
         },
     );
+    if let Some(video::PrefixRead::Sample { field, failures }) = result.prefix
+        && let Some(framing) = &mut configs.framing
+    {
+        framing.record_description_sample(id, field, key, failures);
+    }
     frame.is_corrupted = result.damaged;
     frame.kind = result.kind;
 }

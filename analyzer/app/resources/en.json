@@ -539,6 +539,7 @@
   "evidence_declaration": "Length declaration #%{frame}",
   "evidence_rejected": "Rejected configuration #%{frame}",
   "evidence_first_use": "First use #%{frame} (%{count} samples)",
+  "guide_prefix_description": "Packet #%{packet}, track #%{track}, description %{entry} sets the prefix width to %{width} B.",
   "guide_prefix_declared": "Record #%{frame} sets this length field to %{width} B.",
   "guide_prefix_fallback": "The reader used its %{width} B fallback for this length field.",
   "guide_prefix_rejected": "The configuration in record #%{frame} was rejected.",

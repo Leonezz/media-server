@@ -30,7 +30,7 @@ pub(super) struct State {
     id: TrackId,
     codec: CodecKind,
     configuration: Option<FrameId>,
-    length_size: Option<u8>,
+    length: Option<analyzer_core::StateVersion<u8>>,
     prores: Option<ProResSampleEntryKind>,
     invalid: bool,
     limit: Option<TrackCapabilityReason>,
@@ -185,7 +185,7 @@ pub(super) fn prepare(
             id,
             codec,
             configuration: None,
-            length_size: None,
+            length: None,
             prores,
             invalid: required,
             limit: None,
@@ -334,7 +334,7 @@ impl State {
                 discardable: data.block.discardable,
                 duration_ns: stamp.duration_ns,
                 discard_padding_ns: data.discard_padding_ns,
-                length_size: self.length_size,
+                length_size: self.length.map(|state| state.value),
                 prores: self.prores,
             };
             if let Some(time) = stamp.time {
@@ -395,7 +395,7 @@ impl State {
             diagnosis: None,
         };
         if let Some(binding) = draft.container_configs.video.get(&self.codec) {
-            let framing = video_framing(&self.codec, &raw, self.length_size);
+            let framing = video_framing(&self.codec, &raw, self.length.map(|state| state.value));
             let outcome = self.video.index(
                 Some(binding),
                 video::Packet {
@@ -409,11 +409,28 @@ impl State {
                     children: &mut unit.children,
                 },
             );
-            if kind == FrameKind::Config {
-                self.length_size = match outcome.prefix {
-                    Some(video::PrefixRead::Declaration { width, .. }) => width,
-                    _ => None,
-                };
+            match outcome.prefix {
+                Some(video::PrefixRead::Declaration { field, width }) => {
+                    // CodecState replaces CodecPrivate. An invalid replacement
+                    // leaves no active width for the following laces.
+                    draft
+                        .container_configs
+                        .framing
+                        .get_or_insert_default()
+                        .widths
+                        .replace(id, field, &mut self.length, width);
+                }
+                Some(video::PrefixRead::Sample { field, failures }) => {
+                    if let Some(active) = self.length {
+                        draft
+                            .container_configs
+                            .framing
+                            .get_or_insert_default()
+                            .record_sample(id, field, active, failures);
+                    }
+                }
+                None if kind == FrameKind::Config => self.length = None,
+                None => {}
             }
             unit.kind = outcome.kind;
             unit.limit = outcome.preview_limit;

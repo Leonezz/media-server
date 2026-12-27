@@ -266,6 +266,267 @@ fn build_mp4(moov: &MovieBox, mdat_payload: &[u8]) -> Bytes {
     Bytes::from([ftyp, moov_bytes, mdat].concat())
 }
 
+mod width_evidence {
+    use super::*;
+    use analyzer_inputs::{
+        DescriptionId, FramingEvidence, Inputs, LengthFailure, SampleFraming, StateOrigin,
+    };
+    use codec_h264::avcc::AvccNaluStream;
+    use codec_hevc::hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream};
+
+    fn two_byte_avc() -> SampleEntry {
+        let mut entry = avc_entry();
+        let SampleEntry::Avc { avcc, .. } = &mut entry else {
+            unreachable!()
+        };
+        let mut config = AvcDecoderConfigurationRecord::decode_exact(avcc.clone()).unwrap();
+        config.length_size_minus_one = 1;
+        *avcc = config.encode_to_bytes().unwrap();
+        entry
+    }
+
+    fn avc_switches() -> Bytes {
+        let mut pps = AvcDecoderConfigurationRecord::decode_exact(avcc_bytes())
+            .unwrap()
+            .picture_parameter_sets
+            .remove(0)
+            .parameter_set;
+        pps.pic_init_qp_minus26 += 1;
+        let pps = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let mut update = (pps.len() as u32).to_be_bytes().to_vec();
+        update.extend(pps);
+        update.extend(len_prefixed_idr());
+        let mut short_idr = (TEST_IDR_NALU.len() as u16).to_be_bytes().to_vec();
+        short_idr.extend_from_slice(TEST_IDR_NALU);
+        let samples = [
+            len_prefixed_idr(),
+            update,
+            vec![0, 6, 0x65, 0x88], // The new slot's very first sample is truncated.
+            short_idr.clone(),
+            short_idr,
+            vec![0], // No complete length field.
+            len_prefixed_idr(),
+            len_prefixed_idr(), // Unsupported slot: do not reuse the previous width.
+        ];
+        let mut entry = avc_entry();
+        let SampleEntry::Avc { kind, .. } = &mut entry else {
+            unreachable!()
+        };
+        *kind = AvcSampleEntryKind::Avc3;
+        let mut table = single_stbl(
+            entry,
+            samples.iter().map(|s| s.len() as u32).collect(),
+            1,
+            0,
+        );
+        let mut rejected = avc_entry();
+        let SampleEntry::Avc { avcc, .. } = &mut rejected else {
+            unreachable!()
+        };
+        // The width bits are present but the decoder record is incomplete.
+        *avcc = avcc.slice(..5);
+        table
+            .stsd
+            .entries
+            .extend([two_byte_avc(), two_byte_avc(), rejected]);
+        table.stsc.entries = [(1, 1), (3, 2), (5, 3), (7, 1), (8, 4)]
+            .map(|(chunk, slot)| StscEntry {
+                first_chunk: NonZeroU32::new(chunk).unwrap(),
+                samples_per_chunk: 1,
+                sample_description_index: NonZeroU32::new(slot).unwrap(),
+            })
+            .into();
+        table.stco.offsets = vec![0; samples.len()];
+        let mut movie = MovieBox {
+            mvhd: MovieHeaderBox::default(),
+            tracks: vec![make_track(
+                TrackHeaderBox::default_video(1, 640, 360, 8),
+                HandlerType::Video,
+                "Video",
+                *b"und",
+                1000,
+                8,
+                table,
+            )],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
+        };
+        let payload = samples.concat();
+        let mut wire = Vec::new();
+        for _ in 0..2 {
+            let mut at = (wire.len() + build_mp4(&movie, &payload).len() - payload.len()) as u64;
+            for (offset, bytes) in movie.tracks[0]
+                .mdia
+                .minf
+                .stbl
+                .stco
+                .offsets
+                .iter_mut()
+                .zip(&samples)
+            {
+                *offset = at;
+                at += bytes.len() as u64;
+            }
+            wire.extend(build_mp4(&movie, &payload));
+        }
+        wire.into()
+    }
+
+    #[test]
+    fn stsd_identity_survives_in_band_pps_switch_failures_equal_widths_and_new_inits() {
+        let session = Inputs::from_bytes("widths.mp4", avc_switches(), None).unwrap();
+        let framing = session.framing().unwrap();
+        assert_eq!(session.tracks.len(), 2);
+        assert_ne!(session.tracks[0].init_packet, session.tracks[1].init_packet);
+        for track in &session.tracks {
+            let key = |entry| DescriptionId {
+                packet: track.init_packet.unwrap(),
+                track: track.id,
+                entry,
+            };
+            let samples: Vec<_> = session
+                .track_frames(track.id)
+                .iter()
+                .copied()
+                .filter(|&id| session.mp4_record(id).unwrap().clock().is_some())
+                .collect();
+            assert_eq!(samples.len(), 8);
+            let record = |i: usize| session.mp4_record(samples[i]).unwrap();
+            assert_ne!(record(0).source.generation, record(1).source.generation);
+            let in_band = record(1).config.unwrap();
+            assert!(matches!(
+                session.mp4_record(in_band).unwrap().source.payload,
+                media_core::sample::SamplePayload::InBand
+            ));
+            assert!(framing.widths.binding(in_band).is_none());
+            assert_eq!(session.sample_nalu_length_size(in_band), None);
+            // A failed slot switch does not commit decoder state.
+            assert_eq!(record(2).config, None);
+            assert!(record(3).config.is_some());
+            for (slot, width, positions) in
+                [(1, 4, &[0, 1, 6][..]), (2, 2, &[2, 3]), (3, 2, &[4, 5])]
+            {
+                let id = key(slot);
+                let declaration = framing.description(id).unwrap();
+                assert_eq!(declaration.width, width);
+                assert_eq!(
+                    declaration.field,
+                    AvcDecoderConfigurationRecord::F
+                        .length_size_minus_one
+                        .descriptor()
+                        .key
+                );
+                let uses: Vec<_> = positions.iter().map(|&i| samples[i]).collect();
+                assert!(
+                    framing
+                        .description_users(id)
+                        .unwrap()
+                        .iter()
+                        .copied()
+                        .eq(uses.iter().copied())
+                );
+                for sample in uses {
+                    let selection = framing.widths.binding(sample).unwrap();
+                    assert_eq!(selection.state.origin, StateOrigin::Description { id });
+                    assert_eq!(
+                        selection.field,
+                        AvccNaluStream::F.nalu_length.descriptor().key
+                    );
+                    assert_eq!(session.sample_nalu_length_size(sample), Some(width));
+                    assert_eq!(
+                        session.mp4_description(sample).unwrap().record.as_ref(),
+                        Some(&declaration.media)
+                    );
+                }
+            }
+            assert!(framing.description(key(4)).is_none());
+            assert!(
+                session
+                    .mp4_description(samples[7])
+                    .unwrap()
+                    .record
+                    .is_some()
+            );
+            assert!(framing.widths.binding(samples[7]).is_none());
+            assert_eq!(session.sample_nalu_length_size(samples[7]), None);
+            assert_eq!(
+                framing.failures(samples[2]).unwrap().terminal,
+                Some(LengthFailure::ShortPayload {
+                    prefix: 0..2,
+                    declared: 6,
+                    available: 2..4
+                })
+            );
+            assert_eq!(session.truncated_nalu_size(samples[2]), Some((6, 2)));
+            let Some(FramingEvidence::Sample {
+                description: Some(description),
+                declaration: None,
+                shortfall: Some(shortfall),
+                ..
+            }) = session.framing_evidence(samples[2])
+            else {
+                panic!("expected the selected stsd entry and observed shortfall")
+            };
+            assert_eq!(description.id, key(2));
+            let start = session.frame(samples[2]).unwrap().payload_range.start;
+            assert_eq!(shortfall.prefix.media, start..start + 2);
+            assert_eq!(shortfall.lengths.missing_bytes.value, 4);
+            assert_eq!(
+                framing.failures(samples[5]).unwrap().terminal,
+                Some(LengthFailure::IncompletePrefix {
+                    prefix: 0..1,
+                    expected: 2
+                })
+            );
+            assert_eq!(session.truncated_nalu_size(samples[5]), None);
+        }
+    }
+
+    #[test]
+    fn hevc_uses_hvcc_fields_and_the_original_decoder_record_range() {
+        let session = Inputs::from_bytes(
+            "hevc.mp4",
+            Bytes::from_static(include_bytes!("../../decode/tests/nclx-hevc.mp4")),
+            None,
+        )
+        .unwrap();
+        let sample = &session.frames[1];
+        let record = session.mp4_record(sample.id).unwrap();
+        let key = DescriptionId {
+            packet: record.init,
+            track: sample.track_id,
+            entry: record.source.description_index,
+        };
+        let framing = session.framing().unwrap();
+        let declaration = framing.description(key).unwrap();
+        let cfg = HevcDecoderConfigurationRecord::decode_exact(
+            session
+                .source
+                .slice_bytes(declaration.media.clone())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(declaration.media, session.frames[0].payload_range);
+        assert_eq!(declaration.width, cfg.length_size.byte_len());
+        assert_eq!(
+            declaration.field,
+            HevcDecoderConfigurationRecord::F
+                .length_size
+                .descriptor()
+                .key
+        );
+        let binding = framing.widths.binding(sample.id).unwrap();
+        assert_eq!(binding.state.origin, StateOrigin::Description { id: key });
+        assert_eq!(
+            binding.field,
+            HvccNaluStream::F.nalu_length.descriptor().key
+        );
+        assert!(framing.failures(sample.id).is_none());
+    }
+}
+
 #[test]
 fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     let v0 = len_prefixed_idr();

@@ -8,8 +8,8 @@ mod session;
 pub use session::*;
 mod context;
 pub use context::{
-    BoundState, FramingIndex, LengthFailure, LengthFailures, StateBinding, StateChange,
-    StateDecision, StateHistory, StateOrigin, StateVersion,
+    BoundState, DescriptionId, FramingIndex, LengthFailure, LengthFailures, StateBinding,
+    StateChange, StateDecision, StateHistory, StateOrigin, StateVersion, WidthDeclaration,
 };
 mod capture;
 pub use capture::{
