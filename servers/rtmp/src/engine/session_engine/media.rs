@@ -17,18 +17,36 @@ impl RtmpSessionEngine {
     /// Encode an egress `MediaFrame` into RTMP chunks in `out_buf` if permitted by the viewer's
     /// active `Playing` state (`receive_audio`, `receive_video`, `paused`).
     ///
-    /// Sequence headers (`VideoConfig`, `AudioConfig`) and `Metadata` always pass through even
-    /// while muted/paused so decoder configuration stays synchronized on unpause/unmute.
+    /// Headers for the selected tracks still pass through while muted or paused.
+    /// The caller owns this frame, so projecting metadata never mutates the replay cache.
     pub fn push_egress_frame(
         &mut self,
         now: Instant,
-        frame: &MediaFrame,
+        frame: &mut MediaFrame,
     ) -> RtmpServerResult<bool> {
-        let RtmpEnginePhase::Playing(play) = &self.phase else {
+        let RtmpEnginePhase::Playing(play) = &mut self.phase else {
             return Ok(false);
         };
 
+        let tracks = play.playback.tracks();
+        if !play
+            .fallback
+            .accepts(
+                &play.playback,
+                frame,
+                self.flv_options.unsupported_video(frame),
+                now,
+            )
+            .map_err(RtmpServerError::UnsupportedPlaybackVideo)?
+        {
+            return Ok(false);
+        }
+        let message_stream_id = play.message_stream_id;
         match frame {
+            MediaFrame::Metadata { metadata, .. } => {
+                self.flv_options
+                    .prune_metadata(metadata, tracks.audio(), tracks.video());
+            }
             MediaFrame::Video { .. } if play.paused || !play.receive_video => {
                 return Ok(false);
             }
@@ -60,7 +78,7 @@ impl RtmpSessionEngine {
         let tag = muxed.ctx(variant, |error| {
             frame!(
                 "rtmp.mux",
-                stream_id = play.message_stream_id,
+                stream_id = message_stream_id,
                 dts_ns = frame.get_decode_timestamp_ns(),
                 payload_bytes = frame.payload_bytes_len()
             )

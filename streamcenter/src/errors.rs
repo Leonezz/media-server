@@ -79,6 +79,9 @@ impl StreamCenterError {
             Self::Delivery(DeliveryError::FrameTooLarge) => reason!("stream.frame_too_large"),
             Self::Delivery(DeliveryError::RecoveryTimeout) => reason!("stream.recovery_timeout"),
             Self::Delivery(DeliveryError::Overloaded) => reason!("stream.overloaded"),
+            Self::Delivery(DeliveryError::MissingVideoDependency) => {
+                reason!("stream.missing_video_dependency")
+            }
             Self::ReplayTooLarge => reason!("stream.replay_too_large"),
             Self::DuplicateStream(_) => reason!("stream.duplicate"),
             Self::StreamNotFound(_) => reason!("stream.not_found"),

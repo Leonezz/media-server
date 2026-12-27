@@ -83,6 +83,439 @@ use codec_common::{
 };
 use tokio_util::bytes::Bytes;
 
+fn vvc_aps_update() -> Vec<MediaFrame> {
+    vvc_suffix_frames(false)
+}
+
+fn vvc_suffix_frames(cross_gop: bool) -> Vec<MediaFrame> {
+    use codec_vvc::{VvcAccessUnit, VvcAnnexB, VvcNalUnit, VvcNaluHeader, VvcNaluType};
+    use wire_codec::WireDecode;
+
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
+        "../../../analyzer/inputs/tests/vtm.vvc"
+    )))
+    .unwrap();
+    let nals = |range: std::ops::Range<usize>| {
+        stream.units()[range]
+            .iter()
+            .map(|n| n.nal.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut idr = nals(0..7);
+    let mut lmcs = idr[3].payload().to_vec();
+    let mut trail = nals(7..10);
+    if cross_gop {
+        // Store LMCS id 1 for use after an intervening IDR that uses id 0.
+        assert_eq!(lmcs[0], 0x20);
+        lmcs[0] = 0x21;
+        let mut slice = trail[1].payload().to_vec();
+        slice[2] |= 0x80;
+        trail[1] = VvcNalUnit::try_new(trail[1].header(), slice.into()).unwrap();
+    }
+    idr.push(
+        VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::SuffixApsNut), lmcs.into()).unwrap(),
+    );
+    let first = VvcAccessUnit::try_new(None, idr).unwrap();
+    let after = first.config_after_picture().unwrap();
+    let second = VvcAccessUnit::try_new(Some(after.clone()), trail).unwrap();
+    assert_ne!(first.config(), second.config());
+    assert!(first.is_random_access() && !second.is_random_access());
+    let mut units = vec![first];
+    if cross_gop {
+        let idr = VvcAccessUnit::try_new(Some(after), nals(0..7)).unwrap();
+        assert!(idr.can_start_stream());
+        assert_eq!(second.required_suffix_aps().count(), 1);
+        units.push(idr);
+    }
+    units.push(second);
+    let mut frames = Vec::new();
+    let mut previous = None;
+    for (index, unit) in units.into_iter().enumerate() {
+        let time = index as u64 * 40;
+        if previous.as_ref() != Some(unit.config()) {
+            previous = Some(unit.config().clone());
+            frames.push(MediaFrame::VideoConfig {
+                timestamp_nano: time * 1_000_000,
+                config: Box::new(VideoConfig::from(unit.config().clone())),
+                layer_id: None,
+            });
+        }
+        frames.push(MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VVC,
+                if unit.can_start_stream() {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_ms(time),
+            ),
+            payload: VideoFrameUnit::Vvc {
+                unit: Box::new(unit),
+            },
+        });
+    }
+    frames
+}
+
+#[tokio::test(start_paused = true)]
+async fn vvc_aps_update_preserves_ordered_live_and_late_subscriber_pictures() {
+    verify_vvc_aps_update(None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn vvc_aps_update_replays_each_configuration_on_the_selected_rid() {
+    verify_vvc_aps_update(Some("h")).await;
+}
+
+async fn verify_vvc_aps_update(rid: Option<&str>) {
+    use media_core::delivery::DeliveryPolicy;
+    async fn expect_video(sub: &mut Subscription, expected: &[MediaFrame]) {
+        for want in expected {
+            let got = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let frame = sub.recv().await.unwrap().unwrap();
+                    if frame.is_video() {
+                        break frame;
+                    }
+                }
+            })
+            .await
+            .expect("missing VVC configuration or picture");
+            match (want, got) {
+                (
+                    MediaFrame::VideoConfig { config: a, .. },
+                    MediaFrame::VideoConfig { config: b, .. },
+                ) => {
+                    assert!(a.same_decoder_config(&b));
+                }
+                (
+                    MediaFrame::Video {
+                        payload: VideoFrameUnit::Vvc { unit: a },
+                        ..
+                    },
+                    MediaFrame::Video {
+                        payload: VideoFrameUnit::Vvc { unit: b },
+                        ..
+                    },
+                ) => assert_eq!(a, &b),
+                _ => panic!("configuration and picture are out of order"),
+            }
+        }
+    }
+    let mut center = StreamCenter::new();
+    let tx = center.handle();
+    let handle = tokio::spawn(async move { center.run().await });
+    let id = StreamIdentifier::new("live".to_owned(), "vvc-aps".to_owned()).unwrap();
+    let mut request = PublishRequest::new(PublishProtocol::RTSP, id.clone());
+    let mut options = stream_types::PlaybackOptions::default();
+    if let Some(rid) = rid {
+        request.track_ids.simulcast_rids = vec![rid.into(), "l".into()];
+        options = stream_types::PlaybackOptions::new(
+            Default::default(),
+            Default::default(),
+            stream_types::LayerSelection::Fixed(stream_types::LayerId::new(rid.into()).unwrap()),
+        )
+        .unwrap();
+    }
+    let publisher = tx.publish(request).await.unwrap();
+    let subscribe = |delivery| {
+        tx.subscribe(
+            SubscribeRequest::current(PlayProtocol::RTSP, id.clone(), options.clone())
+                .with_delivery(delivery),
+        )
+    };
+    let mut ordered = subscribe(DeliveryPolicy::ordered()).await.unwrap();
+    let mut live = subscribe(DeliveryPolicy::live()).await.unwrap();
+    let expected: Vec<_> = vvc_aps_update()
+        .into_iter()
+        .map(|frame| frame.with_video_layer(rid.map(str::to_owned)))
+        .collect();
+    for frame in &expected[..3] {
+        publisher.send(frame.clone()).await.unwrap();
+    }
+    expect_video(&mut ordered, &expected[..3]).await;
+    expect_video(&mut live, &expected[..3]).await;
+    // A subscriber may join after the APS update but before its first picture.
+    let mut midway = subscribe(DeliveryPolicy::live()).await.unwrap();
+    assert_eq!(midway.selected_layer(), rid);
+    expect_video(&mut midway, &expected[..3]).await;
+    publisher.send(expected[3].clone()).await.unwrap();
+    for sub in [&mut ordered, &mut live, &mut midway] {
+        expect_video(sub, &expected[3..]).await;
+    }
+    let mut late = subscribe(DeliveryPolicy::live()).await.unwrap();
+    expect_video(&mut late, &expected).await;
+    publisher.close().await.unwrap();
+    handle.abort();
+}
+
+#[test]
+fn vvc_recovery_rechecks_suffixes_after_discarding_an_earlier_gop() {
+    use media_core::delivery::{LiveBacklog, Offer, QueueLimits};
+    let now = std::time::Instant::now();
+    let mut backlog = LiveBacklog::new(
+        QueueLimits::new(3, 8 * 1024 * 1024, Duration::from_secs(5)).unwrap(),
+        Duration::from_secs(3),
+        true,
+    )
+    .unwrap();
+    let frames = vvc_suffix_frames(true);
+    for frame in &frames[..3] {
+        assert_eq!(backlog.offer(frame.clone(), now).unwrap(), Offer::Accepted);
+    }
+    assert_eq!(
+        backlog.offer(frames[3].clone(), now).unwrap(),
+        Offer::Recovered
+    );
+    assert_eq!(
+        backlog.offer(frames[4].clone(), now).unwrap(),
+        Offer::WaitingForKeyframe
+    );
+    assert!(backlog.pop_front().is_none());
+    assert!(backlog.waiting_for_keyframe());
+    assert_eq!(
+        backlog.offer(frames[3].clone(), now).unwrap(),
+        Offer::Recovered
+    );
+    assert!(backlog.pop_front().unwrap().is_sequence_header());
+    assert!(backlog.pop_front().unwrap().is_video_key_frame());
+}
+
+#[tokio::test(start_paused = true)]
+async fn vvc_late_join_rejects_a_gop_missing_a_required_suffix() {
+    use media_core::delivery::{DeliveryError, DeliveryPolicy};
+    use stream_types::{PlaybackOptions, ReplayPolicy};
+    async fn picture(sub: &mut Subscription) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(sub.recv().await.unwrap().unwrap(), MediaFrame::Video { .. }) {}
+        })
+        .await
+        .unwrap();
+    }
+    let mut center = StreamCenter::new();
+    let tx = center.handle();
+    let handle = tokio::spawn(async move { center.run().await });
+    let id = StreamIdentifier::new("live".to_owned(), "suffix".to_owned()).unwrap();
+    let publisher = tx
+        .publish(PublishRequest::new(PublishProtocol::RTSP, id.clone()))
+        .await
+        .unwrap();
+    let subscribe = |count, delivery| {
+        tx.subscribe(
+            SubscribeRequest::current(
+                PlayProtocol::RTSP,
+                id.clone(),
+                PlaybackOptions::new(
+                    Default::default(),
+                    ReplayPolicy::LatestGops(count),
+                    Default::default(),
+                )
+                .unwrap(),
+            )
+            .with_delivery(delivery),
+        )
+    };
+    let mut witness = subscribe(1.try_into().unwrap(), DeliveryPolicy::ordered())
+        .await
+        .unwrap();
+    let frames = vvc_suffix_frames(true);
+    for frame in &frames[..4] {
+        publisher.send(frame.clone()).await.unwrap();
+    }
+    picture(&mut witness).await;
+    picture(&mut witness).await;
+    let mut live = subscribe(1.try_into().unwrap(), DeliveryPolicy::live())
+        .await
+        .unwrap();
+    let mut ordered = subscribe(1.try_into().unwrap(), DeliveryPolicy::ordered())
+        .await
+        .unwrap();
+    // The IDR itself is usable. The missing suffix is first referenced later.
+    picture(&mut live).await;
+    picture(&mut ordered).await;
+    publisher.send(frames[4].clone()).await.unwrap();
+    picture(&mut witness).await;
+    assert!(matches!(
+        ordered.recv().await,
+        Err(StreamCenterError::Delivery(
+            DeliveryError::MissingVideoDependency
+        ))
+    ));
+    assert!(live.is_empty());
+    for delivery in [DeliveryPolicy::live(), DeliveryPolicy::ordered()] {
+        let mut full = subscribe(2.try_into().unwrap(), delivery).await.unwrap();
+        let mut pictures = 0;
+        while !full.is_empty() {
+            if matches!(
+                full.recv().await.unwrap().unwrap(),
+                MediaFrame::Video { .. }
+            ) {
+                pictures += 1;
+            }
+        }
+        assert_eq!(pictures, 3);
+    }
+    assert!(matches!(
+        subscribe(1.try_into().unwrap(), DeliveryPolicy::ordered()).await,
+        Err(StreamCenterError::Delivery(
+            DeliveryError::MissingVideoDependency
+        ))
+    ));
+    let mut short = subscribe(1.try_into().unwrap(), DeliveryPolicy::live())
+        .await
+        .unwrap();
+    while !short.is_empty() {
+        assert!(!matches!(
+            short.recv().await.unwrap().unwrap(),
+            MediaFrame::Video { .. }
+        ));
+    }
+    let mut recovery = frames[3].clone();
+    recovery.set_decode_timestamp_ms(120);
+    recovery.set_presentation_timestamp_ms(120);
+    publisher.send(recovery).await.unwrap();
+    picture(&mut witness).await;
+    // A gap in the penultimate GOP cannot hide the last valid IDR.
+    let mut recovered = subscribe(2.try_into().unwrap(), DeliveryPolicy::live())
+        .await
+        .unwrap();
+    picture(&mut recovered).await;
+    assert!(recovered.is_empty());
+    assert!(matches!(
+        subscribe(2.try_into().unwrap(), DeliveryPolicy::ordered()).await,
+        Err(StreamCenterError::Delivery(
+            DeliveryError::MissingVideoDependency
+        ))
+    ));
+    publisher.close().await.unwrap();
+    handle.abort();
+}
+
+#[test]
+fn vvc_ordered_delivery_releases_the_actual_queued_allocation() {
+    use crate::delivery::{MediaBudget, MediaPools, ReplayCursor, channel};
+    use media_core::delivery::{DeliveryPolicy, VideoDependencies};
+    let now = std::time::Instant::now();
+    let budget = MediaBudget::new(MediaPools::new(1024 * 1024).delivery);
+    let (tx, mut rx) = channel(
+        DeliveryPolicy::ordered(),
+        true,
+        true,
+        ReplayCursor::default(),
+        &budget,
+        now,
+    )
+    .unwrap();
+    let frames = vvc_suffix_frames(true);
+    let mut history = VideoDependencies::default();
+    for (i, frame) in frames.iter().enumerate() {
+        history.advance(frame).unwrap();
+        tx.offer(i as u64 + 1, &[frame], now).unwrap();
+        let retained = rx.stats().retained_bytes;
+        let received = rx.pop().unwrap();
+        assert_eq!(
+            retained,
+            received.retained_bytes() + history.retained_bytes()
+        );
+        assert_eq!(rx.stats().retained_bytes, history.retained_bytes());
+    }
+    rx.restrict_tracks(true, false);
+    assert_eq!(rx.stats().retained_bytes, 0);
+}
+
+#[test]
+fn vvc_replay_budget_counts_suffix_history_before_replacing_a_header() {
+    use media_core::delivery::{DeliveryError, LiveBacklog, QueueLimits, VideoDependencies};
+    let now = std::time::Instant::now();
+    let frames = vvc_suffix_frames(true);
+    let (header, key, update) = (&frames[0], &frames[1], &frames[2]);
+    let mut history = VideoDependencies::default();
+    history.advance(key).unwrap();
+    let used = header.retained_bytes() + history.retained_bytes();
+    let limit = used.max(update.retained_bytes());
+    assert!(update.retained_bytes() + history.retained_bytes() > limit);
+    let mut queue = LiveBacklog::new(
+        QueueLimits::new(3, limit, Duration::from_secs(5)).unwrap(),
+        Duration::from_secs(3),
+        true,
+    )
+    .unwrap();
+    queue.seed(header.clone(), now).unwrap();
+    queue.seed(key.clone(), now).unwrap();
+    assert_eq!(queue.retained_bytes(), used);
+    assert_eq!(
+        queue.seed(update.clone(), now),
+        Err(DeliveryError::FrameTooLarge)
+    );
+    assert_eq!(queue.retained_bytes(), used);
+    assert!(!queue.waiting_for_keyframe());
+}
+
+#[test]
+fn vvc_oversize_recovery_batch_keeps_the_previous_picture_and_history() {
+    use media_core::delivery::{DeliveryError, LiveBacklog, QueueLimits, VideoDependencies};
+    let now = std::time::Instant::now();
+    let frames = vvc_suffix_frames(true);
+    let mut history = VideoDependencies::default();
+    history.advance(&frames[1]).unwrap();
+    let retained = frames[0].retained_bytes() + history.retained_bytes();
+    let used = retained + frames[1].retained_bytes();
+    let metadata = MediaFrame::Metadata {
+        timestamp_nano: 0,
+        metadata: Box::default(),
+    };
+    let mut queue = LiveBacklog::new(
+        QueueLimits::new(
+            3,
+            used + metadata.retained_bytes() - 1,
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+        Duration::from_secs(3),
+        true,
+    )
+    .unwrap();
+    // Move these exact allocations into the queue. Cloning a Vec can
+    // shrink its capacity and change the retained-byte boundary.
+    for frame in frames.into_iter().take(2) {
+        queue.offer(frame, now).unwrap();
+    }
+    assert_eq!(queue.retained_bytes(), used);
+    assert_eq!(
+        queue.offer(metadata, now),
+        Err(DeliveryError::FrameTooLarge)
+    );
+    assert_eq!(queue.retained_bytes(), used);
+    assert!(queue.pop_front().unwrap().is_sequence_header());
+    assert!(queue.pop_front().unwrap().is_video_key_frame());
+    assert!(queue.pop_front().is_none());
+    assert_eq!(queue.retained_bytes(), retained);
+}
+
+#[test]
+fn vvc_aps_update_never_recovers_an_old_idr_with_a_new_header() {
+    use media_core::delivery::{LiveBacklog, Offer, QueueLimits};
+    let now = std::time::Instant::now();
+    let mut backlog = LiveBacklog::new(
+        QueueLimits::new(3, 8 * 1024 * 1024, Duration::from_secs(5)).unwrap(),
+        Duration::from_secs(3),
+        true,
+    )
+    .unwrap();
+    let frames = vvc_aps_update();
+    for frame in &frames[..3] {
+        assert_eq!(backlog.offer(frame.clone(), now).unwrap(), Offer::Accepted);
+    }
+    assert!(!backlog.waiting_for_keyframe());
+    assert_eq!(
+        backlog.offer(frames[3].clone(), now).unwrap(),
+        Offer::WaitingForKeyframe
+    );
+    assert!(backlog.pop_front().is_none());
+    assert!(backlog.waiting_for_keyframe());
+}
+
 fn make_vconfig(ts_ms: u64, layer: &str) -> MediaFrame {
     MediaFrame::VideoConfig {
         timestamp_nano: ts_ms * 1_000_000,
@@ -452,6 +885,7 @@ fn delivery_causes_have_distinct_stable_reasons() {
         (FrameTooLarge, "stream.frame_too_large"),
         (Overloaded, "stream.overloaded"),
         (RecoveryTimeout, "stream.recovery_timeout"),
+        (MissingVideoDependency, "stream.missing_video_dependency"),
     ] {
         let err = StreamCenterError::from(cause);
         assert_eq!(err.reason().code(), code);

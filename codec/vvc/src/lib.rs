@@ -5,7 +5,9 @@
 //! complete single-layer pictures. It does not decode CABAC or reconstruct pixels.
 
 pub mod access;
-pub use access::{VvcAccessUnit, VvcAccessUnitAssembler, VvcConfig, VvcRandomAccess};
+pub use access::{
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcConfig, VvcRandomAccess, VvcSuffixHistory,
+};
 mod errors;
 pub mod nalu;
 

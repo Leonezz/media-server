@@ -304,11 +304,17 @@ configuration. A citation alone says nothing about which checks ran.
   and the parameter sets needed for decoding. The first resolved picture supplies
   the track's visible dimensions. Trailing zero bytes belong to the packet.
 - **VVC and AV2.** The [elementary readers](inputs/src/ingest/elementary.rs)
-  index a VVC Annex B NAL or a length-prefixed AV2 OBU as one untimed
-  `FrameKind::Unit`. IVF with FourCC `AV02` retains its record timestamps and
-  can hold multiple AV2 temporal units in one record. The [video bindings](inputs/src/video/elementary.rs)
-  expose syntax without a streaming codec ID or a preview provider. Unit counts
-  do not establish pictures, random access points or a presentation timeline.
+  keep one untimed record per VVC Annex B NAL or length-prefixed AV2 OBU.
+  The assembly index binds each resolved picture to its coded units and the
+  parameter records it used. A record can contribute to more than one picture.
+  IVF with FourCC `AV02` keeps its own timestamps. A single IVF record can carry
+  multiple AV2 temporal units. Output instructions distinguish immediate,
+  implicit, hidden and unknown presentation. Neither codec has a preview decoder.
+  [MP4 input](inputs/src/ingest/mp4/av2.rs) uses the active AV2 sample description
+  and the physical sample boundary, retaining separate offsets for out-of-band
+  parameters. VVC tracks in MP4 and Matroska keep opaque samples. The
+  [MPEG-TS reader](inputs/src/ingest/mpegts/vvc.rs) joins VVC pictures to
+  individual PES and transport packet fragments, including across PES boundaries.
   AV2 recovery advances past a terminated zero length by its exact encoded
   width. If the record exceeds `Av2ObuStream::MAX_OBUS`, the index retains
   the remaining bytes as one `UninspectedTail`. Packet inspection uses the

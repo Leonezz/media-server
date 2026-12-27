@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use codec_common::video::VideoCodecCommon;
 use flv_adapter::FlvDemuxState;
 use rtmp_formats::{
     chunk::{self, ChunkMessage, RtmpChunkMessageBody, errors::ChunkMessageError},
@@ -12,7 +13,9 @@ use rtmp_formats::{
     user_control::UserControlEvent,
 };
 use server_utils::auth::{AuthCredential, PlayIntent, PublishIntent};
+use server_utils::playback::AudioFallback;
 use stream_center::gop::MediaFrame;
+use stream_types::PlaybackOptions;
 use tokio_util::bytes::{Buf, BytesMut};
 use yams_diagnostics::{FailureCount, ResultExt};
 
@@ -33,6 +36,7 @@ pub enum PlayRejection {
     Busy,
     Rejected,
     UnsupportedAudio,
+    UnsupportedVideo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +57,9 @@ pub enum RtmpPublishReply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtmpPlayState {
     pub message_stream_id: u32,
+    /// The negotiated subset is independent of transient receive/pause commands.
+    pub playback: PlaybackOptions,
+    fallback: AudioFallback<VideoCodecCommon>,
     pub receive_audio: bool,
     pub receive_video: bool,
     pub paused: bool,
@@ -232,6 +239,10 @@ impl RtmpSessionEngine {
         }
     }
 
+    pub(crate) fn pending_audio(&self) -> Option<(Instant, VideoCodecCommon)> {
+        self.play_state()?.fallback.pending()
+    }
+
     #[inline]
     pub fn peer_acked_sequence(&self) -> Option<u32> {
         self.flow_control.peer_acked_sequence
@@ -249,6 +260,10 @@ impl RtmpSessionEngine {
 
     pub(crate) fn sends_mp3_fourcc(&self) -> bool {
         self.flv_options.mp3_fourcc()
+    }
+
+    pub(crate) fn mux_options(&self) -> flv_adapter::FlvMuxOptions {
+        self.flv_options
     }
 
     pub fn stats(&self) -> RtmpEngineStats {

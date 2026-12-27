@@ -14,6 +14,7 @@ use client_utils::{
     tap::{NoopTap, WireTap},
 };
 use hls_formats::types::ByteRange;
+use httpfmp4_client::engine::MpegTsBoundary;
 use httpfmp4_client::errors::HttpFmp4ClientError;
 use httpfmp4_client::segmented::{
     ByteSliceRange, ManifestFetchOutcome, SegmentKind, SegmentSource, SegmentStreamOutcome,
@@ -227,9 +228,33 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                     HlsAction::MissingPart { msn, part, .. } => {
                         return Err(HlsClientError::MissingPart { msn, part });
                     }
+                    HlsAction::FinishTimeline {
+                        role,
+                        next_sequence,
+                    } => {
+                        let boundary = MpegTsBoundary::Timeline;
+                        let input = engine
+                            .end_input(role, boundary)
+                            .expect("scheduled TS timeline");
+                        if !driver.finish_track(input, boundary).await? {
+                            break;
+                        }
+                        engine.note_timeline_finished(role, next_sequence);
+                        continue;
+                    }
                     HlsAction::Finished => {
-                        if engine.has_pending_sidecars() {
-                            let _ = Box::pin(flush_hls_sidecars(&mut driver, &mut engine)).await?;
+                        if engine.has_pending_sidecars()
+                            && !Box::pin(flush_hls_sidecars(&mut driver, &mut engine)).await?
+                        {
+                            break;
+                        }
+                        let boundary = MpegTsBoundary::Stream;
+                        for role in [HlsTrackRole::Primary, HlsTrackRole::Audio] {
+                            if let Some(input) = engine.end_input(role, boundary)
+                                && !driver.finish_track(input, boundary).await?
+                            {
+                                return Ok(());
+                            }
                         }
                         engine.finish_eof()?;
                         break;

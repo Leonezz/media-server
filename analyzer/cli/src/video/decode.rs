@@ -1,6 +1,7 @@
 use analyzer_core::{
     AnalysisSession,
     model::{BlockRect, MotionVector, SampleRows},
+    presentation::{ActionKind, PictureOutput},
 };
 use analyzer_playback::{
     BlockMap, ChannelView, DecodeState, DecodedVideoFrame, PictureHashCheck, regions::Displacement,
@@ -16,14 +17,20 @@ pub(crate) fn decode(
     s: &AnalysisSession,
     target: Target,
 ) -> Result<(DecodedVideoFrame, Option<analyzer_playback::FrameError>), ProbeError> {
-    if target.action.is_some_and(|a| {
-        s.presentation()
-            .action(a)
-            .is_none_or(|v| v.display.is_none())
-    }) {
-        return Err(ProbeError::Unavailable(
-            "hidden picture has no preview, use video refs or select a --display",
-        ));
+    if let Some(id) = target.action {
+        let graph = s.presentation();
+        let action = graph
+            .action(id)
+            .ok_or(ProbeError::Unavailable("unknown decode action"))?;
+        if action.display.is_none() {
+            let hidden = matches!(action.kind, ActionKind::Reconstruct(id)
+                if graph.picture(id).is_some_and(|p| p.output == PictureOutput::Hidden));
+            return Err(ProbeError::Unavailable(if hidden {
+                "hidden picture has no preview, use video refs or select a --display"
+            } else {
+                "no confirmed display for this picture, use query pictures to inspect the index"
+            }));
+        }
     }
     let mut cursor = analyzer_decode::playback().video();
     match cursor.decode_selection(s, target.record, target.action, || false) {

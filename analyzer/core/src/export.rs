@@ -124,6 +124,11 @@ pub struct PreparedExport {
 
 pub trait ClipExporter {
     fn capability(&self, session: &AnalysisSession) -> ExportCapability;
+    /// Whether a clean keyframe is a valid start for a clip. A reader
+    /// that copies individual syntax units may need to preserve the marks.
+    fn supports_keyframe_alignment(&self) -> bool {
+        true
+    }
     fn prepare(
         &self,
         session: &AnalysisSession,

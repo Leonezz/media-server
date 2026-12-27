@@ -7,6 +7,7 @@ pub mod http;
 pub mod resolve;
 #[cfg(feature = "media-sink")]
 pub mod sink;
-pub use yams_net::{dial, tap, tls};
+pub mod tap;
+pub use yams_net::{dial, tls};
 #[cfg(feature = "ws-client")]
 pub mod ws;

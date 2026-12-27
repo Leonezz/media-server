@@ -82,6 +82,7 @@ impl<'a> VideoInput<'a> {
                     (av1.av1c.encoded_len(), 2 + obu_count(&av1.av1c.config_obus))
                 }
                 VideoConfig::Vp8(_) | VideoConfig::Vp9(_) => (8, 2),
+                VideoConfig::Vvc(_) | VideoConfig::Av2(_) => (0, 1),
             },
             Self::Sample(_, payload) => {
                 let count = match payload {
@@ -136,6 +137,8 @@ fn supplied(config: &VideoConfig) -> CodecCommonResult<Option<Bytes>> {
         VideoConfig::Av1(c) => Some(c.av1c.encode_to_bytes()?),
         VideoConfig::Vp8(c) => Some(c.vpcc.encode_to_bytes()?),
         VideoConfig::Vp9(c) => Some(c.vpcc.encode_to_bytes()?),
+        // Active parameter snapshots are not a serialized container record.
+        VideoConfig::Vvc(_) | VideoConfig::Av2(_) => None,
     })
 }
 
@@ -214,7 +217,21 @@ impl DemuxedVideo {
                     | VideoFrameUnit::Vp9 { frame } => {
                         read(frame.clone(), FrameKind::VideoDelta, frame.is_empty())
                     }
-                    VideoFrameUnit::H264 { .. } | VideoFrameUnit::Hevc { .. } => {
+                    VideoFrameUnit::H264 { .. }
+                    | VideoFrameUnit::Hevc { .. }
+                    | VideoFrameUnit::Vvc { .. }
+                    | VideoFrameUnit::Av2 { .. } => {
+                        // For assembled units the shared codec already resolved the
+                        // dependency graph. Other codecs defer to the installed reader.
+                        let assembled = matches!(
+                            payload,
+                            VideoFrameUnit::Vvc { .. } | VideoFrameUnit::Av2 { .. }
+                        );
+                        let key = if assembled {
+                            payload.is_random_access()
+                        } else {
+                            key
+                        };
                         let mut sample = Outcome::new(
                             if key {
                                 FrameKind::VideoKey
@@ -232,7 +249,7 @@ impl DemuxedVideo {
                             };
                             let unit = read(bytes, FrameKind::Unit, false);
                             sample.damaged |= unit.damaged;
-                            if unit.kind == FrameKind::VideoKey {
+                            if !assembled && unit.kind == FrameKind::VideoKey {
                                 sample.kind = FrameKind::VideoKey;
                             }
                             sample.dimensions = unit.dimensions.or(sample.dimensions);
@@ -247,6 +264,19 @@ impl DemuxedVideo {
                                 for nal in nal_units {
                                     next(nal.encode_to_bytes().map_err(Into::into));
                                 }
+                            }
+                            VideoFrameUnit::Vvc { unit } => {
+                                for (nal, ()) in unit.units() {
+                                    next(nal.encode_to_bytes().map_err(Into::into));
+                                }
+                                sample.dimensions =
+                                    Some((unit.config().width(), unit.config().height()));
+                            }
+                            VideoFrameUnit::Av2 { unit } => {
+                                for record in unit.obus() {
+                                    next(record.obu.encode_to_bytes().map_err(Into::into));
+                                }
+                                sample.dimensions = unit.display_size();
                             }
                             _ => unreachable!(),
                         }

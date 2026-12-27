@@ -143,7 +143,7 @@ pub(super) const AVC: Binding = Binding {
     common: Some(VideoCodecCommon::AVC),
     install: install::<NalVideo>,
     create: create::<Avc>,
-    limit: avc_limit,
+    limit: Some(avc_limit),
     configuration: Some(Syntax {
         embeds_units: true,
         watches: &["AVCProfileIndication"],
@@ -229,7 +229,7 @@ pub(super) const HEVC: Binding = Binding {
     common: Some(VideoCodecCommon::HEVC),
     install: install::<NalVideo>,
     create: create::<Hevc>,
-    limit: hevc_limit,
+    limit: Some(hevc_limit),
     configuration: Some(Syntax {
         embeds_units: true,
         ..Syntax::new(

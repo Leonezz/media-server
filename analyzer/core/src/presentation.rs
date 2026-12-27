@@ -97,6 +97,21 @@ pub struct DecodeAction {
     pub display: Option<DisplayEventId>,
 }
 
+/// Output signalling of an individual reconstruction. Multiple reconstructions
+/// in one source record can have different output decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureOutput {
+    /// The reconstruction itself triggers a display event.
+    Immediate,
+    /// Explicitly withheld at reconstruction. A later action can redisplay it.
+    Hidden,
+    /// The codec signals an implicit output process whose events are unresolved.
+    Implicit,
+    /// An output event or explicit suppression has not been established.
+    Unknown,
+}
+
 /// A reconstruction target established by syntax. Rendering it requires
 /// independent decoder evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +119,7 @@ pub struct Picture {
     pub id: PictureId,
     pub producer: DecodeActionId,
     pub layer: Option<PictureLayer>,
+    pub output: PictureOutput,
 }
 
 /// One presentation occurrence in trigger order. Its media clock belongs
@@ -133,6 +149,9 @@ struct RecordLinks {
     actions: Range<usize>,
     restart: Restart,
     has_display: Option<bool>,
+    // A container may timestamp a group without identifying the presentation
+    // instant of any individual picture in it.
+    unbound_display_time: bool,
 }
 
 /// The vectors use copy-on-write pages. Completing a multi-unit action on
@@ -230,6 +249,12 @@ impl PresentationIndex {
             .get_or_insert(false);
     }
 
+    /// Preserve the source record's clock without assigning it to the
+    /// display events of an aggregate or a fragment.
+    pub fn unbind_display_time(&mut self, record: FrameId) {
+        self.records[record.0 as usize].unbound_display_time = true;
+    }
+
     pub fn action_for_unit(&self, unit: SubUnitId) -> Option<&DecodeAction> {
         self.action((*self.owners.get(unit.0 as usize)?)?)
     }
@@ -285,6 +310,7 @@ impl PresentationIndex {
             actions: self.actions.len()..self.actions.len(),
             restart,
             has_display: None,
+            unbound_display_time: false,
         });
     }
 
@@ -412,18 +438,35 @@ impl PresentationIndex {
         layer: Option<PictureLayer>,
         show: bool,
     ) -> Picture {
+        let output = if show {
+            PictureOutput::Immediate
+        } else {
+            self.no_display(self.actions[producer.0 as usize].record);
+            PictureOutput::Hidden
+        };
+        self.complete_with_output(producer, layer, output)
+    }
+
+    /// Commit one reconstruction and any immediate display. For aggregate
+    /// records, the caller can only assert `no_display` after examining all
+    /// instructions, including unresolved ones.
+    pub fn complete_with_output(
+        &mut self,
+        producer: DecodeActionId,
+        layer: Option<PictureLayer>,
+        output: PictureOutput,
+    ) -> Picture {
         let id = PictureId(self.pictures.len() as u32);
         self.actions[producer.0 as usize].kind = ActionKind::Reconstruct(id);
         let picture = Picture {
             id,
             producer,
             layer,
+            output,
         };
         self.pictures.push(picture);
-        if show {
+        if output == PictureOutput::Immediate {
             self.present(producer, Ok(id));
-        } else {
-            self.no_display(self.actions[producer.0 as usize].record);
         }
         picture
     }
@@ -457,8 +500,12 @@ impl AnalysisSession {
     }
 
     pub fn display_time(&self, id: DisplayEventId) -> Option<FrameTime> {
-        let event = self.presentation().display(id)?;
-        self.frame_time(self.presentation().action(event.trigger)?.record)
+        let graph = self.presentation();
+        let record = graph.action(graph.display(id)?.trigger)?.record;
+        if graph.records.get(record.0 as usize)?.unbound_display_time {
+            return None;
+        }
+        self.frame_time(record)
     }
 
     /// The final physical record consumed by the action, in decoding order.

@@ -819,14 +819,14 @@ fn render_inspect_report(
     }
     if let EntityAnchor::Frame(frame_id) = selection {
         append_frame_context(&mut out, session, frame_id);
-        append_presentation(&mut out, session, anchor);
     }
+    append_presentation(&mut out, session, anchor);
     out.push_str(&format_view_text(&view));
     Ok(out)
 }
 
 fn append_presentation(out: &mut String, session: &AnalysisSession, anchor: EntityAnchor) {
-    use analyzer_core::presentation::{ActionKind, DecodeAction};
+    use analyzer_core::presentation::{ActionKind, DecodeAction, PictureOutput};
 
     let graph = session.presentation();
     let mut describe = |action: &DecodeAction| {
@@ -851,9 +851,19 @@ fn append_presentation(out: &mut String, session: &AnalysisSession, anchor: Enti
                 Err(reason) => out.push_str(&format!("{reason}\n")),
             }
         } else if let ActionKind::Reconstruct(id) = action.kind {
+            let status = match graph.picture(id).map(|p| p.output) {
+                Some(PictureOutput::Hidden) => "Hidden picture",
+                Some(PictureOutput::Implicit) => "Implicit output pending for picture",
+                _ => "Display unconfirmed for picture",
+            };
             out.push_str(&format!(
-                "Hidden picture #{} from record #{}\n",
+                "{status} #{} from record #{}\n",
                 id.0, action.record.0
+            ));
+        } else if let ActionKind::ShowExisting { slot } = action.kind {
+            out.push_str(&format!(
+                "Display request for slot {slot} in record #{} · reference unconfirmed\n",
+                action.record.0
             ));
         } else if let ActionKind::Unresolved(reason) = action.kind {
             out.push_str(&format!(

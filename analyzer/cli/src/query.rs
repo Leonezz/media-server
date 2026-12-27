@@ -303,7 +303,7 @@ impl Plan<'_> {
                 let a = graph.action(p.producer)?;
                 accept(a.record).then(|| json!({"picture":p.id.0,"action":a.id.0,"record":a.record,
                     "track":a.track,"config":a.configuration.map(|c|c.0),"unit_ids":a.units,
-                    "display":a.display.map(|v| v.0),"temporal":p.layer.map(|l|l.temporal),
+                    "display":a.display.map(|v| v.0),"output":p.output,"temporal":p.layer.map(|l|l.temporal),
                     "spatial":p.layer.map(|l|l.spatial)}))
             })),
             Entity::Displays => page.collect(graph.displays().iter().filter_map(|d| {

@@ -125,6 +125,7 @@ pub(super) async fn run_packager_loop(
     let InitialTracks {
         has_audio,
         has_video,
+        check_late_video,
         pending,
     } = match resolve_fmp4_tracks(
         &mut subscription,
@@ -224,8 +225,8 @@ pub(super) async fn run_packager_loop(
 
     guard.obs.on_connected(has_video, has_audio);
 
-    // Once the companion wait expires, the video-only muxer ignores all
-    // audio. Still reject a late profile conflict if the viewer requested it.
+    // Once the companion wait expires, the muxer ignores the missing track.
+    // Still reject a late profile conflict if the viewer requested it.
     let check_late_audio = !has_audio && options.tracks().audio();
     let mut last_keyframe_req = tokio::time::Instant::now();
 
@@ -271,7 +272,8 @@ pub(super) async fn run_packager_loop(
             }
             msg = subscription.recv() => {
                 match msg {
-                    Ok(Some(frame)) if check_late_audio && Fmp4Profile::Cmaf.rejects_audio_frame(&frame) => {
+                    Ok(Some(frame)) if (check_late_video && Fmp4Profile::rejects_video_frame(&frame))
+                        || (check_late_audio && Fmp4Profile::Cmaf.rejects_audio_frame(&frame)) => {
                         handle.set_failed(TerminalReason::NoCompatibleTracks);
                         guard.exit = PackagerExit::Failed("no_compatible_tracks");
                         break;

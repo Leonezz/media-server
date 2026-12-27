@@ -48,7 +48,7 @@ pub(super) fn nal_bytes(nal: &VvcNalUnit) -> usize {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Slot {
+pub(super) enum Slot {
     Vps(u8),
     Sps(u8),
     Pps(u8),
@@ -56,7 +56,7 @@ enum Slot {
 }
 
 impl Slot {
-    fn of(nal: &VvcNalUnit) -> VvcCodecResult<Self> {
+    pub(super) fn of(nal: &VvcNalUnit) -> VvcCodecResult<Self> {
         match nal.syntax() {
             VvcSyntax::Vps(v) => Ok(Self::Vps(v.vps_video_parameter_set_id)),
             VvcSyntax::Sps(s) => Ok(Self::Sps(s.sps_seq_parameter_set_id)),
@@ -275,6 +275,13 @@ impl fmt::Debug for VvcConfig {
 }
 
 impl VvcConfig {
+    /// Whether pictures can continue on the same VPS/SPS/PPS. Updated APS
+    /// slots can be announced in band without starting a new coded sequence.
+    /// Use full equality when choosing which parameter bytes to send.
+    pub fn same_base_sets(&self, other: &Self) -> bool {
+        self.vps() == other.vps() && self.sps() == other.sps() && self.pps() == other.pps()
+    }
+
     pub fn try_new(
         vps: Option<VvcNalUnit>,
         sps: VvcNalUnit,

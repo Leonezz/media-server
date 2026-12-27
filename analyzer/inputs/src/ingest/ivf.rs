@@ -17,7 +17,7 @@ use codec_common::video::VideoCodecCommon;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct IvfRecords {
-    header: Option<IvfHeader>,
+    pub(super) header: Option<IvfHeader>,
     records: crate::SnapshotVec<IvfFrameHeader>,
 }
 
@@ -106,7 +106,7 @@ pub(crate) fn read(
     const AV2_FOURCC: &[u8; 4] = b"AV02";
     let codec = match &header.fourcc {
         b"AV01" => bindings.identify(VideoCodecCommon::AV1),
-        AV2_FOURCC if bindings.get(&crate::codecs::AV2).is_some() => crate::codecs::AV2,
+        AV2_FOURCC => bindings.identify(VideoCodecCommon::AV2),
         b"VP80" => bindings.identify(VideoCodecCommon::VP8),
         b"VP90" => bindings.identify(VideoCodecCommon::VP9),
         other => CodecKind::Unknown(String::from_utf8_lossy(other).into_owned()),
@@ -122,7 +122,11 @@ pub(crate) fn read(
             id: track_id,
             kind: TrackKind::Video,
             codec: codec.clone(),
-            label: format!("IVF ({} {}x{})", codec.short_name(), width, height),
+            label: if codec == crate::codecs::AV2 {
+                format!("IVF ({} declared {}x{})", codec.short_name(), width, height)
+            } else {
+                format!("IVF ({} {}x{})", codec.short_name(), width, height)
+            },
             timescale: header.timebase_denominator,
             decoder_config: None,
             width: Some(width),
@@ -139,9 +143,14 @@ pub(crate) fn read(
     let mut offset = header.header_size();
     draft.container_configs.video = bindings;
     draft.container_configs.ivf.header = Some(header);
-    if codec == crate::codecs::AV2 {
-        draft.container_configs.video_track = Some(super::elementary::syntax_only(&codec));
-    }
+    let mut av2 = (codec == crate::codecs::AV2).then(|| {
+        draft.container_configs.video_track = Some(super::elementary::capabilities(&codec));
+        // The container declaration is available through ivf_header(). Use
+        // only the selected and cropped codec dimensions for the track.
+        draft.tracks[0].width = None;
+        draft.tracks[0].height = None;
+        super::elementary::Av2Index::default()
+    });
     let mut gop_index = 0u32;
     let mut track = video::Track::default();
     let binding = bindings.get(&codec);
@@ -240,6 +249,8 @@ pub(crate) fn read(
                 "damaged sample"
             } else if tail.is_some() {
                 "partially inspected sample"
+            } else if av2.is_some() {
+                "record"
             } else {
                 kind.short_badge()
             };
@@ -290,11 +301,17 @@ pub(crate) fn read(
             summary,
         });
 
+        if let Some(assembler) = &mut av2 {
+            assembler.record(source, &mut draft)?;
+        }
         if truncated {
             break;
         }
         offset = payload_end;
     }
 
+    if let Some(assembler) = av2 {
+        assembler.finish(&mut draft);
+    }
     Ok(draft)
 }
