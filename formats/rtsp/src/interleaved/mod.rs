@@ -1,6 +1,7 @@
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::WireSchema;
 
+#[cfg(feature = "framed")]
 pub mod framed;
 pub mod reader;
 pub mod writer;

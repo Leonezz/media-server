@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, LengthPrefix, StructSchema,
     SyntaxValue, WireCodecError, WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
@@ -500,7 +500,7 @@ impl HevcDecoderConfigurationRecord {
             });
         }
         let record = Self {
-            profile_tier_level: parsed_sps.profile_tier_level,
+            profile_tier_level: parsed_sps.profile_tier_level.general,
             min_spatial_segmentation_idc: HevcSpatialSegmentationIdc::ZERO,
             parallelism_type: HevcParallelismType::MixedOrUnknown,
             chroma_format: parsed_sps.chroma_format_idc,
@@ -509,7 +509,7 @@ impl HevcDecoderConfigurationRecord {
             avg_frame_rate: 0,
             constant_frame_rate: HevcConstantFrameRate::Unknown,
             num_temporal_layers: HevcTemporalLayerCount::from_3bits(
-                parsed_sps.max_sub_layers_minus1.get() + 1,
+                parsed_sps.max_sub_layers_minus1().get() + 1,
             ),
             temporal_id_nested: parsed_sps.temporal_id_nesting_flag,
             length_size: HevcNaluLengthSize::FourBytes,

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
+use bytes::{Buf, Bytes};
 use serde::{Deserialize, Serialize};
-use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
     WireSchema,

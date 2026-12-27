@@ -1,8 +1,5 @@
+use bytes::{Buf, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
-use tokio_util::{
-    bytes::{Buf, Bytes, BytesMut},
-    codec::Decoder,
-};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, DEFAULT_MAX_WIRE_FRAME_LEN, FramedWireCodec, InspectLabel,
     InspectValues, StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable, WireCodecError,
@@ -197,7 +194,7 @@ impl UniStreamHeader {
     /// Non-blocking stream header parser for Sans-I/O buffers; leaves `buf` untouched if incomplete.
     #[inline]
     pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        FramedWireCodec::<Self>::new().decode(buf)
+        FramedWireCodec::<Self>::new().decode_frame(buf)
     }
 }
 
@@ -599,11 +596,11 @@ impl WireInspectWith<bool> for SubgroupObjectRecord {
                 read_vi64_cursor(cursor, f.prop_len, "subgroup_object.prop_len")?,
             )?;
             cursor
-                .sub_bytes(f.properties, prop_len, |sub| {
-                    let bytes = sub.remaining_bytes(f.properties);
-                    let mut prop_reader = ByteReader::new(bytes);
-                    LocProperty::decode_object_properties_body(&mut prop_reader)
-                })
+                .sub_bytes(
+                    f.properties,
+                    prop_len,
+                    LocProperty::decode_object_properties_body,
+                )
                 .map_err(|e| e.at_field("subgroup_object.properties"))?
         } else {
             Vec::new()
@@ -756,14 +753,7 @@ impl WireInspect for FetchObjectRecord {
             read_varint_u64_cursor(cursor, f.prop_len, "fetch_object.prop_len")?,
         )?;
         let properties = cursor
-            .sub_bytes(f.properties, prop_len, |sub| {
-                let bytes = sub.remaining_bytes(f.properties);
-                let mut prop_reader = ByteReader::new(bytes);
-                super::kvp::decode_fetch_extensions(&mut prop_reader)?
-                    .into_iter()
-                    .map(LocProperty::from_raw)
-                    .collect::<MoqFormatResult<Vec<_>>>()
-            })
+            .sub_bytes(f.properties, prop_len, super::kvp::decode_fetch_extensions)
             .map_err(|e| e.at_field("fetch_object.properties"))?;
 
         let payload_len = checked_object_len(
@@ -964,11 +954,11 @@ impl WireInspect for ObjectDatagram {
                 read_vi64_cursor(cursor, f.prop_len, "datagram.prop_len")?,
             )?;
             cursor
-                .sub_bytes(f.properties, prop_len, |sub| {
-                    let bytes = sub.remaining_bytes(f.properties);
-                    let mut prop_reader = ByteReader::new(bytes);
-                    LocProperty::decode_object_properties_body(&mut prop_reader)
-                })
+                .sub_bytes(
+                    f.properties,
+                    prop_len,
+                    LocProperty::decode_object_properties_body,
+                )
                 .map_err(|e| e.at_field("datagram.properties"))?
         } else {
             Vec::new()

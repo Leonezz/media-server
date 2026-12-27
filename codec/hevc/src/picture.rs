@@ -299,7 +299,7 @@ impl PictureTracker {
             self.dpb = next;
         }
         Ok(Picture {
-            video_signal: sps.vui.video_signal,
+            video_signal: sps.vui.as_ref().and_then(crate::vui::Vui::signal),
             pps_id: first.pps_id,
             decode_start: if ty.is_rasl() {
                 seq.previous_irap
@@ -342,7 +342,7 @@ mod tests {
     use crate::{
         nalu::HevcNaluType::*,
         params::{HevcPps, HevcSps},
-        ptl::HevcSubLayerCountMinus1,
+        ptl::{HevcRbspProfileTierLevel, HevcSubLayer},
         slice::{HevcParameterSets, LongTermPic, ShortTermPic},
     };
 
@@ -358,7 +358,11 @@ mod tests {
         let config = Arc::make_mut(&mut s.sps);
         config.poc_lsb_bits = 4;
         config.max_dec_pic_buffering = 5;
-        config.sps.max_sub_layers_minus1 = HevcSubLayerCountMinus1::try_new(1).unwrap();
+        config.sps.profile_tier_level = HevcRbspProfileTierLevel::try_new(
+            config.sps.profile_tier_level.general,
+            vec![HevcSubLayer::default()],
+        )
+        .unwrap();
         s.nal_type = ty;
         let h = s.independent.as_mut().unwrap();
         h.poc_lsb = lsb;

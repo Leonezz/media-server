@@ -13,6 +13,9 @@ use mp4_formats::{
     header::BoxHeader,
 };
 use wire_codec::WireDecode;
+use yams_diagnostics::{
+    DiagnosticReport, DiagnosticSamples, FailureCount, SampleLevel, frame, reason,
+};
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
@@ -66,6 +69,20 @@ impl Default for Mp4DemuxConfig {
     }
 }
 
+/// Recoverable selection failures, retained when other tracks are playable.
+#[derive(Debug, Clone)]
+pub struct SkippedTracks {
+    pub count: usize,
+    pub first_failure: yams_diagnostics::DiagnosticReport,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Ac3BitrateCorrection {
+    pub track_id: u32,
+    pub declared_bps: u32,
+    pub actual_bps: u32,
+}
+
 /// Summary metadata extracted from an opened MP4 / fMP4 source.
 #[derive(Debug, Clone)]
 pub struct Mp4FileInfo {
@@ -83,7 +100,81 @@ pub struct Mp4FileInfo {
     pub total_video_samples: usize,
     pub total_audio_samples: usize,
     pub has_b_frames: bool,
+    /// First rejected track and total number skipped during selection.
+    pub skipped_tracks: Option<std::sync::Arc<SkippedTracks>>,
+    /// Track id and mandatory grouping type for each track removed by a fragment.
+    pub skipped_essential_groups: Vec<(u32, FourCC)>,
+    /// Last committed change from nominal dac3 bitrate to sync-frame bitrate.
+    pub last_ac3_correction: Option<Ac3BitrateCorrection>,
     declared_duration: bool,
+}
+
+/// The reader owns the counters across initialization periods. Snapshots can
+/// be cloned, rewound, or merged without replaying a consumed warning.
+#[derive(Default)]
+pub(crate) struct DemuxDiagnostics {
+    selection: FailureCount,
+    groups: FailureCount,
+    corrections: FailureCount,
+    pending: DiagnosticSamples,
+}
+
+impl DemuxDiagnostics {
+    pub(crate) fn init(&mut self, info: &Mp4FileInfo) {
+        if let Some(skipped) = &info.skipped_tracks
+            && let Some(count) = self.selection.record()
+        {
+            self.pending.record(
+                SampleLevel::Warning,
+                frame!(
+                    "mp4.select_tracks",
+                    skipped = skipped.count,
+                    has_video = info.video_track_id.is_some(),
+                    has_audio = info.audio_track_id.is_some()
+                ),
+                skipped.first_failure.clone(),
+                count,
+            );
+        }
+        if let Some(correction) = info.last_ac3_correction {
+            self.correction(correction);
+        }
+    }
+
+    fn group(&mut self, track_id: u32, grouping_type: FourCC) {
+        if let Some(count) = self.groups.record() {
+            self.pending.record(
+                SampleLevel::Warning,
+                frame!(
+                    "mp4.select_tracks",
+                    track_id,
+                    grouping_type = grouping_type.to_be_u32()
+                ),
+                DiagnosticReport::from_reason(reason!("mp4.unsupported_essential_group")),
+                count,
+            );
+        }
+    }
+
+    fn correction(&mut self, correction: Ac3BitrateCorrection) {
+        if let Some(count) = self.corrections.record() {
+            self.pending.record(
+                SampleLevel::Warning,
+                frame!(
+                    "mp4.confirm_audio",
+                    track_id = correction.track_id,
+                    declared_bps = correction.declared_bps,
+                    actual_bps = correction.actual_bps
+                ),
+                DiagnosticReport::from_reason(reason!("mp4.ac3_bitrate_corrected")),
+                count,
+            );
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> DiagnosticSamples {
+        std::mem::take(&mut self.pending)
+    }
 }
 
 /// Complete top-level box in a seekable recording. All offsets are absolute.
@@ -111,6 +202,7 @@ pub struct Mp4Demuxer<R> {
     reader: R,
     file_len: u64,
     file_info: Mp4FileInfo,
+    diagnostics: DemuxDiagnostics,
     boxes: Vec<Mp4BoxLocation>,
     init_box: usize,
     config: Mp4DemuxConfig,
@@ -355,6 +447,8 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         tracks.bind_records(&moov, &payload, header_size);
         let startup_frames = locate_initialization(startup_frames, &tracks, init_box);
         let queued = VecDeque::from(startup_frames.clone());
+        let mut diagnostics = DemuxDiagnostics::default();
+        diagnostics.init(&file_info);
 
         Ok(Self {
             reader,
@@ -364,6 +458,7 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             boxes,
             initial_info: file_info.clone(),
             file_info,
+            diagnostics,
             startup_frames,
             queued,
             initial_tracks: tracks.clone(),
@@ -388,6 +483,11 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
     /// Track selection and statistics for the current initialization period.
     pub fn file_info(&self) -> &Mp4FileInfo {
         &self.file_info
+    }
+
+    /// Drain newly committed, rate-limited warnings without changing the file summary.
+    pub fn take_diagnostics(&mut self) -> DiagnosticSamples {
+        self.diagnostics.take()
     }
 
     /// Reset all track and fragment cursors and re-queue initial `Metadata`/`VideoConfig`/`AudioConfig` frames.
@@ -494,6 +594,7 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
                 self.tracks = tracks;
                 self.init_box = index;
                 self.current_fragment = None;
+                self.diagnostics.init(&info);
                 self.file_info = info;
                 return Ok(true);
             }
@@ -502,9 +603,12 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             }
             let bytes = loc.read_payload(&mut self.reader)?;
             let moof = decode_moof(bytes, MAX_FILE_FRAGMENT_SAMPLES)?;
-            let pending = self
-                .tracks
-                .prepare_fragment(&moof, loc.start, &mut self.file_info)?;
+            let pending = self.tracks.prepare_fragment(
+                &moof,
+                loc.start,
+                &mut self.file_info,
+                &mut self.diagnostics,
+            )?;
             self.tracks = pending.tracks;
             if !pending.samples.is_empty() {
                 self.current_fragment = Some(index);
@@ -533,7 +637,11 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             self.tracks
                 .decode_sample(fs, raw, senc_entry.as_ref(), from_fragment)?;
         if self.current_fragment.is_some() {
-            self.tracks.record_sample(&mut self.file_info, fs);
+            self.tracks
+                .record_sample(&mut self.file_info, fs, &mut self.diagnostics);
+        } else if matches!(fs.kind, FragmentTrackKind::Audio) {
+            self.tracks
+                .record_audio_correction(&mut self.file_info, &mut self.diagnostics);
         }
         let (config_source, source) = self.tracks.sources(fs, loc.start);
         let located = |frame, source| Mp4DemuxFrame {

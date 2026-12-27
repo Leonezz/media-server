@@ -1,4 +1,4 @@
-use tokio_util::either::Either;
+use either::Either;
 use wire_codec::{ByteWriter, WireEncode};
 
 use crate::codec::mpeg4_generic::errors::RtpMpeg4Error;

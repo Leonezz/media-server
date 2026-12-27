@@ -48,6 +48,7 @@ impl<R: Read> Read for CountingReader<R> {
 pub struct Fmp4StreamDemuxer<R> {
     reader: CountingReader<R>,
     file_info: Mp4FileInfo,
+    diagnostics: crate::demux::DemuxDiagnostics,
     queued: VecDeque<MediaFrame>,
     tracks: DemuxTracks,
     eof_reached: bool,
@@ -91,10 +92,13 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
         let moov = moov.ok_or(Mp4AdapterError::MissingMoov)?;
         let (tracks, file_info, startup_frames) =
             DemuxTracks::open_stream(&moov, &config, ftyp.map(|f| f.major_brand.to_string()))?;
+        let mut diagnostics = crate::demux::DemuxDiagnostics::default();
+        diagnostics.init(&file_info);
 
         Ok(Self {
             reader,
             file_info,
+            diagnostics,
             queued: VecDeque::from(startup_frames),
             tracks,
             eof_reached: false,
@@ -103,6 +107,11 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
 
     pub fn file_info(&self) -> &Mp4FileInfo {
         &self.file_info
+    }
+
+    /// Drain newly committed warnings without changing the file summary.
+    pub fn take_diagnostics(&mut self) -> yams_diagnostics::DiagnosticSamples {
+        self.diagnostics.take()
     }
 
     pub fn bytes_read(&self) -> u64 {
@@ -134,9 +143,12 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                     bytes,
                     crate::fragment::MAX_FILE_FRAGMENT_SAMPLES,
                 )?;
-                let pending =
-                    self.tracks
-                        .prepare_fragment(&moof, box_start, &mut self.file_info)?;
+                let pending = self.tracks.prepare_fragment(
+                    &moof,
+                    box_start,
+                    &mut self.file_info,
+                    &mut self.diagnostics,
+                )?;
                 if !pending.has_payload() {
                     self.tracks = pending.finish_empty();
                     continue;
@@ -184,6 +196,7 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                     mdat_bytes,
                     &mut frames,
                     &mut self.file_info,
+                    &mut self.diagnostics,
                     None,
                 )?;
                 self.queued = frames.into();

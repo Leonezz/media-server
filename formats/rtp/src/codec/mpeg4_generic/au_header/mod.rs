@@ -108,7 +108,7 @@ impl AuHeaderSection {
 mod tests {
     use super::*;
     use crate::codec::mpeg4_generic::parameters::{mode::Mode, rfc3640::RtpMpeg4Fmtp};
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
     use wire_codec::{ByteWriter, WireDecodeWith, WireEncodeWith};
 
     #[test]

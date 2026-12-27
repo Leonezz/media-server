@@ -100,7 +100,7 @@ rtmp-client = { workspace = true }
 rtp-formats = { workspace = true }
 rtp-session = { workspace = true }
 rtsp-client = { workspace = true }
-rtsp-formats = { workspace = true }
+rtsp-formats = { workspace = true, features = ["framed"] }
 scte35-formats = { workspace = true }
 sframe-formats = { workspace = true, features = ["crypto"] }
 sip-formats = { workspace = true }

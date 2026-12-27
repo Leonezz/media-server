@@ -1,11 +1,13 @@
+/// Shared inbound and outbound limit for ICE-TCP records.
+pub const ICE_TCP_MAX_FRAME_LEN: u16 = 16 * 1024;
+
 pub mod dcep;
-pub mod rfc4571;
 pub mod sctp;
 pub mod sdp_extension;
 
 #[cfg(test)]
 mod sctp_dcep_tests {
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
     use wire_codec::{BitHit, BitPos, TextInspect, TextInspectWith, WireDecode, WireInspect};
 
     use super::{dcep::*, sctp::*, sdp_extension::rfc8841::*};
@@ -13,7 +15,7 @@ mod sctp_dcep_tests {
 
     #[test]
     fn crc32c_matches_rfc9260_vector_and_sctp_inspect() {
-        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(wire_codec::crc::crc32c(&[b"123456789"]), 0xE306_9283);
         let pkt = SctpPacket {
             src_port: 5000,
             dst_port: 5000,

@@ -2,6 +2,7 @@
 use std::time::Instant;
 
 use client_utils::tap::WireTap;
+use either::Either;
 use rtmp_formats::commands::{
     CallCommandRequest, CapsExInfo, ConnectCommandRequest, ConnectCommandRequestObject,
     CreateStreamCommandRequest, DeleteStreamCommand, EnhancedRtmpCapabilities, FourCCInfo,
@@ -10,7 +11,6 @@ use rtmp_formats::commands::{
     consts::{audio_codecs, c2s_command_names, four_cc, s2c_command_names, video_codecs},
     transaction_key,
 };
-use tokio_util::either::Either;
 
 use super::{RtmpClientEngine, RtmpClientEvent, RtmpClientMode, RtmpClientPhase, RtmpStreamEnd};
 use crate::errors::{RtmpClientError, RtmpClientResult, RtmpCommandStage};

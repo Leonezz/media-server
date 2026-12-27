@@ -18,7 +18,7 @@ tokio = { workspace = true, features = ["net", "time", "macros", "rt", "io-util"
 tokio-util = { workspace = true, features = ["codec"] }
 
 client-utils = { workspace = true, default-features = false, features = ["dtls"] }
-stun-formats = { workspace = true }
+stun-formats = { workspace = true, features = ["framed"] }
 stun-proto = { workspace = true }
 utils = { workspace = true }
 

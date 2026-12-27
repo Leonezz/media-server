@@ -151,7 +151,7 @@ impl Image {
             crop,
             bit_depth,
             chroma_format,
-            video_signal: sps.vui.video_signal,
+            video_signal: sps.vui.as_ref().and_then(crate::vui::Vui::signal),
             planes: [
                 vec![0; pixels],
                 vec![0; chroma_pixels],

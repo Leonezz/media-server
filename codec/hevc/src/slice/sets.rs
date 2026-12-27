@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{RbspBitReader, WireDecode, WireEncode};
 
 use crate::{
@@ -201,6 +201,11 @@ impl HevcParameterSets {
         }
     }
 
+    /// VUI for the specified sequence in this parameter set snapshot, if signaled.
+    pub fn vui(&self, id: HevcSpsId) -> Option<&crate::vui::Vui> {
+        self.sequence(id)?.vui.as_ref()
+    }
+
     pub(crate) fn sequences(&self) -> impl Iterator<Item = &SliceSps> {
         self.sps
             .iter()
@@ -291,12 +296,12 @@ impl HevcParameterSets {
             return Ok(None);
         };
         let s = active.sequence;
-        record.profile_tier_level = s.profile_tier_level;
+        record.profile_tier_level = s.profile_tier_level.general;
         record.chroma_format = s.chroma_format_idc;
         record.bit_depth_luma = s.bit_depth_luma;
         record.bit_depth_chroma = s.bit_depth_chroma;
         record.num_temporal_layers =
-            HevcTemporalLayerCount::from_3bits(s.max_sub_layers_minus1.get() + 1);
+            HevcTemporalLayerCount::from_3bits(s.max_sub_layers_minus1().get() + 1);
         record.temporal_id_nested = s.temporal_id_nesting_flag;
         record.validate_layout()?;
         Ok(Some(record))

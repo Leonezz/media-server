@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     BitEncode, BitRead, BitWrite, InspectReport, MsbBitWriter, WireDecode, WireInspectWith,
     ebsp::invalid_escape, inspect::OwnedRbspBitReader,

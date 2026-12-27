@@ -5,6 +5,7 @@ use std::time::Duration;
 use client_utils::{
     errors::ClientUtilsError,
     sink::{ClientControl, FrameSink, SequencedMediaFrame},
+    tap::{TapEvent, TapHandshakeEvent, WireTap},
 };
 use codec_common::video::VideoCodecCommon;
 use media_core::MediaFrame;
@@ -15,6 +16,24 @@ use tokio::{
 use webrtc_client::client::WebRtcClient;
 
 use super::environment::{Player, Publisher, TestWebRtcEnv};
+
+// A registered publication precedes ICE and DTLS. In the idle case there is
+// no media frame that could otherwise tell the test both peers are ready.
+struct HandshakeReady(Option<oneshot::Sender<()>>);
+
+impl WireTap for HandshakeReady {
+    const ENABLED: bool = true;
+
+    fn on_event(&mut self, _: std::time::Instant, event: TapEvent) {
+        if matches!(
+            event,
+            TapEvent::Handshake(TapHandshakeEvent::DtlsEstablished { .. })
+        ) && let Some(ready) = self.0.take()
+        {
+            let _ = ready.send(());
+        }
+    }
+}
 
 struct Delivery {
     seq: u64,
@@ -132,8 +151,10 @@ pub(super) async fn stop_during_delivery() {
 
     let (empty_tx, empty_rx) = mpsc::channel(1);
     let whip_url = env.whip_url("live", "empty_webrtc");
+    let (whip_ready, whip_established) = oneshot::channel();
     let whip_task = tokio::spawn(async move {
         WebRtcClient::default()
+            .with_tap(HandshakeReady(Some(whip_ready)))
             .push_with_spec(
                 &whip_url,
                 WhipPublishSpec {
@@ -151,12 +172,19 @@ pub(super) async fn stop_during_delivery() {
     let (whep_tx, _whep_rx) = mpsc::channel(4);
     let (whep_ctrl_tx, whep_ctrl_rx) = mpsc::channel(1);
     let whep_url = env.whep_url("live", "empty_webrtc");
+    let (whep_ready, whep_established) = oneshot::channel();
     let whep_task = tokio::spawn(async move {
         WebRtcClient::default()
+            .with_tap(HandshakeReady(Some(whep_ready)))
             .pull(&whep_url, whep_tx, Some(whep_ctrl_rx))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    timeout(Duration::from_secs(15), async {
+        tokio::try_join!(whip_established, whep_established)
+    })
+    .await
+    .expect("idle WHIP/WHEP did not establish DTLS")
+    .expect("idle session exited before establishing DTLS");
     whep_ctrl_tx.send(ClientControl::Stop).await.unwrap();
     let idle_whep = timeout(Duration::from_secs(4), whep_task)
         .await

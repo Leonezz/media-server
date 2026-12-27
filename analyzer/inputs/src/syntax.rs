@@ -88,6 +88,7 @@ pub mod targets {
     pub const MPEG_PS_RECORD: InspectTarget = InspectTarget::named("MpegPsRecord");
     pub const SIP_MESSAGE: InspectTarget = InspectTarget::named("SipMessage");
     pub const GB28181_SDP: InspectTarget = InspectTarget::named("Gb28181Sdp");
+    pub const MSF_CATALOG: InspectTarget = InspectTarget::named("MsfCatalog");
     pub const MANSCDP_XML: InspectTarget = InspectTarget::named("ManscdpXml");
     pub const RTP_TELEPHONE_EVENT: InspectTarget = InspectTarget::named("RtpTelephoneEvent");
     pub const ONVIF_SOAP: InspectTarget = InspectTarget::named("OnvifSoap");
@@ -199,6 +200,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::MPEG_PS_RECORD
         | crate::targets::SIP_MESSAGE
         | crate::targets::GB28181_SDP
+        | crate::targets::MSF_CATALOG
         | crate::targets::MANSCDP_XML
         | crate::targets::ONVIF_SOAP
         | InspectTarget::RawBytes => SyntaxScope::Container,
@@ -214,6 +216,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::TRICKLE_ICE_SDPFRAG
         | crate::targets::SIP_MESSAGE
         | crate::targets::GB28181_SDP
+        | crate::targets::MSF_CATALOG
         | crate::targets::MANSCDP_XML
         | crate::targets::ONVIF_SOAP
         | crate::targets::HLS_PLAYLIST
@@ -257,6 +260,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::TRICKLE_ICE_SDPFRAG
         | crate::targets::SIP_MESSAGE
         | crate::targets::GB28181_SDP
+        | crate::targets::MSF_CATALOG
         | crate::targets::MANSCDP_XML
         | crate::targets::ONVIF_SOAP
         | crate::targets::HLS_PLAYLIST
@@ -298,6 +302,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         crate::targets::MPEG_PS_RECORD => "MPEG-PS",
         crate::targets::SIP_MESSAGE => "SIP",
         crate::targets::GB28181_SDP => "GB-SDP",
+        crate::targets::MSF_CATALOG => "MSF",
         crate::targets::MANSCDP_XML => "MANSCDP",
         crate::targets::RTP_TELEPHONE_EVENT => "DTMF",
         crate::targets::ONVIF_SOAP => "ONVIF",

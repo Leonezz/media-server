@@ -1,5 +1,5 @@
+use bytes::{Buf, Bytes};
 use serde::{Deserialize, Serialize};
-use tokio_util::bytes::{Buf, Bytes};
 pub use wire_codec::QUIC_VARINT_MAX;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, FieldSpec, StructSchema, WireDecode, WireEncode, WireFrame,

@@ -138,6 +138,8 @@ rfcs! {
     (RFC6750, 6750, "2012-10", "The OAuth 2.0 Authorization Framework: Bearer Token Usage"),
     (RFC6838, 6838, "2013-01", "Media Type Specifications and Registration Procedures"),
     (RFC7042, 7042, "2013-10", "IANA Considerations and IETF Protocol and Documentation Usage for IEEE 802 Parameters"),
+    (RFC7064, 7064, "2013-11", "URI Scheme for the Session Traversal Utilities for NAT (STUN) Protocol"),
+    (RFC7065, 7065, "2013-11", "Traversal Using Relays around NAT (TURN) Uniform Resource Identifiers"),
     (RFC7212, 7212, "2014-06", "MPLS Generic Associated Channel (G-ACh) Advertisement Protocol"),
     (RFC7272, 7272, "2014-06", "Inter-Destination Media Synchronization (IDMS) Using the RTP Control Protocol (RTCP)"),
     (RFC7307, 7307, "2014-07", "LDP Extensions for Multi-Topology"),

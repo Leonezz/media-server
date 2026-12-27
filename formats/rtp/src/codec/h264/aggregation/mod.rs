@@ -1,7 +1,7 @@
+use bytes::Buf;
 use codec_h264::{nalu::NalUnit, nalu_header::NaluHeader};
 use mtap::{Mtap16Format, Mtap24Format};
 use stap::{StapAFormat, StapBFormat};
-use tokio_util::bytes::Buf;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, FieldSpec, ScopeSpec, StructSchema, WireCodecError,
     WireDecodeWith, WireEncode, WireInspect, WireInspectWith, WireSchema,

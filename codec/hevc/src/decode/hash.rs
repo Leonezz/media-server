@@ -4,7 +4,9 @@
 use md5::{Digest, Md5};
 
 use super::{DecodeError, Image, Result};
-use crate::picture_hash::{Components, PictureHash};
+use crate::picture_hash::{
+    ComponentChecksum, ComponentCrc, ComponentDigest, Components, PictureHash,
+};
 
 impl Image {
     /// One result per component, in coded order. Compare the original samples
@@ -18,7 +20,7 @@ impl Image {
             PictureHash::Md5(hashes) => self.compare(hashes, |component| {
                 let mut digest = Md5::new();
                 self.plane_bytes(component, cancelled, |_, _, bytes| digest.update(bytes))?;
-                Ok(digest.finalize().into())
+                Ok(ComponentDigest(digest.finalize().into()))
             }),
             PictureHash::Crc(hashes) => self.compare(hashes, |component| {
                 let mut crc = 0xffff;
@@ -27,7 +29,7 @@ impl Image {
                         crc = crc_byte(crc, byte);
                     }
                 })?;
-                Ok(crc_byte(crc_byte(crc, 0), 0))
+                Ok(ComponentCrc(crc_byte(crc_byte(crc, 0), 0)))
             }),
             PictureHash::Checksum(hashes) => self.compare(hashes, |component| {
                 let mut sum = 0u32;
@@ -41,7 +43,7 @@ impl Image {
                         }
                     }
                 })?;
-                Ok(sum)
+                Ok(ComponentChecksum(sum))
             }),
         }
     }
@@ -169,11 +171,11 @@ mod tests {
         // bit-at-a-time CRC and the per-coordinate Annex D xor mask.
         let image = samples();
         for expected in [
-            PictureHash::Md5(Monochrome(
+            PictureHash::Md5(Monochrome(ComponentDigest(
                 0xb9338d63c526be0932fa7599e3ecc199u128.to_be_bytes(),
-            )),
-            PictureHash::Crc(Monochrome(49371)),
-            PictureHash::Checksum(Monochrome(0x03bd_f166)),
+            ))),
+            PictureHash::Crc(Monochrome(ComponentCrc(49371))),
+            PictureHash::Checksum(Monochrome(ComponentChecksum(0x03bd_f166))),
         ] {
             assert_eq!(
                 image.verify_picture_hash(&expected, &mut || false).unwrap(),
@@ -182,7 +184,7 @@ mod tests {
         }
         let mut image = image;
         image.planes[0][0] ^= 1;
-        let crc = PictureHash::Crc(Monochrome(49371));
+        let crc = PictureHash::Crc(Monochrome(ComponentCrc(49371)));
         assert_eq!(
             image.verify_picture_hash(&crc, &mut || false).unwrap(),
             Monochrome(false)
@@ -192,7 +194,7 @@ mod tests {
     #[test]
     fn cancellation_and_wrong_geometry_are_not_mismatches() {
         let mut image = samples();
-        let expected = PictureHash::Crc(Monochrome(49371));
+        let expected = PictureHash::Crc(Monochrome(ComponentCrc(49371)));
         let mut rows = 0;
         assert!(matches!(
             image.verify_picture_hash(&expected, &mut || {
@@ -202,7 +204,7 @@ mod tests {
             Err(DecodeError::Cancelled)
         ));
         assert_eq!(rows, 3);
-        let wrong = PictureHash::Crc(Components::Colour([49371, 0, 0]));
+        let wrong = PictureHash::Crc(Components::Colour([49371, 0, 0].map(ComponentCrc)));
         assert!(matches!(
             image.verify_picture_hash(&wrong, &mut || panic!("no samples needed")),
             Err(DecodeError::HashComponents {

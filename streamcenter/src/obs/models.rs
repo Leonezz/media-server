@@ -232,7 +232,7 @@ impl VideoConfigSnapshot {
                 let vps_present = Some(hevc_cfg.has_vps());
                 let pps_present = hevc_cfg.has_pps();
                 if let Some(sps) = &hevc_cfg.sps {
-                    let ptl = &sps.profile_tier_level;
+                    let ptl = &sps.profile_tier_level.general;
                     Self {
                         codec: "HEVC".to_owned(),
                         profile_idc: ptl.general_profile_idc.as_u8(),

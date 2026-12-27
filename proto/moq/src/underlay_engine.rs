@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use bytes::{Buf, Bytes, BytesMut};
 use moq_formats::{
     errors::{MoqFormatError, MoqFormatResult},
     primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23, MoqtVersion},
@@ -11,7 +12,6 @@ use moq_formats::{
 };
 use quinn_proto::{Dir, StreamId};
 use serde::{Deserialize, Serialize};
-use tokio_util::bytes::{Buf, Bytes, BytesMut};
 use utils::net::BrowserOrigins;
 use wire_codec::{ByteReader, ByteWriter};
 

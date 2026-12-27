@@ -8,10 +8,12 @@ pub mod bit_writer;
 pub mod byte_reader;
 pub mod byte_writer;
 pub mod cicp;
+pub mod crc;
 pub mod ebsp;
 pub mod errors;
 pub mod inspect;
 pub mod nalu;
+pub mod rfc4571;
 pub mod traits;
 #[cfg(feature = "xml")]
 pub mod xml;

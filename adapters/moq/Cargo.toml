@@ -13,8 +13,7 @@ crate-type = ["lib"]
 yams-diagnostics = { workspace = true, features = ["macros"] }
 base64 = { workspace = true }
 thiserror = { workspace = true }
-tokio-util = { workspace = true, features = ["codec"] }
-tracing = { workspace = true }
+bytes = { workspace = true }
 
 codec-aac = { workspace = true }
 codec-common = { workspace = true }
