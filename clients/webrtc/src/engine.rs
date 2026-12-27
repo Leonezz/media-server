@@ -74,6 +74,10 @@ pub enum WebRtcClientEvent {
         rid: Option<String>,
     },
     /// Session closed with static diagnostic reason.
+    AppDataDropped {
+        dropped: u64,
+        limit: usize,
+    },
     Closed(CloseReason),
 }
 
@@ -85,6 +89,7 @@ impl std::fmt::Debug for WebRtcClientEvent {
             Self::MediaFrame(_) => "MediaFrame(..)",
             Self::DataMessage(_) => "DataMessage(..)",
             Self::KeyframeRequested { .. } => "KeyframeRequested(..)",
+            Self::AppDataDropped { .. } => "AppDataDropped",
             Self::Closed(_) => "Closed(..)",
         })
     }
@@ -605,6 +610,10 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     );
                 }
                 self.events.push_back(WebRtcClientEvent::MediaEstablished);
+            }
+            TransportEvent::AppDataDropped { dropped, limit } => {
+                self.events
+                    .push_back(WebRtcClientEvent::AppDataDropped { dropped, limit });
             }
             TransportEvent::Closed(reason) => {
                 self.events.push_back(WebRtcClientEvent::Closed(reason))

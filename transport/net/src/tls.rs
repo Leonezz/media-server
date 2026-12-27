@@ -11,6 +11,7 @@ use std::{
     time::Instant,
 };
 
+use bytes::{Buf as _, Bytes, BytesMut};
 use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, Error as RustlsError, ProtocolVersion,
     RootCertStore, SignatureScheme,
@@ -19,12 +20,11 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_util::bytes::{Buf as _, Bytes, BytesMut};
 
 use yams_diagnostics::{ResultExt, frame, reason};
 
 use crate::{
-    errors::{ClientUtilsError, ClientUtilsResult},
+    errors::{NetworkError, NetworkResult},
     tap::{TapEvent, TapHandshakeEvent, WireTap},
 };
 
@@ -59,15 +59,15 @@ static DEFAULT_ROOT_STORE: std::sync::OnceLock<Arc<RootCertStore>> = std::sync::
 
 /// Load and cache the operating system's native TLS root certificates.
 ///
-/// Fails closed with [`ClientUtilsError::EmptySystemRootStore`] (without poisoning the
+/// Fails closed with [`NetworkError::EmptySystemRootStore`] (without poisoning the
 /// cache on transient failures) when zero valid trust anchors can be loaded.
-pub fn try_system_root_store() -> ClientUtilsResult<Arc<RootCertStore>> {
+pub fn try_system_root_store() -> NetworkResult<Arc<RootCertStore>> {
     if let Some(roots) = DEFAULT_ROOT_STORE.get() {
         return Ok(roots.clone());
     }
     let loaded = rustls_native_certs::load_native_certs();
     let roots = collect_root_store(loaded.certs, loaded.errors.len()).map_err(
-        |(load_errors, rejected)| ClientUtilsError::EmptySystemRootStore {
+        |(load_errors, rejected)| NetworkError::EmptySystemRootStore {
             load_errors,
             rejected,
         },
@@ -125,7 +125,7 @@ impl ClientTlsConfig {
     }
 
     #[allow(deprecated)]
-    pub fn build_rustls_config(&self) -> ClientUtilsResult<Arc<ClientConfig>> {
+    pub fn build_rustls_config(&self) -> NetworkResult<Arc<ClientConfig>> {
         let provider = Arc::new(ring_provider::default_provider());
         let builder = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -211,9 +211,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsClientStream<S> {
         host: &str,
         rustls_cfg: Arc<ClientConfig>,
         tap: &mut T,
-    ) -> ClientUtilsResult<Self> {
-        let server_name = ServerName::try_from(host.to_owned()).at(ClientUtilsError::ServerName)?;
-        let conn = ClientConnection::new(rustls_cfg, server_name).at(ClientUtilsError::TlsInit)?;
+    ) -> NetworkResult<Self> {
+        let server_name = ServerName::try_from(host.to_owned()).at(NetworkError::ServerName)?;
+        let conn = ClientConnection::new(rustls_cfg, server_name).at(NetworkError::TlsInit)?;
 
         let mut stream = Self {
             io,
@@ -266,10 +266,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RustlsClientStream<S> {
         self.conn.alpn_protocol()
     }
 
-    async fn complete_handshake(&mut self) -> ClientUtilsResult<()> {
+    async fn complete_handshake(&mut self) -> NetworkResult<()> {
         std::future::poll_fn(|cx| self.poll_handshake(cx))
             .await
-            .ctx(ClientUtilsError::TlsHandshake, |err| {
+            .ctx(NetworkError::TlsHandshake, |err| {
                 frame!("tls.handshake").with_reason(match err.kind() {
                     io::ErrorKind::UnexpectedEof => reason!("tls.eof"),
                     io::ErrorKind::InvalidData => reason!("tls.invalid_data"),
@@ -557,7 +557,7 @@ mod tests {
 
             assert_eq!(result.is_ok(), should_succeed, "tls_cfg={tls_cfg:?}");
             if !should_succeed {
-                assert!(matches!(result, Err(ClientUtilsError::TlsHandshake(_))));
+                assert!(matches!(result, Err(NetworkError::TlsHandshake(_))));
             }
         }
     }
@@ -570,7 +570,7 @@ mod tests {
         let bad_der = vec![CertificateDer::from(vec![0xde, 0xad, 0xbe, 0xef])];
         assert_eq!(collect_root_store(bad_der, 2).unwrap_err(), (2, 1));
 
-        let err = ClientUtilsError::EmptySystemRootStore {
+        let err = NetworkError::EmptySystemRootStore {
             load_errors: 2,
             rejected: 1,
         };

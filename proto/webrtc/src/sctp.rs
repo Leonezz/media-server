@@ -6,11 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::{Bytes, BytesMut};
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use sha2::Sha256;
 use thiserror::Error;
-use tokio_util::bytes::{Bytes, BytesMut};
 use webrtc_formats::{
     dcep::{
         DataChannelOpen, DcepChannelType, DcepError, DcepMessage, PPID_DCEP, PPID_WEBRTC_BINARY,

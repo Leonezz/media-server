@@ -13,7 +13,7 @@ use yams_diagnostics::{
     Diagnostic, FailureCount, ResultExt, frame, log_failure, reason, with_context,
 };
 
-use crate::{
+use webrtc_proto::{
     ice::ResolvedIceServer,
     types::{IceMode, IceServerConfig},
 };
@@ -151,7 +151,7 @@ async fn resolve_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
+    use webrtc_proto::{
         ice::{IceAgent, IceAgentConfig},
         transport::TransportId,
     };

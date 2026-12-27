@@ -80,8 +80,8 @@ use tokio::{
 use tokio_util::bytes::{Bytes, BytesMut};
 use tokio_util::sync::CancellationToken;
 use turn_client::{
-    engine::{TurnClientConfig, TurnControlTransport},
-    errors::TurnClientError,
+    config::{TurnClientConfig, TurnControlTransport},
+    errors::{TurnClientError, TurnFailure},
     session::TurnClientSession,
 };
 use turn_server::server::TurnServer;
@@ -1180,8 +1180,7 @@ async fn stuns_turns_tls_dtls_and_rfc6062_relay_semantics() {
 
     let mut tcp_cfg = TurnClientConfig::new(turn_tcp_addr, "alice", "secret");
     tcp_cfg.control_transport = TurnControlTransport::Tls;
-    tcp_cfg.reliable_transport = true;
-    tcp_cfg.requested_transport = TCP::PROTOCOL;
+    tcp_cfg.parameters.requested_transport = TCP::PROTOCOL;
     tcp_cfg.server_name = Some("localhost".into());
     tcp_cfg.tls = pki.client_tls();
     let (handle, mut attempts_rx, session) =
@@ -1200,7 +1199,10 @@ async fn stuns_turns_tls_dtls_and_rfc6062_relay_semantics() {
         .err()
         .expect("expected 403");
     assert!(
-        matches!(err, TurnClientError::Rejected { status: 403, .. }),
+        matches!(
+            err,
+            TurnClientError::Protocol(TurnFailure::Rejected { status: 403, .. })
+        ),
         "unexpected error: {err:?}"
     );
 
@@ -1226,7 +1228,10 @@ async fn stuns_turns_tls_dtls_and_rfc6062_relay_semantics() {
         .err()
         .expect("expected 446");
     assert!(
-        matches!(dup_err, TurnClientError::Rejected { status: 446, .. }),
+        matches!(
+            dup_err,
+            TurnClientError::Protocol(TurnFailure::Rejected { status: 446, .. })
+        ),
         "unexpected duplicate error: {dup_err:?}"
     );
     drop(outbound);

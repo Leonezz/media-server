@@ -138,7 +138,7 @@ stateDiagram-v2
 | --- | --- |
 | [RTMP 发布](../../servers/rtmp/src/session/binding.rs) 与 [会话](../../servers/rtmp/src/session.rs) | 等待容量时暂停继续积累媒体，仍响应取消、超时和写入。按帧数、字节和写水位限制每轮工作，正常结束限时刷新 |
 | [RTSP](../../servers/rtsp/src/session.rs) | TCP 交织媒体与控制共用连接，受控读取并限制暂存。UDP 无法反压发送者，超限按媒体策略处理。保留 RTP/RTCP 与逐轨语义 |
-| [WHIP / WHEP](../../servers/webrtc/src/session.rs) | 初始 Opus 配置和后续帧都必须处理投递结果。实时入口保护配置和恢复点。移除重复追帧，保留 [WebRTC 写队列](../../proto/webrtc/src/transport/outbound.rs) 的控制容量和截止时间 |
+| [WHIP / WHEP](../../servers/webrtc/src/session.rs) | 初始 Opus 配置和后续帧都必须处理投递结果。实时入口保护配置和恢复点。移除重复追帧，保留 [WebRTC 写队列](../../transport/webrtc/src/outbound.rs) 的控制容量和截止时间 |
 | [MoQ 发布](../../servers/moq/src/session/ingest.rs) 与 [播放](../../servers/moq/src/session/egress.rs) | 等待媒体容量不能停掉 QUIC 驱动，发布关闭结束对应绑定。保留 Track、Group、别名、FETCH、FIN 与 Reset。会话路由区分过载和关闭 |
 | [HTTP-FLV](../../servers/http/src/sessions/httpflv/session.rs) | 继续由 Body 按需轮询并拥有订阅。限制每轮工作。首个有效媒体和最老未刷新数据的期限都应唤醒[封装输出](../../servers/http/src/sessions/httpflv/engine.rs)。封装错误通过 Body 报告，正常 EOF 刷新尾部 |
 

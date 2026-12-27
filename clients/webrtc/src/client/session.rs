@@ -28,8 +28,8 @@ use webrtc_proto::{
         negotiate_whep_server_offer_as_client,
     },
     peer::CloseReason,
-    transport::WriteError,
 };
+use webrtc_transport::WriteError;
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use super::{
@@ -272,7 +272,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             self.configure_ice_servers(&mut ice, options_servers, ice_servers)
                 .await;
             let tunnels = if !ice.ice_servers().is_empty() {
-                let pool = webrtc_proto::transport::IceTunnelPool::connect(
+                let pool = webrtc_transport::IceTunnelPool::connect(
                     ice.ice_servers(),
                     &self.config.http.tls,
                 )
@@ -282,7 +282,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 }
                 pool
             } else {
-                webrtc_proto::transport::IceTunnelPool::empty()
+                webrtc_transport::IceTunnelPool::empty()
             };
             Ok((
                 WebRtcClientEngine::new(
@@ -440,6 +440,14 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                                     "dropped inbound DataChannel message"
                                 );
                             }
+                        }
+                        WebRtcClientEvent::AppDataDropped { dropped, limit } => {
+                            tracing::warn!(
+                                operation = "webrtc.dtls.app_data",
+                                dropped,
+                                limit,
+                                "dropping DTLS app_data because pending queue is full"
+                            );
                         }
                         WebRtcClientEvent::Closed(reason) => {
                             return Ok(DriveEnd::EngineClosed(Some(reason)));

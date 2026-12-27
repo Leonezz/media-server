@@ -190,7 +190,9 @@ async fn teardown_skipped_when_outbound_pending_or_transport_error() {
         RtspClientError::ReadIdleTimeout(Duration::from_secs(1)),
         RtspClientError::UnexpectedEof("eof"),
         RtspClientError::Io(std::io::ErrorKind::BrokenPipe.into()),
-        RtspClientError::ClientUtils(ClientUtilsError::DialTimeout(DialStage::Protocol)),
+        RtspClientError::ClientUtils(ClientUtilsError::Network(
+            client_utils::errors::NetworkError::DialTimeout(DialStage::Protocol),
+        )),
         RtspClientError::ClientUtils(ClientUtilsError::Cancelled),
     ] {
         session.tcp_unclean = false;
@@ -360,7 +362,9 @@ async fn pull_enforces_setup_deadline_before_play_starts() {
         .expect("stalled RTSP pull setup must time out");
     assert!(matches!(
         err,
-        RtspClientError::ClientUtils(ClientUtilsError::DialTimeout(DialStage::Protocol))
+        RtspClientError::ClientUtils(ClientUtilsError::Network(
+            client_utils::errors::NetworkError::DialTimeout(DialStage::Protocol)
+        ))
     ));
     assert_eq!(start.elapsed(), Duration::from_millis(800));
 }

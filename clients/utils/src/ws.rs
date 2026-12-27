@@ -279,7 +279,12 @@ impl WsClientConnection {
         let port = url.port().unwrap_or(if secure { 443 } else { 80 });
         let dialer = Dialer::new(http_cfg.connect_timeout, tls);
         let connected = session
-            .setup(control_rx, dialer.connect(host, port, tap))
+            .setup(control_rx, async {
+                dialer
+                    .connect(host, port, tap)
+                    .await
+                    .map_err(ClientUtilsError::Network)
+            })
             .await?;
         let mut stream = connected.stream;
 

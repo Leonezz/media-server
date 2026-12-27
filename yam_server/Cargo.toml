@@ -27,7 +27,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
 
-client-utils = { workspace = true, default-features = false }
+yams-net = { workspace = true }
 observability = { workspace = true }
 gb28181-server = { workspace = true }
 rtmp-server = { workspace = true }

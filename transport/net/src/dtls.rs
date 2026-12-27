@@ -3,6 +3,7 @@
 
 use std::{sync::Arc, time::Instant};
 
+use bytes::Bytes;
 use dimpl::{Config, Dtls, DtlsCertificate, Output, crypto::rust_crypto};
 use p256::{
     ecdsa::{Signature, SigningKey as P256SigningKey, signature::Signer as _},
@@ -18,11 +19,10 @@ use rustls::{
     crypto::ring as ring_provider,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use tokio_util::bytes::Bytes;
 use yams_diagnostics::{ResultExt, frame, reason};
 
 use crate::{
-    errors::{ClientUtilsError, ClientUtilsResult},
+    errors::{NetworkError, NetworkResult},
     tap::{TapEvent, TapHandshakeEvent, WireTap},
     tls::{ClientTlsConfig, TlsCertVerification, try_system_root_store},
 };
@@ -58,7 +58,7 @@ impl RcgenSigningKey for EphemeralP256 {
     }
 }
 
-fn generate_ephemeral_client_cert() -> ClientUtilsResult<DtlsCertificate> {
+fn generate_ephemeral_client_cert() -> NetworkResult<DtlsCertificate> {
     let mut raw_sk = [0u8; 32];
     let sk = loop {
         rand::rng().fill_bytes(&mut raw_sk);
@@ -67,22 +67,20 @@ fn generate_ephemeral_client_cert() -> ClientUtilsResult<DtlsCertificate> {
         }
     };
     let pub_sec1 = sk.verifying_key().to_sec1_point(false).as_bytes().to_vec();
-    let pkcs8_der = sk.to_pkcs8_der().ctx(ClientUtilsError::TlsInit, |_| {
+    let pkcs8_der = sk.to_pkcs8_der().ctx(NetworkError::TlsInit, |_| {
         frame!("dtls.client.key_encode").with_reason(reason!("dtls.key_encode"))
     })?;
     let key = EphemeralP256 { sk, pub_sec1 };
     let mut params = CertificateParams::new(Vec::<String>::new())
-        .ctx(ClientUtilsError::TlsInit, |_| {
+        .ctx(NetworkError::TlsInit, |_| {
             frame!("dtls.client.cert_params").with_reason(reason!("dtls.cert_params"))
         })?;
     params.serial_number = Some(rcgen::SerialNumber::from_slice(&[
         1, 3, 5, 7, 9, 11, 13, 15,
     ]));
-    let cert = params
-        .self_signed(&key)
-        .ctx(ClientUtilsError::TlsInit, |_| {
-            frame!("dtls.client.cert_sign").with_reason(reason!("dtls.cert_sign"))
-        })?;
+    let cert = params.self_signed(&key).ctx(NetworkError::TlsInit, |_| {
+        frame!("dtls.client.cert_sign").with_reason(reason!("dtls.cert_sign"))
+    })?;
     Ok(DtlsCertificate {
         certificate: cert.der().to_vec(),
         private_key: pkcs8_der.as_bytes().to_vec(),
@@ -106,8 +104,8 @@ pub struct ClientDtlsEndpoint {
 
 impl ClientDtlsEndpoint {
     #[allow(deprecated)]
-    pub fn new(host: &str, tls_cfg: &ClientTlsConfig, now: Instant) -> ClientUtilsResult<Self> {
-        let server_name = ServerName::try_from(host.to_owned()).at(ClientUtilsError::ServerName)?;
+    pub fn new(host: &str, tls_cfg: &ClientTlsConfig, now: Instant) -> NetworkResult<Self> {
+        let server_name = ServerName::try_from(host.to_owned()).at(NetworkError::ServerName)?;
         let verifier: Option<Arc<dyn ServerCertVerifier>> = match &tls_cfg.verification {
             TlsCertVerification::InsecureSkipVerify => None,
             TlsCertVerification::SystemRoots => {
@@ -116,7 +114,7 @@ impl ClientDtlsEndpoint {
                 Some(
                     WebPkiServerVerifier::builder_with_provider(roots, provider)
                         .build()
-                        .ctx(ClientUtilsError::TlsInit, |_| {
+                        .ctx(NetworkError::TlsInit, |_| {
                             frame!("dtls.client.verifier").with_reason(reason!("dtls.verifier"))
                         })?,
                 )
@@ -126,7 +124,7 @@ impl ClientDtlsEndpoint {
                 Some(
                     WebPkiServerVerifier::builder_with_provider(roots.clone(), provider)
                         .build()
-                        .ctx(ClientUtilsError::TlsInit, |_| {
+                        .ctx(NetworkError::TlsInit, |_| {
                             frame!("dtls.client.verifier").with_reason(reason!("dtls.verifier"))
                         })?,
                 )
@@ -137,7 +135,7 @@ impl ClientDtlsEndpoint {
             Config::builder()
                 .with_crypto_provider(rust_crypto::default_provider())
                 .build()
-                .ctx(ClientUtilsError::TlsInit, |_| {
+                .ctx(NetworkError::TlsInit, |_| {
                     frame!("dtls.client.configure").with_reason(reason!("dtls.config"))
                 })?,
         );
@@ -178,15 +176,15 @@ impl ClientDtlsEndpoint {
         now: Instant,
         packet: &[u8],
         tap: &mut T,
-    ) -> ClientUtilsResult<ClientDtlsOutput> {
+    ) -> NetworkResult<ClientDtlsOutput> {
         self.dtls
             .handle_timeout(now)
-            .ctx(ClientUtilsError::TlsHandshake, |_| {
+            .ctx(NetworkError::TlsHandshake, |_| {
                 frame!("dtls.client.advance").with_reason(reason!("dtls.timer"))
             })?;
         self.dtls
             .handle_packet(packet)
-            .ctx(ClientUtilsError::TlsHandshake, |_| {
+            .ctx(NetworkError::TlsHandshake, |_| {
                 frame!("dtls.client.receive", bytes = packet.len())
                     .with_reason(reason!("dtls.packet"))
             })?;
@@ -197,10 +195,10 @@ impl ClientDtlsEndpoint {
         &mut self,
         now: Instant,
         tap: &mut T,
-    ) -> ClientUtilsResult<ClientDtlsOutput> {
+    ) -> NetworkResult<ClientDtlsOutput> {
         self.dtls
             .handle_timeout(now)
-            .ctx(ClientUtilsError::TlsHandshake, |_| {
+            .ctx(NetworkError::TlsHandshake, |_| {
                 frame!("dtls.client.advance").with_reason(reason!("dtls.timer"))
             })?;
         self.drain_output(now, tap)
@@ -211,7 +209,7 @@ impl ClientDtlsEndpoint {
         now: Instant,
         data: &[u8],
         tap: &mut T,
-    ) -> ClientUtilsResult<Vec<Vec<u8>>> {
+    ) -> NetworkResult<Vec<Vec<u8>>> {
         if !self.is_connected() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
@@ -221,7 +219,7 @@ impl ClientDtlsEndpoint {
         }
         self.dtls
             .send_application_data(data)
-            .ctx(ClientUtilsError::TlsHandshake, |_| {
+            .ctx(NetworkError::TlsHandshake, |_| {
                 frame!("dtls.client.write", bytes = data.len()).with_reason(reason!("dtls.write"))
             })?;
         Ok(self.drain_output(now, tap)?.packets_to_send)
@@ -231,8 +229,8 @@ impl ClientDtlsEndpoint {
         &mut self,
         now: Instant,
         tap: &mut T,
-    ) -> ClientUtilsResult<Vec<Vec<u8>>> {
-        self.dtls.close().ctx(ClientUtilsError::TlsHandshake, |_| {
+    ) -> NetworkResult<Vec<Vec<u8>>> {
+        self.dtls.close().ctx(NetworkError::TlsHandshake, |_| {
             frame!("dtls.client.close").with_reason(reason!("dtls.write"))
         })?;
         self.closed = true;
@@ -247,7 +245,7 @@ impl ClientDtlsEndpoint {
     /// intermediates slice to `ServerCertVerifier::verify_server_cert`, meaning DTLS
     /// peers must use certificates issued directly by a configured trust anchor until
     /// `dimpl` exposes the full peer certificate chain.
-    fn verify_peer_cert(&mut self, der: &[u8]) -> ClientUtilsResult<()> {
+    fn verify_peer_cert(&mut self, der: &[u8]) -> NetworkResult<()> {
         if let Some(verifier) = &self.verifier {
             verifier
                 .verify_server_cert(
@@ -257,7 +255,7 @@ impl ClientDtlsEndpoint {
                     &[],
                     UnixTime::now(),
                 )
-                .ctx(ClientUtilsError::TlsHandshake, |_| {
+                .ctx(NetworkError::TlsHandshake, |_| {
                     frame!("dtls.client.verify_cert").with_reason(reason!("dtls.verify_cert"))
                 })?;
         }
@@ -270,7 +268,7 @@ impl ClientDtlsEndpoint {
         &mut self,
         now: Instant,
         tap: &mut T,
-    ) -> ClientUtilsResult<ClientDtlsOutput> {
+    ) -> NetworkResult<ClientDtlsOutput> {
         let mut out = ClientDtlsOutput::default();
         loop {
             match self.dtls.poll_output(&mut self.poll_buf) {
@@ -297,7 +295,7 @@ impl ClientDtlsEndpoint {
                             std::io::ErrorKind::InvalidData,
                             "DTLS connected without peer certificate",
                         ))
-                        .ctx(ClientUtilsError::TlsHandshake, |_| {
+                        .ctx(NetworkError::TlsHandshake, |_| {
                             frame!("dtls.client.verify_cert")
                                 .with_reason(reason!("dtls.verify_cert"))
                         });
@@ -324,7 +322,7 @@ impl ClientDtlsEndpoint {
                             std::io::ErrorKind::InvalidData,
                             "DTLS application data received before peer verification",
                         ))
-                        .ctx(ClientUtilsError::TlsHandshake, |_| {
+                        .ctx(NetworkError::TlsHandshake, |_| {
                             frame!("dtls.client.verify_cert")
                                 .with_reason(reason!("dtls.verify_cert"))
                         });
@@ -423,7 +421,7 @@ mod tests {
             for p in to_client {
                 match bad_client.handle_packet(now, &p, &mut tap) {
                     Ok(out) => to_server.extend(out.packets_to_send),
-                    Err(ClientUtilsError::TlsHandshake(_)) => {
+                    Err(NetworkError::TlsHandshake(_)) => {
                         rejected = true;
                         break;
                     }

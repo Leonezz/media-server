@@ -9,7 +9,7 @@
 //! 4. **High-cardinality entity introspection**: [`Introspectable`], [`NodeGuard`], [`ObservabilityHub`]
 
 pub mod cell;
-pub mod clock;
+pub use rate_meter::clock;
 pub mod cpu;
 pub mod errors;
 pub mod event_layer;

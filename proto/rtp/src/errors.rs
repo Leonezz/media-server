@@ -1,6 +1,6 @@
 use std::io;
 use thiserror::Error;
-use yams_diagnostics::{Diagnostic, FailureCount, Reason, log_failure};
+use yams_diagnostics::{Diagnostic, FailureCount, Reason};
 
 #[derive(Debug, Error)]
 pub enum RtpSessionError {
@@ -31,26 +31,12 @@ pub struct PacketDrops {
 }
 
 impl PacketDrops {
-    pub fn malformed(
-        &mut self,
-        track_index: usize,
-        rtcp: bool,
-        bytes: usize,
-        error: &RtpSessionError,
-    ) {
-        let failures = if rtcp { &mut self.rtcp } else { &mut self.rtp };
-        if let Some(count) = failures.record() {
-            log_failure!(
-                DEBUG,
-                "rtp.decode",
-                error,
-                error.diagnostic_or("rtp.malformed"),
-                "Discarding malformed track packet",
-                track_index = track_index,
-                rtcp = rtcp,
-                bytes = bytes,
-                count = count
-            );
+    /// Return the cumulative count when the driver should emit a sample.
+    pub fn record(&mut self, rtcp: bool) -> Option<u64> {
+        if rtcp {
+            self.rtcp.record()
+        } else {
+            self.rtp.record()
         }
     }
 }

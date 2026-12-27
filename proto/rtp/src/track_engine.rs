@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use observability::RateWindow;
+use rate_meter::RateWindow;
 use rtp_formats::{
     packet::RtpTrivialPacket,
     rtcp::{

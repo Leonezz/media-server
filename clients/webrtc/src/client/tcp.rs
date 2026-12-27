@@ -24,7 +24,8 @@ use tokio_util::{
     task::AbortOnDropHandle,
 };
 use webrtc_formats::sdp_extension::rfc8445::Candidate;
-use webrtc_proto::transport::{TransportId, WriteError};
+use webrtc_proto::transport::TransportId;
+use webrtc_transport::WriteError;
 use wire_codec::rfc4571::Rfc4571Framed;
 use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure, reason};
 

@@ -17,10 +17,9 @@ ctr = { workspace = true }
 thiserror = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-tracing = { workspace = true }
 
 iana-formats = { workspace = true }
-observability = { workspace = true }
+rate-meter = { workspace = true, features = ["window"] }
 rtp-formats = { workspace = true }
 utils = { workspace = true }
 wire-codec = { workspace = true }

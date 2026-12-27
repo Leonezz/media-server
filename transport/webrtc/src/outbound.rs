@@ -2,10 +2,10 @@
 
 use std::{collections::VecDeque, future::pending, io, net::SocketAddr, sync::Arc, time::Duration};
 
+use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
 use rtp_formats::packet::RtpTrivialPacket;
 use tokio::{net::UdpSocket, sync::mpsc, time};
-use tokio_util::bytes::Bytes;
 use yams_diagnostics::{
     Diagnostic, FailureCount, Reason, ResultExt, find_source, frame, log_failure, with_context,
 };

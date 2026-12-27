@@ -584,9 +584,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     | RtspClientError::RtspMessage(_)
                     | RtspClientError::Protocol(_)
                     | RtspClientError::ClientUtils(
-                        ClientUtilsError::DialTimeout(_)
-                            | ClientUtilsError::Dial { .. }
-                            | ClientUtilsError::Cancelled
+                        ClientUtilsError::Network(
+                            client_utils::errors::NetworkError::DialTimeout(_)
+                                | client_utils::errors::NetworkError::Dial { .. }
+                        ) | ClientUtilsError::Cancelled
                     )
             )
     }

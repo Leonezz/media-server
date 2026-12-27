@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::negotiate::NegotiatedExtMap;
+use bytes::Bytes;
 use dimpl::SrtpProfile;
 use iana_formats::rtp_parameters::is_rfc5761_rtcp_packet_type;
 use rtp_formats::{
@@ -16,7 +17,6 @@ use rtp_formats::{
         RtpHeaderExtension, RtpHeaderExtensionEntry, encode_abs_send_time, encode_transport_wide_cc,
     },
 };
-use tokio_util::bytes::Bytes;
 use webrtc_formats::sdp_extension::rfc8445::Candidate;
 use yams_diagnostics::FailureCount;
 
@@ -192,6 +192,11 @@ pub enum TransportEvent<'a> {
         data: &'a [u8],
     },
     DtlsReceived,
+    /// A sampled count. The driver decides how to report a full receive queue.
+    AppDataDropped {
+        dropped: u64,
+        limit: usize,
+    },
     Established {
         protocol_version: &'static str,
         profile: SrtpProfile,
@@ -665,12 +670,10 @@ impl TransportEngine {
                 if self.received_app_data.len() < MAX_PENDING_APP_PACKETS {
                     self.received_app_data.push_back(app);
                 } else if let Some(count) = self.app_data_drops.record() {
-                    tracing::warn!(
-                        operation = "webrtc.dtls.app_data",
-                        dropped = count,
-                        limit = MAX_PENDING_APP_PACKETS,
-                        "dropping DTLS app_data because pending queue is full"
-                    );
+                    observe(TransportEvent::AppDataDropped {
+                        dropped: count,
+                        limit: MAX_PENDING_APP_PACKETS,
+                    });
                 }
             }
         }

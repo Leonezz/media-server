@@ -91,7 +91,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
              git diff --quiet HEAD^1 HEAD -- .github/workflows/ci.yml Cargo.toml wire media-standards \
                formats/moq adapters/moq proto/moq clients/moq servers/moq servers/utils \
-               clients/utils/src/tap.rs streamcenter yam_client/src/cli/moq.rs yam_client/src/tap.rs \
+               transport/net/src/tap.rs streamcenter yam_client/src/cli/moq.rs yam_client/src/tap.rs \
                yam_client/src/pipeline/sources/protocol.rs yam_client/src/pipeline/sinks/protocol.rs \
                yam_server/tests/moq_e2e{,.rs} studio/tests/fixtures/moqt-23.json; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
