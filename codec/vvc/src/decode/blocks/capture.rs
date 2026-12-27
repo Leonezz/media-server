@@ -13,7 +13,9 @@ use super::{
 };
 use crate::{
     VvcAccessUnit,
-    decode::{DecodeError, backend, rpr::Sampler, walker_sequence},
+    decode::{
+        DecodeError, Sampling, backend, check_rows, recovery::Rows, rpr::Sampler, walker_sequence,
+    },
     output::VvcSliceReferences,
 };
 
@@ -39,6 +41,13 @@ fn prepare<T>(
     if sh.sh_alf_enabled_flag {
         return Err(BlockMapError::Unsupported("ALF CTU syntax"));
     }
+    check_rows(au, sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag).map_err(
+        |err| match err {
+            DecodeError::Limit => BlockMapError::BudgetExceeded,
+            DecodeError::Unsupported(reason) => BlockMapError::Unsupported(reason),
+            _ => BlockMapError::Inconsistent,
+        },
+    )?;
     if sh.sh_slice_type == SliceType::I
         && walker
             .sps()
@@ -57,8 +66,11 @@ fn prepare<T>(
             .sh_qp_delta
             .or(au.picture_header().ph_qp_delta)
             .ok_or(BlockMapError::Inconsistent)?;
-    if layout.pic_height_in_ctbs_y != 1
-        || layout.ctb_size_y != 1 << (5 + sps.sps_log2_ctu_size_minus5)
+    if layout.ctb_size_y != 1 << (5 + sps.sps_log2_ctu_size_minus5)
+        || walker.sps().sps_entropy_coding_sync_enabled_flag
+            != sps
+                .sample_format
+                .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
         || walker.slice_qp_y().0 != slice_qp
     {
         return Err(BlockMapError::Inconsistent);
@@ -86,29 +98,43 @@ impl Capture {
         Self(prepare(walker, au, crop, budget))
     }
 
-    pub(in crate::decode) fn decode_slice(
+    pub(in crate::decode) fn walks_cus(&self, sampling: &Sampling) -> bool {
+        self.0.is_ok() || matches!(sampling, Sampling::PerSample)
+    }
+
+    pub(in crate::decode) fn decode_slice<'a>(
         &mut self,
-        walker: &mut CtuWalker<'_, '_>,
+        walker: &mut CtuWalker<'a, 'a>,
+        mut rows: Option<Rows<'a>>,
         frame: &mut PictureBuffer,
         references: &VvcSliceReferences<()>,
         mut sampler: Option<&mut Sampler<'_>>,
     ) -> std::result::Result<(), DecodeError> {
         if self.0.is_err() && sampler.is_none() {
-            return walker.decode_picture_into(frame).map_err(backend);
+            walker.decode_picture_into(frame).map_err(backend)?;
+            return walker.finish_slice().map_err(backend);
         }
 
-        // One slice, one tile, one row. The initial neighbour stores, empty
-        // HMVP tables and fresh IBC buffer already have the row-start state.
-        // No subset/tile termination or WPP context transfer occurs (§7.3.11.1).
+        // One slice and one tile. No subset termination or entropy
+        // context transfer can occur at a row boundary (§7.3.11.1).
         // Restore the backend's per-thread sampling state even after a different
         // format or subpicture was decoded on this worker.
         set_ref_subpic_clip(None);
         let (sw, sh) = chroma_subsampling(u32::from(walker.sps().sps_chroma_format_idc));
         set_chroma_subsampling(sw as u32, sh as u32);
         let layout = *walker.layout();
+        let prediction_start = rows.as_ref().map(|_| walker.arith_bits_consumed());
         for ctu in CtuIter::raster(&layout) {
-            walker.decode_sao_for_ctu(&ctu).map_err(backend)?;
-            let (cus, infos, residuals) = walker.decode_ctu_full(&ctu).map_err(backend)?;
+            let syntax = if let Some(rows) = &mut rows {
+                if ctu.x_ctb == 0 && ctu.y_ctb != 0 {
+                    rows.restart_prediction(walker)?;
+                }
+                &mut rows.syntax
+            } else {
+                &mut *walker
+            };
+            syntax.decode_sao_for_ctu(&ctu).map_err(backend)?;
+            let (cus, infos, residuals) = syntax.decode_ctu_full(&ctu).map_err(backend)?;
             if cus.len() != infos.len() || cus.len() != residuals.len() {
                 return Err(DecodeError::InconsistentPicture);
             }
@@ -133,8 +159,14 @@ impl Capture {
                     }
                 }
             }
+            if prediction_start.is_some_and(|bits| walker.arith_bits_consumed() != bits) {
+                return Err(DecodeError::InconsistentPicture);
+            }
         }
-        Ok(())
+        rows.as_mut()
+            .map_or(walker, |r| &mut r.syntax)
+            .finish_slice()
+            .map_err(backend)
     }
 
     pub(in crate::decode) fn finish(self) -> Result<BlockMap> {

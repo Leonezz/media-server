@@ -5,6 +5,15 @@
 // SBT, MTS, Affine, PROF, IBC, CIIP, Geo, ALF, CCALF and TMVPMode.
 pub const RESOLUTION_SWITCH: &[u8] = include_bytes!("../vtm-rpr-p.vvc");
 
+// Same encoder and synthetic source family. Each sequence switches
+// to half resolution on POC 1 and restores the original size on POC 2.
+// 192x288, QP 35, SAO=0. All three pictures span multiple CTU rows.
+pub const ROWS: &[u8] = include_bytes!("../vtm-rpr-rows.vvc");
+// 128x192, QP 38, SAO=0, WaveFrontSynchro=1, EntryPointsPresent=1.
+pub const WPP: &[u8] = include_bytes!("../vtm-rpr-wpp.vvc");
+// 128x288, QP 38, SAO=1, WaveFrontSynchro=0.
+pub const SAO: &[u8] = include_bytes!("../vtm-rpr-sao.vvc");
+
 // PPS scaling offsets [1,-1,0,0] verified with FFmpeg trace_headers.
 // The resulting Q14 scale is unity, but the left edge moves by two samples.
 pub const SHIFTED: &[u8] = &[

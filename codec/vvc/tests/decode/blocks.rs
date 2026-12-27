@@ -1,4 +1,4 @@
-use super::{GDR_P, VTM, VVENC, assemble, refresh};
+use super::{GDR_P, VTM, VVENC, assemble, assert_motion, native_sha256, refresh, rpr};
 use codec_vvc::{
     VvcAccessUnit, VvcNalUnit,
     decode::{
@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 // beside a gradient). VVenC 1.14.0 --preset faster -t 1 -q 28 -r 24
 // -dph 1 --additional ALF=0:CCALF=0:DualITree=0:CTUSize=128:ConformanceWindowMode=1:IBC=0
 const CROPPED: &[u8] = include_bytes!("../vvenc-cu.vvc");
-const BUDGET: usize = 128 * 1024;
+const BUDGET: usize = 256 * 1024;
 
 fn same_picture(plain: &Picture, observed: &Picture) {
     assert_eq!(plain.poc(), observed.poc());
@@ -41,7 +41,8 @@ fn alongside(bytes: &[u8], budget: usize) -> Vec<Picture> {
 }
 
 // Generated independently with VTM 24.0 DecoderApp --TraceFile=blocks.stats
-// --TraceRule=D_BLOCK_STATISTICS_ALL:poc>=0. Hash one byte per field in
+// --TraceRule=D_BLOCK_STATISTICS_ALL:poc>=0. Hash x and y as little-endian
+// u16 and all remaining fields except motion as single bytes, in
 // the order below for every non-empty luma PredMode record in decode order.
 // VTM emits zero-area records for some local dual-tree chroma leaves.
 // VTM omits MergeFlag on skip; §7.4.12.5 infers it as one. For each
@@ -57,17 +58,20 @@ fn compare_stats(pictures: &[Picture], expected: &str) {
         for cu in map.units() {
             let r = cu.rect;
             assert_eq!(cu.slice_index, 0);
-            assert_eq!(cu.ctu_address, r.x / map.ctu_size);
+            assert_eq!(
+                cu.ctu_address,
+                (r.y / map.ctu_size) * map.coded_width.div_ceil(map.ctu_size) + r.x / map.ctu_size
+            );
             area += r.width * r.height;
             for y in r.y..r.y + r.height {
                 for x in r.x..r.x + r.width {
                     assert!(std::ptr::eq(map.at(x, y).unwrap(), cu));
                 }
             }
+            hash.update([pic.poc() as u8]);
+            hash.update(u16::try_from(r.x).unwrap().to_le_bytes());
+            hash.update(u16::try_from(r.y).unwrap().to_le_bytes());
             hash.update([
-                pic.poc() as u8,
-                r.x as u8,
-                r.y as u8,
                 r.width as u8,
                 r.height as u8,
                 match cu.mode {
@@ -85,7 +89,7 @@ fn compare_stats(pictures: &[Picture], expected: &str) {
             ]);
             if cu.mode == Mode::Inter {
                 let InterMotion::Translational(lists) = cu.motion else {
-                    panic!("both fixtures have only translational inter CUs");
+                    panic!("these fixtures have only translational inter CUs");
                 };
                 for slot in lists {
                     let Some(mv) = slot else {
@@ -93,7 +97,7 @@ fn compare_stats(pictures: &[Picture], expected: &str) {
                         continue;
                     };
                     let VvcReferenceSource::Picture { poc, .. } = mv.reference else {
-                        panic!("these two sequences require coded references");
+                        panic!("these sequences require coded references");
                     };
                     hash.update([mv.ref_idx, poc as u8]);
                     hash.update(mv.dx_16.to_le_bytes());
@@ -134,7 +138,7 @@ fn vtm_p_slices_follow_a_picture_with_private_alf_syntax() {
     ));
     compare_stats(
         &pictures[1..],
-        "109dfe5b92e62f953248abf2407085c1883d1309a37d85c6114c27378f104c60",
+        "ec00ca8598ff3bf588cf391dec120eec7667a555f2f9aa92fea9b4d70454db3b",
     );
     let map = pictures[1].block_map().unwrap();
     let first = map.at(0, 0).unwrap();
@@ -156,7 +160,7 @@ fn vvenc_i_and_b_leaves_match_vtm_including_the_conformance_margin() {
     );
     compare_stats(
         &pictures,
-        "8cfa72625a387a5ddcdef7b804fb8475778320ebc914ce78fc570ea4ae029b83",
+        "0d0859211d254b7ea6eeae9e95b7e689153a1d6de4eb48e11ffd32b040e9f1ad",
     );
     for (pic, count) in pictures.iter().zip([477, 27, 42, 30, 42, 24]) {
         let map = pic.block_map().unwrap();
@@ -193,6 +197,53 @@ fn vvenc_i_and_b_leaves_match_vtm_including_the_conformance_margin() {
         motion(3, 96, 32),
         InterMotion::Translational([Some(coded(0, 1, 18, 42)), Some(coded(0, 3, -18, -42))])
     );
+}
+
+#[test]
+fn multi_row_qp_and_prediction_state_match_vtm() {
+    // Three synthetic 128x192 4:2:0 checkerboards. VTM 24.0 lowdelay_P,
+    // QP 36, MaxCuDQPSubdiv=2, MaxDeltaQP=1, SAO=ALF=DualITree=0.
+    let pictures = alongside(include_bytes!("../vtm-cu-rows.vvc"), BUDGET);
+    compare_stats(
+        &pictures,
+        "f0e879e427359053318427c4632922953c63e03ff8c1d3d5f9bd9dbad3d8a34f",
+    );
+    for (pic, qp, reference) in [(&pictures[1], 43, 0), (&pictures[2], 42, 1)] {
+        let first = pic.block_map().unwrap().at(0, 128).unwrap();
+        assert_eq!((first.qp_y, first.slice_qp_y), (qp, qp + 1));
+        assert_motion(pic, (0, 128), 0, reference, [0, 144]);
+    }
+
+    // Same source in order 0,1,2,1,0,2. VVenC 1.14.0 --preset faster
+    // -t 1 -q 30 -r 24 -dph 1 --additional
+    // ALF=0:CCALF=0:DualITree=0:CTUSize=128:IBC=0:SAO=0:WaveFrontSynchro=0:LMChroma=0
+    let pictures = alongside(include_bytes!("../vvenc-cu-rows.vvc"), BUDGET);
+    assert_eq!(pictures.len(), 6);
+    compare_stats(
+        &pictures,
+        "91faff799b2d508a14e769e3eee2b179e849926af720f4df33613df1d86d8fc6",
+    );
+}
+
+#[test]
+fn three_row_resampling_clears_history_but_preserves_neighbours_and_qp() {
+    let pictures = alongside(rpr::ROWS, BUDGET);
+    assert_eq!(pictures.len(), 3);
+    for (pic, expected) in pictures.iter().zip([
+        "87cca9b06af84e83247a1d8c907e52a715515f0054809bcbcce45b073c978b17",
+        "38234b25291576a0408a3817c8c936a0426f1c5baa0911da86a53487933a774c",
+        "a112be652e7f61702af3717898e784ff56e740838a3d0ad2161c6bc02bdd7c92",
+    ]) {
+        assert_eq!(native_sha256(pic), expected);
+    }
+    compare_stats(
+        &pictures[1..],
+        "e0275b55756973cc13c09af0816da93aeec4f7faad5bd9beaf3a9c248f73cfd1",
+    );
+    assert_motion(&pictures[1], (0, 128), 0, 0, [336, -144]);
+    for y in [128, 256] {
+        assert_motion(&pictures[2], (0, y), 1, 0, [112, 48]);
+    }
 }
 
 #[test]

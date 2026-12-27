@@ -56,7 +56,10 @@ impl<'a> Sampler<'a> {
         let layout = walker.layout();
         if sh.sh_alf_enabled_flag
             || sh.sh_explicit_scaling_list_used_flag
-            || layout.pic_height_in_ctbs_y != 1
+            || (layout.pic_height_in_ctbs_y > 1
+                && (sh.sh_sao_luma_used_flag
+                    || sh.sh_sao_chroma_used_flag
+                    || walker.sps().sps_entropy_coding_sync_enabled_flag))
             || !walker.pps().pps_no_pic_partition_flag
         {
             return Err(DecodeError::InconsistentPicture);

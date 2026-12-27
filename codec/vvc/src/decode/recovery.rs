@@ -47,6 +47,27 @@ pub(super) struct Stored {
     pub(super) origin: [i64; 2],
 }
 
+// §7.3.11.1 clears both HMVP tables and resets the IBC virtual buffer at
+// each row. The only public reset preserving reconstructed neighbours
+// also reinitializes CABAC. Keep the single real CABAC / QG state here,
+// outside the prediction walker, for the duration of this one slice.
+pub(super) struct Rows<'a> {
+    pub(super) syntax: CtuWalker<'a, 'a>,
+    header: &'a StatefulSliceHeader,
+    qp_delta: i32,
+}
+
+impl<'a> Rows<'a> {
+    pub(super) fn restart_prediction(&self, walker: &mut CtuWalker<'a, 'a>) -> Result<()> {
+        // No bin is read on this walker, including the terminate bin.
+        // The unchanged header keeps prediction and all in-loop filters
+        // on the same picture. No additional slice is decoded or indexed.
+        walker
+            .continue_slice(self.header, self.qp_delta, &self.header.trailing_bits)
+            .map_err(backend)
+    }
+}
+
 impl Recovery {
     fn list(
         &mut self,
@@ -132,17 +153,34 @@ impl Recovery {
             .collect::<Result<Vec<_>>>()?;
         let layout = CtuLayout::from_sps_pps(&sps, &pps);
         let first = &slices[0];
-        let mut walker = CtuWalker::begin_slice(
-            &layout,
-            &sps,
-            &pps,
-            first,
-            ph.ph_qp_delta,
-            &first.trailing_bits,
-        )
-        .map_err(backend)?;
-        walker.set_tile_scan(scan);
-        configure_picture(&mut walker, &sps, &pps, &ph, &slices, &aps)?;
+        let open = || -> Result<_> {
+            let mut walker = CtuWalker::begin_slice(
+                &layout,
+                &sps,
+                &pps,
+                first,
+                ph.ph_qp_delta,
+                &first.trailing_bits,
+            )
+            .map_err(backend)?;
+            walker.set_tile_scan(Arc::clone(&scan));
+            configure_picture(&mut walker, &sps, &pps, &ph, &slices, &aps)?;
+            Ok(walker)
+        };
+        let mut walker = open()?;
+        let mut capture = Capture::new(&walker, au, surface.crop, budget);
+        let mut rows = if capture.walks_cus(sampling)
+            && layout.pic_height_in_ctbs_y > 1
+            && super::needs_row_history(au)
+        {
+            Some(Rows {
+                syntax: open()?,
+                header: first,
+                qp_delta: ph.ph_qp_delta,
+            })
+        } else {
+            None
+        };
         let shifts = sampling.shifts();
         let mut adjusted = Vec::with_capacity(shifts.len());
         if !shifts.is_empty() || matches!(sampling, Sampling::PerSample) {
@@ -187,24 +225,25 @@ impl Recovery {
                 .transpose()?,
         };
         let mut frame = surface.allocate(0);
-        let mut capture = Capture::new(&walker, au, surface.crop, budget);
         for (i, sh) in slices.iter().enumerate() {
             if i != 0 {
                 walker
                     .continue_slice(sh, ph.ph_qp_delta, &sh.trailing_bits)
                     .map_err(backend)?;
             }
-            configure_slice(&mut walker, &pps, &ph, sh, &filters)?;
             let [l0, l1] = &batch.references[i].lists;
-            walker.set_ref_pic_list_l0(self.list(l0, &surface, &adjusted)?);
-            walker.set_ref_pic_list_l1(self.list(l1, &surface, &adjusted)?);
             let col = au.slices()[i].collocated_reference(au.picture_header());
-            walker.set_temporal_mvp(
-                batch.poc,
-                col.is_some(),
-                col.is_none_or(|(list, _)| list == 0),
-                col.map_or(0, |(_, index)| index as u32),
-            );
+            for walker in std::iter::once(&mut walker).chain(rows.as_mut().map(|r| &mut r.syntax)) {
+                configure_slice(walker, &pps, &ph, sh, &filters)?;
+                walker.set_ref_pic_list_l0(self.list(l0, &surface, &adjusted)?);
+                walker.set_ref_pic_list_l1(self.list(l1, &surface, &adjusted)?);
+                walker.set_temporal_mvp(
+                    batch.poc,
+                    col.is_some(),
+                    col.is_none_or(|(list, _)| list == 0),
+                    col.map_or(0, |(_, index)| index as u32),
+                );
+            }
             let mut sampler = if matches!(sampling, Sampling::PerSample) {
                 Some(Sampler::new(au, &walker, &self.pictures, &ph, &aps)?)
             } else {
@@ -212,11 +251,11 @@ impl Recovery {
             };
             capture.decode_slice(
                 &mut walker,
+                rows.take(),
                 &mut frame,
                 &batch.references[i],
                 sampler.as_mut(),
             )?;
-            walker.finish_slice().map_err(backend)?;
         }
         walker
             .apply_in_loop_filters_with_alf(&mut frame, &filters)

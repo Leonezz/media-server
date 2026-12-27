@@ -524,6 +524,102 @@ fn vtm_switches_resolution_and_uses_both_sizes_in_the_same_picture() {
 }
 
 #[test]
+fn stream_preflight_checks_only_active_resampled_references() {
+    let native = assemble(include_bytes!("vtm-cu-rows.vvc"));
+    let mut order = VvcOutputOrder::default();
+    let mut support = DecodeSupport::default();
+    let first = &native[0];
+    assert!(
+        !first
+            .config()
+            .sequence()
+            .prefix
+            .sps_ref_pic_resampling_enabled_flag
+    );
+    support
+        .advance(first, &order.observe(first, ()).unwrap())
+        .unwrap();
+    let current = &native[1];
+    let mut batch = order.observe(current, ()).unwrap();
+    let mut control = support;
+    control.advance(current, &batch).unwrap();
+
+    // Exercise the stream decoder's reference binding guard with an
+    // independently resolved scale from the resolution-switch sequence.
+    let scaled = assemble(rpr::ROWS);
+    let mut scaled_order = VvcOutputOrder::default();
+    scaled_order.observe(&scaled[0], ()).unwrap();
+    let change = scaled_order.observe(&scaled[1], ()).unwrap();
+    let reference = &mut batch.references[0].lists[0][0];
+    reference.scale = change.references[0].lists[0][0].scale;
+    assert!(reference.active && reference.scale.unwrap().constraints_active);
+    let mut inactive = batch.clone();
+    inactive.references[0].lists[0][0].active = false;
+    let mut control = support;
+    control.advance(current, &inactive).unwrap();
+    assert!(matches!(
+        support.advance(current, &batch),
+        Err(DecodeError::Unsupported(
+            "stream reference picture resampling"
+        ))
+    ));
+    assert!(matches!(
+        support.advance(current, &inactive),
+        Err(DecodeError::MissingReference)
+    ));
+}
+
+#[test]
+fn resampling_checks_only_the_rows_of_the_current_picture() {
+    for (bytes, stop, reason) in [
+        (rpr::WPP, 2, "wavefront parallel processing"),
+        (rpr::SAO, 1, "multi-row SAO CTU syntax"),
+    ] {
+        let mut order = VvcOutputOrder::default();
+        let mut support = DecodeSupport::default();
+        let mut plain = Decoder::default();
+        let mut observed = Decoder::with_block_maps(128 * 1024);
+        let frames = assemble(bytes);
+        assert_eq!(frames.len(), 3);
+        for (i, au) in frames.iter().enumerate() {
+            let entries = &au.slices()[0].controls.sh_entry_point_offset_minus1;
+            assert_eq!(entries.len(), usize::from(stop == 2 && i != 1));
+            let batch = order.observe(au, ()).unwrap();
+            let plan = support.advance(au, &batch);
+            let a = plain.decode(au);
+            let b = observed.decode(au);
+            if i < stop {
+                plan.unwrap();
+                let a = a.unwrap().unwrap();
+                let b = b.unwrap().unwrap();
+                for component in 0..3 {
+                    assert!(a.rows(component).eq(b.rows(component)));
+                }
+                assert!(b.hash_checks().eq([HashCheck::Compared {
+                    method: HashMethod::Md5,
+                    y: true,
+                    chroma: Some([true, true]),
+                }]));
+                if i == 0 {
+                    assert_eq!(b.block_map(), Err(BlockMapError::Unsupported(reason)));
+                } else {
+                    assert_eq!(b.size(), (64, 96));
+                    assert!(b.block_map().is_ok());
+                }
+            } else {
+                for err in [plan.err(), a.err(), b.err()] {
+                    if i == stop {
+                        assert!(matches!(err, Some(DecodeError::Unsupported(r)) if r == reason));
+                    } else {
+                        assert!(matches!(err, Some(DecodeError::MissingReference)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn translated_views_preserve_the_dpb_and_original_picture_samples() {
     let frames = assemble(&rpr::following(Some(rpr::BOTH)));
     let mut decoder = Decoder::with_block_maps(128 * 1024);

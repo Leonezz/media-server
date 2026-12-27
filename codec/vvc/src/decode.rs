@@ -186,29 +186,53 @@ impl DecodeSupport {
     }
 }
 
-/// The public walker exposes one CTU row without WPP or subpicture
-/// dispatch. Pick the DPB owner at refresh, before the first request
+/// Pick the DPB owner at refresh, before the first request
 /// for block evidence or a reference under a different scaling window.
 fn walker_sequence(config: &VvcConfig) -> Result<(), &'static str> {
     let seq = config.sequence();
-    let sps = &seq.prefix;
-    let ctu = 1 << (5 + sps.sps_log2_ctu_size_minus5);
     if seq.sps_long_term_ref_pics_flag {
         Err("long-term reference marking")
     } else if seq.sps_inter_layer_prediction_enabled_flag == Some(true) {
         Err("inter-layer prediction")
     } else if seq.subpictures.is_some() {
         Err("subpicture boundaries")
-    } else if sps
-        .sample_format
-        .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
-    {
-        Err("wavefront parallel processing")
-    } else if sps.sps_pic_height_max_in_luma_samples > ctu {
-        Err("multiple CTU rows")
     } else {
         Ok(())
     }
+}
+
+fn needs_row_history<S>(au: &VvcAccessUnit<S>) -> bool {
+    au.slices()[0].slice_type() != crate::access::VvcSliceType::I
+        || au.config().sequence().sps_ibc_enabled_flag
+}
+
+fn check_rows<S>(au: &VvcAccessUnit<S>, sao: bool) -> Result<(), DecodeError> {
+    let config = au.config();
+    let (width, height) = config.reference_geometry().coded_size();
+    let ctu = 1 << (5 + config.sequence().prefix.sps_log2_ctu_size_minus5);
+    if height <= ctu {
+        return Ok(());
+    }
+    // With one CTU row there is no following entropy subset even if
+    // synchronization is enabled for other sizes in the same sequence.
+    if config
+        .sequence()
+        .prefix
+        .sample_format
+        .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
+    {
+        return Err(DecodeError::Unsupported("wavefront parallel processing"));
+    }
+    // The public SAO reader tests an internal FirstCtbRowInSlice bit
+    // which only the whole-slice entry point can clear.
+    if sao {
+        return Err(DecodeError::Unsupported("multi-row SAO CTU syntax"));
+    }
+    // Account both independent walker states against the same image bound.
+    if needs_row_history(au) && u64::from(width) * u64::from(height) > MAX_LUMA_SAMPLES / 2 {
+        return Err(DecodeError::Limit);
+    }
+    Ok(())
 }
 
 impl DecodePath {
@@ -279,6 +303,14 @@ impl DecodePath {
                             }
                         }
                     }
+                } else if entry.scale.is_some_and(|scale| scale.constraints_active) {
+                    // The assembler fixes the SPS (including subpicture count)
+                    // throughout a CLVS. An active same-layer RPR constraint
+                    // therefore means the coded dimensions or window changed.
+                    // StreamDecoder rejects both when binding a reference.
+                    return Err(DecodeError::Unsupported(
+                        "stream reference picture resampling",
+                    ));
                 }
             }
         }
@@ -309,6 +341,19 @@ fn check_resampling<S>(au: &VvcAccessUnit<S>) -> Result<(), DecodeError> {
     let [slice] = au.slices() else {
         return Err(DecodeError::Unsupported("multi-slice reference resampling"));
     };
+    check_rows(
+        au,
+        slice
+            .controls
+            .sh_sao_luma_used_flag
+            .or(ph.ph_sao_luma_enabled_flag)
+            == Some(true)
+            || slice
+                .controls
+                .sh_sao_chroma_used_flag
+                .or(ph.ph_sao_chroma_enabled_flag)
+                == Some(true),
+    )?;
     if walker_sequence(config).is_err()
         || config.sequence().sps_ibc_enabled_flag
         || config.sequence().sps_act_enabled_flag == Some(true)

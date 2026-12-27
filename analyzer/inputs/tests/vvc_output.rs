@@ -586,7 +586,18 @@ fn translations_and_resampling_are_previewable_after_an_idr() {
 
 #[test]
 fn vtm_switches_picture_sizes_on_one_replay_path() {
-    let s = raw(rpr::RESOLUTION_SWITCH.to_vec());
+    for (bytes, supported) in [
+        (rpr::RESOLUTION_SWITCH, 3),
+        (rpr::ROWS, 3),
+        (rpr::WPP, 2),
+        (rpr::SAO, 1),
+    ] {
+        check_switches(bytes, supported);
+    }
+}
+
+fn check_switches(bytes: &[u8], supported: usize) {
+    let s = raw(bytes.to_vec());
     let index = assemblies(&s).unwrap();
     let frames = index.frames();
     assert_eq!(frames.len(), 3);
@@ -608,16 +619,16 @@ fn vtm_switches_picture_sizes_on_one_replay_path() {
                 assert_eq!([entry.scale.x, entry.scale.y], [ratio; 2]);
             }
         }
-        assert!(frame.reconstruction_supported);
-        assert!(record_preview_compatible(
-            &s,
-            s.frame(frame.record).unwrap()
-        ));
+        assert_eq!(frame.reconstruction_supported, i < supported);
+        assert_eq!(
+            record_preview_compatible(&s, s.frame(frame.record).unwrap()),
+            i < supported
+        );
         assert_eq!(
             s.reference_lists(frame.record)
                 .unwrap()
                 .replay_start(&s, frame.record),
-            Some(frames[0].record)
+            (i < supported).then_some(frames[0].record)
         );
     }
 }
