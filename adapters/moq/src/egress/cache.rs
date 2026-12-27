@@ -27,6 +27,9 @@ const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
 pub struct FetchWindow {
     objects: Vec<PackagedMoqObject>,
     gone: Option<(Location, Location)>,
+    // An evicted group may end before the requested upper bound, with no
+    // retained object to delimit its missing suffix in descending order.
+    absent_tail: Option<Location>,
     subgroup: Option<SubgroupId>,
     closed_through: Option<GroupId>,
     track_end: Option<Location>,
@@ -38,6 +41,7 @@ impl FetchWindow {
         Self {
             objects,
             gone: None,
+            absent_tail: None,
             subgroup: Some(SubgroupId(0)),
             closed_through: None,
             track_end: None,
@@ -52,6 +56,11 @@ impl FetchWindow {
     /// reconstruct. Its wire position depends on the requested group order.
     pub fn gone(&self) -> Option<(Location, Location)> {
         self.gone
+    }
+
+    /// Last requested position of the known absent suffix of the Gone group.
+    pub fn absent_tail(&self) -> Option<Location> {
+        self.absent_tail
     }
 
     pub fn with_datagram_delivery(mut self) -> Self {
@@ -278,6 +287,24 @@ impl TrackCache {
             .or(before_generation)
             .filter(|past| start <= *past)
             .map(|past| (start, past.min(end)));
+        if let Some((_, past)) = window.gone
+            && window
+                .objects
+                .first()
+                .is_none_or(|obj| obj.group_id != past.group)
+        {
+            let limit = if past.group == end.group {
+                end.object
+            } else {
+                ObjectId(u64::MAX)
+            };
+            if past.object < limit {
+                window.absent_tail = Some(Location {
+                    group: past.group,
+                    object: limit,
+                });
+            }
+        }
         if let Some(last) = window.objects.last() {
             let after = self
                 .objects
@@ -427,9 +454,11 @@ mod tests {
         let old = snapshot(Location::ZERO, a.location());
         assert_eq!(old.gone(), Some((Location::ZERO, a.location())));
         assert!(old.objects().is_empty());
+        assert_eq!(old.absent_tail(), None);
         let partial = snapshot(a.location(), c.location());
         assert_eq!(partial.gone(), Some((a.location(), a.location())));
         assert_eq!(partial.objects(), &[b.clone(), c.clone()]);
+        assert_eq!(partial.absent_tail(), None);
         assert!(partial.ends_group(GroupId(5)));
         assert!(!partial.ends_group(GroupId(6)));
         assert_eq!(partial.with_track_end(d.location()).track_end(), None);
@@ -441,6 +470,9 @@ mod tests {
         cache.withdraw();
         assert_eq!(frozen.track_end(), Some(d.location()));
         assert_eq!(frozen.objects(), &[b, c, d]);
+        let later = sample(6, 9).location();
+        let tail = cache.window(Location::ZERO, later, GroupId(5), None);
+        assert_eq!(tail.absent_tail(), Some(later));
     }
 
     #[test]

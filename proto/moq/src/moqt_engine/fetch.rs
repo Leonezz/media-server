@@ -110,13 +110,10 @@ fn encode_fetch(
         }
         if start.group < end.group {
             // Split the known non-existent suffix from earlier evictions.
-            if !retained_tail && end.object.0 != u64::MAX {
+            if let Some(limit) = window.absent_tail() {
                 append(FetchObjectRecord::EndOfRange {
                     kind: FetchRangeKind::NonExistent,
-                    end: Location {
-                        group: end.group,
-                        object: ObjectId(u64::MAX),
-                    },
+                    end: limit,
                 })?;
             }
             append(gone(Location {
@@ -293,5 +290,50 @@ impl MoqtSessionEngine {
 
     pub(crate) fn notify_fetch_finished(&mut self, id: RequestId) {
         self.outbound_fetches.remove(&id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use moq_adapter::egress::{MoqEgressEngine, MoqStandardTrackKind};
+    use moq_formats::{primitives::GroupId, transport::data_streams::UniStreamHeader};
+    use wire_codec::{ByteReader, WireDecode};
+
+    use super::*;
+
+    #[test]
+    fn descending_gone_never_expands_a_finite_last_group() {
+        let publisher = MoqEgressEngine::with_initial_group(2, GroupId(9));
+        let last = Location {
+            group: GroupId(5),
+            object: ObjectId(3),
+        };
+        let window = publisher.fetch_window(MoqStandardTrackKind::Video, Location::ZERO, last);
+        let wire = encode_fetch(RequestId(2), GroupOrder::Descending, &window).unwrap();
+        let mut reader = ByteReader::new(wire);
+        assert_eq!(
+            UniStreamHeader::decode(&mut reader).unwrap(),
+            UniStreamHeader::Fetch(FetchHeader {
+                request_id: RequestId(2)
+            })
+        );
+        let mut body = BytesMut::from(reader.read_remaining_bytes().as_ref());
+        let mut state = FetchStreamState::new(GroupOrder::Descending);
+        for end in [
+            last,
+            Location {
+                group: GroupId(0),
+                object: ObjectId(u64::MAX),
+            },
+        ] {
+            assert_eq!(
+                state.try_decode(&mut body).unwrap(),
+                Some(FetchObjectRecord::EndOfRange {
+                    kind: FetchRangeKind::Gone,
+                    end
+                })
+            );
+        }
+        assert!(body.is_empty());
     }
 }
