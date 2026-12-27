@@ -11,6 +11,7 @@ use codec_aac::mpeg4_configuration::audio_specific_config::{
 };
 use codec_ac3::Ac3Config;
 use codec_av1::av1c::Av1CodecConfigurationRecord;
+use codec_av2::assembly::{Av2Output, Av2TemporalUnit};
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, AudioFormat, AudioPresentation},
     video::{VideoCodecCommon, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
@@ -123,6 +124,31 @@ pub fn validate_vp8_sample(bytes: &Bytes) -> Mp4AdapterResult<()> {
         .show_frame
     {
         return Err(Mp4AdapterError::InvisibleVp8Sample);
+    }
+    Ok(())
+}
+
+/// ISO/IEC 14496-12 §§12.1.3.1 and 12.1.3.3. A visual entry bounds
+/// the output pixel counts before pixel aspect ratio scaling. A sequence
+/// can allow a larger coded buffer than any of its cropped pictures.
+/// Check each known output even if the TU has no common display size.
+pub fn validate_av2_sample_dimensions(
+    unit: &Av2TemporalUnit,
+    width: u16,
+    height: u16,
+) -> Mp4AdapterResult<()> {
+    for frame in unit.frames() {
+        if frame.output() != Av2Output::NotOutput
+            && let Some((actual_width, actual_height)) = frame.display_size()
+            && (actual_width > u32::from(width) || actual_height > u32::from(height))
+        {
+            return Err(Mp4AdapterError::Av2SampleDimensions {
+                width,
+                height,
+                actual_width,
+                actual_height,
+            });
+        }
     }
     Ok(())
 }

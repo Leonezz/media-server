@@ -10,8 +10,8 @@ use parameters::AggregateLayers;
 use wire_codec::{BitCursor, BitRead, ByteCursor, InspectLabel, WireSchema};
 
 pub use context::{
-    Av2OperatingPointContext, Av2OperatingPointSetSource, Av2OperatingPointSource,
-    Av2ResolvedLayerMap,
+    Av2OperatingPointColor, Av2OperatingPointContext, Av2OperatingPointSetSource,
+    Av2OperatingPointSource, Av2ResolvedLayerMap,
 };
 pub use parameters::{
     Av2OpsAggregateInfo, Av2OpsColorInfo, Av2OpsDecoderModelInfo, Av2OpsExplicitColor,

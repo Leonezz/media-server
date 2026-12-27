@@ -7,7 +7,7 @@ use media_core::{
 };
 use mp4_formats::boxes::{MovieBox, TrackBox};
 
-use super::{SelectedTrack, decode_description, record_spans, track_defaults};
+use super::{SampleUse, SelectedTrack, decode_description, record_spans, track_defaults};
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::TrackFragmentDefaults,
@@ -20,6 +20,9 @@ pub struct SampleInterpreter {
 }
 
 pub struct InterpretedSample {
+    /// A sample-entry violation retained solely for inspection. The codec
+    /// context remains usable for parsing later dependent pictures.
+    pub visual_error: Option<Box<Mp4AdapterError>>,
     pub configuration: Option<(SampleSource, MediaFrame)>,
     pub source: SampleSource,
     pub frame: MediaFrame,
@@ -172,8 +175,17 @@ impl SampleInterpreter {
         let mut candidate = self.track.clone();
         // Container declarations are kept separately, never promoted to
         // codec evidence. Use exactly the player's validated sample mapping.
-        let (config, frames) =
-            candidate.build_frame(raw, sample, false, timeline_shift_ns, None, false)?;
+        let mut visual_error = None;
+        let (config, frames) = candidate.build_frame(
+            raw,
+            sample,
+            SampleUse::Inspect {
+                visual_error: &mut visual_error,
+            },
+            timeline_shift_ns,
+            None,
+            false,
+        )?;
         let frame = frames.into_iter().next().ok_or_else(|| {
             Mp4AdapterError::InvalidSampleTable("sample produced no frames".into())
         })?;
@@ -184,6 +196,7 @@ impl SampleInterpreter {
         });
         self.track = candidate;
         Ok(InterpretedSample {
+            visual_error,
             configuration,
             source,
             frame,

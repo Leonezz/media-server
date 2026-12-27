@@ -80,6 +80,8 @@ impl Av2MetadataSource {
 impl Av2CodedFrame {
     /// Applicable units in metadata-type order. Multiple entries for one
     /// type form an ordered update sequence under enhanced persistence.
+    /// One picture can also have several hashes (whole image, per plane,
+    /// with and without grain).
     pub fn metadata(&self) -> &[Av2MetadataSource] {
         &self.metadata.active
     }
@@ -659,12 +661,27 @@ impl LayerMetadata {
                 // A basic/one-picture declaration shadows an earlier
                 // non-cancellable global base. Pure enhanced updates add
                 // to whichever base is active, in their signalled order.
-                let first = chain
-                    .iter()
-                    .rposition(|b| {
-                        b.targets & slot != 0 && b.source.persistence() != Persistence::Enhanced
-                    })
-                    .unwrap_or(0);
+                let mut first = None;
+                for (index, binding) in chain.iter().enumerate().rev() {
+                    if binding.targets & slot == 0
+                        || binding.source.persistence() == Persistence::Enhanced
+                    {
+                        continue;
+                    }
+                    // §6.16.13 permits different output stages and digest
+                    // layouts. Keep all one-picture declarations after the
+                    // last replacement. History::cancel already removed any
+                    // cancelled units and preserved the global base.
+                    if Kind::from(kind) == Kind::DecodedFrameHash
+                        && binding.source.persistence() == Persistence::None
+                    {
+                        first = Some(index);
+                        continue;
+                    }
+                    first.get_or_insert(index);
+                    break;
+                }
+                let first = first.unwrap_or(0);
                 for binding in chain[first..].iter().filter(|b| b.targets & slot != 0) {
                     let mut source = binding.source.clone();
                     source.inherited = inherited;

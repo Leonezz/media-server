@@ -51,6 +51,17 @@ use crate::{
     },
 };
 
+/// An inventory may preserve the valid bitstream of a sample that violates
+/// its visual entry. No such sample may reach a playback or forwarding path.
+enum SampleUse<'a> {
+    Deliver {
+        flags_explicit: bool,
+    },
+    Inspect {
+        visual_error: &'a mut Option<Box<Mp4AdapterError>>,
+    },
+}
+
 // Description tables are shared with a pending fragment. Confirming the first
 // self-describing audio sample uses copy-on-write so rejection can roll back.
 #[derive(Clone)]
@@ -429,7 +440,7 @@ impl SelectedTrack {
         &mut self,
         mut raw: Bytes,
         sample: IndexedSample,
-        flags_explicit: bool,
+        usage: SampleUse<'_>,
         timeline_shift_ns: i128,
         senc_entry: Option<&SampleEncryptionEntry>,
         from_fragment: bool,
@@ -512,6 +523,8 @@ impl SelectedTrack {
                 pixi,
                 content,
                 has_nclx,
+                width,
+                height,
                 ..
             } => {
                 let pts_ns = u64::try_from(sample.pts_ns.max(0)).map_err(|_| {
@@ -543,7 +556,17 @@ impl SelectedTrack {
                         sample.file_offset,
                         raw,
                     )?;
-                    let unit = crate::av2::apply_content(unit, *content, *has_nclx, changed)?;
+                    if let Err(error) =
+                        crate::track::validate_av2_sample_dimensions(&unit, *width, *height)
+                    {
+                        match usage {
+                            SampleUse::Deliver { .. } => return Err(error),
+                            SampleUse::Inspect { visual_error } => {
+                                *visual_error = Some(Box::new(error))
+                            }
+                        }
+                    }
+                    let unit = crate::av2::apply_content(unit, *content, *has_nclx)?;
                     let mut constraint = self.av2_constraint;
                     // §3.3.5 also covers a zero trex default with no trun
                     // override. The non-sync bit is clear in that case.
@@ -655,7 +678,12 @@ impl SelectedTrack {
                 // show-existing instructions cannot become restart points.
                 let is_key = unit.is_random_access_with_hint(
                     sample.is_sync
-                        && flags_explicit
+                        && matches!(
+                            usage,
+                            SampleUse::Deliver {
+                                flags_explicit: true
+                            }
+                        )
                         && matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC),
                 );
                 let frame_type = if is_key {
@@ -1312,7 +1340,9 @@ impl DemuxTracks {
             .build_frame(
                 raw,
                 fs.sample,
-                fs.flags_explicit,
+                SampleUse::Deliver {
+                    flags_explicit: fs.flags_explicit,
+                },
                 self.timeline_shift_ns.unwrap_or_default(),
                 senc_entry,
                 from_fragment,

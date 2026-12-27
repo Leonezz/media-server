@@ -12,7 +12,7 @@ use codec_av2::{
     errors::Av2CodecError,
     lcr::{Av2LayerConfigurationRecord, Av2LcrLayerType},
     obu::{Av2Obu, Av2ObuType, GLOBAL_XLAYER_ID},
-    ops::{Av2OperatingPointLayers, Av2OpsIntent, Av2OpsLayerSource},
+    ops::{Av2OperatingPointColor, Av2OperatingPointLayers, Av2OpsIntent, Av2OpsLayerSource},
     seq::{Av2Level, Av2Profile},
 };
 use mp4_formats::boxes::{
@@ -211,11 +211,7 @@ impl Presentation {
         unit: &Av2TemporalUnit,
         explicit: bool,
     ) -> Mp4AdapterResult<Self> {
-        if let Some(color) = layer_color(
-            unit,
-            explicit.then_some(self.color),
-            unit.is_closed_random_access(),
-        )? {
+        if let Some(color) = layer_color(unit, explicit.then_some(self.color))? {
             self.color = color;
         }
         Ok(self)
@@ -227,7 +223,6 @@ impl Presentation {
 fn layer_color(
     unit: &Av2TemporalUnit,
     container: Option<Av2Color>,
-    check_external: bool,
 ) -> Mp4AdapterResult<Option<Av2Color>> {
     let mut resolved = container;
     let mut observe = |value: Option<Av2Color>| -> Mp4AdapterResult<()> {
@@ -290,24 +285,10 @@ fn layer_color(
             }
         }
     }
-    // av2C is immutable for the lifetime of a description. Once checked
-    // against a fixed nclx, only a new binding can change those records.
-    // Inline OPS records and the actual LCR selection are always checked.
-    for set in check_external
-        .then_some(active(unit)?)
-        .into_iter()
-        .flat_map(Av2FrameConfig::external_parameters)
-        .map(|(_, o)| o)
-        .chain(unit.obus().iter().map(|r| &r.obu))
-        .filter_map(Av2Obu::operating_point_set)
-    {
-        for info in set
-            .operating_points()
-            .iter()
-            .filter_map(|p| p.ops_color_info)
-        {
-            observe(info.color())?;
-        }
+    // §6.10.1. The assembler has applied external and in-band updates
+    // in order, including scoped clears and replacement by a colourless set.
+    for binding in unit.operating_point_colors() {
+        observe(binding.info.color())?;
     }
     Ok(resolved)
 }
@@ -316,7 +297,6 @@ pub(crate) fn apply_content(
     unit: Av2TemporalUnit,
     content: Option<Av2ContentInterpretation>,
     has_nclx: bool,
-    changed: bool,
 ) -> Mp4AdapterResult<Av2TemporalUnit> {
     let container = has_nclx.then(|| {
         content
@@ -324,7 +304,7 @@ pub(crate) fn apply_content(
             .and_then(Av2ContentInterpretation::color)
             .unwrap_or(DEFAULT_COLOR)
     });
-    let resolved = layer_color(&unit, container, changed || !has_nclx)?;
+    let resolved = layer_color(&unit, container)?;
     let mut content = content;
     if let Some(color) = resolved
         && !has_nclx
@@ -506,7 +486,26 @@ pub(crate) fn verify_projection(
     input: &Av2TemporalUnit,
     output: &Av2TemporalUnit,
 ) -> Mp4AdapterResult<()> {
-    if input.frames().len() != output.frames().len() {
+    // A closed key can start another stream with the same sequence
+    // header. Reassembly must neither lose a surviving colour nor import
+    // one from that other history. Repacking can move a declaration to
+    // av2C or back in-band without changing its slot, point or target.
+    let declaration = |c: &Av2OperatingPointColor| {
+        (
+            c.source.set.xlayer_id,
+            c.source.set.ops_id,
+            c.source.op_index,
+            c.xlayer_map,
+            c.info,
+        )
+    };
+    if input.frames().len() != output.frames().len()
+        || !input
+            .operating_point_colors()
+            .iter()
+            .map(declaration)
+            .eq(output.operating_point_colors().iter().map(declaration))
+    {
         return Err(Mp4AdapterError::Av2ConfigurationMismatch);
     }
     for (a, b) in input.frames().iter().zip(output.frames()) {

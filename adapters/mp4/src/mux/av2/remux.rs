@@ -19,7 +19,7 @@ use super::{Av2Track, MuxVideoConfig, Plan, Target, projection};
 use crate::{
     av2,
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    track::{DecodedTrackConfig, decode_sample_entry},
+    track::{DecodedTrackConfig, decode_sample_entry, validate_av2_sample_dimensions},
 };
 
 /// A clear AV2 declaration eligible for remux into a self-contained file.
@@ -104,6 +104,14 @@ impl Av2RemuxEntry {
         self.checked(config).map(drop)
     }
 
+    /// Check the actual cropped pictures against this source declaration.
+    pub fn validate_sample_dimensions(&self, unit: &Av2TemporalUnit) -> Mp4AdapterResult<()> {
+        let SampleEntry::Av2 { visual, .. } = self.source.entry() else {
+            unreachable!("AV2 source entry")
+        };
+        validate_av2_sample_dimensions(unit, visual.width, visual.height)
+    }
+
     pub(in crate::mux) fn checked<'a>(
         &self,
         header: &'a MediaFrame,
@@ -157,7 +165,7 @@ impl Av2RemuxEntry {
             .copied()
             .unwrap_or_default();
         if !self.has_nclx {
-            // A selected LCR can supply colour when there is no nclx.
+            // An active LCR or OPS can supply colour when there is no nclx.
             // apply() resolves it from the real sample before commit.
             actual.color_description = None;
         }
@@ -180,7 +188,7 @@ impl Av2RemuxEntry {
         expected: &Av2FrameConfig,
         changed: bool,
     ) -> Mp4AdapterResult<Av2TemporalUnit> {
-        let unit = av2::apply_content(unit, self.content, self.has_nclx, changed)?;
+        let unit = av2::apply_content(unit, self.content, self.has_nclx)?;
         let active = av2::active(&unit)?;
         // The first sample confirms the entire bank. Later samples cannot
         // replace av2C. decode() already tests optional copies with and
@@ -199,17 +207,7 @@ impl Av2RemuxEntry {
         changed: bool,
         layer: Option<&str>,
     ) -> Mp4AdapterResult<Option<MuxVideoConfig>> {
-        let SampleEntry::Av2 { visual, .. } = self.source.entry() else {
-            unreachable!("AV2 source entry")
-        };
-        let width = u32::from(visual.width);
-        let height = u32::from(visual.height);
-        if unit
-            .display_size()
-            .is_some_and(|(w, h)| w > width || h > height)
-        {
-            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
-        }
+        self.validate_sample_dimensions(unit)?;
         if !changed {
             return Ok(None);
         }
@@ -218,11 +216,14 @@ impl Av2RemuxEntry {
                 "AV2 remux must start each description at a closed random access point with known dimensions".into(),
             ));
         }
+        let SampleEntry::Av2 { visual, .. } = self.source.entry() else {
+            unreachable!("AV2 source entry")
+        };
         Ok(Some(MuxVideoConfig {
             codec: VideoCodecCommon::AV2,
             entry: SampleEntry::PreservedAv2(self.source.clone()),
-            width,
-            height,
+            width: visual.width.into(),
+            height: visual.height.into(),
             selected_layer: layer.map(str::to_owned),
             cenc_params: None,
         }))

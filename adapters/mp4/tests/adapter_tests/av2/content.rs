@@ -2,8 +2,8 @@
 //! sequence and tile data and add independent §5.15 CI vectors.
 
 use super::*;
-use codec_av2::content::{Av2ChromaPosition, Av2MatrixCoefficients};
-use mp4_formats::boxes::PixelAspectRatioBox;
+use codec_av2::content::{Av2ChromaPosition, Av2Color, Av2MatrixCoefficients};
+use mp4_formats::boxes::{PixelAspectRatioBox, PixelChannelId};
 
 pub(super) fn interpreted(payload: &'static [u8]) -> Av2TemporalUnit {
     let ci = Av2Obu::try_new(
@@ -211,4 +211,243 @@ fn unrepresentable_interpretations_cannot_replace_the_prepared_plan() {
     };
     *colour_primaries = 257; // not an eight-bit CICP code
     assert!(decode_sample_entry(entry).is_err());
+}
+
+// §§3.2.3.1, 3.3.4. Without nclx, the active point is the only colour
+// declaration. Both encodings select embedded layer 0 at temporal layer 0.
+const FULL_709: &[u8] = &[9, 0x48, 9, 0, 4, 3, 0x30, 4, 0x40, 0x40];
+const STUDIO_709: &[u8] = &[9, 0x48, 9, 0, 4, 3, 0x20, 4, 0x40, 0x40];
+const CLEAR_1: &[u8] = &[3, 0x48, 8, 0x40];
+const NO_COLOR: &[u8] = &[8, 0x48, 9, 0, 0, 2, 0, 0x44, 0x40];
+
+fn ops_movie(kind: Av2SampleEntryKind, ops: &[u8], later: &[&[u8]]) -> Vec<u8> {
+    let headers = [ops, &IVF[46..68]].concat();
+    let key = match kind {
+        Au02 => [headers.as_slice(), &IVF[68..286]].concat(),
+        Av02 => IVF[68..286].to_vec(),
+    };
+    let mut samples = vec![(1, key.as_slice())];
+    samples.extend(later.iter().map(|&sample| (1, sample)));
+    custom_stream(
+        kind,
+        |_, movie| {
+            let SampleEntry::Av2 {
+                config,
+                pixi,
+                visual_ext,
+                ..
+            } = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries[0]
+            else {
+                panic!()
+            };
+            visual_ext.colr = None;
+            if kind == Av02 {
+                // av02 requires pixi. Unspecified channels do not require
+                // the nclx box that would mask the OPS fallback (§3.2.3.2).
+                let mut channels = pixi.as_ref().unwrap().channels().to_vec();
+                for channel in &mut channels {
+                    channel.channel_idc = PixelChannelId::Unspecified;
+                }
+                *pixi =
+                    Some(Av2PixelInformationBox::try_new(Av2BitDepth::Eight, channels).unwrap());
+                let records = Av2ObuStream::decode_exact(headers.as_slice()).unwrap();
+                *config = OutOfBandAv2CodecConfigurationBox::try_new(records.obus)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            } else {
+                *pixi = None;
+            }
+        },
+        &samples,
+    )
+}
+
+// An effective change must publish a new configuration before the sample.
+// A repeated declaration at another physical offset must not republish it.
+fn published_colors(file: &[u8], count: usize) -> Vec<Option<Av2Color>> {
+    let mut reader = Mp4Demuxer::open(Cursor::new(file), Default::default()).unwrap();
+    let mut colors = Vec::new();
+    let mut last = None;
+    let mut pictures = 0;
+    while let Some(frame) = reader.next_frame().unwrap() {
+        match frame {
+            MediaFrame::VideoConfig { config, .. } => {
+                let VideoConfig::Av2(active) = *config else {
+                    panic!()
+                };
+                colors.push(active.color());
+                last = Some(active);
+            }
+            MediaFrame::Video {
+                payload: VideoFrameUnit::Av2 { unit },
+                ..
+            } => {
+                let config = unit.config().unwrap();
+                assert!(last.as_ref().unwrap().same_decoder_config(config));
+                assert_eq!(config.color().is_some(), config.content_is_external());
+                assert!(config.content_obu().is_none() && config.content_offset().is_none());
+                pictures += 1;
+            }
+            MediaFrame::Metadata { .. } => {}
+            _ => panic!(),
+        }
+    }
+    assert_eq!(pictures, count);
+    colors
+}
+
+#[test]
+fn ops_colour_persists_without_republication_and_roundtrips_through_annex_b() {
+    let color = Av2Color::try_new(1, 1, 1, true).unwrap();
+    for kind in [Au02, Av02] {
+        for repeated in [false, true] {
+            let delta = [if repeated { FULL_709 } else { &[] }, &IVF[300..530]].concat();
+            let wire = ops_movie(kind, FULL_709, &[&delta, &IVF[532..551]]);
+            assert_eq!(published_colors(&wire, 3), [Some(color)]);
+            let output = annex_b::extract(&wire);
+            assert_eq!(output.len(), 3);
+            let mut replay = Av2TemporalAssembler::default();
+            let mut offset = 0;
+            for (i, bytes) in output.iter().enumerate() {
+                let records = Av2ObuStream::decode_exact(bytes.clone()).unwrap();
+                assert_eq!(
+                    records
+                        .obus
+                        .iter()
+                        .filter(|o| o.content_interpretation().is_some())
+                        .count(),
+                    usize::from(i == 0)
+                );
+                for obu in records.obus {
+                    let len = obu.encoded_len();
+                    assert!(replay.push(offset, obu).unwrap().is_none());
+                    offset += len;
+                }
+                let unit = replay.finish().unwrap().unwrap();
+                assert_eq!(unit.config().unwrap().color(), Some(color));
+            }
+        }
+    }
+}
+
+#[test]
+fn ops_colour_uses_only_the_last_live_slot_in_the_sample_or_av2c() {
+    let studio = Av2Color::try_new(1, 1, 1, false).unwrap();
+    for kind in [Au02, Av02] {
+        for (update, expected) in [
+            (CLEAR_1, None),
+            (NO_COLOR, None),
+            (STUDIO_709, Some(studio)),
+        ] {
+            let ops = [FULL_709, update].concat();
+            let wire = ops_movie(kind, &ops, &[&IVF[300..530]]);
+            assert_eq!(published_colors(&wire, 2), [expected]);
+            let output = annex_b::extract(&wire);
+            let records = Av2ObuStream::decode_exact(output[0].clone()).unwrap();
+            let ci = records.obus.iter().find_map(Av2Obu::content_interpretation);
+            assert_eq!(ci.and_then(|v| v.color()), expected);
+        }
+    }
+}
+
+#[test]
+fn ops_colour_change_and_removal_take_effect_before_their_own_samples() {
+    let full = Av2Color::try_new(1, 1, 1, true).unwrap();
+    let studio = Av2Color::try_new(1, 1, 1, false).unwrap();
+    let replacement = [STUDIO_709, &IVF[300..530]].concat();
+    let clear = [CLEAR_1, &IVF[532..551]].concat();
+    let wire = ops_movie(Au02, FULL_709, &[&replacement, &clear]);
+    assert_eq!(published_colors(&wire, 3), [Some(full), Some(studio), None]);
+}
+
+#[test]
+fn typed_mux_cannot_leak_another_streams_ops_colour_across_a_closed_access_point() {
+    let key = |source: &mut Av2TemporalAssembler, offset, headers: &[u8]| {
+        let bytes = [headers, &IVF[46..286]].concat();
+        let records = Av2ObuStream::decode_exact(bytes.as_slice()).unwrap();
+        source.assemble_external_unit(offset, records.obus).unwrap()
+    };
+    let mut source = Av2TemporalAssembler::default();
+    let first = key(&mut source, 500, FULL_709);
+    let inherited = key(&mut source, 1000, &[]);
+    let unrelated = key(&mut Av2TemporalAssembler::default(), 1000, &[]);
+    // These two access points have identical physical samples. Only the
+    // first stream still carries ID 1 from the preceding coded sequence.
+    assert_eq!(
+        first.operating_point_colors(),
+        inherited.operating_point_colors()
+    );
+    assert!(unrelated.operating_point_colors().is_empty());
+    let mut wire = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new_with_av2_entry(&mut wire, Au02);
+    mux.write_frame(&configuration(&first)).unwrap();
+    mux.write_frame(&video(first, 0, 0)).unwrap();
+    assert!(matches!(
+        mux.write_frame(&video(unrelated, STEP, STEP)),
+        Err(Mp4AdapterError::Av2ConfigurationMismatch)
+    ));
+    mux.write_frame(&video(inherited, STEP, STEP)).unwrap();
+    assert_eq!(mux.finish().unwrap().video_frames, 2);
+    assert_eq!(
+        published_colors(wire.get_ref(), 2),
+        [Some(Av2Color::try_new(1, 1, 1, true).unwrap())]
+    );
+}
+
+#[test]
+fn independent_ops_colours_must_agree_until_the_conflicting_slot_is_cleared() {
+    let mut second = STUDIO_709.to_vec();
+    second[2] = 0x11; // ID 2, one point
+    for kind in [Av02, Au02] {
+        let active = [FULL_709, &second].concat();
+        let mut live = Fmp4StreamDemuxEngine::new(Default::default());
+        let mut out = Vec::new();
+        let failure = live
+            .push_bytes(&ops_movie(kind, &active, &[]), &mut out)
+            .unwrap_err();
+        assert!(
+            yams_diagnostics::typed_causes::<Mp4AdapterError>(&failure)
+                .any(|e| matches!(e, Mp4AdapterError::Av2ConfigurationMismatch))
+        );
+        assert!(!out.iter().any(MediaFrame::is_video));
+        let cleared = [active.as_slice(), CLEAR_1].concat();
+        assert_eq!(
+            published_colors(&ops_movie(kind, &cleared, &[]), 1),
+            [Some(Av2Color::try_new(1, 1, 1, false).unwrap())]
+        );
+    }
+}
+
+#[test]
+fn raw_remux_keeps_inherited_colour_without_an_nclx_or_repeated_ops() {
+    for kind in [Av02, Au02] {
+        let wire = ops_movie(kind, FULL_709, &[&IVF[300..530], &IVF[532..551]]);
+        let [declared] = remux::extents(&wire).try_into().unwrap();
+        let entry = mp4_adapter::mux::Av2RemuxEntry::decode_exact(declared.clone()).unwrap();
+        let mut reader = Mp4Demuxer::open(Cursor::new(&wire), Default::default()).unwrap();
+        let config = std::iter::from_fn(|| reader.next_frame().unwrap())
+            .find(|frame| matches!(frame, MediaFrame::VideoConfig { .. }))
+            .unwrap();
+        let mut target = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut target);
+        mux.write_av2_remux_config(&entry, &config).unwrap();
+        for (i, (_, payload)) in extract_top_level_boxes(&wire)
+            .into_iter()
+            .filter(|(tag, _)| *tag == FourCC::MDAT)
+            .enumerate()
+        {
+            let sample = RemuxSample {
+                payload,
+                ..raw(&[], i as u64, i == 0)
+            };
+            mux.write_sample(&config, sample).unwrap();
+        }
+        assert_eq!(mux.finish().unwrap().video_frames, 3);
+        assert_eq!(remux::extents(target.get_ref()), [declared]);
+        assert_eq!(
+            published_colors(target.get_ref(), 3),
+            [Some(Av2Color::try_new(1, 1, 1, true).unwrap())]
+        );
+    }
 }

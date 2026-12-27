@@ -45,6 +45,16 @@ pub enum Mp4AdapterError {
     #[error("AV2 sample does not match its active decoder parameters or presentation properties")]
     Av2ConfigurationMismatch,
 
+    #[error(
+        "AV2 output {actual_width}x{actual_height} exceeds the sample entry's {width}x{height} maximum"
+    )]
+    Av2SampleDimensions {
+        width: u16,
+        height: u16,
+        actual_width: u32,
+        actual_height: u32,
+    },
+
     #[error("AV2 sample sync declaration disagrees with its random access point")]
     Av2SyncMismatch,
 
@@ -214,6 +224,18 @@ impl Diagnostic for Mp4AdapterError {
             }
             Self::MissingAv2Brand => reason!("mp4.missing_av2_brand"),
             Self::Av2ConfigurationMismatch => reason!("mp4.av2_config_mismatch"),
+            Self::Av2SampleDimensions {
+                width,
+                height,
+                actual_width,
+                actual_height,
+            } => reason!(
+                "mp4.av2_sample_dimensions",
+                width,
+                height,
+                actual_width,
+                actual_height
+            ),
             Self::Av2SyncMismatch => reason!("mp4.av2_sync_mismatch"),
             Self::Av2Discontinuity => reason!("mp4.av2_input_discontinuity"),
             Self::Vp8(ref error) => return error.diagnostic(),

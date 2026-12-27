@@ -2,6 +2,7 @@
 //! sample extent, including when a TU spans several picture instructions.
 
 use super::*;
+use codec_av2::assembly::Av2RandomAccess;
 use mp4_adapter::demux::Av2AnnexBExtractor;
 
 pub(super) fn extract(bytes: &[u8]) -> Vec<Bytes> {
@@ -45,6 +46,173 @@ fn both_bindings_reconstruct_the_original_three_svt_units_in_decoding_order() {
             );
         }
     }
+}
+
+const BASIC: &[u8] = &[7, 0xa0, 0x1f, 0x11, 3, 0x41, 7, 0x80];
+const CANCEL_BASIC: &[u8] = &[4, 0x20, 0x28, 3, 0x80];
+
+fn open_key() -> Bytes {
+    // SVT key residual, with an independently decodable OLK frame header.
+    [
+        &[0xd9, 1, 0x14, 0xe8, 0x41, 8, 0x42, 0x20, 0, 0][..],
+        &IVF[77..286],
+    ]
+    .concat()
+    .into()
+}
+
+fn metadata_source() -> (Av2AnnexBExtractor, Av2TemporalAssembler) {
+    let record = [&[0, 1][..], BASIC, &IVF[46..68]].concat();
+    let mut body = VisualSampleEntryHeader::new(128, 96)
+        .encode_to_vec()
+        .unwrap();
+    body.extend(encode_raw_box(FourCC::PIXI, &[0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0x80]).unwrap());
+    body.extend(encode_raw_box(FourCC::COLR, b"nclx\0\x02\0\x02\0\x02\0").unwrap());
+    body.extend(encode_raw_box(FourCC::AV2C, &record).unwrap());
+    let entry = encode_raw_box(FourCC::AV02, &body).unwrap();
+    let mut source = Av2TemporalAssembler::default();
+    source
+        .install_external_parameters(2, &Av2ObuStream::decode_exact(&record[2..]).unwrap().obus)
+        .unwrap();
+    (Av2AnnexBExtractor::decode_exact(entry).unwrap(), source)
+}
+
+fn cancelled_open_stream() -> Vec<u8> {
+    let (mut extractor, mut source) = metadata_source();
+    let mut cold = source.clone();
+    let key = [CANCEL_BASIC, &IVF[68..286]].concat();
+    let first = source
+        .assemble_external_unit(100, Av2ObuStream::decode_exact(&key[..]).unwrap().obus)
+        .unwrap();
+    let open = open_key();
+    let olk = Av2Obu::decode_exact(open.clone()).unwrap();
+    let next = source
+        .assemble_external_unit(400, vec![olk.clone()])
+        .unwrap();
+    let revived = cold.assemble_external_unit(400, vec![olk]).unwrap();
+    assert_eq!(next.random_access(), Av2RandomAccess::RequiresContext);
+    assert!(next.frames()[0].metadata().is_empty());
+    assert_eq!(revived.random_access(), Av2RandomAccess::OpenOrSwitch);
+    assert!(!revived.frames()[0].same_metadata(&next.frames()[0]));
+    assert!(!source.same_metadata_state(&cold));
+    let header = configuration(&first);
+    assert!(matches!(
+        extractor.extract_sample(&header, 400, open.clone()),
+        Err(Mp4AdapterError::UnsupportedCodec(_))
+    ));
+    let first_out = extractor
+        .extract_sample(&header, 100, key.clone().into())
+        .unwrap();
+    assert_eq!(
+        first_out,
+        [&IVF[44..46], BASIC, &IVF[46..68], &key].concat()
+    );
+    assert!(
+        extractor
+            .extract_sample(&configuration(&gray()), 400, open.clone())
+            .is_err()
+    );
+    // A physical inline copy that revives the cancelled value is not
+    // optional under §3.3.2. The failed attempt cannot advance the bank.
+    let revived = [BASIC, &IVF[46..68], &open].concat();
+    assert!(matches!(
+        extractor.extract_sample(&header, 400, revived.into()),
+        Err(Mp4AdapterError::Av2ConfigurationMismatch)
+    ));
+    let next_out = extractor
+        .extract_sample(&header, 400, open.clone())
+        .unwrap();
+    assert_eq!(next_out, [&IVF[44..68], &open[..]].concat());
+    let mut projected = Av2TemporalAssembler::default();
+    let mut offset = 0;
+    for (encoded, expected) in [(&first_out, &first), (&next_out, &next)] {
+        for obu in Av2ObuStream::decode_exact(encoded.clone()).unwrap().obus {
+            let len = obu.encoded_len();
+            assert!(projected.push(offset, obu).unwrap().is_none());
+            offset += len;
+        }
+        let actual = projected.finish().unwrap().unwrap();
+        assert!(actual.frames()[0].same_metadata(&expected.frames()[0]));
+        if expected.random_access() == Av2RandomAccess::RequiresContext {
+            assert_eq!(actual.random_access(), Av2RandomAccess::OpenOrSwitch);
+        }
+    }
+    assert!(source.same_metadata_state(&projected));
+    // A genuine new CVS must receive the external declaration again.
+    let restarted = extractor
+        .extract_sample(&header, 700, Bytes::from_static(&IVF[68..286]))
+        .unwrap();
+    assert_eq!(restarted, [&IVF[44..46], BASIC, &IVF[46..286]].concat());
+    [first_out, next_out].concat()
+}
+
+#[test]
+fn an_open_key_does_not_revive_cancelled_external_basic_metadata() {
+    cancelled_open_stream();
+}
+
+#[test]
+fn an_open_key_still_depends_on_an_in_band_replacement() {
+    const LOCAL: &[u8] = &[6, 0x20, 0x21, 3, 0x41, 9, 0x80];
+    let (mut extractor, mut source) = metadata_source();
+    let key = [LOCAL, &IVF[68..286]].concat();
+    let first = source
+        .assemble_external_unit(100, Av2ObuStream::decode_exact(&key[..]).unwrap().obus)
+        .unwrap();
+    let open = open_key();
+    let next = source
+        .assemble_external_unit(400, vec![Av2Obu::decode_exact(open.clone()).unwrap()])
+        .unwrap();
+    assert_eq!(next.random_access(), Av2RandomAccess::RequiresContext);
+    assert_eq!(
+        next.frames()[0].metadata()[0]
+            .obu()
+            .encode_to_vec()
+            .unwrap(),
+        LOCAL
+    );
+    let header = configuration(&first);
+    let key_out = extractor.extract_sample(&header, 100, key.into()).unwrap();
+    let open_out = extractor
+        .extract_sample(&header, 400, open.clone())
+        .unwrap();
+    assert_eq!(open_out, [&IVF[44..68], &open[..]].concat());
+    let mut projected = Av2TemporalAssembler::default();
+    let mut offset = 0;
+    for obu in Av2ObuStream::decode_exact([key_out, open_out].concat().as_slice())
+        .unwrap()
+        .obus
+    {
+        let length = obu.encoded_len();
+        projected.push(offset, obu).unwrap();
+        offset += length;
+    }
+    let emitted = projected.finish().unwrap().unwrap();
+    assert_eq!(emitted.random_access(), Av2RandomAccess::RequiresContext);
+    assert!(emitted.frames()[0].same_metadata(&next.frames()[0]));
+    assert!(source.same_metadata_state(&projected));
+}
+
+#[test]
+fn an_open_key_with_uncancelled_external_metadata_keeps_its_cold_start_value() {
+    let (mut extractor, mut source) = metadata_source();
+    let first = source
+        .assemble_external_unit(100, vec![Av2Obu::decode_exact(&IVF[68..286]).unwrap()])
+        .unwrap();
+    let open = open_key();
+    let next = source
+        .assemble_external_unit(400, vec![Av2Obu::decode_exact(open.clone()).unwrap()])
+        .unwrap();
+    assert_eq!(next.random_access(), Av2RandomAccess::OpenOrSwitch);
+    assert_eq!(next.frames()[0].metadata().len(), 1);
+    let header = configuration(&first);
+    extractor
+        .extract_sample(&header, 100, Bytes::from_static(&IVF[68..286]))
+        .unwrap();
+    let out = extractor
+        .extract_sample(&header, 400, open.clone())
+        .unwrap();
+    assert_eq!(out, [&IVF[44..46], BASIC, &IVF[46..68], &open[..]].concat());
 }
 
 #[test]
@@ -339,6 +507,10 @@ fn avm_decodes_reconstructed_samples_and_the_original_ivf_to_identical_pixels() 
     let original = decode(IVF);
     let picture = 128 * 96 * 3 / 2;
     assert_eq!(original.len(), 3 * picture);
+    let restarted = decode(&cancelled_open_stream());
+    assert_eq!(restarted.len(), 2 * picture);
+    assert!(restarted[..picture] == original[..picture]);
+    assert!(restarted[picture..] == original[..picture]);
     for kind in [Av02, Au02] {
         for fragmented in [false, true] {
             let file = encoded(kind, fragmented, &av2_frames());

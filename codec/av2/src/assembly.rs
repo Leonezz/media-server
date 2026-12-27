@@ -16,6 +16,7 @@ use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     frame::{Av2Continuation, Av2FrameInfo},
     obu::{Av2Obu, Av2ObuBudget, Av2ObuHeader, Av2ObuStream, Av2ObuType},
+    ops::Av2OperatingPointColor,
     seq::Av2TileGrid,
 };
 pub use config::Av2FrameConfig;
@@ -247,6 +248,7 @@ pub struct Av2TemporalUnit {
     position: Av2AssemblyPosition,
     obus: Vec<Av2LocatedObu>,
     frames: Vec<Av2CodedFrame>,
+    operating_point_colors: Box<[Av2OperatingPointColor]>,
     encoded_len: usize,
     random_access: Av2RandomAccess,
 }
@@ -277,6 +279,12 @@ impl Av2TemporalUnit {
     }
     pub fn frames(&self) -> &[Av2CodedFrame] {
         &self.frames
+    }
+    /// Active OPS colours after all declarations in this TU, for points
+    /// targeting at least one of its extended layers. Sorted by declaring
+    /// extended layer, OPS ID and point index. Later updates cannot change them.
+    pub fn operating_point_colors(&self) -> &[Av2OperatingPointColor] {
+        &self.operating_point_colors
     }
     pub const fn encoded_len(&self) -> usize {
         self.encoded_len
@@ -323,7 +331,9 @@ impl Av2TemporalUnit {
                     .saturating_add(frame.syntax_heap_bytes())
             }));
         let identities = (1 + usize::from(self.previous.is_some())) * 2 * size_of::<usize>();
-        identities.saturating_add(bytes.fold(records.saturating_add(frames), usize::saturating_add))
+        identities
+            .saturating_add(size_of_val(self.operating_point_colors()))
+            .saturating_add(bytes.fold(records.saturating_add(frames), usize::saturating_add))
     }
 }
 

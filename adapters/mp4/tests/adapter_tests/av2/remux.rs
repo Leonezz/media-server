@@ -61,6 +61,153 @@ fn read(bytes: &[u8]) -> Vec<MediaFrame> {
 }
 
 #[test]
+fn output_must_fit_the_selected_entry_before_delivery_extraction_or_copy() {
+    use mp4_adapter::demux::Av2AnnexBExtractor;
+    let frames = av2_frames();
+    let header = &frames[0];
+    let MediaFrame::Video {
+        payload: VideoFrameUnit::Av2 { unit },
+        ..
+    } = &frames[1]
+    else {
+        panic!()
+    };
+    for (kind, start, width, height) in
+        [(Au02, 46, 64, 64), (Av02, 68, 127, 96), (Au02, 46, 128, 95)]
+    {
+        let key = &IVF[start..286];
+        let wire = custom_stream(
+            kind,
+            |_, movie| {
+                let entries = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries;
+                entries.push(entries[0].clone());
+                let SampleEntry::Av2 { visual, .. } = &mut entries[0] else {
+                    panic!()
+                };
+                visual.width = width;
+                visual.height = height;
+            },
+            &[(1, key), (2, key)],
+        );
+        let mismatch = |error: &Mp4AdapterError| {
+            assert!(
+                yams_diagnostics::typed_causes::<Mp4AdapterError>(error).any(|e| matches!(
+                    e,
+                    Mp4AdapterError::Av2SampleDimensions {
+                        width: w,
+                        height: h,
+                        actual_width: 128,
+                        actual_height: 96
+                    } if (*w, *h) == (width, height)
+                )),
+                "{error:?}"
+            );
+        };
+        let mut file = Mp4Demuxer::open(Cursor::new(&wire), Default::default()).unwrap();
+        assert!(matches!(
+            file.next_frame().unwrap(),
+            Some(MediaFrame::Metadata { .. })
+        ));
+        mismatch(&file.next_frame().unwrap_err());
+        let valid = file.next_frame_with_source().unwrap().unwrap();
+        assert!(matches!(valid.frame, MediaFrame::VideoConfig { .. }));
+        assert_eq!(valid.source.unwrap().generation, 1);
+        assert!(matches!(
+            file.next_frame().unwrap(),
+            Some(MediaFrame::Video { .. })
+        ));
+        let mut pipe =
+            Fmp4StreamDemuxer::open(NoSeek(Cursor::new(&wire)), Default::default()).unwrap();
+        assert!(matches!(
+            pipe.next_frame().unwrap(),
+            Some(MediaFrame::Metadata { .. })
+        ));
+        mismatch(&pipe.next_frame().unwrap_err());
+        assert!(matches!(
+            pipe.next_frame().unwrap(),
+            Some(MediaFrame::VideoConfig { .. })
+        ));
+
+        let [bad, good] = extents(&wire).try_into().unwrap();
+        let mut extractor = Av2AnnexBExtractor::decode_exact(bad.clone()).unwrap();
+        mismatch(
+            &extractor
+                .extract_sample(header, start as u64, Bytes::from_static(key))
+                .unwrap_err(),
+        );
+        let bad = Av2RemuxEntry::decode_exact(bad).unwrap();
+        let good = Av2RemuxEntry::decode_exact(good).unwrap();
+        bad.validate_config(header).unwrap();
+        mismatch(&bad.validate_sample_dimensions(unit).unwrap_err());
+        good.validate_sample_dimensions(unit).unwrap();
+        let mut target = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut target);
+        mux.write_av2_remux_config(&bad, header).unwrap();
+        mismatch(&mux.write_sample(header, raw(key, 0, true)).unwrap_err());
+        mux.write_av2_remux_config(&good, header).unwrap();
+        mux.write_sample(header, raw(key, 0, true)).unwrap();
+        assert_eq!(mux.finish().unwrap().video_frames, 1);
+        assert_eq!(extents(target.get_ref()).len(), 1);
+    }
+}
+
+#[test]
+fn a_later_in_band_sequence_still_obeys_the_same_visual_limits() {
+    let wire = custom_stream(
+        Au02,
+        |_, movie| {
+            let SampleEntry::Av2 { visual, .. } =
+                &mut movie.tracks[0].mdia.minf.stbl.stsd.entries[0]
+            else {
+                panic!()
+            };
+            visual.width = 127;
+        },
+        &[
+            (1, &GRAY[2..]),
+            (1, &IVF[46..286]),
+            (1, &IVF[300..530]),
+            (1, &GRAY[2..]),
+        ],
+    );
+    let mut reader = Mp4Demuxer::open(Cursor::new(&wire), Default::default()).unwrap();
+    assert!(matches!(
+        reader.next_frame().unwrap(),
+        Some(MediaFrame::Metadata { .. })
+    ));
+    assert!(matches!(
+        reader.next_frame().unwrap(),
+        Some(MediaFrame::VideoConfig { .. })
+    ));
+    assert!(matches!(
+        reader.next_frame().unwrap(),
+        Some(MediaFrame::Video { .. })
+    ));
+    let oversized = reader.next_frame().unwrap_err();
+    assert!(
+        yams_diagnostics::typed_causes::<Mp4AdapterError>(&oversized).any(|e| matches!(
+            e,
+            Mp4AdapterError::Av2SampleDimensions {
+                width: 127,
+                actual_width: 128,
+                ..
+            }
+        ))
+    );
+    let dependent = reader.next_frame().unwrap_err();
+    assert!(matches!(
+        yams_diagnostics::find_source::<Av2CodecError>(&dependent),
+        Some(Av2CodecError::Assembly {
+            problem: Av2AssemblyError::MissingSequence(0),
+            ..
+        })
+    ));
+    let resumed = reader.next_frame_with_source().unwrap().unwrap();
+    assert_eq!(resumed.source.unwrap().generation, 2);
+    assert!(matches!(resumed.frame, MediaFrame::VideoConfig { .. }));
+}
+
+#[test]
 fn copied_entries_keep_original_children_and_selected_media_in_both_bindings() {
     for (kind, properties, first) in [
         (Au02, false, 46),

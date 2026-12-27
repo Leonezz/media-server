@@ -21,7 +21,7 @@ use wire_codec::{ByteWriter, WireDecode, WireEncode};
 use crate::{
     av2,
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    track::{DecodedTrackConfig, decode_sample_entry},
+    track::{DecodedTrackConfig, decode_sample_entry, validate_av2_sample_dimensions},
 };
 
 /// A single AV2 sample description and its two decoding histories. The
@@ -35,7 +35,7 @@ pub struct Av2AnnexBExtractor {
     has_nclx: bool,
     clli: Option<Av2HdrCll>,
     mdcv: Option<Av2HdrMdcv>,
-    dimensions: (u32, u32),
+    dimensions: (u16, u16),
     source: Av2TemporalAssembler,
     elementary: Av2TemporalAssembler,
     // Each reader shares its own immutable bank across samples. Remember
@@ -124,7 +124,7 @@ impl Av2AnnexBExtractor {
                 luminance_max: c.max_display_mastering_luminance,
                 luminance_min: c.min_display_mastering_luminance,
             }),
-            dimensions: (width.into(), height.into()),
+            dimensions: (width, height),
             elementary: Av2TemporalAssembler::default(),
             agreement: None,
             written: 0,
@@ -156,7 +156,8 @@ impl Av2AnnexBExtractor {
             source_offset,
             payload,
         )?;
-        let input = av2::apply_content(input, self.content, self.has_nclx, first)?;
+        validate_av2_sample_dimensions(&input, self.dimensions.0, self.dimensions.1)?;
+        let input = av2::apply_content(input, self.content, self.has_nclx)?;
         if first && !input.is_closed_random_access() {
             return Err(Mp4AdapterError::UnsupportedCodec(
                 "AV2 extraction must begin at a closed random access point".into(),
@@ -171,9 +172,6 @@ impl Av2AnnexBExtractor {
             || expected.content_obu().is_some()
             || (self.binding.kind() == Av2SampleEntryKind::Au02
                 && (expected.sequence_is_external() || expected.external_parameters().len() != 0))
-            || input
-                .display_size()
-                .is_some_and(|(w, h)| w > self.dimensions.0 || h > self.dimensions.1)
         {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
         }
@@ -184,10 +182,12 @@ impl Av2AnnexBExtractor {
         self.verify_hdr(&output)?;
         if !source.same_metadata_state(&elementary)
             || av2::active(&output)?.content_interpretation() != selected.content_interpretation()
-            || input.random_access() != output.random_access()
             || input.ends_previous_multistream() != output.ends_previous_multistream()
         {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+        if input.random_access() != output.random_access() {
+            self.verify_cold_metadata(&input, &output, &elementary)?;
         }
         let mut bytes = BytesMut::with_capacity(output.encoded_len());
         ByteWriter::new(&mut bytes).transaction(|writer| {
@@ -203,6 +203,80 @@ impl Av2AnnexBExtractor {
         self.source = source;
         self.elementary = elementary;
         Ok(bytes.freeze())
+    }
+
+    // A sequential OLK/RAS keeps metadata history. A fresh MP4 reader,
+    // however, would install av2C and can revive a cancelled value. Only
+    // accept a classification change if two independent cold assemblies
+    // differing solely in external metadata demonstrate that exact effect.
+    // The two actual histories and selected frames were compared above.
+    fn verify_cold_metadata(
+        &self,
+        input: &Av2TemporalUnit,
+        output: &Av2TemporalUnit,
+        elementary: &Av2TemporalAssembler,
+    ) -> Mp4AdapterResult<()> {
+        if !continues_metadata(input)
+            || output.random_access() != Av2RandomAccess::OpenOrSwitch
+            || !self
+                .binding
+                .obus()
+                .iter()
+                .any(|obu| obu.metadata().is_some())
+        {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+        let sample = || {
+            input
+                .obus()
+                .iter()
+                .map(|r| &r.obu)
+                .filter(|obu| Av2Sample::configuration_order(obu).is_none())
+                .cloned()
+                .collect()
+        };
+        let headers: Vec<_> = self
+            .binding
+            .obus()
+            .iter()
+            .filter(|obu| obu.metadata().is_none())
+            .cloned()
+            .collect();
+        let mut stripped = Av2TemporalAssembler::default();
+        stripped
+            .install_external_parameters(0, &headers)
+            .map_err(|_| Mp4AdapterError::Av2ConfigurationMismatch)?;
+        drop(headers);
+        let offset = input.obus()[0].offset;
+        let fresh = stripped
+            .assemble_external_unit(offset, sample())
+            .map_err(|_| Mp4AdapterError::Av2ConfigurationMismatch)?;
+        if fresh.random_access() != output.random_access()
+            || fresh
+                .frames()
+                .iter()
+                .any(|frame| frame.info().missing_reference_history())
+            || !stripped.same_metadata_state(elementary)
+        {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+        av2::verify_projection(&fresh, output)?;
+        let mut complete = av2::bind(&self.binding, 0)?;
+        let original = complete
+            .assemble_external_unit(offset, sample())
+            .map_err(|_| Mp4AdapterError::Av2ConfigurationMismatch)?;
+        if original.random_access() != fresh.random_access()
+            || original.frames().len() != fresh.frames().len()
+            || (original
+                .frames()
+                .iter()
+                .zip(fresh.frames())
+                .all(|(a, b)| a.same_metadata(b))
+                && complete.same_metadata_state(&stripped))
+        {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+        Ok(())
     }
 
     // §3.2.3 permits clli and mdcv, but §3.3.3 supplies no CI mapping.
@@ -241,11 +315,15 @@ impl Av2AnnexBExtractor {
     ) -> Mp4AdapterResult<Av2TemporalUnit> {
         let delimiter = Av2Obu::try_new(Av2ObuHeader::new(Kind::TemporalDelimiter), Bytes::new())?;
         let external = self.binding.kind() == Av2SampleEntryKind::Av02;
-        // §3.4.1 step 2 and its note. Restore the complete declaration
-        // on entry and every access point. Replaying global metadata on
-        // dependent pictures could undo a cancellation or repeat an event.
+        // §3.4.1 step 2 and its note. Restore HLS at every access point
+        // (§7.3.8). During sequential decoding an OLK does not start a
+        // new coded sequence (§7.4.4). Replaying metadata from av2C on
+        // a context-dependent access could undo a prior cancellation.
         let access = input.random_access() != Av2RandomAccess::NotSignalled;
-        let declarations = if access { self.binding.obus() } else { &[] };
+        let continue_metadata = continues_metadata(input);
+        let declarations = if access { self.binding.obus() } else { &[] }
+            .iter()
+            .filter(|obu| !continue_metadata || obu.metadata().is_none());
         let ci = if access {
             let header = input.frames()[0].header();
             av2::active(input)?
@@ -287,4 +365,12 @@ impl Av2AnnexBExtractor {
             .finish()?
             .ok_or(Mp4AdapterError::Av2ConfigurationMismatch)
     }
+}
+
+fn continues_metadata(unit: &Av2TemporalUnit) -> bool {
+    unit.random_access() == Av2RandomAccess::RequiresContext
+        && unit
+            .frames()
+            .iter()
+            .any(|f| matches!(f.header().obu_type, Kind::OpenLoopKey | Kind::RasFrame))
 }

@@ -2138,3 +2138,153 @@ fn multistream_allocations_apply_in_addition_to_the_native_level() {
         .unwrap();
     assert_eq!(first.frames()[0].display_size(), Some((672, 64)));
 }
+
+// §6.10.1. Local ID 1, BT.709 preset, full range. The point selects
+// embedded and temporal layer zero. The second vector changes range only.
+const COLOR_FULL: &[u8] = &[9, 0x48, 9, 0, 4, 3, 0x30, 4, 0x40, 0x40];
+const COLOR_STUDIO: &[u8] = &[9, 0x48, 9, 0, 4, 3, 0x20, 4, 0x40, 0x40];
+
+#[test]
+fn operating_point_colors_survive_tu_and_sequence_boundaries_with_their_original_source() {
+    let mut a = Av2TemporalAssembler::default();
+    let first = a
+        .assemble_external_unit(500, vec![obu(COLOR_FULL), sequence(), key()])
+        .unwrap();
+    let [active] = first.operating_point_colors() else {
+        panic!()
+    };
+    assert_eq!(active.source.set, source(500, false));
+    assert_eq!(active.source.op_index, 0);
+    assert_eq!(active.xlayer_map, 1);
+    assert_eq!(
+        active.info.color(),
+        Some(Av2Color::try_new(1, 1, 1, true).unwrap())
+    );
+    // Raw assembly must not manufacture a CI or an external property.
+    assert!(first.config().unwrap().content_interpretation().is_none());
+    let next = a.assemble_external_unit(1000, vec![regular()]).unwrap();
+    assert_eq!(next.operating_point_colors(), &[*active]);
+    assert!(a.parameter_offsets().any(|p| p == 500));
+    let new_cvs = a
+        .assemble_external_unit(1500, vec![sequence(), key()])
+        .unwrap();
+    assert_eq!(new_cvs.operating_point_colors(), &[*active]);
+    // The previous set still informs colour, but is unavailable for a
+    // new timing reference by a decoder starting at this access point.
+    invalid_at(
+        a.clone()
+            .assemble_external_unit(2000, vec![obu(BRT_ONE), regular()]),
+        2000,
+        "br_ops_id",
+    );
+    let revised = a
+        .assemble_external_unit(2000, vec![obu(COLOR_STUDIO), regular()])
+        .unwrap();
+    let [current] = revised.operating_point_colors() else {
+        panic!()
+    };
+    assert_eq!(current.source.set, source(2000, false));
+    assert!(!current.info.ops_full_range_flag);
+    assert!(first.operating_point_colors()[0].info.ops_full_range_flag);
+    assert!(!a.parameter_offsets().any(|p| p == 500));
+
+    // Same OBU count, identical frame and identical allocation for the
+    // parsed point. Beyond wire length only the retained colour differs.
+    let bare = Av2TemporalAssembler::default()
+        .assemble_external_unit(500, vec![obu(SIMPLE), sequence(), key()])
+        .unwrap();
+    assert!(bare.operating_point_colors().is_empty());
+    assert_eq!(
+        first.retained_heap_bytes() - first.encoded_len(),
+        bare.retained_heap_bytes() - bare.encoded_len()
+            + size_of_val(first.operating_point_colors())
+    );
+}
+
+#[test]
+fn active_colors_obey_independent_namespaces_point_indices_and_global_masks() {
+    // No per-layer PTL or embedded maps. Only the 31-bit global mask
+    // identifies the target layers, even though the per-layer list is empty.
+    let global = |mask: u8| obu(&[12, 0xc8, 31, 9, 0, 4, 5, 0x30, 0, 0, 0, mask << 3, 0x40]);
+    let pair = obu(&[13, 0x48, 10, 0, 4, 3, 0x30, 4, 0x40, 3, 0x20, 4, 0x40, 0x40]);
+    let mut second = COLOR_FULL.to_vec();
+    second[2] = 0x11;
+    let mut a = Av2TemporalAssembler::default();
+    let initial = a
+        .assemble_external_unit(100, vec![global(5), obu(&second), pair, sequence(), key()])
+        .unwrap();
+    let colors = initial.operating_point_colors();
+    assert_eq!(
+        colors
+            .iter()
+            .map(|c| (
+                c.source.set.xlayer_id,
+                c.source.set.ops_id,
+                c.source.op_index,
+                c.source.set.offset,
+                c.xlayer_map,
+                c.info.ops_full_range_flag
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (0, 1, 0, 123, 1, true),
+            (0, 1, 1, 123, 1, false),
+            (0, 2, 0, 113, 1, true),
+            (G, 1, 0, 100, 5, true)
+        ]
+    );
+    for (update, remaining) in [(SIMPLE, 2), (CLEAR, 2), (RESET, 1), (GLOBAL_RESET, 0)] {
+        let next = a
+            .clone()
+            .assemble_external_unit(500, vec![obu(update), regular()])
+            .unwrap();
+        assert_eq!(
+            next.operating_point_colors(),
+            &colors[colors.len() - remaining..]
+        );
+    }
+    let other = a
+        .assemble_external_unit(500, vec![global(2), regular()])
+        .unwrap();
+    assert_eq!(other.operating_point_colors(), &colors[..3]);
+    assert!(a.parameter_offsets().any(|p| p == 500));
+}
+
+#[test]
+fn failed_updates_and_skipped_leading_pictures_cannot_replace_external_colors() {
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(20, &[obu(COLOR_FULL), sequence()])
+        .unwrap();
+    let open = obu(&[8, 0x14, 0xe0, 0x40, 0, 0x7c, 0, 0, 0xb0]);
+    let leading = obu(&[8, 0x18, 0xe8, 0x0d, 7, 0xc0, 0, 0, 0xb0]);
+    let first = a.assemble_external_unit(100, vec![open]).unwrap();
+    let [external] = first.operating_point_colors() else {
+        panic!()
+    };
+    assert_eq!(external.source.set, source(20, true));
+    let skipped = a
+        .assemble_external_unit(200, vec![obu(COLOR_STUDIO), leading])
+        .unwrap();
+    assert_eq!(
+        skipped.operating_point_colors()[0].source.set,
+        source(200, false)
+    );
+    let restored = a.assemble_external_unit(300, vec![regular()]).unwrap();
+    assert_eq!(restored.operating_point_colors(), &[*external]);
+    invalid_at(
+        a.assemble_external_unit(600, vec![obu(CLEAR), obu(BRT_ONE), key()]),
+        600 + CLEAR.len(),
+        "br_ops_id",
+    );
+    let retry = a.assemble_external_unit(900, vec![key()]).unwrap();
+    assert_eq!(retry.operating_point_colors(), &[*external]);
+    let replaced = a
+        .assemble_external_unit(1200, vec![obu(COLOR_STUDIO), regular()])
+        .unwrap();
+    assert_eq!(
+        replaced.operating_point_colors()[0].source.set,
+        source(1200, false)
+    );
+    assert!(!a.parameter_offsets().any(|p| p == 20));
+    assert!(first.operating_point_colors()[0].info.ops_full_range_flag);
+}

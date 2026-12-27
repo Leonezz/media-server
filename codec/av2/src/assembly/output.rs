@@ -102,6 +102,20 @@ impl<T> Av2OutputOrder<T> {
         *self = Self::default();
     }
 
+    /// Consume an old scheduler when a continuous track replaces the assembler
+    /// and its out-of-band parameter sets. Only a validated, single-stream CLK
+    /// proves the release of earlier pictures (§7.21.6). A gap or EOF supplies
+    /// no such proof. Callers must discard the scheduler at any discontinuity.
+    pub fn finish_before_reconfiguration(mut self, successor: &Av2TemporalUnit) -> Vec<T> {
+        let mut before = Vec::new();
+        if successor.is_closed_random_access()
+            && let Some(layer) = self.layers.get_mut(&0)
+        {
+            layer.flush(None, &mut before);
+        }
+        before
+    }
+
     /// Observe a complete TU in decoding order. The closure supplies a producer
     /// ID for a zero-based index into `unit.frames()`. Results have the same
     /// length and order as that slice. The returned IDs are those of the

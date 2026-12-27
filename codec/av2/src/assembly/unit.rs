@@ -768,6 +768,15 @@ pub(super) fn assemble(
         .activate_external_models(checked)?;
     parameters.routing.finish_temporal_unit()?;
     parameters.finish_metadata(unit.frame_layers, &unit.global_metadata, metadata_updates)?;
+    // Each OPS header precedes the pictures it governs. Snapshot the
+    // surviving colours once per TU, without retaining the whole OPS bank.
+    let mut colors = Vec::new();
+    for color in parameters.operating_points.colors(unit.frame_layers) {
+        unit.frame_budget
+            .charge(size_of_val(&color))
+            .map_err(|e| e.at(color.source.set.offset))?;
+        colors.push(color);
+    }
     let frames = unit.frames;
     let random_access = classify(&obus, &frames);
     Ok(Av2TemporalUnit {
@@ -776,6 +785,7 @@ pub(super) fn assemble(
         position: Default::default(),
         obus,
         frames,
+        operating_point_colors: colors.into_boxed_slice(),
         encoded_len,
         random_access,
     })

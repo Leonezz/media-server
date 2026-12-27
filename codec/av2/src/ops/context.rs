@@ -1,5 +1,5 @@
 //! Decoder-order bindings for AV2 §§6.10, 6.11 and 7.3.8.5.
-//! In-band updates retain resolved maps, per-layer limits and their sources. External
+//! In-band updates retain resolved maps, colours, limits and their sources. External
 //! definitions also retain the original syntax to recognize identical repetitions.
 //! Inheriting a map copies its resolved value, never a mutable slot or an
 //! unbounded chain of references to superseded sets.
@@ -7,8 +7,9 @@
 use std::sync::Arc;
 
 use super::{
-    Av2BufferRemovalTiming, Av2OperatingPointLayers, Av2OperatingPointSet, Av2OpsLayerReference,
-    Av2OpsLayerSource, Av2OpsMlayerInfo, Av2OpsProfileTierLevel, MAX_POINTS, OPS_ID_BITS,
+    Av2BufferRemovalTiming, Av2OperatingPointLayers, Av2OperatingPointSet, Av2OpsColorInfo,
+    Av2OpsLayerReference, Av2OpsLayerSource, Av2OpsMlayerInfo, Av2OpsProfileTierLevel, MAX_POINTS,
+    OPS_ID_BITS,
 };
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
@@ -40,6 +41,17 @@ impl Av2OperatingPointSetSource {
 pub struct Av2OperatingPointSource {
     pub set: Av2OperatingPointSetSource,
     pub op_index: u8,
+}
+
+/// Colour declaration of one active point (§§6.10.1, 6.10.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Av2OperatingPointColor {
+    /// The declaring set and point, independently of any inherited layer map.
+    pub source: Av2OperatingPointSource,
+    /// Selected extended layers. A local set selects only its own layer.
+    pub xlayer_map: u32,
+    /// Original selector, explicit values when present and range flag.
+    pub info: Av2OpsColorInfo,
 }
 
 /// The exact layer map used by a point, its original explicit declaration
@@ -77,6 +89,10 @@ struct ActivePoint {
     // requirements even when ops_mlayer_info_idc is zero.
     profiles: Box<[(u8, Av2OpsProfileTierLevel)]>,
     configuration: Option<Av2LcrConfiguration>,
+    // Global points can signal colour and a target mask without any
+    // per-layer syntax. Neither the PTL nor the map list implies this mask.
+    xlayer_map: u32,
+    color: Option<Av2OpsColorInfo>,
 }
 
 impl ActivePoint {
@@ -122,6 +138,16 @@ fn inherit(
 }
 
 impl ActiveSet {
+    fn bindings(&self) -> impl Iterator<Item = (Av2OperatingPointSource, &ActivePoint)> {
+        self.points.iter().enumerate().map(|(index, point)| {
+            let source = Av2OperatingPointSource {
+                set: self.source,
+                op_index: index as u8,
+            };
+            (source, point)
+        })
+    }
+
     fn resolve(
         sets: &[Self],
         source: Av2OperatingPointSetSource,
@@ -142,12 +168,15 @@ impl ActiveSet {
             };
             let mut profiles = Vec::new();
             let mut configuration = None;
-            let maps = match &point.layers {
+            let (xlayer_map, maps) = match &point.layers {
                 Av2OperatingPointLayers::Local(layer) => {
                     if let Some(ptl) = layer.ops_seq_profile_tier_level_info {
                         profiles.push((source.xlayer_id, ptl));
                     }
-                    vec![explicit(source.xlayer_id, layer.ops_mlayer_info)]
+                    (
+                        1 << source.xlayer_id,
+                        vec![explicit(source.xlayer_id, layer.ops_mlayer_info)],
+                    )
                 }
                 Av2OperatingPointLayers::Global(global) => {
                     configuration = global.ops_aggregate_info.map(|a| a.ops_config_idc);
@@ -165,10 +194,12 @@ impl ActiveSet {
                             }
                         });
                     }
-                    maps
+                    (global.ops_xlayer_map, maps)
                 }
             };
             points.push(ActivePoint {
+                xlayer_map,
+                color: point.ops_color_info,
                 maps: maps.into_boxed_slice(),
                 profiles: profiles.into_boxed_slice(),
                 configuration,
@@ -510,13 +541,21 @@ impl Av2OperatingPointContext {
         self.active
             .iter()
             .filter(move |s| s.source.xlayer_id == x || s.source.xlayer_id == GLOBAL_XLAYER_ID)
-            .flat_map(move |s| {
-                s.points.iter().enumerate().map(move |(i, point)| {
-                    let source = Av2OperatingPointSource {
-                        set: s.source,
-                        op_index: i as u8,
-                    };
-                    (source, point)
+            .flat_map(ActiveSet::bindings)
+    }
+
+    // §6.10.1 persists across CVS boundaries. Availability for a new
+    // reference after random access is not a reset of the active colours.
+    pub(crate) fn colors(&self, frame_layers: u32) -> impl Iterator<Item = Av2OperatingPointColor> {
+        self.active
+            .iter()
+            .flat_map(ActiveSet::bindings)
+            .filter(move |(_, point)| point.xlayer_map & frame_layers != 0)
+            .filter_map(|(source, point)| {
+                Some(Av2OperatingPointColor {
+                    source,
+                    xlayer_map: point.xlayer_map,
+                    info: point.color?,
                 })
             })
     }
