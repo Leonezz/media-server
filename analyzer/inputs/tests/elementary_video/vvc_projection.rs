@@ -250,6 +250,8 @@ fn an_implicit_first_vps_does_not_hide_later_cvs_layer_changes() {
     let bytes = [VVC, BOTH, ILRP].concat();
     let s = Inputs::from_bytes("change.vvc", bytes.into(), Some(Path::new("change.vvc"))).unwrap();
     assert_eq!(s.sub_units.len(), 61);
+    let caps = s.track_capabilities(TrackId(0)).unwrap();
+    assert!(caps.preview_compatible && caps.reason.is_none());
     let index = assemblies(&s).unwrap();
     assert_eq!(index.frames().len(), 12);
     for (i, frame) in index.frames().iter().enumerate() {
@@ -269,9 +271,12 @@ fn an_implicit_first_vps_does_not_hide_later_cvs_layer_changes() {
         assert_eq!(layer.spatial, u8::from(i >= 6 && i % 2 == 1));
         assert_eq!(frame.reconstruction_supported, i < 6);
     }
+    // The middle CVS last supplied ALF APS 7 in layer 0 (NAL 19).
+    // Its slot survives the OLS switch. The later LMCS announcements
+    // replace only LMCS slots, even when their numeric IDs coincide.
     assert_eq!(
         origins(index.vvc_active_parameters(&index.frames()[7])),
-        [40, 43, 46, 47, 48]
+        [19, 40, 43, 46, 47, 48]
     );
     assert_eq!(index.vvc_projection(SubUnitId(26)), VvcProjection::Excluded);
 }
@@ -289,6 +294,10 @@ fn vtm_grouped_ols_binds_each_picture_to_its_own_vcl_and_active_sets() {
         assert_eq!(index.requested_vvc_operating_point(), None);
         let caps = s.track_capabilities(TrackId(0)).unwrap();
         assert!(caps.indexed && caps.syntax_inspectable && !caps.preview_compatible);
+        assert!(matches!(
+            &caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
+                if limit.kind().as_str() == "vvc_multilayer_ols"
+        ));
         for (i, picture) in index.frames().iter().enumerate() {
             let layer = i % 2;
             let record = [6, 11, 14, 16, 19, 21][i];
@@ -374,6 +383,8 @@ fn vtm_ilrp_wire_keeps_physical_layer_and_raw_ebsp_location() {
         .open_source(source(ILRP), formats::VVC_ANNEX_B)
         .unwrap();
     assert_eq!(assemblies(&single).unwrap().frames().len(), 3);
+    let caps = single.track_capabilities(TrackId(0)).unwrap();
+    assert!(caps.preview_compatible && caps.reason.is_none());
     let unselected = view(&single, EntityAnchor::SubUnit(SubUnitId(11)));
     assert_eq!(unselected.raw_bytes, enhanced.raw_bytes);
     assert!(unselected.tree.find_by_path("missing_context").is_some());

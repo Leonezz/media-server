@@ -99,6 +99,44 @@ fn vtm_independent_group_keeps_both_output_layers() {
 }
 
 #[test]
+fn a_cvss_requires_an_irap_or_gdr_au_in_addition_to_individual_layer_starts() {
+    use VvcNaluType::{AudNut, GdrNut};
+    let stream = VvcAnnexB::decode_exact(GROUPED).unwrap();
+    for gdr in [[false, false], [true, true], [true, false], [false, true]] {
+        let mixed = gdr[0] != gdr[1];
+        let mut splitter = VvcAccessUnitSplitter::default();
+        for (i, record) in stream.units()[..13].iter().enumerate() {
+            let mut n = record.nal.clone();
+            let mut h = n.header();
+            if h.nal_unit_type.is_vcl() && gdr[usize::from(h.nuh_layer_id.get())] {
+                // Only the PH order prefix is needed here. The bit after
+                // the eight-bit POC in each VTM header is 1, i.e. ue(0)
+                // for recovery_poc_cnt once ph_gdr_pic_flag is set.
+                h.nal_unit_type = GdrNut;
+                let mut payload = n.payload().to_vec();
+                payload[0] |= 0x10;
+                n = VvcNalUnit::try_new(h, payload.into()).unwrap();
+            } else if i == 0 && mixed {
+                n = nal(AudNut, &[0x08]);
+            }
+            assert!(splitter.push(n, i).unwrap().is_none());
+        }
+        if mixed {
+            assert!(matches!(
+                splitter.finish(),
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "missing initial CVSS AU"
+                })
+            ));
+        } else {
+            let au = splitter.finish().unwrap().unwrap();
+            assert!(au.starts_cvs());
+            assert!(au.pictures.iter().all(|pu| pu.clvss && pu.immediate));
+        }
+    }
+}
+
+#[test]
 fn eos_targets_its_header_layer_and_only_future_aus_of_its_dependents() {
     let split = |data: &'static [u8],
                  after: usize,

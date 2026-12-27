@@ -107,7 +107,6 @@ struct PhysicalPictures {
     eos_layers: u64,
     eos_dependents: u64,
     pictures: Vec<PhysicalPu>,
-    starts_cvs: bool,
     required_htid_plus1: u8,
 }
 
@@ -131,9 +130,23 @@ impl SourceSequence {
             eos_layers,
             eos_dependents,
             pictures,
-            starts_cvs,
             required_htid_plus1,
         } = pictures;
+        // §§3.36, 3.56 and 3.71. Starting every individual layer is
+        // insufficient: the AU must be entirely IRAP or entirely GDR.
+        let gdr = pictures[0].kind == VvcNaluType::GdrNut;
+        let starts_cvs = pictures.iter().all(|pu| {
+            pu.clvss
+                && !pu.mixed
+                && if gdr {
+                    pu.kind == VvcNaluType::GdrNut
+                } else {
+                    pu.kind.is_irap()
+                }
+        });
+        if !starts_cvs && self.layers == 0 {
+            return Err(VvcCodecError::picture("missing initial CVSS AU"));
+        }
         let previous = self.info.declared_ols();
         self.info.observe(&units, starts_cvs, required_htid_plus1)?;
         if starts_cvs {
@@ -381,7 +394,6 @@ impl<T> VvcAccessUnitSplitter<T> {
                         }
                         state.layers |= layer;
                         state.pictures.push(pu);
-                        state.starts_cvs &= picture.clvss;
                         state.required_htid_plus1 =
                             state.required_htid_plus1.max(picture.required_htid_plus1);
                     } else {
@@ -391,7 +403,6 @@ impl<T> VvcAccessUnitSplitter<T> {
                             eos_layers: 0,
                             eos_dependents: 0,
                             pictures: vec![pu],
-                            starts_cvs: picture.clvss,
                             required_htid_plus1: picture.required_htid_plus1,
                         });
                     }

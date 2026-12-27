@@ -330,6 +330,19 @@ impl Layered {
         }
         origins.position = Some(au.position());
         index.bind_vvc_layered_output(&mut self.tracker, frames, &au);
+        if au.starts_cvs()
+            && let Some(caps) = draft.container_configs.video_track.as_deref_mut()
+        {
+            // A complete layered CVSS can still lack a pixel backend.
+            // Finalization clears this limit if any independent CVS in
+            // the same recording offers a verified reconstruction start.
+            caps.reason = Some(crate::TrackCapabilityReason::PreviewLimit(
+                analyzer_core::model::PreviewLimit::new(
+                    analyzer_core::Key::literal("vvc_multilayer_ols"),
+                    "VVC preview requires an independent single-layer output layer set",
+                ),
+            ));
+        }
         dimensions(draft, size);
         Ok(())
     }
