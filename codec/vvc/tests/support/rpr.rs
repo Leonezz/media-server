@@ -14,6 +14,14 @@ pub const WPP: &[u8] = include_bytes!("../vtm-rpr-wpp.vvc");
 // 128x288, QP 38, SAO=1, WaveFrontSynchro=0.
 pub const SAO: &[u8] = include_bytes!("../vtm-rpr-sao.vvc");
 
+// VTM 24.0 encoder_lowdelay_vtm.cfg. Same switches as ROWS with
+// 128x128, QP 26, BIO=DMVR=0, BCW=1. The last source picture blends
+// two different checkerboards at several ratios with a spatial shift.
+pub const BI: &[u8] = include_bytes!("../vtm-rpr-b.vvc");
+// Keep the same source and use one active reference per list on Frame2.
+// L0 deltas 2 1 10 18 select POC 0, L1 deltas 1 2 4 26 select POC 1.
+pub const LIST_ONE: &[u8] = include_bytes!("../vtm-rpr-l1.vvc");
+
 // PPS scaling offsets [1,-1,0,0] verified with FFmpeg trace_headers.
 // The resulting Q14 scale is unity, but the left edge moves by two samples.
 pub const SHIFTED: &[u8] = &[

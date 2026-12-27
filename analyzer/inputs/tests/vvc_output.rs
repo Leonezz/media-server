@@ -634,6 +634,48 @@ fn check_switches(bytes: &[u8], supported: usize) {
 }
 
 #[test]
+fn bidirectional_resampling_keeps_active_slots_and_their_replay_path() {
+    for (bytes, lists) in [(rpr::BI, &[0, 1][..]), (rpr::LIST_ONE, &[1][..])] {
+        let s = raw(bytes.to_vec());
+        let index = assemblies(&s).unwrap();
+        let frames = index.frames();
+        assert_eq!(frames.len(), 3);
+        let [idr, small, large] = [&frames[0], &frames[1], &frames[2]];
+        for frame in [idr, small, large] {
+            assert!(frame.reconstruction_supported);
+            assert!(record_preview_compatible(
+                &s,
+                s.frame(frame.record).unwrap()
+            ));
+            assert_eq!(
+                s.reference_lists(frame.record)
+                    .unwrap()
+                    .replay_start(&s, frame.record),
+                Some(idr.record)
+            );
+        }
+        let refs = s.picture_references(large.record).unwrap();
+        let slice = &refs.slices[0];
+        assert_eq!(slice.slice_type, SliceKind::B);
+        let scaled = index.vvc_resampled_references(slice.sub_unit_id);
+        assert_eq!(
+            scaled
+                .iter()
+                .filter(|r| r.active)
+                .map(|r| r.list)
+                .collect::<Vec<_>>(),
+            lists
+        );
+        for entry in scaled.iter().filter(|r| r.active) {
+            assert_eq!(entry.frame, Some(small.record));
+            assert_eq!(slice.lists[entry.list][entry.index], entry.frame);
+            assert_eq!([entry.scale.x, entry.scale.y], [8192; 2]);
+        }
+        assert!(slice.lists[0].contains(&Some(idr.record)));
+    }
+}
+
+#[test]
 fn unsupported_alf_keeps_the_true_reference_and_no_preview_after_recovery() {
     let s = raw(rpr::alf());
     let index = assemblies(&s).unwrap();

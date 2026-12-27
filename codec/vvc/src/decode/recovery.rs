@@ -245,7 +245,14 @@ impl Recovery {
                 );
             }
             let mut sampler = if matches!(sampling, Sampling::PerSample) {
-                Some(Sampler::new(au, &walker, &self.pictures, &ph, &aps)?)
+                Some(Sampler::new(
+                    au,
+                    &walker,
+                    &self.pictures,
+                    self.unavailable.as_deref(),
+                    &ph,
+                    &aps,
+                )?)
             } else {
                 None
             };

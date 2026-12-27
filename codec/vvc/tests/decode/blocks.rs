@@ -301,6 +301,56 @@ fn three_row_resampling_clears_history_but_preserves_neighbours_and_qp() {
 }
 
 #[test]
+fn b_slices_select_the_resampled_picture_from_either_list() {
+    let pictures = alongside(rpr::BI, BUDGET);
+    compare_stats(
+        &pictures[1..],
+        "fb3182836e9c982402fe65545a4e4c7cbe496e63c94546ea8dbd40395f3ac110",
+    );
+    let map = pictures[2].block_map().unwrap();
+    assert_eq!(
+        map.at(24, 0).unwrap().motion,
+        InterMotion::Translational([Some(coded(1, 0, 16, 32)), Some(coded(0, 1, 64, 16))])
+    );
+    assert_eq!(
+        map.at(24, 16).unwrap().motion,
+        InterMotion::Translational([Some(coded(0, 1, 16, 32)), Some(coded(1, 0, 16, 32))])
+    );
+    assert_eq!(
+        native_sha256(&pictures[2]),
+        "07bbb9d0bd3dd411b03a6ebdb1c7a76f12278db4ad4a014e000d78092d4e7856"
+    );
+
+    let pictures = alongside(rpr::LIST_ONE, BUDGET);
+    compare_stats(
+        &pictures[1..],
+        "5996dfe9660a2b148df769a10ca0d438a7a4f27e4dd44bad62b640c558f506f9",
+    );
+    let map = pictures[2].block_map().unwrap();
+    // VTM reports 14 L1-only CUs and 90 bidirectional CUs. The latter
+    // include 50 unequal-weight blends and 40 equal-weight averages.
+    assert_eq!(
+        map.units()
+            .iter()
+            .filter(|u| matches!(u.motion, InterMotion::Translational([None, Some(_)])))
+            .count(),
+        14
+    );
+    assert_eq!(
+        map.at(0, 0).unwrap().motion,
+        InterMotion::Translational([None, Some(coded(0, 1, 64, 16))])
+    );
+    assert_eq!(
+        map.at(64, 64).unwrap().motion,
+        InterMotion::Translational([Some(coded(0, 0, 16, 32)), Some(coded(0, 1, 12, 32))])
+    );
+    assert_eq!(
+        native_sha256(&pictures[2]),
+        "feaabd0e54d723c83350ee8652c9b718633c9042441660fc364410dfdb0f9a96"
+    );
+}
+
+#[test]
 fn budget_loss_and_per_picture_opt_out_do_not_poison_later_pictures() {
     let units = assemble(CROPPED);
     let mut decoder = Decoder::with_block_maps(16 * 1024);

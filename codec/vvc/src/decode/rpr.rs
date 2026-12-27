@@ -9,12 +9,13 @@ use crate::{
 use oxideav_h266::{
     aps::AdaptationParameterSet,
     ctu::CtuWalker,
+    inter::{MotionVector, MvField},
     leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
     lmcs::LmcsDerived,
     picture_header::PictureHeader,
     reconstruct::{PictureBuffer, PicturePlane},
 };
-use predict::Prediction;
+use predict::{Prediction, Reference};
 use residual::Residual;
 mod filters;
 mod predict;
@@ -31,6 +32,7 @@ struct Mapping {
 
 pub(super) struct Sampler<'a> {
     pictures: &'a [Stored],
+    unavailable: Option<&'a PictureBuffer>,
     current: [i64; 2],
     chroma: VvcChromaFormat,
     collocated: [bool; 2],
@@ -47,6 +49,7 @@ impl<'a> Sampler<'a> {
         au: &VvcAccessUnit<S>,
         walker: &CtuWalker<'_, '_>,
         pictures: &'a [Stored],
+        unavailable: Option<&'a PictureBuffer>,
         ph: &PictureHeader,
         aps: &[AdaptationParameterSet],
     ) -> Result<Self> {
@@ -91,6 +94,7 @@ impl<'a> Sampler<'a> {
         let rows = layout.pic_height_luma.div_ceil(size);
         Ok(Self {
             pictures,
+            unavailable,
             current: config.reference_geometry().scaling_origin(),
             chroma: seq.prefix.sps_chroma_format_idc,
             collocated: [
@@ -145,6 +149,57 @@ impl<'a> Sampler<'a> {
         Ok(Some((&mapping.map, mapping.map.chroma_var_scale(bin))))
     }
 
+    fn selected(
+        &self,
+        refs: &VvcSliceReferences<()>,
+        mv: MvField,
+    ) -> Result<[Option<Reference<'a>>; 2]> {
+        let (sw, sh) = self.chroma.units();
+        let resolve = |list: usize, index: i32, motion: MotionVector| -> Result<Reference<'a>> {
+            let index = usize::try_from(index).map_err(|_| DecodeError::MissingReference)?;
+            let entry = refs.lists[list]
+                .get(index)
+                .filter(|r| r.active)
+                .ok_or(DecodeError::MissingReference)?;
+            let scale = entry.scale.ok_or(DecodeError::MissingReference)?;
+            let (source, reference) = match entry.source {
+                VvcReferenceSource::Picture { poc, .. } => {
+                    let picture = self
+                        .pictures
+                        .iter()
+                        .find(|p| p.picture.poc == poc)
+                        .ok_or(DecodeError::MissingReference)?;
+                    (picture.picture.frame.as_ref(), picture.origin)
+                }
+                VvcReferenceSource::Generated { .. } if !scale.constraints_active => (
+                    self.unavailable.ok_or(DecodeError::MissingReference)?,
+                    self.current,
+                ),
+                _ => return Err(DecodeError::MissingReference),
+            };
+            Ok(Reference {
+                source,
+                prediction: Prediction {
+                    current: self.current,
+                    reference,
+                    scale,
+                    collocated: self.collocated,
+                    subsampling: [sw, sh],
+                    motion,
+                    half_pel: mv.hpel_if_idx == 1,
+                },
+            })
+        };
+        Ok([
+            mv.pred_flag_l0
+                .then(|| resolve(0, mv.ref_idx_l0, mv.mv_l0))
+                .transpose()?,
+            mv.pred_flag_l1
+                .then(|| resolve(1, mv.ref_idx_l1, mv.mv_l1))
+                .transpose()?,
+        ])
+    }
+
     pub(super) fn reconstruct(
         &mut self,
         walker: &CtuWalker<'_, '_>,
@@ -183,26 +238,14 @@ impl<'a> Sampler<'a> {
         }
         let mv = Capture::uniform_motion(walker.motion_field(), rect)
             .map_err(|_| DecodeError::InconsistentPicture)?;
-        if !mv.pred_flag_l0 || mv.pred_flag_l1 {
-            return Err(DecodeError::InconsistentPicture);
-        }
-        let entry = refs.lists[0]
-            .get(mv.ref_idx_l0 as usize)
-            .filter(|r| r.active)
-            .ok_or(DecodeError::MissingReference)?;
-        let scale = entry.scale.ok_or(DecodeError::MissingReference)?;
-        if !scale.constraints_active {
+        let lists = self.selected(refs, mv)?;
+        if !lists
+            .iter()
+            .flatten()
+            .any(|l| l.prediction.scale.constraints_active)
+        {
             return Ok(());
         }
-        let VvcReferenceSource::Picture { poc, .. } = entry.source else {
-            return Err(DecodeError::MissingReference);
-        };
-        let stored = self
-            .pictures
-            .iter()
-            .find(|p| p.picture.poc == poc)
-            .ok_or(DecodeError::MissingReference)?;
-        let source = &stored.picture.frame;
         if info.cu_sbt_flag
             || info.mts_idx != 0
             || info.lfnst_idx != 0
@@ -213,15 +256,6 @@ impl<'a> Sampler<'a> {
             ));
         }
         let (sw, sh) = self.chroma.units();
-        let prediction = Prediction {
-            current: self.current,
-            reference: stored.origin,
-            scale,
-            collocated: self.collocated,
-            subsampling: [sw, sh],
-            motion: mv.mv_l0,
-            half_pel: mv.hpel_if_idx == 1,
-        };
         let residual = Residual {
             walker,
             info,
@@ -243,22 +277,19 @@ impl<'a> Sampler<'a> {
             } else {
                 None
             };
-            let (src, dst) = match c {
-                0 => (&source.luma, &mut frame.luma),
-                1 => (&source.cb, &mut frame.cb),
-                _ => (&source.cr, &mut frame.cr),
+            let dst = match c {
+                0 => &mut frame.luma,
+                1 => &mut frame.cb,
+                _ => &mut frame.cr,
             };
-            if src.bit_depth != dst.bit_depth || src.width == 0 || src.height == 0 {
-                return Err(DecodeError::InconsistentPicture);
-            }
-            let pred = prediction.plane(src, rect, chroma);
+            predict::write(&lists, mv.bcw_idx, rect, c, dst)?;
             let res = residual.plane(c, w, h)?;
             let max = (1i64 << dst.bit_depth) - 1;
             for i in 0..h {
                 let dst_row = ((rect.y / sy) as usize + i) * dst.stride + (rect.x / sx) as usize;
                 for j in 0..w {
                     let k = i * w + j;
-                    let p = pred[k];
+                    let p = dst.samples[dst_row + j];
                     let r = res.as_ref().map_or(0, |v| i64::from(v[k]));
                     let sample = if let Some((map, scale)) = chroma_scale {
                         i64::from(map.scale_chroma_residual_sample(i64::from(p), r, scale))

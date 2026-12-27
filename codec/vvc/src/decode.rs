@@ -365,8 +365,11 @@ fn check_resampling<S>(au: &VvcAccessUnit<S>) -> Result<(), DecodeError> {
         || config.sequence().sps_ibc_enabled_flag
         || config.sequence().sps_act_enabled_flag == Some(true)
         || config.picture().grid.is_some()
-        || config.picture().pps_weighted_pred_flag
-        || slice.slice_type() != crate::access::VvcSliceType::P
+        || match slice.slice_type() {
+            crate::access::VvcSliceType::I => true,
+            crate::access::VvcSliceType::P => config.picture().pps_weighted_pred_flag,
+            crate::access::VvcSliceType::B => config.picture().pps_weighted_bipred_flag,
+        }
         || slice.sh_alf_enabled_flag.or(ph.ph_alf_enabled_flag) == Some(true)
         || slice
             .sh_explicit_scaling_list_used_flag

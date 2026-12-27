@@ -2,12 +2,72 @@
 //! coordinates and phase of each tap relative to the subblock origin.
 //! Rounding the scaled origin per sample would lose the specified step.
 use super::filters::*;
+use super::{DecodeError, Result};
 use crate::{access::VvcReferenceScale, decode::Rect};
-use oxideav_h266::{inter::MotionVector, reconstruct::PicturePlane};
+use oxideav_h266::{
+    inter::{BCW_W_LUT, MotionVector, blend_bi_hp_into},
+    reconstruct::{PictureBuffer, PicturePlane},
+};
 
 const UNITY: i64 = 1 << 14;
 const FILTER_1_5: u32 = 20_480;
 const FILTER_2: u32 = 28_672;
+
+pub(super) struct Reference<'a> {
+    pub source: &'a PictureBuffer,
+    pub prediction: Prediction,
+}
+
+// §8.5.6.6.2. The two references can have different windows, step sizes
+// and interpolation phases. Preserve signed precision until their blend.
+pub(super) fn write(
+    lists: &[Option<Reference<'_>>; 2],
+    bcw: u8,
+    rect: Rect,
+    component: u32,
+    dst: &mut PicturePlane,
+) -> Result<()> {
+    let chroma = component != 0;
+    let predict = |input: &Reference<'_>| {
+        let frame = input.source;
+        let src = match component {
+            0 => &frame.luma,
+            1 => &frame.cb,
+            _ => &frame.cr,
+        };
+        if src.bit_depth != dst.bit_depth || src.width == 0 || src.height == 0 {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        Ok(input.prediction.plane(src, rect, chroma))
+    };
+    let mut active = lists.iter().flatten();
+    let first = active.next().ok_or(DecodeError::InconsistentPicture)?;
+    let [sx, sy] = if chroma {
+        first.prediction.subsampling
+    } else {
+        [1; 2]
+    };
+    let (x, y, w, h) = (rect.x / sx, rect.y / sy, rect.width / sx, rect.height / sy);
+    let a = predict(first)?;
+    if let Some(second) = active.next() {
+        if usize::from(bcw) >= BCW_W_LUT.len() {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        let b = predict(second)?;
+        blend_bi_hp_into(dst, x, y, w, h, &a, &b, bcw, dst.bit_depth);
+    } else {
+        // (978)–(979) have the same rounding for either list.
+        let shift = 14u32.saturating_sub(dst.bit_depth).max(2);
+        let max = (1 << dst.bit_depth) - 1;
+        for (i, row) in a.chunks_exact(w as usize).enumerate() {
+            let start = (y as usize + i) * dst.stride + x as usize;
+            for (sample, &p) in dst.samples[start..].iter_mut().zip(row) {
+                *sample = ((p + (1 << (shift - 1))) >> shift).clamp(0, max) as u16;
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(super) struct Prediction {
     pub current: [i64; 2],
@@ -131,13 +191,11 @@ impl Axis {
     }
 }
 
-// (932)–(936), (950)–(954) and (978). An identity phase computes the
+// (932)–(936) and (950)–(954). An identity phase computes the
 // same shift as the one-dimensional path even when the depth exceeds 12.
 fn filter<const N: usize>(src: &PicturePlane, cols: Vec<Taps<N>>, rows: Vec<Taps<N>>) -> Vec<i32> {
     let mut samples = Vec::with_capacity(rows.len() * cols.len());
     let shift = (src.bit_depth - 8).min(4);
-    let rounding = 6 - shift;
-    let max = (1i64 << src.bit_depth) - 1;
     for y in rows {
         for x in &cols {
             let mut sum = 0i64;
@@ -152,8 +210,7 @@ fn filter<const N: usize>(src: &PicturePlane, cols: Vec<Taps<N>>, rows: Vec<Taps
                 }
                 sum += (horizontal >> shift) * i64::from(c);
             }
-            let pred = ((sum >> 6) + (1 << (rounding - 1))) >> rounding;
-            samples.push(pred.clamp(0, max) as i32);
+            samples.push((sum >> 6) as i32);
         }
     }
     samples
@@ -208,6 +265,44 @@ mod tests {
     }
 
     #[test]
+    fn signed_filter_outputs_are_blended_before_rounding_and_clipping() {
+        let mut a = PictureBuffer::yuv420_filled(12, 4, 0);
+        a.luma.samples[2] = 255;
+        let b = PictureBuffer::yuv420_filled(12, 4, 128);
+        let rect = Rect {
+            x: 3,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let mut first = prediction(16_384, 16_384);
+        first.half_pel = false;
+        first.motion.x = 8;
+        // Table 27 phase 8, tap 2. A clipped first list would give 64
+        // instead of 42 when combined with the constant second list.
+        assert_eq!(first.plane(&a.luma, rect, false)[0], -11 * 255);
+        let refs = [
+            Some(Reference {
+                source: &a,
+                prediction: first,
+            }),
+            Some(Reference {
+                source: &b,
+                prediction: prediction(16_384, 16_384),
+            }),
+        ];
+        let mut dst = PicturePlane::filled(12, 4, 0);
+        write(&refs, 0, rect, 0, &mut dst).unwrap();
+        assert_eq!(dst.samples[3], 42);
+        write(&refs, 3, rect, 0, &mut dst).unwrap();
+        assert_eq!(dst.samples[3], 171);
+        let before = dst.samples.clone();
+        assert!(write(&refs, BCW_W_LUT.len() as u8, rect, 0, &mut dst).is_err());
+        assert!(write(&[None, None], 0, rect, 0, &mut dst).is_err());
+        assert_eq!(dst.samples, before);
+    }
+
+    #[test]
     fn clip_every_tap_after_chroma_phase_correction() {
         let rect = Rect {
             x: 0,
@@ -240,7 +335,8 @@ mod tests {
                         } else {
                             64
                         };
-                        assert_eq!(pixels, vec![i32::from(expected); n as usize]);
+                        let shift = 14u32.saturating_sub(depth).max(2);
+                        assert_eq!(pixels, vec![i32::from(expected) << shift; n as usize]);
                     }
                 }
             }
