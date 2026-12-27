@@ -306,8 +306,8 @@ impl<T> std::fmt::Debug for AudioTerm<T> {
     }
 }
 
-/// Weighted overlap-add terms for a single output. The probe stores a block
-/// of each term, the page exposes just the requested sample from that block.
+/// Synthesis terms for one output over an interval of stable origins.
+/// The probe stores each interval, the page exposes the selected sample.
 /// Missing history after reset is different from a measured zero.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioWindow<T> {
@@ -317,9 +317,37 @@ pub struct AudioWindow<T> {
     pub previous: Option<AudioTerm<T>>,
 }
 
-impl AudioTerm<Box<[f32]>> {
-    fn at(&self, offset: usize) -> Option<AudioTerm<f32>> {
-        let value = *self.value.get(offset)?;
+/// Preserve the synthesis kernel's native precision. Rounding separate
+/// filter-bank terms to f32 before addition can erase a small residual.
+#[derive(Clone, PartialEq)]
+pub enum AudioWindowValues {
+    F32(Box<[f32]>),
+    F64(Box<[f64]>),
+}
+
+impl std::fmt::Debug for AudioWindowValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioWindowValues")
+            .field("samples", &self.len())
+            .finish()
+    }
+}
+
+impl AudioWindowValues {
+    fn len(&self) -> usize {
+        match self {
+            Self::F32(values) => values.len(),
+            Self::F64(values) => values.len(),
+        }
+    }
+}
+
+impl AudioTerm<AudioWindowValues> {
+    fn at(&self, offset: usize) -> Option<AudioTerm<f64>> {
+        let value = match &self.value {
+            AudioWindowValues::F32(values) => f64::from(*values.get(offset)?),
+            AudioWindowValues::F64(values) => *values.get(offset)?,
+        };
         if !value.is_finite()
             || self.sources.is_empty()
             || self.sources.iter().any(|s| s.bits.is_empty())
@@ -336,7 +364,7 @@ impl AudioTerm<Box<[f32]>> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioProbe {
     pub synthesis: Option<AudioSynthesis>,
-    pub windows: Vec<AudioWindow<Box<[f32]>>>,
+    pub windows: Vec<AudioWindow<AudioWindowValues>>,
     pub title: &'static str,
     pub fields: Vec<(&'static str, String)>,
     /// True when the decoder reached its evidence budget.
@@ -355,7 +383,7 @@ pub struct AudioRegionPage {
     pub synthesis: Option<AudioSynthesis>,
     /// Independent of region pagination. Available only when the contributions
     /// are unambiguous and add up to the measured sample.
-    pub window: Option<AudioWindow<f32>>,
+    pub window: Option<AudioWindow<f64>>,
     /// The provider omitted details, routing is unknown, or the selected
     /// sample has no measured PCM. Layered synthesis is not a one-bit trace.
     pub partial: bool,
@@ -367,7 +395,7 @@ impl crate::AudioAnalysis {
         probe: &AudioProbe,
         channel: usize,
         sample: usize,
-    ) -> Option<AudioWindow<f32>> {
+    ) -> Option<AudioWindow<f64>> {
         let mut matching = probe.windows.iter().filter(|w| {
             w.channel == channel
                 && sample
@@ -389,7 +417,7 @@ impl crate::AudioAnalysis {
             None => None,
         };
         let value = current.value + previous.as_ref().map_or(0., |term| term.value);
-        if !value.is_finite() || value != self.sample(channel, sample)? {
+        if !(value as f32).is_finite() || value as f32 != self.sample(channel, sample)? {
             return None;
         }
         Some(AudioWindow {
@@ -575,7 +603,7 @@ mod tests {
     fn a_window_requires_one_exact_finite_sum_at_a_measured_sample() {
         let mut a = analysis(vec![region(AudioChannels::Global)]);
         let term = |value| AudioTerm {
-            value: vec![value; 4].into_boxed_slice(),
+            value: AudioWindowValues::F64(vec![value; 4].into_boxed_slice()),
             sources: Arc::from([AudioOrigin {
                 frame_id: FrameId(1),
                 bits: 1..50,
@@ -611,9 +639,9 @@ mod tests {
             probe.windows = vec![window.clone()];
             let w = &mut probe.windows[0];
             match case {
-                0 => w.current.value[0] = f32::NAN,
-                1 => w.current.value[0] = 0.25,
-                2 => w.previous.as_mut().unwrap().value = Box::new([-0.5]),
+                0 => w.current = term(f64::NAN),
+                1 => w.current = term(0.25),
+                2 => w.previous.as_mut().unwrap().value = AudioWindowValues::F32(Box::new([-0.5])),
                 3 => w.current.sources = Arc::from([]),
                 4 => w.first_sample = 1,
                 _ => probe.windows.push(window.clone()),

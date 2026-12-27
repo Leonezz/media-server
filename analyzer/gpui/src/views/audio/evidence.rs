@@ -38,7 +38,7 @@ struct Evidence {
     selected: Vec<usize>,
     partial: bool,
     synthesis: Option<AudioSynthesis>,
-    window: Option<AudioWindow<f32>>,
+    window: Option<AudioWindow<f64>>,
     sample: Option<usize>,
     ranges: Vec<Range<usize>>,
     samples: usize,
@@ -347,7 +347,7 @@ impl Evidence {
                     .child(note(
                         t!(
                             "audio_window_current",
-                            value = pcm_level(window.current.value)
+                            value = pcm_level(window.current.value as f32)
                         )
                         .into_owned(),
                     ))
@@ -358,7 +358,11 @@ impl Evidence {
                     stack()
                         .id("audio-window-previous")
                         .child(note(
-                            t!("audio_window_previous", value = pcm_level(term.value)).into_owned(),
+                            t!(
+                                "audio_window_previous",
+                                value = pcm_level(term.value as f32)
+                            )
+                            .into_owned(),
                         ))
                         .child(self.sources(services, &term.sources)),
                 ),
@@ -844,7 +848,15 @@ mod tests {
         assert!(evidence.probe.sources.len() >= 2);
         assert!(evidence.probe.sources.iter().any(|p| p.frame_id < frame));
         store.engine.reduce(AppCommand::SetAudioSample(Some(503)));
-        for part in physical_sources(&evidence.probe.sources) {
+        let window = evidence.window.as_ref().unwrap();
+        let history = &window.previous.as_ref().unwrap().sources;
+        assert_eq!(window.first_sample, 480);
+        assert_eq!(window.current.sources[0].frame_id, frame);
+        assert!(history[0].frame_id < frame);
+        for part in physical_sources(&evidence.probe.sources)
+            .chain(physical_sources(&window.current.sources))
+            .chain(physical_sources(history))
+        {
             let byte = (part.bits.start / 8) as usize;
             let owner = part.frame_id;
             store.engine.reduce(AppCommand::RevealAudioSource(part));
@@ -1015,7 +1027,8 @@ mod tests {
                 let window = channel_view.window.as_ref().unwrap();
                 assert_eq!(window.channel, i);
                 assert_eq!(
-                    window.current.value + window.previous.as_ref().map_or(0., |p| p.value),
+                    (window.current.value + window.previous.as_ref().map_or(0., |p| p.value))
+                        as f32,
                     analysis.sample(i, block * 256).unwrap()
                 );
                 let (_, measured) = channel_view.regions();

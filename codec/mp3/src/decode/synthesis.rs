@@ -10,7 +10,7 @@ use super::tables;
 #[derive(Clone)]
 pub(super) struct Synthesis {
     overlap: [[f64; 18]; 32],
-    delay: [[f64; 64]; 16],
+    delay: [[f64; 64]; DELAY_SLOTS],
     head: usize,
 }
 
@@ -18,7 +18,7 @@ impl Default for Synthesis {
     fn default() -> Self {
         Self {
             overlap: [[0.0; 18]; 32],
-            delay: [[0.0; 64]; 16],
+            delay: [[0.0; 64]; DELAY_SLOTS],
             head: 0,
         }
     }
@@ -82,13 +82,50 @@ fn dot<const N: usize>(row: &[f64; N], input: &[f64; N]) -> f64 {
     row.iter().zip(input).map(|(x, y)| x * y).sum()
 }
 
+/// Contributions at the polyphase output, before rounding to f32. The
+/// synthesis bank is linear in the decoded lines and the saved state.
+#[derive(Clone, PartialEq)]
+pub struct GranuleWindow {
+    pub current: Box<[f64; Self::SAMPLES]>,
+    pub history: Box<[f64; Self::SAMPLES]>,
+}
+
+impl std::fmt::Debug for GranuleWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GranuleWindow").finish_non_exhaustive()
+    }
+}
+
+const DELAY_SLOTS: usize = 16;
+const SUBBANDS: usize = 32;
+
+impl GranuleWindow {
+    pub const SAMPLES: usize = 18 * SUBBANDS;
+    /// A delay slot from the preceding granule can still contain overlap
+    /// from two granules ago. The current slot replaces one slot per step.
+    pub const TWO_GRANULE_SAMPLES: usize = (DELAY_SLOTS - 1) * SUBBANDS;
+}
+
 impl Synthesis {
+    /// Evaluate both terms with the same kernel as playback, without
+    /// advancing the live cursor or subtracting rounded PCM values.
+    pub(super) fn measure(&self, lines: &[f64; 576], window: Window) -> GranuleWindow {
+        let mut current = Box::new([0.; GranuleWindow::SAMPLES]);
+        let mut history = Box::new([0.; GranuleWindow::SAMPLES]);
+        let mut isolated = *lines;
+        Self::default().render(&mut isolated, window, |i, x| current[i] = x);
+        self.clone()
+            .render(&mut [0.; GranuleWindow::SAMPLES], window, |i, x| {
+                history[i] = x
+            });
+        GranuleWindow { current, history }
+    }
+
     pub(super) fn render(
         &mut self,
         lines: &mut [f64; 576],
         window: Window,
-        out: &mut [f32],
-        channels: usize,
+        mut emit: impl FnMut(usize, f64),
     ) {
         let kernels = &*KERNELS;
         let (long_count, shape) = match window {
@@ -141,7 +178,7 @@ impl Synthesis {
             }
         }
         for (t, slot) in slots.iter().enumerate() {
-            self.head = (self.head + 15) % 16;
+            self.head = (self.head + DELAY_SLOTS - 1) % DELAY_SLOTS;
             let newest = &mut self.delay[self.head];
             for (v, row) in newest.iter_mut().zip(&kernels.matrix) {
                 *v = dot(row, slot);
@@ -149,14 +186,14 @@ impl Synthesis {
             // The 512-entry U vector alternates the first and second
             // halves of successive 64-value matrix outputs.
             let mut pcm = [0.0; 32];
-            for age in 0..16 {
-                let v = &self.delay[(self.head + age) % 16];
+            for age in 0..DELAY_SLOTS {
+                let v = &self.delay[(self.head + age) % DELAY_SLOTS];
                 for (i, sum) in pcm.iter_mut().enumerate() {
                     *sum += v[32 * (age % 2) + i] * tables::window(32 * age + i);
                 }
             }
             for (i, &x) in pcm.iter().enumerate() {
-                out[(32 * t + i) * channels] = x as f32;
+                emit(SUBBANDS * t + i, x);
             }
         }
     }

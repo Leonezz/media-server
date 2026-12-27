@@ -153,7 +153,21 @@ fn sample_pages_keep_the_output_shared_contributions_and_physical_indices() {
             json!({"kind":"output","outputs":[row]})
         );
         assert!(mp3["data"]["next_cursor"].is_null());
-        assert!(rows[0]["sources"][0]["media_bits"].is_object());
+        let window = &mp3["data"]["probe"]["synthesis"]["overlap"];
+        assert_eq!(window["channel"], row);
+        assert_eq!(window["first_sample"], 0);
+        assert!(window["previous"].is_null());
+        let current = &window["current"];
+        assert_eq!(
+            current["value"].as_f64().unwrap() as f32,
+            mp3["data"]["value"].as_f64().unwrap() as f32
+        );
+        let start = 436 + 59 * row;
+        assert_eq!(
+            current["sources"][0],
+            json!({"record":1, "media_bits":{"start":start,"end":start + 59}})
+        );
+        assert_eq!(current["sources"][1], rows[0]["sources"][0]);
         let ac3 = sample("3", channel, "0", "2");
         assert_eq!(ac3["data"]["next_cursor"], 2);
         let rows = ac3["data"]["rows"].as_array().unwrap();

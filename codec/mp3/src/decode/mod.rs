@@ -22,6 +22,7 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 use crate::{GranuleChannel, Mp3Config, Mp3Frame};
 use main_data::MainData;
 use reservoir::Reservoir;
+pub use synthesis::GranuleWindow;
 use synthesis::Synthesis;
 
 #[derive(Debug, Error)]
@@ -108,6 +109,8 @@ pub struct ChannelEvidence {
     pub granule: u8,
     pub channel: u8,
     pub info: GranuleChannel,
+    /// Physical frame-relative side information, including zero-length channels.
+    pub side_info_bits: Range<usize>,
     pub part2_bits: u16,
     /// Includes escape and sign bits, excludes stuffing.
     pub huffman_bits: u16,
@@ -162,6 +165,12 @@ pub struct Decoder {
     synthesis: [Synthesis; 2],
 }
 
+enum Capture<'a> {
+    Pcm,
+    Syntax,
+    Windows(&'a mut Vec<GranuleWindow>),
+}
+
 impl Decoder {
     pub fn new() -> Self {
         Self::default()
@@ -184,12 +193,24 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, frame: &Mp3Frame) -> Result<DecodedFrame, DecodeError> {
-        self.run(frame, false)
+        self.run(frame, Capture::Pcm)
     }
 
     /// Decode with a Wire Inspect trace of the reassembled main data.
     pub fn decode_inspected(&mut self, frame: &Mp3Frame) -> Result<DecodedFrame, DecodeError> {
-        self.run(frame, true)
+        self.run(frame, Capture::Syntax)
+    }
+
+    /// Measure each granule in the order of DecodedFrame::channels. The
+    /// signal and history terms share playback's inverse transforms and
+    /// filter bank, but only the normal decode advances the stream state.
+    pub fn decode_measured(
+        &mut self,
+        frame: &Mp3Frame,
+    ) -> Result<(DecodedFrame, Vec<GranuleWindow>), DecodeError> {
+        let mut windows = Vec::new();
+        let output = self.run(frame, Capture::Windows(&mut windows))?;
+        Ok((output, windows))
     }
 
     fn check(&self, frame: &Mp3Frame) -> Result<(), DecodeError> {
@@ -204,20 +225,21 @@ impl Decoder {
         // using side information as an index or a buffer reservation.
         if frame.crc.is_some() == frame.header.protection_absent
             || frame.main_data_and_ancillary.len()
-                != frame.frame_len()
-                    - crate::Mp3Header::LEN
-                    - 2 * usize::from(frame.crc.is_some())
-                    - frame.header.side_info_len()
+                != frame.frame_len() - frame.header.main_data_offset()
         {
             return Err(DecodeError::InvalidFrame);
         }
         Ok(())
     }
 
-    fn run(&mut self, frame: &Mp3Frame, inspect: bool) -> Result<DecodedFrame, DecodeError> {
+    fn run(
+        &mut self,
+        frame: &Mp3Frame,
+        mut capture: Capture<'_>,
+    ) -> Result<DecodedFrame, DecodeError> {
         self.check(frame)?;
         let (main_data, sources) = self.reservoir.gather(frame)?;
-        let (mut data, tree) = if inspect {
+        let (mut data, tree) = if matches!(capture, Capture::Syntax) {
             let report = MainData::inspect_bytes_with(main_data.clone(), frame);
             (report.parsed?, Some(report.tree))
         } else {
@@ -228,14 +250,15 @@ impl Decoder {
         let channels = usize::from(frame.config().channels());
         let mut pcm = vec![0.0; channels * frame.config().samples_per_frame() as usize];
         for (channel, spectral) in data.channels.iter().zip(&mut data.spectral) {
-            let first =
-                usize::from(channel.granule) * channels * 576 + usize::from(channel.channel);
-            self.synthesis[usize::from(channel.channel)].render(
-                spectral,
-                channel.info.window,
-                &mut pcm[first..],
-                channels,
-            );
+            let first = usize::from(channel.granule) * channels * GranuleWindow::SAMPLES
+                + usize::from(channel.channel);
+            let state = &mut self.synthesis[usize::from(channel.channel)];
+            if let Capture::Windows(windows) = &mut capture {
+                windows.push(state.measure(spectral, channel.info.window));
+            }
+            state.render(spectral, channel.info.window, |i, value| {
+                pcm[first + i * channels] = value as f32;
+            });
         }
         self.reservoir.commit(frame, main_data.len());
         self.config = Some(frame.config());

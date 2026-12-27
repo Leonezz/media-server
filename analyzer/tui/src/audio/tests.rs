@@ -285,12 +285,15 @@ fn overlap_terms_open_different_records_and_return_to_the_pinned_sample() {
     assert!(
         detail.contains(&format!(
             "Current block {}",
-            pcm_level(window.current.value)
+            pcm_level(window.current.value as f32)
         )),
         "{detail}"
     );
     assert!(
-        detail.contains(&format!("Previous block {}", pcm_level(previous.value))),
+        detail.contains(&format!(
+            "Synthesis history {}",
+            pcm_level(previous.value as f32)
+        )),
         "{detail}"
     );
     assert_eq!(
@@ -347,6 +350,19 @@ fn mp3_reservoir_sources_reveal_the_actual_earlier_record_and_back_restores_the_
         panic!("decoded MP3")
     };
     let evidence = Evidence::new(&view);
+    let window = evidence.window.as_ref().unwrap();
+    assert_eq!(window.first_sample, 480);
+    assert_eq!(window.current.sources[0].frame_id, frame_id);
+    let history = &window.previous.as_ref().unwrap().sources;
+    assert!(history[0].frame_id < frame_id);
+    assert!(
+        evidence
+            .origins
+            .iter()
+            .filter(|part| part.kind == "Synthesis history")
+            .map(|part| &part.origin)
+            .eq(history.iter())
+    );
     let (index, part) = evidence
         .origins
         .iter()

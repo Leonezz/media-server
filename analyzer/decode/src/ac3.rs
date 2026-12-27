@@ -12,8 +12,9 @@ use analyzer_inputs::{
 };
 use analyzer_playback::{
     AudioBackend, AudioChannels, AudioDecoder, AudioOrigin, AudioProbe, AudioProgram, AudioPurpose,
-    AudioRegion, AudioSeries, AudioSharing, AudioSynthesis, AudioTerm, AudioWindow, ChannelLayout,
-    DecodeError, DecodeResult, DecodedAudioChunk, FrameError, Speaker,
+    AudioRegion, AudioSeries, AudioSharing, AudioSynthesis, AudioTerm, AudioWindow,
+    AudioWindowValues, ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk, FrameError,
+    Speaker,
 };
 use codec_ac3::{
     Ac3Config, Channel,
@@ -328,7 +329,7 @@ impl BlockSource<'_> {
 #[derive(Default)]
 struct BlockEvidence {
     regions: Vec<AudioRegion>,
-    windows: Vec<AudioWindow<Box<[f32]>>>,
+    windows: Vec<AudioWindow<AudioWindowValues>>,
 }
 
 // The decoder decides whether a tail survived reset or a remapping. Only
@@ -451,11 +452,11 @@ fn append_blocks(
                 channel: output,
                 first_sample: samples.start,
                 current: AudioTerm {
-                    value: channel.window.current,
+                    value: AudioWindowValues::F32(channel.window.current),
                     sources: current.clone(),
                 },
                 previous: previous.as_ref().map(|sources| AudioTerm {
-                    value: channel.window.previous as Box<[f32]>,
+                    value: AudioWindowValues::F32(channel.window.previous),
                     sources: sources.clone(),
                 }),
             });
