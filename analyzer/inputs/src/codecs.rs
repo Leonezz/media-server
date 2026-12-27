@@ -45,6 +45,8 @@ pub const EAC3_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Eac
 pub const EAC3: CodecKind = CodecKind::known(EAC3_ID, "E-AC-3");
 pub const FLAC_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Flac");
 pub const FLAC: CodecKind = CodecKind::known(FLAC_ID, "FLAC");
+pub(crate) const FLAC_PREVIEW_LIMIT: TrackCapabilityReason =
+    TrackCapabilityReason::NoPreviewDecoder { codec: FLAC };
 pub const G711_PCMU_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Pcmu");
 pub const G711_PCMU: CodecKind = CodecKind::known(G711_PCMU_ID, "G.711 PCMU");
 pub const G711_PCMA_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Pcma");

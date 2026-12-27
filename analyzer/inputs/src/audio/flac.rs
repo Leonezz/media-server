@@ -24,7 +24,7 @@ pub(super) const BINDING: Binding = Binding {
             .register_audio(binding.id(), Flac::default())
             .expect("unique FLAC provider");
     },
-    limit: |_| Some(TrackCapabilityReason::NoPreviewDecoder { codec: FLAC }),
+    limit: |_| Some(crate::codecs::FLAC_PREVIEW_LIMIT),
 };
 
 const METADATA: Syntax = Syntax {
@@ -65,7 +65,7 @@ const FRAME: Syntax = Syntax {
         "crc16",
     ],
     contextual: Some(|root, node| {
-        root.desc == Frame::SCHEMA.root.descriptor() && node.desc == Frame::F.subframes.descriptor()
+        root.desc == Frame::F.encoded.descriptor() && node.desc == Frame::F.body.descriptor()
     }),
     trace: |bytes, context| {
         let TraceContext::Flac(info) = context else {
