@@ -8,7 +8,6 @@ use crate::{
     errors::Av2CodecResult,
     frame::{Av2Continuation, Av2FrameContext, Av2FrameInfo},
     obu::{Av2ObuHeader, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
-    seq::MAX_SEQ_NUM,
 };
 use wire_codec::{ByteReader, WireInspectWith};
 
@@ -100,19 +99,11 @@ impl Prefix {
     }
 }
 
-// §7.3.6 only constrains repetitions of the activated ID. Keep the first
-// conflicting source location until the direct or MFH reference is resolved.
-#[derive(Default, Clone, Copy)]
-enum Definition<'a> {
-    #[default]
-    Absent,
-    Seen(&'a [u8]),
-    Conflict(usize),
-}
-
 #[derive(Default)]
-struct Unit<'a> {
-    definitions: [Definition<'a>; MAX_SEQ_NUM as usize],
+struct Unit {
+    // Summarize frame-bearing layers so orphan padding is diagnosed at
+    // the padding OBU itself, even when it precedes the sequence header.
+    frame_layers: u32,
     frames: Vec<Av2CodedFrame>,
     xlayer: Option<u8>,
     phase: HeaderOrder,
@@ -122,7 +113,7 @@ struct Unit<'a> {
     suffix: bool,
 }
 
-impl<'a> Unit<'a> {
+impl Unit {
     fn close_layer(&self) -> Result<(), Problem> {
         if self.prefix.layer.is_some() {
             return Err(Problem::ObuOrder);
@@ -146,7 +137,6 @@ impl<'a> Unit<'a> {
             None => {}
         }
         self.xlayer = Some(x);
-        self.definitions.fill(Definition::Absent);
         self.phase = HeaderOrder::Start;
         self.first_kind = None;
         self.output_hint = None;
@@ -243,11 +233,6 @@ impl<'a> Unit<'a> {
             }
         }
         let config = parameters.layer(h.xlayer_id()).activate(record)?;
-        if let Definition::Conflict(offset) =
-            self.definitions[usize::from(config.syntax().prefix.seq_header_id)]
-        {
-            return Err(Problem::SequenceChange.at(offset));
-        }
         let info = read_info(record, &config)?;
         // §7.3.6 requires the same OrderHint across embedded output layers.
         // A differing known low part disproves equality. Matching low parts
@@ -291,20 +276,29 @@ impl<'a> Unit<'a> {
     fn accept(
         &mut self,
         index: usize,
-        record: &'a Av2LocatedObu,
+        record: &Av2LocatedObu,
         parameters: &mut Parameters,
     ) -> Av2CodecResult<()> {
         let h = record.obu.header();
         let x = h.xlayer_id();
         let kind = h.obu_type;
         let err = |problem: Problem| problem.at(record.offset);
-        if matches!(kind, Kind::Padding | Kind::Reserved(_)) {
+        let global = x == GLOBAL_XLAYER_ID;
+        if matches!(kind, Kind::Reserved(_)) || (global && kind == Kind::Padding) {
             return Ok(());
         }
-        let global = x == GLOBAL_XLAYER_ID;
         if !global {
+            if kind == Kind::Padding && self.frame_layers & (1 << x) == 0 {
+                return Err(err(Problem::LayerDependency));
+            }
             self.enter(x).map_err(err)?;
             parameters.layer(x).observe(h);
+            // §§7.3.6–7: non-global padding must belong to a coded extended
+            // layer in ascending order, with at least one output. It has no
+            // effect on the relative order of that layer's other OBUs.
+            if kind == Kind::Padding {
+                return Ok(());
+            }
         } else if self.xlayer.is_some() {
             return Err(err(Problem::ObuOrder));
         }
@@ -324,23 +318,7 @@ impl<'a> Unit<'a> {
         };
         self.advance(order).map_err(err)?;
         match order {
-            HeaderOrder::Sequence => {
-                let id = record
-                    .obu
-                    .sequence_header()
-                    .expect("sequence OBU")
-                    .seq_header_id;
-                let definition = &mut self.definitions[usize::from(id)];
-                let payload = record.obu.payload().as_ref();
-                match definition {
-                    Definition::Absent => *definition = Definition::Seen(payload),
-                    Definition::Seen(old) if *old != payload => {
-                        *definition = Definition::Conflict(record.offset)
-                    }
-                    _ => {}
-                }
-                return parameters.layer(x).store_sequence(record);
-            }
+            HeaderOrder::Sequence => return parameters.layer(x).store_sequence(record),
             HeaderOrder::Frames => {}
             _ => return Ok(()),
         }
@@ -371,42 +349,54 @@ impl<'a> Unit<'a> {
     }
 }
 
+fn random_access_kind(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::ClosedLoopKey | Kind::OpenLoopKey | Kind::RasFrame
+    )
+}
+
 fn classify(obus: &[Av2LocatedObu], frames: &[Av2CodedFrame]) -> Av2RandomAccess {
     let first = &frames[0];
-    let kind = first.header.obu_type;
-    if matches!(kind, Kind::OpenLoopKey | Kind::RasFrame) {
-        return Av2RandomAccess::OpenOrSwitch;
-    }
-    if kind != Kind::ClosedLoopKey {
+    if !frames
+        .iter()
+        .any(|frame| random_access_kind(frame.header.obu_type))
+    {
         return Av2RandomAccess::NotSignalled;
     }
-    // No proof of inter-stream constraints, external film-grain dependencies
-    // or reference-slot state. Never promote those cases to a closed access point.
-    if first.header.xlayer_id() != 0
-        || first.config.syntax().prefix.max_mlayer_id != 0
-        || first.config.syntax().film_grain_params_present
-        || frames.len() != 1
-        || first.info.tile_group_payload.is_none()
-        || first.tile_grid.is_none_or(|grid| grid.tile_count() != 1)
-        || obus.iter().any(|o| {
-            // A cancellation has no type-specific payload. For other units
-            // this layer has checked the envelope, not the nested semantics.
-            o.obu
-                .metadata()
-                .is_some_and(|m| m.units.iter().any(|u| u.payload.is_some()))
-                || matches!(
-                    o.obu.header().obu_type,
-                    Kind::Msdo
-                        | Kind::LayerConfigurationRecord
-                        | Kind::AtlasSegment
-                        | Kind::FilmGrain
-                        | Kind::QuantizationMatrix
-                )
-        })
-    {
+    // An ordering check or a generic stop bit does not validate OPS (§5.10),
+    // buffer removal timing (§5.12), content interpretation (§5.15), or the
+    // other HLS dependencies that are outside this assembler's coverage.
+    if obus.iter().any(|o| {
+        o.obu.metadata().is_some_and(|m| !m.cancellations_only())
+            || matches!(
+                o.obu.header().obu_type,
+                Kind::Msdo
+                    | Kind::LayerConfigurationRecord
+                    | Kind::OperatingPointSet
+                    | Kind::AtlasSegment
+                    | Kind::BufferRemovalTiming
+                    | Kind::ContentInterpretation
+                    | Kind::FilmGrain
+                    | Kind::QuantizationMatrix
+            )
+    }) {
         return Av2RandomAccess::RequiresContext;
     }
-    Av2RandomAccess::Closed
+    match first.header.obu_type {
+        Kind::OpenLoopKey | Kind::RasFrame => Av2RandomAccess::OpenOrSwitch,
+        Kind::ClosedLoopKey
+            if first.header.xlayer_id() == 0
+                && first.config.syntax().prefix.max_mlayer_id == 0
+                && !first.config.syntax().film_grain_params_present
+                && frames.len() == 1
+                && first.info.tile_group_payload.is_some()
+                && first.tile_grid.is_some_and(|grid| grid.tile_count() == 1) =>
+        {
+            Av2RandomAccess::Closed
+        }
+        _ => Av2RandomAccess::RequiresContext,
+    }
 }
 
 pub(super) fn assemble(
@@ -414,21 +404,20 @@ pub(super) fn assemble(
     encoded_len: usize,
     parameters: &mut Parameters,
 ) -> Av2CodecResult<Av2TemporalUnit> {
-    // Determine CVS boundaries *before* loading this unit's parameter OBUs.
-    // A changed sequence is legal before its activating CLK, never mid-CVS.
+    // §7.4.1 includes RAS preceded by a non-output frame. Resolve HLS
+    // before accepting this TU's parameters, independently per extended
+    // layer because access points need not be aligned (§7.4.6).
+    let mut unit = Unit::default();
     let mut started = [false; GLOBAL_XLAYER_ID as usize];
-    for record in &obus {
-        if record.obu.starts_frame() {
-            let h = record.obu.header();
-            let x = h.xlayer_id();
-            if !std::mem::replace(&mut started[usize::from(x)], true)
-                && h.obu_type == Kind::ClosedLoopKey
-            {
-                parameters.start_sequence(x);
-            }
+    for record in obus.iter().filter(|r| r.obu.starts_frame()) {
+        let h = record.obu.header();
+        let x = h.xlayer_id();
+        unit.frame_layers |= 1 << x;
+        if random_access_kind(h.obu_type) && !std::mem::replace(&mut started[usize::from(x)], true)
+        {
+            parameters.random_access(x, h.obu_type == Kind::ClosedLoopKey);
         }
     }
-    let mut unit = Unit::default();
     let explicit = obus
         .first()
         .is_some_and(|r| r.obu.header().obu_type == Kind::TemporalDelimiter);

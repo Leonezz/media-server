@@ -5,11 +5,15 @@ use std::{collections::BTreeMap, sync::Arc};
 use super::{Av2AssemblyError as Problem, Av2LocatedObu};
 use crate::{
     errors::Av2CodecResult,
-    obu::{Av2Obu, Av2ObuHeader},
+    obu::{Av2Obu, Av2ObuHeader, GLOBAL_XLAYER_ID},
     seq::Av2SequenceHeader,
 };
 
 type Parameter = Arc<Av2LocatedObu>;
+
+fn same_parameter(a: &Parameter, b: &Parameter) -> bool {
+    Arc::ptr_eq(a, b) || (a.obu.header() == b.obu.header() && a.obu.payload() == b.obu.payload())
+}
 
 /// Immutable, resolved parameter snapshot. An unreferenced sequence OBU is not
 /// an activation. The exact source offsets remain attached across temporal units.
@@ -35,13 +39,9 @@ impl Av2FrameConfig {
     /// Compare OBU headers and payloads. The Annex B length is framing and
     /// can have multiple equivalent LEB128 encodings (§4.11.6).
     pub fn same_decoder_config(&self, other: &Self) -> bool {
-        fn same(a: &Parameter, b: &Parameter) -> bool {
-            Arc::ptr_eq(a, b)
-                || (a.obu.header() == b.obu.header() && a.obu.payload() == b.obu.payload())
-        }
-        same(&self.sequence, &other.sequence)
+        same_parameter(&self.sequence, &other.sequence)
             && match (&self.multi_frame, &other.multi_frame) {
-                (Some(a), Some(b)) => same(a, b),
+                (Some(a), Some(b)) => same_parameter(a, b),
                 (None, None) => true,
                 _ => false,
             }
@@ -105,6 +105,9 @@ pub(super) struct Parameters {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Layer {
     sequences: BTreeMap<u8, Parameter>,
+    // §7.3.6 constrains repetitions of the selected ID. Retain the first
+    // conflict until activation, including conflicts in external parameters.
+    conflicts: BTreeMap<u8, usize>,
     multi: BTreeMap<u8, Parameter>,
     active: Option<Parameter>,
     seen_layers: u8,
@@ -130,6 +133,18 @@ impl Parameters {
         let mut result = Self::default();
         for record in records {
             let h = record.obu.header();
+            // §7.3.7 allows global prefix metadata before the first extended
+            // layer. A cancellation has no body or decoder dependency. Its
+            // physical length has already contributed to later offsets.
+            if result.external.is_empty()
+                && h.xlayer_id() == GLOBAL_XLAYER_ID
+                && record
+                    .obu
+                    .metadata()
+                    .is_some_and(|m| !m.metadata_is_suffix && m.cancellations_only())
+            {
+                continue;
+            }
             let layer = result.external.entry(h.xlayer_id()).or_default();
             layer.observe(h);
             match h.obu_type {
@@ -149,13 +164,30 @@ impl Parameters {
     pub(super) fn layer(&mut self, x: u8) -> &mut Layer {
         self.layers.entry(x).or_default()
     }
-    pub(super) fn start_sequence(&mut self, x: u8) {
-        // In-band HLS from earlier TUs is unavailable on random access (§7.3.8.1).
-        if let Some(external) = self.external.get(&x) {
-            self.layers.insert(x, external.clone());
-        } else {
-            self.layers.remove(&x);
+
+    /// §7.3.8.1 requires independently available HLS at every random access
+    /// point. Only a CLK unlocks the active sequence in its extended layer.
+    pub(super) fn random_access(&mut self, x: u8, closed: bool) {
+        let mut available = self.external.get(&x).cloned().unwrap_or_default();
+        if !closed && let Some(layer) = self.layers.get_mut(&x) {
+            available.active = layer.active.take();
+            available.seen_layers |= layer.seen_layers;
+            // An earlier in-band update can have superseded an external
+            // header. Never resurrect a stale external version at OLK/RAS.
+            available.sequences.retain(|id, p| {
+                layer
+                    .sequences
+                    .get(id)
+                    .is_some_and(|live| same_parameter(p, live))
+            });
+            available.multi.retain(|id, p| {
+                layer
+                    .multi
+                    .get(id)
+                    .is_some_and(|live| same_parameter(p, live))
+            });
         }
+        self.layers.insert(x, available);
     }
 }
 
@@ -170,16 +202,18 @@ impl Layer {
     pub(super) fn store_sequence(&mut self, record: &Av2LocatedObu) -> Av2CodecResult<()> {
         let header = record.obu.sequence_header().expect("sequence OBU");
         let id = header.seq_header_id;
+        if self.active.as_ref().is_some_and(|a| {
+            a.obu
+                .sequence_header()
+                .is_some_and(|s| s.seq_header_id == id)
+                && a.obu.payload() != record.obu.payload()
+        }) {
+            return Err(Problem::SequenceChange.at(record.offset));
+        }
         if let Some(old) = self.sequences.get(&id)
             && old.obu.payload() != record.obu.payload()
         {
-            if self.active.as_ref().is_some_and(|a| {
-                a.obu
-                    .sequence_header()
-                    .is_some_and(|s| s.seq_header_id == id)
-            }) {
-                return Err(Problem::SequenceChange.at(record.offset));
-            }
+            self.conflicts.entry(id).or_insert(record.offset);
             // An MFH validated against the prior definition must not silently
             // follow a reused sequence ID.
             self.multi.retain(|_, m| {
@@ -231,6 +265,9 @@ impl Layer {
                 Some(multi.clone()),
             )
         };
+        if let Some(&offset) = self.conflicts.get(&id) {
+            return Err(Problem::SequenceChange.at(offset));
+        }
         let sequence = self
             .sequences
             .get(&id)

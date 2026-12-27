@@ -623,7 +623,10 @@ fn copied_header_is_compared_through_the_last_resolved_field() {
 }
 
 fn with_sequence_id(id: u32) -> Av2Obu {
-    let s = seq();
+    remap_sequence_id(seq(), id)
+}
+
+fn remap_sequence_id(s: Av2Obu, id: u32) -> Av2Obu {
     let mut reader = MsbBitReader::new(s.payload());
     assert_eq!(reader.read_uvlc().unwrap(), 0);
     let mut bits = MsbBitWriter::new();
@@ -793,42 +796,59 @@ fn explicit_boundary_rejects_partial_mixed_and_multiple_units() {
     assert!(a.finish().unwrap().unwrap().has_explicit_delimiter());
 }
 
+fn open_or_switch(kind: Kind, mfh: u32) -> Av2Obu {
+    let mut bits = MsbBitWriter::new();
+    bits.write_bit(true);
+    bits.write_uvlc(mfh).unwrap();
+    if mfh == 0 {
+        bits.write_uvlc(0).unwrap();
+    }
+    if kind == Kind::OpenLoopKey {
+        bits.write_bits(3, 1).unwrap(); // long_term_id_plus_1
+        bits.write_bits(3, 1).unwrap(); // one long-term reference
+        bits.write_bits(3, 3).unwrap();
+        bits.write_bit(true); // implicit output, immediate is inferred false
+        bits.write_bit(false); // no size override
+        bits.write_bits(7, 2).unwrap();
+        bits.write_bits(3, 0).unwrap(); // frame_to_refresh
+        bits.write_bits(2, 0).unwrap(); // screen content, intra block copy
+        bits.write_bits(8, 120).unwrap();
+    } else {
+        bits.write_bit(true); // restricted prediction
+        if kind == Kind::RasFrame {
+            bits.write_bits(3, 0).unwrap(); // no long-term references
+        }
+        bits.write_bit(true); // immediate output, size override is inferred
+        bits.write_bits(7, 1).unwrap();
+        if kind == Kind::Switch {
+            bits.write_bits(8, 1).unwrap(); // refresh mask
+        }
+        bits.write_bits(3, 0).unwrap(); // no explicit references
+        bits.write_bits(7, 95).unwrap();
+        bits.write_bits(7, 63).unwrap();
+    }
+    bits.write_bits(4, 0b1011).unwrap();
+    obu(kind, bits)
+}
+
 #[test]
 fn open_loop_keys_and_switches_do_not_become_closed_access_points() {
     let mut a = Av2TemporalAssembler::default();
-    let mut olk = MsbBitWriter::new();
-    olk.write_bits(3, 0b111).unwrap(); // first group, MFH 0, sequence 0
-    olk.write_bits(3, 1).unwrap(); // long_term_id_plus_1
-    olk.write_bits(3, 1).unwrap(); // one long-term reference
-    olk.write_bits(3, 3).unwrap();
-    olk.write_bit(true); // implicit output, immediate is inferred false
-    olk.write_bit(false); // no size override
-    olk.write_bits(7, 2).unwrap();
-    olk.write_bits(3, 0).unwrap(); // frame_to_refresh
-    olk.write_bits(2, 0).unwrap(); // screen content, intra block copy
-    olk.write_bits(8, 120).unwrap();
-    olk.write_bits(4, 0b1011).unwrap();
-    let unit = assemble(&mut a, vec![td(), seq(), obu(Kind::OpenLoopKey, olk)]).unwrap();
+    let unit = assemble(
+        &mut a,
+        vec![td(), seq(), open_or_switch(Kind::OpenLoopKey, 0)],
+    )
+    .unwrap();
     assert_eq!(unit.random_access(), Av2RandomAccess::OpenOrSwitch);
     assert_eq!(unit.frames()[0].output(), Av2Output::Implicit);
     assert_eq!(unit.frames()[0].info().ref_long_term_id, [3]);
     for kind in [Kind::RasFrame, Kind::Switch] {
-        let mut switch = MsbBitWriter::new();
-        switch.write_bits(3, 0b111).unwrap();
-        switch.write_bit(true); // restricted prediction
+        let mut records = vec![td()];
         if kind == Kind::RasFrame {
-            switch.write_bits(3, 0).unwrap(); // no long-term references
+            records.push(seq());
         }
-        switch.write_bit(true); // immediate output, size override is inferred
-        switch.write_bits(7, 1).unwrap();
-        if kind == Kind::Switch {
-            switch.write_bits(8, 1).unwrap(); // refresh mask
-        }
-        switch.write_bits(3, 0).unwrap(); // no explicit references
-        switch.write_bits(7, 95).unwrap();
-        switch.write_bits(7, 63).unwrap();
-        switch.write_bits(4, 0b1011).unwrap();
-        let unit = assemble(&mut a, vec![td(), obu(kind, switch)]).unwrap();
+        records.push(open_or_switch(kind, 0));
+        let unit = assemble(&mut a, records).unwrap();
         assert_eq!(unit.display_size(), Some((96, 64)));
         assert!(!unit.is_closed_random_access());
         assert_eq!(
@@ -1079,4 +1099,266 @@ fn nested_metadata_counts_share_a_budget_across_all_retained_records() {
                 .is_closed_random_access()
         );
     }
+}
+
+#[test]
+fn conflicting_external_sequences_cannot_be_selected_by_an_optional_copy() {
+    let gray = Av2ObuStream::decode_exact(&include_bytes!("data/gray.obu")[..]).unwrap();
+    let smaller = &gray.obus[1];
+    assert_eq!(smaller.sequence_header().unwrap().max_frame_width(), 64);
+    for definitions in [[seq(), smaller.clone()], [smaller.clone(), seq()]] {
+        let mut a = Av2TemporalAssembler::default();
+        a.install_external_parameters(9900, &definitions).unwrap();
+        for sample in [
+            vec![clk()],
+            vec![seq(), clk()],
+            vec![smaller.clone(), clk()],
+        ] {
+            let error = a.assemble_external_unit(12_000, sample).unwrap_err();
+            assert_eq!(
+                error.assembly_offset(),
+                Some(9900 + definitions[0].encoded_len())
+            );
+            assert!(matches!(
+                error,
+                Av2CodecError::Assembly {
+                    problem: Problem::SequenceChange,
+                    ..
+                }
+            ));
+        }
+    }
+
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(9900, &[seq(), with_sequence_id(1), seq()])
+        .unwrap();
+    let external = a.assemble_external_unit(12_000, vec![clk()]).unwrap();
+    let copied = a
+        .assemble_external_unit(13_000, vec![seq(), clk()])
+        .unwrap();
+    assert_eq!(external.display_size(), Some((128, 96)));
+    assert_eq!(external.display_size(), copied.display_size());
+    assert_eq!(
+        external.config().unwrap().sequence_offset(),
+        9900 + 22 + with_sequence_id(1).encoded_len()
+    );
+    assert_eq!(copied.config().unwrap().sequence_offset(), 13_000);
+    assert!(
+        external
+            .config()
+            .unwrap()
+            .same_decoder_config(copied.config().unwrap())
+    );
+    assert!(external.is_closed_random_access() && copied.is_closed_random_access());
+
+    // A conflict in an unselected ID or a different extended layer has no
+    // effect on ID 0 of the base layer.
+    a.install_external_parameters(
+        9900,
+        &[
+            seq(),
+            with_sequence_id(1),
+            remap_sequence_id(smaller.clone(), 1),
+            in_extended_layer(smaller.clone(), 1),
+        ],
+    )
+    .unwrap();
+    let unit = a.assemble_external_unit(12_000, vec![clk()]).unwrap();
+    assert!(unit.is_closed_random_access());
+    assert_eq!(unit.config().unwrap().sequence_offset(), 9900);
+}
+
+#[test]
+fn unresolved_parameter_obus_cannot_certify_a_random_access_point() {
+    for kind in [
+        Kind::OperatingPointSet,
+        Kind::BufferRemovalTiming,
+        Kind::ContentInterpretation,
+    ] {
+        let opaque = Av2Obu::try_new(Av2ObuHeader::new(kind), Bytes::from_static(&[0x80])).unwrap();
+        let mut records = vec![td(), seq(), clk()];
+        records.insert(
+            if kind == Kind::OperatingPointSet {
+                1
+            } else {
+                2
+            },
+            opaque,
+        );
+        let unit = assemble(&mut Av2TemporalAssembler::default(), records).unwrap();
+        assert_eq!(
+            unit.random_access(),
+            Av2RandomAccess::RequiresContext,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn open_and_ras_access_require_independently_available_parameter_headers() {
+    for kind in [Kind::OpenLoopKey, Kind::RasFrame] {
+        let direct = open_or_switch(kind, 0);
+        let via_mfh = open_or_switch(kind, 1);
+        let mut a = Av2TemporalAssembler::default();
+        assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
+        assert!(matches!(
+            assemble(&mut a, vec![td(), direct.clone()]),
+            Err(Av2CodecError::Assembly {
+                problem: Problem::MissingSequence(0),
+                ..
+            })
+        ));
+        let inline = assemble(&mut a, vec![td(), seq(), direct.clone()]).unwrap();
+        assert_eq!(inline.random_access(), Av2RandomAccess::OpenOrSwitch);
+        assert!(matches!(
+            assemble(&mut a, vec![td(), new_layout(0xa5), direct.clone()]),
+            Err(Av2CodecError::Assembly {
+                problem: Problem::SequenceChange,
+                ..
+            })
+        ));
+
+        a.install_external_parameters(500, &[seq()]).unwrap();
+        assemble(&mut a, vec![td(), mfh(64, 48), clk()]).unwrap();
+        assert!(matches!(
+            assemble(&mut a, vec![td(), via_mfh.clone()]),
+            Err(Av2CodecError::Assembly {
+                problem: Problem::MissingMultiFrame(1),
+                ..
+            })
+        ));
+        let inline = assemble(&mut a, vec![td(), mfh(64, 48), via_mfh.clone()]).unwrap();
+        assert_eq!(inline.config().unwrap().multi_frame_offset(), Some(2));
+        assert_eq!(inline.config().unwrap().sequence_offset(), 500);
+
+        a.install_external_parameters(500, &[seq(), mfh(64, 48)])
+            .unwrap();
+        let external = a
+            .assemble_external_unit(900, vec![via_mfh.clone()])
+            .unwrap();
+        assert_eq!(external.config().unwrap().multi_frame_offset(), Some(522));
+        let regular = picture(Kind::RegularTileGroup, 1, Av2Output::Immediate, None);
+        a.assemble_external_unit(1000, vec![mfh(48, 32), regular])
+            .unwrap();
+        assert!(matches!(
+            a.assemble_external_unit(1100, vec![via_mfh]),
+            Err(Av2CodecError::Assembly {
+                problem: Problem::MissingMultiFrame(1),
+                ..
+            })
+        ));
+    }
+    let mut a = Av2TemporalAssembler::default();
+    assemble(&mut a, vec![td(), seq(), mfh(64, 48), clk()]).unwrap();
+    let switch = assemble(&mut a, vec![td(), open_or_switch(Kind::Switch, 1)]).unwrap();
+    assert_eq!(switch.config().unwrap().multi_frame_offset(), Some(24));
+    let hidden = picture(Kind::RegularTileGroup, 0, Av2Output::NotOutput, None);
+    assert!(matches!(
+        assemble(
+            &mut a,
+            vec![td(), hidden, open_or_switch(Kind::RasFrame, 0)]
+        ),
+        Err(Av2CodecError::Assembly {
+            problem: Problem::MissingSequence(0),
+            ..
+        })
+    ));
+}
+
+fn in_extended_layer(obu: Av2Obu, x: u8) -> Av2Obu {
+    let header = Av2ObuHeader::try_new(obu.header().obu_type, 0, Some((0, x))).unwrap();
+    Av2Obu::try_new(header, obu.payload().clone()).unwrap()
+}
+
+#[test]
+fn random_access_is_independent_in_each_extended_layer() {
+    let mut a = Av2TemporalAssembler::default();
+    assemble(&mut a, vec![td(), seq(), clk()]).unwrap();
+    let next = assemble(
+        &mut a,
+        vec![
+            td(),
+            regular(),
+            in_extended_layer(seq(), 1),
+            in_extended_layer(clk(), 1),
+        ],
+    )
+    .unwrap();
+    assert_eq!(next.frames()[0].config().sequence_offset(), 2);
+    assert_eq!(next.frames()[1].header().xlayer_id(), 1);
+    assert_eq!(next.random_access(), Av2RandomAccess::RequiresContext);
+    assert!(assemble(&mut a, vec![td(), regular()]).is_ok());
+}
+
+#[test]
+fn local_padding_needs_its_own_coded_extended_layer() {
+    use codec_av2::obu::GLOBAL_XLAYER_ID;
+    let padding = Av2Obu::try_new(Av2ObuHeader::new(Kind::Padding), Bytes::new()).unwrap();
+    for pos in 1..=3 {
+        for x in [0, 1, GLOBAL_XLAYER_ID] {
+            let mut records = vec![td(), seq(), clk()];
+            records.insert(pos, in_extended_layer(padding.clone(), x));
+            let result = assemble(&mut Av2TemporalAssembler::default(), records);
+            if x == 1 {
+                let error = result.unwrap_err();
+                assert_eq!(error.assembly_offset(), Some([2, 24, 242][pos - 1]));
+                assert!(matches!(
+                    error,
+                    Av2CodecError::Assembly {
+                        problem: Problem::LayerDependency,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(result.unwrap().is_closed_random_access());
+            }
+        }
+    }
+    let mut a = Av2TemporalAssembler::default();
+    let unit = assemble(
+        &mut a,
+        vec![
+            td(),
+            seq(),
+            clk(),
+            in_extended_layer(padding, 1),
+            in_extended_layer(seq(), 1),
+            in_extended_layer(clk(), 1),
+        ],
+    )
+    .unwrap();
+    assert_eq!(unit.frames().len(), 2);
+}
+
+#[test]
+fn external_global_metadata_cancellations_preserve_real_parameter_offsets() {
+    let short = Av2Obu::decode_exact(&[5, 0xa0, 0x1f, 8, 1, 0x80][..]).unwrap();
+    let group = Av2Obu::decode_exact(&[7, 0xa4, 0x1f, 0, 0, 1, 1, 0x80][..]).unwrap();
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(0, &[short.clone(), seq()])
+        .unwrap();
+    let unit = a.assemble_external_unit(200, vec![clk()]).unwrap();
+    assert_eq!(unit.config().unwrap().sequence_offset(), 6);
+    assert!(unit.is_closed_random_access());
+    a.install_external_parameters(10, &[short.clone(), group, seq(), mfh(64, 48)])
+        .unwrap();
+    let key = picture(Kind::ClosedLoopKey, 1, Av2Output::Immediate, None);
+    let unit = a.assemble_external_unit(200, vec![key]).unwrap();
+    assert_eq!(unit.config().unwrap().sequence_offset(), 24);
+    assert_eq!(unit.config().unwrap().multi_frame_offset(), Some(46));
+    assert!(unit.is_closed_random_access());
+    let suffix = Av2Obu::decode_exact(&[5, 0xa0, 0x1f, 0x88, 1, 0x80][..]).unwrap();
+    let content = Av2Obu::decode_exact(&[6, 0xa0, 0x1f, 0, 3, 0x41, 0x80][..]).unwrap();
+    for bad in [suffix, content, in_extended_layer(short.clone(), 0), clk()] {
+        let kind = bad.header().obu_type;
+        let err = a
+            .install_external_parameters(100, &[short.clone(), bad, seq()])
+            .unwrap_err();
+        assert_eq!(err.assembly_offset(), Some(106));
+        assert!(
+            matches!(err, Av2CodecError::Assembly {problem: Problem::UnsupportedExternalParameter(k), ..} if k == kind)
+        );
+        assert!(a.assemble_external_unit(200, vec![clk()]).is_err());
+    }
+    assert!(a.install_external_parameters(0, &[seq(), short]).is_err());
 }

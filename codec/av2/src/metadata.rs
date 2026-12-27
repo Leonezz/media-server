@@ -213,6 +213,10 @@ impl Av2MetadataUnit {
 }
 
 impl Av2Metadata {
+    pub(crate) fn cancellations_only(&self) -> bool {
+        self.units.iter().all(|unit| unit.payload.is_none())
+    }
+
     pub(crate) fn retained_heap_bytes(&self) -> usize {
         self.units.capacity() * size_of::<Av2MetadataUnit>()
             + self

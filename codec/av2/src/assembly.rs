@@ -54,7 +54,9 @@ pub enum Av2AssemblyError {
     MissingSequence(u8),
     #[error("missing multi-frame header {0}")]
     MissingMultiFrame(u8),
-    #[error("only a closed-loop key frame can change the active sequence")]
+    #[error(
+        "conflicting copies of an active sequence header or a sequence change without a closed-loop key frame"
+    )]
     SequenceChange,
     #[error("multi-frame dimensions exceed the sequence limits")]
     MultiFrameSize,
@@ -251,6 +253,8 @@ impl Av2TemporalAssembler {
     }
 
     /// Replace externally supplied sequence and multi-frame headers (§7.3.8).
+    /// Global metadata cancellations may precede them. Other external OBUs
+    /// with unresolved dependencies are rejected at their original offsets.
     /// The offset is the physical start of the first OBU's length prefix.
     /// Empty input selects in-band configuration. Replacing configuration
     /// drops all earlier history, including on an invalid replacement.
