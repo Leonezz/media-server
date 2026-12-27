@@ -82,19 +82,28 @@ impl Residual {
         // The validated block bounds the aggregate, even for zero-width
         // escapes or the largest encodable partition order.
         let size = block / count;
-        let mut partitions = Vec::with_capacity(usize::from(count));
-        let mut values = Vec::with_capacity(usize::from(block - u16::from(order)));
-        for part in 0..count {
-            let start = (part * size).max(u16::from(order));
-            let end = (part + 1) * size;
-            let partition = b.scope_indexed(f.partitions, part.into(), |b| {
+        let mut columns = (
+            Vec::with_capacity(usize::from(count)),
+            Vec::with_capacity(usize::from(block - u16::from(order))),
+        );
+        b.table_rows(
+            f.partitions,
+            0..u32::from(count),
+            &mut columns,
+            |b, index, (partitions, values)| {
+                let part = index as u16;
+                let start = (part * size).max(u16::from(order));
+                let end = (part + 1) * size;
                 let partition = Partition::read(b, method)?;
                 let coding = partition.coding();
                 if coding == ResidualCoding::Raw(0) {
-                    values.resize(usize::from(end - u16::from(order)), 0);
+                    values.extend(std::iter::repeat_n(0, usize::from(end - start)));
                 } else {
-                    for sample in start..end {
-                        let value = b.scope_indexed(f.sample, sample.into(), |b| {
+                    b.extend_table(
+                        f.sample,
+                        u32::from(start)..u32::from(end),
+                        values,
+                        |b, _| {
                             let value = match coding {
                                 ResidualCoding::Raw(width) => {
                                     b.signed_bits(f.values, width.into())? as i32
@@ -105,14 +114,14 @@ impl Residual {
                                 return Err(b.field_error(f.values, FlacError::ResidualLimit));
                             }
                             Ok(value)
-                        })?;
-                        values.push(value);
-                    }
+                        },
+                    )?;
                 }
-                Ok::<_, FlacError>(partition)
-            })?;
-            partitions.push(partition);
-        }
+                partitions.push(partition);
+                Ok::<_, FlacError>(())
+            },
+        )?;
+        let (partitions, values) = columns;
         Ok(Self {
             method,
             partitions,

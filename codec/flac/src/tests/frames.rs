@@ -187,12 +187,16 @@ fn mono(count: u8, fields: &[(u32, u64)]) -> Bytes {
 }
 
 fn synthetic(assignment_and_depth: u8, count: u8, fields: &[(u32, u64)]) -> Bytes {
+    let mut frame = vec![0xff, 0xf8, 0x68, assignment_and_depth, 0];
+    frame.push(count - 1);
+    synthetic_block(frame, fields)
+}
+
+fn synthetic_block(mut frame: Vec<u8>, fields: &[(u32, u64)]) -> Bytes {
     use wire_codec::{
         BitWrite, MsbBitWriter,
         crc::{crc8_07, crc16_8005},
     };
-    let mut frame = vec![0xff, 0xf8, 0x68, assignment_and_depth, 0];
-    frame.push(count - 1);
     frame.push(crc8_07(0, &frame));
     let mut bits = MsbBitWriter::new();
     for &(width, value) in fields {
@@ -354,10 +358,240 @@ fn footer_padding_and_checksum_are_distinct_failures() {
 }
 
 #[test]
+fn folding_partitions_preserves_all_channels_without_nested_allocations() {
+    use wire_codec::{
+        BitWrite, InspectOptions, MsbBitWriter, TableSelection,
+        crc::{crc8_07, crc16_8005},
+    };
+    // Eight channels of 16,384 samples. Each of the 256 partitions
+    // fits on one page individually, but the frame has 131,072 values.
+    let mut raw = vec![0xff, 0xf8, 0x78, 0x72, 0, 0x3f, 0xff];
+    raw.push(crc8_07(0, &raw));
+    let mut bits = MsbBitWriter::new();
+    for _ in 0..8 {
+        bits.write_bits(8, 0x10).unwrap();
+        bits.write_bits(2, 0).unwrap();
+        bits.write_bits(4, 8).unwrap();
+        for _ in 0..256 {
+            bits.write_bits(4, 0).unwrap();
+            bits.write_bits(64, u64::MAX).unwrap();
+        }
+    }
+    bits.byte_align_zero();
+    raw.extend_from_slice(&bits.into_bytes());
+    raw.extend_from_slice(&crc16_8005(0, &raw).to_be_bytes());
+    let info = StreamInfo::decode_exact(D3_INFO).unwrap();
+    let raw = Bytes::from(raw);
+    let frame = Frame::decode_with_exact(raw.clone(), &info).unwrap();
+    let report = Frame::inspect_bytes_with(raw.clone(), &info);
+    assert_eq!(report.parsed.unwrap(), frame);
+    let tree = report.tree;
+    assert!(!tree.output_budget_exhausted);
+    assert_eq!(tree.omitted_ranges().len(), 8);
+    assert_eq!(tree.omitted_entry_count(), 8 * (256 - 64));
+    assert!(tree.find_by_path("crc16").is_some());
+    for (index, s) in frame.subframes().iter().enumerate() {
+        let Samples::Predicted(p) = s.samples() else {
+            panic!()
+        };
+        assert_eq!(p.residual().values().len(), 16384);
+        assert_eq!(p.residual().partitions().len(), 256);
+        let node = tree.find_by_path(&format!("subframes[{index}]")).unwrap();
+        let bits = node.span.start.to_wire_bits() as usize..node.span.end.to_wire_bits() as usize;
+        assert_eq!(bits, s.bit_range());
+    }
+    let selection = TableSelection::containing_byte(raw.len() - 3, 8);
+    let options = InspectOptions::default().with_table_selection(selection);
+    let selected = Frame::inspect_bytes_with_options(raw, &info, options);
+    assert_eq!(selected.parsed.unwrap(), frame);
+    assert!(
+        selected
+            .tree
+            .find_by_path("subframes[7].samples.residual.partitions[255].sample[16383].values")
+            .is_some()
+    );
+}
+
+#[test]
+fn nested_pages_keep_the_consumed_prefix_of_a_failing_partition() {
+    use wire_codec::{InspectOptions, TableSelection};
+    // Fixed predictor of order zero, 128 partitions of 128 samples.
+    // Skip 70 partitions with the all-zero escape. In partition 70,
+    // follow 100 good Rice-5 codes with an illegal signed minimum.
+    let mut fields = vec![(8, 0x10), (2, 1), (4, 7)];
+    for _ in 0..70 {
+        fields.extend([(5, 31), (5, 0)]);
+    }
+    fields.push((5, 30));
+    fields.extend([(31, 1 << 30); 100]);
+    let start = 8 * 8 + fields.iter().map(|(n, _)| *n as usize).sum::<usize>();
+    fields.push((34, (1 << 31) - 1));
+    let bad = synthetic_block(vec![0xff, 0xf8, 0x78, 0x02, 0, 0x3f, 0xff], &fields);
+    let info = StreamInfo::decode_exact(D3_INFO).unwrap();
+    let first_byte = start.div_ceil(8);
+    for (input, status) in [
+        (bad.clone(), NodeStatus::Invalid),
+        (bad.slice(..first_byte + 1), NodeStatus::Truncated),
+    ] {
+        let mut reader = ByteReader::new(input.clone());
+        let error = Frame::decode_with(&mut reader, &info).unwrap_err();
+        let tail = reader.into_inner();
+        assert!(matches!(
+            (&error, status),
+            (FlacError::ResidualLimit, NodeStatus::Invalid)
+                | (
+                    FlacError::Wire(WireCodecError::UnexpectedEof { .. }),
+                    NodeStatus::Truncated
+                )
+        ));
+        // Exercise both folded levels, then select a valid prefix in
+        // the failing partition and the consumed part of the bad code.
+        for byte in [None, Some(first_byte - 6), Some(first_byte)] {
+            let mut options = InspectOptions::default();
+            if let Some(offset) = byte {
+                options = options.with_table_selection(TableSelection::containing_byte(offset, 8));
+            }
+            let (report, rest) = Frame::inspect_prefix_with_options(input.clone(), &info, options);
+            assert_eq!(rest, tail);
+            assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            let tree = report.tree;
+            let path = "partitions[70].sample[9060].values";
+            let node = tree.find_by_path(path).unwrap();
+            assert_eq!(node.status, status);
+            assert_eq!(tree.diagnostics[0].node_id, node.id);
+            assert_eq!(node.span.start.to_wire_bits() as usize, start);
+            let ranges: Vec<_> = tree
+                .omitted_ranges()
+                .iter()
+                .map(|node| {
+                    let SyntaxValue::OmittedRange {
+                        start_index,
+                        end_index,
+                        ..
+                    } = node.value
+                    else {
+                        unreachable!()
+                    };
+                    start_index..end_index
+                })
+                .collect();
+            if byte == Some(first_byte) {
+                assert_eq!(
+                    tree.node_at_bit(BitPos::from_byte(first_byte)),
+                    BitHit::Node(node.id)
+                );
+            }
+            if byte.is_none() {
+                assert_eq!(ranges, [64..70, 9024..9060]);
+            } else {
+                assert_eq!(ranges, [0..64, 8960..9056]);
+                for sample in 9056..9060 {
+                    assert!(
+                        tree.find_by_path(&format!("partitions[70].sample[{sample}].values"))
+                            .is_some()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_invalid_sample_in_a_folded_partition_keeps_both_indices() {
+    // A raw-width zero escape in every earlier partition, then a
+    // forbidden signed Rice value hidden in the last partition.
+    let mut bits = vec![(8, 0x10), (2, 1), (4, 7)];
+    for _ in 0..127 {
+        bits.extend([(5, 31), (5, 0)]);
+    }
+    bits.extend([(5, 30), (34, (1 << 31) - 1)]);
+    let bad = mono(128, &bits);
+    let info = StreamInfo::decode_exact(D3_INFO).unwrap();
+    let report = Frame::inspect_bytes_with(bad.clone(), &info);
+    assert!(matches!(
+        Frame::decode_with_exact(bad, &info),
+        Err(FlacError::ResidualLimit)
+    ));
+    assert!(matches!(report.parsed, Err(FlacError::ResidualLimit)));
+    let node = report
+        .tree
+        .find_by_path("partitions[127].sample[127].values")
+        .unwrap();
+    assert_eq!(node.status, NodeStatus::Invalid);
+    assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+    assert_eq!(report.tree.omitted_entry_count(), 63);
+}
+
+#[test]
+fn paged_rice_and_raw_errors_keep_their_subframe_indices() {
+    use wire_codec::{InspectOptions, TableSelection, TableWindow};
+    let info = StreamInfo::decode_exact(D3_INFO).unwrap();
+    // Fixed order one. Partition zero has one warm-up and 79 signed
+    // Rice codewords. The other 80 values use the four-bit escape.
+    let mut fields = vec![(8, 0x12), (8, 0x7f), (2, 0), (4, 1), (4, 1)];
+    fields.extend([(2, 2); 79]);
+    fields.extend([(4, 15), (5, 4)]);
+    fields.extend([(4, 14); 80]);
+    let raw = mono(160, &fields);
+    let report = Frame::inspect_bytes_with(raw.clone(), &info);
+    let frame = report.parsed.unwrap();
+    assert_eq!(frame, Frame::decode_with_exact(raw.clone(), &info).unwrap());
+    let tree = report.tree;
+    assert_eq!(tree.omitted_entry_count(), 31);
+    assert_eq!(tree.omitted_ranges().len(), 2);
+    check_coverage(&tree, raw.len());
+    let mut options = InspectOptions::default();
+    for (partition, idx) in [(0, 79), (1, 159)] {
+        let path = format!(
+            "partitions[{partition}].sample[{}]",
+            if partition == 0 { 1 } else { 80 }
+        );
+        let start = tree.find_by_path(&path).unwrap().span.start;
+        options = options.with_table_selection(TableSelection::window_at_bit(
+            start,
+            TableWindow::new(idx, idx + 1),
+        ));
+    }
+    let selected = Frame::inspect_bytes_with_options(raw.clone(), &info, options);
+    assert_eq!(selected.parsed.unwrap(), frame);
+    check_coverage(&selected.tree, raw.len());
+    for (p, index, value, width) in [(0, 79, 0, 2), (1, 159, -2, 4)] {
+        let path = format!("partitions[{p}].sample[{index}].values");
+        let node = selected.tree.find_by_path(&path).unwrap();
+        assert_eq!(node.value, SyntaxValue::Int(value));
+        assert_eq!(node.span.effective_bits, width);
+        assert_eq!(
+            selected.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        assert!(tree.find_by_path(&path).is_none());
+    }
+
+    // The very last value, outside the visible page, is forbidden.
+    let mut values = vec![(8, 0x10), (2, 1), (4, 0), (5, 30)];
+    values.extend([(31, 1 << 30); 65]);
+    values.push((34, (1 << 31) - 1));
+    let bad = mono(66, &values);
+    let report = Frame::inspect_bytes_with(bad.clone(), &info);
+    assert!(matches!(
+        Frame::decode_with_exact(bad, &info),
+        Err(FlacError::ResidualLimit)
+    ));
+    assert!(matches!(report.parsed, Err(FlacError::ResidualLimit)));
+    let field = report
+        .tree
+        .find_by_path("partitions[0].sample[65].values")
+        .unwrap();
+    assert_eq!(field.status, NodeStatus::Invalid);
+    assert_eq!(field.id, report.tree.diagnostics[0].node_id);
+}
+
+#[test]
 fn syntax_budget_cannot_skip_footer_verification_or_hide_a_channel_range() {
     use wire_codec::crc::{crc8_07, crc16_8005};
-    // A verbatim block large enough to exhaust the default tree. Keep
-    // the true bit range even if the footer has no display node.
+    // Explicitly expand a maximum-size verbatim block to exercise
+    // exhaustion even after the default inspection starts folding rows.
+    let full = wire_codec::InspectOptions::new().with_table_inline_limit(usize::MAX);
     let info = StreamInfo::decode_exact(D3_INFO).unwrap();
     let mut block = vec![0xff, 0xf8, 0x78, 0x02, 0, 0xff, 0xfe];
     block.push(crc8_07(0, &block));
@@ -365,14 +599,47 @@ fn syntax_budget_cannot_skip_footer_verification_or_hide_a_channel_range() {
     block.resize(block.len() + usize::from(u16::MAX), 0x7f);
     let end = block.len() * 8;
     block.extend_from_slice(&crc16_8005(0, &block).to_be_bytes());
-    let report = Frame::inspect_slice_with(&block, &info);
+    let inspect = |data: &[u8]| {
+        Frame::inspect_bytes_with_options(Bytes::copy_from_slice(data), &info, full.clone())
+    };
+    let report = inspect(&block);
     assert!(report.tree.output_budget_exhausted);
     let frame = report.parsed.unwrap();
     assert_eq!(frame, Frame::decode_with_exact(&block[..], &info).unwrap());
     assert_eq!(frame.subframes()[0].bit_range(), 64..end);
     drop(report.tree);
-    *block.last_mut().unwrap() ^= 1;
     let report = Frame::inspect_slice_with(&block, &info);
+    assert_eq!(report.parsed.unwrap(), frame);
+    let t = report.tree;
+    assert!(!t.output_budget_exhausted);
+    assert_eq!(
+        t.omitted_entry_count(),
+        u64::from(u16::MAX) - wire_codec::DEFAULT_TABLE_INLINE_LIMIT as u64
+    );
+    assert_eq!(
+        t.find_by_path("crc16").unwrap().span.byte_range(),
+        block.len() - 2..block.len()
+    );
+    check_coverage(&t, block.len());
+    let options = wire_codec::InspectOptions::new().with_table_selection(
+        wire_codec::TableSelection::containing_byte(block.len() - 3, 8),
+    );
+    let last = Frame::inspect_bytes_with_options(Bytes::copy_from_slice(&block), &info, options);
+    let value = last
+        .tree
+        .find_by_path("subframes[0].sample[65534].samples")
+        .unwrap();
+    assert_eq!(value.span.byte_range(), block.len() - 3..block.len() - 2);
+    assert_eq!(value.value, SyntaxValue::Int(127));
+    assert_eq!(last.parsed.unwrap(), frame);
+    *block.last_mut().unwrap() ^= 1;
+    let bad = Frame::inspect_slice_with(&block, &info);
+    assert_eq!(
+        bad.tree.find_by_path("crc16").unwrap().status,
+        NodeStatus::Invalid
+    );
+    assert!(matches!(bad.parsed, Err(FlacError::FrameCrc { .. })));
+    let report = inspect(&block);
     assert!(report.tree.output_budget_exhausted);
     assert!(matches!(report.parsed, Err(FlacError::FrameCrc { .. })));
     assert!(matches!(
