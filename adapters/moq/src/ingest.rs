@@ -462,6 +462,13 @@ impl MoqIngestEngine {
         self.tracks.keys().cloned().collect()
     }
 
+    /// The codec of a selected media track in the committed catalog. An
+    /// inline configuration alone does not constitute a catalog declaration.
+    pub fn declared_track_codec(&self, name: &FullTrackName) -> Option<&WebCodecsCodec> {
+        let binding = self.tracks.get(name)?;
+        binding.catalog_index.map(|_| &binding.codec)
+    }
+
     /// Only this mapping permits independent subgroup streams for each LOC object.
     pub fn uses_object_streams(&self, name: &FullTrackName) -> bool {
         self.tracks

@@ -80,6 +80,43 @@ fn received(session: &Session) -> u64 {
 }
 
 #[tokio::test]
+async fn first_media_snapshot_uses_the_committed_codec_and_forgets_withdrawn_tracks() {
+    let now = Instant::now();
+    let mut session = published(now).await;
+    video(&mut session, now, 1, 0).await;
+    let snapshot = |session: &Session| {
+        session
+            .bindings
+            .ingest()
+            .unwrap()
+            .snapshots()
+            .find(|track| track.alias == ALIAS.0)
+            .unwrap()
+    };
+    assert_eq!(snapshot(&session).codec.as_deref(), Some("vp8"));
+
+    // The direct PUBLISH is still active. Only its catalog entry disappears.
+    push_inbound_object(
+        &mut session,
+        now,
+        RequestId(0),
+        "a",
+        "catalog",
+        TrackAlias(1),
+        1,
+        0,
+        vec![],
+        Bytes::from_static(br#"{"version":"draft-02","tracks":[]}"#),
+    )
+    .await;
+    let withdrawn = snapshot(&session);
+    assert_eq!(withdrawn.codec, None);
+    assert_eq!(withdrawn.objects_total, 1);
+    assert!(!session.engine.is_closed());
+    session.bindings.close().await;
+}
+
+#[tokio::test]
 async fn live_prefix_releases_independent_streams_across_a_bitrate_only_catalog() {
     let now = Instant::now();
     let mut session = published(now).await;

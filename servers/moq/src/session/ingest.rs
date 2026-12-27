@@ -44,7 +44,6 @@ pub(super) struct TrackProperties {
 #[derive(Default)]
 struct IngestTrackStats {
     alias: u64,
-    codec: Option<String>,
     last_group: Option<GroupId>,
     groups_rx: u64,
     objects_rx: u64,
@@ -335,17 +334,14 @@ impl Ingest {
         if self.catalog_wait.is_some() {
             return;
         }
-        let Some(catalog) = self.depackager.catalog() else {
-            return;
-        };
-        for track in &catalog.tracks {
-            if !track.codec.as_ref().is_some_and(WebCodecsCodec::is_video) {
+        for (&id, channel) in &mut self.tracks {
+            if !self
+                .depackager
+                .declared_track_codec(&channel.name)
+                .is_some_and(WebCodecsCodec::is_video)
+            {
                 continue;
             }
-            let name = track.full_track_name(&self.namespace);
-            let Some((&id, channel)) = self.tracks.iter_mut().find(|(_, t)| t.name == name) else {
-                continue;
-            };
             let Some(next) = channel.new_group_request() else {
                 continue;
             };
@@ -505,19 +501,6 @@ impl Ingest {
                 return;
             }
         };
-        if is_catalog && let Some(catalog) = self.depackager.catalog() {
-            for entry in &catalog.tracks {
-                if let Some(stat) = self
-                    .track_stats
-                    .get_mut(&entry.full_track_name(&self.namespace))
-                {
-                    stat.codec = entry.codec.as_ref().map(|codec| match codec {
-                        WebCodecsCodec::Custom(_) => "other".to_owned(),
-                        known => known.to_string(),
-                    });
-                }
-            }
-        }
         let catalog_changed =
             is_catalog && self.depackager.last_catalog_location() != previous_catalog;
         if catalog_changed {
@@ -553,12 +536,10 @@ impl Ingest {
             self.cancel_track(id);
         }
         for name in names {
-            let is_video = self.depackager.catalog().is_some_and(|catalog| {
-                catalog.tracks.iter().any(|item| {
-                    item.full_track_name(&self.namespace) == name
-                        && item.codec.as_ref().is_some_and(WebCodecsCodec::is_video)
-                })
-            });
+            let is_video = self
+                .depackager
+                .declared_track_codec(&name)
+                .is_some_and(WebCodecsCodec::is_video);
             let priority = SubscriberPriority(if is_video { 64 } else { 32 });
             self.subscribe(moqt, name, priority);
         }
@@ -638,7 +619,13 @@ impl Ingest {
                     .to_owned(),
                 direction: "inbound".to_owned(),
                 alias: stat.alias,
-                codec: stat.codec.clone(),
+                codec: self
+                    .depackager
+                    .declared_track_codec(name)
+                    .map(|codec| match codec {
+                        WebCodecsCodec::Custom(_) => "other".to_owned(),
+                        known => known.to_string(),
+                    }),
                 groups_total: stat.groups_rx,
                 objects_total: stat.objects_rx,
                 bytes_total: stat.bytes_rx,
