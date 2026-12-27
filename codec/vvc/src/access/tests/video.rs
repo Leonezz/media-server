@@ -39,7 +39,7 @@ pub(super) const EACH: &[u8] = &[
     0x10, 0x52, 0x00, 0x70, 0x14, 0x20, 0x02, 0x33, 0x80, 0x40, 0x20, 0x01, 0x00, 0x00, 0x03, 0x00,
     0x01, 0x3c, 0xa0, 0x20, 0x40,
 ];
-const HIGHEST: &[u8] = &[
+pub(super) const HIGHEST: &[u8] = &[
     0x10, 0x94, 0x00, 0x6c, 0x8a, 0xa8, 0x00, 0x22, 0x33, 0xc0, 0x40, 0x20, 0x01, 0x00, 0x00, 0x03,
     0x00, 0x01, 0x88, 0xa0, 0x30, 0x40, 0x40, 0xac, 0x03, 0x02, 0x01, 0x01, 0x5c, 0x00, 0x00, 0x0f,
     0xa4, 0x00, 0x01, 0xd4, 0xc0, 0x74,
@@ -72,6 +72,16 @@ fn flipped(data: &[u8], bits: &[usize]) -> Bytes {
 #[test]
 fn independent_layers_have_distinct_ptls_and_no_vps_dpb() {
     let v = checked(Bytes::from_static(EACH));
+    assert_eq!(
+        v.operating_point(None, None).unwrap(),
+        VvcOperatingPoint::try_new(0, 2).unwrap()
+    );
+    assert_eq!(
+        v.operating_point(Some(1), None).unwrap(),
+        VvcOperatingPoint::try_new(1, 1).unwrap()
+    );
+    assert!(v.operating_point(Some(1), Some(2)).is_err());
+    assert!(v.operating_point(Some(2), None).is_err());
     assert!(v.vps_each_layer_is_an_ols_flag);
     assert_eq!(v.vps_ols_mode_idc, None);
     assert_eq!(v.layer_id(0), Some(VvcLayerId::BASE));
@@ -96,6 +106,10 @@ fn independent_layers_have_distinct_ptls_and_no_vps_dpb() {
 #[test]
 fn inferred_output_sets_propagate_direct_and_transitive_temporal_limits() {
     let v = checked(Bytes::from_static(HIGHEST));
+    assert_eq!(
+        v.operating_point(None, None).unwrap(),
+        VvcOperatingPoint::try_new(2, 2).unwrap()
+    );
     assert_eq!(v.vps_ols_mode_idc, Some(VvcOlsMode::Highest));
     assert_eq!(v.output_layer_sets[1].sublayers, [Some(1), Some(3), None]);
     assert_eq!(
@@ -128,6 +142,7 @@ fn inferred_output_sets_propagate_direct_and_transitive_temporal_limits() {
 #[test]
 fn explicit_output_sets_pair_dpb_timing_and_profiles_in_the_correct_index_domains() {
     let v = checked(Bytes::from_static(EXPLICIT));
+    assert_eq!(v.operating_point(None, None).unwrap().ols_index(), 3);
     assert_eq!(v.vps_ols_mode_idc, Some(VvcOlsMode::Explicit));
     assert_eq!(v.output_layer_sets.len(), 4);
     assert_eq!(v.profiles.len(), 2);

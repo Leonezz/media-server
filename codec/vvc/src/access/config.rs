@@ -3,7 +3,7 @@ use std::{fmt, mem::size_of, sync::Arc};
 
 use super::{
     VvcAdaptationParameters, VvcApsData, VvcPictureParameters, VvcSequenceHeader,
-    VvcVideoParameters,
+    VvcVideoParameters, operating_point::OperatingPoints,
 };
 use crate::{
     VvcApsType, VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit,
@@ -14,6 +14,13 @@ use wire_codec::{ByteReader, WireCodecError, WireInspect, WireInspectWith};
 // Local budget for all distinct ID slots combined. The slots themselves are
 // bounded by the H.266 ID spaces, independently of the number of replacements.
 const MAX_PARAMETER_BYTES: usize = 4 * 1024 * 1024;
+
+// §§7.4.2.2 (Note 1), 7.4.3.3. The VPS identifier is global and
+// nuh_layer_id is unconstrained. Keep the complete latest NAL for
+// provenance and serialization, but compare only its coded content here.
+pub(super) fn same_vps_content(a: Option<&VvcNalUnit>, b: Option<&VvcNalUnit>) -> bool {
+    a.map(VvcNalUnit::payload) == b.map(VvcNalUnit::payload)
+}
 
 pub(super) fn allocation<T>(data: &Vec<T>) -> usize {
     data.capacity().saturating_mul(size_of::<T>())
@@ -116,6 +123,10 @@ impl ParameterSets {
         self.seen_in_picture.clear();
     }
 
+    pub(super) fn contains(&self, slot: Slot) -> bool {
+        self.slots.iter().any(|(key, _)| *key == slot)
+    }
+
     pub(super) fn insert(&mut self, nal: &VvcNalUnit) -> VvcCodecResult<()> {
         let slot = Slot::of(nal)?;
         // §§7.4.3.3–6: repeated sets must agree within a PU. A suffix
@@ -127,7 +138,8 @@ impl ParameterSets {
         }
         let prior = self.slots.iter_mut().find(|(key, _)| *key == slot);
         if let Some((_, existing)) = &prior {
-            if existing.header().nuh_layer_id != nal.header().nuh_layer_id {
+            let vps = matches!(slot, Slot::Vps(_));
+            if !vps && existing.header().nuh_layer_id != nal.header().nuh_layer_id {
                 return Err(VvcCodecError::unsupported(
                     "parameter sets from different layers",
                 ));
@@ -135,7 +147,7 @@ impl ParameterSets {
             if existing == nal {
                 return Ok(());
             }
-            if repeated {
+            if repeated && !(vps && existing.payload() == nal.payload()) {
                 return Err(VvcCodecError::picture(
                     "conflicting parameter sets in one picture",
                 ));
@@ -155,12 +167,21 @@ impl ParameterSets {
         Ok(())
     }
 
-    fn get(&self, slot: Slot) -> VvcCodecResult<&VvcNalUnit> {
+    pub(super) fn get(&self, slot: Slot) -> VvcCodecResult<&VvcNalUnit> {
         self.slots
             .iter()
             .find(|(key, _)| *key == slot)
             .map(|(_, nal)| nal)
             .ok_or_else(|| slot.missing())
+    }
+
+    pub(super) fn picture_sets(&self, id: u8) -> VvcCodecResult<(&VvcNalUnit, &VvcNalUnit)> {
+        let pps = self.get(Slot::Pps(id))?;
+        let VvcSyntax::Pps(p) = pps.syntax() else {
+            unreachable!()
+        };
+        let sps = self.get(Slot::Sps(p.pps_seq_parameter_set_id))?;
+        Ok((pps, sps))
     }
 
     pub(super) fn activate(&mut self, id: u8) -> VvcCodecResult<VvcConfig> {
@@ -169,11 +190,7 @@ impl ParameterSets {
         {
             return Ok(active.clone());
         }
-        let pps = self.get(Slot::Pps(id))?;
-        let VvcSyntax::Pps(p) = pps.syntax() else {
-            unreachable!()
-        };
-        let sps = self.get(Slot::Sps(p.pps_seq_parameter_set_id))?;
+        let (pps, sps) = self.picture_sets(id)?;
         let VvcSyntax::Sps(s) = sps.syntax() else {
             unreachable!()
         };
@@ -197,7 +214,7 @@ impl ParameterSets {
     }
 }
 
-fn check_budget(value: usize) -> VvcCodecResult<()> {
+pub(super) fn check_budget(value: usize) -> VvcCodecResult<()> {
     if value > MAX_PARAMETER_BYTES {
         return Err(WireCodecError::LengthOverflow {
             value,
@@ -254,6 +271,7 @@ struct Snapshot {
     aps: Vec<VvcNalUnit>,
     aps_info: Vec<ApsSummary>,
     sequence: VvcSequenceHeader,
+    points: OperatingPoints,
     picture: VvcPictureParameters,
     width: u32,
     height: u32,
@@ -282,7 +300,9 @@ impl VvcConfig {
     /// slots can be announced in band without starting a new coded sequence.
     /// Use full equality when choosing which parameter bytes to send.
     pub fn same_base_sets(&self, other: &Self) -> bool {
-        self.vps() == other.vps() && self.sps() == other.sps() && self.pps() == other.pps()
+        same_vps_content(self.vps(), other.vps())
+            && self.sps() == other.sps()
+            && self.pps() == other.pps()
     }
 
     /// Maximum combined encoded size of selected parameter sets, including
@@ -298,7 +318,7 @@ impl VvcConfig {
         let mut pps = None;
         for nal in nals {
             let slot = Slot::of(nal)?;
-            if sets.slots.iter().any(|(other, _)| *other == slot) {
+            if sets.contains(slot) {
                 return Err(VvcCodecError::picture("duplicate active parameter slot"));
             }
             if let Slot::Pps(id) = slot {
@@ -359,32 +379,22 @@ impl VvcConfig {
             (0, None) => (),
             (id, None) => return Err(Slot::Vps(id).missing()),
             (id, Some(VvcSyntax::Vps(v))) if id == v.vps_video_parameter_set_id => {
-                if v.vps_max_layers_minus1 != 0 {
-                    return Err(VvcCodecError::unsupported("multi-layer VPS"));
-                }
-                if v.vps_layer_id != layer
-                    || v.vps_max_sublayers_minus1 < s.sps_max_sublayers_minus1
-                {
-                    return Err(VvcCodecError::picture(
-                        "VPS/SPS layer or temporal limit mismatch",
-                    ));
+                if v.vps_max_sublayers_minus1 < s.sps_max_sublayers_minus1 {
+                    return Err(VvcCodecError::picture("VPS/SPS temporal limit mismatch"));
                 }
             }
             _ => return Err(VvcCodecError::picture("SPS references a different VPS")),
         }
-        if let Some(vps) = &vps {
+        let sequence =
+            VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(sps.payload().clone()))?;
+        let points = if let Some(vps) = &vps {
             let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
                 vps.payload().clone(),
             ))?;
-            // §7.4.3.3. The sole OLS repeats its VPS PTL in the bound SPS.
-            if video.profile_for_ols(0) != s.profile_tier_level.as_deref() {
-                return Err(VvcCodecError::picture(
-                    "VPS and SPS profile-tier-level differ",
-                ));
-            }
-        }
-        let sequence =
-            VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(sps.payload().clone()))?;
+            OperatingPoints::bind(&video, layer, &sequence)?
+        } else {
+            OperatingPoints::Implicit(s.sps_max_sublayers_minus1)
+        };
         let depth = sequence
             .prefix
             .sample_format
@@ -414,6 +424,7 @@ impl VvcConfig {
             aps,
             aps_info,
             sequence,
+            points,
             picture,
             width,
             height,
@@ -435,6 +446,9 @@ impl VvcConfig {
     }
     pub fn sequence(&self) -> &VvcSequenceHeader {
         &self.0.sequence
+    }
+    pub(super) fn operating_points(&self) -> &OperatingPoints {
+        &self.0.points
     }
     pub fn picture(&self) -> &VvcPictureParameters {
         &self.0.picture
@@ -546,6 +560,7 @@ impl VvcConfig {
             + 2 * size_of::<usize>()
             + allocation(&self.0.aps)
             + allocation(&self.0.aps_info)
+            + self.0.points.retained_bytes()
             + self
                 .vps()
                 .into_iter()

@@ -1,8 +1,9 @@
 //! Access-unit boundaries and picture validation for a single independent
 //! layer. H.266 V4 §§7.4.2.2, 7.4.2.4.3–7.4.2.4.5, 7.4.3.8 and 7.4.8.
 use super::{
-    VvcConfig, VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType,
-    config::{ParameterSets, allocation, nal_bytes},
+    VvcConfig, VvcOperatingPoint, VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType,
+    config::{ParameterSets, allocation, nal_bytes, same_vps_content},
+    operating_point::OperatingState,
 };
 use crate::{
     VvcApsType, VvcAudPicType, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit,
@@ -81,6 +82,13 @@ struct Picture {
 }
 
 impl Picture {
+    fn picture_header(&self) -> &VvcPictureHeader {
+        self.standalone
+            .as_deref()
+            .or_else(|| self.slices[0].picture_header.as_deref())
+            .expect("assembled picture has exactly one PH")
+    }
+
     fn mixed(&self) -> bool {
         self.config
             .picture()
@@ -152,6 +160,7 @@ pub struct VvcAssemblyPosition(Arc<()>);
 pub struct VvcAccessUnit<T = ()> {
     units: Vec<(VvcNalUnit, T)>,
     picture: Picture,
+    operating_point: VvcOperatingPoint,
     previous: Option<VvcAssemblyPosition>,
     position: VvcAssemblyPosition,
 }
@@ -160,7 +169,9 @@ pub struct VvcAccessUnit<T = ()> {
 // compare equally even when assembled by independent readers.
 impl<T: PartialEq> PartialEq for VvcAccessUnit<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.units == other.units && self.picture == other.picture
+        self.units == other.units
+            && self.picture == other.picture
+            && self.operating_point == other.operating_point
     }
 }
 impl<T: Eq> Eq for VvcAccessUnit<T> {}
@@ -199,6 +210,7 @@ impl<T> VvcAccessUnit<T> {
         VvcAccessUnit {
             units: self.units.into_iter().map(|(n, _)| (n, ())).collect(),
             picture: self.picture,
+            operating_point: self.operating_point,
             previous: self.previous,
             position: self.position,
         }
@@ -269,11 +281,11 @@ impl<T> VvcAccessUnit<T> {
         }
     }
     pub fn picture_header(&self) -> &VvcPictureHeader {
-        self.picture
-            .standalone
-            .as_deref()
-            .or_else(|| self.picture.slices[0].picture_header.as_deref())
-            .expect("assembled picture has exactly one PH")
+        self.picture.picture_header()
+    }
+    /// Effective §8.1.1 selection, including OPI inherited across CVSs.
+    pub fn operating_point(&self) -> VvcOperatingPoint {
+        self.operating_point
     }
     pub fn slices(&self) -> &[VvcSliceHeader] {
         &self.picture.slices
@@ -344,15 +356,15 @@ impl<T> VvcAccessUnit<T> {
         } else {
             VvcAudPicType::I
         };
-        let mut writer = MsbBitWriter::new();
-        writer.write_bit(self.random_access() != VvcRandomAccess::None);
-        writer.write_bits(3, u64::from(pic_type.code()))?;
-        writer.write_rbsp_trailing_bits();
         let header = VvcNaluHeader {
             nal_unit_type: VvcNaluType::AudNut,
             ..self.picture.header
         };
-        VvcNalUnit::try_new(header, writer.into_ebsp_bytes())
+        aud_nal(
+            header,
+            self.random_access() != VvcRandomAccess::None,
+            pic_type,
+        )
     }
 
     /// Includes the backing arrays, payloads and configuration. Generic
@@ -383,6 +395,30 @@ impl<T> VvcAccessUnit<T> {
     }
 }
 
+pub(super) fn aud_nal(
+    header: VvcNaluHeader,
+    refresh: bool,
+    picture_type: VvcAudPicType,
+) -> VvcCodecResult<VvcNalUnit> {
+    let mut writer = MsbBitWriter::new();
+    writer.write_bit(refresh);
+    writer.write_bits(3, u64::from(picture_type.code()))?;
+    writer.write_rbsp_trailing_bits();
+    VvcNalUnit::try_new(header, writer.into_ebsp_bytes())
+}
+
+pub(super) fn check_au_size(count: usize, bytes: usize) -> VvcCodecResult<()> {
+    for (value, max) in [
+        (count, MAX_ANNEX_B_UNITS),
+        (bytes, VvcAccessUnitAssembler::<()>::MAX_UNIT_BYTES),
+    ] {
+        if value > max {
+            return Err(WireCodecError::LengthOverflow { value, max }.into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Default)]
 enum Sequence {
     #[default]
@@ -405,6 +441,7 @@ pub struct VvcAccessUnitAssembler<T = ()> {
     sets: ParameterSets,
     last: Option<VvcAssemblyPosition>,
     sequence: Sequence,
+    operating: OperatingState,
     units: Vec<(VvcNalUnit, T)>,
     bytes: usize,
     standalone: Option<usize>,
@@ -417,6 +454,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
             sets: ParameterSets::default(),
             last: None,
             sequence: Sequence::Start,
+            operating: OperatingState::default(),
             units: Vec::new(),
             bytes: 0,
             standalone: None,
@@ -443,6 +481,36 @@ impl<T> VvcAccessUnitAssembler<T> {
         Ok(assembler)
     }
 
+    /// Supply newly declared, previously absent slots between complete AUs.
+    /// Existing sets keep their original delivery order. A suffix APS must
+    /// arrive with its original picture. A failed update invalidates the
+    /// assembly branch just like a failed NAL push.
+    pub fn supply_missing_parameters<'a>(
+        &mut self,
+        nals: impl IntoIterator<Item = &'a VvcNalUnit>,
+    ) -> VvcCodecResult<()> {
+        use super::config::Slot;
+        let result = if !self.units.is_empty() || matches!(self.sequence, Sequence::AfterEob) {
+            Err(VvcCodecError::picture("expected an access unit boundary"))
+        } else {
+            nals.into_iter().try_for_each(|nal| {
+                if nal.must_discard() || nal.header().nal_unit_type == VvcNaluType::SuffixApsNut {
+                    return Err(VvcCodecError::picture("invalid external parameter set"));
+                }
+                if self.sets.contains(Slot::of(nal)?) {
+                    return Err(VvcCodecError::picture("parameter slot already occupied"));
+                }
+                self.sets.insert(nal)
+            })
+        };
+        if result.is_ok() {
+            self.sets.next_picture();
+        } else {
+            self.reset();
+        }
+        result
+    }
+
     /// Seed from an out-of-band configuration or a previously committed AU.
     pub fn with_config(config: VvcConfig) -> Self {
         Self {
@@ -451,9 +519,19 @@ impl<T> VvcAccessUnitAssembler<T> {
         }
     }
 
+    /// Apply an external §8.1.1 selection at the next CVS boundary. This
+    /// validates a selected stream. It does not discard unselected pictures.
+    pub fn with_operating_point(mut self, point: VvcOperatingPoint) -> Self {
+        self.operating.external = Some(point);
+        self
+    }
+
     /// Discard the incomplete picture, all cached sets and prior sequence state.
+    /// Keep the caller's external operating point, if any.
     pub fn reset(&mut self) {
+        let external = self.operating.external;
         *self = Self::default();
+        self.operating.external = external;
     }
 
     /// Push a complete NAL. A new picture boundary releases the preceding AU.
@@ -505,6 +583,17 @@ impl<T> VvcAccessUnitAssembler<T> {
                 "mixed picture contains only one VCL NAL type",
             ));
         }
+        let kind = picture.header.nal_unit_type;
+        let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
+            || (!picture.mixed() && kind.is_idr());
+        let refresh = !picture.mixed() && (kind.is_irap() || kind == VvcNaluType::GdrNut);
+        let operating_point = self.operating.select(
+            &picture.config,
+            &self.units,
+            start,
+            refresh,
+            picture.picture_header().ph_recovery_poc_cnt,
+        )?;
         let units = std::mem::take(&mut self.units);
         self.sequence = match units.last().map(|(n, _)| n.header().nal_unit_type) {
             Some(VvcNaluType::EobNut) => Sequence::AfterEob,
@@ -521,6 +610,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         Ok(Some(VvcAccessUnit {
             units,
             picture,
+            operating_point,
             previous: self.last.replace(position.clone()),
             position,
         }))
@@ -549,21 +639,8 @@ impl<T> VvcAccessUnitAssembler<T> {
                 "NAL after end of sequence in the same AU",
             ));
         }
-        if self.units.len() == MAX_ANNEX_B_UNITS {
-            return Err(WireCodecError::LengthOverflow {
-                value: self.units.len() + 1,
-                max: MAX_ANNEX_B_UNITS,
-            }
-            .into());
-        }
         self.bytes += nal.encoded_len();
-        if self.bytes > Self::MAX_UNIT_BYTES {
-            return Err(WireCodecError::LengthOverflow {
-                value: self.bytes,
-                max: Self::MAX_UNIT_BYTES,
-            }
-            .into());
-        }
+        check_au_size(self.units.len() + 1, self.bytes)?;
         match kind {
             AudNut if !self.units.is_empty() => {
                 return Err(VvcCodecError::picture("AUD must be first"));
@@ -626,9 +703,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 "non-VCL temporal ID disagrees with AU",
             ));
         }
-        if !matches!(h.nal_unit_type, OpiNut | DciNut | VpsNut | AudNut | EobNut)
-            && h.nuh_layer_id != slice.nuh_layer_id
-        {
+        if h.nuh_layer_id != slice.nuh_layer_id && !nal.unconstrained_layer() {
             return Err(VvcCodecError::unsupported(
                 "multiple layers in an access unit",
             ));
@@ -687,7 +762,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 } if (mixed || !kind.is_idr())
                     && (*embedded != standalone.is_none()
                         || previous.sps() != config.sps()
-                        || previous.vps() != config.vps()) =>
+                        || !same_vps_content(previous.vps(), config.vps())) =>
                 {
                     return Err(VvcCodecError::picture(
                         "PH placement or sequence parameters changed mid-sequence",

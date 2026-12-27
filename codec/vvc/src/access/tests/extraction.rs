@@ -1,0 +1,545 @@
+//! Two independent copies of the VTM 24 reference pictures. FFmpeg
+//! trace_headers verifies the VPS and both sets of parameter references.
+//! Decoding each set under layer ID 0 produces identical raw 10-bit samples.
+use super::*;
+use crate::VvcNaluType::*;
+use wire_codec::WireEncode;
+
+fn two_layer_vps() -> VvcNalUnit {
+    // VPS 1, layer IDs 0 and 3, one OLS per layer, shared Main 10 PTL.
+    nal(VpsNut, &[0x10, 0x44, 0, 0xe0, 0, 2, 0x33, 0x80, 0, 0x40])
+}
+
+fn second_layer(index: usize, source: &VvcNalUnit) -> VvcNalUnit {
+    // Distinct SPS/PPS IDs 1, LMCS ID 1, ALF ID 6. Expanding each PH
+    // pps_id from ue(0) to ue(1) uses two former byte_alignment() zeros.
+    // The original byte-aligned CABAC payload and DPH are left intact.
+    let prefix: &[u8] = match index {
+        1 => &[0x11],
+        2 => &[4, 0x40],
+        3 => &[0x21],
+        4 => &[6],
+        5 => &[0xc2, 0, 0xb5, 0x38, 6, 0xf8],
+        8 => &[0x92, 1, 0xb4, 0x52, 0x81, 0xbc],
+        11 => &[0x92, 2, 0xb4, 0x52, 0x92, 0x4f],
+        _ => &[],
+    };
+    let mut bytes = source.payload().to_vec();
+    bytes[..prefix.len()].copy_from_slice(prefix);
+    let mut header = source.header();
+    header.nuh_layer_id = VvcLayerId::try_from(3).unwrap();
+    VvcNalUnit::try_new(header, bytes.into()).unwrap()
+}
+
+type Au = Vec<(VvcNalUnit, usize)>;
+
+fn input() -> Vec<Au> {
+    let mut base = vtm();
+    base[1] = linked_sps(&base[1], false);
+    let mut index = 0;
+    [0..7, 7..10, 10..13]
+        .into_iter()
+        .map(|range| {
+            let mut units = vec![base[range.start].clone()];
+            if range.start == 0 {
+                units.push(nal(OpiNut, &[0x4a])); // Htid = 0, OLS not signalled
+                units.push(two_layer_vps());
+            }
+            let pictures = range.start + 1..range.end;
+            units.extend(base[pictures.clone()].iter().cloned());
+            units.extend(pictures.map(|i| second_layer(i, &base[i])));
+            units
+                .into_iter()
+                .map(|nal| {
+                    let tag = index;
+                    index += 1;
+                    (nal, tag)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn plan(input: &[Au], index: u16) -> VvcIndependentSubBitstream {
+    VvcIndependentSubBitstream::try_new(
+        &two_layer_vps(),
+        VvcOperatingPoint::try_new(index, 0).unwrap(),
+        input.iter().flatten().map(|(n, _)| n.header()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn shared_annex_b_vector_is_reproducible_from_the_original_vtm_pictures() {
+    let source = input();
+    let mut bytes = Vec::new();
+    for (nal, _) in source.into_iter().flatten() {
+        bytes.extend_from_slice(&[0, 0, 0, 1]);
+        bytes.extend(nal.encode_to_vec().unwrap());
+    }
+    assert_eq!(&bytes[..], include_bytes!("../../../tests/vtm-ols.vvc"));
+}
+
+fn assemble(index: u16) -> Vec<VvcAccessUnit<VvcExtractionSource<usize>>> {
+    let input = input();
+    let plan = plan(&input, index);
+    let mut parser = plan.assembler().unwrap();
+    let mut output = Vec::new();
+    for au in input {
+        for (nal, source) in plan.extract_au(au).unwrap() {
+            output.extend(parser.push(nal, source).unwrap());
+        }
+    }
+    output.extend(parser.finish().unwrap());
+    output
+}
+
+#[test]
+fn two_independent_olss_keep_distinct_ids_physical_tags_and_output_order() {
+    for (index, layer, tags) in [
+        (
+            0,
+            0,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17, 20, 21, 22],
+        ),
+        (
+            1,
+            3,
+            vec![0, 1, 2, 9, 10, 11, 12, 13, 14, 15, 18, 19, 20, 23, 24],
+        ),
+    ] {
+        let original: Vec<_> = input().into_iter().flatten().collect();
+        let out = assemble(index);
+        assert_eq!(out.len(), 3);
+        let mut order = crate::output::VvcOutputOrder::default();
+        for (i, au) in out.iter().enumerate() {
+            assert_eq!(au.layer_id().get(), layer);
+            assert_eq!(
+                au.operating_point(),
+                VvcOperatingPoint::try_new(index, 0).unwrap()
+            );
+            assert_eq!(au.config().sps().parameter_set_id(), Some(index as u8));
+            assert_eq!(au.config().pps().parameter_set_id(), Some(index as u8));
+            assert_eq!(order.observe(au, i).unwrap().poc, i as i32);
+        }
+        let kept = out
+            .iter()
+            .flat_map(VvcAccessUnit::units)
+            .map(|(nal, tag)| {
+                match *tag {
+                    VvcExtractionSource::Original(i) => assert_eq!(nal, &original[i].0),
+                    VvcExtractionSource::Rewritten(i) => {
+                        assert_eq!(i, 1);
+                        assert_eq!(nal.header().nal_unit_type, OpiNut);
+                        let bytes: &[u8] = if index == 0 { &[0xe5] } else { &[0xd1, 0x40] };
+                        assert_eq!(nal.payload().as_ref(), bytes);
+                        let encoded = nal.encode_to_bytes().unwrap();
+                        let trace = VvcNalUnit::inspect_bytes(encoded.clone());
+                        assert_eq!(trace.parsed.unwrap(), *nal);
+                        assert_coverage(&trace.tree, encoded.len());
+                    }
+                }
+                *tag.original()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kept, tags);
+    }
+}
+
+#[cfg(feature = "decode")]
+#[test]
+fn nonzero_layer_and_base_layer_match_independent_ffmpeg_samples_and_vtm_dph() {
+    use crate::decode::{Decoder, HashCheck, HashMethod};
+    use sha2::{Digest, Sha256};
+    for index in [0, 1] {
+        let mut decoder = Decoder::default();
+        let mut hash = Sha256::new();
+        for (i, au) in assemble(index).iter().enumerate() {
+            let picture = decoder.decode(au).unwrap().unwrap();
+            assert_eq!(picture.poc(), i as i32);
+            assert!(picture.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            }]));
+            for plane in 0..3 {
+                for sample in picture.rows(plane).flatten() {
+                    hash.update(sample.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            "4c6b867b466d668946f6f3d57544be145afb9ea1c8596eed7d3e12b33b262c4a"
+        );
+    }
+}
+
+#[test]
+fn operating_points_use_external_then_opi_then_vps_and_keep_only_valid_history() {
+    let first = assemble(1)[0].clone().into_nals();
+    let mut no_opi = first.clone();
+    no_opi.remove(1);
+    // Default OLS 0 contains only layer 0. No implicit "first matching layer".
+    assert!(VvcAccessUnit::try_new(None, no_opi.clone()).is_err());
+    assert!(VvcAccessUnit::try_new(None, first[1..].to_vec()).is_err()); // missing AUD
+    let mut reader = VvcAccessUnitAssembler::default();
+    let read = |reader: &mut VvcAccessUnitAssembler, units: &[VvcNalUnit]| {
+        for n in units {
+            assert!(reader.push(n.clone(), ())?.is_none());
+        }
+        reader.finish()
+    };
+    let point = VvcOperatingPoint::try_new(1, 0).unwrap();
+    for units in [&first, &no_opi] {
+        let au = read(&mut reader, units).unwrap().unwrap();
+        assert_eq!(au.operating_point(), point);
+    }
+    let mut external = VvcAccessUnitAssembler::default().with_operating_point(point);
+    for _ in 0..2 {
+        assert_eq!(
+            read(&mut external, &no_opi)
+                .unwrap()
+                .unwrap()
+                .operating_point(),
+            point
+        );
+        external.reset();
+    }
+    let mut unknown = first.clone();
+    unknown[1] = nal(OpiNut, &[0x9a]); // OLS index 2
+    assert!(read(&mut external, &unknown).is_err());
+    assert!(read(&mut external, &no_opi).unwrap().is_some());
+    // An external Htid selects the decoded temporal range. OPI zero still
+    // constrains the input pictures independently of this external choice.
+    let mut base = vtm();
+    base.insert(1, nal(OpiNut, &[0x42]));
+    let mut reader = VvcAccessUnitAssembler::default()
+        .with_operating_point(VvcOperatingPoint::try_new(0, 0).unwrap());
+    assert!(read(&mut reader, &base[..8]).unwrap().is_some());
+    assert!(read(&mut reader, &base[8..11]).is_err());
+    let mut bad = vtm();
+    bad.insert(8, nal(OpiNut, &[0x4a]));
+    assert!(read(&mut reader, &bad[..7]).unwrap().is_some());
+    assert!(read(&mut reader, &bad[7..11]).is_err()); // TRAIL
+}
+
+#[test]
+fn opi_maximum_index_and_empty_selection_are_checked_at_their_source_bits() {
+    let legal = &[0, 0x61, 0xc0, 0x20, 0x25];
+    let trace = VvcNalUnit::inspect_slice(legal);
+    let nal = trace.parsed.unwrap();
+    assert!(matches!(nal.syntax(), VvcSyntax::Opi(o) if o.opi_ols_idx == Some(256)));
+    assert_coverage(&trace.tree, legal.len());
+    assert!(VvcOperatingPoint::try_new(256, 6).is_ok());
+    assert!(VvcOperatingPoint::try_new(257, 6).is_err());
+    assert!(VvcOperatingPoint::try_new(0, 7).is_err());
+    for (bytes, field, end) in [
+        (
+            &[0, 0x61, 0xc0, 0x20, 0x45][..],
+            "opi_ols_idx",
+            BitPos::new(4, 3),
+        ),
+        (
+            &[0, 0x61, 0x10][..],
+            "opi_extension_flag",
+            BitPos::new(2, 3),
+        ),
+    ] {
+        let report = VvcNalUnit::inspect_slice(bytes);
+        let err = VvcNalUnit::decode_exact(bytes).unwrap_err();
+        assert_eq!(report.parsed.unwrap_err().to_string(), err.to_string());
+        let node = report
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.name() == field)
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!((node.span.start, node.span.end), (BitPos::new(2, 2), end));
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        assert!(report.tree.diagnostics.iter().any(|d| d.node_id == node.id));
+    }
+}
+
+#[test]
+fn opi_rewrite_keeps_future_extension_bits_and_repositions_escapes() {
+    let mut input = input();
+    let plan = plan(&input, 1);
+    input[0][1].0 = nal(OpiNut, &[0x4e, 0, 0, 3, 0, 0, 3, 0, 5]);
+    let selected = plan.extract_au(input.remove(0)).unwrap();
+    let (nal, source) = &selected[1];
+    assert_eq!(source, &VvcExtractionSource::Rewritten(1));
+    assert_eq!(&nal.payload()[..], &[0xd1, 0xc0, 0, 0, 3, 0, 0, 3, 0, 0xa0]);
+    let bytes = nal.encode_to_bytes().unwrap();
+    let report = VvcNalUnit::inspect_bytes(bytes.clone());
+    assert_eq!(report.parsed.unwrap(), *nal);
+    assert_eq!(report.tree.ebsp_escapes, [6, 9]);
+    assert_coverage(&report.tree, bytes.len());
+}
+
+#[test]
+fn extraction_preserves_remaining_parameters_and_changes_aud_only_for_refresh() {
+    let input = input();
+    let first = &input[0];
+    let selected = plan(&input, 0);
+    // Surviving layer 0 PPS in a layer 3-only AU remains in the stream
+    // even though the entire VCL picture, AUD and OPI are removed.
+    let removed = [0, 1, 4, 13, 14].map(|i| first[i].clone()).to_vec();
+    assert_eq!(
+        selected.extract_au(removed).unwrap(),
+        [(first[4].0.clone(), VvcExtractionSource::Original(4))]
+    );
+    let mut mixed = first[..9].to_vec();
+    mixed[0].0 = nal(AudNut, &[0x18]); // P/I AU with an IDR in layer 0
+    mixed.extend_from_slice(&input[1][3..]);
+    let kept = selected.extract_au(mixed).unwrap();
+    assert_eq!(kept[0].1, VvcExtractionSource::Rewritten(0));
+    assert_eq!(kept[0].0.payload().as_ref(), &[0x98]);
+    let mut duplicated = first.clone();
+    duplicated.push(first[7].clone());
+    assert!(selected.extract_au(duplicated).is_err());
+    assert!(selected.extract_au(first[..7].to_vec()).is_err());
+    let mut different_vps = first.clone();
+    different_vps[2].0 = nal(VpsNut, video::EACH);
+    assert!(selected.extract_au(different_vps).is_err());
+    for index in [1, 2] {
+        let err = VvcIndependentSubBitstream::try_new(
+            &nal(VpsNut, video::HIGHEST),
+            VvcOperatingPoint::try_new(index, 0).unwrap(),
+            [],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            VvcCodecError::Unsupported {
+                feature: "multi-layer target OLS"
+            }
+        ));
+    }
+}
+
+#[test]
+fn sei_layer_exceptions_and_promotions_depend_on_the_whole_input_vcl_layer_set() {
+    let input = input();
+    let mut base = input[0][..9].to_vec();
+    // A direct PT with a different nuh_layer_id. An OLS 0 nested PT is
+    // independently retained or promoted depending on §C.6 step 9.
+    let pt = second_layer(6, &nal(PrefixSeiNut, &[1, 1, 0xe0, 0x80]));
+    let nested = nal(PrefixSeiNut, &[133, 4, 0xb8, 1, 1, 0xe0, 0x80]);
+    base.insert(7, (pt.clone(), 30));
+    base.insert(8, (nested.clone(), 31));
+    let one = plan(std::slice::from_ref(&base), 0);
+    let kept = one.extract_au(base.clone()).unwrap();
+    assert_eq!(kept[7], (pt, VvcExtractionSource::Original(30)));
+    assert_eq!(kept[8], (nested, VvcExtractionSource::Original(31)));
+    let mut assembler = one.assembler().unwrap();
+    for (n, tag) in kept {
+        assert!(assembler.push(n, tag).unwrap().is_none());
+    }
+    assert!(assembler.finish().unwrap().is_some());
+    let two = plan(&input, 0);
+    let reduced = two.extract_au(base).unwrap();
+    assert!(!reduced.iter().any(|(_, s)| *s.original() == 30));
+    let (promoted, source) = &reduced[7];
+    assert_eq!(*source, VvcExtractionSource::Rewritten(31));
+    assert_eq!(promoted.payload().as_ref(), &[1, 1, 0xe0, 0x80]);
+    assert_eq!(promoted.header().nuh_layer_id, VvcLayerId::BASE);
+
+    // An OLS 2 selector would otherwise be removed by step 8. The index is
+    // invalid for this VPS and must be reported before filtering.
+    let mut bad = input[0].clone();
+    bad.insert(
+        7,
+        (nal(PrefixSeiNut, &[133, 4, 0xae, 1, 1, 0xe0, 0x80]), 32),
+    );
+    assert!(two.extract_au(bad.clone()).is_err());
+    bad.truncate(10);
+    let units = bad.into_iter().map(|(n, _)| n).collect();
+    assert!(VvcAccessUnit::try_new(None, units).is_err());
+}
+
+#[test]
+fn automatic_htid_is_an_upper_bound_even_when_the_recording_has_only_one_au() {
+    let stream =
+        VvcAnnexB::decode_exact(&include_bytes!("../../../tests/vvenc-b.vvc")[..]).unwrap();
+    let mut reader = VvcAccessUnitSplitter::default();
+    let mut survey = VvcLayerSurvey::default();
+    for unit in &stream.units()[..3] {
+        survey.observe(unit.nal.header());
+        assert!(reader.push(unit.nal.clone(), ()).unwrap().is_none());
+    }
+    let first = reader.finish().unwrap().unwrap();
+    let automatic = survey.select(&first, None, None).unwrap();
+    assert!(automatic.operating_point().highest_tid() > 0);
+    assert!(
+        survey
+            .select(&first, Some(automatic.operating_point()), None)
+            .is_err()
+    );
+    assert_eq!(automatic.extract_au(first.into_units()).unwrap().len(), 3);
+}
+
+#[test]
+fn vvenc_temporal_projection_keeps_a_valid_reference_chain() {
+    let stream =
+        VvcAnnexB::decode_exact(&include_bytes!("../../../tests/vvenc-b.vvc")[..]).unwrap();
+    let config = VvcConfig::try_new(
+        None,
+        stream.units()[0].nal.clone(),
+        stream.units()[1].nal.clone(),
+    )
+    .unwrap();
+    let headers = || stream.units().iter().map(|n| n.nal.header());
+    let plan = |tid| {
+        VvcIndependentSubBitstream::for_config(
+            &config,
+            VvcOperatingPoint::try_new(0, tid).unwrap(),
+            headers(),
+        )
+    };
+    assert!(plan(1).is_err()); // no VCL with this TemporalId
+    let plan = plan(3).unwrap();
+    let mut reader = plan.assembler().unwrap();
+    let mut out = Vec::new();
+    let mut packet = Vec::new();
+    for (i, unit) in stream.units().iter().enumerate() {
+        packet.push((unit.nal.clone(), i));
+        if unit.nal.header().nal_unit_type.is_vcl() {
+            for (n, source) in plan.extract_au(std::mem::take(&mut packet)).unwrap() {
+                out.extend(reader.push(n, source).unwrap());
+            }
+        }
+    }
+    out.extend(reader.finish().unwrap());
+    assert_eq!(
+        out.iter()
+            .map(VvcAccessUnit::temporal_id)
+            .collect::<Vec<_>>(),
+        [0, 3, 3]
+    );
+    let mut order = crate::output::VvcOutputOrder::default();
+    for (i, au) in out.iter().enumerate() {
+        assert_eq!(au.operating_point(), plan.operating_point());
+        assert!(order.observe(au, i).is_ok());
+    }
+}
+
+#[test]
+fn repeated_vps_keeps_the_latest_physical_header_without_changing_the_cvs() {
+    let mut source = input();
+    let base = two_layer_vps();
+    let other = second_layer(6, &base);
+    source[0].insert(3, (other.clone(), 25));
+    source[1].insert(1, (base.clone(), 26));
+    let projection = plan(&source, 0);
+    let mut physical = VvcAccessUnitSplitter::default();
+    let mut groups = Vec::new();
+    for (nal, tag) in source.into_iter().flatten() {
+        groups.extend(physical.push(nal, tag).unwrap());
+    }
+    groups.extend(physical.finish().unwrap());
+    let mut reader = projection.assembler().unwrap();
+    let mut output = Vec::new();
+    for group in groups {
+        for (nal, tag) in projection.extract_au(group.into_units()).unwrap() {
+            output.extend(reader.push(nal, tag).unwrap());
+        }
+    }
+    output.extend(reader.finish().unwrap());
+    assert_eq!(output.len(), 3);
+    assert_eq!(output[0].config().vps(), Some(&other));
+    assert_eq!(output[1].config().vps(), Some(&base));
+    assert!(output[0].config().same_base_sets(output[1].config()));
+    assert_eq!(output[0].units()[3].1, VvcExtractionSource::Original(25));
+}
+
+#[test]
+fn physical_au_splitter_uses_both_poc_and_layer_order_without_an_aud() {
+    let mut source = input();
+    // AU 0 contains both layers. AU 1 has only layer 0, AU 2 only layer
+    // 3. The strictly increasing layer ID alone cannot reveal the second
+    // boundary. The picture order counts are 1 and 2, respectively.
+    source[1] = source[1][1..3].to_vec();
+    source[2] = source[2][3..].to_vec();
+    let mut reader = VvcAccessUnitSplitter::default();
+    let mut groups = Vec::new();
+    for (nal, tag) in source.iter().flatten().cloned() {
+        groups.extend(reader.push(nal, tag).unwrap());
+    }
+    groups.extend(reader.finish().unwrap());
+    assert_eq!(groups.len(), source.len());
+    for (i, (group, expected)) in groups.iter().zip(&source).enumerate() {
+        assert_eq!(group.units(), expected);
+        assert_eq!(group.starts_cvs(), i == 0);
+    }
+    let survey = source
+        .iter()
+        .flatten()
+        .map(|(n, _)| n.header())
+        .collect::<VvcLayerSurvey>();
+    assert!(survey.is_multilayer());
+    for target in [None, Some(VvcOperatingPoint::try_new(1, 0).unwrap())] {
+        let plan = survey.select(&groups[0], target, None).unwrap();
+        assert_eq!(plan.layer_id().get(), if target.is_some() { 3 } else { 0 });
+        let projected = plan.extract_au(source[0].clone()).unwrap();
+        assert_eq!(
+            projected[1].0,
+            plan.rewrite().apply(&source[0][1].0).unwrap()
+        );
+        assert!(plan.rewrite().apply(&source[0][2].0).is_err());
+    }
+    assert!(survey.select(&groups[1], None, None).is_err());
+}
+
+#[test]
+fn original_opi_is_checked_before_layer_and_temporal_rewriting() {
+    let split = |source: Vec<Au>| -> VvcCodecResult<Vec<VvcPhysicalAccessUnit<usize>>> {
+        let mut splitter = VvcAccessUnitSplitter::default();
+        let mut groups = Vec::new();
+        for (nal, tag) in source.into_iter().flatten() {
+            groups.extend(splitter.push(nal, tag)?);
+        }
+        groups.extend(splitter.finish()?);
+        Ok(groups)
+    };
+    for opi in [&[0xd1, 0x40][..], &[0x9a], &[0x42]] {
+        let mut source = input();
+        source[0][1].0 = nal(OpiNut, opi);
+        assert!(split(source).is_err()); // extra VCL layer, unknown OLS, non-IRAP
+    }
+    let mut source = input();
+    let mut upper = source[0].clone();
+    upper.drain(3..9);
+    upper[1].0 = nal(OpiNut, &[0xd1, 0x40]);
+    source.push(upper.clone());
+    upper.remove(1);
+    upper.remove(1); // no new OPI or VPS, both persist from the preceding CVS
+    source.push(upper);
+    let survey = source
+        .iter()
+        .flatten()
+        .map(|(n, _)| n.header())
+        .collect::<VvcLayerSurvey>();
+    let groups = split(source).unwrap();
+    let prior = survey
+        .select(&groups[0], None, None)
+        .unwrap()
+        .operating_point();
+    assert_eq!(prior.ols_index(), 0);
+    let next = survey
+        .select(&groups[3], None, Some(prior))
+        .unwrap()
+        .operating_point();
+    assert_eq!(next.ols_index(), 1);
+    assert_eq!(
+        survey
+            .select(&groups[4], None, Some(next))
+            .unwrap()
+            .operating_point(),
+        next
+    );
+}

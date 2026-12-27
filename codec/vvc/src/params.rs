@@ -4,8 +4,8 @@
 use crate::{VvcCodecError, VvcCodecResult, VvcLayerId, VvcProfileTierLevel};
 use wire_codec::{BitCursor, FieldSpec, InspectLabel, WireSchema};
 
-const MAX_TEMPORAL_ID: u8 = 6;
-const SPS_VPS_ID_BITS: u32 = 4;
+pub(crate) const MAX_TEMPORAL_ID: u8 = 6;
+pub(crate) const SPS_VPS_ID_BITS: u32 = 4;
 const PPS_ID_BITS: u32 = 6;
 pub(crate) const MAX_PPS_ID: u8 = (1 << PPS_ID_BITS) - 1;
 const MIN_DIMENSION_MULTIPLE: u64 = 8;

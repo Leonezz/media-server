@@ -109,13 +109,37 @@ pub(super) struct Position {
     pub fields: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RecoveryPoint {
+    target: i64,
+    first_recovered: Option<i32>,
+}
+
+impl RecoveryPoint {
+    // Eq. (76). If the exact recovery POC is absent, the smallest greater
+    // POC is the recovery point. It must follow every previously decoded
+    // picture in output order, so a later candidate cannot undercut it.
+    fn recovering(&mut self, pos: &Position) -> VvcCodecResult<bool> {
+        if i64::from(pos.poc) < self.target {
+            return Ok(true);
+        }
+        if self.first_recovered.is_some_and(|first| pos.poc < first)
+            || (self.first_recovered.is_none() && !pos.clvss && pos.previous_max >= pos.poc)
+        {
+            return Err(VvcCodecError::picture("invalid GDR recovery picture order"));
+        }
+        self.first_recovered.get_or_insert(pos.poc);
+        Ok(false)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Refresh {
     kind: VvcNaluType,
     poc: i32,
     clvss: bool,
-    recovery: Option<i64>,
-    first_recovered: Option<i32>,
+    cold_gdr: Option<RecoveryPoint>,
+    later_gdr: Option<RecoveryPoint>,
     preceding_max: Option<i32>,
     preceding_refresh: Option<i32>,
     leading: LeadingWindow,
@@ -125,14 +149,16 @@ pub(super) struct Refresh {
 
 impl Refresh {
     pub fn new(kind: VvcNaluType, pos: &Position) -> Self {
+        let recovery = pos.recovery_count.map(|n| RecoveryPoint {
+            target: i64::from(pos.poc) + i64::from(n),
+            first_recovered: None,
+        });
         Self {
             kind,
             poc: pos.poc,
             clvss: pos.clvss,
-            recovery: pos
-                .recovery_count
-                .map(|n| i64::from(pos.poc) + i64::from(n)),
-            first_recovered: None,
+            cold_gdr: recovery.filter(|_| pos.clvss),
+            later_gdr: recovery.filter(|_| !pos.clvss),
             preceding_max: (!pos.clvss).then_some(pos.previous_max),
             preceding_refresh: None,
             leading: LeadingWindow::Open,
@@ -149,7 +175,14 @@ impl Refresh {
                 return Err(VvcCodecError::picture("IRAP precedes a previous picture"));
             }
             let prior = self.preceding_refresh.map_or(self.poc, |p| p.max(self.poc));
+            // GDR periods can overlap (H.266.1 V3 §6.6.3.13.4, GDR_D).
+            // A later GDR has NoOutputBeforeRecoveryFlag == 0. It cannot
+            // remove or extend the suppression interval of the first GDR.
+            let cold = self.cold_gdr;
             *self = Self::new(refresh, pos);
+            if refresh == GdrNut {
+                self.cold_gdr = cold;
+            }
             self.preceding_refresh = Some(prior);
         }
         let mut first_field = false;
@@ -168,10 +201,16 @@ impl Refresh {
                 LeadingWindow::Closed
             };
         }
-        let recovering = self.check_recovery(pos)?;
+        if let Some(later) = &mut self.later_gdr {
+            later.recovering(pos)?;
+        }
+        let recovering = match &mut self.cold_gdr {
+            Some(cold) => cold.recovering(pos)?,
+            None => false,
+        };
         let recovery = if self.clvss && kind.rasl() {
             Recovery::SkippedRasl
-        } else if self.clvss && (recovering || kind == Kind::Uniform(GdrNut)) {
+        } else if recovering || (pos.clvss && kind == Kind::Uniform(GdrNut)) {
             Recovery::Recovering
         } else if pos.clvss
             || (self.clvss && self.kind == CraNut && (kind.leading() || first_field))
@@ -213,24 +252,5 @@ impl Refresh {
             self.min_radl = Some(self.min_radl.map_or(poc, |p| p.min(poc)));
         }
         Ok(())
-    }
-
-    // Eq. (76). If the exact recovery POC is absent, the smallest greater
-    // POC is the recovery point. It must follow every previously decoded
-    // picture in output order, so a later candidate cannot undercut it.
-    fn check_recovery(&mut self, pos: &Position) -> VvcCodecResult<bool> {
-        let Some(target) = self.recovery else {
-            return Ok(false);
-        };
-        if i64::from(pos.poc) < target {
-            return Ok(true);
-        }
-        if self.first_recovered.is_some_and(|first| pos.poc < first)
-            || (self.first_recovered.is_none() && !pos.clvss && pos.previous_max >= pos.poc)
-        {
-            return Err(VvcCodecError::picture("invalid GDR recovery picture order"));
-        }
-        self.first_recovered.get_or_insert(pos.poc);
-        Ok(false)
     }
 }

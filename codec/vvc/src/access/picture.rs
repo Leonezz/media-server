@@ -229,6 +229,67 @@ pub struct VvcPictureHeader {
     pub ph_extension_data_byte: Option<Vec<u8>>,
 }
 
+/// The PH prefix needed for §§7.4.2.4.3 and 8.3.1, before any prediction
+/// tools or references to adaptation parameters.
+pub(super) struct PictureOrder {
+    pub(super) ph_pic_order_cnt_lsb: u16,
+    pub(super) ph_recovery_poc_cnt: Option<u32>,
+    ph_extra_bit: Vec<bool>,
+    pub(super) ph_poc_msb_cycle_val: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OrderSyntax {
+    poc_bits: u32,
+    extra_bits: usize,
+    cycle_bits: Option<u32>,
+}
+
+impl OrderSyntax {
+    pub(super) fn new(s: &VvcSequenceHeader) -> Self {
+        Self {
+            poc_bits: u32::from(
+                s.prefix
+                    .sample_format
+                    .expect("bound SPS")
+                    .sps_log2_max_pic_order_cnt_lsb_minus4,
+            ) + 4,
+            extra_bits: s
+                .sps_extra_ph_bit_present_flag
+                .iter()
+                .filter(|&&v| v)
+                .count(),
+            cycle_bits: s.sps_poc_msb_cycle_len_minus1.map(|n| u32::from(n) + 1),
+        }
+    }
+
+    pub(super) fn modulus(self) -> i32 {
+        1 << self.poc_bits
+    }
+
+    pub(super) fn read(self, b: &mut impl BitCursor, gdr: bool) -> VvcCodecResult<PictureOrder> {
+        let f = &VvcPictureHeader::F;
+        let ph_pic_order_cnt_lsb = b.u16_bits(f.ph_pic_order_cnt_lsb, self.poc_bits)?;
+        let ph_recovery_poc_cnt = gdr
+            .then(|| ue_max(b, f.ph_recovery_poc_cnt, (1 << self.poc_bits) - 1))
+            .transpose()?;
+        let ph_extra_bit = super::extra_bits(b, f.extra, f.ph_extra_bit, self.extra_bits)?;
+        let ph_poc_msb_cycle_val = if let Some(width) = self.cycle_bits
+            && b.bit(f.ph_poc_msb_cycle_present_flag)?
+        {
+            Some(b.u32_bits(f.ph_poc_msb_cycle_val, width)?)
+        } else {
+            None
+        };
+        Ok(PictureOrder {
+            ph_pic_order_cnt_lsb,
+            ph_recovery_poc_cnt,
+            ph_extra_bit,
+            ph_poc_msb_cycle_val,
+        })
+    }
+}
+
 impl VvcPictureHeader {
     pub(super) fn collocated_list(&self, slice_type: VvcSliceType, from_l0: Option<bool>) -> usize {
         usize::from(
@@ -276,32 +337,12 @@ impl VvcPictureHeader {
                 "inter slices signalled in independent-layer IRAP",
             ));
         }
-        let poc_bits = u32::from(
-            s.prefix
-                .sample_format
-                .expect("bound SPS")
-                .sps_log2_max_pic_order_cnt_lsb_minus4,
-        ) + 4;
-        let ph_pic_order_cnt_lsb = b.u16_bits(f.ph_pic_order_cnt_lsb, poc_bits)?;
-        let ph_recovery_poc_cnt = gdr
-            .then(|| ue_max(b, f.ph_recovery_poc_cnt, (1 << poc_bits) - 1))
-            .transpose()?;
-        let ph_extra_bit = super::extra_bits(
-            b,
-            f.extra,
-            f.ph_extra_bit,
-            s.sps_extra_ph_bit_present_flag
-                .iter()
-                .filter(|&&v| v)
-                .count(),
-        )?;
-        let ph_poc_msb_cycle_val = if let Some(n) = s.sps_poc_msb_cycle_len_minus1
-            && b.bit(f.ph_poc_msb_cycle_present_flag)?
-        {
-            Some(b.u32_bits(f.ph_poc_msb_cycle_val, u32::from(n) + 1)?)
-        } else {
-            None
-        };
+        let PictureOrder {
+            ph_pic_order_cnt_lsb,
+            ph_recovery_poc_cnt,
+            ph_extra_bit,
+            ph_poc_msb_cycle_val,
+        } = OrderSyntax::new(s).read(b, gdr)?;
         let Alf {
             enabled_flag: ph_alf_enabled_flag,
             aps_id_luma: ph_alf_aps_id_luma,

@@ -8,6 +8,10 @@ use wire_codec::WireDecode;
 
 mod subpictures;
 
+#[allow(dead_code)]
+#[path = "../../tests/support/refresh.rs"]
+mod refresh_fixture;
+
 const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
 const VVENC_B: &[u8] = include_bytes!("../../tests/vvenc-b.vvc");
 
@@ -239,6 +243,49 @@ fn poc_uses_signed_wrap_explicit_cycles_and_asymmetric_half_range() {
     assert!(derive_poc(0, None, 16, false, None).is_err());
     assert!(derive_poc(0, Some(1 << 27), 16, true, None).is_err());
     assert!(derive_poc(0, None, 16, false, Some(i32::MAX)).is_err());
+}
+
+#[test]
+fn a_hidden_non_adjacent_gdr_poc_can_only_repeat_in_a_new_cvs() {
+    for eos in [false, true] {
+        let mut stream = nals(&refresh_fixture::intra_gdr(2));
+        stream.truncate(6);
+        let gdr = stream[5].clone();
+        stream.push(edit(&gdr, |data| data[1] = (data[1] & 3) | 4));
+        if eos {
+            stream.push(nal(VvcNaluType::EosNut, &[]));
+        }
+        stream.push(gdr);
+        let pictures = assemble(stream);
+        assert_eq!(pictures.len(), 3);
+        let mut order = VvcOutputOrder::default();
+        for (i, au) in pictures[..2].iter().enumerate() {
+            let batch = order.observe(au, i).unwrap();
+            assert_eq!(batch.poc, i as i32);
+            assert_eq!(batch.reset, i == 0);
+            assert_eq!(batch.output, VvcPictureOutput::Hidden);
+        }
+        // GDR 1 has no RPL entries. The first GDR is no longer in the DPB
+        // or the setOfPrevPocVals used to resolve long-term references.
+        assert_eq!(
+            order.retained_references().collect::<Vec<_>>(),
+            [(1, false)]
+        );
+        let repeated = order.observe(&pictures[2], 2);
+        if eos {
+            let first = repeated.unwrap();
+            assert_eq!(first.poc, 0);
+            assert!(first.reset);
+        } else {
+            assert!(matches!(
+                repeated,
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "duplicate picture order count"
+                })
+            ));
+            assert_eq!(order.retained_references().count(), 0);
+        }
+    }
 }
 
 #[test]
@@ -550,21 +597,111 @@ fn non_reference_picture_can_be_displayed_but_not_selected_by_a_later_slice() {
 }
 
 #[test]
-fn unknown_output_layer_sets_and_non_refresh_pictures_at_an_irap_only_point_are_rejected() {
-    let opi = |payload| {
-        let mut stream = nals(VTM);
-        stream.insert(1, nal(VvcNaluType::OpiNut, payload));
-        assemble(stream)
-    };
-    let unknown = opi(&[0x92]); // opi_ols_idx = 1
+fn missing_pps_can_be_declared_between_pictures_without_restarting_the_dpb() {
+    let mut raw = VTM.to_vec();
+    raw[376..382].copy_from_slice(&[0x92, 0x01, 0x94, 0x52, 0x81, 0xbc]);
+    let units = nals(&raw);
+    let pps = edit(&units[2], |data| data[0] = 4); // PPS 1
+    let mut parser = VvcAccessUnitAssembler::default();
+    for nal in &units[..7] {
+        assert!(parser.push(nal.clone(), ()).unwrap().is_none());
+    }
+    let first = parser.finish().unwrap().unwrap();
     let mut order = VvcOutputOrder::default();
-    assert!(order.observe(&unknown[0], 0).is_err());
-    let irap = opi(&[0x42]); // opi_htid_plus1 = 0
-    assert_eq!(order.observe(&irap[0], 1).unwrap().poc, 0);
-    assert!(order.observe(&irap[1], 2).is_err());
-    let low_delay = opi(&[0x4a]); // opi_htid_plus1 = 1
-    for (i, au) in low_delay.iter().enumerate() {
-        assert_eq!(order.observe(au, i).unwrap().poc, i as i32);
+    order.observe(&first, 0).unwrap();
+    parser.supply_missing_parameters([&pps]).unwrap();
+    for nal in &units[7..10] {
+        assert!(parser.push(nal.clone(), ()).unwrap().is_none());
+    }
+    let second = parser.finish().unwrap().unwrap();
+    assert!(second.follows(&first.position()));
+    assert_eq!(second.config().pps(), &pps);
+    assert_eq!(second.units().len(), 3); // No synthetic parameter NAL.
+    let batch = order.observe(&second, 1).unwrap();
+    assert!(!batch.reset);
+    assert_eq!(batch.references[0].lists[0][0].source.id(), Some(0));
+
+    // No partial update or former reference state can survive an error.
+    let suffix = VvcNalUnit::try_new(
+        VvcNaluHeader::new(VvcNaluType::SuffixApsNut),
+        units[3].payload().clone(),
+    )
+    .unwrap();
+    let new = edit(&units[2], |data| data[0] = 8);
+    for bad in [&pps, &units[2], &suffix, &units[8], &new] {
+        let mut fork = parser.clone();
+        assert!(fork.supply_missing_parameters([&new, bad]).is_err());
+        assert!(fork.push(units[8].clone(), ()).is_err());
+    }
+    parser.push(units[10].clone(), ()).unwrap(); // Pending AUD.
+    assert!(parser.supply_missing_parameters([&new]).is_err());
+    assert!(parser.finish().unwrap().is_none());
+}
+
+#[test]
+fn an_external_temporal_limit_selects_the_matching_sps_dpb_table() {
+    use crate::access::VvcOperatingPoint;
+    use wire_codec::{BitRead, BitWrite, MsbBitWriter, RbspBitReader};
+
+    // Keep only VVenC's TemporalId 0 IDR. In the original SPS, FFmpeg's
+    // trace_headers places sps_sublayer_dpb_params_flag at NAL bit 118.
+    // Add five low-delay tables before the original highest-sublayer table.
+    let mut units = nals(VVENC_B);
+    units.truncate(3);
+    let sps = &units[0];
+    let mut reader = RbspBitReader::new(sps.payload().as_ref());
+    let mut writer = MsbBitWriter::new();
+    while writer.bits_written() < 118 - 16 {
+        writer.write_bit(reader.read_bit().unwrap());
+    }
+    assert!(!reader.read_bit().unwrap());
+    writer.write_bit(true);
+    for _ in 0..5 {
+        writer.write_ue(6).unwrap(); // capacity 7
+        writer.write_ue(0).unwrap(); // no reordering
+        writer.write_ue(0).unwrap(); // no latency constraint
+    }
+    while reader.more_rbsp_data() {
+        writer.write_bit(reader.read_bit().unwrap());
+    }
+    writer.write_rbsp_trailing_bits();
+    units[0] = VvcNalUnit::try_new(sps.header(), writer.into_ebsp_bytes()).unwrap();
+
+    for (htid, expected) in [
+        (0, VvcPictureOutput::Immediate),
+        (5, VvcPictureOutput::Implicit),
+    ] {
+        let point = VvcOperatingPoint::try_new(0, htid).unwrap();
+        let mut parser = VvcAccessUnitAssembler::default().with_operating_point(point);
+        for nal in &units {
+            assert!(parser.push(nal.clone(), ()).unwrap().is_none());
+        }
+        let au = parser.finish().unwrap().unwrap();
+        assert_eq!(au.operating_point(), point);
+        let batch = VvcOutputOrder::default().observe(&au, 0).unwrap();
+        assert_eq!(batch.output, expected);
+    }
+}
+
+#[test]
+fn inherited_irap_only_and_replaced_temporal_limits_use_the_assembled_operating_point() {
+    let idr = nals(&VTM[..364]);
+    let mut stream = idr.clone();
+    stream.insert(1, nal(VvcNaluType::OpiNut, &[0x42])); // opi_htid_plus1 = 0
+    stream.extend(idr); // Same choice without a repeated OPI.
+    let mut low_delay = nals(VTM);
+    low_delay.insert(1, nal(VvcNaluType::OpiNut, &[0x4a])); // opi_htid_plus1 = 1
+    stream.extend(low_delay);
+    let frames = assemble(stream);
+    assert_eq!(frames.len(), 5);
+    let mut order = VvcOutputOrder::default();
+    for (i, au) in frames.iter().enumerate() {
+        assert_eq!(au.operating_point().htid_plus1(), u8::from(i >= 2));
+        assert_eq!(au.operating_point().highest_tid(), 0);
+        let batch = order.observe(au, i).unwrap();
+        assert_eq!(batch.poc, [0, 0, 0, 1, 2][i]);
+        assert_eq!(batch.reset, i <= 2);
+        assert_eq!(batch.output, VvcPictureOutput::Immediate);
     }
 }
 

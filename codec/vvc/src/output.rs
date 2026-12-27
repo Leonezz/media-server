@@ -11,6 +11,7 @@ use dpb::Dpb;
 pub use references::{
     VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences,
 };
+pub(crate) use sequence::derive_poc;
 use sequence::{Boundary, Picture, Sequence};
 
 /// Effect of the current picture's reconstruction on its own presentation.
@@ -64,8 +65,9 @@ impl<T> VvcOutputBatch<T> {
 }
 
 /// Track one assembler's committed AUs in decoding order. State is bounded by
-/// the active DPB and POC-LSB domain. No media payloads or parameter sets are
-/// retained. Supply stable, stream-local picture identities.
+/// the active DPB, POC-LSB domain and a budget for disjoint POC ranges in
+/// this CVS. No media payloads or parameter sets are retained. Supply stable,
+/// stream-local picture identities.
 #[derive(Debug, Clone)]
 pub struct VvcOutputOrder<T> {
     position: Option<VvcAssemblyPosition>,

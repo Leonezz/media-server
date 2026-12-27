@@ -11,6 +11,15 @@ mod inspection;
 pub use inspection::{VvcInspectedNal, VvcInspectedSyntax, VvcMissingContext, VvcNalContext};
 mod config;
 pub use config::VvcConfig;
+mod operating_point;
+pub(crate) use operating_point::MAX_OLS_INDEX;
+pub use operating_point::VvcOperatingPoint;
+mod extraction;
+pub use extraction::{
+    VvcExtractionSource, VvcIndependentSubBitstream, VvcLayerSurvey, VvcNalRewrite,
+};
+mod splitter;
+pub use splitter::{VvcAccessUnitSplitter, VvcPhysicalAccessUnit};
 mod geometry;
 pub use geometry::{VvcReferenceGeometry, VvcReferenceScale};
 mod pps;

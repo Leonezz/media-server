@@ -1,0 +1,502 @@
+//! H.266 V4 §C.6 for target OLSs containing one independent layer.
+//! The input is externally delimited. The stream-wide layer census needs
+//! only NAL headers and can be obtained from an existing sample index.
+use super::{
+    VvcAccessUnitAssembler, VvcConfig, VvcOperatingPoint, VvcPhysicalAccessUnit,
+    VvcVideoParameters,
+    assembler::{aud_nal, check_au_size},
+    config::check_budget,
+};
+use crate::{
+    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcSyntax,
+};
+use bytes::Bytes;
+use std::borrow::Cow;
+use wire_codec::{
+    BitRead, BitWrite, ByteReader, MsbBitWriter, RbspBitCursor, RbspByteCursor, WireInspect,
+    inspect::OwnedRbspBitReader,
+};
+
+/// A rewritten NAL is derived from a physical source, but its new payload
+/// cannot be mapped to that source's byte range. The original tag survives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VvcExtractionSource<T> {
+    Original(T),
+    Rewritten(T),
+}
+
+impl<T> VvcExtractionSource<T> {
+    pub fn original(&self) -> &T {
+        match self {
+            Self::Original(source) | Self::Rewritten(source) => source,
+        }
+    }
+}
+
+const LAYERS: usize = VvcLayerId::MAX_ASSIGNED as usize + 1;
+
+/// A bounded summary of the VCL headers in the original input. This is
+/// independent of how the input records were buffered or indexed.
+#[derive(Clone, Copy, Debug)]
+pub struct VvcLayerSurvey {
+    observed: [u8; LAYERS],
+}
+
+impl Default for VvcLayerSurvey {
+    fn default() -> Self {
+        Self {
+            observed: [0; LAYERS],
+        }
+    }
+}
+
+impl FromIterator<VvcNaluHeader> for VvcLayerSurvey {
+    fn from_iter<I: IntoIterator<Item = VvcNaluHeader>>(iter: I) -> Self {
+        let mut survey = Self::default();
+        for header in iter {
+            survey.observe(header);
+        }
+        survey
+    }
+}
+
+impl VvcLayerSurvey {
+    pub fn observe(&mut self, header: VvcNaluHeader) {
+        if !header.must_discard() && header.nal_unit_type.is_vcl() {
+            self.observed[usize::from(header.nuh_layer_id.get())] |= 1 << header.temporal_id();
+        }
+    }
+
+    pub fn is_multilayer(&self) -> bool {
+        self.observed
+            .iter()
+            .filter(|&&tids| tids != 0)
+            .nth(1)
+            .is_some()
+    }
+
+    /// Resolve §8.1.1 against the VPS actually referenced at a CVS start.
+    /// A missing OPI field at a later CVS inherits only that field from
+    /// the previous selection. Callers may override both from outside.
+    pub fn select<T>(
+        &self,
+        first_au: &VvcPhysicalAccessUnit<T>,
+        external: Option<VvcOperatingPoint>,
+        previous: Option<VvcOperatingPoint>,
+    ) -> VvcCodecResult<VvcIndependentSubBitstream> {
+        if !first_au.starts_cvs() {
+            return Err(VvcCodecError::picture("OLS selection outside a CVS start"));
+        }
+        let opi = first_au
+            .units()
+            .iter()
+            .find_map(|(nal, _)| match nal.syntax() {
+                VvcSyntax::Opi(info) => Some(info),
+                _ => None,
+            });
+        let index = external
+            .map(VvcOperatingPoint::ols_index)
+            .or_else(|| opi.and_then(|o| o.opi_ols_idx).map(|i| i as u16))
+            .or_else(|| previous.map(VvcOperatingPoint::ols_index));
+        let tid = external
+            .map(VvcOperatingPoint::highest_tid)
+            .or_else(|| {
+                opi.and_then(|o| o.opi_htid_plus1)
+                    .map(|n| n.saturating_sub(1))
+            })
+            .or_else(|| previous.map(VvcOperatingPoint::highest_tid));
+        let source = &first_au.video;
+        let plan = if let Some(vps) = &source.vps {
+            let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
+                vps.payload().clone(),
+            ))?;
+            let target = video.operating_point(index, tid)?;
+            VvcIndependentSubBitstream::explicit(vps, target, &video, *self)?
+        } else {
+            let target =
+                VvcOperatingPoint::try_new(index.unwrap_or(0), tid.unwrap_or(source.max_tid))?;
+            VvcIndependentSubBitstream::inferred(source.layer, source.max_tid, target, *self)?
+        };
+        // Under §8.1.1 the default Htid is an upper bound. A short
+        // recording may finish before the highest sublayer appears.
+        if external.is_some() {
+            plan.require_target_sublayer()
+        } else {
+            Ok(plan)
+        }
+    }
+}
+
+/// Replay a previously committed §C.6 NAL rewrite from its original bytes.
+/// The decision contains no media bytes or reference to an input buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VvcNalRewrite {
+    target: VvcOperatingPoint,
+    layer: VvcLayerId,
+    same_timing: bool,
+    removes_layers: bool,
+}
+
+/// Extraction plan for one active VPS. Only the selected VPS and a small
+/// table of observed VCL temporal identifiers survive the header pass.
+/// Rebuild the plan if the referenced VPS changes.
+#[derive(Clone, Debug)]
+pub struct VvcIndependentSubBitstream {
+    vps: Option<VvcNalUnit>,
+    target: VvcOperatingPoint,
+    layer: VvcLayerId,
+    observed: [u8; LAYERS],
+    ols_count: usize,
+    same_timing: bool,
+    removes_layers: bool,
+}
+
+impl VvcIndependentSubBitstream {
+    /// Supply the active VPS and the headers of the complete input bitstream.
+    /// §C.6 step 9 depends on VCL layers in the input, including higher
+    /// temporal sublayers, not on the VPS layer count or the current AU.
+    pub fn try_new(
+        vps: &VvcNalUnit,
+        target: VvcOperatingPoint,
+        headers: impl IntoIterator<Item = VvcNaluHeader>,
+    ) -> VvcCodecResult<Self> {
+        if !matches!(vps.syntax(), VvcSyntax::Vps(_)) {
+            return Err(VvcCodecError::picture("expected a VPS for OLS extraction"));
+        }
+        check_budget(vps.encoded_len())?;
+        let video =
+            VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(vps.payload().clone()))?;
+        let target = video.operating_point(Some(target.ols_index()), Some(target.highest_tid()))?;
+        Self::explicit(vps, target, &video, headers.into_iter().collect())?
+            .require_target_sublayer()
+    }
+
+    fn explicit(
+        vps: &VvcNalUnit,
+        target: VvcOperatingPoint,
+        video: &VvcVideoParameters,
+        survey: VvcLayerSurvey,
+    ) -> VvcCodecResult<Self> {
+        let ols = &video.output_layer_sets[usize::from(target.ols_index())];
+        if ols.is_multilayer() {
+            return Err(VvcCodecError::unsupported("multi-layer target OLS"));
+        }
+        // §C.6 step 4 cannot remove another NAL here. For a singleton OLS
+        // the output layer has exactly vps_ptl_max_tid + 1 sublayers, even
+        // when the VPS also describes other dependent output layers.
+        let index = ols
+            .vps_ols_output_layer_flag
+            .iter()
+            .position(|&flag| flag)
+            .ok_or_else(|| VvcCodecError::picture("no output layer in target OLS"))?;
+        let layer = video
+            .layer_id(index)
+            .ok_or_else(|| VvcCodecError::picture("unknown output layer"))?;
+        let mut present = [false; LAYERS];
+        for i in 0..=video.additional_layers.len() {
+            let id = video.layer_id(i).expect("VPS layer index");
+            present[usize::from(id.get())] = true;
+        }
+        let same_timing = video
+            .general_timing_hrd
+            .as_ref()
+            .and_then(|timing| timing.general_same_pic_timing_in_all_ols_flag)
+            .unwrap_or(false);
+        Self::survey(
+            Some(vps),
+            target,
+            layer,
+            &present,
+            video.output_layer_sets.len(),
+            same_timing,
+            survey,
+        )
+    }
+
+    /// Also handles the inferred, single-layer VPS for an SPS referring to
+    /// VPS ID zero. The target layer must match the supplied configuration.
+    pub fn for_config(
+        config: &VvcConfig,
+        target: VvcOperatingPoint,
+        headers: impl IntoIterator<Item = VvcNaluHeader>,
+    ) -> VvcCodecResult<Self> {
+        let layer = config.layer_id();
+        if let Some(vps) = config.vps() {
+            let plan = Self::try_new(vps, target, headers)?;
+            if plan.layer != layer {
+                return Err(VvcCodecError::picture(
+                    "target OLS does not match configuration",
+                ));
+            }
+            return Ok(plan);
+        }
+        Self::inferred(
+            layer,
+            config.sequence().prefix.sps_max_sublayers_minus1,
+            target,
+            headers.into_iter().collect(),
+        )?
+        .require_target_sublayer()
+    }
+
+    fn inferred(
+        layer: VvcLayerId,
+        max_tid: u8,
+        target: VvcOperatingPoint,
+        survey: VvcLayerSurvey,
+    ) -> VvcCodecResult<Self> {
+        if target.ols_index() != 0 || target.highest_tid() > max_tid {
+            return Err(VvcCodecError::picture(
+                "operating point outside inferred VPS",
+            ));
+        }
+        let mut present = [false; LAYERS];
+        present[usize::from(layer.get())] = true;
+        let target = VvcOperatingPoint::try_new(0, target.highest_tid())?;
+        Self::survey(None, target, layer, &present, 1, false, survey)
+    }
+
+    fn survey(
+        vps: Option<&VvcNalUnit>,
+        target: VvcOperatingPoint,
+        layer: VvcLayerId,
+        present: &[bool; LAYERS],
+        ols_count: usize,
+        same_timing: bool,
+        survey: VvcLayerSurvey,
+    ) -> VvcCodecResult<Self> {
+        let observed = survey.observed;
+        for (&tids, &known) in observed.iter().zip(present) {
+            if tids != 0 && !known {
+                return Err(VvcCodecError::picture("VCL layer absent from active VPS"));
+            }
+        }
+        let tids = observed[usize::from(layer.get())];
+        if tids & 1 == 0 {
+            return Err(VvcCodecError::picture("target OLS lacks a base sublayer"));
+        }
+        Ok(Self {
+            vps: vps.map(VvcNalUnit::detached),
+            target,
+            layer,
+            observed,
+            ols_count,
+            same_timing,
+            removes_layers: survey.is_multilayer(),
+        })
+    }
+
+    /// For an explicitly requested extraction, require the actual VCL
+    /// evidence specified in the conformance conditions of §C.6.
+    fn require_target_sublayer(self) -> VvcCodecResult<Self> {
+        let tids = self.observed[usize::from(self.layer.get())];
+        if tids & (1 << self.target.highest_tid()) == 0 {
+            return Err(VvcCodecError::picture("target temporal sublayer absent"));
+        }
+        Ok(self)
+    }
+
+    pub fn operating_point(&self) -> VvcOperatingPoint {
+        self.target
+    }
+
+    pub fn layer_id(&self) -> VvcLayerId {
+        self.layer
+    }
+
+    /// Keep this only for records marked VvcExtractionSource::Rewritten.
+    pub fn rewrite(&self) -> VvcNalRewrite {
+        VvcNalRewrite {
+            target: self.target,
+            layer: self.layer,
+            same_timing: self.same_timing,
+            removes_layers: self.removes_layers,
+        }
+    }
+
+    /// Create a reader for the projected stream with the target selection
+    /// even when no OPI was present. An out-of-band VPS is not inserted as
+    /// a fabricated in-band NAL. Supply any additional out-of-band slots
+    /// with VvcAccessUnitAssembler::supply_missing_parameters.
+    pub fn assembler<T>(&self) -> VvcCodecResult<VvcAccessUnitAssembler<VvcExtractionSource<T>>> {
+        Ok(
+            VvcAccessUnitAssembler::try_with_parameter_sets(self.vps.iter())?
+                .with_operating_point(self.target),
+        )
+    }
+
+    /// Extract from one externally delimited input AU. Pass every returned
+    /// NAL, in order, to the same assembler. Do not flush at removed pictures:
+    /// §C.6 step 5 preserves surviving parameter sets for later pictures.
+    pub fn extract_au<T>(
+        &self,
+        units: Vec<(VvcNalUnit, T)>,
+    ) -> VvcCodecResult<Vec<(VvcNalUnit, VvcExtractionSource<T>)>> {
+        let picture = self.picture(&units)?;
+        let mut output = Vec::new();
+        let mut bytes = 0;
+        for (nal, source) in units {
+            let header = nal.header();
+            let kind = header.nal_unit_type;
+            if header.temporal_id() > self.target.highest_tid()
+                || (header.nuh_layer_id != self.layer && !nal.unconstrained_layer())
+                || (picture.is_none() && matches!(kind, VvcNaluType::AudNut | VvcNaluType::OpiNut))
+            {
+                continue;
+            }
+            let item = match self.rewrite().transform(&nal, picture == Some(true))? {
+                None => continue,
+                Some(Cow::Owned(rewritten)) => (rewritten, VvcExtractionSource::Rewritten(source)),
+                Some(Cow::Borrowed(_)) => (nal, VvcExtractionSource::Original(source)),
+            };
+            bytes += item.0.encoded_len();
+            check_au_size(output.len() + 1, bytes)?;
+            output.push(item);
+        }
+        Ok(output)
+    }
+
+    /// Determine whether the AU keeps a picture, and if so whether that
+    /// picture makes it an IRAP/GDR AU. In particular, a mixed picture with
+    /// one IDR slice is not an IRAP picture.
+    fn picture<T>(&self, units: &[(VvcNalUnit, T)]) -> VvcCodecResult<Option<bool>> {
+        check_au_size(units.len(), 0)?;
+        let mut size = 0;
+        let mut tid = None;
+        let mut previous = None;
+        let mut pending_ph = None;
+        let mut refresh = None;
+        for (nal, _) in units {
+            size += nal.encoded_len();
+            check_au_size(units.len(), size)?;
+            if nal.must_discard() {
+                continue;
+            }
+            nal.validate_ols_count(self.ols_count)?;
+            let h = nal.header();
+            if h.nal_unit_type == VvcNaluType::VpsNut
+                && let Some(vps) = &self.vps
+                && nal.parameter_set_id() == vps.parameter_set_id()
+                && nal.payload() != vps.payload()
+            {
+                return Err(VvcCodecError::picture(
+                    "active VPS changed during extraction",
+                ));
+            }
+            if let Some(ph) = nal.picture_header()
+                && pending_ph
+                    .replace((h.nuh_layer_id, ph.ph_gdr_or_irap_pic_flag))
+                    .is_some()
+            {
+                return Err(VvcCodecError::picture(
+                    "duplicate picture header in input AU",
+                ));
+            }
+            if !h.nal_unit_type.is_vcl() {
+                continue;
+            }
+            let layer = h.nuh_layer_id;
+            if self.observed[usize::from(layer.get())] & (1 << h.temporal_id()) == 0 {
+                return Err(VvcCodecError::picture(
+                    "VCL header not covered by input index",
+                ));
+            }
+            if tid
+                .replace(h.temporal_id())
+                .is_some_and(|old| old != h.temporal_id())
+            {
+                return Err(VvcCodecError::picture(
+                    "different VCL temporal IDs in input AU",
+                ));
+            }
+            if let Some((ph_layer, is_refresh)) = pending_ph.take() {
+                if ph_layer != layer || previous.is_some_and(|old| old >= layer.get()) {
+                    return Err(VvcCodecError::picture(
+                        "invalid picture layer order in input AU",
+                    ));
+                }
+                previous = Some(layer.get());
+                if layer == self.layer && h.temporal_id() <= self.target.highest_tid() {
+                    refresh = Some(is_refresh);
+                }
+            } else if previous != Some(layer.get()) {
+                return Err(VvcCodecError::picture("missing picture header in input AU"));
+            }
+        }
+        if tid.is_none() || pending_ph.is_some() {
+            return Err(VvcCodecError::picture("incomplete input AU"));
+        }
+        Ok(refresh)
+    }
+}
+
+impl VvcNalRewrite {
+    pub fn apply(self, nal: &VvcNalUnit) -> VvcCodecResult<VvcNalUnit> {
+        match self.transform(nal, true)? {
+            Some(Cow::Owned(rewritten)) => Ok(rewritten),
+            _ => Err(VvcCodecError::picture(
+                "NAL does not match recorded OLS rewrite",
+            )),
+        }
+    }
+
+    fn transform(
+        self,
+        nal: &VvcNalUnit,
+        refresh: bool,
+    ) -> VvcCodecResult<Option<Cow<'_, VvcNalUnit>>> {
+        let header = nal.header();
+        let output = match nal.syntax() {
+            VvcSyntax::Opi(opi)
+                if opi.opi_ols_idx != Some(self.target.ols_index().into())
+                    || opi.opi_htid_plus1 != Some(self.target.htid_plus1()) =>
+            {
+                Cow::Owned(self.rewrite_opi(nal, opi.opi_extension_flag)?)
+            }
+            VvcSyntax::Aud(aud) if refresh && !aud.aud_irap_or_gdr_flag => {
+                Cow::Owned(aud_nal(header, true, aud.aud_pic_type)?)
+            }
+            VvcSyntax::Sei(messages) => match messages.extract_ols(
+                nal.payload(),
+                header.nuh_layer_id.get(),
+                usize::from(self.target.ols_index()),
+                &[self.layer.get()],
+                self.removes_layers,
+                self.same_timing,
+            )? {
+                None => return Ok(None),
+                Some(Cow::Borrowed(_)) => Cow::Borrowed(nal),
+                Some(Cow::Owned(bytes)) => {
+                    Cow::Owned(VvcNalUnit::try_new(header, Bytes::from(bytes))?)
+                }
+            },
+            _ => Cow::Borrowed(nal),
+        };
+        Ok(Some(output))
+    }
+
+    fn rewrite_opi(&self, nal: &VvcNalUnit, extension: bool) -> VvcCodecResult<VvcNalUnit> {
+        let mut writer = MsbBitWriter::new();
+        writer.write_bit(true);
+        writer.write_bit(true);
+        writer.write_ue(self.target.ols_index().into())?;
+        writer.write_bits(3, self.target.htid_plus1().into())?;
+        writer.write_bit(extension);
+        if extension {
+            // Preserve future opi_extension_data_flag bits, then regenerate
+            // alignment and EPBs at their new physical positions.
+            let mut source = OwnedRbspBitReader::new(nal.payload().as_ref());
+            source.skip_bits(source.remaining_rbsp_bits()? - nal.unparsed_rbsp_bits())?;
+            let mut remaining = source
+                .rbsp_data_bits()?
+                .ok_or_else(|| VvcCodecError::picture("missing OPI stop bit"))?;
+            while remaining != 0 {
+                let width = remaining.min(u64::BITS);
+                writer.write_bits(width, source.read_bits(width)?)?;
+                remaining -= width;
+            }
+        }
+        writer.write_rbsp_trailing_bits();
+        VvcNalUnit::try_new(nal.header(), writer.into_ebsp_bytes())
+    }
+}

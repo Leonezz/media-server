@@ -106,6 +106,27 @@ impl VvcNalUnit {
             || matches!(self.syntax(), VvcSyntax::Aps(a) if matches!(a.aps_params_type, VvcApsType::Reserved(_)))
     }
 
+    /// H.266 V4 §D.3.1, Note 5 and §C.6 step 3. Direct BP, PT, DUI and SLI
+    /// messages can apply to the entire OLS regardless of their NAL layer.
+    pub(crate) fn unconstrained_layer(&self) -> bool {
+        use VvcNaluType::*;
+        matches!(
+            self.header.nal_unit_type,
+            OpiNut | DciNut | VpsNut | AudNut | EobNut
+        ) || matches!(self.syntax(), VvcSyntax::Sei(messages) if messages.has_ols_timing())
+    }
+
+    pub(crate) fn validate_ols_count(&self, count: usize) -> VvcCodecResult<()> {
+        match self.syntax() {
+            VvcSyntax::Opi(opi) if opi.opi_ols_idx.is_some_and(|i| i as usize >= count) => {
+                return Err(VvcCodecError::picture("unknown VPS output layer set"));
+            }
+            VvcSyntax::Sei(messages) => messages.validate_ols_count(count)?,
+            _ => (),
+        }
+        Ok(())
+    }
+
     /// Returns the declared ID in the namespace of this parameter set type.
     /// An APS ID is meaningful only together with its APS type.
     pub fn parameter_set_id(&self) -> Option<u8> {
@@ -265,7 +286,7 @@ impl VvcNalUnit {
                 } else {
                     codec_h26x::VvcSei::Suffix
                 };
-                let messages = placement.read(c, f.payload)?;
+                let messages = placement.read_in_layer(c, f.payload, header.nuh_layer_id.get())?;
                 Ok((VvcSyntax::Sei(messages.into()), 0))
             }
             t if t.is_unspecified() => {

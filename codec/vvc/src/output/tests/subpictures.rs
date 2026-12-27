@@ -2,45 +2,9 @@ use super::*;
 use crate::VvcNaluType::*;
 use refresh::{Kind, Recovery, Subpicture};
 
-// VTM SPS with two 2x1-CTU regions, explicit IDs 3 and 1. Subpicture
-// IDs are intentionally not in index order. Each slice spans two tiles.
-// These framing vectors use synthetic entropy bytes, as in the SH tests.
-fn sps(reorder: bool) -> VvcNalUnit {
-    let mut data = nals(VTM)[1].payload().to_vec();
-    data[1] = 0x0b; // 64-sample CTUs
-    data[6] |= 0x80; // enable GDR
-    data[18] &= 0xef;
-    if reorder {
-        data[12] = 0xd7; // capacity 3, reorder 1
-    }
-    data[10] |= 0x80;
-    data.splice(10..10, [0xae, 0x5e]); // subpicture layout at RBSP bit 80
-    VvcNalUnit::try_new(VvcNaluHeader::new(SpsNut), data.into()).unwrap()
-}
-
-fn pair(ph: &'static [u8], kinds: [VvcNaluType; 2]) -> [VvcNalUnit; 4] {
-    let mut pps = [0, 0, 0x20, 0x40, 0xc2, 0x07, 0xd9, 0x84, 0, 0x80];
-    if kinds[0] != kinds[1] {
-        pps[1] |= 0x20;
-    }
-    let slice = |i: usize| {
-        let kind = kinds[i];
-        let [prefix, controls] = match kind {
-            IdrNLp | IdrWRadl => [0x24, 0xf0],
-            CraNut | GdrNut => [0x23, 0x9e],
-            _ => [0x27, 0x3c],
-        };
-        let id_bits = if i == 0 { 0x40 } else { 0 };
-        let data = [prefix | id_bits, controls, 0xab, 0xcd, 0xef, 0x80];
-        VvcNalUnit::try_new(VvcNaluHeader::new(kind), Bytes::copy_from_slice(&data)).unwrap()
-    };
-    [
-        VvcNalUnit::try_new(VvcNaluHeader::new(PpsNut), Bytes::copy_from_slice(&pps)).unwrap(),
-        nal(PhNut, ph),
-        slice(0),
-        slice(1),
-    ]
-}
+#[path = "../../../tests/support/subpictures.rs"]
+mod fixture;
+use fixture::{pair, sps};
 
 #[test]
 fn a_partial_idr_has_no_picture_reset_and_cannot_start_the_sequence() {
@@ -110,6 +74,29 @@ fn gdr_suppresses_recovering_pictures_until_the_exact_or_next_greater_poc() {
             }
             assert!(batch.before.is_empty() && batch.after.is_empty());
         }
+    }
+}
+
+#[test]
+fn overlapping_gdr_periods_do_not_change_the_first_recovery_boundary() {
+    // POCs and overlapping recovery points from H.266.1 V3 GDR_D. These
+    // two-region PH controls have no inter prediction or entropy dependency.
+    let mut stream = vec![sps(false)];
+    stream.extend(pair(&[0xa8, 0x28, 0x58, 0xc0], [GdrNut; 2])); // 5 -> 26
+    stream.extend(pair(&[0xa8, 0x30, 0x70, 0xc0], [GdrNut; 2])); // 6 -> 33
+    stream.extend(pair(&[0x11, 0x93], [TrailNut; 2])); // 25
+    stream.extend(pair(&[0x11, 0xa3], [TrailNut; 2])); // 26
+    stream.extend(pair(&[0xa8, 0xf0, 0x58, 0xc0], [GdrNut; 2])); // 30 -> 51
+    stream.extend(pair(&[0x12, 0x13], [TrailNut; 2])); // 33
+    stream.extend(pair(&[0x13, 0x33], [TrailNut; 2])); // 51
+    let pictures = assemble(stream);
+    let mut order = VvcOutputOrder::default();
+    assert_eq!(pictures.len(), 7);
+    for (id, au) in pictures.iter().enumerate() {
+        let batch = order.observe(au, id).unwrap();
+        assert_eq!(batch.poc, [5, 6, 25, 26, 30, 33, 51][id]);
+        assert_eq!(batch.reset, id == 0);
+        assert_eq!(batch.output == VvcPictureOutput::Hidden, batch.poc < 26);
     }
 }
 

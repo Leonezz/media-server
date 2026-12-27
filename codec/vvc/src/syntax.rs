@@ -3,7 +3,7 @@
 use crate::{
     VvcApsPrefix, VvcCodecError, VvcCodecResult, VvcNaluType, VvcPpsPrefix, VvcProfileTierLevel,
     VvcSpsPrefix, VvcVpsPrefix,
-    params::{MAX_PPS_ID, bounded_bits, bounded_ue, ue32},
+    params::{MAX_PPS_ID, bounded_bits, bounded_ue},
     profile::zero,
 };
 use wire_codec::{BitCursor, InspectLabel, WireCodecError, WireSchema};
@@ -226,9 +226,23 @@ impl VvcOpi {
         let f = &Self::F;
         let ols = b.bit(f.opi_ols_info_present_flag)?;
         let htid = b.bit(f.opi_htid_info_present_flag)?;
-        let opi_ols_idx = ols.then(|| ue32(b, f.opi_ols_idx)).transpose()?;
+        let opi_ols_idx = ols
+            .then(|| {
+                b.try_map_ue(f.opi_ols_idx, |value| {
+                    if value > u64::from(crate::access::MAX_OLS_INDEX) {
+                        return Err(VvcCodecError::invalid(f.opi_ols_idx, value));
+                    }
+                    Ok(value as u32)
+                })
+            })
+            .transpose()?;
         let opi_htid_plus1 = htid.then(|| b.u8_bits(f.opi_htid_plus1, 3)).transpose()?;
-        let opi_extension_flag = b.bit(f.opi_extension_flag)?;
+        let opi_extension_flag = b.try_map_bit(f.opi_extension_flag, |extension| {
+            if !ols && !htid && !extension {
+                return Err(VvcCodecError::picture("empty operating point information"));
+            }
+            Ok(extension)
+        })?;
         if !opi_extension_flag {
             trailing_bits(b)?;
         }

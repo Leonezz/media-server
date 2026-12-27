@@ -10,6 +10,7 @@ use wire_codec::{
 
 const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
 
+mod extraction;
 mod headers;
 mod inspection;
 mod sequence;
@@ -546,38 +547,43 @@ fn timing_only_and_low_delay_hrd_distinguish_inferred_and_present_fields() {
     }
 }
 
-#[test]
-fn explicit_single_layer_vps_binds_only_its_own_sps() {
+fn linked_sps(sps: &VvcNalUnit, inter_layer: bool) -> VvcNalUnit {
     use wire_codec::{BitRead, BitWrite, MsbBitWriter, RbspBitReader};
 
+    // In this VTM vector sps_idr_rpl_present_flag starts at NAL bit 236.
+    // A nonzero VPS ID inserts sps_inter_layer_prediction_enabled_flag
+    // immediately before it (§7.3.2.4). Keep all other syntax unchanged.
+    let mut source = RbspBitReader::new(sps.payload().as_ref());
+    let mut writer = MsbBitWriter::new();
+    assert_eq!(source.read_bits(8).unwrap(), 0);
+    writer.write_bits(8, 1).unwrap();
+    while writer.bits_written() < 236 - 16 {
+        writer.write_bit(source.read_bit().unwrap());
+    }
+    writer.write_bit(inter_layer);
+    while source.more_rbsp_data() {
+        writer.write_bit(source.read_bit().unwrap());
+    }
+    writer.write_rbsp_trailing_bits();
+    VvcNalUnit::try_new(sps.header(), writer.into_ebsp_bytes()).unwrap()
+}
+
+#[test]
+fn explicit_single_layer_vps_binds_only_its_own_sps() {
     let mut units = vtm()[..7].to_vec();
     let vps = nal(
         VvcNaluType::VpsNut,
         &[0x10, 0, 0, 3, 2, 0x33, 0x80, 0, 0x40],
     );
-    // In this VTM vector sps_idr_rpl_present_flag starts at NAL bit 236.
-    // A nonzero VPS ID inserts sps_inter_layer_prediction_enabled_flag
-    // immediately before it (§7.3.2.4). Keep all other syntax unchanged.
-    let linked_sps = |inter_layer| {
-        let mut source = RbspBitReader::new(units[1].payload().as_ref());
-        let mut writer = MsbBitWriter::new();
-        assert_eq!(source.read_bits(8).unwrap(), 0);
-        writer.write_bits(8, 1).unwrap();
-        while writer.bits_written() < 236 - 16 {
-            writer.write_bit(source.read_bit().unwrap());
-        }
-        writer.write_bit(inter_layer);
-        while source.more_rbsp_data() {
-            writer.write_bit(source.read_bit().unwrap());
-        }
-        writer.write_rbsp_trailing_bits();
-        VvcNalUnit::try_new(units[1].header(), writer.into_ebsp_bytes()).unwrap()
-    };
     assert!(matches!(
-        VvcConfig::try_new(Some(vps.clone()), linked_sps(true), units[2].clone()),
+        VvcConfig::try_new(
+            Some(vps.clone()),
+            linked_sps(&units[1], true),
+            units[2].clone()
+        ),
         Err(VvcCodecError::Unsupported { .. })
     ));
-    let sps = linked_sps(false);
+    let sps = linked_sps(&units[1], false);
     let different_level = edited(&vps, |v| v[5] ^= 1);
     assert!(matches!(
         VvcConfig::try_new(Some(different_level), sps.clone(), units[2].clone()),
@@ -588,8 +594,8 @@ fn explicit_single_layer_vps_binds_only_its_own_sps() {
     let multilayer = nal(VvcNaluType::VpsNut, video::EACH);
     assert!(matches!(
         VvcConfig::try_new(Some(multilayer), sps.clone(), units[2].clone()),
-        Err(VvcCodecError::Unsupported {
-            feature: "multi-layer VPS"
+        Err(VvcCodecError::InvalidPicture {
+            reason: "VPS and SPS profile-tier-level differ"
         })
     ));
     let config = VvcConfig::try_new(Some(vps.clone()), sps.clone(), units[2].clone()).unwrap();

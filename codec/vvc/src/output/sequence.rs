@@ -1,12 +1,12 @@
 //! H.266 V4 §§7.4.2.2, 7.4.3.2, 7.4.3.8, 8.1 and 8.3.1.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::{
     references::Mark,
     refresh::{self, Kind, Position, Refresh, Role, Subpicture},
 };
 use crate::{
-    VvcAccessUnit, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNaluType, VvcOpi, VvcSyntax,
+    VvcAccessUnit, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNaluType,
     access::{VvcDpbParameters, VvcReferenceGeometry, VvcSequenceHeader},
 };
 
@@ -52,19 +52,54 @@ pub(super) struct Picture {
     pub subpictures: Vec<Subpicture>,
 }
 
+/// §8.3.1 applies to every coded picture in this layer of the CVS, even
+/// after bumping or unmarking it. Store disjoint, inclusive runs so normal
+/// reordering and long contiguous sequences do not need a slot per picture.
+#[derive(Clone, Debug, Default)]
+struct CodedPocs {
+    ranges: BTreeMap<i32, i32>,
+}
+
+impl CodedPocs {
+    // Local tracking budget for sparse streams. Never evict a range and
+    // silently accept a duplicate if an input exceeds this limit.
+    const MAX_RANGES: usize = 1 << 16;
+
+    fn highest(&self) -> Option<i32> {
+        self.ranges.last_key_value().map(|(_, &end)| end)
+    }
+
+    fn insert(&mut self, poc: i32) -> VvcCodecResult<()> {
+        let start = match self.ranges.range(..=poc).next_back() {
+            Some((_, &end)) if end >= poc => {
+                return Err(VvcCodecError::picture("duplicate picture order count"));
+            }
+            Some((&start, &end)) if end.checked_add(1) == Some(poc) => start,
+            _ => poc,
+        };
+        let end = poc
+            .checked_add(1)
+            .and_then(|next| self.ranges.remove(&next))
+            .unwrap_or(poc);
+        if start == poc && end == poc && self.ranges.len() >= Self::MAX_RANGES {
+            return Err(VvcCodecError::unsupported(
+                "CVS picture order count range budget",
+            ));
+        }
+        self.ranges.insert(start, end);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Sequence {
     layer: VvcLayerId,
     boundary: Boundary,
-    opi: Option<VvcOpi>,
-    // Zero denotes an explicitly IRAP-only operation point. Once derived
-    // in the first CVS, Htid persists until a new OPI changes it (§8.1.1).
-    htid_plus1: u8,
     refresh: Refresh,
     // Allocated only for an SPS with multiple subpictures. Even uniform
     // pictures can follow a mixed picture with different per-index history.
     subpictures: Vec<Refresh>,
-    highest: i32,
+    coded: CodedPocs,
     previous_tid0: Option<i32>,
     // §7.4.10 setOfPrevPocVals. None means multiple full POCs share this
     // LSB. The key space is bounded by the SPS POC width (at most 16 bits).
@@ -107,72 +142,29 @@ impl Sequence {
         )?;
         let pos = Position {
             poc,
-            previous_max: previous.map_or(poc, |s| s.highest),
+            previous_max: previous.and_then(|s| s.coded.highest()).unwrap_or(poc),
             recovery_count: ph.ph_recovery_poc_cnt,
             clvss,
             fields: sps.sps_field_seq_flag,
         };
         let layout = sps.subpictures.as_ref().filter(|l| l.regions.len() > 1);
-        let opi = au.units().iter().find_map(|(nal, _)| match nal.syntax() {
-            VvcSyntax::Opi(opi) => Some(*opi),
-            _ => None,
-        });
-        if opi.is_some_and(|o| o.opi_ols_idx.is_some_and(|ols| ols != 0)) {
-            return Err(VvcCodecError::unsupported("unknown VVC output layer set"));
-        }
-        if opi.is_some_and(|o| {
-            o.opi_ols_idx.is_none() && o.opi_htid_plus1.is_none() && !o.opi_extension_flag
-        }) {
-            return Err(VvcCodecError::picture("empty operating point information"));
-        }
         if clvss {
             let initial = kind
                 .refresh()
                 .ok_or_else(|| VvcCodecError::picture("missing initial IRAP or GDR picture"))?;
             let refresh = Refresh::new(initial, &pos);
-            let htid_plus1 = opi
-                .and_then(|o| o.opi_htid_plus1)
-                .or_else(|| previous.map(|s| s.htid_plus1))
-                .unwrap_or_else(|| {
-                    let max = match au.config().vps().map(|nal| nal.syntax()) {
-                        Some(VvcSyntax::Vps(vps)) => vps.vps_max_sublayers_minus1,
-                        _ => sps.prefix.sps_max_sublayers_minus1,
-                    };
-                    max + 1
-                });
             *state = Some(Self {
                 layer: au.layer_id(),
                 boundary,
-                opi,
-                htid_plus1,
                 subpictures: vec![refresh.clone(); layout.map_or(0, |l| l.regions.len())],
                 refresh,
-                highest: poc,
+                coded: CodedPocs::default(),
                 previous_tid0: None,
                 recent: HashMap::new(),
             });
         }
         let sequence = state.as_mut().expect("CLVSS initialized the sequence");
-        if !clvss {
-            if let Some(opi) = opi {
-                if kind.refresh().is_none()
-                    || sequence.opi.is_some_and(|old| old != opi)
-                    || opi.opi_htid_plus1.is_some_and(|n| n != sequence.htid_plus1)
-                {
-                    return Err(VvcCodecError::picture("operating point changed inside CVS"));
-                }
-                sequence.opi = Some(opi);
-            }
-            sequence.boundary = boundary;
-        }
-        if sequence.htid_plus1 == 0
-            && !(kind.refresh().is_some_and(VvcNaluType::is_irap)
-                || ph.ph_recovery_poc_cnt == Some(0))
-        {
-            return Err(VvcCodecError::picture(
-                "non-refresh picture at an IRAP-only operating point",
-            ));
-        }
+        sequence.boundary = boundary;
         let role = sequence.refresh.classify(kind, &pos)?;
         let mut subpictures = Vec::with_capacity(sequence.subpictures.len());
         if let Some(layout) = layout {
@@ -202,7 +194,7 @@ impl Sequence {
             modulus,
             clvss,
             output: ph.ph_pic_output_flag.unwrap_or(true) && !role.recovery.hidden(),
-            limits: limits(sps, sequence.htid_plus1, au.temporal_id())?,
+            limits: limits(sps, au.operating_point().htid_plus1())?,
             geometry: au.config().reference_geometry(),
             subpictures,
         })
@@ -229,10 +221,8 @@ impl Sequence {
                 ));
             }
         }
+        self.coded.insert(poc)?;
         let lsb = |value: i32| value.rem_euclid(picture.modulus) as u16;
-        if self.previous_tid0 == Some(poc) || self.recent.get(&lsb(poc)) == Some(&Some(poc)) {
-            return Err(VvcCodecError::picture("duplicate picture order count"));
-        }
         if picture.tid == 0 && !picture.non_ref && !picture.role.kind.leading() {
             self.previous_tid0 = Some(poc);
             self.recent.clear();
@@ -241,7 +231,6 @@ impl Sequence {
             }
         }
         self.remember(lsb(poc), poc);
-        self.highest = self.highest.max(poc);
         Ok(())
     }
 
@@ -254,15 +243,11 @@ impl Sequence {
 }
 
 // In a single-layer OLS the SPS supplies dpb_parameters (Annex C.1).
-// The effective Htid is for the operation point, not the current picture.
-fn limits(sps: &VvcSequenceHeader, htid_plus1: u8, tid: u8) -> VvcCodecResult<Limits> {
+// The assembler already applied §8.1.1, including inherited declarations,
+// external choices and the stronger restrictions of opi_htid_plus1 == 0.
+fn limits(sps: &VvcSequenceHeader, htid_plus1: u8) -> VvcCodecResult<Limits> {
     let max = sps.prefix.sps_max_sublayers_minus1;
     let htid = htid_plus1.saturating_sub(1);
-    if tid > htid {
-        return Err(VvcCodecError::picture(
-            "picture exceeds operating point temporal limit",
-        ));
-    }
     let index = if sps.sps_sublayer_dpb_params_flag == Some(true) {
         usize::from(htid.min(max))
     } else {
@@ -276,7 +261,7 @@ fn limits(sps: &VvcSequenceHeader, htid_plus1: u8, tid: u8) -> VvcCodecResult<Li
 
 // §§8.3.1, Eqs. (205)–(206). Use wide signed values through both the
 // negative wrap and the explicit-cycle product; only the final POC is i32.
-pub(super) fn derive_poc(
+pub(crate) fn derive_poc(
     lsb: u16,
     cycle: Option<u32>,
     modulus: i32,
@@ -303,4 +288,64 @@ pub(super) fn derive_poc(
         }
     };
     i32::try_from(msb + low).map_err(|_| VvcCodecError::picture("picture order count overflow"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coded_poc_ranges_merge_in_any_order_without_wrapping_the_signed_domain() {
+        let mut coded = CodedPocs::default();
+        for poc in [
+            i32::MIN,
+            i32::MAX,
+            -1,
+            2,
+            -2,
+            0,
+            1,
+            i32::MIN + 1,
+            i32::MAX - 1,
+        ] {
+            coded.insert(poc).unwrap();
+        }
+        assert_eq!(
+            coded.ranges,
+            BTreeMap::from([(i32::MIN, i32::MIN + 1), (-2, 2), (i32::MAX - 1, i32::MAX)])
+        );
+        assert_eq!(coded.highest(), Some(i32::MAX));
+        for duplicate in [i32::MIN, -2, 0, 2, i32::MAX] {
+            assert!(matches!(
+                coded.insert(duplicate),
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "duplicate picture order count"
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn sparse_cvs_exhaustion_preserves_history_and_allows_merging_at_the_limit() {
+        let mut coded = CodedPocs::default();
+        let next = 2 * CodedPocs::MAX_RANGES as i32;
+        for poc in (0..next).step_by(2) {
+            coded.insert(poc).unwrap();
+        }
+        assert!(matches!(
+            coded.insert(next),
+            Err(VvcCodecError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            coded.insert(0),
+            Err(VvcCodecError::InvalidPicture { .. })
+        ));
+        coded.insert(-1).unwrap();
+        coded.insert(next - 1).unwrap();
+        coded.insert(1).unwrap();
+        assert_eq!(coded.ranges.len(), CodedPocs::MAX_RANGES - 1);
+        coded.insert(next + 1).unwrap();
+        assert_eq!(coded.ranges.len(), CodedPocs::MAX_RANGES);
+        assert_eq!(coded.highest(), Some(next + 1));
+    }
 }
