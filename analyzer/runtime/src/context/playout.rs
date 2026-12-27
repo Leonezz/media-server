@@ -25,48 +25,40 @@ const MAX_REGIONS: usize = MAX_TRACK_ENTRIES * FULL_RESOLUTION_PLANES;
 
 // Keep the timeline's own placement decisions. A hole in the final PCM
 // mask does not identify the packet that owns the hole.
-pub(super) enum Slot {
+pub(super) enum Slot<G = Option<Overlap>> {
     Priming,
     Placed { offset: i64, samples: Range<usize> },
-    Skipped { cut: Option<Cut> },
+    Skipped(G),
 }
 
-// A selected but unreadable packet can exclude earlier substitutions.
-// Retain both its original offset and its first audible position. Snapping
-// again after the previous owner is cut would apply a short trim twice.
-pub(super) struct Cut {
+// Keep the measurement clock only for an actual overlap candidate.
+// Resolve leading trim later, with the final layout and window origin.
+pub(super) struct Overlap {
     offset: i64,
-    start: usize,
+    written: usize,
 }
 
 impl Slot {
     pub(super) fn skipped(
         stamp: Stamp,
         selected: FrameId,
-        session: &AnalysisSession,
         origin: i64,
         pcm: &analyzer_playback::DecodedAudioChunk,
         prior_length: usize,
     ) -> Self {
         if stamp.id > selected || pcm.samples.is_empty() {
-            return Self::Skipped { cut: None };
+            return Self::Skipped(None);
         }
-        let rate = pcm.sample_rate;
         let written = pcm.samples.len() / pcm.layout.len();
-        let offset = stamp.offset(origin, rate, written, prior_length);
-        let audible = session
-            .queries()
-            .container()
-            .and_then(|c| c.audible_samples(stamp.id, rate));
-        if audible.as_ref().is_some_and(Range::is_empty) {
-            return Self::Priming;
-        }
-        let trim = audible.map_or(0, |range| range.start);
-        let start = offset.saturating_add_unsigned(trim as u64).max(0) as usize;
-        Self::Skipped {
-            cut: Some(Cut { offset, start }),
-        }
+        let offset = stamp.offset(origin, pcm.sample_rate, written, prior_length);
+        Self::Skipped((offset < written as i64).then_some(Overlap { offset, written }))
     }
+}
+
+#[derive(Clone, Copy)]
+struct Cut {
+    offset: i64,
+    start: usize,
 }
 
 #[derive(Default)]
@@ -83,92 +75,125 @@ impl Replay {
         self.steps.clear();
     }
 
-    // A later selection can truncate multiple preceding packets, even
-    // removing their last measured span. Resolve every cut in one pass.
-    fn finish(mut self, mut end: usize) -> Vec<(Stamp, Slot)> {
-        for (_, slot) in self.steps.iter_mut().rev() {
+    // A later selection can cut several measured packets. Leading trims
+    // can also put consecutive skipped packets in reverse audible order.
+    // Resolve the suffix once, retaining decode order for prediction.
+    fn finish(
+        self,
+        selected: FrameId,
+        origin: i64,
+        rate: u32,
+        window_end: usize,
+        audible: impl Fn(FrameId) -> Option<Range<usize>>,
+    ) -> Vec<(Stamp, Slot<Pending>)> {
+        let mut ceiling = window_end;
+        let mut placed = window_end;
+        let mut first = window_end;
+        let mut boundary = Boundary::fixed(window_end);
+        let mut steps = Vec::with_capacity(self.steps.len());
+        for (stamp, slot) in self.steps.into_iter().rev() {
+            let mut resolved = Slot::Priming;
             match slot {
-                Slot::Placed { samples, .. } => {
-                    samples.end = samples.end.min(end);
-                    samples.start = samples.start.min(end);
-                    end = samples.start;
+                Slot::Priming => {}
+                Slot::Placed {
+                    offset,
+                    mut samples,
+                } => {
+                    samples.end = samples.end.min(ceiling);
+                    if !samples.is_empty() {
+                        placed = samples.start;
+                        ceiling = placed;
+                        first = placed;
+                        boundary = Boundary::fixed(placed);
+                        resolved = Slot::Placed { offset, samples };
+                    }
                 }
-                Slot::Skipped { cut: Some(cut) } if cut.start >= end => *slot = Slot::Priming,
-                Slot::Skipped { cut: Some(cut) } => end = cut.start,
-                Slot::Skipped { cut: None } | Slot::Priming => {}
+                Slot::Skipped(overlap) => {
+                    let range = audible(stamp.id);
+                    let trim = range.as_ref().map_or(0, |r| r.start);
+                    let offset = overlap.as_ref().map_or_else(
+                        || super::sample_offset(stamp.us, origin, rate),
+                        |o| o.offset,
+                    );
+                    let start = audible_start(offset, trim);
+                    let cut = overlap
+                        .filter(|o| start < o.written)
+                        .map(|_| Cut { offset, start });
+                    // The selection owns its whole gap up to the next
+                    // measured placement. Other skipped packets must yield
+                    // to the earliest audible successor, even across a
+                    // fully discarded or eclipsed record.
+                    let priority = stamp.id == selected;
+                    let limit = if priority { placed } else { first };
+                    if start < limit && !range.as_ref().is_some_and(Range::is_empty) {
+                        if cut.is_some() {
+                            ceiling = ceiling.min(start);
+                        }
+                        resolved = Slot::Skipped(Pending {
+                            cut,
+                            range,
+                            boundary: if priority {
+                                Boundary::fixed(placed)
+                            } else {
+                                boundary
+                            },
+                        });
+                        if start < first {
+                            boundary = Boundary {
+                                fixed: first,
+                                next: Some((stamp, trim)),
+                            };
+                            first = start;
+                        }
+                    }
+                }
             }
+            steps.push((stamp, resolved));
         }
-        self.steps
+        steps.reverse();
+        steps
     }
 }
 
-// A fully skipped packet has no measured length. Only its nearest
-// audible successor may follow the provisional end within clock tolerance.
-// The next fixed placement or later selection remains a hard bound.
+fn audible_start(offset: i64, trim: usize) -> usize {
+    offset.saturating_add_unsigned(trim as u64).max(0) as usize
+}
+
+struct Pending {
+    cut: Option<Cut>,
+    range: Option<Range<usize>>,
+    boundary: Boundary,
+}
+
+// Only the nearest audible successor can snap to a provisional packet
+// end. The second edge (or next placement) is a hard limit.
+#[derive(Clone, Copy)]
 struct Boundary {
     fixed: usize,
     next: Option<(Stamp, usize)>,
 }
 
 impl Boundary {
-    fn limit(&self, origin: i64, rate: u32, stop: usize, length: usize) -> usize {
-        let Some((stamp, trim)) = self.next else {
-            return self.fixed;
-        };
-        let offset = stamp.offset(origin, rate, stop, length);
-        self.fixed
-            .min(offset.saturating_add_unsigned(trim as u64).max(0) as usize)
+    fn fixed(fixed: usize) -> Self {
+        Self { fixed, next: None }
     }
-}
 
-fn bounded_steps(
-    steps: &[(Stamp, Slot)],
-    window_end: usize,
-    audible: impl Fn(FrameId) -> Option<Range<usize>>,
-) -> impl Iterator<Item = (Stamp, &Slot, Boundary)> {
-    // Each cursor advances once through the same bounded list. Priming
-    // and clipped records still seed prediction, but never own samples.
-    let mut fixed = steps
-        .iter()
-        .filter_map(|(stamp, slot)| match slot {
-            Slot::Placed { samples, .. } if !samples.is_empty() => Some((stamp.id, samples.start)),
-            Slot::Skipped { cut: Some(cut) } => Some((stamp.id, cut.start)),
-            _ => None,
-        })
-        .peekable();
-    let mut skipped = steps
-        .iter()
-        .filter_map(move |(stamp, slot)| {
-            if !matches!(slot, Slot::Skipped { .. }) {
-                return None;
+    fn clip(
+        self,
+        origin: i64,
+        rate: u32,
+        stop: usize,
+        length: usize,
+    ) -> (usize, Option<(FrameId, Cut)>) {
+        if let Some((stamp, trim)) = self.next {
+            let offset = stamp.offset(origin, rate, stop, length);
+            let start = audible_start(offset, trim);
+            if start < stop && start <= self.fixed {
+                return (start, Some((stamp.id, Cut { offset, start })));
             }
-            match audible(stamp.id) {
-                Some(range) if range.is_empty() => None,
-                range => Some((*stamp, range.map_or(0, |r| r.start))),
-            }
-        })
-        .peekable();
-    steps.iter().map(move |(stamp, slot)| {
-        while skipped.next_if(|(s, _)| s.id <= stamp.id).is_some() {}
-        while fixed.next_if(|(id, _)| *id <= stamp.id).is_some() {}
-        let next = skipped
-            .peek()
-            .copied()
-            .filter(|(s, _)| fixed.peek().is_none_or(|(id, _)| s.id <= *id));
-        if let Some((s, _)) = next {
-            // This successor will use its snapped offset. Keep the
-            // fixed cursor on the first bound beyond it.
-            fixed.next_if(|(id, _)| *id == s.id);
         }
-        (
-            *stamp,
-            slot,
-            Boundary {
-                fixed: fixed.peek().map_or(window_end, |&(_, start)| start),
-                next,
-            },
-        )
-    })
+        (stop.min(self.fixed), None)
+    }
 }
 
 /// A lazy recipe for the exact window the user measured. No signal
@@ -176,7 +201,7 @@ fn bounded_steps(
 pub struct PlayoutPlan {
     source: SourceId,
     revision: u64,
-    steps: Vec<(Stamp, Slot)>,
+    steps: Vec<(Stamp, Slot<Pending>)>,
     create: fn() -> Box<dyn AudioPlayout>,
     data: Arc<AudioContext>,
 }
@@ -217,7 +242,18 @@ pub fn analyze_audio_preview(
         .map(|create| PlayoutPlan {
             source: session.source_id,
             revision: session.revision,
-            steps: replay.finish(data.samples()),
+            steps: replay.finish(
+                selected,
+                data.start_us,
+                data.pcm.sample_rate,
+                data.samples(),
+                |id| {
+                    session
+                        .queries()
+                        .container()?
+                        .audible_samples(id, data.pcm.sample_rate)
+                },
+            ),
             create,
             data: data.clone(),
         });
@@ -325,9 +361,8 @@ impl PlayoutPlan {
         let mut end = 0;
         let mut prior_length = 0;
         let rate = self.data.pcm.sample_rate;
-        let container = session.queries().container();
-        let audible = |id| container.and_then(|c| c.audible_samples(id, rate));
-        for (stamp, slot, boundary) in bounded_steps(&self.steps, self.data.samples(), audible) {
+        let mut clipped_by: Option<(FrameId, Cut)> = None;
+        for (stamp, slot) in &self.steps {
             check_cancelled(cancelled)?;
             let packet = match decoder
                 .play_packet(session, stamp.id, &mut || cancelled.load(Ordering::Relaxed))
@@ -365,34 +400,36 @@ impl PlayoutPlan {
                 continue;
             }
             let length = packet.samples.len() / packet.layout.len();
-            let (offset, samples) = match slot {
+            let (offset, samples, clip) = match slot {
                 Slot::Priming => continue,
-                Slot::Placed { offset, samples } => (*offset, samples.clone()),
-                Slot::Skipped { cut } => {
-                    // An entire timed empty packet yields no measured chunk.
-                    // Place it only now, using its own validated length, the
-                    // same clock tolerance, and the next packet's boundary.
+                Slot::Placed { offset, samples } => (*offset, samples.clone(), None),
+                Slot::Skipped(pending) => {
+                    // Reuse an offset only when this packet actually cut
+                    // the previous owner. A natural packet end may equal
+                    // the same edge after timestamp quantization and trim.
                     let origin = self.data.start_us;
-                    let audible = audible(stamp.id).unwrap_or(0..length);
-                    let raw = super::sample_offset(stamp.us, origin, rate);
-                    let offset = match cut {
-                        Some(cut) if cut.start == end => cut.offset,
-                        // The previous packet may already have been cut
-                        // at this audible edge. Snapping the timestamp to
-                        // that edge would apply a short leading trim twice.
-                        _ if raw.saturating_add_unsigned(audible.start as u64) == end as i64 => raw,
-                        _ => stamp.offset(origin, rate, end, prior_length),
-                    };
-                    let position = |n: usize| (offset + n.min(length) as i64).max(0) as usize;
-                    let stop = position(audible.end);
-                    let limit = boundary.limit(origin, rate, stop, length);
-                    (offset, position(audible.start).max(end)..stop.min(limit))
+                    let offset = clipped_by
+                        .filter(|(id, _)| *id == stamp.id)
+                        .map(|(_, cut)| cut)
+                        .or(pending.cut)
+                        .filter(|cut| cut.start == end)
+                        .map_or_else(
+                            || stamp.offset(origin, rate, end, prior_length),
+                            |cut| cut.offset,
+                        );
+                    let position = |n: usize| audible_start(offset, n.min(length));
+                    let range = pending.range.clone().unwrap_or(0..length);
+                    let start = position(range.start).max(end);
+                    let stop = position(range.end);
+                    let (stop, clip) = pending.boundary.clip(origin, rate, stop, length);
+                    (offset, start..stop, clip)
                 }
             };
             if samples.is_empty() {
                 continue;
             }
             debug_assert!(samples.start >= end);
+            clipped_by = clip;
             end = samples.end;
             prior_length = length;
             if !packet.gaps.is_empty() {
@@ -504,10 +541,10 @@ mod tests {
         let mut replay = Replay::default();
         let stamp = |n| Stamp {
             id: FrameId(n),
-            us: 20_000 + i64::from(n) * 200,
+            us: 19_800 + i64::from(n) * 200,
             resolution_us: 1_000,
         };
-        replay.record(stamp(0), Slot::Skipped { cut: None });
+        replay.record(stamp(0), Slot::Skipped(None));
         replay.record(stamp(1), Slot::Priming);
         replay.record(
             stamp(2),
@@ -523,11 +560,8 @@ mod tests {
                 samples: 960..2880,
             },
         );
-        let steps = replay.finish(2880);
-        assert!(matches!(&steps[2].1, Slot::Placed {samples,..} if samples.is_empty()));
-        let limits = bounded_steps(&steps, 2880, |_| None)
-            .map(|(_, _, boundary)| boundary.fixed)
-            .collect::<Vec<_>>();
-        assert_eq!(limits, [960, 960, 960, 2880]);
+        let steps = replay.finish(FrameId(3), 0, 48_000, 2880, |_| None);
+        assert!(matches!(steps[2].1, Slot::Priming));
+        assert!(matches!(&steps[0].1, Slot::Skipped(p) if p.boundary.fixed == 960));
     }
 }

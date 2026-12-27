@@ -780,6 +780,89 @@ fn skipped_owners_stop_at_a_selection_across_clipped_webm_records() {
 }
 
 #[test]
+fn a_natural_end_is_not_a_trimmed_gap_boundary() {
+    let tone = tone_packet();
+    for prior in [&[0xe4, 0xff, 0xfe][..], &[0xe4]] {
+        let s = padded_webm(&[
+            (0, tone, 0),
+            (20, prior, 0),
+            (22, &[0xe4], -500_000),
+            (25, &[0xe4], 0),
+            (28, tone, 0),
+        ]);
+        for selected in [1, 3] {
+            let mix = listen(&s, selected);
+            let gap = mix
+                .regions()
+                .iter()
+                .find(|r| r.frame == FrameId(3))
+                .unwrap();
+            assert_eq!(
+                (gap.gap.samples.clone(), gap.first_sample),
+                (1104..1200, 24)
+            );
+            assert!(!mix.has_replacement(1080..1104));
+            assert_eq!(mix.regions().last().unwrap().gap.samples, 1200..1320);
+        }
+    }
+}
+
+#[test]
+fn trimmed_out_of_order_gaps_do_not_hide_damage_or_short_frames() {
+    let tone = tone_packet();
+    for (later, damaged) in [(&[0xfc, 0x7e][..], false), (tone, true)] {
+        let mut s = padded_webm(&[
+            (0, tone, 0),
+            (20, &[0xfd], 0),
+            (30, &[0xfc], -10_000_000),
+            (35, later, 0),
+            (55, tone, 0),
+        ]);
+        s.frames[4].is_corrupted = damaged;
+        let mix = listen(&s, 1);
+        assert!(!mix.has_replacement(1680..2640));
+        assert!(
+            mix.regions()
+                .iter()
+                .filter(|r| r.frame == FrameId(2))
+                .all(|r| r.gap.samples.end <= 1680)
+        );
+        if damaged {
+            assert_eq!(mix.first_failure().unwrap().0, FrameId(4));
+        } else {
+            let r = mix.regions().last().unwrap();
+            assert_eq!(
+                (r.frame, r.gap.samples.clone(), r.first_sample),
+                (FrameId(4), 1680..2640, 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_selected_missing_packet_has_priority_over_later_skipped_records() {
+    let tone = tone_packet();
+    let s = padded_webm(&[
+        (0, tone, 0),
+        (20, &[0xfd], 0),
+        (30, &[0xfc], -10_000_000),
+        (35, &[0xfc, 0x7e], 0),
+        (55, tone, 0),
+    ]);
+    let mix = listen(&s, 3);
+    assert!(
+        mix.regions()
+            .iter()
+            .any(|r| r.frame == FrameId(3) && r.gap.samples == (1920..2400))
+    );
+    let s = enhanced(&[(0, tone), (20, &[0xfd]), (30, &[0xfc, 0x7e]), (60, tone)]);
+    let mix = listen(&s, 2);
+    assert_eq!(mix.regions().len(), 2);
+    assert!(mix.regions().iter().all(|r| r.frame == FrameId(2)));
+    assert_eq!(mix.regions()[1].gap.samples, 1920..2880);
+}
+
+#[test]
 fn the_selected_multistream_packet_owns_the_routing_of_an_overlapped_gap() {
     use analyzer_playback::AudioChannels;
     let double = |missing_stream: usize, missing_part: usize| {
