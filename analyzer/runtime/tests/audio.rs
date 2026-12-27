@@ -643,10 +643,17 @@ fn native_pcm_seeks_spectra_and_windows_survive_track_changes() {
                     assert!((hz - tone[ch]).abs() < 3., "channel {ch}, frequency {hz}");
                 }
                 if count == 1152 {
-                    assert_eq!(probe.regions.len(), 4);
-                    assert_eq!(probe.regions[2].samples, 576..1152);
+                    let individual = probe
+                        .regions
+                        .iter()
+                        .filter(|r| {
+                            matches!(r.channels, analyzer_playback::AudioChannels::Output(_))
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(individual.len(), 4);
+                    assert_eq!(individual[2].samples, 576..1152);
                     assert!(probe.sources.iter().any(|a| a.frame_id < ids[i]));
-                    for r in &probe.regions {
+                    for r in individual {
                         assert!(!r.series[0].values.is_empty());
                         let bits: u64 = r.sources.iter().map(|s| s.bits.end - s.bits.start).sum();
                         assert_eq!(r.fields[1].1, format!("{bits} bits"));
@@ -810,6 +817,49 @@ fn packetized_mp3(movie: &AnalysisSession, ids: &[FrameId]) -> [AnalysisSession;
         Inputs::from_bytes("paired.flv", flv.freeze(), None).unwrap(),
         Inputs::from_bytes("split.pcap", pcap.freeze(), None).unwrap(),
     ]
+}
+
+#[test]
+fn reused_mp3_scales_keep_exact_physical_fragments_across_the_reservoir() {
+    // MPEG-1 mono, 160 kb/s at 48 kHz. Frame 1 borrows one byte.
+    // scfsi 1101 copies bands 0..11 and 16..21. The middle group
+    // is transmitted again with two bits per scale in granule 1.
+    let mut frame = vec![0xff, 0xfb, 0xa4, 0xc4];
+    frame.resize(480, 0);
+    let mut bytes = frame.repeat(3);
+    bytes[484..501].copy_from_slice(&[
+        0x00, 0x83, 0x40, 0x54, 0x00, 0x00, 0xa0, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x24, 0x00,
+        0x00, 0x00,
+    ]);
+    let session = Inputs::from_bytes("scfsi.mp3", bytes.into(), None).unwrap();
+    let analysis = playback()
+        .audio()
+        .decode_audio(&session, FrameId(1))
+        .unwrap()
+        .analysis();
+    let page = analysis.region_page(Some(0), Some(576), 0, 4);
+    assert_eq!(page.indices, [1]);
+    let region = &analysis.probe.as_ref().unwrap().regions[1];
+    let sources: Vec<_> = region
+        .sources
+        .iter()
+        .map(|s| (s.frame_id.0, s.bits.clone()))
+        .collect();
+    let data = 501 * 8;
+    assert_eq!(
+        sources,
+        [
+            (0, 479 * 8..480 * 8),
+            (1, data..data + 3),
+            (1, data + 8..data + 13),
+            (1, data + 13..data + 23),
+        ]
+    );
+    assert!(
+        region
+            .fields
+            .contains(&("Reused scalefactors", "16 bits".into()))
+    );
 }
 
 #[test]
@@ -1214,6 +1264,50 @@ fn eac3_programme_switch_and_seek_preserve_only_the_selected_history() {
         cursor.decode_audio(&s, ids[0]).unwrap().samples,
         primary.samples
     );
+}
+
+#[test]
+fn eac3_replaced_speaker_excludes_the_original_blocks_even_after_seek() {
+    // Remap the first silent dependent from Ts to C (chanmap 0x4000) and
+    // use its independently computed CRC. The independent tone now has
+    // no output, although both syncframes are needed for packet validation.
+    let mut group = PROGRAMMES[..512].to_vec();
+    group[390..392].copy_from_slice(&[0xd4, 0]);
+    group[510..].copy_from_slice(&[0x15, 0x17]);
+    let s = Inputs::from_bytes("replace.eac3", group.repeat(3).into(), None).unwrap();
+    let mut cursor = playback().audio();
+    let id = FrameId(1);
+    let tone = cursor.decode_audio(&s, id).unwrap();
+    assert!(tone.samples.iter().any(|v| v.abs() > 0.01));
+    cursor.select_program(Some(AudioProgram::Complete(0)));
+    let rendered = cursor.decode_audio(&s, id).unwrap();
+    assert_eq!(rendered.layout, ChannelLayout::mono());
+    assert!(rendered.samples.iter().all(|v| v.abs() < 1e-6));
+    let analysis = rendered.analysis();
+    let probe = analysis.probe.as_ref().unwrap();
+    assert_eq!(
+        probe.sources,
+        [analyzer_playback::AudioOrigin {
+            frame_id: id,
+            bits: 7168..8192
+        }]
+    );
+    // Page through a single sample rather than the unfiltered probe.
+    let first = analysis.region_page(Some(0), Some(512), 0, 1);
+    let second = analysis.region_page(Some(0), Some(512), first.next_cursor.unwrap(), 1);
+    assert_eq!(first.indices.len(), 1);
+    assert_eq!(second.indices.len(), 1);
+    assert_ne!(first.indices, second.indices);
+    assert!(second.next_cursor.is_none());
+    for index in first.indices.into_iter().chain(second.indices) {
+        assert_eq!(
+            probe.regions[index].sources,
+            [analyzer_playback::AudioOrigin {
+                frame_id: id,
+                bits: 7651..7753
+            }]
+        );
+    }
 }
 
 #[test]

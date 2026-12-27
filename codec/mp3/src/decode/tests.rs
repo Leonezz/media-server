@@ -32,6 +32,38 @@ fn stereo(back: u16, first: u16, table: u8) -> Mp3Frame {
 }
 
 #[test]
+fn scfsi_references_only_transmitted_partitions_in_the_main_data_domain() {
+    // MPEG-1 mono. With scalefac_compress 5 each long band is one bit.
+    // Reuse groups 0 and 2 and transmit 1 and 3 again with a different width.
+    let mut side = MsbBitWriter::new();
+    side.write_bits(14, 0).unwrap();
+    side.write_bits(4, 0b1010).unwrap();
+    for (length, compress) in [(21, 5), (20, 9)] {
+        side.write_bits(12, length).unwrap();
+        side.write_bits(17, 0).unwrap();
+        side.write_bits(4, compress).unwrap();
+        side.write_bits(26, 0).unwrap();
+    }
+    let mut raw = vec![0xff, 0xfb, 0xa4, 0xc4];
+    raw.extend(side.into_vec());
+    raw.resize(480, 0);
+    let frame = Mp3Frame::decode_exact(raw.as_slice()).unwrap();
+    let plain = Decoder::new().decode(&frame).unwrap();
+    let traced = Decoder::new().decode_inspected(&frame).unwrap();
+    assert_eq!(plain.channels, traced.channels);
+    let [first, second] = &plain.channels[..] else {
+        panic!("two mono granules")
+    };
+    assert!(first.reused_scalefactor_bits().is_empty());
+    assert_eq!(second.main_data_bits, 21..41);
+    assert_eq!(second.reused_scalefactor_bits(), [0..6, 11..16]);
+    assert_eq!(second.bands[6].scalefactor_bits, 21..23);
+    assert_eq!(second.bands[11].scalefactor_bits, 11..12);
+    assert!(second.bands[21].scalefactor_bits.is_empty());
+    check_coverage(&traced.tree.unwrap(), traced.main_data.len());
+}
+
+#[test]
 fn unaligned_channel_boundaries_and_cross_frame_huffman_codes() {
     let mut decoder = Decoder::new();
     let prev = stereo(0, 4, 1);

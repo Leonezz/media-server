@@ -11,8 +11,9 @@ use analyzer_inputs::{
     effective_audio_config, units,
 };
 use analyzer_playback::{
-    AudioBackend, AudioDecoder, AudioProbe, AudioProgram, AudioPurpose, AudioRegion, AudioSeries,
-    ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk, FrameError, Speaker,
+    AudioBackend, AudioChannels, AudioDecoder, AudioProbe, AudioProgram, AudioPurpose, AudioRegion,
+    AudioSeries, AudioSharing, AudioSynthesis, ChannelLayout, DecodeError, DecodeResult,
+    DecodedAudioChunk, FrameError, Speaker,
 };
 use codec_ac3::{
     Ac3Config, Channel,
@@ -177,7 +178,12 @@ fn declaration(access: &Access<'_>, actual: Ac3Config) -> Result<Option<Ac3Confi
     Ok(Some(signalled))
 }
 
-fn spectrum(label: String, samples: Range<usize>, spec: &SpectrumInfo) -> AudioRegion {
+fn spectrum(
+    channels: AudioChannels,
+    label: String,
+    samples: Range<usize>,
+    spec: &SpectrumInfo,
+) -> AudioRegion {
     let strategy = match spec.exponent_strategy {
         0 => "Reuse",
         1 => "D15",
@@ -186,6 +192,7 @@ fn spectrum(label: String, samples: Range<usize>, spec: &SpectrumInfo) -> AudioR
         _ => "Unknown",
     };
     AudioRegion {
+        channels,
         label,
         samples,
         fields: vec![
@@ -262,6 +269,11 @@ fn probe(
         }
     }
     Ok(AudioProbe {
+        truncated: false,
+        synthesis: Some(AudioSynthesis {
+            transform: "Inverse MDCT and overlap-add in 256-sample blocks",
+            history: "The first block can use the preceding syncframe tail. Later blocks overlap the preceding block.",
+        }),
         title: "AC-3",
         fields,
         sources: access.origins(0..frame.frame_size() * 8)?,
@@ -273,6 +285,31 @@ fn probe(
 enum BlockSource<'a> {
     Standard(&'a [BlockInfo]),
     Enhanced(&'a Eac3FrameBlocks),
+}
+
+impl BlockSource<'_> {
+    /// A coded ordinal belongs to its own syncframe. All evidence uses
+    /// the same final speaker assignments as the PCM interleaver.
+    fn output(self, index: usize) -> Option<usize> {
+        match self {
+            Self::Standard(_) => Some(index),
+            Self::Enhanced(frame) => frame.output_channels[index],
+        }
+    }
+
+    fn header(self, layout: &ChannelLayout) -> AudioChannels {
+        match self {
+            Self::Enhanced(frame)
+                if frame.output_channels.iter().flatten().count() != layout.len() =>
+            {
+                AudioChannels::routed(
+                    frame.output_channels.iter().flatten().copied(),
+                    AudioSharing::BlockHeader,
+                )
+            }
+            _ => AudioChannels::Global,
+        }
+    }
 }
 
 fn block_regions(
@@ -305,9 +342,6 @@ fn block_regions(
                 .into(),
             ),
         ];
-        if acmod == 2 {
-            block_fields.push(("Rematrix bands", flags(&block.rematrix)));
-        }
         for (i, gain) in block.dynamic_range.iter().enumerate() {
             if let Some(gain) = gain {
                 block_fields.push((
@@ -317,14 +351,38 @@ fn block_regions(
             }
         }
         regions.push(AudioRegion {
+            channels: source.header(layout),
             label: format!("Block {idx}"),
             samples: samples.clone(),
             fields: block_fields,
             sources: access.origins(block.start_bit..block.end_bit)?,
             series: vec![],
         });
+        if acmod == 2 && block.rematrix.iter().any(|&enabled| enabled) {
+            // The LFE (if present) is never part of the stereo pair.
+            regions.push(AudioRegion {
+                channels: AudioChannels::routed(
+                    (0..2).filter_map(|index| source.output(index)),
+                    AudioSharing::Rematrix,
+                ),
+                label: format!("Block {idx} · Rematrix"),
+                samples: samples.clone(),
+                fields: vec![("Rematrix bands", flags(&block.rematrix))],
+                sources: Vec::new(),
+                series: Vec::new(),
+            });
+        }
         if let Some(shared) = &block.coupling {
             let mut region = spectrum(
+                AudioChannels::routed(
+                    block
+                        .channels
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, ch)| ch.coupled)
+                        .filter_map(|(i, _)| source.output(i)),
+                    AudioSharing::Coupling,
+                ),
                 format!("Block {idx} · Coupling"),
                 samples.clone(),
                 &shared.spectrum,
@@ -344,23 +402,15 @@ fn block_regions(
             regions.push(region);
         }
         for (index, channel) in block.channels.iter().enumerate() {
-            let output = match source {
-                BlockSource::Standard(_) => index,
-                BlockSource::Enhanced(frame) => {
-                    let Some(output) = frame.output_channels[index] else {
-                        continue;
-                    };
-                    output
-                }
+            let Some(output) = source.output(index) else {
+                continue;
             };
             let mut region = spectrum(
+                AudioChannels::Output(output),
                 format!("Block {idx} · {}", layout.label(output)),
                 samples.clone(),
                 &channel.spectrum,
             );
-            if matches!(source, BlockSource::Enhanced(_)) {
-                region.fields.push(("Output channel", output.to_string()));
-            }
             if !matches!(
                 channel.channel,
                 Channel::LowFrequency | Channel::LowFrequency2
