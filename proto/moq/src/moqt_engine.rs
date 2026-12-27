@@ -41,7 +41,9 @@ mod discovery;
 pub use discovery::DiscoveryEvent;
 mod fetch;
 mod forwarding;
-pub use forwarding::{ForwardedObject, ObjectDelivery, ObjectEvent, ObjectMode, SubgroupSource};
+pub use forwarding::{
+    DatagramSource, ForwardedObject, ObjectDelivery, ObjectEvent, ObjectMode, SubgroupSource,
+};
 mod local_requests;
 mod peer_requests;
 mod subscriptions;
@@ -128,7 +130,7 @@ pub enum MoqtTransportAction {
     },
     /// Send an unreliable MOQT datagram.
     SendDatagram {
-        expires_at: Option<Instant>,
+        source: DatagramSource,
         track_alias: TrackAlias,
         location: Location,
         bytes: Bytes,
@@ -674,7 +676,9 @@ impl MoqtSessionEngine {
         self.expire_forwarding();
         self.pending_actions.retain(|a| {
             !matches!(a,
-                MoqtTransportAction::SendDatagram { expires_at: Some(end), .. } if *end <= self.now
+                MoqtTransportAction::SendDatagram {
+                    source: DatagramSource::Forwarded { expires_at: Some(end) }, ..
+                } if *end <= self.now
             )
         });
         self.account_stream_opens();

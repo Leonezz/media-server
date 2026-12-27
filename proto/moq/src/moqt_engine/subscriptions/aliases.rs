@@ -2,7 +2,7 @@
 //! Selection is read-only. Encoding must succeed before the alias is reserved.
 use std::collections::HashSet;
 
-use moq_formats::primitives::{FullTrackName, RequestId, TrackAlias};
+use moq_formats::primitives::{FullTrackName, PublisherPriority, RequestId, TrackAlias};
 
 use super::{MAX_PENDING_STREAMS, MoqProtoError, MoqProtoResult, MoqtSessionEngine};
 
@@ -79,9 +79,13 @@ impl MoqtSessionEngine {
             .retain(|key| retained.contains(&key.track_alias));
     }
 
-    pub(in crate::moqt_engine) fn active_egress_alias(&self, alias: TrackAlias) -> bool {
-        self.subscriptions.values().any(|sub| {
-            sub.role == super::Role::Publisher && sub.phase == super::Phase::Active(alias)
+    pub(in crate::moqt_engine) fn active_egress_priority(
+        &self,
+        alias: TrackAlias,
+    ) -> Option<PublisherPriority> {
+        self.subscriptions.values().find_map(|sub| {
+            (sub.role == super::Role::Publisher && sub.phase == super::Phase::Active(alias))
+                .then_some(sub.default_priority)
         })
     }
 

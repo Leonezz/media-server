@@ -2,10 +2,18 @@
 //! depend on the application decoder or its buffering policy.
 
 use super::*;
-use crate::{connection_driver::PendingBiOpen, moqt_engine::OutboundSubgroupKey};
+use crate::{
+    connection_driver::PendingBiOpen,
+    moqt_engine::{ForwardedObject, ObjectDelivery, OutboundSubgroupKey},
+};
 use moq_formats::{
     primitives::{PublisherPriority, SubgroupId, TrackAlias},
-    transport::data_streams::{SubgroupHeader, SubgroupIdMode},
+    transport::{
+        data_streams::{ObjectDatagram, ObjectStatus, SubgroupHeader, SubgroupIdMode},
+        kvp::RawKeyValuePair,
+        params::TrackPropertySummary,
+    },
+    webtransport::decode_wt_datagram,
 };
 
 fn expect_reset(
@@ -249,55 +257,151 @@ fn responding_on_a_peer_initiated_bidi_does_not_repeat_the_wt_header() {
     expect_reset(now, server, client, id, &[], code, 0);
 }
 
+fn subscribe(
+    now: &mut Instant,
+    client: &mut Peer,
+    server: &mut Peer,
+    name: &str,
+    properties: Vec<RawKeyValuePair>,
+) -> TrackAlias {
+    let track = FullTrackName::new(TrackNamespace::from_yams_stream("live", "camera"), name);
+    let id = client
+        .driver()
+        .moqt_mut()
+        .unwrap()
+        .send_subscribe(
+            track.clone(),
+            Default::default(),
+            None,
+            LocationFilter::None,
+            vec![],
+        )
+        .unwrap();
+    for _ in 0..2000 {
+        *now += Duration::from_millis(1);
+        for event in client.events(*now) {
+            if let MoqtSessionEvent::ServerSubscribeAccepted {
+                request_id,
+                track_alias,
+                ..
+            } = event
+            {
+                assert_eq!(request_id, id);
+                return track_alias;
+            }
+        }
+        client.send(*now, server);
+        for event in server.events(*now) {
+            if let MoqtSessionEvent::SubscribeRequested { request, .. } = event {
+                assert_eq!(request.request_id, id);
+                server
+                    .driver()
+                    .moqt_mut()
+                    .unwrap()
+                    .accept_subscribe(id, &track, None, properties.clone())
+                    .unwrap();
+            }
+        }
+        server.send(*now, client);
+    }
+    panic!("subscription timed out");
+}
+
+#[test]
+fn forwarding_a_full_datagram_accounts_for_the_target_default_and_path() {
+    for alpn in [ALPN_MOQT, ALPN_H3] {
+        let (mut now, mut client, mut server) = pair(alpn, 2048);
+        let priority = PublisherPriority(17);
+        let properties = vec![
+            RawKeyValuePair::even(
+                TrackPropertySummary::DEFAULT_PUBLISHER_PRIORITY,
+                priority.0.into(),
+            )
+            .unwrap(),
+        ];
+        let a = subscribe(&mut now, &mut client, &mut server, "a", properties);
+        let b = subscribe(&mut now, &mut client, &mut server, "b", vec![]);
+
+        // Size a valid upstream datagram for this path, including any WT context.
+        let mut upstream = ObjectDatagram {
+            track_alias: a,
+            group_id: GroupId(1),
+            object_id: Some(ObjectId(0)),
+            publisher_priority: None,
+            end_of_group: true,
+            properties: vec![],
+            status: ObjectStatus::Normal,
+            payload: Bytes::from_static(b"x"),
+        };
+        let drv = server.driver();
+        let limit = drv.conn.datagrams().max_size().unwrap();
+        let example = drv
+            .underlay
+            .as_ref()
+            .unwrap()
+            .wrap_outgoing_datagram(upstream.encode_to_bytes().unwrap())
+            .unwrap();
+        upstream.payload = Bytes::from(vec![1; limit - example.len() + 1]);
+        let mut object = ForwardedObject {
+            location: Location {
+                group: upstream.group_id,
+                object: ObjectId(0),
+            },
+            delivery: ObjectDelivery::Datagram { end_of_group: true },
+            publisher_priority: priority,
+            status: ObjectStatus::Normal,
+            raw_properties: Bytes::new(),
+            payload: upstream.payload.clone(),
+        };
+        let engine = drv.moqt_mut().unwrap();
+        let mut forward = |alias, obj: &ForwardedObject| {
+            assert!(
+                engine
+                    .forward_object(alias, obj, Default::default(), GroupOrder::Ascending, None)
+                    .unwrap()
+            );
+        };
+        // B needs the explicit priority byte and cannot fit. A fits exactly.
+        forward(b, &object);
+        forward(a, &object);
+        object.location.group = GroupId(2);
+        object.payload = Bytes::from_static(b"later");
+        forward(b, &object);
+
+        let mut received = Vec::new();
+        for _ in 0..64 {
+            now += Duration::from_millis(1);
+            server.events(now);
+            server.send(now, &mut client);
+            client.poll_raw(now).unwrap();
+            while let Some(bytes) = client.driver().conn.datagrams().recv() {
+                let size = bytes.len();
+                let body = if alpn == ALPN_H3 {
+                    decode_wt_datagram(bytes).unwrap().1
+                } else {
+                    bytes
+                };
+                let (dgram, _) = ObjectDatagram::decode_opaque(body).unwrap();
+                received.push((size, dgram));
+            }
+            client.send(now, &mut server);
+        }
+        assert_eq!(received.len(), 2);
+        assert!(received.contains(&(limit, upstream)));
+        assert!(received.iter().any(|(_, d)| d.track_alias == b
+            && d.publisher_priority == Some(priority)
+            && d.group_id == object.location.group
+            && d.payload == object.payload));
+    }
+}
+
 #[test]
 fn delivery_timeout_resets_blocked_data_and_unacknowledged_fin_on_both_underlays() {
-    use crate::moqt_engine::{ForwardedObject, ObjectDelivery};
-    use moq_formats::transport::data_streams::ObjectStatus;
-
     for alpn in [ALPN_H3, ALPN_MOQT] {
         for credit in [2, 64 * 1024] {
             let (mut now, mut client, mut server) = pair(alpn, credit);
-            let track =
-                FullTrackName::new(TrackNamespace::from_yams_stream("live", "camera"), "video");
-            let request = client
-                .driver()
-                .moqt_mut()
-                .unwrap()
-                .send_subscribe(
-                    track.clone(),
-                    Default::default(),
-                    None,
-                    LocationFilter::None,
-                    vec![],
-                )
-                .unwrap();
-            let mut alias = None;
-            for _ in 0..2000 {
-                now += Duration::from_millis(1);
-                if client
-                    .events(now)
-                    .iter()
-                    .any(|event| matches!(event, MoqtSessionEvent::ServerSubscribeAccepted { .. }))
-                {
-                    break;
-                }
-                client.send(now, &mut server);
-                for event in server.events(now) {
-                    if let MoqtSessionEvent::SubscribeRequested { .. } = event {
-                        alias = Some(
-                            server
-                                .driver()
-                                .moqt_mut()
-                                .unwrap()
-                                .accept_subscribe(request, &track, None, vec![])
-                                .unwrap(),
-                        );
-                    }
-                }
-                server.send(now, &mut client);
-            }
             let key = OutboundSubgroupKey {
-                track_alias: alias.unwrap(),
+                track_alias: subscribe(&mut now, &mut client, &mut server, "video", vec![]),
                 group_id: GroupId(2),
                 subgroup_id: SubgroupId(11),
             };

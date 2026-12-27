@@ -32,6 +32,14 @@ pub enum ObjectMode {
     Opaque,
 }
 
+/// A forwarded datagram may not fit on the next hop even without a delivery
+/// deadline. Local publishers still need to learn about QUIC rejections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatagramSource {
+    Media,
+    Forwarded { expires_at: Option<Instant> },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubgroupSource {
     Media(MoqStandardTrackKind),
@@ -147,9 +155,12 @@ impl MoqtSessionEngine {
         order: GroupOrder,
         expires_at: Option<Instant>,
     ) -> MoqProtoResult<bool> {
-        if self.closed || !self.active_egress_alias(track_alias) {
+        if self.closed {
             return Ok(false);
         }
+        let Some(default_priority) = self.active_egress_priority(track_alias) else {
+            return Ok(false);
+        };
         let location = object.location;
         let mut buf = BytesMut::new();
         let mut writer = ByteWriter::new(&mut buf);
@@ -169,7 +180,9 @@ impl MoqtSessionEngine {
                 track_alias,
                 group_id: location.group,
                 object_id: Some(location.object),
-                publisher_priority: Some(object.publisher_priority),
+                // The receiving subscription supplies the implicit value (§10.4).
+                publisher_priority: (object.publisher_priority != default_priority)
+                    .then_some(object.publisher_priority),
                 end_of_group,
                 properties: vec![],
                 status: object.status,
@@ -178,7 +191,7 @@ impl MoqtSessionEngine {
             .encode_opaque(&mut writer, &object.raw_properties)?;
             self.pending_actions
                 .push(MoqtTransportAction::SendDatagram {
-                    expires_at,
+                    source: DatagramSource::Forwarded { expires_at },
                     track_alias,
                     location,
                     bytes: buf.freeze(),

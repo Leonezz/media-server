@@ -753,7 +753,7 @@ impl MoqtSessionEngine {
             })?;
         self.pending_actions
             .push(MoqtTransportAction::SendDatagram {
-                expires_at: None,
+                source: super::DatagramSource::Media,
                 track_alias,
                 location: Location {
                     group: obj.group_id,

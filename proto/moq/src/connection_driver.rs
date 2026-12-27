@@ -28,7 +28,7 @@ pub use subgroups::{StoppedSubgroup, StreamProgress};
 
 use crate::{
     moqt_engine::{
-        MAX_PENDING_STREAMS, MoqtControlTrace, MoqtEngineConfig, MoqtSessionEngine,
+        DatagramSource, MAX_PENDING_STREAMS, MoqtControlTrace, MoqtEngineConfig, MoqtSessionEngine,
         MoqtSessionEvent, MoqtTransportAction, OutboundUniContext,
     },
     underlay_engine::{
@@ -1101,10 +1101,10 @@ impl QuicMoqConnectionDriver {
                         }
                     }
                     MoqtTransportAction::SendDatagram {
+                        source,
                         track_alias,
                         location,
                         bytes,
-                        ..
                     } => {
                         // A terminal read may have queued a close behind this object.
                         if self.close_reason.is_some()
@@ -1112,7 +1112,8 @@ impl QuicMoqConnectionDriver {
                         {
                             continue;
                         }
-                        if let Err(error) = self.send_datagram(track_alias, location, bytes) {
+                        if let Err(error) = self.send_datagram(source, track_alias, location, bytes)
+                        {
                             self.failure = Some(error);
                             self.close(
                                 now,
@@ -1146,6 +1147,7 @@ impl QuicMoqConnectionDriver {
 
     fn send_datagram(
         &mut self,
+        source: DatagramSource,
         alias: TrackAlias,
         location: Location,
         bytes: Bytes,
@@ -1174,25 +1176,30 @@ impl QuicMoqConnectionDriver {
                 context("moq.wrap_datagram", encoded_len).with_reason(error.diagnostic())
             })?;
 
-        // Keep the live queue's eviction policy. A local rejection means this
-        // object never entered QUIC and cannot count towards a successful drain.
+        // Quinn checks the complete datagram (including the new alias and WT
+        // context) against the current path and queue limits before enqueueing.
+        // A relay drops only this object if it no longer fits (§11.2).
         let framed_len = framed.len();
         let mut datagrams = self.conn.datagrams();
-        datagrams
-            .send(framed, true)
-            .ctx(MoqProtoError::SendDatagram, |error| {
-                let code = match error {
-                    SendDatagramError::TooLarge => "quic.datagram_too_large",
-                    SendDatagramError::Disabled => "quic.datagrams_disabled",
-                    SendDatagramError::UnsupportedByPeer => "quic.datagrams_unsupported",
-                    SendDatagramError::Blocked(_) => "quic.datagram_blocked",
-                };
-                let mut reason = Reason::new(code);
-                if let Some(limit) = datagrams.max_size() {
-                    reason = reason.field("max_bytes", limit);
-                }
-                context("moq.send_datagram", framed_len).with_reason(reason)
-            })
+        let result = datagrams.send(framed, true);
+        if matches!(source, DatagramSource::Forwarded { .. })
+            && matches!(result, Err(SendDatagramError::TooLarge))
+        {
+            return Ok(());
+        }
+        result.ctx(MoqProtoError::SendDatagram, |error| {
+            let code = match error {
+                SendDatagramError::TooLarge => "quic.datagram_too_large",
+                SendDatagramError::Disabled => "quic.datagrams_disabled",
+                SendDatagramError::UnsupportedByPeer => "quic.datagrams_unsupported",
+                SendDatagramError::Blocked(_) => "quic.datagram_blocked",
+            };
+            let mut reason = Reason::new(code);
+            if let Some(limit) = datagrams.max_size() {
+                reason = reason.field("max_bytes", limit);
+            }
+            context("moq.send_datagram", framed_len).with_reason(reason)
+        })
     }
 
     fn within_send_budget(&self) -> bool {
@@ -1496,6 +1503,7 @@ mod tests {
         let mut driver = pending_webtransport_driver(Instant::now());
         let error = driver
             .send_datagram(
+                DatagramSource::Media,
                 TrackAlias(7),
                 Location::ZERO,
                 Bytes::from_static(b"PRIVATE"),
