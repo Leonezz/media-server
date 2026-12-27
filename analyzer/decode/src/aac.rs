@@ -396,6 +396,7 @@ mod tests {
             (&[0xf8, 0xe6, 0x50, 0x00], true),             // ELD 480
             (&[0xf8, 0xf0, 0x50, 0], true),                // ELD at 16 kHz
             (&[0xf8, 0xf0, 0x41, 0x34, 0, 0], true),       // LD-SBR at 16 kHz
+            (&[0xf8, 0xe0, 0x41, 0x34, 0xe0, 0], false),   // no LD-SBR grid for 96 kHz
             (&[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0x00], true), // ELD with LD-SBR
             (
                 &[
