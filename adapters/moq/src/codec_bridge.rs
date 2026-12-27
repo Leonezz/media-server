@@ -110,6 +110,8 @@ pub fn build_video_msf_track(
             .with_init_data_bytes(&raw_avcc);
             Ok((track, Some(Bytes::from(raw_avcc))))
         }
+        VideoConfig::Vvc(_) => Err(MoqAdapterError::UnsupportedCodec("VVC")),
+        VideoConfig::Av2(_) => Err(MoqAdapterError::UnsupportedCodec("AV2")),
         VideoConfig::Hevc(hevc) => {
             let mut hvcc = hevc
                 .to_or_get_hvcc()?

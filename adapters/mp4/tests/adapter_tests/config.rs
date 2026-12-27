@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn local_av2_support_does_not_allow_unsupported_pending_mux_samples() {
+    use codec_common::video::reader::parse_to_nal_units;
+    use mp4_adapter::errors::Mp4AdapterError;
+    let data = include_bytes!("../../../../analyzer/inputs/tests/svt-av2.ivf");
+    let mut mux = Mp4Muxer::new(Cursor::new(Vec::new()));
+    let av2 = MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::AV2,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(0),
+        ),
+        payload: parse_to_nal_units(&data[44..286], VideoCodecCommon::AV2, None).unwrap(),
+    };
+    assert!(matches!(
+        mux.write_frame(&av2),
+        Err(Mp4AdapterError::UnsupportedCodec(_))
+    ));
+    // A rejected sample must not pin the pending track to AV2.
+    for frame in build_h264_and_opus_test_frames() {
+        mux.write_frame(&frame).unwrap();
+    }
+    assert!(mux.finish().unwrap().video_frames > 0);
+}
+
+#[test]
 fn assigned_extended_audio_object_keeps_its_codec_identity_without_a_decoder() {
     use mp4_adapter::{
         errors::Mp4AdapterError,

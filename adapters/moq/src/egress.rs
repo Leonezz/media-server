@@ -342,6 +342,9 @@ impl MoqEgressEngine {
                 frame_info,
                 payload,
             } => {
+                if frame_info.codec_id != payload.codec_id() {
+                    return Err(MoqAdapterError::UnsupportedCodec("video_payload_mismatch"));
+                }
                 if self.config.video_config.is_none() {
                     match payload {
                         VideoFrameUnit::Vp8 { frame: vp8_raw } => {
@@ -378,6 +381,12 @@ impl MoqEgressEngine {
                             })?);
                         }
                         VideoFrameUnit::H264 { .. } | VideoFrameUnit::Hevc { .. } => {}
+                        VideoFrameUnit::Vvc { .. } => {
+                            return Err(MoqAdapterError::UnsupportedCodec("VVC"));
+                        }
+                        VideoFrameUnit::Av2 { .. } => {
+                            return Err(MoqAdapterError::UnsupportedCodec("AV2"));
+                        }
                     }
                 }
 
@@ -673,6 +682,39 @@ fn collect_cached_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn av2_cannot_be_sent_under_a_cached_vp8_catalog() {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{VideoCodecCommon, VideoFrameInfo, reader::parse_to_nal_units},
+        };
+        let mut egress = MoqEgressEngine::default();
+        let kind = MoqStandardTrackKind::Video;
+        let mut sample = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(0),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[0x30, 0, 0, 0x9d, 1, 0x2a, 64, 0, 64, 0, 0]),
+            },
+        };
+        egress.push_frame(&sample).unwrap();
+        let cached = egress.latest_cached_group(kind);
+        assert_eq!(cached.len(), 1);
+        let data = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+        let MediaFrame::Video { payload, .. } = &mut sample else {
+            unreachable!()
+        };
+        *payload = parse_to_nal_units(&data[44..286], VideoCodecCommon::AV2, None).unwrap();
+        assert!(matches!(
+            egress.push_frame(&sample),
+            Err(MoqAdapterError::UnsupportedCodec("video_payload_mismatch"))
+        ));
+        assert_eq!(egress.latest_cached_group(kind), cached);
+    }
 
     #[test]
     fn audio_group_closed_by_video_keyframe_is_fetchable_but_not_live() {

@@ -676,6 +676,9 @@ fn video_config(
         VideoConfig::Av1(cfg) => (cfg.av1c.encode_to_bytes()?, None),
         VideoConfig::Vp8(cfg) => (cfg.vpcc.into_full_box().encode_to_bytes()?, None),
         VideoConfig::Vp9(cfg) => (cfg.vpcc.into_full_box().encode_to_bytes()?, None),
+        VideoConfig::Vvc(_) | VideoConfig::Av2(_) => {
+            return Err(FlvAdapterError::UnsupportedVideoConfig(frame_info.codec_id));
+        }
     };
     Ok((FLVTagBody::Video { header, body }, width))
 }
