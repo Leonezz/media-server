@@ -19,6 +19,32 @@ import {
 import {
   summarizePlaySession, summarizeWindow,
 } from '../src/components/stream/topology/summarizers.ts';
+import {
+  DEFAULT_RATCHET_DIMS, updateTopologyLayout,
+} from '../src/components/stream/topology/types.ts';
+
+test('topology retains measured node sizes across metric refreshes while columns only grow', () => {
+  const nodes = ['hub', 'sub', 'sub'].map((columnRole, i) => ({ id: String(i), data: { columnRole } }));
+  const initial = { dims: DEFAULT_RATCHET_DIMS, measured: new Map() };
+  const first = updateTopologyLayout(initial, nodes, new Map([
+    ['0', { width: 410, height: 180 }],
+    ['1', { width: 384, height: 175 }],
+    ['2', { width: 340, height: 184 }],
+  ]));
+  assert.deepEqual(first.dims, {
+    ...DEFAULT_RATCHET_DIMS, hubW: 410, subW: 384, subH: 184,
+  });
+  const next = updateTopologyLayout(first, nodes.slice(0, 2), new Map([
+    ['1', { width: 358, height: 173 }],
+    ['2', { width: 640, height: 480 }], // Subscriber removed before the resize batch ran.
+  ]));
+  assert.equal(next.dims, first.dims);
+  assert.deepEqual([...next.measured], [
+    ['0', { width: 410, height: 180 }],
+    ['1', { width: 358, height: 173 }],
+  ]);
+  assert.equal(first.measured.size, 3);
+});
 
 const key = 'live/camera';
 function report(kind, id, snapshot, closed = false, runtime = 'r') {

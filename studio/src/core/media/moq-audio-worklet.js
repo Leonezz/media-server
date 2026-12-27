@@ -17,9 +17,14 @@ class MoqAudioCapture extends AudioWorkletProcessor {
     if (this.overrun) return false;
     if (!this.started) return true;
     const [left, right = left] = inputs[0];
-    // A disabled track can provide zero channels in Firefox. The next render
-    // quantum tells us exactly how much silence to write, even if its size varies.
-    this.nextFrame ??= currentFrame;
+    // Graph startup can produce empty quanta before the source is connected.
+    // Capture starts with the first samples, including genuine silent PCM.
+    if (this.nextFrame === undefined) {
+      if (!left?.length) return true;
+      this.nextFrame = currentFrame;
+    }
+    // After capture starts, an empty quantum can mean a muted track in
+    // Firefox. Preserve its duration using the next render's sample index.
     const end = currentFrame + (left?.length ?? 0);
     for (; this.nextFrame < end; this.nextFrame++) {
       const pcm = this.free[0];

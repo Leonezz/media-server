@@ -9,7 +9,7 @@ const moduleUrl = new URL('../src/core/media/moq-audio-worklet.js', import.meta.
 const moduleSource = await readFile(moduleUrl, 'utf8');
 
 // Run the actual render-thread code, including ArrayBuffer transfer/detachment.
-function processor() {
+function processor(capacity = 2) {
   const sent = [];
   let Capture;
   const scope = {
@@ -20,7 +20,7 @@ function processor() {
     registerProcessor(name, ctor) { assert.equal(name, 'yams-moq-audio'); Capture = ctor; },
   };
   runInNewContext(moduleSource, scope);
-  const node = new Capture({ processorOptions: { frames: 960, capacity: 2 } });
+  const node = new Capture({ processorOptions: { frames: 960, capacity } });
   return {
     sent,
     start() { node.port.onmessage({ data: 'start' }); },
@@ -49,6 +49,18 @@ test('MoQ worklet slices variable quanta into planar stereo blocks with exact fi
   assert.deepEqual(sent[1].pcm.slice(0, 960), sent[1].pcm.slice(960));
 });
 
+test('empty startup quanta never backfill silence before the first samples', () => {
+  const { sent, render, start } = processor(MAX_AUDIO_BLOCKS);
+  start();
+  assert.equal(render(0), true);
+  assert.equal(render(128, new Float32Array()), true);
+  assert.equal(sent.length, 0);
+  // The audio graph can take longer to connect than the entire PCM budget.
+  // Real zero-valued samples still establish the clock.
+  assert.equal(render(48_000, new Float32Array(960)), true);
+  assert.deepEqual(sent.map(m => m.frame), [48_000]);
+});
+
 test('a muted source retains silence and the original sample clock across empty input quanta', () => {
   const { sent, render, start } = processor();
   start();
@@ -66,14 +78,34 @@ test('a muted source retains silence and the original sample clock across empty 
   }
 });
 
-test('a blocked port retains only its PCM pool and reports exactly one overrun', () => {
-  const { sent, render, start } = processor();
+test('recycling the PCM pool keeps capture continuous beyond one second', () => {
+  const { sent, render, recycle, start } = processor(MAX_AUDIO_BLOCKS);
+  start();
+  const input = new Float32Array(128).fill(0.25);
+  let blocks = 0;
+  for (let frame = 0; frame < 60_000; frame += input.length) {
+    assert.equal(render(frame, input), true);
+    if (sent.length) {
+      const block = sent.shift();
+      assert.equal(block.frame, blocks++ * 960);
+      assert.equal(block.pcm[0], 0.25);
+      recycle(block.pcm);
+      assert.equal(block.pcm.byteLength, 0);
+    }
+  }
+  assert.equal(blocks, 62);
+});
+
+test('a blocked port retains exactly one second of PCM and reports one overrun', () => {
+  const { sent, render, start } = processor(MAX_AUDIO_BLOCKS);
   start();
   const input = new Float32Array(128);
-  for (let i = 0; i < 1000; i++) assert.equal(render(i * 128, input), i < 15);
-  assert.equal(sent.length, 3);
-  assert.deepEqual(sent.slice(0, 2).map(m => m.frame), [0, 960]);
-  assert.equal(sent[2], null);
+  for (let frame = 0; frame < 60_000; frame += input.length) {
+    assert.equal(render(frame, input), frame < 48_000);
+  }
+  assert.equal(sent.length, MAX_AUDIO_BLOCKS + 1);
+  assert.deepEqual(sent.slice(0, -1).map(m => m.frame), Array.from({ length: MAX_AUDIO_BLOCKS }, (_, i) => i * 960));
+  assert.equal(sent.at(-1), null);
 });
 
 function browser(t, load = async () => {}) {
@@ -136,6 +168,7 @@ test('capture uses the video clock, never connects speakers and releases only bo
     processorOptions: { frames: 960, capacity: MAX_AUDIO_BLOCKS },
   }]);
   const frames = [];
+  port.postMessage.mock.mockImplementationOnce(() => assert.equal(source.connect.mock.callCount(), 1));
   capture.start(data => frames.push(data));
   assert.deepEqual(port.postMessage.mock.calls[0].arguments, ['start']);
   const deliver = port.onmessage;

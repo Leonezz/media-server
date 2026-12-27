@@ -82,8 +82,8 @@ export async function prepareAudioWorklet(track: MediaStreamTrack, session: MoqS
             session.fail('moqAudioCapture', cause);
           }
         };
-        node.port.postMessage('start');
         source.connect(node);
+        node.port.postMessage('start');
       },
     };
   } catch (cause) {
