@@ -29,6 +29,7 @@ struct Target {
     tab: SessionId,
     source: SourceId,
     track: TrackId,
+    program: Option<analyzer_playback::AudioProgram>,
     anchor: FrameId,
     seconds: u32,
 }
@@ -46,19 +47,16 @@ impl Target {
             tab: tab.id,
             source: tab.session.source_id,
             track: tab.session.frame(frame_id)?.track_id,
+            program: tab.decode_program,
             anchor: frame_id,
             seconds: tab.audio_focus.seconds,
         })
     }
 
     fn analyze(self, session: &AnalysisSession, cancel: &AtomicBool) -> PlotResult {
-        let data = analyze_audio_context(
-            crate::playback().audio(),
-            session,
-            self.anchor,
-            self.seconds,
-            cancel,
-        )?;
+        let mut cursor = crate::playback().audio();
+        cursor.select_program(self.program);
+        let data = analyze_audio_context(cursor, session, self.anchor, self.seconds, cancel)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(AudioContextError::Cancelled);
         }
@@ -711,6 +709,7 @@ mod tests {
                 tab: SessionId(19),
                 source: session.source_id,
                 track: session.frames[0].track_id,
+                program: None,
                 anchor: FrameId(3),
                 seconds: 1,
             },
@@ -780,6 +779,7 @@ mod tests {
             tab: SessionId(19),
             source: session.source_id,
             track: session.frames[0].track_id,
+            program: None,
             anchor: FrameId(3),
             seconds: 1,
         };
@@ -896,6 +896,7 @@ mod tests {
             tab: SessionId(1),
             source: session.source_id,
             track: session.frames[0].track_id,
+            program: None,
             anchor: FrameId(0),
             seconds: 1,
         };
@@ -980,6 +981,7 @@ mod tests {
             tab: SessionId(1),
             source: session.source_id,
             track: session.frames[0].track_id,
+            program: None,
             anchor: FrameId(0),
             seconds: 1,
         };
@@ -1011,6 +1013,10 @@ mod tests {
             },
             Target {
                 track: TrackId(2),
+                ..target
+            },
+            Target {
+                program: Some(analyzer_playback::AudioProgram::Independent(1)),
                 ..target
             },
             Target {

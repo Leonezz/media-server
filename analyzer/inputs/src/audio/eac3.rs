@@ -1,9 +1,9 @@
 //! Enhanced AC-3 carries a packet clock, not necessarily a single
 //! six-block sync frame. The independent programme with ID 0 is the
-//! output. Keep the complete multiplex available to syntax inspection.
+//! default output. Preserve the inventory even before decoding PCM.
 use analyzer_core::{
-    AnalysisSession, AnalyzerResult, AudioAnalyzer, AudioProperties, AudioTiming, InputFormat,
-    RecordContext, presentation::PresentationIndex,
+    AnalysisSession, AnalyzerResult, AudioAnalyzer, AudioProgramInfo, AudioProperties, AudioTiming,
+    InputFormat, RecordContext, presentation::PresentationIndex,
 };
 use codec_ac3::{Ac3Error, Eac3Config, Eac3Packet};
 
@@ -97,6 +97,15 @@ impl AudioAnalyzer for Enhanced {
         let p = Eac3Packet::decode_exact(bytes).ok()?;
         let rate = p.sample_rate();
         Some(AudioProperties {
+            programs: p
+                .programs()
+                .map(|program| AudioProgramInfo {
+                    id: program.id().get(),
+                    independent_channels: program.independent().channels().into(),
+                    dependent_substreams: u8::try_from(program.dependents().len())
+                        .expect("dependent IDs occupy three bits"),
+                })
+                .collect(),
             sample_rate: Some(rate),
             channels: Some(p.primary().channels().into()),
             bit_rate: Some(p.bit_rate()),

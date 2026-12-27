@@ -335,6 +335,7 @@ pub struct Timeline {
     clocks: PanelCache<clock::State>,
     interaction: clock::Interaction,
     waveforms: media::Audio,
+    waveform_program: Option<analyzer_app::AudioTrackProgram>,
     pictures: media::Video,
     _subscriptions: Vec<Subscription>,
 }
@@ -359,6 +360,7 @@ impl Timeline {
             clocks: Default::default(),
             interaction: Default::default(),
             waveforms: Default::default(),
+            waveform_program: None,
             pictures: Default::default(),
             _subscriptions: vec![sub_engine, sub_vp, sub_play, sub_video],
         }

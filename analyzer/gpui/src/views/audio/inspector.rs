@@ -922,7 +922,7 @@ pub(crate) fn measurements(
         if let Some(rate) = params.sample_rate {
             extra.push((t!("audio_sample_rate"), format!("{rate} Hz")));
         }
-        if let Some(channels) = params.channels {
+        if let Some(channels) = params.declared_channels(tab.decode_program) {
             extra.push((t!("inspector_channels"), channels.to_string()));
         }
         if let Some(us) = params.duration_us.and_then(|v| i64::try_from(v).ok()) {

@@ -32,6 +32,80 @@ impl AudioTools {
         self == Self::Narrow
     }
 }
+/// Bind an open menu to the decode generation it describes. A delayed
+/// click must not select a similarly numbered service in another tab.
+pub(super) fn program_selector(
+    services: &AppServices,
+    tab: &analyzer_app::SessionState,
+    params: &analyzer_app::AudioMetaSummary,
+) -> Option<impl IntoElement + use<>> {
+    use analyzer_playback::AudioProgram;
+    use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+
+    let current = tab.decode_program;
+    if current.is_none() && params.program_choices().nth(1).is_none() {
+        return None;
+    }
+    let selected = current.or_else(|| params.program_choices().next())?;
+    let label = match selected {
+        AudioProgram::Independent(id) => format!("P{id}"),
+        AudioProgram::Complete(id) => format!("P{id}+"),
+    };
+    let mut entries = params
+        .program_entries()
+        .map(|(program, info)| {
+            let label = match program {
+                AudioProgram::Independent(id) => t!(
+                    "audio_service_independent",
+                    id = id,
+                    count = info.independent_channels
+                ),
+                AudioProgram::Complete(id) => t!(
+                    "audio_service_complete",
+                    id = id,
+                    count = info.dependent_substreams
+                ),
+            };
+            (Some(program), label.into_owned())
+        })
+        .collect::<Vec<_>>();
+    if entries.is_empty() {
+        entries.push((None, t!("audio_service_default").into_owned()));
+    }
+    let owner = (tab.id, tab.decode_gen);
+    let svc = services.clone();
+    Some(
+        crate::components::tool("audio-program-menu")
+            .label(label.clone())
+            .accessibility_label(t!("audio_service_select", current = label.clone()).into_owned())
+            .tooltip(t!("audio_service_select", current = label).into_owned())
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
+                for (program, name) in entries.iter().cloned() {
+                    let svc = svc.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(program == Some(selected))
+                            .on_click(move |_, window, cx| {
+                                let engine = &svc.engine.read(cx).engine;
+                                if engine
+                                    .try_active_tab()
+                                    .is_some_and(|tab| (tab.id, tab.decode_gen) == owner)
+                                {
+                                    svc.dispatch(
+                                        AppCommand::SetAudioProgram(program),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }
+                            }),
+                    );
+                }
+                menu
+            }),
+    )
+}
+
 pub(super) fn view_selector(services: &AppServices, current: AudioPlot) -> gpui::Div {
     let svc = services.clone();
     segmented(

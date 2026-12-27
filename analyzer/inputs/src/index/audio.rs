@@ -118,6 +118,7 @@ impl AudioAnalyzer for Aac {
             )
             .ok()?;
             return Some(crate::AudioProperties {
+                programs: Vec::new(),
                 sample_rate: Some(header.sample_rate),
                 channels: header.channels().or_else(|| {
                     let codec_common::audio::AudioConfig::AAC(asc) =
@@ -145,6 +146,7 @@ impl AudioAnalyzer for Aac {
         };
         let (sample_rate, channels) = aac_output(&asc);
         Some(crate::AudioProperties {
+            programs: Vec::new(),
             sample_rate,
             channels,
             bit_rate: None,
@@ -265,6 +267,7 @@ impl AudioAnalyzer for Opus {
             .get()
         };
         Some(crate::AudioProperties {
+            programs: Vec::new(),
             sample_rate: Some(48_000),
             channels: Some(channels.into()),
             bit_rate: None,
@@ -329,6 +332,7 @@ impl AudioAnalyzer for Fixed {
         let bytes = session.sample_bytes(frame, 4096).ok()?;
         let info = (self.framing.parse)(bytes).ok()?.info;
         Some(crate::AudioProperties {
+            programs: Vec::new(),
             sample_rate: Some(info.rate),
             channels: Some(info.channels.into()),
             bit_rate: Some(info.bitrate),
@@ -379,6 +383,7 @@ impl AudioAnalyzer for SampleAudio {
         _frame: &crate::MediaFrame,
     ) -> Option<crate::AudioProperties> {
         Some(crate::AudioProperties {
+            programs: Vec::new(),
             sample_rate: Some(self.rate),
             channels: Some(1),
             bit_rate: Some(self.bitrate),
