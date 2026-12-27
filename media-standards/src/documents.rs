@@ -60,6 +60,8 @@ documents! {
         Some("https://github.com/quietvoid/dovi_tool/blob/9c1340cf026e2aabe6df20520d86622f9d791c64/dolby_vision/src/av1/mod.rs")),
     (DOVI_EMDF_3_5, Other("dovi_tool"), ReferenceImplementation, "dolby_vision/src/av1/emdf.rs", "3.5.0", "EMDF payload and framing for Dolby Vision in AV1",
         Some("https://github.com/quietvoid/dovi_tool/blob/9c1340cf026e2aabe6df20520d86622f9d791c64/dolby_vision/src/av1/emdf.rs")),
+    (DOVI_RPU_3_5, Other("dovi_tool"), ReferenceImplementation, "dolby_vision/src/rpu/dovi_rpu.rs", "3.5.0", "Dolby Vision RPU payload boundaries, CRC-32 and terminator",
+        Some("https://github.com/quietvoid/dovi_tool/blob/9c1340cf026e2aabe6df20520d86622f9d791c64/dolby_vision/src/rpu/dovi_rpu.rs")),
     (DOVI_RPU_HEADER_3_5, Other("dovi_tool"), ReferenceImplementation, "dolby_vision/src/rpu/rpu_data_header.rs", "3.5.0", "Dolby Vision RPU data header",
         Some("https://github.com/quietvoid/dovi_tool/blob/9c1340cf026e2aabe6df20520d86622f9d791c64/dolby_vision/src/rpu/rpu_data_header.rs")),
     (ETSI_EN_300_421_V112, Etsi, Specification, "ETSI EN 300 421", "V1.1.2", "Digital Video Broadcasting (DVB); Framing structure, channel coding and modulation for 11/12 GHz satellite services",

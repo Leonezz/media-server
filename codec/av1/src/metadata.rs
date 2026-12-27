@@ -339,6 +339,68 @@ mod tests {
     ];
 
     #[test]
+    fn dolby_vision_uses_physical_emdf_offsets_without_hevc_unescaping() {
+        // dolby_vision 3.5.0 profile81_config, inline mapping, no DM.
+        // The payload naturally contains 00 00 03, all of which are data.
+        let raw = [
+            0x2a, 0x39, 0x04, 0xb5, 0x00, 0x3b, 0x00, 0x00, 0x08, 0x00, 0x37, 0xcd, 0x08, 0x25,
+            0x20, 0x80, 0x90, 0x84, 0x06, 0x13, 0x65, 0x04, 0xf0, 0x03, 0xff, 0x80, 0x1f, 0xfc,
+            0x00, 0xff, 0xfd, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x68, 0x00, 0x00, 0x04, 0x00,
+            0x00, 0x03, 0x40, 0x00, 0x00, 0x20, 0x00, 0x00, 0x0a, 0x62, 0x06, 0xa4, 0xa8, 0x00,
+            0x20, 0x07, 0x80,
+        ];
+        let unit = Av1Obu::decode_exact(&raw[..]).unwrap();
+        let report = inspect(unit.payload.clone());
+        let value = unit.metadata().unwrap().unwrap();
+        assert_eq!(report.parsed.unwrap(), value);
+        let Av1Metadata::Registered(data) = value else {
+            panic!()
+        };
+        let codec_video_metadata::ProviderData::Dolby(dolby) = data.provider.unwrap().data else {
+            panic!()
+        };
+        let codec_video_metadata::dovi::Rpu::Vdr(vdr) = dolby.dolby_vision.unwrap().rpu else {
+            panic!()
+        };
+        assert_eq!(vdr.rpu_data_crc32, 0xa6206a4a);
+        assert!(report.tree.ebsp_escapes.is_empty() && report.tree.diagnostics.is_empty());
+        for (field, byte, bit) in [
+            ("rpu_type", 12, 4),
+            ("rpu_data_crc32", 48, 4),
+            ("rpu_terminator", 52, 4),
+            ("next_payload_id", 53, 4),
+            ("trailing_one_bit", 56, 0),
+        ] {
+            let node = report.tree.find_by_path(field).unwrap();
+            assert_eq!(node.span.start, BitPos::new(byte, bit), "{field}");
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+        let embedded = Av1Obu::inspect_slice(&raw);
+        assert_eq!(embedded.parsed.unwrap(), unit);
+        let crc = embedded.tree.find_by_path("rpu_data_crc32").unwrap();
+        assert_eq!(crc.span.start, BitPos::new(50, 4));
+        assert_eq!(crc.value, SyntaxValue::UInt(0xa6206a4a));
+        assert_eq!(
+            embedded.tree.node_at_bit(crc.span.start),
+            BitHit::Node(crc.id)
+        );
+        let mut bad = raw;
+        bad[51] ^= 1;
+        let framed = Av1Obu::decode_exact(&bad[..]).unwrap();
+        let embedded = Av1Obu::inspect_slice(&bad);
+        assert_eq!(embedded.parsed.unwrap(), framed);
+        assert!(framed.metadata().is_err());
+        let invalid = inspect(framed.payload);
+        let crc = invalid.tree.find_by_path("rpu_data_crc32").unwrap();
+        assert_eq!(crc.status, NodeStatus::Invalid);
+        assert_eq!(invalid.tree.diagnostics[0].span, crc.span);
+        assert!(invalid.tree.find_by_path("next_payload_id").is_none());
+    }
+
+    #[test]
     fn static_hdr_uses_av1_units_and_keeps_original_offsets_in_obu_streams_and_av1c() {
         for raw in [CLL, MDCV] {
             let obu = Av1Obu::decode_exact(raw).unwrap();

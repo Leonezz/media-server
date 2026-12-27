@@ -1,15 +1,23 @@
 //! Dolby Vision RPU framing. The elementary stream carries the VDR
 //! processing profile, which is distinct from the container's DV profile.
-//! Mapping, display metadata and the integrity trailer remain one raw range.
+//! Both envelopes feed the same bounded logical data and integrity checks.
+//! The fixed prefix and any outer framing bytes are not part of the CRC.
+
+mod sequence;
+
+pub use sequence::{
+    Coefficients, EnhancementDepth, FixedPoint, MappingId, Processing, Sequence, VdrData, VdrHeader,
+};
 
 use wire_codec::{
-    BitCursor, DEFAULT_MAX_WIRE_FRAME_LEN, FieldSpec, InspectReport, WireCodecError,
-    WireCodecResult, WireSchema,
-    inspect::{OwnedRbspBitReader, TracedBitSource},
+    BitCursor, BitInspectWith, DEFAULT_MAX_WIRE_FRAME_LEN, FieldSpec, InspectReport, MsbBitReader,
+    WireCodecError, WireCodecResult, WireSchema,
+    crc::Crc32Msb,
+    inspect::{OwnedRbspBitReader, RbspBitCursor},
     inspect_rbsp,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(
     name = "dolby_vision_rpu",
     reference(spec = media_standards::DOVI_EMDF_3_5, role = informative),
@@ -113,9 +121,14 @@ use wire_codec::{
     doc = "Six-bit RPU type. Type 2 carries the VDR header."
 )]
 #[wire_opaque(
-    rpu_payload_and_trailer,
+    other_rpu_data,
     spec = media_standards::DOVI_RPU_HEADER_3_5,
-    doc = "Remaining RPU bits after the type and any fixed fields, including the payload and trailer."
+    doc = "Unrecognized RPU type. No VDR interpretation of the suffix is assumed."
+)]
+#[wire_transient(
+    trailing_zero_bytes,
+    spec = media_standards::DOVI_RPU_3_5,
+    doc = "HEVC padding following the RPU terminator."
 )]
 pub struct Emdf {
     #[wire(unit = "bytes",
@@ -124,32 +137,32 @@ pub struct Emdf {
     pub emdf_payload_size: u16,
     #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
     doc = "RPU carried without the transport prefix or EMDF framing.")]
-    pub rpu: RpuHeader,
+    pub rpu: Rpu,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::DOVI_RPU_HEADER_3_5)]
-pub struct VdrHeader {
-    #[wire(hex,
-    spec = media_standards::DOVI_RPU_HEADER_3_5,
-    doc = "Eleven-bit format code selecting the RPU syntax.")]
-    pub rpu_format: u16,
-    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
-    doc = "VDR processing profile within the RPU, distinct from a container profile identifier.")]
-    pub vdr_rpu_profile: u8,
-    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
-    doc = "VDR processing level within this RPU.")]
-    pub vdr_rpu_level: u8,
-    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
-    doc = "Indicates whether video sequence information follows the fixed header.")]
-    pub vdr_seq_info_present_flag: bool,
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::DOVI_RPU_3_5)]
+#[wire_transient(rpu_terminator, hex, doc = "Fixed 0x80 byte terminating the RPU.")]
+pub struct Vdr {
+    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5, doc = "VDR processing parameters and their bounded payload.")]
+    pub header: VdrHeader,
+    #[wire(
+        hex,
+        doc = "CRC-32/MPEG-2 of the logical RPU, excluding the transport prefix, CRC and terminator."
+    )]
+    pub rpu_data_crc32: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RpuHeader {
-    Vdr(VdrHeader),
-    Other(u8),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rpu {
+    Vdr(Vdr),
+    Other { rpu_type: u8, payload_bits: u32 },
 }
+
+const TYPE_BITS: u32 = 6;
+const VDR_TYPE: u8 = 2;
+const TERMINATOR: u8 = 0x80;
+const TRAILER_BITS: u32 = u32::BITS + u8::BITS;
 
 fn fixed(
     c: &mut impl BitCursor,
@@ -166,31 +179,62 @@ fn fixed(
     })
 }
 
-/// Both transports carry the same 6-bit type and, for type 2, 20 more bits
-/// of fixed header. EMDF lengths are checked before entering this scope.
-fn rpu(c: &mut impl BitCursor, bits: u32) -> WireCodecResult<RpuHeader> {
-    let f = Emdf::F;
-    let kind = c.u8_bits(f.rpu_type, 6)?;
-    let (header, used) = if kind == 2 {
-        (
-            RpuHeader::Vdr(VdrHeader {
-                rpu_format: c.u16_bits(VdrHeader::F.rpu_format, 11)?,
-                vdr_rpu_profile: c.u8_bits(VdrHeader::F.vdr_rpu_profile, 4)?,
-                vdr_rpu_level: c.u8_bits(VdrHeader::F.vdr_rpu_level, 4)?,
-                vdr_seq_info_present_flag: c.bit(VdrHeader::F.vdr_seq_info_present_flag)?,
-            }),
-            26,
-        )
-    } else {
-        (RpuHeader::Other(kind), 6)
-    };
-    c.bit_range(f.rpu_payload_and_trailer, bits - used)?;
-    Ok(header)
+fn rpu_type(c: &mut impl BitCursor) -> WireCodecResult<u8> {
+    c.u8_bits(Emdf::F.rpu_type, TYPE_BITS)
+}
+
+struct Payload;
+
+impl BitInspectWith<Payload> for Rpu {
+    type Error = WireCodecError;
+
+    fn decode_traced_bits_with<C: BitCursor>(c: &mut C, _: Payload) -> WireCodecResult<Self> {
+        let rpu_type = rpu_type(c)?;
+        if rpu_type != VDR_TYPE {
+            let payload_bits = sequence::remainder(c, Emdf::F.other_rpu_data)?;
+            return Ok(Self::Other {
+                rpu_type,
+                payload_bits,
+            });
+        }
+        // The VDR body cannot borrow even a single bit of the integrity
+        // trailer. A short unit fails at the first unavailable field.
+        let body_bits = sequence::remaining(c)?.saturating_sub(TRAILER_BITS);
+        let header = c.scope(Vdr::F.header, |c| {
+            c.msb_section::<VdrHeader, _>(body_bits, sequence::Body, |_| {})
+        })?;
+        let rpu_data_crc32 = c.u32_bits(Vdr::F.rpu_data_crc32, u32::BITS)?;
+        fixed(c, Vdr::F.rpu_terminator, u8::BITS, TERMINATOR.into())?;
+        Ok(Self::Vdr(Vdr {
+            header,
+            rpu_data_crc32,
+        }))
+    }
+}
+
+fn rpu(c: &mut impl BitCursor, bits: u32) -> WireCodecResult<Rpu> {
+    let mut crc = Crc32Msb::mpeg2();
+    let mut protected = bits.saturating_sub(TRAILER_BITS) / u8::BITS;
+    let rpu = c.msb_section::<Rpu, _>(bits, Payload, |byte| {
+        if protected != 0 {
+            crc.update(&[byte]);
+            protected -= 1;
+        }
+    })?;
+    if let Rpu::Vdr(vdr) = &rpu
+        && crc.finish() != vdr.rpu_data_crc32
+    {
+        return Err(c.field_error(
+            Vdr::F.rpu_data_crc32,
+            WireCodecError::InvalidData("Dolby Vision RPU CRC-32 mismatch"),
+        ));
+    }
+    Ok(rpu)
 }
 
 pub const NAL_PREFIX: u8 = 0x19;
 
-fn nalu(c: &mut impl BitCursor, ebsp: &[u8]) -> WireCodecResult<RpuHeader> {
+fn nalu(c: &mut impl RbspBitCursor, ebsp: &[u8]) -> WireCodecResult<Rpu> {
     if ebsp.len() > DEFAULT_MAX_WIRE_FRAME_LEN {
         return Err(WireCodecError::LengthOverflow {
             value: ebsp.len(),
@@ -198,17 +242,40 @@ fn nalu(c: &mut impl BitCursor, ebsp: &[u8]) -> WireCodecResult<RpuHeader> {
         });
     }
     fixed(c, Emdf::F.rpu_nal_prefix, 8, NAL_PREFIX.into())?;
-    // Count logical bits using the same streaming escape rules as the cursor.
-    let (_, total) = OwnedRbspBitReader::new(ebsp).eof_pos(0);
-    c.scope(Emdf::F.rpu, |c| rpu(c, total - 8))
+    c.scope(Emdf::F.rpu, |c| {
+        // Look ahead only to choose the framing. The prefix resets the
+        // zero run, so the first logical octet is contiguous in the EBSP.
+        // An unknown type has no VDR trailer or padding convention.
+        let body = &ebsp[1..];
+        if !body.is_empty() && rpu_type(&mut MsbBitReader::new(body))? != VDR_TYPE {
+            return Ok(Rpu::Other {
+                rpu_type: rpu_type(c)?,
+                payload_bits: c.rbsp_remainder(Emdf::F.other_rpu_data)?,
+            });
+        }
+        // A terminator resets the zero run. Trailing *logical* zeros
+        // may include escapes, even a final 00 00 03 with no next octet.
+        let content = body
+            .iter()
+            .rposition(|&byte| byte == TERMINATOR)
+            .map(|i| i + 1)
+            .filter(|&i| !OwnedRbspBitReader::new(&body[i..]).has_rbsp_stop_bit())
+            .unwrap_or(body.len());
+        let bits = OwnedRbspBitReader::new(&body[..content]).remaining_rbsp_bits()?;
+        let parsed = rpu(c, bits)?;
+        if content < body.len() {
+            c.rbsp_remainder(Emdf::F.trailing_zero_bytes)?;
+        }
+        Ok(parsed)
+    })
 }
 
 /// EBSP after the HEVC NAL unit header, including the RPU prefix.
-pub fn decode_nalu(ebsp: &[u8]) -> WireCodecResult<RpuHeader> {
+pub fn decode_nalu(ebsp: &[u8]) -> WireCodecResult<Rpu> {
     nalu(&mut OwnedRbspBitReader::new(ebsp), ebsp)
 }
 
-pub fn inspect_nalu(ebsp: &[u8]) -> InspectReport<RpuHeader, WireCodecError> {
+pub fn inspect_nalu(ebsp: &[u8]) -> InspectReport<Rpu, WireCodecError> {
     inspect_rbsp(Emdf::SCHEMA.root, ebsp, |c| nalu(c, ebsp))
 }
 
@@ -270,7 +337,7 @@ pub(super) fn emdf(c: &mut impl BitCursor) -> WireCodecResult<Emdf> {
     fixed(c, f.codecdatae, 1, 0)?;
     fixed(c, f.discard_unknown_payload, 1, 1)?;
     let bytes = variable(c, f.emdf_payload_size, 8, 6, 512)?;
-    let header = c.scope(f.rpu, |c| rpu(c, bytes * 8))?;
+    let header = c.scope(f.rpu, |c| rpu(c, bytes * u8::BITS))?;
     fixed(c, f.next_payload_id, 5, 0)?;
     fixed(c, f.protection_length_primary, 2, 1)?;
     fixed(c, f.protection_length_secondary, 2, 0)?;
