@@ -37,6 +37,7 @@ pub struct HttpServerContext {
     pub protocols_info: watch::Receiver<ServerProtocolsInfo>,
     pub moq_cert_hashes_getter: Option<DynamicCertHashesGetter>,
     pub relays: Option<Arc<dyn RelayManagement>>,
+    pub node: Option<crate::node::NodeEndpoint>,
     pub playback: Playback,
     pub stream_center: StreamCenterHandle,
     pub signaling: Option<webrtc_signaling::WebRtcSignaling>,
@@ -49,7 +50,10 @@ pub struct HttpServerContext {
     pub httpflv_chunk_size: std::num::NonZeroU32,
 }
 
-/// Per-listener limits are shared by all clones of the router. Requests
+/// Idle node agents must not consume media or management query slots.
+pub(crate) const NODE_WATCH_LIMIT: usize = 8;
+
+/// Limits are shared by all routers using this capacity. Requests
 /// that stream live data hold the lease until EOF, failure or early drop.
 #[derive(Clone)]
 pub struct Capacity {
@@ -58,6 +62,7 @@ pub struct Capacity {
     ws_control: Arc<Semaphore>,
     delete: Arc<Semaphore>,
     streams: Arc<Semaphore>,
+    node_watches: Arc<Semaphore>,
     ingest: Arc<Semaphore>,
     queries: Arc<Semaphore>,
     profile: Arc<Semaphore>,
@@ -67,6 +72,7 @@ impl Capacity {
         Self {
             opens: Arc::new(Semaphore::new(opens)),
             streams: Arc::new(Semaphore::new(streams)),
+            node_watches: Arc::new(Semaphore::new(NODE_WATCH_LIMIT)),
             ingest: Arc::new(Semaphore::new(64)),
             control: Arc::new(Semaphore::new(32)),
             ws_control: Arc::new(Semaphore::new(64)),
@@ -149,17 +155,20 @@ async fn limit_request(
         .get::<MatchedPath>()
         .map_or("", |p| p.as_str());
     let media = Protocol::from_route(route);
-    let sse = route == "/rest/v1/events/stream";
+    let sse = matches!(route, "/rest/v1/events/stream" | routes::NODE_WATCH_PATH);
     let is_vod = route == "/vod/v1/{app}/{stream}/{file}";
     let streaming = sse
         || (is_vod && req.method() == Method::GET)
         || matches!(media, Some(Protocol::Flv | Protocol::Fmp4 | Protocol::Dash));
     // Axum GET handlers otherwise run the full subscription/profile for HEAD.
-    if req.method() == Method::HEAD && (media.is_some() || sse || route == "/debug/pprof/profile") {
+    if req.method() == Method::HEAD
+        && (media.is_some() || sse || matches!(route, "/debug/pprof/profile" | routes::NODE_PATH))
+    {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
     let lane = match (req.method(), route) {
         (&Method::GET, "/debug/pprof/profile") => capacity.profile,
+        (&Method::GET, routes::NODE_WATCH_PATH) => capacity.node_watches,
         (&Method::GET, "/webrtc/v1/resource/{session_id}/ws") => capacity.ws_control,
         (&Method::DELETE, "/webrtc/v1/resource/{session_id}/layer") => capacity.control,
         (&Method::DELETE, "/webrtc/v1/resource/{session_id}" | "/rest/v1/relays/{id}")
@@ -333,6 +342,7 @@ impl HttpServer {
                 protocols_info: watch::channel(protocols_info).1,
                 moq_cert_hashes_getter: None,
                 relays: None,
+                node: None,
                 playback: Default::default(),
                 stream_center,
                 signaling,
@@ -452,6 +462,11 @@ impl HttpServer {
         self
     }
 
+    pub fn with_node(mut self, node: crate::node::NodeEndpoint) -> Self {
+        self.context.node = Some(node);
+        self
+    }
+
     pub fn build_router(context: HttpServerContext) -> axum::Router {
         Self::build_router_with_capacity(context, Self::default_capacity())
     }
@@ -469,6 +484,8 @@ impl HttpServer {
     ) -> axum::Router {
         let router = axum::Router::new()
             .route("/rest/v1/hello", get(routes::hello::hello))
+            .route(routes::NODE_PATH, get(routes::node::snapshot))
+            .route(routes::NODE_WATCH_PATH, get(routes::node::watch))
             .route("/metrics", get(routes::observability::serve_prometheus))
             .route(
                 "/rest/v1/server-info",
@@ -1004,6 +1021,8 @@ mod tests {
             ("GET", "/rest/v1/events", 403),
             ("GET", "/rest/v1/relays", 403),
             ("GET", "/rest/v1/events/stream", 403),
+            ("GET", "/rest/v1/node", 403),
+            ("GET", "/rest/v1/node/watch", 403),
             ("GET", "/metrics", 403),
             ("GET", "/debug/pprof/profile", 403),
         ] {
@@ -1383,6 +1402,7 @@ mod tests {
             protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
             moq_cert_hashes_getter: None,
             relays: None,
+            node: None,
             playback: Default::default(),
             stream_center: handle.clone(),
             signaling: None,
@@ -1723,6 +1743,7 @@ mod tests {
             ws_control: Arc::new(Semaphore::new(1)),
             delete: Arc::new(Semaphore::new(1)),
             streams: Arc::new(Semaphore::new(1)),
+            node_watches: Arc::new(Semaphore::new(1)),
             ingest: Arc::new(Semaphore::new(1)),
             queries: Arc::new(Semaphore::new(1)),
             profile: Arc::new(Semaphore::new(1)),

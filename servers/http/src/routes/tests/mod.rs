@@ -114,6 +114,7 @@ fn playback_router(
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        node: None,
         playback,
         stream_center: handle.clone(),
         signaling: None,
@@ -136,6 +137,7 @@ pub(super) fn router(
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        node: None,
         playback: Default::default(),
         stream_center: center.handle(),
         signaling: Some(bus),
@@ -438,6 +440,7 @@ async fn unavailable_optional_ice_authorization_omits_secrets_and_keeps_the_offe
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        node: None,
         playback: Default::default(),
         stream_center: StreamCenter::new().handle(),
         signaling: Some(bus),
@@ -1155,6 +1158,8 @@ async fn management_errors_and_stream_preflight_share_cors_and_head_has_no_side_
             "/rest/v1/server-info",
             StatusCode::UNAUTHORIZED,
         ),
+        (Method::GET, "/rest/v1/node", StatusCode::UNAUTHORIZED),
+        (Method::GET, "/rest/v1/node/watch", StatusCode::UNAUTHORIZED),
         (
             Method::OPTIONS,
             "/rest/v1/events/stream",
@@ -1163,6 +1168,22 @@ async fn management_errors_and_stream_preflight_share_cors_and_head_has_no_side_
         (
             Method::HEAD,
             "/rest/v1/events/stream",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (Method::OPTIONS, "/rest/v1/node", StatusCode::NO_CONTENT),
+        (
+            Method::OPTIONS,
+            "/rest/v1/node/watch",
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            Method::HEAD,
+            "/rest/v1/node",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::HEAD,
+            "/rest/v1/node/watch",
             StatusCode::METHOD_NOT_ALLOWED,
         ),
         (
@@ -1189,6 +1210,151 @@ async fn management_errors_and_stream_preflight_share_cors_and_head_has_no_side_
             "WWW-Authenticate"
         );
     }
+}
+
+#[tokio::test]
+async fn node_routes_require_distinct_permissions_before_disclosing_availability() {
+    use server_utils::auth::ManagementAction::{self, LiveEvents, ReadNode, WatchNode};
+
+    #[derive(Debug)]
+    struct OnePermission(ManagementAction);
+    impl AccessPolicy for OnePermission {
+        fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            Ok(match input.action {
+                Action::Management(action) if *action == self.0 => {
+                    Decision::Allow(Approval::default())
+                }
+                _ => Decision::Deny,
+            })
+        }
+    }
+
+    // An absent reader returns 404 only after admission for this exact action.
+    let center = StreamCenter::new();
+    for (permission, snapshot, watch) in [
+        (LiveEvents, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+        (ReadNode, StatusCode::NOT_FOUND, StatusCode::FORBIDDEN),
+        (WatchNode, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND),
+    ] {
+        let service = AdmissionService::new(
+            Arc::new(Policy::default()),
+            Arc::new(OnePermission(permission)),
+        );
+        let app = router(service, channel().0, &center);
+        for (path, expected) in [("/rest/v1/node", snapshot), ("/rest/v1/node/watch", watch)] {
+            let mut req = request(Method::GET, path, Body::empty());
+            req.headers_mut()
+                .insert(header::AUTHORIZATION, "Bearer approved".parse().unwrap());
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                expected,
+                "{path}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_watch_capacity_is_isolated_and_returns_on_drop_shutdown_and_expiry() {
+    use crate::{
+        node::{NodeEvents, NodeReader},
+        server::{Capacity, NODE_WATCH_LIMIT},
+    };
+    use http_body_util::BodyExt;
+    use media_events::{ServerInfo, ServerState, Versioned};
+    use stream_center::stream_center::StreamCenterReader;
+    use tokio_util::sync::CancellationToken;
+
+    struct Reader(StreamCenterReader);
+    impl NodeReader for Reader {
+        fn server(&self) -> Option<ServerInfo> {
+            Some(ServerInfo {
+                instance_id: uuid::Uuid::from_u128(1),
+                started_at: std::time::UNIX_EPOCH,
+                state: Versioned {
+                    revision: Default::default(),
+                    value: ServerState::Ready,
+                },
+                listeners: Arc::default(),
+            })
+        }
+
+        fn streams(&self) -> &StreamCenterReader {
+            &self.0
+        }
+    }
+
+    let mut reporter = media_event_dispatch::Reporter::default();
+    let events = NodeEvents::register(&mut reporter);
+    let mut center = StreamCenter::new().with_media_events(reporter);
+    let auth = AdmissionService::new(Arc::new(ShortGrant), Arc::new(ShortGrant));
+    let server = HttpServer::try_new(
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        center.handle(),
+        None,
+        auth,
+    )
+    .unwrap()
+    .with_node(events.endpoint(Reader(center.handle().reader())));
+    let capacity = Capacity::new(1, 1);
+    let app = HttpServer::build_router_with_capacity(server.context().clone(), capacity.clone());
+    let shutdown = CancellationToken::new();
+    let get = |path, cancel: CancellationToken| {
+        let mut req = request(Method::GET, path, Body::empty());
+        req.extensions_mut().insert(cancel);
+        app.clone().oneshot(req)
+    };
+    let watch = |cancel| get("/rest/v1/node/watch", cancel);
+    let check = async {
+        for path in [
+            "/rest/v1/node?stream=private",
+            "/rest/v1/node/watch?cursor=1",
+        ] {
+            assert_eq!(
+                get(path, CancellationToken::new()).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let mut held = Vec::new();
+        for _ in 0..NODE_WATCH_LIMIT {
+            let res = watch(CancellationToken::new()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            held.push(res.into_body());
+        }
+        assert_eq!(capacity.available_streams(), 1);
+        assert_eq!(
+            watch(CancellationToken::new()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            get("/rest/v1/node", CancellationToken::new())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        drop(held.pop().unwrap());
+        let stop = CancellationToken::new();
+        let response = watch(stop.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stopped = response.into_body();
+        stop.cancel();
+        assert!(stopped.frame().await.is_none());
+        let response = watch(CancellationToken::new()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut expiring = response.into_body();
+        assert!(matches!(expiring.frame().await, Some(Ok(_))));
+        tokio::time::advance(std::time::Duration::from_millis(50)).await;
+        assert!(expiring.frame().await.is_none());
+        assert_eq!(
+            watch(CancellationToken::new()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        shutdown.cancel();
+    };
+    let ((), result) = tokio::join!(check, center.run_until(shutdown.cancelled()));
+    result.unwrap();
 }
 
 #[tokio::test]
@@ -1337,6 +1503,7 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
         protocols_info,
         moq_cert_hashes_getter: Some(Arc::new(|| vec!["ab".repeat(32)])),
         relays: None,
+        node: None,
         playback: Default::default(),
         stream_center: StreamCenter::new().handle(),
         signaling: None,

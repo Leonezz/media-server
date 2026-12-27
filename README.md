@@ -31,6 +31,8 @@ Start [YAMS Server](https://yams.zhuwenq.cc/en/#server) with the [loopback-only 
 ./yam_server -c config/config.example.ini
 ```
 
+A local agent can [read node state](docs/reference.md#节点状态与实时同步) at `GET /rest/v1/node` or follow publications, subscriptions and relay jobs over SSE at `GET /rest/v1/node/watch`.
+
 <a id="yams-studio"></a>
 
 #### Monitor the server with Studio (optional)

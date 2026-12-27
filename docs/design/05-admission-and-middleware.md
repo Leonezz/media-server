@@ -78,7 +78,7 @@ struct AuthorizedRequest<T> {
 
 - `Principal` 的稳定身份由签发者和主体 ID 组成，另带已验证声明和有效期。`Internal` 仅由可信组装代码产生。匿名是明确的主体类别，不能用于判断两个请求是否属于同一个人。
 - `MediaAction` 含 Publish、Describe、Play。流、请求轨道、方向、回放范围和选层限制在需要时参与决策。MoQ 还需携带原生请求种类、命名空间、轨道与范围。禁止把一个流的允许结果推广到所有轨道和历史。
-- `WebRtcAction` 区分按流发现 ICE 服务，以及针对特定资源的 UpdateSession、RestartIce、SelectLayer、ResetLayer、DeleteSession。`ManagementAction` 区分服务信息、概览、列举与读取流或会话、历史与实时事件、抓取指标和启动 CPU Profile。
+- `WebRtcAction` 区分按流发现 ICE 服务，以及针对特定资源的 UpdateSession、RestartIce、SelectLayer、ResetLayer、DeleteSession。`ManagementAction` 区分服务信息、概览、列举与读取流或会话、历史与实时事件、抓取指标和启动 CPU Profile。读取[节点快照与实时状态](12-stream-relay-and-clustering.md#65-节点状态与-agent) 分别使用 `ReadNode` 与 `WatchNode`，要求已认证或内部主体和整节点授权。单流权限或观测事件订阅权不能替代这两项授权。
 - 从载荷生成鉴权目标。成功时移动同一个载荷，禁止外部拼装 `Grant`、替换目标或扩大选项。凭据临时借给认证器。策略只能批准已登记的公开业务属性，不能把任意声明复制进中心或日志。
 - 授权有效期取认证、策略和父级授权允许的最早期限。外部绝对时间经校验转换为本地单调期限。长期对象保留完成工作所需的主体标识、范围和期限。中心只取资源键、端点、获准选项与必要属性。
 

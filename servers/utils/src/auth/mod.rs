@@ -141,6 +141,10 @@ pub struct ResourceIntent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagementAction {
     ServerInfo,
+    /// Read the entire node snapshot, including all publication identities.
+    ReadNode,
+    /// Follow node-wide state changes independently of the observability feed.
+    WatchNode,
     MoqEndpoint,
     Overview,
     SystemCpu,

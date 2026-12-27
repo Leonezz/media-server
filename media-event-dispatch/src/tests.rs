@@ -199,3 +199,37 @@ fn no_routes_or_readers_still_commit_latest_state() {
         }
     );
 }
+
+#[tokio::test]
+async fn live_inbox_is_lazy_and_preserves_other_consumers_and_reporter_clones() {
+    let mut dispatch = Dispatch::new();
+    let (tx, mut inbox) = mpsc::channel(2);
+    let loss = dispatch.register([EventKind::Server], tx);
+    let original = dispatch.into_reporter();
+    let mut reporter = original.clone();
+    let feed = broadcast::Sender::new(1);
+    reporter.attach_live(feed.clone());
+    let unused = || panic!("allocated with no live readers");
+    reporter.send(EventKind::Relay, unused);
+    let mut slow = feed.subscribe();
+    let mut revision = StateRevision::default();
+    original.commit(&mut revision).server(ServerState::Ready);
+    assert!(slow.is_empty());
+    assert_eq!(inbox.try_recv().unwrap().kind(), EventKind::Server);
+
+    reporter.commit(&mut revision).closing(&key());
+    let mut fast = feed.subscribe();
+    assert!(fast.is_empty());
+    reporter.commit(&mut revision).server(ServerState::Draining);
+    assert!(Arc::ptr_eq(
+        &fast.recv().await.unwrap(),
+        &inbox.recv().await.unwrap()
+    ));
+    assert_eq!(
+        slow.recv().await.unwrap_err(),
+        broadcast::error::RecvError::Lagged(1)
+    );
+    assert_eq!(loss.pending(), 0);
+    drop((fast, slow));
+    reporter.send(EventKind::Relay, unused);
+}

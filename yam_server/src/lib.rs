@@ -2,6 +2,7 @@ use std::{error::Error, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use http_server::{
     config::{MonitoringEndpointsInfo, MoqEndpointInfo, ProtocolEndpointInfo, ServerProtocolsInfo},
+    node::NodeEvents,
     server::HttpServer,
 };
 use media_event_dispatch::StateWriter;
@@ -227,6 +228,8 @@ impl Drop for Application {
 impl Application {
     async fn start(mut config: AppConfig, obs_hub: ObservabilityHub) -> AppResult<Self> {
         let started_at = std::time::SystemTime::now();
+        let node_events = (config.http_server.enable || config.https_server.enable)
+            .then(|| NodeEvents::register(&mut config.media_events));
         let mut stream_center = StreamCenter::with_observability(obs_hub.clone())
             .with_media_events(config.media_events.clone());
         let tx = stream_center.handle();
@@ -553,19 +556,21 @@ impl Application {
             RelayService::with_media_events(tx.clone(), config.relays, config.media_events)
         });
         let listeners = state::listeners(&info, gb28181.as_ref().map(|s| s.bound_sip_port()));
-        let reader = config.state_reader.map(|sender| {
-            (
-                sender,
-                ServerReader {
-                    streams: tx.reader(),
-                    relays: relay.as_ref().map(|service| service.handle().reader()),
-                    instance_id: uuid::Uuid::now_v7(),
-                    started_at,
-                    listeners: listeners.clone(),
-                    lifecycle: app.lifecycle.reader(),
-                },
-            )
-        });
+        let reader = ServerReader {
+            streams: tx.reader(),
+            relays: relay.as_ref().map(|service| service.handle().reader()),
+            instance_id: uuid::Uuid::now_v7(),
+            started_at,
+            listeners: listeners.clone(),
+            lifecycle: app.lifecycle.reader(),
+        };
+        if let Some(events) = node_events {
+            let node = events.endpoint(reader.clone());
+            http_server = http_server.map(|server| server.with_node(node.clone()));
+            https_server =
+                https_server.map(|(server, h3_resolver)| (server.with_node(node), h3_resolver));
+        }
+        let reader = config.state_reader.map(|sender| (sender, reader));
         let playback = relay.as_ref().map(relay_playback).unwrap_or_default();
         if let Some(service) = relay {
             let management = std::sync::Arc::new(relay::Management(service.handle()));
@@ -925,6 +930,8 @@ fn unexpected_exit(exit: Result<AppResult<&'static str>, tokio::task::JoinError>
 
 #[cfg(test)]
 mod tests {
+    mod node_http;
+
     use super::*;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -1540,10 +1547,17 @@ mod tests {
                         .await
                         .is_err()
                 );
+                let mut node = node_http::watch(port, vec![]).await;
+                let snapshot = node.expect("snapshot").await;
+                assert_eq!(snapshot["relays"]["items"], serde_json::json!([]));
+                node.expect("synced").await;
                 let created = call(port, "POST", "", new, None, 200).await;
                 assert_eq!(created["managed"], true);
                 assert_eq!(created["template"], "camera");
                 let original = created["revision"].as_str().unwrap();
+                let added = node.expect_relay(original, "pending").await;
+                assert_eq!(added["job"]["id"], "demo");
+                assert_eq!(added["job"]["admitted_at"], 1);
                 let (mut peer, _) = upstream.accept().await.unwrap();
                 let mut header = Vec::new();
                 while !header.ends_with(b"\r\n\r\n") {
@@ -1579,12 +1593,20 @@ mod tests {
                     peer.read_u8().await.unwrap_err().kind(),
                     std::io::ErrorKind::UnexpectedEof
                 );
+                node.expect_relay(original, "stopped").await;
                 let restarted = call(port, "POST", "/demo/start", "", Some(original), 200).await;
                 assert_eq!(restarted["template"], "camera");
                 let current = restarted["revision"].as_str().unwrap();
                 assert_ne!(original, current);
+                let replacement = node.expect_relay(current, "pending").await;
+                assert_eq!(replacement["job"]["admitted_at"], 2);
                 call(port, "DELETE", "/demo", "", Some(original), 412).await;
                 call(port, "DELETE", "/demo", "", Some(current), 204).await;
+                node.expect_relay(current, "stopped").await;
+                assert_eq!(
+                    node.expect("relay_removed").await,
+                    serde_json::json!({"id":"demo","revision":current,"catalog_revision":3})
+                );
                 call(port, "DELETE", "/demo", "", Some(current), 404).await;
                 assert_eq!(
                     call(port, "GET", "", "", None, 200).await,

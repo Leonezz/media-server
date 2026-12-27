@@ -669,6 +669,10 @@
           <p data-en="YAMS Server repackages encoded frames without transcoding. The output container, protocol and player must support the source codecs.">YAMS Server 重新封装已编码的音视频帧，不做转码。能否播放取决于目标协议、封装格式和播放器是否支持源编码。</p>
         </details>
         <details>
+          <summary><strong data-en="How can a local agent track live streams?">本机 Agent 怎样跟踪开播和下线？</strong><i></i></summary>
+          <p data-en="Read the current node state at GET /rest/v1/node. For live updates, GET /rest/v1/node/watch sends a snapshot followed by changes over SSE. The agent can reconnect to get a fresh snapshot.">通过 GET /rest/v1/node 读取节点当前状态。需要实时跟踪时，GET /rest/v1/node/watch 会通过 SSE 先发送快照，再推送变化。断线重连后会收到新快照。</p>
+        </details>
+        <details>
           <summary><strong data-en="Can I host the server console myself?">可以自己部署服务端控制台吗？</strong><i></i></summary>
           <p><span data-en="Yes. The yams-pages archive includes both language versions of this site and the Studio console for YAMS Server. Serve the extracted files together, then add your exact site origin to local_browser_origins in the server configuration.">可以。yams-pages 压缩包包含中英文官网和服务端的 Studio 控制台。将解压后的文件一起部署到静态站点，再把站点来源加入服务端配置 local_browser_origins。</span>
             <a href="https://github.com/Leonezz/media-server/releases">GitHub Releases ↗</a></p>
