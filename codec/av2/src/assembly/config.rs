@@ -32,9 +32,12 @@ impl Av2FrameConfig {
     pub fn multi_frame_offset(&self) -> Option<usize> {
         self.multi_frame.as_ref().map(|p| p.offset)
     }
+    /// Compare OBU headers and payloads. The Annex B length is framing and
+    /// can have multiple equivalent LEB128 encodings (§4.11.6).
     pub fn same_decoder_config(&self, other: &Self) -> bool {
         fn same(a: &Parameter, b: &Parameter) -> bool {
-            Arc::ptr_eq(a, b) || a.obu == b.obu
+            Arc::ptr_eq(a, b)
+                || (a.obu.header() == b.obu.header() && a.obu.payload() == b.obu.payload())
         }
         same(&self.sequence, &other.sequence)
             && match (&self.multi_frame, &other.multi_frame) {
@@ -108,6 +111,20 @@ pub(super) struct Layer {
 }
 
 impl Parameters {
+    pub(super) fn offsets(&self) -> impl Iterator<Item = usize> + '_ {
+        self.external
+            .values()
+            .chain(self.layers.values())
+            .flat_map(|layer| {
+                layer
+                    .sequences
+                    .values()
+                    .chain(layer.multi.values())
+                    .chain(layer.active.iter())
+                    .map(|header| header.offset)
+            })
+    }
+
     pub(super) fn from_external(records: &[Av2LocatedObu]) -> Av2CodecResult<Self> {
         use crate::obu::Av2ObuType;
         let mut result = Self::default();

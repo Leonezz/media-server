@@ -3,7 +3,9 @@
 
 use wire_codec::{BitCursor, ByteCursor, FieldSpec, StructSchema, WireInspectWith, WireSchema};
 
-use super::{Av2FrameHeaderPrefix, Av2FrameParameters, Av2IntraHeader, Av2MultiFrameHeader};
+use super::{
+    Av2FrameHeaderPrefix, Av2FrameParameters, Av2IntraHeader, Av2KeyFrameTail, Av2MultiFrameHeader,
+};
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     obu::{Av2Obu, Av2ObuType},
@@ -81,6 +83,12 @@ pub struct Av2FrameInfo {
     pub parameters: Option<Av2FrameParameters>,
     /// Intra-only and key frame tools, including any resolved tile/quantizer fields.
     pub intra: Option<Av2IntraHeader>,
+    /// Additional parameters resolved for a single-tile CLK.
+    pub key_frame_tail: Option<Av2KeyFrameTail>,
+    /// Exact byte range of the aligned, entropy-coded tile in the OBU payload.
+    /// Locating this range does not decode the tile or verify its symbols.
+    #[wire(syntax = "5.20.1", semantics = "6.19.1")]
+    pub tile_group_payload: Option<std::ops::Range<usize>>,
     /// Film-grain model selected by an SEF instruction.
     #[wire(syntax = "5.18.10.1", semantics = "6.17.10.1")]
     pub fgm_id: Option<u8>,
@@ -182,12 +190,14 @@ impl Av2FrameInfo {
             order_hint: None,
             parameters: None,
             intra: None,
+            key_frame_tail: None,
+            tile_group_payload: None,
             fgm_id: None,
             grain_seed: None,
         };
         if single {
             info.frame_size_override_flag = Some(false);
-            info.read_intra(b, seq, mfh)?;
+            info.read_intra(b, kind, seq, mfh)?;
             return Ok(info);
         }
         if kind.is_sef() {
@@ -252,7 +262,7 @@ impl Av2FrameInfo {
             Av2FrameParameters::parse(b, kind, seq, &info, slots)
         })?);
         if key || info.frame_is_inter == Some(false) {
-            info.read_intra(b, seq, mfh)?;
+            info.read_intra(b, kind, seq, mfh)?;
         }
         Ok(info)
     }
@@ -260,13 +270,28 @@ impl Av2FrameInfo {
     fn read_intra<B: BitCursor>(
         &mut self,
         b: &mut B,
+        kind: Av2ObuType,
         seq: &Av2SequenceHeader,
         mfh: Option<&Av2MultiFrameHeader>,
     ) -> Av2CodecResult<()> {
         let grid = self
             .coded_size(seq, mfh)
             .and_then(|(w, h)| seq.inherited_tile_grid(w, h, true));
-        self.intra = Some(b.scope(Self::F.intra, |b| Av2IntraHeader::parse(b, seq, grid))?);
+        let intra = b.scope(Self::F.intra, |b| Av2IntraHeader::parse(b, seq, grid))?;
+        self.intra = Some(intra);
+        let modes = &seq.sequence_transform_quant_entropy_config;
+        if kind == Av2ObuType::ClosedLoopKey
+            && grid.is_some_and(|g| g.tile_count() == 1)
+            && !seq.film_grain_params_present
+            && !modes.y_dc_delta_q_enabled
+            && !modes.uv_dc_delta_q_enabled
+            && !modes.uv_ac_delta_q_enabled
+            && let Some(base) = intra.base_q_idx
+        {
+            self.key_frame_tail = Some(b.scope(Self::F.key_frame_tail, |b| {
+                Av2KeyFrameTail::parse(b, seq, mfh, base)
+            })?);
+        }
         Ok(())
     }
 
@@ -347,7 +372,33 @@ impl WireInspectWith<Av2FrameContext<'_>> for Av2FrameInfo {
                 Ok(info)
             })
         } else {
-            Av2Obu::bounded_prefix(c, scope, |b| Self::parse(b, kind, seq, mfh))
+            let total = c.remaining();
+            let (mut info, partial_one) =
+                Av2Obu::read_prefix(c, scope, |b| Self::parse(b, kind, seq, mfh))?;
+            if info
+                .key_frame_tail
+                .is_some_and(|tail| tail.reduced_tx_set.is_some())
+            {
+                let start = total - c.remaining();
+                let field = Self::F.tile_group_payload;
+                let bytes = c.bytes(field, c.remaining().max(1))?;
+                // §8.2.4 consumes the stop bit inside the last tile. A stop
+                // bit with only padding cannot supply even one coded bit.
+                if !bytes
+                    .iter()
+                    .rposition(|&byte| byte != 0)
+                    .is_some_and(|i| i > 0 || bytes[i] != 0x80)
+                {
+                    return Err(c.field_error(
+                        field,
+                        Av2CodecError::invalid("tile_group_payload", bytes.len() as u64),
+                    ));
+                }
+                info.tile_group_payload = Some(start..total);
+            } else if c.has_remaining() {
+                Av2Obu::opaque_remainder(c, partial_one)?;
+            }
+            Ok(info)
         }
     }
 }

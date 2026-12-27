@@ -8,6 +8,7 @@ use crate::{
     errors::Av2CodecResult,
     frame::{Av2Continuation, Av2FrameContext, Av2FrameInfo},
     obu::{Av2ObuHeader, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
+    seq::MAX_SEQ_NUM,
 };
 use wire_codec::{ByteReader, WireInspectWith};
 
@@ -99,8 +100,19 @@ impl Prefix {
     }
 }
 
+// §7.3.6 only constrains repetitions of the activated ID. Keep the first
+// conflicting source location until the direct or MFH reference is resolved.
+#[derive(Default, Clone, Copy)]
+enum Definition<'a> {
+    #[default]
+    Absent,
+    Seen(&'a [u8]),
+    Conflict(usize),
+}
+
 #[derive(Default)]
-struct Unit {
+struct Unit<'a> {
+    definitions: [Definition<'a>; MAX_SEQ_NUM as usize],
     frames: Vec<Av2CodedFrame>,
     xlayer: Option<u8>,
     phase: HeaderOrder,
@@ -110,7 +122,7 @@ struct Unit {
     suffix: bool,
 }
 
-impl Unit {
+impl<'a> Unit<'a> {
     fn close_layer(&self) -> Result<(), Problem> {
         if self.prefix.layer.is_some() {
             return Err(Problem::ObuOrder);
@@ -134,6 +146,7 @@ impl Unit {
             None => {}
         }
         self.xlayer = Some(x);
+        self.definitions.fill(Definition::Absent);
         self.phase = HeaderOrder::Start;
         self.first_kind = None;
         self.output_hint = None;
@@ -230,6 +243,11 @@ impl Unit {
             }
         }
         let config = parameters.layer(h.xlayer_id()).activate(record)?;
+        if let Definition::Conflict(offset) =
+            self.definitions[usize::from(config.syntax().prefix.seq_header_id)]
+        {
+            return Err(Problem::SequenceChange.at(offset));
+        }
         let info = read_info(record, &config)?;
         // §7.3.6 requires the same OrderHint across embedded output layers.
         // A differing known low part disproves equality. Matching low parts
@@ -273,7 +291,7 @@ impl Unit {
     fn accept(
         &mut self,
         index: usize,
-        record: &Av2LocatedObu,
+        record: &'a Av2LocatedObu,
         parameters: &mut Parameters,
     ) -> Av2CodecResult<()> {
         let h = record.obu.header();
@@ -306,7 +324,23 @@ impl Unit {
         };
         self.advance(order).map_err(err)?;
         match order {
-            HeaderOrder::Sequence => return parameters.layer(x).store_sequence(record),
+            HeaderOrder::Sequence => {
+                let id = record
+                    .obu
+                    .sequence_header()
+                    .expect("sequence OBU")
+                    .seq_header_id;
+                let definition = &mut self.definitions[usize::from(id)];
+                let payload = record.obu.payload().as_ref();
+                match definition {
+                    Definition::Absent => *definition = Definition::Seen(payload),
+                    Definition::Seen(old) if *old != payload => {
+                        *definition = Definition::Conflict(record.offset)
+                    }
+                    _ => {}
+                }
+                return parameters.layer(x).store_sequence(record);
+            }
             HeaderOrder::Frames => {}
             _ => return Ok(()),
         }
@@ -351,23 +385,23 @@ fn classify(obus: &[Av2LocatedObu], frames: &[Av2CodedFrame]) -> Av2RandomAccess
     if first.header.xlayer_id() != 0
         || first.config.syntax().prefix.max_mlayer_id != 0
         || first.config.syntax().film_grain_params_present
-        || first.info.intra.is_none_or(|h| h.base_q_idx.is_none())
-        || frames.iter().any(|f| {
-            f.header.obu_type.is_tile_group()
-                && f.tile_grid.is_none_or(|grid| grid.tile_count() != 1)
-        })
-        || frames
-            .iter()
-            .any(|f| f.header.xlayer_id() != 0 || f.output() == Av2Output::ShowExisting)
+        || frames.len() != 1
+        || first.info.tile_group_payload.is_none()
+        || first.tile_grid.is_none_or(|grid| grid.tile_count() != 1)
         || obus.iter().any(|o| {
-            matches!(
-                o.obu.header().obu_type,
-                Kind::Msdo
-                    | Kind::LayerConfigurationRecord
-                    | Kind::AtlasSegment
-                    | Kind::FilmGrain
-                    | Kind::QuantizationMatrix
-            )
+            // A cancellation has no type-specific payload. For other units
+            // this layer has checked the envelope, not the nested semantics.
+            o.obu
+                .metadata()
+                .is_some_and(|m| m.units.iter().any(|u| u.payload.is_some()))
+                || matches!(
+                    o.obu.header().obu_type,
+                    Kind::Msdo
+                        | Kind::LayerConfigurationRecord
+                        | Kind::AtlasSegment
+                        | Kind::FilmGrain
+                        | Kind::QuantizationMatrix
+                )
         })
     {
         return Av2RandomAccess::RequiresContext;
@@ -411,10 +445,11 @@ pub(super) fn assemble(
             return Err(Problem::TileRange.at(obus[*index].offset));
         }
     }
-    let random_access = classify(&obus, &unit.frames);
+    let frames = unit.frames;
+    let random_access = classify(&obus, &frames);
     Ok(Av2TemporalUnit {
         obus,
-        frames: unit.frames,
+        frames,
         encoded_len,
         random_access,
     })

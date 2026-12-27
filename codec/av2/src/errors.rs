@@ -15,6 +15,8 @@ pub enum Av2CodecError {
     InvalidField { field: &'static str, value: u64 },
     #[error("AV2 stream exceeds the limit of {max} OBUs")]
     ObuLimit { max: u32 },
+    #[error("AV2 stream exceeds the limit of {max} metadata units")]
+    MetadataLimit { max: usize },
     #[error("AV2 assembly at byte {offset}: {problem}")]
     Assembly {
         offset: usize,
@@ -63,6 +65,7 @@ impl Diagnostic for Av2CodecError {
             Self::InvalidObuSize(bytes) => reason!("av2.obu_size", bytes),
             Self::InvalidField { field, value } => reason!("av2.invalid_field", field, value),
             Self::ObuLimit { max } => reason!("av2.obu_limit", max),
+            Self::MetadataLimit { max } => reason!("av2.metadata_limit", max),
             Self::Assembly { offset, problem } => {
                 use crate::assembly::Av2AssemblyError as Problem;
                 match problem {

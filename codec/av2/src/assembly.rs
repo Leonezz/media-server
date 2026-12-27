@@ -13,6 +13,7 @@ pub use crate::frame::Av2Output;
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     frame::{Av2Continuation, Av2FrameInfo},
+    metadata::MetadataBudget,
     obu::{Av2Obu, Av2ObuHeader, Av2ObuStream, Av2ObuType},
     seq::Av2TileGrid,
 };
@@ -228,6 +229,7 @@ impl Av2TemporalUnit {
 pub struct Av2TemporalAssembler {
     pending: Vec<Av2LocatedObu>,
     encoded_len: usize,
+    metadata: MetadataBudget,
     parameters: config::Parameters,
 }
 
@@ -240,6 +242,12 @@ impl Av2TemporalAssembler {
     /// Discard pending input, in-band history and all external configuration.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Origins still reachable by a subsequent frame, including parameters
+    /// restored on a new coded sequence. Offsets need not be unique.
+    pub fn parameter_offsets(&self) -> impl Iterator<Item = usize> + '_ {
+        self.parameters.offsets()
     }
 
     /// Replace externally supplied sequence and multi-frame headers (§7.3.8).
@@ -296,6 +304,7 @@ impl Av2TemporalAssembler {
         obu: &Av2Obu,
         count: usize,
         bytes: usize,
+        metadata: &mut MetadataBudget,
     ) -> Av2CodecResult<usize> {
         let len = obu.encoded_len();
         if offset.checked_add(len).is_none() {
@@ -311,6 +320,9 @@ impl Av2TemporalAssembler {
         {
             return Err(Av2AssemblyError::ParameterLimit.at(offset));
         }
+        metadata
+            .charge(obu)
+            .map_err(|_| Av2AssemblyError::UnitLimit.at(offset))?;
         Ok(len)
     }
 
@@ -323,11 +335,12 @@ impl Av2TemporalAssembler {
         }
         let mut records = Vec::with_capacity(obus.len());
         let mut bytes = 0;
+        let mut metadata = MetadataBudget::default();
         for obu in obus {
             if obu.header().obu_type == Av2ObuType::TemporalDelimiter {
                 return Err(Av2AssemblyError::UnexpectedDelimiter.at(offset));
             }
-            let len = Self::checked_size(offset, &obu, records.len(), bytes)?;
+            let len = Self::checked_size(offset, &obu, records.len(), bytes, &mut metadata)?;
             records.push(Av2LocatedObu { offset, obu });
             offset += len;
             bytes += len;
@@ -349,13 +362,20 @@ impl Av2TemporalAssembler {
         } else if !delim && self.pending.is_empty() {
             Err(Av2AssemblyError::MissingDelimiter.at(offset))
         } else if delim {
-            Self::checked_size(offset, &obu, 0, 0)
+            Self::checked_size(offset, &obu, 0, 0, &mut MetadataBudget::default())
         } else {
-            Self::checked_size(offset, &obu, self.pending.len(), self.encoded_len)
+            Self::checked_size(
+                offset,
+                &obu,
+                self.pending.len(),
+                self.encoded_len,
+                &mut self.metadata,
+            )
         };
         let len = bounds.inspect_err(|_| {
             self.pending.clear();
             self.encoded_len = 0;
+            self.metadata = MetadataBudget::default();
             self.parameters.discard_in_band();
         })?;
         let previous = if delim { self.finish() } else { Ok(None) };
@@ -370,6 +390,7 @@ impl Av2TemporalAssembler {
         if self.pending.is_empty() {
             return Ok(None);
         }
+        self.metadata = MetadataBudget::default();
         let result = unit::assemble(
             std::mem::take(&mut self.pending),
             std::mem::take(&mut self.encoded_len),

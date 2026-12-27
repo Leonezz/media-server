@@ -11,6 +11,7 @@ pub mod errors;
 pub mod frame;
 mod header;
 mod kind;
+pub mod metadata;
 pub mod msdo;
 pub mod obu;
 pub mod seq;

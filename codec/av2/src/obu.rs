@@ -13,6 +13,7 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     frame::{Av2FrameHeaderPrefix, Av2MultiFrameHeader},
+    metadata::{Av2Metadata, MetadataBudget},
     msdo::Av2Msdo,
     seq::{Av2SequenceHeader, Av2SequenceHeaderPrefix},
 };
@@ -22,7 +23,7 @@ pub use crate::{
 };
 
 /// AV2 §4.11.6 allows non-minimal representations up to eight bytes long.
-const MAX_LEB128_BYTES: usize = 8;
+pub(crate) const MAX_LEB128_BYTES: usize = 8;
 const FRAME_PROBE_BYTES: usize = 32;
 const BYTE_ALIGNED_STOP: u8 = 0x80;
 
@@ -140,8 +141,8 @@ enum PayloadInfo {
     Sequence(Box<Av2SequenceHeader>),
     /// Frame boundary and association with parameter headers.
     FrameHeaderPrefix(Av2FrameHeaderPrefix),
-    /// Metadata ordering bit, shared by both metadata forms.
-    Metadata(Av2MetadataPrefix),
+    /// Short or grouped metadata including each unit's header and extent.
+    Metadata(Av2Metadata),
     /// Reusable frame-level overrides.
     #[wire(rename = "multi_frame_header_obu")]
     MultiFrame(Av2MultiFrameHeader),
@@ -150,13 +151,6 @@ enum PayloadInfo {
     Msdo(Av2Msdo),
     #[wire(skip)]
     Other,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "metadata_prefix", spec = media_standards::AV2, syntax = "5.17.2", semantics = "6.16.2")]
-struct Av2MetadataPrefix {
-    /// True for suffix metadata. Both §§5.17.2 and 5.17.3 start with this bit.
-    metadata_is_suffix: bool,
 }
 
 impl fmt::Debug for Av2Obu {
@@ -184,7 +178,7 @@ impl Av2Obu {
     pub fn try_new(header: Av2ObuHeader, payload: Bytes) -> Av2CodecResult<Self> {
         header.validate()?;
         let length = LengthEncoding::canonical(header.encoded_len() + payload.len())?;
-        let syntax = Self::parse_payload(&mut ByteReader::new(payload.clone()), header.obu_type)?;
+        let syntax = Self::parse_payload(&mut ByteReader::new(payload.clone()), header)?;
         Ok(Self {
             length,
             header,
@@ -233,12 +227,20 @@ impl Av2Obu {
             None
         }
     }
-    /// Metadata ordering shared by short and grouped forms (§§5.17.2–3).
-    pub const fn metadata_is_suffix(&self) -> Option<bool> {
-        if let PayloadInfo::Metadata(prefix) = &self.syntax {
-            Some(prefix.metadata_is_suffix)
+    /// Metadata unit descriptors and ranges in the original payload (§§5.17.2–3).
+    pub const fn metadata(&self) -> Option<&Av2Metadata> {
+        if let PayloadInfo::Metadata(metadata) = &self.syntax {
+            Some(metadata)
         } else {
             None
+        }
+    }
+
+    /// Metadata ordering shared by short and grouped forms (§§5.17.2–3).
+    pub const fn metadata_is_suffix(&self) -> Option<bool> {
+        match self.metadata() {
+            Some(metadata) => Some(metadata.metadata_is_suffix),
+            None => None,
         }
     }
 
@@ -272,6 +274,7 @@ impl Av2Obu {
                             })
                 }
                 PayloadInfo::MultiFrame(mfh) => storage(&mfh.segments),
+                PayloadInfo::Metadata(metadata) => metadata.retained_heap_bytes(),
                 PayloadInfo::Msdo(msdo) => storage(&msdo.sub_streams),
                 _ => 0,
             }
@@ -301,7 +304,11 @@ impl Av2Obu {
         self.length.as_slice().len()
     }
 
-    fn parse_payload<C: ByteCursor>(c: &mut C, kind: Av2ObuType) -> Av2CodecResult<PayloadInfo> {
+    fn parse_payload<C: ByteCursor>(
+        c: &mut C,
+        header: Av2ObuHeader,
+    ) -> Av2CodecResult<PayloadInfo> {
+        let kind = header.obu_type;
         let f = Self::F;
         let syntax = PayloadInfo::F;
         match kind {
@@ -320,14 +327,9 @@ impl Av2Obu {
                 Av2FrameHeaderPrefix::parse(b, kind)
             })
             .map(PayloadInfo::FrameHeaderPrefix),
-            Av2ObuType::MetadataShort | Av2ObuType::MetadataGroup => {
-                Self::bounded_prefix(c, syntax.metadata, |b| {
-                    Ok(Av2MetadataPrefix {
-                        metadata_is_suffix: b.bit(Av2MetadataPrefix::F.metadata_is_suffix)?,
-                    })
-                })
-                .map(PayloadInfo::Metadata)
-            }
+            Av2ObuType::MetadataShort | Av2ObuType::MetadataGroup => c
+                .scope(syntax.metadata, |c| Av2Metadata::parse(c, header))
+                .map(PayloadInfo::Metadata),
             Av2ObuType::TemporalDelimiter => {
                 if c.has_remaining() {
                     c.msb_bits(f.payload, c.remaining(), Self::trailing_bits)?;
@@ -363,39 +365,49 @@ impl Av2Obu {
         scope: ScopeSpec,
         parse: impl for<'a> FnOnce(&mut C::MsbPrefix<'a>) -> Av2CodecResult<T>,
     ) -> Av2CodecResult<T> {
-        let f = Self::F;
-        let (prefix, has_one) =
-            c.msb_prefix::<FRAME_PROBE_BYTES, _, _, Av2CodecError, _>(scope, |b| {
-                let prefix = parse(b)?;
-                // When less than a byte remains, require the payload stop bit
-                // here. An exactly exhausted prefix must report EOF.
-                if !b.has_bits(u8::BITS as usize) {
-                    let width = (1..u8::BITS)
-                        .rfind(|&n| b.has_bits(n as usize))
-                        .unwrap_or(1);
-                    let has_one = b.try_map_bits(f.payload_remainder, width, |bits| {
-                        Self::require_stop_bit(bits != 0)
-                    })?;
-                    return Ok((prefix, has_one));
-                }
-                let mut has_one = false;
-                let mut bit = 0;
-                while !b.is_byte_aligned() {
-                    has_one |=
-                        b.scope_indexed(f.frame_fragment, bit, |b| b.bit(f.payload_remainder))?;
-                    bit += 1;
-                }
-                Ok((prefix, has_one))
-            })?;
+        let (prefix, has_one) = Self::read_prefix(c, scope, parse)?;
         if c.has_remaining() {
             Self::opaque_remainder(c, has_one)?;
         }
         Ok(prefix)
     }
 
+    pub(crate) fn read_prefix<C: ByteCursor, T>(
+        c: &mut C,
+        scope: ScopeSpec,
+        parse: impl for<'a> FnOnce(&mut C::MsbPrefix<'a>) -> Av2CodecResult<T>,
+    ) -> Av2CodecResult<(T, bool)> {
+        let f = Self::F;
+        c.msb_prefix::<FRAME_PROBE_BYTES, _, _, Av2CodecError, _>(scope, |b| {
+            let prefix = parse(b)?;
+            // When less than a byte remains, require the payload stop bit
+            // here. An exactly exhausted prefix must report EOF.
+            if !b.has_bits(u8::BITS as usize) {
+                let width = (1..u8::BITS)
+                    .rfind(|&n| b.has_bits(n as usize))
+                    .unwrap_or(1);
+                let has_one = b.try_map_bits(f.payload_remainder, width, |bits| {
+                    Self::require_stop_bit(bits != 0)
+                })?;
+                return Ok((prefix, has_one));
+            }
+            let mut has_one = false;
+            let mut bit = 0;
+            while !b.is_byte_aligned() {
+                has_one |=
+                    b.scope_indexed(f.frame_fragment, bit, |b| b.bit(f.payload_remainder))?;
+                bit += 1;
+            }
+            Ok((prefix, has_one))
+        })
+    }
+
     // §6.2.1 requires a stop bit somewhere in the unparsed payload, which may
     // start in the partial byte following a frame header prefix.
-    fn opaque_remainder<C: ByteCursor>(c: &mut C, partial_has_one: bool) -> Av2CodecResult<()> {
+    pub(crate) fn opaque_remainder<C: ByteCursor>(
+        c: &mut C,
+        partial_has_one: bool,
+    ) -> Av2CodecResult<()> {
         let field = Self::F.payload_remainder;
         let bytes = c.bytes(field, c.remaining().max(1))?;
         Self::require_stop_bit(partial_has_one || bytes.iter().rev().any(|&v| v != 0))
@@ -461,7 +473,7 @@ impl WireInspect for Av2Obu {
         let f = Self::F;
         let (raw, (header, syntax)) = c.sub_bytes_with_raw(f.open_bitstream_unit, size, |obu| {
             let header = obu.scope(f.header, Av2ObuHeader::decode_wire)?;
-            let info = Self::parse_payload(obu, header.obu_type)?;
+            let info = Self::parse_payload(obu, header)?;
             Ok::<_, Av2CodecError>((header, info))
         })?;
         let payload = raw.slice(header.encoded_len()..);
@@ -522,6 +534,9 @@ pub struct Av2ObuStream {
 impl Av2ObuStream {
     /// Upper bound on the number of retained records per materialized input.
     pub const MAX_OBUS: u32 = 16_384;
+    /// Local allocation limit for nested unit descriptors in a materialized
+    /// stream or temporal unit. A single metadata group may carry up to 16,383.
+    pub const MAX_METADATA_UNITS: usize = 16_384;
 }
 
 impl WireInspect for Av2ObuStream {
@@ -530,6 +545,7 @@ impl WireInspect for Av2ObuStream {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Av2CodecResult<Self> {
         let mut obus = Vec::new();
+        let mut metadata = MetadataBudget::default();
         let total = c.remaining();
         while c.has_remaining() {
             let index = obus.len() as u32;
@@ -540,7 +556,9 @@ impl WireInspect for Av2ObuStream {
                         max: Self::MAX_OBUS,
                     });
                 }
-                Av2Obu::decode_wire(record)
+                let obu = Av2Obu::decode_wire(record)?;
+                metadata.charge(&obu)?;
+                Ok(obu)
             });
             obus.push(result.ctx(Av2CodecError::StreamObu, |e| {
                 frame!("av2.decode_obu", index, offset).with_reason(e.diagnostic())
@@ -568,7 +586,9 @@ impl WireEncode for Av2ObuStream {
             });
         }
         writer.transaction(|w| {
+            let mut metadata = MetadataBudget::default();
             for obu in &self.obus {
+                metadata.charge(obu)?;
                 obu.encode(w)?;
             }
             Ok(())
