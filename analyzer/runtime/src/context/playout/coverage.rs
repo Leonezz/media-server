@@ -37,9 +37,9 @@ impl Claim {
         if self.kind == Kind::Placed && new.frame > selected {
             return false;
         }
-        // A leading trim can reverse two audible starts. Do not move
-        // an ordinary loss ahead of an already placed earlier owner.
-        !reversed || new.kind != Kind::Empty
+        // A leading trim can reverse audible starts. A reordered loss
+        // cannot both lose the overlap and erase its owner's prior tail.
+        !reversed || matches!(new.kind, Kind::Placed | Kind::Unavailable)
     }
 }
 

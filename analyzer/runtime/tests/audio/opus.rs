@@ -1057,6 +1057,77 @@ fn a_reordered_clock_cannot_skip_a_trimmed_short_or_damaged_packet() {
 }
 
 #[test]
+fn a_reordered_empty_frame_cannot_erase_an_earlier_owner_with_its_leading_trim() {
+    let tone = tone_packet();
+    let s = padded_webm(&[
+        (0, tone, 0),
+        (20, &[0xfd], 0),
+        (30, &[0xfc, 0x7e], -10_000_000),
+        (32, &[0xec], 0),
+        (37, &[0xec], -1_000_000),
+        (60, tone, 0),
+    ]);
+    for selected in [1, 3, 6] {
+        let mix = listen(&s, selected);
+        assert_eq!(mix.regions()[0].gap.samples, 960..1920);
+        assert!(mix.has_replacement(1776..1824));
+        assert_eq!(mix.synthesized_samples(1776..1824), 48);
+    }
+}
+
+#[test]
+fn a_measured_overlap_is_not_the_preceding_packets_clock_edge() {
+    let tone = tone_packet();
+    for damaged in [false, true] {
+        // The container preserves the independent 2.5 ms duration even
+        // when the decoder cannot read the short packet.
+        let mut s = padded_webm(&[
+            (0, tone, 0),
+            (20, &[0xf6, 2, 0xff, 0xfe], 0),
+            (32, &[0xe4, 0x7e], 0),
+            (33, tone, 0),
+            (60, tone, 0),
+        ]);
+        s.frames[3].is_corrupted = damaged;
+        for selected in [4, 5] {
+            let mix = listen(&s, selected);
+            assert!(!mix.has_replacement(1536..1584));
+            assert_eq!(mix.synthesized_samples(1536..1584), 0);
+            if damaged {
+                assert_eq!(mix.first_failure().unwrap().0, FrameId(3));
+            } else {
+                let r = mix
+                    .regions()
+                    .iter()
+                    .find(|r| r.frame == FrameId(3))
+                    .unwrap();
+                assert_eq!((r.gap.samples.clone(), r.first_sample), (1536..1584, 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_window_boundary_is_not_the_preceding_packets_clock_edge() {
+    let tone = tone_packet();
+    let s = enhanced(&[
+        (0, tone),
+        (970, tone),
+        (990, &[0xfc]),
+        (999, &[0xe4, 0x7e]),
+        (1000, tone),
+    ]);
+    let mix = listen(&s, 1);
+    let r = mix
+        .regions()
+        .iter()
+        .find(|r| r.frame == FrameId(4))
+        .unwrap();
+    assert_eq!((r.gap.samples.clone(), r.first_sample), (47952..48000, 0));
+    assert!(!mix.has_replacement(47952..48000));
+}
+
+#[test]
 fn measured_islands_do_not_erase_the_selected_gaps_tail() {
     let tone = tone_packet();
     for (selected, fillable) in [(&[0xfd, 0x7e, 0x7e][..], false), (&[0xfd][..], true)] {
