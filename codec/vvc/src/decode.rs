@@ -3,15 +3,23 @@
 //! must replay its producer, including intervening suppressed pictures.
 
 #[cfg(feature = "decode")]
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+};
 
 #[cfg(feature = "decode")]
-use oxideav_h266::stream::{DecodedPicture, StreamDecoder};
+use oxideav_h266::{
+    reconstruct::PictureBuffer,
+    stream::{DecodedPicture, StreamDecoder},
+};
 #[cfg(feature = "decode")]
 use wire_codec::WireEncode;
 
 #[cfg(feature = "decode")]
 mod hash;
+#[cfg(feature = "decode")]
+mod recovery;
 #[cfg(feature = "decode")]
 pub use hash::{HashCheck, HashError, HashMethod};
 
@@ -21,7 +29,10 @@ use crate::{
 };
 use crate::{
     VvcChromaFormat, VvcCodecError, VvcConfig,
-    output::{VvcOutputBatch, VvcReferenceSource},
+    output::{
+        VvcOutputBatch, VvcPictureOutput, VvcReferenceBinding, VvcReferenceSource,
+        VvcReferenceTarget,
+    },
 };
 
 // Keep the same per-image and retained-sample bounds as the HEVC path.
@@ -85,26 +96,85 @@ pub fn check_limits(config: &VvcConfig) -> Result<(), DecodeError> {
 }
 
 /// §8.3.4 can generate unavailable reference pictures without coded samples.
-/// The backend skips RASL at a cold CRA, but cannot supply neutral reference
-/// planes for active GDR prediction. Inactive list entries need no pixels.
+/// Active short-term GDR entries use neutral samples. The CTU backend
+/// cannot express long-term marking when deriving temporal candidates.
 pub fn check_references<T>(batch: &VvcOutputBatch<T>) -> Result<(), DecodeError> {
-    if !batch.skipped_rasl
-        && batch.references.iter().any(|slice| {
-            slice.lists.iter().flatten().any(|entry| {
-                entry.active && matches!(entry.source, VvcReferenceSource::Generated { .. })
-            })
-        })
+    if batch.skipped_rasl {
+        return Ok(());
+    }
+    for entry in batch
+        .references
+        .iter()
+        .flat_map(|s| s.lists.iter().flatten())
     {
-        return Err(DecodeError::Unsupported("generated reference samples"));
+        if !entry.active {
+            continue;
+        }
+        match entry.source {
+            VvcReferenceSource::Picture { .. } => {}
+            VvcReferenceSource::Generated { .. } if batch.output == VvcPictureOutput::Hidden => {
+                check_recovery_reference(entry)?;
+            }
+            VvcReferenceSource::Generated { .. } | VvcReferenceSource::Missing => {
+                return Err(DecodeError::MissingReference);
+            }
+        }
     }
     Ok(())
+}
+
+fn check_recovery_reference<T>(entry: &VvcReferenceBinding<T>) -> Result<(), DecodeError> {
+    match entry.target {
+        VvcReferenceTarget::ShortTerm(_) => {}
+        VvcReferenceTarget::LongTerm(_) | VvcReferenceTarget::LongTermLsb(_) => {
+            return Err(DecodeError::Unsupported(
+                "GDR long-term reference prediction",
+            ));
+        }
+        VvcReferenceTarget::InterLayer { .. } => {
+            return Err(DecodeError::Unsupported(
+                "GDR inter-layer reference prediction",
+            ));
+        }
+    }
+    if entry.scale.is_none_or(|s| s.constraints_active) {
+        return Err(DecodeError::Unsupported("GDR reference picture resampling"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "decode")]
+fn backend(error: impl std::error::Error + Send + Sync + 'static) -> DecodeError {
+    DecodeError::Backend(Box::new(error))
+}
+
+#[cfg(feature = "decode")]
+struct Reconstruction {
+    poc: i32,
+    bit_depth: u32,
+    chroma_format_idc: u8,
+    crop: (usize, usize, usize, usize),
+    frame: Arc<PictureBuffer>,
+}
+
+#[cfg(feature = "decode")]
+impl From<DecodedPicture> for Reconstruction {
+    fn from(pic: DecodedPicture) -> Self {
+        Self {
+            poc: pic.poc,
+            bit_depth: pic.bit_depth,
+            chroma_format_idc: pic.chroma_format_idc,
+            crop: pic.crop,
+            frame: Arc::new(pic.frame),
+        }
+    }
 }
 
 /// Owned reconstruction with the conformance crop applied by the row views.
 /// The backend's decoded picture buffer remains private to the decoder.
 #[cfg(feature = "decode")]
 pub struct Picture {
-    decoded: DecodedPicture,
+    decoded: Reconstruction,
     chroma: VvcChromaFormat,
     hashes: codec_h26x::VvcPictureHashes,
 }
@@ -112,7 +182,7 @@ pub struct Picture {
 #[cfg(feature = "decode")]
 impl Picture {
     fn checked<T>(
-        decoded: DecodedPicture,
+        decoded: Reconstruction,
         au: &VvcAccessUnit<T>,
         poc: i32,
     ) -> Result<Self, DecodeError> {
@@ -204,12 +274,18 @@ impl Picture {
     }
 }
 
+#[cfg(feature = "decode")]
+enum Backend {
+    Stream(Box<StreamDecoder>),
+    Recovery(recovery::Recovery),
+}
+
 /// One contiguous coded stream. Starting a different assembly branch drops
 /// the previous pixel references even if the two sequences have identical IDs.
 #[cfg(feature = "decode")]
 #[derive(Default)]
 pub struct Decoder {
-    active: Option<Box<StreamDecoder>>,
+    active: Option<Backend>,
     last: Option<VvcAssemblyPosition>,
     suffix: VvcSuffixHistory,
     order: VvcOutputOrder<()>,
@@ -251,12 +327,45 @@ impl Decoder {
         check_limits(config)?;
         let batch = self.order.observe(au, ())?;
         check_references(&batch)?;
-        let decoder = self.active.get_or_insert_with(|| {
+        if batch.reset {
+            // An inactive, generated entry can become active on a later
+            // recovering picture. Keep one pixel backend for the whole CLVS.
+            let generated = au.random_access() == crate::VvcRandomAccess::Gdr
+                && batch
+                    .references
+                    .iter()
+                    .flat_map(|s| s.lists.iter().flatten())
+                    .any(|e| matches!(e.source, VvcReferenceSource::Generated { .. }));
+            // A new StreamDecoder would not have seen a preceding suffix
+            // APS. Keep using the verified active sets until that slot expires.
+            let recovering = matches!(self.active, Some(Backend::Recovery(_)));
+            let suffix = || {
+                config
+                    .aps()
+                    .iter()
+                    .any(|n| n.header().nal_unit_type == VvcNaluType::SuffixApsNut)
+            };
+            if generated || (recovering && suffix()) {
+                self.active = Some(Backend::Recovery(recovery::Recovery::default()));
+            } else if recovering {
+                self.active = None;
+            }
+        }
+        let decoder = match self.active.get_or_insert_with(|| {
             let mut decoder = Box::new(StreamDecoder::new());
             decoder.set_max_pixels(Some(MAX_LUMA_SAMPLES));
             decoder.set_threads(1);
-            decoder
-        });
+            Backend::Stream(decoder)
+        }) {
+            Backend::Stream(decoder) => decoder,
+            Backend::Recovery(recovery) => {
+                if batch.skipped_rasl {
+                    return Ok(None);
+                }
+                let picture = recovery.decode(au, &batch)?;
+                return Picture::checked(picture, au, batch.poc).map(Some);
+            }
+        };
 
         // Inject only the sets selected by the assembler. This also handles
         // out-of-band configuration and seeks whose original SPS precedes
@@ -280,20 +389,16 @@ impl Decoder {
         };
         for nal in sets.chain(remaining) {
             let data = nal.encode_to_bytes()?;
-            decoder
-                .push_nal(&data, &mut receive)
-                .map_err(|error| DecodeError::Backend(Box::new(error)))?;
+            decoder.push_nal(&data, &mut receive).map_err(backend)?;
         }
-        decoder
-            .finish_picture(&mut receive)
-            .map_err(|error| DecodeError::Backend(Box::new(error)))?;
+        decoder.finish_picture(&mut receive).map_err(backend)?;
         if multiple {
             return Err(DecodeError::InconsistentPicture);
         }
         match result {
             None if batch.skipped_rasl => Ok(None),
             Some(picture) if !batch.skipped_rasl => {
-                Picture::checked(picture, au, batch.poc).map(Some)
+                Picture::checked(picture.into(), au, batch.poc).map(Some)
             }
             _ => Err(DecodeError::InconsistentPicture),
         }

@@ -29,7 +29,7 @@ pub struct VvcReferenceScale {
 }
 
 impl VvcPictureParameters {
-    pub(super) fn conformance_offsets(&self, sps: &VvcSpsPrefix) -> [u32; 4] {
+    pub(crate) fn conformance_offsets(&self, sps: &VvcSpsPrefix) -> [u32; 4] {
         if let Some(w) = self.conformance_window {
             [
                 w.pps_conf_win_left_offset,

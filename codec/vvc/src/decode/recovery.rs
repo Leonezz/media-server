@@ -1,0 +1,476 @@
+//! Pixel references for a cold GDR (H.266 V4 §§8.3.2–4).
+//! The stream decoder cannot accept unavailable references. Drive the same
+//! CTU walker with the active lists and POCs already resolved by the codec.
+use std::sync::Arc;
+
+use oxideav_h266::{
+    alf::AlfApsBinding,
+    alf_syntax::AlfSyntaxConfig,
+    aps::{AdaptationParameterSet, AlfApsData, parse_aps},
+    ctu::{CtuLayout, CtuWalker},
+    inter::{ExplicitWpTables, ReferencePicture, set_ref_wraparound},
+    nal::NalUnitType,
+    picture_header::{PictureHeader, parse_picture_header_stateful},
+    pps::{PicParameterSet, parse_pps},
+    reconstruct::PictureBuffer,
+    slice_header::{
+        PhAlfState, PhState, SliceType, StatefulSliceHeader, parse_slice_header_stateful_with_scan,
+    },
+    sps::{SeqParameterSet, parse_sps},
+    tile_scan::TileScan,
+};
+use wire_codec::ebsp::unescape_ebsp_to_rbsp;
+
+use super::{DecodeError, Reconstruction, backend, check_recovery_reference};
+use crate::{
+    VvcAccessUnit, VvcConfig, VvcNaluType,
+    access::VvcSliceType,
+    output::{VvcOutputBatch, VvcReferenceBinding, VvcReferenceSource},
+};
+
+/// The codec owns the reference identities and marking. Keep samples only
+/// while a real picture is in its RPL, plus one immutable unavailable plane
+/// set shared between all generated POCs.
+#[derive(Default)]
+pub(super) struct Recovery {
+    pictures: Vec<ReferencePicture>,
+    unavailable: Option<Arc<PictureBuffer>>,
+}
+
+type Result<T> = std::result::Result<T, DecodeError>;
+
+impl Recovery {
+    fn list(
+        &mut self,
+        entries: &[VvcReferenceBinding<()>],
+        surface: &Surface,
+    ) -> Result<Vec<ReferencePicture>> {
+        entries
+            .iter()
+            .filter(|r| r.active)
+            .map(|r| {
+                check_recovery_reference(r)?;
+                match r.source {
+                    VvcReferenceSource::Picture { poc, .. } => self
+                        .pictures
+                        .iter()
+                        .find(|p| p.poc == poc)
+                        .cloned()
+                        .ok_or(DecodeError::MissingReference),
+                    VvcReferenceSource::Generated { poc } => {
+                        // §8.3.4.2. All samples (including both chroma planes)
+                        // are mid-level. None is the walker's all-intra motion
+                        // field, so there is no collocated inter candidate.
+                        let frame = self.unavailable.get_or_insert_with(|| {
+                            Arc::new(surface.allocate(1 << (surface.depth - 1)))
+                        });
+                        Ok(ReferencePicture {
+                            poc,
+                            frame: Arc::clone(frame),
+                            motion_field: None,
+                        })
+                    }
+                    VvcReferenceSource::Missing => Err(DecodeError::MissingReference),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn decode<T>(
+        &mut self,
+        au: &VvcAccessUnit<T>,
+        batch: &VvcOutputBatch<()>,
+    ) -> Result<Reconstruction> {
+        // §8.3.3. All slices have the same retained set. Evict unused
+        // samples before allocating the new picture. Inactive entries
+        // keep their samples without becoming prediction candidates.
+        let entries = || batch.references[0].lists.iter().flatten();
+        self.pictures.retain(|picture| {
+            entries().any(|r| matches!(r.source, VvcReferenceSource::Picture { poc, .. } if poc == picture.poc))
+        });
+        if !entries().any(|r| matches!(r.source, VvcReferenceSource::Generated { .. })) {
+            self.unavailable = None;
+        }
+
+        let config = au.config();
+        let surface = Surface::new(config);
+        let sps = parse_sps(&unescape_ebsp_to_rbsp(config.sps().payload())).map_err(backend)?;
+        let pps = parse_pps(&unescape_ebsp_to_rbsp(config.pps().payload())).map_err(backend)?;
+        if (surface.width, surface.height)
+            != (
+                pps.pps_pic_width_in_luma_samples,
+                pps.pps_pic_height_in_luma_samples,
+            )
+            || surface.chroma != sps.sps_chroma_format_idc
+            || surface.depth != sps.bit_depth_y()
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        let scan = Arc::new(TileScan::derive(&sps, &pps).map_err(backend)?);
+        let (ph, slices) = headers(au, &sps, &pps, &scan)?;
+        let aps = config
+            .aps()
+            .iter()
+            .filter(|set| au.references_aps(set))
+            .map(|set| parse_aps(&unescape_ebsp_to_rbsp(set.payload())).map_err(backend))
+            .collect::<Result<Vec<_>>>()?;
+        let layout = CtuLayout::from_sps_pps(&sps, &pps);
+        let first = &slices[0];
+        let mut walker = CtuWalker::begin_slice(
+            &layout,
+            &sps,
+            &pps,
+            first,
+            ph.ph_qp_delta,
+            &first.trailing_bits,
+        )
+        .map_err(backend)?;
+        walker.set_tile_scan(scan);
+        configure_picture(&mut walker, &sps, &pps, &ph, &slices, &aps)?;
+        let luma = first
+            .sh_alf_aps_id_luma
+            .iter()
+            .map(|&id| alf_aps(&aps, id).map(Some))
+            .collect::<Result<Vec<_>>>()?;
+        let filters = AlfApsBinding {
+            luma_apses: &luma,
+            chroma_aps: (first.sh_alf_cb_enabled_flag || first.sh_alf_cr_enabled_flag)
+                .then(|| alf_aps(&aps, first.sh_alf_aps_id_chroma))
+                .transpose()?,
+            cc_cb_aps: first
+                .sh_alf_cc_cb_enabled_flag
+                .then(|| alf_aps(&aps, first.sh_alf_cc_cb_aps_id))
+                .transpose()?,
+            cc_cr_aps: first
+                .sh_alf_cc_cr_enabled_flag
+                .then(|| alf_aps(&aps, first.sh_alf_cc_cr_aps_id))
+                .transpose()?,
+        };
+        let mut frame = surface.allocate(0);
+        for (i, sh) in slices.iter().enumerate() {
+            if i != 0 {
+                walker
+                    .continue_slice(sh, ph.ph_qp_delta, &sh.trailing_bits)
+                    .map_err(backend)?;
+            }
+            configure_slice(&mut walker, &pps, &ph, sh, &filters)?;
+            let [l0, l1] = &batch.references[i].lists;
+            walker.set_ref_pic_list_l0(self.list(l0, &surface)?);
+            walker.set_ref_pic_list_l1(self.list(l1, &surface)?);
+            let col = au.slices()[i].collocated_reference(au.picture_header());
+            walker.set_temporal_mvp(
+                batch.poc,
+                col.is_some(),
+                col.is_none_or(|(list, _)| list == 0),
+                col.map_or(0, |(_, index)| index as u32),
+            );
+            walker.decode_picture_into(&mut frame).map_err(backend)?;
+            walker.finish_slice().map_err(backend)?;
+        }
+        walker
+            .apply_in_loop_filters_with_alf(&mut frame, &filters)
+            .map_err(backend)?;
+        let frame = Arc::new(frame);
+
+        if !au.picture_header().prefix.ph_non_ref_pic_flag {
+            self.pictures.push(ReferencePicture {
+                poc: batch.poc,
+                frame: Arc::clone(&frame),
+                motion_field: Some(Arc::new(walker.motion_field_for_temporal())),
+            });
+        }
+        Ok(Reconstruction {
+            poc: batch.poc,
+            chroma_format_idc: surface.chroma,
+            bit_depth: surface.depth,
+            frame,
+            crop: surface.crop,
+        })
+    }
+}
+
+struct Surface {
+    width: u32,
+    height: u32,
+    depth: u32,
+    chroma: u8,
+    crop: (usize, usize, usize, usize),
+}
+
+impl Surface {
+    fn new(config: &VvcConfig) -> Self {
+        let sps = &config.sequence().prefix;
+        let (width, height) = config.reference_geometry().coded_size();
+        let [left, _, top, _] = config.picture().conformance_offsets(sps);
+        let (x, y) = sps.sps_chroma_format_idc.units();
+        Self {
+            width,
+            height,
+            chroma: sps.sps_chroma_format_idc as u8,
+            depth: 8 + u32::from(sps.sample_format.expect("bound SPS").sps_bitdepth_minus8),
+            crop: (
+                (x * left) as usize,
+                (y * top) as usize,
+                config.width() as usize,
+                config.height() as usize,
+            ),
+        }
+    }
+    fn allocate(&self, seed: u16) -> PictureBuffer {
+        PictureBuffer::with_chroma_format_bd(
+            self.width as usize,
+            self.height as usize,
+            u32::from(self.chroma),
+            seed,
+            self.depth,
+        )
+    }
+}
+
+// Translate only the committed NALs to the backend's CTU input types.
+// Cross-check its CABAC boundary and active counts against the assembled
+// slices. Reference selection and complete POC remain codec decisions.
+fn headers<T>(
+    au: &VvcAccessUnit<T>,
+    sps: &SeqParameterSet,
+    pps: &PicParameterSet,
+    scan: &TileScan,
+) -> Result<(PictureHeader, Vec<StatefulSliceHeader>)> {
+    let mut ph = None;
+    let mut slices = Vec::with_capacity(au.slices().len());
+    for (nal, _) in au.units() {
+        let ty = nal.header().nal_unit_type;
+        if ty == VvcNaluType::PhNut {
+            ph = Some(
+                parse_picture_header_stateful(&unescape_ebsp_to_rbsp(nal.payload()), sps, pps)
+                    .map_err(backend)?,
+            );
+        } else if ty.is_vcl() {
+            let mut state = PhState {
+                nal_unit_type: NalUnitType::from_u8(ty.code()),
+                num_extra_sh_bits: sps.num_extra_sh_bits,
+                ..Default::default()
+            };
+            if let Some(h) = &ph {
+                state.ph_inter_slice_allowed_flag = h.ph_inter_slice_allowed_flag;
+                state.ph_intra_slice_allowed_flag = h.ph_intra_slice_allowed_flag;
+                state.ph_alf_enabled_flag = h.ph_alf_enabled_flag;
+                state.ph_lmcs_enabled_flag = h.ph_lmcs_enabled_flag;
+                state.ph_explicit_scaling_list_enabled_flag =
+                    h.ph_explicit_scaling_list_enabled_flag;
+                state.ph_temporal_mvp_enabled_flag = h.ph_temporal_mvp_enabled_flag;
+                state.ph_sao_luma_enabled_flag = h.ph_sao_luma_enabled_flag;
+                state.ph_sao_chroma_enabled_flag = h.ph_sao_chroma_enabled_flag;
+                state.ph_collocated_from_l0_flag = h.ph_collocated_from_l0_flag;
+                state.ph_collocated_ref_idx = h.ph_collocated_ref_idx;
+                state.ph_alf = PhAlfState::from_ph(h);
+                if let Some(lists) = &h.ref_pic_lists {
+                    state.num_ref_entries = lists.each_ref().map(|l| l.rpls.entries.len() as u32);
+                }
+            }
+            let mut sh = parse_slice_header_stateful_with_scan(
+                &unescape_ebsp_to_rbsp(nal.payload()),
+                sps,
+                pps,
+                &state,
+                scan,
+            )
+            .map_err(backend)?;
+            let slice = &au.slices()[slices.len()];
+            let kind = match slice.slice_type() {
+                VvcSliceType::I => SliceType::I,
+                VvcSliceType::P => SliceType::P,
+                VvcSliceType::B => SliceType::B,
+            };
+            if sh.sh_slice_type != kind
+                || sh.num_ref_idx_active != slice.active_counts().map(u32::from)
+                || sh.trailing_bit_offset != 0
+                || sh.trailing_bits.len() * 8 != slice.unparsed_rbsp_bits as usize
+            {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            if let Some(header) = sh.embedded_ph.take() {
+                ph = Some(*header);
+            }
+            if let Some(h) = &ph
+                && pps.pps_dbf_info_in_ph_flag
+                && h.deblocking.present_flag
+                && !sh.sh_deblocking_params_present_flag
+            {
+                let d = h.deblocking;
+                sh.sh_deblocking_filter_disabled_flag = d.filter_disabled_flag;
+                sh.sh_luma_beta_offset_div2 = d.luma_beta_offset_div2;
+                sh.sh_luma_tc_offset_div2 = d.luma_tc_offset_div2;
+                sh.sh_cb_beta_offset_div2 = d.cb_beta_offset_div2;
+                sh.sh_cb_tc_offset_div2 = d.cb_tc_offset_div2;
+                sh.sh_cr_beta_offset_div2 = d.cr_beta_offset_div2;
+                sh.sh_cr_tc_offset_div2 = d.cr_tc_offset_div2;
+            }
+            slices.push(sh);
+        }
+    }
+    let ph = ph.ok_or(DecodeError::InconsistentPicture)?;
+    if ph.ph_pic_order_cnt_lsb != u32::from(au.picture_header().ph_pic_order_cnt_lsb)
+        || ph.ph_pic_parameter_set_id
+            != u32::from(au.picture_header().prefix.ph_pic_parameter_set_id)
+        || slices.len() != au.slices().len()
+    {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    Ok((ph, slices))
+}
+
+fn alf_aps(aps: &[AdaptationParameterSet], id: u8) -> Result<&AlfApsData> {
+    aps.iter()
+        .filter(|a| a.aps_adaptation_parameter_set_id == id)
+        .find_map(|a| a.alf_data.as_ref())
+        .ok_or(DecodeError::MissingReference)
+}
+
+fn configure_picture(
+    walker: &mut CtuWalker<'_, '_>,
+    sps: &SeqParameterSet,
+    pps: &PicParameterSet,
+    ph: &PictureHeader,
+    slices: &[StatefulSliceHeader],
+    aps: &[AdaptationParameterSet],
+) -> Result<()> {
+    if let Some(o) = &ph.partition_override {
+        let mut pc = sps.partition_constraints.clone();
+        if ph.ph_intra_slice_allowed_flag {
+            pc.log2_diff_min_qt_min_cb_intra_slice_luma =
+                o.log2_diff_min_qt_min_cb_intra_slice_luma;
+            pc.max_mtt_hierarchy_depth_intra_slice_luma =
+                o.max_mtt_hierarchy_depth_intra_slice_luma;
+            pc.log2_diff_max_bt_min_qt_intra_slice_luma =
+                o.log2_diff_max_bt_min_qt_intra_slice_luma;
+            pc.log2_diff_max_tt_min_qt_intra_slice_luma =
+                o.log2_diff_max_tt_min_qt_intra_slice_luma;
+            if pc.qtbtt_dual_tree_intra_flag {
+                pc.log2_diff_min_qt_min_cb_intra_slice_chroma =
+                    o.log2_diff_min_qt_min_cb_intra_slice_chroma;
+                pc.max_mtt_hierarchy_depth_intra_slice_chroma =
+                    o.max_mtt_hierarchy_depth_intra_slice_chroma;
+                pc.log2_diff_max_bt_min_qt_intra_slice_chroma =
+                    o.log2_diff_max_bt_min_qt_intra_slice_chroma;
+                pc.log2_diff_max_tt_min_qt_intra_slice_chroma =
+                    o.log2_diff_max_tt_min_qt_intra_slice_chroma;
+            }
+        }
+        if ph.ph_inter_slice_allowed_flag {
+            pc.log2_diff_min_qt_min_cb_inter_slice = o.log2_diff_min_qt_min_cb_inter_slice;
+            pc.max_mtt_hierarchy_depth_inter_slice = o.max_mtt_hierarchy_depth_inter_slice;
+            pc.log2_diff_max_bt_min_qt_inter_slice = o.log2_diff_max_bt_min_qt_inter_slice;
+            pc.log2_diff_max_tt_min_qt_inter_slice = o.log2_diff_max_tt_min_qt_inter_slice;
+        }
+        pc.validate(5 + u32::from(sps.sps_log2_ctu_size_minus5))
+            .map_err(backend)?;
+        walker.set_partition_constraints(pc);
+    }
+    let positions = |axis: &[u32]| axis.iter().map(|n| (n + 1) * 8).collect();
+    if let Some(b) = &sps.tool_flags.virtual_boundaries {
+        walker.set_virtual_boundaries(positions(&b.pos_x_minus1), positions(&b.pos_y_minus1));
+    } else if let Some(b) = &ph.ph_virtual_boundaries {
+        walker.set_virtual_boundaries(positions(&b.pos_x_minus1), positions(&b.pos_y_minus1));
+    }
+    let wrap = if pps.pps_ref_wraparound_enabled_flag {
+        let min_cb = 1
+            << (2 + sps
+                .partition_constraints
+                .log2_min_luma_coding_block_size_minus2);
+        pps.pps_pic_width_in_luma_samples - min_cb * pps.pps_pic_width_minus_wraparound_offset
+    } else {
+        0
+    };
+    set_ref_wraparound(wrap as i32);
+    walker.set_loop_filter_workers(1);
+    walker.set_ph_mmvd_fullpel_only(ph.ph_mmvd_fullpel_only_flag);
+    walker.set_ph_mvd_l1_zero(ph.ph_mvd_l1_zero_flag);
+    walker.set_ph_joint_cbcr_sign(ph.ph_joint_cbcr_sign_flag);
+    walker.set_ph_bdof_disabled(ph.ph_bdof_disabled_flag);
+    walker.set_ph_dmvr_disabled(ph.ph_dmvr_disabled_flag);
+    walker.set_ph_prof_disabled(ph.ph_prof_disabled_flag);
+    let slot = |id| {
+        aps.iter()
+            .filter(move |a| a.aps_adaptation_parameter_set_id == id)
+    };
+    if slices.iter().any(|s| s.sh_lmcs_used_flag) {
+        let lmcs = slot(ph.ph_lmcs_aps_id)
+            .find_map(|a| a.lmcs_data.as_ref())
+            .ok_or(DecodeError::MissingReference)?;
+        walker
+            .set_lmcs(lmcs, ph.ph_chroma_residual_scale_flag)
+            .map_err(backend)?;
+    }
+    if slices.iter().any(|s| s.sh_explicit_scaling_list_used_flag) {
+        let scaling = slot(ph.ph_scaling_list_aps_id)
+            .find_map(|a| a.scaling_data.as_ref())
+            .ok_or(DecodeError::MissingReference)?;
+        walker.set_scaling_list(scaling);
+    }
+    Ok(())
+}
+
+fn configure_slice(
+    walker: &mut CtuWalker<'_, '_>,
+    pps: &PicParameterSet,
+    ph: &PictureHeader,
+    sh: &StatefulSliceHeader,
+    filters: &AlfApsBinding<'_>,
+) -> Result<()> {
+    let intra = sh.sh_slice_type == SliceType::I;
+    if pps.pps_cu_qp_delta_enabled_flag {
+        walker.set_cu_qp_delta_subdiv(if intra {
+            ph.ph_cu_qp_delta_subdiv_intra_slice
+        } else {
+            ph.ph_cu_qp_delta_subdiv_inter_slice
+        });
+    }
+    if sh.sh_cu_chroma_qp_offset_enabled_flag {
+        walker.set_cu_chroma_qp_offset_subdiv(if intra {
+            ph.ph_cu_chroma_qp_offset_subdiv_intra_slice
+        } else {
+            ph.ph_cu_chroma_qp_offset_subdiv_inter_slice
+        });
+    }
+    let weighted = match sh.sh_slice_type {
+        SliceType::I => false,
+        SliceType::P => pps.pps_weighted_pred_flag,
+        SliceType::B => pps.pps_weighted_bipred_flag,
+    };
+    walker.set_explicit_wp(if weighted {
+        let table = if pps.pps_wp_info_in_ph_flag {
+            &ph.pred_weight_table
+        } else {
+            sh.sh_pred_weight_table
+                .as_ref()
+                .ok_or(DecodeError::InconsistentPicture)?
+        };
+        Some(ExplicitWpTables::from_pred_weight_table(table))
+    } else {
+        None
+    });
+    if sh.sh_alf_enabled_flag {
+        walker.set_alf_decode(AlfSyntaxConfig {
+            alf_enabled: true,
+            cb_enabled: sh.sh_alf_cb_enabled_flag,
+            cr_enabled: sh.sh_alf_cr_enabled_flag,
+            cc_cb_enabled: sh.sh_alf_cc_cb_enabled_flag,
+            cc_cr_enabled: sh.sh_alf_cc_cr_enabled_flag,
+            sh_num_alf_aps_ids_luma: sh.sh_num_alf_aps_ids_luma,
+            alf_chroma_num_alt_filters_minus1: filters
+                .chroma_aps
+                .map_or(0, |a| a.alf_chroma_num_alt_filters_minus1 as u8),
+            alf_cc_cb_filters_signalled_minus1: filters
+                .cc_cb_aps
+                .map_or(0, |a| a.cc_cb_coeff.len().saturating_sub(1) as u8),
+            alf_cc_cr_filters_signalled_minus1: filters
+                .cc_cr_aps
+                .map_or(0, |a| a.cc_cr_coeff.len().saturating_sub(1) as u8),
+            chroma_format_idc: u32::from(walker.sps().sps_chroma_format_idc),
+            slice_type: sh.sh_slice_type,
+            sh_cabac_init_flag: sh.sh_cabac_init_flag,
+        });
+    }
+    Ok(())
+}

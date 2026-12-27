@@ -2,8 +2,9 @@
 
 use bytes::Bytes;
 use codec_vvc::{
-    VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcChromaFormat,
-    decode::{DecodeError, Decoder, HashCheck, HashMethod, Picture},
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcChromaFormat, VvcCodecError,
+    decode::{DecodeError, Decoder, HashCheck, HashMethod, Picture, check_references},
+    output::{VvcOutputOrder, VvcPictureOutput, VvcReferenceSource, VvcReferenceTarget},
 };
 use sha2::{Digest, Sha256};
 use wire_codec::WireDecode;
@@ -42,8 +43,8 @@ fn check(bytes: &[u8], pocs: &[i32], expected: &str) {
 fn check_samples(mut pictures: Vec<Picture>, pocs: &[i32], expected: &str) {
     assert_eq!(pictures.iter().map(Picture::poc).collect::<Vec<_>>(), pocs);
 
-    // Compare all visible samples in display order with an independent
-    // FFmpeg decode (-pix_fmt yuv420p10le -f rawvideo), including chroma.
+    // Compare every sample, including chroma, in POC order with the
+    // independent FFmpeg or VTM reconstruction (yuv420p10le).
     pictures.sort_by_key(Picture::poc);
     let mut hash = Sha256::new();
     for pic in pictures {
@@ -151,7 +152,7 @@ fn only_a_cold_cra_skips_its_associated_rasl() {
 }
 
 #[test]
-fn gdr_decodes_hidden_references_but_never_fabricates_unavailable_samples() {
+fn gdr_generates_short_term_samples_only_on_a_valid_recovery_path() {
     // The original VTM pixels are unchanged, including the hidden prefix
     // the following P pictures use. Output suppression is tested separately.
     for count in [0, 1, 2] {
@@ -162,12 +163,48 @@ fn gdr_decodes_hidden_references_but_never_fabricates_unavailable_samples() {
         );
     }
     let mut decoder = Decoder::default();
-    let missing = assemble(&refresh::inter_gdr());
-    assert!(missing[0].is_decoding_refresh());
-    assert!(!missing[0].can_start_stream());
+    let units = assemble(&refresh::inter_gdr());
+    assert!(units[0].is_decoding_refresh());
+    assert!(!units[0].can_start_stream());
+    assert_eq!(decoder.decode(&units[0]).unwrap().unwrap().poc(), 1);
+    let mut batch = VvcOutputOrder::default().observe(&units[0], ()).unwrap();
+    assert_eq!(
+        batch.references[0].lists[0][0].source,
+        VvcReferenceSource::Generated { poc: 0 }
+    );
+    check_references(&batch).unwrap();
+    batch.output = VvcPictureOutput::Immediate;
     assert!(matches!(
-        decoder.decode(&missing[0]),
-        Err(DecodeError::Unsupported("generated reference samples"))
+        check_references(&batch),
+        Err(DecodeError::MissingReference)
+    ));
+    batch.output = VvcPictureOutput::Hidden;
+    batch.references[0].lists[0][0].source = VvcReferenceSource::Missing;
+    assert!(matches!(
+        check_references(&batch),
+        Err(DecodeError::MissingReference)
+    ));
+    batch.references[0].lists[0][0].source = VvcReferenceSource::Generated { poc: 0 };
+    batch.references[0].lists[0][0]
+        .scale
+        .as_mut()
+        .unwrap()
+        .constraints_active = true;
+    assert!(matches!(
+        check_references(&batch),
+        Err(DecodeError::Unsupported("GDR reference picture resampling"))
+    ));
+    batch.references[0].lists[0][0]
+        .scale
+        .as_mut()
+        .unwrap()
+        .constraints_active = false;
+    batch.references[0].lists[0][0].target = VvcReferenceTarget::LongTerm(0);
+    assert!(matches!(
+        check_references(&batch),
+        Err(DecodeError::Unsupported(
+            "GDR long-term reference prediction"
+        ))
     ));
     let units = assemble(VTM);
     assert!(matches!(
@@ -175,6 +212,69 @@ fn gdr_decodes_hidden_references_but_never_fabricates_unavailable_samples() {
         Err(DecodeError::MissingReference)
     ));
     assert_eq!(decoder.decode(&units[0]).unwrap().unwrap().poc(), 0);
+}
+
+// VTM 24.0, 12 synthetic 128x96 4:2:0 checkerboards, low-delay P and B,
+// QP 37, GdrEnabled=1, GdrPocStart=5, GdrInterval=5, GdrPeriod=30.
+// Retain the active SPS/PPS/APS
+// and start at the GDR. References 4..1 are outside the cold bitstream.
+const GDR_P: &[u8] = include_bytes!("vtm-gdr-p.vvc");
+const GDR_B: &[u8] = include_bytes!("vtm-gdr-b.vvc");
+const GDR_P_SUM: &str = "818eda1475a75efa24d05ee0762eeb1711ecb1aad531d12002f64b23fbe7b33a";
+const GDR_B_SUM: &str = "e24f404da0abf403a77526211fcae9c0fe61ed1d8f571afb7e7a05ccd84b0051";
+const GDR_POC: &[i32] = &[5, 6, 7, 8, 9, 10, 11];
+
+#[test]
+fn cold_gdr_matches_vtm_including_all_four_hidden_pictures() {
+    // VTM planes captured at the DPH check, before output suppression.
+    // POCs 9..11 also have independent, in-band decoded-picture hashes.
+    for (bytes, sum) in [(GDR_P, GDR_P_SUM), (GDR_B, GDR_B_SUM)] {
+        let mut decoder = Decoder::default();
+        let mut pictures = Vec::new();
+        for unit in assemble(bytes) {
+            let pic = decoder.decode(&unit).unwrap().unwrap();
+            let expected = (pic.poc() >= 9).then_some(HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            });
+            assert!(pic.hash_checks().eq(expected));
+            pictures.push(pic);
+        }
+        check_samples(pictures, GDR_POC, sum);
+    }
+}
+
+#[test]
+fn a_missing_recovering_picture_is_never_replaced_by_an_unavailable_reference() {
+    let mut parser = VvcAccessUnitAssembler::default();
+    let mut broken = Vec::new();
+    for (i, unit) in assemble(GDR_P).into_iter().enumerate() {
+        if i != 1 {
+            for nal in unit.into_nals() {
+                broken.extend(parser.push(nal, ()).unwrap());
+            }
+        }
+    }
+    broken.extend(parser.finish().unwrap());
+    let mut decoder = Decoder::default();
+    assert_eq!(decoder.decode(&broken[0]).unwrap().unwrap().poc(), 5);
+    assert!(matches!(
+        decoder.decode(&broken[1]),
+        Err(DecodeError::Syntax(VvcCodecError::InvalidPicture {
+            reason: "missing active reference picture"
+        }))
+    ));
+    assert!(matches!(
+        decoder.decode(&broken[2]),
+        Err(DecodeError::MissingReference)
+    ));
+    // A fresh assembler's GDR must rebuild the unavailable slots from scratch.
+    let mut pictures = Vec::new();
+    for unit in assemble(GDR_P) {
+        pictures.push(decoder.decode(&unit).unwrap().unwrap());
+    }
+    check_samples(pictures, GDR_POC, GDR_P_SUM);
 }
 
 #[test]

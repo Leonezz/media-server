@@ -5,10 +5,9 @@ use codec_h26x::{VvcComponents, VvcPictureHash, VvcPictureHashes};
 use oxideav_h266::{
     picture_hash::{PictureHashMethod, picture_hash},
     sei_payload::PictureHashValue,
-    stream::DecodedPicture,
 };
 
-use super::Picture;
+use super::{Picture, Reconstruction};
 use crate::{VvcAccessUnit, VvcSyntax};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +77,7 @@ impl Picture {
 }
 
 fn compare<T: Copy>(
-    pic: &DecodedPicture,
+    pic: &Reconstruction,
     method: HashMethod,
     values: &VvcComponents<T>,
     value: impl Fn(T) -> PictureHashValue,
