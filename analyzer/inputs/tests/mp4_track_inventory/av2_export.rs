@@ -11,6 +11,40 @@ use mp4_formats::boxes::{
 const IVF: &[u8] = include_bytes!("../svt-av2.ivf");
 const FULL_709: &[u8] = &[9, 0x48, 9, 0, 4, 3, 0x30, 4, 0x40, 0x40];
 
+#[test]
+fn annex_b_preview_can_stop_between_samples_and_be_retried() {
+    use analyzer_inputs::{AnalyzerError, MovieInventory};
+    let key = &IVF[46..286];
+    let s = single_video_file(entry(Au02, false), &[key, key, key]);
+    let mut tracks = s.mp4_av2_tracks();
+    let id = tracks.next().unwrap().id;
+    assert!(tracks.next().is_none());
+    let request = ExportRange {
+        start_frame: 0,
+        end_frame: s.frames.len() - 1,
+        snap_to_gop_idr: true,
+    }
+    .av2_annex_b(id);
+    let mut remaining = 0;
+    let plan = s
+        .export_plan_with_cancel(request, || {
+            remaining += 1;
+            false
+        })
+        .unwrap();
+    assert!(remaining >= 4);
+    let result = s.export_plan_with_cancel(request, || {
+        remaining -= 1;
+        remaining == 0
+    });
+    assert!(matches!(result, Err(AnalyzerError::Cancelled)));
+    assert_eq!(s.export_plan(request).unwrap(), plan);
+    assert_eq!(
+        export_sample_bytes(&s, request).unwrap().len(),
+        plan.total_bytes
+    );
+}
+
 fn entry(kind: Av2SampleEntryKind, nclx: bool) -> SampleEntry {
     let config = match kind {
         Av02 => [&[0, 0][..], &IVF[46..68]].concat(),

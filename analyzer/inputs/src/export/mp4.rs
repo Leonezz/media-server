@@ -95,6 +95,7 @@ impl Av2StreamPlan {
         session: &AnalysisSession,
         range: ExportRange,
         output: &mut dyn Write,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
     ) -> AnalyzerResult<usize> {
         let (declaration, desc) = av2_entry(session, self.first)?;
         let mut extractor =
@@ -102,6 +103,7 @@ impl Av2StreamPlan {
                 .diagnose(AnalyzerError::Container)?;
         let mut written = 0usize;
         for frame in session.frames.range(range.start_frame..=range.end_frame) {
+            checkpoint()?;
             if frame.track_id != self.track || frame.kind == FrameKind::Config {
                 continue;
             }
@@ -305,6 +307,7 @@ impl TrackIndex {
         session: &AnalysisSession,
         track: TrackId,
         range: ExportRange,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
     ) -> AnalyzerResult<usize> {
         let (first, last, _) = self
             .within(range)
@@ -327,6 +330,7 @@ impl TrackIndex {
             // instruction consumes a parameter from before the current cut.
             let end = self.av2_preroll.partition_point(|&(id, _)| id <= last);
             for &(id, source) in self.av2_preroll.range(..end).rev() {
+                checkpoint()?;
                 if id < start {
                     break;
                 }
@@ -354,12 +358,14 @@ impl TrackIndex {
         first: FrameId,
         last: FrameId,
         slots: &mut BTreeMap<u32, Av2RemuxEntry>,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
     ) -> AnalyzerResult<usize> {
         let begin = self.av2_runs.partition_point(|&(id, _)| id <= first);
         let end = self.av2_runs.partition_point(|&(id, _)| id <= last);
         let changes = self.av2_runs.range(begin..end).map(|&(sample, _)| sample);
         let mut previous = None;
         for id in std::iter::once(first).chain(changes) {
+            checkpoint()?;
             let (declaration, desc) = av2_entry(session, id)?;
             if previous.replace(declaration) != Some(declaration) {
                 check_av2_start(session, id)?;
@@ -431,6 +437,7 @@ pub(super) fn plan(
     session: &AnalysisSession,
     range: ExportRange,
     target: ExportTarget,
+    checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
 ) -> AnalyzerResult<PreparedExport> {
     let tracks = select_tracks(index, session, range, target.tracks())?;
     let index = &index.mp4;
@@ -439,7 +446,7 @@ pub(super) fn plan(
         ..range
     };
     if let Some(video) = tracks.video {
-        output.start_frame = index[&video].video_start(session, video, range)?;
+        output.start_frame = index[&video].video_start(session, video, range, checkpoint)?;
     }
     if let ExportTarget::Av2AnnexB(track) = target {
         let entries = index
@@ -457,7 +464,7 @@ pub(super) fn plan(
         let stream = Av2StreamPlan { track, first };
         // Reconstruct incrementally during preflight, before a destination
         // exists. This also gives dry runs an exact byte count.
-        let total_bytes = stream.emit(session, output, &mut std::io::sink())?;
+        let total_bytes = stream.emit(session, output, &mut std::io::sink(), checkpoint)?;
         return Ok(PreparedExport {
             plan: ExportPlan {
                 requested_start: range.start_frame,
@@ -507,7 +514,7 @@ pub(super) fn plan(
         })?;
         if session.frame(first).ok_or_else(missing)?.codec == crate::codecs::AV2 {
             check_av2_range(session, track.id, first, last)?;
-            config_count += entries.plan_av2(session, first, last, &mut av2)?;
+            config_count += entries.plan_av2(session, first, last, &mut av2, checkpoint)?;
             continue;
         }
         let config = |id| {
@@ -526,6 +533,7 @@ pub(super) fn plan(
         }
         let mut audio_scale = None;
         for &id in all.range(begin..end) {
+            checkpoint()?;
             match session.mp4_config(id).ok_or_else(missing)? {
                 Encoded::VideoConfig { config, .. } => {
                     mp4_adapter::track::encode_video_sample_entry(config)

@@ -205,10 +205,11 @@ pub(super) fn prepare(
     index: &ExportIndex,
     session: &AnalysisSession,
     request: ExportRequest,
+    checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
 ) -> AnalyzerResult<PreparedExport> {
     let ExportRequest { range, target } = request;
     if session.format == crate::formats::MP4 {
-        return mp4::plan(index, session, range, target);
+        return mp4::plan(index, session, range, target, checkpoint);
     }
     if target != ExportTarget::Source {
         return Err(AnalyzerError::InvalidRange(

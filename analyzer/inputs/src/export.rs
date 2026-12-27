@@ -44,8 +44,9 @@ impl ClipExporter for SessionIndex {
         &self,
         session: &AnalysisSession,
         request: ExportRequest,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
     ) -> AnalyzerResult<PreparedExport> {
-        plan::prepare(&self.export, session, request)
+        plan::prepare(&self.export, session, request, checkpoint)
     }
 }
 impl ClipWriter for Layout {
@@ -66,7 +67,9 @@ impl ClipWriter for Layout {
             };
         match self {
             Layout::Mp4(movie) => return mp4::emit(session, plan.output, movie, &mut output),
-            Layout::Av2AnnexB(stream) => return stream.emit(session, plan.output, output),
+            Layout::Av2AnnexB(stream) => {
+                return stream.emit(session, plan.output, output, &mut || Ok(()));
+            }
             Layout::Flv { header, configs } => {
                 output.write_all(&source.slice_bytes(0..*header)?)?;
                 output.write_all(&[0; flv_formats::file::PreviousTagSize::LEN])?;

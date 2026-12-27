@@ -54,12 +54,25 @@ pub struct SampleSync {
 }
 
 pub trait MovieInventory {
+    /// Includes mixed-description tracks. The clip planner verifies the
+    /// selected sample range and its actual description at each switch.
+    fn mp4_av2_tracks(&self) -> impl Iterator<Item = &crate::MediaTrack>;
     fn mp4_box_position(&self, packet: PacketId) -> Option<Mp4BoxPosition>;
     fn mp4_descriptions(&self, id: TrackId) -> &[Mp4Description];
     fn mp4_description(&self, id: FrameId) -> Option<&Mp4Description>;
 }
 
 impl MovieInventory for AnalysisSession {
+    fn mp4_av2_tracks(&self) -> impl Iterator<Item = &crate::MediaTrack> {
+        self.tracks.iter().filter(|track| {
+            track.kind == crate::TrackKind::Video
+                && self
+                    .mp4_descriptions(track.id)
+                    .iter()
+                    .any(|d| d.codec == crate::codecs::AV2)
+        })
+    }
+
     fn mp4_box_position(&self, packet: PacketId) -> Option<Mp4BoxPosition> {
         self.builtin()?
             .container_configs

@@ -99,13 +99,9 @@ impl Request {
             }
         }
         if self.av2_annex_b {
-            let mut candidates = s.tracks.iter().filter(|track| {
-                track.kind == TrackKind::Video
-                    && self.video_track.is_none_or(|id| track.id == TrackId(id))
-                    && s.mp4_descriptions(track.id)
-                        .iter()
-                        .any(|desc| desc.codec == analyzer_inputs::codecs::AV2)
-            });
+            let mut candidates = s
+                .mp4_av2_tracks()
+                .filter(|track| self.video_track.is_none_or(|id| track.id == TrackId(id)));
             let video = candidates.next().ok_or(ProbeError::Unavailable(
                 "--av2-annex-b requires an AV2 video track in MP4",
             ))?;

@@ -161,6 +161,7 @@ pub trait ClipExporter {
         &self,
         session: &AnalysisSession,
         request: ExportRequest,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
     ) -> AnalyzerResult<PreparedExport>;
 }
 
@@ -180,7 +181,32 @@ impl AnalysisSession {
     pub fn export_plan(&self, request: impl Into<ExportRequest>) -> AnalyzerResult<ExportPlan> {
         Ok(self.prepare_clip(request.into())?.prepared.plan)
     }
+    /// An elementary stream preview may have to reconstruct every sample.
+    /// Cancellation discards only this plan, leaving the source untouched.
+    pub fn export_plan_with_cancel(
+        &self,
+        request: impl Into<ExportRequest>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> AnalyzerResult<ExportPlan> {
+        let mut checkpoint = || {
+            if cancelled() {
+                Err(AnalyzerError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        let clip = self.prepare_with(request.into(), &mut checkpoint)?;
+        Ok(clip.prepared.plan)
+    }
     pub fn prepare_clip(&self, request: ExportRequest) -> AnalyzerResult<PlannedClip<'_>> {
+        self.prepare_with(request, &mut || Ok(()))
+    }
+    fn prepare_with(
+        &self,
+        request: ExportRequest,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
+    ) -> AnalyzerResult<PlannedClip<'_>> {
+        checkpoint()?;
         let Some(provider) = self.queries().exporter() else {
             return Err(AnalyzerError::UnsupportedFormat(
                 self.format.short_label().into(),
@@ -211,7 +237,7 @@ impl AnalysisSession {
 
         Ok(PlannedClip {
             session: self,
-            prepared: provider.prepare(self, request)?,
+            prepared: provider.prepare(self, request, checkpoint)?,
         })
     }
 }
