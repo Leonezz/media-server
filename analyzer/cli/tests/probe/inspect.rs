@@ -460,6 +460,33 @@ fn av2_annex_b_preflights_the_selected_track_and_reopens_the_written_stream() {
         assert_eq!(plan["output"]["records"], 3);
         assert_eq!(plan["output"]["tracks"][0]["records"], 3);
         assert_eq!(plan["output"]["tracks"].as_array().unwrap().len(), 1);
+        let stop = (plan["first_picture"].as_u64().unwrap() + 3).to_string();
+        let remux = report(&[
+            "extract",
+            input,
+            "--records",
+            &format!("0..{stop}"),
+            "--video-track",
+            "0",
+            "--dry-run",
+        ]);
+        assert_eq!(remux["data"]["output"]["records"], 3);
+        assert_eq!(
+            remux["data"]["output"]["tracks"][0]["first_record"],
+            plan["first_picture"]
+        );
+        probe(
+            &[
+                "extract",
+                input,
+                "--records",
+                "0..1",
+                "--video-track",
+                "0",
+                "--dry-run",
+            ],
+            2,
+        );
         probe(&with(&["--audio-track", "0"]), 2);
         probe(&with(&["--video-track", "9"]), 2);
         let first = plan["first_picture"].as_u64().unwrap() + 1;

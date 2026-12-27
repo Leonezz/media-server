@@ -137,8 +137,8 @@ pub(super) struct MoviePlan {
     av2: BTreeMap<u32, Av2RemuxEntry>,
 }
 
-/// Preview queries visit only two binary-searched sample ranges and their
-/// description changes, even for a long interleaved recording.
+/// Samples exclude configuration records. Description changes and damaged
+/// spans are indexed separately from the original transport order.
 #[derive(Debug, Clone, Default)]
 pub(super) struct TrackIndex {
     samples: SnapshotVec<(FrameId, usize)>,
@@ -232,6 +232,65 @@ impl TrackIndex {
         Ok(())
     }
 
+    fn video_start(
+        &self,
+        session: &AnalysisSession,
+        track: TrackId,
+        range: ExportRange,
+    ) -> AnalyzerResult<usize> {
+        let (first, last, _) = self
+            .within(range)
+            .ok_or(AnalyzerError::InvalidTrackSelection)?;
+        let keys = session.clean_keyframes(track);
+        let preceding_key = |id: FrameId| {
+            let end = keys.partition_point(|&key| key <= id);
+            end.checked_sub(1).map(|i| keys[i])
+        };
+        let mut start = if range.snap_to_gop_idr {
+            preceding_key(first).unwrap_or(first)
+        } else {
+            first
+        };
+        if session.frame(first).ok_or_else(missing)?.codec == crate::codecs::AV2 {
+            check_av2_start(session, start)?;
+            // A closed random access point can still inherit in-band
+            // parameters. Even an identical nclx is not the physical OPS.
+            // Walk backwards once, extending the prefix whenever a selected
+            // instruction consumes a parameter from before the current cut.
+            let graph = session.presentation();
+            let end = self.samples.partition_point(|&(id, _)| id <= last);
+            for &(id, _) in self.samples.range(..end).rev() {
+                if id < start || start == self.samples[0].0 {
+                    break;
+                }
+                let origins = graph
+                    .actions_for_record(id)
+                    .filter_map(|a| a.configuration)
+                    .filter_map(|cfg| graph.configuration(cfg))
+                    .flat_map(|cfg| &cfg.units);
+                for &unit in origins {
+                    let source = session.sub_unit(unit).ok_or_else(missing)?.frame_id;
+                    if source >= start
+                        || session.frame(source).ok_or_else(missing)?.kind == FrameKind::Config
+                    {
+                        continue;
+                    }
+                    if range.snap_to_gop_idr
+                        && let Some(key) = preceding_key(source)
+                    {
+                        start = key;
+                    } else {
+                        return Err(AnalyzerError::InvalidRange(format!(
+                            "AV2 sample #{} requires an in-band parameter from sample #{}",
+                            id.0, source.0
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(range.start_frame.min(start.0 as usize))
+    }
+
     fn plan_av2(
         &self,
         session: &AnalysisSession,
@@ -267,30 +326,63 @@ impl TrackIndex {
     }
 }
 
+// Resolve tracks against the original selection. A rewind may add preroll
+// on those tracks, but must never pull a different track into the movie or
+// turn a selection of configuration records into an unrelated clip.
+fn select_tracks(
+    index: &super::ExportIndex,
+    session: &AnalysisSession,
+    range: ExportRange,
+    selection: Option<ExportTracks>,
+) -> AnalyzerResult<ExportTracks> {
+    let mut tracks = ExportTracks::default();
+    for track in &session.tracks {
+        if selection.is_some_and(|s| !s.contains(track.id))
+            || index
+                .mp4
+                .get(&track.id)
+                .and_then(|t| t.within(range))
+                .is_none()
+        {
+            continue;
+        }
+        let slot = match track.kind {
+            TrackKind::Video => &mut tracks.video,
+            TrackKind::Audio => &mut tracks.audio,
+            _ => {
+                return Err(AnalyzerError::InvalidRange(format!(
+                    "Cannot remux track #{}. Select the audio or video tracks to include",
+                    track.id.0
+                )));
+            }
+        };
+        if let Some(other) = slot.replace(track.id) {
+            return Err(AnalyzerError::AmbiguousTracks {
+                first: other.0,
+                second: track.id.0,
+            });
+        }
+    }
+    if tracks == ExportTracks::default() || selection.is_some_and(|s| s != tracks) {
+        return Err(AnalyzerError::InvalidTrackSelection);
+    }
+    Ok(tracks)
+}
+
 pub(super) fn plan(
     index: &super::ExportIndex,
     session: &AnalysisSession,
     range: ExportRange,
     target: ExportTarget,
 ) -> AnalyzerResult<PreparedExport> {
-    let selection = target.tracks();
+    let tracks = select_tracks(index, session, range, target.tracks())?;
     let index = &index.mp4;
     let mut output = ExportRange {
         snap_to_gop_idr: false,
         ..range
     };
-    if range.snap_to_gop_idr {
-        output.start_frame = match selection {
-            None => session.export_start_frame(range.start_frame),
-            Some(tracks) => tracks
-                .video
-                .and_then(|id| {
-                    let keys = session.clean_keyframes(id);
-                    let at = keys.partition_point(|k| k.0 as usize <= range.start_frame);
-                    keys.get(at.checked_sub(1)?).map(|k| k.0 as usize)
-                })
-                .unwrap_or(range.start_frame),
-        };
+    if let Some(video) = tracks.video {
+        output.start_frame = index[&video].video_start(session, video, range)?;
     }
     if let ExportTarget::Av2AnnexB(track) = target {
         let entries = index
@@ -325,39 +417,20 @@ pub(super) fn plan(
             writer: Box::new(Layout::Av2AnnexB(stream)),
         });
     }
-    let mut tracks = ExportTracks::default();
     let mut av2 = BTreeMap::new();
     let mut total_bytes = 0usize;
     let mut config_count = 0;
     let mut first_picture = None;
     for track in &session.tracks {
-        if selection.is_some_and(|s| !s.contains(track.id)) {
+        if !tracks.contains(track.id) {
             continue;
         }
-        let Some(entries) = index.get(&track.id) else {
-            continue;
-        };
-        let Some((first, last, bytes)) = entries.within(output) else {
-            continue;
-        };
-        let slot = match track.kind {
-            TrackKind::Video => {
-                first_picture = Some(first);
-                &mut tracks.video
-            }
-            TrackKind::Audio => &mut tracks.audio,
-            _ => {
-                return Err(AnalyzerError::InvalidRange(format!(
-                    "Cannot remux track #{}. Select the audio or video tracks to include",
-                    track.id.0
-                )));
-            }
-        };
-        if let Some(other) = slot.replace(track.id) {
-            return Err(AnalyzerError::AmbiguousTracks {
-                first: other.0,
-                second: track.id.0,
-            });
+        let entries = &index[&track.id];
+        let (first, last, bytes) = entries
+            .within(output)
+            .ok_or(AnalyzerError::InvalidTrackSelection)?;
+        if track.kind == TrackKind::Video {
+            first_picture = Some(first);
         }
         if let Some(description) = session
             .mp4_description(first)
@@ -426,9 +499,6 @@ pub(super) fn plan(
             }
         }
         config_count += end - begin;
-    }
-    if tracks == ExportTracks::default() || selection.is_some_and(|s| s != tracks) {
-        return Err(AnalyzerError::InvalidTrackSelection);
     }
     Ok(PreparedExport {
         plan: ExportPlan {

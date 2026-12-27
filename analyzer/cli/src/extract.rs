@@ -202,6 +202,9 @@ impl Request {
         let plan = clip.plan();
         let first = plan.output.start_frame;
         let end = plan.output.end_frame;
+        // MP4 plans copy physical samples. Their stsd and in-band
+        // configuration records are reported separately.
+        let samples_only = plan.selected_tracks().is_some();
         let mut total = 0;
         let mut tracks = Vec::new();
         for track in s
@@ -213,12 +216,12 @@ impl Request {
             let begin = records.partition_point(|id| (id.0 as usize) < first);
             let finish = records.partition_point(|id| id.0 as usize <= end);
             let mut selected = records.range(begin..finish).copied().filter(|&id| {
-                !self.av2_annex_b || s.frame(id).is_some_and(|f| f.kind != FrameKind::Config)
+                !samples_only || s.frame(id).is_some_and(|f| f.kind != FrameKind::Config)
             });
             let Some(first_record) = selected.next() else {
                 continue;
             };
-            let (last_record, count) = if self.av2_annex_b {
+            let (last_record, count) = if samples_only {
                 selected.fold((first_record, 1usize), |(_, count), id| (id, count + 1))
             } else {
                 (records[finish - 1], finish - begin)
