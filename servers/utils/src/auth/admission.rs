@@ -327,6 +327,15 @@ impl AdmissionService {
         if expires_at.is_some_and(|t| t <= Instant::now()) {
             return Err(AuthError::unauthorized("expired identity"));
         }
+        if matches!(
+            action,
+            Action::Management(ManagementAction::ReadNode | ManagementAction::WatchNode)
+        ) && !matches!(
+            subject,
+            Subject::Authenticated { .. } | Subject::Internal(_)
+        ) {
+            return Err(AuthError::forbidden("node management identity required"));
+        }
         let Decision::Allow(approval) = policy.evaluate(PolicyInput {
             meta,
             action,

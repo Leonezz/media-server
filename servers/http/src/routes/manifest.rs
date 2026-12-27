@@ -256,6 +256,7 @@ mod tests {
             protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
             moq_cert_hashes_getter: None,
             relays: None,
+            node: None,
             playback: Default::default(),
             stream_center: _center.handle(),
             signaling: None,

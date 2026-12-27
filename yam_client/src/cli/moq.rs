@@ -1,10 +1,11 @@
 //! Translate command-line intent to exactly one MOQT-23 operation before
 //! opening outputs, discovering certificates, or creating a QUIC connection.
-use moq_client::{client::MoqClientConfig, engine::MoqFetchRange, errors::MoqClientError};
+use moq_client::{client::MoqClientConfig, engine::MoqFetchRange};
 use moq_formats::{
     primitives::{FullTrackName, GroupId, Location, ObjectId, TrackNamespace},
     transport::params::{GroupOrder, LocationFilter},
 };
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{Args, Error, MoqFetchModeChoice, ParseIntError, RedactedValue, ValueEnum};
 use crate::errors::{ClientError, ClientResult};
@@ -130,9 +131,13 @@ impl MoqPullArgs {
                 .moq_track
                 .as_deref()
                 .unwrap_or(FullTrackName::VIDEO_TRACK_NAME);
-            namespace
-                .validate_track_name(track.as_bytes())
-                .map_err(MoqClientError::from)?;
+            namespace.validate_track_name(track.as_bytes()).ctx(
+                ClientError::MoqFetch,
+                |error| {
+                    frame!("client.moq_fetch.validate_track", track_bytes = track.len())
+                        .with_reason(error.diagnostic())
+                },
+            )?;
             let range = match (self.moq_start, self.moq_end) {
                 (None, None) => MoqFetchRange::LatestGroup,
                 (Some(start), None) => {
@@ -318,13 +323,37 @@ mod tests {
                 .resolve(None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn fetch_track_errors_keep_the_format_cause_and_hide_the_track_name() {
+        let namespace = TrackNamespace::from_yams_stream("live", "test");
         let mut history = parse(&["--moq-fetch", "standalone"]).unwrap();
-        for name in [
-            String::new(),
-            "a".repeat(TrackNamespace::MAX_NAME_BYTES as usize),
+        let private = "PRIVATE_";
+        let long = private.repeat(TrackNamespace::MAX_NAME_BYTES as usize / private.len());
+        for (name, code) in [
+            (String::new(), "moq.protocol_violation"),
+            (long, "moq.field_length"),
         ] {
+            let len = name.len();
             history.moq_track = Some(name);
-            assert!(history.resolve(Some(&namespace)).is_err());
+            let Err(error) = history.resolve(Some(&namespace)) else {
+                panic!("accepted invalid fetch track name");
+            };
+            assert!(matches!(error, ClientError::MoqFetch(_)));
+            assert!(
+                yams_diagnostics::find_source::<moq_formats::errors::MoqFormatError>(&error)
+                    .is_some()
+            );
+            let message = error.public_message();
+            assert!(message.contains(code), "{message}");
+            assert!(
+                message.contains("client.moq_fetch.validate_track"),
+                "{message}"
+            );
+            assert!(message.contains(&format!("track_bytes={len}")), "{message}");
+            assert!(message.contains("cli/moq.rs:"), "{message}");
+            assert!(!message.contains(private));
         }
     }
 }

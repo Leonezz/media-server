@@ -31,6 +31,8 @@
 ./yam_server -c config/config.example.ini
 ```
 
+本机 Agent 可以通过 `GET /rest/v1/node` [读取节点状态](docs/reference.md#节点状态与实时同步)，或通过 `GET /rest/v1/node/watch` 订阅发布、订阅数与中继任务的实时变化。
+
 <a id="yams-studio"></a>
 
 #### 用 Studio 查看服务端的直播链路（可选）

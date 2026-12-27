@@ -112,7 +112,7 @@ stun_client_core = { workspace = true }
 stun-formats = { workspace = true }
 stun-server = { workspace = true }
 tempfile = { workspace = true }
-tokio-util = { workspace = true, features = ["codec"] }
+tokio-util = { workspace = true, features = ["codec", "io"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 turn-client = { workspace = true }
 turn-formats = { workspace = true }

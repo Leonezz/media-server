@@ -44,7 +44,7 @@ use yams_diagnostics::{ContextError, Diagnostic, FailureCount, frame, log_failur
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
-    server::{Capacity, HttpServer, HttpServerContext},
+    server::{Capacity, HttpServer, HttpServerContext, watch_delivery},
 };
 
 const H3_ALPN: &[u8] = b"h3";
@@ -54,6 +54,7 @@ const H3_STREAM_CREATION_ERROR: u32 = 0x0103;
 const H3_FRAME_UNEXPECTED: u32 = 0x0105;
 const H3_FRAME_ERROR: u32 = 0x0106;
 const H3_MISSING_SETTINGS: u32 = 0x010a;
+const H3_REQUEST_CANCELLED: u32 = 0x010c;
 const H3_MESSAGE_ERROR: u32 = 0x010e;
 
 const MAX_H3_SESSIONS: usize = 1024;
@@ -163,8 +164,14 @@ impl SessionRoute {
 
 struct OutboundChunk {
     bytes: Bytes,
+    watch: Option<watch_delivery::Progress>,
     _stream_permit: Option<OwnedSemaphorePermit>,
     _conn_permit: Option<OwnedSemaphorePermit>,
+}
+
+enum HandlerExit {
+    Finished,
+    WatchExpired,
 }
 
 enum StreamResponseMsg {
@@ -196,6 +203,7 @@ impl OutboundStreamBuf {
         self.push(
             OutboundChunk {
                 bytes,
+                watch: None,
                 _stream_permit: None,
                 _conn_permit: None,
             },
@@ -608,6 +616,9 @@ fn flush_outbound_buf(
         match ops.write_bytes(&front.bytes) {
             Ok(0) => return FlushOutcome::Keep,
             Ok(n) => {
+                if let Some(progress) = &front.watch {
+                    progress.accepted();
+                }
                 front.bytes.advance(n);
                 buf.queued_bytes = buf.queued_bytes.saturating_sub(n);
                 *total_bytes = total_bytes.saturating_sub(n);
@@ -1126,7 +1137,15 @@ async fn run_h3_connection(
             }
             Some(done) = handlers.join_next_with_id(), if !handlers.is_empty() => {
                 match done {
-                    Ok((_done_id, (_sid, ()))) => {
+                    Ok((task_id, (sid, HandlerExit::WatchExpired))) => {
+                        // The response queue itself may be blocked. Reset from
+                        // the driver and discard any late queued DATA for sid.
+                        if active_handlers.get(&sid).is_some_and(|h| h.task_id == task_id) {
+                            conn.send_stream(sid).reset_stream(VarInt::from_u32(H3_REQUEST_CANCELLED));
+                            abort_stream(sid, &mut conn, &mut requests, &mut outbound, &mut active_handlers, &mut total_outbound_bytes);
+                        }
+                    }
+                    Ok((_done_id, (_sid, HandlerExit::Finished))) => {
                         // Normal exit keeps `active_handlers` entry until `End`/`Reset` is drained
                         // from `resp_rx`, preventing fast responses from being dropped.
                     }
@@ -1427,6 +1446,7 @@ async fn send_h3_chunk(
         sid,
         chunk: OutboundChunk {
             bytes: encoded,
+            watch: watch_delivery::current(),
             _stream_permit: Some(stream_permit),
             _conn_permit: Some(conn_permit),
         },
@@ -1435,6 +1455,114 @@ async fn send_h3_chunk(
         biased;
         _ = cancel.cancelled() => false,
         res = resp_tx.send(msg) => res.is_ok(),
+    }
+}
+
+async fn deliver_response(
+    sid: StreamId,
+    app: axum::Router,
+    req: Request<Body>,
+    resp_tx: mpsc::Sender<StreamResponseMsg>,
+    conn_budget: Arc<Semaphore>,
+    handler_cancel: CancellationToken,
+) -> HandlerExit {
+    let transfer = async {
+        let Ok(response) = app.oneshot(req).await;
+        let (parts, mut body) =
+            watch_delivery::protect(response, false, &handler_cancel).into_parts();
+        let mut h3_headers = Vec::with_capacity(parts.headers.len() + 1);
+        h3_headers.push(HeaderField::new(
+            ":status",
+            parts.status.as_u16().to_string(),
+        ));
+        for (k, v) in &parts.headers {
+            let name = k.as_str();
+            if is_forbidden_connection_header(name) || name == "te" {
+                continue;
+            }
+            if let Ok(val) = v.to_str() {
+                h3_headers.push(HeaderField::new(name, val));
+            }
+        }
+        let mut head_bytes = BytesMut::with_capacity(128);
+        if H3Frame::Headers(h3_headers)
+            .encode(&mut ByteWriter::new(&mut head_bytes))
+            .is_err()
+            || head_bytes.len() > MAX_H3_HEADERS_BYTES
+        {
+            let _ = resp_tx
+                .send(StreamResponseMsg::Reset {
+                    sid,
+                    code: H3_INTERNAL_ERROR,
+                })
+                .await;
+            return;
+        }
+        let stream_budget = Arc::new(Semaphore::new(MAX_H3_STREAM_OUTBOUND_BYTES));
+        if !send_h3_chunk(
+            sid,
+            head_bytes.freeze(),
+            &resp_tx,
+            &stream_budget,
+            &conn_budget,
+            &handler_cancel,
+        )
+        .await
+        {
+            return;
+        }
+        while let Some(frame_res) = body.frame().await {
+            match frame_res {
+                Ok(frame) => {
+                    if let Ok(mut data) = frame.into_data() {
+                        while !data.is_empty() {
+                            let take = data.len().min(H3_RESPONSE_CHUNK_BYTES);
+                            let slice = data.split_to(take);
+                            let mut encoded = BytesMut::with_capacity(slice.len() + 16);
+                            if H3Frame::Data(slice)
+                                .encode(&mut ByteWriter::new(&mut encoded))
+                                .is_err()
+                            {
+                                let _ = resp_tx
+                                    .send(StreamResponseMsg::Reset {
+                                        sid,
+                                        code: H3_INTERNAL_ERROR,
+                                    })
+                                    .await;
+                                return;
+                            }
+                            if !send_h3_chunk(
+                                sid,
+                                encoded.freeze(),
+                                &resp_tx,
+                                &stream_budget,
+                                &conn_budget,
+                                &handler_cancel,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    let _ = resp_tx
+                        .send(StreamResponseMsg::Reset {
+                            sid,
+                            code: H3_INTERNAL_ERROR,
+                        })
+                        .await;
+                    return;
+                }
+            }
+        }
+        drop(body);
+        let _ = resp_tx.send(StreamResponseMsg::End { sid }).await;
+    };
+    match watch_delivery::drive(transfer).await {
+        Some(()) => HandlerExit::Finished,
+        None => HandlerExit::WatchExpired,
     }
 }
 
@@ -1452,7 +1580,7 @@ fn drain_request_stream(
     resp_tx: &mpsc::Sender<StreamResponseMsg>,
     conn_budget: &Arc<Semaphore>,
     body_demand: &Arc<Notify>,
-    handlers: &mut JoinSet<(StreamId, ())>,
+    handlers: &mut JoinSet<(StreamId, HandlerExit)>,
 ) {
     let mut reset_error: Option<u32> = None;
     let mut peer_reset = false;
@@ -1571,97 +1699,8 @@ fn drain_request_stream(
         let conn_budget = conn_budget.clone();
         let handler_cancel = stream_cancel.clone();
         let abort = handlers.spawn(async move {
-            let Ok(response) = app.oneshot(req).await;
-            let (parts, mut body) = response.into_parts();
-            let mut h3_headers = Vec::with_capacity(parts.headers.len() + 1);
-            h3_headers.push(HeaderField::new(
-                ":status",
-                parts.status.as_u16().to_string(),
-            ));
-            for (k, v) in &parts.headers {
-                let name = k.as_str();
-                if is_forbidden_connection_header(name) || name == "te" {
-                    continue;
-                }
-                if let Ok(val) = v.to_str() {
-                    h3_headers.push(HeaderField::new(name, val));
-                }
-            }
-            let mut head_bytes = BytesMut::with_capacity(128);
-            if H3Frame::Headers(h3_headers)
-                .encode(&mut ByteWriter::new(&mut head_bytes))
-                .is_err()
-                || head_bytes.len() > MAX_H3_HEADERS_BYTES
-            {
-                let _ = resp_tx
-                    .send(StreamResponseMsg::Reset {
-                        sid,
-                        code: H3_INTERNAL_ERROR,
-                    })
-                    .await;
-                return (sid, ());
-            }
-            let stream_budget = Arc::new(Semaphore::new(MAX_H3_STREAM_OUTBOUND_BYTES));
-            if !send_h3_chunk(
-                sid,
-                head_bytes.freeze(),
-                &resp_tx,
-                &stream_budget,
-                &conn_budget,
-                &handler_cancel,
-            )
-            .await
-            {
-                return (sid, ());
-            }
-            while let Some(frame_res) = body.frame().await {
-                match frame_res {
-                    Ok(frame) => {
-                        if let Ok(mut data) = frame.into_data() {
-                            while !data.is_empty() {
-                                let take = data.len().min(H3_RESPONSE_CHUNK_BYTES);
-                                let slice = data.split_to(take);
-                                let mut encoded = BytesMut::with_capacity(slice.len() + 16);
-                                if H3Frame::Data(slice)
-                                    .encode(&mut ByteWriter::new(&mut encoded))
-                                    .is_err()
-                                {
-                                    let _ = resp_tx
-                                        .send(StreamResponseMsg::Reset {
-                                            sid,
-                                            code: H3_INTERNAL_ERROR,
-                                        })
-                                        .await;
-                                    return (sid, ());
-                                }
-                                if !send_h3_chunk(
-                                    sid,
-                                    encoded.freeze(),
-                                    &resp_tx,
-                                    &stream_budget,
-                                    &conn_budget,
-                                    &handler_cancel,
-                                )
-                                .await
-                                {
-                                    return (sid, ());
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        let _ = resp_tx
-                            .send(StreamResponseMsg::Reset {
-                                sid,
-                                code: H3_INTERNAL_ERROR,
-                            })
-                            .await;
-                        return (sid, ());
-                    }
-                }
-            }
-            let _ = resp_tx.send(StreamResponseMsg::End { sid }).await;
-            (sid, ())
+            let exit = deliver_response(sid, app, req, resp_tx, conn_budget, handler_cancel).await;
+            (sid, exit)
         });
         let task_id = abort.id();
         active_handlers.insert(
@@ -2138,6 +2177,48 @@ mod tests {
         let first = resp_rx.recv().await.unwrap();
         drop(first);
         assert!(blocked.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h3_watch_expires_even_when_the_response_queue_cannot_accept_a_reset() {
+        use crate::routes::tests::node::{service, short_grant};
+        use crate::server::NODE_WATCH_LIMIT;
+
+        let capacity = Capacity::new(1, 1);
+        let (mut center, app) = service(short_grant(), capacity.clone()).await;
+        let stop = CancellationToken::new();
+        let check = async {
+            let sid = StreamId::new(quinn_proto::Side::Client, Dir::Bi, 0);
+            let (tx, mut rx) = mpsc::channel(1);
+            let budget = Arc::new(Semaphore::new(MAX_H3_CONN_OUTBOUND_BYTES));
+            let mut req = Request::get(crate::routes::NODE_WATCH_PATH)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo("127.0.0.1:42".parse::<SocketAddr>().unwrap()));
+            req.extensions_mut().insert(stop.clone());
+            let handler = deliver_response(sid, app, req, tx, budget.clone(), stop.clone());
+            tokio::pin!(handler);
+            let headers = tokio::select! {
+                msg = rx.recv() => msg.unwrap(),
+                _ = &mut handler => panic!("watch terminated before headers"),
+            };
+            assert!(matches!(headers, StreamResponseMsg::Data { .. }));
+            assert!(futures::poll!(&mut handler).is_pending());
+            assert_eq!(rx.len(), 1);
+            assert_eq!(capacity.available_node_watches(), NODE_WATCH_LIMIT - 1);
+            tokio::time::advance(Duration::from_millis(50)).await;
+            assert!(matches!(
+                futures::poll!(&mut handler),
+                Poll::Ready(HandlerExit::WatchExpired)
+            ));
+            assert_eq!(capacity.available_node_watches(), NODE_WATCH_LIMIT);
+            drop((headers, rx));
+            assert_eq!(budget.available_permits(), MAX_H3_CONN_OUTBOUND_BYTES);
+            stop.cancel();
+        };
+        let (_, exit) = tokio::join!(check, center.run_until(stop.cancelled()));
+        exit.unwrap();
     }
 
     #[tokio::test]
