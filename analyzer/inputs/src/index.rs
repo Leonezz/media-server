@@ -221,8 +221,8 @@ impl crate::SessionQueries for SessionIndex {
     fn is_text_event(&self, event: &crate::SignalingEvent) -> bool {
         event.protocol == "MSF"
     }
-    fn has_backlinks(&self) -> bool {
-        self.format == crate::formats::FLV
+    fn backlink_width(&self) -> Option<usize> {
+        (self.format == crate::formats::FLV).then_some(flv_formats::file::PreviousTagSize::LEN)
     }
     fn backlink_packet(&self, packet: &crate::PacketRecord) -> bool {
         packet.inspect_target == crate::targets::FLV_TAG
@@ -237,7 +237,7 @@ impl crate::ContainerProjection for SessionIndex {
             .or_else(|| self.container_configs.ogg.capabilities(id))
             .or_else(|| {
                 self.container_configs
-                    .annex_b
+                    .video_track
                     .as_deref()
                     .filter(|_| id.0 == 0)
             })

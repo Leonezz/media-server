@@ -67,6 +67,16 @@ pub const HEVC_ANNEX_B: InputFormat = InputFormat::new(
         ..FormatProfile::new("HEVC Annex-B", "HEVC")
     },
 );
+pub const VVC_ANNEX_B: InputFormat = InputFormat::new(
+    "AnnexBVvc",
+    &FormatProfile {
+        layout: RecordLayout::StartCodes,
+        boundary: RecordBoundary::Unit,
+        clocks: Clocks::None,
+        extension: Some("vvc"),
+        ..FormatProfile::new("VVC Annex-B", "VVC")
+    },
+);
 pub const AV1_OBU: InputFormat = InputFormat::new(
     "Av1Obu",
     &FormatProfile {
@@ -74,6 +84,16 @@ pub const AV1_OBU: InputFormat = InputFormat::new(
         extension: Some("obu"),
         clocks: Clocks::None,
         ..FormatProfile::new("AV1 OBU", "AV1")
+    },
+);
+pub const AV2_OBU: InputFormat = InputFormat::new(
+    "Av2Obu",
+    &FormatProfile {
+        layout: RecordLayout::Elementary,
+        boundary: RecordBoundary::Unit,
+        extension: Some("av2"),
+        clocks: Clocks::None,
+        ..FormatProfile::new("AV2 OBU", "AV2")
     },
 );
 pub const OGG: InputFormat = InputFormat::new(

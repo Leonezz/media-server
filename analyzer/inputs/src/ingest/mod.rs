@@ -20,6 +20,7 @@ pub mod annexb;
 mod audio;
 pub mod av1;
 pub mod detect;
+mod elementary;
 pub mod flv;
 pub mod ivf;
 pub mod matroska;
@@ -60,6 +61,8 @@ pub fn video_color(session: &crate::AnalysisSession, id: FrameId) -> Option<crat
 /// Each format owns its accessors and the meaning of configuration offsets.
 #[derive(Debug, Clone, Default)]
 pub struct ContainerConfigs {
+    /// Append-only findings produced while reading the physical container.
+    pub(crate) issues: crate::SnapshotVec<crate::DiagnosticIssue>,
     /// Optional reader-owned lookup into its existing record table. A snapshot
     /// retains the table and this stateless projection together.
     project: Option<fn(&ContainerConfigs, FrameId) -> Option<RecordMetadata>>,
@@ -67,7 +70,7 @@ pub struct ContainerConfigs {
     /// packets must be assembled, validated or mapped to their original bytes.
     pub(crate) packet_units: Option<fn(&ContainerConfigs, UnitInput<'_>) -> Projection>,
     pub(crate) video: crate::video::Bindings,
-    pub(crate) annex_b: Option<Box<crate::TrackCapabilities>>,
+    pub(crate) video_track: Option<Box<crate::TrackCapabilities>>,
     pub(crate) video_metadata: imbl::HashSet<FrameId>,
     pub(crate) flv: flv::FlvConfigs,
     pub(crate) framing: Option<analyzer_core::FramingIndex>,
@@ -135,7 +138,7 @@ pub(crate) fn track_capabilities_mut(
     records
         .matroska
         .capabilities_mut(id)
-        .or_else(|| records.annex_b.as_deref_mut().filter(|_| id.0 == 0))
+        .or_else(|| records.video_track.as_deref_mut().filter(|_| id.0 == 0))
 }
 
 /// Project one record at a time. Indexing and published queries supply the

@@ -75,7 +75,20 @@ pub struct FLVTagHeader {
     pub timestamp: u32,
     /// 1-bit Filter flag indicating whether an encryption filter header precedes the tag payload.
     pub filter_enabled: bool,
-    // stream_id: u32, // always 0
+}
+
+/// Fixed tag prefix including the observed StreamID. Keep that reserved
+/// field available to transport taps without adding it to authored tags.
+#[derive(Debug)]
+pub struct TagPrefix {
+    pub header: FLVTagHeader,
+    pub stream_id: u32,
+}
+
+impl TagPrefix {
+    pub(crate) fn tag_len(&self) -> u32 {
+        FLVTagHeader::LEN as u32 + self.header.data_size
+    }
 }
 
 impl FLVTagHeader {

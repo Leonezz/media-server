@@ -1,7 +1,10 @@
-use super::requests::{CenterCommand, Cleanup, CleanupTicket, CommandQuota, acquire};
+use super::requests::{
+    CenterCommand, Charged, Cleanup, CleanupTicket, CommandQuota, TRACK_SNAPSHOT_BYTES, acquire,
+};
+use media_events::{PublicationInfo, StreamCapacity, SubscriptionInfo, Versioned};
 use std::sync::Arc;
 use stream_types::{PublicationKey, StreamIdentifier, SubscriptionId};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
@@ -12,9 +15,24 @@ use crate::{
 };
 
 type Reply<T> = oneshot::Sender<StreamCenterResult<T>>;
+pub(super) type StateReply<T> = Reply<Charged<Versioned<T>>>;
 
 #[derive(Debug)]
 pub enum StreamCenterEvent {
+    Publications {
+        result_sender: StateReply<Vec<PublicationInfo>>,
+    },
+    Publication {
+        key: PublicationKey,
+        result_sender: StateReply<PublicationInfo>,
+    },
+    Subscriptions {
+        key: PublicationKey,
+        result_sender: StateReply<Vec<SubscriptionInfo>>,
+    },
+    Capacity {
+        result_sender: Reply<StreamCapacity>,
+    },
     Publish {
         trace: observability::PublicationTrace,
         request: PublishRequest,
@@ -27,7 +45,7 @@ pub enum StreamCenterEvent {
     Describe {
         stream_id: StreamIdentifier,
         preferred_layer: Option<String>,
-        result_sender: Reply<(StreamDescription, OwnedSemaphorePermit)>,
+        result_sender: Reply<Charged<StreamDescription>>,
     },
     SelectLayer {
         key: PublicationKey,
@@ -47,6 +65,18 @@ pub enum StreamCenterEvent {
 impl StreamCenterEvent {
     pub(super) fn reject(self, error: StreamCenterError) {
         match self {
+            Self::Publications { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::Publication { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::Subscriptions { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::Capacity { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
             Self::Publish { result_sender, .. } => {
                 let _ = result_sender.send(Err(error));
             }
@@ -77,7 +107,7 @@ impl StreamCenterEvent {
                     crate::events::SubscribeCondition::Negotiated(..)
                 ) =>
             {
-                24 * 1024
+                TRACK_SNAPSHOT_BYTES
             }
             _ => 4 * 1024,
         }
@@ -85,8 +115,8 @@ impl StreamCenterEvent {
 
     fn reply_bytes(&self) -> u32 {
         match self {
-            // The source charges the extra description bytes before cloning.
-            Self::Subscribe { .. } | Self::SelectLayer { .. } => 24 * 1024,
+            // Owners charge variable-size descriptions and lists before cloning.
+            Self::Subscribe { .. } | Self::SelectLayer { .. } => TRACK_SNAPSHOT_BYTES,
             _ => 4 * 1024,
         }
     }
@@ -130,7 +160,10 @@ impl StreamCenterEvent {
             Self::SelectLayer {
                 key, target_layer, ..
             } => valid_id(&key.stream_id) && valid_text(target_layer),
-            Self::Validate { key, .. } => valid_id(&key.stream_id),
+            Self::Publications { .. } | Self::Capacity { .. } => true,
+            Self::Publication { key, .. }
+            | Self::Subscriptions { key, .. }
+            | Self::Validate { key, .. } => valid_id(&key.stream_id),
         }
     }
 }

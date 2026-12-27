@@ -272,8 +272,16 @@ impl InspectView {
     }
 }
 #[derive(WireSchema)]
-#[wire(name = "source")]
-#[wire_transient(unparsed)]
+#[wire(
+    name = "source",
+    local,
+    doc = "Source bytes outside a recognized syntax structure."
+)]
+#[wire_transient(
+    unparsed,
+    local,
+    doc = "Original byte range with no field interpretation."
+)]
 pub struct Raw;
 
 impl WireInspect for Raw {

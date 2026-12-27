@@ -530,7 +530,8 @@ mod tests {
     use crate::{PlainTextReader, WireSchema};
 
     #[derive(WireSchema)]
-    #[wire_transient(token)]
+    #[wire(local, doc = "XML cursor test input.")]
+    #[wire_transient(token, local, doc = "Original XML token.")]
     struct XmlTest {}
 
     #[test]

@@ -157,6 +157,29 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         Ok(value)
     }
 
+    fn trace_bit_range<T>(
+        &mut self,
+        field: FieldSpec,
+        read: impl FnOnce(&mut S) -> WireCodecResult<T>,
+    ) -> WireCodecResult<T> {
+        let (result, span) = self.read_spanned(field, BitCoding::Blob, read)?;
+        if !self.silent {
+            self.builder.push_node(
+                field.descriptor(),
+                None,
+                span,
+                BitCoding::Blob,
+                SyntaxValue::BytesRange {
+                    start: span.start.byte,
+                    len: span.byte_range().len() as u32,
+                },
+                None,
+                NodeStatus::Ok,
+            );
+        }
+        Ok(result)
+    }
+
     fn trace_primitive<T, F>(
         &mut self,
         field: FieldSpec,
@@ -310,22 +333,7 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
     }
 
     fn bit_range(&mut self, field: FieldSpec, count: u32) -> WireCodecResult<()> {
-        let ((), span) = self.read_spanned(field, BitCoding::Blob, |s| s.skip_bits(count))?;
-        if !self.silent {
-            self.builder.push_node(
-                field.descriptor(),
-                None,
-                span,
-                BitCoding::Blob,
-                SyntaxValue::BytesRange {
-                    start: span.start.byte,
-                    len: span.byte_range().len() as u32,
-                },
-                None,
-                NodeStatus::Ok,
-            );
-        }
-        Ok(())
+        self.trace_bit_range(field, |s| s.skip_bits(count))
     }
 
     fn u8_bits(&mut self, field: FieldSpec, count: u32) -> WireCodecResult<u8> {
@@ -546,6 +554,18 @@ impl<B: AsRef<[u8]>> RbspBitCursor for InspectBitReader<OwnedRbspBitReader<B>> {
     #[inline]
     fn more_rbsp_data(&self) -> bool {
         self.source.more_rbsp_data()
+    }
+
+    fn has_rbsp_stop_bit(&self) -> bool {
+        self.source.has_rbsp_stop_bit()
+    }
+
+    fn remaining_rbsp_bits(&self) -> WireCodecResult<u32> {
+        self.source.remaining_rbsp_bits()
+    }
+
+    fn rbsp_remainder(&mut self, field: FieldSpec) -> WireCodecResult<u32> {
+        self.trace_bit_range(field, |s| s.rbsp_remainder(field))
     }
 }
 

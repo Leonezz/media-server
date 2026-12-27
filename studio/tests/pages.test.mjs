@@ -46,6 +46,7 @@ test('Analyzer is a section of each landing page with local media and downloads 
     assert.equal(promo.uploadDate, '2026-12-21T19:18:24Z');
     assert.equal(promo.thumbnailUrl, origin + 'media/analyzer/' + lang + '/share.jpg');
     assert.equal(promo.contentUrl, origin + 'media/analyzer/' + lang + '/promo.mp4');
+    assert.equal(recording.uploadDate, '2026-12-26T09:18:04Z');
     assert.equal(recording.duration, 'PT48S');
     assert.equal(recording.thumbnailUrl, origin + 'media/analyzer/three-platforms.jpg');
     assert.equal(recording.contentUrl, origin + 'media/analyzer/three-platforms.mp4');

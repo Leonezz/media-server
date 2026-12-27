@@ -268,8 +268,9 @@ mod tests {
     use wire_codec::WireSchema;
 
     #[derive(WireSchema)]
-    #[wire_transient(input)]
-    #[wire_transient(consumer)]
+    #[wire(local, doc = "Example configuration history.")]
+    #[wire_transient(input, local, doc = "Input declaring the configured value.")]
+    #[wire_transient(consumer, local, doc = "Field using the active configuration.")]
     struct Example;
 
     #[test]
