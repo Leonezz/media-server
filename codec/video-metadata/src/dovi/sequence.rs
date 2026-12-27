@@ -135,6 +135,10 @@ pub struct Sequence {
     doc = "Selects the previous mapping ID instead of an inline mapping."
 )]
 #[wire_opaque(
+    unsupported_linear_interpolation,
+    doc = "Linear interpolation parameters and all dependent data up to the CRC."
+)]
+#[wire_opaque(
     missing_sequence_data,
     doc = "Mapping parameters that require a sequence from an earlier RPU."
 )]
@@ -264,7 +268,13 @@ impl BitInspectWith<Body> for VdrHeader {
                     prev_vdr_rpu_id: MappingId::read(c, Reference::F.prev_vdr_rpu_id)?,
                 })
             } else if let Some(sequence) = &sequence {
-                Mapping::Inline(c.scope(fields.mapping, |c| mapping::inline(c, sequence))?)
+                let inline = c.scope(fields.mapping, |c| mapping::inline(c, sequence))?;
+                if let mapping::Pieces::Interpolation { remaining_bits, .. } = &inline.pieces
+                    && *remaining_bits != 0
+                {
+                    c.bit_range(fields.unsupported_linear_interpolation, *remaining_bits)?;
+                }
+                Mapping::Inline(inline)
             } else {
                 Mapping::MissingSequence {
                     remaining_bits: remainder(c, fields.missing_sequence_data)?,

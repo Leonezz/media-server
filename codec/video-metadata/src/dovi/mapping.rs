@@ -4,7 +4,7 @@
 
 use super::{
     Coefficients, MappingId, Sequence,
-    sequence::{bounded, remainder},
+    sequence::{bounded, remaining},
 };
 use wire_codec::{BitCursor, FieldSpec, InspectLabel, WireCodecError, WireCodecResult, WireSchema};
 
@@ -42,10 +42,6 @@ pub struct Reference {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::DOVI_MAPPING_3_5)]
-#[wire_opaque(
-    unsupported_linear_interpolation,
-    doc = "Linear interpolation parameters and all dependent data up to the CRC."
-)]
 pub struct Inline {
     #[wire(doc = "Identifier of the new mapping in the VDR mapping namespace.")]
     pub vdr_rpu_id: MappingId,
@@ -61,7 +57,7 @@ pub struct Inline {
     pub num_x_partitions_minus1: u64,
     #[wire(doc = "Vertical mapping partition count minus one.")]
     pub num_y_partitions_minus1: u64,
-    #[wire(doc = "Piecewise mapping functions and any residual parameters.")]
+    #[wire(doc = "Piecewise reshaping functions for each component.")]
     pub pieces: Pieces,
 }
 
@@ -122,6 +118,7 @@ pub enum Pieces {
     Interpolation {
         prefix: [Curve; COMPONENTS],
         component: u8,
+        /// Undelimited RPU tail, potentially including display metadata.
         remaining_bits: u32,
     },
 }
@@ -328,27 +325,35 @@ fn pieces(
     let mut curve = pivots.each_ref().map(|p| Curve {
         piece: Vec::with_capacity(p.pivot.len() - 1),
     });
-    for (index, (table, out)) in pivots.iter().zip(&mut curve).enumerate() {
-        let complete = c.scope_indexed(f.curve, index as u32, |c| -> WireCodecResult<bool> {
-            for i in 0..table.pivot.len() - 1 {
-                let Some(value) = c.scope_indexed(Curve::F.piece, i as u32, |c| {
-                    piece(c, sequence.coefficients)
-                })?
-                else {
-                    return Ok(false);
-                };
-                out.piece.push(value);
+    let interrupted = c.scope(Inline::F.pieces, |c| -> WireCodecResult<_> {
+        for (index, (table, out)) in pivots.iter().zip(&mut curve).enumerate() {
+            let complete =
+                c.scope_indexed(f.curve, index as u32, |c| -> WireCodecResult<bool> {
+                    for i in 0..table.pivot.len() - 1 {
+                        let Some(value) = c.scope_indexed(Curve::F.piece, i as u32, |c| {
+                            piece(c, sequence.coefficients)
+                        })?
+                        else {
+                            return Ok(false);
+                        };
+                        out.piece.push(value);
+                    }
+                    Ok(true)
+                })?;
+            if !complete {
+                return Ok(Some(index as u8));
             }
-            Ok(true)
-        })?;
-        if !complete {
-            return Ok(Pieces::Interpolation {
-                prefix: curve,
-                component: index as u8,
-                remaining_bits: remainder(c, Inline::F.unsupported_linear_interpolation)?,
-            });
         }
+        Ok(None)
+    })?;
+    if let Some(component) = interrupted {
+        return Ok(Pieces::Interpolation {
+            prefix: curve,
+            component,
+            remaining_bits: remaining(c)?,
+        });
     }
+    // NLQ belongs to the inline mapping, outside the curve tables.
     let nlq = if sequence.disable_residual_flag {
         None
     } else {
@@ -405,7 +410,7 @@ pub(super) fn inline(c: &mut impl BitCursor, sequence: &Sequence) -> WireCodecRe
         .transpose()?;
     let num_x_partitions_minus1 = c.ue(f.num_x_partitions_minus1)?;
     let num_y_partitions_minus1 = c.ue(f.num_y_partitions_minus1)?;
-    let pieces = c.scope(f.pieces, |c| pieces(c, sequence, &component_pivots))?;
+    let pieces = pieces(c, sequence, &component_pivots)?;
     Ok(Box::new(Inline {
         vdr_rpu_id,
         mapping_color_space,

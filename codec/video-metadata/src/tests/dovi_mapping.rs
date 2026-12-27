@@ -121,6 +121,11 @@ fn mixed_pieces_and_nlq_keep_signed_and_unsigned_coefficients() {
     assert_eq!(nlq.linear_deadzone_slope, unsigned(0, 8));
     assert_eq!(nlq.linear_deadzone_threshold, unsigned(0, 9));
     for (tree, start) in trees.iter().zip([BitPos::new(36, 6), BitPos::new(47, 2)]) {
+        let mapping = tree.find_by_path("rpu_data_mapping").unwrap();
+        let pieces = tree.find_by_path("rpu_data_mapping.pieces").unwrap();
+        let nlq = tree.find_by_path("nlq[0]").unwrap();
+        assert_eq!(pieces.span.end, nlq.span.start);
+        assert_eq!(nlq.parent, Some(mapping.id));
         let node = tree
             .find_by_path("curve[1].piece[0].order[0].mmr_coef[0].value")
             .unwrap();
@@ -274,4 +279,33 @@ fn unresolved_syntax_retains_its_own_range_and_still_checks_integrity() {
             NodeStatus::Invalid
         );
     }
+}
+
+#[test]
+fn an_interrupted_curve_does_not_claim_the_following_display_syntax() {
+    // The DM flag is set. The unknown interpolation suffix, any following
+    // display syntax and padding have no independently locatable boundary.
+    let input = [
+        0x19, 0x08, 0x09, 0x08, 0x40, 0xe4, 0xd9, 0x42, 0x82, 0x1a, 0x00, 0x15, 0x5a, 0xaa, 0x00,
+        0x7f, 0xf0, 0x03, 0xff, 0x00, 0x07, 0xfe, 0xd7, 0x28, 0x00, 0xaa, 0x63, 0x7b, 0xf4, 0x27,
+        0x80,
+    ];
+    let report = dovi::inspect_nalu(&input);
+    assert_eq!(report.parsed.unwrap(), dovi::decode_nalu(&input).unwrap());
+    let tree = &report.tree;
+    continuous(tree);
+    let map = tree.find_by_path("rpu_data_mapping").unwrap();
+    let flag = tree.find_by_path("linear_interp_flag").unwrap();
+    let tail = tree
+        .find_by_path("unsupported_linear_interpolation")
+        .unwrap();
+    assert_eq!(map.span.end, flag.span.end);
+    assert_eq!(map.parent, tail.parent);
+    assert_eq!(tail.span.start, map.span.end);
+    assert_eq!(tail.span.effective_bits, 24);
+    assert_eq!(
+        tail.span.end,
+        tree.find_by_path("rpu_data_crc32").unwrap().span.start
+    );
+    assert!(tail.is_opaque());
 }
