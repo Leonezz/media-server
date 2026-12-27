@@ -1,10 +1,14 @@
 [package]
 name = "codec-flac"
-description = "FLAC stream metadata, frames and sample positions (RFC 9639)"
+description = "FLAC frame inspection and native integer PCM reconstruction (RFC 9639)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+
+[features]
+default = []
+decode = []
 
 [dependencies]
 bytes = { workspace = true }
