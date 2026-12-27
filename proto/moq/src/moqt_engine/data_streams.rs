@@ -1189,6 +1189,10 @@ impl MoqtSessionEngine {
             if before == self.pending_actions.len() {
                 self.pending_actions
                     .push(MoqtTransportAction::CancelPendingSubgroup { key });
+            } else if let Some(id) = self.egress_owner(key.track_alias) {
+                // We withdrew this open before the driver saw it, so no
+                // subsequent stream callback can release a waiting PUBLISH_DONE.
+                self.send_done_if_drained(id);
             }
         }
         true

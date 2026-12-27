@@ -1,17 +1,17 @@
 //! PUBLISH_DONE crosses independent QUIC streams. Count opens, not objects
 //! or enqueued writes. Inbound state survives the response stream's FIN.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 
 use moq_formats::{
     primitives::RequestId,
     transport::{
-        error_codes::PublishDoneCode,
+        error_codes::{PublishDoneCode, SessionErrorCode},
         messages::{PublishDoneMessage, RequestStreamMessage},
     },
 };
 use moq_quinn_proto::StreamId;
 
-use super::{MoqtSessionEngine, Phase, Role};
+use super::{MAX_PENDING_STREAMS, MoqtSessionEngine, Phase, Role};
 use crate::moqt_engine::{
     MoqtSessionEvent, MoqtTransportAction, OutboundSubgroupKey, OutboundUniContext,
 };
@@ -32,11 +32,37 @@ impl StreamKey {
     }
 }
 
+/// The driver can still own a cancelled open when a replacement with the
+/// same key is handed off. Its callbacks consume those opens in FIFO order.
+/// The usual single-open case needs no separate heap allocation.
+#[derive(Debug)]
+struct PendingOpens {
+    first: RequestId,
+    replacements: VecDeque<RequestId>,
+}
+
 /// A pending QUIC open can be withdrawn without ever contributing to Stream Count.
 #[derive(Debug, Default)]
 pub(in crate::moqt_engine) struct OutboundDelivery {
-    opening: HashMap<StreamKey, RequestId>,
+    opening: HashMap<StreamKey, PendingOpens>,
     active: HashMap<StreamId, RequestId>,
+}
+
+impl OutboundDelivery {
+    fn take_open(&mut self, context: &OutboundUniContext) -> Option<RequestId> {
+        let Entry::Occupied(mut entry) = self.opening.entry(StreamKey::from_context(context)?)
+        else {
+            return None;
+        };
+        let pending = entry.get_mut();
+        let owner = pending.first;
+        if let Some(next) = pending.replacements.pop_front() {
+            pending.first = next;
+        } else {
+            entry.remove();
+        }
+        Some(owner)
+    }
 }
 
 impl MoqtSessionEngine {
@@ -53,22 +79,36 @@ impl MoqtSessionEngine {
                 && let Some(key) = StreamKey::from_context(context)
                 && let Some(id) = self.stream_owner(key)
             {
-                self.delivery.opening.insert(key, id);
+                match self.delivery.opening.entry(key) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(PendingOpens {
+                            first: id,
+                            replacements: VecDeque::new(),
+                        });
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let queue = &mut entry.get_mut().replacements;
+                        if queue.len() >= MAX_PENDING_STREAMS - 1 {
+                            return self.fail_session(
+                                SessionErrorCode::InternalError,
+                                "pending stream replacement capacity exhausted",
+                            );
+                        }
+                        queue.push_back(id);
+                    }
+                }
             }
         }
     }
 
     pub(crate) fn abandon_pending_stream(&mut self, context: &OutboundUniContext) {
-        if let Some(key) = StreamKey::from_context(context)
-            && let Some(id) = self.delivery.opening.remove(&key)
-        {
+        if let Some(id) = self.delivery.take_open(context) {
             self.send_done_if_drained(id);
         }
     }
 
     pub(crate) fn note_outbound_stream(&mut self, context: &OutboundUniContext, sid: StreamId) {
-        if let Some(key) = StreamKey::from_context(context)
-            && let Some(id) = self.delivery.opening.remove(&key)
+        if let Some(id) = self.delivery.take_open(context)
             && let Some(sub) = self.subscriptions.get_mut(&id)
         {
             self.delivery.active.insert(sid, id);
@@ -110,7 +150,7 @@ impl MoqtSessionEngine {
         self.send_done_if_drained(id);
     }
 
-    fn send_done_if_drained(&mut self, id: RequestId) {
+    pub(in crate::moqt_engine) fn send_done_if_drained(&mut self, id: RequestId) {
         let Some(sub) = self.subscriptions.get(&id) else {
             return;
         };
@@ -121,8 +161,8 @@ impl MoqtSessionEngine {
             .delivery
             .opening
             .values()
-            .chain(self.delivery.active.values())
-            .any(|&owner| owner == id)
+            .any(|owners| owners.first == id || owners.replacements.contains(&id))
+            || self.delivery.active.values().any(|&owner| owner == id)
             || self.pending_actions.iter().any(|action| match action {
                 MoqtTransportAction::OpenUniDataStream { context, .. } => {
                     StreamKey::from_context(context).and_then(|key| self.stream_owner(key))

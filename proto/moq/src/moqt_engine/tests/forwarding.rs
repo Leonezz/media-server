@@ -506,6 +506,106 @@ fn expired_datagrams_and_unallocated_subgroups_never_reach_transport() {
     }
 }
 
+fn assert_done(tx: &mut MoqtSessionEngine, id: RequestId, stream: StreamId, count: u64) {
+    let actions = tx.drain_actions();
+    let [
+        MoqtTransportAction::WriteStream {
+            stream_id,
+            bytes,
+            fin: true,
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(*stream_id, stream);
+    let RequestStreamMessage::PublishDone(done) =
+        RequestStreamMessage::decode_exact(bytes.clone()).unwrap()
+    else {
+        panic!("missing PUBLISH_DONE");
+    };
+    assert_eq!(done.status_code, PublishDoneCode::TrackEnded);
+    assert_eq!(done.stream_count, count);
+    assert!(!tx.peer_request_active(id));
+    assert!(tx.drain_actions().is_empty());
+}
+
+#[test]
+fn expiry_before_open_handoff_completes_a_finishing_subscription() {
+    for fin_timeout in [false, true] {
+        let (_, mut tx, id, alias) = opaque_pair();
+        let stream = tx.request_stream(id).unwrap();
+        let deadline = tx.now + Duration::from_millis(10);
+        let first = opaque(source(1, true), 0);
+        let key = OutboundSubgroupKey {
+            track_alias: alias,
+            group_id: first.location.group,
+            subgroup_id: SubgroupId(1),
+        };
+        assert!(
+            tx.forward_object(
+                alias,
+                &first,
+                Default::default(),
+                GroupOrder::Ascending,
+                (!fin_timeout).then_some(deadline),
+            )
+            .unwrap()
+        );
+        tx.finish_subgroup_stream(key, fin_timeout.then_some(deadline));
+        tx.finish_subscription(id, PublishDoneCode::TrackEnded);
+        assert!(tx.peer_request_active(id));
+        assert_eq!(tx.next_timeout(), Some(deadline));
+        // The first action pump runs too late to hand this open to QUIC.
+        tx.set_now(deadline);
+        assert_done(&mut tx, id, stream, 0);
+        assert_eq!(tx.next_timeout(), None);
+        assert!(tx.outbound_subgroups.is_empty());
+        assert!(tx.stopped_subgroups.is_empty());
+    }
+}
+
+#[test]
+fn replacing_a_credit_blocked_subgroup_counts_only_the_stream_that_opens() {
+    let (_, mut tx, id, alias) = opaque_pair();
+    let stream = tx.request_stream(id).unwrap();
+    assert!(send(&mut tx, alias, &opaque(source(1, true), 0)));
+    let first = tx.drain_actions();
+    let [MoqtTransportAction::OpenUniDataStream { context: old, .. }] = first.as_slice() else {
+        panic!("{first:?}");
+    };
+    let OutboundUniContext::Subgroup { key, .. } = old else {
+        panic!()
+    };
+    let deadline = tx.now + Duration::from_millis(10);
+    tx.finish_subgroup_stream(*key, Some(deadline));
+    tx.handle_timeout(deadline);
+    // The replacement is handed off in the same batch as the cancellation.
+    assert!(send(&mut tx, alias, &opaque(source(1, false), 1)));
+    tx.finish_subscription(id, PublishDoneCode::TrackEnded);
+    let actions = tx.drain_actions();
+    let [
+        MoqtTransportAction::CancelPendingSubgroup { key: cancelled },
+        MoqtTransportAction::OpenUniDataStream { context: new, .. },
+    ] = actions.as_slice()
+    else {
+        panic!("{actions:?}");
+    };
+    assert_eq!(cancelled, key);
+    assert_eq!(new, old);
+    tx.abandon_pending_stream(old);
+    assert!(tx.drain_actions().is_empty());
+    let sid = data_stream(Side::Server, 0);
+    tx.note_outbound_stream(new, sid);
+    tx.register_opened_uni_stream(new, sid);
+    assert!(matches!(tx.drain_actions().as_slice(), [
+        MoqtTransportAction::WriteStream { stream_id, fin: true, .. }
+    ] if *stream_id == sid));
+    tx.notify_uni_stream_flushed(sid);
+    tx.end_outbound_stream(sid);
+    assert_done(&mut tx, id, stream, 1);
+}
+
 #[test]
 fn publisher_and_subscriber_timeout_values_combine_after_first_object_overrides() {
     use moq_formats::transport::kvp::ObjectPropertySummary;
