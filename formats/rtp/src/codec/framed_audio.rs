@@ -1,5 +1,5 @@
 //! RTP framing only. The track adapter validates and splits the compressed frames.
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, TextCursor,
     TextFieldError, TextInspect, WireDecode, WireEncode, WireInspect, WireSchema,
@@ -257,7 +257,7 @@ impl WireEncode for Ac3Payload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_util::bytes::BytesMut;
+    use bytes::BytesMut;
     use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireCodecError};
 
     fn segmented(raw: &[u8], split: usize) -> std::collections::VecDeque<u8> {

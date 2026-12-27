@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use tokio_util::bytes::BytesMut;
+use bytes::BytesMut;
 use wire_codec::{ByteReader, ByteWriter};
 
 use crate::{

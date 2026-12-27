@@ -3,6 +3,7 @@ pub use parameter_sets::{InbandAvcParameterSets, InbandParameterSets};
 pub mod reader;
 pub mod writer;
 
+use bytes::Bytes;
 use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
     seq::{Av1Profile, Av1SequenceHeader, inspect_av1_sample},
@@ -25,7 +26,6 @@ use codec_vp9::{
     header::{Vp9IntraFrameInfo, Vp9Profile},
 };
 use codec_vvc::{VvcAccessUnit, VvcConfig};
-use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireEncode};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -638,7 +638,7 @@ mod tests {
 
         let dim = NonZeroU32::new(64).unwrap();
         let sps = HevcSps::minimal_main(dim, dim, Default::default());
-        let mut other = sps;
+        let mut other = sps.clone();
         other.pic_width_in_luma_samples = NonZeroU32::new(128).unwrap();
         let upper = |mut n: codec_hevc::nalu::HevcNalUnit| {
             n.header.layer_id = HevcLayerId::try_new(1).unwrap();
@@ -659,7 +659,7 @@ mod tests {
         let VideoConfig::Hevc(active) = VideoConfig::try_from(record.clone()).unwrap() else {
             unreachable!()
         };
-        assert_eq!(active.sps, Some(sps));
+        assert_eq!(active.sps.as_ref(), Some(&sps));
         assert_eq!(active.hvcc.as_ref(), Some(&record));
         assert!(!active.has_vps());
         assert!(!active.has_pps());
@@ -707,7 +707,7 @@ mod tests {
 
         let dim = NonZeroU32::new(192).unwrap();
         let sps = HevcSps::minimal_main(dim, dim, Default::default());
-        let mut other = sps;
+        let mut other = sps.clone();
         other.sps_id = HevcSpsId::try_new(1).unwrap();
         other.pic_width_in_luma_samples = NonZeroU32::new(384).unwrap();
         let mut record = HevcDecoderConfigurationRecord::try_from_parameter_sets(

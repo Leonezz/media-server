@@ -571,6 +571,8 @@ impl HttpFmp4DemuxEngine {
                 }
             },
         );
+        // Committed boxes can precede a rejected suffix, even in one chunk.
+        yams_diagnostics::log_samples!(fmp4.take_diagnostics());
 
         for frame in &self.raw_frames {
             match frame {

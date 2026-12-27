@@ -519,6 +519,40 @@ mod tests {
         },
         video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
     };
+
+    #[test]
+    fn hevc_retention_counts_each_owned_profile_table() {
+        use codec_common::video::HevcVideoConfig;
+        // Two parameter sets with six temporal slots each. Even slots
+        // without optional profiles take up space in the retained table.
+        let vps = Bytes::from_static(&[
+            64, 1, 12, 13, 255, 255, 1, 96, 0, 0, 3, 0, 176, 0, 0, 3, 0, 0, 3, 0, 120, 0, 0, 44, 9,
+        ]);
+        let sps = Bytes::from_static(&[
+            66, 1, 13, 1, 96, 0, 0, 3, 0, 176, 0, 0, 3, 0, 0, 3, 0, 120, 0, 0, 160, 32, 129, 5,
+            148, 191, 194, 8,
+        ]);
+        let mut parsed = HevcVideoConfig::from_parameter_sets(&[vps], &[sps], &[])
+            .unwrap()
+            .unwrap();
+        parsed.hvcc = None;
+        let slots = parsed.sps.as_ref().unwrap().profile_tier_level.sub_layers();
+        assert_eq!(slots.len(), 6);
+        let tables = 2 * size_of_val(slots);
+        let frame = MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(parsed.into()),
+            layer_id: None,
+        };
+        assert_eq!(
+            frame.retained_bytes(),
+            size_of::<MediaFrame>()
+                + size_of::<VideoConfig>()
+                + size_of::<HevcVideoConfig>()
+                + tables
+        );
+    }
+
     fn video(time: u64, key: bool, rid: &str) -> MediaFrame {
         MediaFrame::Video {
             frame_info: VideoFrameInfo::new(

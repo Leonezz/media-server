@@ -24,7 +24,7 @@ fn inspect(bytes: &[u8]) -> SyntaxTree {
     let mut plain = MsbBitReader::new(bytes);
     let value = registered(&mut plain);
     let escaped = rbsp_vec_to_ebsp_bytes(bytes.to_vec());
-    let report = inspect_rbsp(Registered::SCHEMA.root, &escaped, |c| registered(c));
+    let report = inspect_rbsp(RegisteredData::SCHEMA.root, &escaped, |c| registered(c));
     match (&value, &report.parsed) {
         (Ok(a), Ok(b)) => assert_eq!(a, b),
         (Err(a), Err(b)) => assert_eq!(std::mem::discriminant(a), std::mem::discriminant(b)),
@@ -150,7 +150,16 @@ fn known_applications_are_bounded_and_future_versions_do_not_use_the_v1_layout()
     let future = inspect(&invalid);
     assert!(future.diagnostics.is_empty() && future.find_by_path("num_windows").is_none());
     let mut plain = MsbBitReader::new(&invalid);
-    assert_eq!(registered(&mut plain).unwrap(), RegisteredData::Other);
+    let future = registered(&mut plain).unwrap();
+    assert!(matches!(
+        future.provider.unwrap().data,
+        ProviderData::Cta(Cta {
+            hdr10_plus: Some(hdr10plus::Application4::Future {
+                application_version: 2
+            }),
+            ..
+        })
+    ));
     assert_eq!(plain.position_bits(), 7 * 8);
     let mut bad_grid = MULTI.to_vec();
     bad_grid[30] &= 0x0f;
@@ -250,19 +259,23 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
     // Same synthetic RPU in an unaligned EMDF payload and an escaped NAL.
     let t35 = EMDF;
     let nalu = [0x19, 8, 9, 8, 0x40, 0, 0, 3, 1, 0x80];
-    let header = dovi::RpuHeader::Vdr {
+    let header = dovi::RpuHeader::Vdr(dovi::VdrHeader {
         rpu_format: 18,
         vdr_rpu_profile: 1,
         vdr_rpu_level: 0,
         vdr_seq_info_present_flag: true,
-    };
+    });
     let nal = dovi::inspect_nalu(&nalu);
     assert_eq!(nal.parsed.unwrap(), header);
     assert_eq!(dovi::decode_nalu(&nalu).unwrap(), header);
-    assert_eq!(
-        registered(&mut MsbBitReader::new(&t35)).unwrap(),
-        RegisteredData::DolbyVision(header)
-    );
+    let data = registered(&mut MsbBitReader::new(&t35)).unwrap();
+    let ProviderData::Dolby(dolby) = data.provider.unwrap().data else {
+        panic!()
+    };
+    assert_eq!(dolby.dolby_provider_code, DOLBY_EMDF);
+    let envelope = dolby.dolby_vision.unwrap();
+    assert_eq!(envelope.rpu, header);
+    assert_eq!(envelope.emdf_payload_size, 8);
     let emdf = inspect(&t35);
     // The wire name is shared, the code space and field widths are not.
     let hdr = inspect(HDR);
@@ -285,6 +298,7 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
     }
     for tree in [&emdf, &nal.tree] {
         let field = tree.find_by_path("vdr_rpu_profile").unwrap();
+        assert_eq!(field.role(), wire_codec::FieldRole::Stored);
         let source = field.semantics().refs().next().unwrap().spec;
         assert_eq!(source, &media_standards::DOVI_RPU_HEADER_3_5);
         assert_eq!(
@@ -319,6 +333,171 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
         assert_eq!(
             dovi::inspect_nalu(&nalu[..end]).tree.root().unwrap().status,
             NodeStatus::Truncated
+        );
+    }
+}
+
+#[test]
+fn registered_captions_preserve_flags_and_invalid_constructs_without_consuming_the_tail() {
+    let bytes = [
+        0xb5, 0, 0x31, b'G', b'A', b'9', b'4', 3, 0xe2, 0xff, 0xfc, 0x94, 0x2c, 0xfb, 0x30, 0xa1,
+        0xff, 0x88,
+    ];
+    let mut plain = MsbBitReader::new(&bytes);
+    let data = registered(&mut plain).unwrap();
+    assert_eq!(plain.position_bits(), 17 * 8);
+    assert_eq!(data.itu_t_t35_country_code, 0xb5);
+    assert_eq!(data.itu_t_t35_country_code_extension_byte, None);
+    let provider = data.provider.unwrap();
+    assert_eq!(provider.itu_t_t35_provider_code, 0x31);
+    let ProviderData::Atsc(atsc) = provider.data else {
+        panic!()
+    };
+    assert_eq!(atsc.user_identifier, u32::from_be_bytes(*b"GA94"));
+    assert_eq!(atsc.user_data_type_code, Some(3));
+    let cc = atsc.cc_data.unwrap();
+    assert!(cc.reserved && cc.process_cc_data_flag && cc.additional_data_flag);
+    assert_eq!(cc.reserved_byte, 0xff);
+    assert_eq!(
+        cc.cc_construct,
+        [
+            CaptionConstruct {
+                cc_valid: true,
+                cc_type: CaptionType::NtscField1,
+                cc_data_1: 0x94,
+                cc_data_2: 0x2c
+            },
+            CaptionConstruct {
+                cc_valid: false,
+                cc_type: CaptionType::DtvccPacketStart,
+                cc_data_1: 0x30,
+                cc_data_2: 0xa1
+            },
+        ]
+    );
+    let tree = inspect(&bytes[..17]);
+    continuous(&tree);
+    let kind = tree
+        .find_by_path("cc_data.cc_construct[1].cc_type")
+        .unwrap();
+    assert_eq!(kind.role(), wire_codec::FieldRole::Stored);
+    assert_eq!(kind.span.start, BitPos::new(13, 6));
+    assert_eq!(kind.span.effective_bits, 2);
+    assert_eq!(tree.node_at_bit(kind.span.start), BitHit::Node(kind.id));
+    assert_eq!(
+        tree.find_by_path("cc_count").unwrap().role(),
+        wire_codec::FieldRole::Transient
+    );
+    for end in 0..17 {
+        let partial = inspect(&bytes[..end]);
+        assert_eq!(
+            partial.root().unwrap().status,
+            NodeStatus::Truncated,
+            "{end}"
+        );
+    }
+    let mut bad = bytes;
+    bad[13] &= 0x7f;
+    let tree = inspect(&bad);
+    assert_eq!(
+        tree.find_by_path("cc_construct[1].marker_bits")
+            .unwrap()
+            .status,
+        NodeStatus::Invalid
+    );
+}
+
+#[test]
+fn identifiers_survive_unknown_providers_and_partially_known_applications() {
+    let mut extension = MsbBitReader::new(&[0xff, 0x15, 0xb5]);
+    let data = registered(&mut extension).unwrap();
+    assert_eq!(data.itu_t_t35_country_code_extension_byte, Some(0x15));
+    assert!(data.provider.is_none());
+    assert_eq!(extension.position_bits(), 16);
+    let mut unknown = MsbBitReader::new(&[0xb5, 0xfe, 0x43, 1]);
+    let data = registered(&mut unknown).unwrap().provider.unwrap();
+    assert_eq!(data.itu_t_t35_provider_code, 0xfe43);
+    assert_eq!(data.data, ProviderData::Unknown);
+    assert_eq!(unknown.position_bits(), 24);
+    let mut atsc = MsbBitReader::new(&[0xb5, 0, 0x31, b'G', b'A', b'9', b'5', 3]);
+    let data = registered(&mut atsc).unwrap().provider.unwrap();
+    assert_eq!(
+        data.data,
+        ProviderData::Atsc(Atsc {
+            user_identifier: u32::from_be_bytes(*b"GA95"),
+            user_data_type_code: None,
+            cc_data: None
+        })
+    );
+    assert_eq!(atsc.position_bits(), 56);
+}
+
+#[test]
+fn hdr_metadata_joins_the_three_runs_by_window_index() {
+    fn parse(bytes: &[u8]) -> Hdr10Plus {
+        let data = registered(&mut MsbBitReader::new(bytes)).unwrap();
+        let ProviderData::Cta(Cta {
+            hdr_provider_code: 1,
+            application_identifier: Some(4),
+            hdr10_plus: Some(hdr10plus::Application4::Known(hdr)),
+        }) = data.provider.unwrap().data
+        else {
+            panic!()
+        };
+        hdr
+    }
+    let hdr = parse(HDR);
+    assert_eq!(hdr.application_version, 1);
+    assert_eq!(hdr.windows.len(), 1);
+    assert_eq!(hdr.targeted_system_display_maximum_luminance, 1000);
+    assert!(hdr.targeted_system_display_actual_peak_luminance.is_none());
+    let first = &hdr.windows[0];
+    assert_eq!(first.window, None);
+    assert_eq!(
+        first.statistics.maxscl.map(|v| v.maximum),
+        [50000, 40000, 30000]
+    );
+    assert_eq!(first.statistics.average_maxrgb, 20000);
+    assert_eq!(
+        first.statistics.distribution[1].distribution_maxrgb_percentages,
+        95
+    );
+    let curve = first.mapping.tone_mapping.as_ref().unwrap();
+    assert_eq!((curve.knee_point_x, curve.knee_point_y), (800, 900));
+    assert_eq!(curve.bezier_curve_anchors[1].anchor, 600);
+    assert_eq!(first.mapping.color_saturation_weight, Some(8));
+    let multi = parse(MULTI);
+    assert_eq!(multi.windows.len(), 2);
+    assert_eq!(multi.windows[0].window, None);
+    let window = multi.windows[1].window.unwrap();
+    assert_eq!(window.window_upper_left_corner_y, 1);
+    assert_eq!(window.window_lower_right_corner_x, 2);
+    assert_eq!(window.center_of_ellipse_y, 5);
+    assert_eq!(multi.windows[1].mapping.color_saturation_weight, Some(15));
+    for grid in [
+        multi.targeted_system_display_actual_peak_luminance,
+        multi.mastering_display_actual_peak_luminance,
+    ] {
+        let rows = grid.unwrap().row;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].column[1].peak_luminance, 3);
+    }
+    let tree = inspect(MULTI);
+    for name in [
+        "window[1].center_of_ellipse_y",
+        "statistics[1].average_maxrgb",
+        "mapping[1].color_saturation_weight",
+    ] {
+        assert_eq!(
+            tree.find_by_path(name).unwrap().role(),
+            wire_codec::FieldRole::Stored
+        );
+    }
+    for end in 0..MULTI.len() {
+        assert_eq!(
+            inspect(&MULTI[..end]).root().unwrap().status,
+            NodeStatus::Truncated,
+            "{end}"
         );
     }
 }

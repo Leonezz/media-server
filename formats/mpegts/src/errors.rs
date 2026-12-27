@@ -222,3 +222,12 @@ impl Diagnostic for MpegTsFormatError {
         })
     }
 }
+
+impl From<mpeg2_formats::TimestampError> for MpegTsFormatError {
+    fn from(error: mpeg2_formats::TimestampError) -> Self {
+        match error {
+            mpeg2_formats::TimestampError::Wire(error) => Self::Wire(error),
+            mpeg2_formats::TimestampError::InvalidMarker { .. } => Self::PesMarkerBits,
+        }
+    }
+}

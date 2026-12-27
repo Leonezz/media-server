@@ -3,6 +3,7 @@
 //! resolve, and an explicit parsed parameter must match its own ID in the record.
 use std::collections::HashMap;
 
+use bytes::Bytes;
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, errors::H264CodecError,
     nalu::NalUnit, nalu_type::NALUType, slice::AvcParameterSets,
@@ -15,7 +16,6 @@ use codec_hevc::{
     slice::HevcParameterSets,
 };
 use codec_vp8::vpcc::VpCodec;
-use tokio_util::bytes::Bytes;
 use wire_codec::{BitEncode, BitWrite, MsbBitWriter, WireDecode, WireEncode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -369,7 +369,9 @@ fn read_hevc_parameters<'a>(
     let mut vps = HashMap::new();
     let mut sps = HashMap::new();
     let mut pps = HashMap::new();
-    let mut first = HevcVideoConfig::default();
+    let mut first_vps = None;
+    let mut first_sps = None;
+    let mut first_pps = None;
     let mut seen = HashMap::new();
     for (array, (kind, nalus)) in arrays.into_iter().enumerate() {
         for (index, raw) in nalus.iter().enumerate() {
@@ -389,21 +391,24 @@ fn read_hevc_parameters<'a>(
                 Ok(Some(match kind {
                     HevcNaluType::VpsNut => {
                         let v = HevcVps::from_nalu(&unit)?;
-                        first.vps.get_or_insert(v);
-                        vps.insert(v.vps_id, v);
-                        v.vps_id.get()
+                        let id = v.vps_id;
+                        first_vps.get_or_insert(id);
+                        vps.insert(id, v);
+                        id.get()
                     }
                     HevcNaluType::SpsNut => {
                         let s = HevcSps::from_nalu(&unit)?;
-                        first.sps.get_or_insert(s);
-                        sps.insert(s.sps_id, s);
-                        s.sps_id.get()
+                        let id = s.sps_id;
+                        first_sps.get_or_insert(id);
+                        sps.insert(id, s);
+                        id.get()
                     }
                     HevcNaluType::PpsNut => {
                         let p = HevcPps::from_nalu(&unit)?;
-                        first.pps.get_or_insert(p);
-                        pps.insert(p.pps_id, p);
-                        p.pps_id.get()
+                        let id = p.pps_id;
+                        first_pps.get_or_insert(id);
+                        pps.insert(id, p);
+                        id.get()
                     }
                     _ => return Ok(None),
                 }))
@@ -480,13 +485,25 @@ fn read_hevc_parameters<'a>(
             target_id: p.sps_id.get(),
         });
     }
-    if let Some(p) = first.pps {
-        first.sps = sps.get(&p.sps_id).copied();
-    }
-    if let Some(s) = first.sps {
-        first.vps = vps.get(&s.vps_id).copied();
-    }
-    Ok(first)
+    // Move the selected chain out of the checked tables. Its sub-layer
+    // profiles may own storage, so no additional copies are needed.
+    let pps = first_pps.and_then(|id| pps.remove(&id));
+    let sps = pps
+        .as_ref()
+        .map(|p| p.sps_id)
+        .or(first_sps)
+        .and_then(|id| sps.remove(&id));
+    let vps = sps
+        .as_ref()
+        .map(|s| s.vps_id)
+        .or(first_vps)
+        .and_then(|id| vps.remove(&id));
+    Ok(HevcVideoConfig {
+        vps,
+        sps,
+        pps,
+        hvcc: None,
+    })
 }
 
 /// A parameter set following the first slice belongs to a later picture.

@@ -9,14 +9,14 @@ use codec_common::{
 };
 use media_core::MediaFrame;
 use mpegps_formats::{
-    ProgramStreamMap, PsPackHeader, PsPesPacket, PsStreamBound, PsSystemHeader, PtsDtsFlags,
-    ScrClock, stream_id, stream_type,
+    ProgramStreamMap, PsPackHeader, PsPesPacket, PsStreamBound, PsSystemHeader, ScrClock,
+    stream_id, stream_type,
 };
 use wire_codec::WireEncode;
 
 use crate::{
-    clock::ns_to_ps_ticks,
     errors::{MpegPsAdapterError, MpegPsAdapterResult},
+    ns_to_ps_ticks,
 };
 
 /// Maximum single PES packet payload before splitting into continuation PES packets.
@@ -310,15 +310,10 @@ impl MpegPsMuxer {
             let end = (offset + MAX_PES_PAYLOAD_BYTES).min(payload.len());
             let chunk = &payload[offset..end];
             let (p, d) = if first { (pts, dts) } else { (None, None) };
-            let flags = match (p, d) {
-                (Some(_), Some(_)) => PtsDtsFlags::PtsAndDts,
-                (Some(_), None) => PtsDtsFlags::PtsOnly,
-                _ => PtsDtsFlags::None,
-            };
             let pes = PsPesPacket {
                 stream_id: elem_stream_id,
-                pes_packet_length: 0,
-                pts_dts_flags: flags,
+                header_flags: Default::default(),
+                extra_header_bytes: Bytes::new(),
                 pts: p,
                 dts: d,
                 payload: Bytes::copy_from_slice(chunk),
@@ -337,7 +332,7 @@ impl MpegPsMuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codec_aac::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex;
+    use codec_aac::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequency;
     use codec_common::audio::{
         AudioFrameInfo, ChannelLayout, G711Config, SampleFormat, SampleRate,
     };
@@ -346,8 +341,7 @@ mod tests {
     fn adts_boundaries_and_config_changes_do_not_silently_rewrite_audio() {
         let mut muxer = MpegPsMuxer::new();
         let mut asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
-        asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
-        asc.sampling_frequency = Some(48000);
+        asc.sampling_frequency = SamplingFrequency::explicit(48_000).unwrap();
         muxer
             .cache_audio_config(&AudioConfig::AAC(Box::new(asc.clone())))
             .unwrap();
@@ -366,7 +360,7 @@ mod tests {
             muxer.mux_frame(&audio(8185)),
             Err(MpegPsAdapterError::Aac(_))
         ));
-        asc.sampling_frequency = Some(47999);
+        asc.sampling_frequency = SamplingFrequency::explicit(47_999).unwrap();
         assert!(matches!(
             muxer.cache_audio_config(&AudioConfig::AAC(Box::new(asc))),
             Err(MpegPsAdapterError::Aac(_))

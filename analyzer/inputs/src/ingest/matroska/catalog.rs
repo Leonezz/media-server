@@ -91,7 +91,8 @@ pub(super) fn scan(
                 times.push(0);
                 "Cluster".into()
             }
-            Value::Timestamp(value) => {
+            Value::Timestamp(timestamp) => {
+                let value = timestamp.ticks;
                 *times.last_mut().expect("Timestamp belongs to Cluster") = value;
                 format!("Timestamp · {value}")
             }

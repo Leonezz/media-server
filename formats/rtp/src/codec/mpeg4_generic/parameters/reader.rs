@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{StructSchema, TextCursor, TextFieldError, TextInspect};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 

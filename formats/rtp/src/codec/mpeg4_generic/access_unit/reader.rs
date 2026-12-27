@@ -1,7 +1,5 @@
-use tokio_util::{
-    bytes::{Buf, BytesMut},
-    either::Either,
-};
+use bytes::{Buf, BytesMut};
+use either::Either;
 use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith};
 
 use crate::codec::mpeg4_generic::{
@@ -168,7 +166,7 @@ mod tests {
             (&[0x11, 0x90][..], Some(1440), 1440),
         ] {
             let params = RtpMpeg4Fmtp {
-                config: tokio_util::bytes::Bytes::copy_from_slice(config),
+                config: bytes::Bytes::copy_from_slice(config),
                 constant_duration: duration,
                 size_length: Some(13),
                 index_length: Some(3),

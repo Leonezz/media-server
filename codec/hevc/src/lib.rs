@@ -15,15 +15,17 @@ pub mod params;
 pub mod picture;
 pub mod picture_hash;
 pub mod ptl;
-mod sei;
+pub mod sei;
 pub mod slice;
-mod vui;
+pub mod vui;
 
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
 
-    use wire_codec::{BitPos, NodeStatus, WireDecode, WireEncode, WireInspect, WireInspectWith};
+    use wire_codec::{
+        BitPos, NodeStatus, PayloadProgress, WireDecode, WireEncode, WireInspect, WireInspectWith,
+    };
 
     use crate::{
         errors::HevcCodecError,
@@ -237,7 +239,7 @@ mod tests {
         );
 
         let vps = HevcVps {
-            profile_tier_level: ptl,
+            profile_tier_level: ptl.into(),
             ..Default::default()
         };
         let mut sps = HevcSps::minimal_main(
@@ -324,7 +326,7 @@ mod tests {
             assert_eq!(node.value, wire_codec::SyntaxValue::UInt(7));
             assert_eq!(node.span.wire_bits(), 3);
             let sixteen = HevcBitDepth::try_new(16).unwrap();
-            let mut sps = sps;
+            let mut sps = sps.clone();
             let mut bad = record.clone();
             if field == "bit_depth_luma" {
                 bad.bit_depth_luma = sixteen;
@@ -345,7 +347,7 @@ mod tests {
             assert!(
                 matches!(error, HevcCodecError::HvccBitDepth {field: failed, bits:16,..} if failed == field)
             );
-            let mut out = tokio_util::bytes::BytesMut::from(&b"keep"[..]);
+            let mut out = bytes::BytesMut::from(&b"keep"[..]);
             let error = bad
                 .encode(&mut wire_codec::ByteWriter::new(&mut out))
                 .unwrap_err();
@@ -359,7 +361,7 @@ mod tests {
 
     #[test]
     fn hvcc_late_length_overflow_keeps_the_callers_prefix() {
-        use tokio_util::bytes::{Bytes, BytesMut};
+        use bytes::{Bytes, BytesMut};
         use yams_diagnostics::{DiagnosticReport, find_source};
 
         let dim = NonZeroU32::new(64).unwrap();
@@ -492,6 +494,20 @@ mod tests {
             }
             let report = HvccNaluStream::inspect_slice_with(&bytes, width as u8);
             assert_eq!(report.parsed.unwrap().nalus.len(), 2);
+            assert_eq!(report.tree.length_bounds.len(), 2);
+            for (idx, expected) in [(0, 3), (1, pps.len())] {
+                let prefix = report
+                    .tree
+                    .find_by_path(&format!("entry[{idx}].nalu_length"))
+                    .unwrap();
+                let nalu = report
+                    .tree
+                    .find_by_path(&format!("entry[{idx}].nalu"))
+                    .unwrap();
+                let bound = report.tree.length_bound(nalu.id).unwrap();
+                assert_eq!(bound.prefix, prefix.id);
+                assert_eq!(bound.progress, PayloadProgress::Consumed(expected as u32));
+            }
             let first = report
                 .tree
                 .find_by_path("entry[0].nalu.ebsp_payload")
@@ -506,12 +522,18 @@ mod tests {
                 assert!(broken.parsed.is_err());
                 let length = broken.tree.find_by_path("entry[2].nalu_length").unwrap();
                 assert_eq!(length.status, NodeStatus::Truncated);
+                assert!(broken.tree.length_bound(length.id).is_none());
                 assert_eq!(length.span.byte_range(), bytes.len()..bytes.len() + extra);
                 assert_eq!(broken.tree.diagnostics[0].node_id, length.id);
             }
             bytes.pop();
             let broken = HvccNaluStream::inspect_bytes_with(bytes.into(), width as u8);
             assert!(broken.parsed.is_err());
+            let prefix = broken.tree.find_by_path("entry[1].nalu_length").unwrap();
+            assert_eq!(
+                broken.tree.length_bound(prefix.id).unwrap().progress,
+                PayloadProgress::ShortBy(1)
+            );
             assert_eq!(
                 broken.tree.find_by_path("entry[1].nalu").unwrap().status,
                 NodeStatus::Truncated
@@ -611,7 +633,7 @@ mod tests {
         bw.write_bits(4, 0).unwrap(); // vps_id = 0
         bw.write_bits(3, 0).unwrap(); // max_sub_layers_minus1 = 0
         bw.write_bit(true); // nesting = 1
-        ptl.write_rbsp(&mut bw, Default::default()).unwrap();
+        crate::ptl::HevcRbspProfileTierLevel::from(ptl).write_rbsp(&mut bw);
         bw.write_ue(20).unwrap(); // INVALID sps_id = 20 (> 15)!
         bw.write_ue(1).unwrap();
         bw.write_rbsp_trailing_bits();

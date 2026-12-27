@@ -33,15 +33,14 @@ fn mp4_does_not_replace_an_unrepresentable_composition_offset_with_zero() {
 #[test]
 fn zero_aac_timescale_is_rejected_before_any_muxer_accepts_the_config() {
     use codec_aac::mpeg4_configuration::audio_specific_config::{
-        AudioSpecificConfig, sampling_frequency_index::SamplingFrequencyIndex,
+        AudioSpecificConfig, sampling_frequency_index::SamplingFrequency,
     };
     use codec_common::{audio::AudioFormat, errors::CodecCommonError};
     use mp4_adapter::errors::Mp4AdapterError;
 
     let mut asc = AudioSpecificConfig::decode_exact(Bytes::from_static(&[0x11, 0x90])).unwrap();
     let audio_format = AudioFormat::try_from(&asc).unwrap();
-    asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
-    asc.sampling_frequency = Some(0);
+    asc.sampling_frequency = SamplingFrequency::explicit(0).unwrap();
     let config = AudioConfig::from(asc);
     assert!(matches!(
         MediaFrame::audio_config(0, config.clone()),

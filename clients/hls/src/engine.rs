@@ -1073,31 +1073,10 @@ impl HlsPullEngine {
 
     /// Returns merged track info across the primary and optional external audio demuxers.
     pub fn combined_file_info(&self) -> Option<Mp4FileInfo> {
-        match (
+        httpfmp4_client::segmented::combined_file_info(
             self.primary.demux.file_info(),
             self.audio.as_ref().and_then(|a| a.demux.file_info()),
-        ) {
-            (Some(p), Some(a)) => {
-                let mut merged = p.clone();
-                if merged.audio_codec.is_none() {
-                    merged.audio_codec = a.audio_codec;
-                    merged.audio_track_id = a.audio_track_id;
-                    merged.sample_rate = a.sample_rate;
-                    merged.channels = a.channels;
-                }
-                if merged.video_codec.is_none() {
-                    merged.video_codec = a.video_codec;
-                    merged.video_track_id = a.video_track_id;
-                    merged.width = a.width;
-                    merged.height = a.height;
-                }
-                merged.is_fragmented |= a.is_fragmented;
-                Some(merged)
-            }
-            (Some(p), None) => Some(p.clone()),
-            (None, Some(a)) => Some(a.clone()),
-            (None, None) => None,
-        }
+        )
     }
 
     #[inline]

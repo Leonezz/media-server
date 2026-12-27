@@ -1324,6 +1324,368 @@ async fn slow_subscriber_eviction_and_normal_disconnect_emit_distinct_events() {
 }
 
 #[tokio::test]
+async fn observing_one_generation_never_claims_source_or_cleanup_capacity() {
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::noop(),
+        CenterLimits {
+            center_requests: 1,
+            source_requests: 1,
+            subscriptions: 1,
+            subscriptions_per_source: 1,
+            publications: 1,
+            outstanding_replies: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = source_id("observe");
+    let handle = center.handle();
+    let arrival = handle.publication_arrival(&id).unwrap();
+    let mut lookup = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    // The missing reply is still in flight. Publication must wake an
+    // already armed listener even before the first poll of that listener.
+    let publisher = local_publish(&mut center, &id);
+    assert!(lookup.await.unwrap().is_none());
+    tokio::time::timeout(Duration::from_secs(1), arrival)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Source commands cannot reserve any more slots. A registry lookup
+    // still completes, but it occupies its ordinary bounded reply slot.
+    let held = acquire(&center.streams[&id].ordinary).unwrap();
+    let mut lookup = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert!(matches!(
+        handle.observe_publication(&id).await,
+        Err(StreamCenterError::Busy)
+    ));
+    let observation = lookup.await.unwrap().unwrap();
+    assert_eq!(&observation.key, publisher.key());
+    assert!(!format!("{observation:?}").contains(id.stream_name()));
+    assert!(observation.lifetime.is_active());
+    assert_eq!(center.subscriptions.available_permits(), 1);
+    assert_eq!(center.streams[&id].subscriptions.available_permits(), 1);
+    drop(held);
+
+    // The ordinary slot is full. Close still takes its prepaid slot and
+    // makes the generation inactive before the registry handles Stop.
+    let mut lookup = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let mut closing = std::pin::pin!(publisher.close());
+    assert!(futures::poll!(&mut closing).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert_eq!(center.streams[&id].phase, PublicationPhase::Active);
+    assert!(lookup.await.unwrap().is_none());
+    assert!(!observation.lifetime.is_active());
+    let stop = center.event_receiver.try_recv().unwrap();
+    center.process_event(stop);
+    assert_eq!(center.streams[&id].phase, PublicationPhase::Closing);
+    assert!(
+        process_read(&mut center, handle.observe_publication(&id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false).unwrap();
+    assert_eq!(center.publications.available_permits(), 1);
+    closing.await.unwrap();
+    observation.lifetime.released().await.unwrap();
+
+    // Keep the observer alive across name reuse. Even an unjoined EOF
+    // must not expose a stale registry entry as a new discovery result.
+    let replacement = local_publish(&mut center, &id);
+    assert_ne!(replacement.key(), &observation.key);
+    assert!(observation.tracks.current().is_none());
+    drop(replacement);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    assert!(
+        process_read(&mut center, handle.observe_publication(&id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    center.finish_source(joined, false).unwrap();
+    center.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn selector_snapshots_charge_only_matched_active_rows_and_never_truncate() {
+    use std::collections::HashSet;
+
+    let limits = CenterLimits {
+        source_requests: 1,
+        subscriptions: 1,
+        // Two command reply envelopes and two observation rows.
+        reply_bytes: 2
+            * (4096
+                + size_of::<crate::events::PublicationObservation>()
+                + 2 * stream_types::MAX_STREAM_SEGMENT_BYTES),
+        ..Default::default()
+    };
+    let mut center = StreamCenter::with_limits(ObservabilityHub::noop(), limits).unwrap();
+    let handle = center.handle();
+    let id = source_id("cam");
+    let exact = PublicationSelector::Exact(id.clone());
+    let app = PublicationSelector::App("live".into());
+    let all = PublicationSelector::All;
+    let camera = local_publish(&mut center, &id);
+    let sibling = local_publish(&mut center, &source_id("camera"));
+    let other = local_publish(
+        &mut center,
+        &StreamIdentifier::new("live2".into(), "cam".into()).unwrap(),
+    );
+    let _full_source = acquire(&center.streams[&id].ordinary).unwrap();
+    let observed = process_read(&mut center, handle.observe_publications(&exact, 1))
+        .await
+        .unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(&observed[0].key, camera.key());
+    let observed = process_read(&mut center, handle.observe_publications(&app, 2))
+        .await
+        .unwrap();
+    assert_eq!(
+        observed.iter().map(|row| &row.key).collect::<HashSet<_>>(),
+        HashSet::from([camera.key(), sibling.key()])
+    );
+    assert_eq!(center.subscriptions.available_permits(), 1);
+
+    let mut unread = Box::pin(handle.observe_publications(&app, 2));
+    assert!(futures::poll!(&mut unread).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    assert_eq!(center.reply_bytes.available_permits(), 4096);
+    // Count failures precede any attempt to reserve bytes for returned rows.
+    for (selector, limit) in [(&exact, 0), (&app, 1), (&all, 2)] {
+        assert!(matches!(
+            process_read(&mut center, handle.observe_publications(selector, limit)).await,
+            Err(StreamCenterError::ObservationLimitExceeded)
+        ));
+    }
+    assert!(matches!(
+        process_read(&mut center, handle.observe_publications(&exact, 1)).await,
+        Err(StreamCenterError::Busy)
+    ));
+    drop(unread);
+    assert_eq!(center.reply_bytes.available_permits(), limits.reply_bytes);
+    let observed = process_read(&mut center, handle.observe_publications(&all, usize::MAX))
+        .await
+        .unwrap();
+    assert_eq!(observed.len(), 3);
+    assert!(observed.iter().any(|row| &row.key == other.key()));
+    assert_eq!(center.reply_bytes.available_permits(), limits.reply_bytes);
+    center.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn selector_changes_withdraw_once_on_stop_or_eof_and_keep_arrivals_separate() {
+    use futures::FutureExt;
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let id = source_id("cam");
+    let selectors = [
+        PublicationSelector::All,
+        PublicationSelector::App(id.app().into()),
+        PublicationSelector::Exact(id.clone()),
+    ];
+    let listeners = selectors
+        .each_ref()
+        .map(|s| handle.publication_changes(s).unwrap());
+    let arm = || listeners.each_ref().map(PublicationListener::notified);
+    let additions = arm();
+    let mut missing = Box::pin(handle.observe_publications(&selectors[0], 0));
+    assert!(futures::poll!(&mut missing).is_pending());
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    // The set changes after the read but before either reply or waiter is polled.
+    let first = local_publish(&mut center, &id);
+    assert!(missing.await.unwrap().is_empty());
+    for addition in additions {
+        addition.now_or_never().unwrap().unwrap();
+    }
+    let original = first.key().clone();
+    let mut arrival = Box::pin(handle.publication_arrival(&id).unwrap());
+    let removals = arm();
+    let mut reading = Box::pin(handle.observe_publications(&selectors[1], 0));
+    assert!(futures::poll!(&mut reading).is_pending());
+    let mut close = Box::pin(first.close());
+    assert!(futures::poll!(&mut close).is_pending());
+    let read = center.event_receiver.try_recv().unwrap();
+    center.process_event(read);
+    assert_eq!(center.streams[&id].phase, PublicationPhase::Active);
+    assert!(reading.await.unwrap().is_empty());
+    let stop = center.event_receiver.try_recv().unwrap();
+    center.process_event(stop);
+    assert_eq!(center.streams[&id].phase, PublicationPhase::Closing);
+    for removal in removals {
+        removal.now_or_never().unwrap().unwrap();
+    }
+    let mut replacements = arm().map(Box::pin);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false).unwrap();
+    close.await.unwrap();
+    for replacement in &mut replacements {
+        assert!(futures::poll!(replacement).is_pending());
+    }
+    assert!(futures::poll!(&mut arrival).is_pending());
+    let replacement = local_publish(&mut center, &id);
+    assert_ne!(replacement.key(), &original);
+    arrival.now_or_never().unwrap().unwrap();
+    for wake in replacements {
+        wake.now_or_never().unwrap().unwrap();
+    }
+
+    let removals = arm();
+    drop(replacement);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    // A closed source must already be absent even before the registry joins it.
+    assert!(
+        process_read(&mut center, handle.observe_publications(&selectors[2], 0))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    center.finish_source(joined, false).unwrap();
+    for removal in removals {
+        removal.now_or_never().unwrap().unwrap();
+    }
+    let pending = arm();
+    center.shutdown().await.unwrap();
+    for wake in pending {
+        assert!(matches!(wake.await, Err(StreamCenterError::Closed)));
+    }
+}
+
+#[tokio::test]
+async fn selector_retarget_shares_quota_preserves_failed_moves_and_only_wakes_matches() {
+    use futures::FutureExt;
+
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::noop(),
+        CenterLimits {
+            subscriptions: 2,
+            subscriptions_per_source: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = center.handle();
+    let id = source_id("cam");
+    let exact = PublicationSelector::Exact(id.clone());
+    let app = PublicationSelector::App(id.app().into());
+    let mut by_name = handle.publication_listener(&id).unwrap();
+    assert!(matches!(
+        handle.publication_changes(&exact),
+        Err(StreamCenterError::Busy)
+    ));
+    let mut by_app = handle.publication_changes(&app).unwrap();
+    assert!(matches!(
+        handle.publication_changes(&PublicationSelector::All),
+        Err(StreamCenterError::Busy)
+    ));
+    by_name.retarget_selector(&exact).unwrap();
+    let mut name_wake = Box::pin(by_name.notified());
+    let mut app_wake = Box::pin(by_app.notified());
+    assert!(matches!(
+        by_app.retarget_selector(&exact),
+        Err(StreamCenterError::Busy)
+    ));
+    for invalid in [
+        PublicationSelector::App("live/extra".into()),
+        PublicationSelector::App("é".repeat(stream_types::MAX_STREAM_SEGMENT_BYTES / 2 + 1)),
+        PublicationSelector::Exact(source_id(
+            &"x".repeat(stream_types::MAX_STREAM_SEGMENT_BYTES + 1),
+        )),
+    ] {
+        assert!(matches!(
+            by_app.retarget_selector(&invalid),
+            Err(StreamCenterError::RequestTooLarge)
+        ));
+        assert!(matches!(
+            handle.publication_changes(&invalid),
+            Err(StreamCenterError::RequestTooLarge)
+        ));
+        assert!(matches!(
+            handle.observe_publications(&invalid, 1).await,
+            Err(StreamCenterError::RequestTooLarge)
+        ));
+    }
+    assert!(center.event_receiver.is_empty());
+    let _other = local_publish(
+        &mut center,
+        &StreamIdentifier::new("live2".into(), "cam".into()).unwrap(),
+    );
+    assert!(futures::poll!(&mut app_wake).is_pending());
+    let _sibling = local_publish(&mut center, &source_id("camera"));
+    app_wake.now_or_never().unwrap().unwrap();
+    assert!(futures::poll!(&mut name_wake).is_pending());
+    by_app.retarget_selector(&PublicationSelector::All).unwrap();
+    let all_wake = by_app.notified();
+    let first = local_publish(&mut center, &id);
+    all_wake.now_or_never().unwrap().unwrap();
+    name_wake.now_or_never().unwrap().unwrap();
+    let withdrawn = by_name.notified();
+    drop(first);
+    let joined = center.sources.join_next_with_id().await.unwrap();
+    center.finish_source(joined, false).unwrap();
+    withdrawn.now_or_never().unwrap().unwrap();
+
+    let stale = by_name.notified();
+    drop(by_name);
+    let _again = handle.publication_listener(&id).unwrap();
+    assert!(matches!(stale.await, Err(StreamCenterError::Closed)));
+    let mut pending = Box::pin(handle.observe_publications(&app, 1));
+    assert!(futures::poll!(&mut pending).is_pending());
+    center.shutdown().await.unwrap();
+    assert!(matches!(pending.await, Err(StreamCenterError::Closed)));
+}
+
+#[tokio::test]
+async fn observation_uses_bounded_registry_admission_and_shutdown_rejects_unread_work() {
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::noop(),
+        CenterLimits {
+            center_requests: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = center.handle();
+    assert!(matches!(
+        handle
+            .observe_publication(&source_id(&"x".repeat(1025)))
+            .await,
+        Err(StreamCenterError::RequestTooLarge)
+    ));
+    let id = source_id("observation-quota");
+    let mut cancelled = Box::pin(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    assert!(matches!(
+        handle.observe_publication(&id).await,
+        Err(StreamCenterError::Busy)
+    ));
+    let command = center.event_receiver.try_recv().unwrap();
+    center.process_event(command);
+    let mut pending = std::pin::pin!(handle.observe_publication(&id));
+    assert!(futures::poll!(&mut pending).is_pending());
+    center.shutdown().await.unwrap();
+    assert!(matches!(pending.await, Err(StreamCenterError::Closed)));
+    assert!(matches!(
+        handle.observe_publication(&id).await,
+        Err(StreamCenterError::Closed)
+    ));
+}
+
+#[tokio::test]
 async fn wait_for_current_rechecks_a_publish_racing_the_missing_reply() {
     let mut center = StreamCenter::new();
     let tx = center.handle();

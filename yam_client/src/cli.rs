@@ -204,7 +204,7 @@ pub enum Command {
     /// The command does not replay the input or reconnect.
     Push(PushArgs),
     /// Pull media from HTTP-FLV, HTTP-fMP4, MPEG-TS, HLS, DASH, RTMP, RTSP, WHEP, or MoQ with assertions and optional file capture
-    Pull(PullArgs),
+    Pull(Box<PullArgs>),
     /// Connect any input source (synthetic, FLV/MP4/stdin, or live pull URL) to one or more output sinks
     ///
     /// If an auto-detected WHIP output receives a new track after negotiation,
@@ -311,9 +311,10 @@ pub enum MoqPublishModeChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MoqFetchModeChoice {
     Standalone,
-    Relative,
-    Absolute,
 }
+
+mod moq;
+pub use moq::{MoqFillChoice, MoqGroupOrderChoice, MoqPullArgs, MoqPullPlan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum VideoCodecExpect {
@@ -599,9 +600,8 @@ pub struct PullArgs {
     #[arg(long, value_enum, default_value_t = MoqUnderlayChoice::Auto)]
     pub moq_underlay: MoqUnderlayChoice,
 
-    /// Issue a MoQ FETCH (standalone, relative from one group back, or absolute from group zero)
-    #[arg(long, value_enum)]
-    pub moq_fetch: Option<MoqFetchModeChoice>,
+    #[command(flatten)]
+    pub moq: MoqPullArgs,
 }
 
 debug_options!(

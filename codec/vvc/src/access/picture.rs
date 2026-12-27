@@ -2,7 +2,7 @@
 use super::{VvcConfig, VvcSliceControls, config::Filter, disabled, ue_max};
 use crate::{
     VvcApsType, VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcNaluType,
-    VvcPictureHeaderPrefix, VvcSlicePrefix, params::ue32, syntax::trailing_bits,
+    VvcPictureHeaderPrefix, VvcSlicePrefix, syntax::trailing_bits,
 };
 use wire_codec::{
     BitCursor, BitRead, ByteCursor, InspectLabel, RbspBitCursor, RbspBitReader, StructSchema,
@@ -124,11 +124,35 @@ impl VvcPictureHeader {
             .sps_partition_constraints_override_enabled_flag
             .then(|| disabled(b, f.ph_partition_constraints_override_flag))
             .transpose()?;
+        // §7.4.3.8: without a PH override both trees inherit their SPS limits.
+        let max_subdiv = |qt_diff: u32, mtt_depth: u32| {
+            let ctu_log2 = u32::from(s.prefix.sps_log2_ctu_size_minus5) + 5;
+            let min_cb_log2 = u32::from(s.sps_log2_min_luma_coding_block_size_minus2) + 2;
+            2 * (ctu_log2 - (min_cb_log2 + qt_diff) + mtt_depth)
+        };
         let ph_cu_qp_delta_subdiv_intra_slice = (intra && p.pps_cu_qp_delta_enabled_flag)
-            .then(|| ue32(b, f.ph_cu_qp_delta_subdiv_intra_slice))
+            .then(|| {
+                ue_max(
+                    b,
+                    f.ph_cu_qp_delta_subdiv_intra_slice,
+                    max_subdiv(
+                        s.sps_log2_diff_min_qt_min_cb_intra_slice_luma,
+                        s.sps_max_mtt_hierarchy_depth_intra_slice_luma,
+                    ),
+                )
+            })
             .transpose()?;
         let ph_cu_qp_delta_subdiv_inter_slice = (inter && p.pps_cu_qp_delta_enabled_flag)
-            .then(|| ue32(b, f.ph_cu_qp_delta_subdiv_inter_slice))
+            .then(|| {
+                ue_max(
+                    b,
+                    f.ph_cu_qp_delta_subdiv_inter_slice,
+                    max_subdiv(
+                        s.sps_log2_diff_min_qt_min_cb_inter_slice,
+                        s.sps_max_mtt_hierarchy_depth_inter_slice,
+                    ),
+                )
+            })
             .transpose()?;
         let ph_temporal_mvp_enabled_flag = (inter && s.sps_temporal_mvp_enabled_flag)
             .then(|| b.bit(f.ph_temporal_mvp_enabled_flag))

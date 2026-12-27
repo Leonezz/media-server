@@ -24,6 +24,7 @@ pub mod elementary;
 pub mod flv;
 pub mod ivf;
 pub mod matroska;
+pub mod moq;
 pub mod mp4;
 mod mpeg;
 pub mod mpegps;
@@ -80,6 +81,7 @@ pub struct ContainerConfigs {
     pub(crate) adts: adts::Index,
     pub(crate) audio_configs: imbl::HashMap<FrameId, crate::audio::IndexedAudioConfig>,
     pub(crate) matroska: matroska::Records,
+    pub(crate) loc_packets: imbl::HashMap<crate::TransportId, crate::PacketId>,
     pub(crate) ogg: ogg::Records,
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,

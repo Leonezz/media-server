@@ -2,10 +2,15 @@
 //! free text, key material and entire packets. Never move those to the writer.
 
 use client_utils::tap::{
-    ManifestKind, TapDir, TapEvent, TapHandshakeEvent as Handshake, TapQosEvent as Qos,
-    TapSignalingEvent as Signal, TapTransportKind as Transport,
+    ManifestKind, TapDir, TapEvent, TapHandshakeEvent as Handshake, TapMoqDelivery,
+    TapQosEvent as Qos, TapSignalingEvent as Signal, TapTransportKind as Transport,
+};
+use moq_formats::transport::{
+    messages::{ControlStreamMessage, RequestStreamMessage},
+    params::MessageParameter,
 };
 use serde::Serialize;
+use wire_codec::WireDecode;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub(super) enum Direction {
@@ -20,6 +25,45 @@ impl From<TapDir> for Direction {
             TapDir::Rx => Self::Rx,
         }
     }
+}
+
+fn moq_direction(direction: TapDir) -> &'static str {
+    match direction {
+        TapDir::Tx => "tx",
+        TapDir::Rx => "rx",
+    }
+}
+
+#[derive(Debug, Copy, Clone, Serialize)]
+pub(super) struct MoqControl {
+    direction: &'static str,
+    stream_id: u64,
+    message: Option<&'static str>,
+    wire_bytes: usize,
+    request_id: Option<u64>,
+    fill: bool,
+}
+
+#[derive(Debug, Copy, Clone, Serialize)]
+pub(super) struct MoqCatalog {
+    direction: &'static str,
+    snapshot_bytes: usize,
+}
+
+#[derive(Debug, Copy, Clone, Serialize)]
+pub(super) struct MoqObject {
+    direction: &'static str,
+    unit_id: u64,
+    delivery: &'static str,
+    subscription_id: Option<u64>,
+    request_id: u64,
+    track_alias: Option<u64>,
+    group_id: u64,
+    subgroup_id: Option<u64>,
+    object_id: u64,
+    status: u8,
+    property_bytes: usize,
+    payload_bytes: usize,
 }
 
 #[derive(Debug, Copy, Clone, Serialize)]
@@ -80,12 +124,13 @@ pub(super) enum Summary {
         bytes: usize,
     },
     MoqtControl {
-        direction: Direction,
-        stream_id: u64,
-        bytes: usize,
+        moq: MoqControl,
     },
     MsfCatalog {
-        bytes: usize,
+        moq: MoqCatalog,
+    },
+    MoqObject {
+        moq: MoqObject,
     },
     TransportUnit {
         id: u64,
@@ -148,13 +193,6 @@ pub(super) enum PacketSummary {
         is_rtx: bool,
     },
     Rtcp,
-    MoqObject {
-        track_alias: u64,
-        group_id: u64,
-        subgroup_id: Option<u64>,
-        object_id: u64,
-        status: u8,
-    },
     TurnData {
         channel_number: Option<u16>,
     },
@@ -286,13 +324,46 @@ impl From<TapEvent> for Summary {
                     stream_id,
                     raw_bytes,
                     ..
-                } => Self::MoqtControl {
-                    direction: direction.into(),
-                    stream_id,
-                    bytes: raw_bytes.len(),
-                },
-                Signal::MsfCatalog { raw_json, .. } => Self::MsfCatalog {
-                    bytes: raw_json.len(),
+                } => {
+                    // Only parser-owned names may enter the capture. A tap can supply an
+                    // arbitrary label, and malformed frames must never leak raw bytes.
+                    let wire_bytes = raw_bytes.len();
+                    let request = RequestStreamMessage::decode_exact(raw_bytes.clone()).ok();
+                    let message = request
+                        .as_ref()
+                        .map(RequestStreamMessage::message_name)
+                        .or_else(|| {
+                            ControlStreamMessage::decode_exact(raw_bytes)
+                                .ok()
+                                .map(|c| c.message_name())
+                        });
+                    Self::MoqtControl {
+                        moq: MoqControl {
+                            direction: moq_direction(direction),
+                            stream_id,
+                            message,
+                            wire_bytes,
+                            request_id: request
+                                .as_ref()
+                                .and_then(|m| m.request_id())
+                                .map(|id| id.0),
+                            fill: request.as_ref().is_some_and(|m| {
+                                m.parameters()
+                                    .iter()
+                                    .any(|p| matches!(p, MessageParameter::FillParameters(_)))
+                            }),
+                        },
+                    }
+                }
+                Signal::MsfCatalog {
+                    direction,
+                    raw_json,
+                    ..
+                } => Self::MsfCatalog {
+                    moq: MoqCatalog {
+                        direction: moq_direction(direction),
+                        snapshot_bytes: raw_json.len(),
+                    },
                 },
             },
             TapEvent::TransportUnit {
@@ -300,12 +371,7 @@ impl From<TapEvent> for Summary {
                 direction,
                 kind,
                 payload,
-            } => Self::TransportUnit {
-                id: id.0,
-                direction: direction.into(),
-                bytes: payload.len(),
-                packet: kind.into(),
-            },
+            } => Self::transport(id.0, direction, kind, payload.len()),
             TapEvent::Qos(qos) => match qos {
                 Qos::SequenceGap {
                     track_key,
@@ -345,14 +411,14 @@ impl From<TapEvent> for Summary {
     }
 }
 
-impl From<Transport> for PacketSummary {
-    fn from(kind: Transport) -> Self {
-        match kind {
+impl Summary {
+    fn transport(id: u64, direction: TapDir, kind: Transport, bytes: usize) -> Self {
+        let packet = match kind {
             Transport::FlvTag {
                 tag_type,
                 timestamp_ms,
                 stream_id,
-            } => Self::FlvTag {
+            } => PacketSummary::FlvTag {
                 tag_type,
                 timestamp_ms,
                 stream_id,
@@ -362,7 +428,7 @@ impl From<Transport> for PacketSummary {
                 continuity_counter,
                 discontinuity,
                 ..
-            } => Self::MpegTsPacket {
+            } => PacketSummary::MpegTsPacket {
                 pid,
                 continuity_counter,
                 discontinuity,
@@ -372,7 +438,7 @@ impl From<Transport> for PacketSummary {
                 msid,
                 msg_type_id,
                 ..
-            } => Self::RtmpChunk {
+            } => PacketSummary::RtmpChunk {
                 csid,
                 msid,
                 msg_type_id,
@@ -385,7 +451,7 @@ impl From<Transport> for PacketSummary {
                 marker,
                 is_rtx,
                 ..
-            } => Self::Rtp {
+            } => PacketSummary::Rtp {
                 ssrc,
                 payload_type,
                 seq,
@@ -393,37 +459,70 @@ impl From<Transport> for PacketSummary {
                 marker,
                 is_rtx,
             },
-            Transport::Rtcp { .. } => Self::Rtcp,
+            Transport::Rtcp { .. } => PacketSummary::Rtcp,
             Transport::MoqObject {
-                track_alias,
+                request_id,
+                delivery,
                 group_id,
-                subgroup_id,
                 object_id,
                 status,
-                ..
-            } => Self::MoqObject {
-                track_alias,
-                group_id,
-                subgroup_id,
-                object_id,
-                status,
-            },
-            Transport::TurnData { channel_number, .. } => Self::TurnData { channel_number },
-            Transport::IsobmffBox { .. } => Self::IsobmffBox,
+                loc_header,
+            } => {
+                let (route, track_alias, subscription_id) = match delivery {
+                    TapMoqDelivery::Subgroup { track_alias, .. } => {
+                        ("subgroup", Some(track_alias), None)
+                    }
+                    TapMoqDelivery::Datagram { track_alias } => {
+                        ("datagram", Some(track_alias), None)
+                    }
+                    TapMoqDelivery::Fetch { .. } => ("fetch", None, None),
+                    TapMoqDelivery::Fill {
+                        subscription_id, ..
+                    } => ("fill", None, Some(subscription_id)),
+                };
+                return Self::MoqObject {
+                    moq: MoqObject {
+                        direction: moq_direction(direction),
+                        unit_id: id,
+                        delivery: route,
+                        subscription_id,
+                        request_id,
+                        track_alias,
+                        group_id,
+                        subgroup_id: delivery.subgroup_id(),
+                        object_id,
+                        status,
+                        property_bytes: loc_header.len(),
+                        payload_bytes: bytes,
+                    },
+                };
+            }
+            Transport::TurnData { channel_number, .. } => {
+                PacketSummary::TurnData { channel_number }
+            }
+            Transport::IsobmffBox { .. } => PacketSummary::IsobmffBox,
             Transport::SrtPacket {
                 is_control,
                 seq_or_type,
                 timestamp_us,
                 dst_socket_id,
-            } => Self::SrtPacket {
+            } => PacketSummary::SrtPacket {
                 is_control,
                 seq_or_type,
                 timestamp_us,
                 dst_socket_id,
             },
-            Transport::RistGre { protocol_type, .. } => Self::RistGre { protocol_type },
-            Transport::Sctp { .. } => Self::Sctp,
-            Transport::WebSocketFrame { opcode, fin } => Self::WebSocketFrame { opcode, fin },
+            Transport::RistGre { protocol_type, .. } => PacketSummary::RistGre { protocol_type },
+            Transport::Sctp { .. } => PacketSummary::Sctp,
+            Transport::WebSocketFrame { opcode, fin } => {
+                PacketSummary::WebSocketFrame { opcode, fin }
+            }
+        };
+        Self::TransportUnit {
+            id,
+            direction: direction.into(),
+            bytes,
+            packet,
         }
     }
 }

@@ -212,27 +212,37 @@ contexts! {
 
 #[test]
 fn decision_fields_retain_their_element_and_cabac_references() {
-    let fields = Decision::SCHEMA.items;
-    assert_eq!(fields.len(), 38);
-    for field in fields {
-        assert!(
+    use media_standards::H265_V11;
+    use wire_codec::{FieldRole, RefOrigin, RefRole};
+
+    let schema = Decision::SCHEMA;
+    let root = schema.root.descriptor();
+    eprintln!("{}: {} generated fields", root.key, schema.items.len());
+    assert_eq!(root.key, "codec-hevc/hevc_cabac_decision@1");
+    assert!(!schema.items.is_empty());
+    assert_eq!(schema.items.len(), DECISION_FIELDS.len());
+    for (field, &(name, handle, clause, summary)) in
+        schema.items.iter().copied().zip(DECISION_FIELDS)
+    {
+        assert!(std::ptr::eq(field, handle.descriptor()));
+        assert_eq!(field.owner, Some(root));
+        assert_eq!(field.role, FieldRole::Transient);
+        assert_eq!(field.name, name);
+        assert_eq!(field.key, format!("{}.{name}", root.key));
+        assert_eq!(field.semantics.summary, Some(summary));
+        assert!(clause.starts_with("7.4.9."), "{}", field.key);
+        let element = H265_V11.reference(RefRole::Semantics, Some(clause));
+        let cabac = H265_V11.reference(RefRole::Semantics, Some("9.3"));
+        assert_eq!(
             field
-                .semantics
-                .summary
-                .is_some_and(|s| !s.trim().is_empty()),
+                .resolve(None)
+                .sources()
+                .map(|(origin, source)| (origin, *source))
+                .collect::<Vec<_>>(),
+            [(RefOrigin::Field, element), (RefOrigin::Schema, cabac)],
             "{}",
             field.key
         );
-        let definition = field.resolve(None);
-        let mut sources = definition.refs();
-        let element = sources.next().unwrap();
-        assert_eq!(element.spec, &media_standards::H265_V11);
-        assert!(
-            element.clause.is_some_and(|c| c.starts_with("7.4.9.")),
-            "{}",
-            field.key
-        );
-        assert!(sources.any(|r| r.spec == element.spec && r.clause == Some("9.3")));
     }
 }
 

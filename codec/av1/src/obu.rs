@@ -1,7 +1,7 @@
 //! AV1 Bitstream Specification v1.0.0 §5.3.1 — §5.3.3 Open Bitstream Unit (`OBU`) framing
 //! and §4.10.5 `leb128()` low-overhead bitstream splitting/serialization.
 
-use tokio_util::bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
     WireEncode, WireInspect, WireSchema,

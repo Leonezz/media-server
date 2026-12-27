@@ -6,7 +6,7 @@ use std::{collections::HashMap, ops::Range};
 use super::mpeg::{self, MpegUnitSpec};
 use codec_common::video::reader::AnnexBCodec;
 use mpegps_adapter::{MpegPsRecordDemuxer, PsRecordOutput, PsVideoKind};
-use mpegps_formats::{PsRecord, START_CODE_PREFIX, stream_id, stream_type};
+use mpegps_formats::{PES_START_CODE_PREFIX, PsRecord, stream_id, stream_type};
 use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -24,7 +24,7 @@ use crate::{
 
 pub fn looks_like_mpegps(bytes: &[u8]) -> bool {
     bytes.len() >= 14
-        && bytes[..3] == START_CODE_PREFIX
+        && bytes[..3] == PES_START_CODE_PREFIX
         && bytes[3] == stream_id::PACK_HEADER
         && (bytes[4] & 0xC0) == 0x40
 }
@@ -272,7 +272,7 @@ fn new_track(draft: &mut IngestDraft, sid: u8, kind: TrackKind, codec: CodecKind
             codec.short_name()
         ),
         codec,
-        timescale: mpegps_adapter::PS_TIMESCALE as u32,
+        timescale: mpegps_formats::TIMESCALE as u32,
         decoder_config: None,
         width: None,
         height: None,
@@ -517,16 +517,15 @@ pub fn inspect_sip_bytes(slice: &Bytes) -> (Bytes, wire_codec::SyntaxTree, Optio
 mod tests {
     use super::*;
     use mpegps_formats::{
-        ProgramStreamMap, PsPackHeader, PsPesPacket, PtsDtsFlags, ScrClock, Timestamp33,
-        stream_type,
+        ProgramStreamMap, PsPackHeader, PsPesPacket, ScrClock, Timestamp33, stream_type,
     };
     use wire_codec::WireEncode;
 
     fn packet(sid: u8, pts: u64, payload: &[u8]) -> Vec<u8> {
         PsPesPacket {
             stream_id: sid,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::PtsOnly,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: Some(Timestamp33::new_masked(pts)),
             dts: None,
             payload: Bytes::copy_from_slice(payload),
@@ -636,8 +635,8 @@ mod tests {
             .unwrap();
         let continuation = PsPesPacket {
             stream_id: sid,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::None,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: None,
             dts: None,
             payload: Bytes::from_static(&[0x88, 0x84, 0x21]),
@@ -954,8 +953,8 @@ mod tests {
         let audio_bytes = vec![0xD5u8; 160];
         let pes = PsPesPacket {
             stream_id: 0xC0,
-            pes_packet_length: 0,
-            pts_dts_flags: PtsDtsFlags::PtsOnly,
+            header_flags: Default::default(),
+            extra_header_bytes: Bytes::new(),
             pts: Some(Timestamp33::new_masked(0)),
             dts: None,
             payload: Bytes::from(audio_bytes.clone()),

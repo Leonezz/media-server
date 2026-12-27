@@ -221,14 +221,12 @@ enum ApsSummary {
         cb: bool,
         cr: bool,
     },
-    Lmcs {
-        precision_minus1: u8,
-    },
+    Lmcs(Result<(), &'static str>),
     Scaling,
 }
 
 impl ApsSummary {
-    fn parse(nal: &VvcNalUnit) -> VvcCodecResult<Self> {
+    fn parse(nal: &VvcNalUnit, bit_depth: u8) -> VvcCodecResult<Self> {
         let aps = VvcAdaptationParameters::decode_wire(&mut ByteReader::from_bytes(
             nal.payload().clone(),
         ))?;
@@ -239,9 +237,7 @@ impl ApsSummary {
                 cb: a.alf_cc_cb_filter_signal_flag == Some(true),
                 cr: a.alf_cc_cr_filter_signal_flag == Some(true),
             },
-            VvcApsData::Lmcs(l) => Self::Lmcs {
-                precision_minus1: l.lmcs_delta_cw_prec_minus1,
-            },
+            VvcApsData::Lmcs(l) => Self::Lmcs(l.check_depth(bit_depth)),
             VvcApsData::Scaling(_) => Self::Scaling,
         })
     }
@@ -338,12 +334,18 @@ impl VvcConfig {
         if let Some(vps) = &vps {
             VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(vps.payload().clone()))?;
         }
-        let aps_info = aps
-            .iter()
-            .map(ApsSummary::parse)
-            .collect::<VvcCodecResult<_>>()?;
         let sequence =
             VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(sps.payload().clone()))?;
+        let depth = sequence
+            .prefix
+            .sample_format
+            .expect("bound SPS")
+            .sps_bitdepth_minus8
+            + 8;
+        let aps_info = aps
+            .iter()
+            .map(|nal| ApsSummary::parse(nal, depth))
+            .collect::<VvcCodecResult<_>>()?;
         let picture = VvcPictureParameters::decode_wire_with(
             &mut ByteReader::from_bytes(pps.payload().clone()),
             s,
@@ -485,20 +487,16 @@ impl VvcConfig {
                     ));
                 }
             }
-            ApsSummary::Lmcs { precision_minus1 }
-                if *precision_minus1
-                    > sps
-                        .prefix
-                        .sample_format
-                        .expect("bound SPS")
-                        .sps_bitdepth_minus8
-                        + 6 =>
+            ApsSummary::Lmcs(check) => check.map_err(VvcCodecError::picture)?,
+            ApsSummary::Scaling
+                if sps.prefix.sps_chroma_format_idc != VvcChromaFormat::Monochrome
+                    && matches!(nal.syntax(), VvcSyntax::Aps(a) if !a.aps_chroma_present_flag) =>
             {
                 return Err(VvcCodecError::picture(
-                    "LMCS precision exceeds sequence bit depth",
+                    "scaling list APS lacks the required chroma matrices",
                 ));
             }
-            _ => (),
+            ApsSummary::Scaling => (),
         }
         Ok(())
     }

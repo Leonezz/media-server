@@ -46,7 +46,7 @@ smallvec = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "rt", "macros"] }
-tokio-util = { workspace = true, features = ["io"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
 url = { workspace = true }
 
 media-core = { workspace = true, optional = true }

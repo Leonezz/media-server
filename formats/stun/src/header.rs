@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, fmt, ops::Deref};
 
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use utils::random::random_fill;
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode, WireEncode,

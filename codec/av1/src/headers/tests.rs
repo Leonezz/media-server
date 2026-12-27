@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     BitHit, BitPos, BitWrite, MsbBitReader, MsbBitWriter, NodeStatus, SyntaxTree, WireInspect,
 };

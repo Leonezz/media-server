@@ -32,8 +32,6 @@ pub enum MpegPsAdapterError {
     UnsupportedCodec,
     #[error("missing codec configuration before muxing {codec}")]
     MissingConfig { codec: &'static str },
-    #[error("invalid RFC 4571 frame length {len} (max {max})")]
-    InvalidRfc4571Length { len: usize, max: usize },
     #[error("invalid RTP max payload length {len}")]
     InvalidMaxPayloadLen { len: usize },
     #[error("corrupt ADTS frame at offset {offset}: {reason}")]
@@ -61,7 +59,6 @@ impl Diagnostic for MpegPsAdapterError {
             }
             Self::UnsupportedCodec => reason!("mpegps.unsupported_codec"),
             Self::MissingConfig { codec } => reason!("mpegps.missing_config", codec),
-            Self::InvalidRfc4571Length { len, max } => reason!("mpegps.rfc4571_len", len, max),
             Self::InvalidMaxPayloadLen { len } => reason!("mpegps.max_payload_len", len),
             Self::CorruptAdts { offset, reason: r } => {
                 reason!("mpegps.corrupt_adts", offset, detail = r)

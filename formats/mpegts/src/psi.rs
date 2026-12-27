@@ -7,10 +7,10 @@ use wire_codec::{
 };
 
 use crate::{
-    crc::crc32_mpeg2,
     errors::{MpegTsFormatError, MpegTsFormatResult},
     packet::Pid,
 };
+use wire_codec::crc::crc32_mpeg2;
 
 mod descriptor;
 mod vvc;

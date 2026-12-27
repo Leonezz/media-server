@@ -27,8 +27,7 @@ use super::{
     TrackedSliceMap,
 };
 use crate::{
-    MpegTsAdapterError as Error, MpegTsAdapterResult as Result, PCR_TIMESCALE, TS_TIMESCALE,
-    TsClockUnwrapper,
+    MpegTsAdapterError as Error, MpegTsAdapterResult as Result, PCR_TIMESCALE, TsClockUnwrapper,
 };
 
 /// Complete physical evidence for a VVC video frame, before removing redundant prefixes.
@@ -665,7 +664,7 @@ impl VvcStream {
         // non-reduced N/K pairs. Both products fit in 64 bits.
         let scale = u64::from(hrd.general.time_scale);
         let agrees = match info.clock {
-            VvcClock::Khz90 => scale == TS_TIMESCALE,
+            VvcClock::Khz90 => scale == mpeg2_formats::TIMESCALE,
             VvcClock::Explicit(ratio) => {
                 scale * u64::from(ratio.k.get()) == PCR_TIMESCALE * u64::from(ratio.n.get())
             }

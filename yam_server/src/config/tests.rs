@@ -153,6 +153,7 @@ fn no_file_uses_defaults_but_an_explicit_missing_path_fails() {
     assert!(cfg.webrtc().is_none());
     assert_eq!(cfg.rtmp_server.config.port(), 1935);
     assert_eq!(cfg.moq_server.config.max_pending_video_groups.get(), 2);
+    assert_eq!(cfg.moq_server.config.object_relay_port, None);
     for (args, env, origin) in [
         (vec!["--config", "missing-yams-config.ini"], vec![], "CLI"),
         (
@@ -188,6 +189,40 @@ fn example_keeps_optional_listeners_off_and_supports_explicit_opt_in() {
     assert_eq!(rist.port, 1968);
     assert_eq!(rist.app, "live");
     assert_eq!(rist.stream, "rist");
+}
+
+#[test]
+fn moq_object_relay_port_is_optional_checked_and_preserves_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.ini");
+    std::fs::write(
+        &path,
+        "[moq_server]\nenable=true\nport=4443\nobject_relay_port=4444\n",
+    )
+    .unwrap();
+    let args = ["--config", path.to_str().unwrap()];
+    let cfg = load(&args, &[]).unwrap();
+    assert_eq!(cfg.moq().unwrap().port, 4443);
+    assert_eq!(cfg.moq().unwrap().object_relay_port, Some(4444));
+    let cfg = load(
+        &args,
+        &[("YAM_MOQ_PORT", "0"), ("YAM_MOQ_OBJECT_RELAY_PORT", "0")],
+    )
+    .unwrap();
+    assert_eq!(cfg.moq().unwrap().port, 0);
+    assert_eq!(cfg.moq().unwrap().object_relay_port, Some(0));
+    for value in ["4443", "65536", "invalid", ""] {
+        let err = rejected(load(&args, &[("YAM_MOQ_OBJECT_RELAY_PORT", value)]));
+        assert!(
+            matches!(err, AppError::InvalidConfig { field, origin: "environment", .. }
+            if field == "moq_server.object_relay_port")
+        );
+    }
+    let err = rejected(load(&args, &[("YAM_MOQ_PORT", "4444")]));
+    assert!(
+        matches!(err, AppError::InvalidConfig { field, origin: "file", .. }
+        if field == "moq_server.object_relay_port")
+    );
 }
 
 #[test]
@@ -1078,6 +1113,7 @@ fn moq_relay_options_and_udp_listener_are_checked_before_dialing() {
                 ("YAM_ACCESS_MODE", "local-development"),
                 ("YAM_MOQ_ENABLE", moq),
                 ("YAM_MOQ_PORT", "4443"),
+                ("YAM_MOQ_OBJECT_RELAY_PORT", "4444"),
                 ("YAM_HTTP_PORT", "4443"),
                 ("YAM_RELAY_JOBS", &raw),
             ],
@@ -1102,6 +1138,21 @@ fn moq_relay_options_and_udp_listener_are_checked_before_dialing() {
     raw["protocol"] = "moq-quic".into();
     raw["moq_publish_mode"] = "publish".into();
     cfg(&raw, "false").unwrap().validate().unwrap();
+    for (mut candidate, scheme) in [(raw, "moqt"), (job.clone(), "https")] {
+        candidate["url"] = format!("{scheme}://127.0.0.1:4444/moq/live/cam").into();
+        cfg(&candidate, "false").unwrap().validate().unwrap();
+        let mut config = cfg(&candidate, "true").unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(err.public_message().contains("relay.local_listener"));
+        // Recheck the OS-assigned port after a dynamic bind.
+        config.moq_server.config.object_relay_port = Some(0);
+        config.validate().unwrap();
+        let moq = config.moq().unwrap();
+        let err = config
+            .check_moq_listeners(moq.address, moq.port, Some(4444))
+            .unwrap_err();
+        assert!(err.public_message().contains("relay.local_listener"));
+    }
     for (key, value) in [
         ("direction", serde_json::json!("pull")),
         ("protocol", serde_json::json!("moq-quic")),

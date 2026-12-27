@@ -7,7 +7,7 @@ use std::{
 use bytes::Bytes;
 use codec_aac::mpeg4_configuration::audio_specific_config::{
     AudioSpecificConfig, audio_object_type::AudioObjectType,
-    sampling_frequency_index::SamplingFrequencyIndex,
+    sampling_frequency_index::SamplingFrequency,
 };
 use codec_ac3::Ac3Config;
 use codec_av1::av1c::Av1CodecConfigurationRecord;
@@ -603,19 +603,16 @@ pub(crate) fn audio_default_sample_ticks(config: &AudioConfig) -> u32 {
 }
 
 /// Some decoders reject an explicit AAC-LC core rate even when it has an
-/// exact index in ISO/IEC 14496-3 Table 1.18. Leave other rates and the
+/// exact index in ISO/IEC 14496-3:2019 Table 1.22. Leave other rates and the
 /// independent extension clock untouched. Never change the source ASC.
 pub(crate) fn mp4_audio_config(config: &AudioConfig) -> Cow<'_, AudioConfig> {
     if let AudioConfig::AAC(asc) = config
         && asc.audio_object_type == AudioObjectType::AACLC
-        && asc.sampling_frequency_index == SamplingFrequencyIndex::Escape
-        && let Some(index) = asc
-            .sampling_frequency
-            .and_then(SamplingFrequencyIndex::get_sampling_frequency_index)
+        && matches!(asc.sampling_frequency, SamplingFrequency::Explicit(_))
+        && let Some(index) = asc.sampling_frequency.as_indexed()
     {
         let mut indexed = asc.clone();
-        indexed.sampling_frequency_index = index;
-        indexed.sampling_frequency = None;
+        indexed.sampling_frequency = SamplingFrequency::Indexed(index);
         return Cow::Owned(AudioConfig::AAC(indexed));
     }
     Cow::Borrowed(config)

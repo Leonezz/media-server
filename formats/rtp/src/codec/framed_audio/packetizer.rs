@@ -1,4 +1,4 @@
-use tokio_util::bytes::{Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use utils::random::{random_u16, random_u32};
 use wire_codec::WireEncode;
 
