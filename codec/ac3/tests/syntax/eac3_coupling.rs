@@ -416,13 +416,27 @@ fn illegal_boundaries_and_exhausted_reserved_words_are_located_and_atomic() {
 // Only the common spectrum is nonzero. Use gains 1 and 1/2 to test
 // both coded order (L, C, R) and speaker order (L, R, C).
 fn partial(mask: u64) -> Vec<u8> {
+    partial_with_transient(mask, None)
+}
+
+fn partial_with_transient(mask: u64, target: Option<usize>) -> Vec<u8> {
     sized_frame(2320, 0, 0, 3, 3, |b| {
         b.write_bits(7, 8).unwrap();
-        b.write_bits(8, 0x7e).unwrap();
+        b.write_bit(target.is_some());
+        b.write_bits(7, 0x7e).unwrap();
         b.write_bits(6, 0b100000).unwrap();
         b.write_bits(8, 0xff).unwrap();
         b.write_bits(55, 0).unwrap();
         b.write_bits(10, 1023).unwrap();
+        if let Some(target) = target {
+            for channel in 0..3 {
+                b.write_bit(channel == target);
+                if channel == target {
+                    b.write_bits(10, 1152 / 4).unwrap();
+                    b.write_bits(8, 64).unwrap();
+                }
+            }
+        }
         b.write_bit(false);
         for t in 0..6 {
             b.write_bits(8, 0).unwrap();
@@ -459,6 +473,32 @@ fn partial(mask: u64) -> Vec<u8> {
             }
         }
     })
+}
+
+#[test]
+fn transient_correction_follows_the_coded_channel_to_its_speaker() {
+    let dry = Decoder::new().decode_eac3(&partial(0b011)).unwrap();
+    for (coded, speaker) in [(1, 2), (2, 1)] {
+        let data = partial_with_transient(0b011, Some(coded));
+        let report = Decoder::new().inspect_eac3(data.clone().into());
+        let wet = report.parsed.unwrap();
+        coverage(&report.tree, data.len());
+        assert_eq!(wet.channels, dry.channels);
+        for slot in 0..3 {
+            let differs = wet
+                .samples
+                .iter()
+                .zip(&dry.samples)
+                .skip(slot)
+                .step_by(3)
+                .any(|(w, d)| w != d);
+            let annotated = wet
+                .blocks
+                .iter()
+                .any(|block| !block.channels[slot].transient.is_empty());
+            assert_eq!((differs, annotated), (slot == speaker, slot == speaker));
+        }
+    }
 }
 
 #[test]

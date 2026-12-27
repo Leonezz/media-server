@@ -110,7 +110,7 @@ fn every_block_and_both_fades_match_nonrecursive_synthesis() {
                         let emitted = data.samples[256 * k + offset];
                         assert_eq!(emitted, segment.original[i] + segment.delayed[i]);
                         if segment.phase == TransientPhase::Replace {
-                            assert_eq!(segment.original[i], 0.);
+                            assert_eq!(segment.original[i].to_bits(), 0.0f32.to_bits());
                             assert_eq!(
                                 emitted,
                                 input[1536 * packet + 256 * k + offset - segment.delay]
@@ -354,6 +354,33 @@ fn one_block(timing: Option<(u16, u8)>) -> Vec<u8> {
         b.write_bits(11, 0b10_01_01_10_111).unwrap();
         b.write_bits(7, 0b1011000).unwrap();
     })
+}
+
+#[test]
+fn a_conflict_in_the_second_group_rolls_back_the_whole_packet() {
+    let event = one_block(Some((1024, 255)));
+    let packet = event.repeat(2);
+    let mut d = decoder();
+    let report = d.inspect_with_options(packet.clone().into(), None, Default::default());
+    for result in [report.parsed, d.decode(&packet, None)] {
+        assert!(matches!(
+            result,
+            Err(Ac3Error::UnsupportedEac3(
+                Eac3Feature::OverlappingTransients
+            ))
+        ));
+    }
+    let bad = report
+        .tree
+        .find_by_path("substreams.frame[1].syncframe.body.bits.audfrm.transient[0].transproclen")
+        .unwrap();
+    assert_eq!(bad.status, NodeStatus::Invalid);
+    assert_eq!(bad.span.start, BitPos::from_total_bits(0, 512 + 89));
+    // Even the successfully parsed first group must have been discarded.
+    assert_eq!(
+        d.decode(&event, None).unwrap(),
+        decoder().decode(&event, None).unwrap()
+    );
 }
 
 #[test]
