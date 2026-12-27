@@ -22,12 +22,25 @@ pub(super) struct DeliveryWrites {
 }
 
 impl DeliveryWrites {
-    pub(super) fn open(&mut self, id: StreamId, context: &OutboundUniContext) {
+    pub(super) fn open(
+        &mut self,
+        id: StreamId,
+        context: &OutboundUniContext,
+    ) -> (i32, Vec<(StreamId, i32)>) {
         match context {
-            OutboundUniContext::Control => self.control = Some(id),
-            OutboundUniContext::Subgroup { key, .. } => self.subgroups.open(id, *key),
-            OutboundUniContext::Fetch { request_id, .. } => {
+            OutboundUniContext::Control => {
+                self.control = Some(id);
+                (i32::MAX, Vec::new())
+            }
+            OutboundUniContext::Subgroup { key, priority, .. } => {
+                self.subgroups.open(id, *key, *priority)
+            }
+            OutboundUniContext::Fetch {
+                request_id,
+                priority,
+            } => {
                 self.fetches.insert(id, *request_id);
+                (*priority, Vec::new())
             }
         }
     }
@@ -163,7 +176,7 @@ mod tests {
             &OutboundUniContext::Subgroup {
                 key,
                 source: crate::moqt_engine::SubgroupSource::Media(MoqStandardTrackKind::Video),
-                priority: 1,
+                priority: Default::default(),
             },
         );
         writes.open(uni(2), &fetch(8));

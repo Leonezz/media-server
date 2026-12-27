@@ -23,7 +23,8 @@ use yams_diagnostics::{ContextFrame, Diagnostic, ResultExt, frame};
 use super::{
     ActiveOutboundSubgroup, InboundTrack, InboundUniEnd, InboundUniState, MoqtSessionEngine,
     MoqtSessionEvent, MoqtTransportAction, ObjectDelivery, ObjectEvent, ObjectMode,
-    OutboundSubgroupKey, OutboundUniContext, SubgroupSource, subscriptions::LiveObject,
+    OutboundSubgroupKey, OutboundUniContext, SubgroupPriority, SubgroupSource,
+    subscriptions::LiveObject,
 };
 
 fn object_failure(
@@ -766,7 +767,7 @@ impl MoqtSessionEngine {
         track_alias: TrackAlias,
         obj: &PackagedMoqObject,
     ) -> MoqProtoResult<bool> {
-        if self.closed || self.active_egress_priority(track_alias).is_none() {
+        if self.closed || self.active_egress_priorities(track_alias).is_none() {
             return Ok(false);
         }
         let dgram = ObjectDatagram {
@@ -822,10 +823,14 @@ impl MoqtSessionEngine {
         if !self.outbound_subgroups.contains_key(&key) {
             // A finishing alias still accounts for existing streams, but is
             // no longer eligible to open a new one.
-            if self.active_egress_priority(track_alias).is_none() {
+            let Some((subscriber, _)) = self.active_egress_priorities(track_alias) else {
                 return Ok(false);
-            }
-            let prio = compute_quic_stream_priority(obj.track, obj.group_id, group_order);
+            };
+            let prio = SubgroupPriority {
+                subscriber,
+                publisher: obj.publisher_priority,
+                order: group_order,
+            };
             let hdr = SubgroupHeader {
                 track_alias,
                 group_id: obj.group_id,
@@ -920,7 +925,7 @@ impl MoqtSessionEngine {
         &mut self,
         key: OutboundSubgroupKey,
         source: SubgroupSource,
-        priority: i32,
+        priority: SubgroupPriority,
         object_id: ObjectId,
         initial_bytes: Bytes,
         fin: bool,
@@ -1233,24 +1238,6 @@ impl MoqtSessionEngine {
             groups.retain(|k| k != key);
             if groups.is_empty() {
                 self.active_video_groups.remove(&key.track_alias);
-            }
-        }
-    }
-}
-
-fn compute_quic_stream_priority(
-    track: MoqStandardTrackKind,
-    group_id: GroupId,
-    group_order: GroupOrder,
-) -> i32 {
-    match track {
-        MoqStandardTrackKind::Catalog => super::SUBSCRIBE_REPLY_PRIORITY - 1,
-        MoqStandardTrackKind::Audio => 1_000_000,
-        MoqStandardTrackKind::Video => {
-            let capped = group_id.0.min(500_000) as i32;
-            match group_order {
-                GroupOrder::Ascending => 500_000 - capped,
-                GroupOrder::Descending => capped,
             }
         }
     }

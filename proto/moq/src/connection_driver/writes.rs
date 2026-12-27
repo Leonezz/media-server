@@ -227,13 +227,10 @@ impl QuicMoqConnectionDriver {
                 break;
             };
             let item = self.pending_uni_opens.pop_front().unwrap();
-            let priority = match &item.context {
-                OutboundUniContext::Control => i32::MAX,
-                OutboundUniContext::Subgroup { priority, .. }
-                | OutboundUniContext::Fetch { priority, .. } => *priority,
-            };
-            let _ = self.conn.send_stream(id).set_priority(priority);
-            self.delivery.open(id, &item.context);
+            let (priority, adjusted) = self.delivery.open(id, &item.context);
+            for (stream, value) in adjusted.into_iter().chain([(id, priority)]) {
+                let _ = self.conn.send_stream(stream).set_priority(value);
+            }
             if let Some(moqt) = &mut self.moqt {
                 moqt.note_outbound_stream(&item.context, id);
                 moqt.register_opened_uni_stream(&item.context, id);
@@ -608,7 +605,7 @@ mod tests {
                     subgroup_id: SubgroupId(0),
                 },
                 source: crate::moqt_engine::SubgroupSource::Media(MoqStandardTrackKind::Video),
-                priority: 1,
+                priority: Default::default(),
             },
         );
         for (id, fin, expected) in [(fetch, true, Flush::Finish), (live, false, Flush::Complete)] {

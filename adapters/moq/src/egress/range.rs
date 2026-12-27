@@ -1,7 +1,7 @@
 //! Resolve live subscriptions and historical ranges against the same
 //! publisher snapshot. This module owns no media, cache, or session state.
 use moq_formats::{
-    primitives::{GroupId, Location, ObjectId},
+    primitives::{GroupId, Location, ObjectId, SubscriberPriority},
     transport::{
         messages::{RequestUpdateMessage, SubscribeRequest},
         params::{GroupOrder, LocationFilter, MessageParameter},
@@ -17,6 +17,7 @@ use super::PackagedMoqObject;
 pub struct SubscriptionSettings {
     pub filter: LocationFilter,
     pub order: GroupOrder,
+    pub priority: SubscriberPriority,
     pub paused: bool,
 }
 
@@ -48,6 +49,7 @@ impl SubscriptionSettings {
             match parameter {
                 MessageParameter::LocationFilter(filter) => self.filter = *filter,
                 MessageParameter::GroupOrder(order) => self.order = *order,
+                MessageParameter::SubscriberPriority(priority) => self.priority = *priority,
                 MessageParameter::Paused(paused) => self.paused = *paused,
                 _ => {}
             }
@@ -233,6 +235,7 @@ mod tests {
         let defaults = SubscriptionSettings::new(&request);
         assert_eq!(defaults.filter, LocationFilter::None);
         assert_eq!(defaults.order, GroupOrder::Ascending);
+        assert_eq!(defaults.priority, SubscriberPriority::default());
         assert!(!defaults.paused);
         assert_eq!(defaults.fill(request.fill_parameters()), None);
 
@@ -243,9 +246,11 @@ mod tests {
         request.parameters = vec![
             MessageParameter::LocationFilter(LocationFilter::NextObject),
             MessageParameter::GroupOrder(GroupOrder::Descending),
+            MessageParameter::SubscriberPriority(SubscriberPriority(5)),
             MessageParameter::FillParameters(nested.clone()),
         ];
         let live = SubscriptionSettings::new(&request);
+        assert_eq!(live.priority, SubscriberPriority(5));
         assert_eq!(
             live,
             SubscriptionSettings::from_parameters(&request.parameters)
@@ -277,6 +282,8 @@ mod tests {
         update.parameters = vec![MessageParameter::Paused(false)];
         let resumed = paused.updated(&update);
         assert_eq!(resumed, live);
+        update.parameters = vec![MessageParameter::SubscriberPriority(SubscriberPriority(9))];
+        assert_eq!(resumed.updated(&update).priority, SubscriberPriority(9));
         assert_eq!(resumed.fill(update.fill_parameters()), None);
         update.parameters = vec![
             MessageParameter::LocationFilter(LocationFilter::None),

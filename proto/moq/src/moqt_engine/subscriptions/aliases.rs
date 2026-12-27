@@ -1,7 +1,9 @@
 //! Both publisher roles draw from a single connection-local alias space.
 //! QUIC accepting a FIN does not mean that a peer has seen the stream.
 //! Never assign a previously announced alias to another subscription.
-use moq_formats::primitives::{FullTrackName, GroupId, PublisherPriority, RequestId, TrackAlias};
+use moq_formats::primitives::{
+    FullTrackName, GroupId, PublisherPriority, RequestId, SubscriberPriority, TrackAlias,
+};
 
 use super::{MoqProtoError, MoqProtoResult, MoqtSessionEngine, Phase, Role};
 
@@ -46,13 +48,13 @@ impl MoqtSessionEngine {
         }
     }
 
-    pub(in crate::moqt_engine) fn active_egress_priority(
+    pub(in crate::moqt_engine) fn active_egress_priorities(
         &self,
         alias: TrackAlias,
-    ) -> Option<PublisherPriority> {
+    ) -> Option<(SubscriberPriority, PublisherPriority)> {
         self.subscriptions.values().find_map(|sub| {
             (sub.role == Role::Publisher && sub.phase == Phase::Active(alias))
-                .then_some(sub.default_priority)
+                .then_some((sub.settings.priority, sub.default_priority))
         })
     }
 

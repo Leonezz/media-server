@@ -9,8 +9,8 @@ use moq_formats::{
     errors::MoqFormatError,
     loc::LocProperty,
     primitives::{
-        FullTrackName, GroupId, Location, MoqtVersion, ObjectId, RequestId, SubgroupId, TrackAlias,
-        TrackNamespace,
+        FullTrackName, GroupId, Location, MoqtVersion, ObjectId, PublisherPriority, RequestId,
+        SubgroupId, SubscriberPriority, TrackAlias, TrackNamespace,
     },
     transport::{
         data_streams::{FetchObjectRecord, FetchStreamState, ObjectStatus, UniStreamHeader},
@@ -74,13 +74,22 @@ pub struct OutboundSubgroupKey {
     pub subgroup_id: SubgroupId,
 }
 
+/// Scheduling inputs from MOQT §5.1.2. Only the transport knows which
+/// previously opened streams still compete with this one for transmission.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SubgroupPriority {
+    pub subscriber: SubscriberPriority,
+    pub publisher: PublisherPriority,
+    pub order: GroupOrder,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundUniContext {
     Control,
     Subgroup {
         key: OutboundSubgroupKey,
         source: SubgroupSource,
-        priority: i32,
+        priority: SubgroupPriority,
     },
     Fetch {
         request_id: RequestId,
