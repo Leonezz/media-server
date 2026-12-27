@@ -248,6 +248,7 @@ struct Fields;
 pub(super) struct WindowInfo {
     sequence: WindowSequence,
     shape: WindowShape,
+    window_bits: Option<Range<usize>>,
     bands: Bands,
     max_sfb: usize,
     groups: Vec<u8>,
@@ -264,13 +265,15 @@ impl WindowInfo {
         use WindowSequence::{EightShort, LongStart, LongStop, OnlyLong};
         let f = &Fields::F;
         b.scope(f.ics_info, |b| {
-            let (sequence, shape) = if config.low_delay() == Some(LowDelayProfile::Eld) {
-                (OnlyLong, WindowShape::Eld)
+            let (sequence, shape, window_bits) = if config.low_delay() == Some(LowDelayProfile::Eld)
+            {
+                (OnlyLong, WindowShape::Eld, None)
             } else {
                 let start = input.pos;
                 if input.flag(b, f.ics_reserved_bit)? {
                     return Err(input.invalid(b, f.ics_reserved_bit, start, 1));
                 }
+                let sequence_start = input.pos;
                 let sequence = input.labeled(
                     b,
                     f.window_sequence,
@@ -304,7 +307,7 @@ impl WindowInfo {
                         LcShape::KaiserBessel => WindowShape::KaiserBessel,
                     }
                 };
-                (sequence, shape)
+                (sequence, shape, Some(sequence_start..input.pos))
             };
             let short = sequence == EightShort;
             let bands = Bands::new(config, short);
@@ -340,6 +343,7 @@ impl WindowInfo {
             Ok(Self {
                 sequence,
                 shape,
+                window_bits,
                 bands,
                 max_sfb: usize::from(max_sfb),
                 groups,
@@ -629,6 +633,8 @@ pub(super) fn decode(
         global_gain,
         window_sequence: info.sequence,
         window_shape: info.shape,
+        window_bits: info.window_bits.clone(),
+        stereo_peer: None,
         max_sfb: info.max_sfb as u8,
         window_groups: info.groups.clone(),
         tns_filters,
@@ -639,5 +645,6 @@ pub(super) fn decode(
         imdct: Vec::new(),
         windowed: Vec::new(),
         overlap: Vec::new(),
+        windows: Vec::new(),
     })
 }

@@ -356,7 +356,50 @@ fn aac_low_delay_wav_uses_the_audible_pts_interval_and_keeps_raw_sample_coordina
             ]);
             assert_eq!(sample["data"]["samples_per_channel"], n);
             assert_eq!(sample["data"]["value"].as_f64().unwrap() as f32, value);
+            let parts = &sample["data"]["probe"]["synthesis"]["overlap"];
+            if file.contains("-sbr-") || file.contains("-ld-mps") {
+                assert!(parts.is_null());
+            } else {
+                assert_eq!(parts["kind"], "overlap_add");
+                let head = parts["current"]["value"].as_f64().unwrap() as f32;
+                let tail = parts["previous"]["value"].as_f64().unwrap_or_default() as f32;
+                assert_eq!(head + tail, value);
+            }
         }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn aac_eld_third_tail_ends_at_three_quarters_of_the_core_block() {
+    for (sample, first, sources) in [("359", 0, &[3, 2, 1][..]), ("360", 360, &[3, 2][..])] {
+        let r = report(&[
+            "audio",
+            "sample",
+            "../decode/tests/aac-eld-480.mp4",
+            "--record",
+            "4",
+            "--channel",
+            "1",
+            "--sample",
+            sample,
+            "--limit",
+            "1",
+            "--cursor",
+            "1",
+        ]);
+        assert_eq!(r["status"], "partial");
+        let parts = &r["data"]["probe"]["synthesis"]["overlap"];
+        assert_eq!(parts["first_sample"], first);
+        assert_eq!(parts["current"]["sources"][0]["record"], 4);
+        let mut records = parts["previous"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| source["record"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        records.dedup();
+        assert_eq!(records, sources);
     }
 }
 

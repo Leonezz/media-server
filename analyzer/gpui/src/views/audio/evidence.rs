@@ -1036,6 +1036,35 @@ mod tests {
     }
 
     #[test]
+    fn aac_eld_sample_keeps_only_the_history_still_in_the_window() {
+        use analyzer_inputs::Inputs;
+        use analyzer_playback::AudioDecoder;
+
+        let bytes = include_bytes!("../../../../decode/tests/aac-eld-480.mp4").as_slice();
+        let session = Inputs::from_bytes("aac-eld-480.mp4", bytes.into(), None).unwrap();
+        let frame = FrameId(4);
+        let analysis = crate::playback()
+            .audio()
+            .decode_audio(&session, frame)
+            .unwrap()
+            .analysis();
+        for (sample, records) in [(359, &[3, 2, 1][..]), (360, &[3, 2][..])] {
+            let evidence =
+                Evidence::new(session.source_id, frame, &analysis, 1, Some(sample)).unwrap();
+            let window = evidence.window.unwrap();
+            assert_eq!(window.channel, 1);
+            let tail = window.previous.unwrap();
+            let mut ids = tail
+                .sources
+                .iter()
+                .map(|source| source.frame_id.0)
+                .collect::<Vec<_>>();
+            ids.dedup();
+            assert_eq!(ids, records);
+        }
+    }
+
+    #[test]
     fn transient_window_preserves_its_stage_and_the_delayed_source() {
         use analyzer_inputs::Inputs;
         use analyzer_playback::AudioDecoder;
