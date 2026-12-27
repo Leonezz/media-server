@@ -111,6 +111,7 @@ pub(super) fn synthesize(
     pcm: &mut [f32],
     stride: usize,
     unclipped: bool,
+    mut window: Option<&mut super::Window>,
 ) {
     static PLAN: OnceLock<Plan> = OnceLock::new();
     let plan = PLAN.get_or_init(Plan::new);
@@ -124,7 +125,13 @@ pub(super) fn synthesize(
         (&long, &long, 64)
     };
     let mut emit = |idx: usize, head: f32, tail: f32| {
-        let value = 2. * (head * plan.window[idx] + overlap[idx]);
+        let current = head * plan.window[idx];
+        let previous = overlap[idx];
+        let value = 2. * (current + previous);
+        if let Some(window) = &mut window {
+            window.current[idx] = 2. * current;
+            window.previous[idx] = 2. * previous;
+        }
         pcm[idx * stride] = if unclipped {
             value
         } else {

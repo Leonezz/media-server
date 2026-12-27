@@ -52,7 +52,6 @@ pub(super) fn decode(
     };
     let layout = speakers(&channels);
     let probe = blocks
-        .as_deref()
         .map(|blocks| {
             probe(
                 access,
@@ -77,7 +76,7 @@ pub(super) fn decode(
 fn probe(
     access: &Access<'_>,
     p: &Eac3Packet,
-    frames: &[Eac3FrameBlocks],
+    frames: Vec<Eac3FrameBlocks>,
     config: Option<&Eac3Config>,
     layout: &ChannelLayout,
     selection: Eac3Selection,
@@ -152,7 +151,7 @@ fn probe(
         ));
     }
     let ranges = p.frame_ranges().collect::<Vec<_>>();
-    let mut regions = Vec::new();
+    let mut evidence = BlockEvidence::default();
     let mut sources = Vec::new();
     for source in frames {
         if source.output_channels.iter().all(Option::is_none) {
@@ -160,12 +159,18 @@ fn probe(
         }
         let bytes = &ranges[source.frame];
         sources.extend(access.origins(bytes.start * 8..bytes.end * 8)?);
-        regions.extend(block_regions(
+        append_blocks(
+            &mut evidence,
             access,
-            BlockSource::Enhanced(source),
+            BlockSource::Enhanced {
+                frame: source.frame,
+                first_block: source.first_block,
+                output_channels: &source.output_channels,
+            },
+            source.blocks,
             p.frames()[source.frame].bsi().acmod(),
             layout,
-        )?);
+        )?;
     }
     Ok(AudioProbe {
         truncated: false,
@@ -176,7 +181,8 @@ fn probe(
         title: "E-AC-3",
         fields,
         sources,
-        regions,
+        regions: evidence.regions,
+        windows: evidence.windows,
     })
 }
 

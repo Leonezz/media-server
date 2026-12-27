@@ -170,13 +170,14 @@ fn silent_stream(kind: u8, id: u8, code: u8, snr: u64, map: Option<u16>) -> Vec<
 #[test]
 fn independent_and_converted_use_actual_block_count_and_all_snr_modes() {
     let mut decoder = Decoder::new();
+    let mut traced = Decoder::new();
     for kind in [0, 2] {
         for snr in 0..3 {
             for (code, n) in [(0, 1), (1, 2), (2, 3), (3, 6)] {
                 let data = silent_frame(kind, code, snr);
                 let raw = Bytes::from(data);
                 let out = decoder.decode_eac3(&raw).unwrap();
-                let r = Decoder::new().inspect_eac3(raw.clone());
+                let r = traced.inspect_eac3(raw.clone());
                 assert_eq!(r.parsed.unwrap(), out);
                 coverage(&r.tree, raw.len());
                 assert_eq!(out.blocks.len(), n);

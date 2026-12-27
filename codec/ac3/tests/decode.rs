@@ -408,6 +408,53 @@ fn dual_mono_dynamic_range_skip_delta_and_non_byte_aligned_auxiliary_data() {
 }
 
 #[test]
+fn measured_window_terms_follow_the_same_history_as_pcm_only_preroll() {
+    for input in [&SWITCH[..], &TONES[..1536], &dual_mono()[..]] {
+        let mut decoder = Decoder::new()
+            .with_dynamic_range(true)
+            .with_unclipped_output(true);
+        let mut measured = decoder.clone();
+        let first = measured.decode(input).unwrap();
+        decoder.decode_pcm(input).unwrap();
+        let next = decoder.decode(input).unwrap();
+        assert_eq!(next, measured.decode(input).unwrap());
+        let mut previous = None;
+        for frame in [&first, &next] {
+            let width = frame.channels.len();
+            for (i, block) in frame.blocks.iter().enumerate() {
+                assert_eq!(block.previous, previous);
+                for (ch, info) in block.channels.iter().enumerate() {
+                    let window = &info.window;
+                    for j in 0..256 {
+                        if previous.is_none() {
+                            assert_eq!(window.previous[j], 0.);
+                        }
+                        let sample = frame.samples[(i * 256 + j) * width + ch];
+                        assert_eq!(window.current[j] + window.previous[j], sample);
+                    }
+                }
+                previous = Some(block.start_bit..block.end_bit);
+            }
+        }
+        // The current window is the same with and without history. This
+        // also rules out reporting all of the PCM as the current term.
+        assert_eq!(
+            first.blocks[0].channels[0].window.current,
+            next.blocks[0].channels[0].window.current
+        );
+        assert!(
+            next.blocks[0].channels[0]
+                .window
+                .previous
+                .iter()
+                .any(|&v| v != 0.)
+        );
+        decoder.reset();
+        assert_eq!(decoder.decode(input).unwrap(), first);
+    }
+}
+
+#[test]
 fn optional_float_headroom_does_not_change_overlap_or_block_evidence() {
     // Same allocation as the dual programme vector, with absolute exponents
     // reduced to 1 and CRC-1 recalculated. This forces excursions past unity.

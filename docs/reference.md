@@ -430,6 +430,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - E-AC-3 默认只解码主节目的独立子流。`--track` 选容器轨道，`--program N` 选该轨道内编号为 0 到 7 的独立节目。加上 `--with-dependents` 可按映射替换或增加该节目的声道。例子见 `yams-probe audio frame multi.eac3 --record 0 --program 1 --with-dependents --format json`。单帧、采样、波形、频谱和 WAV 使用同一选择，`data.pcm_scope` 标明合成范围。所选记录缺少该节目时返回错误。声道的来源定位到同步帧内的编码块，共享耦合的声道可以指向同一位段。
 - 声道和采样号均从 0 开始。采样号在单个未裁剪的音频访问单元内按声道计数。第 452 条记录声道 0 的第 512 号采样约为 0.166729。`sample` 默认选择声道 0，`frame` 省略 `--channel` 时列出全部声道。`rows` 先按声道和采样位置筛选，再分页。`next_cursor` 按筛选后的行计数，`index` 指向原区域。`sources` 保留来源记录和物理位范围，`--series` 同时展开记录到的系数序列。
 - `rows[].channels.kind` 区分单声道归属（`output`）、共享（`shared`）、全局（`global`）、未映射（`unmapped`）和待确认（`unknown`）。共享区域用 `outputs` 和 `reason` 说明所涉及的输出和原因。`probe.synthesis` 说明变换及历史依赖。若无法逐位追溯跨帧合成、声道归属不明确或证据达到预算，查询会标记 `partial`，已解出的 PCM 读数保持不变。采样落入缺口时没有读数和对应区域。
+- 查询 AC-3 或 E-AC-3 采样时，`probe.synthesis.overlap` 给出当前块的加窗贡献 `current` 和前一块的重叠贡献 `previous`。每项包含线性幅度 `value` 和对应编码块的物理位范围 `sources`。第一块可以引用同轨的前一条记录。历史清空时 `previous` 为 `null`，有历史但贡献为零时保留数值和来源。两项之和等于实际采样值，单个谱系数的贡献仍未分解。这些值不受证据分页或 `--series` 影响。
 - `waveform` 输出每个区间的有符号极值。`spectrogram` 输出从直流到奈奎斯特频率的各列，0 到 255 对应 −96 到 0 dBFS。两者支持 1、5、10、30 秒窗口，默认 5 秒。缺失区间见 `window.gaps`，整列缺失时数值为 `null`。`spectrum` 默认返回单帧连续采样的线性幅度，显式指定窗口时返回所选帧首个有效采样所在列的量化频谱。
 - WAV 保留原始声道顺序、采样率和 32 位浮点值。按 PTS 指定左闭右开的区间，最长 30 秒，边界按原始采样时钟就近取整。范围越界、解码缺口或配置切换导致覆盖不足时不写文件。样片的 5 到 8 秒应有每声道 144,000 个采样。
 - 同一轨道的 PTS 回退后可能有多个音频包覆盖 `--from`。此时先用 `query timing` 查看记录号，再给 `audio wav` 加上 `--record N` 指定包含起点的包。若未指定或记录与起点不符，命令返回 2，保留原有文件。

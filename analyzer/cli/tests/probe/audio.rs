@@ -384,6 +384,45 @@ fn enhanced_audio_reports_the_decoded_programme_on_each_pcm_path() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn audio_overlap_distinguishes_cold_start_from_a_previous_physical_record() {
+    let read = |record, cursor| {
+        report(&[
+            "audio",
+            "sample",
+            "../decode/tests/programs.eac3",
+            "--record",
+            record,
+            "--program",
+            "1",
+            "--with-dependents",
+            "--channel",
+            "2",
+            "--sample",
+            "16",
+            "--limit",
+            "1",
+            "--cursor",
+            cursor,
+        ])
+    };
+    let cold = read("0", "0");
+    let first = read("1", "0");
+    let next = read("1", "1");
+    let parts = &first["data"]["probe"]["synthesis"]["overlap"];
+    assert_eq!(parts, &next["data"]["probe"]["synthesis"]["overlap"]);
+    assert_eq!(parts["current"]["sources"][0]["record"], 1);
+    assert_eq!(parts["previous"]["sources"][0]["record"], 0);
+    assert_eq!(parts["first_sample"], 0);
+    assert!(cold["data"]["probe"]["synthesis"]["overlap"]["previous"].is_null());
+    assert_eq!(
+        cold["data"]["probe"]["synthesis"]["overlap"]["current"]["value"],
+        cold["data"]["value"]
+    );
+    assert_eq!(first["status"], "partial");
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn enhanced_audio_programme_routes_the_same_channels_to_probe_windows_and_wav() {
     let path = "../decode/tests/programs.eac3";
     let scope = json!({"independent_substream":1,"other_substreams":"associated_dependents"});
@@ -439,6 +478,16 @@ fn enhanced_audio_programme_routes_the_same_channels_to_probe_windows_and_wav() 
         let rows = r["data"]["rows"].as_array().unwrap();
         assert_eq!(r["status"], "partial");
         let output: usize = channel.parse().unwrap();
+        let parts = &r["data"]["probe"]["synthesis"]["overlap"];
+        assert_eq!(parts["channel"], output);
+        assert_eq!(parts["first_sample"], 256);
+        assert_eq!(parts["current"]["sources"], rows[0]["sources"]);
+        let prior = &parts["previous"]["sources"][0];
+        assert_eq!(prior["record"], 0);
+        assert_eq!(prior["media_bits"]["end"], start);
+        let sum = parts["current"]["value"].as_f64().unwrap() as f32
+            + parts["previous"]["value"].as_f64().unwrap() as f32;
+        assert_eq!(sum, r["data"]["value"].as_f64().unwrap() as f32);
         // Only the selected syncframe contributes a header. The stereo
         // dependency's coupling must address BL/BR, not coded slots 0/1.
         assert_eq!(rows.len(), if output == 0 { 2 } else { 3 });

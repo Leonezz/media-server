@@ -248,6 +248,7 @@ fn probe(
     }
     Ok(AudioProbe {
         truncated: false,
+        windows: Vec::new(),
         synthesis: Some(AudioSynthesis {
             transform: "Hybrid IMDCT, overlap-add and polyphase synthesis",
             history: "The preceding two granules can feed the overlap and synthesis delay lines. Reservoir bits are mapped separately.",
