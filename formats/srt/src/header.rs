@@ -57,55 +57,73 @@ impl KeySpec {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
-pub enum ControlType {
-    Handshake,
-    KeepAlive,
-    Ack,
-    Nak,
-    CongestionWarning,
-    Shutdown,
-    AckAck,
-    DropReq,
-    PeerError,
-    UserDefined,
-    Unknown(u16),
+const CONTROL_TYPE_MASK: u16 = 0x7fff;
+
+macro_rules! control_types {
+    ($($(#[$attr:meta])* $variant:ident = $code:tt,)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+        #[inspect(table = "srt.control_type", spec = media_standards::SRT_DRAFT_01, clause = "Table 1")]
+        pub enum ControlType {
+            $(
+                $(#[$attr])*
+                #[inspect(value = $code)]
+                $variant,
+            )+
+            #[inspect(none)]
+            Unknown(u16),
+        }
+
+        impl ControlType {
+            #[inline]
+            pub const fn from_wire(raw: u16) -> Self {
+                match raw & CONTROL_TYPE_MASK {
+                    $($code => Self::$variant,)+
+                    other => Self::Unknown(other),
+                }
+            }
+
+            #[inline]
+            pub const fn to_wire(self) -> u16 {
+                match self {
+                    $(Self::$variant => $code,)+
+                    Self::Unknown(v) => v & CONTROL_TYPE_MASK,
+                }
+            }
+        }
+    };
 }
 
-impl ControlType {
-    #[inline]
-    pub const fn from_wire(raw: u16) -> Self {
-        match raw & 0x7FFF {
-            0x0000 => Self::Handshake,
-            0x0001 => Self::KeepAlive,
-            0x0002 => Self::Ack,
-            0x0003 => Self::Nak,
-            0x0004 => Self::CongestionWarning,
-            0x0005 => Self::Shutdown,
-            0x0006 => Self::AckAck,
-            0x0007 => Self::DropReq,
-            0x0008 => Self::PeerError,
-            0x7FFF => Self::UserDefined,
-            other => Self::Unknown(other),
-        }
-    }
-
-    #[inline]
-    pub const fn to_wire(self) -> u16 {
-        match self {
-            Self::Handshake => 0x0000,
-            Self::KeepAlive => 0x0001,
-            Self::Ack => 0x0002,
-            Self::Nak => 0x0003,
-            Self::CongestionWarning => 0x0004,
-            Self::Shutdown => 0x0005,
-            Self::AckAck => 0x0006,
-            Self::DropReq => 0x0007,
-            Self::PeerError => 0x0008,
-            Self::UserDefined => 0x7FFF,
-            Self::Unknown(v) => v & 0x7FFF,
-        }
-    }
+control_types! {
+    /// Exchanges connection parameters with the peer.
+    #[inspect(label = "HANDSHAKE")]
+    Handshake = 0x0000,
+    /// Signals that an idle peer is still present.
+    #[inspect(label = "KEEPALIVE")]
+    KeepAlive = 0x0001,
+    /// Acknowledges received data packets.
+    #[inspect(label = "ACK")]
+    Ack = 0x0002,
+    /// Reports missing packet sequence numbers.
+    #[inspect(label = "NAK")]
+    Nak = 0x0003,
+    /// Reserved for future notification of receiver-side congestion.
+    #[inspect(label = "Congestion Warning", status = reserved, spec = media_standards::SRT_DRAFT_01, clause = "3.2.6")]
+    CongestionWarning = 0x0004,
+    /// Requests termination of the connection.
+    #[inspect(label = "SHUTDOWN")]
+    Shutdown = 0x0005,
+    /// Confirms reception of an acknowledgement.
+    #[inspect(label = "ACKACK")]
+    AckAck = 0x0006,
+    /// Requests removal of the specified message.
+    #[inspect(label = "DROPREQ")]
+    DropReq = 0x0007,
+    /// Reports a processing error at the receiver.
+    #[inspect(label = "PEERERROR")]
+    PeerError = 0x0008,
+    /// Identifies a user-defined control message.
+    #[inspect(label = "User-Defined Type", status = private)]
+    UserDefined = 0x7fff,
 }
 
 /// 16-byte SRT data packet header.
@@ -238,6 +256,7 @@ impl WireEncode for DataPacketHeader {
 #[wire_transient(is_control, doc = "Packet type flag (1 for control packets).")]
 pub struct ControlPacketHeader {
     /// 15-bit control packet type identifier.
+    #[wire(values = ControlType, syntax = "3.2")]
     pub control_type: ControlType,
     /// 16-bit control subtype or extended message type identifier.
     pub subtype: u16,
