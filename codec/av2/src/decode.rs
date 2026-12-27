@@ -7,18 +7,19 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(feature = "decode")]
 use {
     crate::{
-        assembly::{Av2AssemblyPosition, Av2FrameConfig, Av2TemporalAssembler},
-        obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
+        assembly::{Av2AssemblyPosition, Av2FrameConfig},
+        film_grain::Av2FilmGrainObu,
+        obu::Av2Obu,
     },
-    bytes::{Bytes, BytesMut},
+    projection::{annex_b, check_backend_references},
     rav2d::{Data, PixelLayout, Rav2dError, Settings},
-    wire_codec::{ByteWriter, WireEncode},
 };
 
 use crate::{
     assembly::{Av2CodedFrame, Av2TemporalUnit},
     errors::Av2CodecError,
-    seq::Av2ChromaFormat,
+    obu::Av2ObuType,
+    seq::{Av2ChromaFormat, Av2Profile},
 };
 
 const MAX_LUMA_SAMPLES: u32 = 35_651_584;
@@ -68,10 +69,60 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     if frame.header().xlayer_id() != 0 || s.max_mlayer_id != 0 {
         return Err(DecodeError::Unsupported("dependent layers"));
     }
+    if matches!(s.seq_profile_idc, Av2Profile::Reserved(_)) {
+        return Err(DecodeError::Unsupported("reserved sequence profile"));
+    }
     if frame.info().missing_reference_history() {
         return Err(DecodeError::MissingReference);
     }
+    // The backend only implements the default tables. A reset or an
+    // unselected custom level does not change the decoded coefficients.
+    if frame
+        .quantization_matrix_levels()
+        .any(|level| frame.quantization_matrix(level).is_some())
+    {
+        return Err(DecodeError::Unsupported("custom quantization matrix"));
+    }
     let info = frame.info();
+    if s.max_tlayer_id > 0 {
+        // Only ordinary references can be made explicit without changing
+        // the backend's other reference operations (e.g. leading pictures).
+        if !matches!(
+            frame.header().obu_type,
+            Av2ObuType::ClosedLoopKey | Av2ObuType::RegularTileGroup | Av2ObuType::RegularSef
+        ) {
+            return Err(DecodeError::Unsupported(
+                "temporal layers with special frame types",
+            ));
+        }
+        if info.frame_is_inter == Some(true) {
+            if seq.sequence_inter_config.enable_bru {
+                return Err(DecodeError::Unsupported(
+                    "temporal layers with BRU signalling",
+                ));
+            }
+            if info.reference_slots().is_none_or(<[u8]>::is_empty)
+                || info
+                    .parameters
+                    .as_ref()
+                    .is_none_or(|p| p.reference_map_bit.is_none())
+                || info.prediction.is_none()
+            {
+                return Err(DecodeError::Unsupported(
+                    "unresolved temporal reference list",
+                ));
+            }
+            if info
+                .global_motion
+                .as_ref()
+                .is_some_and(|g| g.models.iter().any(Option::is_some))
+            {
+                return Err(DecodeError::Unsupported(
+                    "non-identity temporal global motion",
+                ));
+            }
+        }
+    }
     if info
         .tile_groups
         .iter()
@@ -119,182 +170,54 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     Ok(())
 }
 
-/// The reconstruction library accepts a single group. Reframe the validated
-/// tile ranges (§§5.19–5.20) without changing coded symbols or the original
-/// OBUs. A former last tile now needs a length, possibly wider than the
-/// lengths signalled for non-final tiles within the source groups.
 #[cfg(feature = "decode")]
-fn joined_tiles(unit: &Av2TemporalUnit, frame: &Av2CodedFrame) -> Result<Av2Obu, DecodeError> {
-    use wire_codec::{BitRead, BitWrite, MsbBitReader, MsbBitWriter};
+mod projection;
 
-    let info = frame.info();
-    let invalid = || DecodeError::InconsistentPicture;
-    let first = frame.obu_range().start;
-    let source = |i: usize| {
-        unit.obus()
-            .get(i)
-            .map(|r| r.obu.payload())
-            .ok_or_else(invalid)
-    };
-    let mut indices = std::iter::once(first).chain(frame.continuations().iter().map(|&(i, _)| i));
-    let count = usize::from(
-        info.tile_info
-            .as_ref()
-            .ok_or_else(invalid)?
-            .grid()
-            .tile_count(),
-    );
-    let mut tiles = Vec::with_capacity(count);
-    let mut bytes = 0usize;
-    let mut width = 1usize;
-    for group in &info.tile_groups {
-        let payload = source(indices.next().ok_or_else(invalid)?)?;
-        for tile in &group.tiles {
-            let data = payload.get(tile.data.clone()).ok_or_else(invalid)?;
-            bytes = bytes.checked_add(data.len()).ok_or(DecodeError::Limit)?;
-            if tiles.len() + 1 < count {
-                let n = data.len().checked_sub(1).ok_or_else(invalid)?;
-                let bits = usize::BITS - n.leading_zeros();
-                width = width.max(bits.div_ceil(8) as usize);
-            }
-            tiles.push(data);
-        }
-    }
-    if indices.next().is_some() || tiles.len() != count || count < 2 || width > 4 {
-        return Err(invalid());
-    }
-    let header_bits = info.header_bits().ok_or_else(invalid)?;
-    let field = info.tile_size_field_bit().ok_or_else(invalid)?;
-    // Include is_first_tile_group and tile_start_and_end_present_flag.
-    let size = bytes
-        .checked_add((count - 1) * width + (header_bits as usize + 2).div_ceil(8))
-        .filter(|&size| size <= Av2TemporalAssembler::MAX_UNIT_BYTES)
-        .ok_or(DecodeError::Limit)?;
-    let mut input = MsbBitReader::new(source(first)?);
-    let mut output = MsbBitWriter::with_capacity(size);
-    let copy = |n: u32,
-                input: &mut MsbBitReader<'_>,
-                output: &mut MsbBitWriter|
-     -> Result<(), Av2CodecError> {
-        let mut left = n;
-        while left > 0 {
-            let take = left.min(u64::BITS);
-            output.write_bits(take, input.read_bits(take)?)?;
-            left -= take;
-        }
-        Ok(())
-    };
-    copy(1 + field, &mut input, &mut output)?;
-    input.read_bits(2).map_err(Av2CodecError::from)?;
-    output
-        .write_bits(2, (width - 1) as u64)
-        .map_err(Av2CodecError::from)?;
-    copy(
-        header_bits.checked_sub(field + 2).ok_or_else(invalid)?,
-        &mut input,
-        &mut output,
-    )?;
-    output.write_bit(false);
-    output.byte_align_zero();
-    for (i, data) in tiles.into_iter().enumerate() {
-        if i + 1 < count {
-            let len = u32::try_from(data.len() - 1).map_err(|_| DecodeError::Limit)?;
-            output
-                .write_bytes(&len.to_le_bytes()[..width])
-                .map_err(Av2CodecError::from)?;
-        }
-        output.write_bytes(data).map_err(Av2CodecError::from)?;
-    }
-    Ok(Av2Obu::try_new(frame.header(), output.into_bytes())?)
-}
-
-/// Make an Annex B unit for the reconstruction engine. The assembler has
-/// already resolved the selected parameter definitions, including their
-/// original source. The returned buffer has no bearing on source offsets.
 #[cfg(feature = "decode")]
-fn annex_b(
-    unit: &Av2TemporalUnit,
-    index: usize,
-    frame: &Av2CodedFrame,
-) -> Result<Vec<u8>, DecodeError> {
-    let config = frame.config();
-    // Only the first coded frame begins a new TU. Subsequent producers
-    // consume their own prefix and frame OBUs in decoding order (§7.3.6).
-    let start = match index.checked_sub(1) {
-        Some(prev) => unit.frames()[prev].obu_range().end,
-        None => usize::from(unit.has_explicit_delimiter()),
-    };
-    let obus = unit
-        .obus()
-        .get(start..frame.obu_range().end)
-        .ok_or(DecodeError::InconsistentPicture)?
-        .iter()
-        .map(|r| &r.obu);
-    let delimiter;
-    let first = if index != 0 {
-        None
-    } else if unit.has_explicit_delimiter() {
-        Some(&unit.obus()[0].obu)
-    } else {
-        delimiter = Av2Obu::try_new(
-            Av2ObuHeader::new(Av2ObuType::TemporalDelimiter),
-            Bytes::new(),
-        )?;
-        Some(&delimiter)
-    };
-    // rav2d has one sequence slot. Feeding a declaration before activation
-    // would clear the active references. Bind the selected MFH at its use,
-    // even when its definition precedes the restart. CI is already resolved
-    // by the codec and belongs to the display conversion.
-    let sequence = (index == 0 && unit.is_closed_random_access()).then(|| config.sequence());
-    let joined = (frame.info().tile_groups.len() > 1)
-        .then(|| joined_tiles(unit, frame))
-        .transpose()?;
-    let obus = obus.filter_map(|o| {
-        if let Some(ref complete) = joined
-            && o.header().obu_type.is_tile_group()
-        {
-            return o.starts_frame().then_some(complete);
-        }
-        (!matches!(
-            o.header().obu_type,
-            Av2ObuType::SequenceHeader
-                | Av2ObuType::MultiFrameHeader
-                | Av2ObuType::ContentInterpretation
-        ))
-        .then_some(o)
-    });
-    let records = first
-        .into_iter()
-        .chain(sequence)
-        .chain(config.multi_frame())
-        .chain(obus);
-    let size = records
-        .clone()
-        .try_fold(0usize, |n, obu| n.checked_add(obu.encoded_len()))
-        .filter(|&n| n <= Av2TemporalAssembler::MAX_UNIT_BYTES)
-        .ok_or(DecodeError::Limit)?;
-    let mut encoded = BytesMut::with_capacity(size);
-    let mut writer = ByteWriter::new(&mut encoded);
-    for obu in records {
-        obu.encode(&mut writer)?;
-    }
-    Ok(encoded.freeze().into())
+mod grain;
+
+/// Which samples to return for a producer. Both modes emit in coding order
+/// and use ungrained reference pictures for subsequent predictions.
+#[cfg(feature = "decode")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OutputMode {
+    /// Return the reconstructed planes before film grain synthesis.
+    #[default]
+    Reconstruction,
+    /// Apply the producer's film grain, if signalled, after visible cropping.
+    /// For a separate show-existing action use [`Picture::into_display`] on
+    /// the selected producer's reconstruction instead.
+    Display,
 }
 
 /// A picture owns its decoded storage. A visible row never includes allocation
 /// padding or samples outside the signalled sequence cropping window.
 #[cfg(feature = "decode")]
 pub struct Picture {
-    raw: rav2d::Picture,
+    samples: Samples,
     crop: (u32, u32, u32, u32),
     chroma: Av2ChromaFormat,
     order_hint: Option<u16>,
 }
 
+// Keep the allocation-free backend path inline. When synthesis is needed,
+// replace it with tightly packed visible planes and release the backend view.
+#[cfg(feature = "decode")]
+#[expect(clippy::large_enum_variant, reason = "avoid boxing ungrained pictures")]
+enum Samples {
+    Original(rav2d::Picture, OutputMode),
+    Display8([Vec<u8>; 3]),
+    Display10([Vec<u16>; 3]),
+}
+
 #[cfg(feature = "decode")]
 impl Picture {
-    fn checked(raw: rav2d::Picture, frame: &Av2CodedFrame) -> Result<Self, DecodeError> {
+    fn checked(
+        raw: rav2d::Picture,
+        frame: &Av2CodedFrame,
+        output_mode: OutputMode,
+    ) -> Result<Self, DecodeError> {
+        check_backend_references(&raw, frame)?;
         let config = frame.config();
         let seq = &config.syntax().prefix;
         let chroma = match raw.p.layout {
@@ -314,7 +237,14 @@ impl Picture {
             .visible_rect(raw.p.w as u32, raw.p.h as u32)
             .map_err(|_| DecodeError::InconsistentPicture)?;
         let order_hint = frame.info().order_hint;
+        let selected = frame.info().fgm_id.zip(frame.info().grain_seed);
+        let backend = raw.frame_hdr.as_ref().and_then(|hdr| {
+            let grain = &hdr.film_grain;
+            (grain.present != 0).then_some((grain.id, grain.seed))
+        });
         if frame.display_size().is_some_and(|s| s != (crop.2, crop.3))
+            || backend != selected.map(|(slot, seed)| (slot, u32::from(seed)))
+            || raw.fgm.is_some() != selected.is_some()
             || order_hint.is_some_and(|hint| {
                 raw.frame_hdr
                     .as_ref()
@@ -323,12 +253,69 @@ impl Picture {
         {
             return Err(DecodeError::InconsistentPicture);
         }
-        Ok(Self {
-            raw,
+        let picture = Self {
+            samples: Samples::Original(raw, OutputMode::Reconstruction),
             crop,
             chroma,
             order_hint,
-        })
+        };
+        if output_mode == OutputMode::Reconstruction {
+            return Ok(picture);
+        }
+        let grain = match (
+            frame.film_grain_obu().and_then(Av2Obu::film_grain),
+            selected,
+        ) {
+            (Some(obu), Some((slot, seed))) => Some((obu, slot, seed)),
+            (None, None) => None,
+            _ => return Err(DecodeError::InconsistentPicture),
+        };
+        picture.into_display(grain)
+    }
+
+    /// Prepare one display from an ungrained reconstruction (§§7.21.1–2).
+    /// Supply the original FGM OBU, slot and seed selected for this output
+    /// (the SEF's selection for mixed output). `None` disables grain, even
+    /// when the producer selected it. An existing display cannot be reused.
+    pub fn into_display(
+        mut self,
+        grain: Option<(&Av2FilmGrainObu, u8, u16)>,
+    ) -> Result<Self, DecodeError> {
+        let Samples::Original(_, mode @ OutputMode::Reconstruction) = &mut self.samples else {
+            return Err(DecodeError::InconsistentPicture);
+        };
+        *mode = OutputMode::Display;
+        let Some((obu, slot, seed)) = grain else {
+            return Ok(self);
+        };
+        let model = obu
+            .model(slot)
+            .filter(|_| obu.fgm_chroma_idc == self.chroma)
+            .ok_or(DecodeError::InconsistentPicture)?;
+        // §7.21.7.5 still clips both chroma planes when the inferred
+        // luma scaling table is identically zero.
+        let clip_chroma = model.chroma_scaling_from_luma && model.clip_to_restricted_range;
+        if !clip_chroma
+            && model.y_curve.is_none()
+            && model.cb_curve.is_none()
+            && model.cr_curve.is_none()
+        {
+            return Ok(self);
+        }
+        self.samples = match self.bit_depth() {
+            8 => Samples::Display8(grain::synthesize(&self, model, seed, |c| self.rows_u8(c))?),
+            10 => Samples::Display10(grain::synthesize(&self, model, seed, |c| self.rows_u16(c))?),
+            _ => return Err(DecodeError::InconsistentPicture),
+        };
+        Ok(self)
+    }
+
+    /// The requested mode, including for pictures with no selected model.
+    pub fn output_mode(&self) -> OutputMode {
+        match self.samples {
+            Samples::Original(_, mode) => mode,
+            Samples::Display8(_) | Samples::Display10(_) => OutputMode::Display,
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -340,7 +327,11 @@ impl Picture {
     }
 
     pub fn bit_depth(&self) -> u8 {
-        self.raw.p.bpc as u8
+        match &self.samples {
+            Samples::Original(raw, _) => raw.p.bpc as u8,
+            Samples::Display8(_) => 8,
+            Samples::Display10(_) => 10,
+        }
     }
 
     pub fn chroma_format(&self) -> Av2ChromaFormat {
@@ -350,6 +341,7 @@ impl Picture {
     fn rows<'a, T: 'a>(
         &'a self,
         component: usize,
+        display: Option<&'a [Vec<T>; 3]>,
         row: impl Fn(&'a rav2d::Picture, usize, usize) -> Option<&'a [T]> + 'a,
     ) -> impl Iterator<Item = &'a [T]> {
         let (left, top, width, height) = self.crop;
@@ -363,17 +355,28 @@ impl Picture {
         } else {
             0
         };
-        (y..y + h).map_while(move |i| row(&self.raw, component, i)?.get(x..x + w))
+        (0..h).map_while(move |i| match &self.samples {
+            Samples::Original(raw, _) => row(raw, component, y + i)?.get(x..x + w),
+            _ => display?.get(component)?.get(i * w..(i + 1) * w),
+        })
     }
 
     /// Visible Y, Cb or Cr rows. Empty for high-bit-depth or absent planes.
     pub fn rows_u8(&self, component: usize) -> impl Iterator<Item = &[u8]> {
-        self.rows(component, rav2d::Picture::plane_row_u8)
+        let display = match &self.samples {
+            Samples::Display8(planes) => Some(planes),
+            _ => None,
+        };
+        self.rows(component, display, rav2d::Picture::plane_row_u8)
     }
 
     /// Visible Y, Cb or Cr rows. Empty for eight-bit or absent planes.
     pub fn rows_u16(&self, component: usize) -> impl Iterator<Item = &[u16]> {
-        self.rows(component, rav2d::Picture::plane_row_u16)
+        let display = match &self.samples {
+            Samples::Display10(planes) => Some(planes),
+            _ => None,
+        };
+        self.rows(component, display, rav2d::Picture::plane_row_u16)
     }
 }
 
@@ -385,6 +388,7 @@ pub struct Decoder {
     active: Option<Box<rav2d::Decoder>>,
     sequence: Option<Av2FrameConfig>,
     cursor: Option<Cursor>,
+    output_mode: OutputMode,
 }
 
 #[cfg(feature = "decode")]
@@ -398,13 +402,26 @@ enum Cursor {
 
 #[cfg(feature = "decode")]
 impl Decoder {
+    pub fn new(output_mode: OutputMode) -> Self {
+        Self {
+            output_mode,
+            ..Self::default()
+        }
+    }
+
+    pub fn output_mode(&self) -> OutputMode {
+        self.output_mode
+    }
+
+    /// Discard references and the coding-order cursor, keeping the output mode.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self::new(self.output_mode);
     }
 
     /// Consume exactly one frame instruction in decoding order. Use the
     /// index in `unit.frames()`. A show-existing instruction reuses a prior
-    /// reconstruction and returns None. An error invalidates all state.
+    /// reconstruction and returns None in both modes. Its own grain selection
+    /// belongs to [`Picture::into_display`]. An error invalidates all references.
     pub fn decode_frame(
         &mut self,
         unit: &Av2TemporalUnit,
@@ -467,6 +484,8 @@ impl Decoder {
                 // The presentation graph, not this pixel decoder, owns
                 // deferred displays. Return the actual producer immediately.
                 output_invisible_frames: true,
+                // §7.21.2 crops before synthesis. The backend operates on
+                // the full coded frame and only supplies reference samples.
                 apply_grain: false,
                 ..Settings::default()
             };
@@ -491,7 +510,7 @@ impl Decoder {
         decoder.send_data(Some(Data::wrap(data)))?;
         let picture = decoder.get_picture()?;
         match decoder.get_picture() {
-            Err(Rav2dError::Again) => Picture::checked(picture, frame).map(Some),
+            Err(Rav2dError::Again) => Picture::checked(picture, frame, self.output_mode).map(Some),
             Err(error) => Err(error.into()),
             Ok(_) => Err(DecodeError::InconsistentPicture),
         }

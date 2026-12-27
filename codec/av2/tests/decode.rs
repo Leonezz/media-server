@@ -2,7 +2,7 @@
 
 use codec_av2::{
     assembly::{Av2TemporalAssembler, Av2TemporalUnit},
-    decode::{DecodeError, Decoder, Picture},
+    decode::{DecodeError, Decoder, OutputMode, Picture},
     obu::{Av2Obu, Av2ObuStream},
     seq::Av2ChromaFormat,
 };
@@ -29,6 +29,11 @@ fn assemble(bytes: &[u8], ranges: &[(usize, usize)]) -> Vec<Av2TemporalUnit> {
 
 fn pixel_hash(pictures: &[Picture]) -> String {
     let mut hash = Sha256::new();
+    for_each_chunk(pictures, |bytes| hash.update(bytes));
+    format!("{:x}", hash.finalize())
+}
+
+fn for_each_chunk(pictures: &[Picture], mut consume: impl FnMut(&[u8])) {
     for pic in pictures {
         assert_eq!(pic.chroma_format(), Av2ChromaFormat::Yuv420);
         let (width, height) = pic.size();
@@ -39,7 +44,7 @@ fn pixel_hash(pictures: &[Picture]) -> String {
                 assert_eq!(pic.rows_u16(pl).count(), 0);
                 for row in pic.rows_u8(pl) {
                     assert_eq!(row.len(), width as usize / scale);
-                    hash.update(row);
+                    consume(row);
                     lines += 1;
                 }
             } else {
@@ -48,7 +53,7 @@ fn pixel_hash(pictures: &[Picture]) -> String {
                 for row in pic.rows_u16(pl) {
                     assert_eq!(row.len(), width as usize / scale);
                     for sample in row {
-                        hash.update(sample.to_le_bytes());
+                        consume(&sample.to_le_bytes());
                     }
                     lines += 1;
                 }
@@ -56,17 +61,26 @@ fn pixel_hash(pictures: &[Picture]) -> String {
             assert_eq!(lines, height as usize / scale);
         }
     }
-    format!("{:x}", hash.finalize())
 }
 
 fn decode(units: &[Av2TemporalUnit]) -> Vec<Picture> {
-    let mut decoder = Decoder::default();
+    decode_mode(units, OutputMode::Reconstruction)
+}
+
+fn decode_mode(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<Picture> {
+    let mut decoder = Decoder::new(mode);
     units
         .iter()
         .flat_map(|u| (0..u.frames().len()).map(move |i| (u, i)))
         .filter_map(|(u, i)| decoder.decode_frame(u, i).unwrap())
         .collect()
 }
+
+#[path = "decode/grain.rs"]
+mod grain;
+
+#[path = "decode/temporal.rs"]
+mod temporal;
 
 #[test]
 fn declarations_are_applied_at_activation_not_in_transmission_order() {
