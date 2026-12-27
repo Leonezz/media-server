@@ -5,6 +5,78 @@ mod tests {
     };
 
     #[test]
+    fn packetization_modes_are_literal_tokens_with_original_fmtp_spans() {
+        use wire_codec::{
+            BitHit, InspectLabel, InspectValues, RefOrigin, RefRole, TextInspect, ValueKey,
+            ValueStatus,
+        };
+
+        for (token, mode) in [
+            ("0", PacketizationMode::SingleNalu),
+            ("1", PacketizationMode::NonInterleaved),
+            ("2", PacketizationMode::Interleaved),
+        ] {
+            let prefix = "max-fs=102; packetization-mode= ";
+            let text = format!("{prefix}{token} ");
+            let parsed = text.parse::<RtpH264Fmtp>().unwrap();
+            let report = RtpH264Fmtp::inspect_text(&text);
+            assert_eq!(parsed.packetization_mode, Some(mode));
+            assert_eq!(report.parsed.unwrap().packetization_mode, Some(mode));
+            assert_eq!(mode.to_string(), token);
+            assert_eq!(
+                parsed.to_string(),
+                format!("packetization-mode={token};max-fs=102")
+            );
+
+            let node = report.tree.find_by_path("packetization_mode").unwrap();
+            assert_eq!(node.span.byte_range(), prefix.len()..prefix.len() + 1);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            let info = node.value_info().unwrap();
+            assert_eq!(info.key, ValueKey::Text(token));
+            assert_eq!(info.status, ValueStatus::Assigned);
+            assert!(info.summary.is_some());
+            assert_eq!(Some(info), mode.value_info());
+            assert_eq!(Some(info), PacketizationMode::TABLE.lookup_text(token));
+            assert!(
+                node.semantics()
+                    .sources()
+                    .any(|(origin, source)| origin == RefOrigin::Table
+                        && *source
+                            == media_standards::RFC6184
+                                .reference(RefRole::ValueTable, Some("8.1")))
+            );
+        }
+
+        let absent = RtpH264Fmtp::inspect_text("max-fs=102");
+        assert!(absent.parsed.unwrap().packetization_mode.is_none());
+        assert!(absent.tree.find_by_path("packetization_mode").is_none());
+        assert_eq!(PacketizationMode::default(), PacketizationMode::SingleNalu);
+    }
+
+    #[test]
+    fn packetization_mode_rejects_empty_unknown_and_noncanonical_tokens() {
+        use super::super::errors::H264SDPError;
+        use wire_codec::{NodeStatus, TextInspect};
+        for token in ["", "3", "01", "+1", "-1", "１"] {
+            let text = format!("packetization-mode={token}");
+            let report = RtpH264Fmtp::inspect_text(&text);
+            for result in [text.parse::<RtpH264Fmtp>(), report.parsed] {
+                assert!(matches!(
+                    result,
+                    Err(H264SDPError::InvalidPacketizationMode(_))
+                ));
+            }
+            let node = report.tree.find_by_path("packetization_mode").unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(&text[node.span.byte_range()], token);
+            assert!(node.value_info().is_none());
+        }
+    }
+
+    #[test]
     fn extension_keeps_the_typed_parameter_set_failure_without_echoing_it() {
         use sdp_formats::attributes::fmtp::FormatParameters;
         use yams_diagnostics::{DiagnosticReport, find_source};
