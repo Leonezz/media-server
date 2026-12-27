@@ -51,7 +51,6 @@ impl HrdParameters {
             cursor.bits(f.dpb_output_delay_length_minus1, 5)? as u8;
         let time_offset_length = cursor.bits(f.time_offset_length, 5)? as u8;
         Ok(Self {
-            cpb_cnt_minus1,
             bit_rate_scale,
             cpb_size_scale,
             sched_sels,
