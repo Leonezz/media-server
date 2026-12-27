@@ -218,6 +218,8 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 - 独立 FETCH 默认选择 `video`。省略两个边界时，客户端用目录订阅固定当前时间线，查询目标轨道的 `TRACK_STATUS`，再从最大位置所在组的对象 0 读取至该位置。无最大位置时报告 `moq.fetch_no_largest_object`。目录订阅、状态查询与历史读取各自鉴权。
 - `--moq-start GROUP:OBJECT` 与 `--moq-end GROUP:OBJECT` 均包含端点。只给终点时从 `0:0` 开始，只给起点时读取至最新位置。显式请求 `0:0` 可能覆盖更早的发布代次。已驱逐的前缀用 `Gone` 表示，独立读取会保留可用记录并报告 `moq.fetch_incomplete`。可用 `--moq-group-order ascending|descending` 选择组顺序，组内对象始终升序。
 - 在推流或拉流命令后加 `--tap-out moq.jsonl` 可核对交付路径。对象记录的 `moq.delivery` 为 `subgroup`、`datagram`、`fill` 或 `fetch`。Fill 的 `request_id` 指向请求补取的订阅或更新，`subscription_id` 始终指向原始订阅或发布。诊断文件保留位置与长度，省略控制帧原文、目录和媒体载荷。
+- 接收 [MSF-02 目录](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html#section-5) 时，每组对象 0 是完整快照。缺少中间增量会暂停依赖该目录的交付，并在原订阅上补取一次当前组。修复仍不完整时报告失败。单独读取目录的 FETCH 保持指定范围。
+- [LOC 对象流](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html#section-4.1.1) 支持每组一条流和每个对象一条流。独立对象乱序时，每个接收会话最多暂存 64 个对象、8 MiB，等待前序对象最长 5 秒。只补取后面的位置不会消除前面的缺口。Rust 接收端按轨道或对象声明解压 GZIP，同一对象重复声明压缩会被拒绝，单个媒体对象解压前后各不得超过 32 MiB。
 - 每条音视频轨道最多缓存 4096 个对象、64 MiB，服务端最多保留 2 组，客户端发布时最多保留 4 组。对象从进入历史缓存起最多保留 30 秒，静默时也会到期。当前目录快照独立保留。到期不会重置轨道最大位置，后续请求会收到 `Gone` 前缀。
 - 服务端只观察获准的精确发布路径。派生轨道单独鉴权，收到对 `PUBLISH` 的 `REQUEST_OK` 后才开始交付，每会话最多 32 路，待确认最长 5 秒。跨协议 Relay 对媒体帧解封装并重新封装，未提供通用 MOQT Relay 的逐对象透明转发。
 - Studio 还要求浏览器支持 WebTransport 应用协议协商与 `RESET_STREAM_AT`。仅有 `WebTransport` API 无法确认这些能力。协商失败时可能在发送 CONNECT 及检查 Origin 之前结束连接。

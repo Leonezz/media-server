@@ -108,6 +108,20 @@ impl<T> ObjectStreamOrder<T> {
         self.discard(|request, _| request == id)
     }
 
+    /// A track announced ahead of its catalog turned out to use one
+    /// stream per group. QUIC already ordered that stream, so its first
+    /// object may be delivered even if numbering did not start at zero.
+    pub fn release_group_mapping(&mut self, id: RequestId) -> Vec<T> {
+        self.delivered.remove(&id);
+        self.pending
+            .extract_if(.., |&(request, _), _| request == id)
+            .map(|(_, item)| {
+                self.bytes -= item.bytes;
+                item.object
+            })
+            .collect()
+    }
+
     pub fn interrupt(&mut self, id: RequestId, group: GroupId) {
         self.discard(|request, pos| request == id && pos.group == group);
     }

@@ -6,6 +6,9 @@ use moq_formats::{
     transport::{data_streams::ObjectStatus, kvp::RawKeyValuePair},
 };
 
+mod catalog_repair;
+mod object_order;
+
 fn catalog_bytes() -> Bytes {
     let (video, _) = moq_adapter::codec_bridge::build_video_msf_track(
         &codec_common::video::VideoConfig::Vp8(Default::default()),

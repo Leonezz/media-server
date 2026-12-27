@@ -327,6 +327,16 @@ impl MoqIngestEngine {
         self.tracks.contains_key(name)
     }
 
+    /// The peer published this track before the authoritative catalog
+    /// declared its mapping. Inline video initialization is provisional.
+    pub fn awaits_catalog(&self, name: &FullTrackName) -> bool {
+        self.expected_tracks.contains_key(name)
+            || self
+                .tracks
+                .get(name)
+                .is_some_and(|track| track.catalog_index.is_none())
+    }
+
     fn note_expired(&mut self, now: Instant) {
         let expired = self.expire_overdue(now);
         self.unreported_expired = self.unreported_expired.saturating_add(expired);

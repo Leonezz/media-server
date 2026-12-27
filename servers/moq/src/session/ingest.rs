@@ -8,13 +8,14 @@ use std::{
 use moq_adapter::{
     egress::MoqStandardTrackKind,
     errors::MoqAdapterError,
-    ingest::{DEFAULT_MAX_EXPECTED_TRACKS, MoqIngestEngine, MoqIngestItem},
+    ingest::{DEFAULT_MAX_EXPECTED_TRACKS, MoqIngestEngine, MoqIngestItem, ObjectStreamOrder},
 };
 use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::{LocProperty, decode_track_properties},
     primitives::{
-        FullTrackName, GroupId, ObjectId, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
+        FullTrackName, GroupId, Location, ObjectId, RequestId, SubscriberPriority, TrackAlias,
+        TrackNamespace,
     },
     transport::{
         error_codes::RequestErrorCode,
@@ -33,7 +34,7 @@ use yams_diagnostics::{Diagnostic, FailureCount, log_failure, typed_causes};
 use crate::obs::MoqTrackSnapshot;
 
 mod delivery;
-use delivery::Track;
+use delivery::{CatalogWait, Track};
 
 pub(super) struct TrackProperties {
     dynamic_groups: bool,
@@ -94,6 +95,8 @@ pub(super) struct Ingest {
     depackager: IngestDepackager,
     namespace_owners: HashSet<RequestId>,
     tracks: HashMap<RequestId, Track>,
+    catalog_wait: Option<CatalogWait>,
+    order: ObjectStreamOrder<delivery::Object>,
     failed_keyframes: FailureCount,
     failed_subscriptions: FailureCount,
     expired_objects: FailureCount,
@@ -114,6 +117,8 @@ impl Ingest {
             },
             namespace_owners: HashSet::new(),
             tracks: HashMap::new(),
+            catalog_wait: None,
+            order: ObjectStreamOrder::default(),
             failed_keyframes: FailureCount::default(),
             failed_subscriptions: FailureCount::default(),
             expired_objects: FailureCount::default(),
@@ -145,6 +150,9 @@ impl Ingest {
     }
 
     pub(super) fn cancel(&mut self, moqt: &mut MoqtSessionEngine, id: RequestId) {
+        if self.cancel_repair(moqt, id) {
+            return;
+        }
         if !self.namespace_owners.remove(&id) {
             self.cancel_track(id);
             return;
@@ -152,6 +160,7 @@ impl Ingest {
         if !self.namespace_owners.is_empty() {
             return;
         }
+        let catalog_pending = self.catalog_wait.is_some();
         let derived: Vec<_> = self
             .tracks
             .iter()
@@ -160,6 +169,11 @@ impl Ingest {
         for request in derived {
             moqt.cancel_request(request);
             self.cancel_track(request);
+        }
+        // A separate direct publisher cannot continue under the partial
+        // state of a namespace whose catalog grant has just been withdrawn.
+        if !self.tracks.is_empty() && catalog_pending && self.catalog_wait.is_none() {
+            moqt.close_session("MSF catalog revoked during repair");
         }
     }
 
@@ -220,10 +234,11 @@ impl Ingest {
                 inferred_timestamp: false,
             });
         }
-        self.tracks.insert(
-            request.request_id,
-            Track::published(&request, now, properties.dynamic_groups),
-        );
+        let track = Track::published(&request, now, properties.dynamic_groups);
+        if let Some(end) = track.catalog_fill_end() {
+            self.begin_catalog_fill(end);
+        }
+        self.tracks.insert(request.request_id, track);
         moqt.accept_publish(request.request_id, request.track, request.track_alias);
         self.publish_items(moqt, request.track_alias, items);
         Ok(())
@@ -233,6 +248,14 @@ impl Ingest {
         let Some(track) = self.tracks.remove(&request_id) else {
             return;
         };
+        if track.name.name == FullTrackName::CATALOG_TRACK_NAME {
+            self.catalog_wait = None;
+        } else if let Some(wait) = &mut self.catalog_wait {
+            wait.discard(request_id, &track.name);
+        }
+        if let Some(position) = self.order.retire(request_id) {
+            self.report_gap(request_id, position);
+        }
         let dropped = self.depackager.discard_pending_track(&track.name);
         self.track_stats.remove(&track.name);
         if dropped > 0
@@ -255,10 +278,30 @@ impl Ingest {
             .next_expiry_deadline()
             .into_iter()
             .chain(self.next_fill_deadline())
+            .chain(self.order.next_deadline())
             .min()
     }
 
+    fn report_gap(&mut self, id: RequestId, position: Location) {
+        if let Some(count) = self.discarded_tracks.record() {
+            tracing::warn!(
+                operation = "moq.ingest.object_order",
+                code = "moq.object_gap",
+                publication_id = %self.publication.id(),
+                request_id = id.0,
+                group_id = position.group.0,
+                object_id = position.object.0,
+                occurrences = count,
+                "discarded incomplete MoQ object stream prefix"
+            );
+        }
+    }
+
     pub(super) fn expire_pending(&mut self, now: Instant) -> usize {
+        let before = self.order.pending_objects();
+        for (id, position) in self.order.expire(now) {
+            self.report_gap(id, position);
+        }
         let expired = self.depackager.expire_pending(now);
         if expired > 0
             && let Some(count) = self.expired_objects.record()
@@ -272,12 +315,12 @@ impl Ingest {
                 "expired buffered MoQ objects for undeclared tracks"
             );
         }
-        expired
+        expired + (before - self.order.pending_objects())
     }
 
     #[cfg(test)]
     pub(super) fn pending_objects(&self) -> usize {
-        self.depackager.pending_objects()
+        self.depackager.pending_objects() + self.order.pending_objects()
     }
 
     pub(super) fn subscribe_catalog(&mut self, moqt: &mut MoqtSessionEngine) {
@@ -289,6 +332,9 @@ impl Ingest {
     }
 
     pub(super) fn request_keyframe(&mut self, moqt: &mut MoqtSessionEngine) {
+        if self.catalog_wait.is_some() {
+            return;
+        }
         let Some(catalog) = self.depackager.catalog() else {
             return;
         };
@@ -399,6 +445,17 @@ impl Ingest {
         if !is_catalog {
             self.expire_pending(now);
         }
+        let previous_catalog = self.depackager.last_catalog_location();
+        let provisional = if is_catalog {
+            self.tracks
+                .iter()
+                .filter_map(|(&id, channel)| {
+                    self.depackager.awaits_catalog(&channel.name).then_some(id)
+                })
+                .collect::<HashSet<_>>()
+        } else {
+            HashSet::new()
+        };
         let result = self
             .depackager
             .on_media_object_at(now, &track, group_id, object_id, properties, payload);
@@ -448,7 +505,7 @@ impl Ingest {
                 return;
             }
         };
-        if let Some(catalog) = self.depackager.catalog() {
+        if is_catalog && let Some(catalog) = self.depackager.catalog() {
             for entry in &catalog.tracks {
                 if let Some(stat) = self
                     .track_stats
@@ -461,35 +518,50 @@ impl Ingest {
                 }
             }
         }
-        if is_catalog {
+        let catalog_changed =
+            is_catalog && self.depackager.last_catalog_location() != previous_catalog;
+        if catalog_changed {
             let names = self.depackager.declared_media_track_names();
             if names.iter().any(|name| name.namespace != self.namespace) {
                 // A PUBLISH_NAMESPACE grant is scoped to this YAMS stream.
                 moqt.close_session("catalog references an unauthorized namespace");
                 return;
             }
-            let retired: Vec<_> = self
-                .tracks
-                .iter()
-                .filter(|(_, t)| t.is_subscribed() && t.name != track && !names.contains(&t.name))
-                .map(|(&id, _)| id)
-                .collect();
-            for id in retired {
-                moqt.cancel_request(id);
-                self.cancel_track(id);
-            }
-            for name in names {
-                let is_video = self.depackager.catalog().is_some_and(|catalog| {
-                    catalog.tracks.iter().any(|item| {
-                        item.full_track_name(&self.namespace) == name
-                            && item.codec.as_ref().is_some_and(WebCodecsCodec::is_video)
-                    })
-                });
-                let priority = SubscriberPriority(if is_video { 64 } else { 32 });
-                self.subscribe(moqt, name, priority);
+            if self.catalog_wait.is_none() {
+                self.reconcile_catalog(moqt, names);
             }
         }
         self.publish_items(moqt, alias, frames);
+        if catalog_changed && !moqt.is_closed() {
+            self.reconcile_object_streams(moqt, now, &provisional);
+        }
+    }
+
+    fn reconcile_catalog(&mut self, moqt: &mut MoqtSessionEngine, names: Vec<FullTrackName>) {
+        let retired: Vec<_> = self
+            .tracks
+            .iter()
+            .filter(|(_, t)| {
+                t.is_subscribed()
+                    && t.name.name != FullTrackName::CATALOG_TRACK_NAME
+                    && !names.contains(&t.name)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in retired {
+            moqt.cancel_request(id);
+            self.cancel_track(id);
+        }
+        for name in names {
+            let is_video = self.depackager.catalog().is_some_and(|catalog| {
+                catalog.tracks.iter().any(|item| {
+                    item.full_track_name(&self.namespace) == name
+                        && item.codec.as_ref().is_some_and(WebCodecsCodec::is_video)
+                })
+            });
+            let priority = SubscriberPriority(if is_video { 64 } else { 32 });
+            self.subscribe(moqt, name, priority);
+        }
     }
 
     fn publish_items(
@@ -498,6 +570,13 @@ impl Ingest {
         alias: TrackAlias,
         frames: Vec<MoqIngestItem>,
     ) {
+        if moqt.is_closed() || frames.is_empty() {
+            return;
+        }
+        if self.catalog_wait.is_some() {
+            self.hold_items(moqt, frames);
+            return;
+        }
         for item in frames {
             if item
                 .track_name
