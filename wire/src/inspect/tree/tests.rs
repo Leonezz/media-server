@@ -229,6 +229,13 @@ fn msb_section_keeps_a_failed_prefix_within_its_own_budget() {
         } else {
             assert!(matches!(error, WireCodecError::UnexpectedEof { .. }));
         }
+        let expected = if declared == 13 {
+            NodeStatus::Invalid
+        } else {
+            NodeStatus::Truncated
+        };
+        assert_eq!(report.tree.root().unwrap().status, expected);
+        assert_eq!(report.tree.diagnostics.len(), 1);
         let node = report.tree.find_by_path("outer.inner.profile").unwrap();
         assert_eq!(node.span.start, BitPos::new(0, 2));
         assert_eq!(node.span.end, BitPos::new(1, 5));
@@ -238,6 +245,74 @@ fn msb_section_keeps_a_failed_prefix_within_its_own_budget() {
             assert_eq!(report.tree.diagnostics[0].span, node.span);
         }
     }
+}
+
+#[test]
+fn msb_section_alignment_never_claims_an_empty_suffix_or_a_terminal_escape() {
+    use crate::inspect::{OwnedRbspBitReader, TracedBitSource, inspect_rbsp_prefix};
+    struct Aligned;
+    impl crate::BitInspectWith<u32> for Aligned {
+        type Error = WireCodecError;
+        fn decode_traced_bits_with<C: BitCursor>(
+            c: &mut C,
+            read: u32,
+        ) -> Result<Self, Self::Error> {
+            c.bits(FieldSpec::from_static(&CHILD_FIELD_DESC), read)?;
+            c.align_byte(FieldSpec::from_static(&PAYLOAD_DESC));
+            Ok(Self)
+        }
+    }
+    let root = ScopeSpec::from_static(&ROOT_DESC);
+    for (bytes, prefix, declared, width) in
+        [(&[0, 0, 3][..], 12, 8, 4), (&[0xff, 0xff][..], 0, 10, 10)]
+    {
+        let mut plain = OwnedRbspBitReader::new(bytes);
+        let field = FieldSpec::from_static(&TAIL_DESC);
+        plain.bits(field, prefix).unwrap();
+        let raw = plain.msb_section::<Aligned, _>(declared, width, |_| {});
+        let (report, remaining) = inspect_rbsp_prefix(root, bytes, |c| {
+            c.bits(field, prefix)?;
+            c.msb_section::<Aligned, _>(declared, width, |_| {})
+        });
+        assert_eq!(raw.is_ok(), report.parsed.is_ok());
+        assert_eq!(report.parsed.is_ok(), declared == width);
+        assert_eq!(remaining.wire_pos(0), plain.wire_pos(0));
+        assert_eq!(remaining.logical_bits_read(), prefix + width);
+        assert!(report.tree.find_by_path("payload").is_none());
+        assert!(report.tree.ebsp_escapes.is_empty());
+        if declared != width {
+            assert_eq!(report.tree.root().unwrap().status, NodeStatus::Truncated);
+            assert_eq!(
+                report.tree.diagnostics[0].span,
+                BitSpan::empty(remaining.wire_pos(0), BitOrder::Msb0)
+            );
+        }
+    }
+}
+
+#[test]
+fn rbsp_field_preflight_accounts_for_escapes_beyond_the_committed_cursor() {
+    use crate::BitRead;
+    let bytes = Bytes::from_static(&[0, 0, 3, 1]);
+    let mut reader = InspectByteReader::new_root(ScopeSpec::from_static(&ROOT_DESC), bytes);
+    let parsed = reader.rbsp_bits(ScopeSpec::from_static(&CHILD_ROOT_DESC), 4, |r| {
+        r.byte_field(
+            FieldSpec::from_static(&CHILD_FIELD_DESC),
+            |c| c.read_bytes_vec(4),
+            |_, _| unreachable!(),
+        )
+    });
+    let report = reader.finish(parsed);
+    assert!(matches!(
+        report.parsed,
+        Err(WireCodecError::UnexpectedEof { .. })
+    ));
+    let inner = report.tree.find_by_path("inner").unwrap();
+    let field = report.tree.find_by_path("inner.profile").unwrap();
+    assert_eq!(field.span.effective_bits, 24);
+    assert_eq!(inner.span, field.span);
+    assert_eq!(report.tree.root().unwrap().span, inner.span);
+    assert_eq!(report.tree.ebsp_escapes, [2]);
 }
 
 #[test]

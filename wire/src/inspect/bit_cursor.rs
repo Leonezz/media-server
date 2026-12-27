@@ -168,7 +168,9 @@ pub trait BitCursor: BitRead {
     }
 
     /// Decode exactly `bits` in MSB-first order starting at the current
-    /// bit. The child aligns relative to its own first bit. Each complete
+    /// bit. Use this with an MSB-first parent (including RBSP). It does
+    /// not change how a parent enumerates the physical bits of a byte.
+    /// The child aligns relative to its own first bit. Each complete
     /// logical octet is also passed to `observe` (e.g. for checksums),
     /// excluding escapes. A partial final octet is never padded or emitted.
     /// On failure the prefix read so far, including observed octets, stays
@@ -294,6 +296,11 @@ pub trait TracedBitSource: BitRead {
 
     fn wire_pos(&self, base_byte: u32) -> BitPos;
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32);
+    /// Include physical escapes covered by a failed field's diagnostic
+    /// even when a preflight check left the cursor at the field start.
+    fn trace_eof(&self, base_byte: u32, _escapes: &mut Vec<u32>) -> (BitPos, u32) {
+        self.eof_pos(base_byte)
+    }
     fn logical_bits_read(&self) -> u32;
     fn prepare_field_start(&mut self, _base_byte: u32, _escapes: &mut Vec<u32>) {}
     fn flush_escapes(&mut self, _base_byte: u32, _escapes: &mut Vec<u32>) {}

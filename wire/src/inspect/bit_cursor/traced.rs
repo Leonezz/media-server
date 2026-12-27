@@ -87,7 +87,8 @@ impl<S: TracedBitSource> InspectBitReader<S> {
 
         let truncated = matches!(result, Err(WireCodecError::UnexpectedEof { .. }));
         let (end, end_logical) = if truncated {
-            self.source.eof_pos(self.base_byte)
+            self.source
+                .trace_eof(self.base_byte, self.builder.ebsp_escapes_mut())
         } else {
             (
                 self.source.wire_pos(self.base_byte),
@@ -418,14 +419,14 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
             self.source.byte_align();
             return;
         }
-        if !self.source.is_byte_aligned() {
+        if !self.source.is_byte_aligned() && self.source.has_bits(1) {
             self.source
                 .prepare_field_start(self.base_byte, self.builder.ebsp_escapes_mut());
             let start = self.source.wire_pos(self.base_byte);
             let before = self.source.logical_bits_read();
             let mut val = 0u64;
             let mut bit_idx = 0u32;
-            while !self.source.is_byte_aligned() {
+            while !self.source.is_byte_aligned() && self.source.has_bits(1) {
                 let Ok(b) = self.source.read_bit() else {
                     break;
                 };
@@ -550,7 +551,21 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
         let (source, builder) = child.into_parts();
         self.builder = builder;
         let value = result?;
-        source.finish()?;
+        if let Err(error) = source.finish() {
+            if !self.silent {
+                let status = if matches!(error, WireCodecError::UnexpectedEof { .. }) {
+                    NodeStatus::Truncated
+                } else {
+                    NodeStatus::Invalid
+                };
+                self.builder.fail_scope(
+                    BitSpan::empty(source.wire_pos(self.base_byte), S::BIT_ORDER),
+                    status,
+                    &error,
+                );
+            }
+            return Err(error.into());
+        }
         Ok(value)
     }
 

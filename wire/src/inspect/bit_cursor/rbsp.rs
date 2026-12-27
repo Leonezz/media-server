@@ -74,6 +74,39 @@ impl<B: AsRef<[u8]>> OwnedRbspBitReader<B> {
         None
     }
 
+    fn scan_remaining(&self, limit: usize, mut escape: impl FnMut(usize)) -> usize {
+        let buffered = self.bits_left as usize;
+        let needed_bytes = limit.saturating_sub(buffered).div_ceil(8);
+        let slice = self.ebsp.as_ref();
+        let mut idx = self.next_idx;
+        let mut z = self.zeros_run;
+        let mut found = 0usize;
+        while idx < slice.len() && found < needed_bytes {
+            let b = slice[idx];
+            idx += 1;
+            if z == 2 && b == 0x03 {
+                escape(idx - 1);
+                z = 0;
+                continue;
+            }
+            z = if b == 0 {
+                z.saturating_add(1).min(2)
+            } else {
+                0
+            };
+            found += 1;
+        }
+        buffered.saturating_add(found.saturating_mul(8)).min(limit)
+    }
+
+    fn end_position(&self, base_byte: u32, escape: impl FnMut(usize)) -> (BitPos, u32) {
+        let remaining = self.scan_remaining(u32::MAX as usize, escape) as u32;
+        (
+            BitPos::new(base_byte + self.ebsp.as_ref().len() as u32, 0),
+            self.logical_bits.saturating_add(remaining),
+        )
+    }
+
     pub fn more_rbsp_data(&self) -> bool {
         self.rbsp_has_one(true)
     }
@@ -153,27 +186,7 @@ impl<B: AsRef<[u8]>> BitRead for OwnedRbspBitReader<B> {
     }
 
     fn available_bits_up_to(&self, limit: usize) -> usize {
-        let buffered = self.bits_left as usize;
-        let needed_bytes = limit.saturating_sub(buffered).div_ceil(8);
-        let slice = self.ebsp.as_ref();
-        let mut idx = self.next_idx;
-        let mut z = self.zeros_run;
-        let mut found = 0usize;
-        while idx < slice.len() && found < needed_bytes {
-            let b = slice[idx];
-            idx += 1;
-            if z == 2 && b == 0x03 {
-                z = 0;
-                continue;
-            }
-            z = if b == 0 {
-                z.saturating_add(1).min(2)
-            } else {
-                0
-            };
-            found += 1;
-        }
-        buffered.saturating_add(found.saturating_mul(8)).min(limit)
+        self.scan_remaining(limit, |_| {})
     }
 }
 
@@ -225,14 +238,13 @@ impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
     }
 
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32) {
-        let slice = self.ebsp.as_ref();
-        let total_logical = self
-            .logical_bits
-            .saturating_add(self.remaining_rbsp_bits().unwrap_or(u32::MAX));
-        (
-            BitPos::new(base_byte + (slice.len() as u32), 0),
-            total_logical,
-        )
+        self.end_position(base_byte, |_| {})
+    }
+
+    fn trace_eof(&self, base_byte: u32, escapes: &mut Vec<u32>) -> (BitPos, u32) {
+        self.end_position(base_byte, |i| {
+            record_escape_sorted(escapes, base_byte + i as u32);
+        })
     }
 
     #[inline]
