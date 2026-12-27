@@ -17,9 +17,10 @@ use webrtc_proto::{
     cert::WebRtcCertificate,
     ice::{IceAgent, IceAgentConfig, IceRole},
     negotiate::{
-        NegotiateParams, SessionRole, WhepClientOfferParams, WhepMsidConfig, WhipClientOfferParams,
-        WhipSimulcastLayerSpec, apply_client_offer_answer, build_client_local_candidates,
-        build_whep_client_offer, build_whip_client_offer, negotiate_sdp,
+        NegotiateParams, OfferExtensions, SessionRole, WhepClientOfferParams, WhepMsidConfig,
+        WhipClientOfferParams, WhipSimulcastLayerSpec, apply_client_offer_answer,
+        build_client_local_candidates, build_whep_client_offer_with_extensions,
+        build_whip_client_offer, negotiate_sdp,
     },
     transport::TransportId,
     types::IceMode,
@@ -87,13 +88,14 @@ struct WhepPair<T: WireTap> {
 }
 
 fn connect_whep<T: WireTap>(mtu: usize, enable_trickle: bool, tap: T) -> WhepPair<T> {
-    connect_whep_with_rsize(mtu, enable_trickle, true, tap)
+    connect_whep_with_options(mtu, enable_trickle, true, OfferExtensions::default(), tap)
 }
 
-fn connect_whep_with_rsize<T: WireTap>(
+fn connect_whep_with_options<T: WireTap>(
     mtu: usize,
     enable_trickle: bool,
     rtcp_rsize: bool,
+    extensions: OfferExtensions,
     tap: T,
 ) -> WhepPair<T> {
     let t0 = Instant::now();
@@ -116,16 +118,19 @@ fn connect_whep_with_rsize<T: WireTap>(
     cli_ice.add_local_host_candidates(&ips, cli_addr.port(), None);
     let cli_cands = build_client_local_candidates(&ips, Some(cli_addr.port()), false);
 
-    let mut cli_neg = build_whep_client_offer(WhepClientOfferParams {
-        local_ufrag: cli_ice.local_ufrag(),
-        local_pwd: cli_ice.local_pwd(),
-        cert_fingerprint: &cli_cert.sha256_fingerprint,
-        local_candidates: &cli_cands,
-        want_video: true,
-        want_audio: false,
-        preferred_video_codec: Some(RtpVideoCodec::Vp8),
-        enable_trickle,
-    })
+    let mut cli_neg = build_whep_client_offer_with_extensions(
+        WhepClientOfferParams {
+            local_ufrag: cli_ice.local_ufrag(),
+            local_pwd: cli_ice.local_pwd(),
+            cert_fingerprint: &cli_cert.sha256_fingerprint,
+            local_candidates: &cli_cands,
+            want_video: true,
+            want_audio: extensions.audio_red,
+            preferred_video_codec: Some(RtpVideoCodec::Vp8),
+            enable_trickle,
+        },
+        extensions,
+    )
     .unwrap();
 
     let mut srv_ice = IceAgent::new(t0, IceAgentConfig::default());
@@ -146,7 +151,7 @@ fn connect_whep_with_rsize<T: WireTap>(
         tcp_port: None,
         ice_mode: IceMode::Lite,
         has_video: true,
-        has_audio: false,
+        has_audio: extensions.audio_red,
         whep_msid: WhepMsidConfig {
             preferred_video_codec: Some(VideoCodecCommon::VP8),
             ..Default::default()
@@ -497,14 +502,28 @@ fn replayed_or_invalid_srtp_packet_is_dropped_without_closing_session() {
     assert_eq!(video_count, 2);
 }
 
+fn decrypted_rtp(
+    src_addr: SocketAddr,
+    packet: &rtp_formats::packet::RtpTrivialPacket,
+) -> webrtc_proto::peer::ReceivedMedia {
+    use wire_codec::WireEncode;
+
+    let raw = packet.encode_to_bytes().unwrap();
+    webrtc_proto::peer::ReceivedMedia {
+        transport_id: TransportId::UdpV4,
+        src_addr,
+        raw_len: raw.len(),
+        is_rtcp: false,
+        plaintext: Ok(raw.to_vec()),
+    }
+}
+
 #[test]
 fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
     use client_utils::tap::{TapDir, TapRtpAdmission, TapRtxSkip, TapTransportKind};
     use rtp_formats::{
         codec::rtx::wrap_rtx_packet, header::RtpHeaderBuilder, packet::RtpTrivialPacket,
     };
-    use webrtc_proto::peer::ReceivedMedia;
-    use wire_codec::WireEncode;
 
     let tap = MemoryTap::new();
     let WhepPair {
@@ -540,18 +559,8 @@ fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
     // Exercise the actual decrypted ingress, including the remote SSRC's
     // loss detector, PT-based RTX routing and the session's unit allocator.
     let feed = |engine: &mut WebRtcClientEngine<MemoryTap>, now, packet: RtpTrivialPacket| {
-        let raw = packet.encode_to_bytes().unwrap();
         engine
-            .handle_media(
-                now,
-                ReceivedMedia {
-                    transport_id: TransportId::UdpV4,
-                    src_addr: srv_addr,
-                    raw_len: raw.len(),
-                    is_rtcp: false,
-                    plaintext: Ok(raw.to_vec()),
-                },
-            )
+            .handle_media(now, decrypted_rtp(srv_addr, &packet))
             .unwrap();
     };
     // One valid VP8 keyframe in three fragments. A duplicate of 12 is
@@ -687,6 +696,141 @@ fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
         ]
     );
     assert_eq!(contributors, [vec![0, 3, 1], vec![5], vec![8]]);
+
+    // The repaired OSN starts a new window despite having the same SSRC.
+    // Both decisions must point at this RTX input, not the preceding window.
+    let jump = repair(&packet(3000, 400, true, &single), 57);
+    feed(&mut cli_engine, deadline, jump);
+    let events = tap.snapshot();
+    let mut decisions = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(qos) => Some(qos),
+            _ => None,
+        })
+        .skip_while(|event| !matches!(event, TapQosEvent::RtxRecovered { rtx_seq: 57, .. }));
+    let Some(TapQosEvent::RtxRecovered {
+        source,
+        recovered_seq: 3000,
+        ..
+    }) = decisions.next()
+    else {
+        panic!("missing RTX recovery");
+    };
+    assert_ne!(source.unit, inputs[0]);
+    assert_eq!(source.generation, Some(source.unit));
+    assert!(matches!(
+        decisions.next(),
+        Some(TapQosEvent::RtpAdmission {
+            source: admitted,
+            seq: 3000,
+            decision: TapRtpAdmission::Resynchronized,
+        }) if admitted == source
+    ));
+}
+
+#[test]
+fn whep_audio_red_attributes_both_blocks_to_one_received_datagram() {
+    use client_utils::tap::{TapDir, TapRtpAdmission, TapTransportKind};
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+    use rtp_session::fec::AudioRedSender;
+
+    let tap = MemoryTap::new();
+    let WhepPair {
+        mut cli_engine,
+        srv_addr,
+        now,
+        ..
+    } = connect_whep_with_options(
+        1200,
+        true,
+        true,
+        OfferExtensions {
+            audio_red: true,
+            ..Default::default()
+        },
+        tap.clone(),
+    );
+    let audio = cli_engine.negotiated().audio.as_ref().unwrap();
+    let ssrc = audio.remote_ssrc.expect("negotiated audio source");
+    let pt = audio.payload_type;
+    let red_pt = cli_engine.negotiated().audio_fec.unwrap().red_pt;
+    let packet = |seq: u16| {
+        let header = RtpHeaderBuilder::new(pt.try_into().unwrap())
+            .ssrc(ssrc)
+            .sequence_number(seq)
+            .timestamp(u32::from(seq) * 960)
+            .build();
+        RtpTrivialPacket::new(header, Bytes::from_static(&[0xf8, 0, 0xfe]))
+    };
+    let mut sender = AudioRedSender::new(red_pt.try_into().unwrap(), 1200, 1);
+    // Lose the first datagram. Only the next one carries both Opus frames.
+    let _lost = sender.wrap(&packet(10)).unwrap();
+    let red = sender.wrap(&packet(11)).unwrap();
+    for received in [red, packet(12)] {
+        cli_engine
+            .handle_media(now, decrypted_rtp(srv_addr, &received))
+            .unwrap();
+    }
+    let mut inputs = Vec::new();
+    let mut admissions = Vec::new();
+    let mut lineage = Vec::new();
+    for (_, event) in tap.snapshot() {
+        match event {
+            TapEvent::TransportUnit {
+                id,
+                direction: TapDir::Rx,
+                kind:
+                    TapTransportKind::Rtp {
+                        seq, payload_type, ..
+                    },
+                ..
+            } => inputs.push((id, seq, payload_type)),
+            TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source,
+                seq,
+                decision,
+            }) => {
+                assert_eq!(decision, TapRtpAdmission::Accepted);
+                assert_eq!(source.media_ssrc, Some(ssrc));
+                assert_eq!(source.generation, Some(inputs[0].0));
+                admissions.push((source.unit, seq));
+            }
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                frame_seq, units, ..
+            }) => {
+                lineage.push((frame_seq, units.to_vec()));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(inputs.len(), 2);
+    let (red, direct) = (inputs[0].0, inputs[1].0);
+    assert_ne!(red, direct);
+    assert_eq!(inputs, [(red, 11, red_pt), (direct, 12, pt)]);
+    assert_eq!(admissions, [(red, 10), (red, 11), (direct, 12)]);
+    let frames = std::iter::from_fn(|| cli_engine.pop_event())
+        .filter_map(|event| match event {
+            WebRtcClientEvent::MediaFrame(frame) => Some(frame),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 4);
+    assert!(matches!(frames[0].frame, MediaFrame::AudioConfig { .. }));
+    assert!(
+        frames[1..]
+            .iter()
+            .all(|frame| matches!(frame.frame, MediaFrame::Audio { .. }))
+    );
+    assert_eq!(
+        lineage,
+        [
+            (frames[0].frame_seq, vec![]),
+            (frames[1].frame_seq, vec![red]),
+            (frames[2].frame_seq, vec![red]),
+            (frames[3].frame_seq, vec![direct]),
+        ]
+    );
 }
 
 #[test]
@@ -867,7 +1011,13 @@ fn client_without_rtcp_rsize_wraps_feedback_in_minimal_compound_and_drops_standa
         cli_addr,
         srv_addr,
         mut now,
-    } = connect_whep_with_rsize(1200, false, false, MemoryTap::new());
+    } = connect_whep_with_options(
+        1200,
+        false,
+        false,
+        OfferExtensions::default(),
+        MemoryTap::new(),
+    );
     assert!(!cli_engine.negotiated().rtcp_rsize);
 
     // Deliver one VP8 keyframe so the client learns the server's remote video SSRC.
