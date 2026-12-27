@@ -1089,6 +1089,9 @@ impl QuicMoqConnectionDriver {
                     MoqtTransportAction::CancelFetch { request_id } => {
                         self.cancel_fetch(now, request_id);
                     }
+                    MoqtTransportAction::FailFetch { request_id } => {
+                        self.fail_fetch(now, request_id);
+                    }
                     MoqtTransportAction::StopSending { stream_id, code } => {
                         let Some(code) = self.checked_stream_error(now, code) else {
                             return;

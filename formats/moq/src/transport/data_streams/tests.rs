@@ -1198,3 +1198,23 @@ fn datagram_bits_and_zero_length_rules_are_independent_of_subgroup_properties() 
     assert!(SubgroupObjectRecord::try_decode(true, &mut invalid).is_err());
     assert_eq!(invalid, saved);
 }
+
+#[test]
+fn pending_location_needs_the_entire_header_and_an_unfinished_payload() {
+    let pending = SubgroupObjectRecord::pending_object_id;
+    // Non-minimal delta 2, no properties and three payload bytes.
+    let bytes = [0x80, 2, 0, 3, b'a', b'b', b'c'];
+    for split in 0..=bytes.len() {
+        assert_eq!(
+            pending(true, &bytes[..split], Some(ObjectId(7))).unwrap(),
+            (4..7).contains(&split).then_some(ObjectId(10)),
+            "split {split}"
+        );
+    }
+    assert_eq!(pending(false, &[0, 0], None).unwrap(), None);
+    assert_eq!(pending(false, &[0, 0, 3], None).unwrap(), None);
+    assert!(matches!(
+        pending(false, &[0, 1], Some(ObjectId(u64::MAX))),
+        Err(MoqFormatError::DeltaEncodingOverflow { .. })
+    ));
+}

@@ -124,6 +124,9 @@ fn cancelled_fetch_retains_only_the_header_before_and_after_fin_submission() {
         for credit in [1, prefix.len() - 1, prefix.len(), prefix.len() + 10, full] {
             let (now, client, mut server) = pair(alpn, credit as u32);
             let drv = server.driver();
+            // This transport fixture supplies its own FETCH without an
+            // engine request. Real replies use the registered request below.
+            drv.moqt = None;
             drv.pending_uni_opens.push_back(PendingUniOpen {
                 context: OutboundUniContext::Fetch {
                     request_id,
@@ -357,7 +360,13 @@ fn forwarding_a_full_datagram_accounts_for_the_target_default_and_path() {
         let mut forward = |alias, obj: &ForwardedObject| {
             assert!(
                 engine
-                    .forward_object(alias, obj, Default::default(), GroupOrder::Ascending, None)
+                    .forward_object(
+                        alias,
+                        obj,
+                        Default::default(),
+                        GroupOrder::Ascending,
+                        Default::default()
+                    )
                     .unwrap()
             );
         };
@@ -441,7 +450,10 @@ fn delivery_timeout_resets_blocked_data_and_unacknowledged_fin_on_both_underlays
                         &object,
                         Default::default(),
                         GroupOrder::Ascending,
-                        (credit == 2).then_some(cutoff)
+                        crate::moqt_engine::ForwardingDeadlines {
+                            start_by: None,
+                            finish_by: (credit == 2).then_some(cutoff),
+                        }
                     )
                     .unwrap()
             );
@@ -478,6 +490,189 @@ fn delivery_timeout_resets_blocked_data_and_unacknowledged_fin_on_both_underlays
                 code,
                 accepted.max(prefix.len()),
             );
+        }
+    }
+}
+
+#[test]
+fn malformed_history_preserves_only_the_fetch_header_through_loss_and_fin_races() {
+    check_failed_history(StreamResetErrorCode::MalformedTrack);
+}
+
+#[test]
+fn stale_history_cannot_start_after_a_credit_stall_or_send_a_clean_fin() {
+    check_failed_history(StreamResetErrorCode::InternalError);
+}
+
+fn check_failed_history(failure: StreamResetErrorCode) {
+    use crate::moqt_engine::{FetchDeadlines, MoqtTransportAction as Action};
+    use moq_formats::transport::data_streams::FetchObjectRecord;
+
+    for alpn in [ALPN_H3, ALPN_MOQT] {
+        for fill in [false, true] {
+            // Driver waiting for a stream, blocked halfway through a prefix,
+            // or all data and FIN already submitted to Quinn but not ACKed.
+            for (queued, credit) in [(true, 1), (false, 1), (false, 4096)] {
+                let expiring = failure == StreamResetErrorCode::InternalError;
+                if expiring && credit > 1 {
+                    // Fully accepted bytes have already met the cache limit.
+                    continue;
+                }
+                let (mut now, mut client, mut server) = pair(alpn, credit);
+                let track =
+                    FullTrackName::new(TrackNamespace::from_yams_stream("live", "camera"), "video");
+                let moqt = client.driver().moqt_mut().unwrap();
+                let order = GroupOrder::Ascending;
+                let id = if fill {
+                    moqt.send_subscribe(
+                        track.clone(),
+                        Default::default(),
+                        None,
+                        LocationFilter::NextObject,
+                        vec![MessageParameter::FillParameters(vec![
+                            MessageParameter::LocationFilter(LocationFilter::RelativeStart {
+                                groups: 1,
+                            }),
+                        ])],
+                    )
+                    .unwrap()
+                } else {
+                    moqt.send_fetch(
+                        track.clone(),
+                        LocationFilter::None,
+                        Default::default(),
+                        order,
+                        vec![],
+                    )
+                    .unwrap()
+                };
+                let request_stream = (0..2000)
+                    .find_map(|_| {
+                        now += Duration::from_millis(1);
+                        client.events(now);
+                        client.send(now, &mut server);
+                        let events = server.events(now);
+                        server.send(now, &mut client);
+                        events.into_iter().find_map(|event| match event {
+                            MoqtSessionEvent::FetchRequested { stream_id, .. } if !fill => {
+                                Some(stream_id)
+                            }
+                            MoqtSessionEvent::SubscribeRequested { stream_id, .. } if fill => {
+                                Some(stream_id)
+                            }
+                            _ => None,
+                        })
+                    })
+                    .expect("downstream request");
+                let records = [(
+                    FetchObjectRecord::Object {
+                        group_id: GroupId(0),
+                        object_id: ObjectId(0),
+                        subgroup_id: None,
+                        publisher_priority: PublisherPriority(1),
+                        properties: vec![],
+                        payload: Bytes::from_static(b"withdrawn"),
+                    },
+                    Bytes::new(),
+                )];
+                let drv = server.driver();
+                let moqt = drv.moqt_mut().unwrap();
+                let at = now + Duration::from_millis(2);
+                let deadlines = FetchDeadlines {
+                    start_by: vec![expiring.then_some(at)],
+                    fin_by: None,
+                };
+                if fill {
+                    moqt.accept_subscribe(id, &track, Some(Location::ZERO), vec![])
+                        .unwrap();
+                    assert!(moqt.fulfill_object_fill(id, order, &records, deadlines));
+                } else {
+                    assert!(moqt.accept_object_fetch(
+                        id,
+                        order,
+                        Some(Location::ZERO),
+                        vec![],
+                        &records,
+                        deadlines
+                    ));
+                }
+                // Pause at the engine/driver handoff to cover missing stream
+                // credit without opening artificial streams on the connection.
+                for action in moqt.drain_actions() {
+                    match action {
+                        Action::SetStreamPriority {
+                            stream_id,
+                            priority,
+                        } => {
+                            drv.conn
+                                .send_stream(stream_id)
+                                .set_priority(priority)
+                                .unwrap();
+                        }
+                        Action::WriteStream {
+                            stream_id,
+                            bytes,
+                            fin,
+                        } => drv.enqueue_stream_write(now, stream_id, bytes, fin),
+                        Action::OpenUniDataStream {
+                            context,
+                            initial_bytes,
+                            fin,
+                        } => drv.pending_uni_opens.push_back(PendingUniOpen {
+                            context,
+                            initial_bytes,
+                            fin,
+                        }),
+                        _ => panic!("unexpected action: {action:?}"),
+                    }
+                }
+                if !queued {
+                    drv.try_open_queued_uni_streams(now);
+                    assert_eq!(drv.delivery.unacknowledged_fins(), usize::from(credit > 1));
+                }
+                if expiring {
+                    now = at;
+                    drv.moqt_mut().unwrap().handle_timeout(now);
+                } else {
+                    drv.moqt_mut().unwrap().fail_malformed_fetch(id);
+                }
+                drv.pump_moqt_actions(now);
+                let stream = drv
+                    .delivery
+                    .fetch_streams(id)
+                    .first()
+                    .copied()
+                    .or_else(|| drv.reliable.awaiting_ack.iter().next().copied())
+                    .unwrap();
+                let mut response = Capture::default();
+                let mut data = Capture::default();
+                let mut drop_reset = true;
+                for _ in 0..3000 {
+                    now += Duration::from_millis(1);
+                    server.events(now);
+                    for packet in server.packets(now, &mut drop_reset) {
+                        client.receive(now, server.addr, packet);
+                    }
+                    client.poll_raw(now).unwrap();
+                    response.read(&mut client, request_stream);
+                    data.read(&mut client, stream);
+                    client.send(now, &mut server);
+                    if data.reset.is_some() && !server.driver().has_pending_delivery() {
+                        break;
+                    }
+                }
+                let header = FetchHeader { request_id: id }.encode_to_bytes().unwrap();
+                let (prefix, code) = wt_or_raw(alpn, &header, failure);
+                assert!(!drop_reset && !data.fin);
+                assert_eq!(data.bytes, prefix);
+                assert_eq!(data.reset.map(|(code, _)| code), Some(code));
+                assert_eq!(response.fin, !fill);
+                assert!(response.reset.is_none());
+                assert!(!server.driver().has_pending_delivery());
+                let engine = server.driver().moqt().unwrap();
+                assert_eq!(engine.peer_request_active(id), fill);
+                assert!(!engine.has_outbound_fetch(id));
+            }
         }
     }
 }
