@@ -606,6 +606,8 @@ curl -fsSN http://127.0.0.1:8000/rest/v1/node/watch
 
 两个接口只接受 GET，不带查询参数，成功响应均为 `Cache-Control: no-store`。本机开发模式要求真实回环来源，公开播放模式拒绝访问。自定义鉴权需要已认证或内部主体，并分别授予整节点的 `ReadNode` 或 `WatchNode`。单流或观测事件权限不足。HTTP、HTTPS 和 HTTP/3 合计最多 8 条 watch 连接。读取超时、节点未就绪或配额用尽返回 503。嵌入式 HTTP 服务未装配节点读取器时返回 404。
 
+普通查询和 watch 的首条 `snapshot` 共用 32 MiB 编码缓冲预算，按实际申请的缓冲容量计费。持有响应数据的最后一份引用释放后归还额度。编码中额度不足时，在发送响应头前返回 503，不会返回截断快照，也不影响已经同步的 watch。
+
 快照中的 `instance_id` 标识本次运行，服务重启后会改变。`state`、`server_revision`、`started_at` 和 `listeners[]` 给出宿主状态、版本、UTC 启动时间和实际协议端口。其余字段如下。
 
 | 字段 | 含义 |

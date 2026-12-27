@@ -17,6 +17,14 @@ pub(crate) fn short_grant() -> AdmissionService {
 }
 
 pub(crate) async fn service(auth: AdmissionService, capacity: Capacity) -> (StreamCenter, Router) {
+    let (center, context) = context(auth).await;
+    (
+        center,
+        HttpServer::build_router_with_capacity(context, capacity),
+    )
+}
+
+pub(crate) async fn context(auth: AdmissionService) -> (StreamCenter, HttpServerContext) {
     struct Reader(StreamCenterReader);
     impl NodeReader for Reader {
         fn server(&self) -> Option<ServerInfo> {
@@ -47,8 +55,7 @@ pub(crate) async fn service(auth: AdmissionService, capacity: Capacity) -> (Stre
     )
     .unwrap()
     .with_node(events.endpoint(Reader(center.handle().reader())));
-    let app = HttpServer::build_router_with_capacity(server.context().clone(), capacity);
-    (center, app)
+    (center, server.context().clone())
 }
 
 #[tokio::test(start_paused = true)]

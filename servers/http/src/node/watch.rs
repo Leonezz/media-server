@@ -2,8 +2,14 @@
 //! sampled owner views. No global cursor or per-connection producer task.
 use std::{collections::HashMap, convert::Infallible, sync::Arc, time::Duration};
 
-use axum::response::sse::Event;
-use futures::{Stream, StreamExt, stream};
+use axum::{
+    body::Body,
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
+};
+use futures::{StreamExt, stream};
 use media_events::{MediaEvent, StateRevision};
 use stream_types::PublicationKey;
 use tokio::{
@@ -12,25 +18,26 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{NodeEndpoint, NodeError, NodeSnapshot, READ_TIMEOUT, WATCH_CAPACITY, json};
+use super::{
+    NodeEndpoint, NodeError, NodeSnapshot, READ_TIMEOUT, WATCH_CAPACITY, json, snapshot::Format,
+};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 impl NodeEndpoint {
-    pub(crate) async fn watch(
-        self,
-    ) -> Result<impl Stream<Item = Result<Event, Infallible>>, NodeError> {
+    pub(crate) async fn watch(self) -> Result<Response, NodeError> {
+        let buffer = self.snapshots.reserve()?;
         let inbox = self
             .events
             .upgrade()
             .ok_or(NodeError::Unavailable)?
             .subscribe();
         let snapshot = self.snapshot().await?;
-        let first = Event::default().event("snapshot").json_data(&snapshot)?;
+        let first = buffer.encode(&snapshot, Format::Event)?;
         let watch = Watch::start(self, inbox, &snapshot)?;
         let changes = stream::unfold(watch, |mut watch| async move {
             match watch.next().await {
-                Ok(change) => Some((Ok(change), watch)),
+                Ok(change) => Some((Ok::<_, Infallible>(change), watch)),
                 Err(error) => {
                     // Headers are committed. EOF invalidates the entire view,
                     // including any partial snapshot before the synced marker.
@@ -39,7 +46,10 @@ impl NodeEndpoint {
                 }
             }
         });
-        Ok(stream::iter([Ok(first)]).chain(changes))
+        let live = Sse::new(changes).keep_alive(KeepAlive::new().interval(Duration::from_secs(2)));
+        Ok(live.into_response().map(|body| {
+            Body::from_stream(stream::iter([Ok(first)]).chain(body.into_data_stream()))
+        }))
     }
 }
 

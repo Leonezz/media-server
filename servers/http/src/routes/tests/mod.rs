@@ -152,7 +152,7 @@ pub(super) fn router(
     })
 }
 
-pub(super) fn request(method: Method, uri: &str, body: Body) -> Request {
+pub(crate) fn request(method: Method, uri: &str, body: Body) -> Request {
     Request::builder()
         .method(method)
         .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))

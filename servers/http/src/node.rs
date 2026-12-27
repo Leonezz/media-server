@@ -12,6 +12,7 @@ use tokio::{sync::broadcast, time::timeout};
 use yams_diagnostics::{Diagnostic, log_failure, reason, with_context};
 
 mod json;
+mod snapshot;
 mod watch;
 
 /// Host-owned state. Each read returns an owned projection and releases
@@ -65,6 +66,7 @@ impl NodeEvents {
         NodeEndpoint {
             reader: Arc::new(reader),
             events: self.0,
+            snapshots: snapshot::Budget::default(),
         }
     }
 }
@@ -73,6 +75,7 @@ impl NodeEvents {
 pub struct NodeEndpoint {
     reader: Arc<dyn NodeReader>,
     events: broadcast::WeakSender<Arc<MediaEvent>>,
+    snapshots: snapshot::Budget,
 }
 
 impl NodeEndpoint {
@@ -83,7 +86,7 @@ impl NodeEndpoint {
             .ok_or(NodeError::Unavailable)
     }
 
-    pub(crate) async fn snapshot(&self) -> Result<NodeSnapshot, NodeError> {
+    async fn snapshot(&self) -> Result<NodeSnapshot, NodeError> {
         timeout(READ_TIMEOUT, async {
             let streams = self.reader.streams();
             let publications = streams.publications().await?;
@@ -115,6 +118,9 @@ pub(crate) enum NodeError {
     Gap(u64),
     #[error("node state revision exhausted")]
     Saturated,
+    #[context]
+    #[error("node snapshot response byte budget exhausted")]
+    SnapshotBudget,
     #[context(from = axum::Error)]
     #[error("node event encoding failed")]
     Encode,
@@ -134,6 +140,7 @@ impl NodeError {
             Self::Timeout(error) => error.diagnostic_or("node.timeout"),
             Self::Gap(lost) => reason!("node.watch_lagged", lost = *lost),
             Self::Saturated => reason!("node.revision_exhausted"),
+            Self::SnapshotBudget(error) => error.diagnostic_or("node.snapshot_budget"),
             Self::Encode(error) => error.diagnostic_or("node.encode"),
         };
         log_failure!(

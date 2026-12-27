@@ -1,9 +1,6 @@
 use std::time::UNIX_EPOCH;
 
-use axum::{
-    body::Body,
-    response::{IntoResponse, Sse},
-};
+use axum::body::Body;
 use http_body_util::BodyExt;
 use media_event_dispatch::Reporter;
 use media_events::{
@@ -56,9 +53,7 @@ async fn next(body: &mut Body, name: &str) -> serde_json::Value {
 }
 
 async fn open(endpoint: &NodeEndpoint) -> Body {
-    Sse::new(endpoint.clone().watch().await.unwrap())
-        .into_response()
-        .into_body()
+    endpoint.clone().watch().await.unwrap().into_body()
 }
 
 #[tokio::test]
