@@ -282,7 +282,8 @@ impl Av2TemporalUnit {
     }
     /// Active OPS colours after all declarations in this TU, for points
     /// targeting at least one of its extended layers. Sorted by declaring
-    /// extended layer, OPS ID and point index. Later updates cannot change them.
+    /// extended layer, OPS ID and point index. Use [`Av2OperatingPointColor::applies_to`]
+    /// for a particular picture. Later updates cannot change the selection.
     pub fn operating_point_colors(&self) -> &[Av2OperatingPointColor] {
         &self.operating_point_colors
     }
@@ -324,6 +325,11 @@ impl Av2TemporalUnit {
             .obus
             .iter()
             .map(|record| record.obu.retained_heap_bytes())
+            .chain(
+                self.operating_point_colors()
+                    .iter()
+                    .map(Av2OperatingPointColor::retained_heap_bytes),
+            )
             .chain(self.frames.iter().map(|frame| {
                 frame
                     .config

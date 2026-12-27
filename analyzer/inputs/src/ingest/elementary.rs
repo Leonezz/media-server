@@ -4,9 +4,10 @@ use std::{ops::Range, sync::Arc};
 
 use codec_av2::{
     assembly::{
-        Av2AssemblyPosition, Av2Output, Av2OutputOrder, Av2RandomAccess, Av2TemporalAssembler,
-        Av2TemporalUnit,
+        Av2AssemblyPosition, Av2CodedFrame, Av2Output, Av2OutputOrder, Av2RandomAccess,
+        Av2TemporalAssembler, Av2TemporalUnit,
     },
+    content::Av2Color,
     errors::Av2CodecError,
     frame::{Av2FrameSources, Av2ReferenceSnapshot, Av2ReferenceSources},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
@@ -87,8 +88,9 @@ pub enum FrameSyntax {
         multi_frame: Option<SubUnitId>,
         /// Physical declaration selected directly or through embedded-layer inheritance.
         content: Option<SubUnitId>,
-        /// Resolved from the same CI, independent of container colour properties.
-        color: Option<codec_av2::content::Av2Color>,
+        /// Assigned CI colour, or the compatible selected LCR and OPS values.
+        /// Container colour properties have their own evidence domain.
+        color: Option<Av2Color>,
     },
 }
 
@@ -175,6 +177,30 @@ struct ImplicitOutputs {
 
 pub fn assemblies(session: &AnalysisSession) -> Option<&AssemblyIndex> {
     Some(&session.builtin()?.container_configs.video_assembly)
+}
+
+// AV2 §§6.8.10, 6.10.1 and 6.10.6. A full-stream probe selects no
+// particular operating point. Only report a common description, allowing
+// another applicable declaration to supply unspecified CICP components.
+fn av2_layer_color(
+    frame: &Av2CodedFrame,
+    points: impl Iterator<Item = Av2Color>,
+) -> Option<Av2Color> {
+    let layers = frame
+        .layer_selection()
+        .into_iter()
+        .flat_map(|selected| selected.local().into_iter().chain(selected.global()))
+        .filter_map(|source| {
+            source
+                .obu()
+                .layer_configuration_record()?
+                .xlayer(frame.header().xlayer_id())?
+                .lcr_xlayer_color_info?
+                .color()
+        });
+    let mut colors = layers.chain(points);
+    let first = colors.next()?;
+    colors.try_fold(first, Av2Color::merge)
 }
 
 impl AssemblyIndex {
@@ -662,6 +688,10 @@ impl AssemblyIndex {
                         seed: frame.info().grain_seed?,
                     })
                 });
+            let points = tu
+                .operating_point_colors()
+                .iter()
+                .filter(|binding| binding.applies_to(frame.header()));
             let mut selected = Vec::new();
             let resolved = (|| {
                 let mut bind = |offset: usize, obu: &Av2Obu| {
@@ -691,12 +721,7 @@ impl AssemblyIndex {
                     .removal_timings()
                     .iter()
                     .filter_map(|t| t.operating_points);
-                let layer = 1u32 << frame.header().xlayer_id();
-                let color_sets = tu
-                    .operating_point_colors()
-                    .iter()
-                    .filter(|binding| binding.xlayer_map & layer != 0)
-                    .map(|binding| binding.source.set);
+                let color_sets = points.clone().map(|binding| binding.source.set);
                 for set in timing_sets.chain(color_sets) {
                     let id = origin(set.offset)?;
                     let unit = units.get(id.0 as usize)?;
@@ -748,8 +773,9 @@ impl AssemblyIndex {
                     sequence,
                     multi_frame,
                     content,
-                    // Container properties have their own evidence domain.
-                    color: content.and_then(|_| config.color()),
+                    color: content.and_then(|_| config.color()).or_else(|| {
+                        av2_layer_color(frame, points.filter_map(|binding| binding.info.color()))
+                    }),
                 },
             });
         }

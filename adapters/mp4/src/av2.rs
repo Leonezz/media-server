@@ -3,7 +3,9 @@
 
 use bytes::Bytes;
 use codec_av2::{
-    assembly::{Av2AssemblyError, Av2FrameConfig, Av2TemporalAssembler, Av2TemporalUnit},
+    assembly::{
+        Av2AssemblyError, Av2CodedFrame, Av2FrameConfig, Av2TemporalAssembler, Av2TemporalUnit,
+    },
     atlas::Av2AtlasLayout,
     content::{
         Av2AspectRatio, Av2AspectRatioIdc, Av2ChromaPosition, Av2ChromaPositions, Av2Color,
@@ -12,7 +14,7 @@ use codec_av2::{
     errors::Av2CodecError,
     lcr::{Av2LayerConfigurationRecord, Av2LcrLayerType},
     obu::{Av2Obu, Av2ObuType, GLOBAL_XLAYER_ID},
-    ops::{Av2OperatingPointColor, Av2OperatingPointLayers, Av2OpsIntent, Av2OpsLayerSource},
+    ops::{Av2OperatingPointLayers, Av2OpsIntent, Av2OpsLayerSource},
     seq::{Av2Level, Av2Profile},
 };
 use mp4_formats::boxes::{
@@ -224,6 +226,26 @@ fn layer_color(
     unit: &Av2TemporalUnit,
     container: Option<Av2Color>,
 ) -> Mp4AdapterResult<Option<Av2Color>> {
+    // One sample publishes one presentation. X and M are fixed by the
+    // single-layer binding. Check each represented T against the same OPS.
+    let first = &unit.frames()[0];
+    let color = frame_color(unit, first, container)?;
+    let mut seen = 1u8 << first.header().tlayer_id();
+    for frame in &unit.frames()[1..] {
+        let bit = 1u8 << frame.header().tlayer_id();
+        if seen & bit == 0 && frame_color(unit, frame, container)? != color {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+        seen |= bit;
+    }
+    Ok(color)
+}
+
+fn frame_color(
+    unit: &Av2TemporalUnit,
+    frame: &Av2CodedFrame,
+    container: Option<Av2Color>,
+) -> Mp4AdapterResult<Option<Av2Color>> {
     let mut resolved = container;
     let mut observe = |value: Option<Av2Color>| -> Mp4AdapterResult<()> {
         let color = value.ok_or_else(|| {
@@ -239,46 +261,23 @@ fn layer_color(
             resolved = Some(color);
             return Ok(());
         };
-        if previous.full_range != color.full_range {
+        let merged = previous
+            .merge(color)
+            .ok_or(Mp4AdapterError::Av2ConfigurationMismatch)?;
+        if container.is_some_and(|c| c != merged) {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
         }
-        let merge = |a: u8, b: u8, unspecified: u8| {
-            if b == unspecified || b == a {
-                Ok(u16::from(a))
-            } else if container.is_none() && a == unspecified {
-                Ok(u16::from(b))
-            } else {
-                Err(Mp4AdapterError::Av2ConfigurationMismatch)
-            }
-        };
-        *previous = Av2Color::try_new(
-            merge(
-                previous.primaries.as_u8(),
-                color.primaries.as_u8(),
-                DEFAULT_COLOR.primaries.as_u8(),
-            )?,
-            merge(
-                previous.transfer.as_u8(),
-                color.transfer.as_u8(),
-                DEFAULT_COLOR.transfer.as_u8(),
-            )?,
-            merge(
-                previous.matrix.as_u8(),
-                color.matrix.as_u8(),
-                DEFAULT_COLOR.matrix.as_u8(),
-            )?,
-            previous.full_range,
-        )?;
+        *previous = merged;
         Ok(())
     };
     // LCR selection is fixed for the active sequence. Ignore unreferenced
     // candidates, including ones having a different colour description.
-    if let Some(selected) = unit.frames()[0].layer_selection() {
+    if let Some(selected) = frame.layer_selection() {
         for record in selected.local().into_iter().chain(selected.global()) {
             if let Some(info) = record
                 .obu()
                 .layer_configuration_record()
-                .and_then(|l| l.xlayer(0))
+                .and_then(|l| l.xlayer(frame.header().xlayer_id()))
                 .and_then(|x| x.lcr_xlayer_color_info)
             {
                 observe(info.color())?;
@@ -288,7 +287,9 @@ fn layer_color(
     // §6.10.1. The assembler has applied external and in-band updates
     // in order, including scoped clears and replacement by a colourless set.
     for binding in unit.operating_point_colors() {
-        observe(binding.info.color())?;
+        if binding.applies_to(frame.header()) {
+            observe(binding.info.color())?;
+        }
     }
     Ok(resolved)
 }
@@ -499,21 +500,11 @@ pub(crate) fn verify_projection(
     // header. Reassembly must neither lose a surviving colour nor import
     // one from that other history. Repacking can move a declaration to
     // av2C or back in-band without changing its slot, point or target.
-    let declaration = |c: &Av2OperatingPointColor| {
-        (
-            c.source.set.xlayer_id,
-            c.source.set.ops_id,
-            c.source.op_index,
-            c.xlayer_map,
-            c.info,
-        )
-    };
+    let before = input.operating_point_colors();
+    let after = output.operating_point_colors();
     if input.frames().len() != output.frames().len()
-        || !input
-            .operating_point_colors()
-            .iter()
-            .map(declaration)
-            .eq(output.operating_point_colors().iter().map(declaration))
+        || before.len() != after.len()
+        || !before.iter().zip(after).all(|(a, b)| a.same_parameters(b))
     {
         return Err(Mp4AdapterError::Av2ConfigurationMismatch);
     }

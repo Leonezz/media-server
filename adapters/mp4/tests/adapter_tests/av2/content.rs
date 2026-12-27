@@ -224,6 +224,128 @@ const STUDIO_709: &[u8] = &[9, 0x48, 9, 0, 4, 3, 0x20, 4, 0x40, 0x40];
 const CLEAR_1: &[u8] = &[3, 0x48, 8, 0x40];
 const NO_COLOR: &[u8] = &[8, 0x48, 9, 0, 0, 2, 0, 0x44, 0x40];
 
+// The SVT sequence extended to T0 and T1, with the default dependencies.
+fn temporal_key(ops: &[u8]) -> Vec<u8> {
+    let sequence: &[u8] = &[
+        0x16, 4, 0x80, 0x0a, 4, 0x19, 0xbf, 0xdf, 0x54, 0x20, 0xf1, 0x77, 0x34, 0x98, 0xc5, 0x95,
+        0x8b, 0xf7, 0xa6, 0xe6, 0x8a, 0xd0, 0x80,
+    ];
+    [ops, sequence, &IVF[68..286]].concat()
+}
+
+#[test]
+fn au02_applies_inherited_point_colour_only_to_selected_temporal_layers() {
+    let color = Some(Av2Color::try_new(1, 1, 1, true).unwrap());
+    let mut t1 = IVF[300..530].to_vec();
+    t1[2] |= 1;
+    let mut both = FULL_709.to_vec();
+    both[8] = 0xc0;
+    for (point, expected) in [
+        (FULL_709, vec![color, None, color]),
+        (both.as_slice(), vec![color]),
+    ] {
+        let key = temporal_key(point);
+        let later_key = temporal_key(&[]);
+        let wire = custom_stream(
+            Au02,
+            |_, movie| {
+                let SampleEntry::Av2 {
+                    visual_ext, pixi, ..
+                } = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries[0]
+                else {
+                    panic!()
+                };
+                visual_ext.colr = None;
+                *pixi = None;
+            },
+            &[(1, &key), (1, &t1), (1, &later_key)],
+        );
+        assert_eq!(published_colors(&wire, 3), expected);
+        // Excluding one picture must not cancel the point or synthesize CI.
+        assert_eq!(
+            annex_b::extract(&wire),
+            [
+                [&IVF[44..46], &key].concat(),
+                [&IVF[298..300], &t1].concat(),
+                [&IVF[44..46], &later_key].concat(),
+            ]
+        );
+    }
+}
+
+#[test]
+fn au02_checks_nclx_against_the_points_that_select_each_picture() {
+    let key = temporal_key(&[]);
+    let mut t1 = IVF[300..530].to_vec();
+    t1[2] |= 1;
+    // The default entry carries [2, 2, 2, studio]. A specified triplet
+    // contradicts it even at matching range, but only when T0 recurs.
+    for point in [FULL_709, STUDIO_709] {
+        let update = [point, &t1].concat();
+        let valid = custom_stream(Au02, |_, _| {}, &[(1, &key), (1, &update)]);
+        assert_eq!(published_colors(&valid, 2), [None]);
+        let conflict = custom_stream(Au02, |_, _| {}, &[(1, &key), (1, &update), (1, &key)]);
+        let mut live = Fmp4StreamDemuxEngine::new(Default::default());
+        let mut out = Vec::new();
+        let failure = live.push_bytes(&conflict, &mut out).unwrap_err();
+        assert!(
+            yams_diagnostics::typed_causes::<Mp4AdapterError>(&failure)
+                .any(|e| matches!(e, Mp4AdapterError::Av2ConfigurationMismatch))
+        );
+    }
+
+    // §3.2.3.1 allows the opposite direction. nclx supplies the primaries
+    // left unspecified by this explicit (2, 1, 1, full) point.
+    let partial = temporal_key(&[12, 0x48, 9, 0, 4, 6, 0, 0x40, 0x20, 0x30, 4, 0x40, 0x40]);
+    let valid = custom_stream(
+        Au02,
+        |_, movie| {
+            let SampleEntry::Av2 { visual_ext, .. } =
+                &mut movie.tracks[0].mdia.minf.stbl.stsd.entries[0]
+            else {
+                panic!()
+            };
+            visual_ext.colr.as_mut().unwrap().colour_type = ColourType::Nclx {
+                colour_primaries: 1,
+                transfer_characteristics: 1,
+                matrix_coefficients: 1,
+                full_range_flag: true,
+            };
+        },
+        &[(1, &partial)],
+    );
+    assert_eq!(
+        published_colors(&valid, 1),
+        [Some(Av2Color::try_new(1, 1, 1, true).unwrap())]
+    );
+}
+
+#[test]
+fn au02_projection_compares_the_inherited_map_even_when_both_points_select_the_key() {
+    let mut both = FULL_709.to_vec();
+    both[8] = 0xc0;
+    let unit = |source: &mut Av2TemporalAssembler, offset, point: &[u8]| {
+        let records = Av2ObuStream::decode_exact(temporal_key(point).as_slice()).unwrap();
+        source.assemble_external_unit(offset, records.obus).unwrap()
+    };
+    let mut one = Av2TemporalAssembler::default();
+    let mut two = Av2TemporalAssembler::default();
+    let first = unit(&mut one, 0, FULL_709);
+    unit(&mut two, 0, &both);
+    let inherited = unit(&mut one, 500, &[]);
+    let other = unit(&mut two, 500, &[]);
+    let mut wire = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new_with_av2_entry(&mut wire, Au02);
+    mux.write_frame(&configuration(&first)).unwrap();
+    mux.write_frame(&video(first, 0, 0)).unwrap();
+    assert!(matches!(
+        mux.write_frame(&video(other, STEP, STEP)),
+        Err(Mp4AdapterError::Av2ConfigurationMismatch)
+    ));
+    mux.write_frame(&video(inherited, STEP, STEP)).unwrap();
+    assert_eq!(mux.finish().unwrap().video_frames, 2);
+}
+
 fn ops_movie(kind: Av2SampleEntryKind, ops: &[u8], later: &[&[u8]]) -> Vec<u8> {
     ops_movie_with_aspect(kind, ops, later, None)
 }

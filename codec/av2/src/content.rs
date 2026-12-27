@@ -170,6 +170,41 @@ pub struct Av2Color {
 }
 
 impl Av2Color {
+    /// Combine two descriptions of the same layer. Only a CICP
+    /// `Unspecified` component can be supplied by the other description.
+    /// The independently signalled range must agree (§6.10.6).
+    pub fn merge(self, other: Self) -> Option<Self> {
+        fn component<T: Eq>(a: T, b: T, unspecified: T) -> Option<T> {
+            if a == b || b == unspecified {
+                Some(a)
+            } else {
+                (a == unspecified).then_some(b)
+            }
+        }
+
+        if self.full_range != other.full_range {
+            return None;
+        }
+        Some(Self {
+            primaries: component(
+                self.primaries,
+                other.primaries,
+                CicpColorPrimaries::Unspecified,
+            )?,
+            transfer: component(
+                self.transfer,
+                other.transfer,
+                Av2TransferCharacteristics::Cicp(CicpTransferCharacteristics::Unspecified),
+            )?,
+            matrix: component(
+                self.matrix,
+                other.matrix,
+                Av2MatrixCoefficients::Cicp(CicpMatrixCoefficients::Unspecified),
+            )?,
+            full_range: self.full_range,
+        })
+    }
+
     /// §6.17.2 compares the assigned colour space of the two reconstructions.
     /// Studio/full swing is a separate sample representation (§6.10.6).
     /// Reserved or unspecified components cannot prove a mismatch.

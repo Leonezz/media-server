@@ -118,41 +118,30 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
         }
         codecs::AV2_ID => {
             use crate::ingest::elementary::{FrameSyntax, assemblies};
-            // A trigger can release an earlier implicit picture. Follow its
-            // actual producer, including when one IVF record holds several TUs.
+            // An explicit show-existing picture uses that instruction's
+            // presentation settings. An implicit release keeps its producer's.
             let graph = session.presentation();
             let mut displays = graph.displays_for_record(id);
-            let target = match displays.next() {
-                Some(event) if displays.next().is_none() => event.target.ok()?,
+            let action = match displays.next() {
+                Some(event) if displays.next().is_none() => {
+                    let picture = graph.picture(event.target.ok()?)?;
+                    if graph.is_explicit_redisplay(event.id) {
+                        event.trigger
+                    } else {
+                        picture.producer
+                    }
+                }
                 Some(_) => return None,
-                None => graph.sole_reconstruction(id)?,
+                None => graph.picture(graph.sole_reconstruction(id)?)?.producer,
             };
-            let producer = graph.action(graph.picture(target)?.producer)?;
-            let first = *producer.units.first()?;
+            let first = *graph.action(action)?.units.first()?;
             let frame = assemblies(session)?
                 .for_unit(first)
                 .find(|f| f.coded.start == first.0 as usize)?;
             let FrameSyntax::Av2 { color, .. } = frame.syntax else {
                 return None;
             };
-            if let Some(color) = color {
-                return Some(av2_signal(color));
-            }
-            // MP4 forbids an in-sample CI. Without nclx, the activated
-            // configuration may still carry colour from the selected LCR or
-            // OPS. Bind it to the producer, never to a later display trigger.
-            use crate::MovieInventory;
-            if session.mp4_description(producer.record)?.color.is_some() {
-                return None;
-            }
-            let MediaFrame::VideoConfig { config, .. } = session.mp4_config(producer.record)?
-            else {
-                return None;
-            };
-            let VideoConfig::Av2(active) = config.as_ref() else {
-                return None;
-            };
-            active.color().map(av2_signal)
+            color.map(av2_signal)
         }
         codecs::VP9_ID => {
             use crate::{

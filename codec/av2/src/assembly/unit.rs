@@ -773,7 +773,7 @@ pub(super) fn assemble(
     let mut colors = Vec::new();
     for color in parameters.operating_points.colors(unit.frame_layers) {
         unit.frame_budget
-            .charge(size_of_val(&color))
+            .charge(size_of_val(&color).saturating_add(color.retained_heap_bytes()))
             .map_err(|e| e.at(color.source.set.offset))?;
         colors.push(color);
     }

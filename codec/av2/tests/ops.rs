@@ -2145,6 +2145,107 @@ const COLOR_FULL: &[u8] = &[9, 0x48, 9, 0, 4, 3, 0x30, 4, 0x40, 0x40];
 const COLOR_STUDIO: &[u8] = &[9, 0x48, 9, 0, 4, 3, 0x20, 4, 0x40, 0x40];
 
 #[test]
+fn point_color_merge_only_fills_unspecified_components_in_either_order() {
+    let full = point(&obu(COLOR_FULL))
+        .ops_color_info
+        .unwrap()
+        .color()
+        .unwrap();
+    let primary = Av2Color::try_new(1, 2, 2, true).unwrap();
+    let transfer_and_matrix = Av2Color::try_new(2, 1, 1, true).unwrap();
+    assert_eq!(primary.merge(transfer_and_matrix), Some(full));
+    assert_eq!(transfer_and_matrix.merge(primary), Some(full));
+    assert_eq!(full.merge(full), Some(full));
+    for conflict in [
+        Av2Color::try_new(9, 1, 1, true).unwrap(),
+        Av2Color::try_new(1, 16, 1, true).unwrap(),
+        Av2Color::try_new(1, 1, 9, true).unwrap(),
+        Av2Color::try_new(1, 1, 1, false).unwrap(),
+    ] {
+        assert_eq!(full.merge(conflict), None);
+        assert_eq!(conflict.merge(full), None);
+    }
+}
+
+#[test]
+fn colors_match_the_resolved_embedded_and_temporal_layers_of_each_picture() {
+    let header = |x, m, t| Av2ObuHeader::try_new(Kind::RegularTileGroup, t, Some((m, x))).unwrap();
+    let local = Av2TemporalAssembler::default()
+        .assemble_external_unit(0, vec![obu(COLOR_FULL), sequence(), key()])
+        .unwrap();
+    let point = &local.operating_point_colors()[0];
+    assert!(point.applies_to(header(0, 0, 0)));
+    assert!(!point.applies_to(header(0, 0, 1)));
+    assert!(!point.applies_to(header(0, 1, 0)));
+    assert!(!point.applies_to(header(1, 0, 0)));
+
+    // The global point selects X0/M0/T0 and X30/{M2/T3, M7/T2}. A second
+    // point inherits both maps from ID 1 before that slot is cleared.
+    let sparse = obu(&[
+        16, 0xc8, 31, 9, 0, 5, 9, 0x32, 0, 0, 0, 8, 8, 0xc2, 0x42, 0, 0x40,
+    ]);
+    let inherit = obu(&[
+        14, 0xc8, 31, 17, 0, 6, 7, 0x32, 0, 0, 0, 8, 0x40, 0x40, 0x40,
+    ]);
+    let mut assembler = Av2TemporalAssembler::default();
+    let first = assembler
+        .assemble_external_unit(0, vec![sparse, inherit, sequence(), key()])
+        .unwrap();
+    let [direct, inherited] = first.operating_point_colors() else {
+        panic!("expected both global points")
+    };
+    for point in [direct, inherited] {
+        assert!(point.applies_to(header(0, 0, 0)));
+        assert!(!point.applies_to(header(0, 2, 3)));
+        assert!(!point.applies_to(header(1, 0, 0)));
+        assert!(!point.applies_to(header(30, 0, 0)));
+        assert!(point.applies_to(header(30, 2, 3)));
+        assert!(!point.applies_to(header(30, 2, 2)));
+        assert!(point.applies_to(header(30, 7, 2)));
+    }
+    let next = assembler
+        .assemble_external_unit(500, vec![obu(&[4, 0xc8, 31, 8, 0x40]), regular()])
+        .unwrap();
+    assert_eq!(
+        next.operating_point_colors(),
+        std::slice::from_ref(inherited)
+    );
+}
+
+#[test]
+fn retained_color_snapshots_charge_only_distinct_per_layer_maps() {
+    // Equal wire size, X0 and X30. The latter mask changes from M0/T0
+    // (shared selection) to M0/T1 (distinct) to an explicitly empty one.
+    let unit = |last| {
+        let global = obu(&[
+            15, 0xc8, 31, 9, 0, 5, 8, 0x32, 0, 0, 0, 8, 8, 0x80, last, 0x40,
+        ]);
+        let mut ctx = Context::default();
+        ctx.apply_external(global.header(), global.operating_point_set().unwrap(), 0)
+            .unwrap();
+        let snapshot = Av2TemporalAssembler::default()
+            .assemble_external_unit(0, vec![global, sequence(), key()])
+            .unwrap();
+        (ctx.retained_heap_bytes(), snapshot)
+    };
+    let (uniform_ctx, uniform) = unit(0x88);
+    let (distinct_ctx, distinct) = unit(0x90);
+    let (empty_ctx, empty) = unit(0);
+    let x30 = |t| Av2ObuHeader::try_new(Kind::RegularTileGroup, t, Some((0, 30))).unwrap();
+    assert!(uniform.operating_point_colors()[0].applies_to(x30(0)));
+    assert!(distinct.operating_point_colors()[0].applies_to(x30(1)));
+    assert!(!empty.operating_point_colors()[0].applies_to(x30(0)));
+    let extra = 2 * size_of::<usize>() + 2 * size_of::<codec_av2::ops::Av2OpsMlayerInfo>();
+    assert_eq!(distinct_ctx, uniform_ctx + extra);
+    assert_eq!(empty_ctx, distinct_ctx);
+    assert_eq!(
+        distinct.retained_heap_bytes(),
+        uniform.retained_heap_bytes() + extra
+    );
+    assert_eq!(empty.retained_heap_bytes(), distinct.retained_heap_bytes());
+}
+
+#[test]
 fn operating_point_colors_survive_tu_and_sequence_boundaries_with_their_original_source() {
     let mut a = Av2TemporalAssembler::default();
     let first = a
@@ -2163,12 +2264,15 @@ fn operating_point_colors_survive_tu_and_sequence_boundaries_with_their_original
     // Raw assembly must not manufacture a CI or an external property.
     assert!(first.config().unwrap().content_interpretation().is_none());
     let next = a.assemble_external_unit(1000, vec![regular()]).unwrap();
-    assert_eq!(next.operating_point_colors(), &[*active]);
+    assert_eq!(next.operating_point_colors(), std::slice::from_ref(active));
     assert!(a.parameter_offsets().any(|p| p == 500));
     let new_cvs = a
         .assemble_external_unit(1500, vec![sequence(), key()])
         .unwrap();
-    assert_eq!(new_cvs.operating_point_colors(), &[*active]);
+    assert_eq!(
+        new_cvs.operating_point_colors(),
+        std::slice::from_ref(active)
+    );
     // The previous set still informs colour, but is unavailable for a
     // new timing reference by a decoder starting at this access point.
     invalid_at(
@@ -2214,6 +2318,9 @@ fn active_colors_obey_independent_namespaces_point_indices_and_global_masks() {
         .assemble_external_unit(100, vec![global(5), obu(&second), pair, sequence(), key()])
         .unwrap();
     let colors = initial.operating_point_colors();
+    let unrestricted = Av2ObuHeader::try_new(Kind::RegularTileGroup, 3, Some((7, 2))).unwrap();
+    assert!(colors[3].applies_to(unrestricted));
+    assert!(!colors[0].applies_to(unrestricted));
     assert_eq!(
         colors
             .iter()
@@ -2270,14 +2377,20 @@ fn failed_updates_and_skipped_leading_pictures_cannot_replace_external_colors() 
         source(200, false)
     );
     let restored = a.assemble_external_unit(300, vec![regular()]).unwrap();
-    assert_eq!(restored.operating_point_colors(), &[*external]);
+    assert_eq!(
+        restored.operating_point_colors(),
+        std::slice::from_ref(external)
+    );
     invalid_at(
         a.assemble_external_unit(600, vec![obu(CLEAR), obu(BRT_ONE), key()]),
         600 + CLEAR.len(),
         "br_ops_id",
     );
     let retry = a.assemble_external_unit(900, vec![key()]).unwrap();
-    assert_eq!(retry.operating_point_colors(), &[*external]);
+    assert_eq!(
+        retry.operating_point_colors(),
+        std::slice::from_ref(external)
+    );
     let replaced = a
         .assemble_external_unit(1200, vec![obu(COLOR_STUDIO), regular()])
         .unwrap();

@@ -44,7 +44,7 @@ pub struct Av2OperatingPointSource {
 }
 
 /// Colour declaration of one active point (§§6.10.1, 6.10.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Av2OperatingPointColor {
     /// The declaring set and point, independently of any inherited layer map.
     pub source: Av2OperatingPointSource,
@@ -52,6 +52,57 @@ pub struct Av2OperatingPointColor {
     pub xlayer_map: u32,
     /// Original selector, explicit values when present and range flag.
     pub info: Av2OpsColorInfo,
+    layers: ColorLayers,
+}
+
+// §6.10.2. Global points signal either no embedded maps, or one
+// explicit/inherited map per selected X in ascending order. Keep the
+// common single-map case inline and share distinct maps across TUs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ColorLayers {
+    All,
+    Uniform(Av2OpsMlayerInfo),
+    PerLayer(Arc<[Av2OpsMlayerInfo]>),
+}
+
+impl Av2OperatingPointColor {
+    /// Whether this point selects the picture's extended, embedded and
+    /// temporal layer. An absent map and a signalled empty map differ.
+    pub fn applies_to(&self, header: Av2ObuHeader) -> bool {
+        let bit = 1u32 << header.xlayer_id();
+        if self.xlayer_map & bit == 0 {
+            return false;
+        }
+        let map = match &self.layers {
+            ColorLayers::All => return true,
+            ColorLayers::Uniform(map) => map,
+            ColorLayers::PerLayer(maps) => {
+                let index = (self.xlayer_map & (bit - 1)).count_ones() as usize;
+                let Some(map) = maps.get(index) else {
+                    return false;
+                };
+                map
+            }
+        };
+        map.includes(header.mlayer_id(), header.tlayer_id())
+    }
+
+    /// Compare the declaring slot, colour and resolved selection. Moving
+    /// the OBU between an external header and a sample changes its origin.
+    pub fn same_parameters(&self, other: &Self) -> bool {
+        self.source.set.key() == other.source.set.key()
+            && self.source.op_index == other.source.op_index
+            && self.xlayer_map == other.xlayer_map
+            && self.layers == other.layers
+            && self.info == other.info
+    }
+
+    pub(crate) fn retained_heap_bytes(&self) -> usize {
+        match &self.layers {
+            ColorLayers::PerLayer(maps) => ARC_HEADER + size_of_val(maps.as_ref()),
+            _ => 0,
+        }
+    }
 }
 
 /// The exact layer map used by a point, its original explicit declaration
@@ -91,8 +142,7 @@ struct ActivePoint {
     configuration: Option<Av2LcrConfiguration>,
     // Global points can signal colour and a target mask without any
     // per-layer syntax. Neither the PTL nor the map list implies this mask.
-    xlayer_map: u32,
-    color: Option<Av2OpsColorInfo>,
+    color: Option<Av2OperatingPointColor>,
 }
 
 impl ActivePoint {
@@ -197,9 +247,20 @@ impl ActiveSet {
                     (global.ops_xlayer_map, maps)
                 }
             };
-            points.push(ActivePoint {
+            let color = point.ops_color_info.map(|info| Av2OperatingPointColor {
+                source: origin,
                 xlayer_map,
-                color: point.ops_color_info,
+                info,
+                layers: match maps.as_slice() {
+                    [] => ColorLayers::All,
+                    [first, rest @ ..] if rest.iter().all(|m| m.info == first.info) => {
+                        ColorLayers::Uniform(first.info)
+                    }
+                    _ => ColorLayers::PerLayer(maps.iter().map(|m| m.info).collect()),
+                },
+            });
+            points.push(ActivePoint {
+                color,
                 maps: maps.into_boxed_slice(),
                 profiles: profiles.into_boxed_slice(),
                 configuration,
@@ -243,7 +304,12 @@ impl ActiveSet {
                 .points
                 .iter()
                 .map(|point| {
-                    size_of_val(point.maps.as_ref()) + size_of_val(point.profiles.as_ref())
+                    size_of_val(point.maps.as_ref())
+                        + size_of_val(point.profiles.as_ref())
+                        + point
+                            .color
+                            .as_ref()
+                            .map_or(0, Av2OperatingPointColor::retained_heap_bytes)
                 })
                 .sum::<usize>()
     }
@@ -549,15 +615,10 @@ impl Av2OperatingPointContext {
     pub(crate) fn colors(&self, frame_layers: u32) -> impl Iterator<Item = Av2OperatingPointColor> {
         self.active
             .iter()
-            .flat_map(ActiveSet::bindings)
-            .filter(move |(_, point)| point.xlayer_map & frame_layers != 0)
-            .filter_map(|(source, point)| {
-                Some(Av2OperatingPointColor {
-                    source,
-                    xlayer_map: point.xlayer_map,
-                    info: point.color?,
-                })
-            })
+            .flat_map(|set| set.points.iter())
+            .filter_map(|point| point.color.as_ref())
+            .filter(move |color| color.xlayer_map & frame_layers != 0)
+            .cloned()
     }
 
     fn maps(&self, x: u8) -> impl Iterator<Item = (Av2OperatingPointSource, &Av2ResolvedLayerMap)> {
