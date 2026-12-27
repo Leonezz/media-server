@@ -43,7 +43,10 @@ use sdp_formats::{
 
 use wire_codec::{TextInspect, WireEncode};
 
-use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
+use yams_diagnostics::{
+    Diagnostic, DiagnosticReport, DiagnosticSamples, FailureCount, ResultExt, SampleLevel, frame,
+    reason,
+};
 
 use crate::{
     errors::{RtpAdapterError, RtpAdapterResult},
@@ -71,6 +74,9 @@ pub struct RtpIngestDtmfEvent {
 
 #[derive(Debug, Default)]
 pub struct RtpIngestOutput {
+    /// Recoverable, rate-limited failures for the session owner. Original errors
+    /// remain available independently in rejected_packets and rejected_units.
+    pub diagnostics: DiagnosticSamples,
     pub frames: Vec<RtpIngestFrame>,
     /// Source of the input packet admitted to the transport window by
     /// this push. None for duplicates, discarded input and polls. A codec
@@ -288,21 +294,23 @@ impl RtpIngestTrackEngine {
             .is_some_and(|state| received == state.payload_type);
         if received != expected && !is_dtmf {
             let error = rtp_formats::errors::RtpError::UnexpectedPayloadType { expected, received };
+            let mut out = RtpIngestOutput::default();
             if let Some(count) = self.rejected.record() {
-                tracing::debug!(
-                    operation = "rtp.ingest",
-                    code = "rtp.unexpected_payload_type",
-                    sequence = packet.header.sequence_number,
-                    expected,
-                    received,
+                out.diagnostics.record(
+                    SampleLevel::Detail,
+                    frame!(
+                        "rtp.ingest",
+                        sequence = packet.header.sequence_number,
+                        expected,
+                        received
+                    ),
+                    DiagnosticReport::from_reason(reason!("rtp.unexpected_payload_type")),
                     count,
-                    "RTP packet did not match the negotiated track"
                 );
             }
-            return Ok(RtpIngestOutput {
-                rejected_packets: vec![(packet.header.sequence_number, error)],
-                ..Default::default()
-            });
+            out.rejected_packets
+                .push((packet.header.sequence_number, error));
+            return Ok(out);
         }
         let ssrc = packet.header.ssrc;
         if let Some(previous) = self.ssrc
@@ -451,13 +459,17 @@ impl RtpIngestTrackEngine {
                             }
                             None => {
                                 if let Some(count) = self.invalid_time.record() {
-                                    tracing::debug!(
-                                        operation = "rtp.presentation_time",
-                                        code = "rtp.dtmf_time_range",
-                                        item_rtp_ts = ev.rtp_timestamp,
-                                        clock_rate = ev.clock_rate,
+                                    out.diagnostics.record(
+                                        SampleLevel::Detail,
+                                        frame!(
+                                            "rtp.presentation_time",
+                                            item_rtp_ts = ev.rtp_timestamp,
+                                            clock_rate = ev.clock_rate
+                                        ),
+                                        DiagnosticReport::from_reason(reason!(
+                                            "rtp.dtmf_time_range"
+                                        )),
                                         count,
-                                        "RFC 4733 DTMF timestamp outside media timeline"
                                     );
                                 }
                             }
@@ -466,17 +478,12 @@ impl RtpIngestTrackEngine {
                     Ok(None) => {}
                     Err(error) => {
                         if let Some(count) = self.rejected.record() {
-                            log_failure!(
-                                DEBUG,
-                                "rtp.dtmf",
-                                &error,
-                                error.diagnostic_or("rtp.dtmf"),
-                                "RTP rejected invalid RFC 4733 DTMF packet",
-                                ssrc = ssrc,
-                                pt = pt,
-                                rtp_timestamp = timestamp,
-                                sequence = sequence,
-                                count = count
+                            out.diagnostics.record(
+                                SampleLevel::Detail,
+                                frame!("rtp.dtmf", ssrc, pt, rtp_timestamp = timestamp, sequence),
+                                DiagnosticReport::capture(&error)
+                                    .with_fallback(error.diagnostic_or("rtp.dtmf")),
+                                count,
                             );
                         }
                         out.rejected_packets.push((sequence, error));
@@ -492,17 +499,18 @@ impl RtpIngestTrackEngine {
             }
             if let Err(error) = self.depacketizer.enqueue(pkt) {
                 if let Some(count) = self.rejected.record() {
-                    log_failure!(
-                        DEBUG,
-                        "rtp.depacketize",
-                        &error,
-                        error.diagnostic_or("rtp.rejected"),
-                        "RTP depacketizer rejected a packet",
-                        ssrc = ssrc,
-                        pt = pt,
-                        rtp_timestamp = timestamp,
-                        sequence = sequence,
-                        count = count
+                    out.diagnostics.record(
+                        SampleLevel::Detail,
+                        frame!(
+                            "rtp.depacketize",
+                            ssrc,
+                            pt,
+                            rtp_timestamp = timestamp,
+                            sequence
+                        ),
+                        DiagnosticReport::capture(&error)
+                            .with_fallback(error.diagnostic_or("rtp.rejected")),
+                        count,
                     );
                 }
                 out.rejected_packets.push((sequence, error));
@@ -558,14 +566,12 @@ impl RtpIngestTrackEngine {
                     Ok(config) => config,
                     Err(error) => {
                         if let Some(count) = self.rejected_config.record() {
-                            log_failure!(
-                                WARN,
-                                "rtp.read_configuration",
-                                &error,
-                                error.diagnostic_or("rtp.configuration"),
-                                "RTP discarded an access unit with invalid video configuration",
-                                rtp_timestamp = item_rtp_ts,
-                                count = count
+                            out.diagnostics.record(
+                                SampleLevel::Warning,
+                                frame!("rtp.read_configuration", rtp_timestamp = item_rtp_ts),
+                                DiagnosticReport::capture(&error)
+                                    .with_fallback(error.diagnostic_or("rtp.configuration")),
+                                count,
                             );
                         }
                         out.rejected_units.push((item_rtp_ts, error));
@@ -577,13 +583,15 @@ impl RtpIngestTrackEngine {
             });
             let Some(pts_ns) = clock.presentation_ns(item_rtp_ts, self.clock_rate) else {
                 if let Some(count) = self.invalid_time.record() {
-                    tracing::debug!(
-                        operation = "rtp.presentation_time",
-                        code = "rtp.time_range",
-                        item_rtp_ts,
-                        clock_rate = self.clock_rate,
+                    out.diagnostics.record(
+                        SampleLevel::Detail,
+                        frame!(
+                            "rtp.presentation_time",
+                            item_rtp_ts = item_rtp_ts,
+                            clock_rate = self.clock_rate
+                        ),
+                        DiagnosticReport::from_reason(reason!("rtp.time_range")),
                         count,
-                        "RTP timestamp outside media timeline"
                     );
                 }
                 continue;

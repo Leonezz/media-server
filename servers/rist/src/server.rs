@@ -40,7 +40,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wire_codec::WireDecode;
-use yams_diagnostics::{DiagnosticReport, FailureCount};
+use yams_diagnostics::{Diagnostic, DiagnosticReport, FailureCount};
 
 use crate::{
     config::{RistServerConfig, RistServerMode},
@@ -350,7 +350,7 @@ impl PreparedRistServer {
                     match r {
                         Ok((n, peer)) => (Bytes::copy_from_slice(&buf_rtp[..n]), peer, false),
                         Err(err) => {
-                            if let Some(count) = recv_failures.record() {
+                            if let Some(count) = recv_failures.record_at(Instant::now()) {
                                 tracing::debug!(operation = "rist.recv_rtp", count, kind = ?err.kind(), "UDP recv error");
                             }
                             continue;
@@ -366,7 +366,7 @@ impl PreparedRistServer {
                     match r {
                         Ok((n, peer)) => (Bytes::copy_from_slice(&buf_rtcp[..n]), peer, true),
                         Err(err) => {
-                            if let Some(count) = recv_failures.record() {
+                            if let Some(count) = recv_failures.record_at(Instant::now()) {
                                 tracing::debug!(operation = "rist.recv_rtcp", count, kind = ?err.kind(), "UDP recv error");
                             }
                             continue;
@@ -392,7 +392,7 @@ impl PreparedRistServer {
                     InboundDatagram::RtpOrGre { now, bytes: raw }
                 };
                 if tx.try_send(msg).is_err()
-                    && let Some(count) = drop_failures.record()
+                    && let Some(count) = drop_failures.record_at(Instant::now())
                 {
                     tracing::debug!(
                         operation = "rist.session_queue_full",
@@ -421,7 +421,7 @@ impl PreparedRistServer {
             };
 
             let Ok(permit) = session_sem.clone().try_acquire_owned() else {
-                if let Some(count) = drop_failures.record() {
+                if let Some(count) = drop_failures.record_at(Instant::now()) {
                     tracing::debug!(
                         operation = "rist.max_sessions",
                         count,
@@ -539,7 +539,7 @@ async fn exec_actions(
                 match peers.rtp_or_gre.send_to(&b, peers.peer_rtp_or_gre).await {
                     Ok(_) => obs.record_tx(),
                     Err(err) => {
-                        if let Some(count) = send_failures.record() {
+                        if let Some(count) = send_failures.record_at(Instant::now()) {
                             tracing::debug!(
                                 operation = "rist.send_rtp",
                                 count,
@@ -555,7 +555,7 @@ async fn exec_actions(
                     match sock.send_to(&b, peer).await {
                         Ok(_) => obs.record_tx(),
                         Err(err) => {
-                            if let Some(count) = send_failures.record() {
+                            if let Some(count) = send_failures.record_at(Instant::now()) {
                                 tracing::debug!(
                                     operation = "rist.send_rtcp",
                                     count,
@@ -701,7 +701,8 @@ async fn run_ingest_session(
         Ok(acts) => exec_actions(peers, acts, &obs, &mut ts_out, &mut send_failures).await,
         Err(err) => {
             if tracing::enabled!(tracing::Level::DEBUG) {
-                let report = DiagnosticReport::capture(&err);
+                let report = DiagnosticReport::capture(&err)
+                    .with_fallback(err.diagnostic_or("rist.first_packet"));
                 tracing::debug!(operation = "rist.first_packet", session_id, code = report.code(), error = %report);
             }
             true
@@ -718,7 +719,8 @@ async fn run_ingest_session(
         for ts in ts_out.drain(..) {
             if let Err(err) = demux.push_bytes(&ts, &mut frames) {
                 if tracing::enabled!(tracing::Level::WARN) {
-                    let report = DiagnosticReport::capture(&err);
+                    let report = DiagnosticReport::capture(&err)
+                        .with_fallback(err.diagnostic_or("rist.ts_demux"));
                     tracing::warn!(
                         operation = "rist.ts_demux",
                         session_id,
@@ -767,10 +769,10 @@ async fn run_ingest_session(
                         .await;
                     }
                     Err(err) => {
-                        if let Some(count) = pkt_failures.record()
+                        if let Some(count) = pkt_failures.record_at(Instant::now())
                             && tracing::enabled!(tracing::Level::DEBUG)
                         {
-                            let report = DiagnosticReport::capture(&err);
+                            let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.ingest_packet"));
                             tracing::debug!(
                                 operation = "rist.ingest_packet",
                                 session_id,
@@ -931,6 +933,8 @@ async fn run_egress_session(
     let mut ts_out = Vec::new();
     let mut ts_buf = BytesMut::new();
     let mut send_failures = FailureCount::default();
+    let mut confirmation_failures = FailureCount::default();
+    let mut mux_failures = FailureCount::default();
     let mut pkt_failures = FailureCount::default();
     let peers = PeerSockets {
         rtp_or_gre: &rtp_or_gre,
@@ -1008,7 +1012,7 @@ async fn run_egress_session(
                 };
                 if verified {
                     confirmed = true;
-                } else if let Some(count) = pkt_failures.record() {
+                } else if let Some(count) = confirmation_failures.record_at(Instant::now()) {
                     tracing::debug!(
                         operation = "rist.egress_confirm",
                         session_id,
@@ -1023,8 +1027,8 @@ async fn run_egress_session(
     let endpoint = EndpointInfo::new(Some(session_id.clone()), Some(peer_rtp));
     let subscribed = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return,
-        _ = grant.expired() => return,
+        _ = cancel.cancelled() => { obs.close("cancelled"); return; }
+        _ = grant.expired() => { obs.close("expired"); return; }
         subscribed = playback.subscribe(&center, PlayProtocol::RIST, intent, endpoint, grant.attributes.clone()) => subscribed,
     };
     let mut sub = match subscribed {
@@ -1050,7 +1054,8 @@ async fn run_egress_session(
         Ok(m) => m,
         Err(err) => {
             if tracing::enabled!(tracing::Level::ERROR) {
-                let report = DiagnosticReport::capture(&err);
+                let report = DiagnosticReport::capture(&err)
+                    .with_fallback(err.diagnostic_or("rist.mux_init"));
                 tracing::error!(operation = "rist.mux_init", session_id, code = report.code(), error = %report);
             }
             if let Err(close_err) = sub.close().await
@@ -1079,10 +1084,10 @@ async fn run_egress_session(
                         }
                         ts_buf.clear();
                         if let Err(err) = muxer.push_frame(&frame, &mut ts_buf) {
-                            if let Some(count) = pkt_failures.record()
+                            if let Some(count) = mux_failures.record_at(Instant::now())
                                 && tracing::enabled!(tracing::Level::DEBUG)
                             {
-                                let report = DiagnosticReport::capture(&err);
+                                let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.ts_mux"));
                                 tracing::debug!(operation = "rist.ts_mux", session_id, count, code = report.code(), error = %report);
                             }
                             continue;
@@ -1145,10 +1150,10 @@ async fn run_egress_session(
                         .await;
                     }
                     Err(err) => {
-                        if let Some(count) = pkt_failures.record()
+                        if let Some(count) = pkt_failures.record_at(Instant::now())
                             && tracing::enabled!(tracing::Level::DEBUG)
                         {
-                            let report = DiagnosticReport::capture(&err);
+                            let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.egress_packet"));
                             tracing::debug!(operation = "rist.egress_packet", session_id, count, code = report.code(), error = %report);
                         }
                     }

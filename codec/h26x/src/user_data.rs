@@ -5,7 +5,7 @@ use wire_codec::{BitRead, SyntaxValue, WireCodecResult, WireSchema};
 
 use super::{SeiReader, byte_range, skip_bytes};
 
-#[derive(WireSchema)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(
     doc = "Unregistered SEI user data identified by a 128-bit UUID.",
     spec = media_standards::H264_V15,
@@ -14,9 +14,8 @@ use super::{SeiReader, byte_range, skip_bytes};
     reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = informative),
     reference(spec = media_standards::H274_V4, clause = "8.4", role = informative)
 )]
-#[wire_transient(
-    uuid_iso_iec_11578,
-    doc = "128-bit UUID identifying the syntax and owner of an unregistered SEI user-data payload.",
+pub struct UserData {
+    #[wire(doc = "128-bit UUID identifying the syntax and owner of an unregistered SEI user-data payload.",
     spec = media_standards::H264_V15,
     syntax = "Annex D.1",
     semantics = "Annex D.2",
@@ -26,14 +25,27 @@ use super::{SeiReader, byte_range, skip_bytes};
     reference(spec = media_standards::H274_V4, clause = "8.4.1", role = syntax),
     reference(spec = media_standards::H274_V4, clause = "8.4.2", role = semantics)
 )]
-#[wire_transient(
-    encoder_info,
-    local,
-    doc = "Private UTF-8 encoder parameter string emitted by x264 or x265 after its unregistered SEI UUID."
-)]
-struct UserData;
+    pub uuid_iso_iec_11578: u128,
+    #[wire(
+        local,
+        doc = "Private UTF-8 encoder parameter string emitted by x264 or x265 after its unregistered SEI UUID."
+    )]
+    pub encoder_info: Option<Vec<u8>>,
+}
 
-pub(super) fn unregistered(c: &mut SeiReader<'_>, size: u32) -> WireCodecResult<()> {
+impl std::fmt::Debug for UserData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserData")
+            .field("uuid_iso_iec_11578", &self.uuid_iso_iec_11578)
+            .field(
+                "encoder_preview_len",
+                &self.encoder_info.as_ref().map(Vec::len),
+            )
+            .finish()
+    }
+}
+
+pub(super) fn unregistered(c: &mut SeiReader<'_>, size: u32) -> WireCodecResult<UserData> {
     const X264: u128 = 0xdc45e9bd_e6d9_48b7_962c_d820d923eeef;
     const X265: u128 = 0x2ca2de09_b517_47db_bb55_a4fe7fc2fc4e;
     let f = UserData::F;
@@ -63,8 +75,8 @@ pub(super) fn unregistered(c: &mut SeiReader<'_>, size: u32) -> WireCodecResult<
     // The UUID, not printable-looking bytes, identifies encoder metadata.
     // Cap the preview and keep the original range, including any terminating
     // NUL and emulation prevention bytes. Never allocate by declared length.
-    if matches!(uuid, X264 | X265) && size > 16 {
-        c.byte_field(
+    let encoder_info = if matches!(uuid, X264 | X265) && size > 16 {
+        Some(c.byte_field(
             f.encoder_info,
             |source| {
                 let len = size - 16;
@@ -87,7 +99,12 @@ pub(super) fn unregistered(c: &mut SeiReader<'_>, size: u32) -> WireCodecResult<
                     });
                 (range, text)
             },
-        )?;
-    }
-    Ok(())
+        )?)
+    } else {
+        None
+    };
+    Ok(UserData {
+        uuid_iso_iec_11578: uuid,
+        encoder_info,
+    })
 }

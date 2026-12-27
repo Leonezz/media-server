@@ -51,7 +51,7 @@ export class MediaFailure extends Error {
 
   static track(
     operation: 'PUBLISH' | 'SUBSCRIBE', role: MoqTrackRole,
-    code: 'trackUnanswered' | 'trackRefused' | 'trackUnexpected' | 'trackMissingAlias',
+    code: 'trackUnanswered' | 'trackRefused' | 'trackUnexpected',
     value?: bigint | number,
   ) {
     const failure = new MediaFailure(code);
@@ -59,7 +59,7 @@ export class MediaFailure extends Error {
         (role !== 'video' && role !== 'audio' && role !== 'catalog')) return failure;
     const prefix = `${operation} '${role}' `;
     let suffix = '';
-    if (typeof value === 'bigint' && value >= 0n && value < (1n << 62n)) suffix = ` (code=${value})`;
+    if (typeof value === 'bigint' && value >= 0n && value < (1n << 64n)) suffix = ` (code=${value})`;
     if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) suffix = ` (${value})`;
     failure.message = prefix + code + suffix;
     failure.#hint = prefix + failure.#hint + suffix;

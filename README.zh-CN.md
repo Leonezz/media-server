@@ -89,7 +89,13 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
   --min-video-frames 1 --min-audio-frames 1 -o capture.flv
 ```
 
-检查 `assertions_passed` 和音视频帧数。体验结束后，先在推流终端按 **Ctrl+C**，再停止服务端。
+检查 `assertions_passed` 和音视频帧数。保持 `live/demo` 推流，还可以通过原生 QUIC 读取最新一组视频。客户端从本机服务端获取证书指纹，用 `TRACK_STATUS` 查询轨道的最大对象位置，独立 FETCH 只读取该组至此位置。指定 `--moq-start GROUP:OBJECT` 可从指定位置开始读取。请求范围存在历史缺口时会报告 FETCH 不完整。
+
+```sh
+./yam_client --moq-server-info http://127.0.0.1:8000 pull moqt://127.0.0.1:4443/moq/live/demo --moq-fetch standalone
+```
+
+体验结束后，先在推流终端按 **Ctrl+C**，再停止服务端。
 
 ### YAMS Analyzer
 
@@ -154,16 +160,32 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 
 | 协议 | Server | Client | Analyzer 直播抓取 |
 | --- | --- | --- | --- |
-| RTMP / Enhanced RTMP | 接收、分发 | 推流、拉流 | 支持 |
-| RTSP | 接收、分发 | 推流、拉流 | 支持 |
+| RTMP / Enhanced RTMP / RTMPS | 接收、分发 | 推流、拉流 | 支持 |
+| RTSP / RTSPS | 接收、分发 | 推流、拉流 | 支持 |
 | WebRTC · WHIP | 接收 | 推流 | — |
-| WebRTC · WHEP | 分发 | 拉流 | — |
+| WebRTC · WHEP | 分发 | 拉流 | 支持 |
 | Media over QUIC | 接收、分发 | 推流、拉流 | 支持 |
 | CMAF | 接收 | 推流 | — |
 | HTTP-FLV / HTTP-fMP4 | 分发 | 拉流 | 支持 |
 | HLS / MPEG-DASH | 分发 | 拉流 | 支持 |
+| SRT | 接收、分发 | 推流、拉流 | 支持 |
+| RIST Simple / Main | 每个监听端选择接收或分发 | 推流、拉流 | 支持 |
+| MPEG-TS over HTTP(S) | — | 拉流 | 支持 |
+| MPEG-TS over UDP / RTP | — | 接收 | — |
+| GB/T 28181 | 设备注册、邀请 PS over RTP | 以 SIP 设备身份推流 | — |
+| ONVIF | — | 解析摄像机配置并通过 RTSP 拉流 | — |
 
-在[服务端的 Studio 控制台](#yams-studio)中，可以查看 RTMP 和 RTSP 会话、生成客户端命令，通过 WHIP 推流，上传 CMAF 分片 MP4，或经 WebTransport 推拉 MoQ 流。播放器支持 WHEP 选层，以及 HTTP-FLV、HTTP-fMP4、HLS 和 DASH 播放。
+抓取 HTTP(S) 直播时需显式指定协议，例如 `--protocol whep` 或 `--protocol httpts`。[示例配置](config/config.example.ini)默认关闭可选监听。一起启用 HTTPS 和 HTTP/3（H3）后，同一端口可通过 TCP 和 QUIC 提供 HTTP 路由。WebSocket 播放可通过 WS 或 WSS 传送 FLV 和分片 MP4。
+
+- **分发与存档**。Relay 支持拉流回源和转推，拉流任务可以按需启动。VOD 支持按字节范围读取 CMAF 归档。CMAF 的 CENC 保护支持 `cenc` 和 `cbcs` 两种方案。
+- **文件分析**。Analyzer 可读 MPEG-TS、MPEG-PS、Matroska（MKV/WebM）和 Ogg 录制文件。编解码库覆盖 G.711 A 律和 μ 律、G.722 与 ProRes。容器解析与样本解码各有支持范围。
+- **应用接口**。WebRTC 客户端提供 DataChannel 消息接口。SFrame 库可解析受保护帧，并提供可选的 `crypto` 特性。各工具的能力边界见[技术参考](docs/reference.md#media-capabilities)。
+
+MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC 只接受 TLS ALPN `moqt-23`。通过 HTTP/3（`h3`）连接时，WebTransport 必须选定 `moqt-23` 作为应用协议。Rust 客户端使用要求可靠流重置（`RESET_STREAM_AT`）的 WebTransport 草案 17。服务端也接受明确声明草案 02 或 07 且来源获准的浏览器。获准的订阅者可按应用或完整流名发现本机命名空间和轨道。枚举前缀需要单独授权。
+
+需要转发原始 MOQT 对象时，在 `[moq_server]` 下设置 `object_relay_port = 4444`，启用实验性的[对象中继](docs/reference.md#moqt-object-relay)。它使用独立 UDP 端口，保留二进制轨道名、对象属性和载荷。Studio 和跨协议推拉流继续使用媒体端口。对象中继默认关闭。
+
+在[服务端的 Studio 控制台](#yams-studio)中，可以查看 RTMP 和 RTSP 会话、生成客户端命令，通过 WHIP 推流，上传 CMAF 分片 MP4。推拉 MoQ 流需要浏览器支持上述 WebTransport 特性和相应的 WebCodecs 编码器或解码器。播放器支持 WHEP 选层，以及 HTTP-FLV、HTTP-fMP4、HLS 和 DASH 播放。
 
 **Server 重新封装已编码的媒体帧，不做转码。** HLS 和 DASH 复用同一组 CMAF 分片。能否播放取决于目标协议、容器和播放器是否都支持源编码。以列车样片为例，HTTP-fMP4 可以保留 H.264 和 AAC 两轨。WHEP 音频使用 Opus，因此播放同一来源时只有视频。
 

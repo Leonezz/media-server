@@ -75,7 +75,24 @@ pub fn encode_h264_config(cfg: &H264VideoConfig) -> MoqAdapterResult<EncodedH264
     Ok((codec, raw, width, height))
 }
 
-/// Build an [`MsfTrack`] descriptor for a [`VideoConfig`].
+/// Maximum payload bytes accepted in any one-second media-time window.
+/// The publisher enforces these limits before assigning an object ID. The
+/// corresponding MSF bitrate is an upper bound, not a nominal encoder rate.
+pub(crate) const VIDEO_BYTES_PER_SECOND: usize = 32 * 1024 * 1024;
+pub(crate) const AUDIO_BYTES_PER_SECOND: usize = 2 * 1024 * 1024;
+
+fn live_media(name: &str, codec: WebCodecsCodec, bitrate: u64) -> MsfTrack {
+    let mut track = MsfTrack::new(name, MsfPackaging::Loc, true);
+    track.codec = Some(codec);
+    track.bitrate = Some(bitrate);
+    track.render_group = Some(1);
+    track.timescale = Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE);
+    track.packaging_metadata = Some(MsfStreamMapping::Group.metadata().into());
+    track
+}
+
+/// Build the declaration and the exact initialization bytes for the same
+/// packaging plan. The publisher chooses how to carry the bytes (§5.1.7).
 pub fn build_video_msf_track(
     cfg: &VideoConfig,
     width_override: Option<u32>,
@@ -83,153 +100,59 @@ pub fn build_video_msf_track(
     framerate: Option<f64>,
     bitrate: Option<u64>,
 ) -> MoqAdapterResult<(MsfTrack, Option<Bytes>)> {
-    match cfg {
+    let (codec, extra, dimensions) = match cfg {
         VideoConfig::H264(h264) => {
-            let (codec, raw_avcc, sps_w, sps_h) = encode_h264_config(h264)?;
-            let track = MsfTrack {
-                namespace: None,
-                name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
-                packaging: MsfPackaging::Loc,
-                role: Some(MsfTrackRole::Video),
-                is_live: true,
-                stream_mapping: Some(MsfStreamMapping::Group),
-                codec: Some(codec),
-                width: width_override.or(sps_w),
-                height: height_override.or(sps_h),
-                framerate,
-                bitrate,
-                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
-                samplerate: None,
-                channel_config: None,
-                init_data: None,
-                sframe: None,
-                render_group: Some(1),
-                alt_group: None,
-                depends: Vec::new(),
-            }
-            .with_init_data_bytes(&raw_avcc);
-            Ok((track, Some(Bytes::from(raw_avcc))))
+            let (codec, raw, w, h) = encode_h264_config(h264)?;
+            (codec, Some(Bytes::from(raw)), w.zip(h))
         }
         VideoConfig::Hevc(hevc) => {
             let mut hvcc = hevc
                 .to_or_get_hvcc()?
                 .ok_or(MoqAdapterError::UnsupportedCodec("missing_hvcc"))?;
             hvcc.length_size = codec_hevc::hvcc::HevcNaluLengthSize::FourBytes;
-            let raw_hvcc = hvcc.encode_to_bytes()?;
-            let sps_dims = match &hevc.sps {
+            let raw = hvcc.encode_to_bytes()?;
+            let dimensions = match &hevc.sps {
                 Some(s) => Some((s.cropped_width(), s.cropped_height())),
                 None => VideoConfig::try_from(hvcc.clone())?.dimensions(),
             };
-            let track = MsfTrack {
-                namespace: None,
-                name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
-                packaging: MsfPackaging::Loc,
-                role: Some(MsfTrackRole::Video),
-                is_live: true,
-                stream_mapping: Some(MsfStreamMapping::Group),
-                codec: Some(WebCodecsCodec::Hvc1(hvcc.profile_tier_level)),
-                width: width_override.or_else(|| sps_dims.map(|(w, _)| w)),
-                height: height_override.or_else(|| sps_dims.map(|(_, h)| h)),
-                framerate,
-                bitrate,
-                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
-                samplerate: None,
-                channel_config: None,
-                init_data: None,
-                sframe: None,
-                render_group: Some(1),
-                alt_group: None,
-                depends: Vec::new(),
-            }
-            .with_init_data_bytes(&raw_hvcc);
-            Ok((track, Some(raw_hvcc)))
+            (
+                WebCodecsCodec::Hvc1(hvcc.profile_tier_level),
+                Some(raw),
+                dimensions,
+            )
         }
-        VideoConfig::Av1(av1) => {
-            let codec_params = Av01CodecStringParams::try_from(&av1.av1c)?;
-            let raw_av1c = av1.av1c.encode_to_bytes()?;
-            let dims = cfg.dimensions();
-            let track = MsfTrack {
-                namespace: None,
-                name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
-                packaging: MsfPackaging::Loc,
-                role: Some(MsfTrackRole::Video),
-                is_live: true,
-                stream_mapping: Some(MsfStreamMapping::Group),
-                codec: Some(WebCodecsCodec::Av01(codec_params)),
-                width: width_override.or_else(|| dims.map(|(w, _)| w)),
-                height: height_override.or_else(|| dims.map(|(_, h)| h)),
-                framerate,
-                bitrate,
-                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
-                samplerate: None,
-                channel_config: None,
-                init_data: None,
-                sframe: None,
-                render_group: Some(1),
-                alt_group: None,
-                depends: Vec::new(),
-            }
-            .with_init_data_bytes(&raw_av1c);
-            Ok((track, Some(raw_av1c)))
-        }
-        VideoConfig::Vp8(vp8) => {
-            let mut track = MsfTrack {
-                namespace: None,
-                name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
-                packaging: MsfPackaging::Loc,
-                role: Some(MsfTrackRole::Video),
-                is_live: true,
-                stream_mapping: Some(MsfStreamMapping::Group),
-                codec: Some(WebCodecsCodec::Vp8),
-                width: width_override.or(vp8.width),
-                height: height_override.or(vp8.height),
-                framerate,
-                bitrate,
-                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
-                samplerate: None,
-                channel_config: None,
-                init_data: None,
-                sframe: None,
-                render_group: Some(1),
-                alt_group: None,
-                depends: Vec::new(),
-            };
-            if vp8.vpcc != VpCodecConfigurationRecord::vp8_default() {
-                let raw = vp8.vpcc.into_full_box().encode_to_bytes()?;
-                track = track.with_init_data_bytes(&raw);
-                Ok((track, Some(raw)))
-            } else {
-                Ok((track, None))
-            }
-        }
-        VideoConfig::Vp9(vp9) => {
-            let codec_params = Vp09CodecStringParams::from(vp9.vpcc);
-            let raw = vp9.vpcc.into_full_box().encode_to_bytes()?;
-            let track = MsfTrack {
-                namespace: None,
-                name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
-                packaging: MsfPackaging::Loc,
-                role: Some(MsfTrackRole::Video),
-                is_live: true,
-                stream_mapping: Some(MsfStreamMapping::Group),
-                codec: Some(WebCodecsCodec::Vp09(codec_params)),
-                width: width_override.or(vp9.width),
-                height: height_override.or(vp9.height),
-                framerate,
-                bitrate,
-                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
-                samplerate: None,
-                channel_config: None,
-                init_data: None,
-                sframe: None,
-                render_group: Some(1),
-                alt_group: None,
-                depends: Vec::new(),
-            }
-            .with_init_data_bytes(&raw);
-            Ok((track, Some(raw)))
-        }
+        VideoConfig::Av1(av1) => (
+            WebCodecsCodec::Av01(Av01CodecStringParams::try_from(&av1.av1c)?),
+            Some(av1.av1c.encode_to_bytes()?),
+            cfg.dimensions(),
+        ),
+        VideoConfig::Vp8(vp8) => (
+            WebCodecsCodec::Vp8,
+            (vp8.vpcc != VpCodecConfigurationRecord::vp8_default())
+                .then(|| vp8.vpcc.into_full_box().encode_to_bytes())
+                .transpose()?,
+            vp8.width.zip(vp8.height),
+        ),
+        VideoConfig::Vp9(vp9) => (
+            WebCodecsCodec::Vp09(Vp09CodecStringParams::from(vp9.vpcc)),
+            Some(vp9.vpcc.into_full_box().encode_to_bytes()?),
+            vp9.width.zip(vp9.height),
+        ),
+    };
+    let mut track = live_media(
+        FullTrackName::VIDEO_TRACK_NAME,
+        codec,
+        bitrate.unwrap_or(VIDEO_BYTES_PER_SECOND as u64 * 8),
+    );
+    track.width = width_override.or_else(|| dimensions.map(|(w, _)| w));
+    track.height = height_override.or_else(|| dimensions.map(|(_, h)| h));
+    // A LOC "video" role requires a frame rate. The codec identifies the
+    // media type while the publisher measures a stable frame interval.
+    if let Some(fps) = framerate.filter(|fps| fps.is_finite() && *fps > 0.) {
+        track.framerate = Some(fps);
+        track.role = Some(MsfTrackRole::Video);
     }
+    Ok((track, extra))
 }
 
 /// A signaling snapshot may announce the codec before its configuration arrives.
@@ -242,92 +165,61 @@ pub fn build_audio_msf_track(
     cfg: &AudioConfig,
     bitrate: Option<u64>,
 ) -> MoqAdapterResult<(MsfTrack, Option<Bytes>)> {
-    match cfg {
+    let (codec, extra) = match cfg {
         AudioConfig::Mp3(_) | AudioConfig::Ac3(_) | AudioConfig::G711(_) | AudioConfig::G722(_) => {
-            Err(MoqAdapterError::UnsupportedAudioCodec)
+            return Err(MoqAdapterError::UnsupportedAudioCodec);
         }
         AudioConfig::AAC(asc) => {
-            let fmt = cfg.audio_format()?;
-            let aot: u8 = u8::from(asc.audio_object_type);
             if !asc.audio_object_type.is_aac_core() {
                 return Err(MoqAdapterError::UnsupportedAudioCodec);
             }
-            let raw = asc.to_bytes()?;
-            let track = MsfTrack {
-                namespace: None,
-                name: FullTrackName::AUDIO_TRACK_NAME.to_owned(),
-                packaging: MsfPackaging::Loc,
-                role: Some(MsfTrackRole::Audio),
-                is_live: true,
-                stream_mapping: Some(MsfStreamMapping::Group),
-                codec: Some(WebCodecsCodec::Mp4a {
+            (
+                WebCodecsCodec::Mp4a {
                     object_type_indication: 0x40,
-                    audio_object_type: Some(aot),
-                }),
-                width: None,
-                height: None,
-                framerate: None,
-                bitrate,
-                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
-                samplerate: Some(fmt.sample_rate.as_hz()),
-                channel_config: Some(fmt.channels.count().to_string()),
-                init_data: None,
-                sframe: None,
-                render_group: Some(1),
-                alt_group: None,
-                depends: Vec::new(),
-            }
-            .with_init_data_bytes(&raw);
-            Ok((track, Some(raw)))
+                    audio_object_type: Some(u8::from(asc.audio_object_type)),
+                },
+                Some(asc.to_bytes()?),
+            )
         }
         AudioConfig::Opus(opus) => {
             let head = opus.to_opus_head()?;
-            let mut track = MsfTrack {
-                namespace: None,
-                name: FullTrackName::AUDIO_TRACK_NAME.to_owned(),
-                packaging: MsfPackaging::Loc,
-                role: Some(MsfTrackRole::Audio),
-                is_live: true,
-                stream_mapping: Some(MsfStreamMapping::Group),
-                codec: Some(WebCodecsCodec::Opus),
-                width: None,
-                height: None,
-                framerate: None,
-                bitrate,
-                timescale: Some(moq_formats::loc::LOC_MICROSECOND_TIMESCALE),
-                samplerate: Some(opus.sample_rate.as_hz()),
-                channel_config: Some(opus.channels.count().to_string()),
-                init_data: None,
-                sframe: None,
-                render_group: Some(1),
-                alt_group: None,
-                depends: Vec::new(),
-            };
-            if opus.requires_extradata() {
-                let raw = head.encode_to_bytes()?;
-                track = track.with_init_data_bytes(&raw);
-                Ok((track, Some(raw)))
-            } else {
-                Ok((track, None))
-            }
+            (
+                WebCodecsCodec::Opus,
+                opus.requires_extradata()
+                    .then(|| head.encode_to_bytes())
+                    .transpose()?,
+            )
         }
-    }
+    };
+    let mut track = live_media(
+        FullTrackName::AUDIO_TRACK_NAME,
+        codec,
+        bitrate.unwrap_or(AUDIO_BYTES_PER_SECOND as u64 * 8),
+    );
+    let fmt = cfg.audio_format()?;
+    track.role = Some(MsfTrackRole::Audio);
+    track.samplerate = Some(fmt.sample_rate.as_hz());
+    track.channel_config = Some(fmt.channels.count().to_string());
+    Ok((track, extra))
 }
 
-/// Decode a [`VideoConfig`] from an [`MsfTrack`] descriptor if sufficient codec / `initData` metadata is present.
-pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Option<VideoConfig>> {
+/// Decode the declaration together with initialization resolved at its declared scope.
+pub fn decode_video_config_from_track(
+    track: &MsfTrack,
+    init_data: Option<&[u8]>,
+) -> MoqAdapterResult<Option<VideoConfig>> {
     match &track.codec {
         Some(WebCodecsCodec::Hvc1(_) | WebCodecsCodec::Hev1(_)) => {
-            let Some(raw) = track.decoded_init_data()? else {
+            let Some(raw) = init_data else {
                 return Ok(None);
             };
-            let hvcc = HevcDecoderConfigurationRecord::decode_exact(&raw[..])?;
+            let hvcc = HevcDecoderConfigurationRecord::decode_exact(raw)?;
             Ok(Some(VideoConfig::try_from(hvcc)?))
         }
         Some(WebCodecsCodec::Av01(params)) => {
-            let mut av1_cfg = match track.decoded_init_data()? {
+            let mut av1_cfg = match init_data {
                 Some(raw) => {
-                    let av1c = Av1CodecConfigurationRecord::decode_exact(&raw[..])?;
+                    let av1c = Av1CodecConfigurationRecord::decode_exact(raw)?;
                     Av1VideoConfig::from_av1c(av1c)?
                 }
                 None => Av1VideoConfig::from_av1c(Av1CodecConfigurationRecord::from(*params))?,
@@ -341,8 +233,8 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
             Ok(Some(VideoConfig::from(av1_cfg)))
         }
         Some(WebCodecsCodec::Vp8) => {
-            let vpcc = match track.decoded_init_data()? {
-                Some(raw) => VpCodecConfigurationRecord::decode_vpcc_flexible(&raw, VpCodec::Vp8)?,
+            let vpcc = match init_data {
+                Some(raw) => VpCodecConfigurationRecord::decode_vpcc_flexible(raw, VpCodec::Vp8)?,
                 None => {
                     let mut record = VpCodecConfigurationRecord::vp8_default();
                     if let (Some(width), Some(height)) = (track.width, track.height) {
@@ -358,8 +250,8 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
             })))
         }
         Some(WebCodecsCodec::Vp09(params)) => {
-            let vpcc = match track.decoded_init_data()? {
-                Some(raw) => VpCodecConfigurationRecord::decode_vpcc_flexible(&raw, VpCodec::Vp9)?,
+            let vpcc = match init_data {
+                Some(raw) => VpCodecConfigurationRecord::decode_vpcc_flexible(raw, VpCodec::Vp9)?,
                 None => VpCodecConfigurationRecord::from(*params),
             };
             Ok(Some(VideoConfig::Vp9(Vp9VideoConfig {
@@ -369,10 +261,10 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
             })))
         }
         _ => {
-            let Some(raw) = track.decoded_init_data()? else {
+            let Some(raw) = init_data else {
                 return Ok(None);
             };
-            decode_avcc_video_config(&raw).map(Some)
+            decode_avcc_video_config(raw).map(Some)
         }
     }
 }
@@ -412,18 +304,47 @@ fn validated_config(config: VideoConfig) -> MoqAdapterResult<VideoConfig> {
     Ok(config)
 }
 
+/// Validate the codec declaration even when its initialization bytes
+/// will only be available after subscribing to the track.
+pub(crate) enum AnnouncedAudio {
+    Opus,
+    Aac(Option<u8>),
+}
+
+impl TryFrom<&WebCodecsCodec> for AnnouncedAudio {
+    type Error = MoqAdapterError;
+
+    fn try_from(codec: &WebCodecsCodec) -> MoqAdapterResult<Self> {
+        match codec {
+            WebCodecsCodec::Opus => Ok(Self::Opus),
+            WebCodecsCodec::Mp4a {
+                object_type_indication: 0x40,
+                audio_object_type,
+            } if audio_object_type.is_none_or(|aot| {
+                matches!(aot, 5 | 29)
+                    || AudioObjectType::try_from(aot).is_ok_and(AudioObjectType::is_aac_core)
+            }) =>
+            {
+                Ok(Self::Aac(*audio_object_type))
+            }
+            _ => Err(MoqAdapterError::UnsupportedAudioCodec),
+        }
+    }
+}
+
 /// Decode an [`AudioConfig`] and [`AudioFormat`] from an [`MsfTrack`] descriptor.
 pub fn decode_audio_config_from_track(
     track: &MsfTrack,
+    init_data: Option<&[u8]>,
 ) -> MoqAdapterResult<Option<(AudioFormat, AudioConfig)>> {
     let Some(codec) = &track.codec else {
         return Ok(None);
     };
-    let config = match codec {
-        WebCodecsCodec::Opus => {
+    let config = match AnnouncedAudio::try_from(codec)? {
+        AnnouncedAudio::Opus => {
             let declared = channel_count(track)?;
-            if let Some(raw) = track.decoded_init_data()? {
-                let head = OpusHead::decode_exact(&raw[..])?;
+            if let Some(raw) = init_data {
+                let head = OpusHead::decode_exact(raw)?;
                 let actual = head.output_channel_count.get();
                 if let Some(declared) = declared
                     && declared != actual
@@ -445,20 +366,9 @@ pub fn decode_audio_config_from_track(
                 })
             }
         }
-        WebCodecsCodec::Mp4a {
-            object_type_indication: 0x40,
-            audio_object_type,
-        } => {
-            if audio_object_type.is_some_and(|aot| {
-                !matches!(aot, 5 | 29)
-                    && !AudioObjectType::try_from(aot).is_ok_and(AudioObjectType::is_aac_core)
-            }) {
-                return Err(MoqAdapterError::UnsupportedAudioCodec);
-            }
-            let raw = track
-                .decoded_init_data()?
-                .ok_or(MoqAdapterError::UnsupportedCodec("missing_asc"))?;
-            let asc = AudioSpecificConfig::parse(&raw)?;
+        AnnouncedAudio::Aac(audio_object_type) => {
+            let raw = init_data.ok_or(MoqAdapterError::UnsupportedCodec("missing_asc"))?;
+            let asc = AudioSpecificConfig::parse(raw)?;
             let actual = u8::from(asc.audio_object_type);
             let matches_asc = |aot| {
                 aot == actual
@@ -473,7 +383,6 @@ pub fn decode_audio_config_from_track(
             }
             AudioConfig::from(asc)
         }
-        _ => return Err(MoqAdapterError::UnsupportedAudioCodec),
     };
     let format = config.audio_format()?;
     Ok(Some((format, config)))
@@ -484,6 +393,13 @@ fn channel_count(track: &MsfTrack) -> MoqAdapterResult<Option<u8>> {
         .channel_config
         .as_deref()
         .map(|value| {
+            // The MSF examples use decimal counts. LOC §4.1 also shows
+            // a named mono layout; preserve it rather than assuming stereo.
+            match value {
+                "mono" => return Ok(1),
+                "stereo" => return Ok(2),
+                _ => {}
+            }
             value
                 .parse::<std::num::NonZeroU8>()
                 .map(std::num::NonZeroU8::get)

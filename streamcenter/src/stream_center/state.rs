@@ -2,15 +2,21 @@
 //! reads sample committed source views without sending commands to every source.
 use std::sync::Arc;
 
-use media_events::{Capacity, PublicationInfo, StreamCapacity, SubscriptionInfo, Versioned};
-use stream_types::{PublicationKey, StreamIdentifier};
+use media_events::{
+    Capacity, PublicationInfo, PublicationPhase, StreamCapacity, SubscriptionInfo, Versioned,
+};
+use stream_types::{MAX_STREAM_SEGMENT_BYTES, PublicationKey, StreamIdentifier};
 use tokio::sync::Semaphore;
 
 use super::{
-    Charged, Dispatch, MEDIA_POOL_BYTES, StreamCenter, StreamCenterEvent, StreamCenterHandle,
-    StreamSourceHandles, charge_reply, charge_rows, request, requests::TRACK_SNAPSHOT_BYTES,
+    Charged, Dispatch, MEDIA_POOL_BYTES, PublicationSelector, StreamCenter, StreamCenterEvent,
+    StreamCenterHandle, StreamSourceHandles, charge_reply, charge_rows, request,
+    requests::TRACK_SNAPSHOT_BYTES,
 };
-use crate::errors::{StreamCenterError, StreamCenterResult};
+use crate::{
+    errors::{StreamCenterError, StreamCenterResult},
+    events::PublicationObservation,
+};
 
 #[derive(Clone, Debug)]
 pub struct StreamCenterReader(Arc<Dispatch>);
@@ -71,7 +77,75 @@ impl StreamCenterReader {
     }
 }
 
+impl StreamSourceHandles {
+    fn discoverable(&self) -> bool {
+        // Unlike directory reads, discovery excludes draining generations.
+        // An explicit close can precede its queued Stop, and an EOF can
+        // terminate the source before the registry joins its task.
+        self.phase == PublicationPhase::Active
+            && self.ticket.lifetime.is_active()
+            && !self.signal_sender.is_closed()
+    }
+
+    fn observation(&self, stream_id: StreamIdentifier) -> PublicationObservation {
+        PublicationObservation {
+            key: PublicationKey {
+                stream_id,
+                id: self.publication_id,
+            },
+            tracks: self.tracks.clone(),
+            lifetime: self.ticket.lifetime.clone(),
+            publisher: self.publisher_session.clone(),
+        }
+    }
+}
+
 impl StreamCenter {
+    pub(super) fn current_publication(
+        &self,
+        stream_id: StreamIdentifier,
+    ) -> Option<PublicationObservation> {
+        let stream = self.streams.get(&stream_id)?;
+        stream.discoverable().then(|| stream.observation(stream_id))
+    }
+
+    pub(super) fn current_publications(
+        &self,
+        selector: &PublicationSelector,
+        limit: usize,
+    ) -> StreamCenterResult<Charged<Vec<PublicationObservation>>> {
+        match selector {
+            PublicationSelector::All => self.observe_rows(self.streams.iter(), limit),
+            PublicationSelector::App(app) => {
+                self.observe_rows(self.streams.iter().filter(|(id, _)| id.app() == app), limit)
+            }
+            PublicationSelector::Exact(id) => {
+                self.observe_rows(self.streams.get_key_value(id).into_iter(), limit)
+            }
+        }
+    }
+
+    fn observe_rows<'a>(
+        &self,
+        rows: impl Iterator<Item = (&'a StreamIdentifier, &'a StreamSourceHandles)> + Clone,
+        limit: usize,
+    ) -> StreamCenterResult<Charged<Vec<PublicationObservation>>> {
+        // Only the two name segments are copied. Tracks, lifetime and publisher
+        // are shared handles. No allocation is based on the caller's limit.
+        const ROW_BYTES: usize = size_of::<PublicationObservation>() + 2 * MAX_STREAM_SEGMENT_BYTES;
+        let active = rows.filter(|(_, stream)| stream.discoverable());
+        let count = active.clone().take(limit.saturating_add(1)).count();
+        if count > limit {
+            return Err(StreamCenterError::ObservationLimitExceeded);
+        }
+        let permit = charge_rows(&self.reply_bytes, count, ROW_BYTES)?;
+        // Registry membership is fixed during this command. A source can
+        // concurrently become inactive, but it cannot become active again.
+        let mut observations = Vec::with_capacity(count);
+        observations.extend(active.map(|(id, stream)| stream.observation(id.clone())));
+        Ok((observations, permit))
+    }
+
     fn info(&self, id: &StreamIdentifier, stream: &StreamSourceHandles) -> PublicationInfo {
         PublicationInfo {
             key: PublicationKey {

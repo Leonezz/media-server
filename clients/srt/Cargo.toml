@@ -29,5 +29,6 @@ wire-codec = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
+client-utils = { workspace = true, default-features = false, features = ["test-support"] }
 codec-aac = { workspace = true }
 codec-common = { workspace = true }

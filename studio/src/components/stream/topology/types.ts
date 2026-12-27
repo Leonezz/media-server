@@ -1,3 +1,5 @@
+import type { Dimensions } from '@xyflow/react';
+
 export interface MetricCell {
   label: string;
   value: string;
@@ -39,7 +41,6 @@ export interface CardNodeData extends Record<string, unknown> {
   nodeKey: string;
   columnRole: ColumnRole;
   minWidthPx: number;
-  onMeasure?: (role: ColumnRole, widthPx: number, heightPx: number) => void;
   selected: boolean;
   badge: string;
   title: string;
@@ -50,4 +51,31 @@ export interface CardNodeData extends Record<string, unknown> {
   status: 'ok' | 'warn' | 'err' | 'closed';
   turnRelayed?: boolean;
   pliThrottleFlash?: boolean;
+}
+
+export interface TopologyLayout {
+  dims: TopologyRatchetDims;
+  measured: Map<string, Dimensions>;
+}
+
+// React Flow owns the measurements. Keep actual sizes per node even when
+// layout columns can only grow, so a metric refresh retains handle bounds.
+export function updateTopologyLayout(
+  previous: TopologyLayout,
+  nodes: readonly { id: string; data: Pick<CardNodeData, 'columnRole'> }[],
+  updates: ReadonlyMap<string, Dimensions>,
+): TopologyLayout {
+  let dims = previous.dims;
+  const measured = new Map<string, Dimensions>();
+  for (const { id, data } of nodes) {
+    const size = updates.get(id) ?? previous.measured.get(id);
+    if (!size) continue;
+    measured.set(id, size);
+    const w = `${data.columnRole}W` as const;
+    const h = `${data.columnRole}H` as const;
+    if (size.width > dims[w] + 1 || size.height > dims[h] + 1) {
+      dims = { ...dims, [w]: Math.max(size.width, dims[w]), [h]: Math.max(size.height, dims[h]) };
+    }
+  }
+  return { dims, measured };
 }

@@ -14,7 +14,7 @@ yams-diagnostics = { workspace = true, features = ["macros"] }
 stream-types = { workspace = true }
 arc-swap = { workspace = true }
 p256 = { workspace = true }
-quinn-proto = { workspace = true }
+moq-quinn-proto = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }

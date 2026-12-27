@@ -5,6 +5,16 @@ pub mod digest;
 pub mod errors;
 pub mod server;
 
+// RFC 3261 §8.2.6.2: preserve an existing To tag. Only an address
+// parameter identifies a dialog, even when an extension contains ";tag=".
+fn response_to_header(value: &str, local_tag: &str) -> String {
+    if sip_formats::SipAddress::parse(value).is_ok_and(|address| address.tag.is_none()) {
+        format!("{value};tag={local_tag}")
+    } else {
+        value.to_owned()
+    }
+}
+
 pub use device::{ActiveDeviceMedia, Gb28181DeviceConfig, Gb28181DeviceEngine, Gb28181DeviceEvent};
 pub use digest::{
     DigestAlgorithm, DigestChallengeManager, DigestParams, Gb35114Verifier,
@@ -15,6 +25,26 @@ pub use server::{
     ActiveInviteDialog, Gb28181ServerEngine, Gb28181ServerEngineConfig, Gb28181ServerEvent,
     MAX_REGISTERED_DEVICES, OutboundSipMessage, RegisteredDevice,
 };
+
+/// RFC 3261 §17.2.2 Timer J and RFC 6026 §8.7 Timer L with the default T1.
+const SIP_64_T1: std::time::Duration = std::time::Duration::from_millis(64 * 500);
+
+/// Valid unicast media targets, including IPv4-mapped IPv6 addresses.
+pub fn is_unicast_media_ip(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !matches!(ip, std::net::IpAddr::V4(ip) if ip.is_broadcast())
+}
+
+/// URI host and Via sent-by use a bracketed IPv6 literal. SDP carries the bare address.
+fn sip_host(host: &str) -> std::borrow::Cow<'_, str> {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]").into()
+    } else {
+        host.into()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -49,6 +79,24 @@ mod tests {
     }
 
     #[test]
+    fn response_to_header_preserves_a_real_tag_and_ignores_tag_text_in_extensions() {
+        let raw = r#"<sip:cam@host>;x-note="left;tag=not-a-dialog;right""#;
+        assert_eq!(response_to_header(raw, "local"), format!("{raw};tag=local"));
+        let tagged = format!("{raw}; TaG = existing");
+        assert_eq!(response_to_header(&tagged, "local"), tagged);
+    }
+
+    fn add_quoted_to_extension(request: &mut SipMessage) {
+        request
+            .headers
+            .iter_mut()
+            .find(|h| h.name == "To")
+            .unwrap()
+            .value
+            .push_str(r#";x-note="left;tag=not-a-dialog;right""#);
+    }
+
+    #[test]
     fn register_digest_md5_and_sha256_catalog_ptz_invite_bye() {
         for alg in [DigestAlgorithm::Md5, DigestAlgorithm::Sha256] {
             let now = Instant::now();
@@ -66,6 +114,7 @@ mod tests {
                 password: "secret123".to_owned(),
                 server_id: srv_id,
                 server_domain: "3402000000".to_owned(),
+                expected_media_ip: "127.0.0.1".parse().unwrap(),
                 local_host: "127.0.0.1".to_owned(),
                 local_port: 5061,
                 transport: "UDP".to_owned(),
@@ -77,45 +126,52 @@ mod tests {
             let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
 
             // REGISTER -> 401 -> REGISTER(Digest) -> 200 OK
-            let r1 = dev.build_register(None, None).unwrap();
-            let ev1 = srv.handle_message(now, peer, "UDP", r1).unwrap();
+            let mut r1 = dev.build_register(None, None).unwrap();
+            add_quoted_to_extension(&mut r1);
+            let ev1 = srv
+                .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", r1)
+                .unwrap();
             let challenge = match &ev1[0] {
-                Gb28181ServerEvent::Send(o) => o.message.clone(),
+                Gb28181ServerEvent::Send(o) => {
+                    assert!(o.message.header("To").unwrap().ends_with(";tag=srv-resp"));
+                    o.message.clone()
+                }
                 other => panic!("expected 401 Send, got {other:?}"),
             };
-            let dev_ev = dev.handle_message(challenge).unwrap();
+            let dev_ev = dev.handle_message(now, challenge).unwrap();
             let r2 = match &dev_ev[0] {
                 Gb28181DeviceEvent::Send(m) => m.clone(),
                 other => panic!("expected auth REGISTER, got {other:?}"),
             };
-            let ev2 = srv.handle_message(now, peer, "UDP", r2).unwrap();
+            let ev2 = srv
+                .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", r2)
+                .unwrap();
             let ok = match &ev2[0] {
                 Gb28181ServerEvent::Send(o) => o.message.clone(),
                 other => panic!("expected 200 OK, got {other:?}"),
             };
             assert!(matches!(
-                dev.handle_message(ok).unwrap()[0],
+                dev.handle_message(now, ok).unwrap()[0],
                 Gb28181DeviceEvent::Registered
             ));
             assert!(dev.is_registered());
 
             // Catalog query -> response -> updated
             let (_, q) = srv.build_catalog_query(&dev_id).unwrap();
-            let dev_cat = dev.handle_message(q.message).unwrap();
+            let dev_cat = dev.handle_message(now, q.message).unwrap();
             let cat_resp = match &dev_cat[1] {
                 Gb28181DeviceEvent::Send(m) => m.clone(),
                 other => panic!("expected catalog response, got {other:?}"),
             };
-            let srv_cat = srv.handle_message(now, peer, "UDP", cat_resp).unwrap();
+            let srv_cat = srv
+                .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", cat_resp)
+                .unwrap();
             assert!(srv_cat.iter().any(|e| matches!(e, Gb28181ServerEvent::CatalogUpdated { items, .. } if items.len() == 1)));
 
             // PTZ command
-            let ptz = GbPtzCommand {
-                address: 1,
-                action: GbPtzAction::ZoomIn { speed: 5 },
-            };
+            let ptz = GbPtzCommand::try_new(1, GbPtzAction::ZoomIn { speed: 5 }).unwrap();
             let ptz_msg = srv.build_ptz_control(&dev_id, &ch_id, ptz).unwrap();
-            let dev_ptz = dev.handle_message(ptz_msg.message).unwrap();
+            let dev_ptz = dev.handle_message(now, ptz_msg.message).unwrap();
             assert!(
                 dev_ptz
                     .iter()
@@ -132,13 +188,39 @@ mod tests {
                     30_000,
                     GbMediaTransport::TcpPassive,
                 )
+                .map(|(dlg, mut invite)| {
+                    add_quoted_to_extension(&mut invite.message);
+                    (dlg, invite)
+                })
                 .unwrap();
-            let dev_inv = dev.handle_message(inv.message).unwrap();
+            let dev_inv = dev.handle_message(now, inv.message).unwrap();
             let inv_ok = match &dev_inv[0] {
-                Gb28181DeviceEvent::Send(m) => m.clone(),
+                Gb28181DeviceEvent::Send(m) => {
+                    assert!(m.header("To").unwrap().ends_with(";tag=dev-tag-1"));
+                    m.clone()
+                }
                 other => panic!("expected 200 OK SDP, got {other:?}"),
             };
-            let srv_ack_ev = srv.handle_message(now, peer, "UDP", inv_ok).unwrap();
+            let mut stale = inv_ok.clone();
+            stale
+                .headers
+                .iter_mut()
+                .find(|h| h.name == "CSeq")
+                .unwrap()
+                .value = format!("{} INVITE", dlg.invite_cseq + 1);
+            assert!(
+                srv.handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", stale)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(srv.dialog(&dlg.call_id).unwrap().remote_sdp.is_none());
+            let srv_ack_ev = srv
+                .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", inv_ok.clone())
+                .unwrap();
+            let repeated = srv
+                .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", inv_ok)
+                .unwrap();
+            assert!(matches!(repeated.as_slice(), [Gb28181ServerEvent::Send(_)]));
             let ack = match &srv_ack_ev[0] {
                 Gb28181ServerEvent::Send(o) => o.message.clone(),
                 other => panic!("expected ACK, got {other:?}"),
@@ -147,11 +229,23 @@ mod tests {
                 srv_ack_ev[1],
                 Gb28181ServerEvent::MediaDialogEstablished { .. }
             ));
-            let media_ev = dev.handle_message(ack).unwrap();
+            assert!(dev.awaiting_invite_ack());
+            let mut stale = ack.clone();
+            stale
+                .headers
+                .iter_mut()
+                .find(|h| h.name == "CSeq")
+                .unwrap()
+                .value = format!("{} ACK", dlg.invite_cseq + 1);
+            assert!(dev.handle_message(now, stale).unwrap().is_empty());
+            let media_ev = dev.handle_message(now, ack.clone()).unwrap();
+            assert!(!dev.awaiting_invite_ack());
+            dev.expire_unconfirmed_invite(now);
+            assert!(dev.handle_message(now, ack).unwrap().is_empty());
             assert!(matches!(media_ev[0], Gb28181DeviceEvent::StartMedia(_)));
 
             let bye = srv.stop_live_bye(&dlg.call_id).unwrap();
-            let bye_ev = dev.handle_message(bye.message).unwrap();
+            let bye_ev = dev.handle_message(now, bye.message).unwrap();
             assert!(
                 bye_ev
                     .iter()
@@ -188,7 +282,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &bad
             )
             .is_err()
@@ -215,7 +309,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &ok1
             )
             .is_ok()
@@ -227,7 +321,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &ok1
             )
             .is_err()
@@ -242,7 +336,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &ok1
             ),
             Err(SipProtoError::NonceExpired)
@@ -261,7 +355,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &gb_ok
             )
             .is_ok()
@@ -274,7 +368,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &gb_ok
             ),
             Err(SipProtoError::AuthFailed { .. })
@@ -293,7 +387,7 @@ mod tests {
                 "sip:3402000000",
                 "",
                 "34020000001320000001",
-                "right",
+                Some("right"),
                 &gb_bad
             ),
             Err(SipProtoError::Gb35114Rejected)
@@ -319,6 +413,7 @@ mod tests {
             password: String::new(),
             server_id: srv_id,
             server_domain: "3402000000".to_owned(),
+            expected_media_ip: "127.0.0.1".parse().unwrap(),
             local_host: "127.0.0.1".to_owned(),
             local_port: 5061,
             transport: "UDP".to_owned(),
@@ -332,12 +427,15 @@ mod tests {
 
         // Register device.
         let reg = dev.build_register(None, None).unwrap();
-        srv.handle_message(now, real_peer, "UDP", reg).unwrap();
+        srv.handle_message(now, std::time::UNIX_EPOCH, real_peer, "UDP", reg)
+            .unwrap();
         assert_eq!(srv.device(&dev_id).unwrap().contact_addr, real_peer);
 
         // Spoofed keepalive from evil_peer must not mutate contact_addr or emit Keepalive.
         let ka = dev.build_keepalive().unwrap();
-        let evs = srv.handle_message(now, evil_peer, "UDP", ka).unwrap();
+        let evs = srv
+            .handle_message(now, std::time::UNIX_EPOCH, evil_peer, "UDP", ka)
+            .unwrap();
         assert!(
             !evs.iter()
                 .any(|e| matches!(e, Gb28181ServerEvent::Keepalive { .. }))
@@ -358,7 +456,9 @@ mod tests {
             "Application/MANSCDP+xml",
             "<Response><CmdType>Catalog</CmdType><SN>1</SN><DeviceID>34020000009990000001</DeviceID><SumNum>0</SumNum><DeviceList Num=\"0\"></DeviceList></Response>",
         );
-        let cat_evs = srv.handle_message(now, evil_peer, "UDP", cat_msg).unwrap();
+        let cat_evs = srv
+            .handle_message(now, std::time::UNIX_EPOCH, evil_peer, "UDP", cat_msg)
+            .unwrap();
         assert!(
             !cat_evs
                 .iter()
@@ -390,7 +490,7 @@ mod tests {
         .with_header("Call-ID", dlg.call_id.clone())
         .with_header("CSeq", "99 BYE");
         let bye_evs = srv
-            .handle_message(now, evil_peer, "UDP", spoof_bye)
+            .handle_message(now, std::time::UNIX_EPOCH, evil_peer, "UDP", spoof_bye)
             .unwrap();
         assert!(
             !bye_evs
@@ -400,22 +500,495 @@ mod tests {
         assert!(srv.dialog(&dlg.call_id).is_some());
 
         // Verify TcpActive device requests BindPassiveListener and completes with passive port.
-        let dev_evs = dev.handle_message(inv.message).unwrap();
+        let dev_evs = dev.handle_message(now, inv.message.clone()).unwrap();
         assert!(matches!(
             dev_evs[0],
             Gb28181DeviceEvent::BindPassiveListener { .. }
         ));
+        assert!(
+            dev.handle_message(now, inv.message.clone())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(dev.complete_passive_invite("stale", 41_235).is_err());
         let ok_msg = dev.complete_passive_invite(&dlg.call_id, 41_234).unwrap();
+        let mut next = inv.message.clone();
+        next.headers
+            .iter_mut()
+            .find(|h| h.name == "Call-ID")
+            .unwrap()
+            .value = "different-call".to_owned();
+        assert!(
+            matches!(dev.handle_message(now, next.clone()).unwrap().as_slice(),
+            [Gb28181DeviceEvent::Send(msg)] if matches!(msg.start_line, sip_formats::SipStartLine::Response {status_code:486,..}))
+        );
+        assert!(
+            matches!(dev.handle_message(now, inv.message).unwrap().as_slice(),
+            [Gb28181DeviceEvent::Send(msg)] if msg.body == ok_msg.body)
+        );
         assert!(ok_msg.body.contains("a=setup:passive"));
         assert!(ok_msg.body.contains("m=video 41234 TCP/RTP/AVP 96"));
+
+        // A lost 200 OK cannot permanently occupy the sole media input.
+        assert!(dev.awaiting_invite_ack());
+        dev.expire_unconfirmed_invite(now);
+        assert!(!dev.awaiting_invite_ack());
+        assert!(matches!(dev.handle_message(now, next).unwrap().as_slice(),
+            [Gb28181DeviceEvent::BindPassiveListener { call_id }] if call_id == "different-call"));
 
         // Unestablished invite times out in poll_timeouts.
         let closed = srv.poll_timeouts(now + Duration::from_secs(6));
         assert!(closed.iter().any(|e| matches!(e, Gb28181ServerEvent::MediaDialogClosed { call_id, .. } if call_id == &dlg.call_id)));
     }
 
+    fn route_pair(
+        transport: &str,
+    ) -> (
+        Gb28181ServerEngine,
+        Gb28181DeviceEngine,
+        GbDeviceId,
+        GbDeviceId,
+    ) {
+        let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
+        let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
+        let ch_id = GbDeviceId::try_new("34020000001320000001").unwrap();
+        let mut srv_cfg =
+            Gb28181ServerEngineConfig::new(srv_id.clone(), "3402000000", "127.0.0.1", 5060);
+        srv_cfg.invite_timeout = Duration::from_secs(5);
+        let srv = Gb28181ServerEngine::new(srv_cfg);
+        let dev = Gb28181DeviceEngine::new(Gb28181DeviceConfig {
+            device_id: dev_id.clone(),
+            channel_id: ch_id.clone(),
+            password: String::new(),
+            server_id: srv_id,
+            server_domain: "3402000000".to_owned(),
+            expected_media_ip: "127.0.0.1".parse().unwrap(),
+            local_host: "127.0.0.1".to_owned(),
+            local_port: 5061,
+            transport: transport.to_owned(),
+            expires_secs: 3600,
+            keepalive_interval: Duration::from_secs(30),
+            manufacturer: "YAMS".to_owned(),
+            model: "Cam".to_owned(),
+        });
+        (srv, dev, dev_id, ch_id)
+    }
+
+    struct UdpCalls {
+        now: Instant,
+        srv: Gb28181ServerEngine,
+        dev: Gb28181DeviceEngine,
+        id: GbDeviceId,
+        channel: GbDeviceId,
+    }
+
+    impl UdpCalls {
+        fn new() -> Self {
+            let (srv, dev, id, channel) = route_pair("UDP");
+            Self {
+                now: Instant::now(),
+                srv,
+                dev,
+                id,
+                channel,
+            }
+        }
+
+        fn receive(&mut self, peer: SocketAddr, msg: SipMessage) -> Vec<Gb28181ServerEvent> {
+            self.srv
+                .handle_message(self.now, std::time::UNIX_EPOCH, peer, "UDP", msg)
+                .unwrap()
+        }
+
+        fn register(&mut self, peer: SocketAddr) -> (SipMessage, Vec<Gb28181ServerEvent>) {
+            let reg = self.dev.build_register(None, None).unwrap();
+            let events = self.receive(peer, reg.clone());
+            let Gb28181ServerEvent::Send(ok) = &events[0] else {
+                panic!("no REGISTER reply")
+            };
+            assert!(matches!(
+                self.dev
+                    .handle_message(self.now, ok.message.clone())
+                    .unwrap()
+                    .as_slice(),
+                [Gb28181DeviceEvent::Registered]
+            ));
+            (reg, events)
+        }
+
+        fn call(&mut self, peer: SocketAddr) -> SipMessage {
+            let (_, inv) = self
+                .srv
+                .start_live_invite(
+                    self.now,
+                    &self.id,
+                    &self.channel,
+                    "127.0.0.1",
+                    30000,
+                    GbMediaTransport::Udp,
+                )
+                .unwrap();
+            assert_eq!(inv.peer, peer);
+            let answer = self
+                .dev
+                .handle_message(self.now, inv.message.clone())
+                .unwrap();
+            let [Gb28181DeviceEvent::Send(ok)] = answer.as_slice() else {
+                panic!("no INVITE reply")
+            };
+            let events = self.receive(peer, ok.clone());
+            let [
+                Gb28181ServerEvent::Send(ack),
+                Gb28181ServerEvent::MediaDialogEstablished { .. },
+            ] = events.as_slice()
+            else {
+                panic!("dialog did not establish")
+            };
+            assert_eq!(ack.peer, peer);
+            let started = self
+                .dev
+                .handle_message(self.now, ack.message.clone())
+                .unwrap();
+            let [Gb28181DeviceEvent::StartMedia(media)] = started.as_slice() else {
+                panic!("device did not start exactly one media session")
+            };
+            assert_eq!(Some(media.call_id.as_str()), inv.message.call_id());
+            inv.message
+        }
+
+        fn stop(&mut self, peer: SocketAddr, invite: &SipMessage) {
+            let bye = self.srv.stop_live_bye(invite.call_id().unwrap()).unwrap();
+            assert_eq!(bye.peer, peer);
+            let events = self.dev.handle_message(self.now, bye.message).unwrap();
+            let [
+                Gb28181DeviceEvent::Send(_),
+                Gb28181DeviceEvent::StopMedia { call_id },
+            ] = events.as_slice()
+            else {
+                panic!("device did not close the dialog")
+            };
+            assert_eq!(Some(call_id.as_str()), invite.call_id());
+        }
+    }
+
+    #[test]
+    fn udp_port_renewal_preserves_media_and_moves_bye_to_current_peer() {
+        let mut pair = UdpCalls::new();
+        let first = "127.0.0.1:5061".parse().unwrap();
+        let next = "127.0.0.1:6061".parse().unwrap();
+        pair.register(first);
+        let invite = pair.call(first);
+        for peer in [first, next] {
+            let (_, events) = pair.register(peer);
+            assert!(matches!(events.as_slice(), [Gb28181ServerEvent::Send(_)]));
+            let dialog = pair.srv.dialog(invite.call_id().unwrap()).unwrap();
+            assert_eq!(dialog.peer_addr, peer);
+            assert!(dialog.remote_sdp.is_some());
+        }
+        pair.stop(next, &invite);
+        pair.call(next);
+    }
+
+    #[test]
+    fn stale_register_cannot_revert_a_route_or_tear_down_a_new_call() {
+        let mut pair = UdpCalls::new();
+        let first = "127.0.0.1:5061".parse().unwrap();
+        let next = "127.0.0.1:6061".parse().unwrap();
+        let (old, _) = pair.register(first);
+        let (current, _) = pair.register(next);
+        let invite = pair.call(next);
+        let expiry = pair.srv.device(&pair.id).unwrap().expires_at;
+        pair.now += Duration::from_secs(1);
+        let mut cancel = old.clone();
+        cancel
+            .headers
+            .iter_mut()
+            .find(|h| h.name == "Expires")
+            .unwrap()
+            .value = "0".to_owned();
+        for (peer, msg, expected) in [
+            (first, old, 500),
+            (first, cancel, 500),
+            (first, current.clone(), 500),
+            (next, current, 200),
+        ] {
+            let events = pair.receive(peer, msg);
+            let [Gb28181ServerEvent::Send(reply)] = events.as_slice() else {
+                panic!("non-advancing REGISTER changed registration state")
+            };
+            let sip_formats::SipStartLine::Response { status_code, .. } = reply.message.start_line
+            else {
+                panic!("expected a final REGISTER response")
+            };
+            assert_eq!(status_code, expected);
+            let live = pair.srv.device(&pair.id).unwrap();
+            assert_eq!(live.contact_addr, next);
+            assert_eq!(live.expires_at, expiry);
+            assert!(pair.srv.dialog(invite.call_id().unwrap()).is_some());
+        }
+        pair.register(first);
+        pair.stop(first, &invite);
+    }
+
+    #[test]
+    fn invite_retransmission_after_bye_cannot_reclaim_the_input() {
+        let mut pair = UdpCalls::new();
+        let peer = "127.0.0.1:5061".parse().unwrap();
+        pair.register(peer);
+        let old = pair.call(peer);
+        pair.stop(peer, &old);
+        assert!(
+            pair.dev
+                .handle_message(pair.now, old.clone())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!pair.dev.awaiting_invite_ack());
+        let new = pair.call(peer);
+        assert!(
+            pair.dev
+                .handle_message(pair.now, old.clone())
+                .unwrap()
+                .is_empty()
+        );
+        pair.stop(peer, &new);
+        assert!(pair.dev.handle_message(pair.now, old).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bounded_retirement_does_not_evict_an_unexpired_invite() {
+        let mut pair = UdpCalls::new();
+        let peer = "127.0.0.1:5061".parse().unwrap();
+        pair.register(peer);
+        let first = pair.call(peer);
+        pair.stop(peer, &first);
+        for _ in 1..device::MAX_RETIRED_INVITES {
+            let next = pair.call(peer);
+            pair.stop(peer, &next);
+        }
+        let (_, pending) = pair
+            .srv
+            .start_live_invite(
+                pair.now,
+                &pair.id,
+                &pair.channel,
+                "127.0.0.1",
+                30000,
+                GbMediaTransport::Udp,
+            )
+            .unwrap();
+        let busy = pair.dev.handle_message(pair.now, pending.message).unwrap();
+        let [Gb28181DeviceEvent::Send(reply)] = busy.as_slice() else {
+            panic!("expected a temporary refusal")
+        };
+        assert!(matches!(
+            reply.start_line,
+            sip_formats::SipStartLine::Response {
+                status_code: 503,
+                ..
+            }
+        ));
+        pair.receive(peer, reply.clone());
+        assert!(pair.dev.handle_message(pair.now, first).unwrap().is_empty());
+        assert!(!pair.dev.awaiting_invite_ack());
+        pair.now += device::INVITE_ACK_TIMEOUT;
+        pair.call(peer);
+    }
+
+    #[test]
+    fn changing_media_peer_ip_ends_the_call_on_the_renewed_route() {
+        let mut pair = UdpCalls::new();
+        let first = "127.0.0.1:5061".parse().unwrap();
+        let next = "127.0.0.2:6061".parse().unwrap();
+        pair.register(first);
+        let old = pair.call(first);
+        let (_, events) = pair.register(next);
+        let [
+            Gb28181ServerEvent::Send(_),
+            Gb28181ServerEvent::Send(bye),
+            Gb28181ServerEvent::MediaDialogClosed { .. },
+            Gb28181ServerEvent::DeviceRegistered { .. },
+        ] = events.as_slice()
+        else {
+            panic!("both ends must close before re-inviting")
+        };
+        assert_eq!(bye.peer, next);
+        assert_eq!(bye.message.call_id(), old.call_id());
+        assert!(pair.srv.dialog(old.call_id().unwrap()).is_none());
+        assert!(matches!(
+            pair.dev
+                .handle_message(pair.now, bye.message.clone())
+                .unwrap()
+                .last(),
+            Some(Gb28181DeviceEvent::StopMedia { .. })
+        ));
+        pair.register(first);
+        pair.call(first);
+    }
+
+    #[test]
+    fn restarted_device_replaces_the_binding_but_only_the_old_peer_receives_bye() {
+        let mut pair = UdpCalls::new();
+        let old_addr = "127.0.0.1:5061".parse().unwrap();
+        let new_addr = "127.0.0.1:6061".parse().unwrap();
+        let (old, _) = pair.register(old_addr);
+        let invite = pair.call(old_addr);
+        let old_unregister = pair.dev.build_register(None, Some(0)).unwrap();
+
+        // A different boot starts a fresh CSeq series on the same identity.
+        let (_, restarted, _, _) = route_pair("UDP");
+        let mut previous = std::mem::replace(&mut pair.dev, restarted);
+        let (new, events) = pair.register(new_addr);
+        assert_ne!(new.call_id(), old.call_id());
+        let Gb28181ServerEvent::Send(bye) = &events[1] else {
+            panic!("expected BYE")
+        };
+        assert_eq!(bye.peer, old_addr);
+        assert_eq!(bye.message.call_id(), invite.call_id());
+        assert!(matches!(
+            previous
+                .handle_message(pair.now, bye.message.clone())
+                .unwrap()
+                .last(),
+            Some(Gb28181DeviceEvent::StopMedia { .. })
+        ));
+
+        let current = pair.call(new_addr);
+        for delayed in [old, old_unregister] {
+            let events = pair.receive(old_addr, delayed);
+            assert!(matches!(events.as_slice(), [Gb28181ServerEvent::Send(_)]));
+            assert_eq!(pair.srv.device(&pair.id).unwrap().contact_addr, new_addr);
+            assert!(pair.srv.dialog(current.call_id().unwrap()).is_some());
+        }
+    }
+
+    #[test]
+    fn local_bye_and_unregistration_also_retire_invites_until_timeout() {
+        let mut pair = UdpCalls::new();
+        let peer = "127.0.0.1:5061".parse().unwrap();
+        pair.register(peer);
+        let first = pair.call(peer);
+        let bye = pair
+            .dev
+            .build_bye(pair.now, "127.0.0.1:5060".parse().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            pair.receive(peer, bye).last(),
+            Some(Gb28181ServerEvent::MediaDialogClosed { .. })
+        ));
+        assert!(
+            pair.dev
+                .handle_message(pair.now, first.clone())
+                .unwrap()
+                .is_empty()
+        );
+        let second = pair.call(peer);
+        let unregister = pair.dev.build_register(None, Some(0)).unwrap();
+        let events = pair.receive(peer, unregister);
+        let Gb28181ServerEvent::Send(ok) = &events[0] else {
+            panic!("no unregister reply")
+        };
+        let ended = pair
+            .dev
+            .handle_message(pair.now, ok.message.clone())
+            .unwrap();
+        let [Gb28181DeviceEvent::StopMedia { call_id }] = ended.as_slice() else {
+            panic!("unregister did not stop the current call")
+        };
+        assert_eq!(Some(call_id.as_str()), second.call_id());
+        assert!(!pair.dev.is_registered());
+        assert!(
+            pair.dev
+                .handle_message(pair.now, second)
+                .unwrap()
+                .is_empty()
+        );
+        pair.register(peer);
+        // A delayed copy does not prolong the bounded transaction lifetime.
+        pair.now += device::INVITE_ACK_TIMEOUT;
+        assert!(matches!(
+            pair.dev.handle_message(pair.now, first).unwrap().as_slice(),
+            [Gb28181DeviceEvent::Send(_)]
+        ));
+        assert!(pair.dev.awaiting_invite_ack());
+    }
+
+    #[test]
+    fn media_target_validation_also_applies_to_mapped_ipv4() {
+        for ip in [
+            "::",
+            "ff02::1",
+            "0.0.0.0",
+            "239.0.0.1",
+            "255.255.255.255",
+            "::ffff:0.0.0.0",
+            "::ffff:239.0.0.1",
+            "::ffff:255.255.255.255",
+        ] {
+            assert!(!is_unicast_media_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["::1", "2001:db8::1", "127.0.0.1", "::ffff:192.0.2.9"] {
+            assert!(is_unicast_media_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn tcp_disconnect_only_retires_the_current_registration_and_dialog() {
+        let now = Instant::now();
+        let (mut srv, mut dev, dev_id, ch_id) = route_pair("TCP");
+        let real_peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let wall = std::time::UNIX_EPOCH;
+        let tcp_peer = "127.0.0.1:6061".parse().unwrap();
+        srv.handle_message(
+            now,
+            wall,
+            real_peer,
+            "TCP",
+            dev.build_register(None, None).unwrap(),
+        )
+        .unwrap();
+        let (old, _) = srv
+            .start_live_invite(
+                now,
+                &dev_id,
+                &ch_id,
+                "127.0.0.1",
+                9000,
+                GbMediaTransport::Udp,
+            )
+            .unwrap();
+        let events = srv
+            .handle_message(
+                now,
+                wall,
+                tcp_peer,
+                "TCP",
+                dev.build_register(None, None).unwrap(),
+            )
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(e, Gb28181ServerEvent::MediaDialogClosed { call_id, .. } if call_id == &old.call_id)));
+        let (current, _) = srv
+            .start_live_invite(
+                now,
+                &dev_id,
+                &ch_id,
+                "127.0.0.1",
+                9000,
+                GbMediaTransport::Udp,
+            )
+            .unwrap();
+        assert!(srv.disconnect_tcp(real_peer).is_empty());
+        assert!(srv.dialog(&current.call_id).is_some());
+        assert_eq!(srv.device(&dev_id).unwrap().contact_addr, tcp_peer);
+        let events = srv.disconnect_tcp(tcp_peer);
+        assert!(events.iter().any(|e| matches!(e, Gb28181ServerEvent::MediaDialogClosed { call_id, .. } if call_id == &current.call_id)));
+        assert!(srv.device(&dev_id).is_none());
+    }
+
     #[test]
     fn register_stops_after_rejected_digest_and_allows_single_stale_retry() {
+        let now = Instant::now();
         let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
         let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
         let ch_id = GbDeviceId::try_new("34020000001320000001").unwrap();
@@ -426,6 +999,7 @@ mod tests {
                 password: "wrong".to_owned(),
                 server_id: srv_id.clone(),
                 server_domain: "3402000000".to_owned(),
+                expected_media_ip: "127.0.0.1".parse().unwrap(),
                 local_host: "127.0.0.1".to_owned(),
                 local_port: 5061,
                 transport: "UDP".to_owned(),
@@ -452,11 +1026,11 @@ mod tests {
         let reg1 = dev.build_register(None, None).unwrap();
         let cid = reg1.call_id().unwrap().to_owned();
         // First 401 sends Digest REGISTER.
-        let evs = dev.handle_message(challenge(&cid, 1, false)).unwrap();
+        let evs = dev.handle_message(now, challenge(&cid, 1, false)).unwrap();
         assert!(matches!(evs.as_slice(), [Gb28181DeviceEvent::Send(_)]));
         // Second non-stale 401 rejects instead of looping forever.
         assert!(matches!(
-            dev.handle_message(challenge(&cid, 2, false)),
+            dev.handle_message(now, challenge(&cid, 2, false)),
             Err(SipProtoError::AuthFailed { .. })
         ));
 
@@ -466,20 +1040,20 @@ mod tests {
         let cid_s = reg_s.call_id().unwrap().to_owned();
         assert!(matches!(
             dev_stale
-                .handle_message(challenge(&cid_s, 1, false))
+                .handle_message(now, challenge(&cid_s, 1, false))
                 .unwrap()
                 .as_slice(),
             [Gb28181DeviceEvent::Send(_)]
         ));
         assert!(matches!(
             dev_stale
-                .handle_message(challenge(&cid_s, 2, true))
+                .handle_message(now, challenge(&cid_s, 2, true))
                 .unwrap()
                 .as_slice(),
             [Gb28181DeviceEvent::Send(_)]
         ));
         assert!(matches!(
-            dev_stale.handle_message(challenge(&cid_s, 3, true)),
+            dev_stale.handle_message(now, challenge(&cid_s, 3, true)),
             Err(SipProtoError::AuthFailed { .. })
         ));
 
@@ -491,7 +1065,7 @@ mod tests {
             .with_header("Call-ID", cid_403)
             .with_header("CSeq", "1 REGISTER");
         assert!(matches!(
-            dev_403.handle_message(forbidden),
+            dev_403.handle_message(now, forbidden),
             Err(SipProtoError::AuthFailed { .. })
         ));
     }
@@ -535,7 +1109,7 @@ mod tests {
                 req_uri,
                 "",
                 user,
-                "secret",
+                Some("secret"),
                 &algo_downgrade
             ),
             Err(SipProtoError::AuthFailed { .. })
@@ -547,7 +1121,15 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(
-            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &algo_omitted),
+            mgr.verify(
+                now,
+                "REGISTER",
+                req_uri,
+                "",
+                user,
+                Some("secret"),
+                &algo_omitted
+            ),
             Err(SipProtoError::AuthFailed { .. })
         ));
 
@@ -570,7 +1152,15 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(
-            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &qop_downgrade),
+            mgr.verify(
+                now,
+                "REGISTER",
+                req_uri,
+                "",
+                user,
+                Some("secret"),
+                &qop_downgrade
+            ),
             Err(SipProtoError::AuthFailed { .. })
         ));
 
@@ -587,7 +1177,15 @@ mod tests {
         .unwrap();
         let wrong_uri = SipAuthHeader::parse(&wrong_uri_hdr).unwrap();
         assert!(matches!(
-            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &wrong_uri),
+            mgr.verify(
+                now,
+                "REGISTER",
+                req_uri,
+                "",
+                user,
+                Some("secret"),
+                &wrong_uri
+            ),
             Err(SipProtoError::AuthFailed { .. })
         ));
 
@@ -597,7 +1195,7 @@ mod tests {
                 .unwrap();
         let valid = SipAuthHeader::parse(&valid_hdr).unwrap();
         assert!(
-            mgr.verify(now, "REGISTER", req_uri, "", user, "secret", &valid)
+            mgr.verify(now, "REGISTER", req_uri, "", user, Some("secret"), &valid)
                 .is_ok()
         );
     }
@@ -614,6 +1212,7 @@ mod tests {
             password: "TOP_SECRET_PASSWORD_XYZ".to_owned(),
             server_id: srv_id,
             server_domain: "3402000000".to_owned(),
+            expected_media_ip: "127.0.0.1".parse().unwrap(),
             local_host: "127.0.0.1".to_owned(),
             local_port: 5061,
             transport: "UDP".to_owned(),
@@ -645,6 +1244,7 @@ mod tests {
 
     #[test]
     fn device_state_machine_matches_register_id_resets_nc_preserves_unregister_and_verifies_bye() {
+        let now = Instant::now();
         let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
         let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
         let ch_id = GbDeviceId::try_new("34020000001320000001").unwrap();
@@ -654,6 +1254,7 @@ mod tests {
             password: "pw".to_owned(),
             server_id: srv_id.clone(),
             server_domain: "3402000000".to_owned(),
+            expected_media_ip: "127.0.0.1".parse().unwrap(),
             local_host: "127.0.0.1".to_owned(),
             local_port: 5061,
             transport: "UDP".to_owned(),
@@ -674,7 +1275,7 @@ mod tests {
                 "WWW-Authenticate",
                 "Digest realm=\"3402000000\", nonce=\"n1\", qop=\"auth\", algorithm=MD5",
             );
-        assert!(dev.handle_message(wrong_call).unwrap().is_empty());
+        assert!(dev.handle_message(now, wrong_call).unwrap().is_empty());
 
         let wrong_cseq = SipMessage::response(401, "Unauthorized")
             .with_header("Call-ID", &call_id)
@@ -683,7 +1284,7 @@ mod tests {
                 "WWW-Authenticate",
                 "Digest realm=\"3402000000\", nonce=\"n1\", qop=\"auth\", algorithm=MD5",
             );
-        assert!(dev.handle_message(wrong_cseq).unwrap().is_empty());
+        assert!(dev.handle_message(now, wrong_cseq).unwrap().is_empty());
 
         // Matching 401 preserves Expires: 0 on unregistration retry.
         let chal1 = SipMessage::response(401, "Unauthorized")
@@ -693,7 +1294,7 @@ mod tests {
                 "WWW-Authenticate",
                 "Digest realm=\"3402000000\", nonce=\"n1\", qop=\"auth\", algorithm=MD5",
             );
-        let evs1 = dev.handle_message(chal1).unwrap();
+        let evs1 = dev.handle_message(now, chal1).unwrap();
         let Gb28181DeviceEvent::Send(reg2) = &evs1[0] else {
             panic!("expected retry REGISTER");
         };
@@ -712,7 +1313,7 @@ mod tests {
                 "WWW-Authenticate",
                 "Digest realm=\"3402000000\", nonce=\"n2\", qop=\"auth\", algorithm=MD5, stale=true",
             );
-        let evs2 = dev.handle_message(chal_stale).unwrap();
+        let evs2 = dev.handle_message(now, chal_stale).unwrap();
         let Gb28181DeviceEvent::Send(reg3) = &evs2[0] else {
             panic!("expected stale retry REGISTER");
         };
@@ -727,7 +1328,7 @@ mod tests {
         let ok_unreg = SipMessage::response(200, "OK")
             .with_header("Call-ID", &call_id)
             .with_header("CSeq", format!("{cseq3} REGISTER"));
-        dev.handle_message(ok_unreg).unwrap();
+        dev.handle_message(now, ok_unreg).unwrap();
         assert!(!dev.is_registered());
 
         // Incoming BYE with mismatched Call-ID returns 481 without stopping active media.
@@ -749,8 +1350,21 @@ mod tests {
         .with_header("To", format!("<sip:{ch_id}@3402000000>"))
         .with_header("Call-ID", "active-call-1")
         .with_header("CSeq", "1 INVITE")
-        .with_body("Application/SDP", sdp.to_wire_string());
-        dev.handle_message(invite).unwrap();
+        .with_body("Application/SDP", sdp.try_to_wire_string().unwrap());
+        let mut wrong_host = invite.clone();
+        wrong_host.body = wrong_host.body.replace("127.0.0.1", "192.0.2.7");
+        let rejected = dev.handle_message(now, wrong_host).unwrap();
+        assert!(
+            matches!(rejected.as_slice(), [Gb28181DeviceEvent::Send(msg)]
+            if matches!(msg.start_line, SipStartLine::Response { status_code: 488, .. }))
+        );
+        dev.handle_message(now, invite).unwrap();
+        let stale_ack = SipMessage::request(
+            SipMethod::Ack,
+            SipUri::parse("sip:34020000001320000001@127.0.0.1:5061").unwrap(),
+        )
+        .with_header("Call-ID", "previous-call");
+        assert!(dev.handle_message(now, stale_ack).unwrap().is_empty());
 
         let bad_bye = SipMessage::request(
             SipMethod::Bye,
@@ -761,7 +1375,7 @@ mod tests {
         .with_header("To", format!("<sip:{ch_id}@3402000000>;tag=dev-tag-1"))
         .with_header("Call-ID", "wrong-call-999")
         .with_header("CSeq", "2 BYE");
-        let bye_evs = dev.handle_message(bad_bye).unwrap();
+        let bye_evs = dev.handle_message(now, bad_bye).unwrap();
         assert!(
             !bye_evs
                 .iter()
@@ -782,9 +1396,138 @@ mod tests {
         .with_header("To", format!("<sip:{ch_id}@3402000000>;tag=dev-tag-1"))
         .with_header("Call-ID", "active-call-1")
         .with_header("CSeq", "3 BYE");
-        let ok_bye_evs = dev.handle_message(good_bye).unwrap();
+        let ok_bye_evs = dev.handle_message(now, good_bye).unwrap();
         assert!(ok_bye_evs.iter().any(
             |e| matches!(e, Gb28181DeviceEvent::StopMedia { call_id } if call_id == "active-call-1")
         ));
+    }
+
+    #[test]
+    fn gb35114_only_mode_requires_challenge_and_blocks_digest_bypass() {
+        use sip_formats::{SipStartLine, SipUri};
+        let now = Instant::now();
+        let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
+        let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
+        let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let mut cfg =
+            Gb28181ServerEngineConfig::new(srv_id.clone(), "3402000000", "127.0.0.1", 5060);
+        cfg.shared_password = None;
+        cfg.gb35114_verifier = Some(Arc::new(TestGb35114Verifier));
+        let mut srv = Gb28181ServerEngine::new(cfg);
+
+        let reg_uri = SipUri::parse(&format!("sip:{srv_id}@3402000000")).unwrap();
+        let base_reg = || {
+            SipMessage::request(SipMethod::Register, reg_uri.clone())
+                .with_header("Via", "SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-gb1")
+                .with_header("From", format!("<sip:{dev_id}@3402000000>;tag=t1"))
+                .with_header("To", format!("<sip:{dev_id}@3402000000>"))
+                .with_header("Call-ID", "gb35114-reg-1")
+                .with_header("CSeq", "1 REGISTER")
+        };
+
+        // 1. Unauthenticated REGISTER must receive 401 with Capability challenge and never register.
+        let evs = srv
+            .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", base_reg())
+            .unwrap();
+        assert!(srv.device(&dev_id).is_none());
+        let challenge_hdr = match &evs[0] {
+            Gb28181ServerEvent::Send(out) => {
+                assert!(matches!(
+                    out.message.start_line,
+                    SipStartLine::Response {
+                        status_code: 401,
+                        ..
+                    }
+                ));
+                out.message.header("WWW-Authenticate").unwrap().to_owned()
+            }
+            other => panic!("expected 401 challenge, got {other:?}"),
+        };
+        assert!(challenge_hdr.starts_with("Capability "));
+        let nonce = SipAuthHeader::parse(&challenge_hdr).unwrap().nonce.unwrap();
+
+        // 2. Forged Digest with empty password must be rejected (401).
+        let fake_digest = format!(
+            "Digest username=\"{dev_id}\", realm=\"3402000000\", nonce=\"{nonce}\", uri=\"{reg_uri}\", response=\"0000\", algorithm=MD5, qop=auth, nc=00000001, cnonce=\"abc\""
+        );
+        let evs_digest = srv
+            .handle_message(
+                now,
+                std::time::UNIX_EPOCH,
+                peer,
+                "UDP",
+                base_reg().with_header("Authorization", fake_digest),
+            )
+            .unwrap();
+        assert!(srv.device(&dev_id).is_none());
+        assert!(matches!(
+            &evs_digest[0],
+            Gb28181ServerEvent::Send(out)
+                if matches!(out.message.start_line, SipStartLine::Response { status_code: 401, .. })
+        ));
+
+        // 3. Invalid GB 35114 signature must return 403 and keep device unregistered.
+        let bad_sig = format!("Capability algorithm=SM2, nonce=\"{nonce}\", signature=\"bad\"");
+        let evs_bad = srv
+            .handle_message(
+                now,
+                std::time::UNIX_EPOCH,
+                peer,
+                "UDP",
+                base_reg().with_header("Authorization", bad_sig),
+            )
+            .unwrap();
+        assert!(srv.device(&dev_id).is_none());
+        assert!(matches!(
+            &evs_bad[0],
+            Gb28181ServerEvent::Send(out)
+                if matches!(out.message.start_line, SipStartLine::Response { status_code: 403, .. })
+        ));
+
+        // 4. Valid GB 35114 signature registers device with authenticated=true and real Date header.
+        let evs_ch2 = srv
+            .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", base_reg())
+            .unwrap();
+        let ch2 = match &evs_ch2[0] {
+            Gb28181ServerEvent::Send(out) => {
+                out.message.header("WWW-Authenticate").unwrap().to_owned()
+            }
+            other => panic!("expected 401 challenge, got {other:?}"),
+        };
+        let nonce2 = SipAuthHeader::parse(&ch2).unwrap().nonce.unwrap();
+        let good_sig =
+            format!("Capability algorithm=SM2, nonce=\"{nonce2}\", signature=\"valid-sm2-sig\"");
+        let evs_ok = srv
+            .handle_message(
+                now,
+                std::time::UNIX_EPOCH,
+                peer,
+                "UDP",
+                base_reg().with_header("Authorization", good_sig),
+            )
+            .unwrap();
+        let dev = srv.device(&dev_id).expect("device should be registered");
+        assert!(dev.authenticated);
+        let date_hdr = match &evs_ok[0] {
+            Gb28181ServerEvent::Send(out) => {
+                assert!(matches!(
+                    out.message.start_line,
+                    SipStartLine::Response {
+                        status_code: 200,
+                        ..
+                    }
+                ));
+                out.message.header("Date").unwrap().to_owned()
+            }
+            other => panic!("expected 200 OK, got {other:?}"),
+        };
+        assert_eq!(date_hdr, "1970-01-01T00:00:00.000");
+        assert_eq!(date_hdr.len(), 23);
+        assert_eq!(
+            crate::server::format_gb_date_at(
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(951_782_400_123)
+            ),
+            "2000-02-29T00:00:00.123"
+        );
     }
 }

@@ -68,9 +68,11 @@ fn hex_nibble(b: u8) -> Scte35Result<u8> {
     reserved,
     doc = "Reserved bits padded with ones before pts_time or end of splice_time."
 )]
+#[wire_transient(
+    time_specified_flag,
+    doc = "Flag indicating whether the 33-bit pts_time field follows."
+)]
 pub struct SpliceTime {
-    /// Flag indicating whether the 33-bit pts_time field follows.
-    pub time_specified_flag: bool,
     /// Optional 33-bit splice presentation timestamp on a 90 kHz clock.
     #[wire(unit = "90kHz")]
     pub pts_time: Option<u64>,
@@ -87,33 +89,26 @@ impl SpliceTime {
             });
         }
         if (peek[0] & 0x80) != 0 {
-            let (time_specified_flag, pts_time) =
-                c.msb_fields::<5, _, _, Scte35Error, _>(f.bits, |b| {
-                    let flag = b.bit(f.time_specified_flag)?;
-                    let _ = b.u8_bits(f.reserved, 6)?;
-                    let pts = b.bits(f.pts_time, 33)?;
-                    Ok((flag, Some(pts)))
-                })?;
-            Ok(Self {
-                time_specified_flag,
-                pts_time,
-            })
-        } else {
-            let time_specified_flag = c.msb_fields::<1, _, _, Scte35Error, _>(f.bits, |b| {
-                let flag = b.bit(f.time_specified_flag)?;
-                let _ = b.u8_bits(f.reserved, 7)?;
-                Ok(flag)
+            let pts_time = c.msb_fields::<5, _, _, Scte35Error, _>(f.bits, |b| {
+                b.bit(f.time_specified_flag)?;
+                b.u8_bits(f.reserved, 6)?;
+                Ok(b.bits(f.pts_time, 33)?)
             })?;
             Ok(Self {
-                time_specified_flag,
-                pts_time: None,
+                pts_time: Some(pts_time),
             })
+        } else {
+            c.msb_fields::<1, _, _, Scte35Error, _>(f.bits, |b| {
+                b.bit(f.time_specified_flag)?;
+                b.u8_bits(f.reserved, 7)?;
+                Ok(())
+            })?;
+            Ok(Self { pts_time: None })
         }
     }
 
     fn encode_to(&self, w: &mut ByteWriter<'_>) -> Scte35Result<()> {
-        if self.time_specified_flag {
-            let pts = self.pts_time.unwrap_or(0);
+        if let Some(pts) = self.pts_time {
             if pts >= (1u64 << 33) {
                 return Err(Scte35Error::InvalidField {
                     field: "pts_time",
@@ -201,6 +196,10 @@ pub struct SpliceInsertComponent {
     component_count,
     doc = "Number of component splice entries present when program_splice_flag is false."
 )]
+#[wire_transient(
+    duration_flag,
+    doc = "Indicates whether a break_duration structure follows."
+)]
 pub struct SpliceInsert {
     /// Unique identifier for the splice event.
     #[wire(hex)]
@@ -211,8 +210,6 @@ pub struct SpliceInsert {
     pub out_of_network_indicator: bool,
     /// Indicates that the splice applies to all program components together.
     pub program_splice_flag: bool,
-    /// Indicates whether a break_duration structure follows.
-    pub duration_flag: bool,
     /// Indicates that the splice executes at the earliest possible opportunity without a splice_time.
     pub splice_immediate_flag: bool,
     /// Optional program-level splice time when program_splice_flag is true and splice_immediate_flag is false.
@@ -246,7 +243,6 @@ impl SpliceInsert {
                 splice_event_cancel_indicator,
                 out_of_network_indicator: false,
                 program_splice_flag: false,
-                duration_flag: false,
                 splice_immediate_flag: false,
                 splice_time: None,
                 components: Vec::new(),
@@ -311,7 +307,6 @@ impl SpliceInsert {
             splice_event_cancel_indicator,
             out_of_network_indicator,
             program_splice_flag,
-            duration_flag,
             splice_immediate_flag,
             splice_time,
             components,
@@ -336,15 +331,12 @@ impl SpliceInsert {
         }
         let flags = (u8::from(self.out_of_network_indicator) << 7)
             | (u8::from(self.program_splice_flag) << 6)
-            | (u8::from(self.duration_flag) << 5)
+            | (u8::from(self.break_duration.is_some()) << 5)
             | (u8::from(self.splice_immediate_flag) << 4)
             | 0x0F;
         w.write_u8(flags);
         if self.program_splice_flag && !self.splice_immediate_flag {
-            let st = self.splice_time.unwrap_or(SpliceTime {
-                time_specified_flag: false,
-                pts_time: None,
-            });
+            let st = self.splice_time.unwrap_or(SpliceTime { pts_time: None });
             st.encode_to(w)?;
         }
         if !self.program_splice_flag {
@@ -357,19 +349,12 @@ impl SpliceInsert {
             for comp in &self.components {
                 w.write_u8(comp.component_tag);
                 if !self.splice_immediate_flag {
-                    let st = comp.splice_time.unwrap_or(SpliceTime {
-                        time_specified_flag: false,
-                        pts_time: None,
-                    });
+                    let st = comp.splice_time.unwrap_or(SpliceTime { pts_time: None });
                     st.encode_to(w)?;
                 }
             }
         }
-        if self.duration_flag {
-            let bd = self.break_duration.ok_or(Scte35Error::InvalidField {
-                field: "break_duration",
-                reason: "duration_flag requires break_duration",
-            })?;
+        if let Some(bd) = self.break_duration {
             bd.encode_to(w)?;
         }
         w.write_u16_be(self.unique_program_id);
@@ -1305,10 +1290,8 @@ mod tests {
                 splice_event_cancel_indicator: false,
                 out_of_network_indicator: true,
                 program_splice_flag: true,
-                duration_flag: true,
                 splice_immediate_flag: false,
                 splice_time: Some(SpliceTime {
-                    time_specified_flag: true,
                     pts_time: Some(0x1_0000_1234),
                 }),
                 components: Vec::new(),
@@ -1347,6 +1330,12 @@ mod tests {
                 .is_some()
         );
 
+        assert!(
+            rep.tree
+                .find_by_path("command.splice_insert.flags_byte.duration_flag")
+                .is_some()
+        );
+
         // Corrupt CRC must fail cleanly.
         let mut bad = raw.to_vec();
         *bad.last_mut().unwrap() ^= 0xFF;
@@ -1362,7 +1351,6 @@ mod tests {
         let section = SpliceInfoSection::new(
             0,
             SpliceCommand::TimeSignal(SpliceTime {
-                time_specified_flag: true,
                 pts_time: Some(450_000),
             }),
         )
@@ -1413,23 +1401,18 @@ mod tests {
                 splice_event_cancel_indicator: false,
                 out_of_network_indicator: false,
                 program_splice_flag: false,
-                duration_flag: false,
                 splice_immediate_flag: false,
                 splice_time: None,
                 components: vec![
                     SpliceInsertComponent {
                         component_tag: 1,
                         splice_time: Some(SpliceTime {
-                            time_specified_flag: true,
                             pts_time: Some(90_000),
                         }),
                     },
                     SpliceInsertComponent {
                         component_tag: 2,
-                        splice_time: Some(SpliceTime {
-                            time_specified_flag: false,
-                            pts_time: None,
-                        }),
+                        splice_time: Some(SpliceTime { pts_time: None }),
                     },
                 ],
                 break_duration: None,
@@ -1470,7 +1453,6 @@ mod tests {
         let ts_sec = SpliceInfoSection::new(
             0,
             SpliceCommand::TimeSignal(SpliceTime {
-                time_specified_flag: true,
                 pts_time: Some(180_000),
             }),
         );

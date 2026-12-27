@@ -233,7 +233,10 @@ async fn udp_ts_client_pulls_raw_ts_and_rtp_mp2t_and_handles_loss_policy() {
     .await;
     drop(sink);
     sender.await.unwrap();
-    let _ = err_or_ok;
+    assert!(matches!(
+        err_or_ok,
+        Err(mpegts_client::MpegTsClientError::ReadIdleTimeout(_))
+    ));
     let frames: Vec<_> = rx.collect().await;
     assert!(
         frames
@@ -266,7 +269,7 @@ async fn udp_ts_client_pulls_raw_ts_and_rtp_mp2t_and_handles_loss_policy() {
     });
     let tap = MemoryTap::default();
     let (mut sink, rx) = frame_channel(64);
-    let _ = UdpTsClient::new(UdpTsClientConfig {
+    let result = UdpTsClient::new(UdpTsClientConfig {
         session: SessionOptions::default(),
         mode: UdpTsMode::RtpMp2t,
         read_idle_timeout: Duration::from_millis(250),
@@ -281,6 +284,10 @@ async fn udp_ts_client_pulls_raw_ts_and_rtp_mp2t_and_handles_loss_policy() {
     .await;
     drop(sink);
     rtp_sender.await.unwrap();
+    assert!(matches!(
+        result,
+        Err(mpegts_client::MpegTsClientError::ReadIdleTimeout(_))
+    ));
     let frames: Vec<_> = rx.collect().await;
     assert!(
         frames
@@ -489,4 +496,118 @@ async fn http_ts_invalid_config_rejects_before_sending_request() {
         "invalid HttpTsClient config must reject before opening any HTTP connection"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn queued_loss_discards_only_the_unbounded_tail_then_recovers_at_a_pes_start() {
+    use client_utils::{sink::DeliveryDriver, tap::TapSequencer};
+    use mpegts_client::{DatagramTsDelivery, MpegTsClientError};
+    use mpegts_formats::TsPacket;
+
+    let mut stream = mux_stream();
+    let last = stream
+        .windows(4)
+        .rposition(|w| w == [0, 0, 1, 0xe0])
+        .unwrap();
+    stream[last + 4..last + 6].fill(0);
+    let start = last / TS_PACKET_LEN * TS_PACKET_LEN;
+    let resume = Bytes::copy_from_slice(&stream[start..]);
+    let mut continuation = TsPacket::decode_exact(resume.slice(..TS_PACKET_LEN)).unwrap();
+    continuation.payload_unit_start_indicator = false;
+    // Model a continuation preceding the next complete PES without relying
+    // on a second continuity-counter jump to tell the demuxer about the loss.
+    continuation.continuity_counter = stream[..start]
+        .rchunks_exact(TS_PACKET_LEN)
+        .map(|raw| TsPacket::decode_exact(Bytes::copy_from_slice(raw)).unwrap())
+        .find(|p| p.pid == continuation.pid && !p.payload.is_empty())
+        .unwrap()
+        .continuity_counter;
+    let mut tail = BytesMut::new();
+    continuation
+        .encode(&mut wire_codec::ByteWriter::new(&mut tail))
+        .unwrap();
+    for recover in [false, true] {
+        let mut input = DatagramTsDelivery::new(Default::default());
+        let (sink, rx) = frame_channel(32);
+        let mut driver =
+            DeliveryDriver::new(sink, SessionOptions::ordered().delivery, false).unwrap();
+        let mut seq = TapSequencer::new();
+        let mut tap = MemoryTap::new();
+        // One transport poll can release the whole prefix, skip and suffix
+        // before the demuxer is allowed to decode any of them.
+        input.push(Bytes::copy_from_slice(&stream));
+        input.notify_discontinuity();
+        input.push(Bytes::copy_from_slice(&tail));
+        if recover {
+            input.push(resume.clone());
+        }
+        let result = input.finish(&mut driver, &mut seq, &mut tap, true).await;
+        if recover {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(MpegTsClientError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+            );
+        }
+        driver.drain(false).await.unwrap();
+        drop(driver);
+        let frames: Vec<_> = rx.collect().await;
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|entry| matches!(entry.frame, MediaFrame::Video { .. }))
+                .count(),
+            if recover { 3 } else { 2 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn datagram_shutdown_flushes_only_a_clean_lengthless_pes_and_preserves_order() {
+    use client_utils::{sink::DeliveryDriver, tap::TapSequencer};
+    use mpegts_client::DatagramTsDelivery;
+
+    let mut stream = mux_stream();
+    // Independent fixture boundary: the final video PES has no declared end.
+    let last = stream
+        .windows(4)
+        .rposition(|w| w == [0, 0, 1, 0xe0])
+        .unwrap();
+    stream[last + 4..last + 6].fill(0);
+    for eof in [false, true] {
+        let mut input = DatagramTsDelivery::new(Default::default());
+        let mut seq = TapSequencer::new();
+        let mut tap = MemoryTap::new();
+        let (sink, rx) = frame_channel(32);
+        let mut driver =
+            DeliveryDriver::new(sink, SessionOptions::ordered().delivery, false).unwrap();
+        let mut packets = stream.chunks(TS_PACKET_LEN);
+        input.push(Bytes::copy_from_slice(packets.next().unwrap()));
+        input.pump(&mut driver, &mut seq, &mut tap).await.unwrap();
+        for remaining in packets {
+            input.push(Bytes::copy_from_slice(remaining));
+        }
+        input
+            .finish(&mut driver, &mut seq, &mut tap, eof)
+            .await
+            .unwrap();
+        driver.drain(false).await.unwrap();
+        let delivered = driver.delivered();
+        drop(driver);
+        let frames: Vec<_> = rx.collect().await;
+        assert_eq!(frames.len() as u64, delivered);
+        assert!(
+            frames
+                .windows(2)
+                .all(|pair| pair[0].frame_seq < pair[1].frame_seq)
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| matches!(frame.frame, MediaFrame::Video { .. }))
+                .count(),
+            if eof { 3 } else { 2 }
+        );
+        assert_eq!(input.demux().frames_emitted(), delivered);
+    }
 }

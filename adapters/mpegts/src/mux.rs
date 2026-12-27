@@ -890,7 +890,6 @@ fn emit_pes(
         let af = if pusi && (random_access || pcr.is_some()) {
             Some(AdaptationField {
                 random_access_indicator: random_access,
-                pcr_flag: pcr.is_some(),
                 pcr,
                 ..AdaptationField::default()
             })

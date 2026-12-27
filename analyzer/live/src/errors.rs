@@ -39,6 +39,12 @@ pub enum CaptureIssue {
     Authentication,
     #[error("TLS setup failed")]
     Tls,
+    #[error("QUIC DATAGRAM not negotiated")]
+    MoqDatagramRequired,
+    #[error("QUIC RESET_STREAM_AT not negotiated")]
+    MoqResetStreamAtRequired,
+    #[error("Required HTTP/3 setting for WebTransport not enabled")]
+    MoqWebTransportSettingRequired,
     #[error("Could not resolve stream host")]
     Resolve,
     #[error("Stream capture failed")]
@@ -243,7 +249,7 @@ impl CaptureFailure {
         match reason.code() {
             "mp4.missing_moov" => Issue::MissingInit,
             "mp4.missing_moof" => Issue::MissingFragment,
-            "http.status" => reason
+            "http.status" | "moq.connect_rejected" => reason
                 .fields()
                 .iter()
                 .find_map(|field| match *field {
@@ -271,6 +277,9 @@ impl CaptureFailure {
             | "moq.tls"
             | "moq.quic_config"
             | "webrtc.dtls" => Issue::Tls,
+            "moq.quic_datagram_required" => Issue::MoqDatagramRequired,
+            "moq.reset_stream_at_required" => Issue::MoqResetStreamAtRequired,
+            "moq.webtransport_setting_required" => Issue::MoqWebTransportSettingRequired,
             "moq.transport" | "moq.peer_transport" => reason
                 .fields()
                 .iter()

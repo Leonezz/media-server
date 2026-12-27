@@ -263,12 +263,26 @@ mod tests {
         let peer = listener.local_addr().unwrap();
         let tls = ClientTlsConfig::default();
         let mut tap = MemoryTap::new();
-        let client = Dialer::new(Duration::from_millis(100), Some(&tls));
-        let (result, socket) = tokio::join!(
-            client.connect("127.0.0.1", peer.port(), &mut tap),
-            listener.accept()
-        );
-        let (_, local) = socket.unwrap();
+        // Wait for actual TLS traffic before advancing the clock. A short
+        // wall-clock timeout could expire before connect on a busy runner,
+        // leaving join! blocked on an accept that will never complete.
+        let budget = Duration::from_secs(30);
+        let client = Dialer::new(budget, Some(&tls));
+        let (result, local) = {
+            let mut dial = std::pin::pin!(client.connect("127.0.0.1", peer.port(), &mut tap));
+            let (_socket, local) = tokio::select! {
+                _ = &mut dial => panic!("dial completed before TLS handshake"),
+                accepted = async {
+                    let (mut socket, local) = listener.accept().await.unwrap();
+                    let mut first_byte = [0];
+                    tokio::io::AsyncReadExt::read_exact(&mut socket, &mut first_byte).await.unwrap();
+                    (socket, local)
+                } => accepted,
+            };
+            tokio::time::pause();
+            tokio::time::advance(budget).await;
+            (dial.await, local)
+        };
         assert!(matches!(
             result,
             Err(NetworkError::DialTimeout(DialStage::Tls))

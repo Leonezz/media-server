@@ -18,7 +18,7 @@ use rtp_formats::{
     payload_types::RtpVideoCodec,
 };
 use rtp_session::{fec::FecReceiver, mux::RtpMuxedEngine};
-use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
+use yams_diagnostics::{Diagnostic, FailureCount};
 
 use crate::negotiate::{NegotiatedSession, NegotiatedTrack, SessionRole};
 
@@ -173,21 +173,23 @@ impl InboundVideoLayer {
             .observe_and_poll(now, &mut self.pkt_sequencer)
     }
 
-    pub(super) fn enqueue(&mut self, now: Instant, pkt: RtpTrivialPacket) -> Vec<RtpTrivialPacket> {
+    pub(super) fn enqueue(
+        &mut self,
+        now: Instant,
+        pkt: RtpTrivialPacket,
+        diagnostics: &mut super::PeerDiagnostics,
+    ) -> Vec<RtpTrivialPacket> {
         let sequence = pkt.header.sequence_number;
         if let Err(error) = self.pkt_sequencer.enqueue(pkt)
             && let Some(count) = self.reorder_failures.record()
         {
-            log_failure!(
-                WARN,
-                "whip.reorder",
-                &error,
-                error.diagnostic_or("rtp.reorder"),
-                "WHIP reorder buffer rejected a video packet",
-                local_ssrc = self.local_rx_ssrc,
-                sequence = sequence,
-                count = count
-            );
+            diagnostics.push(super::PeerDiagnostic::Reorder {
+                report: yams_diagnostics::DiagnosticReport::capture(&error)
+                    .with_fallback(error.diagnostic_or("rtp.reorder")),
+                local_ssrc: self.local_rx_ssrc,
+                sequence,
+                count,
+            });
         }
         let mut out = self.pkt_sequencer.try_dump();
         out.extend(self.poll_gap(now));

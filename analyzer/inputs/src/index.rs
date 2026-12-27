@@ -232,8 +232,8 @@ impl crate::SessionQueries for SessionIndex {
                 )
         )
     }
-    fn is_text_event(&self, event: &crate::SignalingEvent) -> bool {
-        event.protocol == "MSF"
+    fn related_packet(&self, record: crate::TransportId) -> Option<crate::PacketId> {
+        self.container_configs.loc_packets.get(&record).copied()
     }
     fn backlink_width(&self) -> Option<usize> {
         (self.format == crate::formats::FLV).then_some(flv_formats::file::PreviousTagSize::LEN)

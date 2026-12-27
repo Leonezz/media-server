@@ -18,14 +18,14 @@ use analyzer_core::{
     InputFormat,
 };
 pub use analyzer_core::{CaptureLimits, CaptureUsage, LiveProtocol};
-use analyzer_inputs::VideoInput;
+use analyzer_inputs::{VideoInput, ingest::moq::MoqSignaling};
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{native::NativeHttp1Backend, redact_url_for_debug},
     sink::{ClientControl, SequencedMediaFrame, SessionOptions},
     tap::{
-        HttpBodyKind, ManifestKind, TapBoxPosition, TapEvent, TapHandshakeEvent, TapQosEvent,
-        TapSignalingEvent, TapTransportKind, TapUnitId, WireTap,
+        HttpBodyKind, ManifestKind, TapBoxPosition, TapDir, TapEvent, TapHandshakeEvent,
+        TapQosEvent, TapSignalingEvent, TapTransportKind, TapUnitId, WireTap,
     },
 };
 use dash_client::client::{DashClient, DashClientConfig};
@@ -186,6 +186,7 @@ pub struct CaptureOptions {
 
 enum Input {
     Tap(Instant, TapEvent),
+    Moq(Instant, TapDir, MoqSignaling),
     HttpBody(Instant, HttpBodyKind, Bytes),
     HttpMedia(Range<usize>),
     HttpBox(Instant, TapUnitId, [u8; 4], usize, Option<TapBoxPosition>),
@@ -200,7 +201,7 @@ impl Input {
     fn category(&self) -> CaptureInput {
         match self {
             Self::Tap(_, TapEvent::TransportUnit { .. }) => CaptureInput::Transport,
-            Self::Tap(_, TapEvent::Signaling(_)) => CaptureInput::Signaling,
+            Self::Tap(_, TapEvent::Signaling(_)) | Self::Moq(..) => CaptureInput::Signaling,
             Self::Tap(_, TapEvent::Handshake(_)) => CaptureInput::Handshake,
             Self::Tap(_, TapEvent::Qos(_)) => CaptureInput::Qos,
             Self::HttpBody(_, kind, _) => match kind {
@@ -224,6 +225,9 @@ impl Input {
     fn apply(self, accumulator: &mut LiveSessionAccumulator, recorded_at: Option<Instant>) {
         match self {
             Self::Tap(now, event) => accumulator.push_tap_event(recorded_at.unwrap_or(now), event),
+            Self::Moq(now, direction, transcript) => {
+                accumulator.push_moq_signaling(recorded_at.unwrap_or(now), direction, transcript)
+            }
             Self::HttpBody(now, kind, raw) => {
                 accumulator.push_http_body(now, kind, raw);
             }
@@ -256,13 +260,19 @@ impl Input {
     fn cost(&self) -> (usize, usize) {
         match self {
             Self::HttpBody(_, _, raw) | Self::Manifest(_, _, raw) => (raw.len(), 1),
+            Self::Moq(_, _, transcript) => (transcript.retained_bytes(), 1),
             Self::HttpMedia(_) | Self::HttpBox(..) | Self::HttpTsPacket(..) => (0, 1),
             Self::Frame(item) => VideoInput::from_frame(&item.frame)
                 .map_or_else(|| (item.frame.payload_bytes_len(), 1), VideoInput::cost),
             Self::Tap(_, TapEvent::TransportUnit { payload, kind, .. }) => {
                 let extra = match kind {
                     TapTransportKind::RtmpChunk { raw_header, .. } => raw_header.len(),
-                    TapTransportKind::MoqObject { loc_header, .. } => loc_header.len(),
+                    TapTransportKind::MoqObject { loc_header, .. } => {
+                        return (
+                            payload.len().saturating_add(loc_header.len()),
+                            1 + usize::from(!loc_header.is_empty()),
+                        );
+                    }
                     TapTransportKind::FlvTag { .. } => flv_formats::file::PreviousTagSize::LEN,
                     TapTransportKind::IsobmffBox { .. } => 0,
                     _ => 0,
@@ -274,6 +284,7 @@ impl Input {
             }
             Self::Tap(_, TapEvent::Signaling(sig)) => (
                 match sig {
+                    TapSignalingEvent::SipControl { .. } => 0,
                     TapSignalingEvent::HttpRawHead { raw_head, .. } => raw_head.len(),
                     TapSignalingEvent::RtspControl { raw_bytes, .. }
                     | TapSignalingEvent::MoqtControl { raw_bytes, .. } => raw_bytes.len(),
@@ -509,7 +520,23 @@ impl WireTap for CaptureWriter {
         {
             return;
         }
-        self.0.try_push(Input::Tap(now, event));
+        // The raw tap can hold a complete authorization token or signed URI.
+        // Never put those bytes or the catalog's private namespace in the inbox.
+        let input = match event {
+            TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                direction,
+                stream_id,
+                raw_bytes,
+                ..
+            }) => Input::Moq(now, direction, MoqSignaling::capture(stream_id, raw_bytes)),
+            TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                direction,
+                raw_json,
+                ..
+            }) => Input::Moq(now, direction, MoqSignaling::catalog(raw_json)),
+            event => Input::Tap(now, event),
+        };
+        self.0.try_push(input);
     }
 }
 
@@ -1082,6 +1109,72 @@ mod tests {
     }
 
     #[test]
+    fn moq_handshake_failures_keep_typed_causes_and_only_display_safe_hints() {
+        use moq_client::errors::MoqClientError;
+        use moq_proto::errors::{MoqProtoError, QuicExtension};
+
+        let classify = |cause: MoqProtoError| {
+            let failure = capture_result(
+                Err::<(), _>(MoqClientError::from(cause)),
+                CaptureFailure::Moq,
+                false,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                find_source::<MoqClientError>(&failure),
+                Some(MoqClientError::Proto(_))
+            ));
+            let issue = failure.issue();
+            let session = LiveCaptureError::Session(Arc::new(failure));
+            assert_eq!(session.to_string(), issue.to_string());
+            assert!(!session.public_message().contains("PRIVATE_PEER"));
+            issue
+        };
+
+        for (extension, issue) in [
+            (QuicExtension::Datagram, CaptureIssue::MoqDatagramRequired),
+            (
+                QuicExtension::ResetStreamAt,
+                CaptureIssue::MoqResetStreamAtRequired,
+            ),
+        ] {
+            assert_eq!(
+                classify(MoqProtoError::MissingQuicExtension(extension)),
+                issue
+            );
+        }
+        // The HTTP/3 decoder attaches a reviewed reason to Decode. Nothing
+        // from the underlying error text may be used to classify a failure.
+        for advertised in [false, true] {
+            let context = frame!("moq.webtransport").with_reason(reason!(
+                "moq.webtransport_setting_required",
+                setting = 0x33_u64,
+                advertised
+            ));
+            let error = ContextError::with_frame(std::io::Error::other("PRIVATE_PEER"), context)
+                .into_variant(MoqProtoError::Decode);
+            assert_eq!(
+                classify(error),
+                CaptureIssue::MoqWebTransportSettingRequired
+            );
+        }
+        for status in [307, 403, 503] {
+            assert_eq!(
+                classify(MoqProtoError::ConnectRejected(status)),
+                CaptureIssue::HttpStatus(status)
+            );
+        }
+        assert_eq!(
+            classify(MoqProtoError::ConnectRejected(600)),
+            CaptureIssue::Other
+        );
+        assert_eq!(
+            classify(MoqProtoError::Protocol("PRIVATE_PEER QUIC DATAGRAM")),
+            CaptureIssue::Other
+        );
+    }
+
+    #[test]
     fn a_limit_reports_an_independent_cleanup_failure_but_not_its_own_closed_sink() {
         use httpflv_client::errors::HttpFlvClientError;
         let logs = yams_diagnostics::testing::LogBuffer::default();
@@ -1350,6 +1443,93 @@ mod tests {
     }
 
     #[test]
+    fn moqt_inbox_only_accepts_masked_control_and_budgeted_loc_records() {
+        let raw = Bytes::from_static(b"\xaf\x00\x0a\x01\x08/PRIVATE");
+        let catalog = Bytes::from_static(br#"{"version":"draft-02","tracks":[]}"#);
+        let limits = CaptureLimits {
+            max_bytes: raw.len() + catalog.len() + 5,
+            max_records: 3,
+        };
+        let feed = Arc::new(Feed::new(InputFormat::UNKNOWN, limits, 0));
+        let mut writer = CaptureWriter(feed.clone());
+        let now = Instant::now();
+        writer.on_event(
+            now,
+            TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                stream_id: 2,
+                direction: TapDir::Tx,
+                msg_kind: "PRIVATE",
+                raw_bytes: raw,
+            }),
+        );
+        writer.on_event(
+            now,
+            TapEvent::Signaling(TapSignalingEvent::MsfCatalog {
+                direction: TapDir::Rx,
+                namespace: "PRIVATE".into(),
+                raw_json: catalog.clone(),
+            }),
+        );
+        writer.on_event(
+            now,
+            TapEvent::TransportUnit {
+                id: TapUnitId(10),
+                direction: TapDir::Rx,
+                kind: TapTransportKind::MoqObject {
+                    request_id: 8,
+                    delivery: client_utils::tap::TapMoqDelivery::Subgroup {
+                        track_alias: 3,
+                        subgroup_id: 0,
+                    },
+                    group_id: 0,
+                    object_id: 1,
+                    status: 0,
+                    loc_header: Bytes::from_static(&[16, 1]),
+                },
+                payload: Bytes::from_static(&[0, 1, 2]),
+            },
+        );
+        let mut inbox = feed.inbox.lock().unwrap();
+        let [
+            Input::Moq(_, TapDir::Tx, control),
+            Input::Moq(_, TapDir::Rx, snapshot),
+        ] = inbox.pending.as_slice()
+        else {
+            panic!("expected only safe signaling records");
+        };
+        assert_eq!(
+            control.retained_bytes(),
+            b"\xaf\x00\x0a\x01\x08/xxxxxxx".len()
+        );
+        assert_eq!(snapshot.retained_bytes(), catalog.len());
+        let rejection = inbox.first_rejected.as_ref().unwrap();
+        assert_eq!(rejection.exceeded, CaptureLimit::Records);
+        assert_eq!(rejection.records, Some(2));
+        assert_eq!(rejection.bytes, 5);
+        assert_eq!(inbox.packets, 0);
+        let pending = std::mem::take(&mut inbox.pending);
+        drop(inbox);
+        let mut acc = LiveSessionAccumulator::new("capture", InputFormat::UNKNOWN);
+        for input in pending {
+            input.apply(&mut acc, None);
+        }
+        let session = acc.snapshot().unwrap();
+        assert_eq!(session.signaling.len(), 2);
+        assert_eq!(
+            session.signaling[0].redacted_frame().unwrap().as_ref(),
+            b"\xaf\x00\x0a\x01\x08/xxxxxxx"
+        );
+        assert_eq!(
+            session.signaling[1]
+                .redacted_transcript()
+                .unwrap()
+                .as_bytes(),
+            catalog.as_ref()
+        );
+        assert!(!format!("{:?}", session.signaling).contains("PRIVATE"));
+    }
+
+    #[test]
     fn strip_transport_discards_tls_and_http_before_the_inbox() {
         let limits = CaptureLimits {
             max_bytes: 13,
@@ -1566,22 +1746,22 @@ mod tests {
                 analyzer_inputs::formats::RTSP,
             ),
             (
-                "moq://127.0.0.1:4443/live/demo",
+                "moq://127.0.0.1:4443/moq/live/demo",
                 analyzer_inputs::protocols::MOQ,
                 InputFormat::UNKNOWN,
             ),
             (
-                "moqt://127.0.0.1:4443/live/demo",
+                "moqt://127.0.0.1:4443/moq/live/demo",
                 analyzer_inputs::protocols::MOQ,
                 InputFormat::UNKNOWN,
             ),
             (
-                "quic://127.0.0.1:4443/live/demo",
+                "quic://127.0.0.1:4443/moq/live/demo",
                 analyzer_inputs::protocols::MOQ,
                 InputFormat::UNKNOWN,
             ),
             (
-                "wt://127.0.0.1:4443/live/demo",
+                "wt://127.0.0.1:4443/moq/live/demo",
                 analyzer_inputs::protocols::MOQ,
                 InputFormat::UNKNOWN,
             ),
@@ -1611,7 +1791,7 @@ mod tests {
                 analyzer_inputs::formats::MP4,
             ),
             (
-                "https://127.0.0.1:4443/custom",
+                "https://127.0.0.1:4443/custom/live/demo",
                 analyzer_inputs::protocols::MOQ,
                 InputFormat::UNKNOWN,
             ),
@@ -1640,7 +1820,7 @@ mod tests {
                 analyzer_inputs::protocols::HLS,
             ),
             (
-                "moqt://127.0.0.1:4443/live/demo",
+                "moqt://127.0.0.1:4443/moq/live/demo",
                 analyzer_inputs::protocols::DASH,
             ),
         ] {

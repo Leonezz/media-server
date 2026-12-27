@@ -11,10 +11,9 @@ crate-type = ["lib"]
 
 [dependencies]
 yams-diagnostics = { workspace = true, features = ["macros"] }
-base64 = { workspace = true }
+flate2 = { workspace = true }
 thiserror = { workspace = true }
 bytes = { workspace = true }
-tracing = { workspace = true }
 
 codec-aac = { workspace = true }
 codec-common = { workspace = true }

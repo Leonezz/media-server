@@ -268,6 +268,27 @@ impl<S: FrameSink> DeliveryDriver<S> {
             Poll::Pending => Ok(()),
         }
     }
+    /// Explicit Stop with a borrowed sink: commit the immediately writable
+    /// prefix, including the last flush, without waiting for future readiness.
+    /// Do not close a sink owned by the caller.
+    pub fn drain_ready(&mut self) -> ClientUtilsResult<()> {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        while !self.terminated && !self.is_idle() {
+            match self.poll_sink(&mut cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => {
+                    self.terminated = true;
+                    return match error {
+                        ClientUtilsError::SinkClosed => Ok(()),
+                        error => Err(error),
+                    };
+                }
+                Poll::Pending => break,
+            }
+        }
+        Ok(())
+    }
+
     /// A terminal Sink no longer accepts work, even if a prefix remains queued.
     pub fn is_terminated(&self) -> bool {
         self.terminated
@@ -413,7 +434,7 @@ mod tests {
             frame_seq: seq,
             received_at: Instant::now(),
             frame: MediaFrame::Metadata {
-                timestamp_nano: 0,
+                timestamp_nano: seq,
                 metadata: Box::new(StreamMetadata::default()),
             },
         }
@@ -688,6 +709,29 @@ mod tests {
         immediate.flush_ready().unwrap();
         assert_eq!(immediate.delivered(), 1);
         assert!(rx.recv().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn stop_drains_the_ready_prefix_and_does_not_block_on_the_next_slot() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut sink = crate::sink::TokioMpscMediaSink::new(tx);
+        let mut driver =
+            DeliveryDriver::new(&mut sink, SessionOptions::ordered().delivery, false).unwrap();
+        driver.offer(frame(1)).unwrap();
+        driver.offer(frame(2)).unwrap();
+        driver.drain_ready().unwrap();
+        assert_eq!(driver.delivered(), 1);
+        assert!(!driver.is_idle());
+        assert_eq!(rx.try_recv().unwrap().get_presentation_timestamp_ns(), 1);
+        driver.drain_ready().unwrap();
+        assert_eq!(driver.delivered(), 2);
+        assert!(driver.is_idle());
+        assert_eq!(rx.try_recv().unwrap().get_presentation_timestamp_ns(), 2);
+        drop(driver);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

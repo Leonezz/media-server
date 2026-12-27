@@ -514,7 +514,8 @@ fn decode_header<C: BitCursor>(
     let base_layer = sps.map_or(BaseLayer::SingleLayer, |s| sets.base_layer(s, pps));
     let finish = |b: &mut C, sps: &Arc<SliceSps>, address, independent, coding| {
         let entry_sizes = finish_header(b, sps, pps)?;
-        if temporal_id > sps.sps.max_sub_layers_minus1.get() || (ty.is_irap() && temporal_id != 0) {
+        if temporal_id > sps.sps.max_sub_layers_minus1().get() || (ty.is_irap() && temporal_id != 0)
+        {
             return Err(WireCodecError::InvalidData("invalid HEVC slice temporal ID").into());
         }
         Ok(Some(SliceSegment {
@@ -986,7 +987,7 @@ mod tests {
         hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream},
         nalu::HevcNalUnit,
         params::{HevcExtraSliceHeaderBits, HevcPps, HevcSps, HevcSpsId, HevcVps},
-        ptl::{HevcProfileIdc, HevcProfileTierLevel, HevcSubLayerCountMinus1},
+        ptl::{HevcProfileIdc, HevcProfileTierLevel, HevcRbspProfileTierLevel, HevcSubLayer},
     };
 
     pub(super) fn config() -> HevcDecoderConfigurationRecord {
@@ -1316,13 +1317,16 @@ mod tests {
         b.write_bits(4, 0).unwrap();
         b.write_bits(3, 1).unwrap();
         b.write_bit(true);
-        HevcProfileTierLevel {
-            general_profile_idc: HevcProfileIdc::try_from_u8(0).unwrap(),
-            general_profile_compatibility_flags: 1 << (31 - 9),
-            ..Default::default()
-        }
-        .write_rbsp(&mut b, HevcSubLayerCountMinus1::try_new(1).unwrap())
-        .unwrap();
+        HevcRbspProfileTierLevel::try_new(
+            HevcProfileTierLevel {
+                general_profile_idc: HevcProfileIdc::try_from_u8(0).unwrap(),
+                general_profile_compatibility_flags: 1 << (31 - 9),
+                ..Default::default()
+            },
+            vec![HevcSubLayer::default()],
+        )
+        .unwrap()
+        .write_rbsp(&mut b);
         b.write_ue(3).unwrap(); // SPS 3
         b.write_ue(3).unwrap(); // 4:4:4
         b.write_bit(true); // separate colour planes

@@ -9,8 +9,8 @@ use codec_common::{
 };
 use media_core::MediaFrame;
 use mpegps_formats::{
-    ProgramStreamMap, PsPackHeader, PsPesPacket, PsStreamBound, PsSystemHeader, PtsDtsFlags,
-    ScrClock, stream_id, stream_type,
+    ProgramStreamMap, PsPackHeader, PsPesPacket, PsStreamBound, PsSystemHeader, ScrClock,
+    stream_id, stream_type,
 };
 use wire_codec::WireEncode;
 
@@ -310,15 +310,10 @@ impl MpegPsMuxer {
             let end = (offset + MAX_PES_PAYLOAD_BYTES).min(payload.len());
             let chunk = &payload[offset..end];
             let (p, d) = if first { (pts, dts) } else { (None, None) };
-            let flags = match (p, d) {
-                (Some(_), Some(_)) => PtsDtsFlags::PtsAndDts,
-                (Some(_), None) => PtsDtsFlags::PtsOnly,
-                _ => PtsDtsFlags::None,
-            };
             let pes = PsPesPacket {
                 stream_id: elem_stream_id,
-                pes_packet_length: 0,
-                pts_dts_flags: flags,
+                header_flags: Default::default(),
+                extra_header_bytes: Bytes::new(),
                 pts: p,
                 dts: d,
                 payload: Bytes::copy_from_slice(chunk),

@@ -161,6 +161,13 @@ pub enum TapHandshakeEvent {
 /// Tier 2: Raw signaling dialog transcripts.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TapSignalingEvent {
+    /// SIP signaling metadata only. Request URIs, all headers (including
+    /// Digest credentials), reason phrases and bodies never enter the tap.
+    SipControl {
+        direction: TapDir,
+        status_code: Option<u16>,
+        bytes: usize,
+    },
     HttpRawHead {
         direction: TapDir,
         status_code: Option<u16>,
@@ -192,9 +199,41 @@ pub enum TapSignalingEvent {
         raw_bytes: Bytes,
     },
     MsfCatalog {
+        direction: TapDir,
         namespace: String,
         raw_json: Bytes,
     },
+}
+
+/// How a MOQT object reached the wire. A FETCH stream can carry either an
+/// independent request or a Fill, even if the object has no subgroup ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapMoqDelivery {
+    Subgroup {
+        track_alias: u64,
+        subgroup_id: u64,
+    },
+    Datagram {
+        track_alias: u64,
+    },
+    Fetch {
+        subgroup_id: Option<u64>,
+    },
+    Fill {
+        /// Original SUBSCRIBE or PUBLISH, including when an update requested this Fill.
+        subscription_id: u64,
+        subgroup_id: Option<u64>,
+    },
+}
+
+impl TapMoqDelivery {
+    pub const fn subgroup_id(self) -> Option<u64> {
+        match self {
+            Self::Subgroup { subgroup_id, .. } => Some(subgroup_id),
+            Self::Datagram { .. } => None,
+            Self::Fetch { subgroup_id } | Self::Fill { subgroup_id, .. } => subgroup_id,
+        }
+    }
 }
 
 /// Tier 3: Protocol-specific indexing metadata attached to a raw [`TapEvent::TransportUnit`].
@@ -235,9 +274,11 @@ pub enum TapTransportKind {
         transport: RtpWireTransport,
     },
     MoqObject {
-        track_alias: u64,
+        /// Live request ID or the FETCH_HEADER request ID. For an updated
+        /// subscription's Fill this is the triggering REQUEST_UPDATE ID.
+        request_id: u64,
+        delivery: TapMoqDelivery,
         group_id: u64,
-        subgroup_id: Option<u64>,
         object_id: u64,
         status: u8,
         loc_header: Bytes,
@@ -569,6 +610,7 @@ impl TapEvent {
                 H::SrtEstablished { .. } => 0,
             },
             Self::Signaling(sig) => match sig {
+                S::SipControl { .. } => 0,
                 S::HttpRawHead { raw_head, .. } => raw_head.len(),
                 S::Sdp { sdp_text, .. } => sdp_text.len(),
                 S::RtspControl {
@@ -581,6 +623,7 @@ impl TapEvent {
                 S::MsfCatalog {
                     namespace,
                     raw_json,
+                    ..
                 } => namespace.len() + raw_json.len(),
             },
             Self::Qos(q) => match q {

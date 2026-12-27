@@ -18,8 +18,8 @@ use server_utils::auth::{
     AdmissionService, AuthCredential, AuthProtocol, PublishIntent, RequestMeta, authorize,
 };
 use sip_formats::{
-    CatalogItem, GbDeviceId, GbMediaTransport, GbPtzCommand, SipFrameStatus, SipMessage,
-    extract_sip_frame,
+    CatalogItem, GbDeviceId, GbMediaTransport, GbPtzCommand, SipFrameStatus, SipKeepAlive,
+    SipMessage, extract_sip_frame,
 };
 use sip_proto::{
     Gb28181ServerEngine, Gb28181ServerEngineConfig, Gb28181ServerEvent, OutboundSipMessage,
@@ -32,7 +32,7 @@ use stream_types::{EndpointInfo, PublicationId, StreamIdentifier};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 use wire_codec::{TextInspect, WireDecode};
@@ -225,15 +225,17 @@ impl Gb28181Server {
         let bound_addr = tcp_listener.local_addr()?;
         let (ctrl_tx, ctrl_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         Ok(PreparedGb28181Server {
-            cfg: self.cfg,
-            center: self.center,
-            auth: self.auth,
-            obs: self.obs,
             tcp_listener,
-            udp_socket: Arc::new(udp_socket),
-            bound_addr,
-            ctrl_tx,
-            ctrl_rx,
+            runtime: SipRuntime {
+                cfg: self.cfg,
+                center: self.center,
+                auth: self.auth,
+                obs: self.obs,
+                udp_socket: Arc::new(udp_socket),
+                bound_addr,
+                ctrl_tx,
+                ctrl_rx,
+            },
         })
     }
 }
@@ -399,7 +401,78 @@ struct MediaTaskEntry {
     task: MediaTask,
 }
 
-type TcpPeerMap = Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<String>>>>;
+/// The channel identifies a single accepted socket, including when an address is reused.
+/// Weak identities on queued input never keep an abandoned writer alive.
+#[derive(Clone)]
+struct TcpIdentity {
+    peer: SocketAddr,
+    sender: mpsc::WeakSender<String>,
+}
+
+impl TcpIdentity {
+    fn matches(&self, current: &mpsc::Sender<String>) -> bool {
+        self.sender
+            .upgrade()
+            .is_some_and(|tx| tx.same_channel(current))
+    }
+}
+
+struct TcpPeer {
+    sender: mpsc::Sender<String>,
+    stop: CancellationToken,
+}
+
+impl Drop for TcpPeer {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+enum TcpEvent {
+    Opened(SocketAddr, TcpPeer),
+    Message(TcpIdentity, Box<SipMessage>),
+    Closed(TcpIdentity),
+}
+
+/// A dropped worker must not leave a routable registration behind, even at capacity.
+struct TcpClose(Option<(mpsc::OwnedPermit<TcpEvent>, TcpIdentity)>);
+impl Drop for TcpClose {
+    fn drop(&mut self) {
+        if let Some((permit, id)) = self.0.take() {
+            permit.send(TcpEvent::Closed(id));
+        }
+    }
+}
+
+/// The SIP runtime is the only owner of both the routing table and registrations.
+#[derive(Default)]
+struct TcpPeerMap(HashMap<SocketAddr, TcpPeer>);
+
+impl TcpPeerMap {
+    fn current(&self, id: &TcpIdentity) -> bool {
+        self.0
+            .get(&id.peer)
+            .is_some_and(|connection| id.matches(&connection.sender))
+    }
+
+    fn send(&self, peer: SocketAddr, raw: String) -> Gb28181ServerResult<()> {
+        let conn = self.0.get(&peer).ok_or(Gb28181ServerError::ControlClosed)?;
+        if conn.stop.is_cancelled() || conn.sender.try_send(raw).is_err() {
+            conn.stop.cancel();
+            return Err(Gb28181ServerError::ControlClosed);
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, id: &TcpIdentity) -> bool {
+        if !self.current(id) {
+            return false;
+        }
+        self.0.remove(&id.peer);
+        true
+    }
+}
+
 type CatalogWaiterMap = HashMap<
     (GbDeviceId, u32),
     (
@@ -408,12 +481,35 @@ type CatalogWaiterMap = HashMap<
     ),
 >;
 
+// Dropping a reply would make a registration transition look like a stopped driver.
+fn fail_catalog_queries(
+    waiters: &mut CatalogWaiterMap,
+    device_id: &GbDeviceId,
+    error: fn() -> Gb28181ServerError,
+) {
+    for (_, (_, reply)) in waiters.extract_if(|(id, _), _| id == device_id) {
+        let _ = reply.send(Err(error()));
+    }
+}
+
 pub struct PreparedGb28181Server {
+    tcp_listener: TcpListener,
+    runtime: SipRuntime,
+}
+
+#[derive(Default)]
+struct SipFailures {
+    handle: FailureCount,
+    catalog_query: FailureCount,
+    catalog_limit: FailureCount,
+    auto_invite: FailureCount,
+}
+
+struct SipRuntime {
     cfg: Gb28181ServerConfig,
     center: StreamCenterHandle,
     auth: AdmissionService,
     obs: ObservabilityHub,
-    tcp_listener: TcpListener,
     udp_socket: Arc<UdpSocket>,
     bound_addr: SocketAddr,
     ctrl_tx: mpsc::Sender<ControlCommand>,
@@ -422,16 +518,26 @@ pub struct PreparedGb28181Server {
 
 impl PreparedGb28181Server {
     pub fn bound_sip_port(&self) -> u16 {
-        self.bound_addr.port()
+        self.runtime.bound_addr.port()
     }
 
     pub fn control_handle(&self) -> Gb28181ControlHandle {
         Gb28181ControlHandle {
-            tx: self.ctrl_tx.clone(),
+            tx: self.runtime.ctrl_tx.clone(),
         }
     }
 
-    pub async fn run_until(mut self, shutdown: CancellationToken) -> Gb28181ServerResult<()> {
+    pub async fn run_until(self, shutdown: CancellationToken) -> Gb28181ServerResult<()> {
+        self.runtime.run(self.tcp_listener, shutdown).await
+    }
+}
+
+impl SipRuntime {
+    async fn run(
+        mut self,
+        listener: TcpListener,
+        shutdown: CancellationToken,
+    ) -> Gb28181ServerResult<()> {
         let media_ip = self.cfg.media_ip_for(self.bound_addr.ip());
         let mut engine_cfg = Gb28181ServerEngineConfig::new(
             self.cfg.server_id.clone(),
@@ -447,8 +553,42 @@ impl PreparedGb28181Server {
         engine_cfg.gb35114_verifier = self.cfg.gb35114_verifier.clone();
 
         let mut engine = Gb28181ServerEngine::new(engine_cfg);
-        let tcp_peers: TcpPeerMap = Arc::new(Mutex::new(HashMap::new()));
-        let (tcp_in_tx, mut tcp_in_rx) = mpsc::channel::<(SocketAddr, SipMessage)>(128);
+        let mut tcp_peers = TcpPeerMap::default();
+        // Reserve room for a terminal event per live connection, in addition to input.
+        let (tcp_in_tx, mut tcp_in_rx) = mpsc::channel::<TcpEvent>(128 + MAX_TCP_SIP_CONNECTIONS);
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_SIP_CONNECTIONS));
+        let tcp_stop = CancellationToken::new();
+        let tcp =
+            server_utils::tcp::serve_tcp(listener, tcp_stop.clone(), move |stream, peer, stop| {
+                let incoming = tcp_in_tx.clone();
+                let slot = slots.clone().try_acquire_owned();
+                async move {
+                    let Ok(_slot) = slot else {
+                        return;
+                    };
+                    let Ok(closed) = incoming.clone().try_reserve_owned() else {
+                        return;
+                    };
+                    let (sender, outgoing) = mpsc::channel(32);
+                    let id = TcpIdentity {
+                        peer,
+                        sender: sender.downgrade(),
+                    };
+                    let conn = TcpPeer {
+                        sender,
+                        stop: stop.clone(),
+                    };
+                    if incoming.try_send(TcpEvent::Opened(peer, conn)).is_err() {
+                        return;
+                    }
+                    let _closed = TcpClose(Some((closed, id.clone())));
+                    tokio::select! {
+                        _ = stop.cancelled() => {}
+                        _ = run_tcp_sip_conn(stream, &id, incoming, outgoing) => {}
+                    }
+                }
+            });
+        tokio::pin!(tcp);
         let (media_exit_tx, mut media_exit_rx) =
             mpsc::channel::<(String, u64)>(MEDIA_EXIT_CHANNEL_CAPACITY);
         let mut media_tasks: HashMap<String, MediaTaskEntry> = HashMap::new();
@@ -456,7 +596,8 @@ impl PreparedGb28181Server {
         let mut catalog_waiters: CatalogWaiterMap = HashMap::new();
         let mut next_generation = 1u64;
         let mut udp_parse_failures = FailureCount::default();
-        let mut sip_handle_failures = FailureCount::default();
+        let mut udp_recv_failures = FailureCount::default();
+        let mut sip_failures = SipFailures::default();
         let mut sip_send_failures = FailureCount::default();
 
         let mut udp_buf = vec![0u8; 64 * 1024];
@@ -464,10 +605,11 @@ impl PreparedGb28181Server {
         timeout_tick.tick().await;
         let events_sink = self.obs.events();
 
-        loop {
+        let tcp_result = loop {
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => break,
+                _ = shutdown.cancelled() => break None,
+                result = &mut tcp => break Some(result),
                 Some((call_id, generation)) = media_exit_rx.recv() => {
                     if media_tasks.get(&call_id).is_some_and(|e| e.generation == generation) {
                         if let Ok(bye) = engine.stop_live_bye(&call_id) {
@@ -479,20 +621,9 @@ impl PreparedGb28181Server {
                 _ = timeout_tick.tick() => {
                     let now = Instant::now();
                     let expired = engine.poll_timeouts(now);
-                    for ev in expired {
-                        match ev {
-                            Gb28181ServerEvent::MediaDialogClosed { call_id, .. } => {
-                                stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await;
-                            }
-                            Gb28181ServerEvent::DeviceExpired { device_id } => {
-                                if events_sink.enabled() {
-                                    observability::obs_event!(events_sink, Info, "gb28181", "gb28181.device_expired");
-                                }
-                                tracing::info!(%device_id, "GB/T 28181 device registration expired");
-                            }
-                            _ => {}
-                        }
-                    }
+                    Self::settle_sip_events(
+                        expired, &events_sink, &mut media_tasks, &mut stream_calls, &mut catalog_waiters,
+                    ).await;
                     // Evict timed-out catalog waiters so entries cannot accumulate.
                     let timed_out_keys: Vec<(GbDeviceId, u32)> = catalog_waiters
                         .iter()
@@ -517,33 +648,6 @@ impl PreparedGb28181Server {
                         stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await;
                     }
                 }
-                accept = self.tcp_listener.accept() => {
-                    match accept {
-                        Ok((stream, peer)) => {
-                            let mut peers = tcp_peers.lock().await;
-                            if peers.len() >= MAX_TCP_SIP_CONNECTIONS {
-                                tracing::warn!(%peer, limit = MAX_TCP_SIP_CONNECTIONS, "dropped TCP SIP connection at limit");
-                                drop(stream);
-                            } else {
-                                let (out_tx, out_rx) = mpsc::channel::<String>(32);
-                                peers.insert(peer, out_tx);
-                                drop(peers);
-                                let in_tx = tcp_in_tx.clone();
-                                let peers = Arc::clone(&tcp_peers);
-                                let stop = shutdown.child_token();
-                                tokio::spawn(async move {
-                                    run_tcp_sip_conn(stream, peer, in_tx, out_rx, stop).await;
-                                    peers.lock().await.remove(&peer);
-                                });
-                            }
-                        }
-                        Err(error) => {
-                            if let Some(count) = sip_send_failures.record() {
-                                log_failure!(WARN, "gb28181.tcp.accept", &error, reason!("gb28181.tcp_accept"), "TCP SIP accept failed", count = count);
-                            }
-                        }
-                    }
-                }
                 udp = self.udp_socket.recv_from(&mut udp_buf) => {
                     match udp {
                         Ok((len, peer)) => {
@@ -563,13 +667,13 @@ impl PreparedGb28181Server {
                                         &mut catalog_waiters,
                                         &media_exit_tx,
                                         &mut next_generation,
-                                        &mut sip_handle_failures,
+                                        &mut sip_failures,
                                         &mut sip_send_failures,
                                         &shutdown,
                                     ).await;
                                 }
                                 Err(error) => {
-                                    if let Some(count) = udp_parse_failures.record() {
+                                    if let Some(count) = udp_parse_failures.record_at(Instant::now()) {
                                         log_failure!(
                                             DEBUG,
                                             "gb28181.udp.parse",
@@ -583,29 +687,45 @@ impl PreparedGb28181Server {
                             }
                         }
                         Err(error) => {
-                            if let Some(count) = udp_parse_failures.record() {
+                            if let Some(count) = udp_recv_failures.record_at(Instant::now()) {
                                 log_failure!(WARN, "gb28181.udp.recv", &error, reason!("gb28181.udp_recv"), "UDP SIP recv failed", count = count);
                             }
                         }
                     }
                 }
-                Some((peer, msg)) = tcp_in_rx.recv() => {
-                    self.process_sip(
-                        &mut engine,
-                        peer,
-                        "TCP",
-                        msg,
-                        media_ip,
-                        &tcp_peers,
-                        &mut media_tasks,
-                        &mut stream_calls,
-                        &mut catalog_waiters,
-                        &media_exit_tx,
-                        &mut next_generation,
-                        &mut sip_handle_failures,
-                        &mut sip_send_failures,
-                        &shutdown,
-                    ).await;
+                Some(event) = tcp_in_rx.recv() => {
+                    let ended = match event {
+                        TcpEvent::Opened(peer, connection) => {
+                            tcp_peers.0.insert(peer, connection).map(|_| peer)
+                        }
+                        TcpEvent::Closed(id) => tcp_peers.close(&id).then_some(id.peer),
+                        TcpEvent::Message(identity, msg) => {
+                            if !tcp_peers.current(&identity) { continue; }
+                            let peer = identity.peer;
+                            self.process_sip(
+                                &mut engine,
+                                peer,
+                                "TCP",
+                                *msg,
+                                media_ip,
+                                &tcp_peers,
+                                &mut media_tasks,
+                                &mut stream_calls,
+                                &mut catalog_waiters,
+                                &media_exit_tx,
+                                &mut next_generation,
+                                &mut sip_failures,
+                                &mut sip_send_failures,
+                                &shutdown,
+                            ).await;
+                            None
+                        }
+                    };
+                    if let Some(peer) = ended {
+                        Self::settle_sip_events(
+                            engine.disconnect_tcp(peer), &events_sink, &mut media_tasks, &mut stream_calls, &mut catalog_waiters,
+                        ).await;
+                    }
                 }
                 Some(cmd) = self.ctrl_rx.recv() => {
                     self.handle_control(
@@ -623,7 +743,7 @@ impl PreparedGb28181Server {
                     ).await;
                 }
             }
-        }
+        };
 
         // Shutdown: send BYE for active dialogs and await all media tasks to release Publications.
         let active_ids: Vec<String> = media_tasks.keys().cloned().collect();
@@ -632,6 +752,11 @@ impl PreparedGb28181Server {
                 send_sip_logged(&self.udp_socket, &tcp_peers, &bye, &mut sip_send_failures).await;
             }
             stop_media_task(&call_id, &mut media_tasks, &mut stream_calls).await;
+        }
+        tcp_stop.cancel();
+        match tcp_result {
+            Some(result) => result?,
+            None => tcp.await?,
         }
         Ok(())
     }
@@ -650,15 +775,21 @@ impl PreparedGb28181Server {
         catalog_waiters: &mut CatalogWaiterMap,
         media_exit_tx: &mpsc::Sender<(String, u64)>,
         next_generation: &mut u64,
-        sip_handle_failures: &mut FailureCount,
+        sip_failures: &mut SipFailures,
         sip_send_failures: &mut FailureCount,
         shutdown: &CancellationToken,
     ) {
         let events_sink = self.obs.events();
-        let events = match engine.handle_message(Instant::now(), peer, transport, msg) {
+        let events = match engine.handle_message(
+            Instant::now(),
+            std::time::SystemTime::now(),
+            peer,
+            transport,
+            msg,
+        ) {
             Ok(ev) => ev,
             Err(error) => {
-                if let Some(count) = sip_handle_failures.record() {
+                if let Some(count) = sip_failures.handle.record_at(Instant::now()) {
                     log_failure!(
                         WARN,
                         "gb28181.sip.handle",
@@ -697,13 +828,18 @@ impl PreparedGb28181Server {
                                 .await;
                             }
                             Err(error) => {
-                                log_failure!(
-                                    WARN,
-                                    "gb28181.catalog_query",
-                                    &error,
-                                    error.diagnostic_or("sip.catalog_query"),
-                                    "failed to build catalog query"
-                                );
+                                if let Some(count) =
+                                    sip_failures.catalog_query.record_at(Instant::now())
+                                {
+                                    log_failure!(
+                                        WARN,
+                                        "gb28181.catalog_query",
+                                        &error,
+                                        error.diagnostic_or("sip.catalog_query"),
+                                        "failed to build catalog query",
+                                        count = count
+                                    );
+                                }
                             }
                         }
                     }
@@ -720,11 +856,16 @@ impl PreparedGb28181Server {
                         let mut invited = 0usize;
                         for item in items {
                             if invited >= MAX_AUTO_INVITES_PER_CATALOG {
-                                tracing::warn!(
-                                    %device_id,
-                                    limit = MAX_AUTO_INVITES_PER_CATALOG,
-                                    "capped auto-invite channels for single catalog response"
-                                );
+                                if let Some(count) =
+                                    sip_failures.catalog_limit.record_at(Instant::now())
+                                {
+                                    tracing::warn!(
+                                                                       %device_id,
+                                    count,
+                                                                       limit = MAX_AUTO_INVITES_PER_CATALOG,
+                                                                       "capped auto-invite channels for single catalog response"
+                                                                   );
+                                }
                                 break;
                             }
                             if item.status.eq_ignore_ascii_case("ON")
@@ -754,13 +895,16 @@ impl PreparedGb28181Server {
                                         shutdown,
                                     )
                                     .await
+                                    && let Some(count) =
+                                        sip_failures.auto_invite.record_at(Instant::now())
                                 {
                                     log_failure!(
                                         WARN,
                                         "gb28181.auto_invite",
                                         &error,
                                         error.diagnostic_or("gb28181.auto_invite"),
-                                        "GB/T 28181 auto-invite failed"
+                                        "GB/T 28181 auto-invite failed",
+                                        count = count
                                     );
                                 }
                             }
@@ -788,6 +932,36 @@ impl PreparedGb28181Server {
                         );
                     }
                 }
+                ev @ (Gb28181ServerEvent::MediaDialogClosed { .. }
+                | Gb28181ServerEvent::DeviceExpired { .. }
+                | Gb28181ServerEvent::DeviceUnregistered { .. }) => {
+                    Self::settle_sip_events(
+                        [ev],
+                        &events_sink,
+                        media_tasks,
+                        stream_calls,
+                        catalog_waiters,
+                    )
+                    .await;
+                }
+                Gb28181ServerEvent::Keepalive { .. }
+                | Gb28181ServerEvent::DeviceInfoUpdated { .. }
+                | Gb28181ServerEvent::BroadcastAck { .. } => {}
+            }
+        }
+    }
+
+    // A BYE, timeout or TCP disconnect may end the same dialog or registration.
+    // Release its resources and emit each transition in the engine's order.
+    async fn settle_sip_events(
+        events: impl IntoIterator<Item = Gb28181ServerEvent>,
+        events_sink: &observability::EventSink,
+        media_tasks: &mut HashMap<String, MediaTaskEntry>,
+        stream_calls: &mut HashMap<StreamIdentifier, String>,
+        catalog_waiters: &mut CatalogWaiterMap,
+    ) {
+        for event in events {
+            match event {
                 Gb28181ServerEvent::MediaDialogClosed { call_id, .. } => {
                     if let Some(guard) = media_tasks
                         .get(&call_id)
@@ -811,6 +985,9 @@ impl PreparedGb28181Server {
                             "gb28181.device_expired"
                         );
                     }
+                    fail_catalog_queries(catalog_waiters, &device_id, || {
+                        Gb28181ServerError::DeviceExpired
+                    });
                     tracing::info!(%device_id, "GB/T 28181 device registration expired");
                 }
                 Gb28181ServerEvent::DeviceUnregistered { device_id } => {
@@ -822,11 +999,12 @@ impl PreparedGb28181Server {
                             "gb28181.device_unregistered"
                         );
                     }
+                    fail_catalog_queries(catalog_waiters, &device_id, || {
+                        Gb28181ServerError::DeviceUnregistered
+                    });
                     tracing::info!(%device_id, "GB/T 28181 device unregistered");
                 }
-                Gb28181ServerEvent::Keepalive { .. }
-                | Gb28181ServerEvent::DeviceInfoUpdated { .. }
-                | Gb28181ServerEvent::BroadcastAck { .. } => {}
+                _ => {}
             }
         }
     }
@@ -951,7 +1129,7 @@ impl PreparedGb28181Server {
         };
         let auth_req = if let Some(ref cred) = self.cfg.publish_credential {
             authorize(&self.auth, meta, intent, cred).await?
-        } else if self.cfg.shared_password.is_some() || self.cfg.gb35114_verifier.is_some() {
+        } else if dev.authenticated {
             self.auth.authorize_gb28181_publish(
                 meta,
                 intent,
@@ -1377,7 +1555,7 @@ async fn send_sip_logged(
     failures: &mut FailureCount,
 ) {
     if let Err(error) = send_sip(udp, tcp_peers, out).await
-        && let Some(count) = failures.record()
+        && let Some(count) = failures.record_at(Instant::now())
     {
         log_failure!(
             WARN,
@@ -1395,20 +1573,9 @@ async fn send_sip(
     tcp_peers: &TcpPeerMap,
     out: &OutboundSipMessage,
 ) -> Gb28181ServerResult<()> {
-    let raw = out.message.to_wire_string();
+    let raw = out.message.try_to_wire_string()?;
     if out.transport.eq_ignore_ascii_case("TCP") {
-        let mut peers = tcp_peers.lock().await;
-        if let Some(tx) = peers.get(&out.peer) {
-            match tx.try_send(raw) {
-                Ok(()) => return Ok(()),
-                Err(_) => {
-                    // Drop slow or disconnected TCP peer so the main loop never deadlocks.
-                    peers.remove(&out.peer);
-                    return Err(Gb28181ServerError::ControlClosed);
-                }
-            }
-        }
-        return Err(Gb28181ServerError::ControlClosed);
+        return tcp_peers.send(out.peer, raw);
     }
     udp.send_to(raw.as_bytes(), out.peer).await?;
     Ok(())
@@ -1416,38 +1583,45 @@ async fn send_sip(
 
 async fn run_tcp_sip_conn(
     mut stream: TcpStream,
-    peer: SocketAddr,
-    in_tx: mpsc::Sender<(SocketAddr, SipMessage)>,
+    id: &TcpIdentity,
+    in_tx: mpsc::Sender<TcpEvent>,
     mut out_rx: mpsc::Receiver<String>,
-    stop: CancellationToken,
 ) {
+    let mut deadline = tokio::time::Instant::now() + TCP_SIP_READ_IDLE_TIMEOUT;
     let mut read_buf = BytesMut::new();
     let mut scratch = [0u8; 8192];
     loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => break,
+            _ = tokio::time::sleep_until(deadline) => break,
             outbound = out_rx.recv() => {
                 let Some(outbound) = outbound else { break; };
-                if stream.write_all(outbound.as_bytes()).await.is_err() {
-                    break;
-                }
-                if stream.flush().await.is_err() {
+                if !matches!(tokio::time::timeout_at(deadline, stream.write_all(outbound.as_bytes())).await, Ok(Ok(()))) {
                     break;
                 }
             }
-            res = tokio::time::timeout(TCP_SIP_READ_IDLE_TIMEOUT, stream.read(&mut scratch)) => match res {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(n)) => {
+            res = stream.read(&mut scratch) => match res {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    deadline = tokio::time::Instant::now() + TCP_SIP_READ_IDLE_TIMEOUT;
                     read_buf.extend_from_slice(&scratch[..n]);
                     loop {
                         match extract_sip_frame(&read_buf) {
                             Ok(SipFrameStatus::NeedMoreData) => break,
+                            Ok(SipFrameStatus::KeepAlive(signal)) => {
+                                bytes::Buf::advance(&mut read_buf, signal.as_bytes().len());
+                                if signal == SipKeepAlive::Ping && !matches!(
+                                    tokio::time::timeout_at(deadline, stream.write_all(SipKeepAlive::Pong.as_bytes())).await,
+                                    Ok(Ok(()))
+                                ) {
+                                    return;
+                                }
+                            }
                             Ok(SipFrameStatus::Frame { len }) => {
                                 let frame = read_buf.split_to(len);
                                 if let Ok(text) = std::str::from_utf8(&frame)
                                     && let Ok(msg) = SipMessage::parse_text(text)
-                                    && in_tx.send((peer, msg)).await.is_err()
+                                    && !matches!(tokio::time::timeout_at(deadline, in_tx.send(TcpEvent::Message(id.clone(), Box::new(msg)))).await, Ok(Ok(())))
                                 {
                                     return;
                                 }
@@ -1458,6 +1632,180 @@ async fn run_tcp_sip_conn(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tcp_peer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn registration_end_releases_only_its_waiters_and_preserves_event_order() {
+        let hub = ObservabilityHub::with_defaults();
+        let expired = GbDeviceId::try_new("34020000001180000001").unwrap();
+        let removed = GbDeviceId::try_new("34020000001180000002").unwrap();
+        let active = GbDeviceId::try_new("34020000001180000003").unwrap();
+        let (tx_expired, rx_expired) = oneshot::channel();
+        let (tx_removed, rx_removed) = oneshot::channel();
+        let (tx_active, mut rx_active) = oneshot::channel();
+        let mut waiters = CatalogWaiterMap::from([
+            ((expired.clone(), 1), (Instant::now(), tx_expired)),
+            ((removed.clone(), 1), (Instant::now(), tx_removed)),
+            ((active.clone(), 1), (Instant::now(), tx_active)),
+        ]);
+        SipRuntime::settle_sip_events(
+            [
+                Gb28181ServerEvent::DeviceUnregistered { device_id: removed },
+                Gb28181ServerEvent::DeviceExpired { device_id: expired },
+            ],
+            &hub.events(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut waiters,
+        )
+        .await;
+        assert_eq!(waiters.len(), 1);
+        assert!(waiters.contains_key(&(active, 1)));
+        let expired = rx_expired
+            .await
+            .expect("expiration must reply to the query")
+            .unwrap_err();
+        let removed = rx_removed
+            .await
+            .expect("unregistration must reply to the query")
+            .unwrap_err();
+        assert_eq!(
+            expired.diagnostic().unwrap().code(),
+            "gb28181.device_expired"
+        );
+        assert_eq!(
+            removed.diagnostic().unwrap().code(),
+            "gb28181.device_unregistered"
+        );
+        assert_eq!(
+            rx_active.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Empty
+        );
+        let page = hub.read_events(&observability::EventQuery::default());
+        let kinds: Vec<_> = page
+            .events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["gb28181.device_unregistered", "gb28181.device_expired"]
+        );
+    }
+
+    #[tokio::test]
+    async fn losing_registration_finishes_all_queries_without_closing_control() {
+        let (tx, mut commands) = mpsc::channel(2);
+        let control = Gb28181ControlHandle { tx };
+        let device = GbDeviceId::try_new("34020000001180000001").unwrap();
+        let client = async {
+            let (first, second) = tokio::join!(
+                control.query_catalog(device.clone()),
+                control.query_catalog(device.clone())
+            );
+            for result in [first, second] {
+                assert!(matches!(
+                    result,
+                    Err(Gb28181ServerError::DeviceUnregistered)
+                ));
+            }
+            assert!(control.list_devices().await.unwrap().is_empty());
+        };
+        let driver = async {
+            let mut waiters = CatalogWaiterMap::new();
+            for sn in [1, 2] {
+                let Some(ControlCommand::QueryCatalog { device_id, reply }) = commands.recv().await
+                else {
+                    panic!("expected a catalog query");
+                };
+                waiters.insert((device_id, sn), (Instant::now() + COMMAND_TIMEOUT, reply));
+            }
+            SipRuntime::settle_sip_events(
+                [Gb28181ServerEvent::DeviceUnregistered {
+                    device_id: device.clone(),
+                }],
+                &observability::EventSink::default(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &mut waiters,
+            )
+            .await;
+            assert!(waiters.is_empty());
+            let Some(ControlCommand::ListDevices(reply)) = commands.recv().await else {
+                panic!("control should still accept commands");
+            };
+            reply.send(Vec::new()).unwrap();
+        };
+        tokio::join!(client, driver);
+    }
+
+    #[tokio::test]
+    async fn tcp_sip_answers_split_ping_and_delivers_only_the_following_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let (in_tx, mut messages) = mpsc::channel(2);
+        let (out_tx, out_rx) = mpsc::channel(1);
+        let id = TcpIdentity {
+            peer,
+            sender: out_tx.downgrade(),
+        };
+        let driver = tokio::spawn(async move {
+            run_tcp_sip_conn(stream, &id, in_tx, out_rx).await;
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            client.write_all(b"\r\n").await.unwrap();
+            client.write_all(b"\r\nOPTIONS sip:a@127.0.0.1 SIP/2.0\r\nCall-ID: c1\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            let mut pong = [0; 2];
+            client.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"\r\n");
+            let TcpEvent::Message(from, msg) = messages.recv().await.unwrap() else { panic!("expected SIP message") };
+            assert!(from.matches(&out_tx));
+            assert_eq!(from.peer, peer);
+            assert_eq!(msg.header("Call-ID"), Some("c1"));
+            assert!(messages.try_recv().is_err());
+            drop(out_tx);
+            driver.await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[test]
+    fn late_tcp_cleanup_and_queued_input_cannot_replace_a_new_socket() {
+        let mut peers = TcpPeerMap::default();
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        let mut register = || {
+            let (sender, rx) = mpsc::channel(2);
+            let id = TcpIdentity {
+                peer,
+                sender: sender.downgrade(),
+            };
+            let stop = CancellationToken::new();
+            peers.0.insert(
+                peer,
+                TcpPeer {
+                    sender,
+                    stop: stop.clone(),
+                },
+            );
+            (id, rx, stop)
+        };
+        let (old, old_rx, old_stop) = register();
+        let (current, mut rx, _stop) = register();
+        assert!(!peers.close(&old));
+        assert!(old_rx.is_closed());
+        assert!(old_stop.is_cancelled());
+        assert!(peers.current(&current));
+        peers.send(peer, "current".into()).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), "current");
+        assert!(peers.close(&current));
+        assert!(peers.send(peer, "closed".into()).is_err());
     }
 }
 

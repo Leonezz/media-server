@@ -1,7 +1,7 @@
 use hrd_parameters::HrdParameters;
 use wire_codec::WireSchema;
 
-use crate::errors::H264CodecError;
+pub use codec_h26x::vui::{AspectRatioIdc, VideoFormat};
 
 pub mod hrd_parameters;
 pub mod reader;
@@ -16,83 +16,6 @@ pub struct AspectRatioInfoExtendedSAR {
     pub sar_width: u16, // u(16)
     /// Vertical component of an extended sample aspect ratio. A zero component leaves the ratio unspecified.
     pub sar_height: u16, // u(16)
-}
-
-/// @see: Table E-1 – Meaning of sample aspect ratio indicator
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AspectRatioIdc {
-    Unspecified = 0,
-    Square = 1,
-    Ratio12_11 = 2,
-    Ratio10_11 = 3,
-    Ratio16_11 = 4,
-    Ratio40_30 = 5,
-    Ratio24_11 = 6,
-    Ratio20_11 = 7,
-    Ratio32_11 = 8,
-    Ratio80_33 = 9,
-    Ratio18_11 = 10,
-    Ratio15_11 = 11,
-    Ratio64_33 = 12,
-    Ratio160_99 = 13,
-    Ratio4_3 = 14,
-    Ratio3_2 = 15,
-    Ratio2_1 = 16,
-    Reserved(u8),
-    ExtendedSAR = 255,
-}
-
-impl From<u8> for AspectRatioIdc {
-    fn from(value: u8) -> Self {
-        match value {
-            0 => AspectRatioIdc::Unspecified,
-            1 => AspectRatioIdc::Square,
-            2 => AspectRatioIdc::Ratio12_11,
-            3 => AspectRatioIdc::Ratio10_11,
-            4 => AspectRatioIdc::Ratio16_11,
-            5 => AspectRatioIdc::Ratio40_30,
-            6 => AspectRatioIdc::Ratio24_11,
-            7 => AspectRatioIdc::Ratio20_11,
-            8 => AspectRatioIdc::Ratio32_11,
-            9 => AspectRatioIdc::Ratio80_33,
-            10 => AspectRatioIdc::Ratio18_11,
-            11 => AspectRatioIdc::Ratio15_11,
-            12 => AspectRatioIdc::Ratio64_33,
-            13 => AspectRatioIdc::Ratio160_99,
-            14 => AspectRatioIdc::Ratio4_3,
-            15 => AspectRatioIdc::Ratio3_2,
-            16 => AspectRatioIdc::Ratio2_1,
-            255 => AspectRatioIdc::ExtendedSAR,
-            reserved => AspectRatioIdc::Reserved(reserved),
-        }
-    }
-}
-
-impl From<AspectRatioIdc> for u8 {
-    fn from(value: AspectRatioIdc) -> Self {
-        match value {
-            AspectRatioIdc::Unspecified => 0,
-            AspectRatioIdc::Square => 1,
-            AspectRatioIdc::Ratio12_11 => 2,
-            AspectRatioIdc::Ratio10_11 => 3,
-            AspectRatioIdc::Ratio16_11 => 4,
-            AspectRatioIdc::Ratio40_30 => 5,
-            AspectRatioIdc::Ratio24_11 => 6,
-            AspectRatioIdc::Ratio20_11 => 7,
-            AspectRatioIdc::Ratio32_11 => 8,
-            AspectRatioIdc::Ratio80_33 => 9,
-            AspectRatioIdc::Ratio18_11 => 10,
-            AspectRatioIdc::Ratio15_11 => 11,
-            AspectRatioIdc::Ratio64_33 => 12,
-            AspectRatioIdc::Ratio160_99 => 13,
-            AspectRatioIdc::Ratio4_3 => 14,
-            AspectRatioIdc::Ratio3_2 => 15,
-            AspectRatioIdc::Ratio2_1 => 16,
-            AspectRatioIdc::ExtendedSAR => 255,
-            AspectRatioIdc::Reserved(value) => value,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, WireSchema)]
@@ -117,67 +40,20 @@ pub struct ColourDescription {
     pub matrix_coefficients: u8, // u(8), see: Table E-5 – Matrix coefficients interpretation using the matrix_coefficients syntax element
 }
 
-/// @see: Table E-2 – Meaning of video_format
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoFormat {
-    Component = 0,
-    PAL = 1,
-    NTSC = 2,
-    SECAM = 3,
-    MAC = 4,
-    Unspecified = 5,
-    Reserved6 = 6,
-    Reserved7 = 7,
-}
-
-impl TryFrom<u8> for VideoFormat {
-    type Error = H264CodecError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(VideoFormat::Component),
-            1 => Ok(VideoFormat::PAL),
-            2 => Ok(VideoFormat::NTSC),
-            3 => Ok(VideoFormat::SECAM),
-            4 => Ok(VideoFormat::MAC),
-            5 => Ok(VideoFormat::Unspecified),
-            6 => Ok(VideoFormat::Reserved6),
-            7 => Ok(VideoFormat::Reserved7),
-            _ => Err(H264CodecError::UnknownVideoFormat(value)),
-        }
-    }
-}
-
-impl From<VideoFormat> for u8 {
-    fn from(value: VideoFormat) -> Self {
-        match value {
-            VideoFormat::Component => 0,
-            VideoFormat::PAL => 1,
-            VideoFormat::NTSC => 2,
-            VideoFormat::SECAM => 3,
-            VideoFormat::MAC => 4,
-            VideoFormat::Unspecified => 5,
-            VideoFormat::Reserved6 => 6,
-            VideoFormat::Reserved7 => 7,
-        }
-    }
-}
-
 #[derive(Debug, Clone, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "Annex E.1.1", semantics = "Annex E.2.1")]
+#[wire_transient(
+    colour_description_present_flag,
+    doc = "Indicates whether explicit colour_primaries, transfer_characteristics, and matrix_coefficients codes follow."
+)]
 pub struct VideoSignalType {
     /// Source video signal representation before encoding (0 component, 1 PAL, 2 NTSC, 3 SECAM, 4 MAC, 5 unspecified).
     pub video_format: VideoFormat, // u(3), see: Table E-2 – Meaning of video_format
     /// Selects full-range luma and chroma sample levels when true, or limited studio range when false (defaults to false).
     pub video_full_range_flag: bool, // u(1)
-    /// Indicates whether explicit colour_primaries, transfer_characteristics, and matrix_coefficients codes follow.
-    #[allow(unused)]
-    pub(crate) colour_description_present_flag: bool, // u(1)
     // colour_description_present_flag {
     /// Explicit colour primaries, transfer function, and matrix coefficients present only when colour_description_present_flag is true.
     pub colour_description: Option<ColourDescription>,
-    // }
 }
 
 #[derive(Debug, Clone, Copy, WireSchema)]
@@ -227,67 +103,58 @@ pub struct BitstreamRestriction {
     rbsp,
     doc = "RBSP bitstream of standalone VUI parameters after emulation-prevention removal."
 )]
+#[wire_transient(
+    aspect_ratio_info_present_flag,
+    doc = "Indicates whether sample aspect ratio parameters (aspect_ratio_info) follow."
+)]
+#[wire_transient(
+    overscan_info_present_flag,
+    doc = "Indicates whether overscan_appropriate_flag follows."
+)]
+#[wire_transient(
+    video_signal_type_present_flag,
+    doc = "Indicates whether video_signal_type (format, range, and optional colour description) follows."
+)]
+#[wire_transient(
+    chroma_loc_info_present_flag,
+    doc = "Indicates whether 4:2:0 chroma sample location indices (chroma_loc_info) follow."
+)]
+#[wire_transient(
+    timing_info_present_flag,
+    doc = "Indicates whether clock tick and frame-rate timing parameters (timing_info) follow."
+)]
+#[wire_transient(
+    nal_hrd_parameters_present_flag,
+    doc = "Indicates whether NAL-level HRD parameters follow."
+)]
+#[wire_transient(
+    vcl_hrd_parameters_present_flag,
+    doc = "Indicates whether VCL-level HRD parameters follow."
+)]
+#[wire_transient(
+    bitstream_restriction_flag,
+    doc = "Indicates whether decoded picture buffering and motion-vector restriction parameters follow."
+)]
 pub struct VuiParameters {
-    /// Indicates whether sample aspect ratio parameters (aspect_ratio_info) follow.
-    #[allow(unused)]
-    pub(crate) aspect_ratio_info_present_flag: bool, // u(1)
-    // if aspect_ratio_info_present_flag {
     /// Sample aspect ratio parameters present only when aspect_ratio_info_present_flag is true.
     pub aspect_ratio_info: Option<AspectRatioInfo>,
-    // }
-    /// Indicates whether overscan_appropriate_flag follows.
-    #[allow(unused)]
-    pub(crate) overscan_info_present_flag: bool, // u(1)
-    // if overscan_info_present_flag {
     /// Indicates whether cropping the displayed picture for overscan is appropriate.
     pub overscan_appropriate_flag: Option<bool>, // u(1)
-    // }
-    /// Indicates whether video_signal_type (format, range, and optional colour description) follows.
-    #[allow(unused)]
-    pub(crate) video_signal_type_present_flag: bool, // u(1)
-    // if video_signal_type_present_flag {
     /// Video signal format, sample range, and optional colour description present only when video_signal_type_present_flag is true.
     pub video_signal_type: Option<VideoSignalType>,
-    // }
-    /// Indicates whether 4:2:0 chroma sample location indices (chroma_loc_info) follow.
-    #[allow(unused)]
-    pub(crate) chroma_loc_info_present_flag: bool, // u(1)
-    // if chroma_loc_info_present_flag {
     /// Top-field and bottom-field 4:2:0 chroma sample locations present only when chroma_loc_info_present_flag is true.
     pub chroma_loc_info: Option<ChromaLocInfo>,
-    // }
-    /// Indicates whether clock tick and frame-rate timing parameters (timing_info) follow.
-    #[allow(unused)]
-    pub(crate) timing_info_present_flag: bool, // u(1)
-    // if timing_info_present_flag {
     /// Clock tick duration, time scale, and fixed-frame-rate indicator present only when timing_info_present_flag is true.
     pub timing_info: Option<TimingInfo>,
-    // }
-    /// Indicates whether NAL-level HRD parameters follow.
-    #[allow(unused)]
-    pub(crate) nal_hrd_parameters_present_flag: bool, // u(1)
-    // if nal_hrd_parameters_present_flag {
     /// NAL-level Hypothetical Reference Decoder parameters present only when nal_hrd_parameters_present_flag is true.
     pub nal_hrd_parameters: Option<HrdParameters>,
-    // }
-    /// Indicates whether VCL-level HRD parameters follow.
-    #[allow(unused)]
-    pub(crate) vcl_hrd_parameters_present_flag: bool, // u(1)
-    // if vcl_hrd_parameters_present_flag {
     /// VCL-level Hypothetical Reference Decoder parameters present only when vcl_hrd_parameters_present_flag is true.
     pub vcl_hrd_parameters: Option<HrdParameters>,
-    // }
     // if nal_hrd_parameters_present_flag || vcl_hrd_parameters_present_flag {
     /// Enables low-delay buffering when NAL or VCL HRD parameters are present, permitting later removal of large pictures.
     pub low_delay_hrd_flag: Option<bool>, // u(1)
-    // }
     /// Indicates whether picture timing SEI messages include pic_struct and clock timestamp display metadata.
     pub pic_struct_present_flag: bool, // u(1)
-    /// Indicates whether decoded picture buffering and motion-vector restriction parameters follow.
-    #[allow(unused)]
-    pub(crate) bitstream_restriction_flag: bool, // u(1)
-    // if bitstream_restriction_flag {
     /// Motion-vector, bitrate-density, reordering, and DPB size limits present only when bitstream_restriction_flag is true.
     pub bitstream_restriction: Option<BitstreamRestriction>,
-    // }
 }

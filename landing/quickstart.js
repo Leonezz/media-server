@@ -74,7 +74,7 @@ const products = {
 };
 
 function sourceCommand(id) {
-  const pkg = id === 'yams-probe' ? '-p analyzer-cli ' : '';
+  const pkg = id === 'yams-probe' ? '-p analyzer-cli --features tui,deep-analysis ' : '';
   const run = id === 'yams-analyzer'
     ? 'cargo run --release -p analyzer-gpui --bin yams-analyzer' +
       (platform.value.startsWith('linux-') ? ' --features linux-desktop' : '')
