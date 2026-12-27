@@ -24,6 +24,8 @@ pub enum MpegPsAdapterError {
     ResyncLimitExceeded { limit: usize },
     #[error("timestamp conversion out of range")]
     TimestampOutOfRange,
+    #[error("conflicting stream types for stream_id {stream_id:#04x} in MPEG-PS map")]
+    ConflictingStreamType { stream_id: u8 },
     #[error("unsupported media codec for MPEG-PS muxing")]
     UnsupportedCodec,
     #[error("missing codec configuration before muxing {codec}")]
@@ -51,6 +53,9 @@ impl Diagnostic for MpegPsAdapterError {
             }
             Self::ResyncLimitExceeded { limit } => reason!("mpegps.resync_limit", limit),
             Self::TimestampOutOfRange => reason!("mpegps.timestamp_range"),
+            Self::ConflictingStreamType { stream_id } => {
+                reason!("mpegps.conflicting_stream_type", stream_id)
+            }
             Self::UnsupportedCodec => reason!("mpegps.unsupported_codec"),
             Self::MissingConfig { codec } => reason!("mpegps.missing_config", codec),
             Self::InvalidRfc4571Length { len, max } => reason!("mpegps.rfc4571_len", len, max),

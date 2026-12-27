@@ -551,6 +551,8 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳的输入按记录顺序每秒预览 10 张画面。在音频视图按空格则可试听选区。
 
+[MPEG-PS](../analyzer/inputs/src/ingest/mpegps.rs) 优先采用当前节目流映射表（PSM）的编码声明。没有声明时，在重组视频访问单元后按流 ID 确认 AVC 或 HEVC。声明的编码不受支持或缺少可靠依据时，保留视频轨道和原始包，不生成视频样本。`yams-probe info recording.ps --verbose --format json` 可查看流 ID 和限制原因。
+
 [Matroska / WebM](../analyzer/inputs/src/ingest/matroska.rs) 按轨道和块建立索引，支持 AVC、HEVC、VP8、VP9、AV1、ProRes、AAC、Opus、MP3、AC-3 和 E-AC-3 的原始样本。实际预览还取决于配置、样本和解码器能力。用 `yams-probe info recording.mkv --verbose --format json` 可查看轨道号、CodecID、配置状态和预览限制。字幕、未知编码和带内容变换的轨道保留声明及字节范围，可继续检查其他轨道。隐藏帧和负时间视频帧保留在记录中，按时间播放时跳过。
 
 [Ogg](../analyzer/inputs/src/ingest/ogg.rs) 可以查看页、跨页包、逻辑流和 Opus 头，按 48 kHz 的采样位置裁掉预跳过和尾部填充。链式文件的每一段都建立独立轨道。Vorbis、FLAC 等其他映射只提供包和轨道信息。记录必须从逻辑流起始页开始。校验失败、缺页、续包不完整或包超过 16 MiB 时会报错。缺少结束标记但包完整时可打开，`info --verbose --format json` 中的 `eos_page` 为空。

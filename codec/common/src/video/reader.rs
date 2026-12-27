@@ -28,6 +28,60 @@ impl AnnexBCodec {
     const PROBE_BYTES: usize = 64 * 1024;
     const PROBE_UNITS: usize = 32;
 
+    /// A previously established elementary stream can omit its SPS between
+    /// random access points. Never infer a new codec from a slice header alone.
+    pub fn accepts_continuation(self, bytes: &[u8]) -> bool {
+        let head = &bytes[..bytes.len().min(Self::PROBE_BYTES)];
+        if !AnnexB::has_prefix(head) {
+            return false;
+        }
+        let mut matched = false;
+        for (packet, range) in find_annexb_nalu_ranges(head).take(Self::PROBE_UNITS) {
+            let nal = &head[range];
+            let cut = packet.end == head.len() && head.len() < bytes.len();
+            // The probe can end in a header. An actual truncated header,
+            // including one after the first VCL, contradicts the candidate.
+            if cut && (nal.is_empty() || (self == Self::Hevc && nal.len() < HevcNaluHeader::LEN)) {
+                break;
+            }
+            matched |= match self {
+                Self::Avc => {
+                    let Ok(header) = NaluHeader::decode(&mut ByteReader::new(nal)) else {
+                        return false;
+                    };
+                    header.nal_unit_type.is_vcl()
+                        || matches!(
+                            header.nal_unit_type,
+                            NALUType::PPS
+                                | NALUType::AccessUnitDelimiter
+                                | NALUType::SEI
+                                | NALUType::EndOfSequence
+                                | NALUType::EndOfStream
+                                | NALUType::FillerData
+                        )
+                }
+                Self::Hevc => {
+                    let Ok(header) = HevcNaluHeader::from_prefix(nal) else {
+                        return false;
+                    };
+                    header.is_base_vcl()
+                        || matches!(
+                            header.nal_unit_type,
+                            HevcNaluType::PpsNut
+                                | HevcNaluType::VpsNut
+                                | HevcNaluType::AudNut
+                                | HevcNaluType::PrefixSeiNut
+                                | HevcNaluType::SuffixSeiNut
+                                | HevcNaluType::EosNut
+                                | HevcNaluType::EobNut
+                                | HevcNaluType::FdNut
+                        )
+                }
+            };
+        }
+        matched
+    }
+
     /// Look past delimiters and SEI for positive evidence from the codec's
     /// SPS parser. This is a bounded format hint, not a decodability check.
     pub fn has_sequence_header(self, bytes: &[u8]) -> bool {
@@ -200,6 +254,35 @@ mod tests {
     use wire_codec::WireEncode;
 
     #[test]
+    fn continuation_checks_the_entire_visible_window_but_not_a_cut_header() {
+        for (codec, slice, sei, other) in [
+            (
+                AnnexBCodec::Avc,
+                &[0x41, 0x9a][..],
+                &[6, 0x80][..],
+                &[0xb3, 1][..],
+            ),
+            (
+                AnnexBCodec::Hevc,
+                &[2, 1, 0x61][..],
+                &[0x4e, 1, 0x80][..],
+                &[0x26][..],
+            ),
+        ] {
+            let prefix = &[0, 0, 1][..];
+            assert!(!codec.accepts_continuation(&[prefix, slice, prefix, other].concat()));
+            assert!(codec.accepts_continuation(&[prefix, sei].concat()));
+            let mut data = [prefix, sei].concat();
+            let boundary = AnnexBCodec::PROBE_BYTES - prefix.len();
+            for cut in [boundary, boundary - 1] {
+                data.resize(cut, 0xff);
+                let header = [data.as_slice(), prefix, slice].concat();
+                assert!(codec.accepts_continuation(&header));
+            }
+        }
+    }
+
+    #[test]
     fn annex_b_probe_requires_framing_and_respects_both_limits() {
         let dim = NonZeroU32::new(64).unwrap();
         let sps = HevcSps::minimal_main(dim, dim, Default::default())
@@ -217,5 +300,15 @@ mod tests {
         assert!(probe(aud.repeat(AnnexBCodec::PROBE_UNITS - 1)));
         assert!(!probe(aud.repeat(AnnexBCodec::PROBE_UNITS)));
         assert!(!probe(vec![0; AnnexBCodec::PROBE_BYTES]));
+
+        // At true EOF the last NAL is complete. The same visible prefix
+        // ending at the byte budget cannot prove a boundary in a longer AU.
+        let start = [0, 0, 1];
+        let mut exact = vec![0; AnnexBCodec::PROBE_BYTES - start.len() - sps.len()];
+        exact.extend_from_slice(&start);
+        exact.extend_from_slice(&sps);
+        assert!(AnnexBCodec::Hevc.has_sequence_header(&exact));
+        exact.push(0x80);
+        assert!(!AnnexBCodec::Hevc.has_sequence_header(&exact));
     }
 }

@@ -395,35 +395,6 @@ where
     Ok(())
 }
 
-/// Link `MediaFrame.packet_ids` and `PacketRecord.frame_id` / `extra_frame_ids` bidirectionally.
-/// Zero-byte synthesized `Config` frames never steal primary `pkt.frame_id` from real media packets.
-fn link_packets(draft: &mut IngestDraft, frame_id: FrameId, packet_ids: Vec<PacketId>) {
-    let is_synthesized_config = draft
-        .frames
-        .get(frame_id.0 as usize)
-        .is_some_and(|f| f.kind == FrameKind::Config && f.payload_range.is_empty());
-    for &pid in &packet_ids {
-        let idx = pid.0 as usize;
-        if idx < draft.packets.len() {
-            let pkt = &mut draft.packets[idx];
-            if is_synthesized_config {
-                if pkt.frame_id != Some(frame_id) && !pkt.extra_frame_ids.contains(&frame_id) {
-                    pkt.extra_frame_ids.push(frame_id);
-                }
-                continue;
-            }
-            match pkt.frame_id {
-                None => pkt.frame_id = Some(frame_id),
-                Some(first) if first != frame_id && !pkt.extra_frame_ids.contains(&frame_id) => {
-                    pkt.extra_frame_ids.push(frame_id);
-                }
-                _ => {}
-            }
-        }
-    }
-    draft.frames[frame_id.0 as usize].packet_ids = packet_ids;
-}
-
 /// Index a complete local MPEG-TS (188 B) or M2TS (192 B) recording.
 pub fn ingest_mpegts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     ingest_observed(source, &mut ())
@@ -588,7 +559,7 @@ pub(crate) fn ingest_observed(
                                 audio_fragments: None,
                             },
                         );
-                        link_packets(&mut draft, frame_id, packet_ids);
+                        super::link_packets(&mut draft, frame_id, packet_ids);
                     }
                     StreamMediaFrame::Video {
                         frame_info,
@@ -676,7 +647,7 @@ pub(crate) fn ingest_observed(
                                 audio_fragments: None,
                             },
                         );
-                        link_packets(&mut draft, frame_id, packet_ids);
+                        super::link_packets(&mut draft, frame_id, packet_ids);
                     }
                     StreamMediaFrame::AudioConfig {
                         audio_format,
@@ -737,7 +708,7 @@ pub(crate) fn ingest_observed(
                                 audio_fragments: None,
                             },
                         );
-                        link_packets(&mut draft, frame_id, packet_ids);
+                        super::link_packets(&mut draft, frame_id, packet_ids);
                     }
                     StreamMediaFrame::Audio {
                         frame_info,
@@ -837,7 +808,7 @@ pub(crate) fn ingest_observed(
                                 audio_fragments,
                             },
                         );
-                        link_packets(&mut draft, frame_id, packet_ids);
+                        super::link_packets(&mut draft, frame_id, packet_ids);
                     }
                     StreamMediaFrame::Metadata { .. } => {}
                 }
@@ -1312,7 +1283,7 @@ where
         }
     };
 
-    link_packets(draft, frame_id, packet_ids);
+    super::link_packets(draft, frame_id, packet_ids);
     Ok(kind)
 }
 
