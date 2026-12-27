@@ -1221,6 +1221,16 @@ programme in a validated preroll packet starts a new history. Its absence
 at the selected record fails an explicit request. Other missing packets
 stay visible as gaps, which prevent continuous export.
 
+The [input analyser](inputs/src/audio/eac3.rs) projects programme IDs,
+independent channel counts and dependent counts from the selected packet.
+[Audio focus](app/src/types.rs) stores a track-scoped choice in navigation
+history. Selecting a different programme on the same frame advances the
+decode generation. The [runtime](runtime/src/decode.rs) passes the choice
+to the worker cursor. A programme change also invalidates context playback,
+channel readings and filmstrip measurements, even for identical layouts.
+The desktop menu and terminal cycle share the same ordered choices.
+Terminal replay requests preserve the programme and dependent mode.
+
 A field that needs decoder history expands in place. The worker restores
 prerequisites on a private cursor and returns a page for the requested unit.
 [Mounting a page](core/src/inspect/unit.rs) checks its identity and backing.

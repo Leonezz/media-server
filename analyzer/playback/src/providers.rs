@@ -138,7 +138,7 @@ pub struct VideoProvider {
 }
 /// A programme is scoped to the selected track, independent of the
 /// requested analysis detail. The codec validates its own ID range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AudioProgram {
     Independent(u8),
     Complete(u8),

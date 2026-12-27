@@ -109,6 +109,9 @@ impl StagePresenter for AudioStagePresenter {
                 shell = shell.header_left(view_selector(ctx.services, tab.audio_focus.plot));
             }
         }
+        if let Some(selector) = controls::program_selector(ctx.services, tab, params) {
+            shell = shell.header_right(selector);
+        }
         let details = format!("#{} · {} · {summary}", frame_id.0, params.codec);
         shell = shell.header_right(
             crate::components::readout("audio-frame-summary", details.clone())

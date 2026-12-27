@@ -504,6 +504,9 @@ impl WorkspaceEngine {
             AppCommand::SetInspectorTab(inspector_tab) => {
                 self.active_tab_mut().inspector_tab = inspector_tab;
             }
+            AppCommand::SetAudioProgram(program) => {
+                effects.extend(self.active_tab_mut().select_audio_program(program));
+            }
             AppCommand::SetAudioScope(scope) => self.active_tab_mut().audio_focus.scope = scope,
             AppCommand::SetAudioPlot(plot) => self.active_tab_mut().audio_focus.plot = plot,
             AppCommand::SetAudioWindow(seconds) => {
