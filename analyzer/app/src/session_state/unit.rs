@@ -179,6 +179,7 @@ impl SessionState {
         }
         let view = self.inspect_view.as_ref()?;
         view.unit_error(view.unit_region(&self.session, id)?.unit)
+            .map(std::ops::Deref::deref)
     }
 
     /// Retire the token before the host joins a contextual inspector at shutdown.

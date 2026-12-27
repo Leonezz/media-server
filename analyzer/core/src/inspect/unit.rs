@@ -3,7 +3,7 @@
 //! and the original coordinate system survive each new page.
 use wire_codec::{Graft, NodeId, SyntaxValue};
 
-use super::{ExpansionError, InspectView};
+use super::{DecodeState, ExpansionError, InspectMessage, InspectView, UnitOutcome, UnitPages};
 use crate::{AnalysisSession, ByteBacking, EntityAnchor, SubUnitId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,15 +129,22 @@ impl InspectView {
     }
 
     pub fn has_unit_pages(&self) -> bool {
-        !self.unit_pages.is_empty()
+        self.unit_pages.is_some()
     }
 
     pub fn unit_loaded(&self, id: SubUnitId) -> bool {
-        self.unit_pages.contains_key(&id)
+        self.unit_pages
+            .as_ref()
+            .is_some_and(|pages| pages.by_unit.contains_key(&id))
     }
 
-    pub fn unit_error(&self, id: SubUnitId) -> Option<&str> {
-        self.unit_pages.get(&id)?.as_deref()
+    /// Only explicitly reported inspection issues. A recovered syntax
+    /// diagnostic stays on its wire node and in the aggregate summary.
+    pub fn unit_error(&self, id: SubUnitId) -> Option<&InspectMessage> {
+        match self.unit_pages.as_ref()?.by_unit.get(&id)? {
+            UnitOutcome::Reported(issue) => Some(issue),
+            UnitOutcome::Complete | UnitOutcome::SyntaxFailure => None,
+        }
     }
 
     /// Build a candidate off the UI thread. A failed join leaves the original
@@ -318,7 +325,18 @@ impl InspectView {
                 .map_err(reject)?;
         }
         next.snapshot = session.snapshot_ref();
-        next.unit_pages.insert(region.unit, detail.error_message);
+        let pages = next.unit_pages.get_or_insert_with(|| UnitPages {
+            record: self.inspection_summary().decode,
+            by_unit: Default::default(),
+        });
+        let outcome = match detail.error_message {
+            Some(issue) => UnitOutcome::Reported(issue),
+            None if detail.inspection_summary().decode == DecodeState::Failed => {
+                UnitOutcome::SyntaxFailure
+            }
+            None => UnitOutcome::Complete,
+        };
+        pages.by_unit.insert(region.unit, outcome);
         Ok(next)
     }
 }

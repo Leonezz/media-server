@@ -155,11 +155,10 @@ impl TextInspect for Mpd {
             } else {
                 BitSpan::from_byte_range(0, text.len())
             };
-            report.tree.diagnostics.push(SyntaxDiagnostic {
-                node_id: root_id,
-                span,
-                message: err.to_string(),
-            });
+            report
+                .tree
+                .diagnostics
+                .push(SyntaxDiagnostic::error(root_id, span, err.to_string()));
         }
         report
     }

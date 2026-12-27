@@ -417,11 +417,30 @@ impl BitstreamView {
                 .into_owned()
             })
             .or_else(|| tab.inspect_error.clone())
-            .or_else(|| view.error_message.clone())
+            .or_else(|| view.error_message.as_deref().map(str::to_owned))
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
         // One coverage summary drives every view. A failed parse never claims validation.
         let partial_msg = view.coverage_summary().map(|summary| {
             let entries = summary.coverage.omitted_entries;
+            if summary.decode == analyzer_core::DecodeState::Unsupported {
+                let mut facts = vec![t!("bitstream_partial_unsupported").into_owned()];
+                if entries != 0 {
+                    facts.push(t!("bitstream_partial_folded", count = entries).into_owned());
+                }
+                if summary.coverage.opaque_ranges != 0 {
+                    facts.push(
+                        t!(
+                            "bitstream_partial_opaque",
+                            count = summary.coverage.opaque_ranges
+                        )
+                        .into_owned(),
+                    );
+                }
+                if view.expansion_limited() || summary.coverage.budget_exhausted {
+                    facts.push(t!("bitstream_partial_limited_output").into_owned());
+                }
+                return facts.join(" · ");
+            }
             let ranges = summary.coverage.omitted_ranges;
             let opaque = summary.coverage.opaque_ranges;
             if opaque > 0 {

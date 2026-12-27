@@ -286,7 +286,7 @@ impl FieldQuery {
                 if let Some(page) = page
                     && !reading.read(&page, &path)
                 {
-                    reading.problem = page.unit_error(region.unit).map(str::to_owned);
+                    reading.problem = page.unit_error(region.unit).map(ToString::to_string);
                 }
             }
             Err(failure) => reading.problem = Some(super::unit::failure_message(failure)),

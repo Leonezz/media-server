@@ -203,13 +203,12 @@ pub(crate) fn inspect_unit(
             };
             let report =
                 Eac3Packet::inspect_bytes_with_options(bytes, Eac3BlockScan { cancelled }, options);
-            if matches!(report.parsed, Err(Ac3Error::Cancelled)) {
-                return Err(AudioIssue::Cancelled);
-            }
-            Ok((
-                report.tree,
-                report.parsed.err().map(|error| error.to_string()),
-            ))
+            let issue = match report.parsed {
+                Ok(_) => None,
+                Err(Ac3Error::Cancelled) => return Err(AudioIssue::Cancelled),
+                Err(error) => Some(AudioIssue::from(error).inspection_message()),
+            };
+            Ok((report.tree, issue))
         },
     )
 }

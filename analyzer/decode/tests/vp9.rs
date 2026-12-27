@@ -973,8 +973,12 @@ fn invalid_sampling_marks_the_original_field_without_losing_source_bytes() {
     let view = inspect(&s, u, None, &mut || false).unwrap();
     assert_eq!(
         view.error_message.as_deref(),
-        Some("Unsupported VP9 profile or color configuration")
+        Some("Invalid VP9 profile or color configuration")
     );
+    assert!(matches!(
+        view.error_message,
+        Some(analyzer_core::InspectMessage::Invalid(_))
+    ));
     assert_eq!(&view.raw_bytes[..], &bad[44..]);
     let node = view
         .tree

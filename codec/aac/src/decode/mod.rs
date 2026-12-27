@@ -79,7 +79,7 @@ impl Diagnostic for DecodeError {
             } => reason!("aac.checksum", bit, expected, actual),
             Self::FrameSize { bytes, limit } => reason!("aac.frame_size", bytes, limit),
             Self::Invalid { field, bit, value } => reason!("aac.invalid_field", field, bit, value),
-            Self::Unsupported { tool, bit } => reason!("aac.unsupported_tool", tool, bit),
+            Self::Unsupported { bit, .. } => reason!("aac.unsupported_tool", bit),
             Self::MissingHeader { bit } => reason!("aac.missing_header", bit),
             Self::Layout { bit, channels } => reason!("aac.channel_layout", bit, channels),
             Self::NonFinite { channel } => reason!("aac.non_finite", channel),

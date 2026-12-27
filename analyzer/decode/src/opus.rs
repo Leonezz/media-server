@@ -380,7 +380,10 @@ pub(super) fn inspect_unit(
             }
             Ok((
                 report.tree,
-                report.parsed.err().map(|error| error.to_string()),
+                report
+                    .parsed
+                    .err()
+                    .map(|error| analyzer_core::InspectMessage::Invalid(error.to_string())),
             ))
         },
     )

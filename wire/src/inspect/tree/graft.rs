@@ -8,7 +8,7 @@ use std::{borrow::Cow, ops::Range};
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
 use super::{
-    BitCoding, BitOrder, BitPos, BitSpan, FieldDescriptor, NodeId, NodeStatus, SyntaxAttachment,
+    BitCoding, BitPos, BitSpan, FieldDescriptor, NodeId, NodeStatus, SyntaxAttachment,
     SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
     builder::{MAX_DEPTH, Usage, display_bytes},
     record_escape_sorted,
@@ -251,11 +251,7 @@ impl SyntaxTree {
             self.output_budget_exhausted = true;
             if !self.has_budget_diagnostic() {
                 let end = self.root().map_or(BitPos::from_byte(0), |r| r.span.end);
-                self.diagnostics.push(SyntaxDiagnostic {
-                    node_id: NodeId(0),
-                    span: BitSpan::empty(end, BitOrder::Msb0),
-                    message: super::BUDGET_EXHAUSTED_MESSAGE.into(),
-                });
+                self.diagnostics.push(SyntaxDiagnostic::budget_notice(end));
             }
         }
     }
@@ -429,11 +425,11 @@ mod tests {
         };
         tree.nodes[1].span = BitSpan::from_byte_range(0, 4);
         for id in [4, 5] {
-            tree.diagnostics.push(SyntaxDiagnostic {
-                node_id: NodeId(id),
-                span: BitSpan::from_byte_range(id as usize, id as usize + 1),
-                message: "diagnostic".into(),
-            });
+            tree.diagnostics.push(SyntaxDiagnostic::error(
+                NodeId(id),
+                BitSpan::from_byte_range(id as usize, id as usize + 1),
+                "diagnostic".into(),
+            ));
             tree.attach_decoded(
                 NodeId(id),
                 "bytes",
@@ -529,16 +525,16 @@ mod tests {
         field.status = NodeStatus::Invalid;
         src.nodes.push(field);
         src.nodes.push(node(3, Some(0), 1));
-        src.diagnostics.push(SyntaxDiagnostic {
-            node_id: NodeId(2),
-            span: BitSpan::from_byte_range(4, 5),
-            message: "bad".into(),
-        });
-        src.diagnostics.push(SyntaxDiagnostic {
-            node_id: NodeId(3),
-            span: BitSpan::from_byte_range(0, 0),
-            message: "unselected".into(),
-        });
+        src.diagnostics.push(SyntaxDiagnostic::error(
+            NodeId(2),
+            BitSpan::from_byte_range(4, 5),
+            "bad".into(),
+        ));
+        src.diagnostics.push(SyntaxDiagnostic::error(
+            NodeId(3),
+            BitSpan::from_byte_range(0, 0),
+            "unselected".into(),
+        ));
 
         let mut tree = SyntaxTree::default();
         tree.nodes.push(node(0, None, 0));
@@ -605,11 +601,13 @@ mod tests {
         src.nodes.push(node(0, None, 0));
         src.nodes.push(node(1, Some(0), 1));
         src.output_budget_exhausted = true;
-        src.diagnostics.push(SyntaxDiagnostic {
-            node_id: NodeId(0),
-            span: BitSpan::empty(BitPos::from_byte(0), BitOrder::Msb0),
-            message: super::super::BUDGET_EXHAUSTED_MESSAGE.into(),
-        });
+        src.diagnostics
+            .push(SyntaxDiagnostic::budget_notice(BitPos::from_byte(0)));
+        src.diagnostics.push(SyntaxDiagnostic::error(
+            NodeId(1),
+            src.nodes[1].span,
+            super::super::BUDGET_EXHAUSTED_MESSAGE.into(),
+        ));
 
         let mut tree = SyntaxTree::default();
         tree.nodes.push(node(0, None, 0));
@@ -624,10 +622,16 @@ mod tests {
         .unwrap();
         assert!(tree.output_budget_exhausted);
         assert!(tree.has_budget_diagnostic());
+        assert!(tree.has_non_budget_diagnostics());
+        for diagnostic in &mut tree.diagnostics {
+            diagnostic.message.clear();
+        }
+        assert!(tree.has_budget_diagnostic());
+        assert!(tree.has_non_budget_diagnostics());
         assert_eq!(
             tree.diagnostics
                 .iter()
-                .filter(|d| d.message == super::super::BUDGET_EXHAUSTED_MESSAGE)
+                .filter(|d| d.is_budget_notice())
                 .count(),
             1
         );

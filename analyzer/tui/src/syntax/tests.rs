@@ -49,6 +49,32 @@ fn press(ui: &mut Syntax, engine: &mut WorkspaceEngine, key: KeyCode, bytes: boo
 }
 
 #[test]
+fn unsupported_tools_are_not_reported_as_damaged_input() {
+    let mut engine = flv();
+    let tab = engine.active_tab_mut();
+    let view = Arc::make_mut(tab.inspect_view.as_mut().unwrap());
+    view.error_message = Some(analyzer_core::InspectMessage::Unsupported {
+        summary: "unsupported tool".into(),
+        cause: yams_diagnostics::Reason::new("test.unsupported"),
+    });
+    view.tree.nodes[0].status = wire_codec::NodeStatus::Invalid;
+    tab.inspect_error = Some("unsupported tool".into());
+    let text = screen(&mut Syntax::default(), tab, false, 90, 8);
+    assert!(
+        text.contains("unsupported") && !text.contains("damaged"),
+        "{text}"
+    );
+    let view = Arc::make_mut(tab.inspect_view.as_mut().unwrap());
+    view.error_message = None;
+    tab.inspect_error = None;
+    let text = screen(&mut Syntax::default(), tab, false, 90, 8);
+    assert!(
+        text.contains("damaged") && !text.contains("unsupported"),
+        "{text}"
+    );
+}
+
+#[test]
 fn folding_paging_and_external_picks_share_the_apps_visible_rows() {
     let mut engine = flv();
     let mut ui = Syntax::default();
