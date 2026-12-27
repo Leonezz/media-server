@@ -88,6 +88,199 @@ fn rbsp_prefix_preserves_partial_bytes_and_escapes_across_the_boundary() {
     assert_eq!(report.tree.diagnostics[0].span.effective_bits, 40);
 }
 
+#[derive(Debug, PartialEq)]
+struct SectionWord {
+    value: u64,
+    available: usize,
+    aligned: bool,
+}
+
+impl crate::BitInspectWith<u32> for SectionWord {
+    type Error = WireCodecError;
+
+    fn decode_traced_bits_with<C: BitCursor>(c: &mut C, width: u32) -> Result<Self, Self::Error> {
+        c.scope(ScopeSpec::from_static(&CHILD_ROOT_DESC), |c| {
+            assert!(c.is_byte_aligned());
+            let available = c.available_bits_up_to(65);
+            assert!(c.has_bits(available));
+            assert!(!c.has_bits(available + 1));
+            let value = c.bits(FieldSpec::from_static(&CHILD_FIELD_DESC), width)?;
+            Ok(Self {
+                value,
+                available,
+                aligned: c.is_byte_aligned(),
+            })
+        })
+    }
+}
+
+#[test]
+fn msb_section_preserves_local_octets_and_physical_escape_positions() {
+    use crate::inspect::{OwnedRbspBitReader, TracedBitSource, inspect_rbsp_prefix};
+
+    let root = ScopeSpec::from_static(&ROOT_DESC);
+    let field = FieldSpec::from_static(&TAIL_DESC);
+    let bytes = &[0, 0, 3, 1, 0xab];
+    for (length, expected) in [(24, 0x1a), (20, 1), (16, 0), (0, 0)] {
+        let mut plain = OwnedRbspBitReader::new(bytes);
+        let mut raw = Vec::new();
+        assert_eq!(plain.bits(field, 4).unwrap(), 0);
+        let word = plain
+            .msb_section::<SectionWord, _>(length, length, |byte| raw.push(byte))
+            .unwrap();
+        let mut octets = Vec::new();
+        let (report, mut rest) = inspect_rbsp_prefix(root, bytes, |r| {
+            r.bits(field, 4)?;
+            r.msb_section::<SectionWord, _>(length, length, |byte| octets.push(byte))
+        });
+        assert_eq!(report.parsed.unwrap(), word);
+        assert_eq!(
+            word,
+            SectionWord {
+                value: expected,
+                available: length as usize,
+                aligned: length % 8 == 0
+            }
+        );
+        assert_eq!(raw, &([0, 0, 0x1a])[..(length / 8) as usize]);
+        assert_eq!(octets, raw);
+        let node = report.tree.find_by_path("inner.profile").unwrap();
+        assert_eq!(node.span.start, BitPos::new(0, 4));
+        assert_eq!(node.span.end, rest.wire_pos(0));
+        assert_eq!(node.span.effective_bits, length);
+        assert_eq!(report.tree.root().unwrap().span.effective_bits, length + 4);
+        assert_eq!(plain.wire_pos(0), rest.wire_pos(0));
+        if length > 12 {
+            assert_eq!(report.tree.ebsp_escapes, [2]);
+            assert!(matches!(
+                report.tree.node_at_bit(BitPos::new(2, 1)),
+                BitHit::EmulationPreventionByte { byte: 2, .. }
+            ));
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::new(3, 0)),
+                BitHit::Node(node.id)
+            );
+        }
+        assert_eq!(
+            rest.bits(field, 28 - length).unwrap(),
+            plain.bits(field, 28 - length).unwrap()
+        );
+        assert_eq!(rest.wire_pos(0), BitPos::new(5, 0));
+    }
+}
+
+#[test]
+fn msb_section_truncation_cannot_use_the_following_escape_or_suffix() {
+    use crate::inspect::{OwnedRbspBitReader, TracedBitSource, inspect_rbsp_prefix};
+
+    let bytes = &[0, 0, 3, 1, 0xab];
+    let root = ScopeSpec::from_static(&ROOT_DESC);
+    let field = FieldSpec::from_static(&TAIL_DESC);
+    for length in 0..=28 {
+        let mut plain = OwnedRbspBitReader::new(bytes);
+        plain.bits(field, 4).unwrap();
+        let mut raw = Vec::new();
+        let error = plain
+            .msb_section::<SectionWord, _>(length, length + 1, |b| raw.push(b))
+            .unwrap_err();
+        let mut octets = Vec::new();
+        let (report, mut rest) = inspect_rbsp_prefix(root, bytes, |r| {
+            r.bits(field, 4)?;
+            r.msb_section::<SectionWord, _>(length, length + 1, |b| octets.push(b))
+        });
+        assert!(matches!(error, WireCodecError::UnexpectedEof { .. }));
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        assert_eq!(octets, raw);
+        assert_eq!(raw.len(), length as usize / 8);
+        assert_eq!(plain.wire_pos(0), rest.wire_pos(0));
+        assert_eq!(rest.logical_bits_read(), 4 + length);
+        let node = report.tree.find_by_path("inner.profile").unwrap();
+        assert_eq!(node.status, NodeStatus::Truncated);
+        assert_eq!(node.span.effective_bits, length);
+        assert_eq!(report.tree.diagnostics.len(), 1);
+        assert_eq!(report.tree.diagnostics[0].span, node.span);
+        assert_eq!(report.tree.root().unwrap().span.end, rest.wire_pos(0));
+        if length == 12 {
+            assert_eq!(rest.wire_pos(0), BitPos::new(2, 0));
+            assert!(report.tree.ebsp_escapes.is_empty());
+        }
+        assert_eq!(
+            rest.bits(field, 28 - length).unwrap(),
+            plain.bits(field, 28 - length).unwrap()
+        );
+    }
+}
+
+#[test]
+fn msb_section_keeps_a_failed_prefix_within_its_own_budget() {
+    let root = ScopeSpec::from_static(&ROOT_DESC);
+    let bytes = Bytes::from_static(&[0x5a, 0x23, 0x40, 0x8a]);
+    for (declared, read) in [(11, 12), (13, 11), (36, 11)] {
+        let mut reader = InspectByteReader::new_root(root, bytes.clone());
+        let result = reader.msb_prefix::<4, _, _, WireCodecError, _>(root, |r| {
+            r.bits(FieldSpec::from_static(&TAIL_DESC), 2)?;
+            r.msb_section::<SectionWord, _>(declared, read, |_| {})
+        });
+        let (report, suffix) = reader.finish_prefix(result);
+        assert_eq!(suffix, bytes);
+        let error = report.parsed.unwrap_err();
+        if declared == 13 {
+            assert!(matches!(error, WireCodecError::InvalidData(_)));
+        } else {
+            assert!(matches!(error, WireCodecError::UnexpectedEof { .. }));
+        }
+        let node = report.tree.find_by_path("outer.inner.profile").unwrap();
+        assert_eq!(node.span.start, BitPos::new(0, 2));
+        assert_eq!(node.span.end, BitPos::new(1, 5));
+        assert_eq!(report.tree.root().unwrap().span.end, node.span.end);
+        if read == 12 {
+            assert_eq!(node.status, NodeStatus::Truncated);
+            assert_eq!(report.tree.diagnostics[0].span, node.span);
+        }
+    }
+}
+
+#[test]
+fn nested_msb_sections_keep_their_own_alignment_and_observers_even_when_silent() {
+    use crate::inspect::{InspectBitReader, OwnedMsbBitReader, TracedBitSource};
+    #[derive(Debug, PartialEq)]
+    struct Payload(u64, Vec<u8>);
+    impl crate::BitInspectWith<()> for Payload {
+        type Error = WireCodecError;
+        fn decode_traced_bits_with<C: BitCursor>(c: &mut C, (): ()) -> Result<Self, Self::Error> {
+            let tail = FieldSpec::from_static(&TAIL_DESC);
+            let mut inner = Vec::new();
+            c.bit(tail)?;
+            let word = c.msb_section::<SectionWord, _>(10, 10, |b| inner.push(b))?;
+            c.align_byte(FieldSpec::from_static(&PAYLOAD_DESC));
+            assert!(c.is_byte_aligned());
+            Ok(Self(word.value, inner))
+        }
+    }
+    fn parse(c: &mut impl BitCursor) -> Result<(Payload, Vec<u8>, u64), WireCodecError> {
+        let tail = FieldSpec::from_static(&TAIL_DESC);
+        c.bits(tail, 3)?;
+        let mut bytes = Vec::new();
+        let payload = c.msb_section::<Payload, _>(16, (), |b| bytes.push(b))?;
+        Ok((payload, bytes, c.bits(tail, 5)?))
+    }
+    // 101 | 1 1010_0101_10 01100 | 01110
+    let bytes = [0xba, 0x59, 0x8e];
+    let expected = (Payload(0x296, vec![0xa5]), vec![0xd2, 0xcc], 14);
+    assert_eq!(parse(&mut OwnedMsbBitReader::new(bytes)).unwrap(), expected);
+    let mut silent = InspectBitReader::new_silent(OwnedMsbBitReader::new(bytes), 9);
+    assert_eq!(parse(&mut silent).unwrap(), expected);
+    assert_eq!(silent.into_parts().0.wire_pos(9), BitPos::new(12, 0));
+    let report = inspect_rbsp(ScopeSpec::from_static(&ROOT_DESC), &bytes, |c| parse(c));
+    assert_eq!(report.parsed.unwrap(), expected);
+    let node = report.tree.find_by_path("inner.profile").unwrap();
+    assert_eq!(node.span.start, BitPos::new(0, 4));
+    assert_eq!(node.span.end, BitPos::new(1, 6));
+    let pad = report.tree.find_by_path("payload").unwrap();
+    assert_eq!(pad.span.effective_bits, 5);
+    assert_eq!(pad.span.end, BitPos::new(2, 3));
+}
+
 #[test]
 fn mounting_an_entire_rbsp_accounts_for_escapes_in_the_matching_blob_once() {
     let field = FieldSpec::from_static(&PAYLOAD_DESC);

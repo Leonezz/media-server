@@ -349,9 +349,9 @@ impl InspectByteReader {
         };
         let (scope_end, scope_eff) = if res.is_ok() {
             (BitPos::from_byte(end_byte), full_slice_logical_bits)
-        } else if failed == Some(NodeStatus::Truncated) {
-            source_after.eof_pos(start_byte as u32)
         } else {
+            // The failing field records the attempted extent. A child
+            // section may end well before this enclosing byte slice.
             (
                 source_after.wire_pos(start_byte as u32),
                 source_after.logical_bits_read(),

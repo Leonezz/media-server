@@ -214,7 +214,6 @@ impl<B: AsRef<[u8]>> RbspBitCursor for OwnedRbspBitReader<B> {
 
 impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
     const BIT_ORDER: BitOrder = BitOrder::Msb0;
-    const CONSUMES_ON_EOF: bool = true;
 
     #[inline]
     fn wire_pos(&self, base_byte: u32) -> BitPos {

@@ -1,6 +1,7 @@
 //! Bit cursor contracts and the adapter for borrowed readers.
 mod owned;
 mod rbsp;
+mod section;
 mod traced;
 
 use std::{borrow::Cow, fmt};
@@ -166,6 +167,29 @@ pub trait BitCursor: BitRead {
         f(self)
     }
 
+    /// Decode exactly `bits` in MSB-first order starting at the current
+    /// bit. The child aligns relative to its own first bit. Each complete
+    /// logical octet is also passed to `observe` (e.g. for checksums),
+    /// excluding escapes. A partial final octet is never padded or emitted.
+    /// On failure the prefix read so far, including observed octets, stays
+    /// consumed. No field may inspect or consume the enclosing suffix.
+    fn msb_section<T, Ctx>(
+        &mut self,
+        bits: u32,
+        ctx: Ctx,
+        observe: impl FnMut(u8),
+    ) -> Result<T, T::Error>
+    where
+        Self: Sized,
+        T: crate::BitInspectWith<Ctx>,
+        T::Error: From<WireCodecError>,
+    {
+        let mut child = section::Section::new(self, bits, observe);
+        let value = T::decode_traced_bits_with(&mut child, ctx)?;
+        child.finish()?;
+        Ok(value)
+    }
+
     /// Emit a zero-bit computed metadata node when inspecting; completely elided on hot paths.
     #[inline(always)]
     fn computed<F>(&mut self, _spec: ComputedSpec, _f: F)
@@ -267,9 +291,6 @@ impl<R: BitRead + ?Sized> BitCursor for BitReadCursor<'_, R> {}
 
 pub trait TracedBitSource: BitRead {
     const BIT_ORDER: BitOrder;
-    /// Streaming readers stop at the actual failed read, which may be the
-    /// end of a bounded child rather than the end of its enclosing stream.
-    const CONSUMES_ON_EOF: bool = false;
 
     fn wire_pos(&self, base_byte: u32) -> BitPos;
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32);

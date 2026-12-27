@@ -256,14 +256,10 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         } else {
             None
         };
-        let (end, end_logical) = if failed == Some(NodeStatus::Truncated) && !S::CONSUMES_ON_EOF {
-            self.source.eof_pos(self.base_byte)
-        } else {
-            (
-                self.source.wire_pos(self.base_byte),
-                self.source.logical_bits_read(),
-            )
-        };
+        // exit_scope already includes diagnostic spans beyond the committed
+        // prefix. A bounded child's EOF is not necessarily this source's EOF.
+        let end = self.source.wire_pos(self.base_byte);
+        let end_logical = self.source.logical_bits_read();
         if let Err(ref err) = res
             && self.builder.diagnostics_len() == diags_before
         {
@@ -531,6 +527,31 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
         F: FnOnce(&mut Self) -> Result<T, E>,
     {
         self.run_scope(scope.scope_descriptor(), Some(index), f)
+    }
+
+    fn msb_section<T, Ctx>(
+        &mut self,
+        bits: u32,
+        ctx: Ctx,
+        observe: impl FnMut(u8),
+    ) -> Result<T, T::Error>
+    where
+        T: crate::BitInspectWith<Ctx>,
+        T::Error: From<WireCodecError>,
+    {
+        let source = super::section::Section::new(&mut self.source, bits, observe);
+        let mut child = InspectBitReader {
+            source,
+            base_byte: self.base_byte,
+            builder: std::mem::take(&mut self.builder),
+            silent: self.silent,
+        };
+        let result = T::decode_traced_bits_with(&mut child, ctx);
+        let (source, builder) = child.into_parts();
+        self.builder = builder;
+        let value = result?;
+        source.finish()?;
+        Ok(value)
     }
 
     fn computed<F>(&mut self, spec: ComputedSpec, f: F)
