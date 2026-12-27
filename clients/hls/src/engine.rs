@@ -19,7 +19,7 @@ use httpfmp4_client::{
 use media_core::{
     MediaFrame, StreamMetadata, SubtitleFormat, TimedStreamEvent, TimedSubtitleSample,
 };
-use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
+use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig, track::ManifestCodecs};
 use scte35_formats::{SCTE35_SCHEME_ID_URI, SpliceCommand, SpliceInfoSection, decode_hex_0x};
 use tokio_util::bytes::Bytes;
 use url::Url;
@@ -35,8 +35,8 @@ mod segments;
 mod selection;
 mod switch;
 
+use selection::{MasterTargets, with_ll_hls_query};
 pub use selection::{has_ll_hls_blocking_query, resolve_hls_url, strip_hls_query};
-use selection::{resolve_master_targets, resolve_subtitle_rendition, with_ll_hls_query};
 use switch::PendingVariant;
 
 const MIN_RELOAD_DELAY: Duration = Duration::from_millis(150);
@@ -398,6 +398,7 @@ fn parse_key_kid(uri: Option<&str>) -> Option<[u8; 16]> {
 struct HlsTrackState {
     role: HlsTrackRole,
     demux: HttpFmp4DemuxEngine,
+    codecs: ManifestCodecs,
     media_url: Option<Url>,
     last_media: Option<(Url, MediaPlaylist)>,
     committed_init: Option<HlsInit>,
@@ -438,6 +439,7 @@ impl HlsTrackState {
         Self {
             role,
             demux,
+            codecs: ManifestCodecs::default(),
             media_url: None,
             last_media: None,
             committed_init: None,
@@ -1173,15 +1175,31 @@ impl HlsPullEngine {
                 for key in &master.session_keys {
                     validate_hls_key(key, Some(&self.demux_config.demux.cenc_keys))?;
                 }
-                let (primary_url, audio_url) =
-                    resolve_master_targets(self.preferred_layer.as_deref(), fetched_url, &master)?;
+                let MasterTargets {
+                    primary: primary_url,
+                    audio: audio_url,
+                    codecs,
+                    subtitles,
+                } = self.resolve_master_targets(
+                    self.preferred_layer.as_deref(),
+                    fetched_url,
+                    &master,
+                )?;
                 if self.pull_subtitles {
-                    let subtitles = resolve_subtitle_rendition(
-                        self.preferred_layer.as_deref(),
-                        fetched_url,
-                        &master,
-                    )?;
                     self.commit_subtitles(subtitles);
+                }
+                if self.primary.codecs != codecs {
+                    // A new master may keep the same map URL or even change
+                    // transport. Require a fresh initialization in either case.
+                    self.primary.committed_init = None;
+                    self.primary.latest_observed_map = None;
+                    self.primary.codecs = codecs;
+                    if self.primary.demux.is_mpegts() {
+                        self.primary
+                            .demux
+                            .adopt(self.purpose.hls_demux(self.demux_config.clone()));
+                    }
+                    self.primary.demux.set_manifest_codecs(codecs);
                 }
                 self.master_url = Some(fetched_url.clone());
                 self.master = Some(master);

@@ -136,12 +136,26 @@ async fn announced_vvc_and_av2_with_aac_require_explicit_audio_only_playback() {
     let task = tokio::spawn(async move { center.run().await.unwrap() });
     let packager = CmafPackagerManager::default();
     let app = build_test_app(&handle, packager.clone(), Default::default());
-    for (codec, auto_status) in [
-        (VideoCodecCommon::VVC, StatusCode::NOT_ACCEPTABLE),
-        (VideoCodecCommon::AV2, StatusCode::NOT_ACCEPTABLE),
+    for (codec, auto_status, video_status) in [
+        // VVC has no delivery profile. AV2 can activate if the publisher
+        // supplies a sample before the initialization deadline.
+        (
+            VideoCodecCommon::VVC,
+            StatusCode::NOT_ACCEPTABLE,
+            StatusCode::NOT_ACCEPTABLE,
+        ),
+        (
+            VideoCodecCommon::AV2,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
         // Legacy FLV announcements have no sample representation and keep
         // their existing fallback to the playable AAC track.
-        (VideoCodecCommon::SorensonH263, StatusCode::OK),
+        (
+            VideoCodecCommon::SorensonH263,
+            StatusCode::OK,
+            StatusCode::NOT_ACCEPTABLE,
+        ),
     ] {
         let sid = StreamIdentifier::new("live".into(), "mixed".into()).unwrap();
         let mut req = PublishRequest::new(PublishProtocol::RTSP, sid);
@@ -168,7 +182,7 @@ async fn announced_vvc_and_av2_with_aac_require_explicit_audio_only_playback() {
             .oneshot(get_req("/fmp4/v1/live/mixed.mp4?tracks=video"))
             .await
             .unwrap();
-        assert_eq!(video.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(video.status(), video_status, "{codec:?} video-only");
         for path in [
             "/hls/v1/live/mixed/master.m3u8?tracks=audio",
             "/dash/v1/live/mixed/manifest.mpd?tracks=audio",
@@ -197,6 +211,92 @@ async fn announced_vvc_and_av2_with_aac_require_explicit_audio_only_playback() {
             8
         );
     }
+    packager.shutdown_and_wait().await;
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn httpfmp4_av2_starts_on_the_activated_sample_and_rejects_a_new_sequence() {
+    use codec_common::video::reader::parse_to_nal_units;
+    use mp4_adapter::errors::Mp4AdapterError;
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let task = tokio::spawn(async move { center.run().await.unwrap() });
+    let packager = CmafPackagerManager::default();
+    let app = build_test_app(&handle, packager.clone(), Default::default());
+    let sid = StreamIdentifier::new("live".into(), "av2".into()).unwrap();
+    let mut publisher = handle
+        .publish(PublishRequest::new(PublishProtocol::RTSP, sid))
+        .await
+        .unwrap();
+    publisher.ignore_control();
+    let send_key = |bytes: &'static [u8], timestamp_nano| {
+        let payload = parse_to_nal_units(bytes, VideoCodecCommon::AV2, None).unwrap();
+        let VideoFrameUnit::Av2 { unit } = &payload else {
+            panic!()
+        };
+        [
+            MediaFrame::VideoConfig {
+                timestamp_nano,
+                config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+                layer_id: None,
+            },
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AV2,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(timestamp_nano),
+                ),
+                payload,
+            },
+        ]
+    };
+    let ivf = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+    let gray = include_bytes!("../../../codec/av2/tests/data/gray.obu");
+    for frame in send_key(&ivf[44..286], 0) {
+        publisher.send(frame).await.unwrap();
+    }
+    send_aac(&publisher, 1).await;
+    let response = app.oneshot(get_req("/fmp4/v1/live/av2.mp4")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut demux = Fmp4StreamDemuxEngine::new(Default::default());
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !out.iter().any(MediaFrame::is_video_key_frame) {
+            let bytes = body.next().await.unwrap().unwrap();
+            demux.push_bytes(&bytes, &mut out).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let info = demux.file_info().unwrap();
+    assert_eq!(info.video_codec, Some(VideoCodecCommon::AV2));
+    assert_eq!(info.audio_codec, Some(AudioCodecCommon::AAC));
+    assert_eq!((info.width, info.height), (Some(128), Some(96)));
+    for frame in send_key(gray, 40_000_000) {
+        publisher.send(frame).await.unwrap();
+    }
+    publisher.close().await.unwrap();
+    let err = loop {
+        if let Err(err) = body
+            .next()
+            .await
+            .expect("the replacement sequence must fail")
+        {
+            break err;
+        }
+    };
+    assert!(matches!(
+        yams_diagnostics::find_source::<HttpFmp4SessionError>(&err),
+        Some(HttpFmp4SessionError::Mux(_))
+    ));
+    assert!(matches!(
+        yams_diagnostics::find_source::<Mp4AdapterError>(&err),
+        Some(Mp4AdapterError::VideoConfigurationChanged)
+    ));
+    assert!(body.next().await.is_none());
     packager.shutdown_and_wait().await;
     task.abort();
 }

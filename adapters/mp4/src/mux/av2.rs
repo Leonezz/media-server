@@ -1,0 +1,358 @@
+//! An AV2 file description is incomplete until a sample activates the
+//! announced headers and establishes its cropped display dimensions.
+
+use bytes::Bytes;
+use codec_av2::{
+    assembly::{Av2AssemblyPosition, Av2FrameConfig, Av2TemporalAssembler, Av2TemporalUnit},
+    obu::{Av2ObuType, GLOBAL_XLAYER_ID},
+    seq::Av2ChromaFormat,
+};
+use codec_common::video::VideoCodecCommon;
+use mp4_formats::boxes::{
+    Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
+    InBandAv2CodecConfigurationBox, OutOfBandAv2CodecConfigurationBox, PixelChannelId,
+    PixelSubsampling, SampleEntry, VisualSampleEntryHeader, VisualSampleExtensions,
+};
+use wire_codec::WireEncode;
+
+use super::MuxVideoConfig;
+use crate::{
+    av2,
+    errors::{Mp4AdapterError, Mp4AdapterResult},
+};
+
+/// State is committed after writing a sample or appending it to a fragment.
+pub(super) struct Av2Track {
+    kind: Av2SampleEntryKind,
+    plan: Option<Box<Plan>>,
+}
+
+struct Plan {
+    layer: Option<String>,
+    expected: Av2FrameConfig,
+    binding: Av2CodecConfiguration,
+    presentation: av2::Presentation,
+    pixels: Av2PixelInformationBox,
+    active: Option<Continuation>,
+}
+
+// A raw MP4 sample has no upstream assembly identity. Preserve its physical
+// parameter bank without claiming it was assembled by the typed source.
+pub(super) struct Continuation {
+    assembler: Av2TemporalAssembler,
+    source: Option<Av2AssemblyPosition>,
+}
+
+pub(super) struct Prepared {
+    pub payload: Bytes,
+    pub description: Option<MuxVideoConfig>,
+    pub continuation: Continuation,
+}
+
+impl super::FragmentMux {
+    /// The initialization describes only a fixed av2C sequence or au2C
+    /// maxima. MFH selection and subsequent changes also depend on media.
+    pub(crate) fn av2_config_requires_sample(&self) -> bool {
+        self.av2.plan.as_ref().is_some_and(|plan| {
+            self.av2.kind == Av2SampleEntryKind::Au02
+                || plan.expected.multi_frame().is_some()
+                || plan.active.is_some()
+        })
+    }
+}
+
+impl Av2Track {
+    pub fn new(kind: Av2SampleEntryKind) -> Self {
+        Self { kind, plan: None }
+    }
+
+    pub fn other_layer(&self, layer: Option<&str>) -> bool {
+        self.plan
+            .as_ref()
+            .is_some_and(|p| p.layer.as_deref() != layer)
+    }
+
+    pub fn configured(&self) -> bool {
+        self.plan.is_some()
+    }
+
+    pub fn configure(
+        &mut self,
+        config: &Av2FrameConfig,
+        layer: Option<String>,
+        frozen: bool,
+    ) -> Mp4AdapterResult<bool> {
+        let presentation = av2::Presentation::from_config(config)?;
+        if let Some(p) = &self.plan
+            && p.expected.same_coding_parameters(config)
+            && p.presentation == presentation
+        {
+            return Ok(false);
+        }
+        let seq = &config.syntax().prefix;
+        // §3.2.2.2: MFH records must stay in the sample for both entries.
+        let binding =
+            match self.kind {
+                Av2SampleEntryKind::Av02 => Av2CodecConfiguration::try_from(
+                    OutOfBandAv2CodecConfigurationBox::try_new(vec![config.sequence().clone()])?,
+                )?,
+                Av2SampleEntryKind::Au02 => InBandAv2CodecConfigurationBox {
+                    max_profile_idc: seq.seq_profile_idc,
+                    max_level_idx: seq.seq_level_idx,
+                    max_tier: seq.seq_tier,
+                }
+                .into(),
+            };
+        av2::validate_description(&binding)?;
+        let chroma = presentation
+            .chroma
+            .map(|position| PixelSubsampling::for_av2_chroma(seq.chroma_format_idc, position))
+            .transpose()?;
+        let channels = [
+            PixelChannelId::FirstColour,
+            PixelChannelId::SecondColour,
+            PixelChannelId::ThirdColour,
+        ];
+        let count = if seq.chroma_format_idc == Av2ChromaFormat::Monochrome {
+            1
+        } else {
+            3
+        };
+        let pixels = Av2PixelInformationBox::try_new(
+            seq.bit_depth_idc,
+            channels[..count]
+                .iter()
+                .map(|&channel_idc| Av2PixelChannel {
+                    channel_idc,
+                    subsampling: if channel_idc == PixelChannelId::FirstColour {
+                        None
+                    } else {
+                        chroma
+                    },
+                    channel_label: None,
+                })
+                .collect(),
+        )?;
+        if let Some(previous) = self.plan.as_mut()
+            && previous.binding == binding
+            && previous.presentation == presentation
+            && previous.pixels == pixels
+        {
+            previous.expected = config.clone();
+            return Ok(true);
+        }
+        if frozen {
+            return Err(Mp4AdapterError::VideoConfigurationChanged);
+        }
+        self.plan = Some(Box::new(Plan {
+            layer,
+            expected: config.clone(),
+            binding,
+            presentation,
+            pixels,
+            active: None,
+        }));
+        Ok(true)
+    }
+
+    fn current(&self) -> Mp4AdapterResult<&Plan> {
+        self.plan.as_deref().ok_or_else(|| {
+            Mp4AdapterError::UnsupportedCodec(
+                "AV2 sample requires an active video configuration".into(),
+            )
+        })
+    }
+
+    pub fn prepare(
+        &self,
+        unit: &Av2TemporalUnit,
+        is_sync: bool,
+        current: Option<&MuxVideoConfig>,
+    ) -> Mp4AdapterResult<Prepared> {
+        let plan = self.current()?;
+        let activated = av2::active(unit)?;
+        plan.validate_input(activated)?;
+        // Reassembling the surviving records would otherwise make a lost
+        // reference frame (or an unrelated branch) look contiguous.
+        if !unit.is_closed_random_access()
+            && let Some(source) = plan.active.as_ref().and_then(|last| last.source.as_ref())
+            && !unit.follows(source)
+        {
+            return Err(Mp4AdapterError::Av2Discontinuity);
+        }
+        let mut records = Vec::with_capacity(unit.obus().len());
+        for record in unit.obus() {
+            match record.obu.header().obu_type {
+                Av2ObuType::TemporalDelimiter | Av2ObuType::Padding => continue,
+                Av2ObuType::ContentInterpretation => {
+                    av2::single_layer(&record.obu)?;
+                    if record.obu.content_interpretation() != activated.content_interpretation() {
+                        return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+                    }
+                }
+                _ => records.push(record.obu.clone()),
+            }
+        }
+        if unit.is_closed_random_access() || plan.active.is_none() {
+            // Repackage externally assembled TUs. The sequence follows global
+            // metadata and precedes all per-frame parameters in the base layer.
+            if self.kind == Av2SampleEntryKind::Au02
+                && !records.iter().any(|o| o.sequence_header().is_some())
+            {
+                let index = records.partition_point(|o| o.header().xlayer_id() == GLOBAL_XLAYER_ID);
+                records.insert(index, activated.sequence().clone());
+            }
+            if let Some(mfh) = activated.multi_frame()
+                && !records.iter().any(|o| o.multi_frame_header().is_some())
+            {
+                let index = records.partition_point(|o| {
+                    o.header().xlayer_id() == GLOBAL_XLAYER_ID || o.sequence_header().is_some()
+                });
+                records.insert(index, mfh.clone());
+            }
+        }
+        let sample = Av2Sample::try_new(records, &plan.binding)?;
+        // The constructor has checked that every optional copy is bit-exact
+        // and in order. This file plan places only the sequence in av2C.
+        let sample = if self.kind == Av2SampleEntryKind::Av02
+            && sample.obus().iter().any(|o| o.sequence_header().is_some())
+        {
+            let mut records = sample.into_obus();
+            records.retain(|o| o.sequence_header().is_none());
+            Av2Sample::try_new(records, &plan.binding)?
+        } else {
+            sample
+        };
+        let mut assembler = plan.candidate()?;
+        let payload = sample.encode_to_bytes()?;
+        let projected = av2::assemble(&mut assembler, sample, Some(&plan.pixels), 0)?;
+        let continuation = Continuation {
+            assembler,
+            source: Some(unit.position()),
+        };
+        plan.finish(projected, continuation, payload, is_sync, current)
+    }
+
+    /// A raw remux sample already has the MP4 representation. Never repair
+    /// a missing in-band header or strip a forbidden delimiter from it.
+    pub fn prepare_raw(
+        &self,
+        config: &Av2FrameConfig,
+        payload: Bytes,
+        is_sync: bool,
+        current: Option<&MuxVideoConfig>,
+    ) -> Mp4AdapterResult<Prepared> {
+        let plan = self.current()?;
+        plan.validate_input(config)?;
+        let mut assembler = plan.candidate()?;
+        let unit = av2::decode(
+            &mut assembler,
+            &plan.binding,
+            Some(&plan.pixels),
+            0,
+            payload.clone(),
+        )?;
+        let continuation = Continuation {
+            assembler,
+            source: None,
+        };
+        plan.finish(unit, continuation, payload, is_sync, current)
+    }
+
+    pub fn commit(&mut self, continuation: Continuation) {
+        self.plan.as_mut().expect("prepared AV2 track").active = Some(continuation);
+    }
+}
+
+impl Plan {
+    fn validate_input(&self, config: &Av2FrameConfig) -> Mp4AdapterResult<()> {
+        if !self.expected.same_coding_parameters(config)
+            || self.presentation != av2::Presentation::from_config(config)?
+        {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+        Ok(())
+    }
+
+    fn candidate(&self) -> Mp4AdapterResult<Av2TemporalAssembler> {
+        match self.active.as_ref() {
+            Some(active) => Ok(active.assembler.clone()),
+            None => av2::bind(&self.binding, 0),
+        }
+    }
+
+    fn finish(
+        &self,
+        unit: Av2TemporalUnit,
+        continuation: Continuation,
+        payload: Bytes,
+        is_sync: bool,
+        current: Option<&MuxVideoConfig>,
+    ) -> Mp4AdapterResult<Prepared> {
+        // The input presentation was checked against the frozen plan before
+        // projection. CI never appears in the reconstructed physical sample.
+        if !self.expected.same_coding_parameters(av2::active(&unit)?) {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+        if unit.is_closed_random_access() != is_sync {
+            return Err(Mp4AdapterError::Av2SyncMismatch);
+        }
+        let previous = current.and_then(|v| match &v.entry {
+            SampleEntry::Av2 { visual, .. } => {
+                Some((u32::from(visual.width), u32::from(visual.height)))
+            }
+            _ => None,
+        });
+        let size = unit.display_size();
+        let description = if self.active.is_none() || (size.is_some() && size != previous) {
+            if !is_sync {
+                return Err(Mp4AdapterError::UnsupportedCodec(
+                    "starting an AV2 sample description requires a closed random access point"
+                        .into(),
+                ));
+            }
+            let (width, height) = size.ok_or_else(|| {
+                Mp4AdapterError::UnsupportedCodec(
+                    "AV2 display dimensions require decoder state".into(),
+                )
+            })?;
+            Some(self.description(width, height)?)
+        } else {
+            None
+        };
+        Ok(Prepared {
+            payload,
+            description,
+            continuation,
+        })
+    }
+
+    fn description(&self, width: u32, height: u32) -> Mp4AdapterResult<MuxVideoConfig> {
+        let dimension = |n| {
+            u16::try_from(n).map_err(|_| {
+                Mp4AdapterError::InvalidSampleTable("AV2 display dimension exceeds u16".into())
+            })
+        };
+        let visual_ext = VisualSampleExtensions {
+            colr: Some(self.presentation.colr()),
+            ..Default::default()
+        };
+        self.binding.check_pixi(Some(&self.pixels), &visual_ext)?;
+        Ok(MuxVideoConfig {
+            codec: VideoCodecCommon::AV2,
+            entry: SampleEntry::Av2 {
+                visual: VisualSampleEntryHeader::new(dimension(width)?, dimension(height)?),
+                config: self.binding.clone(),
+                pixi: Some(self.pixels.clone()),
+                additional_colr: Vec::new(),
+                pasp: self.presentation.pasp,
+                btrt: None,
+                visual_ext,
+            },
+            width,
+            height,
+            selected_layer: self.layer.clone(),
+            cenc_params: None,
+        })
+    }
+}

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use media_core::MediaFrame;
 use mp4_formats::{
-    boxes::EventMessageBox,
+    boxes::{Av2SampleEntryKind, EventMessageBox},
     fourcc::FourCC,
     header::{FullBoxHeader, encode_box},
 };
@@ -96,6 +96,9 @@ pub struct Fmp4MuxPushTrace {
     /// Whether `frame` was accepted into the muxer rather than ignored (e.g. disabled track,
     /// unselected simulcast layer, missing config, duplicate config, or metadata).
     pub accepted: bool,
+    /// Accepted video configuration whose activation depends on the next
+    /// sample. A transport trace must not attribute it to the init alone.
+    pub video_config_requires_sample: bool,
     /// Chunks flushed *before* `frame` was buffered (e.g. closing the previous GOP right before a new IDR).
     pub chunks_before_frame: Vec<Fmp4EmittedChunk>,
     /// Chunks flushed *after* `frame` was buffered/applied (including `frame` itself when it is a sample).
@@ -157,7 +160,16 @@ pub struct Fmp4StreamMuxEngine {
 
 impl Fmp4StreamMuxEngine {
     pub fn new(config: Fmp4StreamMuxConfig) -> Mp4AdapterResult<Self> {
-        Self::with_kind(config, InitKind::Fmp4)
+        Self::new_with_av2_entry(config, Av2SampleEntryKind::Av02)
+    }
+
+    /// Select the AV2 binding for continuous fMP4 delivery. CMAF ingest
+    /// uses a fixed out-of-band sequence declaration.
+    pub fn new_with_av2_entry(
+        config: Fmp4StreamMuxConfig,
+        kind: Av2SampleEntryKind,
+    ) -> Mp4AdapterResult<Self> {
+        Self::with_kind(config, InitKind::Fmp4(kind))
     }
 
     /// Apply CMAF profile checks before a track or sample enters the muxer.
@@ -318,6 +330,8 @@ impl Fmp4StreamMuxEngine {
         let flush = match self.mux.select(frame)? {
             Input::Ignored => return Ok(trace),
             Input::Configured => {
+                trace.video_config_requires_sample =
+                    frame.is_video() && self.mux.av2_config_requires_sample();
                 let latest = [self.mux.video.samples.last(), self.mux.audio.samples.last()]
                     .into_iter()
                     .flatten()
@@ -484,6 +498,11 @@ impl Fmp4StreamMuxEngine {
 
     /// Force flush any buffered samples as discrete `[ftyp][moov]` / `[moof][mdat]` chunks.
     pub fn flush_traced(&mut self) -> Mp4AdapterResult<Vec<Fmp4EmittedChunk>> {
+        if self.mux.waiting_for_av2() {
+            return Err(Mp4AdapterError::InvalidFragment(
+                "AV2 initialization has no video sample".into(),
+            ));
+        }
         let mut chunks = Vec::new();
         self.emit_pending_chunks(Boundary::default(), &mut chunks)?;
         Ok(chunks)

@@ -17,6 +17,12 @@ use wire_codec::{ByteReader, WireDecode};
 
 use crate::errors::CmafClientResult;
 
+struct PendingVideo {
+    sequence: u64,
+    keyframe: bool,
+    in_band_config: Option<u64>,
+}
+
 /// Sans-I/O CMAF HTTP ingest mux engine wrapping [`Fmp4StreamMuxEngine`] with [`WireTap`].
 pub struct CmafIngestMuxEngine {
     mux: Fmp4StreamMuxEngine,
@@ -25,7 +31,9 @@ pub struct CmafIngestMuxEngine {
     first_buffered_at: Option<Instant>,
     // Only the last accepted config of each track is described by moov.
     pending_init_frames: SmallVec<[(u64, bool); 2]>,
-    pending_video: VecDeque<(u64, bool)>,
+    init_units: SmallVec<[TapUnitId; 4]>,
+    pending_video_config: Option<u64>,
+    pending_video: VecDeque<PendingVideo>,
     pending_audio: VecDeque<u64>,
 }
 
@@ -37,6 +45,8 @@ impl CmafIngestMuxEngine {
             frames_published: 0,
             first_buffered_at: None,
             pending_init_frames: SmallVec::new(),
+            init_units: SmallVec::new(),
+            pending_video_config: None,
             pending_video: VecDeque::new(),
             pending_audio: VecDeque::new(),
         })
@@ -75,13 +85,26 @@ impl CmafIngestMuxEngine {
             }
             if T::ENABLED {
                 let seq = self.sequencer.next_frame_seq();
-                if frame.is_sequence_header() {
+                if trace.video_config_requires_sample {
+                    // The sequence goes into av2C, but the selected
+                    // multi-frame header is carried by the next sample.
+                    if self.pending_video.is_empty() {
+                        self.pending_init_frames.retain(|(_, video)| !*video);
+                    }
+                    self.pending_video_config = Some(seq);
+                } else if frame.is_sequence_header() {
                     let video = frame.is_video();
+                    if video {
+                        self.pending_video_config = None;
+                    }
                     self.pending_init_frames.retain(|(_, v)| *v != video);
                     self.pending_init_frames.push((seq, video));
                 } else if frame.is_video() {
-                    self.pending_video
-                        .push_back((seq, frame.is_video_key_frame()));
+                    self.pending_video.push_back(PendingVideo {
+                        sequence: seq,
+                        keyframe: frame.is_video_key_frame(),
+                        in_band_config: self.pending_video_config.take(),
+                    });
                 } else {
                     self.pending_audio.push_back(seq);
                 }
@@ -160,7 +183,7 @@ impl CmafIngestMuxEngine {
             pos += total_sz;
         }
 
-        let mut emit = |frame_seq, is_keyframe| {
+        let mut emit = |frame_seq, is_keyframe, units: &SmallVec<[TapUnitId; 4]>| {
             if !units.is_empty() {
                 tap.on_event(
                     now,
@@ -176,8 +199,9 @@ impl CmafIngestMuxEngine {
         };
         if chunk.is_init {
             for (seq, _) in self.pending_init_frames.drain(..) {
-                emit(seq, true);
+                emit(seq, true, &units);
             }
+            self.init_units = units;
             return;
         }
 
@@ -187,17 +211,25 @@ impl CmafIngestMuxEngine {
             .pending_audio
             .drain(..chunk.audio_samples.min(self.pending_audio.len()))
             .peekable();
-        for (seq, keyframe) in self
+        for video in self
             .pending_video
             .drain(..chunk.video_samples.min(self.pending_video.len()))
         {
-            while let Some(earlier) = audio.next_if(|&a| a < seq) {
-                emit(earlier, false);
+            if let Some(config) = video.in_band_config {
+                while let Some(earlier) = audio.next_if(|&a| a < config) {
+                    emit(earlier, false, &units);
+                }
+                let mut sources = self.init_units.clone();
+                sources.extend_from_slice(&units);
+                emit(config, true, &sources);
             }
-            emit(seq, keyframe);
+            while let Some(earlier) = audio.next_if(|&a| a < video.sequence) {
+                emit(earlier, false, &units);
+            }
+            emit(video.sequence, video.keyframe, &units);
         }
         for seq in audio {
-            emit(seq, false);
+            emit(seq, false, &units);
         }
     }
 }
@@ -266,6 +298,97 @@ mod tests {
                 nal_units: vec![nal],
             },
         }
+    }
+
+    #[test]
+    fn av2_config_with_multi_frame_header_traces_both_the_init_and_its_sample() {
+        use codec_av2::{
+            assembly::Av2TemporalAssembler,
+            obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
+        };
+        use mp4_adapter::errors::Mp4AdapterError;
+
+        let ivf = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+        let seq = Av2Obu::decode_exact(&ivf[46..68]).unwrap();
+        let mfh = Av2Obu::try_new(
+            Av2ObuHeader::new(Av2ObuType::MultiFrameHeader),
+            Bytes::from_static(&[0xee, 0xe7, 0xe5, 0xe2]),
+        )
+        .unwrap();
+        let key = Av2Obu::try_new(
+            Av2ObuHeader::new(Av2ObuType::ClosedLoopKey),
+            Bytes::from_static(&[0xa3, 0x04, 0x1f, 0, 0, 0, 0xb0]),
+        )
+        .unwrap();
+        let mut source = Av2TemporalAssembler::default();
+        source.install_external_parameters(46, &[seq, mfh]).unwrap();
+        let unit = source.assemble_external_unit(100, vec![key]).unwrap();
+        let config = MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+            layer_id: None,
+        };
+        let mut mux = CmafIngestMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_audio: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let now = Instant::now();
+        let mut tap = CollectTap::default();
+        mux.push_frame(&config, now, &mut tap).unwrap();
+        assert!(mux.pending_init_frames.is_empty());
+        assert_eq!(mux.pending_video_config, Some(0));
+        mux.push_frame(
+            &MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AV2,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(0),
+                ),
+                payload: VideoFrameUnit::Av2 {
+                    unit: Box::new(unit),
+                },
+            },
+            now,
+            &mut tap,
+        )
+        .unwrap();
+        mux.flush(now, &mut tap).unwrap();
+        let sources: Vec<_> = tap
+            .0
+            .iter()
+            .filter_map(|event| match event {
+                TapEvent::Qos(TapQosEvent::FrameLineage {
+                    frame_seq, units, ..
+                }) => Some((*frame_seq, units.as_slice())),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(sources.as_slice(), [(0, config), (1, sample)]
+            if config.len() == 4 && &config[2..] == *sample));
+        assert!(mux.pending_video_config.is_none());
+
+        let count = tap.0.len();
+        let gray = include_bytes!("../../../codec/av2/tests/data/gray.obu");
+        let VideoFrameUnit::Av2 { unit } =
+            codec_common::video::reader::parse_to_nal_units(gray, VideoCodecCommon::AV2, None)
+                .unwrap()
+        else {
+            panic!()
+        };
+        let changed = MediaFrame::VideoConfig {
+            timestamp_nano: 40_000_000,
+            config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+            layer_id: None,
+        };
+        assert!(matches!(
+            mux.push_frame(&changed, now, &mut tap),
+            Err(crate::errors::CmafClientError::Mp4Adapter(
+                Mp4AdapterError::VideoConfigurationChanged
+            ))
+        ));
+        assert_eq!(tap.0.len(), count);
+        assert_eq!(mux.frames_published(), 1);
     }
 
     #[test]

@@ -809,6 +809,42 @@ fn av2_first_colour_uses_the_full_resolution_grid_in_yuv420() {
 
 #[cfg(feature = "av2")]
 #[test]
+fn av2_chroma_positions_follow_the_coordinates_of_each_pixel_grid() {
+    use codec_av2::content::Av2ChromaPosition;
+    use mp4_formats::boxes::PixelSubsampling;
+
+    let read = |a, b| {
+        let raw = [0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x62, a, 0x82, b];
+        let pixi = Av2PixelInformationBox::decode_exact(&raw[..]).unwrap();
+        assert_eq!(pixi.encode_to_vec().unwrap(), raw);
+        pixi.av2_chroma_position()
+    };
+    // MPEG w25891 Table XX2: six positions in 4:2:0, two horizontally
+    // distinct positions in 4:2:2, one coincident grid in 4:4:4.
+    for i in 0..=5 {
+        let position = Av2ChromaPosition::try_from(i).unwrap();
+        let mapped = PixelSubsampling::for_av2_chroma(Av2ChromaFormat::Yuv420, position).unwrap();
+        assert_eq!(
+            (mapped.subsampling_type, mapped.subsampling_location),
+            (2, i)
+        );
+        assert_eq!(read(0x20 + i, 0x20 + i).unwrap(), Some(position));
+        let horizontal = Av2ChromaPosition::try_from(i % 2).unwrap();
+        assert_eq!(read(0x10 + i, 0x10 + i % 2).unwrap(), Some(horizontal));
+        assert_eq!(read(0, i).unwrap(), None);
+        assert_eq!(
+            PixelSubsampling::for_av2_chroma(Av2ChromaFormat::Yuv422, position).is_ok(),
+            i < 2
+        );
+        assert!(PixelSubsampling::for_av2_chroma(Av2ChromaFormat::Yuv444, position).is_err());
+    }
+    assert!(read(0x20, 0x21).is_err());
+    assert!(read(0x27, 0x27).is_err());
+    assert!(read(0x11, 0x14).is_err());
+}
+
+#[cfg(feature = "av2")]
+#[test]
 fn extended_pixi_flags_labels_matching_and_atomic_write() {
     let labelled = [0, 0, 0, 1, 1, 10, 0x23, 0x12, b'Y', 0];
     let report = Av2PixelInformationBox::inspect_slice(&labelled);

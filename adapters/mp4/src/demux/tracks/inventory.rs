@@ -121,10 +121,24 @@ impl SampleInterpreter {
     /// A lost or uninterpretable sample can contain in-band updates. Keep
     /// the previous generation for history only, until a new valid sample.
     pub fn invalidate(&mut self) {
-        self.track.needs_configuration = true;
+        self.track.invalidate();
     }
 
     pub fn interpret(
+        &mut self,
+        raw: Bytes,
+        sample: IndexedSample,
+        span: SourceSpan,
+        timeline_shift_ns: i128,
+    ) -> Mp4AdapterResult<InterpretedSample> {
+        let result = self.try_interpret(raw, sample, span, timeline_shift_ns);
+        if result.is_err() && self.track.av2.is_some() {
+            self.track.invalidate();
+        }
+        result
+    }
+
+    fn try_interpret(
         &mut self,
         raw: Bytes,
         sample: IndexedSample,

@@ -264,6 +264,35 @@ async fn run_dash_pull_suite<B: HttpClientBackend>(low_latency: bool) {
     );
 }
 
+#[path = "../../httpfmp4/tests/fixtures/av2_manifest.rs"]
+mod av2_manifest;
+
+#[tokio::test]
+async fn e2e_av2_dash_standard_and_low_latency() {
+    for low_latency in [false, true] {
+        let report = av2_manifest::round_trip(
+            client_utils::tap::ManifestKind::DashMpd,
+            |url, tap, mut sink| async move {
+                DashClient::<NativeHttp1Backend>::new(DashClientConfig {
+                    low_latency,
+                    session: SessionOptions::ordered(),
+                    ..Default::default()
+                })
+                .with_tap(tap)
+                .pull_into_sink(&url, &mut sink)
+                .await
+                .unwrap()
+            },
+        )
+        .await;
+        assert!(report.manifests_fetched >= 1 && report.segments_fetched > 0);
+        assert_eq!(report.segments_skipped, 0);
+        if low_latency {
+            assert!(report.chunks_received > 0);
+        }
+    }
+}
+
 #[tokio::test]
 async fn e2e_native_ll_dash_pull() {
     run_dash_pull_suite::<NativeHttp1Backend>(true).await;

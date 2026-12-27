@@ -410,7 +410,7 @@ fn description_fragment(seq: u32, index: Option<u32>, video: &[u8], with_tfdt: b
     fragment_with_payloads(seq, index, video, &[0x21, 0x10, 0x04, 0x60], with_tfdt)
 }
 
-fn fragment_with_payloads(
+pub(super) fn fragment_with_payloads(
     seq: u32,
     index: Option<u32>,
     video: &[u8],
@@ -671,7 +671,9 @@ fn check_fragmented_readers(wire: &[u8], channels: u8, expected: &[String]) {
     check(&frames);
 }
 
-fn essential_groups(default_index: u32) -> Vec<mp4_formats::boxes::SampleGroupDescriptionBox> {
+pub(super) fn essential_groups(
+    default_index: u32,
+) -> Vec<mp4_formats::boxes::SampleGroupDescriptionBox> {
     use mp4_formats::boxes::SampleGroupDescriptionBox;
     [
         b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01extn".as_slice(),

@@ -276,6 +276,232 @@ async fn e2e_native_cmaf_push_and_httpfmp4_pull() {
     run_cmaf_push_and_httpfmp4_pull_suite::<NativeHttp1Backend>().await;
 }
 
+const AV2_IVF: &[u8] = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+
+fn av2_source() -> Vec<MediaFrame> {
+    use codec_av2::{assembly::Av2TemporalAssembler, obu::Av2ObuStream};
+    let mut frames = Vec::new();
+    // The second IVF record contains two dependent TUs. The sequence is
+    // signalled once in the first TU, then carried out of band in av2C.
+    let mut assembler = Av2TemporalAssembler::default();
+    for (i, (mut offset, end)) in [(44, 286), (298, 530), (530, 551)].into_iter().enumerate() {
+        for obu in Av2ObuStream::decode_exact(&AV2_IVF[offset..end])
+            .unwrap()
+            .obus
+        {
+            let len = obu.encoded_len();
+            assert!(assembler.push(offset, obu).unwrap().is_none());
+            offset += len;
+        }
+        let unit = assembler.finish().unwrap().unwrap();
+        if i == 0 {
+            frames.push(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+                layer_id: None,
+            });
+        }
+        frames.push(MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AV2,
+                if i == 0 {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::new([0, 80, 40][i] * 1_000_000, i as u64 * 40_000_000),
+            ),
+            payload: VideoFrameUnit::Av2 {
+                unit: Box::new(unit),
+            },
+        });
+    }
+    frames
+}
+
+fn av2_client<B: HttpClientBackend>() -> CmafClient<B> {
+    let mut config = CmafClientConfig::default();
+    config.mux.expect_audio = false;
+    CmafClient::new(config)
+}
+
+async fn av2_ingest_and_pull<B: HttpClientBackend>() {
+    use client_utils::tap::TapFrameSource;
+    use media_core::sample::SamplePayload;
+    use wire_codec::WireEncode;
+
+    let samples = [&AV2_IVF[68..286], &AV2_IVF[300..530], &AV2_IVF[532..551]];
+    let env = TestHttpEnv::start().await;
+    let ingest = Url::parse(&format!("http://{}/cmaf/v1/live/av2", env.addr)).unwrap();
+    let pull = Url::parse(&format!("http://{}/fmp4/v1/live/av2.mp4", env.addr)).unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let upload = tokio::spawn(async move { av2_client::<B>().push(&ingest, &mut rx, None).await });
+    for frame in av2_source() {
+        tx.send(frame).await.unwrap();
+    }
+    let sid = StreamIdentifier::new("live".into(), "av2".into()).unwrap();
+    while env.center.describe(&sid).await.is_err() {
+        assert!(
+            !upload.is_finished(),
+            "AV2 upload stopped before publication"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let tap = MemoryTap::new();
+    let (mut sink, mut received) = frame_channel(16);
+    let download = tokio::spawn({
+        let tap = tap.clone();
+        async move {
+            HttpFmp4Client::<B>::default()
+                .with_tap(tap)
+                .pull_into_sink(&pull, &mut sink)
+                .await
+        }
+    });
+    let mut delivered = Vec::new();
+    let mut active = None;
+    let mut previous = None;
+    while let Some(item) = received.next().await {
+        match item.frame {
+            MediaFrame::VideoConfig { config, .. } => {
+                let VideoConfig::Av2(config) = *config else {
+                    panic!()
+                };
+                assert!(active.is_none() && config.sequence_is_external());
+                active = Some(config);
+            }
+            MediaFrame::Video {
+                frame_info,
+                payload: VideoFrameUnit::Av2 { unit },
+            } => {
+                assert!(
+                    unit.config()
+                        .unwrap()
+                        .same_decoder_config(active.as_ref().unwrap())
+                );
+                assert_eq!(unit.display_size(), Some((128, 96)));
+                assert_eq!(unit.is_closed_random_access(), delivered.is_empty());
+                assert_eq!(unit.obus().len(), 1);
+                assert_eq!(
+                    unit.obus()[0].obu.encode_to_bytes().unwrap().as_ref(),
+                    samples[delivered.len()]
+                );
+                if let Some(before) = &previous {
+                    assert!(unit.follows(before));
+                }
+                previous = Some(unit.position());
+                delivered.push((frame_info.timestamp.dts(), frame_info.timestamp.pts()));
+                if delivered.len() == samples.len() {
+                    break;
+                }
+            }
+            MediaFrame::Metadata { .. } => {}
+            _ => panic!("unexpected track"),
+        }
+    }
+    drop(tx);
+    let sent = upload.await.unwrap().unwrap();
+    assert_eq!((sent.response_head.status, sent.frames_published), (200, 3));
+    let report = download.await.unwrap().unwrap();
+    assert_eq!(report.response_head.status, 200);
+    assert_eq!(
+        report.file_info.unwrap().video_codec,
+        Some(VideoCodecCommon::AV2)
+    );
+    assert_eq!(
+        delivered,
+        [(0, 0), (40_000_000, 80_000_000), (80_000_000, 40_000_000)]
+    );
+    let events = tap.snapshot();
+    let sources: Vec<_> = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                source: Some(TapFrameSource::IsoBmff(source)),
+                ..
+            }) => Some(&source.sample.payload),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(sources.as_slice(), [
+        SamplePayload::Description(span), SamplePayload::Data { .. },
+        SamplePayload::Data { .. }, SamplePayload::Data { .. },
+    ] if span.size == 24));
+}
+
+#[tokio::test]
+async fn av2_changed_sequence_finishes_and_releases_the_original_publication() {
+    async fn replace<B: HttpClientBackend>() {
+        use mp4_adapter::errors::Mp4AdapterError;
+        let env = TestHttpEnv::start().await;
+        let url = Url::parse(&format!("http://{}/cmaf/v1/live/av2", env.addr)).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        for frame in av2_source() {
+            tx.send(frame).await.unwrap();
+        }
+        let gray = include_bytes!("../../../codec/av2/tests/data/gray.obu");
+        let VideoFrameUnit::Av2 { unit } =
+            codec_common::video::reader::parse_to_nal_units(gray, VideoCodecCommon::AV2, None)
+                .unwrap()
+        else {
+            panic!()
+        };
+        tx.send(MediaFrame::VideoConfig {
+            timestamp_nano: 120_000_000,
+            config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+        // Keep the input open. The new configuration must finish the
+        // committed prefix and await the server's response before returning.
+        let error = av2_client::<B>()
+            .push(&url, &mut rx, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CmafClientError::Mp4Adapter(Mp4AdapterError::VideoConfigurationChanged)
+        ));
+        let sid = StreamIdentifier::new("live".into(), "av2".into()).unwrap();
+        let next = env
+            .center
+            .publish(PublishRequest::new(PublishProtocol::RTSP, sid))
+            .await
+            .unwrap();
+        next.close().await.unwrap();
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        replace::<NativeHttp1Backend>().await;
+        #[cfg(feature = "hyper-client")]
+        replace::<client_utils::http::hyper_backend::HyperHttpBackend>().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_av2_cmaf_push_and_httpfmp4_pull() {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        av2_ingest_and_pull::<NativeHttp1Backend>(),
+    )
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "hyper-client")]
+#[tokio::test]
+async fn hyper_av2_cmaf_push_and_httpfmp4_pull() {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        av2_ingest_and_pull::<client_utils::http::hyper_backend::HyperHttpBackend>(),
+    )
+    .await
+    .unwrap();
+}
+
 #[cfg(feature = "hyper-client")]
 #[tokio::test]
 async fn e2e_hyper_cmaf_push_and_httpfmp4_pull() {

@@ -22,9 +22,11 @@ use codec_opus::{dops::OpusSpecificBox, head::OpusHead};
 use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord};
 use media_core::StreamMetadata;
 use mp4_formats::{
+    av2_codec::Av2CodecString,
     boxes::{
-        AudioSampleEntryHeader, AvcSampleEntryKind, HandlerType, HevcSampleEntryKind, SampleEntry,
-        VisualSampleEntryHeader, VisualSampleExtensions,
+        AudioSampleEntryHeader, Av2CodecConfiguration, Av2PixelInformationBox, AvcSampleEntryKind,
+        HandlerType, HevcSampleEntryKind, SampleEntry, VisualSampleEntryHeader,
+        VisualSampleExtensions,
     },
     descriptors::{EsdsBox, ObjectTypeIndication, StreamType},
 };
@@ -32,9 +34,22 @@ use wire_codec::{WireDecode, WireEncode};
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
+mod manifest;
+pub use manifest::ManifestCodecs;
+
 /// Strongly-typed decoded codec configuration for a single MP4 `stsd` entry.
 #[derive(Debug, Clone)]
 pub enum DecodedTrackConfig {
+    /// The active sequence and any multi-frame header are resolved by the
+    /// sample. Neither av2C candidates nor au2C limits select a configuration.
+    Av2 {
+        config: Av2CodecConfiguration,
+        pixi: Option<Av2PixelInformationBox>,
+        content: Option<codec_av2::content::Av2ContentInterpretation>,
+        width: u16,
+        height: u16,
+        bitrate_bps: Option<u32>,
+    },
     Video {
         codec: VideoCodecCommon,
         config: VideoConfig,
@@ -68,7 +83,7 @@ impl DecodedTrackConfig {
     pub(crate) fn matches_handler(&self, handler: HandlerType) -> bool {
         matches!(
             (handler, self),
-            (HandlerType::Video, Self::Video { .. })
+            (HandlerType::Video, Self::Video { .. } | Self::Av2 { .. })
                 | (
                     HandlerType::Audio,
                     Self::Audio { .. } | Self::MpegAudio { .. }
@@ -114,6 +129,31 @@ pub fn validate_vp8_sample(bytes: &Bytes) -> Mp4AdapterResult<()> {
 /// Convert an ISO BMFF `SampleEntry` into YAMS strongly-typed `VideoConfig` / `AudioConfig`.
 pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrackConfig> {
     match entry {
+        SampleEntry::Av2 {
+            config,
+            visual,
+            pixi,
+            pasp,
+            btrt,
+            visual_ext,
+            ..
+        } => {
+            if visual.width == 0 || visual.height == 0 || visual.frame_count != 1 {
+                return Err(Mp4AdapterError::InvalidSampleTable(
+                    "AV2 requires nonzero visual dimensions and frame_count equal to one".into(),
+                ));
+            }
+            config.check_pixi(pixi.as_ref(), visual_ext)?;
+            crate::av2::validate_description(config)?;
+            Ok(DecodedTrackConfig::Av2 {
+                config: config.clone(),
+                pixi: pixi.clone(),
+                content: crate::av2::external_content(visual_ext, pixi.as_ref(), *pasp)?,
+                width: visual.width,
+                height: visual.height,
+                bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
+            })
+        }
         SampleEntry::Avc {
             kind,
             visual,
@@ -319,7 +359,6 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
         }
         SampleEntry::ProRes { .. }
         | SampleEntry::Vvc { .. }
-        | SampleEntry::Av2 { .. }
         | SampleEntry::Eac3 { .. }
         | SampleEntry::Wvtt { .. }
         | SampleEntry::Stpp { .. }
@@ -355,6 +394,17 @@ pub fn build_stream_metadata(
         meta.width = *width;
         meta.height = *height;
         meta.video_data_rate = bitrate_bps.map(|bps| f64::from(bps) / 1000.0);
+    } else if let Some(DecodedTrackConfig::Av2 {
+        width,
+        height,
+        bitrate_bps,
+        ..
+    }) = video
+    {
+        meta.video_codec = Some(VideoCodecCommon::AV2);
+        meta.width = Some(u32::from(*width));
+        meta.height = Some(u32::from(*height));
+        meta.video_data_rate = bitrate_bps.map(|bps| f64::from(bps) / 1000.0);
     }
     if let Some(DecodedTrackConfig::Audio {
         codec,
@@ -382,7 +432,8 @@ pub fn build_stream_metadata(
     meta
 }
 
-/// Returns whether `codec` is supported for ISO BMFF/fMP4 video sample-entry encoding.
+/// Codecs whose sample entry and dimensions can be derived from a
+/// VideoConfig alone. AV2 additionally needs an activated temporal unit.
 #[inline]
 pub const fn supports_video_codec(codec: VideoCodecCommon) -> bool {
     matches!(
@@ -393,6 +444,12 @@ pub const fn supports_video_codec(codec: VideoCodecCommon) -> bool {
             | VideoCodecCommon::VP8
             | VideoCodecCommon::VP9
     )
+}
+
+/// Streaming fMP4 and the shared manifest segmenter wait for an AV2 access
+/// point to select the active sequence and establish the display dimensions.
+pub const fn supports_http_fmp4_video_codec(codec: VideoCodecCommon) -> bool {
+    supports_video_codec(codec) || matches!(codec, VideoCodecCommon::AV2)
 }
 
 /// Returns whether `codec` is supported for ISO BMFF/fMP4 audio sample-entry encoding.
@@ -722,7 +779,7 @@ pub(crate) fn encode_audio_entry_with_layout(
 }
 
 /// Format an RFC 6381 / MP4RA `CODECS` attribute token for a [`SampleEntry`] (e.g., `avc1.64001f`,
-/// `hvc1.1.6.L93.B0`, `av01.0.08M.08`, `vp09.00.31.08`, `mp4a.40.2`, `Opus`).
+/// `hvc1.1.6.L93.B0`, `av01.0.08M.08`, `av02.0000M`, `vp09.00.31.08`, `mp4a.40.2`, `Opus`).
 pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
     match entry {
         SampleEntry::Avc { kind, avcc, .. } => {
@@ -766,6 +823,11 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
                 let _ = write!(out, ".{:02X}", byte);
             }
             Some(out)
+        }
+        SampleEntry::Av2 { config, .. } => {
+            crate::av2::validate_description(config).ok()?;
+            let declared = Av2CodecString::from_configuration(config)?;
+            declared.has_defined_limits().then(|| declared.to_string())
         }
         SampleEntry::Av1 { av1c, .. } => {
             let record = Av1CodecConfigurationRecord::decode_checked(av1c.clone()).ok()?;

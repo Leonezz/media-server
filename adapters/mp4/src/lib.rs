@@ -1,6 +1,7 @@
 //! ISO BMFF / MP4 and fragmented MP4 (fMP4) adapter providing seekable and streaming demuxers,
 //! standard MP4 and fMP4 muxers, Sans-I/O live fMP4 engines, and CMAF/LL-HLS/LL-DASH segmentation.
 
+mod av2;
 pub mod cenc;
 pub mod cmaf;
 pub mod demux;

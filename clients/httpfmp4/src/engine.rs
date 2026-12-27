@@ -13,6 +13,7 @@ use media_core::MediaFrame;
 use mp4_adapter::{
     demux::Mp4FileInfo,
     live::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine},
+    track::ManifestCodecs,
 };
 use mp4_formats::fourcc::FourCC;
 use mpegts_adapter::{CcDiscontinuityPolicy, MpegTsDemuxConfig, MpegTsStreamDemuxEngine};
@@ -44,7 +45,7 @@ enum DemuxBackend {
     Fmp4(Box<Fmp4StreamDemuxEngine>),
     AutoPending {
         fmp4_cfg: Fmp4StreamDemuxConfig,
-        cmaf: bool,
+        manifest: Option<ManifestCodecs>,
         pending: Vec<u8>,
         strict_cc: bool,
         peer_ts_origin: Option<i128>,
@@ -82,6 +83,12 @@ pub struct HttpFmp4DemuxEngine {
 
 impl HttpFmp4DemuxEngine {
     pub fn new(config: Fmp4StreamDemuxConfig) -> Self {
+        Self::from_backend(DemuxBackend::Fmp4(Box::new(
+            Fmp4StreamDemuxEngine::new_http(config),
+        )))
+    }
+
+    pub(crate) fn new_recording(config: Fmp4StreamDemuxConfig) -> Self {
         Self::from_backend(DemuxBackend::Fmp4(Box::new(Fmp4StreamDemuxEngine::new(
             config,
         ))))
@@ -90,7 +97,7 @@ impl HttpFmp4DemuxEngine {
     /// Validate every initialization segment against the CMAF profile used by HLS and DASH.
     pub fn new_cmaf(config: Fmp4StreamDemuxConfig) -> Self {
         Self::from_backend(DemuxBackend::Fmp4(Box::new(
-            Fmp4StreamDemuxEngine::new_cmaf(config),
+            Fmp4StreamDemuxEngine::new_manifest(config),
         )))
     }
 
@@ -98,12 +105,26 @@ impl HttpFmp4DemuxEngine {
     pub fn new_hls_auto(config: Fmp4StreamDemuxConfig, cmaf: bool) -> Self {
         Self::from_backend(DemuxBackend::AutoPending {
             fmp4_cfg: config,
-            cmaf,
+            manifest: cmaf.then(ManifestCodecs::default),
             pending: Vec::new(),
             strict_cc: false,
             peer_ts_origin: None,
             fallback_constant_iv: None,
         })
+    }
+
+    /// Carry only the selected declaration across HLS transport detection.
+    /// Recording inspection and ordinary HTTP-fMP4 have no such contract.
+    pub fn set_manifest_codecs(&mut self, codecs: ManifestCodecs) {
+        match &mut self.backend {
+            DemuxBackend::Fmp4(engine) => engine.set_manifest_codecs(codecs),
+            DemuxBackend::AutoPending {
+                manifest: Some(active),
+                fmp4_cfg,
+                ..
+            } if fmp4_cfg.demux.include_video => *active = codecs,
+            DemuxBackend::AutoPending { .. } | DemuxBackend::MpegTs { .. } => {}
+        }
     }
 
     fn from_backend(backend: DemuxBackend) -> Self {
@@ -405,13 +426,17 @@ impl HttpFmp4DemuxEngine {
 
         if matches!(self.backend, DemuxBackend::AutoPending { .. }) {
             let buffered = {
-                let DemuxBackend::AutoPending { pending, .. } = &mut self.backend else {
+                let DemuxBackend::AutoPending {
+                    pending, manifest, ..
+                } = &mut self.backend
+                else {
                     unreachable!()
                 };
                 pending.extend_from_slice(chunk);
                 if mp4_adapter::demux::looks_like_mp4(pending.as_slice()) {
                     Some((false, std::mem::take(pending)))
                 } else if detect_ts_stride_streaming(pending).is_some_and(|(_, off)| off == 0) {
+                    check_ts_manifest(*manifest)?;
                     Some((true, std::mem::take(pending)))
                 } else if pending.len() >= TS_204_PACKET_LEN * 3 {
                     Some((false, std::mem::take(pending)))
@@ -426,7 +451,7 @@ impl HttpFmp4DemuxEngine {
                 &mut self.backend,
                 DemuxBackend::AutoPending {
                     fmp4_cfg: Fmp4StreamDemuxConfig::default(),
-                    cmaf: false,
+                    manifest: None,
                     pending: Vec::new(),
                     strict_cc: false,
                     peer_ts_origin: None,
@@ -435,7 +460,7 @@ impl HttpFmp4DemuxEngine {
             );
             let DemuxBackend::AutoPending {
                 fmp4_cfg,
-                cmaf,
+                manifest,
                 strict_cc,
                 peer_ts_origin,
                 fallback_constant_iv,
@@ -465,11 +490,7 @@ impl HttpFmp4DemuxEngine {
                     segment_stream_origin: 0,
                 }
             } else {
-                let mut engine = if cmaf {
-                    Fmp4StreamDemuxEngine::new_cmaf(fmp4_cfg)
-                } else {
-                    Fmp4StreamDemuxEngine::new(fmp4_cfg)
-                };
+                let mut engine = auto_fmp4(fmp4_cfg, manifest);
                 engine.set_fallback_constant_iv(fallback_constant_iv);
                 DemuxBackend::Fmp4(Box::new(engine))
             };
@@ -720,6 +741,7 @@ impl HttpFmp4DemuxEngine {
         self.raw_after_discontinuity.clear();
         if let DemuxBackend::AutoPending {
             pending,
+            manifest,
             strict_cc,
             peer_ts_origin,
             ..
@@ -727,6 +749,7 @@ impl HttpFmp4DemuxEngine {
             && !pending.is_empty()
             && detect_ts_stride(pending).is_some_and(|(_, off)| off == 0)
         {
+            check_ts_manifest(*manifest)?;
             let first_bytes = std::mem::take(pending);
             let strict = *strict_cc;
             let origin = *peer_ts_origin;
@@ -776,12 +799,15 @@ impl HttpFmp4DemuxEngine {
             }
             DemuxBackend::AutoPending {
                 fmp4_cfg,
-                cmaf,
+                manifest,
                 pending,
                 fallback_constant_iv,
                 ..
             } => {
                 if pending.is_empty() {
+                    if manifest.is_some_and(ManifestCodecs::declares_av2) {
+                        return Err(mp4_adapter::errors::Mp4AdapterError::MissingMoov.into());
+                    }
                     return Ok(());
                 }
                 if pending[0] == mpegts_formats::TS_SYNC_BYTE
@@ -793,11 +819,7 @@ impl HttpFmp4DemuxEngine {
                     }
                     .into());
                 }
-                let mut tmp = if *cmaf {
-                    Fmp4StreamDemuxEngine::new_cmaf(fmp4_cfg.clone())
-                } else {
-                    Fmp4StreamDemuxEngine::new(fmp4_cfg.clone())
-                };
+                let mut tmp = auto_fmp4(fmp4_cfg.clone(), *manifest);
                 tmp.set_fallback_constant_iv(*fallback_constant_iv);
                 tmp.push_bytes(pending, &mut Vec::new())?;
                 tmp.finish_eof()?;
@@ -805,6 +827,28 @@ impl HttpFmp4DemuxEngine {
             }
         }
     }
+}
+
+fn auto_fmp4(
+    config: Fmp4StreamDemuxConfig,
+    manifest: Option<ManifestCodecs>,
+) -> Fmp4StreamDemuxEngine {
+    let Some(codecs) = manifest else {
+        return Fmp4StreamDemuxEngine::new(config);
+    };
+    let mut engine = Fmp4StreamDemuxEngine::new_manifest(config);
+    engine.set_manifest_codecs(codecs);
+    engine
+}
+
+fn check_ts_manifest(manifest: Option<ManifestCodecs>) -> HttpFmp4ClientResult<()> {
+    if manifest.is_some_and(ManifestCodecs::declares_av2) {
+        return Err(mp4_adapter::errors::Mp4AdapterError::UnsupportedCodec(
+            "AV2 manifest requires an ISO BMFF initialization".into(),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -908,6 +952,249 @@ mod tests {
         const ENABLED: bool = true;
         fn on_event(&mut self, _now: Instant, event: TapEvent) {
             self.0.push(event);
+        }
+    }
+
+    #[test]
+    fn av2_hls_and_dash_require_a_matching_selected_cmaf_declaration() {
+        use crate::segmented::SegmentPurpose;
+        use mp4_adapter::errors::Mp4AdapterError;
+        let ivf = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+        let payload = codec_common::video::reader::parse_to_nal_units(
+            &ivf[44..286],
+            VideoCodecCommon::AV2,
+            None,
+        )
+        .unwrap();
+        let VideoFrameUnit::Av2 { unit } = &payload else {
+            panic!()
+        };
+        let config = VideoConfig::from(unit.config().unwrap().clone());
+        let mut mux = Fmp4StreamMuxEngine::new_cmaf(Fmp4StreamMuxConfig {
+            expect_audio: false,
+            ..Default::default()
+        })
+        .unwrap();
+        mux.push_frame(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(config),
+            layer_id: None,
+        })
+        .unwrap();
+        mux.push_frame(&MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AV2,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(0),
+            ),
+            payload,
+        })
+        .unwrap();
+        let wire = mux.flush().unwrap().unwrap();
+        let purpose = SegmentPurpose::CmafPlayback;
+        for mut demux in [
+            purpose.demux(Default::default()),
+            purpose.hls_demux(Default::default()),
+        ] {
+            let mut out = Vec::new();
+            let result =
+                demux.push_bytes(&wire, Instant::now(), &mut CollectTap::default(), &mut out);
+            assert!(matches!(
+                result,
+                Err(crate::errors::HttpFmp4ClientError::Mp4Adapter(
+                    Mp4AdapterError::UnsupportedCodec(_)
+                ))
+            ));
+            assert!(demux.file_info().is_none() && out.is_empty());
+        }
+        for codec in [
+            "av02.0000M",
+            "au02.0000M",
+            "av02.0010M",
+            "av02.0001M",
+            "av02.0000H",
+        ] {
+            let selected = ManifestCodecs::parse(Some(codec)).unwrap();
+            for mut demux in [
+                purpose.demux(Default::default()),
+                purpose.hls_demux(Default::default()),
+            ] {
+                demux.set_manifest_codecs(selected);
+                let mut out = Vec::new();
+                let result =
+                    demux.push_bytes(&wire, Instant::now(), &mut CollectTap::default(), &mut out);
+                if codec == "av02.0000M" {
+                    result.unwrap();
+                    demux.finish_eof().unwrap();
+                    assert!(matches!(out.as_slice(), [_, config, key] if
+                        config.frame.is_sequence_header() && key.frame.is_video_key_frame()));
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(crate::errors::HttpFmp4ClientError::Mp4Adapter(
+                            Mp4AdapterError::Av2ManifestMismatch { track_id: Some(_) }
+                        ))
+                    ));
+                    assert!(demux.file_info().is_none() && out.is_empty());
+                }
+            }
+        }
+        let mut direct = HttpFmp4DemuxEngine::new(Default::default());
+        let mut out = Vec::new();
+        direct
+            .push_bytes(&wire, Instant::now(), &mut CollectTap::default(), &mut out)
+            .unwrap();
+        direct.finish_eof().unwrap();
+        assert!(matches!(out.as_slice(), [_, config, key] if
+            config.frame.is_sequence_header() && key.frame.is_video_key_frame()));
+    }
+
+    #[test]
+    fn http_av2_requires_the_file_brand_without_losing_recording_or_audio_only_access() {
+        use crate::segmented::SegmentPurpose;
+        use codec_common::audio::{AudioCodecCommon, AudioConfig, OpusConfig};
+        use mp4_adapter::errors::Mp4AdapterError;
+        use mp4_formats::{
+            boxes::FileTypeBox,
+            header::{encode_box, parse_child_boxes},
+        };
+
+        let ivf = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+        let payload = codec_common::video::reader::parse_to_nal_units(
+            &ivf[44..286],
+            VideoCodecCommon::AV2,
+            None,
+        )
+        .unwrap();
+        let VideoFrameUnit::Av2 { unit } = &payload else {
+            panic!()
+        };
+        let mut mux = Fmp4StreamMuxEngine::new(Default::default()).unwrap();
+        let mut chunks = Vec::new();
+        for frame in [
+            MediaFrame::audio_config(0, AudioConfig::Opus(OpusConfig::default())).unwrap(),
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+                layer_id: None,
+            },
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AV2,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(0),
+                ),
+                payload,
+            },
+        ] {
+            chunks.extend(mux.push_frame_traced(&frame).unwrap().into_chunks());
+        }
+        chunks.extend(mux.finish_eof_traced().unwrap());
+        let [init, media] = chunks.as_slice() else {
+            panic!()
+        };
+        let boxes = parse_child_boxes(init.bytes.clone()).unwrap();
+        let mut ftyp = FileTypeBox::decode_exact(boxes[0].payload.clone()).unwrap();
+        assert!(ftyp.has_compatible_brand(FourCC::AV02));
+        assert!(!ftyp.has_compatible_brand(FourCC::CMFC));
+        ftyp.compatible_brands
+            .retain(|&brand| brand != FourCC::AV02);
+        let unbranded = [
+            encode_box(FourCC::FTYP, &ftyp).unwrap(),
+            boxes[1].encode_to_bytes().unwrap(),
+        ]
+        .concat();
+        let now = Instant::now();
+        let mut direct = HttpFmp4DemuxEngine::new(Default::default());
+        let mut out = Vec::new();
+        let mut tap = CollectTap::default();
+        direct
+            .push_bytes(&init.bytes, now, &mut tap, &mut out)
+            .unwrap();
+        direct
+            .push_bytes(&media.bytes, now, &mut tap, &mut out)
+            .unwrap();
+        assert!(out.iter().any(|frame| frame.frame.is_video_key_frame()));
+        let prefix = out.len();
+        assert!(matches!(
+            direct.push_bytes(&unbranded, now, &mut tap, &mut out),
+            Err(crate::errors::HttpFmp4ClientError::Mp4Adapter(
+                Mp4AdapterError::UnsupportedCodec(_)
+            ))
+        ));
+        assert_eq!(out.len(), prefix);
+        assert_eq!(
+            direct.file_info().unwrap().video_codec,
+            Some(VideoCodecCommon::AV2)
+        );
+
+        let mut audio_only = Fmp4StreamDemuxConfig::default();
+        audio_only.demux.include_video = false;
+        let recording = SegmentPurpose::RecordingInspection;
+        for mut reader in [
+            HttpFmp4DemuxEngine::new(audio_only),
+            recording.demux(Default::default()),
+            recording.hls_demux(Default::default()),
+        ] {
+            let mut out = Vec::new();
+            reader
+                .push_bytes(&unbranded, now, &mut CollectTap::default(), &mut out)
+                .unwrap();
+            let info = reader.file_info().unwrap();
+            assert_eq!(info.audio_codec, Some(AudioCodecCommon::OPUS));
+            assert!(info.video_codec.is_none() && out.iter().all(|f| !f.frame.is_video()));
+        }
+    }
+
+    #[test]
+    fn av2_hls_requires_initialization_even_when_no_data_arrives() {
+        use crate::segmented::SegmentPurpose;
+
+        let mut demux = SegmentPurpose::CmafPlayback.hls_demux(Default::default());
+        demux.finish_eof().unwrap();
+        demux.set_manifest_codecs(ManifestCodecs::parse(Some("av02.0000M")).unwrap());
+        assert!(matches!(
+            demux.finish_eof(),
+            Err(crate::errors::HttpFmp4ClientError::Mp4Adapter(
+                mp4_adapter::errors::Mp4AdapterError::MissingMoov
+            ))
+        ));
+    }
+
+    #[test]
+    fn av2_hls_never_falls_back_to_mpegts_at_stream_or_resource_detection() {
+        use crate::segmented::SegmentPurpose;
+        use mpegts_formats::{TS_PACKET_LEN, TS_SYNC_BYTE};
+
+        for packets in [1, 3] {
+            let mut demux = SegmentPurpose::CmafPlayback.hls_demux(Default::default());
+            demux.set_manifest_codecs(ManifestCodecs::parse(Some("av02.0000M")).unwrap());
+            let mut data = vec![0; packets * TS_PACKET_LEN];
+            for packet in data.chunks_exact_mut(TS_PACKET_LEN) {
+                packet[0] = TS_SYNC_BYTE;
+            }
+            let mut tap = CollectTap::default();
+            let mut out = Vec::new();
+            let result = demux
+                .push_bytes(&data, Instant::now(), &mut tap, &mut out)
+                .and_then(|_| {
+                    demux.finish_mpegts_with_sequencer(
+                        MpegTsBoundary::Segment,
+                        None,
+                        Instant::now(),
+                        &mut TapSequencer::new(),
+                        &mut tap,
+                        &mut out,
+                    )
+                });
+            assert!(matches!(
+                result,
+                Err(crate::errors::HttpFmp4ClientError::Mp4Adapter(
+                    mp4_adapter::errors::Mp4AdapterError::UnsupportedCodec(_)
+                ))
+            ));
+            assert!(out.is_empty());
+            assert!(matches!(demux.backend, DemuxBackend::AutoPending { .. }));
         }
     }
 

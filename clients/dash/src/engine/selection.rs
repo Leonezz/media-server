@@ -6,11 +6,53 @@ use dash_formats::types::{
 use url::Url;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use super::DashPullMode;
+use super::{DashPullEngine, DashPullMode, DashTrackRole, ManifestCodecs, SegmentPurpose};
 use crate::errors::{DashClientError, DashClientResult, ManifestError};
 
 pub(super) fn has_content_protection(aset: &AdaptationSet, rep: &Representation) -> bool {
     !aset.content_protections.is_empty() || !rep.content_protections.is_empty()
+}
+
+// RepresentationBase@codecs on the selected Representation overrides the
+// inherited AdaptationSet value. Sibling representations are not fallbacks.
+fn effective_codecs<'a>(aset: &'a AdaptationSet, rep: &'a Representation) -> Option<&'a str> {
+    rep.codecs.as_deref().or(aset.codecs.as_deref())
+}
+
+impl DashPullEngine {
+    pub(super) fn manifest_codecs(
+        &self,
+        role: DashTrackRole,
+        aset: &AdaptationSet,
+        rep: &Representation,
+    ) -> DashClientResult<ManifestCodecs> {
+        if self.purpose != SegmentPurpose::CmafPlayback || !self.demux_config.demux.include_video {
+            return Ok(ManifestCodecs::default());
+        }
+        let codecs = ManifestCodecs::parse(effective_codecs(aset, rep))?;
+        if codecs.declares_av2() {
+            if role != DashTrackRole::Primary
+                || matches!(
+                    aset.content_type,
+                    Some(ContentType::Audio | ContentType::Text)
+                )
+                || rep
+                    .mime_type
+                    .as_deref()
+                    .or(aset.mime_type.as_deref())
+                    .is_some_and(|mime| mime.starts_with("audio/") || mime.starts_with("text/"))
+            {
+                return Err(mp4_adapter::errors::Mp4AdapterError::UnsupportedCodec(
+                    "AV2 declared on a non-video DASH track".into(),
+                )
+                .into());
+            }
+            if has_content_protection(aset, rep) {
+                return Err(DashClientError::EncryptedStream);
+            }
+        }
+        Ok(codecs)
+    }
 }
 
 pub(super) struct SegmentBaseSelection<'a> {
@@ -247,6 +289,8 @@ fn is_video_aset(a: &AdaptationSet) -> bool {
                 || r.width.is_some()
                 || r.height.is_some()
                 || r.frame_rate.is_some()
+                || (a.content_type.is_none()
+                    && ManifestCodecs::mentions_av2(effective_codecs(a, r)))
         })
 }
 

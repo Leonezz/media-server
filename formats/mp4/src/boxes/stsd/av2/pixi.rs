@@ -2,7 +2,10 @@
 //! referenced MPEG proposal puts *all* depths before the channel records.
 
 use bytes::Buf;
-use codec_av2::seq::{Av2BitDepth, Av2ChromaFormat, Av2SequenceHeaderPrefix};
+use codec_av2::{
+    content::Av2ChromaPosition,
+    seq::{Av2BitDepth, Av2ChromaFormat, Av2SequenceHeaderPrefix},
+};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
     WireEncode, WireInspect, WireSchema,
@@ -96,6 +99,45 @@ impl PixelSubsampling {
     const FULL: u8 = 0;
     const YUV422: u8 = 1;
     const YUV420: u8 = 2;
+
+    /// MPEG w25891 Table XX2 and AV2 §6.14 use the same six offsets for
+    /// 4:2:0. Only the two horizontal positions have AV2 codes for 4:2:2.
+    pub fn for_av2_chroma(
+        format: Av2ChromaFormat,
+        position: Av2ChromaPosition,
+    ) -> Mp4FormatResult<Self> {
+        use Av2ChromaPosition::{Center, Left, Unspecified};
+        let subsampling_type = match (format, position) {
+            (Av2ChromaFormat::Yuv422, Left | Center) => Self::YUV422,
+            (Av2ChromaFormat::Yuv420, p) if p != Unspecified => Self::YUV420,
+            _ => {
+                return Err(invalid(
+                    "subsampling_location",
+                    "AV2 chroma location does not apply to this sampling grid",
+                ));
+            }
+        };
+        Ok(Self {
+            subsampling_type,
+            subsampling_location: position.as_u8(),
+        })
+    }
+
+    fn av2_chroma_position(self) -> Mp4FormatResult<Option<Av2ChromaPosition>> {
+        use Av2ChromaPosition::{Bottom, BottomLeft, Center, Left, Top, TopLeft};
+        let pos = Av2ChromaPosition::try_from(self.subsampling_location).ok();
+        // The vertical location digits have no effect on the 4:2:2 grid.
+        match (self.subsampling_type, pos) {
+            (Self::FULL, Some(p)) if p != Av2ChromaPosition::Unspecified => Ok(None),
+            (Self::YUV422, Some(Left | TopLeft | BottomLeft)) => Ok(Some(Left)),
+            (Self::YUV422, Some(Center | Top | Bottom)) => Ok(Some(Center)),
+            (Self::YUV420, Some(p)) if p != Av2ChromaPosition::Unspecified => Ok(Some(p)),
+            _ => Err(invalid(
+                "subsampling_location",
+                "no AV2 chroma location for this pixel grid",
+            )),
+        }
+    }
 }
 
 /// An AV2 channel always carries unsigned integers.
@@ -244,6 +286,32 @@ impl Av2PixelInformationBox {
         &self.channels
     }
 
+    /// Resolve the single position that can be expressed by AV2 CI.
+    /// Inspection alone preserves distinct or reserved channel locations.
+    pub fn av2_chroma_position(&self) -> Mp4FormatResult<Option<Av2ChromaPosition>> {
+        let mut position = None;
+        for grid in self
+            .channels
+            .iter()
+            .filter_map(|channel| match channel.channel_idc {
+                PixelChannelId::SecondColour | PixelChannelId::ThirdColour => channel.subsampling,
+                _ => None,
+            })
+        {
+            let Some(next) = grid.av2_chroma_position()? else {
+                continue;
+            };
+            if position.is_some_and(|prior| prior != next) {
+                return Err(invalid(
+                    "subsampling_location",
+                    "AV2 requires the same position for both chroma channels",
+                ));
+            }
+            position = Some(next);
+        }
+        Ok(position)
+    }
+
     /// Check the sequence activated for the layer described by this box.
     /// The caller resolves that layer for in-band and multistream entries.
     pub fn validate_sequence(&self, seq: &Av2SequenceHeaderPrefix) -> Mp4FormatResult<()> {
@@ -377,7 +445,9 @@ impl WireEncode for Av2PixelInformationBox {
 }
 
 impl Av2CodecConfiguration {
-    pub(in crate::boxes::stsd) fn check_pixi(
+    /// Validate the direct pixel and colour descriptions. When several
+    /// sequences are declared, also check the one selected by each sample.
+    pub fn check_pixi(
         &self,
         pixi: Option<&Av2PixelInformationBox>,
         ext: &VisualSampleExtensions,

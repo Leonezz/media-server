@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use axum::body::Body;
+use codec_common::video::VideoCodecCommon;
 use futures::StreamExt;
 use observability::ObservabilityHub;
 use uuid::Uuid;
@@ -102,7 +103,11 @@ impl CmafIngestSession {
         let init_deadline = tokio::time::sleep(INIT_TIMEOUT);
         tokio::pin!(init_deadline);
 
-        while demux.file_info().is_none() {
+        // au2C only carries capability maxima and av2C can supply several
+        // candidates. Wait for activation before claiming this publication.
+        while demux.file_info().is_none_or(|info| {
+            info.video_codec == Some(VideoCodecCommon::AV2) && info.total_video_samples == 0
+        }) {
             tokio::select! {
                 biased;
                 _ = &mut expiry => {
@@ -116,21 +121,45 @@ impl CmafIngestSession {
                 next = data_stream.next() => {
                     match next {
                         Some(Ok(chunk)) => {
-                            pre_init_bytes = pre_init_bytes.saturating_add(chunk.len());
                             obs.on_bytes_received(chunk.len() as u64);
-                            if pre_init_bytes > MAX_PRE_INIT_BYTES {
+                            // A transport chunk may cross from moov into a large
+                            // first mdat. Enforce the moov budget at the actual
+                            // byte boundary, independently of HTTP chunking.
+                            let mut remaining = chunk.as_ref();
+                            while !remaining.is_empty() {
+                                let limit = if demux.file_info().is_some() {
+                                    MAX_PRE_INIT_BYTES + MAX_INGEST_BUFFER_BYTES
+                                } else {
+                                    MAX_PRE_INIT_BYTES
+                                };
+                                let n = remaining.len().min(limit.saturating_sub(pre_init_bytes));
+                                if n == 0 {
+                                    obs.close("init_too_large");
+                                    return Err(CmafIngestSessionError::InvalidStream(
+                                        "CMAF initialization exceeded its byte limit",
+                                    ));
+                                }
+                                let (part, rest) = remaining.split_at(n);
+                                remaining = rest;
+                                pre_init_bytes += n;
+                                let result = demux.push_bytes(part, &mut pending_frames);
+                                yams_diagnostics::log_samples!(demux.take_diagnostics());
+                                if let Err(err) = result.ctx(CmafIngestSessionError::Mp4AdapterError, |error| {
+                                    frame!("cmaf.demux", stage = "init", pre_init_bytes).with_reason(error.diagnostic())
+                                }) {
+                                    obs.close("invalid_init");
+                                    return Err(err);
+                                }
+                            }
+                            if pending_frames.len() > MAX_INGEST_SAMPLES_PER_FRAGMENT
+                                && demux.file_info().is_some_and(|info| {
+                                    info.video_codec == Some(VideoCodecCommon::AV2) && info.total_video_samples == 0
+                                })
+                            {
                                 obs.close("init_too_large");
                                 return Err(CmafIngestSessionError::InvalidStream(
-                                    "CMAF initialization header exceeded 1 MiB limit",
+                                    "too many frames before AV2 activation",
                                 ));
-                            }
-                            let result = demux.push_bytes(&chunk, &mut pending_frames);
-                            yams_diagnostics::log_samples!(demux.take_diagnostics());
-                            if let Err(err) = result.ctx(CmafIngestSessionError::Mp4AdapterError, |error| {
-                    frame!("cmaf.demux", stage = "init", pre_init_bytes).with_reason(error.diagnostic())
-                }) {
-                                obs.close("invalid_init");
-                                return Err(err);
                             }
                         }
                         Some(Err(err)) => {
@@ -140,7 +169,7 @@ impl CmafIngestSession {
                         None => {
                             obs.close("eof_before_moov");
                             return Err(CmafIngestSessionError::InvalidStream(
-                                "CMAF ingest ended before receiving moov init segment",
+                                "CMAF ingest ended before initialization completed",
                             ));
                         }
                     }

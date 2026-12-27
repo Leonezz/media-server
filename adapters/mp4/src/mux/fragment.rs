@@ -6,8 +6,8 @@ use bytes::{Bytes, BytesMut};
 use codec_common::video::VideoCodecCommon;
 use mp4_formats::{
     boxes::{
-        EditBox, SampleFlags, TfhdFlags, TrackFragmentBox, TrackFragmentDecodeTimeBox,
-        TrackFragmentHeaderBox, TrackRunBox, TrunSample,
+        Av2SampleEntryKind, EditBox, SampleFlags, TfhdFlags, TrackFragmentBox,
+        TrackFragmentDecodeTimeBox, TrackFragmentHeaderBox, TrackRunBox, TrunSample,
         cenc::{
             SampleAuxiliaryInformationOffsetsBox, SampleAuxiliaryInformationSizesBox,
             SampleEncryptionBox, SampleEncryptionEntry, SampleEncryptionSubsample,
@@ -34,8 +34,10 @@ use crate::{
 };
 
 pub(crate) enum InitKind {
-    Fmp4,
+    Fmp4(Av2SampleEntryKind),
     Cmaf,
+    /// Segmented output also needs a manifest-level codec declaration.
+    Manifest,
 }
 
 pub(crate) struct PreparedInit {
@@ -62,6 +64,7 @@ pub(crate) struct TrackBuffer {
 
 pub(crate) struct FragmentMux {
     pub(super) kind: InitKind,
+    pub(super) av2: super::av2::Av2Track,
     pub(super) selection: TrackSelection,
     pub(super) payload_limit: usize,
     pub(crate) video_cfg: Option<MuxVideoConfig>,
@@ -145,6 +148,10 @@ struct TrackFragment {
 impl FragmentMux {
     pub(crate) fn new(selection: TrackSelection, payload_limit: usize, kind: InitKind) -> Self {
         Self {
+            av2: super::av2::Av2Track::new(match kind {
+                InitKind::Fmp4(entry) => entry,
+                InitKind::Cmaf | InitKind::Manifest => Av2SampleEntryKind::Av02,
+            }),
             kind,
             selection,
             payload_limit,
@@ -273,6 +280,9 @@ impl FragmentMux {
         if self.exceeds_payload_limit(next, 0) || self.incompatible_trun_version(next) {
             return true;
         }
+        if self.waiting_for_av2() {
+            return max_duration_ns > 0 && self.span_ns(sample.dts_ns) >= max_duration_ns;
+        }
         if !self.ready() {
             return false;
         }
@@ -377,9 +387,29 @@ impl FragmentMux {
     }
 
     pub(crate) fn prepare_init(&self) -> Mp4AdapterResult<PreparedInit> {
+        if self.waiting_for_av2() {
+            return Err(Mp4AdapterError::InvalidFragment(
+                "cannot initialize AV2 before a closed sample establishes display dimensions"
+                    .into(),
+            ));
+        }
+        let av2 = self
+            .video_cfg
+            .as_ref()
+            .is_some_and(|v| v.codec == VideoCodecCommon::AV2);
         let brands: &[FourCC] = match self.kind {
-            InitKind::Fmp4 => &[FourCC::ISO5, FourCC::ISO6, FourCC::MP41],
-            InitKind::Cmaf => &[FourCC::ISO5, FourCC::ISO6, FourCC::CMFC, FourCC::MP41],
+            InitKind::Fmp4(_) if av2 => &[FourCC::ISO5, FourCC::ISO6, FourCC::MP41, FourCC::AV02],
+            InitKind::Fmp4(_) => &[FourCC::ISO5, FourCC::ISO6, FourCC::MP41],
+            InitKind::Cmaf | InitKind::Manifest if av2 => &[
+                FourCC::ISO5,
+                FourCC::ISO6,
+                FourCC::CMFC,
+                FourCC::MP41,
+                FourCC::AV02,
+            ],
+            InitKind::Cmaf | InitKind::Manifest => {
+                &[FourCC::ISO5, FourCC::ISO6, FourCC::CMFC, FourCC::MP41]
+            }
         };
         let (edits, offsets) = self.init_timing()?;
         let (bytes, video_id, audio_id) = build_fragmented_init_segment(

@@ -228,11 +228,13 @@ impl DashPullEngine {
                 .file_info()
                 .is_some_and(|info| info.video_codec.is_some());
         if continuing_video {
+            let mut demux = self.purpose.demux(self.demux_config.clone());
+            demux.set_manifest_codecs(candidate.primary.codecs);
             self.pending_layer = Some(PendingLayer::Probing(Box::new(LayerProbe {
                 layer,
                 candidate,
                 fallback,
-                demux: self.purpose.demux(self.demux_config.clone()),
+                demux,
                 access: AccessPointProbe::default(),
                 chunks_received: 0,
             })));

@@ -41,6 +41,96 @@ impl WireTap for CollectTap {
 }
 
 #[test]
+fn av2_dash_selects_only_effective_representation_and_rechecks_reused_init_url() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let mpd = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet contentType="audio">
+          <SegmentTemplate timescale="1" initialization="audio.mp4" media="a-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="a" bandwidth="64" codecs="mp4a.40.2"/>
+        </AdaptationSet>
+        <AdaptationSet codecs="av02.0000M">
+          <SegmentTemplate timescale="1" initialization="video.mp4" media="v-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="chosen" bandwidth="500"/>
+          <Representation id="other" bandwidth="900" codecs="au02.004AZ"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut engine = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("chosen".into()),
+        Default::default(),
+    );
+    engine.schedule_manifest_at(&url, mpd, 0).unwrap();
+    let init = url.join("video.mp4").unwrap();
+    let fetch = DashAction::FetchInit {
+        role: DashTrackRole::Primary,
+        url: init.clone(),
+    };
+    assert_eq!(engine.next_action().unwrap(), fetch);
+    assert_eq!(
+        engine.primary.schedule.codecs,
+        ManifestCodecs::parse(Some("av02.0000M")).unwrap()
+    );
+    engine.note_init_fetched(DashTrackRole::Primary, &init);
+    let updated = mpd
+        .replace("av02.0000M", "av02.bad")
+        .replace("id=\"chosen\"", "id=\"chosen\" codecs=\"au02.004AH\"");
+    engine.schedule_manifest_at(&url, &updated, 1000).unwrap();
+    assert_eq!(engine.next_action().unwrap(), fetch);
+    let selected = ManifestCodecs::parse(Some("au02.004AH")).unwrap();
+    assert_eq!(engine.primary.schedule.codecs, selected);
+    engine.note_init_fetched(DashTrackRole::Primary, &init);
+    assert!(matches!(
+        engine.schedule_manifest_at(&url, &updated.replace("au02.004AH", "au02.004AX"), 2000),
+        Err(DashClientError::Mp4Adapter(
+            mp4_adapter::errors::Mp4AdapterError::InvalidAv2Codec { index: 0, .. }
+        ))
+    ));
+    assert_eq!(engine.primary.schedule.codecs, selected);
+    assert_eq!(
+        engine.primary.schedule.committed_init_url.as_ref(),
+        Some(&init)
+    );
+}
+
+#[test]
+fn av2_dash_segment_base_checks_the_selected_declaration_before_index_requests() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let vod = r#"<MPD type="static" profiles="on-demand" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet mimeType="video/mp4" codecs="au02.004AH">
+          <Representation id="r0" bandwidth="500">
+            <BaseURL>archive.cmfv</BaseURL>
+            <SegmentBase indexRange="100-199"><Initialization range="0-99"/></SegmentBase>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());
+    assert!(matches!(
+        engine.schedule_manifest_at(&url, &vod.replace("004AH", "004A"), 0),
+        Err(DashClientError::Mp4Adapter(
+            mp4_adapter::errors::Mp4AdapterError::InvalidAv2Codec { .. }
+        ))
+    ));
+    assert!(engine.queue.is_empty() && engine.manifest_url.is_none());
+    engine.schedule_manifest_at(&url, vod, 0).unwrap();
+    assert_eq!(
+        engine.primary.schedule.codecs,
+        ManifestCodecs::parse(Some("au02.004AH")).unwrap()
+    );
+    assert!(matches!(
+        engine.next_action(),
+        Ok(DashAction::FetchRangedInit { .. })
+    ));
+}
+
+#[test]
 fn dash_engine_selects_representation_and_prunes_consumed_window() {
     let mut engine = DashPullEngine::new(
         DashPullMode::AutoLowLatency,

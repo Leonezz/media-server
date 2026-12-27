@@ -67,7 +67,7 @@ impl SegmentPurpose {
     pub fn demux(self, config: Fmp4StreamDemuxConfig) -> HttpFmp4DemuxEngine {
         match self {
             Self::CmafPlayback => HttpFmp4DemuxEngine::new_cmaf(config),
-            Self::RecordingInspection => HttpFmp4DemuxEngine::new(config),
+            Self::RecordingInspection => HttpFmp4DemuxEngine::new_recording(config),
         }
     }
 

@@ -1,3 +1,4 @@
+mod av2;
 pub(crate) mod boxes;
 mod file;
 mod fragment;
@@ -22,7 +23,7 @@ use codec_common::{
 };
 use codec_opus::access_unit::OpusAccessUnit;
 use media_core::MediaFrame;
-use mp4_formats::boxes::SampleEntry;
+use mp4_formats::boxes::{Av2SampleEntryKind, SampleEntry};
 use wire_codec::{ByteWriter, NaluPackaging, WireEncodeWith};
 
 use crate::{
@@ -225,13 +226,19 @@ pub struct Fmp4Muxer<W: Write> {
 
 impl<W: Write> Fmp4Muxer<W> {
     pub fn new(writer: W, config: Fmp4MuxConfig) -> Self {
+        Self::new_with_av2_entry(writer, config, Av2SampleEntryKind::Av02)
+    }
+
+    /// Select the AV2-ISOBMFF draft binding for fragmented file output.
+    /// Live and CMAF muxers negotiate their profiles independently.
+    pub fn new_with_av2_entry(writer: W, config: Fmp4MuxConfig, kind: Av2SampleEntryKind) -> Self {
         Self {
             writer,
             config,
             mux: FragmentMux::new(
                 TrackSelection::Configured,
                 config.max_fragment_bytes,
-                InitKind::Fmp4,
+                InitKind::Fmp4(kind),
             ),
         }
     }

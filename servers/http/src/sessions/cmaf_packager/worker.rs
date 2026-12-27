@@ -272,7 +272,7 @@ pub(super) async fn run_packager_loop(
             }
             msg = subscription.recv() => {
                 match msg {
-                    Ok(Some(frame)) if (check_late_video && Fmp4Profile::rejects_video_frame(&frame))
+                    Ok(Some(frame)) if (check_late_video && Fmp4Profile::rejects_late_video(&frame))
                         || (check_late_audio && Fmp4Profile::Cmaf.rejects_audio_frame(&frame)) => {
                         handle.set_failed(TerminalReason::NoCompatibleTracks);
                         guard.exit = PackagerExit::Failed("no_compatible_tracks");

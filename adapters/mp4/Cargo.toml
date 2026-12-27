@@ -22,6 +22,7 @@ codec-aac = { workspace = true }
 codec-ac3 = { workspace = true }
 codec-mp3 = { workspace = true }
 codec-av1 = { workspace = true }
+codec-av2 = { workspace = true }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 codec-hevc = { workspace = true }

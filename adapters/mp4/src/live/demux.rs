@@ -14,11 +14,12 @@ use wire_codec::{WireCodecError, WireDecode};
 
 use crate::{
     demux::{
-        DemuxDiagnostics, DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment, SampleTrace,
-        validate_cmaf_audio,
+        DemuxDiagnostics, DemuxTracks, FileProfile, Mp4DemuxConfig, Mp4FileInfo, PendingFragment,
+        SampleTrace, validate_cmaf_audio,
     },
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::decode_moof,
+    track::ManifestCodecs,
 };
 
 const DEFAULT_MAX_LIVE_BOX_BYTES: usize = 32 * 1024 * 1024;
@@ -49,13 +50,31 @@ impl Default for Fmp4StreamDemuxConfig {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Continuous,
+    Http,
+    Cmaf,
+    AwaitingManifestInit(ManifestCodecs),
+    Manifest(ManifestCodecs),
+}
+
+impl Delivery {
+    fn manifest(self) -> Option<ManifestCodecs> {
+        match self {
+            Self::AwaitingManifestInit(codecs) | Self::Manifest(codecs) => Some(codecs),
+            Self::Continuous | Self::Http | Self::Cmaf => None,
+        }
+    }
+}
+
 /// Pure Sans-I/O incremental fMP4 / CMAF stream demuxer suitable for async chunked HTTP streams.
 pub struct Fmp4StreamDemuxEngine {
     config: Fmp4StreamDemuxConfig,
-    cmaf: bool,
+    delivery: Delivery,
     buf: BytesMut,
     bytes_consumed: u64,
-    ftyp_brand: Option<String>,
+    profile: Option<FileProfile>,
     file_info: Option<Mp4FileInfo>,
     diagnostics: DemuxDiagnostics,
     tracks: DemuxTracks,
@@ -69,10 +88,10 @@ impl Fmp4StreamDemuxEngine {
     pub fn new(config: Fmp4StreamDemuxConfig) -> Self {
         Self {
             config,
-            cmaf: false,
+            delivery: Delivery::Continuous,
             buf: BytesMut::new(),
             bytes_consumed: 0,
-            ftyp_brand: None,
+            profile: None,
             file_info: None,
             diagnostics: DemuxDiagnostics::default(),
             tracks: DemuxTracks::default(),
@@ -92,13 +111,46 @@ impl Fmp4StreamDemuxEngine {
         }
     }
 
+    /// A requested video track cannot silently disappear from HTTP playback
+    /// when a VVC or AV2 description fails. Recording inspection can still
+    /// read the other tracks through [`Self::new`].
+    pub fn new_http(config: Fmp4StreamDemuxConfig) -> Self {
+        Self {
+            delivery: Delivery::Http,
+            ..Self::new(config)
+        }
+    }
+
     /// Require every audio description in each initialization to match a
     /// supported CMAF profile, including unselected audio tracks. Reject
     /// fallback to audio alone when requested VVC or AV2 video cannot be read.
     pub fn new_cmaf(config: Fmp4StreamDemuxConfig) -> Self {
         Self {
-            cmaf: true,
+            delivery: Delivery::Cmaf,
             ..Self::new(config)
+        }
+    }
+
+    /// Segmented playback also requires a supported codec declaration
+    /// in the manifest. AV2 carriage alone does not establish one.
+    pub fn new_manifest(config: Fmp4StreamDemuxConfig) -> Self {
+        Self {
+            delivery: Delivery::AwaitingManifestInit(ManifestCodecs::default()),
+            ..Self::new(config)
+        }
+    }
+
+    /// Bind the selected presentation before reading its initialization. A
+    /// changed AV2 declaration cannot reuse the prior track or its file brands.
+    pub fn set_manifest_codecs(&mut self, codecs: ManifestCodecs) {
+        if self.config.demux.include_video
+            && self
+                .delivery
+                .manifest()
+                .is_some_and(|current| current != codecs)
+        {
+            self.delivery = Delivery::AwaitingManifestInit(codecs);
+            self.profile = None;
         }
     }
 
@@ -271,6 +323,10 @@ impl Fmp4StreamDemuxEngine {
                     on_box(box_type, &raw_box, &out[box_frame_start..]);
                 }
                 Err(err) => {
+                    self.tracks.invalidate_av2();
+                    if let Some(pending) = self.pending_moof.as_mut() {
+                        pending.tracks.invalidate_av2();
+                    }
                     out.truncate(box_frame_start);
                     if let Some(sources) = sources {
                         sources.truncate(trace_start);
@@ -297,10 +353,13 @@ impl Fmp4StreamDemuxEngine {
                 offset: self.bytes_consumed,
             });
         }
-        if self.file_info.is_none() {
+        if matches!(self.delivery, Delivery::AwaitingManifestInit(_)) {
             return Err(Mp4AdapterError::MissingMoov);
         }
-        Ok(())
+        self.file_info
+            .as_ref()
+            .ok_or(Mp4AdapterError::MissingMoov)?
+            .check_av2_media()
     }
 
     fn peek_box_header(&self) -> Mp4AdapterResult<Option<(FourCC, usize, usize)>> {
@@ -355,13 +414,16 @@ impl Fmp4StreamDemuxEngine {
                 self.segment_base_ns = None;
             }
             let parsed = FileTypeBox::decode_exact(payload)?;
-            if box_type == FourCC::FTYP || self.ftyp_brand.is_none() {
-                self.ftyp_brand = Some(parsed.major_brand.to_string());
+            if box_type == FourCC::FTYP || self.profile.is_none() {
+                self.profile = Some(FileProfile::new(box_type, &parsed));
             }
             return Ok(());
         }
 
         if box_type == FourCC::MOOV {
+            if let Some(info) = &self.file_info {
+                info.check_av2_media()?;
+            }
             if self.file_info.is_some() && !self.config.allow_reinit_moov {
                 return Err(Mp4AdapterError::InvalidFragment(
                     "duplicate initialization moov box is disallowed by allow_reinit_moov=false"
@@ -369,19 +431,32 @@ impl Fmp4StreamDemuxEngine {
                 ));
             }
             let moov = MovieBox::decode_exact(payload.clone())?;
-            if self.cmaf {
+            let profile = self.profile.unwrap_or_default();
+            if self.delivery == Delivery::Cmaf || self.delivery.manifest().is_some() {
                 validate_cmaf_audio(&moov)?;
+                if self.config.demux.include_video {
+                    validate_delivery_video(&moov, profile.cmaf)?;
+                }
             }
             let (mut tracks, file_info, startup_frames) =
-                DemuxTracks::open_stream(&moov, &self.config.demux, self.ftyp_brand.clone())?;
-            if self.cmaf && self.config.demux.include_video && file_info.video_codec.is_none() {
-                validate_cmaf_video_fallback(&moov)?;
+                DemuxTracks::open_stream(&moov, &self.config.demux, profile)?;
+            if self.delivery != Delivery::Continuous && self.config.demux.include_video {
+                if file_info.video_codec.is_none() {
+                    validate_delivery_video(&moov, false)?;
+                }
+                tracks.bind_av2_selection();
+            }
+            if let Some(codecs) = self.delivery.manifest() {
+                if self.config.demux.include_video {
+                    codecs.validate_video(&moov, &file_info)?;
+                }
+                self.delivery = Delivery::Manifest(codecs);
             }
             if self.tracks.timeline_committed() {
                 tracks.align_timeline_with(&self.tracks);
             }
+            tracks.bind_records(&moov, &payload, box_start, payload_start - box_start);
             if let Some(sources) = sources {
-                tracks.bind_records(&moov, &payload, payload_start - box_start);
                 sources.extend(tracks.startup_sources());
             }
             self.pending_moof = None;
@@ -393,6 +468,12 @@ impl Fmp4StreamDemuxEngine {
             self.tracks = tracks;
             out.extend(startup_frames);
             return Ok(());
+        }
+
+        if matches!(box_type, FourCC::MOOF | FourCC::MDAT)
+            && matches!(self.delivery, Delivery::AwaitingManifestInit(_))
+        {
+            return Err(Mp4AdapterError::MissingMoov);
         }
 
         if box_type == FourCC::MOOF {
@@ -505,7 +586,7 @@ impl Fmp4StreamDemuxEngine {
     }
 }
 
-fn validate_cmaf_video_fallback(moov: &MovieBox) -> Mp4AdapterResult<()> {
+fn validate_delivery_video(moov: &MovieBox, allow_av2: bool) -> Mp4AdapterResult<()> {
     for track in &moov.tracks {
         if track.mdia.hdlr.handler_type != HandlerType::Video {
             continue;
@@ -516,10 +597,10 @@ fn validate_cmaf_video_fallback(moov: &MovieBox) -> Mp4AdapterResult<()> {
                 _ => entry.format(),
             };
             if VvcSampleEntryKind::from_fourcc(format).is_some()
-                || Av2SampleEntryKind::from_fourcc(format).is_some()
+                || (!allow_av2 && Av2SampleEntryKind::from_fourcc(format).is_some())
             {
                 return Err(Mp4AdapterError::UnsupportedCodec(format!(
-                    "CMAF video description {format} in track {}",
+                    "unsupported fMP4 video description {format} in track {}",
                     track.tkhd.track_id
                 )));
             }

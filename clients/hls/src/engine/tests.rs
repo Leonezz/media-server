@@ -9,6 +9,54 @@ fn init_at(url: &Url, discontinuity_sequence: u64) -> HlsInit {
 }
 
 #[test]
+fn av2_hls_uses_only_selected_variant_and_commits_its_declaration_on_switch() {
+    let master = "#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=300,CODECS=\"av02.0000X\"\nlayers/bad/index.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=200,CODECS=\"av02.0000M,mp4a.40.2\"\nlayers/high/index.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=100\nlayers/low/index.m3u8\n";
+    let role = HlsTrackRole::Primary;
+    let url = Url::parse("https://example.org/master.m3u8").unwrap();
+    let mut engine = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    engine.schedule_playlist_for(role, &url, master).unwrap();
+    assert!(!engine.primary.codecs.declares_av2());
+    assert!(!engine.set_preferred_layer(Some("bad".into())));
+    assert!(
+        matches!(engine.next_action(), HlsAction::FetchPlaylist { url, .. }
+        if url.path() == "/layers/low/index.m3u8")
+    );
+    assert!(engine.set_preferred_layer(Some("high".into())));
+    let HlsAction::FetchPlaylist { url: candidate, .. } = engine.next_action() else {
+        panic!()
+    };
+    assert_eq!(candidate.path(), "/layers/high/index.m3u8");
+    assert!(!engine.primary.codecs.declares_av2());
+    engine.schedule_playlist_for(role, &candidate,
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\ns.m4s\n"
+    ).unwrap();
+    assert_eq!(
+        engine.primary.codecs,
+        ManifestCodecs::parse(Some("av02.0000M")).unwrap()
+    );
+    assert!(
+        matches!(engine.next_action(), HlsAction::FetchInit { init, .. }
+        if init.url.path() == "/layers/high/init.mp4")
+    );
+
+    let mut invalid = HlsPullEngine::new(HlsPullMode::StandardSegments, None, Default::default());
+    assert!(matches!(
+        invalid.schedule_playlist_for(role, &url, master),
+        Err(HlsClientError::Mp4Adapter(
+            mp4_adapter::errors::Mp4AdapterError::InvalidAv2Codec { index: 0, .. }
+        ))
+    ));
+    assert!(invalid.primary.media_url.is_none() && invalid.queue.is_empty());
+}
+
+#[test]
 fn rejected_layer_resolution_keeps_the_queue_and_samples_safe_reasons() {
     let logs = yams_diagnostics::testing::LogBuffer::default();
     let subscriber = tracing_subscriber::fmt()

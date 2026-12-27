@@ -6,7 +6,9 @@ use std::{
 
 use super::{
     DEFAULT_MAX_FRAGMENT_BYTES, MOVIE_TIMESCALE, Mp4MuxStats, MuxAudioConfig, MuxVideoConfig,
-    VIDEO_TIMESCALE, build_mux_audio_config, encode_video_sample_payload, require_codec,
+    VIDEO_TIMESCALE,
+    av2::{Av2Track, Prepared},
+    build_mux_audio_config, encode_video_sample_payload, require_codec,
     timing::{
         AudioEdit, Cadence, SampleTimings, compute_sample_timings, edit_box, presentation_delay,
         rescale_ns_to_ticks, rescale_signed_ns_to_ticks, rescale_signed_ticks_to_ns,
@@ -20,16 +22,16 @@ use bytes::Bytes;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioFrameInfo, AudioPresentation},
-    video::{VideoCodecCommon, VideoFrameInfo},
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
 use media_core::{MediaFrame, sample::SampleClock};
 use mp4_formats::{
     boxes::{
-        ChunkOffsetBox, CompositionOffsetBox, CttsEntries, CttsEntryV0, CttsEntryV1, EditBox,
-        FileTypeBox, HandlerBox, MediaBox, MediaHeaderBox, MediaInformationBox, MovieBox,
-        MovieHeaderBox, SampleDescriptionBox, SampleEntry, SampleSizeBox, SampleSizeMode,
-        SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry, SyncSampleBox, TimeToSampleBox,
-        TrackBox, TrackHeaderBox,
+        Av2SampleEntryKind, ChunkOffsetBox, CompositionOffsetBox, CttsEntries, CttsEntryV0,
+        CttsEntryV1, EditBox, FileTypeBox, HandlerBox, MediaBox, MediaHeaderBox,
+        MediaInformationBox, MovieBox, MovieHeaderBox, SampleDescriptionBox, SampleEntry,
+        SampleSizeBox, SampleSizeMode, SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry,
+        SyncSampleBox, TimeToSampleBox, TrackBox, TrackHeaderBox,
     },
     fourcc::FourCC,
     header::{FullBoxHeader, encode_box},
@@ -240,6 +242,7 @@ pub struct Mp4Muxer<W: Write + Seek> {
     header_written: bool,
 
     video_cfg: Option<MuxVideoConfig>,
+    av2: Av2Track,
     video_entries: Vec<SampleEntry>,
     video_active_desc_index: NonZeroU32,
     audio_cfg: Option<MuxAudioConfig>,
@@ -260,6 +263,12 @@ pub struct Mp4Muxer<W: Write + Seek> {
 
 impl<W: Write + Seek> Mp4Muxer<W> {
     pub fn new(writer: W) -> Self {
+        Self::new_with_av2_entry(writer, Av2SampleEntryKind::Av02)
+    }
+
+    /// AV2-ISOBMFF draft §3.2. By default the sequence is in av2C. Select
+    /// au02 to carry it inside the random-access samples instead.
+    pub fn new_with_av2_entry(writer: W, kind: Av2SampleEntryKind) -> Self {
         let one = NonZeroU32::new(1).expect("non-zero");
         Self {
             writer,
@@ -268,6 +277,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             bytes_written: 0,
             header_written: false,
             video_cfg: None,
+            av2: Av2Track::new(kind),
             video_entries: Vec::new(),
             video_active_desc_index: one,
             audio_cfg: None,
@@ -287,16 +297,20 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         }
     }
 
+    fn file_type(video_brand: FourCC) -> Mp4AdapterResult<Bytes> {
+        let ftyp = FileTypeBox {
+            major_brand: FourCC::ISOM,
+            minor_version: 0x200,
+            compatible_brands: vec![FourCC::ISOM, FourCC::ISO2, video_brand, FourCC::MP41],
+        };
+        Ok(encode_box(FourCC::FTYP, &ftyp)?)
+    }
+
     fn ensure_file_header(&mut self) -> Mp4AdapterResult<()> {
         if self.header_written {
             return Ok(());
         }
-        let ftyp = FileTypeBox {
-            major_brand: FourCC::ISOM,
-            minor_version: 0x200,
-            compatible_brands: vec![FourCC::ISOM, FourCC::ISO2, FourCC::AVC1, FourCC::MP41],
-        };
-        let ftyp_bytes = encode_box(FourCC::FTYP, &ftyp)?;
+        let ftyp_bytes = Self::file_type(FourCC::AVC1)?;
         self.writer.write_all(&ftyp_bytes)?;
         self.mdat_box_offset = ftyp_bytes.len() as u64;
         write_mdat_header_64(&mut self.writer, 16)?;
@@ -320,10 +334,10 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         info: &VideoFrameInfo,
         payload: &Bytes,
         duration: Option<u32>,
+        description: NonZeroU32,
     ) -> Mp4AdapterResult<()> {
-        self.ensure_file_header()?;
         let dts_ns = info.timestamp.dts();
-        let track_start_ns = *self.video_first_dts_ns.get_or_insert(dts_ns);
+        let track_start_ns = self.video_first_dts_ns.unwrap_or(dts_ns);
         let rel_dts_ns = dts_ns.saturating_sub(track_start_ns);
         let rel_pts_ns = i128::from(info.timestamp.pts()) - i128::from(track_start_ns);
 
@@ -331,15 +345,17 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         if dts_ticks < self.video_last_dts_ticks {
             dts_ticks = self.video_last_dts_ticks;
         }
-        self.video_last_dts_ticks = dts_ticks;
-        self.video_cadence = self.video_cadence.after(dts_ns).0;
         let pts_ticks = rescale_signed_ns_to_ticks(rel_pts_ns, VIDEO_TIMESCALE);
 
         let size = u32::try_from(payload.len()).map_err(|_| {
             Mp4AdapterError::InvalidSampleTable("video sample exceeds 4 GiB".to_owned())
         })?;
+        self.ensure_file_header()?;
         let file_offset = self.bytes_written;
         self.writer.write_all(payload)?;
+        self.video_first_dts_ns = Some(track_start_ns);
+        self.video_last_dts_ticks = dts_ticks;
+        self.video_cadence = self.video_cadence.after(dts_ns).0;
         self.mdat_payload_bytes += u64::from(size);
         self.bytes_written += u64::from(size);
         self.video_samples.push(StdSampleRecord {
@@ -349,8 +365,51 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             pts_ticks,
             is_sync: info.frame_type == FrameType::KeyFrame,
             intrinsic_duration_ticks: duration,
-            sample_description_index: self.video_active_desc_index,
+            sample_description_index: description,
         });
+        Ok(())
+    }
+
+    fn write_av2_sample(
+        &mut self,
+        info: &VideoFrameInfo,
+        prepared: Prepared,
+        duration: Option<u32>,
+    ) -> Mp4AdapterResult<()> {
+        let Prepared {
+            payload,
+            description,
+            continuation,
+        } = prepared;
+        let index = if let Some(cfg) = description.as_ref() {
+            let slot = self
+                .video_entries
+                .iter()
+                .position(|e| *e == cfg.entry)
+                .unwrap_or(self.video_entries.len());
+            u32::try_from(slot)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .and_then(NonZeroU32::new)
+                .ok_or_else(|| {
+                    Mp4AdapterError::InvalidSampleTable("AV2 description index overflow".into())
+                })?
+        } else {
+            self.video_active_desc_index
+        };
+        self.write_video_sample(info, &payload, duration, index)?;
+        if let Some(mut cfg) = description {
+            if let Some(previous) = &self.video_cfg {
+                cfg.width = cfg.width.max(previous.width);
+                cfg.height = cfg.height.max(previous.height);
+            }
+            if index.get() as usize > self.video_entries.len() {
+                self.video_entries.push(cfg.entry.clone());
+            }
+            self.video_active_desc_index = index;
+            self.video_cfg = Some(cfg);
+        }
+        self.av2.commit(continuation);
         Ok(())
     }
 
@@ -441,16 +500,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             MediaFrame::VideoConfig {
                 config, layer_id, ..
             } => {
-                let active = self
-                    .video_cfg
-                    .as_ref()
-                    .filter(|a| a.selected_layer == *layer_id)
-                    .ok_or_else(missing)?;
                 let codec = VideoCodecCommon::from(config.as_ref());
-                require_codec(active.codec, codec)?;
-                if codec == VideoCodecCommon::VP8 {
-                    crate::track::validate_vp8_sample(&sample.payload)?;
-                }
                 let frame_type = if sample.is_sync {
                     FrameType::KeyFrame
                 } else {
@@ -461,17 +511,6 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     frame_type,
                     MediaFrameTimestamp::new(sample.pts_ns, sample.dts_ns),
                 );
-                let payload = match config.nalu_length_size() {
-                    Some(len_bytes) if len_bytes != 4 => {
-                        let unit = codec_common::video::reader::parse_nal_units_zero_copy(
-                            sample.payload,
-                            codec,
-                            wire_codec::NaluPackaging::LengthPrefixed { len_bytes },
-                        )?;
-                        encode_video_sample_payload(codec, &unit)?
-                    }
-                    _ => sample.payload,
-                };
                 let duration_ticks = if duration > 0 {
                     Some(
                         u32::try_from(rescale_ns_to_ticks(duration, VIDEO_TIMESCALE).max(1))
@@ -484,7 +523,44 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 } else {
                     None
                 };
-                self.write_video_sample(&info, &payload, duration_ticks)
+                if let VideoConfig::Av2(expected) = config.as_ref() {
+                    if self.av2.other_layer(layer_id.as_deref()) {
+                        return Err(missing());
+                    }
+                    let prepared = self.av2.prepare_raw(
+                        expected,
+                        sample.payload,
+                        sample.is_sync,
+                        self.video_cfg.as_ref(),
+                    )?;
+                    return self.write_av2_sample(&info, prepared, duration_ticks);
+                }
+                let active = self
+                    .video_cfg
+                    .as_ref()
+                    .filter(|a| a.selected_layer == *layer_id)
+                    .ok_or_else(missing)?;
+                require_codec(active.codec, codec)?;
+                if codec == VideoCodecCommon::VP8 {
+                    crate::track::validate_vp8_sample(&sample.payload)?;
+                }
+                let payload = match config.nalu_length_size() {
+                    Some(len_bytes) if len_bytes != 4 => {
+                        let unit = codec_common::video::reader::parse_nal_units_zero_copy(
+                            sample.payload,
+                            codec,
+                            wire_codec::NaluPackaging::LengthPrefixed { len_bytes },
+                        )?;
+                        encode_video_sample_payload(codec, &unit)?
+                    }
+                    _ => sample.payload,
+                };
+                self.write_video_sample(
+                    &info,
+                    &payload,
+                    duration_ticks,
+                    self.video_active_desc_index,
+                )
             }
             MediaFrame::AudioConfig {
                 config,
@@ -515,6 +591,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             MediaFrame::VideoConfig {
                 config, layer_id, ..
             } => {
+                if self.av2.other_layer(layer_id.as_deref()) {
+                    return Ok(());
+                }
                 if let Some(existing) = &self.video_cfg
                     && existing.selected_layer.as_deref() != layer_id.as_deref()
                 {
@@ -522,6 +601,18 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 }
                 let next_codec = VideoCodecCommon::from(config.as_ref());
                 self.check_pending_video(next_codec, layer_id.as_deref())?;
+                if let VideoConfig::Av2(expected) = config.as_ref() {
+                    if let Some(existing) = &self.video_cfg {
+                        require_codec(existing.codec, next_codec)?;
+                    }
+                    return self
+                        .av2
+                        .configure(expected, layer_id.clone(), false)
+                        .map(drop);
+                }
+                if self.av2.configured() {
+                    require_codec(VideoCodecCommon::AV2, next_codec)?;
+                }
                 let (entry, width, height, _) = encode_video_sample_entry(config)?;
                 if self.video_samples.is_empty() {
                     self.video_entries.clear();
@@ -537,7 +628,12 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     });
                     while let Some((info, payload)) = self.pending_video.pop_front() {
                         self.pending_bytes -= payload.len();
-                        self.write_video_sample(&info, &payload, None)?;
+                        self.write_video_sample(
+                            &info,
+                            &payload,
+                            None,
+                            self.video_active_desc_index,
+                        )?;
                     }
                 } else {
                     if let Some(existing) = &self.video_cfg {
@@ -601,6 +697,22 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 frame_info,
                 payload,
             } => {
+                if self.av2.other_layer(frame_info.layer_id.as_deref()) {
+                    return Ok(());
+                }
+                if self.av2.configured() {
+                    require_codec(VideoCodecCommon::AV2, frame_info.codec_id)?;
+                    require_codec(frame_info.codec_id, payload.codec_id())?;
+                    let VideoFrameUnit::Av2 { unit } = payload else {
+                        unreachable!()
+                    };
+                    let prepared = self.av2.prepare(
+                        unit,
+                        frame_info.frame_type == FrameType::KeyFrame,
+                        self.video_cfg.as_ref(),
+                    )?;
+                    return self.write_av2_sample(frame_info, prepared, None);
+                }
                 if let Some(cfg) = &self.video_cfg {
                     if cfg.selected_layer != frame_info.layer_id {
                         return Ok(());
@@ -611,7 +723,12 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 }
                 let payload = encode_video_sample_payload(frame_info.codec_id, payload)?;
                 if self.video_cfg.is_some() {
-                    self.write_video_sample(frame_info, &payload, None)?;
+                    self.write_video_sample(
+                        frame_info,
+                        &payload,
+                        None,
+                        self.video_active_desc_index,
+                    )?;
                 } else {
                     self.reserve_pending(self.pending_video.len(), 128, payload.len())?;
                     self.pending_video.push_back((frame_info.clone(), payload));
@@ -651,10 +768,28 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 "end of input while waiting for track configuration".into(),
             ));
         }
+        if self.av2.configured() && self.video_samples.is_empty() {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "AV2 initialization has no video sample".into(),
+            ));
+        }
         if self.video_samples.is_empty() && self.audio_samples.is_empty() {
             return Err(Mp4AdapterError::NoSupportedTracks);
         }
         self.ensure_file_header()?;
+
+        // Audio may have opened mdat before the video track was known. Keep
+        // the ftyp extent fixed so every previously written offset survives.
+        if self
+            .video_cfg
+            .as_ref()
+            .is_some_and(|v| v.codec == VideoCodecCommon::AV2)
+        {
+            let ftyp = Self::file_type(FourCC::AV02)?;
+            debug_assert_eq!(ftyp.len() as u64, self.mdat_box_offset);
+            self.writer.seek(SeekFrom::Start(0))?;
+            self.writer.write_all(&ftyp)?;
+        }
 
         // Patch 64-bit `mdat` largesize at offset `mdat_box_offset + 8`.
         let total_mdat_size = 16u64 + self.mdat_payload_bytes;

@@ -256,6 +256,37 @@ async fn run_hls_pull_suite<B: HttpClientBackend>(low_latency: bool) {
     );
 }
 
+#[path = "../../httpfmp4/tests/fixtures/av2_manifest.rs"]
+mod av2_manifest;
+
+#[tokio::test]
+async fn e2e_av2_hls_standard_and_low_latency() {
+    for low_latency in [false, true] {
+        let report = av2_manifest::round_trip(
+            client_utils::tap::ManifestKind::HlsPlaylist,
+            |url, tap, mut sink| async move {
+                HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+                    low_latency,
+                    session: SessionOptions::ordered(),
+                    ..Default::default()
+                })
+                .with_tap(tap)
+                .pull_into_sink(&url, &mut sink)
+                .await
+                .unwrap()
+            },
+        )
+        .await;
+        assert!(report.playlists_fetched >= 2);
+        assert_eq!((report.segments_skipped, report.parts_skipped), (0, 0));
+        if low_latency {
+            assert!(report.parts_fetched > 0);
+        } else {
+            assert!(report.segments_fetched > 0);
+        }
+    }
+}
+
 #[tokio::test]
 async fn e2e_native_ll_hls_pull() {
     run_hls_pull_suite::<NativeHttp1Backend>(true).await;

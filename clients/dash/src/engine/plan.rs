@@ -120,6 +120,12 @@ impl DashPullEngine {
                 .flatten()
                 .enumerate()
             {
+                let role = if idx == 0 {
+                    DashTrackRole::Primary
+                } else {
+                    DashTrackRole::Audio
+                };
+                self.manifest_codecs(role, selected.aset, selected.rep)?;
                 let previous = if active != Some(period_idx) {
                     None
                 } else if idx == 0 {
@@ -244,6 +250,21 @@ impl DashPullEngine {
         let clock = PeriodClock::new(mpd, period_idx, now_unix_ms, base_offset, published);
         let clock_elapsed = clock.elapsed;
         let mut primary = self.primary.schedule.clone();
+        let codecs = self.manifest_codecs(
+            DashTrackRole::Primary,
+            primary_source.aset,
+            primary_source.rep,
+        )?;
+        if primary.codecs != codecs {
+            // A live refresh can reuse a Representation ID and init URL.
+            // Recheck the actual initialization before accepting new media.
+            primary.committed_init_url = None;
+            if primary.has_delivered_period_media() {
+                primary.awaiting_video_keyframe = true;
+                primary.progress.begin_video_switch();
+            }
+            primary.codecs = codecs;
+        }
         let mut audio = self.audio.as_ref().map(|track| track.schedule.clone());
         let period_origin = resolve_period_origin(
             clock,
@@ -344,6 +365,7 @@ impl DashPullEngine {
             remaining_budget,
             period_count,
         } = plan;
+        self.primary.demux.set_manifest_codecs(primary.codecs);
         self.primary.schedule = primary;
         if let Some(schedule) = audio {
             self.audio

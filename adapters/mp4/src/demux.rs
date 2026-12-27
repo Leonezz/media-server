@@ -31,6 +31,46 @@ pub use tracks::{InterpretedSample, SampleInterpreter, declared_duration};
 
 pub(crate) const MAX_IN_MEMORY_BOX_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Keep only the ftyp facts needed by file playback. A segment brand (styp)
+/// can describe the stream, but cannot satisfy the AV2 file brand requirement.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FileProfile {
+    major_brand: Option<FourCC>,
+    av2: bool,
+    pub(crate) cmaf: bool,
+}
+
+impl FileProfile {
+    pub(crate) fn new(box_type: FourCC, brands: &FileTypeBox) -> Self {
+        Self {
+            major_brand: Some(brands.major_brand),
+            av2: box_type == FourCC::FTYP && brands.has_compatible_brand(FourCC::AV02),
+            cmaf: box_type == FourCC::FTYP
+                && (brands.has_compatible_brand(FourCC::CMFC)
+                    || brands.has_compatible_brand(FourCC::CMF2)),
+        }
+    }
+
+    fn preceding(
+        boxes: &[Mp4BoxLocation],
+        reader: &mut (impl Read + Seek),
+    ) -> Mp4AdapterResult<Self> {
+        let previous = boxes
+            .iter()
+            .rev()
+            .find(|b| b.box_type == FourCC::FTYP)
+            .or_else(|| boxes.iter().find(|b| b.box_type == FourCC::STYP));
+        let Some(loc) = previous else {
+            return Ok(Self::default());
+        };
+        let brands = FileTypeBox::decode_exact(loc.read_payload(reader)?)?;
+        Ok(Self::new(loc.box_type, &brands))
+    }
+    fn major_brand(self) -> Option<String> {
+        self.major_brand.map(|brand| brand.to_string())
+    }
+}
+
 /// Probe one complete top-level header, including a possible 64-bit size.
 /// Consumes the header only. Use a prefix or a separate reader.
 pub fn looks_like_mp4(mut reader: impl Read) -> bool {
@@ -107,6 +147,19 @@ pub struct Mp4FileInfo {
     /// Last committed change from nominal dac3 bitrate to sync-frame bitrate.
     pub last_ac3_correction: Option<Ac3BitrateCorrection>,
     declared_duration: bool,
+}
+
+impl Mp4FileInfo {
+    /// AV2-ISOBMFF §3.1 requires media, even when the samples are
+    /// delivered in fragments after the initialization.
+    pub(crate) fn check_av2_media(&self) -> Mp4AdapterResult<()> {
+        if self.video_codec == Some(VideoCodecCommon::AV2) && self.total_video_samples == 0 {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "AV2 initialization has no video sample".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The reader owns the counters across initialization periods. Snapshots can
@@ -209,6 +262,8 @@ pub struct Mp4Demuxer<R> {
     startup_frames: Vec<Mp4DemuxFrame>,
     queued: VecDeque<Mp4DemuxFrame>,
     initial_info: Mp4FileInfo,
+    initial_profile: FileProfile,
+    profile: FileProfile,
     initial_tracks: DemuxTracks,
     tracks: DemuxTracks,
     video_samples: Vec<IndexedSample>,
@@ -348,12 +403,13 @@ impl<R: Read + Seek> Mp4File<R> {
             0
         };
         let end = self.next_initialization(init_box);
+        let profile = FileProfile::preceding(&self.boxes[..init_box], &mut self.reader)?;
         let period = Mp4File {
             reader: &mut self.reader,
             boxes: self.boxes[first..end].to_vec(),
             file_len: self.boxes.get(end).map_or(self.file_len, |b| b.start),
         };
-        Ok((first, period.demux(config)?))
+        Ok((first, Mp4Demuxer::from_file(period, config, profile)?))
     }
 
     fn next_initialization(&self, init_box: usize) -> usize {
@@ -363,8 +419,14 @@ impl<R: Read + Seek> Mp4File<R> {
             .map_or(self.boxes.len(), |rel| init_box + 1 + rel)
     }
 
-    pub fn demux(self, config: Mp4DemuxConfig) -> Mp4AdapterResult<Mp4Demuxer<R>> {
-        Mp4Demuxer::from_file(self, config)
+    pub fn demux(mut self, config: Mp4DemuxConfig) -> Mp4AdapterResult<Mp4Demuxer<R>> {
+        let first = self
+            .boxes
+            .iter()
+            .position(|b| b.box_type == FourCC::MOOV)
+            .ok_or(Mp4AdapterError::MissingMoov)?;
+        let profile = FileProfile::preceding(&self.boxes[..first], &mut self.reader)?;
+        Mp4Demuxer::from_file(self, config, profile)
     }
 }
 
@@ -398,19 +460,16 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         Mp4File::scan(reader)?.demux(config)
     }
 
-    fn from_file(file: Mp4File<R>, config: Mp4DemuxConfig) -> Mp4AdapterResult<Self> {
+    fn from_file(
+        file: Mp4File<R>,
+        config: Mp4DemuxConfig,
+        profile: FileProfile,
+    ) -> Mp4AdapterResult<Self> {
         let Mp4File {
             mut reader,
             boxes,
             file_len,
         } = file;
-        let ftyp = boxes
-            .iter()
-            .find(|b| matches!(b.box_type, FourCC::FTYP | FourCC::STYP))
-            .map(|b| -> Mp4AdapterResult<_> {
-                Ok(FileTypeBox::decode_exact(b.read_payload(&mut reader)?)?)
-            })
-            .transpose()?;
         let init_box = boxes
             .iter()
             .position(|b| b.box_type == FourCC::MOOV)
@@ -431,7 +490,7 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         } = DemuxTracks::open_file(
             &moov,
             &config,
-            ftyp.map(|f| f.major_brand.to_string()),
+            profile,
             moov.has_mvex() || has_fragments,
             file_len,
             |id, sample| {
@@ -444,7 +503,7 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
                 read_sample_bytes(&mut reader, &boxes, file_len, id, sample).map(|(raw, _)| raw)
             },
         )?;
-        tracks.bind_records(&moov, &payload, header_size);
+        tracks.bind_records(&moov, &payload, loc.start, header_size);
         let startup_frames = locate_initialization(startup_frames, &tracks, init_box);
         let queued = VecDeque::from(startup_frames.clone());
         let mut diagnostics = DemuxDiagnostics::default();
@@ -457,6 +516,8 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             config,
             boxes,
             initial_info: file_info.clone(),
+            initial_profile: profile,
+            profile,
             file_info,
             diagnostics,
             startup_frames,
@@ -503,6 +564,7 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         self.fragment_cursor = self.init_box + 1;
         self.current_fragment = None;
         self.file_info = self.initial_info.clone();
+        self.profile = self.initial_profile;
         self.pending_frag_samples.clear();
         self.queued = VecDeque::from(self.startup_frames.clone());
         Ok(())
@@ -518,6 +580,14 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
     }
 
     pub fn next_frame_with_source(&mut self) -> Mp4AdapterResult<Option<Mp4DemuxFrame>> {
+        let frame = self.read_next()?;
+        if frame.is_none() {
+            self.file_info.check_av2_media()?;
+        }
+        Ok(frame)
+    }
+
+    fn read_next(&mut self) -> Mp4AdapterResult<Option<Mp4DemuxFrame>> {
         if let Some(frame) = self.queued.pop_front() {
             return Ok(Some(frame));
         }
@@ -559,7 +629,10 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         }
 
         while self.pending_frag_samples.is_empty() {
-            if !self.load_next_fragment()? {
+            if !self
+                .load_next_fragment()
+                .inspect_err(|_| self.tracks.invalidate_av2())?
+            {
                 return Ok(None);
             }
             if let Some(startup) = self.queued.pop_front() {
@@ -578,17 +651,20 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         while let Some(loc) = self.boxes.get(self.fragment_cursor) {
             let index = self.fragment_cursor;
             self.fragment_cursor += 1;
+            if loc.box_type == FourCC::FTYP {
+                let brands = FileTypeBox::decode_exact(loc.read_payload(&mut self.reader)?)?;
+                self.profile = FileProfile::new(loc.box_type, &brands);
+                continue;
+            }
             if loc.box_type == FourCC::MOOV && index > self.init_box {
+                self.file_info.check_av2_media()?;
                 // A recorded live stream can repeat an initialization and
                 // even assign an existing track id to a different codec.
                 let payload = loc.read_payload(&mut self.reader)?;
                 let moov = MovieBox::decode_exact(payload.clone())?;
-                let (mut tracks, info, frames) = DemuxTracks::open_stream(
-                    &moov,
-                    &self.config,
-                    self.file_info.major_brand.clone(),
-                )?;
-                tracks.bind_records(&moov, &payload, loc.payload_start - loc.start);
+                let (mut tracks, info, frames) =
+                    DemuxTracks::open_stream(&moov, &self.config, self.profile)?;
+                tracks.bind_records(&moov, &payload, loc.start, loc.payload_start - loc.start);
                 self.queued
                     .extend(locate_initialization(frames, &tracks, index));
                 self.tracks = tracks;
@@ -631,7 +707,12 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
             self.file_len,
             self.tracks.track_id(fs.kind),
             fs.sample,
-        )?;
+        )
+        .inspect_err(|_| {
+            if matches!(fs.kind, FragmentTrackKind::Video) {
+                self.tracks.invalidate_av2();
+            }
+        })?;
         let loc = self.boxes[media_box];
         let (config, frames) =
             self.tracks

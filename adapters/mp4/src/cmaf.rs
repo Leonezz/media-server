@@ -179,7 +179,7 @@ impl CmafSegmenter {
                     max_bytes: config.max_pending_bytes,
                 },
                 config.max_segment_bytes,
-                InitKind::Cmaf,
+                InitKind::Manifest,
             ),
             msn: 0,
             segment: OpenSegment::default(),
@@ -223,9 +223,21 @@ impl CmafSegmenter {
             .as_ref()
             .map(CencProtectionConfig::init_metadata)
             .transpose()?;
+        // The mux plan is committed by the first accepted AV2 access point.
+        // Never publish an audio-only CODECS value for a muxed presentation.
+        let video_codec_rfc6381 = video
+            .map(|cfg| {
+                rfc6381_codec_string(&cfg.entry).ok_or_else(|| {
+                    Mp4AdapterError::UnsupportedCodec(format!(
+                        "no unambiguous manifest declaration for {}",
+                        cfg.entry.format()
+                    ))
+                })
+            })
+            .transpose()?;
         events.push(CmafEvent::Init(CmafInitSegment {
             bytes,
-            video_codec_rfc6381: video.and_then(|cfg| rfc6381_codec_string(&cfg.entry)),
+            video_codec_rfc6381,
             audio_codec_rfc6381: audio.and_then(|cfg| rfc6381_codec_string(&cfg.entry)),
             audio_config: audio.map(|cfg| Arc::clone(&cfg.config)),
             video_dimensions: video.map(|cfg| (cfg.width, cfg.height)),
@@ -408,6 +420,11 @@ impl CmafSegmenter {
 
     /// Explicit EOF drains any available track, even when its peer never arrived.
     pub fn finish(&mut self) -> Mp4AdapterResult<Vec<CmafEvent>> {
+        if self.mux.waiting_for_av2() {
+            return Err(Mp4AdapterError::InvalidFragment(
+                "AV2 presentation ended before its first closed sample".into(),
+            ));
+        }
         let mut events = Vec::new();
         let mut pending_init = None;
         self.ensure_init(&mut pending_init, &mut events)?;

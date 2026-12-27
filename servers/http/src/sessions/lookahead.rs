@@ -7,7 +7,9 @@ use tokio::time::Instant;
 use yams_diagnostics::{Diagnostic, Reason, SourceLocation, log_failure, reason};
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
-use mp4_adapter::track::{supports_audio_codec, supports_cmaf_audio_codec, supports_video_codec};
+use mp4_adapter::track::{
+    supports_audio_codec, supports_cmaf_audio_codec, supports_http_fmp4_video_codec,
+};
 use stream_center::{
     errors::StreamCenterError,
     events::{Subscription, TryRecvError},
@@ -27,7 +29,7 @@ pub(crate) enum LookaheadLimit {
         limit: usize,
         at: SourceLocation,
     },
-    #[error("primary codec still unknown after {frames} frames (limit {limit})")]
+    #[error("initial codec probe incomplete after {frames} frames (limit {limit})")]
     Frames {
         frames: usize,
         limit: usize,
@@ -97,6 +99,17 @@ impl CodecLookahead {
             || (!require_video && self.want_audio && self.audio.is_some())
     }
 
+    fn require_capacity(&self) -> Result<(), LookaheadError> {
+        if self.pending.len() >= MAX_FRAMES {
+            return Err(LookaheadError::Overflow(LookaheadLimit::Frames {
+                frames: self.pending.len(),
+                limit: MAX_FRAMES,
+                at: SourceLocation::caller(),
+            }));
+        }
+        Ok(())
+    }
+
     fn push(&mut self, frame: MediaFrame) -> Result<(), LookaheadError> {
         let bytes = self.bytes.saturating_add(frame.retained_bytes());
         if bytes > MAX_BYTES {
@@ -163,11 +176,20 @@ pub(super) enum Fmp4Profile {
 }
 
 impl Fmp4Profile {
-    // Keep the existing fallback for legacy FLV declarations. VVC and AV2
-    // carry real video samples that neither MP4 delivery profile can mux.
-    fn rejects_video(codec: VideoCodecCommon) -> bool {
+    fn supports_video(&self, codec: VideoCodecCommon) -> bool {
+        match self {
+            Self::Continuous | Self::Cmaf => supports_http_fmp4_video_codec(codec),
+        }
+    }
+
+    // Keep the legacy FLV fallback, but never silently downgrade an
+    // unsupported coded video track to audio alone.
+    fn requires_video_track(codec: VideoCodecCommon) -> bool {
         matches!(codec, VideoCodecCommon::VVC | VideoCodecCommon::AV2)
-            && !supports_video_codec(codec)
+    }
+
+    fn rejects_video(&self, codec: VideoCodecCommon) -> bool {
+        Self::requires_video_track(codec) && !self.supports_video(codec)
     }
 
     // A requested, valid fMP4 track excluded by the selected profile must not
@@ -179,7 +201,7 @@ impl Fmp4Profile {
     }
 
     fn check_tracks(&self, probe: &CodecLookahead) -> Result<(), InitialCodecError> {
-        if (probe.want_video && probe.video.is_some_and(Self::rejects_video))
+        if (probe.want_video && probe.video.is_some_and(|codec| self.rejects_video(codec)))
             || (probe.want_audio && probe.audio.is_some_and(|codec| self.rejects_audio(codec)))
         {
             return Err(InitialCodecError::NoCompatibleTracks);
@@ -187,17 +209,21 @@ impl Fmp4Profile {
         Ok(())
     }
 
-    pub(super) fn rejects_video_frame(frame: &MediaFrame) -> bool {
+    fn video_matches(frame: &MediaFrame, matches: impl Fn(VideoCodecCommon) -> bool) -> bool {
         match frame {
-            MediaFrame::VideoConfig { config, .. } => Self::rejects_video(config.as_ref().into()),
+            MediaFrame::VideoConfig { config, .. } => matches(config.as_ref().into()),
             MediaFrame::Video {
                 frame_info,
                 payload,
-            } => {
-                Self::rejects_video(frame_info.codec_id) || Self::rejects_video(payload.codec_id())
-            }
+            } => matches(frame_info.codec_id) || matches(payload.codec_id()),
             _ => false,
         }
+    }
+
+    // Once an audio-only initialization was selected there is no video
+    // description slot, even for an otherwise supported AV2 access point.
+    pub(super) fn rejects_late_video(frame: &MediaFrame) -> bool {
+        Self::video_matches(frame, Self::requires_video_track)
     }
 
     pub(super) fn rejects_audio_frame(&self, frame: &MediaFrame) -> bool {
@@ -225,7 +251,9 @@ pub(super) async fn resolve_fmp4_tracks(
         return Err(NoCompatibleTracks);
     }
     if probe.want_video
-        && probe.video.is_none_or(supports_video_codec)
+        && probe
+            .video
+            .is_none_or(|codec| profile.supports_video(codec))
         && let Err(error) = subscription.request_keyframe()
     {
         log_failure!(
@@ -244,13 +272,7 @@ pub(super) async fn resolve_fmp4_tracks(
         if probe.primary_known(require_video) {
             break;
         }
-        if probe.pending.len() == MAX_FRAMES {
-            return Err(Probe(LookaheadError::Overflow(LookaheadLimit::Frames {
-                frames: probe.pending.len(),
-                limit: MAX_FRAMES,
-                at: SourceLocation::caller(),
-            })));
-        }
+        probe.require_capacity().map_err(Probe)?;
         let next = tokio::select! {
             biased;
             _ = &mut interrupted => return Err(Probe(LookaheadError::Interrupted)),
@@ -267,16 +289,51 @@ pub(super) async fn resolve_fmp4_tracks(
         .complete(
             subscription,
             (companion < deadline).then_some(companion),
-            interrupted,
+            &mut interrupted,
         )
         .await
         .map_err(Probe)?;
     profile.check_tracks(&probe)?;
-    if probe.want_video && probe.pending.iter().any(Fmp4Profile::rejects_video_frame) {
+    if probe.want_video
+        && probe
+            .pending
+            .iter()
+            .any(|frame| Fmp4Profile::video_matches(frame, |codec| profile.rejects_video(codec)))
+    {
         return Err(NoCompatibleTracks);
     }
+    // The AV2 sequence alone only describes a maximum canvas. The first
+    // real sample must reach the HTTP muxer before response headers commit.
+    if probe.want_video
+        && probe.video == Some(VideoCodecCommon::AV2)
+        && !probe.pending.iter().any(|f| f.video_codec_id().is_some())
+    {
+        loop {
+            probe.require_capacity().map_err(Probe)?;
+            // The playlist waiter and worker share this deadline. A late
+            // first sample is an initialization timeout on either path.
+            let next = tokio::select! {
+                biased;
+                _ = &mut interrupted => return Err(Probe(LookaheadError::Interrupted)),
+                _ = tokio::time::sleep_until(deadline) => return Err(InitTimeout),
+                frame = subscription.recv() => frame.map_err(|e| Probe(LookaheadError::StreamCenter(e)))?,
+            };
+            let frame = next.ok_or(NoCompatibleTracks)?;
+            let sample = frame.video_codec_id().is_some();
+            probe.push(frame).map_err(Probe)?;
+            if probe.video != Some(VideoCodecCommon::AV2) {
+                return Err(NoCompatibleTracks);
+            }
+            if sample {
+                break;
+            }
+        }
+    }
     let has_audio = probe.want_audio && probe.audio.is_some_and(supports_audio_codec);
-    let has_video = probe.want_video && probe.video.is_some_and(supports_video_codec);
+    let has_video = probe.want_video
+        && probe
+            .video
+            .is_some_and(|codec| profile.supports_video(codec));
     options
         .negotiate(has_audio, has_video)
         .map_err(|_| NoCompatibleTracks)?;
