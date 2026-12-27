@@ -106,6 +106,8 @@ pub enum MoqFormatError {
     MissingTrack { action: &'static str, index: usize },
     #[error("invalid base64 initData")]
     InvalidBase64(#[from] base64::DecodeError),
+    #[error("required WebTransport setting {id:#x} was not enabled")]
+    RequiredWebTransportSetting { id: u64, advertised: bool },
     #[error("invalid HTTP/3 or WebTransport framing: {0}")]
     WebTransportFraming(String),
 }
@@ -199,6 +201,11 @@ impl Diagnostic for MoqFormatError {
                 reason!("moq.missing_track", action = *action, index = *index)
             }
             Self::InvalidBase64(_) => reason!("moq.init_base64"),
+            Self::RequiredWebTransportSetting { id, advertised } => reason!(
+                "moq.webtransport_setting_required",
+                setting = *id,
+                advertised = *advertised
+            ),
             Self::WebTransportFraming(_) => reason!("moq.webtransport"),
         })
     }

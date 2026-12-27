@@ -15,12 +15,13 @@ use std::{
 };
 
 use moq_formats::transport::error_codes::PublishDoneCode;
+use moq_proto::errors::MoqProtoError;
 use moq_quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent};
 use observability::ObservabilityHub;
 use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::{control::StreamControl, stream_center::StreamCenterHandle};
 use tokio::{sync::mpsc, time};
-use yams_diagnostics::{FailureCount, log_failure, log_task_exit};
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure, log_task_exit};
 
 use self::{binding::SessionBindings, egress::Egress, ingest::Ingest};
 use crate::{
@@ -292,41 +293,7 @@ impl MoqSessionTask {
             // the cause before handing ownership of the handle back.
             if let Some(close) = poll.close_reason {
                 let session = self.bindings.session_id.as_str();
-                if let Some(error) = &poll.failure {
-                    log_failure!(
-                        DEBUG,
-                        "moq.session",
-                        error,
-                        close.reason(),
-                        "MoQ framing failed",
-                        session = session,
-                        close = close.label()
-                    );
-                } else if matches!(
-                    close,
-                    ConnectionClose::SendBudget | ConnectionClose::ConnectionIdLimit
-                ) {
-                    log_failure!(
-                        WARN,
-                        "moq.session",
-                        &close,
-                        close.reason(),
-                        "MoQ connection limit reached",
-                        session = session
-                    );
-                } else if !matches!(
-                    close,
-                    ConnectionClose::Local(0) | ConnectionClose::PeerApplication(0)
-                ) {
-                    log_failure!(
-                        DEBUG,
-                        "moq.session",
-                        &close,
-                        close.reason(),
-                        "MoQ connection closed",
-                        session = session
-                    );
-                }
+                report_close(session, close, poll.failure.as_ref());
             }
 
             for ep_ev in poll.endpoint_events {
@@ -452,6 +419,45 @@ impl MoqSessionTask {
         if let Some(obs) = obs {
             obs.close(reason);
         }
+    }
+}
+
+fn report_close(session: &str, close: ConnectionClose, failure: Option<&MoqProtoError>) {
+    if let Some(error) = failure {
+        log_failure!(
+            DEBUG,
+            "moq.session",
+            error,
+            error.diagnostic_or(close.label()),
+            "MoQ negotiation or framing failed",
+            session = session,
+            close = close.label(),
+            status = close.status()
+        );
+    } else if matches!(
+        close,
+        ConnectionClose::SendBudget | ConnectionClose::ConnectionIdLimit
+    ) {
+        log_failure!(
+            WARN,
+            "moq.session",
+            &close,
+            close.reason(),
+            "MoQ connection limit reached",
+            session = session
+        );
+    } else if !matches!(
+        close,
+        ConnectionClose::Local(0) | ConnectionClose::PeerApplication(0)
+    ) {
+        log_failure!(
+            DEBUG,
+            "moq.session",
+            &close,
+            close.reason(),
+            "MoQ connection closed",
+            session = session
+        );
     }
 }
 

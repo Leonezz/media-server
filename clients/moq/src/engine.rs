@@ -461,6 +461,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         if self.protocol_failure.is_none() {
             self.protocol_failure = Some(match &error {
                 MoqProtoError::Protocol(reason) => *reason,
+                MoqProtoError::MissingQuicExtension(extension) => extension.missing_reason(),
                 MoqProtoError::RequestUnavailable => "request capacity unavailable",
                 MoqProtoError::EncodeRequest(_) => "request encoding failed",
                 MoqProtoError::Decode(_) | MoqProtoError::ConnectRejected(_) => {

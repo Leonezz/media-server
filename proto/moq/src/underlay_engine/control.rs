@@ -16,9 +16,7 @@ use moq_formats::webtransport::{
 };
 use wire_codec::ByteReader;
 
-use super::{
-    FramingResult, MAX_H3_BUFFER, MISSING_WT_SETTINGS, UnderlayPoll, WebTransport, invalid,
-};
+use super::{FramingResult, MAX_H3_BUFFER, MoqFormatError, UnderlayPoll, WebTransport, invalid};
 
 #[derive(Default)]
 pub(super) struct PeerControl {
@@ -39,11 +37,20 @@ impl PeerSettings {
         // The wire decoder rejects duplicate IDs, HTTP/2 reservations and
         // illegal values before we evaluate extension-specific requirements.
         let setting = |id| pairs.iter().find_map(|&(k, v)| (k == id).then_some(v));
-        if setting(H3_SETTING_H3_DATAGRAM) != Some(1)
-            || setting(H3_SETTING_WT_ENABLED) != Some(1)
-            || (local == Side::Client && setting(H3_SETTING_ENABLE_CONNECT_PROTOCOL) != Some(1))
-        {
-            return Err(invalid(WT_REQUIREMENTS_NOT_MET, MISSING_WT_SETTINGS));
+        let require = |id| match setting(id) {
+            Some(1) => Ok(()),
+            value => Err((
+                WT_REQUIREMENTS_NOT_MET,
+                MoqFormatError::RequiredWebTransportSetting {
+                    id,
+                    advertised: value.is_some(),
+                },
+            )),
+        };
+        require(H3_SETTING_H3_DATAGRAM)?;
+        require(H3_SETTING_WT_ENABLED)?;
+        if local == Side::Client {
+            require(H3_SETTING_ENABLE_CONNECT_PROTOCOL)?;
         }
         Ok(Self {
             max_field_section_size: setting(H3_SETTING_MAX_FIELD_SECTION_SIZE)

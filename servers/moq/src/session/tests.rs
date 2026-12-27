@@ -48,6 +48,44 @@ use super::{Timelines, binding::SessionBindings};
 use moq_proto::underlay_engine::MoqUnderlayKind;
 use tokio_util::bytes::BytesMut;
 
+#[test]
+fn negotiation_log_distinguishes_quic_requirements_without_exposing_failure_text() {
+    use moq_formats::webtransport::error_code::WT_REQUIREMENTS_NOT_MET;
+    use moq_proto::errors::{MoqProtoError, QuicExtension};
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
+    let close = super::ConnectionClose::WebTransport(WT_REQUIREMENTS_NOT_MET);
+    for extension in [QuicExtension::Datagram, QuicExtension::ResetStreamAt] {
+        super::report_close(
+            "test-peer",
+            close,
+            Some(&MoqProtoError::MissingQuicExtension(extension)),
+        );
+    }
+    super::report_close(
+        "test-peer",
+        super::ConnectionClose::Local(1),
+        Some(&MoqProtoError::Protocol("PRIVATE")),
+    );
+    let output = logs.contents();
+    for code in ["moq.quic_datagram_required", "moq.reset_stream_at_required"] {
+        let mut matching = output.lines().filter(|line| line.contains(code));
+        let record = matching.next().unwrap();
+        assert!(record.contains("test-peer") && record.contains("moq.webtransport_close"));
+        assert!(record.contains(&format!("status={WT_REQUIREMENTS_NOT_MET}")));
+        assert!(matching.next().is_none());
+    }
+    assert!(output.contains("moq.protocol"));
+    assert!(!output.contains("PRIVATE"));
+}
+
 struct Session {
     center: StreamCenterHandle,
     engine: MoqtSessionEngine,

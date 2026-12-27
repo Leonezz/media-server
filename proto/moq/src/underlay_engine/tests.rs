@@ -304,20 +304,38 @@ fn both_endpoints_require_modern_settings_and_apply_peer_field_limits() {
         if endpoint.role() == MoqEndpointRole::Client {
             required.push((H3_SETTING_ENABLE_CONNECT_PROTOCOL, 1));
         }
-        for i in 0..required.len() {
-            let mut missing = required.clone();
-            missing.remove(i);
-            missing.push((0x2c7c_f000, 1)); // An older draft cannot substitute for -17.
-            let mut peer = if remote == uni(0) { server() } else { client() };
-            let bytes = H3Frame::Settings(missing).encode_to_bytes().unwrap();
-            let poll = peer.handle_stream_data(remote, &[&[0][..], &bytes].concat(), false);
-            assert_closed(&poll, WT_REQUIREMENTS_NOT_MET);
-            assert!(matches!(
-                poll.actions.as_slice(),
-                [UnderlayAction::CloseConnection { reason, .. }]
-                    if reason == "missing required WebTransport SETTINGS"
-            ));
-            assert!(peer.negotiated_version().is_none());
+        for &(id, _) in &required {
+            for advertised in [false, true] {
+                let mut missing = required.clone();
+                missing.retain(|(k, _)| *k != id);
+                if advertised {
+                    missing.push((id, 0));
+                }
+                missing.push((0x2c7c_f000, 1)); // An older draft cannot substitute for -17.
+                let mut peer = if remote == uni(0) { server() } else { client() };
+                let bytes = H3Frame::Settings(missing).encode_to_bytes().unwrap();
+                let poll = peer.handle_stream_data(remote, &[&[0][..], &bytes].concat(), false);
+                assert_closed(&poll, WT_REQUIREMENTS_NOT_MET);
+                let error = poll.failure.as_ref().unwrap();
+                assert!(matches!(
+                    yams_diagnostics::find_source::<MoqFormatError>(error),
+                    Some(MoqFormatError::RequiredWebTransportSetting { id: key, advertised: present })
+                        if *key == id && *present == advertised
+                ));
+                let report = yams_diagnostics::DiagnosticReport::capture(error);
+                assert_eq!(report.code(), "moq.webtransport_setting_required");
+                assert!(
+                    report
+                        .to_string()
+                        .contains(&format!("setting={id} advertised={advertised}"))
+                );
+                assert!(matches!(
+                    poll.actions.as_slice(),
+                    [UnderlayAction::CloseConnection { reason, .. }]
+                        if reason == "missing required WebTransport SETTINGS"
+                ));
+                assert!(peer.negotiated_version().is_none());
+            }
         }
         required.push((H3_SETTING_MAX_FIELD_SECTION_SIZE, 1));
         let bytes = H3Frame::Settings(required).encode_to_bytes().unwrap();

@@ -2,6 +2,23 @@ use moq_formats::errors::MoqFormatError;
 use thiserror::Error;
 use yams_diagnostics::{ContextError, ContextFrame, Diagnostic, Reason, reason, with_context};
 
+/// QUIC capabilities checked before either endpoint starts the application handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuicExtension {
+    Datagram,
+    ResetStreamAt,
+}
+
+impl QuicExtension {
+    /// Only local, fixed text is safe to put in a QUIC close or a session event.
+    pub const fn missing_reason(self) -> &'static str {
+        match self {
+            Self::Datagram => "QUIC DATAGRAM not negotiated",
+            Self::ResetStreamAt => "QUIC RESET_STREAM_AT not negotiated",
+        }
+    }
+}
+
 #[with_context]
 #[derive(Debug, Error)]
 pub enum MoqProtoError {
@@ -34,6 +51,8 @@ pub enum MoqProtoError {
     #[context]
     #[error("QUIC connection failed")]
     Connect,
+    #[error("{}", .0.missing_reason())]
+    MissingQuicExtension(QuicExtension),
     #[error("protocol error: {0}")]
     Protocol(&'static str),
     #[context]
@@ -71,6 +90,12 @@ impl Diagnostic for MoqProtoError {
             Self::Tls(_) => reason!("moq.tls"),
             Self::QuicConfig(_) => reason!("moq.quic_config"),
             Self::Connect(_) => reason!("moq.connect"),
+            Self::MissingQuicExtension(QuicExtension::Datagram) => {
+                reason!("moq.quic_datagram_required")
+            }
+            Self::MissingQuicExtension(QuicExtension::ResetStreamAt) => {
+                reason!("moq.reset_stream_at_required")
+            }
             Self::Protocol(_) => reason!("moq.protocol"),
             Self::Decode(cause) => cause.diagnostic_or("moq.decode"),
             Self::ConnectRejected(status) => reason!("moq.connect_rejected", status = *status),

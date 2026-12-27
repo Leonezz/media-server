@@ -5,7 +5,9 @@ use quinn_proto as old;
 
 use super::*;
 use crate::{
-    connection_driver::ConnectionClose, errors::MoqProtoError, tls::CertSha256PinVerifier,
+    connection_driver::ConnectionClose,
+    errors::{MoqProtoError, QuicExtension},
+    tls::CertSha256PinVerifier,
     underlay_engine::MoqUnderlayKind,
 };
 use moq_formats::{
@@ -17,6 +19,7 @@ use moq_formats::{
     webtransport::error_code::WT_REQUIREMENTS_NOT_MET,
 };
 use wire_codec::{WireDecode, WireDecodeWith};
+use yams_diagnostics::Diagnostic;
 
 struct Legacy {
     addr: SocketAddr,
@@ -137,10 +140,14 @@ fn client_and_server_require_reliable_reset_only_for_webtransport_before_setting
                     );
                     assert!(matches!(
                         poll.failure,
-                        Some(MoqProtoError::Protocol(
-                            "WebTransport requires QUIC RESET_STREAM_AT"
+                        Some(MoqProtoError::MissingQuicExtension(
+                            QuicExtension::ResetStreamAt
                         ))
                     ));
+                    assert_eq!(
+                        poll.failure.as_ref().unwrap().diagnostic().unwrap().code(),
+                        "moq.reset_stream_at_required"
+                    );
                     assert!(drv.underlay.is_none() && drv.moqt().is_none());
                     assert!(
                         drv.pending_h3_ctrl_uni.is_none()

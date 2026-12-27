@@ -16,7 +16,7 @@ use tokio_util::bytes::Bytes;
 use utils::net::BrowserOrigins;
 use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame};
 
-use crate::errors::{MoqProtoError, MoqProtoResult};
+use crate::errors::{MoqProtoError, MoqProtoResult, QuicExtension};
 
 mod delivery;
 mod reliable;
@@ -128,15 +128,22 @@ impl ConnectionClose {
         }
     }
 
-    pub fn reason(self) -> Reason {
-        let label = Reason::new(self.label());
+    pub fn status(self) -> Option<u64> {
         match self {
             Self::PeerApplication(code)
             | Self::PeerTransport(code)
             | Self::Transport(code)
             | Self::Local(code)
-            | Self::WebTransport(code) => label.field("status", code),
-            _ => label,
+            | Self::WebTransport(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    pub fn reason(self) -> Reason {
+        let label = Reason::new(self.label());
+        match self.status() {
+            Some(code) => label.field("status", code),
+            None => label,
         }
     }
 
@@ -673,35 +680,26 @@ impl QuicMoqConnectionDriver {
             );
             return;
         };
-        if max_datagram_size.is_none_or(|n| n == 0) {
-            self.failure = Some(MoqProtoError::Protocol("MOQT requires QUIC DATAGRAM"));
+        // WebTransport over HTTP/3 §3.1 requires both QUIC extensions before
+        // SETTINGS. Raw MOQT §1.4 also supports peers without reliable reset.
+        let missing = if max_datagram_size.is_none_or(|n| n == 0) {
+            Some(QuicExtension::Datagram)
+        } else if alpn_bytes == ALPN_H3 && !self.conn.peer_supports_reset_stream_at() {
+            Some(QuicExtension::ResetStreamAt)
+        } else {
+            None
+        };
+        if let Some(extension) = missing {
+            self.failure = Some(MoqProtoError::MissingQuicExtension(extension));
             if alpn_bytes == ALPN_H3 {
-                self.close_webtransport(
-                    now,
-                    WT_REQUIREMENTS_NOT_MET,
-                    "QUIC DATAGRAM not negotiated",
-                );
+                self.close_webtransport(now, WT_REQUIREMENTS_NOT_MET, extension.missing_reason());
             } else {
                 self.close(
                     now,
                     SessionErrorCode::ProtocolViolation.to_code(),
-                    "QUIC DATAGRAM not negotiated",
+                    extension.missing_reason(),
                 );
             }
-            return;
-        }
-
-        // WebTransport over HTTP/3 §3.1 requires both QUIC extensions before
-        // SETTINGS. Raw MOQT §1.4 also supports peers without reliable reset.
-        if alpn_bytes == ALPN_H3 && !self.conn.peer_supports_reset_stream_at() {
-            self.failure = Some(MoqProtoError::Protocol(
-                "WebTransport requires QUIC RESET_STREAM_AT",
-            ));
-            self.close_webtransport(
-                now,
-                WT_REQUIREMENTS_NOT_MET,
-                "QUIC RESET_STREAM_AT not negotiated",
-            );
             return;
         }
         let ul_res = match self.role {
@@ -1290,8 +1288,18 @@ mod tests {
                 assert_eq!(driver.close_reason, Some(expected));
                 assert!(matches!(
                     driver.failure,
-                    Some(MoqProtoError::Protocol("MOQT requires QUIC DATAGRAM"))
+                    Some(MoqProtoError::MissingQuicExtension(QuicExtension::Datagram))
                 ));
+                assert_eq!(
+                    driver
+                        .failure
+                        .as_ref()
+                        .unwrap()
+                        .diagnostic()
+                        .unwrap()
+                        .code(),
+                    "moq.quic_datagram_required"
+                );
                 assert!(driver.pending_h3_ctrl_uni.is_none());
                 assert!(driver.underlay_kind().is_none());
                 assert!(driver.moqt().is_none());
