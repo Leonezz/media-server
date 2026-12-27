@@ -550,6 +550,233 @@ fn inferred_clock_gaps_and_damaged_records_never_seed_audition_patches() {
     }
 }
 
+fn enhanced(packets: &[(u32, &[u8])]) -> AnalysisSession {
+    // Reuse only the FLV preamble and OpusHead, then write complete
+    // Enhanced Audio tags at independently selected presentation times.
+    let mut bytes = include_bytes!("../../../decode/src/test_opus.flv")[..52].to_vec();
+    for &(ms, packet) in packets {
+        bytes.push(8);
+        let length = packet.len() as u32 + 5;
+        bytes.extend_from_slice(&length.to_be_bytes()[1..]);
+        bytes.extend_from_slice(&ms.to_be_bytes()[1..]);
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(b"\x91Opus");
+        bytes.extend_from_slice(packet);
+        bytes.extend_from_slice(&(length + 11).to_be_bytes());
+    }
+    analyzer_inputs::Inputs::from_bytes("placement.flv", bytes.into(), None).unwrap()
+}
+
+fn listen(session: &AnalysisSession, frame: u32) -> analyzer_runtime::context::PreparedPlayout {
+    let id = FrameId(frame);
+    let (data, plan) = analyzer_runtime::context::analyze_audio_preview(
+        playback().audio(),
+        session,
+        id,
+        1,
+        &false.into(),
+    )
+    .unwrap();
+    assert_eq!(
+        *data,
+        analyze_audio_context(playback().audio(), session, id, 1, &false.into()).unwrap()
+    );
+    plan.unwrap().prepare(session, &false.into()).unwrap()
+}
+
+fn tone_packet() -> &'static [u8] {
+    // First genuine stereo 20 ms CELT packet from the test recording.
+    let bytes = include_bytes!("../../../decode/src/test_opus.flv");
+    let source =
+        analyzer_inputs::Inputs::from_bytes("tone.flv", bytes.as_slice().into(), None).unwrap();
+    &bytes[source.frames[1].payload_range.clone()]
+}
+
+#[test]
+fn overlapping_packets_cannot_claim_the_selected_frames_gap() {
+    use analyzer_playback::GapSource;
+    let tone = tone_packet();
+    assert_eq!(tone[0], 0xfc);
+    let mut earlier = vec![0xfe, (tone.len() - 1) as u8];
+    earlier.extend_from_slice(&tone[1..]); // real, then empty
+    let mut later = vec![0xfe, 1, 0x7e];
+    later.extend_from_slice(&tone[1..]); // short, then real
+    let session = enhanced(&[(0, &earlier), (20, &later)]);
+    let second = listen(&session, 2);
+    let [r] = second.regions() else {
+        panic!("one short frame")
+    };
+    assert_eq!(r.frame, FrameId(2));
+    assert_eq!(r.gap.samples, 960..1920);
+    assert!(matches!(
+        r.gap.source,
+        GapSource::ShortFrame { index: 0, .. }
+    ));
+    assert_eq!(second.synthesized_samples(0..2880), 0);
+    assert!(!second.has_replacement(960..1920));
+    let first = listen(&session, 1);
+    let [r] = first.regions() else {
+        panic!("one empty frame")
+    };
+    assert_eq!(r.frame, FrameId(1));
+    assert!(matches!(
+        r.gap.source,
+        GapSource::EmptyFrame { index: 1, .. }
+    ));
+    assert!(first.has_replacement(960..1920));
+}
+
+#[test]
+fn the_selected_multistream_packet_owns_the_routing_of_an_overlapped_gap() {
+    use analyzer_playback::AudioChannels;
+    let double = |missing_stream: usize, missing_part: usize| {
+        // Self-delimited VBR pairs. Each stream has two 5 ms frames.
+        let mut packet = Vec::new();
+        let mut source = PACKETS[1];
+        for stream in 0..4 {
+            packet.push(if stream < 2 { 0xee } else { 0xea });
+            let last = stream == 3;
+            let n = if last {
+                source.len() - 1
+            } else {
+                usize::from(source[1])
+            };
+            let header = if last { 1 } else { 2 };
+            let frame = &source[header..header + n];
+            let part = |index| {
+                if stream == missing_stream && index == missing_part {
+                    &[][..]
+                } else {
+                    frame
+                }
+            };
+            packet.push(part(0).len() as u8);
+            if !last {
+                packet.push(part(1).len() as u8);
+            }
+            packet.extend_from_slice(part(0));
+            packet.extend_from_slice(part(1));
+            source = &source[header + n..];
+        }
+        packet
+    };
+    let a = double(0, 1);
+    let b = double(1, 0);
+    let mut bytes = webm_header();
+    for (t, packet) in [
+        (0, PACKETS[0]),
+        (5, a.as_slice()),
+        (10, b.as_slice()),
+        (20, PACKETS[2]),
+    ] {
+        let mut body = vec![0x81, 0, t, 0x80];
+        body.extend_from_slice(packet);
+        bytes.extend(element(&[0xa3], &body));
+    }
+    let session = analyzer_inputs::Inputs::from_bytes("overlap.webm", bytes.into(), None).unwrap();
+    for (selected, stream, channels) in [(2, 0, [0, 2]), (3, 1, [3, 4])] {
+        let mix = listen(&session, selected);
+        let [region] = mix.regions() else {
+            panic!("one routed interval")
+        };
+        assert_eq!(region.frame, FrameId(selected));
+        assert_eq!(region.gap.stream, stream);
+        let AudioChannels::Shared(outputs) = &region.gap.outputs else {
+            panic!("a coupled signal")
+        };
+        assert_eq!(outputs.outputs(), channels);
+        assert_eq!(region.gap.samples, 168..408);
+    }
+}
+
+#[test]
+fn a_layout_reset_and_a_later_layout_change_bound_the_same_replay() {
+    let stereo = tone_packet();
+    let mono: &[u8] = &[0xf8, 0xff, 0xfe];
+    let mut s = enhanced(&[
+        (0, stereo),
+        (20, stereo),
+        (40, mono),
+        (60, &[0xf8]),
+        (80, mono),
+        (100, stereo),
+        (120, mono),
+        (140, &[0xf8]),
+    ]);
+    s.origin = analyzer_core::SessionOrigin::LiveTransport;
+    s.format = analyzer_inputs::formats::PCAP;
+    s.frames[0].payload_range = 0..0;
+    for damaged in [2, 7] {
+        s.frames[damaged].is_corrupted = true;
+    }
+    let output = listen(&s, 3);
+    assert_eq!(output.first_failure().map(|(id, _)| id), None);
+    let [r] = output.regions() else {
+        panic!("only one gap in this layout")
+    };
+    assert_eq!(r.frame, FrameId(4));
+    assert_eq!(r.gap.samples, 960..1920);
+}
+
+#[test]
+fn whole_empty_packets_share_clock_tolerance_and_do_not_allocate_silent_tails() {
+    let tiny: &[u8] = &[0xe4, 0xff, 0xfe];
+    let rounded = enhanced(&[(0, tiny), (2, &[0xe4]), (5, tiny)]);
+    let output = listen(&rounded, 1);
+    let [r] = output.regions() else {
+        panic!("one 2.5 ms packet")
+    };
+    assert_eq!(r.gap.samples, 120..240);
+    assert_eq!(r.first_sample, 0);
+
+    let tone = tone_packet();
+    let s = enhanced(&[
+        (0, tone),
+        (20, &[0xfc]),
+        (40, &[0xfc]),
+        (60, &[0xfc]),
+        (80, &[0xfc]),
+        (100, &[0xfc]),
+        (120, tone),
+    ]);
+    let output = listen(&s, 1);
+    assert_eq!(output.regions().len(), 5);
+    assert!(output.has_replacement(960..1920));
+    assert!(!output.has_replacement(3840..5760));
+    assert_eq!(output.synthesized_samples(3840..5760), 0);
+    assert!(output.replacement(4800).is_none());
+}
+
+#[test]
+fn routed_outputs_are_shared_and_a_short_stream_does_not_mute_its_siblings() {
+    use analyzer_playback::AudioChannels;
+    let mut dops = SURROUND.to_vec();
+    dops[2..4].fill(0);
+    let short = |packet: &[u8]| {
+        let mut coded = without_first_stream(packet);
+        coded[1] = 1;
+        coded.insert(2, 0x7e);
+        coded
+    };
+    let s = movie(&dops, [PACKETS[0], &short(PACKETS[1]), &short(PACKETS[2])]);
+    let output = listen(&s, 1);
+    let [first, second] = output.regions() else {
+        panic!("two short streams")
+    };
+    let route = |r: &analyzer_runtime::context::PlayoutRegion| {
+        let AudioChannels::Shared(mapped) = &r.gap.outputs else {
+            panic!("coupled stream")
+        };
+        mapped.outputs().as_ptr()
+    };
+    assert_eq!(route(first), route(second));
+    assert_eq!(output.synthesized_samples(240..720), 0);
+    assert!(output.has_replacement(240..480));
+    assert!(!output.has_replacement(0..240));
+    assert!(!output.has_replacement(720..730));
+    assert!(!output.has_replacement(330..330));
+}
+
 #[test]
 fn dops_keeps_the_informational_input_rate_and_indexed_routing() {
     let s = movie(SURROUND, PACKETS);

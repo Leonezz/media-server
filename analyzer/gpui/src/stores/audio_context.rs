@@ -192,7 +192,11 @@ impl ContextPlot {
 
     pub(crate) fn can_listen(&self) -> bool {
         !self.playout.as_ref().is_some_and(Concealment::preparing)
-            && (self.covered_samples() > 0 || self.synthesized_samples() > 0)
+            && (self.covered_samples() > 0
+                || self.synthesized_samples() > 0
+                || self
+                    .listening_samples()
+                    .is_some_and(|data| data.has_replacement(self.range().clone())))
     }
 
     /// Only original measurements contribute to coverage and WAV export.

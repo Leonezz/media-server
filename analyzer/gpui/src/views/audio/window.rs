@@ -367,15 +367,18 @@ pub(super) fn transport(
         t!("audio_select_hint").into_owned()
     };
     let listening = plot.playout.as_ref().and_then(|mode| mode.active());
-    let status = if listening.is_some() && covered < range.len() {
+    let status = if covered < range.len() {
         let gap = (range.len() - covered) as f64 * 1000. / rate;
         let filled = plot.synthesized_samples() as f64 * 1000. / rate;
-        t!("audio_conceal_active", gap = gap : {:.2}, filled = filled : {:.2}).into_owned()
-    } else if covered == 0 {
-        t!("audio_empty_hint").into_owned()
-    } else if covered < range.len() {
-        let gap = (range.len() - covered) as f64 * 1000. / rate;
-        t!("audio_gap_hint", duration = gap : {:.2}).into_owned()
+        if filled > 0. {
+            t!("audio_conceal_active", gap = gap : {:.2}, filled = filled : {:.2}).into_owned()
+        } else if listening.is_some_and(|audio| audio.has_replacement(range.clone())) {
+            t!("audio_conceal_partial", gap = gap : {:.2}).into_owned()
+        } else if covered == 0 {
+            t!("audio_empty_hint").into_owned()
+        } else {
+            t!("audio_gap_hint", duration = gap : {:.2}).into_owned()
+        }
     } else {
         String::new()
     };

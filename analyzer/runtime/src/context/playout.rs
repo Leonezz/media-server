@@ -4,7 +4,7 @@
 
 use super::{
     AudioContextError, FULL_RESOLUTION_PLANES, MAX_TRACK_ENTRIES, Stamp, check_cancelled,
-    measured_window, sample_offset,
+    measured_window,
 };
 use analyzer_core::{AnalysisSession, FrameId, SourceId};
 use analyzer_playback::{
@@ -23,12 +23,48 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 // can have many more input streams than interleaved output channels.
 const MAX_REGIONS: usize = MAX_TRACK_ENTRIES * FULL_RESOLUTION_PLANES;
 
+// Keep the timeline's own placement decisions. A hole in the final PCM
+// mask does not identify the packet that owns the hole.
+pub(super) enum Slot {
+    Priming,
+    Placed { offset: i64, samples: Range<usize> },
+    Skipped,
+}
+
+#[derive(Default)]
+pub(super) struct Replay {
+    steps: Vec<(Stamp, Slot)>,
+}
+
+impl Replay {
+    pub(super) fn record(&mut self, stamp: Stamp, slot: Slot) {
+        self.steps.push((stamp, slot));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.steps.clear();
+    }
+
+    // A later selection can truncate multiple preceding packets, even
+    // removing their last measured span. Resolve every cut in one pass.
+    fn finish(mut self, mut end: usize) -> Vec<(Stamp, Slot)> {
+        for (_, slot) in self.steps.iter_mut().rev() {
+            if let Slot::Placed { samples, .. } = slot {
+                samples.end = samples.end.min(end);
+                samples.start = samples.start.min(end);
+                end = samples.start;
+            }
+        }
+        self.steps
+    }
+}
+
 /// A lazy recipe for the exact window the user measured. No signal
 /// history is prepared until the user explicitly requests listening.
 pub struct PlayoutPlan {
     source: SourceId,
     revision: u64,
-    stamps: Vec<Stamp>,
+    steps: Vec<(Stamp, Slot)>,
     create: fn() -> Box<dyn AudioPlayout>,
     data: Arc<AudioContext>,
 }
@@ -36,7 +72,7 @@ pub struct PlayoutPlan {
 impl std::fmt::Debug for PlayoutPlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PlayoutPlan")
-            .field("records", &self.stamps.len())
+            .field("records", &self.steps.len())
             .field("revision", &self.revision)
             .finish_non_exhaustive()
     }
@@ -55,14 +91,21 @@ pub fn analyze_audio_preview(
         .frame(selected)
         .and_then(|f| f.codec.id())
         .and_then(|codec| cursor.playout_factory(codec));
-    let (data, stamps) = measured_window(cursor, session, selected, seconds, cancelled)?;
-    let data = Arc::new(data);
+    let mut replay = Replay::default();
+    let data = Arc::new(measured_window(
+        cursor,
+        session,
+        selected,
+        seconds,
+        cancelled,
+        factory.map(|_| &mut replay),
+    )?);
     let plan = factory
         .filter(|_| !data.pcm.gaps.is_empty())
         .map(|create| PlayoutPlan {
             source: session.source_id,
             revision: session.revision,
-            stamps,
+            steps: replay.finish(data.samples()),
             create,
             data: data.clone(),
         });
@@ -124,6 +167,19 @@ impl PreparedPlayout {
             .sum()
     }
 
+    /// A partial loss may still have genuine sound on independent
+    /// outputs, even when no input is eligible for synthesis.
+    pub fn has_replacement(&self, selection: Range<usize>) -> bool {
+        let index = self
+            .patches
+            .partition_point(|p| p.samples.end <= selection.start);
+        !selection.is_empty()
+            && self
+                .patches
+                .get(index)
+                .is_some_and(|p| p.samples.start < selection.end)
+    }
+
     /// Called by the device mixer. No decoding, locks or allocation.
     pub fn replacement(&self, sample: usize) -> Option<&[f32]> {
         let index = self.patches.partition_point(|p| p.samples.end <= sample);
@@ -154,7 +210,9 @@ impl PlayoutPlan {
             synthesized: Vec::new(),
             first_failure: None,
         };
-        for (i, &stamp) in self.stamps.iter().enumerate() {
+        let mut end = 0;
+        let mut prior_length = 0;
+        for (i, (stamp, slot)) in self.steps.iter().enumerate() {
             check_cancelled(cancelled)?;
             let packet = match decoder
                 .play_packet(session, stamp.id, &mut || cancelled.load(Ordering::Relaxed))
@@ -174,6 +232,7 @@ impl PlayoutPlan {
                 Err(error) => {
                     output.first_failure.get_or_insert((stamp.id, error));
                     decoder = (self.create)();
+                    prior_length = 0;
                     continue;
                 }
             };
@@ -184,13 +243,49 @@ impl PlayoutPlan {
                     channels: packet.layout.len(),
                 });
             }
-            if packet.gaps.is_empty()
-                || packet.sample_rate != self.data.pcm.sample_rate
+            if packet.sample_rate != self.data.pcm.sample_rate
                 || packet.layout != self.data.pcm.layout
             {
+                prior_length = 0;
                 continue;
             }
-            output.append(session, stamp, self.stamps.get(i + 1), packet, cancelled)?;
+            let rate = packet.sample_rate;
+            let length = packet.samples.len() / packet.layout.len();
+            let (offset, samples) = match slot {
+                Slot::Priming => continue,
+                Slot::Placed { offset, samples } => (*offset, samples.clone()),
+                Slot::Skipped => {
+                    // An entire timed empty packet yields no measured chunk.
+                    // Place it only now, using its own validated length, the
+                    // same clock tolerance, and the next packet's boundary.
+                    let origin = self.data.start_us;
+                    let offset = stamp.offset(origin, rate, end, prior_length);
+                    let audible = session
+                        .queries()
+                        .container()
+                        .and_then(|c| c.audible_samples(stamp.id, rate))
+                        .unwrap_or(0..length);
+                    let position = |n: usize| (offset + n.min(length) as i64).max(0) as usize;
+                    let stop = position(audible.end);
+                    let limit = match self.steps.get(i + 1) {
+                        Some((_, Slot::Placed { samples, .. })) => samples.start,
+                        Some((next, _)) => next.offset(origin, rate, stop, length).max(0) as usize,
+                        None => self.data.samples(),
+                    };
+                    (
+                        offset,
+                        position(audible.start).max(end)..stop.min(limit).min(self.data.samples()),
+                    )
+                }
+            };
+            if samples.is_empty() {
+                continue;
+            }
+            end = samples.end;
+            prior_length = length;
+            if !packet.gaps.is_empty() {
+                output.append(stamp.id, offset, samples, packet, cancelled)?;
+            }
         }
         check_cancelled(cancelled)?;
         Ok(output)
@@ -210,43 +305,21 @@ fn merge(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
 impl PreparedPlayout {
     fn append(
         &mut self,
-        session: &AnalysisSession,
-        stamp: Stamp,
-        next: Option<&Stamp>,
+        frame: FrameId,
+        offset: i64,
+        owned: Range<usize>,
         packet: PlayoutChunk,
         cancelled: &AtomicBool,
     ) -> Result<(), AudioContextError> {
         let data = &self.data;
-        let rate = packet.sample_rate;
         let stride = packet.layout.len();
-        let length = packet.samples.len() / stride;
-        let audible = session
-            .queries()
-            .container()
-            .and_then(|container| container.audible_samples(stamp.id, rate))
-            .unwrap_or(0..length);
-        // Use the actual measured placement after tolerance and overlap
-        // resolution. A wholly missing packet has no span. In that case
-        // use its own indexed start and never cross the next record.
-        let first = data.frame_spans(stamp.id).first();
-        let offset = first.map_or_else(
-            || sample_offset(stamp.us, data.start_us, rate),
-            |span| span.samples.start as i64 - span.first_sample as i64,
-        );
-        let mut limit = data.samples();
-        if first.is_none()
-            && let Some(next) = next
-        {
-            limit = limit.min(sample_offset(next.us, data.start_us, rate).max(0) as usize);
-        }
         let position = |local: usize| (offset + local as i64).max(0) as usize;
-        let prior = self.patches.last().map_or(0, |p| p.samples.end);
         let mut holes = Vec::new();
         let mut filled = Vec::new();
         for gap in packet.gaps {
             check_cancelled(cancelled)?;
-            let start = prior.max(position(gap.samples.start.max(audible.start.min(length))));
-            let end = limit.min(position(gap.samples.end.min(audible.end)));
+            let start = owned.start.max(position(gap.samples.start));
+            let end = owned.end.min(position(gap.samples.end));
             if start >= end {
                 continue;
             }
@@ -258,7 +331,7 @@ impl PreparedPlayout {
                 .take_while(|hole| hole.start < end)
             {
                 if self.regions.len() >= MAX_REGIONS {
-                    return Err(AudioContextError::PlayoutLimit(stamp.id));
+                    return Err(AudioContextError::PlayoutLimit(frame));
                 }
                 let samples = hole.start.max(start)..hole.end.min(end);
                 let synthesized = gap
@@ -271,7 +344,7 @@ impl PreparedPlayout {
                 }
                 holes.push(samples.clone());
                 self.regions.push(PlayoutRegion {
-                    frame: stamp.id,
+                    frame,
                     first_sample: (samples.start as i64 - offset) as usize,
                     gap: PlayoutGap {
                         samples,
@@ -295,10 +368,16 @@ impl PreparedPlayout {
         for samples in merged {
             let begin = (samples.start as i64 - offset) as usize * stride;
             let end = begin + samples.len() * stride;
-            self.patches.push(Patch {
-                samples,
-                values: packet.samples[begin..end].to_vec(),
-            });
+            let values = &packet.samples[begin..end];
+            // The measured window already contains silence at gaps. Keep
+            // provenance for exhausted or unprotected signals without an
+            // identical second PCM copy.
+            if values.iter().any(|&value| value != 0.) {
+                self.patches.push(Patch {
+                    samples,
+                    values: values.to_vec(),
+                });
+            }
         }
         Ok(())
     }

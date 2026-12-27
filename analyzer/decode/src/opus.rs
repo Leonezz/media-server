@@ -35,7 +35,14 @@ pub struct OpusDecoder {
 
 #[derive(Default)]
 pub(super) struct OpusPlayout {
-    active: Option<Stream<PlayoutDecoder>>,
+    active: Option<Stream<Listening>>,
+}
+
+// The route for an elementary signal is static for the whole mapping.
+// Keep a single shared list per signal even across packets and pre-roll.
+struct Listening {
+    player: PlayoutDecoder,
+    outputs: Vec<Option<AudioChannels>>,
 }
 
 struct Stream<D> {
@@ -205,19 +212,22 @@ impl OpusRun for Decoder {
     }
 }
 
-impl OpusRun for PlayoutDecoder {
+impl OpusRun for Listening {
     fn create(head: &OpusHead) -> Result<Self, OpusError> {
-        Self::new(head)
+        Ok(Self {
+            player: PlayoutDecoder::new(head)?,
+            outputs: vec![None; usize::from(head.channel_mapping.stream_count().get())],
+        })
     }
     fn codec(&self) -> &Decoder {
-        self.decoder()
+        self.player.decoder()
     }
     fn prime(
         &mut self,
         bytes: Bytes,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<(), OpusError> {
-        self.decode(bytes, cancelled).map(drop)
+        self.player.decode(bytes, cancelled).map(drop)
     }
 }
 
@@ -441,7 +451,7 @@ impl AudioPlayout for OpusPlayout {
             session,
             frame_id,
             cancelled,
-            |player, _, bytes, stop| {
+            |Listening { player, outputs }, _, bytes, stop| {
                 let layout = speakers(player.decoder().head());
                 let packet = match player.decode(bytes, stop) {
                     Err(OpusError::Cancelled) => return Err(AudioIssue::Cancelled),
@@ -455,8 +465,6 @@ impl AudioPlayout for OpusPlayout {
                     })?,
                 };
                 let mut gaps: Vec<PlayoutGap> = Vec::with_capacity(packet.gaps.len());
-                // Each stream can have 48 frames. Share the output mapping
-                // across its gaps, including large ambisonic projections.
                 for gap in packet.gaps {
                     check(stop)?;
                     let source = match gap.source {
@@ -475,10 +483,9 @@ impl AudioPlayout for OpusPlayout {
                         },
                         OpusGap::LostPacket => GapSource::LostPacket,
                     };
-                    let outputs = gaps.last().filter(|p| p.stream == gap.stream).map_or_else(
-                        || routed_outputs(player.decoder(), gap.stream, None),
-                        |p| p.outputs.clone(),
-                    );
+                    let outputs = outputs[gap.stream]
+                        .get_or_insert_with(|| routed_outputs(player.decoder(), gap.stream, None))
+                        .clone();
                     gaps.push(PlayoutGap {
                         source,
                         outputs,

@@ -124,6 +124,7 @@
   "audio_conceal_cancel": "Cancel preparation",
   "audio_conceal_failed": "Could not prepare gap concealment. Original audio is still available. %{reason}",
   "audio_conceal_active": "Gap %{gap} ms · Synthesized on one or more channels for %{filled} ms · WAV keeps gaps silent",
+  "audio_conceal_partial": "Gap %{gap} ms · Only unaffected signals play here · WAV keeps gaps silent",
   "audio_conceal_skipped": "Could not read frame #%{id} for preview. No audio was synthesized for that frame.",
   "audio_gap_hint": "Gap %{duration} ms · Playback and WAV use silence",
   "audio_hann": "Hann window",

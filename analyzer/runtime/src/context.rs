@@ -4,6 +4,7 @@ pub use playout::{PlayoutPlan, PlayoutRegion, PreparedPlayout, analyze_audio_pre
 
 use analyzer_playback::AudioCursor;
 use analyzer_playback::{AudioChannelPlot, AudioContext, AudioSpan, frame::measured_ranges};
+use playout::{Replay, Slot};
 use std::{
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},
@@ -163,6 +164,20 @@ impl Stamp {
             id: frame.id,
             us: clock.map_or_else(|| frame.pts_ms.saturating_mul(1000), |t| t.micros()),
             resolution_us: session.timestamp_resolution_us(frame.id).unwrap_or(1000),
+        }
+    }
+
+    // A neighbouring timestamp may be quantized by one source tick.
+    // Never bridge a longer clock hole or extrapolate packet duration.
+    fn offset(self, origin: i64, rate: u32, written: usize, prior_length: usize) -> i64 {
+        let offset = sample_offset(self.us, origin, rate);
+        let packet_us = (prior_length as u64 * 1_000_000) / u64::from(rate);
+        let tolerance = analyzer_playback::audio_clock_tolerance_us(self.resolution_us, packet_us);
+        if written > 0 && offset.abs_diff(written as i64) <= u64::from(rate) * tolerance / 1_000_000
+        {
+            written as i64
+        } else {
+            offset
         }
     }
 }
@@ -333,6 +348,7 @@ fn decode_window(
     stamps: &[Stamp],
     bounds: Range<i64>,
     cancelled: &AtomicBool,
+    mut replay: Option<&mut Replay>,
 ) -> Result<Timeline, AudioContextError> {
     let mut decoder = cursor;
     let mut start_us = stamps[0].us.max(bounds.start);
@@ -381,6 +397,9 @@ fn decode_window(
                 return decode_failure(stamp.id, err, skipped + 1);
             }
             Err(err) => {
+                if let Some(log) = &mut replay {
+                    log.record(stamp, Slot::Skipped);
+                }
                 last_gap = Some(stamp);
                 if failure.is_none() || stamp.id == selected {
                     failure = Some((stamp.id, err));
@@ -410,6 +429,9 @@ fn decode_window(
                 }
                 start_us = stamp.us.max(bounds.start);
                 spans.clear();
+                if let Some(log) = &mut replay {
+                    log.clear();
+                }
                 pcm.samples.clear();
                 skipped = 0;
                 failure = None;
@@ -429,6 +451,9 @@ fn decode_window(
         let end_sample = audible.as_ref().map_or(length, |r| r.end.min(length));
         if end_sample <= first_sample {
             // A priming packet has already warmed the decoder. It owns no playback span.
+            if let Some(log) = &mut replay {
+                log.record(stamp, Slot::Priming);
+            }
             last_gap = None;
             continue;
         }
@@ -440,17 +465,12 @@ fn decode_window(
         }
         let max_samples = sample_offset(bounds.end, start_us, rate).max(0) as usize;
         let written = pcm.samples.len() / stride;
-        let mut offset = sample_offset(stamp.us, start_us, rate);
-        // Adjacent packet timestamps can differ by a whole source tick
-        // after rounding. Only close gaps within the recorded precision.
-        let packet_us = (last_length as u64 * 1_000_000) / u64::from(rate);
-        let tolerance = analyzer_playback::audio_clock_tolerance_us(stamp.resolution_us, packet_us);
-        if written > 0
-            && last_gap.is_none()
-            && offset.abs_diff(written as i64) <= u64::from(rate) * tolerance / 1_000_000
-        {
-            offset = written as i64;
-        }
+        let offset = stamp.offset(
+            start_us,
+            rate,
+            written,
+            if last_gap.is_none() { last_length } else { 0 },
+        );
         last_gap = None;
         last_length = length;
         let end = (offset + end_sample as i64).max(0) as usize;
@@ -468,6 +488,15 @@ fn decode_window(
             }
         } else {
             start = start.max(written);
+        }
+        if let Some(log) = &mut replay {
+            log.record(
+                stamp,
+                Slot::Placed {
+                    offset,
+                    samples: start..end,
+                },
+            );
         }
         if start >= end {
             continue;
@@ -671,6 +700,7 @@ pub fn decode_audio_interval(
         &stamps,
         bounds.clone(),
         cancelled,
+        None,
     )?;
     let pcm = timeline.pcm;
     let expected = sample_offset(bounds.end, bounds.start, pcm.sample_rate);
@@ -692,7 +722,7 @@ pub fn analyze_audio_context(
     seconds: u32,
     cancelled: &AtomicBool,
 ) -> Result<AudioContext, AudioContextError> {
-    measured_window(cursor, session, selected, seconds, cancelled).map(|(data, _)| data)
+    measured_window(cursor, session, selected, seconds, cancelled, None)
 }
 
 fn measured_window(
@@ -701,7 +731,8 @@ fn measured_window(
     selected: FrameId,
     seconds: u32,
     cancelled: &AtomicBool,
-) -> Result<(AudioContext, Vec<Stamp>), AudioContextError> {
+    replay: Option<&mut Replay>,
+) -> Result<AudioContext, AudioContextError> {
     check_cancelled(cancelled)?;
     let (stamps, bounds) = window(
         &cursor,
@@ -715,20 +746,19 @@ fn measured_window(
         pcm,
         spans,
         skipped,
-    } = decode_window(cursor, session, selected, &stamps, bounds, cancelled)?;
+    } = decode_window(
+        cursor, session, selected, &stamps, bounds, cancelled, replay,
+    )?;
     let (channels, columns, bins) = analyze_channels(&pcm, &spans, cancelled)?;
-    Ok((
-        AudioContext {
-            start_us,
-            pcm,
-            spans,
-            channels,
-            columns,
-            bins,
-            skipped,
-        },
-        stamps,
-    ))
+    Ok(AudioContext {
+        start_us,
+        pcm,
+        spans,
+        channels,
+        columns,
+        bins,
+        skipped,
+    })
 }
 
 #[cfg(test)]
@@ -991,7 +1021,8 @@ mod tests {
                 stamp.id,
                 &[stamp],
                 22_000..1_022_000,
-                &false.into()
+                &false.into(),
+                None
             ),
             Err(AudioContextError::NoSamples(FrameId(0)))
         ));
