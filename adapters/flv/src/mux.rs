@@ -78,6 +78,24 @@ impl FlvMuxOptions {
         self.mp3_fourcc
     }
 
+    /// The muxer writes only AVC in legacy video tags. Every other codec
+    /// needs both Enhanced FLV and a FourCC that the tag writer understands.
+    pub fn supports_video(self, codec: VideoCodecCommon) -> bool {
+        codec == VideoCodecCommon::AVC
+            || (self.enhanced && TryInto::<VideoFourCC>::try_into(codec).is_ok())
+    }
+
+    /// Check actual decoder changes and coded frames, independently of
+    /// descriptive metadata which can predate the current decoder.
+    pub fn unsupported_video(self, frame: &MediaFrame) -> Option<VideoCodecCommon> {
+        let codec = match frame {
+            MediaFrame::VideoConfig { config, .. } => config.as_ref().into(),
+            MediaFrame::Video { frame_info, .. } => frame_info.codec_id,
+            _ => return None,
+        };
+        (!self.supports_video(codec)).then_some(codec)
+    }
+
     pub fn supports_audio(self, codec: AudioCodecCommon) -> bool {
         match codec {
             AudioCodecCommon::OPUS => self.enhanced,
