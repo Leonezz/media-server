@@ -15,28 +15,7 @@ pub const SCTE35_SCHEME_ID_URI: &str = "urn:scte:scte35:2013:bin";
 pub const MAX_SCTE35_DESCRIPTORS: usize = 64;
 const CUEI_IDENTIFIER: u32 = u32::from_be_bytes(*b"CUEI");
 
-/// Compute MSB-first MPEG-2 CRC-32 across non-contiguous slices.
-fn mpeg2_crc32_slices(slices: &[&[u8]]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for slice in slices {
-        for &byte in *slice {
-            crc ^= u32::from(byte) << 24;
-            for _ in 0..8 {
-                if (crc & 0x8000_0000) != 0 {
-                    crc = (crc << 1) ^ 0x04C1_1DB7;
-                } else {
-                    crc <<= 1;
-                }
-            }
-        }
-    }
-    crc
-}
-
-/// Compute MSB-first MPEG-2 CRC-32 (polynomial `0x04C11DB7`, init `0xFFFF_FFFF`, no final xor).
-pub fn mpeg2_crc32(data: &[u8]) -> u32 {
-    mpeg2_crc32_slices(&[data])
-}
+use wire_codec::crc::{crc32_mpeg2, crc32_mpeg2_chunks};
 
 /// Format SCTE-35 binary section as uppercase `0x...` hex string for HLS `SCTE35-*` attributes.
 pub fn encode_hex_0x(bytes: &[u8]) -> String {
@@ -1098,7 +1077,7 @@ impl WireInspect for SpliceInfoSection {
         let mut body_buf = vec![0u8; crc_body_len];
         let body_peeked = c.peek_up_to(&mut body_buf);
         let expected_crc = if body_peeked == crc_body_len {
-            mpeg2_crc32_slices(&[&hdr, &body_buf])
+            crc32_mpeg2_chunks(&[&hdr, &body_buf])
         } else {
             return Err(Scte35Error::LengthMismatch {
                 declared: section_length,
@@ -1304,7 +1283,7 @@ impl WireEncode for SpliceInfoSection {
             w.write_u16_be(desc_len);
             w.write_slice(&desc_buf);
         }
-        let crc = mpeg2_crc32(&sec);
+        let crc = crc32_mpeg2(&sec);
         sec.extend_from_slice(&crc.to_be_bytes());
         writer.write_slice(&sec);
         Ok(())
@@ -1500,7 +1479,7 @@ mod tests {
         unbounded[11] |= 0x0F;
         unbounded[12] = 0xFF;
         let len_no_crc = unbounded.len() - 4;
-        let crc = mpeg2_crc32(&unbounded[..len_no_crc]);
+        let crc = crc32_mpeg2(&unbounded[..len_no_crc]);
         unbounded[len_no_crc..].copy_from_slice(&crc.to_be_bytes());
         let decoded = SpliceInfoSection::decode_exact(Bytes::from(unbounded.clone())).unwrap();
         assert_eq!(decoded.command, ts_sec.command);
@@ -1517,7 +1496,7 @@ mod tests {
         bad_priv[11] |= 0x0F;
         bad_priv[12] = 0xFF;
         let n = bad_priv.len() - 4;
-        let crc = mpeg2_crc32(&bad_priv[..n]);
+        let crc = crc32_mpeg2(&bad_priv[..n]);
         bad_priv[n..].copy_from_slice(&crc.to_be_bytes());
         assert!(matches!(
             SpliceInfoSection::decode_exact(Bytes::from(bad_priv)),
@@ -1548,7 +1527,7 @@ mod tests {
         bad_desc[2] += 1;
         bad_desc.insert(bad_desc.len() - 4, 0x00);
         let n = bad_desc.len() - 4;
-        let crc = mpeg2_crc32(&bad_desc[..n]);
+        let crc = crc32_mpeg2(&bad_desc[..n]);
         bad_desc[n..].copy_from_slice(&crc.to_be_bytes());
         assert!(matches!(
             SpliceInfoSection::decode_exact(Bytes::from(bad_desc)),

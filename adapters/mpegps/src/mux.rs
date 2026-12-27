@@ -15,8 +15,8 @@ use mpegps_formats::{
 use wire_codec::WireEncode;
 
 use crate::{
-    clock::ns_to_ps_ticks,
     errors::{MpegPsAdapterError, MpegPsAdapterResult},
+    ns_to_ps_ticks,
 };
 
 /// Maximum single PES packet payload before splitting into continuation PES packets.

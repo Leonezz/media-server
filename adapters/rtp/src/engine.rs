@@ -1282,6 +1282,7 @@ impl RtpEgressTrackEngine {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use codec_common::{
         FrameType, MediaFrameTimestamp,
         audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
@@ -1294,7 +1295,6 @@ mod tests {
         pps::Pps,
         sps::{Sps, chroma_format_idc::ChromaFormatIdc},
     };
-    use tokio_util::bytes::Bytes;
     use wire_codec::{WireDecode, WireEncode};
     use yams_diagnostics::{DiagnosticReport, find_source};
 

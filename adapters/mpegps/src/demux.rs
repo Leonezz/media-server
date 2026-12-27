@@ -31,7 +31,7 @@ use codec_hevc::{
 };
 use media_core::MediaFrame;
 use mpegps_formats::{
-    MpegPsFormatResult, PsPackHeader, PsPesPacket, PsRecord, START_CODE_PREFIX, Timestamp33,
+    MpegPsFormatResult, PES_START_CODE_PREFIX, PsPackHeader, PsPesPacket, PsRecord, Timestamp33,
     stream_id, stream_type,
 };
 use wire_codec::nalu::find_annexb_nalu_ranges;
@@ -286,9 +286,11 @@ impl MpegPsDemuxer {
                     // A byte stream may begin between records. Scan within
                     // the existing budget and retain a split start prefix.
                     let skip = self.buf[1..]
-                        .windows(START_CODE_PREFIX.len())
-                        .position(|w| w == START_CODE_PREFIX)
-                        .map_or(self.buf.len() - (START_CODE_PREFIX.len() - 1), |i| i + 1);
+                        .windows(PES_START_CODE_PREFIX.len())
+                        .position(|w| w == PES_START_CODE_PREFIX)
+                        .map_or(self.buf.len() - (PES_START_CODE_PREFIX.len() - 1), |i| {
+                            i + 1
+                        });
                     self.resynced_bytes = self.resynced_bytes.saturating_add(skip);
                     if self.resynced_bytes > MAX_RESYNC_BYTES {
                         self.reset_partial();
@@ -882,7 +884,7 @@ mod tests {
             HevcSps::minimal_main(dim, dim, Default::default()).to_nalu(),
             HevcPps::default().to_nalu(),
         ] {
-            data.extend_from_slice(&START_CODE_PREFIX);
+            data.extend_from_slice(&PES_START_CODE_PREFIX);
             data.extend_from_slice(&param.encode_to_vec().unwrap());
         }
         data.extend_from_slice(&[0, 0, 1, 0x26, 1, 0xac, 0x72]);

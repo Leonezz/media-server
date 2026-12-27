@@ -23,8 +23,9 @@ use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
-    clock::{ns_to_pcr, ns_to_ts_ticks_mod33},
+    clock::ns_to_pcr,
     errors::{MpegTsAdapterError, MpegTsAdapterResult},
+    ns_to_ticks_mod33,
 };
 
 pub const DEFAULT_PMT_PID: u16 = 0x1000;
@@ -494,12 +495,9 @@ impl MpegTsMuxer {
         };
 
         self.maybe_emit_psi(dts_ns, is_keyframe, out)?;
-        let pts = ns_to_ts_ticks_mod33(pts_ns, self.config.base_timestamp_ticks);
+        let pts = ns_to_ticks_mod33(pts_ns, self.config.base_timestamp_ticks);
         let dts = if pts_ns != dts_ns {
-            Some(ns_to_ts_ticks_mod33(
-                dts_ns,
-                self.config.base_timestamp_ticks,
-            ))
+            Some(ns_to_ticks_mod33(dts_ns, self.config.base_timestamp_ticks))
         } else {
             None
         };
@@ -804,7 +802,7 @@ impl MpegTsMuxer {
             .as_ref()
             .map_or(pes_id, AudioTrackState::pes_stream_id);
         self.maybe_emit_psi(ts_ns, false, out)?;
-        let pts = ns_to_ts_ticks_mod33(ts_ns, self.config.base_timestamp_ticks);
+        let pts = ns_to_ticks_mod33(ts_ns, self.config.base_timestamp_ticks);
         let pcr = self
             .should_emit_pcr(false, ts_ns, false)
             .then(|| ns_to_pcr(ts_ns, self.config.base_timestamp_ticks.saturating_mul(300)));

@@ -68,3 +68,14 @@ impl Diagnostic for MpegPsFormatError {
 }
 
 pub type MpegPsFormatResult<T> = Result<T, MpegPsFormatError>;
+
+impl From<mpeg2_formats::TimestampError> for MpegPsFormatError {
+    fn from(error: mpeg2_formats::TimestampError) -> Self {
+        match error {
+            mpeg2_formats::TimestampError::Wire(error) => Self::Wire(error),
+            mpeg2_formats::TimestampError::InvalidMarker { field, value } => {
+                Self::InvalidMarker { field, value }
+            }
+        }
+    }
+}

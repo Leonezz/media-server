@@ -10,7 +10,7 @@ use wire_codec::{
 };
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
-mod crc;
+use wire_codec::crc::Crc32Msb;
 #[cfg(test)]
 mod tests;
 
@@ -140,7 +140,7 @@ impl WireInspect for Page {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, PageError> {
         let f = Self::F;
-        let mut crc = crc::Crc::default();
+        let mut crc = Crc32Msb::ogg();
         let signature = c.try_map_array(f.capture_pattern, |v| {
             if &v == CAPTURE_PATTERN {
                 Ok(v)

@@ -1,40 +1,16 @@
 //! 33-bit 90 kHz PTS/DTS modular unwrapping, signed B-frame CTS preservation,
 //! and 27 MHz PCR conversions.
 
-use mpegts_formats::{PCR_TICKS_27MHZ_MOD, Pcr, TIMESTAMP_33_MAX, Timestamp33};
+use mpegts_formats::{PCR_TICKS_27MHZ_MOD, Pcr, Timestamp33};
 
 use crate::errors::{MpegTsAdapterError, MpegTsAdapterResult};
 
-pub const TS_TIMESCALE: u64 = 90_000;
+use mpeg2_formats::{MODULO_33, TIMESCALE, signed_mod33_diff};
 pub const PCR_TIMESCALE: u64 = 27_000_000;
-pub const MODULO_33: i128 = 1i128 << 33;
-pub const HALF_MODULO_33: i128 = 1i128 << 32;
 const SUB_SAMPLE_TOLERANCE_TICKS: i128 = 90; // 1 ms at 90 kHz
-const MAX_NEGATIVE_PREROLL_TICKS: i128 = 2 * TS_TIMESCALE as i128; // 2 s at 90 kHz
+const MAX_NEGATIVE_PREROLL_TICKS: i128 = 2 * TIMESCALE as i128; // 2 s at 90 kHz
 const SUB_SAMPLE_TOLERANCE_NS: i128 = 1_000_000; // 1 ms
 const MAX_NEGATIVE_PREROLL_NS: i128 = 2_000_000_000; // 2 s
-
-/// Signed difference `(a - b)` modulo `2^33`, mapped into `[-2^32, 2^32)`.
-#[inline]
-pub fn signed_mod33_diff(a: u64, b: u64) -> i128 {
-    let a = i128::from(a & TIMESTAMP_33_MAX);
-    let b = i128::from(b & TIMESTAMP_33_MAX);
-    let mut delta = a - b;
-    if delta >= HALF_MODULO_33 {
-        delta -= MODULO_33;
-    } else if delta < -HALF_MODULO_33 {
-        delta += MODULO_33;
-    }
-    delta
-}
-
-/// Convert nanoseconds + base 90 kHz ticks into a wrapped 33-bit `Timestamp33`.
-#[inline]
-pub fn ns_to_ts_ticks_mod33(ns: u64, base_ticks: u64) -> Timestamp33 {
-    let ticks = (u128::from(ns) * u128::from(TS_TIMESCALE)) / 1_000_000_000;
-    let total = ticks.wrapping_add(u128::from(base_ticks));
-    Timestamp33::new_masked(total as u64)
-}
 
 /// Convert nanoseconds + base 27 MHz ticks into a wrapped 42-bit `Pcr`.
 #[inline]
@@ -55,11 +31,7 @@ pub fn ticks_to_ns_u64(rel_ticks: i128) -> MpegTsAdapterResult<u64> {
     if rel_ticks < 0 {
         return Ok(0);
     }
-    let ns = rel_ticks
-        .checked_mul(1_000_000_000)
-        .ok_or(MpegTsAdapterError::TimestampOutOfRange)?
-        / i128::from(TS_TIMESCALE);
-    u64::try_from(ns).map_err(|_| MpegTsAdapterError::TimestampOutOfRange)
+    mpeg2_formats::nonnegative_ticks_to_ns(rel_ticks).ok_or(MpegTsAdapterError::TimestampOutOfRange)
 }
 
 /// Shared timeline state unwrapping 33-bit 90 kHz timestamps across video/audio PIDs
@@ -275,7 +247,7 @@ impl TsClockUnwrapper {
         let base_ns = (pes_pts_abs_ticks - origin)
             .checked_mul(1_000_000_000)
             .ok_or(MpegTsAdapterError::TimestampOutOfRange)?
-            / i128::from(TS_TIMESCALE);
+            / i128::from(TIMESCALE);
         let offset_ns = i128::from(sample_offset)
             .checked_mul(1_000_000_000)
             .ok_or(MpegTsAdapterError::TimestampOutOfRange)?
@@ -292,7 +264,7 @@ impl TsClockUnwrapper {
         let ns =
             u64::try_from(ns_i128.max(0)).map_err(|_| MpegTsAdapterError::TimestampOutOfRange)?;
         let ticks_rel = (pes_pts_abs_ticks - origin)
-            .saturating_add(i128::from(sample_offset) * i128::from(TS_TIMESCALE) / rate);
+            .saturating_add(i128::from(sample_offset) * i128::from(TIMESCALE) / rate);
         let ticks_u64 = u64::try_from(ticks_rel.max(0)).unwrap_or(0);
         Ok(Some((ns, ticks_u64)))
     }

@@ -12,8 +12,8 @@ use crate::{
     },
 };
 use de_interleaving::Interleaving;
+use either::Either;
 use fragments::RtpMpeg4GenericFragmentationBuffer;
-use tokio_util::either::Either;
 use utils::traits::buffer::GenericFragmentComposer;
 use wire_codec::WireDecodeWith;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};

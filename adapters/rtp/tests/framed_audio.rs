@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use codec_common::{
     FrameType,
     audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, Mp3Config, MpegVersion},
@@ -23,7 +24,6 @@ use rtp_formats::{
     },
 };
 use sdp_formats::{attributes::rtpmap::RtpMap, session::SDPMediaType};
-use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireEncode};
 use yams_diagnostics::{Diagnostic, find_source};
 

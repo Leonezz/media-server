@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use codec_hevc::{
     decode::{

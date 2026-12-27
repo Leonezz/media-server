@@ -8,6 +8,7 @@ pub mod ingest;
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use codec_common::{
         FrameType, MediaFrameTimestamp,
         audio::{
@@ -32,7 +33,6 @@ mod tests {
         },
         primitives::{GroupId, Location, ObjectId},
     };
-    use tokio_util::bytes::Bytes;
     use wire_codec::WireDecode;
 
     use crate::{
@@ -556,9 +556,7 @@ mod tests {
         annexb.extend_from_slice(&[0, 0, 1]);
         annexb.extend_from_slice(TEST_IDR_NALU);
 
-        let parts = wire_codec::nalu::split_annexb_nalus(
-            tokio_util::bytes::Bytes::copy_from_slice(&annexb),
-        );
+        let parts = wire_codec::nalu::split_annexb_nalus(bytes::Bytes::copy_from_slice(&annexb));
         assert_eq!(parts.len(), 3);
 
         let mut ingest = MoqIngestEngine::new();

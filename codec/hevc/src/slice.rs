@@ -973,8 +973,8 @@ fn finish_header(
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use std::num::NonZeroU32;
-    use tokio_util::bytes::Bytes;
 
     use wire_codec::{
         BitPos, BitWrite, MsbBitWriter, NodeStatus, WireDecode, WireEncode, WireInspect,

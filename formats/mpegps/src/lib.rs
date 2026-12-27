@@ -7,14 +7,16 @@ pub mod errors;
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
-    WireEncode, WireFrame, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireFrame,
+    WireInspect, WireSchema,
 };
 
 pub use errors::{MpegPsFormatError, MpegPsFormatResult};
 
-pub const START_CODE_PREFIX: [u8; 3] = [0x00, 0x00, 0x01];
-pub const TIMESTAMP_33_MAX: u64 = (1u64 << 33) - 1;
+use mpeg2_formats::TimestampKind;
+pub use mpeg2_formats::{
+    PES_START_CODE_PREFIX, PtsDtsFlags, TIMESCALE, TIMESTAMP_33_MAX, Timestamp33, stream_id,
+};
 pub const MAX_PSM_LENGTH: usize = 1018;
 const SCR_TICKS_PER_BASE: u16 = 300;
 const MAX_PROGRAM_MUX_RATE: u32 = (1 << 22) - 1;
@@ -70,40 +72,6 @@ fn checked_record_length(id: u8, raw: u16) -> MpegPsFormatResult<u16> {
     Ok(raw)
 }
 
-pub mod stream_id {
-    pub const PROGRAM_END: u8 = 0xB9;
-    pub const PACK_HEADER: u8 = 0xBA;
-    pub const SYSTEM_HEADER: u8 = 0xBB;
-    pub const PROGRAM_STREAM_MAP: u8 = 0xBC;
-    pub const PRIVATE_STREAM_1: u8 = 0xBD;
-    pub const PADDING_STREAM: u8 = 0xBE;
-    pub const PRIVATE_STREAM_2: u8 = 0xBF;
-    pub const AUDIO_MIN: u8 = 0xC0;
-    pub const AUDIO_MAX: u8 = 0xDF;
-    pub const VIDEO_MIN: u8 = 0xE0;
-    pub const VIDEO_MAX: u8 = 0xEF;
-    pub const ECM_STREAM: u8 = 0xF0;
-    pub const EMM_STREAM: u8 = 0xF1;
-    pub const DSMCC_STREAM: u8 = 0xF2;
-    pub const H222_TYPE_E: u8 = 0xF8;
-    pub const PROGRAM_STREAM_DIRECTORY: u8 = 0xFF;
-
-    #[inline]
-    pub const fn has_optional_pes_header(id: u8) -> bool {
-        !matches!(
-            id,
-            PROGRAM_STREAM_MAP
-                | PADDING_STREAM
-                | PRIVATE_STREAM_2
-                | ECM_STREAM
-                | EMM_STREAM
-                | PROGRAM_STREAM_DIRECTORY
-                | DSMCC_STREAM
-                | H222_TYPE_E
-        )
-    }
-}
-
 /// GB/T 28181 Table A.1 / ISO/IEC 13818-1 `stream_type` identifiers.
 pub mod stream_type {
     pub const MPEG2_VIDEO: u8 = 0x02;
@@ -121,21 +89,7 @@ pub mod stream_type {
     pub const SVAC_AUDIO: u8 = 0x9B;
 }
 
-/// Standard MPEG-2 CRC-32 (`0x04C11DB7`, init `0xFFFFFFFF`, no reflection, no final XOR).
-pub fn mpeg2_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte) << 24;
-        for _ in 0..8 {
-            if (crc & 0x8000_0000) != 0 {
-                crc = (crc << 1) ^ 0x04C1_1DB7;
-            } else {
-                crc <<= 1;
-            }
-        }
-    }
-    crc
-}
+use wire_codec::crc::{crc32_mpeg2, crc32_mpeg2_chunks};
 
 /// 6-byte ISO/IEC 13818-1 System Clock Reference.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -290,96 +244,6 @@ impl WireEncode for ScrClock {
             | 1u64;
         writer.write_slice(&packed.to_be_bytes()[2..8]);
         Ok(())
-    }
-}
-
-/// 5-byte ISO/IEC 13818-1 PTS/DTS timestamp.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, WireSchema)]
-#[wire(name = "timestamp_33", spec = media_standards::ISO_13818_1_2019, syntax = "2.4.3.7")]
-#[wire_transient(guard, doc = "Four-bit PTS/DTS prefix guard pattern.")]
-#[wire_transient(
-    ts_32_30,
-    doc = "Most-significant bits 32..30 of the 33-bit timestamp."
-)]
-#[wire_transient(marker_1, doc = "Fixed marker bit equal to 1.")]
-#[wire_transient(ts_29_15, doc = "Middle bits 29..15 of the 33-bit timestamp.")]
-#[wire_transient(marker_2, doc = "Fixed marker bit equal to 1.")]
-#[wire_transient(ts_14_0, doc = "Least-significant bits 14..0 of the 33-bit timestamp.")]
-#[wire_transient(marker_3, doc = "Fixed trailing marker bit equal to 1.")]
-pub struct Timestamp33(
-    /// Thirty-three-bit timestamp value in 90 kHz units.
-    u64,
-);
-
-impl Timestamp33 {
-    pub const LEN: usize = 5;
-
-    #[inline]
-    pub const fn new_masked(value: u64) -> Self {
-        Self(value & TIMESTAMP_33_MAX)
-    }
-
-    #[inline]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    pub fn decode_with_guard<C: ByteCursor>(
-        c: &mut C,
-        expected_guard: u8,
-        scope: wire_codec::ScopeSpec,
-    ) -> MpegPsFormatResult<Self> {
-        let f = &Self::F;
-        c.msb_fields::<5, _, _, MpegPsFormatError, _>(scope, |b| {
-            b.try_map_bits(f.guard, 4, |v| {
-                (v as u8 == expected_guard)
-                    .then_some(())
-                    .ok_or(MpegPsFormatError::InvalidMarker {
-                        field: "ts.guard",
-                        value: v as u8,
-                    })
-            })?;
-            let hi = b.bits(f.ts_32_30, 3)?;
-            b.try_map_bits(f.marker_1, 1, |v| {
-                (v == 1)
-                    .then_some(())
-                    .ok_or(MpegPsFormatError::InvalidMarker {
-                        field: "ts.marker_1",
-                        value: v as u8,
-                    })
-            })?;
-            let mid = b.bits(f.ts_29_15, 15)?;
-            b.try_map_bits(f.marker_2, 1, |v| {
-                (v == 1)
-                    .then_some(())
-                    .ok_or(MpegPsFormatError::InvalidMarker {
-                        field: "ts.marker_2",
-                        value: v as u8,
-                    })
-            })?;
-            let lo = b.bits(f.ts_14_0, 15)?;
-            b.try_map_bits(f.marker_3, 1, |v| {
-                (v == 1)
-                    .then_some(())
-                    .ok_or(MpegPsFormatError::InvalidMarker {
-                        field: "ts.marker_3",
-                        value: v as u8,
-                    })
-            })?;
-            Ok(Self((hi << 30) | (mid << 15) | lo))
-        })
-    }
-
-    pub fn encode_with_guard(self, writer: &mut ByteWriter<'_>, guard: u8) {
-        let v = self.0 & TIMESTAMP_33_MAX;
-        let b0 = ((guard & 0x0F) << 4) | ((((v >> 30) & 0x07) as u8) << 1) | 0x01;
-        let mid = ((v >> 15) & 0x7FFF) as u16;
-        let b12 = (mid << 1) | 1;
-        let lo = (v & 0x7FFF) as u16;
-        let b34 = (lo << 1) | 1;
-        writer.write_u8(b0);
-        writer.write_u16_be(b12);
-        writer.write_u16_be(b34);
     }
 }
 
@@ -868,11 +732,11 @@ impl WireInspect for ProgramStreamMap {
         let mut section = vec![0u8; len];
         let copied = c.peek_up_to(&mut section);
         debug_assert_eq!(copied, len);
-        let mut crc_buf = Vec::with_capacity(6 + len);
-        crc_buf.extend_from_slice(&sc);
-        crc_buf.extend_from_slice(&map_length.to_be_bytes());
-        crc_buf.extend_from_slice(&section);
-        let computed = mpeg2_crc32(&crc_buf[..crc_buf.len() - 4]);
+        let computed = crc32_mpeg2_chunks(&[
+            &sc,
+            &map_length.to_be_bytes(),
+            &section[..len - size_of::<u32>()],
+        ]);
 
         c.sub_bytes(f.body, len, |sub| {
             let (current_next_indicator, psm_version) = sub
@@ -998,20 +862,11 @@ impl WireEncode for ProgramStreamMap {
             buf.extend_from_slice(&(entry.es_info.len() as u16).to_be_bytes());
             buf.extend_from_slice(&entry.es_info);
         }
-        let crc = mpeg2_crc32(&buf);
+        let crc = crc32_mpeg2(&buf);
         buf.extend_from_slice(&crc.to_be_bytes());
         writer.write_slice(&buf);
         Ok(())
     }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
-#[repr(u8)]
-pub enum PtsDtsFlags {
-    #[default]
-    None = 0b00,
-    PtsOnly = 0b10,
-    PtsAndDts = 0b11,
 }
 
 /// ISO/IEC 13818-1 PES packet inside a Program Stream (`0x000001BD..=0x000001FF`).
@@ -1057,7 +912,7 @@ impl WireInspect for PsPesPacket {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> MpegPsFormatResult<Self> {
         let f = &Self::F;
         let sc = c.bytes(f.start_code, 3)?;
-        if sc.as_ref() != START_CODE_PREFIX {
+        if sc.as_ref() != PES_START_CODE_PREFIX {
             return Err(MpegPsFormatError::InvalidStartCodePrefix);
         }
         let stream_id = c.u8(f.stream_id)?;
@@ -1092,11 +947,9 @@ impl WireInspect for PsPesPacket {
                     b.bit(f.data_alignment)?;
                     b.bit(f.copyright)?;
                     b.bit(f.original)?;
-                    let pts_dts = b.try_map_bits(f.pts_dts_flags, 2, |v| match v {
-                        0b00 => Ok(PtsDtsFlags::None),
-                        0b10 => Ok(PtsDtsFlags::PtsOnly),
-                        0b11 => Ok(PtsDtsFlags::PtsAndDts),
-                        _ => Err(MpegPsFormatError::ForbiddenPtsDtsFlags),
+                    let pts_dts = b.try_map_bits(f.pts_dts_flags, 2, |v| {
+                        PtsDtsFlags::try_from(v as u8)
+                            .map_err(|_| MpegPsFormatError::ForbiddenPtsDtsFlags)
                     })?;
                     b.u8_bits(f.other_flags, 6)?;
                     Ok(pts_dts)
@@ -1112,12 +965,14 @@ impl WireInspect for PsPesPacket {
                 let (pts, dts) = match pts_dts_flags {
                     PtsDtsFlags::None => (None, None),
                     PtsDtsFlags::PtsOnly => {
-                        let pts = Timestamp33::decode_with_guard(hdr, 0b0010, f.pts_scope)?;
+                        let pts =
+                            Timestamp33::decode_field(hdr, f.pts_scope, TimestampKind::PtsOnly)?;
                         (Some(pts), None)
                     }
                     PtsDtsFlags::PtsAndDts => {
-                        let pts = Timestamp33::decode_with_guard(hdr, 0b0011, f.pts_scope)?;
-                        let dts = Timestamp33::decode_with_guard(hdr, 0b0001, f.dts_scope)?;
+                        let pts =
+                            Timestamp33::decode_field(hdr, f.pts_scope, TimestampKind::PtsWithDts)?;
+                        let dts = Timestamp33::decode_field(hdr, f.dts_scope, TimestampKind::Dts)?;
                         (Some(pts), Some(dts))
                     }
                 };
@@ -1165,7 +1020,7 @@ impl WireEncode for PsPesPacket {
             })?;
             checked_record_length(self.stream_id, len)?;
             writer.transaction::<_, MpegPsFormatError>(|w| {
-                w.write_slice(&START_CODE_PREFIX);
+                w.write_slice(&PES_START_CODE_PREFIX);
                 w.write_u8(self.stream_id);
                 w.write_u16_be(len);
                 w.write_slice(&self.payload);
@@ -1186,7 +1041,7 @@ impl WireEncode for PsPesPacket {
                 len: total,
             })?;
         writer.transaction(|w| {
-            w.write_slice(&START_CODE_PREFIX);
+            w.write_slice(&PES_START_CODE_PREFIX);
             w.write_u8(self.stream_id);
             w.write_u16_be(pes_packet_length);
             w.write_u8(0x80);
@@ -1194,11 +1049,11 @@ impl WireEncode for PsPesPacket {
             w.write_u8(hdr_len as u8);
             match (self.pts, self.dts) {
                 (Some(pts), Some(dts)) => {
-                    pts.encode_with_guard(w, 0b0011);
-                    dts.encode_with_guard(w, 0b0001);
+                    pts.write_field(w, TimestampKind::PtsWithDts);
+                    dts.write_field(w, TimestampKind::Dts);
                 }
                 (Some(pts), None) => {
-                    pts.encode_with_guard(w, 0b0010);
+                    pts.write_field(w, TimestampKind::PtsOnly);
                 }
                 _ => {}
             }
@@ -1243,7 +1098,7 @@ impl WireInspect for PsRecord {
             }
             .into());
         }
-        if peek[..3] != START_CODE_PREFIX {
+        if peek[..3] != PES_START_CODE_PREFIX {
             return Err(MpegPsFormatError::InvalidStartCodePrefix);
         }
         match peek[3] {
@@ -1272,12 +1127,12 @@ impl WireInspect for PsRecord {
 // stuffing count. All length-prefixed records use the same six-byte prefix.
 impl WireFrame for PsRecord {
     fn peek_frame_len(buf: &[u8]) -> MpegPsFormatResult<Option<usize>> {
-        const CODE_LEN: usize = START_CODE_PREFIX.len() + 1;
+        const CODE_LEN: usize = PES_START_CODE_PREFIX.len() + 1;
         const LENGTH_HEADER: usize = CODE_LEN + size_of::<u16>();
-        let Some(&id) = buf.get(START_CODE_PREFIX.len()) else {
+        let Some(&id) = buf.get(PES_START_CODE_PREFIX.len()) else {
             return Ok(None);
         };
-        if !buf.starts_with(&START_CODE_PREFIX) {
+        if !buf.starts_with(&PES_START_CODE_PREFIX) {
             return Err(MpegPsFormatError::InvalidStartCodePrefix);
         }
         let total = match id {

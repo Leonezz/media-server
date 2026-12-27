@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use tokio_util::bytes::BytesMut;
+use bytes::BytesMut;
 use wire_codec::{ByteWriter, WireEncode};
 
 use crate::{
@@ -155,7 +155,7 @@ impl MessageBuilder {
         if let Some(len) = fingerprint_end {
             prefix[2..4].copy_from_slice(&len.to_be_bytes());
             let fingerprint =
-                Fingerprint(utils::crypto::crc::crc32(&prefix) ^ FINGERPRINT_XOR_MASK);
+                Fingerprint(wire_codec::crc::crc32_ieee(&prefix) ^ FINGERPRINT_XOR_MASK);
             message.push(RawAttribute::encode_typed(
                 &fingerprint,
                 message.transaction_id(),

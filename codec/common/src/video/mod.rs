@@ -3,6 +3,7 @@ pub use parameter_sets::{InbandAvcParameterSets, InbandParameterSets};
 pub mod reader;
 pub mod writer;
 
+use bytes::Bytes;
 use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
     seq::{Av1Profile, Av1SequenceHeader, inspect_av1_sample},
@@ -23,7 +24,6 @@ use codec_vp9::{
     config::{inspect_vp9_sample, vpcc_from_vp9_intra_info},
     header::{Vp9IntraFrameInfo, Vp9Profile},
 };
-use tokio_util::bytes::Bytes;
 use wire_codec::{WireDecode, WireEncode};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};

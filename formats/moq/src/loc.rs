@@ -1,6 +1,6 @@
 use std::{num::NonZeroU64, str::FromStr};
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
     WireInspect, WireSchema,

@@ -1,7 +1,7 @@
 //! RFC 2250 `MP2T` (static payload type 33, 90 kHz clock) RTP payload syntax and packetizer.
 
+use bytes::{Buf, Bytes, BytesMut};
 use mpegts_formats::{TS_PACKET_LEN, TsPacket};
-use tokio_util::bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
     WireSchema,

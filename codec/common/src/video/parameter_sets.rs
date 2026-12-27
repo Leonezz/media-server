@@ -3,6 +3,7 @@
 //! resolve, and an explicit parsed parameter must match its own ID in the record.
 use std::collections::HashMap;
 
+use bytes::Bytes;
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, errors::H264CodecError,
     nalu::NalUnit, nalu_type::NALUType, slice::AvcParameterSets,
@@ -15,7 +16,6 @@ use codec_hevc::{
     slice::HevcParameterSets,
 };
 use codec_vp8::vpcc::VpCodec;
-use tokio_util::bytes::Bytes;
 use wire_codec::{BitEncode, BitWrite, MsbBitWriter, WireDecode, WireEncode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 

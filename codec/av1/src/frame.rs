@@ -448,8 +448,8 @@ pub(crate) fn trailing_bytes<C: ByteCursor>(c: &mut C) -> Av1CodecResult<()> {
 mod tests {
     use super::*;
     use crate::seq::{Av1BufferDelay, Av1DecoderModel, Av1TimingInfo};
+    use bytes::Bytes;
     use std::collections::VecDeque;
-    use tokio_util::bytes::Bytes;
     use wire_codec::{BitHit, BitPos, SyntaxValue};
     use yams_diagnostics::Diagnostic;
 

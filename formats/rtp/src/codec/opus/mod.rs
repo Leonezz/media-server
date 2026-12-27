@@ -2,8 +2,8 @@
 
 pub mod parameters;
 
+use bytes::Bytes;
 use codec_opus::{errors::OpusCodecResult, packet::OpusPacketSummary};
-use tokio_util::bytes::Bytes;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{

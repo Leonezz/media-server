@@ -66,7 +66,7 @@ impl StunAttributeExt for ConnectionId {
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::bytes::Bytes;
+    use bytes::Bytes;
 
     use super::*;
 

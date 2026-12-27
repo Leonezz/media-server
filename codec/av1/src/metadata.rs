@@ -1,6 +1,6 @@
 //! AV1 §5.8 metadata OBUs. The framing layer retains the original bytes
 //! even when the optional metadata interpretation reports a diagnostic.
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 use wire_codec::{
     ByteCursor, ByteReader, InspectLabel, InspectReport, StructSchema, WireInspectWith, WireSchema,
 };

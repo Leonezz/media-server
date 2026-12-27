@@ -345,7 +345,7 @@ mod tests {
             assert!(
                 matches!(error, HevcCodecError::HvccBitDepth {field: failed, bits:16,..} if failed == field)
             );
-            let mut out = tokio_util::bytes::BytesMut::from(&b"keep"[..]);
+            let mut out = bytes::BytesMut::from(&b"keep"[..]);
             let error = bad
                 .encode(&mut wire_codec::ByteWriter::new(&mut out))
                 .unwrap_err();
@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn hvcc_late_length_overflow_keeps_the_callers_prefix() {
-        use tokio_util::bytes::{Bytes, BytesMut};
+        use bytes::{Bytes, BytesMut};
         use yams_diagnostics::{DiagnosticReport, find_source};
 
         let dim = NonZeroU32::new(64).unwrap();

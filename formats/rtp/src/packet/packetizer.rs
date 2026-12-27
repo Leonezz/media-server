@@ -1,4 +1,4 @@
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 /// Pure codec-level RTP payloadizer contract (for H.264 / HEVC / VP8 / VP9 / AV1 / Opus / AAC).
 ///
@@ -62,9 +62,9 @@ mod media {
         header::{PayloadType, RtpHeader, RtpHeaderBuilder},
         packet::RtpTrivialPacket,
     };
+    use bytes::{Bytes, BytesMut};
     use codec_h264::nalu::NalUnit;
     use codec_hevc::nalu::HevcNalUnit;
-    use tokio_util::bytes::{Bytes, BytesMut};
     use utils::random::{random_u16, random_u32};
     use wire_codec::{ByteWriter, WireEncode};
 

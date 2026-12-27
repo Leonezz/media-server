@@ -2,10 +2,7 @@
 pub(super) mod fetch;
 pub(super) mod publish;
 
-use tokio_util::{
-    bytes::{Buf, BytesMut},
-    codec::Decoder,
-};
+use bytes::{Buf, BytesMut};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, FieldSpec, FramedWireCodec, StructSchema, WireDecode,
     WireEncode, WireFrame, WireInspect,
@@ -157,7 +154,7 @@ impl RequestStreamMessage {
 
     #[inline]
     pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        FramedWireCodec::<Self>::new().decode(buf)
+        FramedWireCodec::<Self>::new().decode_frame(buf)
     }
 
     fn decode_payload<C: ByteCursor>(msg_type: u64, p: &mut C) -> MoqFormatResult<Self> {

@@ -16,7 +16,7 @@ rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tokio-util = { workspace = true, features = ["codec"] }
+bytes = { workspace = true }
 
 moq-adapter = { workspace = true }
 moq-formats = { workspace = true }

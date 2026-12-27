@@ -3,6 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::{Bytes, BytesMut};
 use moq_formats::{
     primitives::{Location, MoqtVersion, TrackAlias},
     transport::{
@@ -14,7 +15,6 @@ use quinn_proto::{
     Connection, ConnectionError, Dir, EndpointEvent, Event, FinishError, ReadError,
     SendDatagramError, StreamEvent, StreamId, Transmit, VarInt, WriteError,
 };
-use tokio_util::bytes::{Bytes, BytesMut};
 use utils::net::BrowserOrigins;
 use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame};
 

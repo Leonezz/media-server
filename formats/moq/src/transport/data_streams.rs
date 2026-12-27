@@ -1,8 +1,5 @@
+use bytes::{Buf, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
-use tokio_util::{
-    bytes::{Buf, Bytes, BytesMut},
-    codec::Decoder,
-};
 use wire_codec::{
     ByteCursor, ByteReader, ByteWriter, DEFAULT_MAX_WIRE_FRAME_LEN, FramedWireCodec, InspectLabel,
     InspectValues, StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable, WireCodecError,
@@ -197,7 +194,7 @@ impl UniStreamHeader {
     /// Non-blocking stream header parser for Sans-I/O buffers; leaves `buf` untouched if incomplete.
     #[inline]
     pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        FramedWireCodec::<Self>::new().decode(buf)
+        FramedWireCodec::<Self>::new().decode_frame(buf)
     }
 }
 

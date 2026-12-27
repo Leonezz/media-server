@@ -1,4 +1,4 @@
-use tokio_util::bytes::Buf;
+use bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, FieldSpec, InspectLabel, StructSchema, WireDecode,
     WireDecodeWith, WireInspect, WireInspectWith,

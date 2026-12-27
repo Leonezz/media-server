@@ -1,4 +1,4 @@
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use crate::{
     consts::{status::RtspStatus, version::RtspVersion},

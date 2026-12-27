@@ -8,6 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+mpeg2-formats = { workspace = true }
 bytes = { workspace = true }
 media-standards = { workspace = true }
 thiserror = { workspace = true }

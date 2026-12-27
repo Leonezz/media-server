@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue,
     WireCodecError, WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
