@@ -141,6 +141,20 @@ fn ice_samples_local_rejection_failures_without_closing_the_transport() {
     assert_eq!(report.code(), "stun.message_too_long");
     assert!(!format!("{failure:?} {report}").contains("PRIVATE"));
     assert!(engine.pop_ice_failure().is_none());
+
+    // The first failure of the next window is sampled even between powers of two.
+    engine
+        .apply_ice(
+            now + Duration::from_secs(60),
+            IcePoll {
+                failures: vec![error.into()],
+                ..IcePoll::default()
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+    assert_eq!(engine.pop_ice_failure().unwrap().0, 6);
+    assert!(engine.pop_ice_failure().is_none());
     assert!(!engine.is_closed());
 }
 

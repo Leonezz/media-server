@@ -8,7 +8,7 @@ use std::{
 };
 
 use moq_adapter::{
-    codec_bridge::supports_audio_codec,
+    codec_bridge::{supports_audio_codec, supports_video_codec},
     egress::{MoqStandardTrackKind as Kind, SubscriptionSettings},
 };
 use moq_formats::{
@@ -257,7 +257,7 @@ impl TrackInterest {
 }
 
 fn available(codecs: PrimaryCodecs, kind: Kind) -> bool {
-    let video = codecs.video.is_some();
+    let video = codecs.video.is_some_and(supports_video_codec);
     let audio = codecs.audio.is_some_and(supports_audio_codec);
     match kind {
         Kind::Catalog => video || audio,

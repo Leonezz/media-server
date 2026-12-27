@@ -3,7 +3,7 @@
 use analyzer_core::{
     AnalysisSession, FieldRegistry, FieldValue, FilterExpr, FrameId, FrameKind, MediaFrame,
     TrackKind,
-    presentation::ActionKind,
+    presentation::{ActionKind, PictureOutput},
     schema::{SyntaxLookup, lookup_syntax},
 };
 use analyzer_inputs::{Movie, ingest::mp4::Mp4Duration};
@@ -365,18 +365,34 @@ impl Plan<'_> {
             })),
             Entity::Pictures => page.collect(graph.pictures().iter().filter_map(|p| {
                 let a = graph.action(p.producer)?;
+                // A deferred first presentation belongs to this picture. A
+                // later show-existing request does not change a hidden action.
+                let display = if p.output == PictureOutput::Implicit {
+                    graph.first_display_for_picture(p.id).map(|event| event.id)
+                } else {
+                    a.display
+                };
                 accept(a.record).then(|| json!({"picture":p.id.0,"action":a.id.0,"record":a.record,
                     "track":a.track,"config":a.configuration.map(|c|c.0),"unit_ids":a.units,
-                    "display":a.display.map(|v| v.0),"temporal":p.layer.map(|l|l.temporal),
+                    "display":display.map(|v| v.0),"output":p.output,"temporal":p.layer.map(|l|l.temporal),
                     "spatial":p.layer.map(|l|l.spatial)}))
             })),
             Entity::Displays => page.collect(graph.displays().iter().filter_map(|d| {
                 let a = graph.action(d.trigger)?;
+                let trigger = s.frame(a.record)?;
+                // One trigger can release pictures with different composition times.
+                let pts_us = s.display_time(d.id).and_then(|t| t.checked_micros());
+                if !filter.matches_row(trigger, |clock| match clock {
+                    Clock::Pts => pts_us,
+                    Clock::Dts | Clock::Arrival => clock.read(s, trigger),
+                }) {
+                    return None;
+                }
                 let target = d.target.ok();
                 let producer = target.and_then(|id|graph.picture(id)).and_then(|p|graph.action(p.producer));
-                accept(a.record).then(|| json!({"display":d.id.0,"action":a.id.0,"record":a.record,
+                Some(json!({"display":d.id.0,"action":a.id.0,"record":a.record,
                     "track":a.track,"picture":target.map(|v|v.0),"origin_record":producer.map(|p|p.record),
-                    "pts_us":s.display_time(d.id).and_then(|t|t.checked_micros()),
+                    "pts_us":pts_us,
                     "missing":d.target.err().map(|e|e.to_string())}))
             })),
             Entity::Gops => page.collect(gops(s,filter)),

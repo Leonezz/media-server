@@ -126,7 +126,7 @@ pub enum VvcChromaFormat {
 }
 
 impl VvcChromaFormat {
-    fn units(self) -> (u32, u32) {
+    pub(crate) fn units(self) -> (u32, u32) {
         match self {
             Self::Monochrome | Self::Yuv444 => (1, 1),
             Self::Yuv420 => (2, 2),
@@ -156,20 +156,18 @@ impl VvcSpsWindow {
         height: u32,
     ) -> VvcCodecResult<Self> {
         let f = &Self::F;
-        let (x, y) = chroma.units();
-        let mut offset = |field: FieldSpec, limit: u32| {
-            b.try_map_ue(field, |v| {
-                if v >= u64::from(limit) {
-                    Err(VvcCodecError::invalid(field, v))
-                } else {
-                    Ok(v as u32)
-                }
-            })
-        };
-        let left = offset(f.sps_conf_win_left_offset, width / x)?;
-        let right = offset(f.sps_conf_win_right_offset, width / x - left)?;
-        let top = offset(f.sps_conf_win_top_offset, height / y)?;
-        let bottom = offset(f.sps_conf_win_bottom_offset, height / y - top)?;
+        let [left, right, top, bottom] = conformance_offsets(
+            b,
+            [
+                f.sps_conf_win_left_offset,
+                f.sps_conf_win_right_offset,
+                f.sps_conf_win_top_offset,
+                f.sps_conf_win_bottom_offset,
+            ],
+            chroma,
+            width,
+            height,
+        )?;
         Ok(Self {
             sps_conf_win_left_offset: left,
             sps_conf_win_right_offset: right,
@@ -177,6 +175,31 @@ impl VvcSpsWindow {
             sps_conf_win_bottom_offset: bottom,
         })
     }
+}
+
+/// §§7.4.3.4–5 use the same chroma units and nonempty crop requirement.
+pub(crate) fn conformance_offsets(
+    b: &mut impl BitCursor,
+    fields: [FieldSpec; 4],
+    chroma: VvcChromaFormat,
+    width: u32,
+    height: u32,
+) -> VvcCodecResult<[u32; 4]> {
+    let (x, y) = chroma.units();
+    let mut offset = |field: FieldSpec, limit: u32| {
+        b.try_map_ue(field, |v| {
+            if v >= u64::from(limit) {
+                Err(VvcCodecError::invalid(field, v))
+            } else {
+                Ok(v as u32)
+            }
+        })
+    };
+    let left = offset(fields[0], width / x)?;
+    let right = offset(fields[1], width / x - left)?;
+    let top = offset(fields[2], height / y)?;
+    let bottom = offset(fields[3], height / y - top)?;
+    Ok([left, right, top, bottom])
 }
 
 /// Fields immediately following an absent subpicture table.
@@ -364,7 +387,7 @@ impl VvcPpsPrefix {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, InspectLabel)]
 #[inspect(table = "vvc.aps_params_type", spec = media_standards::H266_V4, clause = "Table 6")]
 pub enum VvcApsType {
     #[inspect(value = 0, label = "ALF_APS")]

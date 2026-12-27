@@ -24,7 +24,9 @@ pub use driver::{
 pub use source::{
     ResourceBody, ResourceKind, ResourceRequest, ResourceResponse, SegmentPurpose, SegmentSource,
 };
-pub use track::{AccessPointProbe, MediaProgress, SegmentContinuation, TrackInput};
+pub use track::{
+    AccessPointProbe, MediaProgress, MpegTsVideoTail, SegmentContinuation, TrackInput,
+};
 
 /// Combine selected tracks and their diagnostic facts. The correction belongs
 /// to the selected audio source. Track rejections concern both inputs.

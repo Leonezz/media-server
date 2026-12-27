@@ -197,7 +197,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     }
                 }
                 Err(error) => {
-                    if let Some(count) = rx.fec_failures.record() {
+                    if let Some(count) = rx.fec_failures.record_at(now) {
                         log_failure!(
                             WARN,
                             "whep.fec",
@@ -227,7 +227,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             let (primary, recovered) = match fec_rx.on_red_packet(&rtp_pkt, Some(ulpfec_pt)) {
                 Ok(out) => out,
                 Err(error) => {
-                    if let Some(count) = rx.fec_failures.record() {
+                    if let Some(count) = rx.fec_failures.record_at(now) {
                         log_failure!(
                             WARN,
                             "whep.fec",
@@ -278,7 +278,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             let (primary, recovered) = match fec_rx.on_red_packet(&rtp_pkt, None) {
                 Ok(out) => out,
                 Err(error) => {
-                    if let Some(count) = rx.fec_failures.record() {
+                    if let Some(count) = rx.fec_failures.record_at(now) {
                         log_failure!(
                             WARN,
                             "whep.fec",

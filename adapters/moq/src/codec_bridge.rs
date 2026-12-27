@@ -6,8 +6,8 @@ use codec_av1::av1c::{Av1CodecConfigurationRecord, Av01CodecStringParams};
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, AudioFormat, ChannelLayout, OpusConfig, SampleRate},
     video::{
-        Av1VideoConfig, H264VideoConfig, InbandAvcParameterSets, VideoConfig, Vp8VideoConfig,
-        Vp9VideoConfig,
+        Av1VideoConfig, H264VideoConfig, InbandAvcParameterSets, VideoCodecCommon, VideoConfig,
+        Vp8VideoConfig, Vp9VideoConfig,
     },
 };
 use codec_h264::{avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu::NalUnit};
@@ -105,6 +105,9 @@ pub fn build_video_msf_track(
             let (codec, raw, w, h) = encode_h264_config(h264)?;
             (codec, Some(Bytes::from(raw)), w.zip(h))
         }
+        VideoConfig::Vvc(_) | VideoConfig::Av2(_) => {
+            return Err(MoqAdapterError::UnsupportedVideoCodec);
+        }
         VideoConfig::Hevc(hevc) => {
             let mut hvcc = hevc
                 .to_or_get_hvcc()?
@@ -153,6 +156,18 @@ pub fn build_video_msf_track(
         track.role = Some(MsfTrackRole::Video);
     }
     Ok((track, extra))
+}
+
+/// A signaling snapshot may announce the codec before its configuration arrives.
+pub fn supports_video_codec(codec: VideoCodecCommon) -> bool {
+    matches!(
+        codec,
+        VideoCodecCommon::AVC
+            | VideoCodecCommon::HEVC
+            | VideoCodecCommon::AV1
+            | VideoCodecCommon::VP8
+            | VideoCodecCommon::VP9
+    )
 }
 
 /// A signaling snapshot may announce the codec before its configuration arrives.

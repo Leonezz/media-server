@@ -1,0 +1,553 @@
+//! Single-layer VPS → SPS → PPS binding and bounded parameter-set snapshots.
+use std::{fmt, mem::size_of, sync::Arc};
+
+use super::{
+    VvcAdaptationParameters, VvcApsData, VvcPictureParameters, VvcSequenceHeader,
+    VvcVideoParameters,
+};
+use crate::{
+    VvcApsType, VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit,
+    VvcNaluType, VvcProfileTierLevel, VvcSyntax,
+};
+use wire_codec::{ByteReader, WireCodecError, WireInspect, WireInspectWith};
+
+// Local budget for all distinct ID slots combined. The slots themselves are
+// bounded by the H.266 ID spaces, independently of the number of replacements.
+const MAX_PARAMETER_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) fn allocation<T>(data: &Vec<T>) -> usize {
+    data.capacity().saturating_mul(size_of::<T>())
+}
+
+fn profile_bytes(ptl: &VvcProfileTierLevel) -> usize {
+    allocation(&ptl.ptl_reserved_zero_bit)
+        + allocation(&ptl.sublayer_level_idc)
+        + allocation(&ptl.general_sub_profile_idc)
+        + ptl
+            .constraints
+            .as_ref()
+            .map_or(0, |v| allocation(&v.gci_reserved_bit))
+}
+
+pub(super) fn nal_bytes(nal: &VvcNalUnit) -> usize {
+    nal.payload().len()
+        + match nal.syntax() {
+            VvcSyntax::Sps(s) => s
+                .profile_tier_level
+                .as_deref()
+                .map_or(0, |v| size_of_val(v) + profile_bytes(v)),
+            VvcSyntax::Dci(d) => {
+                allocation(&d.profile_tier_levels)
+                    + d.profile_tier_levels
+                        .iter()
+                        .map(profile_bytes)
+                        .sum::<usize>()
+            }
+            _ => 0,
+        }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Slot {
+    Vps(u8),
+    Sps(u8),
+    Pps(u8),
+    Aps(VvcApsType, u8),
+}
+
+impl Slot {
+    pub(super) fn of(nal: &VvcNalUnit) -> VvcCodecResult<Self> {
+        match nal.syntax() {
+            VvcSyntax::Vps(v) => Ok(Self::Vps(v.vps_video_parameter_set_id)),
+            VvcSyntax::Sps(s) => Ok(Self::Sps(s.sps_seq_parameter_set_id)),
+            VvcSyntax::Pps(p) => Ok(Self::Pps(p.pps_pic_parameter_set_id)),
+            VvcSyntax::Aps(a) if !matches!(a.aps_params_type, VvcApsType::Reserved(_)) => Ok(
+                Self::Aps(a.aps_params_type, a.aps_adaptation_parameter_set_id),
+            ),
+            VvcSyntax::Aps(_) => Err(VvcCodecError::unsupported("reserved APS type")),
+            _ => Err(VvcCodecError::picture("expected a parameter set")),
+        }
+    }
+
+    fn missing(self) -> VvcCodecError {
+        let (kind, id) = match self {
+            Self::Vps(id) => ("VPS", id),
+            Self::Sps(id) => ("SPS", id),
+            Self::Pps(id) => ("PPS", id),
+            Self::Aps(VvcApsType::Alf, id) => ("ALF APS", id),
+            Self::Aps(VvcApsType::Lmcs, id) => ("LMCS APS", id),
+            Self::Aps(VvcApsType::Scaling, id) => ("scaling list APS", id),
+            Self::Aps(VvcApsType::Reserved(_), id) => ("reserved APS", id),
+        };
+        VvcCodecError::MissingParameterSet { kind, id }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ParameterSets {
+    slots: Vec<(Slot, VvcNalUnit)>,
+    seen_in_picture: Vec<(Slot, VvcNaluType)>,
+    bytes: usize,
+    active: Option<VvcConfig>,
+}
+
+impl ParameterSets {
+    pub(super) fn from_config(config: VvcConfig) -> Self {
+        let mut sets = Self::default();
+        for nal in config
+            .vps()
+            .into_iter()
+            .chain([config.sps(), config.pps()])
+            .chain(config.aps())
+        {
+            // The immutable snapshot is already validated and budgeted.
+            sets.bytes += nal.encoded_len();
+            sets.slots
+                .push((Slot::of(nal).expect("validated parameter set"), nal.clone()));
+        }
+        sets.active = Some(config);
+        sets
+    }
+
+    pub(super) fn next_picture(&mut self) {
+        self.seen_in_picture.clear();
+    }
+
+    pub(super) fn insert(&mut self, nal: &VvcNalUnit) -> VvcCodecResult<()> {
+        let slot = Slot::of(nal)?;
+        // §§7.4.3.3–6: repeated sets must agree within a PU. A suffix
+        // APS may replace a prefix APS with the same type and ID for future PUs.
+        let key = (slot, nal.header().nal_unit_type);
+        let repeated = self.seen_in_picture.contains(&key);
+        if !repeated {
+            self.seen_in_picture.push(key);
+        }
+        let prior = self.slots.iter_mut().find(|(key, _)| *key == slot);
+        if let Some((_, existing)) = &prior {
+            if existing.header().nuh_layer_id != nal.header().nuh_layer_id {
+                return Err(VvcCodecError::unsupported(
+                    "parameter sets from different layers",
+                ));
+            }
+            if existing == nal {
+                return Ok(());
+            }
+            if repeated {
+                return Err(VvcCodecError::picture(
+                    "conflicting parameter sets in one picture",
+                ));
+            }
+        }
+        let bytes =
+            self.bytes - prior.as_ref().map_or(0, |(_, n)| n.encoded_len()) + nal.encoded_len();
+        check_budget(bytes)?;
+        let copy = nal.detached();
+        if let Some((_, existing)) = prior {
+            *existing = copy;
+        } else {
+            self.slots.push((slot, copy));
+        }
+        self.bytes = bytes;
+        self.active = None;
+        Ok(())
+    }
+
+    fn get(&self, slot: Slot) -> VvcCodecResult<&VvcNalUnit> {
+        self.slots
+            .iter()
+            .find(|(key, _)| *key == slot)
+            .map(|(_, nal)| nal)
+            .ok_or_else(|| slot.missing())
+    }
+
+    pub(super) fn activate(&mut self, id: u8) -> VvcCodecResult<VvcConfig> {
+        if let Some(active) = &self.active
+            && active.pps().parameter_set_id() == Some(id)
+        {
+            return Ok(active.clone());
+        }
+        let pps = self.get(Slot::Pps(id))?;
+        let VvcSyntax::Pps(p) = pps.syntax() else {
+            unreachable!()
+        };
+        let sps = self.get(Slot::Sps(p.pps_seq_parameter_set_id))?;
+        let VvcSyntax::Sps(s) = sps.syntax() else {
+            unreachable!()
+        };
+        let vps = (s.sps_video_parameter_set_id != 0)
+            .then(|| self.get(Slot::Vps(s.sps_video_parameter_set_id)).cloned())
+            .transpose()?;
+        let mut aps: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|(slot, _)| matches!(slot, Slot::Aps(..)))
+            .map(|(_, nal)| nal.clone())
+            .collect();
+        // A snapshot represents slots, independent of the order they arrived.
+        aps.sort_unstable_by_key(|nal| match nal.syntax() {
+            VvcSyntax::Aps(a) => (a.aps_params_type, a.aps_adaptation_parameter_set_id),
+            _ => unreachable!(),
+        });
+        let config = VvcConfig::bind(vps, sps.clone(), pps.clone(), aps)?;
+        self.active = Some(config.clone());
+        Ok(config)
+    }
+}
+
+fn check_budget(value: usize) -> VvcCodecResult<()> {
+    if value > MAX_PARAMETER_BYTES {
+        return Err(WireCodecError::LengthOverflow {
+            value,
+            max: MAX_PARAMETER_BYTES,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Filter {
+    Luma,
+    Chroma,
+    Cb,
+    Cr,
+}
+
+#[derive(PartialEq, Eq)]
+enum ApsSummary {
+    Alf {
+        luma: bool,
+        chroma: bool,
+        cb: bool,
+        cr: bool,
+    },
+    Lmcs(Result<(), &'static str>),
+    Scaling,
+}
+
+impl ApsSummary {
+    fn parse(nal: &VvcNalUnit, bit_depth: u8) -> VvcCodecResult<Self> {
+        let aps = VvcAdaptationParameters::decode_wire(&mut ByteReader::from_bytes(
+            nal.payload().clone(),
+        ))?;
+        Ok(match aps.data {
+            VvcApsData::Alf(a) => Self::Alf {
+                luma: a.alf_luma_filter_signal_flag,
+                chroma: a.alf_chroma_filter_signal_flag == Some(true),
+                cb: a.alf_cc_cb_filter_signal_flag == Some(true),
+                cr: a.alf_cc_cr_filter_signal_flag == Some(true),
+            },
+            VvcApsData::Lmcs(l) => Self::Lmcs(l.check_depth(bit_depth)),
+            VvcApsData::Scaling(_) => Self::Scaling,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Snapshot {
+    vps: Option<VvcNalUnit>,
+    sps: VvcNalUnit,
+    pps: VvcNalUnit,
+    aps: Vec<VvcNalUnit>,
+    aps_info: Vec<ApsSummary>,
+    sequence: VvcSequenceHeader,
+    picture: VvcPictureParameters,
+    width: u32,
+    height: u32,
+}
+
+/// Immutable, single-layer parameter sets in force at the start of a picture.
+/// An absent VPS is permitted only for the inferred VPS (SPS references ID 0).
+#[derive(Clone, PartialEq, Eq)]
+pub struct VvcConfig(Arc<Snapshot>);
+
+impl fmt::Debug for VvcConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VvcConfig")
+            .field("layer_id", &self.layer_id())
+            .field("width", &self.width())
+            .field("height", &self.height())
+            .field("sps_id", &self.sps().parameter_set_id())
+            .field("pps_id", &self.pps().parameter_set_id())
+            .field("aps_count", &self.aps().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VvcConfig {
+    /// Whether pictures can continue on the same VPS/SPS/PPS. Updated APS
+    /// slots can be announced in band without starting a new coded sequence.
+    /// Use full equality when choosing which parameter bytes to send.
+    pub fn same_base_sets(&self, other: &Self) -> bool {
+        self.vps() == other.vps() && self.sps() == other.sps() && self.pps() == other.pps()
+    }
+
+    pub fn try_new(
+        vps: Option<VvcNalUnit>,
+        sps: VvcNalUnit,
+        pps: VvcNalUnit,
+    ) -> VvcCodecResult<Self> {
+        check_budget(
+            vps.as_ref().map_or(0, VvcNalUnit::encoded_len) + sps.encoded_len() + pps.encoded_len(),
+        )?;
+        Self::bind(
+            vps.as_ref().map(VvcNalUnit::detached),
+            sps.detached(),
+            pps.detached(),
+            Vec::new(),
+        )
+    }
+
+    fn bind(
+        vps: Option<VvcNalUnit>,
+        sps: VvcNalUnit,
+        pps: VvcNalUnit,
+        aps: Vec<VvcNalUnit>,
+    ) -> VvcCodecResult<Self> {
+        let (VvcSyntax::Sps(s), VvcSyntax::Pps(p)) = (sps.syntax(), pps.syntax()) else {
+            return Err(VvcCodecError::picture(
+                "configuration requires an SPS and a PPS",
+            ));
+        };
+        let layer = sps.header().nuh_layer_id;
+        if pps.header().nuh_layer_id != layer
+            || aps.iter().any(|a| a.header().nuh_layer_id != layer)
+        {
+            return Err(VvcCodecError::unsupported("cross-layer parameter sets"));
+        }
+        if p.pps_seq_parameter_set_id != s.sps_seq_parameter_set_id {
+            return Err(VvcCodecError::picture("PPS references a different SPS"));
+        }
+        match (
+            s.sps_video_parameter_set_id,
+            vps.as_ref().map(VvcNalUnit::syntax),
+        ) {
+            (0, None) => (),
+            (id, None) => return Err(Slot::Vps(id).missing()),
+            (id, Some(VvcSyntax::Vps(v))) if id == v.vps_video_parameter_set_id => {
+                if v.vps_max_layers_minus1 != 0 {
+                    return Err(VvcCodecError::unsupported("multi-layer VPS"));
+                }
+                if v.vps_layer_id != layer
+                    || v.vps_max_sublayers_minus1 < s.sps_max_sublayers_minus1
+                {
+                    return Err(VvcCodecError::picture(
+                        "VPS/SPS layer or temporal limit mismatch",
+                    ));
+                }
+            }
+            _ => return Err(VvcCodecError::picture("SPS references a different VPS")),
+        }
+        if let Some(vps) = &vps {
+            VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(vps.payload().clone()))?;
+        }
+        let sequence =
+            VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(sps.payload().clone()))?;
+        let depth = sequence
+            .prefix
+            .sample_format
+            .expect("bound SPS")
+            .sps_bitdepth_minus8
+            + 8;
+        let aps_info = aps
+            .iter()
+            .map(|nal| ApsSummary::parse(nal, depth))
+            .collect::<VvcCodecResult<_>>()?;
+        let picture = VvcPictureParameters::decode_wire_with(
+            &mut ByteReader::from_bytes(pps.payload().clone()),
+            s,
+        )?;
+        let width = p.pps_pic_width_in_luma_samples;
+        let height = p.pps_pic_height_in_luma_samples;
+        let max_width = s.sps_pic_width_max_in_luma_samples;
+        let max_height = s.sps_pic_height_max_in_luma_samples;
+        let min_cb = 1 << (sequence.sps_log2_min_luma_coding_block_size_minus2 + 2);
+        let same = (width, height) == (max_width, max_height);
+        if width > max_width
+            || height > max_height
+            || (!same && s.sps_res_change_in_clvs_allowed_flag != Some(true))
+            || [width, height, max_width, max_height]
+                .iter()
+                .any(|v| !v.is_multiple_of(min_cb))
+        {
+            return Err(VvcCodecError::picture(
+                "PPS dimensions disagree with SPS limits",
+            ));
+        }
+        if pps.header().temporal_id() > s.sps_max_sublayers_minus1 {
+            return Err(VvcCodecError::picture("PPS exceeds SPS temporal limit"));
+        }
+        if picture.pps_weighted_pred_flag && !sequence.sps_weighted_pred_flag
+            || picture.pps_weighted_bipred_flag && !sequence.sps_weighted_bipred_flag
+        {
+            return Err(VvcCodecError::picture(
+                "PPS enables weighted prediction disabled by the SPS",
+            ));
+        }
+        let (crop_x, crop_y) = if let Some(w) = picture.conformance_window {
+            (
+                w.pps_conf_win_left_offset + w.pps_conf_win_right_offset,
+                w.pps_conf_win_top_offset + w.pps_conf_win_bottom_offset,
+            )
+        } else if let Some(w) = s.conformance_window.filter(|_| same) {
+            (
+                w.sps_conf_win_left_offset + w.sps_conf_win_right_offset,
+                w.sps_conf_win_top_offset + w.sps_conf_win_bottom_offset,
+            )
+        } else {
+            (0, 0)
+        };
+        let (x, y) = s.sps_chroma_format_idc.units();
+        let (width, height) = (width - x * crop_x, height - y * crop_y);
+        Ok(Self(Arc::new(Snapshot {
+            vps,
+            sps,
+            pps,
+            aps,
+            aps_info,
+            sequence,
+            picture,
+            width,
+            height,
+        })))
+    }
+
+    pub fn vps(&self) -> Option<&VvcNalUnit> {
+        self.0.vps.as_ref()
+    }
+    pub fn sps(&self) -> &VvcNalUnit {
+        &self.0.sps
+    }
+    pub fn pps(&self) -> &VvcNalUnit {
+        &self.0.pps
+    }
+    /// Available adaptation parameter sets, keyed by both type and identifier.
+    pub fn aps(&self) -> &[VvcNalUnit] {
+        &self.0.aps
+    }
+    pub fn sequence(&self) -> &VvcSequenceHeader {
+        &self.0.sequence
+    }
+    pub fn picture(&self) -> &VvcPictureParameters {
+        &self.0.picture
+    }
+    pub fn layer_id(&self) -> VvcLayerId {
+        self.sps().header().nuh_layer_id
+    }
+    /// Visible width in luma samples after conformance cropping.
+    pub fn width(&self) -> u32 {
+        self.0.width
+    }
+    /// Visible height in luma samples after conformance cropping.
+    pub fn height(&self) -> u32 {
+        self.0.height
+    }
+
+    pub(super) fn require_aps(
+        &self,
+        kind: VvcApsType,
+        id: u8,
+        tid: u8,
+        filter: Option<Filter>,
+    ) -> VvcCodecResult<()> {
+        let slot = Slot::Aps(kind, id);
+        let (nal, info) = self
+            .aps()
+            .iter()
+            .zip(&self.0.aps_info)
+            .find(|(a, _)| Slot::of(a).ok() == Some(slot))
+            .ok_or_else(|| slot.missing())?;
+        if nal.header().temporal_id() > tid {
+            return Err(VvcCodecError::picture(
+                "APS has a higher temporal ID than its picture",
+            ));
+        }
+        let sps = self.sequence();
+        if sps.prefix.sps_chroma_format_idc == VvcChromaFormat::Monochrome
+            && matches!(nal.syntax(), VvcSyntax::Aps(a) if a.aps_chroma_present_flag)
+        {
+            return Err(VvcCodecError::picture(
+                "chroma APS referenced by monochrome picture",
+            ));
+        }
+        match info {
+            ApsSummary::Alf {
+                luma,
+                chroma,
+                cb,
+                cr,
+            } => {
+                if (*cb || *cr) && sps.sps_ccalf_enabled_flag != Some(true) {
+                    return Err(VvcCodecError::picture(
+                        "cross-component ALF disabled by SPS",
+                    ));
+                }
+                if !match filter {
+                    Some(Filter::Luma) => *luma,
+                    Some(Filter::Chroma) => *chroma,
+                    Some(Filter::Cb) => *cb,
+                    Some(Filter::Cr) => *cr,
+                    None => false,
+                } {
+                    return Err(VvcCodecError::picture(
+                        "ALF APS lacks the referenced filter",
+                    ));
+                }
+            }
+            ApsSummary::Lmcs(check) => check.map_err(VvcCodecError::picture)?,
+            ApsSummary::Scaling
+                if sps.prefix.sps_chroma_format_idc != VvcChromaFormat::Monochrome
+                    && matches!(nal.syntax(), VvcSyntax::Aps(a) if !a.aps_chroma_present_flag) =>
+            {
+                return Err(VvcCodecError::picture(
+                    "scaling list APS lacks the required chroma matrices",
+                ));
+            }
+            ApsSummary::Scaling => (),
+        }
+        Ok(())
+    }
+
+    /// Charge the complete shared snapshot once per owner, excluding the
+    /// VvcConfig handle itself. No dependency on a previous access unit.
+    pub fn retained_heap_bytes(&self) -> usize {
+        let s = self.sequence();
+        let mut bytes = size_of::<Snapshot>()
+            + 2 * size_of::<usize>()
+            + allocation(&self.0.aps)
+            + allocation(&self.0.aps_info)
+            + self
+                .vps()
+                .into_iter()
+                .chain([self.sps(), self.pps()])
+                .chain(self.aps())
+                .map(nal_bytes)
+                .sum::<usize>()
+            + s.prefix
+                .profile_tier_level
+                .as_deref()
+                .map_or(0, |v| size_of_val(v) + profile_bytes(v))
+            + s.timing_hrd.as_ref().map_or(0, |h| h.retained_heap_bytes())
+            + allocation(&s.dpb_parameters)
+            + allocation(&s.chroma_qp_tables)
+            + allocation(&s.ref_pic_lists);
+        for t in &s.chroma_qp_tables {
+            bytes +=
+                allocation(&t.sps_delta_qp_in_val_minus1) + allocation(&t.sps_delta_qp_diff_val);
+        }
+        for lists in &s.ref_pic_lists {
+            bytes += allocation(lists);
+            for list in lists {
+                bytes += allocation(&list.entries);
+            }
+        }
+        if let Some(g) = &self.picture().grid {
+            bytes += allocation(&g.pps_tile_column_width_minus1)
+                + allocation(&g.pps_tile_row_height_minus1)
+                + allocation(&g.pps_slice_width_in_tiles_minus1)
+                + allocation(&g.pps_slice_height_in_tiles_minus1)
+                + allocation(&g.pps_exp_slice_height_in_ctus_minus1);
+        }
+        bytes
+    }
+}

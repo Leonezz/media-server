@@ -1,12 +1,12 @@
 //! Sans-I/O HTTP-fMP4 demux engine wrapping `mp4_adapter::live` with zero-cost `WireTap`.
 
-use std::{collections::HashMap, time::Instant};
+use std::time::Instant;
 
 use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
-        TapBoxPosition, TapDir, TapEvent, TapQosEvent, TapSampleSource, TapSequencer,
-        TapTransportKind, TapUnitId, WireTap,
+        TapBoxPosition, TapDir, TapEvent, TapFrameSource, TapMpegTsPackets, TapQosEvent,
+        TapSampleSource, TapSequencer, TapTransportKind, TapUnitId, WireTap,
     },
 };
 use media_core::MediaFrame;
@@ -27,6 +27,19 @@ struct FrameBatch {
     count: usize,
 }
 
+/// Evidence available to the demuxer at different HLS boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MpegTsBoundary {
+    Segment,
+    Timeline,
+    Stream,
+}
+
+enum MpegTsStep<'a> {
+    Bytes(&'a [u8]),
+    End(MpegTsBoundary),
+}
+
 enum DemuxBackend {
     Fmp4(Box<Fmp4StreamDemuxEngine>),
     AutoPending {
@@ -39,9 +52,8 @@ enum DemuxBackend {
     },
     MpegTs {
         demux: Box<MpegTsStreamDemuxEngine>,
-        pkt_units: HashMap<u64, TapUnitId>,
+        pkt_units: TapMpegTsPackets,
         stream_info_committed: bool,
-        pending_discontinuity: bool,
         segment_stream_origin: u64,
     },
 }
@@ -140,6 +152,34 @@ impl HttpFmp4DemuxEngine {
         matches!(self.backend, DemuxBackend::MpegTs { .. })
     }
 
+    /// A short first resource can end before streaming stride detection
+    /// has enough packets. At a resource boundary the final stride is known.
+    pub(crate) fn has_ts_segment(&self) -> bool {
+        match &self.backend {
+            DemuxBackend::MpegTs { .. } => true,
+            DemuxBackend::AutoPending { pending, .. } => {
+                detect_ts_stride(pending).is_some_and(|(_, offset)| offset == 0)
+            }
+            DemuxBackend::Fmp4(_) => false,
+        }
+    }
+
+    pub(crate) fn next_ts_packet(&self) -> u64 {
+        match &self.backend {
+            DemuxBackend::MpegTs { demux, .. } => demux.packet_seq(),
+            _ => 0,
+        }
+    }
+
+    pub fn has_pending_vvc(&self) -> bool {
+        self.pending_vvc_since(0)
+    }
+
+    pub(crate) fn pending_vvc_since(&self, first_packet: u64) -> bool {
+        matches!(&self.backend, DemuxBackend::MpegTs { demux, .. }
+            if demux.pending_vvc_packet_seqs().any(|seq| seq >= first_packet))
+    }
+
     /// Whether an `#EXT-X-SKIP` delta playlist must still have an `#EXT-X-MAP` initialization segment.
     #[inline]
     pub fn requires_init_map(&self) -> bool {
@@ -181,14 +221,7 @@ impl HttpFmp4DemuxEngine {
 
     pub fn take_discontinuity(&mut self) -> bool {
         match &mut self.backend {
-            DemuxBackend::MpegTs {
-                demux,
-                pending_discontinuity,
-                ..
-            } => {
-                let pending = std::mem::take(pending_discontinuity);
-                pending || demux.has_pending_discontinuity()
-            }
+            DemuxBackend::MpegTs { demux, .. } => demux.take_video_discontinuity(),
             _ => false,
         }
     }
@@ -198,6 +231,7 @@ impl HttpFmp4DemuxEngine {
         &self.raw_in_mdat
     }
 
+    /// Per-frame video recovery markers. Audio PID gaps remain visible in the tap.
     #[inline]
     pub(crate) fn last_batch_after_discontinuity(&self) -> &[bool] {
         &self.raw_after_discontinuity
@@ -426,9 +460,8 @@ impl HttpFmp4DemuxEngine {
                 }
                 DemuxBackend::MpegTs {
                     demux: Box::new(engine),
-                    pkt_units: HashMap::new(),
+                    pkt_units: TapMpegTsPackets::default(),
                     stream_info_committed: false,
-                    pending_discontinuity: false,
                     segment_stream_origin: 0,
                 }
             } else {
@@ -452,8 +485,11 @@ impl HttpFmp4DemuxEngine {
             );
         }
 
-        if let DemuxBackend::MpegTs { .. } = &self.backend {
-            return self.push_mpegts_bytes(chunk, now, sequencer, tap, out);
+        if let DemuxBackend::MpegTs { pkt_units, .. } = &mut self.backend {
+            if T::ENABLED {
+                pkt_units.discontinuity_sequence = discontinuity_sequence;
+            }
+            return self.advance_mpegts(MpegTsStep::Bytes(chunk), now, sequencer, tap, out);
         }
 
         let DemuxBackend::Fmp4(ref mut fmp4) = self.backend else {
@@ -568,11 +604,11 @@ impl HttpFmp4DemuxEngine {
                         TapEvent::Qos(TapQosEvent::FrameLineage {
                             frame_seq,
                             source: sources.next().flatten().zip(init).map(|(sample, init)| {
-                                TapSampleSource {
+                                TapFrameSource::IsoBmff(TapSampleSource {
                                     init,
                                     sample,
                                     discontinuity_sequence,
-                                }
+                                })
                             }),
                             units: units.clone(),
                             missing_fragments: 0,
@@ -601,9 +637,9 @@ impl HttpFmp4DemuxEngine {
         Ok(())
     }
 
-    fn push_mpegts_bytes<T: WireTap>(
+    fn advance_mpegts<T: WireTap>(
         &mut self,
-        chunk: &[u8],
+        step: MpegTsStep<'_>,
         now: Instant,
         sequencer: &mut TapSequencer,
         tap: &mut T,
@@ -613,7 +649,6 @@ impl HttpFmp4DemuxEngine {
             demux,
             pkt_units,
             stream_info_committed,
-            pending_discontinuity,
             segment_stream_origin,
         } = &mut self.backend
         else {
@@ -628,7 +663,7 @@ impl HttpFmp4DemuxEngine {
         let raw_after_discontinuity = &mut self.raw_after_discontinuity;
         let origin = *segment_stream_origin;
 
-        let res = demux.push_bytes_traced(chunk, |ev| {
+        let mut record = |ev: mpegts_adapter::DemuxTraceEvent<'_>| {
             record_mpegts_event(
                 ev,
                 origin,
@@ -637,7 +672,6 @@ impl HttpFmp4DemuxEngine {
                 tap,
                 pkt_units,
                 stream_info_committed,
-                pending_discontinuity,
                 boxes_received,
                 init_boxes_received,
                 fragments_received,
@@ -647,18 +681,36 @@ impl HttpFmp4DemuxEngine {
                 raw_after_discontinuity,
                 out,
             );
-        });
+        };
+        let res = match step {
+            MpegTsStep::Bytes(chunk) => demux.push_bytes_traced(chunk, &mut record),
+            MpegTsStep::End(MpegTsBoundary::Segment) => {
+                let result = demux.finish_segment_traced(&mut record);
+                *segment_stream_origin = demux.input_offset();
+                result
+            }
+            MpegTsStep::End(MpegTsBoundary::Timeline) => demux.finish_timeline_traced(&mut record),
+            MpegTsStep::End(MpegTsBoundary::Stream) => demux.finish_eof_traced(&mut record),
+        };
         if !*stream_info_committed && demux.stream_info().is_some() {
             *stream_info_committed = true;
             *init_boxes_received += 1;
         }
-        evict_old_pkt_units(pkt_units, demux.packet_seq());
+        if T::ENABLED {
+            if matches!(step, MpegTsStep::End(MpegTsBoundary::Stream)) {
+                pkt_units.clear();
+            } else {
+                pkt_units.trim(demux);
+            }
+        }
         res?;
         Ok(())
     }
 
-    pub(crate) fn finish_segment_with_sequencer<T: WireTap>(
+    pub(crate) fn finish_mpegts_with_sequencer<T: WireTap>(
         &mut self,
+        boundary: MpegTsBoundary,
+        discontinuity_sequence: Option<u64>,
         now: Instant,
         sequencer: &mut TapSequencer,
         tap: &mut T,
@@ -693,59 +745,16 @@ impl HttpFmp4DemuxEngine {
             }
             self.backend = DemuxBackend::MpegTs {
                 demux: Box::new(engine),
-                pkt_units: HashMap::new(),
+                pkt_units: TapMpegTsPackets::default(),
                 stream_info_committed: false,
-                pending_discontinuity: false,
                 segment_stream_origin: 0,
             };
-            self.push_mpegts_bytes(&first_bytes, now, sequencer, tap, out)?;
+            if let DemuxBackend::MpegTs { pkt_units, .. } = &mut self.backend {
+                pkt_units.discontinuity_sequence = discontinuity_sequence;
+            }
+            self.advance_mpegts(MpegTsStep::Bytes(&first_bytes), now, sequencer, tap, out)?;
         }
-        let DemuxBackend::MpegTs {
-            demux,
-            pkt_units,
-            stream_info_committed,
-            pending_discontinuity,
-            segment_stream_origin,
-        } = &mut self.backend
-        else {
-            return Ok(());
-        };
-        let boxes_received = &mut self.boxes_received;
-        let fragments_received = &mut self.fragments_received;
-        let media_samples_received = &mut self.media_samples_received;
-        let frames_emitted = &mut self.frames_emitted;
-        let init_boxes_received = &mut self.init_boxes_received;
-        let raw_in_mdat = &mut self.raw_in_mdat;
-        let raw_after_discontinuity = &mut self.raw_after_discontinuity;
-        let origin = *segment_stream_origin;
-        let res = demux.finish_segment_traced(|ev| {
-            record_mpegts_event(
-                ev,
-                origin,
-                now,
-                sequencer,
-                tap,
-                pkt_units,
-                stream_info_committed,
-                pending_discontinuity,
-                boxes_received,
-                init_boxes_received,
-                fragments_received,
-                media_samples_received,
-                frames_emitted,
-                raw_in_mdat,
-                raw_after_discontinuity,
-                out,
-            );
-        });
-        if !*stream_info_committed && demux.stream_info().is_some() {
-            *stream_info_committed = true;
-            *init_boxes_received += 1;
-        }
-        evict_old_pkt_units(pkt_units, demux.packet_seq());
-        *segment_stream_origin = demux.input_offset();
-        res?;
-        Ok(())
+        self.advance_mpegts(MpegTsStep::End(boundary), now, sequencer, tap, out)
     }
 
     pub fn finish_eof(&self) -> HttpFmp4ClientResult<()> {
@@ -798,13 +807,6 @@ impl HttpFmp4DemuxEngine {
     }
 }
 
-fn evict_old_pkt_units(pkt_units: &mut HashMap<u64, TapUnitId>, next_packet_seq: u64) {
-    if pkt_units.len() > 16_384 {
-        let cutoff = next_packet_seq.saturating_sub(8_192);
-        pkt_units.retain(|&seq, _| seq >= cutoff);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn record_mpegts_event<T: WireTap>(
     ev: mpegts_adapter::DemuxTraceEvent<'_>,
@@ -812,9 +814,8 @@ fn record_mpegts_event<T: WireTap>(
     now: Instant,
     sequencer: &mut TapSequencer,
     tap: &mut T,
-    pkt_units: &mut HashMap<u64, TapUnitId>,
+    pkt_units: &mut TapMpegTsPackets,
     stream_info_committed: &mut bool,
-    pending_discontinuity: &mut bool,
     boxes_received: &mut u64,
     init_boxes_received: &mut u64,
     fragments_received: &mut u64,
@@ -827,9 +828,6 @@ fn record_mpegts_event<T: WireTap>(
     match ev {
         mpegts_adapter::DemuxTraceEvent::Packet(dp) => {
             *boxes_received += 1;
-            if dp.discontinuity {
-                *pending_discontinuity = true;
-            }
             if T::ENABLED {
                 let unit_id = sequencer.next_unit_id();
                 pkt_units.insert(dp.packet_seq, unit_id);
@@ -854,7 +852,7 @@ fn record_mpegts_event<T: WireTap>(
         }
         mpegts_adapter::DemuxTraceEvent::Psi(_) => {}
         mpegts_adapter::DemuxTraceEvent::Frame(df) => {
-            let df = *df;
+            let mut df = *df;
             if !*stream_info_committed {
                 *stream_info_committed = true;
                 *init_boxes_received += 1;
@@ -864,25 +862,11 @@ fn record_mpegts_event<T: WireTap>(
                 *media_samples_received += 1;
             }
             raw_in_mdat.push(df.is_inband_config);
-            raw_after_discontinuity.push(df.after_discontinuity);
+            raw_after_discontinuity.push(df.after_discontinuity && df.frame.is_video());
             let frame_seq = sequencer.next_frame_seq();
             *frames_emitted += 1;
             if T::ENABLED {
-                let units: SmallVec<[TapUnitId; 4]> = df
-                    .packet_seqs
-                    .iter()
-                    .filter_map(|seq| pkt_units.get(seq).copied())
-                    .collect();
-                tap.on_event(
-                    now,
-                    TapEvent::Qos(TapQosEvent::FrameLineage {
-                        frame_seq,
-                        source: None,
-                        units,
-                        missing_fragments: u16::from(df.after_discontinuity),
-                        is_keyframe: df.frame.is_video_key_frame() || df.frame.is_sequence_header(),
-                    }),
-                );
+                tap.on_event(now, TapEvent::Qos(pkt_units.lineage(frame_seq, &mut df)));
             }
             out.push(SequencedMediaFrame {
                 frame_seq,
@@ -1017,7 +1001,7 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 TapEvent::Qos(TapQosEvent::FrameLineage {
-                    source: Some(origin),
+                    source: Some(TapFrameSource::IsoBmff(origin)),
                     ..
                 }) => {
                     assert_eq!(origin.init, moov);
@@ -1137,7 +1121,7 @@ mod tests {
         let mut samples = 0;
         for event in &tap.0 {
             if let TapEvent::Qos(TapQosEvent::FrameLineage {
-                source: Some(origin),
+                source: Some(TapFrameSource::IsoBmff(origin)),
                 units,
                 ..
             }) = event
@@ -1244,7 +1228,14 @@ mod tests {
             .push_bytes_with_sequencer(&seg0, now, &mut seq, None, &mut tap, &mut out)
             .unwrap();
         engine
-            .finish_segment_with_sequencer(now, &mut seq, &mut tap, &mut out)
+            .finish_mpegts_with_sequencer(
+                MpegTsBoundary::Segment,
+                None,
+                now,
+                &mut seq,
+                &mut tap,
+                &mut out,
+            )
             .unwrap();
         let off0 = ts_offsets(&tap.0);
         assert_eq!(off0.first(), Some(&0));
@@ -1255,7 +1246,14 @@ mod tests {
             .push_bytes_with_sequencer(&seg1, now, &mut seq, None, &mut tap, &mut out)
             .unwrap();
         engine
-            .finish_segment_with_sequencer(now, &mut seq, &mut tap, &mut out)
+            .finish_mpegts_with_sequencer(
+                MpegTsBoundary::Segment,
+                None,
+                now,
+                &mut seq,
+                &mut tap,
+                &mut out,
+            )
             .unwrap();
         let off1 = ts_offsets(&tap.0);
         assert_eq!(
@@ -1276,25 +1274,18 @@ mod tests {
             .push_bytes_with_sequencer(&seg2, now, &mut seq, None, &mut tap, &mut out)
             .unwrap();
         engine
-            .finish_segment_with_sequencer(now, &mut seq, &mut tap, &mut out)
+            .finish_mpegts_with_sequencer(
+                MpegTsBoundary::Segment,
+                None,
+                now,
+                &mut seq,
+                &mut tap,
+                &mut out,
+            )
             .unwrap();
         let off2 = ts_offsets(&tap.0);
         assert_eq!(off2.first(), Some(&0));
         assert_eq!(off2.len(), seg2.len() / TS_PACKET_LEN);
-    }
-
-    #[test]
-    fn evict_old_pkt_units_uses_demux_packet_seq_not_boxes_received() {
-        let mut pkt_units = HashMap::new();
-        let mut sequencer = TapSequencer::new();
-        for seq in 0..16_400u64 {
-            pkt_units.insert(seq, sequencer.next_unit_id());
-        }
-        evict_old_pkt_units(&mut pkt_units, 16_400);
-        assert!(!pkt_units.contains_key(&0));
-        assert!(!pkt_units.contains_key(&(16_400 - 8_193)));
-        assert!(pkt_units.contains_key(&(16_400 - 8_192)));
-        assert!(pkt_units.contains_key(&16_399));
     }
 
     #[test]

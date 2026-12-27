@@ -3,7 +3,7 @@
 use futures::task::AtomicWaker;
 use media_core::{
     MediaFrame,
-    delivery::{DeliveryError, DeliveryPolicy, LiveBacklog, Offer, QueueLimits},
+    delivery::{DeliveryError, DeliveryPolicy, LiveBacklog, Offer, QueueLimits, VideoDependencies},
 };
 use std::{
     collections::VecDeque,
@@ -141,6 +141,7 @@ struct Ordered {
     queue: VecDeque<(Instant, Arc<MediaFrame>)>,
     limits: QueueLimits,
     bytes: usize,
+    dependencies: VideoDependencies,
 }
 #[derive(Debug)]
 enum Backlog {
@@ -160,7 +161,7 @@ impl Backlog {
     fn bytes(&self) -> usize {
         match self {
             Self::Live(q) => q.retained_bytes(),
-            Self::Ordered(q) => q.bytes,
+            Self::Ordered(q) => q.bytes + q.dependencies.retained_bytes(),
         }
     }
     fn deadline(&self) -> Option<Instant> {
@@ -179,7 +180,13 @@ impl Backlog {
             }
         }
     }
-    fn offer(&mut self, frames: &[&MediaFrame], now: Instant) -> Result<Offer, DeliveryError> {
+    fn offer<const N: usize>(
+        &mut self,
+        frames: &[&MediaFrame; N],
+        now: Instant,
+        account: &mut Account,
+        replay_bytes: usize,
+    ) -> Result<Offer, DeliveryError> {
         match self {
             Self::Live(q) => {
                 let mut outcome = Offer::Accepted;
@@ -192,23 +199,38 @@ impl Backlog {
                 Ok(outcome)
             }
             Self::Ordered(q) => {
-                let bytes = frames.iter().map(|f| f.retained_bytes()).sum::<usize>();
-                if frames.len() > q.limits.max_frames() || bytes > q.limits.max_bytes() {
+                // A layer switch supplies its new header and key as one batch.
+                let mut next = if matches!(
+                    frames.as_slice(),
+                    [MediaFrame::VideoConfig { .. }, MediaFrame::Video { .. }]
+                ) {
+                    VideoDependencies::default()
+                } else {
+                    q.dependencies.clone()
+                };
+                for frame in frames {
+                    next.advance(frame)?;
+                }
+                // Cloning a picture can shrink its backing vectors. Charge the
+                // very allocations that pop() and restrict_tracks() release.
+                let batch = frames.map(|frame| Arc::new(frame.clone()));
+                let bytes = batch.iter().map(|f| f.retained_bytes()).sum::<usize>();
+                let retained = bytes + next.retained_bytes();
+                if frames.len() > q.limits.max_frames() || retained > q.limits.max_bytes() {
                     return Err(DeliveryError::FrameTooLarge);
                 }
                 if q.queue.len() + frames.len() > q.limits.max_frames()
-                    || q.bytes + bytes > q.limits.max_bytes()
+                    || q.bytes + retained > q.limits.max_bytes()
                     || q.queue.front().is_some_and(|(at, _)| {
                         now.saturating_duration_since(*at) >= q.limits.max_age()
                     })
                 {
                     return Err(DeliveryError::Overloaded);
                 }
-                q.queue.extend(
-                    frames
-                        .iter()
-                        .map(|frame| (now, Arc::new((**frame).clone()))),
-                );
+                // Reserve the complete batch before mutating the ordered prefix.
+                account.set(replay_bytes + q.bytes + retained)?;
+                q.dependencies = next;
+                q.queue.extend(batch.map(|frame| (now, frame)));
                 q.bytes += bytes;
                 Ok(Offer::Accepted)
             }
@@ -245,6 +267,7 @@ impl State {
                     limits: DeliveryPolicy::live().limits(),
                     queue: VecDeque::new(),
                     bytes: 0,
+                    dependencies: VideoDependencies::default(),
                 });
             }
             let _ = self.charge();
@@ -325,7 +348,7 @@ pub(crate) fn channel(
             let mut q = LiveBacklog::new(limits, recovery_timeout, video)
                 .map_err(|_| StreamCenterError::InvalidLimits)?;
             for frame in &replay.frames {
-                if frame.is_metadata() || frame.is_sequence_header() || frame.is_video_key_frame() {
+                if frame.is_metadata() || frame.is_sequence_header() || frame.is_video() {
                     q.seed(frame.clone(), now)?;
                 }
             }
@@ -334,11 +357,21 @@ pub(crate) fn channel(
             }
             Backlog::Live(Box::new(q))
         }
-        DeliveryPolicy::Ordered { limits, .. } => Backlog::Ordered(Ordered {
-            queue: VecDeque::new(),
-            limits,
-            bytes: 0,
-        }),
+        DeliveryPolicy::Ordered { limits, .. } => {
+            let mut dependencies = VideoDependencies::default();
+            for frame in &replay.frames {
+                dependencies.advance(frame)?;
+            }
+            if dependencies.retained_bytes() > limits.max_bytes() {
+                return Err(StreamCenterError::ReplayTooLarge);
+            }
+            Backlog::Ordered(Ordered {
+                queue: VecDeque::new(),
+                limits,
+                bytes: 0,
+                dependencies,
+            })
+        }
     };
     let mut state = State {
         last_sequence: replay.through,
@@ -386,12 +419,13 @@ impl MediaSender {
     pub fn take_feedback(&self) -> bool {
         std::mem::take(&mut self.shared.state.lock().unwrap().feedback)
     }
-    pub fn offer(
+    pub fn offer<const N: usize>(
         &self,
         seq: u64,
-        frames: &[&MediaFrame],
+        frames: &[&MediaFrame; N],
         now: Instant,
     ) -> StreamCenterResult<Offer> {
+        const { assert!(N > 0) };
         let mut state = self.shared.state.lock().unwrap();
         if state.closed || state.receiver_gone {
             return Err(StreamCenterError::Closed);
@@ -401,21 +435,14 @@ impl MediaSender {
         if (frames[0].is_audio() && !state.audio) || (frames[0].is_video() && !state.video) {
             return Ok(Offer::Accepted);
         }
-        // A pair is visible only after the complete batch passes admission.
-        // Reserve aggregate storage before mutating an ordered prefix.
-        if let Backlog::Ordered(queue) = &state.backlog {
-            let required = state.replay.bytes
-                + queue.bytes
-                + frames.iter().map(|f| f.retained_bytes()).sum::<usize>();
-            if let Err(error) = state.account.set(required) {
-                state.terminate(error.into());
-                drop(state);
-                self.shared.waker.wake();
-                return Err(error.into());
-            }
-        }
         let was_waiting = state.backlog.waiting();
-        let result = state.backlog.offer(frames, now);
+        let State {
+            backlog,
+            account,
+            replay,
+            ..
+        } = &mut *state;
+        let result = backlog.offer(frames, now, account, replay.bytes);
         let result = state.apply(result, was_waiting);
         let wake = result.is_err() || state.backlog.len() != 0;
         drop(state);
@@ -501,6 +528,9 @@ impl MediaReceiver {
             Backlog::Live(q) => q.restrict_tracks(audio, video),
             Backlog::Ordered(q) => {
                 q.queue.retain(|(_, frame)| keep(frame));
+                if !video {
+                    q.dependencies = VideoDependencies::default();
+                }
                 q.bytes = q.queue.iter().map(|(_, f)| f.retained_bytes()).sum();
             }
         }

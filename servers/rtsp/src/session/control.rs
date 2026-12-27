@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use chrono::TimeDelta;
 use iana_formats::media_types::{MIME_APPLICATION_SDP, mime_matches};
+use rtp_formats::errors::RtpError;
 use rtsp_formats::{
     consts::{methods::RtspMethod, status::RtspStatus},
     header::RtspHeader,
@@ -121,6 +122,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             ) => RtspStatus::ServiceUnavailable,
             E::SetupRejected(status) => *status,
             E::SelectTrack(_) => RtspStatus::UnsupportedMediaType,
+            E::BuildDescription(_)
+                if matches!(
+                    yams_diagnostics::find_source::<RtpError>(error),
+                    Some(RtpError::UnsupportedVideoCodec(_) | RtpError::VvcConfiguration(_))
+                ) =>
+            {
+                RtspStatus::NotAcceptable
+            }
             E::ConflictingPayloads(_) | E::Parameters(_) | E::InvalidAnnouncement(_) => {
                 RtspStatus::BadRequest
             }

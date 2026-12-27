@@ -58,6 +58,7 @@ fn codec(track: &Track, prores: Option<ProResSampleEntryKind>) -> CodecKind {
     match (track.track_type, track.codec_id.as_str()) {
         (1, "V_MPEG4/ISO/AVC") => AVC,
         (1, "V_MPEGH/ISO/HEVC") => HEVC,
+        (1, matroska_formats::VVC_CODEC_ID) => VVC,
         (1, "V_AV1") => AV1,
         (1, "V_PRORES") if prores.is_some() => PRORES,
         (1, "V_VP8") => VP8,
@@ -91,6 +92,13 @@ fn has_config(codec: &CodecKind) -> bool {
         codec.id(),
         Some(AVC_ID | HEVC_ID | AV1_ID | AAC_ID | OPUS_ID)
     )
+}
+
+// VVC CodecPrivate and CodecState carry a VVCDecoderConfigurationRecord.
+// Until that record is parsed, even a lace that resembles an elementary
+// NAL must remain an opaque container record.
+fn has_sample_syntax(codec: &CodecKind) -> bool {
+    codec.id().is_some() && codec != &VVC
 }
 
 fn separate_alpha(track: &Track) -> bool {
@@ -150,12 +158,19 @@ pub(super) fn prepare(
             .and_then(prores_tag);
         let codec = codec(track, prores);
         draft.tracks.push(describe(id, codec.clone(), track));
-        let known = codec.id().is_some();
+        let known = has_sample_syntax(&codec);
         let reason = if track.content_encodings.is_some() {
             Some(TrackCapabilityReason::PreviewLimit(
                 analyzer_core::model::PreviewLimit::new(
                     crate::Key::literal("matroska_content_encoding"),
                     "Matroska content encoding",
+                ),
+            ))
+        } else if codec == VVC {
+            Some(TrackCapabilityReason::PreviewLimit(
+                analyzer_core::model::PreviewLimit::new(
+                    crate::Key::literal("vvc_sample_framing"),
+                    "VVC sample framing requires a parsed VVCDecoderConfigurationRecord",
                 ),
             ))
         } else if !known {
@@ -282,7 +297,7 @@ impl State {
         let keyframe = data.is_keyframe();
         let track = &draft.tracks[self.id.0 as usize];
         let kind = match track.kind {
-            TrackKind::Video if self.codec.id().is_some() => {
+            TrackKind::Video if has_sample_syntax(&self.codec) => {
                 if keyframe {
                     FrameKind::VideoKey
                 } else {
@@ -394,6 +409,9 @@ impl State {
             limit: None,
             diagnosis: None,
         };
+        if !has_sample_syntax(&self.codec) {
+            return unit;
+        }
         if let Some(binding) = draft.container_configs.video.get(&self.codec) {
             let framing = video_framing(&self.codec, &raw, self.length.map(|state| state.value));
             let outcome = self.video.index(

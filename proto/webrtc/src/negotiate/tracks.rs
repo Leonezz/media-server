@@ -8,7 +8,7 @@ use sdp_formats::{
     session::{SDPMediaDescription, Sdp},
 };
 use webrtc_formats::sdp_extension::{
-    rfc5576::{Ssrc, SsrcGroup, SsrcGroupSemantics},
+    rfc5576::{Ssrc, SsrcGroup, SsrcGroupSemantics, WebRtcSsrcExt},
     rfc8830::{Msid, MsidSemantic, sanitize_msid_token},
     rfc8851::{Rid, RidDirection},
     rfc8853::Simulcast,
