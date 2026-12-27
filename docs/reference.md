@@ -171,6 +171,7 @@
 | --- | --- | --- | --- | --- |
 | RTMP / Enhanced RTMP | 推拉 | `V_ALL` | AAC / Opus / MP3 / AC-3 | Opus 和 AC-3 需要增强封装，按客户端能力协商 |
 | RTSP | 推拉 | `V_ALL` / 单层 VVC | AAC / Opus / MP3 / AC-3 | MP3 走 MPA 载荷，不支持 MPEG-2.5。客户端需支持协商的 RTP 载荷 |
+| SRT / RIST | 推拉 | H.264 / HEVC / 单层 VVC | AAC / Opus / MP3 / AC-3 | 使用 MPEG-TS。RIST 支持 Simple 和 Main 两种配置 |
 | WebRTC | WHIP 推流、WHEP 拉流 | `V_ALL` | Opus | 按 SDP 协商，支持 Simulcast 选层 |
 | MoQ | 推拉 | `V_ALL` | AAC / Opus | 浏览器需通过 WebTransport 协商 `moqt-23` 并支持对应的 WebCodecs 编解码器 |
 | CMAF | 推流 | `V_ALL` | AAC / Opus / AC-3 | 上传包含初始化段的分片 MP4 |
@@ -182,7 +183,7 @@
 
 VVC 的 RTSP 端点使用 RFC 9328 的 `H266/90000`，可经 TCP 交错通道或 UDP 传输。要求动态 PT、单层和顺序发送。非零 `sprop-max-don-diff`、依赖 SSRC 专属参数集的会话及未支持的分层模式会被拒绝。此支持范围不延伸到 WebRTC、RTMP、HTTP-FLV、MoQ 或 CMAF。
 
-客户端和文件工具可以读写单层 VVC MPEG-TS（PMT `0x33`）。`0x34` 子画面子比特流只识别，不交付。HLS 输入可使用 TS 读取器，服务端 HLS/DASH 的 CMAF 输出仍受 MP4 写入能力限制。AV2 仅在文件分析路径提供支持。
+MPEG-TS 读写支持单层 VVC（PMT `0x33`）。SRT 与 RIST 推拉和本地文件读写共用同一个 MPEG-TS 适配器。`0x34` 子画面子比特流只识别，不交付。HLS 输入可使用 TS 读取器，服务端 HLS/DASH 的 CMAF 输出仍受 MP4 写入能力限制。AV2 仅在文件分析路径提供支持。
 
 ---
 
