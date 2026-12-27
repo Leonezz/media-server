@@ -1,5 +1,5 @@
 //! CM v2.9 extension block payloads. The shared framing owns lengths,
-// multiplicity, level selection and zero fill.
+//! multiplicity, level selection and zero fill.
 use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireCodecResult, WireSchema};
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]

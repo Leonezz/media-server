@@ -189,6 +189,7 @@ fn compressed_updates_keep_block_lengths_and_do_not_invent_signal_values() {
     assert_eq!((version.dm_mode, version.dm_version_index), (0, 2));
     for (tree, start) in trees.iter().zip([BitPos::new(54, 5), BitPos::new(65, 1)]) {
         assert!(tree.find_by_path("signal").is_none());
+        assert_trim_fields(tree, 2);
         let node = tree
             .find_by_path("cmv40_metadata.block[2].target_display_index")
             .unwrap();
@@ -201,6 +202,27 @@ fn compressed_updates_keep_block_lengths_and_do_not_invent_signal_values() {
         assert_eq!(length.value, SyntaxValue::UInt(19));
     }
 }
+fn assert_trim_fields(tree: &SyntaxTree, index: usize) {
+    let path = format!("cmv40_metadata.block[{index}]");
+    let block = tree.find_by_path(&path).unwrap();
+    let node = |name: &str| {
+        tree.find_by_path(&format!("{path}.{name}"))
+            .unwrap_or_else(|| panic!("{path}.{name}"))
+    };
+    let contrast = node("target_mid_contrast");
+    let clip = node("clip_trim");
+    for (scalar, value) in [(contrast, 2089), (clip, 2011)] {
+        assert_eq!(scalar.parent, Some(block.id));
+        assert_eq!(scalar.span.effective_bits, 12);
+        assert_eq!(scalar.value, SyntaxValue::UInt(value));
+        assert_eq!(tree.node_at_bit(scalar.span.start), BitHit::Node(scalar.id));
+    }
+    assert_eq!(contrast.span.end, clip.span.start);
+    let saturation = node("saturation_vector_field[0]");
+    assert_eq!(saturation.parent, Some(block.id));
+    assert_eq!(clip.span.end, saturation.span.start);
+}
+
 fn nal(bytes: &[u8]) -> (dovi::Processing, SyntaxTree) {
     let report = dovi::inspect_nalu(bytes);
     let rpu = dovi::decode_nalu(bytes).unwrap();
@@ -212,7 +234,9 @@ fn nal(bytes: &[u8]) -> (dovi::Processing, SyntaxTree) {
 
 #[test]
 fn alternative_trim_lengths_and_display_primaries_have_one_representation() {
-    let dm = parsed(nal(CUSTOM).0);
+    let (processing, tree) = nal(CUSTOM);
+    assert_trim_fields(&tree, 1);
+    let dm = parsed(processing);
     let group = dm.cmv40_metadata.unwrap();
     let [
         _,
@@ -343,7 +367,12 @@ fn update_and_current_ids_are_independent_and_unresolved_payloads_are_delimited(
         0x19, 0x08, 0x09, 0x08, 0x40, 0xe4, 0xd9, 0x51, 0xcc, 0xda, 0x40, 0x30, 0x08, 0x03, 0xdd,
         0xc2, 0x58, 0x00, 0xc8, 0x1e, 0x79, 0x36, 0x80,
     ]);
-    assert_eq!(u8::from(unknown.sequence.unwrap().dm_compression), 4);
+    let compression = unknown.sequence.unwrap().dm_compression;
+    let Compression::Unknown(code) = compression else {
+        panic!()
+    };
+    assert_eq!(code.get(), 4);
+    assert_eq!(u8::from(compression), 4);
     let Some(Display::UnknownCompression { remaining_bits }) = unknown.display else {
         panic!()
     };

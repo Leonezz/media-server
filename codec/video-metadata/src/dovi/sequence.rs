@@ -143,7 +143,8 @@ pub struct Sequence {
 )]
 #[wire_transient(
     vdr_dm_metadata_present_flag,
-    doc = "Display metadata follows the mapping."
+    reference(spec = media_standards::FFMPEG_DOVI_RPU_8, role = semantics),
+    doc = "Display metadata follows the mapping. Dynamic-only updates require this flag."
 )]
 #[wire_opaque(
     missing_display_sequence,
@@ -294,6 +295,8 @@ impl BitInspectWith<Body> for VdrHeader {
                 .then(|| c.scope(fields.sequence, sequence))
                 .transpose()?;
             let vdr_dm_metadata_present_flag = c.bit(fields.vdr_dm_metadata_present_flag)?;
+            // Match FFmpeg n8.0's presence check for compressed updates.
+            // dovi_tool 3.5.0 also reads the flag but allows an absent update.
             if sequence.is_some_and(|s| s.dm_compression == Compression::DynamicOnly)
                 && !vdr_dm_metadata_present_flag
             {

@@ -179,6 +179,8 @@ documents! {
         Some("https://developer.apple.com/documentation/quicktime-file-format")),
     (QT_CONSTANTS, Apple, TechnicalNote, "QuickTime Constants Reference", "2006-05-23", "QuickTime Constants Reference — Color Modes",
         Some("https://leopard-adc.pepas.com/documentation/QuickTime/Reference/QTRef_Constants/QTRef_Constants.pdf#page=54")),
+    (FFMPEG_DOVI_RPU_8, Other("FFmpeg"), ReferenceImplementation, "libavcodec/dovi_rpudec.c", "n8.0", "Dolby Vision RPU decoder",
+        Some("https://github.com/FFmpeg/FFmpeg/blob/n8.0/libavcodec/dovi_rpudec.c")),
     (FFMPEG_MOVENC_8, Other("FFmpeg"), ReferenceImplementation, "libavformat/movenc.c", "n8.0", "QuickTime and ISO base media file muxer",
         Some("https://github.com/FFmpeg/FFmpeg/blob/n8.0/libavformat/movenc.c")),
     (QT_SOUND_V1, Apple, Specification, "QuickTime sound sample description", "1", "QuickTime File Format — Sound sample description version 1",

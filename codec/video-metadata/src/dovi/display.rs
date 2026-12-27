@@ -23,6 +23,12 @@ pub enum Compression {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnknownCompression(u8);
 
+impl UnknownCompression {
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
 impl TryFrom<u64> for Compression {
     type Error = WireCodecError;
     fn try_from(raw: u64) -> WireCodecResult<Self> {
@@ -39,7 +45,7 @@ impl From<Compression> for u8 {
         match value {
             Compression::Full => 0,
             Compression::DynamicOnly => 1,
-            Compression::Unknown(code) => code.0,
+            Compression::Unknown(code) => code.get(),
         }
     }
 }

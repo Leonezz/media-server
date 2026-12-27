@@ -59,25 +59,31 @@ pub struct Level8 {
     pub trim: Trim,
     #[wire(doc = "Unsigned 12-bit weight for the trim target.")]
     pub ms_weight: u16,
-    #[wire(doc = "Contrast adjustment when present.")]
+    /// Longer forms add consecutive fields to the same block.
+    #[wire(skip)]
     pub target_mid_contrast: Option<Contrast>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::DOVI_LEVEL8_3_5)]
 pub struct Contrast {
-    #[wire(doc = "Mid-tone contrast of the trim target.")]
+    #[wire(
+        rename = "target_mid_contrast",
+        doc = "Mid-tone contrast of the trim target."
+    )]
     pub value: u16,
-    #[wire(doc = "Clipping adjustment when present.")]
+    /// The clipping suffix requires a preceding mid-tone contrast.
+    #[wire(skip)]
     pub clip_trim: Option<Clip>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::DOVI_LEVEL8_3_5)]
 pub struct Clip {
-    #[wire(doc = "Trim for clipped highlights.")]
+    #[wire(rename = "clip_trim", doc = "Trim for clipped highlights.")]
     pub value: u16,
-    #[wire(doc = "Saturation adjustments with an optional hue vector.")]
+    /// Saturation adjustments with an optional hue vector.
+    #[wire(skip)]
     pub vectors: Option<Vectors>,
 }
 
@@ -120,7 +126,7 @@ impl Clip {
         Ok(Self {
             value: c.u16_bits(f.value, 12)?,
             vectors: (len != TrimLength::Clip)
-                .then(|| c.scope(f.vectors, |c| vectors(c, len == TrimLength::Hue)))
+                .then(|| vectors(c, len == TrimLength::Hue))
                 .transpose()?,
         })
     }
@@ -132,7 +138,7 @@ impl Contrast {
         Ok(Self {
             value: c.u16_bits(f.value, 12)?,
             clip_trim: (len != TrimLength::Contrast)
-                .then(|| c.scope(f.clip_trim, |c| Clip::read(c, len)))
+                .then(|| Clip::read(c, len))
                 .transpose()?,
         })
     }
@@ -146,7 +152,7 @@ impl Level8 {
             trim: c.scope(f.trim, Trim::read)?,
             ms_weight: c.u16_bits(f.ms_weight, 12)?,
             target_mid_contrast: (len != TrimLength::Base)
-                .then(|| c.scope(f.target_mid_contrast, |c| Contrast::read(c, len)))
+                .then(|| Contrast::read(c, len))
                 .transpose()?,
         })
     }
