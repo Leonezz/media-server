@@ -263,6 +263,34 @@ fn long_pcm_is_windowed_and_a_page_can_follow_the_pinned_sample() {
 }
 
 #[test]
+fn time_scaling_distinguishes_delayed_pcm_from_an_overlap_tail() {
+    let bytes = include_bytes!("../../../decode/tests/transient.eac3").repeat(3);
+    let session = Inputs::from_bytes("transient.eac3", bytes.into(), None).unwrap();
+    let frame = FrameId(2);
+    let analysis = analyzer_decode::playback()
+        .audio()
+        .decode_audio(&session, frame)
+        .unwrap()
+        .analysis();
+    let (mut engine, result) = engine(session, frame, analysis);
+    engine.reduce(AppCommand::SetAudioSample(Some(428)));
+    let tab = engine.active_tab();
+    let mut ui = Audio::default();
+    let detail = screen(&mut ui, tab, Some(&result), true, 100, 64);
+    assert!(detail.contains("Original PCM +0.0000000"), "{detail}");
+    assert!(detail.contains("Delayed PCM -0.0044984"), "{detail}");
+    assert!(!detail.contains("Previous block"));
+    let Ok(view) = ui.view(tab, Some(&result)) else {
+        panic!("E-AC-3")
+    };
+    let evidence = Evidence::new(&view);
+    assert_eq!(evidence.origins[0].kind, "Original PCM");
+    assert_eq!(evidence.origins[1].kind, "Delayed PCM");
+    assert_eq!(evidence.origins[2].origin.bits, 931..1184);
+    assert_eq!(evidence.origins[2].origin.frame_id, FrameId(1));
+}
+
+#[test]
 fn overlap_terms_open_different_records_and_return_to_the_pinned_sample() {
     let bytes = include_bytes!("../../../decode/tests/programs.eac3").as_slice();
     let session = Inputs::from_bytes("programs.eac3", bytes.into(), None).unwrap();

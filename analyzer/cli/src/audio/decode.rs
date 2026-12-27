@@ -6,7 +6,8 @@ use analyzer_core::{
 };
 use analyzer_playback::{
     AudioAnalysis, AudioChannels, AudioContext, AudioCursor, AudioDecoder, AudioOrigin,
-    AudioProgram, AudioRegion, AudioTerm, DecodedAudioChunk, frame::measured_ranges,
+    AudioProgram, AudioRegion, AudioTerm, AudioWindowKind, DecodedAudioChunk,
+    frame::measured_ranges,
 };
 use analyzer_runtime::context::{analyze_audio_context, bin_samples, decode_audio_interval};
 use serde_json::{Value, json};
@@ -195,8 +196,12 @@ fn measure(q: &Request, a: &AudioAnalysis, report: &mut Report) -> Result<(), Pr
                 "truncated":probe.truncated,
                 "synthesis":synthesis.map(|s| json!({"transform":s.transform,"history":s.history}))});
             if let Some(window) = page.window {
+                let kind = match window.kind {
+                    AudioWindowKind::OverlapAdd => "overlap_add",
+                    AudioWindowKind::TimeScaling => "time_scaling",
+                };
                 report.data["probe"]["synthesis"]["overlap"] = json!({
-                    "channel":window.channel, "first_sample":window.first_sample,
+                    "kind":kind, "channel":window.channel, "first_sample":window.first_sample,
                     "current":contribution(&window.current),
                     "previous":window.previous.as_ref().map(contribution),
                 });

@@ -1488,14 +1488,7 @@ fn eac3_pre_noise_reports_the_last_mix_after_seek_or_cancelled_preroll() {
     // Programme time 2176 starts a correction at sample 152 in the
     // following frame, with a 536-sample delay. Repeat the same coded
     // spectrum so pre-roll and sequential decoding have identical input.
-    const FRAME: [u8; 80] = [
-        0x0b, 0x77, 0x00, 0x27, 0x32, 0x87, 0xc1, 0x28, 0x00, 0x09, 0x11, 0x88, 0x1a, 0x00, 0x09,
-        0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c,
-        0xf9, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x00, 0x06, 0x64, 0xb1, 0xf2, 0xae, 0x37, 0xe0, 0x90,
-        0xea, 0x6c, 0x27, 0x6c, 0xf3, 0xe2, 0x2a, 0x16, 0xe8, 0xce, 0xa8, 0x78, 0xce, 0xa8, 0x78,
-        0xce, 0xa8, 0xe4, 0xe4, 0xe4, 0xe4, 0xe4, 0xe4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x67, 0x93,
-    ];
+    const FRAME: [u8; 80] = *include_bytes!("../../decode/tests/transient.eac3");
     let session = Inputs::from_bytes("transient.eac3", FRAME.repeat(5).into(), None).unwrap();
     let mut cursor = playback().audio();
     let request = FrameId(2);
@@ -1536,6 +1529,14 @@ fn eac3_pre_noise_reports_the_last_mix_after_seek_or_cancelled_preroll() {
         let page = analysis.region_page(Some(0), Some(sample), 0, 32);
         let window = page.window.unwrap();
         let corrected = (152..896).contains(&sample);
+        assert_eq!(
+            window.kind,
+            if corrected {
+                analyzer_playback::AudioWindowKind::TimeScaling
+            } else {
+                analyzer_playback::AudioWindowKind::OverlapAdd
+            }
+        );
         let evidence = page
             .indices
             .iter()

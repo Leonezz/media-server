@@ -31,6 +31,7 @@ fn unmodified(window: &Samples, range: Range<usize>) -> Samples {
         sources: part.sources.clone(),
     };
     AudioWindow {
+        kind: window.kind,
         channel: window.channel,
         first_sample: window.first_sample + range.start,
         current: term(&window.current),
@@ -100,6 +101,7 @@ pub(super) fn append(
             series: Vec::new(),
         });
         evidence.windows.push(AudioWindow {
+            kind: AudioWindowKind::TimeScaling,
             channel,
             first_sample,
             current: AudioTerm {

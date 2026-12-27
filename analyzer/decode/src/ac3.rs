@@ -13,8 +13,9 @@ use analyzer_inputs::{
 };
 use analyzer_playback::{
     AudioBackend, AudioChannels, AudioDecoder, AudioOrigin, AudioProbe, AudioProgram, AudioPurpose,
-    AudioRegion, AudioSeries, AudioSharing, AudioSynthesis, AudioTerm, AudioWindow, ChannelLayout,
-    DecodeError, DecodeResult, DecodedAudioChunk, FrameError, Speaker,
+    AudioRegion, AudioSeries, AudioSharing, AudioSynthesis, AudioTerm, AudioWindow,
+    AudioWindowKind, ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk, FrameError,
+    Speaker,
 };
 use codec_ac3::{
     Ac3Config, Channel,
@@ -595,6 +596,7 @@ fn append_blocks(
                 continue;
             };
             let window: AudioWindow<Box<[f32]>> = AudioWindow {
+                kind: AudioWindowKind::OverlapAdd,
                 channel: output,
                 first_sample: samples.start,
                 current: AudioTerm {
