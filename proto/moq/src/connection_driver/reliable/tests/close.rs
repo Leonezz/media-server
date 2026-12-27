@@ -163,6 +163,65 @@ fn both_drivers_preserve_the_capsule_reason_when_stream_resets_overtake_it() {
 }
 
 #[test]
+fn connect_reset_resolves_a_provisional_session_gone() {
+    let (mut now, mut client, mut server) = pair(ALPN_H3, 1024);
+    let control = StreamId::new(Side::Server, Dir::Uni, 1);
+    server
+        .driver()
+        .conn
+        .send_stream(control)
+        .reset(VarInt::from_u64(WT_SESSION_GONE).unwrap())
+        .unwrap();
+    for _ in 0..100 {
+        now += Duration::from_millis(1);
+        server.send(now, &mut client);
+        assert_eq!(client.drive(now).close_reason, None);
+        if client.driver().close_deadline().is_some() {
+            break;
+        }
+    }
+    let deadline = client
+        .driver()
+        .close_deadline()
+        .expect("missing WT_SESSION_GONE");
+    server
+        .driver()
+        .conn
+        .send_stream(connect())
+        .reset(VarInt::from_u64(H3_MESSAGE_ERROR).unwrap())
+        .unwrap();
+    for _ in 0..100 {
+        now += Duration::from_millis(1);
+        server.send(now, &mut client);
+        let poll = client.drive(now);
+        assert!(poll.failure.is_none() && poll.moqt_events.is_empty());
+        if let Some(reason) = poll.close_reason {
+            assert_eq!(reason, ConnectionClose::WebTransport(H3_MESSAGE_ERROR));
+            assert_eq!(client.driver().close_deadline(), Some(deadline));
+            return;
+        }
+    }
+    panic!("missing CONNECT reset");
+}
+
+#[test]
+fn connect_reset_preserves_a_committed_application_reason() {
+    for local in [true, false] {
+        let (now, mut client, _server) = pair(ALPN_H3, 1024);
+        let driver = client.driver();
+        let expected = if local {
+            driver.close(now, 0x203, "local");
+            ConnectionClose::Local(0x203)
+        } else {
+            driver.peer_wt_close(now, connect(), 0x203, "remote");
+            ConnectionClose::PeerApplication(0x203)
+        };
+        assert!(driver.wt_reset(now, connect(), VarInt::from_u64(H3_MESSAGE_ERROR).unwrap()));
+        assert_eq!(driver.reported_close(), Some(expected));
+    }
+}
+
+#[test]
 fn close_deadline_is_absolute_and_native_quic_closes_immediately() {
     for alpn in [ALPN_H3, ALPN_MOQT] {
         let (now, mut sender, _peer) = pair(alpn, 7);

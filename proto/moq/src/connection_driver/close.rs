@@ -213,8 +213,13 @@ impl QuicMoqConnectionDriver {
     pub(super) fn wt_reset(&mut self, now: Instant, id: StreamId, code: VarInt) -> bool {
         if self.active_connect() == Some(id) || self.closing_connect(id) {
             let raw = code.into_inner();
-            if self.closing.is_none() {
-                self.start_close(now, id, ConnectionClose::WebTransport(raw), Peer::Finished);
+            let cause = ConnectionClose::WebTransport(raw);
+            match self.closing.as_ref().map(|close| close.peer) {
+                None => self.start_close(now, id, cause, Peer::Finished),
+                // RESET ends CONNECT without a capsule. Only the provisional
+                // indication from another stream can still be superseded.
+                Some(Peer::AwaitReason) => self.close_reason = Some(cause),
+                Some(Peer::AwaitFin | Peer::Finished) => {}
             }
             self.reset_connect(id, raw);
             return true;
