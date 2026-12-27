@@ -530,7 +530,9 @@ pub(crate) fn ingest_observed(
                         };
                         vvc.index(&mut draft, tid, origin, &read)
                     } else {
-                        vvc.index_configuration(&mut draft, tid, &df.frame, packet_ids, identity)
+                        vvc.index_configuration(
+                            &mut draft, tid, &df.frame, packet_ids, identity, &read,
+                        )
                     };
                     if let Err(error) = result {
                         fatal = Some(error);

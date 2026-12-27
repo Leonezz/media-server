@@ -37,7 +37,7 @@ const OFFSETS: [usize; 13] = [
 const TID: [u8; 12] = [0, 3, 4, 5, 5, 4, 5, 5, 3, 4, 5, 5];
 const POC: [u64; 12] = [7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10];
 
-fn picture(i: usize) -> Vec<u8> {
+pub(super) fn picture(i: usize) -> Vec<u8> {
     // Independent wire vectors for IRAP/I at TID 0 and B at TIDs 3, 4, 5.
     let aud = match TID[i] {
         0 => [0, 0, 0, 1, 0, 0xa1, 0x88],
@@ -58,16 +58,19 @@ fn dts(i: usize) -> u64 {
 }
 
 fn timed_pes(i: usize, preroll: u64) -> Vec<u8> {
-    let body = picture(i);
+    video_pes(&picture(i), pts(i) - preroll, dts(i) - preroll)
+}
+
+pub(super) fn video_pes(body: &[u8], pts: u64, dts: u64) -> Vec<u8> {
     let header = PesHeader::with_timestamps(
         stream_id::VIDEO_MIN,
         body.len(),
-        Some(Timestamp33::new_masked(pts(i) - preroll)),
-        Some(Timestamp33::new_masked(dts(i) - preroll)),
+        Some(Timestamp33::new_masked(pts)),
+        Some(Timestamp33::new_masked(dts)),
         false,
     )
     .unwrap();
-    [header.encode_to_vec().unwrap(), body].concat()
+    [&header.encode_to_bytes().unwrap()[..], body].concat()
 }
 
 /// Deliberately put the subset first in the PMT. Interleave an earlier base

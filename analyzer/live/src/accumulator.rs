@@ -800,6 +800,7 @@ impl LiveSessionAccumulator {
                     discontinuity_sequence,
                     after_discontinuity,
                 },
+                &|r| source.slice_bytes(r),
             ),
             _ => analyzer_inputs::ingest::mpegts::index_delivered_ts_frame(
                 &mut self.draft,

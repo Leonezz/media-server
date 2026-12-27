@@ -40,11 +40,33 @@ pub struct VvcIdentity {
 }
 
 impl VvcIdentity {
-    fn matches_track(self, draft: &IngestDraft, track: TrackId) -> bool {
-        draft
-            .tracks
-            .get(track.0 as usize)
-            .is_some_and(|t| t.codec == codecs::VVC && t.source_track_id == Some(self.pid.into()))
+    /// A declaration refers to its announcing AU's packets. A later AU
+    /// can use the same configuration from a different temporal PID.
+    fn check_source(
+        self,
+        draft: &IngestDraft,
+        track: TrackId,
+        packets: &[PacketId],
+        read: &impl Fn(Range<usize>) -> AnalyzerResult<Bytes>,
+    ) -> AnalyzerResult<()> {
+        if packets.is_empty()
+            || draft.tracks.get(track.0 as usize).is_none_or(|t| {
+                t.codec != codecs::VVC || t.source_track_id != Some(self.pid.into())
+            })
+        {
+            return Err(invalid_source());
+        }
+        // Check each linked packet once, including pure continuations.
+        // Header and NAL slices can share a packet or use it repeatedly.
+        for &id in packets {
+            let start = PacketMap::ts_start(draft, id)?;
+            let packet = TsPacket::decode_exact(read(start..start + TS_PACKET_LEN)?)
+                .map_err(|_| invalid_source())?;
+            if packet.pid.get() != self.physical_pid {
+                return Err(invalid_source());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -130,7 +152,6 @@ pub struct VvcIndex {
 struct PacketMap<'a> {
     seqs: &'a [u64],
     ids: &'a [PacketId],
-    physical_pid: u16,
 }
 
 impl PacketMap<'_> {
@@ -188,15 +209,9 @@ impl PacketMap<'_> {
         let mut pes = Vec::with_capacity(parts.len());
         let mut cursor = 0;
         for part in parts {
-            // Check each PES against its original TS header. A stale tap
-            // must not assign a valid high-TID picture to the base PID.
             let first = self.packet(part.header_slices.first().ok_or_else(invalid_source)?)?;
-            let start = Self::ts_start(draft, first)?;
-            let packet = TsPacket::decode_exact(read(start..start + TS_PACKET_LEN)?)
-                .map_err(|_| invalid_source())?;
             let ranges = self.ranges(draft, &part.header_slices)?;
-            if packet.pid.get() != self.physical_pid
-                || part.au_range.start != cursor
+            if part.au_range.start != cursor
                 || part.au_range.is_empty()
                 || part.au_range.len() != part.pes_range.len()
                 || part
@@ -289,6 +304,7 @@ impl VvcIndex {
         media: &StreamMediaFrame,
         packets: Vec<PacketId>,
         identity: VvcIdentity,
+        read: &impl Fn(Range<usize>) -> AnalyzerResult<Bytes>,
     ) -> AnalyzerResult<FrameKind> {
         let StreamMediaFrame::VideoConfig {
             config,
@@ -298,10 +314,10 @@ impl VvcIndex {
         else {
             return Err(invalid_source());
         };
-        if !matches!(config.as_ref(), VideoConfig::Vvc(_)) || !identity.matches_track(draft, track)
-        {
+        if !matches!(config.as_ref(), VideoConfig::Vvc(_)) {
             return Err(invalid_source());
         }
+        identity.check_source(draft, track, &packets, read)?;
         register_track(draft, track);
         let frame_id = FrameId(draft.frames.len() as u32);
         let epoch = self.epoch_for(
@@ -361,10 +377,10 @@ impl VvcIndex {
         if frame_info.codec_id != VideoCodecCommon::VVC
             || packet_seqs.len() != packets.len()
             || !packet_seqs.windows(2).all(|s| s[0] < s[1])
-            || !identity.matches_track(draft, track)
         {
             return Err(invalid_source());
         }
+        identity.check_source(draft, track, &packets, read)?;
         let VvcIdentity {
             pid,
             physical_pid,
@@ -375,7 +391,6 @@ impl VvcIndex {
         let map = PacketMap {
             seqs: packet_seqs,
             ids: &packets,
-            physical_pid,
         };
         let frame_id = FrameId(draft.frames.len() as u32);
         let payload = map.ranges(draft, framed_slices)?;
