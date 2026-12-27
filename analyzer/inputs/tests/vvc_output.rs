@@ -676,6 +676,57 @@ fn bidirectional_resampling_keeps_active_slots_and_their_replay_path() {
 }
 
 #[test]
+fn weighted_rpr_keeps_each_window_and_blocks_preview_only_at_unsupported_tiles() {
+    for (bytes, kind, supported) in [
+        (rpr::WEIGHTED_P, SliceKind::P, 3),
+        (rpr::WEIGHTED_B, SliceKind::B, 3),
+        (rpr::WEIGHTED_TILES, SliceKind::P, 1),
+    ] {
+        let s = raw(bytes.to_vec());
+        let index = assemblies(&s).unwrap();
+        let frames = index.frames();
+        assert_eq!(frames.len(), 3);
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.reconstruction_supported, i < supported);
+            assert_eq!(
+                record_preview_compatible(&s, s.frame(frame.record).unwrap()),
+                i < supported
+            );
+            assert_eq!(
+                s.reference_lists(frame.record)
+                    .unwrap()
+                    .replay_start(&s, frame.record),
+                (i < supported).then_some(frames[0].record)
+            );
+            if i == 0 {
+                continue;
+            }
+            let refs = s.picture_references(frame.record).unwrap();
+            assert_eq!(refs.slices.len(), 1);
+            let slice = &refs.slices[0];
+            assert_eq!(slice.slice_type, kind);
+            let scaled = index.vvc_resampled_references(slice.sub_unit_id);
+            // 96x96 -> 94x90 -> 88x94 scaling windows in coded luma samples.
+            let ratios = if i == 1 {
+                &[[16_733, 17_476]][..]
+            } else {
+                &[[17_501, 15_687], [17_873, 16_733]][..]
+            };
+            let active = scaled.iter().filter(|r| r.active);
+            assert_eq!(
+                active.clone().count(),
+                ratios.len() * if kind == SliceKind::B { 2 } else { 1 }
+            );
+            for entry in active {
+                assert_eq!([entry.scale.x, entry.scale.y], ratios[entry.index]);
+                assert_eq!(entry.frame, Some(frames[i - 1 - entry.index].record));
+                assert_eq!(entry.frame, slice.lists[entry.list][entry.index]);
+            }
+        }
+    }
+}
+
+#[test]
 fn unsupported_alf_keeps_the_true_reference_and_no_preview_after_recovery() {
     let s = raw(rpr::alf());
     let index = assemblies(&s).unwrap();

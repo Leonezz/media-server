@@ -2,10 +2,12 @@
 //! coordinates and phase of each tap relative to the subblock origin.
 //! Rounding the scaled origin per sample would lose the specified step.
 use super::filters::*;
-use super::{DecodeError, Result};
+use super::{DecodeError, Result, backend};
 use crate::{access::VvcReferenceScale, decode::Rect};
 use oxideav_h266::{
-    inter::{BCW_W_LUT, MotionVector, blend_bi_hp_into},
+    inter::{
+        BCW_W_LUT, ExplicitWpTables, MotionVector, blend_bi_hp_into, explicit_weighted_sample_pred,
+    },
     reconstruct::{PictureBuffer, PicturePlane},
 };
 
@@ -14,17 +16,19 @@ const FILTER_1_5: u32 = 20_480;
 const FILTER_2: u32 = 28_672;
 
 pub(super) struct Reference<'a> {
+    pub index: i32,
     pub source: &'a PictureBuffer,
     pub prediction: Prediction,
 }
 
-// §8.5.6.6.2. The two references can have different windows, step sizes
+// §8.5.6.6. The two references can have different windows, step sizes
 // and interpolation phases. Preserve signed precision until their blend.
 pub(super) fn write(
     lists: &[Option<Reference<'_>>; 2],
     bcw: u8,
     rect: Rect,
     component: u32,
+    weights: Option<&ExplicitWpTables>,
     dst: &mut PicturePlane,
 ) -> Result<()> {
     let chroma = component != 0;
@@ -40,30 +44,67 @@ pub(super) fn write(
         }
         Ok(input.prediction.plane(src, rect, chroma))
     };
-    let mut active = lists.iter().flatten();
-    let first = active.next().ok_or(DecodeError::InconsistentPicture)?;
+    let first = lists
+        .iter()
+        .flatten()
+        .next()
+        .ok_or(DecodeError::InconsistentPicture)?;
     let [sx, sy] = if chroma {
         first.prediction.subsampling
     } else {
         [1; 2]
     };
     let (x, y, w, h) = (rect.x / sx, rect.y / sy, rect.width / sx, rect.height / sy);
-    let a = predict(first)?;
-    if let Some(second) = active.next() {
+    let l0 = lists[0].as_ref().map(predict).transpose()?;
+    let l1 = lists[1].as_ref().map(predict).transpose()?;
+    // §8.5.6.6.1 selects explicit weighting only when bcwIdx == 0.
+    // Scaling already excluded DMVR. Retain the list identity even when
+    // only L1 was selected, including for chroma offsets and denominators.
+    let samples = if bcw == 0
+        && let Some(table) = weights
+    {
+        let params = |list: usize| {
+            let index = lists[list].as_ref().map_or(-1, |reference| reference.index);
+            table.params(list, index, component, dst.bit_depth)
+        };
+        let denom = if chroma {
+            table.chroma_log2_denom
+        } else {
+            table.luma_log2_denom
+        };
+        explicit_weighted_sample_pred(
+            w as usize,
+            h as usize,
+            l0.as_deref(),
+            l1.as_deref(),
+            l0.is_some(),
+            l1.is_some(),
+            denom,
+            params(0),
+            params(1),
+            dst.bit_depth,
+        )
+        .map_err(backend)?
+    } else if let (Some(a), Some(b)) = (&l0, &l1) {
         if usize::from(bcw) >= BCW_W_LUT.len() {
             return Err(DecodeError::InconsistentPicture);
         }
-        let b = predict(second)?;
-        blend_bi_hp_into(dst, x, y, w, h, &a, &b, bcw, dst.bit_depth);
+        blend_bi_hp_into(dst, x, y, w, h, a, b, bcw, dst.bit_depth);
+        return Ok(());
     } else {
         // (978)–(979) have the same rounding for either list.
         let shift = 14u32.saturating_sub(dst.bit_depth).max(2);
         let max = (1 << dst.bit_depth) - 1;
-        for (i, row) in a.chunks_exact(w as usize).enumerate() {
-            let start = (y as usize + i) * dst.stride + x as usize;
-            for (sample, &p) in dst.samples[start..].iter_mut().zip(row) {
-                *sample = ((p + (1 << (shift - 1))) >> shift).clamp(0, max) as u16;
-            }
+        let mut uni = l0.or(l1).ok_or(DecodeError::InconsistentPicture)?;
+        for p in &mut uni {
+            *p = ((*p + (1 << (shift - 1))) >> shift).clamp(0, max);
+        }
+        uni
+    };
+    for (i, row) in samples.chunks_exact(w as usize).enumerate() {
+        let start = (y as usize + i) * dst.stride + x as usize;
+        for (sample, &p) in dst.samples[start..].iter_mut().zip(row) {
+            *sample = p as u16;
         }
     }
     Ok(())
@@ -219,6 +260,7 @@ fn filter<const N: usize>(src: &PicturePlane, cols: Vec<Taps<N>>, rows: Vec<Taps
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxideav_h266::inter::WpRefEntry;
 
     fn prediction(x: u32, y: u32) -> Prediction {
         Prediction {
@@ -283,23 +325,82 @@ mod tests {
         assert_eq!(first.plane(&a.luma, rect, false)[0], -11 * 255);
         let refs = [
             Some(Reference {
+                index: 0,
                 source: &a,
                 prediction: first,
             }),
             Some(Reference {
+                index: 0,
                 source: &b,
                 prediction: prediction(16_384, 16_384),
             }),
         ];
         let mut dst = PicturePlane::filled(12, 4, 0);
-        write(&refs, 0, rect, 0, &mut dst).unwrap();
+        write(&refs, 0, rect, 0, None, &mut dst).unwrap();
         assert_eq!(dst.samples[3], 42);
-        write(&refs, 3, rect, 0, &mut dst).unwrap();
+        write(&refs, 3, rect, 0, None, &mut dst).unwrap();
+        assert_eq!(dst.samples[3], 171);
+        let weights = ExplicitWpTables {
+            l1: vec![WpRefEntry {
+                luma_flag: true,
+                luma_weight: -1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // A nonzero BCW index takes priority over explicit weighting.
+        write(&refs, 3, rect, 0, Some(&weights), &mut dst).unwrap();
         assert_eq!(dst.samples[3], 171);
         let before = dst.samples.clone();
-        assert!(write(&refs, BCW_W_LUT.len() as u8, rect, 0, &mut dst).is_err());
-        assert!(write(&[None, None], 0, rect, 0, &mut dst).is_err());
+        assert!(write(&refs, BCW_W_LUT.len() as u8, rect, 0, None, &mut dst).is_err());
+        assert!(write(&[None, None], 0, rect, 0, None, &mut dst).is_err());
         assert_eq!(dst.samples, before);
+    }
+
+    #[test]
+    fn list_one_uses_its_own_weight_index_and_component_offsets() {
+        let source = PictureBuffer::yuv420_filled_bd(8, 8, 128, 10);
+        let mut lists = [
+            None,
+            Some(Reference {
+                index: 1,
+                source: &source,
+                prediction: prediction(16_384, 16_384),
+            }),
+        ];
+        let table = ExplicitWpTables {
+            luma_log2_denom: 2,
+            chroma_log2_denom: 1,
+            l0: vec![],
+            l1: vec![
+                WpRefEntry::default(),
+                WpRefEntry {
+                    luma_flag: true,
+                    chroma_flag: true,
+                    luma_weight: 3,
+                    luma_offset: -7,
+                    chroma_weight: [1, 3],
+                    chroma_offset: [17, -23],
+                },
+            ],
+        };
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        // 128*3/4 - 7*4, 512*1/2 + 17*4 and 512*3/2 - 23*4.
+        for (component, extent, expected) in [(0, 8, 68), (1, 4, 324), (2, 4, 676)] {
+            let mut dst = PicturePlane::filled_bd(extent, extent, 0, 10);
+            write(&lists, 0, rect, component, Some(&table), &mut dst).unwrap();
+            assert!(dst.samples.iter().all(|&p| p == expected));
+        }
+        // A PH table can signal fewer weights than active references.
+        lists[1].as_mut().unwrap().index = 2;
+        let mut dst = PicturePlane::filled_bd(8, 8, 0, 10);
+        write(&lists, 0, rect, 0, Some(&table), &mut dst).unwrap();
+        assert!(dst.samples.iter().all(|&p| p == 128));
     }
 
     #[test]

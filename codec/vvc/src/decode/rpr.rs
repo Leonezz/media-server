@@ -9,7 +9,7 @@ use crate::{
 use oxideav_h266::{
     aps::AdaptationParameterSet,
     ctu::CtuWalker,
-    inter::{MotionVector, MvField},
+    inter::{ExplicitWpTables, MotionVector, MvField},
     leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
     lmcs::LmcsDerived,
     picture_header::PictureHeader,
@@ -33,6 +33,7 @@ struct Mapping {
 pub(super) struct Sampler<'a> {
     pictures: &'a [Stored],
     unavailable: Option<&'a PictureBuffer>,
+    weights: Option<&'a ExplicitWpTables>,
     current: [i64; 2],
     chroma: VvcChromaFormat,
     collocated: [bool; 2],
@@ -50,6 +51,7 @@ impl<'a> Sampler<'a> {
         walker: &CtuWalker<'_, '_>,
         pictures: &'a [Stored],
         unavailable: Option<&'a PictureBuffer>,
+        weights: Option<&'a ExplicitWpTables>,
         ph: &PictureHeader,
         aps: &[AdaptationParameterSet],
     ) -> Result<Self> {
@@ -63,7 +65,7 @@ impl<'a> Sampler<'a> {
                 && (sh.sh_sao_luma_used_flag
                     || sh.sh_sao_chroma_used_flag
                     || walker.sps().sps_entropy_coding_sync_enabled_flag))
-            || !walker.pps().pps_no_pic_partition_flag
+            || config.picture().tile_count() != 1
         {
             return Err(DecodeError::InconsistentPicture);
         }
@@ -95,6 +97,7 @@ impl<'a> Sampler<'a> {
         Ok(Self {
             pictures,
             unavailable,
+            weights,
             current: config.reference_geometry().scaling_origin(),
             chroma: seq.prefix.sps_chroma_format_idc,
             collocated: [
@@ -156,9 +159,8 @@ impl<'a> Sampler<'a> {
     ) -> Result<[Option<Reference<'a>>; 2]> {
         let (sw, sh) = self.chroma.units();
         let resolve = |list: usize, index: i32, motion: MotionVector| -> Result<Reference<'a>> {
-            let index = usize::try_from(index).map_err(|_| DecodeError::MissingReference)?;
             let entry = refs.lists[list]
-                .get(index)
+                .get(usize::try_from(index).map_err(|_| DecodeError::MissingReference)?)
                 .filter(|r| r.active)
                 .ok_or(DecodeError::MissingReference)?;
             let scale = entry.scale.ok_or(DecodeError::MissingReference)?;
@@ -178,6 +180,7 @@ impl<'a> Sampler<'a> {
                 _ => return Err(DecodeError::MissingReference),
             };
             Ok(Reference {
+                index,
                 source,
                 prediction: Prediction {
                     current: self.current,
@@ -282,7 +285,7 @@ impl<'a> Sampler<'a> {
                 1 => &mut frame.cb,
                 _ => &mut frame.cr,
             };
-            predict::write(&lists, mv.bcw_idx, rect, c, dst)?;
+            predict::write(&lists, mv.bcw_idx, rect, c, self.weights, dst)?;
             let res = residual.plane(c, w, h)?;
             let max = (1i64 << dst.bit_depth) - 1;
             for i in 0..h {

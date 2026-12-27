@@ -144,6 +144,11 @@ impl Recovery {
             return Err(DecodeError::InconsistentPicture);
         }
         let scan = Arc::new(TileScan::derive(&sps, &pps).map_err(backend)?);
+        if scan.num_tile_columns.checked_mul(scan.num_tile_rows)
+            != Some(config.picture().tile_count())
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
         let (ph, slices) = headers(au, &sps, &pps, &scan)?;
         let aps = config
             .aps()
@@ -233,8 +238,10 @@ impl Recovery {
             }
             let [l0, l1] = &batch.references[i].lists;
             let col = au.slices()[i].collocated_reference(au.picture_header());
+            let weights = prediction_weights(&pps, &ph, sh)?;
             for walker in std::iter::once(&mut walker).chain(rows.as_mut().map(|r| &mut r.syntax)) {
                 configure_slice(walker, &pps, &ph, sh, &filters)?;
+                walker.set_explicit_wp(weights.clone());
                 walker.set_ref_pic_list_l0(self.list(l0, &surface, &adjusted)?);
                 walker.set_ref_pic_list_l1(self.list(l1, &surface, &adjusted)?);
                 walker.set_temporal_mvp(
@@ -250,6 +257,7 @@ impl Recovery {
                     &walker,
                     &self.pictures,
                     self.unavailable.as_deref(),
+                    weights.as_ref(),
                     &ph,
                     &aps,
                 )?)
@@ -567,6 +575,29 @@ fn configure_picture(
     Ok(())
 }
 
+fn prediction_weights(
+    pps: &PicParameterSet,
+    ph: &PictureHeader,
+    sh: &StatefulSliceHeader,
+) -> Result<Option<ExplicitWpTables>> {
+    let weighted = match sh.sh_slice_type {
+        SliceType::I => false,
+        SliceType::P => pps.pps_weighted_pred_flag,
+        SliceType::B => pps.pps_weighted_bipred_flag,
+    };
+    if !weighted {
+        return Ok(None);
+    }
+    let table = if pps.pps_wp_info_in_ph_flag {
+        &ph.pred_weight_table
+    } else {
+        sh.sh_pred_weight_table
+            .as_ref()
+            .ok_or(DecodeError::InconsistentPicture)?
+    };
+    Ok(Some(ExplicitWpTables::from_pred_weight_table(table)))
+}
+
 fn configure_slice(
     walker: &mut CtuWalker<'_, '_>,
     pps: &PicParameterSet,
@@ -589,23 +620,6 @@ fn configure_slice(
             ph.ph_cu_chroma_qp_offset_subdiv_inter_slice
         });
     }
-    let weighted = match sh.sh_slice_type {
-        SliceType::I => false,
-        SliceType::P => pps.pps_weighted_pred_flag,
-        SliceType::B => pps.pps_weighted_bipred_flag,
-    };
-    walker.set_explicit_wp(if weighted {
-        let table = if pps.pps_wp_info_in_ph_flag {
-            &ph.pred_weight_table
-        } else {
-            sh.sh_pred_weight_table
-                .as_ref()
-                .ok_or(DecodeError::InconsistentPicture)?
-        };
-        Some(ExplicitWpTables::from_pred_weight_table(table))
-    } else {
-        None
-    });
     if sh.sh_alf_enabled_flag {
         walker.set_alf_decode(AlfSyntaxConfig {
             alf_enabled: true,

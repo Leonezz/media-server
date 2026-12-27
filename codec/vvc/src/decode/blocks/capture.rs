@@ -27,7 +27,7 @@ fn check_traversal<T>(walker: &CtuWalker<'_, '_>, au: &VvcAccessUnit<T>) -> Resu
     walker_sequence(config).map_err(BlockMapError::Unsupported)?;
     let layout = walker.layout();
     let sh = walker.slice_header();
-    if au.slices().len() != 1 || !walker.pps().pps_no_pic_partition_flag {
+    if au.slices().len() != 1 || config.picture().tile_count() != 1 {
         return Err(BlockMapError::Unsupported("tile or slice partitions"));
     }
     if sh.sh_alf_enabled_flag {

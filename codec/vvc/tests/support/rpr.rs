@@ -22,6 +22,21 @@ pub const BI: &[u8] = include_bytes!("../vtm-rpr-b.vvc");
 // L0 deltas 2 1 10 18 select POC 0, L1 deltas 1 2 4 26 select POC 1.
 pub const LIST_ONE: &[u8] = include_bytes!("../vtm-rpr-l1.vvc");
 
+// VTM 24.0 low-delay P/B, 96x96 fading checkerboards and chroma ramps,
+// QP 31, RPR=1, WeightedPredP or WeightedPredB=1. Disable SAO, LMCS,
+// DMVR, BIO, BCW and the tools disabled for RESOLUTION_SWITCH. Insert
+// a PPS before each inter picture with scaling window offsets
+// (3, -2, 1, 2) and (1, 3, 2, -1), respectively. The three 10-bit
+// decoded-picture hashes match DecoderApp with UpscaledOutput=0.
+// The P stream signals weights in each SH.
+pub const WEIGHTED_P: &[u8] = include_bytes!("../vtm-rpr-wp-p.vvc");
+// B signals a single tile explicitly with EnablePicPartitioning=1
+// and weights in a separate PH (SliceLevelRpl=SliceLevelWeightedPrediction=0).
+pub const WEIGHTED_B: &[u8] = include_bytes!("../vtm-rpr-wp-b.vvc");
+// Same PH placement for P, CTUSize=MaxBTNonISlice=64,
+// TileColumnWidthArray=1, RectSlicePositions="0 3". Two tiles, one slice.
+pub const WEIGHTED_TILES: &[u8] = include_bytes!("../vtm-rpr-wp-tiles.vvc");
+
 // PPS scaling offsets [1,-1,0,0] verified with FFmpeg trace_headers.
 // The resulting Q14 scale is unity, but the left edge moves by two samples.
 pub const SHIFTED: &[u8] = &[

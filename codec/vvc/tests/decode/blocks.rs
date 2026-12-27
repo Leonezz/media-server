@@ -351,6 +351,91 @@ fn b_slices_select_the_resampled_picture_from_either_list() {
 }
 
 #[test]
+fn scaled_motion_uses_explicit_weights_in_the_slice_or_picture_header() {
+    for (bytes, in_ph, stats) in [
+        (
+            rpr::WEIGHTED_P,
+            false,
+            "ef0538f5bc2737a5665f90c677780654e2cc3e251bc6be84322a284226ca7455",
+        ),
+        (
+            rpr::WEIGHTED_B,
+            true,
+            "1ead04fec0c1dd4cfdc8a380d0eda6cac5400d448f04582fd127bad96befbc4d",
+        ),
+    ] {
+        let units = assemble(bytes);
+        assert_eq!(units.len(), 3);
+        let au = &units[2];
+        assert_eq!(au.slices().len(), 1);
+        assert_eq!(au.config().picture().grid.is_some(), in_ph);
+        let ph = au.picture_header().weights.as_deref();
+        let sh = au.slices()[0].controls.weights.as_deref();
+        assert_eq!((ph.is_some(), sh.is_some()), (in_ph, !in_ph));
+        let table = ph.or(sh).unwrap();
+        assert_eq!(table.luma_log2_weight_denom, 6);
+        assert_eq!(table.delta_luma_weight_l0, [Some(-11), Some(-24)]);
+        assert_eq!(table.luma_offset_l0, [Some(7), Some(27)]);
+        assert_eq!(table.delta_chroma_weight_l0[1], Some([-16; 2]));
+        if in_ph {
+            assert_eq!(table.delta_luma_weight_l1, table.delta_luma_weight_l0);
+            assert_eq!(table.luma_offset_l1, table.luma_offset_l0);
+        } else {
+            assert!(table.delta_luma_weight_l1.is_empty());
+        }
+        let pictures = alongside(bytes, BUDGET);
+        compare_stats(&pictures[1..], stats);
+        for (pic, digest) in pictures.iter().zip([
+            "786f2f04d7a27f79034cab428cb77445f034430612faf9494f89a688676fe601",
+            "947372beb85e6280831e03ab3615b30971c02448928e9913c56374613d489edf",
+            "a613f366b02ab56dc5ff4f3fa48a1029bd614bde561782343c901c05f5cd4ad8",
+        ]) {
+            assert_eq!(native_sha256(pic), digest);
+        }
+    }
+}
+
+#[test]
+fn a_rectangular_slice_can_still_need_multiple_tile_decoders() {
+    let mut plain = Decoder::default();
+    let mut observed = Decoder::with_block_maps(BUDGET);
+    let units = assemble(rpr::WEIGHTED_TILES);
+    assert_eq!(units.len(), 3);
+    for (i, au) in units.iter().enumerate() {
+        assert_eq!(au.slices().len(), 1);
+        assert_eq!(
+            au.slices()[0].controls.sh_entry_point_offset_minus1.len(),
+            1
+        );
+        let a = plain.decode(au);
+        let b = observed.decode(au);
+        if i == 0 {
+            let pic = b.unwrap().unwrap();
+            same_picture(&a.unwrap().unwrap(), &pic);
+            assert_eq!(
+                native_sha256(&pic),
+                "69233642a0e75b82b462e82532b16ba05dd1ac6cc28ab2bd1cfd65b6b80e74ca"
+            );
+            assert_eq!(
+                pic.block_map(),
+                Err(BlockMapError::Unsupported("tile or slice partitions"))
+            );
+        } else {
+            for err in [a.err(), b.err()] {
+                if i == 1 {
+                    assert!(matches!(
+                        err,
+                        Some(DecodeError::Unsupported("reference picture resampling"))
+                    ));
+                } else {
+                    assert!(matches!(err, Some(DecodeError::MissingReference)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn budget_loss_and_per_picture_opt_out_do_not_poison_later_pictures() {
     let units = assemble(CROPPED);
     let mut decoder = Decoder::with_block_maps(16 * 1024);

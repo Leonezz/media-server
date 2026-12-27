@@ -638,6 +638,11 @@ fn scaling_axis(
 }
 
 impl VvcPictureParameters {
+    /// A PPS with explicit partition syntax can still describe a single tile.
+    pub(crate) fn tile_count(&self) -> u32 {
+        self.grid.as_ref().map_or(1, |grid| grid.num_tiles)
+    }
+
     /// Number of consecutively addressed slices (rectangular mode) or tiles (raster mode).
     pub fn address_count(&self) -> u32 {
         match &self.grid {
