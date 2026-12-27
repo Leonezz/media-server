@@ -1,3 +1,4 @@
+mod ancillary;
 mod comments;
 mod frames;
 
