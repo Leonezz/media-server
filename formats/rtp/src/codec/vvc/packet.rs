@@ -1,9 +1,9 @@
 use std::fmt;
 
+use bytes::{Buf, Bytes};
 use codec_vvc::{VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcTemporalIdPlus1};
-use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, BitPos, ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue,
+    BitCursor, BitPos, ByteCursor, ByteReader, ByteWriter, LengthPrefix, StructSchema, SyntaxValue,
     WireDecodeWith, WireEncode, WireInspect, WireInspectWith, WireSchema,
 };
 
@@ -191,21 +191,28 @@ impl VvcRtpPacket {
         while c.remaining() != 0 {
             check_count(units.len() + 1)?;
             let unit = c.scope_indexed(Self::F.aggregation_unit, units.len() as u32, |c| {
-                let len = c.try_map_u16_be(Self::F.nalu_size, |size| {
-                    if usize::from(size) < VvcNaluHeader::LEN {
-                        return Err(RtpError::payload_field(
-                            "vvc.nalu_size",
-                            size,
-                            VvcNaluHeader::LEN,
-                            u16::MAX as usize,
-                        ));
-                    }
-                    Ok(usize::from(size))
-                })?;
-                let nested_start = c.current_byte_offset() as u32;
-                let unit = c.sub_bytes(VvcNalUnit::SCHEMA.root, len, VvcNalUnit::decode_wire)?;
-                check_payload_header(c, nested_start, unit.header())?;
-                Ok::<_, RtpError>(unit)
+                c.try_length_prefixed(
+                    Self::F.nalu_size,
+                    LengthPrefix::U16Be,
+                    VvcNalUnit::SCHEMA.root,
+                    |size| {
+                        if size < VvcNaluHeader::LEN {
+                            return Err(RtpError::payload_field(
+                                "vvc.nalu_size",
+                                size,
+                                VvcNaluHeader::LEN,
+                                u16::MAX as usize,
+                            ));
+                        }
+                        Ok(())
+                    },
+                    |sub| {
+                        let nested_start = sub.current_byte_offset() as u32;
+                        let unit = VvcNalUnit::decode_wire(sub)?;
+                        check_payload_header(sub, nested_start, unit.header())?;
+                        Ok(unit)
+                    },
+                )
             })?;
             units.push(unit);
         }

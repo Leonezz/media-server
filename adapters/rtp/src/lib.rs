@@ -397,7 +397,7 @@ fn frame_from_rtp(
             RtpBufferVideoItem::Vvc(vvc) => MediaFrame::Video {
                 frame_info: VideoFrameInfo::new(
                     VideoCodecCommon::VVC,
-                    if vvc.unit.is_random_access() {
+                    if vvc.unit.can_start_stream() {
                         FrameType::KeyFrame
                     } else {
                         FrameType::CodedFrames

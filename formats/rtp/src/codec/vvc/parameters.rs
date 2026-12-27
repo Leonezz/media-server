@@ -7,8 +7,8 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
+use bytes::{Buf, Bytes};
 use codec_vvc::{VvcGeneralConstraints, VvcNalUnit, VvcNaluType, VvcProfileTierLevel};
-use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
     BitRead, ByteCursor, ByteReader, DelimitedFields, FieldSpec, StructSchema, TextCursor,
     TextFieldError, TextInspect, WireCodecError, WireDecode, WireEncode, WireInspect, WireSchema,

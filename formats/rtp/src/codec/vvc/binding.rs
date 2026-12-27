@@ -3,9 +3,11 @@
 
 use std::{fmt, sync::Arc};
 
+use bytes::BytesMut;
 use codec_common::video::VideoConfig;
-use codec_vvc::{VvcAccessUnit, VvcAccessUnitAssembler, VvcConfig, VvcNalUnit, VvcNaluType};
-use tokio_util::bytes::BytesMut;
+use codec_vvc::{
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcConfig, VvcNalUnit, VvcNaluType, VvcSuffixHistory,
+};
 use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteWriter, WireEncode};
 
@@ -32,10 +34,6 @@ fn parameter_sets(config: &VvcConfig) -> impl Iterator<Item = &VvcNalUnit> {
         .chain(config.aps())
 }
 
-fn same_base_sets(a: &VvcConfig, b: &VvcConfig) -> bool {
-    a.vps() == b.vps() && a.sps() == b.sps() && a.pps() == b.pps()
-}
-
 fn signature(config: &VvcConfig) -> RtpResult<Vec<u8>> {
     let mut bytes = BytesMut::new();
     let mut w = ByteWriter::new(&mut bytes);
@@ -45,13 +43,19 @@ fn signature(config: &VvcConfig) -> RtpResult<Vec<u8>> {
     Ok(bytes.into())
 }
 
+#[derive(Debug)]
+struct SentSets {
+    config: VvcConfig,
+    suffixes: VvcSuffixHistory,
+}
+
 pub struct RtpVvcPacketizer {
     header: RtpHeader,
     mtu: usize,
     packets: FramePackets,
     negotiated: Option<VvcConfig>,
     pending: Option<VvcConfig>,
-    sent: Option<VvcConfig>,
+    sent: Option<SentSets>,
 }
 
 impl fmt::Debug for RtpVvcPacketizer {
@@ -95,17 +99,28 @@ impl RtpVvcPacketizer {
         let config = unit.config().clone();
         super::parameters::check_inband_profile(self.negotiated.as_ref(), &config)?;
         if let Some(expected) = &self.pending
-            && !same_base_sets(expected, &config)
+            && !expected.same_base_sets(&config)
         {
             return Err(RtpError::VvcConfiguration(
                 "frame does not use the announced parameter sets",
             ));
         }
-        let refresh = unit.is_random_access();
+        let refresh = unit.can_start_stream();
         let tid = unit.temporal_id();
+        let mut suffixes = self
+            .sent
+            .as_ref()
+            .map(|state| state.suffixes.clone())
+            .unwrap_or_default();
+        if !suffixes.advance(&unit) {
+            return Err(RtpError::VvcConfiguration(
+                "referenced suffix APS was not sent before this picture",
+            ));
+        }
         let after_picture = unit.config_after_picture()?;
         let mut units = unit.into_nals();
-        if refresh || self.sent.as_ref() != Some(&config) {
+        let previous = self.sent.as_ref().map(|sent| &sent.config);
+        if refresh || previous != Some(&config) {
             // Keep delimiters and operating point declarations at the front,
             // and replay a missing PPS after its SPS even in a partial prefix.
             let mut at = units
@@ -119,19 +134,7 @@ impl RtpVvcPacketizer {
                 .count();
             for set in parameter_sets(&config) {
                 let kind = set.header().nal_unit_type;
-                let already_sent = !refresh
-                    && self
-                        .sent
-                        .as_ref()
-                        .is_some_and(|previous| parameter_sets(previous).any(|sent| sent == set));
-                // A suffix repeated *after* this picture cannot satisfy its
-                // own dependency. Only a prior committed picture can do so.
                 if kind == VvcNaluType::SuffixApsNut {
-                    if !already_sent {
-                        return Err(RtpError::VvcConfiguration(
-                            "suffix APS cannot be sent before a picture",
-                        ));
-                    }
                     continue;
                 }
                 if let Some(index) = units.iter().position(|nal| nal == set) {
@@ -143,7 +146,9 @@ impl RtpVvcPacketizer {
                     }
                     continue;
                 }
-                if already_sent {
+                if !refresh
+                    && previous.is_some_and(|cfg| parameter_sets(cfg).any(|sent| sent == set))
+                {
                     continue;
                 }
                 if (matches!(kind, VvcNaluType::VpsNut | VvcNaluType::SpsNut) && tid != 0)
@@ -162,7 +167,10 @@ impl RtpVvcPacketizer {
         h.timestamp = self.packets.timestamp(&h, self.get_rtp_clockrate());
         let packets = VvcPacketizer::default().packetize(&h, self.mtu, &units)?;
         self.packets.commit(&mut self.header, packets);
-        self.sent = Some(after_picture);
+        self.sent = Some(SentSets {
+            config: after_picture,
+            suffixes,
+        });
         self.pending = None;
         Ok(())
     }
@@ -285,8 +293,8 @@ impl RtpVvcSequencer {
                 .as_ref()
                 .filter(|initial| {
                     self.snapshot.as_ref().is_none_or(|previous| {
-                    matches!(&previous.1, VideoConfig::Vvc(v) if same_base_sets(v, initial))
-                })
+                        matches!(&previous.1, VideoConfig::Vvc(v) if v.same_base_sets(initial))
+                    })
                 })
                 .cloned()
                 .map(VvcAccessUnitAssembler::with_config)
@@ -305,7 +313,7 @@ impl RtpVvcSequencer {
             .finish()?
             .ok_or(RtpError::VvcConfiguration("empty access unit"))?;
         if let Some(gap) = self.gap
-            && !unit.is_random_access()
+            && !unit.can_start_stream()
         {
             return Err(gap.into());
         }

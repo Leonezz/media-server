@@ -1,5 +1,5 @@
+use bytes::BytesMut;
 use codec_vvc::{VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcTemporalIdPlus1};
-use tokio_util::bytes::BytesMut;
 use wire_codec::{WireDecodeWith, WireEncode};
 
 use super::{

@@ -30,13 +30,20 @@ pub enum LengthPrefix {
 
 impl LengthPrefix {
     #[inline]
-    fn read(self, c: &mut (impl ByteCursor + ?Sized), field: FieldSpec) -> WireCodecResult<usize> {
-        Ok(match self {
+    fn read<E: From<WireCodecError> + fmt::Display>(
+        self,
+        c: &mut (impl ByteCursor + ?Sized),
+        field: FieldSpec,
+        validate: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let len = match self {
             Self::U8 => usize::from(c.u8(field)?),
             Self::U16Be => usize::from(c.u16_be(field)?),
             Self::U24Be => c.u24_be(field)? as usize,
             Self::U32Be => c.u32_be(field)? as usize,
-        })
+        };
+        validate(len).map_err(|error| c.field_error(field, error))?;
+        Ok(len)
     }
 }
 
@@ -360,7 +367,27 @@ pub trait ByteCursor {
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce(&mut Self::Sub) -> Result<T, E>,
     {
-        let len = prefix.read(self, field)?;
+        self.try_length_prefixed(field, prefix, scope, |_| Ok(()), f)
+    }
+
+    /// Like [Self::length_prefixed], with a syntax constraint on the declared
+    /// length. A rejected prefix is committed and marked invalid before any
+    /// payload bytes are requested. No child or length bound is created.
+    #[inline]
+    fn try_length_prefixed<Sc, T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        prefix: LengthPrefix,
+        scope: Sc,
+        validate: impl FnOnce(usize) -> Result<(), E>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut Self::Sub) -> Result<T, E>,
+    {
+        let len = prefix.read(self, field, validate)?;
         self.sub_bytes(scope, len, f)
     }
 
@@ -542,6 +569,72 @@ mod tests {
                         parse(&mut plain, prefix).map_err(|e| e.to_string()),
                         expected
                     );
+                    assert_eq!(plain.read_remaining_bytes(), tail);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn length_constraints_precede_payload_availability_and_preserve_the_invalid_field() {
+        use crate::{NodeStatus, SyntaxValue};
+
+        fn parse(c: &mut impl ByteCursor) -> WireCodecResult<u16> {
+            c.try_length_prefixed(
+                Packet::F.byte,
+                LengthPrefix::U16Be,
+                Packet::F.group,
+                |len| match len {
+                    2 => Ok(()),
+                    _ => Err(WireCodecError::InvalidData("expected two bytes")),
+                },
+                |child| child.u16_be(Packet::F.other),
+            )
+        }
+
+        for len in [0, 1, 2, 3] {
+            let bytes = Bytes::from(vec![0, len, 0xab, 0xcd, 0xff]);
+            for end in 0..=bytes.len() {
+                let data = bytes.slice(..end);
+                let mut c = InspectByteReader::new_root(Packet::SCHEMA.root, data.clone());
+                let result = parse(&mut c);
+                let (report, tail) = c.finish_prefix(result);
+                let tree = report.tree;
+                let field = tree.find_by_path("byte").unwrap();
+                let committed = if end < 2 {
+                    assert_eq!(field.status, NodeStatus::Truncated);
+                    assert!(tree.length_bounds.is_empty());
+                    0
+                } else if len != 2 {
+                    assert!(matches!(
+                        report.parsed,
+                        Err(WireCodecError::InvalidData("expected two bytes"))
+                    ));
+                    assert_eq!(field.value, SyntaxValue::UInt(u64::from(len)));
+                    assert_eq!(field.status, NodeStatus::Invalid);
+                    assert_eq!(tree.diagnostics.len(), 1);
+                    assert_eq!(tree.diagnostics[0].node_id, field.id);
+                    assert_eq!(tree.diagnostics[0].span, field.span);
+                    assert!(tree.length_bounds.is_empty());
+                    assert!(tree.find_by_path("group").is_none());
+                    2
+                } else {
+                    let bound = tree.length_bound(field.id).unwrap();
+                    assert_eq!(bound.payload, tree.find_by_path("group").unwrap().id);
+                    if end < 4 {
+                        assert_eq!(bound.progress, PayloadProgress::ShortBy((4 - end) as u32));
+                        2
+                    } else {
+                        assert_eq!(bound.progress, PayloadProgress::Consumed(2));
+                        assert!(matches!(report.parsed, Ok(0xabcd)));
+                        4
+                    }
+                };
+                assert_eq!(tail, data.slice(committed..));
+                let expected = report.parsed.map_err(|e| e.to_string());
+                for split in 0..=end {
+                    let mut plain = ByteReader::new(crate::tests::split_buffer(&data, split));
+                    assert_eq!(parse(&mut plain).map_err(|e| e.to_string()), expected);
                     assert_eq!(plain.read_remaining_bytes(), tail);
                 }
             }

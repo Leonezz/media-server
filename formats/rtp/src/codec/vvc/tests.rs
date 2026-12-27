@@ -12,11 +12,11 @@ use crate::{
     },
     payload_types::{RTP_ENCODING_H266, RtpVideoCodec},
 };
+use bytes::{Bytes, BytesMut};
 use codec_vvc::{VvcNalUnit, VvcNaluHeader, VvcNaluType};
-use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::{
-    BitHit, BitPos, ByteReader, ByteWriter, NodeStatus, SyntaxTree, SyntaxValue, TextInspect,
-    WireDecode, WireDecodeWith, WireEncode, WireInspectWith,
+    BitHit, BitPos, ByteReader, ByteWriter, NodeStatus, PayloadProgress, SyntaxTree, SyntaxValue,
+    TextInspect, WireDecode, WireDecodeWith, WireEncode, WireInspectWith,
 };
 
 const AUD: &[u8] = &[0, 0xa1, 0x98];
@@ -122,6 +122,12 @@ fn single_and_ap_use_one_donl_and_keep_physical_nal_positions() {
     assert_eq!(size.span.byte_range(), 9..11);
     assert_eq!(size.value, SyntaxValue::UInt(2));
     assert_eq!(tree.node_at_bit(BitPos::new(10, 0)), BitHit::Node(size.id));
+    let payload = tree.find_by_path("aggregation_unit[1].vvc_nalu").unwrap();
+    let bound = tree.length_bound(size.id).unwrap();
+    assert_eq!(tree.length_bounds.len(), 2);
+    assert_eq!(bound.payload, payload.id);
+    assert_eq!(tree.length_bound(payload.id), Some(bound));
+    assert_eq!(bound.progress, PayloadProgress::Consumed(2));
     let embedded = tree
         .find_by_path("aggregation_unit[0].vvc_nalu.nalu_header.nuh_layer_id")
         .unwrap();
@@ -131,6 +137,33 @@ fn single_and_ap_use_one_donl_and_keep_physical_nal_positions() {
     for end in 0..raw.len() {
         assert_invalid(&raw[..end], DONL);
     }
+}
+
+#[test]
+fn ap_length_rejects_short_headers_before_attempting_the_payload() {
+    for raw in [&[0, 0xe1, 0, 0][..], &[0, 0xe1, 0, 1], &[0, 0xe1, 0, 1, 0]] {
+        let tree = assert_invalid(raw, IN_ORDER);
+        let node = tree.find_by_path("aggregation_unit[0].nalu_size").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.byte_range(), 2..4);
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert_eq!(tree.diagnostics[0].node_id, node.id);
+        assert!(tree.length_bounds.is_empty());
+        assert!(tree.find_by_path("aggregation_unit[0].vvc_nalu").is_none());
+    }
+    let tree = assert_invalid(&[0, 0xe1, 0, 3, 0, 0xa1], IN_ORDER);
+    let payload = tree.find_by_path("aggregation_unit[0].vvc_nalu").unwrap();
+    assert_eq!(payload.status, NodeStatus::Truncated);
+    assert_eq!(payload.span.byte_range(), 4..6);
+    let bound = tree.length_bound(payload.id).unwrap();
+    assert_eq!(bound.progress, PayloadProgress::ShortBy(1));
+    let tree = assert_invalid(&[0, 0xe1, 0, 2, 0, 0xe1], IN_ORDER);
+    let kind = tree
+        .find_by_path("aggregation_unit[0].vvc_nalu.nalu_header.nal_unit_type")
+        .unwrap();
+    assert_eq!(kind.status, NodeStatus::Invalid);
+    assert_eq!(tree.diagnostics[0].node_id, kind.id);
+    assert_eq!(tree.length_bounds[0].progress, PayloadProgress::Consumed(2));
 }
 
 #[test]
@@ -732,6 +765,89 @@ fn sender_only_reuses_suffix_aps_after_committing_the_preceding_picture() {
         Err(RtpError::VvcConfiguration(_))
     ));
     assert!(tx.build().unwrap().is_empty());
+}
+
+#[test]
+fn refresh_skips_unused_suffix_history_without_claiming_it_was_sent() {
+    use codec_vvc::{
+        VvcAccessUnit,
+        access::{VvcSliceContext, VvcSliceHeader},
+    };
+
+    let key = vtm_pictures().remove(0);
+    let mut first = key.clone().into_nals();
+    let mut lmcs = first[3].payload().to_vec();
+    assert_eq!(lmcs[0], 0x20);
+    lmcs[0] = 0x21; // LMCS APS id 1. VTM's original PH uses id 0.
+    let suffix =
+        VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::SuffixApsNut), lmcs.into()).unwrap();
+    first.push(suffix.clone());
+    let first = VvcAccessUnit::try_new(None, first).unwrap();
+    let inherited = first.config_after_picture().unwrap();
+    let refresh = VvcAccessUnit::try_new(Some(inherited.clone()), key.clone().into_nals()).unwrap();
+    assert!(refresh.config().aps().contains(&suffix));
+    assert!(!refresh.references_aps(&suffix));
+
+    // Change the actual two-bit PH reference, not the inherited slot table.
+    let mut dependent = key.into_nals();
+    let slice = &mut dependent[5];
+    let report = VvcSliceHeader::inspect_bytes_with(
+        slice.payload().clone(),
+        VvcSliceContext {
+            config: &inherited,
+            kind: slice.header().nal_unit_type,
+            temporal_id: slice.header().temporal_id(),
+            picture_header: None,
+        },
+    );
+    report.parsed.unwrap();
+    let id = report
+        .tree
+        .find_by_path("ebsp.rbsp.picture_header_rbsp.ph_lmcs_aps_id")
+        .unwrap();
+    assert_eq!(id.value, SyntaxValue::UInt(0));
+    let low_bit = id.span.end.to_wire_bits() as usize - 1;
+    let mut bytes = slice.payload().to_vec();
+    bytes[low_bit / 8] |= 0x80 >> (low_bit % 8);
+    *slice = VvcNalUnit::try_new(slice.header(), bytes.into()).unwrap();
+    let dependent = VvcAccessUnit::try_new(Some(inherited), dependent).unwrap();
+    assert_eq!(dependent.picture_header().ph_lmcs_aps_id, Some(1));
+    assert!(dependent.references_aps(&suffix));
+
+    let item = |au: &VvcAccessUnit| {
+        vvc_item(RtpTrivialPacketizerVvcItem::AccessUnit(Box::new(
+            au.clone(),
+        )))
+    };
+    for joined_late in [false, true] {
+        let mut tx = RtpVvcPacketizer::new(96, 42, 96.try_into().unwrap());
+        let mut rx = RtpVvcSequencer::new_passthru(None);
+        let pictures = [if joined_late { &refresh } else { &first }, &refresh];
+        for (i, picture) in pictures.into_iter().enumerate() {
+            tx.set_frame_timestamp_ns(i as u64 * 33_333_333);
+            tx.packetize(item(picture)).unwrap();
+            for packet in tx.build().unwrap() {
+                rx.enqueue(packet).unwrap();
+            }
+            let received = dump_picture(&mut rx);
+            assert_eq!(received.unit.units(), picture.units());
+            assert!(received.unit.is_random_access());
+        }
+        tx.set_frame_timestamp_ns(66_666_666);
+        let seq = tx.rtp_header().sequence_number;
+        let result = tx.packetize(item(&dependent));
+        if joined_late {
+            assert!(matches!(result, Err(RtpError::VvcConfiguration(_))));
+            assert_eq!(tx.rtp_header().sequence_number, seq);
+            assert!(tx.build().unwrap().is_empty());
+        } else {
+            result.unwrap();
+            for packet in tx.build().unwrap() {
+                rx.enqueue(packet).unwrap();
+            }
+            assert_eq!(dump_picture(&mut rx).unit.as_ref(), &dependent);
+        }
+    }
 }
 
 #[test]
