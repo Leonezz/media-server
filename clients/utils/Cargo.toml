@@ -14,7 +14,7 @@ test-support = []
 default = ["hyper-client", "media-sink"]
 dtls = ["dep:dimpl", "dep:p256", "dep:rcgen"]
 media-sink = ["dep:media-core", "dep:tracing"]
-ws-client = ["dep:ws-formats"]
+ws-client = ["dep:ws-formats", "media-sink"]
 hyper-client = [
     "dep:http",
     "dep:http-body",
@@ -52,6 +52,8 @@ media-core = { workspace = true, optional = true }
 ws-formats = { workspace = true, optional = true }
 
 [dev-dependencies]
+p256.workspace = true
+rcgen.workspace = true
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

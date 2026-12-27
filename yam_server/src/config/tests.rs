@@ -71,6 +71,67 @@ fn rejected(result: AppResult<AppConfig>) -> AppError {
 }
 
 #[test]
+fn example_has_one_opt_in_gb28181_listener() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/config.example.ini");
+    let ini = std::fs::read_to_string(example).unwrap();
+    assert_eq!(ini.matches("[gb28181_server]").count(), 1);
+    let args = ["--config", example];
+    assert!(!load(&args, &[]).unwrap().gb28181_server.enable);
+    let cfg = load(
+        &args,
+        &[
+            ("YAM_GB28181_ENABLE", "true"),
+            ("YAM_GB28181_PASSWORD", "example-test-only"),
+        ],
+    )
+    .unwrap();
+    assert!(cfg.gb28181_server.enable);
+    let gb = cfg.gb28181_server.config;
+    assert_eq!(gb.sip_port, 5060);
+    assert_eq!(gb.server_id.to_string(), "34020000002000000001");
+    assert_eq!(gb.domain, "3402000000");
+    assert_eq!(gb.announced_media_ip, None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("custom.ini");
+    std::fs::write(
+        &path,
+        ini.replacen("domain = 3402000000", "domain = 3101000000", 1),
+    )
+    .unwrap();
+    let cfg = load(&["--config", path.to_str().unwrap()], &[]).unwrap();
+    assert_eq!(cfg.gb28181_server.config.domain, "3101000000");
+}
+
+#[test]
+fn gb28181_announced_media_ip_resolves_file_and_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gb28181.ini");
+    std::fs::write(
+        &config,
+        "[gb28181_server]\nenable=true\naddress=0.0.0.0\nannounced_media_ip=192.0.2.7\n",
+    )
+    .unwrap();
+    let args = ["--config", config.to_str().unwrap()];
+    let cfg = load(&args, &[]).unwrap();
+    let gb = &cfg.gb28181_server.config;
+    assert!(gb.address.is_unspecified());
+    assert_eq!(gb.announced_media_ip, Some("192.0.2.7".parse().unwrap()));
+    let cfg = load(&args, &[("YAM_GB28181_ANNOUNCED_MEDIA_IP", "192.0.2.8")]).unwrap();
+    assert_eq!(
+        cfg.gb28181_server.config.announced_media_ip,
+        Some("192.0.2.8".parse().unwrap())
+    );
+    let error = rejected(load(
+        &args,
+        &[("YAM_GB28181_ANNOUNCED_MEDIA_IP", "invalid")],
+    ));
+    assert!(
+        matches!(error, AppError::InvalidConfig {field, origin: "environment", ..} if field == "gb28181_server.announced_media_ip")
+    );
+}
+
+#[test]
 fn chunk_size_errors_keep_the_rtmp_cause_and_configuration_source() {
     for value in [1, 0xff_ffff, 0x100_0000, 0x7fff_ffff] {
         let cfg = load(&[], &[("YAM_RTMP_CHUNK_SIZE", &value.to_string())]).unwrap();

@@ -349,6 +349,7 @@ impl RawAppConfig {
         field("rtsp_server.multicast.loopback", None)?;
         field("gb28181_server.enable", None)?;
         field("gb28181_server.address", None)?;
+        field("gb28181_server.announced_media_ip", None)?;
         field("gb28181_server.port", None)?;
         field("gb28181_server.server_id", None)?;
         field("gb28181_server.domain", None)?;
