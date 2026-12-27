@@ -837,7 +837,16 @@ npm --prefix studio run test:browser -- --moq-handshake=firefox
 npm --prefix studio run test:browser -- --moq-handshake=webkit
 ```
 
-Chromium 检查可加环境变量 `STUDIO_CHROME_CHANNEL=chrome` 使用已安装的 Chrome。握手成功后，另行运行 `npm --prefix studio run build:pages` 和 `npm --prefix studio run test:browser -- --moq`，用 Chromium 验证来源校验、双页面推拉、音视频解码和会话回收。
+Chromium 检查可加环境变量 `STUDIO_CHROME_CHANNEL=chrome` 使用已安装的 Chrome。以下命令会分别启动两个页面，验证来源与应用协议拒绝、错误证书指纹、成功重连、实际音视频解码和会话回收。Chromium 走本机托管的 HTTPS Pages 测试页面，Firefox 和 WebKit 走回环地址。Chromium 和 WebKit 验证 H.264，Firefox 验证 VP8，音频均为 Opus。CI 的 `--pages` 检查包含 Chrome 推拉，协商失败即报错。
+
+```sh
+npm --prefix studio run build:pages
+npm --prefix studio run test:browser -- --moq
+npm --prefix studio run test:browser -- --moq=firefox
+npm --prefix studio run test:browser -- --moq=webkit
+```
+
+Studio 推流会对默认 H.264 编码器试编码一帧合成画面。编码失败时，界面默认选择首个可用的视频编码，已经手选的编码不会自动更换。部分浏览器没有可在主线程读取音频的 `MediaStreamTrackProcessor`，此时从同源静态资源加载 AudioWorklet，以 48 kHz 双声道采集音频。采集缓冲最多容纳 1 秒音频（384 kB），编码队列最多容纳 50 块。超限时停止推流并报告积压。
 
 ### 常用推拉流命令示例
 

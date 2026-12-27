@@ -7,7 +7,7 @@ import { publishFromBrowser, useBrowserPublishStore } from '../src/components/dr
 import { AccessError } from '../src/core/api-client.ts';
 import { HttpError } from '../src/core/request-error.ts';
 import { startMoqPlay } from '../src/core/media/moq-play-client.ts';
-import { startMoqPublish } from '../src/core/media/moq-publish-client.ts';
+import { probeSupportedMoqCodecs, startMoqPublish } from '../src/core/media/moq-publish-client.ts';
 import { MediaFailure } from '../src/core/media/media-error.ts';
 import messages from '../src/core/media/media-error.zh-CN.json' with { type: 'json' };
 import {
@@ -1440,6 +1440,77 @@ test('reject an oversized encoder output before copying it, and ignore any later
   assert.equal(MediaFailure.text(calls.errors[0]), messages.moqBacklog);
   assert.equal(calls.closes, 1);
   await handle.stop();
+});
+
+test('the MoQ default video probe requires an actual AVC key frame and releases its encoder', async t => {
+  const originals = { VideoEncoder: globalThis.VideoEncoder, VideoFrame: globalThis.VideoFrame };
+  t.after(() => {
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  });
+  let closed = 0;
+  let frames = 0;
+  let mode;
+  let pending = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  globalThis.VideoFrame = class {
+    constructor(bytes, config) {
+      assert.equal(config.codedWidth, 640);
+      assert.equal(config.codedHeight, 360);
+      assert.equal(bytes.length, 640 * 360 * 3 / 2);
+    }
+    close() { frames++; }
+  };
+  globalThis.VideoEncoder = class {
+    static async isConfigSupported(config) { return { supported: true, config }; }
+    constructor({ output }) { this.output = output; }
+    configure(config) {
+      assert.equal(config.codec, 'avc1.42001f');
+      assert.equal(config.hardwareAcceleration, 'prefer-hardware');
+    }
+    encode(frame, { keyFrame }) {
+      assert.ok(keyFrame);
+      if (mode === 'key') this.output({ type: 'key', byteLength: 40 });
+    }
+    async flush() {
+      if (mode === 'error') throw new DOMException('No codec', 'EncodingError');
+      if (mode === 'pending' || mode === 'timeout') {
+        entered.resolve();
+        await pending.promise;
+      }
+    }
+    close() {
+      this.state = 'closed';
+      closed++;
+      if (mode === 'pending' || mode === 'timeout') pending.reject(new DOMException('Closed', 'AbortError'));
+    }
+  };
+  for (mode of ['error', 'empty', 'key']) {
+    const { video } = await probeSupportedMoqCodecs(640, 360, 15);
+    assert.equal(video.h264, mode === 'key');
+    assert.equal(video.vp8, true);
+  }
+  mode = 'pending';
+  const abort = new AbortController();
+  const detection = probeSupportedMoqCodecs(640, 360, 15, abort.signal);
+  await entered.promise;
+  abort.abort();
+  await detection;
+  assert.equal(frames, 4);
+  assert.equal(closed, 4);
+
+  // A slow start should not disable a codec the browser says it supports.
+  mode = 'timeout';
+  pending = Promise.withResolvers();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cold = probeSupportedMoqCodecs(640, 360, 15);
+  await setImmediate();
+  t.mock.timers.tick(3000);
+  assert.equal((await cold).video.h264, true);
+  assert.equal(frames, 5);
+  assert.equal(closed, 5);
 });
 
 test('cancelling capability detection before discovery prevents late publish attempts', async t => {

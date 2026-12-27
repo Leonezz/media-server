@@ -2,16 +2,16 @@
 // isolated browser. Only static assets are intercepted. The API and live media
 // go over the network to the real, separately bound, loopback yam_server.
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { setTimeout as delay } from 'node:timers/promises';
+import messages from '../src/core/media/media-error.zh-CN.json' with { type: 'json' };
 
 export const pagesOrigin = 'https://yams.zhuwenq.cc';
 
 function moqEndpoint(base, moq) {
   assert.ok(moq?.enabled && moq.cert_sha256_hashes?.length, 'MoQ endpoint and certificate pins required');
+  assert.ok(moq.cert_sha256_hashes.every(pin => /^[0-9a-f]{64}$/i.test(pin)), 'Invalid MoQ certificate pin');
   const endpoint = new URL(moq.webtransport_path, base);
   endpoint.protocol = 'https:';
   endpoint.port = String(moq.port);
@@ -20,16 +20,16 @@ function moqEndpoint(base, moq) {
 
 // The native ready/closed promises reveal neither QUIC close details nor an
 // HTTP error status. Use only the selected protocol or a fixed failure label.
-export async function probeMoqHandshake(page, base, moq) {
+export async function probeMoqHandshake(page, base, moq, protocols = ['moqt-23']) {
   const endpoint = moqEndpoint(base, moq);
-  return page.evaluate(async ({ url, hashes }) => {
+  return page.evaluate(async ({ url, hashes, protocols }) => {
     if (!globalThis.WebTransport || !('protocol' in WebTransport.prototype)) return 'unsupported';
     const serverCertificateHashes = hashes.map(hex => ({
       algorithm: 'sha-256', value: Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16)),
     }));
     let transport;
     try {
-      transport = new WebTransport(url, { serverCertificateHashes, protocols: ['moqt-23'], requireUnreliable: true });
+      transport = new WebTransport(url, { serverCertificateHashes, protocols, requireUnreliable: true });
     } catch {
       return 'construction failed';
     }
@@ -42,75 +42,7 @@ export async function probeMoqHandshake(page, base, moq) {
     } finally {
       transport.close();
     }
-  }, { url: endpoint.href, hashes: moq.cert_sha256_hashes });
-}
-
-// WebTransport uses an HTTP/3 CONNECT with an Origin header, not an HTTP
-// preflight. Keep the endpoint, pin and browser permission identical for both
-// origins so the second handshake exercises the server's origin policy.
-async function checkWebTransport(browser, base, moq, { requireMedia = false } = {}) {
-  const endpoint = moqEndpoint(base, moq);
-
-  // ready rejects with the same WebTransportError for a QUIC close, a
-  // certificate failure and a rejected CONNECT. Keep NetLog isolated from
-  // Studio, tokens and media. Both probes run in one Chrome, in this order.
-  const probe = async (client, origin) => {
-    const page = await client.newPage();
-    try {
-      await page.context().grantPermissions(['local-network-access'], { origin });
-      await page.route(origin + '/**', route => route.fulfill({ contentType: 'text/html', body: '<title>MoQ</title>' }));
-      await page.goto(origin + '/');
-      return await probeMoqHandshake(page, base, moq);
-    } finally {
-      await page.close();
-    }
-  };
-  const dir = await mkdtemp(join(tmpdir(), 'studio-wt-'));
-  const netlog = join(dir, 'handshakes.json');
-  try {
-    const client = await chromium.launch({
-      executablePath: process.env.STUDIO_CHROME, channel: process.env.STUDIO_CHROME_CHANNEL,
-      args: ['--log-net-log=' + netlog],
-    });
-    let allowed, denied;
-    try {
-      assert.equal(client.version(), browser.version());
-      allowed = await probe(client, pagesOrigin);
-      denied = await probe(client, 'https://other.example');
-    } finally {
-      await client.close(); // flush the isolated NetLog
-    }
-    assert.equal(denied, 'rejected', 'Unexpected WebTransport result for the untrusted origin');
-    const { constants: { logEventTypes: type }, events } = JSON.parse(await readFile(netlog, 'utf8'));
-    const probes = events.filter(e => e.type === type.QUIC_SESSION_WEBTRANSPORT_CLIENT_ALIVE &&
-      e.params?.url === endpoint.href);
-    assert.equal(probes.length, 2, 'Expected exactly two WebTransport handshakes for this endpoint');
-    assert.notEqual(probes[0].source.id, probes[1].source.id);
-    const session = probe => events.filter(e => e.source.id === probe.source.id);
-    if (allowed === 'moqt-23') {
-      // The server returns HTTP 403 only when the origin check fails.
-      const forbidden = session(probes[1]).some(e => e.type === type.HTTP3_HEADERS_DECODED &&
-        Array.isArray(e.params?.headers) && e.params.headers.includes(':status: 403'));
-      assert.ok(forbidden, 'Expected an HTTP/3 403 for the untrusted WebTransport origin');
-      console.log('WebTransport origins passed with moqt-23 and HTTP 403');
-      return;
-    }
-    assert.equal(allowed, 'rejected', 'Expected moqt-23 or a verified transport requirements failure');
-    const reasons = probes.map(p => {
-      const close = session(p).find(e => e.type === type.QUIC_SESSION_CONNECTION_CLOSE_FRAME_RECEIVED)?.params;
-      const unmet = close?.close_type === 'Application' && close.quic_wire_error === 0x212c0d48 &&
-        ['QUIC RESET_STREAM_AT not negotiated', 'missing required WebTransport SETTINGS'].includes(close.details);
-      assert.ok(unmet, 'Expected WT_REQUIREMENTS_NOT_MET before CONNECT on both origins');
-      return close.details;
-    });
-    assert.equal(reasons[0], reasons[1], 'WebTransport failed at different stages for the two origins');
-    const message = 'Chrome ' + browser.version() + ' received WT_REQUIREMENTS_NOT_MET for both origins (' +
-      reasons[0] + '). WebTransport Origin checks were not reached.';
-    if (requireMedia) assert.fail(message);
-    console.warn(message);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  }, { url: endpoint.href, hashes: moq.cert_sha256_hashes, protocols });
 }
 
 async function checkMobileLayout(page) {
@@ -147,21 +79,32 @@ function servePage(route) {
 
 // Separate browser contexts keep the publisher's local preview and its audio
 // graph out of the measurements. Only the built Pages assets are intercepted.
-async function connectStudio(page, base, hash) {
-  await page.context().grantPermissions(['local-network-access'], { origin: pagesOrigin });
-  await page.route(site + '**', servePage);
-  await page.goto(site + 'studio/' + hash);
-  const missing = await page.evaluate(() => [
-    'MediaStreamTrackProcessor', 'AudioContext', 'AudioEncoder', 'AudioDecoder', 'VideoEncoder', 'VideoDecoder',
-  ].filter(name => typeof globalThis[name] !== 'function'));
+async function connectStudio(page, base, hash, localOrigin) {
+  if (!localOrigin) {
+    await page.context().grantPermissions(['local-network-access'], { origin: pagesOrigin });
+    await page.route(site + '**', servePage);
+  }
+  await page.goto((localOrigin ? localOrigin + '/' : site) + 'studio/' + hash);
+  const missing = await page.evaluate(() => {
+    const missing = ['WebTransport', 'AudioContext', 'AudioEncoder', 'AudioDecoder', 'VideoEncoder', 'VideoDecoder']
+      .filter(name => typeof globalThis[name] !== 'function');
+    if (typeof MediaStreamTrackProcessor !== 'function' && !(typeof AudioWorkletNode === 'function' &&
+        typeof AudioData === 'function' && typeof AudioContext === 'function' && 'audioWorklet' in AudioContext.prototype)) {
+      missing.push('audio track capture');
+    }
+    return missing;
+  });
   assert.deepEqual(missing, [], 'Browser must support live MoQ capture and decoding');
   await page.locator('#server-origin').fill(base);
   await page.getByRole('button', { name: '连接服务器' }).click();
   await page.locator('#server-origin').waitFor({ state: 'hidden' });
 }
 
+const moqFailures = Object.entries(messages).filter(([key]) =>
+  /^(moq|track|webTransport|audioEncoding|videoEncoding|publish$|playback$|autoplay$)/.test(key));
+
 async function liveTracks(page) {
-  return page.waitForFunction(() => {
+  return page.waitForFunction(failures => {
     for (const video of document.querySelectorAll('video')) {
       const stream = video.srcObject;
       if (stream instanceof MediaStream && stream.getAudioTracks().length && stream.getVideoTracks().length &&
@@ -170,8 +113,11 @@ async function liveTracks(page) {
         return stream.getTracks();
       }
     }
+    const text = document.body.textContent;
+    const failure = failures.find(([, message]) => text.includes(message));
+    if (failure) throw new Error('Studio MoQ failure: ' + failure[0]);
     return false;
-  });
+  }, moqFailures, { polling: 100 });
 }
 
 // The player creates an initially black canvas and an audio destination even
@@ -180,6 +126,7 @@ async function liveTracks(page) {
 async function measureMoqOutput(tracks) {
   return tracks.evaluate(async tracks => {
     const video = [...document.querySelectorAll('video')].find(v => v.srcObject?.getTracks().includes(tracks[0]));
+    if (!video) throw new Error('Studio MoQ player detached before the decoded media check');
     const audio = new AudioContext({ sampleRate: 48000 });
     const source = audio.createMediaStreamSource(video.srcObject);
     const analyser = audio.createAnalyser();
@@ -188,11 +135,12 @@ async function measureMoqOutput(tracks) {
     source.connect(analyser);
     const spectrum = new Float32Array(analyser.frequencyBinCount);
     const canvas = document.createElement('canvas');
-    canvas.width = 7;
-    canvas.height = 1;
+    canvas.width = 70;
+    canvas.height = 2;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     const start = video.currentTime;
-    const sample = { frames: 0, elapsed: 0, bars: false, tone: false, playing: false };
+    const sample = { frames: 0, elapsed: 0, bars: false, motion: false, tone: false, playing: false };
+    let firstSweep;
     let callback;
     const presented = () => {
       sample.frames++;
@@ -212,13 +160,26 @@ async function measureMoqOutput(tracks) {
           sample.bars = pixels[4] > 150 && pixels[5] > 125 && pixels[6] < 100 &&
             pixels[8] < 130 && pixels[9] > 125 && pixels[10] > 140;
         }
+        if (sample.playing && !sample.motion) {
+          // The cyan strip sweeps across the dark lower band of the 360p
+          // source. Re-presenting a single decoded frame cannot move it.
+          ctx.drawImage(video, 0, 278, 640, 1, 0, 1, canvas.width, 1);
+          const pixels = ctx.getImageData(0, 1, canvas.width, 1).data;
+          for (let i = 0; i < pixels.length; i += 4) {
+            if (pixels[i] < 120 && pixels[i + 1] > 120 && pixels[i + 2] > 150) {
+              firstSweep ??= i / 4;
+              sample.motion = Math.abs(i / 4 - firstSweep) >= 4;
+              break;
+            }
+          }
+        }
         if (!sample.tone && audio.state === 'running') {
           analyser.getFloatFrequencyData(spectrum);
           const peak = spectrum.reduce((best, value, i) => value > spectrum[best] ? i : best, 0);
           const hz = peak * audio.sampleRate / analyser.fftSize;
           sample.tone = spectrum[peak] > -55 && Math.abs(hz - 1000) < 60;
         }
-        if (sample.playing && sample.bars && sample.tone && sample.frames > 5 && sample.elapsed > .4) break;
+        if (sample.playing && sample.bars && sample.motion && sample.tone && sample.frames > 5 && sample.elapsed > .4) break;
         await new Promise(resolve => setTimeout(resolve, 20));
       }
       return sample;
@@ -231,8 +192,11 @@ async function measureMoqOutput(tracks) {
 }
 
 // STUDIO_CHROME_CHANNEL=chrome npm --prefix studio run test:browser -- --moq
-export async function testHostedMoq(browser, base, api, sleepUntil) {
-  await checkWebTransport(browser, base, (await api('server-info')).moq, { requireMedia: true });
+export async function testHostedMoq(browser, base, api, sleepUntil, localOrigin) {
+  // The bundled Firefox advertises H.264 encoding but its encoder can
+  // reject the first frame. Exercise a fixed, explicit codec per engine.
+  const videoCodec = browser.browserType().name() === 'firefox' ? 'vp8' : 'h264';
+  const videoFormat = videoCodec === 'vp8' ? /^vp8$/ : /^avc1\.[0-9a-f]{6}$/;
   const key = 'live/moq_browser';
   const stream = async () => (await api('streams')).find(n =>
     n.meta.key === key && n.lifecycle.state === 'active')?.snapshot;
@@ -244,36 +208,59 @@ export async function testHostedMoq(browser, base, api, sleepUntil) {
     s.transport.negotiated_version === 'draft-ietf-moq-transport-23' &&
     ['catalog', 'video', 'audio'].every(name => s.tracks.some(t =>
       t.name === name && t.direction === (role === 'publish' ? 'inbound' : 'outbound') &&
-      (name === 'catalog' || t.objects_total > 0)));
+      t.objects_total > 0 && t.bytes_total > 0)) &&
+    (role !== 'publish' || (s.tracks.some(t => t.name === 'video' && videoFormat.test(t.codec)) &&
+      s.tracks.some(t => t.name === 'audio' && t.codec === 'opus')));
   const stopped = tracks => tracks.evaluate(list => list.every(track => track.readyState === 'ended'));
   const publisher = await browser.newPage({ viewport: { width: 1440, height: 940 } });
   const subscriber = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+  let lastProgress;
   let errors = 0;
   for (const page of [publisher, subscriber]) page.on('pageerror', () => { errors++; });
   try {
-    await connectStudio(publisher, base, '#/');
+    await Promise.all([
+      connectStudio(publisher, base, '#/', localOrigin),
+      connectStudio(subscriber, base, '#/streams/' + key, localOrigin),
+    ]);
+    await publisher.bringToFront();
     await publisher.getByRole('button', { name: '推流 / 拉流', exact: true }).click();
     const dialog = publisher.getByRole('dialog');
     await dialog.getByRole('button', { name: 'MoQ 推流', exact: true }).click();
     await dialog.getByRole('button', { name: /测试源/ }).click();
     await dialog.getByRole('textbox').nth(1).fill('moq_browser');
     await dialog.locator('select:has(option[value="360p15"])').selectOption('360p15');
-    await dialog.locator('select:has(option[value="h264"])').selectOption('h264');
-    await dialog.locator('select:has(option[value="opus"])').selectOption('opus');
-    await dialog.getByRole('button', { name: '开始 MoQ 推流' }).click();
+    const start = dialog.getByRole('button', { name: '开始 MoQ 推流', exact: true });
+    await start.waitFor();
+    const video = dialog.locator('select:has(option[value="h264"])');
+    const defaultVideo = await video.inputValue();
+    const avcAvailable = await video.locator('option[value="h264"]').isEnabled();
+    assert.equal(defaultVideo, avcAvailable ? 'h264' : 'vp8', 'Use the first available encoder');
+    assert.ok(await video.locator('option[value="' + videoCodec + '"]').isEnabled(), 'Required ' + videoCodec + ' encoder');
+    if (defaultVideo !== videoCodec) await video.selectOption(videoCodec);
+    assert.equal(await dialog.locator('select:has(option[value="opus"])').inputValue(), 'opus');
+    await start.click();
     const local = await liveTracks(publisher);
     await sleepUntil(async () => {
-      const snapshot = await stream();
+      const [snapshot, active] = await Promise.all([stream(), sessions()]);
+      if (snapshot) lastProgress = {
+        video: snapshot.video_frames_total,
+        audio: snapshot.audio_frames_total,
+        keyframe: Number.isFinite(snapshot.first_keyframe_ms),
+        tracks: active.find(s => s.role === 'publish')?.tracks.map(t => ({
+          name: ['catalog', 'video', 'audio'].includes(t.name) ? t.name : 'other',
+          codec: t.codec === 'opus' || videoFormat.test(t.codec) ? t.codec : undefined,
+          objects: t.objects_total,
+        })),
+      };
       return snapshot?.video_frames_total > 5 && snapshot.audio_frames_total > 5 &&
-        Number.isFinite(snapshot.first_keyframe_ms) && (await sessions()).some(s => ready(s, 'publish'));
-    }, 'MOQT-23 publication, catalog, H.264 and Opus');
+        Number.isFinite(snapshot.first_keyframe_ms) && active.some(s => ready(s, 'publish'));
+    }, 'MOQT-23 publication, catalog, ' + videoCodec + ' and Opus');
 
-    await connectStudio(subscriber, base, '#/streams/' + key);
     await subscriber.bringToFront();
     await subscriber.getByRole('button', { name: '播放 MoQ', exact: true }).click();
     const remote = await liveTracks(subscriber);
     const output = await measureMoqOutput(remote);
-    assert.ok(output.playing && output.bars && output.tone && output.frames > 5 && output.elapsed > .4,
+    assert.ok(output.playing && output.bars && output.motion && output.tone && output.frames > 5 && output.elapsed > .4,
       'Expected moving color bars and decoded Opus sync tone: ' + JSON.stringify(output));
     await sleepUntil(async () => {
       const active = await sessions();
@@ -290,7 +277,15 @@ export async function testHostedMoq(browser, base, api, sleepUntil) {
     await sleepUntil(async () => await stopped(local) && !(await stream()) && !(await sessions()).length,
       'publisher tracks, publication and MOQT sessions released');
     assert.equal(errors, 0, 'unexpected page errors');
-    console.log('Hosted Studio moqt-23 publish/play/stop passed', output);
+    console.log(browser.browserType().name(), browser.version(), 'Studio moqt-23 publish/play/stop passed',
+      { defaultVideo, videoCodec, ...output });
+  } catch (error) {
+    // Emit known issue names only. Browser errors and DOM text can contain URLs.
+    const issue = page => page.evaluate(failures =>
+      failures.find(([, text]) => document.body.textContent.includes(text))?.[0], moqFailures).catch(() => 'unavailable');
+    const [publish, play] = await Promise.all([issue(publisher), issue(subscriber)]);
+    console.error('Studio MoQ failure', JSON.stringify({ errors, publish, play, lastProgress }));
+    throw error;
   } finally {
     await Promise.all([subscriber.close(), publisher.close()]);
   }
@@ -495,7 +490,6 @@ async function sessionProgress(api) {
 }
 
 export async function testHostedStudio(browser, base, api, sleepUntil) {
-  await checkWebTransport(browser, base, (await api('server-info')).moq);
   const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
   const thirdParty = 'https://other.example/embed';
   const errors = [];
