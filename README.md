@@ -200,7 +200,7 @@ The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 
 
 YAMS cannot mux or decode VVC in MP4 because the project has not obtained ISO/IEC 14496-15:2024. YAMS has not adopted an RTP payload standard for AV2.
 
-Desktop Analyzer and `yams-probe` with `deep-analysis` use native Rust decoders for both codecs. Use `--picture` for a coded picture or `--display` for a particular presentation. For local VVC Annex B files, pass `--vvc-operating-point OLS:HTID` to `yams-probe` or launch `yams-analyzer` with it to select an independent output layer set and its highest temporal ID. Both codecs support pixel values and histograms. Block and motion traces are unavailable.
+Desktop Analyzer and `yams-probe` with `deep-analysis` use native Rust decoders for both codecs. Use `--picture` for a coded picture or `--display` for a particular presentation. For local VVC Annex B files, pass `--vvc-operating-point OLS:HTID` to `yams-probe` or launch `yams-analyzer` with it to select an output layer set and its highest temporal ID. You can inspect inter-layer references. Pixel preview requires an independent single-layer selection. Both codecs support pixel values, histograms and verification of supported picture hashes. Block and motion traces are unavailable.
 
 [Explore endpoints](https://yams.zhuwenq.cc/en/#protocols) · [Codec and protocol matrix (中文)](docs/reference.md#跨协议实时互转支持矩阵) · [Analyzer inputs and examples (中文)](docs/reference.md#vvc-av2)
 

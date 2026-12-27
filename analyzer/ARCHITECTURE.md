@@ -315,10 +315,16 @@ configuration. A citation alone says nothing about which checks ran.
   for local VVC Annex B recordings. A retry retains the launch selection.
   Opening different files restores the default reader. Validate both the OLS
   index and the temporal limit against the stream. The OLS index and
-  the NAL layer ID can differ. Extraction requires an independent single-layer
-  output layer set (OLS) and respects its temporal limit. `VvcProjection`
+  the NAL layer ID can differ. Each coded video sequence can change the
+  selection. Extraction respects its temporal limit. `VvcProjection`
   records exclusions and rewrites for replay while inspection retains the
-  original NALs. A dependent OLS has no pixel path.
+  original NALs. For an OLS with several decoded layers,
+  [layered assembly](../codec/vvc/src/output/layered.rs) commits one access unit
+  at a time. Each picture unit has its own record and parameter origins. Layer
+  histories share the VPS buffer limits. Inter-layer references retain the
+  source layer, picture order count and resampling geometry even when the
+  reference layer is never displayed. Pixel reconstruction requires an
+  independent single-layer selection.
   [`VvcOutputOrder`](../codec/vvc/src/output.rs) consumes committed access units,
   derives signed picture order counts, binds each slice's short- and long-term
   L0/L1 entries and maintains the decoded picture buffer (DPB). Its reorder
@@ -349,6 +355,12 @@ configuration. A citation alone says nothing about which checks ran.
   Missing history, conflicting order or an unsupported dependency breaks
   inference. Only a proven sequence boundary can release outstanding pictures
   at a transition. End of input alone does not flush the queue.
+- **AV2 metadata.** The [frame index](inputs/src/ingest/elementary/av2_metadata.rs)
+  links active metadata, updates and cancellations to the actual OBU and
+  group index. A partially specified timecode can inherit hours, minutes
+  and seconds from three different declarations. The original payload ranges
+  stay in the source file. The index retains those origins and resolved
+  timecode without copying the payloads into each frame.
 - **AV2 record boundaries.** IVF with FourCC `AV02` may carry several temporal
   units per record. Its clock belongs to the record. [MP4 input](inputs/src/ingest/mp4/av2.rs)
   follows the [experimental AV2-ISOBMFF binding](../docs/reference.md#av2-isobmff)
@@ -947,7 +959,10 @@ come from the index and remain available without a pixel decoder.
   selection returns the reconstruction before film grain synthesis. Display
   selection applies the model and seed of the actual display instruction
   after cropping. SEF can add, replace or remove grain on a fresh display
-  copy. Reference planes stay unchanged.
+  copy. Reference planes stay unchanged. Whole-frame and per-plane MD5
+  declarations are checked at the requested reconstruction or display step.
+  A redisplay has its own verdict. A passing whole-frame declaration cannot
+  mask a failing plane or establish a separate result for each component.
   Both modes reject selected custom quantization matrices, BRU tile activation,
   unsupported multi-frame overrides and wide order hints.
   The [selection tests](cli/tests/probe/video.rs) cover delayed and repeated
