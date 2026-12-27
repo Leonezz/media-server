@@ -398,6 +398,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 | `query` 对象 | 可查内容 |
 | --- | --- |
 | `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定。跨页重组的编码单元用 `source_ranges` 列出各段字节，`range` 为 `null` |
+| `parameters` | 已安装的 AVC、HEVC 参数集和已索引的使用次数。`--declared-by 记录编号` 按声明逐条列出实际使用它的切片，可用 `--record` 限定使用者。`query units` 的 `activation` 可从切片查回该次使用的声明 |
 | `framing` | FLV、Matroska 和 MP4 中 AVC、HEVC 样本的长度字段宽度、配置来源和读取结果。用 `--declared-by` 反查配置记录的使用者，或用 `--description 包编号,轨道编号,条目序号` 反查 MP4 样本描述。条目序号从 1 开始 |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
 | `pictures`、`displays` | 分别按重建和显示顺序列出，保留隐藏图像和重显示来源。需要轨道提供显示索引，例如 VP9 超帧。H.264 的参考关系可通过 `inspect` 查看 |
@@ -434,6 +435,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe inspect --demo --record 11 --layer frame --path nalu_length --explain --format json
 ./yams-probe query framing --demo --record 1 --format json
 ./yams-probe query framing --demo --declared-by 1 --limit 5 --format json
+./yams-probe query parameters stream.264 --format json
+./yams-probe query parameters stream.264 --declared-by 1 --format json
 ./yams-probe query durations sample.m4s --limit 10 --format json
 ```
 

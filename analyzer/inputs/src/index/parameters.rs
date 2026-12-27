@@ -12,9 +12,14 @@ use codec_h264::{
 use codec_hevc::{
     hvcc::HevcDecoderConfigurationRecord, nalu::HevcNaluType, slice::HevcParameterSets,
 };
+use serde::Serialize;
+use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
 
-use crate::{AnalysisSession, ByteSource, ConfigurationUpdate, FrameId, SubUnit, SubUnitKind};
+use crate::{
+    AnalysisSession, ByteSource, ConfigurationUpdate, FrameId, SnapshotVec, SubUnit, SubUnitId,
+    SubUnitKind,
+};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) enum VideoParameters {
@@ -62,11 +67,98 @@ pub(crate) fn is_parameter_unit(kind: &SubUnitKind) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParameterKind {
+    Vps,
+    Sps,
+    Pps,
+}
+
+impl ParameterKind {
+    fn avc(kind: NALUType) -> Self {
+        match kind {
+            NALUType::SPS => Self::Sps,
+            NALUType::PPS => Self::Pps,
+            _ => unreachable!("only a stored parameter set can be committed"),
+        }
+    }
+
+    fn hevc(kind: HevcNaluType) -> Self {
+        match kind {
+            HevcNaluType::VpsNut => Self::Vps,
+            HevcNaluType::SpsNut => Self::Sps,
+            HevcNaluType::PpsNut => Self::Pps,
+            _ => unreachable!("only a stored parameter set can be committed"),
+        }
+    }
+}
+
+/// A successful parameter installation within one session. A projected
+/// declaration can lack a physical sub-unit. Its ordinal still distinguishes
+/// it from other updates in the same record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct ParameterDeclaration {
+    pub frame: FrameId,
+    pub unit: Option<SubUnitId>,
+    pub kind: ParameterKind,
+    pub id: u8,
+    /// Zero for an individual NAL, otherwise its zero-based position in the
+    /// projected list or configuration's NALs (SPS then PPS for avcC).
+    pub ordinal: usize,
+}
+
+/// Only the chain selected by this VCL. Never infer a VPS from an SPS ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ParameterActivation {
+    pub pps: Option<ParameterDeclaration>,
+    pub sps: Option<ParameterDeclaration>,
+    pub vps: Option<ParameterDeclaration>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ParameterSnapshot {
+    pub(super) sets: VideoParameters,
+    // Copy-on-write slots travel with the codec snapshot. A selection may
+    // only request IDs resolved by the parser using this exact snapshot.
+    slots: imbl::HashMap<(ParameterKind, u8), ParameterDeclaration>,
+}
+
+impl ParameterSnapshot {
+    pub(super) fn activation(&self, pps: u8, sps: u8, vps: Option<u8>) -> ParameterActivation {
+        let owner = |kind, id| self.slots.get(&(kind, id)).copied();
+        ParameterActivation {
+            pps: owner(ParameterKind::Pps, pps),
+            sps: owner(ParameterKind::Sps, sps),
+            vps: vps.and_then(|id| owner(ParameterKind::Vps, id)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Position {
+    frame: FrameId,
+    unit: Option<SubUnitId>,
+    ordinal: usize,
+    before: usize,
+    after: usize,
+}
+
 /// One entry per change, shared by recording, packet and HTTP inspection.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ParameterTimeline(imbl::OrdMap<(FrameId, usize), VideoParameters>);
+pub(crate) struct ParameterTimeline {
+    changes: imbl::OrdMap<(FrameId, usize), ParameterSnapshot>,
+    declarations: imbl::HashMap<FrameId, SnapshotVec<ParameterDeclaration>>,
+}
 
 impl ParameterTimeline {
+    pub(super) fn declarations(
+        &self,
+        frame: FrameId,
+    ) -> Option<&SnapshotVec<ParameterDeclaration>> {
+        self.declarations.get(&frame)
+    }
+
     #[cfg(test)]
     fn at(&self, start: usize) -> &VideoParameters {
         self.at_frame(FrameId(0), start)
@@ -74,34 +166,104 @@ impl ParameterTimeline {
 
     // Byte position alone cannot order a file with mdat before moov, or
     // two changes that select the same sample description again.
-    pub(crate) fn at_frame(&self, frame: FrameId, start: usize) -> &VideoParameters {
-        self.0
+    pub(super) fn snapshot(&self, frame: FrameId, start: usize) -> Option<&ParameterSnapshot> {
+        self.changes
             .get_prev(&(frame, start))
-            .map_or(&VideoParameters::Missing, |(_, params)| params)
+            .map(|(_, value)| value)
+    }
+
+    pub(crate) fn at_frame(&self, frame: FrameId, start: usize) -> &VideoParameters {
+        self.snapshot(frame, start)
+            .map_or(&VideoParameters::Missing, |snapshot| &snapshot.sets)
     }
 
     #[cfg(test)]
     fn record(&mut self, offset: usize, next: &VideoParameters) {
-        self.record_frame(FrameId(0), offset, next);
+        self.record_frame(
+            FrameId(0),
+            offset,
+            ParameterSnapshot {
+                sets: next.clone(),
+                ..Default::default()
+            },
+        );
     }
 
-    fn record_frame(&mut self, frame: FrameId, offset: usize, next: &VideoParameters) {
+    fn record_frame(&mut self, frame: FrameId, offset: usize, next: ParameterSnapshot) {
         // An in-band NAL can end at the start of a configuration record.
         // The later snapshot owns that offset. Late inserts stay in wire order.
         let previous = self.at_frame(frame, offset);
-        let unchanged = match (previous, next) {
+        let unchanged = match (previous, &next.sets) {
             (VideoParameters::Missing, VideoParameters::Missing) => true,
             (VideoParameters::Avc(a), VideoParameters::Avc(b)) => Arc::ptr_eq(a, b),
             (VideoParameters::Hevc(a), VideoParameters::Hevc(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
         if !unchanged {
-            self.0.insert((frame, offset), next.clone());
+            self.changes.insert((frame, offset), next);
         }
     }
 
     pub(super) fn discontinuity(&mut self, frame: FrameId) {
-        self.record_frame(frame, 0, &VideoParameters::Missing);
+        self.record_frame(frame, 0, ParameterSnapshot::default());
+    }
+
+    fn install(
+        &mut self,
+        snapshot: &mut ParameterSnapshot,
+        at: Position,
+        kind: ParameterKind,
+        id: u8,
+    ) {
+        let declaration = ParameterDeclaration {
+            frame: at.frame,
+            unit: at.unit,
+            ordinal: at.ordinal,
+            kind,
+            id,
+        };
+        snapshot.slots.insert((kind, id), declaration);
+        self.declarations
+            .entry(at.frame)
+            .or_default()
+            .push(declaration);
+    }
+
+    fn observe_avc(
+        &mut self,
+        at: Position,
+        bytes: Bytes,
+    ) -> codec_h264::errors::H264CodecResult<()> {
+        let nalu = codec_h264::nalu::NalUnit::decode_exact(bytes)?;
+        let mut next = self
+            .snapshot(at.frame, at.before)
+            .cloned()
+            .unwrap_or_default();
+        let mut sets = next.sets.avc().clone();
+        if sets.try_observe_with(&nalu, |kind, id| {
+            self.install(&mut next, at, ParameterKind::avc(kind), id);
+        })? {
+            next.sets = VideoParameters::Avc(Arc::new(sets));
+            self.record_frame(at.frame, at.after, next);
+        }
+        Ok(())
+    }
+
+    fn observe_hevc(&mut self, at: Position, bytes: Bytes) {
+        let Ok(nalu) = codec_hevc::nalu::HevcNalUnit::decode_exact(bytes) else {
+            return;
+        };
+        let mut next = self
+            .snapshot(at.frame, at.before)
+            .cloned()
+            .unwrap_or_default();
+        let mut sets = next.sets.hevc().clone();
+        if sets.observe_with(&nalu, |kind, id| {
+            self.install(&mut next, at, ParameterKind::hevc(kind), id);
+        }) {
+            next.sets = VideoParameters::Hevc(Arc::new(sets));
+            self.record_frame(at.frame, at.after, next);
+        }
     }
 
     /// Do not publish part of a failed parameter update or reuse the old
@@ -114,7 +276,14 @@ impl ParameterTimeline {
         use crate::ReferenceError;
         let frame = record.frame;
         let mut trial = self.clone();
-        for unit in units {
+        for (ordinal, unit) in units.iter().enumerate() {
+            let at = Position {
+                frame: frame.id,
+                unit: unit.unit,
+                ordinal,
+                before: unit.before,
+                after: unit.after,
+            };
             let is_avc = matches!(
                 unit.target,
                 crate::targets::H264_NALU | crate::targets::H264_SPS | crate::targets::H264_PPS
@@ -139,36 +308,20 @@ impl ParameterTimeline {
                 ) {
                     continue;
                 }
-                let mut sets = trial.at_frame(frame.id, unit.before).avc().clone();
-                if codec_h264::nalu::NalUnit::decode_exact(bytes)
-                    .and_then(|nal| sets.try_observe(&nal))
-                    .map_err(|error| {
-                        ReferenceError::at(
-                            frame,
-                            "references.avc_parameter",
-                            unit.unit,
-                            "Invalid AVC parameter set",
-                            error,
-                        )
-                    })?
-                {
-                    trial.record_frame(frame.id, unit.after, &VideoParameters::Avc(Arc::new(sets)));
-                }
-            } else {
-                if !bytes
-                    .first()
-                    .is_some_and(|&b| HevcNaluType::from_header_byte(b).is_parameter_set())
-                {
-                    continue;
-                }
-                let mut sets = trial.at_frame(frame.id, unit.before).hevc().clone();
-                if sets.observe_bytes(bytes) {
-                    trial.record_frame(
-                        frame.id,
-                        unit.after,
-                        &VideoParameters::Hevc(Arc::new(sets)),
-                    );
-                }
+                trial.observe_avc(at, bytes).map_err(|error| {
+                    ReferenceError::at(
+                        frame,
+                        "references.avc_parameter",
+                        unit.unit,
+                        "Invalid AVC parameter set",
+                        error,
+                    )
+                })?;
+            } else if bytes
+                .first()
+                .is_some_and(|&b| HevcNaluType::from_header_byte(b).is_parameter_set())
+            {
+                trial.observe_hevc(at, bytes);
             }
         }
         *self = trial;
@@ -184,69 +337,78 @@ impl ParameterTimeline {
         let Ok(bytes) = source.slice_bytes(unit.byte_range.clone()) else {
             return;
         };
-        // RTSP starts with the SDP configuration. Later records are synthesized
-        // from the latest RTP parameter sets and may carry only a single PPS.
-        // Their packet links can arrive after the media frame, so use the track
-        // snapshot at the record's offset even during a full index rebuild.
-        let prior_config = || match update {
-            ConfigurationUpdate::Merge => self.at_frame(unit.frame_id, unit.byte_range.start),
-            ConfigurationUpdate::Replace => &VideoParameters::Missing,
+        let at = Position {
+            frame: unit.frame_id,
+            unit: Some(unit.id),
+            ordinal: 0,
+            before: unit.byte_range.start,
+            after: unit.byte_range.end,
         };
-        let next = match unit.kind {
-            crate::units::AVC_DECODER_CONFIG => AvcDecoderConfigurationRecord::decode_exact(bytes)
-                .map(|cfg| {
-                    let mut sets = prior_config().avc().clone();
-                    sets.update_from_avcc(&cfg);
-                    VideoParameters::Avc(Arc::new(sets))
-                })
-                .unwrap_or_default(),
-            crate::units::HEVC_DECODER_CONFIG => {
-                HevcDecoderConfigurationRecord::decode_exact(bytes)
-                    .map(|cfg| {
-                        let mut sets = prior_config().hevc().clone();
-                        sets.update_from_hvcc(&cfg);
-                        VideoParameters::Hevc(Arc::new(sets))
-                    })
-                    .unwrap_or_default()
-            }
+        match unit.kind {
             SubUnitKind::Tagged {
                 schema: crate::units::H264_NALU,
                 ..
             } => {
-                let mut sets = self
-                    .at_frame(unit.frame_id, unit.byte_range.start)
-                    .avc()
-                    .clone();
-                if !sets.observe_bytes(bytes) {
-                    return;
-                }
-                VideoParameters::Avc(Arc::new(sets))
+                // Best effort for an individual NAL. Streams reconstructed
+                // from projected units instead commit the entire trial above.
+                let _ = self.observe_avc(at, bytes);
+                return;
             }
             SubUnitKind::Tagged {
                 schema: crate::units::HEVC_NALU,
                 ..
             } => {
-                let mut sets = self
-                    .at_frame(unit.frame_id, unit.byte_range.start)
-                    .hevc()
-                    .clone();
-                if !sets.observe_bytes(bytes) {
-                    return;
+                self.observe_hevc(at, bytes);
+                return;
+            }
+            _ => {}
+        }
+        // A full sequence header owns a fresh set of slots. Incremental
+        // announcements keep absent IDs and the owners of unchanged sets.
+        let mut next = match update {
+            ConfigurationUpdate::Merge => self
+                .snapshot(at.frame, at.before)
+                .cloned()
+                .unwrap_or_default(),
+            ConfigurationUpdate::Replace => ParameterSnapshot::default(),
+        };
+        match unit.kind {
+            crate::units::AVC_DECODER_CONFIG => {
+                if let Ok(cfg) = AvcDecoderConfigurationRecord::decode_exact(bytes) {
+                    let mut sets = next.sets.avc().clone();
+                    sets.update_from_avcc_with(&cfg, |kind, id, ordinal| {
+                        self.install(
+                            &mut next,
+                            Position { ordinal, ..at },
+                            ParameterKind::avc(kind),
+                            id,
+                        );
+                    });
+                    next.sets = VideoParameters::Avc(Arc::new(sets));
+                } else {
+                    next = ParameterSnapshot::default();
                 }
-                VideoParameters::Hevc(Arc::new(sets))
+            }
+            crate::units::HEVC_DECODER_CONFIG => {
+                if let Ok(cfg) = HevcDecoderConfigurationRecord::decode_exact(bytes) {
+                    let mut sets = next.sets.hevc().clone();
+                    sets.update_from_hvcc_with(&cfg, |kind, id, ordinal| {
+                        self.install(
+                            &mut next,
+                            Position { ordinal, ..at },
+                            ParameterKind::hevc(kind),
+                            id,
+                        );
+                    });
+                    next.sets = VideoParameters::Hevc(Arc::new(sets));
+                } else {
+                    next = ParameterSnapshot::default();
+                }
             }
             _ => return,
-        };
-        // A nested PPS must see the SPS of its own avcC, including when a
-        // previous record reused the same ID.
-        // In-band parameter sets only affect subsequent NALs.
-        let offset = match unit.kind {
-            crate::units::AVC_DECODER_CONFIG | crate::units::HEVC_DECODER_CONFIG => {
-                unit.byte_range.start
-            }
-            _ => unit.byte_range.end,
-        };
-        self.record_frame(unit.frame_id, offset, &next);
+        }
+        // Nested PPS inspection must see the SPS of its own configuration.
+        self.record_frame(at.frame, at.before, next);
     }
 }
 
@@ -347,6 +509,17 @@ mod tests {
                     active(timeline.at_frame(FrameId(1), split)),
                     [format == crate::formats::RTSP, true]
                 );
+                let merged = format == crate::formats::RTSP;
+                let committed = timeline.declarations(FrameId(1)).unwrap();
+                assert_eq!(committed.len(), if merged { 1 } else { 2 });
+                let chain = timeline
+                    .snapshot(FrameId(1), split)
+                    .unwrap()
+                    .activation(1, 0, None);
+                assert_eq!(chain.sps.unwrap().frame, FrameId(u32::from(!merged)));
+                assert_eq!(chain.pps.unwrap().frame, FrameId(1));
+                assert_eq!(chain.pps.unwrap().ordinal, 1);
+                assert!(chain.vps.is_none());
             }
         }
     }
@@ -361,7 +534,7 @@ mod tests {
         timeline.record(11, &update);
         timeline.record(11, &initial);
         timeline.record(11, &update);
-        assert_eq!(timeline.0.len(), 2);
+        assert_eq!(timeline.changes.len(), 2);
         timeline.record(8, &VideoParameters::Missing);
         timeline.record(10, &initial);
         assert!(matches!(timeline.at(9), VideoParameters::Missing));

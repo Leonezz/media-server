@@ -259,6 +259,59 @@ fn info_exposes_matroska_track_identity_without_a_codec_provider() {
 }
 
 #[test]
+fn parameter_users_identify_the_exact_avc_declaration_after_id_reuse() {
+    // Two identical SPS/PPS/IDR runs. Repeating an ID installs a new declaration.
+    let sps: &[u8] = &[
+        0x67, 0x64, 0, 0x0a, 0xac, 0xd3, 8, 0x36, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xc8,
+        0x3c, 0x48, 0x94, 0xe0,
+    ];
+    let pps: &[u8] = &[0x68, 0xea, 0xa3, 0xcb, 0x22, 0xc0];
+    let idr: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0xcf, 0xcc];
+    let mut bytes = Vec::new();
+    for nal in [sps, pps, idr, sps, pps, idr] {
+        bytes.extend_from_slice(&[0, 0, 0, 1]);
+        bytes.extend_from_slice(nal);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reuse.264");
+    std::fs::write(&path, bytes).unwrap();
+    let file = path.to_str().unwrap();
+    let declarations = report(&["query", "parameters", file]);
+    let rows = declarations["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row["users"] == 1));
+    assert_eq!(rows[1]["declaration"]["id"], rows[3]["declaration"]["id"]);
+    assert_ne!(rows[1]["declaration"], rows[3]["declaration"]);
+    let slices = report(&["query", "units", file, "--record", "5"]);
+    let slice = &slices["data"]["rows"][0];
+    assert_eq!(slice["activation"]["pps"], rows[3]["declaration"]);
+    assert_eq!(slice["activation"]["sps"], rows[2]["declaration"]);
+    assert!(slice["activation"]["vps"].is_null());
+    let users = |record| {
+        report(&[
+            "query",
+            "parameters",
+            file,
+            "--declared-by",
+            record,
+            "--record",
+            "5",
+            "--limit",
+            "1",
+        ])
+    };
+    assert_eq!(users("1")["data"]["rows"], serde_json::json!([]));
+    let used = users("4");
+    assert_eq!(used["data"]["rows"][0]["unit_id"], slice["unit_id"]);
+    assert_eq!(
+        used["data"]["rows"][0]["declaration"],
+        rows[3]["declaration"]
+    );
+    assert!(used["data"]["next_cursor"].is_null());
+    probe(&["query", "parameters", file, "--declared-by", "5"], 2);
+}
+
+#[test]
 fn discovery_checks_the_parameter_sets_used_by_each_avc_slice() {
     // Header prefixes from the H.264 FM2_SVA_C and SVA_Base_B streams.
     // Deliberately enable CABAC in the first PPS. FMO alone is valid,

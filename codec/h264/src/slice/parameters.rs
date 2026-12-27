@@ -155,15 +155,26 @@ impl AvcParameterSets {
     /// Merge an incremental configuration, such as an SPS/PPS pair synthesized
     /// from in-band RTP units. Use `from_avcc` for a complete sequence header.
     pub fn update_from_avcc(&mut self, avcc: &AvcDecoderConfigurationRecord) {
-        for entry in &avcc.sequence_parameter_sets {
+        self.update_from_avcc_with(avcc, |_, _, _| {});
+    }
+
+    /// Observe committed entries only. The ordinal counts the original SPS
+    /// list followed by the PPS list, including skipped entries.
+    pub fn update_from_avcc_with(
+        &mut self,
+        avcc: &AvcDecoderConfigurationRecord,
+        mut committed: impl FnMut(NALUType, u8, usize),
+    ) {
+        for (ordinal, entry) in avcc.sequence_parameter_sets.iter().enumerate() {
             let s = &entry.parameter_set;
             if valid_sps(s)
                 && let Some(body) = encoded(s)
+                && self.store_sps(s.clone(), &body)
             {
-                self.store_sps(s.clone(), &body);
+                committed(NALUType::SPS, s.seq_parameter_set_id, ordinal);
             }
         }
-        for entry in &avcc.picture_parameter_sets {
+        for (ordinal, entry) in avcc.picture_parameter_sets.iter().enumerate() {
             let p = &entry.parameter_set;
             if let Some((_, s)) = self.sequences.get(&p.seq_parameter_set_id)
                 && valid_pps(p, s)
@@ -175,6 +186,11 @@ impl AvcParameterSets {
             {
                 Arc::make_mut(&mut self.pictures)
                     .insert(p.pic_parameter_set_id, (body, Arc::new(p.clone())));
+                committed(
+                    NALUType::PPS,
+                    p.pic_parameter_set_id,
+                    avcc.sequence_parameter_sets.len() + ordinal,
+                );
             }
         }
     }
@@ -314,6 +330,16 @@ impl AvcParameterSets {
     /// Check a complete SPS or PPS before replacing its ID. Unrelated units
     /// and exact repeats leave the snapshot unchanged.
     pub fn try_observe(&mut self, n: &NalUnit) -> H264CodecResult<bool> {
+        self.try_observe_with(n, |_, _| {})
+    }
+
+    /// Report the ID only after a validated set replaced its slot. Exact
+    /// repeats and rejected inputs leave the previous owner unchanged.
+    pub fn try_observe_with(
+        &mut self,
+        n: &NalUnit,
+        committed: impl FnOnce(NALUType, u8),
+    ) -> H264CodecResult<bool> {
         if !matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS) {
             return Ok(false);
         }
@@ -329,7 +355,12 @@ impl AvcParameterSets {
         }
         if n.header.nal_unit_type == NALUType::SPS {
             let s = Sps::from_complete_ebsp(&n.body)?;
-            return Ok(self.store_sps(s, &n.body));
+            let id = s.seq_parameter_set_id;
+            let changed = self.store_sps(s, &n.body);
+            if changed {
+                committed(NALUType::SPS, id);
+            }
+            return Ok(changed);
         }
         let mut c = parameter_reader(&n.body)?;
         let sps_id = pps_sps_id(&n.body)?;
@@ -355,6 +386,7 @@ impl AvcParameterSets {
         }
         Arc::make_mut(&mut self.pictures)
             .insert(id, (Bytes::copy_from_slice(&n.body), Arc::new(p)));
+        committed(NALUType::PPS, id);
         Ok(true)
     }
 }

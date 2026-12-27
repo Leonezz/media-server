@@ -989,6 +989,12 @@ own failure status even when some records were indexed successfully.
   with its SDP configuration. Later RTP updates replace only the IDs they carry.
   FLV sequence headers replace the full configuration. The picture tracker checks
   the active SPS on the next slice, preserving references across repeated headers.
+  The same snapshot carries the identity of each installed AVC or HEVC parameter
+  set. A declaration belongs to a record and a NAL unit or a projected ordinal.
+  A successful picture publishes the chain selected at each indexed VCL unit and
+  the reverse links together. Failed trials publish neither. A missing VPS or a
+  projected parameter without a physical unit keeps that part of the link absent.
+  Use `DecoderParameters` to query these links across ID reuse and same-record updates.
 - [`ByteSourceBuilder`](core/src/source.rs) shares immutable chunks across revisions.
   Prefer `slice_bytes` for inspection. It shares a single chunk or copies only the requested
   range across chunks. A borrowed cross-chunk `slice` can materialize the entire capture.

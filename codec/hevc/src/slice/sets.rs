@@ -44,6 +44,7 @@ fn update<T: Clone, const N: usize>(
     id: u8,
     value: T,
     nalu: &HevcNalUnit,
+    committed: impl FnOnce(HevcNaluType, u8),
 ) -> bool {
     let table = table.get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
     let i = usize::from(id);
@@ -54,6 +55,7 @@ fn update<T: Clone, const N: usize>(
         parsed: Arc::new(value),
         nalu: HevcNalUnit::new(nalu.header, Bytes::copy_from_slice(&nalu.payload)),
     });
+    committed(nalu.header.nal_unit_type, id);
     true
 }
 
@@ -185,8 +187,19 @@ impl HevcParameterSets {
     /// Apply the supplied parameter sets by ID, retaining absent IDs for
     /// incremental updates. Use `from_hvcc` for a complete replacement.
     pub fn update_from_hvcc(&mut self, record: &HevcDecoderConfigurationRecord) {
+        self.update_from_hvcc_with(record, |_, _, _| {});
+    }
+
+    /// Report only stored base-layer sets. The ordinal counts NALs across
+    /// all original hvcC arrays, including ignored layers and invalid NALs.
+    pub fn update_from_hvcc_with(
+        &mut self,
+        record: &HevcDecoderConfigurationRecord,
+        mut committed: impl FnMut(HevcNaluType, u8, usize),
+    ) {
+        let mut start = 0;
         for array in &record.arrays {
-            for raw in &array.nalus {
+            for (index, raw) in array.nalus.iter().enumerate() {
                 let Ok(nalu) = HevcNalUnit::decode_exact(raw.clone()) else {
                     continue;
                 };
@@ -195,9 +208,10 @@ impl HevcParameterSets {
                 } else if array.nal_unit_type.is_parameter_set()
                     && nalu.header.nal_unit_type == array.nal_unit_type
                 {
-                    self.observe(&nalu);
+                    self.observe_with(&nalu, |kind, id| committed(kind, id, start + index));
                 }
             }
+            start += array.nalus.len();
         }
     }
 
@@ -308,6 +322,16 @@ impl HevcParameterSets {
     }
 
     pub fn observe(&mut self, nalu: &HevcNalUnit) -> bool {
+        self.observe_with(nalu, |_, _| {})
+    }
+
+    /// Invalidation can change the snapshot without installing a new set.
+    /// Only a successful installation reports an owning NAL.
+    pub fn observe_with(
+        &mut self,
+        nalu: &HevcNalUnit,
+        committed: impl FnOnce(HevcNaluType, u8),
+    ) -> bool {
         if nalu.header.layer_id != HevcLayerId::BASE
             || nalu.payload.len() > usize::from(u16::MAX) - 2
         {
@@ -315,17 +339,17 @@ impl HevcParameterSets {
         }
         match nalu.header.nal_unit_type {
             HevcNaluType::VpsNut => HevcVps::from_nalu(nalu)
-                .is_ok_and(|v| update(&mut self.vps, v.vps_id.get(), v, nalu)),
+                .is_ok_and(|v| update(&mut self.vps, v.vps_id.get(), v, nalu, committed)),
             HevcNaluType::SpsNut => {
                 match SliceSps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload)) {
-                    Ok(s) => update(&mut self.sps, s.sps.sps_id.get(), s, nalu),
+                    Ok(s) => update(&mut self.sps, s.sps.sps_id.get(), s, nalu, committed),
                     Err(_) => HevcSps::from_nalu(nalu)
                         .is_ok_and(|s| invalidate(&mut self.sps, s.sps_id.get())),
                 }
             }
             HevcNaluType::PpsNut => {
                 match SlicePps::decode_rbsp(&mut RbspBitReader::new(&nalu.payload)) {
-                    Ok(p) => update(&mut self.pps, p.pps.pps_id.get(), p, nalu),
+                    Ok(p) => update(&mut self.pps, p.pps.pps_id.get(), p, nalu, committed),
                     Err(_) => HevcPps::from_nalu(nalu)
                         .is_ok_and(|p| invalidate(&mut self.pps, p.pps_id.get())),
                 }
@@ -398,7 +422,18 @@ mod tests {
             .find(|a| a.nal_unit_type == HevcNaluType::PpsNut)
             .unwrap();
         pps.nalus.insert(0, other.clone());
-        let sets = HevcParameterSets::from_hvcc(&cfg);
+        let mut sets = HevcParameterSets::default();
+        let mut commits = Vec::new();
+        sets.update_from_hvcc_with(&cfg, |kind, id, ordinal| commits.push((kind, id, ordinal)));
+        assert_eq!(
+            commits,
+            [
+                (HevcNaluType::VpsNut, 0, 0),
+                (HevcNaluType::SpsNut, 0, 1),
+                (HevcNaluType::PpsNut, 0, 3),
+            ]
+        );
+        sets.update_from_hvcc_with(&cfg, |_, _, _| panic!("repeats must not claim ownership"));
         let params = sets.decoder_parameters(0).unwrap();
         assert_eq!(params.base_layer, BaseLayer::SingleLayer);
         assert!(!params.single_layer_configuration);
@@ -413,7 +448,8 @@ mod tests {
         let mut newer = sets.clone();
         // Same PPS 0, this time carrying a POC reset extension.
         let unsupported = Bytes::from_static(&[0x44, 1, 0xc5, 0xf5, 0x81, 0x15, 2, 0xa0]);
-        assert!(newer.observe_bytes(unsupported.clone()));
+        let invalid = HevcNalUnit::decode_exact(unsupported.clone()).unwrap();
+        assert!(newer.observe_with(&invalid, |_, _| panic!("invalidation installs no set")));
         assert!(!newer.observe_bytes(unsupported));
         assert!(newer.decoder_parameters(0).is_none());
         assert!(newer.decoder_record(&base).unwrap().is_none());

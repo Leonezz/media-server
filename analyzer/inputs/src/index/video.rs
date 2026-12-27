@@ -189,6 +189,10 @@ impl NalVideo {
     pub(super) fn parameters(&self, track: TrackId) -> Option<&parameters::ParameterTimeline> {
         self.lists.parameters.get(&track)
     }
+
+    pub(super) fn reference_index(&self) -> &references::ReferenceIndex {
+        &self.lists.references
+    }
 }
 
 impl super::SessionIndex {

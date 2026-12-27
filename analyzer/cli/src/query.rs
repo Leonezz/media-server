@@ -6,7 +6,7 @@ use analyzer_core::{
     presentation::ActionKind,
     schema::{SyntaxLookup, lookup_syntax},
 };
-use analyzer_inputs::{Movie, ingest::mp4::Mp4Duration};
+use analyzer_inputs::{DecoderParameters, Movie, ingest::mp4::Mp4Duration};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ pub enum Entity {
     Transport,
     Signaling,
     Units,
+    /// Installed AVC/HEVC parameter sets, or their individual slice consumers.
+    Parameters,
     Configs,
     /// Actual sample-prefix width declarations, bindings and framing failures.
     Framing,
@@ -56,7 +58,7 @@ pub struct Query {
     /// Filter issues by diagnostic code.
     #[arg(long)]
     pub code: Option<String>,
-    /// Only samples that used this declaration record (query framing).
+    /// Select consumers of this declaration record (query framing or parameters).
     #[arg(long, value_name = "RECORD")]
     pub declared_by: Option<u32>,
     /// Samples using an exact description, given its packet, analyzer track and one-based entry.
@@ -162,8 +164,12 @@ impl Query {
         if self.entity != Entity::Issues && self.code.is_some() {
             return Err(ProbeError::Usage("--code applies to query issues"));
         }
-        if self.entity != Entity::Framing && self.declared_by.is_some() {
-            return Err(ProbeError::Usage("--declared-by applies to query framing"));
+        if !matches!(self.entity, Entity::Framing | Entity::Parameters)
+            && self.declared_by.is_some()
+        {
+            return Err(ProbeError::Usage(
+                "--declared-by applies to query framing or parameters",
+            ));
         }
         if self.entity != Entity::Framing && self.description.is_some() {
             return Err(ProbeError::Usage("--description applies to query framing"));
@@ -344,6 +350,9 @@ impl Plan<'_> {
                 let mut row = json!({"record":f.id,"track":f.track_id,"sub_unit":i,"unit_id":id,
                     "kind":unit.kind,"target":unit.inspect_target,
                     "action":graph.action_for_unit(*id).map(|a| a.id.0)});
+                if let Some(activation) = s.parameter_activation(*id) {
+                    row["activation"] = json!(activation);
+                }
                 if let [range] = ranges {
                     row["range"] = json!(range);
                 } else {
@@ -352,6 +361,29 @@ impl Plan<'_> {
                 }
                 Some(row)
             }))),
+            Entity::Parameters => {
+                if let Some(id) = q.declared_by {
+                    let declarations = s.parameter_declarations(FrameId(id)).ok_or(
+                        ProbeError::Usage("expected a parameter declaration record"),
+                    )?;
+                    page.collect(declarations.iter().flat_map(|&declaration| {
+                        s.parameter_users(declaration).into_iter().flatten().filter_map(move |&unit| {
+                            let frame = s.frame(s.sub_unit(unit)?.frame_id)?;
+                            filter.matches(s, frame).then(|| json!({
+                                "declaration":declaration, "record":frame.id,
+                                "track":frame.track_id, "unit_id":unit,
+                            }))
+                        })
+                    }))
+                } else {
+                    page.collect(records().flat_map(|f| {
+                        s.parameter_declarations(f.id).into_iter().flatten().map(move |&declaration| json!({
+                            "record":f.id, "track":f.track_id, "declaration":declaration,
+                            "users":s.parameter_users(declaration).map_or(0, |users| users.len()),
+                        }))
+                    }))
+                }
+            }
             Entity::Configs => page.collect(records().flat_map(|f| {
                 let updates = graph.actions_for_record(f.id).filter_map(|a| match a.kind {
                     ActionKind::Configure(id) => graph.configuration(id),
