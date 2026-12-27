@@ -49,6 +49,17 @@ macro_rules! general_constraints {
             $(#[doc = $extra_doc] pub $extra: bool,)*
         }
 
+        #[cfg(test)]
+        const GENERAL_FLAGS: &[(&str, FieldSpec, &str)] = &[
+            $((stringify!($first), VvcGeneralConstraints::F.$first, $first_doc),)*
+            $((stringify!($second), VvcGeneralConstraints::F.$second, $second_doc),)*
+            $((stringify!($third), VvcGeneralConstraints::F.$third, $third_doc),)*
+        ];
+        #[cfg(test)]
+        const ADDITIONAL_FLAGS: &[(&str, FieldSpec, &str)] = &[
+            $((stringify!($extra), VvcAdditionalConstraints::F.$extra, $extra_doc),)*
+        ];
+
         impl VvcGeneralConstraints {
             fn decode(b: &mut impl BitCursor) -> VvcCodecResult<Self> {
                 let f = &Self::F;
@@ -263,5 +274,70 @@ impl VvcProfileTierLevel {
             sublayer_level_idc,
             general_sub_profile_idc,
         })
+    }
+}
+
+#[test]
+fn constraint_fields_retain_their_schema_and_summaries() {
+    use media_standards::H266_V4;
+    use wire_codec::{FieldRole, RefOrigin, RefRole};
+
+    let syntax = H266_V4.reference(RefRole::Syntax, Some("7.3.3.2"));
+    let semantics = H266_V4.reference(RefRole::Semantics, Some("7.4.4.2"));
+    let count = VvcGeneralConstraints::F
+        .gci_num_additional_bits
+        .descriptor();
+    assert_eq!(ADDITIONAL_FLAGS.len(), usize::from(GCI_EXTRA_FLAGS));
+    for (schema, key, flags) in [
+        (
+            VvcGeneralConstraints::SCHEMA,
+            "codec-vvc/general_constraints_info@1",
+            GENERAL_FLAGS,
+        ),
+        (
+            VvcAdditionalConstraints::SCHEMA,
+            "codec-vvc/additional_constraints@1",
+            ADDITIONAL_FLAGS,
+        ),
+    ] {
+        let root = schema.root.descriptor();
+        eprintln!("{}: {} generated fields", root.key, schema.items.len());
+        assert_eq!(root.key, key);
+        assert!(!flags.is_empty());
+        for &field in schema.items {
+            let role = if std::ptr::eq(field, count) {
+                FieldRole::Transient
+            } else {
+                FieldRole::Stored
+            };
+            assert_eq!(field.owner, Some(root));
+            assert_eq!(field.role, role);
+            assert_eq!(field.name, field.rust_name);
+            assert_eq!(field.key, format!("{key}.{}", field.name));
+            assert!(
+                field
+                    .semantics
+                    .summary
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "{}",
+                field.key
+            );
+            assert_eq!(
+                field
+                    .resolve(None)
+                    .sources()
+                    .map(|(origin, source)| (origin, *source))
+                    .collect::<Vec<_>>(),
+                [(RefOrigin::Schema, syntax), (RefOrigin::Schema, semantics)],
+                "{}",
+                field.key
+            );
+        }
+        for &(name, handle, summary) in flags {
+            let field = handle.descriptor();
+            assert!(schema.items.contains(&field), "{}", field.key);
+            assert_eq!(field.name, name);
+            assert_eq!(field.semantics.summary, Some(summary), "{}", field.key);
+        }
     }
 }
