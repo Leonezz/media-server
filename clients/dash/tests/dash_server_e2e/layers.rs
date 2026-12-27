@@ -48,7 +48,7 @@ async fn e2e_dash_rejected_live_layer_keeps_the_playable_queue() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     pull_during_switch("dynamic", "http://[/PRIVATE", "low").await;
     let first = logs.contents();
     assert_eq!(
@@ -232,7 +232,7 @@ async fn exercise_layer_probe<B: HttpClientBackend>() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(logs.writer())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
     let fallbacks = || logs.contents().matches("segmented.layer_fallback").count();
     for (body, immediate, failed_stage) in [
         (Some(random_access.as_slice()), true, None),

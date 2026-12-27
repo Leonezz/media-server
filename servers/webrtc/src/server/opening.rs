@@ -20,11 +20,10 @@ use server_utils::{auth::AuthProtocol, playback::LiveSubscription};
 use stream_center::{
     events::{
         NegotiationSnapshot, PublishRequest, RevisionPolicy, StreamTrackIds, SubscribeRequest,
-        TrackState,
     },
     stream_source::{PlayProtocol, PublishProtocol},
 };
-use stream_types::{EndpointInfo, StreamIdentifier, TrackSelection};
+use stream_types::{EndpointInfo, StreamIdentifier, TrackSelection, TrackState};
 use tokio::{sync::mpsc, time};
 use uuid::Uuid;
 use webrtc_formats::sdp_extension::rfc8830::Msid;

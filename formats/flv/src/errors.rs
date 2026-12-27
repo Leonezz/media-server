@@ -12,6 +12,10 @@ pub enum FLVError {
     Wire(#[from] WireCodecError),
     #[error("unknown signature: {0:?}")]
     UnknownSignature([u8; 3]),
+    #[error("invalid FLV header data offset {0}")]
+    InvalidDataOffset(u32),
+    #[error("PreviousTagSize is {actual} B, expected {expected} B")]
+    InvalidPreviousTagSize { expected: u32, actual: u32 },
     #[error("unknown flv tag type: {0}")]
     UnknownFLVTagType(u8),
     #[error("unknown audio sound format: {0}")]
@@ -77,6 +81,10 @@ impl Diagnostic for FLVError {
             Self::Wire(ref error) => return error.diagnostic(),
             Self::AMFError(ref error) => return error.diagnostic(),
             Self::UnknownSignature(_) => reason!("flv.signature"),
+            Self::InvalidDataOffset(actual) => reason!("flv.header_offset", actual),
+            Self::InvalidPreviousTagSize { expected, actual } => {
+                reason!("flv.previous_tag_size", expected, actual)
+            }
             Self::InconsistentHeader(_) => reason!("flv.inconsistent_header"),
             Self::UnexpectedValue(_) => reason!("flv.unexpected_value"),
             Self::UnknownFourCC(_) => reason!("flv.unknown_fourcc"),

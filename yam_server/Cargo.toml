@@ -46,6 +46,9 @@ ice-formats = { workspace = true }
 server-utils = { workspace = true, features = ["playback"] }
 stream-center = { workspace = true }
 stream-relay = { workspace = true }
+media-events = { workspace = true }
+media-event-dispatch = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 
 stream-types = { workspace = true }
 [dev-dependencies]
@@ -84,6 +87,7 @@ mp4-formats = { workspace = true }
 mpegps-adapter = { workspace = true }
 mpegps-formats = { workspace = true }
 mpegts-adapter = { workspace = true }
+mpegts-formats = { workspace = true }
 onvif-client = { workspace = true }
 onvif-formats = { workspace = true }
 p256 = { workspace = true }

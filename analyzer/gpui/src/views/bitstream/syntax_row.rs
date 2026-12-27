@@ -122,6 +122,16 @@ pub(super) fn render_syntax_row(
         format!("{offset} · {length} · {bits} bits")
     };
     let mut hint = format!("{path}  {ctx_val}  {meaning}\n{pos}");
+    let reading = analyzer_core::FieldExplanation::new(node);
+    let description = reading.description();
+    if !description.is_empty() {
+        hint.push('\n');
+        hint.push_str(&description);
+    }
+    if let Some(source) = reading.citation() {
+        hint.push('\n');
+        hint.push_str(&source);
+    }
     if let Some(child) = attachment {
         hint.push('\n');
         hint.push_str(&t!(

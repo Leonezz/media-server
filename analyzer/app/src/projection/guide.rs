@@ -2,7 +2,9 @@
 //! as the five views, including fields mounted inside a transport packet.
 use std::borrow::Cow;
 
-use analyzer_core::FrameKind;
+use analyzer_core::{
+    DiagnosticEvidence, FieldExplanation, FieldMeasurement, FrameKind, StateOrigin,
+};
 use rust_i18n::t;
 use wire_codec::SyntaxValue;
 
@@ -46,6 +48,14 @@ impl SessionState {
                 },
             );
         }
+        if let Some(boundary) = self.session.capture
+            && boundary.first_rejected.is_some()
+        {
+            return guide(
+                t!("guide_capture_limit"),
+                t!("guide_capture_limit_help", count = boundary.accepted_inputs),
+            );
+        }
         if self.live.is_live {
             return guide(
                 t!("guide_capture"),
@@ -78,17 +88,24 @@ impl SessionState {
         }
         match window.clock {
             Clock::Decode
-                if let Some(prev) = &window.previous
-                    && window.delta(Clock::Decode).is_some_and(|us| us < 0) =>
+                if let Some(DiagnosticEvidence::DecodeOrder {
+                    previous,
+                    previous_us,
+                    current_us,
+                }) = self
+                    .session
+                    .frame_diagnostics(p.id)
+                    .filter_map(|issue| issue.evidence)
+                    .find(|e| matches!(e, DiagnosticEvidence::DecodeOrder { .. })) =>
             {
                 guide(
                     t!("guide_dts_regression"),
                     t!(
                         "guide_dts_example",
-                        first = prev.id.0,
-                        dts = prev.readout(Clock::Decode),
+                        first = previous.0,
+                        dts = format_micros(previous_us),
                         second = p.id.0,
-                        next_dts = p.readout(Clock::Decode)
+                        next_dts = format_micros(current_us)
                     )
                     .into_owned(),
                 )
@@ -113,58 +130,6 @@ impl SessionState {
         }
     }
 
-    fn tag_guide(&self, node: &wire_codec::SyntaxNode) -> Option<ContextGuide> {
-        if self.session.format.layout() != analyzer_core::RecordLayout::Tags {
-            return None;
-        }
-        Some(match (node.name(), &node.value) {
-            ("composition_time", SyntaxValue::Int(offset)) => {
-                let body = self
-                    .inspected_frame()
-                    .and_then(|id| self.session.frame(id))
-                    .filter(|f| {
-                        f.cts_ms == *offset
-                            && matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
-                    })
-                    .map_or_else(
-                        || t!("guide_cts_signed", offset = offset : {:+}).into_owned(),
-                        |f| t!("guide_cts_example", offset = offset : {:+}, dts = f.dts_ms, pts = f.pts_ms).into_owned(),
-                    );
-                guide(t!("guide_cts"), body)
-            }
-            ("timestamp_low24" | "timestamp_extended", SyntaxValue::UInt(_))
-            | ("effective_timestamp_ms", SyntaxValue::Int(_)) => {
-                let value = self
-                    .inspected_frame()
-                    .and_then(|id| self.session.frame(id))
-                    .map_or_else(
-                        || t!("guide_milliseconds").into_owned(),
-                        |f| format!("{} ms", f.dts_ms),
-                    );
-                guide(
-                    t!("guide_flv_timestamp"),
-                    t!("guide_flv_clock", timestamp = value).into_owned(),
-                )
-            }
-            ("previous_tag_size", SyntaxValue::UInt(0)) => {
-                guide(t!("guide_prev_tag_size"), t!("guide_prev_tag_help"))
-            }
-            ("previous_tag_size", SyntaxValue::UInt(size)) => guide(
-                t!("guide_prev_tag_size"),
-                t!("guide_prev_tag_example", bytes = size).into_owned(),
-            ),
-            ("data_size", SyntaxValue::UInt(size))
-                if self.inspect_view.as_ref()?.tree.get(node.parent?)?.name() == "tag_header" =>
-            {
-                guide(
-                    t!("guide_flv_data"),
-                    t!("guide_flv_data_help", bytes = size, total = size + 11).into_owned(),
-                )
-            }
-            _ => return None,
-        })
-    }
-
     fn field_guide(&self) -> ContextGuide {
         let selected = self
             .inspect_view
@@ -177,88 +142,119 @@ impl SessionState {
                 guide(t!("guide_trace_bytes"), t!("guide_trace_help"))
             };
         };
-        if let Some(guide) = self.tag_guide(node) {
-            return guide;
+        let reading = FieldExplanation::new(node);
+        if matches!(
+            node.value,
+            SyntaxValue::OmittedRange { .. } | SyntaxValue::Incomplete
+        ) {
+            return self.syntax_guide(node, &reading);
         }
+        let mut result = match reading.measurement {
+            Some(FieldMeasurement::PayloadBytes(declared)) => self.payload_guide(node, declared),
+            Some(FieldMeasurement::CompositionOffsetMs(offset)) => {
+                let clocks = self.inspected_frame().and_then(|id| {
+                    self.inspect_view
+                        .as_ref()?
+                        .composition_clock(&self.session, id, node.id)
+                });
+                let body = clocks.map_or_else(
+                    || t!("guide_cts_signed", offset = offset : {:+}).into_owned(),
+                    |clock| t!("guide_cts_example", offset = offset : {:+}, dts = clock.dts_ms, pts = clock.pts_ms).into_owned(),
+                );
+                guide(t!("guide_cts"), body)
+            }
+            None => self.syntax_guide(node, &reading),
+        };
+        if let Some(context) = self.prefix_context(node.id) {
+            result.body.push(' ');
+            result.body.push_str(&context);
+        }
+        let description = reading.description();
+        if !description.is_empty() {
+            if !result.body.is_empty() {
+                result.body.push(' ');
+            }
+            result.body.push_str(&description);
+        }
+        if let Some(citation) = reading.citation() {
+            result.body.push_str(" · ");
+            result.body.push_str(&citation);
+        }
+        result
+    }
+
+    /// Localize only the state owner’s recorded decision. The workbench
+    /// and terminal share the same field identity and origin checks.
+    pub fn prefix_context(&self, field: wire_codec::NodeId) -> Option<String> {
+        let context = self.inspect_view.as_ref()?.prefix_context(
+            &self.session,
+            self.inspected_frame()?,
+            field,
+        )?;
+        let state = context.binding.state;
+        let mut text = match state.origin {
+            StateOrigin::Declared { record } => {
+                t!(
+                    "guide_prefix_declared",
+                    frame = record.0,
+                    width = state.value
+                )
+            }
+            StateOrigin::Fallback => t!("guide_prefix_fallback", width = state.value),
+        }
+        .into_owned();
+        if let Some(rejected) = context.last_rejection {
+            text.push(' ');
+            text.push_str(&t!("guide_prefix_rejected", frame = rejected.record.0));
+        }
+        Some(text)
+    }
+
+    fn payload_guide(&self, node: &wire_codec::SyntaxNode, declared: u64) -> ContextGuide {
+        if let Some((id, lengths)) = self.damaged_length()
+            && id == node.id
+        {
+            let spans = self.inspect_view.as_ref().map_or(0, |view| {
+                self.byte_projection(view)
+                    .display_ranges(node.span.byte_range())
+                    .len()
+            });
+            let split = if spans > 1 {
+                t!("guide_split", count = spans).into_owned()
+            } else {
+                String::new()
+            };
+            let prefix = node.span.byte_range().len();
+            return guide(
+                t!("guide_payload_short"),
+                t!(
+                    "guide_payload_short_help",
+                    split = split,
+                    hex = format_args!("{declared:0width$X}", width = prefix * 2),
+                    declared = declared,
+                    available = lengths.available_bytes.value,
+                    prefix = prefix,
+                    missing = lengths.missing_bytes.value
+                )
+                .into_owned(),
+            );
+        }
+        guide(
+            t!("guide_payload_length"),
+            t!("guide_payload_length_help", hex = declared : {:X}, bytes = declared).into_owned(),
+        )
+    }
+
+    fn syntax_guide(
+        &self,
+        node: &wire_codec::SyntaxNode,
+        reading: &FieldExplanation,
+    ) -> ContextGuide {
         let bits = node.span.effective_bits;
-        match (node.name(), &node.value) {
-            ("chunk_size", SyntaxValue::UInt(0)) => {
-                guide(t!("guide_last_chunk"), t!("guide_last_chunk_help"))
-            }
-            ("chunk_size", SyntaxValue::UInt(size)) => guide(
-                t!("guide_chunk_size"),
-                t!("guide_chunk_size_help", hex = size : {:X}, bytes = size).into_owned(),
-            ),
-            ("chunk_data", _) => guide(t!("guide_chunk"), t!("guide_chunk_help")),
-            ("chunk_delimiter" | "crlf", _) => {
-                guide(t!("guide_delimiter"), t!("guide_delimiter_help"))
-            }
-            ("nal_unit_type", SyntaxValue::UInt(value)) => {
-                let meaning = node
-                    .meaning
-                    .as_deref()
-                    .map_or(String::new(), |m| format!(" ({m})"));
-                guide(
-                    t!("guide_nal_type"),
-                    t!(
-                        "guide_nal_type_help",
-                        bits = bits,
-                        value = value,
-                        meaning = meaning
-                    )
-                    .into_owned(),
-                )
-            }
-            ("nalu_length", SyntaxValue::UInt(declared)) => {
-                if let Some((id, _, available)) = self.damaged_length()
-                    && id == node.id
-                {
-                    let spans = self
-                        .inspect_view
-                        .as_ref()
-                        .map(|view| {
-                            self.byte_projection(view)
-                                .display_ranges(node.span.byte_range())
-                                .len()
-                        })
-                        .unwrap_or_default();
-                    let split = if spans > 1 {
-                        t!("guide_split", count = spans).into_owned()
-                    } else {
-                        String::new()
-                    };
-                    return guide(
-                        t!("guide_nal_short"),
-                        t!(
-                            "guide_nal_short_help",
-                            split = split,
-                            hex = format_args!(
-                                "{declared:0width$X}",
-                                width = node.span.byte_range().len() * 2
-                            ),
-                            declared = declared,
-                            available = available,
-                            prefix = node.span.byte_range().len(),
-                            missing = declared - available as u64
-                        )
-                        .into_owned(),
-                    );
-                }
-                guide(
-                    t!("guide_nal_prefix"),
-                    t!(
-                        "guide_nal_prefix_help",
-                        bytes = declared,
-                        prefix = node.span.byte_range().len()
-                    )
-                    .into_owned(),
-                )
-            }
-            (_, SyntaxValue::Incomplete) => {
-                guide(t!("guide_incomplete"), t!("guide_incomplete_help"))
-            }
-            (_, SyntaxValue::Group) => guide(t!("guide_nested"), t!("guide_nested_help")),
-            (_, SyntaxValue::OmittedRange { .. })
+        match &node.value {
+            SyntaxValue::Incomplete => guide(t!("guide_incomplete"), t!("guide_incomplete_help")),
+            SyntaxValue::Group => guide(t!("guide_nested"), t!("guide_nested_help")),
+            SyntaxValue::OmittedRange { .. }
                 if self
                     .inspect_view
                     .as_ref()
@@ -266,7 +262,7 @@ impl SessionState {
             {
                 guide(t!("guide_omitted_symbols"), t!("bitstream_folded_fields"))
             }
-            (_, SyntaxValue::OmittedRange { .. })
+            SyntaxValue::OmittedRange { .. }
                 if self
                     .inspect_view
                     .as_ref()
@@ -274,14 +270,11 @@ impl SessionState {
             {
                 guide(t!("guide_omitted_range"), t!("bitstream_expand_budget"))
             }
-            (
-                _,
-                SyntaxValue::OmittedRange {
-                    start_index,
-                    end_index,
-                    total,
-                },
-            ) if self
+            SyntaxValue::OmittedRange {
+                start_index,
+                end_index,
+                total,
+            } if self
                 .inspect_view
                 .as_ref()
                 .is_some_and(|v| v.tree.nodes.iter().any(|n| n.parent == Some(node.id))) =>
@@ -297,14 +290,11 @@ impl SessionState {
                     .into_owned(),
                 )
             }
-            (
-                _,
-                SyntaxValue::OmittedRange {
-                    start_index,
-                    end_index,
-                    total,
-                },
-            ) => guide(
+            SyntaxValue::OmittedRange {
+                start_index,
+                end_index,
+                total,
+            } => guide(
                 t!("guide_omitted_range"),
                 t!(
                     "guide_omitted_range_help",
@@ -314,6 +304,19 @@ impl SessionState {
                 )
                 .into_owned(),
             ),
+            _ if node.doc().is_some() || reading.definition.value.is_some() => {
+                let reading = match node.value {
+                    SyntaxValue::Int(_)
+                    | SyntaxValue::UInt(_)
+                    | SyntaxValue::Bool(_)
+                    | SyntaxValue::Float(_) => {
+                        let unit = node.unit().map_or(String::new(), |unit| format!(" {unit}"));
+                        format!("{}{unit}", node.formatted_value())
+                    }
+                    _ => String::new(),
+                };
+                guide(node.display_name(), reading)
+            }
             _ if bits == 0 && node.coding == wire_codec::BitCoding::Arithmetic => {
                 guide(t!("bitstream_arithmetic"), t!("guide_arithmetic_help"))
             }
@@ -408,16 +411,57 @@ mod tests {
     }
 
     #[test]
+    fn a_rejection_is_visible_before_and_after_the_capture_worker_exits() {
+        use analyzer_core::{
+            CaptureBoundary, CaptureEnd, CaptureInput, CaptureLimit, CaptureLimits,
+            CaptureRejection, CaptureUsage,
+        };
+
+        let (mut engine, _) = example();
+        let tab = engine.active_tab_mut();
+        tab.analysis_view = AnalysisView::Overview;
+        for end in [None, Some(CaptureEnd::Limit)] {
+            tab.live.is_live = end.is_none();
+            std::sync::Arc::make_mut(&mut tab.session).capture = Some(CaptureBoundary {
+                usage: CaptureUsage {
+                    bytes: 100,
+                    records: 5,
+                    limits: CaptureLimits {
+                        max_bytes: 100,
+                        max_records: 10,
+                    },
+                },
+                accepted_inputs: 3,
+                first_rejected: Some(CaptureRejection {
+                    input: CaptureInput::ChunkData,
+                    exceeded: CaptureLimit::Bytes,
+                    bytes: 10,
+                    records: Some(1),
+                }),
+                end,
+            });
+            let guide = tab.context_guide();
+            assert_eq!(guide.title, "Capture limit reached");
+            assert!(guide.body.contains("accepted 3 inputs"));
+        }
+    }
+
+    #[test]
     fn guide_reads_the_actual_chunk_size_and_nested_shortfall_without_navigating() {
         let (mut engine, frame) = example();
         engine.reduce(AppCommand::TraceFrame { frame, http: true });
         let tab = engine.active_tab();
         let position = tab.current_position();
         let guide = tab.context_guide();
-        assert_eq!(guide.title, "Incomplete NAL unit");
+        assert_eq!(guide.title, "Incomplete payload");
         assert!(guide.body.contains("4 B length field in 2 segments"));
         assert!(guide.body.contains("needs 60 B more"));
         assert!(guide.body.contains("0x00000040"));
+        assert!(
+            guide
+                .body
+                .contains("Record #1 sets this length field to 4 B")
+        );
         assert_eq!(tab.current_position(), position);
 
         engine.reduce(AppCommand::LeavePacket);
@@ -434,9 +478,12 @@ mod tests {
         };
         engine.reduce(AppCommand::SelectSyntaxNode(node.id));
         let guide = engine.active_tab().context_guide();
-        assert!(guide.body.contains(&format!(
-            "0x{bytes:X} means the following data spans {bytes} B"
-        )));
+        assert!(!guide.body.contains("sets this length field"));
+        assert!(
+            guide
+                .body
+                .contains(&format!("0x{bytes:X} declares a payload of {bytes} B"))
+        );
     }
 
     #[test]

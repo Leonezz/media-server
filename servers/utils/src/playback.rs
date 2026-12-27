@@ -9,14 +9,13 @@ use std::{
 
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::{
-        PublicationKey, PublicationTracks, StreamDescription, SubscribeRequest, Subscription,
-    },
+    events::{PublicationTracks, StreamDescription, SubscribeRequest, Subscription},
     stream_center::StreamCenterHandle,
     stream_source::PlayProtocol,
 };
 use stream_types::{
-    EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier, TrackSelection,
+    EndpointInfo, PlaybackOptions, PublicAttributes, PublicationKey, StreamIdentifier,
+    TrackSelection,
 };
 use tokio::sync::SemaphorePermit;
 

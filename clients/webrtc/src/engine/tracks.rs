@@ -303,9 +303,11 @@ impl TrackSetup<'_> {
                 });
                 Ok(())
             };
-            if v.simulcast_layers.len() >= 2 {
+            if !v.simulcast_layers.is_empty() {
                 for layer in &v.simulcast_layers {
-                    if let Some(ssrc) = layer.ssrc {
+                    if !layer.paused
+                        && let Some(ssrc) = layer.ssrc
+                    {
                         add_layer(
                             Some(layer.rid.clone()),
                             ssrc,
