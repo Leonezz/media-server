@@ -145,6 +145,7 @@ pub(super) struct MoviePlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditImpact {
     Intact,
+    Retimed,
     Excluded,
     Trimmed,
     Unsupported(&'static str),
@@ -204,6 +205,11 @@ impl TrackIndex {
                 Some(Mp4VideoEdit::Excluded) => EditImpact::Excluded,
                 Some(Mp4VideoEdit::Visible { trimmed: true, .. }) => EditImpact::Trimmed,
                 Some(Mp4VideoEdit::Unsupported(reason)) => EditImpact::Unsupported(reason),
+                Some(Mp4VideoEdit::Visible { .. })
+                    if draft.container_configs.mp4.needs_retiming(r) =>
+                {
+                    EditImpact::Retimed
+                }
                 _ => EditImpact::Intact,
             };
             if self
@@ -307,6 +313,10 @@ impl TrackIndex {
             excluded = matches!(impact, EditImpact::Excluded) && id <= requested;
             let reason = match impact {
                 EditImpact::Intact => continue,
+                EditImpact::Retimed => {
+                    needed |= !matches!(target, ExportTarget::Av2AnnexB(_));
+                    continue;
+                }
                 EditImpact::Unsupported(reason) => reason,
                 _ if !matches!(target, ExportTarget::Av2AnnexB(_)) => {
                     needed = true;

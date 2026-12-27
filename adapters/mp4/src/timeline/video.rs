@@ -212,7 +212,12 @@ impl VideoEdit {
         Ok((skip, span))
     }
 
-    pub(crate) fn composition_end(&self, clock: SampleClock) -> Option<i128> {
+    /// Exclusive end on the original media clock, before applying the edit.
+    /// A reordered sample needs a bound composition table or a known media end.
+    pub fn composition_end(&self, clock: SampleClock) -> Option<i128> {
+        if clock.timescale != self.media_scale || clock.composition_offset == i64::from(i32::MIN) {
+            return None;
+        }
         let cts = clock.pts();
         match self.composition.binary_search(&cts) {
             Ok(i) => self
@@ -480,10 +485,9 @@ mod tests {
         edit.bind_samples(&samples).unwrap();
         let mut timing = VideoClipTiming::new(0);
         timing.push(samples[0].clock, 0, 0).unwrap();
-        assert_eq!(
-            timing.finish(&edit, None).unwrap(),
-            VideoPresentation::try_new(10_000_000, 20_000_000).unwrap()
-        );
+        let mut expected = VideoPresentation::try_new(10_000_000, 20_000_000).unwrap();
+        expected.media_span = std::num::NonZeroU64::new(2700);
+        assert_eq!(timing.finish(&edit, None).unwrap(), expected);
     }
 
     #[test]

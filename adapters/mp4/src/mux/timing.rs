@@ -29,14 +29,13 @@ pub struct RemuxAudioStart {
 
 /// Constant-space preflight for a video cut requiring a presentation edit.
 /// Track the source composition interval separately from the output stts/ctts
-/// clocks. Only the final decode delta comes from the original sample duration.
+/// clocks. The final presented picture need not be the final decoded picture.
 pub struct VideoClipTiming {
     first_dts_ns: u64,
     source_first: i128,
-    latest: Option<SampleClock>,
+    latest: Option<(SampleClock, i128)>,
     first: i128,
-    end: i128,
-    last: Option<(u64, i128, SampleClock)>,
+    last: Option<(u64, SampleClock)>,
 }
 
 impl VideoClipTiming {
@@ -46,7 +45,6 @@ impl VideoClipTiming {
             source_first: i128::MAX,
             latest: None,
             first: i128::MAX,
-            end: i128::MIN,
             last: None,
         }
     }
@@ -69,7 +67,7 @@ impl VideoClipTiming {
             i128::from(pts_ns) - i128::from(self.first_dts_ns),
             VIDEO_TIMESCALE,
         ));
-        if let Some((previous, previous_pts, prior)) = self.last {
+        if let Some((previous, prior)) = self.last {
             let delta = dts
                 .checked_sub(previous)
                 .and_then(|n| u32::try_from(n).ok())
@@ -77,14 +75,16 @@ impl VideoClipTiming {
             if clock.timescale != prior.timescale || delta == 0 {
                 return Err(invalid());
             }
-            self.end = self.end.max(previous_pts + i128::from(delta));
         }
         self.first = self.first.min(pts);
         self.source_first = self.source_first.min(clock.pts());
-        if self.latest.is_none_or(|prior| clock.pts() > prior.pts()) {
-            self.latest = Some(clock);
+        if self
+            .latest
+            .is_none_or(|(prior, _)| clock.pts() > prior.pts())
+        {
+            self.latest = Some((clock, pts));
         }
-        self.last = Some((dts, pts, clock));
+        self.last = Some((dts, clock));
         Ok(())
     }
 
@@ -98,18 +98,32 @@ impl VideoClipTiming {
                 "video edit requires a known final sample duration".into(),
             )
         };
-        let (_, pts, clock) = self.last.ok_or_else(unknown)?;
-        let duration = crate::timeline::u_ticks_to_ns(u64::from(clock.duration), clock.timescale);
-        let last_end = pts + i128::from(video_duration(duration)?.ok_or_else(unknown)?);
-        let end = self
-            .latest
-            .and_then(|last| edit.composition_end(last))
+        let (latest, pts) = self.latest.ok_or_else(unknown)?;
+        let end = edit.composition_end(latest).ok_or_else(unknown)?;
+        // The next CTS can lie outside this cut. Keep the full picture in
+        // mdhd and apply clipping in elst. Round the exclusive bound up.
+        let ticks = u128::try_from(end - self.source_first)
+            .map_err(|_| unknown())?
+            .checked_mul(u128::from(VIDEO_TIMESCALE))
+            .ok_or_else(unknown)?
+            .div_ceil(u128::from(latest.timescale.get()));
+        let media_span = u64::try_from(ticks)
+            .ok()
+            .and_then(NonZeroU64::new)
             .ok_or_else(unknown)?;
+        let delta = self.first + i128::from(media_span.get()) - pts;
+        if delta <= 0
+            || (self.last.is_some_and(|(_, c)| c.pts() == latest.pts())
+                && delta > i128::from(u32::MAX))
+        {
+            return Err(unknown());
+        }
         let (skip, span) = edit
             .clip_ns(self.source_first, end)
             .map_err(|e| Mp4AdapterError::InvalidSampleTable(e.reason().into()))?;
-        let plan = VideoPresentation::try_new(skip, span)?;
-        plan.check_span((self.end.max(last_end) - self.first) as u128)?;
+        let mut plan = VideoPresentation::try_new(skip, span)?;
+        plan.check_span(ticks)?;
+        plan.media_span = Some(media_span);
         let audio = if let Some(start) = audio {
             let video = i128::from(self.first_dts_ns)
                 + i128::from(skip)
@@ -283,21 +297,54 @@ pub(super) struct SampleTimings {
 
 impl SampleTimings {
     /// Use the same deltas and composition offsets as stts/ctts, including
-    /// in a reordered tail. A track without offsets needs no additional scan.
-    pub(super) fn presentation_bounds(&self) -> (i128, i128) {
-        let Some((_, offsets)) = &self.ctts else {
-            return (0, i128::from(self.total_duration));
-        };
+    /// in a reordered tail. A linear track without an override needs no scan.
+    pub(super) fn presentation_bounds(
+        &mut self,
+        media_span: Option<NonZeroU64>,
+    ) -> Mp4AdapterResult<(i128, i128)> {
+        if self.ctts.is_none() && media_span.is_none() {
+            return Ok((0, i128::from(self.total_duration)));
+        }
         let mut first = i128::MAX;
         let mut end = i128::MIN;
+        let mut latest = i128::MIN;
+        let mut last = i128::MIN;
         let mut dts = 0;
-        for (&duration, &offset) in self.durations.iter().zip(offsets) {
+        for (index, &duration) in self.durations.iter().enumerate() {
+            let offset = self.ctts.as_ref().map_or(0, |(_, offsets)| offsets[index]);
             let pts = dts + i128::from(offset);
             first = first.min(pts);
-            end = end.max(pts + i128::from(duration));
+            if pts >= latest {
+                latest = pts;
+                end = pts + i128::from(duration);
+            }
+            last = pts;
             dts += i128::from(duration);
         }
-        (first, end)
+        if let Some(span) = media_span {
+            let invalid = || {
+                Mp4AdapterError::InvalidSampleTable(
+                    "video composition end is inconsistent with the selected samples".into(),
+                )
+            };
+            end = first
+                .checked_add(i128::from(span.get()))
+                .filter(|&v| v > latest)
+                .ok_or_else(invalid)?;
+            // ISO/IEC 14496-12 §8.6.1.2.3 only ties the final STTS delta
+            // to mdhd when the last decode sample also presents last.
+            if last == latest {
+                let duration = self.durations.last_mut().ok_or_else(invalid)?;
+                let delta = u32::try_from(end - latest).map_err(|_| invalid())?;
+                self.total_duration = self
+                    .total_duration
+                    .checked_sub(u64::from(*duration))
+                    .and_then(|t| t.checked_add(u64::from(delta)))
+                    .ok_or_else(invalid)?;
+                *duration = delta;
+            }
+        }
+        Ok((first, end))
     }
 }
 

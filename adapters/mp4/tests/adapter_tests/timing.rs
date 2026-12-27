@@ -105,7 +105,21 @@ fn delayed_b_frames_are_inside_the_mp4_presentation_edit_through_eos() {
             media.media_time as u64 + media.segment_duration * 90_000 / 48_000 >= end,
             "an edit ending at the last DTS trims presented pictures"
         );
-        assert_eq!(track.mdia.mdhd.duration, count * 750);
+        // mdhd includes the two-frame composition lead. stts still
+        // describes just the coded samples on the decode timeline.
+        assert_eq!(track.mdia.mdhd.duration, end);
+        assert_eq!(
+            track
+                .mdia
+                .minf
+                .stbl
+                .stts
+                .entries
+                .iter()
+                .map(|e| u64::from(e.sample_count) * u64::from(e.sample_delta))
+                .sum::<u64>(),
+            count * 750
+        );
         assert_eq!(media.media_time, 1_500);
         assert_eq!(movie.mvhd.timescale.get(), 48_000);
         assert_eq!(edits[0].segment_duration, 1_024);
@@ -195,7 +209,7 @@ fn negative_cts_bframe_and_tkhd_delay_duration_and_esds_es_id_zero() {
     // Audio starts at 0 ms. Video's B-frame presents at 166.67 ms (before
     // the IDR's 200 ms DTS) and the IDR ends at 300 ms, so ctts shifts by +3000
     // ticks (CT' in [0, 12000)). At 48 kHz the edit takes exactly 8,000 ticks.
-    assert_eq!(v_trak.mdia.mdhd.duration, 6_000);
+    assert_eq!(v_trak.mdia.mdhd.duration, 12_000);
     assert_eq!(moov.mvhd.timescale.get(), 48_000);
     assert_eq!(v_trak.tkhd.duration, 14_400);
     let edits = &v_trak.edts.as_ref().unwrap().elst.as_ref().unwrap().entries;

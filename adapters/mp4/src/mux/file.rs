@@ -143,6 +143,9 @@ pub struct RemuxSample {
 pub struct VideoPresentation {
     skip_ns: u64,
     span_ns: NonZeroU64,
+    // Untrimmed extent of the selected pictures, in output media ticks.
+    // Remux knows this even when the last STTS delta is arbitrary.
+    pub(crate) media_span: Option<NonZeroU64>,
 }
 
 impl VideoPresentation {
@@ -165,7 +168,11 @@ impl VideoPresentation {
                 "video edit start falls between output media ticks".into(),
             ));
         }
-        Ok(Self { skip_ns, span_ns })
+        Ok(Self {
+            skip_ns,
+            span_ns,
+            media_span: None,
+        })
     }
 
     /// Audio contributes its output sample rate and the absolute difference,
@@ -212,19 +219,13 @@ impl VideoPresentation {
         Ok(())
     }
 
-    fn apply(self, plan: &mut PreparedTrackTiming) -> Mp4AdapterResult<u64> {
+    fn apply(self, plan: &mut PreparedTrackTiming) -> Mp4AdapterResult<()> {
         self.check_span(plan.span_ticks)?;
         let overflow = || {
             Mp4AdapterError::InvalidSampleTable("video edit exceeds the output media clock".into())
         };
         let skip =
             u128::from(self.skip_ns) * u128::from(VIDEO_TIMESCALE) / u128::from(Self::SECOND);
-        // mdhd covers the entire composition timeline, including pre-roll.
-        let media_end = u64::try_from(plan.media_time)
-            .ok()
-            .zip(u64::try_from(plan.span_ticks).ok())
-            .and_then(|(first, span)| first.checked_add(span))
-            .ok_or_else(overflow)?;
         plan.media_time = plan
             .media_time
             .checked_add(i64::try_from(skip).map_err(|_| overflow())?)
@@ -233,13 +234,15 @@ impl VideoPresentation {
             .first_pts_ns
             .checked_add(i128::from(self.skip_ns))
             .ok_or_else(overflow)?;
-        Ok(media_end)
+        Ok(())
     }
 }
 
 struct PreparedTrackTiming {
     timings: SampleTimings,
     timescale: NonZeroU32,
+    // mdhd covers the entire composition timeline, before applying elst.
+    media_end: u64,
     first_pts_ns: i128,
     media_time: i64,
     span_ticks: u128,
@@ -250,6 +253,7 @@ fn prepare_track_timing(
     first_dts_ns: u64,
     fallback_dur: u32,
     timescale: NonZeroU32,
+    media_span: Option<NonZeroU64>,
 ) -> Mp4AdapterResult<PreparedTrackTiming> {
     let overflow = || Mp4AdapterError::InvalidSampleTable("track presentation overflow".into());
     let sample_points: Vec<(u64, i64, Option<u32>)> = samples
@@ -257,7 +261,7 @@ fn prepare_track_timing(
         .map(|s| (s.dts_ticks, s.pts_ticks, s.intrinsic_duration_ticks))
         .collect();
     let mut timings = compute_sample_timings(&sample_points, fallback_dur, None)?;
-    let (first, end) = timings.presentation_bounds();
+    let (first, end) = timings.presentation_bounds(media_span)?;
     let first_offset_ns = rescale_signed_ticks_to_ns(first, timescale)?;
     let first_pts_ns = i128::from(first_dts_ns)
         .checked_add(first_offset_ns)
@@ -293,6 +297,7 @@ fn prepare_track_timing(
     Ok(PreparedTrackTiming {
         timings,
         timescale,
+        media_end: u64::try_from(i128::from(media_time) + (end - first)).map_err(|_| overflow())?,
         first_pts_ns,
         media_time,
         span_ticks,
@@ -931,6 +936,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 self.video_first_dts_ns.unwrap_or(0),
                 self.video_cadence.step_ticks(VIDEO_TIMESCALE),
                 timescale,
+                self.video_presentation.and_then(|p| p.media_span),
             )?)
         } else {
             None
@@ -943,6 +949,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 self.audio_first_dts_ns.unwrap_or(0),
                 acfg.default_sample_ticks.max(1),
                 acfg.timescale,
+                None,
             )?)
         } else {
             None
@@ -964,11 +971,11 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             plan.span_ticks =
                 u128::from(edit.duration.map_or(available, |d| d.get().min(available)));
         }
-        let (movie_scale, video_media_end) = if let Some(edit) = self.video_presentation {
+        let movie_scale = if let Some(edit) = self.video_presentation {
             let plan = video_plan.as_mut().ok_or_else(|| {
                 Mp4AdapterError::InvalidSampleTable("video edit requires video samples".into())
             })?;
-            let end = edit.apply(plan)?;
+            edit.apply(plan)?;
             let audio = audio_plan
                 .as_ref()
                 .map(|audio| {
@@ -979,16 +986,13 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     Ok::<_, Mp4AdapterError>((audio.timescale, delta))
                 })
                 .transpose()?;
-            (edit.movie_timescale(audio)?, Some(end))
+            edit.movie_timescale(audio)?
         } else {
             // An audio track can start a fraction of a millisecond after
             // the video. Keep the edit delay on its native sample clock.
-            (
-                audio_plan.as_ref().map_or_else(
-                    || NonZeroU32::new(MOVIE_TIMESCALE).unwrap(),
-                    |plan| plan.timescale,
-                ),
-                None,
+            audio_plan.as_ref().map_or_else(
+                || NonZeroU32::new(MOVIE_TIMESCALE).unwrap(),
+                |plan| plan.timescale,
             )
         };
         let movie_first_pts_ns = [
@@ -1015,10 +1019,10 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             )?;
             let SampleTimings {
                 durations,
-                total_duration: media_duration_ticks,
                 ctts: ctts_info,
+                ..
             } = plan.timings;
-            let media_duration_ticks = video_media_end.unwrap_or(media_duration_ticks);
+            let media_duration_ticks = plan.media_end;
             max_movie_duration = max_movie_duration.max(tkhd_duration);
 
             let sizes: Vec<u32> = self.video_samples.iter().map(|s| s.size).collect();

@@ -3,7 +3,7 @@
 use super::*;
 use analyzer_inputs::{
     FrameId, FrameKind, Inputs, Movie, Mp4VideoEdit,
-    demo::{build_edited_av2_mp4, build_edited_av2_mp4_with_aac},
+    demo::{build_edited_av2_mp4, build_edited_av2_mp4_with_aac, build_vfr_av2_mp4},
 };
 
 fn source(dir: &tempfile::TempDir, edits: &[(u64, i64)]) -> String {
@@ -474,4 +474,115 @@ fn mp4_edit_rebases_the_audible_head_and_visible_interval_together() {
         &["--records", &format!("0..{count}")],
     );
     check(&out);
+}
+
+fn check_vfr_clip(
+    cts: [i32; 3],
+    media_end: u64,
+    edit: (u64, i64),
+    duration_ms: u64,
+    reordered: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("variable.mp4");
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, build_vfr_av2_mp4(&[edit], reordered, cts, media_end)).unwrap();
+    let visible = |input: &str| {
+        let query = report(&[
+            "query",
+            "displays",
+            input,
+            "--clock",
+            "pts",
+            "--from",
+            "0ms",
+            "--to",
+            &format!("{duration_ms}ms"),
+        ]);
+        let rows = query["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{input}");
+        assert_eq!(rows[0]["pts_us"], 0);
+        let producer = FrameId(rows[0]["origin_record"].as_u64().unwrap() as u32);
+        let recording = Inputs::open_file(input).unwrap();
+        let cut = edit.1 > i64::from(cts[usize::from(reordered)]);
+        let projected = recording.mp4_video_edit(producer);
+        // An intact, rebased key can also be represented directly in STTS.
+        if input == path || cut || projected.is_some() {
+            let Some(Mp4VideoEdit::Visible {
+                start_ns,
+                end_ns,
+                trimmed,
+            }) = projected
+            else {
+                panic!("{input} CTS {cts:?} {projected:?}");
+            };
+            assert_eq!(
+                (start_ns, end_ns),
+                (0, Some(duration_ms * 1_000_000)),
+                "{input} CTS {cts:?}"
+            );
+            if input == path {
+                assert_eq!(trimmed, cut);
+            }
+        }
+        let timing = report(&["query", "timing", input]);
+        let row = timing["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["record"] == producer.0)
+            .unwrap();
+        assert_eq!(row["duration_ms"], duration_ms, "{input} CTS {cts:?}");
+    };
+    visible(path);
+    let out = copy_movie(
+        &dir,
+        "cut.mp4",
+        path,
+        &[
+            "--clock",
+            "pts",
+            "--from",
+            "0ms",
+            "--to",
+            &format!("{duration_ms}ms"),
+        ],
+    );
+    let copied = samples(&out);
+    assert_eq!(copied.len(), if reordered { 3 } else { 1 });
+    assert_eq!(displays(&out), [(copied.last().unwrap().0.0, 0)]);
+    visible(&out);
+}
+
+#[test]
+fn mp4_edit_uses_the_next_composition_instant_for_a_partial_vfr_selection() {
+    // The same 40 ms STTS delta covers 20 ms or 60 ms on the movie timeline.
+    // A 10 ms head trim must leave exactly 10 ms or 50 ms of the first key.
+    check_vfr_clip([0, 20, 80], 120, (50, 10), 10, false);
+    check_vfr_clip([0, 60, 80], 120, (60, 10), 50, false);
+    check_vfr_clip([40, 100, 120], 160, (60, 50), 50, false);
+}
+
+#[test]
+fn mp4_edit_keeps_the_last_vfr_picture_until_the_media_end_after_reordering() {
+    // The second decoded sample is the last to be shown. The third one
+    // releases it, but its own decode delta cannot determine the end.
+    check_vfr_clip([0, 90, 40], 160, (60, 100), 60, true);
+}
+
+#[test]
+fn mp4_edit_preserves_an_intact_vfr_picture_without_copying_the_next_sample() {
+    // No cut goes through the selected key. Omitting the source edit must
+    // not substitute its 40 ms decoding interval for its display duration.
+    check_vfr_clip([0, 20, 80], 120, (50, 0), 20, false);
+    check_vfr_clip([0, 60, 80], 120, (100, 0), 60, false);
+    check_vfr_clip([40, 100, 120], 160, (100, 40), 60, false);
+}
+
+#[test]
+fn mp4_edit_retains_a_full_key_when_every_sample_has_the_same_positive_ctts() {
+    // Even when STTS gives the exact display duration, mdhd must include
+    // the interval before the first sample's composition timestamp.
+    check_vfr_clip([5, 45, 85], 125, (120, 5), 40, false);
+    check_vfr_clip([40, 80, 120], 160, (120, 40), 40, false);
 }

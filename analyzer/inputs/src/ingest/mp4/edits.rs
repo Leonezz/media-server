@@ -106,6 +106,19 @@ fn align(edit: Mp4VideoEdit, delta: i128) -> Mp4VideoEdit {
 }
 
 impl Mp4Records {
+    /// An intact VFR picture can outlast its decoding interval, or finish
+    /// earlier. The next composition timestamp may be outside a later cut.
+    pub(crate) fn needs_retiming(&self, record: &Mp4Record) -> bool {
+        let Some(clock) = record.clock() else {
+            return false;
+        };
+        self.video_edits
+            .get(&(record.init, record.source.track_id))
+            .and_then(|entry| entry.as_ref().ok())
+            .and_then(|edit| edit.composition_end(clock))
+            .is_some_and(|end| end - clock.pts() != i128::from(clock.duration))
+    }
+
     /// The source edit precedes any alignment by a segmented client.
     pub(crate) fn video_edit(&self, record: &Mp4Record) -> Option<Mp4VideoEdit> {
         let clock = record.clock()?;

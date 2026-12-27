@@ -552,7 +552,7 @@ pub fn build_av2_mp4(entry: Av2SampleEntryKind, fragmented: bool) -> Bytes {
 /// Every edit is a (duration, media time) pair in milliseconds.
 #[cfg(any(test, feature = "test-support"))]
 pub fn build_edited_av2_mp4(edits: &[(u64, i64)], reordered: bool) -> Bytes {
-    edited_av2_mp4(edits, reordered, None)
+    edited_av2_mp4(edits, reordered, None, None)
 }
 
 /// Add three 48 kHz AAC-LC samples, with an independent 10 ms edit at the
@@ -560,11 +560,33 @@ pub fn build_edited_av2_mp4(edits: &[(u64, i64)], reordered: bool) -> Bytes {
 #[cfg(any(test, feature = "test-support"))]
 pub fn build_edited_av2_mp4_with_aac(edits: &[(u64, i64)], reordered: bool) -> Bytes {
     let mut next = demo_aac_payloads();
-    edited_av2_mp4(edits, reordered, Some(std::array::from_fn(|_| next())))
+    edited_av2_mp4(
+        edits,
+        reordered,
+        None,
+        Some(std::array::from_fn(|_| next())),
+    )
+}
+
+/// Keep a 40 ms decoding cadence and specify the three composition times
+/// in decoding order. The final presentation instant comes from mdhd.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_vfr_av2_mp4(
+    edits: &[(u64, i64)],
+    reordered: bool,
+    cts_ms: [i32; 3],
+    media_end_ms: u64,
+) -> Bytes {
+    edited_av2_mp4(edits, reordered, Some((cts_ms, media_end_ms)), None)
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn edited_av2_mp4(edits: &[(u64, i64)], reordered: bool, audio: Option<[Bytes; 3]>) -> Bytes {
+fn edited_av2_mp4(
+    edits: &[(u64, i64)],
+    reordered: bool,
+    timing: Option<([i32; 3], u64)>,
+    audio: Option<[Bytes; 3]>,
+) -> Bytes {
     use mp4_formats::{
         boxes::{
             CompositionOffsetBox, CttsEntries, CttsEntryV1, EditBox, EditListBox, EditListEntry,
@@ -609,7 +631,9 @@ fn edited_av2_mp4(edits: &[(u64, i64)], reordered: bool, audio: Option<[Bytes; 3
     let track = &mut movie.tracks[0];
     track.tkhd.duration = movie.mvhd.duration;
     track.mdia.mdhd.timescale = movie.mvhd.timescale;
-    track.mdia.mdhd.duration = 120;
+    let (cts, media_end) =
+        timing.unwrap_or((if reordered { [0, 80, 40] } else { [0, 40, 80] }, 120));
+    track.mdia.mdhd.duration = media_end;
     let edit_box = |edits: &[(u64, i64)]| {
         Some(EditBox {
             elst: Some(EditListBox {
@@ -632,14 +656,14 @@ fn edited_av2_mp4(edits: &[(u64, i64)], reordered: bool, audio: Option<[Bytes; 3
         sample_count: 3,
         sample_delta: 40,
     }];
-    table.ctts = reordered.then(|| CompositionOffsetBox {
+    table.ctts = (cts != [0, 40, 80]).then(|| CompositionOffsetBox {
         full_header: FullBoxHeader::new(1, 0),
         entries: CttsEntries::V1(
-            [0, 40, -40]
-                .into_iter()
-                .map(|sample_offset| CttsEntryV1 {
+            cts.into_iter()
+                .zip([0, 40, 80])
+                .map(|(pts, dts)| CttsEntryV1 {
                     sample_count: 1,
-                    sample_offset,
+                    sample_offset: pts - dts,
                 })
                 .collect(),
         ),
