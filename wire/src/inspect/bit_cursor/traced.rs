@@ -371,8 +371,8 @@ impl<S: TracedBitSource + Clone> InspectBitReader<S> {
         let failure = indices
             .clone()
             .find_map(|index| read(&mut probe, index, out).err().map(|e| (index, e)));
-        let mut scratch = T::default();
         if let Some((failed, _)) = &failure {
+            let mut scratch = T::default();
             // Recover the precise position before the failing row, without
             // committing its speculative data or duplicate escape offsets.
             probe.source = self.source.clone();
@@ -385,7 +385,7 @@ impl<S: TracedBitSource + Clone> InspectBitReader<S> {
             .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
         if let Some((failed, error)) = failure {
             emit(self, failed);
-            let _ = self.run_scope(desc, Some(failed), |c| read(c, failed, &mut scratch));
+            let _ = self.run_scope(desc, Some(failed), |c| read(c, failed, &mut T::default()));
             return Err(error);
         }
         emit(self, indices.end);
@@ -662,11 +662,15 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
                 if start.byte as usize > byte {
                     break;
                 }
-                read(&mut probe, index, &mut scratch).ok()?;
+                // A row can fail after reading the requested byte, including
+                // inside a nested table. Keep its page and let the real parse
+                // report the failure with the preceding rows in context.
+                let row = read(&mut probe, index, &mut scratch);
                 let end = probe.current_pos();
                 if start < end && BitPos::from_byte(byte) < end {
                     return Some(index as usize);
                 }
+                row.ok()?;
             }
             None
         });
