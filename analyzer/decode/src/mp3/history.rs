@@ -4,7 +4,9 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use analyzer_core::FrameId;
-use analyzer_playback::{AudioOrigin, AudioSharing, AudioTerm, AudioWindow, AudioWindowValues};
+use analyzer_playback::{
+    AudioOrigin, AudioSharing, AudioTerm, AudioWindow, AudioWindowKind, AudioWindowValues,
+};
 use codec_mp3::{
     Mp3Config,
     decode::{ChannelEvidence, DecodedFrame, GranuleWindow, SourceSegment},
@@ -121,6 +123,7 @@ fn window(
     range: std::ops::Range<usize>,
 ) -> AudioWindow<AudioWindowValues> {
     AudioWindow {
+        kind: AudioWindowKind::OverlapAdd,
         channel,
         first_sample: granule * GranuleWindow::SAMPLES + range.start,
         current: AudioTerm {

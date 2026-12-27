@@ -9,7 +9,8 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 pub enum Eac3Feature {
     DependentSubstream,
     AdditionalService,
-    TransientProcessing,
+    TransientLookbehind,
+    OverlappingTransients,
 }
 
 #[derive(Debug, Error)]
@@ -92,7 +93,8 @@ impl Diagnostic for Ac3Error {
                 let feature = match tool {
                     Eac3Feature::DependentSubstream => "dependent_substream",
                     Eac3Feature::AdditionalService => "additional_service",
-                    Eac3Feature::TransientProcessing => "transient_processing",
+                    Eac3Feature::TransientLookbehind => "transient_lookbehind",
+                    Eac3Feature::OverlappingTransients => "overlapping_transients",
                 };
                 reason!("eac3.unsupported_tool", feature)
             }

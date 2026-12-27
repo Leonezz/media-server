@@ -6,7 +6,7 @@ use codec_ac3::decode::{GaqGain, GaqMode};
 use wire_codec::{BitPos, BitWrite, MsbBitWriter, NodeStatus, SyntaxValue};
 
 fn mono(snr: u64, lfe: bool, updated: bool, codewords: impl FnOnce(&mut MsbBitWriter)) -> Vec<u8> {
-    mono_stream(snr, lfe, updated, None, codewords)
+    mono_stream(snr, lfe, updated, None, None, codewords)
 }
 
 fn mono_stream(
@@ -14,6 +14,7 @@ fn mono_stream(
     lfe: bool,
     updated: bool,
     map: Option<u16>,
+    transient: Option<(u16, u8)>,
     codewords: impl FnOnce(&mut MsbBitWriter),
 ) -> Vec<u8> {
     sized_frame_with_layout(256, u8::from(map.is_some()), 0, 3, (1, lfe), |b| {
@@ -24,7 +25,8 @@ fn mono_stream(
         b.write_bits(3, 0).unwrap(); // mix, info, additional BSI
         b.write_bits(2, 1).unwrap(); // frame exponent table, AHT
         b.write_bits(2, u64::from(updated)).unwrap();
-        b.write_bits(8, 0x20).unwrap(); // explicit dither, default allocation parameters
+        b.write_bit(transient.is_some());
+        b.write_bits(7, 0x20).unwrap(); // explicit dither, default allocation parameters
         b.write_bits(5, 0).unwrap(); // D15, then five reuses
         if lfe {
             b.write_bits(6, 0b100000).unwrap();
@@ -38,6 +40,11 @@ fn mono_stream(
         }
         if !updated {
             b.write_bits(10, snr).unwrap();
+        }
+        if let Some((location, length)) = transient {
+            b.write_bit(true);
+            b.write_bits(10, u64::from(location / 4)).unwrap();
+            b.write_bits(8, u64::from(length)).unwrap();
         }
         b.write_bit(false); // no block start hints
         b.write_bits(3, 0).unwrap(); // dither, gain, SPX
@@ -74,13 +81,21 @@ fn mono_stream(
     })
 }
 
+fn vector_words(b: &mut MsbBitWriter, widths: [u32; 3]) {
+    b.write_bits(2, 0).unwrap();
+    for i in 0..73 {
+        let width = widths[usize::from(i >= 28) + usize::from(i >= 49)];
+        b.write_bits(width, (i * 3) % (1 << width)).unwrap();
+    }
+}
+
 fn vector(snr: u64, widths: [u32; 3]) -> Vec<u8> {
-    mono(snr, false, false, |b| {
-        b.write_bits(2, 0).unwrap();
-        for i in 0..73 {
-            let width = widths[usize::from(i >= 28) + usize::from(i >= 49)];
-            b.write_bits(width, (i * 3) % (1 << width)).unwrap();
-        }
+    mono(snr, false, false, |b| vector_words(b, widths))
+}
+
+pub(super) fn timed_vector(transient: Option<(u16, u8)>, map: Option<u16>) -> Vec<u8> {
+    mono_stream(136, false, false, map, transient, |b| {
+        vector_words(b, [5, 3, 2])
     })
 }
 
@@ -861,7 +876,7 @@ fn dependent_lfe_replaces_the_primary_and_keeps_packet_relative_history() {
     };
     use wire_codec::WireInspectWith;
     let primary = mono(0, true, false, |b| b.write_bits(4, 0).unwrap());
-    let dependent = mono_stream(192, true, false, Some(0x0101), |b| {
+    let dependent = mono_stream(192, true, false, Some(0x0101), None, |b| {
         scalar(b, 3, 73, 0);
         scalar(b, 3, 7, 1);
     });

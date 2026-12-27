@@ -156,6 +156,8 @@
   "audio_no_peak": "No distinct peak",
   "audio_window_current": "Current block %{value}",
   "audio_window_previous": "Synthesis history %{value}",
+  "audio_window_original": "Original PCM %{value}",
+  "audio_window_delayed": "Delayed PCM %{value}",
   "audio_window_reset": "No previous window",
   "audio_partial_attribution": "Sample attribution is partial. Some routing, transform or history details cannot be traced exactly.",
   "audio_no_channel_region": "No coding measurements are mapped to this output channel.",

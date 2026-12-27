@@ -14,8 +14,8 @@ use ratatui::{
 use analyzer_app::{AppCommand, AudioPlot, SessionState, StageDataKind};
 use analyzer_core::{EntityAnchor, SourceId, TrackKind};
 use analyzer_playback::{
-    AudioAnalysis, AudioOrigin, AudioRegion, AudioSynthesis, AudioWindow, ChannelAnalysis,
-    DecodeError, frame::measured_ranges,
+    AudioAnalysis, AudioOrigin, AudioRegion, AudioSynthesis, AudioWindow, AudioWindowKind,
+    ChannelAnalysis, DecodeError, frame::measured_ranges,
 };
 use analyzer_runtime::{
     context::bin_samples,
@@ -41,6 +41,13 @@ fn pcm_level(value: f32) -> String {
         format!("{value:+.5e}")
     } else {
         format!("{value:+.7}")
+    }
+}
+
+fn window_labels(kind: AudioWindowKind) -> (&'static str, &'static str) {
+    match kind {
+        AudioWindowKind::OverlapAdd => ("Current block", "Synthesis history"),
+        AudioWindowKind::TimeScaling => ("Original PCM", "Delayed PCM"),
     }
 }
 
@@ -546,13 +553,10 @@ impl Audio {
                 rows.push(label(synthesis.history).into());
             }
             if let Some(window) = &evidence.window {
-                rows.push(
-                    format!("Current block {}", pcm_level(window.current.value as f32)).into(),
-                );
+                let (current, previous) = window_labels(window.kind);
+                rows.push(format!("{current} {}", pcm_level(window.current.value as f32)).into());
                 rows.push(match &window.previous {
-                    Some(term) => {
-                        format!("Synthesis history {}", pcm_level(term.value as f32)).into()
-                    }
+                    Some(term) => format!("{previous} {}", pcm_level(term.value as f32)).into(),
                     None => Line::styled("No previous window", DIM),
                 });
             }
@@ -623,9 +627,10 @@ impl<'a> Evidence<'a> {
         evidence.partial = page.partial;
         evidence.synthesis = page.synthesis;
         if let Some(window) = page.window {
-            evidence.push(&window.current.sources, "Current block");
+            let (current, previous) = window_labels(window.kind);
+            evidence.push(&window.current.sources, current);
             if let Some(term) = &window.previous {
-                evidence.push(&term.sources, "Synthesis history");
+                evidence.push(&term.sources, previous);
             }
             evidence.window = Some(window);
         }

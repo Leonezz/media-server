@@ -15,8 +15,8 @@ use model::{PictureGeometry, PredictionCell, VideoBlock};
 mod audio;
 pub use audio::{
     AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioRegionPage, AudioSeries,
-    AudioSharing, AudioSynthesis, AudioTerm, AudioWindow, AudioWindowValues, ChannelLayout,
-    SharedOutputs, Speaker, audio_clock_tolerance_us,
+    AudioSharing, AudioSynthesis, AudioTerm, AudioWindow, AudioWindowKind, AudioWindowValues,
+    ChannelLayout, SharedOutputs, Speaker, audio_clock_tolerance_us,
 };
 mod context;
 pub use context::{AudioChannelPlot, AudioContext, AudioSpan, SpanLevels};

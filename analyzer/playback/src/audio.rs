@@ -318,11 +318,22 @@ impl<T> std::fmt::Debug for AudioTerm<T> {
     }
 }
 
-/// Synthesis terms for one output over an interval of stable origins.
-/// The probe stores each interval, the page exposes the selected sample.
+/// The stage whose two measured terms are added to produce the selected PCM.
+/// Different intervals of one output channel may have different final stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioWindowKind {
+    /// Current transform and its overlap history.
+    OverlapAdd,
+    /// Weighted original and delayed PCM, each already overlap-added.
+    TimeScaling,
+}
+
+/// The probe stores an interval of each term. The page exposes just the
+/// requested sample from that interval.
 /// Missing history after reset is different from a measured zero.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioWindow<T> {
+    pub kind: AudioWindowKind,
     pub channel: usize,
     pub first_sample: usize,
     pub current: AudioTerm<T>,
@@ -451,6 +462,7 @@ impl crate::AudioAnalysis {
         let previous = match &window.previous {
             Some(part) if part.value.len() == len => Some(part.at(offset)?),
             Some(_) => return None,
+            None if window.kind == AudioWindowKind::TimeScaling => return None,
             None => None,
         };
         if !window.reproduces(
@@ -461,6 +473,7 @@ impl crate::AudioAnalysis {
             return None;
         }
         Some(AudioWindow {
+            kind: window.kind,
             channel,
             first_sample: window.first_sample,
             current,
@@ -665,6 +678,7 @@ mod tests {
             }]),
         };
         let window = AudioWindow {
+            kind: AudioWindowKind::OverlapAdd,
             channel: 0,
             first_sample: 0,
             current: term(0.5),
@@ -679,6 +693,7 @@ mod tests {
         let select =
             |a: &AudioAnalysis, channel, sample| a.region_page(channel, sample, 0, 1).window;
         let zero = select(&a, Some(0), Some(0)).unwrap();
+        assert_eq!(zero.kind, AudioWindowKind::OverlapAdd);
         assert_eq!(zero.previous.unwrap().value, -0.5);
         assert_eq!(zero.current.value, 0.5);
         for (channel, sample) in [
@@ -696,7 +711,7 @@ mod tests {
         probe.windows[0].previous = Some(term(residual));
         let measured = select(&a, Some(0), Some(0)).unwrap();
         assert_eq!(measured.previous.unwrap().value, residual);
-        for case in 0..9 {
+        for case in 0..10 {
             let probe = Arc::make_mut(a.probe.as_mut().unwrap());
             probe.windows = vec![window.clone()];
             let w = &mut probe.windows[0];
@@ -714,6 +729,11 @@ mod tests {
                 }
                 7 => {
                     w.previous.as_mut().unwrap().value = AudioWindowValues::F32(Box::new([-0.5; 4]))
+                }
+                8 => {
+                    w.kind = AudioWindowKind::TimeScaling;
+                    w.current = term(0.);
+                    w.previous = None;
                 }
                 _ => probe.windows.push(window.clone()),
             }

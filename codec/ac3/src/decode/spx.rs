@@ -118,6 +118,8 @@ struct Strategy {
     /// Code for the first synthesized sub-band.
     #[wire(semantics = "Annex E.1.3.3.5")]
     spxbegf: u8,
+    #[wire(skip)]
+    begin_origin: Span,
     /// Code for the exclusive end of the synthesized sub-bands.
     #[wire(semantics = "Annex E.1.3.3.6")]
     spxendf: u8,
@@ -194,6 +196,13 @@ impl Coordinates {
     }
 }
 
+/// The coupling upper edge and the exact spxbegf word defining it.
+#[derive(Clone, Copy)]
+pub(super) struct Start {
+    pub bin: usize,
+    pub origin: Span,
+}
+
 pub(super) struct Extension {
     strategy: Option<Strategy>,
     joins: [Boundary; SUBBANDS],
@@ -216,12 +225,17 @@ impl Default for Extension {
 }
 
 impl Extension {
-    pub(super) fn start(&self) -> Option<usize> {
-        self.strategy.as_ref().map(|s| bin(begin(s.spxbegf)))
+    pub(super) fn start(&self) -> Option<Start> {
+        self.strategy.as_ref().map(|s| Start {
+            bin: bin(begin(s.spxbegf)),
+            origin: s.begin_origin,
+        })
     }
 
     pub(super) fn channel_start(&self, channel: usize) -> Option<usize> {
-        self.start().filter(|_| self.coordinates[channel].is_some())
+        self.start()
+            .filter(|_| self.coordinates[channel].is_some())
+            .map(|s| s.bin)
     }
 
     pub(super) fn read(
@@ -280,6 +294,7 @@ impl Extension {
             }
         }
         let spxstrtf = b.u8_bits(f.spxstrtf, 2)?;
+        let begin_before = remaining(b);
         let spxbegf = b.try_map_bits(f.spxbegf, 3, |v| {
             let first = begin(v as u8);
             if first <= usize::from(spxstrtf)
@@ -289,6 +304,10 @@ impl Extension {
             }
             Ok(v as u8)
         })?;
+        let begin_origin = Span {
+            before: begin_before,
+            after: remaining(b),
+        };
         let first = begin(spxbegf);
         let spxendf = b.try_map_bits(f.spxendf, 3, |v| {
             if end(v as u8) <= first {
@@ -328,6 +347,7 @@ impl Extension {
             chinspx,
             spxstrtf,
             spxbegf,
+            begin_origin,
             spxendf,
             origin,
         })

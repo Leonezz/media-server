@@ -121,14 +121,14 @@ pub(super) struct Strategy {
 
 enum UpperEdge {
     Signalled(u8),
-    SpectralExtension(usize),
+    SpectralExtension { last: usize, origin: Span },
 }
 
 impl UpperEdge {
     fn subband(&self) -> usize {
         match self {
             Self::Signalled(code) => FIRST_END + usize::from(*code),
-            Self::SpectralExtension(last) => *last,
+            Self::SpectralExtension { last, .. } => *last,
         }
     }
 }
@@ -138,13 +138,13 @@ impl Strategy {
         b: &mut impl BitCursor,
         block: u8,
         before: usize,
-        extension: Option<usize>,
+        extension: Option<crate::decode::spx::Start>,
         joins: &mut Joins,
         ends: &mut Vec<u16>,
     ) -> Result<Self, Ac3Error> {
         let f = Self::F;
         let ecplbegf = b.try_map_bits(f.ecplbegf, 4, |v| {
-            if extension.is_some_and(|end| usize::from(EDGES[START[v as usize]]) >= end) {
+            if extension.is_some_and(|end| usize::from(EDGES[START[v as usize]]) >= end.bin) {
                 return Err(invalid(block, f.ecplbegf, v as i32));
             }
             Ok(v as u8)
@@ -156,11 +156,14 @@ impl Strategy {
                 // its actual boundary, including the lowest SPX seam.
                 let last = EDGES
                     .iter()
-                    .position(|&v| usize::from(v) == end)
+                    .position(|&v| usize::from(v) == end.bin)
                     .ok_or_else(|| {
                         b.field_error(f.ecplbegf, invalid(block, f.ecplbegf, ecplbegf.into()))
                     })?;
-                UpperEdge::SpectralExtension(last)
+                UpperEdge::SpectralExtension {
+                    last,
+                    origin: end.origin,
+                }
             }
             None => {
                 let code = b.try_map_bits(f.ecplendf, 4, |v| {
@@ -239,7 +242,7 @@ struct Coordinates {
     origin: Span,
     /// Nine reserved bits for each band after the first in this edition.
     #[wire(semantics = "Annex E.1.3.3.22")]
-    extra: Option<Vec<u16>>,
+    extra: Option<[u16; EDGES.len() - 2]>,
     /// Reserved bit following each participant except the first.
     reserved: Option<bool>,
 }
@@ -318,11 +321,13 @@ impl Enhanced {
                 // E.1.3.3.22 defines exactly 9 × (band count − 1).
                 // Reserved words neither scale nor invert coefficients.
                 coords.extra = if extra {
-                    let mut words = Vec::with_capacity(participants.count - 1);
-                    for i in 1..participants.count {
-                        words.push(b.scope_indexed(f.reserved_band, i as u32, |b| {
+                    // Non-constant reserved words remain typed. Their
+                    // used length follows the active band count.
+                    let mut words = [0; EDGES.len() - 2];
+                    for (i, word) in words[..participants.count - 1].iter_mut().enumerate() {
+                        *word = b.scope_indexed(f.reserved_band, (i + 1) as u32, |b| {
                             b.u16_bits(f.extra, RESERVED_BITS)
-                        })?);
+                        })?;
                     }
                     Some(words)
                 } else {
@@ -357,6 +362,11 @@ impl Enhanced {
             .iter()
             .map(|s| s.bits(frame_end))
             .collect::<Vec<_>>();
+        // A retained SPX strategy can supply this boundary even for an
+        // output with no SPX coordinates of its own.
+        if let UpperEdge::SpectralExtension { origin, .. } = self.strategy.ecplendf {
+            sources.push(origin.bits(frame_end));
+        }
         sources.push(self.strategy.origin.bits(frame_end));
         let mut words = coords.origin.bits(frame_end);
         // A strategy can shrink while retaining the coordinate prefix.

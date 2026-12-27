@@ -1,9 +1,9 @@
-//! Enhanced syncframe entry points. Only the window tails persist across
-//! records, shared with AC-3. Plans and all reuse flags belong to one frame.
+//! Enhanced syncframe entry points. Overlap tails and outstanding transient
+//! corrections persist across records. Coding strategies are frame-local.
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, FieldSpec, InspectOptions, InspectReport, StructSchema,
-    WireDecodeWith, WireInspectWith, WireSchema,
+    BitCursor, ByteCursor, ByteReader, InspectOptions, InspectReport, StructSchema, WireDecodeWith,
+    WireInspectWith, WireSchema,
 };
 
 use super::{BlockInfo, Blocks, Channel, DecodedPcm, Decoder, Pending, ordered, plan::FramePlan};
@@ -97,6 +97,7 @@ impl WireInspectWith<Pending<'_>> for DecodedPcm<Eac3Frame> {
                 (_, 0) => {}
                 _ => return Err(Ac3Error::UnsupportedEac3(Eac3Feature::AdditionalService)),
             }
+            ctx.decoder.next_input();
             decode_audio(b, ctx, kind, bsi, size, seed)
         })?;
         frame.validate_crc()?;
@@ -120,7 +121,9 @@ pub(super) fn decode_audio(
     size: usize,
     seed: u16,
 ) -> Result<(wire_codec::ScopeSpec, Vec<f32>), Ac3Error> {
-    let plan = frame_plan(b, bsi, kind, size)?;
+    let history =
+        (ctx.decoder.config == Some(bsi.decoder_config())).then_some(&ctx.decoder.transients);
+    let plan = frame_plan(b, bsi, kind, size, history)?;
     let samples = ctx.read_blocks(b, (size - 2) * 8, bsi.decoder_config(), seed, Some(plan))?;
     Ok((Syntax::F.fill, samples))
 }
@@ -158,7 +161,7 @@ impl WireInspectWith<Eac3BlockScan<'_>> for Eac3Packet {
             }
             let seed = frame_seed(sub);
             let frame = slot.read(sub, |b, _, kind, bsi, size| {
-                let result = frame_plan(b, bsi, kind, size).and_then(|plan| {
+                let result = frame_plan(b, bsi, kind, size, None).and_then(|plan| {
                     let mut state = Blocks::new(bsi.decoder_config(), seed, Some(plan));
                     for index in 0..bsi.blocks() {
                         state.read(b, index)?;
@@ -198,17 +201,9 @@ fn frame_plan(
     bsi: &EnhancedBitStreamInfo,
     kind: Eac3StreamType,
     size: usize,
+    history: Option<&super::transient::History>,
 ) -> Result<FramePlan, Ac3Error> {
-    b.scope(Syntax::F.audfrm, |b| FramePlan::read(b, bsi, kind, size))
-}
-
-pub(super) fn unsupported_if_set(
-    b: &mut impl BitCursor,
-    field: FieldSpec,
-    tool: Eac3Feature,
-) -> Result<(), Ac3Error> {
-    if b.bit(field)? {
-        return Err(b.field_error(field, Ac3Error::UnsupportedEac3(tool)));
-    }
-    Ok(())
+    b.scope(Syntax::F.audfrm, |b| {
+        FramePlan::read(b, bsi, kind, size, history)
+    })
 }

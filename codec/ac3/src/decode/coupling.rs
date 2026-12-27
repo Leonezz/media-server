@@ -55,7 +55,9 @@ use crate::Ac3Error;
 )]
 #[wire_transient(
     chincpl,
-    doc = "Channel in coupling flag indicating this full-bandwidth channel shares coupled high-frequency mantissas."
+    doc = "Channel in coupling flag indicating this full-bandwidth channel shares coupled high-frequency mantissas.",
+    constraint = "6.4.2",
+    note = "At least two full-bandwidth channels must participate. The last explicit flag completes the mask."
 )]
 #[wire_transient(
     phsflginu,
@@ -334,7 +336,7 @@ impl Coupling {
         full_band: usize,
         stereo: bool,
         plan: Option<&BlockPlan>,
-        extension_start: Option<usize>,
+        extension_start: Option<super::spx::Start>,
     ) -> Result<(), Ac3Error> {
         let f = Syntax::F;
         let was_active = self.active();
@@ -381,7 +383,7 @@ impl Coupling {
         full_band: usize,
         stereo: bool,
         eac3: bool,
-        extension_start: Option<usize>,
+        extension_start: Option<super::spx::Start>,
     ) -> Result<(), Ac3Error> {
         let before = remaining(b);
         let enhanced = eac3 && b.bit(Syntax::F.ecplinu)?;
@@ -408,7 +410,7 @@ impl Coupling {
             }
         } else {
             let phase_signalled =
-                self.read_standard_bands(b, block, stereo, eac3, extension_start)?;
+                self.read_standard_bands(b, block, stereo, eac3, extension_start.map(|s| s.bin))?;
             if let Mode::Standard(state) = &mut self.mode {
                 state.phase_signalled = phase_signalled;
             } else {

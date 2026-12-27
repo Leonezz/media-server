@@ -1,6 +1,7 @@
 //! Keep native speakers and the selected time-domain blocks. Monitoring and
 //! optional dynamic range processing must not change the measured spectrum.
 mod enhanced;
+mod transient;
 
 pub(super) use enhanced::inspect_unit as inspect_enhanced;
 use std::{ops::Range, sync::Arc};
@@ -13,8 +14,8 @@ use analyzer_inputs::{
 use analyzer_playback::{
     AudioBackend, AudioChannels, AudioDecoder, AudioOrigin, AudioProbe, AudioProgram, AudioPurpose,
     AudioRegion, AudioSeries, AudioSharing, AudioSynthesis, AudioTerm, AudioWindow,
-    AudioWindowValues, ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk, FrameError,
-    Speaker,
+    AudioWindowKind, AudioWindowValues, ChannelLayout, DecodeError, DecodeResult,
+    DecodedAudioChunk, FrameError, Speaker,
 };
 use codec_ac3::{
     Ac3Config, Channel,
@@ -487,12 +488,12 @@ fn append_blocks(
     blocks: impl IntoIterator<Item = BlockInfo>,
     layout: &ChannelLayout,
 ) -> Result<(), AudioIssue> {
-    let regions = &mut evidence.regions;
     let first_block = match source {
         BlockSource::Standard => 0,
         BlockSource::Enhanced { first_block, .. } => first_block,
     };
     for (local, block) in blocks.into_iter().enumerate() {
+        let regions = &mut evidence.regions;
         let start = regions.len();
         let idx = first_block + local;
         let samples = idx * 256..(idx + 1) * 256;
@@ -594,16 +595,17 @@ fn append_blocks(
             let Some(output) = source.output(index) else {
                 continue;
             };
-            evidence.windows.push(AudioWindow {
+            let window: AudioWindow<Box<[f32]>> = AudioWindow {
+                kind: AudioWindowKind::OverlapAdd,
                 channel: output,
                 first_sample: samples.start,
                 current: AudioTerm {
-                    value: AudioWindowValues::F32(channel.window.current),
+                    value: channel.window.current,
                     sources: window_sources(access, &current, channel.window.current_dependencies)?,
                 },
                 previous: if let Some(sources) = &previous {
                     Some(AudioTerm {
-                        value: AudioWindowValues::F32(channel.window.previous),
+                        value: channel.window.previous as Box<[f32]>,
                         sources: window_sources(
                             history,
                             sources,
@@ -613,7 +615,8 @@ fn append_blocks(
                 } else {
                     None
                 },
-            });
+            };
+            transient::append(evidence, access, layout, window, channel.transient)?;
             let mut region = spectrum(
                 access,
                 AudioChannels::Output(output),
@@ -637,9 +640,9 @@ fn append_blocks(
                     ("Gain range", channel.gain_range.to_string()),
                 ]);
             }
-            regions.push(region);
+            evidence.regions.push(region);
             if let Some(ChannelCoupling::Enhanced(coordinates)) = channel.coupling {
-                regions.push(enhanced_coupling(
+                evidence.regions.push(enhanced_coupling(
                     access,
                     output,
                     samples.clone(),
@@ -648,7 +651,7 @@ fn append_blocks(
                 )?);
             }
             if let Some(extension) = channel.spectral_extension {
-                regions.push(spectral_extension(
+                evidence.regions.push(spectral_extension(
                     access,
                     output,
                     samples.clone(),
@@ -663,7 +666,7 @@ fn append_blocks(
         if let BlockSource::Enhanced { frame, .. } = source {
             // The coded block is the evidence boundary, including any
             // rematrix and coupling shared by its output channels.
-            let (head, spectra) = regions[start..].split_at_mut(1);
+            let (head, spectra) = evidence.regions[start..].split_at_mut(1);
             head[0].fields.push(("Sync frame", frame.to_string()));
             for region in spectra {
                 region.fields.push(("Sync frame", frame.to_string()));
@@ -685,9 +688,9 @@ impl AudioDecoder for Ac3Decoder {
         purpose: AudioPurpose,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> DecodeResult<DecodedAudioChunk> {
-        let (codec, stage, preroll) = match self.stream {
-            Stream::Standard(_) => (AC3_ID, "ac3.decode", "ac3.preroll"),
-            Stream::Enhanced(_) => (EAC3_ID, "eac3.decode", "eac3.preroll"),
+        let (codec, stage) = match self.stream {
+            Stream::Standard(_) => (AC3_ID, "ac3.decode"),
+            Stream::Enhanced(_) => (EAC3_ID, "eac3.decode"),
         };
         let previous = self.position.take();
         let record = session.frame(id).ok_or(DecodeError::FrameNotFound(id.0))?;
@@ -696,15 +699,15 @@ impl AudioDecoder for Ac3Decoder {
         let access = Access::new(session, record, codec).map_err(failed)?;
         if !previous.is_some_and(|position| access.follows(position)) {
             self.stream.reset();
-            // Only the previous overlap tail crosses a syncframe boundary.
-            if let Some(prior) = access.prior(1).map_err(failed)? {
-                match &mut self.stream {
-                    stream @ Stream::Standard(_) => {
-                        stream.decode(&prior, AudioPurpose::Pcm).map(drop)
+            match &mut self.stream {
+                stream @ Stream::Standard(_) => {
+                    if let Some(prior) = access.prior(1).map_err(failed)? {
+                        stream
+                            .decode(&prior, AudioPurpose::Pcm)
+                            .map_err(|issue| issue.at(prior.frame, "ac3.preroll"))?;
                     }
-                    Stream::Enhanced(decoder) => enhanced::preroll(decoder, &prior),
                 }
-                .map_err(|issue| issue.at(prior.frame, preroll))?;
+                Stream::Enhanced(decoder) => enhanced::preroll(decoder, &access, cancelled)?,
             }
         }
         check(cancelled).map_err(failed)?;

@@ -226,7 +226,7 @@ impl Blocks {
             let limit = if self.coupling.active() {
                 Some(self.coupling.start)
             } else {
-                self.extension.start()
+                self.extension.start().map(|s| s.bin)
             };
             for (band, &start) in REMATRIX[..4].iter().enumerate() {
                 if limit.is_some_and(|end| start >= end) {
@@ -294,6 +294,16 @@ impl Blocks {
             self.undo_rematrix();
         }
         Ok(())
+    }
+
+    pub(super) fn announce_transients(&self, decoder: &mut Decoder, frame_end: usize) {
+        if let Some(plan) = &self.plan {
+            for (slot, &(ch, _)) in self.order.iter().enumerate() {
+                if let Some(&Some(parameters)) = plan.transients.get(ch) {
+                    decoder.transients.announce(ch, slot, parameters, frame_end);
+                }
+            }
+        }
     }
 
     pub(super) fn synthesize(
@@ -371,6 +381,7 @@ impl Blocks {
             }
         }
         BlockOrigin {
+            inputs_back: 0,
             coded,
             dependencies,
         }
@@ -409,6 +420,7 @@ impl Blocks {
                             frame_end,
                         )
                     }),
+                    transient: Vec::new(),
                     window: Window {
                         current: Box::new([0.; 256]),
                         previous: Box::new([0.; 256]),

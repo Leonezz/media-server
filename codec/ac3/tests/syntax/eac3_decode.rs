@@ -13,6 +13,9 @@ mod coupling;
 #[path = "eac3_aht.rs"]
 mod hybrid;
 
+#[path = "eac3_transient.rs"]
+mod transient;
+
 #[path = "eac3_program.rs"]
 mod program;
 
@@ -866,11 +869,11 @@ fn unsupported_tools_and_reserved_strategies_have_distinct_failures() {
     let r = Decoder::new().inspect_eac3(Bytes::from(transient_frame()));
     assert!(matches!(
         r.parsed,
-        Err(Ac3Error::UnsupportedEac3(Eac3Feature::TransientProcessing))
+        Err(Ac3Error::UnsupportedEac3(Eac3Feature::TransientLookbehind))
     ));
     assert_eq!(
         r.tree
-            .find_by_path("body.bits.audfrm.transient[0].chintransproc")
+            .find_by_path("body.bits.audfrm.transient[0].transprocloc")
             .unwrap()
             .status,
         NodeStatus::Invalid
