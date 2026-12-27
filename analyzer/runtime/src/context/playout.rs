@@ -2,6 +2,9 @@
 //! hole never authorizes concealment. Only the codec knows whether it read
 //! a timed empty frame, a short payload or a damaged packet.
 
+mod coverage;
+use coverage::{Claim, Coverage, Kind};
+
 use super::{
     AudioContextError, FULL_RESOLUTION_PLANES, MAX_TRACK_ENTRIES, Stamp, check_cancelled,
     measured_window,
@@ -67,79 +70,18 @@ fn audible_start(offset: i64, trim: usize) -> usize {
     offset.saturating_add_unsigned(trim as u64).max(0) as usize
 }
 
-// Each packet is placed once in decode order, before the next timestamp
-// is quantized. An overlap can revoke provisional device output, but
-// never rewrites the analysis timeline or rewinds the codec.
+// Advance in decode order, independently of the final gap ownership.
+// A trim can move the audible start backwards without rewinding the codec.
 #[derive(Default)]
 struct Clock {
     end: usize,
     prior_length: usize,
-    // Later unmeasured packets cannot usurp the selection, a measured
-    // placement, or a known short/damaged interval.
-    protected: usize,
-    regions: Vec<Owner>,
-}
-
-// Multiple input signals can contribute overlapping rows in arbitrary
-// order. Keep one clip point per owner and apply it once at the end.
-struct Owner {
-    first: usize,
-    samples: Range<usize>,
-}
-
-impl Clock {
-    fn place(
-        &mut self,
-        output: &mut PreparedPlayout,
-        samples: Range<usize>,
-        length: usize,
-        protect_until: usize,
-    ) {
-        let start = samples.start;
-        if start < self.end {
-            let at = self
-                .regions
-                .partition_point(|owner| owner.samples.start < start);
-            if let Some(owner) = self.regions.get(at) {
-                output.regions.truncate(owner.first);
-                self.regions.truncate(at);
-            }
-            if let Some(owner) = self.regions.last_mut() {
-                owner.samples.end = owner.samples.end.min(start);
-            }
-            output.truncate(start);
-        }
-        self.end = samples.end;
-        self.prior_length = length;
-        self.protected = self
-            .protected
-            .min(start)
-            .max(protect_until.min(samples.end));
-    }
-
-    fn finish(self, output: &mut PreparedPlayout) {
-        let mut limit = output.regions.len();
-        for owner in self.regions.into_iter().rev() {
-            let end = owner.samples.end;
-            for r in &mut output.regions[owner.first..limit] {
-                r.gap.samples.end = r.gap.samples.end.min(end);
-                if let Some(synth) = &mut r.gap.synthesized {
-                    synth.end = synth.end.min(end);
-                    if Range::is_empty(synth) {
-                        r.gap.synthesized = None;
-                    }
-                }
-            }
-            limit = owner.first;
-        }
-        output.regions.retain(|r| !r.gap.samples.is_empty());
-    }
+    start: usize,
 }
 
 struct Placement {
     offset: i64,
     samples: Range<usize>,
-    protect_until: usize,
 }
 
 /// A lazy recipe for the exact window the user measured. No signal
@@ -296,6 +238,11 @@ impl PlayoutPlan {
             first_failure: None,
         };
         let mut clock = Clock::default();
+        let mut pending = Pending {
+            data: &self.data,
+            coverage: Coverage::new(self.selected, self.data.pcm.layout.len()),
+            regions: Vec::new(),
+        };
         let rate = self.data.pcm.sample_rate;
         for (stamp, slot) in &self.steps {
             check_cancelled(cancelled)?;
@@ -341,34 +288,56 @@ impl PlayoutPlan {
                 Slot::Placed { offset, samples } => Some(Placement {
                     offset: *offset,
                     samples: samples.clone(),
-                    protect_until: samples.end,
                 }),
                 Slot::Skipped => self.skipped(session, &clock, *stamp, packet.as_ref()),
             };
-            let Some(Placement {
-                offset,
-                samples,
-                protect_until,
-            }) = placement
-            else {
+            let Some(placement) = placement else {
                 if packet.is_none() {
                     clock.prior_length = 0;
                 }
                 continue;
             };
-            clock.place(&mut output, samples.clone(), length, protect_until);
-            if let Some(packet) = packet
-                && !packet.gaps.is_empty()
+            let reversed = placement.samples.start < clock.start;
+            // A contiguous packet can explicitly trim its leading samples.
+            // Do not fill that cut with a still longer packet from before
+            // the preceding one. A genuine overlap has no such clock edge.
+            if matches!(slot, Slot::Skipped)
+                && placement.offset == clock.end as i64
+                && placement.samples.start > clock.end
             {
-                let first = output.regions.len();
-                output.append(stamp.id, offset, samples.clone(), packet, cancelled)?;
-                if first < output.regions.len() {
-                    clock.regions.push(Owner { first, samples });
-                }
+                pending.coverage.place(
+                    Claim {
+                        frame: stamp.id,
+                        kind: Kind::Trimmed,
+                    },
+                    clock.end..placement.samples.start,
+                    reversed,
+                    &[],
+                )?;
             }
+            clock = Clock {
+                start: placement.samples.start,
+                end: placement.samples.end,
+                prior_length: length,
+            };
+            let kind = match (&packet, slot) {
+                (None, _) => Kind::Unavailable,
+                (_, Slot::Placed { .. }) => Kind::Placed,
+                _ => Kind::Empty,
+            };
+            pending.record(
+                Claim {
+                    frame: stamp.id,
+                    kind,
+                },
+                placement,
+                packet,
+                reversed,
+                cancelled,
+            )?;
         }
         check_cancelled(cancelled)?;
-        clock.finish(&mut output);
+        pending.finish(&mut output, cancelled)?;
         Ok(output)
     }
 
@@ -384,59 +353,23 @@ impl PlayoutPlan {
             .queries()
             .container()
             .and_then(|c| c.audible_samples(stamp.id, rate));
-        if audible.as_ref().is_some_and(Range::is_empty) {
-            return None;
-        }
         let offset = stamp.offset(self.data.start_us, rate, clock.end, clock.prior_length);
         let position = |n| audible_start(offset, n).min(self.data.samples());
-        let floor = if stamp.id > self.selected {
-            clock.protected
-        } else {
-            0
-        };
-        let Some(p) = packet else {
-            // A declared duration can protect damaged audio, never authorize
-            // synthesis. With no duration, end the previous claim at the PTS.
-            let range = audible.unwrap_or_else(|| {
+        let range = match packet {
+            Some(p) => {
+                let length = p.samples.len() / p.layout.len();
+                let range = audible.unwrap_or(0..length);
+                range.start.min(length)..range.end.min(length)
+            }
+            None => audible.unwrap_or_else(|| {
+                // A damaged packet may reserve a declared duration. It
+                // never supplies samples or evidence of a timed loss.
                 let duration = session.audio_duration_us(stamp.id).unwrap_or(0);
                 0..super::sample_offset(duration.min(1_000_000) as i64, 0, rate) as usize
-            });
-            let start = position(range.start).max(floor);
-            let end = position(range.end);
-            if end < start || (end == start && !range.is_empty()) {
-                return None;
-            }
-            return Some(Placement {
-                offset,
-                samples: start..end,
-                protect_until: end,
-            });
+            }),
         };
-        let length = p.samples.len() / p.layout.len();
-        let audible = audible.unwrap_or(0..length);
-        let start = position(audible.start.min(length)).max(floor);
-        let end = position(audible.end.min(length));
-        if start >= end {
-            return None;
-        }
-        let protect_until = if stamp.id == self.selected {
-            end
-        } else {
-            p.gaps
-                .iter()
-                .filter(|gap| {
-                    matches!(gap.source, GapSource::ShortFrame { .. })
-                        && gap.samples.start < audible.end
-                })
-                .map(|gap| position(gap.samples.end))
-                .max()
-                .unwrap_or(0)
-        };
-        Some(Placement {
-            offset,
-            samples: start..end,
-            protect_until,
-        })
+        let samples = position(range.start)..position(range.end);
+        (!samples.is_empty()).then_some(Placement { offset, samples })
     }
 }
 
@@ -450,104 +383,140 @@ fn merge(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
     }
 }
 
-impl PreparedPlayout {
-    // Patches and synthesized unions are ordered and disjoint. Revoke
-    // wholly superseded intervals and shorten at most one at the cut.
-    fn truncate(&mut self, end: usize) {
-        let keep = self.patches.partition_point(|p| p.samples.start < end);
-        self.patches.truncate(keep);
-        if let Some(p) = self.patches.last_mut()
-            && p.samples.end > end
-        {
-            p.samples.end = end;
-            p.values
-                .truncate(p.samples.len() * self.data.pcm.layout.len());
-            if p.values.capacity() / 2 > p.values.len() {
-                p.values.shrink_to_fit();
-            }
-        }
-        let keep = self.synthesized.partition_point(|r| r.start < end);
-        self.synthesized.truncate(keep);
-        if let Some(r) = self.synthesized.last_mut() {
-            r.end = r.end.min(end);
-        }
-    }
+// Different input streams may cover the same output samples. Record each
+// signal once, resolve their shared device rows once, and derive both
+// queries from the final disjoint ownership intervals.
+struct Pending<'a> {
+    data: &'a AudioContext,
+    coverage: Coverage,
+    regions: Vec<PlayoutRegion>,
+}
 
-    fn append(
+impl Pending<'_> {
+    fn record(
         &mut self,
-        frame: FrameId,
-        offset: i64,
-        owned: Range<usize>,
-        packet: PlayoutChunk,
+        claim: Claim,
+        placement: Placement,
+        packet: Option<PlayoutChunk>,
+        reversed: bool,
         cancelled: &AtomicBool,
     ) -> Result<(), AudioContextError> {
-        let data = &self.data;
-        let stride = packet.layout.len();
-        let position = |local: usize| (offset + local as i64).max(0) as usize;
-        let mut holes = Vec::new();
-        let mut filled = Vec::new();
+        let pcm = &self.data.pcm;
+        let stride = pcm.layout.len();
+        let Placement {
+            offset,
+            samples: owned,
+        } = placement;
+        let position = |n| audible_start(offset, n).clamp(owned.start, owned.end);
+        let mut edges = Vec::new();
+        let Some(packet) = packet else {
+            return self.coverage.place(claim, owned, reversed, &[]);
+        };
         for gap in packet.gaps {
             check_cancelled(cancelled)?;
-            let start = owned.start.max(position(gap.samples.start));
-            let end = owned.end.min(position(gap.samples.end));
-            if start >= end {
+            let samples = position(gap.samples.start)..position(gap.samples.end);
+            if samples.is_empty() {
                 continue;
             }
-            // Intersect only with the measured mask, never deriving a
-            // replacement from a discontinuity or the display's padded tail.
-            let at = data.pcm.gaps.partition_point(|hole| hole.end <= start);
-            for hole in data.pcm.gaps[at..]
-                .iter()
-                .take_while(|hole| hole.start < end)
+            if self.regions.len() >= MAX_REGIONS {
+                return Err(AudioContextError::PlayoutLimit(claim.frame));
+            }
+            let short = i32::from(matches!(gap.source, GapSource::ShortFrame { .. }));
+            edges.push((samples.start, 1, short));
+            edges.push((samples.end, -1, -short));
+            let synthesized = gap
+                .synthesized
+                .as_ref()
+                .map(|s| samples.start..position(s.end))
+                .filter(|r| !r.is_empty());
+            if let Some(prefix) = &synthesized
+                && prefix.end < samples.end
             {
-                if self.regions.len() >= MAX_REGIONS {
-                    return Err(AudioContextError::PlayoutLimit(frame));
+                edges.push((prefix.end, 0, 0));
+            }
+            self.regions.push(PlayoutRegion {
+                frame: claim.frame,
+                first_sample: (samples.start as i64 - offset) as usize,
+                gap: PlayoutGap {
+                    samples,
+                    synthesized,
+                    ..gap
+                },
+            });
+        }
+        // Split only at signal boundaries, including the end of a
+        // synthesized prefix. Counts handle simultaneous missing inputs.
+        edges.sort_unstable_by_key(|e| e.0);
+        let (mut active, mut short) = (0, 0);
+        let mut start = owned.start;
+        for (end, delta, short_delta) in edges {
+            if start < end && active > 0 {
+                check_cancelled(cancelled)?;
+                let kind = if short > 0 {
+                    Kind::Unavailable
+                } else {
+                    claim.kind
+                };
+                let at = pcm.gaps.partition_point(|hole| hole.end <= start);
+                for hole in pcm.gaps[at..].iter().take_while(|hole| hole.start < end) {
+                    let samples = hole.start.max(start)..hole.end.min(end);
+                    let begin = (samples.start as i64 - offset) as usize * stride;
+                    let values = &packet.samples[begin..begin + samples.len() * stride];
+                    self.coverage
+                        .place(Claim { kind, ..claim }, samples, reversed, values)?;
                 }
-                let samples = hole.start.max(start)..hole.end.min(end);
-                let synthesized = gap
+            }
+            start = end;
+            active += delta;
+            short += short_delta;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        output: &mut PreparedPlayout,
+        cancelled: &AtomicBool,
+    ) -> Result<(), AudioContextError> {
+        let owners = self.coverage.finish(&mut output.patches);
+        for region in self.regions {
+            check_cancelled(cancelled)?;
+            let samples = &region.gap.samples;
+            let Some(ranges) = owners.get(&region.frame) else {
+                continue;
+            };
+            let at = ranges.partition_point(|r| r.end <= samples.start);
+            for range in ranges[at..].iter().take_while(|r| r.start < samples.end) {
+                if output.regions.len() >= MAX_REGIONS {
+                    return Err(AudioContextError::PlayoutLimit(region.frame));
+                }
+                let start = range.start.max(samples.start);
+                let end = range.end.min(samples.end);
+                let synthesized = region
+                    .gap
                     .synthesized
                     .as_ref()
-                    .map(|r| samples.start..samples.end.min(position(r.end)))
+                    .map(|r| start..end.min(r.end))
                     .filter(|r| !r.is_empty());
                 if let Some(prefix) = &synthesized {
-                    filled.push(prefix.clone());
+                    output.synthesized.push(prefix.clone());
                 }
-                holes.push(samples.clone());
-                self.regions.push(PlayoutRegion {
-                    frame,
-                    first_sample: (samples.start as i64 - offset) as usize,
+                output.regions.push(PlayoutRegion {
+                    frame: region.frame,
+                    first_sample: region.first_sample + (start - samples.start),
                     gap: PlayoutGap {
-                        samples,
+                        samples: start..end,
                         synthesized,
-                        ..gap.clone()
+                        ..region.gap.clone()
                     },
                 });
             }
         }
-        // Signal order may differ from time order. Copy the already mapped
-        // rows once, even for simultaneous losses in a dense projection.
-        holes.sort_unstable_by_key(|r| r.start);
+        output.regions.sort_by_key(|r| r.gap.samples.start);
+        let mut filled = std::mem::take(&mut output.synthesized);
         filled.sort_unstable_by_key(|r| r.start);
         for range in filled {
-            merge(&mut self.synthesized, range);
-        }
-        let mut merged = Vec::new();
-        for range in holes {
-            merge(&mut merged, range);
-        }
-        for samples in merged {
-            let begin = (samples.start as i64 - offset) as usize * stride;
-            let end = begin + samples.len() * stride;
-            let values = &packet.samples[begin..end];
-            // The measured window already contains silence at gaps. Keep
-            // provenance for exhausted or unprotected signals without an
-            // identical second PCM copy.
-            if values.iter().any(|&value| value != 0.) {
-                self.patches.push(Patch {
-                    samples,
-                    values: values.to_vec(),
-                });
-            }
+            merge(&mut output.synthesized, range);
         }
         Ok(())
     }
