@@ -59,7 +59,7 @@ pub(crate) use debug_options;
 #[command(
     name = "yam_client",
     version,
-    about = "Unified multi-protocol media testing CLI for YAMS (RTMP, RTSP, HTTP-FLV, HTTP-fMP4, CMAF, HLS, DASH, WebRTC WHIP/WHEP, MoQ, TURN)"
+    about = "Unified multi-protocol media testing CLI for YAMS (RTMP, RTSP, MPEG-TS, HTTP-FLV, HTTP-fMP4, CMAF, HLS, DASH, WebRTC WHIP/WHEP, MoQ, TURN)"
 )]
 pub struct ClientCli {
     #[command(flatten)]
@@ -203,7 +203,7 @@ pub enum Command {
     /// A new track after negotiation ends the command with webrtc.whip_tracks_changed.
     /// The command does not replay the input or reconnect.
     Push(PushArgs),
-    /// Pull media from HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP, WHEP, or MoQ with assertions and optional file capture
+    /// Pull media from HTTP-FLV, HTTP-fMP4, MPEG-TS, HLS, DASH, RTMP, RTSP, WHEP, or MoQ with assertions and optional file capture
     Pull(PullArgs),
     /// Connect any input source (synthetic, FLV/MP4/stdin, or live pull URL) to one or more output sinks
     ///
@@ -319,6 +319,7 @@ pub enum MoqFetchModeChoice {
 pub enum VideoCodecExpect {
     H264,
     Hevc,
+    Vvc,
     Vp8,
     Vp9,
     Av1,
@@ -484,7 +485,7 @@ pub struct PushArgs {
 
 #[derive(Debug, Clone, Args, Default)]
 pub struct PullAssertions {
-    /// Expected video codec
+    /// Check the received video codec. For VVC, use RTSP or MPEG-TS input.
     #[arg(long, value_enum)]
     pub expect_video: Option<VideoCodecExpect>,
 
@@ -516,13 +517,14 @@ debug_options!(
 #[derive(Clone, Args)]
 pub struct PullArgs {
     /// Source playback URL (`rtmp(s)://`, `rtsp(s)://`, `moqt://`, `moq://`, `quic://`, `wt://`, or `http(s)://` with `--protocol`)
+    /// For MPEG-TS, use `udp://`, `rtp://` (MP2T), or `http(s)://` with `--protocol httpts`.
     pub source: String,
 
     /// Media protocol (required for `http://` and `https://` URLs; otherwise derived from scheme)
     #[arg(long, value_enum)]
     pub protocol: Option<ProtocolChoice>,
 
-    /// Optional output file path (`.flv`, `.mp4`, `.m4s`, or `-` for stdout fMP4)
+    /// Optional output file path (`.flv`, `.mp4`, `.m4s`, `.ts`, or `-` for stdout fMP4). Use `.ts` for VVC.
     #[arg(short, long, value_name = "OUTPUT")]
     pub output: Option<PathBuf>,
 
@@ -612,7 +614,7 @@ pub struct PipeArgs {
     #[arg(short, long, value_name = "INPUT")]
     pub input: String,
 
-    /// Output destination (`file.flv`, `file.mp4`, `file.m4s`, `-` for stdout fMP4, `stats`, `discard`, or live push URL; repeatable)
+    /// Output destination (`file.flv`, `file.mp4`, `file.m4s`, `file.ts`, `-` for stdout fMP4, `stats`, `discard`, or live push URL; repeatable)
     /// For GB/T 28181, set `mediaIp` on the SIP URL only if the media gateway differs from the SIP host.
     #[arg(short, long = "output", required = true, value_name = "OUTPUT")]
     pub outputs: Vec<String>,
@@ -1009,6 +1011,27 @@ mod tests {
     use yams_diagnostics::find_source;
 
     use super::*;
+
+    #[test]
+    fn rtsp_pull_accepts_vvc_and_does_not_advertise_av2_or_a_synthetic_encoder() {
+        let pull = |codec| {
+            ClientCli::try_parse_from([
+                "yam_client",
+                "pull",
+                "rtsp://127.0.0.1/live/vvc",
+                "--expect-video",
+                codec,
+            ])
+        };
+        let Command::Pull(args) = pull("vvc").unwrap().command else {
+            unreachable!()
+        };
+        assert_eq!(args.assertions.expect_video, Some(VideoCodecExpect::Vvc));
+        assert!(pull("av2").is_err());
+        for codec in ["vvc", "av2"] {
+            assert!(SyntheticVideoChoice::from_str(codec, false).is_err());
+        }
+    }
 
     #[test]
     fn debug_only_shows_reviewed_options_across_commands() {
