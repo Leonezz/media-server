@@ -291,36 +291,59 @@ fn measured_bitrate(kbps: Option<f64>, limit: usize) -> Option<u64> {
 struct PublicationGroups {
     first: GroupId,
     last: GroupId,
+    allocator: Option<&'static AtomicU64>,
 }
 
 impl PublicationGroups {
-    // Reserve once per publication, without retaining a tombstone for every
-    // retired name. The process-wide counter also covers concurrent publishers.
-    const RESERVATION: u64 = 1 << 32;
+    // Keep each reservation small relative to the Unix microsecond clock:
+    // a short-lived publication must not advance the next one by hours.
+    // The process counter hands out disjoint, aligned runs so long-lived
+    // publishers can reserve more without storing any retired track names.
+    const RESERVATION: u64 = 256;
 
-    fn reserve(next: &AtomicU64, started_at: SystemTime) -> MoqAdapterResult<Self> {
+    fn reserve(next: &'static AtomicU64, started_at: SystemTime) -> MoqAdapterResult<Self> {
         let micros = started_at
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros();
-        let epoch = u64::try_from(micros).map_err(|_| MoqAdapterError::LocationExhausted)?;
-        let previous = next
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.max(epoch).checked_add(Self::RESERVATION)
-            })
-            .map_err(|_| MoqAdapterError::LocationExhausted)?;
-        let first = previous.max(epoch);
+        let epoch = u64::try_from(micros)
+            .ok()
+            .and_then(|n| n.checked_next_multiple_of(Self::RESERVATION))
+            .ok_or(MoqAdapterError::LocationExhausted)?;
+        let first = Self::claim(next, epoch)?;
         Ok(Self {
             first: GroupId(first),
             last: GroupId(first + Self::RESERVATION - 1),
+            allocator: Some(next),
         })
     }
 
-    fn check_successor(&self, group: Option<GroupId>) -> MoqAdapterResult<()> {
+    fn claim(next: &AtomicU64, floor: u64) -> MoqAdapterResult<u64> {
+        next.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.max(floor).checked_add(Self::RESERVATION)
+        })
+        .map(|previous| previous.max(floor))
+        .map_err(|_| MoqAdapterError::LocationExhausted)
+    }
+
+    fn check_successor(&mut self, group: Option<GroupId>) -> MoqAdapterResult<()> {
         if group.is_some_and(|id| id >= self.last) {
-            return Err(MoqAdapterError::LocationExhausted);
+            let next = self.allocator.ok_or(MoqAdapterError::LocationExhausted)?;
+            self.last = GroupId(Self::claim(next, 0)? + Self::RESERVATION - 1);
         }
         Ok(())
+    }
+
+    // Tracks can advance at different rates. Keep counting inside each
+    // reserved run and cross a boundary only into our own latest run.
+    fn successor(&self, previous: GroupId) -> GroupId {
+        debug_assert!(previous < self.last);
+        let next = previous.next();
+        if self.allocator.is_some() && next.0.is_multiple_of(Self::RESERVATION) {
+            GroupId(self.last.0 + 1 - Self::RESERVATION)
+        } else {
+            next
+        }
     }
 }
 
@@ -398,6 +421,7 @@ impl MoqEgressEngine {
             PublicationGroups {
                 first: initial_group,
                 last: GroupId(u64::MAX),
+                allocator: None,
             },
         )
     }
@@ -536,7 +560,7 @@ impl MoqEgressEngine {
         Ok(events)
     }
 
-    fn check_audio_boundary(&self) -> MoqAdapterResult<()> {
+    fn check_audio_boundary(&mut self) -> MoqAdapterResult<()> {
         if self.audio_next_obj.0 > 0 {
             self.groups.check_successor(self.audio_group)?;
         }
@@ -551,7 +575,7 @@ impl MoqEgressEngine {
                 track: MoqStandardTrackKind::Audio,
                 group_id,
             });
-            self.audio_group = Some(group_id.next());
+            self.audio_group = Some(self.groups.successor(group_id));
             self.audio_next_obj = ObjectId(0);
         }
     }
@@ -700,7 +724,8 @@ impl MoqEgressEngine {
                 }
                 let group_id = match (self.video_group, is_key) {
                     (None, _) => {
-                        let g = previous.map_or(self.groups.first, GroupId::next);
+                        let g =
+                            previous.map_or(self.groups.first, |prev| self.groups.successor(prev));
                         self.video_group = Some(g);
                         self.video_next_obj = ObjectId(0);
                         g
@@ -710,7 +735,7 @@ impl MoqEgressEngine {
                             track: MoqStandardTrackKind::Video,
                             group_id: prev,
                         });
-                        let next_g = prev.next();
+                        let next_g = self.groups.successor(prev);
                         self.video_group = Some(next_g);
                         self.video_next_obj = ObjectId(0);
                         next_g
@@ -810,7 +835,7 @@ impl MoqEgressEngine {
                             track: MoqStandardTrackKind::Audio,
                             group_id: cur,
                         });
-                        let next_g = cur.next();
+                        let next_g = self.groups.successor(cur);
                         self.audio_group = Some(next_g);
                         self.audio_next_obj = ObjectId(0);
                         next_g
@@ -926,7 +951,7 @@ impl MoqEgressEngine {
                     track: MoqStandardTrackKind::Catalog,
                     group_id: prev,
                 });
-                prev.next()
+                self.groups.successor(prev)
             }
         };
 
@@ -983,30 +1008,64 @@ mod tests {
 
     #[test]
     fn reservations_follow_the_clock_without_reusing_groups_on_clock_regression() {
-        let next = AtomicU64::new(0);
-        let start = UNIX_EPOCH + Duration::from_micros(1234);
-        let first = PublicationGroups::reserve(&next, start).unwrap();
-        assert_eq!(first.first, GroupId(1234));
-        let same = PublicationGroups::reserve(&next, start).unwrap();
-        let earlier = PublicationGroups::reserve(&next, UNIX_EPOCH).unwrap();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let start = UNIX_EPOCH + Duration::from_micros(1280);
+        let first = PublicationGroups::reserve(&NEXT, start).unwrap();
+        assert_eq!(first.first, GroupId(1280));
+        let same = PublicationGroups::reserve(&NEXT, start).unwrap();
+        let earlier = PublicationGroups::reserve(&NEXT, UNIX_EPOCH).unwrap();
         assert_eq!(same.first, first.last.next());
         assert_eq!(earlier.first, same.last.next());
-        let future = earlier.last.0 + 100;
+        let future = earlier.last.0 + 1 + PublicationGroups::RESERVATION;
         let later =
-            PublicationGroups::reserve(&next, UNIX_EPOCH + Duration::from_micros(future)).unwrap();
+            PublicationGroups::reserve(&NEXT, UNIX_EPOCH + Duration::from_micros(future)).unwrap();
         assert_eq!(later.first, GroupId(future));
     }
 
     #[test]
+    fn a_burst_of_short_publications_does_not_outpace_a_fresh_process_clock() {
+        static BEFORE: AtomicU64 = AtomicU64::new(0);
+        static AFTER: AtomicU64 = AtomicU64::new(0);
+        let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut last = GroupId(0);
+        for _ in 0..1_000 {
+            let session = PublicationGroups::reserve(&BEFORE, at).unwrap();
+            assert!(session.first > last);
+            last = session.first;
+        }
+        let fresh = PublicationGroups::reserve(&AFTER, at + Duration::from_secs(1)).unwrap();
+        assert!(fresh.first > last);
+    }
+
+    #[test]
+    fn long_publications_skip_other_owners_only_at_run_boundaries() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut a = PublicationGroups::reserve(&NEXT, UNIX_EPOCH).unwrap();
+        let mut b = PublicationGroups::reserve(&NEXT, UNIX_EPOCH).unwrap();
+        let (last_a, last_b) = (a.last, b.last);
+        a.check_successor(Some(last_a)).unwrap();
+        b.check_successor(Some(last_b)).unwrap();
+        assert_eq!(a.successor(last_a), last_b.next());
+        assert_eq!(b.successor(last_b), a.last.next());
+        // A lagging audio track can finish the old run and rejoin video.
+        assert_eq!(a.successor(a.first), a.first.next());
+        assert_eq!(a.successor(last_a), last_b.next());
+        let last = b.last;
+        b.check_successor(Some(last)).unwrap();
+        assert_eq!(b.successor(last), last.next());
+    }
+
+    #[test]
     fn exhausted_reservations_stop_before_advancing_any_track() {
-        let next = AtomicU64::new(u64::MAX - PublicationGroups::RESERVATION);
-        let last = PublicationGroups::reserve(&next, UNIX_EPOCH).unwrap();
-        assert_eq!(last.last, GroupId(u64::MAX - 1));
+        const FINAL: u64 = u64::MAX - PublicationGroups::RESERVATION + 1;
+        static NEXT: AtomicU64 = AtomicU64::new(FINAL - PublicationGroups::RESERVATION);
+        let last = PublicationGroups::reserve(&NEXT, UNIX_EPOCH).unwrap();
+        assert_eq!(last.last, GroupId(FINAL - 1));
         assert!(matches!(
-            PublicationGroups::reserve(&next, UNIX_EPOCH),
+            PublicationGroups::reserve(&NEXT, UNIX_EPOCH),
             Err(MoqAdapterError::LocationExhausted)
         ));
-        assert_eq!(next.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(NEXT.load(Ordering::Relaxed), FINAL);
 
         let now = Instant::now();
         let mut egress = MoqEgressEngine::with_groups(
@@ -1014,6 +1073,7 @@ mod tests {
             PublicationGroups {
                 first: GroupId(8),
                 last: GroupId(8),
+                allocator: None,
             },
         );
         egress.push_frame(now, &keyframe()).unwrap();
