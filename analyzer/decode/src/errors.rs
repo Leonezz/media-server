@@ -816,9 +816,11 @@ mod tests {
             decode::{DecodeError as Aac, Decoder},
             mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
         };
-        let main = AudioSpecificConfig::parse(&[0x09, 0x90]).unwrap();
-        let Err(config_error @ Aac::Config(_)) = Decoder::try_new(&main) else {
-            panic!("AAC Main must report its unsupported core");
+        // AAC-LC, 48 kHz, reserved channelConfiguration 9. Adding support
+        // for another valid audio object type must not invalidate this fixture.
+        let reserved = AudioSpecificConfig::parse(&[0x11, 0xc8]).unwrap();
+        let Err(config_error @ Aac::Config(_)) = Decoder::try_new(&reserved) else {
+            panic!("reserved AAC channel configuration accepted");
         };
         use codec_ac3::{Ac3Error, Eac3Feature};
         for (issue, code) in [
@@ -829,7 +831,7 @@ mod tests {
                 }),
                 "aac.unsupported_tool",
             ),
-            (AudioIssue::from(config_error), "aac.lc_profile"),
+            (AudioIssue::from(config_error), "aac.lc_channels"),
             (
                 AudioIssue::from(Ac3Error::UnsupportedEac3(Eac3Feature::DependentSubstream)),
                 "eac3.unsupported_tool",
