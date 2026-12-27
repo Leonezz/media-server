@@ -110,11 +110,17 @@ pub struct ServerProtocolsInfo {
     pub srt: ProtocolEndpointInfo,
     #[serde(default)]
     pub rist: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub gb28181: ProtocolEndpointInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitoring: Option<MonitoringEndpointsInfo>,
 }
 
 impl ServerProtocolsInfo {
+    pub(crate) fn has_http_media(&self) -> bool {
+        self.http.enabled || self.https.enabled || self.http3.enabled
+    }
+
     pub fn from_http_port(http_port: u16) -> Self {
         Self {
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -132,6 +138,7 @@ impl ServerProtocolsInfo {
             moq: MoqEndpointInfo::default(),
             srt: ProtocolEndpointInfo::default(),
             rist: ProtocolEndpointInfo::default(),
+            gb28181: ProtocolEndpointInfo::default(),
             monitoring: None,
         }
     }

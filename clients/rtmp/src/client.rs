@@ -624,7 +624,7 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(logs.writer())
             .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
+        (logs, yams_diagnostics::testing::set_default!(subscriber))
     }
 
     // Zero tags uses an ordinary audio message and a truncated next chunk.

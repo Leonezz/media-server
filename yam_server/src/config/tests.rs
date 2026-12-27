@@ -1539,6 +1539,34 @@ loopback = true
     .unwrap();
     let cfg = load(&args, &[]).unwrap();
     assert!(cfg.rtsp_multicast.is_some());
+    let mut secure_only = cfg;
+    secure_only.access = Some(server_utils::auth::AdmissionService::local_development());
+    secure_only.rtsp_server.enable = false;
+    secure_only.rtsps_server.enable = true;
+    let err = secure_only.validate().unwrap_err();
+    assert!(
+        matches!(err, AppError::InvalidConfig{ref field,..} if field=="rtsp_server.multicast.enable"),
+        "{err:?}"
+    );
+
+    assert!(err.public_message().contains("local-development"));
+    secure_only.access = Some(
+        server_utils::auth::AdmissionService::public_playback(vec![
+            server_utils::auth::PlayIntent {
+                stream: stream_types::StreamIdentifier::new("live".into(), "viewer".into())
+                    .unwrap(),
+                options: Default::default(),
+            },
+        ])
+        .unwrap(),
+    );
+    assert!(
+        secure_only
+            .validate()
+            .unwrap_err()
+            .public_message()
+            .contains("plain RTSP")
+    );
 
     // Environment variable uses underscores for nested dotted keys.
     let disabled = load(&args, &[("YAM_RTSP_MULTICAST_ENABLE", "false")]).unwrap();

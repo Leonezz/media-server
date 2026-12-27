@@ -17,7 +17,8 @@ use moq_formats::{
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
 use server_utils::auth::Grant;
-use stream_center::events::{Publication, PublicationId};
+use stream_center::events::Publication;
+use stream_types::PublicationId;
 use tokio_util::bytes::Bytes;
 use yams_diagnostics::{Diagnostic, FailureCount, log_failure, typed_causes};
 

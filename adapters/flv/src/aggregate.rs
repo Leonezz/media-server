@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use flv_formats::{
     errors::FLVResult,
+    file::PreviousTagSize,
     tag::flv_tag_header::{FLVTagHeader, FLVTagType},
 };
 use wire_codec::{ByteReader, WireDecode};
@@ -95,9 +96,12 @@ pub(super) fn aggregate_tags(
 }
 
 fn read_tag(reader: &mut ByteReader) -> FLVResult<(FLVTagHeader, Bytes)> {
+    use wire_codec::WireDecodeWith;
+
     let header = FLVTagHeader::decode(reader)?;
     let body = reader.read_bytes(header.data_size as usize)?;
-    reader.advance(4)?; // PreviousTagSize
+    // RTMP §7.1.6 uses the same back-pointer as an FLV file, without a preamble.
+    PreviousTagSize::decode_with(reader, FLVTagHeader::LEN as u32 + header.data_size)?;
     Ok((header, body))
 }
 
@@ -162,6 +166,23 @@ mod tests {
             error.diagnostic().unwrap().code(),
             "flv.filtered_aggregate_tag"
         );
+        assert!(tags.next().is_none());
+    }
+
+    #[test]
+    fn a_wrong_back_pointer_commits_only_the_valid_aggregate_prefix() {
+        let mut bytes = aggregate().to_vec();
+        bytes[31] = 1;
+        let mut tags = aggregate_tags(100, bytes.into());
+        assert_eq!(tags.next().unwrap().unwrap().1, 100);
+        let error = tags.next().unwrap().unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<flv_formats::errors::FLVError>(&error),
+            Some(flv_formats::errors::FLVError::InvalidPreviousTagSize {
+                expected: 12,
+                actual: 1
+            })
+        ));
         assert!(tags.next().is_none());
     }
 

@@ -2,7 +2,10 @@ use std::path::Path;
 
 use codec_aac::adts::AdtsHeader;
 use codec_av1::obu::{Av1ObuHeader, Av1ObuType};
+use codec_av2::obu::{Av2Obu, Av2ObuType};
 use codec_common::video::reader::AnnexBCodec;
+use codec_vvc::{VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcSyntax};
+use wire_codec::nalu::{find_annexb_nalu_ranges, has_annexb_prefix};
 use wire_codec::{ByteReader, WireDecode};
 
 use crate::{AnalyzerResult, ByteSource, IndexObserver, formats::*, ingest::*};
@@ -10,6 +13,67 @@ pub use analyzer_core::detect::*;
 
 pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> InputFormat {
     readers().detect(bytes, path)
+}
+
+const PROBE_BYTES: usize = 64 * 1024;
+const PROBE_UNITS: usize = 32;
+
+fn vvc_annex_b(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(PROBE_BYTES)];
+    if !has_annexb_prefix(head) {
+        return false;
+    }
+    for (packet, range) in find_annexb_nalu_ranges(head).take(PROBE_UNITS) {
+        if packet.end == head.len() && head.len() < bytes.len() {
+            break;
+        }
+        let nal = &head[range];
+        let Ok(header) = VvcNaluHeader::from_prefix(nal) else {
+            return false;
+        };
+        if !header.must_discard()
+            && header.nal_unit_type == VvcNaluType::SpsNut
+            && VvcNalUnit::decode_exact(nal).is_ok_and(|n| matches!(n.syntax(), VvcSyntax::Sps(_)))
+        {
+            // An AVC SEI can look like a VVC SPS. Resolve it with the same
+            // complete, bounded sequence-header checks as the other readers.
+            return !AnnexBCodec::Avc.has_sequence_header(bytes)
+                && !AnnexBCodec::Hevc.has_sequence_header(bytes);
+        }
+    }
+    false
+}
+
+// Both AV1 and AV2 encoders write .obu files. Require a complete AV2
+// delimiter and a parsed sequence header before overriding that extension.
+fn av2_obu(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(PROBE_BYTES)];
+    let Ok((first, mut rest)) = Av2Obu::decode_prefix(head) else {
+        return false;
+    };
+    if first.header().obu_type != Av2ObuType::TemporalDelimiter {
+        return false;
+    }
+    for _ in 1..PROBE_UNITS {
+        let (obu, tail) = match Av2Obu::decode_prefix(rest) {
+            Ok(record) => record,
+            // A terminated zero cannot conceal a new delimiter or frame.
+            // Skip only its encoded width and still require a real sequence.
+            Err(codec_av2::errors::Av2CodecError::InvalidObuSize(0)) => {
+                rest = &rest[crate::video::av2_unit_len(rest)..];
+                continue;
+            }
+            Err(_) => return false,
+        };
+        if obu.sequence_header().is_some() {
+            return true;
+        }
+        if obu.header().obu_type == Av2ObuType::TemporalDelimiter || obu.starts_frame() {
+            return false;
+        }
+        rest = tail;
+    }
+    false
 }
 
 fn av1_obu(bytes: &[u8]) -> bool {
@@ -127,6 +191,11 @@ pub fn readers() -> Readers<'static, IngestDraft> {
             })
         },
         FormatReader {
+            heuristic: vvc_annex_b,
+            extension: |e| matches!(e, "h266" | "266" | "vvc"),
+            ..FormatReader::new(VVC_ANNEX_B, elementary::vvc)
+        },
+        FormatReader {
             signature: |b| audio::recognize(b, &crate::codecs::MP3, true),
             extension: |e| e == "mp3",
             ..FormatReader::new(MP3, |s, o| audio::read(s, o, MP3, crate::codecs::MP3, true))
@@ -154,6 +223,11 @@ pub fn readers() -> Readers<'static, IngestDraft> {
             heuristic: av1_obu,
             extension: |e| matches!(e, "obu" | "av1"),
             ..FormatReader::new(AV1_OBU, av1::ingest_av1_obu_observed)
+        },
+        FormatReader {
+            signature: av2_obu,
+            extension: |e| matches!(e, "av2" | "av2obu"),
+            ..FormatReader::new(AV2_OBU, elementary::av2)
         },
     ];
     Readers::try_new(BUILTINS).expect("distinct built-in reader IDs")

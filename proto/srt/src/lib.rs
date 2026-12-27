@@ -750,6 +750,29 @@ mod tests {
     }
 
     #[test]
+    fn late_handshake_rejection_does_not_close_or_refresh_a_connected_session() {
+        let now = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (mut caller, _) = connect_pair(
+            SrtSessionConfig::caller(10, ip, ip),
+            SrtSessionConfig::listener(20, ip, ip),
+            100,
+            now,
+        );
+        let deadline = caller.idle_deadline();
+        let late =
+            SrtSessionEngine::build_rejection(20, 10, srt_formats::SrtRejectReason::Backlog, ip, 0);
+        assert!(
+            caller
+                .on_packet(late, now + Duration::from_millis(5))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(caller.state(), SrtState::Connected);
+        assert_eq!(caller.idle_deadline(), deadline);
+    }
+
+    #[test]
     fn out_of_order_packet_never_spins_full_ack_deadline() {
         let t0 = Instant::now();
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);

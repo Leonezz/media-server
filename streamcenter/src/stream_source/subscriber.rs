@@ -1,10 +1,9 @@
 use std::time::Instant;
-use stream_types::{EndpointInfo, PlaybackOptions, StreamIdentifier};
+use stream_types::{EndpointInfo, PlaybackOptions, StreamIdentifier, SubscriptionId};
 
 use crate::{
     delivery::{MediaSender, SubscriberRetention},
     errors::StreamCenterError,
-    events::SubscriptionId,
     gop::MediaFrame,
     obs::{StreamSourceObs, play_protocol_label},
 };

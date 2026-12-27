@@ -35,6 +35,15 @@ pub(crate) struct PsFrameRecord {
     pub(crate) units: Vec<MpegUnitSpec>,
 }
 
+impl PsFrameRecord {
+    pub(crate) fn unit(&self, id: SubUnitId) -> Option<&MpegUnitSpec> {
+        let offset = id.0.checked_sub(self.units.first()?.unit.0)?;
+        self.units
+            .get(offset as usize)
+            .filter(|spec| spec.unit == id)
+    }
+}
+
 pub(crate) fn project_units(configs: &ContainerConfigs, input: UnitInput<'_>) -> Projection {
     let record = configs.mpegps.get(&input.frame.id)?;
     mpeg::project(&record.units, input)
@@ -723,6 +732,61 @@ mod tests {
                     matches!(view.backing,crate::ByteBacking::Reassembled { source_ranges,.. } if source_ranges==session.unit_ranges(unit))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn missing_reference_follows_the_slice_payload_across_pes_boundaries() {
+        let sid = stream_id::VIDEO_MIN;
+        let map = ProgramStreamMap::with_streams(0, vec![(stream_type::HEVC, sid)])
+            .unwrap()
+            .encode_to_vec()
+            .unwrap();
+        let annex_b = |units: &[&[u8]]| {
+            units
+                .iter()
+                .flat_map(|unit| [0, 0, 1].into_iter().chain(unit.iter().copied()))
+                .collect::<Vec<_>>()
+        };
+        let units = crate::demo::HEVC_MISSING_REFERENCE;
+        let key = packet(sid, 0, &annex_b(&units[..3]));
+        let mut delta = annex_b(&units[3..]);
+        let slice = delta.len() - units[4].len();
+        let filler = delta.len();
+        delta.extend_from_slice(&[0, 0, 1, 0x4c, 1, 0xff, 0x80]);
+
+        // Same PTS, different splits. An AUD and B slice can share a PES,
+        // and a split start code need not belong to the slice's first PES.
+        for (split, owner) in [
+            (filler, PacketId(2)),
+            (slice + 1, PacketId(2)),
+            (slice, PacketId(3)),
+            (slice - 1, PacketId(3)),
+        ] {
+            let bytes = [
+                map.clone(),
+                key.clone(),
+                packet(sid, 9000, &delta[..split]),
+                packet(sid, 9000, &delta[split..]),
+            ]
+            .concat();
+            let source = ByteSource::from_bytes("missing.ps", bytes.into());
+            let session = crate::Inputs::from_source(source, crate::formats::MPEG_PS).unwrap();
+            let warning = session
+                .diagnostics
+                .iter()
+                .find(|issue| issue.code == "MISSING_REFERENCE")
+                .unwrap();
+            let frame = session.frame(warning.frame_id.unwrap()).unwrap();
+            assert_eq!(frame.packet_ids, [PacketId(2), PacketId(3)]);
+            assert_eq!(warning.packet_id, Some(owner), "split at {split}");
+            assert!(
+                session
+                    .issues_for_packet(owner)
+                    .any(|issue| issue == warning)
+            );
+            let lineage = session.resolve_lineage(crate::EntityAnchor::Issue(warning.id));
+            assert_eq!(lineage.active_node().unwrap().packet_id, Some(owner));
         }
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "codec-h26x"
-description = "Shared H.264 / H.265 Annex B, SEI and access unit delimiter syntax"
+description = "Shared H.264 / H.265 / H.266 Annex B framing and AVC / HEVC SEI and delimiter syntax"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
