@@ -277,7 +277,7 @@ fn feed(
         decoded.samples[gap.start * channels..gap.end * channels].fill(0.);
     }
     let probe = (purpose == AudioPurpose::Analysis)
-        .then(|| probe::build(access, decoder.head(), &decoded, cancelled).map(Arc::new))
+        .then(|| probe::build(access, decoder, &decoded, cancelled).map(Arc::new))
         .transpose()?;
     Ok(DecodedAudioChunk {
         gaps,

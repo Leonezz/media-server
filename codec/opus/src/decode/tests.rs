@@ -146,6 +146,16 @@ fn acn_projection_and_explicit_channel_maps_use_the_declared_gain_and_order() {
     ] {
         let head = mapped(mapping);
         let mut decoder = Decoder::new(&head).unwrap();
+        let outputs = |s| decoder.stream_outputs(s, None).collect::<Vec<_>>();
+        if head.channel_mapping.family() == 3 {
+            assert_eq!(outputs(0), [0, 2, 3]);
+            assert_eq!(outputs(1), [1, 2, 3]);
+        } else {
+            assert_eq!(outputs(0), [2]);
+            assert_eq!(outputs(1), [0, 3]);
+        }
+        assert!(outputs(usize::MAX).is_empty());
+        assert!(decoder.stream_outputs(0, Some(usize::MAX)).next().is_none());
         let report = decoder.inspect(input.clone(), InspectOptions::default());
         assert!(report.tree.diagnostics.is_empty());
         let packet = decoder.decode(input.clone()).unwrap();
