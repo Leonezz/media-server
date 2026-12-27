@@ -8,7 +8,8 @@ use serde_json::{Map, Value, json};
 use analyzer_app::{AudioPlot, SessionState, StageDataKind};
 use analyzer_core::{
     AnalysisEntity, EntityAnchor as Anchor, ExportCapability, FieldRegistry, FieldValue,
-    FilterExpr, FilterMode, FrameId, SessionOrigin, presentation::ActionKind,
+    FilterExpr, FilterMode, FrameId, SessionOrigin,
+    presentation::{ActionKind, PictureOutput},
 };
 use analyzer_playback::reconstruction::Component;
 use analyzer_tui::{AnalysisView, Recipe, Replay};
@@ -295,7 +296,17 @@ fn video(input: &Replay<'_>) -> Result<Step> {
     let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
         return Err("Select a video picture before replaying");
     };
-    if !input.deep {
+    let no_decoder = tab
+        .session
+        .frame(frame_id)
+        .and_then(|frame| tab.session.track_capabilities(frame.track_id))
+        .is_some_and(|caps| {
+            matches!(
+                caps.reason,
+                Some(analyzer_core::TrackCapabilityReason::NoPreviewDecoder { .. })
+            )
+        });
+    if !input.deep && !no_decoder {
         return Ok(indexed(frame_id));
     }
     let step = match input.pixel {
@@ -323,6 +334,11 @@ fn video(input: &Replay<'_>) -> Result<Step> {
         _ => tab.decode_action,
     };
     let Some(action) = explicit else {
+        if no_decoder {
+            return Ok(Step::new("query.records")
+                .arg("record", frame_id.0)
+                .note("No preview decoder is available. Replays the indexed record."));
+        }
         return Ok(step.arg("record", frame_id.0));
     };
     let target = graph
@@ -334,6 +350,16 @@ fn video(input: &Replay<'_>) -> Result<Step> {
             return Ok(Step::row("query.displays", display.0)
                 .note("No resolved picture. Replays the indexed display event."));
         }
+        if no_decoder {
+            let query = if let Some(AnalysisEntity::Picture(id)) = entity {
+                Step::row("query.pictures", id.0)
+            } else {
+                Step::row("query.displays", display.0)
+            };
+            return Ok(
+                query.note("No preview decoder is available. Replays the selected index entry.")
+            );
+        }
         return Ok(if let Some(AnalysisEntity::Picture(id)) = entity {
             step.arg("picture", id.0)
         } else {
@@ -341,8 +367,33 @@ fn video(input: &Replay<'_>) -> Result<Step> {
         });
     }
     if let ActionKind::Reconstruct(picture) = target.kind {
-        return Ok(Step::row("query.pictures", picture.0)
-            .note("This picture is hidden. Replays its reconstruction index without a preview."));
+        let note = match graph.picture(picture).ok_or(stale)?.output {
+            PictureOutput::Hidden => {
+                "This picture is hidden. Replays its reconstruction index without a preview."
+            }
+            PictureOutput::Implicit => {
+                "Implicit output. No display event has been confirmed for this picture."
+            }
+            PictureOutput::Immediate | PictureOutput::Unknown => {
+                "No display event has been confirmed for this picture."
+            }
+        };
+        return Ok(Step::row("query.pictures", picture.0).note(note));
+    }
+    if let ActionKind::ShowExisting { .. } = target.kind {
+        // The request names a slot, but neither the referenced picture nor
+        // an actual display is known. Select the request's own physical OBU.
+        let unit = target.units.first().ok_or(stale)?;
+        let index = tab
+            .session
+            .frame(frame_id)
+            .and_then(|frame| frame.sub_units.iter().position(|id| id == unit))
+            .ok_or(stale)?;
+        return Ok(Step::new("query.units")
+            .arg("record", frame_id.0)
+            .arg("cursor", index)
+            .arg("limit", 1)
+            .note("The reference is unconfirmed. Replays the indexed display request."));
     }
     Err("This decode action has no picture or display selector")
 }

@@ -20,7 +20,7 @@ pub mod annexb;
 mod audio;
 pub mod av1;
 pub mod detect;
-mod elementary;
+pub mod elementary;
 pub mod flv;
 pub mod ivf;
 pub mod matroska;
@@ -72,6 +72,7 @@ pub struct ContainerConfigs {
     pub(crate) packet_units: Option<fn(&ContainerConfigs, UnitInput<'_>) -> Projection>,
     pub(crate) video: crate::video::Bindings,
     pub(crate) video_track: Option<Box<crate::TrackCapabilities>>,
+    pub(crate) video_assembly: elementary::AssemblyIndex,
     pub(crate) video_metadata: imbl::HashSet<FrameId>,
     pub(crate) flv: flv::FlvConfigs,
     pub(crate) framing: Option<analyzer_core::FramingIndex>,

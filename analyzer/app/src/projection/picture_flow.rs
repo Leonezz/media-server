@@ -2,7 +2,7 @@
 //! of the event they represent, including a display of an earlier picture.
 use analyzer_core::{
     AnalysisEntity, AnalysisKey, AnalysisSession, FrameId, ViewKind,
-    presentation::{ActionKind, DisplayEvent, PictureId},
+    presentation::{ActionKind, DisplayEvent, PictureId, PictureOutput},
 };
 use rust_i18n::t;
 
@@ -85,18 +85,20 @@ pub fn project_presentation(
         let (target, occurrence, note) = match action.kind {
             ActionKind::Reconstruct(id) => {
                 let occurrence = event.or_else(|| graph.redisplays(id).next());
-                let note = if event.is_some() {
-                    t!("presentation_visible")
-                } else {
-                    t!("presentation_hidden")
+                let note = match graph.picture(id)?.output {
+                    PictureOutput::Immediate => t!("presentation_visible"),
+                    PictureOutput::Hidden => t!("presentation_hidden"),
+                    PictureOutput::Implicit => t!("presentation_implicit"),
+                    PictureOutput::Unknown => t!("presentation_unconfirmed"),
                 };
                 (picture(id), occurrence, note.into_owned())
             }
             ActionKind::ShowExisting { slot } => {
                 let target = event.and_then(|e| e.target.ok());
-                let note = match event.and_then(|e| e.target.err()) {
-                    Some(error) => error.to_string(),
-                    None => t!("presentation_repeat", slot = slot).into_owned(),
+                let note = match event.map(|e| e.target) {
+                    Some(Err(error)) => error.to_string(),
+                    Some(Ok(_)) => t!("presentation_repeat", slot = slot).into_owned(),
+                    None => t!("presentation_slot_unconfirmed", slot = slot).into_owned(),
                 };
                 (target.and_then(picture), event, note)
             }
@@ -166,10 +168,52 @@ mod tests {
     }
 
     #[test]
+    fn output_notes_follow_each_picture_even_when_an_ivf_record_contains_two() {
+        let av2 = analyzer_inputs::Inputs::from_bytes(
+            "sample.ivf",
+            include_bytes!("../../../inputs/tests/svt-av2.ivf")
+                .as_slice()
+                .into(),
+            None,
+        )
+        .unwrap();
+        let panel = project_presentation(&av2, FrameId(1)).unwrap();
+        assert_eq!(panel.rows.len(), 2);
+        let pending = &panel.rows[0];
+        let shown = &panel.rows[1];
+        assert_eq!(pending.note, t!("presentation_implicit"));
+        assert!(pending.display.is_none());
+        assert_eq!(shown.note, t!("presentation_visible"));
+        assert!(shown.display.is_some());
+        for (row, unit) in [(pending, 4), (shown, 6)] {
+            let key = row.picture.as_ref().unwrap().key;
+            assert_eq!(
+                av2.resolve_analysis(key),
+                Some(analyzer_core::EntityAnchor::SubUnit(
+                    analyzer_core::SubUnitId(unit)
+                )),
+            );
+        }
+        let vvc = analyzer_inputs::Inputs::from_bytes(
+            "sample.vvc",
+            include_bytes!("../../../inputs/tests/vtm.vvc")
+                .as_slice()
+                .into(),
+            None,
+        )
+        .unwrap();
+        let panel = project_presentation(&vvc, FrameId(5)).unwrap();
+        assert_eq!(panel.rows[0].note, t!("presentation_unconfirmed"));
+        assert!(panel.rows[0].display.is_none());
+    }
+
+    #[test]
     fn picture_and_display_commands_have_independent_selection_and_reject_stale_views() {
         let s = vp9();
         let hidden = project_presentation(&s, FrameId(0)).unwrap();
         let shown = project_presentation(&s, FrameId(1)).unwrap();
+        assert_eq!(hidden.rows[0].note, t!("presentation_hidden"));
+        assert_eq!(shown.rows[0].note, t!("presentation_repeat", slot = 2));
         let picture = shown.rows[0].picture.as_ref().unwrap().key;
         let display = shown.rows[0].display.as_ref().unwrap().key;
         assert!(matches!(picture.entity, AnalysisEntity::Picture(_)));
