@@ -2106,7 +2106,7 @@ impl MpegTsStreamDemuxEngine {
                     let framed_slices = state.map.sub_slices(0..frame_len);
                     let payload_slices = state.map.sub_slices(payload_off..frame_len);
                     let packet_seqs = state.map.distinct_packets(&framed_slices);
-                    let sample_rate = adts.header.sample_rate;
+                    let sample_rate = adts.header.sampling_frequency_index.hz();
                     state.sample_rate = sample_rate;
                     let sample_ts = self.clock.audio_sample_ns_opt(
                         anchor_pts,

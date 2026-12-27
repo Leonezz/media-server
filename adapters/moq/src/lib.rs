@@ -618,6 +618,42 @@ mod tests {
     }
 
     #[test]
+    fn aac_catalog_distinguishes_hierarchical_and_sync_extension_signalling() {
+        use crate::codec_bridge::{build_audio_msf_track, decode_audio_config_from_track};
+        use codec_aac::mpeg4_configuration::audio_specific_config::{
+            AudioSpecificConfig, audio_object_type::AudioObjectType,
+        };
+
+        for (raw, sbr, ps) in [
+            (&[0x11, 0x90][..], false, false),
+            (&[0x2b, 0x11, 0x88, 0], true, false),
+            (&[0xeb, 0x09, 0x88, 0], true, true),
+            // Backward-compatible SBR uses the same output rate but preserves the LC wrapper.
+            (&[0x13, 0x10, 0x56, 0xe5, 0x98], false, false),
+        ] {
+            let asc = AudioSpecificConfig::parse(raw).unwrap();
+            let (mut track, _) = build_audio_msf_track(&AudioConfig::from(asc), None).unwrap();
+            assert_eq!(track.samplerate, Some(48_000));
+            for (aot, matches) in [
+                (AudioObjectType::AACLC, true),
+                (AudioObjectType::SBR, sbr),
+                (AudioObjectType::PS, ps),
+            ] {
+                track.codec = Some(WebCodecsCodec::Mp4a {
+                    object_type_indication: 0x40,
+                    audio_object_type: Some(aot.into()),
+                });
+                let result = decode_audio_config_from_track(&track);
+                assert_eq!(
+                    matches!(result, Ok(Some((_, AudioConfig::AAC(_))))),
+                    matches,
+                    "{raw:x?} {aot:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn aac_needs_a_current_catalog_before_allocating_or_caching_an_object() {
         use crate::errors::MoqAdapterError;
         use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;

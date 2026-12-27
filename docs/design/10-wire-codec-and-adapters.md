@@ -415,7 +415,7 @@ let nalu = c.scope_indexed(f.entry, idx, |ec| {
 | 多字段构造与校验 | 同时拥有各约束的领域类型 | 组合成功后外层仍可能失败。保留已完成的分量和失败所在分量。互斥或条件必需的字段优先用枚举、私有字段和受检构造表示 |
 | 编码与回填 | 写出类型与事务写入器 | 计数和长度从实际内容派生。写出失败回滚本次缓冲及候选关系，保留失败依据。生成范围归输出域，不能当成独立收到的字节 |
 
-**让约束直接体现在类型上。** 例如 [AAC 读取](../../codec/aac/src/mpeg4_configuration/audio_specific_config/reader.rs)与[写出](../../codec/aac/src/mpeg4_configuration/audio_specific_config/writer.rs)需要共同约束采样率索引和显式频率。可采用如下领域类型，名称为设计示意。
+**让约束直接体现在类型上。** [AAC 读取](../../codec/aac/src/mpeg4_configuration/audio_specific_config/reader.rs)与[写出](../../codec/aac/src/mpeg4_configuration/audio_specific_config/writer.rs)共用[采样频率声明](../../codec/aac/src/mpeg4_configuration/audio_specific_config/sampling_frequency_index.rs)。四位 `SamplingFrequencyIndex` 表示索引本身，完整的 ASC 声明用以下类型表示。
 
 ```rust
 enum SamplingFrequency {
@@ -425,7 +425,9 @@ enum SamplingFrequency {
 }
 ```
 
-`Indexed` 只接收已有频率映射的索引。`Explicit` 在读取转义索引后要求完整的 24 位值，写回时由变体派生转义码。`Reserved` 只容纳该语法允许保留的原始码，不能直接当成有效 Hz。类型的构造器负责位宽和相应规范约束。主配置、扩展配置和写入器复用同一套转换。两种表示即使得到同一 Hz 也要保留所选编码形式。外层控制整个频率是否存在，避免出现“索引要求跟随值，但跟随值为空”的对象。
+- `Indexed` 只接收已有频率映射的索引。`Explicit` 在转义索引后要求完整的 24 位值，写回时由变体派生转义码。即使频率相等，`SamplingFrequency::explicit(48_000)?` 与 `Indexed(KnownFrequencyIndex::F48000)` 仍能按各自形式回写。`Reserved` 只能保留该语法允许的原始码。
+- 主配置用 `sampling_frequency`，分层扩展由 `HierarchicalExtension` 携带频率，同步扩展用 `Option<SamplingFrequency>` 表达是否声明。查看声明用 `declared_hz()`，显式零得到 `Some(0)`，保留码得到 `None`。取得输出时钟用 `AudioSpecificConfig::output_sample_rate()`，缺乏有效扩展频率时不能拿核心频率顶替已声明的扩展。
+- [ADTS](../../codec/aac/src/adts.rs) 的头部只接受 `KnownFrequencyIndex`。从 ASC 转换时用 `as_indexed()` 精确匹配已有频率，不取最近值。目标无法表示的声明在写出前拒绝。
 
 **怎样选抽象。** 固定码点优先用现有枚举与值表。若要引入 `WireCode`，应由一份定义同时约束正反转换、未知码策略和表项。成组语法可用局部 `FieldGroup` 绑定不同职责的强类型句柄。普通读取直接返回值，跨操作确需保留来源时才考虑 `ReadValue<T, M>`，其中 `T` 为业务值，`M` 为可省略的来源标记。上述名称均为可选设计。先在不同语法上验证共同的失败语义与成本，禁止要求协议作者手写一份与解析流程平行的关系描述程序。
 

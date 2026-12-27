@@ -16,9 +16,11 @@ use crate::{
 };
 
 use super::{
-    AudioSpecificConfig, EpConfig, SpecificConfig, SyncExtensionAudioObjectType5,
-    SyncExtensionAudioObjectType22, audio_object_type::AudioObjectType,
-    sampling_frequency_index::SamplingFrequencyIndex,
+    AudioSpecificConfig, EpConfig, HierarchicalExtension, PS_SYNC_EXTENSION_TYPE,
+    SYNC_EXTENSION_TYPE, SYNC_MARKER_BITS, SpecificConfig, SyncExtensionAudioObjectType5,
+    SyncExtensionAudioObjectType22,
+    audio_object_type::AudioObjectType,
+    sampling_frequency_index::{SamplingFrequency, SamplingFrequencyIndex},
 };
 
 impl AudioObjectType {
@@ -37,47 +39,40 @@ impl AudioSpecificConfig {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, AACCodecError> {
         let f = &Self::F;
         let mut audio_object_type = AudioObjectType::decode_bits_cursor(cursor)?;
-        let sampling_frequency_index: SamplingFrequencyIndex =
-            (cursor.bits(f.sampling_frequency_index, 4)? as u8).try_into()?;
-        let sampling_frequency = if sampling_frequency_index == SamplingFrequencyIndex::Escape {
-            Some(cursor.bits(f.sampling_frequency, 24)? as u32)
-        } else {
-            None
-        };
+        let sampling_frequency =
+            SamplingFrequency::read(cursor, f.sampling_frequency_index, f.sampling_frequency)?;
         let channel_configuration = cursor.bits(f.channel_configuration, 4)? as u8;
-        let mut sbr_present_flag = -1;
-        let mut ps_present_flag = -1;
-        let mut extension_audio_object_type = AudioObjectType::NULL;
-        let mut extension_sampling_frequency_index = None;
-        let mut extension_sampling_frequency = None;
         let mut extension_channel_configuration = None;
-        if audio_object_type == AudioObjectType::SBR || audio_object_type == AudioObjectType::PS {
-            extension_audio_object_type = AudioObjectType::SBR;
-            sbr_present_flag = 1;
-            if audio_object_type == AudioObjectType::PS {
-                ps_present_flag = 1;
-            }
-            let ext_idx = SamplingFrequencyIndex::try_from(
-                cursor.bits(f.extension_sampling_frequency_index, 4)? as u8,
+        let hierarchical_extension = if matches!(
+            audio_object_type,
+            AudioObjectType::SBR | AudioObjectType::PS
+        ) {
+            let rate = SamplingFrequency::read(
+                cursor,
+                f.extension_sampling_frequency_index,
+                f.hierarchical_extension,
             )?;
-            extension_sampling_frequency_index = Some(ext_idx);
-            if ext_idx == SamplingFrequencyIndex::Escape {
-                extension_sampling_frequency =
-                    Some(cursor.bits(f.extension_sampling_frequency, 24)? as u32);
-            }
+            let extension = if audio_object_type == AudioObjectType::PS {
+                HierarchicalExtension::Ps(rate)
+            } else {
+                HierarchicalExtension::Sbr(rate)
+            };
             audio_object_type = AudioObjectType::decode_bits_cursor(cursor)?;
             if audio_object_type == AudioObjectType::ERBSAC {
                 extension_channel_configuration =
                     Some(cursor.bits(f.extension_channel_configuration, 4)? as u8);
             }
-        }
+            Some(extension)
+        } else {
+            None
+        };
         let specific_config = cursor.scope(f.specific_config, |c| {
             SpecificConfig::decode_bits_with_cursor(
                 c,
                 (
                     audio_object_type,
                     channel_configuration,
-                    sampling_frequency_index,
+                    sampling_frequency.index(),
                 ),
             )
         })?;
@@ -90,10 +85,10 @@ impl AudioSpecificConfig {
         let mut sync_extension_audio_object_type = None;
         let mut sync_extension_audio_object_type5 = None;
         let mut sync_extension_audio_object_type22 = None;
-        if extension_audio_object_type != AudioObjectType::SBR && cursor.has_bits(16) {
-            let sync_ext = cursor.bits(f.sync_extension_type, 11)? as u16;
+        if hierarchical_extension.is_none() && cursor.has_bits(16) {
+            let sync_ext = cursor.bits(f.sync_extension_type, SYNC_MARKER_BITS)? as u16;
             sync_extension_type = Some(sync_ext);
-            if sync_ext == 0x2b7 {
+            if sync_ext == SYNC_EXTENSION_TYPE {
                 let sync_aot = AudioObjectType::decode_bits_cursor(cursor)?;
                 sync_extension_audio_object_type = Some(sync_aot);
                 if sync_aot == AudioObjectType::SBR {
@@ -112,14 +107,9 @@ impl AudioSpecificConfig {
         }
         Ok(Self {
             audio_object_type,
-            sampling_frequency_index,
             sampling_frequency,
             channel_configuration,
-            sbr_present_flag,
-            ps_present_flag,
-            extension_audio_object_type,
-            extension_sampling_frequency_index,
-            extension_sampling_frequency,
+            hierarchical_extension,
             extension_channel_configuration,
             specific_config,
             ep_config,
@@ -247,39 +237,30 @@ impl EpConfig {
 impl SyncExtensionAudioObjectType5 {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, AACCodecError> {
         let f = &Self::F;
-        let sbr_present_flag = cursor.bit(f.sbr_present_flag)?;
-        if !sbr_present_flag {
+        if !cursor.bit(f.sbr_present_flag)? {
             return Ok(Self {
-                sbr_present_flag,
-                extension_sampling_frequency_index: None,
                 extension_sampling_frequency: None,
                 sync_extension_type: None,
                 ps_present_flag: None,
             });
         }
-        let extension_sampling_frequency_index = SamplingFrequencyIndex::try_from(
-            cursor.bits(f.extension_sampling_frequency_index, 4)? as u8,
+        let rate = SamplingFrequency::read(
+            cursor,
+            f.extension_sampling_frequency_index,
+            f.extension_sampling_frequency,
         )?;
-        let extension_sampling_frequency =
-            if extension_sampling_frequency_index == SamplingFrequencyIndex::Escape {
-                Some(cursor.bits(f.extension_sampling_frequency, 24)? as u32)
-            } else {
-                None
-            };
         let sync_extension_type = if cursor.has_bits(12) {
-            Some(cursor.bits(f.sync_extension_type, 11)? as u16)
+            Some(cursor.bits(f.sync_extension_type, SYNC_MARKER_BITS)? as u16)
         } else {
             None
         };
-        let ps_present_flag = if sync_extension_type == Some(0x548) {
+        let ps_present_flag = if sync_extension_type == Some(PS_SYNC_EXTENSION_TYPE) {
             Some(cursor.bit(f.ps_present_flag)?)
         } else {
             None
         };
         Ok(Self {
-            sbr_present_flag,
-            extension_sampling_frequency_index: Some(extension_sampling_frequency_index),
-            extension_sampling_frequency,
+            extension_sampling_frequency: Some(rate),
             sync_extension_type,
             ps_present_flag,
         })
@@ -289,25 +270,18 @@ impl SyncExtensionAudioObjectType5 {
 impl SyncExtensionAudioObjectType22 {
     pub fn decode_bits_cursor<C: BitCursor>(cursor: &mut C) -> Result<Self, AACCodecError> {
         let f = &Self::F;
-        let sbr_present_flag = cursor.bit(f.sbr_present_flag)?;
-        let extension_sampling_frequency_index = if sbr_present_flag {
-            Some(SamplingFrequencyIndex::try_from(
-                cursor.bits(f.extension_sampling_frequency_index, 4)? as u8,
+        let extension_sampling_frequency = if cursor.bit(f.sbr_present_flag)? {
+            Some(SamplingFrequency::read(
+                cursor,
+                f.extension_sampling_frequency_index,
+                f.extension_sampling_frequency,
             )?)
         } else {
             None
         };
-        let extension_sampling_frequency =
-            if extension_sampling_frequency_index == Some(SamplingFrequencyIndex::Escape) {
-                Some(cursor.bits(f.extension_sampling_frequency, 24)? as u32)
-            } else {
-                None
-            };
         let extension_channel_configuration =
             cursor.bits(f.extension_channel_configuration, 4)? as u8;
         Ok(Self {
-            sbr_present_flag,
-            extension_sampling_frequency_index,
             extension_sampling_frequency,
             extension_channel_configuration,
         })
