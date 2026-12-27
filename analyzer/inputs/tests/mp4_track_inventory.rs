@@ -609,6 +609,12 @@ fn av2_samples_use_the_selected_description_and_keep_real_obu_spans() {
         assert!(s.frames[stride].is_corrupted);
         let index = assemblies(&s).unwrap();
         assert_eq!(index.frames().len(), 2);
+        let full = analyzer_inputs::ExportRange {
+            start_frame: 0,
+            end_frame: 2 * stride,
+            snap_to_gop_idr: false,
+        };
+        assert!(s.export_plan(full).is_err());
         for i in [stride - 1, 2 * stride] {
             let f = &s.frames[i];
             assert_eq!(f.kind, FrameKind::VideoKey);
@@ -616,6 +622,28 @@ fn av2_samples_use_the_selected_description_and_keep_real_obu_spans() {
             assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), media);
             let active = &s.frames[i - 1];
             let config = s.frame(s.mp4_av2_declaration(f.id).unwrap()).unwrap();
+            let selection = analyzer_inputs::ExportRange {
+                start_frame: i,
+                end_frame: i,
+                ..full
+            };
+            let plan = s.export_plan(selection).unwrap();
+            assert_eq!(plan.config_count, 1);
+            assert_eq!(plan.total_bytes, media.len());
+            let clip = analyzer_inputs::export_sample_bytes(&s, selection).unwrap();
+            let reopened = analyzer_inputs::Inputs::from_bytes("single.mp4", clip, None).unwrap();
+            let stored = reopened.frames.last().unwrap();
+            assert_eq!(stored.kind, FrameKind::VideoKey);
+            assert_eq!(
+                reopened.source.slice(stored.payload_range.clone()).unwrap(),
+                media
+            );
+            let source_entry = s.mp4_description(f.id).unwrap();
+            let output_entry = reopened.mp4_description(stored.id).unwrap();
+            assert_eq!(
+                reopened.source.slice(output_entry.range.clone()).unwrap(),
+                s.source.slice(source_entry.range.clone()).unwrap()
+            );
             assert_eq!(s.mp4_record(f.id).unwrap().config, Some(active.id));
             assert_eq!(active.kind, FrameKind::Config);
             if kind == Au02 {

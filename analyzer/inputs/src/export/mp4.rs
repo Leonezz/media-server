@@ -3,6 +3,7 @@
 
 use crate::{Movie, MovieInventory};
 use std::{
+    collections::{BTreeMap, btree_map::Entry},
     io::{Seek, Write},
     num::NonZeroU64,
 };
@@ -10,7 +11,7 @@ use yams_diagnostics::ResultExt;
 
 use codec_common::audio::{AudioConfig, AudioPresentation};
 use media_core::MediaFrame as Encoded;
-use mp4_adapter::mux::{Mp4Muxer, RemuxSample};
+use mp4_adapter::mux::{Av2RemuxEntry, Mp4Muxer, RemuxSample};
 
 use super::{ExportPlan, ExportRange, plan::Layout};
 use crate::{
@@ -23,6 +24,15 @@ fn missing() -> AnalyzerError {
 }
 
 use super::{ExportTracks, PreparedExport};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MoviePlan {
+    tracks: ExportTracks,
+    // The selected video track has one immutable stsd inventory. Several
+    // in-band configurations may use the same physical slot.
+    av2: BTreeMap<u32, Av2RemuxEntry>,
+}
+
 /// Preview queries visit only two binary-searched sample ranges and their
 /// description changes, even for a long interleaved recording.
 #[derive(Debug, Clone, Default)]
@@ -30,6 +40,7 @@ pub(super) struct TrackIndex {
     samples: SnapshotVec<(FrameId, usize)>,
     invalid: SnapshotVec<FrameId>,
     cuts: SnapshotVec<FrameId>,
+    av2_runs: SnapshotVec<(FrameId, FrameId)>,
     previous: Option<(u64, Option<u64>, CodecKind)>,
 }
 
@@ -57,6 +68,14 @@ impl TrackIndex {
             self.invalid.push(frame.id);
         }
         if let Some(r) = record {
+            // au02 activation can occur in mdat. Only index configurations
+            // actually used by a sample, not every physical declaration.
+            if frame.codec == crate::codecs::AV2
+                && let Some(cfg) = r.config
+                && self.av2_runs.last().is_none_or(|&(_, prior)| prior != cfg)
+            {
+                self.av2_runs.push((frame.id, cfg));
+            }
             if let Some((dts, epoch, codec)) = &self.previous
                 && (*dts > r.dts_ns || *epoch != r.discontinuity_sequence || *codec != frame.codec)
             {
@@ -101,6 +120,54 @@ impl TrackIndex {
         }
         Ok(())
     }
+
+    fn plan_av2(
+        &self,
+        session: &AnalysisSession,
+        first: FrameId,
+        last: FrameId,
+        slots: &mut BTreeMap<u32, Av2RemuxEntry>,
+    ) -> AnalyzerResult<usize> {
+        let begin = self.av2_runs.partition_point(|&(id, _)| id <= first);
+        let end = self.av2_runs.partition_point(|&(id, _)| id <= last);
+        let changes = self.av2_runs.range(begin..end).map(|&(sample, _)| sample);
+        let mut previous = None;
+        for id in std::iter::once(first).chain(changes) {
+            let frame = session.frame(id).ok_or_else(missing)?;
+            let declaration = session.mp4_av2_declaration(id).ok_or_else(missing)?;
+            if previous.replace(declaration) != Some(declaration)
+                && frame.kind != FrameKind::VideoKey
+            {
+                return Err(AnalyzerError::InvalidRange(format!(
+                    "AV2 sample #{} must start at a closed random access point",
+                    id.0
+                )));
+            }
+            let origin = session.frame(declaration).ok_or_else(missing)?;
+            let desc = session
+                .mp4_description(id)
+                .filter(|d| {
+                    d.av2_config().is_some()
+                        && d.record.as_ref() == Some(&origin.payload_range)
+                        && origin.track_id == frame.track_id
+                })
+                .ok_or_else(missing)?;
+            let config = session.mp4_config(id).ok_or_else(missing)?;
+            let entry = match slots.entry(desc.index) {
+                Entry::Occupied(slot) => slot.into_mut(),
+                Entry::Vacant(slot) => {
+                    let bytes = session.source.slice_bytes(desc.range.clone())?;
+                    slot.insert(
+                        Av2RemuxEntry::decode_exact(bytes).diagnose(AnalyzerError::Container)?,
+                    )
+                }
+            };
+            entry
+                .validate_config(config)
+                .diagnose(AnalyzerError::Container)?;
+        }
+        Ok(1 + end - begin)
+    }
 }
 
 pub(super) fn plan(
@@ -128,6 +195,7 @@ pub(super) fn plan(
         };
     }
     let mut tracks = ExportTracks::default();
+    let mut av2 = BTreeMap::new();
     let mut total_bytes = 0usize;
     let mut config_count = 0;
     let mut first_picture = None;
@@ -160,7 +228,10 @@ pub(super) fn plan(
                 second: track.id.0,
             });
         }
-        if let Some(description) = session.mp4_description(first).filter(|d| d.file_only()) {
+        if let Some(description) = session
+            .mp4_description(first)
+            .filter(|d| d.file_only() && d.av2_config().is_none())
+        {
             return Err(AnalyzerError::InvalidRange(format!(
                 "MP4 clip export does not support {} sample entries",
                 description.codec.short_name()
@@ -173,6 +244,10 @@ pub(super) fn plan(
         total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
             AnalyzerError::InvalidRange("MP4 sample bytes exceed platform limits".into())
         })?;
+        if session.frame(first).ok_or_else(missing)?.codec == crate::codecs::AV2 {
+            config_count += entries.plan_av2(session, first, last, &mut av2)?;
+            continue;
+        }
         let config = |id| {
             session
                 .mp4_record(id)
@@ -236,7 +311,7 @@ pub(super) fn plan(
             tracks: Some(tracks),
             configurations: Vec::new(),
         },
-        writer: Box::new(Layout::Mp4(tracks)),
+        writer: Box::new(Layout::Mp4(MoviePlan { tracks, av2 })),
     })
 }
 
@@ -287,14 +362,14 @@ fn clip_edit(record: &Mp4Record, rate: u32) -> AnalyzerResult<Option<AudioPresen
 pub(super) fn emit(
     session: &AnalysisSession,
     range: ExportRange,
-    tracks: ExportTracks,
+    movie: &MoviePlan,
     output: &mut (impl Write + Seek),
 ) -> AnalyzerResult<usize> {
     let mut mux = Mp4Muxer::new(output);
     let mut video = OutputTrack::default();
     let mut audio = OutputTrack::default();
     for frame in session.frames.range(range.start_frame..=range.end_frame) {
-        if !tracks.contains(frame.track_id) {
+        if !movie.tracks.contains(frame.track_id) {
             continue;
         }
         let track = match frame.kind {
@@ -327,8 +402,17 @@ pub(super) fn emit(
                     track.last_dts.is_none().then_some(record),
                 )?;
             }
-            mux.write_frame(&header)
-                .diagnose(crate::AnalyzerError::Container)?;
+            if frame.codec == crate::codecs::AV2 {
+                let entry = movie
+                    .av2
+                    .get(&record.source.description_index)
+                    .ok_or_else(missing)?;
+                mux.write_av2_remux_config(entry, &header)
+                    .diagnose(AnalyzerError::Container)?;
+            } else {
+                mux.write_frame(&header)
+                    .diagnose(AnalyzerError::Container)?;
+            }
             track.active = Some(cfg);
         }
         mux.write_sample(

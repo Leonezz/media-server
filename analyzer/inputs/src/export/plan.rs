@@ -11,7 +11,7 @@ use std::ops::Range;
 use wire_codec::{WireEncode, WireFrame};
 use yams_diagnostics::ResultExt;
 
-use super::{ExportRange, ExportRequest, ExportTracks, mp4};
+use super::{ExportRange, ExportRequest, mp4};
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteSource, FrameId, FrameKind, InputFormat,
     MediaFrame, SnapshotVec, SubUnitKind,
@@ -183,7 +183,7 @@ impl ExportIndex {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Layout {
-    Mp4(ExportTracks),
+    Mp4(mp4::MoviePlan),
     Flv {
         header: usize,
         configs: Vec<FrameId>,

@@ -65,7 +65,7 @@ impl ClipWriter for Layout {
                 Ok(())
             };
         match self {
-            Layout::Mp4(tracks) => return mp4::emit(session, plan.output, *tracks, &mut output),
+            Layout::Mp4(movie) => return mp4::emit(session, plan.output, movie, &mut output),
             Layout::Flv { header, configs } => {
                 output.write_all(&source.slice_bytes(0..*header)?)?;
                 output.write_all(&[0; flv_formats::file::PreviousTagSize::LEN])?;

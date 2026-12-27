@@ -565,3 +565,60 @@ fn av2_replays_in_band_and_out_of_band_mp4_with_composition_offsets() {
         }
     }
 }
+
+#[test]
+fn av2_clip_keeps_original_sample_entry_timing_and_reordered_pixels() {
+    use analyzer_inputs::{ExportRange, FrameKind, Movie, MovieInventory, export_sample_bytes};
+
+    let samples = |s: &AnalysisSession| {
+        s.frames
+            .iter()
+            .filter(|f| f.kind != FrameKind::Config)
+            .map(|f| {
+                let r = s.mp4_record(f.id).unwrap();
+                (
+                    r.dts_ns,
+                    r.pts_ns,
+                    f.kind,
+                    s.source.slice_bytes(f.payload_range.clone()).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for entry in [Av2SampleEntryKind::Av02, Av2SampleEntryKind::Au02] {
+        for fragmented in [false, true] {
+            let original = open("original.mp4", build_av2_mp4(entry, fragmented));
+            let key = original
+                .frames
+                .iter()
+                .position(|f| f.kind == FrameKind::VideoKey)
+                .unwrap();
+            let dependent = ExportRange {
+                start_frame: key + 1,
+                end_frame: original.frames.len() - 1,
+                snap_to_gop_idr: false,
+            };
+            assert!(
+                original
+                    .export_plan(dependent)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("closed random access")
+            );
+            let snapped = ExportRange {
+                snap_to_gop_idr: true,
+                ..dependent
+            };
+            let plan = original.export_plan(snapped).unwrap();
+            assert_eq!(plan.output.start_frame, key);
+            let clip = open("clip.mp4", export_sample_bytes(&original, snapped).unwrap());
+            let description = |s: &AnalysisSession| {
+                let desc = s.mp4_description(s.frames.last().unwrap().id).unwrap();
+                s.source.slice_bytes(desc.range.clone()).unwrap()
+            };
+            assert_eq!(description(&original), description(&clip));
+            assert_eq!(samples(&original), samples(&clip));
+            verify(&clip, 3, 8, AV2_HASH);
+        }
+    }
+}
