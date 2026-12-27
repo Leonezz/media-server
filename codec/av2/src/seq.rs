@@ -257,10 +257,13 @@ impl Av2SequenceHeaderPrefix {
         self.bit_depth_idc.bits()
     }
 
-    fn parse<B: BitCursor>(b: &mut B, before_profile: impl FnOnce(&B)) -> Av2CodecResult<Self> {
+    fn parse<B: BitCursor>(
+        b: &mut B,
+        mark: &mut impl FnMut(SequenceBoundary, &B),
+    ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let seq_header_id = sequence_id(b, f.seq_header_id, "seq_header_id")?;
-        before_profile(b);
+        mark(SequenceBoundary::Profile, b);
         let seq_profile_idc =
             b.try_map_bits(f.seq_profile_idc, 5, |v| Av2Profile::try_from(v as u8))?;
         let single_picture_header_flag = b.bit(f.single_picture_header_flag)?;
@@ -323,6 +326,7 @@ impl Av2SequenceHeaderPrefix {
         };
         let frame_width_bits_minus_1 = b.u8_bits(f.frame_width_bits_minus_1, 4)?;
         let frame_height_bits_minus_1 = b.u8_bits(f.frame_height_bits_minus_1, 4)?;
+        mark(SequenceBoundary::MaxFrameSize, b);
         let max_frame_width_minus_1 = b.u16_bits(
             f.max_frame_width_minus_1,
             u32::from(frame_width_bits_minus_1) + 1,
@@ -449,10 +453,14 @@ pub enum Av2LayerMapError {
 /// The same parser defines the boundaries for all conditional syntax.
 pub(crate) enum SequenceBoundary {
     Profile,
+    MaxFrameSize,
     TemporalStart,
     TemporalEnd,
+    SegmentConfig,
     OrderHintBits,
     ExplicitFlag,
+    TileConfigStart,
+    TileConfigEnd,
 }
 
 impl Av2SequenceHeader {
@@ -583,7 +591,7 @@ impl Av2SequenceHeader {
         mut mark: impl FnMut(SequenceBoundary, &B),
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
-        let prefix = Av2SequenceHeaderPrefix::parse(b, |b| mark(SequenceBoundary::Profile, b))?;
+        let prefix = Av2SequenceHeaderPrefix::parse(b, &mut mark)?;
         let mono = prefix.chroma_format_idc == Av2ChromaFormat::Monochrome;
         let single = prefix.single_picture_header_flag;
         let mlayer_dependency_map =
@@ -615,6 +623,7 @@ impl Av2SequenceHeader {
             Av2SequencePartitionConfig::parse(b, mono, single)
         })?;
         let sb = sequence_partition_config.superblock_size();
+        mark(SequenceBoundary::SegmentConfig, b);
         let sequence_segment_config =
             b.scope(f.sequence_segment_config, Av2SequenceSegmentConfig::parse)?;
         let sequence_intra_config = b.scope(f.sequence_intra_config, |b| {
@@ -633,6 +642,7 @@ impl Av2SequenceHeader {
         let sequence_filter_config = b.scope(f.sequence_filter_config, |b| {
             Av2SequenceFilterConfig::parse(b, single, sb)
         })?;
+        mark(SequenceBoundary::TileConfigStart, b);
         let sequence_tile_config = if b.bit(f.seq_tile_info_present_flag)? {
             Some(b.scope(f.sequence_tile_config, |b| {
                 Av2SequenceTileConfig::parse(b, &prefix, sb)
@@ -640,6 +650,7 @@ impl Av2SequenceHeader {
         } else {
             None
         };
+        mark(SequenceBoundary::TileConfigEnd, b);
         let film_grain_params_present = b.bit(f.film_grain_params_present)?;
         Ok(Self {
             prefix,

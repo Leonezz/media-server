@@ -27,7 +27,11 @@ pub struct Av2Deblocking {
 }
 
 impl Av2Deblocking {
-    fn parse<B: BitCursor>(b: &mut B, ctx: &FrameToolsInput<'_>) -> Av2CodecResult<Self> {
+    fn parse<B: BitCursor>(
+        b: &mut B,
+        ctx: &FrameToolsInput<'_>,
+        before_mask: impl FnOnce(&B),
+    ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let chroma = ctx.chroma();
         let width = u32::from(ctx.seq.sequence_filter_config.df_par_bits_minus_2) + 2;
@@ -35,6 +39,9 @@ impl Av2Deblocking {
             && ctx.seq.sequence_inter_config.enable_df_sub_pu
             && b.bit(f.allow_df_sub_pu)?;
         let inherited = ctx.mfh.and_then(|h| h.mfh_apply_deblocking_filter);
+        if inherited.is_some() || ctx.is_switch() {
+            before_mask(b);
+        }
         let mut filters = [false; 4];
         for i in 0..filters.len() {
             if i == 2 && !(chroma && (filters[0] || filters[1])) {
@@ -135,11 +142,14 @@ impl Av2FrameTools {
         let lossy = !segments.coded_lossless();
         let filter = &ctx.seq.sequence_filter_config;
         let single = ctx.seq.prefix.single_picture_header_flag;
-        if ctx.is_switch() {
-            before_switch_control(SwitchControl::Deblocking, b);
-        }
         let deblocking = lossy
-            .then(|| b.scope(f.deblocking, |b| Av2Deblocking::parse(b, ctx)))
+            .then(|| {
+                b.scope(f.deblocking, |b| {
+                    Av2Deblocking::parse(b, ctx, |b| {
+                        before_switch_control(SwitchControl::Deblocking, b)
+                    })
+                })
+            })
             .transpose()?;
         let gdf = (lossy && filter.enable_gdf && (single || b.bit(f.gdf_frame_enable)?))
             .then(|| b.scope(f.gdf, |b| Av2Gdf::parse(b, ctx)))

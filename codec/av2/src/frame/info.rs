@@ -50,7 +50,6 @@ pub enum Av2Output {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SwitchHeader {
     pub(crate) prediction_bit: u16,
-    pub(crate) deblocking_from_end: u16,
     pub(crate) wiener: [Option<SwitchWiener>; 3],
     pub(crate) ccso_from_end: [Option<u16>; 3],
     pub(crate) skip_from_end: u16,
@@ -173,6 +172,10 @@ pub struct Av2FrameInfo {
     // The tile length width is the last field of a multi-tile tile_info().
     #[wire(skip)]
     post_tile_info_bits: Option<u32>,
+    // Origin of reuse_tile_info, including when inferred by a fixed grid.
+    // Ineligible grids have no reuse decision at this position.
+    #[wire(skip)]
+    pub(crate) tile_reuse_from_end: Option<u16>,
     // Distances from the end of frame_header() to our_ref and each
     // is_global decision, including inferred identities (§5.18.9.1).
     #[wire(skip)]
@@ -188,6 +191,16 @@ pub struct Av2FrameInfo {
     // Original payload coordinate, independent of any projected bit width.
     #[wire(skip)]
     pub(crate) order_hint_bit: Option<u16>,
+    // A size inherited from an MFH has no frame bits. Keep the insertion
+    // point after the original reference map, before prediction syntax.
+    #[wire(skip)]
+    pub(crate) mfh_size_bit: Option<u16>,
+    // Distances to segmentation_enabled and the deblocking mask (after
+    // any sub-PU flag), in the original, unexpanded header.
+    #[wire(skip)]
+    pub(crate) segmentation_from_end: Option<u16>,
+    #[wire(skip)]
+    pub(crate) deblocking_from_end: Option<u16>,
     // Maximum separation of the display hints used by inter prediction.
     #[wire(skip)]
     pub(crate) prediction_span: u32,
@@ -382,11 +395,15 @@ impl Av2FrameInfo {
             tile_groups: Vec::new(),
             header_bits: None,
             post_tile_info_bits: None,
+            tile_reuse_from_end: None,
             global_motion_bits: [0; 1 + super::references::REFS_PER_FRAME as usize],
             switch_header: None,
             switch_reference: None,
             restricted_references: 0,
             order_hint_bit: None,
+            mfh_size_bit: None,
+            segmentation_from_end: None,
+            deblocking_from_end: None,
             prediction_span: 0,
             fgm_id: None,
             grain_seed: None,
@@ -515,6 +532,14 @@ impl Av2FrameInfo {
             info.parameters = Some(Av2FrameParameters::parse(
                 b, kind, seq, &info, &view, initial,
             )?);
+            if info.frame_size_override_flag == Some(false)
+                && mfh.is_some_and(|h| h.frame_size.is_some())
+            {
+                info.mfh_size_bit = Some(Self::header_distance(
+                    initial,
+                    b.available_bits_up_to(MAX_HEADER_BYTES * 8),
+                )?);
+            }
             info.refresh = view.refresh(&info).map_err(|e| {
                 let p = info.parameters.as_ref().expect("parameters");
                 let pf = Av2FrameParameters::F;
@@ -573,7 +598,6 @@ impl Av2FrameInfo {
                         initial,
                         b.available_bits_up_to(MAX_HEADER_BYTES * 8),
                     )?,
-                    deblocking_from_end: 0,
                     wiener: [None; 3],
                     ccso_from_end: [None; 3],
                     skip_from_end: 0,
@@ -655,6 +679,7 @@ impl Av2FrameInfo {
             Av2Prediction::parse(b, seq, kind, refs, self.immediate_output_frame)
         })?;
         self.prediction = Some(prediction);
+        let mut tile_reuse = None;
         if kind.is_tip_frame() {
             if seq.sequence_inter_config.enable_tip_explicit_qp {
                 self.quantization =
@@ -668,14 +693,17 @@ impl Av2FrameInfo {
             let filter = b.scope(f.tip_filter, |b| Av2TipFilter::parse(b, seq))?;
             self.tip_filter = Some(filter);
             if filter.apply_deblocking_filter_tip {
-                self.tile_info = Some(b.scope(f.tile_info, |b| {
+                let start = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+                let (tiles, eligible) = b.scope(f.tile_info, |b| {
                     Av2TileInfo::parse(b, seq, size, kind, false)
-                })?);
+                })?;
+                tile_reuse = eligible.then_some(start);
+                self.tile_info = Some(tiles);
             }
         } else if prediction.bru_inactive || kind == Av2ObuType::BridgeFrame {
             if kind == Av2ObuType::BridgeFrame {
                 self.tile_info = Some(b.scope(f.tile_info, |b| {
-                    Av2TileInfo::parse(b, seq, size, kind, false)
+                    Av2TileInfo::parse(b, seq, size, kind, false).map(|(tiles, _)| tiles)
                 })?);
             }
             self.inherited_q =
@@ -686,7 +714,14 @@ impl Av2FrameInfo {
         if kind != Av2ObuType::BridgeFrame {
             self.record_primary(b, refs, self.base_q_idx().expect("TIP or BRU quantizer"));
         }
-        self.grain(b, seq)
+        self.grain(b, seq)?;
+        if let Some(start) = tile_reuse {
+            self.tile_reuse_from_end = Some(Self::header_distance(
+                start,
+                b.available_bits_up_to(MAX_HEADER_BYTES * 8),
+            )?);
+        }
+        Ok(())
     }
 
     fn record_primary<B: BitCursor>(&mut self, b: &mut B, refs: &FrameReferences, q: u16) {
@@ -730,7 +765,8 @@ impl Av2FrameInfo {
             })?);
         }
         self.disable_cdf_update = Some(b.bit(f.disable_cdf_update)?);
-        let tiles = b.scope(f.tile_info, |b| {
+        let before_tiles = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+        let (tiles, eligible) = b.scope(f.tile_info, |b| {
             Av2TileInfo::parse(b, seq, size, kind, intra)
         })?;
         let after_tiles = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
@@ -754,13 +790,14 @@ impl Av2FrameInfo {
                 .motion
                 .is_some_and(|m| m.frame_enabled_motion_modes[DELTAWARP]),
         };
-        let (mut deblocking, mut ccso, mut skip_mode) = (0, [None; 3], 0);
+        let before_segments = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+        let (mut deblocking, mut ccso, mut skip_mode) = (None, [None; 3], 0);
         let mut wiener = [(None, 0, 0, 0); 3];
         self.tools = Some(Box::new(b.scope(f.tools, |b| {
             Av2FrameTools::parse(b, &ctx, &q, |control, b| {
                 let position = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
                 match control {
-                    SwitchControl::Deblocking => deblocking = position,
+                    SwitchControl::Deblocking => deblocking = Some(position),
                     SwitchControl::WienerTemporal(p) => wiener[p].0 = Some(position),
                     SwitchControl::WienerStart(p, classes) => {
                         wiener[p].1 = position;
@@ -789,8 +826,20 @@ impl Av2FrameInfo {
         self.grain(b, seq)?;
         let end = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
         self.post_tile_info_bits = Some((after_tiles - end) as u32);
+        if eligible {
+            self.tile_reuse_from_end = Some(Self::header_distance(before_tiles, end)?);
+        }
+        if self
+            .tools
+            .as_ref()
+            .is_some_and(|t| t.segments.segmentation.is_some())
+        {
+            self.segmentation_from_end = Some(Self::header_distance(before_segments, end)?);
+        }
+        self.deblocking_from_end = deblocking
+            .map(|pos| Self::header_distance(pos, end))
+            .transpose()?;
         if let Some(header) = &mut self.switch_header {
-            header.deblocking_from_end = Self::header_distance(deblocking, end)?;
             for (dst, (temporal, start, stop, reference_classes)) in
                 header.wiener.iter_mut().zip(wiener)
             {

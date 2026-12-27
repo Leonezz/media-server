@@ -1,9 +1,9 @@
 //! Private projection into rav2d 0.4.4's supported framing and syntax.
 //! Original OBUs, inspected positions and assembly decisions stay intact.
 
-use super::{DecodeError, global_motion::Adjustments, switch};
+use super::{DecodeError, global_motion::Adjustments, mfh, switch};
 use crate::{
-    assembly::{Av2CodedFrame, Av2FrameConfig, Av2TemporalAssembler, Av2TemporalUnit},
+    assembly::{Av2CodedFrame, Av2TemporalAssembler, Av2TemporalUnit},
     errors::Av2CodecError,
     frame::NUM_REF_FRAMES,
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
@@ -92,7 +92,8 @@ pub(super) fn copy_to(
 /// Table A.1 permits the checked single-layer 4:2:0/mono subset in IP0.
 /// Its temporal table reader also omits the last row and each diagonal.
 /// Only the backend copy uses default dependencies and explicit frame lists.
-fn backend_sequence(config: &Av2FrameConfig) -> Result<Option<Av2Obu>, DecodeError> {
+fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError> {
+    let config = frame.config();
     let seq = config.syntax();
     let profile = matches!(
         seq.prefix.seq_profile_idc,
@@ -104,22 +105,39 @@ fn backend_sequence(config: &Av2FrameConfig) -> Result<Option<Av2Obu>, DecodeErr
     let explicit =
         !seq.prefix.single_picture_header_flag && !seq.sequence_inter_config.explicit_ref_frame_map;
     let hint_width = needs_hint_width(seq);
-    if !profile && !temporal && !explicit && !hint_width {
+    let single_size = mfh::inherited_size(frame).filter(|_| seq.prefix.single_picture_header_flag);
+    let fixed_table = mfh::fixed_table(seq);
+    let local_tiles = mfh::local_tiles(frame)?;
+    if !profile
+        && !temporal
+        && !explicit
+        && !hint_width
+        && single_size.is_none()
+        && !fixed_table
+        && !local_tiles
+    {
         return Ok(None);
     }
     let original = config.sequence();
     let mut profile_bit = 0;
+    let mut size_bit = 0;
+    let mut segment_bit = 0;
     let mut table = 0..0;
+    let mut tiles = 0..0;
     let mut hint_bit = 0;
     let mut explicit_bit = 0;
     let mut expected = Av2SequenceHeader::parse_with_boundaries(
         &mut MsbBitReader::new(original.payload()),
         |field, b| match field {
             SequenceBoundary::Profile => profile_bit = b.position_bits(),
+            SequenceBoundary::MaxFrameSize => size_bit = b.position_bits(),
+            SequenceBoundary::SegmentConfig => segment_bit = b.position_bits(),
             SequenceBoundary::TemporalStart => table.start = b.position_bits(),
             SequenceBoundary::TemporalEnd => table.end = b.position_bits(),
             SequenceBoundary::OrderHintBits => hint_bit = b.position_bits(),
             SequenceBoundary::ExplicitFlag => explicit_bit = b.position_bits(),
+            SequenceBoundary::TileConfigStart => tiles.start = b.position_bits(),
+            SequenceBoundary::TileConfigEnd => tiles.end = b.position_bits(),
         },
     )?;
     let mut input = MsbBitReader::new(original.payload());
@@ -132,6 +150,25 @@ fn backend_sequence(config: &Av2FrameConfig) -> Result<Option<Av2Obu>, DecodeErr
             .write_bits(5, u64::from(expected.prefix.seq_profile_idc.as_u8()))
             .map_err(Av2CodecError::from)?;
     }
+    if let Some(size) = single_size {
+        // A single-picture prefix ends with the cropping window. YAMS
+        // applies it against the original maximum after reconstruction.
+        copy_to(&mut input, &mut output, size_bit)?;
+        let skip = table
+            .start
+            .checked_sub(size_bit)
+            .ok_or(DecodeError::InconsistentPicture)?;
+        input
+            .skip_bits(u32::try_from(skip).map_err(|_| DecodeError::Limit)?)
+            .map_err(Av2CodecError::from)?;
+        write_dimensions(seq, size, &mut output)?;
+        output.write_bit(false);
+        expected.prefix.max_frame_width_minus_1 =
+            u16::try_from(size.0 - 1).map_err(|_| DecodeError::Limit)?;
+        expected.prefix.max_frame_height_minus_1 =
+            u16::try_from(size.1 - 1).map_err(|_| DecodeError::Limit)?;
+        expected.prefix.cropping_window = None;
+    }
     if temporal {
         copy_to(&mut input, &mut output, table.start)?;
         input
@@ -139,6 +176,14 @@ fn backend_sequence(config: &Av2FrameConfig) -> Result<Option<Av2Obu>, DecodeErr
             .map_err(Av2CodecError::from)?;
         output.write_bit(false);
         expected.tlayer_dependency_map.clear();
+    }
+    if fixed_table {
+        // enable_ext_seg and seq_seg_info_present_flag precede the
+        // seq_allow_seg_info_change flag in §5.4.4.
+        copy_to(&mut input, &mut output, segment_bit + 2)?;
+        input.skip_bits(1).map_err(Av2CodecError::from)?;
+        output.write_bit(true);
+        expected.sequence_segment_config.seq_allow_seg_info_change = true;
     }
     if hint_width {
         copy_to(&mut input, &mut output, hint_bit)?;
@@ -155,6 +200,14 @@ fn backend_sequence(config: &Av2FrameConfig) -> Result<Option<Av2Obu>, DecodeErr
         output.write_bit(true);
         expected.sequence_inter_config.explicit_ref_frame_map = true;
     }
+    if local_tiles {
+        copy_to(&mut input, &mut output, tiles.start)?;
+        input
+            .skip_bits(u32::try_from(tiles.len()).map_err(|_| DecodeError::Limit)?)
+            .map_err(Av2CodecError::from)?;
+        output.write_bit(false); // seq_tile_info_present_flag
+        expected.sequence_tile_config = None;
+    }
     let end = input.total_bits();
     copy_to(&mut input, &mut output, end)?;
     let projected = Av2Obu::try_new(original.header(), output.into_bytes())?;
@@ -162,6 +215,22 @@ fn backend_sequence(config: &Av2FrameConfig) -> Result<Option<Av2Obu>, DecodeErr
         return Err(DecodeError::InconsistentPicture);
     }
     Ok(Some(projected))
+}
+
+pub(super) fn write_dimensions(
+    seq: &Av2SequenceHeader,
+    (width, height): (u32, u32),
+    output: &mut MsbBitWriter,
+) -> Result<(), DecodeError> {
+    for (minus_one, value) in [
+        (seq.prefix.frame_width_bits_minus_1, width),
+        (seq.prefix.frame_height_bits_minus_1, height),
+    ] {
+        output
+            .write_bits(u32::from(minus_one) + 1, u64::from(value - 1))
+            .map_err(Av2CodecError::from)?;
+    }
+    Ok(())
 }
 
 fn needs_reference_map(frame: &Av2CodedFrame) -> bool {
@@ -223,17 +292,10 @@ fn write_reference_map(
             .write_bits(slots.len() as u32, 0)
             .map_err(Av2CodecError::from)?;
         if p.found_ref.last() == Some(&true) {
-            let (width, height) = info
-                .coded_size(seq, None)
+            let size = info
+                .coded_size(seq, mfh::selected(frame))
                 .ok_or(DecodeError::MissingReference)?;
-            for (minus_one, value) in [
-                (seq.prefix.frame_width_bits_minus_1, width),
-                (seq.prefix.frame_height_bits_minus_1, height),
-            ] {
-                output
-                    .write_bits(u32::from(minus_one) + 1, u64::from(value - 1))
-                    .map_err(Av2CodecError::from)?;
-            }
+            write_dimensions(seq, size, output)?;
         }
     }
     Ok(())
@@ -303,6 +365,10 @@ fn reframed_tiles(
     let mut input = MsbBitReader::new(source(first)?);
     let mut output = MsbBitWriter::new();
     let seq = frame.config().syntax();
+    let size = info.mfh_size_bit.zip(mfh::inherited_size(frame));
+    if size.is_some() {
+        mfh::write_size_flag(frame, &mut input, &mut output)?;
+    }
     if info.switch_header.is_none() && needs_hint_change(frame, hint) {
         let start = info.order_hint_bit.ok_or_else(invalid)?;
         let width = seq
@@ -321,11 +387,15 @@ fn reframed_tiles(
     if needs_reference_map(frame) {
         write_reference_map(frame, &mut input, &mut output)?;
     }
+    if let Some((position, dimensions)) = size {
+        mfh::write_size(frame, position, dimensions, &mut input, &mut output)?;
+    }
     let mut header = frame.header();
     if info.switch_header.is_some() {
         header.obu_type = Av2ObuType::RegularTileGroup;
     }
     let end = usize::from(header.obu_type.is_tile_group()) + header_bits as usize;
+    mfh::write_tiles(frame, end, &mut input, &mut output)?;
     if info.tile_groups.is_empty() {
         // Standalone TIP and inactive frames terminate with trailing_bits().
         copy_to(&mut input, &mut output, end)?;
@@ -368,6 +438,7 @@ fn reframed_tiles(
             .write_bits(2, (width - 1) as u64)
             .map_err(Av2CodecError::from)?;
     }
+    mfh::write_tools(frame, end, &mut input, &mut output)?;
     switch::write_tools(frame, end, &mut input, &mut output)?;
     if adjustments != Adjustments::default() {
         write_motion_adjustments(frame, adjustments, end, &mut input, &mut output)?;
@@ -436,12 +507,13 @@ pub(super) fn annex_b(
     // display conversion.
     let restart = index == 0 && unit.is_closed_random_access();
     let projected = if restart {
-        backend_sequence(config)?
+        backend_sequence(frame)?
     } else {
         None
     };
     let sequence = restart.then(|| projected.as_ref().unwrap_or_else(|| config.sequence()));
     let joined = (frame.info().tile_groups.len() > 1
+        || mfh::needs_reframe(frame)?
         || needs_hint_change(frame, hint)
         || needs_reference_map(frame)
         || frame.info().switch_header.is_some()
@@ -464,10 +536,11 @@ pub(super) fn annex_b(
         ))
         .then_some(o)
     });
+    let binding = mfh::binding(frame)?;
     let records = first
         .into_iter()
         .chain(sequence)
-        .chain(config.multi_frame())
+        .chain(binding.as_ref())
         .chain(frame.film_grain_obu())
         .chain(obus);
     let size = records
@@ -493,6 +566,7 @@ pub(super) fn check_backend_references(
     let seq = frame.config().syntax();
     let info = frame.info();
     if seq.prefix.max_tlayer_id == 0
+        && !mfh::needs_reframe(frame)?
         && !needs_hint_change(frame, hint)
         && info.global_motion.is_none()
         && info.switch_header.is_none()
@@ -583,7 +657,7 @@ pub(super) fn check_backend_references(
             && hdr.gmv.m[..n]
                 .iter()
                 .any(|m| m.wm_type != Default::default()))
-        || info.coded_size(seq, None) != Some((raw.p.w as u32, raw.p.h as u32))
+        || info.coded_size(seq, mfh::selected(frame)) != Some((raw.p.w as u32, raw.p.h as u32))
     {
         return Err(DecodeError::InconsistentPicture);
     }

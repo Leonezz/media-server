@@ -209,17 +209,12 @@ impl TileParams {
                     MAX_TILE_COLS,
                 )?;
                 let widest = width_in_sbs_minus_1.iter().copied().max().unwrap_or(0) as u32 + 1;
-                let area = if min_tiles > 0 {
-                    (rows * cols) >> (min_tiles + 1)
-                } else {
-                    rows * cols
-                };
                 let height_in_sbs_minus_1 = sizes(
                     b,
                     e.row,
                     e.height_in_sbs_minus_1,
                     rows,
-                    (area / widest).max(1),
+                    self.max_height(widest),
                     MAX_TILE_ROWS,
                 )?;
                 Ok(Av2TileLayout::Explicit(Av2ExplicitTiles {
@@ -228,6 +223,15 @@ impl TileParams {
                 }))
             }
         })
+    }
+
+    fn max_height(self, widest: u32) -> u32 {
+        let area = if self.min_tiles > 0 {
+            (self.rows * self.cols) >> (self.min_tiles + 1)
+        } else {
+            self.rows * self.cols
+        };
+        (area / widest).max(1)
     }
 
     fn uniform_grid(self, col_log2: u32, row_log2: u32) -> Av2TileGrid {
@@ -303,20 +307,27 @@ impl super::Av2SequenceHeader {
         if intra { sb.min(128) } else { sb }
     }
 
+    fn sequence_tiles(&self) -> Av2CodecResult<TileParams> {
+        let sb = self.sequence_partition_config.superblock_size();
+        let size = (
+            self.prefix.max_frame_width(),
+            self.prefix.max_frame_height(),
+        );
+        TileParams::new(&self.prefix, size, sb, sb)
+    }
+
+    pub(crate) fn has_sequence_tile_splits(&self) -> Av2CodecResult<bool> {
+        let Some(config) = &self.sequence_tile_config else {
+            return Ok(false);
+        };
+        Ok(self.sequence_tiles()?.grid(&config.layout).tile_count() > 1)
+    }
+
     fn reusable_tiles(&self, frame: TileParams) -> Av2CodecResult<Option<Av2TileGrid>> {
         let Some(config) = &self.sequence_tile_config else {
             return Ok(None);
         };
-        let sb = frame.uniform_sb;
-        let params = TileParams::new(
-            &self.prefix,
-            (
-                self.prefix.max_frame_width(),
-                self.prefix.max_frame_height(),
-            ),
-            sb,
-            sb,
-        )?;
+        let params = self.sequence_tiles()?;
         let grid = params.grid(&config.layout);
         Ok(match config.layout {
             Av2TileLayout::Explicit(_) => {
@@ -363,6 +374,91 @@ pub struct Av2TileInfo {
 }
 
 impl Av2TileInfo {
+    /// Recompute §5.18.7.3 unary codes from the frame's own minima.
+    /// A reused uniform grid may have a different increment count at the
+    /// sequence maximum or on the larger sequence superblocks.
+    pub(crate) fn uniform_increments(
+        &self,
+        seq: &super::Av2SequenceHeader,
+        size: (u32, u32),
+        intra: bool,
+    ) -> Av2CodecResult<Option<impl Iterator<Item = bool>>> {
+        let params = TileParams::new(
+            &seq.prefix,
+            size,
+            seq.frame_superblock_size(intra),
+            seq.sequence_partition_config.superblock_size(),
+        )?;
+        let cols = tile_log2(1, u32::from(self.grid.columns));
+        let rows = tile_log2(1, u32::from(self.grid.rows));
+        if params.uniform_grid(cols, rows) != self.grid {
+            return Ok(None);
+        }
+        let increments = |min: u32, target: u32, max: u32| {
+            (min..=max)
+                .contains(&target)
+                .then(|| (min..max.min(target + 1)).map(move |n| n < target))
+        };
+        let columns = increments(
+            params.min_cols,
+            cols,
+            tile_log2(1, params.cols.min(MAX_TILE_COLS)),
+        );
+        let rows = increments(
+            params.min_tiles.saturating_sub(cols),
+            rows,
+            tile_log2(1, params.rows.min(MAX_TILE_ROWS)),
+        );
+        Ok(columns.zip(rows).map(|(cols, rows)| cols.chain(rows)))
+    }
+
+    /// §5.18.7.3 explicit widths and heights in frame superblocks. Visit
+    /// each ns(n) code without allocating a second tile map. A valid uniform
+    /// layout need not satisfy the stricter limits on explicit tile sizes.
+    pub(crate) fn explicit_sizes(
+        &self,
+        seq: &super::Av2SequenceHeader,
+        size: (u32, u32),
+        kind: crate::obu::Av2ObuType,
+        intra: bool,
+        mut emit: impl FnMut(u32, u32) -> Av2CodecResult<()>,
+    ) -> Av2CodecResult<bool> {
+        fn axis(
+            starts: impl Iterator<Item = u32>,
+            sb: u32,
+            blocks: u32,
+            limit: u32,
+            emit: &mut impl FnMut(u32, u32) -> Av2CodecResult<()>,
+        ) -> Av2CodecResult<Option<u32>> {
+            let mut widest = 1;
+            let mut start = 0;
+            for end in starts.chain(std::iter::once(blocks * sb)) {
+                let n = (blocks - start).min(limit);
+                let next = end / sb;
+                if !end.is_multiple_of(sb) || next <= start || next - start > n {
+                    return Ok(None);
+                }
+                let length = next - start;
+                emit(n, length - 1)?;
+                widest = widest.max(length);
+                start = next;
+            }
+            Ok(Some(widest))
+        }
+        let sb = seq.frame_superblock_size(intra);
+        let params = TileParams::new(
+            &seq.prefix,
+            size,
+            sb,
+            seq.sequence_partition_config.superblock_size(),
+        )?;
+        let (cols, rows) = self.tile_starts(seq, size, kind, intra);
+        let Some(widest) = axis(cols, sb, params.cols, params.max_width, &mut emit)? else {
+            return Ok(false);
+        };
+        Ok(axis(rows, sb, params.rows, params.max_height(widest), &mut emit)?.is_some())
+    }
+
     pub const fn grid(&self) -> Av2TileGrid {
         self.grid
     }
@@ -444,7 +540,7 @@ impl Av2TileInfo {
         size: (u32, u32),
         kind: crate::obu::Av2ObuType,
         intra: bool,
-    ) -> Av2CodecResult<Self> {
+    ) -> Av2CodecResult<(Self, bool)> {
         let f = Self::F;
         let sb = seq.frame_superblock_size(intra);
         let params = TileParams::new(
@@ -454,6 +550,11 @@ impl Av2TileInfo {
             seq.sequence_partition_config.superblock_size(),
         )?;
         let bridge = kind == crate::obu::Av2ObuType::BridgeFrame;
+        let reusable = if bridge {
+            None
+        } else {
+            seq.reusable_tiles(params)?
+        };
         let (layout, grid) = if bridge {
             (
                 None,
@@ -462,7 +563,7 @@ impl Av2TileInfo {
                     params.min_tiles.saturating_sub(params.min_cols),
                 ),
             )
-        } else if let Some(grid) = seq.reusable_tiles(params)?
+        } else if let Some(grid) = reusable
             && (!seq
                 .sequence_tile_config
                 .as_ref()
@@ -502,6 +603,6 @@ impl Av2TileInfo {
         };
         let (columns, rows) = tiles.tile_starts(seq, size, kind, intra);
         tiles.internal_edges = columns.chain(rows).fold(0, |mask, start| mask | start);
-        Ok(tiles)
+        Ok((tiles, reusable.is_some()))
     }
 }

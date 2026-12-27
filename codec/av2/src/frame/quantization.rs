@@ -253,7 +253,6 @@ impl Av2SegmentQuantization {
         q: &Av2Quantization,
         has_primary: bool,
     ) -> Av2CodecResult<Self> {
-        const MAXQ_BITS: i16 = 255 + 4 * 24;
         let f = Self::F;
         let segmentation = b
             .bit(f.segmentation_enabled)?
@@ -295,9 +294,7 @@ impl Av2SegmentQuantization {
             qm_index.reserve_exact(cfg.max_segments());
         }
         for i in 0..cfg.max_segments() {
-            let delta = rows
-                .get(i)
-                .map_or(0, |row| row.feature_value.clamp(-MAXQ_BITS, MAXQ_BITS));
+            let delta = rows.get(i).map_or(0, Av2Segment::delta_q);
             let lossless = eligible && (q.base_q_idx as i16 + delta <= 0);
             coded_lossless &= lossless;
             if count != 0 {

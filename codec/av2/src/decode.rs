@@ -42,6 +42,9 @@ pub enum DecodeError {
     BackendFailure,
     #[error("reconstructed AV2 picture disagrees with the active sequence or frame")]
     InconsistentPicture,
+    #[cfg(feature = "decode")]
+    #[error("AV2 reconstruction disagrees with the effective {0}")]
+    MultiFrameMismatch(&'static str),
 }
 
 /// Check reconstruction limits without linking a pixel decoder. The caller
@@ -130,14 +133,7 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     {
         return Err(DecodeError::InconsistentPicture);
     }
-    if let Some(mfh) = config.multi_frame().and_then(|o| o.multi_frame_header())
-        && (mfh.frame_size.is_some()
-            || mfh.mfh_apply_deblocking_filter.is_some()
-            || !mfh.segments.is_empty()
-            || mfh.mfh_id_minus_1 >= 15)
-    {
-        return Err(DecodeError::Unsupported("multi-frame parameter overrides"));
-    }
+    mfh::check(frame)?;
     let (width, height) = (s.max_frame_width(), s.max_frame_height());
     let samples = u64::from(width) * u64::from(height);
     let retained = u64::from(seq.reference_slots()) + 1;
@@ -174,6 +170,7 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
 
 #[cfg(feature = "decode")]
 mod global_motion;
+mod mfh;
 #[cfg(feature = "decode")]
 mod projection;
 mod switch;
@@ -225,6 +222,7 @@ impl Picture {
         hint: u8,
         output_mode: OutputMode,
     ) -> Result<Self, DecodeError> {
+        mfh::verify(frame, &raw)?;
         check_backend_references(&raw, frame, hint)?;
         let config = frame.config();
         let seq = &config.syntax().prefix;

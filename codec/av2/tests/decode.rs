@@ -82,11 +82,84 @@ mod grain;
 #[path = "decode/hash.rs"]
 mod hash;
 
+#[path = "decode/mfh.rs"]
+mod mfh;
+
 #[path = "decode/switch.rs"]
 mod switch;
 
 #[path = "decode/temporal.rs"]
 mod temporal;
+
+#[test]
+fn multi_frame_defaults_match_reference_pixels_without_altering_source_records() {
+    use wire_codec::WireEncode;
+
+    for (name, bytes, digest) in mfh::cases() {
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        let pictures = decode(&units);
+        assert_eq!(pictures.len(), units.len(), "{name}");
+        assert_eq!(pixel_hash(&pictures), digest, "{name}");
+        let original: Vec<_> = units
+            .iter()
+            .flat_map(|unit| unit.obus())
+            .flat_map(|record| record.obu.encode_to_vec().unwrap())
+            .collect();
+        assert_eq!(original, bytes, "{name}");
+    }
+}
+
+#[test]
+fn failed_multi_frame_tile_drops_backend_state_until_a_clean_restart() {
+    let (_, bytes, hash) = mfh::cases()
+        .into_iter()
+        .find(|case| case.0 == "video-reuse")
+        .unwrap();
+    let clean = assemble(&bytes, &[(0, bytes.len())]);
+    // Keep valid OBU boundaries and all syntax, but truncate the second
+    // tile's entropy data on the delta frame.
+    let mut broken = bytes;
+    assert_eq!(broken[177], 18);
+    broken[177] -= 3;
+    broken.truncate(broken.len() - 3);
+    let damaged = assemble(&broken, &[(0, broken.len())]);
+    let mut decoder = Decoder::default();
+    decoder.decode_frame(&damaged[0], 0).unwrap().unwrap();
+    assert!(matches!(
+        decoder.decode_frame(&damaged[1], 0),
+        Err(DecodeError::Backend(_))
+    ));
+    assert!(matches!(
+        decoder.decode_frame(&damaged[1], 0),
+        Err(DecodeError::MissingReference)
+    ));
+    let pictures: Vec<_> = clean
+        .iter()
+        .map(|unit| decoder.decode_frame(unit, 0).unwrap().unwrap())
+        .collect();
+    assert_eq!(pixel_hash(&pictures), hash);
+}
+
+#[test]
+#[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
+fn multi_frame_defaults_match_every_avm_output_sample() {
+    for (name, bytes, digest) in mfh::cases() {
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        let reference = grain::avm_output(&units, OutputMode::Reconstruction);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&reference)),
+            digest,
+            "{name}"
+        );
+        let mut offset = 0;
+        for_each_chunk(&decode(&units), |row| {
+            let end = offset + row.len();
+            assert_eq!(reference.get(offset..end), Some(row), "{name} at {offset}");
+            offset = end;
+        });
+        assert_eq!(offset, reference.len(), "{name}");
+    }
+}
 
 #[test]
 fn declarations_are_applied_at_activation_not_in_transmission_order() {

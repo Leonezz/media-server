@@ -123,7 +123,7 @@ fn needs_group_bit(
 
 #[cfg(feature = "decode")]
 use {
-    super::projection::{copy_to, write_explicit_slots},
+    super::projection::{copy_to, write_dimensions, write_explicit_slots},
     crate::{
         errors::Av2CodecError,
         frame::{Av2RestorationPlane, Av2WienerClass, REFS_PER_FRAME},
@@ -203,7 +203,9 @@ pub(super) fn write_prefix(
         .ok_or(DecodeError::MissingReference)?;
     let mask = refresh_mask(frame).ok_or(DecodeError::MissingReference)?;
     let mfh = info.prefix.cur_mfh_id.ok_or_else(invalid)?;
-    let (width, height) = info.coded_size(seq, None).ok_or_else(invalid)?;
+    let size = info
+        .coded_size(seq, super::mfh::selected(frame))
+        .ok_or_else(invalid)?;
     input
         .skip_bits(u32::from(header.prediction_bit))
         .map_err(Av2CodecError::from)?;
@@ -243,14 +245,7 @@ pub(super) fn write_prefix(
     output
         .write_bits(slots.len() as u32, 0)
         .map_err(Av2CodecError::from)?; // found_ref
-    for (minus_one, size) in [
-        (seq.prefix.frame_width_bits_minus_1, width),
-        (seq.prefix.frame_height_bits_minus_1, height),
-    ] {
-        output
-            .write_bits(u32::from(minus_one) + 1, u64::from(size - 1))
-            .map_err(Av2CodecError::from)?;
-    }
+    write_dimensions(seq, size, output)?;
     if inter.enable_ref_frame_mvs {
         output.write_bit(false);
     }
@@ -365,10 +360,6 @@ pub(super) fn write_tools(
         end.checked_sub(usize::from(distance))
             .ok_or(DecodeError::InconsistentPicture)
     };
-    if inter.enable_df_sub_pu && info.tools.as_ref().is_some_and(|t| t.deblocking.is_some()) {
-        copy_to(input, output, position(header.deblocking_from_end)?)?;
-        output.write_bit(false);
-    }
     for bank in header.wiener.into_iter().flatten() {
         copy_to(input, output, position(bank.temporal_from_end)?)?;
         output.write_bit(false); // temporal_pred_flag (§5.18.7.11)
