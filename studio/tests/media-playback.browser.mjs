@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { access, constants, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { access, constants, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -94,10 +94,21 @@ function observeMedia(page, base) {
   }
 }
 
-const launchBrowser = (engine = 'chromium') => engine === 'chromium' ? chromium.launch({
-  executablePath: process.env.STUDIO_CHROME,
-  channel: process.env.STUDIO_CHROME_CHANNEL,
-}) : { firefox, webkit }[engine].launch();
+async function launchBrowser(engine = 'chromium') {
+  if (engine === 'chromium') return chromium.launch({
+    executablePath: process.env.STUDIO_CHROME,
+    channel: process.env.STUDIO_CHROME_CHANNEL,
+  });
+  if (engine === 'firefox' && process.platform === 'darwin') {
+    // With a symlinked browser cache (e.g. /var -> /private/var), macOS can
+    // deny Firefox's decoder process access to the app bundle. WebCodecs
+    // still advertises Opus but the first AudioDecoder.configure() fails.
+    const installed = firefox.executablePath();
+    const executablePath = await realpath(installed);
+    if (executablePath !== installed) return firefox.launch({ executablePath });
+  }
+  return { firefox, webkit }[engine].launch();
+}
 
 // Read only known codes and numeric settings from this probe's private server.
 // No peer text, certificate pins, URLs or unfiltered debug lines reach the report.
