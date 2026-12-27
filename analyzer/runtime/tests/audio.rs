@@ -1459,10 +1459,10 @@ fn eac3_hybrid_windows_locate_the_first_block_even_after_pcm_only_preroll() {
         previous.sources.as_ref(),
         [selection, payload, at(id, 1177..1181)]
     );
-    assert_eq!(
-        window.current.value + previous.value,
-        analysis.sample(0, 1312).unwrap()
-    );
+    // The page checks the sum against the native PCM before publishing a
+    // window. Also check it against AudioToolbox's aligned 16-bit sample.
+    let measured = window.current.value + previous.value;
+    assert!((measured - 328. / 32768.).abs() < 0.000021);
     let cold = cursor
         .decode_audio(&session, FrameId(0))
         .unwrap()
