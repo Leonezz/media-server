@@ -10,15 +10,17 @@ use client_utils::{
 };
 use mpegts_adapter::MpegTsDemuxConfig;
 
-use crate::{MpegTsClientResult, MpegTsTapDemuxEngine};
+use crate::{MpegTsClientResult, MpegTsTapDemuxEngine, engine::DemuxInput};
 
 pub struct DatagramTsDelivery {
     demux: MpegTsTapDemuxEngine,
     // A single transport action can release a burst from its reorder buffer.
-    chunks: VecDeque<Bytes>,
+    chunks: VecDeque<DemuxInput<Bytes>>,
     batch: Vec<SequencedMediaFrame>,
     pending: VecDeque<(SequencedMediaFrame, bool)>,
     video_track: Option<bool>,
+    // A continuation packet after a transport gap is not a new media boundary.
+    awaiting_media: bool,
 }
 
 impl DatagramTsDelivery {
@@ -29,6 +31,7 @@ impl DatagramTsDelivery {
             batch: Vec::with_capacity(16),
             pending: VecDeque::new(),
             video_track: None,
+            awaiting_media: false,
         }
     }
 
@@ -37,26 +40,36 @@ impl DatagramTsDelivery {
     }
 
     pub fn push(&mut self, chunk: Bytes) {
-        self.chunks.push_back(chunk);
+        self.chunks.push_back(DemuxInput::Data(chunk));
+    }
+
+    /// Queue a gap after the already accepted prefix, even when the sink
+    /// is blocked and the demuxer is still several datagrams behind.
+    pub fn notify_discontinuity(&mut self) {
+        self.chunks.push_back(DemuxInput::Discontinuity);
     }
 
     fn decode<S: FrameSink, T: WireTap>(
         &mut self,
-        chunk: Option<Bytes>,
+        chunk: DemuxInput<Bytes>,
         delivery: &mut DeliveryDriver<S>,
         seq: &mut TapSequencer,
         tap: &mut T,
     ) -> MpegTsClientResult<()> {
         let now = Instant::now();
-        let result = match chunk {
-            Some(bytes) => {
-                self.demux
-                    .push_bytes_with_sequencer(&bytes, now, seq, tap, &mut self.batch)
-            }
-            None => self
-                .demux
-                .finish_eof_with_sequencer(now, seq, tap, &mut self.batch),
-        };
+        let gap = matches!(chunk, DemuxInput::Discontinuity);
+        let result = self.demux.advance(chunk, now, seq, tap, &mut self.batch);
+        if gap {
+            // Any frames decoded while closing the prefix precede the loss.
+            self.awaiting_media = true;
+        } else if self.awaiting_media
+            && self
+                .batch
+                .iter()
+                .any(|item| !item.frame.is_sequence_header())
+        {
+            self.awaiting_media = false;
+        }
         if let Some(has_video) = self
             .demux
             .stream_info()
@@ -125,7 +138,7 @@ impl DatagramTsDelivery {
             let Some(chunk) = self.chunks.pop_front() else {
                 return Ok(true);
             };
-            if let Err(error) = self.decode(Some(chunk), delivery, seq, tap) {
+            if let Err(error) = self.decode(chunk, delivery, seq, tap) {
                 return self.settle_batch(delivery, Err(error)).await;
             }
         }
@@ -145,14 +158,21 @@ impl DatagramTsDelivery {
             return Ok(());
         }
         while let Some(chunk) = self.chunks.pop_front() {
-            let decoded = self.decode(Some(chunk), delivery, seq, tap);
+            let decoded = self.decode(chunk, delivery, seq, tap);
             if !self.settle_batch(delivery, decoded).await? {
                 return Ok(());
             }
         }
         if eof {
-            let decoded = self.decode(None, delivery, seq, tap);
+            let decoded = self.decode(DemuxInput::Eof, delivery, seq, tap);
             self.settle_batch(delivery, decoded).await?;
+            if self.awaiting_media {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "MPEG-TS ended before media resumed after a transport gap",
+                )
+                .into());
+            }
         }
         Ok(())
     }

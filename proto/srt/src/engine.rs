@@ -19,7 +19,7 @@ use crate::{
     crypto::{HaicryptContext, Passphrase},
     errors::{SrtProtoError, SrtProtoResult},
     send_buffer::{BufferedPacket, SendBuffer},
-    tsbpd::TsbpdReceiver,
+    tsbpd::{SrtDelivery, TsbpdReceiver},
     url::SrtMode,
 };
 
@@ -95,7 +95,7 @@ pub struct SrtEstablishedInfo {
 #[derive(Debug, Clone)]
 pub enum SrtAction {
     SendPacket(SrtPacket),
-    DeliverPayload(Bytes),
+    DeliverPayload(SrtDelivery),
     Established(SrtEstablishedInfo),
     Closed(Option<SrtRejectReason>),
 }
@@ -231,11 +231,11 @@ impl SrtSessionEngine {
         self.cfg.idle_timeout = timeout;
     }
 
-    /// At peer shutdown every contiguous payload has already been released.
-    /// Any remaining packet is separated from that prefix by a receive gap.
+    /// At peer shutdown even a consumed DROPREQ can still truncate the tail.
+    /// Earlier skips have already been handed off with the following payload.
     pub fn has_receive_gap(&self) -> bool {
         self.recv_buf.has_missing()
-            || (self.state == SrtState::Closed && self.recv_buf.buffered_packets() != 0)
+            || (self.state == SrtState::Closed && self.recv_buf.has_incomplete_tail())
     }
 
     pub fn local_socket_id(&self) -> u32 {

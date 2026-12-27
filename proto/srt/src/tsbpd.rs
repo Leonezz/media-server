@@ -4,6 +4,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    fmt,
     time::{Duration, Instant},
 };
 
@@ -26,6 +27,24 @@ const DEFAULT_BYTES_PER_PKT: usize = 1500;
 struct RecvEntry {
     delivery_at: Instant,
     payload: Bytes,
+}
+
+/// A released payload and the number of packet positions skipped immediately
+/// before it. Keep the boundary attached even when a single poll releases
+/// several disjoint runs of packets.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SrtDelivery {
+    pub payload: Bytes,
+    pub skipped_before: u64,
+}
+
+impl fmt::Debug for SrtDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SrtDelivery")
+            .field("bytes", &self.payload.len())
+            .field("skipped_before", &self.skipped_before)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -57,6 +76,9 @@ pub struct TsbpdReceiver {
     tlpktdrop: bool,
     initialized: bool,
     next_deliver_ext: u64,
+    /// The end of the last actual delivery. Skipping a gap moves the receive
+    /// window but cannot advance this cursor.
+    delivered_end_ext: u64,
     next_deliver_seq: SeqNumber,
     highest_ext: Option<u64>,
     ts_anchor: Option<TsAnchor>,
@@ -88,6 +110,7 @@ impl TsbpdReceiver {
             tlpktdrop,
             initialized: false,
             next_deliver_ext: 0,
+            delivered_end_ext: 0,
             next_deliver_seq: initial_seq,
             highest_ext: None,
             ts_anchor: None,
@@ -483,6 +506,8 @@ impl TsbpdReceiver {
         if start_ext > self.next_deliver_ext && !self.can_insert_tombstone(start_ext, end_ext) {
             return;
         }
+        // A late first data packet must not rewind a committed drop.
+        self.initialized = true;
 
         let mut removed_missing = Vec::new();
         for (&k, _) in self.missing.range(start_ext..=end_ext) {
@@ -517,17 +542,23 @@ impl TsbpdReceiver {
 
     /// Drain all in-order packets whose TSBPD deadline has passed at `now`.
     /// Skips `DROPREQ` tombstones and, when `tlpktdrop` is enabled, missing gaps once due.
-    pub fn poll_deliver(&mut self, now: Instant) -> VecDeque<Bytes> {
+    pub fn poll_deliver(&mut self, now: Instant) -> VecDeque<SrtDelivery> {
         self.drain_ready(Some(now))
     }
 
-    /// SHUTDOWN ends the playout clock. Release only the contiguous prefix
-    /// already received, never skip a missing packet to manufacture an EOF.
-    pub(crate) fn finish(&mut self) -> VecDeque<Bytes> {
+    /// SHUTDOWN ends the playout clock. Honor explicit skips with a loss
+    /// boundary but never expire an outstanding gap to manufacture an EOF.
+    pub(crate) fn finish(&mut self) -> VecDeque<SrtDelivery> {
         self.drain_ready(None)
     }
 
-    fn drain_ready(&mut self, now: Option<Instant>) -> VecDeque<Bytes> {
+    pub(crate) fn has_incomplete_tail(&self) -> bool {
+        self.delivered_end_ext != self.next_deliver_ext
+            || !self.dropped_ranges.is_empty()
+            || !self.packets.is_empty()
+    }
+
+    fn drain_ready(&mut self, now: Option<Instant>) -> VecDeque<SrtDelivery> {
         let mut out = VecDeque::new();
         loop {
             self.skip_leading_tombstones();
@@ -535,8 +566,12 @@ impl TsbpdReceiver {
                 if now.is_none_or(|at| at >= entry.delivery_at) {
                     let (_, entry) = self.packets.pop_first().expect("present");
                     self.buffered_bytes = self.buffered_bytes.saturating_sub(entry.payload.len());
-                    out.push_back(entry.payload);
+                    out.push_back(SrtDelivery {
+                        payload: entry.payload,
+                        skipped_before: self.next_deliver_ext - self.delivered_end_ext,
+                    });
                     self.prune_below(self.next_deliver_ext.saturating_add(1));
+                    self.delivered_end_ext = self.next_deliver_ext;
                     continue;
                 }
                 break;

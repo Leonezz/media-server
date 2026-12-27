@@ -752,14 +752,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }
                 if let Some(fetch) = self.fetches.joining_for(request_id) {
                     let live = fetch::LiveObject {
-                        location,
                         subgroup_id,
                         status,
                         properties,
                         payload,
                         from_datagram,
                     };
-                    if let Err(reason) = self.fetches.hold_live(fetch, live) {
+                    if let Err(reason) = self.fetches.hold_live(fetch, location, live) {
                         self.cancel_all_fetches();
                         self.fail_protocol(reason);
                     }

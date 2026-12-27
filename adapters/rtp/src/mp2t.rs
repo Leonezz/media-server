@@ -268,12 +268,19 @@ impl RtpMp2tDemuxBridge {
     where
         F: FnMut(DemuxTraceEvent<'_>),
     {
+        let ts_packets_received = &mut self.ts_packets_received;
+        let mut record = |ev: DemuxTraceEvent<'_>| {
+            if matches!(ev, DemuxTraceEvent::Packet(_)) {
+                *ts_packets_received += 1;
+            }
+            on_event(ev);
+        };
         for pkt in packets {
             let seq = pkt.header.sequence_number;
             if let Some(expected) = self.expected_seq
                 && seq != expected
             {
-                self.demux.notify_discontinuity();
+                self.demux.notify_discontinuity_traced(&mut record)?;
             }
             self.expected_seq = Some(seq.wrapping_add(1));
             if pkt.payload.is_empty() {
@@ -290,13 +297,7 @@ impl RtpMp2tDemuxBridge {
                     .into(),
                 ));
             }
-            let ts_packets_received = &mut self.ts_packets_received;
-            self.demux.push_bytes_traced(&pkt.payload, |ev| {
-                if matches!(ev, DemuxTraceEvent::Packet(_)) {
-                    *ts_packets_received += 1;
-                }
-                on_event(ev);
-            })?;
+            self.demux.push_bytes_traced(&pkt.payload, &mut record)?;
         }
         Ok(())
     }

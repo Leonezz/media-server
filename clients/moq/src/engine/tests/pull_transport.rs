@@ -200,6 +200,49 @@ impl QuicLink {
         (request, request_id)
     }
 
+    fn accept_join(
+        &mut self,
+        request: StreamId,
+        request_id: RequestId,
+        order: GroupOrder,
+        end: u64,
+    ) {
+        self.write(
+            request,
+            RequestStreamMessage::FetchOk(FetchOkMessage {
+                request_id,
+                group_order: order,
+                end_of_track: false,
+                end_location: Location {
+                    group: GroupId(end),
+                    object: ObjectId(0),
+                },
+                parameters: Vec::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+        self.peer.send_stream(request).finish().unwrap();
+        self.exchange();
+    }
+
+    fn write_fetched_keyframe(&mut self, data: StreamId, group: u64) {
+        self.write(
+            data,
+            FetchObjectRecord {
+                group_id: GroupId(group),
+                subgroup_id: SubgroupId(0),
+                object_id: ObjectId(0),
+                publisher_priority: Default::default(),
+                properties: vec![LocProperty::Timestamp(group * 33_000)],
+                status: ObjectStatus::Normal,
+                payload: make_synthetic_vp8_keyframe(),
+            }
+            .encode_to_bytes()
+            .unwrap(),
+        );
+    }
+
     fn accept_fetch(&mut self, request: StreamId, request_id: RequestId) {
         self.write(
             request,
@@ -1289,25 +1332,8 @@ async fn joining_fetch_splices_overlap_once_even_with_early_live_and_reordered_f
             panic!("expected joining FETCH")
         };
         let request_id = fetch.request_id;
-        let accept = |link: &mut QuicLink| {
-            link.write(
-                bi,
-                RequestStreamMessage::FetchOk(FetchOkMessage {
-                    request_id,
-                    group_order: GroupOrder::Ascending,
-                    end_of_track: false,
-                    end_location: Location {
-                        group: GroupId(2),
-                        object: ObjectId(0),
-                    },
-                    parameters: Vec::new(),
-                })
-                .encode_to_bytes()
-                .unwrap(),
-            );
-            link.peer.send_stream(bi).finish().unwrap();
-            link.exchange();
-        };
+        let accept =
+            |link: &mut QuicLink| link.accept_join(bi, request_id, GroupOrder::Ascending, 2);
         if early_ok {
             accept(&mut link);
         }
@@ -1329,20 +1355,7 @@ async fn joining_fetch_splices_overlap_once_even_with_early_live_and_reordered_f
         );
         if !empty {
             for group in 1..=2 {
-                link.write(
-                    data,
-                    FetchObjectRecord {
-                        group_id: GroupId(group),
-                        subgroup_id: SubgroupId(0),
-                        object_id: ObjectId(0),
-                        publisher_priority: Default::default(),
-                        properties: vec![LocProperty::Timestamp(group * 33_000)],
-                        status: ObjectStatus::Normal,
-                        payload: make_synthetic_vp8_keyframe(),
-                    }
-                    .encode_to_bytes()
-                    .unwrap(),
-                );
+                link.write_fetched_keyframe(data, group);
             }
         }
         link.exchange();
@@ -1377,6 +1390,96 @@ async fn joining_fetch_splices_overlap_once_even_with_early_live_and_reordered_f
         assert_eq!(times.len(), if empty { 3 } else { 4 }, "{events:?}");
         assert!(times.windows(2).all(|w| w[0] < w[1]), "{times:?}");
         assert!(link.client.can_accept_clean_upstream_eof(), "{events:?}");
+    }
+}
+
+#[tokio::test]
+async fn long_join_suppresses_overlap_before_and_after_fin_without_filling_sparse_holes() {
+    use crate::engine::JoiningFetch;
+    let end = MAX_PENDING_ACCEPT_EVENTS as u64 + 2;
+    let hole = end / 2;
+    for order in [GroupOrder::Descending, GroupOrder::Ascending] {
+        let mut link = QuicLink::with_video_catalog_mode(
+            RequestId(64),
+            MoqSessionMode::PullSubscribe {
+                want_video: true,
+                want_audio: false,
+                filter: SubscriptionFilter::LatestObject,
+                group_order: order,
+            },
+        )
+        .await;
+        let (video, id) = link.video_subscription();
+        link.client.arm_joining_fetch(JoiningFetch::Absolute {
+            start_group: GroupId(1),
+        });
+        let mut history: Vec<_> = (1..=end).filter(|&g| g != hole).collect();
+        if order == GroupOrder::Descending {
+            history.reverse();
+        }
+        // The first historical object may arrive on the live path before SUBSCRIBE_OK.
+        let first = history[0];
+        link.send_keyframe(first);
+        link.accept_video(video, id);
+        let bi = link.peer.streams().accept(Dir::Bi).unwrap();
+        let RequestStreamMessage::Fetch(fetch) =
+            RequestStreamMessage::decode_exact(link.received(bi)).unwrap()
+        else {
+            panic!("expected joining FETCH")
+        };
+        let request_id = fetch.request_id;
+        link.accept_join(bi, request_id, order, end);
+        link.send_keyframe(hole);
+        let data = link.peer.streams().open(Dir::Uni).unwrap();
+        link.write(
+            data,
+            UniStreamHeader::Fetch(FetchHeader { request_id })
+                .encode_to_bytes()
+                .unwrap(),
+        );
+        for &group in &history {
+            if order == GroupOrder::Ascending && group != first {
+                // More overlaps than the entire pending queue. History must
+                // release each live copy before FIN to keep making progress.
+                link.send_keyframe(group);
+            }
+            link.write_fetched_keyframe(data, group);
+        }
+        link.exchange();
+        let pictures = |link: &mut QuicLink| {
+            link.client
+                .poll_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    MoqClientEngineEvent::Frame(item) if item.frame.is_video_key_frame() => {
+                        Some(item.frame.get_presentation_timestamp_ns())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let prefix = pictures(&mut link);
+        assert_eq!(prefix.len(), history.len());
+        assert!(
+            prefix
+                .iter()
+                .copied()
+                .eq(history.iter().map(|g| g * 33_000_000))
+        );
+        assert!(!link.client.can_accept_clean_upstream_eof());
+        link.peer.send_stream(data).finish().unwrap();
+        link.exchange();
+        assert_eq!(pictures(&mut link), [hole * 33_000_000]);
+        link.send_keyframe(first);
+        link.send_keyframe(hole);
+        link.send_keyframe(end + 1);
+        assert_eq!(pictures(&mut link), [(end + 1) * 33_000_000]);
+        assert!(link.client.can_accept_clean_upstream_eof());
+        // A new request may legitimately reuse the same track, alias, and locations.
+        let (bi, replacement) = link.resubscribe_video_with_id(RequestId(6));
+        link.accept_video(bi, replacement);
+        link.send_keyframe(first);
+        assert_eq!(pictures(&mut link), [first * 33_000_000]);
     }
 }
 

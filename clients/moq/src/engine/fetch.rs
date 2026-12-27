@@ -24,7 +24,6 @@ use super::{
 };
 
 pub(super) struct LiveObject {
-    pub(super) location: Location,
     pub(super) subgroup_id: SubgroupId,
     pub(super) status: ObjectStatus,
     pub(super) properties: Vec<LocProperty>,
@@ -36,8 +35,7 @@ struct Joining {
     subscription: RequestId,
     alias: TrackAlias,
     order: GroupOrder,
-    live: Vec<LiveObject>,
-    live_bytes: usize,
+    live: HashMap<Location, (LiveObject, usize)>,
 }
 
 /// FETCH_OK, data FIN and the catalog can race on different streams.
@@ -106,16 +104,29 @@ impl Fetches {
     pub(super) fn hold_live(
         &mut self,
         id: RequestId,
+        location: Location,
         object: LiveObject,
     ) -> Result<(), &'static str> {
+        // An object can arrive on multiple live transports before FETCH
+        // catches up. A location identifies one immutable object.
+        if self
+            .requests
+            .get(&id)
+            .and_then(|request| request.joining.as_ref())
+            .is_some_and(|join| join.live.contains_key(&location))
+        {
+            return Ok(());
+        }
         let (request, bytes) = self.reserve(
             id,
-            object.payload.len().saturating_add(size_of::<LiveObject>()),
+            object
+                .payload
+                .len()
+                .saturating_add(size_of::<(Location, LiveObject, usize)>()),
             &object.properties,
         )?;
         let join = request.joining.as_mut().ok_or("missing joining FETCH")?;
-        join.live_bytes += bytes;
-        join.live.push(object);
+        join.live.insert(location, (object, bytes));
         Ok(())
     }
 
@@ -272,8 +283,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                             subscription,
                             alias,
                             order,
-                            live: Vec::new(),
-                            live_bytes: 0,
+                            live: HashMap::new(),
                         }),
                     )
                 }
@@ -449,17 +459,23 @@ impl<T: WireTap> MoqClientEngine<T> {
             return;
         }
         let finished = request.finished;
-        request.bytes = request.joining.as_ref().map_or(0, |join| join.live_bytes);
+        request.bytes = request
+            .joining
+            .as_ref()
+            .map_or(0, |join| join.live.values().map(|(_, bytes)| *bytes).sum());
         // The historical stream is already ordered. Release its accepted
         // prefix immediately, leaving only live objects waiting for FIN.
         for object in std::mem::take(&mut request.early) {
             self.decode_fetched_object(now, id, object);
+            if self.protocol_failure.is_some() {
+                return;
+            }
         }
         if finished {
             let Some(request) = self.fetches.requests.remove(&id) else {
                 return;
             };
-            if let Some(mut join) = request.joining {
+            if let Some(join) = request.joining {
                 let name = &request.track_name;
                 if !self
                     .catalog
@@ -469,33 +485,35 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }
                 // Subgroup streams can overtake each other. Group order never
                 // reverses the object order within a single group.
-                join.live.sort_by_key(|object| {
-                    let group = object.location.group.0;
+                let mut pending: Vec<_> = join.live.into_iter().collect();
+                pending.sort_unstable_by_key(|(location, _)| {
+                    let group = location.group.0;
                     (
                         if join.order == GroupOrder::Descending {
                             !group
                         } else {
                             group
                         },
-                        object.location.object,
+                        location.object,
                     )
                 });
-                for live in join.live {
-                    if !self.catalog.covered_by_fetch(name, live.location)
-                        && self.on_inbound_object(
-                            now,
-                            name,
-                            join.alias,
-                            live.location.group,
-                            live.subgroup_id,
-                            live.location.object,
-                            live.status,
-                            live.properties,
-                            live.payload,
-                            live.from_datagram,
-                        )
+                for (location, (live, _)) in pending {
+                    if self.on_inbound_object(
+                        now,
+                        name,
+                        join.alias,
+                        location.group,
+                        live.subgroup_id,
+                        location.object,
+                        live.status,
+                        live.properties,
+                        live.payload,
+                        live.from_datagram,
+                    ) && let Err(reason) = self.catalog.mark_fetched(name, location)
                     {
-                        self.catalog.mark_fetched(name, live.location);
+                        self.cancel_all_fetches();
+                        self.fail_protocol(reason);
+                        return;
                     }
                 }
             }
@@ -599,6 +617,22 @@ impl<T: WireTap> MoqClientEngine<T> {
             });
         match result {
             Ok(frames) => {
+                if parent.is_some() && !frames.is_empty() {
+                    if let Err(reason) = self.catalog.mark_fetched(&fetched.track_name, location) {
+                        self.cancel_all_fetches();
+                        self.fail_protocol(reason);
+                        return;
+                    }
+                    // Release the matching live payload and its exact charge as
+                    // soon as history succeeds. Waiting for FIN can fill the
+                    // queue with already delivered frames on a long FETCH.
+                    if let Some(request) = self.fetches.requests.get_mut(&request_id)
+                        && let Some(join) = &mut request.joining
+                        && let Some((_, bytes)) = join.live.remove(&location)
+                    {
+                        request.bytes -= bytes;
+                    }
+                }
                 for frame in frames {
                     if let Some(alias) = parent {
                         self.catalog.observe_media(
@@ -607,7 +641,6 @@ impl<T: WireTap> MoqClientEngine<T> {
                             fetched.group_id,
                             &frame.frame,
                         );
-                        self.catalog.mark_fetched(&fetched.track_name, location);
                     }
                     self.emit_pull_frame(now, frame.frame, unit_id);
                 }

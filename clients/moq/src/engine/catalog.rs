@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,7 +12,8 @@ use moq_formats::{
     codec_id::WebCodecsCodec,
     msf::{MsfCatalog, MsfTrack, MsfTrackRole},
     primitives::{
-        FullTrackName, GroupId, Location, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
+        FullTrackName, GroupId, Location, ObjectId, RequestId, SubscriberPriority, TrackAlias,
+        TrackNamespace,
     },
     transport::params::{GroupOrder, MessageParameter, SubscriptionFilter},
 };
@@ -23,6 +24,52 @@ use moq_proto::{
 
 use super::{MoqClientEngine, MoqClientEngineEvent, MoqSessionMode};
 
+/// Only delivered objects cover the live path. The same Object ID often
+/// appears in thousands of consecutive groups, even for audio-only joins.
+/// Store exact inclusive group runs per Object ID so holes remain visible
+/// and either arrival direction can extend an existing run.
+#[derive(Default)]
+struct SpliceCoverage {
+    runs: BTreeMap<(ObjectId, GroupId), GroupId>,
+}
+
+impl SpliceCoverage {
+    // Bound sparse metadata independently of the pending payload queue.
+    // One subscription gets at most one concurrent FETCH's share of bytes.
+    const MAX_RUNS: usize = super::MAX_PENDING_ACCEPT_BYTES
+        / super::MAX_PENDING_FETCHES
+        / size_of::<((ObjectId, GroupId), GroupId)>();
+
+    fn preceding(&self, location: Location) -> Option<(GroupId, GroupId)> {
+        self.runs
+            .range((location.object, GroupId(0))..=(location.object, location.group))
+            .next_back()
+            .map(|(&(_, start), &end)| (start, end))
+    }
+
+    fn contains(&self, location: Location) -> bool {
+        self.preceding(location)
+            .is_some_and(|(_, end)| location.group <= end)
+    }
+
+    fn record(&mut self, location: Location) -> Result<(), &'static str> {
+        let Location { group, object } = location;
+        let start = match self.preceding(location) {
+            Some((_, end)) if group <= end => return Ok(()),
+            Some((start, end)) if end.next() == group => start,
+            _ => group,
+        };
+        let end = self.runs.remove(&(object, group.next())).unwrap_or(group);
+        // Refuse a new disjoint run rather than silently replaying an evicted
+        // object when a delayed live stream arrives after FETCH FIN.
+        if start == group && self.runs.len() >= Self::MAX_RUNS {
+            return Err("joining FETCH coverage limit exceeded");
+        }
+        self.runs.insert((object, start), end);
+        Ok(())
+    }
+}
+
 struct SelectedTrack {
     id: RequestId,
     video: bool,
@@ -30,7 +77,7 @@ struct SelectedTrack {
     response_by: Option<Instant>,
     order: GroupOrder,
     boundary: Option<GroupId>,
-    spliced: BTreeSet<Location>,
+    spliced: SpliceCoverage,
     interrupted: bool,
 }
 
@@ -150,25 +197,21 @@ impl CatalogSelection {
         Some((name.clone(), track.alias?))
     }
 
-    pub(super) fn mark_fetched(&mut self, name: &str, location: Location) {
+    pub(super) fn mark_fetched(
+        &mut self,
+        name: &str,
+        location: Location,
+    ) -> Result<(), &'static str> {
         if let Some(track) = self.subscriptions.get_mut(name) {
-            // Remember actual deliveries, including holes in sparse FETCH
-            // responses. An advertised range cannot stand in for received data.
-            track.spliced.insert(location);
-            if track.spliced.len() > super::MAX_PENDING_ACCEPT_EVENTS {
-                if track.order == GroupOrder::Descending {
-                    track.spliced.pop_last();
-                } else {
-                    track.spliced.pop_first();
-                }
-            }
+            track.spliced.record(location)?;
         }
+        Ok(())
     }
 
     pub(super) fn covered_by_fetch(&self, name: &str, location: Location) -> bool {
         self.subscriptions
             .get(name)
-            .is_some_and(|s| s.spliced.contains(&location))
+            .is_some_and(|s| s.spliced.contains(location))
     }
 
     /// The engine has already checked the active subscription or FETCH.
@@ -292,7 +335,7 @@ impl CatalogSelection {
                     response_by: Some(response_by),
                     order: group_order,
                     boundary: None,
-                    spliced: BTreeSet::new(),
+                    spliced: SpliceCoverage::default(),
                     interrupted: false,
                 },
             );
@@ -531,5 +574,50 @@ fn classify_msf_track_role(track: &MsfTrack) -> MsfTrackRole {
         MsfTrackRole::Audio
     } else {
         MsfTrackRole::Metadata
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splice_coverage_keeps_sparse_holes_and_compacts_both_directions() {
+        let mut coverage = SpliceCoverage::default();
+        let at = |g, o| Location {
+            group: GroupId(g),
+            object: ObjectId(o),
+        };
+        for group in [5, 4, 0, 1, 2, 5] {
+            coverage.record(at(group, 0)).unwrap();
+        }
+        coverage.record(at(3, 1)).unwrap();
+        assert!(!coverage.contains(at(3, 0)));
+        assert!(!coverage.contains(at(2, 1)));
+        assert!(coverage.contains(at(3, 1)));
+        assert_eq!(coverage.runs.len(), 3);
+        coverage.record(at(3, 0)).unwrap();
+        assert_eq!(coverage.runs.len(), 2);
+        assert!((0..=5).all(|g| coverage.contains(at(g, 0))));
+        assert!(!coverage.contains(at(6, 0)));
+    }
+
+    #[test]
+    fn full_splice_index_keeps_known_objects_and_still_accepts_extensions() {
+        let mut coverage = SpliceCoverage::default();
+        let at = |g| Location {
+            group: GroupId(g),
+            object: ObjectId(0),
+        };
+        for i in 0..SpliceCoverage::MAX_RUNS as u64 {
+            coverage.record(at(2 * i)).unwrap();
+        }
+        let distant = at(2 * SpliceCoverage::MAX_RUNS as u64);
+        assert!(coverage.record(distant).is_err());
+        assert!(!coverage.contains(distant));
+        assert!(coverage.contains(at(0)));
+        coverage.record(at(1)).unwrap();
+        coverage.record(distant).unwrap();
+        assert_eq!(coverage.runs.len(), SpliceCoverage::MAX_RUNS);
     }
 }

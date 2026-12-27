@@ -21,9 +21,9 @@ use srt_formats::{
     RedactedWrappedKeys, SeqNumber, SrtControlCif, SrtPacket,
 };
 use srt_proto::{
-    SRT_MAX_LIVE_PAYLOAD, SrtAction, SrtEstablishedInfo, SrtMode, SrtProtoError, SrtSessionConfig,
-    SrtSessionEngine, SrtState, SrtTargetUrl, SynCookieGenerator, csprng_initial_seq,
-    csprng_socket_id,
+    SRT_MAX_LIVE_PAYLOAD, SrtAction, SrtDelivery, SrtEstablishedInfo, SrtMode, SrtProtoError,
+    SrtSessionConfig, SrtSessionEngine, SrtState, SrtTargetUrl, SynCookieGenerator,
+    csprng_initial_seq, csprng_socket_id,
 };
 use tokio::{
     net::{UdpSocket, lookup_host},
@@ -192,7 +192,14 @@ struct EstablishedSession {
     peer_addr: SocketAddr,
     engine: SrtSessionEngine,
     info: SrtEstablishedInfo,
-    initial_deliveries: Vec<Bytes>,
+    initial_deliveries: Vec<SrtDelivery>,
+}
+
+fn queue_payload(ts: &mut DatagramTsDelivery, item: SrtDelivery) {
+    if item.skipped_before != 0 {
+        ts.notify_discontinuity();
+    }
+    ts.push(item.payload);
 }
 
 async fn establish_session<T: WireTap>(
@@ -496,8 +503,8 @@ impl<T: WireTap> SrtClient<T> {
 
         let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
         let mut ts = DatagramTsDelivery::new(self.config.demux);
-        for chunk in initial_deliveries {
-            ts.push(chunk);
+        for item in initial_deliveries {
+            queue_payload(&mut ts, item);
         }
         let mut buf = vec![0u8; 2048];
         let mut packet_failures = FailureCount::default();
@@ -553,7 +560,7 @@ impl<T: WireTap> SrtClient<T> {
                         SrtAction::SendPacket(p) => {
                             send_packet(&socket, peer_addr, &p, &mut self.tap, &mut tap_seq).await?
                         }
-                        SrtAction::DeliverPayload(bytes) => ts.push(bytes),
+                        SrtAction::DeliverPayload(item) => queue_payload(&mut ts, item),
                         SrtAction::Closed(Some(reason)) => {
                             break 'session Err(SrtClientError::Rejected { reason });
                         }
@@ -1214,6 +1221,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(deliveries, vec![Bytes::from_static(b"first-data")]);
+        assert_eq!(
+            deliveries,
+            [SrtDelivery {
+                payload: Bytes::from_static(b"first-data"),
+                skipped_before: 0,
+            }]
+        );
     }
 }
