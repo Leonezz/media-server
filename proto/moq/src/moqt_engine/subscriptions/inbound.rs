@@ -164,7 +164,7 @@ impl MoqtSessionEngine {
                 && self
                     .subscriptions
                     .get(&id)
-                    .is_some_and(|sub| sub.live.intersects_group(group))
+                    .is_some_and(|sub| !sub.settings.paused && sub.live.intersects_group(group))
         });
         let Some(first) = eligible.next() else {
             return SubgroupRecipients::Unresolved;
@@ -208,9 +208,9 @@ impl MoqtSessionEngine {
             .iter()
             .copied()
             .filter(|id| {
-                self.subscriptions
-                    .get(id)
-                    .is_some_and(|sub| sub.live.permits(object.location, object.location))
+                self.subscriptions.get(id).is_some_and(|sub| {
+                    !sub.settings.paused && sub.live.permits(object.location, object.location)
+                })
             })
             .peekable();
         let Some(&first) = matches.peek() else {

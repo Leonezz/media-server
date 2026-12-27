@@ -381,14 +381,19 @@ impl MoqtSessionEngine {
             }
         };
         match delivery {
-            Err(error)
-                if error.is_malformed_track() && self.cfg.object_mode == ObjectMode::Opaque =>
-            {
-                match header {
-                    UniStreamHeader::Subgroup(_) => {
-                        self.malformed_objects(state.recipients.affected());
-                    }
-                    UniStreamHeader::Fetch(header) => self.malformed_objects(&[header.request_id]),
+            Err(error) if error.is_malformed_track() => {
+                let track = match header {
+                    UniStreamHeader::Subgroup(header) => self
+                        .inbound_alias_to_track
+                        .get(&header.track_alias)
+                        .map(|binding| &binding.track),
+                    UniStreamHeader::Fetch(header) => self
+                        .inbound_fetches
+                        .get(&header.request_id)
+                        .map(|fetch| &fetch.track),
+                };
+                if let Some(track) = track.cloned() {
+                    self.cancel_malformed_track(&track);
                 }
                 self.evict_inbound_uni_stream(stream_id, state.end.is_some());
             }
@@ -494,15 +499,6 @@ impl MoqtSessionEngine {
         }
         // A header without a complete object still counts toward PUBLISH_DONE.
         self.end_inbound_subgroup(stream_id, state.recipients);
-    }
-
-    fn malformed_objects(&mut self, requests: &[RequestId]) {
-        for &request_id in requests {
-            self.pending_events.push(MoqtSessionEvent::Object {
-                request_id,
-                event: ObjectEvent::MalformedTrack,
-            });
-        }
     }
 
     fn receive_subgroup(
@@ -701,7 +697,8 @@ impl MoqtSessionEngine {
                 ..
             }) => {
                 if let Some(binding) = self.inbound_alias_to_track.get(&alias) {
-                    self.malformed_objects(&binding.requests.clone());
+                    let track = binding.track.clone();
+                    self.cancel_malformed_track(&track);
                 }
             }
             Ok((dgram, raw_properties)) => {

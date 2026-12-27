@@ -317,10 +317,12 @@ impl MoqtSessionEngine {
                 return false;
             }
         };
-        if !self.write_encoded_response(sid, name, ok, true) {
+        // §3.2.4 keeps the request stream cancellable while the data
+        // stream is queued or in flight, including after an initiator FIN.
+        if !self.write_encoded_response(sid, name, ok, false) {
             return false;
         }
-        self.finish_peer_request(id);
+        self.establish_peer_stream(sid);
         self.outbound_fetches.insert(
             id,
             OutboundFetch {
@@ -451,8 +453,25 @@ impl MoqtSessionEngine {
         }
     }
 
+    /// A peer STOP on a standalone data stream cancels the request too.
+    /// A Fill has an independent lifetime and leaves the parent open.
+    pub(crate) fn notify_fetch_stopped(&mut self, id: RequestId) {
+        if let Some(fetch) = self.outbound_fetches.remove(&id)
+            && fetch.subscription.is_none()
+            && let Some(&sid) = self.peer_req_id_to_stream.get(&id)
+        {
+            self.cancel_peer_stream(sid);
+        }
+    }
+
     pub(crate) fn notify_fetch_finished(&mut self, id: RequestId) {
-        self.outbound_fetches.remove(&id);
+        if let Some(fetch) = self.outbound_fetches.remove(&id)
+            && fetch.subscription.is_none()
+            && let Some(&sid) = self.peer_req_id_to_stream.get(&id)
+        {
+            self.send_fin(sid);
+            self.finish_peer_request(id);
+        }
     }
 }
 

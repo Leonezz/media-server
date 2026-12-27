@@ -79,8 +79,12 @@ enum RequestState {
         parent: Option<RequestId>,
     },
     Announcing(TrackNamespace),
-    Fetching(GroupOrder),
-    AwaitingStatus,
+    // The FETCH data stream may have ended before REQUEST_OK arrives.
+    Fetching {
+        order: GroupOrder,
+        track: FullTrackName,
+    },
+    AwaitingStatus(FullTrackName),
     Discovering(u64),
     Accepted,
     Published,
@@ -95,8 +99,8 @@ impl RequestState {
             } => Some(MSG_SUBSCRIBE),
             Self::Publishing { .. } => Some(MSG_PUBLISH),
             Self::Announcing(_) => Some(MSG_PUBLISH_NAMESPACE),
-            Self::Fetching(_) => Some(MSG_FETCH),
-            Self::AwaitingStatus => Some(MSG_TRACK_STATUS),
+            Self::Fetching { .. } => Some(MSG_FETCH),
+            Self::AwaitingStatus(_) => Some(MSG_TRACK_STATUS),
             Self::Discovering(kind) => Some(*kind),
             _ => None,
         }
@@ -242,7 +246,7 @@ impl MoqtSessionEngine {
                     alias: req.track_alias,
                 }
             }
-            RequestStreamMessage::TrackStatus(_) => RequestState::AwaitingStatus,
+            RequestStreamMessage::TrackStatus(req) => RequestState::AwaitingStatus(req.track),
             RequestStreamMessage::SubscribeNamespace(_) => {
                 RequestState::Discovering(MSG_SUBSCRIBE_NAMESPACE)
             }
@@ -251,8 +255,11 @@ impl MoqtSessionEngine {
             }
             RequestStreamMessage::Fetch(req) => {
                 let order = req.group_order();
-                self.register_fetch(id, req.track, None, order)?;
-                RequestState::Fetching(order)
+                self.register_fetch(id, req.track.clone(), None, order)?;
+                RequestState::Fetching {
+                    order,
+                    track: req.track,
+                }
             }
             _ => return Err(MoqProtoError::Protocol("invalid local request type")),
         };
@@ -311,7 +318,7 @@ impl MoqtSessionEngine {
                 .local
                 .by_id
                 .values()
-                .any(|req| matches!(req.state, RequestState::Fetching(_)))
+                .any(|req| matches!(req.state, RequestState::Fetching { .. }))
             || !self.inbound_fetches.is_empty()
             || !self.inbound_uni.is_empty()
             || self.has_draining_subscriptions()
@@ -741,13 +748,9 @@ impl MoqtSessionEngine {
                         }
                         Ok(properties) if !properties.malformed => properties,
                         Ok(_) => {
-                            return self.fail_request(
-                                id,
-                                RequestErrorCode::MalformedTrack,
-                                0,
-                                None,
-                                true,
-                            );
+                            let track = track.clone();
+                            self.fail_request(id, RequestErrorCode::MalformedTrack, 0, None, true);
+                            return self.cancel_malformed_track(&track);
                         }
                         Err(error) => return self.fail_decode(error, "moq.subscribe.properties"),
                     };
@@ -786,13 +789,22 @@ impl MoqtSessionEngine {
                             }
                             Ok(properties) if !properties.malformed => {}
                             Ok(_) => {
-                                return self.fail_request(
+                                let track = match state {
+                                    RequestState::Fetching { track, .. }
+                                    | RequestState::AwaitingStatus(track) => Some(track.clone()),
+                                    _ => None,
+                                };
+                                self.fail_request(
                                     id,
                                     RequestErrorCode::MalformedTrack,
                                     0,
                                     None,
                                     true,
                                 );
+                                if let Some(track) = track {
+                                    self.cancel_malformed_track(&track);
+                                }
+                                return;
                             }
                             Err(error) => {
                                 return self.fail_decode(error, "moq.request_ok.properties");
@@ -805,7 +817,7 @@ impl MoqtSessionEngine {
                             *state = RequestState::Accepted;
                             self.accept_local_discovery(id);
                         }
-                        RequestState::Fetching(order) => {
+                        RequestState::Fetching { order, .. } => {
                             self.pending_events.push(MoqtSessionEvent::FetchAccepted {
                                 request_id: id,
                                 group_order: *order,
@@ -814,7 +826,7 @@ impl MoqtSessionEngine {
                             });
                             *state = RequestState::Accepted;
                         }
-                        RequestState::AwaitingStatus => {
+                        RequestState::AwaitingStatus(_) => {
                             self.pending_events
                                 .push(MoqtSessionEvent::TrackStatusReceived {
                                     request_id: id,

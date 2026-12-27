@@ -59,7 +59,7 @@ fn fetch_orders_groups_without_reversing_objects_within_a_group() {
             MoqtTransportAction::WriteStream {
                 stream_id,
                 bytes,
-                fin: true,
+                fin: false,
             },
             MoqtTransportAction::OpenUniDataStream {
                 initial_bytes,
@@ -71,7 +71,7 @@ fn fetch_orders_groups_without_reversing_objects_within_a_group() {
             panic!("unexpected FETCH actions: {actions:?}")
         };
         assert_eq!(*stream_id, sid);
-        client.handle_bi_stream_data(sid, bytes, true);
+        client.handle_bi_stream_data(sid, bytes, false);
         assert!(matches!(client.poll().events.as_slice(),
             [MoqtSessionEvent::FetchAccepted { request_id, group_order, .. }]
                 if *request_id == id && *group_order == resolved));
@@ -182,7 +182,8 @@ fn fetch_data_and_request_fin_can_arrive_in_either_order() {
         for action in actions {
             match action {
                 MoqtTransportAction::WriteStream { bytes, fin, .. } => {
-                    assert!(fin);
+                    assert!(!fin);
+                    // Other implementations can finish the response before data.
                     client.handle_bi_stream_data(sid, &bytes, true);
                     assert!(
                         matches!(client.poll().events.as_slice(), [MoqtSessionEvent::FetchAccepted { request_id, .. }] if *request_id == id)
@@ -416,7 +417,7 @@ fn object_fetch_preserves_descending_gaps_end_markers_and_property_octets() {
         MoqtTransportAction::WriteStream {
             stream_id,
             bytes,
-            fin: true,
+            fin: false,
         },
         MoqtTransportAction::OpenUniDataStream {
             context: OutboundUniContext::Fetch { request_id, .. },
@@ -428,7 +429,7 @@ fn object_fetch_preserves_descending_gaps_end_markers_and_property_octets() {
         panic!("unexpected FETCH actions {actions:?}")
     };
     assert_eq!((*stream_id, *request_id), (sid, id));
-    client.handle_bi_stream_data(sid, bytes, true);
+    client.handle_bi_stream_data(sid, bytes, false);
     assert_eq!(
         client.drain_events(),
         [MoqtSessionEvent::FetchAccepted {
@@ -457,8 +458,16 @@ fn object_fetch_preserves_descending_gaps_end_markers_and_property_octets() {
     expected.push(MoqtSessionEvent::FetchStreamFinished { request_id: id });
     assert_eq!(client.drain_events(), expected);
     assert!(!client.has_unsettled_pull_streams());
+    assert!(server.peer_request_active(id));
     server.notify_fetch_finished(id);
     assert!(server.outbound_fetches.is_empty());
+    assert!(!server.peer_request_active(id));
+    assert!(server.has_queued_delivery_actions());
+    assert!(
+        matches!(server.drain_actions().as_slice(), [MoqtTransportAction::WriteStream {stream_id, bytes, fin: true}] if *stream_id == sid && bytes.is_empty())
+    );
+    client.handle_bi_stream_data(sid, &[], true);
+    assert!(!client.local.contains(id));
 }
 
 #[test]
@@ -532,7 +541,7 @@ fn empty_object_fetch_fin_and_cancellation_follow_the_original_request() {
     assert!(server.accept_object_fetch(id, order, None, vec![], &[]));
     let actions = server.drain_actions();
     let [
-        MoqtTransportAction::WriteStream { fin: true, .. },
+        MoqtTransportAction::WriteStream { fin: false, .. },
         MoqtTransportAction::OpenUniDataStream {
             initial_bytes,
             fin: true,
@@ -547,10 +556,12 @@ fn empty_object_fetch_fin_and_cancellation_follow_the_original_request() {
         UniStreamHeader::Fetch(FetchHeader { request_id: id })
     );
     server.notify_stream_stopped(sid);
-    assert_eq!(
-        server.drain_actions(),
-        [MoqtTransportAction::CancelFetch { request_id: id }]
-    );
+    let cancelled = server.drain_actions();
+    assert!(cancelled.contains(&MoqtTransportAction::CancelFetch { request_id: id }));
+    assert!(cancelled.contains(&MoqtTransportAction::ResetStream {
+        stream_id: sid,
+        code: StreamResetErrorCode::Cancelled,
+    }));
     assert!(server.outbound_fetches.is_empty());
     server.notify_fetch_finished(id);
     assert!(server.poll().actions.is_empty());
@@ -749,4 +760,86 @@ fn publish_done_waits_for_the_promised_fill_even_if_the_upstream_is_still_pendin
     assert!(server.outbound_fetches.is_empty());
     assert!(!server.peer_request_active(id));
     assert!(!client.has_unsettled_pull_streams());
+}
+
+#[test]
+fn a_half_closed_fetch_can_still_stop_the_in_flight_response() {
+    let (mut client, mut server) = pair();
+    let order = GroupOrder::Ascending;
+    let id = client
+        .send_fetch(
+            track(),
+            LocationFilter::None,
+            Default::default(),
+            order,
+            vec![],
+        )
+        .unwrap();
+    let sid = deliver_request(&mut client, &mut server, id, true);
+    assert_eq!(server.poll().events.len(), 1);
+    assert!(server.accept_object_fetch(id, order, None, vec![], &[]));
+    let actions = server.drain_actions();
+    assert!(matches!(
+        actions.as_slice(),
+        [
+            MoqtTransportAction::WriteStream { .. },
+            MoqtTransportAction::OpenUniDataStream { .. }
+        ]
+    ));
+    server.notify_stream_stopped(sid);
+    let actions = server.drain_actions();
+    assert!(actions.contains(&MoqtTransportAction::CancelFetch { request_id: id }));
+    assert!(server.outbound_fetches.is_empty());
+    assert!(!server.peer_request_active(id));
+    server.notify_fetch_finished(id);
+    assert!(server.drain_actions().is_empty());
+}
+
+#[test]
+fn a_stopped_fetch_data_stream_resets_its_request_once() {
+    let (mut client, mut server) = pair();
+    let order = GroupOrder::Ascending;
+    let (id, sid) = open_object_fetch(&mut client, &mut server, order);
+    assert!(server.accept_object_fetch(id, order, None, vec![], &[]));
+    server.drain_actions();
+    server.notify_fetch_stopped(id);
+    server.notify_stream_stopped(sid);
+    let poll = server.poll();
+    assert!(
+        matches!(poll.events.as_slice(), [MoqtSessionEvent::RequestCancelled { request_id }] if *request_id == id)
+    );
+    assert!(poll.actions.contains(&MoqtTransportAction::ResetStream {
+        stream_id: sid,
+        code: StreamResetErrorCode::Cancelled
+    }));
+    assert!(!server.peer_request_active(id));
+    assert!(server.outbound_fetches.is_empty());
+}
+
+#[test]
+fn unsupported_fetch_update_aborts_the_data_without_resetting_the_session() {
+    use wire_codec::WireEncode;
+    let (mut client, mut server) = pair();
+    let order = GroupOrder::Ascending;
+    let (id, sid) = open_object_fetch(&mut client, &mut server, order);
+    assert!(server.accept_object_fetch(id, order, None, vec![], &[]));
+    server.drain_actions();
+    let update = RequestStreamMessage::RequestUpdate(RequestUpdateMessage {
+        request_id: RequestId(2),
+        parameters: vec![],
+    })
+    .encode_to_bytes()
+    .unwrap();
+    server.handle_bi_stream_data(sid, &update, true);
+    let poll = server.poll();
+    assert!(!server.is_closed(), "{poll:?}");
+    assert!(
+        poll.actions
+            .contains(&MoqtTransportAction::CancelFetch { request_id: id })
+    );
+    assert!(poll.actions.iter().any(|action| matches!(action, MoqtTransportAction::WriteStream {
+        stream_id, bytes, fin: true,
+    } if *stream_id == sid && matches!(RequestStreamMessage::decode_exact(bytes.clone()).unwrap(),
+        RequestStreamMessage::RequestError(error) if error.error_code == RequestErrorCode::NotSupported))));
+    assert!(!server.peer_request_active(id));
 }

@@ -1,7 +1,9 @@
 //! Independent publishers may share a track alias across several requests.
 //! YAMS assigns distinct outbound aliases, so script the other peer's OKs.
 use super::*;
-use moq_formats::transport::messages::{RequestOkMessage, SubscribeOkMessage};
+use moq_formats::transport::messages::{
+    MSG_FETCH, MSG_SUBSCRIBE, MSG_TRACK_STATUS, RequestOkMessage, SubscribeOkMessage,
+};
 use wire_codec::WireEncode;
 
 const ALIAS: TrackAlias = TrackAlias(7);
@@ -21,8 +23,18 @@ fn subscribe_on(
     largest: Option<Location>,
     track_alias: TrackAlias,
 ) -> (RequestId, StreamId) {
+    subscribe_with_parameters(client, filter, largest, track_alias, vec![])
+}
+
+fn subscribe_with_parameters(
+    client: &mut MoqtSessionEngine,
+    filter: LocationFilter,
+    largest: Option<Location>,
+    track_alias: TrackAlias,
+    parameters: Vec<MessageParameter>,
+) -> (RequestId, StreamId) {
     let id = client
-        .send_subscribe(track(), Default::default(), None, filter, vec![])
+        .send_subscribe(track(), Default::default(), None, filter, parameters)
         .unwrap();
     let sid = StreamId::new(Side::Client, Dir::Bi, id.0 / 2);
     client.drain_actions();
@@ -362,4 +374,97 @@ fn a_shared_empty_stream_does_not_retire_two_subscriptions_early() {
         ));
     }
     assert!(client.next_timeout().is_none());
+}
+
+#[test]
+fn paused_requests_sharing_an_alias_do_not_receive_live_streams_or_datagrams() {
+    let (mut client, _) = pair();
+    let (_, paused_sid) = subscribe_with_parameters(
+        &mut client,
+        LocationFilter::None,
+        None,
+        ALIAS,
+        vec![MessageParameter::Paused(true)],
+    );
+    let (active, active_sid) = subscribe(&mut client, LocationFilter::None, None);
+    let stream = data_stream(Side::Server, 0);
+    client.handle_uni_stream_data(stream, &[0x30, 7, 1, 1, 1, b's'], false);
+    assert_eq!(delivered(&mut client), [active]);
+    client.handle_datagram(Bytes::from_static(&[0x0c, 7, 2, b'x']));
+    assert_eq!(delivered(&mut client), [active]);
+    client.handle_bi_stream_data(paused_sid, &[0x0b, 3, 2, 0, 0], true);
+    assert!(matches!(
+        client.drain_events().as_slice(),
+        [MoqtSessionEvent::PublishDone { .. }]
+    ));
+    client.handle_bi_stream_data(active_sid, DONE_ONE, true);
+    assert!(client.poll().events.is_empty());
+    client.handle_uni_stream_data(stream, &[], true);
+    assert!(
+        matches!(client.drain_events().as_slice(), [MoqtSessionEvent::PublishDone {request_id, ..}] if *request_id == active)
+    );
+}
+
+#[test]
+fn a_malformed_response_terminates_all_inbound_aliases_and_fetches_for_the_name() {
+    for kind in [MSG_SUBSCRIBE, MSG_FETCH, MSG_TRACK_STATUS] {
+        let (mut client, mut server) = pair();
+        let (first, _) = subscribe(&mut client, LocationFilter::None, None);
+        let (second, _) = subscribe_on(&mut client, LocationFilter::None, None, TrackAlias(8));
+        let fetch = client
+            .send_fetch(
+                track(),
+                LocationFilter::None,
+                Default::default(),
+                GroupOrder::Ascending,
+                vec![],
+            )
+            .unwrap();
+        let fetch_sid = open(&mut client, &mut server, fetch);
+        let id = match kind {
+            MSG_SUBSCRIBE => client
+                .send_server_subscribe(track(), Default::default())
+                .unwrap(),
+            MSG_FETCH => client
+                .send_fetch(
+                    track(),
+                    LocationFilter::None,
+                    Default::default(),
+                    GroupOrder::Ascending,
+                    vec![],
+                )
+                .unwrap(),
+            _ => client.send_track_status(track(), vec![]).unwrap(),
+        };
+        let sid = open(&mut client, &mut server, id);
+        // A standalone FETCH can deliver all data before its REQUEST_OK.
+        if kind == MSG_FETCH {
+            let header = moq_formats::transport::data_streams::FetchHeader { request_id: id }
+                .encode_to_bytes()
+                .unwrap();
+            client.handle_uni_stream_data(data_stream(Side::Server, 0), &header, true);
+            assert!(matches!(
+                client.drain_events().as_slice(),
+                [MoqtSessionEvent::FetchStreamFinished { .. }]
+            ));
+        }
+        let malformed: &[u8] = if kind == MSG_SUBSCRIBE {
+            &[4, 6, 9, 0, 0x30, 1, 0, 1]
+        } else {
+            &[7, 5, 0, 0x30, 1, 0, 1]
+        };
+        client.handle_bi_stream_data(sid, malformed, true);
+        let poll = client.poll();
+        assert!(!client.is_closed(), "{poll:?}");
+        for affected in [first, second, fetch, id] {
+            assert!(poll.events.iter().any(|event| matches!(event,
+                MoqtSessionEvent::RequestRejected { request_id, error_code: RequestErrorCode::MalformedTrack, .. } if *request_id == affected
+            )), "{poll:?}");
+        }
+        assert!(poll.actions.contains(&MoqtTransportAction::StopSending {
+            stream_id: fetch_sid,
+            code: StreamResetErrorCode::MalformedTrack
+        }));
+        assert!(client.inbound_fetches.is_empty() && client.subscriptions.is_empty());
+    }
 }

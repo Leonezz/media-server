@@ -4,8 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::underlay_engine::MoqEndpointRole;
 use moq_formats::{primitives::RequestId, transport::error_codes::StreamResetErrorCode};
-use moq_quinn_proto::{Dir, StreamId};
+use moq_quinn_proto::StreamId;
 
 use super::{OutboundUniContext, subgroups::SubgroupWrites};
 
@@ -16,7 +17,7 @@ pub(super) struct DeliveryWrites {
     pub(super) subgroups: SubgroupWrites,
     fetches: HashMap<StreamId, RequestId>,
     terminal_replies: HashSet<StreamId>,
-    // Include empty FINs here for the hard send budget, but not in pending().
+    // Include even lazy request acknowledgements in the hard send budget.
     awaiting_ack: HashSet<StreamId>,
 }
 
@@ -33,8 +34,14 @@ impl DeliveryWrites {
 
     /// Wait for terminal replies such as PUBLISH_DONE or a FETCH request's
     /// REQUEST_OK. A long-lived request or a bare cancellation FIN can be idle.
-    pub(super) fn track_write(&mut self, id: StreamId, bytes: &[u8], fin: bool) {
-        if id.dir() == Dir::Bi && fin && !bytes.is_empty() {
+    pub(super) fn track_write(
+        &mut self,
+        role: MoqEndpointRole,
+        id: StreamId,
+        bytes: &[u8],
+        fin: bool,
+    ) {
+        if crate::moqt_engine::terminal_reply(role, id, bytes, fin) {
             self.terminal_replies.insert(id);
         }
     }
@@ -108,7 +115,7 @@ mod tests {
     use crate::moqt_engine::OutboundSubgroupKey;
     use moq_adapter::egress::MoqStandardTrackKind;
     use moq_formats::primitives::{GroupId, SubgroupId, TrackAlias};
-    use moq_quinn_proto::Side;
+    use moq_quinn_proto::{Dir, Side};
 
     fn uni(index: u64) -> StreamId {
         StreamId::new(Side::Server, Dir::Uni, index)
@@ -126,11 +133,22 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_response_fin_remains_a_delivery_until_acknowledged() {
+        let mut writes = DeliveryWrites::default();
+        writes.track_write(MoqEndpointRole::Server, bi(0), b"request-ok", false);
+        writes.track_write(MoqEndpointRole::Server, bi(0), &[], true);
+        writes.fin_sent(bi(0));
+        assert!(writes.pending());
+        writes.acknowledged(bi(0));
+        assert!(!writes.pending());
+    }
+
+    #[test]
     fn delivery_spans_credit_blocking_fin_submission_and_the_last_ack() {
         let mut writes = DeliveryWrites::default();
         writes.open(uni(0), &OutboundUniContext::Control);
-        writes.track_write(bi(0), b"request", false);
-        writes.track_write(bi(1), &[], true);
+        writes.track_write(MoqEndpointRole::Client, bi(0), b"request", false);
+        writes.track_write(MoqEndpointRole::Client, bi(1), &[], true);
         writes.fin_sent(bi(1));
         assert!(!writes.pending());
         assert_eq!(writes.unacknowledged_fins(), 1);
@@ -150,7 +168,7 @@ mod tests {
         );
         writes.open(uni(2), &fetch(8));
         writes.open(uni(3), &fetch(12));
-        writes.track_write(bi(2), b"publish-done", true);
+        writes.track_write(MoqEndpointRole::Client, bi(2), b"publish-done", true);
         assert!(writes.pending());
         assert_eq!(writes.acknowledged(uni(2)), None); // no FIN submitted
         for id in [uni(1), uni(2), uni(3), bi(2)] {
