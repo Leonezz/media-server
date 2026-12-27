@@ -675,12 +675,20 @@ impl InspectView {
     // unit verdicts. Check only that suffix, even when a later step of the
     // request fails. A unit's existing diagnostic must not be counted twice.
     fn append_record_syntax<T>(&mut self, expand: impl FnOnce(&mut Self) -> T) -> T {
+        if self.unit_pages.is_none() {
+            return expand(self);
+        }
         let first_node = self.tree.nodes.len();
         let first_issue = self.tree.diagnostics.len();
-        let omitted = self.tree.omitted_child_failure;
+        // An earlier unit can already have lost its failed child. Track
+        // omissions from this expansion independently, then restore the
+        // aggregate even if no record nodes survived the budget.
+        let previous = std::mem::take(&mut self.tree.omitted_child_failure);
         let result = expand(self);
+        let omitted = self.tree.omitted_child_failure;
+        self.tree.omitted_child_failure |= previous;
         if let Some(pages) = &mut self.unit_pages
-            && ((!omitted && self.tree.omitted_child_failure)
+            && (omitted
                 || self
                     .tree
                     .nodes
@@ -865,6 +873,24 @@ mod tests {
         };
         let state = |v: &InspectView| v.coverage_summary().unwrap().decode;
         assert_eq!(state(&view), DecodeState::Unsupported);
+        assert_eq!(view.first_invalid_unit(), None);
+        let mut invalid = view.clone();
+        for (id, text) in [(31, "later"), (22, "earlier")] {
+            invalid.unit_pages.as_mut().unwrap().by_unit.insert(
+                crate::SubUnitId(id),
+                UnitOutcome::Reported(InspectMessage::Invalid(text.into())),
+            );
+        }
+        assert_eq!(invalid.first_invalid_unit(), Some("earlier"));
+        assert_eq!(state(&invalid), DecodeState::Failed);
+        let mut clipped = view.clone();
+        clipped.tree.omitted_child_failure = true;
+        clipped.append_record_syntax(|_| ());
+        assert!(clipped.tree.omitted_child_failure);
+        assert_eq!(state(&clipped), DecodeState::Unsupported);
+        clipped.append_record_syntax(|v| v.tree.omitted_child_failure = true);
+        assert!(clipped.tree.omitted_child_failure);
+        assert_eq!(state(&clipped), DecodeState::Failed);
         // Lazy table/sample expansion appends record syntax. It can fail
         // after an unsupported unit has been mounted, even at a good root.
         let mut failed = view.clone();

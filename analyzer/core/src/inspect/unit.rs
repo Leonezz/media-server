@@ -147,6 +147,23 @@ impl InspectView {
         }
     }
 
+    /// The first invalid expanded unit in source order, even if its
+    /// decoder failed before consuming a single syntax field.
+    pub fn first_invalid_unit(&self) -> Option<&str> {
+        self.unit_pages
+            .as_ref()?
+            .by_unit
+            .iter()
+            .filter_map(|(id, outcome)| match outcome {
+                UnitOutcome::Reported(InspectMessage::Invalid(message)) => {
+                    Some((id.0, message.as_str()))
+                }
+                _ => None,
+            })
+            .min_by_key(|&(id, _)| id)
+            .map(|(_, message)| message)
+    }
+
     /// Build a candidate off the UI thread. A failed join leaves the original
     /// record intact. A damaged unit can still contribute its verified prefix.
     pub fn with_unit_page(

@@ -15,10 +15,14 @@ impl BitEncode for ELDSpecificConfig {
 }
 
 impl ELDSpecificConfig {
-    pub(in crate::mpeg4_configuration) fn validate(&self) -> AACCodecResult<()> {
+    fn validate(&self) -> AACCodecResult<()> {
         if let Some(sbr) = &self.ld_sbr {
             sbr.validate()?;
         }
+        self.validate_extensions()
+    }
+
+    pub(crate) fn validate_extensions(&self) -> AACCodecResult<()> {
         let mut budget = ExtensionBudget::default();
         for record in &self.eld_ext_data {
             budget.check_kind(record.kind())?;
@@ -95,7 +99,7 @@ impl BitEncode for LdSbr {
 }
 
 impl LdSbr {
-    fn validate(&self) -> AACCodecResult<()> {
+    pub(super) fn validate(&self) -> AACCodecResult<()> {
         for header in &self.ld_sbr_header {
             header.validate()?;
         }

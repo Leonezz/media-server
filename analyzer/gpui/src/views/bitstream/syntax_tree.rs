@@ -21,6 +21,28 @@ fn child_error(tree: &wire_codec::SyntaxTree, failure: wire_codec::ChildFailure)
     }
 }
 
+// A failed child outranks an unsupported tool on a valid parent, even
+// when the decoder could not retain a node or a diagnostic for the child.
+fn syntax_error(
+    view: &InspectView,
+    coverage: Option<analyzer_core::CoverageSummary>,
+) -> Option<String> {
+    let record = view.error_message.as_ref();
+    if let Some(analyzer_core::InspectMessage::Invalid(message)) = record {
+        return Some(message.clone());
+    }
+    coverage
+        .filter(|s| s.decode == analyzer_core::DecodeState::Failed)
+        .and_then(|summary| {
+            summary
+                .coverage
+                .failed_child
+                .and_then(|failure| child_error(&view.tree, failure))
+                .or_else(|| view.first_invalid_unit().map(str::to_owned))
+        })
+        .or_else(|| record.map(ToString::to_string))
+}
+
 /// The outer list is indexed, not parsed. Only the active branch owns a
 /// syntax arena. Keep the arena's ids, byte origin and budgets unchanged.
 struct OutlineRows {
@@ -438,17 +460,9 @@ impl BitstreamView {
                 .into_owned()
             })
             .or_else(|| tab.inspect_error.clone())
-            .or_else(|| view.error_message.as_deref().map(str::to_owned))
+            .or_else(|| syntax_error(view, coverage))
+            // Damage may already be displayed on the record map.
             .filter(|_| damage.is_none() || !tab.record_map_open || !tab.can_map_record());
-        // Damage may already be displayed on the record map. Only an
-        // otherwise valid parent should fall back to its nested failure.
-        let err_msg = match (damage, err_msg) {
-            (None, None) => coverage
-                .filter(|summary| summary.decode == analyzer_core::DecodeState::Failed)
-                .and_then(|summary| summary.coverage.failed_child)
-                .and_then(|failure| child_error(&view.tree, failure)),
-            (_, reported) => reported,
-        };
         // The error banner already reports a failed nested parse.
         let ranges = coverage.filter(|s| {
             s.decode == analyzer_core::DecodeState::Unsupported || s.coverage.has_unexpanded_data()
@@ -916,6 +930,46 @@ mod tests {
             child_error(&tree, wire_codec::ChildFailure::Omitted).as_deref(),
             Some(t!("bitstream_omitted_child_error").as_ref())
         );
+    }
+
+    #[test]
+    fn a_unit_failure_without_a_retained_diagnostic_still_has_a_banner() {
+        use analyzer_core::{FrameKind, InspectMessage, inspect_lineage_node};
+
+        let bytes = include_bytes!("../../../../decode/tests/audio.mp4").as_slice();
+        let session = analyzer_inputs::Inputs::from_bytes("audio.mp4", bytes.into(), None).unwrap();
+        let frame = session
+            .frames
+            .iter()
+            .find(|frame| {
+                frame.kind == FrameKind::Audio && frame.codec == analyzer_inputs::codecs::EAC3
+            })
+            .unwrap();
+        let unit = session.sub_unit(frame.sub_units[0]).unwrap();
+        let stack = session.resolve_lineage(EntityAnchor::Frame(frame.id));
+        let mut parent = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        let region = parent.region_for_unit(&session, unit.id).unwrap();
+        let inspect = crate::playback().unit_inspector(&session, unit.id).unwrap();
+        let mut detail = inspect(&session, unit, None, &mut || false).unwrap();
+        detail.error_message = Some(InspectMessage::Invalid("bad unit".into()));
+        for outer in [
+            None,
+            Some(InspectMessage::Unsupported {
+                summary: "unsupported tool".into(),
+                cause: yams_diagnostics::reason!("test.tool"),
+            }),
+        ] {
+            parent.error_message = outer;
+            let view = parent
+                .with_unit_page(&session, region, detail.clone())
+                .unwrap();
+            let summary = view.coverage_summary().unwrap();
+            assert!(summary.coverage.failed_child.is_none());
+            assert_eq!(
+                syntax_error(&view, Some(summary)).as_deref(),
+                Some("bad unit")
+            );
+        }
     }
 
     #[test]

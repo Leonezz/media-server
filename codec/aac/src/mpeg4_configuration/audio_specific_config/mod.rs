@@ -221,7 +221,7 @@ impl AudioSpecificConfig {
         match (&self.specific_config, self.audio_object_type) {
             (SpecificConfig::ELD(config), AudioObjectType::ERAACELD) => {
                 config.validate_layout(self.channel_configuration)?;
-                config.validate()?;
+                config.validate_extensions()?;
                 Ok(Some(config))
             }
             (SpecificConfig::ELD(_), _) | (_, AudioObjectType::ERAACELD) => {
