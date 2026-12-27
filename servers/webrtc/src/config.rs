@@ -4,7 +4,7 @@ use std::{
 };
 
 use ice_formats::{IceMode, IceServerConfig};
-use webrtc_proto::transport::detect_default_candidate_ips;
+use webrtc_transport::detect_default_candidate_ips;
 use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame, reason, with_context};
 
 #[with_context]
@@ -168,7 +168,7 @@ pub struct WebRtcServerConfig {
     pub require_dual_stack: bool,
     pub ice_servers: IceServers,
     pub ice_timeout_ms: u64,
-    pub ice_tls: client_utils::tls::ClientTlsConfig,
+    pub ice_tls: yams_net::tls::ClientTlsConfig,
 }
 
 impl WebRtcServerConfig {
@@ -194,7 +194,7 @@ impl Default for WebRtcServerConfig {
             require_dual_stack: false,
             ice_servers: IceServers::default(),
             ice_timeout_ms: 30_000,
-            ice_tls: client_utils::tls::ClientTlsConfig::default(),
+            ice_tls: yams_net::tls::ClientTlsConfig::default(),
         }
     }
 }

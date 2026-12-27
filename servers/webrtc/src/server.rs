@@ -30,9 +30,10 @@ use crate::{
     errors::WebRtcServerResult,
     ice::ResolvedIceServer,
     session::{IncomingPacket, SessionNotify},
-    transport::{
-        BoundUdpSockets, TransportId, bind_dual_stack_tcp, bind_dual_stack_udp, resolve_ice_servers,
-    },
+    transport::TransportId,
+};
+use webrtc_transport::{
+    BoundUdpSockets, bind_dual_stack_tcp, bind_dual_stack_udp, resolve_ice_servers,
 };
 
 mod opening;
@@ -275,7 +276,7 @@ impl WebRtcServer {
                             );
                         }
                         Err(err) => {
-                            if let Some(count) = read_failures_v4.record() {
+                            if let Some(count) = read_failures_v4.record_at(std::time::Instant::now()) {
                                 log_failure!(WARN, "webrtc.udp.receive", &err, err.diagnostic_or("webrtc.udp"),
                                     "UDP receive failed", ipv6 = false, count = count);
                             }
@@ -297,7 +298,7 @@ impl WebRtcServer {
                             );
                         }
                         Err(err) => {
-                            if let Some(count) = read_failures_v6.record() {
+                            if let Some(count) = read_failures_v6.record_at(std::time::Instant::now()) {
                                 log_failure!(WARN, "webrtc.udp.receive", &err, err.diagnostic_or("webrtc.udp"),
                                     "UDP receive failed", ipv6 = true, count = count);
                             }

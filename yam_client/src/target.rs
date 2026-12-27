@@ -346,7 +346,8 @@ pub fn parse_headers(raw_headers: &[String]) -> ClientResult<Vec<(String, String
 
 pub fn load_root_cert_store(ca_cert: Option<&Path>) -> ClientResult<Arc<RootCertStore>> {
     let Some(path) = ca_cert else {
-        return Ok(client_utils::tls::try_system_root_store()?);
+        return Ok(client_utils::tls::try_system_root_store()
+            .map_err(client_utils::errors::ClientUtilsError::Network)?);
     };
     let mut roots = (*client_utils::tls::system_root_store_or_empty()).clone();
     let iter = CertificateDer::pem_file_iter(path)

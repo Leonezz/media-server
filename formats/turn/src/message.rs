@@ -82,7 +82,7 @@ impl WireInspect for Message {
         let f = &Self::F;
         match first[0] {
             0..=3 => Ok(Self::Stun(c.scope(f.stun, |sc| {
-                stun_formats::message::Message::decode_wire(sc).map_err(TurnMessageError::from)
+                Ok::<_, TurnMessageError>(stun_formats::message::Message::decode_wire(sc)?)
             })?)),
             TURN_CHANNEL_DATA_FIRST_BYTE_MIN..=TURN_CHANNEL_DATA_FIRST_BYTE_MAX => Ok(
                 Self::ChannelData(c.scope(f.channel_data, ChannelData::decode_wire)?),
