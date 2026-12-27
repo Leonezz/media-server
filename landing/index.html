@@ -478,7 +478,7 @@
         <div class="section-intro">
           <p class="eyebrow">Protocols</p>
           <h3 data-en="Streaming protocols">协议支持</h3>
-          <p data-en="Each example points to the same local stream, live/demo. Your player must support the chosen codecs. RTMP and FLV use enhanced formats for video beyond H.264 or for Opus audio.">以下地址指向本机的同一路流 live/demo。播放器需支持源流编码。使用 H.264 以外的视频或 Opus 音频时，请选用支持增强封装的 RTMP 或 FLV 客户端。</p>
+          <p data-en="Each example points to the same local stream, live/demo. Your player must support the source codecs. Use enhanced RTMP or FLV for HEVC, VP8, VP9, AV1 or Opus.">以下地址指向本机的同一路流 live/demo。播放器需支持源流编码。用 RTMP 或 FLV 传输 HEVC、VP8、VP9、AV1 或 Opus 时，请选用支持增强封装的客户端。</p>
           <p data-en="Optional TLS listeners support RTMPS, RTSPS and HTTPS. HTTP/3 (H3) shares the HTTPS port over UDP. Relay pulls from origins or pushes to another server. VOD serves archived CMAF files with byte ranges.">可选的 TLS 监听支持 RTMPS、RTSPS 和 HTTPS。HTTP/3（H3）使用同端口的 UDP。Relay 可拉流回源或主动转推，VOD 支持按字节范围读取 CMAF 归档。</p>
           <p data-en="Analyzer captures WHEP and HTTP-TS, and reads MPEG-TS, MPEG-PS, MKV/WebM and Ogg files. Codec libraries include G.711, G.722 and ProRes.">Analyzer 支持抓取 WHEP 和 HTTP-TS，读取 MPEG-TS、MPEG-PS、MKV/WebM 和 Ogg 文件。编解码库覆盖 G.711、G.722 和 ProRes。</p>
           <p data-en="The WebRTC client exposes DataChannel messages. SFrame provides frame protection in the library. CMAF output supports CENC encryption.">WebRTC 客户端提供 DataChannel 消息接口。SFrame 库提供帧保护能力，CMAF 输出支持 CENC 加密。</p>
@@ -492,7 +492,7 @@
           </details>
           <details id="rtsp" name="protocol">
             <summary><strong>RTSP</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
-            <p data-en="Publish a camera feed or open the stream in VLC or FFplay.">接入摄像头推送的音视频，或在 VLC 和 FFplay 中播放。</p>
+            <p data-en="Publish a camera feed or pull it over TCP or UDP. Single-layer VVC uses H266/90000 and supports bounded RTP interleaving.">接入摄像头推流，或通过 TCP、UDP 拉流。单层 VVC 使用 H266/90000，支持在协商的缓冲范围内交织收发 RTP 载荷。</p>
             <div class="endpoint"><code>rtsp://127.0.0.1:8554/live/demo</code></div>
           </details>
           <details id="webrtc" name="protocol">
@@ -508,7 +508,7 @@
           </details>
           <details id="cmaf" name="protocol">
             <summary><strong>CMAF</strong><span data-en="Publish only">仅推流</span><i></i></summary>
-            <p data-en="Send fragmented MP4 with POST or PUT. Studio can upload an fMP4 file with an initialization segment.">使用 POST 或 PUT 推送分片 MP4。Studio 可上传带初始化段的 fMP4 文件。</p>
+            <p data-en="Use POST or PUT to send fragmented MP4. Studio can upload an fMP4 file with an initialization segment. Experimental AV2 ingest also requires a valid first video sample.">使用 POST 或 PUT 推送分片 MP4。Studio 可上传带初始化段的 fMP4 文件。实验性 AV2 接入还需要首个有效视频样本。</p>
             <div class="endpoint"><code>http://127.0.0.1:8000/cmaf/v1/live/demo</code></div>
           </details>
           <details id="fmp4" name="protocol">
@@ -528,7 +528,7 @@
           </details>
           <details id="contribution" name="protocol">
             <summary><strong>SRT / RIST</strong><span data-en="Publish &amp; play">推流 / 拉流</span><i></i></summary>
-            <p data-en="Carry MPEG-TS over SRT or RIST. Enable the listener first. Each RIST listener ingests or serves one stream. Analyzer can capture both protocols.">通过 SRT 或 RIST 传输 MPEG-TS。请先启用监听。每个 RIST 监听端选择接收或分发一路流。Analyzer 支持抓取这两种协议。</p>
+            <p data-en="Carry MPEG-TS over SRT or RIST, including single-layer VVC. Enable the listener first. Each RIST listener ingests or serves one stream. Analyzer can capture both protocols.">通过 SRT 或 RIST 传输 MPEG-TS，可承载单层 VVC。请先启用监听。每个 RIST 监听端选择接收或分发一路流。Analyzer 支持抓取这两种协议。</p>
           </details>
           <details id="cameras" name="protocol">
             <summary><strong>GB/T 28181 / ONVIF</strong><span data-en="Camera input">摄像机接入</span><i></i></summary>
@@ -677,13 +677,14 @@
           <summary><strong data-en="What can Analyzer open?">Analyzer 能打开什么？</strong><i></i></summary>
           <p data-en="Open MP4, MOV with ProRes, fMP4, CMAF, FLV, MPEG-TS, MPEG-PS, Matroska (MKV/WebM), Ogg, IVF and local HLS or DASH recordings. For a media-only fragment, open the matching initialization file with it.">本地可以打开 MP4、含 ProRes 的 MOV、fMP4、CMAF、FLV、MPEG-TS、MPEG-PS、Matroska（MKV/WebM）、Ogg、IVF，以及 HLS 和 DASH 点播录制。单独检查媒体分片时，请同时打开对应的初始化文件。</p>
           <p data-en="Analyzer also reads H.264 or HEVC Annex B, AV1 OBU, AAC ADTS, MP3, AC-3 and E-AC-3.">Analyzer 也能读取 H.264 或 HEVC 的 Annex B 码流、AV1 OBU、AAC ADTS、MP3、AC-3 和 E-AC-3。</p>
-          <p data-en="Inspect VVC pictures in Annex B and MPEG-TS, and AV2 temporal units in OBU, IVF and experimental MP4 files. Native playback is unavailable for both codecs.">可检查 Annex B 和 MPEG-TS 中的 VVC 画面，以及 OBU、IVF 和实验性 MP4 文件中的 AV2 时间单元。两种编码均未接入原生播放。</p>
+          <p data-en="Native Rust decoders provide previews, pixel values and histograms for supported VVC and AV2 streams. Open VVC in Annex B, MPEG-TS or RTSP captures, and AV2 in OBU, IVF or experimental MP4/fMP4 files. VVC in MP4 and Matroska has track and sample information only.">原生 Rust 解码器可预览符合条件的 VVC 和 AV2 画面，并提供像素值和直方图。VVC 输入包括 Annex B、MPEG-TS 和 RTSP 抓取。AV2 输入包括 OBU、IVF 和实验性 MP4/fMP4 文件。MP4 和 Matroska 中的 VVC 仅提供轨道与样本信息。</p>
           <p data-en="For network diagnostics, open PCAP or PCAPNG captures, RTSP messages or SDP files.">排查网络问题时，可以打开 PCAP 或 PCAPNG 抓包文件、RTSP 报文和 SDP 文件。</p>
           <p data-en="Live capture supports RTMP, RTSP, WHEP, HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS, DASH, MoQ, SRT and RIST.">直播抓取支持 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HTTP-TS、HLS、DASH、MoQ、SRT 和 RIST。</p>
         </details>
         <details>
           <summary><strong data-en="Does the media server transcode?">跨协议分发会转码吗？</strong><i></i></summary>
           <p data-en="YAMS Server repackages encoded frames without transcoding. The output container, protocol and player must support the source codecs.">YAMS Server 重新封装已编码的音视频帧，不做转码。能否播放取决于目标协议、封装格式和播放器是否支持源编码。</p>
+          <p data-en="For single-layer VVC, use RTSP or MPEG-TS over SRT or RIST. For AV2, the experimental MP4 binding supports CMAF ingest and HTTP-fMP4, HLS or DASH delivery. HLS and DASH require a matching AV2 codec declaration. AV2 over RTP is unavailable.">单层 VVC 可走 RTSP，也可通过 SRT 或 RIST 传输 MPEG-TS。AV2 可通过实验性 MP4 封装接入 CMAF 推流，再通过 HTTP-fMP4、HLS 或 DASH 分发。HLS 和 DASH 要求清单中的 AV2 编码声明与视频轨匹配。暂不支持通过 RTP 传输 AV2。</p>
         </details>
         <details>
           <summary><strong data-en="How can a local agent track live streams?">本机 Agent 怎样跟踪开播和下线？</strong><i></i></summary>

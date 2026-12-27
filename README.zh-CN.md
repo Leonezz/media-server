@@ -191,7 +191,18 @@ MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC �
 
 **Server 重新封装已编码的媒体帧，不做转码。** HLS 和 DASH 复用同一组 CMAF 分片。能否播放取决于目标协议、容器和播放器是否都支持源编码。以列车样片为例，HTTP-fMP4 可以保留 H.264 和 AAC 两轨。WHEP 音频使用 Opus，因此播放同一来源时只有视频。
 
-项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3 和 AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。单层 VVC 支持 RTSP 推拉、本地 MPEG-TS 读写，以及通过 SRT 和 RIST（Simple、Main）推拉 MPEG-TS。Analyzer 可索引 VVC 画面和 AV2 时间单元，包括 IVF 与实验性 MP4 中的 AV2。MP4 和 Matroska 中的 VVC 仅提供轨道与样本信息。两种编码均未接入原生播放，AV2 暂不支持直播推拉。[查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵)
+项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3 和 AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。
+
+| 视频 | 接入与分发 | Analyzer 输入与限制 |
+| --- | --- | --- |
+| H.266 / VVC | 单层 VVC 可通过 RTSP 推拉，支持 RTP 交织收发。也可用 SRT 或 RIST（Simple 和 Main）传输 MPEG-TS。录制选 `.ts`。 | 可预览 Annex B、MPEG-TS 和 RTSP 抓取中受支持的画面。测试样本覆盖 8 位和 10 位 4:2:0、10 位单色。MP4 和 Matroska 仅提供轨道与样本信息。 |
+| AV2（[实验性 MP4 封装](docs/reference.md#av2-isobmff)） | 用 CMAF 推流，通过 HTTP-fMP4、HLS 或 DASH 拉流。HLS 和 DASH 所选清单条目的编码声明必须与视频轨匹配。 | 可打开带长度前缀的 OBU 流、`AV02` IVF 以及使用 `av02` 或 `au02` 的 MP4/fMP4。可在 X0/M0 重建 8 位或 10 位单色、4:2:0 画面，支持部分时间分层码流。按显示事件查看时会应用胶片颗粒。 |
+
+项目尚未取得 ISO/IEC 14496-15:2024 正文，暂不支持将 VVC 封装到 MP4 或从 MP4 解码 VVC。YAMS 尚未采用 AV2 的 RTP 载荷标准。
+
+桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 均可用原生 Rust 解码器重建这两种视频。命令行用 `--picture` 选编码画面，用 `--display` 选某次显示。对本地 VVC Annex B 文件，可在 `yams-probe` 命令或 `yams-analyzer` 启动时加上 `--vvc-operating-point OLS:HTID`，指定独立输出层集和最高时间层。两种编码都能查看像素值和直方图，暂不提供编码块和运动追踪。
+
+[查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵) · [Analyzer 输入与示例](docs/reference.md#vvc-av2)
 
 ## 模块如何协作
 

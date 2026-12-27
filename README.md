@@ -191,7 +191,18 @@ In the [server’s Studio console](#yams-studio), you can inspect RTMP and RTSP 
 
 **Server repackages encoded frames without transcoding.** HLS and DASH share a CMAF segment window. A route works when the source codecs fit the destination protocol, container and player. For example, HTTP-fMP4 can carry both tracks of the H.264/AAC train clip. WHEP negotiates Opus audio, so the same source plays with video only over WHEP.
 
-The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 and AC-3 audio on selected paths. Analyzer also opens [local recordings and elementary streams](docs/reference.md#analyzer), including MP4, FLV, IVF, MP3, AC-3 and local HLS/DASH recordings. Single-layer VVC works over RTSP, in local MPEG-TS files and over SRT or RIST (Simple and Main profiles) carrying MPEG-TS. Analyzer indexes VVC pictures and AV2 temporal units, including AV2 in IVF and experimental MP4 files. VVC in MP4 and Matroska has track and sample information only. Neither codec has native playback. AV2 live delivery is unavailable. [Explore endpoints](https://yams.zhuwenq.cc/en/#protocols) · [Codec and protocol matrix (中文)](docs/reference.md#跨协议实时互转支持矩阵)
+The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 and AC-3 audio on selected paths. Analyzer also opens [local recordings and elementary streams](docs/reference.md#analyzer), including MP4, FLV, IVF, MP3, AC-3 and local HLS/DASH recordings.
+
+| Video | Ingest and delivery | Analyzer inputs and limits |
+| --- | --- | --- |
+| H.266 / VVC | Publish or pull single-layer VVC over RTSP (RTP with optional interleaving) or in MPEG-TS over SRT or RIST (Simple and Main). Record to `.ts`. | Preview supported pictures from Annex B, MPEG-TS and RTSP captures. Test fixtures cover 8- and 10-bit 4:2:0 and 10-bit monochrome. MP4 and Matroska expose only track and sample information. |
+| AV2 ([experimental MP4 binding](docs/reference.md#av2-isobmff)) | Publish via CMAF and pull via HTTP-fMP4, HLS or DASH. HLS and DASH require a matching codec declaration in the selected manifest entry. | Open length-prefixed OBU streams, `AV02` IVF or MP4/fMP4 with `av02` or `au02`. Reconstruct 8- or 10-bit monochrome and 4:2:0 pictures in X0/M0, including supported temporal layers. Display selection applies film grain. |
+
+YAMS cannot mux or decode VVC in MP4 because the project has not obtained ISO/IEC 14496-15:2024. YAMS has not adopted an RTP payload standard for AV2.
+
+Desktop Analyzer and `yams-probe` with `deep-analysis` use native Rust decoders for both codecs. Use `--picture` for a coded picture or `--display` for a particular presentation. For local VVC Annex B files, pass `--vvc-operating-point OLS:HTID` to `yams-probe` or launch `yams-analyzer` with it to select an independent output layer set and its highest temporal ID. Both codecs support pixel values and histograms. Block and motion traces are unavailable.
+
+[Explore endpoints](https://yams.zhuwenq.cc/en/#protocols) · [Codec and protocol matrix (中文)](docs/reference.md#跨协议实时互转支持矩阵) · [Analyzer inputs and examples (中文)](docs/reference.md#vvc-av2)
 
 ## How it fits together
 

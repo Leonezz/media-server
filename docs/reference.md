@@ -91,7 +91,7 @@
 | **HTTP-FLV / Enhanced FLV 直播拉流** | `flv-formats`<br>`flv-adapter`<br>`http-server`<br>`GET /live_stream/v1/{app}/{stream}.flv` | • 基于 HTTP 分块流式传输（Chunked Transfer）下发 FLV Header、音视频 Sequence Header（`avcC` / `hvcC` / `vpcC` / `av1C` / `AudioSpecificConfig` / `OpusHead`）、缓存 GOP 关键帧序列与实时 Legacy / Enhanced FLV Tag<br>• `flv` 指定标准、增强或带 ModEx 时间戳的增强封装 | • **Adobe Flash Video File Format Specification v10.1**<br>• **Veovera Enhanced RTMP / FLV v1 / v2**<br>• **IETF RFC 9110** (*HTTP Semantics*)<br>• **IETF RFC 9112** (*HTTP/1.1 Chunked Transfer Coding*) |
 | **CMAF 推流与 HTTP-fMP4 拉流** | `mp4-formats`、`mp4-adapter`、`http-server` | 输入带初始化段的分片 MP4。按流配置和可解码边界提供连续 HTTP-fMP4 输出，支持在 Studio 中上传、播放和检查会话 | ISO BMFF、CMAF、MSE |
 | **HLS / LL-HLS 与 MPEG-DASH** | `hls-formats`、`dash-formats`、`http-server` | 复用 CMAF 分片窗口，按协议生成播放列表、MPD、初始化段和媒体分片。分别观测清单和媒体请求 | HLS、MPEG-DASH、CMAF |
-| **RTSP 1.0 / 2.0 推流与拉流** | `rtsp-formats`<br>`rtsp-server`<br>`TCP :8554` | • 推流：`OPTIONS` → `ANNOUNCE`（SDP 解析）→ `SETUP` → `RECORD` → `TEARDOWN`<br>• 拉流：`OPTIONS` → `DESCRIBE`（SDP 生成）→ `SETUP` → `PLAY` → `TEARDOWN`<br>• 全编码 SDP `a=rtpmap` / `a=fmtp` 协商与 RTP 收发：覆盖 `H264`、`H265`、`H266`（单层 VVC）、`VP8`、`VP9`、`AV1`、`mpeg4-generic`（`AAC-hbr`）与 `opus`<br>• 同时支持 **TCP Interleaved（`$` 通道交织）** 与 **UDP 单播** 双模式承载 RTP/RTCP，支持 `Range`（`NPT` / `SMPTE` / `UTC`）与 `RTP-Info` 头解析 | • **IETF RFC 2326** (*Real Time Streaming Protocol — RTSP 1.0*)<br>• **IETF RFC 7826** (*Real-Time Streaming Protocol Version 2.0*)<br>• **IETF RFC 3986** (*URI Generic Syntax*) |
+| **RTSP 1.0 / 2.0 推流与拉流** | `rtsp-formats`<br>`rtsp-server`<br>`TCP :8554` | • 推流：`OPTIONS` → `ANNOUNCE`（SDP 解析）→ `SETUP` → `RECORD` → `TEARDOWN`<br>• 拉流：`OPTIONS` → `DESCRIBE`（SDP 生成）→ `SETUP` → `PLAY` → `TEARDOWN`<br>• SDP `a=rtpmap` / `a=fmtp` 协商与 RTP 收发：覆盖 `H264`、`H265`、`H266`（单层 VVC）、`VP8`、`VP9`、`AV1`、`mpeg4-generic`（`AAC-hbr`）与 `opus`<br>• 同时支持 **TCP Interleaved（`$` 通道交织）** 与 **UDP 单播** 双模式承载 RTP/RTCP，支持 `Range`（`NPT` / `SMPTE` / `UTC`）与 `RTP-Info` 头解析 | • **IETF RFC 2326** (*Real Time Streaming Protocol — RTSP 1.0*)<br>• **IETF RFC 7826** (*Real-Time Streaming Protocol Version 2.0*)<br>• **IETF RFC 3986** (*URI Generic Syntax*) |
 | **WebRTC HTTP 信令接入（WHIP）与拉流（WHEP）** | `http-server`<br>`webrtc-server`<br>`TCP :8000`（信令）<br>`UDP/TCP :8080`（媒体） | • 标准 HTTP `POST` SDP Offer/Answer 协商，返回 `201 Created`、会话资源 `Location`、`ETag` 与 `Link: <turn/stun>; rel="ice-server"` 头<br>• 支持 `H264`、`H265`、`VP8`、`VP9`、`AV1` 全视频编码与 `opus` 音频动态 Payload Type、`fmtp` 参数匹配及带内序列参数集实时提取<br>• 通过路径定位流（`/webrtc/v1/whip/{app}/{stream}`、`/webrtc/v1/whep/{app}/{stream}`）<br>• 支持 `PATCH`（`application/trickle-ice-sdpfrag`）增量候选注入、零中断 **ICE Restart** 及 `DELETE` 会话销毁 | • **IETF RFC 9725** (*WebRTC-HTTP Ingestion Protocol — WHIP*)<br>• **IETF `draft-ietf-wish-whep`** (*WebRTC HTTP Egress Protocol — WHEP*)<br>• **IETF RFC 8829** (*JSEP: JavaScript Session Establishment Protocol*)<br>• **IETF RFC 8840** (*Trickle ICE SDP Fragmentation*) |
 | **IETF Media over QUIC（MoQ）推拉流** | `moq-formats`<br>`moq-proto`<br>`moq-adapter`<br>`moq-server`<br>`UDP :4443` | • 同一 UDP 端口接入原生 QUIC（仅 ALPN `moqt-23`）和 WebTransport（ALPN `h3`，默认路径 `/moq`，应用协议 `moqt-23`）。WebTransport 要求协商 DATAGRAM 和扩展 CONNECT。草案 17 要求可靠流重置，服务端也识别浏览器明确声明的草案 02 和 07<br>• 双端各用一条单向控制流发送 `SETUP`。每个请求使用独立双向流，更新与响应复用原请求流。支持订阅、逐轨和命名空间发布、按前缀发现命名空间和轨道、轨道状态查询<br>• 媒体采用 MSF-02 Catalog 和 LOC-05 对象。实时交付使用子组流或数据报，Fill 和独立 FETCH 使用带请求 ID 的 FETCH 流<br>• `/rest/v1/server-info` 提供当前证书指纹，供可信本地连接固定证书 | [MOQT-23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html)<br>[MSF-02](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html)<br>[LOC-05](https://www.ietf.org/archive/id/draft-ietf-moq-loc-05.html)<br>[WebTransport-17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html) |
 
@@ -118,7 +118,7 @@
 | :--- | :--- | :--- | :--- |
 | **RTP / RTCP 核心会话与传输统计** | `rtp-formats`<br>`rtp-session` | • RTP 固定头、CSRC、扩展头、Padding 编解码，16-bit 序列号回绕（ROC）与扩展序列号解算<br>• RTCP 复合包解析与生成：`SR`（Sender Report，含 NTP↔RTP 时间戳映射）、`RR`（Receiver Report）、`SDES`（`CNAME`）、`BYE`、`APP`<br>• 精确实现区间丢包率计算、到达间隔抖动（Interarrival Jitter）平滑估算及 RTCP 发送定时器重评估（Timer Reconsideration）<br>• 支持单端口 RTP/RTCP 复用（`a=rtcp-mux`）与 `SSRC` / `ssrc-group`（`FID` / `SIM`）源属性协商 | • **IETF RFC 3550** (*RTP: A Transport Protocol for Real-Time Applications*, §6.3, Appendix A.1 / A.3 / A.8)<br>• **IETF RFC 5761** (*Multiplexing RTP Data and Control Packets on a Single Port*)<br>• **IETF RFC 5576** (*Source-Specific Media Attributes in SDP*) |
 | **RTP 头部扩展体系** | `rtp-formats`<br>`webrtc-formats` | • 同时支持 One-Byte（`0xBEDE`）与 Two-Byte（`0x1000`）RTP 头部扩展读写与动态 `a=extmap` URI 映射<br>• 已内置 `sdes:mid`、`sdes:rtp-stream-id`（RID）、`sdes:repaired-rtp-stream-id`（RTX 修复流关联）、`transport-wide-cc` 包级传输序号及 `abs-send-time`（6.18 固定点绝对发送时间） | • **IETF RFC 8285** (*A General Mechanism for RTP Header Extensions*)<br>• **IETF RFC 8843** (*BUNDLE — `sdes:mid`*)<br>• **IETF RFC 8852** (*RTP Stream Identifier Source Description — `rtp-stream-id`*)<br>• **IETF `draft-holmer-rmcat-transport-wide-cc-extensions-01`** |
-| **RTP 视音频净荷封装与解封装** | `rtp-formats`<br>`rtp-adapter` | • **H.264**：完整支持 Single NALU、聚合包（`STAP-A`、`STAP-B`、`MTAP16`、`MTAP24`）与分片单元（`FU-A`、`FU-B`），支持 `profile-level-id`、`packetization-mode` 与 `sprop-parameter-sets` 解析生成<br>• **H.265 / HEVC**：完整支持 Single NALU（`0..=47`）、聚合包（`AP`, Type `48`）、分片单元（`FU`, Type `49`）与 `PACI`（Type `50`），支持 `profile-space` / `profile-id` / `tier-flag` / `level-id` / `sprop-vps` / `sprop-sps` / `sprop-pps` SDP `fmtp` 编解码<br>• **H.266 / VVC** 支持 `H266/90000`、单 NAL、聚合包与分片，按动态 PT 关联参数集和 profile、tier、level。仅交付单层、无解码顺序重排的码流<br>• **VP8**：完整支持 1–6 字节扩展载荷描述符（`X` / `N` / `S` / `PID`、7/15-bit `PictureID`、`TL0PICIDX`、`TID`/`Y`/`KEYIDX`）、分片重组与丢包帧边界保护，支持 `max-fr` / `max-fs` `fmtp` 参数<br>• **VP9**：完整支持 Non-Flexible（`F=0`）与 Flexible（`F=1`，`1..=3` 项 `P_DIFF`）双模式描述符、时空层头（`TID`/`U`/`SID`/`D`）与 Scalability Structure（`SS`）编解码，支持 `profile-id` / `max-fr` / `max-fs` `fmtp` 参数<br>• **AV1**：完整支持 1 字节 `Aggregation Header`（`Z | Y | W | N`）、显式计数（`W=1..=3`）与 `leb128()` 动态长度（`W=0`）多 OBU 聚合及跨 RTP 包 OBU 分片重组，支持 `profile` / `level-idx` / `tier` `fmtp` 参数<br>• **AAC**：支持 `mpeg4-generic`（`AAC-hbr` 高码率模式）AU-headers-length / AU-header 多帧聚合与分片解封装<br>• **Opus**：支持 Opus RTP 载荷打包检视及全量 RFC 7587 `fmtp` 强类型双向协商（`maxplaybackrate`、`sprop-maxcapturerate`、`maxaveragebitrate`、`ptime`/`minptime`/`maxptime`、`stereo`/`sprop-stereo`、`cbr`、`useinbandfec`、`usedtx`） | • **IETF RFC 6184** (*RTP Payload Format for H.264 Video*)<br>• **IETF RFC 7798** (*RTP Payload Format for High Efficiency Video Coding — HEVC*)<br>• **IETF RFC 9328** (*RTP Payload Format for VVC*)<br>• **IETF RFC 7741** (*RTP Payload Format for VP8 Video*)<br>• **IETF RFC 9628** (*RTP Payload Format for VP9 Video*)<br>• **AOMedia RTP Payload Format for AV1 v1.0**<br>• **IETF RFC 3640** (*RTP Payload Format for Transport of MPEG-4 Elementary Streams*)<br>• **IETF RFC 7587** (*RTP Payload Format for the Opus Speech and Audio Codec*) |
+| **RTP 视音频净荷封装与解封装** | `rtp-formats`<br>`rtp-adapter` | • **H.264**：完整支持 Single NALU、聚合包（`STAP-A`、`STAP-B`、`MTAP16`、`MTAP24`）与分片单元（`FU-A`、`FU-B`），支持 `profile-level-id`、`packetization-mode` 与 `sprop-parameter-sets` 解析生成<br>• **H.265 / HEVC**：完整支持 Single NALU（`0..=47`）、聚合包（`AP`, Type `48`）、分片单元（`FU`, Type `49`）与 `PACI`（Type `50`），支持 `profile-space` / `profile-id` / `tier-flag` / `level-id` / `sprop-vps` / `sprop-sps` / `sprop-pps` SDP `fmtp` 编解码<br>• **H.266 / VVC** 支持 `H266/90000`、单 NAL、聚合包与分片，按动态 PT 关联参数集和 profile、tier、level。单层接收按协商的解码顺序号（DON）重排，发送支持顺序发送或将首个切片提前一个 NAL<br>• **VP8**：完整支持 1–6 字节扩展载荷描述符（`X` / `N` / `S` / `PID`、7/15-bit `PictureID`、`TL0PICIDX`、`TID`/`Y`/`KEYIDX`）、分片重组与丢包帧边界保护，支持 `max-fr` / `max-fs` `fmtp` 参数<br>• **VP9**：完整支持 Non-Flexible（`F=0`）与 Flexible（`F=1`，`1..=3` 项 `P_DIFF`）双模式描述符、时空层头（`TID`/`U`/`SID`/`D`）与 Scalability Structure（`SS`）编解码，支持 `profile-id` / `max-fr` / `max-fs` `fmtp` 参数<br>• **AV1**：完整支持 1 字节 `Aggregation Header`（`Z \| Y \| W \| N`）、显式计数（`W=1..=3`）与 `leb128()` 动态长度（`W=0`）多 OBU 聚合及跨 RTP 包 OBU 分片重组，支持 `profile` / `level-idx` / `tier` `fmtp` 参数<br>• **AAC**：支持 `mpeg4-generic`（`AAC-hbr` 高码率模式）AU-headers-length / AU-header 多帧聚合与分片解封装<br>• **Opus**：支持 Opus RTP 载荷打包检视及全量 RFC 7587 `fmtp` 强类型双向协商（`maxplaybackrate`、`sprop-maxcapturerate`、`maxaveragebitrate`、`ptime`/`minptime`/`maxptime`、`stereo`/`sprop-stereo`、`cbr`、`useinbandfec`、`usedtx`） | • **IETF RFC 6184** (*RTP Payload Format for H.264 Video*)<br>• **IETF RFC 7798** (*RTP Payload Format for High Efficiency Video Coding — HEVC*)<br>• **IETF RFC 9328** (*RTP Payload Format for VVC*)<br>• **IETF RFC 7741** (*RTP Payload Format for VP8 Video*)<br>• **IETF RFC 9628** (*RTP Payload Format for VP9 Video*)<br>• **AOMedia RTP Payload Format for AV1 v1.0**<br>• **IETF RFC 3640** (*RTP Payload Format for Transport of MPEG-4 Elementary Streams*)<br>• **IETF RFC 7587** (*RTP Payload Format for the Opus Speech and Audio Codec*) |
 | **丢包检测、乱序重排与重传恢复（NACK / RTX / PLI / FIR）** | `rtp-formats`<br>`webrtc-server` | • **上行入站（WHIP）**：基于 `RtpTrivialSequencer` 乱序重排缓冲与 `LossDetector` 间隙追踪生成周期性 RTCP Generic `NACK` 位图；支持 `video/rtx` 关联流（`a=fmtp:... apt=<pt>` + `a=ssrc-group:FID` 或 `repaired-rtp-stream-id`）OSN 原包恢复；遇关键帧丢失或首帧缺失主动发送 `PLI` / `FIR`<br>• **下行出站（WHEP）**：维护每轨道 RTP 历史发送环形缓存，收到客户端 `NACK` 后优先通过协商的 `RTX` SSRC/PT 重传，未协商 RTX 时自动回退原流重传 | • **IETF RFC 4585** (*Extended RTP Profile for RTCP-Based Feedback — RTP/AVPF: Generic NACK & PLI*)<br>• **IETF RFC 4588** (*RTP Retransmission Payload Format — RTX*)<br>• **IETF RFC 5104** (*Codec Control Messages in RTP/AVPF — FIR*) |
 | **带宽评估反馈（TWCC / REMB）与 MoQ 慢消费者防堆积控制** | `rtp-formats`<br>`webrtc-server`<br>`moq-server` | • **WebRTC 上行**：记录每个入站 RTP 包的传输层序号与微秒级到达时刻，周期构造 **TWCC**（Run Length Chunk / 1-bit & 2-bit Status Vector Chunk + Recv Delta）及 **REMB** 反馈包驱动推流端拥塞控制器<br>• **WebRTC 下行**：解析拉流端发回的 TWCC / REMB 反馈实时提取对端带宽估计并暴露至监控面板<br>• **MoQ 下行** 优先发送控制消息和目录，音频优先于视频。按发送方向的 Track Alias 分别限制待完成的视频组数，超过 `max_pending_video_groups` 时重置该别名下的陈旧组。正常结束时等待在途子组、FETCH 和终止消息排空 | • **IETF `draft-holmer-rmcat-transport-wide-cc-extensions-01`** (*Transport-Wide Congestion Control*)<br>• **IETF `draft-alvestrand-rmcat-remb-03`** (*RTCP Message for Receiver Estimated Maximum Bitrate*)<br>• **IETF RFC 9000** (*QUIC Stream Prioritization & `RESET_STREAM`*, §2.3, §4.5, §19.4) |
 | **WebRTC 多层联播（Simulcast）与媒体轨道语义（MSID）** | `webrtc-formats`<br>`webrtc-server`<br>`stream-center`<br>`http-server` | • 支持 WHIP 推流端 `a=rid` + `a=simulcast:recv ...` 多空间层协商，基于 RTP `sdes:rtp-stream-id`（及 `repaired-rtp-stream-id`）独立维护每层解包器、GOP 缓存与 PLI 目标路由<br>• WHEP 拉流端可通过 HTTP API（`PATCH/DELETE /webrtc/v1/resource/{session_id}/layer`）动态选择目标层：中枢自动向目标层请求关键帧、在新层 IDR 到达前平滑保持当前层输出，并在切换瞬间重写 RTP Sequence Number、Timestamp 与 Marker 位保持解码器连续无花屏<br>• 支持会话级 `a=msid-semantic` 与媒体级 `a=msid` 协商、入站提取与跨中枢至 WHEP Answer 透传 | • **IETF RFC 8851** (*RTP Payload Format Restrictions — `a=rid`*)<br>• **IETF RFC 8853** (*Using Simulcast in SDP and RTP Sessions — `a=simulcast`*)<br>• **IETF RFC 8852** (*RTP Stream Identifier Source Description*)<br>• **IETF RFC 8830** (*WebRTC MediaStream Identification in SDP — `msid`*) |
@@ -143,11 +143,11 @@
 | :--- | :--- | :--- | :--- |
 | **H.264 / AVC 视频语法与位流引擎** | `codec-h264`<br>`codec-common`<br>`wire-codec` | • Annex-B（`0x000001` / `0x00000001`）起始码零拷贝切分、流式零分配 RBSP 防竞争字节（`0x000003`）位级读取（`RbspBitReader`）与加壳（`MsbBitWriter::into_ebsp_bytes`）、通用变长编码（`ue(v)` / `se(v)` / `te(v)` / `uvlc()` / `ns(n)` / `su(n)`）<br>• 完整解析与生成 `SPS`（含分辨率宏块换算、帧率提取、色度格式）、`PPS`、`SPS Extension`、`Scaling Lists`、`VUI`（Video Usability Information）及 `HRD`（Hypothetical Reference Decoder）参数<br>• 完整实现 `AVCDecoderConfigurationRecord`（`avcC` 长度前缀格式）与 Annex-B 双向无损互转 | • **ITU-T Rec. H.264** / **ISO/IEC 14496-10** (*Advanced Video Coding*)<br>• **ISO/IEC 14496-15** (*Carriage of NAL Unit Structured Video in ISOBMFF*) |
 | **H.265 / HEVC 视频语法与配置记录** | `codec-hevc`<br>`codec-common` | • 2 字节 NAL Unit Header（6-bit `HevcNaluType`、`HevcLayerId`、非零 3-bit `HevcTemporalIdPlus1`）与零拷贝 `HevcNalUnit` RBSP 解转义<br>• 完整解析与生成 `profile_tier_level()`、`HevcVps`、`HevcSps`（含 `conformance_window` 裁剪宽高换算与 `HevcBitDepth` 校验）及 `HevcPps`<br>• 完整实现 `HEVCDecoderConfigurationRecord`（`hvcC`）及 ISO/IEC 14496-15 Annex E.3 `hvc1.*` / `hev1.*` RFC 6381 参数串双向解析 | • **ITU-T Rec. H.265** / **ISO/IEC 23008-2** (*High Efficiency Video Coding*)<br>• **ISO/IEC 14496-15 §8.3.3.1.2 & Annex E.3**<br>• **IETF RFC 6381** |
-| **H.266 / VVC** | `codec-vvc`<br>`codec-h26x` | Annex B 与 NAL 头、单层参数集、HRD 时序、图像头和切片头。按生效配置组装访问单元，保留防竞争字节和原始切片范围。未实现 CABAC 和像素重建 | [ITU-T H.266（01/2026）](https://www.itu.int/rec/T-REC-H.266-202601-I/en) §7、Annex B |
+| **H.266 / VVC** | `codec-vvc`<br>`codec-h26x` | 解析 Annex B、VPS / SPS / PPS / APS、图像头、切片头、SEI 与 HRD 时序。按生效配置组装访问单元，保留防竞争字节与切片范围。支持独立单层的输出层集提取、参考列表、显示顺序和[受限的原生画面重建](#vvc-av2) | [ITU-T H.266（01/2026）](https://www.itu.int/rec/T-REC-H.266-202601-I/en) §7、§8、Annex B、C |
 | **VP8 视频帧头、算术熵解码与 `vpcC`** | `codec-vp8`<br>`codec-common` | • RFC 6386 §7.3 布尔算术熵解码器（`Vp8BoolDecoder`）、§9.1–§9.2 3 字节未压缩帧标签、关键帧起始码（`0x9D 0x01 0x2A`）、14-bit 尺寸与上采样比例、`color_space` / `clamping_type` O(1) 零分配检视与零拷贝 `Vp8Frame` 分区切片<br>• 完整实现 WebM / ISO-BMFF `VPCodecConfigurationRecord`（8 字节裸 `vpcC` 与 12 字节 `VpcCFullBox` 自适应解析生成） | • **IETF RFC 6386** (*VP8 Data Format and Decoding Guide*)<br>• **WebM VP Codec ISO Media File Format Binding (`vpcC` v1)** |
 | **VP9 未压缩头、Superframe 与 `vp09.*`** | `codec-vp9`<br>`codec-common` | • VP9 Bitstream Spec §6.2 未压缩帧头解析与生成（Profile 0–3、8/10/12-bit、`ShowExistingFrame` / `KeyFrame` / `IntraOnly` / `InterFrame`、色彩空间至 CICP 三元组映射、编码尺寸与渲染尺寸）<br>• Annex B Superframe 索引零拷贝拆包（`split_superframe`）与打包（`pack_superframe`），以及 `vp09.PP.LL.DD...` WebCodecs 参数串双向解析 | • **WebM VP9 Bitstream & Decoding Process Specification (v0.6)**<br>• **WebM VP Codec ISO Media File Format Binding**<br>• **IETF RFC 6381** |
 | **AV1 OBU 流、序列头与 `av1C`** | `codec-av1`<br>`codec-common` | • AV1 §5.3 Open Bitstream Unit（`Av1ObuHeader`、可选扩展头 `temporal_id`/`spatial_id`、`leb128()` 长度定界）零拷贝流式切分与重封装<br>• AV1 §5.5 `sequence_header_obu()` 与 `color_config()` 跨字段规范校验解析与生成，Temporal Unit 关键帧快速检视<br>• 完整实现 AV1-ISOBMFF v1.2.0 `AV1CodecConfigurationRecord`（`av1C`）及 `av01.<profile>.<level><tier>.<bitDepth>...` RFC 6381 参数串双向解析 | • **AOMedia AV1 Bitstream & Decoding Process Specification v1.0.0**<br>• **AOMedia AV1 Codec ISO Media File Format Binding v1.2.0**<br>• **IETF RFC 6381** |
-| **AV2 码流检查** | `codec-av2` | 保留 OBU 原始长度和载荷，解析层标识、序列头、跨帧头、元数据外层和帧头的受支持分支。按时间单元关联有效参数、编码帧和输出指令，保守判断独立起播条件 | [AOMedia AV2 v1.0.0](https://av2.aomedia.org/v1.0.0/index.html) §5、§7、Annex B |
+| **AV2** | `codec-av2` | 解析 OBU、序列头、多帧头、内容解释、帧头与分块组。按时间单元关联参考槽、编码画面、隐式输出和已有画面的再次显示（SEF）。支持[受限的原生画面重建](#vvc-av2)和[实验性 MP4 封装](#av2-isobmff) | [AOMedia AV2 v1.0.0](https://av2.aomedia.org/v1.0.0/index.html) §5、§7、Annex B |
 | **AAC（MPEG-4 Audio）全规格配置解析** | `codec-aac`<br>`codec-common` | • 完整解析与序列化 `AudioSpecificConfig`，覆盖全部标准 Audio Object Types（AAC Main / LC / SSR / LTP、SBR / HE-AAC、PS / HE-AAC v2、ER-AAC-ELD 等）<br>• 子配置完备支持：`GASpecificConfig`、`ProgramConfigElement`、`ELDSpecificConfig`、`SSCSpecificConfig`、`TTSSpecificConfig`、`CELPSpecificConfig`、`HVXCSpecificConfig`、`DSTSpecificConfig`、`ALSSpecificConfig`、`SLSSpecificConfig`、`StructuredAudioSpecificConfig`、`ErrorProtectionSpecificConfig` | • **ISO/IEC 14496-3** (*Information technology — Coding of audio-visual objects — Part 3: Audio*) |
 | **Opus 规范级包帧、多声道头与容器封装** | `codec-opus`<br>`codec-common` | • RFC 6716 §3.1 32 项闭合 `OpusTocConfig`、§3.2 `Code 0..=3`（CBR/VBR、双字节帧长编码、多字节 Padding、120ms 时长上限校验）零拷贝 `OpusPacket` 与 O(1) `OpusPacketSummary`、§4.2.3 SILK LBRR 带内 FEC 与 DTX 检测<br>• RFC 7845 `OpusHead`（Q7.8 定点增益、Family 0 单/双声道、Family 1 `1..=8` 声道 Vorbis 环绕声布局、RFC 8486 Family 2/3 ACN/SN3D 与 S16LE Q15 投影矩阵 Ambisonics、Family 255 离散声道）与 `OpusTags`（含 `R128_TRACK_GAIN` / `R128_ALBUM_GAIN`）<br>• 完整实现 ISO-BMFF `OpusSpecificBox`（`dOps` 大端封装）与 `OpusHead` 无损互转 | • **IETF RFC 6716** (*Definition of the Opus Audio Codec*)<br>• **IETF RFC 7845** (*Ogg Encapsulation for the Opus Audio Codec*)<br>• **IETF RFC 8486** (*Ambisonics in an Ogg Opus Container*)<br>• **Xiph.Org Opus in ISO Base Media File Format (`dOps`)** |
 | **CICP 色彩空间、容器格式与会话描述** | `wire-codec`<br>`amf-formats`<br>`flv-formats`<br>`sdp-formats`<br>`moq-formats`<br>`iana-formats` | • **CICP 色彩码点**：强类型实现 ITU-T H.273 `CicpColorPrimaries`、`CicpTransferCharacteristics` 与 `CicpMatrixCoefficients`（严格拒绝规范保留禁用码点）<br>• **AMF0 / AMF3**：完整支持 Number、Boolean、String、Object、ECMA Array、Strict Array、Date、XML、ByteArray 等类型编解码<br>• **FLV & Enhanced FLV**：传统 Audio/Video/ScriptData Tag、Enhanced FLV 多编码 FourCC（`hvc1`/`av01`/`vp09`/`vp08`/`Opus`/`mp4a`）、`Multitrack`、`ModEx` 纳秒偏移及加密元数据头<br>• **SDP**：会话级与媒体级描述（`v=`、`o=`、`s=`、`c=`、`t=`、`m=`、`a=`）及可扩展强类型属性注册表（`SDPAttrManager`）<br>• **MSF & LOC**：MOQ Streaming Format JSON Catalog 生成解析、LOC 头部 TLV 扩展（含视频帧标记与音频电平扩展）及 WebCodecs 编解码器注册表字符串全编码互转 | • **ITU-T Rec. H.273** / **ISO/IEC 23091-2** (*CICP*)<br>• **Adobe AMF0 / AMF3 Specifications**<br>• **Adobe FLV v10.1** & **Veovera Enhanced RTMP v1/v2** & **IETF RFC 2630**<br>• **IETF RFC 8866** (*SDP*, obsoletes RFC 4566)<br>• **IETF RFC 5234** (*ABNF*) & **IETF RFC 5322**<br>• **IETF `draft-ietf-moq-msf`** & **`draft-ietf-moq-loc`**<br>• **IETF RFC 9626** & **IETF RFC 6464**<br>• **W3C WebCodecs Codec Registry** & **IANA Numbers** |
@@ -158,7 +158,7 @@
 
 `streamcenter` 作为协议无关的核心发布/订阅（Pub/Sub）媒体总线，提供以下实时处理能力：
 
-1. **多 GOP 关键帧回溯缓存（`GopGroup`）**：按视频关键帧（IDR）边界切分并保留最近 `N` 个完整 GOP 及最新音视频 Sequence Header，新订阅者接入实现首屏秒开；同时在 GOP 队列超限时自动裁剪旧 GOP 防止慢消费者内存膨胀。
+1. **多 GOP 关键帧回溯缓存（`GopGroup`）**：按各视频编码确认的独立起播边界切分，保留最近 `N` 个完整 GOP 及最新音视频配置供新订阅者回放。队列超限时裁剪旧 GOP。
 2. **音视频时间戳交织与漂移自愈（`MixQueue`）**：对乱序到达的音频与视频流按单调时间戳重排交织，并在检测到推流端时间戳跳变或音画偏移超限（默认阈值 `500ms`）时自动平滑校准。
 3. **关键帧请求冷却限流（PLI Cooldown）**：汇总下游 WebRTC WHEP 与 MoQ 订阅者的关键帧请求，按最小冷却窗口向上游 WHIP / MoQ 推流源转发，防止海量观众同时进房引发“关键帧风暴”。
 4. **Simulcast 多层中枢调度**：在同一流标识下并行维护多条 RID 空间层轨道与独立 GOP 缓存，支持下游按层订阅与运行期关键帧对齐无缝切层。
@@ -174,16 +174,35 @@
 | SRT / RIST | 推拉 | H.264 / HEVC / 单层 VVC | AAC / Opus / MP3 / AC-3 | 使用 MPEG-TS。RIST 支持 Simple 和 Main 两种配置 |
 | WebRTC | WHIP 推流、WHEP 拉流 | `V_ALL` | Opus | 按 SDP 协商，支持 Simulcast 选层 |
 | MoQ | 推拉 | `V_ALL` | AAC / Opus | 浏览器需通过 WebTransport 协商 `moqt-23` 并支持对应的 WebCodecs 编解码器 |
-| CMAF | 推流 | `V_ALL` | AAC / Opus / AC-3 | 上传包含初始化段的分片 MP4 |
+| CMAF | 推流 | `V_ALL` / 单层 AV2（实验性） | AAC / Opus / AC-3 | 上传含初始化段的分片 MP4。AV2 还需首个有效视频样本 |
 | HTTP-FLV | 拉流 | `V_ALL` | AAC / Opus / MP3 / AC-3 | `standard` 模式仅输出传统 FLV 支持的轨道 |
-| HTTP-fMP4 | 拉流 | `V_ALL` | AAC / Opus / MP3 / AC-3 | MP4 适配器支持的样本类型见 [track.rs](../adapters/mp4/src/track.rs) |
-| HLS、DASH | 拉流 | `V_ALL` | AAC / Opus / AC-3 | 两者共享 CMAF 分片窗口，播放器还需支持对应的初始化配置和分片 |
+| HTTP-fMP4 | 拉流 | `V_ALL` / 单层 AV2（实验性） | AAC / Opus / MP3 / AC-3 | 连续返回初始化段和媒体分片。AV2 直接从初始化段和样本取配置 |
+| HLS、DASH | 拉流 | `V_ALL` / 单层 AV2（实验性） | AAC / Opus / AC-3 | 两者共享 CMAF 分片窗口。AV2 还须核对所选清单项的编码声明 |
 
 表中列出服务端各入口的编码范围。组合两行时先取输入、输出轨道的交集，再检查配置、样本边界和接收端能力。例如 RTMP 输入 H.264 + AAC 时，可以用 HTTP-fMP4 保留两轨，WHEP 将只协商视频。
 
-VVC 的 RTSP 端点使用 RFC 9328 的 `H266/90000`，可经 TCP 交错通道或 UDP 传输。要求动态 PT、单层和顺序发送。非零 `sprop-max-don-diff`、依赖 SSRC 专属参数集的会话及未支持的分层模式会被拒绝。此支持范围不延伸到 WebRTC、RTMP、HTTP-FLV、MoQ 或 CMAF。
+#### VVC 的 RTSP 和 MPEG-TS 路径
 
-MPEG-TS 读写支持单层 VVC（PMT `0x33`）。SRT 与 RIST 推拉和本地文件读写共用同一个 MPEG-TS 适配器。`0x34` 子画面子比特流只识别，不交付。HLS 输入可使用 TS 读取器，服务端 HLS/DASH 的 CMAF 输出仍受 MP4 写入能力限制。AV2 仅在文件分析路径提供支持。
+- **RTSP 传输。** 单层 VVC 使用 RFC 9328 的动态载荷类型和 `H266/90000`，支持单 NAL、聚合包（AP）和分片单元（FU）。`yam_client` 的 `--rtsp-transport tcp` 选择 RTSP 的 `$` 交错通道，`--rtsp-transport udp` 选择 UDP 单播。两者都可以传输按解码顺序发送或交织发送的 VVC 载荷。
+- **接收顺序。** SDP 中 `sprop-max-don-diff` 缺省或为零时按序接收。值为 1 至 32,767 时须同时声明非零的 `sprop-depack-buf-bytes`，本地上限为 8 MiB。接收端先重组完整 NAL，再按解码顺序号（DON）重排。超出缓冲上限、依赖 SSRC 专属参数集、指定 `sprop-ols-id` 或非默认 `sprop-sublayer-id` 时拒绝交付。发生缺口后需重新等到有效 IDR。
+- **发送顺序。** 客户端推流和服务端分发默认都按解码顺序发送。Rust 调用方可分别设置 [`RtspClientEngineConfig.vvc_send_mode`](../clients/rtsp/src/engine.rs) 和 [`RtspServer::with_vvc_send_mode`](../servers/rtsp/src/server.rs)。[`VvcSendMode::slice_first(bytes)`](../formats/rtp/src/codec/vvc/parameters.rs) 只把同一访问单元的首个切片及其全部分片移到相邻前缀 NAL 之前，声明的最大 DON 差为 1。缓冲容量须能容纳实际重排数据。命令行没有这个开关。
+- **MPEG-TS。** 单层 VVC 使用 PMT `0x33`，按访问单元分隔符（AUD）定界。读写器可处理跨 PES 的画面，写出时按需补入 AUD 和参数集。SRT、RIST Simple / Main 和本地 TS 复用同一适配器。遇到 `0x34` 时间子层时，适配器拒绝需要多 PID 合并的节目。HLS 客户端可以读 TS 分片，服务端的 HLS 和 DASH 输出使用 CMAF。
+- **容器限制。** 项目尚未取得 ISO/IEC 14496-15:2024 正文，未实现 VVC 的 MP4 样本映射。录制请选择 `.ts`。VVC 暂不能走 MP4、CMAF、HTTP-fMP4、服务端 HLS / DASH、WebRTC、RTMP、HTTP-FLV 或 MoQ。
+
+<a id="av2-isobmff"></a>
+
+#### AV2 的实验性 MP4 和直播路径
+
+文件读写和直播适配采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。两种样本项都要求 `ftyp` 声明 `av02` 品牌。每个样本恰好包含一个完整时间单元，可以有多幅画面。多帧头（MFH）随样本携带。样本内不放时间分隔符、填充或内容解释（CI）OBU。可表达的色彩、位深和像素宽高比写入容器。多层、无法映射的元数据和 AV2 加密轨道不受支持。
+
+| 样本项 | 解码配置 | 选择方式 |
+| --- | --- | --- |
+| `av02` | `av2C` 提供带外序列头，带内副本须逐字节一致并遵守排列顺序 | MP4 和 fMP4 默认写法，YAMS 的 CMAF 客户端和服务端分发均写此项 |
+| `au02` | `au2C` 声明 profile、level 和 tier 上限，实际序列头在带内提供 | 可读取。Rust 封装器可用 `new_with_av2_entry` 传入 `Av2SampleEntryKind::Au02`，命令行没有样本项开关 |
+
+- **起播与变更。** 写出新样本描述需要能独立起播的闭环关键帧和已知的画面尺寸。普通 MP4 可在满足条件时切换描述。连续 fMP4 输出遇到已有初始化段无法表达的新配置时报错。CMAF 推流要在首个 AV2 视频样本验证通过后才发布，只有初始化段无法开流。CMAF 同一轨道的 profile、单画面标志、level、tier、色度格式、位深和初始显示延迟须保持一致。
+- **选择分片。** HTTP-fMP4 可直接拉流。YAMS 拉取 HLS / LL-HLS 时读取主播放列表中所选变体的 `CODECS`，拉取 DASH 时先读所选 `Representation` 的 `codecs`，缺省时继承 `AdaptationSet`。其中须有且仅有一个与该视频轨全部样本描述匹配的 AV2 声明，例如 `av02.0000M`。`av02` 需要能从 `av2C` 唯一确定序列，`au02` 按 `au2C` 的上限匹配。仅提供 HLS 媒体播放列表、声明缺失或重复、使用保留值或不支持的描述符扩展、与初始化段不符时均会被[清单校验](../adapters/mp4/src/track/manifest.rs)拒绝。
+- **协议限制。** 项目尚未采用 AV2 的 RTP 载荷标准，无法通过 `AV2/90000` 协商 RTSP 或 WebRTC。AV2 也不支持 MPEG-TS、RTMP、HTTP-FLV 或 MoQ。
 
 ---
 
@@ -224,9 +243,13 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 | 在没有直播源的电脑上检查媒体管线 | `./yam_client --format json pipe -i synthetic -o stats --max-frames 60` | `frames_forwarded` 和第一个接收端的 `frames_consumed` 均为 60。包含音频和视频，不能据此推断解码质量或网络延迟 |
 | 检测已知视频流 | `./yam_client --format json pull "$STREAM_URL" --protocol httpflv --duration 10s --min-video-frames 1 --max-ttff-ms 3000` | 先将 `STREAM_URL` 设为可访问的播放地址；`http://` 与 `https://` 地址必须显式传 `--protocol`（可选 `httpflv`、`httpfmp4`、`httpts`、`hls`、`dash`、`whep`、`onvif`，HTTPS 还可选 `moq-wt`）。首个媒体帧到达时间和视频帧总数是两个独立条件，纯音频源应改用 `--min-audio-frames` |
 | 检查并录制 VVC | `./yam_client pull "$RTSP_URL" --duration 10s --expect-video vvc --min-video-frames 1 -o capture.ts` | 使用可拉取的单层 VVC RTSP 地址。用 `yams-probe info capture.ts --format json` 检查接收的轨道和样本 |
+| 通过 CMAF 推送 AV2 | `./yam_client push http://127.0.0.1:8000/cmaf/v1/live/av2 --protocol cmaf --source mp4 --input sample-av2.mp4` | 先启动服务并准备符合[封装要求](#av2-isobmff)且时长足够的单层 AV2 文件。在推流期间用另一终端拉取 |
+| 录制 AV2 到 MP4 | `./yam_client pull http://127.0.0.1:8000/fmp4/v1/live/av2.mp4 --protocol httpfmp4 --duration 10s --min-video-frames 1 -o capture-av2.mp4` | 帧数只确认收到视频。用 `yams-probe info capture-av2.mp4 --verbose --format json` 核对编码和轨道 |
 | 生成本地测试文件 | `./yam_client pipe -i synthetic -o sample.mp4 -o sample.m4s --duration 3s` | 一次写出 MP4 和分片 MP4。请在空目录运行，避免与已有文件冲突 |
 | 检查本机 YAMS Server 跨协议分发 | `./yam_client --format json matrix --ingest rtmp --egress httpflv,rtsp` | 先用示例配置启动 Server。自动发现端口、推流、拉流和清理，核对 `passed` 为 2 且 `failed` 为 0。任意用例失败，命令以非零状态退出 |
 | 从直播录制分析样本 | `./yam_client pull "$STREAM_URL" --protocol httpflv --duration 10s -o capture.flv` | 确认源编码可封装为 FLV，结束后用桌面 Analyzer 打开或运行 `./yams-probe doctor capture.flv` |
+
+`push --source mp4` 读取 MP4 或 fMP4 文件。`push` 不直接读取 VVC 裸流、AV2 OBU 或 IVF，也不提供 VVC 或 AV2 合成编码器。`--expect-video` 支持 `vvc`，暂不接受 `av2`。
 
 推流可选 RTMP、RTSP、WHIP、CMAF、MoQ、SRT、RIST 和 GB/T 28181 设备模拟。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HTTP-TS、UDP-TS、RTP-TS、HLS、DASH、MoQ、SRT、RIST 和 ONVIF。WebSocket 可承载 FLV 或 fMP4 拉流。`http://` 与 `https://` 地址不做路径或扩展名猜测，必须显式传 `--protocol`（`pipe` 中分别使用 `--in-protocol`、`--out-protocol`）；`rtmp(s)://`、`rtsp(s)://`、`udp://`、`rtp://`、`srt://`、`rist://`、`sip://`、`onvif://`、`moqt://`、`moq://`、`quic://`、`wt://` 直接由 URL scheme 确定。具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
 
@@ -469,7 +492,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 - `--xy` 是可见亮度平面上的零基坐标。`samples` 给出可见画面的原位深分量值，`native` 提供已捕获的重建证据。`preview` 保留分量的高 8 位，RGB 和 PNG 由原位深样本转换到 8 位。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。64 个区间共用相同的高 6 位索引，`native_bin_width` 给出原位深下的区间宽度，`bin_width` 给出 8 位预览下的宽度。
 - `frame.color` 分别给出码流及其解码配置 `coded`、容器 `container` 和实际采用的 `effective`。MP4 的 `nclx` 只补齐缺失或标为未指定的字段，明确声明不一致时 `conflict` 为真。`mapping` 记录 RGB 预览采用的转换，`approximate` 表示当前只能近似显示。
-- `--mode candidates` 读取 AVC / HEVC 的参考列表。用 `--mode used` 检查解码后实际使用的参考，`--direction users` 反查依赖当前图像的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
+- `--mode candidates` 读取 AVC / HEVC / VVC 的参考列表。对 AVC 和 HEVC，还可用 `--mode used` 检查解码后实际使用的参考，`--direction users` 反查依赖当前图像的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
 - MP4 和 Matroska 中采用帧场自适应编码的 AVC 轨道，可用 `query pictures` 和 `query displays` 查看重建与显示顺序。分开存放的两场只占一个画面编号。用 `video frame` 选择首场记录、`--picture` 或 `--display`。次场的 `capabilities --record` 通过 `continuation_of` 标出首场，仍能单独检查原始切片。`doctor --decode` 按整幅画面计数，缺少互补场时报告 `missing_prerequisite`。
 - VP8、VP9 和 AV1 可以用 `--picture` 选择重建图像，或用 `--display` 选择显示事件。隐藏图像仍能查引用关系。三者支持输出当前采样点的直接输入，AVC / HEVC 可继续追踪最多三层。查看 `capabilities --codec vp9 --format json` 中的 `motion_model` 和 `max_trace_depth`。
 - 输出文件须使用新路径。遇到同名文件、输入文件或它们的链接时，命令保留已有内容并返回错误。损坏的图像可能仍有可用预览。`video frame --require-complete` 会报告损坏并跳过 PNG 写入，`data.written` 为 `false`，退出码为 5。
@@ -590,7 +613,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 没有明确格式提示时，H.264 / HEVC Annex B 裸流探测只在开头 64 KiB、最多 32 个 NAL 单元内查找可解析的序列参数集（SPS）。两种编码都匹配或都缺少依据时保留未知格式。截取的片段如果只有切片，可以用 `.h264` 或 `.h265` 扩展名指定解析器，画面重建仍需要有效参数集。
 
-从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳的输入按记录顺序每秒预览 10 张画面。在音频视图按空格则可试听选区。
+从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳时，预览以每张画面 100 毫秒的间隔推进，同一记录触发的多次显示可分别定位。在音频视图按空格则可试听选区。
 
 [MPEG-PS](../analyzer/inputs/src/ingest/mpegps.rs) 优先采用当前节目流映射表（PSM）的编码声明。没有声明时，在重组视频访问单元后按流 ID 确认 AVC 或 HEVC。声明的编码不受支持或缺少可靠依据时，保留视频轨道和原始包，不生成视频样本。`yams-probe info recording.ps --verbose --format json` 可查看流 ID 和限制原因。
 
@@ -598,21 +621,60 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 [Ogg](../analyzer/inputs/src/ingest/ogg.rs) 可以查看页、跨页包、逻辑流和 Opus 头，按 48 kHz 的采样位置裁掉预跳过和尾部填充。链式文件的每一段都建立独立轨道。Vorbis、FLAC 等其他映射只提供包和轨道信息。记录必须从逻辑流起始页开始。校验失败、缺页、续包不完整或包超过 16 MiB 时会报错。缺少结束标记但包完整时可打开，`info --verbose --format json` 中的 `eos_page` 为空。
 
-**VVC 与 AV2 的画面索引和支持范围**
+<a id="vvc-av2"></a>
 
-用 `yams-probe info 文件名 --verbose --format json` 查看轨道，或用 `yams-probe inspect 文件名 --record 0 --layer unit --explain` 查询首条记录的位范围和规范来源。
+**VVC 与 AV2 的画面索引和预览**
 
-- [VVC](../codec/vvc/src/lib.rs) 接受 `.vvc`、`.h266` 和 `.266`。无扩展名时，在前 64 KiB 内最多检查 32 个 Annex B 单元，跳过应丢弃的 NAL。发现可解析的 VVC SPS 时，还会检查同一范围内是否存在可解析的 AVC 或 HEVC SPS，以免误判。起始码、尾部零字节与 NAL 载荷分别定位。组帧时按 SPS、PPS 和 APS 解析图像头与切片头，记录生效参数的原始位置。只有已核对的单层 IDR 可以作为回放起点。CRA、GDR 保留各自类型。
-- [AV2](../codec/av2/src/lib.rs) 接受 `.av2`、`.av2obu` 和 FourCC 为 `AV02` 的 IVF。对共用的 `.obu` 扩展名，检测到 AV2 时间分隔符及可解析的序列头时选择 AV2。片段缺少这些信息时请使用 `.av2`。裸流的序列头仅给出宽高上限，尺寸取自能够确定输出大小的画面。IVF 保留容器声明的尺寸和时钟，一条记录可能含多个时间单元。
-- AV2 长度前缀完整但值为零时，只标记这段前缀损坏，继续检查下一单元。若长度前缀不完整或声明范围越界，保留当前记录的剩余字节，不在载荷中猜测下一边界。每条 AV2 IVF 记录最多检查 16,384 个 OBU。超限时会报告 `IVF_UNIT_LIMIT` 警告，尾部可按原始字节查看，下一条记录重新计数。
-- 裸流仍逐 NAL 或 OBU 建立物理记录。用 `yams-probe query pictures 文件名 --record 记录号` 检查画面与组成单元。画面可能跨多条记录，一条 IVF 记录也可能对应多个画面。`indexed_samples` 统计已索引样本。无显示事件时，`output` 区分隐式输出、隐藏和未知状态。裸流不根据图像顺序推算时间戳，导出选区也不会补写缺失的参数集。
-- 用 `yams-probe query displays 文件名` 查看显示顺序。AV2 从闭环关键帧开始，在单层、每个时间单元一幅编码画面、常规帧至多更新一个参考槽的范围内，按帧头和参考槽状态确认隐式输出。一次指令可能触发多幅画面显示。`inspect --picture` 定位原始编码数据，`inspect --display` 定位触发显示的指令。历史中断或仅到达文件末尾时，缺少触发依据的画面仍保持待确认。MP4 延迟显示沿用原编码样本的合成时间，IVF 记录的时间戳不分配给单幅 AV2 画面。
-- MPEG-TS 中的 VVC 画面可以跨 PES，分析器保留每段与原始 TS 包的对应关系。MP4 的 `vvc1`、`vvi1` 和 Matroska 的 `V_MPEGI/ISO/VVC` 可识别轨道、时间和样本范围。保留原始 `vvcC` 或 CodecPrivate，不推断 NAL 长度宽度。
-- RTSP 实时采集按 VVC 访问单元索引画面，保留画面对应的 RTP 包和重组后的 NAL。NAL 的字节坐标属于重组媒体，不能直接当作网络包内偏移。只有带内参数具备可追溯的媒体字节，单独由 SDP 提供的参数不会生成虚构的文件位置。
-- AV2 的 MP4 文件检查采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。`av02` 从 `av2C` 读取外带配置，`au02` 配合 `au2C` 使用带内参数。每个样本定界一个时间单元，样本中不应再插入时间分隔符。未实现的外带参数组合会报告 `MP4_AV2_UNRESOLVED`，无法确认起播条件的样本不会标为关键帧。
-- 两种编码都没有原生预览解码器，不能用通用 MP4 写入器转封装。画面和切片的结构检查不验证熵编码内容或重建像素。
+用 `yams-probe info 文件名 --verbose --format json` 核对轨道和样本数。用 `inspect 文件名 --record 0 --layer unit --explain` 查看首条记录的位范围和规范来源。下表列出各输入能保留的信息。
 
-本地读取和裁剪导出有各自的格式限制。ProRes 和 E-AC-3 轨道可在分析器中查看和解码，暂不支持写回 MP4 裁剪片段或通过服务器转推。
+| 输入 | 识别和定位 |
+| --- | --- |
+| VVC Annex B | `.vvc`、`.h266`、`.266`。自动探测在前 64 KiB 内最多检查 32 个单元，跳过应丢弃的 NAL，查找有效 VVC SPS 并排除 AVC / HEVC SPS 冲突。起始码、尾部零字节与载荷分别定位 |
+| VVC MPEG-TS / RTSP | TS 可跨 PES 组帧，各段关联到原始 TS 包。RTSP 按访问单元索引并关联 RTP 包。重组后的 NAL 有自己的字节坐标，只有带内参数可定位到媒体字节，单由 SDP 提供的配置没有文件偏移 |
+| VVC MP4 / Matroska | `vvc1`、`vvi1`、`V_MPEGI/ISO/VVC` 仅保留轨道、时间、样本范围和原始 `vvcC` 或 CodecPrivate。无法据此推断 NAL 长度宽度或重建画面 |
+| AV2 OBU / IVF | 带长度前缀的裸流用 `.av2` 或 `.av2obu`。共用扩展名 `.obu` 需要 AV2 时间分隔符和可解析的序列头。序列头只给出尺寸上限，画面提供实际尺寸。`AV02` IVF 保留容器尺寸和记录时钟，一条记录可以有多个时间单元 |
+| AV2 MP4 / fMP4 | 按[实验性样本项](#av2-isobmff)绑定每个样本的带内与带外参数。无法解析的依赖和非法样本分别报告 `MP4_AV2_UNRESOLVED`、`MP4_AV2_INVALID`。无法确认独立起播时不标为关键帧 |
+
+AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查。前缀截断或声明范围越界时保留当前记录的剩余字节，不在载荷中猜测下一边界。每条 IVF 记录最多检查 16,384 个 OBU，超限时报告 `IVF_UNIT_LIMIT` 并保留原始尾部，下一条记录重新计数。
+
+**定位画面。** 裸流逐 NAL 或 OBU 建立物理记录。用 `query pictures` 查组成一幅画面的单元和生效配置编号，用 `query displays` 查显示顺序。`inspect --picture` 定位原始编码数据，`inspect --display` 定位触发显示的指令。按显示编号检查像素时，解码器会回到产生该画面的编码数据。一条记录触发多次显示时，仅指定 `--record` 预览会选最后一次显示。桌面端可在定位框或命令面板输入 `picture:1` 或 `display:2`。这些编号从零开始。裸流不根据顺序生成时间戳，AV2 IVF 的记录时钟也不分配给单幅画面。MP4 隐式输出沿用原编码样本的合成时间。
+
+**VVC 选层。** [Annex B 读取器](../analyzer/inputs/src/ingest/elementary/vvc_projection.rs) 默认依照 OPI 和 VPS 选择输出层集（OLS）和最高时间层。只能提取一个可独立重建的层，被排除的单元仍保留原始位置。需要跨层预测或同时解码多层时无法预览。
+
+本地 VVC Annex B 文件可用 `--vvc-operating-point OLS:HTID` 选层。OLS 是输出层集索引（0 至 256），HTID 是保留的最高 TemporalId（0 至 6）。实际取值还需满足码流约束，所选层集或时间层不存在时会报错。直播和 TS 输入不接受这个选项。
+
+- `yams-probe` 的文件命令可指定一次该选项，不能与 `--init` 或 `--demo` 同用。比较两份文件时分别用 `--left-vvc-operating-point` 和 `--right-vvc-operating-point`。
+- 从仓库根目录启动桌面版可用 `./target/release/yams-analyzer --vvc-operating-point 1:0 codec/vvc/tests/vtm-ols.vvc`。选层对启动时传入的文件生效，之后在窗口中另开文件会恢复默认选择。
+- Rust 调用方使用 [`InputOptions::with_vvc_operating_point`](../analyzer/inputs/src/model.rs)。
+
+**VVC 的参考与输出。** [解码图像缓冲区（DPB）](../codec/vvc/src/output.rs) 依据画面顺序计数（POC）、每个切片的长短期参考列表和重排限制确定显示顺序。码流结束单元（EOB）可触发剩余输出。单独的序列结束单元（EOS）或文件读完都不会触发剩余画面显示。
+
+- 独立起播标记要求配置齐全且不依赖更早后缀 APS 的 IDR。解码器还可从满足刷新条件的 CRA 或 GDR 重放。从 CRA 冷启动时跳过关联的 RASL。GDR 恢复期间保留必要的解码状态，恢复前的画面不显示。若依赖先前的后缀 APS，须从提供它的访问单元开始重放。
+- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖 8 位和 10 位 4:2:0、10 位单色。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
+
+**AV2 的参考与输出。** [帧头解析](../codec/av2/src/frame/info.rs)跟踪预测和全局运动、量化与分段、变换和滤波参数、分块布局及后续分块组。一个时间单元可包含多幅编码画面，一幅画面可同时刷新多个参考槽。[输出跟踪](../codec/av2/src/assembly/output.rs)从闭环关键帧开始，对每个独立扩展层分别维护参考槽和待显示队列。时间层依赖决定可见参考槽，展开后的顺序提示值和嵌入层编号共同决定层内输出次序。层配置、操作点和图集声明均保留原始位置。
+
+- 一条指令可触发多幅画面显示。显示已有帧（SEF）可再次显示参考槽中的画面，无需生成第二幅重建图像。遇到历史中断、顺序冲突或不支持的层依赖时停止推导。仅到达文件末尾不会强行输出等待中的画面。
+- [原生像素重建](../codec/av2/src/decode.rs)支持 X0/M0 的 8 位或 10 位单色、4:2:0，要求参考历史连续且分块完整。常规时间分层码流会按实际参考列表和全局运动参数重建。多个分块组会在送入解码器时合并，原始位置仍可检查。选用自定义量化矩阵、BRU 分块激活、部分多帧头覆盖、顺序提示值超过 255、同一时间单元混用多个序列，或缺少闭环重启点时无法重建。
+- 用 `--picture` 检查合成胶片颗粒前的重建样本。用 `--display` 查看显示事件时，Analyzer 先裁剪，再按显示指令选用的模型和种子在副本上合成颗粒。SEF 可添加、替换或移除颗粒，参考图像保持原样。
+
+**验证像素。** 桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 使用[原生 Rust 解码器](../analyzer/decode/src/elementary.rs)。两种编码都可预览、导出 PNG、读取原位深分量和直方图。暂不提供编码块、运动轨迹、逐像素预测追踪或 `refs --mode used`。序列声明的最大宽高每边不得超过 16,888，亮度样本数不得超过 35,651,584，参考缓存另有总量限制。轻量构建仍可查索引、语法和 VVC 候选参考。
+
+以下示例在仓库根目录执行。前三条只读取索引和参考列表，后两条需要启用解码器。
+
+```bash
+./target/release/yams-probe query displays analyzer/inputs/tests/svt-av2.ivf --record 1 --format json
+./target/release/yams-probe query pictures codec/vvc/tests/vtm-ols.vvc --vvc-operating-point 1:0 --format json
+./target/release/yams-probe video refs codec/vvc/tests/vvenc-b.vvc --display 0 --mode candidates
+./target/release/yams-probe video pixel analyzer/inputs/tests/svt-av2.ivf --display 2 --xy 0,0 --format json
+./target/release/yams-probe video pixel analyzer/inputs/tests/vtm.vvc --picture 0 --xy 8,8 --format json
+```
+
+AV2 样例的记录 1 依次显示画面 2 和画面 1。选择显示事件 2 可查到画面 1 左上角的亮度值 72。`vtm-ols.vvc` 的 OLS 1 选中层 ID 3。可在 `source.vvc_operating_point` 核对请求的选层参数，在结果行的 `spatial` 查看实际层 ID。`vvenc-b.vvc` 的显示事件 0 对应画面 3。`vtm.vvc` 指定位置的 10 位 Y、Cb、Cr 值分别是 64、196、437。
+
+**导出限制。** 提取裸流选区会保留原始单元，不补写参数集。AV2 可用 `yam_client` 录制或转封装为符合上述约束的 MP4，Analyzer 的 [MP4 裁剪导出](../analyzer/inputs/src/export/mp4.rs)暂不接受 AV2 样本项。
+
+ProRes 和 E-AC-3 轨道可在分析器中查看和解码，暂不支持写回 MP4 裁剪片段或通过服务器转推。
 
 各编码的预览与下钻范围如下。
 
@@ -757,18 +819,18 @@ media-server/
 ├── adapters/                  # 跨协议媒体帧桥接适配层
 │   ├── mp4/                   #   mp4-adapter: MP4 与分片 MP4 的媒体映射与 CMAF 分片
 │   ├── flv/                   #   flv-adapter: MediaFrame <-> Legacy & Enhanced FLV Tag 互转
-│   ├── rtp/                   #   rtp-adapter: MediaFrame <-> RTP (H.264/HEVC/VP8/VP9/AV1/AAC/Opus) 封包解包
+│   ├── rtp/                   #   rtp-adapter: MediaFrame <-> RTP (H.264/HEVC/VVC/VP8/VP9/AV1/AAC/Opus) 封包解包
 │   └── moq/                   #   moq-adapter: Sans-I/O MediaFrame <-> MSF Catalog + LOC Object 全编码互转
 ├── wire/                      # wire-codec: 零拷贝字节/位流读写器、单遍长度回填、CICP 码点与 RFC 4571 帧定界
 ├── codec/                     # 规范级零 I/O 视音频编解码语法与位流库
 │   ├── common/                #   codec-common: 通用视音频配置、时间戳与多编码元数据抽象
 │   ├── h264/                  #   codec-h264: H.264 NALU / RBSP / SPS / PPS / VUI / HRD / avcC
 │   ├── hevc/                  #   codec-hevc: ITU-T H.265 2B NALU / PTL / VPS / SPS / PPS / hvcC / hvc1.*
-│   ├── vvc/                   #   codec-vvc: H.266 Annex B / 参数集 / 单层访问单元
+│   ├── vvc/                   #   codec-vvc: H.266 Annex B / OLS / 访问单元 / DPB / 原生重建
 │   ├── vp8/                   #   codec-vp8: RFC 6386 布尔熵解码 / 帧头与分区检视 / vpcC v1 & FullBox
 │   ├── vp9/                   #   codec-vp9: VP9 §6.2 未压缩头 / Annex B Superframe / vp09.* 参数串
 │   ├── av1/                   #   codec-av1: AV1 OBU / leb128 / sequence_header_obu / av1C / av01.* 参数串
-│   ├── av2/                   #   codec-av2: AV2 Annex B / 帧头 / 时间单元与参数绑定
+│   ├── av2/                   #   codec-av2: AV2 OBU / 时间单元 / 参考与输出 / 原生重建
 │   ├── aac/                   #   codec-aac: MPEG-4 AudioSpecificConfig 全规格解析
 │   └── opus/                  #   codec-opus: RFC 6716 TOC & Code 0..3 / SILK LBRR / RFC 7845 OpusHead & OpusTags / RFC 8486 Ambisonics / dOps
 ├── formats/                   # 纯协议报文格式与 Sans-I/O 编解码层
@@ -780,7 +842,7 @@ media-server/
 │   ├── rtmp/                  #   rtmp-formats: RTMP 握手、Chunk 与控制/命令消息
 │   ├── rtsp/                  #   rtsp-formats: RTSP 1.0 / 2.0 报文与传输头解析
 │   ├── sdp/                   #   sdp-formats: RFC 8866 SDP 核心解析与扩展注册框架
-│   ├── rtp/                   #   rtp-formats: RTP / RTCP / 头部扩展 / H.264 / HEVC / VP8 / VP9 / AV1 / AAC / Opus / RTX / TWCC / REMB
+│   ├── rtp/                   #   rtp-formats: RTP / RTCP / 头部扩展 / H.264 / HEVC / VVC / VP8 / VP9 / AV1 / AAC / Opus / RTX / TWCC / REMB
 │   ├── webrtc/                #   webrtc-formats: WebRTC SDP 扩展（ICE / DTLS / BUNDLE / MSID / RID / Simulcast）
 │   ├── stun/                  #   stun-formats: RFC 8489 / RFC 5780 / RFC 8445 STUN 报文与完整性校验
 │   ├── turn/                  #   turn-formats: RFC 8656 / RFC 8016 TURN 属性与 ChannelData 报文
@@ -1217,7 +1279,7 @@ jaeger_url = http://127.0.0.1:16686
 | [RFC 9114](https://www.rfc-editor.org/rfc/rfc9114) | HTTP/3 | `moq-formats`, `moq-server` |
 | [RFC 9204](https://www.rfc-editor.org/rfc/rfc9204) | QPACK: Field Compression for HTTP/3 | `moq-formats` |
 | [RFC 9297](https://www.rfc-editor.org/rfc/rfc9297) | HTTP Datagrams and the Capsule Protocol | `moq-formats`, `moq-server` |
-| [RFC 9328](https://www.rfc-editor.org/rfc/rfc9328) | RTP Payload Format for Versatile Video Coding (VVC) | `rtp-formats` |
+| [RFC 9328](https://www.rfc-editor.org/rfc/rfc9328) | RTP Payload Format for Versatile Video Coding (VVC) | `rtp-formats`, `rtp-adapter`, `rtsp-client`, `rtsp-server` |
 | [RFC 9626](https://www.rfc-editor.org/rfc/rfc9626) | Video Frame Marking RTP Header Extension | `moq-formats` (LOC header extension) |
 | [RFC 9628](https://www.rfc-editor.org/rfc/rfc9628) | RTP Payload Format for VP9 Video | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
 | [RFC 9725](https://www.rfc-editor.org/rfc/rfc9725) | WebRTC-HTTP Ingestion Protocol (WHIP) | `http-server`, `webrtc-server` |
@@ -1246,14 +1308,14 @@ jaeger_url = http://127.0.0.1:16686
 | [ITU-T H.222.0 (08/2023)](https://www.itu.int/rec/T-REC-H.222.0-202308-S/en) | Systems, Table 2-34 and §§2.6.129–132, 2.23 | `mpegts-formats`, `mpegts-adapter` |
 | [Matroska Codec Mappings draft 22](https://www.ietf.org/archive/id/draft-ietf-cellar-codec-22.html#section-3.3.10) | VVC CodecID | `matroska-formats`, `analyzer-inputs` |
 | [MP4RA Codecs](https://mp4ra.org/registered-types/codecs) / [Sample Entry Boxes](https://mp4ra.org/registered-types/sample-entry-boxes) | VVC sample entry and box identifiers | `mp4-formats` |
-| [AV2-ISOBMFF draft 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs) | AV2 Codec ISO Media File Format Binding | `mp4-formats` |
+| [AV2-ISOBMFF draft 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs) | AV2 Codec ISO Media File Format Binding (experimental) | `mp4-formats`, `mp4-adapter`, `analyzer-inputs` |
 | [MPEG w25891](https://www.mpeg.org/wp-content/uploads/mpeg_meetings/153_OnLine/w25891.zip) | Proposed extended PixelInformationBox syntax (§12.1.10) | `mp4-formats` |
-| [ITU-T H.266 (01/2026)](https://www.itu.int/rec/T-REC-H.266-202601-I/en) | Versatile video coding (Annex B, parameter sets and picture assembly) | `codec-vvc`, `codec-h26x` |
+| [ITU-T H.266 (01/2026)](https://www.itu.int/rec/T-REC-H.266-202601-I/en) | Versatile video coding (Annex B, operating points, picture assembly, reference lists and output order) | `codec-vvc`, `codec-h26x`, `analyzer-decode` |
 | **ITU-T Rec. H.273** / **ISO/IEC 23091-2** | Coding-Independent Code Points (CICP) for Video Signal Type Identification | `wire-codec`, `codec-vp8`, `codec-vp9`, `codec-av1` |
 | **ISO/IEC 14496-15** | Carriage of NAL Unit Structured Video in the ISO Base Media File Format (`avcC`, `hvcC`, Annex E.3) | `codec-h264`, `codec-hevc`, `flv-adapter`, `moq-adapter` |
 | **ISO/IEC 14496-3** | Coding of Audio-Visual Objects — Part 3: Audio (MPEG-4 AAC) | `codec-aac`, `codec-common` |
 | **AOMedia AV1 v1.0.0** | AV1 Bitstream & Decoding Process Specification (`OBU`, `sequence_header_obu`) | `codec-av1`, `codec-common` |
-| [AOMedia AV2 v1.0.0](https://av2.aomedia.org/v1.0.0/index.html) | AV2 Bitstream & Decoding Process Specification (Annex B, OBU and sequence headers) | `codec-av2` |
+| [AOMedia AV2 v1.0.0](https://av2.aomedia.org/v1.0.0/index.html) | AV2 Bitstream & Decoding Process Specification (Annex B, frame tools, tile groups, references and output) | `codec-av2`, `analyzer-decode` |
 | **AOMedia AV1-ISOBMFF v1.2.0** | AV1 Codec ISO Media File Format Binding (`AV1CodecConfigurationRecord` / `av1C` & `av01.*`) | `codec-av1`, `flv-adapter`, `moq-adapter` |
 | **AOMedia RTP AV1 v1.0** | RTP Payload Format for AV1 (Aggregation Header, OBU Elements & `fmtp`) | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
 | **WebM VP9 v0.6** | VP9 Bitstream & Decoding Process Specification (§6.2 Uncompressed Header & Annex B Superframes) | `codec-vp9`, `codec-common` |
