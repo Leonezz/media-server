@@ -420,7 +420,8 @@ fn ac3_failure(source: &ContextError) -> &'static str {
         Some(Ac3Error::UnsupportedEac3(feature)) => match feature {
             DependentSubstream => "An E-AC-3 dependent frame requires its parent programme",
             AdditionalService => "A non-primary E-AC-3 frame requires a programme selection",
-            TransientProcessing => "E-AC-3 transient processing unavailable",
+            TransientLookbehind => "E-AC-3 transient requires PCM before its announcing frame",
+            OverlappingTransients => "Overlapping E-AC-3 transient corrections on one channel",
         },
         Some(Ac3Error::MissingProgram { .. }) => "Selected E-AC-3 programme is absent",
         Some(Ac3Error::ProgramChannels { .. }) => {

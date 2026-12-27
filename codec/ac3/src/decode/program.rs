@@ -214,6 +214,11 @@ impl WireInspectWith<PacketRead<'_>> for DecodedPcm<Eac3Packet> {
     type Error = Ac3Error;
     const SCHEMA: &'static StructSchema = &Eac3Packet::SCHEMA;
     fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: PacketRead<'_>) -> Result<Self, Ac3Error> {
+        // All time groups in this access unit share one physical bit domain.
+        ctx.decoder.independent.next_input();
+        for dependent in &mut ctx.decoder.dependents {
+            dependent.next_input();
+        }
         let selection = ctx.decoder.selection;
         let mut streams = Vec::new();
         let mut offset = 0;
