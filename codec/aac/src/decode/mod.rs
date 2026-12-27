@@ -31,6 +31,7 @@ use crate::{
 };
 pub use adts::AdtsBlock;
 use filterbank::Overlap;
+pub use filterbank::origins::{WindowInput, WindowSpan};
 pub use ld_mps::{SpatialError, SpatialReconstruction};
 pub use sbr::{
     Envelope, LowDelayGrid, PendingSbr, PsEnvelope, PsEvidence, SbrEvidence, SbrHeaderSource,
@@ -199,6 +200,10 @@ pub struct ChannelEvidence {
     pub global_gain: u8,
     pub window_sequence: WindowSequence,
     pub window_shape: WindowShape,
+    /// Sequence and shape selector in ics_info. ELD implies both.
+    pub window_bits: Option<Range<usize>>,
+    /// Peer ICS actually read by a stereo transform for this output.
+    stereo_peer: Option<Range<usize>>,
     pub max_sfb: u8,
     pub window_groups: Vec<u8>,
     pub tns_filters: Vec<TnsFilter>,
@@ -215,6 +220,19 @@ pub struct ChannelEvidence {
     pub windowed: Vec<f32>,
     /// Sum of prior window tails added to the first N current samples.
     pub overlap: Vec<f32>,
+    /// Input intervals for the final two-term sum, when requested and
+    /// when no later coupling or extension filter changes this output.
+    pub windows: Vec<WindowSpan>,
+}
+
+/// Coded inputs grouped by the point where they enter a core output.
+/// Ranges are relative to the start of the raw data block.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CoreInputs {
+    /// Inputs to this channel's inverse transform, including spectral CCEs.
+    pub transform: Vec<Range<usize>>,
+    /// Independently switched CCEs enter after the channel's overlap-add.
+    pub independent: Vec<Range<usize>>,
 }
 
 /// Synthesis active for this block, including extensions carried across
@@ -263,6 +281,7 @@ pub struct Decoder {
     sbr_startup: SbrStartup,
     frame_index: u64,
     initial_window_shape: Option<WindowShape>,
+    track_windows: bool,
 }
 
 impl Decoder {
@@ -280,6 +299,17 @@ impl Decoder {
             sbr_startup: SbrStartup::UseCore,
             frame_index: 0,
             initial_window_shape: None,
+            track_windows: false,
+        }
+    }
+
+    /// Retain coded ranges with the filterbank tails, including during
+    /// PCM-only preroll. Starting with a new cursor ensures that every
+    /// retained tail has matching provenance.
+    pub fn tracking_windows(config: AacCoreConfig) -> Self {
+        Self {
+            track_windows: true,
+            ..Self::new(config)
         }
     }
 
@@ -415,7 +445,7 @@ impl Decoder {
         raw: RawDataBlock,
         mode: SynthesisMode,
     ) -> Result<DecodedFrame, DecodeError> {
-        let (next, frame) = self.synthesize(raw, mode)?;
+        let (next, frame) = self.synthesize(raw, mode, 0)?;
         *self = next;
         Ok(frame)
     }
@@ -424,6 +454,7 @@ impl Decoder {
         &self,
         mut raw: RawDataBlock,
         mode: SynthesisMode,
+        payload_bit: usize,
     ) -> Result<(Self, DecodedFrame), DecodeError> {
         let evidence = mode == SynthesisMode::Analyze;
         // Stage all mutable state so an invalid block or late numerical error
@@ -522,8 +553,9 @@ impl Decoder {
             pcm = rendered.pcm;
             sbr = rendered.evidence;
         }
-        let state = Self {
+        let mut state = Self {
             config: self.config,
+            track_windows: self.track_windows,
             history: next,
             coupling_history,
             sbr: extension_history,
@@ -547,6 +579,24 @@ impl Decoder {
         } else {
             OutputProfile::Lc
         };
+        if self.track_windows
+            && matches!(
+                profile,
+                OutputProfile::Lc | OutputProfile::Ld | OutputProfile::Eld
+            )
+        {
+            for (index, (tail, channel)) in state.history.iter_mut().zip(&mut channels).enumerate()
+            {
+                tail.trace(
+                    channel,
+                    self.history.get(index),
+                    self.initial_window_shape,
+                    &coupling,
+                    payload_bit,
+                    evidence,
+                );
+            }
+        }
         Ok((
             state,
             DecodedFrame {

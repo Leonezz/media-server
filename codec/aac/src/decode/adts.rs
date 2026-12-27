@@ -21,7 +21,8 @@ pub struct AdtsBlock {
     pub bytes: Range<usize>,
     /// Per-channel output sample range relative to the start of this frame.
     pub samples: Range<usize>,
-    /// All evidence bit offsets are relative to the start of this block.
+    /// Syntax fields are relative to this block. Cross-block window
+    /// inputs use the payload of the containing ADTS frame.
     pub frame: DecodedFrame,
 }
 
@@ -204,9 +205,10 @@ impl Decoder {
         let mut out = Vec::with_capacity(unit.blocks.len());
         let mut staged = None;
         let mut cursor = 0;
+        let payload = unit.frame.header.payload_offset();
         for (bytes, raw) in unit.blocks {
             let current = staged.as_ref().unwrap_or(self);
-            let (next, frame) = current.synthesize(raw, mode)?;
+            let (next, frame) = current.synthesize(raw, mode, (bytes.start - payload) * 8)?;
             if staged.is_some()
                 && (current.channels() != next.channels()
                     || current.sample_rate() != next.sample_rate())

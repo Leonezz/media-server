@@ -264,6 +264,35 @@ fn long_pcm_is_windowed_and_a_page_can_follow_the_pinned_sample() {
 }
 
 #[test]
+fn aac_eld_history_navigation_drops_only_the_expired_tail() {
+    let bytes = include_bytes!("../../../decode/tests/aac-eld-480.mp4").as_slice();
+    let session = Inputs::from_bytes("aac-eld-480.mp4", bytes.into(), None).unwrap();
+    let frame = FrameId(4);
+    let analysis = analyzer_decode::playback()
+        .audio()
+        .decode_audio(&session, frame)
+        .unwrap()
+        .analysis();
+    let (mut engine, result) = engine(session, frame, analysis);
+    let mut ui = Audio::default();
+    for (sample, records) in [(359, &[3, 2, 1][..]), (360, &[3, 2][..])] {
+        engine.reduce(AppCommand::SetAudioSample(Some(sample)));
+        let tab = engine.active_tab();
+        let Ok(view) = ui.view(tab, Some(&result)) else {
+            panic!("AAC-ELD frame analysis");
+        };
+        let mut ids = Evidence::new(&view)
+            .origins
+            .iter()
+            .filter(|part| part.kind == "Synthesis history")
+            .map(|part| part.origin.frame_id.0)
+            .collect::<Vec<_>>();
+        ids.dedup();
+        assert_eq!(ids, records);
+    }
+}
+
+#[test]
 fn time_scaling_distinguishes_delayed_pcm_from_an_overlap_tail() {
     let bytes = include_bytes!("../../../decode/tests/transient.eac3").repeat(3);
     let session = Inputs::from_bytes("transient.eac3", bytes.into(), None).unwrap();

@@ -136,7 +136,7 @@ fn open_decoder(config: &[u8]) -> Result<Decoder, AudioIssue> {
     // A capture can start mid-stream without the preceding window shape.
     // Use the sine left half for an unprimed seek, as in FFmpeg. A warm
     // decoder always uses the previous block's signalled right half.
-    Ok(Decoder::new(checked_config(config)?).with_initial_sine_window())
+    Ok(Decoder::tracking_windows(checked_config(config)?).with_initial_sine_window())
 }
 
 // PNS needs the same noise realization on a seek and during continuous
@@ -591,6 +591,50 @@ mod tests {
                 let (id, expected) = &decoded[index];
                 let sample = seeking.decode_audio(&session, *id).unwrap();
                 assert_seek_matches(&sample, expected);
+                let analysis = sample.analysis();
+                let boundary = if profile == Ld { 5 * n / 8 } else { 3 * n / 4 };
+                for channel in 0..2 {
+                    for offset in [boundary - 1, boundary] {
+                        let page = analysis.region_page(Some(channel), Some(offset), 0, 1);
+                        if profile == EldSbr {
+                            assert!(page.window.is_none());
+                            continue;
+                        }
+                        let window = page.window.unwrap();
+                        assert_eq!(window.channel, channel);
+                        if profile == Eld {
+                            let depth = index.min(if offset < 3 * n / 4 { 3 } else { 2 });
+                            let mut records = window
+                                .previous
+                                .iter()
+                                .flat_map(|part| part.sources.iter().map(|s| s.frame_id))
+                                .collect::<Vec<_>>();
+                            records.dedup();
+                            assert_eq!(
+                                records,
+                                (1..=depth)
+                                    .map(|back| decoded[index - back].0)
+                                    .collect::<Vec<_>>()
+                            );
+                            assert!(window.current.sources.iter().all(|s| s.frame_id == *id));
+                        } else if index == 0 {
+                            assert!(window.previous.is_none());
+                        } else {
+                            // Read the controlling bit from the previous physical
+                            // packet. Low overlap ends early even on a warm seek.
+                            let selector = window
+                                .current
+                                .sources
+                                .iter()
+                                .find(|s| s.frame_id == decoded[index - 1].0)
+                                .unwrap();
+                            assert_eq!(selector.bits.end - selector.bits.start, 1);
+                            let bit = selector.bits.start as usize;
+                            let low = session.source.as_slice()[bit / 8] & (0x80 >> (bit % 8)) != 0;
+                            assert_eq!(window.previous.is_some(), !low || offset < boundary);
+                        }
+                    }
+                }
                 assert!(
                     sample
                         .probe
@@ -1501,6 +1545,14 @@ mod tests {
                     .unwrap()
                     .sources
             };
+            assert_eq!(probe.windows.len(), 2);
+            for (channel, peer) in [(0, both_streams), (1, expected.is_some())] {
+                let window = probe.windows.iter().find(|w| w.channel == channel).unwrap();
+                assert!(window.previous.is_none());
+                let sources = &window.current.sources;
+                assert!(sources.contains(own(channel).last().unwrap()));
+                assert_eq!(sources.contains(own(1 - channel).last().unwrap()), peer);
+            }
             let mut shared = probe
                 .regions
                 .iter()
@@ -2084,6 +2136,73 @@ mod tests {
     }
 
     #[test]
+    fn pcm_to_analysis_and_random_access_recover_the_same_window_in_each_byte_domain() {
+        for session in [
+            adts(),
+            analyzer_inputs::Inputs::from_bytes("tones.flv", build_demo_flv_bytes(), None).unwrap(),
+        ] {
+            let mut continuous = AacDecoder::default();
+            let frames = session
+                .frames
+                .iter()
+                .filter(|f| f.kind == FrameKind::Audio)
+                .take(5)
+                .collect::<Vec<_>>();
+            assert_eq!(frames.len(), 5);
+            for (index, frame) in frames.iter().enumerate() {
+                if index % 2 == 0 {
+                    let pcm = continuous
+                        .decode_request(&session, frame.id, AudioPurpose::Pcm, &mut || false)
+                        .unwrap();
+                    assert!(pcm.probe.is_none());
+                    continue;
+                }
+                let chunk = continuous.decode_audio(&session, frame.id).unwrap();
+                let seek = decode(&session, frame.id);
+                assert_eq!(
+                    chunk.probe.as_ref().unwrap().windows,
+                    seek.probe.unwrap().windows
+                );
+                let analysis = chunk.analysis();
+                for channel in 0..2 {
+                    for offset in 0..1024 {
+                        let page = analysis.region_page(Some(channel), Some(offset), 0, 1);
+                        let w = page
+                            .window
+                            .expect("measured head and tail must reproduce the sample");
+                        let tail = w.previous.as_ref().map_or(0., |part| part.value as f32);
+                        assert_eq!(
+                            w.current.value as f32 + tail,
+                            chunk.samples[2 * offset + channel]
+                        );
+                    }
+                }
+                for w in &chunk.probe.as_ref().unwrap().windows {
+                    let prior = frames[index - 1];
+                    assert!(
+                        w.previous
+                            .iter()
+                            .flat_map(|part| part.sources.iter())
+                            .all(|s| s.frame_id == prior.id)
+                    );
+                    for s in w
+                        .current
+                        .sources
+                        .iter()
+                        .chain(w.previous.iter().flat_map(|part| part.sources.iter()))
+                    {
+                        assert!(s.frame_id == frame.id || s.frame_id == prior.id);
+                        let payload = &session.frame(s.frame_id).unwrap().payload_range;
+                        assert!(s.bits.start >= payload.start as u64 * 8);
+                        assert!(s.bits.end <= payload.end as u64 * 8);
+                        assert!(!s.bits.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn real_stereo_aac_matches_across_adts_flv_and_seeks() {
         let adts = adts();
         let mut continuous = AacDecoder::default();
@@ -2277,10 +2396,23 @@ mod tests {
             .unwrap();
         assert!(pcm.probe.is_none());
         assert_eq!(pcm.samples, chunk.samples);
+        let analysis = chunk.analysis();
         let probe = chunk.probe.unwrap();
         let view = audio::expanded_unit(&source, id);
         let mut sequential = AacDecoder::default();
-        for (i, start) in block_starts.into_iter().enumerate() {
+        for (i, &start) in block_starts.iter().enumerate() {
+            let window = analysis
+                .region_page(Some(0), Some(i * 1024 + 512), 0, 1)
+                .window
+                .unwrap();
+            assert!(window.first_sample >= i * 1024);
+            assert_eq!(window.previous.is_some(), i != 0);
+            if let Some(part) = window.previous {
+                assert!(!part.sources.is_empty());
+                assert!(part.sources.iter().all(|s| s.frame_id == id
+                    && s.bits.start >= (block_starts[i - 1] * 8) as u64
+                    && s.bits.end <= (start * 8) as u64));
+            }
             let expected = sequential
                 .decode_audio(&original, FrameId(i as u32))
                 .unwrap();
@@ -2300,7 +2432,18 @@ mod tests {
                         && region.samples == (i * 1024..(i + 1) * 1024))
             );
         }
-        assert_seek_matches(&decode(&source, FrameId(1)), &decode(&original, FrameId(3)));
+        let next = decode(&source, FrameId(1));
+        assert_seek_matches(&next, &decode(&original, FrameId(3)));
+        let tail = next
+            .analysis()
+            .region_page(Some(1), Some(512), 0, 1)
+            .window
+            .unwrap()
+            .previous
+            .unwrap();
+        assert!(tail.sources.iter().all(|s| s.frame_id == id
+            && s.bits.start >= (block_starts[2] * 8) as u64
+            && s.bits.end <= (size * 8) as u64));
     }
 
     #[test]
@@ -2314,6 +2457,26 @@ mod tests {
         let session = analyzer_inputs::Inputs::from_bytes("protected.aac", data, None).unwrap();
         let chunk = decode(&session, FrameId(0));
         assert_eq!(chunk.samples, vec![0.; 2048]);
+        let analysis = chunk.analysis();
+        let second = analysis
+            .region_page(Some(0), Some(1024), 0, 1)
+            .window
+            .unwrap();
+        let prev = second.previous.unwrap();
+        assert_eq!(prev.value, 0.);
+        assert!(
+            prev.sources
+                .iter()
+                .all(|s| s.frame_id == FrameId(0) && s.bits.start >= 88 && s.bits.end <= 120)
+        );
+        assert!(second.current.sources.iter().any(|s| s.bits == (106..107)));
+        assert!(
+            second
+                .current
+                .sources
+                .iter()
+                .all(|s| s.bits == (106..107) || s.bits.start >= 136 && s.bits.end <= 168)
+        );
         let probe = chunk.probe.unwrap();
         assert_eq!(probe.sources[0].bits, 88..91);
         assert_eq!(probe.sources[1].bits, 136..139);
@@ -2359,7 +2522,7 @@ mod tests {
                     *peak = peak.max(sample.abs());
                 }
             }
-            let probe = chunk.probe.unwrap();
+            let probe = chunk.probe.as_ref().unwrap();
             let region = |label: &str| probe.regions.iter().find(|r| r.label == label).unwrap();
             assert_eq!(region("CCE 0 → FL").series[0].values, [1.]);
             let right = region("CCE 0 → FR");
@@ -2370,12 +2533,25 @@ mod tests {
                     .contains(&("Coupling point", "After TNS".into()))
             );
             if id == 0 {
-                assert!(
-                    right
-                        .sources
-                        .iter()
-                        .any(|s| s.bits.contains(&field.span.start.to_wire_bits()))
-                );
+                let gain = field.span.start.to_wire_bits();
+                assert!(right.sources.iter().any(|s| s.bits.contains(&gain)));
+                for channel in 0..2 {
+                    let page = chunk
+                        .analysis()
+                        .region_page(Some(channel), Some(512), 0, 16);
+                    let cites = |s: &analyzer_playback::AudioOrigin| s.bits.contains(&gain);
+                    assert_eq!(
+                        page.indices
+                            .iter()
+                            .flat_map(|&i| &probe.regions[i].sources)
+                            .any(cites),
+                        channel == 1
+                    );
+                    assert_eq!(
+                        page.window.unwrap().current.sources.iter().any(cites),
+                        channel == 1
+                    );
+                }
             }
         }
         // Independent FFmpeg f32le peak measurements on the four records.

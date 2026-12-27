@@ -317,6 +317,77 @@ const LD_SINE: [u8; 6] = [0x0b, 0x40, 0x04, 0x21, 0x08, 0];
 const LD_LOW_OVERLAP: [u8; 6] = [0x0b, 0x41, 0x04, 0x21, 0x08, 0];
 
 #[test]
+fn low_overlap_support_and_selector_survive_pcm_preroll() {
+    for (byte, n) in [(0x89, 512), (0x8d, 480)] {
+        let asc = AudioSpecificConfig::parse(&[0xb9, byte, 0]).unwrap();
+        let config = AacCoreConfig::try_from(&asc).unwrap();
+        let mut decoder = Decoder::tracking_windows(config);
+        let sine = Bytes::from_static(&LD_SINE);
+        let low = Bytes::from_static(&LD_LOW_OVERLAP);
+        let cold = decoder.decode(low.clone()).unwrap();
+        let first = &cold.channels[0].windows[0];
+        assert_eq!(first.samples, 0..3 * n / 8);
+        assert_eq!(
+            first.current,
+            [WindowInput {
+                inputs_back: 0,
+                bits: 13..16
+            }]
+        );
+        assert!(first.previous.is_empty());
+        let excerpt = Decoder::tracking_windows(config)
+            .with_initial_sine_window()
+            .decode(low)
+            .unwrap();
+        assert_eq!(excerpt.channels[0].windows[0].samples, 0..n);
+        decoder.reset();
+        decoder
+            .decode_pcm(Bytes::from_static(&LD_LOW_OVERLAP))
+            .unwrap();
+        let decoded = decoder.decode(sine.clone()).unwrap();
+        let ch = &decoded.channels[0];
+        let [lead, ramp, rest] = ch.windows.as_slice() else {
+            panic!("expected three low-overlap intervals");
+        };
+        assert_eq!(lead.samples, 0..3 * n / 8);
+        assert_eq!(ramp.samples, 3 * n / 8..5 * n / 8);
+        assert_eq!(rest.samples, 5 * n / 8..n);
+        let shape = WindowInput {
+            inputs_back: 1,
+            bits: 15..16,
+        };
+        assert_eq!(
+            lead.current,
+            [
+                WindowInput {
+                    inputs_back: 0,
+                    bits: 13..15
+                },
+                shape.clone()
+            ]
+        );
+        for window in [ramp, rest] {
+            assert!(window.current.contains(&shape));
+            assert!(window.current.contains(&WindowInput {
+                inputs_back: 0,
+                bits: ch.bits.clone()
+            }));
+        }
+        assert!(!lead.previous.is_empty());
+        assert_eq!(lead.previous, ramp.previous);
+        assert!(rest.previous.is_empty());
+        assert!(ch.windowed[lead.samples.clone()].iter().all(|v| *v == 0.));
+        assert!(ch.overlap[rest.samples.clone()].iter().all(|v| *v == 0.));
+        decoder.reset();
+        let cold = decoder.decode(sine.clone()).unwrap();
+        assert!(cold.channels[0].windows[0].previous.is_empty());
+        let plain = Decoder::new(config).decode(sine).unwrap();
+        assert!(plain.channels[0].windows.is_empty());
+        assert_eq!(cold.pcm, plain.pcm);
+    }
+}
+
+#[test]
 fn ld_ramps_and_shape_changes_match_the_single_line_transform() {
     for (frame_byte, n) in [(0x89, 512usize), (0x8d, 480)] {
         let asc = AudioSpecificConfig::parse(&[0xb9, frame_byte, 0]).unwrap();
@@ -1087,14 +1158,42 @@ fn every_short_transform_matches_a_cosine_in_its_own_time_interval() {
         for i in 0..8 {
             put(&mut b, 5, 16 + (i % 2));
         }
-        let mut decoder = Decoder::new(config(1, small));
-        let out = decoder.decode(finish(b)).unwrap();
+        let mut decoder = Decoder::tracking_windows(config(1, small));
+        let bytes = finish(b);
+        let out = decoder.decode(bytes.clone()).unwrap();
         let n = decoder.samples_per_frame() / 8;
         let ch = &out.channels[0];
         assert_eq!(ch.window_groups, [8]);
         assert_eq!(ch.bands.len(), 8);
         let pad = (7 * n) / 2;
         assert!(ch.windowed[..pad].iter().all(|v| *v == 0.));
+        assert!(ch.windows.iter().all(|w| w.previous.is_empty()));
+        let next = decoder.decode(bytes).unwrap();
+        let [lead, ramp, rest] = next.channels[0].windows.as_slice() else {
+            panic!("expected switched head, ramp and current-only samples");
+        };
+        assert_eq!(lead.samples, 0..pad);
+        assert_eq!(
+            lead.current,
+            [WindowInput {
+                inputs_back: 0,
+                bits: 16..18
+            }]
+        );
+        assert_eq!(ramp.samples, pad..pad + n);
+        assert_eq!(rest.samples, pad + n..8 * n);
+        let selector = WindowInput {
+            inputs_back: 1,
+            bits: 18..19,
+        };
+        assert!(ramp.current.contains(&selector));
+        assert!(!rest.current.contains(&selector));
+        assert_eq!(lead.previous, ramp.previous);
+        assert!(ramp.previous.contains(&WindowInput {
+            inputs_back: 1,
+            bits: ch.bits.clone()
+        }));
+        assert!(rest.previous.is_empty());
         for i in 0..8 {
             assert_eq!(ch.bands[i].window as usize, i);
             assert_eq!(ch.bands[i].lines, i * n..i * n + 4);
@@ -1149,7 +1248,7 @@ fn eld_asymmetric_filter_carries_three_periods_only_on_success() {
         let plain = BlockPrefix::decode_with_exact(line.clone(), first).unwrap();
         assert_eq!(shallow.parsed.unwrap(), plain);
         assert_eq!(plain.header, Header::EldSingle(Single { global_gain: 180 }));
-        let mut decoder = Decoder::new(config);
+        let mut decoder = Decoder::tracking_windows(config);
         let frame = decoder.decode_inspected(line.clone()).unwrap();
         assert_eq!(frame.profile, OutputProfile::Eld);
         let tree = frame.tree.unwrap();
@@ -1174,6 +1273,15 @@ fn eld_asymmetric_filter_carries_three_periods_only_on_success() {
         assert_eq!(ch.tag, None);
         assert_eq!(ch.header_bits, 0..0);
         assert_eq!(ch.bits, 0..30);
+        assert_eq!(ch.window_bits, None);
+        assert_eq!(
+            ch.windows[0].current,
+            [WindowInput {
+                inputs_back: 0,
+                bits: 0..30
+            }]
+        );
+        assert!(ch.windows[0].previous.is_empty());
         assert_eq!(ch.bands[0].bits, 25..30);
         assert_eq!(&ch.quantized[..4], &[1, 0, 0, 0]);
         assert_eq!(ch.imdct.len(), 15 * n / 4);
@@ -1206,6 +1314,24 @@ fn eld_asymmetric_filter_carries_three_periods_only_on_success() {
             expected.resize(n, 0.);
             assert_eq!(frame.channels[0].overlap, expected);
             assert_eq!(frame.pcm, expected);
+            let spans = &frame.channels[0].windows;
+            let first = &spans[0];
+            assert_eq!(first.previous.len(), period);
+            assert_eq!(
+                first.previous[period - 1],
+                WindowInput {
+                    inputs_back: period,
+                    bits: 0..30
+                }
+            );
+            if period == 3 {
+                assert_eq!(spans.len(), 2);
+                assert_eq!(first.samples, 0..3 * n / 4);
+                assert_eq!(spans[1].samples, 3 * n / 4..n);
+                assert_eq!(spans[1].previous, first.previous[..2]);
+            } else {
+                assert_eq!(first.samples, 0..n);
+            }
         }
         assert_eq!(decoder.decode_pcm(silence.clone()).unwrap(), vec![0.; n]);
         assert_eq!(decoder.decode_pcm(line.clone()).unwrap(), frame.pcm);

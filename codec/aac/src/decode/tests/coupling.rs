@@ -24,7 +24,7 @@ fn programmed(bytes: &[u8]) -> Decoder {
 #[test]
 fn auxiliary_channel_reaches_only_the_signalled_pair_in_a_surround_program() {
     let bytes = Bytes::from_static(SURROUND);
-    let mut decoder = programmed(&bytes[9..]);
+    let mut decoder = Decoder::tracking_windows(programmed(&bytes[9..]).config());
     let report = decoder.inspect_adts(bytes.clone());
     assert_eq!(report.parsed.unwrap().crc_check, Some(0x8844));
     check_tree(&report.tree, bytes.len());
@@ -55,6 +55,23 @@ fn auxiliary_channel_reaches_only_the_signalled_pair_in_a_surround_program() {
     assert_eq!(cce.targets[1].channels, [1]);
     assert_eq!(cce.targets[1].bits, 303..307);
     assert_eq!(cce.targets[1].gains, [2.]);
+    for (index, ch) in rendered.channels.iter().enumerate() {
+        let inputs = &ch.windows[0].current;
+        assert_eq!(
+            inputs.contains(&WindowInput {
+                inputs_back: 0,
+                bits: 256..303
+            }),
+            index < 2
+        );
+        assert_eq!(
+            inputs.contains(&WindowInput {
+                inputs_back: 0,
+                bits: 303..307
+            }),
+            index == 1
+        );
+    }
     assert_eq!(cce.source.quantized[40], 1);
     assert_eq!(cce.source.spectrum[40], 2f32.powi(22));
     assert_eq!(rendered.channels[1].spectrum[40], 2f32.powi(23));
@@ -85,13 +102,16 @@ fn filter_coupling_order_changes_pcm_and_independent_sources_have_their_own_over
         (after, CouplingPoint::AfterTns, 0.007963801, 0.095645905),
         (time, CouplingPoint::TimeDomain, 0.007963801, 0.095645905),
     ] {
-        let mut decoder = programmed(&data);
+        let mut decoder = Decoder::tracking_windows(programmed(&data).config());
         let bytes = Bytes::copy_from_slice(&data);
         let first = decoder.decode_inspected(bytes.clone()).unwrap();
         check_tree(&first.tree.unwrap(), data.len());
         let second = decoder.decode(bytes.clone()).unwrap();
         let source = &first.coupling[0].source;
         assert_eq!(first.coupling[0].point, point);
+        for ch in &second.channels {
+            assert_eq!(ch.windows.is_empty(), point == CouplingPoint::TimeDomain);
+        }
         assert!((first.pcm[2 * 612] - sample).abs() < 1e-7);
         assert!((second.pcm[2 * (1101 - 1024)] - next).abs() < 1e-7);
         assert_eq!(first.channels[0].tns_filters[0].lines, 0..48);

@@ -1230,6 +1230,16 @@ to three future periods. Retain that history in the decoder and reconstruct it
 on seek. Check ELD extensions and error resilience before interpreting a
 core-only element.
 
+For LC, LD and core ELD, keep source ranges with the filterbank tails even
+during PCM preroll. The core tracks the effective left window, switched
+support intervals and contributing channel streams. ELD's third tail ends
+at three quarters of the block. In ADTS, several raw blocks may refer to
+the same physical input. The codec measures their offsets from the start
+of the payload and excludes CRC words. The adapter resolves each interval
+against the original record and its fragments. Expose a two-term sum only
+when overlap-add is the final stage for that speaker. Independent time-domain
+coupling, QMF and spatial synthesis retain their own stage evidence.
+
 For LD-SBR the ordered full-range elements own one header each. Read their
 payloads after the core and before the ER tail, including a separate CRC
 when signalled. A payload can replace its configuration header. Keep the

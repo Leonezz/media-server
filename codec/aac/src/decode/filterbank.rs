@@ -2,6 +2,7 @@
 //! half-windows depend on the coefficient count, never on a particular stream.
 
 mod eld;
+pub(super) mod origins;
 
 use std::{f64::consts::PI, sync::OnceLock};
 
@@ -13,6 +14,19 @@ pub(super) struct Overlap {
     pub tag: Option<u8>,
     pub samples: Vec<f32>,
     shape: WindowShape,
+    origins: Option<origins::History>,
+}
+
+// Both the synthesis kernel and its support intervals use the same
+// centred ramps (ISO/IEC 14496-3 §4.6.11).
+fn switched_ramp(n: usize) -> std::ops::Range<usize> {
+    let short = n / 8;
+    (n - short) / 2..(n + short) / 2
+}
+
+fn low_overlap_ramp(n: usize) -> std::ops::Range<usize> {
+    let ramp = n / 4;
+    (n - ramp) / 2..(n + ramp) / 2
 }
 
 struct Transform {
@@ -61,11 +75,10 @@ impl Transform {
     fn alternate_window(n: usize) -> Vec<f32> {
         if matches!(n, 512 | 480) {
             // AAC-LD: flat tails around a quarter-length sine ramp.
-            let ramp = n / 4;
-            let start = (n - ramp) / 2;
+            let ramp = low_overlap_ramp(n);
             let mut window = vec![0.; n];
-            window[start..start + ramp].copy_from_slice(&Self::for_size(ramp).sine);
-            window[start + ramp..].fill(1.);
+            window[ramp.clone()].copy_from_slice(&Self::for_size(ramp.len()).sine);
+            window[ramp.end..].fill(1.);
             return window;
         }
         let alpha = if n <= 128 { 6. } else { 4. };
@@ -239,7 +252,19 @@ pub(super) fn synthesize(
         tag: ch.tag,
         samples,
         shape: ch.window_shape,
+        origins: None,
     }
+}
+
+fn left_shape(
+    ch: &ChannelEvidence,
+    previous: Option<&Overlap>,
+    initial: Option<WindowShape>,
+) -> WindowShape {
+    previous
+        .map(|s| s.shape)
+        .or(initial)
+        .unwrap_or(ch.window_shape)
 }
 
 fn symmetric(
@@ -248,12 +273,10 @@ fn symmetric(
     initial: Option<WindowShape>,
 ) -> (Vec<f32>, Vec<f32>) {
     let n = ch.spectrum.len();
-    let short = n / 8;
-    let inset = (n - short) / 2;
-    let previous_shape = previous
-        .map(|s| s.shape)
-        .or(initial)
-        .unwrap_or(ch.window_shape);
+    let ramp = switched_ramp(n);
+    let short = ramp.len();
+    let inset = ramp.start;
+    let previous_shape = left_shape(ch, previous, initial);
     let mut windowed = vec![0.; 2 * n];
     let mut imdct = vec![0.; 2 * n];
     if ch.window_sequence == WindowSequence::EightShort {
