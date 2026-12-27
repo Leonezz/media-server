@@ -12,7 +12,7 @@ use wire_codec::{
 const FOOTER_BYTES: usize = 2;
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::RFC9639, syntax = "9", doc = "One bounded audio frame.")]
+#[wire(name="flac_frame",spec = media_standards::RFC9639, syntax = "9", doc = "One bounded audio frame.")]
 #[wire_scope(
     body,
     local,

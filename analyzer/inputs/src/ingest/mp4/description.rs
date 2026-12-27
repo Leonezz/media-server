@@ -3,9 +3,10 @@
 //! Locality and protection take precedence over every codec decision.
 use std::{ops::Range, sync::Arc};
 
+use super::{FlacConfig, file_audio::FileAudio};
 use codec_ac3::Eac3Config;
 use wire_codec::WireDecode;
-use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
+use yams_diagnostics::{Diagnostic, Reason, reason, typed_causes, with_context};
 
 use codec_common::audio::AudioCodecCommon;
 use codec_common::video::VideoCodecCommon;
@@ -36,11 +37,11 @@ pub struct Mp4Description {
 }
 
 /// File-only descriptions have already passed locality, protection and
-/// handler checks. A parsed dec3 is shared across all uses of that slot.
+/// handler checks. Audio configuration is shared across all uses of a slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Local {
     ProRes,
-    Eac3(Arc<Eac3Config>),
+    Audio(FileAudio),
     Av2(Arc<super::av2::Description>),
 }
 
@@ -50,10 +51,22 @@ impl Mp4Description {
         self.local.is_some()
     }
 
-    pub fn eac3_config(&self) -> Option<&Eac3Config> {
+    pub(super) fn file_audio(&self) -> Option<&FileAudio> {
         match self.local.as_ref()? {
-            Local::Eac3(config) => Some(config),
-            Local::ProRes | Local::Av2(_) => None,
+            Local::Audio(config) => Some(config),
+            _ => None,
+        }
+    }
+    pub fn eac3_config(&self) -> Option<&Eac3Config> {
+        match self.file_audio()? {
+            FileAudio::Eac3(config) => Some(config),
+            _ => None,
+        }
+    }
+    pub fn flac_config(&self) -> Option<&FlacConfig> {
+        match self.file_audio()? {
+            FileAudio::Flac(config) => Some(config),
+            _ => None,
         }
     }
 
@@ -107,6 +120,18 @@ pub(super) enum LocalDescriptionError {
     #[error("Invalid E-AC-3 configuration")]
     #[context(from = codec_ac3::Ac3Error, diagnostic)]
     Dec3,
+    #[error("Invalid FLAC metadata")]
+    #[context(from=codec_flac::FlacError,diagnostic)]
+    Flac,
+    #[error("FLAC audio sample entry disagrees with STREAMINFO")]
+    FlacEntry {
+        entry_channels: u16,
+        channels: u16,
+        entry_bits: u16,
+        bits: u16,
+        entry_hz: u32,
+        hz: u32,
+    },
     #[error("E-AC-3 sample rates disagree")]
     Rate { entry_hz: u32, dec3_hz: u32 },
     #[error("Invalid visual sample entry")]
@@ -118,10 +143,44 @@ pub(super) enum LocalDescriptionError {
     },
 }
 
+impl LocalDescriptionError {
+    pub(super) fn status(&self) -> Mp4DescriptionStatus {
+        if typed_causes::<codec_flac::FlacError>(self).any(|cause| {
+            matches!(
+                cause,
+                codec_flac::FlacError::NonAudio
+                    | codec_flac::FlacError::MaskUnknown(_)
+                    | codec_flac::FlacError::MetadataCount(_)
+                    | codec_flac::FlacError::MetadataBytes(_)
+            )
+        }) {
+            return Mp4DescriptionStatus::Unsupported;
+        }
+        Mp4DescriptionStatus::Invalid
+    }
+}
+
 impl Diagnostic for LocalDescriptionError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::Dec3(source) => source.diagnostic_or("mp4.dec3"),
+            Self::Flac(source) => source.diagnostic_or("mp4.flac_metadata"),
+            Self::FlacEntry {
+                entry_channels,
+                channels,
+                entry_bits,
+                bits,
+                entry_hz,
+                hz,
+            } => reason!(
+                "mp4.flac_entry",
+                entry_channels = *entry_channels,
+                channels = *channels,
+                entry_bits = *entry_bits,
+                bits = *bits,
+                entry_hz = *entry_hz,
+                hz = *hz
+            ),
             Self::Rate { entry_hz, dec3_hz } => {
                 reason!("mp4.eac3_rate", entry_hz = *entry_hz, dec3_hz = *dec3_hz)
             }
@@ -172,7 +231,7 @@ fn eac3(
     if entry_hz != dec3_hz {
         return Err(LocalDescriptionError::Rate { entry_hz, dec3_hz });
     }
-    Ok(Local::Eac3(Arc::new(config)))
+    Ok(Local::Audio(FileAudio::Eac3(Arc::new(config))))
 }
 
 fn check_visual(
@@ -217,11 +276,23 @@ pub(super) fn classify(
     };
     let status = match entry {
         _ if matches!(failure, Some(Mp4AdapterError::NonLocalData { .. })) => Status::NonLocal,
-        _ if extent.error.is_some() => Status::Invalid,
-        Some(SampleEntry::Encrypted { .. }) => Status::Encrypted,
-        Some(SampleEntry::Unknown { .. } | SampleEntry::Vvc { .. } | SampleEntry::Flac { .. }) => {
+        _ if extent.error.as_ref().is_some_and(|e| {
+            typed_causes::<mp4_formats::errors::Mp4FormatError>(e).any(|cause| {
+                matches!(
+                    cause,
+                    mp4_formats::errors::Mp4FormatError::UnsupportedVersion {
+                        box_type: mp4_formats::fourcc::FourCC::DFLA,
+                        ..
+                    }
+                )
+            })
+        }) =>
+        {
             Status::Unsupported
         }
+        _ if extent.error.is_some() => Status::Invalid,
+        Some(SampleEntry::Encrypted { .. }) => Status::Encrypted,
+        Some(SampleEntry::Unknown { .. } | SampleEntry::Vvc { .. }) => Status::Unsupported,
         // File-only decoders also need every essential transformation.
         _ if matches!(
             failure,
@@ -229,6 +300,12 @@ pub(super) fn classify(
         ) =>
         {
             Status::Unsupported
+        }
+        Some(SampleEntry::Flac { audio, dfla, .. }) => {
+            let config = check_handler(handler, HandlerType::Audio)
+                .and_then(|()| FlacConfig::parse(audio, dfla.metadata().clone()))
+                .map(|v| Local::Audio(FileAudio::Flac(Arc::new(v))));
+            return (codec, Admission::File(config));
         }
         Some(SampleEntry::Eac3 { audio, dec3, .. }) => {
             return (
@@ -259,14 +336,16 @@ pub(super) fn classify(
             return (codec, Admission::File(result));
         }
         _ if decoded.is_some() => Status::Supported,
-        _ if matches!(
-            failure,
-            Some(
-                Mp4AdapterError::UnsupportedCodec(_)
-                    | Mp4AdapterError::UnsupportedAudioObjectType { .. }
-                    | Mp4AdapterError::UnsupportedEsdsObjectType { .. }
-            )
-        ) =>
+        _ if failure.is_some_and(|e| {
+            typed_causes::<Mp4AdapterError>(e).any(|cause| {
+                matches!(
+                    cause,
+                    Mp4AdapterError::UnsupportedCodec(_)
+                        | Mp4AdapterError::UnsupportedAudioObjectType { .. }
+                        | Mp4AdapterError::UnsupportedEsdsObjectType { .. }
+                )
+            })
+        }) =>
         {
             Status::Unsupported
         }

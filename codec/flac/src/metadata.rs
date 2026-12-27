@@ -25,7 +25,7 @@ const MAX_BLOCKS: usize = 4096;
 /// most 4096 blocks and 64 MiB including the block headers. Use prefix mode
 /// when audio follows, and exact mode for a bounded configuration record.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(name="metadata",spec=media_standards::RFC9639,syntax="8",doc="A complete FLAC metadata sequence without the stream marker.")]
+#[wire(name="flac_metadata",spec=media_standards::RFC9639,syntax="8",doc="A complete FLAC metadata sequence without the stream marker.")]
 #[wire_scope(blocks, local, doc = "One metadata block in physical order.")]
 #[wire_scope(
     header,

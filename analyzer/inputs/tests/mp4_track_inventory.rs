@@ -1222,8 +1222,8 @@ fn audio_fragment(entry: SampleEntry) -> Vec<u8> {
     result
 }
 
-#[test]
-fn flac_preserves_native_metadata_and_isolates_invalid_descriptions() {
+mod flac {
+    use super::*;
     // FFmpeg, 65 stereo silent samples at 48 kHz. The FullBox prefix is not FLAC syntax.
     const METADATA: &[u8] = &[
         0x80, 0x00, 0x00, 0x22, 0x00, 0x41, 0x00, 0x41, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x0f, 0x0b,
@@ -1233,79 +1233,749 @@ fn flac_preserves_native_metadata_and_isolates_invalid_descriptions() {
     const FRAME: &[u8] = &[
         0xff, 0xf8, 0x6a, 0x18, 0x00, 0x40, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbf, 0x7c,
     ];
-    let flac = SampleEntry::Flac {
-        audio: AudioSampleEntryHeader::new(2, 48_000),
-        dfla: mp4_formats::boxes::FlacSpecificBox::try_new(Bytes::from_static(METADATA)).unwrap(),
-        btrt: None,
-        chnl: None,
-    };
-    let audio = |id, entry, delta: u32, size| {
-        make_track(
-            TrackHeaderBox::default_audio(id, u64::from(delta)),
-            HandlerType::Audio,
-            "Audio",
-            *b"und",
-            48_000,
-            u64::from(delta),
-            single_stbl(entry, vec![size], delta, 0),
+    // Same encoder, frame_size=65, a 144-sample stream with no seekback.
+    const NEXT: &[u8] = &[
+        0xff, 0xf8, 0x6a, 0x18, 1, 0x40, 0x57, 0, 0, 0, 0, 0, 0, 0xad, 0x4c,
+    ];
+    const SHORT: &[u8] = &[
+        0xff, 0xf8, 0x6a, 0x18, 2, 0x0d, 0x8c, 0, 0, 0, 0, 0, 0, 0x20, 0xe9,
+    ];
+    const TRACK: TrackId = TrackId(0);
+
+    fn entry(metadata: Bytes) -> SampleEntry {
+        SampleEntry::Flac {
+            audio: AudioSampleEntryHeader::new(2, 48000),
+            dfla: mp4_formats::boxes::FlacSpecificBox::try_new(metadata).unwrap(),
+            btrt: None,
+            chnl: None,
+        }
+    }
+    fn stream_info(total: u32) -> Vec<u8> {
+        let mut data = METADATA.to_vec();
+        data[18..22].copy_from_slice(&total.to_be_bytes());
+        data[22..].fill(0);
+        data
+    }
+    fn open(bytes: Bytes) -> analyzer_inputs::AnalysisSession {
+        analyzer_inputs::Inputs::from_bytes("samples.mp4", bytes, None).unwrap()
+    }
+    fn file(
+        metadata: Vec<u8>,
+        samples: &[(&[u8], u32)],
+        change: impl FnOnce(&mut MovieBox),
+    ) -> Bytes {
+        let sizes = samples.iter().map(|(raw, _)| raw.len() as u32).collect();
+        let mut stbl = single_stbl(entry(metadata.into()), sizes, 65, 0);
+        stbl.stts.entries = samples
+            .iter()
+            .map(|&(_, sample_delta)| SttsEntry {
+                sample_count: 1,
+                sample_delta,
+            })
+            .collect();
+        let duration = samples.iter().map(|&(_, dt)| u64::from(dt)).sum();
+        let mut movie = MovieBox {
+            mvhd: MovieHeaderBox::default(),
+            tracks: vec![make_track(
+                TrackHeaderBox::default_audio(1, duration),
+                HandlerType::Audio,
+                "Audio",
+                *b"und",
+                48000,
+                duration,
+                stbl,
+            )],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
+        };
+        change(&mut movie);
+        let payload = samples
+            .iter()
+            .flat_map(|(data, _)| data.iter().copied())
+            .collect::<Vec<_>>();
+        let offset = build_mp4(&movie, &payload).len() - payload.len();
+        movie.tracks[0].mdia.minf.stbl.stco.offsets[0] = offset as u64;
+        build_mp4(&movie, &payload)
+    }
+    fn fragmented(movie: &mut MovieBox) {
+        movie.mvex = Some(MovieExtendsBox {
+            mehd: None,
+            trexs: vec![TrackExtendsBox {
+                full_header: FullBoxHeader::new(0, 0),
+                track_id: 1,
+                default_sample_description_index: 1,
+                default_sample_duration: 65,
+                default_sample_size: 0,
+                default_sample_flags: SampleFlags::default(),
+            }],
+            leva: None,
+            treps: Vec::new(),
+        });
+    }
+
+    // Reuse the muxer's complete fragment structure. Supply an explicit
+    // duration, size and description so the sample does not depend on trex.
+    fn append_fragment(bytes: &mut Vec<u8>, slot: u32, dts: u64, raw: &[u8], duration: u32) {
+        use mp4_formats::boxes::{MovieFragmentBox, TrackFragmentDecodeTimeBox, TrunSample};
+        let template = audio_fragment(entry(Bytes::from_static(METADATA)));
+        let child = mp4_formats::header::parse_child_boxes(template.into())
+            .unwrap()
+            .into_iter()
+            .find(|c| c.header.box_type == FourCC::MOOF)
+            .unwrap();
+        let mut moof = MovieFragmentBox::decode_exact(child.payload).unwrap();
+        let traf = &mut moof.trafs[0];
+        traf.tfhd.track_id = 1;
+        traf.tfhd.sample_description_index = Some(slot);
+        traf.tfdt = Some(TrackFragmentDecodeTimeBox {
+            full_header: FullBoxHeader::new(1, 0),
+            base_media_decode_time: dts,
+        });
+        let run = &mut traf.truns[0];
+        run.full_header = FullBoxHeader::new(0, 0);
+        run.data_offset = Some(0);
+        run.samples = vec![TrunSample {
+            duration: Some(duration),
+            size: Some(raw.len() as u32),
+            flags: None,
+            composition_time_offset: None,
+        }];
+        let offset = encode_box(FourCC::MOOF, &moof).unwrap().len() + 8;
+        moof.trafs[0].truns[0].data_offset = Some(offset as i32);
+        bytes.extend(encode_box(FourCC::MOOF, &moof).unwrap());
+        bytes.extend(encode_raw_box(FourCC::MDAT, raw).unwrap());
+    }
+
+    #[test]
+    fn fragments_never_inherit_a_flat_sample_tables_tail_proof() {
+        for total in [0, 144] {
+            let mut bytes = file(stream_info(total), &[(FRAME, 65)], |_| {}).to_vec();
+            append_fragment(&mut bytes, 1, 65, NEXT, 65);
+            append_fragment(&mut bytes, 1, 130, SHORT, 14);
+            let s = open(bytes.into());
+            let ids = s.track_frames(TRACK);
+            assert_eq!(ids.len(), 4, "{:?}", s.diagnostics);
+            let first = s.mp4_flac_sample(ids[1]).expect("flat prefix");
+            assert_eq!(first.samples(), 0..65);
+            assert_eq!(first.boundary(), codec_flac::FrameBoundary::Interior);
+            assert_eq!(s.mp4_record(ids[1]).unwrap().audible_samples, Some(0..65));
+            assert_eq!(s.mp4_flac_sample(ids[2]).unwrap().samples(), 65..130);
+            assert!(
+                !s.frame(ids[3]).unwrap().is_corrupted,
+                "{:?}",
+                s.diagnostics
+            );
+            assert_eq!(
+                s.mp4_flac_sample(ids[3]).map(|p| p.samples()),
+                (total != 0).then_some(130..144)
+            );
+        }
+    }
+
+    #[test]
+    fn fragments_of_a_later_initialization_do_not_invalidate_a_flat_end() {
+        let mut data = file(
+            stream_info(0),
+            &[(FRAME, 65), (NEXT, 65), (SHORT, 14)],
+            |_| {},
         )
-    };
-    let mut movie = MovieBox {
-        mvhd: MovieHeaderBox::default(),
-        tracks: vec![
-            audio(1, flac, 65, FRAME.len() as u32),
-            audio(2, aac_entry(2, &[0x11, 0x90]), 1024, 4),
-        ],
-        mvex: None,
-        udta: None,
-        meta: None,
-        pssh: Vec::new(),
-    };
-    let payload = [FRAME, &[0x21, 0x10, 0x04, 0x60]].concat();
-    let offset = (build_mp4(&movie, &payload).len() - payload.len()) as u64;
-    movie.tracks[0].mdia.minf.stbl.stco.offsets[0] = offset;
-    movie.tracks[1].mdia.minf.stbl.stco.offsets[0] = offset + FRAME.len() as u64;
-    let bytes = build_mp4(&movie, &payload);
-    let open = |data| analyzer_inputs::Inputs::from_bytes("mixed.mp4", data, None).unwrap();
-    let s = open(bytes.clone());
-    let id = TrackId(0);
-    let desc = &s.mp4_descriptions(id)[0];
-    assert_eq!(desc.status, Mp4DescriptionStatus::Unsupported);
-    let record = desc.record.clone().unwrap();
-    assert_eq!(s.source.slice(record.clone()).unwrap(), METADATA);
-    assert_eq!(s.indexed_samples(id), 0);
-    assert_eq!(s.indexed_samples(TrackId(1)), 1);
-    assert!(
-        s.diagnostics
-            .iter()
-            .any(|d| d.code == "MP4_UNSUPPORTED_DESCRIPTION")
-    );
-    assert!(
-        !s.diagnostics
-            .iter()
-            .any(|d| d.code == "MP4_INVALID_DESCRIPTION")
-    );
-    assert_eq!(s.track_frames(id).len(), 1);
-    let sample = s.frame(s.track_frames(id)[0]).unwrap();
-    assert!(!sample.is_corrupted);
-    assert_eq!(s.source.slice(sample.payload_range.clone()).unwrap(), FRAME);
+        .to_vec();
+        data.extend(audio_fragment(aac_entry(2, &[0x11, 0x90])));
+        let s = open(data.into());
+        let ids = s.track_frames(TRACK);
+        let last = s.mp4_flac_sample(ids[3]).unwrap();
+        assert_eq!(last.samples(), 130..144);
+        assert_eq!(last.boundary(), codec_flac::FrameBoundary::Last);
+        assert_eq!(s.indexed_samples(TrackId(1)), 1);
+    }
 
-    let mut bad = bytes.to_vec();
-    bad[record.start - 1] = 1; // nonzero dfLa flags
-    let broken = open(bad.into());
-    assert_eq!(
-        broken.mp4_descriptions(id)[0].status,
-        Mp4DescriptionStatus::Invalid
-    );
-    assert!(
-        broken
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "MP4_INVALID_DESCRIPTION")
-    );
-    assert_eq!(broken.indexed_samples(TrackId(1)), 1);
+    #[test]
+    fn a_different_description_resets_native_numbering_and_the_return_binding() {
+        let mut bytes = file(stream_info(0), &[(FRAME, 65)], |movie| {
+            fragmented(movie);
+            movie.tracks[0]
+                .mdia
+                .minf
+                .stbl
+                .stsd
+                .entries
+                .push(entry(stream_info(65).into()));
+        })
+        .to_vec();
+        append_fragment(&mut bytes, 2, 65, FRAME, 65);
+        append_fragment(&mut bytes, 1, 130, FRAME, 65);
+        let s = open(bytes.into());
+        let ids = s.track_frames(TRACK);
+        assert_eq!(ids.len(), 6, "{:?}", s.diagnostics);
+        for (i, slot) in [1, 2, 1].into_iter().enumerate() {
+            let c = ids[2 * i];
+            let id = ids[2 * i + 1];
+            let record = s.mp4_record(id).unwrap();
+            assert_eq!(record.config, Some(c));
+            assert_eq!(record.source.description_index, slot);
+            let native = s.mp4_flac_sample(id).unwrap();
+            assert_eq!(native.samples(), 0..65);
+            assert_eq!(
+                native.boundary() == codec_flac::FrameBoundary::Last,
+                slot == 2
+            );
+        }
+    }
+
+    fn packet(template: &[u8], update: impl FnOnce(&mut [u8])) -> Vec<u8> {
+        let mut p = template.to_vec();
+        update(&mut p[..6]);
+        p[6] = wire_codec::crc::crc8_07(0, &p[..6]);
+        let n = p.len() - 2;
+        let crc = wire_codec::crc::crc16_8005(0, &p[..n]);
+        p[n..].copy_from_slice(&crc.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn unconfirmed_short_block_does_not_reset_native_numbering() {
+        let short = packet(SHORT, |p| p[4] = 1);
+        let jump = packet(FRAME, |p| p[4] = 2);
+        for next in [FRAME, jump.as_slice()] {
+            let s = open(file(
+                stream_info(0),
+                &[(FRAME, 65), (&short, 14), (next, 65)],
+                fragmented,
+            ));
+            let ids = s.track_frames(TRACK);
+            assert!(s.mp4_flac_sample(ids[1]).is_some());
+            assert!(s.mp4_flac_sample(ids[2]).is_none());
+            assert!(!s.frame(ids[2]).unwrap().is_corrupted);
+            assert!(
+                s.diagnostics
+                    .iter()
+                    .any(|d| d.code == "MP4_FLAC_BOUNDARY_UNKNOWN" && d.frame_id == Some(ids[2]))
+            );
+            assert!(s.frame(ids[3]).unwrap().is_corrupted);
+            assert!(s.mp4_flac_sample(ids[3]).is_none());
+            assert!(
+                s.diagnostics
+                    .iter()
+                    .any(|d| d.code == "MP4_INVALID_SAMPLE" && d.frame_id == Some(ids[3]))
+            );
+        }
+    }
+
+    #[test]
+    fn errors_after_a_short_block_do_not_start_a_new_numbering_epoch() {
+        let short = packet(SHORT, |p| p[4] = 1);
+        let mut broken = FRAME.to_vec();
+        *broken.last_mut().unwrap() ^= 1;
+        for total in [0, 79] {
+            for first in [FRAME, broken.as_slice()] {
+                let mut bytes = file(stream_info(total), &[(FRAME, 65), (&short, 14)], |m| {
+                    fragmented(m);
+                    m.tracks[0]
+                        .mdia
+                        .minf
+                        .stbl
+                        .stsd
+                        .entries
+                        .push(entry(stream_info(65).into()));
+                })
+                .to_vec();
+                append_fragment(&mut bytes, 1, 79, first, 65);
+                append_fragment(&mut bytes, 1, 144, FRAME, 65);
+                // Only an actual configuration change can start this new run.
+                append_fragment(&mut bytes, 2, 209, FRAME, 65);
+                let s = open(bytes.into());
+                let ids = s.track_frames(TRACK);
+                assert_eq!(ids.len(), 7, "{:?}", s.diagnostics);
+                assert_eq!(s.mp4_flac_sample(ids[2]).is_some(), total != 0);
+                for id in [ids[3], ids[4]] {
+                    assert!(
+                        s.frame(id).unwrap().is_corrupted,
+                        "frame {id:?}, total {total}"
+                    );
+                    assert!(s.mp4_flac_sample(id).is_none());
+                    assert_eq!(s.mp4_record(id).unwrap().audible_samples, Some(0..0));
+                }
+                assert_eq!(s.mp4_flac_sample(ids[6]).unwrap().samples(), 0..65);
+            }
+        }
+    }
+
+    #[test]
+    fn variable_block_numbers_cannot_extend_a_short_tail_even_when_contiguous() {
+        let mut metadata = stream_info(0);
+        metadata[5] = 64; // variable block sizes 64..=65
+        let short = packet(SHORT, |p| {
+            p[1] = 0xf9;
+            p[4] = 0;
+        });
+        let next = packet(FRAME, |p| {
+            p[1] = 0xf9;
+            p[4] = 14;
+        });
+        let later = packet(FRAME, |p| {
+            p[1] = 0xf9;
+            p[4] = 79;
+        });
+        let s = open(file(
+            metadata,
+            &[(&short, 14), (&next, 65), (&later, 65)],
+            fragmented,
+        ));
+        let ids = s.track_frames(TRACK);
+        assert!(!s.frame(ids[1]).unwrap().is_corrupted);
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.code == "MP4_FLAC_BOUNDARY_UNKNOWN" && d.frame_id == Some(ids[1]))
+        );
+        for id in [ids[2], ids[3]] {
+            assert!(s.frame(id).unwrap().is_corrupted);
+            assert!(s.mp4_flac_sample(id).is_none());
+        }
+    }
+
+    #[test]
+    fn streaming_without_mvex_cannot_assume_the_flat_table_ends_the_stream() {
+        use analyzer_inputs::{
+            ByteSource,
+            ingest::{
+                IngestDraft,
+                mp4::{Mp4Stream, push_box},
+            },
+        };
+        let mut metadata = stream_info(0);
+        metadata[5] = 64; // variable block sizes 64..=65
+        let short = packet(SHORT, |p| {
+            p[1] = 0xf9;
+            p[4] = 0;
+        });
+        let next = packet(FRAME, |p| {
+            p[1] = 0xf9;
+            p[4] = 14;
+        });
+        let mut bytes = file(metadata, &[(&short, 14)], |_| {}).to_vec();
+        append_fragment(&mut bytes, 1, 14, &next, 65);
+        let bytes = Bytes::from(bytes);
+        let mut draft = IngestDraft::default();
+        let mut input = Mp4Stream::default();
+        let mut start = 0;
+        for b in mp4_formats::header::parse_child_boxes(bytes.clone()).unwrap() {
+            let end = start + b.header.total_size().unwrap() as usize;
+            let p = push_box(&mut draft, *b.header.box_type.as_bytes(), start..end, 0);
+            let source = ByteSource::from_bytes("capture", bytes.slice(..end));
+            input
+                .index_box(&mut draft, &source, p, None, &mut ())
+                .unwrap();
+            start = end;
+        }
+        assert_eq!(draft.frames.len(), 3);
+        assert!(!draft.frames[1].is_corrupted);
+        assert!(draft.frames[2].is_corrupted);
+    }
+
+    #[test]
+    fn edit_trims_presentation_without_moving_native_sample_numbers() {
+        use mp4_formats::boxes::{EditBox, EditListBox, EditListEntry};
+        let edit = |m: &mut MovieBox| {
+            m.mvhd.timescale = m.tracks[0].mdia.mdhd.timescale;
+            m.tracks[0].edts = Some(EditBox {
+                elst: Some(EditListBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    entries: vec![EditListEntry {
+                        segment_duration: 99,
+                        media_time: 11,
+                        media_rate_integer: 1,
+                        media_rate_fraction: 0,
+                    }],
+                }),
+            });
+        };
+        let s = open(file(
+            stream_info(144),
+            &[(FRAME, 65), (NEXT, 65), (SHORT, 14)],
+            edit,
+        ));
+        let ids = s.track_frames(TRACK);
+        for (&id, (native, audible)) in
+            ids.iter()
+                .skip(1)
+                .zip([(0..65, 11..65), (65..130, 0..45), (130..144, 0..0)])
+        {
+            assert_eq!(s.mp4_flac_sample(id).unwrap().samples(), native);
+            assert_eq!(s.mp4_record(id).unwrap().audible_samples, Some(audible));
+        }
+        assert_eq!(ids.len(), 4);
+        let short = packet(SHORT, |p| p[4] = 1);
+        let broken = open(file(
+            stream_info(0),
+            &[(FRAME, 65), (&short, 14), (NEXT, 65)],
+            edit,
+        ));
+        assert!(
+            broken
+                .frame(broken.track_frames(TRACK)[2])
+                .unwrap()
+                .is_corrupted
+        );
+    }
+
+    #[test]
+    fn inherited_sample_rate_uses_native_precision_above_the_compatibility_field() {
+        let sample = packet(FRAME, |p| p[2] = 0x60);
+        for (rate, audio) in [
+            (96000u32, AudioSampleEntryHeader::new(2, 48000)),
+            (192000, AudioSampleEntryHeader::new(2, 48000)),
+            (
+                96001,
+                AudioSampleEntryHeader::with_sampling_rate_box(2, 96001).unwrap(),
+            ),
+        ] {
+            let mut metadata = stream_info(65);
+            let rate_field = (rate << 4) | u32::from(metadata[16] & 0xf);
+            metadata[14..17].copy_from_slice(&rate_field.to_be_bytes()[1..]);
+            let s = open(file(metadata, &[(&sample, 65)], |m| {
+                let mdia = &mut m.tracks[0].mdia;
+                mdia.mdhd.timescale = NonZeroU32::new(rate).unwrap();
+                let SampleEntry::Flac { audio: target, .. } = &mut mdia.minf.stbl.stsd.entries[0]
+                else {
+                    unreachable!()
+                };
+                *target = audio;
+            }));
+            assert_eq!(
+                s.track(TRACK).unwrap().sample_rate,
+                Some(rate),
+                "{:?}",
+                s.diagnostics
+            );
+            let id = s.track_frames(TRACK)[1];
+            assert_eq!(s.mp4_flac_sample(id).unwrap().samples(), 0..65);
+            let stack = s.resolve_lineage(EntityAnchor::Frame(id));
+            let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+            assert!(view.error_message.is_none());
+            assert!(view.tree.nodes.iter().any(|n| n.name() == "crc16"));
+        }
+    }
+
+    #[test]
+    fn frame_body_resolves_to_the_exact_indexed_unit() {
+        let s = open(file(stream_info(65), &[(FRAME, 65)], |_| {}));
+        let id = s.track_frames(TRACK)[1];
+        let unit = s.sub_units_of(id)[0];
+        for anchor in [EntityAnchor::Frame(id), EntityAnchor::SubUnit(unit.id)] {
+            let stack = s.resolve_lineage(anchor);
+            let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+            let region = view.region_for_unit(&s, unit.id).expect("FLAC body");
+            assert_eq!(region.unit, unit.id);
+            assert_eq!(view.tree.get(region.branch).unwrap().name(), "body");
+        }
+    }
+
+    #[test]
+    fn native_boundaries_require_positive_end_evidence() {
+        let samples = [(FRAME, 65), (NEXT, 65), (SHORT, 14)];
+        for data in [
+            file(stream_info(0), &samples, |_| {}),
+            file(stream_info(144), &samples, fragmented),
+        ] {
+            let s = open(data);
+            assert_eq!(s.indexed_samples(TRACK), 3, "{:?}", s.diagnostics);
+            for (&id, expected) in
+                s.track_frames(TRACK)
+                    .iter()
+                    .skip(1)
+                    .zip([0..65, 65..130, 130..144])
+            {
+                let native = s.mp4_flac_sample(id).unwrap();
+                assert_eq!(native.samples(), expected);
+                assert_eq!(
+                    native.boundary() == codec_flac::FrameBoundary::Last,
+                    expected.end == 144
+                );
+            }
+        }
+        let unknown = open(file(stream_info(0), &samples, fragmented));
+        let last = unknown.track_frames(TRACK)[3];
+        assert!(unknown.mp4_flac_sample(last).is_none());
+        assert!(!unknown.frame(last).unwrap().is_corrupted);
+        assert_eq!(
+            unknown.mp4_record(last).unwrap().audible_samples,
+            Some(0..0)
+        );
+        assert!(
+            unknown
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "MP4_FLAC_BOUNDARY_UNKNOWN" && d.frame_id == Some(last))
+        );
+        // The physical table is longer than the available mdat. The last
+        // visible short block is not allowed to borrow the last-frame rule.
+        let mut bytes = file(
+            stream_info(0),
+            &[(FRAME, 65), (NEXT, 65), (SHORT, 14), (FRAME, 65)],
+            |_| {},
+        )
+        .to_vec();
+        let offset = bytes.len() - 4 * FRAME.len() - 8;
+        let end = bytes.len() - FRAME.len();
+        bytes[offset..offset + 4].copy_from_slice(&((end - offset) as u32).to_be_bytes());
+        bytes.truncate(end);
+        let broken = open(bytes.into());
+        let last = broken.track_frames(TRACK)[3];
+        assert!(broken.frame(last).unwrap().is_corrupted);
+        assert!(broken.mp4_flac_sample(last).is_none());
+        assert!(
+            broken
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "MP4_SAMPLE_RANGE")
+        );
+    }
+
+    #[test]
+    fn sample_faults_stay_local_and_do_not_conceal_sync_conflicts() {
+        for data in [
+            file(stream_info(0), &[(FRAME, 65), (NEXT, 64)], |_| {}),
+            file(stream_info(0), &[(FRAME, 65), (FRAME, 65)], |_| {}),
+            file(stream_info(145), &[(FRAME, 65), (NEXT, 65)], |_| {}),
+            file(
+                stream_info(0),
+                &[(FRAME, 65), (&[NEXT, SHORT].concat(), 65)],
+                |_| {},
+            ),
+        ] {
+            let s = open(data);
+            let ids = s.track_frames(TRACK);
+            assert!(s.mp4_flac_sample(ids[1]).is_some());
+            assert!(s.frame(ids[2]).unwrap().is_corrupted);
+            assert!(s.mp4_flac_sample(ids[2]).is_none());
+            assert!(
+                s.diagnostics
+                    .iter()
+                    .any(|d| d.code == "MP4_INVALID_SAMPLE" && d.frame_id == Some(ids[2]))
+            );
+        }
+        let s = open(file(stream_info(130), &[(FRAME, 65), (NEXT, 65)], |m| {
+            m.tracks[0].mdia.minf.stbl.stss = Some(mp4_formats::boxes::SyncSampleBox {
+                full_header: FullBoxHeader::new(0, 0),
+                sample_numbers: vec![NonZeroU32::new(1).unwrap()],
+            });
+        }));
+        let second = s.track_frames(TRACK)[2];
+        assert_eq!(s.mp4_flac_sample(second).unwrap().samples(), 65..130);
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.code == "MP4_SYNC_CONFLICT" && d.frame_id == Some(second))
+        );
+    }
+
+    #[test]
+    fn configuration_distinguishes_unknown_speakers_from_bad_channel_counts() {
+        for (mask, status) in [
+            ("0x0000000c", Mp4DescriptionStatus::Supported),
+            ("0x80000001", Mp4DescriptionStatus::Unsupported),
+            ("0x00000007", Mp4DescriptionStatus::Invalid),
+            ("0x00000001", Mp4DescriptionStatus::Supported),
+        ] {
+            let mut meta = stream_info(65);
+            meta[0] = 0;
+            let tag = format!("WAVEFORMATEXTENSIBLE_CHANNEL_MASK={mask}");
+            let mut payload = b"\x01\0\0\0v\x01\0\0\0".to_vec();
+            payload.extend((tag.len() as u32).to_le_bytes());
+            payload.extend(tag.as_bytes());
+            meta.extend([0x84, 0, 0, u8::try_from(payload.len()).unwrap()]);
+            meta.extend(payload);
+            let s = open(file(meta, &[(FRAME, 65)], |_| {}));
+            let desc = &s.mp4_descriptions(TRACK)[0];
+            assert_eq!(desc.status, status, "{:?}", s.diagnostics);
+            if status == Mp4DescriptionStatus::Supported {
+                use codec_flac::Speaker::{FrontCenter, FrontLeft, Lfe, Unassigned};
+                let expected = if mask == "0x00000001" {
+                    [FrontLeft, Unassigned]
+                } else {
+                    [FrontCenter, Lfe]
+                };
+                assert_eq!(desc.flac_config().unwrap().layout(), expected);
+            } else {
+                assert_eq!(s.indexed_samples(TRACK), 0);
+                assert!(desc.flac_config().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_native_metadata_and_isolates_invalid_descriptions() {
+        let flac = entry(Bytes::from_static(METADATA));
+        let audio = |id, entry, delta: u32, size| {
+            make_track(
+                TrackHeaderBox::default_audio(id, u64::from(delta)),
+                HandlerType::Audio,
+                "Audio",
+                *b"und",
+                48_000,
+                u64::from(delta),
+                single_stbl(entry, vec![size], delta, 0),
+            )
+        };
+        let mut movie = MovieBox {
+            mvhd: MovieHeaderBox::default(),
+            tracks: vec![
+                audio(1, flac, 65, FRAME.len() as u32),
+                audio(2, aac_entry(2, &[0x11, 0x90]), 1024, 4),
+            ],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
+        };
+        let payload = [FRAME, &[0x21, 0x10, 0x04, 0x60]].concat();
+        let offset = (build_mp4(&movie, &payload).len() - payload.len()) as u64;
+        movie.tracks[0].mdia.minf.stbl.stco.offsets[0] = offset;
+        movie.tracks[1].mdia.minf.stbl.stco.offsets[0] = offset + FRAME.len() as u64;
+        let bytes = build_mp4(&movie, &payload);
+        let open = |data| analyzer_inputs::Inputs::from_bytes("mixed.mp4", data, None).unwrap();
+        let s = open(bytes.clone());
+        let id = TrackId(0);
+        let desc = &s.mp4_descriptions(id)[0];
+        assert_eq!(desc.status, Mp4DescriptionStatus::Supported);
+        let config = desc.flac_config().unwrap();
+        assert_eq!(config.format().sample_rate().get(), 48000);
+        assert_eq!(config.format().bits_per_sample(), 16);
+        assert_eq!(
+            config.layout(),
+            [
+                codec_flac::Speaker::FrontLeft,
+                codec_flac::Speaker::FrontRight
+            ]
+        );
+        let track = s.track(id).unwrap();
+        assert_eq!((track.sample_rate, track.channels), (Some(48000), Some(2)));
+        let caps = s.track_capabilities(id).unwrap();
+        assert!(caps.indexed && caps.syntax_inspectable && caps.demux_supported);
+        assert!(!caps.preview_compatible);
+        assert_eq!(
+            caps.reason,
+            Some(TrackCapabilityReason::NoPreviewDecoder {
+                codec: analyzer_inputs::codecs::FLAC
+            })
+        );
+        let record = desc.record.clone().unwrap();
+        assert_eq!(s.source.slice(record.clone()).unwrap(), METADATA);
+        assert_eq!(s.indexed_samples(id), 1);
+        assert_eq!(s.indexed_samples(TrackId(1)), 1);
+        assert!(
+            !s.diagnostics.iter().any(|d| matches!(
+                d.code.as_str(),
+                "MP4_UNSUPPORTED_DESCRIPTION" | "MP4_INVALID_DESCRIPTION" | "MP4_INVALID_SAMPLE"
+            )),
+            "{:?}",
+            s.diagnostics
+        );
+        assert_eq!(s.track_frames(id).len(), 2);
+        let declaration = s.frame(s.track_frames(id)[0]).unwrap();
+        assert_eq!(declaration.kind, FrameKind::Config);
+        assert_eq!(declaration.byte_range, record);
+        assert!(s.mp4_flac_sample(declaration.id).is_none());
+        let sample = s.frame(s.track_frames(id)[1]).unwrap();
+        assert_eq!(sample.kind, FrameKind::Audio);
+        let native = s.mp4_flac_sample(sample.id).unwrap();
+        assert_eq!(native.samples(), 0..65);
+        assert_eq!(native.boundary(), codec_flac::FrameBoundary::Last);
+        let mp4 = s.mp4_record(sample.id).unwrap();
+        assert_eq!(mp4.config, Some(declaration.id));
+        assert_eq!(mp4.audible_samples, Some(0..65));
+        for (f, field) in [(declaration, "total_samples"), (sample, "crc16")] {
+            let unit = s.sub_units_of(f.id)[0];
+            assert_eq!(unit.byte_range, f.byte_range);
+            for anchor in [EntityAnchor::Frame(f.id), EntityAnchor::SubUnit(unit.id)] {
+                let stack = s.resolve_lineage(anchor);
+                let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+                assert_eq!(view.error_message, None);
+                assert!(
+                    view.tree.nodes.iter().any(|n| n.name() == field),
+                    "missing {field} in {:?}",
+                    view.tree.nodes.iter().map(|n| n.name()).collect::<Vec<_>>()
+                );
+            }
+        }
+        assert!(!sample.is_corrupted);
+        assert_eq!(s.source.slice(sample.payload_range.clone()).unwrap(), FRAME);
+
+        let mut bad = bytes.to_vec();
+        bad[record.start - 1] = 1; // nonzero dfLa flags
+        let broken = open(bad.into());
+        assert_eq!(
+            broken.mp4_descriptions(id)[0].status,
+            Mp4DescriptionStatus::Invalid
+        );
+        assert!(
+            broken
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "MP4_INVALID_DESCRIPTION")
+        );
+        assert_eq!(broken.indexed_samples(TrackId(1)), 1);
+
+        let mut future = bytes.to_vec();
+        future[record.start - 4] = 1; // unimplemented FullBox version
+        let future = open(future.into());
+        assert_eq!(
+            future.mp4_descriptions(id)[0].status,
+            Mp4DescriptionStatus::Unsupported
+        );
+        assert!(
+            future
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "MP4_UNSUPPORTED_DESCRIPTION")
+        );
+        assert_eq!(future.indexed_samples(TrackId(1)), 1);
+
+        for offset in [
+            record.start + 7,
+            desc.range.start + 25,
+            desc.range.start + 27,
+            desc.range.start + 33,
+        ] {
+            let mut bad = bytes.to_vec();
+            bad[offset] ^= 1;
+            let bad = open(bad.into());
+            assert_eq!(
+                bad.mp4_descriptions(id)[0].status,
+                Mp4DescriptionStatus::Invalid,
+                "offset {offset}"
+            );
+            assert!(bad.mp4_descriptions(id)[0].flac_config().is_none());
+            assert_eq!(bad.indexed_samples(TrackId(1)), 1);
+        }
+
+        let mut corrupt = bytes.to_vec();
+        corrupt[sample.byte_range.end - 1] ^= 1;
+        let corrupt = open(corrupt.into());
+        assert_eq!(
+            corrupt.mp4_descriptions(id)[0].status,
+            Mp4DescriptionStatus::Supported
+        );
+        assert!(corrupt.frame(sample.id).unwrap().is_corrupted);
+        assert_eq!(
+            corrupt.mp4_record(sample.id).unwrap().audible_samples,
+            Some(0..0)
+        );
+        assert!(corrupt.mp4_flac_sample(sample.id).is_none());
+        assert!(
+            corrupt
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "MP4_INVALID_SAMPLE" && d.detail.contains("crc")),
+            "{:?}",
+            corrupt.diagnostics
+        );
+        assert_eq!(corrupt.indexed_samples(TrackId(1)), 1);
+    }
 }
-
 #[test]
 fn essential_sample_tables_do_not_feed_the_indexer_or_hide_an_alternate_track() {
     use mp4_formats::boxes::SampleGroupDescriptionBox;

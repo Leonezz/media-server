@@ -178,7 +178,7 @@ fn inspect_builtin(
         target if let Some(syntax) = crate::audio::by_target(target) => {
             let (tree, error) = (syntax.trace)(
                 slice.clone(),
-                crate::audio::PacketLayout::for_frame(session, frame),
+                crate::audio::TraceContext::for_frame(session, frame),
             );
             (slice.clone(), tree, error)
         }
@@ -660,7 +660,9 @@ fn inspect_flv_payload(
             let syntax = binding.flv_syntax(audio.kind, config.audio_mapping)?;
             (syntax.trace)(
                 body,
-                binding.flv_layout(config.audio_mapping).unwrap_or_default(),
+                crate::audio::TraceContext::Packet(
+                    binding.flv_layout(config.audio_mapping).unwrap_or_default(),
+                ),
             )
         }
         _ => return None,

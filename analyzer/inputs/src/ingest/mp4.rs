@@ -5,7 +5,10 @@ use crate::index::BuiltinSession;
 use yams_diagnostics::ResultExt;
 mod av2;
 mod description;
-mod enhanced;
+mod file_audio;
+mod flac;
+use file_audio::FileAudio;
+pub use flac::{FlacConfig, FlacSample};
 mod inventory;
 
 pub use description::{Mp4Description, Mp4DescriptionStatus};
@@ -128,14 +131,14 @@ impl Mp4Record {
 #[derive(Debug, Clone)]
 enum Configuration {
     Transport(Arc<Encoded>),
-    Eac3(Arc<codec_ac3::Eac3Config>),
+    FileAudio(FileAudio),
 }
 
 impl Configuration {
     fn transport(&self) -> Option<&Encoded> {
         match self {
             Self::Transport(c) => Some(c),
-            Self::Eac3(_) => None,
+            Self::FileAudio(_) => None,
         }
     }
 }
@@ -143,6 +146,7 @@ impl Configuration {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Mp4Records {
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
+    flac_samples: imbl::HashMap<FrameId, FlacSample>,
     descriptions: imbl::HashMap<TrackId, Arc<[Mp4Description]>>,
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
@@ -201,10 +205,10 @@ impl Mp4Records {
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
         let sample = self.frames.get(&id)?;
         let indexed = sample.audible_samples.as_ref()?;
-        if let Some(Configuration::Eac3(config)) =
+        if let Some(Configuration::FileAudio(config)) =
             sample.config.and_then(|id| self.configs.get(&id))
         {
-            let rate = NonZeroU32::new(config.streams()[0].sample_rate())?;
+            let rate = NonZeroU32::new(config.sample_rate())?;
             let scale = |n: usize| usize::try_from(scale_ticks(n as u128, rate, output_rate)).ok();
             return Some(scale(indexed.start)?..scale(indexed.end)?);
         }
@@ -271,6 +275,8 @@ pub trait Movie {
     fn mp4_box_type(&self, id: PacketId) -> Option<[u8; 4]>;
     fn mp4_sample_box(&self, frame: &MediaFrame) -> Option<(PacketId, &'static str)>;
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record>;
+    /// Available only for an intact FLAC sample whose native extent was verified.
+    fn mp4_flac_sample(&self, id: FrameId) -> Option<&FlacSample>;
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded>;
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget;
     fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8>;
@@ -309,6 +315,10 @@ impl Movie for AnalysisSession {
 
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record> {
         self.builtin()?.container_configs.mp4.frames.get(&id)
+    }
+
+    fn mp4_flac_sample(&self, id: FrameId) -> Option<&FlacSample> {
+        self.builtin()?.container_configs.mp4.flac_samples.get(&id)
     }
 
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded> {
@@ -444,6 +454,7 @@ struct Track {
     av2: Option<Box<av2::State>>,
     presentation: Option<AudioPresentation>,
     seen_audio: bool,
+    flac: flac::Sequence,
 }
 
 impl Track {
@@ -454,6 +465,7 @@ impl Track {
         self.config = None;
         self.av2 = None;
         self.presentation = None;
+        self.flac.interrupt();
         self.video.invalidate();
     }
 
@@ -466,6 +478,7 @@ impl Track {
             av2: None,
             presentation: None,
             seen_audio: false,
+            flac: flac::Sequence::default(),
         }
     }
 }
@@ -656,7 +669,7 @@ impl Mp4Delivery {
         let records = mp4.frames.clone();
         for (id, record) in &records {
             let rate = match record.config.and_then(|c| mp4.configs.get(&c)) {
-                Some(Configuration::Eac3(config)) => Some(config.streams()[0].sample_rate()),
+                Some(Configuration::FileAudio(config)) => Some(config.sample_rate()),
                 _ => mp4.audio_clock(record).map(|(_, rate)| rate),
             }
             .or_else(|| {
@@ -897,7 +910,9 @@ impl Track {
             if !capabilities.indexed || capabilities.reason.is_none() {
                 // Only configurations actually used by media constrain preview.
                 capabilities.reason = match config {
-                    Some(Configuration::Eac3(_)) if indexed.codec == crate::codecs::EAC3 => None,
+                    Some(Configuration::FileAudio(file)) if file.codec() == indexed.codec => {
+                        file.preview_limit()
+                    }
                     _ => crate::codecs::preview_limit(
                         draft.container_configs.video,
                         &indexed.codec,

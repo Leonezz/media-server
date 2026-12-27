@@ -431,6 +431,21 @@ fn known_sample_count_distinguishes_end_of_stream_from_an_interior_block() {
     let second = FrameHeader::decode_exact(&[0xff, 0xf8, 0xc0, 0x10, 0x01, 0x57][..]).unwrap();
     let extra = FrameHeader::decode_exact(&[0xff, 0xf8, 0xc0, 0x10, 0x02, 0x5e][..]).unwrap();
     assert_eq!(
+        first.declared_boundary(&info).unwrap(),
+        Some(FrameBoundary::Interior)
+    );
+    assert_eq!(
+        second.declared_boundary(&info).unwrap(),
+        Some(FrameBoundary::Last)
+    );
+    assert!(matches!(
+        extra.declared_boundary(&info),
+        Err(FlacError::SampleEnd { .. })
+    ));
+    raw[16..18].fill(0);
+    let unknown = StreamInfo::decode_exact(&raw[..]).unwrap();
+    assert_eq!(second.declared_boundary(&unknown).unwrap(), None);
+    assert_eq!(
         first.sample_range(&info, FrameBoundary::Interior).unwrap(),
         0..4096
     );
