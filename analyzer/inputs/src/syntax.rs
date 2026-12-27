@@ -103,6 +103,8 @@ pub mod units {
     pub const VVC_NALU: Key = Key::literal("VvcNalu");
     pub const AV1_OBU: Key = Key::literal("Av1Obu");
     pub const AV2_OBU: Key = Key::literal("Av2Obu");
+    /// Bytes retained after reaching the per-record unit inspection limit.
+    pub const UNINSPECTED_TAIL: SubUnitKind = SubUnitKind::named("UninspectedTail");
     pub const AV1_SEQUENCE_HEADER: SubUnitKind = SubUnitKind::named("Av1SequenceHeader");
     pub const PRORES_FRAME: SubUnitKind = SubUnitKind::named("ProResFrame");
     pub const VP8_FRAME: SubUnitKind = SubUnitKind::named("Vp8Frame");
@@ -381,7 +383,7 @@ pub(crate) fn unit(video: crate::video::Bindings, kind: SubUnitKind) -> UnitProf
         crate::units::SIP_MESSAGE => ("SIP", UnitRole::Packet),
         crate::units::G711_FRAME => ("G711", UnitRole::Audio),
         crate::units::G722_FRAME => ("G722", UnitRole::Audio),
-        SubUnitKind::RawPayload => ("RAW", UnitRole::Data),
+        SubUnitKind::RawPayload | crate::units::UNINSPECTED_TAIL => ("RAW", UnitRole::Data),
         _ => return UnitProfile::default(),
     };
     UnitProfile { badge, role }

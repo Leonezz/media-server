@@ -29,6 +29,8 @@ documents! {
         Some("https://www.itu.int/rec/T-REC-H.266-202601-I/en")),
     (H273_V4, ItuT, Specification, "ITU-T H.273", "2024-07", "Coding-independent code points for video signal type identification",
         Some("https://www.itu.int/rec/T-REC-H.273-202407-I/en")),
+    (H274_V4, ItuT, Specification, "ITU-T H.274", "2026-01", "Versatile supplemental enhancement information messages for coded video bitstreams",
+        Some("https://handle.itu.int/11.1002/1000/16664")),
     (T35_2000, ItuT, Specification, "ITU-T T.35", "2000-02", "Procedure for the allocation of ITU-T defined codes for non-standard facilities",
         Some("https://www.itu.int/rec/T-REC-T.35-200002-I/en")),
     (G711_1988, ItuT, Specification, "ITU-T G.711", "1988", "Pulse code modulation (PCM) of voice frequencies", None),

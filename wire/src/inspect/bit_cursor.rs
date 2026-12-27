@@ -179,6 +179,10 @@ pub trait BitCursor: BitRead {
 pub trait RbspBitCursor: BitCursor {
     fn more_rbsp_data(&self) -> bool;
 
+    /// Whether any unread logical bit is one, including the next bit itself.
+    /// Does not consume input or count emulation prevention bytes as data.
+    fn has_rbsp_stop_bit(&self) -> bool;
+
     /// Count all remaining logical bits including trailing bits, excluding
     /// emulation prevention bytes. Scans the bounded suffix once without
     /// consuming it, so a partial grammar can retain it as one `bit_range`.
@@ -202,6 +206,10 @@ impl RbspBitCursor for RbspBitReader<'_> {
     #[inline]
     fn more_rbsp_data(&self) -> bool {
         RbspBitReader::more_rbsp_data(self)
+    }
+
+    fn has_rbsp_stop_bit(&self) -> bool {
+        self.rbsp_has_one(false)
     }
 
     fn remaining_rbsp_bits(&self) -> WireCodecResult<u32> {

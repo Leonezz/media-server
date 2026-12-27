@@ -4,9 +4,10 @@ use codec_aac::adts::AdtsHeader;
 use codec_av1::obu::{Av1ObuHeader, Av1ObuType};
 use codec_av2::obu::{Av2Obu, Av2ObuType};
 use codec_h26x::annexb::{AnnexB, find_annexb_nalu_ranges, start_code_len};
-use codec_hevc::nalu::HevcNaluType;
+use codec_h264::sps::Sps;
+use codec_hevc::{nalu::HevcNaluType, params::HevcSps};
 use codec_vvc::{VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcSyntax};
-use wire_codec::{ByteReader, WireDecode};
+use wire_codec::{ByteReader, WireDecode, WireInspect};
 
 use crate::{AnalyzerResult, ByteSource, IndexObserver, formats::*, ingest::*};
 pub use analyzer_core::detect::*;
@@ -18,27 +19,43 @@ pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> InputFormat {
 const PROBE_BYTES: usize = 64 * 1024;
 const PROBE_UNITS: usize = 32;
 
-// H.266 and its predecessors share start codes. A plausible two-byte
-// NAL header alone is insufficient evidence to displace AVC or HEVC.
+// An AVC SEI can also parse as a VVC SPS prefix. Check the rest of the
+// bounded probe for a competing parameter set before changing readers.
+fn legacy_sps(nal: &[u8]) -> bool {
+    let Some((&first, body)) = nal.split_first() else {
+        return false;
+    };
+    if HevcNaluType::from_header_byte(first) == HevcNaluType::SpsNut {
+        return HevcSps::decode_wire(&mut ByteReader::from_slice(nal)).is_ok();
+    }
+    NaluHeader::try_from(first)
+        .is_ok_and(|h| h.nal_unit_type == NALUType::SPS && h.nal_ref_idc != 0)
+        && Sps::decode_wire(&mut ByteReader::from_slice(body)).is_ok()
+}
+
 fn vvc_annex_b(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(PROBE_BYTES)];
     if !AnnexB::has_prefix(head) {
         return false;
     }
+    let mut found_sps = false;
     for (_, range) in find_annexb_nalu_ranges(head).take(PROBE_UNITS) {
         let nal = &head[range];
+        if legacy_sps(nal) {
+            return false;
+        }
+        if found_sps {
+            continue;
+        }
         let Ok(header) = VvcNaluHeader::from_prefix(nal) else {
             return false;
         };
-        if header.must_discard() {
-            return false;
-        }
-        if header.nal_unit_type == VvcNaluType::SpsNut {
-            return VvcNalUnit::decode_exact(nal)
+        if !header.must_discard() && header.nal_unit_type == VvcNaluType::SpsNut {
+            found_sps = VvcNalUnit::decode_exact(nal)
                 .is_ok_and(|n| matches!(n.syntax(), VvcSyntax::Sps(_)));
         }
     }
-    false
+    found_sps
 }
 
 // Both AV1 and AV2 encoders write .obu files. Require a complete AV2
@@ -52,8 +69,15 @@ fn av2_obu(bytes: &[u8]) -> bool {
         return false;
     }
     for _ in 1..PROBE_UNITS {
-        let Ok((obu, tail)) = Av2Obu::decode_prefix(rest) else {
-            return false;
+        let (obu, tail) = match Av2Obu::decode_prefix(rest) {
+            Ok(record) => record,
+            // A terminated zero cannot conceal a new delimiter or frame.
+            // Skip only its encoded width and still require a real sequence.
+            Err(codec_av2::errors::Av2CodecError::InvalidObuSize(0)) => {
+                rest = &rest[crate::video::av2_unit_len(rest)..];
+                continue;
+            }
+            Err(_) => return false,
         };
         if obu.sequence_header().is_some() {
             return true;

@@ -1,8 +1,8 @@
 //! Context-free non-parameter-set RBSP syntax.
 
 use crate::{
-    VvcApsPrefix, VvcCodecError, VvcCodecResult, VvcPpsPrefix, VvcProfileTierLevel, VvcSpsPrefix,
-    VvcVpsPrefix,
+    VvcApsPrefix, VvcCodecError, VvcCodecResult, VvcNaluType, VvcPpsPrefix, VvcProfileTierLevel,
+    VvcSpsPrefix, VvcVpsPrefix,
     params::{MAX_PPS_ID, bounded_bits, bounded_ue, ue32},
     profile::zero,
 };
@@ -48,12 +48,29 @@ pub struct VvcPictureHeaderPrefix {
 }
 
 impl VvcPictureHeaderPrefix {
-    pub(crate) fn decode(b: &mut impl BitCursor) -> VvcCodecResult<Self> {
+    pub(crate) fn decode(
+        b: &mut impl BitCursor,
+        slice_kind: Option<VvcNaluType>,
+    ) -> VvcCodecResult<Self> {
         let f = &Self::F;
-        let ph_gdr_or_irap_pic_flag = b.bit(f.ph_gdr_or_irap_pic_flag)?;
+        // §§3.58, 7.4.2.2, 7.4.3.8: a GDR slice cannot be mixed with other
+        // NAL types. A standalone PH has no associated slice type yet.
+        let ph_gdr_or_irap_pic_flag = b.try_map_bit(f.ph_gdr_or_irap_pic_flag, |flag| {
+            if !flag && slice_kind == Some(VvcNaluType::GdrNut) {
+                return Err(VvcCodecError::invalid(f.ph_gdr_or_irap_pic_flag, flag));
+            }
+            Ok(flag)
+        })?;
         let ph_non_ref_pic_flag = b.bit(f.ph_non_ref_pic_flag)?;
         let ph_gdr_pic_flag = ph_gdr_or_irap_pic_flag
-            .then(|| b.bit(f.ph_gdr_pic_flag))
+            .then(|| {
+                b.try_map_bit(f.ph_gdr_pic_flag, |flag| {
+                    if slice_kind.is_some_and(|kind| (kind == VvcNaluType::GdrNut) != flag) {
+                        return Err(VvcCodecError::invalid(f.ph_gdr_pic_flag, flag));
+                    }
+                    Ok(flag)
+                })
+            })
             .transpose()?;
         let ph_inter_slice_allowed_flag = b.bit(f.ph_inter_slice_allowed_flag)?;
         let ph_intra_slice_allowed_flag = ph_inter_slice_allowed_flag
@@ -84,14 +101,13 @@ pub struct VvcSlicePrefix {
 }
 
 impl VvcSlicePrefix {
-    pub(crate) fn decode(b: &mut impl BitCursor) -> VvcCodecResult<Self> {
+    pub(crate) fn decode(b: &mut impl BitCursor, kind: VvcNaluType) -> VvcCodecResult<Self> {
         let in_slice = b.bit(Self::F.sh_picture_header_in_slice_header_flag)?;
         let picture_header = in_slice
             .then(|| {
-                b.scope(
-                    VvcPictureHeaderPrefix::SCHEMA.root,
-                    VvcPictureHeaderPrefix::decode,
-                )
+                b.scope(VvcPictureHeaderPrefix::SCHEMA.root, |b| {
+                    VvcPictureHeaderPrefix::decode(b, Some(kind))
+                })
             })
             .transpose()?;
         Ok(Self { picture_header })

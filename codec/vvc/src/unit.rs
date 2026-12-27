@@ -112,12 +112,15 @@ impl VvcNalUnit {
             PrefixApsNut | SuffixApsNut => {
                 VvcSyntax::Aps(b.scope(VvcApsPrefix::SCHEMA.root, VvcApsPrefix::decode)?)
             }
-            PhNut => VvcSyntax::PictureHeader(b.scope(
-                VvcPictureHeaderPrefix::SCHEMA.root,
-                VvcPictureHeaderPrefix::decode,
-            )?),
+            PhNut => {
+                VvcSyntax::PictureHeader(b.scope(VvcPictureHeaderPrefix::SCHEMA.root, |b| {
+                    VvcPictureHeaderPrefix::decode(b, None)
+                })?)
+            }
             TrailNut | StsaNut | RadlNut | RaslNut | IdrWRadl | IdrNLp | CraNut | GdrNut => {
-                VvcSyntax::Slice(b.scope(VvcSlicePrefix::SCHEMA.root, VvcSlicePrefix::decode)?)
+                VvcSyntax::Slice(b.scope(VvcSlicePrefix::SCHEMA.root, |b| {
+                    VvcSlicePrefix::decode(b, kind)
+                })?)
             }
             AudNut => {
                 return Ok((
@@ -143,12 +146,14 @@ impl VvcNalUnit {
                 return Err(WireCodecError::InvalidData("no VVC RBSP grammar for NAL type").into());
             }
         };
-        // A prefix which exhausted the RBSP still needs at least a stop
-        // bit. Let the cursor mark the missing suffix as truncated.
-        if !b.has_bits(1) {
-            b.bit_range(Self::F.unparsed_rbsp_bits, 1)?;
-        }
+        // §7.4.2.1: even an opaque suffix needs a logical one. An escape
+        // protecting a final cabac_zero_word cannot supply the stop bit.
+        let has_stop = b.has_rbsp_stop_bit();
         let remaining = b.rbsp_remainder(Self::F.unparsed_rbsp_bits)?;
+        if !has_stop {
+            // Keep the available suffix and locate the missing stop at EOF.
+            trailing_bits(b)?;
+        }
         Ok((prefix, remaining))
     }
 
@@ -215,12 +220,12 @@ impl VvcNalUnit {
                 Ok((VvcSyntax::Filler { bytes }, 0))
             }
             VvcNaluType::PrefixSeiNut | VvcNaluType::SuffixSeiNut => {
-                let start = c.current_byte_offset() as u32;
-                let payload = c.remaining_bytes(f.payload);
-                c.mount_subtree_with(start, || codec_h26x::inspect_sei(&payload));
-                codec_h26x::visit_sei(&payload, &mut || false, |_, _| {
-                    Ok(codec_h26x::SeiRemainder::Opaque)
-                })?;
+                let placement = if kind == VvcNaluType::PrefixSeiNut {
+                    codec_h26x::VvcSei::Prefix
+                } else {
+                    codec_h26x::VvcSei::Suffix
+                };
+                placement.read(c, f.payload)?;
                 Ok((VvcSyntax::Sei, 0))
             }
             t if t.is_unspecified() => {

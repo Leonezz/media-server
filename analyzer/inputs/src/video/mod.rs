@@ -260,6 +260,17 @@ impl Packet<'_> {
     }
 }
 
+/// A capped reader indexes one final byte range without interpreting it.
+/// Use that same boundary for diagnostics and on-demand packet inspection.
+pub(crate) fn uninspected_tail<'a>(
+    units: &'a SnapshotVec<SubUnit>,
+    children: &[SubUnitId],
+) -> Option<&'a SubUnit> {
+    units
+        .get(children.last()?.0 as usize)
+        .filter(|unit| unit.kind == crate::units::UNINSPECTED_TAIL)
+}
+
 /// Returned by the grammar that actually consumed a declaration or sample.
 /// Standalone units and readers without a length prefix produce no event.
 pub(crate) enum PrefixRead {

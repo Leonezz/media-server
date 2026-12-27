@@ -277,6 +277,10 @@ impl super::slice_data::NalCursor for Paged<'_> {
 }
 
 impl RbspBitCursor for Paged<'_> {
+    fn has_rbsp_stop_bit(&self) -> bool {
+        self.source.has_rbsp_stop_bit()
+    }
+
     fn remaining_rbsp_bits(&self) -> WireCodecResult<u32> {
         self.source.remaining_rbsp_bits()
     }

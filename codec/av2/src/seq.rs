@@ -288,7 +288,7 @@ impl Av2SequenceHeaderPrefix {
                 0
             } else {
                 b.try_map_bits(f.seq_max_mlayer_cnt_minus_1, mmax.ilog2() + 1, |v| {
-                    if v > u64::from(mmax) {
+                    if v > u64::from(mmax) || !seq_profile_idc.allows_embedded_layers(v as u8 + 1) {
                         Err(Av2CodecError::invalid("seq_max_mlayer_cnt_minus_1", v))
                     } else {
                         Ok(v as u8)

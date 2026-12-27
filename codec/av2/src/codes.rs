@@ -119,6 +119,16 @@ sequence_codes! {
 }
 
 impl Av2Profile {
+    /// Tables A.1 and A.3 limit the number of embedded layers, which may use sparse IDs.
+    pub(crate) const fn allows_embedded_layers(self, count: u8) -> bool {
+        match self {
+            Self::Main420Ip0 => count == 1,
+            Self::Main420Ip1 | Self::Main422Ip1 | Self::Main444Ip1 => count <= 2,
+            Self::Main420Ip2 => count <= 3,
+            Self::Configurable | Self::Reserved(_) => true,
+        }
+    }
+
     pub(crate) const fn allows_chroma(self, format: Av2ChromaFormat) -> bool {
         match format {
             Av2ChromaFormat::Monochrome | Av2ChromaFormat::Yuv420 => true,

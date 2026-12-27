@@ -89,6 +89,34 @@ pub fn unescape_ebsp_to_rbsp(ebsp: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+/// Look for a stop bit in a partial byte and the remaining escaped input.
+/// For more_rbsp_data(), the next logical bit must precede that stop bit.
+pub(crate) fn rbsp_has_one(
+    current: u8,
+    bits_left: u8,
+    unread: &[u8],
+    mut zeros: u8,
+    after_first: bool,
+) -> bool {
+    let available = bits_left.saturating_sub(u8::from(after_first));
+    if current.trailing_zeros() < u32::from(available) {
+        return true;
+    }
+    let mut skip = after_first && bits_left == 0;
+    for &byte in unread {
+        if zeros == 2 && byte == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        if byte & (u8::MAX >> u8::from(skip)) != 0 {
+            return true;
+        }
+        skip = false;
+        zeros = if byte == 0 { (zeros + 1).min(2) } else { 0 };
+    }
+    false
+}
+
 /// Count the unread logical bits without allocating or advancing the source.
 /// A zero run can start before the first unread byte.
 pub(crate) fn remaining_rbsp_bits(

@@ -335,12 +335,51 @@ fn nonminimal_lengths_overflow_and_precise_failures() {
 }
 
 #[test]
+fn recovery_only_skips_records_with_a_known_extent() {
+    for width in 1..=8 {
+        let mut bytes = vec![0x80; width - 1];
+        bytes.extend_from_slice(&[0, 1, 8]);
+        let input = Bytes::from(bytes);
+        assert_eq!(Av2Obu::recovery_len(&input), Some(width));
+        assert!(matches!(
+            Av2Obu::peek_frame_len(&input),
+            Err(Av2CodecError::InvalidObuSize(0))
+        ));
+        let (report, tail) = Av2Obu::inspect_prefix(input.clone());
+        assert_eq!(tail.as_ref(), &[1, 8]);
+        for error in [
+            Av2Obu::decode_prefix(input).unwrap_err(),
+            report.parsed.unwrap_err(),
+        ] {
+            assert!(matches!(error, Av2CodecError::InvalidObuSize(0)));
+        }
+        let field = report.tree.find_by_path("num_bytes_in_obu").unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(field.span.byte_range(), 0..width);
+    }
+    // Complete records with a malformed body or a nonminimal size still have a boundary.
+    assert_eq!(Av2Obu::recovery_len(&[1, 4, 1, 8]), Some(2));
+    assert_eq!(Av2Obu::recovery_len(&[0x81, 0, 8, 1, 4]), Some(3));
+    for raw in [
+        &[][..],
+        &[0x80],
+        &[0x80; 8],
+        &[0x80, 0x80, 0x80, 0x80, 0x10, 1, 8],
+        &[4, 1, 8],
+    ] {
+        assert_eq!(Av2Obu::recovery_len(raw), None);
+    }
+}
+
+#[test]
 fn delimiters_padding_reserved_records_and_atomic_write_validation() {
     for raw in [
         &[1, 8][..],
         &[3, 8, 0x80, 0],
         &[1, 0x64],
         &[4, 0x64, 1, 0x80, 0],
+        &[1, 0x68],
+        &[4, 0x68, 0, 1, 0],
         &[3, 0x68, 0x12, 0x34],
     ] {
         let report = Av2Obu::inspect_slice(raw);
@@ -367,6 +406,72 @@ fn delimiters_padding_reserved_records_and_atomic_write_validation() {
     assert!(Av2Obu::try_new(h, Bytes::new()).is_err());
 }
 
+#[test]
+fn missing_stop_bits_mark_the_remaining_payload_within_the_record() {
+    const BYTES: &str = "open_bitstream_unit.payload_remainder";
+    const BITS: &str = "open_bitstream_unit.frame_header_prefix.payload_remainder";
+    for (raw, path, start) in [
+        (&[2, 0x68, 0][..], BYTES, 16),
+        (&[3, 0, 0, 0], BYTES, 16),
+        (&[2, 0x1c, 0xa0], BITS, 20),
+        (&[2, 0x1c, 0], BITS, 18),
+        (&[3, 0x1c, 0xa0, 0], BYTES, 24),
+    ] {
+        let (report, tail) = Av2Obu::inspect_prefix(Bytes::from([raw, &[1, 8]].concat()));
+        assert_eq!(tail.as_ref(), &[1, 8]);
+        let header = Av2ObuHeader::decode_exact(&raw[1..2]).unwrap();
+        for error in [
+            report.parsed.unwrap_err(),
+            Av2Obu::decode_exact(raw).unwrap_err(),
+            Av2Obu::try_new(header, Bytes::copy_from_slice(&raw[2..])).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                Av2CodecError::InvalidField {
+                    field: "trailing_one_bit",
+                    value: 0
+                }
+            ));
+        }
+        let field = report.tree.find_by_path(path).unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(field.span.start, BitPos::from_total_bits(0, start));
+        assert_eq!(field.span.end, BitPos::from_byte(raw.len()));
+        assert!(
+            report
+                .tree
+                .diagnostics
+                .iter()
+                .any(|d| d.node_id == field.id && d.span == field.span)
+        );
+    }
+    // MFH ID 7 consumes the last bit. The next OBU must not supply the missing stop bit.
+    let (report, tail) = Av2Obu::inspect_prefix(Bytes::from_static(&[2, 0x1c, 0x88, 1, 8]));
+    assert_eq!(tail.as_ref(), &[1, 8]);
+    assert_eq!(
+        report.parsed.unwrap_err().to_string(),
+        Av2Obu::decode_exact(&[2, 0x1c, 0x88][..])
+            .unwrap_err()
+            .to_string()
+    );
+    assert_eq!(
+        report.tree.find_by_path(BITS).unwrap().status,
+        NodeStatus::Truncated
+    );
+    for raw in [
+        &[2, 0x1c, 0xa8][..],
+        &[3, 0x1c, 0xa8, 0],
+        &[3, 0x1c, 0xa0, 1],
+        &[3, 0x1c, 0x88, 0x80],
+    ] {
+        let report = Av2Obu::inspect_slice(raw);
+        let obu = Av2Obu::decode_exact(raw).unwrap();
+        assert_eq!(report.parsed.unwrap(), obu);
+        assert_eq!(obu.encode_to_vec().unwrap(), raw);
+        assert_partition(&report.tree, raw.len());
+    }
+}
+
 // Hand-packed §5.4 syntax. ID 15, Configurable profile, maximum-parameters
 // level, single picture, monochrome, crop 1/2/3/4, 16 segments and uniform tiles.
 // The first segment sets all three flags and has signed ALT_Q -2.
@@ -375,7 +480,7 @@ const SINGLE: &[u8] = &[
     0x00, 0x00, 0x00, 0x00, 0x00, 0xb8, 0xdd, 0x95, 0x28,
 ];
 
-// High tier, 4:2:2, three embedded layers and two temporal layers, decoder
+// High tier, 4:2:2, two embedded layers (maximum ID 2) and two temporal layers, decoder
 // model, independent dependency maps and explicitly sized tile columns.
 const LAYERED: &[u8] = &[
     0x1c, 0x04, 0x43, 0x12, 0x49, 0x29, 0x33, 0x7f, 0xfe, 0x9c, 0x00, 0x00, 0x0f, 0xa7, 0x5d, 0x7e,
@@ -455,6 +560,8 @@ fn multilayer_clock_dependencies_and_explicit_tile_sizes() {
     assert_eq!(obu.encode_to_vec().unwrap(), LAYERED);
     let s = obu.sequence_syntax().unwrap();
     assert_eq!(s.prefix.seq_profile_idc, Av2Profile::Main422Ip1);
+    assert_eq!(s.prefix.max_mlayer_id, 2);
+    assert_eq!(s.prefix.seq_max_mlayer_cnt_minus_1, 1);
     assert_eq!(s.prefix.chroma_format_idc, Av2ChromaFormat::Yuv422);
     assert_eq!(s.prefix.seq_level_idx, Av2Level::Level40);
     assert!(s.prefix.seq_tier);
@@ -487,6 +594,52 @@ fn multilayer_clock_dependencies_and_explicit_tile_sizes() {
         110,
         SyntaxValue::UInt(1001),
     );
+}
+
+#[test]
+fn profile_limits_apply_to_the_layer_count_even_with_sparse_ids() {
+    // GRAY with maximum embedded layer ID 3, a two-bit count and default dependencies.
+    let mut raw = [
+        0x15, 0x04, 0x80, 0x0a, 0x01, 0x85, 0x5f, 0xff, 0x54, 0x20, 0xf1, 0x77, 0x34, 0x98, 0xc5,
+        0x95, 0x8b, 0xf7, 0xa6, 0xe6, 0x8a, 0xd2,
+    ];
+    let path = "open_bitstream_unit.sequence_header_obu.seq_max_mlayer_cnt_minus_1";
+    for (profile, max_count) in [
+        (Av2Profile::Main420Ip0, 1),
+        (Av2Profile::Main420Ip1, 2),
+        (Av2Profile::Main420Ip2, 3),
+        (Av2Profile::Main422Ip1, 2),
+        (Av2Profile::Main444Ip1, 2),
+        (Av2Profile::Configurable, 4),
+        (Av2Profile::try_from(5).unwrap(), 4),
+    ] {
+        raw[2] = 0x80 | (profile.as_u8() << 2);
+        for count in 1..=4 {
+            raw[5] = 0x85 | ((count - 1) << 5);
+            let report = Av2Obu::inspect_slice(&raw);
+            let plain = Av2Obu::decode_exact(&raw[..]);
+            if count <= max_count {
+                let obu = plain.unwrap();
+                assert_eq!(report.parsed.unwrap(), obu);
+                let prefix = obu.sequence_header().unwrap();
+                assert_eq!(prefix.seq_profile_idc, profile);
+                assert_eq!(prefix.max_mlayer_id, 3);
+                assert_eq!(prefix.seq_max_mlayer_cnt_minus_1 + 1, count);
+                assert_eq!(obu.encode_to_vec().unwrap(), raw);
+                assert_partition(&report.tree, raw.len());
+            } else {
+                for error in [plain.unwrap_err(), report.parsed.unwrap_err()] {
+                    assert!(matches!(error, Av2CodecError::InvalidField {
+                        field: "seq_max_mlayer_cnt_minus_1", value
+                    } if value == u64::from(count - 1)));
+                }
+                let field = report.tree.find_by_path(path).unwrap();
+                assert_eq!(field.status, NodeStatus::Invalid);
+                assert_eq!(field.span.start, BitPos::from_total_bits(0, 41));
+                assert_eq!(field.span.end, BitPos::from_total_bits(0, 43));
+            }
+        }
+    }
 }
 
 #[test]
@@ -536,18 +689,29 @@ fn bounded_sequence_failures_mark_the_rejected_field_and_preserve_the_next_unit(
                 .any(|d| d.node_id == offending.id && d.span == offending.span)
         );
     }
-    let mut invalid_count = LAYERED.to_vec();
-    invalid_count[5] |= 2;
-    let report = Av2Obu::inspect_slice(&invalid_count);
-    assert!(report.parsed.is_err());
-    assert_eq!(
-        report
+    // Three layers exceed IP1. Four exceed the available IDs even on Configurable.
+    for (profile, count_byte) in [
+        (Av2Profile::Main422Ip1, 0x2a),
+        (Av2Profile::Configurable, 0x2b),
+    ] {
+        let mut invalid_count = LAYERED.to_vec();
+        invalid_count[2] = 0x40 | profile.as_u8();
+        invalid_count[5] = count_byte;
+        let report = Av2Obu::inspect_slice(&invalid_count);
+        assert_eq!(
+            report.parsed.unwrap_err().to_string(),
+            Av2Obu::decode_exact(&invalid_count[..])
+                .unwrap_err()
+                .to_string()
+        );
+        let field = report
             .tree
             .find_by_path("open_bitstream_unit.sequence_header_obu.seq_max_mlayer_cnt_minus_1")
-            .unwrap()
-            .status,
-        NodeStatus::Invalid
-    );
+            .unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(field.span.start, BitPos::from_total_bits(0, 46));
+        assert_eq!(field.span.end, BitPos::from_total_bits(0, 48));
+    }
 }
 
 #[test]

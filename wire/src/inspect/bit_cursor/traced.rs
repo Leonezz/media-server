@@ -556,6 +556,10 @@ impl<B: AsRef<[u8]>> RbspBitCursor for InspectBitReader<OwnedRbspBitReader<B>> {
         self.source.more_rbsp_data()
     }
 
+    fn has_rbsp_stop_bit(&self) -> bool {
+        self.source.has_rbsp_stop_bit()
+    }
+
     fn remaining_rbsp_bits(&self) -> WireCodecResult<u32> {
         self.source.remaining_rbsp_bits()
     }

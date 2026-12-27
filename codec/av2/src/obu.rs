@@ -34,20 +34,22 @@ struct LengthEncoding {
 }
 
 impl LengthEncoding {
+    // A completed zero has a known boundary even though it cannot contain an OBU header.
+    fn read_size<C: ByteCursor>(c: &mut C) -> Av2CodecResult<usize> {
+        let size =
+            c.try_map_uleb128_bounded(Av2Obu::F.num_bytes_in_obu, MAX_LEB128_BYTES, |v| {
+                u32::try_from(v).map_err(|_| Av2CodecError::InvalidObuSize(v))
+            })?;
+        Ok(size as usize)
+    }
+
     fn parse<C: ByteCursor>(c: &mut C) -> Av2CodecResult<(Self, usize)> {
         let mut bytes = [0; MAX_LEB128_BYTES];
         c.peek_up_to(&mut bytes);
         let before = c.remaining();
-        let len =
-            c.try_map_uleb128_bounded(Av2Obu::F.num_bytes_in_obu, MAX_LEB128_BYTES, |value| {
-                if value == 0 || value > u64::from(u32::MAX) {
-                    Err(Av2CodecError::InvalidObuSize(value))
-                } else {
-                    Ok(value as u32)
-                }
-            })? as usize;
+        let len = Self::read_size(c)?;
         let width = before - c.remaining();
-        if len.checked_add(width).is_none() {
+        if len == 0 || len.checked_add(width).is_none() {
             return Err(c.field_error(
                 Av2Obu::F.num_bytes_in_obu,
                 Av2CodecError::InvalidObuSize(len as u64),
@@ -159,6 +161,16 @@ impl fmt::Debug for Av2Obu {
 }
 
 impl Av2Obu {
+    /// Return the bounded Annex B record extent for recovery, including the length field.
+    /// A zero length consumes just its own LEB128 encoding. A truncated or overflowing
+    /// prefix, or a record extending beyond `buf`, gives no safe boundary.
+    /// Use [`WireFrame::peek_frame_len`] for strict incremental framing.
+    pub fn recovery_len(buf: &[u8]) -> Option<usize> {
+        let mut reader = ByteReader::new(buf);
+        let size = LengthEncoding::read_size(&mut reader).ok()?;
+        (size <= reader.remaining()).then(|| buf.len() - reader.remaining() + size)
+    }
+
     /// Construct a new record with the shortest Annex B length encoding.
     pub fn try_new(header: Av2ObuHeader, payload: Bytes) -> Av2CodecResult<Self> {
         header.validate()?;
@@ -247,33 +259,37 @@ impl Av2Obu {
             kind if kind.is_frame() => {
                 // Bound the two small UVLC fields, including enough room for a
                 // malformed overlong code to be reported by the shared reader.
-                let (prefix, mut has_one) = c
-                    .msb_prefix::<FRAME_PROBE_BYTES, _, _, Av2CodecError, _>(
-                        syntax.frame_header_prefix,
-                        |b| {
-                            let prefix = Av2FrameHeaderPrefix::parse(b, kind)?;
-                            // The partial byte carries frame data. Only the symbol decoder knows the
-                            // position of its exit symbol.
-                            let mut has_one = false;
-                            let mut bit = 0;
-                            while !b.is_byte_aligned() {
-                                has_one |= b.scope_indexed(f.frame_fragment, bit, |b| {
-                                    b.bit(f.payload_remainder)
-                                })?;
-                                bit += 1;
-                            }
-                            Ok((prefix, has_one))
-                        },
-                    )?;
+                let (prefix, has_one) = c.msb_prefix::<FRAME_PROBE_BYTES, _, _, Av2CodecError, _>(
+                    syntax.frame_header_prefix,
+                    |b| {
+                        let prefix = Av2FrameHeaderPrefix::parse(b, kind)?;
+                        // With no whole byte left, the partial byte must contain the stop
+                        // bit. Check it as one field before leaving the bit cursor. If the
+                        // prefix ended on the last bit, request one bit to report EOF.
+                        if !b.has_bits(u8::BITS as usize) {
+                            let width = (1..u8::BITS)
+                                .rfind(|&n| b.has_bits(n as usize))
+                                .unwrap_or(1);
+                            let has_one = b.try_map_bits(f.payload_remainder, width, |bits| {
+                                Self::require_stop_bit(bits != 0)
+                            })?;
+                            return Ok((prefix, has_one));
+                        }
+                        // The partial byte carries frame data. Only the symbol decoder knows the
+                        // position of its exit symbol.
+                        let mut has_one = false;
+                        let mut bit = 0;
+                        while !b.is_byte_aligned() {
+                            has_one |= b.scope_indexed(f.frame_fragment, bit, |b| {
+                                b.bit(f.payload_remainder)
+                            })?;
+                            bit += 1;
+                        }
+                        Ok((prefix, has_one))
+                    },
+                )?;
                 if c.has_remaining() {
-                    let rest = c.remaining_bytes(f.payload_remainder);
-                    has_one |= rest.iter().rev().any(|&v| v != 0);
-                }
-                if !has_one {
-                    return Err(c.field_error(
-                        f.payload_remainder,
-                        Av2CodecError::invalid("trailing_one_bit", false),
-                    ));
+                    Self::opaque_remainder(c, has_one)?;
                 }
                 Ok(PayloadInfo::FrameHeaderPrefix(prefix))
             }
@@ -296,24 +312,23 @@ impl Av2Obu {
                 }
                 Ok(PayloadInfo::Other)
             }
-            Av2ObuType::Reserved(_) => {
-                if c.has_remaining() {
-                    c.remaining_bytes(f.payload_remainder);
-                }
-                Ok(PayloadInfo::Other)
-            }
+            // §5.3 allows header-only reserved OBUs. Nonempty payloads still need a stop bit.
+            Av2ObuType::Reserved(_) if !c.has_remaining() => Ok(PayloadInfo::Other),
             _ => {
-                // No valid nonempty OBU consists solely of zero bits (§6.2.1).
-                let payload = c.bytes(f.payload_remainder, c.remaining().max(1))?;
-                if payload.iter().rev().all(|&v| v == 0) {
-                    return Err(c.field_error(
-                        f.payload_remainder,
-                        Av2CodecError::invalid("trailing_one_bit", false),
-                    ));
-                }
+                Self::opaque_remainder(c, false)?;
                 Ok(PayloadInfo::Other)
             }
         }
+    }
+
+    // §6.2.1 requires a stop bit somewhere in the unparsed payload, which may
+    // start in the partial byte following a frame header prefix.
+    fn opaque_remainder<C: ByteCursor>(c: &mut C, partial_has_one: bool) -> Av2CodecResult<()> {
+        let field = Self::F.payload_remainder;
+        let bytes = c.bytes(field, c.remaining().max(1))?;
+        Self::require_stop_bit(partial_has_one || bytes.iter().rev().any(|&v| v != 0))
+            .map_err(|e| c.field_error(field, e))?;
+        Ok(())
     }
 
     fn complete_payload<C: ByteCursor, T>(
@@ -338,12 +353,15 @@ impl Av2Obu {
         })
     }
 
+    fn require_stop_bit(present: bool) -> Av2CodecResult<bool> {
+        present
+            .then_some(present)
+            .ok_or_else(|| Av2CodecError::invalid("trailing_one_bit", present))
+    }
+
     fn trailing_bits<B: BitCursor>(b: &mut B) -> Av2CodecResult<()> {
         let f = Self::F;
-        b.try_map_bit(f.trailing_one_bit, |bit| {
-            bit.then_some(bit)
-                .ok_or_else(|| Av2CodecError::invalid("trailing_one_bit", bit))
-        })?;
+        b.try_map_bit(f.trailing_one_bit, Self::require_stop_bit)?;
         while b.has_bits(1) {
             let count = if b.has_bits(64) {
                 64

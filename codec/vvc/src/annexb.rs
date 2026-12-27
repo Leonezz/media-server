@@ -137,12 +137,32 @@ impl WireInspectWith<Boundaries<'_>> for VvcAnnexB {
             .into());
         }
         if !AnnexB::has_prefix(data) {
-            if data.len() < START_CODE_LEN && data.iter().all(|&v| v == 0) {
-                return Err(WireCodecError::eof_bytes(START_CODE_LEN, data.len()).into());
+            // A run of zeros may still be followed by the terminating 0x01.
+            // Keep its last two zeros for the prefix and the preceding one
+            // for zero_byte, just as for a complete four-byte start code.
+            let zeros = data.iter().take_while(|&&v| v == 0).count();
+            if zeros > START_CODE_LEN {
+                c.bytes(Self::F.leading_zero_8bits, zeros - START_CODE_LEN)?;
             }
-            return Err(VvcCodecError::AnnexB {
-                offset: 0,
-                reason: "expected a start code",
+            return c.scope_indexed(VvcAnnexBUnit::SCHEMA.root, 0, |c| {
+                let f = &VvcAnnexBUnit::F;
+                if zeros >= START_CODE_LEN {
+                    c.u8(f.zero_byte)?;
+                }
+                let prefix = f.start_code_prefix_one_3bytes;
+                let needed = if zeros == data.len() {
+                    START_CODE_LEN
+                } else {
+                    (zeros + 1).min(START_CODE_LEN)
+                };
+                c.bytes(prefix, needed)?;
+                Err(c.field_error(
+                    prefix,
+                    VvcCodecError::AnnexB {
+                        offset: zeros,
+                        reason: "expected a start code",
+                    },
+                ))
             });
         }
         let mut units = Vec::new();

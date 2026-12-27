@@ -4,7 +4,7 @@ use super::*;
 use crate::{codecs, ingest::presentation::Producers, targets as t, units as u};
 use codec_av2::obu::{Av2Obu, Av2ObuStream};
 use codec_vvc::{VvcNalUnit, VvcSyntax};
-use wire_codec::{WireDecode, WireFrame, WireInspect};
+use wire_codec::{WireDecode, WireInspect};
 
 pub(super) const VVC: Binding = Binding {
     codec: codecs::VVC,
@@ -146,11 +146,7 @@ struct Av2;
 /// A complete length delimits even an invalid OBU. Without a usable length,
 /// retain the remainder of this record and never search inside its payload.
 pub(crate) fn av2_unit_len(bytes: &[u8]) -> usize {
-    Av2Obu::peek_frame_len(bytes)
-        .ok()
-        .flatten()
-        .filter(|&n| n > 0 && n <= bytes.len())
-        .unwrap_or(bytes.len())
+    Av2Obu::recovery_len(bytes).unwrap_or(bytes.len())
 }
 
 impl AccessUnits for Av2 {
@@ -159,7 +155,11 @@ impl AccessUnits for Av2 {
         let mut count = 0;
         while !packet.bytes.is_empty() {
             if count == Av2ObuStream::MAX_OBUS {
-                result.damaged = true;
+                packet.append(
+                    u::UNINSPECTED_TAIL,
+                    InspectTarget::RawBytes,
+                    "AV2 OBU inspection limit reached",
+                );
                 break;
             }
             count += 1;

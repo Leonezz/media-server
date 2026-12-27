@@ -419,49 +419,17 @@ impl<'a> RbspBitReader<'a> {
     /// ITU-T H.264 §7.2 / H.265 §7.2 `more_rbsp_data()`: returns `true` iff any RBSP bit
     /// remains strictly prior to the final `rbsp_stop_one_bit` (`1` followed by zero bits).
     pub fn more_rbsp_data(&self) -> bool {
-        let mut total_bits_seen = 0usize;
-        let mut last_one_offset: Option<usize> = None;
+        self.rbsp_has_one(true)
+    }
 
-        if self.bits_left > 0 {
-            let mask = if self.bits_left == 8 {
-                0xFFu8
-            } else {
-                (1u8 << self.bits_left) - 1
-            };
-            let rem_cur = self.cur_byte & mask;
-            if rem_cur != 0 {
-                let tz = rem_cur.trailing_zeros() as u8;
-                last_one_offset = Some((self.bits_left - 1 - tz) as usize);
-            }
-            total_bits_seen = self.bits_left as usize;
-        }
-
-        let mut z = self.zeros_run;
-        for &b in &self.ebsp[self.next_idx..] {
-            if z == 2 && b == 0x03 {
-                z = 0;
-                continue;
-            }
-            z = if b == 0 {
-                z.saturating_add(1).min(2)
-            } else {
-                0
-            };
-            if b != 0 {
-                if total_bits_seen > 0 {
-                    return true;
-                }
-                let tz = b.trailing_zeros() as usize;
-                let offset = 7 - tz;
-                if offset > 0 {
-                    return true;
-                }
-                last_one_offset = Some(offset);
-            }
-            total_bits_seen += 8;
-        }
-
-        last_one_offset.is_some_and(|off| off > 0)
+    pub(crate) fn rbsp_has_one(&self, after_first: bool) -> bool {
+        crate::ebsp::rbsp_has_one(
+            self.cur_byte,
+            self.bits_left,
+            &self.ebsp[self.next_idx..],
+            self.zeros_run,
+            after_first,
+        )
     }
 }
 

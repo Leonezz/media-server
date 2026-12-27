@@ -309,6 +309,11 @@ configuration. A citation alone says nothing about which checks ran.
   can hold multiple AV2 temporal units in one record. The [video bindings](inputs/src/video/elementary.rs)
   expose syntax without a streaming codec ID or a preview provider. Unit counts
   do not establish pictures, random access points or a presentation timeline.
+  AV2 recovery advances past a terminated zero length by its exact encoded
+  width. If the record exceeds `Av2ObuStream::MAX_OBUS`, the index retains
+  the remaining bytes as one `UninspectedTail`. Packet inspection uses the
+  same boundary and reports partial coverage. The `IVF_UNIT_LIMIT` warning
+  is independent of any syntax errors in the inspected prefix.
   Raw export copies the requested units without adding configuration records.
 - **Clocks.** `FrameTime` retains the source ticks, `ClockDomain` and rational time base.
   `checked_micros()` converts elapsed presentation ticks and reports overflow. Choose presentation time for display

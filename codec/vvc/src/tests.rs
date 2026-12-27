@@ -353,6 +353,43 @@ fn gci_and_physical_offsets_survive_emulation_prevention() {
 }
 
 #[test]
+fn embedded_picture_header_must_agree_with_the_gdr_nal_type() {
+    for (raw, field, bit) in [
+        (&[0, 0x51, 0xc4, 0x80][..], "ph_gdr_pic_flag", 3),
+        (&[0, 0x41, 0xd4, 0x80], "ph_gdr_pic_flag", 3),
+        (&[0, 0x51, 0x88, 0x80], "ph_gdr_or_irap_pic_flag", 1),
+    ] {
+        let trace = VvcNalUnit::inspect_slice(raw);
+        for result in [VvcNalUnit::decode_exact(raw), trace.parsed] {
+            assert!(matches!(
+                result,
+                Err(VvcCodecError::InvalidField { field: name, .. }) if name == field
+            ));
+        }
+        let bad = trace.tree.find_by_path(field).unwrap();
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(bad.span.start, BitPos::new(2, bit));
+        assert_eq!(bad.span.end, BitPos::new(2, bit + 1));
+        assert!(
+            trace
+                .tree
+                .diagnostics
+                .iter()
+                .any(|d| d.node_id == bad.id && d.span == bad.span)
+        );
+    }
+    // A PH not carried in a slice has no known VCL type, and vice versa.
+    let embedded = roundtrip(&[0, 0x51, 0xd4, 0x80]);
+    let standalone = roundtrip(&[0, 0x99, 0xa8, 0x80]);
+    assert_eq!(embedded.picture_header(), standalone.picture_header());
+    assert_eq!(
+        embedded.picture_header().unwrap().ph_gdr_pic_flag,
+        Some(true)
+    );
+    assert_eq!(roundtrip(&[0, 0x51, 0x40]).picture_header(), None);
+}
+
+#[test]
 fn picture_headers_share_syntax_across_embedded_and_standalone_forms() {
     let standalone = roundtrip(PH);
     let slice = roundtrip(IDR);
@@ -387,6 +424,144 @@ fn operating_point_capabilities_and_sei_are_bounded() {
         &VvcSyntax::Sei
     );
     assert!(VvcNalUnit::decode_exact(&[0, 0xc1, 42, 5, 7, 0x80][..]).is_err());
+}
+
+#[test]
+fn sei_payload_type_uses_the_vvc_nal_type_and_preserves_reserved_messages() {
+    for (header, kind, expected) in [
+        (0xc1, 137, "reserved_message"),
+        (0xc1, 144, "reserved_message"),
+        (0xb9, 6, "reserved_message"),
+        (0xc1, 6, "reserved_message"),
+        (0xc1, 0, "reserved_message"),
+        (0xc1, 1, "reserved_message"),
+        (0xb9, 132, "reserved_message"),
+        (0xc1, 132, "decoded_picture_hash"),
+        (0xb9, 1, "pic_timing"),
+    ] {
+        let bytes = Bytes::from(vec![0, 0, 0, 1, 0, header, kind, 1, 0x80, 0x80]);
+        let stream = VvcAnnexB::decode_exact(bytes.clone()).unwrap();
+        let trace = VvcAnnexB::inspect_bytes(bytes.clone());
+        assert_eq!(trace.parsed.unwrap(), stream);
+        assert_eq!(stream.encode_to_bytes().unwrap(), bytes);
+        assert_coverage(&trace.tree, bytes.len());
+        let field = trace.tree.find_by_path("message[0].payload_type").unwrap();
+        assert_eq!(field.value, SyntaxValue::UInt(kind.into()));
+        assert_eq!(field.meaning.as_deref(), Some(expected));
+        assert_eq!(field.span.byte_range(), 6..7);
+        assert_eq!(
+            trace.tree.node_at_bit(field.span.start),
+            BitHit::Node(field.id)
+        );
+        let raw = trace
+            .tree
+            .find_by_path("message[0].payload.payload_bytes")
+            .unwrap();
+        assert_eq!(raw.value, SyntaxValue::BytesRange { start: 8, len: 1 });
+        assert!(trace.tree.find_by_path("timing_context").is_none());
+    }
+}
+
+#[test]
+fn prefix_sei_inspects_hdr_and_registered_user_data_with_vvc_sources() {
+    let raw = &[
+        0, 0xb9, 137, 24, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0, 0x98, 0x96, 0x80, 0,
+        0, 0x10, 0, 144, 4, 3, 0xe8, 1, 0x90, 4, 1, 0x22, 0x80,
+    ];
+    let nal = roundtrip(raw);
+    assert_eq!(nal.syntax(), &VvcSyntax::Sei);
+    let tree = VvcNalUnit::inspect_slice(raw).tree;
+    for (field, value, clause) in [
+        ("display_primaries[2].display_primaries_y", 6, "8.9.1"),
+        ("max_content_light_level", 1000, "8.10.1"),
+        ("itu_t_t35_country_code", 0x22, "8.3.1"),
+    ] {
+        let node = tree.find_by_path(field).unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(value));
+        assert!(
+            node.semantics()
+                .refs()
+                .any(|r| { r.spec == &media_standards::H274_V4 && r.clause == Some(clause) })
+        );
+    }
+    for (path, clause) in [
+        ("sei_rbsp", "7.3.2.9"),
+        ("message[0]", "7.3.6"),
+        ("message[0].payload_type", "Annex D.2.1"),
+        ("message[0].payload_size", "7.4.7"),
+        ("message[0].payload", "Annex D.2.1"),
+        ("rbsp_stop_one_bit", "7.4.3.16"),
+    ] {
+        let node = tree.find_by_path(path).unwrap();
+        assert!(
+            node.semantics()
+                .refs()
+                .any(|r| { r.spec == &media_standards::H266_V4 && r.clause == Some(clause) }),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn sei_inspection_preserves_optional_diagnostics_and_validates_past_the_tree_budget() {
+    // A complete envelope can contain an incomplete optional HDR interpretation.
+    let raw = &[0, 0xb9, 137, 1, 0x80, 144, 4, 3, 0xe8, 1, 0x90, 0x80];
+    let report = VvcNalUnit::inspect_slice(raw);
+    assert_eq!(
+        report.parsed.unwrap(),
+        VvcNalUnit::decode_exact(&raw[..]).unwrap()
+    );
+    let first = report.tree.find_by_path("display_primaries_x").unwrap();
+    assert_eq!(first.status, NodeStatus::Truncated);
+    assert_eq!(first.span.byte_range(), 4..5);
+    let second = report.tree.find_by_path("max_content_light_level").unwrap();
+    assert_eq!(second.value, SyntaxValue::UInt(1000));
+
+    // Each complete message records five nodes. The last envelope is truncated.
+    let mut bytes = vec![0, 0xc1];
+    bytes.extend([42, 1, 0x55].repeat(SyntaxTree::MAX_NODES / 5 + 1));
+    bytes.extend([137, 4, 0x80]);
+    let plain = VvcNalUnit::decode_exact(&bytes[..]).unwrap_err();
+    let traced = VvcNalUnit::inspect_slice(&bytes);
+    assert!(traced.tree.output_budget_exhausted);
+    assert_eq!(plain.to_string(), traced.parsed.unwrap_err().to_string());
+}
+
+#[test]
+fn sei_uuid_and_raw_ebsp_share_the_mounted_logical_span() {
+    let raw = &[
+        0, 0xb9, 5, 16, 0, 0, 3, 1, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 0x80,
+    ];
+    assert_eq!(roundtrip(raw).payload().as_ref(), &raw[2..]);
+    let tree = VvcNalUnit::inspect_slice(raw).tree;
+    assert_eq!(tree.ebsp_escapes, [6]);
+    for field in ["ebsp_payload", "ebsp_payload.ebsp_payload", "sei_rbsp"] {
+        let span = tree.find_by_path(field).unwrap().span;
+        assert_eq!(span.byte_range(), 2..22);
+        assert_eq!((span.wire_bits(), span.effective_bits), (160, 152));
+    }
+    let uuid = tree.find_by_path("uuid_iso_iec_11578").unwrap();
+    assert_eq!(uuid.span.byte_range(), 4..21);
+    assert_eq!(
+        (uuid.span.wire_bits(), uuid.span.effective_bits),
+        (136, 128)
+    );
+    assert_eq!(
+        uuid.value,
+        SyntaxValue::Text("00000105-0708-090a-0b0c-0d0e0f101112".into())
+    );
+    assert_eq!(
+        tree.node_at_bit(BitPos::new(6, 0)),
+        BitHit::EmulationPreventionByte {
+            byte: 6,
+            enclosing_node: Some(uuid.id)
+        }
+    );
+    assert!(
+        uuid.semantics()
+            .refs()
+            .any(|r| { r.spec == &media_standards::H274_V4 && r.clause == Some("8.4.1") })
+    );
 }
 
 #[test]
@@ -435,6 +610,93 @@ fn inspection_and_production_agree_on_truncation_and_invalid_values() {
             VvcNalUnit::inspect_slice(data).parsed,
             Err(VvcCodecError::InvalidEbsp { .. })
         ));
+    }
+}
+
+#[test]
+fn prefixes_require_a_stop_bit_after_the_last_decoded_field() {
+    // VTM 24 PPS truncated just after 128x96: the sole remaining bit is zero.
+    let pps = &[0, 0x81, 0, 0, 0x20, 0x40, 0xc2][..];
+    for (raw, remaining) in [
+        (pps, 1),
+        (&[0, 0x61, 0x20], 5),  // The last one is opi_extension_flag.
+        (&[0, 1, 0, 0, 3], 15), // A terminal escape is not an RBSP bit.
+    ] {
+        let trace = VvcNalUnit::inspect_slice(raw);
+        for result in [VvcNalUnit::decode_exact(raw), trace.parsed] {
+            assert!(matches!(
+                result,
+                Err(VvcCodecError::Wire(WireCodecError::UnexpectedEof {
+                    needed: 1,
+                    remaining: 0,
+                    unit: "bits",
+                    ..
+                }))
+            ));
+        }
+        let tail = trace.tree.find_by_path("unparsed_rbsp_bits").unwrap();
+        assert_eq!(tail.span.effective_bits, remaining);
+        assert_eq!(tail.span.end, BitPos::from_byte(raw.len()));
+        let stop = trace.tree.find_by_path("rbsp_stop_one_bit").unwrap();
+        assert_eq!(stop.status, NodeStatus::Truncated);
+        assert_eq!(stop.span.start, tail.span.end);
+        assert_eq!(stop.span.end, tail.span.end);
+        assert!(
+            trace
+                .tree
+                .diagnostics
+                .iter()
+                .any(|d| d.node_id == stop.id && d.span == stop.span)
+        );
+    }
+    // A stop bit can be the very first bit of the suffix.
+    assert_eq!(roundtrip(&[0, 0x61, 0x30]).unparsed_rbsp_bits(), 5);
+    assert_eq!(roundtrip(&[0, 1, 0x40, 0, 0, 3]).unparsed_rbsp_bits(), 23);
+}
+
+#[test]
+fn incomplete_annex_b_prefix_is_truncated_at_the_available_source_bytes() {
+    let path = "byte_stream_nal_unit[0].start_code_prefix_one_3bytes";
+    for len in 0usize..=6 {
+        let bytes = Bytes::from_static(&[0; 6]).slice(..len);
+        let trace = VvcAnnexB::inspect_bytes(bytes.clone());
+        for result in [VvcAnnexB::decode_exact(bytes), trace.parsed] {
+            assert!(matches!(
+                result,
+                Err(VvcCodecError::Wire(WireCodecError::UnexpectedEof {
+                    needed: 3, remaining, unit: "bytes", ..
+                })) if remaining == len.min(2)
+            ));
+        }
+        let prefix = trace.tree.find_by_path(path).unwrap();
+        assert_eq!(prefix.status, NodeStatus::Truncated);
+        assert_eq!(prefix.span.byte_range(), len.saturating_sub(2)..len);
+        assert!(
+            trace
+                .tree
+                .diagnostics
+                .iter()
+                .any(|d| d.node_id == prefix.id && d.span == prefix.span)
+        );
+        if len >= 3 {
+            let zero = trace.tree.find_by_path("zero_byte").unwrap();
+            assert_eq!(zero.span.byte_range(), len - 3..len - 2);
+        }
+    }
+    for raw in [&[0x7f][..], &[0, 2], &[0, 0, 0, 0, 2]] {
+        let trace = VvcAnnexB::inspect_bytes(Bytes::copy_from_slice(raw));
+        for result in [VvcAnnexB::decode_exact(raw), trace.parsed] {
+            assert!(matches!(
+                result,
+                Err(VvcCodecError::AnnexB { offset, .. }) if offset == raw.len() - 1
+            ));
+        }
+        let bad = trace.tree.find_by_path(path).unwrap();
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(
+            bad.span.byte_range(),
+            raw.len().saturating_sub(3)..raw.len()
+        );
     }
 }
 
