@@ -692,7 +692,11 @@ fn vvc_ts_wire_recovery_is_pid_local_and_never_claims_missing_bytes_in_an_intact
     use client_utils::tap::{MemoryTap, TapEvent, TapFrameSource, TapQosEvent, TapSequencer};
     use vvc_fixture::*;
     let now = std::time::Instant::now();
-    for (raw, epoch) in [(unrelated_pmt_gap(), 0), (recovered(), 1)] {
+    for (raw, epoch, audio_loss) in [
+        (unrelated_pmt_gap(), 0, false),
+        (unrelated_audio_gap(), 0, true),
+        (recovered(), 1, false),
+    ] {
         let mut tap = MemoryTap::new();
         let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
         let mut seq = TapSequencer::new();
@@ -703,18 +707,33 @@ fn vvc_ts_wire_recovery_is_pid_local_and_never_claims_missing_bytes_in_an_intact
         engine
             .finish_eof_with_sequencer(now, &mut seq, &mut tap, &mut frames)
             .unwrap();
-        assert_eq!(frames.len(), 4);
+        assert_eq!(
+            frames.iter().filter(|item| item.frame.is_video()).count(),
+            4
+        );
+        assert_eq!(frames.len(), if audio_loss { 7 } else { 4 });
+        let recovered_audio = frames
+            .iter()
+            .rev()
+            .find(|item| item.frame.is_audio())
+            .map(|item| item.frame_seq);
+        assert_eq!(recovered_audio.is_some(), audio_loss);
         let mut acc =
             crate::accumulator::LiveSessionAccumulator::new("recovery.ts", formats::MPEG_TS);
         let mut boundaries = 0;
+        let mut gaps = Vec::new();
         for (at, event) in tap.snapshot() {
             if let TapEvent::Qos(TapQosEvent::FrameLineage {
                 missing_fragments,
                 source,
+                frame_seq,
                 ..
             }) = &event
             {
-                assert_eq!(*missing_fragments, 0);
+                if *missing_fragments != 0 {
+                    assert_eq!(*missing_fragments, 1);
+                    gaps.push(*frame_seq);
+                }
                 if let Some(TapFrameSource::MpegTsVvc(au)) = source {
                     boundaries += u64::from(au.after_discontinuity);
                 }
@@ -722,6 +741,7 @@ fn vvc_ts_wire_recovery_is_pid_local_and_never_claims_missing_bytes_in_an_intact
             acc.push_tap_event(at, event);
         }
         assert_eq!(boundaries, epoch);
+        assert_eq!(gaps.as_slice(), recovered_audio.as_slice());
         for item in frames {
             acc.push_media_frame(item);
         }

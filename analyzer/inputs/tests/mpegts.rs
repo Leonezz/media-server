@@ -1082,7 +1082,11 @@ fn vvc_ts_keeps_wrapped_wire_ticks_distinct_from_elapsed_pts() {
 fn vvc_epoch_tracks_video_recovery_without_losing_parameter_sources_or_marking_the_idr_damaged() {
     use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
     use vvc_fixture::*;
-    for (raw, epoch) in [(unrelated_pmt_gap(), 0), (recovered(), 1)] {
+    for (raw, epoch) in [
+        (unrelated_pmt_gap(), 0),
+        (unrelated_audio_gap(), 0),
+        (recovered(), 1),
+    ] {
         let session = Inputs::from_bytes("cc.ts", raw.into(), None).unwrap();
         let pictures = assemblies(&session).unwrap().frames();
         assert_eq!(pictures.len(), 3);

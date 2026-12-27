@@ -74,6 +74,7 @@ impl MpegTsTapDemuxEngine {
         &self.raw_inband
     }
 
+    /// Per-frame video recovery markers. Audio PID gaps remain visible in the tap.
     pub fn last_batch_after_discontinuity(&self) -> &[bool] {
         &self.raw_after_discontinuity
     }
@@ -240,7 +241,7 @@ pub(crate) fn record_trace_event<T: WireTap>(
             let frame_seq = sequencer.next_frame_seq();
             *frames_emitted += 1;
             raw_inband.push(df.is_inband_config);
-            raw_after_discontinuity.push(df.after_discontinuity);
+            raw_after_discontinuity.push(df.after_discontinuity && df.frame.is_video());
             if T::ENABLED {
                 tap.on_event(now, TapEvent::Qos(pkt_units.lineage(frame_seq, &mut df)));
             }

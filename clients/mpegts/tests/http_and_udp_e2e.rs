@@ -1,6 +1,9 @@
 //! End-to-end integration tests for `HttpTsClient` (chunked HTTP/1.1 + WireTap)
 //! and `UdpTsClient` (raw UDP TS and RFC 2250 `MP2T` RTP `PT=33`).
 
+#[path = "../../../analyzer/inputs/tests/mpegts/vvc_fixture.rs"]
+mod vvc_fixture;
+
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -118,6 +121,72 @@ fn mux_stream() -> Vec<u8> {
         mux.push_frame(&frame, &mut out).unwrap();
     }
     out.to_vec()
+}
+
+#[tokio::test]
+async fn live_vvc_delivery_gates_only_the_disrupted_video_pid() {
+    use client_utils::{
+        sink::DeliveryDriver,
+        tap::{TapFrameSource, TapSequencer},
+    };
+    use mpegts_client::DatagramTsDelivery;
+    use vvc_fixture::*;
+
+    for (stream, video_loss, audio_loss) in [
+        (unrelated_audio_gap(), false, true),
+        (unrelated_pmt_gap(), false, false),
+        (recovered(), true, false),
+    ] {
+        let mut input = DatagramTsDelivery::new(Default::default());
+        let (sink, rx) = frame_channel(16);
+        let mut driver =
+            DeliveryDriver::new(sink, SessionOptions::default().delivery, false).unwrap();
+        let mut seq = TapSequencer::new();
+        let mut tap = MemoryTap::new();
+        for packet in stream.chunks_exact(TS_PACKET_LEN) {
+            input.push(Bytes::copy_from_slice(packet));
+        }
+        input
+            .finish(&mut driver, &mut seq, &mut tap, true)
+            .await
+            .unwrap();
+        driver.drain(false).await.unwrap();
+        drop(driver);
+        let frames: Vec<_> = rx.collect().await;
+        assert_eq!(input.demux().cc_discontinuities(), 1);
+        let video: Vec<_> = frames
+            .iter()
+            .filter(|item| matches!(item.frame, MediaFrame::Video { .. }))
+            .map(|item| item.frame.is_video_key_frame())
+            .collect();
+        assert_eq!(video, [true, false, false]);
+        let audio: Vec<_> = frames
+            .iter()
+            .filter(|item| matches!(item.frame, MediaFrame::Audio { .. }))
+            .map(|item| item.frame_seq)
+            .collect();
+        assert_eq!(audio.len(), if audio_loss { 2 } else { 0 });
+        let mut boundaries = Vec::new();
+        let mut missing = Vec::new();
+        for (_, event) in tap.snapshot() {
+            if let TapEvent::Qos(TapQosEvent::FrameLineage {
+                source,
+                frame_seq,
+                missing_fragments,
+                ..
+            }) = event
+            {
+                if let Some(TapFrameSource::MpegTsVvc(au)) = source {
+                    boundaries.push(au.after_discontinuity);
+                }
+                if missing_fragments > 0 {
+                    missing.push(frame_seq);
+                }
+            }
+        }
+        assert_eq!(boundaries, [video_loss, false, false]);
+        assert_eq!(missing.as_slice(), audio.last().copied().as_slice());
+    }
 }
 
 #[tokio::test]

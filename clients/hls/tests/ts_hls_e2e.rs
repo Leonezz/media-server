@@ -841,7 +841,11 @@ async fn vvc_pending_input_is_not_progress_for_an_empty_segment_and_eof_obeys_th
 #[tokio::test]
 async fn vvc_live_hls_cc_loss_does_not_block_the_complete_pictures_after_recovery() {
     use vvc_fixture::*;
-    for raw in [recovered(), unrelated_pmt_gap()] {
+    for (raw, expected) in [
+        (recovered(), 4),
+        (unrelated_pmt_gap(), 4),
+        (unrelated_audio_gap(), 7),
+    ] {
         let url = vvc_playlist("#EXTINF:0.5,\na.ts\n", &raw, &[]).await;
         let (mut sink, rx) = frame_channel(16);
         let report = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig::default())
@@ -850,9 +854,21 @@ async fn vvc_live_hls_cc_loss_does_not_block_the_complete_pictures_after_recover
             .unwrap();
         drop(sink);
         let delivered: Vec<_> = rx.collect().await;
-        assert_eq!(report.frames_emitted, 4);
-        assert_eq!(delivered.len(), 4);
-        assert!(delivered[1].frame.is_video_key_frame());
+        let video: Vec<_> = delivered
+            .iter()
+            .filter(|item| matches!(item.frame, MediaFrame::Video { .. }))
+            .map(|item| item.frame.is_video_key_frame())
+            .collect();
+        assert_eq!(video, [true, false, false]);
+        assert_eq!(report.frames_emitted, expected);
+        assert_eq!(delivered.len() as u64, expected);
+        assert_eq!(
+            delivered
+                .iter()
+                .filter(|item| item.frame.is_video())
+                .count(),
+            4
+        );
     }
 }
 

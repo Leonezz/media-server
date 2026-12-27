@@ -231,6 +231,7 @@ impl HttpFmp4DemuxEngine {
         &self.raw_in_mdat
     }
 
+    /// Per-frame video recovery markers. Audio PID gaps remain visible in the tap.
     #[inline]
     pub(crate) fn last_batch_after_discontinuity(&self) -> &[bool] {
         &self.raw_after_discontinuity
@@ -861,7 +862,7 @@ fn record_mpegts_event<T: WireTap>(
                 *media_samples_received += 1;
             }
             raw_in_mdat.push(df.is_inband_config);
-            raw_after_discontinuity.push(df.after_discontinuity);
+            raw_after_discontinuity.push(df.after_discontinuity && df.frame.is_video());
             let frame_seq = sequencer.next_frame_seq();
             *frames_emitted += 1;
             if T::ENABLED {

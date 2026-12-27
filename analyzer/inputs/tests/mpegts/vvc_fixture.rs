@@ -117,6 +117,52 @@ pub fn unrelated_pmt_gap() -> Vec<u8> {
     raw
 }
 
+/// Keep every video packet intact but lose AAC packet 1 between the IDR
+/// and the two trailing pictures. Both audio PES packets fit in one TS packet.
+pub fn unrelated_audio_gap() -> Vec<u8> {
+    use codec_aac::{
+        adts::AdtsHeader, mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
+    };
+    use mpegts_adapter::DEFAULT_AUDIO_PID;
+
+    let mut raw = crossing();
+    let audio = Pid::new(DEFAULT_AUDIO_PID).unwrap();
+    let slot = &mut raw[TS_PACKET_LEN..2 * TS_PACKET_LEN];
+    let pmt = TsPacket::decode_exact(&slot[..]).unwrap();
+    let (_, section) = mpegts_formats::strip_psi_pointer(&pmt.payload).unwrap();
+    let mut section = PmtSection::decode_exact(section).unwrap();
+    section.streams.push(PmtStream {
+        stream_type: stream_type::AAC_ADTS,
+        elementary_pid: audio,
+        descriptors: vec![],
+    });
+    let data = [&[0][..], &section.encode_to_bytes().unwrap()].concat();
+    let packets = packetize_bytes(pmt.pid, &mut 0, true, None, &data).unwrap();
+    assert_eq!(packets.len(), 1);
+    slot.copy_from_slice(&packets[0]);
+
+    let asc = AudioSpecificConfig::parse(&[0x12, 0x10]).unwrap();
+    let aac = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
+    let adts = AdtsHeader::from_asc(&asc, aac.len()).unwrap();
+    let audio_frame = [&adts.encode_to_bytes().unwrap()[..], &aac].concat();
+    for (mut cc, pts) in [(0, BASE), (2, BASE + 4_180)] {
+        let header = PesHeader::with_timestamps(
+            stream_id::AUDIO_MIN,
+            audio_frame.len(),
+            Some(Timestamp33::new_masked(pts)),
+            None,
+            false,
+        )
+        .unwrap();
+        let pes = [&header.encode_to_bytes().unwrap()[..], &audio_frame].concat();
+        let packets = packetize_bytes(audio, &mut cc, true, None, &pes).unwrap();
+        assert_eq!(packets.len(), 1);
+        let pos = raw.len() - TS_PACKET_LEN;
+        raw.splice(pos..pos, packets[0].iter().copied());
+    }
+    raw
+}
+
 /// A gap on the video PID interrupts a partial SPS. Only the complete
 /// random access picture starting in the next PES can establish state.
 pub fn recovered() -> Vec<u8> {
