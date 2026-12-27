@@ -265,7 +265,7 @@ impl RtpVvcBufferItem {
 
 enum Receiver {
     InOrder(VvcDepacketizer),
-    Interleaved(Box<Interleaved>),
+    Interleaved(Interleaved),
 }
 
 /// The enclosing adapter owns RTP ordering, gap deadlines and RTX recovery.
@@ -294,7 +294,7 @@ impl RtpVvcSequencer {
         Self {
             receiver: match interleaving {
                 None => Receiver::InOrder(VvcDepacketizer::default()),
-                Some(limits) => Receiver::Interleaved(Box::new(Interleaved::new(limits))),
+                Some(limits) => Receiver::Interleaved(Interleaved::new(limits)),
             },
             next_packet: None,
             gap: None,

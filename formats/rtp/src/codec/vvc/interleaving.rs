@@ -281,7 +281,7 @@ pub(super) enum Reception {
 pub(super) struct Interleaved {
     limits: VvcInterleaving,
     fragments: Fragments,
-    window: Window,
+    window: Box<Window>,
     // A gap can cut several open AUs. A later suffix, even an IDR, is
     // not a fresh AU until we see M for that timestamp. Retain no payload.
     rejected: BTreeMap<u32, (usize, ReassemblyError)>,
@@ -295,7 +295,7 @@ impl Interleaved {
         Self {
             limits,
             fragments: Fragments::default(),
-            window: Window::default(),
+            window: Box::default(),
             rejected: BTreeMap::new(),
             dropped: None,
             ordinal: 0,
@@ -309,7 +309,7 @@ impl Interleaved {
 
     pub(super) fn reset(&mut self) {
         self.fragments = Fragments::default();
-        self.window = Window::default();
+        *self.window = Window::default();
         self.rejected.clear();
         self.dropped = None;
     }
@@ -331,7 +331,7 @@ impl Interleaved {
             self.rejected.insert(*ts, (self.ordinal, reason));
         }
         self.fragments = Fragments::default();
-        self.window = Window::default();
+        *self.window = Window::default();
     }
 
     pub(super) fn receive(&mut self, packet: &RtpTrivialPacket) -> RtpResult<Reception> {
