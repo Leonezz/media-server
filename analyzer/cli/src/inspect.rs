@@ -364,7 +364,9 @@ pub(super) fn protect_text(view: &mut InspectView) {
             node.meaning = None;
         }
         for diag in &mut tree.diagnostics {
-            diag.message = "syntax error".into();
+            if !diag.is_budget_notice() {
+                diag.message = "syntax error".into();
+            }
         }
         for attachment in &mut tree.attachments {
             redact(&mut attachment.tree);

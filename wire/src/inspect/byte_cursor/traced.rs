@@ -275,7 +275,7 @@ impl InspectByteReader {
         let scope_end = BitPos::from_byte(self.pos);
         let eff = self.logical_bits.saturating_sub(before_logical);
         let failed = if let Err(ref err) = res {
-            if self.builder.diagnostics_len() == diags_before {
+            if !self.builder.has_error_since(diags_before) {
                 self.builder.push_diagnostic(
                     scope_id,
                     BitSpan::empty(scope_end, BitOrder::Msb0),
@@ -358,7 +358,7 @@ impl InspectByteReader {
             )
         };
         if let Err(ref err) = res
-            && self.builder.diagnostics_len() == diags_before
+            && !self.builder.has_error_since(diags_before)
         {
             self.builder.push_diagnostic(
                 scope_id,

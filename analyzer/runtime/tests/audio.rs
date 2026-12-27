@@ -705,6 +705,20 @@ fn contextual_audio_syntax_expands_in_place_and_keeps_coordinates_separate() {
             let initial = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
             let region = initial.region_for_unit(&s, unit_id).unwrap();
             let more = read(&s, unit, None, &mut || false).unwrap();
+            // An unlocated recovered failure belongs to this entire unit.
+            // The wrapper and the branch itself are not selected for grafting.
+            let mut limited = more.clone();
+            limited.tree.output_budget_exhausted = true;
+            limited.tree.omitted_child_failure = true;
+            let page = initial.with_unit_page(&s, region, limited).unwrap();
+            let summary = page.coverage_summary().unwrap();
+            assert_eq!(summary.decode, analyzer_core::DecodeState::Failed);
+            assert!(summary.coverage.budget_exhausted);
+            assert_eq!(
+                summary.coverage.failed_child,
+                Some(wire_codec::ChildFailure::Omitted)
+            );
+            assert!(page.unit_error(unit_id).is_none());
             let expanded = initial.with_unit_page(&s, region, more).unwrap();
             assert_eq!(expanded.raw_bytes, initial.raw_bytes);
             assert!(!initial.unit_loaded(unit_id));

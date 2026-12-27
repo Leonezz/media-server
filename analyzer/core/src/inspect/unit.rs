@@ -272,17 +272,12 @@ impl InspectView {
         let mounted = &mut next.tree.nodes[region.branch.index()];
         mounted.value = SyntaxValue::Group;
         mounted.status = branch.status;
-        for d in source.diagnostics.iter().filter(|d| d.node_id == branch.id) {
-            let mut diag = d.clone();
-            diag.node_id = region.branch;
-            diag.span = diag.span.shifted_bytes(region.start);
-            next.tree.diagnostics.push(diag);
-        }
         next.tree
             .try_graft(
                 region.branch,
-                Graft::Selected {
+                Graft::Unwrapped {
                     tree: source,
+                    wrapper: branch.id,
                     roots: &roots,
                     byte_shift: region.start,
                 },

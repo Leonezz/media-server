@@ -542,8 +542,8 @@ impl ByteCursor for InspectByteReader {
     }
 
     fn field_error<E: fmt::Display>(&mut self, field: FieldSpec, error: E) -> E {
-        if !self.silent && !self.builder.output_omitted() {
-            self.builder.invalidate_field(field, error.to_string());
+        if !self.silent {
+            self.builder.invalidate_field(field, &error);
         }
         error
     }
@@ -830,7 +830,7 @@ impl ByteCursor for InspectByteReader {
             (BitPos::from_byte(child.pos), child.logical_bits)
         };
         let failed = if let Err(ref err) = res {
-            if self.builder.diagnostics_len() == diags_before {
+            if !self.builder.has_error_since(diags_before) {
                 self.builder.push_diagnostic(
                     scope_id,
                     BitSpan::empty(scope_end, BitOrder::Msb0),

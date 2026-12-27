@@ -149,7 +149,17 @@ impl SyntaxTreeBuilder {
         }
     }
 
-    pub(in crate::inspect) fn invalidate_field(&mut self, field: FieldSpec, message: String) {
+    pub(in crate::inspect) fn invalidate_field(
+        &mut self,
+        field: FieldSpec,
+        message: &impl fmt::Display,
+    ) {
+        // The latest occurrence may no longer be visible. Do not blame
+        // an earlier retained field sharing the same descriptor.
+        if self.omitted {
+            self.tree.omitted_child_failure = true;
+            return;
+        }
         let Some(parent) = self.current_parent() else {
             return;
         };
@@ -165,7 +175,7 @@ impl SyntaxTreeBuilder {
         if node.status == NodeStatus::Ok {
             node.status = NodeStatus::Invalid;
             let (id, span) = (node.id, node.span);
-            self.push_diagnostic(id, span, message);
+            self.push_diagnostic(id, span, message.to_string());
         }
     }
 
@@ -190,6 +200,7 @@ impl SyntaxTreeBuilder {
             })
         else {
             // An omitted node must never redirect a diagnostic to another field.
+            self.tree.omitted_child_failure |= self.omitted;
             return;
         };
         if node.status == NodeStatus::Ok {
@@ -227,15 +238,15 @@ impl SyntaxTreeBuilder {
         status: NodeStatus,
     ) -> NodeId {
         // MAX_DEPTH bounds every node, not only scopes.
-        if usize::from(self.current_depth()) >= MAX_DEPTH {
+        if usize::from(self.current_depth()) >= MAX_DEPTH
+            || !self.reserve(Usage {
+                nodes: 1,
+                display: display_bytes(&value, meaning.as_deref()),
+                ..Default::default()
+            })
+        {
             self.omitted = true;
-            return OMITTED;
-        }
-        if !self.reserve(Usage {
-            nodes: 1,
-            display: display_bytes(&value, meaning.as_deref()),
-            ..Default::default()
-        }) {
+            self.tree.omitted_child_failure |= status != NodeStatus::Ok;
             return OMITTED;
         }
         let id = NodeId(self.tree.nodes.len() as u32);
@@ -283,13 +294,12 @@ impl SyntaxTreeBuilder {
                 ..Default::default()
             })
         {
+            self.tree.omitted_child_failure = true;
             return;
         }
-        self.tree.diagnostics.push(SyntaxDiagnostic {
-            node_id,
-            span,
-            message,
-        });
+        self.tree
+            .diagnostics
+            .push(SyntaxDiagnostic::error(node_id, span, message));
     }
 
     #[inline]
@@ -307,6 +317,15 @@ impl SyntaxTreeBuilder {
 
     pub(crate) fn diagnostics_len(&self) -> usize {
         self.tree.diagnostics.len()
+    }
+
+    /// A nested output notice cannot explain a failing enclosing scope.
+    pub(crate) fn has_error_since(&self, start: usize) -> bool {
+        self.tree
+            .diagnostics
+            .iter()
+            .skip(start)
+            .any(|d| !d.is_budget_notice())
     }
 
     pub(crate) fn max_child_end_byte(&self) -> usize {
@@ -353,6 +372,7 @@ impl SyntaxTreeBuilder {
         failed_status: Option<NodeStatus>,
     ) {
         if scope_id == OMITTED {
+            self.tree.omitted_child_failure |= failed_status.is_some();
             return;
         }
         // Failed reads may describe more bytes than they committed.
@@ -459,8 +479,16 @@ impl SyntaxTreeBuilder {
         let free = MAX_NODES - self.usage.nodes;
         let clipped = tree.nodes.len() > free;
         if clipped {
+            self.tree.omitted_child_failure |= tree.omitted_child_failure
+                || tree.nodes[free..]
+                    .iter()
+                    .any(|n| n.status != NodeStatus::Ok);
             tree.nodes.truncate(free);
-            tree.diagnostics.retain(|d| d.node_id.index() < free);
+            tree.diagnostics.retain(|d| {
+                let keep = d.node_id.index() < free;
+                self.tree.omitted_child_failure |= !keep && !d.is_budget_notice();
+                keep
+            });
         }
         if !tree.ebsp_escapes.is_empty() {
             self.escaped_partitions.push(parent);
@@ -481,6 +509,15 @@ impl SyntaxTreeBuilder {
         self.mount_at_node(parent, base_byte_offset, before_byte, subtree)
     }
 
+    /// Preserve one fact about suppressed input without spending more
+    /// output budget. A budget-only diagnostic does not indicate failure.
+    fn omit_subtree(&mut self, tree: &SyntaxTree) {
+        self.omitted = true;
+        self.tree.omitted_child_failure |= tree.omitted_child_failure
+            || tree.has_non_budget_diagnostics()
+            || tree.nodes.iter().any(|node| node.status != NodeStatus::Ok);
+    }
+
     pub(in crate::inspect) fn mount_at_node(
         &mut self,
         parent: NodeId,
@@ -488,7 +525,11 @@ impl SyntaxTreeBuilder {
         before_byte: u32,
         subtree: SyntaxTree,
     ) -> u32 {
-        if parent == OMITTED || subtree.nodes.is_empty() {
+        if parent == OMITTED || self.omitted {
+            self.omit_subtree(&subtree);
+            return 0;
+        }
+        if subtree.nodes.is_empty() {
             return 0;
         }
         let Some(parent_depth) = self.tree.get(parent).map(|n| usize::from(n.depth)) else {
@@ -501,7 +542,7 @@ impl SyntaxTreeBuilder {
             .max()
             .unwrap_or(0);
         if parent_depth.saturating_add(1).saturating_add(sub_max_depth) >= MAX_DEPTH {
-            self.omitted = true;
+            self.omit_subtree(&subtree);
             return 0;
         }
         let mut usage = Usage::default();
@@ -516,6 +557,7 @@ impl SyntaxTreeBuilder {
                 )
                 .1
         } else {
+            self.omit_subtree(&subtree);
             0
         }
     }
@@ -532,6 +574,7 @@ impl SyntaxTreeBuilder {
         };
         usage.include_tree(&tree);
         if !self.reserve(usage) {
+            self.omit_subtree(&tree);
             return;
         }
         let parent_node = self.tree.nodes.last().map(|n| n.id).unwrap_or(NodeId(0));
@@ -550,7 +593,7 @@ impl SyntaxTreeBuilder {
             } else {
                 NodeStatus::Invalid
             };
-            if self.tree.diagnostics.is_empty() {
+            if !self.tree.has_non_budget_diagnostics() {
                 let anchor = self.current_parent().unwrap_or(NodeId(0));
                 let span = BitSpan::empty(end, BitOrder::Msb0);
                 self.push_diagnostic(anchor, span, err.to_string());
@@ -581,11 +624,9 @@ impl SyntaxTreeBuilder {
         // A mounted subtree may already have reported its own exhaustion.
         self.tree.output_budget_exhausted |= self.omitted;
         if self.omitted && !self.tree.has_budget_diagnostic() {
-            self.tree.diagnostics.push(SyntaxDiagnostic {
-                node_id: NodeId(0),
-                span: BitSpan::empty(end, BitOrder::Msb0),
-                message: super::BUDGET_EXHAUSTED_MESSAGE.into(),
-            });
+            self.tree
+                .diagnostics
+                .push(SyntaxDiagnostic::budget_notice(end));
         }
         InspectReport {
             parsed,
@@ -676,7 +717,8 @@ mod tests {
             assert_eq!(report.tree.root().unwrap().span.end, pos);
             assert!(report.tree.nodes.len() <= MAX_NODES);
             assert_eq!(report.tree.diagnostics.len(), 1);
-            assert!(report.tree.diagnostics[0].message.contains("budget"));
+            assert!(report.tree.diagnostics[0].is_budget_notice());
+            assert_eq!(report.tree.omitted_child_failure, !nodes);
             assert!(report.tree.output_budget_exhausted);
             assert!(report.tree.is_partial());
             assert_eq!(report.tree.root().unwrap().status, NodeStatus::Ok);
@@ -765,6 +807,31 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_identity_survives_redaction_and_omitted_mounts() {
+        let root = ScopeSpec::from_static(&ROOT);
+        let pos = BitPos::from_byte(4);
+        let mut child = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        child.push_diagnostic(
+            NodeId(0),
+            BitSpan::empty(pos, BitOrder::Msb0),
+            super::super::BUDGET_EXHAUSTED_MESSAGE.into(),
+        );
+        let mut tree = child.finish(pos, 32, Ok::<_, WireCodecError>(())).tree;
+        assert!(tree.has_non_budget_diagnostics());
+        tree.diagnostics[0].message.clear();
+        let mut parent = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        parent.omit_output();
+        parent.mount_at_node(NodeId(0), 0, 4, tree);
+        let mut outer = parent.finish(pos, 32, Ok::<_, WireCodecError>(())).tree;
+        assert_eq!(
+            outer.coverage().failed_child,
+            Some(crate::ChildFailure::Omitted)
+        );
+        outer.diagnostics[0].message.clear();
+        assert!(!outer.has_non_budget_diagnostics());
+    }
+
+    #[test]
     fn finish_keeps_budget_exhaustion_reported_by_a_mounted_subtree() {
         let root = ScopeSpec::from_static(&ROOT);
         let pos = BitPos::from_byte(4);
@@ -772,6 +839,19 @@ mod tests {
         child.label_scope(|| Cow::Owned("a".repeat(MAX_DISPLAY_BYTES + 1)));
         let sub = child.finish(pos, 32, Ok::<_, WireCodecError>(())).tree;
         assert!(sub.output_budget_exhausted);
+
+        let mut failed = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+        let before = failed.diagnostics_len();
+        failed.mount_at_node(NodeId(0), 0, 4, sub.clone());
+        assert!(!failed.has_error_since(before));
+        let error = WireCodecError::InvalidData("outer record failed");
+        let diagnostics = failed.finish(pos, 32, Err::<(), _>(error)).tree.diagnostics;
+        assert!(diagnostics.iter().any(|d| d.is_budget_notice()));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("outer record failed") && d.span.start == pos)
+        );
 
         let mut parent = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
         parent.mount_at_node(NodeId(0), 0, 4, sub);
@@ -781,6 +861,7 @@ mod tests {
         );
         let report = parent.finish(pos, 32, Ok::<_, WireCodecError>(()));
         assert!(report.tree.output_budget_exhausted);
+        assert!(!report.tree.has_non_budget_diagnostics());
         assert!(report.tree.is_partial());
         assert_eq!(report.tree.coverage().failed_child, None);
         let budget_diags = report
@@ -790,6 +871,76 @@ mod tests {
             .filter(|d| d.message == super::super::BUDGET_EXHAUSTED_MESSAGE)
             .count();
         assert_eq!(budget_diags, 1);
+    }
+
+    #[test]
+    fn omitted_failure_outlives_the_node_budget_and_does_not_invent_a_location() {
+        let root = ScopeSpec::from_static(&ROOT);
+        let pos = BitPos::from_byte(4);
+        for status in [None, Some(NodeStatus::Invalid), Some(NodeStatus::Truncated)] {
+            let mut builder = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+            builder.omit_output();
+            let id = builder.enter_scope(&ROOT, None, pos, BitOrder::Msb0);
+            assert_eq!(id, OMITTED);
+            builder.exit_scope(id, pos, 0, status);
+            let tree = builder.finish(pos, 32, Ok::<_, WireCodecError>(())).tree;
+            let coverage = tree.coverage();
+            assert!(coverage.budget_exhausted && coverage.root_ok);
+            assert_eq!(tree.nodes.len(), 1);
+            assert_eq!(tree.diagnostics.len(), 1);
+            assert_eq!(
+                coverage.failed_child,
+                status.map(|_| crate::ChildFailure::Omitted)
+            );
+
+            let mut outer = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+            outer.mount_at_node(NodeId(0), 0, 4, tree);
+            let mounted = outer.finish(pos, 32, Ok::<_, WireCodecError>(())).tree;
+            assert_eq!(mounted.coverage().failed_child, coverage.failed_child);
+        }
+    }
+
+    #[test]
+    fn rejected_subtree_reports_its_failure_separately_from_budget_exhaustion() {
+        let root = ScopeSpec::from_static(&ROOT);
+        let pos = BitPos::from_byte(1);
+        for failed in [false, true] {
+            let child = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+            let result = if failed {
+                Err(WireCodecError::InvalidData("child"))
+            } else {
+                Ok(())
+            };
+            let subtree = child.finish(pos, 8, result).tree;
+            let mut outer = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+            outer.omit_output();
+            outer.mount_at_node(NodeId(0), 0, 1, subtree);
+            let tree = outer.finish(pos, 8, Ok::<_, WireCodecError>(())).tree;
+            let coverage = tree.coverage();
+            assert!(coverage.budget_exhausted && coverage.root_ok);
+            assert_eq!(tree.nodes.len(), 1);
+            assert_eq!(
+                coverage.failed_child,
+                failed.then_some(crate::ChildFailure::Omitted)
+            );
+        }
+    }
+
+    #[test]
+    fn invalidating_an_omitted_repeat_does_not_mark_an_earlier_value() {
+        let mut builder =
+            SyntaxTreeBuilder::with_root(ScopeSpec::from_static(&ROOT), BitOrder::Msb0);
+        let pos = BitPos::from_byte(1);
+        let kept = leaf(&mut builder, pos);
+        builder.omit_output();
+        assert_eq!(leaf(&mut builder, pos), OMITTED);
+        builder.invalidate_field(FieldSpec::from_static(&ROOT), &"last");
+        let tree = builder.finish(pos, 8, Ok::<_, WireCodecError>(())).tree;
+        assert_eq!(tree.get(kept).unwrap().status, NodeStatus::Ok);
+        assert_eq!(
+            tree.coverage().failed_child,
+            Some(crate::ChildFailure::Omitted)
+        );
     }
 
     fn leaf(builder: &mut SyntaxTreeBuilder, pos: BitPos) -> NodeId {

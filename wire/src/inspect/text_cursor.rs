@@ -689,7 +689,7 @@ impl<'a> InspectTextReader<'a> {
         };
         self.rem = saved_rem;
         let failed = if let Err(ref err) = res {
-            if self.builder.diagnostics_len() == diags_before {
+            if !self.builder.has_error_since(diags_before) {
                 self.builder
                     .push_diagnostic(scope_id, span, err.to_string());
             }

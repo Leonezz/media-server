@@ -119,7 +119,7 @@ fn invalid_byte_mapping_preserves_wire_value_and_diagnostic_when_mounted() {
     assert!(tree.diagnostics[0].message.contains("negative profile"));
     let coverage = tree.coverage();
     assert!(coverage.root_ok);
-    assert_eq!(coverage.failed_child, Some(profile.id));
+    assert_eq!(coverage.failed_child, Some(ChildFailure::Node(profile.id)));
     assert!(coverage.is_partial() && tree.is_partial());
 }
 

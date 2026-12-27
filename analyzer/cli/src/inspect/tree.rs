@@ -110,14 +110,12 @@ impl<'a> Output<'a> {
             "omitted_entries":coverage.omitted_entries,"budget_exhausted":coverage.budget_exhausted,
             "root_ok":coverage.root_ok,"diagnostics":diagnostics,"diagnostic_count":tree.diagnostics.len(),
             "ebsp_escapes":tree.ebsp_escapes}));
-        if coverage.is_partial() || !coverage.root_ok || !tree.diagnostics.is_empty() {
-            self.report.partial(
-                json!({"code":if coverage.budget_exhausted {"budget_exceeded"}
-                else if !coverage.root_ok || !tree.diagnostics.is_empty() {"syntax_diagnostic"}
-                else if coverage.opaque_ranges > 0 {"opaque_payload"}
-                else {"omitted_ranges"},"tree":id}),
-            );
-        }
+        report_coverage(
+            &mut self.report,
+            id,
+            coverage,
+            tree.has_non_budget_diagnostics(),
+        );
         let target = focus.and_then(|pos| match tree.node_at_bit(pos) {
             BitHit::Node(id) => Some(id),
             BitHit::EmulationPreventionByte { enclosing_node, .. } => enclosing_node,
@@ -201,6 +199,56 @@ impl<'a> Output<'a> {
         self.report.data = json!({"layers":self.layers,"trees":self.trees,
             "rows":self.rows,"next_cursor":next});
         Ok(self.report)
+    }
+}
+
+fn report_coverage(
+    report: &mut Report,
+    id: usize,
+    coverage: wire_codec::Coverage,
+    has_diagnostics: bool,
+) {
+    if coverage.budget_exhausted {
+        report.partial(json!({"code":"budget_exceeded","tree":id}));
+    }
+    // A suppressed failure can have no diagnostic of its own. Emit
+    // both facts when the output limit and a parse failure coincide.
+    if !coverage.root_ok || coverage.failed_child.is_some() || has_diagnostics {
+        report.partial(json!({"code":"syntax_diagnostic","tree":id}));
+    } else if !coverage.budget_exhausted && coverage.has_unexpanded_data() {
+        let code = if coverage.opaque_ranges > 0 {
+            "opaque_payload"
+        } else {
+            "omitted_ranges"
+        };
+        report.partial(json!({"code":code,"tree":id}));
+    }
+}
+
+#[test]
+fn budget_and_recovered_damage_are_independent_report_facts() {
+    use wire_codec::{ChildFailure, Coverage};
+
+    for (failed_child, has_diagnostics) in [
+        (None, false),
+        (None, true),
+        (Some(ChildFailure::Omitted), false),
+    ] {
+        let mut report = Report::new("inspect", None, Value::Null, Value::Null);
+        let coverage = Coverage {
+            root_ok: true,
+            budget_exhausted: true,
+            failed_child,
+            ..Default::default()
+        };
+        report_coverage(&mut report, 7, coverage, has_diagnostics);
+        let mut expected = vec![json!({"code":"budget_exceeded","tree":7})];
+        if failed_child.is_some() || has_diagnostics {
+            expected.push(json!({"code":"syntax_diagnostic","tree":7}));
+        }
+        assert_eq!(report.diagnostics, expected);
+        assert_eq!(report.status, "partial");
+        assert_eq!(report.coverage["complete"], false);
     }
 }
 
